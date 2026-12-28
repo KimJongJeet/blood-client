@@ -11,7 +11,7 @@ import {
   type SolFunderInfo,
 } from "./forensics-read";
 import { readMarket } from "./node";
-import { ADDRESS } from "./rpc";
+import { ADDRESS, isPrimaryRpcBlocked, markPrimaryRpcBlocked } from "./rpc";
 import { isBurnAddress, isLockAccount, MARKET_AUTHORITIES } from "./safety-read";
 
 // Server-side on-chain forensics orchestrator combining Blood node's live holder/transfer index
@@ -49,7 +49,7 @@ function rpcEndpoint(): string | null {
 
 async function rpcWithTimeout<T>(method: string, params: unknown[], timeoutMs: number): Promise<T | null> {
   const endpoint = rpcEndpoint();
-  if (!endpoint) return null;
+  if (!endpoint || isPrimaryRpcBlocked()) return null;
   try {
     const response = await fetch(endpoint, {
       method: "POST",
@@ -58,9 +58,29 @@ async function rpcWithTimeout<T>(method: string, params: unknown[], timeoutMs: n
       cache: "no-store",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!response.ok) return null;
-    const payload = (await response.json()) as { result?: T; error?: unknown };
-    if (payload.error || payload.result === undefined) return null;
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 402 || response.status === 403) {
+        markPrimaryRpcBlocked();
+      }
+      return null;
+    }
+    const payload = (await response.json()) as {
+      result?: T;
+      error?: { code?: unknown; message?: string };
+    };
+    if (payload.error || payload.result === undefined) {
+      const code = payload.error?.code;
+      const msg = payload.error?.message ?? "";
+      if (
+        code === -32401 ||
+        code === -32403 ||
+        code === -32601 ||
+        /api.?key|credit|forbidden|unauthorized|disabled/i.test(msg)
+      ) {
+        markPrimaryRpcBlocked();
+      }
+      return null;
+    }
     return payload.result;
   } catch {
     return null;

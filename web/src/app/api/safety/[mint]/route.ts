@@ -31,16 +31,18 @@ export const dynamic = "force-dynamic";
 const METAPLEX_ID = new PublicKey(METAPLEX_PROGRAM);
 const CACHE_MAX = 500;
 const HIT_TTL_MS = 30_000;
+const DEGRADED_TTL_MS = 10_000;
 const NOT_FOUND_TTL_MS = 10_000;
 const TOP_ACCOUNTS_LIMIT = 20;
 const EXTRA_POOLS_LIMIT = 5;
 const OUR_HOLDERS_LIMIT = 50;
 
 const CACHE_OK = "public, max-age=0, s-maxage=30, stale-while-revalidate=120";
+const CACHE_DEGRADED = "public, max-age=0, s-maxage=10, stale-while-revalidate=30";
 const CACHE_NOT_FOUND = "public, max-age=0, s-maxage=30";
 
 type SafetyOutcome =
-  | { status: 200; report: SafetyReport }
+  | { status: 200; report: SafetyReport; degraded?: boolean }
   | { status: 404; cacheable: boolean }
   | { status: 502 };
 
@@ -181,7 +183,85 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     ]).catch(() => null),
   ]);
 
-  if (!coreAccounts) return { status: 502 };
+  const ourPage = readCoins(parseJsonSafe(ofRaw));
+  const ours: Ours | null = ourPage?.coins.find((one) => one.market.mint === mint) ?? null;
+  const ourPools = readOurPools(parseJsonSafe(poolsRaw));
+  const holdersJson = parseJsonSafe(holdersRaw);
+  const ourHolders = readOurHolders(holdersJson);
+  const nodeHolders = extractNodeHolders(ourHolders, holdersJson);
+  const hasNodeWholeHolders = Boolean(ours?.whole && ourHolders !== null);
+
+  if (!coreAccounts) {
+    // Even if every upstream RPC fails simultaneously, serve Blood SVM's own zero-RPC
+    // holder distribution and forensics graph whenever our node tracks this coin.
+    if (!ours && !ourPools && nodeHolders.length === 0) return { status: 502 };
+
+    const excludeOwners = new Set<string>([pumpCurveAddr, pumpSwapPoolAddr]);
+    for (const pool of ourPools?.pools ?? []) excludeOwners.add(pool.address);
+    if (ours?.market.pool) excludeOwners.add(ours.market.pool);
+    for (const h of nodeHolders) {
+      if (h.kind === "curve" || h.kind === "pool" || isBurnAddress(h.address) || isLockAccount(h.address)) {
+        excludeOwners.add(h.address);
+      }
+    }
+
+    const supplyWhole = ours?.market.supply ?? null;
+    const onBondingCurve =
+      (ours?.market.launchpad != null && ours.market.bonded === null && ours.market.curve !== null) ||
+      Boolean(
+        ourPools?.pools.length === 1 &&
+          /curve/i.test(ourPools.pools[0].dex) &&
+          (ourPools.liquidity ?? 0) > 0,
+      );
+
+    let top10Pct: number | null = ours?.whole ? ours.market.top : null;
+    let top1Pct: number | null = null;
+    if (hasNodeWholeHolders && ourHolders && supplyWhole && supplyWhole > 0) {
+      const nonMarket = ourHolders
+        .filter((h) => h.kind !== "curve" && h.kind !== "pool" && !isBurnAddress(h.address) && !isLockAccount(h.address))
+        .sort((a, b) => b.amount - a.amount);
+      top1Pct = Math.min(100, ((nonMarket[0]?.amount ?? 0) / supplyWhole) * 100);
+      top10Pct =
+        ours?.market.top ??
+        Math.min(100, (nonMarket.slice(0, 10).reduce((sum, h) => sum + h.amount, 0) / supplyWhole) * 100);
+    }
+
+    const poolMadeAt =
+      ourPools?.pools.reduce<number | null>(
+        (earliest, pool) => (pool.made !== null && (earliest === null || pool.made < earliest) ? pool.made : earliest),
+        null,
+      ) ?? null;
+    const madeAt = ours?.market.made ?? poolMadeAt;
+
+    const forensics = await analyzeCoinForensics({
+      mint,
+      creator: ours?.market.maker ?? null,
+      madeAt,
+      supply: supplyWhole,
+      excludeOwners,
+    }).catch(() => null);
+
+    const report = scoreSafety({
+      mintable: null,
+      freezable: null,
+      mutable: null,
+      transferFeePct: null,
+      permanentDelegate: false,
+      transferHook: false,
+      defaultFrozen: false,
+      closeAuthority: false,
+      locked: onBondingCurve ? 100 : null,
+      lockKind: onBondingCurve ? "curve" : null,
+      top10Pct,
+      top1Pct,
+      devPct: ours?.market.dev ?? null,
+      snipersPct: ours?.market.snipers ?? null,
+      lpMint: null,
+      forensics,
+    });
+    return { status: 200, report, degraded: true };
+  }
+
   const [mintAcc, metaplexAcc, pumpCurveAcc, pumpSwapPoolAcc, clockAcc] = coreAccounts;
   if (!mintAcc) return { status: 404, cacheable: true };
 
@@ -199,20 +279,8 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   const metaplexMutable = metaplexAcc?.owner === METAPLEX_PROGRAM ? parseMetaplexMutable(bytesOf(metaplexAcc)) : null;
   const mutable = mintSafety.metadataMutable ?? metaplexMutable;
 
-  const ourPage = readCoins(parseJsonSafe(ofRaw));
-  const ours: Ours | null = ourPage?.coins.find((one) => one.market.mint === mint) ?? null;
-  const ourPools = readOurPools(parseJsonSafe(poolsRaw));
-  const holdersJson = parseJsonSafe(holdersRaw);
-  const ourHolders = readOurHolders(holdersJson);
-  const nodeHolders = extractNodeHolders(ourHolders, holdersJson);
-  const hasNodeWholeHolders = Boolean(ours?.whole && ourHolders !== null);
-  const ourNonMarketCount = ourHolders
-    ? ourHolders.filter(
-        (h) => h.kind !== "curve" && h.kind !== "pool" && !isBurnAddress(h.address) && !isLockAccount(h.address),
-      ).length
-    : 0;
-  const needLargestMintAccounts =
-    mintSafety.supply > 0n && (!hasNodeWholeHolders || ourNonMarketCount < OUR_HOLDERS_LIMIT);
+  // Blood SVM already holds every genesis-to-tip holder when `hasNodeWholeHolders` is true.
+  const needLargestMintAccounts = mintSafety.supply > 0n && !hasNodeWholeHolders;
 
   const pumpCurve = pumpCurveAcc ? parsePumpCurve(pumpCurveAcc.owner, bytesOf(pumpCurveAcc)) : null;
   const pumpSwapState = pumpSwapPoolAcc ? parsePoolLpState(pumpSwapPoolAcc.owner, bytesOf(pumpSwapPoolAcc)) : null;
@@ -541,9 +609,10 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   }
   if (!hasNodeWholeHolders && mintSafety.supply > 0n && nodeHolders.length > 0 && fallbackByOwner.size < OUR_HOLDERS_LIMIT) {
     const tokenProgram = mintSafety.isToken2022 ? TOKEN_2022 : TOKEN;
+    const extraLimit = chainByOwner.size === 0 ? OUR_HOLDERS_LIMIT : 30;
     const extraWallets: { owner: string; ata: string }[] = [];
     for (const h of nodeHolders) {
-      if (extraWallets.length >= 30) break;
+      if (extraWallets.length >= extraLimit) break;
       if (
         h.kind !== "wallet" ||
         fallbackByOwner.has(h.address) ||
@@ -649,7 +718,7 @@ function resolveCached(mint: string, mintKey: PublicKey): Promise<SafetyOutcome>
         if (!outcome.cacheable) inflight.delete(mint);
         else entry.until = Date.now() + NOT_FOUND_TTL_MS;
       } else {
-        entry.until = Date.now() + HIT_TTL_MS;
+        entry.until = Date.now() + (outcome.degraded ? DEGRADED_TTL_MS : HIT_TTL_MS);
       }
     },
     () => {
@@ -685,6 +754,6 @@ export async function GET(request: Request, { params }: { params: Promise<{ mint
   }
 
   return Response.json(outcome.report, {
-    headers: { "cache-control": CACHE_OK },
+    headers: { "cache-control": outcome.degraded ? CACHE_DEGRADED : CACHE_OK },
   });
 }
