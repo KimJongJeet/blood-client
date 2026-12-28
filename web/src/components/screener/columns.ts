@@ -62,8 +62,8 @@ export const WIDTHS = [
   "lg:[--theirs:minmax(96px,1.05fr)_minmax(78px,0.85fr)_minmax(94px,1fr)_minmax(80px,0.85fr)_minmax(78px,0.82fr)_102px]",
   // xl (1280-1343px): + Holders
   "xl:[--theirs:minmax(100px,1.08fr)_minmax(80px,0.86fr)_minmax(96px,1fr)_minmax(84px,0.88fr)_minmax(76px,0.8fr)_minmax(80px,0.84fr)_104px]",
-  // 84rem+ (1344px+, includes 1440px desktop!): + Audit (fixed 2x2 Top 10 / Dev / Snipers / Insiders)
-  "min-[84rem]:[--theirs:minmax(102px,1.05fr)_minmax(88px,0.9fr)_minmax(98px,1fr)_minmax(84px,0.86fr)_minmax(74px,0.76fr)_minmax(126px,1.12fr)_minmax(80px,0.82fr)_106px]",
+  // 84rem+ (1344px+, includes 1440px desktop!): + Audit (fixed 2x2 icon-first Top 10 / Dev / Snipers / Insiders)
+  "min-[84rem]:[--theirs:minmax(98px,1.02fr)_minmax(86px,0.88fr)_minmax(94px,0.98fr)_minmax(82px,0.84fr)_minmax(74px,0.76fr)_minmax(138px,1.18fr)_minmax(78px,0.8fr)_106px]",
 ].join(" ");
 
 export const GRID = "grid [grid-template-columns:var(--head)_var(--ours)_var(--theirs)]";

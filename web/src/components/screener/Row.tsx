@@ -1,8 +1,9 @@
 "use client";
 
-import { Globe, LockOpen, Robot, TelegramLogo, WarningCircle, XLogo } from "@phosphor-icons/react";
+import { EyeSlash, Globe, LockOpen, Robot, TelegramLogo, UsersThree, WarningCircle, XLogo } from "@phosphor-icons/react";
 import Link from "next/link";
-import { memo } from "react";
+import { memo, useCallback, useState } from "react";
+import { createPortal } from "react-dom";
 import type { Frame } from "@/lib/market";
 import { amount, dollars, percent } from "@/lib/money";
 import { Price } from "../market/parts";
@@ -13,6 +14,7 @@ import {
   SolMark,
   UsdcMark,
 } from "../icons/BrandIcons";
+import { DevMark, SniperMark } from "../icons/WalletRoleIcons";
 import { GRID, HIDES, THEIR_GRID } from "./columns";
 import type { Line } from "./lines";
 import { Age, Beats, CopyMint, Face, Figure, Still, tone, Trend, Vein } from "./parts";
@@ -280,43 +282,66 @@ const MarketCells = memo(
           </span>
         </Cell>
 
-        {/* Fixed 2x2 bare monospace Audit / Holder Risk grid (zero horizontal jitter, zero pill chrome) */}
-        <Cell className={`${HIDES.audit} font-mono`}>
-          <span
-            title={`Top 10: ${shareText(top)} · Dev: ${shareText(dev)}`}
-            className="grid grid-cols-[64px_50px] justify-end gap-x-2 text-[11.5px] leading-tight"
-          >
-            <span className="inline-flex items-baseline justify-between gap-1 text-white/55">
-              <span>T10</span>
-              <span className={`font-semibold ${auditTone(top, 35, 55)}`}>{shareText(top)}</span>
-            </span>
-            <span className="inline-flex items-baseline justify-between gap-1 text-white/55">
-              <span>D</span>
-              <span className={`font-semibold ${auditTone(dev, 5, 15)}`}>{shareText(dev)}</span>
-            </span>
+        {/* Fixed 2x2 icon-first Audit / Holder Risk grid (zero cryptic T10/D/S/I letters, zero pill chrome) */}
+        <Cell className={`${HIDES.audit} font-mono pl-2`}>
+          <span className="grid grid-cols-[52px_52px] justify-end gap-x-2.5 text-[11.5px] leading-tight">
+            <AuditMetric
+              href={`/screener/${line.mint}`}
+              label="Top 10 holders"
+              detail="Supply held by the 10 largest non-pool wallets"
+              value={shareText(top)}
+              valueClass={`font-semibold ${auditTone(top, 35, 55)}`}
+              icon={
+                <UsersThree
+                  size={13}
+                  weight="bold"
+                  aria-hidden
+                  className={`shrink-0 ${top === null ? "text-white/25" : top >= 55 ? "text-down" : top >= 35 ? "text-[#f59e0b]" : "text-white/60"}`}
+                />
+              }
+            />
+            <AuditMetric
+              href={`/screener/${line.mint}`}
+              label="Dev holding"
+              detail="Supply still held by the token deployer"
+              value={shareText(dev)}
+              valueClass={`font-semibold ${auditTone(dev, 5, 15)}`}
+              icon={<DevMark size={13} className={dev === null || dev === 0 ? "opacity-45" : ""} />}
+            />
           </span>
-          <span
-            title={
-              hasAuthorityDanger
-                ? `${mintable ? "Mint authority active" : ""}${mintable && freezable ? " · " : ""}${freezable ? "Freeze authority active" : ""}`
-                : `Snipers: ${shareText(snipers)} · Insiders: ${shareText(insiders)}`
-            }
-            className="mt-1 grid grid-cols-[64px_50px] justify-end gap-x-2 text-[11.5px] leading-tight"
-          >
+          <span className="mt-1 grid grid-cols-[52px_52px] justify-end gap-x-2.5 text-[11.5px] leading-tight">
             {hasAuthorityDanger ? (
-              <span className="col-span-2 font-semibold text-down">
+              <span
+                title={`${mintable ? "Mint authority active" : ""}${mintable && freezable ? " · " : ""}${freezable ? "Freeze authority active" : ""}`}
+                className="col-span-2 font-semibold text-down"
+              >
                 {mintable && freezable ? "Mint & Freeze!" : mintable ? "Mint active!" : "Freeze active!"}
               </span>
             ) : (
               <>
-                <span className="inline-flex items-baseline justify-between gap-1 text-white/50">
-                  <span>S</span>
-                  <span className={`font-medium ${auditTone(snipers, 10, 25)}`}>{shareText(snipers)}</span>
-                </span>
-                <span className="inline-flex items-baseline justify-between gap-1 text-white/50">
-                  <span>I</span>
-                  <span className={`font-medium ${auditTone(insiders, 8, 20)}`}>{shareText(insiders)}</span>
-                </span>
+                <AuditMetric
+                  href={`/screener/${line.mint}`}
+                  label="Snipers"
+                  detail="Supply held by early launch snipers"
+                  value={shareText(snipers)}
+                  valueClass={`font-medium ${auditTone(snipers, 10, 25)}`}
+                  icon={<SniperMark size={13} className={snipers === null || snipers === 0 ? "opacity-45" : ""} />}
+                />
+                <AuditMetric
+                  href={`/screener/${line.mint}`}
+                  label="Insiders"
+                  detail="Supply held by linked insider wallets"
+                  value={shareText(insiders)}
+                  valueClass={`font-medium ${auditTone(insiders, 8, 20)}`}
+                  icon={
+                    <EyeSlash
+                      size={13}
+                      weight="bold"
+                      aria-hidden
+                      className={`shrink-0 ${insiders === null ? "text-white/25" : insiders >= 20 ? "text-down" : insiders >= 8 ? "text-[#f59e0b]" : insiders === 0 ? "text-white/40" : "text-white/60"}`}
+                    />
+                  }
+                />
               </>
             )}
           </span>
@@ -343,6 +368,7 @@ const MarketCells = memo(
     );
   },
   by([
+    "mint",
     "price",
     "buys",
     "sells",
@@ -367,6 +393,73 @@ const MarketCells = memo(
     "curve",
   ]),
 );
+
+function AuditMetric({
+  href,
+  icon,
+  label,
+  detail,
+  value,
+  valueClass,
+}: {
+  href: string;
+  icon: React.ReactNode;
+  label: string;
+  detail: string;
+  value: string;
+  valueClass: string;
+}) {
+  const [pos, setPos] = useState<{ x: number; y: number; below: boolean } | null>(null);
+
+  const open = useCallback((el: HTMLElement) => {
+    const rect = el.getBoundingClientRect();
+    const below = rect.top < 88;
+    const x = Math.min(Math.max(rect.left + rect.width / 2, 118), window.innerWidth - 118);
+    setPos({ x, y: below ? rect.bottom + 6 : rect.top - 6, below });
+  }, []);
+
+  const close = useCallback(() => setPos(null), []);
+
+  return (
+    <Link
+      href={href}
+      prefetch={false}
+      tabIndex={-1}
+      aria-label={`${label}: ${value}`}
+      onMouseEnter={(e) => open(e.currentTarget)}
+      onMouseLeave={close}
+      onFocus={(e) => open(e.currentTarget)}
+      onBlur={close}
+      className="relative z-10 inline-flex items-center justify-between gap-1 rounded-[4px] transition-colors hover:bg-white/[0.06]"
+    >
+      {icon}
+      <span className={valueClass}>{value}</span>
+      {pos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="tooltip"
+            style={{
+              left: pos.x,
+              top: pos.y,
+              transform: pos.below ? "translate(-50%, 0)" : "translate(-50%, -100%)",
+            }}
+            className="pointer-events-none fixed z-[90] w-max max-w-[230px] rounded-[8px] border border-white/15 bg-[#121215]/95 px-2.5 py-1.5 text-left font-sans shadow-[0_12px_28px_rgba(0,0,0,0.75)] backdrop-blur"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-bone">
+                {icon}
+                {label}
+              </span>
+              <span className={`font-mono text-[11.5px] font-semibold tabular-nums ${valueClass}`}>{value}</span>
+            </div>
+            <p className="mt-0.5 text-[10.5px] leading-snug text-white/55">{detail}</p>
+          </div>,
+          document.body,
+        )}
+    </Link>
+  );
+}
 
 function Cell({ className = "", title, children }: { className?: string; title?: string; children: React.ReactNode }) {
   return (
@@ -510,13 +603,15 @@ export const SmallRow = memo(function SmallRow({ line, frame, fresh }: Props) {
               <span className="shrink-0">{shareText(curve)}</span>
             ) : null}
             {top !== null && (
-              <span className="font-mono">
-                T10 <span className={auditTone(top, 35, 55)}>{shareText(top)}</span>
+              <span aria-label={`Top 10 holders: ${shareText(top)}`} className="inline-flex items-center gap-1 font-mono">
+                <UsersThree size={11.5} weight="bold" aria-hidden className="shrink-0 text-white/55" />
+                <span className={auditTone(top, 35, 55)}>{shareText(top)}</span>
               </span>
             )}
             {dev !== null && (
-              <span className="font-mono">
-                D <span className={auditTone(dev, 5, 15)}>{shareText(dev)}</span>
+              <span aria-label={`Dev holding: ${shareText(dev)}`} className="inline-flex items-center gap-1 font-mono">
+                <DevMark size={12} className={dev === 0 ? "opacity-45" : ""} />
+                <span className={auditTone(dev, 5, 15)}>{shareText(dev)}</span>
               </span>
             )}
           </span>
