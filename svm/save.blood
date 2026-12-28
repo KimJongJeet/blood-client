@@ -3,7 +3,8 @@ namespace svm
 
 priv const SAVE_MAGIC: [u8; 8] = b"BLOODMK1"
 priv const SAVE_VERSION_V1: u32 = 1
-priv const SAVE_VERSION: u32 = 2
+priv const SAVE_VERSION_V2: u32 = 2
+priv const SAVE_VERSION: u32 = 3
 priv const SAVE_MAKERS_MAX: u64 = COINS_FULL * 2
 priv const SAVE_NAME_MAX: u64 = 64
 priv const SAVE_SYMBOL_MAX: u64 = 24
@@ -14,10 +15,13 @@ priv const SAVE_SIDES_MAX: u64 = 16
 priv const SAVE_U64_MAX: u64 = std.u64.MAX - 1_000_000
 /// Exact byte sizes of fixed-width records in the snapshot format.
 priv const SAVE_MAKER_BYTES: u64 = 40
-priv const SAVE_COIN_MIN_BYTES: u64 = 299
+priv const SAVE_COIN_MIN_BYTES_V2: u64 = 299
+priv const SAVE_COIN_MIN_BYTES: u64 = 303
 priv const SAVE_BAR_BYTES: u64 = 48
-priv const SAVE_WALLET_BYTES: u64 = 73
+priv const SAVE_WALLET_BYTES_V2: u64 = 73
+priv const SAVE_WALLET_BYTES: u64 = 89
 priv const SAVE_TRADE_BYTES: u64 = 89
+priv const SAVE_TRANSFER_BYTES: u64 = 24
 priv const SAVE_VENUE_MIN_BYTES: u64 = 229
 priv const SAVE_VENUE_HOUR_BYTES: u64 = 28
 
@@ -47,6 +51,7 @@ pub fn Market.snapshot(m: Market) -> Vec<u8> {
         cap += less(c.hours.len(), COIN_HOURS) * SAVE_BAR_BYTES
         cap += less(c.wallets.len(), COIN_WALLETS) * SAVE_WALLET_BYTES
         cap += less(c.trades.len(), COIN_TRADES) * SAVE_TRADE_BYTES
+        cap += less(c.transfers.len(), COIN_TRANSFERS) * SAVE_TRANSFER_BYTES
     }
     for i in 0..venues_count {
         cap += SAVE_VENUE_MIN_BYTES + less(m.venues.pools[i].hours.len(), VENUE_HOURS) * SAVE_VENUE_HOUR_BYTES
@@ -80,13 +85,13 @@ pub fn Market.snapshot(m: Market) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Restores a market from a binary snapshot (v1 or v2), rebuilding all hash indexes cleanly.
+/// Restores a market from a binary snapshot (v1, v2, or v3), rebuilding all hash indexes cleanly.
 /// Returns `.None` on any truncated, malformed, or out-of-bounds input.
 pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> {
     let r = std.bytes.Reader.new(bytes)
     if !std.bytes.eq(r.take(8)?, SAVE_MAGIC) { return .None }
     let version = r.u32_le()?
-    if version != SAVE_VERSION_V1 && version != SAVE_VERSION { return .None }
+    if version != SAVE_VERSION_V1 && version != SAVE_VERSION_V2 && version != SAVE_VERSION { return .None }
 
     let since = r.u64_le()?
     let now = r.u64_le()?
@@ -109,12 +114,13 @@ pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> 
     }
 
     let coins_len = r.u32_le()?.to_u64()
-    if coins_len > COINS_FULL || r.remaining() < coins_len * SAVE_COIN_MIN_BYTES { return .None }
+    let coin_min_bytes = if version >= SAVE_VERSION { SAVE_COIN_MIN_BYTES } else { SAVE_COIN_MIN_BYTES_V2 }
+    if coins_len > COINS_FULL || r.remaining() < coins_len * coin_min_bytes { return .None }
     let coins = Vec.with_capacity<Coin>(coins_len)
     let index = std.SecureMap.with_key_and_capacity<Key, u64>(secret, coins_len)
     let spots = std.SecureMap.with_key_and_capacity<Key, u64>(secret, coins_len * 2)
     for place in 0..coins_len {
-        let c = load_coin(mut r, secret)?
+        let c = load_coin(mut r, secret, version)?
         if index.contains(c.mint) { return .None }
         index.insert(c.mint, place)
         if c.curve != SYSTEM { spots.insert(c.curve, place) }
@@ -122,7 +128,7 @@ pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> 
         coins.push(move c)
     }
 
-    let venues = if version == SAVE_VERSION { load_venues(mut r, secret)? } else { Venues.new(secret) }
+    let venues = if version >= SAVE_VERSION_V2 { load_venues(mut r, secret)? } else { Venues.new(secret) }
 
     if r.remaining() != 0 { return .None }
 
@@ -188,6 +194,20 @@ priv fn save_wallets(mut out: std.bytes.Bytes, wallets: [CoinWallet], most: u64)
         out.push_u32_le(w.first)
         out.push_u32_le(w.last)
         out.push_byte(if w.early { 1 } else { 0 })
+        out.push_u64_le(w.first_slot)
+        out.push_u64_le(w.received)
+    }
+}
+
+priv fn save_transfers(mut out: std.bytes.Bytes, transfers: [CoinTransfer], most: u64) {
+    let count = less(transfers.len(), most)
+    out.push_u32_le(count.to_u32())
+    for i in 0..count {
+        let tr = transfers[i]
+        out.push_u32_le(tr.from)
+        out.push_u32_le(tr.to)
+        out.push_u64_le(tr.amount)
+        out.push_u64_le(tr.slot)
     }
 }
 
@@ -245,6 +265,7 @@ priv fn save_coin(mut out: std.bytes.Bytes, c: Coin) {
     save_bars(mut out, c.hours, COIN_HOURS)
     save_wallets(mut out, c.wallets, COIN_WALLETS)
     save_trades(mut out, c.trades, COIN_TRADES)
+    save_transfers(mut out, c.transfers, COIN_TRANSFERS)
 }
 
 priv fn load_bool(mut r: std.bytes.Reader) -> Option<bool> {
@@ -289,9 +310,10 @@ priv fn load_bars(mut r: std.bytes.Reader, most: u64) -> Option<Vec<CoinBar>> {
     .Some(move out)
 }
 
-priv fn load_wallets(mut r: std.bytes.Reader, secret: std.crypto.SipKey) -> Option<(Vec<CoinWallet>, std.SecureMap<Key, u32>)> {
+priv fn load_wallets(mut r: std.bytes.Reader, secret: std.crypto.SipKey, version: u32) -> Option<(Vec<CoinWallet>, std.SecureMap<Key, u32>)> {
     let count = r.u32_le()?.to_u64()
-    if count > COIN_WALLETS || r.remaining() < count * SAVE_WALLET_BYTES { return .None }
+    let wallet_bytes = if version >= SAVE_VERSION { SAVE_WALLET_BYTES } else { SAVE_WALLET_BYTES_V2 }
+    if count > COIN_WALLETS || r.remaining() < count * wallet_bytes { return .None }
     let wallets = Vec.with_capacity<CoinWallet>(count)
     let who = std.SecureMap.with_key_and_capacity<Key, u32>(secret, count)
     for i in 0..count {
@@ -306,11 +328,27 @@ priv fn load_wallets(mut r: std.bytes.Reader, secret: std.crypto.SipKey) -> Opti
         let first = r.u32_le()?
         let last = r.u32_le()?
         let early = load_bool(mut r)?
-        if buys > std.u32.MAX - sells || who.contains(k) { return .None }
+        let (first_slot, received) = if version >= SAVE_VERSION { (r.u64_le()?, r.u64_le()?) } else { (0u64, 0u64) }
+        if first_slot > SAVE_U64_MAX || buys > std.u32.MAX - sells || who.contains(k) { return .None }
         who.insert(k, i.to_u32())
-        wallets.push(CoinWallet { key: k, amount, bought, sold, coins_bought, coins_sold, buys, sells, first, last, early })
+        wallets.push(CoinWallet { key: k, amount, bought, sold, coins_bought, coins_sold, buys, sells, first, last, early, first_slot, received })
     }
     .Some((move wallets, move who))
+}
+
+priv fn load_transfers(mut r: std.bytes.Reader, wallets_len: u64) -> Option<Vec<CoinTransfer>> {
+    let count = r.u32_le()?.to_u64()
+    if count > COIN_TRANSFERS || r.remaining() < count * SAVE_TRANSFER_BYTES { return .None }
+    let out = Vec.with_capacity<CoinTransfer>(count)
+    for _ in 0..count {
+        let from = r.u32_le()?
+        let to = r.u32_le()?
+        let amount = r.u64_le()?
+        let slot = r.u64_le()?
+        if from.to_u64() >= wallets_len || to.to_u64() >= wallets_len || slot > SAVE_U64_MAX { return .None }
+        out.push(CoinTransfer { from, to, amount, slot })
+    }
+    .Some(move out)
 }
 
 priv fn load_trades(mut r: std.bytes.Reader, wallets_len: u64) -> Option<Vec<CoinTrade>> {
@@ -334,7 +372,7 @@ priv fn load_trades(mut r: std.bytes.Reader, wallets_len: u64) -> Option<Vec<Coi
     .Some(move trades)
 }
 
-priv fn load_coin(mut r: std.bytes.Reader, secret: std.crypto.SipKey) -> Option<Coin> {
+priv fn load_coin(mut r: std.bytes.Reader, secret: std.crypto.SipKey, version: u32) -> Option<Coin> {
     let mint = key_at(r.take(32)?, 0)
     let name = load_str(mut r, SAVE_NAME_MAX)?
     let symbol = load_str(mut r, SAVE_SYMBOL_MAX)?
@@ -370,14 +408,15 @@ priv fn load_coin(mut r: std.bytes.Reader, secret: std.crypto.SipKey) -> Option<
     let seconds = load_bars(mut r, COIN_SECONDS)?
     let minutes = load_bars(mut r, COIN_MINUTES)?
     let hours = load_bars(mut r, COIN_HOURS)?
-    let (wallets, who) = load_wallets(mut r, secret)?
+    let (wallets, who) = load_wallets(mut r, secret, version)?
     let trades = load_trades(mut r, wallets.len())?
+    let transfers = if version >= SAVE_VERSION { load_transfers(mut r, wallets.len())? } else { [] }
     if traded < trades.len() { return .None }
     .Some(Coin {
         mint, name: move name, symbol: move symbol, uri: move uri, maker, made, slot, quote, small, quote_small, supply,
         curve, for_sale, unsold, pool, bonded, mayhem, price, inside,
         seconds: move seconds, minutes: move minutes, hours: move hours,
-        wallets: move wallets, who: move who, holders, trades: move trades, traded, heard, whole, imagined,
+        wallets: move wallets, who: move who, holders, trades: move trades, transfers: move transfers, traded, heard, whole, imagined,
         parts: move parts, sides: move sides, moved, checked,
     })
 }

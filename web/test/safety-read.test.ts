@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { base58 } from "../src/lib/base58.ts";
+import type { ForensicsReport } from "../src/lib/forensics-read.ts";
 import {
   classifyLpLock,
   computeHolderConcentration,
@@ -585,4 +586,155 @@ test("scoreSafety computes deterministic scores, prioritizes bad risks, caps at 
       assert.equal(text.includes("rugcheck"), false);
     }
   }
+});
+
+function buildForensics(overrides: {
+  block0Bundlers?: { count: number; pct: number };
+  delayedBundlers?: { count: number; pct: number };
+  hiddenSplits?: { count: number; pct: number };
+  bridgeFunded?: { count: number; pct: number };
+  freshWallets?: { count: number; pct: number };
+  clusteredPct?: number;
+  clusterCount?: number;
+}): ForensicsReport {
+  const clusterCount = overrides.clusterCount ?? 0;
+  const clusters = Array.from({ length: clusterCount }, (_, idx) => ({
+    id: idx + 1,
+    kind: "funder" as const,
+    label: `Cluster ${idx + 1}`,
+    root: null,
+    wallets: [],
+    totalPct: clusterCount > 0 ? (overrides.clusteredPct ?? 0) / clusterCount : 0,
+    count: 2,
+  }));
+  const toBucket = (b?: { count: number; pct: number }) => ({
+    count: b?.count ?? 0,
+    pct: b?.pct ?? 0,
+    wallets: [],
+  });
+  return {
+    birthSlot: 310_000_000,
+    analyzedHolders: 25,
+    nodes: [],
+    edges: [],
+    clusters,
+    clusteredPct: overrides.clusteredPct ?? 0,
+    block0Bundlers: toBucket(overrides.block0Bundlers),
+    delayedBundlers: toBucket(overrides.delayedBundlers),
+    hiddenSplits: toBucket(overrides.hiddenSplits),
+    bridgeFunded: toBucket(overrides.bridgeFunded),
+    freshWallets: toBucket(overrides.freshWallets),
+  };
+}
+
+const CLEAN_BASE = {
+  mintable: false,
+  freezable: false,
+  mutable: false,
+  transferFeePct: null,
+  permanentDelegate: false,
+  transferHook: false,
+  locked: 100,
+  lockKind: "burned" as const,
+  top10Pct: 16,
+  top1Pct: 4,
+  devPct: 0,
+  snipersPct: 0,
+  lpMint: "EmEqUDRz18KPJuAVUB4oAYocB3b71SYzPt7wNc6w5Mvw",
+};
+
+test("scoreSafety scores block-0 bundlers, delayed bundlers, hidden splits, linked clusters, and bridge/fresh sybils", () => {
+  // Clean forensics below every threshold adds zero score and preserves the forensics payload.
+  const quietForensics = buildForensics({
+    block0Bundlers: { count: 1, pct: 3.5 },
+    delayedBundlers: { count: 1, pct: 4.0 },
+    hiddenSplits: { count: 1, pct: 2.0 },
+    bridgeFunded: { count: 1, pct: 2.5 },
+    freshWallets: { count: 2, pct: 6.0 },
+    clusteredPct: 8.0,
+    clusterCount: 1,
+  });
+  const quiet = scoreSafety({ ...CLEAN_BASE, forensics: quietForensics });
+  assert.equal(quiet.score, 0);
+  assert.deepEqual(quiet.risks, []);
+  assert.equal(quiet.forensics, quietForensics);
+
+  // Warning-tier thresholds for every forensics bucket.
+  const warnForensics = buildForensics({
+    block0Bundlers: { count: 3, pct: 11.5 }, // +15 warn
+    delayedBundlers: { count: 2, pct: 8.5 }, // +8 warn
+    hiddenSplits: { count: 2, pct: 6.2 }, // +15 warn
+    clusteredPct: 14.5, // +12 warn
+    clusterCount: 2,
+    bridgeFunded: { count: 2, pct: 5.5 }, // +10 warn
+    freshWallets: { count: 4, pct: 12.0 }, // +8 warn
+  });
+  const warned = scoreSafety({ ...CLEAN_BASE, forensics: warnForensics });
+  assert.equal(warned.score, 68);
+  assert.equal(warned.risks.length, 6);
+  assert.ok(warned.risks.every((r) => r.bad === false));
+  assert.ok(warned.risks.some((r) => r.name === "Launch bundle detected" && r.says.includes("3 block-0 wallets hold 11.5% of supply.")));
+  assert.ok(warned.risks.some((r) => r.name === "Direct transfer splits" && r.says.includes("2 wallets hold 6.2% received without buying.")));
+  assert.ok(warned.risks.some((r) => r.name === "Linked wallet clusters" && r.says.includes("2 connected groups hold 14.5% of supply.")));
+
+  // Severe-tier Block-0 bundlers + hidden transfer splits + linked cluster + bridge/CEX-washed fresh wallets.
+  const severeForensics = buildForensics({
+    block0Bundlers: { count: 6, pct: 24.5 }, // +30 bad
+    delayedBundlers: { count: 5, pct: 17.0 }, // +15 bad
+    hiddenSplits: { count: 4, pct: 15.8 }, // +30 bad
+    clusteredPct: 33.2, // +25 bad
+    clusterCount: 3,
+    bridgeFunded: { count: 4, pct: 12.5 }, // +20 bad
+    freshWallets: { count: 8, pct: 22.0 }, // +15 bad
+  });
+  const severe = scoreSafety({
+    ...CLEAN_BASE,
+    mintable: true, // +35 bad
+    locked: 0,
+    lockKind: "unlocked", // +25 bad
+    mutable: true, // +5 warn (should be pushed out by >8 bad risks)
+    forensics: severeForensics,
+  });
+  assert.equal(severe.score, 100);
+  assert.equal(severe.risks.length, 8);
+  assert.ok(severe.risks.every((r) => r.bad === true));
+  assert.equal(severe.risks[0].name, "Mint authority active");
+  assert.ok(severe.risks.some((r) => r.name === "Heavy launch bundle" && r.says === "6 block-0 wallets hold 24.5% of supply."));
+  assert.ok(severe.risks.some((r) => r.name === "Hidden transfer splits" && r.says === "4 zero-buy wallets hold 15.8% received by direct transfer."));
+  assert.ok(severe.risks.some((r) => r.name === "Large linked wallet cluster" && r.says === "3 connected groups hold 33.2% of supply."));
+  assert.ok(
+    severe.risks.some(
+      (r) =>
+        r.name === "Bridge / CEX-washed cluster" &&
+        r.says === "4 wallets funded via bridges or coordinated CEX withdrawals hold 12.5%.",
+    ),
+  );
+  assert.ok(
+    severe.risks.some(
+      (r) => r.name === "Fresh wallet concentration" && r.says === "8 wallets funded <24h before launch hold 22%.",
+    ),
+  );
+  assert.ok(severe.risks.some((r) => r.name === "Early sniper wave"));
+  assert.equal(severe.forensics, severeForensics);
+
+  // Singular wording check and omitted forensics returning null.
+  const singleBundle = scoreSafety({
+    ...CLEAN_BASE,
+    forensics: buildForensics({
+      block0Bundlers: { count: 1, pct: 21 },
+      hiddenSplits: { count: 1, pct: 13 },
+      clusteredPct: 26,
+      clusterCount: 1,
+      bridgeFunded: { count: 1, pct: 11 },
+      freshWallets: { count: 1, pct: 20 },
+    }),
+  });
+  assert.equal(singleBundle.score, 100);
+  assert.ok(singleBundle.risks.some((r) => r.says === "1 block-0 wallet holds 21% of supply."));
+  assert.ok(singleBundle.risks.some((r) => r.says === "1 zero-buy wallet holds 13% received by direct transfer."));
+  assert.ok(singleBundle.risks.some((r) => r.says === "1 connected group holds 26% of supply."));
+  assert.ok(singleBundle.risks.some((r) => r.says === "1 wallet funded via bridges or coordinated CEX withdrawals holds 11%."));
+  assert.ok(singleBundle.risks.some((r) => r.says === "1 wallet funded <24h before launch holds 20%."));
+
+  assert.equal(scoreSafety(CLEAN_BASE).forensics, null);
 });

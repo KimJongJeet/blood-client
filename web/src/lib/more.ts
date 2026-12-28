@@ -1,5 +1,15 @@
 "use client";
 
+import type {
+  ClusterKind,
+  ForensicsBucket,
+  ForensicsCluster,
+  ForensicsEdge,
+  ForensicsNode,
+  ForensicsReport,
+  FunderKind,
+  HolderRole,
+} from "./forensics-read";
 import type { Market } from "./market";
 import { isAddress, list, number, picture, record, share, text, whole } from "./market-read";
 import { type Maker, type Pools, readPools } from "./more-read";
@@ -27,10 +37,150 @@ export type SafetyReport = {
   snipersPct: number | null;
   lpMint: string | null;
   risks: SafetyRisk[];
+  forensics: ForensicsReport | null;
 };
 
 const LOCK_KINDS = new Set<NonNullable<SafetyReport["lockKind"]>>(["curve", "burned", "locked", "unlocked"]);
+const HOLDER_ROLES = new Set<HolderRole>(["creator", "bundler", "delayed", "hidden", "fresh", "bridge", "cluster"]);
+const CLUSTER_KINDS = new Set<ClusterKind>(["bundle", "transfer", "funder", "bridge"]);
+const FUNDER_KINDS = new Set<FunderKind>(["cex", "bridge", "mixer", "wallet"]);
 const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+function readForensicsBucket(raw: unknown): ForensicsBucket | null {
+  if (!isPlainObject(raw)) return null;
+  const pct = share(raw.pct);
+  const count = whole(raw.count);
+  if (pct === null || count === null) return null;
+  return {
+    count,
+    pct,
+    wallets: list(raw.wallets).filter(isAddress).slice(0, 80),
+  };
+}
+
+function readForensicsNode(raw: unknown): ForensicsNode | null {
+  if (!isPlainObject(raw)) return null;
+  const pct = share(raw.pct);
+  if (!isAddress(raw.address) || pct === null) return null;
+  const roles = list(raw.roles).filter(
+    (role): role is HolderRole => typeof role === "string" && HOLDER_ROLES.has(role as HolderRole),
+  );
+  const clusterId =
+    typeof raw.clusterId === "number" && Number.isInteger(raw.clusterId) && raw.clusterId >= 0
+      ? raw.clusterId
+      : null;
+  const funderKind =
+    typeof raw.funderKind === "string" && FUNDER_KINDS.has(raw.funderKind as FunderKind)
+      ? (raw.funderKind as FunderKind)
+      : null;
+  const fundedAt =
+    typeof raw.fundedAt === "number" && Number.isFinite(raw.fundedAt) && raw.fundedAt > 0
+      ? Math.floor(raw.fundedAt)
+      : null;
+  const slotDelta =
+    typeof raw.slotDelta === "number" && Number.isFinite(raw.slotDelta) && raw.slotDelta >= 0
+      ? Math.floor(raw.slotDelta)
+      : null;
+  return {
+    address: raw.address,
+    pct,
+    roles,
+    clusterId,
+    funder: isAddress(raw.funder) ? raw.funder : null,
+    funderLabel: typeof raw.funderLabel === "string" ? text(raw.funderLabel, 60) || null : null,
+    funderKind,
+    fundedAt,
+    slotDelta,
+    buys: whole(raw.buys) ?? 0,
+    receivedPct: share(raw.receivedPct) ?? 0,
+  };
+}
+
+function readForensicsEdge(raw: unknown): ForensicsEdge | null {
+  if (!isPlainObject(raw)) return null;
+  if (!isAddress(raw.from) || !isAddress(raw.to) || raw.from === raw.to) return null;
+  if (typeof raw.kind !== "string" || !CLUSTER_KINDS.has(raw.kind as ClusterKind)) return null;
+  return {
+    from: raw.from,
+    to: raw.to,
+    kind: raw.kind as ClusterKind,
+    label: text(raw.label, 80),
+  };
+}
+
+function readForensicsCluster(raw: unknown): ForensicsCluster | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.id !== "number" || !Number.isInteger(raw.id) || raw.id < 0) return null;
+  if (typeof raw.kind !== "string" || !CLUSTER_KINDS.has(raw.kind as ClusterKind)) return null;
+  const totalPct = share(raw.totalPct);
+  if (totalPct === null) return null;
+  const wallets = list(raw.wallets).filter(isAddress).slice(0, 80);
+  return {
+    id: raw.id,
+    kind: raw.kind as ClusterKind,
+    label: text(raw.label, 80),
+    root: isAddress(raw.root) ? raw.root : null,
+    wallets,
+    totalPct,
+    count: whole(raw.count) ?? wallets.length,
+  };
+}
+
+/** Validates and sanitizes an optional forensics payload so malformed JSON never crashes the UI. */
+function readForensicsReport(raw: unknown): ForensicsReport | null {
+  if (!isPlainObject(raw)) return null;
+  if (!Array.isArray(raw.nodes) || !Array.isArray(raw.edges) || !Array.isArray(raw.clusters)) return null;
+
+  const clusteredPct = share(raw.clusteredPct);
+  const block0Bundlers = readForensicsBucket(raw.block0Bundlers);
+  const delayedBundlers = readForensicsBucket(raw.delayedBundlers);
+  const hiddenSplits = readForensicsBucket(raw.hiddenSplits);
+  const freshWallets = readForensicsBucket(raw.freshWallets);
+  const bridgeFunded = readForensicsBucket(raw.bridgeFunded);
+  if (
+    clusteredPct === null ||
+    !block0Bundlers ||
+    !delayedBundlers ||
+    !hiddenSplits ||
+    !freshWallets ||
+    !bridgeFunded
+  ) {
+    return null;
+  }
+
+  const nodes = raw.nodes
+    .map(readForensicsNode)
+    .filter((node): node is ForensicsNode => node !== null)
+    .slice(0, 60);
+
+  const edges = raw.edges
+    .map(readForensicsEdge)
+    .filter((edge): edge is ForensicsEdge => edge !== null)
+    .slice(0, 120);
+
+  const clusters = raw.clusters
+    .map(readForensicsCluster)
+    .filter((cluster): cluster is ForensicsCluster => cluster !== null)
+    .slice(0, 24);
+
+  const birthSlotRaw = number(raw.birthSlot, 1);
+
+  return {
+    birthSlot: birthSlotRaw !== null ? Math.floor(birthSlotRaw) : null,
+    analyzedHolders: whole(raw.analyzedHolders) ?? nodes.length,
+    block0Bundlers,
+    delayedBundlers,
+    hiddenSplits,
+    freshWallets,
+    bridgeFunded,
+    clusteredPct,
+    clusters,
+    nodes,
+    edges,
+  };
+}
 
 /** Parses an on-chain safety report returned by `/api/safety/[mint]`. */
 export function readSafetyReport(raw: unknown): SafetyReport | null {
@@ -65,6 +215,7 @@ export function readSafetyReport(raw: unknown): SafetyReport | null {
     snipersPct: share(data.snipersPct),
     lpMint: isAddress(data.lpMint) ? data.lpMint : null,
     risks,
+    forensics: readForensicsReport(data.forensics),
   };
 }
 

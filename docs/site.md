@@ -73,10 +73,10 @@ The browser never talks to the node or to the RPC. That keeps the RPC's key on t
 | `/api/nodes` | The list of nodes. It is long, so it has a route of its own | 10 s |
 | `/api/coins` | The new coins. The node sends up to 300; this passes on the newest 100 and up to 80 older ones, and cleans their names | 2 s |
 | `/api/coins/[mint]` | One coin and the last 60 transactions that name it | 2 s |
-| `/api/market/[...path]` | Live prices, volume, trades, holders, top traders, multi-DEX pools, creator stats, candles and SOL/USD price computed in Blood by `svm/` behind the node's pipe | 2–30 s |
+| `/api/market/[...path]` | Live prices, volume, trades, holders, top traders, holder transfer forensics, multi-DEX pools, creator stats, candles and SOL/USD price computed in Blood by `svm/` behind the node's pipe | 2–30 s |
 | `/api/replay` | Sanitized live status of the Blood sBPF replay engine (`blocks`, `passed`, `trades`, `coins`, `venues`, latency, Pyth SOL/USD) and the newest priced coins | 1 s |
 | `/api/about/[mint]` | Token name, symbol, description, image and social links from our Blood node or on-chain Token-2022/Metaplex metadata, fetching off-chain JSON only from allow-listed public IPFS/Arweave gateways | 1 hour (1 min degraded, 30 s missing) |
-| `/api/safety/[mint]` | On-chain token safety report: mint/freeze authority, Token-2022 extensions, metadata mutability, holder concentration, LP burn/lock percentage and 0–100 risk score | 30 s |
+| `/api/safety/[mint]` | On-chain token safety and holder forensics report: Block-0/delayed bundlers, hidden transfer splits, linked wallet clusters, bridge/CEX/mixer funding graph, mint/freeze authority, Token-2022 extensions, metadata mutability, LP burn/lock percentage and 0–100 risk score | 30 s |
 | `/api/maker/[wallet]` | Creator launch history (total launches, bonded count, past 7 days, top coins) from our Blood node and on-chain pump.fun history | 30 s |
 | `/api/launch-curve/[mint]` | An active Raydium LaunchLab or Meteora DBC bonding curve for a token mint, with everything the browser needs to quote and build a swap | 1 s |
 | `/api/coin` | Whether the project's coin is out, and its price | 5 s, 2 s before it is out |
@@ -128,7 +128,7 @@ The node finds these by itself, in the blocks:
 
 It follows 2,000 coins. A "buy" is one that was sent. The node does not run transactions yet, so it cannot say whether it went through.
 
-Price, volume, trades, holders, top traders, multi-DEX pools (pump.fun, PumpSwap, Raydium AMM v4/CPMM, Meteora DAMM v2) and candles for tracked coins come straight from our Blood transaction runtime (`svm/`, persisted across restarts in `BLOODMK1` v2 snapshots when `MARKET_STATE` is set) via `/api/market/[...path]`. Descriptions, images and social links resolve from our Blood node and on-chain metadata via `/api/about/[mint]`, token safety checks (mint/freeze authority, Token-2022 extensions, metadata mutability, holder concentration and LP burn/lock) run on-chain via `/api/safety/[mint]`, and creator launch histories resolve from our Blood node and on-chain history via `/api/maker/[wallet]`. Older coins predating tracked history or pools not yet replayed in `svm/` still fall back to public market data until full replay replaces them.
+Price, volume, trades, holders, top traders, direct holder transfer forensics, multi-DEX pools (pump.fun, PumpSwap, Raydium AMM v4/CPMM, Meteora DAMM v2) and candles for tracked coins come straight from our Blood transaction runtime (`svm/`, persisted across restarts in `BLOODMK1` v3 snapshots when `MARKET_STATE` is set) via `/api/market/[...path]`. Descriptions, images and social links resolve from our Blood node and on-chain metadata via `/api/about/[mint]`, token safety and interactive holder cluster forensics (Block-0 bundlers, hidden splits, funding clusters, CEX/bridge/mixer tags, authorities, Token-2022 extensions and LP burn/lock) run via `/api/safety/[mint]`, and creator launch histories resolve from our Blood node and on-chain history via `/api/maker/[wallet]`. Older coins predating tracked history or pools not yet replayed in `svm/` still fall back to public market data until full replay replaces them.
 
 The list has a tab with the coins you gave a star. They stay in your browser. Its other tabs, sorting and filters stand in the address, so a link shows the same list.
 

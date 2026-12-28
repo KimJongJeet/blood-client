@@ -1,4 +1,5 @@
 import { base58 } from "./base58.ts";
+import type { ForensicsReport } from "./forensics-read.ts";
 
 // Pure on-chain safety decoder, LP lock classifier, holder concentration analyzer, and risk scorer.
 // Runs in Node tests and server routes alike without server-only or @solana/web3.js dependencies.
@@ -21,6 +22,7 @@ export type SafetyReport = {
   snipersPct: number | null;
   lpMint: string | null;
   risks: SafetyRisk[];
+  forensics: ForensicsReport | null;
 };
 
 export type MintSafety = {
@@ -118,7 +120,10 @@ export type SafetyScoreInput = {
   devPct: number | null;
   snipersPct: number | null;
   lpMint: string | null;
+  forensics?: ForensicsReport | null;
 };
+
+export type ScoreSafetyInput = SafetyScoreInput;
 
 export const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 export const TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -652,6 +657,117 @@ export function scoreSafety(input: SafetyScoreInput): SafetyReport {
     add(8, false, "Sniper holdings", `Early snipers hold ${formatPct(snipersPct)}% of supply.`);
   }
 
+  const forensics = input.forensics ?? null;
+  if (forensics) {
+    const block0Pct = roundPct(forensics.block0Bundlers.pct);
+    const block0Count = forensics.block0Bundlers.count;
+    if (block0Pct >= 20) {
+      add(
+        30,
+        true,
+        "Heavy launch bundle",
+        `${block0Count} block-0 ${block0Count === 1 ? "wallet holds" : "wallets hold"} ${formatPct(block0Pct)}% of supply.`,
+      );
+    } else if (block0Pct >= 8) {
+      add(
+        15,
+        false,
+        "Launch bundle detected",
+        `${block0Count} block-0 ${block0Count === 1 ? "wallet holds" : "wallets hold"} ${formatPct(block0Pct)}% of supply.`,
+      );
+    }
+
+    const delayedPct = roundPct(forensics.delayedBundlers.pct);
+    const delayedCount = forensics.delayedBundlers.count;
+    if (delayedPct >= 15) {
+      add(
+        15,
+        true,
+        "Early sniper wave",
+        `${delayedCount} early launch ${delayedCount === 1 ? "wallet holds" : "wallets hold"} ${formatPct(delayedPct)}% of supply.`,
+      );
+    } else if (delayedPct >= 6) {
+      add(
+        8,
+        false,
+        "Delayed launch buyers",
+        `${delayedCount} early launch ${delayedCount === 1 ? "wallet holds" : "wallets hold"} ${formatPct(delayedPct)}% of supply.`,
+      );
+    }
+
+    const hiddenPct = roundPct(forensics.hiddenSplits.pct);
+    const hiddenCount = forensics.hiddenSplits.count;
+    if (hiddenPct >= 12) {
+      add(
+        30,
+        true,
+        "Hidden transfer splits",
+        `${hiddenCount} zero-buy ${hiddenCount === 1 ? "wallet holds" : "wallets hold"} ${formatPct(hiddenPct)}% received by direct transfer.`,
+      );
+    } else if (hiddenPct >= 4) {
+      add(
+        15,
+        false,
+        "Direct transfer splits",
+        `${hiddenCount} ${hiddenCount === 1 ? "wallet holds" : "wallets hold"} ${formatPct(hiddenPct)}% received without buying.`,
+      );
+    }
+
+    const clusteredPct = roundPct(forensics.clusteredPct);
+    const clusterCount = forensics.clusters.length;
+    if (clusteredPct >= 25) {
+      add(
+        25,
+        true,
+        "Large linked wallet cluster",
+        `${clusterCount} connected ${clusterCount === 1 ? "group holds" : "groups hold"} ${formatPct(clusteredPct)}% of supply.`,
+      );
+    } else if (clusteredPct >= 12) {
+      add(
+        12,
+        false,
+        "Linked wallet clusters",
+        `${clusterCount} connected ${clusterCount === 1 ? "group holds" : "groups hold"} ${formatPct(clusteredPct)}% of supply.`,
+      );
+    }
+
+    const bridgePct = roundPct(forensics.bridgeFunded.pct);
+    const bridgeCount = forensics.bridgeFunded.count;
+    if (bridgePct >= 10) {
+      add(
+        20,
+        true,
+        "Bridge / CEX-washed cluster",
+        `${bridgeCount} ${bridgeCount === 1 ? "wallet" : "wallets"} funded via bridges or coordinated CEX withdrawals ${bridgeCount === 1 ? "holds" : "hold"} ${formatPct(bridgePct)}%.`,
+      );
+    } else if (bridgePct >= 4) {
+      add(
+        10,
+        false,
+        "Bridge / CEX-funded wallets",
+        `${bridgeCount} ${bridgeCount === 1 ? "wallet" : "wallets"} funded via bridges or coordinated CEX withdrawals ${bridgeCount === 1 ? "holds" : "hold"} ${formatPct(bridgePct)}%.`,
+      );
+    }
+
+    const freshPct = roundPct(forensics.freshWallets.pct);
+    const freshCount = forensics.freshWallets.count;
+    if (freshPct >= 20) {
+      add(
+        15,
+        true,
+        "Fresh wallet concentration",
+        `${freshCount} ${freshCount === 1 ? "wallet" : "wallets"} funded <24h before launch ${freshCount === 1 ? "holds" : "hold"} ${formatPct(freshPct)}%.`,
+      );
+    } else if (freshPct >= 10) {
+      add(
+        8,
+        false,
+        "Fresh launch wallets",
+        `${freshCount} ${freshCount === 1 ? "wallet" : "wallets"} funded <24h before launch ${freshCount === 1 ? "holds" : "hold"} ${formatPct(freshPct)}%.`,
+      );
+    }
+  }
+
   if (input.mutable === true) {
     add(5, false, "Metadata is mutable", "The update authority can still change the token name, logo or links.");
   }
@@ -678,5 +794,6 @@ export function scoreSafety(input: SafetyScoreInput): SafetyReport {
     snipersPct,
     lpMint: input.lpMint,
     risks: items.slice(0, 8).map(({ name, says, bad }) => ({ name, says, bad })),
+    forensics,
   };
 }

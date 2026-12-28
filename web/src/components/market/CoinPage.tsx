@@ -1,13 +1,13 @@
 "use client";
 
 import { ArrowLeft } from "@phosphor-icons/react";
-import { useEffect, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { DROP } from "@/lib/art";
 import { plain } from "@/lib/format";
 import type { LaunchPage } from "@/lib/launch";
 import { type Market, useMarket, useSol } from "@/lib/market";
 import { price } from "@/lib/money";
-import { usePoolsOf } from "@/lib/more";
+import { type SafetyReport, useChecked, usePoolsOf } from "@/lib/more";
 import type { Pools as AllPools } from "@/lib/more-read";
 import type { Token } from "@/lib/token";
 import { useTrades } from "@/lib/trades";
@@ -15,6 +15,7 @@ import { ButtonLink } from "../Button";
 import { Pixels } from "../Pixels";
 import { SwapCard } from "../trade/SwapCard";
 import { Chart } from "./Chart";
+import { ClusterMap, EMPTY_FORENSICS } from "./ClusterMap";
 import { Figures } from "./Figures";
 import { Head } from "./Head";
 import { Holders } from "./Holders";
@@ -34,8 +35,17 @@ export function CoinPage({ mint }: { mint: string }) {
   const sol = useSol();
   const place = usePlace(mint);
   const pools = usePoolsOf(mint);
+  const safety = useChecked(mint);
+  const [tab, setTab] = useState<Tab>("trades");
+  const tablesRef = useRef<HTMLElement>(null);
   const symbol = plain(market?.symbol ?? token?.symbol ?? "", 20);
   useTitle(symbol && market?.price != null ? `${symbol} ${price(market.price)}, Blood Client` : null);
+
+  const openClusters = () => {
+    setTab("clusters");
+    const reduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    tablesRef.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+  };
 
   if (token === null && !market) return <NoCoin mint={mint} />;
   return (
@@ -50,41 +60,71 @@ export function CoinPage({ mint }: { mint: string }) {
           <div className="min-w-0 max-xl:[grid-area:swap] [&_.figures]:!text-[26px] [&>div]:rounded-[20px] [&>div]:border [&>div]:border-white/10 [&>div]:shadow-none">
             {token ? <SwapCard receive={token} /> : <div className="h-[525px] bg-panel sm:h-[539px]" />}
           </div>
-          <div className="min-w-0 max-xl:[grid-area:safety]"><Safety mint={mint} market={market} /></div>
+          <div className="min-w-0 max-xl:[grid-area:safety]"><Safety mint={mint} market={market} onOpenClusters={openClusters} /></div>
           <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4 max-xl:[grid-area:info]">
             <Info mint={mint} market={market} place={place} />
             <About mint={mint} name={symbol} />
             <Before mint={mint} maker={market?.maker ?? null} />
           </div>
         </div>
-        <Tables mint={mint} market={market} pools={pools} />
+        <Tables mint={mint} market={market} pools={pools} safety={safety} tab={tab} onTab={setTab} sectionRef={tablesRef} />
       </div>
       <p className="mt-4 text-[14px] text-white/50">What stands under “In the blocks” is read by our own node, without an RPC.</p>
     </main>
   );
 }
 
-const TABS = [["trades", "Trades"], ["traders", "Top traders"], ["holders", "Holders"], ["pools", "Pools"], ["blocks", "In the blocks"]] as const;
+const TABS = [
+  ["trades", "Trades"],
+  ["traders", "Top traders"],
+  ["holders", "Holders"],
+  ["clusters", "Clusters"],
+  ["pools", "Pools"],
+  ["blocks", "In the blocks"],
+] as const;
 type Tab = (typeof TABS)[number][0];
 
-function Tables({ mint, market, pools }: { mint: string; market: Market | null; pools: AllPools | null }) {
-  const [tab, setTab] = useState<Tab>("trades");
+function Tables({
+  mint,
+  market,
+  pools,
+  safety,
+  tab,
+  onTab,
+  sectionRef,
+}: {
+  mint: string;
+  market: Market | null;
+  pools: AllPools | null;
+  safety: SafetyReport | null;
+  tab: Tab;
+  onTab: (tab: Tab) => void;
+  sectionRef: RefObject<HTMLElement | null>;
+}) {
   const [kind, setKind] = useState(EVERY);
   const [who, setWho] = useState<string | null>(null);
   const page = useTrades(mint);
-  const counts: Partial<Record<Tab, number | null>> = { holders: market?.holders, pools: pools?.pools.length };
+  const counts: Partial<Record<Tab, number | null>> = {
+    holders: market?.holders,
+    clusters: safety?.forensics?.clusters.length || null,
+    pools: pools?.pools.length,
+  };
   /** All that one wallet did with the coin. */
   const show = (wallet: string) => {
     setWho(wallet);
     setKind(EVERY);
-    setTab("trades");
+    onTab("trades");
   };
   return (
-    <section aria-label="Trades and holders" className="card flex h-[560px] min-w-0 flex-col overflow-hidden [grid-area:tables] sm:h-[640px] xl:h-auto xl:min-h-[640px]">
+    <section
+      ref={sectionRef}
+      aria-label="Trades and holders"
+      className="card flex h-[560px] min-w-0 scroll-mt-4 flex-col overflow-hidden [grid-area:tables] sm:h-[640px] xl:h-auto xl:min-h-[640px]"
+    >
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-white/10 p-2.5">
         <div className="flex max-w-full gap-0.5 overflow-x-auto rounded-[11px] bg-white/[0.08] p-1 [scrollbar-width:none]">
           {TABS.map(([id, name]) => (
-            <button key={id} type="button" onClick={() => setTab(id)} aria-pressed={id === tab} className={`h-9 shrink-0 whitespace-nowrap rounded-[8px] max-sm:!px-2.5 max-sm:!text-[14px] px-3 text-[15px] font-semibold transition-colors sm:px-3.5 ${id === tab ? "bg-blood text-white" : "text-white/70 hover:text-white"}`}>
+            <button key={id} type="button" onClick={() => onTab(id)} aria-pressed={id === tab} className={`h-9 shrink-0 whitespace-nowrap rounded-[8px] max-sm:!px-2.5 max-sm:!text-[14px] px-3 text-[15px] font-semibold transition-colors sm:px-3.5 ${id === tab ? "bg-blood text-white" : "text-white/70 hover:text-white"}`}>
               {name}
               {counts[id] != null && <span className="ml-1.5 font-medium tabular-nums opacity-75 max-sm:hidden">{many(counts[id])}</span>}
             </button>
@@ -95,6 +135,11 @@ function Tables({ mint, market, pools }: { mint: string; market: Market | null; 
       {tab === "trades" && <Trades mint={mint} page={page} market={market} kind={kind} who={who} onWho={setWho} />}
       {tab === "traders" && <Traders mint={mint} market={market} onPick={show} />}
       {tab === "holders" && <Holders mint={mint} market={market} onPick={show} />}
+      {tab === "clusters" && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-width:thin] lg:overflow-hidden">
+          <ClusterMap report={safety ? (safety.forensics ?? EMPTY_FORENSICS) : null} onPick={show} />
+        </div>
+      )}
       {tab === "pools" && <Pools all={pools} market={market} />}
       {tab === "blocks" && <div className="min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]"><Tape mint={mint} /></div>}
     </section>
@@ -116,11 +161,11 @@ export function NoCoin({ mint }: { mint?: string }) {
   );
 }
 
-/** How long Jupiter has before our own server is asked for the coin. */
+/** How long the market feed has before our own server is asked for the coin. */
 const PATIENCE = 900;
 
-/** The coin as the swap needs it: from Jupiter, or from our server, which can read it from the chain. Undefined while it is
- *  looked up, null when there is none at this address. */
+/** The coin as the swap needs it: from the market feed, or from our server, which can read it from the chain. Undefined while
+ *  it is looked up, null when there is none at this address. */
 function useToken(mint: string, market: Market | null): Token | null | undefined {
   const [token, setToken] = useState<Token | null>();
   const known = market?.newer !== undefined;

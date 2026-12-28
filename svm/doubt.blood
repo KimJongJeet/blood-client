@@ -778,7 +778,7 @@ priv fn Live.adopt(mut l: Live, mint: Key, doubts: Vec<Doubt>, slot: u64) -> Vec
         mint, name: words.0, symbol: words.1, uri: words.2, maker: key_at(a.data, 49), made, slot: born, quote, small, quote_small,
         supply: std.bytes.load_u64_le(m.data, 36), curve, for_sale: COIN_FOR_SALE, unsold: if done { 0 } else { less(left, COIN_FOR_SALE) },
         pool: .None, bonded: 0, mayhem, price: 0.0, inside: 0.0, seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(l.market.secret),
-        holders: 0, trades: [], traded: 0, heard: if doubts.len() > 0 { doubts[0].at } else { 0 }, whole: made > 0, imagined: 0, parts: [], sides: [], moved: l.market.slot, checked: 0,
+        holders: 0, trades: [], transfers: [], traded: 0, heard: if doubts.len() > 0 { doubts[0].at } else { 0 }, whole: made > 0, imagined: 0, parts: [], sides: [], moved: l.market.slot, checked: 0,
     }
     if done { c.pool = .Some(pool_of(mint, quote)) }
     c.find_parts(l.bank.store, m.owner)

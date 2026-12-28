@@ -31,6 +31,7 @@ function target(segments: string[]): { path: string; seconds: number } | null {
   if (what === "about" && segments.length === 2) return { path: `/market/about/${a}`, seconds: 30 };
   if (what === "pools" && segments.length === 2) return { path: `/market/pools/${a}`, seconds: 5 };
   if (what === "maker" && segments.length === 2) return { path: `/market/maker/${a}`, seconds: 15 };
+  if (what === "forensics" && segments.length === 2) return { path: `/market/forensics/${a}`, seconds: 5 };
   if (what === "trades" && (segments.length === 2 || (segments.length === 3 && DIGITS.test(b)))) {
     return { path: b ? `/market/trades/${a}/${b}` : `/market/trades/${a}`, seconds: 2 };
   }
