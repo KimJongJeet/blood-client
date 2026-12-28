@@ -1,3 +1,4 @@
+import { aboutOf } from "@/lib/about-server";
 import { COIN } from "@/lib/addresses";
 import type { Bank } from "@/lib/bank-types";
 import type { Coin } from "@/lib/coin";
@@ -50,11 +51,13 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
     const market = readCoins(JSON.parse(body))?.coins.find(({ market }) => market.mint === MINT)?.market;
     if (!market) return;
     const bonded = Boolean(market.bonded || market.pool);
+    const cachedImage = last?.mint === MINT ? last.image : null;
+    const image = cachedImage ?? (await aboutOf(MINT).then((about) => about?.image ?? null, () => null));
     return {
       mint: MINT,
       name: market.name,
       symbol: market.symbol,
-      image: last?.mint === MINT ? last.image : null,
+      image,
       price: amount(market.price),
       cap: amount(market.cap),
       stage: bonded ? "pool" : "curve",

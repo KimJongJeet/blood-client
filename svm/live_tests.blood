@@ -505,7 +505,7 @@ test "corrupted or truncated market snapshots are cleanly refused" {
     assert Market.restore(bad_magic, key_seed) is .None
 
     // Wrong version.
-    for v in [0u32, 2, 99] {
+    for v in [0u32, 3, 99] {
         let bad_ver = snap.clone()
         patch_u32_le(mut bad_ver, 8, v)
         assert Market.restore(bad_ver, key_seed) is .None
@@ -584,8 +584,8 @@ test "corrupted or truncated market snapshots are cleanly refused" {
     bad_pool_tag[pool_tag_off] = 2
     assert Market.restore(bad_pool_tag, key_seed) is .None
 
-    // Out-of-bounds CoinTrade.who sits at the very last 4 bytes of this 1-trade snapshot.
-    let trade_who_off = snap.len() - 4
+    // Out-of-bounds CoinTrade.who sits 4 bytes before the trailing v2 venues_len (u32 = 0).
+    let trade_who_off = snap.len() - 8
     assert std.bytes.load_u32_le(snap, trade_who_off) == 0
     let bad_who = snap.clone()
     patch_u32_le(mut bad_who, trade_who_off, 1)
@@ -684,4 +684,587 @@ test "snapshot and restore of 200 synthetic coins stay well under 50ms" {
     }
     assert restored.coins.len() == 200 && restored.trades == l.market.trades
     assert t2 - t0 < 50_000_000
+}
+
+/// Helper: writes an SPL mint account with `supply` and `decimals` into `store`.
+priv fn put_spl_mint(mut store: Store, mint: Key, supply: u64, decimals: u8) {
+    let data = Vec.zeroed_u8(82)
+    data.put_u64_le(36, supply)
+    data[44] = decimals
+    data[45] = 1
+    store.put(mint, Account { owner: TOKEN, lamports: 1_461_600, data: move data, executable: false })
+}
+
+/// Helper: writes an SPL token vault account into `store`.
+priv fn put_spl_vault(mut store: Store, vault: Key, mint: Key, owner: Key, amount: u64) {
+    let data = Vec.zeroed_u8(165)
+    Vec.copy_from_slice(mut data, 0, mint.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 32, owner.bytes, 0, 32)
+    data.put_u64_le(64, amount)
+    data[108] = 1
+    store.put(vault, Account { owner: TOKEN, lamports: 2_039_280, data: move data, executable: false })
+}
+
+/// Helper: builds a synthetic Raydium AMM v4 pool account (752 bytes).
+priv fn put_raydium_v4_pool(
+    mut store: Store,
+    pool: Key,
+    status: u64,
+    mint_a: Key,
+    mint_b: Key,
+    vault_a: Key,
+    vault_b: Key,
+    fee_a: u64,
+    fee_b: u64,
+    open_time: u64,
+) {
+    let data = Vec.zeroed_u8(752)
+    data.put_u64_le(0, status)
+    data.put_u64_le(32, 6)
+    data.put_u64_le(40, 9)
+    data.put_u64_le(192, fee_a)
+    data.put_u64_le(200, fee_b)
+    data.put_u64_le(224, open_time)
+    Vec.copy_from_slice(mut data, 336, vault_a.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 368, vault_b.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 400, mint_a.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 432, mint_b.bytes, 0, 32)
+    store.put(pool, Account { owner: RAYDIUM_V4, lamports: 6_124_800, data: move data, executable: false })
+}
+
+/// Helper: builds a synthetic Raydium CPMM pool account (637 bytes).
+priv fn put_raydium_cpmm_pool(
+    mut store: Store,
+    pool: Key,
+    status: u8,
+    mint_a: Key,
+    mint_b: Key,
+    vault_a: Key,
+    vault_b: Key,
+    owed_a: (u64, u64, u64),
+    owed_b: (u64, u64, u64),
+    open_time: u64,
+) {
+    let data = Vec.zeroed_u8(637)
+    Vec.copy_from_slice(mut data, 72, vault_a.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 104, vault_b.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 168, mint_a.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 200, mint_b.bytes, 0, 32)
+    data[329] = status
+    data.put_u64_le(341, owed_a.0)
+    data.put_u64_le(349, owed_b.0)
+    data.put_u64_le(357, owed_a.1)
+    data.put_u64_le(365, owed_b.1)
+    data.put_u64_le(373, open_time)
+    data.put_u64_le(397, owed_a.2)
+    data.put_u64_le(405, owed_b.2)
+    store.put(pool, Account { owner: RAYDIUM_CPMM, lamports: 5_324_160, data: move data, executable: false })
+}
+
+/// Helper: builds a synthetic Meteora DAMM v2 pool account (1112 bytes).
+priv fn put_meteora_damm_pool(
+    mut store: Store,
+    pool: Key,
+    mode: u8,
+    mint_a: Key,
+    mint_b: Key,
+    vault_a: Key,
+    vault_b: Key,
+    liq_lo: u64,
+    liq_hi: u64,
+    sp_lo: u64,
+    sp_hi: u64,
+    res_a: u64,
+    res_b: u64,
+    act_type: u8,
+    act_point: u64,
+) {
+    let data = Vec.zeroed_u8(1112)
+    Vec.copy_from_slice(mut data, 168, mint_a.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 200, mint_b.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 232, vault_a.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 264, vault_b.bytes, 0, 32)
+    data.put_u64_le(360, liq_lo)
+    data.put_u64_le(368, liq_hi)
+    data.put_u64_le(456, sp_lo)
+    data.put_u64_le(464, sp_hi)
+    data.put_u64_le(472, act_point)
+    data[480] = act_type
+    data[481] = 0
+    data[484] = mode
+    data.put_u64_le(680, res_a)
+    data.put_u64_le(688, res_b)
+    store.put(pool, Account { owner: METEORA_DAMM, lamports: 8_624_640, data: move data, executable: false })
+}
+
+test "Raydium AMM v4 pool swap indexes exact price, liquidity, 24h volume, and non-pump coin pages" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    let (mint, pool, va, vb, trader, trader_ata) = (who(50), who(51), who(52), who(53), who(54), who(55))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000, 6)
+    // Vault balances include protocol fees owed (fee_a = 100k tokens raw, fee_b = 1 SOL raw).
+    // Net reserves after subtracting fees: 1,000,000 base tokens and 50 SOL -> price = 0.00005 SOL = $0.005, TVL = $10,000.
+    put_spl_vault(mut l.bank.store, va, mint, pool, 1_000_100_000_000)
+    put_spl_vault(mut l.bank.store, vb, WRAPPED, pool, 51_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, pool, 6, mint, WRAPPED, va, vb, 100_000_000, 1_000_000_000, 1_799_990_000)
+
+    // Buy swap: 5 SOL enters quote vault, 100,000 base tokens leave base vault.
+    let holdings: Vec<Holding> = [
+        Holding { account: va, mint, owner: pool, before: 1_100_100_000_000, after: 1_000_100_000_000 },
+        Holding { account: vb, mint: WRAPPED, owner: pool, before: 46_000_000_000, after: 51_000_000_000 },
+        Holding { account: trader_ata, mint, owner: trader, before: 0, after: 100_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [trader, RAYDIUM_V4, pool, va, vb, trader_ata], holdings, [11; 64])
+
+    assert l.market.venues.pools.len() == 1
+    let vp_idx = l.market.venues.find_pool(pool) ?? NO_PLACE
+    assert vp_idx != NO_PLACE
+    let vp: view VenuePool = l.market.venues.pools[vp_idx]
+    assert vp.kind == VENUE_RAYDIUM_V4 && vp.base == mint && vp.quote == WRAPPED
+    assert near(vp.price, 0.000_05) && near(l.market.venue_liq_usd(vp), 10_000.0)
+    let st = vp.stats_24h(l.market.now)
+    assert near(st.volume_usd, 500.0) && st.trades == 1
+
+    // Non-pump coin should also exist in Market.coins with whole == false, serving /market/of, /trades, /candles, and /pools.
+    let cplace = l.market.find(mint) ?? NO_PLACE
+    assert cplace != NO_PLACE && !l.market.coins[cplace].whole && l.market.coins[cplace].curve == SYSTEM
+    assert near(l.market.coins[cplace].price, 0.000_05) && l.market.coins[cplace].traded == 1
+    // SYSTEM must never pollute Market.spots.
+    assert !l.market.spots.contains(SYSTEM)
+
+    let mtext = mint.text()
+    let pools_json = paged(l, "/market/pools/$mtext")
+    assert pools_json.contains("\"${pool.text()}\",\"Raydium\",\"SOL\",10000.0,500.0,1,0.0,1799990000")
+    assert !pools_json.contains("pump.fun curve")
+    assert paged(l, "/market/of/$mtext").contains(mtext)
+    assert paged(l, "/market/trades/$mtext").contains(trader.text()) && paged(l, "/market/trades/$mtext").contains("\"whole\":0")
+    assert paged(l, "/market/candles/$mtext/60/10").contains("\"candles\":[[")
+}
+
+test "Raydium CPMM pool swap handles USDC quote, reversed mint order, all three fee offsets, and disabled status" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    let (mint, pool, va, vb, trader, bad_pool) = (who(60), who(61), who(62), who(63), who(64), who(65))
+    put_spl_mint(mut l.bank.store, mint, 10_000_000_000_000, 6)
+    // Put USDC as token_0 (mint_a) and base token as token_1 (mint_b) to verify reversed mint ordering!
+    // Vault A (USDC): 25,060 USDC raw; fees owed = 10 + 20 + 30 = 60 USDC -> net = 25,000 USDC.
+    // Vault B (base): 50,015 tokens raw; fees owed = 5 + 5 + 5 = 15 tokens -> net = 50,000 tokens.
+    // Price = 25,000 / 50,000 = $0.50 per token; TVL = $50,000.
+    put_spl_vault(mut l.bank.store, va, USDC, pool, 25_060_000_000)
+    put_spl_vault(mut l.bank.store, vb, mint, pool, 50_015_000_000)
+    put_raydium_cpmm_pool(
+        mut l.bank.store, pool, 0, USDC, mint, va, vb,
+        (10_000_000, 20_000_000, 30_000_000),
+        (5_000_000, 5_000_000, 5_000_000),
+        1_799_950_000,
+    )
+    // Disabled pool (status bit 4 set) must be ignored.
+    put_raydium_cpmm_pool(
+        mut l.bank.store, bad_pool, 4, USDC, mint, va, vb,
+        (0, 0, 0), (0, 0, 0), 1_799_950_000,
+    )
+
+    // Sell swap: 1,000 base enters vault B, 500 USDC leaves vault A.
+    let holdings: Vec<Holding> = [
+        Holding { account: va, mint: USDC, owner: pool, before: 25_560_000_000, after: 25_060_000_000 },
+        Holding { account: vb, mint, owner: pool, before: 49_015_000_000, after: 50_015_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [trader, RAYDIUM_CPMM, pool, bad_pool, va, vb], holdings, [12; 64])
+
+    assert l.market.venues.pools.len() == 1 && l.market.venues.find_pool(bad_pool) is .None
+    let idx = l.market.venues.find_pool(pool) ?? NO_PLACE
+    assert idx != NO_PLACE
+    let vp: view VenuePool = l.market.venues.pools[idx]
+    assert vp.kind == VENUE_RAYDIUM_CPMM && vp.base == mint && vp.quote == USDC
+    assert near(vp.price, 0.5) && near(l.market.venue_liq_usd(vp), 50_000.0)
+    let st = vp.stats_24h(l.market.now)
+    assert near(st.volume_usd, 500.0) && st.trades == 1
+
+    let mtext = mint.text()
+    let pools_json = paged(l, "/market/pools/$mtext")
+    assert pools_json.contains("\"${pool.text()}\",\"Raydium CPMM\",\"USDC\",50000.0,500.0,1,0.0,1799950000")
+}
+
+test "Meteora DAMM v2 handles both mode 2 constant product and concentrated sqrt_price pools" {
+    let l = calm_live()
+    l.market.sol = 100.0
+
+    // Pool 1: mode == 2 (constant product reserves at offsets 680 and 688).
+    // 200,000 base (6 dec) and 40 SOL (9 dec) -> price = 0.0002 SOL ($0.02), TVL = $8,000.
+    let (mint1, pool1, va1, vb1, trader) = (who(70), who(71), who(72), who(73), who(74))
+    put_spl_mint(mut l.bank.store, mint1, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, va1, mint1, pool1, 200_000_000_000)
+    put_spl_vault(mut l.bank.store, vb1, WRAPPED, pool1, 40_000_000_000)
+    put_meteora_damm_pool(
+        mut l.bank.store, pool1, 2, mint1, WRAPPED, va1, vb1,
+        0, 0, 0, 0, 200_000_000_000, 40_000_000_000, 1, 1_799_900_000,
+    )
+    let h1: Vec<Holding> = [
+        Holding { account: va1, mint: mint1, owner: pool1, before: 210_000_000_000, after: 200_000_000_000 },
+        Holding { account: vb1, mint: WRAPPED, owner: pool1, before: 38_000_000_000, after: 40_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [trader, METEORA_DAMM, pool1, va1, vb1], h1, [13; 64])
+
+    // Second swap 10s later shifts price up 25% (reserves 160,000 base, 40 SOL -> price = 0.00025 SOL).
+    l.market.now += 10
+    put_meteora_damm_pool(
+        mut l.bank.store, pool1, 2, mint1, WRAPPED, va1, vb1,
+        0, 0, 0, 0, 160_000_000_000, 40_000_000_000, 1, 1_799_900_000,
+    )
+    let h1b: Vec<Holding> = [
+        Holding { account: va1, mint: mint1, owner: pool1, before: 200_000_000_000, after: 160_000_000_000 },
+        Holding { account: vb1, mint: WRAPPED, owner: pool1, before: 39_000_000_000, after: 40_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [trader, METEORA_DAMM, pool1, va1, vb1], h1b, [14; 64])
+
+    let idx1 = l.market.venues.find_pool(pool1) ?? NO_PLACE
+    assert idx1 != NO_PLACE
+    assert near(l.market.venues.pools[idx1].price, 0.000_25)
+    let st1 = l.market.venues.pools[idx1].stats_24h(l.market.now)
+    assert near(st1.volume_usd, 300.0) && st1.trades == 2
+    assert st1.change is .Some(chg) && near(chg, 25.0)
+    assert paged(l, "/market/pools/${mint1.text()}").contains("\"${pool1.text()}\",\"Meteora DAMM v2\",\"SOL\",8000.0,300.0,2,25.0,1799900000")
+
+    // Pool 2: mode == 0 (concentrated liquidity via Q64.64 sqrt_price at offset 456).
+    // mint2 (6 dec) as token_a, WRAPPED (9 dec) as token_b; sqrt_price = 2 << 64 (sp_hi = 2, sp_lo = 0) -> raw_b/raw_a = 4.0.
+    // Adjusted for decimals: price = 4.0 * 1e6 / 1e9 = 0.004 SOL ($0.40).
+    // Vaults hold 10,000 mint2 ($4,000) and 50 SOL ($5,000) -> TVL = $9,000!
+    let (mint2, pool2, va2, vb2) = (who(75), who(76), who(77), who(78))
+    put_spl_mint(mut l.bank.store, mint2, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, va2, mint2, pool2, 10_000_000_000)
+    put_spl_vault(mut l.bank.store, vb2, WRAPPED, pool2, 50_000_000_000)
+    put_meteora_damm_pool(
+        mut l.bank.store, pool2, 0, mint2, WRAPPED, va2, vb2,
+        1_000_000, 0, 0, 2, 0, 0, 0, 100,
+    )
+    let h2: Vec<Holding> = [
+        Holding { account: va2, mint: mint2, owner: pool2, before: 11_000_000_000, after: 10_000_000_000 },
+        Holding { account: vb2, mint: WRAPPED, owner: pool2, before: 46_000_000_000, after: 50_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [trader, METEORA_DAMM, pool2, va2, vb2], h2, [15; 64])
+
+    let idx2 = l.market.venues.find_pool(pool2) ?? NO_PLACE
+    assert idx2 != NO_PLACE
+    assert near(l.market.venues.pools[idx2].price, 0.004)
+    assert near(l.market.venue_liq_usd(l.market.venues.pools[idx2]), 9_000.0)
+    // Activation type == 0 (slot) -> madeSeconds must be 0.
+    assert paged(l, "/market/pools/${mint2.text()}").contains("\"${pool2.text()}\",\"Meteora DAMM v2\",\"SOL\",9000.0,400.0,1,0.0,0")
+}
+
+test "/market/pools merges pump.fun/PumpSwap with Raydium/Meteora sorted deepest USD liquidity first, plus SOL/USDC" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    let (mint, maker, trader) = (who(80), who(81), who(82))
+    l.market.births(l.bank.store, [birth(mint, maker)])
+    let place = l.market.find(mint) ?? NO_PLACE
+    let pumpswap = pool_of(mint, WRAPPED)
+    l.market.bond(l.bank.store, place, pumpswap)
+    // PumpSwap pool has 85 SOL inside -> both-sides TVL = $17,000.
+    l.market.note(place, CoinDeal {
+        at: l.market.now, slot: l.market.slot, buy: true, who: .Some(trader),
+        money: 5_000_000_000, coins: 1_000_000_000_000, inside: 85_000_000_000, imagined: 0, coins_inside: 200_000_000_000_000, seal: [20; 64],
+    })
+
+    // Add a deeper Raydium CPMM pool ($40,000 TVL) and a shallower Meteora DAMM v2 pool ($6,000 TVL) for the SAME coin!
+    let (cpmm_pool, cva, cvb) = (who(83), who(84), who(85))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, cva, mint, cpmm_pool, 50_000_000_000_000)
+    put_spl_vault(mut l.bank.store, cvb, USDC, cpmm_pool, 20_000_000_000)
+    put_raydium_cpmm_pool(mut l.bank.store, cpmm_pool, 0, mint, USDC, cva, cvb, (0, 0, 0), (0, 0, 0), 1_799_995_000)
+    l.market.sync_venue_pool(l.bank.store, cpmm_pool)
+
+    let (damm_pool, dva, dvb) = (who(86), who(87), who(88))
+    put_spl_vault(mut l.bank.store, dva, mint, damm_pool, 10_000_000_000_000)
+    put_spl_vault(mut l.bank.store, dvb, WRAPPED, damm_pool, 30_000_000_000)
+    put_meteora_damm_pool(mut l.bank.store, damm_pool, 2, mint, WRAPPED, dva, dvb, 0, 0, 0, 0, 10_000_000_000_000, 30_000_000_000, 1, 1_799_996_000)
+    l.market.sync_venue_pool(l.bank.store, damm_pool)
+
+    // Also index a SOL/USDC Raydium v4 pool -> should appear in /market/pools/<WRAPPED> without adding WRAPPED to m.coins!
+    let (sol_pool, sva, svb) = (who(89), who(90), who(91))
+    put_spl_vault(mut l.bank.store, sva, WRAPPED, sol_pool, 1_000_000_000_000)
+    put_spl_vault(mut l.bank.store, svb, USDC, sol_pool, 100_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, sol_pool, 6, WRAPPED, USDC, sva, svb, 0, 0, 1_799_000_000)
+    let sh: Vec<Holding> = [
+        Holding { account: sva, mint: WRAPPED, owner: sol_pool, before: 1_010_000_000_000, after: 1_000_000_000_000 },
+        Holding { account: svb, mint: USDC, owner: sol_pool, before: 99_000_000_000, after: 100_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [trader, RAYDIUM_V4, sol_pool, sva, svb], sh, [21; 64])
+    assert l.market.find(WRAPPED) is .None
+    assert paged(l, "/market/pools/${WRAPPED.text()}").contains("\"${sol_pool.text()}\",\"Raydium\",\"USDC\",200000.0,1000.0,1")
+
+    // Verify sorting order: Raydium CPMM ($40k) -> PumpSwap ($17k) -> Meteora DAMM v2 ($6k).
+    let json = paged(l, "/market/pools/${mint.text()}")
+    let expected = "\"pools\":[[\"${cpmm_pool.text()}\",\"Raydium CPMM\",\"USDC\",40000.0,0.0,0,null,1799995000],[\"${pumpswap.text()}\",\"PumpSwap\",\"SOL\",17000.0,500.0,1,"
+    assert json.contains(expected)
+    assert json.contains("[\"${damm_pool.text()}\",\"Meteora DAMM v2\",\"SOL\",6000.0,0.0,0,null,1799996000]]")
+    // Unknown mint returns none.
+    assert paged(l, "/market/pools/${who(200).text()}") == "none"
+
+    // Live.state() exposes live indexed venue count via /market/state.
+    let q: Vec<u8> = [2]
+    q.push_u64_le(77)
+    q.push_str("/market/state")
+    let .Some(resp) = l.take(q) else { assert false; return }
+    assert resp.len() > 13 && resp.byte(12) == 1
+    let state_str = Vec.into_str(resp.view_of()[13..].to_vec()) ?? ""
+    assert state_str.contains("\"venues\":3")
+}
+
+test "snapshot v1 remains backward compatible and v2 roundtrips coins and venues identically" {
+    let l = calm_live()
+    l.market.sol = 120.0
+    let (mint1, maker, mint2, pool1, va1, vb1, trader) = (who(101), who(102), who(103), who(104), who(105), who(106), who(107))
+    l.market.births(l.bank.store, [birth(mint1, maker)])
+    let snap_only_coins_v2 = l.market.snapshot()
+    assert std.bytes.load_u32_le(snap_only_coins_v2, 8) == 2
+
+    // Synthesize a genuine legacy v1 snapshot by setting version=1 and stripping the 4-byte trailing venues_len (= 0).
+    let v1_snap = snap_only_coins_v2.view_of()[0..snap_only_coins_v2.len() - 4].to_vec()
+    patch_u32_le(mut v1_snap, 8, 1)
+    let .Some(from_v1) = Market.restore(v1_snap, std.crypto.SipKey.from_bytes([17; 16])) else { assert false; return }
+    assert from_v1.coins.len() == 1 && from_v1.find(mint1) is .Some(_) && from_v1.venues.pools.len() == 0
+
+    // Now add Raydium v4 + Meteora DAMM v2 pools with hourly volume bars and test full v2 roundtrip.
+    put_spl_mint(mut l.bank.store, mint2, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, va1, mint2, pool1, 100_000_000_000)
+    put_spl_vault(mut l.bank.store, vb1, WRAPPED, pool1, 25_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, pool1, 6, mint2, WRAPPED, va1, vb1, 0, 0, 1_799_800_000)
+    let vh: Vec<Holding> = [
+        Holding { account: va1, mint: mint2, owner: pool1, before: 110_000_000_000, after: 100_000_000_000 },
+        Holding { account: vb1, mint: WRAPPED, owner: pool1, before: 22_000_000_000, after: 25_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [trader, RAYDIUM_V4, pool1, va1, vb1], vh, [31; 64])
+
+    let (pool2, va2, vb2) = (who(108), who(109), who(110))
+    put_spl_vault(mut l.bank.store, va2, mint1, pool2, 50_000_000_000)
+    put_spl_vault(mut l.bank.store, vb2, USDC, pool2, 10_000_000_000)
+    put_meteora_damm_pool(mut l.bank.store, pool2, 2, mint1, USDC, va2, vb2, 0, 0, 0, 0, 50_000_000_000, 10_000_000_000, 1, 1_799_850_000)
+    l.market.sync_venue_pool(l.bank.store, pool2)
+
+    let v2_snap = l.market.snapshot()
+    let .Some(restored) = Market.restore(v2_snap, std.crypto.SipKey.from_bytes([19; 16])) else { assert false; return }
+    assert restored.coins.len() == l.market.coins.len() && restored.venues.pools.len() == 2
+    assert restored.venues.find_pool(pool1) is .Some(_) && restored.venues.find_pool(pool2) is .Some(_)
+    assert !restored.spots.contains(SYSTEM)
+
+    let l2 = calm_live()
+    l2.market = move restored
+    for path in [
+        "/market/pools/${mint1.text()}",
+        "/market/pools/${mint2.text()}",
+        "/market/of/${mint1.text()},${mint2.text()}",
+        "/market/trades/${mint2.text()}",
+    ] {
+        let before = paged(l, path)
+        let after = paged(l2, path)
+        assert before != "none" && before == after
+    }
+
+    // Corrupted v2 venues section (truncated tail and bogus huge venues count) must be rejected cleanly.
+    assert Market.restore(v2_snap.view_of()[0..v2_snap.len() - 1], std.crypto.SipKey.from_bytes([19; 16])) is .None
+    let bad_kind = v2_snap.clone()
+    // Find venues_len right before the 2 pools and corrupt kind byte of pool 0 (32 bytes past address).
+    let tail_start = v2_snap.len() - (SAVE_VENUE_MIN_BYTES * 2 + SAVE_VENUE_HOUR_BYTES)
+    bad_kind[tail_start + 32] = 9
+    assert Market.restore(bad_kind, std.crypto.SipKey.from_bytes([19; 16])) is .None
+}
+
+test "venue programs load right after startup without delaying ready, and venue_doubt stays bounded" {
+    let list: Vec<u8> = []
+    for one in [CLOCK, RENT, PUMP, RAYDIUM_CPMM, who(1)] { list.push_str(one.text()); list.push_str("\r\n") }
+    let l = Live.new(list, std.crypto.SipKey.from_bytes([3; 16]))?
+    assert !l.doubts.ready
+    let .Some(ask) = l.ask() else { assert false; return }
+    let accounts: Vec<Option<Account>> = []
+    for one in ask.keys {
+        if one == PUMP {
+            let d: Vec<u8> = []
+            d.push_u32_le(2)
+            d.push_bytes(who(9).bytes)
+            accounts.push(.Some(Account { owner: THIRD_LOADER, lamports: 1, data: move d, executable: true }))
+        } else if one == RAYDIUM_CPMM {
+            let d: Vec<u8> = []
+            d.push_u32_le(2)
+            d.push_bytes(who(10).bytes)
+            accounts.push(.Some(Account { owner: THIRD_LOADER, lamports: 1, data: move d, executable: true }))
+        } else if one == who(1) {
+            let d: Vec<u8> = []
+            d.push_u32_le(2)
+            d.push_bytes(who(11).bytes)
+            accounts.push(.Some(Account { owner: THIRD_LOADER, lamports: 1, data: move d, executable: true }))
+        } else {
+            accounts.push(.Some(Account { owner: SYSTEM, lamports: 1, data: [0u8; 40].to_vec(), executable: false }))
+        }
+    }
+    l.answered(Answer { slot: 5, keys: ask.keys.clone(), accounts: move accounts })
+    l.open_letters(5)
+    // Only PUMP (core) blocks ready; RAYDIUM_CPMM is queued in venue_homes and who(1) in homes.
+    assert !l.doubts.ready && l.doubts.venue_homes.len() == 1 && l.doubts.homes.len() == 1
+    let .Some(core_ask) = l.ask() else { assert false; return }
+    assert core_ask.keys.len() == 1 && core_ask.keys[0] == who(9)
+    l.answered(Answer { slot: 6, keys: core_ask.keys.clone(), accounts: [.None] })
+    l.open_letters(6)
+    assert l.ask() is .None && l.doubts.ready
+
+    // Immediately after ready, the very first background ask fetches RAYDIUM_CPMM's programdata before normal homes!
+    l.market.slot = 20
+    let .Some(venue_ask) = l.ask() else { assert false; return }
+    assert venue_ask.keys.len() == 1 && venue_ask.keys[0] == who(10)
+    // If that fetch fails (slot 0), put_back re-queues it to venue_homes so it retries cleanly.
+    l.answered(Answer { slot: 0, keys: venue_ask.keys.clone(), accounts: [] })
+    assert l.doubts.venue_homes.len() == 1 && l.doubts.venue_homes[0] == who(10)
+
+    // venue_doubt never adds to unsure and respects the 1000-entry lacks cap.
+    let tx = Transaction {
+        kind: 0, signers: 1, keys: [who(20), who(21), who(22), who(23), RAYDIUM_V4],
+        writable: [true, true, true, true, false], own: 5, orders: [], lendings: [], hash: SYSTEM,
+        terms: Terms { units: 0, heap: 32_768, loaded: 64_000_000, tip: 0 },
+    }
+    l.venue_doubt(tx, [], [who(20), who(21), who(22), who(23), RAYDIUM_V4], [true, true, true, true, false])
+    assert l.doubts.unsure.len() == 0 && l.doubts.lacks.len() == 2
+    // Fill lacks to 1000 and confirm venue_doubt stops adding.
+    for n in 0u64..1_010 { l.lack(synth_key(n, 77)) }
+    let before_lacks = l.doubts.lacks.len()
+    assert before_lacks >= 1_000
+    l.venue_doubt(tx, [], [who(20), who(31), who(32), who(33), RAYDIUM_V4], [true, true, true, true, false])
+    assert l.doubts.lacks.len() == before_lacks && l.doubts.unsure.len() == 0
+}
+
+test "/market/maker returns exact maker stats, top rows sorted by USD market cap, and none for unknown wallets" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    let (maker, other_maker, unknown, trader) = (who(120), who(121), who(122), who(123))
+    let (mint_old, mint_bonded, mint_low, mint_other) = (who(124), who(125), who(126), who(127))
+
+    // Coin 1: launched more than 7 days before final l.market.now, medium USD market cap (~$5,555.56).
+    l.market.births(l.bank.store, [birth_named(mint_old, maker, "Old Mid", "OLDM", "https://example.com/oldm.json", false)])
+    l.market.hear(
+        l.bank.store,
+        [deal_told(mint_old, trader, true, 20_000_000_000, 173_000_000_000_000, 50_000_000_000, 900_000_000_000_000, 0, SYSTEM, (0, 0))],
+        [41; 64],
+    )
+
+    // Advance past 7 days (604_800 + 1 seconds) so mint_old falls outside the 7-day launch window.
+    l.market.now += 604_801
+    l.market.slot += 1_500_000
+
+    // Coin 2: launched within 7 days, bonded to PumpSwap, highest USD market cap ($50,000).
+    l.market.births(l.bank.store, [birth_named(mint_bonded, maker, "Bonded High", "BOND", "https://example.com/bond.json", false)])
+    let p_bonded = l.market.find(mint_bonded) ?? NO_PLACE
+    assert p_bonded != NO_PLACE
+    l.market.bond(l.bank.store, p_bonded, pool_of(mint_bonded, WRAPPED))
+    l.market.note(p_bonded, CoinDeal {
+        at: l.market.now, slot: l.market.slot, buy: true, who: .Some(trader),
+        money: 10_000_000_000, coins: 20_000_000_000_000, inside: 100_000_000_000, imagined: 0,
+        coins_inside: 200_000_000_000_000, seal: [42; 64],
+    })
+
+    // Coin 3: launched within 7 days, stays on initial curve, lowest USD market cap (~$2,795.90).
+    l.market.now += 30
+    l.market.slot += 75
+    l.market.births(l.bank.store, [birth_named(mint_low, maker, "Fresh Low", "FLOW", "https://example.com/flow.json", false)])
+
+    // Unrelated maker's coin and a venue-only coin (curve == SYSTEM, maker == SYSTEM) must not leak into maker's page.
+    l.market.births(l.bank.store, [birth_named(mint_other, other_maker, "Other Coin", "OTHR", "https://example.com/othr.json", false)])
+    let (mint_venue, vpool, vva, vvb) = (who(128), who(129), who(130), who(131))
+    put_spl_mint(mut l.bank.store, mint_venue, 1_000_000_000_000, 6)
+    put_spl_vault(mut l.bank.store, vva, mint_venue, vpool, 100_000_000_000)
+    put_spl_vault(mut l.bank.store, vvb, WRAPPED, vpool, 20_000_000_000)
+    put_raydium_v4_pool(mut l.bank.store, vpool, 6, mint_venue, WRAPPED, vva, vvb, 0, 0, l.market.now)
+    let vh: Vec<Holding> = [
+        Holding { account: vva, mint: mint_venue, owner: vpool, before: 110_000_000_000, after: 100_000_000_000 },
+        Holding { account: vvb, mint: WRAPPED, owner: vpool, before: 18_000_000_000, after: 20_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [trader, RAYDIUM_V4, vpool, vva, vvb], vh, [43; 64])
+
+    // Verify exact header, counts, and byte-identical rows in descending USD market cap order.
+    let maker_json = paged(l, "/market/maker/${maker.text()}")
+    let of_json = paged(l, "/market/of/${mint_bonded.text()},${mint_old.text()},${mint_low.text()}")
+    let base_head = "{\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":100.0,"
+    let maker_prefix = "${base_head}\"made\":3,\"bonded\":1,\"week\":2,"
+    let maker_bytes = std.bytes.of_str(maker_json)
+    let of_bytes = std.bytes.of_str(of_json)
+    let mp_bytes = std.bytes.of_str(maker_prefix)
+    let bh_bytes = std.bytes.of_str(base_head)
+    assert maker_bytes.len() > mp_bytes.len() && std.bytes.eq(maker_bytes.view_of()[0..mp_bytes.len()], mp_bytes)
+    assert of_bytes.len() > bh_bytes.len() && std.bytes.eq(of_bytes.view_of()[0..bh_bytes.len()], bh_bytes)
+    assert std.bytes.eq(maker_bytes.view_of()[mp_bytes.len()..], of_bytes.view_of()[bh_bytes.len()..])
+    assert !maker_json.contains(mint_other.text()) && !maker_json.contains(mint_venue.text())
+
+    // Unknown wallet, venue-only SYSTEM maker, and malformed paths all return "none".
+    assert paged(l, "/market/maker/${unknown.text()}") == "none"
+    assert paged(l, "/market/maker/${SYSTEM.text()}") == "none"
+    assert paged(l, "/market/maker") == "none"
+    assert paged(l, "/market/maker/") == "none"
+    assert paged(l, "/market/maker/not-a-valid-key") == "none"
+}
+
+test "/market/maker caps rows at 8, tie-breaks by made desc, uses store supply, and handles evicted history and non-finite cap" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    let maker = who(140)
+    let mints: Vec<Key> = []
+
+    // Create 10 coins at strictly increasing timestamps with identical initial curve cap.
+    for i in 0u64..10 {
+        let mint = synth_key(i, 91)
+        l.market.now += 10
+        l.market.slot += 25
+        l.market.births(l.bank.store, [birth_named(mint, maker, "Cap Tie $i", "CT$i", "https://example.com/ct/$i.json", false)])
+        mints.push(mint)
+    }
+
+    // With tied caps, top 8 must be mints[9] down to mints[2] (newest made first).
+    let tie_json = paged(l, "/market/maker/${maker.text()}")
+    let expected_tie_of = paged(
+        l,
+        "/market/of/${mints[9].text()},${mints[8].text()},${mints[7].text()},${mints[6].text()},${mints[5].text()},${mints[4].text()},${mints[3].text()},${mints[2].text()}",
+    )
+    let base_head = "{\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":100.0,"
+    let tie_prefix = "${base_head}\"made\":10,\"bonded\":0,\"week\":10,"
+    let tj_bytes = std.bytes.of_str(tie_json)
+    let eo_bytes = std.bytes.of_str(expected_tie_of)
+    let tp_bytes = std.bytes.of_str(tie_prefix)
+    let bh_bytes = std.bytes.of_str(base_head)
+    assert tj_bytes.len() > tp_bytes.len() && std.bytes.eq(tj_bytes.view_of()[0..tp_bytes.len()], tp_bytes)
+    assert std.bytes.eq(tj_bytes.view_of()[tp_bytes.len()..], eo_bytes.view_of()[bh_bytes.len()..])
+    assert !tie_json.contains(mints[1].text()) && !tie_json.contains(mints[0].text())
+
+    // Boost mints[0]'s live supply in Store (2x default supply) -> mints[0] must jump to #1!
+    put_spl_mint(mut l.bank.store, mints[0], 2_000_000_000_000_000, 6)
+    let boosted_json = paged(l, "/market/maker/${maker.text()}")
+    let expected_boosted_of = paged(
+        l,
+        "/market/of/${mints[0].text()},${mints[9].text()},${mints[8].text()},${mints[7].text()},${mints[6].text()},${mints[5].text()},${mints[4].text()},${mints[3].text()}",
+    )
+    let bj_bytes = std.bytes.of_str(boosted_json)
+    let ebo_bytes = std.bytes.of_str(expected_boosted_of)
+    assert bj_bytes.len() > tp_bytes.len() && std.bytes.eq(bj_bytes.view_of()[0..tp_bytes.len()], tp_bytes)
+    assert std.bytes.eq(bj_bytes.view_of()[tp_bytes.len()..], ebo_bytes.view_of()[bh_bytes.len()..])
+
+    // Exact 7-day boundary: mints[0].made + 604_800 == m.now is still counted in week; +1 second excludes it.
+    let m0_made = l.market.coins[l.market.find(mints[0]) ?? 0].made
+    l.market.now = m0_made + 604_800
+    assert paged(l, "/market/maker/${maker.text()}").contains("\"made\":10,\"bonded\":0,\"week\":10,")
+    l.market.now = m0_made + 604_801
+    assert paged(l, "/market/maker/${maker.text()}").contains("\"made\":10,\"bonded\":0,\"week\":9,")
+
+    // Non-finite cap (NaN price) is treated as 0.0 and sinks behind finite positive-cap coins, letting mints[2] back into top 8.
+    let p9 = l.market.find(mints[9]) ?? NO_PLACE
+    assert p9 != NO_PLACE
+    l.market.coins[p9].price = std.f64.NAN
+    let nan_json = paged(l, "/market/maker/${maker.text()}")
+    assert !nan_json.contains(mints[9].text()) && nan_json.contains(mints[2].text()) && !nan_json.contains(mints[1].text())
+
+    // With SOL price unknown (0.0), all caps are 0.0 (including NaN -> 0.0); zero-cap coins are kept and tie-broken by made desc.
+    l.market.sol = 0.0
+    let zero_json = paged(l, "/market/maker/${maker.text()}")
+    assert zero_json.contains("\"rows\":[[\"${mints[9].text()}\"") && zero_json.contains(mints[2].text()) && !zero_json.contains(mints[0].text())
+
+    // Evicted history: maker present in m.makers with 0 live coins in m.coins still returns summary with empty rows.
+    l.market.sol = 100.0
+    let evicted_maker = who(141)
+    l.market.makers.insert(evicted_maker, (5u32, 2u32))
+    let evicted_json = paged(l, "/market/maker/${evicted_maker.text()}")
+    assert evicted_json == "{\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":100.0,\"made\":5,\"bonded\":2,\"week\":0,\"rows\":[]}"
 }

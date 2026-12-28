@@ -9,8 +9,11 @@ import { fresh, refuse, rpc, RpcError } from "@/lib/rpc";
 import { CLMM, CPMM, DAMM, DLMM, RAYDIUM } from "@/lib/venue-trade";
 import { why } from "@/lib/why";
 
-/** Our own AMM, pump.fun with its curves and its pools, and the pools of Raydium and Meteora. */
-const SWAPS = [PROGRAM, PUMP, PUMP_SWAP, RAYDIUM, CPMM, CLMM, DAMM, DLMM].map(String);
+/** Raydium LaunchLab and Meteora Dynamic Bonding Curve programs. */
+const LAUNCHLAB = "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj";
+const DBC = "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN";
+/** Our own AMM, pump.fun with its curves and its pools, and the pools and curves of Raydium and Meteora. */
+const SWAPS = [PROGRAM, PUMP, PUMP_SWAP, RAYDIUM, CPMM, CLMM, DAMM, DLMM, LAUNCHLAB, DBC].map(String);
 /** The most bytes a transaction may have. */
 const MOST = 1_232;
 /** What one visitor may send in a minute through our node, and in all. Our node tries nothing out, so junk would take places. */
@@ -30,6 +33,7 @@ export async function POST(request: Request) {
   const text = typeof body?.transaction === "string" && body.transaction.length <= MOST * 1.4 ? body.transaction : "";
   const again = body?.again === true;
   const bytes = Buffer.from(text, "base64");
+  if (!bytes.length || bytes.length > MOST) return refuse("This transaction is too large.", 400);
   let programs: string[];
   let signature: string;
   try {

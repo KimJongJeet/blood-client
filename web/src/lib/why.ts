@@ -12,6 +12,8 @@ const CPMM = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
 const CLMM = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
 const DAMM = "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG";
 const DLMM = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
+const LAUNCHLAB = "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj";
+const METEORA_DBC = "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN";
 /** For when the program itself is not there. */
 export const CLOSED = "The pools do not answer right now. Try again later.";
 const POOR = /insufficient lamports|insufficient funds|InsufficientFundsForRent|InsufficientFundsForFee|InvalidAccountForFee|no record of a prior credit|(?<!Program)AccountNotFound|debit an account but found no record/i;
@@ -66,6 +68,8 @@ const IN_VENUE: Record<string, Record<number, string>> = {
   [CLMM]: { 3012: EMPTY, 6000: SHUT, 6016: FEWER, 6018: MOVED, 6020: SMALL, 6022: SMALL, 6023: MOVED, 6024: MOVED, 6035: FEWER, 6036: FEWER },
   [DAMM]: { 3012: EMPTY, 6002: MOVED, 6003: SHUT, 6006: SMALL, 6015: FEWER, 6023: FEWER, 6069: SMALL, 6075: SHUT },
   [DLMM]: { 3005: MOVED, 3012: EMPTY, 6003: MOVED, 6012: FEWER, 6037: FEWER, 6038: FEWER, 6039: SMALL, 6042: SHUT, 6112: SMALL },
+  [LAUNCHLAB]: { 3012: EMPTY, 6000: SHUT, 6001: MOVED, 6002: SMALL, 6003: SOLD_OUT, 6004: FEWER, 6005: MOVED },
+  [METEORA_DBC]: { 3012: EMPTY, 6001: SHUT, 6002: MOVED, 6003: SMALL, 6004: FEWER, 6005: SOLD_OUT, 6009: MOVED },
 };
 
 /** For when nobody says whose number it is. Where both have one, the likelier reason of the two. */

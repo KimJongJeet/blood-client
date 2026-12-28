@@ -158,14 +158,19 @@ export interface VenueOrder {
   least: bigint;
 }
 
-/** Everything that swaps in a pool, from the token accounts that it needs to the SOL that comes back. */
-export function venueSwap(user: PublicKey, { venue, forward, amount, least }: VenueOrder): TransactionInstruction[] {
+function venueSides(user: PublicKey, venue: Venue, forward: boolean): { a: Place; b: Place; into: Place; outOf: Place } {
   const place = ({ mint, newer, vault }: VenueSide): Place => {
     const of = { mint: new PublicKey(mint), program: newer ? TOKEN_2022 : TOKEN };
     return { ...of, vault: new PublicKey(vault), mine: accountOf(user, of) };
   };
   const [a, b] = [place(venue.a), place(venue.b)];
   const [into, outOf] = forward ? [a, b] : [b, a];
+  return { a, b, into, outOf };
+}
+
+/** The output account creation and swap instruction for a venue pool, without WSOL wrap or unwrap. */
+export function venueCore(user: PublicKey, { venue, forward, amount, least }: VenueOrder): TransactionInstruction[] {
+  const { a, b, into, outOf } = venueSides(user, venue, forward);
   const { program, tag, rest = "", keys } = CALLS[venue.kind];
   const [more, steps] = [venue.more, venue.steps[forward ? 0 : 1]].map((list) => list.map((one) => new PublicKey(one)));
   const swap = new TransactionInstruction({
@@ -173,10 +178,15 @@ export function venueSwap(user: PublicKey, { venue, forward, amount, least }: Ve
     keys: keys({ user, pool: new PublicKey(venue.address), a, b, into, outOf, more, steps }),
     data: data(tag, amount, least, rest),
   });
+  return [makeAccount(user, user, outOf), swap];
+}
+
+/** Everything that swaps in a pool, from the token accounts that it needs to the SOL that comes back. */
+export function venueSwap(user: PublicKey, order: VenueOrder): TransactionInstruction[] {
+  const { into, outOf } = venueSides(user, order.venue, order.forward);
   return [
-    ...(into.mint.equals(WSOL) ? wrap(user, amount) : []),
-    makeAccount(user, user, outOf),
-    swap,
+    ...(into.mint.equals(WSOL) ? wrap(user, order.amount) : []),
+    ...venueCore(user, order),
     ...(into.mint.equals(WSOL) || outOf.mint.equals(WSOL) ? [unwrap(user)] : []),
   ];
 }

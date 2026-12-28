@@ -37,7 +37,8 @@ Without an RPC everything about the node still works. Wallets, pools and swaps t
 | Page | What it shows | Where that comes from |
 |---|---|---|
 | `/` | The sea with the swap card, a tube for every slot, the nodes, the roadmap | Node, chain, market data |
-| `/verify` | The same tubes, one block with its check step by step, the last blocks by leader | Node |
+| `/verify` | The same tubes, one block with its check step by step, a live Blood VM summary strip, and the last blocks by leader | Node |
+| `/replay` | Live Blood sBPF VM execution monitor: blocks replayed, transactions executed, block-latency bars, and newest coins priced from blocks | Node (`svm/`) |
 | `/nodes` | Every node, searchable | Node |
 | `/pulse` | One beat a second, as high as the packets of that second | Node |
 | `/clients` | Which client the network runs, a tube for each | Node |
@@ -72,8 +73,12 @@ The browser never talks to the node or to the RPC. That keeps the RPC's key on t
 | `/api/nodes` | The list of nodes. It is long, so it has a route of its own | 10 s |
 | `/api/coins` | The new coins. The node sends up to 300; this passes on the newest 100 and up to 80 older ones, and cleans their names | 2 s |
 | `/api/coins/[mint]` | One coin and the last 60 transactions that name it | 2 s |
-| `/api/market/[...path]` | Live prices, volume, trades, holders, top traders, candles and SOL/USD price computed in Blood by `svm/` behind the node's pipe | 2–30 s |
+| `/api/market/[...path]` | Live prices, volume, trades, holders, top traders, multi-DEX pools, creator stats, candles and SOL/USD price computed in Blood by `svm/` behind the node's pipe | 2–30 s |
+| `/api/replay` | Sanitized live status of the Blood sBPF replay engine (`blocks`, `passed`, `trades`, `coins`, `venues`, latency, Pyth SOL/USD) and the newest priced coins | 1 s |
 | `/api/about/[mint]` | Token name, symbol, description, image and social links from our Blood node or on-chain Token-2022/Metaplex metadata, fetching off-chain JSON only from allow-listed public IPFS/Arweave gateways | 1 hour (1 min degraded, 30 s missing) |
+| `/api/safety/[mint]` | On-chain token safety report: mint/freeze authority, Token-2022 extensions, metadata mutability, holder concentration, LP burn/lock percentage and 0–100 risk score | 30 s |
+| `/api/maker/[wallet]` | Creator launch history (total launches, bonded count, past 7 days, top coins) from our Blood node and on-chain pump.fun history | 30 s |
+| `/api/launch-curve/[mint]` | An active Raydium LaunchLab or Meteora DBC bonding curve for a token mint, with everything the browser needs to quote and build a swap | 1 s |
 | `/api/coin` | Whether the project's coin is out, and its price | 5 s, 2 s before it is out |
 | `/api/bank` | The figures for `/bank` | 5 s |
 | `/api/banner/[mint]` | Whether a coin has a banner of its own. pump.fun answers with a picture either way, so this compares it with the one for an address that no coin has | 1 hour, 2 minutes if there is none |
@@ -85,14 +90,14 @@ The browser never talks to the node or to the RPC. That keeps the RPC's key on t
 | `/api/venues/[one]/[other]` | The pools of Raydium and Meteora for two tokens, with all that the browser needs to work out a swap. Without a pool it says what the coin trades against instead | 1 s |
 | `/api/wallet/[address]` | What a wallet holds | Never |
 | `/api/blockhash` | A blockhash to sign with, and the rent of a new pool | Never |
-| `/api/send` | Hands a signed transaction to our node, or to the RPC if the node does not take it. Only one that calls this AMM, pump.fun, Raydium or Meteora, and only so many a minute from one visitor | Never |
+| `/api/send` | Hands a signed transaction to our node, or to the RPC if the node does not take it. Only one that calls this AMM, pump.fun, Raydium (AMM, CPMM, CLMM, LaunchLab) or Meteora (DAMM v2, DLMM, DBC), and only so many a minute from one visitor | Never |
 | `/api/tx/[signature]` | Whether a transaction is pending, done, or failed and why | Never |
 
 [`lib/node.ts`](../web/src/lib/node.ts) asks the node. It asks for `/live`, `/nodes` and `/coins` only as often as the table says, and keeps the last good answer of each, so a restart of the node does not empty the page. [`lib/rpc.ts`](../web/src/lib/rpc.ts) asks the chain.
 
 What a swap brings in one of our own pools is worked out in the browser. `lib/curve.ts` has the formulas of `amm/curve.blood`, so a change to one needs the same change in the other.
 
-For coins of pump.fun the site goes to pump.fun's own programs, to the curve or to the pool behind it. [`lib/pump.ts`](../web/src/lib/pump.ts) works out what a swap brings, with every rounding as those programs do it, and [`lib/pump-trade.ts`](../web/src/lib/pump-trade.ts) builds the instruction. Any other coin is swapped at Raydium or Meteora in the same way: [`lib/venue-read.ts`](../web/src/lib/venue-read.ts) finds the pools and reads them, [`lib/venue.ts`](../web/src/lib/venue.ts) has their formulas, [`lib/venue-trade.ts`](../web/src/lib/venue-trade.ts) the instructions. In Raydium's CLMM and Meteora's DLMM the money lies in steps along the price. There a swap walks from one to the next, and [`lib/venue-walk.ts`](../web/src/lib/venue-walk.ts) walks the same way. [`lib/quote.ts`](../web/src/lib/quote.ts) asks all of them at once and takes whoever gives the most.
+For coins of pump.fun the site goes to pump.fun's own programs, to the curve or to the pool behind it. [`lib/pump.ts`](../web/src/lib/pump.ts) works out what a swap brings, with every rounding as those programs do it, and [`lib/pump-trade.ts`](../web/src/lib/pump-trade.ts) builds the instruction. Active Raydium LaunchLab and Meteora Dynamic Bonding Curve (DBC) launches work the same way via [`lib/launch-curves-read.ts`](../web/src/lib/launch-curves-read.ts), [`lib/launch-curves.ts`](../web/src/lib/launch-curves.ts), and [`lib/launch-curves-trade.ts`](../web/src/lib/launch-curves-trade.ts). Any other coin is swapped at Raydium or Meteora in the same way: [`lib/venue-read.ts`](../web/src/lib/venue-read.ts) finds the pools and reads them, [`lib/venue.ts`](../web/src/lib/venue.ts) has their formulas, [`lib/venue-trade.ts`](../web/src/lib/venue-trade.ts) the instructions. In Raydium's CLMM and Meteora's DLMM the money lies in steps along the price. There a swap walks from one to the next, and [`lib/venue-walk.ts`](../web/src/lib/venue-walk.ts) walks the same way. [`lib/quote.ts`](../web/src/lib/quote.ts) asks all of them at once, compares direct swaps against 2-hop routes through SOL or USDC, and takes whoever gives the most; [`lib/carry.ts`](../web/src/lib/carry.ts) packs 2-hop swaps into a single atomic transaction whenever they fit within 1,232 bytes and 1.4M compute units, falling back to two sequential orders otherwise.
 
 The tests hold these formulas against accounts and results recorded from mainnet, to the last unit.
 
@@ -123,7 +128,7 @@ The node finds these by itself, in the blocks:
 
 It follows 2,000 coins. A "buy" is one that was sent. The node does not run transactions yet, so it cannot say whether it went through.
 
-Price, volume, trades, holders, top traders and candles for tracked pump.fun and PumpSwap coins come straight from our Blood transaction runtime (`svm/`, persisted across restarts when `MARKET_STATE` is set) via `/api/market/[...path]`, while descriptions, images and social links come from our Blood node and on-chain metadata via `/api/about/[mint]`. Older coins predating tracked history, non-pump.fun tokens, multi-DEX pool tables and LP lock reports still fall back to public market data until full replay replaces them.
+Price, volume, trades, holders, top traders, multi-DEX pools (pump.fun, PumpSwap, Raydium AMM v4/CPMM, Meteora DAMM v2) and candles for tracked coins come straight from our Blood transaction runtime (`svm/`, persisted across restarts in `BLOODMK1` v2 snapshots when `MARKET_STATE` is set) via `/api/market/[...path]`. Descriptions, images and social links resolve from our Blood node and on-chain metadata via `/api/about/[mint]`, token safety checks (mint/freeze authority, Token-2022 extensions, metadata mutability, holder concentration and LP burn/lock) run on-chain via `/api/safety/[mint]`, and creator launch histories resolve from our Blood node and on-chain history via `/api/maker/[wallet]`. Older coins predating tracked history or pools not yet replayed in `svm/` still fall back to public market data until full replay replaces them.
 
 The list has a tab with the coins you gave a star. They stay in your browser. Its other tabs, sorting and filters stand in the address, so a link shows the same list.
 

@@ -258,22 +258,29 @@ export interface PumpOrder {
   least: bigint;
 }
 
-/** Everything that swaps a coin of pump.fun, from the token accounts that it needs to the SOL that comes back. */
-export function pumpSwap(user: PublicKey, { coin, buys, amount, out, least }: PumpOrder): TransactionInstruction[] {
+/** The token accounts and swap instructions for pump.fun or PumpSwap, without WSOL wrap or unwrap. */
+export function pumpCore(user: PublicKey, { coin, buys, amount, out, least }: PumpOrder): TransactionInstruction[] {
   const of = (token: { mint: string; newer: boolean }): MintOf => ({ mint: new PublicKey(token.mint), program: token.newer ? TOKEN_2022 : TOKEN });
   const [base, quote] = [of(coin), of(coin.quote)];
   const sol = quote.mint.equals(WSOL);
   // Such a curve refuses whoever wants more than it has. Its last coins are asked for by their number.
   const last = buys && (coin.mayhem || coin.cashback) && out === BigInt(coin.curve?.left ?? -1);
   const swap: Swap = { coin, user, base, quote, way: buys ? (last ? "take" : "spend") : "sell", first: last ? out : amount, second: last ? amount : least };
-  const wrapped = sol && coin.pool !== null;
   return [
-    ...(wrapped ? (buys ? wrap(user, amount) : [makeAccount(user, user, SOL)]) : []),
-    // Curves take and pay SOL as it is.
-    ...(buys ? [makeAccount(user, user, base)] : sol ? [] : [makeAccount(user, user, quote)]),
+    // PumpSwap pays SOL into the WSOL account; curves take and pay native SOL directly.
+    ...(buys ? [makeAccount(user, user, base)] : sol ? (coin.pool ? [makeAccount(user, user, SOL)] : []) : [makeAccount(user, user, quote)]),
     // Pump.fun's wallets have accounts for SOL. For another token this can be the first swap that pays them something.
     ...(sol ? [] : [makeAccount(user, new PublicKey(coin.sliceTo), quote)]),
     ...(coin.pool ? inPool(swap) : [onCurve(swap)]),
+  ];
+}
+
+/** Everything that swaps a coin of pump.fun, from the token accounts that it needs to the SOL that comes back. */
+export function pumpSwap(user: PublicKey, order: PumpOrder): TransactionInstruction[] {
+  const wrapped = order.coin.quote.mint === WSOL.toBase58() && order.coin.pool !== null;
+  return [
+    ...(wrapped && order.buys ? wrap(user, order.amount) : []),
+    ...pumpCore(user, order),
     ...(wrapped ? [unwrap(user)] : []),
   ];
 }

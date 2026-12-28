@@ -1,11 +1,9 @@
 import type { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
-import { ask, Said } from "./ask";
-import { readHoldings } from "./holdings";
-import { follow, type Given, type Journey, type Look } from "./journey";
-import type { Quote } from "./quote";
-import { SOL_MINT, type Token } from "./token";
-import { signTransaction } from "./wallet";
-import { CLOSED } from "./why";
+import { ask, Said } from "./ask.ts";
+import { follow, type Given, type Journey, type Look } from "./journey.ts";
+import type { Quote } from "./quote.ts";
+import { SOL_MINT, type Token } from "./token.ts";
+import { CLOSED } from "./why.ts";
 
 // Everything a visitor signs: built here, signed in the wallet, and followed on its way to the chain until it is done.
 // The Solana library is loaded with the first signature, not with the page.
@@ -24,10 +22,16 @@ type Tell = (stage: Stage) => void;
 const [ROOM, UNITS, MOST_UNITS] = [200_000, 400_000, 1_400_000];
 /** Millionths of a lamport for each unit: 0.00004 SOL on top of the network's fee. */
 const TIP = 100_000;
+/** Legacy Solana packet size limit in bytes. */
+export const MAX_TX_BYTES = 1_232;
+/** Placeholder blockhash (32 zero bytes) used solely to compile and measure transaction size. */
+const DUMMY_BLOCKHASH = "11111111111111111111111111111111";
+/** Conservative compute estimates for non-venue legs when sizing combined 2-hop transactions. */
+const [POOL_WORK, PUMP_WORK, CURVE_WORK] = [100_000, 180_000, 120_000];
 
 const chain = () => ask<{ blockhash: string; rent: { pool: number; mint: number }; open: boolean }>("/api/blockhash?pools", { cache: "no-store" });
 
-interface Order {
+export interface Order {
   instructions: TransactionInstruction[];
   /** Fresh keys that sign as well. */
   keys?: Keypair[];
@@ -37,9 +41,20 @@ interface Order {
   work?: number;
 }
 
+/** Measures the serialized legacy wire size of a transaction carrying `order` (including compute budget instructions and signatures). */
+export function measureOrder(web3: typeof import("@solana/web3.js"), user: PublicKey, order: Order): number {
+  const made = new web3.Transaction({ feePayer: user, recentBlockhash: DUMMY_BLOCKHASH }).add(
+    web3.ComputeBudgetProgram.setComputeUnitLimit({ units: Math.min(Math.max(UNITS, ROOM + (order.work ?? 0)), MOST_UNITS) }),
+    web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports: TIP }),
+    ...order.instructions,
+  );
+  const message = made.compileMessage();
+  return 1 + message.header.numRequiredSignatures * 64 + message.serialize().length;
+}
+
 /** Has the wallet sign one transaction, sends it and waits until it is done. Returns how it got there. */
 async function through(order: Order, user: string, tell: Tell, step: number, steps: number): Promise<Journey> {
-  const web3 = await import("@solana/web3.js");
+  const [web3, { signTransaction }] = await Promise.all([import("@solana/web3.js"), import("./wallet")]);
   const { blockhash, open } = order.elsewhere ? { ...(await ask<{ blockhash: string }>("/api/blockhash", { cache: "no-store" })), open: true } : await chain();
   // Said before the wallet opens: it would only warn of a transaction that cannot work.
   if (!open) throw new Said(CLOSED);
@@ -79,39 +94,155 @@ async function run(user: string, tell: Tell, orders: () => Promise<Order[]>): Pr
     tell({ at: "failed", why: error instanceof Said ? error.message : "Something went wrong. Try again." });
     return { went: went.length, all: false };
   } finally {
-    void readHoldings();
+    void import("./holdings").then(({ readHoldings }) => readHoldings());
   }
 }
 
 async function tools() {
-  const [web3, amm] = await Promise.all([import("@solana/web3.js"), import("./amm")]);
+  const [web3, amm] = await Promise.all([import("@solana/web3.js"), import("./amm.ts")]);
   const mintOf = ({ mint, newer }: Pick<Token, "mint" | "newer">) => ({ mint: new web3.PublicKey(mint), program: newer ? amm.TOKEN_2022 : amm.TOKEN });
   return { web3, amm, mintOf, key: (text: string) => new web3.PublicKey(text) };
 }
 
-export const doSwap = (user: string, quote: Quote, tell: Tell) =>
-  run(user, tell, async () => {
-    const { amm, mintOf, key } = await tools();
-    if (quote.pump) {
-      const { pumpSwap } = await import("./pump-trade");
-      return [{ instructions: pumpSwap(key(user), { ...quote.pump, amount: quote.amount, out: quote.out, least: quote.least }), elsewhere: true }];
+/** Whether a single-leg swap expects its input SOL wrapped as WSOL rather than native SOL on a pump.fun curve. */
+function takesWsol(leg: Quote): boolean {
+  if (leg.from.mint !== SOL_MINT) return false;
+  return !(leg.pump && leg.pump.coin.pool === null);
+}
+
+/** Whether a single-leg swap pays out SOL wrapped as WSOL rather than native SOL on a pump.fun curve. */
+function givesWsol(leg: Quote): boolean {
+  if (leg.to.mint !== SOL_MINT) return false;
+  return !(leg.pump && leg.pump.coin.pool === null);
+}
+
+/** Core instructions (output ATA creation + swap, without WSOL wrap/unwrap) and compute work estimate for a single leg. */
+async function buildLegCore(t: Tools, me: PublicKey, leg: Quote): Promise<{ instructions: TransactionInstruction[]; work: number }> {
+  if (leg.pump) {
+    const { pumpCore } = await import("./pump-trade.ts");
+    return {
+      instructions: pumpCore(me, { ...leg.pump, amount: leg.amount, out: leg.out, least: leg.least }),
+      work: PUMP_WORK,
+    };
+  }
+  if (leg.launchCurve) {
+    const { launchCurveCore } = await import("./launch-curves-trade.ts");
+    const { curve, buys } = leg.launchCurve;
+    const outSide = buys ? { mint: curve.mint, newer: curve.newer } : curve.quote;
+    return {
+      instructions: [
+        t.amm.makeAccount(me, me, t.mintOf(outSide)),
+        ...launchCurveCore(me, { curve, buys, amount: leg.amount, least: leg.least }),
+      ],
+      work: CURVE_WORK,
+    };
+  }
+  if (leg.venue) {
+    const { venueCore, workOf } = await import("./venue-trade.ts");
+    const { at, forward, turns } = leg.venue;
+    return {
+      instructions: venueCore(me, { venue: at, forward, amount: leg.amount, least: leg.least }),
+      work: workOf(turns),
+    };
+  }
+  const { view, into, outOf } = leg.pool!;
+  const [from, to] = [t.mintOf(into), t.mintOf(outOf)];
+  return {
+    instructions: [
+      t.amm.makeAccount(me, me, to),
+      t.amm.swap({ program: t.amm.PROGRAM, user: me, pool: t.key(view.address), from: { ...from, vault: t.key(into.vault) }, to: { ...to, vault: t.key(outOf.vault) } }, leg.amount, leg.least),
+    ],
+    work: POOL_WORK,
+  };
+}
+
+/** Builds a standalone single-leg order with its own WSOL wrap and unwrap. */
+async function buildSingleOrder(t: Tools, me: PublicKey, leg: Quote): Promise<Order> {
+  if (leg.pump) {
+    const { pumpSwap } = await import("./pump-trade.ts");
+    return { instructions: pumpSwap(me, { ...leg.pump, amount: leg.amount, out: leg.out, least: leg.least }), elsewhere: true };
+  }
+  if (leg.launchCurve) {
+    const { launchCurveSwap } = await import("./launch-curves-trade.ts");
+    const { curve, buys } = leg.launchCurve;
+    return { instructions: launchCurveSwap(me, { curve, buys, amount: leg.amount, least: leg.least }), elsewhere: true, work: CURVE_WORK };
+  }
+  if (leg.venue) {
+    const { venueSwap, workOf } = await import("./venue-trade.ts");
+    const { at, forward, turns } = leg.venue;
+    return { instructions: venueSwap(me, { venue: at, forward, amount: leg.amount, least: leg.least }), elsewhere: true, work: workOf(turns) };
+  }
+  const { instructions } = await buildLegCore(t, me, leg);
+  const needsWrap = takesWsol(leg);
+  const needsUnwrap = needsWrap || givesWsol(leg);
+  return {
+    instructions: [
+      ...(needsWrap ? t.amm.wrap(me, leg.amount) : []),
+      ...instructions,
+      ...(needsUnwrap ? [t.amm.unwrap(me)] : []),
+    ],
+  };
+}
+
+/**
+ * Builds a 2-hop swap as a single atomic transaction when it fits within Solana's 1,232-byte limit and 1,400,000 CU
+ * ceiling, falling back to two sequential standalone orders otherwise.
+ */
+async function buildHopOrders(t: Tools, me: PublicKey, quote: Quote): Promise<Order[]> {
+  const { bridge, first, second } = quote.hop!;
+  const [leg1, leg2] = await Promise.all([buildLegCore(t, me, first), buildLegCore(t, me, second)]);
+  const work = leg1.work + leg2.work;
+
+  const instructions: TransactionInstruction[] = [];
+  let wsolOpen = false;
+
+  // Wrap input SOL once at the start if Leg 1 consumes WSOL.
+  if (takesWsol(first)) {
+    instructions.push(...t.amm.wrap(me, first.pays));
+    wsolOpen = true;
+  }
+
+  // Leg 1 core already creates the intermediate token ATA when outputting an SPL token or WSOL.
+  instructions.push(...leg1.instructions);
+  if (givesWsol(first)) wsolOpen = true;
+
+  // Bridge native SOL <-> WSOL transitions when one leg uses a pump.fun curve and the other uses WSOL.
+  if (bridge.mint === SOL_MINT) {
+    if (givesWsol(first) && !takesWsol(second)) {
+      instructions.push(t.amm.unwrap(me));
+      wsolOpen = false;
+    } else if (!givesWsol(first) && takesWsol(second)) {
+      instructions.push(...t.amm.wrap(me, second.amount));
+      wsolOpen = true;
     }
-    if (quote.venue) {
-      const { venueSwap, workOf } = await import("./venue-trade");
-      const { at, forward, turns } = quote.venue;
-      return [{ instructions: venueSwap(key(user), { venue: at, forward, amount: quote.amount, least: quote.least }), elsewhere: true, work: workOf(turns) }];
-    }
-    const { view, into, outOf } = quote.pool!;
-    const me = key(user);
-    const [from, to] = [mintOf(into), mintOf(outOf)];
-    const instructions = [
-      ...(into.mint === SOL_MINT ? amm.wrap(me, quote.amount) : []),
-      amm.makeAccount(me, me, to),
-      amm.swap({ program: amm.PROGRAM, user: me, pool: key(view.address), from: { ...from, vault: key(into.vault) }, to: { ...to, vault: key(outOf.vault) } }, quote.amount, quote.least),
-      ...(into.mint === SOL_MINT || outOf.mint === SOL_MINT ? [amm.unwrap(me)] : []),
-    ];
-    return [{ instructions }];
-  });
+  }
+
+  // Leg 2 consumes `second.amount` (`=== first.least`) and enforces `second.least`.
+  instructions.push(...leg2.instructions);
+  if (givesWsol(second)) wsolOpen = true;
+
+  // Unwrap WSOL once at the end if any WSOL account was opened and remains open.
+  if (wsolOpen) instructions.push(t.amm.unwrap(me));
+
+  const elsewhere = first.pool === null && second.pool === null ? (true as const) : undefined;
+  const atomic: Order = { instructions, ...(elsewhere ? { elsewhere } : {}), work };
+
+  if (ROOM + work <= MOST_UNITS && measureOrder(t.web3, me, atomic) <= MAX_TX_BYTES) {
+    return [atomic];
+  }
+
+  // Exceeds single-transaction size or compute limit: split into two sequential orders.
+  return Promise.all([buildSingleOrder(t, me, first), buildSingleOrder(t, me, second)]);
+}
+
+/** Builds the transaction order(s) for any quote: single atomic order when possible, two sequential orders on overflow. */
+export async function buildSwapOrders(user: string, quote: Quote): Promise<Order[]> {
+  const t = await tools();
+  const me = t.key(user);
+  return quote.hop ? buildHopOrders(t, me, quote) : [await buildSingleOrder(t, me, quote)];
+}
+
+export const doSwap = (user: string, quote: Quote, tell: Tell) => run(user, tell, () => buildSwapOrders(user, quote));
 
 /** The two sides of a pool that lies on the chain, as the program's client wants them. */
 interface Place {

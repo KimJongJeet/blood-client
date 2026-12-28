@@ -125,12 +125,14 @@ pub struct Market {
     trades: u64
     /// Coins that others trade against and that we do not know.
     quotes: Vec<Key>
+    /// External AMM pools (Raydium AMM v4, Raydium CPMM, Meteora DAMM v2).
+    venues: Venues
 }
 
 pub fn Market.new(secret: std.crypto.SipKey) -> Market {
     Market {
         coins: [], index: std.SecureMap.with_key(secret), spots: std.SecureMap.with_key(secret), makers: std.SecureMap.with_key(secret), secret,
-        slot: 0, now: 0, sol: 0.0, sol_at: 0, since: 0, made: 0, trades: 0, quotes: [],
+        slot: 0, now: 0, sol: 0.0, sol_at: 0, since: 0, made: 0, trades: 0, quotes: [], venues: Venues.new(secret),
     }
 }
 
@@ -240,12 +242,12 @@ pub fn Market.add(mut m: Market, move c: Coin) {
             if m.coins[i].heard < quiet && m.coins[i].made + COIN_YOUNG < m.now { quiet = m.coins[i].heard; place = i }
         }
         let _ = m.index.remove(m.coins[place].mint)
-        let _ = m.spots.remove(m.coins[place].curve)
+        if m.coins[place].curve != SYSTEM { let _ = m.spots.remove(m.coins[place].curve) }
         if m.coins[place].pool is .Some(old) { let _ = m.spots.remove(old) }
         m.coins[place] = move c
     }
     m.index.insert(mint, place)
-    m.spots.insert(curve, place)
+    if curve != SYSTEM { m.spots.insert(curve, place) }
     if pool is .Some(at) { m.spots.insert(at, place) }
 }
 
@@ -425,7 +427,7 @@ priv fn Coin.meet(mut c: Coin, who: Key, now: u64) -> u64 {
 
 /// Whether it is the curve or the pool itself.
 pub fn Coin.is_market(c: Coin, who: Key) -> bool {
-    if who == c.curve { return true }
+    if c.curve != SYSTEM && who == c.curve { return true }
     match c.pool { .Some(pool) => pool == who, .None => false }
 }
 
@@ -489,4 +491,120 @@ pub fn Coin.find_parts(mut c: Coin, store: Store, program: Key) {
     }
     c.parts = move parts
     c.sides = if c.mayhem { [mayhem_of(c.mint), purse_of(MAYHEM_AGENT, c.mint, program)] } else { [] }
+}
+
+/// Records a trade observed on an external AMM venue (Raydium v4, CPMM, Meteora DAMM v2) into `m.coins`.
+/// Creates a non-pump (`whole: false`, `curve: SYSTEM`) coin entry on first sight, or appends to an existing coin
+/// when the venue pool has meaningful liquidity relative to the coin's primary market.
+pub fn Market.record_venue_trade(
+    mut m: Market,
+    store: Store,
+    mint: Key,
+    quote: Key,
+    small: f64,
+    quote_small: f64,
+    buy: bool,
+    who: Key,
+    base_whole: f64,
+    quote_whole: f64,
+    price: f64,
+    quote_reserve: f64,
+    quote_rate: f64,
+    liq_usd: f64,
+    seal: [u8; 64],
+) {
+    if !price.is_finite() || price <= 0.0 || !base_whole.is_finite() || base_whole <= 0.0 || !quote_whole.is_finite() || quote_whole <= 0.0 { return }
+    let place = match m.find(mint) {
+        .Some(p) => p,
+        .None => {
+            let supply: u64 = 0
+            let words: (str, str, str) = ("", "", "")
+            if store.account(mint) is .Some(acc) {
+                if acc.data.len() >= 44 { supply = std.bytes.load_u64_le(acc.data, 36) }
+                words = store.words_of(mint, acc) ?? ("", "", "")
+            }
+            let c = Coin {
+                mint, name: words.0, symbol: words.1, uri: words.2, maker: SYSTEM, made: 0, slot: 0,
+                quote, small, quote_small, supply, curve: SYSTEM, for_sale: 0, unsold: 0,
+                pool: .None, bonded: 0, mayhem: false, price, inside: quote_reserve,
+                seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret),
+                holders: 0, trades: [], traded: 0, heard: m.now, whole: false, imagined: 0,
+                parts: [], sides: [], moved: 0, checked: 0,
+            }
+            m.add(move c)
+            m.find(mint) ?? NO_PLACE
+        },
+    }
+    if place == NO_PLACE || place >= m.coins.len() { return }
+    let c_quote = m.coins[place].quote
+    let c_rate = m.rate(c_quote)
+    let c_liq_usd = if c_rate > 0.0 && m.coins[place].inside > 0.0 { m.coins[place].inside * c_rate * 2.0 } else { 0.0 }
+    if quote_rate > 0.0 && c_liq_usd > 0.0 && liq_usd < c_liq_usd * 0.1 { return }
+    let (price_in_c, sum_in_c, inside_in_c) = if quote == c_quote {
+        (price, quote_whole, quote_reserve)
+    } else if quote_rate > 0.0 && c_rate > 0.0 {
+        let conv = quote_rate / c_rate
+        (price * conv, quote_whole * conv, quote_reserve * conv)
+    } else {
+        return
+    }
+    if !price_in_c.is_finite() || price_in_c <= 0.0 || !sum_in_c.is_finite() || sum_in_c <= 0.0 { return }
+    let best_inside = inside_in_c
+    if m.coins[place].curve == SYSTEM && c_rate > 0.0 {
+        let best_liq: f64 = 0.0
+        let vidx = m.venues.by_mint.get_cloned(mint) ?? NO_PLACE
+        let steps: u64 = 0
+        while vidx != NO_PLACE && steps < VENUES_FULL {
+            let vp: view VenuePool = m.venues.pools[vidx]
+            let vl = m.venue_liq_usd(vp)
+            if vl > best_liq {
+                best_liq = vl
+                best_inside = vl / (2.0 * c_rate)
+            }
+            vidx = vp.next
+            steps += 1
+        }
+    }
+    m.trades += 1
+    m.coins[place].venue_trade(m.now, buy, who, sum_in_c, base_whole, price_in_c, best_inside, c_rate, seal)
+}
+
+/// Applies one external-venue trade directly to `c`'s live price, bars, trader stats, and trade tape.
+pub fn Coin.venue_trade(mut c: Coin, now: u64, buy: bool, who: Key, sum: f64, amount: f64, price: f64, inside: f64, rate: f64, seal: [u8; 64]) {
+    let was = c.price
+    c.price = price
+    if c.curve == SYSTEM && inside.is_finite() && inside > 0.0 { c.inside = inside }
+    if now > c.heard { c.heard = now }
+    let bar = CoinBar {
+        at: 0, open: was.to_f32(), high: c.price.to_f32(), low: c.price.to_f32(), close: c.price.to_f32(),
+        bought: if buy { sum.to_f32() } else { 0.0 }, sold: if buy { 0.0 } else { sum.to_f32() },
+        buys: if buy { 1 } else { 0 }, sells: if buy { 0 } else { 1 }, holders: c.holders.to_u32(),
+        pool: c.inside.to_f32(), rate: rate.to_f32(),
+    }
+    add_bar(mut c.seconds, bar, now, 1, COIN_SECONDS)
+    add_bar(mut c.minutes, bar, now, 60, COIN_MINUTES)
+    add_bar(mut c.hours, bar, now, 3600, COIN_HOURS)
+    c.traded += 1
+    let place = if who != SYSTEM { c.meet(who, now) } else { NO_PLACE }
+    if place != NO_PLACE {
+        let dollars = (sum * rate).to_f32()
+        if c.wallets[place].buys + c.wallets[place].sells == 0 {
+            c.wallets[place].first = now.to_u32()
+        }
+        c.wallets[place].last = now.to_u32()
+        if buy {
+            c.wallets[place].buys += 1
+            c.wallets[place].bought += dollars
+            c.wallets[place].coins_bought += amount.to_f32()
+        } else {
+            c.wallets[place].sells += 1
+            c.wallets[place].sold += dollars
+            c.wallets[place].coins_sold += amount.to_f32()
+        }
+    }
+    if c.trades.len() >= COIN_TRADES { Vec.drop_front(mut c.trades, COIN_TRADES / 4) }
+    c.trades.push(CoinTrade {
+        seal, at: now.to_u32(), buy, money: sum.to_f32(), coins: amount.to_f32(), price: c.price.to_f32(), rate: rate.to_f32(),
+        who: if place == NO_PLACE { std.u32.MAX } else { place.to_u32() },
+    })
 }

@@ -1,5 +1,6 @@
 import { ask, Said } from "./ask.ts";
 import { trade } from "./curve.ts";
+import { fillLaunchCurve, LAUNCH_CURVE_NAME, type LaunchCurve, launchCurveFee } from "./launch-curves.ts";
 import { buy, feeOf, type PumpCoin, sell } from "./pump.ts";
 import { type PoolSide, type PoolView, SOL_MINT, type Token, toNumber, USDC_MINT } from "./token.ts";
 import { EXCHANGE, fillAt, spotOf, takeOf, type Venue } from "./venue.ts";
@@ -29,12 +30,66 @@ export interface Quote {
   /** Set when a pool of Raydium or Meteora does. `forward` is a swap of its first token into its second, and `turns` says how
    *  much work it is. */
   venue: { at: Venue; forward: boolean; turns: number } | null;
+  /** Set when a Raydium LaunchLab or Meteora DBC bonding curve does. */
+  launchCurve?: { curve: LaunchCurve; buys: boolean } | null;
+  /** Set when a swap routes through an intermediate token (e.g. SOL -> USDC -> Token). */
+  hop?: { bridge: Token; first: Quote; second: Quote } | null;
 }
+
+export const BRIDGE_SOL: Token = { mint: SOL_MINT, symbol: "SOL", name: "Solana", image: null, decimals: 9, newer: false, price: null };
+export const BRIDGE_USDC: Token = { mint: USDC_MINT, symbol: "USDC", name: "USD Coin", image: null, decimals: 6, newer: false, price: null };
 
 /** At least one unit: a swap that may bring nothing is no swap. */
 function least(out: bigint, slippage: number): bigint {
   const some = (out * BigInt(10_000 - slippage)) / 10_000n;
   return some > 0n ? some : 1n;
+}
+
+const clamp01 = (n: number) => Math.min(Math.max(n, 0), 1);
+
+/** Of two quotes that bring the same, the first stands. */
+const better = (one: Quote | null, other: Quote | null): Quote | null => (other && !(one && one.out >= other.out) ? other : one);
+
+/** Splits total slippage conservatively across two legs so leg 1's minimum output feeds leg 2 safely. */
+function splitSlippage(slippage: number): [number, number] {
+  const clamped = Math.min(Math.max(Math.round(slippage), 0), 9_999);
+  const first = Math.ceil(clamped / 2);
+  const second = clamped === 0 ? 0 : Math.max(clamped - first, 1);
+  return [first, second];
+}
+
+/** Candidate intermediate bridge tokens for a pair. */
+export function bridgesFor(from: Token, to: Token): Token[] {
+  if (from.mint === to.mint) return [];
+  if (from.mint === SOL_MINT) return to.mint === USDC_MINT ? [] : [BRIDGE_USDC];
+  if (to.mint === SOL_MINT) return from.mint === USDC_MINT ? [] : [BRIDGE_USDC];
+  if (from.mint === USDC_MINT) return [BRIDGE_SOL];
+  if (to.mint === USDC_MINT) return [BRIDGE_SOL];
+  return [BRIDGE_SOL, BRIDGE_USDC];
+}
+
+/** Combines two sequential quotes (`from -> bridge` and `bridge -> to`, where `second.amount === first.least`) into one 2-hop quote. */
+export function combineHop(bridge: Token, first: Quote, second: Quote): Quote {
+  const impact = clamp01(1 - (1 - clamp01(first.impact)) * (1 - clamp01(second.impact)));
+  const fee = clamp01(1 - (1 - clamp01(first.fee)) * (1 - clamp01(second.fee)));
+  const way = first.way.length
+    ? [...first.way.slice(0, -1), `${first.way[first.way.length - 1]} to ${bridge.symbol}`, ...second.way]
+    : [bridge.symbol, ...second.way];
+  return {
+    from: first.from,
+    to: second.to,
+    amount: first.amount,
+    pays: first.pays,
+    out: second.out,
+    least: second.least,
+    impact,
+    fee,
+    way,
+    pool: null,
+    pump: null,
+    venue: null,
+    hop: { bridge, first, second },
+  };
 }
 
 /** The best of this AMM's pools for a pair, or null if none of them can do it. */
@@ -49,7 +104,7 @@ export function fromPools(pools: PoolView[], from: Token, to: Token, amount: big
     const before = Number(hasOut) / Number(hasIn);
     const paid = Number(done.out) / Number(amount - done.fee);
     const impact = Math.max(1 - paid / before, 0);
-    best = { from, to, amount, pays: amount, out: done.out, least: least(done.out, slippage), impact, fee: view.fee / 10_000, way: ["Blood pool"], pool: { view, into, outOf }, pump: null, venue: null };
+    best = { from, to, amount, pays: amount, out: done.out, least: least(done.out, slippage), impact, fee: view.fee / 10_000, way: ["Blood pool"], pool: { view, into, outOf }, pump: null, venue: null, hop: null };
   }
   return best;
 }
@@ -76,24 +131,128 @@ export function fromPump(coin: PumpCoin, from: Token, to: Token, amount: bigint,
   // A curve that does not go on in its pool sells its last coins by their number: exactly these arrive, or none.
   const last = buys && out === left && (coin.mayhem || coin.cashback !== null);
   const way = coin.pool ? ["PumpSwap pool"] : buys && out > left ? ["pump.fun curve", "PumpSwap pool"] : ["pump.fun curve"];
-  return { from, to, amount, pays, out, least: last ? out : least(out, slippage), impact, fee: feeOf(coin), way, pool: null, pump: { coin, buys }, venue: null };
+  return { from, to, amount, pays, out, least: last ? out : least(out, slippage), impact, fee: feeOf(coin), way, pool: null, pump: { coin, buys }, venue: null, hop: null };
 }
 
 /** The best of the pools of Raydium and Meteora, or null if none of them can do it. */
 export function fromVenues(venues: Venue[], from: Token, to: Token, amount: bigint, slippage: number): Quote | null {
   let best: Quote | null = null;
   for (const at of venues) {
-    const forward = at.a.mint === from.mint;
+    const forward = at.a.mint === from.mint && at.b.mint === to.mint;
+    const backward = at.b.mint === from.mint && at.a.mint === to.mint;
+    if (!forward && !backward) continue;
     const fill = fillAt(at, amount, forward);
     if (!fill || (best && fill.out <= best.out)) continue;
     const { turns, ...rest } = fill;
-    best = { from, to, amount, ...rest, least: least(fill.out, slippage), fee: takeOf(at, forward), way: [`${EXCHANGE[at.kind]} pool`], pool: null, pump: null, venue: { at, forward, turns } };
+    best = { from, to, amount, ...rest, least: least(fill.out, slippage), fee: takeOf(at, forward), way: [`${EXCHANGE[at.kind]} pool`], pool: null, pump: null, venue: { at, forward, turns }, hop: null };
   }
   return best;
 }
 
+/** What a Raydium LaunchLab or Meteora DBC bonding curve brings for an amount. */
+export function fromLaunchCurve(curve: LaunchCurve, from: Token, to: Token, amount: bigint, slippage: number): Quote | null {
+  const buys = curve.mint === to.mint && curve.quote.mint === from.mint;
+  const sells = curve.mint === from.mint && curve.quote.mint === to.mint;
+  if (!buys && !sells) return null;
+  const fill = fillLaunchCurve(curve, amount, buys);
+  if (!fill) return null;
+  return {
+    from,
+    to,
+    amount,
+    pays: fill.pays,
+    out: fill.out,
+    least: least(fill.out, slippage),
+    impact: fill.impact,
+    fee: launchCurveFee(curve, buys),
+    way: [`${LAUNCH_CURVE_NAME[curve.kind]} curve`],
+    pool: null,
+    pump: null,
+    venue: null,
+    launchCurve: { curve, buys },
+    hop: null,
+  };
+}
+
+export interface DirectSources {
+  pools: PoolView[];
+  sold?: PumpCoin | null;
+  bought?: PumpCoin | null;
+  soldCurve?: LaunchCurve | null;
+  boughtCurve?: LaunchCurve | null;
+  venues?: Venue[];
+}
+
+/** Pure direct quote selection across our pools, pump.fun, LaunchLab/DBC curves, and external venues for a single leg. */
+export function quoteDirect(
+  { pools, sold = null, bought = null, soldCurve = null, boughtCurve = null, venues = [] }: DirectSources,
+  from: Token,
+  to: Token,
+  amount: bigint,
+  slippage: number,
+): Quote | null {
+  const coin =
+    bought?.quote.mint === from.mint && bought.mint === to.mint
+      ? bought
+      : sold?.quote.mint === to.mint && sold.mint === from.mint
+        ? sold
+        : null;
+  const curve =
+    boughtCurve?.quote.mint === from.mint && boughtCurve.mint === to.mint
+      ? boughtCurve
+      : soldCurve?.quote.mint === to.mint && soldCurve.mint === from.mint
+        ? soldCurve
+        : null;
+  const offers = [
+    fromPools(pools, from, to, amount, slippage),
+    coin && fromPump(coin, from, to, amount, slippage),
+    curve && fromLaunchCurve(curve, from, to, amount, slippage),
+    venues.length ? fromVenues(venues, from, to, amount, slippage) : null,
+  ];
+  return offers.reduce(better, null);
+}
+
+export interface BridgeSources {
+  pools: PoolView[];
+  sold?: PumpCoin | null;
+  bought?: PumpCoin | null;
+  soldCurve?: LaunchCurve | null;
+  boughtCurve?: LaunchCurve | null;
+  firstVenues?: Venue[];
+  secondVenues?: Venue[];
+}
+
+/** Pure 2-hop quote routing `from -> bridge -> to`, passing leg 1's minimum output into leg 2. */
+export function quoteViaBridge(
+  { pools, sold = null, bought = null, soldCurve = null, boughtCurve = null, firstVenues = [], secondVenues = [] }: BridgeSources,
+  from: Token,
+  bridge: Token,
+  to: Token,
+  amount: bigint,
+  slippage: number,
+): Quote | null {
+  if (from.mint === bridge.mint || to.mint === bridge.mint || from.mint === to.mint || amount <= 0n) return null;
+  const [firstSlip, secondSlip] = splitSlippage(slippage);
+  const first = quoteDirect({ pools, sold, bought: null, soldCurve, boughtCurve: null, venues: firstVenues }, from, bridge, amount, firstSlip);
+  if (!first || first.least <= 0n) return null;
+  const second = quoteDirect({ pools, sold: null, bought, soldCurve: null, boughtCurve, venues: secondVenues }, bridge, to, first.least, secondSlip);
+  if (!second || second.out <= 0n) return null;
+  return combineHop(bridge, first, second);
+}
+
 /** What stands on one side of nearly every swap. Neither is a coin of pump.fun, so nobody has to be asked. */
 const MONEY = [SOL_MINT, USDC_MINT];
+
+/** A coin as Raydium LaunchLab or Meteora DBC has it right now, or null if it is not an active bonding curve there. */
+export async function launchCurveOf(mint: string, signal?: AbortSignal): Promise<LaunchCurve | null> {
+  if (MONEY.includes(mint)) return null;
+  try {
+    return (await ask<{ curve: LaunchCurve }>(`/api/launch-curve/${mint}`, signal && { signal })).curve;
+  } catch (error) {
+    if (error instanceof Said && /no LaunchLab or DBC curve/i.test(error.message)) return null;
+    return null;
+  }
+}
 
 /** A coin as pump.fun has it right now, or null if it is not one of theirs. */
 export async function pumpCoin(mint: string, signal?: AbortSignal): Promise<PumpCoin | null> {
@@ -144,20 +303,80 @@ async function refusal(from: Token, to: Token, amount: bigint, sold: PumpCoin | 
 
 /** `slippage` is in hundredths of a percent. Throws a sentence when nobody can do the swap. */
 export async function quote(pools: PoolView[], from: Token, to: Token, amount: bigint, slippage: number, signal: AbortSignal): Promise<Quote> {
-  const asked = [pumpCoin(from.mint, signal), pumpCoin(to.mint, signal), venuesOf(from.mint, to.mint, signal)] as const;
-  const [sold, bought, elsewhere] = await Promise.allSettled(asked);
+  const bridges = bridgesFor(from, to);
+  const [directSettled, bridgeSettled] = await Promise.all([
+    Promise.allSettled([pumpCoin(from.mint, signal), pumpCoin(to.mint, signal), venuesOf(from.mint, to.mint, signal)] as const),
+    Promise.all(
+      bridges.map(async (bridge) => {
+        const [first, second] = await Promise.allSettled([venuesOf(from.mint, bridge.mint, signal), venuesOf(bridge.mint, to.mint, signal)]);
+        return { bridge, first, second };
+      }),
+    ),
+  ]);
   signal.throwIfAborted();
-  const [out, into] = [sold, bought].map((one) => (one.status === "fulfilled" ? one.value : null));
-  const coin = into?.quote.mint === from.mint ? into : out?.quote.mint === to.mint ? out : null;
-  const offers = [
-    fromPools(pools, from, to, amount, slippage),
-    coin && fromPump(coin, from, to, amount, slippage),
-    elsewhere.status === "fulfilled" ? fromVenues(elsewhere.value.venues, from, to, amount, slippage) : null,
-  ];
-  // Of two that bring the same, the one that stands first.
-  const best = offers.reduce((one, other) => (other && !(one && one.out >= other.out) ? other : one), null);
+  const [sold, bought, elsewhere] = directSettled;
+  const out = sold.status === "fulfilled" ? sold.value : null;
+  const into = bought.status === "fulfilled" ? bought.value : null;
+  const directVenues = elsewhere.status === "fulfilled" ? elsewhere.value.venues : [];
+
+  let best = quoteDirect({ pools, sold: out, bought: into, venues: directVenues }, from, to, amount, slippage);
+
+  for (const { bridge, first, second } of bridgeSettled) {
+    const hopped = quoteViaBridge(
+      {
+        pools,
+        sold: out,
+        bought: into,
+        firstVenues: first.status === "fulfilled" ? first.value.venues : [],
+        secondVenues: second.status === "fulfilled" ? second.value.venues : [],
+      },
+      from,
+      bridge,
+      to,
+      amount,
+      slippage,
+    );
+    best = better(best, hopped);
+  }
   if (best) return best;
+
+  // If no Blood pool, pump.fun curve/pool, or DEX venue matched, check Raydium LaunchLab and Meteora DBC bonding curves.
+  const [soldCurve, boughtCurve] = await Promise.all([
+    !out && !MONEY.includes(from.mint) ? launchCurveOf(from.mint, signal) : Promise.resolve(null),
+    !into && !MONEY.includes(to.mint) ? launchCurveOf(to.mint, signal) : Promise.resolve(null),
+  ]);
+  signal.throwIfAborted();
+  if (soldCurve || boughtCurve) {
+    best = quoteDirect({ pools, sold: out, bought: into, soldCurve, boughtCurve, venues: directVenues }, from, to, amount, slippage);
+    for (const { bridge, first, second } of bridgeSettled) {
+      const hopped = quoteViaBridge(
+        {
+          pools,
+          sold: out,
+          bought: into,
+          soldCurve,
+          boughtCurve,
+          firstVenues: first.status === "fulfilled" ? first.value.venues : [],
+          secondVenues: second.status === "fulfilled" ? second.value.venues : [],
+        },
+        from,
+        bridge,
+        to,
+        amount,
+        slippage,
+      );
+      best = better(best, hopped);
+    }
+    if (best) return best;
+  }
+
   // Whoever did not answer may well have had a price.
-  for (const one of [sold, bought, elsewhere]) if (one.status === "rejected") throw one.reason;
-  throw new Said(await refusal(from, to, amount, out, into, await asked[2]));
+  if (sold.status === "rejected") throw sold.reason;
+  if (bought.status === "rejected") throw bought.reason;
+  if (elsewhere.status === "rejected") throw elsewhere.reason;
+  for (const { first, second } of bridgeSettled) {
+    if (first.status === "rejected") throw first.reason;
+    if (second.status === "rejected") throw second.reason;
+  }
+  throw new Said(await refusal(from, to, amount, out, into, elsewhere.value));
 }

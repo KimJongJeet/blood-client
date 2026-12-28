@@ -17,6 +17,7 @@ export const TRADE: Entry[] = [
 ];
 export const NODE: Entry[] = [
   ["/verify", "Verify"],
+  ["/replay", "Replay"],
   ["/nodes", "Nodes"],
   ["/pulse", "Pulse"],
   ["/clients", "Blood count"],

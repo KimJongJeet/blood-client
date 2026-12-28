@@ -81,6 +81,8 @@ pub struct Doubts {
     known: std.SecureMap<Key, u64>
     /// The code of programs fetched in the background once we are ready.
     homes: Vec<Key>
+    /// The code of Raydium/Meteora venue programs prioritized right after startup finishes.
+    venue_homes: Vec<Key>
     /// The code of the core trading programs that must be loaded before the first transaction.
     core: Vec<Key>
     /// What has to be there before the first transaction is run, how many questions about that are out, and whether it is there.
@@ -103,7 +105,7 @@ pub struct Doubts {
 
 pub fn Doubts.new(secret: std.crypto.SipKey) -> Doubts {
     Doubts {
-        unsure: [], wishes: [], none: std.SecureMap.with_key(secret), lacks: [], known: std.SecureMap.with_key(secret), homes: [], core: [], first: [], early: 0, ready: true, letters: [],
+        unsure: [], wishes: [], none: std.SecureMap.with_key(secret), lacks: [], known: std.SecureMap.with_key(secret), homes: [], venue_homes: [], core: [], first: [], early: 0, ready: true, letters: [],
         slot: 0, number: 0, out: false, coins: [], read: 0, mended: 0, adopted: 0, right: 0, wrong: 0,
     }
 }
@@ -294,18 +296,73 @@ priv fn Live.ask_first(mut l: Live) -> Option<Ask> {
     .None
 }
 
+/// Whether `one` is the upgradeable programdata account of a supported external AMM venue.
+priv fn Live.is_venue_home(l: Live, one: Key) -> bool {
+    for prog in [RAYDIUM_V4, RAYDIUM_CPMM, METEORA_DAMM] {
+        let place = l.bank.store.place(prog)
+        if place == NO_PLACE { continue }
+        let a: view Account = l.bank.store.kept[place].account
+        if a.executable && a.owner == THIRD_LOADER && a.data.len() >= 36 && key_at(a.data, 4) == one { return true }
+    }
+    false
+}
+
+/// Lightweight failure handler for venue-only transactions (Raydium v4, CPMM, Meteora DAMM v2).
+/// Never populates `unsure`, and caps venue-driven `lacks` at 1,000 entries (at most 2 accounts per failed tx).
+pub fn Live.venue_doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool]) {
+    for i in 0..keys.len() { if writes[i] { l.bank.store.spoil(keys[i]) } }
+    if l.doubts.lacks.len() >= 1_000 { return }
+    let added: u64 = 0
+    // First prioritize direct pool accounts from top-level Raydium/Meteora swap instructions.
+    for order in t.orders {
+        if added >= 2 || l.doubts.lacks.len() >= 1_000 { return }
+        if order.program >= keys.len() { continue }
+        let prog = keys[order.program]
+        let pool_pos: u64 = if prog == RAYDIUM_V4 || prog == METEORA_DAMM {
+            1
+        } else if prog == RAYDIUM_CPMM {
+            3
+        } else {
+            NO_PLACE
+        }
+        if pool_pos == NO_PLACE || order.count <= pool_pos || order.accounts + pool_pos >= raw.len() { continue }
+        let idx = raw[order.accounts + pool_pos].to_u64()
+        if idx >= keys.len() { continue }
+        let pool = keys[idx]
+        if pool != INSTRUCTIONS && !pool.native() && !l.bank.store.sure(pool) {
+            l.lack(pool)
+            added += 1
+        }
+    }
+    // Next enqueue missing writable non-signer accounts (covers CPI swaps via aggregators like Jupiter).
+    for i in 1..keys.len() {
+        if added >= 2 || l.doubts.lacks.len() >= 1_000 { return }
+        let one = keys[i]
+        if !writes[i] || i < t.signers || one == INSTRUCTIONS || one.native() || is_venue_program(one) { continue }
+        if !l.bank.store.knows(one) || (l.market.venues.by_pool.contains(one) && !l.bank.store.sure(one)) {
+            l.lack(one)
+            added += 1
+        }
+    }
+}
+
 /// These have to be asked for once more. A single key during startup is the code of a core program.
 priv fn Live.put_back(mut l: Live, keys: [Key]) {
     for one in keys {
         l.unmark(one)
-        if l.doubts.ready { continue }
+        if l.doubts.ready {
+            if keys.len() <= HOMES_ONCE && l.is_venue_home(one) && !holds(l.doubts.venue_homes, one) {
+                l.doubts.venue_homes.push(one)
+            }
+            continue
+        }
         if keys.len() <= HOMES_ONCE { l.doubts.core.push(one) } else { l.doubts.first.push(one) }
     }
 }
 
 /// Somebody wants to see a coin. If we do not know it, it is looked for.
 pub fn Live.wish_for(mut l: Live, mint: Key) {
-    if l.market.index.contains(mint) || l.doubts.wishes.len() >= WISHES_MOST { return }
+    if mint == WRAPPED || mint == USDC || l.market.index.contains(mint) || l.doubts.wishes.len() >= WISHES_MOST { return }
     if l.doubts.none.get_cloned(mint) is .Some(when) { if when + WISH_AGAIN > l.market.slot { return } }
     for one in l.doubts.wishes { if one.mint == mint { return } }
     l.doubts.wishes.push(Wish { mint, keys: [], asked: 0, turns: 0 })
@@ -339,6 +396,12 @@ pub fn Live.ask(mut l: Live) -> Option<Ask> {
     if l.doubts.out { l.ask_again(l.doubts.number) }
     let number = l.doubts.number + 1
     let coins: Vec<Key> = []
+    // Prioritize external AMM venue programdata immediately after startup finishes (2-3 programs total).
+    if l.doubts.venue_homes.len() > 0 {
+        let code: Vec<Key> = []
+        while code.len() < HOMES_ONCE { match l.doubts.venue_homes.try_pop() { .Some(home) => code.push(home), .None => break } }
+        return .Some(l.sent(move code, move coins, 0))
+    }
     // The code of a program may be large. It never changes from one slot to the next, so it goes by itself.
     if l.doubts.homes.len() > 0 && number % 3 == 0 {
         let code: Vec<Key> = []
@@ -374,7 +437,7 @@ pub fn Live.ask(mut l: Live) -> Option<Ask> {
     let scores: Vec<(f64, u64)> = []
     for i in 0..l.market.coins.len() {
         let c: view Coin = l.market.coins[i]
-        if c.moved > c.checked { scores.push((1.0e15 - c.checked.to_f64(), i)) }
+        if c.moved > c.checked && c.parts.len() > 0 { scores.push((1.0e15 - c.checked.to_f64(), i)) }
     }
     for place in page_best(scores, ASK_MOST / 2) {
         let mint = l.market.coins[place].mint
@@ -387,6 +450,7 @@ pub fn Live.ask(mut l: Live) -> Option<Ask> {
 
 /// Whether there is a coin to look into that is not part of a question already.
 priv fn Live.urgent(l: Live) -> bool {
+    if l.doubts.venue_homes.len() > 0 { return true }
     for one in l.doubts.unsure { if one.asked == 0 { return true } }
     for one in l.doubts.wishes { if one.asked == 0 { return true } }
     false
@@ -568,6 +632,7 @@ priv fn Live.take_doubts(mut l: Live, mint: Key, slot: u64) -> Vec<Doubt> {
 /// Puts what the server knows into the store, but for what has changed here since, and tells the market whose balances that changes.
 priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
     let holdings: Vec<Holding> = []
+    let venue_pools: Vec<Key> = []
     for i in 0..answer.keys.len() {
         let one = answer.keys[i]
         if l.bank.store.changed(one) > slot { continue }
@@ -582,15 +647,29 @@ priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
         match move is {
             .Some(a) => {
                 // The younger loader keeps the code of a program in an account of its own.
-                // Core trading programs load before startup finishes; all others load in the background.
+                // Core trading programs load before startup finishes; venue programs load right after; others in the background.
                 if a.executable && a.owner == THIRD_LOADER && a.data.len() >= 36 {
                     let home = key_at(a.data, 4)
-                    if !l.bank.store.knows(home) && !l.doubts.known.contains(home) && l.doubts.homes.len() < HOMES_MOST {
-                        l.doubts.known.insert(home, NO_PLACE)
+                    if !l.bank.store.knows(home) && !l.doubts.known.contains(home) {
                         if !l.doubts.ready && one.is_core() {
+                            l.doubts.known.insert(home, NO_PLACE)
                             l.doubts.core.push(home)
-                        } else {
+                        } else if is_venue_program(one) {
+                            l.doubts.known.insert(home, NO_PLACE)
+                            l.doubts.venue_homes.push(home)
+                        } else if l.doubts.homes.len() < HOMES_MOST {
+                            l.doubts.known.insert(home, NO_PLACE)
                             l.doubts.homes.push(home)
+                        }
+                    }
+                }
+                if l.doubts.ready {
+                    let deps = venue_pool_deps(a.owner, a.data)
+                    if deps.len() > 0 {
+                        venue_pools.push(one)
+                        for dep in deps {
+                            if l.doubts.lacks.len() >= 1_000 { break }
+                            if dep != SYSTEM && !l.bank.store.knows(dep) { l.lack(dep) }
                         }
                     }
                 }
@@ -601,9 +680,10 @@ priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
         }
         l.bank.store.fresh(one)
         l.unmark(one)
-        if !l.doubts.ready { l.bank.store.pin(one) }
+        if !l.doubts.ready || l.is_venue_home(one) { l.bank.store.pin(one) }
     }
     l.market.hold(holdings)
+    for pool in venue_pools { l.market.sync_venue_pool(l.bank.store, pool) }
 }
 
 /// Writes down the trades that make up the difference between how a coin stood here and how it stands. Whoever has more or fewer coins than before
@@ -754,7 +834,7 @@ priv fn Store.holding(s: Store, one: Key) -> Option<(Key, Key, u64)> {
 
 /// What a coin calls itself: name, ticker, and where the rest stands. The younger token program keeps that in the coin's own account, the older one
 /// leaves it to Metaplex.
-priv fn Store.words_of(s: Store, mint: Key, m: Account) -> Option<(str, str, str)> {
+pub fn Store.words_of(s: Store, mint: Key, m: Account) -> Option<(str, str, str)> {
     if m.owner == TOKEN_2022 {
         let at: u64 = 166
         while at + 4 <= m.data.len() {
@@ -785,5 +865,5 @@ priv fn unpadded(text: str) -> str {
 
 /// Blocks are missing between the last one and this: whatever was traded lately has to be looked at.
 pub fn Live.gap(mut l: Live) {
-    for i in 0..l.market.coins.len() { if l.market.coins[i].heard + GAP_LONG > l.market.now { l.market.coins[i].moved = l.market.slot } }
+    for i in 0..l.market.coins.len() { if l.market.coins[i].parts.len() > 0 && l.market.coins[i].heard + GAP_LONG > l.market.now { l.market.coins[i].moved = l.market.slot } }
 }

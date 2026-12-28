@@ -3,7 +3,8 @@
 import type { Candle, Cut } from "./candles";
 import { lasts } from "./candles";
 import type { Holder } from "./holders";
-import { type OurCoins, type OurTrades, readAboutCoin, readCoins, readOurCandles, readOurHolders, readOurTraders, readOurTrades } from "./ours-read";
+import type { Pools } from "./more-read";
+import { type OurCoins, type OurTrades, readAboutCoin, readCoins, readOurCandles, readOurHolders, readOurPools, readOurTraders, readOurTrades } from "./ours-read";
 import type { Trader } from "./traders";
 
 // Client-side access to our own Blood node's `/api/market/*` endpoints.
@@ -65,4 +66,9 @@ export async function ourCandles(cut: Cut, count: number, before: number | null,
 export async function ourAbout(mint: string): Promise<{ name: string; symbol: string; uri: string } | null> {
   const raw = await askOurs(`about/${mint}`);
   return raw ? readAboutCoin(raw) : null;
+}
+
+export async function ourPools(mint: string): Promise<Pools | null> {
+  const raw = await askOurs(`pools/${mint}`);
+  return raw ? readOurPools(raw) : null;
 }

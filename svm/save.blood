@@ -2,7 +2,8 @@
 namespace svm
 
 priv const SAVE_MAGIC: [u8; 8] = b"BLOODMK1"
-priv const SAVE_VERSION: u32 = 1
+priv const SAVE_VERSION_V1: u32 = 1
+priv const SAVE_VERSION: u32 = 2
 priv const SAVE_MAKERS_MAX: u64 = COINS_FULL * 2
 priv const SAVE_NAME_MAX: u64 = 64
 priv const SAVE_SYMBOL_MAX: u64 = 24
@@ -17,6 +18,8 @@ priv const SAVE_COIN_MIN_BYTES: u64 = 299
 priv const SAVE_BAR_BYTES: u64 = 48
 priv const SAVE_WALLET_BYTES: u64 = 73
 priv const SAVE_TRADE_BYTES: u64 = 89
+priv const SAVE_VENUE_MIN_BYTES: u64 = 229
+priv const SAVE_VENUE_HOUR_BYTES: u64 = 28
 
 /// Maximum snapshot file size read from disk at startup.
 pub const SAVE_READ_MAX: u64 = 256_000_000
@@ -27,8 +30,9 @@ pub fn Market.snapshot(m: Market) -> Vec<u8> {
     let makers_start = if makers_total > SAVE_MAKERS_MAX { makers_total - SAVE_MAKERS_MAX } else { 0 }
     let makers_count = makers_total - makers_start
     let coins_count = less(m.coins.len(), COINS_FULL)
+    let venues_count = less(m.venues.pools.len(), VENUES_FULL)
 
-    let cap: u64 = 8 + 4 + 56 + 4 + makers_count * SAVE_MAKER_BYTES + 4
+    let cap: u64 = 8 + 4 + 56 + 4 + makers_count * SAVE_MAKER_BYTES + 4 + 4
     for i in 0..coins_count {
         let c: view Coin = m.coins[i]
         cap += SAVE_COIN_MIN_BYTES
@@ -43,6 +47,9 @@ pub fn Market.snapshot(m: Market) -> Vec<u8> {
         cap += less(c.hours.len(), COIN_HOURS) * SAVE_BAR_BYTES
         cap += less(c.wallets.len(), COIN_WALLETS) * SAVE_WALLET_BYTES
         cap += less(c.trades.len(), COIN_TRADES) * SAVE_TRADE_BYTES
+    }
+    for i in 0..venues_count {
+        cap += SAVE_VENUE_MIN_BYTES + less(m.venues.pools[i].hours.len(), VENUE_HOURS) * SAVE_VENUE_HOUR_BYTES
     }
 
     let out = std.bytes.Bytes.with_capacity(cap)
@@ -67,15 +74,19 @@ pub fn Market.snapshot(m: Market) -> Vec<u8> {
 
     out.push_u32_le(coins_count.to_u32())
     for i in 0..coins_count { save_coin(mut out, m.coins[i]) }
+
+    out.push_u32_le(venues_count.to_u32())
+    for i in 0..venues_count { save_venue(mut out, m.venues.pools[i]) }
     out.into_vec()
 }
 
-/// Restores a market from a binary snapshot, rebuilding all hash indexes cleanly.
+/// Restores a market from a binary snapshot (v1 or v2), rebuilding all hash indexes cleanly.
 /// Returns `.None` on any truncated, malformed, or out-of-bounds input.
 pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> {
     let r = std.bytes.Reader.new(bytes)
     if !std.bytes.eq(r.take(8)?, SAVE_MAGIC) { return .None }
-    if r.u32_le()? != SAVE_VERSION { return .None }
+    let version = r.u32_le()?
+    if version != SAVE_VERSION_V1 && version != SAVE_VERSION { return .None }
 
     let since = r.u64_le()?
     let now = r.u64_le()?
@@ -106,10 +117,12 @@ pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> 
         let c = load_coin(mut r, secret)?
         if index.contains(c.mint) { return .None }
         index.insert(c.mint, place)
-        spots.insert(c.curve, place)
+        if c.curve != SYSTEM { spots.insert(c.curve, place) }
         if c.pool is .Some(pool) { spots.insert(pool, place) }
         coins.push(move c)
     }
+
+    let venues = if version == SAVE_VERSION { load_venues(mut r, secret)? } else { Venues.new(secret) }
 
     if r.remaining() != 0 { return .None }
 
@@ -121,7 +134,7 @@ pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> 
 
     .Some(Market {
         coins: move coins, index: move index, spots: move spots, makers: move makers, secret,
-        slot, now, sol, sol_at, since, made, trades, quotes: move quotes,
+        slot, now, sol, sol_at, since, made, trades, quotes: move quotes, venues: move venues,
     })
 }
 
@@ -367,6 +380,84 @@ priv fn load_coin(mut r: std.bytes.Reader, secret: std.crypto.SipKey) -> Option<
         wallets: move wallets, who: move who, holders, trades: move trades, traded, heard, whole, imagined,
         parts: move parts, sides: move sides, moved, checked,
     })
+}
+
+priv fn save_venue(mut out: std.bytes.Bytes, p: VenuePool) {
+    out.push_bytes(p.address.bytes)
+    out.push_byte(p.kind)
+    out.push_bytes(p.base.bytes)
+    out.push_bytes(p.quote.bytes)
+    out.push_bytes(p.vault_base.bytes)
+    out.push_bytes(p.vault_quote.bytes)
+    out.push_u64_le(p.base_small.to_bits())
+    out.push_u64_le(p.quote_small.to_bits())
+    out.push_u64_le(p.made)
+    out.push_u64_le(p.heard)
+    out.push_u64_le(p.price.to_bits())
+    out.push_u64_le(p.liq_usd.to_bits())
+    out.push_u64_le(p.base_reserve.to_bits())
+    out.push_u64_le(p.quote_reserve.to_bits())
+    let total = p.hours.len()
+    let start = if total > VENUE_HOURS { total - VENUE_HOURS } else { 0 }
+    out.push_u32_le((total - start).to_u32())
+    for i in start..total {
+        let h = p.hours[i]
+        out.push_u32_le(h.at)
+        out.push_u64_le(h.open.to_bits())
+        out.push_u64_le(h.close.to_bits())
+        out.push_u32_le(h.volume_usd.to_bits())
+        out.push_u32_le(h.trades)
+    }
+}
+
+priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey) -> Option<Venues> {
+    let count = r.u32_le()?.to_u64()
+    if count > VENUES_FULL || r.remaining() < count * SAVE_VENUE_MIN_BYTES { return .None }
+    let pools = Vec.with_capacity<VenuePool>(count)
+    let by_pool = std.SecureMap.with_key_and_capacity<Key, u64>(secret, count)
+    let by_mint = std.SecureMap.with_key_and_capacity<Key, u64>(secret, count)
+    for place in 0..count {
+        let address = key_at(r.take(32)?, 0)
+        let kind = r.u8()?
+        if kind < VENUE_RAYDIUM_V4 || kind > VENUE_METEORA_DAMM { return .None }
+        let base = key_at(r.take(32)?, 0)
+        let quote = key_at(r.take(32)?, 0)
+        let vault_base = key_at(r.take(32)?, 0)
+        let vault_quote = key_at(r.take(32)?, 0)
+        let base_small = std.f64.from_bits(r.u64_le()?)
+        let quote_small = std.f64.from_bits(r.u64_le()?)
+        if !base_small.is_finite() || base_small <= 0.0 || !quote_small.is_finite() || quote_small <= 0.0 { return .None }
+        let made = r.u64_le()?
+        let heard = r.u64_le()?
+        if made > SAVE_U64_MAX || heard > SAVE_U64_MAX { return .None }
+        let price = std.f64.from_bits(r.u64_le()?)
+        let liq_usd = std.f64.from_bits(r.u64_le()?)
+        let base_reserve = std.f64.from_bits(r.u64_le()?)
+        let quote_reserve = std.f64.from_bits(r.u64_le()?)
+        if !price.is_finite() || price < 0.0 || !liq_usd.is_finite() || liq_usd < 0.0 { return .None }
+        if !base_reserve.is_finite() || base_reserve < 0.0 || !quote_reserve.is_finite() || quote_reserve < 0.0 { return .None }
+        let hours_len = r.u32_le()?.to_u64()
+        if hours_len > VENUE_HOURS || r.remaining() < hours_len * SAVE_VENUE_HOUR_BYTES { return .None }
+        let hours = Vec.with_capacity<VenueHour>(hours_len)
+        for _ in 0..hours_len {
+            let at = r.u32_le()?
+            let open = std.f64.from_bits(r.u64_le()?)
+            let close = std.f64.from_bits(r.u64_le()?)
+            let volume_usd = std.f32.from_bits(r.u32_le()?)
+            let trades = r.u32_le()?
+            if !open.is_finite() || open < 0.0 || !close.is_finite() || close < 0.0 || !volume_usd.is_finite() || volume_usd < 0.0 { return .None }
+            hours.push(VenueHour { at, open, close, volume_usd, trades })
+        }
+        if by_pool.contains(address) { return .None }
+        let prev = by_mint.get_cloned(base) ?? NO_PLACE
+        by_pool.insert(address, place)
+        by_mint.insert(base, place)
+        pools.push(VenuePool {
+            address, kind, base, quote, vault_base, vault_quote, base_small, quote_small,
+            made, heard, price, liq_usd, base_reserve, quote_reserve, hours: move hours, next: prev,
+        })
+    }
+    .Some(Venues { pools: move pools, by_pool: move by_pool, by_mint: move by_mint })
 }
 
 /// Background snapshot writer backed by a single-slot bounded channel so disk I/O never stalls blocks.

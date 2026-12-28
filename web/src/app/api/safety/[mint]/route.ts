@@ -1,0 +1,513 @@
+import { PublicKey, SYSVAR_CLOCK_PUBKEY } from "@solana/web3.js";
+import { accountOf, TOKEN, TOKEN_2022, WSOL } from "@/lib/amm";
+import { readMarket } from "@/lib/node";
+import { type Ours, readCoins, readOurHolders, readOurPools } from "@/lib/ours-read";
+import { isTooMuch } from "@/lib/pace";
+import { curveOf, poolOf } from "@/lib/pump-trade";
+import { type Account, ADDRESS, bytesOf, refuse, rpc } from "@/lib/rpc";
+import {
+  type ChainHolder,
+  classifyLpLock,
+  computeHolderConcentration,
+  isBurnAddress,
+  isLockAccount,
+  type LpHolder,
+  METAPLEX_PROGRAM,
+  parseMetaplexMutable,
+  parseMintSafety,
+  parsePoolLpState,
+  parsePumpCurve,
+  parseTokenAccount,
+  type PoolLpState,
+  type SafetyReport,
+  scoreSafety,
+} from "@/lib/safety-read";
+
+export const dynamic = "force-dynamic";
+
+const METAPLEX_ID = new PublicKey(METAPLEX_PROGRAM);
+const CACHE_MAX = 500;
+const HIT_TTL_MS = 30_000;
+const NOT_FOUND_TTL_MS = 10_000;
+const TOP_ACCOUNTS_LIMIT = 12;
+const EXTRA_POOLS_LIMIT = 5;
+
+const CACHE_OK = "public, max-age=0, s-maxage=30, stale-while-revalidate=120";
+const CACHE_NOT_FOUND = "public, max-age=0, s-maxage=30";
+
+type SafetyOutcome =
+  | { status: 200; report: SafetyReport }
+  | { status: 404; cacheable: boolean }
+  | { status: 502 };
+
+type CacheEntry = {
+  until: number;
+  pending: Promise<SafetyOutcome>;
+};
+
+type TokenAmountEntry = {
+  address: string;
+  amount: string;
+};
+
+type TokenSupplyResult = {
+  value: { amount: string };
+};
+
+type TokenLargestResult = {
+  value: TokenAmountEntry[];
+};
+
+/** Bounded single-flight in-memory cache so concurrent safety queries coalesce cleanly. */
+const inflight = new Map<string, CacheEntry>();
+
+async function fetchAccounts(addresses: string[]): Promise<(Account | null)[]> {
+  if (addresses.length === 0) return [];
+  const { value } = await rpc<{ value: (Account | null)[] }>("getMultipleAccounts", addresses, {
+    encoding: "base64",
+    commitment: "confirmed",
+  });
+  return value;
+}
+
+async function fetchAccountsSafe(addresses: string[]): Promise<(Account | null)[] | null> {
+  if (addresses.length === 0) return [];
+  try {
+    return await fetchAccounts(addresses);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchTokenSupplySafe(mint: string): Promise<bigint | null> {
+  try {
+    const res = await rpc<TokenSupplyResult>("getTokenSupply", mint, { commitment: "confirmed" });
+    return BigInt(res.value.amount);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchLargestAccountsSafe(mint: string): Promise<TokenAmountEntry[] | null> {
+  try {
+    const res = await rpc<TokenLargestResult>("getTokenLargestAccounts", mint, { commitment: "confirmed" });
+    return Array.isArray(res.value) ? res.value.slice(0, TOP_ACCOUNTS_LIMIT) : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseJsonSafe(raw: string | null | undefined): unknown {
+  if (typeof raw !== "string") return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function parseBigIntSafe(value: string): bigint {
+  try {
+    return BigInt(value);
+  } catch {
+    return 0n;
+  }
+}
+
+async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOutcome> {
+  const [metaplexPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("metadata"), METAPLEX_ID.toBuffer(), mintKey.toBuffer()],
+    METAPLEX_ID,
+  );
+  const pumpCurvePda = curveOf(mintKey);
+  const pumpSwapPoolPda = poolOf(mintKey, WSOL);
+  const pumpCurveAddr = pumpCurvePda.toBase58();
+  const pumpSwapPoolAddr = pumpSwapPoolPda.toBase58();
+
+  // Wave 1: query our Blood node and core on-chain accounts in parallel.
+  const [ofRaw, poolsRaw, holdersRaw, coreAccounts] = await Promise.all([
+    readMarket(`/market/of/${mint}`, 5),
+    readMarket(`/market/pools/${mint}`, 5),
+    readMarket(`/market/holders/${mint}`, 5),
+    fetchAccounts([
+      mint,
+      metaplexPda.toBase58(),
+      pumpCurveAddr,
+      pumpSwapPoolAddr,
+      SYSVAR_CLOCK_PUBKEY.toBase58(),
+    ]).catch(() => null),
+  ]);
+
+  if (!coreAccounts) return { status: 502 };
+  const [mintAcc, metaplexAcc, pumpCurveAcc, pumpSwapPoolAcc, clockAcc] = coreAccounts;
+  if (!mintAcc) return { status: 404, cacheable: true };
+
+  let currentEpoch: bigint | undefined;
+  if (clockAcc) {
+    const clockBytes = bytesOf(clockAcc);
+    if (clockBytes.length >= 24) {
+      currentEpoch = new DataView(clockBytes.buffer, clockBytes.byteOffset, clockBytes.byteLength).getBigUint64(16, true);
+    }
+  }
+
+  const mintSafety = parseMintSafety(bytesOf(mintAcc), mintAcc.owner, currentEpoch);
+  if (!mintSafety) return { status: 404, cacheable: true };
+
+  const metaplexMutable = metaplexAcc?.owner === METAPLEX_PROGRAM ? parseMetaplexMutable(bytesOf(metaplexAcc)) : null;
+  const mutable = mintSafety.metadataMutable ?? metaplexMutable;
+
+  const ourPage = readCoins(parseJsonSafe(ofRaw));
+  const ours: Ours | null = ourPage?.coins.find((one) => one.market.mint === mint) ?? null;
+  const ourPools = readOurPools(parseJsonSafe(poolsRaw));
+  const ourHolders = readOurHolders(parseJsonSafe(holdersRaw));
+  const hasNodeWholeHolders = Boolean(ours?.whole && ourHolders !== null);
+
+  const pumpCurve = pumpCurveAcc ? parsePumpCurve(pumpCurveAcc.owner, bytesOf(pumpCurveAcc)) : null;
+  const pumpSwapState = pumpSwapPoolAcc ? parsePoolLpState(pumpSwapPoolAcc.owner, bytesOf(pumpSwapPoolAcc)) : null;
+
+  const onBondingCurve =
+    pumpCurve?.active === true ||
+    (pumpCurve === null &&
+      ourPools?.pools.length === 1 &&
+      /curve/i.test(ourPools.pools[0].dex) &&
+      (ourPools.liquidity ?? 0) > 0);
+
+  // Ordered candidate pool addresses (deepest liquidity first) to inspect for LP mints.
+  const orderedPoolAddrs: string[] = [];
+  const seenPools = new Set<string>();
+  const addPoolCandidate = (addr: string | null | undefined) => {
+    if (!addr || seenPools.has(addr) || addr === pumpCurveAddr) return;
+    seenPools.add(addr);
+    orderedPoolAddrs.push(addr);
+  };
+  for (const pool of ourPools?.pools ?? []) addPoolCandidate(pool.address);
+  addPoolCandidate(ours?.market.pool);
+  addPoolCandidate(pumpSwapPoolAddr);
+
+  const extraPoolAddrs = orderedPoolAddrs.filter((addr) => addr !== pumpSwapPoolAddr).slice(0, EXTRA_POOLS_LIMIT);
+  const speculativePumpSwap =
+    !onBondingCurve &&
+    pumpSwapState !== null &&
+    (extraPoolAddrs.length === 0 || orderedPoolAddrs[0] === pumpSwapPoolAddr);
+
+  // Wave 2: inspect extra pools, fetch top token holders when Blood node doesn't have whole stats,
+  // and speculatively fetch PumpSwap LP supply/largest accounts when PumpSwap is the primary pool.
+  const [extraPoolAccs, largestMintAccounts, specLpSupply, specLpLargest] = await Promise.all([
+    !onBondingCurve && extraPoolAddrs.length > 0 ? fetchAccountsSafe(extraPoolAddrs) : Promise.resolve(null),
+    !hasNodeWholeHolders && mintSafety.supply > 0n ? fetchLargestAccountsSafe(mint) : Promise.resolve(null),
+    speculativePumpSwap ? fetchTokenSupplySafe(pumpSwapState.lpMint) : Promise.resolve(null),
+    speculativePumpSwap ? fetchLargestAccountsSafe(pumpSwapState.lpMint) : Promise.resolve(null),
+  ]);
+
+  const poolStatesByAddr = new Map<string, PoolLpState>();
+  if (pumpSwapState) poolStatesByAddr.set(pumpSwapPoolAddr, pumpSwapState);
+  if (extraPoolAccs) {
+    extraPoolAccs.forEach((acc, idx) => {
+      if (!acc) return;
+      const parsed = parsePoolLpState(acc.owner, bytesOf(acc));
+      if (parsed) poolStatesByAddr.set(extraPoolAddrs[idx], parsed);
+    });
+  }
+
+  let primaryPoolAddr: string | null = null;
+  let primaryPool: PoolLpState | null = null;
+  if (!onBondingCurve) {
+    for (const addr of orderedPoolAddrs) {
+      const state = poolStatesByAddr.get(addr);
+      if (state) {
+        primaryPoolAddr = addr;
+        primaryPool = state;
+        break;
+      }
+    }
+  }
+
+  // Wave 3 (only when primary pool came from extraPoolAddrs rather than speculative PumpSwap):
+  let lpMintSupply: bigint | null = null;
+  let largestLpAccounts: TokenAmountEntry[] | null = null;
+  if (!onBondingCurve && primaryPool) {
+    if (speculativePumpSwap && primaryPoolAddr === pumpSwapPoolAddr) {
+      lpMintSupply = specLpSupply;
+      largestLpAccounts = specLpLargest;
+    } else {
+      [lpMintSupply, largestLpAccounts] = await Promise.all([
+        fetchTokenSupplySafe(primaryPool.lpMint),
+        fetchLargestAccountsSafe(primaryPool.lpMint),
+      ]);
+    }
+  }
+
+  // Resolve creator address from Blood node, PumpSwap pool, or pump.fun curve.
+  const creatorAddress =
+    ours?.market.maker ?? pumpSwapState?.coinCreator ?? primaryPool?.coinCreator ?? pumpCurve?.creator ?? null;
+
+  let creatorAta: string | null = null;
+  if (!hasNodeWholeHolders && creatorAddress && ours?.market.dev == null && mintSafety.supply > 0n) {
+    try {
+      creatorAta = accountOf(new PublicKey(creatorAddress), {
+        mint: mintKey,
+        program: mintSafety.isToken2022 ? TOKEN_2022 : TOKEN,
+      }).toBase58();
+    } catch {
+      creatorAta = null;
+    }
+  }
+
+  const needPoolVaultCheck =
+    !onBondingCurve &&
+    primaryPool !== null &&
+    lpMintSupply === 0n &&
+    (primaryPool.poolLpSupply === null || primaryPool.poolLpSupply <= primaryPool.protocolMinLp) &&
+    primaryPool.vaults !== null;
+
+  // Wave 4a: resolve token account owners for top mint holders, top LP holders, creator ATA, and vaults in ONE batch.
+  const batchAddresses: string[] = [];
+  const batchIndex = new Map<string, number>();
+  const enqueue = (addr: string | null | undefined) => {
+    if (!addr || batchIndex.has(addr)) return;
+    batchIndex.set(addr, batchAddresses.length);
+    batchAddresses.push(addr);
+  };
+
+  for (const entry of largestMintAccounts ?? []) enqueue(entry.address);
+  if (lpMintSupply !== null && lpMintSupply > 0n) {
+    for (const entry of largestLpAccounts ?? []) enqueue(entry.address);
+  }
+  enqueue(creatorAta);
+  if (needPoolVaultCheck && primaryPool?.vaults) {
+    enqueue(primaryPool.vaults[0]);
+    enqueue(primaryPool.vaults[1]);
+  }
+
+  const resolvedTokenAccounts = await fetchAccountsSafe(batchAddresses);
+  const getTokenAccount = (addr: string) => {
+    if (!resolvedTokenAccounts) return null;
+    const idx = batchIndex.get(addr);
+    if (idx === undefined) return null;
+    const acc = resolvedTokenAccounts[idx];
+    return acc ? parseTokenAccount(bytesOf(acc), acc.owner) : null;
+  };
+
+  // Wave 4b: fetch owner accounts themselves in ONE batch to identify DEX pool PDAs and lock program escrows.
+  const ownerSet = new Set<string>();
+  const mintOwners = new Map<string, string | null>();
+  for (const entry of largestMintAccounts ?? []) {
+    const parsed = getTokenAccount(entry.address);
+    mintOwners.set(entry.address, parsed?.owner ?? null);
+    if (parsed?.owner) ownerSet.add(parsed.owner);
+  }
+
+  const lpOwners = new Map<string, string | null>();
+  if (lpMintSupply !== null && lpMintSupply > 0n) {
+    for (const entry of largestLpAccounts ?? []) {
+      const parsed = getTokenAccount(entry.address);
+      lpOwners.set(entry.address, parsed?.owner ?? null);
+      if (parsed?.owner) ownerSet.add(parsed.owner);
+    }
+  }
+
+  const uniqueOwners = [...ownerSet];
+  const ownerAccounts = await fetchAccountsSafe(uniqueOwners);
+  const ownerProgramMap = new Map<string, string | null>();
+  if (ownerAccounts) {
+    uniqueOwners.forEach((addr, idx) => {
+      ownerProgramMap.set(addr, ownerAccounts[idx]?.owner ?? null);
+    });
+  }
+
+  // Classify pool liquidity lock status.
+  let poolHasLiquidity = Boolean(ourPools?.liquidity && ourPools.liquidity > 0);
+  if (needPoolVaultCheck && primaryPool?.vaults && resolvedTokenAccounts) {
+    const v0 = getTokenAccount(primaryPool.vaults[0]);
+    const v1 = getTokenAccount(primaryPool.vaults[1]);
+    if (v0 && v1 && v0.amount > 0n && v1.amount > 0n) poolHasLiquidity = true;
+  }
+
+  const lpHolders: LpHolder[] = [];
+  if (lpMintSupply !== null && lpMintSupply > 0n) {
+    for (const entry of largestLpAccounts ?? []) {
+      const owner = lpOwners.get(entry.address);
+      if (!owner) continue;
+      lpHolders.push({
+        owner,
+        amount: parseBigIntSafe(entry.amount),
+        ownerProgram: ownerProgramMap.get(owner) ?? null,
+      });
+    }
+  }
+
+  const lpLock = classifyLpLock({
+    onBondingCurve,
+    lpMintSupply: onBondingCurve ? null : lpMintSupply,
+    poolLpSupply: primaryPool?.poolLpSupply ?? null,
+    protocolMinLp: primaryPool?.protocolMinLp ?? 0n,
+    poolHasLiquidity,
+    holders: lpHolders,
+  });
+
+  // Compute holder concentration (Blood node when whole, on-chain largest accounts otherwise).
+  let top10Pct: number | null = ours?.whole ? ours.market.top : null;
+  let top1Pct: number | null = null;
+  let devPct: number | null = ours?.market.dev ?? null;
+  const snipersPct: number | null = ours?.market.snipers ?? null;
+
+  if (hasNodeWholeHolders && ourHolders) {
+    const nonMarket = ourHolders
+      .filter((h) => h.kind !== "curve" && h.kind !== "pool" && !isBurnAddress(h.address) && !isLockAccount(h.address))
+      .sort((a, b) => b.amount - a.amount);
+    const supplyUi = ours?.market.supply ?? (mintSafety.supply > 0n ? Number(mintSafety.supply) / 10 ** mintSafety.decimals : 0);
+    if (supplyUi > 0) {
+      top1Pct = Math.min(100, ((nonMarket[0]?.amount ?? 0) / supplyUi) * 100);
+      top10Pct =
+        ours?.market.top ??
+        Math.min(100, (nonMarket.slice(0, 10).reduce((sum, h) => sum + h.amount, 0) / supplyUi) * 100);
+    } else {
+      top10Pct = ours?.market.top ?? null;
+    }
+  } else if (largestMintAccounts && mintSafety.supply > 0n) {
+    const excludeAddresses = new Set<string>([pumpCurveAddr, pumpSwapPoolAddr]);
+    for (const addr of orderedPoolAddrs) excludeAddresses.add(addr);
+    for (const state of poolStatesByAddr.values()) {
+      if (state.vaults) {
+        excludeAddresses.add(state.vaults[0]);
+        excludeAddresses.add(state.vaults[1]);
+      }
+    }
+
+    const chainHolders: ChainHolder[] = largestMintAccounts.map((entry) => {
+      const owner = mintOwners.get(entry.address) ?? null;
+      return {
+        tokenAccount: entry.address,
+        owner,
+        ownerProgram: owner ? (ownerProgramMap.get(owner) ?? null) : null,
+        amount: parseBigIntSafe(entry.amount),
+      };
+    });
+
+    // Combine creator's balance cleanly without double-counting if creatorAta is already in top 12.
+    let creatorBalance: bigint | null = null;
+    if (creatorAddress && devPct === null) {
+      let sum = 0n;
+      let sawCreator = false;
+      let sawCreatorAtaInTop = false;
+      for (const h of chainHolders) {
+        if (h.owner === creatorAddress) {
+          sum += h.amount;
+          sawCreator = true;
+          if (creatorAta && h.tokenAccount === creatorAta) sawCreatorAtaInTop = true;
+        }
+      }
+      if (creatorAta && !sawCreatorAtaInTop && resolvedTokenAccounts) {
+        const idx = batchIndex.get(creatorAta);
+        if (idx !== undefined) {
+          const parsedAta = getTokenAccount(creatorAta);
+          sum += parsedAta?.amount ?? 0n;
+          sawCreator = true;
+        }
+      }
+      if (sawCreator) creatorBalance = sum;
+    }
+
+    const concentration = computeHolderConcentration({
+      supply: mintSafety.supply,
+      holders: chainHolders,
+      excludeAddresses,
+      creatorAddress,
+      creatorBalance,
+    });
+    top10Pct = concentration.top10Pct;
+    top1Pct = concentration.top1Pct;
+    if (devPct === null) devPct = concentration.devPct;
+  }
+
+  const report = scoreSafety({
+    mintable: mintSafety.mintable,
+    freezable: mintSafety.freezable,
+    mutable,
+    transferFeePct: mintSafety.transferFeePct,
+    permanentDelegate: mintSafety.permanentDelegate,
+    transferHook: mintSafety.transferHook,
+    defaultFrozen: mintSafety.defaultFrozen,
+    closeAuthority: mintSafety.closeAuthority,
+    locked: lpLock.locked,
+    lockKind: lpLock.lockKind,
+    top10Pct,
+    top1Pct,
+    devPct,
+    snipersPct,
+    lpMint: onBondingCurve ? null : (primaryPool?.lpMint ?? null),
+  });
+
+  return { status: 200, report };
+}
+
+function resolveCached(mint: string, mintKey: PublicKey): Promise<SafetyOutcome> {
+  const now = Date.now();
+  const existing = inflight.get(mint);
+  if (existing && existing.until > now) return existing.pending;
+
+  if (inflight.size >= CACHE_MAX) {
+    for (const [key, entry] of inflight) {
+      if (entry.until <= now) inflight.delete(key);
+    }
+    while (inflight.size >= CACHE_MAX) {
+      const oldest = inflight.keys().next().value;
+      if (oldest === undefined) break;
+      inflight.delete(oldest);
+    }
+  }
+
+  const entry: CacheEntry = {
+    until: now + HIT_TTL_MS,
+    pending: resolveFresh(mint, mintKey),
+  };
+  inflight.set(mint, entry);
+
+  entry.pending.then(
+    (outcome) => {
+      if (inflight.get(mint) !== entry) return;
+      if (outcome.status === 502) {
+        inflight.delete(mint);
+      } else if (outcome.status === 404) {
+        if (!outcome.cacheable) inflight.delete(mint);
+        else entry.until = Date.now() + NOT_FOUND_TTL_MS;
+      } else {
+        entry.until = Date.now() + HIT_TTL_MS;
+      }
+    },
+    () => {
+      if (inflight.get(mint) === entry) inflight.delete(mint);
+    },
+  );
+
+  return entry.pending;
+}
+
+/** Computes a live on-chain safety report for any SPL Token or Token-2022 mint. */
+export async function GET(request: Request, { params }: { params: Promise<{ mint: string }> }) {
+  if (isTooMuch(request, "safety", 90)) return refuse("Too much at once. Wait a minute.", 429);
+  const { mint } = await params;
+
+  let mintKey: PublicKey;
+  try {
+    if (!ADDRESS.test(mint)) throw 0;
+    mintKey = new PublicKey(mint);
+  } catch {
+    return refuse("This is no address.", 400);
+  }
+
+  const outcome = await resolveCached(mint, mintKey);
+  if (outcome.status === 502) {
+    return refuse("Unable to read on-chain safety data right now.", 502);
+  }
+  if (outcome.status === 404) {
+    return Response.json(
+      { error: "Token mint not found." },
+      { status: 404, headers: { "cache-control": outcome.cacheable ? CACHE_NOT_FOUND : "no-store" } },
+    );
+  }
+
+  return Response.json(outcome.report, {
+    headers: { "cache-control": CACHE_OK },
+  });
+}

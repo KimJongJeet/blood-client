@@ -11,6 +11,8 @@ priv const LINE_MOST: u64 = 16_000_000
 priv const LINE_TAKE: u64 = 262_144
 /// How often the live market snapshot is persisted in the background, in nanoseconds.
 priv const SAVE_EVERY_NS: u64 = 60_000_000_000
+/// Per-block execution budget cap (40ms) for external AMM venue transactions so pump.fun/PumpSwap are never starved.
+priv const VENUE_PATIENCE: u64 = 40_000_000
 
 /// How it stands, for the page about itself.
 priv struct LineCount {
@@ -105,7 +107,7 @@ priv fn Live.answer(l: Live, number: u64, path: [u8]) -> std.bytes.Bytes {
 priv fn Live.state(l: Live) -> Vec<u8> {
     let c: view LineCount = l.count
     let d: view Doubts = l.doubts
-    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted}}"
+    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted}}"
     std.bytes.of_str(text)
 }
 
@@ -139,13 +141,40 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     .Some(())
 }
 
-/// Whether an account says that a transaction has to do with coins: pump.fun, a coin that we follow, its curve or pool, or a token account of it.
-priv fn Live.cares(l: Live, one: Key) -> bool {
-    if one == PUMP || one == LOOKUP_TABLE || l.market.spots.contains(one) || l.market.index.contains(one) { return true }
+/// Whether a program's executable bytes are present in `store` and ready to run.
+priv fn Live.program_loaded(l: Live, prog: Key) -> bool {
+    let place = l.bank.store.place(prog)
+    if place == NO_PLACE { return false }
+    let a: view Account = l.bank.store.kept[place].account
+    if !a.executable { return false }
+    if a.owner == THIRD_LOADER {
+        if a.data.len() < 36 { return false }
+        return l.bank.store.knows(key_at(a.data, 4))
+    }
+    a.owner.loads()
+}
+
+/// Whether an account says that a transaction has to do with pump.fun / PumpSwap coins or lookup tables.
+priv fn Live.cares_coin(l: Live, one: Key) -> bool {
+    if one == PUMP || one == LOOKUP_TABLE || l.market.spots.contains(one) { return true }
+    if l.market.index.get_cloned(one) is .Some(p) {
+        if l.market.coins[p].curve != SYSTEM { return true }
+    }
     let place = l.bank.store.place(one)
     if place == NO_PLACE { return false }
     let a: view Account = l.bank.store.kept[place].account
-    a.data.len() >= 165 && (a.owner == TOKEN || a.owner == TOKEN_2022) && l.market.index.contains(key_at(a.data, 0))
+    if a.data.len() >= 165 && (a.owner == TOKEN || a.owner == TOKEN_2022) {
+        if l.market.index.get_cloned(key_at(a.data, 0)) is .Some(p) {
+            return l.market.coins[p].curve != SYSTEM
+        }
+    }
+    false
+}
+
+/// Whether an account belongs to Raydium v4, Raydium CPMM, Meteora DAMM v2, or a known external venue pool.
+priv fn Live.cares_venue(l: Live, one: Key) -> bool {
+    if is_venue_program(one) { return l.program_loaded(one) }
+    l.market.venues.by_pool.contains(one)
 }
 
 /// A transaction. Most have nothing to do with coins.
@@ -168,9 +197,17 @@ priv fn Live.step(mut l: Live, raw: [u8]) {
         }
     }
     if blind { l.count.dark += 1 }
-    let wanted = false
-    if l.doubts.ready { for one in keys { if l.cares(one) { wanted = true; break } } }
-    if !wanted {
+    let want_coin = false
+    let want_venue = false
+    if l.doubts.ready {
+        for one in keys {
+            if !want_coin && l.cares_coin(one) { want_coin = true }
+            if !want_venue && l.cares_venue(one) { want_venue = true }
+            if want_coin && want_venue { break }
+        }
+    }
+    let run_it = want_coin || (want_venue && !blind && l.bank.spent < VENUE_PATIENCE)
+    if !run_it {
         for i in 0..keys.len() { if writes[i] { l.bank.store.spoil(keys[i]) } }
         return
     }
@@ -180,12 +217,20 @@ priv fn Live.step(mut l: Live, raw: [u8]) {
     for i in 0..64 { seal[i] = raw[from + i] }
     l.count.ran += 1
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
-    if o.refusal is .Some(_) { l.doubt(t, keys, writes, seal, blind); return }
+    if o.refusal is .Some(_) {
+        if want_coin {
+            l.doubt(t, keys, writes, seal, blind)
+        } else {
+            l.venue_doubt(t, raw, keys, writes)
+        }
+        return
+    }
     l.count.passed += 1
     if o.doubt { l.count.doubted += 1 }
     l.market.births(l.bank.store, o.events)
     l.market.hold(o.holdings)
     l.market.hear(l.bank.store, o.events, seal)
+    if want_venue { l.market.hear_venues(l.bank.store, keys, o.holdings, seal) }
 }
 
 /// Hands the clerk the next question, and takes what he brings.
@@ -236,7 +281,7 @@ pub fn follow(world: [u8], address: str, word: str, clerk: Clerk, state_path: st
 }
 
 priv fn Live.maybe_save(l: Live, saver: Option<Saver>, mut last_save: u64) {
-    if !l.doubts.ready || l.market.coins.len() == 0 { return }
+    if !l.doubts.ready || (l.market.coins.len() == 0 && l.market.venues.pools.len() == 0) { return }
     let .Some(s) = saver else { return }
     let now_ns = std.perf.now_ns()
     if now_ns < last_save || now_ns - last_save < SAVE_EVERY_NS { return }

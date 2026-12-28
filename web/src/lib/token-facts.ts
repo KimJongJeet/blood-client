@@ -1,4 +1,5 @@
 import "server-only";
+import { aboutOf } from "./about-server";
 import { plain } from "./format";
 import type { Market } from "./market";
 import { readMarket } from "./node";
@@ -154,17 +155,30 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
       }
     }
 
+    // Resolve images (and refined names) from our own Blood node + on-chain metadata for any Blood-node coin lacking an image.
+    const needAbout = [...oursByMint.keys()].filter((mint) => !known.get(mint)?.token?.image).slice(0, 20);
+    const aboutByMint = new Map<string, { name: string; symbol: string; image: string | null }>();
+    if (needAbout.length) {
+      await Promise.all(
+        needAbout.map(async (mint) => {
+          const about = await aboutOf(mint).catch(() => null);
+          if (about) aboutByMint.set(mint, about);
+        }),
+      );
+    }
+
     for (const [mint, market] of oursByMint) {
       const prior = known.get(mint)?.token ?? null;
       const onChain = chainByMint.get(mint);
+      const about = aboutByMint.get(mint);
       const fallbackName = `${mint.slice(0, 4)}…${mint.slice(-4)}`;
       const ourName = market.name !== fallbackName ? text(market.name, 40) : "";
       const ourSymbol = market.symbol !== fallbackName ? text(market.symbol, 14) : "";
       learn({
         mint,
-        symbol: ourSymbol || prior?.symbol || onChain?.symbol || fallbackName,
-        name: ourName || prior?.name || onChain?.name || ourSymbol || fallbackName,
-        image: prior?.image ?? null,
+        symbol: ourSymbol || text(about?.symbol, 14) || prior?.symbol || onChain?.symbol || fallbackName,
+        name: ourName || text(about?.name, 40) || prior?.name || onChain?.name || ourSymbol || fallbackName,
+        image: prior?.image ?? about?.image ?? null,
         decimals: prior?.decimals ?? onChain?.decimals ?? market.decimals,
         newer: prior?.newer ?? onChain?.newer ?? false,
         price: market.price ?? prior?.price ?? null,

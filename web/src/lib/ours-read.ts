@@ -2,6 +2,7 @@ import type { Candle, Cut } from "./candles.ts";
 import type { Holder } from "./holders.ts";
 import type { Frame, Market, Stats } from "./market.ts";
 import { isAddress, list, number, record, share, SOL, text, whole } from "./market-read.ts";
+import type { Pool, Pools } from "./more-read.ts";
 import { short } from "./format.ts";
 import type { Trader } from "./traders.ts";
 import type { Trade } from "./trades.ts";
@@ -52,6 +53,9 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
   const [cost, supply, born] = [number(price) || null, number(coins, 0, MANY) || null, time(made)];
   const worth = cost && supply ? cost * supply : null;
   const seen = born !== null;
+  const curveShare = share(curve);
+  const creator = isAddress(maker) && maker !== "11111111111111111111111111111111" ? maker : null;
+  const isPump = seen || curveShare !== null || creator !== null;
   return {
     whole: seen,
     full: STRETCHES.filter(([, lasts]) => seen || since + lasts * 1000 <= at).map(([frame]) => frame),
@@ -68,18 +72,18 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
       holders: whole(holders),
       top: share(top),
       dev: share(dev),
-      curve: share(curve),
-      launchpad: "pump.fun",
+      curve: curveShare,
+      launchpad: isPump ? "pump.fun" : null,
       bonded: time(bonded),
       pool: isAddress(pool) ? pool : null,
       made: born,
       supply,
-      maker: isAddress(maker) ? maker : null,
-      makerCoins: whole(makerCoins),
-      makerBonded: whole(makerBonded),
-      // pump.fun gives both rights away when it makes a coin.
-      mintable: false,
-      freezable: false,
+      maker: creator,
+      makerCoins: creator ? whole(makerCoins) : null,
+      makerBonded: creator ? whole(makerBonded) : null,
+      // pump.fun gives both rights away when it makes a coin; external venue tokens are checked on-chain.
+      mintable: isPump ? false : null,
+      freezable: isPump ? false : null,
       links: { site: null, x: null, telegram: null },
       stats: { "5m": stretch(row[22]), "1h": stretch(row[23]), "6h": stretch(row[24]), "24h": stretch(row[25]) },
       minute: stretch(row[21]),
@@ -103,7 +107,9 @@ export function both(ours: Ours | undefined, theirs: Market | undefined): Market
   if (!ours || !theirs) return ours?.market ?? theirs;
   const { market, full } = ours;
   const all: Record<string, unknown> = { ...theirs };
-  for (const [key, value] of Object.entries(market)) if (value !== null && value !== undefined && key !== "links" && key !== "stats") all[key] = value;
+  for (const [key, value] of Object.entries(market)) {
+    if (value !== null && value !== undefined && key !== "links" && key !== "stats" && (ours.whole || key !== "decimals")) all[key] = value;
+  }
   // How many coins somebody made before our node began, it cannot know.
   for (const key of ["makerCoins", "makerBonded"] as const) all[key] = Math.max(market[key] ?? 0, theirs[key] ?? 0) || (market[key] ?? theirs[key]);
   // Names as whoever looks at all coins writes them; preserve our icon and merge links from both sides.
@@ -208,6 +214,36 @@ export function readOurCandles(answer: unknown, { what, unit }: Pick<Cut, "what"
 export function readAboutCoin(answer: unknown): { name: string; symbol: string; uri: string } | null {
   const page = record(answer);
   return typeof page.uri === "string" ? { name: text(page.name, 60), symbol: text(page.symbol, 20), uri: page.uri.slice(0, 300) } : null;
+}
+
+/** Pools where a coin trades as indexed by our node, deepest liquidity first. Returns null when none are known. */
+export function readOurPools(answer: unknown): Pools | null {
+  const page = record(answer);
+  if (!Array.isArray(page.pools)) return null;
+  const pools = page.pools
+    .flatMap((row): Pool[] => {
+      const [address, dex, against, liquidity, volume, trades, change, made] = list(row);
+      if (!isAddress(address)) return [];
+      return [{
+        address,
+        dex: text(dex, 30) || "Pool",
+        against: text(against, 14) || "-",
+        liquidity: number(liquidity, 0) ?? 0,
+        volume: number(volume, 0) ?? 0,
+        trades: whole(trades) ?? 0,
+        change: number(change, -100, 1e12),
+        made: time(made),
+      }];
+    })
+    .sort((a, b) => b.liquidity - a.liquidity || b.volume - a.volume);
+  if (!pools.length) return null;
+  // A curve that the coin has left is empty.
+  const open = pools.filter(({ liquidity }) => liquidity >= 1);
+  return {
+    pools: open.length ? open : pools,
+    liquidity: open.length ? open.reduce((sum, { liquidity }) => sum + liquidity, 0) : null,
+    people: {},
+  };
 }
 
 export { SOL };

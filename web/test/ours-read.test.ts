@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { both, readAboutCoin, readCoins, readOurCandles, readOurHolders, readOurTraders, readOurTrades } from "../src/lib/ours-read.ts";
+import { both, readAboutCoin, readCoins, readOurCandles, readOurHolders, readOurPools, readOurTraders, readOurTrades } from "../src/lib/ours-read.ts";
 import type { Market } from "../src/lib/market.ts";
 
 const MINT = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
@@ -188,4 +188,114 @@ test("reads trades, holders, traders, candles and about from our node", () => {
 
   const about = readAboutCoin({ at: 1, since: 1, sol: 50, whole: 1, name: "Blood", symbol: "BLOOD", uri: "https://example.com/m.json" });
   assert.deepEqual(about, { name: "Blood", symbol: "BLOOD", uri: "https://example.com/m.json" });
+});
+
+test("reads multi-DEX pools from our node, sorted deepest first and filtering empty curves", () => {
+  const CURVE = "4wTV1YmiEkRvAtNtsSGPtUrqRYQMe5SKy2uB4Jjaxnjf";
+  const RAY_POOL = "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2";
+  const CPMM_POOL = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
+  const DAMM_POOL = "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG";
+
+  const parsed = readOurPools({
+    at: 1_798_453_375,
+    since: 1_798_453_281,
+    sol: 58.7,
+    pools: [
+      // Graduated empty pump.fun curve (< $1 liquidity) should be filtered out when open pools exist.
+      [CURVE, "pump.fun curve", "SOL", 0, 1_500, 12, -5.2, 1_798_440_000],
+      [RAY_POOL, "Raydium", "SOL", 10_000, 25_000, 80, 4.5, 1_798_445_000],
+      // Tied liquidity with Raydium, higher volume -> must sort before Raydium.
+      [CPMM_POOL, "Raydium CPMM", "USDC", 10_000, 60_000, 210, null, 0],
+      [POOL, "PumpSwap", "SOL", 45_000.5, 120_000, 540, 18.25, 1_798_450_000],
+      [DAMM_POOL, "Meteora DAMM v2", "SOL", 5_250.25, 9_100, 31, -12.5, 1_798_451_000],
+    ],
+  });
+
+  assert.ok(parsed);
+  assert.deepEqual(
+    parsed.pools.map(({ address, dex, against }) => [address, dex, against]),
+    [
+      [POOL, "PumpSwap", "SOL"],
+      [CPMM_POOL, "Raydium CPMM", "USDC"],
+      [RAY_POOL, "Raydium", "SOL"],
+      [DAMM_POOL, "Meteora DAMM v2", "SOL"],
+    ],
+  );
+  assert.equal(parsed.liquidity, 45_000.5 + 10_000 + 10_000 + 5_250.25);
+  assert.deepEqual(parsed.people, {});
+  assert.equal(parsed.pools[0].made, 1_798_450_000_000);
+  assert.equal(parsed.pools[0].change, 18.25);
+  assert.equal(parsed.pools[0].trades, 540);
+  assert.equal(parsed.pools[1].change, null);
+  assert.equal(parsed.pools[1].made, null);
+});
+
+test("keeps a pump.fun curve when it is the only pool or all pools are below $1", () => {
+  const CURVE = "4wTV1YmiEkRvAtNtsSGPtUrqRYQMe5SKy2uB4Jjaxnjf";
+  const active = readOurPools({
+    at: 1_798_453_375,
+    since: 1_798_453_281,
+    sol: 58.7,
+    pools: [[CURVE, "pump.fun curve", "SOL", 8_420, 19_000, 95, 32.1, 1_798_452_000]],
+  });
+  assert.ok(active);
+  assert.equal(active.pools.length, 1);
+  assert.equal(active.pools[0].dex, "pump.fun curve");
+  assert.equal(active.liquidity, 8_420);
+
+  const drained = readOurPools({
+    at: 1_798_453_375,
+    since: 1_798_453_281,
+    sol: 58.7,
+    pools: [[CURVE, "pump.fun curve", "SOL", 0.4, 120, 3, -99, 1_798_452_000]],
+  });
+  assert.ok(drained);
+  assert.equal(drained.pools.length, 1);
+  assert.equal(drained.pools[0].address, CURVE);
+  assert.equal(drained.liquidity, null);
+  assert.deepEqual(drained.people, {});
+});
+
+test("rejects malformed pool rows, sanitizes bad fields, and returns null on empty lists", () => {
+  for (const empty of [null, undefined, "bad", [], {}, { pools: "bad" }, { pools: [] }, { pools: [null, 42, {}, ["not-an-address", "PumpSwap", "SOL", 100, 50, 1, 0, 1000]] }]) {
+    assert.equal(readOurPools(empty), null);
+  }
+
+  const parsed = readOurPools({
+    at: 1_798_453_375,
+    since: 1_798_453_281,
+    sol: 58.7,
+    pools: [
+      null,
+      ["bad", "PumpSwap", "SOL", 9_999, 9_999, 10, 5, 1_798_450_000],
+      [POOL, "", "", -50, Number.NaN, -3, -250, -10],
+      [FAN, "A".repeat(45), "B".repeat(25), 500, 100, 4.6, 15, 0],
+    ],
+  });
+  assert.ok(parsed);
+  // Only the >= $1 pool (FAN) remains in open; POOL had sanitized liquidity 0.
+  assert.equal(parsed.pools.length, 1);
+  assert.equal(parsed.pools[0].address, FAN);
+  assert.equal(parsed.pools[0].dex, "A".repeat(30));
+  assert.equal(parsed.pools[0].against, "B".repeat(14));
+  assert.equal(parsed.pools[0].trades, 5);
+  assert.equal(parsed.pools[0].made, null);
+  assert.equal(parsed.liquidity, 500);
+
+  // Verify default fallbacks on a single row whose numeric fields are invalid.
+  const fallback = readOurPools({
+    pools: [[POOL, null, 123, -50, Number.NaN, -3, -250, 0]],
+  });
+  assert.ok(fallback);
+  assert.deepEqual(fallback.pools[0], {
+    address: POOL,
+    dex: "Pool",
+    against: "-",
+    liquidity: 0,
+    volume: 0,
+    trades: 0,
+    change: null,
+    made: null,
+  });
+  assert.equal(fallback.liquidity, null);
 });

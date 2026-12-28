@@ -1,10 +1,26 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { beforeEach, test } from "node:test";
+import * as web3 from "@solana/web3.js";
 import { PublicKey } from "@solana/web3.js";
+import { TOKEN } from "../src/lib/amm.ts";
+import { buildSwapOrders, MAX_TX_BYTES, measureOrder } from "../src/lib/carry.ts";
 import type { PumpCoin } from "../src/lib/pump.ts";
 import { readCoin } from "../src/lib/pump-read.ts";
-import { type Elsewhere, fromPump, fromVenues, priceIn, pumpCoin, quote } from "../src/lib/quote.ts";
+import {
+  BRIDGE_SOL,
+  BRIDGE_USDC,
+  bridgesFor,
+  combineHop,
+  type Elsewhere,
+  fromPump,
+  fromVenues,
+  priceIn,
+  pumpCoin,
+  quote,
+  quoteDirect,
+  quoteViaBridge,
+} from "../src/lib/quote.ts";
 import { type PoolSide, type PoolView, SOL_MINT, type Token, USDC_MINT } from "../src/lib/token.ts";
 import type { Venue } from "../src/lib/venue.ts";
 
@@ -26,18 +42,28 @@ const USDC = token(USDC_MINT, "USDC");
 const BLOOD = token("SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", "BLOOD");
 const named = (what: string, symbol: string) => token(coins.find((one) => one.what === what)!.mint, symbol);
 const STRANGE = token("Str4ngerXbCJ5Fq8Dkjt3ChuTM8eZzRPqzTWEfPhQqa", "ODD");
+const TRUMP = token("6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN", "TRUMP");
+const BONK = token("DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", "BONK", 5);
+const USER = new PublicKey(Uint8Array.from({ length: 32 }, (_, i) => i + 11));
+
+const pairKey = (a: Token | string, b: Token | string) => [typeof a === "string" ? a : a.mint, typeof b === "string" ? b : b.mint].sort().join("/");
 
 /** What the site answers for a coin: the coin, or a status with a sentence. */
 let answers: Record<string, PumpCoin | [number, string]>;
-/** What Raydium and Meteora have, whatever the pair is. */
+/** What Raydium and Meteora have, whatever the pair is, unless overridden in `venuesByPair`. */
 let elsewhere: Elsewhere | [number, string];
+let venuesByPair: Record<string, Elsewhere | [number, string]>;
 let asked: string[];
 beforeEach(() => {
-  [answers, elsewhere, asked] = [{}, { venues: [], against: null }, []];
+  [answers, elsewhere, venuesByPair, asked] = [{}, { venues: [], against: null }, {}, []];
   globalThis.fetch = (async (url: string) => {
     asked.push(url);
     const [, , what, mint] = url.split("/");
-    if (what === "venues") return Array.isArray(elsewhere) ? Response.json({ error: elsewhere[1] }, { status: elsewhere[0] }) : Response.json(elsewhere);
+    if (what === "venues") {
+      const key = url.slice("/api/venues/".length);
+      const reply = key in venuesByPair ? venuesByPair[key] : elsewhere;
+      return Array.isArray(reply) ? Response.json({ error: reply[1] }, { status: reply[0] }) : Response.json(reply);
+    }
     if (what === "tokens") return Response.json({ token: named("a pool in another coin", "ODD") });
     const answer = answers[mint] ?? [404, "This is no coin of pump.fun."];
     return Array.isArray(answer) ? Response.json({ error: answer[1] }, { status: answer[0] }) : Response.json({ coin: answer });
@@ -45,16 +71,28 @@ beforeEach(() => {
 });
 
 const swap = (from: Token, to: Token, amount: bigint, pools: PoolView[] = [], slippage = 50) => quote(pools, from, to, amount, slippage, new AbortController().signal);
-const side = (one: Token, has: bigint): PoolSide => ({ ...one, vault: "", has: String(has) });
-const pool = (a: Token, hasA: bigint, b: Token, hasB: bigint): PoolView => ({ address: "", fee: 100, a: side(a, hasA), b: side(b, hasB), sharesMint: "", shares: "1" });
+const side = (one: Token, has: bigint): PoolSide => ({ ...one, vault: PublicKey.unique().toBase58(), has: String(has) });
+const pool = (a: Token, hasA: bigint, b: Token, hasB: bigint): PoolView => ({
+  address: PublicKey.unique().toBase58(),
+  fee: 100,
+  a: side(a, hasA),
+  b: side(b, hasB),
+  sharesMint: PublicKey.unique().toBase58(),
+  shares: "1",
+});
 
 test("a coin of pump.fun is swapped there", async () => {
   answers[BLOOD.mint] = await coinOf(BLOOD.mint);
   const one = await swap(SOL, BLOOD, 500_000_000n);
   assert.deepEqual([one.way, one.pool, one.pump?.buys, one.pays, one.fee], [["PumpSwap pool"], null, true, 500_000_000n, 0.012]);
   assert.equal(one.least, (one.out * 9_950n) / 10_000n);
-  // Pump.fun does not have to be asked about SOL.
-  assert.deepEqual(asked, [`/api/curve/${BLOOD.mint}`, `/api/venues/${BLOOD.mint}/${SOL_MINT}`]);
+  // Pump.fun does not have to be asked about SOL or USDC.
+  assert.deepEqual(asked, [
+    `/api/curve/${BLOOD.mint}`,
+    `/api/venues/${pairKey(SOL, BLOOD)}`,
+    `/api/venues/${pairKey(SOL, USDC)}`,
+    `/api/venues/${pairKey(USDC, BLOOD)}`,
+  ]);
   const back = await swap(BLOOD, SOL, one.out);
   assert.ok(back.out < 500_000_000n && back.out > 480_000_000n && back.pump?.buys === false);
 });
@@ -189,4 +227,251 @@ test("says what a coin of another exchange can be paid with, and what is wrong w
   assert.ok((await swap(SOL, STRANGE, 10n ** 8n)).out > 0n);
   await assert.rejects(swap(SOL, STRANGE, 10n ** 12n), { message: "There is not enough ODD here for that many SOL." });
   await assert.rejects(swap(SOL, STRANGE, 1n), { message: "The amount is too small." });
+});
+
+/** Builds a venue with valid Solana public keys so transaction assembly and byte-size measurement run end to end. */
+function realVenue(kind: Venue["kind"], a: Token, hasA: bigint, b: Token, hasB: bigint, take = 2_500_000, stepCount = 0): Venue {
+  const moreCount = kind === "cpmm" || kind === "clmm" ? 2 : kind === "dlmm" ? 1 : 0;
+  const steps = Array.from({ length: stepCount }, () => PublicKey.unique().toBase58());
+  return {
+    kind,
+    address: PublicKey.unique().toBase58(),
+    a: { mint: a.mint, newer: a.newer, tax: null, vault: PublicKey.unique().toBase58() },
+    b: { mint: b.mint, newer: b.newer, tax: null, vault: PublicKey.unique().toBase58() },
+    takes: [[take, 0], [take, 0]],
+    holds: { a: String(hasA), b: String(hasB) },
+    more: Array.from({ length: moreCount }, () => PublicKey.unique().toBase58()),
+    steps: [steps, steps],
+  };
+}
+
+const isCloseWsol = (ix: web3.TransactionInstruction) => ix.programId.equals(TOKEN) && ix.data.length === 1 && ix.data[0] === 9;
+const isSyncNative = (ix: web3.TransactionInstruction) => ix.programId.equals(TOKEN) && ix.data.length === 1 && ix.data[0] === 17;
+
+test("bridgesFor picks the expected intermediate tokens for every pair shape", () => {
+  assert.deepEqual(bridgesFor(SOL, USDC), []);
+  assert.deepEqual(bridgesFor(USDC, SOL), []);
+  assert.deepEqual(bridgesFor(SOL, SOL), []);
+  assert.deepEqual(bridgesFor(SOL, TRUMP).map((t) => t.mint), [USDC_MINT]);
+  assert.deepEqual(bridgesFor(TRUMP, SOL).map((t) => t.mint), [USDC_MINT]);
+  assert.deepEqual(bridgesFor(USDC, BLOOD).map((t) => t.mint), [SOL_MINT]);
+  assert.deepEqual(bridgesFor(BLOOD, USDC).map((t) => t.mint), [SOL_MINT]);
+  assert.deepEqual(bridgesFor(TRUMP, BONK).map((t) => t.mint), [SOL_MINT, USDC_MINT]);
+});
+
+test("SOL -> USDC -> Token multi-hop succeeds when no direct SOL pool exists (e.g. TRUMP)", async () => {
+  const solUsdc = realVenue("cpmm", SOL, 10_000n * 10n ** 9n, USDC, 1_500_000n * 10n ** 6n);
+  const usdcTrump = realVenue("damm", USDC, 2_000_000n * 10n ** 6n, TRUMP, 200_000n * 10n ** 6n);
+  venuesByPair[pairKey(SOL, TRUMP)] = { venues: [], against: USDC_MINT };
+  venuesByPair[pairKey(SOL, USDC)] = { venues: [solUsdc], against: null };
+  venuesByPair[pairKey(USDC, TRUMP)] = { venues: [usdcTrump], against: null };
+
+  const best = await swap(SOL, TRUMP, 1_000_000_000n, [], 50);
+  assert.ok(best.hop);
+  assert.equal(best.hop.bridge.mint, USDC_MINT);
+  assert.equal(best.hop.second.amount, best.hop.first.least);
+  assert.equal(best.pool, null);
+  assert.equal(best.pump, null);
+  assert.equal(best.venue, null);
+  assert.equal(best.out, best.hop.second.out);
+  assert.equal(best.least, best.hop.second.least);
+  assert.equal(best.pays, 1_000_000_000n);
+  assert.deepEqual(best.way, ["Raydium pool to USDC", "Meteora pool"]);
+  assert.equal(best.way.join(", then "), "Raydium pool to USDC, then Meteora pool");
+  assert.ok(Math.abs(best.fee - (1 - (1 - 0.0025) * (1 - 0.0025))) < 1e-12);
+  assert.ok(best.impact >= 0 && best.impact <= 1);
+  // Selling TRUMP back into SOL works through the same USDC bridge.
+  const back = await swap(TRUMP, SOL, best.out, [], 50);
+  assert.ok(back.hop && back.hop.bridge.mint === USDC_MINT);
+  assert.ok(back.out > 950_000_000n && back.out < 1_000_000_000n);
+});
+
+test("USDC -> SOL -> PumpCoin multi-hop routes through PumpSwap and bonding curves with zero extra curve fetches", async () => {
+  const bloodCoin = await coinOf(BLOOD.mint);
+  answers[BLOOD.mint] = bloodCoin;
+  const solUsdc = realVenue("cpmm", SOL, 10_000n * 10n ** 9n, USDC, 1_500_000n * 10n ** 6n);
+  venuesByPair[pairKey(USDC, SOL)] = { venues: [solUsdc], against: null };
+
+  const buyBlood = await swap(USDC, BLOOD, 150n * 10n ** 6n, [], 100);
+  assert.ok(buyBlood.hop);
+  assert.equal(buyBlood.hop.bridge.mint, SOL_MINT);
+  assert.equal(buyBlood.hop.first.venue?.at.address, solUsdc.address);
+  assert.equal(buyBlood.hop.second.pump?.coin.mint, BLOOD.mint);
+  assert.equal(buyBlood.hop.second.pump?.buys, true);
+  assert.equal(buyBlood.hop.second.amount, buyBlood.hop.first.least);
+  assert.deepEqual(buyBlood.way, ["Raydium pool to SOL", "PumpSwap pool"]);
+  // Only one /api/curve fetch was made (for BLOOD), zero for SOL or USDC.
+  assert.deepEqual(asked.filter((url) => url.startsWith("/api/curve/")), [`/api/curve/${BLOOD.mint}`]);
+
+  // Selling BLOOD straight into USDC routes BLOOD -> SOL (PumpSwap) -> USDC (Raydium CPMM).
+  asked = [];
+  const sellBlood = await swap(BLOOD, USDC, buyBlood.out, [], 100);
+  assert.ok(sellBlood.hop && sellBlood.hop.bridge.mint === SOL_MINT);
+  assert.equal(sellBlood.hop.first.pump?.buys, false);
+  assert.equal(sellBlood.hop.second.venue?.at.address, solUsdc.address);
+  assert.ok(sellBlood.out > 130n * 10n ** 6n && sellBlood.out < 150n * 10n ** 6n);
+  assert.deepEqual(asked.filter((url) => url.startsWith("/api/curve/")), [`/api/curve/${BLOOD.mint}`]);
+
+  // Buying a live pump.fun bonding-curve coin with USDC also works via SOL bridge.
+  const curveToken = named("a curve", "NEW");
+  answers[curveToken.mint] = await coinOf(curveToken.mint);
+  const buyCurve = await swap(USDC, curveToken, 75n * 10n ** 6n, [], 100);
+  assert.ok(buyCurve.hop && buyCurve.hop.bridge.mint === SOL_MINT);
+  assert.equal(buyCurve.hop.second.pump?.coin.curve !== null, true);
+  assert.deepEqual(buyCurve.way, ["Raydium pool to SOL", "pump.fun curve"]);
+});
+
+test("Token A -> SOL -> Token B and Token A -> USDC -> Token B compete and pick the higher output", async () => {
+  const bloodCoin = await coinOf(BLOOD.mint);
+  const solBonk = realVenue("damm", SOL, 5_000n * 10n ** 9n, BONK, 5_000_000_000n * 10n ** 5n);
+  const bloodUsdc = realVenue("cpmm", BLOOD, 100_000n * 10n ** 6n, USDC, 1_000n * 10n ** 6n);
+  const usdcBonk = realVenue("cpmm", USDC, 100_000n * 10n ** 6n, BONK, 1_000_000_000n * 10n ** 5n);
+
+  // Pure deterministic check via quoteViaBridge + combineHop.
+  const viaSol = quoteViaBridge({ pools: [], sold: bloodCoin, secondVenues: [solBonk] }, BLOOD, BRIDGE_SOL, BONK, 10_000_000_000n, 100);
+  assert.ok(viaSol?.hop && viaSol.hop.bridge.mint === SOL_MINT);
+  assert.equal(viaSol.hop.first.pump?.buys, false);
+  assert.equal(viaSol.hop.second.venue?.at.address, solBonk.address);
+
+  // Full quote() competes SOL and USDC bridges for BLOOD -> BONK.
+  answers[BLOOD.mint] = bloodCoin;
+  venuesByPair[pairKey(SOL, BONK)] = { venues: [solBonk], against: null };
+  venuesByPair[pairKey(BLOOD, USDC)] = { venues: [bloodUsdc], against: null };
+  venuesByPair[pairKey(USDC, BONK)] = { venues: [usdcBonk], against: null };
+
+  const best = await swap(BLOOD, BONK, 10_000_000_000n, [], 100);
+  const viaUsdc = quoteViaBridge({ pools: [], firstVenues: [bloodUsdc], secondVenues: [usdcBonk] }, BLOOD, BRIDGE_USDC, BONK, 10_000_000_000n, 100);
+  assert.ok(viaSol && viaUsdc);
+  assert.equal(best.out, viaSol.out >= viaUsdc.out ? viaSol.out : viaUsdc.out);
+  assert.equal(best.hop?.bridge.mint, viaSol.out >= viaUsdc.out ? SOL_MINT : USDC_MINT);
+});
+
+test("direct pool beats 2-hop when direct pays more, and 2-hop beats shallow direct pool when 2-hop pays more", () => {
+  const solUsdc = realVenue("cpmm", SOL, 10_000n * 10n ** 9n, USDC, 1_500_000n * 10n ** 6n);
+  const usdcTrump = realVenue("damm", USDC, 2_000_000n * 10n ** 6n, TRUMP, 200_000n * 10n ** 6n);
+  const deepDirect = realVenue("cpmm", SOL, 10_000n * 10n ** 9n, TRUMP, 200_000n * 10n ** 6n);
+  const shallowDirect = realVenue("cpmm", SOL, 2n * 10n ** 9n, TRUMP, 30n * 10n ** 6n);
+
+  const hopped = quoteViaBridge({ pools: [], firstVenues: [solUsdc], secondVenues: [usdcTrump] }, SOL, BRIDGE_USDC, TRUMP, 1_000_000_000n, 50)!;
+  const goodDirect = quoteDirect({ pools: [], venues: [deepDirect] }, SOL, TRUMP, 1_000_000_000n, 50)!;
+  const badDirect = quoteDirect({ pools: [], venues: [shallowDirect] }, SOL, TRUMP, 1_000_000_000n, 50)!;
+
+  assert.ok(goodDirect.out > hopped.out, "deep direct pool should pay more than 2-hop");
+  assert.ok(hopped.out > badDirect.out, "2-hop should beat shallow direct pool");
+});
+
+test("direct vs 2-hop selection works end to end in quote(), and bridge errors never break a working direct quote", async () => {
+  const solUsdc = realVenue("cpmm", SOL, 10_000n * 10n ** 9n, USDC, 1_500_000n * 10n ** 6n);
+  const usdcTrump = realVenue("damm", USDC, 2_000_000n * 10n ** 6n, TRUMP, 200_000n * 10n ** 6n);
+  const deepDirect = realVenue("cpmm", SOL, 10_000n * 10n ** 9n, TRUMP, 200_000n * 10n ** 6n);
+  const shallowDirect = realVenue("cpmm", SOL, 2n * 10n ** 9n, TRUMP, 30n * 10n ** 6n);
+
+  venuesByPair[pairKey(SOL, USDC)] = { venues: [solUsdc], against: null };
+  venuesByPair[pairKey(USDC, TRUMP)] = { venues: [usdcTrump], against: null };
+
+  // Deep direct wins over 2-hop.
+  venuesByPair[pairKey(SOL, TRUMP)] = { venues: [deepDirect], against: null };
+  const directWin = await swap(SOL, TRUMP, 1_000_000_000n);
+  assert.equal(directWin.hop, null);
+  assert.equal(directWin.venue?.at.address, deepDirect.address);
+
+  // 2-hop beats shallow direct.
+  venuesByPair[pairKey(SOL, TRUMP)] = { venues: [shallowDirect], against: null };
+  const hopWin = await swap(SOL, TRUMP, 1_000_000_000n);
+  assert.ok(hopWin.hop && hopWin.hop.bridge.mint === USDC_MINT);
+
+  // Failing bridge venue fetch never breaks a working direct quote.
+  venuesByPair[pairKey(SOL, USDC)] = [502, "Bridge temporarily unavailable."];
+  const resilientDirect = await swap(SOL, TRUMP, 1_000_000_000n);
+  assert.equal(resilientDirect.hop, null);
+  assert.equal(resilientDirect.venue?.at.address, shallowDirect.address);
+
+  // Failing direct venue fetch never breaks a working 2-hop quote.
+  venuesByPair[pairKey(SOL, TRUMP)] = [502, "Direct temporarily unavailable."];
+  venuesByPair[pairKey(SOL, USDC)] = { venues: [solUsdc], against: null };
+  const resilientHop = await swap(SOL, TRUMP, 1_000_000_000n);
+  assert.ok(resilientHop.hop && resilientHop.hop.bridge.mint === USDC_MINT);
+});
+
+test("atomic 2-hop transactions (CPMM + CPMM and DAMM + CPMM) compile to <= 1,232 bytes in a single order", async () => {
+  const solUsdcCpmm = realVenue("cpmm", SOL, 10_000n * 10n ** 9n, USDC, 1_500_000n * 10n ** 6n);
+  const usdcTrumpCpmm = realVenue("cpmm", USDC, 2_000_000n * 10n ** 6n, TRUMP, 200_000n * 10n ** 6n);
+  const usdcTrumpDamm = realVenue("damm", USDC, 2_000_000n * 10n ** 6n, TRUMP, 200_000n * 10n ** 6n);
+
+  for (const [label, secondVenue] of [["CPMM + CPMM", usdcTrumpCpmm], ["CPMM + DAMM", usdcTrumpDamm]] as const) {
+    const hopped = quoteViaBridge({ pools: [], firstVenues: [solUsdcCpmm], secondVenues: [secondVenue] }, SOL, BRIDGE_USDC, TRUMP, 1_000_000_000n, 50)!;
+    const orders = await buildSwapOrders(USER.toBase58(), hopped);
+    assert.equal(orders.length, 1, `${label} must compile into 1 atomic order`);
+    assert.equal(orders[0].elsewhere, true);
+    const bytes = measureOrder(web3, USER, orders[0]);
+    assert.ok(bytes <= MAX_TX_BYTES, `${label} serialized size ${bytes} exceeds ${MAX_TX_BYTES}`);
+    // SOL wrapped once at start and unwrapped once at end.
+    assert.equal(orders[0].instructions.filter(isSyncNative).length, 1, `${label} should wrap SOL once`);
+    assert.equal(orders[0].instructions.filter(isCloseWsol).length, 1, `${label} should unwrap WSOL once`);
+  }
+});
+
+test("atomic 2-hop handles WSOL <-> native SOL transitions across PumpSwap, pump.fun curves, and Blood pools", async () => {
+  const solUsdcCpmm = realVenue("cpmm", SOL, 10_000n * 10n ** 9n, USDC, 1_500_000n * 10n ** 6n);
+  const bloodCoin = await coinOf(BLOOD.mint);
+  const curveToken = named("a curve", "NEW");
+  const curveCoin = await coinOf(curveToken.mint);
+
+  // 1. USDC -> WSOL (CPMM) -> BLOOD (PumpSwap): WSOL stays wrapped between legs, unwraps once at end.
+  const usdcToBlood = quoteViaBridge({ pools: [], bought: bloodCoin, firstVenues: [solUsdcCpmm] }, USDC, BRIDGE_SOL, BLOOD, 150n * 10n ** 6n, 100)!;
+  const pumpPoolOrders = await buildSwapOrders(USER.toBase58(), usdcToBlood);
+  assert.equal(pumpPoolOrders.length, 1);
+  assert.equal(pumpPoolOrders[0].elsewhere, true);
+  assert.ok(measureOrder(web3, USER, pumpPoolOrders[0]) <= MAX_TX_BYTES);
+  assert.equal(pumpPoolOrders[0].instructions.filter(isSyncNative).length, 0);
+  assert.equal(pumpPoolOrders[0].instructions.filter(isCloseWsol).length, 1);
+
+  // 2. USDC -> WSOL (CPMM) -> NEW (pump.fun curve buy): unwraps WSOL between legs so native SOL pays curve, no trailing unwrap.
+  const usdcToCurve = quoteViaBridge({ pools: [], bought: curveCoin, firstVenues: [solUsdcCpmm] }, USDC, BRIDGE_SOL, curveToken, 75n * 10n ** 6n, 100)!;
+  const curveBuyOrders = await buildSwapOrders(USER.toBase58(), usdcToCurve);
+  assert.equal(curveBuyOrders.length, 1);
+  assert.ok(measureOrder(web3, USER, curveBuyOrders[0]) <= MAX_TX_BYTES);
+  assert.equal(curveBuyOrders[0].instructions.filter(isCloseWsol).length, 1);
+  assert.equal(isCloseWsol(curveBuyOrders[0].instructions.at(-1)!), false, "unwrap must occur before the curve buy, not at the end");
+
+  // 3. NEW (pump.fun curve sell) -> native SOL -> wrap(first.least) -> USDC (CPMM): wraps between legs and unwraps once at end.
+  const curveToUsdc = quoteViaBridge({ pools: [], sold: curveCoin, secondVenues: [solUsdcCpmm] }, curveToken, BRIDGE_SOL, USDC, 50_000_000_000n, 100)!;
+  const curveSellOrders = await buildSwapOrders(USER.toBase58(), curveToUsdc);
+  assert.equal(curveSellOrders.length, 1);
+  assert.ok(measureOrder(web3, USER, curveSellOrders[0]) <= MAX_TX_BYTES);
+  assert.equal(curveSellOrders[0].instructions.filter(isSyncNative).length, 1);
+  assert.equal(curveSellOrders[0].instructions.filter(isCloseWsol).length, 1);
+  assert.equal(isCloseWsol(curveSellOrders[0].instructions.at(-1)!), true);
+
+  // 4. Blood pool + CPMM: atomic, and `elsewhere` is NOT set because our AMM program is invoked.
+  const bloodSolUsdc = pool(SOL, 10_000n * 10n ** 9n, USDC, 1_500_000n * 10n ** 6n);
+  const usdcTrumpCpmm = realVenue("cpmm", USDC, 2_000_000n * 10n ** 6n, TRUMP, 200_000n * 10n ** 6n);
+  const bloodHop = quoteViaBridge({ pools: [bloodSolUsdc], secondVenues: [usdcTrumpCpmm] }, SOL, BRIDGE_USDC, TRUMP, 1_000_000_000n, 50)!;
+  const bloodOrders = await buildSwapOrders(USER.toBase58(), bloodHop);
+  assert.equal(bloodOrders.length, 1);
+  assert.equal(bloodOrders[0].elsewhere, undefined);
+  assert.ok(measureOrder(web3, USER, bloodOrders[0]) <= MAX_TX_BYTES);
+});
+
+test("oversized 2-hop swap automatically falls back to two sequential orders, each <= 1,232 bytes", async () => {
+  const bigClmm = realVenue("clmm", SOL, 10_000n * 10n ** 9n, USDC, 1_500_000n * 10n ** 6n, 2_500_000, 10);
+  const bigDlmm = realVenue("dlmm", USDC, 2_000_000n * 10n ** 6n, TRUMP, 200_000n * 10n ** 6n, 2_500_000, 10);
+  const first = fromVenues([bigClmm], SOL, BRIDGE_USDC, 1_000_000_000n, 25)!;
+  const second = fromVenues([bigDlmm], BRIDGE_USDC, TRUMP, first.least, 25)!;
+  const oversized = combineHop(BRIDGE_USDC, first, second);
+
+  const orders = await buildSwapOrders(USER.toBase58(), oversized);
+  assert.equal(orders.length, 2, "oversized CLMM + DLMM hop must fall back to 2 sequential orders");
+  assert.ok(measureOrder(web3, USER, orders[0]) <= MAX_TX_BYTES);
+  assert.ok(measureOrder(web3, USER, orders[1]) <= MAX_TX_BYTES);
+  assert.equal(orders[0].elsewhere, true);
+  assert.equal(orders[1].elsewhere, true);
+
+  // Also verify compute-budget overflow falls back to 2 orders even when byte size fits.
+  const cpmm1 = realVenue("cpmm", SOL, 10_000n * 10n ** 9n, USDC, 1_500_000n * 10n ** 6n);
+  const cpmm2 = realVenue("cpmm", USDC, 2_000_000n * 10n ** 6n, TRUMP, 200_000n * 10n ** 6n);
+  const heavy1 = { ...fromVenues([cpmm1], SOL, BRIDGE_USDC, 1_000_000_000n, 25)!, venue: { at: cpmm1, forward: true, turns: 60 } };
+  const heavy2 = { ...fromVenues([cpmm2], BRIDGE_USDC, TRUMP, heavy1.least, 25)!, venue: { at: cpmm2, forward: true, turns: 60 } };
+  const heavyOrders = await buildSwapOrders(USER.toBase58(), combineHop(BRIDGE_USDC, heavy1, heavy2));
+  assert.equal(heavyOrders.length, 2, "2-hop exceeding 1,400,000 CU must fall back to 2 sequential orders");
 });
