@@ -2,9 +2,10 @@ import { ask, Said } from "./ask.ts";
 import { trade } from "./curve.ts";
 import { buy, feeOf, type PumpCoin, sell } from "./pump.ts";
 import { type PoolSide, type PoolView, SOL_MINT, type Token, toNumber, USDC_MINT } from "./token.ts";
+import { EXCHANGE, fillAt, spotOf, takeOf, type Venue } from "./venue.ts";
 
-// What a swap would bring: from the pools of this AMM, and on pump.fun, where a coin has a curve first and a pool later.
-// The better one wins.
+// What a swap would bring: from the pools of this AMM, on pump.fun, where a coin has a curve first and a pool later, and
+// from the pools of Raydium and Meteora. The best one wins.
 
 export interface Quote {
   from: Token;
@@ -25,6 +26,8 @@ export interface Quote {
   pool: { view: PoolView; into: PoolSide; outOf: PoolSide } | null;
   /** Set when pump.fun does. */
   pump: { coin: PumpCoin; buys: boolean } | null;
+  /** Set when a pool of Raydium or Meteora does. `forward` is a swap of its first token into its second. */
+  venue: { at: Venue; forward: boolean } | null;
 }
 
 /** At least one unit: a swap that may bring nothing is no swap. */
@@ -45,7 +48,7 @@ export function fromPools(pools: PoolView[], from: Token, to: Token, amount: big
     const before = Number(hasOut) / Number(hasIn);
     const paid = Number(done.out) / Number(amount - done.fee);
     const impact = Math.max(1 - paid / before, 0);
-    best = { from, to, amount, pays: amount, out: done.out, least: least(done.out, slippage), impact, fee: view.fee / 10_000, way: ["Blood pool"], pool: { view, into, outOf }, pump: null };
+    best = { from, to, amount, pays: amount, out: done.out, least: least(done.out, slippage), impact, fee: view.fee / 10_000, way: ["Blood pool"], pool: { view, into, outOf }, pump: null, venue: null };
   }
   return best;
 }
@@ -72,7 +75,19 @@ export function fromPump(coin: PumpCoin, from: Token, to: Token, amount: bigint,
   // A curve that does not go on in its pool sells its last coins by their number: exactly these arrive, or none.
   const last = buys && out === left && (coin.mayhem || coin.cashback !== null);
   const way = coin.pool ? ["PumpSwap pool"] : buys && out > left ? ["pump.fun curve", "PumpSwap pool"] : ["pump.fun curve"];
-  return { from, to, amount, pays, out, least: last ? out : least(out, slippage), impact, fee: feeOf(coin), way, pool: null, pump: { coin, buys } };
+  return { from, to, amount, pays, out, least: last ? out : least(out, slippage), impact, fee: feeOf(coin), way, pool: null, pump: { coin, buys }, venue: null };
+}
+
+/** The best of the pools of Raydium and Meteora, or null if none of them can do it. */
+export function fromVenues(venues: Venue[], from: Token, to: Token, amount: bigint, slippage: number): Quote | null {
+  let best: Quote | null = null;
+  for (const at of venues) {
+    const forward = at.a.mint === from.mint;
+    const fill = fillAt(at, amount, forward);
+    if (!fill || (best && fill.out <= best.out)) continue;
+    best = { from, to, amount, ...fill, least: least(fill.out, slippage), fee: takeOf(at, forward), way: [`${EXCHANGE[at.kind]} pool`], pool: null, pump: null, venue: { at, forward } };
+  }
+  return best;
 }
 
 /** What stands on one side of nearly every swap. Neither is a coin of pump.fun, so nobody has to be asked. */
@@ -90,6 +105,15 @@ export async function pumpCoin(mint: string, signal?: AbortSignal): Promise<Pump
   }
 }
 
+/** What Raydium and Meteora have for two tokens. Without a pool it says what the coin of the two trades against, if it does. */
+export interface Elsewhere {
+  venues: Venue[];
+  against: string | null;
+}
+
+/** The same address whichever way a pair is swapped, so that both share one answer. */
+export const venuesOf = (one: string, other: string, signal?: AbortSignal) => ask<Elsewhere>(`/api/venues/${[one, other].sort().join("/")}`, signal && { signal });
+
 /** What people call a token. If nobody can say, its address has to do. */
 async function nameOf(mint: string): Promise<string> {
   if (mint === SOL_MINT) return "SOL";
@@ -98,11 +122,15 @@ async function nameOf(mint: string): Promise<string> {
 }
 
 /** Why there is no price, in a sentence. `sold` and `bought` are what pump.fun has on the two sides. */
-async function refusal(from: Token, to: Token, amount: bigint, sold: PumpCoin | null, bought: PumpCoin | null): Promise<string> {
+async function refusal(from: Token, to: Token, amount: bigint, sold: PumpCoin | null, bought: PumpCoin | null, { venues, against }: Elsewhere): Promise<string> {
   const buys = bought !== null && (bought.quote.mint === from.mint || sold?.quote.mint !== to.mint);
   const [coin, token, other] = buys ? [bought, to, from] : [sold, from, to];
-  if (!coin) return `There is no pool for ${from.symbol} and ${to.symbol} here yet.`;
-  if (coin.at === "away") return `${token.symbol} left pump.fun for another exchange and cannot be traded here.`;
+  if (venues.length) {
+    const worth = Math.max(...venues.map((at) => Number(amount) * spotOf(at, at.a.mint === from.mint)));
+    return worth < 10 ? "The amount is too small." : `There is not enough ${to.symbol} here for that many ${from.symbol}.`;
+  }
+  if (against && (!coin || coin.at === "away")) return MONEY.includes(from.mint) ? `${to.symbol} can only be bought with ${await nameOf(against)}.` : `${from.symbol} can only be sold for ${await nameOf(against)}.`;
+  if (!coin || coin.at === "away") return `There is no pool for ${from.symbol} and ${to.symbol} here yet.`;
   if (coin.quote.mint !== other.mint) return `${token.symbol} can only be ${buys ? "bought with" : "sold for"} ${await nameOf(coin.quote.mint)}.`;
   if (coin.at === "moving") return `The curve of ${token.symbol} is sold out, and its pool opens in a moment.`;
   if (buys) return "The amount is too small.";
@@ -114,16 +142,20 @@ async function refusal(from: Token, to: Token, amount: bigint, sold: PumpCoin | 
 
 /** `slippage` is in hundredths of a percent. Throws a sentence when nobody can do the swap. */
 export async function quote(pools: PoolView[], from: Token, to: Token, amount: bigint, slippage: number, signal: AbortSignal): Promise<Quote> {
-  const ours = fromPools(pools, from, to, amount, slippage);
-  try {
-    const [sold, bought] = await Promise.all([pumpCoin(from.mint, signal), pumpCoin(to.mint, signal)]);
-    const coin = bought?.quote.mint === from.mint ? bought : sold?.quote.mint === to.mint ? sold : null;
-    const theirs = coin && fromPump(coin, from, to, amount, slippage);
-    if (theirs && !(ours && ours.out >= theirs.out)) return theirs;
-    if (ours) return ours;
-    throw new Said(await refusal(from, to, amount, sold, bought));
-  } catch (error) {
-    if (signal.aborted || !ours) throw error;
-    return ours;
-  }
+  const asked = [pumpCoin(from.mint, signal), pumpCoin(to.mint, signal), venuesOf(from.mint, to.mint, signal)] as const;
+  const [sold, bought, elsewhere] = await Promise.allSettled(asked);
+  signal.throwIfAborted();
+  const [out, into] = [sold, bought].map((one) => (one.status === "fulfilled" ? one.value : null));
+  const coin = into?.quote.mint === from.mint ? into : out?.quote.mint === to.mint ? out : null;
+  const offers = [
+    fromPools(pools, from, to, amount, slippage),
+    coin && fromPump(coin, from, to, amount, slippage),
+    elsewhere.status === "fulfilled" ? fromVenues(elsewhere.value.venues, from, to, amount, slippage) : null,
+  ];
+  // Of two that bring the same, the one that stands first.
+  const best = offers.reduce((one, other) => (other && !(one && one.out >= other.out) ? other : one), null);
+  if (best) return best;
+  // Whoever did not answer may well have had a price.
+  for (const one of [sold, bought, elsewhere]) if (one.status === "rejected") throw one.reason;
+  throw new Said(await refusal(from, to, amount, out, into, await asked[2]));
 }

@@ -4,8 +4,9 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { PublicKey, type TransactionInstruction } from "@solana/web3.js";
 import { accountOf, TOKEN, TOKEN_2022, WSOL } from "../src/lib/amm.ts";
+import type { Get } from "../src/lib/book.ts";
 import { buy, feeOf, priceOf, type PumpCoin, sell } from "../src/lib/pump.ts";
-import { type Get, readCoin } from "../src/lib/pump-read.ts";
+import { readCoin } from "../src/lib/pump-read.ts";
 import { curveOf, poolOf, PUMP, PUMP_SWAP, pumpSwap, SETTINGS, TAGS } from "../src/lib/pump-trade.ts";
 
 // Coins as they were on 28 December 2026, and what pump.fun's own programs did when they ran these swaps in LiteSVM: how

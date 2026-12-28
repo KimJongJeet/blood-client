@@ -1,7 +1,7 @@
 import { refuse, shared } from "@/lib/rpc";
 import { facts } from "@/lib/token-facts";
 
-/** The tokens everybody finds in the window without searching. */
+/** The tokens everybody finds in the window without searching. Every one of them has a pool against SOL that the card can use. */
 const COMMON = [
   "So11111111111111111111111111111111111111112", // SOL
   "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
@@ -13,7 +13,6 @@ const COMMON = [
   "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN", // TRUMP
   "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", // PUMP
   "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump", // FARTCOIN
-  "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij", // cbBTC
 ];
 
 export const dynamic = "force-dynamic";

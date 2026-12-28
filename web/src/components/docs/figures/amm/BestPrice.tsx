@@ -1,41 +1,47 @@
 import { Flow } from "../../Flow";
 
-/** From an amount to a signed swap: two offers, and the better one goes to the wallet. */
+/** From an amount to a signed swap: three offers, and the best one goes to the wallet. */
 export function BestPrice() {
   return (
     <Flow
-      label="Your amount is priced by our own pools and by the coin's place on pump.fun. The better offer goes to your wallet, and from there to Solana."
+      label="Your amount is priced by our own pools, by the coin's place on pump.fun, and by its pools at Raydium and Meteora. The best offer goes to your wallet, and from there to Solana."
       wide={{
-        size: [696, 254],
+        size: [696, 346],
         boxes: [
-          { at: [0, 84], size: [120, 84], title: "Amount", lines: ["and slippage"] },
+          { at: [0, 131], size: [120, 84], title: "Amount", lines: ["and slippage"] },
           { at: [184, 4], size: [172, 104], title: "Our pools", lines: ["the same formula,", "in your browser"] },
-          { at: [184, 146], size: [172, 104], title: "pump.fun", lines: ["the coin's curve", "or its pool"] },
-          { at: [420, 74], size: [118, 104], title: "The better", lines: ["what brings", "you more"], look: "heart" },
-          { at: [592, 84], size: [102, 84], title: "Wallet", lines: ["signs"] },
+          { at: [184, 121], size: [172, 104], title: "pump.fun", lines: ["the coin's curve", "or its pool"] },
+          { at: [184, 238], size: [172, 104], title: "Raydium", lines: ["and Meteora, the", "deepest pools"] },
+          { at: [420, 121], size: [118, 104], title: "The best", lines: ["what brings", "you most"], look: "heart" },
+          { at: [592, 131], size: [102, 84], title: "Wallet", lines: ["signs"] },
         ],
         veins: [
-          { through: [[120, 110], [152, 110], [152, 56], [182, 56]], drops: 1, time: 1.8 },
-          { through: [[120, 142], [152, 142], [152, 198], [182, 198]], drops: 1, time: 1.8 },
-          { through: [[356, 56], [388, 56], [388, 110], [420, 110]], drops: 1, time: 1.8 },
-          { through: [[356, 198], [388, 198], [388, 142], [420, 142]], drops: 1, time: 1.8 },
-          { through: [[538, 126], [590, 126]] },
+          { through: [[120, 153], [152, 153], [152, 56], [182, 56]], drops: 1, time: 1.8 },
+          { through: [[120, 173], [182, 173]], drops: 1, time: 1.8 },
+          { through: [[120, 193], [152, 193], [152, 290], [182, 290]], drops: 1, time: 1.8 },
+          { through: [[356, 56], [388, 56], [388, 153], [420, 153]], drops: 1, time: 1.8 },
+          { through: [[356, 173], [420, 173]], drops: 1, time: 1.8 },
+          { through: [[356, 290], [388, 290], [388, 193], [420, 193]], drops: 1, time: 1.8 },
+          { through: [[538, 173], [590, 173]] },
         ],
       }}
       tall={{
         size: [343, 470],
         boxes: [
           { at: [92, 2], size: [160, 74], title: "Amount", lines: ["and slippage"] },
-          { at: [0, 124], size: [162, 98], title: "Our pools", lines: ["the same formula,", "in your browser"] },
-          { at: [181, 124], size: [162, 98], title: "pump.fun", lines: ["the coin's curve", "or its pool"] },
-          { at: [92, 270], size: [160, 82], title: "The better", lines: ["brings you more"], look: "heart" },
+          { at: [0, 124], size: [107, 98], title: "Our pools", lines: ["the same", "formula"] },
+          { at: [118, 124], size: [107, 98], title: "pump.fun", lines: ["the curve", "or the pool"] },
+          { at: [236, 124], size: [107, 98], title: "Raydium", lines: ["and Meteora"] },
+          { at: [92, 270], size: [160, 82], title: "The best", lines: ["brings you most"], look: "heart" },
           { at: [92, 392], size: [160, 74], title: "Wallet", lines: ["signs"] },
         ],
         veins: [
-          { through: [[140, 76], [140, 100], [81, 100], [81, 124]], drops: 1, time: 1.6 },
-          { through: [[204, 76], [204, 100], [262, 100], [262, 124]], drops: 1, time: 1.6 },
-          { through: [[81, 222], [81, 246], [140, 246], [140, 270]], drops: 1, time: 1.6 },
-          { through: [[262, 222], [262, 246], [204, 246], [204, 270]], drops: 1, time: 1.6 },
+          { through: [[130, 76], [130, 100], [54, 100], [54, 124]], drops: 1, time: 1.6 },
+          { through: [[172, 76], [172, 124]], drops: 1, time: 1.6 },
+          { through: [[214, 76], [214, 100], [290, 100], [290, 124]], drops: 1, time: 1.6 },
+          { through: [[54, 222], [54, 246], [130, 246], [130, 270]], drops: 1, time: 1.6 },
+          { through: [[172, 222], [172, 270]], drops: 1, time: 1.6 },
+          { through: [[290, 222], [290, 246], [214, 246], [214, 270]], drops: 1, time: 1.6 },
           { through: [[172, 352], [172, 390]] },
         ],
       }}

@@ -7,8 +7,8 @@ import { doSwap, type Stage } from "@/lib/carry";
 import { useCoin } from "@/lib/coin";
 import { amountOf, useHoldings } from "@/lib/holdings";
 import { usePools } from "@/lib/pools";
-import { priceIn, pumpCoin, type Quote, quote } from "@/lib/quote";
-import { brief, dollars, fromUnits, nice, percent, type PoolView, SOL_MINT, type Token, toNumber, toUnits, USDC_MINT } from "@/lib/token";
+import { priceIn, pumpCoin, type Quote, quote, venuesOf } from "@/lib/quote";
+import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import { connectWallet, wallet } from "@/lib/wallet";
 import { Glass } from "../Glass";
@@ -23,6 +23,8 @@ import { TokenButton } from "./TokenPicker";
 const SLIPPAGES = [50, 100, 300, 1000];
 /** What stays in the wallet when all of the SOL is paid. */
 const KEEP = 10_000_000n;
+/** From here on the card says that a swap moves the price: most of what is lost then is lost by its size. */
+const HEAVY = 0.1;
 /** A price is asked for again this often while the page is looked at. */
 const PACE_MS = 9_000;
 
@@ -38,11 +40,9 @@ const short = (n: number) => (nice(n).length > 8 ? brief(n) : nice(n));
 /** What a coin is paid with: SOL, unless it trades against something else. */
 async function payerOf(mint: string): Promise<Token> {
   const coin = await pumpCoin(mint).catch(() => null);
-  return (coin && coin.quote.mint !== SOL_MINT && (await findToken(coin.quote.mint))) || SOL_TOKEN;
+  const other = coin && coin.at !== "away" ? coin.quote.mint : (await venuesOf(mint, SOL_MINT).catch(() => null))?.against;
+  return (other && other !== SOL_MINT && (await findToken(other))) || SOL_TOKEN;
 }
-
-/** Which of the well-known tokens can be swapped here: what coins are paid with, and what one of our pools has. */
-const tradedHere = (pools: PoolView[]) => ({ mint }: Token) => mint === SOL_MINT || mint === USDC_MINT || pools.some(({ a, b }) => a.mint === mint || b.mint === mint);
 
 /** `receive` is the coin it starts with on that coin's own page, with the price it has there. */
 export function SwapCard({ receive: goal }: { receive?: Token }) {
@@ -122,9 +122,14 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
   const receive = best ? toNumber(best.out, best.to.decimals) : 0;
   const balance = address ? amountOf(holdings, from) : null;
   const rate = best ? receive / paid : payPrice && getPrice ? payPrice / getPrice : to && priceIn(pools, from, to);
-  const say = answer?.why ?? (best && paid < pay * 0.99 ? `Only ${nice(paid)} ${from.symbol} worth is left on the curve, and that is all you pay.` : null);
+  const say =
+    answer?.why ??
+    (best && paid < pay * 0.99
+      ? `Only ${nice(paid)} ${from.symbol} worth is left on the curve, and that is all you pay.`
+      : best && best.impact >= HEAVY
+        ? `This swap moves the price by ${percent(best.impact)}. A smaller one gets you more for each ${from.symbol}.`
+        : null);
 
-  const offer = tradedHere(pools);
 
   const level = levelOf(units, balance, pay * (payPrice ?? 1));
   const flowing = stage?.at === "sending" || stage?.at === "done";
@@ -184,7 +189,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
         )}
       </AnimatePresence>
 
-      <AmountGlass name="You pay" field={field} token={from} text={text} onType={type} onPick={choose(0)} offer={offer} balance={balance} most={usable(from, balance ?? 0n, KEEP)} price={payPrice} level={upper} seconds={flowing ? 2.4 : 0.7} className="mt-4">
+      <AmountGlass name="You pay" field={field} token={from} text={text} onType={type} onPick={choose(0)} balance={balance} most={usable(from, balance ?? 0n, KEEP)} price={payPrice} level={upper} seconds={flowing ? 2.4 : 0.7} className="mt-4">
         <button type="button" onClick={flip} aria-label="Turn the pair around" className="group absolute left-1/2 top-full z-10 mt-1 grid size-[46px] -translate-x-1/2 -translate-y-1/2 place-items-center rounded-[14px] border-4 border-panel bg-[#3d0910] text-accent transition-colors hover:bg-blood hover:text-white">
           <ArrowsDownUp size={21} weight="bold" className="transition-transform duration-300 group-hover:rotate-180" />
         </button>
@@ -194,7 +199,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
         <p className="min-h-6 text-[15px] font-[550] leading-6 text-white/80">You receive</p>
         <div className="mt-1 flex items-center gap-3">
           <AmountText faint={!best}>{best ? short(receive) : units && !answer ? "…" : "0"}</AmountText>
-          <TokenButton token={to} onPick={choose(1)} offer={offer} label="You receive" />
+          <TokenButton token={to} onPick={choose(1)} label="You receive" />
         </div>
         <p className="mt-0.5 min-h-6 text-[15px] tabular-nums text-white/80">{best && getPrice ? dollars(receive * getPrice) : ""}</p>
       </Glass>
@@ -210,7 +215,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
           Route and fees <CaretDown size={16} weight="bold" className="transition-transform duration-200 group-open:rotate-180" />
         </summary>
         <dl className="grid gap-2 pb-3 pt-1 text-[15px]">
-          <Line name="Route">{best ? best.way.join(", then ") : "Our pools or pump.fun"}</Line>
+          <Line name="Route">{best ? best.way.join(", then ") : "Our pools, pump.fun, Raydium or Meteora"}</Line>
           <Line name="You get at least">{best ? `${nice(toNumber(best.least, best.to.decimals))} ${best.to.symbol}` : `${percent(1 - slippage / 10_000)} of the price shown`}</Line>
           <Line name="Moves the price by">{best ? percent(best.impact) : "…"}</Line>
           <Line name="Swap fee">{best ? percent(best.fee) : "…"}</Line>

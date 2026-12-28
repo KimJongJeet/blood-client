@@ -6,7 +6,7 @@ import { usePathname, useSelectedLayoutSegment } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { HEART } from "@/lib/art";
 import { useCoin } from "@/lib/coin";
-import { BLOOD, CODE, type Entry, leaves, NODE, ON_X, TRADE } from "@/lib/pages";
+import { BLOOD, CODE, type Entry, leaves, NODE, ON_X, OURS, TRADE } from "@/lib/pages";
 import { CoinChip } from "./Coin";
 import { Mark } from "./Mark";
 import { OnX } from "./OnX";
@@ -17,7 +17,7 @@ import { Way } from "./Way";
 const MAIN: Entry[] = [["/", "Swap"], ["/screener", "Screener"], ["/pools", "Pools"], ["/pulse", "Pulse"], ["/verify", "Verify"], ["/nodes", "Nodes"], ["/docs", "Docs"]];
 const MORE: [string, Entry[]][] = [
   ["Look closer", [["/bank", "Blood bank"], ["/clients", "Blood count"], ["/reach", "Reach"], ["/record", "Signed record"]]],
-  ["Build", [["/roadmap", "Roadmap"], ["/source", "Source"], ["/api/live", "Live feed"], [BLOOD, "Blood on GitHub"]]],
+  ["Build", [["/roadmap", "Roadmap"], ["/source", "Source"], ["/api/live", "Live feed"], [OURS, "GitHub"], [BLOOD, "Blood language"]]],
 ];
 /** The square buttons beside the wallet. */
 const TOOL = "grid h-11 shrink-0 place-items-center rounded-[11px] border border-white/15 text-white/85 transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white";
@@ -100,8 +100,8 @@ export function Header() {
         {/* The coin takes the place of the words beside the GitHub mark, and some room from the others. */}
         <div className="ml-auto flex min-w-0 items-center gap-2">
           {coin && <CoinChip />}
-          <a href={BLOOD} target="_blank" rel="noreferrer" className={`${TOOL} min-w-11 grid-flow-col gap-2 px-2.5 text-[15px] font-semibold max-sm:hidden`}>
-            <GithubLogo size={21} weight="fill" /> <span className={coin ? "sr-only" : "max-[78rem]:sr-only"}>anomalyco/blood</span>
+          <a href={OURS} target="_blank" rel="noreferrer" className={`${TOOL} min-w-11 grid-flow-col gap-2 px-2.5 text-[15px] font-semibold max-sm:hidden`}>
+            <GithubLogo size={21} weight="fill" /> <span className={coin ? "sr-only" : "max-[78rem]:sr-only"}>Blood Client on GitHub</span>
           </a>
           {ON_X && (
             <a href={ON_X} target="_blank" rel="noreferrer" aria-label="Blood Client on X" className={`${TOOL} w-11 ${coin ? "max-[82.5rem]:hidden" : "max-[72rem]:hidden"}`}>

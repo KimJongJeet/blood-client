@@ -1,0 +1,125 @@
+import { type AccountMeta, PublicKey, TransactionInstruction } from "@solana/web3.js";
+import { accountOf, makeAccount, type MintOf, TOKEN, TOKEN_2022, unwrap, WSOL, wrap } from "./amm.ts";
+import type { Kind, Venue, VenueSide } from "./venue.ts";
+
+// How to swap in a pool of Raydium or Meteora: one instruction to the program that the pool belongs to.
+
+export const RAYDIUM = new PublicKey("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
+export const CPMM = new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C");
+export const DAMM = new PublicKey("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG");
+/** The addresses that sign for all pools of a program. */
+const SIGNS = {
+  raydium: new PublicKey("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1"),
+  cpmm: new PublicKey("GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL"),
+  damm: new PublicKey("HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC"),
+};
+const DAMM_EVENTS = PublicKey.findProgramAddressSync([Buffer.from("__event_authority")], DAMM)[0];
+
+const read = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: false });
+const write = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: true });
+const sign = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: true, isWritable: false });
+
+/** The bytes an instruction is known by and two amounts of 64 bits, the low byte first. */
+function data(tag: string, amount: bigint, least: bigint): Buffer {
+  const bytes = Buffer.concat([Buffer.from(tag, "hex"), Buffer.alloc(16)]);
+  // The Buffer of browsers does not know how to write 64 bits.
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  view.setBigUint64(bytes.length - 16, amount, true);
+  view.setBigUint64(bytes.length - 8, least, true);
+  return bytes;
+}
+
+/** Everything that an instruction is made of. `a` and `b` stand in the pool's order, `into` and `outOf` in that of the swap. */
+interface Parts {
+  user: PublicKey;
+  pool: PublicKey;
+  a: Place;
+  b: Place;
+  into: Place;
+  outOf: Place;
+  more: PublicKey[];
+}
+
+interface Place extends MintOf {
+  vault: PublicKey;
+  /** The account that the user has for it. */
+  mine: PublicKey;
+}
+
+const CALLS: Record<Kind, { program: PublicKey; tag: string; keys: (parts: Parts) => AccountMeta[] }> = {
+  raydium: {
+    program: RAYDIUM,
+    tag: "10",
+    keys: ({ user, pool, a, b, into, outOf }) => [read(TOKEN), write(pool), read(SIGNS.raydium), write(a.vault), write(b.vault), write(into.mine), write(outOf.mine), sign(user)],
+  },
+  cpmm: {
+    program: CPMM,
+    tag: "8fbe5adac41e33de",
+    keys: ({ user, pool, into, outOf, more: [settings, prices] }) => [
+      sign(user),
+      read(SIGNS.cpmm),
+      read(settings),
+      write(pool),
+      write(into.mine),
+      write(outOf.mine),
+      write(into.vault),
+      write(outOf.vault),
+      read(into.program),
+      read(outOf.program),
+      read(into.mint),
+      read(outOf.mint),
+      write(prices),
+    ],
+  },
+  damm: {
+    program: DAMM,
+    tag: "f8c69e91e17587c8",
+    keys: ({ user, pool, a, b, into, outOf }) => [
+      read(SIGNS.damm),
+      write(pool),
+      write(into.mine),
+      write(outOf.mine),
+      write(a.vault),
+      write(b.vault),
+      read(a.mint),
+      read(b.mint),
+      sign(user),
+      read(a.program),
+      read(b.program),
+      // Nobody brought the swap here, which is said with the program's own address.
+      read(DAMM),
+      read(DAMM_EVENTS),
+      read(DAMM),
+    ],
+  },
+};
+
+export interface VenueOrder {
+  venue: Venue;
+  /** Whether it swaps a into b. */
+  forward: boolean;
+  amount: bigint;
+  least: bigint;
+}
+
+/** Everything that swaps in a pool, from the token accounts that it needs to the SOL that comes back. */
+export function venueSwap(user: PublicKey, { venue, forward, amount, least }: VenueOrder): TransactionInstruction[] {
+  const place = ({ mint, newer, vault }: VenueSide): Place => {
+    const of = { mint: new PublicKey(mint), program: newer ? TOKEN_2022 : TOKEN };
+    return { ...of, vault: new PublicKey(vault), mine: accountOf(user, of) };
+  };
+  const [a, b] = [place(venue.a), place(venue.b)];
+  const [into, outOf] = forward ? [a, b] : [b, a];
+  const { program, tag, keys } = CALLS[venue.kind];
+  const swap = new TransactionInstruction({
+    programId: program,
+    keys: keys({ user, pool: new PublicKey(venue.address), a, b, into, outOf, more: venue.more.map((one) => new PublicKey(one)) }),
+    data: data(tag, amount, least),
+  });
+  return [
+    ...(into.mint.equals(WSOL) ? wrap(user, amount) : []),
+    makeAccount(user, user, outOf),
+    swap,
+    ...(into.mint.equals(WSOL) || outOf.mint.equals(WSOL) ? [unwrap(user)] : []),
+  ];
+}

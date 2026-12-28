@@ -1,5 +1,6 @@
 import { PublicKey } from "@solana/web3.js";
-import { type Get, readCoin } from "@/lib/pump-read";
+import type { Get } from "@/lib/book";
+import { readCoin } from "@/lib/pump-read";
 import { type Account, ADDRESS, bytesOf, refuse, rpc } from "@/lib/rpc";
 
 /** All accounts in one question, so that every number is of the same moment. */

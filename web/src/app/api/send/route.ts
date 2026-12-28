@@ -6,10 +6,11 @@ import type { Given } from "@/lib/journey";
 import { isTooMuch } from "@/lib/pace";
 import { PUMP, PUMP_SWAP } from "@/lib/pump-trade";
 import { fresh, refuse, rpc, RpcError } from "@/lib/rpc";
+import { CPMM, DAMM, RAYDIUM } from "@/lib/venue-trade";
 import { why } from "@/lib/why";
 
-/** Our own AMM, and pump.fun with its curves and its pools. */
-const SWAPS = [PROGRAM, PUMP, PUMP_SWAP].map(String);
+/** Our own AMM, pump.fun with its curves and its pools, and the pools of Raydium and Meteora. */
+const SWAPS = [PROGRAM, PUMP, PUMP_SWAP, RAYDIUM, CPMM, DAMM].map(String);
 /** The most bytes a transaction may have. */
 const MOST = 1_232;
 /** What one visitor may send in a minute through our node, and in all. Our node tries nothing out, so junk would take places. */
@@ -20,8 +21,8 @@ const given = (answer: Given) => fresh(answer);
 
 /**
  * Sends a signed transaction: through our own node, or through the RPC server if the node does not take it. A browser
- * that waited for too long asks `again`, and then the RPC server sends it as well. Only what calls our AMM or pump.fun is
- * passed on, and only so much of it from one visitor.
+ * that waited for too long asks `again`, and then the RPC server sends it as well. Only what calls one of
+ * the programs above is passed on, and only so much of it from one visitor.
  */
 export async function POST(request: Request) {
   if (isTooMuch(request, "send", ALL_MOST)) return refuse("Too much at once. Wait a minute.", 429);

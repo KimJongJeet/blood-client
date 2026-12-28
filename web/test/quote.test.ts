@@ -4,10 +4,11 @@ import { beforeEach, test } from "node:test";
 import { PublicKey } from "@solana/web3.js";
 import type { PumpCoin } from "../src/lib/pump.ts";
 import { readCoin } from "../src/lib/pump-read.ts";
-import { fromPump, priceIn, pumpCoin, quote } from "../src/lib/quote.ts";
+import { type Elsewhere, fromPump, fromVenues, priceIn, pumpCoin, quote } from "../src/lib/quote.ts";
 import { type PoolSide, type PoolView, SOL_MINT, type Token, USDC_MINT } from "../src/lib/token.ts";
+import type { Venue } from "../src/lib/venue.ts";
 
-// Who gets a swap, our own pools or pump.fun, and what a visitor is told when nobody can do it. The site's own answers are
+// Who gets a swap, our own pools, pump.fun or the pools of Raydium and Meteora, and what a visitor is told when nobody can do it. The site's own answers are
 // made up of the same accounts as in pump.test.ts.
 
 const { accounts, coins }: { accounts: Record<string, [string, number, string]>; coins: { mint: string; what: string }[] } = JSON.parse(readFileSync(new URL("./fixtures/pump.json", import.meta.url), "utf8"));
@@ -28,12 +29,15 @@ const STRANGE = token("Str4ngerXbCJ5Fq8Dkjt3ChuTM8eZzRPqzTWEfPhQqa", "ODD");
 
 /** What the site answers for a coin: the coin, or a status with a sentence. */
 let answers: Record<string, PumpCoin | [number, string]>;
+/** What Raydium and Meteora have, whatever the pair is. */
+let elsewhere: Elsewhere | [number, string];
 let asked: string[];
 beforeEach(() => {
-  [answers, asked] = [{}, []];
+  [answers, elsewhere, asked] = [{}, { venues: [], against: null }, []];
   globalThis.fetch = (async (url: string) => {
     asked.push(url);
     const [, , what, mint] = url.split("/");
+    if (what === "venues") return Array.isArray(elsewhere) ? Response.json({ error: elsewhere[1] }, { status: elsewhere[0] }) : Response.json(elsewhere);
     if (what === "tokens") return Response.json({ token: named("a pool in another coin", "ODD") });
     const answer = answers[mint] ?? [404, "This is no coin of pump.fun."];
     return Array.isArray(answer) ? Response.json({ error: answer[1] }, { status: answer[0] }) : Response.json({ coin: answer });
@@ -49,8 +53,8 @@ test("a coin of pump.fun is swapped there", async () => {
   const one = await swap(SOL, BLOOD, 500_000_000n);
   assert.deepEqual([one.way, one.pool, one.pump?.buys, one.pays, one.fee], [["PumpSwap pool"], null, true, 500_000_000n, 0.012]);
   assert.equal(one.least, (one.out * 9_950n) / 10_000n);
-  // Nobody has to be asked about SOL.
-  assert.deepEqual(asked, [`/api/curve/${BLOOD.mint}`]);
+  // Pump.fun does not have to be asked about SOL.
+  assert.deepEqual(asked, [`/api/curve/${BLOOD.mint}`, `/api/venues/${BLOOD.mint}/${SOL_MINT}`]);
   const back = await swap(BLOOD, SOL, one.out);
   assert.ok(back.out < 500_000_000n && back.out > 480_000_000n && back.pump?.buys === false);
 });
@@ -100,7 +104,7 @@ test("says why there is no price", async () => {
   await assert.rejects(swap(SOL, BLOOD, 1n), { message: "The amount is too small." });
   await assert.rejects(swap(BLOOD, SOL, 1n), { message: "The amount is too small." });
   answers[BLOOD.mint] = { ...coin, at: "away", pool: null };
-  await assert.rejects(swap(SOL, BLOOD, 10n ** 9n), { message: "BLOOD left pump.fun for another exchange and cannot be traded here." });
+  await assert.rejects(swap(SOL, BLOOD, 10n ** 9n), { message: "There is no pool for SOL and BLOOD here yet." });
   answers[BLOOD.mint] = { ...coin, at: "moving", pool: null };
   await assert.rejects(swap(BLOOD, SOL, 10n ** 9n), { message: "The curve of BLOOD is sold out, and its pool opens in a moment." });
   const curve = named("a curve", "NEW");
@@ -134,4 +138,54 @@ test("the deepest of our pools has the price", () => {
   const pools = [pool(SOL, 10n ** 9n, USDC, 10n ** 6n), pool(USDC, 6n * 10n ** 9n, SOL, 10n ** 11n)];
   assert.equal(priceIn(pools, SOL, USDC), 60);
   assert.equal(priceIn(pools, SOL, BLOOD), null);
+});
+
+const venue = (kind: Venue["kind"], a: Token, hasA: bigint, b: Token, hasB: bigint, take = 2_500_000): Venue => ({
+  kind,
+  address: `${kind} ${hasA}`,
+  a: { mint: a.mint, newer: false, tax: null, vault: "" },
+  b: { mint: b.mint, newer: false, tax: null, vault: "" },
+  takes: [[take, 0], [take, 0]],
+  holds: { a: String(hasA), b: String(hasB) },
+  more: [],
+});
+
+test("the best pool of Raydium and Meteora is taken, in either direction", async () => {
+  const [shallow, deep] = [venue("raydium", STRANGE, 10n ** 12n, SOL, 10n ** 10n), venue("damm", SOL, 10n ** 12n, STRANGE, 10n ** 14n)];
+  elsewhere = { venues: [shallow, deep], against: null };
+  const one = await swap(SOL, STRANGE, 10n ** 9n);
+  assert.deepEqual([one.way, one.venue, one.pump, one.pool, one.fee], [["Meteora pool"], { at: deep, forward: true }, null, null, 0.0025]);
+  const back = await swap(STRANGE, SOL, one.out);
+  assert.ok(back.out < 10n ** 9n && back.out > 990_000_000n && back.venue?.forward === false);
+  assert.equal(fromVenues([shallow], SOL, STRANGE, 10n ** 9n, 50)?.way[0], "Raydium pool");
+});
+
+test("a coin of pump.fun goes to whoever has more for it", async () => {
+  answers[BLOOD.mint] = await coinOf(BLOOD.mint);
+  const { out } = await swap(SOL, BLOOD, 10n ** 9n);
+  elsewhere = { venues: [venue("cpmm", SOL, 10n ** 12n, BLOOD, out * 900n)], against: null };
+  assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n)).way, ["PumpSwap pool"]);
+  elsewhere = { venues: [venue("cpmm", SOL, 10n ** 12n, BLOOD, out * 1_100n)], against: null };
+  assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n)).way, ["Raydium pool"]);
+});
+
+test("one source that does not answer does not stop the others", async () => {
+  answers[BLOOD.mint] = await coinOf(BLOOD.mint);
+  elsewhere = [502, "There is no price right now. Try again."];
+  assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n)).way, ["PumpSwap pool"]);
+  await assert.rejects(swap(SOL, STRANGE, 10n ** 9n), { message: "There is no price right now. Try again." });
+  answers[STRANGE.mint] = [502, "There is no price right now. Try again."];
+  elsewhere = { venues: [venue("damm", SOL, 10n ** 12n, STRANGE, 10n ** 12n)], against: null };
+  assert.deepEqual((await swap(SOL, STRANGE, 10n ** 9n)).way, ["Meteora pool"]);
+});
+
+test("says what a coin of another exchange can be paid with, and what is wrong with an amount", async () => {
+  elsewhere = { venues: [], against: USDC_MINT };
+  await assert.rejects(swap(SOL, STRANGE, 10n ** 9n), { message: "ODD can only be bought with USDC." });
+  await assert.rejects(swap(STRANGE, SOL, 10n ** 9n), { message: "ODD can only be sold for USDC." });
+  const range = { ...venue("damm", SOL, 1n, STRANGE, 1n), holds: { liquidity: String(10n ** 28n), price: String(1n << 64n), low: String(1n << 63n), high: String(1n << 65n) } };
+  elsewhere = { venues: [range], against: null };
+  assert.ok((await swap(SOL, STRANGE, 10n ** 8n)).out > 0n);
+  await assert.rejects(swap(SOL, STRANGE, 10n ** 12n), { message: "There is not enough ODD here for that many SOL." });
+  await assert.rejects(swap(SOL, STRANGE, 1n), { message: "The amount is too small." });
 });

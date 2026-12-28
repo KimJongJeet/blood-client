@@ -2,14 +2,19 @@
 // The figures come from /api/curve; here is only the arithmetic of pump.fun's two programs, with every rounding as they do
 // it. No Solana library in here: a page that only shows a price does not have to load one.
 
+/** What a token keeps of every transfer, in hundredths of a percent, and the most it keeps. Few do. */
+export interface Tax {
+  rate: number;
+  most: string;
+}
+
 /** What a coin trades against: SOL for most of them, another token for some. */
 export interface PumpQuote {
   mint: string;
   decimals: number;
   /** Whether it belongs to Token-2022, the newer of the two token programs. */
   newer: boolean;
-  /** What this token keeps of every transfer, in hundredths of a percent, and the most it keeps. Few do. */
-  tax: { rate: number; most: string } | null;
+  tax: Tax | null;
 }
 
 /** The numbers a curve makes its price of. It counts with more than it holds. */
@@ -73,7 +78,7 @@ const up = (n: bigint, by: bigint) => (n + by - 1n) / by;
 const part = (amount: bigint, rate: number) => up(amount * BigInt(rate), WHOLE);
 
 /** What of an amount arrives when the token keeps its part. */
-function landing({ tax }: PumpQuote, amount: bigint): bigint {
+export function landing({ tax }: { tax: Tax | null }, amount: bigint): bigint {
   if (!tax) return amount;
   const kept = part(amount, tax.rate);
   return amount - (kept < BigInt(tax.most) ? kept : BigInt(tax.most));
@@ -122,7 +127,7 @@ function cost({ quote }: PumpCoin, ...parts: Part[]): bigint {
 const bought = ({ net }: Part, coins: bigint, quote: bigint) => (net > 1n ? ((net - 1n) * coins) / (quote + net - 1n) : 0n);
 
 /** How far below the price of before it was. */
-const drop = (got: bigint, fair: number) => (fair > 0 ? Math.max(1 - Number(got) / fair, 0) : 0);
+export const drop = (got: bigint, fair: number) => (fair > 0 ? Math.max(1 - Number(got) / fair, 0) : 0);
 
 function buyOnCurve(coin: PumpCoin, curve: PumpCurve, spend: bigint): Fill | null {
   const [coins, quote, left] = [BigInt(curve.coins), BigInt(curve.quote), BigInt(curve.left)];

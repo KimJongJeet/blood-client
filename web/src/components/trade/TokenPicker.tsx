@@ -21,8 +21,8 @@ export function TokenFace({ token, className = "size-7" }: { token: Pick<Token, 
   );
 }
 
-/** The button a token is chosen with, and the window behind it. `offer` says which of the well-known tokens stand in it. */
-export function TokenButton({ token, onPick, offer, label }: { token: Token | null; onPick: (token: Token) => void; offer?: (token: Token) => boolean; label: string }) {
+/** The button a token is chosen with, and the window behind it. */
+export function TokenButton({ token, onPick, label }: { token: Token | null; onPick: (token: Token) => void; label: string }) {
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -38,7 +38,6 @@ export function TokenButton({ token, onPick, offer, label }: { token: Token | nu
       </button>
       <Window open={open} onClose={() => setOpen(false)} title="Choose a token">
         <Picker
-          offer={offer}
           onPick={(picked) => {
             onPick(picked);
             setOpen(false);
@@ -49,9 +48,9 @@ export function TokenButton({ token, onPick, offer, label }: { token: Token | nu
   );
 }
 
-function Picker({ onPick, offer = () => true }: { onPick: (token: Token) => void; offer?: (token: Token) => boolean }) {
+function Picker({ onPick }: { onPick: (token: Token) => void }) {
   const [text, setText] = useState("");
-  const common = useCommon().filter(offer);
+  const common = useCommon();
   const coin = useCoin();
   const held = useHoldings();
   const { found, busy } = useSearch(text);

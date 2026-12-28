@@ -93,6 +93,10 @@ export const doSwap = (user: string, quote: Quote, tell: Tell) =>
       const { pumpSwap } = await import("./pump-trade");
       return [{ instructions: pumpSwap(key(user), { ...quote.pump, amount: quote.amount, out: quote.out, least: quote.least }), elsewhere: true }];
     }
+    if (quote.venue) {
+      const { venueSwap } = await import("./venue-trade");
+      return [{ instructions: venueSwap(key(user), { venue: quote.venue.at, forward: quote.venue.forward, amount: quote.amount, least: quote.least }), elsewhere: true }];
+    }
     const { view, into, outOf } = quote.pool!;
     const me = key(user);
     const [from, to] = [mintOf(into), mintOf(outOf)];

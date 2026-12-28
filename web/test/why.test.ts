@@ -53,3 +53,10 @@ test("everything else", () => {
 test("nobody is sent to a name that the page does not use", () => {
   for (const program of [PUMP, PUMP_SWAP, BLOOD]) for (let code = 6000; code < 6100; code++) assert.doesNotMatch(why(refused(program, code)), /jup|slippage exceeded|0x|error/i);
 });
+
+test("the pools of Raydium and Meteora have numbers of their own", () => {
+  const [RAYDIUM, CPMM, DAMM] = ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8", "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG"];
+  assert.deepEqual([why(refused(RAYDIUM, 30)), why(refused(CPMM, 6005)), why(refused(DAMM, 6002))], [MOVED, MOVED, MOVED]);
+  assert.deepEqual([why(refused(RAYDIUM, 40)), why(refused(CPMM, 3012)), why(refused(DAMM, 3012))], [POOR, POOR, POOR]);
+  assert.equal(why(refused(CPMM, 6000)), "This pool does not trade right now. Try again later.");
+});
