@@ -1,0 +1,789 @@
+/// What we could not run, and how we find out what came of it.
+///
+/// The store does not know every account of the chain: the settings that a bot keeps for each of its users, a wallet's coins from last week, a coin
+/// that is older than the program. A transaction that needs one of them fails here and may well have gone through there, and then the coin has
+/// another price than we think. So we ask for the accounts that such a transaction has named, together with those that tell how the
+/// coin's curve or pool stands (`clerk.blood`). An answer holds for the end of one slot. It is taken in when that slot has been run here and not
+/// before: then whatever is different is what we have missed, to the last unit.
+///
+/// Whatever room is left in a question goes to the coins that were traded since the chain last confirmed their price.
+namespace svm
+
+/// So many accounts fit into a question, and so many slots lie between two of them.
+priv const ASK_MOST: u64 = 100
+priv const ASK_APART: u64 = 4
+/// The same if there is no coin to look into.
+priv const ASK_QUIET: u64 = 16
+/// An answer that does not come within so many slots is lost.
+priv const ASK_LOST: u64 = 600
+/// How many coins wait to be looked into, and how many transactions of each.
+priv const UNSURE_MOST: u64 = 400
+priv const DOUBTS_MOST: u64 = 60
+/// How many coins that somebody asked for wait, how many go into one question, and how long an address without a coin is not asked for again.
+priv const WISHES_MOST: u64 = 60
+priv const WISHES_ONCE: u64 = 3
+priv const WISH_AGAIN: u64 = 1_500
+priv const WISH_NONE: u64 = 20_000
+/// How many accounts that transactions needed wait to be read, and how many go into one question. One that a single transaction needed is let go
+/// after so many slots if there is no room.
+priv const LACKS_MOST: u64 = 4_000
+priv const LACKS_ONCE: u64 = 30
+priv const LACK_OLD: u64 = 400
+/// How many programs go into one question: one can be 10 MB (14 MB in base64).
+priv const HOMES_ONCE: u64 = 1
+priv const HOMES_MOST: u64 = 2_000
+/// How many coins that we have never seen go into one question at least, and how many wallets of each.
+priv const STRANGERS_ONCE: u64 = 8
+priv const STRANGER_PURSES: u64 = 2
+/// How much room in a question is for coins of which we think that we know everything.
+priv const AUDIT_ROOM: u64 = 24
+priv const KNOWN_MOST: u64 = 100_000
+/// How often a coin is asked for before we let it be.
+priv const TURNS_MOST: u64 = 6
+/// When something was missed, every coin that was traded in so many seconds is looked at.
+priv const GAP_LONG: u64 = 900
+
+/// A transaction that we could not run: its signature, who paid for it, when it was, whether it made the coin, and the token account that tells how
+/// many coins somebody won or lost by it. Nobody's address if we do not know of one.
+@derive(Copy)
+pub struct Doubt { seal: [u8; 64], who: Key, at: u64, slot: u64, made: bool, purse: Key }
+
+/// An account that transactions needed: how many, and in which slot the last one did.
+@derive(Copy)
+priv struct Missing { key: Key, times: u64, slot: u64 }
+
+/// A coin of which we may have missed something, or that we do not even know. `asked` is the number of the question that it is part of, and `turns` how
+/// often it was part of one.
+priv struct Unsure { mint: Key, doubts: Vec<Doubt>, asked: u64, turns: u64 }
+
+/// A coin that somebody wants to see and that we do not know, with the accounts that it takes.
+priv struct Wish { mint: Key, keys: Vec<Key>, asked: u64, turns: u64 }
+
+/// An answer that waits for its slot, with the number of the question and the coins that it was about.
+priv struct Letter { answer: Answer, number: u64, coins: Vec<Key> }
+
+/// How a curve or a pool stands: its coins, the money that it reckons with, how much of that a pool only imagines, how much money really lies there,
+/// how many coins the curve still sells, and whether it is full. In Mayhem mode the program moves a price at will, and nobody has traded:
+/// `money` jumps and `real` does not.
+@derive(Copy, Eq)
+pub struct Stand { coins: u64, money: u64, imagined: i64, real: u64, left: u64, done: bool }
+
+/// What one of the smallest units costs, in the smallest units of the other side.
+priv fn Stand.unit(s: Stand) -> f64 { if s.coins == 0 { 0.0 } else { std.f64.max(s.money.to_f64() + s.imagined.to_f64(), 0.0) / s.coins.to_f64() } }
+
+pub struct Doubts {
+    unsure: Vec<Unsure>
+    wishes: Vec<Wish>
+    /// Addresses where there was no coin, and when we looked.
+    none: std.SecureMap<Key, u64>
+    /// Accounts that transactions needed and that we do not know, or not as they are now. Where each stands in that list, `NO_PLACE` if it is asked for.
+    lacks: Vec<Missing>
+    known: std.SecureMap<Key, u64>
+    /// The code of programs fetched in the background once we are ready.
+    homes: Vec<Key>
+    /// The code of the core trading programs that must be loaded before the first transaction.
+    core: Vec<Key>
+    /// What has to be there before the first transaction is run, how many questions about that are out, and whether it is there.
+    first: Vec<Key>
+    early: u64
+    ready: bool
+    letters: Vec<Letter>
+    /// The slot and the number of the last question, whether its answer is still out, and the coins that it is about.
+    slot: u64
+    number: u64
+    out: bool
+    coins: Vec<Key>
+    /// How many accounts were read, how many trades and coins were found that way, and how often a coin stood as we thought and how often not.
+    read: u64
+    mended: u64
+    adopted: u64
+    right: u64
+    wrong: u64
+}
+
+pub fn Doubts.new(secret: std.crypto.SipKey) -> Doubts {
+    Doubts {
+        unsure: [], wishes: [], none: std.SecureMap.with_key(secret), lacks: [], known: std.SecureMap.with_key(secret), homes: [], core: [], first: [], early: 0, ready: true, letters: [],
+        slot: 0, number: 0, out: false, coins: [], read: 0, mended: 0, adopted: 0, right: 0, wrong: 0,
+    }
+}
+
+/// How pump.fun marks a curve and PumpSwap a pool.
+priv const CURVE_MARK: u64 = 0x60ac_d860_37f8_b717
+priv const POOL_MARK: u64 = 0xbc16_6b11_046d_9af1
+/// Upgradeable programs that must have their code loaded before the first transaction runs.
+priv const PUMP_FEES: Key = key("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ")
+priv const MEMO_V2: Key = key("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+
+priv fn Key.is_core(k: Key) -> bool {
+    k == PUMP || k == POOLS || k == PUMP_FEES || k == MAYHEM || k == TOKEN || k == TOKEN_2022 || k == METAPLEX || k == MEMO_V2 || k == LOOKUP_TABLE
+}
+
+pub fn Account.is_curve(a: Account) -> bool { a.owner == PUMP && a.data.len() >= 81 && std.bytes.load_u64_le(a.data, 0) == CURVE_MARK }
+
+pub fn Account.is_coin(a: Account) -> bool {
+    a.owner == TOKEN && a.data.len() == 82 || a.owner == TOKEN_2022 && (a.data.len() == 82 || a.data.len() > 165 && a.data[165] == 1)
+}
+
+/// What stands in the accounts of a coin's curve or pool, in the order of `Coin.parts`.
+priv fn read_stand(pooled: bool, first: Account, second: Option<Account>, third: Option<Account>) -> Option<Stand> {
+    if !pooled {
+        if !first.is_curve() { return .None }
+        let d: [u8] = first.data
+        return .Some(Stand { coins: std.bytes.load_u64_le(d, 8), money: std.bytes.load_u64_le(d, 16), imagined: 0, real: std.bytes.load_u64_le(d, 32), left: std.bytes.load_u64_le(d, 24), done: d[48] != 0 })
+    }
+    let d: [u8] = first.data
+    if first.owner != POOLS || d.len() < 243 || std.bytes.load_u64_le(d, 0) != POOL_MARK { return .None }
+    let imagined = reckoned(d, 245)
+    let .Some(coins) = second else { return .None }
+    let .Some(money) = third else { return .None }
+    let (inside, paid) = (read_holding(coins.owner, coins.data)?, read_holding(money.owner, money.data)?)
+    .Some(Stand { coins: inside.2, money: paid.2, imagined, real: paid.2, left: 0, done: false })
+}
+
+/// How the coin stands as far as we know.
+priv fn Live.stand(l: Live, place: u64) -> Option<Stand> {
+    let c: view Coin = l.market.coins[place]
+    let pooled = c.pool is .Some(_)
+    if c.parts.len() < 2 || pooled && c.parts.len() < 3 { return .None }
+    let first = l.bank.store.account(c.parts[0])?
+    if !pooled { return read_stand(false, first, .None, .None) }
+    read_stand(true, first, l.bank.store.account(c.parts[1]), l.bank.store.account(c.parts[2]))
+}
+
+/// Whether an address ends the way nearly all of pump.fun's coins do.
+priv fn Key.pumps(k: Key) -> bool {
+    let rest: u64 = 0
+    for b in k.bytes { rest = (rest * 256 + b.to_u64()) % 11_316_496 }
+    // The letters p, u, m, p as digits.
+    rest == ((47 * 58 + 52) * 58 + 44) * 58 + 47
+}
+
+/// Remembers a transaction that we could not run, if the chain may have seen it go through. `keys` are its accounts, those out of lookup tables
+/// included, and `writes` says to which of them it may write. `blind`: some of them we could not look up.
+pub fn Live.doubt(mut l: Live, t: Transaction, keys: [Key], writes: [bool], seal: [u8; 64], blind: bool) {
+    let lost = blind
+    for i in 1..keys.len() {
+        if keys[i] == INSTRUCTIONS || keys[i].native() || l.bank.store.sure(keys[i]) { continue }
+        lost = true
+        l.lack(keys[i])
+    }
+    // Everything that it needs was known: then it has failed on the chain as well.
+    if !lost { return }
+    let pumps = false
+    let mints: Vec<Key> = []
+    for i in 0..keys.len() {
+        let one = keys[i]
+        if one == PUMP { pumps = true }
+        if writes[i] { l.bank.store.spoil(one) }
+        let place = l.market.spots.get_cloned(one) ?? (l.market.index.get_cloned(one) ?? NO_PLACE)
+        if place != NO_PLACE {
+            l.market.coins[place].moved = l.market.slot
+            if mints.len() < 4 && !holds(mints, l.market.coins[place].mint) { mints.push(l.market.coins[place].mint) }
+        }
+    }
+    if pumps {
+        // A coin that we do not know: older than we are, or made just now. Whoever makes one signs with its address.
+        for i in 1..keys.len() {
+            let one = keys[i]
+            if mints.len() < 4 && (i < t.signers || one.pumps()) && !l.market.index.contains(one) && holds(keys, curve_of(one)) && !holds(mints, one) { mints.push(one) }
+        }
+    }
+    for mint in mints {
+        let at = l.find_unsure(mint)
+        if at == NO_PLACE {
+            if l.doubts.unsure.len() >= UNSURE_MOST { continue }
+            l.doubts.unsure.push(Unsure { mint, doubts: [], asked: 0, turns: 0 })
+            at = l.doubts.unsure.len() - 1
+        }
+        if l.doubts.unsure[at].doubts.len() >= DOUBTS_MOST { continue }
+        let made = false
+        for i in 1..t.signers { if keys[i] == mint { made = true } }
+        let purse = l.purse_in(keys, t.signers, mint)
+        l.doubts.unsure[at].doubts.push(Doubt { seal, who: keys[0], at: l.market.now, slot: l.market.slot, made, purse })
+    }
+}
+
+/// The token account among `keys` in which somebody who signed keeps the coin, or any other one that is not the coin's own.
+priv fn Live.purse_in(l: Live, keys: [Key], signers: u64, mint: Key) -> Key {
+    let program = l.bank.store.owner(mint) ?? TOKEN_2022
+    for i in 0..less(signers, 3) {
+        if keys[i] == mint { continue }
+        let purse = purse_of(keys[i], mint, if program == TOKEN { TOKEN } else { TOKEN_2022 })
+        if holds(keys, purse) { return purse }
+    }
+    for one in keys {
+        let .Some(h) = l.bank.store.holding(one) else { continue }
+        if h.0 != mint { continue }
+        if l.market.find(mint) is .Some(place) { if holds(l.market.coins[place].parts, one) || holds(l.market.coins[place].sides, one) { continue } }
+        return one
+    }
+    SYSTEM
+}
+
+/// Takes one out of a list, if there are so many.
+priv fn taken<T>(mut list: Vec<T>, i: u64) -> Option<T> { try { .Some(list.remove(i)?) } catch { _ => .None } }
+
+priv fn Live.find_unsure(l: Live, mint: Key) -> u64 {
+    for i in 0..l.doubts.unsure.len() { if l.doubts.unsure[i].mint == mint { return i } }
+    NO_PLACE
+}
+
+/// A transaction needed an account that we do not know, or not as it is now.
+pub fn Live.lack(mut l: Live, one: Key) {
+    let slot = l.market.slot
+    if l.doubts.known.get_cloned(one) is .Some(place) {
+        if place < l.doubts.lacks.len() { l.doubts.lacks[place].times += 1; l.doubts.lacks[place].slot = slot }
+        return
+    }
+    if l.doubts.lacks.len() >= LACKS_MOST {
+        // Whatever only one of them needed a while ago has to go, and if that does not help, everything.
+        let had = std.mem.take(mut l.doubts.lacks)
+        for old in had { let _ = l.doubts.known.remove(old.key) }
+        for old in had {
+            if old.times == 1 && old.slot + LACK_OLD < slot || l.doubts.lacks.len() >= LACKS_MOST / 2 { continue }
+            l.doubts.known.insert(old.key, l.doubts.lacks.len())
+            l.doubts.lacks.push(old)
+        }
+    }
+    l.doubts.known.insert(one, l.doubts.lacks.len())
+    l.doubts.lacks.push(Missing { key: one, times: 1, slot })
+}
+
+/// Takes the accounts off the list that were needed most, and of those the ones that were needed last.
+pub fn Live.pick_lacks(mut l: Live, most: u64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    while out.len() < most && l.doubts.lacks.len() > 0 {
+        let best: u64 = 0
+        for i in 1..l.doubts.lacks.len() {
+            let (a, b) = (l.doubts.lacks[i], l.doubts.lacks[best])
+            if a.times > b.times || a.times == b.times && a.slot > b.slot { best = i }
+        }
+        let one = l.doubts.lacks[best].key
+        let last = l.doubts.lacks.len() - 1
+        l.doubts.lacks[best] = l.doubts.lacks[last]
+        l.doubts.known.insert(l.doubts.lacks[best].key, best)
+        let _ = l.doubts.lacks.try_pop()
+        if l.bank.store.sure(one) { let _ = l.doubts.known.remove(one); continue }
+        l.doubts.known.insert(one, NO_PLACE)
+        out.push(one)
+    }
+    out
+}
+
+/// Begins with nothing but a list of addresses. The clerk reads those before the first transaction is run.
+pub fn Live.begin(mut l: Live, move first: Vec<Key>) {
+    l.doubts.first = move first
+    l.doubts.ready = false
+}
+
+/// The next question before the first transaction, and `None` once everything is there. There may be several on the road.
+priv fn Live.ask_first(mut l: Live) -> Option<Ask> {
+    if l.doubts.early + 1 >= CLERK_LINE { return .None }
+    let keys: Vec<Key> = []
+    while keys.len() < ASK_MOST { match l.doubts.first.try_pop() { .Some(one) => keys.push(one), .None => break } }
+    if keys.len() == 0 { while keys.len() < HOMES_ONCE { match taken(mut l.doubts.core, 0) { .Some(one) => keys.push(one), .None => break } } }
+    if keys.len() > 0 {
+        l.doubts.early += 1
+        l.doubts.read += keys.len()
+        return .Some(Ask { keys: move keys, least: 0 })
+    }
+    if l.doubts.early > 0 || l.doubts.letters.len() > 0 { return .None }
+    l.bank.store.settle()
+    l.doubts.ready = true
+    .None
+}
+
+/// These have to be asked for once more. A single key during startup is the code of a core program.
+priv fn Live.put_back(mut l: Live, keys: [Key]) {
+    for one in keys {
+        l.unmark(one)
+        if l.doubts.ready { continue }
+        if keys.len() <= HOMES_ONCE { l.doubts.core.push(one) } else { l.doubts.first.push(one) }
+    }
+}
+
+/// Somebody wants to see a coin. If we do not know it, it is looked for.
+pub fn Live.wish_for(mut l: Live, mint: Key) {
+    if l.market.index.contains(mint) || l.doubts.wishes.len() >= WISHES_MOST { return }
+    if l.doubts.none.get_cloned(mint) is .Some(when) { if when + WISH_AGAIN > l.market.slot { return } }
+    for one in l.doubts.wishes { if one.mint == mint { return } }
+    l.doubts.wishes.push(Wish { mint, keys: [], asked: 0, turns: 0 })
+}
+
+/// All accounts that a coin of pump.fun may have, whatever has become of it.
+priv fn wish_keys(mint: Key) -> Vec<Key> {
+    let (curve, pool) = (curve_of(mint), pool_of(mint, WRAPPED))
+    [
+        mint, curve, metadata_of(mint), purse_of(curve, mint, TOKEN_2022), purse_of(curve, mint, TOKEN), mayhem_of(mint), purse_of(MAYHEM_AGENT, mint, TOKEN_2022),
+        pool, purse_of(pool, mint, TOKEN_2022), purse_of(pool, mint, TOKEN), purse_of(pool, WRAPPED, TOKEN),
+    ]
+}
+
+/// Adds the accounts to a question, unless there is no room for all of them that are not in it yet.
+priv fn add_keys(mut ask: Vec<Key>, more: [Key]) -> bool {
+    let new: Vec<Key> = []
+    for one in more { if !holds(ask, one) && !holds(new, one) { new.push(one) } }
+    if ask.len() + new.len() > ASK_MOST { return false }
+    for one in new { ask.push(one) }
+    true
+}
+
+/// The next question, if it is time for one and there is something to ask.
+pub fn Live.ask(mut l: Live) -> Option<Ask> {
+    if !l.doubts.ready { return l.ask_first() }
+    let slot = l.market.slot
+    if l.doubts.out && slot < l.doubts.slot + ASK_LOST || slot < l.doubts.slot + ASK_APART { return .None }
+    // Nobody waits for a coin: then there is no hurry, and every question costs something.
+    if !l.urgent() && slot < l.doubts.slot + ASK_QUIET { return .None }
+    if l.doubts.out { l.ask_again(l.doubts.number) }
+    let number = l.doubts.number + 1
+    let coins: Vec<Key> = []
+    // The code of a program may be large. It never changes from one slot to the next, so it goes by itself.
+    if l.doubts.homes.len() > 0 && number % 3 == 0 {
+        let code: Vec<Key> = []
+        while code.len() < HOMES_ONCE { match l.doubts.homes.try_pop() { .Some(home) => code.push(home), .None => break } }
+        return .Some(l.sent(move code, move coins, 0))
+    }
+    let keys = l.pick_lacks(LACKS_ONCE)
+    let once: u64 = 0
+    for i in 0..l.doubts.wishes.len() {
+        if l.doubts.wishes[i].asked > 0 || once == WISHES_ONCE { continue }
+        if l.doubts.wishes[i].turns == 0 { l.doubts.wishes[i].keys = wish_keys(l.doubts.wishes[i].mint) }
+        if !add_keys(mut keys, l.doubts.wishes[i].keys) { break }
+        l.doubts.wishes[i].asked = number
+        l.doubts.wishes[i].turns += 1
+        once += 1
+    }
+    // A few coins that we have never seen, those with the most trades first. Then the ones that we follow or that are new.
+    for _ in 0..STRANGERS_ONCE {
+        let best: u64 = NO_PLACE
+        for i in 0..l.doubts.unsure.len() {
+            if l.doubts.unsure[i].asked > 0 || l.familiar(i) { continue }
+            if best == NO_PLACE || l.doubts.unsure[i].doubts.len() > l.doubts.unsure[best].doubts.len() { best = i }
+        }
+        if best == NO_PLACE || !l.ask_for(best, number, STRANGER_PURSES, mut keys) { break }
+        coins.push(l.doubts.unsure[best].mint)
+    }
+    for turn in 0..2 {
+        for i in 0..l.doubts.unsure.len() {
+            if l.doubts.unsure[i].asked > 0 || l.familiar(i) != (turn == 0) { continue }
+            if l.ask_for(i, number, DOUBTS_MOST, mut keys) { coins.push(l.doubts.unsure[i].mint) }
+        }
+    }
+    let scores: Vec<(f64, u64)> = []
+    for i in 0..l.market.coins.len() {
+        let c: view Coin = l.market.coins[i]
+        if c.moved > c.checked { scores.push((1.0e15 - c.checked.to_f64(), i)) }
+    }
+    for place in page_best(scores, ASK_MOST / 2) {
+        let mint = l.market.coins[place].mint
+        if holds(coins, mint) { continue }
+        if add_keys(mut keys, l.market.coins[place].parts) { coins.push(mint) }
+    }
+    if keys.len() == 0 { return .None }
+    .Some(l.sent(move keys, move coins, slot + 1))
+}
+
+/// Whether there is a coin to look into that is not part of a question already.
+priv fn Live.urgent(l: Live) -> bool {
+    for one in l.doubts.unsure { if one.asked == 0 { return true } }
+    for one in l.doubts.wishes { if one.asked == 0 { return true } }
+    false
+}
+
+/// Whether we follow the coin at `at` among the unsure ones, or have seen it being made.
+priv fn Live.familiar(l: Live, at: u64) -> bool {
+    if l.market.index.contains(l.doubts.unsure[at].mint) { return true }
+    for d in l.doubts.unsure[at].doubts { if d.made { return true } }
+    false
+}
+
+/// Puts what there is to know about an unsure coin into a question, with at most `purses` of the wallets that may have traded it. `false` if there is no
+/// room.
+priv fn Live.ask_for(mut l: Live, at: u64, number: u64, purses: u64, mut keys: Vec<Key>) -> bool {
+    if keys.len() + 6 > ASK_MOST - AUDIT_ROOM { return false }
+    let mint = l.doubts.unsure[at].mint
+    let ours = l.market.find(mint) ?? NO_PLACE
+    let parts: Vec<Key> = if ours == NO_PLACE { [mint, curve_of(mint), metadata_of(mint)] } else { l.market.coins[ours].parts.clone() }
+    if ours != NO_PLACE { for one in l.market.coins[ours].sides { parts.push(one) } }
+    if !add_keys(mut keys, parts) { return false }
+    l.doubts.unsure[at].asked = number
+    l.doubts.unsure[at].turns += 1
+    let left = purses
+    for d in l.doubts.unsure[at].doubts {
+        if left == 0 || keys.len() + AUDIT_ROOM >= ASK_MOST { break }
+        if d.purse == SYSTEM || holds(keys, d.purse) { continue }
+        keys.push(d.purse)
+        left -= 1
+    }
+    true
+}
+
+priv fn Live.sent(mut l: Live, move keys: Vec<Key>, move coins: Vec<Key>, least: u64) -> Ask {
+    l.doubts.slot = l.market.slot
+    l.doubts.number += 1
+    l.doubts.out = true
+    l.doubts.coins = move coins
+    l.doubts.read += keys.len()
+    Ask { keys: move keys, least }
+}
+
+/// The clerk is back. If he has nothing, the question is asked again.
+pub fn Live.answered(mut l: Live, move answer: Answer) {
+    if !l.doubts.ready {
+        l.doubts.early -= less(1, l.doubts.early)
+        if answer.slot == 0 || answer.accounts.len() != answer.keys.len() { l.put_back(answer.keys) } else { l.doubts.letters.push(Letter { answer: move answer, number: NO_PLACE, coins: [] }) }
+        return
+    }
+    if !l.doubts.out { return }
+    l.doubts.out = false
+    let number = l.doubts.number
+    let coins = std.mem.take(mut l.doubts.coins)
+    if answer.slot == 0 || answer.accounts.len() != answer.keys.len() {
+        l.ask_again(number)
+        l.put_back(answer.keys)
+        return
+    }
+    l.doubts.letters.push(Letter { answer: move answer, number, coins: move coins })
+}
+
+/// The account may be asked for once more.
+pub fn Live.unmark(mut l: Live, one: Key) { if l.doubts.known.get_cloned(one) is .Some(place) { if place == NO_PLACE { let _ = l.doubts.known.remove(one) } } }
+
+priv fn Live.ask_again(mut l: Live, number: u64) {
+    for i in 0..l.doubts.unsure.len() { if l.doubts.unsure[i].asked == number { l.doubts.unsure[i].asked = 0 } }
+    for i in 0..l.doubts.wishes.len() { if l.doubts.wishes[i].asked == number { l.doubts.wishes[i].asked = 0; l.doubts.wishes[i].turns = 0 } }
+}
+
+/// Throws away the answers for slots after `from` and before `to`: the chain has gone on without the blocks that the server saw there.
+pub fn Live.drop_letters(mut l: Live, from: u64, to: u64) {
+    let i: u64 = 0
+    while i < l.doubts.letters.len() {
+        let slot = l.doubts.letters[i].answer.slot
+        if slot <= from || slot >= to { i += 1; continue }
+        let .Some(letter) = taken(mut l.doubts.letters, i) else { break }
+        l.ask_again(letter.number)
+        l.put_back(letter.answer.keys)
+    }
+}
+
+/// Takes in the answers that hold for the end of `slot` or of one before it.
+pub fn Live.open_letters(mut l: Live, slot: u64) {
+    let i: u64 = 0
+    while i < l.doubts.letters.len() {
+        if l.doubts.letters[i].answer.slot > slot { i += 1; continue }
+        if taken(mut l.doubts.letters, i) is .Some(letter) { l.learn(move letter) }
+    }
+}
+
+/// A coin's trades that we have missed, before they are booked.
+pub struct Missed { place: u64, doubts: Vec<Doubt>, moved: Vec<f64>, was: Stand, is: Stand }
+
+priv fn Live.learn(mut l: Live, move letter: Letter) {
+    let Letter { answer, number, coins } = move letter
+    let slot = answer.slot
+    let at: std.SecureMap<Key, u64> = std.SecureMap.with_key(l.market.secret)
+    for i in 0..answer.keys.len() { at.insert(answer.keys[i], i) }
+    // First how the coins stand here and there, as long as the store has not been told.
+    let missed: Vec<Missed> = []
+    for mint in coins {
+        let .Some(place) = l.market.find(mint) else { continue }
+        let parts = l.market.coins[place].parts.clone()
+        let sides = l.market.coins[place].sides.clone()
+        let stale = false
+        for one in parts { if at.get_cloned(one) is .None || l.bank.store.changed(one) > slot { stale = true } }
+        if stale { l.again(mint); continue }
+        l.market.coins[place].checked = slot
+        let pooled = l.market.coins[place].pool is .Some(_)
+        let stand: Option<Stand> = match answer.of(at, parts, 0) { .Some(first) => read_stand(pooled, first, answer.of(at, parts, 1), answer.of(at, parts, 2)), .None => .None }
+        let .Some(is) = stand else { l.again(mint); continue }
+        let doubts = l.take_doubts(mint, slot)
+        let was = l.stand(place) ?? is
+        let used: Vec<Key> = []
+        let moved: Vec<f64> = []
+        for d in doubts {
+            let sum: f64 = 0.0
+            let one = d.purse
+            if one != SYSTEM && !holds(used, one) && !holds(parts, one) && !holds(sides, one) && l.bank.store.changed(one) <= slot {
+                if at.get_cloned(one) is .Some(k) {
+                    used.push(one)
+                    sum = tokens_in(answer.accounts[k], mint) - tokens_in(l.bank.store.account(one), mint)
+                }
+            }
+            moved.push(sum)
+        }
+        missed.push(Missed { place, doubts: move doubts, moved: move moved, was, is })
+    }
+    l.take_in(answer, slot)
+    for one in missed { l.book(one) }
+    // Then the coins that we did not know.
+    for mint in coins {
+        if l.market.index.contains(mint) { continue }
+        let doubts = l.take_doubts(mint, slot)
+        let _ = l.adopt(mint, doubts, slot)
+    }
+    let i: u64 = 0
+    while i < l.doubts.wishes.len() {
+        if l.doubts.wishes[i].asked != number { i += 1; continue }
+        let .Some(wish) = taken(mut l.doubts.wishes, i) else { break }
+        let lacks = l.adopt(wish.mint, [], slot)
+        if l.market.index.contains(wish.mint) { continue }
+        if lacks.len() > 0 && wish.turns < 3 { l.doubts.wishes.push(Wish { mint: wish.mint, keys: move lacks, asked: 0, turns: wish.turns }); continue }
+        if l.doubts.none.len() >= WISH_NONE { l.doubts.none = std.SecureMap.with_key(l.market.secret) }
+        l.doubts.none.insert(wish.mint, l.market.slot)
+    }
+}
+
+/// How many of a coin are in an account, if it is a token account of that coin.
+priv fn tokens_in(account: Option<Account>, mint: Key) -> f64 {
+    let .Some(a) = account else { return 0.0 }
+    match read_holding(a.owner, a.data) { .Some(h) => if h.0 == mint { h.2.to_f64() } else { 0.0 }, .None => 0.0 }
+}
+
+/// What the server said about one of a coin's accounts.
+priv fn Answer.of(a: Answer, at: std.SecureMap<Key, u64>, parts: [Key], k: u64) -> Option<Account> {
+    if k >= parts.len() { return .None }
+    a.accounts[at.get_cloned(parts[k])?].clone()
+}
+
+/// The answer is of no use for this coin, as when it has been traded here since. Another one may be.
+priv fn Live.again(mut l: Live, mint: Key) {
+    let at = l.find_unsure(mint)
+    if at == NO_PLACE { return }
+    if l.doubts.unsure[at].turns >= TURNS_MOST { let _ = taken(mut l.doubts.unsure, at) } else { l.doubts.unsure[at].asked = 0 }
+}
+
+/// The transactions of a coin that an answer for the end of `slot` explains. Later ones stay, and are asked about once more.
+priv fn Live.take_doubts(mut l: Live, mint: Key, slot: u64) -> Vec<Doubt> {
+    let at = l.find_unsure(mint)
+    if at == NO_PLACE { return [] }
+    let .Some(entry) = taken(mut l.doubts.unsure, at) else { return [] }
+    let (now, later): (Vec<Doubt>, Vec<Doubt>) = ([], [])
+    for d in move std.mem.take(mut entry.doubts) { if d.slot <= slot { now.push(move d) } else { later.push(move d) } }
+    if later.len() > 0 { l.doubts.unsure.push(Unsure { mint, doubts: move later, asked: 0, turns: 0 }) }
+    now
+}
+
+/// Puts what the server knows into the store, but for what has changed here since, and tells the market whose balances that changes.
+priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
+    let holdings: Vec<Holding> = []
+    for i in 0..answer.keys.len() {
+        let one = answer.keys[i]
+        if l.bank.store.changed(one) > slot { continue }
+        let was = l.bank.store.account(one)
+        let is = std.mem.take(mut answer.accounts[i])
+        let before: Option<(Key, Key, u64)> = match was { .Some(a) => read_holding(a.owner, a.data), .None => .None }
+        let after: Option<(Key, Key, u64)> = match is { .Some(a) => read_holding(a.owner, a.data), .None => .None }
+        if before != after {
+            if before is .Some(h) { holdings.push(Holding { account: one, mint: h.0, owner: h.1, before: h.2, after: 0 }) }
+            if after is .Some(h) { holdings.push(Holding { account: one, mint: h.0, owner: h.1, before: 0, after: h.2 }) }
+        }
+        match move is {
+            .Some(a) => {
+                // The younger loader keeps the code of a program in an account of its own.
+                // Core trading programs load before startup finishes; all others load in the background.
+                if a.executable && a.owner == THIRD_LOADER && a.data.len() >= 36 {
+                    let home = key_at(a.data, 4)
+                    if !l.bank.store.knows(home) && !l.doubts.known.contains(home) && l.doubts.homes.len() < HOMES_MOST {
+                        l.doubts.known.insert(home, NO_PLACE)
+                        if !l.doubts.ready && one.is_core() {
+                            l.doubts.core.push(home)
+                        } else {
+                            l.doubts.homes.push(home)
+                        }
+                    }
+                }
+                l.bank.store.put(one, move a)
+            },
+            // Nobody has made it so far. That is worth knowing, too.
+            .None => l.bank.store.put(one, Account { owner: SYSTEM, lamports: 0, data: [], executable: false }),
+        }
+        l.bank.store.fresh(one)
+        l.unmark(one)
+        if !l.doubts.ready { l.bank.store.pin(one) }
+    }
+    l.market.hold(holdings)
+}
+
+/// Writes down the trades that make up the difference between how a coin stood here and how it stands. Whoever has more or fewer coins than before
+/// has traded those. What is left over goes to the one transaction of which we see nothing, if there is just one.
+pub fn Live.book(mut l: Live, missed: Missed) {
+    let (place, was, is) = (missed.place, missed.was, missed.is)
+    if place >= l.market.coins.len() { return }
+    if is.done && l.market.coins[place].pool is .None {
+        // It has moved to a pool, and we have not heard of it.
+        let pool = pool_of(l.market.coins[place].mint, l.market.coins[place].quote)
+        l.market.bond(l.bank.store, place, pool)
+    } else if !is.done { l.market.coins[place].unsold = is.left }
+    if was == is { l.doubts.right += 1; return }
+    l.doubts.wrong += 1
+    if is.coins == 0 || was.coins == 0 { return }
+    let (gone, paid) = (was.coins.to_f64() - is.coins.to_f64(), is.real.to_f64() - was.real.to_f64())
+    // Coins times money stays the same, but for Mayhem.
+    let calm = (is.unit() * is.coins.to_f64() * is.coins.to_f64() / std.f64.max(was.unit() * was.coins.to_f64() * was.coins.to_f64(), 1.0) - 1.0).abs() < 0.01
+    // Nobody traded, or somebody put coins and money into the pool or took them out.
+    if gone == 0.0 || calm && gone * paid <= 0.0 || l.market.coins[place].pool is .Some(_) && gone * paid <= 0.0 { l.market.coins[place].restate(is); return }
+    let steps: Vec<(u64, f64)> = []
+    let mute = NO_PLACE
+    let mutes: u64 = 0
+    let rest = gone
+    // Nobody can have won or lost more than there is.
+    let all = was.coins.to_f64()
+    for i in 0..missed.doubts.len() {
+        if missed.moved[i] == 0.0 || missed.moved[i].abs() > all { mute = i; mutes += 1 } else { rest -= missed.moved[i] }
+    }
+    if mutes != 1 { mute = NO_PLACE }
+    let small = std.f64.max(1.0, was.coins.to_f64() * 0.000_001)
+    for i in 0..missed.doubts.len() {
+        if missed.moved[i] != 0.0 && missed.moved[i].abs() <= all { steps.push((i, missed.moved[i])) } else if i == mute && rest.abs() > small { steps.push((i, rest)); rest = 0.0 }
+    }
+    if rest.abs() > small { steps.push((NO_PLACE, rest)) }
+    // What a unit went for on the average, so that the sum is what really came in or went out.
+    let unit = (was.unit() + is.unit()) / 2.0
+    if gone * paid > 0.0 && paid / gone > unit * 0.1 && paid / gone < unit * 10.0 { unit = paid / gone }
+    let (coins, money) = (was.coins.to_f64(), was.money.to_f64())
+    for k in 0..steps.len() {
+        let (i, bought) = steps[k]
+        let (to_coins, to_money) = if k + 1 == steps.len() { (is.coins.to_f64(), is.money.to_f64()) } else {
+            let to = std.f64.max(coins - bought, coins * 0.01)
+            (to, if calm { std.f64.max((money + is.imagined.to_f64()) * coins / to - is.imagined.to_f64(), 0.0) } else { money + (is.money.to_f64() - money) / (steps.len() - k).to_f64() })
+        }
+        let sum = if calm { (to_money - money).abs() } else { bought.abs() * unit }
+        let deal = CoinDeal {
+            at: l.market.now, slot: l.market.slot, buy: bought > 0.0, who: .None, money: sum.to_u64(), coins: bought.abs().to_u64(),
+            inside: to_money.to_u64(), imagined: is.imagined, coins_inside: to_coins.to_u64(), seal: [0; 64],
+        }
+        if i != NO_PLACE {
+            let d: view Doubt = missed.doubts[i]
+            deal.at = d.at
+            deal.slot = d.slot
+            deal.who = .Some(d.who)
+            deal.seal = d.seal
+        }
+        l.market.note(place, deal)
+        l.doubts.mended += 1
+        coins = to_coins
+        money = to_money
+    }
+    l.market.coins[place].restate(is)
+}
+
+/// The coin stands like this, whoever brought that about.
+priv fn Coin.restate(mut c: Coin, is: Stand) {
+    if is.coins == 0 { return }
+    c.price = std.f64.max(is.money.to_f64() + is.imagined.to_f64(), 0.0) / c.quote_small / (is.coins.to_f64() / c.small)
+    c.inside = is.money.to_f64() / c.quote_small
+    c.imagined = is.imagined
+}
+
+/// Takes in a coin that is older than we are, or whose creation we could not run, from what the store has. Gives the accounts that are missing
+/// for that, and none if there is no such coin.
+priv fn Live.adopt(mut l: Live, mint: Key, doubts: Vec<Doubt>, slot: u64) -> Vec<Key> {
+    if l.market.index.contains(mint) { return [] }
+    let curve = curve_of(mint)
+    let .Some(a) = l.bank.store.account(curve) else { return [curve, mint] }
+    let .Some(m) = l.bank.store.account(mint) else { return [curve, mint] }
+    if !a.is_curve() || !m.is_coin() { return [] }
+    let quote = if a.data.len() >= 115 { coin_quote(key_at(a.data, 83)) } else { WRAPPED }
+    let done = a.data[48] != 0
+    let mayhem = a.data.len() > 81 && a.data[81] == 1
+    let words = l.bank.store.words_of(mint, m) ?? (mint.text(), "", "")
+    let (small, quote_small) = (coin_small(l.bank.store, mint), coin_small(l.bank.store, quote))
+    let left = std.bytes.load_u64_le(a.data, 24)
+    let birth: Option<(u64, u64)> = .None
+    for d in doubts { if d.made { birth = .Some((d.at, d.slot)) } }
+    let (made, born) = birth ?? (0, 0)
+    let c = Coin {
+        mint, name: words.0, symbol: words.1, uri: words.2, maker: key_at(a.data, 49), made, slot: born, quote, small, quote_small,
+        supply: std.bytes.load_u64_le(m.data, 36), curve, for_sale: COIN_FOR_SALE, unsold: if done { 0 } else { less(left, COIN_FOR_SALE) },
+        pool: .None, bonded: 0, mayhem, price: 0.0, inside: 0.0, seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(l.market.secret),
+        holders: 0, trades: [], traded: 0, heard: if doubts.len() > 0 { doubts[0].at } else { 0 }, whole: made > 0, imagined: 0, parts: [], sides: [], moved: l.market.slot, checked: 0,
+    }
+    if done { c.pool = .Some(pool_of(mint, quote)) }
+    c.find_parts(l.bank.store, m.owner)
+    if done {
+        let lacks: Vec<Key> = []
+        for one in c.parts { if !l.bank.store.knows(one) { lacks.push(one) } }
+        if lacks.len() > 0 { return if quote == WRAPPED { [] } else { move lacks } }
+    }
+    let parts = c.parts.clone()
+    for one in c.sides { parts.push(one) }
+    l.market.add(move c)
+    l.doubts.adopted += 1
+    let place = l.market.find(mint) ?? 0
+    let .Some(is) = l.stand(place) else { return [] }
+    l.market.coins[place].restate(is)
+    let holdings: Vec<Holding> = []
+    for d in doubts {
+        if d.purse == SYSTEM || holds(parts, d.purse) { continue }
+        let .Some(h) = l.bank.store.holding(d.purse) else { continue }
+        let new = h.0 == mint
+        for other in holdings { if other.account == d.purse { new = false } }
+        if new { holdings.push(Holding { account: d.purse, mint, owner: h.1, before: 0, after: h.2 }) }
+    }
+    for one in parts { if l.bank.store.holding(one) is .Some(h) { if h.0 == mint { holdings.push(Holding { account: one, mint, owner: h.1, before: 0, after: h.2 }) } } }
+    l.market.hold(holdings)
+    if made == 0 { return [] }
+    // It is as young as we saw it: all that was sold of it is what we have missed.
+    let coins = is.coins + (COIN_FOR_SALE - less(is.left, COIN_FOR_SALE))
+    let money = (is.coins.to_f64() * is.money.to_f64() / coins.to_f64()).to_u64()
+    let moved: Vec<f64> = []
+    let used: Vec<Key> = []
+    for d in doubts {
+        let sum: f64 = 0.0
+        if d.purse != SYSTEM && !holds(used, d.purse) && !holds(parts, d.purse) {
+            used.push(d.purse)
+            sum = tokens_in(l.bank.store.account(d.purse), mint)
+        }
+        moved.push(sum)
+    }
+    let had = l.market.makers.get_cloned(l.market.coins[place].maker) ?? (0, 0)
+    l.market.makers.insert(l.market.coins[place].maker, (had.0 + 1, had.1))
+    l.market.made += 1
+    l.book(Missed { place, doubts: doubts.clone(), moved: move moved, was: Stand { coins, money, imagined: 0, real: 0, left: COIN_FOR_SALE, done: false }, is })
+    []
+}
+
+/// What is in a token account.
+priv fn Store.holding(s: Store, one: Key) -> Option<(Key, Key, u64)> {
+    let place = s.place(one)
+    if place == NO_PLACE { return .None }
+    read_holding(s.kept[place].account.owner, s.kept[place].account.data)
+}
+
+/// What a coin calls itself: name, ticker, and where the rest stands. The younger token program keeps that in the coin's own account, the older one
+/// leaves it to Metaplex.
+priv fn Store.words_of(s: Store, mint: Key, m: Account) -> Option<(str, str, str)> {
+    if m.owner == TOKEN_2022 {
+        let at: u64 = 166
+        while at + 4 <= m.data.len() {
+            let (kind, size) = (std.bytes.load_u16_le(m.data, at), std.bytes.load_u16_le(m.data, at + 2).to_u64())
+            if kind == 0 || at + 4 + size > m.data.len() { return .None }
+            if kind == 19 && size > 64 {
+                let r = std.bytes.Reader.new(m.data.view_of()[at + 68..at + 4 + size])
+                return .Some((coin_text(mut r, 64)?, coin_text(mut r, 24)?, coin_text(mut r, 300)?))
+            }
+            at += 4 + size
+        }
+        return .None
+    }
+    let place = s.place(metadata_of(mint))
+    if place == NO_PLACE || s.kept[place].account.data.len() < 100 { return .None }
+    let r = std.bytes.Reader.new(s.kept[place].account.data.view_of()[65..])
+    let (name, symbol, uri) = (coin_text(mut r, 64)?, coin_text(mut r, 24)?, coin_text(mut r, 300)?)
+    .Some((unpadded(name), unpadded(symbol), unpadded(uri)))
+}
+
+/// A text without the zeros that fill it up.
+priv fn unpadded(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let to = bytes.len()
+    while to > 0 && bytes[to - 1] == 0 { to -= 1 }
+    Vec.into_str(bytes.view_of()[0..to].to_vec()) ?? ""
+}
+
+/// Blocks are missing between the last one and this: whatever was traded lately has to be looked at.
+pub fn Live.gap(mut l: Live) {
+    for i in 0..l.market.coins.len() { if l.market.coins[i].heard + GAP_LONG > l.market.now { l.market.coins[i].moved = l.market.slot } }
+}

@@ -1,0 +1,383 @@
+namespace svm
+
+// Whole transactions, written down by hand and run in a small world: a few wallets, and the four real programs of `fixtures/real.bin`.
+
+/// An address that nobody has the key to, a different one for each number.
+priv fn who(n: u8) -> Key { Key { bytes: std.crypto.sha256([n, 7, 7]) } }
+
+/// An instruction for a transaction: its program, its accounts, each with whether it signs and whether it may be written to, and its data.
+priv struct Step { program: Key, accounts: Vec<(Key, bool, bool)>, data: Vec<u8> }
+
+/// Adds an account to those of a transaction, or the rights to one that is there already.
+priv fn enlist(mut all: Vec<(Key, bool, bool)>, one: (Key, bool, bool)) {
+    for i in 0..all.len() {
+        if all[i].0 != one.0 { continue }
+        all[i] = (one.0, all[i].1 || one.1, all[i].2 || one.2)
+        return
+    }
+    all.push(one)
+}
+
+/// A transaction of the oldest kind, paid by `payer`. Every length in it has to be below 128. Its signatures are zeros: nobody here looks at them.
+priv fn draft(payer: Key, steps: [Step], hash: Key) -> Vec<u8> {
+    let all: Vec<(Key, bool, bool)> = [(payer, true, true)]
+    for step in steps {
+        for one in step.accounts { enlist(mut all, one) }
+        enlist(mut all, (step.program, false, false))
+    }
+    let keys: Vec<Key> = []
+    let counts: Vec<u64> = []
+    for kind in 0u64..4 {
+        for one in all { if one.1 == (kind < 2) && one.2 == (kind % 2 == 0) { keys.push(one.0) } }
+        counts.push(keys.len())
+    }
+    let raw: Vec<u8> = [counts[1].to_u8()]
+    raw.resize_u8(1 + counts[1] * 64, 0)
+    raw.push(counts[1].to_u8())
+    raw.push((counts[1] - counts[0]).to_u8())
+    raw.push((counts[3] - counts[2]).to_u8())
+    raw.push(keys.len().to_u8())
+    for k in keys { raw.push_bytes(k.bytes) }
+    raw.push_bytes(hash.bytes)
+    raw.push(steps.len().to_u8())
+    for step in steps {
+        raw.push(at_key(keys, step.program))
+        raw.push(step.accounts.len().to_u8())
+        for one in step.accounts { raw.push(at_key(keys, one.0)) }
+        raw.push(step.data.len().to_u8())
+        raw.push_bytes(step.data)
+    }
+    raw
+}
+
+priv fn at_key(keys: [Key], key: Key) -> u8 {
+    for i in 0..keys.len() { if keys[i] == key { return i.to_u8() } }
+    255
+}
+
+/// The system program's transfer.
+priv fn sending(from: Key, to: Key, lamports: u64) -> Step {
+    let data: Vec<u8> = []
+    data.push_u32_le(2)
+    data.push_u64_le(lamports)
+    Step { program: SYSTEM, accounts: [(from, true, true), (to, false, true)], data: move data }
+}
+
+priv const SOL: u64 = 1_000_000_000
+
+/// A bank with the chain's own accounts, and two wallets with 10 SOL each: `who(1)` and `who(2)`.
+priv fn small_bank() -> Bank {
+    let store = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let rent: Vec<u8> = []
+    rent.push_u64_le(2575)
+    rent.push_u64_le(0x3ff0_0000_0000_0000)
+    rent.push(50)
+    let hashes: Vec<u8> = Vec.zeroed_u8(48)
+    hashes.put_u64_le(0, 1)
+    let own: Vec<(Key, Vec<u8>)> = [(RENT, move rent), (CLOCK, Vec.zeroed_u8(40)), (BLOCKHASHES, move hashes)]
+    for (id, data) in move own {
+        store.put(id, Account { owner: SYSVAR, lamports: SOL, data: move data, executable: false })
+    }
+    for n in 1u8..3 { store.put(who(n), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false }) }
+    store.read_sysvars()
+    let bank = Bank.new(move store, [])
+    bank.logging = true
+    bank.enter(100, 1_700_000_000, who(200))
+    bank
+}
+
+priv fn went(o: Outcome) -> bool { o.refusal is .None }
+
+/// Which instruction failed, and with which error of its program's own.
+priv fn broke_at(o: Outcome) -> Option<(u64, u32)> {
+    let .Some(why) = o.refusal else { return .None }
+    let .Instruction { index, why } = why else { return .None }
+    .Some((index, why.code))
+}
+
+test "SOL moves from one to another, and the payer pays the fee" {
+    let b = small_bank()
+    let o = b.run(draft(who(1), [sending(who(1), who(2), 3 * SOL)], who(99)))
+    assert went(o) && o.units == 150 && !o.doubt
+    assert b.store.balance(who(1)) == 7 * SOL - 5000
+    assert b.store.balance(who(2)) == 13 * SOL
+}
+
+test "a transaction that fails leaves nothing behind but its fee" {
+    let b = small_bank()
+    let o = b.run(draft(who(1), [sending(who(1), who(2), 3 * SOL), sending(who(1), who(2), 8 * SOL)], who(99)))
+    assert broke_at(o) == .Some((1, 1))
+    assert b.store.balance(who(1)) == 10 * SOL - 5000 && b.store.balance(who(2)) == 10 * SOL
+}
+
+test "whoever paid for a transaction in a block had something to pay with" {
+    let b = small_bank()
+    let o = b.run(draft(who(5), [sending(who(5), who(6), 3 * SOL)], who(99)))
+    assert went(o)
+    assert b.store.balance(who(6)) == 3 * SOL && b.store.balance(who(5)) == RICHES - 3 * SOL - 5000
+}
+
+test "nobody leaves less than the rent behind" {
+    let b = small_bank()
+    let o = b.run(draft(who(1), [sending(who(1), who(2), 10 * SOL - 5000 - 10)], who(99)))
+    let .Some(why) = o.refusal else { assert false; return }
+    let .Rent { index } = why else { assert false; return }
+    assert index == 0 && b.store.balance(who(1)) == 10 * SOL - 5000
+}
+
+test "only what the transaction itself says may be written to, and nobody spends for others" {
+    let b = small_bank()
+    let step = sending(who(2), who(3), SOL)
+    step.accounts[0] = (who(2), false, true)
+    let o = b.run(draft(who(1), [step], who(99)))
+    assert !went(o) && b.store.balance(who(2)) == 10 * SOL
+    // The system program's own account can never be written to, so nothing can be sent there.
+    let o = b.run(draft(who(1), [sending(who(1), SYSTEM, SOL)], who(99)))
+    assert !went(o)
+}
+
+/// The instructions that make a nonce account at `at` for `who(1)`.
+priv fn nonce_steps(at: Key) -> Vec<Step> {
+    let make: Vec<u8> = []
+    make.push_u32_le(0)
+    make.push_u64_le(SOL)
+    make.push_u64_le(80)
+    make.push_bytes(SYSTEM.bytes)
+    let begin: Vec<u8> = []
+    begin.push_u32_le(6)
+    begin.push_bytes(who(1).bytes)
+    [
+        Step { program: SYSTEM, accounts: [(who(1), true, true), (at, true, true)], data: move make },
+        Step { program: SYSTEM, accounts: [(at, false, true), (BLOCKHASHES, false, false), (RENT, false, false)], data: move begin },
+    ]
+}
+
+priv fn advancing(at: Key) -> Step {
+    let data: Vec<u8> = []
+    data.push_u32_le(4)
+    Step { program: SYSTEM, accounts: [(at, false, true), (BLOCKHASHES, false, false), (who(1), true, false)], data: move data }
+}
+
+test "a nonce is good for one transaction in each block, and used up even if that fails" {
+    let b = small_bank()
+    let at = who(8)
+    assert went(b.run(draft(who(1), nonce_steps(at), who(99))))
+    let .Some(made) = b.store.account(at) else { assert false; return }
+    assert made.data.len() == 80 && key_at(made.data, 40) == durable(who(200))
+    // Still the same block.
+    assert broke_at(b.run(draft(who(1), [advancing(at)], durable(who(200))))) == .Some((0, 7))
+    b.enter(101, 1_700_000_000, who(201))
+    let o = b.run(draft(who(1), [advancing(at), sending(who(1), who(2), 100 * SOL)], durable(who(200))))
+    assert broke_at(o) == .Some((1, 1))
+    let .Some(after) = b.store.account(at) else { assert false; return }
+    assert key_at(after.data, 40) == durable(who(201))
+}
+
+test "a nonce account that nobody knows does not keep a transaction from going through" {
+    let b = small_bank()
+    let o = b.run(draft(who(1), [advancing(who(8)), sending(who(1), who(2), SOL)], who(99)))
+    assert went(o) && b.store.balance(who(2)) == 11 * SOL
+    b.generous = false
+    assert !went(b.run(draft(who(1), [advancing(who(8)), sending(who(1), who(2), SOL)], who(99))))
+}
+
+/// A transaction with a lookup table: `who(1)` sends 2 SOL to the address at `place` of `table`.
+priv fn lent(table: Key, place: u8) -> Vec<u8> {
+    let raw: Vec<u8> = [1]
+    raw.resize_u8(65, 0)
+    raw.push_bytes([0x80, 1, 0, 1, 2])
+    raw.push_bytes(who(1).bytes)
+    raw.push_bytes(SYSTEM.bytes)
+    raw.push_bytes(who(99).bytes)
+    raw.push_bytes([1, 1, 2, 0, 2, 12, 2, 0, 0, 0])
+    raw.push_u64_le(2 * SOL)
+    raw.push(1)
+    raw.push_bytes(table.bytes)
+    raw.push_bytes([1, place, 0])
+    raw
+}
+
+test "accounts from a lookup table" {
+    let b = small_bank()
+    let o = b.run(lent(who(30), 1))
+    assert o.doubt && o.units == 0 && !went(o)
+    let data: Vec<u8> = Vec.zeroed_u8(56)
+    data.push_bytes(who(9).bytes)
+    data.push_bytes(who(2).bytes)
+    b.store.put(who(30), Account { owner: LOOKUP_TABLE, lamports: SOL, data: move data, executable: false })
+    assert went(b.run(lent(who(30), 1))) && b.store.balance(who(2)) == 12 * SOL
+    // A place behind its end: somebody made it longer since, and we have missed that.
+    let o = b.run(lent(who(30), 2))
+    assert !went(o) && o.doubt
+}
+
+test "a transaction that is broken anywhere ends somehow" {
+    let b = small_bank()
+    b.patience = 0
+    let good: Vec<Vec<u8>> = [lent(who(30), 0), draft(who(1), nonce_steps(who(8)), who(99))]
+    for raw in good {
+        for to in 0..raw.len() { let _ = b.run(raw.view_of()[0..to]) }
+        for i in 0..raw.len() {
+            if i > 0 && i < 65 { continue }
+            for with in [0u8, 1, 2, 127, 128, 129, 255] {
+                let broken = raw.clone()
+                broken[i] = with
+                let _ = b.run(broken)
+            }
+        }
+    }
+    // And the bank is as good as before.
+    let had = b.store.balance(who(3))
+    assert went(b.run(draft(who(2), [sending(who(2), who(3), SOL)], who(99)))) && b.store.balance(who(3)) == had + SOL
+}
+
+test "what a transaction may use up, and what it pays for that" {
+    let limit = Step { program: COMPUTE_BUDGET, accounts: [], data: [2, 0x40, 0x0d, 0x03, 0] }
+    let price = Step { program: COMPUTE_BUDGET, accounts: [], data: [3, 0x40, 0x42, 0x0f, 0, 0, 0, 0, 0] }
+    let raw = draft(who(1), [limit.clone(), price], who(99))
+    let .Some(t) = read_transaction(raw) else { assert false; return }
+    let .Ok(terms) = t.settle_terms(raw) else { assert false; return }
+    // 200,000 units at a million millionths of a lamport each.
+    assert terms.units == 200_000 && terms.tip == 200_000 && t.fee(raw, terms) == 205_000
+    let raw = draft(who(1), [limit.clone(), limit], who(99))
+    let .Some(t) = read_transaction(raw) else { assert false; return }
+    assert t.settle_terms(raw) is .Err
+}
+
+/// Token's account of `owner` for wrapped SOL, and the instructions that make it, put `lamports` in and count them.
+priv fn wrapping(owner: Key, lamports: u64) -> (Key, Vec<Step>) {
+    let purse = purse_of(owner, WRAPPED, TOKEN)
+    let make = Step {
+        program: PURSES,
+        accounts: [(owner, true, true), (purse, false, true), (owner, false, false), (WRAPPED, false, false), (SYSTEM, false, false), (TOKEN, false, false)],
+        data: [1],
+    }
+    (purse, [make, sending(owner, purse, lamports), Step { program: TOKEN, accounts: [(purse, false, true)], data: [17] }])
+}
+
+test "a wallet opens a token account, fills it, and closes it again, with the real programs" {
+    let b = small_bank()
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        b.store.put(PURSES, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[2].clone(), executable: true })
+        b.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    }
+    let mint = Vec.zeroed_u8(82)
+    mint[44] = 9
+    mint[45] = 1
+    b.store.put(WRAPPED, Account { owner: TOKEN, lamports: SOL, data: move mint, executable: false })
+
+    let (purse, steps) = wrapping(who(1), 2 * SOL)
+    let o = b.run(draft(who(1), steps, who(99)))
+    if !went(o) { provide { std.sys.Host } { std.sys.Stdio.write_out(std.text.from_utf8_lossy(o.log))? } }
+    assert went(o) && !o.doubt
+    assert o.holdings.len() == 1
+    let h = o.holdings[0]
+    assert h.account == purse && h.mint == WRAPPED && h.owner == who(1) && h.before == 0 && h.after == 2 * SOL
+    let rent = b.store.rent(165)
+    assert b.store.balance(purse) == 2 * SOL + rent && b.store.balance(who(1)) == 8 * SOL - rent - 5000
+
+    // Somebody else may not close it, and it stays as it was.
+    let close = Step { program: TOKEN, accounts: [(purse, false, true), (who(2), false, true), (who(2), true, false)], data: [9] }
+    assert broke_at(b.run(draft(who(2), [close], who(99)))) == .Some((0, 4))
+    assert b.store.balance(purse) == 2 * SOL + rent
+    let close = Step { program: TOKEN, accounts: [(purse, false, true), (who(1), false, true), (who(1), true, false)], data: [9] }
+    let o = b.run(draft(who(1), [close], who(99)))
+    assert went(o) && o.holdings.len() == 1 && o.holdings[0].before == 2 * SOL && o.holdings[0].after == 0
+    assert b.store.balance(purse) == 0 && b.store.balance(who(1)) == 10 * SOL - 10_000
+}
+
+test "a block has only so much time" {
+    let b = small_bank()
+    b.patience = 1
+    assert went(b.run(draft(who(1), [sending(who(1), who(2), SOL)], who(99))))
+    let o = b.run(draft(who(1), [sending(who(1), who(2), SOL)], who(99)))
+    assert !went(o) && o.doubt && b.store.balance(who(2)) == 11 * SOL
+    b.enter(101, 1_700_000_000, who(201))
+    assert went(b.run(draft(who(1), [sending(who(1), who(2), SOL)], who(99))))
+}
+
+/// One account of a seed, as `seed.mjs` writes it.
+priv fn sown(id: Key, lamports: u64, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(id.bytes)
+    out.push_bytes(SYSTEM.bytes)
+    out.push_u64_le(lamports)
+    out.push(0)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    out
+}
+
+test "a seed is taken in whole, or refused wherever it is cut" {
+    let file: Vec<u8> = []
+    file.push_str("BLOODSVM")
+    file.push_u32_le(1)
+    file.push_u32_le(2)
+    file.push_bytes(sown(who(1), 5, [1, 2, 3]))
+    file.push_bytes(sown(who(2), 6, []))
+    let s = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let before = s.len()
+    s.sow(file)?
+    assert s.len() == before + 2 && s.balance(who(1)) == 5 && s.balance(who(2)) == 6
+    for to in 0..file.len() {
+        let s = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+        assert (try { s.sow(file.view_of()[0..to])?; false } catch { _ => true })
+    }
+}
+
+test "a store that is full forgets what nobody has used for the longest time, but nothing of the seed" {
+    let s = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    let file: Vec<u8> = []
+    file.push_str("BLOODSVM")
+    file.push_u32_le(1)
+    file.push_u32_le(1)
+    file.push_bytes(sown(who(250), 5, []))
+    s.sow(file)?
+    s.full = s.len() + 10
+    for n in 0u8..10 {
+        s.slot = 100 + n.to_u64()
+        s.put(who(n), Account { owner: SYSTEM, lamports: 1, data: [], executable: false })
+    }
+    s.sweep()
+    assert !s.knows(who(0)) && !s.knows(who(3)) && s.knows(who(9)) && s.knows(who(250)) && s.knows(SYSTEM)
+    // And one that holds too many bytes takes nothing more before it has forgotten some.
+    s.heavy = 1000
+    s.put(who(60), Account { owner: SYSTEM, lamports: 1, data: Vec.zeroed_u8(2000), executable: false })
+    assert s.stuffed()
+    s.put(who(61), Account { owner: SYSTEM, lamports: 1, data: [], executable: false })
+    assert !s.knows(who(61))
+    s.slot = 1000
+    s.sweep()
+    assert !s.stuffed() && !s.knows(who(60)) && s.weight == 0
+}
+
+test "a coin's price as Mayhem names it" {
+    let b = small_bank()
+    let data = Vec.zeroed_u8(151)
+    // 30 SOL against 1,073 million coins of 1,000 million, 793 million of them really there.
+    data.put_u64_le(8, 1_073_000_000_000_000)
+    data.put_u64_le(16, 30 * SOL)
+    data.put_u64_le(24, 793_100_000_000_000)
+    data.put_u64_le(40, 1_000_000_000_000_000)
+    let .Some(c) = read_curve(PUMP, data) else { assert false; return }
+    assert coins_worth(c) == 27_958_993_476
+    b.store.put(who(40), Account { owner: PUMP, lamports: SOL, data: data.clone(), executable: false })
+    let named = Vec.zeroed_u8(32)
+    named.put_u64_le(0, MAYHEM_BUYS)
+    named.put_u64_le(8, 28_000_000_000)
+    let raw = draft(who(1), [Step { program: MAYHEM, accounts: [(who(40), false, true)], data: named.clone() }], who(99))
+    let .Some(t) = read_transaction(raw) else { assert false; return }
+    // The curve has only just changed: then the price may be the one before that.
+    assert b.store.named_prices(t, raw).len() == 0
+    b.enter(102, 1_700_000_000, who(201))
+    let told = b.store.named_prices(t, raw)
+    assert told.len() == 1 && told[0].1 == 28_000_000_000 && t.keys[told[0].0] == who(40)
+    named.put_u64_le(8, 27_958_993_476)
+    let raw = draft(who(1), [Step { program: MAYHEM, accounts: [(who(40), false, true)], data: move named }], who(99))
+    let .Some(t) = read_transaction(raw) else { assert false; return }
+    assert b.store.named_prices(t, raw).len() == 0
+}

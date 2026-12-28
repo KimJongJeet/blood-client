@@ -1,0 +1,170 @@
+/// What a program is handed: its accounts and its data as one input, cut into stretches with rights of their own, and what it has
+/// changed there when it is through.
+namespace svm
+
+/// Where the data of an account stands in a program's input. In front of it stand the length, the balance, the owner and the
+/// address, in this order backwards.
+@derive(Copy)
+pub struct Spot {
+    /// The number of the stretch, or `NO_PLACE` where the oldest loader gives an account without data none.
+    stretch: u64
+    at: u64
+    /// How long the data was at the start.
+    length: u64
+    /// The version of the data that stands there, and whether the program may write to it.
+    version: u64
+    writable: bool
+}
+
+/// A program at work, as the runtime sees it.
+pub struct Frame {
+    /// Which of the transaction's accounts it is, and its address.
+    program: u64
+    id: Key
+    roles: Vec<Role>
+    spots: Vec<Spot>
+    /// Whether the oldest loader runs it: that one packs the input more tightly.
+    old: bool
+    /// Its place in the trace.
+    place: u64
+}
+
+/// Where the parts of an account stand, seen from its data.
+pub fn Frame.key_at(f: Frame, s: Spot) -> u64 { if f.old { s.at - 48 } else { s.at - 80 } }
+pub fn Frame.owner_at(f: Frame, s: Spot) -> u64 { if f.old { s.at + s.length } else { s.at - 48 } }
+pub fn Frame.room(f: Frame, s: Spot) -> u64 { if f.old { s.length } else { s.length + GROWTH } }
+
+/// Which of the instruction's accounts is the transaction's account `index`, or `NO_PLACE`.
+pub fn Frame.role_of(f: Frame, index: u64) -> u64 {
+    for i in 0..f.roles.len() { if f.roles[i].index == index { return i } }
+    NO_PLACE
+}
+
+/// Packs the input of a program: the bytes, their stretches, and the address of the instruction's data.
+pub fn Run.pack(r: Run, mut frame: Frame, data: [u8]) -> (Vec<u8>, Vec<Stretch>, u64) fails { Wrong } {
+    let count = frame.roles.len()
+    if count > 255 { fail TOO_MANY_ACCOUNTS }
+    let size: u64 = 64 + data.len() + 8 * count
+    for role in frame.roles { size += 104 + r.held[role.index].data.len() }
+    let input = Vec.with_capacity_u8(size)
+    let stretches = Vec.with_capacity<Stretch>(2 * count + 1)
+    // Where the stretch that is being filled begins: among the bytes, and in the program's memory.
+    let base: u64 = 0
+    let at = INPUT_AT
+    input.push_u64_le(count)
+    for i in 0..count {
+        let role = frame.roles[i]
+        if role.first != i {
+            input.push(role.first.to_u8())
+            if !frame.old { input.resize_u8(input.len() + 7, 0) }
+            let same = frame.spots[role.first]
+            frame.spots.push(same)
+            continue
+        }
+        let held: view Held = r.held[role.index]
+        input.push(0xff)
+        input.push(bit(role.signer))
+        input.push(bit(role.writable))
+        if !frame.old {
+            input.push(bit(held.executable))
+            input.push_u32_le(0)
+        }
+        input.push_bytes(held.key.bytes)
+        if !frame.old { input.push_bytes(held.owner.bytes) }
+        input.push_u64_le(held.lamports)
+        let length = held.data.len()
+        input.push_u64_le(length)
+        let writable = held.changeable(frame.id, role.writable)
+        let head = input.len() - base
+        let spot = Spot { stretch: NO_PLACE, at: at + head, length, version: held.version, writable }
+        if !frame.old || length > 0 {
+            stretches.push(Stretch { length: head, room: head, writable: true })
+            spot.stretch = stretches.len()
+            let room = frame.room(spot)
+            stretches.push(Stretch { length, room, writable })
+            input.push_bytes(held.data)
+            base = input.len()
+            at = spot.at + room
+        }
+        frame.spots.push(spot)
+        if frame.old {
+            input.push_bytes(held.owner.bytes)
+            input.push(bit(held.executable))
+        } else {
+            input.resize_u8(input.len() + (8 - length % 8) % 8, 0)
+        }
+        input.push_u64_le(std.u64.MAX)
+    }
+    input.push_u64_le(data.len())
+    let data_at = at + (input.len() - base)
+    input.push_bytes(data)
+    input.push_bytes(frame.id.bytes)
+    if !frame.old {
+        // Behind everything stands where each account begins, so that a program need not walk through them all.
+        input.resize_u8(input.len() + (8 - data.len() % 8) % 8, 0)
+        for spot in frame.spots { input.push_u64_le(spot.at - 88) }
+    }
+    stretches.push(Stretch { length: input.len() - base, room: input.len() - base, writable: true })
+    (move input, move stretches, data_at)
+}
+
+/// Eight bytes of a program's memory as a number.
+priv fn number_at(m: Machine, program: Program, at: u64) -> u64 fails { Broke } {
+    let bytes = m.read(program, at, 8) ?? fail Broke { why: .Memory { at, length: 8, write: false } }
+    std.bytes.load_u64_le(bytes, 0)
+}
+
+/// Takes over the data of an account as the program sees it now, `length` bytes of it.
+pub fn Run.take_over(mut r: Run, m: Machine, frame: Frame, i: u64, length: u64) fails { Wrong } {
+    let role = frame.roles[i]
+    let spot = frame.spots[i]
+    let was = r.held[role.index].data.len()
+    if spot.stretch == NO_PLACE { return }
+    if length != was { r.check_length(frame.id, role, was, length)? } else if !spot.writable { return }
+    let bytes: [u8] = if spot.writable { m.stretch(spot.stretch) } else { r.held[role.index].data }
+    let have = less(bytes.len(), length)
+    if length == was && std.bytes.eq(bytes[0..have], r.held[role.index].data.view_of()[0..have]) && have == length { return }
+    let data = Vec.with_capacity_u8(length)
+    data.push_bytes(bytes[0..have])
+    data.resize_u8(length, 0)
+    r.set_data(role.index, move data)
+}
+
+/// Takes over what a program has done to its accounts, if it was allowed to.
+pub fn Run.unpack(mut r: Run, m: Machine, program: Program, frame: Frame) fails { Wrong } {
+    for i in 0..frame.roles.len() {
+        let role = frame.roles[i]
+        if role.first != i { continue }
+        let spot = frame.spots[i]
+        let front = if frame.old { 16u64 } else { 48u64 }
+        let bytes: [u8; 48] = [0; 48]
+        match m.read(program, spot.at - front, front) {
+            .Some(read) => for k in 0..front { bytes[48 - front + k] = read[k] },
+            .None => { fail INVALID_ACCOUNT },
+        }
+        let lamports = std.bytes.load_u64_le(bytes, 32)
+        if lamports != r.held[role.index].lamports { r.set_lamports(frame.id, role, lamports)? }
+        if frame.old { r.take_over(m, frame, i, r.held[role.index].data.len())?; continue }
+        let length = std.bytes.load_u64_le(bytes, 40)
+        if length > LARGEST_ACCOUNT || length > spot.length + GROWTH { fail INVALID_REALLOC }
+        r.take_over(m, frame, i, length)?
+        let owner = key_at(bytes, 0)
+        if owner != r.held[role.index].owner { r.set_owner(frame.id, role, owner)? }
+    }
+}
+
+/// What it means that a program reached for memory that it may not use, if that was in the room of one of its accounts.
+pub fn Frame.blame(f: Frame, r: Run, why: Fault) -> Option<Wrong> {
+    let .Memory { at, length, write } = why else { return .None }
+    for i in 0..f.roles.len() {
+        let role = f.roles[i]
+        let spot = f.spots[i]
+        if role.first != i || spot.stretch == NO_PLACE || at < spot.at { continue }
+        let room = f.room(spot)
+        if at - spot.at > room || length > room - (at - spot.at) { continue }
+        let mine = r.held[role.index].owner == f.id
+        if role.writable && mine { return .Some(INVALID_REALLOC) }
+        return .Some(if !write { DATA_TOO_SMALL } else if !role.writable { READONLY_DATA } else { MODIFIED_STRANGERS })
+    }
+    .None
+}

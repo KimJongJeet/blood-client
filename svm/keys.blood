@@ -1,0 +1,122 @@
+/// Addresses: as text, as map keys, and the ones that Solana itself knows.
+namespace svm
+
+priv const LETTERS: str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+/// An address. As a map key it is hashed with a secret, so strangers cannot pick addresses that pile up in one place.
+@derive(Copy, Eq, Hash)
+pub struct Key { bytes: [u8; 32] }
+
+impl std.SipHash for Key {
+    fn sip_hash(x: Key, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+/// The address that `text` stands for in base58. Only for addresses written down in this program: it does not say when a text is none.
+pub fn key(text: str) -> Key {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let digit: u64 = 0
+        for k in 0..58 { if LETTERS.byte(k) == c { digit = k } }
+        for k in 0..32 {
+            let at = 31 - k
+            let sum = out[at].to_u64() * 58 + digit
+            out[at] = (sum & 0xff).to_u8()
+            digit = sum >> 8
+        }
+    }
+    Key { bytes: out }
+}
+
+/// The address in the 32 bytes of `from` at `at`. There have to be that many.
+pub fn key_at(from: [u8], at: u64) -> Key {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = from[at + i] }
+    Key { bytes: out }
+}
+
+/// The address in base58, the way the logs write it.
+pub fn Key.text(k: Key) -> str {
+    let digits: Vec<u8> = Vec.with_capacity(44)
+    for b in k.bytes {
+        let carry = b.to_u32()
+        for i in 0..digits.len() {
+            carry += digits[i].to_u32() << 8
+            digits[i] = (carry % 58).to_u8()
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(44)
+    for b in k.bytes {
+        if b != 0 { break }
+        out.push_byte('1')
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(LETTERS.byte(digits[i].to_u64()))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub const NATIVE_LOADER: Key = key("NativeLoader1111111111111111111111111111111")
+pub const FIRST_LOADER: Key = key("BPFLoader1111111111111111111111111111111111")
+pub const SECOND_LOADER: Key = key("BPFLoader2111111111111111111111111111111111")
+pub const THIRD_LOADER: Key = key("BPFLoaderUpgradeab1e11111111111111111111111")
+pub const FOURTH_LOADER: Key = key("LoaderV411111111111111111111111111111111111")
+pub const SYSTEM: Key = key("11111111111111111111111111111111")
+pub const COMPUTE_BUDGET: Key = key("ComputeBudget111111111111111111111111111111")
+pub const VOTE: Key = key("Vote111111111111111111111111111111111111111")
+pub const LOOKUP_TABLE: Key = key("AddressLookupTab1e1111111111111111111111111")
+pub const SECP256K1: Key = key("KeccakSecp256k11111111111111111111111111111")
+pub const ED25519: Key = key("Ed25519SigVerify111111111111111111111111111")
+pub const SECP256R1: Key = key("Secp256r1SigVerify1111111111111111111111111")
+pub const INCINERATOR: Key = key("1nc1nerator11111111111111111111111111111111")
+pub const TOKEN: Key = key("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+pub const TOKEN_2022: Key = key("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+pub const PUMP: Key = key("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
+
+/// SOL as a coin.
+pub const WRAPPED: Key = key("So11111111111111111111111111111111111111112")
+
+pub const SYSVAR: Key = key("Sysvar1111111111111111111111111111111111111")
+pub const CLOCK: Key = key("SysvarC1ock11111111111111111111111111111111")
+pub const RENT: Key = key("SysvarRent111111111111111111111111111111111")
+pub const SCHEDULE: Key = key("SysvarEpochSchedu1e111111111111111111111111")
+pub const REWARDS: Key = key("SysvarEpochRewards1111111111111111111111111")
+pub const BLOCKHASHES: Key = key("SysvarRecentB1ockHashes11111111111111111111")
+pub const SLOT_HASHES: Key = key("SysvarS1otHashes111111111111111111111111111")
+pub const STAKE_HISTORY: Key = key("SysvarStakeHistory1111111111111111111111111")
+pub const RESTART: Key = key("SysvarLastRestartS1ot1111111111111111111111")
+pub const INSTRUCTIONS: Key = key("Sysvar1nstructions1111111111111111111111111")
+
+/// Accounts that nobody may write to, whatever a transaction says.
+priv const RESERVED: [Key; 31] = [
+    SYSTEM, COMPUTE_BUDGET, THIRD_LOADER, SECOND_LOADER, FIRST_LOADER, FOURTH_LOADER, NATIVE_LOADER, LOOKUP_TABLE, VOTE,
+    SECP256K1, ED25519, SECP256R1, SYSVAR, CLOCK, RENT, SCHEDULE, REWARDS, BLOCKHASHES, SLOT_HASHES, STAKE_HISTORY, RESTART,
+    INSTRUCTIONS,
+    key("SysvarFees111111111111111111111111111111111"),
+    key("SysvarRewards111111111111111111111111111111"),
+    key("SysvarS1otHistory11111111111111111111111111"),
+    key("Config1111111111111111111111111111111111111"),
+    key("Feature111111111111111111111111111111111111"),
+    key("Stake11111111111111111111111111111111111111"),
+    key("StakeConfig11111111111111111111111111111111"),
+    key("ZkE1Gama1Proof11111111111111111111111111111"),
+    key("ZkTokenProof1111111111111111111111111111111"),
+]
+
+/// Whether nobody may write to this account.
+pub fn Key.reserved(k: Key) -> bool {
+    for one in RESERVED { if one == k { return true } }
+    false
+}
+
+/// Whether the programs that this account owns are run by the machine.
+pub fn Key.loads(k: Key) -> bool {
+    k == THIRD_LOADER || k == SECOND_LOADER || k == FIRST_LOADER || k == FOURTH_LOADER
+}

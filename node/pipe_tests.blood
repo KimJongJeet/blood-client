@@ -1,0 +1,99 @@
+namespace bloodclient
+
+/// The transactions in a block that goes through the pipe, behind everything else.
+priv fn piped(frame: [u8]) -> Vec<Vec<u8>> {
+    let r = std.bytes.Reader.new(frame)
+    let out: Vec<Vec<u8>> = []
+    r.skip(69) ?? ()
+    for _ in 0..r.u32_le() ?? 0 {
+        let size = r.u16_le() ?? 0
+        if r.take(size.to_u64()) is .Some(raw) { out.push(raw.to_vec()) }
+    }
+    assert r.remaining() == 0
+    out
+}
+
+priv fn read_made(m: Made, me: Identity, before: Made) -> Reading {
+    let b = Block.new(m.slot, me.key)
+    for shred in m.shreds { let _ = offer(mut b, shred) }
+    b.read(.Some(before.last)) ?? Reading.empty()
+}
+
+test "a block goes through the pipe when the network has built on it" {
+    let me = identity(1)
+    let start = genesis(1000)
+    let one = make(me, 1002, start, 777, 2)
+    let two = make(me, 1003, one, 995, 1)
+    let beside = make(me, 1004, one, 1213, 1)
+    let p = Pipe.new()
+    // Nobody is there yet.
+    p.read(read_made(one, me, start), 1002, 1000, 5)
+    assert p.held is .None && p.queue.is_empty() && p.ask(b"/market") is .None
+    p.start()
+    p.read(read_made(one, me, start), 1002, 1000, 5)
+    assert p.queue.len() == 1 && p.told == 0
+    p.read(read_made(two, me, one), 1003, 1002, 6)
+    assert p.queue.len() == 2 && p.told == 1 && p.dropped == 0
+    let frame = p.queue[1].view_of()
+    assert std.bytes.load_u32_le(frame, 0).to_u64() == frame.len() - 4 && frame[4] == 1
+    for (at, want) in [(5u64, 1002u64), (13, 1000), (21, 777), (29, 5)] { assert std.bytes.load_u64_le(frame, at) == want }
+    assert frame[37..69].eq(one.last)
+    let sent = piped(frame)
+    assert sent.len() == 2
+    for n in 0..2 { assert sent[n].view_of().eq(payment(me, me, 100_200 + n).view_of()) }
+    // The network goes on without 1003.
+    p.read(read_made(beside, me, one), 1004, 1002, 6)
+    assert p.queue.len() == 2 && p.told == 1 && p.dropped == 1
+    p.stop()
+    assert !p.open && p.queue.is_empty() && p.waiting == 0 && p.held is .None
+}
+
+test "every transaction of a real block goes through the pipe whole" {
+    provide { std.sys.Host } {
+        let x = real_block(1)?.read(.None)?
+        let sent = piped(block_frame(x, 1, 0, 0))
+        assert sent.len() == x.transactions && sent.len() == 247
+        let (older, newest) = (0u64, 0u64)
+        for raw in sent {
+            let r = std.bytes.Reader.new(raw)
+            let signed: Vec<Signed> = []
+            assert read_transaction(mut r, mut signed) is .Some(_) && r.remaining() == 0
+            for s in signed { assert is_signed_by(key_of(raw[s.key..s.key + 32]), raw[s.from..s.to], raw[s.seal..s.seal + SIGNATURE]) }
+            if raw[0] == 0x81 { newest += 1 } else { older += 1 }
+        }
+        assert older > 0
+    }
+}
+
+test "a question goes through the pipe, and what comes back finds its way" {
+    let p = Pipe.new()
+    p.start()
+    assert p.ask(b"/market") == .Some(1) && p.ask(b"/market/x") == .Some(2)
+    let frame = p.queue[2].view_of()
+    assert std.bytes.load_u32_le(frame, 0) == 18 && frame[4] == 2 && std.bytes.load_u64_le(frame, 5) == 2 && frame[13..22].eq(b"/market/x")
+    let said = std.bytes.Bytes.new()
+    for (number, found, text) in [(2u64, 1u8, "{\"a\":1}"), (1, 0, "{}")] {
+        said.push_u32_le((9 + text.len()).to_u32())
+        said.push_u64_le(number)
+        said.push_byte(found)
+        said.push_str(text)
+    }
+    for short in 0..20 { assert read_said(said.view_range(0, short), 0)? is .None }
+    let first = read_said(said, 0)? ?? fail std.NotFound {}
+    assert first.number == 2 && first.found && said.view_range(first.from, first.to).eq(b"{\"a\":1}")
+    let second = read_said(said, first.to)? ?? fail std.NotFound {}
+    assert second.number == 1 && !second.found && second.to == said.len()
+    assert read_said(said, second.to)? is .None
+    for size in [0u32, 8, 8_000_001, 0xffff_ffff] {
+        said.put_u32_le(0, size)
+        assert (try read_said(said, 0)) is .Err(_)
+    }
+}
+
+test "whoever does not keep up is cut off" {
+    let p = Pipe.new()
+    p.start()
+    assert !p.is_full()
+    p.waiting = WAITING_MAX + 1
+    assert p.is_full() && p.ask(b"/market") is .None
+}

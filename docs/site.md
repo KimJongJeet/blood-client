@@ -72,6 +72,7 @@ The browser never talks to the node or to the RPC. That keeps the RPC's key on t
 | `/api/nodes` | The list of nodes. It is long, so it has a route of its own | 10 s |
 | `/api/coins` | The new coins. The node sends up to 300; this passes on the newest 100 and up to 80 older ones, and cleans their names | 2 s |
 | `/api/coins/[mint]` | One coin and the last 60 transactions that name it | 2 s |
+| `/api/market/[...path]` | Live prices, volume, trades, holders, top traders, candles and SOL/USD price computed in Blood by `svm/` behind the node's pipe | 2–30 s |
 | `/api/coin` | Whether the project's coin is out, and its price | 5 s, 2 s before it is out |
 | `/api/bank` | The figures for `/bank` | 5 s |
 | `/api/banner/[mint]` | Whether a coin has a banner of its own. pump.fun answers with a picture either way, so this compares it with the one for an address that no coin has | 1 hour, 2 minutes if there is none |
@@ -121,7 +122,7 @@ The node finds these by itself, in the blocks:
 
 It follows 2,000 coins. A "buy" is one that was sent. The node does not run transactions yet, so it cannot say whether it went through.
 
-Price, volume, holders and trades still come from outside, from public market data. The visitor's browser asks for them directly, and they do not pass through our server. They are to be replaced by the node's own numbers once it has replay. Until then, do not present one of them as something the node read. If you add a figure, make sure the reader can tell which of the two it is.
+Price, volume, trades, holders, top traders and candles for coins seen since startup come straight from our Blood transaction runtime (`svm/`) via `/api/market/[...path]`. Older coins predating the node's last restart, off-chain icons/links and non-pump.fun tokens still fall back to public market data until full replay replaces them.
 
 The list has a tab with the coins you gave a star. They stay in your browser. Its other tabs, sorting and filters stand in the address, so a link shows the same list.
 

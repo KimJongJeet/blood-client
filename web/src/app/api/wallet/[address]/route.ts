@@ -1,3 +1,4 @@
+import { isTooMuch } from "@/lib/pace";
 import { allPools } from "@/lib/pool-list";
 import { ADDRESS, fresh, refuse, rpc } from "@/lib/rpc";
 import { type Held, worthOf } from "@/lib/token";
@@ -10,7 +11,8 @@ interface Parsed {
 }
 
 /** What a wallet holds: its SOL in lamports, and its tokens, the most valuable first. */
-export async function GET(_: Request, { params }: RouteContext<"/api/wallet/[address]">) {
+export async function GET(request: Request, { params }: RouteContext<"/api/wallet/[address]">) {
+  if (isTooMuch(request, "wallet", 90)) return refuse("Too much at once. Wait a minute.", 429);
   const { address } = await params;
   if (!ADDRESS.test(address)) return refuse("This is no address.", 400);
   try {

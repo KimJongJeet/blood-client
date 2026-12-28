@@ -1,8 +1,9 @@
 import { ask } from "./ask";
 import { page as jupiter } from "./jupiter";
 import { readTrades } from "./market-read";
+import { ourCandles, ourTrader } from "./ours";
 
-// A coin's candles. Jupiter has them for every coin on Solana, and GeckoTerminal is asked when Jupiter does not answer.
+// A coin's candles: from our own Blood node first for coins it has seen from the start, with external fallbacks for older ones.
 
 /** How long a candle can last and what the two call it. GeckoTerminal sells its seconds: it gives minutes in their place. */
 const CUTS = {
@@ -45,6 +46,12 @@ export function clean(raw: unknown): Candle[] {
     known.set(time, { time, open, close, high: Math.max(...reached), low: Math.min(...reached), volume: good(volume) ? volume : 0 });
   }
   return [...known.values()].sort((a, b) => a.time - b.time);
+}
+
+/** Candles computed directly by our Blood node, or null if the coin is older than the node or unavailable. */
+export async function fromOurs(cut: Cut, count: number, before: number | null, signal: AbortSignal): Promise<{ whole: boolean; candles: Candle[] } | null> {
+  const res = await ourCandles(cut, count, before, signal);
+  return res ? { whole: res.whole, candles: clean(res.candles) } : null;
 }
 
 /** The last `count` candles, or the last ones before the second `before`. */
@@ -134,6 +141,11 @@ const PAGES = 4;
 /** What the creator bought and sold of it, together with what was known before. The list of all trades only holds the last ones. */
 export async function ownTrades(mint: string, maker: string, known: Own[]): Promise<Own[]> {
   const all = new Map(known.map((one) => [one.id, one]));
+  const ours = await ourTrader(mint, maker);
+  if (ours?.whole) {
+    for (const { id, at, buy, usd, trader } of ours.trades) if (trader === maker) all.set(id, { id, at, buy, usd });
+    return all.size === known.length ? known : [...all.values()];
+  }
   let next: string | null = "";
   for (let pages = 0; pages < PAGES && next !== null; pages++) {
     const came = readTrades(await jupiter(`txs/${mint}?traderAddress=${maker}${next && `&${next}`}`));

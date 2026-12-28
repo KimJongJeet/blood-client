@@ -1,3 +1,4 @@
+import { isTooMuch } from "@/lib/pace";
 import { refuse, shared } from "@/lib/rpc";
 import { facts } from "@/lib/token-facts";
 
@@ -18,7 +19,8 @@ const COMMON = [
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(request: Request) {
+  if (isTooMuch(request, "tokens", 120)) return refuse("Too much at once. Wait a minute.", 429);
   try {
     return shared({ tokens: [...(await facts(COMMON)).values()] }, 20);
   } catch {

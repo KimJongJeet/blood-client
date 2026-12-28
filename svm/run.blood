@@ -1,0 +1,298 @@
+/// A transaction while it runs: its accounts, what its programs may do to them, and the programs that wait for one another.
+namespace svm
+
+/// How much room an account has to grow within one instruction.
+priv const GROWTH: u64 = 10_240
+/// The most bytes in one account.
+priv const LARGEST_ACCOUNT: u64 = 10 * 1024 * 1024
+/// The most bytes by which all accounts of a transaction may grow together.
+priv const LARGEST_GROWTH: u64 = 20 * 1024 * 1024
+/// How many programs may wait for one another.
+priv const DEPTH_MOST: u64 = 5
+/// How many instructions a transaction may run, with those that its programs call.
+priv const TRACE_MOST: u64 = 64
+/// How many bytes of its log Solana keeps.
+pub const LOG_MOST: u64 = 10_000
+
+/// An account while a transaction runs. Its data is taken out of the store and goes back in the end.
+pub struct Held {
+    key: Key
+    /// Where it stands in the store, or `NO_PLACE`.
+    place: u64
+    writable: bool
+    owner: Key
+    lamports: u64
+    data: Vec<u8>
+    executable: bool
+    code: Code
+    /// Whether its balance is only our guess: it signed, and we do not know what it has.
+    guess: bool
+    /// What it was before.
+    was_owner: Key
+    was_lamports: u64
+    was_length: u64
+    /// The data as it was, once a program has changed it.
+    was: Option<Vec<u8>>
+    /// How often its data, or who may change it, has changed. A program that waits looks here whether its view is old.
+    version: u64
+}
+
+/// An account as one instruction names it.
+@derive(Copy)
+pub struct Role {
+    /// Which of the transaction's accounts it is.
+    index: u64
+    signer: bool
+    writable: bool
+    /// The first place in the instruction that names the same account.
+    first: u64
+}
+
+/// An instruction that was called, for programs that look back at what ran before them.
+pub struct Traced { program: u64, height: u64, caller: u64, roles: Vec<Role>, data: Vec<u8> }
+
+/// What a transaction would have needed.
+@derive(Copy, Eq)
+pub enum Lack {
+    Nothing
+    /// More units than it asked for. Then it did more than on the chain, like making an account that is there already.
+    Units
+    /// Another balance of the token account at `index`.
+    Tokens { index: u64, amount: u64 }
+}
+
+/// Something that a watched program told the world by calling itself.
+pub struct Event { program: Key, data: Vec<u8> }
+
+/// A fault of the machine, or a system call that may not reach where it wants to.
+priv struct Broke { why: Fault }
+
+/// A system call that failed in a way that only its words tell.
+priv struct Words { text: str }
+
+pub struct Run {
+    held: Vec<Held>
+    /// Units that are left, for all programs together.
+    left: u64
+    heap: u64
+    /// The programs that wait for one another, the running one last.
+    stack: Vec<u64>
+    trace: Vec<Traced>
+    /// Lamports that were added without being taken from anywhere so far: 128 bits in two's complement.
+    surplus: (u64, u64)
+    growth: u64
+    /// What the last program returned, and which one it was.
+    answer: Vec<u8>
+    answerer: Key
+    watched: Vec<Key>
+    events: Vec<Event>
+    /// The value that a nonce account gets in this block.
+    nonce: Key
+    doubt: bool
+    /// Whether what the store does not know is taken to be the way the transaction needs it.
+    generous: bool
+    /// What would have to be otherwise for it to go through, as far as its failure tells.
+    lack: Lack
+    logging: bool
+    log: Vec<u8>
+    log_most: u64
+    logged: u64
+    full: bool
+}
+
+/// Adds a line to the log. Solana cuts a log that gets too long.
+pub fn Run.say(mut r: Run, line: [u8]) {
+    if !r.logging { return }
+    let fits = r.logged + line.len() < r.log_most
+    // It says so only once, and shorter lines may still find room after that.
+    if !fits && r.full { return }
+    if r.log.len() > 0 { r.log.push_byte('\n') }
+    if fits {
+        r.logged += line.len()
+        r.log.push_bytes(line)
+    } else {
+        r.full = true
+        r.log.push_str("Log truncated")
+    }
+}
+
+/// A line that says something of an address: `before`, the address, `after`.
+pub fn Run.say_key(mut r: Run, before: str, key: Key, after: str) {
+    if !r.logging { return }
+    let line: Vec<u8> = []
+    line.push_str(before)
+    line.push_str(key.text())
+    line.push_str(after)
+    r.say(line)
+}
+
+/// Keeps the sum of all balances in view: what one account gets another has to give.
+@overflow(wrap)
+priv fn Run.shift(mut r: Run, was: u64, now: u64) {
+    let low = r.surplus.0 + now
+    let high = r.surplus.1 + (if low < now { 1u64 } else { 0u64 })
+    let less = low - was
+    r.surplus = (less, high - (if low < was { 1u64 } else { 0u64 }))
+}
+
+/// Sets a balance. Only the owner may take from it, and only if the instruction may write to the account.
+pub fn Run.set_lamports(mut r: Run, program: Key, role: Role, lamports: u64) fails { Wrong } {
+    let was = r.held[role.index].lamports
+    if r.held[role.index].owner != program && lamports < was { fail SPENT_STRANGERS }
+    if !role.writable { fail READONLY_LAMPORTS }
+    r.shift(was, lamports)
+    r.held[role.index].lamports = lamports
+}
+
+/// Whether `program` may change the data of the account.
+pub fn Held.changeable(h: Held, program: Key, writable: bool) -> bool { writable && h.owner == program }
+
+pub fn Run.check_change(r: Run, program: Key, role: Role) fails { Wrong } {
+    if !role.writable { fail READONLY_DATA }
+    if r.held[role.index].owner != program { fail MODIFIED_STRANGERS }
+}
+
+/// Whether the account may have `length` bytes instead of `was`; counts what it grows by.
+pub fn Run.check_length(mut r: Run, program: Key, role: Role, was: u64, length: u64) fails { Wrong } {
+    if length > LARGEST_ACCOUNT { fail INVALID_REALLOC }
+    if length > was && r.growth + (length - was) > LARGEST_GROWTH { fail TOO_MUCH_GROWTH }
+    r.check_change(program, role)?
+    if length > was { r.growth += length - was } else { r.growth = r.growth - less(r.growth, was - length) }
+}
+
+/// Gives the account other data. Whether that is allowed was checked before.
+pub fn Run.set_data(mut r: Run, i: u64, move data: Vec<u8>) {
+    let was = std.mem.replace(mut r.held[i].data, move data)
+    if r.held[i].was is .None { r.held[i].was = .Some(move was) }
+    r.held[i].version += 1
+}
+
+/// Hands the account to another owner. Its data has to be all zeros then.
+pub fn Run.set_owner(mut r: Run, program: Key, role: Role, owner: Key) fails { Wrong } {
+    if r.held[role.index].owner != program || !role.writable { fail MODIFIED_OWNER }
+    for b in r.held[role.index].data { if b != 0 { fail MODIFIED_OWNER } }
+    if r.held[role.index].owner == owner { return }
+    r.held[role.index].owner = owner
+    r.held[role.index].version += 1
+}
+
+/// Runs one instruction, the transaction's own or one that a program calls. `caller` is that program's place in the trace.
+/// Gives the reason if it fails.
+pub fn Run.step(mut r: Run, store: Store, program: u64, move roles: Vec<Role>, move data: Vec<u8>, caller: u64) -> Option<Wrong> {
+    let height = r.stack.len()
+    if height > 0 {
+        // No program may be called while it waits for another. It may only call itself.
+        if r.stack[height - 1] != program {
+            for one in r.stack { if one == program { return .Some(REENTRANCY) } }
+        }
+        if r.surplus.0 != 0 || r.surplus.1 != 0 { return .Some(UNBALANCED) }
+    }
+    if r.trace.len() >= TRACE_MOST { return .Some(TRACE_TOO_LONG) }
+    let place = r.trace.len()
+    r.trace.push(Traced { program, height, caller, roles: [], data: [] })
+    if height >= DEPTH_MOST { return .Some(CALL_DEPTH) }
+    r.stack.push(program)
+    let frame = Frame { program, id: r.held[program].key, roles: move roles, spots: [], old: false, place }
+    let ended = r.perform(store, mut frame, data)
+    let _ = r.stack.try_pop()
+    if r.generous && r.lack == .Nothing { if ended is .Some(why) { r.lack = r.lacking(frame, data, why) } }
+    r.trace[place].data = move data
+    r.trace[place].roles = std.mem.take(mut frame.roles)
+    if ended is .None && (r.surplus.0 != 0 || r.surplus.1 != 0) { return .Some(UNBALANCED) }
+    ended
+}
+
+/// Runs the program of an instruction, with the lines around it in the log.
+priv fn Run.perform(mut r: Run, store: Store, mut frame: Frame, data: [u8]) -> Option<Wrong> {
+    let owner = r.held[frame.program].owner
+    let native = owner == NATIVE_LOADER
+    if native && !frame.id.native() || !native && (!owner.loads() || owner == FOURTH_LOADER) { return .Some(UNSUPPORTED_PROGRAM) }
+    r.answer.clear()
+    r.answerer = frame.id
+    if r.logging { r.say_key("Program ", frame.id, " invoke [${r.stack.len()}]") }
+    let words: str = ""
+    let ended: Option<Wrong> = try {
+        if native { r.native(store, frame, data)? } else { r.interpret(store, mut frame, data)? }
+        .None
+    } catch {
+        Wrong { number, code } => .Some(Wrong { number, code }),
+        Words { text } => { words = move text; .Some(INCOMPLETE) },
+    }
+    if r.logging {
+        match ended {
+            .None => r.say_key("Program ", frame.id, " success"),
+            .Some(wrong) => r.say_key("Program ", frame.id, " failed: ${if words.len() > 0 { words } else { wrong.text() }}"),
+        }
+    }
+    ended
+}
+
+/// Why a program stopped before its end. `drain` says that Solana takes all units that are left.
+priv enum Halt { Wrong { why: Wrong }, Words { text: str }, Broke { why: Fault, drain: bool } }
+
+/// Runs a program in the machine, does its system calls, and takes over what it has changed.
+priv fn Run.interpret(mut r: Run, store: Store, mut frame: Frame, data: [u8]) fails { Wrong, Words } {
+    let .Ready { at } = r.held[frame.program].code else {
+        r.say(b"Program is not deployed")
+        fail UNSUPPORTED_PROGRAM
+    }
+    frame.old = r.held[frame.program].owner == FIRST_LOADER
+    let before = r.left
+    let (input, stretches, data_at) = r.pack(mut frame, data)?
+    // Each 32 KB of heap beyond the first cost 8 units.
+    let heap_cost = ((r.heap + 32_767) / 32_768 - 1) * 8
+    if heap_cost > r.left {
+        r.left = 0
+        r.say(b"Failed to create SBF VM: Computational budget exceeded")
+        fail NO_ENVIRONMENT
+    }
+    let started = r.left - heap_cost
+    let m = Machine.new(store.programs[at].program, move input, stretches, data_at, r.heap, started)
+    m.strict = !frame.old
+    m.growth = LARGEST_GROWTH - less(r.growth, LARGEST_GROWTH)
+    let status: u64 = 0
+    let halt: Option<Halt> = .None
+    while true {
+        match Machine.run(mut m, store.programs[at].program) {
+            .Done { result } => { status = result; break },
+            .Fault { why, inside } => { halt = .Some(.Broke { why, drain: !inside }); break },
+            .Call { name } => {
+                halt = try {
+                    let value = r.serve(store, mut m, store.programs[at].program, mut frame, name)?
+                    m.answer(value)
+                    .None
+                } catch {
+                    Wrong { number, code } => .Some(Halt.Wrong { why: Wrong { number, code } }),
+                    Broke { why } => .Some(Halt.Broke { why, drain: false }),
+                    Words { text } => .Some(Halt.Words { text: move text }),
+                }
+                if halt is .Some { break }
+            },
+        }
+    }
+    r.left = m.left()
+    if r.logging {
+        r.say_key("Program ", frame.id, " consumed ${started - r.left} of ${before} compute units")
+        if r.answer.len() > 0 { r.say_key("Program return: ", frame.id, " ${base64(r.answer)}") }
+    }
+    match move halt {
+        .Some(.Wrong { why }) => { fail why },
+        .Some(.Words { text }) => { fail Words { text: move text } },
+        .Some(.Broke { why, drain }) => {
+            if drain { r.left = 0 }
+            if why == .OverBudget { fail NO_UNITS }
+            if frame.blame(r, why) is .Some(wrong) { fail wrong }
+            fail Words { text: m.why(store.programs[at].program, why) }
+        },
+        .None => {},
+    }
+    if status != 0 { fail wrong_from(status) }
+    r.unpack(m, store.programs[at].program, frame)?
+}
+
+/// `bytes` in base64, the way the logs write them.
+priv fn base64(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.zeroed_u8(std.enc.base64_encoded_len(bytes.len(), .Standard))
+    let _ = std.enc.base64_encode_into(bytes, .Standard, mut out)
+    Vec.into_str(move out) ?? ""
+}

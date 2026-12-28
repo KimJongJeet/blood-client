@@ -1,5 +1,6 @@
 import { PublicKey } from "@solana/web3.js";
 import type { Get } from "@/lib/book";
+import { isTooMuch } from "@/lib/pace";
 import { readCoin } from "@/lib/pump-read";
 import { type Account, ADDRESS, bytesOf, refuse, rpc } from "@/lib/rpc";
 
@@ -13,7 +14,8 @@ const get: Get = async (keys) => {
 const KEEP = { "cache-control": "public, max-age=0, s-maxage=1, stale-while-revalidate=1" };
 
 /** A coin of pump.fun, with everything that a browser needs to work out what a swap of it brings, and to build it. */
-export async function GET(_: Request, { params }: RouteContext<"/api/curve/[mint]">) {
+export async function GET(request: Request, { params }: RouteContext<"/api/curve/[mint]">) {
+  if (isTooMuch(request, "curve", 120)) return refuse("Too much at once. Wait a minute.", 429);
   const { mint } = await params;
   let key: PublicKey;
   try {

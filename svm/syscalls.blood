@@ -1,0 +1,206 @@
+/// The system calls that need more than the program's memory: its log, what it returns, the chain's own accounts, other programs.
+namespace svm
+
+priv const CALL_LOG: u32 = syscall("sol_log_")
+priv const CALL_LOG_NUMBERS: u32 = syscall("sol_log_64_")
+priv const CALL_LOG_UNITS: u32 = syscall("sol_log_compute_units_")
+priv const CALL_LOG_KEY: u32 = syscall("sol_log_pubkey")
+priv const CALL_LOG_DATA: u32 = syscall("sol_log_data")
+priv const CALL_INVOKE: u32 = syscall("sol_invoke_signed_rust")
+priv const CALL_INVOKE_C: u32 = syscall("sol_invoke_signed_c")
+priv const CALL_SET_RETURN: u32 = syscall("sol_set_return_data")
+priv const CALL_GET_RETURN: u32 = syscall("sol_get_return_data")
+priv const CALL_HEIGHT: u32 = syscall("sol_get_stack_height")
+priv const CALL_SIBLING: u32 = syscall("sol_get_processed_sibling_instruction")
+priv const CALL_SYSVAR: u32 = syscall("sol_get_sysvar")
+priv const CALL_CLOCK: u32 = syscall("sol_get_clock_sysvar")
+priv const CALL_RENT: u32 = syscall("sol_get_rent_sysvar")
+priv const CALL_SCHEDULE: u32 = syscall("sol_get_epoch_schedule_sysvar")
+priv const CALL_REWARDS: u32 = syscall("sol_get_epoch_rewards_sysvar")
+priv const CALL_RESTART: u32 = syscall("sol_get_last_restart_slot")
+priv const CALL_STAKE: u32 = syscall("sol_get_epoch_stake")
+priv const CALL_ABORT: u32 = syscall("abort")
+priv const CALL_PANIC: u32 = syscall("sol_panic_")
+
+/// The most bytes a program may return.
+priv const ANSWER_MOST: u64 = 1024
+
+/// Does the system call `name` with the arguments in the machine's registers. Gives what the program finds in register 0.
+pub fn Run.serve(mut r: Run, store: Store, mut m: Machine, program: Program, mut frame: Frame, name: u32) -> u64 fails { Wrong, Broke, Words } {
+    if name == CALL_INVOKE { return r.call(store, mut m, program, mut frame, false)? }
+    if name == CALL_INVOKE_C { return r.call(store, mut m, program, mut frame, true)? }
+    if name == CALL_LOG {
+        pay(mut m, more(100, m.register(2)))?
+        let text = reach(m, program, m.register(1), m.register(2))?
+        if !std.bytes.is_valid_utf8(text) { fail Words { text: "invalid utf-8 sequence" } }
+        if r.logging { r.say_bytes("Program log: ", text) }
+        return 0
+    }
+    if name == CALL_LOG_DATA { return r.log_data(mut m, program)? }
+    if name == CALL_LOG_NUMBERS {
+        pay(mut m, 100)?
+        if r.logging {
+            let line: Vec<u8> = []
+            line.push_str("Program log: ")
+            for i in 1u64..6 {
+                line.push_str(if i > 1 { ", 0x" } else { "0x" })
+                push_hex(mut line, m.register(i))
+            }
+            r.say(line)
+        }
+        return 0
+    }
+    if name == CALL_LOG_UNITS {
+        pay(mut m, 100)?
+        if r.logging { r.say(b"Program consumption: ${m.left()} units remaining") }
+        return 0
+    }
+    if name == CALL_LOG_KEY {
+        pay(mut m, 100)?
+        let key = key_at(reach(m, program, m.register(1), 32)?, 0)
+        r.say_key("Program log: ", key, "")
+        return 0
+    }
+    if name == CALL_SET_RETURN {
+        let length = m.register(2)
+        pay(mut m, length / 250 + 100)?
+        if length > ANSWER_MOST { fail Words { text: "Return data too large ($length > 1024)" } }
+        r.answer = reach(m, program, m.register(1), length)?.to_vec()
+        r.answerer = frame.id
+        return 0
+    }
+    if name == CALL_GET_RETURN {
+        pay(mut m, 100)?
+        let length = less(m.register(2), r.answer.len())
+        if length > 0 {
+            pay(mut m, (length + 32) / 250)?
+            let to = m.register(1)
+            let id = m.register(3)
+            if to < id && id - to < length || id <= to && to - id < 32 { fail Words { text: "Overlapping copy" } }
+            put(mut m, to, r.answer.view_of()[0..length])?
+            put(mut m, id, r.answerer.bytes)?
+        }
+        return r.answer.len()
+    }
+    if name == CALL_HEIGHT { pay(mut m, 100)?; return r.stack.len() }
+    if name == CALL_SIBLING { return r.sibling(mut m, program, frame)? }
+    if name == CALL_CLOCK { return r.tell(store, mut m, frame, CLOCK, 40)? }
+    if name == CALL_RENT { return r.tell(store, mut m, frame, RENT, 24)? }
+    if name == CALL_SCHEDULE { return r.tell(store, mut m, frame, SCHEDULE, 40)? }
+    if name == CALL_REWARDS { return r.tell(store, mut m, frame, REWARDS, 96)? }
+    if name == CALL_RESTART { return r.tell(store, mut m, frame, RESTART, 8)? }
+    if name == CALL_SYSVAR { return r.tell_part(store, mut m, program, frame)? }
+    if name == CALL_STAKE {
+        // Nobody asks how much is staked with whom, and we do not know: nothing.
+        pay(mut m, if m.register(1) == 0 { 100 } else { 110 })?
+        let _ = reach(m, program, m.register(1), if m.register(1) == 0 { 0 } else { 32 })?
+        r.doubt = true
+        return 0
+    }
+    if name == CALL_ABORT { fail Words { text: "SBF program panicked" } }
+    if name == CALL_PANIC {
+        pay(mut m, m.register(2))?
+        let file = reach(m, program, m.register(1), m.register(2))?.to_vec()
+        let name = Vec.into_str(move file) ?? "?"
+        fail Words { text: "SBF program Panicked in $name at ${m.register(3)}:${m.register(4)}" }
+    }
+    r.doubt = true
+    fail Broke { why: .Unsupported }
+}
+
+/// A line of the log that ends with bytes from the program.
+priv fn Run.say_bytes(mut r: Run, before: str, text: [u8]) {
+    let line = Vec.with_capacity_u8(before.len() + text.len())
+    line.push_str(before)
+    line.push_bytes(text)
+    r.say(line)
+}
+
+/// Writes several pieces of data into the log, in base64.
+priv fn Run.log_data(mut r: Run, mut m: Machine, program: Program) -> u64 fails { Wrong, Broke, Words } {
+    pay(mut m, 100)?
+    let at = m.register(1)
+    let count = m.register(2)
+    let _ = reach(m, program, at, list_size(count, 16)?)?
+    pay(mut m, overflowing(0, count) * 100)?
+    let size: u64 = 0
+    for i in 0..count { size = overflowing(size, number_at(m, program, at + i * 16 + 8)?) }
+    pay(mut m, size)?
+    let line: Vec<u8> = []
+    line.push_str("Program data: ")
+    for i in 0..count {
+        let length = number_at(m, program, at + i * 16 + 8)?
+        let field = reach(m, program, number_at(m, program, at + i * 16)?, list_size(length, 1)?)?
+        if !r.logging { continue }
+        if i > 0 { line.push(' ') }
+        line.push_str(base64(field))
+    }
+    r.say(line)
+    0
+}
+
+/// An instruction that ran before this one, called by the same program.
+priv fn Run.sibling(mut r: Run, mut m: Machine, program: Program, frame: Frame) -> u64 fails { Wrong, Broke, Words } {
+    pay(mut m, 100)?
+    let back = m.register(1)
+    let mine: view Traced = r.trace[frame.place]
+    let at = r.trace.len()
+    let seen: u64 = 0
+    while at > 0 {
+        at -= 1
+        let one: view Traced = r.trace[at]
+        if one.caller != mine.caller || one.height != mine.height { continue }
+        if seen == 0 || seen - 1 != back { seen += 1; continue }
+        let head = m.register(2)
+        let length = number_at(m, program, head)?
+        let count = number_at(m, program, head + 8)?
+        if length != one.data.len() || count != one.roles.len() {
+            put(mut m, head, number_bytes(one.data.len()))?
+            put(mut m, head + 8, number_bytes(one.roles.len()))?
+            return 1
+        }
+        put(mut m, m.register(3), r.held[one.program].key.bytes)?
+        put(mut m, m.register(4), one.data)?
+        let list: Vec<u8> = []
+        for role in one.roles {
+            list.push_bytes(r.held[role.index].key.bytes)
+            list.push(bit(role.signer))
+            list.push(bit(role.writable))
+        }
+        put(mut m, m.register(5), list)?
+        return 1
+    }
+    0
+}
+
+/// Tells a program what one of the chain's own accounts says, `size` bytes as they stand in memory.
+priv fn Run.tell(r: Run, store: Store, mut m: Machine, frame: Frame, key: Key, size: u64) -> u64 fails { Wrong, Broke, Words } {
+    pay(mut m, 100 + size)?
+    let at = m.register(1)
+    if frame.old { fail Words { text: "Unaligned pointer" } }
+    if at >= INPUT_AT { fail Words { text: "Invalid pointer" } }
+    let .Some(data) = store.sysvar(key) else { fail UNSUPPORTED_SYSVAR }
+    let out: Vec<u8> = Vec.zeroed_u8(size)
+    // In memory a number starts at a multiple of its size, in the account right behind the last one.
+    for i in 0..less(data.len(), size) { out[if key == SCHEDULE && i > 16 { i + 7 } else { i }] = data[i] }
+    put(mut m, at, out)?
+    0
+}
+
+/// Tells a program a part of what one of them says: which one, where to, from where, how many bytes.
+priv fn Run.tell_part(r: Run, store: Store, mut m: Machine, program: Program, frame: Frame) -> u64 fails { Wrong, Broke, Words } {
+    let at = m.register(2)
+    let offset = m.register(3)
+    let length = m.register(4)
+    pay(mut m, 100 + more(length / 250, 10))?
+    if frame.old { fail Words { text: "Unaligned pointer" } }
+    if at >= INPUT_AT { fail Words { text: "Invalid pointer" } }
+    if length > 0 && m.read(program, at, length) is .None { fail Broke { why: .Memory { at, length, write: true } } }
+    let key = key_at(reach(m, program, m.register(1), 32)?, 0)
+    if length > std.u64.MAX - offset || length > std.u64.MAX - at { fail OVERFLOW }
+    let .Some(data) = store.sysvar(key) else { return 2 }
+    if key == BLOCKHASHES { return 2 }
+    if offset + length > data.len() { return 1 }
+    put(mut m, at, data[offset..offset + length])?
+    0
+}

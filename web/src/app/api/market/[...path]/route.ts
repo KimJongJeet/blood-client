@@ -1,0 +1,66 @@
+import { readMarket } from "@/lib/node";
+import { isTooMuch } from "@/lib/pace";
+import { ADDRESS, refuse } from "@/lib/rpc";
+
+export const dynamic = "force-dynamic";
+
+const FRAMES = new Set(["1m", "5m", "1h", "6h", "24h"]);
+const WIDES = new Set(["1", "15", "60", "300", "900", "3600", "14400", "86400"]);
+const DIGITS = /^\d{1,12}$/;
+const MOST_MINTS = 100;
+const MOST_REQUESTS = 240;
+
+/** Validates and normalizes a `/market/...` path, returning the upstream node path and CDN cache lifetime in seconds. */
+function target(segments: string[]): { path: string; seconds: number } | null {
+  const [what, a, b, c, d] = segments;
+  if (!what) return null;
+  if (what === "new" && segments.length === 1) return { path: "/market/new", seconds: 2 };
+  if (what === "top" && segments.length === 2 && FRAMES.has(a)) return { path: `/market/top/${a}`, seconds: 3 };
+  if (what === "of" && segments.length === 2) {
+    const mints = [...new Set(a.split(",").filter((one) => ADDRESS.test(one)))].sort().slice(0, MOST_MINTS);
+    return mints.length ? { path: `/market/of/${mints.join(",")}`, seconds: 2 } : null;
+  }
+  if (what === "find" && segments.length === 2) {
+    const query = a.trim().slice(0, 60);
+    if (!query || /[/?#\\]/.test(query)) return null;
+    return { path: `/market/find/${encodeURIComponent(query)}`, seconds: 5 };
+  }
+  if (!a || !ADDRESS.test(a)) return null;
+  if (what === "holders" && segments.length === 2) return { path: `/market/holders/${a}`, seconds: 5 };
+  if (what === "traders" && segments.length === 2) return { path: `/market/traders/${a}`, seconds: 10 };
+  if (what === "about" && segments.length === 2) return { path: `/market/about/${a}`, seconds: 30 };
+  if (what === "trades" && (segments.length === 2 || (segments.length === 3 && DIGITS.test(b)))) {
+    return { path: b ? `/market/trades/${a}/${b}` : `/market/trades/${a}`, seconds: 2 };
+  }
+  if (what === "trader" && segments.length === 3 && ADDRESS.test(b)) {
+    return { path: `/market/trader/${a}/${b}`, seconds: 5 };
+  }
+  if (what === "candles" && (segments.length === 4 || (segments.length === 5 && DIGITS.test(d)))) {
+    if (!WIDES.has(b) || !DIGITS.test(c)) return null;
+    const count = Math.min(Math.max(Number(c), 1), 1000);
+    return { path: d ? `/market/candles/${a}/${b}/${count}/${d}` : `/market/candles/${a}/${b}/${count}`, seconds: 2 };
+  }
+  return null;
+}
+
+/** Passes validated market queries to our own node's Blood price engine. Never exposes internal state. */
+export async function GET(request: Request, { params }: RouteContext<"/api/market/[...path]">) {
+  if (isTooMuch(request, "market", MOST_REQUESTS)) return refuse("Too much at once. Wait a minute.", 429);
+  const { path: segments } = await params;
+  const spec = target(segments);
+  if (!spec) return refuse("Unknown market page.", 400);
+  const body = await readMarket(spec.path, spec.seconds);
+  if (body === undefined) return refuse("The price engine is not ready right now.", 503);
+  if (body === null) {
+    return new Response("null", {
+      status: 404,
+      headers: { "content-type": "application/json", "cache-control": "public, max-age=0, s-maxage=3" },
+    });
+  }
+  return new Response(body, {
+    headers: {
+      "content-type": "application/json",
+      "cache-control": `public, max-age=0, s-maxage=${spec.seconds}, stale-while-revalidate=${spec.seconds * 5}`,
+    },
+  });
+}

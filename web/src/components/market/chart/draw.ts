@@ -7,8 +7,8 @@ import { Ticker } from "./ticker";
 type Library = typeof import("lightweight-charts");
 
 /** All that is known of a cut so far. `whole` means that there are no older candles, `asked` is when it was last brought up to
- *  date, and `spare` that it is GeckoTerminal's. */
-export type Track = { cut: Cut; candles: Candle[]; whole: boolean; asked: number; spare: boolean };
+ *  date, `ours` that it comes from our Blood node, and `spare` that it is GeckoTerminal's. */
+export type Track = { cut: Cut; candles: Candle[]; whole: boolean; asked: number; spare: boolean; ours?: boolean };
 /** The candle under the pointer, or the last one, and what the creator traded in it, in dollars. */
 export type Look = { cut: Cut; candle: Candle; bought: number; sold: number };
 

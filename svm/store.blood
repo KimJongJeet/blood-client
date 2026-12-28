@@ -1,0 +1,307 @@
+/// The accounts that the runtime knows, and the programs among them.
+namespace svm
+
+/// No account, no program, no stretch.
+pub const NO_PLACE: u64 = std.u64.MAX
+
+/// How many accounts a store holds before it forgets the ones that nobody has used for the longest time, unless told otherwise.
+priv const STORE_FULL: u64 = 500_000
+/// So many more may come within one block. Beyond that nothing new gets in, so nobody can fill the memory by making accounts.
+priv const STORE_MARGIN: u64 = 100_000
+/// How many bytes of data it holds, those of the seed not counted, before it forgets some; a quarter more may come within one block. Whoever has
+/// nothing but the fee can ask for ten million bytes, and we take unknown wallets to be rich.
+priv const STORE_HEAVY: u64 = 256 * 1024 * 1024
+/// The account came with the seed: it is never forgotten.
+priv const FOREVER: u64 = std.u64.MAX
+
+/// An account as Solana keeps it.
+pub struct Account { owner: Key, lamports: u64, data: Vec<u8>, executable: bool }
+
+/// What is known of the program in an account.
+@derive(Copy, Eq)
+priv enum Code {
+    /// Nobody has called it so far.
+    Unread
+    /// It cannot run.
+    Broken
+    /// It stands at `at` among the store's programs.
+    Ready { at: u64 }
+}
+
+/// An account, and the slots in which a transaction last named it and last changed it. `stale`: a transaction that was not run here may have
+/// changed it.
+priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool }
+
+/// A program that is ready to run. The younger loader keeps its bytes in a second account, `home`; `size` is what loading that
+/// one counts for.
+priv struct Loaded { program: Program, home: Key, size: u64 }
+
+pub struct Store {
+    places: std.SecureMap<Key, u64>
+    kept: Vec<Kept>
+    free: Vec<u64>
+    programs: Vec<Loaded>
+    /// Places among the programs whose account has changed since: the next program goes there.
+    spare: Vec<u64>
+    /// The accounts about the chain itself once more, for programs that ask for them without an account.
+    sysvars: Vec<(Key, Vec<u8>)>
+    /// The slot that is being run.
+    slot: u64
+    /// How many accounts it holds before it forgets some.
+    full: u64
+    /// How many bytes of data came in since the seed, and how many it takes before it forgets some.
+    weight: u64
+    heavy: u64
+}
+
+/// The programs that need no machine, with the names that Solana gives them.
+priv const NATIVES: [(Key, str); 9] = [
+    (SYSTEM, "solana_system_program"), (COMPUTE_BUDGET, "compute_budget_program"), (VOTE, "solana_vote_program"),
+    (FIRST_LOADER, "solana_bpf_loader_deprecated_program"), (SECOND_LOADER, "solana_bpf_loader_program"),
+    (THIRD_LOADER, "solana_bpf_loader_upgradeable_program"), (ED25519, ""), (SECP256K1, ""), (SECP256R1, ""),
+]
+
+/// A store that knows nothing but the programs that need no machine.
+pub fn Store.new(secret: std.crypto.SipKey) -> Store {
+    let s = Store { places: std.SecureMap.with_key(secret), kept: [], free: [], programs: [], spare: [], sysvars: [], slot: 0, full: STORE_FULL, weight: 0, heavy: STORE_HEAVY }
+    for i in 0..NATIVES.len() {
+        let data: Vec<u8> = []
+        data.push_str(NATIVES[i].1)
+        s.put(NATIVES[i].0, Account { owner: NATIVE_LOADER, lamports: 1, data: move data, executable: true })
+    }
+    s
+}
+
+/// How many accounts there are.
+pub fn Store.len(s: Store) -> u64 { s.places.len() }
+
+/// How many programs were called so far.
+pub fn Store.ready(s: Store) -> u64 { s.programs.len() }
+
+/// Where the account stands, or `NO_PLACE`.
+pub fn Store.place(s: Store, key: Key) -> u64 { s.places.get(key) ?? NO_PLACE }
+
+pub fn Store.knows(s: Store, key: Key) -> bool { s.places.contains(key) }
+
+/// Whether we know an account as it is now.
+pub fn Store.sure(s: Store, key: Key) -> bool {
+    let place = s.place(key)
+    place != NO_PLACE && !s.kept[place].stale
+}
+
+/// Somebody may have changed the account, and we have not seen to what.
+pub fn Store.spoil(mut s: Store, key: Key) {
+    let place = s.place(key)
+    if place != NO_PLACE { s.kept[place].stale = true }
+}
+
+/// The account is as it stands here.
+pub fn Store.fresh(mut s: Store, key: Key) {
+    let place = s.place(key)
+    if place != NO_PLACE { s.kept[place].stale = false }
+}
+
+/// Never forgets the account.
+pub fn Store.pin(mut s: Store, key: Key) {
+    let place = s.place(key)
+    if place != NO_PLACE { s.kept[place].used = FOREVER }
+}
+
+/// How much is in the account, nothing if the store does not know it.
+pub fn Store.balance(s: Store, key: Key) -> u64 {
+    let place = s.place(key)
+    if place == NO_PLACE { 0 } else { s.kept[place].account.lamports }
+}
+
+/// Whose account it is, if the store knows one.
+pub fn Store.owner(s: Store, key: Key) -> Option<Key> {
+    let place = s.place(key)
+    if place == NO_PLACE || s.kept[place].account.lamports == 0 { return .None }
+    .Some(s.kept[place].account.owner)
+}
+
+/// The slot in which a transaction last changed the account, 0 if the store does not know it.
+pub fn Store.changed(s: Store, key: Key) -> u64 {
+    let place = s.place(key)
+    if place == NO_PLACE { 0 } else { s.kept[place].changed }
+}
+
+/// The account at `key`, if the store knows one.
+pub fn Store.account(s: Store, key: Key) -> Option<Account> {
+    let place = s.place(key)
+    if place == NO_PLACE { return .None }
+    .Some(s.kept[place].account.clone())
+}
+
+/// The account is another one now: whatever program was read from it is read again when somebody calls it.
+priv fn Store.unread(mut s: Store, place: u64) {
+    if s.kept[place].code is .Ready { at } { s.spare.push(at) }
+    s.kept[place].code = .Unread
+}
+
+/// Counts the bytes of an account that had `was` of them and has `now`.
+pub fn Store.weigh(mut s: Store, was: u64, now: u64) { s.weight = s.weight + now - less(s.weight + now, was) }
+
+/// Whether nothing more gets in before the next block.
+pub fn Store.stuffed(s: Store) -> bool { s.places.len() >= s.full + STORE_MARGIN || s.weight >= s.heavy + s.heavy / 4 }
+
+/// Takes in an account, in place of the one that stood there.
+pub fn Store.put(mut s: Store, key: Key, move account: Account) {
+    let place = s.place(key)
+    if place != NO_PLACE {
+        s.weigh(s.kept[place].account.data.len(), account.data.len())
+        s.kept[place].account = move account
+        s.unread(place)
+        return
+    }
+    if s.stuffed() { return }
+    s.weigh(0, account.data.len())
+    let kept = Kept { key, account: move account, code: .Unread, used: s.slot, changed: s.slot, stale: false }
+    match s.free.try_pop() {
+        .Some(at) => { s.kept[at] = move kept; s.places.insert(key, at); },
+        .None => { s.places.insert(key, s.kept.len()); s.kept.push(move kept) },
+    }
+}
+
+/// Forgets an account.
+pub fn Store.remove(mut s: Store, key: Key) {
+    let place = s.place(key)
+    if place == NO_PLACE { return }
+    let _ = s.places.remove(key)
+    s.weigh(s.kept[place].account.data.len(), 0)
+    s.kept[place].account = Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
+    s.unread(place)
+    s.kept[place].used = FOREVER
+    s.free.push(place)
+}
+
+/// Makes room if there are too many accounts, or too much in them: forgets those that nobody has used for the longest time. Not while a
+/// transaction runs.
+pub fn Store.sweep(mut s: Store) {
+    if s.places.len() < s.full && s.weight < s.heavy { return }
+    let oldest = s.slot
+    for one in s.kept { oldest = less(oldest, one.used) }
+    let line = oldest + (s.slot - oldest) / 2
+    for i in 0..s.kept.len() { if s.kept[i].used <= line { s.remove(s.kept[i].key) } }
+}
+
+/// The program in the account at `place`, read when it is called for the first time.
+pub fn Store.code(mut s: Store, place: u64) -> Code {
+    if s.kept[place].code != .Unread { return s.kept[place].code }
+    let owner = s.kept[place].account.owner
+    let code: Code = .Broken
+    if owner == THIRD_LOADER {
+        let data: [u8] = s.kept[place].account.data
+        if data.len() >= 36 && std.bytes.load_u32_le(data, 0) == 2 {
+            let home = key_at(data, 4)
+            let at = s.place(home)
+            if at != NO_PLACE && s.kept[at].account.owner == THIRD_LOADER && s.kept[at].account.data.len() > 45 {
+                let size = s.kept[at].account.data.len() + ACCOUNT_SIZE
+                code = s.load(at, 45, home, size)
+            }
+        }
+    } else if owner.loads() {
+        code = s.load(place, 0, s.kept[place].key, 0)
+    }
+    s.kept[place].code = code
+    code
+}
+
+pub fn Store.load(mut s: Store, place: u64, from: u64, home: Key, size: u64) -> Code {
+    let read: Option<Program> = try { .Some(read_program(s.kept[place].account.data.view_of()[from..])?) } catch { _ => .None }
+    match move read {
+        .Some(program) => {
+            let loaded = Loaded { program: move program, home, size }
+            match s.spare.try_pop() {
+                .Some(at) => { s.programs[at] = move loaded; .Ready { at } },
+                .None => { s.programs.push(move loaded); .Ready { at: s.programs.len() - 1 } },
+            }
+        },
+        .None => .Broken,
+    }
+}
+
+/// The accounts that the system calls read without being handed them.
+priv const SYSVARS_READ: [Key; 8] = [CLOCK, RENT, SCHEDULE, REWARDS, RESTART, SLOT_HASHES, STAKE_HISTORY, BLOCKHASHES]
+
+/// Looks again at the accounts about the chain itself.
+pub fn Store.read_sysvars(mut s: Store) {
+    s.sysvars = []
+    for key in SYSVARS_READ {
+        let place = s.place(key)
+        if place != NO_PLACE { s.sysvars.push((key, s.kept[place].account.data.clone())) }
+    }
+}
+
+/// What an account about the chain itself says.
+pub fn Store.sysvar(s: Store, key: Key) -> Option<[u8]> {
+    for i in 0..s.sysvars.len() { if s.sysvars[i].0 == key { return .Some(s.sysvars[i].1) } }
+    .None
+}
+
+/// Changes what it says.
+pub fn Store.set_sysvar(mut s: Store, key: Key, data: [u8]) {
+    let place = s.place(key)
+    if place != NO_PLACE { s.kept[place].account.data = data.to_vec() }
+    for i in 0..s.sysvars.len() { if s.sysvars[i].0 == key { s.sysvars[i].1 = data.to_vec() } }
+}
+
+/// What an account of `length` bytes has to hold to be kept for good.
+pub fn Store.rent(s: Store, length: u64) -> u64 {
+    if s.sysvar(RENT) is .Some(data) {
+        if data.len() >= 16 {
+            let rate = std.bytes.load_u64_le(data, 0)
+            // The second number counts years. It is 1 since the rate itself says everything.
+            let twice = std.bytes.load_u64_le(data, 8) == 0x4000_0000_0000_0000
+            if rate < 1_000_000_000 && length <= LARGEST_ACCOUNT { return (128 + length) * (if twice { rate * 2 } else { rate }) }
+        }
+    }
+    (128 + length) * 6960
+}
+
+/// A seed that is cut short or not one.
+@derive(Copy, Eq, Show)
+pub struct BadSeed { at: u64 }
+
+/// Takes in all accounts of a seed: the word BLOODSVM, version 1, how many, and for each its address, owner, balance, whether it is a
+/// program, and its data.
+pub fn Store.sow(mut s: Store, file: [u8]) fails { BadSeed } {
+    let r = std.bytes.Reader.new(file)
+    read_seed(mut r, mut s) ?? fail BadSeed { at: r.pos() }
+    for i in 0..s.kept.len() { s.kept[i].used = FOREVER }
+    s.settle()
+}
+
+/// Everything that has to be there is there: only what comes from now on counts.
+pub fn Store.settle(mut s: Store) {
+    s.weight = 0
+    s.read_sysvars()
+}
+
+priv fn read_seed(mut r: std.bytes.Reader, mut s: Store) -> Option<()> {
+    if !std.bytes.eq(r.take(8)?, b"BLOODSVM") { return .None }
+    if r.u32_le()? != 1 { return .None }
+    for _ in 0..r.u32_le()? {
+        let (key, account) = read_account(mut r)?
+        s.put(key, move account)
+    }
+    .Some(())
+}
+
+/// One account of a seed.
+pub fn read_account(mut r: std.bytes.Reader) -> Option<(Key, Account)> {
+    let key = key_at(r.take(32)?, 0)
+    let owner = key_at(r.take(32)?, 0)
+    let lamports = r.u64_le()?
+    let executable = r.u8()? == 1
+    let length = r.u32_le()?.to_u64()
+    let data = r.take(length)?.to_vec()
+    .Some((key, Account { owner, lamports, data: move data, executable }))
+}
+
+/// Leaves nothing in an account, but remembers that it is empty.
+pub fn Store.empty(mut s: Store, place: u64) {
+    s.weigh(s.kept[place].account.data.len(), 0)
+    s.kept[place].account = Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
+    s.unread(place)
+}

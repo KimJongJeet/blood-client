@@ -1,0 +1,933 @@
+/// The machine: runs a program's instructions until it is through, needs the runtime, or breaks a rule.
+/// `elf.blood` has checked the text, so nothing is looked at here but memory and units.
+namespace svm
+
+/// Where a program finds its own bytes, its stack, its heap and its input. (From version 3 on what it can
+/// read of its own bytes stands at 0, and its text cannot be read.)
+pub const TEXT_AT: u64 = 0x1_0000_0000
+pub const STACK_AT: u64 = 0x2_0000_0000
+pub const HEAP_AT: u64 = 0x3_0000_0000
+pub const INPUT_AT: u64 = 0x4_0000_0000
+
+/// The stack: 64 frames of 4 KB, one right behind the other. A function that would need the 65th is not
+/// called any more. Few programs get far, and zeros for all of it would take longer than many a program runs:
+/// it begins with four frames and doubles when something reaches further.
+priv const FRAME: u64 = 4096
+priv const FRAMES: u64 = 64
+priv const STACK: u64 = 262144
+priv const STACK_FIRST: u64 = 16384
+
+/// The most bytes the data of an account may have, and the most that a transaction may add to all of them.
+priv const ACCOUNT_MOST: u64 = 10485760
+pub const GROWTH_MOST: u64 = 20971520
+
+/// One stretch of a program's input: `length` bytes that are there, in `room` addresses. The data of an
+/// account has more room than bytes, and a program that may write there can make it grow into that.
+@derive(Copy, Eq, Show)
+pub struct Stretch { length: u64, room: u64, writable: bool }
+
+/// A stretch in its place: its first address, counted from the start of the input, and where in
+/// `Machine.input` its bytes stand, with `space` for that many of them.
+@derive(Copy)
+priv struct Piece { at: u64, length: u64, room: u64, writable: bool, base: u64, space: u64 }
+
+/// What a function gets back when the one it called returns: registers 6 to 9, its frame, its place.
+@derive(Copy)
+priv struct Caller { r6: u64, r7: u64, r8: u64, r9: u64, frame: u64, place: u64 }
+
+/// One program at work, with its memory and its units.
+pub struct Machine {
+    units: u64
+    /// How many bytes the accounts of this transaction may still grow by. The runtime may set it.
+    growth: u64
+    /// Whether system calls insist on addresses that fit what they point to. All loaders do but the oldest.
+    strict: bool
+    /// The registers 0 to 10. There are sixteen, so that four bits always name one.
+    r: [u64; 16]
+    /// The instruction it goes on with.
+    place: u64
+    callers: Vec<Caller>
+    stack: Vec<u8>
+    heap: Vec<u8>
+    /// How much of the heap `sol_alloc_free_` has given away.
+    taken: u64
+    input: Vec<u8>
+    pieces: Vec<Piece>
+    /// The piece of the input that was reached for last: most of the time the next reach is for it again.
+    near: Piece
+}
+
+/// Why the machine came to rest.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    /// The program is through. Zero is success, everything else is its error.
+    Done { result: u64 }
+    /// A system call for the runtime, by the hash of its name. Its arguments are in the registers 1 to 5.
+    Call { name: u32 }
+    /// It did what it may not do, or has no units left. `inside` a system call the units that are left
+    /// stay; otherwise Solana takes them all.
+    Fault { why: Fault, inside: bool }
+}
+
+/// What a program may not do.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// It has no units left for the next instruction.
+    OutOfUnits
+    /// It has too few units left for a system call.
+    OverBudget
+    /// It reached for memory it has no right to.
+    Memory { at: u64, length: u64, write: bool }
+    /// Too many calls inside each other.
+    TooDeep
+    DivideByZero
+    DivideOverflow
+    /// It ran past the end of its text.
+    Overrun
+    /// It called an address outside of its text.
+    CallOutside
+    /// It called a function nobody has.
+    Unsupported
+    /// A system call got a range that is too long.
+    BadLength
+    /// A system call got an address that is not a multiple of what it points to.
+    Unaligned
+    /// `memcpy` got two ranges that overlap.
+    Overlap
+    /// Too many seeds, or one that is too long, for the address of a program.
+    BadSeeds
+    /// Too many pieces for a hash.
+    TooManySlices
+    /// A curve or an operation nobody knows.
+    BadAttribute
+}
+
+/// How Solana says it in the logs, behind `Program .. failed: `.
+pub fn Machine.why(m: Machine, program: Program, f: Fault) -> str {
+    match f {
+        .OutOfUnits => "exceeded CUs meter at BPF instruction",
+        .OverBudget => "Computational budget exceeded",
+        .Memory { at, length, write } => m.why_not(program, at, length, write),
+        .TooDeep => "exceeded max BPF to BPF call depth",
+        .DivideByZero => "divide by zero at BPF instruction",
+        .DivideOverflow => "division overflow at BPF instruction",
+        .Overrun => "attempted to execute past the end of the text segment at BPF instruction",
+        .CallOutside => "callx attempted to call outside of the text segment",
+        .Unsupported => "unsupported BPF instruction",
+        .BadLength => "InvalidLength",
+        .Unaligned => "Unaligned pointer",
+        .Overlap => "Overlapping copy",
+        .BadSeeds => "Could not create program address with signer seeds: Length of the seed is too long for address generation",
+        .TooManySlices => "Hashing too many sequences",
+        .BadAttribute => "InvalidAttribute",
+    }
+}
+
+priv fn Machine.why_not(m: Machine, program: Program, at: u64, length: u64, write: bool) -> str {
+    let address = std.text.fmt_hex_u64(at, 1)
+    // Where every call has a frame of its own size, one before the stack and one behind it count as well.
+    if program.frame != 0 {
+        let frame = at.to_i64().saturating_sub(STACK_AT.to_i64()) / FRAME.to_i64()
+        if frame >= -1 && frame <= FRAMES.to_i64() {
+            return "Access violation in stack frame $frame at address 0x$address of size $length"
+        }
+    }
+    let doing = if write { "writing" } else { "reading" }
+    let area = if m.read(program, at, 1) is .None {
+        "unallocated"
+    } else {
+        match at >> 32 {
+            0 => "allocated",
+            1 => "program",
+            2 => "stack",
+            3 => "heap",
+            _ => "input",
+        }
+    }
+    "Access violation $doing $length bytes at address 0x$address (in $area region)"
+}
+
+/// A machine at the first instruction of `program`. The bytes of all `stretches` stand one behind the
+/// other in `input`; the first one begins at 0x4_0000_0000, and each of the next where the room of the
+/// one before ends. `data_at` is the address of the instruction's data, which the program finds in
+/// register 2, `heap` the size of the heap, and `units` what the program may use up.
+pub fn Machine.new(program: Program, move input: Vec<u8>, stretches: [Stretch], data_at: u64, heap: u64, units: u64) -> Machine {
+    let pieces: Vec<Piece> = Vec.with_capacity<Piece>(stretches.len())
+    let at: u64 = 0
+    let base: u64 = 0
+    for s in stretches {
+        // Never more bytes than the input has, nor than there is room for.
+        let length = std.num.min(std.num.min(s.length, s.room), input.len() - base)
+        pieces.push(Piece { at, length, room: s.room, writable: s.writable, base, space: length })
+        base += length
+        at = at.saturating_add(s.room)
+    }
+    let r: [u64; 16] = [0u64; 16]
+    r[1] = INPUT_AT
+    r[2] = data_at
+    r[10] = if program.frame != 0 { STACK_AT + FRAME } else { STACK_AT + STACK }
+    // Where a program divides the stack by itself, it begins at the far end.
+    let stack: Vec<u8> = Vec.with_capacity<u8>(STACK)
+    stack.resize_u8(if program.frame != 0 { STACK_FIRST } else { STACK }, 0)
+    Machine {
+        units
+        growth: GROWTH_MOST
+        strict: true
+        r
+        place: program.entry
+        callers: Vec.with_capacity<Caller>(FRAMES)
+        stack: move stack
+        heap: Vec.filled<u8>(heap, 0)
+        taken: 0
+        input: move input
+        pieces: move pieces
+        near: NOWHERE
+    }
+}
+
+/// No piece at all: nothing can be in it.
+priv const NOWHERE: Piece = Piece { at: 0, length: 0, room: 0, writable: false, base: 0, space: 0 }
+
+/// The result of the system call the machine stopped at.
+pub fn Machine.answer(mut m: Machine, value: u64) { m.r[0] = value }
+
+/// What stands in register `i`, 0 to 10.
+pub fn Machine.register(m: Machine, i: u64) -> u64 { m.r[i & 15] }
+
+/// How many units are left.
+pub fn Machine.left(m: Machine) -> u64 { m.units }
+
+/// Sets how many units are left: a program that called another goes on with what that one left over.
+pub fn Machine.set_left(mut m: Machine, units: u64) { m.units = units }
+
+/// Takes units for a system call. `None` if there are not enough: then nothing is left.
+pub fn Machine.charge(mut m: Machine, units: u64) -> Option<()> {
+    if units > m.units {
+        m.units = 0
+        return .None
+    }
+    m.units -= units
+    .Some(())
+}
+
+/// Memory at the program's addresses, with the program's rights. `None` where it may not read, and where
+/// the range is not all in one stretch. No bytes at all can be read anywhere.
+pub fn Machine.read(m: Machine, program: Program, at: u64, length: u64) -> Option<[u8]> {
+    if length == 0 { return .Some(b"") }
+    let low = at & 0xffffffff
+    let area = at >> 32
+    if area == STACK_AT >> 32 { return area_view(m.stack, low, length) }
+    if area == HEAP_AT >> 32 { return area_view(m.heap, low, length) }
+    if area == INPUT_AT >> 32 {
+        let .Some(i) = m.piece_at(low) else { return .None }
+        let p = m.pieces[i]
+        if length > p.length || low - p.at > p.length - length { return .None }
+        let from = p.base + (low - p.at)
+        return .Some(m.input.view_of()[from..from + length])
+    }
+    if area == program.data_at >> 32 { return area_view(program.data, low, length) }
+    .None
+}
+
+/// Writes at the program's addresses, with the program's rights. `None` where it may not write. The data of
+/// an account that has room grows, as it does when the program itself writes there.
+pub fn Machine.write(mut m: Machine, at: u64, bytes: [u8]) -> Option<()> {
+    if bytes.len() == 0 { return .Some(()) }
+    m.reach(at, bytes.len())?
+    let low = at & 0xffffffff
+    match at >> 32 {
+        2 => m.stack.copy_from_slice(low, bytes, 0, bytes.len()),
+        3 => m.heap.copy_from_slice(low, bytes, 0, bytes.len()),
+        _ => m.input.copy_from_slice(m.near.base + (low - m.near.at), bytes, 0, bytes.len()),
+    }
+    .Some(())
+}
+
+/// The bytes of a stretch as they are now. The data of an account that grew is as long as its room; how
+/// much of it counts is the number that the program left in front of it.
+pub fn Machine.stretch(m: Machine, i: u64) -> [u8] {
+    let p = m.pieces[i]
+    m.input.view_of()[p.base..p.base + p.length]
+}
+
+/// Puts other bytes into a stretch: after a call to a program that changed the account. `None` if there is
+/// no room for them.
+pub fn Machine.set_stretch(mut m: Machine, i: u64, bytes: [u8], writable: bool) -> Option<()> {
+    if bytes.len() > m.pieces[i].room { return .None }
+    m.lengthen(i, bytes.len())
+    let p = m.pieces[i]
+    m.input.copy_from_slice(p.base, bytes, 0, bytes.len())
+    p.length = bytes.len()
+    p.writable = writable
+    m.pieces[i] = p
+    m.near = NOWHERE
+    .Some(())
+}
+
+/// Bytes of a memory without holes.
+@inline
+priv fn area_view(memory: [u8], from: u64, length: u64) -> Option<[u8]> {
+    if from > memory.len() || length > memory.len() - from { return .None }
+    .Some(memory[from..from + length])
+}
+
+/// The piece that an address of the input belongs to.
+fn Machine.piece_at(m: Machine, low: u64) -> Option<u64> {
+    let from: u64 = 0
+    let end = m.pieces.len()
+    while from < end {
+        let middle = from + (end - from) / 2
+        if m.pieces[middle].at <= low { from = middle + 1 } else { end = middle }
+    }
+    if from == 0 { .None } else { .Some(from - 1) }
+}
+
+/// Makes a piece `length` bytes long, with zeros where it had nothing. If there is no space where it
+/// stands, it moves to the end of the input; that happens to a piece once.
+priv fn Machine.lengthen(mut m: Machine, i: u64, length: u64) {
+    let p = m.pieces[i]
+    if length > p.space {
+        let base = m.input.len()
+        let space = std.num.min(p.room, ACCOUNT_MOST)
+        space = std.num.max(space, length)
+        m.input.resize_u8(base + space, 0)
+        let _ = std.slice.copy_within(mut m.input, base, p.base, p.length)
+        p.base = base
+        p.space = space
+    } else if length > p.length {
+        std.slice.fill(mut m.input.slice_mut(p.base + p.length, p.base + length), 0)
+    }
+    p.length = std.num.max(p.length, length)
+    m.pieces[i] = p
+    m.near = NOWHERE
+}
+
+/// Makes sure that the stack has the `length` bytes behind `low`. False if they are not part of it.
+@inline(never)
+fn Machine.deepen(mut m: Machine, low: u64, length: u64) -> bool {
+    if length > STACK || low > STACK - length { return false }
+    let size = m.stack.len()
+    while size < low + length { size *= 2 }
+    if size > m.stack.len() { m.stack.resize_u8(size, 0) }
+    true
+}
+
+/// Before the runtime does the system call `name`. It looks at the memory through `Machine.read`, which cannot
+/// add to the stack, so everything that the call may look at has to be there. Some calls say in their arguments
+/// where that is. The others find addresses in memory as well, and get the whole stack.
+@inline(never)
+priv fn Machine.settle(mut m: Machine, name: u32) {
+    if m.stack.len() == STACK { return }
+    let plain = match name {
+        // sol_log_, sol_log_64_, sol_log_pubkey, sol_log_compute_units_, sol_get_stack_height
+        0x207559bd | 0x5c2a3178 | 0x7ef088ca | 0x52ba5096 | 0x85532d94 => true,
+        // sol_get_clock_sysvar, sol_get_rent_sysvar, sol_get_sysvar, sol_set_return_data, sol_get_return_data
+        0xd56b5fe9 | 0xbf7188f6 | 0x13c1b505 | 0xa226d3eb | 0x5d2245e4 => true,
+        _ => false,
+    }
+    // No argument says more than one length, and an address takes 32 bytes.
+    let length: u64 = 32
+    for i in 1u64..6 { if m.r[i] <= STACK { length = std.num.max(length, m.r[i]) } }
+    for i in 1u64..6 {
+        let far = m.r[i] >> 32 == 2 && (m.r[i] & 0xffffffff) + length > m.stack.len()
+        plain = plain && !far
+    }
+    if !plain { m.stack.resize_u8(STACK, 0) }
+}
+
+/// Makes sure that the program may write `length` bytes at an address, and that they are there. In the
+/// input `near` is the right piece after that.
+fn Machine.reach(mut m: Machine, at: u64, length: u64) -> Option<()> {
+    let low = at & 0xffffffff
+    match at >> 32 {
+        2 => if m.deepen(low, length) { .Some(()) } else { .None },
+        3 => if low <= m.heap.len() && length <= m.heap.len() - low { .Some(()) } else { .None },
+        4 => {
+            let .Some(i) = m.piece_at(low) else { return .None }
+            let p = m.pieces[i]
+            let from = low - p.at
+            if !p.writable || length > p.room || from > p.room - length { return .None }
+            if from + length > p.length {
+                // An account that is too short gets all the length it can have at once.
+                let most = std.num.min(std.num.min(p.room, ACCOUNT_MOST), p.length.saturating_add(m.growth))
+                if from + length > most { return .None }
+                m.growth -= most - p.length
+                m.lengthen(i, most)
+            }
+            m.near = m.pieces[i]
+            .Some(())
+        }
+        _ => .None,
+    }
+}
+
+// What to do, by the first byte of an instruction. These are Solana's own numbers; `K` at the end means that
+// the second operand stands in the instruction, otherwise it is a register.
+priv const LDDW: u8 = 0x18
+priv const LD1: u8 = 0x71
+priv const LD2: u8 = 0x69
+priv const LD4: u8 = 0x61
+priv const LD8: u8 = 0x79
+priv const ST1K: u8 = 0x72
+priv const ST2K: u8 = 0x6a
+priv const ST4K: u8 = 0x62
+priv const ST8K: u8 = 0x7a
+priv const ST1: u8 = 0x73
+priv const ST2: u8 = 0x6b
+priv const ST4: u8 = 0x63
+priv const ST8: u8 = 0x7b
+
+priv const ADD32K: u8 = 0x04
+priv const ADD32: u8 = 0x0c
+priv const SUB32K: u8 = 0x14
+priv const SUB32: u8 = 0x1c
+priv const MUL32K: u8 = 0x24
+priv const MUL32: u8 = 0x2c
+priv const DIV32K: u8 = 0x34
+priv const DIV32: u8 = 0x3c
+priv const OR32K: u8 = 0x44
+priv const OR32: u8 = 0x4c
+priv const AND32K: u8 = 0x54
+priv const AND32: u8 = 0x5c
+priv const LSH32K: u8 = 0x64
+priv const LSH32: u8 = 0x6c
+priv const RSH32K: u8 = 0x74
+priv const RSH32: u8 = 0x7c
+priv const NEG32: u8 = 0x84
+priv const MOD32K: u8 = 0x94
+priv const MOD32: u8 = 0x9c
+priv const XOR32K: u8 = 0xa4
+priv const XOR32: u8 = 0xac
+priv const MOV32K: u8 = 0xb4
+priv const MOV32: u8 = 0xbc
+priv const ARSH32K: u8 = 0xc4
+priv const ARSH32: u8 = 0xcc
+
+priv const ADD64K: u8 = 0x07
+priv const ADD64: u8 = 0x0f
+priv const SUB64K: u8 = 0x17
+priv const SUB64: u8 = 0x1f
+priv const MUL64K: u8 = 0x27
+priv const MUL64: u8 = 0x2f
+priv const DIV64K: u8 = 0x37
+priv const DIV64: u8 = 0x3f
+priv const OR64K: u8 = 0x47
+priv const OR64: u8 = 0x4f
+priv const AND64K: u8 = 0x57
+priv const AND64: u8 = 0x5f
+priv const LSH64K: u8 = 0x67
+priv const LSH64: u8 = 0x6f
+priv const RSH64K: u8 = 0x77
+priv const RSH64: u8 = 0x7f
+priv const NEG64: u8 = 0x87
+priv const MOD64K: u8 = 0x97
+priv const MOD64: u8 = 0x9f
+priv const XOR64K: u8 = 0xa7
+priv const XOR64: u8 = 0xaf
+priv const MOV64K: u8 = 0xb7
+priv const MOV64: u8 = 0xbf
+priv const ARSH64K: u8 = 0xc7
+priv const ARSH64: u8 = 0xcf
+priv const HOR64K: u8 = 0xf7
+
+priv const JA: u8 = 0x05
+priv const JEQK: u8 = 0x15
+priv const JEQ: u8 = 0x1d
+priv const JGTK: u8 = 0x25
+priv const JGT: u8 = 0x2d
+priv const JGEK: u8 = 0x35
+priv const JGE: u8 = 0x3d
+priv const JSETK: u8 = 0x45
+priv const JSET: u8 = 0x4d
+priv const JNEK: u8 = 0x55
+priv const JNE: u8 = 0x5d
+priv const JSGTK: u8 = 0x65
+priv const JSGT: u8 = 0x6d
+priv const JSGEK: u8 = 0x75
+priv const JSGE: u8 = 0x7d
+priv const JLTK: u8 = 0xa5
+priv const JLT: u8 = 0xad
+priv const JLEK: u8 = 0xb5
+priv const JLE: u8 = 0xbd
+priv const JSLTK: u8 = 0xc5
+priv const JSLT: u8 = 0xcd
+priv const JSLEK: u8 = 0xd5
+priv const JSLE: u8 = 0xdd
+priv const CALL: u8 = 0x85
+priv const CALLX: u8 = 0x8d
+priv const EXIT: u8 = 0x95
+
+/// The same jumps by the lower halves of the registers.
+priv const JEQ32K: u8 = 0x16
+priv const JEQ32: u8 = 0x1e
+priv const JGT32K: u8 = 0x26
+priv const JGT32: u8 = 0x2e
+priv const JGE32K: u8 = 0x36
+priv const JGE32: u8 = 0x3e
+priv const JSET32K: u8 = 0x46
+priv const JSET32: u8 = 0x4e
+priv const JNE32K: u8 = 0x56
+priv const JNE32: u8 = 0x5e
+priv const JSGT32K: u8 = 0x66
+priv const JSGT32: u8 = 0x6e
+priv const JSGE32K: u8 = 0x76
+priv const JSGE32: u8 = 0x7e
+priv const JLT32K: u8 = 0xa6
+priv const JLT32: u8 = 0xae
+priv const JLE32K: u8 = 0xb6
+priv const JLE32: u8 = 0xbe
+priv const JSLT32K: u8 = 0xc6
+priv const JSLT32: u8 = 0xce
+priv const JSLE32K: u8 = 0xd6
+priv const JSLE32: u8 = 0xde
+
+// Numbers of our own, all free in Solana's: for what a number of theirs means in one version only, and for
+// calls, which know where they lead once the program is read.
+priv const NOTHING: u8 = 0x00
+priv const BEHIND: u8 = 0x01
+priv const PURE: u8 = 0x02
+priv const HOST: u8 = 0x03
+priv const ADDU32K: u8 = 0x08
+priv const ADDU32: u8 = 0x09
+priv const SUBU32: u8 = 0x0a
+priv const RSUBU32K: u8 = 0x0b
+priv const MULU32K: u8 = 0x10
+priv const MULU32: u8 = 0x11
+priv const MOVS32: u8 = 0x12
+priv const RSUB64K: u8 = 0x13
+priv const UHMULK: u8 = 0x19
+priv const UHMUL: u8 = 0x1a
+priv const SHMULK: u8 = 0x1b
+priv const SHMUL: u8 = 0x20
+priv const UDIV64K: u8 = 0x21
+priv const UREM64K: u8 = 0x22
+priv const SDIV32K: u8 = 0x23
+priv const SDIV32: u8 = 0x28
+priv const SDIV64K: u8 = 0x29
+priv const SDIV64: u8 = 0x2a
+priv const SREM32K: u8 = 0x2b
+priv const SREM32: u8 = 0x30
+priv const SREM64K: u8 = 0x31
+priv const SREM64: u8 = 0x32
+priv const LE16: u8 = 0x38
+priv const LE32: u8 = 0x39
+priv const LE64: u8 = 0x3a
+priv const BE16: u8 = 0x3b
+priv const BE32: u8 = 0x40
+priv const BE64: u8 = 0x41
+
+/// The number in an instruction, as 64 bits with its sign.
+@inline(always) @overflow(wrap)
+priv fn vm_number(w: u64) -> u64 { (w.to_i64() >> 32).to_u64() }
+
+/// How far an instruction jumps, or reaches from the address in its register.
+@inline(always) @overflow(wrap)
+priv fn vm_offset(w: u64) -> u64 { ((w << 32).to_i64() >> 48).to_u64() }
+
+/// The lower half of a register.
+@inline(always)
+priv fn vm_low(x: u64) -> u64 { x & 0xffffffff }
+
+/// The lower half of a register, its sign spread over the upper half.
+@inline(always)
+priv fn vm_wide(x: u64) -> u64 { x.to_u32().to_i32().to_i64().to_u64() }
+
+@inline(always)
+priv fn vm_signed32(x: u64) -> i32 { x.to_u32().to_i32() }
+
+/// Runs until the program is through, needs the runtime or breaks a rule. A `.Call` goes on after
+/// `Machine.answer`. The system calls of `pure.blood` never show up here: the machine does them.
+@overflow(wrap)
+pub fn Machine.run(mut m: Machine, program: Program) -> Stop {
+    let text: [u64] = program.text.view_of()
+    let r: [u64; 16] = m.r
+    let pc = m.place
+    let left = m.units
+    let why: Fault = .OutOfUnits
+    while left != 0 {
+        left -= 1
+        let w = text[pc]
+        pc += 1
+        let d = (w >> 8) & 15
+        let s = (w >> 12) & 15
+        match w.to_u8() {
+            // Memory
+            LD8 => match m.load(program, r[s] + vm_offset(w), 8) {
+                .Some(x) => r[d] = x,
+                .None => { why = .Memory { at: r[s] + vm_offset(w), length: 8, write: false }; break }
+            },
+            LD4 => match m.load(program, r[s] + vm_offset(w), 4) {
+                .Some(x) => r[d] = x,
+                .None => { why = .Memory { at: r[s] + vm_offset(w), length: 4, write: false }; break }
+            },
+            LD2 => match m.load(program, r[s] + vm_offset(w), 2) {
+                .Some(x) => r[d] = x,
+                .None => { why = .Memory { at: r[s] + vm_offset(w), length: 2, write: false }; break }
+            },
+            LD1 => match m.load(program, r[s] + vm_offset(w), 1) {
+                .Some(x) => r[d] = x,
+                .None => { why = .Memory { at: r[s] + vm_offset(w), length: 1, write: false }; break }
+            },
+            ST8 => if !m.store(r[d] + vm_offset(w), 8, r[s]) {
+                why = .Memory { at: r[d] + vm_offset(w), length: 8, write: true }
+                break
+            },
+            ST4 => if !m.store(r[d] + vm_offset(w), 4, r[s]) {
+                why = .Memory { at: r[d] + vm_offset(w), length: 4, write: true }
+                break
+            },
+            ST2 => if !m.store(r[d] + vm_offset(w), 2, r[s]) {
+                why = .Memory { at: r[d] + vm_offset(w), length: 2, write: true }
+                break
+            },
+            ST1 => if !m.store(r[d] + vm_offset(w), 1, r[s]) {
+                why = .Memory { at: r[d] + vm_offset(w), length: 1, write: true }
+                break
+            },
+            ST8K => if !m.store(r[d] + vm_offset(w), 8, vm_number(w)) {
+                why = .Memory { at: r[d] + vm_offset(w), length: 8, write: true }
+                break
+            },
+            ST4K => if !m.store(r[d] + vm_offset(w), 4, vm_number(w)) {
+                why = .Memory { at: r[d] + vm_offset(w), length: 4, write: true }
+                break
+            },
+            ST2K => if !m.store(r[d] + vm_offset(w), 2, vm_number(w)) {
+                why = .Memory { at: r[d] + vm_offset(w), length: 2, write: true }
+                break
+            },
+            ST1K => if !m.store(r[d] + vm_offset(w), 1, vm_number(w)) {
+                why = .Memory { at: r[d] + vm_offset(w), length: 1, write: true }
+                break
+            },
+            LDDW => {
+                r[d] = (w >> 32) | (text[pc] & 0xffffffff00000000)
+                pc += 1
+            }
+
+            // 64 bits
+            ADD64K => r[d] = r[d] + vm_number(w),
+            ADD64 => r[d] = r[d] + r[s],
+            SUB64K => r[d] = r[d] - vm_number(w),
+            SUB64 => r[d] = r[d] - r[s],
+            RSUB64K => r[d] = vm_number(w) - r[d],
+            MUL64K => r[d] = r[d] * vm_number(w),
+            MUL64 => r[d] = r[d] * r[s],
+            DIV64K => r[d] = r[d] / vm_number(w),
+            DIV64 => {
+                if r[s] == 0 { why = .DivideByZero; break }
+                r[d] = r[d] / r[s]
+            }
+            MOD64K => r[d] = r[d] % vm_number(w),
+            MOD64 => {
+                if r[s] == 0 { why = .DivideByZero; break }
+                r[d] = r[d] % r[s]
+            }
+            OR64K => r[d] = r[d] | vm_number(w),
+            OR64 => r[d] = r[d] | r[s],
+            AND64K => r[d] = r[d] & vm_number(w),
+            AND64 => r[d] = r[d] & r[s],
+            XOR64K => r[d] = r[d] ^ vm_number(w),
+            XOR64 => r[d] = r[d] ^ r[s],
+            MOV64K => r[d] = vm_number(w),
+            MOV64 => r[d] = r[s],
+            LSH64K => r[d] = r[d] << ((w >> 32) & 63),
+            LSH64 => r[d] = r[d] << (r[s] & 63),
+            RSH64K => r[d] = r[d] >> ((w >> 32) & 63),
+            RSH64 => r[d] = r[d] >> (r[s] & 63),
+            ARSH64K => r[d] = (r[d].to_i64() >> ((w >> 32) & 63).to_i64()).to_u64(),
+            ARSH64 => r[d] = (r[d].to_i64() >> (r[s] & 63).to_i64()).to_u64(),
+            NEG64 => r[d] = 0 - r[d],
+            HOR64K => r[d] = r[d] | (w & 0xffffffff00000000),
+
+            // 32 bits. Adding, subtracting and multiplying keep the sign, but for version 2.
+            ADD32K => r[d] = vm_wide(r[d] + (w >> 32)),
+            ADD32 => r[d] = vm_wide(r[d] + r[s]),
+            SUB32K => r[d] = vm_wide(r[d] - (w >> 32)),
+            SUB32 => r[d] = vm_wide(r[d] - r[s]),
+            MUL32K => r[d] = vm_wide(r[d] * (w >> 32)),
+            MUL32 => r[d] = vm_wide(r[d] * r[s]),
+            ADDU32K => r[d] = vm_low(r[d] + (w >> 32)),
+            ADDU32 => r[d] = vm_low(r[d] + r[s]),
+            SUBU32 => r[d] = vm_low(r[d] - r[s]),
+            RSUBU32K => r[d] = vm_low((w >> 32) - r[d]),
+            MULU32K => r[d] = vm_low(r[d] * (w >> 32)),
+            MULU32 => r[d] = vm_low(r[d] * r[s]),
+            DIV32K => r[d] = vm_low(r[d]) / (w >> 32),
+            DIV32 => {
+                if vm_low(r[s]) == 0 { why = .DivideByZero; break }
+                r[d] = vm_low(r[d]) / vm_low(r[s])
+            }
+            MOD32K => r[d] = vm_low(r[d]) % (w >> 32),
+            MOD32 => {
+                if vm_low(r[s]) == 0 { why = .DivideByZero; break }
+                r[d] = vm_low(r[d]) % vm_low(r[s])
+            }
+            OR32K => r[d] = vm_low(r[d]) | (w >> 32),
+            OR32 => r[d] = vm_low(r[d] | r[s]),
+            AND32K => r[d] = r[d] & (w >> 32),
+            AND32 => r[d] = vm_low(r[d] & r[s]),
+            XOR32K => r[d] = vm_low(r[d]) ^ (w >> 32),
+            XOR32 => r[d] = vm_low(r[d] ^ r[s]),
+            MOV32K => r[d] = w >> 32,
+            MOV32 => r[d] = vm_low(r[s]),
+            MOVS32 => r[d] = vm_wide(r[s]),
+            LSH32K => r[d] = vm_low(r[d] << ((w >> 32) & 31)),
+            LSH32 => r[d] = vm_low(r[d] << (r[s] & 31)),
+            RSH32K => r[d] = vm_low(r[d]) >> ((w >> 32) & 31),
+            RSH32 => r[d] = vm_low(r[d]) >> (r[s] & 31),
+            ARSH32K => r[d] = vm_low((vm_wide(r[d]).to_i64() >> ((w >> 32) & 31).to_i64()).to_u64()),
+            ARSH32 => r[d] = vm_low((vm_wide(r[d]).to_i64() >> (r[s] & 31).to_i64()).to_u64()),
+            NEG32 => r[d] = vm_low(0 - r[d]),
+            LE16 => r[d] = r[d] & 0xffff,
+            LE32 => r[d] = vm_low(r[d]),
+            LE64 => {},
+            BE16 => r[d] = r[d].to_u16().swap_bytes().to_u64(),
+            BE32 => r[d] = r[d].to_u32().swap_bytes().to_u64(),
+            BE64 => r[d] = r[d].swap_bytes(),
+
+            // Jumps
+            JA => pc += vm_offset(w),
+            JEQK => if r[d] == vm_number(w) { pc += vm_offset(w) },
+            JEQ => if r[d] == r[s] { pc += vm_offset(w) },
+            JNEK => if r[d] != vm_number(w) { pc += vm_offset(w) },
+            JNE => if r[d] != r[s] { pc += vm_offset(w) },
+            JGTK => if r[d] > vm_number(w) { pc += vm_offset(w) },
+            JGT => if r[d] > r[s] { pc += vm_offset(w) },
+            JGEK => if r[d] >= vm_number(w) { pc += vm_offset(w) },
+            JGE => if r[d] >= r[s] { pc += vm_offset(w) },
+            JLTK => if r[d] < vm_number(w) { pc += vm_offset(w) },
+            JLT => if r[d] < r[s] { pc += vm_offset(w) },
+            JLEK => if r[d] <= vm_number(w) { pc += vm_offset(w) },
+            JLE => if r[d] <= r[s] { pc += vm_offset(w) },
+            JSETK => if r[d] & vm_number(w) != 0 { pc += vm_offset(w) },
+            JSET => if r[d] & r[s] != 0 { pc += vm_offset(w) },
+            JSGTK => if r[d].to_i64() > vm_number(w).to_i64() { pc += vm_offset(w) },
+            JSGT => if r[d].to_i64() > r[s].to_i64() { pc += vm_offset(w) },
+            JSGEK => if r[d].to_i64() >= vm_number(w).to_i64() { pc += vm_offset(w) },
+            JSGE => if r[d].to_i64() >= r[s].to_i64() { pc += vm_offset(w) },
+            JSLTK => if r[d].to_i64() < vm_number(w).to_i64() { pc += vm_offset(w) },
+            JSLT => if r[d].to_i64() < r[s].to_i64() { pc += vm_offset(w) },
+            JSLEK => if r[d].to_i64() <= vm_number(w).to_i64() { pc += vm_offset(w) },
+            JSLE => if r[d].to_i64() <= r[s].to_i64() { pc += vm_offset(w) },
+            JEQ32K => if vm_low(r[d]) == w >> 32 { pc += vm_offset(w) },
+            JEQ32 => if vm_low(r[d]) == vm_low(r[s]) { pc += vm_offset(w) },
+            JNE32K => if vm_low(r[d]) != w >> 32 { pc += vm_offset(w) },
+            JNE32 => if vm_low(r[d]) != vm_low(r[s]) { pc += vm_offset(w) },
+            JGT32K => if vm_low(r[d]) > w >> 32 { pc += vm_offset(w) },
+            JGT32 => if vm_low(r[d]) > vm_low(r[s]) { pc += vm_offset(w) },
+            JGE32K => if vm_low(r[d]) >= w >> 32 { pc += vm_offset(w) },
+            JGE32 => if vm_low(r[d]) >= vm_low(r[s]) { pc += vm_offset(w) },
+            JLT32K => if vm_low(r[d]) < w >> 32 { pc += vm_offset(w) },
+            JLT32 => if vm_low(r[d]) < vm_low(r[s]) { pc += vm_offset(w) },
+            JLE32K => if vm_low(r[d]) <= w >> 32 { pc += vm_offset(w) },
+            JLE32 => if vm_low(r[d]) <= vm_low(r[s]) { pc += vm_offset(w) },
+            JSET32K => if r[d] & (w >> 32) != 0 { pc += vm_offset(w) },
+            JSET32 => if vm_low(r[d] & r[s]) != 0 { pc += vm_offset(w) },
+            JSGT32K => if vm_signed32(r[d]) > vm_signed32(w >> 32) { pc += vm_offset(w) },
+            JSGT32 => if vm_signed32(r[d]) > vm_signed32(r[s]) { pc += vm_offset(w) },
+            JSGE32K => if vm_signed32(r[d]) >= vm_signed32(w >> 32) { pc += vm_offset(w) },
+            JSGE32 => if vm_signed32(r[d]) >= vm_signed32(r[s]) { pc += vm_offset(w) },
+            JSLT32K => if vm_signed32(r[d]) < vm_signed32(w >> 32) { pc += vm_offset(w) },
+            JSLT32 => if vm_signed32(r[d]) < vm_signed32(r[s]) { pc += vm_offset(w) },
+            JSLE32K => if vm_signed32(r[d]) <= vm_signed32(w >> 32) { pc += vm_offset(w) },
+            JSLE32 => if vm_signed32(r[d]) <= vm_signed32(r[s]) { pc += vm_offset(w) },
+
+            // Calls
+            CALL => {
+                m.callers.push(Caller { r6: r[6], r7: r[7], r8: r[8], r9: r[9], frame: r[10], place: pc })
+                if m.callers.len() == FRAMES { why = .TooDeep; break }
+                r[10] = r[10] + program.frame
+                pc = w >> 32
+            }
+            CALLX => {
+                // The address stands in the register; the frame is taken before it is looked at.
+                let to = r[s]
+                m.callers.push(Caller { r6: r[6], r7: r[7], r8: r[8], r9: r[9], frame: r[10], place: pc })
+                if m.callers.len() == FRAMES { why = .TooDeep; break }
+                r[10] = r[10] + program.frame
+                pc = (to - program.text_at) / 8
+                if pc >= text.len() - 1 { why = .CallOutside; break }
+            }
+            EXIT => {
+                let depth = m.callers.len()
+                if depth == 0 {
+                    m.r = r
+                    m.place = pc
+                    m.units = left
+                    return .Done { result: r[0] }
+                }
+                let c = m.callers[depth - 1]
+                m.callers.truncate(depth - 1)
+                r[6] = c.r6
+                r[7] = c.r7
+                r[8] = c.r8
+                r[9] = c.r9
+                r[10] = c.frame
+                pc = c.place
+            }
+            PURE => {
+                m.r = r
+                m.place = pc
+                m.units = left
+                let foreign = pure_foreign(w >> 32, r[1])
+                if foreign != 0 {
+                    m.settle(foreign)
+                    return .Call { name: foreign }
+                }
+                r[0] = try { m.pure(program, w >> 32)? } catch { e => return .Fault { why: e, inside: true } }
+                left = m.units
+            }
+            HOST => {
+                m.r = r
+                m.place = pc
+                m.units = left
+                m.settle((w >> 32).to_u32())
+                return .Call { name: (w >> 32).to_u32() }
+            }
+
+            // Version 2 has other ways to multiply and divide.
+            UHMULK => r[d] = vm_high(r[d], w >> 32),
+            UHMUL => r[d] = vm_high(r[d], r[s]),
+            SHMULK => r[d] = vm_high_signed(r[d], vm_number(w)),
+            SHMUL => r[d] = vm_high_signed(r[d], r[s]),
+            UDIV64K => r[d] = r[d] / (w >> 32),
+            UREM64K => r[d] = r[d] % (w >> 32),
+            SDIV32K | SREM32K | SDIV32 | SREM32 => {
+                let by = if w.to_u8() == SDIV32K || w.to_u8() == SREM32K { vm_wide(w >> 32) } else { vm_wide(r[s]) }
+                let of = vm_wide(r[d])
+                if by == 0 { why = .DivideByZero; break }
+                if by == std.u64.MAX && vm_low(of) == 0x80000000 { why = .DivideOverflow; break }
+                r[d] = if w.to_u8() == SDIV32K || w.to_u8() == SDIV32 {
+                    vm_low((of.to_i64() / by.to_i64()).to_u64())
+                } else {
+                    vm_low((of.to_i64() % by.to_i64()).to_u64())
+                }
+            }
+            SDIV64K | SREM64K | SDIV64 | SREM64 => {
+                let by = if w.to_u8() == SDIV64K || w.to_u8() == SREM64K { vm_number(w) } else { r[s] }
+                if by == 0 { why = .DivideByZero; break }
+                if by == std.u64.MAX && r[d] == 0x8000000000000000 { why = .DivideOverflow; break }
+                r[d] = if w.to_u8() == SDIV64K || w.to_u8() == SDIV64 {
+                    (r[d].to_i64() / by.to_i64()).to_u64()
+                } else {
+                    (r[d].to_i64() % by.to_i64()).to_u64()
+                }
+            }
+
+            BEHIND => { why = .Overrun; break }
+            _ => { why = .Unsupported; break }
+        }
+    }
+    m.r = r
+    m.place = pc
+    m.units = left
+    .Fault { why, inside: false }
+}
+
+/// The upper half of a product of 128 bits.
+priv fn vm_high(a: u64, b: u64) -> u64 { a.mul_wide(b).hi }
+
+/// The same for numbers with a sign.
+@overflow(wrap)
+priv fn vm_high_signed(a: u64, b: u64) -> u64 {
+    let high = vm_high(a, b)
+    if a.to_i64() < 0 { high -= b }
+    if b.to_i64() < 0 { high -= a }
+    high
+}
+
+/// Reads 1, 2, 4 or 8 bytes. The ways that are gone most often come first; they need one look at the range
+/// each. `None` where the program may not read.
+@inline(always) @overflow(wrap)
+priv fn Machine.load(mut m: Machine, program: Program, at: u64, n: u64) -> Option<u64> {
+    let low = at & 0xffffffff
+    let area = at >> 32
+    if area == 2 {
+        let stack: [u8] = m.stack.view_of()
+        if low + n <= stack.len() { return .Some(bytes_in(stack, low, n)) }
+    } else if area == 4 {
+        let into = low - m.near.at
+        if into < m.near.length && n <= m.near.length - into {
+            return .Some(bytes_in(m.input.view_of(), m.near.base + into, n))
+        }
+    } else if area == 3 {
+        let heap: [u8] = m.heap.view_of()
+        if low + n <= heap.len() { return .Some(bytes_in(heap, low, n)) }
+    } else if area == program.data_at >> 32 {
+        let data: [u8] = program.data.view_of()
+        if low + n <= data.len() { return .Some(bytes_in(data, low, n)) }
+    }
+    m.load_elsewhere(at, n)
+}
+
+/// A piece of the input that was not the last one, a part of the stack that nobody reached before, or nothing.
+@inline(never)
+priv fn Machine.load_elsewhere(mut m: Machine, at: u64, n: u64) -> Option<u64> {
+    let low = at & 0xffffffff
+    if at >> 32 == 2 && m.deepen(low, n) { return .Some(bytes_in(m.stack.view_of(), low, n)) }
+    if at >> 32 != 4 { return .None }
+    let .Some(i) = m.piece_at(low) else { return .None }
+    let p = m.pieces[i]
+    let into = low - p.at
+    if into >= p.length || n > p.length - into { return .None }
+    m.near = p
+    .Some(bytes_in(m.input.view_of(), p.base + into, n))
+}
+
+/// Writes 1, 2, 4 or 8 bytes. False where the program may not write.
+@inline(always) @overflow(wrap)
+priv fn Machine.store(mut m: Machine, at: u64, n: u64, x: u64) -> bool {
+    let low = at & 0xffffffff
+    let area = at >> 32
+    if area == 2 {
+        if low + n <= m.stack.len() {
+            bytes_put(mut m.stack, low, n, x)
+            return true
+        }
+    } else if area == 4 {
+        let into = low - m.near.at
+        if m.near.writable && into < m.near.length && n <= m.near.length - into {
+            bytes_put(mut m.input, m.near.base + into, n, x)
+            return true
+        }
+    } else if area == 3 {
+        if low + n <= m.heap.len() {
+            bytes_put(mut m.heap, low, n, x)
+            return true
+        }
+    }
+    m.store_elsewhere(at, n, x)
+}
+
+@inline(never)
+priv fn Machine.store_elsewhere(mut m: Machine, at: u64, n: u64, x: u64) -> bool {
+    let low = at & 0xffffffff
+    if at >> 32 == 2 && m.deepen(low, n) {
+        bytes_put(mut m.stack, low, n, x)
+        return true
+    }
+    if at >> 32 != 4 || m.reach(at, n) is .None { return false }
+    bytes_put(mut m.input, m.near.base + (low - m.near.at), n, x)
+    true
+}
+
+@inline(always)
+priv fn bytes_in(b: [u8], at: u64, n: u64) -> u64 {
+    match n {
+        8 => std.bytes.load_u64_le(b, at),
+        4 => std.bytes.load_u32_le(b, at).to_u64(),
+        2 => std.bytes.load_u16_le(b, at).to_u64(),
+        _ => b[at].to_u64(),
+    }
+}
+
+@inline(always)
+priv fn bytes_put(mut b: Vec<u8>, at: u64, n: u64, x: u64) {
+    match n {
+        8 => b.put_u64_le(at, x),
+        4 => b.put_u32_le(at, x.to_u32()),
+        2 => b.put_u16_le(at, x.to_u16()),
+        _ => b[at] = x.to_u8(),
+    }
+}

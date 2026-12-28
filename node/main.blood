@@ -156,7 +156,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     std.sys.Poll.register_fd(mut poll, repair.borrow(), std.sys.Token { raw: REPAIR }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poll, courier.borrow(), std.sys.Token { raw: COURIER }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-    let desk = Desk { callers: Map.new() }
+    let desk = Desk.new()
     let pages = Pages { live: render_live(mut c, l, start), nodes: render_nodes(c, start), coins: render_coins(l.coins, start) }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let inbox = std.bytes.Bytes.with_capacity(2048)
@@ -229,6 +229,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         deliver(repair, mut l.outbox)
         l.courier.tick(c.roster, watch.now())
         deliver(courier, mut l.courier.outbox)
+        desk.tell(mut l.pipe, mut poll)
     }
 }
 

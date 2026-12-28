@@ -1,0 +1,440 @@
+namespace svm
+
+// Programs of a few instructions. What larger ones do is compared with LiteSVM in `tape_tests.blood`.
+
+/// An instruction as Solana writes it down.
+@overflow(wrap)
+priv fn word(op: u64, d: u64, s: u64, offset: i64, number: i64) -> u64 {
+    op | (d << 8) | (s << 12) | ((offset.to_u64() & 0xffff) << 16) | (number.to_u64() << 32)
+}
+
+priv const LEAVE: u64 = 0x95
+
+/// A program of these instructions, checked like one from a file. It can read eight bytes of its own.
+priv fn assemble(version: u64, words: [u64]) -> Program fails { BadProgram } {
+    let text: Vec<u8> = []
+    for w in words { text.push_u64_le(w) }
+    Program {
+        version
+        text: elf_lower(text, version, [])?
+        entry: 0
+        text_at: TEXT_AT
+        frame: if version == 0 || version == 3 { FRAME } else { 0 }
+        data: [1, 2, 3, 4, 5, 6, 7, 8]
+        data_at: if version == 3 { 0 } else { TEXT_AT }
+    }
+}
+
+/// The addresses of the two accounts below.
+priv const MINE: u64 = 0x4_0000_0008
+priv const THEIRS: u64 = 0x4_0000_281a
+
+/// A machine whose input has four stretches: 8 bytes, an account of 10 bytes that may grow, 8 bytes, and an account
+/// of 4 bytes that is not the program's to change. Every byte is its own number.
+priv fn machine(p: Program, units: u64) -> Machine {
+    let input: Vec<u8> = []
+    for i in 0u8..30 { input.push(i) }
+    let stretches = [
+        Stretch { length: 8, room: 8, writable: true }
+        Stretch { length: 10, room: 10250, writable: true }
+        Stretch { length: 8, room: 8, writable: true }
+        Stretch { length: 4, room: 10244, writable: false }
+    ]
+    Machine.new(p, move input, stretches, INPUT_AT + 16, 32768, units)
+}
+
+/// What stands in register 1 after one instruction, with `a` there before and `b` in register 2.
+priv fn after(version: u64, w: u64, a: u64, b: u64) -> u64 fails { BadProgram } {
+    let p = assemble(version, [w, LEAVE])?
+    let m = machine(p, 2)
+    m.r[1] = a
+    m.r[2] = b
+    assert m.run(p) == Stop.Done { result: 0 } && m.left() == 0
+    m.r[1]
+}
+
+test "arithmetic, with a number and with a register" {
+    let rows: [(u64, u64, u64, i64, u64); 24] = [
+        // With a number, with a register, the first operand, the second, and what comes out. 64 bits:
+        (0x07, 0x0f, 5, -7, 0xfffffffffffffffe)
+        (0x17, 0x1f, 5, 7, 0xfffffffffffffffe)
+        (0x27, 0x2f, 0x1_0000_0001, -1, 0xfffffffeffffffff)
+        (0x37, 0x3f, 100, 7, 14)
+        (0x37, 0x3f, 0xffffffffffffffff, -1, 1)
+        (0x97, 0x9f, 100, 7, 2)
+        (0x47, 0x4f, 0x0f, -16, 0xffffffffffffffff)
+        (0x57, 0x5f, 0xffffffffffffffff, -16, 0xfffffffffffffff0)
+        (0xa7, 0xaf, 0xff, -1, 0xffffffffffffff00)
+        (0xb7, 0xbf, 1, -2, 0xfffffffffffffffe)
+        (0x67, 0x6f, 3, 62, 0xc000000000000000)
+        (0x77, 0x7f, 0x8000000000000000, 63, 1)
+        (0xc7, 0xcf, 0x8000000000000000, 63, 0xffffffffffffffff)
+        // 32 bits. The first three keep the sign, the others clear the upper half.
+        (0x04, 0x0c, 0x7fffffff, 1, 0xffffffff80000000)
+        (0x14, 0x1c, 0, 1, 0xffffffffffffffff)
+        (0x24, 0x2c, 0x10000, 0x8000, 0xffffffff80000000)
+        (0x34, 0x3c, 0xf_0000_0064, 7, 14)
+        (0x94, 0x9c, 0xf_0000_0064, 7, 2)
+        (0x44, 0x4c, 0xf_0000_000f, 0xf0, 0xff)
+        (0x54, 0x5c, 0xf_0000_00ff, -16, 0xf0)
+        (0xa4, 0xac, 0xf_0000_00ff, -1, 0xffffff00)
+        (0xb4, 0xbc, 1, -2, 0xfffffffe)
+        (0x64, 0x6c, 0xf_0000_0003, 31, 0x80000000)
+        (0xc4, 0xcc, 0xf_8000_0000, 31, 0xffffffff)
+    ]
+    for (number, register, a, b, out) in rows {
+        for version in [0u64, 1, 3] {
+            assert after(version, word(number, 1, 0, 0, b), a, 0)? == out
+            assert after(version, word(register, 1, 2, 0, 0), a, b.to_u64())? == out
+        }
+    }
+    for version in 0u64..4 {
+        assert after(version, word(0x74, 1, 0, 0, 31), 0xf_8000_0000, 0)? == 1
+        assert after(version, word(0x7c, 1, 2, 0, 0), 0xf_8000_0000, 31)? == 1
+        // Version 2 has no negation. The number is a store there.
+        if version != 2 { assert after(version, word(0x87, 1, 0, 0, 0), 1, 0)? == 0xffffffffffffffff }
+    }
+    assert after(0, word(0x84, 1, 0, 0, 0), 1, 0)? == 0xffffffff
+    // A register shifts by what is left of its lowest bits.
+    assert after(0, word(0x6f, 1, 2, 0, 0), 1, 64 + 3)? == 8 && after(0, word(0x6c, 1, 2, 0, 0), 1, 32 + 3)? == 8
+}
+
+test "the order of bytes" {
+    let x: u64 = 0x1122334455667788
+    for (op, bits, out) in [
+        (0xd4u64, 16i64, 0x7788u64)
+        (0xd4, 32, 0x55667788)
+        (0xd4, 64, 0x1122334455667788)
+        (0xdc, 16, 0x8877)
+        (0xdc, 32, 0x88776655)
+        (0xdc, 64, 0x8877665544332211)
+    ] {
+        for version in [0u64, 1, 3] { assert after(version, word(op, 1, 0, 0, bits), x, 0)? == out }
+        if op == 0xdc { assert after(2, word(op, 1, 0, 0, bits), x, 0)? == out }
+    }
+}
+
+test "version 2 counts in its own way" {
+    let rows: [(u64, u64, u64, i64, u64, u64); 17] = [
+        // As above, but for a number and for a register each has an outcome of its own.
+        (0x04, 0x0c, 0x7fffffff, 1, 0x80000000, 0x80000000)
+        (0x14, 0x1c, 3, 10, 7, 0xfffffff9)
+        (0x17, 0x1f, 3, 10, 7, 0xfffffffffffffff9)
+        (0xb4, 0xbc, 1, -2, 0xfffffffe, 0xfffffffffffffffe)
+        (0x86, 0x8e, 0x10000, 0x8000, 0x80000000, 0x80000000)
+        (0x96, 0x9e, 0x1_0000_0001, -1, 0xfffffffeffffffff, 0xfffffffeffffffff)
+        (0x36, 0x3e, 0x8000000000000000, 4, 2, 2)
+        (0xb6, 0xbe, 0x8000000000000000, -4, 2, 2)
+        (0x46, 0x4e, 0xf_0000_0064, 7, 14, 14)
+        (0x56, 0x5e, 100, 7, 14, 14)
+        (0x66, 0x6e, 0xf_0000_0064, 7, 2, 2)
+        (0x76, 0x7e, 100, 7, 2, 2)
+        (0xc6, 0xce, 0xfffffffffffffff9, 2, 0xfffffffd, 0xfffffffd)
+        (0xd6, 0xde, 0xfffffffffffffff9, 2, 0xfffffffffffffffd, 0xfffffffffffffffd)
+        (0xe6, 0xee, 0xfffffffffffffff9, 2, 0xffffffff, 0xffffffff)
+        (0xf6, 0xfe, 0xfffffffffffffff9, 2, 0xffffffffffffffff, 0xffffffffffffffff)
+        (0x07, 0x0f, 5, -7, 0xfffffffffffffffe, 0xfffffffffffffffe)
+    ]
+    for (number, register, a, b, one, two) in rows {
+        assert after(2, word(number, 1, 0, 0, b), a, 0)? == one
+        assert after(2, word(register, 1, 2, 0, 0), a, b.to_u64())? == two
+    }
+    assert after(2, word(0xf7, 1, 0, 0, 1), 5, 0)? == 0x1_0000_0005
+}
+
+test "nothing is divided by zero, nor the lowest number by minus one" {
+    let low: u64 = 0x8000000000000000
+    for (version, op, a, b, why) in [
+        (0u64, 0x3fu64, 5u64, 0u64, Fault.DivideByZero)
+        (0, 0x9f, 5, 0, .DivideByZero)
+        (0, 0x3c, 5, 0xf_0000_0000, .DivideByZero)
+        (0, 0x9c, 5, 0xf_0000_0000, .DivideByZero)
+        (2, 0xde, 5, 0, .DivideByZero)
+        (2, 0xee, 5, 0xf_0000_0000, .DivideByZero)
+        (2, 0xde, low, 0xffffffffffffffff, .DivideOverflow)
+        (2, 0xfe, low, 0xffffffffffffffff, .DivideOverflow)
+        (2, 0xce, 0x80000000, 0xffffffff, .DivideOverflow)
+        (2, 0xee, 0x80000000, 0xffffffff, .DivideOverflow)
+    ] {
+        let p = assemble(version, [word(op, 1, 2, 0, 0), LEAVE])?
+        let m = machine(p, 10)
+        m.r[1] = a
+        m.r[2] = b
+        assert m.run(p) == Stop.Fault { why, inside: false } && m.left() == 9
+    }
+}
+
+test "a jump goes where it leads if what it asks for holds" {
+    // Whether each jumps for 5 and 5, 5 and -1, -1 and 5, 4 and 3.
+    let pairs: [(i64, i64); 4] = [(5, 5), (5, -1), (-1, 5), (4, 3)]
+    for (number, register, jumps) in [
+        (0x15u64, 0x1du64, [true, false, false, false])
+        (0x55, 0x5d, [false, true, true, true])
+        (0x25, 0x2d, [false, false, true, true])
+        (0x35, 0x3d, [true, false, true, true])
+        (0xa5, 0xad, [false, true, false, false])
+        (0xb5, 0xbd, [true, true, false, false])
+        (0x45, 0x4d, [true, true, true, false])
+        (0x65, 0x6d, [false, true, false, true])
+        (0x75, 0x7d, [true, true, false, true])
+        (0xc5, 0xcd, [false, false, true, false])
+        (0xd5, 0xdd, [true, false, true, false])
+    ] {
+        for i in 0..4 {
+            let (a, b) = pairs[i]
+            for version in 0u64..4 {
+                assert goes(version, word(number, 1, 0, 1, b), a.to_u64(), 0)? == jumps[i]
+                assert goes(version, word(register, 1, 2, 1, 0), a.to_u64(), b.to_u64())? == jumps[i]
+            }
+            // Version 3 has the same for the lower halves. What is in the upper ones does not count.
+            let (low, high) = (a.to_u64() & 0xffffffff, 0x9_0000_0000u64)
+            assert goes(3, word(number + 1, 1, 0, 1, b), low | high, 0)? == jumps[i]
+            assert goes(3, word(register + 1, 1, 2, 1, 0), low | high, b.to_u64() & 0xffffffff)? == jumps[i]
+        }
+    }
+    assert goes(0, word(0x05, 0, 0, 1, 0), 0, 0)?
+}
+
+/// Whether an instruction jumps over the next one.
+priv fn goes(version: u64, w: u64, a: u64, b: u64) -> bool fails { BadProgram } {
+    let p = assemble(version, [w, word(0xb7, 0, 0, 0, 1), LEAVE])?
+    let m = machine(p, 3)
+    m.r[1] = a
+    m.r[2] = b
+    m.run(p) == Stop.Done { result: 0 }
+}
+
+/// Reads `n` bytes at `at` into register 0, or writes register 3 there.
+priv fn touch(mut m: Machine, at: u64, n: u64, write: bool) -> Stop fails { BadProgram } {
+    let op: u64 = match n { 8 => 0x79, 4 => 0x61, 2 => 0x69, _ => 0x71 }
+    let p = assemble(3, [if write { word(op + 2, 1, 3, 0, 0) } else { word(op, 0, 1, 0, 0) }, LEAVE])?
+    m.place = 0
+    m.r[0] = 0
+    m.r[1] = at
+    m.r[3] = 0x8877665544332211
+    m.set_left(2)
+    m.run(p)
+}
+
+/// How a program ends that reached for `n` bytes which are not its own.
+priv fn refused(at: u64, n: u64, write: bool) -> Stop { .Fault { why: .Memory { at, length: n, write }, inside: false } }
+
+test "a program reaches to the last byte of its memory and no further" {
+    let p = assemble(3, [LEAVE])?
+    for n in [1u64, 2, 4, 8] {
+        // Each memory with its first address, its length, and whether the program may write there.
+        for (start, length, writable) in [
+            (0u64, 8u64, false)
+            (STACK_AT, STACK, true)
+            (HEAP_AT, 32768, true)
+            (INPUT_AT, 8, true)
+            (THEIRS, 4, false)
+        ] {
+            // Behind the first stretch begins the next one: a single byte there is good, two that belong to both are not.
+            if n > length || (start == INPUT_AT && n == 1) { continue }
+            let m = machine(p, 2)
+            assert touch(mut m, start, n, false)? is .Done
+            assert touch(mut m, start + length - n, n, false)? is .Done
+            assert touch(mut m, start + length - n + 1, n, false)? == refused(start + length - n + 1, n, false)
+            if start > 0 && start != THEIRS { assert touch(mut m, start - 1, n, false)? == refused(start - 1, n, false) }
+            for at in [start, start + length - n] {
+                let end = touch(mut m, at, n, true)?
+                if writable { assert end is .Done } else { assert end == refused(at, n, true) }
+            }
+            if writable {
+                assert touch(mut m, start + length - n, n, false)? is .Done
+                assert m.r[0] == 0x8877665544332211 & (0xffffffffffffffff >> (64 - 8 * n))
+                assert touch(mut m, start + length - n + 1, n, true)? == refused(start + length - n + 1, n, true)
+            }
+        }
+        let m = machine(p, 2)
+        for at in [0xffffffffffffffffu64, 0xfffffffffffffff8, TEXT_AT, 0x5_0000_0000, 0x4_ffff_ffff, 0x2_ffff_fffc, 0x3_ffff_ffff] {
+            assert touch(mut m, at, n, false)? == refused(at, n, false) && touch(mut m, at, n, true)? == refused(at, n, true)
+        }
+    }
+}
+
+test "every size of store and load, with a number and at an offset" {
+    let p = assemble(3, [
+        word(0x7a, 10, 0, -8, -2)
+        word(0x72, 10, 0, -8, 0x11)
+        word(0x6a, 10, 0, -6, 0x2233)
+        word(0x62, 10, 0, -4, 0x44556677)
+        word(0x79, 0, 10, -8, 0)
+        LEAVE
+    ])?
+    let m = machine(p, 10)
+    assert m.run(p) == Stop.Done { result: 0x445566772233ff11 }
+    // The same in the words of version 2, whose frame begins at the far end of the stack.
+    p = assemble(2, [
+        word(0x97, 10, 0, -8, -2)
+        word(0x27, 10, 0, -8, 0x11)
+        word(0x37, 10, 0, -6, 0x2233)
+        word(0x87, 10, 0, -4, 0x44556677)
+        word(0x9c, 0, 10, -8, 0)
+        LEAVE
+    ])?
+    m = machine(p, 10)
+    assert m.run(p) == Stop.Done { result: 0x445566772233ff11 } && m.r[10] == STACK_AT + STACK
+}
+
+test "an account grows when the program writes behind it" {
+    let p = assemble(3, [LEAVE])?
+    let m = machine(p, 2)
+    assert touch(mut m, MINE + 10, 1, false)? is .Fault
+    assert m.stretch(1).len() == 10 && m.growth == GROWTH_MOST
+    // Eight bytes that begin with the last two of the account.
+    assert touch(mut m, MINE + 8, 8, true)? is .Done
+    assert m.stretch(1).len() == 10250 && m.growth == GROWTH_MOST - 10240
+    assert touch(mut m, MINE, 8, false)? is .Done && m.r[0] == 0x0f0e0d0c0b0a0908
+    assert touch(mut m, MINE + 8, 8, false)? is .Done && m.r[0] == 0x8877665544332211
+    assert touch(mut m, MINE + 10249, 1, false)? is .Done && m.r[0] == 0
+    assert touch(mut m, MINE + 10249, 2, true)? is .Fault
+    // Nobody else noticed.
+    assert m.stretch(0)[7] == 7 && m.stretch(2)[0] == 18 && m.stretch(3)[3] == 29
+    assert touch(mut m, THEIRS + 4, 1, true)? is .Fault
+
+    // The transaction has only so many bytes to give.
+    m = machine(p, 2)
+    m.growth = 5
+    assert touch(mut m, MINE + 15, 1, true)? is .Fault && m.growth == 5
+    assert touch(mut m, MINE + 14, 1, true)? is .Done && m.growth == 0 && m.stretch(1).len() == 15
+    assert touch(mut m, MINE + 15, 1, true)? is .Fault
+}
+
+test "the runtime reads and writes with the program's rights" {
+    let p = assemble(3, [LEAVE])?
+    let m = machine(p, 2)
+    assert m.read(p, INPUT_AT + 1, 7) is .Some && m.read(p, INPUT_AT + 1, 8) is .None
+    assert m.read(p, 0xdead_0000_0000_0000, 0) is .Some && m.read(p, 2, 6) is .Some && m.read(p, 2, 7) is .None
+    assert m.read(p, INPUT_AT, 0xffffffffffffffff) is .None
+    assert m.write(THEIRS, b"no") is .None && m.write(0, b"no") is .None && m.write(MINE, b"yes") is .Some
+    assert m.write(MINE + 9, b"longer") is .Some && m.stretch(1).len() == 10250
+    let .Some(text) = m.read(p, MINE + 9, 6) else { assert false; return }
+    assert std.bytes.eq(text, b"longer")
+    // After a call an account can be shorter, longer, or somebody else's.
+    assert m.set_stretch(1, b"abc", false) is .Some && m.read(p, MINE, 4) is .None && m.write(MINE, b"x") is .None
+    assert m.set_stretch(3, Vec.filled<u8>(10244, 7), true) is .Some && m.write(THEIRS + 10243, b"x") is .Some
+    assert m.set_stretch(3, Vec.filled<u8>(10245, 7), true) is .None
+}
+
+test "the stack is there as soon as somebody looks" {
+    // It hands the runtime an address that nobody has reached yet.
+    let name = syscall("sol_log_")
+    let p = assemble(3, [word(0x85, 0, 0, 0, name.to_i64()), LEAVE])?
+    let m = machine(p, 10)
+    m.r[1] = STACK_AT + 200000
+    m.r[2] = 40
+    assert m.stack.len() == STACK_FIRST && m.run(p) == Stop.Call { name }
+    let .Some(zeros) = m.read(p, STACK_AT + 200000, 40) else { assert false; return }
+    assert zeros[0] == 0 && zeros[39] == 0
+    // Somebody who asks for what is there already does not get more.
+    m = machine(p, 10)
+    m.r[1] = STACK_AT + 100
+    m.r[2] = 40
+    assert m.run(p) == Stop.Call { name } && m.stack.len() == STACK_FIRST
+    // And a text that begins in what is there and ends behind it is there to its end.
+    m = machine(p, 10)
+    m.r[1] = STACK_AT + STACK_FIRST - 8
+    m.r[2] = 40
+    assert m.run(p) == Stop.Call { name } && m.read(p, STACK_AT + STACK_FIRST - 8, 40) is .Some
+}
+
+test "a call keeps the registers 6 to 9 and moves the frame" {
+    let code = [
+        word(0xb7, 6, 0, 0, 5)
+        word(0x7b, 10, 6, -8, 0)
+        word(0x85, 0, 1, 0, 3)
+        word(0x79, 0, 10, -8, 0)
+        word(0x0f, 0, 6, 0, 0)
+        LEAVE
+        // The function: spoils what it can and gives back nothing.
+        word(0xb7, 6, 0, 0, 77)
+        word(0x7b, 10, 6, -8, 0)
+        word(0xbf, 5, 10, 0, 0)
+        LEAVE
+    ]
+    let p = assemble(3, code)?
+    let m = machine(p, 100)
+    assert m.run(p) == Stop.Done { result: 10 } && m.r[5] == STACK_AT + 2 * FRAME && m.r[10] == STACK_AT + FRAME
+    assert m.left() == 90
+}
+
+test "64 functions inside each other are the most" {
+    // Counts in register 1 how often it was called, and calls itself.
+    let p = assemble(3, [word(0x07, 1, 0, 0, 1), word(0x85, 0, 1, 0, -2), LEAVE])?
+    let m = machine(p, 1000)
+    m.r[1] = 0
+    assert m.run(p) == Stop.Fault { why: .TooDeep, inside: false } && m.r[1] == 64 && m.left() == 1000 - 128
+    // One less is good.
+    p = assemble(3, [word(0x07, 1, 0, 0, 1), word(0x15, 1, 0, 1, 64), word(0x85, 0, 1, 0, -3), LEAVE])?
+    m = machine(p, 1000)
+    m.r[1] = 0
+    assert m.run(p) == Stop.Done { result: 0 } && m.callers.len() == 0
+}
+
+test "a call to an address finds its way or ends" {
+    // Version 3 has the address in the first register, version 2 in the second, the others in the number.
+    for (version, w) in [(0u64, word(0x8d, 0, 0, 0, 3)), (1, word(0x8d, 0, 0, 0, 3)), (2, word(0x8d, 0, 3, 0, 0)), (3, word(0x8d, 3, 0, 0, 0))] {
+        let p = assemble(version, [w, LEAVE, word(0xb7, 0, 0, 0, 9), LEAVE])?
+        for (to, end) in [
+            (TEXT_AT + 16, Stop.Done { result: 9 })
+            (TEXT_AT + 23, .Done { result: 9 })
+            (TEXT_AT + 32, .Fault { why: .CallOutside, inside: false })
+            (TEXT_AT - 1, .Fault { why: .CallOutside, inside: false })
+            (0xffffffffffffffff, .Fault { why: .CallOutside, inside: false })
+        ] {
+            let m = machine(p, 100)
+            m.r[3] = to
+            assert m.run(p) == end
+        }
+    }
+}
+
+test "a program that runs out of units or of text" {
+    let p = assemble(3, [word(0xb7, 0, 0, 0, 0), word(0x05, 0, 0, 0, 0), LEAVE])?
+    for units in 0u64..5 {
+        let m = machine(p, units)
+        let end = m.run(p)
+        if units < 3 {
+            assert end == Stop.Fault { why: .OutOfUnits, inside: false } && m.left() == 0
+        } else {
+            assert end == Stop.Done { result: 0 } && m.left() == units - 3
+        }
+    }
+    p = assemble(3, [word(0xb7, 0, 0, 0, 0)])?
+    let m = machine(p, 9)
+    assert m.run(p) == Stop.Fault { why: .Overrun, inside: false }
+}
+
+test "it stops for the runtime and goes on with the answer" {
+    let name = syscall("sol_get_stack_height")
+    let p = assemble(3, [word(0xb7, 1, 0, 0, 6), word(0x85, 0, 0, 0, name.to_i64()), word(0x0f, 0, 1, 0, 0), LEAVE])?
+    let m = machine(p, 200)
+    assert m.run(p) == Stop.Call { name } && m.register(1) == 6 && m.left() == 198
+    assert m.charge(100) is .Some
+    m.answer(4)
+    assert m.run(p) == Stop.Done { result: 10 } && m.left() == 96
+    assert m.charge(97) is .None && m.left() == 0
+    // A name that mainnet does not have is found out only when the program gets there.
+    p = assemble(3, [word(0x85, 0, 0, 0, syscall("sol_blake3").to_i64()), LEAVE])?
+    m = machine(p, 200)
+    assert m.run(p) == Stop.Fault { why: .Unsupported, inside: false }
+}
+
+priv fn reading(at: u64) -> Fault { .Memory { at, length: 8, write: false } }
+
+test "faults read as in Solana's log" {
+    let p = assemble(3, [LEAVE])?
+    let old = assemble(1, [LEAVE])?
+    let m = machine(p, 1)
+    let whole = machine(old, 1)
+    assert m.why(p, reading(STACK_AT + STACK)) == "Access violation in stack frame 64 at address 0x200040000 of size 8"
+    assert m.why(p, reading(STACK_AT - 1)) == "Access violation in stack frame 0 at address 0x1ffffffff of size 8"
+    assert m.why(p, reading(STACK_AT - FRAME)) == "Access violation in stack frame -1 at address 0x1fffff000 of size 8"
+    assert m.why(p, reading(HEAP_AT + 32764)) == "Access violation reading 8 bytes at address 0x300007ffc (in heap region)"
+    assert m.why(p, reading(4)) == "Access violation reading 8 bytes at address 0x4 (in allocated region)"
+    assert m.why(p, reading(9)) == "Access violation reading 8 bytes at address 0x9 (in unallocated region)"
+    assert whole.why(old, reading(STACK_AT + STACK - 4)) == "Access violation reading 8 bytes at address 0x20003fffc (in stack region)"
+    assert m.why(p, .Memory { at: INPUT_AT, length: 9, write: true }) == "Access violation writing 9 bytes at address 0x400000000 (in input region)"
+}

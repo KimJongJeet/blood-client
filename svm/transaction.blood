@@ -1,0 +1,250 @@
+/// Transactions as they lie in a block: what they name, what they ask for and what they pay.
+namespace svm
+
+/// How many accounts a transaction may lock.
+priv const LOCKS_MOST: u64 = 64
+/// How many bytes the youngest kind may have. The others have to fit into one packet.
+priv const YOUNGEST_MOST: u64 = 4096
+/// The fee for each signature.
+priv const SIGNATURE_FEE: u64 = 5000
+
+/// One instruction: which account is its program, and where its accounts and its data lie in the transaction's bytes.
+@derive(Copy)
+priv struct Order { program: u64, accounts: u64, count: u64, data: u64, length: u64 }
+
+/// A lookup table that lends the transaction more accounts, and where the places it wants from it lie.
+@derive(Copy)
+priv struct Lending { table: Key, writable: u64, writables: u64, readable: u64, readables: u64 }
+
+/// What a transaction may use up, and what it pays for being fast.
+@derive(Copy, Eq, Show)
+pub struct Terms { units: u64, heap: u64, loaded: u64, tip: u64 }
+
+pub struct Transaction {
+    /// 0 for the oldest kind, 1 for the one with lookup tables, 2 for the youngest.
+    kind: u8
+    signers: u64
+    keys: Vec<Key>
+    /// Which of them it may write to.
+    writable: Vec<bool>
+    /// How many of the keys stand in the transaction itself.
+    own: u64
+    orders: Vec<Order>
+    lendings: Vec<Lending>
+    /// A recent block, or the value of a nonce account.
+    hash: Key
+    /// The youngest kind has its terms up front.
+    terms: Terms
+}
+
+/// A length in one to three bytes, seven bits in each.
+priv fn read_length(mut r: std.bytes.Reader) -> Option<u64> {
+    let first = r.u8()?.to_u64()
+    if first < 0x80 { return .Some(first) }
+    let second = r.u8()?.to_u64()
+    if second < 0x80 { return .Some((first & 0x7f) | second << 7) }
+    let third = r.u8()?.to_u64()
+    if third > 3 { return .None }
+    .Some((first & 0x7f) | (second & 0x7f) << 7 | third << 14)
+}
+
+/// Reads a transaction. The accounts from lookup tables are not among its keys until `lend` adds them.
+pub fn read_transaction(raw: [u8]) -> Option<Transaction> {
+    let r = std.bytes.Reader.new(raw)
+    let first = r.u8()?
+    if raw.len() > (if first == 0x81 { YOUNGEST_MOST } else { PACKET }) { return .None }
+    if first == 0x81 { return read_youngest(mut r) }
+    if first == 0 || first > 0x7f { return .None }
+    r.skip(first.to_u64() * 64)?
+    let lead = r.u8()?
+    if lead > 0x80 { return .None }
+    let versioned = lead == 0x80
+    let signers = (if versioned { r.u8()? } else { lead }).to_u64()
+    let read_signed = r.u8()?.to_u64()
+    let read_other = r.u8()?.to_u64()
+    let count = read_length(mut r)?
+    if signers != first.to_u64() || read_signed >= signers || signers + read_other > count { return .None }
+    let keys = read_keys(mut r, count)?
+    let hash = key_at(r.take(32)?, 0)
+    let orders: Vec<Order> = []
+    for _ in 0..read_length(mut r)? {
+        let program = r.u8()?.to_u64()
+        let accounts = read_length(mut r)?
+        let accounts_at = r.pos()
+        r.skip(accounts)?
+        let length = read_length(mut r)?
+        let data = r.pos()
+        r.skip(length)?
+        orders.push(Order { program, accounts: accounts_at, count: accounts, data, length })
+    }
+    let lendings: Vec<Lending> = []
+    if versioned {
+        for _ in 0..read_length(mut r)? {
+            let table = key_at(r.take(32)?, 0)
+            let writables = read_length(mut r)?
+            let writable = r.pos()
+            r.skip(writables)?
+            let readables = read_length(mut r)?
+            let readable = r.pos()
+            r.skip(readables)?
+            lendings.push(Lending { table, writable, writables, readable, readables })
+        }
+    }
+    let writable = Vec.with_capacity<bool>(count)
+    for i in 0..count { writable.push(if i < signers { i < signers - read_signed } else { i < count - read_other }) }
+    let terms = Terms { units: 0, heap: HEAP_LEAST, loaded: LOADED_MOST, tip: 0 }
+    .Some(Transaction {
+        kind: if versioned { 1 } else { 0 }, signers, keys: move keys, writable: move writable, own: count, orders: move orders,
+        lendings: move lendings, hash, terms,
+    })
+}
+
+priv fn read_keys(mut r: std.bytes.Reader, count: u64) -> Option<Vec<Key>> {
+    let bytes = r.take(count * 32)?
+    let keys = Vec.with_capacity<Key>(count)
+    for i in 0..count { keys.push(key_at(bytes, i * 32)) }
+    .Some(move keys)
+}
+
+/// The youngest kind: the message first, its terms up front, its instructions cut in columns.
+priv fn read_youngest(mut r: std.bytes.Reader) -> Option<Transaction> {
+    let signers = r.u8()?.to_u64()
+    let read_signed = r.u8()?.to_u64()
+    let read_other = r.u8()?.to_u64()
+    let settings = r.u32_le()?
+    if settings > 0x1f || (settings & 1) != (settings >> 1) & 1 { return .None }
+    let hash = key_at(r.take(32)?, 0)
+    let instructions = r.u8()?.to_u64()
+    let count = r.u8()?.to_u64()
+    if read_signed >= signers || signers + read_other > count { return .None }
+    let keys = read_keys(mut r, count)?
+    let terms = Terms { units: 0, heap: HEAP_LEAST, loaded: 0, tip: 0 }
+    if settings & 1 == 1 { terms.tip = r.u64_le()? }
+    if (settings >> 2) & 1 == 1 { terms.units = r.u32_le()?.to_u64() }
+    if (settings >> 3) & 1 == 1 { terms.loaded = r.u32_le()?.to_u64() }
+    if (settings >> 4) & 1 == 1 { terms.heap = r.u32_le()?.to_u64() }
+    let heads = r.take(instructions * 4)?.to_vec()
+    let orders = Vec.with_capacity<Order>(instructions)
+    for i in 0..instructions {
+        let program = heads[i * 4].to_u64()
+        let accounts = heads[i * 4 + 1].to_u64()
+        let length = std.bytes.load_u16_le(heads, i * 4 + 2).to_u64()
+        let at = r.pos()
+        r.skip(accounts + length)?
+        orders.push(Order { program, accounts: at, count: accounts, data: at + accounts, length })
+    }
+    let writable = Vec.with_capacity<bool>(count)
+    for i in 0..count { writable.push(if i < signers { i < signers - read_signed } else { i < count - read_other }) }
+    .Some(Transaction {
+        kind: 2, signers, keys: move keys, writable: move writable, own: count, orders: move orders, lendings: [], hash, terms,
+    })
+}
+
+/// Adds the accounts that the lookup tables lend: `writable` ones first, then the others.
+pub fn Transaction.lend(mut t: Transaction, writable: [Key], readable: [Key]) {
+    for key in writable { t.keys.push(key); t.writable.push(true) }
+    for key in readable { t.keys.push(key); t.writable.push(false) }
+}
+
+/// Takes the right to write away where Solana never gives it: for its own accounts, and for programs that the transaction
+/// calls, unless the loader is there that may change them.
+pub fn Transaction.demote(mut t: Transaction) {
+    let loader = false
+    for key in t.keys { if key == THIRD_LOADER { loader = true } }
+    for i in 0..t.keys.len() {
+        if !t.writable[i] { continue }
+        if t.keys[i].reserved() { t.writable[i] = false; continue }
+        if loader { continue }
+        for order in t.orders { if order.program == i { t.writable[i] = false } }
+    }
+}
+
+/// Whether its shape is one that Solana runs.
+pub fn Transaction.check(t: Transaction, raw: [u8]) -> Option<Refusal> {
+    let count = t.keys.len()
+    for order in t.orders {
+        if order.program == 0 || order.program >= t.own { return .Some(MALFORMED) }
+        for account in raw[order.accounts..order.accounts + order.count] {
+            if account.to_u64() >= count { return .Some(MALFORMED) }
+        }
+    }
+    if count > LOCKS_MOST { return .Some(TOO_MANY_LOCKS) }
+    for i in 1..count {
+        for k in 0..i { if t.keys[i] == t.keys[k] { return .Some(LOADED_TWICE) } }
+    }
+    .None
+}
+
+priv const UNITS_MOST: u64 = 1_400_000
+priv const LOADED_MOST: u64 = 64 * 1024 * 1024
+priv const HEAP_LEAST: u64 = 32 * 1024
+priv const HEAP_MOST: u64 = 256 * 1024
+
+priv fn good_heap(size: u64) -> bool { size >= HEAP_LEAST && size <= HEAP_MOST && size % 1024 == 0 }
+
+priv fn less(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn more(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// The programs that Solana runs without a machine; they are given fewer units unless a transaction says how many it wants.
+pub fn Key.native(k: Key) -> bool {
+    k == SYSTEM || k == COMPUTE_BUDGET || k == VOTE || k == THIRD_LOADER || k == SECOND_LOADER || k == FIRST_LOADER
+        || k == FOURTH_LOADER || k == SECP256K1 || k == ED25519
+}
+
+/// What it may use up. The two older kinds say it with instructions of their own.
+pub fn Transaction.settle_terms(t: Transaction, raw: [u8]) -> Result<Terms, Refusal> {
+    if t.kind == 2 {
+        if !good_heap(t.terms.heap) { return .Err(MALFORMED) }
+        if t.terms.loaded == 0 { return .Err(BAD_LIMIT) }
+        return .Ok(Terms { units: less(t.terms.units, UNITS_MOST), loaded: less(t.terms.loaded, LOADED_MOST), ..t.terms })
+    }
+    let heap: Option<u64> = .None
+    let units: Option<u64> = .None
+    let price: Option<u64> = .None
+    let loaded: Option<u64> = .None
+    let given: u64 = 0
+    for i in 0..t.orders.len() {
+        let order = t.orders[i]
+        let program = t.keys[order.program]
+        given += if program.native() { 3000 } else { 200_000 }
+        if program != COMPUTE_BUDGET { continue }
+        let unreadable: Refusal = .Instruction { index: i, why: INVALID_INSTRUCTION }
+        let r = std.bytes.Reader.new(raw[order.data..order.data + order.length])
+        let .Some(kind) = r.u8() else { return .Err(unreadable) }
+        let number: Option<u64> = if kind == 3 { r.u64_le() } else if r.u32_le() is .Some(n) { .Some(n.to_u64()) } else { .None }
+        let .Some(n) = number else { return .Err(unreadable) }
+        let twice = match kind {
+            1 => { let was = heap is .Some; heap = .Some(n); was },
+            2 => { let was = units is .Some; units = .Some(n); was },
+            3 => { let was = price is .Some; price = .Some(n); was },
+            4 => { let was = loaded is .Some; loaded = .Some(n); was },
+            _ => { return .Err(unreadable) },
+        }
+        if twice { return .Err(Refusal.TwoSettings { index: i }) }
+        if kind == 1 && !good_heap(n) { return .Err(unreadable) }
+    }
+    let limit = less(units ?? less(given, UNITS_MOST), UNITS_MOST)
+    let most = loaded ?? LOADED_MOST
+    if most == 0 { return .Err(BAD_LIMIT) }
+    .Ok(Terms { units: limit, heap: heap ?? HEAP_LEAST, loaded: less(most, LOADED_MOST), tip: tip_for(price ?? 0, limit) })
+}
+
+/// The tip: so many millionths of a lamport for each unit, rounded up. More than 64 bits become the highest number.
+priv fn tip_for(price: u64, units: u64) -> u64 {
+    let (share, rest): (u64, u64) = try { std.u64.div_rem_wide(std.u64.mul_wide(price, units), 1_000_000)? } catch { _ => (std.u64.MAX, 0) }
+    if rest > 0 && share < std.u64.MAX { share + 1 } else { share }
+}
+
+/// What it costs, whether it goes through or not.
+pub fn Transaction.fee(t: Transaction, raw: [u8], terms: Terms) -> u64 {
+    let signatures = t.signers
+    for order in t.orders {
+        let program = t.keys[order.program]
+        if order.length > 0 && (program == ED25519 || program == SECP256K1 || program == SECP256R1) {
+            signatures += raw[order.data].to_u64()
+        }
+    }
+    let base = signatures * SIGNATURE_FEE
+    if terms.tip > std.u64.MAX - base { std.u64.MAX } else { base + terms.tip }
+}

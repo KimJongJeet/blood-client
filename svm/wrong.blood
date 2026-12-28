@@ -1,0 +1,167 @@
+/// How an instruction or a transaction fails, in Solana's own numbers and words.
+namespace svm
+
+/// Why an instruction failed. `code` is the program's own number if `number` is `CUSTOM`.
+@derive(Copy, Eq, Show)
+pub struct Wrong { number: u8, code: u32 }
+
+pub const CUSTOM: u8 = 255
+
+priv fn wrong(number: u8) -> Wrong { Wrong { number, code: 0 } }
+
+/// A program's own error.
+pub fn custom(code: u32) -> Wrong { Wrong { number: CUSTOM, code } }
+
+pub const INVALID_ARGUMENT: Wrong = wrong(1)
+pub const INVALID_INSTRUCTION: Wrong = wrong(2)
+pub const INVALID_ACCOUNT: Wrong = wrong(3)
+pub const DATA_TOO_SMALL: Wrong = wrong(4)
+pub const INSUFFICIENT_FUNDS: Wrong = wrong(5)
+pub const MISSING_SIGNATURE: Wrong = wrong(7)
+pub const UNBALANCED: Wrong = wrong(10)
+pub const MODIFIED_OWNER: Wrong = wrong(11)
+pub const SPENT_STRANGERS: Wrong = wrong(12)
+pub const MODIFIED_STRANGERS: Wrong = wrong(13)
+pub const READONLY_LAMPORTS: Wrong = wrong(14)
+pub const READONLY_DATA: Wrong = wrong(15)
+pub const INVALID_ERROR: Wrong = wrong(25)
+pub const UNSUPPORTED_PROGRAM: Wrong = wrong(29)
+pub const CALL_DEPTH: Wrong = wrong(30)
+pub const MISSING_ACCOUNT: Wrong = wrong(31)
+pub const REENTRANCY: Wrong = wrong(32)
+pub const SEED_TOO_LONG: Wrong = wrong(33)
+pub const INVALID_REALLOC: Wrong = wrong(35)
+pub const NO_UNITS: Wrong = wrong(36)
+pub const ESCALATION: Wrong = wrong(37)
+pub const NO_ENVIRONMENT: Wrong = wrong(38)
+pub const INCOMPLETE: Wrong = wrong(39)
+pub const INVALID_OWNER: Wrong = wrong(44)
+pub const OVERFLOW: Wrong = wrong(45)
+pub const UNSUPPORTED_SYSVAR: Wrong = wrong(46)
+pub const TOO_MUCH_GROWTH: Wrong = wrong(48)
+pub const TOO_MANY_ACCOUNTS: Wrong = wrong(49)
+pub const TRACE_TOO_LONG: Wrong = wrong(50)
+
+/// The words for each number, as the logs have them.
+priv const WRONG_WORDS: [str; 53] = [
+    "generic instruction error",
+    "invalid program argument",
+    "invalid instruction data",
+    "invalid account data for instruction",
+    "account data too small for instruction",
+    "insufficient funds for instruction",
+    "incorrect program id for instruction",
+    "missing required signature for instruction",
+    "instruction requires an uninitialized account",
+    "instruction requires an initialized account",
+    "sum of account balances before and after instruction do not match",
+    "instruction illegally modified the program id of an account",
+    "instruction spent from the balance of an account it does not own",
+    "instruction modified data of an account it does not own",
+    "instruction changed the balance of a read-only account",
+    "instruction modified data of a read-only account",
+    "instruction contains duplicate accounts",
+    "instruction changed executable bit of an account",
+    "instruction modified rent epoch of an account",
+    "insufficient account keys for instruction",
+    "program other than the account's owner changed the size of the account data",
+    "instruction expected an executable account",
+    "instruction tries to borrow reference for an account which is already borrowed",
+    "instruction left account with an outstanding borrowed reference",
+    "instruction modifications of multiply-passed account differ",
+    "program returned invalid error code",
+    "instruction changed executable accounts data",
+    "instruction changed the balance of an executable account",
+    "executable accounts must be rent exempt",
+    "Unsupported program id",
+    "Cross-program invocation call depth too deep",
+    "An account required by the instruction is missing",
+    "Cross-program invocation reentrancy not allowed for this instruction",
+    "Length of the seed is too long for address generation",
+    "Provided seeds do not result in a valid address",
+    "Failed to reallocate account data",
+    "Computational budget exceeded",
+    "Cross-program invocation with unauthorized signer or writable account",
+    "Failed to create program execution environment",
+    "Program failed to complete",
+    "Program failed to compile",
+    "Account is immutable",
+    "Incorrect authority provided",
+    "An account does not have enough lamports to be rent-exempt",
+    "Invalid account owner",
+    "Program arithmetic overflowed",
+    "Unsupported sysvar",
+    "Provided owner is not allowed",
+    "Accounts data allocations exceeded the maximum allowed per transaction",
+    "Max accounts exceeded",
+    "Max instruction trace length exceeded",
+    "Builtin programs must consume compute units",
+    "Failed to serialize or deserialize account data",
+]
+
+/// What the log says of it.
+pub fn Wrong.text(w: Wrong) -> str {
+    if w.number == CUSTOM {
+        let out: Vec<u8> = []
+        out.push_str("custom program error: 0x")
+        push_hex(mut out, w.code.to_u64())
+        return Vec.into_str(move out) ?? ""
+    }
+    let i = w.number.to_u64()
+    if i < 53 { WRONG_WORDS[i] } else { "" }
+}
+
+/// `x` in hexadecimal, without zeros in front.
+priv fn push_hex(mut out: Vec<u8>, x: u64) {
+    let shift: u64 = 60
+    while shift > 0 && x >> shift == 0 { shift -= 4 }
+    while true {
+        out.push(b"0123456789abcdef"[(x >> shift) & 15])
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+/// What the number that a program ended with means. Its own errors are below 2^32, Solana's above.
+pub fn wrong_from(status: u64) -> Wrong {
+    if status >> 32 == 0 { return custom(status.to_u32()) }
+    if status & 0xffff_ffff != 0 { return INVALID_ERROR }
+    let known: [u8; 27] = [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 19, 22, 33, 34, 52, 43, 46, 47, 48, 35, 50, 51, 44, 45, 41, 42]
+    let i = status >> 32
+    if i == 1 { return custom(0) }
+    if i > 26 { return INVALID_ERROR }
+    wrong(known[i])
+}
+
+/// Why a transaction as a whole did not go through.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// It never ran: Solana's number for the reason.
+    Transaction { number: u8 }
+    /// The instruction `index` failed.
+    Instruction { index: u64, why: Wrong }
+    /// Two settings of the same kind; `index` is the second one's instruction.
+    TwoSettings { index: u64 }
+    /// The account `index` is left with less than its rent.
+    Rent { index: u64 }
+    /// It names a lookup table that we do not know, so nobody can say what it does.
+    Unknown
+}
+
+pub const LOADED_TWICE: Refusal = Refusal.Transaction { number: 1 }
+pub const NO_PAYER: Refusal = Refusal.Transaction { number: 2 }
+pub const PROGRAM_MISSING: Refusal = Refusal.Transaction { number: 3 }
+pub const FEE_TOO_HIGH: Refusal = Refusal.Transaction { number: 4 }
+pub const BAD_PAYER: Refusal = Refusal.Transaction { number: 5 }
+pub const NOT_A_PROGRAM: Refusal = Refusal.Transaction { number: 12 }
+pub const MALFORMED: Refusal = Refusal.Transaction { number: 13 }
+pub const TOO_MANY_LOCKS: Refusal = Refusal.Transaction { number: 21 }
+pub const TABLE_MISSING: Refusal = Refusal.Transaction { number: 22 }
+pub const TABLE_OWNER: Refusal = Refusal.Transaction { number: 23 }
+pub const TABLE_DATA: Refusal = Refusal.Transaction { number: 24 }
+pub const TABLE_INDEX: Refusal = Refusal.Transaction { number: 25 }
+pub const LOADED_TOO_MUCH: Refusal = Refusal.Transaction { number: 29 }
+pub const BAD_LIMIT: Refusal = Refusal.Transaction { number: 31 }
+
+/// A flag as a byte.
+priv fn bit(yes: bool) -> u8 { if yes { 1 } else { 0 } }

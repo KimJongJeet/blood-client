@@ -1,0 +1,628 @@
+/// Runs recorded transactions and compares: with what LiteSVM made of them (`trace.mjs` wrote that down), or with the chain's prices.
+namespace svm
+
+/// A trade as pump.fun tells it, with what its curve reckons with afterwards.
+@derive(Copy, Eq)
+pub struct Trade { mint: Key, sol: u64, tokens: u64, buy: bool, virtual_sol: u64, virtual_tokens: u64 }
+
+/// The eight bytes by which Anchor's programs tell something, and the eight that name pump.fun's trade.
+priv const TRADE_TAG: [u8; 16] = [0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d, 0xbd, 0xdb, 0x7f, 0xd3, 0x4e, 0xe6, 0x61, 0xee]
+
+/// The trade that an event tells of, if it does.
+pub fn read_trade(data: [u8]) -> Option<Trade> {
+    if data.len() < 121 || !std.bytes.eq(data[0..16], TRADE_TAG) { return .None }
+    .Some(Trade {
+        mint: key_at(data, 16), sol: std.bytes.load_u64_le(data, 48), tokens: std.bytes.load_u64_le(data, 56), buy: data[64] == 1,
+        virtual_sol: std.bytes.load_u64_le(data, 105), virtual_tokens: std.bytes.load_u64_le(data, 113),
+    })
+}
+
+/// A recorded transaction, what LiteSVM made of it, and the trades that the chain saw in it.
+priv struct Recorded {
+    slot: u64
+    time: u64
+    /// Whether it failed on the chain.
+    failed: bool
+    raw: Vec<u8>
+    writable: Vec<Key>
+    readable: Vec<Key>
+    outcome: str
+    units: u64
+    log: Vec<u8>
+    told: Vec<Vec<u8>>
+    after: Vec<(Key, Option<Account>)>
+    trades: Vec<Trade>
+}
+
+priv fn read_piece(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let length = r.u32_le()?.to_u64()
+    .Some(r.take(length)?.to_vec())
+}
+
+priv fn read_recorded(mut r: std.bytes.Reader) -> Option<Recorded> {
+    let slot = r.u64_le()?
+    let time = r.u64_le()?
+    let failed = r.u8()? == 1
+    let raw = read_piece(mut r)?
+    let writables = r.u16_le()?
+    let readables = r.u16_le()?
+    let writable: Vec<Key> = []
+    let readable: Vec<Key> = []
+    for _ in 0..writables { writable.push(key_at(r.take(32)?, 0)) }
+    for _ in 0..readables { readable.push(key_at(r.take(32)?, 0)) }
+    let outcome = Vec.into_str(read_piece(mut r)?) ?? "?"
+    let units = r.u64_le()?
+    let log = read_piece(mut r)?
+    let told: Vec<Vec<u8>> = []
+    for _ in 0..r.u8()? { told.push(read_piece(mut r)?) }
+    let after: Vec<(Key, Option<Account>)> = []
+    for _ in 0..r.u16_le()? {
+        if r.u8()? == 1 {
+            let (key, account) = read_account(mut r)?
+            after.push((key, .Some(move account)))
+        } else {
+            after.push((key_at(r.take(32)?, 0), .None))
+        }
+    }
+    let trades: Vec<Trade> = []
+    for _ in 0..r.u8()? {
+        let mint = key_at(r.take(32)?, 0)
+        let sol = r.u64_le()?
+        let tokens = r.u64_le()?
+        let buy = r.u8()? == 1
+        trades.push(Trade { mint, sol, tokens, buy, virtual_sol: r.u64_le()?, virtual_tokens: r.u64_le()? })
+    }
+    .Some(Recorded {
+        slot, time, failed, raw: move raw, writable: move writable, readable: move readable, outcome: move outcome, units, log: move log,
+        told: move told, after: move after, trades: move trades,
+    })
+}
+
+/// The hash that LiteSVM takes for the last block's, from the first transaction to the last.
+priv const LITE_HASH: Key = key("CmpNeggWJ4JaWJeJ8YKN1Zypmk7uvQq3PECGUCAEMbky")
+
+/// How a transaction ended, in the words of `trace.mjs`.
+priv fn Outcome.word(o: Outcome) -> str {
+    match o.refusal {
+        .None => "ok",
+        .Some(why) => match why {
+            .Transaction { number } => "transaction $number",
+            .Instruction { index, why } => if why.number == CUSTOM { "instruction $index custom ${why.code}" } else { "instruction $index ${why.number}" },
+            .TwoSettings { index } => "TransactionErrorDuplicateInstruction $index",
+            .Rent { index } => "TransactionErrorInsufficientFundsForRent $index",
+            .Unknown => "unknown",
+        },
+    }
+}
+
+/// Counts how often each thing was seen.
+priv struct Tally { seen: std.Map<str, u64> }
+
+priv fn Tally.new() -> Tally { Tally { seen: std.Map.new<str, u64>() } }
+
+priv fn Tally.add(mut t: Tally, what: str) {
+    let before = t.seen.lookup_str(what) ?? 0
+    t.seen.insert(what.clone(), before + 1)
+}
+
+/// The most frequent ones, a line for each.
+priv fn Tally.text(t: Tally, most: u64) -> str {
+    let list: Vec<(u64, str)> = []
+    for name in t.seen.keys() { list.push((t.seen.lookup_str(name) ?? 0, name.clone())) }
+    list.sort_by(|a, b| std.Ord.cmp(b.0, a.0))
+    let out: Vec<u8> = []
+    for i in 0..less(list.len(), most) { out.push_str("  ${list[i].0}  ${list[i].1}\n") }
+    Vec.into_str(move out) ?? ""
+}
+
+priv fn first_word(text: str) -> str {
+    let bytes: [u8] = text
+    let to: u64 = 0
+    while to < bytes.len() && bytes[to] != ' ' { to += 1 }
+    Vec.into_str(bytes[0..to].to_vec()) ?? ""
+}
+
+/// The first line in which two logs differ, both ways.
+priv fn first_difference(theirs: [u8], ours: [u8]) -> str {
+    let i: u64 = 0
+    let line: u64 = 0
+    while i < theirs.len() && i < ours.len() && theirs[i] == ours[i] {
+        i += 1
+        if theirs[i - 1] == '\n' { line = i }
+    }
+    if i == theirs.len() && i == ours.len() { return "" }
+    "theirs: ${row_at(theirs, line)} | ours: ${row_at(ours, line)}"
+}
+
+priv fn row_at(text: [u8], from: u64) -> str {
+    let to = less(from, text.len())
+    while to < text.len() && text[to] != '\n' && to - from < 160 { to += 1 }
+    Vec.into_str(text[less(from, text.len())..to].to_vec()) ?? "?"
+}
+
+/// A bank with the accounts of a world, ready to run what was recorded.
+priv fn open_bank(world: [u8]) -> Bank fails { BadSeed } {
+    let store = Store.new(std.crypto.SipKey.from_bytes([7; 16]))
+    store.sow(world)?
+    let watched: Vec<Key> = [PUMP]
+    Bank.new(move store, move watched)
+}
+
+/// Runs what was recorded and lists what differs. With `resync` the store takes over LiteSVM's accounts after each transaction, so
+/// that one difference does not lead to the next. `show` is the number of a transaction whose logs are written out.
+priv fn compare(world: [u8], trace: [u8], resync: bool, show: u64) -> str fails { BadSeed } {
+    let bank = open_bank(world)?
+    bank.logging = true
+    bank.log_most = 1_000_000
+    bank.generous = false
+    bank.patience = 0
+    let r = std.bytes.Reader.new(trace)
+    let _ = r.skip(12)
+    let count = r.u32_le() ?? 0
+    let outcomes = Tally.new()
+    let units = Tally.new()
+    let logs = Tally.new()
+    let accounts = Tally.new()
+    let out: Vec<u8> = []
+    let (ran, same, through, same_units, same_log, same_told, same_accounts) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    for i in 0..count {
+        let one = read_recorded(mut r) ?? fail BadSeed { at: r.pos() }
+        if one.outcome == "skipped" || one.outcome.starts_with("threw") { continue }
+        ran += 1
+        bank.enter(one.slot, one.time, LITE_HASH)
+        // As in `trace.mjs`: whoever signs and has nothing gets 1,000 SOL.
+        if read_transaction(one.raw) is .Some(t) {
+            for k in 0..t.signers {
+                if bank.store.balance(t.keys[k]) == 0 {
+                    bank.store.put(t.keys[k], Account { owner: SYSTEM, lamports: RICHES, data: [], executable: false })
+                }
+            }
+        }
+        let o = bank.run_with(one.raw, one.writable, one.readable)
+        let word = o.word()
+        let agree = word == one.outcome || one.outcome.starts_with("Transaction") && first_word(one.outcome) == first_word(word)
+        if agree { same += 1 } else {
+            outcomes.add("theirs: ${one.outcome} | ours: $word")
+            if out.len() < 4000 { out.push_str("#$i theirs: ${one.outcome} ${one.units} | ours: $word ${o.units} | ${first_difference(one.log, o.log)}\n") }
+        }
+        if one.outcome == "ok" && word == "ok" {
+            through += 1
+            if one.units == o.units { same_units += 1 } else { units.add("theirs - ours: ${one.units.to_i64() - o.units.to_i64()}") }
+            let told: Vec<Vec<u8>> = []
+            for e in o.events { if read_trade(e.data) is .Some { told.push(e.data.clone()) } }
+            let alike = told.len() == one.told.len()
+            if alike { for k in 0..told.len() { if !std.bytes.eq(told[k], one.told[k]) { alike = false } } }
+            if alike { same_told += 1 }
+        }
+        let difference = first_difference(one.log, o.log)
+        if difference == "" { same_log += 1 } else if agree { logs.add(difference) }
+        if i == show {
+            out.push_str("=== theirs: ${one.outcome} ${one.units}\n")
+            out.push_bytes(one.log)
+            out.push_str("\n=== ours: $word ${o.units}\n")
+            out.push_bytes(o.log)
+            out.push_str("\n")
+        }
+        let fine = true
+        for (key, theirs) in one.after {
+            let mine = bank.store.account(key)
+            let what = account_difference(theirs, mine)
+            if what != "" { fine = false; if agree { accounts.add("$what ${if i == show { key.text() } else { "" }}") } }
+            if resync {
+                match theirs {
+                    .Some(a) => if what != "" { bank.store.put(key, a.clone()) },
+                    .None => if what != "" { bank.store.remove(key) },
+                }
+            }
+        }
+        if fine { same_accounts += 1 }
+    }
+    out.push_str("ran $ran, same outcome $same (${percent(same, ran)}), same log $same_log, same accounts $same_accounts (${percent(same_accounts, ran)})\n")
+    out.push_str("both went through $through, same units $same_units (${percent(same_units, through)}), same trades told $same_told (${percent(same_told, through)})\n")
+    out.push_str("outcomes that differ:\n${outcomes.text(40)}units that differ:\n${units.text(12)}logs that differ although the outcome is the same:\n${logs.text(25)}accounts that differ although the outcome is the same:\n${accounts.text(12)}")
+    Vec.into_str(move out) ?? "?"
+}
+
+priv fn percent(part: u64, whole: u64) -> str {
+    if whole == 0 { return "-" }
+    let points = part * 100_000 / whole
+    let rest = points % 1000
+    "${points / 1000}.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest%"
+}
+
+priv fn account_difference(theirs: Option<Account>, ours: Option<Account>) -> str {
+    let empty = Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
+    let a = if theirs is .Some(x) { x.clone() } else { empty.clone() }
+    let b = if ours is .Some(x) { x.clone() } else { empty.clone() }
+    if a.lamports == 0 && b.lamports == 0 { return "" }
+    if a.lamports != b.lamports { return if a.lamports == 0 { "only ours is there" } else if b.lamports == 0 { "only theirs is there" } else { "lamports" } }
+    if a.owner != b.owner { return "owner" }
+    if !std.bytes.eq(a.data, b.data) { return if a.data.len() != b.data.len() { "length" } else { "data" } }
+    ""
+}
+
+/// What a pump.fun coin costs, in lamports for the smallest part of a coin.
+priv fn Trade.price(t: Trade) -> f64 { t.virtual_sol.to_f64() / t.virtual_tokens.to_f64() }
+
+/// The last line of a log that tells of a failure, without numbers that change from one transaction to the next.
+priv fn last_failure(log: [u8]) -> str {
+    let found: str = "no log"
+    let from: u64 = 0
+    while from < log.len() {
+        let line = row_at(log, from)
+        if line.contains("failed: ") { found = line.clone() }
+        while from < log.len() && log[from] != '\n' { from += 1 }
+        from += 1
+    }
+    found
+}
+
+/// What `prices` is asked for.
+@derive(Copy)
+priv struct Way { list: bool, each: bool, fresh: bool, seeded: bool, strict: bool, late: u64, show: u64 }
+
+/// Forgets what was made since the seed, as if the node began only now, but for some of what belongs to coins on their curves: with `keep` 1 the
+/// curves and their vaults, with 2 the coins themselves as well, with 3 all but what belongs to wallets that sign, with 4 everything. Gives how many accounts it
+/// forgot.
+priv fn Store.forget_made(mut s: Store, trace: [u8], keep: u64) -> u64 {
+    let signers = std.Map.new<Key, bool>()
+    let r = std.bytes.Reader.new(trace)
+    let _ = r.skip(12)
+    for _ in 0..r.u32_le() ?? 0 {
+        let .Some(one) = read_recorded(mut r) else { break }
+        let .Some(t) = read_transaction(one.raw) else { continue }
+        for k in 0..t.signers { let _ = signers.insert(t.keys[k], true) }
+    }
+    let curves = std.Map.new<Key, bool>()
+    for i in 0..s.kept.len() {
+        if s.kept[i].account.owner != PUMP || s.kept[i].account.data.len() <= 100 { continue }
+        let _ = curves.insert(s.kept[i].key, true)
+        // What is left of them came with a seed, as far as the bank can see.
+        if keep < 4 { s.kept[i].used = FOREVER }
+    }
+    let gone: u64 = 0
+    for i in 0..s.kept.len() {
+        if keep >= 4 || s.kept[i].used == FOREVER { continue }
+        let (key, owner) = (s.kept[i].key, s.kept[i].account.owner)
+        if curves.contains(key) { continue }
+        let holding = read_holding(owner, s.kept[i].account.data)
+        if holding is .Some(h) { if curves.contains(h.1) { continue } }
+        if keep >= 2 && holding is .None && (owner == TOKEN || owner == TOKEN_2022) { continue }
+        if keep >= 3 {
+            if holding is .Some(h) { if !signers.contains(h.1) { continue } } else if owner != SYSTEM { continue }
+        }
+        s.remove(key)
+        gone += 1
+    }
+    gone
+}
+
+/// Forgets every account, but for programs, that only one wallet uses in what was recorded. With `state` it keeps what other programs than
+/// pump.fun and the token programs own, like the settings of trading bots. Gives how many it forgot.
+priv fn Store.forget_wallets(mut s: Store, trace: [u8], state: bool) -> u64 {
+    let r = std.bytes.Reader.new(trace)
+    let _ = r.skip(12)
+    let count = r.u32_le() ?? 0
+    let users = std.Map.new<Key, (Key, Key, bool)>()
+    for _ in 0..count {
+        let .Some(one) = read_recorded(mut r) else { break }
+        let .Some(t) = read_transaction(one.raw) else { continue }
+        t.lend(one.writable, one.readable)
+        // Some wallets pay the fees of others: whoever signs last is the one who trades.
+        let (payer, user) = (t.keys[0], t.keys[t.signers - 1])
+        for key in t.keys {
+            let was = users.lookup(key) ?? (payer, user, true)
+            let _ = users.insert(key, (was.0, was.1, was.2 && was.0 == payer && was.1 == user))
+        }
+    }
+    let gone: u64 = 0
+    for key in users.keys() {
+        let alone = users.lookup(key) ?? (SYSTEM, SYSTEM, false)
+        let place = s.place(key)
+        if !alone.2 || place == NO_PLACE { continue }
+        let owner = s.kept[place].account.owner
+        if s.kept[place].account.executable || owner == SYSVAR || owner.loads() || owner == NATIVE_LOADER { continue }
+        if state && owner != SYSTEM && owner != TOKEN && owner != TOKEN_2022 && owner != PUMP { continue }
+        s.remove(key)
+        gone += 1
+    }
+    gone
+}
+
+/// Runs what was recorded from nothing but the world at the start, and compares our prices with those that the chain told of.
+/// `list` writes down every transaction that ended differently. With `each` every trade is looked at by itself: after a transaction the
+/// coin's curve is set to what the chain told of it. With `fresh` the store knows nothing that only one wallet uses, with
+/// `seeded` nothing that a wallet has, but the state of all programs: like that of a node which has just started with a good seed.
+priv fn prices(world: [u8], trace: [u8], way: Way) -> str fails { BadSeed } {
+    let bank = open_bank(world)?
+    let gone = if way.fresh || way.seeded { bank.store.forget_wallets(trace, way.seeded) } else { 0 }
+    let (list, each, show) = (way.list, way.each, way.show)
+    bank.generous = !way.strict
+    bank.patience = 0
+    bank.logging = true
+    bank.log_most = 1_000_000
+    let r = std.bytes.Reader.new(trace)
+    let _ = r.skip(12)
+    let count = r.u32_le() ?? 0
+    let ours = std.Map.new<Key, f64>()
+    let errors: Vec<f64> = []
+    let last = std.Map.new<Key, (u64, f64)>()
+    let (ran, traded, both, only_theirs, only_ours, exact, units, doubts) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let (agree, went, theirs_only, ours_only) = (0u64, 0u64, 0u64, 0u64)
+    let trust = Tally.new()
+    let silent = Tally.new()
+    let why = Tally.new()
+    let ghosts = Tally.new()
+    let out: Vec<u8> = []
+    for i in 0..count {
+        let one = read_recorded(mut r) ?? fail BadSeed { at: r.pos() }
+        bank.enter(one.slot, one.time, block_hash(one.slot))
+        if way.late > 0 && i == count / 2 {
+            gone = bank.store.forget_made(trace, way.late)
+            errors.clear()
+            ran = 0; traded = 0; both = 0; only_theirs = 0; only_ours = 0; exact = 0; units = 0; doubts = 0
+            agree = 0; went = 0; theirs_only = 0; ours_only = 0
+            trust = Tally.new(); silent = Tally.new(); why = Tally.new(); ghosts = Tally.new()
+        }
+        let o = bank.run_with(one.raw, one.writable, one.readable)
+        ran += 1
+        units += o.units
+        if i == show { out.push_str("=== ${o.word()} ${o.units}\n"); out.push_bytes(o.log); out.push_str("\n===\n") }
+        if o.doubt { doubts += 1 }
+        let through = o.refusal is .None
+        if through == !one.failed { agree += 1 }
+        if through && !one.failed { went += 1 } else if through { ours_only += 1 } else if !one.failed { theirs_only += 1 }
+        trust.add("${if through { "went through" } else { "failed" }} ${if o.doubt { "with" } else { "without" }} doubt, on the chain it ${if one.failed { "failed" } else { "went through" }}")
+        if !through && !one.failed && one.trades.len() == 0 { silent.add(if o.log.len() > 0 { last_failure(o.log) } else { o.word() }) }
+        let mine: Vec<Trade> = []
+        for e in o.events { if read_trade(e.data) is .Some(t) { mine.push(t) } }
+        if one.trades.len() > 0 {
+            traded += 1
+            if mine.len() > 0 {
+                both += 1
+                if mine[0].sol == one.trades[0].sol && mine[0].tokens == one.trades[0].tokens { exact += 1 } else if list {
+                    let (a, b) = (one.trades[0], mine[0])
+                    out.push_str("#$i ${a.mint.text()} another amount: theirs ${a.sol} ${a.tokens} buy ${a.buy}, ours ${b.sol} ${b.tokens} (doubt ${o.doubt})\n")
+                }
+            } else {
+                only_theirs += 1
+                let reason = if o.log.len() > 0 { last_failure(o.log) } else { o.word() }
+                why.add(reason)
+                if list { out.push_str("#$i ${one.trades[0].mint.text()} theirs only (${if one.trades[0].buy { "+" } else { "-" }}${one.trades[0].sol / 1_000_000}): $reason (doubt ${o.doubt})\n") }
+            }
+        } else if mine.len() > 0 {
+            only_ours += 1
+            ghosts.add(if one.failed { "failed on the chain" } else { "another coin" })
+            if list { out.push_str("#$i ${mine[0].mint.text()} ours only (${if mine[0].buy { "+" } else { "-" }}${mine[0].sol / 1_000_000}): ${if one.failed { "failed on the chain" } else { "another coin" }} (doubt ${o.doubt})\n") }
+        }
+        for t in mine { let _ = ours.insert(t.mint, t.price()) }
+        if each { for t in one.trades { bank.store.set_curve(t) } }
+        for t in one.trades {
+            let .Some(p) = ours.lookup(t.mint) else { continue }
+            let off = p / t.price() - 1.0
+            errors.push(if off < 0.0 { 0.0 - off } else { off })
+            if list { out.push_str("@$i ${t.mint.text()} ${hundredths(off)}\n") }
+            let before = last.lookup(t.mint) ?? (0, 0.0)
+            let _ = last.insert(t.mint, (before.0 + 1, off))
+        }
+    }
+    errors.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let right: u64 = 0
+    for e in errors { if e < 0.000000001 { right += 1 } }
+    if way.fresh || way.seeded { out.push_str("without $gone accounts that only one wallet uses\n") }
+    if way.late > 0 { out.push_str("the second half, after $gone accounts were forgotten\n") }
+    out.push_str("ran $ran, $doubts of them with doubt, ${units / ran} units each; the store ends with ${bank.store.len()} accounts\n")
+    out.push_str("ended as on the chain $agree (${percent(agree, ran)}): both went through $went, only the chain $theirs_only, only ours $ours_only\n")
+    out.push_str("traded $traded: in both $both, only on the chain $only_theirs, only in ours $only_ours; exact $exact\n")
+    out.push_str("price error: median ${at_share(errors, 50)}, p75 ${at_share(errors, 75)}, p90 ${at_share(errors, 90)}, p95 ${at_share(errors, 95)}, p99 ${at_share(errors, 99)}; exactly right $right of ${errors.len()}\n")
+    out.push_str("how much doubt is worth:\n${trust.text(8)}")
+    out.push_str("why we failed where the chain went through without a trade:\n${silent.text(25)}")
+    out.push_str("why we failed where the chain did not:\n${why.text(40)}trades that only we saw:\n${ghosts.text(5)}at the end:")
+    for mint in last.keys() {
+        let (n, off) = last.lookup(mint) ?? (0, 0.0)
+        out.push_str(" ${mint.text()[0..6]} $n ${hundredths(off)}%")
+    }
+    out.push_str("\n")
+    Vec.into_str(move out) ?? "?"
+}
+
+/// How fast recorded transactions run from the world at the start, without a log: first all of them, then the slowest ones by themselves.
+priv fn bench(world: [u8], trace: [u8], strict: bool) -> str fails { BadSeed } {
+    let begin = std.perf.now_ns()
+    let bank = open_bank(world)?
+    let sown = std.perf.now_ns()
+    let (allocs, copies) = (std.perf.heap_allocs(), std.perf.buffer_copies())
+    bank.patience = 0
+    bank.generous = !strict
+    let r = std.bytes.Reader.new(trace)
+    let _ = r.skip(12)
+    let count = r.u32_le() ?? 0
+    let took: Vec<u64> = Vec.with_capacity<u64>(count.to_u64())
+    let (all, units, went) = (0u64, 0u64, 0u64)
+    for _ in 0..count {
+        let one = read_recorded(mut r) ?? fail BadSeed { at: r.pos() }
+        let start = std.perf.now_ns()
+        bank.enter(one.slot, one.time, block_hash(one.slot))
+        let o = bank.run_with(one.raw, one.writable, one.readable)
+        let time = std.perf.now_ns() - start
+        took.push(time)
+        all += time
+        units += o.units
+        if o.refusal is .None { went += 1 }
+    }
+    took.sort_by(|a, b| std.Ord.cmp(a, b))
+    let n = took.len()
+    if n == 0 || all == 0 { return "nothing to run\n" }
+    let out: Vec<u8> = []
+    out.push_str("the world took ${(sown - begin) / 1000} us to read\n")
+    out.push_str("$n transactions in ${all / 1000} us, $went went through: ${n * 1_000_000_000 / all} a second, ${units / n} units each, ${units * 1000 / all} million units a second\n")
+    out.push_str("one takes ${all / n / 1000} us; median ${took[n / 2] / 1000}, p90 ${took[n * 90 / 100] / 1000}, p99 ${took[n * 99 / 100] / 1000}, longest ${took[n - 1] / 1000} us\n")
+    out.push_str("programs read ${bank.store.ready()}, accounts at the end ${bank.store.len()}, memory at the most ${(std.perf.peak_rss_bytes() ?? 0) / 1_048_576} MB, of which ${(world.len() + trace.len()) / 1_048_576} MB are the files\n")
+    out.push_str("for each transaction ${(std.perf.heap_allocs() - allocs) / n} allocations and ${(std.perf.buffer_copies() - copies) / n} copies, the reading of the file included\n")
+    Vec.into_str(move out) ?? "?"
+}
+
+/// Runs the recorded transaction `number` once for each of its accounts as if the store did not know that one, and writes down what comes of
+/// it: that tells what a seed has to have for a trade like this.
+priv fn without(world: [u8], trace: [u8], number: u64) -> str fails { BadSeed } {
+    let bank = open_bank(world)?
+    bank.watched.push(key("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"))
+    bank.patience = 0
+    let r = std.bytes.Reader.new(trace)
+    let _ = r.skip(12)
+    let count = r.u32_le() ?? 0
+    let out: Vec<u8> = []
+    for i in 0..count {
+        let one = read_recorded(mut r) ?? fail BadSeed { at: r.pos() }
+        bank.enter(one.slot, one.time, block_hash(one.slot))
+        if i.to_u64() < number { let _ = bank.run_with(one.raw, one.writable, one.readable); continue }
+        let .Some(t) = read_transaction(one.raw) else { break }
+        t.lend(one.writable, one.readable)
+        let saved: Vec<(Key, Option<Account>)> = []
+        for key in t.keys { saved.push((key, bank.store.account(key))) }
+        let whole: Vec<u8> = []
+        for k in 0..saved.len() + 1 {
+            if k > 0 {
+                let (id, was) = (saved[k - 1].0, saved[k - 1].1.clone())
+                let .Some(account) = was else { out.push_str("  ${id.text()} the store does not know anyway\n"); continue }
+                bank.store.remove(id)
+                out.push_str("  ${id.text()} of ${account.owner.text()[0..8]}, ${account.data.len()} bytes: ")
+            }
+            let o = bank.run_with(one.raw, one.writable, one.readable)
+            let told: Vec<u8> = []
+            for e in o.events { told.push_bytes(e.data) }
+            if k == 0 {
+                out.push_str("#$i, on the chain it ${if one.failed { "failed" } else { "went through" }}: ${o.word()}, ${o.units} units, ${o.events.len()} events\n")
+                for e in o.events { out.push_str("  told ${std.enc.hex_str(e.data)}\n") }
+                for h in o.holdings { out.push_str("  ${h.account.text()} of ${h.owner.text()}, coin ${h.mint.text()}: ${h.before} -> ${h.after}\n") }
+                out.push_str("without\n")
+                whole = move told
+            } else {
+                out.push_str(if o.refusal is .Some { "FAILS, ${o.word()}" } else if std.bytes.eq(told, whole) { "all the same" } else { "GOES THROUGH OTHERWISE" })
+                out.push_str("\n")
+            }
+            for (id, was) in saved { match was { .Some(a) => bank.store.put(id, a.clone()), .None => bank.store.remove(id) } }
+        }
+        break
+    }
+    Vec.into_str(move out) ?? "?"
+}
+
+/// Numbers that look like chance, always the same ones.
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state + 0x9e37_79b9_7f4a_7c15
+    let x = d.state
+    x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11eb
+    (x ^ (x >> 31)) % sides
+}
+
+/// A number at the edge of something.
+priv fn Dice.edge(mut d: Dice) -> u64 {
+    match d.roll(8) {
+        0 => 0, 1 => 1, 2 => std.u64.MAX, 3 => std.u64.MAX - d.roll(64), 4 => 1 << d.roll(64), 5 => (1u64 << 63) - 1, 6 => d.roll(65_536), _ => d.roll(std.u64.MAX),
+    }
+}
+
+/// Breaks something in `bytes`, not before `from`.
+priv fn Dice.strike(mut d: Dice, mut bytes: Vec<u8>, from: u64) {
+    if bytes.len() <= from { return }
+    let at = from + d.roll(bytes.len() - from)
+    match d.roll(8) {
+        0 => bytes[at] = 0,
+        1 => bytes[at] = 255,
+        2 => bytes[at] = bytes[at] ^ (1u8 << d.roll(8).to_u8()),
+        3 => bytes[at] = d.roll(256).to_u8(),
+        4 => bytes.truncate(at),
+        5 => { for _ in 0..d.roll(40) { bytes.push(d.roll(256).to_u8()) } },
+        _ => if at + 8 <= bytes.len() { bytes.put_u64_le(at, d.edge()) },
+    }
+}
+
+/// Runs what was recorded with something broken in it, `rounds` times each: in the transaction, or in the accounts that it names. What comes
+/// out does not matter. What matters is that the process is still there at the end, how long the slowest took, and that no SOL was made
+/// out of nothing.
+priv fn shake(world: [u8], trace: [u8], rounds: u64, seed: u64) -> str fails { BadSeed } {
+    let bank = open_bank(world)?
+    let dice = Dice { state: seed }
+    bank.patience = 0
+    let r = std.bytes.Reader.new(trace)
+    let _ = r.skip(12)
+    let count = r.u32_le() ?? 0
+    let ends = Tally.new()
+    let (ran, longest) = (0u64, 0u64)
+    for i in 0..count {
+        let one = read_recorded(mut r) ?? fail BadSeed { at: r.pos() }
+        bank.enter(one.slot, one.time, block_hash(one.slot))
+        let .Some(t) = read_transaction(one.raw) else { continue }
+        t.lend(one.writable, one.readable)
+        for _ in 0..rounds {
+            let raw = one.raw.clone()
+            let from = if raw[0] == 0x81 { 0 } else { 1 + raw[0].to_u64() * 64 }
+            for _ in 0..dice.roll(4) { dice.strike(mut raw, if dice.roll(50) == 0 { 0 } else { from }) }
+            let saved: Vec<(Key, Account)> = []
+            for _ in 0..dice.roll(4) {
+                let key = t.keys[dice.roll(t.keys.len())]
+                let place = bank.store.place(key)
+                if place == NO_PLACE || bank.store.kept[place].account.executable || bank.store.kept[place].account.owner.loads() { continue }
+                saved.push((key, bank.store.kept[place].account.clone()))
+                let broken = bank.store.kept[place].account.clone()
+                for _ in 0..1 + dice.roll(3) { dice.strike(mut broken.data, 0) }
+                if dice.roll(4) == 0 { broken.lamports = dice.edge() }
+                if dice.roll(16) == 0 { broken.owner = t.keys[dice.roll(t.keys.len())] }
+                bank.store.put(key, move broken)
+            }
+            bank.logging = dice.roll(4) == 0
+            let start = std.perf.now_ns()
+            let o = bank.run_with(raw, one.writable, one.readable)
+            longest = more(longest, std.perf.now_ns() - start)
+            ran += 1
+            ends.add(match o.refusal { .None => "went through", .Some(why) => match why { .Instruction { index: _, why } => why.text(), _ => "refused" } })
+            // The first copy of an account is the one that was not broken.
+            saved.reverse()
+            for (key, account) in move saved { bank.store.put(key, move account) }
+            for (key, theirs) in one.after { match theirs { .Some(a) => bank.store.put(key, a.clone()), .None => bank.store.remove(key) } }
+        }
+    }
+    let out: Vec<u8> = []
+    out.push_str("$ran broken ones, and nothing stopped; the longest took ${longest / 1000} us, memory at the most ${(std.perf.peak_rss_bytes() ?? 0) / 1_048_576} MB, the store ends with ${bank.store.len()} accounts, ${bank.store.weight / 1_048_576} MB in them, and ${bank.store.ready()} programs\n${ends.text(30)}")
+    Vec.into_str(move out) ?? "?"
+}
+
+/// Sets a coin's curve to what a trade left behind.
+priv fn Store.set_curve(mut s: Store, t: Trade) {
+    let place = s.place(curve_of(t.mint))
+    if place == NO_PLACE || s.kept[place].account.owner != PUMP || s.kept[place].account.data.len() < 40 { return }
+    let was: [u8] = s.kept[place].account.data
+    let (tokens, sol) = (std.bytes.load_u64_le(was, 8), std.bytes.load_u64_le(was, 16))
+    // What it only reckons with never changes.
+    let more_tokens = tokens - less(tokens, std.bytes.load_u64_le(was, 24))
+    let more_sol = sol - less(sol, std.bytes.load_u64_le(was, 32))
+    s.kept[place].account.data.put_u64_le(8, t.virtual_tokens)
+    s.kept[place].account.data.put_u64_le(16, t.virtual_sol)
+    s.kept[place].account.data.put_u64_le(24, t.virtual_tokens - less(t.virtual_tokens, more_tokens))
+    s.kept[place].account.data.put_u64_le(32, t.virtual_sol - less(t.virtual_sol, more_sol))
+}
+
+/// A stand-in for the hash of the block before `slot`: another one for each slot.
+priv fn block_hash(slot: u64) -> Key {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(slot)
+    Key { bytes: std.crypto.sha256(bytes) }
+}
+
+priv fn at_share(sorted: Vec<f64>, share: u64) -> str {
+    if sorted.len() == 0 { return "-" }
+    "${hundredths(sorted[sorted.len() * share / 100])}%"
+}
+
+/// A share as a percentage with three places.
+priv fn hundredths(x: f64) -> str {
+    let below = x < 0.0
+    let points = ((if below { 0.0 - x } else { x }) * 100_000.0 + 0.5).to_u64()
+    let rest = points % 1000
+    "${if below { "-" } else { "" }}${points / 1000}.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}$rest"
+}

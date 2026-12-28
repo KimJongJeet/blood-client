@@ -1,0 +1,748 @@
+/// Reads a program: takes the file apart the way Solana's loader does, refuses what it refuses, and turns
+/// the text into the form the machine runs. All of that happens once; a run checks nothing of it again.
+namespace svm
+
+/// Why a program cannot run. Solana refuses the same ones.
+@derive(Copy, Eq, Show)
+pub enum BadProgram {
+    /// The file is not put together as the loader wants it.
+    Unreadable
+    /// It is of a version that mainnet does not run.
+    Version
+    /// The instruction at this place in the text does not pass the check.
+    Text { at: u64 }
+}
+
+/// A program that is ready to run. One for all its runs.
+pub struct Program {
+    /// Of the instructions, 0 to 3.
+    version: u64
+    /// One word for every eight bytes of the text, so that a place in the text keeps its number. A word is
+    /// Solana's own, but for its first byte, which says what to do by the numbers in `machine.blood`, and
+    /// for calls, which say where they lead. One more word stands behind the last: who gets there ran out
+    /// of the text.
+    text: Vec<u64>
+    /// Where in the text it begins.
+    entry: u64
+    /// The address of the text, for calls that find their way at run time.
+    text_at: u64
+    /// How far a call moves the frame. In versions 1 and 2 the program does that itself.
+    frame: u64
+    /// What the program can read of its own file, and the address that has.
+    data: Vec<u8>
+    data_at: u64
+}
+
+/// The number a system call goes by: the hash of its name (murmur3).
+pub fn syscall(name: str) -> u32 {
+    let bytes: [u8] = name
+    elf_hash(bytes)
+}
+
+@overflow(wrap)
+priv fn elf_hash(b: [u8]) -> u32 {
+    let h: u32 = 0
+    let at: u64 = 0
+    while at + 4 <= b.len() {
+        h = (h ^ elf_stir(std.bytes.load_u32_le(b, at))).rotate_left(13) * 5 + 0xe6546b64
+        at += 4
+    }
+    let rest: u32 = 0
+    let i = b.len()
+    while i > at {
+        i -= 1
+        rest = (rest << 8) | b[i].to_u32()
+    }
+    h = h ^ elf_stir(rest) ^ b.len().to_u32()
+    h = (h ^ (h >> 16)) * 0x85ebca6b
+    h = (h ^ (h >> 13)) * 0xc2b2ae35
+    h ^ (h >> 16)
+}
+
+@overflow(wrap)
+priv fn elf_stir(k: u32) -> u32 { (k * 0xcc9e2d51).rotate_left(15) * 0x1b873593 }
+
+/// The number of a function that stands at `place` in the text.
+priv fn elf_function(place: u64) -> u32 {
+    let b: [u8; 8] = [0u8; 8]
+    let i: u64 = 0
+    while i < 8 {
+        b[i] = (place >> (8 * i)).to_u8()
+        i += 1
+    }
+    elf_hash(b)
+}
+
+/// The most bytes the names of sections and functions may have, with the zero behind them.
+priv const SECTION_NAME: u64 = 16
+priv const FUNCTION_NAME: u64 = 64
+
+/// The hash of `entrypoint`, the only function that goes by its name.
+priv const ENTRYPOINT: u32 = 0x71e3cf81
+
+pub fn read_program(elf: [u8]) -> Program fails { BadProgram } {
+    if elf.len() < 64 { fail BadProgram.Unreadable }
+    let version = std.bytes.load_u32_le(elf, 48).to_u64()
+    if version > 3 { fail BadProgram.Version }
+    // ELF, 64 bits, little endian, first version
+    if std.bytes.load_u32_le(elf, 0) != 0x464c457f || elf[4] != 2 || elf[5] != 1 || elf[6] != 1 || elf[7] != 0 {
+        fail BadProgram.Unreadable
+    }
+    if std.bytes.load_u32_le(elf, 20) != 1 || elf_half(elf, 52)? != 64 || elf_half(elf, 54)? != 56 {
+        fail BadProgram.Unreadable
+    }
+    if version == 3 { read_strict(elf)? } else { read_lenient(elf, version)? }
+}
+
+/// `length` bytes of the file, if it has them.
+priv fn elf_part(file: [u8], at: u64, length: u64) -> [u8] fails { BadProgram } {
+    if at > file.len() || length > file.len() - at { fail BadProgram.Unreadable }
+    file[at..at + length]
+}
+
+priv fn elf_half(file: [u8], at: u64) -> u64 fails { BadProgram } {
+    std.bytes.load_u16_le(elf_part(file, at, 2)?, 0).to_u64()
+}
+
+priv fn elf_word(file: [u8], at: u64) -> u64 fails { BadProgram } {
+    std.bytes.load_u32_le(elf_part(file, at, 4)?, 0).to_u64()
+}
+
+priv fn elf_long(file: [u8], at: u64) -> u64 fails { BadProgram } {
+    std.bytes.load_u64_le(elf_part(file, at, 8)?, 0)
+}
+
+/// A sum that has to fit.
+priv fn elf_sum(a: u64, b: u64) -> u64 fails { BadProgram } {
+    if b > std.u64.MAX - a { fail BadProgram.Unreadable }
+    a + b
+}
+
+/// A sum that stops at the largest number.
+priv fn elf_most(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Whether two ranges of the file have nothing in common.
+priv fn elf_apart(a: (u64, u64), b: (u64, u64)) -> bool { a.1 <= b.0 || b.1 <= a.0 }
+
+/// Version 3: two pieces, what can be read at address 0 and the text at 4 GB, one behind the other in
+/// the file. The first may be missing. Nothing has to be put in place.
+priv fn read_strict(elf: [u8]) -> Program fails { BadProgram } {
+    let entry = elf_long(elf, 24)?
+    let count = elf_half(elf, 56)?
+    if elf_long(elf, 8)? != 0 || elf_half(elf, 18)? != 247 || elf_long(elf, 32)? != 64 || count == 0 {
+        fail BadProgram.Unreadable
+    }
+    let behind = 64 + 56 * count
+    if behind > elf.len() { fail BadProgram.Unreadable }
+    let plain = elf_word(elf, 64 + 4)? == 4
+    if plain && count < 2 { fail BadProgram.Unreadable }
+
+    let data: [u8] = elf[0..0]
+    let head: u64 = 64
+    if plain {
+        data = elf_piece(elf, head, 4, 0, behind)?
+        head += 56
+    }
+    let text = elf_piece(elf, head, 1, TEXT_AT, behind + data.len())?
+    if entry < TEXT_AT || entry % 8 != 0 || entry - TEXT_AT >= text.len() { fail BadProgram.Unreadable }
+
+    let none: Vec<u64> = Vec.new<u64>()
+    Program {
+        version: 3
+        text: elf_lower(text, 3, none.view_of())?
+        entry: (entry - TEXT_AT) / 8
+        text_at: TEXT_AT
+        frame: FRAME
+        data: data.to_vec()
+        data_at: 0
+    }
+}
+
+/// The bytes of a piece of version 3, if its head says exactly what it has to.
+priv fn elf_piece(elf: [u8], head: u64, rights: u64, address: u64, offset: u64) -> [u8] fails { BadProgram } {
+    let length = elf_long(elf, head + 32)?
+    let fits = elf_word(elf, head)? == 1 && elf_word(elf, head + 4)? == rights && elf_long(elf, head + 8)? == offset
+        && offset < elf.len() && offset % 8 == 0 && elf_long(elf, head + 16)? == address
+        && elf_long(elf, head + 24)? == address && elf_long(elf, head + 40)? == length && length % 8 == 0
+        && length < TEXT_AT
+    if !fits { fail BadProgram.Unreadable }
+    elf_part(elf, offset, length)?
+}
+
+/// One line of the table of sections.
+@derive(Copy)
+priv struct ElfSection { name: u64, kind: u64, flags: u64, address: u64, offset: u64, length: u64, readable: bool }
+
+/// Where the bytes of a section are in the file. One without bytes has none, whatever it says.
+priv fn ElfSection.bytes(s: ElfSection) -> (u64, u64) {
+    if s.kind == 8 { (0, 0) } else { (s.offset, elf_most(s.offset, s.length)) }
+}
+
+/// Whether an address lies in the section.
+priv fn ElfSection.holds(s: ElfSection, address: u64) -> bool {
+    address >= s.address && address < elf_most(s.address, s.length)
+}
+
+/// A name in a section of names, without its zero.
+priv fn elf_name(elf: [u8], names: ElfSection, at: u64, most: u64) -> [u8] fails { BadProgram } {
+    if names.kind != 3 { fail BadProgram.Unreadable }
+    let from = elf_sum(names.offset, at)?
+    let end = std.num.min(elf_sum(names.offset, names.length)?, elf_sum(from, most)?)
+    if from > end || end > elf.len() { fail BadProgram.Unreadable }
+    let zero = std.bytes.find_byte(elf, from, end, 0)
+    if zero == end { fail BadProgram.Unreadable }
+    elf[from..zero]
+}
+
+/// What the old loader puts together from the tables of a file.
+priv struct ElfOld {
+    sections: Vec<ElfSection>
+    /// The section of the text, and that of the names of functions.
+    text: ElfSection
+    names: Option<ElfSection>
+    /// Where the places to be filled in are listed, and the functions they speak of: offset and count.
+    places: (u64, u64)
+    functions: (u64, u64)
+}
+
+/// Versions 0 to 2: any file a linker writes. The addresses in it have to be put in place.
+priv fn read_lenient(elf: [u8], version: u64) -> Program fails { BadProgram } {
+    let old = elf_tables(elf)?
+    let text = old.text
+    let entry = elf_long(elf, 24)?
+    let machine = elf_half(elf, 18)?
+    if elf_half(elf, 16)? != 3 || (machine != 247 && machine != 263) { fail BadProgram.Unreadable }
+    if !text.holds(entry) || text.address > TEXT_AT { fail BadProgram.Unreadable }
+
+    let file: Vec<u8> = elf.to_vec()
+    let known: Vec<u64> = Vec.new<u64>()
+    elf_link_calls(mut file, text, mut known)?
+    elf_link_places(elf, old, mut file, mut known)?
+    if (entry - text.address) % 8 != 0 { fail BadProgram.Unreadable }
+    elf_settle(mut known, (entry - text.address) / 8)?
+
+    // What can be read stands where its addresses say, with zeros between the sections.
+    let length: u64 = 0
+    for s in old.sections {
+        if !s.readable { continue }
+        if s.address > TEXT_AT { fail BadProgram.Unreadable }
+        let (from, end) = s.bytes()
+        length = std.num.max(length, elf_most(s.address, end - from))
+    }
+    if length > elf.len() { fail BadProgram.Unreadable }
+    let data: Vec<u8> = Vec.filled<u8>(length, 0)
+    for s in old.sections {
+        if !s.readable { continue }
+        let (from, end) = s.bytes()
+
+        data.copy_from_slice(s.address, file, from, end - from)
+    }
+
+    let (from, end) = text.bytes()
+    let lowered = elf_lower(data.view_of()[text.address..text.address + (end - from)], version, known.view_of())?
+    Program {
+        version
+        text: move lowered
+        entry: (entry - text.address) / 8
+        text_at: TEXT_AT + text.address
+        frame: if version == 0 { FRAME } else { 0 }
+        data: move data
+        data_at: TEXT_AT
+    }
+}
+
+/// Reads the tables of a file of version 0 to 2.
+priv fn elf_tables(elf: [u8]) -> ElfOld fails { BadProgram } {
+    let head = (0u64, 64u64)
+    let segments = elf_table(elf, elf_long(elf, 32)?, 56 * elf_half(elf, 56)?)?
+    let count = elf_half(elf, 60)?
+    let table = elf_table(elf, elf_long(elf, 40)?, 64 * count)?
+    let naming = elf_half(elf, 62)?
+    if elf_half(elf, 58)? != 64 || naming == 0 || naming >= count { fail BadProgram.Unreadable }
+    if !elf_apart(head, segments) || !elf_apart(head, table) || !elf_apart(segments, table) {
+        fail BadProgram.Unreadable
+    }
+
+    // The pieces to load stand in the order of their addresses.
+    let floor: u64 = 0
+    let at = segments.0
+    while at < segments.1 {
+        if elf_word(elf, at)? == 1 {
+            let address = elf_long(elf, at + 16)?
+            if address < floor || elf_sum(elf_long(elf, at + 8)?, elf_long(elf, at + 32)?)? > elf.len() {
+                fail BadProgram.Unreadable
+            }
+            floor = address
+        }
+        at += 56
+    }
+
+    // The sections stand in the order of their bytes, and none reaches into another or into the tables.
+    let sections: Vec<ElfSection> = Vec.with_capacity<ElfSection>(count)
+    let behind: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let line = elf_part(elf, table.0 + 64 * i, 64)?
+        let s = ElfSection {
+            name: std.bytes.load_u32_le(line, 0).to_u64()
+            kind: std.bytes.load_u32_le(line, 4).to_u64()
+            flags: std.bytes.load_u64_le(line, 8)
+            address: std.bytes.load_u64_le(line, 16)
+            offset: std.bytes.load_u64_le(line, 24)
+            length: std.bytes.load_u64_le(line, 32)
+            readable: false
+        }
+        let end = elf_sum(s.offset, s.length)?
+        if end > elf.len() || (i == 0 && s.kind != 0) { fail BadProgram.Unreadable }
+        if s.kind != 8 {
+            let own = (s.offset, end)
+            if s.offset < behind || !elf_apart(own, head) || !elf_apart(own, segments) || !elf_apart(own, table) {
+                fail BadProgram.Unreadable
+            }
+            behind = end
+        }
+        sections.push(s)
+        i += 1
+    }
+
+    let names = sections[naming]
+    let text: Option<ElfSection> = .None
+    let functions_named: Option<ElfSection> = .None
+    let labels: (bool, bool) = (false, false)
+    i = 0
+    while i < count {
+        let s = sections[i]
+        let name = elf_name(elf, names, s.name, SECTION_NAME)?
+        if std.bytes.eq(name, b".text") {
+            if text is .Some(_) { fail BadProgram.Unreadable }
+            text = .Some(s)
+        }
+        if std.bytes.eq(name, b".dynstr") {
+            if functions_named is .Some(_) { fail BadProgram.Unreadable }
+            functions_named = .Some(s)
+        }
+        if std.bytes.eq(name, b".symtab") {
+            if labels.0 { fail BadProgram.Unreadable }
+            labels.0 = true
+        }
+        if std.bytes.eq(name, b".strtab") {
+            if labels.1 { fail BadProgram.Unreadable }
+            labels.1 = true
+        }
+        // A program has no memory of its own that lasts.
+        let writable = s.flags & 3 == 3 && std.bytes.starts_with(name, b".data") && !std.bytes.starts_with(name, b".data.rel")
+        if writable || std.bytes.starts_with(name, b".bss") { fail BadProgram.Unreadable }
+        s.readable = std.bytes.eq(name, b".text") || std.bytes.eq(name, b".rodata")
+            || std.bytes.eq(name, b".data.rel.ro") || std.bytes.eq(name, b".eh_frame")
+        sections[i] = s
+        i += 1
+    }
+    let .Some(found) = text else { fail BadProgram.Unreadable }
+
+    let listed = elf_dynamic(elf, segments, sections)?
+    ElfOld {
+        places: elf_places(elf, listed, segments, sections)?
+        functions: elf_functions(elf, listed.functions, sections)?
+        sections: move sections
+        text: found
+        names: functions_named
+    }
+}
+
+/// A table in the file: from where to where.
+priv fn elf_table(elf: [u8], at: u64, length: u64) -> (u64, u64) fails { BadProgram } {
+    let end = elf_sum(at, length)?
+    if end > elf.len() || at % 8 != 0 { fail BadProgram.Unreadable }
+    (at, end)
+}
+
+/// The lines of the dynamic table that matter: the address of the places to fill in, how many bytes they
+/// are in all and each, and the address of the functions.
+@derive(Copy)
+priv struct ElfListed { places: u64, all: u64, each: u64, functions: u64 }
+
+priv fn elf_dynamic(elf: [u8], segments: (u64, u64), sections: Vec<ElfSection>) -> ElfListed fails { BadProgram } {
+    let listed = ElfListed { places: 0, all: 0, each: 0, functions: 0 }
+    let table: Option<(u64, u64)> = .None
+    let at = segments.0
+    while at < segments.1 {
+        if elf_word(elf, at)? == 2 {
+            let offset = elf_long(elf, at + 8)?
+            let length = elf_long(elf, at + 32)?
+            // One that makes no sense counts as none.
+            if offset % 8 == 0 && length % 16 == 0 && offset <= elf.len() && length <= elf.len() - offset {
+                table = .Some((offset, offset + length))
+            }
+            break
+        }
+        at += 56
+    }
+    if table is .None {
+        for s in sections {
+            if s.kind != 6 { continue }
+            if s.length % 16 != 0 { fail BadProgram.Unreadable }
+            table = .Some(elf_table(elf, s.offset, s.length)?)
+            break
+        }
+    }
+    let .Some(lines) = table else { return listed }
+    at = lines.0
+    while at < lines.1 {
+        let value = elf_long(elf, at + 8)?
+        match elf_long(elf, at)? {
+            0 => break,
+            6 => listed.functions = value,
+            17 => listed.places = value,
+            18 => listed.all = value,
+            19 => listed.each = value,
+            _ => {},
+        }
+        at += 16
+    }
+    listed
+}
+
+/// Where the places to be filled in are listed.
+priv fn elf_places(elf: [u8], listed: ElfListed, segments: (u64, u64), sections: Vec<ElfSection>) -> (u64, u64) fails { BadProgram } {
+    if listed.places == 0 { return (0, 0) }
+    if listed.each != 16 || listed.all == 0 || listed.all % 16 != 0 { fail BadProgram.Unreadable }
+    let at = segments.0
+    while at < segments.1 {
+        let address = elf_long(elf, at + 16)?
+        let end = elf_sum(address, elf_long(elf, at + 40)?)?
+        if listed.places >= address && listed.places < end {
+            let offset = elf_sum(listed.places - address, elf_long(elf, at + 8)?)?
+            let table = elf_table(elf, offset, listed.all)?
+            return (table.0, listed.all / 16)
+        }
+        at += 56
+    }
+    // Files of older tools have it in a section and in no piece.
+    for s in sections {
+        if s.address != listed.places { continue }
+        let table = elf_table(elf, s.offset, listed.all)?
+        return (table.0, listed.all / 16)
+    }
+    fail BadProgram.Unreadable
+}
+
+/// Where the functions are listed that the places speak of.
+priv fn elf_functions(elf: [u8], address: u64, sections: Vec<ElfSection>) -> (u64, u64) fails { BadProgram } {
+    if address == 0 { return (0, 0) }
+    for s in sections {
+        if s.address != address { continue }
+        if (s.kind != 2 && s.kind != 11) || s.length % 24 != 0 { fail BadProgram.Unreadable }
+        let table = elf_table(elf, s.offset, s.length)?
+        return (table.0, s.length / 24)
+    }
+    fail BadProgram.Unreadable
+}
+
+/// Writes four bytes into the file, if it has that place.
+priv fn elf_put(mut file: Vec<u8>, at: u64, x: u32) fails { BadProgram } {
+    let _ = elf_part(file, at, 4)?
+    file.put_u32_le(at, x)
+}
+
+/// Puts a function on the list of those that can be called, by its number. A number that already means a
+/// system call is no good.
+priv fn elf_know(mut known: Vec<u64>, number: u32, place: u64) fails { BadProgram } {
+    if is_syscall(number) { fail BadProgram.Unreadable }
+    known.push((number.to_u64() << 32) | place)
+}
+
+/// Calls within the text say how far away the function is. From here on they say its number.
+priv fn elf_link_calls(mut file: Vec<u8>, text: ElfSection, mut known: Vec<u64>) fails { BadProgram } {
+    let (from, end) = text.bytes()
+    let count = (end - from) / 8
+    let i: u64 = 0
+    while i < count {
+        let word = std.bytes.load_u64_le(file, from + 8 * i)
+        let far = (word >> 32).to_u32().to_i32().to_i64()
+        if word & 0xff == 0x85 && far != -1 {
+            let place = i.to_i64() + 1 + far
+            if place < 0 || place >= count.to_i64() { fail BadProgram.Unreadable }
+            let number = elf_function(place.to_u64())
+            elf_know(mut known, number, place.to_u64())?
+            file.put_u32_le(from + 8 * i + 4, number)
+        }
+        i += 1
+    }
+}
+
+/// Fills in the places that the linker left open: addresses, which move up to 4 GB, and calls.
+priv fn elf_link_places(elf: [u8], old: ElfOld, mut file: Vec<u8>, mut known: Vec<u64>) fails { BadProgram } {
+    let (from, end) = old.text.bytes()
+    let i: u64 = 0
+    while i < old.places.1 {
+        let line = elf_part(elf, old.places.0 + 16 * i, 16)?
+        let at = std.bytes.load_u64_le(line, 0)
+        let info = std.bytes.load_u64_le(line, 8)
+        let number_at = elf_most(at, 4)
+        i += 1
+        match info & 0xffffffff {
+            1 => {
+                let f = elf_symbol(elf, old, info >> 32)?
+                let address = elf_most(std.bytes.load_u64_le(f, 8), elf_word(file, number_at)?)
+                if address < TEXT_AT { address += TEXT_AT }
+                elf_put(mut file, number_at, address.to_u32())?
+                elf_put(mut file, elf_most(number_at, 8), (address >> 32).to_u32())?
+            }
+            8 => {
+                if at >= from && at < end {
+                    let high_at = elf_most(elf_most(at, 8), 4)
+                    let address = (elf_word(file, high_at)? << 32) | elf_word(file, number_at)?
+                    if address == 0 { fail BadProgram.Unreadable }
+                    if address < TEXT_AT { address += TEXT_AT }
+                    elf_put(mut file, number_at, address.to_u32())?
+                    elf_put(mut file, high_at, (address >> 32).to_u32())?
+                } else {
+                    let address = TEXT_AT + elf_word(file, number_at)?
+                    let _ = elf_part(file, at, 8)?
+                    file.put_u64_le(at, address)
+                }
+            }
+            10 => {
+                let f = elf_symbol(elf, old, info >> 32)?
+                let .Some(names) = old.names else { fail BadProgram.Unreadable }
+                let name = elf_name(elf, names, std.bytes.load_u32_le(f, 0).to_u64(), FUNCTION_NAME)?
+                let address = std.bytes.load_u64_le(f, 8)
+                let number: u32 = elf_hash(name)
+                if f[4] & 15 == 2 && address != 0 {
+                    // One of its own functions. Without that the name is a system call's.
+                    if !old.text.holds(address) { fail BadProgram.Unreadable }
+                    let place = (address - old.text.address) / 8
+                    if !std.bytes.eq(name, b"entrypoint") { number = elf_function(place) }
+                    elf_know(mut known, number, place)?
+                }
+                elf_put(mut file, number_at, number)?
+            }
+            _ => fail BadProgram.Unreadable,
+        }
+    }
+}
+
+/// The line of a function in its table.
+priv fn elf_symbol(elf: [u8], old: ElfOld, i: u64) -> [u8] fails { BadProgram } {
+    if i >= old.functions.1 { fail BadProgram.Unreadable }
+    elf_part(elf, old.functions.0 + 24 * i, 24)?
+}
+
+/// Sorts the list of functions, so that they can be found. No number may mean two of them. The entry
+/// goes by its own name, whatever stood there before.
+priv fn elf_settle(mut known: Vec<u64>, entry: u64) fails { BadProgram } {
+    std.slice.sort_u64(mut known)
+    let i: u64 = 1
+    while i < known.len() {
+        if known[i] != known[i - 1] && known[i] >> 32 == known[i - 1] >> 32 { fail BadProgram.Unreadable }
+        i += 1
+    }
+    let own = ENTRYPOINT.to_u64()
+    known.retain(|k| k >> 32 != own)
+    known.push((own << 32) | entry)
+    std.slice.sort_u64(mut known)
+}
+
+/// The place of the function with this number.
+priv fn elf_find(known: [u64], number: u32) -> Option<u64> {
+    let from: u64 = 0
+    let end = known.len()
+    let wanted = number.to_u64() << 32
+    while from < end {
+        let middle = from + (end - from) / 2
+        if known[middle] < wanted { from = middle + 1 } else { end = middle }
+    }
+    if from < known.len() && known[from] >> 32 == number.to_u64() { .Some(known[from] & 0xffffffff) } else { .None }
+}
+
+/// Checks the text as Solana does before it lets a program run, and turns it into words for the machine.
+/// `known` has the functions that calls of version 0 to 2 can mean.
+@overflow(wrap)
+priv fn elf_lower(text: [u8], version: u64, known: [u64]) -> Vec<u64> fails { BadProgram } {
+    let count = text.len() / 8
+    if count == 0 || text.len() % 8 != 0 { fail BadProgram.Unreadable }
+    let out: Vec<u64> = Vec.with_capacity<u64>(count + 1)
+    let i: u64 = 0
+    while i < count {
+        let w = std.bytes.load_u64_le(text, 8 * i)
+        let raw = w.to_u8()
+        let d = (w >> 8) & 15
+        let s = (w >> 12) & 15
+        let number = w >> 32
+        let op = elf_operation(raw, version, number)
+        if op == NOTHING { fail BadProgram.Text { at: i } }
+
+        // Register 10 is the frame. Only stores may name it, and in versions 1 and 2 the program moves it.
+        let moves = raw == ADD64K && (version == 1 || version == 2)
+        if s > 10 || d > 10 || (d == 10 && !elf_stores(op) && !moves) { fail BadProgram.Text { at: i } }
+        if d == 10 && moves && number % 64 != 0 { fail BadProgram.Text { at: i } }
+
+        if op == LDDW {
+            // It takes two places, the second one without an operation.
+            if i + 1 == count || text[8 * i + 8] != 0 { fail BadProgram.Text { at: i } }
+            out.push(w)
+            out.push(std.bytes.load_u64_le(text, 8 * i + 8))
+            i += 2
+            continue
+        }
+        w = (w & 0xffffffffffffff00) | op.to_u64()
+        match op {
+            LSH32K | RSH32K | ARSH32K => if number >= 32 { fail BadProgram.Text { at: i } },
+            LSH64K | RSH64K | ARSH64K => if number >= 64 { fail BadProgram.Text { at: i } },
+            DIV32K | MOD32K | DIV64K | MOD64K | UDIV64K | UREM64K | SDIV32K | SDIV64K | SREM32K | SREM64K => {
+                if number == 0 { fail BadProgram.Text { at: i } }
+            }
+            CALL => w = elf_call(i, count, s, number.to_u32(), version, known),
+            CALLX => {
+                // Each version has the register in another place.
+                let r = if version < 2 { number } else if version == 2 { s } else { d }
+                if r > 9 { fail BadProgram.Text { at: i } }
+                w = CALLX.to_u64() | (r << 12)
+            }
+            _ => if elf_jumps(op) {
+                let to = i + 1 + vm_offset(w)
+                if to >= count || text[8 * to] == 0 { fail BadProgram.Text { at: i } }
+            },
+        }
+        out.push(w)
+        i += 1
+    }
+    out.push(BEHIND.to_u64())
+    out
+}
+
+/// Whether an operation writes to memory at the address in its first register.
+priv fn elf_stores(op: u8) -> bool {
+    match op {
+        ST1 | ST2 | ST4 | ST8 | ST1K | ST2K | ST4K | ST8K => true,
+        _ => false,
+    }
+}
+
+/// Whether an operation goes on somewhere else, as far away as it says.
+priv fn elf_jumps(op: u8) -> bool {
+    let kind = op & 7
+    (kind == 5 || kind == 6) && op != CALL && op != CALLX && op != EXIT
+}
+
+/// Where a call leads: into the text, to a system call, or nowhere, which is the program's end if it ever
+/// gets there.
+priv fn elf_call(i: u64, count: u64, s: u64, number: u32, version: u64, known: [u64]) -> u64 {
+    if version < 3 || s == 0 {
+        let own = pure_number(number)
+        if own != 0 { return PURE.to_u64() | (own << 32) }
+        if is_syscall(number) { return HOST.to_u64() | (number.to_u64() << 32) }
+    }
+    if version < 3 {
+        let .Some(place) = elf_find(known, number) else { return NOTHING.to_u64() }
+        return CALL.to_u64() | (place << 32)
+    }
+    let place = i.to_i64() + 1 + number.to_i32().to_i64()
+    if s != 1 || place < 0 || place >= count.to_i64() { return NOTHING.to_u64() }
+    CALL.to_u64() | (place.to_u64() << 32)
+}
+
+/// The machine's number for one of Solana's operations, or `NOTHING` if this version does not have it.
+priv fn elf_operation(raw: u8, version: u64, number: u64) -> u8 {
+    if version == 2 {
+        // Memory and multiplication trade places in version 2, and 32 bits lose their sign.
+        match raw {
+            0x2c => return LD1,
+            0x3c => return LD2,
+            0x8c => return LD4,
+            0x9c => return LD8,
+            0x27 => return ST1K,
+            0x37 => return ST2K,
+            0x87 => return ST4K,
+            0x97 => return ST8K,
+            0x2f => return ST1,
+            0x3f => return ST2,
+            0x8f => return ST4,
+            0x9f => return ST8,
+            0x86 => return MULU32K,
+            0x8e => return MULU32,
+            0x96 => return MUL64K,
+            0x9e => return MUL64,
+            0x36 => return UHMULK,
+            0x3e => return UHMUL,
+            0xb6 => return SHMULK,
+            0xbe => return SHMUL,
+            0x46 => return DIV32K,
+            0x4e => return DIV32,
+            0x56 => return UDIV64K,
+            0x5e => return DIV64,
+            0x66 => return MOD32K,
+            0x6e => return MOD32,
+            0x76 => return UREM64K,
+            0x7e => return MOD64,
+            0xc6 => return SDIV32K,
+            0xce => return SDIV32,
+            0xd6 => return SDIV64K,
+            0xde => return SDIV64,
+            0xe6 => return SREM32K,
+            0xee => return SREM32,
+            0xf6 => return SREM64K,
+            0xfe => return SREM64,
+            ADD32K => return ADDU32K,
+            ADD32 => return ADDU32,
+            SUB32K => return RSUBU32K,
+            SUB32 => return SUBU32,
+            SUB64K => return RSUB64K,
+            MOV32 => return MOVS32,
+            HOR64K => return HOR64K,
+            LDDW | LD1 | LD2 | LD4 | LD8 | ST1K | ST2K | ST4K | ST8K | ST1 | ST2 | ST4 | ST8 => return NOTHING,
+            MUL32K | DIV32K | MOD32K | NEG32 | 0xd4 => return NOTHING,
+            _ => {},
+        }
+    }
+    match raw {
+        LDDW | LD1 | LD2 | LD4 | LD8 | ST1K | ST2K | ST4K | ST8K | ST1 | ST2 | ST4 | ST8 => raw,
+        ADD32K | ADD32 | SUB32K | SUB32 | MUL32K | MUL32 | DIV32K | DIV32 | OR32K | OR32 | AND32K | AND32 => raw,
+        LSH32K | LSH32 | RSH32K | RSH32 | NEG32 | MOD32K | MOD32 | XOR32K | XOR32 | MOV32K | MOV32 => raw,
+        ARSH32K | ARSH32 => raw,
+        ADD64K | ADD64 | SUB64K | SUB64 | MUL64K | MUL64 | DIV64K | DIV64 | OR64K | OR64 | AND64K | AND64 => raw,
+        LSH64K | LSH64 | RSH64K | RSH64 | NEG64 | MOD64K | MOD64 | XOR64K | XOR64 | MOV64K | MOV64 => raw,
+        ARSH64K | ARSH64 => raw,
+        JA | JEQK | JEQ | JGTK | JGT | JGEK | JGE | JSETK | JSET | JNEK | JNE | JSGTK | JSGT | JSGEK | JSGE => raw,
+        JLTK | JLT | JLEK | JLE | JSLTK | JSLT | JSLEK | JSLE | CALL | CALLX | EXIT => raw,
+        0xd4 => match number {
+            16 => LE16,
+            32 => LE32,
+            64 => LE64,
+            _ => NOTHING,
+        },
+        0xdc => match number {
+            16 => BE16,
+            32 => BE32,
+            64 => BE64,
+            _ => NOTHING,
+        },
+        JEQ32K | JEQ32 | JGT32K | JGT32 | JGE32K | JGE32 | JSET32K | JSET32 | JNE32K | JNE32 | JSGT32K | JSGT32
+            | JSGE32K | JSGE32 | JLT32K | JLT32 | JLE32K | JLE32 | JSLT32K | JSLT32 | JSLE32K | JSLE32 => {
+            if version == 3 { raw } else { NOTHING }
+        }
+        _ => NOTHING,
+    }
+}
+
+/// Whether a number is that of a system call that mainnet has.
+priv fn is_syscall(number: u32) -> bool {
+    if pure_number(number) != 0 { return true }
+    match number {
+        // abort, sol_panic_, sol_log_, sol_log_64_, sol_log_pubkey, sol_log_compute_units_, sol_log_data
+        0xb6fc1a11 | 0x686093bb | 0x207559bd | 0x5c2a3178 | 0x7ef088ca | 0x52ba5096 | 0x7317b434 => true,
+        // sol_invoke_signed_c, sol_invoke_signed_rust, sol_set_return_data, sol_get_return_data
+        0xa22b9c85 | 0xd7449092 | 0xa226d3eb | 0x5d2245e4 => true,
+        // sol_get_clock_sysvar, sol_get_epoch_schedule_sysvar, sol_get_rent_sysvar, sol_get_last_restart_slot,
+        // sol_get_epoch_rewards_sysvar, sol_get_sysvar, sol_get_epoch_stake
+        0xd56b5fe9 | 0x23a29a61 | 0xbf7188f6 | 0x188a0031 | 0xfdba2b3b | 0x13c1b505 | 0x5be92f4a => true,
+        // sol_get_processed_sibling_instruction, sol_get_stack_height
+        0xadb8efc8 | 0x85532d94 => true,
+        // sol_secp256k1_recover, sol_curve_decompress, sol_curve_pairing_map, sol_alt_bn128_group_op,
+        // sol_alt_bn128_compression, sol_poseidon
+        0x17e40350 | 0x080c98b0 | 0xf111a47e | 0xae0c318b | 0x334fd5ed | 0xc4947c21 => true,
+        _ => false,
+    }
+}

@@ -1,0 +1,90 @@
+namespace svm
+
+/// The bytes that a text in hex stands for.
+priv fn unhex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    out.push_hex_decoded(text)?
+    out
+}
+
+/// A small number as 32 bytes, the way a scalar is written.
+priv fn scalar(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(n)
+    out.resize_u8(32, 0)
+    out
+}
+
+/// The order of the group, and one less, which turns a point around.
+priv const ORDER: str = "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+priv const TURN: str = "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"
+
+/// Multiples of both generators, worked out with another library (noble-curves).
+priv const MULTIPLES: [(u64, str, str); 5] = [
+    (1, "5866666666666666666666666666666666666666666666666666666666666666", "e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76")
+    (2, "c9a3f86aae465f0e56513864510f3997561fa2c9e85ea21dc2292309f3cd6022", "6a493210f7499cd17fecb510ae0cea23a110e8d5b901f8acadd3095c73a3b919")
+    (3, "d4b4f5784868c3020403246717ec169ff79e26608ea126a1ab69ee77d1b16712", "94741f5d5d52755ece4f23f044ee27d5d1ea1e2bd196b462166b16152a9d0259")
+    (5, "edc876d6831fd2105d0b4389ca2e283166469289146e2ce06faefe98b22548df", "e882b131016b52c1d3337080187cf768423efccbb517bb495ab812c4160ff44e")
+    (1000, "e7caaa83373a94afae43fec59b447c99ba282b19a7616c24c785ad8966a1e10e", "fa36eb3fa5add2d1e61c7574b8b89178216cdbba70077e7bcd29f097ac2a6e74")
+]
+
+/// The multiple in row `i`.
+priv fn multiple(ristretto: bool, i: u64) -> Vec<u8> fails { std.Malformed } {
+    let (_, edwards, other) = MULTIPLES[i]
+    unhex(if ristretto { other } else { edwards })?
+}
+
+priv fn same_point(a: Option<[u8; 32]>, b: [u8]) -> bool {
+    let .Some(p) = a else { return false }
+    std.bytes.eq(p, b)
+}
+
+test "points add up, and a number times a point is that many of it" {
+    for ristretto in [false, true] {
+        let one = multiple(ristretto, 0)?
+        let two = multiple(ristretto, 1)?
+        let three = multiple(ristretto, 2)?
+        let five = multiple(ristretto, 3)?
+        for i in 0..5 {
+            assert is_point(ristretto, multiple(ristretto, i)?)
+            assert same_point(curve_work(ristretto, 2, scalar(MULTIPLES[i].0), one), multiple(ristretto, i)?)
+        }
+        assert same_point(curve_work(ristretto, 0, one, one), two) && same_point(curve_work(ristretto, 0, two, three), five)
+        assert same_point(curve_work(ristretto, 1, five, three), two)
+        let both = scalar(1)
+        both.push_bytes(scalar(2))
+        let points = one.clone()
+        points.push_bytes(two)
+        assert same_point(curve_work_many(ristretto, both, points), five)
+    }
+}
+
+test "the point that changes nothing, and turning around" {
+    for ristretto in [false, true] {
+        let one = multiple(ristretto, 0)?
+        // Written as y = 1 on the one curve and as 0 on the other.
+        let zero = scalar(if ristretto { 0 } else { 1 })
+        assert is_point(ristretto, zero) && same_point(curve_work(ristretto, 0, one, zero), one)
+        assert same_point(curve_work(ristretto, 1, one, one), zero) && same_point(curve_work(ristretto, 2, scalar(0), one), zero)
+        let .Some(turned) = curve_work(ristretto, 2, unhex(TURN)?, one) else { assert false; return }
+        assert same_point(curve_work(ristretto, 0, turned, one), zero)
+        // A scalar has to be below the order.
+        assert curve_work(ristretto, 2, unhex(ORDER)?, one) is .None
+        assert curve_work(ristretto, 2, Vec.filled<u8>(32, 255), one) is .None
+        assert same_point(curve_work_many(ristretto, [], []), zero)
+    }
+}
+
+test "bytes that are no point" {
+    // The address of a program is one that lies beside the curve.
+    let beside = unhex("501cad66b71e958fbd0e7e9892fe92a803636969d457be3cd10ea194ec88b474")?
+    assert !is_point(false, beside) && curve_work(false, 0, beside, multiple(false, 0)?) is .None
+    // Encodings of the second curve that RFC 9496 calls bad: not below the prime, or negative.
+    for text in [
+        "00ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+        "f3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+        "0100000000000000000000000000000000000000000000000000000000000000"
+    ] { assert !is_point(true, unhex(text)?) }
+}

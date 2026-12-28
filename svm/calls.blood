@@ -1,0 +1,346 @@
+/// Calls from one program to another: what the caller asks for, whether it may, and what both see of the other's changes.
+namespace svm
+
+/// The most bytes of data in a call, and the most accounts.
+priv const CALL_DATA_MOST: u64 = 10_240
+priv const CALL_ACCOUNTS_MOST: u64 = 255
+
+/// An account that a call names, and the rights it wants on it.
+@derive(Copy)
+priv struct Named { key: Key, signer: bool, writable: bool }
+
+/// A call that a program asks for.
+priv struct Asked { program: Key, named: Vec<Named>, data: Vec<u8> }
+
+/// An account of a call: its place among the caller's accounts, where the caller keeps the length of its data, and whether the
+/// callee may write to it.
+@derive(Copy)
+priv struct Lent { role: u64, length_at: u64, writable: bool, renew: bool }
+
+priv fn overflowing(at: u64, length: u64) -> u64 { if length > std.u64.MAX - at { std.u64.MAX } else { at + length } }
+
+/// `length` bytes of a program's memory, if it may read them.
+priv fn reach(m: Machine, program: Program, at: u64, length: u64) -> [u8] fails { Broke } {
+    m.read(program, at, length) ?? fail Broke { why: .Memory { at, length, write: false } }
+}
+
+/// Takes units for a system call.
+priv fn pay(mut m: Machine, units: u64) fails { Wrong } { m.charge(units) ?? fail NO_UNITS }
+
+/// How many bytes `count` items of `size` bytes are. Nobody has a list that does not fit into 63 bits.
+priv fn list_size(count: u64, size: u64) -> u64 fails { Broke } {
+    if count > 0x7fff_ffff_ffff_ffff / size { fail Broke { why: .BadLength } }
+    count * size
+}
+
+/// A system call that lets another program run an instruction. `c` tells the two ways apart in which programs write such a call down.
+pub fn Run.call(mut r: Run, store: Store, mut m: Machine, program: Program, mut frame: Frame, c: bool) -> u64 fails { Wrong, Broke, Words } {
+    pay(mut m, 946)?
+    let asked = if c { read_call_c(mut m, program, m.register(1))? } else { read_call(mut m, program, m.register(1))? }
+    let signers = read_signers(m, program, frame.id, m.register(4), m.register(5))?
+    refuse_loaders(asked)?
+    let (callee, roles) = r.find_roles(asked, frame, signers)?
+    let lent = r.read_infos(mut m, program, frame, roles, c)?
+
+    // What the caller has changed so far is what the callee finds.
+    for i in 0..lent.len() {
+        let one = lent[i]
+        let role = frame.roles[one.role]
+        let spot = frame.spots[one.role]
+        let lamports = number_at(m, program, spot.at - 16)?
+        if lamports != r.held[role.index].lamports { r.set_lamports(frame.id, role, lamports)? }
+        let length = number_at(m, program, one.length_at)?
+        if length != r.held[role.index].data.len() { lent[i].renew = true }
+        r.take_over(m, frame, one.role, length)?
+        let owner = key_at(reach(m, program, frame.owner_at(spot), 32)?, 0)
+        if owner != r.held[role.index].owner { r.set_owner(frame.id, role, owner)?; lent[i].renew = true }
+    }
+    // The program that calls itself does so to tell something to whoever watches.
+    let watched = callee == frame.program && r.watches(frame.id) && asked.data.len() > 8
+    r.left = m.left()
+    let ended = r.step(store, callee, move roles, asked.data.clone(), frame.place)
+    m.set_left(r.left)
+    if ended is .Some(wrong) { fail wrong }
+    if watched { r.events.push(Event { program: frame.id, data: move asked.data }) }
+
+    // And what the callee has changed is what the caller finds.
+    for one in lent {
+        if !one.writable { continue }
+        let role = frame.roles[one.role]
+        let spot = frame.spots[one.role]
+        let held: view Held = r.held[role.index]
+        put(mut m, spot.at - 16, number_bytes(held.lamports))?
+        put(mut m, frame.owner_at(spot), held.owner.bytes)?
+        let length = held.data.len()
+        if length > frame.room(spot) {
+            r.say(b"Account data size realloc limited to ${frame.room(spot) - spot.length} in inner instructions")
+            fail INVALID_REALLOC
+        }
+        if number_at(m, program, one.length_at)? != length {
+            put(mut m, one.length_at, number_bytes(length))?
+            put(mut m, spot.at - 8, number_bytes(length))?
+        }
+    }
+    for one in lent {
+        if !one.writable && !one.renew { continue }
+        let role = frame.roles[one.role]
+        let spot = frame.spots[one.role]
+        if spot.stretch == NO_PLACE { continue }
+        let held: view Held = r.held[role.index]
+        let writable = held.changeable(frame.id, role.writable)
+        if held.version == spot.version && writable == spot.writable && m.stretch(spot.stretch).len() == held.data.len() { continue }
+        m.set_stretch(spot.stretch, held.data, writable) ?? fail INVALID_REALLOC
+        for k in 0..frame.spots.len() {
+            if frame.spots[k].at == spot.at { frame.spots[k].version = held.version; frame.spots[k].writable = writable }
+        }
+    }
+    0
+}
+
+priv fn number_bytes(x: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    for i in 0u64..8 { out[i] = (x >> (8 * i)).to_u8() }
+    out
+}
+
+/// Writes to a program's memory, if it may.
+priv fn put(mut m: Machine, at: u64, bytes: [u8]) fails { Broke } {
+    m.write(at, bytes) ?? fail Broke { why: .Memory { at, length: bytes.len(), write: true } }
+}
+
+/// The call as programs in Rust write it: a list of accounts and one of bytes, each as address, room and length, then the program.
+priv fn read_call(mut m: Machine, program: Program, at: u64) -> Asked fails { Wrong, Broke, Words } {
+    let head: [u8; 80] = [0; 80]
+    let bytes = reach(m, program, at, 80)?
+    for i in 0..80 { head[i] = bytes[i] }
+    let accounts = std.bytes.load_u64_le(head, 0)
+    let count = std.bytes.load_u64_le(head, 16)
+    let data_at = std.bytes.load_u64_le(head, 24)
+    let length = std.bytes.load_u64_le(head, 40)
+    let _ = reach(m, program, accounts, list_size(count, 34)?)?
+    let _ = reach(m, program, data_at, list_size(length, 1)?)?
+    check_size(count, length)?
+    pay(mut m, length / 250 + count * 34 / 250)?
+    let named = Vec.with_capacity<Named>(count)
+    let list = reach(m, program, accounts, count * 34)?
+    for i in 0..count {
+        let signer = list[i * 34 + 32]
+        let writable = list[i * 34 + 33]
+        if signer > 1 || writable > 1 { fail INVALID_ARGUMENT }
+        named.push(Named { key: key_at(list, i * 34), signer: signer == 1, writable: writable == 1 })
+    }
+    Asked { program: key_at(head, 48), named: move named, data: reach(m, program, data_at, length)?.to_vec() }
+}
+
+/// The call as programs in C write it: the address of the program's address, the accounts, the data. The accounts are named by
+/// the addresses of their addresses.
+priv fn read_call_c(mut m: Machine, program: Program, at: u64) -> Asked fails { Wrong, Broke, Words } {
+    let _ = reach(m, program, at, 40)?
+    let callee = key_at(reach(m, program, number_at(m, program, at)?, 32)?, 0)
+    let accounts = number_at(m, program, at + 8)?
+    let count = number_at(m, program, at + 16)?
+    let data_at = number_at(m, program, at + 24)?
+    let length = number_at(m, program, at + 32)?
+    let _ = reach(m, program, accounts, list_size(count, 16)?)?
+    let _ = reach(m, program, data_at, list_size(length, 1)?)?
+    check_size(count, length)?
+    pay(mut m, length / 250 + count * 34 / 250)?
+    let named = Vec.with_capacity<Named>(count)
+    for i in 0..count {
+        let one = reach(m, program, accounts + i * 16, 16)?
+        let writable = one[8]
+        let signer = one[9]
+        if signer > 1 || writable > 1 { fail INVALID_ARGUMENT }
+        let key = key_at(reach(m, program, std.bytes.load_u64_le(one, 0), 32)?, 0)
+        named.push(Named { key, signer: signer == 1, writable: writable == 1 })
+    }
+    Asked { program: callee, named: move named, data: reach(m, program, data_at, length)?.to_vec() }
+}
+
+priv fn check_size(count: u64, length: u64) fails { Words } {
+    if count > CALL_ACCOUNTS_MOST { fail Words { text: "Invoked an instruction with too many accounts ($count > 255)" } }
+    if length > CALL_DATA_MOST { fail Words { text: "Invoked an instruction with data that is too large ($length > 10240)" } }
+}
+
+/// The addresses that a program signs for: those that come out of its own address and the seeds it names.
+priv fn read_signers(m: Machine, program: Program, id: Key, at: u64, count: u64) -> Vec<Key> fails { Wrong, Broke, Words } {
+    let signers: Vec<Key> = []
+    if count == 0 { return signers }
+    let lists = reach(m, program, at, list_size(count, 16)?)?
+    if count > 16 { fail Words { text: "Too many signers" } }
+    for i in 0..count {
+        let seeds_at = std.bytes.load_u64_le(lists, i * 16)
+        let seeds = std.bytes.load_u64_le(lists, i * 16 + 8)
+        let list = reach(m, program, seeds_at, list_size(seeds, 16)?)?
+        if seeds > 16 { fail SEED_TOO_LONG }
+        let hashed: Vec<u8> = Vec.with_capacity_u8(128)
+        let long = false
+        for k in 0..seeds {
+            let length = std.bytes.load_u64_le(list, k * 16 + 8)
+            let seed = reach(m, program, std.bytes.load_u64_le(list, k * 16), list_size(length, 1)?)?
+            if length > 32 { long = true } else { hashed.push_bytes(seed) }
+        }
+        if long {
+            fail Words { text: "Could not create program address with signer seeds: Length of the seed is too long for address generation" }
+        }
+        let .Some(signer) = program_address(mut hashed, id) else {
+            fail Words { text: "Could not create program address with signer seeds: Provided seeds do not result in a valid address" }
+        }
+        signers.push(signer)
+    }
+    signers
+}
+
+/// The address that comes out of a program's address and seeds. `None` if somebody could have the key to it.
+priv fn program_address(mut seeds: Vec<u8>, id: Key) -> Option<Key> {
+    seeds.push_bytes(id.bytes)
+    seeds.push_str("ProgramDerivedAddress")
+    let hash = std.crypto.sha256(seeds)
+    if on_curve(hash) { return .None }
+    .Some(Key { bytes: hash })
+}
+
+/// Programs that no other program may call.
+priv fn refuse_loaders(asked: Asked) fails { Words } {
+    let id = asked.program
+    let kind = if asked.data.len() > 0 { asked.data[0] } else { 255u8 }
+    let upgrades = id == THIRD_LOADER && (kind == 3 || kind == 4 || kind == 5 || kind == 7)
+    if id == NATIVE_LOADER || id == FIRST_LOADER || id == SECOND_LOADER || id == THIRD_LOADER && !upgrades || id == SECP256K1
+        || id == ED25519 || id == SECP256R1 {
+        fail Words { text: "Program ${id.text()} not supported by inner instructions" }
+    }
+}
+
+/// The accounts of a call as the transaction knows them, with rights that the caller has itself or signs for.
+priv fn Run.find_roles(mut r: Run, asked: Asked, frame: Frame, signers: [Key]) -> (u64, Vec<Role>) fails { Wrong } {
+    let roles = Vec.with_capacity<Role>(asked.named.len())
+    for i in 0..asked.named.len() {
+        let one = asked.named[i]
+        let index = r.find(one.key)
+        if index == NO_PLACE {
+            r.say_key("Instruction references an unknown account ", one.key, "")
+            fail MISSING_ACCOUNT
+        }
+        let first = i
+        for k in 0..i { if roles[k].index == index { first = k; break } }
+        if first < i {
+            roles[first].signer = roles[first].signer || one.signer
+            roles[first].writable = roles[first].writable || one.writable
+        }
+        roles.push(Role { index, signer: one.signer, writable: one.writable, first })
+    }
+    for i in 0..roles.len() {
+        let role = roles[i]
+        if role.first != i {
+            let first = roles[role.first]
+            roles[i].signer = first.signer
+            roles[i].writable = first.writable
+            continue
+        }
+        let own = frame.role_of(role.index)
+        if own == NO_PLACE { fail MISSING_ACCOUNT }
+        let key = asked.named[i].key
+        if role.writable && !frame.roles[own].writable {
+            r.say_key("", key, "'s writable privilege escalated")
+            fail ESCALATION
+        }
+        if role.signer && !frame.roles[own].signer {
+            let signed = false
+            for one in signers { if one == key { signed = true } }
+            if !signed {
+                r.say_key("", key, "'s signer privilege escalated")
+                fail ESCALATION
+            }
+        }
+    }
+    let callee = r.find(asked.program)
+    if callee == NO_PLACE || frame.role_of(callee) == NO_PLACE {
+        r.say_key("Unknown program ", asked.program, "")
+        fail MISSING_ACCOUNT
+    }
+    (callee, move roles)
+}
+
+/// Which of the transaction's accounts has this address, or `NO_PLACE`.
+pub fn Run.find(r: Run, key: Key) -> u64 {
+    for i in 0..r.held.len() { if r.held[i].key == key { return i } }
+    NO_PLACE
+}
+
+/// Reads what the caller says about the accounts of the call. Since the accounts stand in memory of their own, the caller may
+/// only repeat the addresses it was given.
+priv fn Run.read_infos(mut r: Run, mut m: Machine, program: Program, frame: Frame, roles: [Role], c: bool) -> Vec<Lent> fails { Wrong, Broke, Words } {
+    let at = m.register(2)
+    let count = m.register(3)
+    let size: u64 = if c { 56 } else { 48 }
+    let end = if count > std.u64.MAX / size { std.u64.MAX } else { overflowing(at, count * size) }
+    if end >= INPUT_AT { fail Words { text: "Invalid pointer" } }
+    let _ = reach(m, program, at, count * size)?
+    if count > CALL_ACCOUNTS_MOST { fail Words { text: "Invoked an instruction with too many account info's ($count > 255)" } }
+    pay(mut m, count * 80 / 250)?
+    let keys = Vec.with_capacity<Key>(count)
+    for i in 0..count { keys.push(key_at(reach(m, program, number_at(m, program, at + i * size)?, 32)?, 0)) }
+    let lent = Vec.with_capacity<Lent>(roles.len())
+    for i in 0..roles.len() {
+        let role = roles[i]
+        if role.first != i { continue }
+        let own = frame.role_of(role.index)
+        let held: view Held = r.held[role.index]
+        if held.executable { pay(mut m, held.data.len() / 250)?; continue }
+        let info: u64 = NO_PLACE
+        for k in 0..count { if keys[k] == held.key { info = k; break } }
+        if info == NO_PLACE {
+            r.say_key("Instruction references an unknown account ", held.key, "")
+            fail MISSING_ACCOUNT
+        }
+        let spot = frame.spots[own]
+        let info_at = at + info * size
+        let length_at = if c {
+            r.same_pointer(number_at(m, program, info_at)?, frame.key_at(spot), "key")?
+            r.same_pointer(number_at(m, program, info_at + 32)?, frame.owner_at(spot), "owner")?
+            r.same_pointer(number_at(m, program, info_at + 8)?, spot.at - 16, "lamports")?
+            r.same_pointer(number_at(m, program, info_at + 24)?, spot.at, "data")?
+            info_at + 16
+        } else {
+            r.same_pointer(number_at(m, program, info_at)?, frame.key_at(spot), "key")?
+            r.same_pointer(number_at(m, program, info_at + 24)?, frame.owner_at(spot), "owner")?
+            // The balance and the data stand in boxes of their own, behind two counters and a flag.
+            let lamports = overflowing(number_at(m, program, info_at + 8)?, 24)
+            let named = number_at(m, program, lamports)?
+            if lamports >= INPUT_AT { fail Words { text: "Invalid pointer" } }
+            r.same_pointer(named, spot.at - 16, "lamports")?
+            let data = overflowing(number_at(m, program, info_at + 16)?, 24)
+            if data >= INPUT_AT { fail Words { text: "Invalid pointer" } }
+            let _ = reach(m, program, data, 16)?
+            r.same_pointer(number_at(m, program, data)?, spot.at, "data")?
+            data + 8
+        }
+        let length = number_at(m, program, length_at)?
+        if length > frame.room(spot) { fail INVALID_REALLOC }
+        pay(mut m, length / 250)?
+        lent.push(Lent { role: own, length_at, writable: role.writable, renew: false })
+    }
+    lent
+}
+
+/// Whether the caller names the address where the account really stands.
+priv fn Run.same_pointer(mut r: Run, named: u64, real: u64, what: str) fails { Words } {
+    if named == real { return }
+    if r.logging {
+        let line: Vec<u8> = []
+        line.push_str("Invalid account info pointer `")
+        line.push_str(what)
+        line.push_str("': 0x")
+        push_hex(mut line, named)
+        line.push_str(" != 0x")
+        push_hex(mut line, real)
+        r.say(line)
+    }
+    fail Words { text: "Invalid pointer" }
+}
+
+/// Whether anybody wants to know what this program tells.
+priv fn Run.watches(r: Run, id: Key) -> bool {
+    for one in r.watched { if one == id { return true } }
+    false
+}

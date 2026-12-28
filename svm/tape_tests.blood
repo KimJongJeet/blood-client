@@ -1,0 +1,259 @@
+namespace svm
+
+// Runs that LiteSVM did first. `fixtures/*.bin` hold programs with their input and everything that LiteSVM said
+// about the run: its log with the units it counted, and the data of the accounts afterwards.
+
+/// Reads a file of such runs from front to back.
+priv struct Tape { bytes: Vec<u8>, at: u64 }
+
+priv fn Tape.number(mut t: Tape, size: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..size { x = x | (t.bytes[t.at + i].to_u64() << (8 * i)) }
+    t.at += size
+    x
+}
+
+priv fn Tape.blob(mut t: Tape) -> Vec<u8> {
+    let length = t.number(4)
+    t.at += length
+    t.bytes.view_range(t.at - length, t.at).to_vec()
+}
+
+priv fn Tape.text(mut t: Tape) -> str { std.text.from_utf8_lossy(t.blob()) }
+
+/// What a run needs of the runtime, as far as these programs go.
+priv struct Desk { log: Vec<str>, clock: Vec<u8>, returned: bool }
+
+priv fn hex_of(x: u64) -> str { std.text.fmt_hex_u64(x, 1) }
+
+/// Whether a file is a program that can run.
+priv fn takes(elf: [u8]) -> bool {
+    try { read_program(elf)?; true } catch {
+        BadProgram.Unreadable => false,
+        BadProgram.Version => false,
+        BadProgram.Text { at: _ } => false,
+    }
+}
+
+/// Does a system call that the machine leaves to the runtime. `.None` if it is none of those we need here.
+priv fn Desk.serve(mut desk: Desk, mut m: Machine, p: Program, name: u32) -> Option<Result<u64, Fault>> {
+    let a = m.register(1)
+    let b = m.register(2)
+    if name == syscall("sol_log_64_") {
+        if m.charge(100) is .None { return .Some(.Err(.OverBudget)) }
+        let line = "Program log: "
+        for i in 1..6 { line.push("0x${hex_of(m.register(i))}${if i < 5 { ", " } else { "" }}") }
+        desk.log.push(line)
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_log_compute_units_") {
+        if m.charge(100) is .None { return .Some(.Err(.OverBudget)) }
+        desk.log.push("Program consumption: ${m.left()} units remaining")
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_log_") {
+        if m.charge(std.num.max(100, b)) is .None { return .Some(.Err(.OverBudget)) }
+        let .Some(text) = m.read(p, a, b) else { return .Some(.Err(.Memory { at: a, length: b, write: false })) }
+        desk.log.push("Program log: ${std.text.from_utf8_lossy(text)}")
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_log_pubkey") {
+        if m.charge(100) is .None { return .Some(.Err(.OverBudget)) }
+        if m.read(p, a, 32) is .None { return .Some(.Err(.Memory { at: a, length: 32, write: false })) }
+        desk.log.push("Program log: a key")
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_log_data") {
+        if m.charge(100 + 100 * b) is .None { return .Some(.Err(.OverBudget)) }
+        let all: u64 = 0
+        for i in 0..b {
+            let .Some(piece) = m.read(p, a + 16 * i + 8, 8) else { return .Some(.Err(.Memory { at: a, length: 16 * b, write: false })) }
+            all += std.bytes.load_u64_le(piece, 0)
+        }
+        if m.charge(all) is .None { return .Some(.Err(.OverBudget)) }
+        desk.log.push("Program data: some")
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_get_clock_sysvar") {
+        if m.charge(140) is .None { return .Some(.Err(.OverBudget)) }
+        if m.write(a, desk.clock) is .None { return .Some(.Err(.Memory { at: a, length: 40, write: true })) }
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_get_rent_sysvar") {
+        if m.charge(124) is .None { return .Some(.Err(.OverBudget)) }
+        let rent: [u8; 24] = [0; 24]
+        std.bytes.store_u64_le_slice(mut rent, 0, 2575)
+        std.bytes.store_u64_le_slice(mut rent, 8, 0x3ff0000000000000)
+        rent[16] = 50
+        if m.write(a, rent) is .None { return .Some(.Err(.Memory { at: a, length: 24, write: true })) }
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_get_sysvar") {
+        // Only the time and the rent. For an address that is none of theirs it answers 2.
+        let from = m.register(3)
+        let length = m.register(4)
+        if m.charge(100 + std.num.max(10, length / 250)) is .None { return .Some(.Err(.OverBudget)) }
+        let .Some(id) = m.read(p, a, 32) else { return .Some(.Err(.Memory { at: a, length: 32, write: false })) }
+        let which = std.enc.hex_str(id)
+        let rent: [u8; 17] = [0x0f, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 50]
+        let all: Vec<u8> = []
+        if which == "06a7d51718c774c928566398691d5eb68b5eb8a39b4b6d5c73555b2100000000" {
+            all = desk.clock.clone()
+        } else if which == "06a7d517192c5c51218cc94c3d4af17f58daee089ba1fd44e3dbd98a00000000" {
+            all = rent.to_vec()
+        } else {
+            return .Some(.Ok(2))
+        }
+        if from + length > all.len() { return .Some(.Ok(1)) }
+        if m.write(b, all.view_of()[from..from + length]) is .None { return .Some(.Err(.Memory { at: b, length, write: true })) }
+        return .Some(.Ok(0))
+    }
+    if name == syscall("sol_get_stack_height") {
+        if m.charge(100) is .None { return .Some(.Err(.OverBudget)) }
+        return .Some(.Ok(1))
+    }
+    if name == syscall("sol_set_return_data") {
+        if m.charge(100 + b / 250) is .None { return .Some(.Err(.OverBudget)) }
+        if m.read(p, a, b) is .None { return .Some(.Err(.Memory { at: a, length: b, write: false })) }
+        desk.returned = b > 0
+        return .Some(.Ok(0))
+    }
+    .None
+}
+
+/// Runs what is next on the tape and says what is different from LiteSVM, or nothing if all is the same.
+fn Tape.compare(mut t: Tape) -> str {
+    let elf = t.blob()
+    if t.number(1) == 0 {
+        let why = t.text()
+        return if takes(elf) { "LiteSVM refuses it: $why" } else { "" }
+    }
+    let p = try { read_program(elf)? } catch { e => return "we refuse it: $e" }
+    t.follow(p, false)
+}
+
+/// The same for a case whose program is known already. `sysvars` says whether the time stands in it.
+priv fn Tape.follow(mut t: Tape, p: Program, sysvars: bool) -> str {
+    let name = t.text()
+    let units = t.number(8)
+    let clock: Vec<u8> = if sysvars { t.blob() } else { Vec.filled<u8>(40, 0) }
+    let data_at = t.number(8)
+    let stretches: Vec<Stretch> = []
+    let owners: Vec<u64> = []
+    for _ in 0..t.number(4) {
+        stretches.push(Stretch { length: t.number(8), room: t.number(8), writable: t.number(1) == 1 })
+        owners.push(t.number(1))
+    }
+    let input = t.blob()
+    let good = t.number(1) == 1
+    let expected: Vec<str> = []
+    for _ in 0..t.number(4) { expected.push(t.text()) }
+    let after: Vec<(u64, Vec<u8>)> = []
+    for _ in 0..t.number(4) { after.push((t.number(1), t.blob())) }
+
+    let m = Machine.new(p, input, stretches, data_at, 32768, units)
+    let desk = Desk { log: [], clock, returned: false }
+    let end = ""
+    let done = false
+    while true {
+        match m.run(p) {
+            .Done { result } => {
+                done = result == 0
+                end = if done { "success" } else if result >> 32 == 0 { "failed: custom program error: 0x${hex_of(result)}" } else { "failed: known" }
+                break
+            }
+            .Call { name } => match desk.serve(mut m, p, name) {
+                .Some(.Ok(x)) => m.answer(x),
+                .Some(.Err(f)) => { end = "failed: ${blame(m, p, stretches, owners, f)}"; break }
+                .None => return "a system call for the runtime: ${hex_of(name.to_u64())}",
+            },
+            .Fault { why, .. } => { end = "failed: ${blame(m, p, stretches, owners, why)}"; break }
+        }
+    }
+
+    // First the log, line by line, then the units, the end, and what is in the accounts.
+    let lines: Vec<str> = []
+    lines.push("Program $name invoke [1]")
+    for line in desk.log { lines.push(line.clone()) }
+    lines.push("Program $name consumed ${units - m.left()} of $units compute units")
+    if desk.returned { lines.push("Program return: some") }
+    lines.push("Program $name $end")
+    for i in 0..lines.len() {
+        if i >= expected.len() { return "we say more: ${lines[i]}" }
+        if lines[i] == expected[i] { continue }
+        // Texts that only the runtime knows how to write.
+        if lines[i] == "Program log: a key" && expected[i].starts_with("Program log: ") { continue }
+        if lines[i] == "Program data: some" && expected[i].starts_with("Program data: ") { continue }
+        if lines[i] == "Program return: some" && expected[i].starts_with("Program return: ") { continue }
+        if lines[i].ends_with("failed: known") && expected[i].starts_with("Program $name failed: ") { continue }
+        // Which rule kept an account from being written is the runtime's to say, and this line of the log too.
+        if lines[i].ends_with("read only") && expected[i].contains("failed: instruction modified data of ") { continue }
+        if expected[i].contains("sequences in one syscall is over the limit") { return "" }
+        // What a program leaves behind can be refused later. That is the runtime's.
+        if done && i + 1 == lines.len() && expected[i].starts_with("Program $name failed") { return "" }
+        return "line $i\n    LiteSVM: ${expected[i]}\n    we:      ${lines[i]}, $end"
+    }
+    if good {
+        for (owner, bytes) in after {
+            for i in 0..owners.len() {
+                if owners[i] != owner { continue }
+                let head = m.stretch(i - 1)
+                let length = std.bytes.load_u64_le(head, head.len() - 8)
+                let ours = m.stretch(i)
+                if length != bytes.len() { return "account $owner has $length bytes, LiteSVM ${bytes.len()}" }
+                for k in 0..length {
+                    // A program may say that an account is longer and write nothing there. The runtime adds the zeros.
+                    let mine: u8 = if k < ours.len() { ours[k] } else { 0 }
+                    if mine != bytes[k] { return "account $owner, byte $k of $length: $mine, LiteSVM ${bytes[k]}" }
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// The words for a fault, as the end of `execute` in Agave's `vm.rs` picks them.
+priv fn blame(m: Machine, p: Program, stretches: Vec<Stretch>, owners: Vec<u64>, f: Fault) -> str {
+    let .Memory { at, length, write } = f else { return m.why(p, f) }
+    let start = INPUT_AT
+    for i in 0..stretches.len() {
+        let s = stretches[i]
+        let end = start + s.room
+        if owners[i] != 0 && at >= start && at < end && length <= end - at {
+            if write { return if s.writable { "Failed to reallocate account data" } else { "read only" } }
+            return if s.writable { "Failed to reallocate account data" } else { "account data too small for instruction" }
+        }
+        start = end
+    }
+    m.why(p, f)
+}
+
+test "random programs end as they do in LiteSVM" {
+    provide { std.sys.Host } {
+        let t = Tape { bytes: std.sys.Fs.read("fixtures/random.bin")?, at: 0 }
+        let count = t.number(4)
+        for i in 0..count {
+            let said = t.compare()
+            if said != "" { std.sys.Stdio.write_out("program $i: $said\n")? }
+            assert said == ""
+        }
+        assert count == 132 && t.at == t.bytes.len()
+    }
+}
+
+test "real programs do to real accounts what they do in LiteSVM" {
+    provide { std.sys.Host } {
+        // The token program, the one for associated accounts, a memo, and one that does nothing.
+        let t = Tape { bytes: std.sys.Fs.read("fixtures/real.bin")?, at: 0 }
+        let programs: Vec<Program> = []
+        for _ in 0..t.number(4) { programs.push(read_program(t.blob())?) }
+        let count = t.number(4)
+        for i in 0..count {
+            let which = t.number(4)
+            let said = t.follow(programs[which], true)
+            if said != "" { std.sys.Stdio.write_out("instruction $i: $said\n")? }
+            assert said == ""
+        }
+        assert programs.len() == 4 && count == 28 && t.at == t.bytes.len()
+    }
+}

@@ -1,0 +1,394 @@
+/// The programs that Solana runs without a machine. Of these the system program matters: it makes accounts, moves SOL and keeps
+/// nonces. The others only have to say no.
+namespace svm
+
+/// The system program's own errors.
+priv const IN_USE: Wrong = custom(0)
+priv const NEGATIVE: Wrong = custom(1)
+priv const BAD_LENGTH: Wrong = custom(3)
+priv const SEED_MISMATCH: Wrong = custom(5)
+priv const NO_BLOCKHASHES: Wrong = custom(6)
+priv const NONCE_FRESH: Wrong = custom(7)
+
+/// The most bytes of an instruction it reads.
+priv const PACKET: u64 = 1232
+
+/// How long the data of a nonce account is.
+priv const NONCE_SIZE: u64 = 80
+
+/// Runs an instruction of a program that needs no machine.
+pub fn Run.native(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wrong } {
+    if frame.id == SYSTEM || frame.id == COMPUTE_BUDGET {
+        if r.left < 150 { r.left = 0; fail NO_UNITS }
+        r.left -= 150
+        if frame.id == SYSTEM { r.system(store, frame, data)? }
+        return
+    }
+    // Nobody trades with the loaders or the vote program.
+    r.doubt = true
+    let cost: u64 = if frame.id == THIRD_LOADER { 2370 } else if frame.id == SECOND_LOADER { 570 } else if frame.id == FIRST_LOADER { 1140 } else { 2100 }
+    if r.left < cost { r.left = 0; fail NO_UNITS }
+    r.left -= cost
+    fail UNSUPPORTED_PROGRAM
+}
+
+/// An instruction of the system program, field by field.
+priv fn Run.system(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wrong } {
+    let it = std.bytes.Reader.new(data[0..less(data.len(), PACKET)])
+    let bad = INVALID_INSTRUCTION
+    let kind = it.u32_le() ?? fail bad
+    match kind {
+        // CreateAccount
+        0 => {
+            let lamports = it.u64_le() ?? fail bad
+            let space = it.u64_le() ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            need(frame, 2)?
+            r.create(frame, .None, lamports, space, owner)?
+        },
+        // Assign
+        1 => {
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            need(frame, 1)?
+            r.assign(frame, 0, .None, owner)?
+        },
+        // Transfer
+        2 => {
+            let lamports = it.u64_le() ?? fail bad
+            need(frame, 2)?
+            r.transfer(frame, 0, 1, lamports)?
+        },
+        // CreateAccountWithSeed
+        3 => {
+            let base = key_at(it.take(32) ?? fail bad, 0)
+            let seed = read_seed_text(mut it) ?? fail bad
+            let lamports = it.u64_le() ?? fail bad
+            let space = it.u64_le() ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            need(frame, 2)?
+            r.check_seed(r.key_of(frame, 1), base, seed, owner)?
+            r.create(frame, .Some(base), lamports, space, owner)?
+        },
+        // AdvanceNonceAccount
+        4 => {
+            need(frame, 1)?
+            r.recent(store, frame, 1)?
+            r.advance(frame)?
+        },
+        // WithdrawNonceAccount
+        5 => {
+            let lamports = it.u64_le() ?? fail bad
+            need(frame, 2)?
+            r.recent(store, frame, 2)?
+            r.names(frame, 3, RENT)?
+            r.withdraw(store, frame, lamports)?
+        },
+        // InitializeNonceAccount
+        6 => {
+            let authority = key_at(it.take(32) ?? fail bad, 0)
+            need(frame, 1)?
+            r.recent(store, frame, 1)?
+            r.names(frame, 2, RENT)?
+            r.initialize(store, frame, authority)?
+        },
+        // AuthorizeNonceAccount
+        7 => {
+            let authority = key_at(it.take(32) ?? fail bad, 0)
+            need(frame, 1)?
+            r.authorize(frame, authority)?
+        },
+        // Allocate
+        8 => {
+            let space = it.u64_le() ?? fail bad
+            need(frame, 1)?
+            r.allocate(frame, 0, .None, space)?
+        },
+        // AllocateWithSeed
+        9 => {
+            let base = key_at(it.take(32) ?? fail bad, 0)
+            let seed = read_seed_text(mut it) ?? fail bad
+            let space = it.u64_le() ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            need(frame, 1)?
+            r.check_seed(r.key_of(frame, 0), base, seed, owner)?
+            r.allocate(frame, 0, .Some(base), space)?
+            r.assign(frame, 0, .Some(base), owner)?
+        },
+        // AssignWithSeed
+        10 => {
+            let base = key_at(it.take(32) ?? fail bad, 0)
+            let seed = read_seed_text(mut it) ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            need(frame, 1)?
+            r.check_seed(r.key_of(frame, 0), base, seed, owner)?
+            r.assign(frame, 0, .Some(base), owner)?
+        },
+        // TransferWithSeed
+        11 => {
+            let lamports = it.u64_le() ?? fail bad
+            let seed = read_seed_text(mut it) ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            need(frame, 3)?
+            if !r.signed(frame, 1) {
+                r.say_key("Transfer: 'from' account ", r.key_of(frame, 1), " must sign")
+                fail MISSING_SIGNATURE
+            }
+            let from = r.key_of(frame, 0)
+            let made = seeded(r.key_of(frame, 1), seed, owner)?
+            if from != made {
+                if r.logging { r.say(b"Transfer: 'from' address ${from.text()} does not match derived address ${made.text()}") }
+                fail SEED_MISMATCH
+            }
+            r.move_lamports(frame, 0, 2, lamports)?
+        },
+        // UpgradeNonceAccount
+        12 => {
+            need(frame, 1)?
+            if r.held[frame.roles[0].index].owner != SYSTEM { fail INVALID_OWNER }
+            if !frame.roles[0].writable { fail INVALID_ARGUMENT }
+            let nonce = r.nonce_of(frame, 0)?
+            if nonce.version != 0 || !nonce.set { fail INVALID_ARGUMENT }
+            r.keep_nonce(frame, 0, Nonce { version: 1, value: durable(nonce.value), ..nonce })?
+        },
+        // CreateAccountAllowPrefund
+        13 => {
+            let lamports = it.u64_le() ?? fail bad
+            let space = it.u64_le() ?? fail bad
+            let owner = key_at(it.take(32) ?? fail bad, 0)
+            need(frame, if lamports > 0 { 2 } else { 1 })?
+            r.allocate(frame, 0, .None, space)?
+            r.assign(frame, 0, .None, owner)?
+            if lamports > 0 { r.transfer(frame, 1, 0, lamports)? }
+        },
+        _ => { fail bad },
+    }
+}
+
+priv fn need(frame: Frame, count: u64) fails { Wrong } { if frame.roles.len() < count { fail MISSING_ACCOUNT } }
+
+/// A text as the system program gets it: its length in eight bytes, then the text.
+priv fn read_seed_text(mut it: std.bytes.Reader) -> Option<Vec<u8>> {
+    let length = it.u64_le()?
+    let text = it.take(length)?
+    if std.bytes.is_valid_utf8(text) { .Some(text.to_vec()) } else { .None }
+}
+
+priv fn Run.key_of(r: Run, frame: Frame, i: u64) -> Key { r.held[frame.roles[i].index].key }
+
+/// Whether the account `i` of the instruction signs, under any of its places.
+priv fn Run.signed(r: Run, frame: Frame, i: u64) -> bool { r.signs(frame, r.key_of(frame, i)) }
+
+/// Whether `key` is among those who sign the instruction.
+priv fn Run.signs(r: Run, frame: Frame, key: Key) -> bool {
+    for role in frame.roles { if role.signer && r.held[role.index].key == key { return true } }
+    false
+}
+
+/// The address that comes out of a base, a seed and an owner.
+priv fn seeded(base: Key, seed: [u8], owner: Key) -> Key fails { Wrong } {
+    // The errors of an address with a seed are numbers of their own: too long, and an owner that looks like a program's.
+    if seed.len() > 32 { fail wrong_from(0) }
+    if std.bytes.eq(owner.bytes[11..32], b"ProgramDerivedAddress") { fail wrong_from(2) }
+    let bytes = Vec.with_capacity_u8(96)
+    bytes.push_bytes(base.bytes)
+    bytes.push_bytes(seed)
+    bytes.push_bytes(owner.bytes)
+    Key { bytes: std.crypto.sha256(bytes) }
+}
+
+priv fn Run.check_seed(mut r: Run, address: Key, base: Key, seed: [u8], owner: Key) fails { Wrong } {
+    let made = seeded(base, seed, owner)?
+    if address == made { return }
+    if r.logging { r.say(b"Create: address ${address.text()} does not match derived address ${made.text()}") }
+    fail SEED_MISMATCH
+}
+
+/// How the log names an account that may be signed for by its base.
+priv fn Run.say_address(mut r: Run, before: str, frame: Frame, i: u64, base: Option<Key>, after: str) {
+    if !r.logging { return }
+    let by = if base is .Some(key) { "Some(${key.text()})" } else { "None" }
+    r.say_key("$before Address { address: ", r.key_of(frame, i), ", base: $by } $after")
+}
+
+/// Whether the account signs, or its base if it has one.
+priv fn Run.agrees(r: Run, frame: Frame, i: u64, base: Option<Key>) -> bool { r.signs(frame, base ?? r.key_of(frame, i)) }
+
+/// Gives an unused account its data.
+priv fn Run.allocate(mut r: Run, frame: Frame, i: u64, base: Option<Key>, space: u64) fails { Wrong } {
+    let role = frame.roles[i]
+    if !r.agrees(frame, i, base) { r.say_address("Allocate: 'to' account", frame, i, base, "must sign"); fail MISSING_SIGNATURE }
+    if r.held[role.index].data.len() > 0 || r.held[role.index].owner != SYSTEM {
+        r.say_address("Allocate: account", frame, i, base, "already in use")
+        fail IN_USE
+    }
+    if space > LARGEST_ACCOUNT {
+        if r.logging { r.say(b"Allocate: requested $space, max allowed 10485760") }
+        fail BAD_LENGTH
+    }
+    r.check_length(SYSTEM, role, 0, space)?
+    if space > 0 { r.set_data(role.index, Vec.zeroed_u8(space)) }
+}
+
+/// Gives an account another owner.
+priv fn Run.assign(mut r: Run, frame: Frame, i: u64, base: Option<Key>, owner: Key) fails { Wrong } {
+    let role = frame.roles[i]
+    if r.held[role.index].owner == owner { return }
+    if !r.agrees(frame, i, base) { r.say_address("Assign: account", frame, i, base, "must sign"); fail MISSING_SIGNATURE }
+    r.set_owner(SYSTEM, role, owner)?
+}
+
+priv fn Run.create(mut r: Run, frame: Frame, base: Option<Key>, lamports: u64, space: u64, owner: Key) fails { Wrong } {
+    if r.held[frame.roles[1].index].lamports > 0 {
+        r.say_address("Create Account: account", frame, 1, base, "already in use")
+        fail IN_USE
+    }
+    r.allocate(frame, 1, base, space)?
+    r.assign(frame, 1, base, owner)?
+    r.transfer(frame, 0, 1, lamports)?
+}
+
+priv fn Run.transfer(mut r: Run, frame: Frame, from: u64, to: u64, lamports: u64) fails { Wrong } {
+    if !frame.roles[from].signer {
+        r.say_key("Transfer: `from` account ", r.key_of(frame, from), " must sign")
+        fail MISSING_SIGNATURE
+    }
+    r.move_lamports(frame, from, to, lamports)?
+}
+
+priv fn Run.move_lamports(mut r: Run, frame: Frame, from: u64, to: u64, lamports: u64) fails { Wrong } {
+    let role = frame.roles[from]
+    if r.held[role.index].data.len() > 0 { r.say(b"Transfer: `from` must not carry data"); fail INVALID_ARGUMENT }
+    let have = r.held[role.index].lamports
+    if lamports > have {
+        if r.logging { r.say(b"Transfer: insufficient lamports $have, need $lamports") }
+        fail NEGATIVE
+    }
+    r.set_lamports(SYSTEM, role, have - lamports)?
+    r.add_lamports(frame.roles[to], lamports)?
+}
+
+priv fn Run.add_lamports(mut r: Run, role: Role, lamports: u64) fails { Wrong } {
+    let have = r.held[role.index].lamports
+    if lamports > std.u64.MAX - have { fail OVERFLOW }
+    r.set_lamports(SYSTEM, role, have + lamports)?
+}
+
+/// Whether the account `i` of the instruction is the one it has to be.
+priv fn Run.names(r: Run, frame: Frame, i: u64, key: Key) fails { Wrong } {
+    need(frame, i + 1)?
+    if r.key_of(frame, i) != key { fail INVALID_ARGUMENT }
+}
+
+priv fn Run.recent(r: Run, store: Store, frame: Frame, i: u64) fails { Wrong } {
+    r.names(frame, i, BLOCKHASHES)?
+    let .Some(data) = store.sysvar(BLOCKHASHES) else { fail UNSUPPORTED_SYSVAR }
+    if data.len() < 8 || std.bytes.load_u64_le(data, 0) == 0 { fail NO_BLOCKHASHES }
+}
+
+/// What a nonce account says: whether it is set, who may use it, and the value that takes the place of a recent block.
+@derive(Copy)
+priv struct Nonce { version: u32, set: bool, authority: Key, value: Key }
+
+/// The value of a nonce in the block with this hash.
+pub fn durable(hash: Key) -> Key {
+    let bytes = Vec.with_capacity_u8(45)
+    bytes.push_str("DURABLE_NONCE")
+    bytes.push_bytes(hash.bytes)
+    Key { bytes: std.crypto.sha256(bytes) }
+}
+
+priv fn read_nonce(data: [u8]) -> Option<Nonce> {
+    let it = std.bytes.Reader.new(data)
+    let version = it.u32_le()?
+    let state = it.u32_le()?
+    if version > 1 || state > 1 { return .None }
+    if state == 0 { return .Some(Nonce { version, set: false, authority: SYSTEM, value: SYSTEM }) }
+    let authority = key_at(it.take(32)?, 0)
+    let value = key_at(it.take(32)?, 0)
+    let _ = it.u64_le()?
+    .Some(Nonce { version, set: true, authority, value })
+}
+
+priv fn Run.nonce_of(r: Run, frame: Frame, i: u64) -> Nonce fails { Wrong } {
+    read_nonce(r.held[frame.roles[i].index].data) ?? fail INVALID_ACCOUNT
+}
+
+priv fn Run.keep_nonce(mut r: Run, frame: Frame, i: u64, nonce: Nonce) fails { Wrong } {
+    let role = frame.roles[i]
+    r.check_change(SYSTEM, role)?
+    let data = r.held[role.index].data.clone()
+    if data.len() < (if nonce.set { NONCE_SIZE } else { 8 }) { fail DATA_TOO_SMALL }
+    data.put_u32_le(0, nonce.version)
+    data.put_u32_le(4, bit(nonce.set).to_u32())
+    if nonce.set {
+        Vec.copy_from_slice(mut data, 8, nonce.authority.bytes, 0, 32)
+        Vec.copy_from_slice(mut data, 40, nonce.value.bytes, 0, 32)
+        data.put_u64_le(72, SIGNATURE_FEE)
+    }
+    r.set_data(role.index, move data)
+}
+
+priv fn Run.advance(mut r: Run, frame: Frame) fails { Wrong } {
+    let key = r.key_of(frame, 0)
+    // A transaction whose nonce was not good would not be in a block.
+    if r.generous && r.held[frame.roles[0].index].unknown() { return }
+    if !frame.roles[0].writable { r.say_key("Advance nonce account: Account ", key, " must be writeable"); fail INVALID_ARGUMENT }
+    let nonce = r.nonce_of(frame, 0)?
+    if !nonce.set { r.say_key("Advance nonce account: Account ", key, " state is invalid"); fail INVALID_ACCOUNT }
+    if !r.signs(frame, nonce.authority) {
+        r.say_key("Advance nonce account: Account ", nonce.authority, " must be a signer")
+        fail MISSING_SIGNATURE
+    }
+    if nonce.value == r.nonce { r.say(b"Advance nonce account: nonce can only advance once per slot"); fail NONCE_FRESH }
+    r.keep_nonce(frame, 0, Nonce { version: 1, value: r.nonce, ..nonce })?
+}
+
+priv fn Run.withdraw(mut r: Run, store: Store, frame: Frame, lamports: u64) fails { Wrong } {
+    let role = frame.roles[0]
+    let key = r.key_of(frame, 0)
+    if !role.writable { r.say_key("Withdraw nonce account: Account ", key, " must be writeable"); fail INVALID_ARGUMENT }
+    let nonce = r.nonce_of(frame, 0)?
+    let have = r.held[role.index].lamports
+    let who = if nonce.set { nonce.authority } else { key }
+    let closes = nonce.set && lamports == have
+    if closes {
+        if nonce.value == r.nonce { r.say(b"Withdraw nonce account: nonce can only advance once per slot"); fail NONCE_FRESH }
+    } else {
+        let stays = if nonce.set { store.rent(r.held[role.index].data.len()) } else { 0 }
+        if lamports > std.u64.MAX - stays { fail INSUFFICIENT_FUNDS }
+        if lamports + stays > have {
+            if r.logging { r.say(b"Withdraw nonce account: insufficient lamports $have, need ${lamports + stays}") }
+            fail INSUFFICIENT_FUNDS
+        }
+    }
+    if !r.signs(frame, who) { r.say_key("Withdraw nonce account: Account ", who, " must sign"); fail MISSING_SIGNATURE }
+    if closes { r.keep_nonce(frame, 0, Nonce { version: 1, set: false, authority: SYSTEM, value: SYSTEM })? }
+    r.set_lamports(SYSTEM, role, have - lamports)?
+    r.add_lamports(frame.roles[1], lamports)?
+}
+
+priv fn Run.initialize(mut r: Run, store: Store, frame: Frame, authority: Key) fails { Wrong } {
+    let role = frame.roles[0]
+    let key = r.key_of(frame, 0)
+    if !role.writable { r.say_key("Initialize nonce account: Account ", key, " must be writeable"); fail INVALID_ARGUMENT }
+    if r.nonce_of(frame, 0)?.set { r.say_key("Initialize nonce account: Account ", key, " state is invalid"); fail INVALID_ACCOUNT }
+    let least = store.rent(r.held[role.index].data.len())
+    let have = r.held[role.index].lamports
+    if have < least {
+        if r.logging { r.say(b"Initialize nonce account: insufficient lamports $have, need $least") }
+        fail INSUFFICIENT_FUNDS
+    }
+    r.keep_nonce(frame, 0, Nonce { version: 1, set: true, authority, value: r.nonce })?
+}
+
+priv fn Run.authorize(mut r: Run, frame: Frame, authority: Key) fails { Wrong } {
+    let key = r.key_of(frame, 0)
+    if !frame.roles[0].writable { r.say_key("Authorize nonce account: Account ", key, " must be writeable"); fail INVALID_ARGUMENT }
+    let nonce = r.nonce_of(frame, 0)?
+    if !nonce.set { r.say_key("Authorize nonce account: Account ", key, " state is invalid"); fail INVALID_ACCOUNT }
+    if !r.signs(frame, nonce.authority) {
+        r.say_key("Authorize nonce account: Account ", nonce.authority, " must sign")
+        fail MISSING_SIGNATURE
+    }
+    r.keep_nonce(frame, 0, Nonce { authority, ..nonce })?
+}

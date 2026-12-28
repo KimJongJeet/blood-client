@@ -1,0 +1,126 @@
+/// The pipe to the program that runs the transactions (`svm live`), on the same machine. It gets every block that the
+/// network has built on, and the questions of visitors that only it can answer. What it says to them comes back the same way.
+///
+/// Whatever goes through the pipe begins with its own length, four bytes. To the program: 1 and a block, or 2, the number of a
+/// question and the path that was asked for. From it: the number of the question, 1 if it found something, and the page.
+namespace bloodclient
+
+/// So many bytes may wait for the program. If it falls behind further, it is cut off and begins anew.
+priv const WAITING_MAX: u64 = 100_000_000
+
+/// The shortest and the longest thing it may say.
+priv const SAID_MIN: u64 = 9
+priv const SAID_MAX: u64 = 8_000_000
+
+pub struct Pipe {
+    /// Whether somebody is at the other end.
+    open: bool
+    /// What has not left yet, the oldest first. `sent` bytes of the first one have.
+    queue: Vec<std.bytes.Bytes>
+    waiting: u64
+    sent: u64
+    /// The last block that passed, and its slot. It leaves when the network has built on it.
+    held: Option<(u64, std.bytes.Bytes)>
+    /// How many questions there were.
+    asked: u64
+    /// Blocks that left, and blocks that the network went on without.
+    told: u64
+    dropped: u64
+}
+
+pub fn Pipe.new() -> Pipe { Pipe { open: false, queue: [], waiting: 0, sent: 0, held: .None, asked: 0, told: 0, dropped: 0 } }
+
+/// Somebody new is at the other end.
+pub fn Pipe.start(mut n: Pipe) {
+    n.stop()
+    n.open = true
+    n.push(std.bytes.Bytes.from_vec(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()))
+}
+
+pub fn Pipe.stop(mut n: Pipe) {
+    n.open = false
+    n.queue = []
+    n.waiting = 0
+    n.sent = 0
+    n.held = .None
+}
+
+priv fn Pipe.push(mut n: Pipe, move what: std.bytes.Bytes) {
+    n.waiting += what.len()
+    n.queue.push(move what)
+}
+
+/// Whether the program is too far behind.
+pub fn Pipe.is_full(n: Pipe) -> bool { n.waiting > WAITING_MAX }
+
+/// Takes in a block that passed just now. The one it is built on leaves; one that it is not built on never does.
+pub fn Pipe.read(mut n: Pipe, x: Reading, slot: u64, parent: u64, late_ms: u64) {
+    if !n.open { return }
+    match n.held.take() {
+        .Some((was, block)) => if parent >= was {
+            n.told += 1
+            n.push(move block)
+        } else { n.dropped += 1 },
+        .None => {},
+    }
+    n.held = .Some((slot, block_frame(x, slot, parent, late_ms)))
+}
+
+/// Asks what `path` leads to. Answers the number of the question, or `None` if nobody is there.
+pub fn Pipe.ask(mut n: Pipe, path: [u8]) -> Option<u64> {
+    if !n.open || n.is_full() { return .None }
+    n.asked += 1
+    let out = std.bytes.Bytes.with_capacity(13 + path.len())
+    out.push_u32_le((9 + path.len()).to_u32())
+    out.push_byte(2)
+    out.push_u64_le(n.asked)
+    out.push_bytes(path)
+    n.push(move out)
+    .Some(n.asked)
+}
+
+/// A block for the program: its slot, the one it is built on, when it was made and how much later we were done with it, its last
+/// hash, how many transactions it has, and each of them the way it was signed, behind its length.
+priv fn block_frame(x: Reading, slot: u64, parent: u64, late_ms: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(x.body.len() + 128)
+    out.push_u32_le(0)
+    out.push_byte(1)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent)
+    out.push_u64_le(x.made_ms)
+    out.push_u64_le(late_ms)
+    out.push_bytes(x.last)
+    out.push_u32_le(x.transactions.to_u32())
+    let i: u64 = 0
+    while i < x.signed.len() {
+        // A transaction with several signatures stands in the list once for each.
+        let last = i
+        while last + 1 < x.signed.len() && x.signed[last + 1].from == x.signed[i].from { last += 1 }
+        let s = x.signed[i]
+        // The older kinds begin with the number of their signatures, a single byte. The newest has them behind the message.
+        let (from, to) = if s.seal < s.from { (s.seal - 1, s.to) } else { (s.from, x.signed[last].seal + SIGNATURE) }
+        out.push_u16_le((to - from).to_u16())
+        out.push_bytes(x.body.view_range(from, to))
+        i = last + 1
+    }
+    let size = (out.len() - 4).to_u32()
+    out.put_u32_le(0, size)
+    out
+}
+
+/// One thing the program said.
+@derive(Copy)
+pub struct Said { number: u64, found: bool, from: u64, to: u64 }
+
+/// Reads what starts at `at`: `None` as long as it is not all there. A length that makes no sense is a `Garbled`.
+pub fn read_said(heard: [u8], at: u64) -> Option<Said> fails { Garbled } {
+    if heard.len() < at + 4 { return .None }
+    let size = std.bytes.load_u32_le(heard, at).to_u64()
+    if size < SAID_MIN || size > SAID_MAX { fail Garbled {} }
+    if heard.len() - at - 4 < size { return .None }
+    .Some(Said { number: std.bytes.load_u64_le(heard, at + 4), found: heard[at + 12] == 1, from: at + 13, to: at + 4 + size })
+}
+
+/// The program says what nobody understands.
+@derive(Copy, Eq, Show)
+pub struct Garbled {}

@@ -1,0 +1,238 @@
+/// The program that says what coins are worth. It sits at the other end of the node's pipe (`node/pipe.blood`), gets every block that the network
+/// has built on, runs the transactions that have to do with coins, and answers what visitors ask about them.
+///
+///   svm live LIST HOST:PORT    SEND_KEY in the environment is the word that opens the pipe, RPC_URL the server that the clerk asks
+///
+/// LIST has the addresses of what must be there before the first transaction, one on each line (`seed.mjs --list`). It may also be a seed.
+namespace svm
+
+/// The longest thing that the node may send, and how many bytes are taken from the line at once.
+priv const LINE_MOST: u64 = 16_000_000
+priv const LINE_TAKE: u64 = 262_144
+
+/// How it stands, for the page about itself.
+priv struct LineCount {
+    blocks: u64
+    /// Transactions in them, those that were run, those that went through, and those that we could only guess at.
+    seen: u64
+    ran: u64
+    passed: u64
+    doubted: u64
+    /// Transactions whose lookup tables we do not know.
+    dark: u64
+    /// How long the last block took, and all of them, in nanoseconds.
+    last_ns: u64
+    all_ns: u64
+    late_ms: u64
+}
+
+pub struct Live {
+    bank: Bank
+    market: Market
+    count: LineCount
+    /// The hash of the last block.
+    before: Key
+    /// What we could not run (`doubt.blood`).
+    doubts: Doubts
+}
+
+pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed } {
+    let store = Store.new(secret)
+    let sown = world.len() > 8 && std.bytes.eq(world[0..8], b"BLOODSVM")
+    if sown { store.sow(world)? }
+    let watched: Vec<Key> = [PUMP, POOLS]
+    let l = Live {
+        bank: Bank.new(move store, move watched), market: Market.new(secret),
+        count: LineCount { blocks: 0, seen: 0, ran: 0, passed: 0, doubted: 0, dark: 0, last_ns: 0, all_ns: 0, late_ms: 0 }, before: SYSTEM, doubts: Doubts.new(secret),
+    }
+    if !sown { l.begin(read_list(world)?) }
+    l
+}
+
+/// Addresses, one on each line.
+priv fn read_list(text: [u8]) -> Vec<Key> fails { BadSeed } {
+    let out: Vec<Key> = []
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && text[i] != '\n' { continue }
+        let to = if i > from && text[i - 1] == '\r' { i - 1 } else { i }
+        if to > from { out.push(page_key(text[from..to]) ?? fail BadSeed { at: from }) }
+        from = i + 1
+    }
+    if out.len() == 0 { fail BadSeed { at: 0 } }
+    out
+}
+
+/// One thing out of the pipe: a block, or a question. What comes back goes to the node.
+pub fn Live.take(mut l: Live, frame: [u8]) -> Option<std.bytes.Bytes> {
+    let r = std.bytes.Reader.new(frame)
+    match r.u8()? {
+        1 => { let _ = l.block(mut r); .None },
+        2 => {
+            let number = r.u64_le()?
+            let path = r.take(r.remaining())?
+            for mint in page_mints(path) { l.wish_for(mint) }
+            .Some(l.answer(number, path))
+        },
+        _ => .None,
+    }
+}
+
+priv fn Live.answer(l: Live, number: u64, path: [u8]) -> std.bytes.Bytes {
+    let page: Option<Vec<u8>> = if path.eq(b"/market/state") { .Some(l.state()) } else { l.market.page(l.bank.store, path) }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let body: Vec<u8> = []
+    let found: u8 = 0
+    if move page is .Some(text) { body = move text; found = 1 }
+    out.push_u32_le((9 + body.len()).to_u32())
+    out.push_u64_le(number)
+    out.push_byte(found)
+    out.push_bytes(body)
+    out
+}
+
+/// How the program itself is doing.
+priv fn Live.state(l: Live) -> Vec<u8> {
+    let c: view LineCount = l.count
+    let d: view Doubts = l.doubts
+    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted}}"
+    std.bytes.of_str(text)
+}
+
+/// A block: its slot, the one it is built on, when it was made, how much later the node was done with it, its last hash, and its transactions.
+priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
+    let start = std.perf.now_ns()
+    let slot = r.u64_le()?
+    let parent = r.u64_le()?
+    let made_ms = r.u64_le()?
+    l.count.late_ms = r.u64_le()?
+    let last = key_at(r.take(32)?, 0)
+    let gap = l.market.slot > 0 && parent != l.market.slot
+    // The server may have seen blocks that we have missed, and others that the chain has dropped since.
+    l.open_letters(parent)
+    l.drop_letters(parent, slot)
+    l.market.slot = slot
+    l.market.now = made_ms / 1000
+    if l.market.since == 0 { l.market.since = l.market.now }
+    if gap { l.gap() }
+    l.bank.enter(slot, made_ms / 1000, l.before)
+    for _ in 0..r.u32_le()? {
+        let size = r.u16_le()?.to_u64()
+        l.step(r.take(size)?)
+    }
+    l.before = last
+    l.open_letters(slot)
+    for quote in move std.mem.take(mut l.market.quotes) { l.wish_for(quote) }
+    l.count.blocks += 1
+    l.count.last_ns = std.perf.now_ns() - start
+    l.count.all_ns += l.count.last_ns
+    .Some(())
+}
+
+/// Whether an account says that a transaction has to do with coins: pump.fun, a coin that we follow, its curve or pool, or a token account of it.
+priv fn Live.cares(l: Live, one: Key) -> bool {
+    if one == PUMP || one == LOOKUP_TABLE || l.market.spots.contains(one) || l.market.index.contains(one) { return true }
+    let place = l.bank.store.place(one)
+    if place == NO_PLACE { return false }
+    let a: view Account = l.bank.store.kept[place].account
+    a.data.len() >= 165 && (a.owner == TOKEN || a.owner == TOKEN_2022) && l.market.index.contains(key_at(a.data, 0))
+}
+
+/// A transaction. Most have nothing to do with coins.
+priv fn Live.step(mut l: Live, raw: [u8]) {
+    l.count.seen += 1
+    let .Some(t) = read_transaction(raw) else { return }
+    if t.keys.len() == 0 { return }
+    l.market.price_sol(t.keys[0], raw)
+    // Its accounts, those out of lookup tables included, and whether it may write to them.
+    let (keys, writes) = (t.keys.clone(), t.writable.clone())
+    let blind = false
+    for one in t.lendings {
+        let stands = l.bank.store.place(one.table)
+        if stands == NO_PLACE { blind = true; if l.doubts.ready { l.lack(one.table) }; continue }
+        let table: view Account = l.bank.store.kept[stands].account
+        for i in 0..one.writables + one.readables {
+            let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
+            let at = 56 + raw[place].to_u64() * 32
+            if at + 32 <= table.data.len() { keys.push(key_at(table.data, at)); writes.push(i < one.writables) } else { blind = true }
+        }
+    }
+    if blind { l.count.dark += 1 }
+    let wanted = false
+    if l.doubts.ready { for one in keys { if l.cares(one) { wanted = true; break } } }
+    if !wanted {
+        for i in 0..keys.len() { if writes[i] { l.bank.store.spoil(keys[i]) } }
+        return
+    }
+    let seal: [u8; 64] = [0; 64]
+    // The youngest kind has its signatures behind the message.
+    let from = if raw[0] == 0x81 { raw.len() - t.signers * 64 } else { 1 }
+    for i in 0..64 { seal[i] = raw[from + i] }
+    l.count.ran += 1
+    let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
+    if o.refusal is .Some(_) { l.doubt(t, keys, writes, seal, blind); return }
+    l.count.passed += 1
+    if o.doubt { l.count.doubted += 1 }
+    l.market.births(l.bank.store, o.events)
+    l.market.hold(o.holdings)
+    l.market.hear(l.bank.store, o.events, seal)
+}
+
+/// Hands the clerk the next question, and takes what he brings.
+priv fn Live.see_clerk(mut l: Live, clerk: Clerk) {
+    while true {
+        match clerk.answers.try_recv() { .Ok(answer) => l.answered(move answer), .Err(_) => break }
+    }
+    while l.ask() is .Some(ask) {
+        let keys = ask.keys.clone()
+        if clerk.asks.try_send(move ask) is .Err(_) { l.answered(Answer { slot: 0, keys: move keys, accounts: [] }); break }
+    }
+}
+
+/// Follows the node for good. If the line breaks, it knocks again a second later: what it knows, it keeps.
+pub fn follow(world: [u8], address: str, word: str, clerk: Clerk) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { BadSeed, std.Malformed, std.os.Errno } {
+    let secret: [u8; 16] = [0; 16]
+    let dice = std.sys.Random.bytes(16)?
+    for i in 0..16 { secret[i] = dice[i] }
+    let l = Live.new(world, std.crypto.SipKey.from_bytes(secret))?
+    let at = std.sys.SocketAddr.parse(address)?
+    while true {
+        match (try l.talk(at, word, clerk)) {
+            .Ok(_) => {},
+            .Err(why) => { std.sys.Stdio.eprintln("the line broke: $why") },
+        }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+/// One conversation with the node, until it hangs up.
+priv fn Live.talk(mut l: Live, at: std.sys.SocketAddr, word: str, clerk: Clerk) needs { std.sys.Net } fails { std.sys.IoError } {
+    let line = std.sys.Net.connect(at, .None)?
+    defer std.sys.Net.close_quiet(move line)
+    std.sys.Net.send(line, std.bytes.of_str("GET /pipe HTTP/1.1\r\nx-send-key: $word\r\n\r\n"))?
+    let heard = std.bytes.Bytes.with_capacity(LINE_TAKE * 4)
+    let greeted = false
+    while true {
+        if std.sys.Net.recv_upto(line, mut heard, LINE_TAKE)? == 0 { return }
+        let from: u64 = 0
+        if !greeted {
+            // The greeting ends with an empty line.
+            let i: u64 = 0
+            while i + 4 <= heard.len() && !heard.view_range(i, i + 4).eq(b"\r\n\r\n") { i += 1 }
+            if i + 4 > heard.len() { continue }
+            if !heard.view_range(0, 12).eq(b"HTTP/1.1 200") { fail std.sys.io(.Invalid, "the node does not open its pipe") }
+            greeted = true
+            from = i + 4
+        }
+        while heard.len() >= from + 4 {
+            let size = std.bytes.load_u32_le(heard, from).to_u64()
+            if size == 0 || size > LINE_MOST { fail std.sys.io(.Invalid, "the node says something odd") }
+            if heard.len() < from + 4 + size { break }
+            let back = l.take(heard.view_range(from + 4, from + 4 + size))
+            from += 4 + size
+            if back is .Some(text) { std.sys.Net.send(line, text)? }
+            l.see_clerk(clerk)
+        }
+        heard.consume(from)
+    }
+}

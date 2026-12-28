@@ -9,6 +9,8 @@ const last = new Map<string, string>();
 /** The last question for each page and how long its answer counts as new. An address with a question mark in it gets past the
  *  CDN, but no further than this. */
 const asked = new Map<string, { until: number; answer: Promise<string | null> }>();
+const marketAsked = new Map<string, { until: number; answer: Promise<string | null | undefined> }>();
+const MARKET_CACHE_MOST = 500;
 
 const ask = (path: string) => fetch(NODE_URL + path, { cache: "no-store", signal: AbortSignal.timeout(3000) });
 
@@ -40,6 +42,28 @@ export async function readCoin(mint: string): Promise<string | null | undefined>
   } catch {
     return undefined;
   }
+}
+
+/** A page from the node's own price engine (`/market/...`), deduplicated across callers for `seconds`.
+ *  Returns the JSON text on 200, null on 404, or undefined if unreachable / 503. */
+export function readMarket(path: string, seconds: number): Promise<string | null | undefined> {
+  const now = Date.now();
+  const before = marketAsked.get(path);
+  if (before && before.until > now) return before.answer;
+  if (marketAsked.size >= MARKET_CACHE_MOST) {
+    for (const [key, value] of marketAsked) if (value.until <= now || marketAsked.size >= MARKET_CACHE_MOST) marketAsked.delete(key);
+  }
+  const answer = (async (): Promise<string | null | undefined> => {
+    try {
+      const response = await ask(path);
+      if (response.status === 404) return null;
+      return response.ok ? await response.text() : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  marketAsked.set(path, { until: now + seconds * 1000, answer });
+  return answer;
 }
 
 /** Answers a browser. `seconds` is how long the CDN may hand the same answer to everybody. */

@@ -93,6 +93,7 @@ pub struct Ledger {
     past: Vec<Past>
     coins: Coins
     courier: Courier
+    pipe: Pipe
     table: Work
     table_ns: u64
     wishes: Vec<Wish>
@@ -199,6 +200,7 @@ pub fn Ledger.new(seed: u64, version: u16, move courier: Courier) -> Ledger {
         ends: []
         past: []
         coins: Coins.new(seed ^ 0x636f696e)
+        pipe: Pipe.new()
         courier: move courier
         table: Work.new(0, Now { ns: 0, ms: 0 })
         table_ns: 0
@@ -611,6 +613,7 @@ priv fn Ledger.pass(mut l: Ledger, work: Work, now: Now) {
     l.passed += 1
     l.coins.read(work.reading, work.block.slot, work.late_ms, now)
     l.courier.read(work.reading, work.block.slot, now)
+    l.pipe.read(work.reading, work.block.slot, work.block.parent, work.late_ms)
     let .Some(leader) = work.leader else { return }
     if l.past.len() >= PAST_MAX { let _ = l.past.try_remove(0) }
     l.past.push(Past {

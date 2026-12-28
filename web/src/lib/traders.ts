@@ -2,6 +2,7 @@
 
 import { page } from "./jupiter";
 import { isAddress, readTraders } from "./market-read";
+import { ourTraders } from "./ours";
 import { polled } from "./polled";
 
 /** What a wallet did with the coin. `bought`, `sold` and `gained` are dollars, `gain` is percent, `holds` is coins. */
@@ -22,7 +23,10 @@ export type Trader = {
 };
 
 const reader = polled<Trader[] | null>(30_000, null, async (mint) => {
-  const traders = isAddress(mint) ? readTraders(await page(`top-pnl-per-asset?assetId=${mint}`)) : [];
+  if (!isAddress(mint)) return () => [];
+  const ours = await ourTraders(mint);
+  if (ours) return () => ours;
+  const traders = readTraders(await page(`top-pnl-per-asset?assetId=${mint}`));
   return () => traders;
 });
 

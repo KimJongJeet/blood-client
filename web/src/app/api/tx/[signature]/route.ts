@@ -1,5 +1,6 @@
 import { seenByNode } from "@/lib/courier";
 import type { Look } from "@/lib/journey";
+import { isTooMuch } from "@/lib/pace";
 import { fresh, refuse, rpc } from "@/lib/rpc";
 import { why } from "@/lib/why";
 
@@ -17,7 +18,8 @@ async function status(signature: string): Promise<Omit<Look, "node">> {
  * Where a transaction stands: "pending", "done", or "failed" and why. That is the RPC server's word. `node` is what our
  * node saw of it: how many leaders have it, and the block it read it in.
  */
-export async function GET(_: Request, { params }: RouteContext<"/api/tx/[signature]">) {
+export async function GET(request: Request, { params }: RouteContext<"/api/tx/[signature]">) {
+  if (isTooMuch(request, "tx", 180)) return refuse("Too much at once. Wait a minute.", 429);
   const { signature } = await params;
   if (!SIGNATURE.test(signature)) return refuse("This is no signature.", 400);
   const [said, node] = await Promise.all([status(signature).catch(() => null), seenByNode(signature)]);

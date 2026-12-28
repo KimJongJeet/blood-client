@@ -1,0 +1,206 @@
+import type { Candle, Cut } from "./candles.ts";
+import type { Holder } from "./holders.ts";
+import type { Frame, Market, Stats } from "./market.ts";
+import { isAddress, list, number, record, share, SOL, text, whole } from "./market-read.ts";
+import { short } from "./format.ts";
+import type { Trader } from "./traders.ts";
+import type { Trade } from "./trades.ts";
+
+// What our own node says about coins. It runs the transactions of every block itself and writes these pages (`svm/pages.blood`), so a price in here
+// was reckoned from the chain and asked of nobody. Nothing here needs a browser, so the tests can run it.
+
+/** Coins can have a supply of many quadrillions. */
+const MANY = 1e24;
+const MONEY = 1e15;
+const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
+/** Seconds of the node's, as milliseconds. 0 stands for never. */
+const time = (v: unknown): number | null => {
+  const at = number(v, 1);
+  return at === null ? null : at * 1000;
+};
+
+/** The stretches of time that end a row, and how many seconds they last. */
+const STRETCHES: readonly [name: Frame, lasts: number][] = [["5m", 300], ["1h", 3_600], ["6h", 21_600], ["24h", 86_400]];
+
+/** A coin as our node reckons it. `whole`: the node has seen every trade since the first one. `full` are the stretches of time that it has seen from their
+ *  beginning; in the others there was more than it knows. */
+export type Ours = { market: Market; whole: boolean; full: readonly Frame[] };
+/** `at` is when the last block was made, `since` when the node began to count, `sol` what a SOL costs in dollars. */
+export type OurCoins = { at: number; since: number; sol: number | null; coins: Ours[] };
+
+function stretch(v: unknown): Stats {
+  const [change, buys, sells, bought, sold, traders, holders, liquidity] = list(v);
+  const [ins, outs] = [whole(buys) ?? 0, whole(sells) ?? 0];
+  const quiet = !ins && !outs;
+  return {
+    // Nothing loses more than all of it.
+    change: quiet ? null : number(change, -100, 1e12),
+    buys: ins,
+    sells: outs,
+    bought: number(bought) ?? 0,
+    sold: number(sold) ?? 0,
+    traders: whole(traders) ?? 0,
+    holders: quiet ? null : number(holders, -100, 1e12),
+    liquidity: quiet ? null : number(liquidity, -100, 1e12),
+  };
+}
+
+function readRow(row: unknown[], at: number, since: number): Ours | null {
+  const [mint, called, ticker, made, price, , coins, liquidity, holders, top, dev, early, curve, bonded, pool, , maker, makerCoins, makerBonded, mayhem] = row;
+  if (!isAddress(mint)) return null;
+  const [name, symbol] = [text(called, 60), text(ticker, 20)];
+  const [cost, supply, born] = [number(price) || null, number(coins, 0, MANY) || null, time(made)];
+  const worth = cost && supply ? cost * supply : null;
+  const seen = born !== null;
+  return {
+    whole: seen,
+    full: STRETCHES.filter(([, lasts]) => seen || since + lasts * 1000 <= at).map(([frame]) => frame),
+    market: {
+      mint,
+      name: name || symbol || short(mint, 4),
+      symbol: symbol || name.slice(0, 20) || short(mint, 4),
+      icon: null,
+      decimals: 6,
+      price: cost,
+      cap: worth,
+      fdv: worth,
+      liquidity: number(liquidity),
+      holders: whole(holders),
+      top: share(top),
+      dev: share(dev),
+      curve: share(curve),
+      launchpad: "pump.fun",
+      bonded: time(bonded),
+      pool: isAddress(pool) ? pool : null,
+      made: born,
+      supply,
+      maker: isAddress(maker) ? maker : null,
+      makerCoins: whole(makerCoins),
+      makerBonded: whole(makerBonded),
+      // pump.fun gives both rights away when it makes a coin.
+      mintable: false,
+      freezable: false,
+      links: { site: null, x: null, telegram: null },
+      stats: { "5m": stretch(row[22]), "1h": stretch(row[23]), "6h": stretch(row[24]), "24h": stretch(row[25]) },
+      minute: stretch(row[21]),
+      circulating: supply,
+      snipers: share(early),
+      mayhem: mayhem === 1,
+    },
+  };
+}
+
+/** A page with rows, or null if it is none. */
+export function readCoins(answer: unknown): OurCoins | null {
+  const page = record(answer);
+  const [at, since] = [time(page.at), time(page.since)];
+  if (at === null || since === null || !Array.isArray(page.rows)) return null;
+  return { at, since, sol: number(page.sol) || null, coins: page.rows.map((row) => readRow(list(row), at, since)).filter((one) => one !== null) };
+}
+
+/** What stands in both, ours first. What only somebody else knows, or what began before our node did, comes from there. */
+export function both(ours: Ours | undefined, theirs: Market | undefined): Market | undefined {
+  if (!ours || !theirs) return ours?.market ?? theirs;
+  const { market, full } = ours;
+  const all: Record<string, unknown> = { ...theirs };
+  for (const [key, value] of Object.entries(market)) if (value !== null && value !== undefined && key !== "links" && key !== "stats") all[key] = value;
+  // How many coins somebody made before our node began, it cannot know.
+  for (const key of ["makerCoins", "makerBonded"] as const) all[key] = Math.max(market[key] ?? 0, theirs[key] ?? 0) || (market[key] ?? theirs[key]);
+  // Names as whoever looks at all coins writes them.
+  [all.name, all.symbol, all.links] = [theirs.name, theirs.symbol, theirs.links];
+  all.stats = Object.fromEntries(STRETCHES.map(([frame]) => [frame, full.includes(frame) ? market.stats[frame] : theirs.stats[frame]]));
+  return all as Market;
+}
+
+/** The pages of one coin say whether the node has seen it from the first trade on. */
+const isWhole = (page: Record<string, unknown>) => page.whole === 1;
+
+export type OurTrades = { whole: boolean; trades: Trade[]; next: string | null };
+/** How many trades the node puts on a page. */
+const PAGE = 100;
+/** Trades, newest first. `next` leads to the page with older ones. */
+export function readOurTrades(answer: unknown): OurTrades | null {
+  const page = record(answer);
+  if (!Array.isArray(page.trades)) return null;
+  const trades = page.trades.flatMap((row): Trade[] => {
+    const [n, tx, at, buy, usd, , amount, price, trader] = list(row);
+    const [id, when, coins] = [whole(n), time(at), number(amount, 0, MANY)];
+    if (id === null || when === null || !coins || !isAddress(trader) || typeof tx !== "string" || !SIGNATURE.test(tx)) return [];
+    const dollars = number(usd) ?? 0;
+    const sol = number(page.sol);
+    return [{ id: String(id), tx, at: when, buy: buy === 1, usd: dollars, sol: sol ? dollars / sol : null, amount: coins, price: number(price) || dollars / coins, trader }];
+  });
+  const last = whole(list(page.trades.at(-1))[0]);
+  return { whole: isWhole(page), trades, next: page.trades.length >= PAGE && last ? String(last) : null };
+}
+
+type Wallet = { address: string; kind: Holder["kind"]; holds: number; bought: number; sold: number; boughtCoins: number; soldCoins: number; buys: number; sells: number; gained: number; gain: number | null; marks: string[] };
+const KINDS = ["wallet", "curve", "pool"] as const;
+const NAMES = { curve: "pump.fun curve", pool: "PumpSwap" };
+
+function wallets(answer: unknown): Wallet[] | null {
+  const page = record(answer);
+  if (!Array.isArray(page.wallets) || !isWhole(page)) return null;
+  const price = number(page.price) ?? 0;
+  return page.wallets.flatMap((row): Wallet[] => {
+    const [address, kind, coins, ...rest] = list(row);
+    if (!isAddress(address)) return [];
+    const [bought, sold] = rest.slice(0, 2).map((v) => number(v, 0, MONEY) ?? 0);
+    const [boughtCoins, soldCoins] = rest.slice(2, 4).map((v) => number(v, 0, MANY) ?? 0);
+    const holds = number(coins, 0, MANY) ?? 0;
+    const gained = sold + holds * price - bought;
+    return [{
+      address,
+      kind: KINDS[whole(kind) ?? 0] ?? "wallet",
+      holds,
+      bought,
+      sold,
+      boughtCoins,
+      soldCoins,
+      buys: whole(rest[4]) ?? 0,
+      sells: whole(rest[5]) ?? 0,
+      gained,
+      gain: bought > 0 ? (gained / bought) * 100 : null,
+      marks: rest[6] === 2 ? ["sniper"] : [],
+    }];
+  });
+}
+
+/** The largest wallets, or null if the node has not seen the coin from its first trade on: then it does not know who else has some. */
+export const readOurHolders = (answer: unknown): Holder[] | null =>
+  wallets(answer)
+    ?.filter(({ holds }) => holds > 0)
+    .map(({ address, kind, holds, bought, gained, gain, marks }) => {
+      const market = kind === "curve" || kind === "pool";
+      return { address, amount: holds, share: null, name: market ? NAMES[kind] : null, kind, who: null, sol: null, marks, gained: market || !bought ? null : gained, gain: market ? null : gain };
+    }) ?? null;
+
+/** Those who made the most with it, the best one first. */
+export const readOurTraders = (answer: unknown): Trader[] | null =>
+  wallets(answer)
+    ?.filter(({ kind, buys, sells }) => kind === "wallet" && buys + sells > 0)
+    .map(({ kind: _, ...one }) => ({ ...one, name: null, who: null }))
+    .sort((a, b) => b.gained - a.gained) ?? null;
+
+/** Candles of the market cap or the price, in dollars or SOL. The node keeps them in what the coin trades against, together with what that cost. */
+export function readOurCandles(answer: unknown, { what, unit }: Pick<Cut, "what" | "unit">): { whole: boolean; candles: Candle[] } | null {
+  const page = record(answer);
+  if (!Array.isArray(page.candles)) return null;
+  const [supply, sol] = [number(page.supply, 0, MANY) ?? 0, number(page.sol) ?? 0];
+  const candles = page.candles.flatMap((row): Candle[] => {
+    const [at, open, high, low, close, volume, rate] = list(row).map((v) => number(v, 0, MANY) ?? 0);
+    const money = unit === "usd" ? rate : sol && rate ? rate / sol : 0;
+    const times = money * (what === "cap" ? supply : 1);
+    if (!at || !open || !close || !times) return [];
+    return [{ time: at, open: open * times, high: Math.max(high, open, close) * times, low: Math.min(low || open, open, close) * times, close: close * times, volume: volume * money }];
+  });
+  return { whole: isWhole(page), candles };
+}
+
+/** What the coin itself says: its names, and the address of the page where its maker has put the rest. */
+export function readAboutCoin(answer: unknown): { name: string; symbol: string; uri: string } | null {
+  const page = record(answer);
+  return typeof page.uri === "string" ? { name: text(page.name, 60), symbol: text(page.symbol, 20), uri: page.uri.slice(0, 300) } : null;
+}
+
+export { SOL };

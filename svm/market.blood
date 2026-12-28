@@ -1,0 +1,492 @@
+/// What coins are worth, who has them and who trades them, reckoned from what transactions did.
+///
+/// The bank says what pump.fun and PumpSwap told about a trade, and whose token accounts changed. Nothing here comes from anywhere else.
+namespace svm
+
+pub const POOLS: Key = key("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA")
+priv const USDC: Key = key("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v")
+
+/// How many coins are remembered, and how old one is before it may be forgotten, in seconds.
+priv const COINS_FULL: u64 = 12_000
+priv const COIN_YOUNG: u64 = 600
+/// How many wallets of a coin are remembered, and how many of its trades.
+priv const COIN_WALLETS: u64 = 40_000
+priv const COIN_TRADES: u64 = 1_200
+/// How many bars of a second, a minute and an hour a coin keeps.
+priv const COIN_SECONDS: u64 = 1_200
+priv const COIN_MINUTES: u64 = 3_000
+priv const COIN_HOURS: u64 = 2_200
+/// Whoever bought within so many slots of the launch was there first.
+priv const COIN_EARLY: u64 = 4
+/// What can be bought on a curve, unless the coin says otherwise.
+priv const COIN_FOR_SALE: u64 = 793_100_000_000_000
+
+/// A stretch of time in which somebody traded. Prices and sums are in whole coins of what the coin trades against, and `rate` is what one of
+/// those cost in dollars, 0 if nobody knows.
+@derive(Copy)
+pub struct CoinBar {
+    at: u32
+    open: f32
+    high: f32
+    low: f32
+    close: f32
+    bought: f32
+    sold: f32
+    buys: u32
+    sells: u32
+    holders: u32
+    pool: f32
+    rate: f32
+}
+
+/// One trade: the transaction's first signature, when, what was paid, how many coins, the price afterwards, and the wallet's place.
+@derive(Copy)
+pub struct CoinTrade { seal: [u8; 64], at: u32, buy: bool, money: f32, coins: f32, price: f32, rate: f32, who: u32 }
+
+/// A wallet that has or had the coin. `amount` is in the smallest units, sums are dollars.
+@derive(Copy)
+pub struct CoinWallet {
+    key: Key
+    amount: u64
+    bought: f32
+    sold: f32
+    coins_bought: f32
+    coins_sold: f32
+    buys: u32
+    sells: u32
+    first: u32
+    last: u32
+    early: bool
+}
+
+pub struct Coin {
+    mint: Key
+    name: str
+    symbol: str
+    uri: str
+    maker: Key
+    /// When it was made, in seconds, and in which slot. 0 if that was before we began.
+    made: u64
+    slot: u64
+    /// What it trades against, and by how much the smallest units of the two are smaller than a whole coin.
+    quote: Key
+    small: f64
+    quote_small: f64
+    supply: u64
+    /// The curve, and how many coins it had for sale. Then the pool it moved to, and when.
+    curve: Key
+    for_sale: u64
+    unsold: u64
+    pool: Option<Key>
+    bonded: u64
+    mayhem: bool
+    /// What a whole coin costs, and what lies in the curve or the pool, in whole coins of the other side.
+    price: f64
+    inside: f64
+    seconds: Vec<CoinBar>
+    minutes: Vec<CoinBar>
+    hours: Vec<CoinBar>
+    wallets: Vec<CoinWallet>
+    who: std.SecureMap<Key, u32>
+    holders: u64
+    trades: Vec<CoinTrade>
+    /// How many trades there were in all.
+    traded: u64
+    /// When it was last traded, in seconds.
+    heard: u64
+    /// Whether we have seen it from its first trade on. Otherwise we do not know who else has some.
+    whole: bool
+    /// How much money its pool only reckons with.
+    imagined: i64
+    /// The accounts that say how its curve or pool stands, and others that its trades need. The slot in which that last changed, and the one for which the chain has confirmed it.
+    parts: Vec<Key>
+    sides: Vec<Key>
+    moved: u64
+    checked: u64
+}
+
+pub struct Market {
+    coins: Vec<Coin>
+    /// Coin to place, and curve or pool to place.
+    index: std.SecureMap<Key, u64>
+    spots: std.SecureMap<Key, u64>
+    /// How many coins somebody made, and how many of them moved to a pool.
+    makers: std.SecureMap<Key, (u32, u32)>
+    secret: std.crypto.SipKey
+    /// The slot and the time of the block that is being read, in seconds.
+    slot: u64
+    now: u64
+    /// Dollars for a SOL, and when they were said.
+    sol: f64
+    sol_at: u64
+    /// When we began to count.
+    since: u64
+    made: u64
+    trades: u64
+    /// Coins that others trade against and that we do not know.
+    quotes: Vec<Key>
+}
+
+pub fn Market.new(secret: std.crypto.SipKey) -> Market {
+    Market {
+        coins: [], index: std.SecureMap.with_key(secret), spots: std.SecureMap.with_key(secret), makers: std.SecureMap.with_key(secret), secret,
+        slot: 0, now: 0, sol: 0.0, sol_at: 0, since: 0, made: 0, trades: 0, quotes: [],
+    }
+}
+
+pub fn Market.find(m: Market, mint: Key) -> Option<u64> { m.index.get_cloned(mint) }
+
+/// What Anchor's programs put in front of everything they tell.
+priv const COIN_TOLD: [u8; 8] = [0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d]
+priv const COIN_CREATED: u64 = 0x7663_ebde_4da9_721b
+priv const COIN_TRADED: u64 = 0xee61_e64e_d37f_dbbd
+priv const COIN_MOVED: u64 = 0x94ea_945c_b95d_e9bd
+priv const COIN_BOUGHT: u64 = 0x7777_f52c_1f52_f467
+priv const COIN_SOLD: u64 = 0x2adc_03a5_0a37_2f3e
+
+/// The coins that were made in a transaction. That comes first: their makers have some before anything is said about a trade.
+pub fn Market.births(mut m: Market, store: Store, events: [Event]) {
+    for i in 0..events.len() {
+        let data: [u8] = events[i].data
+        if events[i].program == PUMP && data.len() >= 16 && std.bytes.eq(data[0..8], COIN_TOLD) && std.bytes.load_u64_le(data, 8) == COIN_CREATED {
+            let _ = m.create(store, data)
+        }
+    }
+}
+
+/// Reads what the two programs told about trades in a transaction that went through, in the order in which they did.
+pub fn Market.hear(mut m: Market, store: Store, events: [Event], seal: [u8; 64]) {
+    for i in 0..events.len() {
+        let data: [u8] = events[i].data
+        if data.len() < 16 || !std.bytes.eq(data[0..8], COIN_TOLD) { continue }
+        let tag = std.bytes.load_u64_le(data, 8)
+        if events[i].program == PUMP {
+            if tag == COIN_TRADED { let _ = m.on_curve(data, seal) } else if tag == COIN_MOVED { m.move_coin(store, data) }
+        } else if events[i].program == POOLS {
+            if tag == COIN_BOUGHT { let _ = m.in_pool(data, true, seal) } else if tag == COIN_SOLD { let _ = m.in_pool(data, false, seal) }
+        }
+    }
+}
+
+/// A text behind its length, no longer than `most` bytes.
+priv fn coin_text(mut r: std.bytes.Reader, most: u64) -> Option<str> {
+    let length = r.u32_le()?.to_u64()
+    let bytes = r.take(length)?
+    let to = less(bytes.len(), most)
+    // Not in the middle of a letter.
+    while to > 0 && to < bytes.len() && bytes[to] & 0xc0 == 0x80 { to -= 1 }
+    .Some(Vec.into_str(bytes[0..to].to_vec()) ?? "?")
+}
+
+/// How much smaller the smallest unit of a coin is than a whole one.
+priv fn coin_small(store: Store, mint: Key) -> f64 {
+    if mint == WRAPPED { return 1_000_000_000.0 }
+    let place = store.place(mint)
+    let digits: u64 = 6
+    if place != NO_PLACE && store.kept[place].account.data.len() > 44 { digits = less(store.kept[place].account.data[44].to_u64(), 18) }
+    let out: f64 = 1.0
+    for _ in 0..digits { out = out * 10.0 }
+    out
+}
+
+/// What a coin trades against: nobody's address stands for SOL.
+priv fn coin_quote(told: Key) -> Key { if told == SYSTEM { WRAPPED } else { told } }
+
+/// A coin was made.
+priv fn Market.create(mut m: Market, store: Store, data: [u8]) -> Option<()> {
+    let r = std.bytes.Reader.new(data[16..])
+    let name = coin_text(mut r, 64)?
+    let symbol = coin_text(mut r, 24)?
+    let uri = coin_text(mut r, 300)?
+    let mint = key_at(r.take(32)?, 0)
+    let curve = key_at(r.take(32)?, 0)
+    let _ = r.take(32)?
+    let maker = key_at(r.take(32)?, 0)
+    let _ = r.u64_le()?
+    let coins_inside = r.u64_le()?
+    let money_inside = r.u64_le()?
+    let for_sale = r.u64_le()?
+    let supply = r.u64_le()?
+    let program = key_at(r.take(32)?, 0)
+    let mayhem = r.u8() ?? 0
+    let _ = r.u8() ?? 0
+    let quote = if r.remaining() >= 40 { coin_quote(key_at(r.take(32)?, 0)) } else { WRAPPED }
+    if quote != WRAPPED { money_inside = r.u64_le()? }
+    if m.index.contains(mint) || for_sale == 0 || coins_inside == 0 { return .None }
+    let (small, quote_small) = (coin_small(store, mint), coin_small(store, quote))
+    let c = Coin {
+        mint, name, symbol, uri, maker, made: m.now, slot: m.slot, quote, small, quote_small, supply, curve, for_sale, unsold: for_sale,
+        pool: .None, bonded: 0, mayhem: mayhem == 1, price: money_inside.to_f64() / quote_small / (coins_inside.to_f64() / small),
+        inside: money_inside.to_f64() / quote_small, seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret),
+        holders: 0, trades: [], traded: 0, heard: m.now, whole: true, imagined: 0, parts: [], sides: [], moved: m.slot, checked: 0,
+    }
+    c.find_parts(store, program)
+    let had = m.makers.get_cloned(maker) ?? (0, 0)
+    m.makers.insert(maker, (had.0 + 1, had.1))
+    m.made += 1
+    m.add(move c)
+    .Some(())
+}
+
+/// Finds a place for a coin. When there is no room, the one that has been quiet for the longest leaves.
+pub fn Market.add(mut m: Market, move c: Coin) {
+    let (mint, curve, pool) = (c.mint, c.curve, c.pool)
+    if c.quote != WRAPPED && c.quote != USDC && !m.index.contains(c.quote) && m.quotes.len() < 100 { m.quotes.push(c.quote) }
+    let place = m.coins.len()
+    if place < COINS_FULL { m.coins.push(move c) } else {
+        place = 0
+        let quiet = std.u64.MAX
+        for i in 0..m.coins.len() {
+            if m.coins[i].heard < quiet && m.coins[i].made + COIN_YOUNG < m.now { quiet = m.coins[i].heard; place = i }
+        }
+        let _ = m.index.remove(m.coins[place].mint)
+        let _ = m.spots.remove(m.coins[place].curve)
+        if m.coins[place].pool is .Some(old) { let _ = m.spots.remove(old) }
+        m.coins[place] = move c
+    }
+    m.index.insert(mint, place)
+    m.spots.insert(curve, place)
+    if pool is .Some(at) { m.spots.insert(at, place) }
+}
+
+/// A coin left its curve.
+priv fn Market.move_coin(mut m: Market, store: Store, data: [u8]) {
+    if data.len() < 176 { return }
+    if m.index.get_cloned(key_at(data, 48)) is .Some(place) { m.bond(store, place, key_at(data, 144)) }
+}
+
+/// From now on the coin trades in a pool.
+pub fn Market.bond(mut m: Market, store: Store, place: u64, pool: Key) {
+    if m.coins[place].pool is .Some(_) { return }
+    m.coins[place].pool = .Some(pool)
+    m.coins[place].bonded = m.now
+    m.coins[place].unsold = 0
+    m.coins[place].moved = m.slot
+    let program = store.owner(m.coins[place].mint) ?? TOKEN_2022
+    m.coins[place].find_parts(store, program)
+    m.spots.insert(pool, place)
+    let maker = m.coins[place].maker
+    let had = m.makers.get_cloned(maker) ?? (1, 0)
+    m.makers.insert(maker, (had.0, had.1 + 1))
+}
+
+/// A trade on a curve.
+priv fn Market.on_curve(mut m: Market, data: [u8], seal: [u8; 64]) -> Option<()> {
+    if data.len() < 270 { return .None }
+    let place = m.index.get_cloned(key_at(data, 16))?
+    let money = std.bytes.load_u64_le(data, 48)
+    let inside = std.bytes.load_u64_le(data, 105)
+    // Behind the name of the order: who shares the creator's fee, 34 bytes each, and then the coin that it trades against.
+    let tail = 270 + std.bytes.load_u32_le(data, 266).to_u64()
+    if data.len() >= tail + 37 {
+        let at = tail + 37 + less(std.bytes.load_u32_le(data, tail + 33).to_u64(), 1_000) * 34
+        if data.len() >= at + 56 && coin_quote(key_at(data, at)) != WRAPPED {
+            money = std.bytes.load_u64_le(data, at + 32)
+            inside = std.bytes.load_u64_le(data, at + 40)
+        }
+    }
+    m.coins[place].unsold = std.bytes.load_u64_le(data, 129)
+    m.trade(place, data[64] == 1, key_at(data, 65), money, std.bytes.load_u64_le(data, 56), inside, 0, std.bytes.load_u64_le(data, 113), seal)
+    .Some(())
+}
+
+/// A trade in a pool. The program tells what was in it before, and how much money it only reckons with.
+priv fn Market.in_pool(mut m: Market, data: [u8], buy: bool, seal: [u8; 64]) -> Option<()> {
+    if data.len() < 368 { return .None }
+    let place = m.spots.get_cloned(key_at(data, 128))?
+    let coins = std.bytes.load_u64_le(data, 24)
+    let money = std.bytes.load_u64_le(data, 72)
+    let kept = std.bytes.load_u64_le(data, 88)
+    let (coins_inside, inside) = (std.bytes.load_u64_le(data, 56), std.bytes.load_u64_le(data, 64))
+    if buy { coins_inside -= less(coins, coins_inside); inside += money + kept } else { coins_inside += coins; inside -= less(money - less(kept, money), inside) }
+    let at = if buy && data.len() >= 413 { 445 + std.bytes.load_u32_le(data, 409).to_u64() } else { 400 }
+    m.trade(place, buy, key_at(data, 160), money, coins, inside, reckoned(data, at), coins_inside, seal)
+    .Some(())
+}
+
+/// The money that a pool only reckons with: 16 bytes, and it may be less than nothing. 0 if it is not there or beyond all measure.
+pub fn reckoned(data: [u8], at: u64) -> i64 {
+    if data.len() < at + 16 { return 0 }
+    let (low, high) = (std.bytes.load_i64_le(data, at), std.bytes.load_i64_le(data, at + 8))
+    if high == 0 && low >= 0 || high == -1 && low < 0 { low } else { 0 }
+}
+
+/// Writes a trade down. `inside` and `coins_inside` are what the curve or the pool has afterwards.
+priv fn Market.trade(mut m: Market, place: u64, buy: bool, who: Key, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64]) {
+    m.coins[place].moved = m.slot
+    m.note(place, CoinDeal { at: m.now, slot: m.slot, buy, who: .Some(who), money, coins, inside, imagined, coins_inside, seal })
+}
+
+/// Writes down a trade of now or of a moment ago.
+pub fn Market.note(mut m: Market, place: u64, deal: CoinDeal) {
+    if deal.coins_inside == 0 || deal.coins == 0 { return }
+    let rate = m.rate(m.coins[place].quote)
+    m.trades += 1
+    m.coins[place].trade(deal, rate)
+}
+
+/// What a coin that others trade against costs in dollars, 0 if we do not know it.
+pub fn Market.rate(m: Market, quote: Key) -> f64 {
+    if quote == WRAPPED { return m.sol }
+    if quote == USDC { return 1.0 }
+    let .Some(place) = m.index.get_cloned(quote) else { return 0.0 }
+    let other = m.coins[place].quote
+    m.coins[place].price * (if other == WRAPPED { m.sol } else if other == USDC { 1.0 } else { 0.0 })
+}
+
+/// A trade as the programs tell it, in the smallest units; `inside` and `coins_inside` are what the curve or the pool has afterwards, `imagined` is money
+/// that it only reckons with. `who` is `None` if we only know that something was traded.
+@derive(Copy)
+pub struct CoinDeal { at: u64, slot: u64, buy: bool, who: Option<Key>, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64] }
+
+priv fn Coin.trade(mut c: Coin, deal: CoinDeal, rate: f64) {
+    let (now, slot, buy, money, coins) = (deal.at, deal.slot, deal.buy, deal.money, deal.coins)
+    let (inside, imagined, coins_inside) = (deal.inside, deal.imagined, deal.coins_inside)
+    let (sum, amount) = (money.to_f64() / c.quote_small, coins.to_f64() / c.small)
+    let was = c.price
+    c.price = std.f64.max(inside.to_f64() + imagined.to_f64(), 0.0) / c.quote_small / (coins_inside.to_f64() / c.small)
+    c.inside = inside.to_f64() / c.quote_small
+    c.imagined = imagined
+    if now > c.heard { c.heard = now }
+    let bar = CoinBar {
+        at: 0, open: was.to_f32(), high: c.price.to_f32(), low: c.price.to_f32(), close: c.price.to_f32(), bought: if buy { sum.to_f32() } else { 0.0 },
+        sold: if buy { 0.0 } else { sum.to_f32() }, buys: if buy { 1 } else { 0 }, sells: if buy { 0 } else { 1 }, holders: c.holders.to_u32(),
+        pool: c.inside.to_f32(), rate: rate.to_f32(),
+    }
+    add_bar(mut c.seconds, bar, now, 1, COIN_SECONDS)
+    add_bar(mut c.minutes, bar, now, 60, COIN_MINUTES)
+    add_bar(mut c.hours, bar, now, 3600, COIN_HOURS)
+    let .Some(who) = deal.who else { return }
+    c.traded += 1
+    let place = c.meet(who, now)
+    if place != NO_PLACE {
+        let dollars = (sum * rate).to_f32()
+        if c.wallets[place].buys + c.wallets[place].sells == 0 {
+            c.wallets[place].first = now.to_u32()
+            c.wallets[place].early = buy && c.slot > 0 && slot <= c.slot + COIN_EARLY
+        }
+        c.wallets[place].last = now.to_u32()
+        if buy {
+            c.wallets[place].buys += 1
+            c.wallets[place].bought += dollars
+            c.wallets[place].coins_bought += amount.to_f32()
+        } else {
+            c.wallets[place].sells += 1
+            c.wallets[place].sold += dollars
+            c.wallets[place].coins_sold += amount.to_f32()
+        }
+    }
+    if c.trades.len() >= COIN_TRADES { Vec.drop_front(mut c.trades, COIN_TRADES / 4) }
+    c.trades.push(CoinTrade {
+        seal: deal.seal, at: now.to_u32(), buy, money: sum.to_f32(), coins: amount.to_f32(), price: c.price.to_f32(), rate: rate.to_f32(),
+        who: if place == NO_PLACE { std.u32.MAX } else { place.to_u32() },
+    })
+}
+
+/// Adds a trade to the bar that `now` falls into, or begins that bar.
+priv fn add_bar(mut list: Vec<CoinBar>, trade: CoinBar, now: u64, wide: u64, most: u64) {
+    let at = (now - now % wide).to_u32()
+    let last = list.len()
+    if last > 0 && list[last - 1].at >= at {
+        let b = list[last - 1]
+        if trade.high > b.high { b.high = trade.high }
+        if trade.low < b.low { b.low = trade.low }
+        b.close = trade.close
+        b.bought += trade.bought
+        b.sold += trade.sold
+        b.buys += trade.buys
+        b.sells += trade.sells
+        b.holders = trade.holders
+        b.pool = trade.pool
+        b.rate = trade.rate
+        list[last - 1] = b
+        return
+    }
+    if last >= most { Vec.drop_front(mut list, most / 4) }
+    let b = trade
+    b.at = at
+    if b.open <= 0.0 { b.open = b.close }
+    if b.open > b.high { b.high = b.open }
+    if b.open < b.low { b.low = b.open }
+    list.push(b)
+}
+
+/// The place of a wallet, a new one if the coin has not met it. `NO_PLACE` if it knows too many.
+priv fn Coin.meet(mut c: Coin, who: Key, now: u64) -> u64 {
+    if c.who.get_cloned(who) is .Some(place) { return place.to_u64() }
+    let place = c.wallets.len()
+    if place >= COIN_WALLETS { return NO_PLACE }
+    c.who.insert(who, place.to_u32())
+    c.wallets.push(CoinWallet {
+        key: who, amount: 0, bought: 0.0, sold: 0.0, coins_bought: 0.0, coins_sold: 0.0, buys: 0, sells: 0, first: now.to_u32(), last: 0, early: false,
+    })
+    place
+}
+
+/// Whether it is the curve or the pool itself.
+pub fn Coin.is_market(c: Coin, who: Key) -> bool {
+    if who == c.curve { return true }
+    match c.pool { .Some(pool) => pool == who, .None => false }
+}
+
+/// Token accounts have other balances now.
+pub fn Market.hold(mut m: Market, holdings: [Holding]) {
+    let now = m.now
+    for h in holdings {
+        let .Some(place) = m.index.get_cloned(h.mint) else { continue }
+        if h.after == h.before { continue }
+        let at = m.coins[place].meet(h.owner, now)
+        if at == NO_PLACE { continue }
+        let had = m.coins[place].wallets[at].amount
+        let has = if h.after > h.before { had + (h.after - h.before) } else { had - less(had, h.before - h.after) }
+        m.coins[place].wallets[at].amount = has
+        if m.coins[place].is_market(h.owner) { continue }
+        if had == 0 && has > 0 { m.coins[place].holders += 1 } else if had > 0 && has == 0 { m.coins[place].holders -= less(1, m.coins[place].holders) }
+    }
+}
+
+/// Dollars for a SOL, as the two houses that publish it for everybody sign it into the blocks: Pyth's message, sent by those who always do.
+priv const SOL_FEED: [u8; 32] = [
+    0xef, 0x0d, 0x8b, 0x6f, 0xda, 0x2c, 0xeb, 0xa4, 0x1d, 0xa1, 0x5d, 0x40, 0x95, 0xd1, 0xda, 0x39, 0x2a, 0x0d, 0x2f, 0x8e, 0xd0, 0xc6, 0xc7, 0xbc,
+    0x0f, 0x4c, 0xfa, 0xc8, 0xc2, 0x80, 0xb5, 0x6d,
+]
+priv const SOL_SAYERS: [Key; 2] = [key("9F6ApEtzkHVdZXzsury6BYmyEh4pahDBxuhNLaGC6saC"), key("8FDynwpHpsRd3vbVY5sG2pwJsEev7GsLuXjg5EbUKfAp")]
+
+/// Reads the price out of a transaction, if it carries one. The node has checked its signature.
+pub fn Market.price_sol(mut m: Market, payer: Key, raw: [u8]) {
+    if payer != SOL_SAYERS[0] && payer != SOL_SAYERS[1] { return }
+    let i: u64 = 1
+    while i + 60 <= raw.len() {
+        if raw[i] == SOL_FEED[0] && raw[i - 1] == 0 && std.bytes.eq(raw[i..i + 32], SOL_FEED) {
+            let price = std.bytes.load_u64_be(raw, i + 32)
+            let down = 0u32.wrapping_sub(std.bytes.load_u32_be(raw, i + 48)).to_u64()
+            let said = std.bytes.load_u64_be(raw, i + 52)
+            if price > 0 && price < 1_000_000_000_000_000 && down <= 12 && said >= m.sol_at && said <= m.now + 60 && said + 120 > m.now {
+                let sol = price.to_f64()
+                for _ in 0..down { sol = sol / 10.0 }
+                // Nobody's slip of the pen moves all prices.
+                if m.sol == 0.0 || sol < m.sol * 1.2 && sol > m.sol * 0.8 || said > m.sol_at + 600 { m.sol = sol; m.sol_at = said }
+            }
+            return
+        }
+        i += 1
+    }
+}
+
+/// The accounts that tell how the coin's curve or pool stands: the curve and what is in it, or the pool and what is in that. `program` is the token
+/// program that the coin belongs to.
+pub fn Coin.find_parts(mut c: Coin, store: Store, program: Key) {
+    let other = store.owner(c.quote) ?? TOKEN
+    let parts: Vec<Key> = []
+    if c.pool is .Some(pool) {
+        parts.push(pool)
+        parts.push(purse_of(pool, c.mint, program))
+        parts.push(purse_of(pool, c.quote, other))
+    } else {
+        parts.push(c.curve)
+        parts.push(purse_of(c.curve, c.mint, program))
+        if c.quote != WRAPPED { parts.push(purse_of(c.curve, c.quote, other)) }
+    }
+    c.parts = move parts
+    c.sides = if c.mayhem { [mayhem_of(c.mint), purse_of(MAYHEM_AGENT, c.mint, program)] } else { [] }
+}

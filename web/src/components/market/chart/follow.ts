@@ -1,4 +1,4 @@
-import { type Cut, fromGecko, fromJupiter, lasts, type Spare } from "@/lib/candles";
+import { type Cut, fromGecko, fromJupiter, fromOurs, lasts, type Spare } from "@/lib/candles";
 import type { Drawing, Track } from "./draw";
 
 /** Milliseconds between two questions for the newest candles. GeckoTerminal allows far fewer. */
@@ -28,15 +28,23 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, s
     const count = Math.min(Math.max(FIRST, drawing.holds(cut)), 5_000);
     let candles;
     let second = false;
-    try {
-      candles = await fromJupiter(cut, count, null, signal);
-    } catch {
-      if (signal.aborted) return;
-      candles = await fromGecko(cut, count, null, spare(), signal);
-      second = true;
+    let ours = false;
+    const own = await fromOurs(cut, count, null, signal).catch(() => null);
+    if (signal.aborted) return;
+    if (own && own.whole && own.candles.length) {
+      candles = own.candles;
+      ours = true;
+    } else {
+      try {
+        candles = await fromJupiter(cut, count, null, signal);
+      } catch {
+        if (signal.aborted) return;
+        candles = await fromGecko(cut, count, null, spare(), signal);
+        second = true;
+      }
     }
     if (signal.aborted) return;
-    track = { cut, candles, whole: candles.length < count, asked, spare: second };
+    track = { cut, candles, whole: candles.length < Math.min(count, ours ? 1_000 : count), asked, spare: second, ours };
     tracks.set(keyOf(cut), track);
     drawing.show(track);
     tell(candles.length ? "there" : "none");
@@ -47,7 +55,14 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, s
     const asked = Date.now();
     const count = Math.ceil((asked - known.asked) / 1000 / lasts(cut.step)) + 6;
     if (known.spare || !known.candles.length || count > MOST) return begin();
-    const fresh = await fromJupiter(cut, count, null, signal);
+    let fresh;
+    if (known.ours) {
+      const own = await fromOurs(cut, count, null, signal);
+      if (!own) return begin();
+      fresh = own.candles;
+    } else {
+      fresh = await fromJupiter(cut, count, null, signal);
+    }
     if (signal.aborted) return;
     known.asked = asked;
     drawing.add(known, fresh);
@@ -85,7 +100,11 @@ export function follow(drawing: Drawing, tracks: Map<string, Track>, cut: Cut, s
       const known = track;
       const before = known.candles[0].time;
       try {
-        const older = known.spare ? await fromGecko(cut, PAGE, before, spare(), signal) : await fromJupiter(cut, PAGE, before, signal);
+        const older = known.ours
+          ? ((await fromOurs(cut, PAGE, before, signal))?.candles ?? [])
+          : known.spare
+            ? await fromGecko(cut, PAGE, before, spare(), signal)
+            : await fromJupiter(cut, PAGE, before, signal);
         if (signal.aborted) break;
         if (known !== track) continue;
         known.whole = older.length < PAGE;

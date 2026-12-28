@@ -1,5 +1,6 @@
 import { PROGRAM } from "@/lib/amm";
 import { hashFromNode } from "@/lib/courier";
+import { isTooMuch } from "@/lib/pace";
 import { fresh, refuse, rpc } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
@@ -40,6 +41,7 @@ const hashFromRpc = async () => (await rpc<{ value: { blockhash: string } }>("ge
  * keeps this answer. With `?pools` comes what a transaction for our pools has to know besides.
  */
 export async function GET(request: Request) {
+  if (isTooMuch(request, "blockhash", 120)) return refuse("Too much at once. Wait a minute.", 429);
   const pools = new URL(request.url).searchParams.has("pools");
   try {
     const [blockhash, more] = await Promise.all([hashFromNode().then((hash) => hash ?? hashFromRpc()), pools ? forPools() : null]);

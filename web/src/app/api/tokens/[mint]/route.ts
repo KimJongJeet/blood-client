@@ -1,7 +1,9 @@
+import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse, shared } from "@/lib/rpc";
 import { facts } from "@/lib/token-facts";
 
-export async function GET(_: Request, { params }: RouteContext<"/api/tokens/[mint]">) {
+export async function GET(request: Request, { params }: RouteContext<"/api/tokens/[mint]">) {
+  if (isTooMuch(request, "token", 90)) return refuse("Too much at once. Wait a minute.", 429);
   const { mint } = await params;
   if (!ADDRESS.test(mint)) return refuse("This is no address.", 400);
   try {

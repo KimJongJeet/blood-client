@@ -1,0 +1,438 @@
+/// Whole transactions: loading their accounts, running their instructions one after the other, and keeping everything or nothing.
+namespace svm
+
+/// What each account counts for on top of its data, and what a lookup table counts for, when a transaction's accounts are loaded.
+priv const ACCOUNT_SIZE: u64 = 64
+priv const TABLE_SIZE: u64 = 8248
+
+/// What a wallet has that the store does not know: 1,000 SOL. Whoever signed a transaction that is in a block could pay for it.
+priv const RICHES: u64 = 1_000_000_000_000
+
+/// How a transaction ended.
+pub struct Outcome {
+    /// Why it failed; `None` if it went through.
+    refusal: Option<Refusal>
+    units: u64
+    /// What the watched programs told, in the order in which they did.
+    events: Vec<Event>
+    /// The token accounts whose balance is another one now.
+    holdings: Vec<Holding>
+    /// Whether it touched something that the store does not know. Then the chain may have seen it end differently.
+    doubt: bool
+    /// Its log, a line for each message, if the bank keeps logs.
+    log: Vec<u8>
+}
+
+/// A token account before and after a transaction. One that was not there or is not there any more has nothing.
+@derive(Copy)
+pub struct Holding { account: Key, mint: Key, owner: Key, before: u64, after: u64 }
+
+/// The accounts, and the block that is being run.
+pub struct Bank {
+    store: Store
+    /// Programs whose calls to themselves are events.
+    watched: Vec<Key>
+    logging: bool
+    /// How many bytes of a log are kept.
+    log_most: u64
+    /// The value that a nonce account gets when it is used in this block.
+    nonce: Key
+    /// Whether what the store does not know is taken to be the way a transaction needs it. The chain knows all accounts, we do not, and
+    /// a transaction that somebody brought into a block has more often than not gone through.
+    generous: bool
+    /// How long the transactions of one block may take in all, in nanoseconds; 0 for as long as they like. Units are no measure of time, and
+    /// strangers decide what is run. What does not fit in any more is not run, and the outcome says so with `Refusal.Unknown`.
+    patience: u64
+    spent: u64
+}
+
+/// So much time a block has, unless told otherwise: a slot is about 218 ms.
+priv const PATIENCE: u64 = 80_000_000
+/// A transaction that took so long is not run once more with another guess.
+priv const LONG_RUN: u64 = 5_000_000
+
+pub fn Bank.new(move store: Store, move watched: Vec<Key>) -> Bank {
+    Bank { store: move store, watched: move watched, logging: false, log_most: LOG_MOST, nonce: durable(SYSTEM), generous: true, patience: PATIENCE, spent: 0 }
+}
+
+/// Goes on to another block. `hash` is the hash of the block before it: from that nonce accounts get their new value.
+pub fn Bank.enter(mut b: Bank, slot: u64, time: u64, hash: Key) {
+    b.nonce = durable(hash)
+    if slot != b.store.slot { b.spent = 0 }
+    b.store.slot = slot
+    b.store.sweep()
+    let data: Vec<u8> = Vec.with_capacity_u8(40)
+    let start = time
+    if b.store.sysvar(CLOCK) is .Some(was) { if was.len() >= 16 { start = std.bytes.load_u64_le(was, 8) } }
+    let epoch = slot / 432_000
+    data.push_u64_le(slot)
+    data.push_u64_le(start)
+    data.push_u64_le(epoch)
+    data.push_u64_le(epoch + 1)
+    data.push_u64_le(time)
+    b.store.set_sysvar(CLOCK, data)
+}
+
+/// An outcome without a run.
+priv fn unrun(refusal: Refusal, doubt: bool) -> Outcome {
+    Outcome { refusal: .Some(refusal), units: 0, events: [], holdings: [], doubt, log: [] }
+}
+
+/// Runs a transaction as it stands in the block. The lookup tables that it names have to be in the store.
+pub fn Bank.run(mut b: Bank, raw: [u8]) -> Outcome {
+    let .Some(t) = read_transaction(raw) else { return unrun(MALFORMED, false) }
+    let writable: Vec<Key> = []
+    let readable: Vec<Key> = []
+    for one in t.lendings {
+        let stands = b.store.place(one.table)
+        if stands == NO_PLACE { return unrun(.Unknown, true) }
+        let table: view Account = b.store.kept[stands].account
+        if table.owner != LOOKUP_TABLE { return unrun(TABLE_OWNER, false) }
+        if table.data.len() < 56 || (table.data.len() - 56) % 32 != 0 { return unrun(TABLE_DATA, false) }
+        for i in 0..one.writables + one.readables {
+            let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
+            let at = 56 + raw[place].to_u64() * 32
+            if at + 32 > table.data.len() { return unrun(TABLE_INDEX, true) }
+            let key = key_at(table.data, at)
+            if i < one.writables { writable.push(key) } else { readable.push(key) }
+        }
+    }
+    b.run_opened(raw, move t, writable, readable)
+}
+
+/// Runs a transaction whose accounts from lookup tables somebody else has looked up.
+pub fn Bank.run_with(mut b: Bank, raw: [u8], writable: [Key], readable: [Key]) -> Outcome {
+    let .Some(t) = read_transaction(raw) else { return unrun(MALFORMED, false) }
+    b.run_opened(raw, move t, writable, readable)
+}
+
+priv fn Bank.run_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [Key], readable: [Key]) -> Outcome {
+    if b.patience > 0 && b.spent >= b.patience { return unrun(.Unknown, true) }
+    let start = std.perf.now_ns()
+    let o = b.try_opened(raw, move t, writable, readable, start)
+    b.spent += std.perf.now_ns() - start
+    o
+}
+
+priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [Key], readable: [Key], start: u64) -> Outcome {
+    t.lend(writable, readable)
+    if t.check(raw) is .Some(refusal) { return unrun(refusal, false) }
+    t.demote()
+    let terms = match t.settle_terms(raw) { .Ok(terms) => terms, .Err(refusal) => { return unrun(refusal, false) } }
+    let fee = t.fee(raw, terms)
+    let g = Guesses { rich: false, looked: false, purses: [], units: terms.units, sums: [], prices: if b.generous { b.store.named_prices(t, raw) } else { [] } }
+    let tries: u64 = 0
+    while true {
+        let r = Run {
+            held: Vec.with_capacity<Held>(t.keys.len()), left: g.units, heap: terms.heap, stack: [], trace: [], surplus: (0, 0),
+            growth: 0, answer: [], answerer: SYSTEM, watched: b.watched.clone(), events: [], nonce: b.nonce, doubt: false,
+            generous: b.generous, lack: .Nothing, logging: b.logging, log: [], log_most: b.log_most, logged: 0, full: false,
+        }
+        let size = r.load(mut b.store, t, raw, g)
+        // From here on the store misses the data of these accounts: every way out leads through `settle`.
+        let refusal = r.charge_payer(b.store, fee)
+        if refusal is .Some(why) {
+            r.settle(mut b.store, false)
+            return unrun(why, r.doubt)
+        }
+        if size > terms.loaded { refusal = .Some(LOADED_TOO_MUCH) }
+        if refusal is .None { refusal = r.check_programs(t) }
+        let ran = refusal is .None
+        if ran { refusal = r.run_all(b.store, t, raw) }
+        if refusal is .None { refusal = r.check_rent(b.store) }
+        let done = refusal is .None
+        tries += 1
+        if !done {
+            // A stranger may name any price; only the program itself can tell who he is. So the price counts only if the transaction goes through.
+            let named = g.prices.len() > 0
+            g.prices = []
+            let tired = tries >= TRIES_MOST || b.patience > 0 && std.perf.now_ns() - start > LONG_RUN
+            let again = !tired && (named || r.guess(b.store, t, mut g))
+            r.undo(t, raw)
+            if again {
+                r.settle(mut b.store, false)
+                continue
+            }
+        }
+        let holdings = if done { r.holdings() } else { [] }
+        let units = if ran { g.units - r.left } else { 0 }
+        r.settle(mut b.store, true)
+        let guessed = g.purses.len() > 0 || g.sums.len() > 0 || g.prices.len() > 0 || g.units != terms.units
+        return Outcome {
+            refusal, units, events: if done { move r.events } else { [] }, holdings: move holdings,
+            doubt: if done { guessed } else { r.doubt }, log: move r.log,
+        }
+    }
+    unrun(.Unknown, true)
+}
+
+/// How often a transaction is run at the most, each time with another guess.
+priv const TRIES_MOST: u64 = 6
+
+/// What is taken for granted about accounts that the store does not know.
+priv struct Guesses {
+    /// Signers have something to spend.
+    rich: bool
+    /// Token accounts of the signers that they must have had all along: which of the transaction's accounts, and what they look like.
+    purses: Vec<(u64, Account)>
+    /// Whether those were looked for.
+    looked: bool
+    /// The units it may use up.
+    units: u64
+    /// What is in token accounts: which one of the transaction's accounts, and how much.
+    sums: Vec<(u64, u64)>
+    /// What all coins of a curve are worth: which one of the accounts the curve is, and how many lamports.
+    prices: Vec<(u64, u64)>
+}
+
+/// Finds something that the store may have wrong and that would explain the failure. `false` if there is nothing left to try.
+priv fn Run.guess(r: Run, store: Store, t: Transaction, mut g: Guesses) -> bool {
+    // Somebody signed of whom we know nothing, and does not pay the fee. That is either the address of an account that is made here,
+    // and empty, or a wallet that has something to spend.
+    if !g.rich {
+        for i in 1..t.signers { if r.held[i].was_lamports == 0 { g.rich = true; return true } }
+    }
+    if !r.generous { return false }
+    match r.lack {
+        .Units => if g.units < UNITS_MOST { g.units = UNITS_MOST; return true },
+        .Tokens { index, amount } => if note(mut g.sums, index, amount) { return true },
+        .Nothing => {},
+    }
+    if g.looked || !r.doubt { return false }
+    g.looked = true
+    g.purses = r.purses(store, t)
+    g.purses.len() > 0
+}
+
+/// Writes a guess down in place of an older one for the same account. `false` if it was the same.
+priv fn note(mut list: Vec<(u64, u64)>, index: u64, value: u64) -> bool {
+    for k in 0..list.len() {
+        if list[k].0 != index { continue }
+        if list[k].1 == value { return false }
+        list[k] = (index, value)
+        return true
+    }
+    list.push((index, value))
+    true
+}
+
+/// Takes the accounts of a transaction out of the store. Gives how many bytes they count for.
+priv fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Guesses) -> u64 {
+    let size = t.lendings.len() * TABLE_SIZE
+    let homes: Vec<Key> = []
+    for i in 0..t.keys.len() {
+        let key = t.keys[i]
+        let held = Held {
+            key, place: store.place(key), writable: t.writable[i], owner: SYSTEM, lamports: 0, data: [], executable: false,
+            code: .Unread, guess: false, was_owner: SYSTEM, was_lamports: 0, was_length: 0, was: .None, version: 0,
+        }
+        if key == INSTRUCTIONS {
+            held.place = NO_PLACE
+            held.owner = SYSVAR
+            held.data = t.write_down(raw)
+        } else if held.place != NO_PLACE {
+            let place = held.place
+            let owner = store.kept[place].account.owner
+            if owner.loads() {
+                if store.kept[place].account.executable { held.code = store.code(place) }
+                if owner == THIRD_LOADER && store.kept[place].account.data.len() >= 36 {
+                    let data: [u8] = store.kept[place].account.data
+                    let home = key_at(data, 4)
+                    if std.bytes.load_u32_le(data, 0) == 2 && !holds(t.keys, home) && !holds(homes, home) {
+                        let at = store.place(home)
+                        if at != NO_PLACE { size += ACCOUNT_SIZE + store.kept[at].account.data.len() }
+                        homes.push(home)
+                    }
+                }
+            }
+            held.owner = owner
+            held.lamports = store.kept[place].account.lamports
+            held.executable = store.kept[place].account.executable
+            held.data = std.mem.take(mut store.kept[place].account.data)
+            size += ACCOUNT_SIZE + held.data.len()
+        }
+        if held.lamports == 0 && (i == 0 || g.rich && i < t.signers) {
+            held.lamports = RICHES
+            held.guess = true
+            if held.place == NO_PLACE { size += ACCOUNT_SIZE }
+        }
+        held.was_owner = held.owner
+        held.was_lamports = held.lamports
+        held.was_length = held.data.len()
+        r.held.push(move held)
+    }
+    for k in 0..g.purses.len() {
+        let i = g.purses[k].0
+        r.held[i].owner = g.purses[k].1.owner
+        r.held[i].lamports = g.purses[k].1.lamports
+        r.held[i].data = g.purses[k].1.data.clone()
+    }
+    for one in g.prices { r.set_price(one.0, one.1) }
+    for one in g.sums { r.set_tokens(store, one.0, one.1) }
+    size
+}
+
+priv fn holds(keys: [Key], key: Key) -> bool {
+    for one in keys { if one == key { return true } }
+    false
+}
+
+/// Takes the fee from the first account.
+priv fn Run.charge_payer(mut r: Run, store: Store, fee: u64) -> Option<Refusal> {
+    let payer: view Held = r.held[0]
+    let have = payer.lamports
+    if have == 0 { return .Some(NO_PAYER) }
+    let nonce = payer.owner == SYSTEM && payer.data.len() == NONCE_SIZE && payer.data[4] == 1
+    if payer.owner != SYSTEM || payer.data.len() > 0 && !nonce { return .Some(BAD_PAYER) }
+    let stays = if nonce { store.rent(NONCE_SIZE) } else { 0 }
+    if have < stays || have - stays < fee { return .Some(FEE_TOO_HIGH) }
+    let left = have - fee
+    if !nonce && left > 0 && left < store.rent(0) && have >= store.rent(0) { return .Some(Refusal.Rent { index: 0 }) }
+    r.held[0].lamports = left
+    r.held[0].was_lamports = left
+    .None
+}
+
+/// Whether everything that the transaction calls is a program.
+priv fn Run.check_programs(r: Run, t: Transaction) -> Option<Refusal> {
+    for order in t.orders {
+        let program: view Held = r.held[order.program]
+        if program.key == NATIVE_LOADER { continue }
+        if !program.executable || program.owner != NATIVE_LOADER && !program.owner.loads() { return .Some(NOT_A_PROGRAM) }
+    }
+    .None
+}
+
+/// Runs the instructions one after the other, until one fails.
+priv fn Run.run_all(mut r: Run, store: Store, t: Transaction, raw: [u8]) -> Option<Refusal> {
+    let book: u64 = r.find(INSTRUCTIONS)
+    for i in 0..t.orders.len() {
+        let order = t.orders[i]
+        let roles = Vec.with_capacity<Role>(order.count)
+        for k in 0..order.count {
+            let index = raw[order.accounts + k].to_u64()
+            let first = k
+            for before in 0..k { if roles[before].index == index { first = before; break } }
+            roles.push(Role { index, signer: index < t.signers, writable: t.writable[index], first })
+            if r.held[index].place == NO_PLACE && index >= t.signers && r.held[index].key != INSTRUCTIONS { r.doubt = true }
+        }
+        if book != NO_PLACE {
+            let at = r.held[book].data.len() - 2
+            r.held[book].data.put_u16_le(at, i.to_u16())
+        }
+        let id = t.keys[order.program]
+        if id == ED25519 || id == SECP256K1 || id == SECP256R1 {
+            // Signatures that a validator checks itself. Whoever put it into a block has.
+            r.trace.push(Traced { program: order.program, height: 0, caller: NO_PLACE, roles: move roles, data: raw[order.data..order.data + order.length].to_vec() })
+            continue
+        }
+        let ended = r.step(store, order.program, move roles, raw[order.data..order.data + order.length].to_vec(), NO_PLACE)
+        if ended is .Some(why) { return .Some(Refusal.Instruction { index: i, why }) }
+    }
+    .None
+}
+
+/// Nobody may leave an account behind with less than its rent, unless it had less before and nothing was taken from it.
+priv fn Run.check_rent(r: Run, store: Store) -> Option<Refusal> {
+    for i in 0..r.held.len() {
+        let h: view Held = r.held[i]
+        if !h.writable || h.lamports == 0 || h.key == INCINERATOR { continue }
+        if h.lamports >= store.rent(h.data.len()) { continue }
+        // Somebody got a few lamports of whom we know nothing: he has more.
+        if r.generous && h.place == NO_PLACE && h.owner == SYSTEM && h.data.len() == 0 { continue }
+        let had = h.was_lamports > 0
+        if had && h.was_lamports < store.rent(h.was_length) || had && h.lamports >= h.was_lamports {
+            if h.owner == h.was_owner && h.data.len() <= h.was_length && h.lamports >= h.was_lamports { continue }
+        }
+        return .Some(Refusal.Rent { index: i })
+    }
+    .None
+}
+
+/// Takes back all that the instructions did. The fee stays paid, and the nonce of a transaction that came with one stays used.
+priv fn Run.undo(mut r: Run, t: Transaction, raw: [u8]) {
+    for i in 0..r.held.len() {
+        r.held[i].owner = r.held[i].was_owner
+        // Only of the payer we know now that it has something.
+        r.held[i].lamports = if r.held[i].guess && i > 0 { 0 } else { r.held[i].was_lamports }
+        if std.mem.take(mut r.held[i].was) is .Some(was) { r.held[i].data = was.clone() }
+    }
+    if t.orders.len() == 0 { return }
+    let first = t.orders[0]
+    if t.keys[first.program] != SYSTEM || first.length < 4 || first.count == 0 { return }
+    if std.bytes.load_u32_le(raw, first.data) != 4 { return }
+    let index = raw[first.accounts].to_u64()
+    if r.held[index].owner != SYSTEM || r.held[index].data.len() != NONCE_SIZE || !r.held[index].writable { return }
+    let .Some(nonce) = read_nonce(r.held[index].data) else { return }
+    if !nonce.set || nonce.value != t.hash { return }
+    Vec.copy_from_slice(mut r.held[index].data, 40, r.nonce.bytes, 0, 32)
+}
+
+/// Puts the accounts back into the store, with what has become of them if `keep` says so.
+priv fn Run.settle(mut r: Run, mut store: Store, keep: bool) {
+    for held in move std.mem.take(mut r.held) {
+        if held.key == INSTRUCTIONS { continue }
+        if held.place != NO_PLACE {
+            // Its data was taken out, and counted when it came in.
+            store.weigh(if keep { held.was_length } else { 0 }, if keep { held.data.len() } else { 0 })
+            let bloated = keep && held.data.len() > held.was_length && store.stuffed()
+            store.kept[held.place].account.data = move held.data
+            if store.kept[held.place].used != FOREVER { store.kept[held.place].used = store.slot }
+            if keep && held.version > 0 { store.kept[held.place].changed = store.slot }
+            if keep && held.writable {
+                store.kept[held.place].account.owner = held.owner
+                store.kept[held.place].account.lamports = held.lamports
+                if held.lamports == 0 { store.empty(held.place) }
+            }
+            if bloated { store.remove(held.key) }
+        } else if keep && held.writable && held.lamports > 0 {
+            store.put(held.key, Account { owner: held.owner, lamports: held.lamports, data: move held.data, executable: false })
+        }
+    }
+}
+
+/// The token accounts whose balance has changed.
+priv fn Run.holdings(r: Run) -> Vec<Holding> {
+    let out: Vec<Holding> = []
+    for h in r.held {
+        if !h.writable { continue }
+        let .Some(was) = h.was else { continue }
+        let before = read_holding(h.was_owner, was)
+        let after = if h.lamports == 0 { Option<(Key, Key, u64)>.None } else { read_holding(h.owner, h.data) }
+        let one = Holding { account: h.key, mint: SYSTEM, owner: SYSTEM, before: 0, after: 0 }
+        if before is .Some(b) { one.mint = b.0; one.owner = b.1; one.before = b.2 }
+        if after is .Some(a) { one.mint = a.0; one.owner = a.1; one.after = a.2 }
+        if one.before != one.after { out.push(one) }
+    }
+    out
+}
+
+/// What a token account says: its coin, whose it is, and how much is in it.
+pub fn read_holding(owner: Key, data: [u8]) -> Option<(Key, Key, u64)> {
+    if owner != TOKEN && owner != TOKEN_2022 { return .None }
+    if data.len() < 165 || data.len() > 165 && data[165] != 2 || data[108] == 0 { return .None }
+    .Some((key_at(data, 0), key_at(data, 32), std.bytes.load_u64_le(data, 64)))
+}
+
+/// The transaction's own instructions, as programs find them in an account of their own.
+priv fn Transaction.write_down(t: Transaction, raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le(t.orders.len().to_u16())
+    for _ in 0..t.orders.len() { out.push_u16_le(0) }
+    for i in 0..t.orders.len() {
+        let order = t.orders[i]
+        let at = out.len().to_u16()
+        out.put_u16_le(2 + 2 * i, at)
+        out.push_u16_le(order.count.to_u16())
+        for account in raw[order.accounts..order.accounts + order.count] {
+            let index = account.to_u64()
+            out.push((if index < t.signers { 1u8 } else { 0u8 }) | (if t.writable[index] { 2u8 } else { 0u8 }))
+            out.push_bytes(t.keys[index].bytes)
+        }
+        out.push_bytes(t.keys[order.program].bytes)
+        out.push_u16_le(order.length.to_u16())
+        out.push_bytes(raw[order.data..order.data + order.length])
+    }
+    out.push_u16_le(0)
+    out
+}

@@ -4,13 +4,16 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { type Answer, coins } from "./jupiter";
 import { due, LANES, type Lane, MOST, rank, wait, type Want } from "./market-plan";
 import { isAddress, merge, readAll, SOL, writtenAt } from "./market-read";
+import { ourCoins } from "./ours";
+import { both, type OurCoins, type Ours } from "./ours-read";
 import { polled } from "./polled";
 
-// What Jupiter knows about a coin: price, volume, holders. Our node cannot tell any of that before it replays blocks.
-// The visitor's browser asks for it, with one store for the whole page: ten readers of a coin are one question.
+// Live prices, volumes, holders and stats come from our own Blood node first (`/api/market/*`).
+// External metadata fills in icons, links and older coins that predate the node's start, with one store for the whole page.
 
 export const FRAMES = ["5m", "1h", "6h", "24h"] as const;
 export type Frame = (typeof FRAMES)[number];
+const FRAME_MS: Record<Frame, number> = { "5m": 300_000, "1h": 3_600_000, "6h": 21_600_000, "24h": 86_400_000 };
 
 /** What happened in a stretch of time. Volumes are dollars, changes percent, null where nothing is known. */
 export type Stats = { change: number | null; buys: number; sells: number; bought: number; sold: number; traders: number; holders: number | null; liquidity: number | null };
@@ -49,8 +52,6 @@ export type Market = {
   links: { site: string | null; x: string | null; telegram: string | null; discord?: string | null };
   stats: Record<Frame, Stats>;
 
-  // What Jupiter does not tell about every coin, or not at every address.
-
   /** The last minute, without traders, holders and liquidity. */
   minute?: Stats;
   /** Coins that can be traded. `cap` is counted with them, `fdv` with the whole supply. */
@@ -61,13 +62,13 @@ export type Market = {
   fees?: number | null;
   /** 0 to 100: how much of its trading looks like people. */
   organic?: number | null;
-  /** On Jupiter's list of coins that were looked at. */
+  /** Verified badge from external lists. */
   verified?: boolean;
   /** Percent of the supply with those who bought in the first moment, with friends of the creator, and with bots. */
   snipers?: number | null;
   insiders?: number | null;
   bots?: number | null;
-  /** When its page on DexScreener was paid for, and the wide picture from there. */
+  /** Legacy fields kept optional for compatibility. */
   paid?: number | null;
   banner?: string | null;
   /** Made in pump.fun's mayhem mode. */
@@ -76,7 +77,7 @@ export type Market = {
   copies?: string | null;
 };
 
-/** One coin out of an answer of Jupiter's. */
+/** One coin out of an answer. */
 export { read } from "./market-read";
 
 const NOTHING: ReadonlyMap<string, Market> = new Map();
@@ -86,6 +87,9 @@ const REMEMBERED = 3_000;
 const LOOK = 500;
 
 let known = NOTHING;
+let ourSol: number | null = null;
+const oursByMint = new Map<string, Ours>();
+const theirsByMint = new Map<string, Market>();
 const written = new Map<string, number>();
 const asked = new Map<string, number>();
 const wants = new Set<Want>();
@@ -93,33 +97,84 @@ const watchers = new Set<() => void>();
 const flying = new Set<Lane>();
 let timer: ReturnType<typeof setTimeout> | undefined;
 
-/** Takes an answer in. One that was written before what is here changes nothing. */
-function learn({ coins: answer, full }: Answer) {
+function notify() {
+  for (const watcher of watchers) watcher();
+}
+
+function prune(next: Map<string, Market>) {
+  if (next.size <= REMEMBERED) return;
+  const { fast, slow } = rank(wants);
+  const wanted = new Set([...fast, ...slow]);
+  for (const mint of next.keys()) {
+    if (next.size <= REMEMBERED * 0.8) break;
+    if (!wanted.has(mint)) for (const map of [next, oursByMint, theirsByMint, written, asked]) map.delete(mint);
+  }
+}
+
+function commit(touched: Iterable<string>) {
   const next = new Map(known);
   let changed = false;
+  for (const mint of touched) {
+    const combined = both(oursByMint.get(mint), theirsByMint.get(mint));
+    if (!combined) continue;
+    const had = next.get(mint);
+    const now = merge(had, combined);
+    if (now === had) continue;
+    next.set(mint, now);
+    changed = true;
+  }
+  if (!changed) return;
+  prune(next);
+  known = next;
+  notify();
+}
+
+/** Takes a page from our own Blood node in. */
+function learnOurs(page: OurCoins | null) {
+  if (!page) return;
+  let solChanged = false;
+  if (page.sol !== null && page.sol !== ourSol) {
+    ourSol = page.sol;
+    solChanged = true;
+  }
+  const touched: string[] = [];
+  for (const one of page.coins) {
+    oursByMint.set(one.market.mint, one);
+    touched.push(one.market.mint);
+  }
+  if (touched.length) commit(touched);
+  else if (solChanged) notify();
+}
+
+/** Takes an external fallback answer in. One that was written before what is here changes nothing. */
+function learn({ coins: answer, full }: Answer) {
+  const touched: string[] = [];
   for (const raw of answer) {
     const [market] = readAll([raw], full);
     if (!market) continue;
     const at = writtenAt(raw) ?? Date.now();
     if (at < (written.get(market.mint) ?? 0)) continue;
     written.set(market.mint, at);
-    const had = next.get(market.mint);
+    const had = theirsByMint.get(market.mint);
     const now = merge(had, market);
     if (now === had) continue;
-    next.set(market.mint, now);
-    changed = true;
+    theirsByMint.set(market.mint, now);
+    touched.push(market.mint);
   }
-  if (!changed) return;
-  if (next.size > REMEMBERED) {
-    const { fast, slow } = rank(wants);
-    const wanted = new Set([...fast, ...slow]);
-    for (const mint of next.keys()) {
-      if (next.size <= REMEMBERED * 0.8) break;
-      if (!wanted.has(mint)) for (const map of [next, written, asked]) map.delete(mint);
+  if (touched.length) commit(touched);
+}
+
+async function fetchOurs(lane: Lane, mints: string[]) {
+  const seen = new Set<string>();
+  if (lane === "fast") {
+    const fresh = await ourCoins("new");
+    if (fresh) {
+      learnOurs(fresh);
+      for (const one of fresh.coins) seen.add(one.market.mint);
     }
   }
-  known = next;
-  for (const watcher of watchers) watcher();
+  const rest = mints.filter((mint) => !seen.has(mint) && mint !== SOL).sort();
+  if (rest.length) learnOurs(await ourCoins(`of/${rest.join(",")}`));
 }
 
 async function call(lane: Lane, mints: string[]) {
@@ -127,9 +182,23 @@ async function call(lane: Lane, mints: string[]) {
   const now = Date.now();
   for (const mint of mints) asked.set(mint, now);
   try {
-    learn(await coins("search", mints.join(",")));
+    await fetchOurs(lane, mints);
+    // Only ask the fallback for coins our node does not know completely yet (or once for icon/links).
+    const needFallback = mints.filter((mint) => {
+      if (mint === SOL) return ourSol === null;
+      const ours = oursByMint.get(mint);
+      if (!ours) return true;
+      if (!ours.whole) return true;
+      return !theirsByMint.has(mint);
+    });
+    if (needFallback.length) {
+      try {
+        learn(await coins("search", needFallback.join(",")));
+      } catch {
+        for (const mint of needFallback) if (!known.has(mint)) asked.delete(mint);
+      }
+    }
   } catch {
-    // What nobody has heard of yet stays the first to be asked for.
     for (const mint of mints) if (!known.has(mint)) asked.delete(mint);
   }
   flying.delete(lane);
@@ -192,18 +261,33 @@ export function useMarket(mints: string[]): ReadonlyMap<string, Market> {
 }
 
 const trends = polled<Market[] | null>(30_000, null, async (frame) => {
-  const answer = await coins("toptrending", frame);
-  learn(answer);
-  const list = readAll(answer.coins, answer.full).map((market) => known.get(market.mint) ?? market);
-  return (had) => (list.length ? list : had);
+  const span = frame as Frame;
+  const ours = await ourCoins(`top/${span}`);
+  if (ours) learnOurs(ours);
+  const fullSpan = ours !== null && ours.at - ours.since >= FRAME_MS[span] && ours.coins.length >= 10;
+  if (fullSpan) {
+    const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
+    return (had) => (list.length ? list : had);
+  }
+  const fallback = await coins("toptrending", span).catch(() => null);
+  if (fallback) {
+    learn(fallback);
+    const list = readAll(fallback.coins, fallback.full).map((market) => known.get(market.mint) ?? market);
+    return (had) => (list.length ? list : had);
+  }
+  if (ours?.coins.length) {
+    const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
+    return (had) => (list.length ? list : had);
+  }
+  throw new Error("Trending coins unavailable");
 });
 
 /** Solana's coins that are traded most right now, whoever launched them. Null until they are here. */
 export const useTrending = (frame: Frame): Market[] | null => trends.use(frame);
 
 const watchSol = (watcher: () => void) => watch({ mints: [SOL], slow: true }, watcher);
-const priceOfSol = () => known.get(SOL)?.price ?? null;
-/** What a SOL costs in dollars. */
+const priceOfSol = () => ourSol ?? known.get(SOL)?.price ?? null;
+/** What a SOL costs in dollars, read from Pyth updates in the blocks by our node. */
 export const useSol = (): number | null => useSyncExternalStore(watchSol, priceOfSol, () => null);
 
 type Found = { found: Market[]; busy: boolean };
@@ -215,10 +299,23 @@ const TRIES = 4;
 async function search(wanted: string): Promise<Market[]> {
   const old = heard.get(wanted);
   if (old && Date.now() - old.at < 60_000) return old.found;
-  // A comma would make it a list of addresses.
-  const answer = await coins("search", wanted.replace(/,/g, " "));
-  learn(answer);
-  const found = readAll(answer.coins, answer.full).filter(({ mint }) => !isAddress(wanted) || mint === wanted);
+  const safe = wanted.replace(/,/g, " ");
+  const [ours, theirs] = await Promise.all([
+    ourCoins(`find/${encodeURIComponent(safe)}`).catch(() => null),
+    coins("search", safe).catch(() => null),
+  ]);
+  if (!ours && !theirs) throw new Error("Search unavailable");
+  if (ours) learnOurs(ours);
+  if (theirs) learn(theirs);
+  const byMint = new Map<string, Market>();
+  for (const one of ours?.coins ?? []) {
+    const mint = one.market.mint;
+    if (!isAddress(wanted) || mint === wanted) byMint.set(mint, known.get(mint) ?? one.market);
+  }
+  for (const one of theirs ? readAll(theirs.coins, theirs.full) : []) {
+    if (!isAddress(wanted) || one.mint === wanted) byMint.set(one.mint, known.get(one.mint) ?? one);
+  }
+  const found = [...byMint.values()];
   heard.set(wanted, { at: Date.now(), found });
   for (const word of [...heard.keys()].slice(0, Math.max(heard.size - 50, 0))) heard.delete(word);
   return found;

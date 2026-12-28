@@ -46,7 +46,6 @@ export function Info({ mint, market, place }: { mint: string; market: Market | n
         <Line name="Holders">{market?.holders != null && <>{many(market.holders)}{market.stats["1h"].holders !== null && <span className="ml-2 font-normal"><Change of={market.stats["1h"].holders} /> <span className="text-white/60">in 1h</span></span>}</>}</Line>
         <Line name="Supply">{market?.supply != null && amount(market.supply)}</Line>
         <Line name="Fees paid by traders">{market?.fees != null && `${amount(market.fees)} SOL`}</Line>
-        <Line name="DexScreener page">{market && (market.paid ? <>Paid <span className="font-normal text-white/60">{ago(market.paid)}</span></> : <span className="font-normal text-white/60">Not paid for</span>)}</Line>
         <Line name="Made">{market?.made != null && <>{day(market.made, now)} <span className="font-normal text-white/60">{ago(market.made)}</span></>}</Line>
       </dl>
 

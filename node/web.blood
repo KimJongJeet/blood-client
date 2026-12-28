@@ -9,18 +9,30 @@ pub struct Pages {
     coins: Vec<u8>
 }
 
-/// One open connection.
+/// One open connection. `question` is the number of what it asked the program at the other end of the pipe, or 0.
 pub struct Caller {
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
     sent: u64
     since_ns: u64
+    question: u64
 }
 
 /// The open connections by descriptor. Descriptors come from the kernel, not from strangers.
 pub struct Desk {
     callers: Map<i32, Caller>
+    /// Where the program that runs the transactions is, or -1, and what came from there and is not read yet.
+    pipe: i32
+    heard: std.bytes.Bytes
+    /// Who waits for the answer to which question.
+    asked: Map<u64, i32>
 }
+
+pub fn Desk.new() -> Desk { Desk { callers: Map.new(), pipe: -1, heard: std.bytes.Bytes.new(), asked: Map.new() } }
+
+/// How a connection goes on: it stays, it is over, or it is the pipe from now on.
+@derive(Copy, Eq)
+priv enum Way { Stay, Over, Pipe }
 
 pub const LISTENER: u64 = 1
 pub const GOSSIP: u64 = 2
@@ -31,6 +43,9 @@ priv const FIRST_CALLER: u64 = 16
 priv const REQUEST_MAX: u64 = 4096
 priv const CALLERS_MAX: u64 = 512
 priv const CALLER_NS: u64 = 10_000_000_000
+/// How much of what the program at the other end of the pipe says is read in one go, and how often in a row.
+priv const HEAR_SIZE: u64 = 262_144
+priv const HEAR_MOST: u64 = 16
 
 /// The whole answer to `request`, headers included.
 pub fn answer(request: [u8], pages: Pages, mut l: Ledger, now: Now) -> std.bytes.Bytes {
@@ -132,7 +147,7 @@ pub fn Desk.welcome(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, 
                     std.sys.IoError { .. } => false,
                 }
                 if watched {
-                    d.callers.insert(fd, Caller { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, since_ns: now.ns })
+                    d.callers.insert(fd, Caller { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, since_ns: now.ns, question: 0 })
                 } else {
                     close_raw(fd)
                 }
@@ -144,46 +159,144 @@ pub fn Desk.welcome(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, 
 /// Reads or writes as far as the socket allows, and hangs up when the answer is out.
 pub fn Desk.serve(mut d: Desk, mut poll: std.sys.Poller, token: u64, pages: Pages, mut l: Ledger, now: Now) needs { std.sys.Net, std.sys.Poll } {
     let fd = (token - FIRST_CALLER).to_i32()
+    if fd == d.pipe { d.hear(mut poll, mut l.pipe); return }
     let .Some(caller) = d.callers.remove(fd) else { return }
-    if step(fd, mut caller, mut poll, pages, mut l, now) {
-        d.callers.insert(fd, move caller)
-    } else {
-        std.sys.Poll.deregister(mut poll, fd) ?? ()
-        close_raw(fd)
+    let way: Way = if caller.outbox.is_empty() { take_in(fd, mut caller, pages, mut l, now) } else { .Stay }
+    if way == .Pipe {
+        d.hang_up(mut poll, mut l.pipe)
+        d.pipe = fd
+        l.pipe.start()
+        return
     }
+    if way == .Stay && !caller.outbox.is_empty() { way = send_out(fd, mut caller, mut poll) }
+    d.settle(fd, move caller, way, mut poll)
 }
 
-/// Moves one connection forward. Answers whether it stays open.
-priv fn step(fd: i32, mut caller: Caller, mut poll: std.sys.Poller, pages: Pages, mut l: Ledger, now: Now) -> bool needs { std.sys.Net, std.sys.Poll } {
+/// Keeps a connection or closes it.
+priv fn Desk.settle(mut d: Desk, fd: i32, move caller: Caller, way: Way, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if way == .Stay {
+        if caller.question > 0 { d.asked.insert(caller.question, fd) }
+        d.callers.insert(fd, move caller)
+        return
+    }
+    if caller.question > 0 { let _ = d.asked.remove(caller.question) }
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_raw(fd)
+}
+
+/// Reads what a caller wants, and answers or passes it on once it is all there.
+priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, now: Now) -> Way needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
-    let open = try {
-        if caller.outbox.is_empty() {
-            let got = std.sys.Net.recv_upto(f, mut caller.inbox, REQUEST_MAX)?
-            let size = request_size(caller.inbox, l.courier.word) ?? std.u64.MAX
-            if caller.inbox.len() >= size {
-                caller.outbox = answer(caller.inbox.view_range(0, size), pages, mut l, now)
-            } else if got == 0 || caller.inbox.len() >= REQUEST_MAX {
-                fail std.sys.io(.Invalid, "request")
+    let way: Way = try {
+        let got = std.sys.Net.recv_upto(f, mut caller.inbox, REQUEST_MAX)?
+        let size = request_size(caller.inbox, l.courier.word) ?? std.u64.MAX
+        if caller.question == 0 && caller.inbox.len() >= size {
+            let request = caller.inbox.view_range(0, size)
+            if request.starts_with(b"GET /pipe ") && knows_word(request, l.courier.word) {
+                .Pipe
+            } else if request.starts_with(b"GET /market") {
+                match l.pipe.ask(request[4..std.bytes.find_byte(request, 4, request.len(), ' ')]) {
+                    .Some(number) => caller.question = number,
+                    .None => caller.outbox = page("503 Service Unavailable", b"{}"),
+                }
+                .Stay
+            } else {
+                caller.outbox = answer(request, pages, mut l, now)
+                .Stay
             }
-        }
+        } else if got == 0 || caller.inbox.len() >= REQUEST_MAX { .Over } else { .Stay }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { .Stay } else { .Over },
+    }
+    let _ = std.os.into_raw(move f)
+    way
+}
+
+/// Sends as much of an answer as the socket takes.
+priv fn send_out(fd: i32, mut caller: Caller, mut poll: std.sys.Poller) -> Way needs { std.sys.Net, std.sys.Poll } {
+    let f = std.os.from_raw(fd)
+    let more = try {
         while caller.sent < caller.outbox.len() {
             caller.sent += std.sys.Net.send_from(f, caller.outbox, caller.sent)?
         }
-        caller.outbox.is_empty()
+        false
     } catch {
         std.sys.IoError { kind, .. } => kind == .WouldBlock,
     }
     let _ = std.os.into_raw(move f)
-    if open && !caller.outbox.is_empty() {
-        let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
-        return try {
-            std.sys.Poll.modify(mut poll, fd, token, std.sys.Interest.of(.Writable))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
+    if !more { return .Over }
+    let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, std.sys.Interest.of(.Writable))?
+        .Stay
+    } catch {
+        std.sys.IoError { .. } => .Over,
     }
-    open
+}
+
+/// Reads what the program at the other end of the pipe says, and passes it on to those who asked.
+priv fn Desk.hear(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe) needs { std.sys.Net, std.sys.Poll } {
+    let f = std.os.from_raw(d.pipe)
+    let fine = try {
+        for _ in 0..HEAR_MOST {
+            if std.sys.Net.recv_upto(f, mut d.heard, HEAR_SIZE)? == 0 { fail std.sys.io(.Invalid, "pipe") }
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .WouldBlock,
+    }
+    let _ = std.os.into_raw(move f)
+    let heard = std.mem.take(mut d.heard)
+    let at: u64 = 0
+    while fine {
+        let said = read_said(heard, at) catch { Garbled { .. } => { fine = false; break } }
+        let .Some(one) = said else { break }
+        d.pass_on(one, heard.view_range(one.from, one.to), mut poll)
+        at = one.to
+    }
+    heard.consume(at)
+    d.heard = move heard
+    if !fine { d.hang_up(mut poll, mut n) }
+}
+
+/// Gives a page to the caller who asked for it, if it is still there.
+priv fn Desk.pass_on(mut d: Desk, said: Said, body: [u8], mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(fd) = d.asked.remove(said.number) else { return }
+    let .Some(caller) = d.callers.remove(fd) else { return }
+    if caller.question != said.number { d.callers.insert(fd, move caller); return }
+    caller.question = 0
+    caller.outbox = page(if said.found { "200 OK" } else { "404 Not Found" }, body)
+    let way = send_out(fd, mut caller, mut poll)
+    d.settle(fd, move caller, way, mut poll)
+}
+
+/// Sends what waits for the program at the other end of the pipe, as much as the socket takes. Every round tries again.
+pub fn Desk.tell(mut d: Desk, mut n: Pipe, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if d.pipe < 0 || n.queue.is_empty() { return }
+    let f = std.os.from_raw(d.pipe)
+    let fine = try {
+        while !n.queue.is_empty() {
+            while n.sent < n.queue[0].len() { n.sent += std.sys.Net.send_from(f, n.queue[0], n.sent)? }
+            n.waiting -= n.queue[0].len()
+            n.sent = 0
+            let _ = n.queue.try_remove(0)
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .WouldBlock,
+    }
+    let _ = std.os.into_raw(move f)
+    if !fine || n.is_full() { d.hang_up(mut poll, mut n) }
+}
+
+/// Closes the pipe. The program calls again.
+priv fn Desk.hang_up(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe) needs { std.sys.Net, std.sys.Poll } {
+    if d.pipe < 0 { return }
+    std.sys.Poll.deregister(mut poll, d.pipe) ?? ()
+    close_raw(d.pipe)
+    d.pipe = -1
+    d.heard.clear()
+    n.stop()
 }
 
 /// Hangs up on callers that take too long.
@@ -191,6 +304,7 @@ pub fn Desk.sweep(mut d: Desk, mut poll: std.sys.Poller, now: Now) needs { std.s
     for fd in d.callers.keys() {
         let .Some(caller) = d.callers.get_view(fd) else { continue }
         if now.ns - caller.since_ns < CALLER_NS { continue }
+        if caller.question > 0 { let _ = d.asked.remove(caller.question) }
         let _ = d.callers.remove(fd)
         std.sys.Poll.deregister(mut poll, fd) ?? ()
         close_raw(fd)

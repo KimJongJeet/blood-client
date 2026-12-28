@@ -4,20 +4,30 @@ import { useCallback } from "react";
 import { page } from "./jupiter";
 import { extend, join, meet, type Pages } from "./market-plan";
 import { isAddress, readTrades } from "./market-read";
+import { ourTrader, ourTrades } from "./ours";
 import { polled } from "./polled";
 
-/** One trade. `usd` and `sol` are what it was worth, `amount` how many coins changed hands, `at` milliseconds. `marks` is what
- *  Jupiter says about the trader: `sniper`, `insider`, `influencer`, `topPnl`. */
+/** One trade. `usd` and `sol` are what it was worth, `amount` how many coins changed hands, `at` milliseconds. `marks` labels
+ *  the trader when known: `sniper`, `insider`, `influencer`, `topPnl`. */
 export type Trade = { id: string; tx: string; at: number; buy: boolean; usd: number; sol: number | null; amount: number; price: number; trader: string; marks?: string[] };
 /** Newest first. `more` asks for older ones, and is null when there are none. `busy` is true while they are on their way. */
 export type Trades = { trades: Trade[] | null; more: (() => void) | null; busy: boolean };
 
 type State = Pages & { busy: boolean };
 const NOTHING: State = { trades: null, next: null, busy: false };
-/** Jupiter hands out thirty at a time. So many pages are asked for in a row to meet what was there. */
 const PAGES = 4;
+const OUR_CURSOR = /^\d{1,12}$/;
 
-const read = async (mint: string, next?: string | null): Promise<Pages> => readTrades(await page(`txs/${mint}${next ? `?${next}` : ""}`));
+async function read(mint: string, next?: string | null): Promise<Pages> {
+  if (!next || OUR_CURSOR.test(next)) {
+    const ours = await ourTrades(mint, next);
+    if (ours && (ours.whole || ours.trades.length >= 60 || (next && OUR_CURSOR.test(next)))) {
+      return { trades: ours.trades, next: ours.next };
+    }
+    if (next && OUR_CURSOR.test(next)) return { trades: [], next: null };
+  }
+  return readTrades(await page(`txs/${mint}${next ? `?${next}` : ""}`));
+}
 
 const reader = polled<State>(2_500, NOTHING, async (mint, had) => {
   let came = isAddress(mint) ? await read(mint) : { trades: [], next: null };
@@ -33,6 +43,8 @@ const OWN_PAGES = 3;
 const own = polled<Trade[] | null>(10_000, null, async (key) => {
   const [mint, trader] = key.split(" ");
   if (!isAddress(mint) || !isAddress(trader)) return () => null;
+  const ours = await ourTrader(mint, trader);
+  if (ours && (ours.whole || ours.trades.length > 0)) return () => ours.trades;
   const ask = async (next = "") => readTrades(await page(`txs/${mint}?traderAddress=${trader}${next && `&${next}`}`));
   let came: Pages = await ask();
   for (let pages = 1; pages < OWN_PAGES && came.next; pages++) came = extend(came, await ask(came.next));

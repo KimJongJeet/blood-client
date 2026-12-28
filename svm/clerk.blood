@@ -1,0 +1,117 @@
+/// The clerk reads accounts from an RPC server, on a thread of its own, so that no block has to wait for it.
+///
+/// A store that has just begun knows neither the settings that a bot keeps for each of its users nor any coin that is older than itself. A
+/// validator gets all of that at once, with a snapshot of a hundred gigabytes. We ask for the few accounts that a transaction has named
+/// (`doubt.blood`). HTTP and TLS are Blood's own.
+namespace svm
+
+/// Accounts to read, and the slot that the server has to have come to; 0 for whichever it is in.
+pub struct Ask { keys: Vec<Key>, least: u64 }
+
+/// The accounts as they stood when `slot` was over; `None` for one that does not exist. Slot 0: the server did not answer.
+pub struct Answer { slot: u64, keys: Vec<Key>, accounts: Vec<Option<Account>> }
+
+/// Our end of the line to the clerk.
+pub linear struct Clerk { asks: std.sync.Sink<Ask>, answers: std.sync.Channel<Answer>, thread: std.sys.Thread<()> }
+
+priv linear struct ClerkDesk { url: str, asks: std.sync.Channel<Ask>, answers: std.sync.Sink<Answer> }
+
+/// The longest answer that is taken: a program may have ten megabytes, and they come as text.
+priv const REPLY_MOST: u64 = 96 * 1024 * 1024
+priv const REPLY_MS: u64 = 60_000
+/// How many questions wait for the clerk, and how many answers for us.
+priv const CLERK_LINE: u64 = 8
+
+@derive(std.Json) priv struct RpcSlot { slot: u64 }
+@derive(std.Json) priv struct RpcAccount { data: Vec<str>, executable: bool, lamports: u64, owner: str }
+@derive(std.Json) priv struct RpcValue { context: RpcSlot, value: Vec<Option<RpcAccount>> }
+@derive(std.Json) priv struct RpcReply { result: Option<RpcValue> = .None }
+
+/// Hires a clerk who asks the server at `url`. That address has a secret in it: it is never printed.
+pub fn hire(url: str) -> Clerk needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
+    let asks = std.sync.Channel.new<Ask>(CLERK_LINE)
+    let answers = std.sync.Channel.new<Answer>(CLERK_LINE)
+    let (to_clerk, to_us) = (asks.sink(), answers.sink())
+    match std.sys.Thread.spawn(ClerkDesk { url: url.clone(), asks: move asks, answers: move to_us }, std.sys.Thread.Options {}, { move desk => clerk_works(move desk) }) {
+        .Ok(thread) => Clerk { asks: move to_clerk, answers: move answers, thread: move thread },
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let ClerkDesk { url: _, asks: line, answers: back } = move arg
+            std.sync.Channel.release(move line)
+            std.sync.Sink.release(move back)
+            std.sync.Sink.release(move to_clerk)
+            std.sync.Channel.release(move answers)
+            fail error
+        },
+    }
+}
+
+/// Lets the clerk go when he is done with what he is at.
+pub fn Clerk.dismiss(move c: Clerk) {
+    let Clerk { asks, answers, thread } = move c
+    std.sync.Sink.release(move asks)
+    std.sync.Channel.close(answers)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move answers)
+}
+
+/// Answers one question after the other, until nobody can ask any more.
+priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let ClerkDesk { url, asks, answers } = move desk
+    provide { http.ClientFetch(clerk_reach(url)) } {
+        while true {
+            match (try asks.recv()) {
+                .Ok(ask) => { let _ = answers.send(read_accounts(url, ask)) },
+                .Err(_) => break,
+            }
+        }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+/// Only a rehearsal's server, on this very machine, may be asked without TLS.
+pub fn clerk_reach(url: str) -> http.ClientFetchConfig {
+    let near = url.starts_with("http://127.0.0.1:")
+    http.ClientFetchConfig { allow_http: near, allow_private_ips: near }
+}
+
+/// Asks the server for some accounts. Whatever goes wrong, the answer is one without a slot.
+priv fn read_accounts(url: str, ask: Ask) -> Answer needs { http.Client } {
+    let nothing = Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
+    let body = std.bytes.Bytes.with_capacity(64 + ask.keys.len() * 48)
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[")
+    for i in 0..ask.keys.len() {
+        if i > 0 { body.push_byte(',') }
+        body.push_byte('"')
+        body.push_str(ask.keys[i].text())
+        body.push_byte('"')
+    }
+    body.push_str("],{\"encoding\":\"base64\",\"commitment\":\"processed\"")
+    if ask.least > 0 {
+        body.push_str(",\"minContextSlot\":")
+        body.push_u64(ask.least)
+    }
+    body.push_str("}]}")
+    let request = http.ClientRequest.post(url).with_json_body(std.bytes.Bytes.into_str(move body) ?? "")
+        .with_timeout(http.ClientTimeout { total_ms: REPLY_MS }).with_max_response_bytes(REPLY_MOST)
+    match (try http.Client.execute(request)) {
+        .Ok(reply) => if reply.status == 200 { read_reply(reply.body, ask) ?? move nothing } else { move nothing },
+        .Err(_) => move nothing,
+    }
+}
+
+/// What the server wrote, if it is an answer to the question.
+pub fn read_reply(text: [u8], ask: Ask) -> Option<Answer> {
+    let reply: Option<RpcReply> = try { .Some(std.json.decode_bytes<RpcReply>(text)?) } catch { _ => .None }
+    let said = (move reply)?.result?
+    if said.value.len() != ask.keys.len() || said.context.slot == 0 { return .None }
+    let out = Answer { slot: said.context.slot, keys: ask.keys.clone(), accounts: Vec.with_capacity<Option<Account>>(ask.keys.len()) }
+    for one in said.value {
+        let .Some(a) = one else { out.accounts.push(.None); continue }
+        if a.data.len() == 0 { return .None }
+        let data: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(a.data[0]), .Standard)?) } catch { _ => .None }
+        out.accounts.push(.Some(Account { owner: key(a.owner), lamports: a.lamports, data: (move data)?, executable: a.executable }))
+    }
+    .Some(move out)
+}

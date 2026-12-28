@@ -1,0 +1,296 @@
+/// What a transaction would have needed to go through, and the accounts that somebody has of whom the store knows nothing.
+///
+/// The store of a node knows what happened since it began, and what its seed told it. The rest it does not know: what a wallet has, which
+/// token accounts it opened long ago. And where it once missed a trade, it reckons with balances that are a little off. A transaction that
+/// lies in a block tells something about both: whoever sells 5,000 of a coin had 5,000.
+namespace svm
+
+/// The program that gives every wallet one token account for each coin.
+priv const PURSES: Key = key("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+
+/// How many addresses are worked out for one transaction at the most.
+priv const PURSES_MOST: u64 = 12
+
+/// Whether nothing is known of the account, and nothing was made in its place so far.
+pub fn Held.unknown(h: Held) -> bool { h.place == NO_PLACE && h.lamports == 0 && h.data.len() == 0 && h.owner == SYSTEM }
+
+/// Whether the account is a coin, as the two token programs keep them.
+priv fn Held.is_mint(h: Held) -> bool {
+    h.owner == TOKEN && h.data.len() == 82 || h.owner == TOKEN_2022 && (h.data.len() == 82 || h.data.len() > 165 && h.data[165] == 1)
+}
+
+/// How much somebody has of a coin that he pays with, like USDC, when we do not know it.
+priv const PLENTY: u64 = 1_000_000_000_000_000
+
+/// The token accounts of the signers, for the coins that the transaction names, of which the store knows nothing: which of the
+/// transaction's accounts it is, and what it looks like. Of a coin that trades on a curve we know, there is nothing in it: whoever has
+/// some must have bought it, and what he sells tells how much. Of every other there is plenty.
+pub fn Run.purses(r: Run, store: Store, t: Transaction) -> Vec<(u64, Account)> {
+    let out: Vec<(u64, Account)> = []
+    let tried: u64 = 0
+    for m in 0..r.held.len() {
+        if r.held[m].place == NO_PLACE || !r.held[m].is_mint() { continue }
+        let (mint, program) = (r.held[m].key, r.held[m].owner)
+        for s in 0..t.signers {
+            if tried == PURSES_MOST { return out }
+            tried += 1
+            let owner = r.held[s].key
+            let i = r.find(purse_of(owner, mint, program))
+            if i == NO_PLACE || r.held[i].place != NO_PLACE { continue }
+            let amount = if store.place(curve_of(mint)) == NO_PLACE { PLENTY } else { 0 }
+            let data = Vec.zeroed_u8(if program == TOKEN { 165 } else { 170 })
+            Vec.copy_from_slice(mut data, 0, mint.bytes, 0, 32)
+            Vec.copy_from_slice(mut data, 32, owner.bytes, 0, 32)
+            data.put_u64_le(64, amount)
+            data[108] = 1
+            let rent = store.rent(data.len())
+            if mint == WRAPPED { data[109] = 1; data.put_u64_le(113, rent) }
+            // The younger program says behind the account what it is, and that it will always belong to this wallet.
+            if program == TOKEN_2022 { data[165] = 2; data[166] = 7 }
+            out.push((i, Account { owner: program, lamports: if mint == WRAPPED { rent + amount } else { rent }, data: move data, executable: false }))
+        }
+    }
+    out
+}
+
+/// The address of the token account that a wallet has for a coin.
+pub fn purse_of(owner: Key, mint: Key, program: Key) -> Key {
+    let bump: u64 = 256
+    while bump > 0 {
+        bump -= 1
+        let seeds = Vec.with_capacity_u8(160)
+        seeds.push_bytes(owner.bytes)
+        seeds.push_bytes(program.bytes)
+        seeds.push_bytes(mint.bytes)
+        seeds.push(bump.to_u8())
+        if program_address(mut seeds, PURSES) is .Some(found) { return found }
+    }
+    SYSTEM
+}
+
+/// Sets what is in a token account. If somebody has some of a coin of which we thought he had nothing, we have missed that he bought it: then
+/// the coin's curve on pump.fun takes that in as well. Not a curve that came with the seed: that one knows of everybody who bought before.
+pub fn Run.set_tokens(mut r: Run, store: Store, i: u64, amount: u64) {
+    let .Some(holding) = read_holding(r.held[i].owner, r.held[i].data) else { return }
+    r.put_tokens(i, amount)
+    if holding.2 > 0 || amount == 0 { return }
+    let curve = r.find(curve_of(holding.0))
+    if curve == NO_PLACE || r.held[curve].place == NO_PLACE || store.kept[r.held[curve].place].used == FOREVER { return }
+    r.move_curve(curve, holding.0, r.held[i].owner, amount)
+}
+
+priv fn Run.put_tokens(mut r: Run, i: u64, amount: u64) {
+    let data = r.held[i].data.clone()
+    data.put_u64_le(64, amount)
+    r.set_data(i, move data)
+}
+
+/// What a curve on pump.fun reckons with, and what is really there: coins and lamports of each, and how many coins there are in all.
+@derive(Copy)
+priv struct Curve { coins: u64, sol: u64, real_coins: u64, real_sol: u64, all: u64 }
+
+/// Reads a curve that still trades.
+priv fn read_curve(owner: Key, data: [u8]) -> Option<Curve> {
+    if owner != PUMP || data.len() < 49 || data[48] != 0 { return .None }
+    let c = Curve {
+        coins: std.bytes.load_u64_le(data, 8), sol: std.bytes.load_u64_le(data, 16), real_coins: std.bytes.load_u64_le(data, 24),
+        real_sol: std.bytes.load_u64_le(data, 32), all: std.bytes.load_u64_le(data, 40),
+    }
+    if c.coins == 0 || c.sol == 0 || c.all == 0 || c.real_coins > c.coins { return .None }
+    // Nobody has so much. What is below can be added without a thought.
+    let most: u64 = 1 << 62
+    if c.coins >= most || c.sol >= most || c.real_sol >= most || c.all >= most { return .None }
+    .Some(c)
+}
+
+/// What all coins would cost at the curve's price, in lamports.
+priv fn coins_worth(c: Curve) -> u64 {
+    let (worth, _): (u64, u64) = try { std.u64.div_rem_wide(std.u64.mul_wide(c.sol, c.all), c.coins)? } catch { _ => (std.u64.MAX, 0) }
+    worth
+}
+
+/// The program that trades with coins of pump.fun by itself while they are young, and how its buys and sells begin.
+priv const MAYHEM: Key = key("MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e")
+priv const MAYHEM_BUYS: u64 = 0xeaeb_da01_123d_0666
+priv const MAYHEM_SELLS: u64 = 0xad83_7f01_a485_e633
+
+/// Mayhem writes into each of its transactions what all coins were worth when it decided. If nothing has moved the curve for two slots,
+/// that is what they are worth now. Where the store has another price it has missed something: gives which of the transaction's accounts
+/// the curve is, and what its coins are worth.
+pub fn Store.named_prices(s: Store, t: Transaction, raw: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for order in t.orders {
+        if t.keys[order.program] != MAYHEM || order.length < 16 { continue }
+        let kind = std.bytes.load_u64_le(raw, order.data)
+        if kind != MAYHEM_BUYS && kind != MAYHEM_SELLS { continue }
+        let worth = std.bytes.load_u64_le(raw, order.data + 8)
+        for account in raw[order.accounts..order.accounts + order.count] {
+            let index = account.to_u64()
+            let place = s.place(t.keys[index])
+            if place == NO_PLACE || s.kept[place].changed + 2 > s.slot { continue }
+            let .Some(c) = read_curve(s.kept[place].account.owner, s.kept[place].account.data) else { continue }
+            if coins_worth(c) != worth { let _ = note(mut out, index, worth) }
+        }
+    }
+    out
+}
+
+/// Puts the price of a coin where somebody saw it who trades by it. What its curve reckons with in SOL times what it reckons with in coins
+/// stays the same.
+pub fn Run.set_price(mut r: Run, i: u64, worth: u64) {
+    let .Some(c) = read_curve(r.held[i].owner, r.held[i].data) else { return }
+    let sol = (worth.to_f64() * c.sol.to_f64() * c.coins.to_f64() / c.all.to_f64()).sqrt()
+    let coins = c.sol.to_f64() * c.coins.to_f64() / sol
+    let most = 1.0e18
+    if !(sol > 1.0 && sol < most && coins > 1.0 && coins < most) { return }
+    let (new_sol, new_coins) = (sol.to_u64(), coins.to_u64())
+    // What is reckoned with moves as far as what is really there.
+    if new_sol < c.sol && c.sol - new_sol > c.real_sol || new_coins < c.coins && c.coins - new_coins > c.real_coins { return }
+    let curve = r.held[i].key
+    let vault = NO_PLACE
+    for k in 0..r.held.len() {
+        let .Some(holding) = read_holding(r.held[k].owner, r.held[k].data) else { continue }
+        if holding.1 == curve && holding.2 < 1 << 62 && holding.0 != WRAPPED && curve_of(holding.0) == curve { vault = k; break }
+    }
+    let data = r.held[i].data.clone()
+    data.put_u64_le(8, new_coins)
+    data.put_u64_le(16, new_sol)
+    data.put_u64_le(24, c.real_coins + new_coins - c.coins)
+    data.put_u64_le(32, c.real_sol + new_sol - c.sol)
+    r.set_data(i, move data)
+    if r.held[i].lamports < 1 << 62 { r.held[i].lamports = r.held[i].lamports + new_sol - less(r.held[i].lamports + new_sol, c.sol) }
+    if vault != NO_PLACE {
+        if read_holding(r.held[vault].owner, r.held[vault].data) is .Some(holding) {
+            if holding.2 + new_coins >= c.coins { r.put_tokens(vault, holding.2 + new_coins - c.coins) }
+        }
+    }
+}
+
+/// Lets a coin's curve sell `tokens` that we did not see it sell. What it reckons with in SOL times what it reckons with in coins stays
+/// the same, but for the fee, which goes elsewhere.
+priv fn Run.move_curve(mut r: Run, i: u64, mint: Key, program: Key, tokens: u64) {
+    let vault = r.find(purse_of(r.held[i].key, mint, program))
+    if vault == NO_PLACE { return }
+    let .Some(c) = read_curve(r.held[i].owner, r.held[i].data) else { return }
+    let .Some(stock) = read_holding(r.held[vault].owner, r.held[vault].data) else { return }
+    if tokens >= c.real_coins || tokens >= stock.2 { return }
+    let (now, rest): (u64, u64) = try { std.u64.div_rem_wide(std.u64.mul_wide(c.coins, c.sol), c.coins - tokens)? } catch { _ => (0, 0) }
+    if now < c.sol || now >= 1 << 62 { return }
+    let paid = now - c.sol + (if rest > 0 { 1u64 } else { 0u64 })
+    let data = r.held[i].data.clone()
+    data.put_u64_le(8, c.coins - tokens)
+    data.put_u64_le(16, c.sol + paid)
+    data.put_u64_le(24, c.real_coins - tokens)
+    data.put_u64_le(32, c.real_sol + paid)
+    r.set_data(i, move data)
+    r.held[i].lamports += less(paid, std.u64.MAX - r.held[i].lamports)
+    r.put_tokens(vault, stock.2 - tokens)
+}
+
+/// The address of a coin's curve on pump.fun.
+pub fn curve_of(mint: Key) -> Key {
+    let bump: u64 = 256
+    while bump > 0 {
+        bump -= 1
+        let seeds = Vec.with_capacity_u8(100)
+        seeds.push_str("bonding-curve")
+        seeds.push_bytes(mint.bytes)
+        seeds.push(bump.to_u8())
+        if program_address(mut seeds, PUMP) is .Some(found) { return found }
+    }
+    mint
+}
+
+/// Why an instruction failed that would have gone through with something else in an account.
+pub fn Run.lacking(r: Run, frame: Frame, data: [u8], why: Wrong) -> Lack {
+    if r.left == 0 || why == NO_UNITS || why == NO_ENVIRONMENT { return .Units }
+    if why.number != CUSTOM { return .Nothing }
+    if frame.id == TOKEN || frame.id == TOKEN_2022 {
+        if data.len() == 0 || frame.roles.len() == 0 { return .Nothing }
+        let index = frame.roles[0].index
+        let .Some(holding) = read_holding(r.held[index].owner, r.held[index].data) else { return .Nothing }
+        let kind = data[0]
+        // Not enough in it, for Transfer, Burn, TransferChecked and BurnChecked.
+        if why.code == 1 && data.len() >= 9 && (kind == 3 || kind == 8 || kind == 12 || kind == 15) {
+            return r.short(index, holding.2, std.bytes.load_u64_le(data, 1))
+        }
+        // It was to be closed, and something is left in it.
+        if why.code == 11 && kind == 9 {
+            let start = r.tokens_before(index)
+            if holding.2 > 0 && start >= holding.2 && (start / 2 >= holding.2 || r.held[index].place == NO_PLACE) { return .Tokens { index, amount: start - holding.2 } }
+        }
+        return .Nothing
+    }
+    // pump.fun looks itself whether the seller has what he sells.
+    if frame.id == PUMP && why.code == 6023 && data.len() >= 16 {
+        let amount = std.bytes.load_u64_le(data, 8)
+        for role in frame.roles {
+            let h: view Held = r.held[role.index]
+            let .Some(holding) = read_holding(h.owner, h.data) else { continue }
+            if holding.2 >= amount { continue }
+            for one in frame.roles { if one.signer && r.held[one.index].key == holding.1 { return r.short(role.index, holding.2, amount) } }
+        }
+    }
+    .Nothing
+}
+
+/// The account has `have` now and would need `amount`: how much it must have had at the start.
+priv fn Run.short(r: Run, index: u64, have: u64, amount: u64) -> Lack {
+    if amount <= have { return .Nothing }
+    // Many send the same sale several times over, and only the first of them goes through. So only what is a little off is put right,
+    // and what somebody has of whom we knew nothing.
+    if r.held[index].place != NO_PLACE && have < amount / 2 { return .Nothing }
+    let start = r.tokens_before(index)
+    if amount - have > std.u64.MAX - start { return .Nothing }
+    .Tokens { index, amount: start + (amount - have) }
+}
+
+/// What was in a token account when the transaction began.
+priv fn Run.tokens_before(r: Run, index: u64) -> u64 {
+    let h: view Held = r.held[index]
+    let first = if h.was is .Some(was) { read_holding(h.was_owner, was) } else { read_holding(h.owner, h.data) }
+    if first is .Some(holding) { holding.2 } else { 0 }
+}
+
+/// The address that a program has for some words.
+priv fn derived(words: [u8], program: Key) -> Key {
+    let bump: u64 = 256
+    while bump > 0 {
+        bump -= 1
+        let seeds = words.to_vec()
+        seeds.push(bump.to_u8())
+        if program_address(mut seeds, program) is .Some(found) { return found }
+    }
+    SYSTEM
+}
+
+/// The address whose token accounts Mayhem trades with.
+pub const MAYHEM_AGENT: Key = key("BwWK17cbHxwWBKZkUYvzxLcNQ1YVyaFezduWbtm2de6s")
+
+/// What Mayhem has written down about a coin.
+pub fn mayhem_of(mint: Key) -> Key {
+    let words = std.bytes.of_str("mayhem-state")
+    words.push_bytes(mint.bytes)
+    derived(words, MAYHEM)
+}
+
+/// The pool to which pump.fun moves a coin when its curve is full.
+pub fn pool_of(mint: Key, quote: Key) -> Key {
+    let owner = std.bytes.of_str("pool-authority")
+    owner.push_bytes(mint.bytes)
+    let words = std.bytes.of_str("pool")
+    words.push_u16_le(0)
+    words.push_bytes(derived(owner, PUMP).bytes)
+    words.push_bytes(mint.bytes)
+    words.push_bytes(quote.bytes)
+    derived(words, POOLS)
+}
+
+/// Where Metaplex keeps the name of a coin of the older token program.
+priv const METAPLEX: Key = key("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s")
+pub fn metadata_of(mint: Key) -> Key {
+    let words = std.bytes.of_str("metadata")
+    words.push_bytes(METAPLEX.bytes)
+    words.push_bytes(mint.bytes)
+    derived(words, METAPLEX)
+}

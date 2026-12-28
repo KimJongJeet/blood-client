@@ -1,0 +1,551 @@
+/// What the site gets to read: pages about coins, as JSON.
+///
+///   /market/new                           the coins that were made last
+///   /market/top/1h                        the coins that matter over 1m, 5m, 1h, 6h or 24h
+///   /market/of/MINT,MINT                  these coins, those we know
+///   /market/find/TEXT                     coins by name, ticker or address
+///   /market/trades/MINT[/NUMBER]          a hundred trades, the last ones or those before that number
+///   /market/trader/MINT/WALLET            what one wallet traded
+///   /market/holders/MINT                  the hundred largest wallets
+///   /market/traders/MINT                  the hundred that made the most
+///   /market/candles/MINT/WIDE/COUNT[/AT]  candles so many seconds wide, the last ones or those that begin before that second
+///   /market/about/MINT                    its names, and where the rest that its maker says about it can be read
+///
+/// `whole` is 1 on the pages of a coin that we have seen from its first trade on.
+namespace svm
+
+priv const PAGE_NEW: u64 = 120
+priv const PAGE_EACH: u64 = 40
+priv const PAGE_OF: u64 = 100
+priv const PAGE_FOUND: u64 = 40
+priv const PAGE_ROWS: u64 = 100
+priv const PAGE_CANDLES: u64 = 1_000
+
+/// The stretches of time that every coin is measured over.
+priv const PAGE_FRAMES: [(str, u64); 5] = [("1m", 60), ("5m", 300), ("1h", 3_600), ("6h", 21_600), ("24h", 86_400)]
+
+/// What happened to a coin in a stretch of time. Sums are dollars, `change` is percent.
+@derive(Copy)
+priv struct PageStats { change: f64, buys: u64, sells: u64, bought: f64, sold: f64, traders: u64, holders: f64, pool: f64 }
+
+/// What its wallets say about a coin, in the smallest units.
+@derive(Copy)
+priv struct PageShares { ten: u64, maker: u64, early: u64, traders: [u64; 5] }
+
+/// The page that a path leads to, if there is one.
+pub fn Market.page(m: Market, store: Store, path: [u8]) -> Option<Vec<u8>> {
+    let parts = page_parts(path)
+    if parts.len() < 2 || !parts[0].view_of().eq(b"market") { return .None }
+    let what: [u8] = parts[1]
+    if what.eq(b"new") { return .Some(m.page_new(store)) }
+    if parts.len() < 3 { return .None }
+    if what.eq(b"top") { return m.page_top(store, parts[2]) }
+    if what.eq(b"of") { return .Some(m.page_of(store, page_mints(path))) }
+    if what.eq(b"find") { return .Some(m.page_find(store, parts[2])) }
+    let place = m.find(page_key(parts[2])?)?
+    if what.eq(b"about") { return .Some(m.page_about(place)) }
+    if what.eq(b"holders") { return .Some(m.page_wallets(store, place, true)) }
+    if what.eq(b"traders") { return .Some(m.page_wallets(store, place, false)) }
+    if what.eq(b"trades") {
+        let before = if parts.len() > 3 { page_number(parts[3])? } else { std.u64.MAX }
+        return .Some(m.page_trades(place, before, .None))
+    }
+    if what.eq(b"trader") && parts.len() > 3 { return .Some(m.page_trades(place, std.u64.MAX, .Some(page_key(parts[3])?))) }
+    if what.eq(b"candles") && parts.len() > 4 {
+        let before = if parts.len() > 5 { page_number(parts[5])? } else { std.u64.MAX }
+        return m.page_candles(store, place, page_number(parts[3])?, page_number(parts[4])?, before)
+    }
+    .None
+}
+
+/// The coins that a path asks about.
+pub fn page_mints(path: [u8]) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let parts = page_parts(path)
+    if parts.len() < 3 || !parts[0].view_of().eq(b"market") { return out }
+    let list: [u8] = parts[2]
+    let from: u64 = 0
+    for i in 0..list.len() + 1 {
+        if i < list.len() && list[i] != ',' { continue }
+        if page_key(list[from..i]) is .Some(mint) { if out.len() < PAGE_OF { out.push(mint) } }
+        from = i + 1
+    }
+    out
+}
+
+/// The pieces of a path between its slashes, with nothing behind a question mark.
+priv fn page_parts(path: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let piece: Vec<u8> = []
+    for b in path {
+        if b == '?' { break }
+        if b == '/' {
+            if piece.len() > 0 { out.push(move piece); piece = [] }
+        } else { piece.push(b) }
+    }
+    if piece.len() > 0 { out.push(move piece) }
+    out
+}
+
+/// An address that a stranger wrote, if it is one.
+priv fn page_key(text: [u8]) -> Option<Key> {
+    if text.len() < 32 || text.len() > 44 { return .None }
+    let name = Vec.into_str(text.to_vec()) ?? ""
+    let out = key(name)
+    if out.text() == name { .Some(out) } else { .None }
+}
+
+priv fn page_number(text: [u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 12 { return .None }
+    let out: u64 = 0
+    for b in text {
+        if b < '0' || b > '9' { return .None }
+        out = out * 10 + (b - '0').to_u64()
+    }
+    .Some(out)
+}
+
+priv fn page_quoted(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    for b in std.bytes.of_str(text) {
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, .Lower)
+        } else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+/// A signature the way everybody writes it.
+priv fn page_seal(seal: [u8; 64]) -> str {
+    let digits: Vec<u8> = Vec.with_capacity(88)
+    for b in seal {
+        let carry = b.to_u32()
+        for i in 0..digits.len() {
+            carry += digits[i].to_u32() << 8
+            digits[i] = (carry % 58).to_u8()
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(88)
+    for b in seal {
+        if b != 0 { break }
+        out.push_byte('1')
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(LETTERS.byte(digits[i].to_u64()))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// A figure with seven digits, or null.
+priv fn page_figure(mut out: std.bytes.Bytes, x: f64) {
+    let short = x.to_f32()
+    if short.is_finite() { out.push_str("$short") } else { out.push_str("null") }
+}
+
+/// A comma and a figure.
+priv fn page_next(mut out: std.bytes.Bytes, x: f64) {
+    out.push_byte(',')
+    page_figure(mut out, x)
+}
+
+priv fn page_count(mut out: std.bytes.Bytes, x: u64) {
+    out.push_byte(',')
+    out.push_u64(x)
+}
+
+/// Percent from one figure to another, nothing if there was none before.
+priv fn page_change(was: f64, now: f64) -> f64 { if was > 0.0 { (now / was - 1.0) * 100.0 } else { 0.0 } }
+
+priv fn page_share(part: u64, all: u64) -> f64 { if all == 0 { 0.0 } else { std.f64.min(part.to_f64() / all.to_f64() * 100.0, 100.0) } }
+
+/// How many of a coin there are now.
+priv fn Coin.count(c: Coin, store: Store) -> u64 {
+    let place = store.place(c.mint)
+    if place != NO_PLACE && store.kept[place].account.data.len() >= 44 { return std.bytes.load_u64_le(store.kept[place].account.data, 36) }
+    c.supply
+}
+
+/// What happened in the last `long` seconds, but for the traders.
+priv fn Coin.stats(c: Coin, now: u64, long: u64) -> PageStats {
+    let list: [CoinBar] = if long <= 300 { c.seconds } else { c.minutes }
+    let from = (now - less(now, long)).to_u32()
+    let out = PageStats { change: 0.0, buys: 0, sells: 0, bought: 0.0, sold: 0.0, traders: 0, holders: 0.0, pool: 0.0 }
+    let i = list.len()
+    while i > 0 && list[i - 1].at > from {
+        i -= 1
+        let rate = list[i].rate.to_f64()
+        out.buys += list[i].buys.to_u64()
+        out.sells += list[i].sells.to_u64()
+        out.bought += list[i].bought.to_f64() * rate
+        out.sold += list[i].sold.to_f64() * rate
+    }
+    if i == list.len() { return out }
+    let (was, holders, pool) = if i > 0 { (list[i - 1].close, list[i - 1].holders, list[i - 1].pool) } else { (list[0].open, 0u32, 0.0f32) }
+    out.change = page_change(was.to_f64(), c.price)
+    out.holders = page_change(holders.to_f64(), c.holders.to_f64())
+    out.pool = page_change(pool.to_f64(), c.inside)
+    out
+}
+
+/// Goes through the wallets once: the ten largest, the maker, the first ones, and who traded when.
+priv fn Coin.shares(c: Coin, now: u64) -> PageShares {
+    let out = PageShares { ten: 0, maker: 0, early: 0, traders: [0; 5] }
+    let top: [u64; 10] = [0; 10]
+    for i in 0..c.wallets.len() {
+        let w: view CoinWallet = c.wallets[i]
+        if w.last > 0 { for f in 0..5 { if w.last.to_u64() + PAGE_FRAMES[f].1 > now { out.traders[f] += 1 } } }
+        if w.amount == 0 || c.is_market(w.key) { continue }
+        if w.key == c.maker { out.maker = w.amount } else if w.early { out.early += w.amount }
+        if w.amount <= top[9] { continue }
+        let at: u64 = 9
+        while at > 0 && top[at - 1] < w.amount { top[at] = top[at - 1]; at -= 1 }
+        top[at] = w.amount
+    }
+    for one in top { out.ten += one }
+    out
+}
+
+/// The beginning of every page: when the last block was made, dollars for a SOL, and since when we count.
+priv fn Market.page_head(m: Market) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    out.push_str("{\"at\":")
+    out.push_u64(m.now)
+    out.push_str(",\"since\":")
+    out.push_u64(m.since)
+    out.push_str(",\"sol\":")
+    page_figure(mut out, m.sol)
+    out
+}
+
+priv fn Coin.push_whole(c: Coin, mut out: std.bytes.Bytes) { out.push_str(if c.whole { ",\"whole\":1" } else { ",\"whole\":0" }) }
+
+priv fn Market.page_about(m: Market, place: u64) -> Vec<u8> {
+    let c: view Coin = m.coins[place]
+    let out = m.page_head()
+    c.push_whole(mut out)
+    for one in [("name", c.name.clone()), ("symbol", c.symbol.clone()), ("uri", c.uri.clone()), ("curve", c.curve.text()), ("maker", c.maker.text())] {
+        out.push_str(",\"")
+        out.push_str(one.0)
+        out.push_str("\":")
+        page_quoted(mut out, one.1)
+    }
+    out.push_str("}")
+    out.into_vec()
+}
+
+priv fn Market.page_rows(m: Market, store: Store, places: [u64]) -> Vec<u8> {
+    let out = m.page_head()
+    out.push_str(",\"rows\":[")
+    for i in 0..places.len() {
+        if i > 0 { out.push_byte(',') }
+        m.push_row(store, places[i], mut out)
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// A coin: address, name, ticker, when it was made; what it costs in dollars and in the coin that it trades against; how many there are, dollars in
+/// the curve or pool; holders, and percent with the ten largest, the maker, the first ones, all null if we have not seen the coin from its first trade on; percent of the curve;
+/// when it bonded, its pool, what it trades against, its maker, how many he made and how many of them bonded, mayhem or not, when it
+/// was last traded. Then for each stretch of time what happened in it.
+priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.Bytes) {
+    let c: view Coin = m.coins[place]
+    let rate = m.rate(c.quote)
+    let known = rate > 0.0 && c.price > 0.0
+    let all = c.count(store)
+    let shares = c.shares(m.now)
+    out.push_byte('[')
+    page_quoted(mut out, c.mint.text())
+    out.push_byte(',')
+    page_quoted(mut out, c.name)
+    out.push_byte(',')
+    page_quoted(mut out, c.symbol)
+    page_count(mut out, c.made)
+    if known { page_next(mut out, c.price * rate) } else { out.push_str(",null") }
+    page_next(mut out, c.price)
+    page_next(mut out, all.to_f64() / c.small)
+    if known { page_next(mut out, c.inside * rate) } else { out.push_str(",null") }
+    if c.whole {
+        page_count(mut out, c.holders)
+        page_next(mut out, page_share(shares.ten, all))
+        page_next(mut out, page_share(shares.maker, all))
+        page_next(mut out, page_share(shares.early, all))
+    } else { out.push_str(",null,null,null,null") }
+    page_next(mut out, if c.pool is .Some(_) { 100.0 } else { page_share(c.for_sale - less(c.unsold, c.for_sale), c.for_sale) })
+    page_count(mut out, c.bonded)
+    out.push_byte(',')
+    match c.pool { .Some(pool) => page_quoted(mut out, pool.text()), .None => out.push_str("null") }
+    out.push_byte(',')
+    if c.quote == WRAPPED { out.push_str("null") } else { page_quoted(mut out, c.quote.text()) }
+    out.push_byte(',')
+    page_quoted(mut out, c.maker.text())
+    let made = m.makers.get_cloned(c.maker) ?? (0, 0)
+    page_count(mut out, made.0.to_u64())
+    page_count(mut out, made.1.to_u64())
+    page_count(mut out, if c.mayhem { 1 } else { 0 })
+    page_count(mut out, c.heard)
+    for f in 0..5 {
+        let s = c.stats(m.now, PAGE_FRAMES[f].1)
+        out.push_str(",[")
+        page_figure(mut out, s.change)
+        page_count(mut out, s.buys)
+        page_count(mut out, s.sells)
+        page_next(mut out, s.bought)
+        page_next(mut out, s.sold)
+        page_count(mut out, shares.traders[f])
+        page_next(mut out, s.holders)
+        page_next(mut out, s.pool)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+/// The places of the coins with the highest scores, best first. A score of 0 never counts.
+priv fn page_best(scores: [(f64, u64)], most: u64) -> Vec<u64> {
+    let best: Vec<(f64, u64)> = []
+    for one in scores {
+        if one.0 <= 0.0 || best.len() == most && one.0 <= best[most - 1].0 { continue }
+        if best.len() == most { let _ = best.try_pop() }
+        let at = best.len()
+        best.push(one)
+        while at > 0 && best[at - 1].0 < one.0 {
+            best[at] = best[at - 1]
+            best[at - 1] = one
+            at -= 1
+        }
+    }
+    let out: Vec<u64> = []
+    for one in best { out.push(one.1) }
+    out
+}
+
+priv fn Market.page_new(m: Market, store: Store) -> Vec<u8> {
+    let scores: Vec<(f64, u64)> = Vec.with_capacity(m.coins.len())
+    for i in 0..m.coins.len() { scores.push((m.coins[i].slot.to_f64(), i)) }
+    m.page_rows(store, page_best(scores, PAGE_NEW))
+}
+
+/// The coins that lead in something over a stretch of time: money, trades, growth, traders. And those that will bond soon, or just did.
+priv fn Market.page_top(m: Market, store: Store, frame: [u8]) -> Option<Vec<u8>> {
+    let long: u64 = 0
+    for one in PAGE_FRAMES { if frame.eq(std.bytes.of_str(one.0)) { long = one.1 } }
+    if long == 0 { return .None }
+    let volume: Vec<(f64, u64)> = []
+    let trades: Vec<(f64, u64)> = []
+    let growth: Vec<(f64, u64)> = []
+    let trend: Vec<(f64, u64)> = []
+    let soon: Vec<(f64, u64)> = []
+    let moved: Vec<(f64, u64)> = []
+    for i in 0..m.coins.len() {
+        let c: view Coin = m.coins[i]
+        if c.pool is .Some(_) { moved.push((c.bonded.to_f64(), i)) } else if c.heard + 3_600 > m.now && c.unsold < c.for_sale {
+            soon.push(((c.for_sale - c.unsold).to_f64() / c.for_sale.to_f64(), i))
+        }
+        if c.heard + long <= m.now { continue }
+        let s = c.stats(m.now, long)
+        let sum = s.bought + s.sold
+        volume.push((sum, i))
+        trades.push(((s.buys + s.sells).to_f64(), i))
+        if s.buys + s.sells >= 20 && sum > 500.0 { growth.push((s.change, i)) }
+        let traders: u64 = 0
+        for w in 0..c.wallets.len() { if c.wallets[w].last.to_u64() + long > m.now { traders += 1 } }
+        trend.push((traders.to_f64() * sum.sqrt(), i))
+    }
+    let taken: Vec<bool> = Vec.filled(m.coins.len(), false)
+    let places: Vec<u64> = []
+    for list in [page_best(trend, PAGE_EACH), page_best(volume, PAGE_EACH), page_best(trades, PAGE_EACH), page_best(growth, PAGE_EACH), page_best(soon, PAGE_EACH), page_best(moved, PAGE_EACH)] {
+        for place in list { if !taken[place] { taken[place] = true; places.push(place) } }
+    }
+    .Some(m.page_rows(store, places))
+}
+
+priv fn Market.page_of(m: Market, store: Store, mints: [Key]) -> Vec<u8> {
+    let places: Vec<u64> = []
+    for mint in mints { if m.find(mint) is .Some(place) { places.push(place) } }
+    m.page_rows(store, places)
+}
+
+priv fn page_low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// How well a text fits what is looked for: 3 if it is the same, 2 if it begins with it, 1 if it has it somewhere.
+priv fn page_fits(text: [u8], sought: [u8]) -> u64 {
+    if sought.len() == 0 || sought.len() > text.len() { return 0 }
+    for at in 0..text.len() - sought.len() + 1 {
+        let same: u64 = 0
+        while same < sought.len() && page_low(text[at + same]) == sought[same] { same += 1 }
+        if same == sought.len() { return if at > 0 { 1 } else if text.len() == sought.len() { 3 } else { 2 } }
+    }
+    0
+}
+
+priv fn Market.page_find(m: Market, store: Store, text: [u8]) -> Vec<u8> {
+    if page_key(text) is .Some(mint) {
+        let places: Vec<u64> = []
+        if m.find(mint) is .Some(place) { places.push(place) }
+        return m.page_rows(store, places)
+    }
+    let sought: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() && sought.len() < 40 {
+        // A space or any other letter may come as two digits behind a percent sign.
+        if text[i] == '%' && i + 2 < text.len() {
+            sought.push(page_low((page_hex(text[i + 1]) * 16 + page_hex(text[i + 2])).to_u8()))
+            i += 3
+        } else {
+            sought.push(page_low(if text[i] == '+' { ' ' } else { text[i] }))
+            i += 1
+        }
+    }
+    let scores: Vec<(f64, u64)> = []
+    for at in 0..m.coins.len() {
+        let c: view Coin = m.coins[at]
+        let fits = std.num.max(page_fits(std.bytes.of_str(c.symbol), sought) * 2, page_fits(std.bytes.of_str(c.name), sought))
+        if fits == 0 { continue }
+        let worth = c.price * m.rate(c.quote) * c.supply.to_f64() / c.small
+        scores.push((fits.to_f64() * 1_000_000_000_000.0 + std.f64.min(worth, 900_000_000_000.0) + 1.0, at))
+    }
+    m.page_rows(store, page_best(scores, PAGE_FOUND))
+}
+
+priv fn page_hex(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() } else if page_low(b) >= 'a' && page_low(b) <= 'f' { (page_low(b) - 'a').to_u64() + 10 } else { 0 }
+}
+
+/// Trades, the last one first: its number, signature, when, 1 for a purchase, dollars, coins of the other side, coins, the price in dollars, the wallet.
+priv fn Market.page_trades(m: Market, place: u64, before: u64, who: Option<Key>) -> Vec<u8> {
+    let c: view Coin = m.coins[place]
+    let out = m.page_head()
+    c.push_whole(mut out)
+    out.push_str(",\"trades\":[")
+    let first = c.traded - c.trades.len()
+    let i = if before <= first { 0 } else { less(before - first, c.trades.len()) }
+    let shown: u64 = 0
+    let wanted = match who { .Some(one) => (c.who.get_cloned(one) ?? std.u32.MAX), .None => std.u32.MAX }
+    while i > 0 && shown < PAGE_ROWS {
+        i -= 1
+        let t = c.trades[i]
+        if who is .Some(_) && (t.who != wanted || wanted == std.u32.MAX) { continue }
+        if shown > 0 { out.push_byte(',') }
+        shown += 1
+        out.push_byte('[')
+        out.push_u64(first + i)
+        out.push_byte(',')
+        page_quoted(mut out, page_seal(t.seal))
+        page_count(mut out, t.at.to_u64())
+        page_count(mut out, if t.buy { 1 } else { 0 })
+        page_next(mut out, t.money.to_f64() * t.rate.to_f64())
+        page_next(mut out, t.money.to_f64())
+        page_next(mut out, t.coins.to_f64())
+        page_next(mut out, t.price.to_f64() * t.rate.to_f64())
+        out.push_byte(',')
+        if t.who < c.wallets.len().to_u32() { page_quoted(mut out, c.wallets[t.who.to_u64()].key.text()) } else { out.push_str("null") }
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// The hundred wallets that hold the most, or that made the most: address, 1 for the curve and 2 for the pool, coins, dollars paid and got, coins bought
+/// and sold, purchases and sales, 1 for the maker and 2 for one of the first.
+priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) -> Vec<u8> {
+    let c: view Coin = m.coins[place]
+    let price = c.price * m.rate(c.quote)
+    let scores: Vec<(f64, u64)> = []
+    for i in 0..c.wallets.len() {
+        let w: view CoinWallet = c.wallets[i]
+        if holders { scores.push((w.amount.to_f64(), i)); continue }
+        if w.buys + w.sells == 0 || c.is_market(w.key) { continue }
+        // So that losses count, too: nobody has lost as much as this.
+        scores.push((w.sold.to_f64() - w.bought.to_f64() + w.amount.to_f64() / c.small * price + 1_000_000_000_000.0, i))
+    }
+    let out = m.page_head()
+    c.push_whole(mut out)
+    out.push_str(",\"supply\":")
+    page_figure(mut out, c.count(store).to_f64() / c.small)
+    out.push_str(",\"price\":")
+    page_figure(mut out, price)
+    out.push_str(",\"wallets\":[")
+    let first = true
+    for i in page_best(scores, PAGE_ROWS) {
+        let w: view CoinWallet = c.wallets[i]
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('[')
+        page_quoted(mut out, w.key.text())
+        page_count(mut out, if w.key == c.curve { 1 } else if c.is_market(w.key) { 2 } else { 0 })
+        page_next(mut out, w.amount.to_f64() / c.small)
+        page_next(mut out, w.bought.to_f64())
+        page_next(mut out, w.sold.to_f64())
+        page_next(mut out, w.coins_bought.to_f64())
+        page_next(mut out, w.coins_sold.to_f64())
+        page_count(mut out, w.buys.to_u64())
+        page_count(mut out, w.sells.to_u64())
+        page_count(mut out, if w.key == c.maker { 1 } else if w.early { 2 } else { 0 })
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// Candles `wide` seconds wide, the oldest first: the second they begin in, open, high, low and close in the coin that it trades against, how much of that
+/// went over the table, and what one of them cost in dollars.
+priv fn Market.page_candles(m: Market, store: Store, place: u64, wide: u64, count: u64, before: u64) -> Option<Vec<u8>> {
+    if wide == 0 || wide > 86_400 || count == 0 { return .None }
+    let c: view Coin = m.coins[place]
+    let list: [CoinBar] = if wide < 60 { c.seconds } else if wide < 3_600 { c.minutes } else { c.hours }
+    let out: Vec<CoinBar> = []
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        let at = list[i].at.to_u64() / wide * wide
+        if at >= before { continue }
+        let last = out.len()
+        if last > 0 && out[last - 1].at.to_u64() == at {
+            // An older piece of the same candle.
+            let b = out[last - 1]
+            b.open = list[i].open
+            if list[i].high > b.high { b.high = list[i].high }
+            if list[i].low < b.low { b.low = list[i].low }
+            b.bought += list[i].bought
+            b.sold += list[i].sold
+            out[last - 1] = b
+            continue
+        }
+        if last == less(count, PAGE_CANDLES) { break }
+        let b = list[i]
+        b.at = at.to_u32()
+        out.push(b)
+    }
+    let text = m.page_head()
+    c.push_whole(mut text)
+    text.push_str(",\"supply\":")
+    page_figure(mut text, c.count(store).to_f64() / c.small)
+    text.push_str(",\"candles\":[")
+    let k = out.len()
+    while k > 0 {
+        k -= 1
+        text.push_byte('[')
+        text.push_u64(out[k].at.to_u64())
+        page_next(mut text, out[k].open.to_f64())
+        page_next(mut text, out[k].high.to_f64())
+        page_next(mut text, out[k].low.to_f64())
+        page_next(mut text, out[k].close.to_f64())
+        page_next(mut text, out[k].bought.to_f64() + out[k].sold.to_f64())
+        page_next(mut text, out[k].rate.to_f64())
+        text.push_byte(']')
+        if k > 0 { text.push_byte(',') }
+    }
+    text.push_str("]}")
+    .Some(text.into_vec())
+}

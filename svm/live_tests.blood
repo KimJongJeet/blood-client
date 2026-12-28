@@ -1,0 +1,345 @@
+namespace svm
+
+// What the program behind the pipe makes of events, blocks and answers, without a node and without a server.
+
+/// A program that knows nothing, at a second of its own.
+priv fn calm_live() -> Live {
+    let l: Live = Live {
+        bank: Bank.new(Store.new(std.crypto.SipKey.from_bytes([3; 16])), [PUMP, POOLS]), market: Market.new(std.crypto.SipKey.from_bytes([3; 16])),
+        count: LineCount { blocks: 0, seen: 0, ran: 0, passed: 0, doubted: 0, dark: 0, last_ns: 0, all_ns: 0, late_ms: 0 }, before: SYSTEM,
+        doubts: Doubts.new(std.crypto.SipKey.from_bytes([3; 16])),
+    }
+    l.market.slot = 1000
+    l.market.now = 1_800_000_000
+    l.market.since = 1_800_000_000
+    l.market.sol = 50.0
+    l
+}
+
+priv fn told(tag: u64) -> Vec<u8> {
+    let data = COIN_TOLD.to_vec()
+    data.push_u64_le(tag)
+    data
+}
+
+priv fn worded(mut data: Vec<u8>, text: str) {
+    data.push_u32_le(text.len().to_u32())
+    data.push_str(text)
+}
+
+/// What pump.fun tells when `mint` is made: 1,073 million coins against 30 SOL, 793.1 million of them for sale.
+priv fn birth(mint: Key, maker: Key) -> Event {
+    let data = told(COIN_CREATED)
+    worded(mut data, "Drop")
+    worded(mut data, "DROP")
+    worded(mut data, "https://example.com/drop.json")
+    for one in [mint, curve_of(mint), maker, maker] { data.push_bytes(one.bytes) }
+    data.push_u64_le(1_800_000_000)
+    for n in [1_073_000_000_000_000u64, 30_000_000_000, 793_100_000_000_000, 1_000_000_000_000_000] { data.push_u64_le(n) }
+    data.push_bytes(TOKEN_2022.bytes)
+    data.push(0)
+    data.push(0)
+    data.push_bytes(SYSTEM.bytes)
+    data.push_u64_le(0)
+    Event { program: PUMP, data: move data }
+}
+
+/// What it tells about a trade. `sharers` of the creator's fee stand before the coin that is paid with, and `quoted` is what that part says.
+priv fn deal_told(mint: Key, who: Key, buy: bool, money: u64, coins: u64, inside: u64, coins_inside: u64, sharers: u64, quote: Key, quoted: (u64, u64)) -> Event {
+    let data = told(COIN_TRADED)
+    data.push_bytes(mint.bytes)
+    data.push_u64_le(money)
+    data.push_u64_le(coins)
+    data.push(if buy { 1 } else { 0 })
+    data.push_bytes(who.bytes)
+    data.push_u64_le(1_800_000_000)
+    for n in [inside, coins_inside, inside - less(inside, 30_000_000_000), coins_inside - less(coins_inside, 279_900_000_000_000)] { data.push_u64_le(n) }
+    data.resize_u8(266, 0)
+    worded(mut data, "buy")
+    // Mayhem, cashback and buyback, none of them.
+    data.resize_u8(273 + 33, 0)
+    data.push_u32_le(sharers.to_u32())
+    for i in 0..sharers { data.push_bytes(who_shares(i).bytes); data.push_u16_le(5000) }
+    data.push_bytes(quote.bytes)
+    for n in [quoted.0, quoted.1, 0u64] { data.push_u64_le(n) }
+    Event { program: PUMP, data: move data }
+}
+
+priv fn who_shares(n: u64) -> Key { Key { bytes: std.crypto.sha256([n.to_u8(), 9, 9]) } }
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= b.abs() * 0.000_001 }
+
+/// What a page says, as text.
+priv fn paged(l: Live, path: str) -> str {
+    let made = l.market.page(l.bank.store, std.bytes.of_str(path))
+    match move made { .Some(text) => Vec.into_str(move text) ?? "", .None => "none" }
+}
+
+test "a coin is made, bought and sold, and the pages say so" {
+    let l = calm_live()
+    let (mint, maker, fan) = (who(1), who(2), who(3))
+    l.market.births(l.bank.store, [birth(mint, maker)])
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && l.market.made == 1 && l.market.coins[place].whole
+    assert near(l.market.coins[place].price, 30.0 / 1_073_000_000.0)
+    // The same coin is not made twice.
+    l.market.births(l.bank.store, [birth(mint, maker)])
+    assert l.market.made == 1 && l.market.coins.len() == 1
+    // Two buy, one sells half of it.
+    l.market.hold([Holding { account: who(20), mint, owner: maker, before: 0, after: 1_000_000_000_000 }])
+    l.market.hear(l.bank.store, [deal_told(mint, maker, true, 1_000_000_000, 1_000_000_000_000, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))], [1; 64])
+    l.market.now += 61
+    l.market.slot += 300
+    l.market.hold([Holding { account: who(21), mint, owner: fan, before: 0, after: 2_000_000_000_000 }])
+    l.market.hear(l.bank.store, [deal_told(mint, fan, true, 2_000_000_000, 2_000_000_000_000, 33_000_000_000, 975_454_545_454_545, 0, SYSTEM, (0, 0))], [2; 64])
+    l.market.hold([Holding { account: who(21), mint, owner: fan, before: 2_000_000_000_000, after: 0 }])
+    l.market.hear(l.bank.store, [deal_told(mint, fan, false, 1_500_000_000, 2_000_000_000_000, 31_500_000_000, 1_021_904_761_904_761, 0, SYSTEM, (0, 0))], [3; 64])
+    assert l.market.coins[place].traded == 3 && l.market.coins[place].holders == 1
+    assert near(l.market.coins[place].price, 31.5 / 1_021_904_761.904_761)
+    // Whoever came five minutes later was not early.
+    assert l.market.coins[place].wallets[0].early && !l.market.coins[place].wallets[1].early
+    assert near(l.market.coins[place].wallets[1].bought.to_f64(), 100.0) && near(l.market.coins[place].wallets[1].sold.to_f64(), 75.0)
+    assert l.market.coins[place].minutes.len() == 2 && l.market.coins[place].hours.len() >= 1
+    let mark = mint.text()
+    assert paged(l, "/market/of/$mark").contains("\"DROP\"")
+    assert paged(l, "/market/new").contains(mark)
+    assert paged(l, "/market/find/drop").contains(mark)
+    assert paged(l, "/market/trades/$mark").contains(fan.text())
+    assert paged(l, "/market/trader/$mark/${maker.text()}").contains(maker.text()) && !paged(l, "/market/trader/$mark/${maker.text()}").contains(fan.text())
+    assert paged(l, "/market/holders/$mark").contains(maker.text())
+    assert paged(l, "/market/traders/$mark").contains(fan.text())
+    assert paged(l, "/market/candles/$mark/60/10").contains("\"candles\":[[") && paged(l, "/market/candles/$mark/60/10").contains("\"whole\":1")
+    assert paged(l, "/market/about/$mark").contains("\"uri\":\"https://example.com/drop.json\"") && paged(l, "/market/about/${fan.text()}") == "none"
+}
+
+test "whoever shares the creator's fee does not get into the price" {
+    // Three of them stand before the coin that is paid with. Read from the wrong place, their addresses would be sums of money.
+    let l = calm_live()
+    let (mint, fan) = (who(1), who(3))
+    l.market.births(l.bank.store, [birth(mint, who(2))])
+    let place = l.market.find(mint) ?? NO_PLACE
+    for n in [0u64, 1, 3, 10] {
+        l.market.hear(l.bank.store, [deal_told(mint, fan, true, 1_000_000_000, 1_000_000_000_000, 31_000_000_000, 1_038_387_096_774_193, n, SYSTEM, (0, 0))], [1; 64])
+        assert near(l.market.coins[place].price, 31.0 / 1_038_387_096.774_193) && near(l.market.coins[place].inside, 31.0)
+    }
+    // Paid with another coin: then the sums stand behind it.
+    l.market.hear(l.bank.store, [deal_told(mint, fan, true, 5, 1_000_000_000_000, 7, 1_000_000_000_000_000, 2, USDC, (4_000_000_000, 40_000_000_000))], [1; 64])
+    let last = l.market.coins[place].trades[l.market.coins[place].trades.len() - 1]
+    assert near(last.money.to_f64(), 4.0) && near(l.market.coins[place].inside, 40.0)
+    // A number that would lead far beyond the end is no reason to stop.
+    let odd = deal_told(mint, fan, true, 1_000_000_000, 1_000_000_000_000, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))
+    for i in 306..310 { odd.data[i] = 255 }
+    l.market.hear(l.bank.store, [odd], [1; 64])
+    // Other programs have a word of the same name and another length.
+    for size in [0u64, 15, 16, 100, 269, 270, 300, 306] {
+        let short = deal_told(mint, fan, true, 1, 1, 1, 1, 0, SYSTEM, (0, 0))
+        short.data = short.data.view_of()[0..size].to_vec()
+        l.market.hear(l.bank.store, [short], [1; 64])
+    }
+}
+
+test "money that a pool only reckons with may be less than nothing" {
+    let data: Vec<u8> = []
+    for n in [0xffff_ffff_ffff_ff9cu64, std.u64.MAX, 100, 0, 5, 7] { data.push_u64_le(n) }
+    assert reckoned(data, 0) == -100 && reckoned(data, 16) == 100
+    // Beyond all measure, or not there.
+    assert reckoned(data, 32) == 0 && reckoned(data, 40) == 0 && reckoned(data, 400) == 0
+}
+
+/// Curves as they stand before and after, with 30 SOL that nobody has paid.
+priv fn standing(coins: u64, money: u64, real: u64) -> Stand { Stand { coins, money, imagined: 0, real, left: coins - less(coins, 279_900_000_000_000), done: false } }
+
+priv fn missing_one(who_did: Key, slot: u64) -> Doubt { Doubt { seal: [7; 64], who: who_did, at: 1_800_000_000, slot, made: false, purse: SYSTEM } }
+
+test "a trade that we could not run is booked from what the chain says afterwards" {
+    let l = calm_live()
+    let mint = who(1)
+    l.market.births(l.bank.store, [birth(mint, who(2))])
+    let place = l.market.find(mint) ?? NO_PLACE
+    // Coins times money stays the same: one more SOL in the curve.
+    let (was, is) = (standing(1_073_000_000_000_000, 30_000_000_000, 0), standing(1_038_387_096_774_193, 31_000_000_000, 1_000_000_000))
+    l.book(Missed { place, doubts: [missing_one(who(3), 999)], moved: [34_612_903_225_807.0], was, is })
+    let c: view Coin = l.market.coins[place]
+    assert c.traded == 1 && c.trades[0].buy && near(c.trades[0].money.to_f64(), 1.0) && near(c.price, 31.0 / 1_038_387_096.774_193)
+    assert l.doubts.mended == 1 && l.doubts.wrong == 1
+    // Nothing has changed since.
+    l.book(Missed { place, doubts: [], moved: [], was: is, is })
+    assert l.market.coins[place].traded == 1 && l.doubts.right == 1
+    // Two of whom one bought and the other sold more. The sum is what left the curve.
+    let then = standing(1_073_000_000_000_000, 30_000_000_000, 0)
+    l.book(Missed { place, doubts: [missing_one(who(4), 1001), missing_one(who(3), 1002)], moved: [16_000_000_000_000.0, -50_612_903_225_807.0], was: is, is: then })
+    let c: view Coin = l.market.coins[place]
+    assert c.traded == 3 && c.trades[1].buy && !c.trades[2].buy
+    assert near(c.trades[1].money.to_f64() - c.trades[2].money.to_f64(), -1.0) && near(c.price, 30.0 / 1_073_000_000.0)
+}
+
+test "a price that Mayhem moves is no trade" {
+    let l = calm_live()
+    let mint = who(1)
+    l.market.births(l.bank.store, [birth(mint, who(2))])
+    let place = l.market.find(mint) ?? NO_PLACE
+    let was = standing(1_000_000_000_000_000, 40_000_000_000, 2_000_000_000)
+    // Only the money that the curve reckons with is another one.
+    l.book(Missed { place, doubts: [], moved: [], was, is: standing(1_000_000_000_000_000, 55_000_000_000, 2_000_000_000) })
+    assert l.market.coins[place].traded == 0 && l.market.trades == 0 && near(l.market.coins[place].price, 0.000_000_055)
+    // Somebody bought as well: what he paid is what really came in, not the leap of the price.
+    l.book(Missed { place, doubts: [missing_one(who(3), 999)], moved: [10_000_000_000_000.0], was, is: standing(990_000_000_000_000, 80_000_000_000, 2_500_000_000) })
+    assert l.market.coins[place].traded == 1 && near(l.market.coins[place].trades[0].money.to_f64(), 0.5)
+}
+
+test "nobody wins or loses more coins than there are" {
+    let l = calm_live()
+    let mint = who(1)
+    l.market.births(l.bank.store, [birth(mint, who(2))])
+    let place = l.market.find(mint) ?? NO_PLACE
+    let (was, is) = (standing(1_073_000_000_000_000, 30_000_000_000, 0), standing(1_038_387_096_774_193, 31_000_000_000, 1_000_000_000))
+    l.book(Missed { place, doubts: [missing_one(who(3), 999)], moved: [9.0e18], was, is })
+    assert l.market.coins[place].traded == 1 && near(l.market.coins[place].trades[0].money.to_f64(), 1.0)
+    // A place that is no longer there, and a curve without coins.
+    l.book(Missed { place: 77, doubts: [], moved: [], was, is })
+    l.book(Missed { place, doubts: [], moved: [], was, is: standing(0, 0, 0) })
+    assert l.market.coins[place].traded == 1
+}
+
+test "accounts that are needed most are asked for first, and only once" {
+    let l = calm_live()
+    for n in 0u8..60 { l.lack(who(n)) }
+    for _ in 0..3 { l.lack(who(41)) }
+    l.lack(who(17))
+    // One of them came in some other way in the meantime.
+    l.bank.store.put(who(5), Account { owner: SYSTEM, lamports: 1, data: [], executable: false })
+    let first = l.pick_lacks(2)
+    assert first.len() == 2 && first[0] == who(41) && first[1] == who(17)
+    l.lack(who(41))
+    let rest = l.pick_lacks(100)
+    assert rest.len() == 57 && !holds(rest, who(41)) && !holds(rest, who(5)) && l.doubts.lacks.is_empty()
+    // The server did not answer: then they may be asked for again.
+    l.unmark(who(41))
+    l.lack(who(41))
+    assert l.pick_lacks(9).len() == 1
+    // Whoever floods us with strange accounts gets no more room than there is.
+    for n in 0u64..20_000 { l.lack(Key { bytes: std.crypto.sha256([(n % 256).to_u8(), (n / 256).to_u8(), 1]) }) }
+    assert l.doubts.lacks.len() <= LACKS_MOST && l.doubts.known.len() <= LACKS_MOST + 100
+    for i in 0..l.doubts.lacks.len() { assert l.doubts.known.get_cloned(l.doubts.lacks[i].key) == .Some(i) }
+}
+
+test "an account that others may have changed counts as unknown until it is read again" {
+    let s = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    assert !s.sure(who(1))
+    s.put(who(1), Account { owner: SYSTEM, lamports: 1, data: [], executable: false })
+    assert s.sure(who(1))
+    s.spoil(who(1))
+    assert !s.sure(who(1)) && s.knows(who(1))
+    s.fresh(who(1))
+    assert s.sure(who(1))
+    // Nobody we know.
+    s.spoil(who(2))
+    s.fresh(who(2))
+    s.pin(who(2))
+    assert !s.knows(who(2))
+}
+
+test "a list of addresses is read before the first transaction is run" {
+    let list: Vec<u8> = []
+    for one in [CLOCK, RENT, PUMP, who(1)] { list.push_str(one.text()); list.push_str("\r\n") }
+    let l = Live.new(list, std.crypto.SipKey.from_bytes([3; 16]))?
+    assert !l.doubts.ready
+    let .Some(ask) = l.ask() else { assert false; return }
+    assert ask.keys.len() == 4 && ask.least == 0
+    // The answer is still out.
+    assert l.ask() is .None
+    // It did not come: everything is asked for once more.
+    l.answered(Answer { slot: 0, keys: ask.keys.clone(), accounts: [] })
+    let .Some(ask) = l.ask() else { assert false; return }
+    assert ask.keys.len() == 4
+    // A core program (PUMP) blocks startup until its code is loaded; another program (who(1)) loads in the background.
+    let accounts: Vec<Option<Account>> = []
+    for one in ask.keys {
+        if one == PUMP {
+            let data: Vec<u8> = []
+            data.push_u32_le(2)
+            data.push_bytes(who(9).bytes)
+            accounts.push(.Some(Account { owner: THIRD_LOADER, lamports: 1, data: move data, executable: true }))
+        } else if one == who(1) {
+            let data: Vec<u8> = []
+            data.push_u32_le(2)
+            data.push_bytes(who(10).bytes)
+            accounts.push(.Some(Account { owner: THIRD_LOADER, lamports: 1, data: move data, executable: true }))
+        } else {
+            accounts.push(.Some(Account { owner: SYSTEM, lamports: 1, data: [0u8; 40].to_vec(), executable: false }))
+        }
+    }
+    l.answered(Answer { slot: 5, keys: ask.keys.clone(), accounts: move accounts })
+    // It waits for its slot.
+    assert l.ask() is .None && !l.bank.store.knows(PUMP)
+    l.open_letters(4)
+    assert !l.bank.store.knows(PUMP)
+    l.open_letters(5)
+    assert l.bank.store.knows(PUMP) && !l.doubts.ready && l.doubts.homes.len() == 1
+    let .Some(ask) = l.ask() else { assert false; return }
+    assert ask.keys.len() == 1 && ask.keys[0] == who(9)
+    l.answered(Answer { slot: 6, keys: ask.keys.clone(), accounts: [.None] })
+    l.open_letters(6)
+    assert l.ask() is .None && l.doubts.ready
+    assert l.bank.store.sysvar(CLOCK) is .Some(_)
+}
+
+test "what is neither a seed nor a list of addresses is refused" {
+    for text in ["", "\n\n", "hello", "BLOODSVM", "BLOODSVM\n", "11111111111111111111111111111111\nnobody"] {
+        let refused = match (try Live.new(std.bytes.of_str(text), std.crypto.SipKey.from_bytes([3; 16]))) { .Ok(_) => false, .Err(_) => true }
+        assert refused
+    }
+}
+
+test "answers for blocks that the chain has dropped are thrown away" {
+    let l = calm_live()
+    l.lack(who(1))
+    let .Some(ask) = l.ask() else { assert false; return }
+    l.answered(Answer { slot: 1003, keys: ask.keys.clone(), accounts: [.Some(Account { owner: SYSTEM, lamports: 7, data: [], executable: false })] })
+    // The chain went from 1002 to 1005: what the server saw in 1003 never happened.
+    l.open_letters(1002)
+    l.drop_letters(1002, 1005)
+    assert l.doubts.letters.is_empty() && !l.bank.store.knows(who(1))
+    l.lack(who(1))
+    assert l.doubts.lacks.len() == 1
+}
+
+test "what a server writes" {
+    let ask = Ask { keys: [who(1), who(2)], least: 0 }
+    let good = "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"apiVersion\":\"3\",\"slot\":77},\"value\":[{\"data\":[\"AQID\",\"base64\"],\"executable\":false,\"lamports\":5,\"owner\":\"${TOKEN.text()}\",\"rentEpoch\":18446744073709551615,\"space\":3},null]},\"id\":1}"
+    let .Some(answer) = read_reply(std.bytes.of_str(good), ask) else { assert false; return }
+    assert answer.slot == 77 && answer.accounts.len() == 2 && answer.accounts[1] is .None
+    let .Some(first) = answer.accounts[0].clone() else { assert false; return }
+    assert first.owner == TOKEN && first.lamports == 5 && first.data.view_of().eq([1u8, 2, 3])
+    // One account too few, none at all, no slot, an error, and no JSON.
+    assert read_reply(std.bytes.of_str(good), Ask { keys: [who(1)], least: 0 }) is .None
+    for text in [
+        "", "{", "[]", "null", "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32005,\"message\":\"slow down\"},\"id\":1}",
+        "{\"result\":{\"context\":{\"slot\":0},\"value\":[null,null]}}", "{\"result\":{\"context\":{\"slot\":9},\"value\":[null]}}",
+        "{\"result\":{\"context\":{\"slot\":9},\"value\":[null,{\"data\":[\"%%\",\"base64\"],\"executable\":false,\"lamports\":5,\"owner\":\"x\"}]}}",
+        "{\"result\":{\"context\":{\"slot\":9},\"value\":[null,{\"data\":[],\"executable\":false,\"lamports\":5,\"owner\":\"x\"}]}}",
+    ] { assert read_reply(std.bytes.of_str(text), ask) is .None }
+}
+
+test "nothing that comes through the pipe stops the program" {
+    let l = calm_live()
+    let mint = who(1)
+    l.market.births(l.bank.store, [birth(mint, who(2))])
+    let dice: [u8; 32] = [1; 32]
+    for round in 0u64..3_000 {
+        dice = std.crypto.sha256(dice)
+        let size = round % 90
+        let frame: Vec<u8> = [(round % 4).to_u8()]
+        while frame.len() < size { frame.push_bytes(std.crypto.sha256(frame)) }
+        // A block that says that it has more in it than there is.
+        if round % 7 == 0 && frame.len() > 70 { for i in 65..69 { frame[i] = dice[i - 65] } }
+        let _ = l.take(frame.view_of()[0..less(size, frame.len())])
+    }
+    for path in ["", "/", "/market", "/market/", "/market/of", "/market/of/", "/market/of/,,,", "/market/top/9y", "/market/trades/x", "/market/candles/${mint.text()}/0/0", "/market/candles/${mint.text()}/60/99999999999999999999", "/market/find/%00\"\\", "/market/trades/${mint.text()}/-1", "/market/trader/${mint.text()}"] {
+        let question: Vec<u8> = [2]
+        question.push_u64_le(9)
+        question.push_str(path)
+        let .Some(back) = l.take(question) else { assert false; return }
+        assert std.bytes.load_u32_le(back, 0).to_u64() == back.len() - 4 && std.bytes.load_u64_le(back, 4) == 9
+    }
+}
