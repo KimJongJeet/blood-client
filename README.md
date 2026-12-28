@@ -28,6 +28,10 @@ It joins Solana's network as a node, gets every block straight from the validato
 
 Every tube is a slot of Solana. It fills up while the pieces of its block come in, and gets its white top once the last signature in it held. This is live on [bloodclient.app/verify](https://bloodclient.app/verify).
 
+## How it fits together
+
+![Solana's validators send shreds and signed records straight into our node, a box of 12 MB with four rooms: gossip, repair, verify and feed. From there blocks, nodes and new coins go on to the site and the screener. The RPC server that would stand in between lies in a grave.](docs/images/overview.png)
+
 ## What it does today
 
 | | |
@@ -42,19 +46,7 @@ Measured on 27 and 28 December 2026: the first three on a small server in Frankf
 
 ## How a block gets in
 
-```mermaid
-flowchart LR
-  V(["Validators"]) -->|"shreds, 1,203 bytes each"| S["Merkle proof<br/>of every shred"]
-  S --> L["Leader's signature<br/>over the root"]
-  L --> E["Entries and<br/>hash chain"]
-  E --> T["Every signature of<br/>every transaction"]
-  T --> N["The next block<br/>builds on it"]
-  N --> F(["Feed for the site"])
-  classDef step fill:#18181a,stroke:#d3202b,color:#f7f4f3
-  classDef end_ fill:#d3202b,stroke:#d3202b,color:#ffffff
-  class S,L,E,T,N step
-  class V,F end_
-```
+![How a block gets in, in six steps. Shreds of 1,203 bytes come in from up to 400 nodes. 32 make a set, and pair by pair their hashes lead to one root. The leader signed that root. Each entry hashes the one before. Every signature of every transaction is checked. The next block names this one as its parent.](docs/images/block.png)
 
 1. **Find the others.** The node asks an entrypoint where the network is, then learns every other node through gossip. It uses no record whose signature it has not checked.
 2. **Ask for the pieces.** A block travels in pieces called shreds. The node asks up to 400 nodes nearby for them, over the repair protocol.
@@ -70,7 +62,7 @@ If the network goes on without a block, the node takes it back. [How the node wo
 | Folder | |
 |---|---|
 | [`node/`](node) | The client: 5,500 lines of Blood with its tests, no dependencies |
-| [`amm/`](amm) | A swap program for Solana, 800 lines of Blood, on mainnet at [`PLafnwrJ…ioFqm`](https://explorer.solana.com/address/PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm) |
+| [`amm/`](amm) | A swap program for Solana, 693 lines of Blood, on mainnet at [`PLafnwrJ…ioFqm`](https://explorer.solana.com/address/PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm) |
 | [`web/`](web) | The site and the screener, Next.js |
 
 GitHub cannot count Blood yet, so its language bar only shows the site and the scripts.
@@ -117,6 +109,8 @@ The AMM also needs LLVM and Solana's platform tools: [what to install](docs/amm.
 The node's feed is plain JSON on http://127.0.0.1:4790/live.
 
 ## From Blood to Solana
+
+![From Blood to Solana, in drops drawn to scale. 693 lines of Blood, 28 KB, become 3.4 MB of LLVM code for Linux with blood build --emit ir. With Blood's runtime cut out, 387 KB are left. Solana's LLVM makes an sBPF v3 program of 16,496 bytes of it, on mainnet.](docs/images/amm.png)
 
 Blood cannot build programs for Solana. So [`amm/build.mjs`](amm/build.mjs) takes the LLVM code that Blood prints for Linux, cuts its runtime out, and has Solana's own LLVM make sBPF of the rest. What comes out has 16,496 bytes, and a swap costs 8,663 compute units with the token transfers in it.
 
