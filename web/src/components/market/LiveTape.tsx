@@ -22,7 +22,7 @@ const FILTERS: readonly [id: TapeFilter, label: string][] = [
 ];
 
 const COLUMNS =
-  "grid items-center gap-x-1.5 px-2.5 grid-cols-[minmax(52px,0.85fr)_minmax(50px,0.8fr)_minmax(0,1.35fr)_32px]";
+  "grid items-center gap-x-2 px-2.5 grid-cols-[minmax(48px,0.78fr)_minmax(52px,0.82fr)_minmax(0,1.35fr)_30px]";
 
 /** Duration in ms a newly arrived trade row stays highlighted. */
 const NEW_MS = 2_500;
@@ -30,7 +30,7 @@ const NEW_MS = 2_500;
 const MAX_ROWS = 150;
 const WHALE_FILTER_USD = 500;
 const WHALE_MARK_USD = 1_000;
-const BLANK = Array.from({ length: 16 }, (_, i) => i);
+const BLANK = Array.from({ length: 24 }, (_, i) => i);
 
 type RoleMark = { text: string; tone: string; title: string };
 
@@ -176,8 +176,8 @@ export function LiveTape({
       aria-label="Live trade tape"
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-panel"
     >
-      {/* Compact top filter bar + SOL/USD amount unit toggle */}
-      <div className="flex h-[45px] shrink-0 items-center justify-between gap-1 border-b border-white/10 px-1.5">
+      {/* Compact top filter bar + SOL/USD amount unit toggle (36px exact height to align with Chart toolbar) */}
+      <div className="flex h-[36px] shrink-0 items-center justify-between gap-1 border-b border-white/10 px-1.5">
         <div
           role="group"
           aria-label="Filter live trades"
@@ -194,15 +194,18 @@ export function LiveTape({
                 aria-pressed={active}
                 title={disabled ? "Connect wallet to view your trades" : undefined}
                 onClick={() => setFilter(id)}
-                className={`h-[27px] shrink-0 rounded-[6px] px-1.5 text-[11px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+                className={`relative h-[24px] shrink-0 rounded-[5px] px-1.5 text-[11px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
                   active
-                    ? "bg-blood text-white"
+                    ? "bg-white/[0.09] text-white"
                     : disabled
                       ? "cursor-not-allowed text-white/25"
-                      : "text-white/55 hover:bg-white/[0.07] hover:text-white"
+                      : "text-white/60 hover:bg-white/[0.07] hover:text-white"
                 }`}
               >
                 {label}
+                {active && (
+                  <span aria-hidden className="absolute inset-x-1 bottom-0 h-[2px] rounded-full bg-blood" />
+                )}
               </button>
             );
           })}
@@ -213,7 +216,7 @@ export function LiveTape({
           onClick={() => setUnit((current) => (current === "sol" ? "usd" : "sol"))}
           aria-label={`Showing amounts in ${unit.toUpperCase()}. Switch to ${unit === "sol" ? "USD" : "SOL"}`}
           title={`Switch amount column to ${unit === "sol" ? "USD" : "SOL"}`}
-          className="h-[26px] shrink-0 rounded-[6px] border border-white/15 bg-white/[0.04] px-1.5 text-[11px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white"
+          className="h-[24px] shrink-0 rounded-[5px] border border-white/15 bg-white/[0.04] px-1.5 text-[11px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white"
         >
           {unit === "sol" ? "SOL" : "USD"}
         </button>
@@ -228,11 +231,11 @@ export function LiveTape({
         className="relative min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]"
       >
         <div
-          className={`${COLUMNS} sticky top-0 z-10 h-8 border-b border-white/10 bg-[#161618] text-[11.5px] font-medium text-white/55`}
+          className={`${COLUMNS} sticky top-0 z-10 h-7 border-b border-white/10 bg-[#161618] text-[11px] font-medium text-white/65`}
         >
-          <span>{unit === "sol" ? "SOL" : "USD"}</span>
+          <span className="text-right">{unit === "sol" ? "SOL" : "USD"}</span>
           <span className="text-right">{supply ? "MC" : "Price"}</span>
-          <span className="pl-1">Trader</span>
+          <span className="pl-1.5">Trader</span>
           <span className="text-right">Age</span>
 
           {waiting > 0 && (
@@ -240,9 +243,9 @@ export function LiveTape({
               type="button"
               onClick={snapToTop}
               aria-label={`Show ${waiting} new trades`}
-              className="absolute right-1.5 top-1/2 z-10 flex h-6 -translate-y-1/2 items-center gap-1 rounded-[7px] bg-blood px-2 text-[11.5px] font-semibold tabular-nums text-white shadow-[0_4px_12px_rgba(0,0,0,0.45)] transition-colors hover:bg-[#b51a24]"
+              className="absolute right-1.5 top-1/2 z-10 flex h-[22px] -translate-y-1/2 items-center gap-1 rounded-[5px] bg-blood px-1.5 text-[11px] font-semibold tabular-nums text-white shadow-[0_4px_12px_rgba(0,0,0,0.45)] transition-colors hover:bg-[#b51a24]"
             >
-              <ArrowUp size={12} weight="bold" /> {waiting} new
+              <ArrowUp size={11} weight="bold" /> {waiting} new
             </button>
           )}
         </div>
@@ -278,7 +281,7 @@ export function LiveTape({
             : BLANK.map((i) => (
                 <li
                   key={i}
-                  className={`${COLUMNS} h-8 border-b border-white/[0.06] text-[13px] text-white/20`}
+                  className={`${COLUMNS} h-[29px] border-b border-white/[0.06] text-[12.5px] text-white/20`}
                 >
                   <span>-</span>
                   <span className="text-right">-</span>
@@ -289,8 +292,12 @@ export function LiveTape({
         </ul>
 
         {rows && rows.length === 0 && (
-          <p className="px-4 py-12 text-center text-[13px] text-white/55">{emptyMessage}</p>
+          <p className="px-4 py-12 text-center text-[13px] text-white/60">{emptyMessage}</p>
         )}
+        <div
+          aria-hidden
+          className="pointer-events-none sticky inset-x-0 bottom-0 h-5 bg-gradient-to-t from-panel to-transparent"
+        />
       </div>
     </section>
   );
@@ -358,21 +365,21 @@ const TapeRow = memo(function TapeRow({
         style={{ width: `${wide}%` }}
       />
       <div
-        className={`${COLUMNS} relative h-8 text-[13px] tabular-nums transition-colors hover:bg-white/[0.06]`}
+        className={`${COLUMNS} relative h-[29px] text-[12.5px] tabular-nums transition-colors hover:bg-white/[0.06]`}
       >
-        <span className={`truncate font-semibold ${tone}`}>
+        <span className={`truncate text-right font-semibold ${tone}`}>
           <span className="sr-only">{buy ? "Buy" : "Sell"} </span>
           {amtText}
         </span>
-        <span className="truncate text-right text-white/75">
+        <span className="truncate text-right text-white/80">
           {mc !== null ? dollars(mc) : <Price of={paid} />}
         </span>
-        <span className="flex min-w-0 items-center gap-1 pl-1">
+        <span className="flex min-w-0 items-center gap-1 pl-1.5">
           <button
             type="button"
             onClick={() => onPickWallet(trader)}
             title={`${trader}. Filter trades by this wallet`}
-            className="min-w-0 truncate rounded-[4px] py-0.5 text-left font-mono text-[12px] text-white/75 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2"
+            className="min-w-0 truncate rounded-[4px] py-0.5 text-left font-mono text-[11.5px] text-white/80 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2"
           >
             {short(trader, 3)}
           </button>
@@ -387,7 +394,7 @@ const TapeRow = memo(function TapeRow({
         </span>
         <span
           title={new Date(at).toLocaleString("en-US")}
-          className="text-right text-[12px] text-white/50"
+          className="text-right text-[11.5px] text-white/60"
         >
           {ageText}
         </span>

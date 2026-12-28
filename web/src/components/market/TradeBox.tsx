@@ -65,7 +65,7 @@ async function payerOf(mint: string): Promise<Token> {
   return (other && other !== SOL_MINT && (await findToken(other))) || SOL_TOKEN;
 }
 
-/** Blood-native coin-page execution panel: Buy/Sell modes, one-click presets, live routing, and embedded position strip. */
+/** Blood-native coin-page execution module: Buy/Sell modes, one-click presets, live routing, and embedded position strip. */
 export function TradeBox({
   token,
   market,
@@ -267,7 +267,7 @@ export function TradeBox({
   const heavyImpact = best !== null && best.impact >= HEAVY;
   const cappedCurve = best !== null && paid < pay * 0.99;
 
-  const warningText =
+  const say =
     answer?.why ??
     (cappedCurve
       ? `Only ${nice(paid)} ${from.symbol} left on the curve; that is all you pay.`
@@ -385,14 +385,14 @@ export function TradeBox({
             : `Sell ${shortSymbol}`;
 
   return (
-    <section aria-label={`Trade ${token.symbol}`} className="card overflow-hidden">
-      {/* Buy / Sell segmented mode bar */}
+    <section aria-label={`Trade ${token.symbol}`} className="max-xl:card overflow-hidden bg-panel">
+      {/* Buy / Sell segmented mode bar (36px) */}
       <div role="group" aria-label="Order side" className="grid grid-cols-2 border-b border-white/10 bg-panel">
         <button
           type="button"
           aria-pressed={side === "buy"}
           onClick={() => switchSide("buy")}
-          className={`relative h-[42px] text-[15px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+          className={`relative h-[36px] text-[13.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
             side === "buy" ? "bg-[#1a1d1b] text-up" : "bg-panel text-white/55 hover:bg-white/[0.04] hover:text-white/85"
           }`}
         >
@@ -403,7 +403,7 @@ export function TradeBox({
           type="button"
           aria-pressed={side === "sell"}
           onClick={() => switchSide("sell")}
-          className={`relative h-[42px] border-l border-white/10 text-[15px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+          className={`relative h-[36px] border-l border-white/10 text-[13.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
             side === "sell" ? "bg-blood text-white" : "bg-panel text-white/55 hover:bg-white/[0.04] hover:text-white/85"
           }`}
         >
@@ -411,27 +411,32 @@ export function TradeBox({
         </button>
       </div>
 
-      {/* Main execution body */}
-      <div className="px-3.5 pb-3.5 pt-3">
-        {/* Blood liquid amount input */}
-        <Glass share={bloodShare} seconds={flowing ? 2.4 : 0.7} className="[&>div]:!px-3.5 [&>div]:!pb-2.5 [&>div]:!pt-2.5">
-          <div className="flex min-h-5 items-center justify-between gap-3 text-[12px]">
-            <span className="font-medium text-white/65">{side === "buy" ? "Pay" : "Sell"}</span>
-            {heldLabel !== null ? (
-              <button
-                type="button"
-                onClick={pickMax}
-                disabled={maxUsable <= 0n}
-                title={`Wallet balance: ${heldLabel} ${from.symbol}`}
-                className="truncate tabular-nums text-white/65 transition-colors hover:text-white disabled:cursor-default disabled:hover:text-white/65"
-              >
-                Bal {heldLabel} {from.symbol}
-              </button>
-            ) : (
-              <span className="text-white/35">Bal -</span>
-            )}
+      {/* Compact execution body */}
+      <div className="p-2.5">
+        {/* Blood pixel-liquid amount input (~62px) */}
+        <Glass share={bloodShare} seconds={flowing ? 2.4 : 0.7} className="[&>span]:!rounded-[10px] [&>div]:!px-3 [&>div]:!py-2">
+          <div className="flex h-4 items-center justify-between gap-2 text-[11.5px] leading-none">
+            <span className="shrink-0 font-medium text-white/65">{side === "buy" ? "Pay" : "Sell"}</span>
+            <div className="flex min-w-0 items-center gap-2 tabular-nums">
+              {heldLabel !== null ? (
+                <button
+                  type="button"
+                  onClick={pickMax}
+                  disabled={maxUsable <= 0n}
+                  title={`Wallet balance: ${heldLabel} ${from.symbol}`}
+                  className="truncate text-white/65 transition-colors hover:text-white disabled:cursor-default disabled:hover:text-white/65"
+                >
+                  Bal {heldLabel}
+                </button>
+              ) : (
+                <span className="text-white/60">Bal -</span>
+              )}
+              {pay > 0 && payPrice != null && (
+                <span className="shrink-0 text-white/55">{dollars(pay * payPrice)}</span>
+              )}
+            </div>
           </div>
-          <div className="mt-1 flex items-center gap-2.5">
+          <div className="mt-0.5 flex items-center gap-2">
             <input
               ref={field}
               value={text}
@@ -440,24 +445,16 @@ export function TradeBox({
               inputMode="decimal"
               autoComplete="off"
               placeholder="0"
-              className="figures h-[34px] w-full min-w-0 flex-1 bg-transparent text-[26px] !font-semibold leading-[34px] outline-none placeholder:text-white/40"
+              className="figures h-[28px] w-full min-w-0 flex-1 bg-transparent text-[20px] !font-semibold leading-[28px] outline-none placeholder:text-white/40"
             />
-            <span className="flex shrink-0 items-center gap-1.5 text-[15px] font-[650] text-white">
-              <TokenFace token={from} className="size-6 text-[13px]" />
+            <span className="flex shrink-0 items-center gap-1.5 text-[13.5px] font-[650] text-white">
+              <TokenFace token={from} className="size-5 text-[11px]" />
               <span className="max-w-[7ch] truncate">{from.symbol}</span>
             </span>
           </div>
-          <div className="mt-0.5 flex min-h-4 items-center justify-between gap-2 text-[12px] tabular-nums text-white/60">
-            <span>{pay && payPrice ? dollars(pay * payPrice) : ""}</span>
-            {best && pay > 0 && (
-              <span className="truncate text-white/45">
-                1 {from.symbol} ≈ {short(receive / (paid || pay))} {to.symbol}
-              </span>
-            )}
-          </div>
         </Glass>
 
-        {/* One-click quick amount presets */}
+        {/* Quick amount presets (28px) */}
         {side === "buy" ? (
           editingPresets ? (
             <form
@@ -468,7 +465,7 @@ export function TradeBox({
               onKeyDown={(event) => {
                 if (event.key === "Escape") setEditingPresets(false);
               }}
-              className="mt-2 grid grid-cols-[repeat(4,minmax(0,1fr))_auto] gap-1.5"
+              className="mt-1.5 grid grid-cols-[repeat(4,minmax(0,1fr))_auto] gap-1"
             >
               {draftPresets.map((val, i) => (
                 <input
@@ -482,20 +479,20 @@ export function TradeBox({
                   inputMode="decimal"
                   autoComplete="off"
                   autoFocus={i === 0}
-                  className="h-8 min-w-0 rounded-[8px] border border-accent/55 bg-well px-1 text-center text-[13px] font-semibold tabular-nums text-white outline-none focus:border-accent"
+                  className="h-7 min-w-0 rounded-[6px] border border-accent/55 bg-well px-1 text-center text-[12px] font-semibold tabular-nums text-white outline-none focus:border-accent"
                 />
               ))}
               <button
                 type="submit"
                 aria-label="Save buy presets"
                 title="Save presets"
-                className="flex h-8 items-center justify-center gap-1 rounded-[8px] bg-blood px-2.5 text-[12px] font-semibold text-white transition-colors hover:bg-blood/90"
+                className="flex h-7 items-center justify-center rounded-[6px] bg-blood px-2 text-white transition-colors hover:bg-blood/90"
               >
-                <Check size={14} weight="bold" />
+                <Check size={13} weight="bold" />
               </button>
             </form>
           ) : (
-            <div className="mt-2 grid grid-cols-[repeat(4,minmax(0,1fr))_auto_auto] gap-1.5">
+            <div className="mt-1.5 grid grid-cols-[repeat(4,minmax(0,1fr))_auto_auto] gap-1">
               {buyPresets.map((preset, i) => {
                 const label = formatPreset(preset);
                 const active = text === label;
@@ -505,7 +502,7 @@ export function TradeBox({
                     type="button"
                     aria-pressed={active}
                     onClick={() => type(clean(label, from), true)}
-                    className={`h-8 min-w-0 truncate rounded-[8px] border text-[13px] font-semibold tabular-nums transition-colors ${
+                    className={`h-7 min-w-0 truncate rounded-[6px] border text-[12px] font-semibold tabular-nums transition-colors ${
                       active
                         ? "border-up/60 bg-[#1a1d1b] text-up"
                         : "border-white/12 bg-well text-white/80 hover:border-white/30 hover:text-white"
@@ -520,7 +517,7 @@ export function TradeBox({
                 onClick={pickMax}
                 disabled={balance === null || maxUsable <= 0n}
                 title={balance !== null ? `Use max usable ${from.symbol}` : "Connect wallet to use Max"}
-                className="h-8 rounded-[8px] border border-white/12 bg-well px-2 text-[12px] font-semibold text-white/75 transition-colors hover:border-white/30 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                className="h-7 rounded-[6px] border border-white/12 bg-well px-2 text-[11.5px] font-semibold text-white/75 transition-colors hover:border-white/30 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Max
               </button>
@@ -529,14 +526,14 @@ export function TradeBox({
                 onClick={startEditingPresets}
                 aria-label="Edit buy presets"
                 title="Edit buy presets"
-                className="grid h-8 w-8 place-items-center rounded-[8px] border border-white/12 bg-well text-white/55 transition-colors hover:border-white/30 hover:text-white"
+                className="grid size-7 place-items-center rounded-[6px] border border-white/12 bg-well text-white/55 transition-colors hover:border-white/30 hover:text-white"
               >
-                <PencilSimple size={14} weight="bold" />
+                <PencilSimple size={13} weight="bold" />
               </button>
             </div>
           )
         ) : (
-          <div className="mt-2 grid grid-cols-4 gap-1.5">
+          <div className="mt-1.5 grid grid-cols-4 gap-1.5">
             {SELL_PERCENTS.map((pct) => {
               const target = tokenBalance !== null && tokenBalance > 0n ? fromUnits(unitsForPercent(tokenBalance, pct), token.decimals) : null;
               const active = target !== null && text === target;
@@ -547,7 +544,7 @@ export function TradeBox({
                   aria-pressed={active}
                   onClick={() => pickSellPct(pct)}
                   disabled={tokenBalance === null || tokenBalance <= 0n}
-                  className={`h-8 rounded-[8px] border text-[13px] font-semibold tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                  className={`h-7 rounded-[6px] border text-[12px] font-semibold tabular-nums transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                     active
                       ? "border-blood bg-blood/25 text-white"
                       : "border-white/12 bg-well text-white/80 hover:border-accent/55 hover:bg-[#2a0b0f] hover:text-white"
@@ -560,58 +557,59 @@ export function TradeBox({
           </div>
         )}
 
-        {/* Estimated output & price impact */}
-        <div className="mt-2.5 border-y border-white/[0.08] py-2">
-          <div className="flex items-baseline justify-between gap-3">
-            <span className="shrink-0 text-[13px] text-white/55">You receive</span>
-            <span className="min-w-0 truncate text-right text-[14px] font-semibold tabular-nums text-white">
-              {best ? (
-                <>
-                  ~{short(receive)} {to.symbol}
-                  {getPrice ? <span className="ml-1.5 font-normal text-white/50">{dollars(receive * getPrice)}</span> : null}
-                </>
-              ) : quoting ? (
-                <span className="font-normal text-white/45">Quoting…</span>
-              ) : (
-                <span className="font-normal text-white/35">0 {to.symbol}</span>
-              )}
-            </span>
+        {/* Compact quote & execution meta row (24px) */}
+        <div className="mt-1.5 flex items-center justify-between gap-2 text-[11.5px]">
+          <div className="min-w-0 flex-1">
+            {say ? (
+              <span title={say} className="flex min-w-0 items-center gap-1 tabular-nums text-accent">
+                <Warning size={12} weight="fill" className="shrink-0" />
+                <span className="truncate">
+                  {best
+                    ? `Receive ~${short(receive)} ${to.symbol} · ${cappedCurve ? "Curve cap" : `${percent(best.impact)} impact`}`
+                    : say}
+                </span>
+              </span>
+            ) : best ? (
+              <span
+                title={getPrice ? `Receive ~${nice(receive)} ${to.symbol} (${dollars(receive * getPrice)})` : `Receive ~${nice(receive)} ${to.symbol}`}
+                className="block truncate tabular-nums text-white/55"
+              >
+                Receive <span className="font-semibold text-white">~{short(receive)} {to.symbol}</span>
+                {getPrice ? <span className="ml-1 text-white/45">{dollars(receive * getPrice)}</span> : null}
+              </span>
+            ) : quoting ? (
+              <span className="block truncate text-white/45">Quoting {to.symbol}…</span>
+            ) : (
+              <span className="block truncate text-white/50">0% fee · Direct to leader</span>
+            )}
           </div>
-          {warningText && (
-            <p className={`mt-1.5 flex items-start gap-1.5 text-[12px] leading-snug ${answer?.why || (best && best.impact >= 0.15) ? "text-down" : "text-accent"}`}>
-              <Warning size={14} weight="fill" className="mt-0.5 shrink-0" />
-              <span className="[overflow-wrap:anywhere]">{warningText}</span>
-            </p>
-          )}
-        </div>
 
-        {/* Inline execution settings & route strip */}
-        <div className="mt-2 flex items-center justify-between gap-2 text-[12px]">
-          <span className="truncate text-white/50">0% fee · Direct to leader</span>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
               onClick={() => setSlippageOpen((open) => !open)}
               aria-expanded={slippageOpen}
-              className={`flex h-7 items-center gap-1 rounded-[7px] border px-2 font-semibold tabular-nums transition-colors ${
+              title="Slippage tolerance"
+              className={`flex h-6 items-center gap-1 rounded-[6px] border px-1.5 font-semibold tabular-nums transition-colors ${
                 slippageOpen
                   ? "border-accent/60 bg-[#2a0b0f] text-white"
                   : "border-white/12 text-white/75 hover:border-white/30 hover:text-white"
               }`}
             >
-              <SlidersHorizontal size={12} weight="bold" />
+              <SlidersHorizontal size={11} weight="bold" />
               {percent(slippage / 10_000)}
             </button>
             <button
               type="button"
               onClick={() => setRouteOpen((open) => !open)}
               aria-expanded={routeOpen}
-              className={`flex h-7 items-center gap-1 rounded-[7px] px-1.5 font-semibold transition-colors ${
+              title="Route & execution details"
+              className={`flex h-6 items-center gap-0.5 rounded-[6px] px-1 font-semibold transition-colors ${
                 routeOpen ? "text-white" : "text-white/60 hover:text-white"
               }`}
             >
               Route
-              <CaretDown size={12} weight="bold" className={`transition-transform duration-200 ${routeOpen ? "rotate-180" : ""}`} />
+              <CaretDown size={11} weight="bold" className={`transition-transform duration-200 ${routeOpen ? "rotate-180" : ""}`} />
             </button>
           </div>
         </div>
@@ -626,7 +624,7 @@ export function TradeBox({
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               className="overflow-hidden"
             >
-              <div className="pt-2 [&_button]:!h-8 [&_button]:!rounded-[8px] [&_button]:!text-[13px] [&_label]:!h-8 [&_label]:!rounded-[8px] [&_label]:!px-1.5 [&_label]:!text-[13px]">
+              <div className="pt-1.5 [&_button]:!h-7 [&_button]:!rounded-[6px] [&_button]:!text-[12px] [&_label]:!h-7 [&_label]:!rounded-[6px] [&_label]:!px-1.5 [&_label]:!text-[12px]">
                 <Rates name="Slippage" value={slippage} onChange={setSlippage} choices={SLIPPAGES} most={9_900} />
               </div>
             </motion.div>
@@ -643,7 +641,12 @@ export function TradeBox({
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               className="overflow-hidden"
             >
-              <dl className="mt-2 grid gap-1.5 border-t border-white/[0.08] pt-2 text-[12px]">
+              <dl className="mt-1.5 grid gap-1 border-t border-white/[0.08] pt-1.5 text-[11.5px]">
+                {best && pay > 0 && (
+                  <DetailLine name="Rate">
+                    1 {from.symbol} ≈ {short(receive / (paid || pay))} {to.symbol}
+                  </DetailLine>
+                )}
                 <DetailLine name="Route">{best ? best.way.join(" -> ") : "Blood pools, pump.fun, Raydium or Meteora"}</DetailLine>
                 <DetailLine name="Min received">
                   {best ? `${nice(toNumber(best.least, best.to.decimals))} ${best.to.symbol}` : `${percent(1 - slippage / 10_000)} of quoted`}
@@ -659,8 +662,8 @@ export function TradeBox({
           )}
         </AnimatePresence>
 
-        {/* Main execution CTA + live courier progress */}
-        <div className="[&>button]:!mt-2.5 [&>button]:!h-[44px] [&>button]:!rounded-[10px] [&>button]:!text-[15px] [&_[aria-live]>div>div]:!mt-2.5 [&_[aria-live]>div>div]:!rounded-[10px] [&_[aria-live]>div>div]:!px-3 [&_[aria-live]>div>div]:!py-2.5 [&_[aria-live]>div>div]:!text-[13px]">
+        {/* Primary Blood CTA (40px) + live courier progress */}
+        <div className="[&>button]:!mt-1.5 [&>button]:!h-10 [&>button]:!rounded-[8px] [&>button]:!text-[14px] [&_[aria-live]>div>div]:!mt-2 [&_[aria-live]>div>div]:!rounded-[8px] [&_[aria-live]>div>div]:!px-2.5 [&_[aria-live]>div>div]:!py-2 [&_[aria-live]>div>div]:!text-[12px]">
           <Act stage={stage} onClick={() => void act()} done={got}>
             {ctaLabel}
           </Act>

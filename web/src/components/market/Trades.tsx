@@ -10,7 +10,8 @@ import { Button } from "../Button";
 import styles from "./market.module.css";
 import { CreatorMark, Look, Marks, Price, useNow } from "./parts";
 
-const COLUMNS = "grid items-center gap-x-2 px-3 sm:gap-x-3 sm:px-4 grid-cols-[36px_minmax(0,1fr)_minmax(0,1fr)_82px_30px] md:grid-cols-[40px_38px_minmax(68px,0.85fr)_minmax(66px,0.85fr)_minmax(56px,0.72fr)_minmax(96px,1.08fr)_116px_30px] xl:grid-cols-[42px_40px_minmax(74px,0.85fr)_minmax(76px,0.9fr)_minmax(62px,0.72fr)_minmax(104px,1.1fr)_138px_32px]";
+const COLUMNS =
+  "grid items-center gap-x-2 px-2.5 sm:px-3 grid-cols-[36px_minmax(0,1fr)_minmax(0,1fr)_82px_28px] md:grid-cols-[38px_36px_minmax(64px,0.85fr)_minmax(62px,0.85fr)_minmax(54px,0.7fr)_minmax(96px,1.08fr)_minmax(104px,1.1fr)_28px] 2xl:gap-x-3 2xl:px-4 2xl:grid-cols-[42px_38px_minmax(74px,0.85fr)_minmax(76px,0.9fr)_minmax(62px,0.72fr)_minmax(106px,1.1fr)_144px_30px]";
 /** How long a trade counts as new. */
 const NEW_MS = 2_500;
 const BLANK = Array.from({ length: 14 }, (_, i) => i);
@@ -19,22 +20,52 @@ const BLANK = Array.from({ length: 14 }, (_, i) => i);
 export type Kind = { side: "all" | "buys" | "sells"; least: number };
 export const EVERY: Kind = { side: "all", least: 0 };
 const SIDES = [["all", "All"], ["buys", "Buys"], ["sells", "Sells"]] as const;
-const SIZES = [[0, "Any size"], [100, "$100 and up"], [500, "$500 and up"], [1_000, "$1K and up"], [10_000, "$10K and up"]] as const;
+const SIZES = [[0, "Any size"], [100, "$100+"], [500, "$500+"], [1_000, "$1K+"], [10_000, "$10K+"]] as const;
 
 /** Chooses between buys and sells, and how large they have to be. */
 export function Kinds({ kind, onKind }: { kind: Kind; onKind: (kind: Kind) => void }) {
   return (
-    <div className="flex items-center gap-2">
-      <div role="group" aria-label="Which trades" className="flex gap-0.5 rounded-[10px] bg-white/[0.08] p-[3px]">
+    <div className="flex items-center gap-1.5">
+      <div
+        role="group"
+        aria-label="Which trades"
+        className="flex items-center overflow-hidden rounded-[6px] border border-white/10 bg-white/[0.04]"
+      >
         {SIDES.map(([side, name]) => (
-          <button key={side} type="button" onClick={() => onKind({ ...kind, side })} aria-pressed={kind.side === side} className={`h-[30px] rounded-[7px] px-2.5 text-[14px] font-semibold transition-colors ${kind.side === side ? "bg-white/[0.16] text-white" : "text-white/60 hover:text-white"}`}>{name}</button>
+          <button
+            key={side}
+            type="button"
+            onClick={() => onKind({ ...kind, side })}
+            aria-pressed={kind.side === side}
+            className={`h-[26px] px-2 text-[12px] font-semibold transition-colors ${
+              kind.side === side ? "bg-white/[0.15] text-white" : "text-white/60 hover:text-white"
+            }`}
+          >
+            {name}
+          </button>
         ))}
       </div>
       <span className="relative">
-        <select aria-label="Size of the trades" value={kind.least} onChange={(event) => onKind({ ...kind, least: Number(event.target.value) })} className={`h-9 cursor-pointer appearance-none rounded-[10px] bg-white/[0.08] pl-3 pr-8 text-[14px] font-semibold transition-colors [color-scheme:dark] hover:text-white ${kind.least ? "text-white" : "text-white/70"}`}>
-          {SIZES.map(([least, name]) => <option key={least} value={least}>{name}</option>)}
+        <select
+          aria-label="Size of the trades"
+          value={kind.least}
+          onChange={(event) => onKind({ ...kind, least: Number(event.target.value) })}
+          className={`h-[26px] cursor-pointer appearance-none rounded-[6px] border border-white/10 bg-white/[0.04] pl-2 pr-6 text-[12px] font-semibold transition-colors [color-scheme:dark] hover:border-white/25 hover:text-white ${
+            kind.least ? "text-white" : "text-white/70"
+          }`}
+        >
+          {SIZES.map(([least, name]) => (
+            <option key={least} value={least}>
+              {name}
+            </option>
+          ))}
         </select>
-        <CaretDown size={12} weight="bold" aria-hidden className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-white/60" />
+        <CaretDown
+          size={11}
+          weight="bold"
+          aria-hidden
+          className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-white/60"
+        />
       </span>
     </div>
   );
@@ -78,15 +109,20 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
   return (
     <>
       {who && rows && (
-        <div className="flex min-h-[52px] flex-wrap items-center gap-x-4 gap-y-2 border-b border-white/10 px-3 py-2 text-[15px] sm:px-4">
-          <button type="button" onClick={() => onWho(null)} className="flex h-9 items-center gap-2 rounded-[9px] bg-blood px-3 font-semibold transition-colors hover:bg-[#b51a24]">
-            <span className="font-mono text-[14px]">{short(who, 4)}</span> <X size={15} weight="bold" aria-label="Show every wallet" />
+        <div className="flex min-h-[38px] flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-white/10 px-2.5 py-1.5 text-[13px] sm:px-3">
+          <button
+            type="button"
+            onClick={() => onWho(null)}
+            className="flex h-7 items-center gap-1.5 rounded-[7px] bg-blood px-2.5 text-[12.5px] font-semibold transition-colors hover:bg-[#b51a24]"
+          >
+            <span className="font-mono">{short(who, 4)}</span>
+            <X size={13} weight="bold" aria-label="Show every wallet" />
           </button>
           {who === market?.maker && <CreatorMark />}
           <span className="tabular-nums text-white/65">
             {rows.length === 1 ? "1 trade" : `${rows.length} trades`}, bought <span className="font-semibold text-up">{dollars(sum(true))}</span>, sold <span className="font-semibold text-down">{dollars(sum(false))}</span>
           </span>
-          <span className="ml-auto"><Look at={who} /></span>
+          <span className="ml-auto flex [&_a]:size-7 [&_a]:rounded-[6px]"><Look at={who} /></span>
         </div>
       )}
       <div
@@ -96,10 +132,19 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
         onPointerLeave={() => setOver(false)}
         className="relative min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]"
       >
-        <div className={`${COLUMNS} sticky top-0 z-10 h-10 border-b border-white/10 bg-[#161618] text-[14px] text-white/60`}>
+        <div className={`${COLUMNS} sticky top-0 z-10 h-8 border-b border-white/10 bg-[#161618] text-[12px] font-medium text-white/55`}>
           {waiting > 0 && (
-            <button type="button" onClick={() => { setOver(false); setDown(false); box.current?.scrollTo({ top: 0 }); }} aria-label={`Show ${waiting} new trades`} className="absolute right-1 top-[2px] z-10 flex h-[35px] items-center gap-1 rounded-[9px] bg-blood px-2.5 text-[14px] font-semibold tabular-nums text-white transition-colors hover:bg-[#b51a24]">
-              <ArrowUp size={14} weight="bold" /> {waiting} new
+            <button
+              type="button"
+              onClick={() => {
+                setOver(false);
+                setDown(false);
+                box.current?.scrollTo({ top: 0 });
+              }}
+              aria-label={`Show ${waiting} new trades`}
+              className="absolute right-1.5 top-1/2 z-10 flex h-6 -translate-y-1/2 items-center gap-1 rounded-[6px] bg-blood px-2 text-[12px] font-semibold tabular-nums text-white transition-colors hover:bg-[#b51a24]"
+            >
+              <ArrowUp size={12} weight="bold" /> {waiting} new
             </button>
           )}
           <span>Age</span>
@@ -108,7 +153,7 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
           <span className="truncate text-right">{plain(market?.symbol ?? "", 14) || "Coins"}</span>
           <span className="text-right max-md:hidden">SOL</span>
           <span className="text-right max-md:hidden">Price</span>
-          <span className="pl-2">Wallet</span>
+          <span className="pl-3">Wallet</span>
           <span />
         </div>
         <ul>
@@ -117,17 +162,21 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
                 <Row key={trade.id} trade={trade} age={age((now - trade.at) / 1000)} wide={Math.round((trade.usd / most) ** 0.75 * 100)} fresh={i < fold || now - (seen.current.get(trade.id) ?? 0) < NEW_MS} creator={trade.trader === market?.maker} onPick={pick} />
               ))
             : BLANK.map((i) => (
-                <li key={i} className={`${COLUMNS} h-10 border-b border-white/[0.06] text-[15px] text-white/25`}>
-                  <span>-</span><span className="max-md:hidden">-</span><span className="text-right">-</span><span className="text-right">-</span><span className="text-right max-md:hidden">-</span><span className="text-right max-md:hidden">-</span><span className="pl-2">-</span><span />
+                <li key={i} className={`${COLUMNS} h-[31px] border-b border-white/[0.06] text-[13px] text-white/25`}>
+                  <span>-</span><span className="max-md:hidden">-</span><span className="text-right">-</span><span className="text-right">-</span><span className="text-right max-md:hidden">-</span><span className="text-right max-md:hidden">-</span><span className="pl-1">-</span><span />
                 </li>
               ))}
         </ul>
-        {rows && !rows.length && <p className="px-6 py-14 text-center text-[16px] text-white/65">{who ? (own ? "This wallet has no such trades." : "Looking for its trades.") : all?.length ? "No trade here is like that." : "Nobody has traded it yet."}</p>}
+        {rows && !rows.length && <p className="px-6 py-10 text-center text-[14px] text-white/60">{who ? (own ? "This wallet has no such trades." : "Looking for its trades.") : all?.length ? "No trade here is like that." : "Nobody has traded it yet."}</p>}
         {rows && more && !who && (
-          <div className="grid place-items-center py-4">
-            <Button look="quiet" onClick={() => void (busy || more())} className={`h-10 text-[15px] ${busy ? "opacity-60" : ""}`}>Show older</Button>
+          <div className="grid place-items-center py-3">
+            <Button look="quiet" onClick={() => void (busy || more())} className={`h-8 text-[13px] ${busy ? "opacity-60" : ""}`}>Show older</Button>
           </div>
         )}
+        <div
+          aria-hidden
+          className="pointer-events-none sticky inset-x-0 bottom-0 h-5 bg-gradient-to-t from-panel to-transparent"
+        />
       </div>
     </>
   );
@@ -138,20 +187,22 @@ const Row = memo(function Row({ trade: { tx, at, buy, usd, sol, amount: coins, p
   return (
     <li className={`relative border-b border-white/[0.06] ${fresh ? styles.fresh : ""}`} style={{ "--light": buy ? "rgb(70 201 136 / 0.42)" : "rgb(240 69 79 / 0.42)" } as React.CSSProperties}>
       <span aria-hidden className={`absolute inset-y-0 left-0 ${buy ? "bg-up/[0.08]" : "bg-down/[0.09]"}`} style={{ width: `${wide}%` }} />
-      <div className={`${COLUMNS} relative h-9 text-[13.5px] tabular-nums transition-colors hover:bg-white/[0.06]`}>
+      <div className={`${COLUMNS} relative h-[31px] text-[13px] tabular-nums transition-colors hover:bg-white/[0.06]`}>
         <span title={new Date(at).toLocaleString("en-US")} className="text-white/60">{age}</span>
         <span className={`font-semibold max-md:hidden ${tone}`}>{buy ? "Buy" : "Sell"}</span>
         <span className={`truncate text-right font-semibold ${tone}`}><span className="sr-only md:hidden">{buy ? "Buy" : "Sell"} </span>{dollars(usd)}</span>
         <span className="truncate text-right">{amount(coins)}</span>
         <span className="truncate text-right max-md:hidden">{amount(sol)}</span>
         <span className={`whitespace-nowrap text-right max-md:hidden ${tone}`}><Price of={paid} /></span>
-        <span className="flex min-w-0 items-center gap-1.5">
-          <button type="button" onClick={() => onPick(trader)} title={`${trader}. Show only its trades`} className="h-[32px] min-w-0 truncate rounded-[6px] pl-1.5 text-left font-mono text-[13px] text-white/75 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2">
+        <span className="flex min-w-0 items-center gap-1 pl-3">
+          <button type="button" onClick={() => onPick(trader)} title={`${trader}. Show only its trades`} className="h-[26px] min-w-0 truncate rounded-[5px] text-left font-mono text-[12.5px] text-white/80 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2">
             {creator ? <CreatorMark /> : short(trader, 4)}
           </button>
-          {!creator && <Marks of={marks?.slice(0, 1)} className="max-xl:hidden" />}
+          {!creator && <Marks of={marks?.slice(0, 1)} className="max-2xl:hidden" />}
         </span>
-        <Look at={tx} kind="tx" />
+        <span className="flex justify-end [&_a]:size-7 [&_a]:rounded-[6px]">
+          <Look at={tx} kind="tx" />
+        </span>
       </div>
     </li>
   );

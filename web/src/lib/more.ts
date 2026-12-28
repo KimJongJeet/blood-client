@@ -41,12 +41,30 @@ export type SafetyReport = {
 };
 
 const LOCK_KINDS = new Set<NonNullable<SafetyReport["lockKind"]>>(["curve", "burned", "locked", "unlocked"]);
-const HOLDER_ROLES = new Set<HolderRole>(["creator", "bundler", "delayed", "hidden", "fresh", "bridge", "cluster"]);
-const CLUSTER_KINDS = new Set<ClusterKind>(["bundle", "transfer", "funder", "bridge"]);
-const FUNDER_KINDS = new Set<FunderKind>(["cex", "bridge", "mixer", "wallet"]);
+const HOLDER_ROLES = new Set<HolderRole>([
+  "creator",
+  "bundler",
+  "delayed",
+  "hidden",
+  "fresh",
+  "bridge",
+  "cluster",
+  "sync",
+  "hop2",
+  "distributor",
+]);
+const CLUSTER_KINDS = new Set<ClusterKind>(["bundle", "transfer", "funder", "bridge", "hop2", "sync"]);
+const FUNDER_KINDS = new Set<FunderKind>(["cex", "bridge", "mixer", "bot", "wallet"]);
 const boolOrNull = (v: unknown): boolean | null => (typeof v === "boolean" ? v : null);
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
+const readFunderKind = (v: unknown): FunderKind | null =>
+  typeof v === "string" && FUNDER_KINDS.has(v as FunderKind) ? (v as FunderKind) : null;
+const readPositiveInt = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : null;
+const readNonNegInt = (v: unknown): number | null =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : null;
+const readSolAmount = (v: unknown): number | null => number(v, 0, 1e9);
 
 function readForensicsBucket(raw: unknown): ForensicsBucket | null {
   if (!isPlainObject(raw)) return null;
@@ -71,18 +89,6 @@ function readForensicsNode(raw: unknown): ForensicsNode | null {
     typeof raw.clusterId === "number" && Number.isInteger(raw.clusterId) && raw.clusterId >= 0
       ? raw.clusterId
       : null;
-  const funderKind =
-    typeof raw.funderKind === "string" && FUNDER_KINDS.has(raw.funderKind as FunderKind)
-      ? (raw.funderKind as FunderKind)
-      : null;
-  const fundedAt =
-    typeof raw.fundedAt === "number" && Number.isFinite(raw.fundedAt) && raw.fundedAt > 0
-      ? Math.floor(raw.fundedAt)
-      : null;
-  const slotDelta =
-    typeof raw.slotDelta === "number" && Number.isFinite(raw.slotDelta) && raw.slotDelta >= 0
-      ? Math.floor(raw.slotDelta)
-      : null;
   return {
     address: raw.address,
     pct,
@@ -90,11 +96,21 @@ function readForensicsNode(raw: unknown): ForensicsNode | null {
     clusterId,
     funder: isAddress(raw.funder) ? raw.funder : null,
     funderLabel: typeof raw.funderLabel === "string" ? text(raw.funderLabel, 60) || null : null,
-    funderKind,
-    fundedAt,
-    slotDelta,
+    funderKind: readFunderKind(raw.funderKind),
+    fundedAt: readPositiveInt(raw.fundedAt),
+    slotDelta: readNonNegInt(raw.slotDelta),
     buys: whole(raw.buys) ?? 0,
+    sells: whole(raw.sells) ?? 0,
     receivedPct: share(raw.receivedPct) ?? 0,
+    fundedSol: readSolAmount(raw.fundedSol),
+    grandparent: isAddress(raw.grandparent) ? raw.grandparent : null,
+    grandparentLabel: typeof raw.grandparentLabel === "string" ? text(raw.grandparentLabel, 60) || null : null,
+    grandparentKind: readFunderKind(raw.grandparentKind),
+    grandparentSol: readSolAmount(raw.grandparentSol),
+    grandparentAt: readPositiveInt(raw.grandparentAt),
+    firstSlot: readPositiveInt(raw.firstSlot),
+    isHub: raw.isHub === true,
+    hubLabel: typeof raw.hubLabel === "string" ? text(raw.hubLabel, 60) || null : null,
   };
 }
 
@@ -107,6 +123,10 @@ function readForensicsEdge(raw: unknown): ForensicsEdge | null {
     to: raw.to,
     kind: raw.kind as ClusterKind,
     label: text(raw.label, 80),
+    sol: readSolAmount(raw.sol),
+    pct: share(raw.pct),
+    slot: readPositiveInt(raw.slot),
+    ...(typeof raw.directed === "boolean" ? { directed: raw.directed } : {}),
   };
 }
 
@@ -117,14 +137,34 @@ function readForensicsCluster(raw: unknown): ForensicsCluster | null {
   const totalPct = share(raw.totalPct);
   if (totalPct === null) return null;
   const wallets = list(raw.wallets).filter(isAddress).slice(0, 80);
+  const evidence = typeof raw.evidence === "string" ? text(raw.evidence, 160) : "";
   return {
     id: raw.id,
     kind: raw.kind as ClusterKind,
     label: text(raw.label, 80),
     root: isAddress(raw.root) ? raw.root : null,
+    rootLabel: typeof raw.rootLabel === "string" ? text(raw.rootLabel, 60) || null : null,
+    ...(evidence ? { evidence } : {}),
+    windowSec: readNonNegInt(raw.windowSec),
+    totalFundedSol: readSolAmount(raw.totalFundedSol),
+    ...(raw.hopDepth === 1 || raw.hopDepth === 2 ? { hopDepth: raw.hopDepth } : {}),
     wallets,
     totalPct,
     count: whole(raw.count) ?? wallets.length,
+  };
+}
+
+function readCreatorFunder(raw: unknown): NonNullable<ForensicsReport["creatorFunder"]> | null {
+  if (!isPlainObject(raw) || !isAddress(raw.address)) return null;
+  return {
+    address: raw.address,
+    label: typeof raw.label === "string" ? text(raw.label, 60) || null : null,
+    kind: readFunderKind(raw.kind),
+    fundedSol: readSolAmount(raw.fundedSol),
+    fundedAt: readPositiveInt(raw.fundedAt),
+    grandparent: isAddress(raw.grandparent) ? raw.grandparent : null,
+    grandparentLabel: typeof raw.grandparentLabel === "string" ? text(raw.grandparentLabel, 60) || null : null,
+    grandparentKind: readFunderKind(raw.grandparentKind),
   };
 }
 
@@ -153,12 +193,12 @@ function readForensicsReport(raw: unknown): ForensicsReport | null {
   const nodes = raw.nodes
     .map(readForensicsNode)
     .filter((node): node is ForensicsNode => node !== null)
-    .slice(0, 60);
+    .slice(0, 80);
 
   const edges = raw.edges
     .map(readForensicsEdge)
     .filter((edge): edge is ForensicsEdge => edge !== null)
-    .slice(0, 120);
+    .slice(0, 160);
 
   const clusters = raw.clusters
     .map(readForensicsCluster)
@@ -166,6 +206,10 @@ function readForensicsReport(raw: unknown): ForensicsReport | null {
     .slice(0, 24);
 
   const birthSlotRaw = number(raw.birthSlot, 1);
+  const cabalPct = share(raw.cabalPct);
+  const multiHopTrees = readForensicsBucket(raw.multiHopTrees);
+  const syncWaves = readForensicsBucket(raw.syncWaves);
+  const creatorFunder = readCreatorFunder(raw.creatorFunder);
 
   return {
     birthSlot: birthSlotRaw !== null ? Math.floor(birthSlotRaw) : null,
@@ -175,6 +219,10 @@ function readForensicsReport(raw: unknown): ForensicsReport | null {
     hiddenSplits,
     freshWallets,
     bridgeFunded,
+    ...(multiHopTrees ? { multiHopTrees } : {}),
+    ...(syncWaves ? { syncWaves } : {}),
+    ...(cabalPct !== null ? { cabalPct } : {}),
+    creatorFunder,
     clusteredPct,
     clusters,
     nodes,

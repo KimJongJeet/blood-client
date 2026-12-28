@@ -9,7 +9,7 @@ export function Legend({ drawing }: { drawing: Drawing }) {
   const { open, close, volume } = candle;
   const tone = close >= open ? "text-up" : "text-down";
   return (
-    <div className="pointer-events-none absolute left-3 top-2 z-10 flex flex-wrap gap-x-3 pr-[88px] text-[13px] leading-5 tabular-nums text-white/55">
+    <div className="pointer-events-none absolute left-2.5 top-1.5 z-10 flex flex-wrap gap-x-2.5 pr-[78px] text-[12px] leading-4 tabular-nums text-white/55">
       {ends(candle, cut).map((value, i) => (
         <span key={i}>
           {"OHLC"[i]} <span className={`font-medium ${tone}`}>{value}</span>

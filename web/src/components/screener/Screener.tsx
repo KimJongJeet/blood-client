@@ -156,7 +156,7 @@ export function Screener() {
         data-frame={frame}
         className={`card mt-3 overflow-clip rounded-[14px] ${WIDTHS}`}
       >
-        <div role="rowgroup" className="sticky top-[73px] z-10 bg-[#141415] max-md:hidden">
+        <div role="rowgroup" className="sticky top-[61px] z-10 bg-[#141415] max-md:hidden">
           <div aria-hidden className={`${heads} h-[26px] items-end text-[12px] leading-none`}>
             <span className="col-span-2" />
             {ours && (

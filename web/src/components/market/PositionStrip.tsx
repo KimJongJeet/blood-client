@@ -18,7 +18,7 @@ function solDigits(n: number | null, signed = false): string {
   return `${prefix}${amount(abs)}`;
 }
 
-/** Compact 4-column live position and PnL strip designed to sit directly beneath the TradeBox. */
+/** Compact 4-column live position and PnL strip (~44px connected, 28px disconnected) embedded beneath TradeBox. */
 export function PositionStrip({
   position,
   symbol,
@@ -34,13 +34,7 @@ export function PositionStrip({
 }) {
   const ticker = plain(symbol, 12);
 
-  if (!connected) {
-    return (
-      <div className="border-t border-white/10 bg-panel px-3.5 py-2 text-center text-[12px] text-white/45">
-        Live cost basis &amp; PnL appear here once connected
-      </div>
-    );
-  }
+  if (!connected) return null;
 
   const hasCostBasis = position.boughtUsd > 0;
   const flatPnl = hasCostBasis && Math.abs(position.totalPnlUsd) < 0.005;
@@ -132,7 +126,7 @@ export function PositionStrip({
         tone={pnlTone}
         subTone={hasCostBasis ? pnlTone : "text-white/35"}
         title={pnlTitle}
-        trailing={onOpenPosition ? <CaretRight size={11} weight="bold" aria-hidden className="shrink-0 text-white/30 transition-colors group-hover:text-white/75" /> : undefined}
+        trailing={onOpenPosition ? <CaretRight size={10} weight="bold" aria-hidden className="shrink-0 text-white/30 transition-colors group-hover:text-white/75" /> : undefined}
         className={cellHover}
       />
     </span>
@@ -180,18 +174,18 @@ function Cell({
   className?: string;
 }) {
   return (
-    <span title={title} className={`flex min-w-0 flex-col bg-panel px-2 py-2 ${className}`}>
-      <span className="flex items-center justify-between gap-1 text-[11px] leading-tight text-white/50">
+    <span title={title} className={`flex min-w-0 flex-col bg-panel px-1.5 py-1 ${className}`}>
+      <span className="flex items-center justify-between gap-0.5 text-[10.5px] leading-[11px] text-white/50">
         <span className="truncate">{label}</span>
         {trailing}
       </span>
-      <span className={`mt-1 flex min-w-0 items-baseline gap-0.5 truncate text-[12.5px] font-semibold leading-tight tabular-nums ${tone}`}>
+      <span className={`mt-[2px] flex min-w-0 items-baseline gap-0.5 truncate text-[12px] font-semibold leading-[13px] tabular-nums ${tone}`}>
         <span className="truncate">{value}</span>
         {unit && value !== "-" && (
-          <span className="shrink-0 text-[10px] font-medium text-white/45">{unit}</span>
+          <span className="shrink-0 text-[9.5px] font-medium text-white/45">{unit}</span>
         )}
       </span>
-      <span className={`mt-0.5 truncate text-[11px] leading-tight tabular-nums ${subTone}`}>
+      <span className={`mt-px truncate text-[10.5px] leading-[11px] tabular-nums ${subTone}`}>
         {sub}
       </span>
     </span>

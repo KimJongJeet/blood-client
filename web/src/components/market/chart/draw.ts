@@ -188,7 +188,7 @@ export class Drawing {
       layout: { background: { type: ColorType.Solid, color: "#0d0d0e" }, textColor: "rgba(255, 255, 255, 0.62)", fontSize: 12, fontFamily: getComputedStyle(box).fontFamily, attributionLogo: true },
       grid: { vertLines: hair, horzLines: hair },
       crosshair: { mode: CrosshairMode.Normal, vertLine: cross, horzLine: cross },
-      rightPriceScale: { borderColor: "rgba(255, 255, 255, 0.1)", scaleMargins: { top: 0.13, bottom: 0.24 }, entireTextOnly: true },
+      rightPriceScale: { borderColor: "rgba(255, 255, 255, 0.1)", scaleMargins: { top: 0.10, bottom: 0.18 }, entireTextOnly: true },
       timeScale: { borderColor: "rgba(255, 255, 255, 0.1)", minBarSpacing: 0.8, maxBarSpacing: 60, allowBoldLabels: false },
       // A finger that moves up or down scrolls the page.
       handleScroll: { vertTouchDrag: false },
@@ -331,8 +331,8 @@ export class Drawing {
   private fit() {
     const [wide, tall] = [this.box.clientWidth, this.box.clientHeight];
     if (!wide || !tall) return;
-    const top = Math.min((wide < 520 ? 84 : 56) / tall, 0.34);
-    this.chart.priceScale("right").applyOptions({ scaleMargins: { top, bottom: 0.22 }, minimumWidth: wide < 520 ? 64 : 74 });
+    const top = Math.min((wide < 520 ? 74 : 40) / tall, 0.30);
+    this.chart.priceScale("right").applyOptions({ scaleMargins: { top, bottom: 0.20 }, minimumWidth: wide < 520 ? 66 : 74 });
   }
 
   /** Back to the newest candle. A coin with few of them begins at the left edge and has room to grow. */
@@ -422,9 +422,7 @@ export class Drawing {
           lineWidth: 1,
           lineStyle: this.resolveLineStyle(line.style),
           lineVisible: true,
-          axisLabelVisible: true,
-          axisLabelColor: "#222226",
-          axisLabelTextColor: opaqueColor(line.color),
+          axisLabelVisible: false,
         }),
       );
     }

@@ -17,17 +17,18 @@ import { isBurnAddress, isLockAccount, MARKET_AUTHORITIES } from "./safety-read"
 // Server-side on-chain forensics orchestrator combining Blood node's live holder/transfer index
 // with bounded parallel Helius `getTransactionsForAddress` funding and birth-slot queries.
 
-const FUNDING_CACHE_MAX = 2_000;
+const FUNDING_CACHE_MAX = 4_000;
 const FUNDING_TTL_MS = 10 * 60_000;
 const FUNDING_EMPTY_TTL_MS = 60_000;
-const FUNDING_TIMEOUT_MS = 3_000;
-const FUNDING_CONCURRENCY = 8;
-const MAX_FUNDING_LOOKUPS = 20;
-const MAX_TOP_HOLDERS = 25;
+const FUNDING_TIMEOUT_MS = 2_400;
+const FUNDING_CONCURRENCY = 10;
+const MAX_FUNDING_LOOKUPS = 28;
+const MAX_GRANDPARENT_LOOKUPS = 12;
+const MAX_TOP_HOLDERS = 48;
 const MIN_MEANINGFUL_SOL = 0.001;
 
 const BIRTH_TIMEOUT_MS = 2_500;
-const BIRTH_TX_LIMIT = 25;
+const BIRTH_TX_LIMIT = 40;
 
 const CACHE_MAX = 300;
 const CACHE_TTL_MS = 30_000;
@@ -245,13 +246,18 @@ async function resolveFresh(params: {
     if (holders.length > 0) hasWholeBuysData = true;
   }
 
-  if (holders.length === 0 && Array.isArray(params.fallbackHolders)) {
+  if (holders.length === 0) {
     const mergedFallback = new Map<string, number>();
-    for (const entry of params.fallbackHolders) {
-      if (!entry || isExcludedWallet(entry.address, params.excludeOwners)) continue;
-      if (typeof entry.pct !== "number" || !Number.isFinite(entry.pct) || entry.pct <= 0) continue;
-      mergedFallback.set(entry.address, (mergedFallback.get(entry.address) ?? 0) + entry.pct);
+    if (Array.isArray(params.fallbackHolders)) {
+      for (const entry of params.fallbackHolders) {
+        if (!entry || isExcludedWallet(entry.address, params.excludeOwners)) continue;
+        if (typeof entry.pct !== "number" || !Number.isFinite(entry.pct) || entry.pct <= 0) continue;
+        mergedFallback.set(entry.address, (mergedFallback.get(entry.address) ?? 0) + entry.pct);
+      }
     }
+
+    // Never use synthetic `whole === false` pre-tracking balances from Blood node; rely strictly on
+    // RPC-verified `fallbackHolders` balances while enriching each wallet with Blood node slot/buy/sell/received data.
 
     holders = [...mergedFallback.entries()]
       .sort((a, b) => b[1] - a[1])
@@ -278,6 +284,13 @@ async function resolveFresh(params: {
 
   const needBirthRpc = !nodeData || !nodeData.whole || nodeData.birthSlot === null;
   const fundingTargets = holders.slice(0, MAX_FUNDING_LOOKUPS).map((h) => h.address);
+  const fundingTargetSet = new Set(fundingTargets);
+
+  // Always trace the token creator in Hop-1 even if the creator sold to 0% and is absent from `holders`.
+  if (creator && !isExcludedWallet(creator, params.excludeOwners) && !fundingTargetSet.has(creator)) {
+    fundingTargets.push(creator);
+    fundingTargetSet.add(creator);
+  }
 
   const [birthResult, fundingResults] = await Promise.all([
     needBirthRpc ? fetchBirthBundlers(params.mint) : Promise.resolve(null),
@@ -288,6 +301,95 @@ async function resolveFresh(params: {
   for (let i = 0; i < fundingTargets.length; i++) {
     const info = fundingResults[i];
     if (info) funders.set(fundingTargets[i], info);
+  }
+
+  const creatorFunder: SolFunderInfo | null = creator ? (funders.get(creator) ?? null) : null;
+
+  // Hop-2 grandparent tracing: trace unique private parent wallets (wallet/null kind, non-excluded),
+  // prioritizing creator's parent funder first, then shared parents (2+ holders) and largest holder shares.
+  const holderPctByAddr = new Map<string, number>(holders.map((h) => [h.address, h.pct]));
+  const isPrivateParent = (info: SolFunderInfo | null | undefined): info is SolFunderInfo & { funder: string } =>
+    Boolean(
+      info &&
+      info.funder &&
+      (info.funderKind === "wallet" || info.funderKind === null) &&
+      !isExcludedWallet(info.funder, params.excludeOwners),
+    );
+
+  const grandparents = new Map<string, SolFunderInfo>();
+  const parentStats = new Map<
+    string,
+    { isCreatorParent: boolean; holderCount: number; maxHolderPct: number; totalHolderPct: number }
+  >();
+
+  for (const [wallet, info] of funders) {
+    if (wallet === creator && !holderPctByAddr.has(wallet)) continue;
+    if (!isPrivateParent(info)) continue;
+    const parentAddr = info.funder;
+    if (fundingTargetSet.has(parentAddr)) {
+      const already = funders.get(parentAddr);
+      if (already) grandparents.set(parentAddr, already);
+      continue;
+    }
+    const holderPct = holderPctByAddr.get(wallet) ?? 0;
+    const prev = parentStats.get(parentAddr);
+    if (!prev) {
+      parentStats.set(parentAddr, {
+        isCreatorParent: false,
+        holderCount: 1,
+        maxHolderPct: holderPct,
+        totalHolderPct: holderPct,
+      });
+    } else {
+      prev.holderCount += 1;
+      prev.maxHolderPct = Math.max(prev.maxHolderPct, holderPct);
+      prev.totalHolderPct += holderPct;
+    }
+  }
+
+  if (isPrivateParent(creatorFunder)) {
+    const creatorParent = creatorFunder.funder;
+    if (fundingTargetSet.has(creatorParent)) {
+      const already = funders.get(creatorParent);
+      if (already) grandparents.set(creatorParent, already);
+    } else {
+      const prev = parentStats.get(creatorParent);
+      if (prev) {
+        prev.isCreatorParent = true;
+      } else {
+        parentStats.set(creatorParent, {
+          isCreatorParent: true,
+          holderCount: 0,
+          maxHolderPct: 0,
+          totalHolderPct: 0,
+        });
+      }
+    }
+  }
+
+  const grandparentTargets = [...parentStats.entries()]
+    .sort(([, a], [, b]) => {
+      if (a.isCreatorParent !== b.isCreatorParent) return a.isCreatorParent ? -1 : 1;
+      const aShared = a.holderCount >= 2 ? 1 : 0;
+      const bShared = b.holderCount >= 2 ? 1 : 0;
+      if (aShared !== bShared) return bShared - aShared;
+      if (a.holderCount !== b.holderCount) return b.holderCount - a.holderCount;
+      if (a.totalHolderPct !== b.totalHolderPct) return b.totalHolderPct - a.totalHolderPct;
+      return b.maxHolderPct - a.maxHolderPct;
+    })
+    .slice(0, MAX_GRANDPARENT_LOOKUPS)
+    .map(([addr]) => addr);
+
+  if (grandparentTargets.length > 0) {
+    const grandparentResults = await mapConcurrent(
+      grandparentTargets,
+      FUNDING_CONCURRENCY,
+      (parent) => fetchWalletFunderCached(parent),
+    );
+    for (let i = 0; i < grandparentTargets.length; i++) {
+      const gpInfo = grandparentResults[i];
+      if (gpInfo) grandparents.set(grandparentTargets[i], gpInfo);
+    }
   }
 
   const birthSlot = nodeData?.birthSlot ?? birthResult?.birthSlot ?? null;
@@ -302,6 +404,8 @@ async function resolveFresh(params: {
     holders,
     transfers: nodeData?.transfers ?? [],
     funders,
+    grandparents,
+    creatorFunder,
     earlySlots: birthResult?.byWallet,
     excludeOwners: params.excludeOwners,
   });

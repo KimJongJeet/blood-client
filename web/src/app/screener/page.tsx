@@ -6,7 +6,7 @@ export const metadata: Metadata = { title: "Screener, Blood Client" };
 
 export default function At() {
   return (
-    <main className="mx-auto w-full max-w-[1760px] px-[clamp(14px,4.5vw,56px)] pt-4">
+    <main className="mx-auto w-full max-w-[1600px] px-3.5 pt-3.5 sm:px-5">
       {/* The address says which part of the table to show, and that is known in the browser only. */}
       <Suspense fallback={<Before />}>
         <Screener />

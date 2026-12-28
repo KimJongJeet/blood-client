@@ -1,4 +1,7 @@
-import { ArrowUpRight } from "@phosphor-icons/react/dist/ssr";
+"use client";
+
+import { ArrowUpRight } from "@phosphor-icons/react";
+import { usePathname } from "next/navigation";
 import { CODE, leaves, NODE, TRADE } from "@/lib/pages";
 import { CoinAddress } from "./Coin";
 import { Blood } from "./Glass";
@@ -6,10 +9,15 @@ import { Mark } from "./Mark";
 import { OnX } from "./OnX";
 import { Way } from "./Way";
 
+const COIN_TERMINAL_PATH = /^\/(?:screener\/)?[1-9A-HJ-NP-Za-km-z]{32,44}\/?$/;
+
 /** The page ends in blood. */
 export function Footer() {
+  const pathname = usePathname();
+  const isCoinTerminal = pathname ? COIN_TERMINAL_PATH.test(pathname) : false;
+
   return (
-    <footer className="mt-20">
+    <footer className={isCoinTerminal ? "mt-20 xl:hidden" : "mt-20"}>
       <div aria-hidden className="relative h-24 overflow-hidden"><Blood share={1} rest={4} foot={1} /></div>
       <div className="bg-[#12050a]">
         <div className="wrap grid grid-cols-2 gap-x-8 gap-y-10 pb-14 pt-6 sm:grid-cols-3 lg:grid-cols-[1.6fr_1fr_1fr_1fr]">

@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, SidebarSimple } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowsInSimple, ArrowsOutSimple, SidebarSimple } from "@phosphor-icons/react";
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DROP } from "@/lib/art";
 import { plain } from "@/lib/format";
@@ -28,19 +28,18 @@ import { EarlyBuyers } from "./EarlyBuyers";
 import { Figures } from "./Figures";
 import { Head } from "./Head";
 import { Holders } from "./Holders";
-import { About, Info } from "./Info";
 import { LiveTape } from "./LiveTape";
 import { many } from "./parts";
 import { usePlace } from "./pool";
 import { Pools } from "./Pools";
 import { PositionsTab } from "./PositionsTab";
-import { Safety } from "./Safety";
 import { Tape } from "./Tape";
+import { TokenIntelRail } from "./TokenIntelRail";
 import { type QuickOrder, TradeBox } from "./TradeBox";
 import { Traders } from "./Traders";
 import { EVERY, type Kind, Kinds, Trades } from "./Trades";
 
-/** Blood 3-column coin trading terminal: header strip, candles + live tape + execution rail, and workbench tabs. */
+/** Blood single-viewport 3-column coin trading terminal: header strip, candles + workbench, full-height live tape, and execution/intel rail. */
 export function CoinPage({ mint }: { mint: string }) {
   const market = useMarket([mint]).get(mint) ?? null;
   const token = useToken(mint, market);
@@ -63,9 +62,23 @@ export function CoinPage({ mint }: { mint: string }) {
   const [ath, setAth] = useState<number | null>(null);
   const [quickOrder, setQuickOrder] = useState<QuickOrder | null>(null);
   const [showTape, setShowTape] = useState(true);
+  const [workbenchExpand, setWorkbenchExpand] = useState<false | "manual" | "clusters">(false);
+  const [tradeInView, setTradeInView] = useState(false);
 
   const tablesRef = useRef<HTMLElement>(null);
   const tradeRef = useRef<HTMLDivElement>(null);
+
+  // Auto-hide the sticky mobile Buy/Sell bar while the inline TradeBox is on screen.
+  useEffect(() => {
+    const node = tradeRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => setTradeInView(entries.some((entry) => entry.isIntersecting)),
+      { threshold: 0.15 },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [Boolean(token)]);
 
   // Reset per-coin transient terminal state when switching mints.
   useEffect(() => {
@@ -73,6 +86,7 @@ export function CoinPage({ mint }: { mint: string }) {
     setQuickOrder(null);
     setWho(null);
     setKind(EVERY);
+    setWorkbenchExpand(false);
   }, [mint]);
 
   const holdingTokens = useMemo(() => {
@@ -110,21 +124,42 @@ export function CoinPage({ mint }: { mint: string }) {
     ref.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
   };
 
-  const openTab = useCallback((next: Tab) => {
+  const scrollIfStacked = (ref: RefObject<HTMLElement | null>) => {
+    if (typeof matchMedia === "function" && matchMedia("(max-width: 1279px)").matches) {
+      scrollToRef(ref);
+    }
+  };
+
+  const selectTab = useCallback((next: Tab) => {
     setTab(next);
-    scrollToRef(tablesRef);
+    if (next !== "clusters") {
+      setWorkbenchExpand((prev) => (prev === "clusters" ? false : prev));
+    }
   }, []);
+
+  const openTab = useCallback(
+    (next: Tab) => {
+      selectTab(next);
+      scrollIfStacked(tablesRef);
+    },
+    [selectTab],
+  );
 
   const openClusters = useCallback(() => {
-    openTab("clusters");
-  }, [openTab]);
-
-  const pickWallet = useCallback((walletAddr: string) => {
-    setWho(walletAddr);
-    setKind(EVERY);
-    setTab("trades");
-    scrollToRef(tablesRef);
+    setTab("clusters");
+    setWorkbenchExpand((prev) => prev || "clusters");
+    scrollIfStacked(tablesRef);
   }, []);
+
+  const pickWallet = useCallback(
+    (walletAddr: string) => {
+      setWho(walletAddr);
+      setKind(EVERY);
+      selectTab("trades");
+      scrollIfStacked(tablesRef);
+    },
+    [selectTab],
+  );
 
   const handleQuickSell = useCallback((pct: number) => {
     setQuickOrder((prev) => ({
@@ -132,16 +167,16 @@ export function CoinPage({ mint }: { mint: string }) {
       pct,
       nonce: (prev?.nonce ?? 0) + 1,
     }));
-    if (typeof matchMedia === "function" && matchMedia("(max-width: 1279px)").matches) {
-      scrollToRef(tradeRef);
-    }
+    scrollIfStacked(tradeRef);
   }, []);
 
   if (token === null && !market) return <NoCoin mint={mint} />;
 
-  const desktopGrid = showTape
-    ? "xl:grid-cols-[minmax(0,1fr)_284px_368px] 2xl:grid-cols-[minmax(0,1fr)_300px_376px] xl:[grid-template-areas:'chart_tape_side''tables_tables_side']"
-    : "xl:grid-cols-[minmax(0,1fr)_368px] 2xl:grid-cols-[minmax(0,1fr)_376px] xl:[grid-template-areas:'chart_side''tables_side']";
+  const desktopCols = showTape
+    ? "xl:grid-cols-[minmax(0,1fr)_268px_336px] 2xl:grid-cols-[minmax(0,1fr)_286px_352px]"
+    : "xl:grid-cols-[minmax(0,1fr)_336px] 2xl:grid-cols-[minmax(0,1fr)_352px]";
+
+  const expanded = workbenchExpand !== false;
 
   const handleMobileAction = (side: "buy" | "sell") => {
     setQuickOrder((prev) => ({
@@ -152,8 +187,9 @@ export function CoinPage({ mint }: { mint: string }) {
   };
 
   return (
-    <main className="wrap !max-w-[1760px] pt-3 max-xl:pb-20 sm:pt-4">
-      <div className="mb-3.5">
+    <main className="mx-auto w-full max-xl:max-w-[1600px] max-xl:px-[clamp(14px,4.5vw,56px)] max-xl:pb-20 max-xl:pt-3 xl:flex xl:h-[calc(100dvh-61px)] xl:max-w-[1920px] xl:flex-col xl:overflow-hidden xl:border-x xl:border-white/[0.08] xl:bg-ink">
+      {/* Row 1: Full-width flush coin header strip */}
+      <div className="max-xl:mb-3 xl:shrink-0">
         <Head
           mint={mint}
           market={market}
@@ -165,26 +201,59 @@ export function CoinPage({ mint }: { mint: string }) {
         />
       </div>
 
+      {/* Row 2: 3-column hairline workspace on desktop (>= 1280px), natural stacked order on mobile/tablet */}
       <div
-        className={`grid grid-cols-[minmax(0,1fr)] gap-3.5 [grid-template-areas:'chart''trade''figures''safety''tables''info'] lg:grid-cols-[minmax(0,1fr)_348px] lg:grid-rows-[auto_1fr] lg:[grid-template-areas:'chart_side''tables_side'] ${desktopGrid}`}
+        className={`max-xl:grid max-xl:grid-cols-[minmax(0,1fr)] max-xl:gap-3 max-xl:[grid-template-areas:'chart''trade''figures''intel''tables'] xl:grid xl:min-h-0 xl:flex-1 ${desktopCols}`}
       >
-        {/* Candles chart */}
-        <div className="card h-[440px] min-w-0 overflow-hidden [grid-area:chart] sm:h-[520px] xl:h-[clamp(520px,58vh,680px)]">
-          <Chart
+        {/* Column 1: Candles chart + bottom multi-tab workbench */}
+        <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col">
+          <div
+            className={`min-w-0 overflow-hidden max-xl:card max-xl:h-[420px] max-xl:sm:h-[480px] max-xl:[grid-area:chart] xl:rounded-none xl:border-0 ${
+              expanded ? "xl:min-h-[220px] xl:flex-[0.62]" : "xl:min-h-[260px] xl:flex-[1.52]"
+            }`}
+          >
+            <Chart
+              mint={mint}
+              market={market}
+              sol={sol}
+              safety={safety}
+              myAvgBuy={position.avgBuyPrice}
+              topHoldersAvgBuy={benchmarks.avgBuyPrice}
+              topHoldersAvgSell={benchmarks.avgSellPrice}
+              onAth={setAth}
+            />
+          </div>
+
+          <Tables
             mint={mint}
+            symbol={symbol}
             market={market}
-            sol={sol}
+            pools={pools}
             safety={safety}
-            myAvgBuy={position.avgBuyPrice}
-            topHoldersAvgBuy={benchmarks.avgBuyPrice}
-            topHoldersAvgSell={benchmarks.avgSellPrice}
-            onAth={setAth}
+            tradesPage={tradesPage}
+            makerHistory={makerHistory}
+            connected={connected}
+            walletAddress={walletAddress}
+            position={position}
+            myTrades={myTrades}
+            tab={tab}
+            onTab={selectTab}
+            kind={kind}
+            onKind={setKind}
+            who={who}
+            onWho={setWho}
+            showTape={showTape}
+            onToggleTape={() => setShowTape((open) => !open)}
+            expanded={expanded}
+            onToggleExpand={() => setWorkbenchExpand((prev) => (prev ? false : "manual"))}
+            onQuickSell={handleQuickSell}
+            sectionRef={tablesRef}
           />
         </div>
 
-        {/* Dedicated live trade tape rail on desktop viewports (>= 1280px) */}
+        {/* Column 2: Full-height streaming trade tape on desktop (>= 1280px) */}
         {showTape && (
-          <div className="card hidden min-w-0 overflow-hidden xl:block xl:h-[clamp(520px,58vh,680px)] xl:[grid-area:tape]">
+          <div className="hidden xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:overflow-hidden xl:border-l xl:border-white/10">
             <LiveTape
               mint={mint}
               page={tradesPage}
@@ -197,9 +266,13 @@ export function CoinPage({ mint }: { mint: string }) {
           </div>
         )}
 
-        {/* Right execution & telemetry rail: TradeBox first above the fold, then Figures, Safety, Info, About */}
-        <div className="contents lg:flex lg:flex-col lg:gap-3.5 lg:[grid-area:side]">
-          <div ref={tradeRef} className="min-w-0 scroll-mt-4 max-lg:[grid-area:trade]">
+        {/* Column 3: Right execution & token intelligence rail */}
+        <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:divide-y xl:divide-white/10 xl:overflow-y-auto xl:border-l xl:border-white/10 xl:bg-panel [scrollbar-width:thin]">
+          <div className="min-w-0 max-xl:[grid-area:figures] xl:shrink-0">
+            <Figures market={market} pools={pools} sol={sol} />
+          </div>
+
+          <div ref={tradeRef} className="min-w-0 scroll-mt-4 max-xl:[grid-area:trade] xl:shrink-0">
             {token ? (
               <TradeBox
                 token={token}
@@ -210,61 +283,41 @@ export function CoinPage({ mint }: { mint: string }) {
                 onOpenPosition={() => openTab("position")}
               />
             ) : (
-              <div className="card h-[380px] bg-panel" />
+              <div className="h-[265px] bg-panel max-xl:card" />
             )}
           </div>
 
-          <div className="min-w-0 max-lg:[grid-area:figures]">
-            <Figures market={market} pools={pools} sol={sol} />
-          </div>
-
-          <div className="min-w-0 max-lg:[grid-area:safety]">
-            <Safety mint={mint} market={market} onOpenClusters={openClusters} />
-          </div>
-
-          <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3.5 max-lg:[grid-area:info]">
-            <Info mint={mint} market={market} place={place} safety={safety} />
-            <About mint={mint} name={symbol} />
+          <div className="min-w-0 max-xl:[grid-area:intel] xl:flex xl:flex-[1_0_auto] xl:flex-col">
+            <TokenIntelRail
+              mint={mint}
+              market={market}
+              place={place}
+              safety={safety}
+              symbol={symbol}
+              onOpenClusters={openClusters}
+            />
           </div>
         </div>
-
-        {/* Bottom multi-tab workbench */}
-        <Tables
-          mint={mint}
-          symbol={symbol}
-          market={market}
-          pools={pools}
-          safety={safety}
-          tradesPage={tradesPage}
-          makerHistory={makerHistory}
-          connected={connected}
-          walletAddress={walletAddress}
-          position={position}
-          myTrades={myTrades}
-          tab={tab}
-          onTab={setTab}
-          kind={kind}
-          onKind={setKind}
-          who={who}
-          onWho={setWho}
-          showTape={showTape}
-          onToggleTape={() => setShowTape((open) => !open)}
-          onQuickSell={handleQuickSell}
-          sectionRef={tablesRef}
-        />
       </div>
 
-      {/* Sticky mobile quick-trade bar so Buy / Sell is always reachable above the fold */}
-      <div className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-2 gap-2 border-t border-white/12 bg-[#0d0d0e]/95 px-3 py-2.5 backdrop-blur xl:hidden">
+      {/* Sticky mobile quick-trade bar — balanced polarity, auto-hides when inline TradeBox is in view */}
+      <div
+        aria-hidden={tradeInView}
+        className={`fixed inset-x-0 bottom-0 z-40 grid grid-cols-2 gap-2 border-t border-white/12 bg-[#0d0d0e]/95 px-3 py-2.5 backdrop-blur transition-all duration-200 xl:hidden ${
+          tradeInView ? "pointer-events-none translate-y-full opacity-0" : "translate-y-0 opacity-100"
+        }`}
+      >
         <button
           type="button"
+          tabIndex={tradeInView ? -1 : 0}
           onClick={() => handleMobileAction("buy")}
-          className="flex h-11 items-center justify-center rounded-[10px] border border-up/45 bg-up/15 text-[15px] font-semibold text-up transition-colors hover:bg-up/25"
+          className="flex h-11 items-center justify-center rounded-[10px] bg-up text-[15px] font-semibold text-[#05140a] transition-colors hover:bg-[#57d897]"
         >
           Buy {symbol || "coin"}
         </button>
         <button
           type="button"
+          tabIndex={tradeInView ? -1 : 0}
           onClick={() => handleMobileAction("sell")}
           className="flex h-11 items-center justify-center rounded-[10px] bg-blood text-[15px] font-semibold text-white transition-colors hover:bg-[#b51a24]"
         >
@@ -279,12 +332,12 @@ const TABS = [
   ["trades", "Trades"],
   ["position", "Position"],
   ["holders", "Holders"],
-  ["traders", "Top traders"],
-  ["early", "Early buyers"],
+  ["traders", "Traders"],
+  ["early", "Early"],
   ["clusters", "Clusters"],
-  ["dev", "Dev tokens"],
+  ["dev", "Dev"],
   ["pools", "Pools"],
-  ["blocks", "In the blocks"],
+  ["blocks", "Blocks"],
 ] as const;
 type Tab = (typeof TABS)[number][0];
 
@@ -308,6 +361,8 @@ function Tables({
   onWho,
   showTape,
   onToggleTape,
+  expanded,
+  onToggleExpand,
   onQuickSell,
   sectionRef,
 }: {
@@ -330,6 +385,8 @@ function Tables({
   onWho: (wallet: string | null) => void;
   showTape: boolean;
   onToggleTape: () => void;
+  expanded: boolean;
+  onToggleExpand: () => void;
   onQuickSell: (pct: number) => void;
   sectionRef: RefObject<HTMLElement | null>;
 }) {
@@ -359,10 +416,12 @@ function Tables({
     <section
       ref={sectionRef}
       aria-label="Trades, positions, holders, and forensics"
-      className="card flex h-[540px] min-w-0 scroll-mt-4 flex-col overflow-hidden [grid-area:tables] sm:h-[580px] xl:h-[600px]"
+      className={`flex min-h-0 min-w-0 scroll-mt-4 flex-col overflow-hidden max-xl:card max-xl:h-[520px] max-xl:[grid-area:tables] xl:rounded-none xl:border-0 xl:border-t xl:border-white/10 xl:bg-panel ${
+        expanded ? "xl:min-h-[420px] xl:flex-[1.38]" : "xl:min-h-[220px] xl:flex-1"
+      }`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-x-2.5 gap-y-2 border-b border-white/10 p-2">
-        <div className="flex max-w-full gap-0.5 overflow-x-auto rounded-[10px] bg-white/[0.08] p-1 [scrollbar-width:none] max-xl:[mask-image:linear-gradient(to_right,black_92%,transparent)]">
+      <div className="flex shrink-0 flex-col gap-y-1.5 border-b border-white/10 px-2 py-1.5 xl:h-[38px] xl:flex-row xl:flex-nowrap xl:items-center xl:justify-between xl:gap-x-2 xl:py-0">
+        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto pr-5 [scrollbar-width:none] max-2xl:[mask-image:linear-gradient(to_right,black_90%,transparent)] xl:h-full xl:pr-2">
           {TABS.map(([id, name]) => {
             const active = id === tab;
             const hasHoldingDot = id === "position" && connected && position.hasPosition;
@@ -372,19 +431,19 @@ function Tables({
                 type="button"
                 onClick={() => onTab(id)}
                 aria-pressed={active}
-                className={`inline-flex h-8 shrink-0 items-center whitespace-nowrap rounded-[7px] px-2.5 text-[13px] font-semibold transition-colors ${
-                  active ? "bg-blood text-white" : "text-white/70 hover:text-white"
+                className={`relative inline-flex h-[28px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-2 text-[12px] font-semibold transition-colors xl:h-full xl:rounded-none ${
+                  active
+                    ? "bg-white/[0.08] text-white xl:bg-white/[0.05]"
+                    : "text-white/60 hover:bg-white/[0.05] hover:text-white"
                 }`}
               >
                 {name}
                 {hasHoldingDot && (
                   <span
                     aria-hidden
-                    className={`ml-1.5 size-1.5 shrink-0 rounded-full ${
+                    className={`ml-1 size-1.5 shrink-0 rounded-full ${
                       position.holdingTokens > 0
-                        ? active
-                          ? "bg-white"
-                          : "bg-up"
+                        ? "bg-up"
                         : active
                           ? "bg-white/75"
                           : "bg-white/45"
@@ -392,29 +451,46 @@ function Tables({
                   />
                 )}
                 {counts[id] != null && (
-                  <span className="ml-1.5 font-medium tabular-nums opacity-75 max-sm:hidden">
+                  <span className="ml-1 text-[11px] font-medium tabular-nums text-white/55 max-sm:hidden">
                     {many(counts[id])}
                   </span>
+                )}
+                {active && (
+                  <span aria-hidden className="absolute inset-x-0 bottom-0 h-[2px] bg-blood" />
                 )}
               </button>
             );
           })}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className={`shrink-0 items-center gap-1.5 ${tab === "trades" ? "flex" : "hidden xl:flex"}`}>
           {tab === "trades" && <Kinds kind={kind} onKind={onKind} />}
+          <button
+            type="button"
+            onClick={onToggleExpand}
+            aria-pressed={expanded}
+            aria-label={expanded ? "Restore workbench height" : "Expand workbench height"}
+            title={expanded ? "Restore workbench height" : "Expand workbench height"}
+            className={`hidden h-[26px] w-[26px] items-center justify-center rounded-[6px] border transition-colors xl:inline-flex ${
+              expanded
+                ? "border-accent/55 bg-[#2b070c] text-white hover:border-accent"
+                : "border-white/15 bg-transparent text-white/60 hover:border-white/30 hover:text-white"
+            }`}
+          >
+            {expanded ? <ArrowsInSimple size={13} weight="bold" /> : <ArrowsOutSimple size={13} weight="bold" />}
+          </button>
           <button
             type="button"
             onClick={onToggleTape}
             aria-pressed={showTape}
             title={showTape ? "Hide live trade tape rail" : "Show live trade tape rail"}
-            className={`hidden h-8 items-center gap-1.5 rounded-[9px] border px-2.5 text-[13px] font-semibold transition-colors xl:inline-flex ${
+            className={`hidden h-[26px] items-center gap-1 rounded-[6px] border px-2 text-[12px] font-semibold transition-colors xl:inline-flex ${
               showTape
                 ? "border-accent/55 bg-[#2b070c] text-white hover:border-accent"
                 : "border-white/15 bg-transparent text-white/60 hover:border-white/30 hover:text-white"
             }`}
           >
-            <SidebarSimple size={15} weight="bold" />
+            <SidebarSimple size={13} weight="bold" />
             Tape
           </button>
         </div>
@@ -458,7 +534,7 @@ function Tables({
       )}
 
       {tab === "clusters" && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-width:thin] lg:overflow-hidden">
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-width:thin]">
           <ClusterMap
             report={safety ? (safety.forensics ?? EMPTY_FORENSICS) : null}
             onPick={showWallet}

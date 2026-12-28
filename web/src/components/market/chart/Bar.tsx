@@ -7,10 +7,12 @@ import { choose, type useChoice } from "./choice";
 import type { MarkRole } from "./draw";
 import { type OverlayLines, type OverlayPrefs, setAllLines, setAllMarks, toggleLineKind, toggleMarkRole } from "./Overlays";
 
-const CHIP = "h-[32px] rounded-[7px] px-1.5 text-[12.5px] font-semibold tabular-nums transition-colors focus-visible:outline-offset-0 @min-[900px]:px-2 @min-[900px]:text-[13px]";
+const CHIP =
+  "h-[26px] whitespace-nowrap rounded-[6px] px-1.5 text-[11.5px] font-semibold tabular-nums transition-colors focus-visible:outline-offset-0 @min-[960px]:px-2 @min-[960px]:text-[12px]";
 const ON = "bg-white/[0.13] text-white";
 const OFF = "text-white/60 hover:bg-white/[0.07] hover:text-white";
-const MENU = "absolute top-full z-30 mt-1.5 w-[220px] rounded-[12px] border border-white/15 bg-well p-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.68)]";
+const MENU =
+  "absolute top-full z-30 mt-1.5 w-[216px] rounded-[10px] border border-white/15 bg-well p-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.68)]";
 
 const SPOKEN: Record<Step, string> = {
   "1s": "1 second",
@@ -36,7 +38,7 @@ const LINE_ROWS: { kind: keyof OverlayLines; label: string; style: "dashed" | "d
   { kind: "ath", label: "ATH", style: "dotted", color: "rgba(247, 244, 243, 0.55)" },
 ];
 
-type BarProps = {
+export type BarProps = {
   choice: ReturnType<typeof useChoice>;
   full: boolean;
   onFull: () => void;
@@ -70,37 +72,42 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
   const anyLines = overlays.lines.myAvgBuy || overlays.lines.topHolders || overlays.lines.ath;
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-1 border-b border-white/10 px-1.5 py-[5px] @min-[680px]:px-2">
-      <div role="group" aria-label="Length of a candle" className="hidden gap-0.5 @min-[540px]:flex">
-        {STEPS.map((one) => (
-          <button
-            key={one}
-            type="button"
-            onClick={() => cut(one)}
-            aria-pressed={one === step}
-            aria-label={SPOKEN[one]}
-            className={`${CHIP} ${one === step ? "bg-blood text-white" : OFF}`}
-          >
-            {one}
-          </button>
-        ))}
-      </div>
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-1 gap-y-1 border-b border-white/10 px-1.5 py-1 @min-[640px]:h-[36px] @min-[640px]:flex-nowrap @min-[640px]:py-0 @min-[960px]:px-2">
+      <div className="flex min-w-0 items-center gap-0.5">
+        <div role="group" aria-label="Length of a candle" className="hidden gap-0.5 @min-[640px]:flex">
+          {STEPS.map((one) => (
+            <button
+              key={one}
+              type="button"
+              onClick={() => cut(one)}
+              aria-pressed={one === step}
+              aria-label={SPOKEN[one]}
+              className={`relative ${CHIP} ${one === step ? "bg-white/[0.11] text-white" : OFF}`}
+            >
+              {one}
+              {one === step && (
+                <span aria-hidden className="absolute inset-x-1 bottom-0 h-[2px] rounded-full bg-blood" />
+              )}
+            </button>
+          ))}
+        </div>
 
-      <div className="flex flex-wrap items-center gap-1 @max-[539px]:w-full @max-[539px]:justify-between @min-[900px]:gap-1.5">
+        <span aria-hidden className="mx-0.5 hidden h-4 w-px shrink-0 bg-white/10 @min-[640px]:block" />
+
         <div ref={menusRef} className="flex items-center gap-0.5">
-          {/* Compact select on narrow phones kept inline with First/Marks/Avg lines so mobile toolbar stays 2 rows max */}
-          <div className="relative mr-0.5 @min-[540px]:hidden">
+          {/* Compact timeframe select on narrow screens so mobile toolbar stays 1–2 crisp rows */}
+          <div className="relative mr-0.5 @min-[640px]:hidden">
             <select
               aria-label="Length of a candle"
               value={step ?? "1m"}
               onChange={(event) => cut(event.target.value as Step)}
-              className="h-[32px] cursor-pointer appearance-none rounded-[7px] bg-blood pl-2.5 pr-6 text-[12.5px] font-semibold tabular-nums text-white [color-scheme:dark]"
+              className="h-[26px] cursor-pointer appearance-none rounded-[6px] border border-white/15 bg-white/[0.09] pl-2 pr-5 text-[11.5px] font-semibold tabular-nums text-white [color-scheme:dark]"
             >
               {STEPS.map((one) => (
                 <option key={one} value={one}>{one}</option>
               ))}
             </select>
-            <CaretDown size={11} weight="bold" aria-hidden className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-white/85" />
+            <CaretDown size={10} weight="bold" aria-hidden className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-white/85" />
           </div>
 
           <button
@@ -108,10 +115,10 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
             onClick={onFirstCandle}
             aria-label="Jump to first candle"
             title="Jump to first candle"
-            className={`${CHIP} inline-flex items-center gap-1 ${OFF}`}
+            className={`${CHIP} inline-flex items-center gap-1 @max-[860px]:w-[26px] @max-[860px]:justify-center @max-[860px]:px-0 ${OFF}`}
           >
-            <ArrowLineLeft size={14} weight="bold" aria-hidden />
-            <span className="max-[440px]:hidden">First</span>
+            <ArrowLineLeft size={13} weight="bold" aria-hidden />
+            <span className="@max-[860px]:hidden">First</span>
           </button>
 
           <div className="relative">
@@ -121,11 +128,11 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
               aria-expanded={openMenu === "marks"}
               aria-haspopup="menu"
               title="Toggle trade markers"
-              className={`${CHIP} inline-flex items-center gap-1 ${anyMarks ? ON : OFF}`}
+              className={`${CHIP} inline-flex items-center gap-0.5 ${anyMarks ? ON : OFF}`}
             >
               <span>Marks</span>
               <CaretDown
-                size={11}
+                size={10}
                 weight="bold"
                 aria-hidden
                 className={`opacity-70 transition-transform ${openMenu === "marks" ? "rotate-180" : ""}`}
@@ -179,18 +186,18 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
               aria-expanded={openMenu === "lines"}
               aria-haspopup="menu"
               title="Toggle horizontal price lines"
-              className={`${CHIP} inline-flex items-center gap-1 ${anyLines ? ON : OFF}`}
+              className={`${CHIP} inline-flex items-center gap-0.5 ${anyLines ? ON : OFF}`}
             >
-              <span>Avg lines</span>
+              <span>Lines</span>
               <CaretDown
-                size={11}
+                size={10}
                 weight="bold"
                 aria-hidden
                 className={`opacity-70 transition-transform ${openMenu === "lines" ? "rotate-180" : ""}`}
               />
             </button>
             {openMenu === "lines" && (
-              <div role="menu" aria-label="Horizontal price lines" className={`${MENU} right-0`}>
+              <div role="menu" aria-label="Horizontal price lines" className={`${MENU} -left-8 @min-[640px]:left-0`}>
                 <div className="flex items-center justify-between px-2 py-1 text-[12px] text-white/50">
                   <span>Price lines</span>
                   <button
@@ -230,32 +237,34 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
             )}
           </div>
         </div>
+      </div>
 
+      <div className="flex shrink-0 items-center gap-1 @max-[440px]:w-full @max-[440px]:justify-between">
         <div className="flex items-center gap-1">
           <Switch name="Shown as" at={what} of={[["cap", "MC"], ["price", "Price"]]} pick={(next) => choose({ what: next })} />
           <Switch name="Currency" at={unit} of={[["usd", "USD"], ["sol", "SOL"]]} pick={(next) => choose({ unit: next })} />
-          <div className="flex gap-0.5">
-            <button
-              type="button"
-              onClick={() => choose({ log: !log })}
-              aria-pressed={log}
-              aria-label="Logarithmic scale"
-              title="Logarithmic scale"
-              className={`${CHIP} max-[460px]:hidden ${log ? ON : OFF}`}
-            >
-              Log
-            </button>
-            <button
-              type="button"
-              onClick={onFull}
-              aria-pressed={full}
-              aria-label={full ? "Leave full screen" : "Full screen"}
-              title={full ? "Leave full screen" : "Full screen"}
-              className={`${CHIP} grid w-[30px] place-items-center px-0 ${OFF}`}
-            >
-              {full ? <CornersIn size={16} weight="bold" /> : <CornersOut size={16} weight="bold" />}
-            </button>
-          </div>
+        </div>
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => choose({ log: !log })}
+            aria-pressed={log}
+            aria-label="Logarithmic scale"
+            title="Logarithmic scale"
+            className={`${CHIP} ${log ? ON : OFF}`}
+          >
+            Log
+          </button>
+          <button
+            type="button"
+            onClick={onFull}
+            aria-pressed={full}
+            aria-label={full ? "Leave full screen" : "Full screen"}
+            title={full ? "Leave full screen" : "Full screen"}
+            className={`${CHIP} grid w-[26px] place-items-center px-0 ${OFF}`}
+          >
+            {full ? <CornersIn size={14} weight="bold" /> : <CornersOut size={14} weight="bold" />}
+          </button>
         </div>
       </div>
     </div>
@@ -264,7 +273,7 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
 
 function Switch<T extends string>({ name, at, of, pick }: { name: string; at: T; of: [T, string][]; pick: (one: T) => void }) {
   return (
-    <div role="group" aria-label={name} className="flex rounded-[9px] border border-white/10">
+    <div role="group" aria-label={name} className="flex rounded-[7px] border border-white/10">
       {of.map(([one, text]) => (
         <button
           key={one}

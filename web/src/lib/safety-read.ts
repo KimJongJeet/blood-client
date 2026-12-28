@@ -766,6 +766,75 @@ export function scoreSafety(input: SafetyScoreInput): SafetyReport {
         `${freshCount} ${freshCount === 1 ? "wallet" : "wallets"} funded <24h before launch ${freshCount === 1 ? "holds" : "hold"} ${formatPct(freshPct)}%.`,
       );
     }
+
+    if (forensics.multiHopTrees) {
+      const hop2Pct = roundPct(forensics.multiHopTrees.pct);
+      const hop2Count = forensics.multiHopTrees.count;
+      if (hop2Count >= 2 && hop2Pct >= 10) {
+        add(
+          25,
+          true,
+          "Multi-hop sybil network",
+          `${hop2Count} wallets trace back to a shared 2-hop funder holding ${formatPct(hop2Pct)}% of supply.`,
+        );
+      } else if (hop2Count >= 2 && hop2Pct >= 3) {
+        add(
+          12,
+          false,
+          "2-hop funding tree",
+          `${hop2Count} wallets trace back to a shared 2-hop funder holding ${formatPct(hop2Pct)}% of supply.`,
+        );
+      }
+    }
+
+    if (forensics.syncWaves) {
+      const syncPct = roundPct(forensics.syncWaves.pct);
+      const syncCount = forensics.syncWaves.count;
+      if (syncCount >= 3 && syncPct >= 10) {
+        add(
+          20,
+          true,
+          "Synchronized buy wave",
+          `${syncCount} wallets bought in the same launch slot window holding ${formatPct(syncPct)}% of supply.`,
+        );
+      } else if (syncCount >= 3 && syncPct >= 3) {
+        add(
+          10,
+          false,
+          "Synchronized buy wave",
+          `${syncCount} wallets bought in the same launch slot window holding ${formatPct(syncPct)}% of supply.`,
+        );
+      }
+    }
+
+    if (forensics.creatorFunder) {
+      const cf = forensics.creatorFunder;
+      if (cf.kind === "mixer" || cf.grandparentKind === "mixer") {
+        const direct = cf.kind === "mixer";
+        const label = direct ? cf.label : cf.grandparentLabel;
+        const source = label ? `${label} mixer` : "a shielded mixer";
+        add(
+          25,
+          true,
+          "Creator funded via mixer",
+          direct
+            ? `The creator wallet received initial SOL from ${source}.`
+            : `The creator's funding wallet traces back to ${source}.`,
+        );
+      } else if (cf.kind === "bridge" || cf.grandparentKind === "bridge") {
+        const direct = cf.kind === "bridge";
+        const label = direct ? cf.label : cf.grandparentLabel;
+        const source = label ? label : "a cross-chain bridge";
+        add(
+          12,
+          false,
+          "Creator funded via bridge",
+          direct
+            ? `The creator wallet received initial SOL from ${source}.`
+            : `The creator's funding wallet traces back to ${source}.`,
+        );
+      }
+    }
   }
 
   if (input.mutable === true) {

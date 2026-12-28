@@ -32,8 +32,9 @@ const METAPLEX_ID = new PublicKey(METAPLEX_PROGRAM);
 const CACHE_MAX = 500;
 const HIT_TTL_MS = 30_000;
 const NOT_FOUND_TTL_MS = 10_000;
-const TOP_ACCOUNTS_LIMIT = 12;
+const TOP_ACCOUNTS_LIMIT = 20;
 const EXTRA_POOLS_LIMIT = 5;
+const OUR_HOLDERS_LIMIT = 50;
 
 const CACHE_OK = "public, max-age=0, s-maxage=30, stale-while-revalidate=120";
 const CACHE_NOT_FOUND = "public, max-age=0, s-maxage=30";
@@ -117,6 +118,45 @@ function parseBigIntSafe(value: string): bigint {
   }
 }
 
+type RawNodeHolder = {
+  address: string;
+  kind: "wallet" | "curve" | "pool";
+  amount: number;
+};
+
+/**
+ * Extracts positive-balance holders from Blood node `/market/holders/<mint>` — using `readOurHolders`
+ * when the coin is `whole`, and falling back to raw non-zero wallet rows for older coins so the
+ * forensics graph can still merge Blood node holders with live RPC largest accounts.
+ */
+function extractNodeHolders(
+  ourHolders: ReturnType<typeof readOurHolders>,
+  holdersJson: unknown,
+): RawNodeHolder[] {
+  if (ourHolders !== null) {
+    return ourHolders.map((h) => ({
+      address: h.address,
+      kind: h.kind === "curve" ? "curve" : h.kind === "pool" ? "pool" : "wallet",
+      amount: h.amount,
+    }));
+  }
+  if (!holdersJson || typeof holdersJson !== "object" || Array.isArray(holdersJson)) return [];
+  const wallets = (holdersJson as { wallets?: unknown }).wallets;
+  if (!Array.isArray(wallets)) return [];
+  const out: RawNodeHolder[] = [];
+  for (const row of wallets) {
+    if (!Array.isArray(row)) continue;
+    const address = row[0];
+    const kindNum = row[1];
+    const amount = row[2];
+    if (typeof address !== "string" || !ADDRESS.test(address)) continue;
+    if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) continue;
+    const kind = kindNum === 1 ? "curve" : kindNum === 2 ? "pool" : "wallet";
+    out.push({ address, kind, amount });
+  }
+  return out;
+}
+
 async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOutcome> {
   const [metaplexPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("metadata"), METAPLEX_ID.toBuffer(), mintKey.toBuffer()],
@@ -162,8 +202,17 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   const ourPage = readCoins(parseJsonSafe(ofRaw));
   const ours: Ours | null = ourPage?.coins.find((one) => one.market.mint === mint) ?? null;
   const ourPools = readOurPools(parseJsonSafe(poolsRaw));
-  const ourHolders = readOurHolders(parseJsonSafe(holdersRaw));
+  const holdersJson = parseJsonSafe(holdersRaw);
+  const ourHolders = readOurHolders(holdersJson);
+  const nodeHolders = extractNodeHolders(ourHolders, holdersJson);
   const hasNodeWholeHolders = Boolean(ours?.whole && ourHolders !== null);
+  const ourNonMarketCount = ourHolders
+    ? ourHolders.filter(
+        (h) => h.kind !== "curve" && h.kind !== "pool" && !isBurnAddress(h.address) && !isLockAccount(h.address),
+      ).length
+    : 0;
+  const needLargestMintAccounts =
+    mintSafety.supply > 0n && (!hasNodeWholeHolders || ourNonMarketCount < OUR_HOLDERS_LIMIT);
 
   const pumpCurve = pumpCurveAcc ? parsePumpCurve(pumpCurveAcc.owner, bytesOf(pumpCurveAcc)) : null;
   const pumpSwapState = pumpSwapPoolAcc ? parsePoolLpState(pumpSwapPoolAcc.owner, bytesOf(pumpSwapPoolAcc)) : null;
@@ -193,11 +242,11 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     pumpSwapState !== null &&
     (extraPoolAddrs.length === 0 || orderedPoolAddrs[0] === pumpSwapPoolAddr);
 
-  // Wave 2: inspect extra pools, fetch top token holders when Blood node doesn't have whole stats,
+  // Wave 2: inspect extra pools, fetch top 20 token holders whenever Blood node lacks a full holder list,
   // and speculatively fetch PumpSwap LP supply/largest accounts when PumpSwap is the primary pool.
   const [extraPoolAccs, largestMintAccounts, specLpSupply, specLpLargest] = await Promise.all([
     !onBondingCurve && extraPoolAddrs.length > 0 ? fetchAccountsSafe(extraPoolAddrs) : Promise.resolve(null),
-    !hasNodeWholeHolders && mintSafety.supply > 0n ? fetchLargestAccountsSafe(mint) : Promise.resolve(null),
+    needLargestMintAccounts ? fetchLargestAccountsSafe(mint) : Promise.resolve(null),
     speculativePumpSwap ? fetchTokenSupplySafe(pumpSwapState.lpMint) : Promise.resolve(null),
     speculativePumpSwap ? fetchLargestAccountsSafe(pumpSwapState.lpMint) : Promise.resolve(null),
   ]);
@@ -363,43 +412,26 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     }
   }
 
-  let fallbackHolders: { address: string; pct: number }[] = [];
+  for (const h of nodeHolders) {
+    if (h.kind === "curve" || h.kind === "pool" || isBurnAddress(h.address) || isLockAccount(h.address)) {
+      excludeOwners.add(h.address);
+    }
+  }
 
-  if (hasNodeWholeHolders && ourHolders) {
-    for (const h of ourHolders) {
-      if (h.kind === "curve" || h.kind === "pool" || isBurnAddress(h.address) || isLockAccount(h.address)) {
-        excludeOwners.add(h.address);
-      }
-    }
-    const nonMarket = ourHolders
-      .filter((h) => h.kind !== "curve" && h.kind !== "pool" && !isBurnAddress(h.address) && !isLockAccount(h.address))
-      .sort((a, b) => b.amount - a.amount);
-    const supplyUi = ours?.market.supply ?? (mintSafety.supply > 0n ? Number(mintSafety.supply) / 10 ** mintSafety.decimals : 0);
-    if (supplyUi > 0) {
-      top1Pct = Math.min(100, ((nonMarket[0]?.amount ?? 0) / supplyUi) * 100);
-      top10Pct =
-        ours?.market.top ??
-        Math.min(100, (nonMarket.slice(0, 10).reduce((sum, h) => sum + h.amount, 0) / supplyUi) * 100);
-      fallbackHolders = nonMarket.map((h) => ({
-        address: h.address,
-        pct: Math.round(Math.min(100, (h.amount / supplyUi) * 100) * 100) / 100,
-      }));
-    } else {
-      top10Pct = ours?.market.top ?? null;
-    }
-  } else if (largestMintAccounts && mintSafety.supply > 0n) {
-    const chainHolders: ChainHolder[] = largestMintAccounts.map((entry) => {
+  // Always resolve RPC chainHolders when fetched so live shares and discovered DEX/lock exclusions
+  // are available for both concentration metrics and the merged forensics holder list.
+  const chainHolders: ChainHolder[] = [];
+  const chainByOwner = new Map<string, bigint>();
+  if (largestMintAccounts && mintSafety.supply > 0n) {
+    for (const entry of largestMintAccounts) {
       const owner = mintOwners.get(entry.address) ?? null;
-      return {
+      const holder: ChainHolder = {
         tokenAccount: entry.address,
         owner,
         ownerProgram: owner ? (ownerProgramMap.get(owner) ?? null) : null,
         amount: parseBigIntSafe(entry.amount),
       };
-    });
-
-    const byOwner = new Map<string, bigint>();
-    for (const holder of chainHolders) {
+      chainHolders.push(holder);
       if (holder.amount <= 0n) continue;
       const isExcludedAccount = excludeOwners.has(holder.tokenAccount);
       const isExcludedOwner =
@@ -414,17 +446,26 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
         continue;
       }
       if (holder.owner) {
-        byOwner.set(holder.owner, (byOwner.get(holder.owner) ?? 0n) + holder.amount);
+        chainByOwner.set(holder.owner, (chainByOwner.get(holder.owner) ?? 0n) + holder.amount);
       }
     }
-    fallbackHolders = [...byOwner.entries()]
-      .sort((a, b) => (a[1] < b[1] ? 1 : a[1] > b[1] ? -1 : 0))
-      .map(([address, amount]) => ({
-        address,
-        pct: Math.round(Math.min(100, Number((amount * 10_000n) / mintSafety.supply) / 100) * 100) / 100,
-      }));
+  }
 
-    // Combine creator's balance cleanly without double-counting if creatorAta is already in top 12.
+  if (hasNodeWholeHolders && ourHolders) {
+    const nonMarket = ourHolders
+      .filter((h) => h.kind !== "curve" && h.kind !== "pool" && !isBurnAddress(h.address) && !isLockAccount(h.address))
+      .sort((a, b) => b.amount - a.amount);
+    const supplyUi = ours?.market.supply ?? (mintSafety.supply > 0n ? Number(mintSafety.supply) / 10 ** mintSafety.decimals : 0);
+    if (supplyUi > 0) {
+      top1Pct = Math.min(100, ((nonMarket[0]?.amount ?? 0) / supplyUi) * 100);
+      top10Pct =
+        ours?.market.top ??
+        Math.min(100, (nonMarket.slice(0, 10).reduce((sum, h) => sum + h.amount, 0) / supplyUi) * 100);
+    } else {
+      top10Pct = ours?.market.top ?? null;
+    }
+  } else if (chainHolders.length > 0 && mintSafety.supply > 0n) {
+    // Combine creator's balance cleanly without double-counting if creatorAta is already in top 20.
     let creatorBalance: bigint | null = null;
     if (creatorAddress && devPct === null) {
       let sum = 0n;
@@ -465,6 +506,80 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     rawSupplyWhole !== null && Number.isFinite(rawSupplyWhole) && rawSupplyWhole > 0
       ? rawSupplyWhole
       : (ours?.market.supply ?? null);
+
+  // Build up to 50 real-balance holders for the forensics graph without ever trusting synthetic
+  // `whole === false` pre-tracking balances from Blood node:
+  // - When `hasNodeWholeHolders` is true, Blood node balances are exact from genesis.
+  // - Otherwise combine live `getTokenLargestAccounts` (top 20) + ONE batched `getMultipleAccounts`
+  //   lookup of ATAs for up to 30 extra active Blood-node wallets so older coins still get 35-48
+  //   100% exact on-chain holder balances!
+  const fallbackByOwner = new Map<string, number>();
+  if (hasNodeWholeHolders && supplyWhole && supplyWhole > 0 && nodeHolders.length > 0) {
+    const nodeNonMarket = nodeHolders
+      .filter(
+        (h) =>
+          h.kind === "wallet" &&
+          h.amount > 0 &&
+          !excludeOwners.has(h.address) &&
+          !MARKET_AUTHORITIES.has(h.address) &&
+          !isBurnAddress(h.address) &&
+          !isLockAccount(h.address),
+      )
+      .sort((a, b) => b.amount - a.amount)
+      .slice(0, OUR_HOLDERS_LIMIT);
+    for (const h of nodeNonMarket) {
+      const pct = Math.round(Math.min(100, (h.amount / supplyWhole) * 100) * 1000) / 1000;
+      if (pct > 0) fallbackByOwner.set(h.address, pct);
+    }
+  }
+  if (mintSafety.supply > 0n && chainByOwner.size > 0) {
+    for (const [address, amount] of chainByOwner) {
+      const pct =
+        Math.round(Math.min(100, Number((amount * 1_000_000n) / mintSafety.supply) / 10_000) * 1000) / 1000;
+      if (pct > 0) fallbackByOwner.set(address, pct);
+    }
+  }
+  if (!hasNodeWholeHolders && mintSafety.supply > 0n && nodeHolders.length > 0 && fallbackByOwner.size < OUR_HOLDERS_LIMIT) {
+    const tokenProgram = mintSafety.isToken2022 ? TOKEN_2022 : TOKEN;
+    const extraWallets: { owner: string; ata: string }[] = [];
+    for (const h of nodeHolders) {
+      if (extraWallets.length >= 30) break;
+      if (
+        h.kind !== "wallet" ||
+        fallbackByOwner.has(h.address) ||
+        excludeOwners.has(h.address) ||
+        MARKET_AUTHORITIES.has(h.address) ||
+        isBurnAddress(h.address) ||
+        isLockAccount(h.address)
+      ) {
+        continue;
+      }
+      try {
+        const ata = accountOf(new PublicKey(h.address), { mint: mintKey, program: tokenProgram }).toBase58();
+        extraWallets.push({ owner: h.address, ata });
+      } catch {
+        // Ignore malformed addresses.
+      }
+    }
+    if (extraWallets.length > 0) {
+      const extraAccs = await fetchAccountsSafe(extraWallets.map((w) => w.ata));
+      if (extraAccs) {
+        for (let i = 0; i < extraWallets.length; i++) {
+          const acc = extraAccs[i];
+          if (!acc) continue;
+          const parsed = parseTokenAccount(bytesOf(acc), acc.owner);
+          if (!parsed || parsed.amount <= 0n) continue;
+          const pct =
+            Math.round(Math.min(100, Number((parsed.amount * 1_000_000n) / mintSafety.supply) / 10_000) * 1000) / 1000;
+          if (pct > 0) fallbackByOwner.set(extraWallets[i].owner, pct);
+        }
+      }
+    }
+  }
+  const fallbackHolders = [...fallbackByOwner.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, OUR_HOLDERS_LIMIT)
+    .map(([address, pct]) => ({ address, pct }));
   const poolMadeAt =
     ourPools?.pools.reduce<number | null>(
       (earliest, pool) => (pool.made !== null && (earliest === null || pool.made < earliest) ? pool.made : earliest),

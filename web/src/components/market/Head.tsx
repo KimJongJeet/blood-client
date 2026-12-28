@@ -28,7 +28,7 @@ import { Change, Face, many, Price, Quiet, safe, Tick, useCopy, useNow } from ".
 import type { Place } from "./pool";
 
 const ICON_BTN =
-  "grid size-7 shrink-0 place-items-center rounded-[7px] text-white/55 transition-colors hover:bg-[#2b070c] hover:text-white focus-visible:-outline-offset-2";
+  "grid size-6 shrink-0 place-items-center rounded-[6px] text-white/55 transition-colors hover:bg-[#2b070c] hover:text-white focus-visible:-outline-offset-2";
 
 export const fromPump = (market: Market | null) => /pump/i.test(market?.launchpad ?? "");
 
@@ -102,7 +102,7 @@ export function Head({
     metaItems.push({
       key: "venue",
       content: venueLabel,
-      className: "truncate max-w-[180px]",
+      className: "truncate max-w-[160px]",
     });
   }
   if (market?.mayhem) {
@@ -143,17 +143,20 @@ export function Head({
           : `-${Math.round((1 - athRatio) * 100)}%`;
 
   return (
-    <section aria-label={name} className="@container card overflow-hidden">
-      <div className="flex flex-col @[1120px]:flex-row @[1120px]:items-stretch">
+    <section
+      aria-label={name}
+      className="@container overflow-hidden bg-panel max-xl:card xl:rounded-none xl:border-0 xl:border-b xl:border-white/10"
+    >
+      <div className="flex flex-col @[1040px]:flex-row @[1040px]:items-stretch">
         {/* Left identity cluster */}
-        <div className="flex min-w-0 flex-1 items-center gap-2.5 bg-panel px-3 py-2.5 sm:gap-3 sm:px-4">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 bg-panel px-3 py-1.5 xl:py-[5px]">
           <Link
             href="/screener"
             aria-label="Back to the screener"
             title="Back to screener"
-            className="grid size-9 shrink-0 place-items-center rounded-[9px] border border-white/15 text-white/80 transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white"
+            className="grid size-8 shrink-0 place-items-center rounded-[8px] border border-white/15 text-white/80 transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white"
           >
-            <ArrowLeft size={16} weight="bold" />
+            <ArrowLeft size={15} weight="bold" />
           </Link>
 
           <Face
@@ -162,21 +165,21 @@ export function Head({
               token?.image,
               isPump ? `https://images.pump.fun/coin-image/${mint}?variant=86x86` : null,
             ]}
-            className="size-11 rounded-[11px] ring-1 ring-white/10"
+            className="size-9 rounded-[9px] ring-1 ring-white/10"
           />
 
           <div className="min-w-0 flex-1">
             {/* Primary identity row */}
-            <div className="flex min-w-0 items-center gap-1.5">
-              <div className="flex min-w-0 items-baseline gap-2">
+            <div className="flex h-[20px] min-w-0 items-center gap-1.5">
+              <div className="flex min-w-0 items-baseline gap-1.5">
                 <h1
                   title={showName ? `${symbol} — ${name}` : primary}
-                  className="max-w-[14ch] shrink-0 truncate font-display text-[20px] font-bold leading-none tracking-[-0.02em] text-bone sm:text-[22px]"
+                  className="max-w-[14ch] shrink-0 truncate font-display text-[19px] font-bold leading-none tracking-[-0.02em] text-bone sm:text-[20px]"
                 >
                   <Quiet>{primary}</Quiet>
                 </h1>
                 {showName && (
-                  <span className="min-w-0 truncate text-[13.5px] font-medium leading-none text-white/55">
+                  <span className="min-w-0 truncate text-[13px] font-medium leading-none text-white/55">
                     {name}
                   </span>
                 )}
@@ -184,22 +187,27 @@ export function Head({
 
               {market?.verified && (
                 <span title="Verified coin" className="shrink-0 text-bone">
-                  <SealCheck size={16} weight="fill" aria-label="Verified" />
+                  <SealCheck size={15} weight="fill" aria-label="Verified" />
                 </span>
               )}
 
               <div className="flex shrink-0 items-center gap-0.5">
                 <CopyAddress mint={mint} />
-                <Star mint={mint} name={symbol || name} size={14} className={ICON_BTN} />
+                <Star mint={mint} name={symbol || name} size={13} className={`${ICON_BTN} -my-0.5`} />
               </div>
             </div>
 
             {/* Meta micro-row + compact social icon toolbar */}
-            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 @[640px]:h-[20px] @[640px]:flex-nowrap">
               {metaItems.length > 0 && (
-                <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[12px] leading-tight text-white/55">
+                <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11.5px] leading-none text-white/55 @[640px]:flex-nowrap @[640px]:overflow-hidden">
                   {metaItems.map((item, idx) => (
-                    <span key={item.key} className="inline-flex min-w-0 items-center gap-1.5">
+                    <span
+                      key={item.key}
+                      className={`inline-flex items-center gap-1.5 whitespace-nowrap ${
+                        item.key === "venue" ? "min-w-0" : "shrink-0"
+                      }`}
+                    >
                       {idx > 0 && (
                         <span aria-hidden className="text-white/25">
                           ·
@@ -226,33 +234,33 @@ export function Head({
         </div>
 
         {/* Right terminal KPI strip */}
-        <dl className="grid grid-cols-2 gap-px border-t border-white/10 bg-white/10 tabular-nums @[540px]:grid-cols-4 @[820px]:grid-cols-[minmax(0,1.25fr)_repeat(6,minmax(0,1fr))] @[1120px]:flex @[1120px]:shrink-0 @[1120px]:border-l @[1120px]:border-t-0">
-          <div className="col-span-2 flex flex-col justify-center bg-[#131315] px-3 py-2.5 @[820px]:col-span-1 @[1120px]:min-w-[110px] @[1120px]:px-3.5 @[1120px]:py-3">
-            <dt className="whitespace-nowrap text-[11px] font-medium leading-none text-white/50">
+        <dl className="grid grid-cols-2 gap-px border-t border-white/10 bg-white/10 tabular-nums @[540px]:grid-cols-4 @[820px]:grid-cols-[minmax(0,1.25fr)_repeat(6,minmax(0,1fr))] @[1040px]:flex @[1040px]:shrink-0 @[1040px]:border-t-0">
+          <div className="col-span-2 flex flex-col justify-center bg-[#101012] px-2.5 py-1.5 @[820px]:col-span-1 @[1040px]:min-w-[98px] xl:min-w-[106px] xl:px-3">
+            <dt className="whitespace-nowrap text-[10.5px] font-medium leading-none text-white/50">
               Market cap
             </dt>
-            <dd className="mt-1 flex min-h-[22px] items-baseline whitespace-nowrap text-[20px] font-semibold leading-none tracking-[-0.02em] text-bone sm:text-[22px]">
+            <dd className="mt-1 flex min-h-[20px] items-baseline whitespace-nowrap text-[18px] font-semibold leading-none tracking-[-0.02em] text-bone sm:text-[20px]">
               <Tick value={market?.cap}>
                 <Quiet>{dollars(market?.cap)}</Quiet>
               </Tick>
             </dd>
           </div>
 
-          <Kpi label="Price" className="@[1120px]:min-w-[94px]">
+          <Kpi label="Price" className="@[1040px]:min-w-[82px] xl:min-w-[88px]">
             <Tick value={market?.price}>
               <Price of={market?.price} />
             </Tick>
           </Kpi>
 
-          <Kpi label="Liquidity" className="@[1120px]:min-w-[82px]">
+          <Kpi label="Liquidity" className="@[1040px]:min-w-[74px] xl:min-w-[78px]">
             <Quiet>{dollars(liquidity)}</Quiet>
           </Kpi>
 
-          <Kpi label="Supply" className="@[1120px]:min-w-[74px]">
+          <Kpi label="Supply" className="@[1040px]:min-w-[64px] xl:min-w-[68px]">
             <Quiet>{amount(market?.supply)}</Quiet>
           </Kpi>
 
-          <Kpi label="Global fees" className="@[1120px]:min-w-[92px]">
+          <Kpi label="Global fees" className="@[1040px]:min-w-[82px] xl:min-w-[86px]">
             <Quiet>{feesText}</Quiet>
           </Kpi>
 
@@ -262,13 +270,13 @@ export function Head({
                 ? `ATH ${dollars(bestAth)} (${nearAth ? "within 2% of ATH" : `${percent(athDrawdownPct)} from ATH`})`
                 : undefined
             }
-            className="relative flex flex-col justify-center bg-[#131315] px-3 py-2.5 @[1120px]:min-w-[118px] @[1120px]:px-3.5 @[1120px]:py-3"
+            className="relative flex flex-col justify-center bg-[#101012] px-2.5 pt-1.5 pb-2.5 @[1040px]:min-w-[104px] @[1040px]:py-1.5 xl:min-w-[112px] xl:px-3"
           >
-            <dt className="whitespace-nowrap text-[11px] font-medium leading-none text-white/50">
+            <dt className="whitespace-nowrap text-[10.5px] font-medium leading-none text-white/50">
               ATH
             </dt>
-            <dd className="mt-1 flex min-h-[22px] items-baseline justify-between gap-1.5 whitespace-nowrap">
-              <span className="text-[14px] font-semibold leading-none text-bone sm:text-[15px]">
+            <dd className="mt-1 flex min-h-[20px] items-baseline justify-between gap-1.5 whitespace-nowrap">
+              <span className="text-[13.5px] font-semibold leading-none text-bone">
                 <Quiet>{dollars(bestAth)}</Quiet>
               </span>
               {athDropLabel && (
@@ -284,7 +292,7 @@ export function Head({
             {athRatio !== null && (
               <div
                 aria-hidden
-                className="pointer-events-none absolute inset-x-3 bottom-[4px] h-[2px] overflow-hidden bg-white/10 @[1120px]:inset-x-3.5 @[1120px]:bottom-[6px]"
+                className="pointer-events-none absolute inset-x-2.5 bottom-[3px] h-[2px] overflow-hidden bg-white/10 xl:inset-x-3"
               >
                 <div
                   className="h-full bg-blood transition-[width] duration-300"
@@ -294,21 +302,21 @@ export function Head({
             )}
           </div>
 
-          <Kpi label="24h" className="@[1120px]:min-w-[76px]">
+          <Kpi label="24h" className="@[1040px]:min-w-[66px] xl:min-w-[72px]">
             <Change of={change24h} />
           </Kpi>
         </dl>
       </div>
 
       {market?.copies && market.copies !== mint && (
-        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-blood/50 bg-blood/15 px-3.5 py-1.5 text-[14px] text-bone sm:px-4">
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-blood/50 bg-blood/15 px-3 py-1 text-[13px] text-bone">
           <span>This coin seems to pretend to be another one.</span>
           <Link
             href={`/screener/${market.copies}`}
-            className="group inline-flex min-h-8 items-center gap-1.5 font-semibold text-accent transition-colors hover:text-white"
+            className="group inline-flex min-h-7 items-center gap-1.5 font-semibold text-accent transition-colors hover:text-white"
           >
             See the other one
-            <ArrowRight size={15} weight="bold" className="transition-transform group-hover:translate-x-1" />
+            <ArrowRight size={14} weight="bold" className="transition-transform group-hover:translate-x-1" />
           </Link>
         </p>
       )}
@@ -328,10 +336,10 @@ function Kpi({
 }) {
   return (
     <div
-      className={`flex flex-col justify-center bg-[#131315] px-3 py-2.5 @[1120px]:px-3.5 @[1120px]:py-3 ${className}`}
+      className={`flex flex-col justify-center bg-[#101012] px-2.5 py-1.5 xl:px-3 ${className}`}
     >
-      <dt className="whitespace-nowrap text-[11px] font-medium leading-none text-white/50">{label}</dt>
-      <dd className="mt-1 flex min-h-[22px] items-baseline whitespace-nowrap text-[14px] font-semibold leading-none text-bone sm:text-[15px]">
+      <dt className="whitespace-nowrap text-[10.5px] font-medium leading-none text-white/50">{label}</dt>
+      <dd className="mt-1 flex min-h-[20px] items-baseline whitespace-nowrap text-[13.5px] font-semibold leading-none text-bone">
         {children}
       </dd>
     </div>
@@ -347,9 +355,9 @@ function CopyAddress({ mint }: { mint: string }) {
       onClick={copy}
       aria-label={copied ? "Copied address" : `Copy the address ${mint}`}
       title={copied ? "Copied address" : `Copy CA (${short(mint, 4)})`}
-      className={`${ICON_BTN} ${copied ? "bg-[#2b070c] !text-accent" : ""}`}
+      className={`${ICON_BTN} -my-0.5 ${copied ? "bg-[#2b070c] !text-accent" : ""}`}
     >
-      {copied ? <Check size={14} weight="bold" /> : <Copy size={14} weight="bold" />}
+      {copied ? <Check size={13} weight="bold" /> : <Copy size={13} weight="bold" />}
     </button>
   );
 }
@@ -371,9 +379,9 @@ function SocialLink({
       rel="noreferrer nofollow"
       aria-label={label}
       title={label}
-      className={ICON_BTN}
+      className={`${ICON_BTN} -my-0.5`}
     >
-      <Glyph size={14} weight="bold" />
+      <Glyph size={13} weight="bold" />
     </a>
   );
 }
