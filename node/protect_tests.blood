@@ -1,0 +1,86 @@
+namespace bloodclient
+
+/// A line of hex as bytes.
+priv fn hex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_hex_decoded(text)?
+    bytes.into_vec()
+}
+
+/// The packets of RFC 9001, appendix A: the client's frames and its packet, the server's, and a Retry.
+priv fn quic_samples() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Vec<u8>> = []
+    for line in std.sys.Fs.read_text("fixtures/quic_sample.hex")?.trim().split("\n") { out.push(hex(line)?) }
+    out
+}
+
+priv const FIRST_ID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08]
+
+test "stretches join, split and never touch" {
+    let s = Spans.new()
+    for (from, to) in [(10u64, 12u64), (20, 25), (12, 14), (5, 5), (0, 3), (13, 21), (30, 31)] { s.add(from, to) }
+    assert s.list.eq([(0, 3), (10, 25), (30, 31)])
+    assert s.has(0) && !s.has(3) && s.has(24) && !s.has(25) && !s.has(29)
+    s.cut(2, 11)
+    s.cut(15, 16)
+    s.cut(30, 40)
+    assert s.list.eq([(0, 2), (11, 15), (16, 25)])
+    s.cut(0, 100)
+    assert s.list.is_empty()
+}
+
+test "the sample packets of the standard come out byte for byte" {
+    provide { std.sys.Host } {
+        let given = quic_samples()?
+        let (client, server) = first_secrets(FIRST_ID)
+        let frames = given[0].clone()
+        while frames.len() < 1162 { frames.push(0) }
+        let made = std.bytes.Bytes.new()
+        // The standard writes the client's number with four bytes and we always take two, so only the way back
+        // can be compared for that one.
+        Shield.new(server).seal(hex("c1000000010008f067a5502a4262b50040750001")?, 1, given[2], mut made)
+        assert made.view_of().eq(given[3])
+        for (secret, packet, at, want, number) in [(client, given[1].clone(), 18u64, frames.clone(), 2u64), (server, given[3].clone(), 18, given[2].clone(), 1)] {
+            let out = std.bytes.Bytes.new()
+            let got = Shield.new(secret).open(packet, at, 0, mut out)
+            assert got is .Some(_) && out.view_of().eq(want)
+            if got is .Some((first, n)) { assert n == number && first & 0xfc == 0xc0 }
+        }
+        assert is_retry_for(FIRST_ID, given[4])
+    }
+}
+
+test "a packet that was touched anywhere stays shut" {
+    provide { std.sys.Host } {
+        let given = quic_samples()?
+        let (_, server) = first_secrets(FIRST_ID)
+        let shield = Shield.new(server)
+        for i in 0..given[3].len() {
+            let packet = given[3].clone()
+            packet[i] ^= 1
+            let out = std.bytes.Bytes.new()
+            assert shield.open(packet, 18, 0, mut out) is .None && out.is_empty()
+        }
+        for i in 0..given[3].len() {
+            let out = std.bytes.Bytes.new()
+            assert shield.open(given[3][0..i], 18, 0, mut out) is .None
+        }
+        for i in 0..given[4].len() {
+            let packet = given[4].clone()
+            packet[i] ^= 1
+            assert !is_retry_for(FIRST_ID, packet) && !is_retry_for(FIRST_ID, given[4][0..i])
+        }
+    }
+}
+
+test "a number is found again from its last bytes" {
+    // The example of RFC 9000, appendix A.3, and what is near an edge.
+    assert whole_number(0x9b32, 2, 0xa82f30ea + 1) == 0xa82f9b32
+    for expected in [0u64, 1, 255, 256, 32767, 32768, 65535, 65536, 70000, 1 << 40] {
+        for step in [0u64, 1, 100, 30000] {
+            let number = expected + step
+            assert whole_number(number & 0xffff, 2, expected) == number
+            if number >= step * 2 { assert whole_number((number - step * 2) & 0xffff, 2, expected) == number - step * 2 || step * 2 > 32000 }
+        }
+    }
+}

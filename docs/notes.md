@@ -237,6 +237,18 @@ impl std.SipHash for NodeKey {
 
 One plain `Map` is left in the node. Its keys are file descriptors, and those come from the kernel.
 
+### A small function can cost a call
+
+The compiler cuts a program into parts. A small library function marked `@inline` is not at hand in all of them, and where it is missing, every use is a real call. Which parts those are changes with whatever you add to the program.
+
+For us it was `std.u64.add_carry`, two steps deep in the Ed25519 check. After we had added QUIC, with nothing changed in the check itself, one took 160 µs in place of 45, and the node began to miss blocks. The cure is a copy of your own for the few functions that run millions of times a second:
+
+```blood
+@inline(always)
+```
+
+[`ed25519.blood`](../node/ed25519.blood) is the library's code with two such copies. It takes 30 µs, wherever it ends up. So before you put a new build online, let it run beside the old one and compare how much of a core each takes.
+
 ### Small things
 
 - `let` can be changed, as `h` in `fnv` above. A parameter cannot, unless it says `mut` or `move`.
@@ -245,7 +257,7 @@ One plain `Map` is left in the node. Its keys are file descriptors, and those co
 - A `loop` without a `break` or `return` is refused. `while true` is not.
 - `blood test` does not optimise. With `--release` the signature checks are many times faster, and `npm run play` builds the node that way.
 - In WSL, keep the package on the Linux disk. Under `/mnt/c` the compiler is many times slower, so [`node/blood.sh`](../node/blood.sh) works on a copy.
-- Blood's own documentation calls its cryptography unaudited. The node takes Ed25519 and SHA-256 from there.
+- Blood's own documentation calls its cryptography unaudited. The node takes SHA-256, AES-GCM, HKDF and X25519 from there, and its Ed25519 check is a copy of the library's.
 
 ### From Blood to Solana
 

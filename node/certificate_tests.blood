@@ -1,0 +1,38 @@
+namespace bloodclient
+
+test "our certificate is signed with the key it shows" {
+    let me = identity(7)
+    let der = own_certificate(me)
+    assert key_in_certificate(der) == .Some(me.key)
+    // The outer shell, then the part that is signed, the kind of signature, and the signature.
+    let r = std.bytes.Reader.new(der)
+    assert open_piece(mut r, SEQUENCE) == .Some(der.len() - 4)
+    let from = r.pos()
+    let inside = r
+    assert skip_piece(mut r, SEQUENCE) is .Some(_)
+    let signed = der[from..r.pos()]
+    assert skip_piece(mut r, SEQUENCE) is .Some(_) && open_piece(mut r, 0x03) == .Some(65) && r.u8() == .Some(0)
+    assert r.remaining() == 64 && is_signed_by(me.key, signed, der[r.pos()..der.len()])
+    // Every piece of the signed part ends where the next one starts.
+    assert open_piece(mut inside, SEQUENCE) is .Some(_)
+    for tag in [VERSION, WHOLE_NUMBER, SEQUENCE, SEQUENCE, SEQUENCE, SEQUENCE, SEQUENCE, 0xa3] { assert skip_piece(mut inside, tag) is .Some(_) }
+    assert inside.pos() == from + signed.len()
+}
+
+test "a certificate that is cut or holds another key is refused" {
+    let der = own_certificate(identity(7))
+    let .Some(at) = std.bytes.rfind(der, identity(7).key) else { assert false; return }
+    for i in 0..at + 32 { assert key_in_certificate(der[0..i]) is .None }
+    // Any change before the key either leaves it readable as the same key or makes the whole unreadable.
+    for i in 0..at {
+        for bit in [1u8, 0x80] {
+            let bad = der.clone()
+            bad[i] ^= bit
+            let got = key_in_certificate(bad)
+            assert got is .None || got == .Some(identity(7).key)
+        }
+    }
+    let other = der.clone()
+    other[at - 4] ^= 1
+    assert key_in_certificate(other) is .None && key_in_certificate([]) is .None
+}

@@ -302,7 +302,7 @@ priv fn check_past(l: Ledger, w: Crowd, from: u64, but: Vec<u64>) {
 
 test "every block passes, one after the other, and slots without one are passed over" {
     let c = client_in_a_crowd()
-    let l = Ledger.new(7, 50093)
+    let l = Ledger.new(7, 50093, no_courier())
     // One slot of a leader stays empty, and later a whole turn.
     let w = crowd(chain(1034, [1010, 1016, 1017, 1018, 1019]))
     let t = play_landing(mut l, mut c, mut w, 0)
@@ -325,7 +325,7 @@ test "every block passes, one after the other, and slots without one are passed 
 
 test "nodes that lie change nothing, and those who only lie are soon left alone" {
     let c = client_in_a_crowd()
-    let l = Ledger.new(7, 50093)
+    let l = Ledger.new(7, 50093, no_courier())
     let w = crowd(chain(1030, []))
     w.liars = true
     let t = play_landing(mut l, mut c, mut w, 0)
@@ -351,7 +351,7 @@ test "nodes that lie change nothing, and those who only lie are soon left alone"
 
 test "a block with a hole is given up, and the run starts again behind it" {
     let c = client_in_a_crowd()
-    let l = Ledger.new(7, 50093)
+    let l = Ledger.new(7, 50093, no_courier())
     let w = crowd(chain(1026, []))
     w.late = [(1010, 40, std.u64.MAX)]
     let t = play_landing(mut l, mut c, mut w, 0)
@@ -363,7 +363,7 @@ test "a block with a hole is given up, and the run starts again behind it" {
 
 test "a full lane is left behind for the newest block, and what was in it is missed" {
     let c = client_in_a_crowd()
-    let l = Ledger.new(7, 50093)
+    let l = Ledger.new(7, 50093, no_courier())
     let w = crowd(chain(1046, []))
     // This one holds up all the others: something new comes in just before we run out of patience.
     w.late = [(1010, 40, hour(1010) + 2500), (1010, 41, hour(1010) + 5000), (1010, 42, std.u64.MAX)]
@@ -383,7 +383,7 @@ test "a full lane is left behind for the newest block, and what was in it is mis
 
 test "a block that the next leader does not build on is taken back" {
     let c = client_in_a_crowd()
-    let l = Ledger.new(7, 50093)
+    let l = Ledger.new(7, 50093, no_courier())
     let blocks = chain(1012, [])
     // The next leader misses its first slot, and 1011 never reached it.
     blocks.push(make(leader_of(1013), 1013, blocks[blocks.len() - 2], hour(1013), 1))
@@ -400,7 +400,7 @@ test "a block that the next leader does not build on is taken back" {
 
 test "a block with a payment that its payer did not sign is refused, and stays on the table" {
     let c = client_in_a_crowd()
-    let l = Ledger.new(7, 50093)
+    let l = Ledger.new(7, 50093, no_courier())
     let blocks = chain(1010, [])
     blocks.push(make_with(leader_of(1010), identity(90), 1010, blocks[blocks.len() - 1], hour(1010), 1))
     grow(mut blocks, 1020, [])
@@ -415,7 +415,7 @@ test "a block with a payment that its payer did not sign is refused, and stays o
 
 test "a leader nobody knows costs its turn and the block behind it" {
     let c = client_in_a_crowd()
-    let l = Ledger.new(7, 50093)
+    let l = Ledger.new(7, 50093, no_courier())
     let blocks = chain(1012, [])
     for slot in 1012u64..1016 { blocks.push(make(identity(90), slot, blocks[blocks.len() - 1], hour(slot), 1)) }
     grow(mut blocks, 1024, [])
@@ -429,7 +429,7 @@ test "a leader nobody knows costs its turn and the block behind it" {
 
 test "after a long silence it looks for the newest block again" {
     let c = client_in_a_crowd()
-    let l = Ledger.new(7, 50093)
+    let l = Ledger.new(7, 50093, no_courier())
     let unseen: Vec<u64> = []
     for slot in 1010u64..1056 { unseen.push(slot) }
     let w = crowd(chain(1068, unseen))
@@ -452,7 +452,7 @@ test "after a long silence it looks for the newest block again" {
 
 test "a look for new blocks that nobody could take is made up for at the next tick" {
     let c = client_in_a_crowd()
-    let l = Ledger.new(7, 50093)
+    let l = Ledger.new(7, 50093, no_courier())
     let w = crowd(chain(1004, []))
     let t = play_landing(mut l, mut c, mut w, 0)
     let front = l.lane[0].block.slot

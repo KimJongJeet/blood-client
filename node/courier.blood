@@ -1,0 +1,436 @@
+/// Takes signed transactions to whoever leads right now, and looks for them in the blocks.
+///
+/// Like the client and the ledger it touches no socket and no clock. We cannot know who leads next, because that
+/// takes the stakes. The ledger tells us who leads as soon as the first set of their turn is in, and shows us
+/// every block that passed. Nothing leaves before all of its signatures are checked.
+namespace bloodclient
+
+/// What became of a transaction.
+@derive(Copy, Eq, Show)
+pub enum Fate {
+    Waiting,
+    /// We read it in the block of this slot, so long after it came to us. It may have failed there: what a
+    /// transaction did takes replay to know.
+    Read { slot: u64, ms: u64 },
+    /// Its blockhash ran out, and no leader takes it any more.
+    Over,
+}
+
+/// What we say to somebody who hands one in.
+@derive(Copy, Eq, Show)
+pub enum Intake { Taken, Known, Wrong, Busy, Full }
+
+/// A transaction. Its first signature is its name, in letters and in bytes, and `hash` is the blockhash it
+/// carries. `leaders` have all of it, and `turn` is the last one in which we gave it to somebody.
+pub struct Errand {
+    name: str
+    fate: Fate
+    leaders: Vec<[u8; 32]>
+    priv number: u64
+    priv seal: [u8; 64]
+    priv hash: [u8; 32]
+    priv body: Vec<u8>
+    priv came_ns: u64
+    priv turn: u64
+}
+
+/// An errand on a line that has not arrived yet: its place there, and the leader it is meant for.
+@derive(Copy)
+priv struct Handed { number: u64, place: u64, leader: [u8; 32] }
+
+/// A line to the node with this key. `turn` is the last one we used it in.
+priv struct Visit {
+    key: [u8; 32]
+    line: Line
+    handed: Vec<Handed>
+    turn: u64
+    counted: bool
+}
+
+/// How the lines and the errands went so far. A stranger is somebody who answered at the leader's address with
+/// another key.
+@derive(Copy)
+pub struct Tale {
+    called: u64
+    opened: u64
+    strangers: u64
+    silent: u64
+    taken: u64
+    read: u64
+    over: u64
+}
+
+/// `word` is what somebody has to know to hand in a transaction. Without one nobody can. `hashes` are the last
+/// hashes of the blocks that passed, with their slots. `leader` leads in `turn`, until about `turn_end_ns`, which is
+/// not known yet while the news of it is `fresh`.
+/// `shut` are the keys of nodes where a stranger answered, and until when we do not call them again.
+pub struct Courier {
+    outbox: Vec<Letter>
+    word: Vec<u8>
+    errands: Vec<Errand>
+    tale: Tale
+    priv secret: [u8; 32]
+    priv trust: Trust
+    priv visits: Vec<Visit>
+    priv hashes: Vec<(u64, [u8; 32])>
+    priv read_ns: u64
+    priv leader: [u8; 32]
+    priv turn: u64
+    priv turn_end_ns: u64
+    priv fresh: bool
+    priv called_in: u64
+    priv shut: Vec<([u8; 32], u64)>
+    priv next: u64
+    priv awake_until: u64
+    priv paced_ns: u64
+    priv due_ns: u64
+}
+
+/// How often we look after the lines when nothing happens.
+priv const STEP_NS: u64 = 5_000_000
+
+/// Four slots, and a bit: so long at most after we learned who leads, they still do.
+priv const LEADS_NS: u64 = 900_000_000
+
+/// Somebody who asks for a blockhash is about to hand in a transaction. We keep lines open for so long.
+priv const AWAKE_NS: u64 = 60_000_000_000
+
+/// Errands we remember, and for how long after they came if we need their room for nothing else.
+priv const ERRANDS_MAX: u64 = 64
+priv const REMEMBER_NS: u64 = 300_000_000_000
+
+/// One errand in a tenth of a second, and so many more at once.
+priv const PACE_NS: u64 = 100_000_000
+priv const RUSH: u64 = 20
+
+/// Lines at the same time, and errands on one of them. A line that had more is closed and called anew.
+priv const VISITS_MAX: u64 = 24
+priv const HANDED_MAX: u64 = 100
+
+/// What we take for the way there and back as long as a node did not answer a ping.
+priv const TRIP_NS: u64 = 100_000_000
+
+/// For so long we do not call a node where a stranger answered, and so many of them we remember.
+priv const SHUT_NS: u64 = 600_000_000_000
+priv const SHUT_MAX: u64 = 1024
+
+/// A blockhash is good for this many blocks after its own. We hand out one that is so many blocks old: every
+/// leader knows it, and hardly any time is lost.
+priv const HASH_BLOCKS: u64 = 150
+priv const HASHES_MAX: u64 = 160
+priv const DEPTH: u64 = 10
+
+/// If the last block that passed is older, or the slots between the hashes are more, we lost the chain.
+priv const STALE_NS: u64 = 3_000_000_000
+priv const APART_MAX: u64 = 40
+
+/// An errand whose blockhash we do not know is given up after so long: a hundred and fifty blocks, and a bit.
+priv const LIFE_NS: u64 = 45_000_000_000
+
+/// A courier that lets everybody in who knows `word`, and takes `trust` for a proof that a leader is there.
+/// `secret` has to be random.
+pub fn Courier.new(secret: [u8; 32], trust: Trust, word: [u8]) -> Courier {
+    Courier {
+        outbox: []
+        word: word.to_vec()
+        errands: []
+        tale: Tale { called: 0, opened: 0, strangers: 0, silent: 0, taken: 0, read: 0, over: 0 }
+        secret, trust
+        visits: []
+        hashes: []
+        read_ns: 0
+        leader: [0; 32]
+        turn: 0
+        turn_end_ns: 0
+        fresh: false
+        called_in: 0
+        shut: []
+        next: 1
+        awake_until: 0
+        paced_ns: 0
+        due_ns: 0
+    }
+}
+
+// Errands
+
+/// Takes a transaction in.
+pub fn Courier.take(mut c: Courier, body: [u8], now: Now) -> Intake {
+    let paced = later(c.paced_ns, now.ns) + PACE_NS
+    if paced > now.ns + PACE_NS * RUSH { return .Busy }
+    c.paced_ns = paced
+    let .Some(errand) = read_errand(body) else { return .Wrong }
+    for e in c.errands {
+        if e.seal == errand.seal { return .Known }
+    }
+    if c.errands.len() >= ERRANDS_MAX && !c.make_room() { return .Full }
+    errand.number = c.next
+    errand.came_ns = now.ns
+    c.next += 1
+    c.errands.push(move errand)
+    c.tale.taken += 1
+    c.due_ns = 0
+    .Taken
+}
+
+/// Reads a transaction whose signatures are all good.
+priv fn read_errand(body: [u8]) -> Option<Errand> {
+    if body.len() > PACKET_MAX { return .None }
+    let r = std.bytes.Reader.new(body)
+    let signed: Vec<Signed> = []
+    read_transaction(mut r, mut signed)?
+    if r.remaining() > 0 { return .None }
+    for s in signed {
+        if !is_signed_by(key_of(body[s.key..s.key + 32]), body[s.from..s.to], body[s.seal..s.seal + SIGNATURE]) { return .None }
+    }
+    let first = signed[0]
+    let keys = read_keys(body, first.from)?
+    // The newest kind of message names it before the accounts, the others behind them.
+    let at = if keys.columns { first.from + 8 } else { keys.at + keys.count * 32 }
+    let seal = seal_of(body[first.seal..first.seal + SIGNATURE])
+    .Some(Errand { name: base58(seal), fate: .Waiting, leaders: [], number: 0, seal, hash: key_of(body[at..at + 32]), body: body.to_vec(), came_ns: 0, turn: 0 })
+}
+
+/// Forgets the oldest errand that is done.
+priv fn Courier.make_room(mut c: Courier) -> bool {
+    for i in 0..c.errands.len() {
+        if c.errands[i].fate != .Waiting { return c.errands.try_remove(i) is .Some(_) }
+    }
+    // Two leaders had all of it, and it is in no block: it most likely never will be.
+    for i in 0..c.errands.len() {
+        if c.errands[i].leaders.len() >= 2 { return c.errands.try_remove(i) is .Some(_) }
+    }
+    false
+}
+
+fn Courier.is_awake(c: Courier, now: Now) -> bool {
+    if now.ns < c.awake_until { return true }
+    for e in c.errands {
+        if e.fate == .Waiting { return true }
+    }
+    false
+}
+
+/// Looks for our errands in a block that passed just now.
+pub fn Courier.read(mut c: Courier, x: Reading, slot: u64, now: Now) {
+    if c.hashes.len() >= HASHES_MAX { c.hashes.drop_front(1) }
+    c.hashes.push((slot, x.last))
+    c.read_ns = now.ns
+    for i in 0..c.errands.len() {
+        if c.errands[i].fate is .Read { .. } { continue }
+        let seal = c.errands[i].seal
+        let start = std.bytes.load_u64_le(seal, 0)
+        for s in x.signed {
+            if std.bytes.load_u64_le(x.body, s.seal) != start || !x.body[s.seal..s.seal + SIGNATURE].eq(seal) { continue }
+            if c.errands[i].fate == .Over { c.tale.over -= 1 }
+            c.tale.read += 1
+            c.errands[i].fate = .Read { slot, ms: (now.ns - c.errands[i].came_ns) / 1_000_000 }
+            break
+        }
+        if c.errands[i].fate == .Waiting && c.age_of(c.errands[i].hash) is .Some(age) && age >= HASH_BLOCKS { c.give_up(i) }
+    }
+}
+
+/// How many blocks passed since the one with this hash.
+priv fn Courier.age_of(c: Courier, hash: [u8; 32]) -> Option<u64> {
+    for i in 0..c.hashes.len() {
+        if c.hashes[i].1 == hash { return .Some(c.hashes.len() - 1 - i) }
+    }
+    .None
+}
+
+priv fn Courier.give_up(mut c: Courier, i: u64) {
+    c.errands[i].fate = .Over
+    c.tale.over += 1
+}
+
+/// Takes back what we read in a block that the network went on without.
+pub fn Courier.forget(mut c: Courier, slot: u64) {
+    c.hashes.retain { one => one.0 != slot }
+    for i in 0..c.errands.len() {
+        let .Read { slot: of, .. } = c.errands[i].fate else { continue }
+        if of != slot { continue }
+        c.errands[i].fate = .Waiting
+        c.tale.read -= 1
+        c.due_ns = 0
+    }
+}
+
+/// A slot and its blockhash that every leader knows by now, and how many blocks more it is good for. There is
+/// none while we do not follow the chain.
+pub fn Courier.recent(c: Courier, now: Now) -> Option<(u64, [u8; 32], u64)> {
+    let count = c.hashes.len()
+    if count <= DEPTH || now.ns > c.read_ns + STALE_NS { return .None }
+    let (slot, hash) = c.hashes[count - 1 - DEPTH]
+    if c.hashes[count - 1].0 > slot + APART_MAX { return .None }
+    .Some((slot, hash, HASH_BLOCKS - DEPTH))
+}
+
+// Lines
+
+/// Somebody is about to hand in a transaction: from now on every leader is called, so that it finds a line open.
+pub fn Courier.wake(mut c: Courier, now: Now) { c.awake_until = now.ns + AWAKE_NS }
+
+/// The ledger found out who leads.
+pub fn Courier.on_leader(mut c: Courier, turn: u64, key: [u8; 32]) {
+    if turn <= c.turn { return }
+    c.turn = turn
+    c.leader = key
+    c.fresh = true
+    c.due_ns = 0
+}
+
+/// When the lines have to be looked after again.
+pub fn Courier.next_ns(c: Courier) -> u64 { if c.visits.is_empty() { std.u64.MAX } else { c.due_ns } }
+
+/// Takes in what a leader said.
+pub fn Courier.on_packet(mut c: Courier, me: Identity, from: std.sys.SocketAddr, datagram: [u8], now: Now) {
+    // Two lines may lead to the same address. Each of them only listens to what carries its own name.
+    for i in 0..c.visits.len() {
+        if c.visits[i].line.to == from { c.visits[i].line.on_datagram(me, datagram, now.ns) }
+    }
+    c.due_ns = 0
+}
+
+/// Calls the leader, hands over what is waiting, and looks after the lines. The loop calls this in every round.
+pub fn Courier.tick(mut c: Courier, roster: Roster, now: Now) {
+    if now.ns < c.due_ns { return }
+    c.due_ns = now.ns + STEP_NS
+    if c.fresh { c.turn_end_ns = now.ns + LEADS_NS }
+    c.fresh = false
+    for i in 0..c.errands.len() {
+        if c.errands[i].fate == .Waiting && now.ns > c.errands[i].came_ns + LIFE_NS { c.give_up(i) }
+    }
+    if !c.errands.is_empty() && c.errands[0].fate != .Waiting && now.ns > c.errands[0].came_ns + REMEMBER_NS { let _ = c.errands.try_remove(0) }
+    let awake = c.is_awake(now)
+    if awake && now.ns < c.turn_end_ns { c.visit_leader(roster, now) }
+    for v in move std.mem.take(mut c.visits) {
+        c.look_after(mut v, awake, now)
+        if !v.line.is_over() { c.visits.push(move v) }
+    }
+}
+
+priv fn Courier.look_after(mut c: Courier, mut v: Visit, awake: bool, now: Now) {
+    let i: u64 = 0
+    while i < v.handed.len() {
+        let one = v.handed[i]
+        if !v.line.has_arrived(one.place) { i += 1; continue }
+        let _ = v.handed.try_remove(i)
+        for e in 0..c.errands.len() {
+            if c.errands[e].number == one.number && !c.errands[e].leaders.contains(one.leader) { c.errands[e].leaders.push(one.leader) }
+        }
+    }
+    if v.line.state == .Open && !v.counted {
+        v.counted = true
+        c.tale.opened += 1
+    }
+    if awake { v.line.keep(now.ns) } else { v.line.hang_up() }
+    v.line.tick(now.ns)
+    v.line.speak(now.ns, mut c.outbox)
+    let .Over { how } = v.line.state else { return }
+    if how == .Silent { c.tale.silent += 1 }
+    if how == (.Refused { why: .OtherKey }) {
+        c.tale.strangers += 1
+        c.shut.retain { one => one.1 > now.ns }
+        if c.shut.len() < SHUT_MAX { c.shut.push((v.key, now.ns + SHUT_NS)) }
+    }
+}
+
+/// Puts everything that waits on a line to the leader, once in every turn.
+priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) {
+    let .Some(i) = c.line_to_leader(roster, now) else { return }
+    c.visits[i].turn = c.turn
+    for e in 0..c.errands.len() {
+        if c.errands[e].fate != .Waiting || c.errands[e].turn == c.turn { continue }
+        c.errands[e].turn = c.turn
+        let place = c.visits[i].line.give(c.errands[e].body)
+        c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
+    }
+}
+
+/// The place of the line to the leader. If there is none, the leader is called, but only once in a turn.
+priv fn Courier.line_to_leader(mut c: Courier, roster: Roster, now: Now) -> Option<u64> {
+    let node = roster.find(c.leader)?
+    let door = roster.nodes[node].contact.door?
+    for i in 0..c.visits.len() {
+        if c.visits[i].line.is_over() || c.visits[i].line.to != door { continue }
+        if c.trust == .Itself && c.visits[i].key != c.leader { continue }
+        if c.visits[i].line.parcels.len() < HANDED_MAX { return .Some(i) }
+        c.visits[i].line.hang_up()
+    }
+    if c.called_in == c.turn || !is_public(door) || c.is_shut(now) { return .None }
+    c.called_in = c.turn
+    if c.visits.len() >= VISITS_MAX { c.hang_up_oldest() }
+    let count = std.bytes.Bytes.new()
+    count.push_u64_le(c.next)
+    c.next += 1
+    let trip = roster.nodes[node].rtt_us * 1000
+    let line = Line.call(door, c.leader, c.trust, next_secret(c.secret, "line", count), if trip == 0 { TRIP_NS } else { trip }, now.ns)
+    c.visits.push(Visit { key: c.leader, line: move line, handed: [], turn: c.turn, counted: false })
+    c.tale.called += 1
+    .Some(c.visits.len() - 1)
+}
+
+/// Whether a stranger answered lately where the leader should be.
+priv fn Courier.is_shut(c: Courier, now: Now) -> bool {
+    for (key, until) in c.shut {
+        if key == c.leader && until > now.ns { return true }
+    }
+    false
+}
+
+/// Hangs up where we have not been for the longest time.
+priv fn Courier.hang_up_oldest(mut c: Courier) {
+    let oldest: u64 = 0
+    for i in 1..c.visits.len() {
+        if c.visits[i].turn < c.visits[oldest].turn { oldest = i }
+    }
+    c.visits[oldest].line.hang_up()
+}
+
+// Pages
+
+/// How the lines and the errands went, for the live page.
+pub fn push_tale(mut out: std.bytes.Bytes, t: Tale) {
+    push_name(mut out, "courier")
+    out.push_str("{\"called\":")
+    out.push_u64(t.called)
+    push_number(mut out, "opened", t.opened)
+    push_number(mut out, "strangers", t.strangers)
+    push_number(mut out, "silent", t.silent)
+    push_number(mut out, "taken", t.taken)
+    push_number(mut out, "read", t.read)
+    push_number(mut out, "over", t.over)
+    out.push_byte('}')
+}
+
+/// The page with a blockhash: the slot of its block, the hash, and for how many blocks more it is good.
+pub fn render_blockhash(c: Courier, now: Now) -> Option<Vec<u8>> {
+    let (slot, hash, left) = c.recent(now)?
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    push_text(mut out, "blockhash", base58(hash))
+    push_number(mut out, "left", left)
+    out.push_byte('}')
+    .Some(out.into_vec())
+}
+
+/// The page of the errand with this name: how many leaders have it, and in which block we read it.
+pub fn render_errand(c: Courier, name: [u8]) -> Option<Vec<u8>> {
+    for e in c.errands {
+        if !name.eq(std.bytes.of_str(e.name)) { continue }
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"leaders\":")
+        out.push_u64(e.leaders.len())
+        push_text(mut out, "signature", e.name)
+        push_text(mut out, "state", match e.fate { .Waiting => "waiting", .Read { .. } => "read", .Over => "over" })
+        if e.fate is .Read { slot, ms } {
+            push_number(mut out, "slot", slot)
+            push_number(mut out, "ms", ms)
+        }
+        out.push_byte('}')
+        return .Some(out.into_vec())
+    }
+    .None
+}

@@ -16,10 +16,10 @@ The newest commit on `main`, and the program that is on mainnet now.
 |---|---|
 | [`amm/`](amm), on mainnet at `PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm` | Taking more out of a pool than the formulas give. Making somebody's shares worth less. Signing for a pool from outside. Locking others out of it |
 | [`amm/build.mjs`](amm/build.mjs) | A build that does something else than its source says |
-| [`node/`](node) | A packet that stops the node, makes it read past an end or fills its memory. A forged block that passes |
+| [`node/`](node) | A packet that stops the node, makes it read past an end or fills its memory. A forged block that passes. Handing in a transaction without the `SEND_KEY` |
 | [`web/`](web) | A transaction that does something else than the page shows. Getting at the RPC address the server keeps to itself. Running a script in somebody's browser |
 
-Problems in Blood itself belong to [anomalyco/blood](https://github.com/anomalyco/blood). Problems in Solana, its token programs, Jupiter, a wallet or an RPC belong to those projects.
+Problems in Blood itself belong to [anomalyco/blood](https://github.com/anomalyco/blood). Problems in Solana, its token programs, pump.fun, a wallet or an RPC belong to those projects.
 
 Some things are known already. The node does not check whose turn it was to lead, the validators' certificate or the bank hash, so helpers that lie together can show it a block they made themselves. The [docs](https://bloodclient.app/docs/limits#open) list this and the other open ends. For the swap program they are below.
 

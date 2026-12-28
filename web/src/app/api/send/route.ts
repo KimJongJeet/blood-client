@@ -1,28 +1,56 @@
 import { VersionedTransaction } from "@solana/web3.js";
 import { PROGRAM } from "@/lib/amm";
+import { base58 } from "@/lib/base58";
+import { giveToNode } from "@/lib/courier";
+import type { Given } from "@/lib/journey";
+import { isTooMuch } from "@/lib/pace";
+import { PUMP, PUMP_SWAP } from "@/lib/pump-trade";
 import { fresh, refuse, rpc, RpcError } from "@/lib/rpc";
 import { why } from "@/lib/why";
 
-const JUPITER = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
+/** Our own AMM, and pump.fun with its curves and its pools. */
+const SWAPS = [PROGRAM, PUMP, PUMP_SWAP].map(String);
 /** The most bytes a transaction may have. */
 const MOST = 1_232;
+/** What one visitor may send in a minute through our node, and in all. Our node tries nothing out, so junk would take places. */
+const NODE_MOST = 10;
+const ALL_MOST = 60;
 
-/** Sends a signed transaction. Only swaps and what the AMM does are passed on, so this is no free door for others. */
+const given = (answer: Given) => fresh(answer);
+
+/**
+ * Sends a signed transaction: through our own node, or through the RPC server if the node does not take it. A browser
+ * that waited for too long asks `again`, and then the RPC server sends it as well. Only what calls our AMM or pump.fun is
+ * passed on, and only so much of it from one visitor.
+ */
 export async function POST(request: Request) {
-  const body = (await request.json().catch(() => null)) as { transaction?: unknown } | null;
+  if (isTooMuch(request, "send", ALL_MOST)) return refuse("Too much at once. Wait a minute.", 429);
+  const body = (await request.json().catch(() => null)) as { transaction?: unknown; again?: unknown } | null;
   const text = typeof body?.transaction === "string" && body.transaction.length <= MOST * 1.4 ? body.transaction : "";
+  const again = body?.again === true;
+  const bytes = Buffer.from(text, "base64");
   let programs: string[];
+  let signature: string;
   try {
-    const { message } = VersionedTransaction.deserialize(Buffer.from(text, "base64"));
+    const { message, signatures } = VersionedTransaction.deserialize(bytes);
     programs = message.compiledInstructions.map((one) => message.staticAccountKeys[one.programIdIndex]?.toBase58() ?? "");
+    signature = base58(signatures[0]);
   } catch {
     return refuse("This is no transaction.", 400);
   }
-  if (!programs.includes(JUPITER) && !programs.includes(PROGRAM.toBase58())) return refuse("This is not a swap.", 400);
+  if (!programs.some((one) => SWAPS.includes(one))) return refuse("This is not a swap.", 400);
+
+  if (!again && !isTooMuch(request, "node", NODE_MOST) && (await giveToNode(bytes))) return given({ signature, by: "node" });
   try {
-    const signature = await rpc<string>("sendTransaction", text, { encoding: "base64", preflightCommitment: "confirmed", maxRetries: 5 });
-    return fresh({ signature });
+    await rpc<string>("sendTransaction", text, { encoding: "base64", preflightCommitment: "confirmed", maxRetries: 5 });
+    return given({ signature, by: "rpc" });
   } catch (error) {
-    return refuse(error instanceof RpcError ? why(error.data ?? { message: error.message }, programs) : "The chain does not answer right now.", 422);
+    if (!(error instanceof RpcError)) return refuse("The chain does not answer right now.", 502);
+    const data = error.data ?? { message: error.message };
+    // It is in a block already. Nobody but our node had it, so our node brought it there.
+    if (/AlreadyProcessed|already been processed/i.test(JSON.stringify([data, error.message]))) return given({ signature, by: "node" });
+    const doubt = why(data, programs);
+    // Our node still has it, so it may land yet: this is no refusal.
+    return again ? given({ signature, by: "node", doubt }) : refuse(doubt, 422);
   }
 }

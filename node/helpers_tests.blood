@@ -42,6 +42,16 @@ test "an answer counts if a helper sends it with its own number, and sixteen of 
     assert h.hears(c.me, at, answer_with(tag), after(50), mut outbox)
 }
 
+test "one machine is one helper, however many keys it has" {
+    let c = client_in_a_crowd()
+    let ip = std.sys.Ipv4Addr.from_octets([203, 0, 113, 9])
+    for i in 0..c.roster.nodes.len() { c.roster.nodes[i].contact.repair = .Some(std.sys.SocketAddr.v4(ip, 8000 + i.to_u16())) }
+    let h = Helpers.new(3)
+    let outbox: Vec<Letter> = []
+    for n in 0u64..100 { h.recruit(c.me, c.roster, after(n * 50), mut outbox) }
+    assert h.want == 1 && h.all.len() == 1
+}
+
 test "nobody is asked twice between two ticks" {
     let c = client_in_a_crowd()
     let h = warm_helpers(c)

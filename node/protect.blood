@@ -1,0 +1,138 @@
+/// The cover over a QUIC packet (RFC 9001, section 5): its frames are sealed with AES-128-GCM, and its number is
+/// hidden under one block of AES.
+namespace bloodclient
+
+/// What covers the packets that go one way.
+pub struct Shield {
+    priv key: std.crypto.AesGcmKey
+    priv iv: [u8; 12]
+    priv mask: Cipher
+}
+
+/// What a sealed packet has on top of its frames.
+pub const TAG_SIZE: u64 = 16
+
+/// We write the last two bytes of every packet's number. No line of ours lives for so many packets that this
+/// could be mistaken.
+pub const NUMBER_SIZE: u64 = 2
+
+/// What the keys of the very first packets start from.
+priv const FIRST_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+    0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+]
+
+/// The key and the nonce that every Retry packet is signed with. They are public and only show that a packet
+/// was not damaged, and that its sender saw ours.
+priv const RETRY_KEY: [u8; 16] = [0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e]
+priv const RETRY_NONCE: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb]
+
+/// HKDF-Expand-Label, by which TLS 1.3 makes one secret out of another. Fills `out`.
+pub fn expand_label(secret: [u8; 32], label: str, context: [u8], mut out: [u8]) requires out.len <= 32 {
+    let info = std.bytes.Bytes.with_capacity(64)
+    info.push_u16_be(out.len.to_u16())
+    info.push_byte((label.len() + 6).to_u8())
+    info.push_str("tls13 ")
+    info.push_str(label)
+    info.push_byte(context.len().to_u8())
+    info.push_bytes(context)
+    // It only refuses more than 8,160 bytes.
+    std.crypto.hkdf_sha256_expand_into(secret, info, mut out) ?? ()
+}
+
+/// The next secret under `label`.
+pub fn next_secret(secret: [u8; 32], label: str, context: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    expand_label(secret, label, context, mut out)
+    out
+}
+
+pub fn Shield.new(secret: [u8; 32]) -> Shield {
+    let key: [u8; 16] = [0; 16]
+    let iv: [u8; 12] = [0; 12]
+    let mask: [u8; 16] = [0; 16]
+    expand_label(secret, "quic key", b"", mut key)
+    expand_label(secret, "quic iv", b"", mut iv)
+    expand_label(secret, "quic hp", b"", mut mask)
+    // It only refuses a key of another length.
+    Shield { key: std.crypto.AesGcmKey.new(key) ?? std.crypto.Wipe.wipe_blank(), iv, mask: Cipher.new(mask) }
+}
+
+/// The secrets of the first packets, the client's and the server's. They come out of the first id the client
+/// writes to, so anybody on the way can work them out: they protect from accidents, not from people.
+pub fn first_secrets(id: [u8]) -> ([u8; 32], [u8; 32]) {
+    let common = std.crypto.hkdf_sha256_extract(FIRST_SALT, id)
+    (next_secret(common, "client in", b""), next_secret(common, "server in", b""))
+}
+
+priv fn Shield.nonce(k: Shield, number: u64) -> [u8; 12] {
+    let nonce = k.iv
+    for i in 0u64..8 { nonce[11 - i] ^= ((number >> (i * 8)) & 0xff).to_u8() }
+    nonce
+}
+
+/// What hides the header of a packet, out of the sixteen bytes that start four behind its number's first one.
+priv fn Shield.mask_of(k: Shield, packet: [u8], at: u64) -> [u8; 16] requires packet.len >= 20 && at <= packet.len - 20 {
+    let sample: [u8; 16] = [0; 16]
+    for i in 0u64..16 { sample[i] = packet[at + 4 + i] }
+    k.mask.encrypt(sample)
+}
+
+priv fn hidden_bits(first: u8) -> u8 { if first >= 0x80 { 0x0f } else { 0x1f } }
+
+/// Adds a packet to `out`: `header`, which ends with the two bytes of `number`, and `frames` sealed behind it.
+pub fn Shield.seal(k: Shield, header: [u8], number: u64, frames: [u8], mut out: std.bytes.Bytes) requires header.len > NUMBER_SIZE && frames.len >= 2 {
+    let packet = std.bytes.Bytes.with_capacity(header.len() + frames.len() + TAG_SIZE)
+    packet.push_bytes(header)
+    // It only refuses what is far longer than any packet.
+    k.key.seal(k.nonce(number), header, frames, mut packet) ?? ()
+    let at = header.len() - NUMBER_SIZE
+    let mask = k.mask_of(packet, at)
+    packet.set(0, packet.byte(0) ^ (mask[0] & hidden_bits(packet.byte(0))))
+    for i in 0..NUMBER_SIZE { packet.set(at + i, packet.byte(at + i) ^ mask[1 + i]) }
+    out.push_bytes(packet)
+}
+
+/// The number a packet has when `low` are its last `size` bytes and `expected` is the one that is due.
+priv fn whole_number(low: u64, size: u64, expected: u64) -> u64 {
+    let range = 1u64 << (size * 8)
+    let near = expected - expected % range + low
+    if near + range / 2 <= expected { return near + range }
+    if near > expected + range / 2 && near >= range { return near - range }
+    near
+}
+
+/// Takes the cover off a packet whose number starts at `at`, when `expected` is the number that is due next.
+/// Gives the first byte and the number, and adds the frames to `out`. `.None` if it is not sealed with this key.
+pub fn Shield.open(k: Shield, packet: [u8], at: u64, expected: u64, mut out: std.bytes.Bytes) -> Option<(u8, u64)> {
+    if packet.len() < 20 || at == 0 || at > packet.len() - 20 { return .None }
+    let mask = k.mask_of(packet, at)
+    let first = packet[0] ^ (mask[0] & hidden_bits(packet[0]))
+    let size = (first & 3).to_u64() + 1
+    let header = std.bytes.Bytes.with_capacity(at + size)
+    header.push_byte(first)
+    header.push_bytes(packet[1..at])
+    let low: u64 = 0
+    for i in 0..size {
+        let digit = packet[at + i] ^ mask[1 + i]
+        header.push_byte(digit)
+        low = (low << 8) | digit.to_u64()
+    }
+    let number = whole_number(low, size, expected)
+    match (try k.key.open(k.nonce(number), header, packet[at + size..packet.len()], mut out)) {
+        .Ok(_) => .Some((first, number)),
+        .Err(_) => .None,
+    }
+}
+
+/// Whether a Retry packet answers the one we wrote to `id`: it ends with a seal over that id and itself.
+pub fn is_retry_for(id: [u8], packet: [u8]) -> bool {
+    if packet.len() < TAG_SIZE { return false }
+    let body = packet.len() - TAG_SIZE
+    let sealed = std.bytes.Bytes.with_capacity(1 + id.len() + body)
+    sealed.push_byte(id.len().to_u8())
+    sealed.push_bytes(id)
+    sealed.push_bytes(packet[0..body])
+    let nothing = std.bytes.Bytes.new()
+    (try std.crypto.aes_gcm_open(RETRY_KEY, RETRY_NONCE, sealed, packet[body..packet.len()], mut nothing)) is .Ok(_)
+}

@@ -153,13 +153,14 @@ test "the feed is valid JSON and never shows an address" {
     for n in 1u8..4 { meet(mut c, n) }
     c.beats.push(Beat { id: 1, rtt_us: 42_000 })
     c.second(START)
-    let live = render_live(mut c, Ledger.new(1, 50093), after(1500))
+    let live = render_live(mut c, Ledger.new(1, 50093, no_courier()), after(1500))
     let page = std.json.Cursor.new(live)
     assert page.field("nodes")?.as_u64()? == 3
     assert page.field("up")?.as_u64()? == 1
     assert page.field("beats")?.index(0)?.index(1)?.as_u64()? == 42
     assert page.field("clients")?.index(0)?.index(1)?.as_str()? == "Blood Client"
     assert page.field("versions")?.index(0)?.index(0)?.as_str()? == "0.1.0-beta.7"
+    assert page.field("courier")?.field("called")?.as_u64()? == 0 && page.field("courier")?.field("over")?.as_u64()? == 0
     let fields = page.field("sample")?.field("fields")?
     let shown: u64 = 0
     while fields.next_elem()? is .Some(field) {
@@ -174,6 +175,7 @@ test "the feed is valid JSON and never shows an address" {
 
 test "the server answers its pages and nothing else" {
     let pages = Pages { live: b"[1]".to_vec(), nodes: b"[2]".to_vec(), coins: b"[3]".to_vec() }
+    let l = Ledger.new(1, 50093, no_courier())
     for (request, status, body) in [
         ("GET /live HTTP/1.1\r\n\r\n", "200", "[1]"),
         ("GET /nodes?x=1 HTTP/1.1\r\n\r\n", "200", "[2]"),
@@ -186,7 +188,7 @@ test "the server answers its pages and nothing else" {
         ("POST /live HTTP/1.1\r\n\r\n", "405", "{}"),
         ("", "405", "{}"),
     ] {
-        let text = answer(request, pages, Coins.new(1), START).into_str()?
+        let text = answer(request, pages, mut l, START).into_str()?
         assert text.starts_with("HTTP/1.1 $status ")
         assert text.contains("Content-Length: ${body.len()}\r\n") && text.ends_with("\r\n\r\n$body")
     }

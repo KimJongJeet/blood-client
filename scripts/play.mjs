@@ -1,5 +1,6 @@
 // Opens Blood Client on this computer: the node, then the site that shows what it sees.
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { linux, ROOT } from "./wsl.mjs";
@@ -9,6 +10,8 @@ const SITE = "http://localhost:4710";
 const WEB = join(ROOT, "web");
 const NEXT = join(WEB, "node_modules", "next", "dist", "bin", "next");
 const children = [];
+/** The node takes transactions from this site only: both know the same word, a new one at every start. */
+process.env.SEND_KEY ??= randomBytes(24).toString("base64url");
 
 const answers = (url) => fetch(url, { signal: AbortSignal.timeout(1500) }).then((answer) => answer.ok, () => false);
 

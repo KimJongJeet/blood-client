@@ -1,0 +1,73 @@
+namespace bloodclient.ed25519
+
+test "it signs and judges as Blood's library does, whatever is wrong" (seed: u64) {
+    let dice = std.rand.seeded(seed + 1)
+    for n in 0u64..24 {
+        let secret: [u8; 32] = [0; 32]
+        for i in 0u64..32 { secret[i] = dice.below(256).to_u8() }
+        let text: Vec<u8> = []
+        for _ in 0..dice.below(300) { text.push(dice.below(256).to_u8()) }
+        let key = std.crypto.ed25519_public(secret)
+        let seal = sign(secret, text)
+        assert seal == std.crypto.ed25519_sign_bytes(secret, text)
+        assert check(key, text, seal) == .Valid
+        // One bit wrong in the key, in either half of the signature, or in the text.
+        let bent = key
+        let at = dice.below(32)
+        bent[at] = bent[at] ^ (1u8 << dice.below(8).to_u8())
+        assert is_alike(bent, text, seal)
+        assert check(bent, text, seal) == .Invalid
+        for half in 0u64..2 {
+            let other = seal
+            let spot = half * 32 + dice.below(32)
+            other[spot] = other[spot] ^ (1u8 << dice.below(8).to_u8())
+            assert is_alike(key, text, other)
+            assert check(key, text, other) == .Invalid
+        }
+        if text.len() > 0 {
+            let spot = dice.below(text.len())
+            text[spot] = text[spot] ^ 1
+            assert check(key, text, seal) == .Invalid
+        }
+    }
+}
+
+test "keys and points at the edges get the library's verdict" {
+    let secret: [u8; 32] = [7; 32]
+    let text: [u8; 5] = [1, 2, 3, 4, 5]
+    let good = sign(secret, text)
+    let key = std.crypto.ed25519_public(secret)
+    // All bytes alike but for the first and the last: nothing, one, the prime and what lies around it, all ones.
+    for fill in [0u8, 0xff] {
+        for first in [0u8, 1, 2, 0xec, 0xed, 0xee, 0xff] {
+            for last in [0u8, 0x7f, 0x80, 0xff] {
+                let odd: [u8; 32] = [fill; 32]
+                odd[0] = first
+                odd[31] = last
+                assert is_alike(odd, text, good)
+                let seal = good
+                for i in 0u64..32 { seal[i] = odd[i] }
+                assert is_alike(key, text, seal)
+                assert is_alike(odd, text, seal)
+                for i in 32u64..64 { seal[i] = 0 }
+                assert is_alike(odd, text, seal)
+            }
+        }
+    }
+    // The order of the group on top of the second half gives the same point, and is refused all the same.
+    let order: [u8; 32] = [0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10]
+    let twice = good
+    let carry: u32 = 0
+    for i in 0u64..32 {
+        carry += twice[32 + i].to_u32() + order[i].to_u32()
+        twice[32 + i] = (carry & 0xff).to_u8()
+        carry = carry >> 8
+    }
+    assert check(key, text, twice) == .Invalid
+    assert is_alike(key, text, twice)
+    assert check(key, text, good[0..63]) == .Invalid
+}
+
+priv fn is_alike(key: [u8; 32], text: [u8], seal: [u8]) -> bool {
+    (check(key, text, seal) == .Valid) == (std.crypto.ed25519_verify_bytes(key, text, seal) == .Valid)
+}

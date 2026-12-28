@@ -1,0 +1,348 @@
+/// The handshake of TLS 1.3 (RFC 8446) the way QUIC carries it (RFC 9001), from the client's side.
+///
+/// It offers the one set of algorithms that all of Solana's nodes know: AES-128-GCM with SHA-256, X25519 and
+/// Ed25519. Nobody vouches for a certificate here: the server has to sign with the key it shows, and we have to
+/// expect that key, or the handshake breaks off.
+namespace bloodclient
+
+/// Whose key we expect.
+@derive(Copy, Eq, Show)
+pub enum Trust {
+    /// The key of the node we call.
+    Itself,
+    /// Any key, at the address where the node's own signed record sends its transactions. Most leaders let
+    /// somebody else take them, whose key they do not name, and some make up a new key with every start.
+    Door,
+}
+
+/// Why a handshake broke off.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// A message that cannot be read, or came out of turn.
+    Garbled,
+    /// It chose something that we did not offer.
+    OtherSuite,
+    /// It does not take transactions.
+    OtherTrade,
+    /// Its certificate shows another key than the one we called.
+    OtherKey,
+    /// It cannot sign with the key it shows.
+    BadSeal,
+}
+
+/// What a message changed: nothing, the keys of the handshake are there, or the keys for everything after it.
+@derive(Copy, Eq, Show)
+pub enum Step { More, Keys, Done }
+
+/// The message that has to come next.
+@derive(Copy, Eq)
+priv enum Due { Hello, Extensions, Request, Certificate, Seal, Finish, Nothing }
+
+pub struct Handshake {
+    /// The secrets that the keys of both ways come from, first those of the handshake, then the lasting ones.
+    client: [u8; 32]
+    server: [u8; 32]
+    /// What the server says about its side of the line (RFC 9000, section 18).
+    parameters: Vec<u8>
+    /// The key in the certificate it showed.
+    shown: Option<[u8; 32]>
+    priv host: [u8; 32]
+    priv trust: Trust
+    priv half: [u8; 32]
+    priv due: Due
+    priv said: std.crypto.Sha256
+    priv root: [u8; 32]
+    priv asked: bool
+}
+
+/// The head of every message: its kind, and how long the rest is.
+pub const MESSAGE_HEAD: u64 = 4
+
+priv const HELLO: u8 = 1
+priv const HELLO_BACK: u8 = 2
+priv const MORE_EXTENSIONS: u8 = 8
+priv const CERTIFICATE: u8 = 11
+priv const CERTIFICATE_REQUEST: u8 = 13
+priv const CERTIFICATE_SEAL: u8 = 15
+priv const FINISHED: u8 = 20
+
+priv const SUPPORTED_GROUPS: u16 = 10
+priv const SIGNATURE_KINDS: u16 = 13
+priv const PROTOCOLS: u16 = 16
+priv const VERSIONS: u16 = 43
+priv const KEY_SHARE: u16 = 51
+priv const QUIC_PARAMETERS: u16 = 57
+
+priv const TLS_1_2: u16 = 0x0303
+priv const TLS_1_3: u16 = 0x0304
+priv const AES_128_GCM_SHA256: u16 = 0x1301
+priv const X25519: u16 = 0x001d
+priv const ED25519: u16 = 0x0807
+
+/// The name of the service that takes transactions, with its length before it.
+priv const SOLANA_TPU: [u8; 11] = b"\x0asolana-tpu"
+
+/// The SHA-256 of nothing.
+priv const HASH_OF_NOTHING: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+]
+
+priv fn push_extension(mut out: std.bytes.Bytes, kind: u16, inside: [u8]) {
+    out.push_u16_be(kind)
+    out.push_u16_be(inside.len().to_u16())
+    out.push_bytes(inside)
+}
+
+priv fn push_message(mut out: std.bytes.Bytes, kind: u8, inside: [u8]) {
+    out.push_byte(kind)
+    out.push_u24_be(inside.len().to_u32())
+    out.push_bytes(inside)
+}
+
+/// Starts a handshake with the node whose key is `host`. `random` and `half` have to be new and secret, and
+/// `parameters` say how our side of the line works. The second value is the message to send.
+pub fn Handshake.start(host: [u8; 32], trust: Trust, random: [u8; 32], half: [u8; 32], parameters: [u8]) -> (Handshake, Vec<u8>) {
+    let more = std.bytes.Bytes.with_capacity(256)
+    push_extension(mut more, VERSIONS, [2, 0x03, 0x04])
+    push_extension(mut more, SUPPORTED_GROUPS, [0, 2, 0x00, 0x1d])
+    push_extension(mut more, SIGNATURE_KINDS, [0, 2, 0x08, 0x07])
+    let share = std.bytes.Bytes.with_capacity(38)
+    share.push_bytes([0, 36, 0x00, 0x1d, 0, 32])
+    share.push_bytes(std.crypto.x25519_public(half))
+    push_extension(mut more, KEY_SHARE, share)
+    let trade = std.bytes.Bytes.with_capacity(13)
+    trade.push_u16_be(SOLANA_TPU.len().to_u16())
+    trade.push_bytes(SOLANA_TPU)
+    push_extension(mut more, PROTOCOLS, trade)
+    push_extension(mut more, QUIC_PARAMETERS, parameters)
+
+    let body = std.bytes.Bytes.with_capacity(320)
+    body.push_u16_be(TLS_1_2)
+    body.push_bytes(random)
+    // No session of before, one suite, no compression.
+    body.push_bytes([0, 0, 2, 0x13, 0x01, 1, 0])
+    body.push_u16_be(more.len().to_u16())
+    body.push_bytes(more)
+    let hello = std.bytes.Bytes.with_capacity(320)
+    push_message(mut hello, HELLO, body)
+    let said = std.crypto.Sha256.new()
+    said.update(hello)
+    (Handshake { client: [0; 32], server: [0; 32], parameters: [], shown: .None, host, trust, half, due: .Hello, said, root: [0; 32], asked: false }, hello.into_vec())
+}
+
+/// Whether the server's first message is still to come. That one has keys of its own.
+pub fn Handshake.is_fresh(h: Handshake) -> bool { h.due == .Hello }
+
+priv fn hash_so_far(said: std.crypto.Sha256) -> [u8; 32] {
+    let all = said
+    all.finish()
+}
+
+/// The secret of the handshake, out of the one both sides worked out.
+priv fn handshake_secret(shared: [u8; 32]) -> [u8; 32] {
+    let nothing: [u8; 32] = [0; 32]
+    std.crypto.hkdf_sha256_extract(next_secret(std.crypto.hkdf_sha256_extract(nothing, nothing), "derived", HASH_OF_NOTHING), shared)
+}
+
+/// The secret of everything after the handshake.
+priv fn lasting_secret(root: [u8; 32]) -> [u8; 32] {
+    let nothing: [u8; 32] = [0; 32]
+    std.crypto.hkdf_sha256_extract(next_secret(root, "derived", HASH_OF_NOTHING), nothing)
+}
+
+/// What a certificate's owner signs: which side it is, and all that was said.
+priv fn seal_text(side: str, hash: [u8; 32]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(130)
+    for _ in 0..64 { out.push_byte(0x20) }
+    out.push_str("TLS 1.3, $side CertificateVerify")
+    out.push_byte(0)
+    out.push_bytes(hash)
+    out
+}
+
+/// The proof that a side saw everything the other one said.
+priv fn finish_of(secret: [u8; 32], hash: [u8; 32]) -> [u8; 32] {
+    std.crypto.hmac_sha256(next_secret(secret, "finished", b""), hash)
+}
+
+/// The server's choices, as its first message names them.
+priv struct Choice { suite: u16, version: u16, group: u16, half: [u8; 32] }
+
+priv fn read_choice(body: [u8]) -> Option<Choice> {
+    let r = std.bytes.Reader.new(body)
+    if r.u16_be()? != TLS_1_2 { return .None }
+    r.skip(32)?
+    // It repeats our session, which is none.
+    if r.u8()? != 0 { return .None }
+    let out = Choice { suite: r.u16_be()?, version: 0, group: 0, half: [0; 32] }
+    if r.u8()? != 0 || r.u16_be()?.to_u64() != r.remaining() { return .None }
+    while r.remaining() > 0 {
+        let kind = r.u16_be()?
+        let size = r.u16_be()?
+        if kind == VERSIONS && size == 2 && out.version == 0 {
+            out.version = r.u16_be()?
+        } else if kind == KEY_SHARE && out.group == 0 {
+            out.group = r.u16_be()?
+            // A server that wants another group names it alone.
+            if size == 2 { continue }
+            if size != 36 || r.u16_be()? != 32 { return .None }
+            out.half = read_key(mut r)?
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// What the server says about its trade and its side of the line. An empty trade means that it named none.
+priv fn read_extensions(body: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let r = std.bytes.Reader.new(body)
+    if r.u16_be()?.to_u64() != r.remaining() { return .None }
+    let trade: Vec<u8> = []
+    let parameters: Option<Vec<u8>> = .None
+    while r.remaining() > 0 {
+        let kind = r.u16_be()?
+        let inside = r.take(r.u16_be()?.to_u64())?
+        if kind == PROTOCOLS && trade.is_empty() && inside.len() > 2 {
+            let list = std.bytes.Reader.new(inside)
+            if list.u16_be()?.to_u64() != list.remaining() { return .None }
+            trade = inside[2..inside.len()].to_vec()
+        } else if kind == QUIC_PARAMETERS && parameters is .None {
+            parameters = .Some(inside.to_vec())
+        } else if kind != SUPPORTED_GROUPS {
+            return .None
+        }
+    }
+    .Some((move trade, move parameters?))
+}
+
+/// Whether a request for our certificate takes the only kind of signature we have.
+priv fn takes_our_seal(body: [u8]) -> Option<bool> {
+    let r = std.bytes.Reader.new(body)
+    if r.u8()? != 0 || r.u16_be()?.to_u64() != r.remaining() { return .None }
+    let takes = false
+    while r.remaining() > 0 {
+        let kind = r.u16_be()?
+        let inside = r.take(r.u16_be()?.to_u64())?
+        if kind != SIGNATURE_KINDS { continue }
+        let list = std.bytes.Reader.new(inside)
+        if list.u16_be()?.to_u64() != list.remaining() { return .None }
+        while list.remaining() > 0 {
+            if list.u16_be()? == ED25519 { takes = true }
+        }
+    }
+    .Some(takes)
+}
+
+/// The key in the first certificate of a list, which is the one that has to sign.
+priv fn first_key(body: [u8]) -> Option<[u8; 32]> {
+    let r = std.bytes.Reader.new(body)
+    if r.u8()? != 0 || read_u24(mut r)? != r.remaining() { return .None }
+    let size = read_u24(mut r)?
+    let from = r.pos()
+    r.skip(size)?
+    r.skip(r.u16_be()?.to_u64())?
+    key_in_certificate(body[from..from + size])
+}
+
+priv fn read_u24(mut r: std.bytes.Reader) -> Option<u64> {
+    .Some((r.u8()?.to_u64() << 16) | r.u16_be()?.to_u64())
+}
+
+/// Takes the server's next message, whole and with its head, and writes our answer into `answer`, if there is
+/// one.
+pub fn Handshake.take(mut h: Handshake, me: Identity, message: [u8], mut answer: std.bytes.Bytes) -> Step fails { Refusal } {
+    let head = std.bytes.Reader.new(message)
+    let kind = head.u8() ?? fail Refusal.Garbled
+    if read_u24(mut head) != .Some(head.remaining()) { fail Refusal.Garbled }
+    let body = message[MESSAGE_HEAD..message.len()]
+    let hash = hash_so_far(h.said)
+    h.said.update(message)
+    match h.due {
+        .Hello => {
+            if kind != HELLO_BACK { fail Refusal.Garbled }
+            let choice = read_choice(body) ?? fail Refusal.Garbled
+            if choice.version != TLS_1_3 || choice.suite != AES_128_GCM_SHA256 || choice.group != X25519 { fail Refusal.OtherSuite }
+            // A share that makes the secret come out as nothing is refused, and so is one that is not there.
+            let shared = std.crypto.x25519_shared(h.half, choice.half) catch { _ => fail Refusal.OtherSuite }
+            h.root = handshake_secret(shared)
+            h.half = [0; 32]
+            let both = hash_so_far(h.said)
+            h.client = next_secret(h.root, "c hs traffic", both)
+            h.server = next_secret(h.root, "s hs traffic", both)
+            h.due = .Extensions
+            .Keys
+        },
+        .Extensions => {
+            if kind != MORE_EXTENSIONS { fail Refusal.Garbled }
+            let (trade, parameters) = read_extensions(body) ?? fail Refusal.Garbled
+            if !trade[0..trade.len()].eq(SOLANA_TPU) { fail Refusal.OtherTrade }
+            h.parameters = move parameters
+            h.due = .Request
+            .More
+        },
+        .Request | .Certificate => {
+            if kind == CERTIFICATE_REQUEST && h.due == .Request {
+                if !(takes_our_seal(body) ?? fail Refusal.Garbled) { fail Refusal.OtherSuite }
+                h.asked = true
+                h.due = .Certificate
+                return .More
+            }
+            if kind != CERTIFICATE { fail Refusal.Garbled }
+            let key = first_key(body) ?? fail Refusal.Garbled
+            h.shown = .Some(key)
+            if h.trust == .Itself && key != h.host { fail Refusal.OtherKey }
+            h.due = .Seal
+            .More
+        },
+        .Seal => {
+            if kind != CERTIFICATE_SEAL { fail Refusal.Garbled }
+            let r = std.bytes.Reader.new(body)
+            if r.u16_be() != .Some(ED25519) || r.u16_be() != .Some(64) || r.remaining() != 64 { fail Refusal.Garbled }
+            let key = h.shown ?? fail Refusal.BadSeal
+            if !is_signed_by(key, seal_text("server", hash), body[4..body.len()]) { fail Refusal.BadSeal }
+            h.due = .Finish
+            .More
+        },
+        .Finish => {
+            if kind != FINISHED || body.len() != 32 { fail Refusal.Garbled }
+            if !std.crypto.ct_eq(finish_of(h.server, hash), body) { fail Refusal.BadSeal }
+            let all = hash_so_far(h.said)
+            h.answer(me, mut answer)
+            let lasting = lasting_secret(h.root)
+            h.client = next_secret(lasting, "c ap traffic", all)
+            h.server = next_secret(lasting, "s ap traffic", all)
+            h.root = [0; 32]
+            h.due = .Nothing
+            .Done
+        },
+        .Nothing => fail Refusal.Garbled,
+    }
+}
+
+/// Our last words: the certificate and its seal, if the server asked for them, and that we saw everything.
+priv fn Handshake.answer(mut h: Handshake, me: Identity, mut answer: std.bytes.Bytes) {
+    if h.asked {
+        let der = own_certificate(me)
+        let list = std.bytes.Bytes.with_capacity(der.len() + 9)
+        list.push_byte(0)
+        list.push_u24_be((der.len() + 5).to_u32())
+        list.push_u24_be(der.len().to_u32())
+        list.push_bytes(der)
+        list.push_u16_be(0)
+        h.say(CERTIFICATE, list, mut answer)
+        let seal = std.bytes.Bytes.with_capacity(68)
+        seal.push_u16_be(ED25519)
+        seal.push_u16_be(64)
+        seal.push_bytes(me.sign(seal_text("client", hash_so_far(h.said))))
+        h.say(CERTIFICATE_SEAL, seal, mut answer)
+    }
+    h.say(FINISHED, finish_of(h.client, hash_so_far(h.said)), mut answer)
+}
+
+priv fn Handshake.say(mut h: Handshake, kind: u8, inside: [u8], mut answer: std.bytes.Bytes) {
+    let from = answer.len()
+    push_message(mut answer, kind, inside)
+    h.said.update(answer.view_range(from, answer.len()))
+}

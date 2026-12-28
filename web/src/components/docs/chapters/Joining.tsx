@@ -93,13 +93,14 @@ export function Joining() {
 
       <Part id="sockets">
         <Table
-          label="The three sockets of the node"
+          label="The four sockets of the node"
           head={["Socket", "Port", "Who speaks first"]}
           named={[1]}
           widths="150px 200px minmax(0,1fr)"
           rows={[
             ["Gossip, UDP", "any that is free", "We do. With GOSSIP_PORT set the node lists itself, and others may call."],
             ["Repair, UDP", "any that is free", "We do, always."],
+            ["Leaders, UDP", "any that is free", "We do, when somebody signs a swap."],
             ["Feed, TCP", "4790, this machine only", "Whoever reads the feed. PORT and HOST move it."],
           ]}
         />

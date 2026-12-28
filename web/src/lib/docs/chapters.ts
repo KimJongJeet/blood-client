@@ -23,7 +23,7 @@ export const CHAPTERS = [
     group: "Start here",
     name: "How it works",
     title: "How it works",
-    lead: "One process, one thread, three sockets. It joins gossip, pulls every block shred by shred from other nodes and verifies it. No RPC, no dependencies.",
+    lead: "One process, one thread, four sockets. It joins gossip, pulls every block shred by shred from other nodes and verifies it. No RPC, no dependencies.",
     files: ["main.blood", "client.blood", "ledger.blood"],
     parts: [
       ["machine", "The whole machine"],
@@ -46,7 +46,7 @@ export const CHAPTERS = [
       ["question", "21 bytes out"],
       ["answer", "27 bytes back"],
       ["identity", "A key made at start"],
-      ["sockets", "Three sockets, no open port"],
+      ["sockets", "Four sockets, no open port"],
     ],
     words: "entrypoint tcp shred version identity ed25519 seed nat ports client id 0xB10D clock time server ntp",
   },
@@ -212,7 +212,7 @@ export const CHAPTERS = [
       ["size", "What a large swap costs"],
       ["quote", "The price on the swap card"],
     ],
-    words: "fee swap price impact slippage jupiter quote route house quarter rounding constant product curve x y k",
+    words: "fee swap price impact slippage pump.fun pumpswap curve quote route house quarter rounding constant product curve x y k",
   },
   {
     slug: "amm-safety",

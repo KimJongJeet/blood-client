@@ -35,7 +35,7 @@ export function Strip({ launches }: { launches: Launches | null }) {
   const figures = [
     [launches && launches.minute > 0 ? String(launches.minute) : "-", "new in a minute"],
     [launches && launches.late > 0 ? `${(launches.late / 1000).toFixed(1)} s` : "-", "behind the block"],
-    [launches ? launches.coins.length.toLocaleString("en-US") : "-", "watched"],
+    [launches ? launches.coins.length.toLocaleString("en-US") : "-", "followed"],
     [sol === null ? "-" : `$${sol.toFixed(2)}`, "SOL"],
   ];
   return (
@@ -50,9 +50,9 @@ export function Strip({ launches }: { launches: Launches | null }) {
         </div>
         <dl ref={words} className="flex items-center gap-x-7 max-lg:w-full max-lg:justify-between max-lg:gap-x-2 xl:gap-x-10">
           {figures.map(([figure, what]) => (
-            <div key={what} className={`flex flex-col-reverse whitespace-nowrap ${what === "watched" ? "lg:max-xl:hidden" : ""}`}>
-              <dt className="mt-1 text-[13px] leading-[1.2] tracking-[-0.01em] text-white/65">{what === "watched" && <span className="max-sm:hidden">coins </span>}{what}</dt>
-              <dd className="figures text-[19px] sm:text-[23px]">{figure}</dd>
+            <div key={what} className={`flex flex-col-reverse whitespace-nowrap ${what === "followed" ? "lg:max-xl:hidden" : ""}`}>
+              <dt className="mt-1 text-[13px] leading-[1.2] tracking-[-0.01em] text-white/65">{what === "followed" && <span className="max-sm:hidden">coins </span>}{what}</dt>
+              <dd className="figures min-w-[3.25em] text-[19px] sm:text-[23px]">{figure}</dd>
             </div>
           ))}
         </dl>

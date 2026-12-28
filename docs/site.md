@@ -24,7 +24,8 @@ All of them are optional. They go into `web/.env.local`, which git ignores. [`we
 | Setting | What it is for |
 |---|---|
 | `NODE_URL` | The node to read, `http://127.0.0.1:4790` unless set |
-| `RPC_URL` | An RPC for wallets, pools and swaps |
+| `RPC_URL` | An RPC for balances, pools, and whether a swap went through |
+| `SEND_KEY` | The one the node was started with. Then swaps go to the leader through it. Without one the RPC sends them |
 | `HELIUS_API_KEY` | A key of Helius, used when `RPC_URL` is not set |
 | `COIN` | Another coin to show in the place of the project's own, to try things out |
 | `HEART_URL` | The service behind `/bank`, which is not in this repository |
@@ -78,14 +79,19 @@ The browser never talks to the node or to the RPC. That keeps the RPC's key on t
 | `/api/tokens/[mint]` | Name, decimals and price of one token. What the market data does not know is read from the mint | 15 s |
 | `/api/pools` | Every pool of the AMM, read from the chain | 5 s |
 | `/api/pools/[address]` | One pool, for whoever is trading in it | 1 s |
+| `/api/curve/[mint]` | A coin of pump.fun, with all that the browser needs to work out a swap to the last unit and to build it | 1 s |
 | `/api/wallet/[address]` | What a wallet holds | Never |
 | `/api/blockhash` | A blockhash to sign with, and the rent of a new pool | Never |
-| `/api/send` | Sends a signed transaction. It only takes one that has a swap or a call of the AMM in it | Never |
+| `/api/send` | Hands a signed transaction to our node, or to the RPC if the node does not take it. Only one that calls this AMM or pump.fun, and only so many a minute from one visitor | Never |
 | `/api/tx/[signature]` | Whether a transaction is pending, done, or failed and why | Never |
 
 [`lib/node.ts`](../web/src/lib/node.ts) asks the node. It asks for `/live`, `/nodes` and `/coins` only as often as the table says, and keeps the last good answer of each, so a restart of the node does not empty the page. [`lib/rpc.ts`](../web/src/lib/rpc.ts) asks the chain.
 
 What a swap brings in one of our own pools is worked out in the browser. `lib/curve.ts` has the formulas of `amm/curve.blood`, so a change to one needs the same change in the other.
+
+For coins of pump.fun the site goes to pump.fun's own programs, to the curve or to the pool behind it. [`lib/pump.ts`](../web/src/lib/pump.ts) works out what a swap brings, with every rounding as those programs do it, and [`lib/pump-trade.ts`](../web/src/lib/pump-trade.ts) builds the instruction. [`lib/quote.ts`](../web/src/lib/quote.ts) takes the better of the two ways.
+
+Once it is signed, [`lib/journey.ts`](../web/src/lib/journey.ts) follows it. The node gets it first. If it is not in a block after four seconds, the RPC sends it as well: the same signature lands only once. Whether it went through is always the RPC's word, because the node reads transactions and does not run them.
 
 ## Pictures in large pixels
 
@@ -113,6 +119,8 @@ The node finds these by itself, in the blocks:
 It follows 2,000 coins. A "buy" is one that was sent. The node does not run transactions yet, so it cannot say whether it went through.
 
 Price, volume, holders and trades still come from outside, from public market data. The visitor's browser asks for them directly, and they do not pass through our server. They are to be replaced by the node's own numbers once it has replay. Until then, do not present one of them as something the node read. If you add a figure, make sure the reader can tell which of the two it is.
+
+The list has a tab with the coins you gave a star. They stay in your browser. Its other tabs, sorting and filters stand in the address, so a link shows the same list.
 
 ## The screener's own address
 

@@ -12,7 +12,7 @@ pub fn Identity.from_seed(seed: [u8; 32]) -> Identity {
 }
 
 pub fn Identity.sign(me: Identity, message: [u8]) -> [u8; 64] {
-    std.crypto.ed25519_sign_bytes(me.seed, message)
+    bloodclient.ed25519.sign(me.seed, message)
 }
 
 /// An incoming packet. Records are read one by one from `at`; pings and pongs are already checked

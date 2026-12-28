@@ -6,8 +6,10 @@ import { FRAMES, type Frame } from "@/lib/market";
 
 // Which part of the table somebody looks at: tab, time frame, order and filters. All of it stands in the address of the page.
 
-export const TABS = [["new", "New"], ["active", "Most active"], ["gainers", "Gainers"], ["volume", "Top volume"], ["bonding", "About to bond"], ["bonded", "Bonded"], ["trending", "Trending"]] as const;
+export const TABS = [["new", "New"], ["active", "Most active"], ["gainers", "Gainers"], ["volume", "Top volume"], ["bonding", "About to bond"], ["bonded", "Bonded"], ["trending", "Trending"], ["watchlist", "Watchlist"]] as const;
 export type Tab = (typeof TABS)[number][0];
+/** Whether a tab has only coins that our node saw being made, and the columns that it fills. */
+export const isOurs = (tab: Tab) => tab !== "trending" && tab !== "watchlist";
 
 export const SORTS = ["age", "beats", "named", "price", "txs", "volume", "traders", ...FRAMES, "liquidity", "cap", "holders", "top", "dev", "curve"] as const;
 export type Sort = (typeof SORTS)[number];
@@ -23,14 +25,14 @@ export type Switch = (typeof SWITCHES)[number];
 /** `sort` is null as long as the tab's own order holds, `up` puts the smallest figure first. */
 export type View = { tab: Tab; frame: Frame; sort: Sort | null; up: boolean; bounds: Partial<Record<Range, Bounds>> } & Record<Switch, boolean>;
 
-/** The order a tab starts with. Trending keeps the one it comes in. */
+/** The order a tab starts with. Trending and the watchlist keep the one they come in. */
 export function orderOf({ tab, frame, sort, up }: View): { sort: Sort; up: boolean } | null {
   if (sort) return { sort, up };
   if (tab === "new") return { sort: "age", up: true };
   if (tab === "active") return { sort: "beats", up: false };
   if (tab === "gainers") return { sort: frame, up: false };
   if (tab === "volume") return { sort: "volume", up: false };
-  return tab === "trending" ? null : { sort: "curve", up: false };
+  return isOurs(tab) ? { sort: "curve", up: false } : null;
 }
 
 export const isFiltered = (view: View) => Object.keys(view.bounds).length > 0 || SWITCHES.some((one) => view[one]);

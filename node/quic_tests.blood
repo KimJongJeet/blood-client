@@ -1,0 +1,531 @@
+namespace bloodclient
+
+test "numbers of every length come back" {
+    for n in [0u64, 1, 63, 64, 16383, 16384, 1_073_741_823, 1_073_741_824, 4_611_686_018_427_387_903] {
+        let out = std.bytes.Bytes.new()
+        push_vint(mut out, n)
+        let r = std.bytes.Reader.new(out)
+        assert read_vint(mut r) == .Some(n) && r.remaining() == 0
+    }
+    // The examples of RFC 9000, appendix A.1.
+    for (text, want) in [("c2197c5eff14e88c", 151_288_809_941_952_652u64), ("9d7f3e7d", 494_878_333), ("7bbd", 15293), ("25", 37), ("4025", 37)] {
+        let bytes = hex(text)?
+        let r = std.bytes.Reader.new(bytes)
+        assert read_vint(mut r) == .Some(want)
+    }
+}
+
+/// A leader's side of a line, as plain as it gets. It answers whatever it can read and says everything again
+/// that may have got lost.
+struct Booth {
+    host: u8
+    shown: Vec<u8>
+    allows: Vec<u8>
+    wants_token: bool
+    id: Vec<u8>
+    called: Vec<u8>
+    first_called: Vec<u8>
+    caller: Vec<u8>
+    read: Vec<Shield>
+    write: Vec<Shield>
+    seen: Vec<Spans>
+    next: Vec<u64>
+    talk: Vec<Vec<u8>>
+    placed: Vec<Spans>
+    answer: Option<Answer>
+    flight: Vec<u8>
+    parcels: Vec<Vec<u8>>
+    whole: Vec<bool>
+    extra: Vec<u8>
+    broken_off: Vec<(u64, u64)>
+    echo: Vec<u8>
+    bye: Option<u64>
+}
+
+/// Lets eight parcels in, of up to 1232 bytes each.
+priv const GENEROUS: [u8; 12] = b"\x04\x02\x67\x10\x07\x02\x44\xd0\x09\x02\x40\x08"
+
+fn Booth.new(host: u8, shown: [u8], allows: [u8], wants_token: bool) -> Booth {
+    Booth {
+        host, shown: shown.to_vec(), allows: allows.to_vec(), wants_token, id: b"BOOTHID1".to_vec(), called: [], first_called: [], caller: []
+        read: [], write: [], seen: [Spans.new(), Spans.new(), Spans.new()], next: [0, 0, 0], talk: [[], []], placed: [Spans.new(), Spans.new()]
+        answer: .None, flight: [], parcels: [], whole: [], extra: [], broken_off: [], echo: [], bye: .None
+    }
+}
+
+/// Whether the client's half of the handshake is in and right.
+priv fn Booth.is_sure(b: Booth, me: Identity) -> bool {
+    let .Some(a) = b.answer else { return false }
+    let talk = b.talk[1][0..b.talk[1].len()]
+    if b.placed[1].list.len() != 1 || b.placed[1].list[0] != (0, talk.len()) { return false }
+    let shown = MESSAGE_HEAD + 9 + own_certificate(me).len()
+    let end = shown + MESSAGE_HEAD + 68
+    if talk.len() != end + MESSAGE_HEAD + 32 || first_key(talk[MESSAGE_HEAD..shown]) != .Some(me.key) { return false }
+    let said = a.said
+    said.update(talk[0..shown])
+    if !is_signed_by(me.key, seal_text("client", hash_so_far(said)), talk[end - 64..end]) { return false }
+    said.update(talk[shown..end])
+    finish_of(a.client, hash_so_far(said)).eq(key_of(talk[end + MESSAGE_HEAD..talk.len()]))
+}
+
+priv fn put(mut into: Vec<u8>, from: u64, bytes: [u8]) {
+    while into.len() < from + bytes.len() { into.push(0) }
+    for i in 0..bytes.len() { into[from + i] = bytes[i] }
+}
+
+/// Reads the frames of a client, and says whether they ask for an answer. `.None` if a client may not say it.
+priv fn Booth.read_frames(mut b: Booth, level: u64, frames: [u8]) -> Option<bool> {
+    let r = std.bytes.Reader.new(frames)
+    let asks = false
+    while r.remaining() > 0 {
+        let kind = read_vint(mut r)?
+        if kind == 0 { continue }
+        if kind == 0x02 {
+            let largest = read_vint(mut r)?
+            read_vint(mut r)?
+            let more = read_vint(mut r)?
+            let low = largest - read_vint(mut r)?
+            if largest >= b.next[level] { return .None }
+            for _ in 0..more {
+                low -= read_vint(mut r)? + 2
+                low -= read_vint(mut r)?
+            }
+            continue
+        }
+        if kind == 0x1c || kind == 0x1d {
+            b.bye = read_vint(mut r)
+            return .Some(false)
+        }
+        asks = true
+        if kind == 0x01 { continue }
+        if kind == 0x1b {
+            b.echo = r.take(8)?.to_vec()
+        } else if kind == 0x04 && level == 2 {
+            let id = read_vint(mut r)?
+            if id % 4 != 2 || read_vint(mut r)? != 0 { return .None }
+            b.broken_off.push((id / 4, read_vint(mut r)?))
+        } else if kind == 0x06 && level < 2 {
+            let from = read_vint(mut r)?
+            let size = read_vint(mut r)?
+            put(mut b.talk[level], from, r.take(size)?)
+            b.placed[level].add(from, from + size)
+        } else if (kind == 0x0e || kind == 0x0f) && level == 2 {
+            let id = read_vint(mut r)?
+            let from = read_vint(mut r)?
+            let size = read_vint(mut r)?
+            if id % 4 != 2 || id / 4 > 100 { return .None }
+            while b.parcels.len() <= id / 4 {
+                b.parcels.push([])
+                b.whole.push(false)
+            }
+            put(mut b.parcels[id / 4], from, r.take(size)?)
+            if kind == 0x0f { b.whole[id / 4] = true }
+        } else {
+            return .None
+        }
+    }
+    .Some(asks)
+}
+
+priv fn Booth.seal(mut b: Booth, level: u64, frames: [u8], mut out: std.bytes.Bytes) {
+    let front = std.bytes.Bytes.new()
+    if level == 2 {
+        front.push_byte(0x41)
+        front.push_bytes(b.caller)
+    } else {
+        front.push_byte(if level == 0 { 0xc1 } else { 0xe1 })
+        front.push_u32_be(1)
+        for id in [b.caller.clone(), b.id.clone()] {
+            front.push_byte(id.len().to_u8())
+            front.push_bytes(id)
+        }
+        if level == 0 { front.push_byte(0) }
+        push_vint(mut front, frames.len() + 18)
+    }
+    front.push_u16_be(b.next[level].to_u16())
+    b.write[level].seal(front, b.next[level], frames, mut out)
+    b.next[level] += 1
+}
+
+/// What the booth sends back for a datagram. `me` is who it expects to call.
+fn Booth.on_datagram(mut b: Booth, me: Identity, datagram: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let asked: [bool; 3] = [false; 3]
+    let at: u64 = 0
+    while at < datagram.len() {
+        let packet = datagram[at..datagram.len()]
+        let r = std.bytes.Reader.new(packet)
+        let first = r.u8() ?? 0
+        let (level, size): (u64, u64) = (2, packet.len())
+        if first >= 0x80 {
+            level = if (first >> 4) & 3 == 0 { 0 } else { 1 }
+            if r.u32_be() != .Some(1) { return out }
+            let called = (r.take((r.u8() ?? 0).to_u64()) ?? b"").to_vec()
+            let caller = (r.take((r.u8() ?? 0).to_u64()) ?? b"").to_vec()
+            if level == 0 {
+                if datagram.len() != DATAGRAM { return out }
+                let token = (r.take(read_vint(mut r) ?? 0) ?? b"").to_vec()
+                if b.wants_token && token.is_empty() {
+                    b.first_called = called.clone()
+                    let sealed = std.bytes.Bytes.new()
+                    sealed.push_byte(called.len().to_u8())
+                    sealed.push_bytes(called)
+                    let from = sealed.len()
+                    sealed.push_bytes(b"\xf0\x00\x00\x00\x01\x08")
+                    sealed.push_bytes(caller)
+                    sealed.push_bytes(b"\x05RETRYa token of ours")
+                    let retry = std.bytes.Bytes.new()
+                    retry.push_bytes(sealed.view_range(from, sealed.len()))
+                    std.crypto.aes_gcm_seal(RETRY_KEY, RETRY_NONCE, sealed, b"", mut retry) ?? ()
+                    out.push(retry.into_vec())
+                    return out
+                }
+                assert !b.wants_token || token[0..token.len()].eq(b"a token of ours")
+                if b.read.is_empty() {
+                    let (client, server) = first_secrets(called)
+                    b.read.push(Shield.new(client))
+                    b.write.push(Shield.new(server))
+                    b.called = move called
+                    b.caller = move caller
+                }
+            }
+            size = (read_vint(mut r) ?? 0)
+            size += r.pos()
+        } else {
+            r.skip(8) ?? ()
+        }
+        at += size
+        if at > datagram.len() { return out }
+        if level >= b.read.len() { continue }
+        let frames = std.bytes.Bytes.new()
+        let due = if b.seen[level].list.is_empty() { 0 } else { b.seen[level].list[b.seen[level].list.len() - 1].1 }
+        let .Some((_, number)) = b.read[level].open(packet[0..size], r.pos(), due, mut frames) else { continue }
+        b.seen[level].add(number, number + 1)
+        let asks = b.read_frames(level, frames)
+        assert asks is .Some(_)
+        if asks == .Some(true) { asked[level] = true }
+    }
+    if b.bye is .Some(_) { return out }
+    if b.answer is .None && !b.talk[0].is_empty() {
+        let terms = std.bytes.Bytes.new()
+        for (kind, id) in [(0u8, if b.wants_token { b.first_called.clone() } else { b.called.clone() }), (0x0f, b.id.clone())] {
+            terms.push_bytes([kind, id.len().to_u8()])
+            terms.push_bytes(id)
+        }
+        if b.wants_token { terms.push_bytes(b"\x10\x05RETRY") }
+        terms.push_bytes(b.allows)
+        let a = answer_to(b.talk[0], identity(b.host), b.shown, terms, SOLANA_TPU, true)
+        for message in a.rest { b.flight.append_copy(message) }
+        b.read.push(Shield.new(a.client))
+        b.write.push(Shield.new(a.server))
+        let lasting = lasting_secret(a.root)
+        b.read.push(Shield.new(next_secret(lasting, "c ap traffic", hash_so_far(a.said))))
+        b.write.push(Shield.new(next_secret(lasting, "s ap traffic", hash_so_far(a.said))))
+        b.answer = .Some(move a)
+    }
+    let sure = b.is_sure(me)
+    for level in 0u64..3 {
+        if !asked[level] { continue }
+        let frames = std.bytes.Bytes.new()
+        push_answer(mut frames, b.seen[level])
+        let letter = std.bytes.Bytes.new()
+        if level == 0 {
+            let back: Vec<u8> = if b.answer is .Some(a) { a.back.clone() } else { [] }
+            frames.push_byte(0x06)
+            push_vint(mut frames, 0)
+            push_vint(mut frames, back.len())
+            frames.push_bytes(back)
+            b.seal(0, frames, mut letter)
+        } else if level == 1 {
+            b.seal(1, frames, mut letter)
+        } else if sure {
+            frames.push_byte(0x1e)
+            frames.push_bytes(b.extra)
+            b.seal(2, frames, mut letter)
+        }
+        if level < 2 && !sure {
+            // The rest of the handshake in three pieces, the first of them behind the hello.
+            let third = b.flight.len() / 3 + 1
+            for i in 0u64..3 {
+                let (from, to) = (i * third, std.num.min((i + 1) * third, b.flight.len()))
+                let piece = std.bytes.Bytes.new()
+                piece.push_byte(0x06)
+                push_vint(mut piece, from)
+                push_vint(mut piece, to - from)
+                piece.push_bytes(b.flight[from..to])
+                b.seal(1, piece, mut letter)
+                out.push(letter.view_of().to_vec())
+                letter.clear()
+            }
+        } else if level == 1 && sure {
+            b.seal(2, b"\x1e\x00", mut letter)
+        }
+        if !letter.is_empty() { out.push(letter.view_of().to_vec()) }
+    }
+    out
+}
+
+/// A road of ten milliseconds each way that loses some datagrams, counted over both ways.
+priv struct Road {
+    back: Vec<(u64, Vec<u8>)>
+    there: Vec<(u64, Vec<u8>)>
+    count: u64
+    lost: Vec<u64>
+    longest: u64
+    /// How many milliseconds more than another one a datagram may take, and whether it comes twice, first with a
+    /// bit turned over.
+    dice: std.rand.Rng
+    spread: u64
+    twice: bool
+}
+
+priv fn Road.new(lost: Vec<u64>) -> Road { Road { back: [], there: [], count: 0, lost: lost.clone(), longest: 0, dice: std.rand.seeded(1), spread: 0, twice: false } }
+
+/// Puts a datagram on the road to one of the two.
+priv fn Road.send(mut road: Road, to_booth: bool, now: u64, datagram: [u8]) {
+    if !road.lost.contains(road.count) {
+        for copy in 0u64..if road.twice { 2u64 } else { 1 } {
+            let late = if road.spread == 0 { 0 } else { road.dice.below(road.spread) * 1_000_000 }
+            let bytes = datagram.to_vec()
+            // The version of a packet stays: with another one nobody reads on.
+            if copy == 0 && road.twice { bytes[5 + road.dice.below(bytes.len() - 5)] ^= 1 << road.dice.below(8).to_u8() }
+            if to_booth { road.there.push((now + ONE_WAY + late, move bytes)) } else { road.back.push((now + ONE_WAY + late, move bytes)) }
+        }
+    }
+    road.count += 1
+}
+
+priv const ONE_WAY: u64 = 10_000_000
+
+/// Lets a line and a booth talk until `end`, in steps of a millisecond. Says when the first parcel was whole.
+priv fn Road.run(mut road: Road, mut l: Line, mut b: Booth, from: u64, end: u64) -> u64 {
+    let whole_at: u64 = 0
+    let now = from
+    while now < end {
+        for (at, datagram) in std.mem.take(mut road.there) {
+            if at > now {
+                road.there.push((at, datagram.clone()))
+                continue
+            }
+            for reply in b.on_datagram(identity(1), datagram) {
+                road.send(false, now, reply)
+            }
+            if whole_at == 0 && !b.whole.is_empty() && b.whole[0] { whole_at = now }
+        }
+        for (at, datagram) in std.mem.take(mut road.back) {
+            if at <= now { l.on_datagram(identity(1), datagram, now) } else { road.back.push((at, datagram.clone())) }
+        }
+        l.tick(now)
+        let letters: Vec<Letter> = []
+        l.speak(now, mut letters)
+        for letter in letters {
+            road.longest = std.num.max(road.longest, letter.body.len())
+            road.send(true, now, letter.body)
+        }
+        now += 1_000_000
+    }
+    whole_at
+}
+
+priv fn call_to(host: Identity) -> Line { Line.call(address(7), host.key, .Itself, [3; 32], 2 * ONE_WAY, 0) }
+
+priv fn parcel(size: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..size { out.push(((i * 31) & 0xff).to_u8() ^ seed) }
+    out
+}
+
+test "a transaction reaches the leader right behind the handshake" {
+    let host = identity(2)
+    for wants_token in [false, true] {
+        let l = call_to(host)
+        let b = Booth.new(2, own_certificate(host), GENEROUS, wants_token)
+        assert l.give(parcel(200, 1)) == 0 && l.give(parcel(1232, 2)) == 1
+        let road = Road.new([])
+        let whole_at = road.run(mut l, mut b, 0, 400_000_000)
+        // One way there with the first hello, one back with the answer, and one there with the transaction.
+        assert whole_at == if wants_token { 5 * ONE_WAY } else { 3 * ONE_WAY }
+        assert l.state == .Open && l.open_at == whole_at - ONE_WAY && b.is_sure(identity(1))
+        assert b.parcels[0] == parcel(200, 1) && b.parcels[1] == parcel(1232, 2) && b.whole.eq([true, true])
+        assert l.has_arrived(0) && l.has_arrived(1) && l.confirmed && road.longest <= DATAGRAM
+        // One that comes later takes one way. Then the line is quiet, and ends with a good-bye.
+        assert l.give(parcel(700, 3)) == 2
+        let count = road.count
+        road.run(mut l, mut b, 400_000_000, 500_000_000)
+        assert b.parcels[2] == parcel(700, 3) && l.has_arrived(2) && road.count <= count + 4
+        l.hang_up()
+        road.run(mut l, mut b, 500_000_000, 600_000_000)
+        assert b.bye == .Some(0) && l.state == .Over { how: .Done } && road.count <= count + 6
+    }
+}
+
+/// Hands two parcels over a road and says how the line stands after a second and a half.
+priv fn hand_over(mut road: Road, wants_token: bool) -> bool {
+    let host = identity(2)
+    let l = call_to(host)
+    let b = Booth.new(2, own_certificate(host), GENEROUS, wants_token)
+    l.give(parcel(200, 1))
+    l.give(parcel(1232, 2))
+    road.run(mut l, mut b, 0, 1_500_000_000)
+    l.state == .Open && l.confirmed && l.has_arrived(0) && l.has_arrived(1) && b.parcels[0] == parcel(200, 1) && b.parcels[1] == parcel(1232, 2)
+}
+
+test "whatever gets lost on the road, the transactions arrive" {
+    for wants_token in [false, true] {
+        let road = Road.new([])
+        assert hand_over(mut road, wants_token)
+        let count = road.count
+        let none: Vec<u64> = []
+        assert count < 24
+        for n in 0..count {
+            for others in [none.clone(), [n + 1], [n + 1, n + 2, n + 3], [n + 2, n + 5]] {
+                let lost = others.clone()
+                lost.push(n)
+                let road = Road.new(lost)
+                assert hand_over(mut road, wants_token)
+            }
+        }
+    }
+}
+
+test "datagrams that come late, twice or damaged do no harm" (seed: u64) {
+    let road = Road.new([])
+    road.dice = std.rand.seeded(seed + 1)
+    road.spread = 25
+    road.twice = true
+    assert hand_over(mut road, seed % 2 == 1)
+}
+
+test "somebody else at the leader's address gets nothing" {
+    // Another key, the leader's certificate in the wrong hands, and a line that lets anybody open the door.
+    for (shown, trust, want) in [
+        (identity(3), Trust.Itself, State.Over { how: .Refused { why: .OtherKey } }),
+        (identity(2), .Itself, .Over { how: .Refused { why: .BadSeal } }),
+        (identity(2), .Door, .Over { how: .Refused { why: .BadSeal } }),
+        (identity(3), .Door, .Open),
+    ] {
+        let l = Line.call(address(7), identity(2).key, trust, [3; 32], 2 * ONE_WAY, 0)
+        let b = Booth.new(3, own_certificate(shown), GENEROUS, false)
+        l.give(parcel(200, 1))
+        let road = Road.new([])
+        road.run(mut l, mut b, 0, 300_000_000)
+        assert l.state == want && l.shown() == .Some(shown.key)
+        assert b.parcels.is_empty() == (want != .Open) && (b.bye == .Some(TLS_ALERT)) == (want != .Open)
+    }
+}
+
+test "a leader who denies that anything arrives is left alone" {
+    let l = call_to(identity(2))
+    let b = Booth.new(2, own_certificate(identity(2)), GENEROUS, false)
+    let road = Road.new([])
+    road.run(mut l, mut b, 0, 200_000_000)
+    assert l.state == .Open
+    l.give(parcel(1232, 1))
+    let sent: Vec<Letter> = []
+    for ms in 200u64..2000 {
+        let now = ms * 1_000_000
+        l.speak(now, mut sent)
+        // A ping draws a bare answer out of us, and nothing but that one has arrived.
+        let letter = std.bytes.Bytes.new()
+        b.seal(2, b"\x01\x00\x00\x00", mut letter)
+        l.on_datagram(identity(1), letter, now)
+        l.speak(now, mut sent)
+        let answer = std.bytes.Bytes.new()
+        answer.push_byte(0x02)
+        push_vint(mut answer, l.spaces[AT_LAST].next - 1)
+        for _ in 0..3 { push_vint(mut answer, 0) }
+        letter.clear()
+        b.seal(2, answer, mut letter)
+        l.on_datagram(identity(1), letter, now)
+    }
+    let data: u64 = 0
+    for letter in sent { if letter.body.len() > 200 { data += 1 } }
+    assert l.state == .Over { how: .Silent } && data > 100 && data <= LOST_MAX + 4
+}
+
+test "nobody there means a few calls and then silence" {
+    let l = call_to(identity(2))
+    l.give(parcel(200, 1))
+    let sent: Vec<Letter> = []
+    for ms in 0u64..2100 {
+        l.tick(ms * 1_000_000)
+        l.speak(ms * 1_000_000, mut sent)
+    }
+    assert l.state == .Over { how: .Silent } && sent.len() >= 4 && sent.len() <= 8
+    for letter in sent { assert letter.body.len() == DATAGRAM }
+}
+
+test "a leader's limits hold until it lifts them" {
+    let host = identity(2)
+    let l = call_to(host)
+    // One stream, 1232 bytes for each, 1500 for all.
+    let b = Booth.new(2, own_certificate(host), b"\x04\x02\x45\xdc\x07\x02\x44\xd0\x09\x01\x01", false)
+    for i in 0u8..3 { l.give(parcel(700, i)) }
+    let road = Road.new([])
+    road.run(mut l, mut b, 0, 200_000_000)
+    assert l.has_arrived(0) && !l.has_arrived(1) && b.parcels.len() == 1
+    // More streams first: the third does not fit into the bytes for all of them.
+    b.extra = b"\x13\x40\x64".to_vec()
+    l.keep(6_000_000_000)
+    road.run(mut l, mut b, 6_000_000_000, 6_200_000_000)
+    assert l.has_arrived(1) && !l.has_arrived(2) && b.parcels.len() == 2
+    b.extra = b"\x10\x80\x01\x00\x00".to_vec()
+    l.keep(12_000_000_000)
+    road.run(mut l, mut b, 12_000_000_000, 12_200_000_000)
+    assert l.has_arrived(2)
+    // It does not want the next one, asks whether we are here, and hands out names that we do not need.
+    l.give(parcel(900, 9))
+    b.extra = b"\x05\x0e\x00\x1aquestion\x18\x01\x00\x04name0123456789abcdef".to_vec()
+    road.run(mut l, mut b, 12_200_000_000, 12_600_000_000)
+    // What it broke off is as long as what it sent of it.
+    assert l.state == .Open && l.parcels[3].refused && b.broken_off[0] == (3, 900) && b.echo == b"question".to_vec()
+    b.extra = b"\x1d\x04\x00".to_vec()
+    l.keep(18_000_000_000)
+    road.run(mut l, mut b, 18_000_000_000, 18_200_000_000)
+    assert l.state == .Over { how: .HungUp { code: 4 } }
+}
+
+test "whatever is in a packet, reading it ends" (seed: u64) {
+    let dice = std.rand.seeded(seed + 77)
+    let kinds: [u8; 14] = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0x10, 0x11, 0x13, 0x18, 0x1a, 0x1e]
+    let ended: u64 = 0
+    for _ in 0..60 {
+        // Under the first keys, which everybody on the road can work out, and under the last ones.
+        let host = identity(2)
+        let l = call_to(host)
+        l.give(parcel(1232, 1))
+        let noise: Vec<u8> = []
+        let top: u64 = if dice.below(2) == 0 { 2 } else { 256 }
+        for _ in 0..1 + dice.below(3) {
+            noise.push(kinds[dice.below(14)])
+            for _ in 0..1 + dice.below(12) { noise.push(dice.below(top).to_u8()) }
+        }
+        if dice.below(2) == 0 {
+            let out: Vec<Letter> = []
+            l.speak(0, mut out)
+            let packet = std.bytes.Bytes.new()
+            let front = std.bytes.Bytes.new()
+            front.push_bytes(b"\xc1\x00\x00\x00\x01\x08")
+            front.push_bytes(l.ours)
+            front.push_bytes(b"\x04abcd\x00")
+            push_vint(mut front, noise.len() + 18)
+            front.push_u16_be(0)
+            let (_, server) = first_secrets(l.called)
+            Shield.new(server).seal(front, 0, noise, mut packet)
+            l.on_datagram(identity(1), packet, 1_000_000)
+        } else {
+            let b = Booth.new(2, own_certificate(host), GENEROUS, false)
+            b.extra = noise.clone()
+            let road = Road.new([])
+            road.run(mut l, mut b, 0, 150_000_000)
+        }
+        for ms in 200u64..230 {
+            let out: Vec<Letter> = []
+            l.tick(ms * 1_000_000)
+            l.speak(ms * 1_000_000, mut out)
+            for letter in out { assert letter.body.len() <= PACKET_MAX }
+        }
+        if l.is_over() { ended += 1 }
+    }
+    assert ended > 10 && ended < 60
+}

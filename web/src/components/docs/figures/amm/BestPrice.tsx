@@ -4,13 +4,13 @@ import { Flow } from "../../Flow";
 export function BestPrice() {
   return (
     <Flow
-      label="Your amount is priced by our own pools and by Jupiter. The better offer goes to your wallet, and from there to Solana."
+      label="Your amount is priced by our own pools and by the coin's place on pump.fun. The better offer goes to your wallet, and from there to Solana."
       wide={{
         size: [696, 254],
         boxes: [
           { at: [0, 84], size: [120, 84], title: "Amount", lines: ["and slippage"] },
           { at: [184, 4], size: [172, 104], title: "Our pools", lines: ["the same formula,", "in your browser"] },
-          { at: [184, 146], size: [172, 104], title: "Jupiter", lines: ["every other pool,", "its best route"] },
+          { at: [184, 146], size: [172, 104], title: "pump.fun", lines: ["the coin's curve", "or its pool"] },
           { at: [420, 74], size: [118, 104], title: "The better", lines: ["what brings", "you more"], look: "heart" },
           { at: [592, 84], size: [102, 84], title: "Wallet", lines: ["signs"] },
         ],
@@ -27,7 +27,7 @@ export function BestPrice() {
         boxes: [
           { at: [92, 2], size: [160, 74], title: "Amount", lines: ["and slippage"] },
           { at: [0, 124], size: [162, 98], title: "Our pools", lines: ["the same formula,", "in your browser"] },
-          { at: [181, 124], size: [162, 98], title: "Jupiter", lines: ["every other pool,", "its best route"] },
+          { at: [181, 124], size: [162, 98], title: "pump.fun", lines: ["the coin's curve", "or its pool"] },
           { at: [92, 270], size: [160, 82], title: "The better", lines: ["brings you more"], look: "heart" },
           { at: [92, 392], size: [160, 74], title: "Wallet", lines: ["signs"] },
         ],

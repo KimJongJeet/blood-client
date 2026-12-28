@@ -30,6 +30,8 @@ export type Bank = {
   bought: number;
   /** Coins the wallet holds. */
   held: number;
+  /** Coins of the bank that lie in a lock, which part of all coins that is, and the page that shows it. The site's server adds it. */
+  locked?: { coins: number; share: number; page: string };
   /** Paid for the node. */
   node: number;
   /** The next buy: it happens as soon as `has` reaches `needs`. */

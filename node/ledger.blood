@@ -92,6 +92,7 @@ pub struct Ledger {
     ends: Vec<End>
     past: Vec<Past>
     coins: Coins
+    courier: Courier
     table: Work
     table_ns: u64
     wishes: Vec<Wish>
@@ -186,8 +187,8 @@ priv fn Work.new(slot: u64, now: Now) -> Work {
     }
 }
 
-/// A ledger for the network with this shred version.
-pub fn Ledger.new(seed: u64, version: u16) -> Ledger {
+/// A ledger for the network with this shred version. It tells `courier` who leads and what is in the blocks.
+pub fn Ledger.new(seed: u64, version: u16, move courier: Courier) -> Ledger {
     Ledger {
         outbox: []
         helpers: Helpers.new(seed)
@@ -198,6 +199,7 @@ pub fn Ledger.new(seed: u64, version: u16) -> Ledger {
         ends: []
         past: []
         coins: Coins.new(seed ^ 0x636f696e)
+        courier: move courier
         table: Work.new(0, Now { ns: 0, ms: 0 })
         table_ns: 0
         wishes: []
@@ -275,11 +277,11 @@ priv fn Ledger.place(l: Ledger, slot: u64) -> Option<u64> {
     if i < l.lane.len() { .Some(i) } else { .None }
 }
 
-/// Keeps what a helper shows us of the first set, one claim for each helper.
+/// Keeps what a helper shows us of the first set, one claim for each machine.
 priv fn Work.on_claim(mut w: Work, from: std.sys.SocketAddr, s: Shred, bytes: [u8]) -> bool {
     if s.index >= SET_SIZE || w.claims.len() >= CLAIMS_MAX { return false }
     for claim in w.claims {
-        if claim.from == from { return false }
+        if claim.from.ip() == from.ip() { return false }
     }
     w.claims.push(Claim { from, root: s.root, seal: seal_of(bytes) })
     true
@@ -438,6 +440,7 @@ priv fn Ledger.hunt_some(mut l: Ledger, mut roster: Roster) -> bool {
         let badge = roster.name_leader(key)
         let turn = l.hunt.turn
         l.hunt.turn = 0
+        if badge is .Some(_) { l.courier.on_leader(turn, key) }
         for i in 0..l.lane.len() {
             if l.lane[i].block.slot / TURN != turn { continue }
             l.lane[i].claims = []
@@ -595,7 +598,10 @@ priv fn Ledger.close(mut l: Ledger, move work: Work, now: Now) {
 /// without that one, and so do we.
 priv fn Ledger.pass(mut l: Ledger, work: Work, now: Now) {
     while !l.past.is_empty() && l.past[l.past.len() - 1].slot > work.block.parent {
-        if l.past.try_pop() is .Some(gone) { l.coins.forget(gone.slot) }
+        if l.past.try_pop() is .Some(gone) {
+            l.coins.forget(gone.slot)
+            l.courier.forget(gone.slot)
+        }
         l.passed -= 1
         l.skipped += 1
         if l.run_len > 0 { l.run_len -= 1 }
@@ -604,6 +610,7 @@ priv fn Ledger.pass(mut l: Ledger, work: Work, now: Now) {
     l.run_len += 1
     l.passed += 1
     l.coins.read(work.reading, work.block.slot, work.late_ms, now)
+    l.courier.read(work.reading, work.block.slot, now)
     let .Some(leader) = work.leader else { return }
     if l.past.len() >= PAST_MAX { let _ = l.past.try_remove(0) }
     l.past.push(Past {

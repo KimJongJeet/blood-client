@@ -1,0 +1,365 @@
+namespace bloodclient
+
+/// One that nobody can hand anything to.
+priv fn no_courier() -> Courier { Courier.new([7; 32], .Itself, b"") }
+
+priv const WORD: str = "a word that nobody else can know"
+
+priv fn courier() -> Courier { Courier.new([7; 32], .Itself, std.bytes.of_str(WORD)) }
+
+/// Leaders at their doors, one at the address of every node, each ten milliseconds away. Whoever hung up is met by
+/// a new one the next time.
+priv struct Street {
+    booths: Vec<Booth>
+    calls: u64
+    there: Vec<(u64, u8, Vec<u8>)>
+    back: Vec<(u64, u8, Vec<u8>)>
+}
+
+/// A street with the nodes 0 to 7. Node 5 is not at home: somebody else answers there.
+priv fn street() -> Street {
+    let booths: Vec<Booth> = []
+    for n in 0u8..8 { booths.push(booth_of(n)) }
+    Street { booths: move booths, calls: 0, there: [], back: [] }
+}
+
+priv fn booth_of(n: u8) -> Booth {
+    let host: u8 = if n == 5 { 6 } else { n }
+    Booth.new(host, own_certificate(identity(host)), GENEROUS, false)
+}
+
+/// The nodes of the street, as gossip tells of them.
+priv fn neighbours() -> Client {
+    let c = client()
+    for n in 1u8..8 { meet(mut c, n) }
+    for i in 0..c.roster.nodes.len() { c.roster.nodes[i].contact.door = c.roster.nodes[i].contact.gossip }
+    c
+}
+
+/// Lets the courier work from `from` to `to`, in milliseconds.
+priv fn carry(mut c: Courier, around: Client, mut s: Street, from: u64, to: u64) {
+    for t in from..to {
+        for (at, n, datagram) in std.mem.take(mut s.there) {
+            if at > t { s.there.push((at, n, datagram.clone())); continue }
+            let i = n.to_u64()
+            if s.booths[i].bye is .Some(_) { s.booths[i] = booth_of(n) }
+            if s.booths[i].read.is_empty() { s.calls += 1 }
+            for reply in s.booths[i].on_datagram(around.me, datagram) { s.back.push((t + 10, n, reply.clone())) }
+        }
+        for (at, n, datagram) in std.mem.take(mut s.back) {
+            if at <= t { c.on_packet(around.me, address(n), datagram, after(t)) } else { s.back.push((at, n, datagram.clone())) }
+        }
+        c.tick(around.roster, after(t))
+        for letter in std.mem.take(mut c.outbox) {
+            let .V4(ip) = letter.to.ip() else { continue }
+            s.there.push((t + 10, ip.octets()[3], letter.body.view_of().to_vec()))
+        }
+    }
+}
+
+priv fn swap(note: u64) -> Vec<u8> { payment(identity(40), identity(40), note).view_of().to_vec() }
+
+test "a transaction goes to everybody who leads until we read it in a block" {
+    let (c, around, s) = (courier(), neighbours(), street())
+    assert c.take(swap(1), after(0)) == .Taken && c.take(swap(1), after(1)) == .Known
+    carry(mut c, around, mut s, 2, 100)
+    assert s.calls == 0 && c.errands.len() == 1 && c.errands[0].fate == .Waiting
+    c.on_leader(500, identity(2).key)
+    carry(mut c, around, mut s, 100, 900)
+    assert s.booths[2].parcels == [swap(1)] && s.booths[2].whole == [true] && c.errands[0].leaders == [identity(2).key]
+    // Another one comes while the next leader is on, and the first one leads once more.
+    c.on_leader(501, identity(3).key)
+    carry(mut c, around, mut s, 900, 1000)
+    assert c.take(swap(2), after(1000)) == .Taken
+    carry(mut c, around, mut s, 1000, 1800)
+    c.on_leader(502, identity(2).key)
+    c.on_leader(501, identity(4).key)
+    carry(mut c, around, mut s, 1801, 1900)
+    assert s.booths[3].parcels == [swap(1), swap(2)] && s.booths[2].parcels == [swap(1), swap(1), swap(2)]
+    assert s.calls == 2 && s.booths[4].parcels.is_empty() && c.errands[0].leaders.len() == 2 && c.errands[1].leaders.len() == 2
+    // Both are in a block. Nobody else gets them, and the lines are closed with a good-bye.
+    c.read(reading_of([swap(3), swap(2), swap(1)]), 2009, after(1900))
+    assert c.errands[0].fate == .Read { slot: 2009, ms: 1900 } && c.errands[1].fate == .Read { slot: 2009, ms: 900 }
+    c.on_leader(503, identity(4).key)
+    carry(mut c, around, mut s, 1950, 2100)
+    assert s.calls == 2 && c.visits.is_empty() && s.booths[2].bye == .Some(0) && s.booths[3].bye == .Some(0)
+    // The network went on without that block.
+    c.forget(2009)
+    carry(mut c, around, mut s, 2100, 2300)
+    assert c.errands[0].fate == .Waiting && s.booths[4].parcels == [swap(1), swap(2)]
+    assert c.tale.called == 3 && c.tale.opened == 3 && c.tale.taken == 2 && c.tale.read == 0 && c.tale.strangers == 0
+}
+
+test "who asks for a blockhash finds a line open" {
+    let (c, around, s) = (courier(), neighbours(), street())
+    c.on_leader(500, identity(2).key)
+    carry(mut c, around, mut s, 0, 100)
+    assert s.calls == 0
+    c.wake(after(100))
+    c.on_leader(501, identity(2).key)
+    carry(mut c, around, mut s, 100, 200)
+    assert s.calls == 1 && c.visits[0].line.state == .Open && s.booths[2].parcels.is_empty()
+    assert c.take(swap(1), after(200)) == .Taken
+    // One way, and the millisecond it is read in.
+    carry(mut c, around, mut s, 200, 211)
+    assert s.booths[2].whole == [true]
+    c.read(reading_of([swap(1)]), 2005, after(300))
+    // The line stays for a minute after the question, and nobody holds it longer.
+    carry(mut c, around, mut s, 59_900, 60_050)
+    assert c.visits.len() == 1 && s.booths[2].bye is .None
+    carry(mut c, around, mut s, 60_050, 60_200)
+    assert c.visits.is_empty() && s.booths[2].bye == .Some(0)
+}
+
+test "nobody but the leader gets a transaction, and no private address gets a word" {
+    let (c, around, s) = (courier(), neighbours(), street())
+    c.take(swap(1), after(0))
+    c.on_leader(500, identity(5).key)
+    carry(mut c, around, mut s, 0, 300)
+    assert s.calls == 1 && c.tale.strangers == 1 && c.visits.is_empty() && s.booths[5].parcels.is_empty() && s.booths[5].bye == .Some(TLS_ALERT)
+    // It is not called again for ten minutes.
+    c.on_leader(501, identity(5).key)
+    carry(mut c, around, mut s, 900, 1200)
+    assert s.calls == 1 && c.errands[0].leaders.is_empty()
+    c.wake(after(600_100))
+    c.on_leader(502, identity(5).key)
+    carry(mut c, around, mut s, 600_100, 600_400)
+    assert s.calls == 2 && c.tale.strangers == 2
+    // At home, on the same machine, without a door, and somebody we never heard of.
+    c.wake(after(600_400))
+    let door = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 7]), 8001)
+    let own = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 8001)
+    for (turn, place) in [(503u64, Option<std.sys.SocketAddr>.Some(door)), (504, .Some(own)), (505, .None)] {
+        let i = around.roster.find(identity(2).key) ?? 99
+        around.roster.nodes[i].contact.door = place
+        c.on_leader(turn, identity(2).key)
+        c.tick(around.roster, after(600_000 + turn))
+        assert c.visits.is_empty() && c.outbox.is_empty()
+    }
+    c.on_leader(506, identity(77).key)
+    c.tick(around.roster, after(600_506))
+    assert c.outbox.is_empty() && c.tale.called == 2
+}
+
+test "where one house takes in for many leaders, one line is enough if we trust its door" {
+    let (c, around, s) = (Courier.new([7; 32], .Door, std.bytes.of_str(WORD)), neighbours(), street())
+    // Three nodes have the same address, and somebody with a key of their own answers there.
+    for n in [2u8, 3, 4] { around.roster.nodes[around.roster.find(identity(n).key) ?? 99].contact.door = .Some(address(5)) }
+    c.take(swap(1), after(0))
+    for n in [2u8, 3, 4] {
+        let t = n.to_u64() * 900
+        c.on_leader(500 + n.to_u64(), identity(n).key)
+        carry(mut c, around, mut s, t, t + 300)
+    }
+    assert s.calls == 1 && s.booths[5].parcels == [swap(1), swap(1), swap(1)] && c.tale.strangers == 0
+    assert c.errands[0].leaders == [identity(2).key, identity(3).key, identity(4).key]
+}
+
+test "only a whole and signed transaction is taken" {
+    provide { std.sys.Host } {
+        let c = courier()
+        let one = swap(1)
+        let t: u64 = 0
+        for i in 0..one.len() {
+            let bent = one.clone()
+            bent[i] ^= 1 << (i % 8).to_u8()
+            t += 200
+            assert c.take(bent, after(t)) == .Wrong
+        }
+        let longer = one.clone()
+        longer.push(0)
+        let long = Vec.filled(PACKET_MAX + 1, 1u8)
+        for wrong in [longer.clone(), one[0..one.len() - 1].to_vec(), one[0..1].to_vec(), long.clone(), []] {
+            t += 200
+            assert c.take(wrong, after(t)) == .Wrong
+        }
+        assert c.errands.is_empty() && c.take(one, after(t)) == .Taken && c.errands[0].hash == [8; 32]
+        // Those of the network, of every kind.
+        let count: u64 = 1
+        for real in real_launches()? {
+            t += 200
+            let fits = real.len() <= PACKET_MAX
+            assert c.take(real, after(t)) == if fits { .Taken } else { .Wrong }
+            if fits { count += 1 }
+        }
+        assert c.errands.len() == count && count > 4
+        for e in c.errands { assert e.hash != [0; 32] && e.name.len() > 80 }
+    }
+}
+
+test "a crowd of transactions waits outside" {
+    let c = courier()
+    for n in 0..RUSH { assert c.take(swap(n), after(0)) == .Taken }
+    assert c.take(swap(90), after(0)) == .Busy && c.take(swap(90), after(99)) == .Busy && c.take(swap(90), after(100)) == .Taken
+    let n: u64 = 100
+    while c.errands.len() < ERRANDS_MAX {
+        assert c.take(swap(n), after(n * 100)) == .Taken
+        n += 1
+    }
+    assert c.take(swap(n), after(n * 100)) == .Full
+    // Those that are done make room, the oldest of them first.
+    c.read(reading_of([swap(3), swap(4)]), 2000, after(n * 100))
+    assert c.take(swap(n), after(n * 100 + 100)) == .Taken && c.errands.len() == ERRANDS_MAX && c.errands[3].fate is .Read { .. }
+    assert c.take(swap(n + 1), after(n * 100 + 200)) == .Taken && c.take(swap(n + 2), after(n * 100 + 300)) == .Full
+    // So does one that two leaders had and nobody put into a block. One leader may have been the wrong one.
+    let (tried, once) = (c.errands[20].name.clone(), c.errands[10].name.clone())
+    c.errands[20].leaders = [identity(2).key, identity(3).key]
+    c.errands[10].leaders = [identity(2).key]
+    assert c.take(swap(n + 2), after(n * 100 + 400)) == .Taken && c.take(swap(n + 3), after(n * 100 + 500)) == .Full
+    assert !c.errands.any({ one => one.name == tried }) && c.errands.any({ one => one.name == once })
+}
+
+/// Shows the courier blocks from slot `from` to `to`, a fifth of a second for each. The hash of each is its slot.
+priv fn pass_blocks(mut c: Courier, from: u64, to: u64) {
+    for slot in from..to {
+        let x = Reading.empty()
+        x.last = hash_of(slot)
+        c.read(x, slot, after(slot * 200))
+    }
+}
+
+priv fn hash_of(slot: u64) -> [u8; 32] { std.crypto.sha256(std.bytes.of_str("slot $slot")) }
+
+test "a blockhash is ten blocks deep, and there is none without the chain" {
+    let c = courier()
+    pass_blocks(mut c, 1, 11)
+    assert c.recent(after(2000)) is .None
+    pass_blocks(mut c, 11, 12)
+    assert c.recent(after(2200)) == .Some((1, hash_of(1), 140)) && c.recent(after(5200)) is .Some(_) && c.recent(after(5201)) is .None
+    // Two blocks that the network went on without, and others in their place.
+    c.forget(11)
+    c.forget(10)
+    assert c.recent(after(2200)) is .None
+    pass_blocks(mut c, 12, 14)
+    assert c.recent(after(2700)) == .Some((1, hash_of(1), 140))
+    // We lost the chain for a while.
+    pass_blocks(mut c, 60, 65)
+    assert c.recent(after(13_000)) is .None
+    pass_blocks(mut c, 65, 400)
+    assert c.recent(after(80_000)) == .Some((389, hash_of(389), 140)) && c.hashes.len() == HASHES_MAX
+    let page = std.json.Cursor.new(render_blockhash(c, after(80_000)) ?? [])
+    assert page.field("slot")?.as_u64()? == 389 && page.field("blockhash")?.as_str()? == base58(hash_of(389)) && page.field("left")?.as_u64()? == 140
+}
+
+test "an errand ends with its blockhash" {
+    let c = courier()
+    pass_blocks(mut c, 1, 20)
+    // The payments of the tests carry a hash that no block has. The second one gets one that we know.
+    c.take(swap(1), after(3900))
+    c.take(swap(2), after(3900))
+    c.errands[1].hash = hash_of(15)
+    pass_blocks(mut c, 20, 165)
+    assert c.errands[1].fate == .Waiting
+    pass_blocks(mut c, 165, 166)
+    assert c.errands[1].fate == .Over && c.errands[0].fate == .Waiting
+    let around = neighbours()
+    c.tick(around.roster, after(3900 + 45_000))
+    assert c.errands[0].fate == .Waiting
+    c.tick(around.roster, after(3900 + 45_005))
+    assert c.errands[0].fate == .Over && c.tale.over == 2
+    // If it is in a block after all, it is in a block.
+    c.read(reading_of([swap(1)]), 900, after(50_000))
+    assert c.errands[0].fate == .Read { slot: 900, ms: 46_100 } && c.tale.over == 1 && c.tale.read == 1
+    // Later it is forgotten.
+    c.tick(around.roster, after(3900 + 300_001))
+    assert c.errands.len() == 1
+}
+
+/// A request that hands in `body`, with these lines in its head.
+priv fn hands_in(head: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("POST /send HTTP/1.1\r\nHost: node\r\n${head}Content-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+test "a transaction is handed in with the right word, and its page tells what became of it" {
+    let l = Ledger.new(1, 50093, courier())
+    let pages = Pages { live: [], nodes: [], coins: [] }
+    let right = "X-Send-Key: $WORD\r\n"
+    let t: u64 = 0
+    for (head, body, status) in [
+        ("", swap(1), "401"),
+        ("X-Send-Key: \r\n", swap(1), "401"),
+        ("X-Send-Key: ${WORD}s\r\n", swap(1), "401"),
+        ("X-Send-Keys: $WORD\r\n", swap(1), "401"),
+        ("x-send-kex: $WORD\r\n", swap(1), "401"),
+        (right.clone(), [], "400"),
+        (right.clone(), b"not a transaction".to_vec(), "400"),
+        (right.clone(), Vec.filled(PACKET_MAX + 1, 1u8), "413"),
+        (right.clone(), swap(1), "200"),
+        ("x-SEND-key:   $WORD  \r\nAccept: */*\r\n", swap(1), "200"),
+    ] {
+        t += 200
+        let said = answer(hands_in(head, body), pages, mut l, after(t)).into_str()?
+        assert said.starts_with("HTTP/1.1 $status ")
+    }
+    assert l.courier.errands.len() == 1
+    assert answer("POST /send HTTP/1.1\r\n$right\r\n", pages, mut l, after(t)).into_str()?.starts_with("HTTP/1.1 411 ")
+    let name = base58(seal_of(swap(1)[1..65]))
+    let waiting = answer("GET /sent/$name HTTP/1.1\r\n\r\n", pages, mut l, after(t)).into_str()?
+    assert waiting.starts_with("HTTP/1.1 200 ") && waiting.ends_with("{\"leaders\":0,\"signature\":\"$name\",\"state\":\"waiting\"}")
+    l.courier.read(reading_of([swap(1)]), 2000, after(3000))
+    assert answer("GET /sent/$name HTTP/1.1\r\n\r\n", pages, mut l, after(t)).into_str()?.ends_with("\"state\":\"read\",\"slot\":2000,\"ms\":1200}")
+    for path in ["/sent/", "/sent/${name}1", "/sent/1$name", "/send"] {
+        assert answer("GET $path HTTP/1.1\r\n\r\n", pages, mut l, after(t)).into_str()?.starts_with("HTTP/1.1 404 ")
+    }
+    // Asking for a blockhash wakes the courier, whether there is one or not. A stranger wakes nobody.
+    for (head, awake) in [("", false), ("X-Send-Key: ${WORD}s\r\n", false), ("X-Send-Key: \r\n", false), (right.clone(), true)] {
+        assert answer("GET /blockhash HTTP/1.1\r\n$head\r\n", pages, mut l, after(3000)).into_str()?.starts_with("HTTP/1.1 503 ")
+        assert l.courier.is_awake(after(3000)) == awake
+    }
+    pass_blocks(mut l.courier, 20, 40)
+    assert answer("GET /blockhash?x HTTP/1.1\r\n\r\n", pages, mut l, after(8000)).into_str()?.ends_with(",\"left\":140}")
+    // Without a word the road is closed.
+    let closed = Ledger.new(1, 50093, no_courier())
+    for head in ["", "X-Send-Key: \r\n", right] {
+        assert answer(hands_in(head, swap(1)), pages, mut closed, after(0)).into_str()?.starts_with("HTTP/1.1 404 ")
+        answer("GET /blockhash HTTP/1.1\r\n$head\r\n", pages, mut closed, after(0))
+        assert !closed.courier.is_awake(after(0))
+    }
+    assert closed.courier.errands.is_empty()
+}
+
+test "a request is read when all of it is there" {
+    let word = std.bytes.of_str(WORD)
+    let right = "X-Send-Key: $WORD\r\n"
+    let whole = hands_in(right, swap(1))
+    for size in 0..whole.len() {
+        let known = request_size(whole[0..size], word)
+        assert if size < whole.len() - swap(1).len() { known is .None } else { known == .Some(whole.len()) }
+    }
+    for (size, body) in [
+        ("", 0u64),
+        ("content-length: 5\r\n", 5),
+        ("Content-Length: 999999999999999999999999\r\n", 0),
+        ("Content-Length: 18446744073709551615\r\n", PACKET_MAX + 1),
+        ("Content-Length: -1\r\n", 0),
+        ("Content-Length:\r\n", 0),
+    ] {
+        let head = "POST /send HTTP/1.1\r\n$right$size\r\n"
+        assert request_size(std.bytes.of_str(head), word) == .Some(head.len() + body)
+    }
+    // Somebody who may not hand anything in gets his answer as soon as his head is there.
+    for head in ["GET / HTTP/1.1\r\nContent-Length: 900\r\n\r\n", "POST /send HTTP/1.1\r\nContent-Length: 900\r\n\r\n", "POST /send HTTP/1.1\r\nX-Send-Key: a guess\r\nContent-Length: 900\r\n\r\n"] {
+        assert request_size(std.bytes.of_str(head), word) == .Some(head.len())
+    }
+}
+
+test "the ledger tells the courier who leads and what is in the blocks" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, courier())
+    let w = crowd(chain(1034, []))
+    // The payment that the leader of slot 1024 will put into that block.
+    let late = payment(leader_of(1024), leader_of(1024), 1024 * 100)
+    let t = play_landing(mut l, mut c, mut w, 0)
+    assert l.courier.take(late, moment(t)) == .Taken
+    play(mut l, mut c, mut w, t, 7000)
+    let .Read { slot, .. } = l.courier.errands[0].fate else { assert false; return }
+    assert slot == 1024
+    assert l.courier.turn == 1033 / TURN && l.courier.leader == leader_of(1033).key
+    for i in 0..l.past.len() { assert l.courier.hashes[i].0 == l.past[i].slot }
+    for m in w.blocks {
+        for (slot, hash) in l.courier.hashes { assert slot != m.slot || hash == m.last }
+    }
+}

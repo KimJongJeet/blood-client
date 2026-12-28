@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { CLOSED, why } from "../src/lib/why.ts";
+
+// What the chain says about a swap that failed, in words.
+
+const PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+const PUMP_SWAP = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+const BLOOD = "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm";
+const refused = (program: string, code: number) => ({
+  err: { InstructionError: [3, { Custom: code }] },
+  logs: [`Program ${program} invoke [1]`, `Program ${program} failed: custom program error: 0x${code.toString(16)}`],
+});
+
+const MOVED = "The price moved. Try again or allow more slippage.";
+const SMALL = "The amount is too small.";
+const POOR = "There is not enough in your wallet for this, fees included.";
+
+test("the same number means something else on a curve and in a pool", () => {
+  assert.equal(why(refused(PUMP, 6042)), MOVED);
+  assert.equal(why(refused(PUMP_SWAP, 6040)), MOVED);
+  assert.notEqual(why(refused(PUMP, 6040)), MOVED);
+  assert.equal(why(refused(PUMP, 6005)), "The curve is sold out, and the coin moves to its pool. Try again in a moment.");
+  assert.equal(why(refused(PUMP_SWAP, 6020)), "Pump.fun has stopped its trades for now. Try again later.");
+});
+
+test("our own pools keep their words", () => {
+  assert.equal(why(refused(BLOOD, 11)), MOVED);
+  assert.equal(why(refused(BLOOD, 10)), SMALL);
+});
+
+test("without the logs the list of programs says whose number it is", () => {
+  const { err } = refused("", 6040);
+  assert.notEqual(why({ err }, [BLOOD, BLOOD, BLOOD, PUMP]), MOVED);
+  assert.equal(why({ err }, [BLOOD, BLOOD, BLOOD, PUMP_SWAP]), MOVED);
+  // Nobody knows: the likelier one.
+  assert.equal(why({ err }), MOVED);
+});
+
+test("too little in the wallet, however it is said", () => {
+  assert.equal(why({ err: { InstructionError: [2, { Custom: 1 }] }, logs: ["Transfer: insufficient lamports 5000, need 500000000"] }), POOR);
+  assert.equal(why({ message: "Attempt to debit an account but found no record of a prior credit." }), POOR);
+  assert.equal(why({ err: { InsufficientFundsForRent: { account_index: 0 } } }), POOR);
+});
+
+test("everything else", () => {
+  assert.equal(why({ message: "Blockhash not found" }), "It took too long to sign. Try again.");
+  assert.equal(why({ err: "ProgramAccountNotFound" }), CLOSED);
+  assert.equal(why(refused(PUMP, 6999)), "The chain refused it. Try again.");
+  assert.equal(why(null), "The chain refused it. Try again.");
+});
+
+test("nobody is sent to a name that the page does not use", () => {
+  for (const program of [PUMP, PUMP_SWAP, BLOOD]) for (let code = 6000; code < 6100; code++) assert.doesNotMatch(why(refused(program, code)), /jup|slippage exceeded|0x|error/i);
+});

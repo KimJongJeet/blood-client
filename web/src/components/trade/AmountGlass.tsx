@@ -25,6 +25,8 @@ interface Props {
   onType: (text: string) => void;
   /** Left out where the token cannot be another one. */
   onPick?: (token: Token) => void;
+  /** Which of the well-known tokens stand in the window. All of them if this is left out. */
+  offer?: (token: Token) => boolean;
   balance: bigint | null;
   /** How much of the balance can be used. */
   most: bigint;
@@ -37,7 +39,7 @@ interface Props {
 }
 
 /** A glass that an amount of a token is typed into. */
-export function AmountGlass({ name, token, text, onType, onPick, balance, most, price, level, seconds, className, field, children }: Props) {
+export function AmountGlass({ name, token, text, onType, onPick, offer, balance, most, price, level, seconds, className, field, children }: Props) {
   const amount = token ? toNumber(toUnits(text, token.decimals), token.decimals) : 0;
   const held = token && balance !== null ? nice(toNumber(balance, token.decimals)) : null;
   return (
@@ -53,7 +55,7 @@ export function AmountGlass({ name, token, text, onType, onPick, balance, most, 
       <div className="mt-1 flex items-center gap-3">
         <AmountField ref={field} value={text} onChange={onType} token={token ?? { decimals: 9 }} label={`${name}: how much${token ? ` ${token.symbol}` : ""}`} />
         {onPick ? (
-          <TokenButton token={token} onPick={onPick} label={name} />
+          <TokenButton token={token} onPick={onPick} offer={offer} label={name} />
         ) : (
           token && <span className="flex h-11 shrink-0 items-center gap-2 text-[17px] font-[650]"><TokenFace token={token} className="size-7 text-[15px]" /> <span className="max-w-[9ch] truncate">{token.symbol}</span></span>
         )}

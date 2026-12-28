@@ -36,13 +36,14 @@ Every tube is a slot of Solana. It fills up while the pieces of its block come i
 
 | | |
 |---|---|
-| Blocks | Reads every one, live. 20,000 in a row without missing one in the first 73 minutes after its last start |
+| Blocks | Reads every one, live. 20,000 in a row without missing one in the first 73 minutes after a start |
 | Speed | Half of the blocks are checked 0.28 s after their leader made them, nine in ten within 0.36 s |
+| Swaps | It hands a signed swap to the leader itself, over a QUIC and TLS 1.3 written in Blood, and looks for it in the blocks |
 | Size | 12 MB of memory and a third of one CPU core |
-| Dependencies | None. Gossip, repair, shreds, blocks and the web server are all in `node/` |
+| Dependencies | None. Gossip, repair, shreds, blocks, QUIC and the web server are all in `node/` |
 | Compared with the cluster | 216 of 216 blocks had the same parent, leader and number of transactions and signatures |
 
-Measured on 27 and 28 December 2026: the first three on a small server in Frankfurt, the last one on a PC at home.
+Measured on 27 and 28 December 2026: blocks, speed and size on a small server in Frankfurt, the comparison on a PC at home.
 
 ## How a block gets in
 
@@ -61,7 +62,7 @@ If the network goes on without a block, the node takes it back. [How the node wo
 
 | Folder | |
 |---|---|
-| [`node/`](node) | The client: 5,500 lines of Blood with its tests, no dependencies |
+| [`node/`](node) | The client: 10,700 lines of Blood with its tests, no dependencies |
 | [`amm/`](amm) | A swap program for Solana, 693 lines of Blood, on mainnet at [`PLafnwrJ…ioFqm`](https://explorer.solana.com/address/PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm) |
 | [`web/`](web) | The site and the screener, Next.js |
 
@@ -119,7 +120,8 @@ Blood cannot build programs for Solana. So [`amm/build.mjs`](amm/build.mjs) take
 - It does not run the transactions. So the node knows no balances and no prices, and cannot tell whether a transaction went through.
 - For the same reason it cannot check the leader schedule, the validators' vote certificate and the bank hash.
 - Price, volume and holders on the screener come from public market data until then.
-- Wallets, pools and swaps on the site still go through an RPC.
+- So the site still asks an RPC for balances, for pools and their prices, and for whether a swap went through. The RPC also sends a swap itself if our node does not answer, or has not read it in a block after four seconds.
+- A swap goes to a pool of this AMM or to pump.fun, whichever gives more. There is no way yet to a coin that has neither.
 - Nobody outside has audited the AMM, and its deploy key can still change it. Blood itself is pre-alpha.
 
 ## Roadmap
@@ -131,8 +133,8 @@ Blood cannot build programs for Solana. So [`amm/build.mjs`](amm/build.mjs) take
 | AMM | Done |
 | Every block, live | Done |
 | Screener | Done |
+| DEX: swaps go from our node straight to the leader | Done |
 | Replay: every transaction, so the node knows every price and balance | Next |
-| Swaps from our node straight to the leader, without an RPC | Next |
 | Turbine: shreds come in without asking | Later |
 | Vote | Later |
 

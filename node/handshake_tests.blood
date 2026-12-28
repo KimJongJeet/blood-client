@@ -1,0 +1,200 @@
+namespace bloodclient
+
+/// A key or a hash out of RFC 8448, section 3, which writes down a whole handshake.
+priv fn traced(text: str) -> [u8; 32] fails { std.Malformed } { key_of(hex(text)?) }
+
+test "the secrets of a traced handshake come out as written down" {
+    let shared = std.crypto.x25519_shared(
+        traced("49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")?,
+        traced("c9828876112095fe66762bdbf7c672e156d6cc253b833df1dd69b1b04e751f0f")?,
+    ) ?? [0u8; 32]
+    assert shared == traced("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")?
+    let root = handshake_secret(shared)
+    assert root == traced("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")?
+    let both = traced("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")?
+    assert next_secret(root, "c hs traffic", both) == traced("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")?
+    assert next_secret(root, "s hs traffic", both) == traced("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")?
+    let lasting = lasting_secret(root)
+    assert lasting == traced("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")?
+    let all = traced("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")?
+    assert next_secret(lasting, "c ap traffic", all) == traced("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")?
+    assert next_secret(lasting, "s ap traffic", all) == traced("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")?
+}
+
+/// The server's half of the handshake, for a leader who plays by the rules unless told otherwise.
+priv struct Answer { back: Vec<u8>, rest: Vec<Vec<u8>>, server: [u8; 32], client: [u8; 32], root: [u8; 32], said: std.crypto.Sha256 }
+
+/// What a leader with the key of `host` says to `hello`. It shows the certificate `shown`.
+priv fn answer_to(hello: [u8], host: Identity, shown: [u8], parameters: [u8], trade: [u8], asks: bool) -> Answer {
+    let half: [u8; 32] = [9; 32]
+    let said = std.crypto.Sha256.new()
+    said.update(hello)
+    // The client's share is the last 32 bytes behind its head.
+    let head: [u8; 10] = [0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]
+    let at = (std.bytes.rfind(hello, head) ?? 0) + head.len()
+    let shared = std.crypto.x25519_shared(half, key_of(hello[at..hello.len()])) ?? [0u8; 32]
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(TLS_1_2)
+    body.push_bytes([5u8; 32])
+    body.push_bytes([0, 0x13, 0x01, 0])
+    body.push_u16_be(46)
+    push_extension(mut body, VERSIONS, [0x03, 0x04])
+    let share = std.bytes.Bytes.new()
+    share.push_bytes([0x00, 0x1d, 0, 32])
+    share.push_bytes(std.crypto.x25519_public(half))
+    push_extension(mut body, KEY_SHARE, share)
+    let back = std.bytes.Bytes.new()
+    push_message(mut back, HELLO_BACK, body)
+    said.update(back)
+    let root = handshake_secret(shared)
+    let both = hash_so_far(said)
+    let server = next_secret(root, "s hs traffic", both)
+
+    let rest: Vec<Vec<u8>> = []
+    let list = std.bytes.Bytes.new()
+    let service = std.bytes.Bytes.new()
+    service.push_u16_be(trade.len().to_u16())
+    service.push_bytes(trade)
+    push_extension(mut list, PROTOCOLS, service)
+    push_extension(mut list, QUIC_PARAMETERS, parameters)
+    let more = std.bytes.Bytes.new()
+    more.push_u16_be(list.len().to_u16())
+    more.push_bytes(list)
+    rest.push(spoken(mut said, MORE_EXTENSIONS, more))
+    if asks { rest.push(spoken(mut said, CERTIFICATE_REQUEST, [0, 0, 8, 0, 13, 0, 4, 0, 2, 0x08, 0x07])) }
+    let show = std.bytes.Bytes.new()
+    show.push_byte(0)
+    show.push_u24_be((shown.len() + 5).to_u32())
+    show.push_u24_be(shown.len().to_u32())
+    show.push_bytes(shown)
+    show.push_u16_be(0)
+    rest.push(spoken(mut said, CERTIFICATE, show))
+    let seal = std.bytes.Bytes.new()
+    seal.push_u16_be(ED25519)
+    seal.push_u16_be(64)
+    seal.push_bytes(host.sign(seal_text("server", hash_so_far(said))))
+    rest.push(spoken(mut said, CERTIFICATE_SEAL, seal))
+    rest.push(spoken(mut said, FINISHED, finish_of(server, hash_so_far(said))))
+    Answer { back: back.into_vec(), rest, server, client: next_secret(root, "c hs traffic", both), root, said }
+}
+
+priv fn spoken(mut said: std.crypto.Sha256, kind: u8, inside: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_message(mut out, kind, inside)
+    said.update(out)
+    out.into_vec()
+}
+
+/// How a handshake with `host` ends when the server says these messages.
+priv fn outcome(mut h: Handshake, messages: Vec<Vec<u8>>) -> Result<Step, Refusal> {
+    let answer = std.bytes.Bytes.new()
+    let last: Step = .More
+    for message in messages {
+        match (try h.take(identity(1), message, mut answer)) {
+            .Ok(step) => last = step,
+            .Err(why) => return .Err(why),
+        }
+    }
+    .Ok(last)
+}
+
+priv fn all_of(a: Answer) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [a.back.clone()]
+    for message in a.rest { out.push(message.clone()) }
+    out
+}
+
+priv fn started(host: Identity) -> (Handshake, Vec<u8>) { Handshake.start(host.key, .Itself, [1; 32], [2; 32], b"\x0f\x00") }
+
+test "a handshake with a leader ends with the same secrets on both sides" {
+    let (me, host) = (identity(1), identity(2))
+    for asks in [true, false] {
+        let (h, hello) = started(host)
+        assert h.is_fresh()
+        let a = answer_to(hello, host, own_certificate(host), b"\x01\x02\x40\x64", SOLANA_TPU, asks)
+        let answer = std.bytes.Bytes.new()
+        assert (try h.take(me, a.back, mut answer)) == .Ok(.Keys) && !h.is_fresh()
+        assert h.server == a.server && h.client == a.client
+        for i in 0..a.rest.len() {
+            assert answer.is_empty()
+            let want: Step = if i + 1 < a.rest.len() { .More } else { .Done }
+            assert (try h.take(me, a.rest[i], mut answer)) == .Ok(want)
+        }
+        assert h.parameters.eq(b"\x01\x02\x40\x64")
+        let lasting = lasting_secret(a.root)
+        let all = hash_so_far(a.said)
+        assert h.client == next_secret(lasting, "c ap traffic", all) && h.server == next_secret(lasting, "s ap traffic", all)
+        // What the leader checks about us: the key we show, its seal, and the proof at the end.
+        let said = a.said
+        let at: u64 = 0
+        if asks {
+            let shown = MESSAGE_HEAD + 9 + own_certificate(me).len()
+            assert first_key(answer.view_range(MESSAGE_HEAD, shown)) == .Some(me.key)
+            said.update(answer.view_range(0, shown))
+            let seal = answer.view_range(shown + MESSAGE_HEAD + 4, shown + MESSAGE_HEAD + 68)
+            assert is_signed_by(me.key, seal_text("client", hash_so_far(said)), seal)
+            said.update(answer.view_range(shown, shown + MESSAGE_HEAD + 68))
+            at = shown + MESSAGE_HEAD + 68
+        }
+        assert answer.len() == at + MESSAGE_HEAD + 32
+        assert answer.view_range(at + MESSAGE_HEAD, answer.len()).eq(finish_of(a.client, hash_so_far(said)))
+        // Nothing is said in a handshake that is over.
+        assert (try h.take(me, a.rest[0], mut answer)) == .Err(.Garbled)
+    }
+}
+
+test "somebody else in the leader's place is found out" {
+    let (host, other) = (identity(2), identity(3))
+    // Their own key, the leader's certificate without its key, another trade, a proof that is not theirs.
+    let (h, hello) = started(host)
+    assert outcome(mut h, all_of(answer_to(hello, other, own_certificate(other), b"\x01\x00", SOLANA_TPU, true))) == .Err(.OtherKey)
+    let (h, hello) = started(host)
+    assert outcome(mut h, all_of(answer_to(hello, other, own_certificate(host), b"\x01\x00", SOLANA_TPU, true))) == .Err(.BadSeal)
+    let (h, hello) = started(host)
+    assert outcome(mut h, all_of(answer_to(hello, host, own_certificate(host), b"\x01\x00", b"\x02h3", true))) == .Err(.OtherTrade)
+    // Somebody on the way who repeats what the leader said to another one.
+    let (h, _) = started(host)
+    let (_, elsewhere) = Handshake.start(host.key, .Itself, [7; 32], [2; 32], b"\x0f\x00")
+    assert outcome(mut h, all_of(answer_to(elsewhere, host, own_certificate(host), b"\x01\x00", SOLANA_TPU, true))) == .Err(.BadSeal)
+}
+
+test "at a leader's door another key will do, but it has to be theirs" {
+    let (host, other) = (identity(2), identity(3))
+    for (shown, want) in [(other.key, Result<Step, Refusal>.Ok(.Done)), (identity(4).key, .Err(.BadSeal))] {
+        let (h, hello) = Handshake.start(host.key, .Door, [1; 32], [2; 32], b"\x0f\x00")
+        let certificate = own_certificate(if shown == other.key { identity(3) } else { identity(4) })
+        assert outcome(mut h, all_of(answer_to(hello, other, certificate, b"\x01\x00", SOLANA_TPU, true))) == want
+        assert h.shown == .Some(shown)
+    }
+}
+
+test "no message can be damaged, left out or said twice" {
+    let host = identity(2)
+    let (_, hello) = started(host)
+    let messages = all_of(answer_to(hello, host, own_certificate(host), b"\x01\x02\x40\x64", SOLANA_TPU, true))
+    for m in 0..messages.len() {
+        // Every byte of the short ones, some of the certificate.
+        let step: u64 = if messages[m].len() > 100 { 7 } else { 1 }
+        for i in 0..messages[m].len() / step {
+            let bad = messages.clone()
+            bad[m][i * step] ^= 4
+            let (h, _) = started(host)
+            assert outcome(mut h, bad) is .Err(_)
+            let cut = messages.clone()
+            cut[m] = cut[m][0..i * step].to_vec()
+            let (h, _) = started(host)
+            assert outcome(mut h, cut) is .Err(_)
+        }
+        for twice in [false, true] {
+            let wrong: Vec<Vec<u8>> = []
+            for i in 0..messages.len() {
+                if i != m { wrong.push(messages[i].clone()) }
+                if i == m && twice { for _ in 0..2 { wrong.push(messages[i].clone()) } }
+            }
+            // A leader need not ask for our certificate, but the proof covers whether it did.
+            let (h, _) = started(host)
+            let end = outcome(mut h, wrong)
+            assert end is .Err(_) || end == .Ok(.More)
+        }
+    }
+}

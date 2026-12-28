@@ -1,0 +1,99 @@
+/// One block of AES-128. QUIC hides the number of every packet with it, and the standard library hands out AES
+/// only inside GCM.
+///
+/// Nothing is looked up in a table by a secret, so the time it takes says nothing about the key.
+namespace bloodclient
+
+/// The eleven round keys of one key.
+pub struct Cipher { priv keys: [[u8; 16]; 11] }
+
+/// Sixteen bytes as eight planes: bit `i` of plane `b` is bit `b` of byte `i`. A step on planes is a step on
+/// all sixteen bytes at once.
+priv fn to_planes(bytes: [u8; 16]) -> [u16; 8] {
+    let out: [u16; 8] = [0; 8]
+    for b in 0u64..8 {
+        for i in 0u64..16 { out[b] |= ((bytes[i] >> b.to_u8()) & 1).to_u16() << i.to_u16() }
+    }
+    out
+}
+
+priv fn from_planes(planes: [u16; 8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for b in 0u64..8 {
+        for i in 0u64..16 { out[i] |= ((planes[b] >> i.to_u16()) & 1).to_u8() << b.to_u8() }
+    }
+    out
+}
+
+/// The product in the field AES counts in, where x^8 is x^4 + x^3 + x + 1.
+priv fn field_times(a: [u16; 8], b: [u16; 8]) -> [u16; 8] {
+    let wide: [u16; 15] = [0; 15]
+    for i in 0u64..8 {
+        for j in 0u64..8 { wide[i + j] ^= a[i] & b[j] }
+    }
+    for k in 0u64..7 {
+        let high = wide[14 - k]
+        for low in [10 - k, 9 - k, 7 - k, 6 - k] { wide[low] ^= high }
+    }
+    let out: [u16; 8] = [0; 8]
+    for i in 0u64..8 { out[i] = wide[i] }
+    out
+}
+
+/// The S-box over sixteen bytes: one divided by each, which is its 254th power, and then a fixed mix of bits.
+priv fn substitute(bytes: [u8; 16]) -> [u8; 16] {
+    let x = to_planes(bytes)
+    let x2 = field_times(x, x)
+    let x3 = field_times(x2, x)
+    let x6 = field_times(x3, x3)
+    let x12 = field_times(x6, x6)
+    let power = field_times(x12, x3)
+    for _ in 0..4 { power = field_times(power, power) }
+    let inverse = field_times(field_times(power, x12), x2)
+    let out: [u16; 8] = [0; 8]
+    for b in 0u64..8 {
+        out[b] = inverse[b]
+        for turn in 4u64..8 { out[b] ^= inverse[(b + turn) % 8] }
+    }
+    for b in [0u64, 1, 5, 6] { out[b] ^= 0xffff }
+    from_planes(out)
+}
+
+priv fn field_double(b: u8) -> u8 { ((b & 0x7f) << 1) ^ ((b >> 7) * 0x1b) }
+
+pub fn Cipher.new(key: [u8; 16]) -> Cipher {
+    let keys: [[u8; 16]; 11] = [[0; 16]; 11]
+    keys[0] = key
+    let mark: u8 = 1
+    for k in 1u64..11 {
+        let next = keys[k - 1]
+        let word: [u8; 16] = [0; 16]
+        for i in 0u64..4 { word[i] = next[12 + (i + 1) % 4] }
+        let mixed = substitute(word)
+        for i in 0u64..4 { next[i] ^= mixed[i] }
+        next[0] ^= mark
+        for i in 4u64..16 { next[i] ^= next[i - 4] }
+        keys[k] = next
+        mark = field_double(mark)
+    }
+    Cipher { keys }
+}
+
+/// The block that `block` turns into under this key.
+pub fn Cipher.encrypt(c: Cipher, block: [u8; 16]) -> [u8; 16] {
+    let state = block
+    for i in 0u64..16 { state[i] ^= c.keys[0][i] }
+    for k in 1u64..11 {
+        let s = substitute(state)
+        for from in [0u64, 4, 8, 12] {
+            // One column, out of four that were shifted against each other.
+            let a: [u8; 4] = [s[from], s[(from + 5) % 16], s[(from + 10) % 16], s[(from + 15) % 16]]
+            let all = a[0] ^ a[1] ^ a[2] ^ a[3]
+            for row in 0u64..4 {
+                let mixed = if k < 10 { a[row] ^ all ^ field_double(a[row] ^ a[(row + 1) % 4]) } else { a[row] }
+                state[from + row] = mixed ^ c.keys[k][from + row]
+            }
+        }
+    }
+    state
+}

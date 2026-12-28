@@ -224,8 +224,12 @@ priv fn Helpers.look_around(mut h: Helpers, roster: Roster, now: Now) {
     h.slot = roster.slot()
     let doors: u64 = 0
     let trips: Vec<u64> = Vec.with_capacity(roster.nodes.len())
+    // One machine counts once, however many keys and ports it has.
+    let homes: std.SecureMap<u64, u64> = std.SecureMap.with_key(h.secret)
     for i in 0..roster.nodes.len() {
-        if door(roster.nodes[i]) is .None { continue }
+        let .Some(at) = door(roster.nodes[i]) else { continue }
+        if homes.contains(spot(at) >> 16) { continue }
+        homes.insert(spot(at) >> 16, i)
         doors += 1
         if roster.nodes[i].rtt_us > 0 { trips.push(roster.nodes[i].rtt_us) }
     }
@@ -280,14 +284,18 @@ priv fn Helpers.sort_out(mut h: Helpers, me: Identity, now: Now, mut outbox: Vec
     }
 }
 
-/// Somebody within reach who is not a helper and was not one lately.
+/// Somebody within reach who is not a helper and was not one lately. One helper a machine: whoever runs many keys on
+/// one of them would otherwise be all our helpers at once, and could tell us who leads.
 priv fn Helpers.stranger(mut h: Helpers, roster: Roster) -> Option<u64> {
     for _ in 0..16 {
         let n = h.rng.below(roster.nodes.len())
         let us = roster.nodes[n].rtt_us
         if us == 0 || us > h.reach_us { continue }
         let .Some(at) = door(roster.nodes[n]) else { continue }
-        if h.find(at) is .Some(_) || h.away.contains(spot(at)) { continue }
+        if h.away.contains(spot(at)) { continue }
+        let taken = false
+        for one in h.all { taken = taken || one.at.ip() == at.ip() }
+        if taken { continue }
         return .Some(n)
     }
     .None

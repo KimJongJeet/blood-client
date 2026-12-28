@@ -1,0 +1,22 @@
+namespace bloodclient
+
+priv fn block_from(text: str) -> [u8; 16] fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_hex_decoded(text)?
+    let out: [u8; 16] = [0; 16]
+    for i in 0u64..16 { out[i] = bytes.byte(i) }
+    out
+}
+
+test "a block comes out as the standard says" {
+    // FIPS 197, appendices B and C.1, then the headers of the two packets in RFC 9001, appendix A.
+    for (key, plain, want) in [
+        ("2b7e151628aed2a6abf7158809cf4f3c", "3243f6a8885a308d313198a2e0370734", "3925841d02dc09fbdc118597196a0b32"),
+        ("000102030405060708090a0b0c0d0e0f", "00112233445566778899aabbccddeeff", "69c4e0d86a7b0430d8cdb78070b4c55a"),
+    ] {
+        assert Cipher.new(block_from(key)?).encrypt(block_from(plain)?) == block_from(want)?
+    }
+    let client = Cipher.new(block_from("9f50449e04a0e810283a1e9933adedd2")?).encrypt(block_from("d1b1c98dd7689fb8ec11d242b123dc9b")?)
+    let server = Cipher.new(block_from("c206b8d9b9f0f37644430b490eeaa314")?).encrypt(block_from("2cd0991cd25b0aac406a5816b6394100")?)
+    assert client[0..5].eq([0x43, 0x7b, 0x9a, 0xec, 0x36]) && server[0..5].eq([0x2e, 0xc0, 0xd8, 0x35, 0x6a])
+}

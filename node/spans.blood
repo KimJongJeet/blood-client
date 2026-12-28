@@ -1,0 +1,47 @@
+/// Stretches of whole numbers: which packets came in, which bytes still have to leave.
+namespace bloodclient
+
+/// Each stretch goes from its first number up to its second, which is not part of it. They stand in order and
+/// never touch each other.
+pub struct Spans { list: Vec<(u64, u64)> }
+
+pub fn Spans.new() -> Spans { Spans { list: [] } }
+
+pub fn Spans.has(s: Spans, n: u64) -> bool {
+    for (from, to) in s.list {
+        if n >= from && n < to { return true }
+    }
+    false
+}
+
+/// Puts `from..to` in.
+pub fn Spans.add(mut s: Spans, from: u64, to: u64) {
+    if from >= to { return }
+    let (low, high) = (from, to)
+    let out: Vec<(u64, u64)> = Vec.with_capacity(s.list.len() + 1)
+    let placed = false
+    for (a, b) in s.list {
+        if b < low {
+            out.push((a, b))
+        } else if a > high {
+            if !placed { out.push((low, high)) }
+            placed = true
+            out.push((a, b))
+        } else {
+            low = std.num.min(low, a)
+            high = std.num.max(high, b)
+        }
+    }
+    if !placed { out.push((low, high)) }
+    s.list = move out
+}
+
+/// Takes `from..to` out.
+pub fn Spans.cut(mut s: Spans, from: u64, to: u64) {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(s.list.len() + 1)
+    for (a, b) in s.list {
+        if a < from { out.push((a, std.num.min(b, from))) }
+        if b > to { out.push((std.num.max(a, to), b)) }
+    }
+    s.list = move out
+}

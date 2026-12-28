@@ -1,37 +1,37 @@
-import { ask, Said } from "./ask";
-import { trade } from "./curve";
-import { TIP_MAX } from "./room";
-import { type PoolSide, type PoolView, type Token, toNumber } from "./token";
+import { ask, Said } from "./ask.ts";
+import { trade } from "./curve.ts";
+import { buy, feeOf, type PumpCoin, sell } from "./pump.ts";
+import { type PoolSide, type PoolView, SOL_MINT, type Token, toNumber, USDC_MINT } from "./token.ts";
 
-// What a swap would bring: from the pools of this AMM, and from every other one through Jupiter. The better one wins.
-
-const JUPITER = "https://lite-api.jup.ag/swap/v1";
-
-/** The part of Jupiter's answer that is read here. All of it goes back to Jupiter when the swap is made. */
-interface Answer {
-  outAmount: string;
-  otherAmountThreshold: string;
-  priceImpactPct: string;
-  routePlan: { swapInfo: { label: string }; percent: number }[];
-}
+// What a swap would bring: from the pools of this AMM, and on pump.fun, where a coin has a curve first and a pool later.
+// The better one wins.
 
 export interface Quote {
   from: Token;
   to: Token;
   amount: bigint;
+  /** What really leaves the wallet: less than the amount if there are not that many coins left. */
+  pays: bigint;
   out: bigint;
   /** The swap fails rather than pay less than this. */
   least: bigint;
   /** How much the swap itself moves the price, 0.01 is one percent. */
   impact: number;
+  /** What the pools take on the way, 0.01 is one percent. */
+  fee: number;
   /** The pools on the way, in order. */
   way: string[];
   /** Set when a pool of this AMM pays the most. */
   pool: { view: PoolView; into: PoolSide; outOf: PoolSide } | null;
-  jupiter: Answer | null;
+  /** Set when pump.fun does. */
+  pump: { coin: PumpCoin; buys: boolean } | null;
 }
 
-const least = (out: bigint, slippage: number) => (out * BigInt(10_000 - slippage)) / 10_000n;
+/** At least one unit: a swap that may bring nothing is no swap. */
+function least(out: bigint, slippage: number): bigint {
+  const some = (out * BigInt(10_000 - slippage)) / 10_000n;
+  return some > 0n ? some : 1n;
+}
 
 /** The best of this AMM's pools for a pair, or null if none of them can do it. */
 export function fromPools(pools: PoolView[], from: Token, to: Token, amount: bigint, slippage: number): Quote | null {
@@ -44,7 +44,8 @@ export function fromPools(pools: PoolView[], from: Token, to: Token, amount: big
     if (!done || (best && done.out <= best.out)) continue;
     const before = Number(hasOut) / Number(hasIn);
     const paid = Number(done.out) / Number(amount - done.fee);
-    best = { from, to, amount, out: done.out, least: least(done.out, slippage), impact: Math.max(1 - paid / before, 0), way: ["Blood pool"], pool: { view, into, outOf }, jupiter: null };
+    const impact = Math.max(1 - paid / before, 0);
+    best = { from, to, amount, pays: amount, out: done.out, least: least(done.out, slippage), impact, fee: view.fee / 10_000, way: ["Blood pool"], pool: { view, into, outOf }, pump: null };
   }
   return best;
 }
@@ -61,50 +62,68 @@ export function priceIn(pools: PoolView[], from: Token, to: Token): number | nul
   return price;
 }
 
-async function fromJupiter(from: Token, to: Token, amount: bigint, slippage: number, signal: AbortSignal): Promise<Quote> {
-  const asked = new URLSearchParams({ inputMint: from.mint, outputMint: to.mint, amount: String(amount), slippageBps: String(slippage), restrictIntermediateTokens: "true" });
-  const answer = await ask<Answer>(`${JUPITER}/quote?${asked}`, { signal });
-  const way = answer.routePlan.map(({ swapInfo, percent }) => (percent < 100 ? `${swapInfo.label} ${percent}%` : swapInfo.label));
-  return {
-    from,
-    to,
-    amount,
-    out: BigInt(answer.outAmount),
-    least: BigInt(answer.otherAmountThreshold),
-    impact: Math.max(Number(answer.priceImpactPct) || 0, 0),
-    way,
-    pool: null,
-    jupiter: answer,
-  };
+/** What pump.fun makes of an amount. One side of the pair is the coin, the other what it trades against. */
+export function fromPump(coin: PumpCoin, from: Token, to: Token, amount: bigint, slippage: number): Quote | null {
+  const buys = coin.mint === to.mint;
+  const fill = buys ? buy(coin, amount) : sell(coin, amount);
+  if (!fill) return null;
+  const { pays, out, impact } = fill;
+  const left = BigInt(coin.curve?.left ?? 0);
+  // A curve that does not go on in its pool sells its last coins by their number: exactly these arrive, or none.
+  const last = buys && out === left && (coin.mayhem || coin.cashback !== null);
+  const way = coin.pool ? ["PumpSwap pool"] : buys && out > left ? ["pump.fun curve", "PumpSwap pool"] : ["pump.fun curve"];
+  return { from, to, amount, pays, out, least: last ? out : least(out, slippage), impact, fee: feeOf(coin), way, pool: null, pump: { coin, buys } };
+}
+
+/** What stands on one side of nearly every swap. Neither is a coin of pump.fun, so nobody has to be asked. */
+const MONEY = [SOL_MINT, USDC_MINT];
+
+/** A coin as pump.fun has it right now, or null if it is not one of theirs. */
+export async function pumpCoin(mint: string, signal?: AbortSignal): Promise<PumpCoin | null> {
+  if (MONEY.includes(mint)) return null;
+  try {
+    return (await ask<{ coin: PumpCoin }>(`/api/curve/${mint}`, signal && { signal })).coin;
+  } catch (error) {
+    // Only a clear no means that there is none.
+    if (error instanceof Said && /no coin of pump\.fun/.test(error.message)) return null;
+    throw error;
+  }
+}
+
+/** What people call a token. If nobody can say, its address has to do. */
+async function nameOf(mint: string): Promise<string> {
+  if (mint === SOL_MINT) return "SOL";
+  if (mint === USDC_MINT) return "USDC";
+  return ask<{ token: Token }>(`/api/tokens/${mint}`).then(({ token }) => token.symbol, () => mint);
+}
+
+/** Why there is no price, in a sentence. `sold` and `bought` are what pump.fun has on the two sides. */
+async function refusal(from: Token, to: Token, amount: bigint, sold: PumpCoin | null, bought: PumpCoin | null): Promise<string> {
+  const buys = bought !== null && (bought.quote.mint === from.mint || sold?.quote.mint !== to.mint);
+  const [coin, token, other] = buys ? [bought, to, from] : [sold, from, to];
+  if (!coin) return `There is no pool for ${from.symbol} and ${to.symbol} here yet.`;
+  if (coin.at === "away") return `${token.symbol} left pump.fun for another exchange and cannot be traded here.`;
+  if (coin.quote.mint !== other.mint) return `${token.symbol} can only be ${buys ? "bought with" : "sold for"} ${await nameOf(coin.quote.mint)}.`;
+  if (coin.at === "moving") return `The curve of ${token.symbol} is sold out, and its pool opens in a moment.`;
+  if (buys) return "The amount is too small.";
+  const { coins, quote, extra = "0" } = { extra: undefined, ...(coin.curve ?? coin.pool!) };
+  // A few units go to the fees alone. Whatever is worth more than that is refused because the money is not there.
+  const worth = (amount * (BigInt(quote) + BigInt(extra))) / (BigInt(coins) + amount);
+  return worth < 10n ? "The amount is too small." : `There is not enough ${other.symbol} here for that many ${token.symbol}.`;
 }
 
 /** `slippage` is in hundredths of a percent. Throws a sentence when nobody can do the swap. */
 export async function quote(pools: PoolView[], from: Token, to: Token, amount: bigint, slippage: number, signal: AbortSignal): Promise<Quote> {
   const ours = fromPools(pools, from, to, amount, slippage);
   try {
-    const theirs = await fromJupiter(from, to, amount, slippage, signal);
-    return ours && ours.out >= theirs.out ? ours : theirs;
-  } catch (error) {
-    if (signal.aborted) throw error;
+    const [sold, bought] = await Promise.all([pumpCoin(from.mint, signal), pumpCoin(to.mint, signal)]);
+    const coin = bought?.quote.mint === from.mint ? bought : sold?.quote.mint === to.mint ? sold : null;
+    const theirs = coin && fromPump(coin, from, to, amount, slippage);
+    if (theirs && !(ours && ours.out >= theirs.out)) return theirs;
     if (ours) return ours;
-    const text = error instanceof Error ? error.message : "";
-    throw new Said(/rout|tradable|liquidity/i.test(text) ? `Nobody trades ${from.symbol} for ${to.symbol} in this size.` : "There is no price right now. Try again.");
+    throw new Said(await refusal(from, to, amount, sold, bought));
+  } catch (error) {
+    if (signal.aborted || !ours) throw error;
+    return ours;
   }
-}
-
-/** Jupiter's transaction for a quote, ready to be signed, in base64. */
-export async function jupiterSwap(answer: Answer, user: string): Promise<string> {
-  const { swapTransaction } = await ask<{ swapTransaction: string }>(`${JUPITER}/swap`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      quoteResponse: answer,
-      userPublicKey: user,
-      wrapAndUnwrapSol: true,
-      // Jupiter measures the swap. What a wallet adds is not in that: see room.ts.
-      dynamicComputeUnitLimit: true,
-      prioritizationFeeLamports: { priorityLevelWithMaxLamports: { maxLamports: TIP_MAX, priorityLevel: "high" } },
-    }),
-  });
-  return swapTransaction;
 }

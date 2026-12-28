@@ -1,91 +1,80 @@
-import type { Keypair, PublicKey, Transaction, TransactionInstruction, VersionedTransaction } from "@solana/web3.js";
-import { ask, Said, sleep } from "./ask";
+import type { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
+import { ask, Said } from "./ask";
 import { readHoldings } from "./holdings";
-import { jupiterSwap, type Quote } from "./quote";
-import { makeRoom } from "./room";
+import { follow, type Given, type Journey, type Look } from "./journey";
+import type { Quote } from "./quote";
 import { SOL_MINT, type Token } from "./token";
 import { signTransaction } from "./wallet";
 import { CLOSED } from "./why";
 
-// Everything a visitor signs: built here, signed in the wallet, sent by this site's server and followed until it is done.
+// Everything a visitor signs: built here, signed in the wallet, and followed on its way to the chain until it is done.
 // The Solana library is loaded with the first signature, not with the page.
 
 /** Where a transaction is on its way. `step` counts from 0 when there is more than one to sign. */
 export type Stage =
   | { at: "signing"; step: number; steps: number }
-  | { at: "sending"; step: number; steps: number; signature: string }
-  | { at: "done"; signature: string }
+  | { at: "sending"; step: number; steps: number; journey: Journey }
+  | { at: "done"; journey: Journey }
   | { at: "failed"; why: string };
 
 type Tell = (stage: Stage) => void;
 
-/** What the program needs, and room for the checks that a wallet puts in front of a transaction. */
+/** What a swap needs at the most, 176,000, and room for the checks that a wallet puts in front of a transaction. */
 const UNITS = 400_000;
 /** Millionths of a lamport for each unit: 0.00004 SOL on top of the network's fee. */
 const TIP = 100_000;
-/** A blockhash is good for 150 blocks, which is less than this. */
-const PATIENCE_MS = 60_000;
 
-const chain = () => ask<{ blockhash: string; rent: { pool: number; mint: number }; open: boolean }>("/api/blockhash", { cache: "no-store" });
+const chain = () => ask<{ blockhash: string; rent: { pool: number; mint: number }; open: boolean }>("/api/blockhash?pools", { cache: "no-store" });
 
 interface Order {
   instructions: TransactionInstruction[];
   /** Fresh keys that sign as well. */
   keys?: Keypair[];
+  /** Set if our own program has no part in it. Then nobody has to look whether that is there. */
+  elsewhere?: true;
 }
 
-/** Has the wallet sign one transaction, sends it and waits until it is done. Returns its signature. */
-async function through(order: Order | string, user: string, tell: Tell, step: number, steps: number): Promise<string> {
+/** Has the wallet sign one transaction, sends it and waits until it is done. Returns how it got there. */
+async function through(order: Order, user: string, tell: Tell, step: number, steps: number): Promise<Journey> {
   const web3 = await import("@solana/web3.js");
-  let made: Transaction | VersionedTransaction;
-  if (typeof order === "string") {
-    made = web3.VersionedTransaction.deserialize(Buffer.from(order, "base64"));
-    makeRoom(made);
-  } else {
-    const { blockhash, open } = await chain();
-    // Said before the wallet opens: it would only warn of a transaction that cannot work.
-    if (!open) throw new Said(CLOSED);
-    made = new web3.Transaction({ feePayer: new web3.PublicKey(user), recentBlockhash: blockhash } as never).add(
-      web3.ComputeBudgetProgram.setComputeUnitLimit({ units: UNITS }),
-      web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports: TIP }),
-      ...order.instructions,
-    );
-  }
+  const { blockhash, open } = order.elsewhere ? { ...(await ask<{ blockhash: string }>("/api/blockhash", { cache: "no-store" })), open: true } : await chain();
+  // Said before the wallet opens: it would only warn of a transaction that cannot work.
+  if (!open) throw new Said(CLOSED);
+  const made = new web3.Transaction({ feePayer: new web3.PublicKey(user), recentBlockhash: blockhash } as never).add(
+    web3.ComputeBudgetProgram.setComputeUnitLimit({ units: UNITS }),
+    web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports: TIP }),
+    ...order.instructions,
+  );
   tell({ at: "signing", step, steps });
   const signed = await signTransaction(made).catch((error: unknown) => {
     const text = error instanceof Error ? error.message : "";
     throw new Said(/reject|cancel|denied|declin|refus/i.test(text) || !text ? "You said no in your wallet." : `Your wallet said: ${text.slice(0, 140)}`);
   });
   // The wallet signs first, because it may add checks of its own; the fresh keys sign what it hands back.
-  if (typeof order !== "string" && order.keys?.length) (signed as Transaction).partialSign(...order.keys);
+  if (order.keys?.length) signed.partialSign(...order.keys);
   const transaction = Buffer.from(signed.serialize()).toString("base64");
-  const send = () => ask<{ signature: string }>("/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ transaction }) });
-  const { signature } = await send();
-  tell({ at: "sending", step, steps, signature });
-  for (const start = Date.now(); Date.now() - start < PATIENCE_MS; await sleep(700)) {
-    const answer = await ask<{ status: string; error?: string }>(`/api/tx/${signature}`, { cache: "no-store" }).catch(() => null);
-    if (answer?.status === "done") return signature;
-    if (answer?.status === "failed") throw new Said(answer.error);
-  }
-  throw new Said("It did not get through in time. Look into your wallet before you try again.");
+  return follow({
+    give: (again) => ask<Given>("/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ transaction, again }) }),
+    look: (signature) => ask<Look>(`/api/tx/${signature}`, { cache: "no-store" }),
+    tell: (journey) => tell({ at: "sending", step, steps, journey }),
+  });
 }
 
 /**
  * Runs orders one after the other and tells how far they are. Whatever goes wrong is told as well, never thrown.
  * Returns how many of them went through, and whether that was all.
  */
-async function run(user: string, tell: Tell, orders: () => Promise<(Order | string)[]>): Promise<{ went: number; all: boolean }> {
-  let went = 0;
+async function run(user: string, tell: Tell, orders: () => Promise<Order[]>): Promise<{ went: number; all: boolean }> {
+  const went: Journey[] = [];
   try {
     const list = await orders();
-    let signature = "";
-    for (const order of list) signature = await through(order, user, tell, went++, list.length);
-    tell({ at: "done", signature });
-    return { went, all: true };
+    for (const order of list) went.push(await through(order, user, tell, went.length, list.length));
+    tell({ at: "done", journey: went[went.length - 1] });
+    return { went: went.length, all: true };
   } catch (error) {
     if (!(error instanceof Said)) console.error(error);
     tell({ at: "failed", why: error instanceof Said ? error.message : "Something went wrong. Try again." });
-    return { went: Math.max(went - 1, 0), all: false };
+    return { went: went.length, all: false };
   } finally {
     void readHoldings();
   }
@@ -99,8 +88,11 @@ async function tools() {
 
 export const doSwap = (user: string, quote: Quote, tell: Tell) =>
   run(user, tell, async () => {
-    if (quote.jupiter) return [await jupiterSwap(quote.jupiter, user)];
     const { amm, mintOf, key } = await tools();
+    if (quote.pump) {
+      const { pumpSwap } = await import("./pump-trade");
+      return [{ instructions: pumpSwap(key(user), { ...quote.pump, amount: quote.amount, out: quote.out, least: quote.least }), elsewhere: true }];
+    }
     const { view, into, outOf } = quote.pool!;
     const me = key(user);
     const [from, to] = [mintOf(into), mintOf(outOf)];

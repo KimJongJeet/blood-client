@@ -1,0 +1,826 @@
+/// A line to a leader: QUIC version 1 (RFC 9000 and 9001), as much of it as handing over transactions takes.
+///
+/// It touches no socket and no clock. It is told what came in and how late it is, and says what has to leave.
+/// The other side may open nothing on this line, and what it says is read with bounds on everything.
+namespace bloodclient
+
+/// How a line ended.
+@derive(Copy, Eq, Show)
+pub enum Ending {
+    /// We hung up.
+    Done,
+    /// Nobody answered in time.
+    Silent,
+    /// The handshake broke off.
+    Refused { why: Refusal },
+    /// The other side hung up and gave this reason.
+    HungUp { code: u64 },
+    /// The other side did what QUIC forbids.
+    Broken,
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Opening, Open, Over { how: Ending } }
+
+/// One transaction, on a stream of its own. `left` still has to leave, `there` has arrived. The other side may
+/// refuse to take it.
+pub struct Parcel {
+    body: Vec<u8>
+    left: Spans
+    there: Spans
+    refused: bool
+    priv counted: bool
+    priv sent: u64
+}
+
+/// Something of ours inside a packet that is on the road.
+@derive(Copy, Eq)
+priv enum Part { Talk { from: u64, to: u64 }, Parcel { place: u64, from: u64, to: u64 } }
+
+/// A packet on the road that has to be answered.
+priv struct Flight { number: u64, at: u64, lost: bool, parts: Vec<Part> }
+
+/// Packets under the same keys. They are counted from zero on both sides, and so are the bytes of the handshake
+/// in them: `heard` is what the other side said, `say` what we say.
+priv struct Space {
+    read: Option<Shield>
+    write: Option<Shield>
+    next: u64
+    due: u64
+    seen: Spans
+    floor: u64
+    owes: bool
+    flights: Vec<Flight>
+    heard: Vec<u8>
+    in_place: Spans
+    taken: u64
+    say: Vec<u8>
+    left: Spans
+    there: Spans
+}
+
+/// What the other side allows us, and by which ids it says it was called.
+priv struct Terms { called: Vec<u8>, named: Vec<u8>, retry: Option<Vec<u8>>, streams: u64, data: u64, parcel: u64, quiet_ms: u64 }
+
+pub struct Line {
+    to: std.sys.SocketAddr
+    state: State
+    parcels: Vec<Parcel>
+    /// How long there and back takes, smoothed.
+    rtt: u64
+    /// When we called, and when the line was open.
+    called_at: u64
+    open_at: u64
+    priv ours: [u8; 8]
+    priv called: [u8; 8]
+    priv theirs: Vec<u8>
+    priv named: bool
+    priv retry: Option<Vec<u8>>
+    priv token: Vec<u8>
+    priv handshake: Handshake
+    priv spaces: Vec<Space>
+    priv early: Vec<Vec<u8>>
+    priv new_keys: bool
+    priv confirmed: bool
+    priv asked_at: u64
+    priv heard_at: u64
+    priv measured: bool
+    priv probes: u32
+    priv probe: bool
+    priv challenge: Option<[u8; 8]>
+    priv refused: Vec<u64>
+    priv terms: Terms
+    priv data: u64
+    priv lost: u64
+    priv farewell: Option<u64>
+}
+
+/// Packets that may get lost on one line. A leader who denies that they arrived would have us send them forever.
+priv const LOST_MAX: u64 = 300
+
+/// The three kinds of keys a line goes through, in this order.
+priv const AT_FIRST: u64 = 0
+priv const AT_HANDSHAKE: u64 = 1
+priv const AT_LAST: u64 = 2
+
+/// No datagram of ours is longer. Every road carries this much, and the first ones have to be this long.
+priv const DATAGRAM: u64 = 1200
+/// How many datagrams wait for an answer at most, how many we remember, and how many leave at once.
+priv const FLYING_MAX: u64 = 10
+priv const FLIGHTS_MAX: u64 = 64
+priv const AT_ONCE: u64 = 16
+/// How much a server may say in its handshake, and in how many pieces it may arrive out of order.
+priv const TALK_MAX: u64 = 16384
+priv const SPANS_MAX: u64 = 32
+/// Packets that overtook the ones with their keys.
+priv const EARLY_MAX: u64 = 4
+/// How long a line may take to open, and how often we ask again without an answer.
+priv const OPENING_NS: u64 = 2_000_000_000
+priv const PROBES_MAX: u32 = 5
+/// After so long without a word both sides forget the line, or earlier if the other one says so.
+priv const FORGET_MS: u64 = 15_000
+/// How late an answer may be on top of the way: the server's work, and what it may hold one back for.
+priv const WORK_NS: u64 = 10_000_000
+priv const HOLD_NS: u64 = 25_000_000
+/// A leader's Retry has to leave room for our first message.
+priv const TOKEN_MAX: u64 = 512
+/// The least that is left for frames in a packet: as long as an answer can get.
+priv const ROOM_MIN: u64 = 160
+
+/// Reads a number of QUIC. Its first two bits say how long it is.
+pub fn read_vint(mut r: std.bytes.Reader) -> Option<u64> {
+    let first = r.u8()?
+    let out = (first & 0x3f).to_u64()
+    for _ in 1u64..1 << (first >> 6).to_u64() { out = (out << 8) | r.u8()?.to_u64() }
+    .Some(out)
+}
+
+pub fn push_vint(mut out: std.bytes.Bytes, n: u64) requires n < 1 << 62 {
+    if n < 0x40 {
+        out.push_byte(n.to_u8())
+    } else if n < 0x4000 {
+        out.push_u16_be((n | 0x4000).to_u16())
+    } else if n < 0x4000_0000 {
+        out.push_u32_be((n | 0x8000_0000).to_u32())
+    } else {
+        out.push_u64_be(n | 0xc000_0000_0000_0000)
+    }
+}
+
+/// What we say about our side of the line: when it goes quiet, how long a datagram may be, that we stay where
+/// we are, and our id. It says nothing about streams, so the other side may not open any.
+priv fn own_terms(ours: [u8; 8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(24)
+    for (kind, value) in [(0x01u64, FORGET_MS), (0x03, PACKET_MAX)] {
+        // Both numbers take two bytes.
+        out.push_bytes([kind.to_u8(), 2])
+        push_vint(mut out, value)
+    }
+    out.push_bytes([0x0c, 0, 0x0f, 8])
+    out.push_bytes(ours)
+    out
+}
+
+priv fn read_terms(bytes: [u8]) -> Option<Terms> {
+    let out = Terms { called: [], named: [], retry: .None, streams: 0, data: 0, parcel: 0, quiet_ms: 0 }
+    let r = std.bytes.Reader.new(bytes)
+    let met: u64 = 0
+    while r.remaining() > 0 {
+        let kind = read_vint(mut r)?
+        let size = read_vint(mut r)?
+        let value = r.take(size)?
+        if kind > 0x10 { continue }
+        if (met >> kind) & 1 == 1 { return .None }
+        met |= 1 << kind
+        if kind == 0x00 { out.called = value.to_vec() }
+        if kind == 0x0f { out.named = value.to_vec() }
+        if kind == 0x10 { out.retry = .Some(value.to_vec()) }
+        if kind == 0x01 || kind == 0x04 || kind == 0x07 || kind == 0x09 {
+            let inside = std.bytes.Reader.new(value)
+            let n = read_vint(mut inside)?
+            if inside.remaining() != 0 { return .None }
+            if kind == 0x01 { out.quiet_ms = n } else if kind == 0x04 { out.data = n } else if kind == 0x07 { out.parcel = n } else { out.streams = n }
+        }
+    }
+    .Some(out)
+}
+
+priv fn Space.new() -> Space {
+    Space {
+        read: .None, write: .None, next: 0, due: 0, seen: Spans.new(), floor: 0, owes: false, flights: []
+        heard: [], in_place: Spans.new(), taken: 0, say: [], left: Spans.new(), there: Spans.new()
+    }
+}
+
+/// Forgets the keys, and with them everything that was under way.
+priv fn Space.close(mut s: Space) {
+    s.read = .None
+    s.write = .None
+    s.owes = false
+    s.flights = []
+    s.left = Spans.new()
+}
+
+/// How many datagrams are on the road.
+priv fn Space.flying(s: Space) -> u64 {
+    let out: u64 = 0
+    for f in s.flights { if !f.lost { out += 1 } }
+    out
+}
+
+/// Calls the node with the key `host`, and takes `trust` for a proof that it is there. `seed` has to be secret and
+/// used only once. `rtt` is how long a packet there and back takes, as far as we know.
+pub fn Line.call(to: std.sys.SocketAddr, host: [u8; 32], trust: Trust, seed: [u8; 32], rtt: u64, now: u64) -> Line {
+    let names = next_secret(seed, "names", b"")
+    let ours: [u8; 8] = [0; 8]
+    let called: [u8; 8] = [0; 8]
+    for i in 0u64..8 {
+        ours[i] = names[i]
+        called[i] = names[8 + i]
+    }
+    let (handshake, hello) = Handshake.start(host, trust, next_secret(seed, "random", b""), next_secret(seed, "half", b""), own_terms(ours))
+    let l = Line {
+        to, state: .Opening, parcels: [], rtt, called_at: now, open_at: 0
+        ours, called, theirs: called.to_vec(), named: false, retry: .None, token: []
+        handshake: move handshake, spaces: [Space.new(), Space.new(), Space.new()], early: [], new_keys: false
+        confirmed: false, asked_at: now, heard_at: now, measured: false, probes: 0, probe: false, challenge: .None, refused: []
+        terms: Terms { called: [], named: [], retry: .None, streams: 0, data: 0, parcel: 0, quiet_ms: 0 }, data: 0, lost: 0, farewell: .None
+    }
+    l.spaces[AT_FIRST].left.add(0, hello.len())
+    l.spaces[AT_FIRST].say = move hello
+    l.key_first()
+    l
+}
+
+/// The first keys come from the id we write to.
+priv fn Line.key_first(mut l: Line) {
+    let (client, server) = first_secrets(l.theirs)
+    l.spaces[AT_FIRST].write = .Some(Shield.new(client))
+    l.spaces[AT_FIRST].read = .Some(Shield.new(server))
+}
+
+/// The key that the other side showed, right or wrong.
+pub fn Line.shown(l: Line) -> Option<[u8; 32]> { l.handshake.shown }
+
+pub fn Line.is_over(l: Line) -> bool { l.state is .Over { .. } }
+
+/// How many streams the other side lets us open, and how many bytes it takes on one of them and on all.
+pub fn Line.allowance(l: Line) -> (u64, u64, u64) { (l.terms.streams, l.terms.parcel, l.terms.data) }
+
+/// Puts a transaction on the line and says its place among the parcels. It leaves as soon as the line is open.
+pub fn Line.give(mut l: Line, body: [u8]) -> u64 {
+    let left = Spans.new()
+    left.add(0, body.len())
+    l.parcels.push(Parcel { body: body.to_vec(), left: move left, there: Spans.new(), refused: false, counted: false, sent: 0 })
+    l.parcels.len() - 1
+}
+
+/// Whether all of a parcel has arrived. That says nothing about what becomes of it there.
+pub fn Line.has_arrived(l: Line, place: u64) -> bool {
+    let there = l.parcels[place].there.list
+    there.len() == 1 && there[0] == (0, l.parcels[place].body.len())
+}
+
+/// Hangs up. Whoever gets no word of it would hold the line for us until it goes quiet.
+pub fn Line.hang_up(mut l: Line) { l.end(.Done, 0) }
+
+priv fn Line.end(mut l: Line, how: Ending, code: u64) {
+    if l.is_over() { return }
+    l.state = .Over { how }
+    if !(how is .HungUp { .. }) { l.farewell = .Some(code) }
+}
+
+priv const PROTOCOL_VIOLATION: u64 = 0x0a
+priv const APPLICATION_ERROR: u64 = 0x0c
+/// Reasons of TLS stand behind this one; "bad certificate" is the 42nd.
+priv const TLS_ALERT: u64 = 0x100 + 42
+
+// What comes in
+
+/// The front of a packet, as far as it can be read without a key.
+@derive(Copy, Eq)
+priv enum Cover { First, Handshake, Last, Retry }
+
+priv struct Front { cover: Cover, source: Vec<u8>, number_at: u64, size: u64 }
+
+priv fn read_front(packet: [u8], ours: [u8; 8]) -> Option<Front> {
+    let r = std.bytes.Reader.new(packet)
+    let first = r.u8()?
+    if first < 0x80 {
+        if first & 0x40 == 0 || !r.take(ours.len())?.eq(ours) { return .None }
+        return .Some(Front { cover: .Last, source: [], number_at: r.pos(), size: packet.len() })
+    }
+    // Other versions are named by whoever wants us to give up, too, and nobody signs for that.
+    if r.u32_be()? != 1 || first & 0x40 == 0 { return .None }
+    if r.u8()?.to_u64() != ours.len() || !r.take(ours.len())?.eq(ours) { return .None }
+    let size = r.u8()?.to_u64()
+    if size > 20 { return .None }
+    let source = r.take(size)?.to_vec()
+    let cover: Cover = match (first >> 4) & 3 {
+        0 => .First,
+        2 => .Handshake,
+        3 => return .Some(Front { cover: .Retry, source, number_at: r.pos(), size: packet.len() }),
+        _ => return .None,
+    }
+    // Only a client has a token to show.
+    if cover == .First && read_vint(mut r)? != 0 { return .None }
+    let rest = read_vint(mut r)?
+    if rest > r.remaining() { return .None }
+    .Some(Front { cover, source, number_at: r.pos(), size: r.pos() + rest })
+}
+
+/// Takes a datagram that came from the other side's address.
+pub fn Line.on_datagram(mut l: Line, me: Identity, datagram: [u8], now: u64) {
+    l.read_packets(me, datagram, now)
+    while l.new_keys && !l.is_over() {
+        l.new_keys = false
+        for held in std.mem.take(mut l.early) { l.read_packets(me, held, now) }
+    }
+}
+
+priv fn Line.read_packets(mut l: Line, me: Identity, datagram: [u8], now: u64) {
+    let at: u64 = 0
+    while at < datagram.len() && !l.is_over() {
+        let rest = datagram[at..datagram.len()]
+        let .Some(front) = read_front(rest, l.ours) else { return }
+        at += front.size
+        match front.cover {
+            .Retry => l.on_retry(rest, front),
+            .First => l.on_packet(AT_FIRST, me, rest[0..front.size], front, now),
+            .Handshake => l.on_packet(AT_HANDSHAKE, me, rest[0..front.size], front, now),
+            .Last => l.on_packet(AT_LAST, me, rest[0..front.size], front, now),
+        }
+    }
+}
+
+/// The other side wants to see that our address is ours: we have to call again, with the token it gives us
+/// and by the name it gives itself.
+priv fn Line.on_retry(mut l: Line, packet: [u8], front: Front) {
+    if l.named || l.retry is .Some(_) || !is_retry_for(l.called, packet) { return }
+    if packet.len() - front.number_at <= TAG_SIZE || front.source[0..front.source.len()].eq(l.called) { return }
+    let token = packet[front.number_at..packet.len() - TAG_SIZE]
+    if token.len() > TOKEN_MAX { return }
+    l.token = token.to_vec()
+    l.theirs = front.source.clone()
+    l.retry = .Some(front.source.clone())
+    l.key_first()
+    l.spaces[AT_FIRST].flights = []
+    let all = l.spaces[AT_FIRST].say.len()
+    l.spaces[AT_FIRST].left.add(0, all)
+}
+
+priv fn Line.on_packet(mut l: Line, level: u64, me: Identity, packet: [u8], front: Front, now: u64) {
+    if l.named && level != AT_LAST && front.source != l.theirs { return }
+    let frames = std.bytes.Bytes.with_capacity(packet.len())
+    let .Some(shield) = l.spaces[level].read else {
+        let to_come = if level == AT_HANDSHAKE { l.handshake.is_fresh() } else { level == AT_LAST && l.state == .Opening }
+        if to_come && l.early.len() < EARLY_MAX { l.early.push(packet.to_vec()) }
+        return
+    }
+    let .Some((first, number)) = shield.open(packet, front.number_at, l.spaces[level].due, mut frames) else { return }
+    if number < l.spaces[level].floor || l.spaces[level].seen.has(number) { return }
+    let spare: u8 = if level == AT_LAST { 0x18 } else { 0x0c }
+    if first & spare != 0 || frames.is_empty() || number >= 1 << 61 {
+        l.end(.Broken, PROTOCOL_VIOLATION)
+        return
+    }
+    l.spaces[level].met(number)
+    l.heard_at = now
+    if !l.named {
+        l.named = true
+        l.theirs = front.source.clone()
+    }
+    if l.read_frames(level, frames, now) is .None { l.end(.Broken, PROTOCOL_VIOLATION) }
+    l.listen(me, now)
+}
+
+/// Notes that a packet came in. If too many are missing between the others, the oldest are given up.
+priv fn Space.met(mut s: Space, number: u64) {
+    s.seen.add(number, number + 1)
+    s.due = std.num.max(s.due, number + 1)
+    if s.seen.list.len() > SPANS_MAX {
+        s.floor = s.seen.list[1].0
+        let floor = s.floor
+        s.seen.cut(0, floor)
+    }
+}
+
+/// Reads what is in a packet. `.None` if it breaks the rules.
+priv fn Line.read_frames(mut l: Line, level: u64, frames: [u8], now: u64) -> Option<()> {
+    let r = std.bytes.Reader.new(frames)
+    while r.remaining() > 0 && !l.is_over() {
+        let kind = read_vint(mut r)?
+        // Before the last keys there is only the handshake.
+        if level != AT_LAST && kind > 0x03 && kind != 0x06 && kind != 0x1c { return .None }
+        // Everything asks for an answer but padding, answers and good-byes.
+        if kind != 0 && kind != 0x02 && kind != 0x03 && kind != 0x1c && kind != 0x1d { l.spaces[level].owes = true }
+        match kind {
+            0x00 | 0x01 => {},
+            0x02 | 0x03 => l.on_answer(level, mut r, kind == 0x03, now)?,
+            0x05 => {
+                // It does not want the rest of a parcel. There is no use in sending it again either.
+                let id = read_vint(mut r)?
+                read_vint(mut r)?
+                if id % 4 != 2 || id / 4 >= l.parcels.len() { return .None }
+                if !l.parcels[id / 4].refused { l.refused.push(id / 4) }
+                l.parcels[id / 4].refused = true
+                l.parcels[id / 4].left = Spans.new()
+            },
+            0x06 => {
+                let from = read_vint(mut r)?
+                let size = read_vint(mut r)?
+                let bytes = r.take(size)?
+                if from + size > TALK_MAX { return .None }
+                // After the handshake there are only tickets for another time.
+                if level != AT_LAST { l.spaces[level].hear(from, bytes)? }
+            },
+            0x07 => {
+                let size = read_vint(mut r)?
+                r.skip(size)?
+            },
+            0x10 => l.terms.data = std.num.max(l.terms.data, read_vint(mut r)?),
+            0x13 => l.terms.streams = std.num.max(l.terms.streams, read_vint(mut r)?),
+            0x12 | 0x14 | 0x16 | 0x17 | 0x19 => { read_vint(mut r)? },
+            0x11 | 0x15 => {
+                read_vint(mut r)?
+                read_vint(mut r)?
+            },
+            0x18 => {
+                // Another name to call it by. The one we have lasts longer than this line.
+                read_vint(mut r)?
+                read_vint(mut r)?
+                let size = r.u8()?.to_u64()
+                if size == 0 || size > 20 { return .None }
+                r.skip(size + 16)?
+            },
+            0x1a => {
+                let bytes = r.take(8)?
+                let word: [u8; 8] = [0; 8]
+                for i in 0u64..8 { word[i] = bytes[i] }
+                l.challenge = .Some(word)
+            },
+            0x1b => r.skip(8)?,
+            0x1c | 0x1d => {
+                let code = read_vint(mut r)?
+                l.end(.HungUp { code }, 0)
+            },
+            0x1e => {
+                l.confirmed = true
+                l.spaces[AT_FIRST].close()
+                l.spaces[AT_HANDSHAKE].close()
+            },
+            _ => return .None,
+        }
+    }
+    .Some(())
+}
+
+/// Keeps a piece of what the other side says in its handshake.
+priv fn Space.hear(mut s: Space, from: u64, bytes: [u8]) -> Option<()> {
+    while s.heard.len() < from + bytes.len() { s.heard.push(0) }
+    for i in 0..bytes.len() { s.heard[from + i] = bytes[i] }
+    s.in_place.add(from, from + bytes.len())
+    if s.in_place.list.len() > SPANS_MAX { return .None }
+    .Some(())
+}
+
+/// Reads which of our packets arrived.
+priv fn Line.on_answer(mut l: Line, level: u64, mut r: std.bytes.Reader, counts: bool, now: u64) -> Option<()> {
+    let largest = read_vint(mut r)?
+    read_vint(mut r)?
+    let more = read_vint(mut r)?
+    let first = read_vint(mut r)?
+    if largest >= l.spaces[level].next || first > largest { return .None }
+    let low = largest - first
+    l.on_arrival(level, low, largest, now)
+    for _ in 0..more {
+        let gap = read_vint(mut r)?
+        let size = read_vint(mut r)?
+        if low < gap + 2 || low - gap - 2 < size { return .None }
+        let high = low - gap - 2
+        low = high - size
+        l.on_arrival(level, low, high, now)
+    }
+    if counts { for _ in 0..3 { read_vint(mut r)? } }
+    // What left well before a packet that arrived got lost.
+    let late = l.rtt + l.rtt / 8
+    for i in 0..l.spaces[level].flights.len() {
+        let f = l.spaces[level].flights[i]
+        if !f.lost && f.number < largest && (largest - f.number >= 3 || f.at + late <= now) { l.lose(level, i) }
+    }
+    .Some(())
+}
+
+priv fn Line.on_arrival(mut l: Line, level: u64, low: u64, high: u64, now: u64) {
+    let rest: Vec<Flight> = []
+    for f in move std.mem.take(mut l.spaces[level].flights) {
+        if f.number < low || f.number > high {
+            rest.push(move f)
+            continue
+        }
+        if f.number == high {
+            // The first answer beats what we thought before.
+            l.rtt = if l.measured { (l.rtt * 3 + (now - f.at)) / 4 } else { now - f.at }
+            l.measured = true
+        }
+        l.probes = 0
+        for part in f.parts {
+            match part {
+                .Talk { from, to } => {
+                    l.spaces[level].left.cut(from, to)
+                    l.spaces[level].there.add(from, to)
+                },
+                .Parcel { place, from, to } => {
+                    l.parcels[place].left.cut(from, to)
+                    l.parcels[place].there.add(from, to)
+                },
+            }
+        }
+    }
+    l.spaces[level].flights = move rest
+}
+
+/// Puts what was in a lost packet back on the list, except for what has arrived in another one.
+priv fn Line.lose(mut l: Line, level: u64, i: u64) {
+    l.spaces[level].flights[i].lost = true
+    l.lost += 1
+    if l.lost > LOST_MAX { l.end(.Silent, 0) }
+    for part in l.spaces[level].flights[i].parts.clone() {
+        match part {
+            .Talk { from, to } => {
+                l.spaces[level].left.add(from, to)
+                for (a, b) in l.spaces[level].there.list.clone() { l.spaces[level].left.cut(a, b) }
+            },
+            .Parcel { place, from, to } => {
+                if l.parcels[place].refused { continue }
+                l.parcels[place].left.add(from, to)
+                for (a, b) in l.parcels[place].there.list.clone() { l.parcels[place].left.cut(a, b) }
+            },
+        }
+    }
+}
+
+/// The next whole message of the handshake.
+priv fn Space.next_message(mut s: Space) -> Option<Vec<u8>> {
+    for (from, to) in s.in_place.list {
+        if s.taken < from || s.taken + MESSAGE_HEAD > to { continue }
+        let r = std.bytes.Reader.new(s.heard[s.taken + 1..to])
+        let size = MESSAGE_HEAD + read_u24(mut r)?
+        if s.taken + size > to { return .None }
+        let message = s.heard[s.taken..s.taken + size].to_vec()
+        s.taken += size
+        return .Some(message)
+    }
+    .None
+}
+
+/// Goes on with the handshake as far as its messages are in.
+priv fn Line.listen(mut l: Line, me: Identity, now: u64) {
+    while l.state == .Opening {
+        let level = if l.handshake.is_fresh() { AT_FIRST } else { AT_HANDSHAKE }
+        let .Some(message) = l.spaces[level].next_message() else { return }
+        let answer = std.bytes.Bytes.new()
+        match (try l.handshake.take(me, message, mut answer)) {
+            .Err(why) => l.end(.Refused { why }, TLS_ALERT),
+            .Ok(.More) => {},
+            .Ok(.Keys) => l.use_keys(AT_HANDSHAKE),
+            .Ok(.Done) => {
+                if !l.agree() {
+                    l.end(.Broken, PROTOCOL_VIOLATION)
+                    return
+                }
+                l.use_keys(AT_LAST)
+                l.spaces[AT_HANDSHAKE].left.add(0, answer.len())
+                l.spaces[AT_HANDSHAKE].say = answer.into_vec()
+                l.state = .Open
+                l.open_at = now
+            },
+        }
+    }
+}
+
+priv fn Line.use_keys(mut l: Line, level: u64) {
+    l.spaces[level].read = .Some(Shield.new(l.handshake.server))
+    l.spaces[level].write = .Some(Shield.new(l.handshake.client))
+    l.new_keys = true
+}
+
+/// Takes on what the other side allows, if it was called the way it says. Those ids went over the road in the
+/// open, and here the handshake vouches for them.
+priv fn Line.agree(mut l: Line) -> bool {
+    let .Some(terms) = read_terms(l.handshake.parameters) else { return false }
+    if !terms.called[0..terms.called.len()].eq(l.called) || terms.named != l.theirs || terms.retry != l.retry { return false }
+    l.terms = move terms
+    true
+}
+
+// What goes out
+
+/// How long to wait for an answer.
+priv fn Line.patience(l: Line) -> u64 {
+    let once = l.rtt + l.rtt / 2 + WORK_NS + if l.confirmed { HOLD_NS } else { 0 }
+    once << l.probes.to_u64()
+}
+
+/// Looks at the clock: asks again, and gives up on a side that does not answer.
+pub fn Line.tick(mut l: Line, now: u64) {
+    if l.is_over() { return }
+    if l.state == .Opening && now >= l.called_at + OPENING_NS {
+        l.end(.Silent, 0)
+        return
+    }
+    let flying: u64 = 0
+    for s in l.spaces { flying += s.flying() }
+    // Until the handshake is confirmed the other side may be waiting for us without our knowing.
+    if (flying == 0 && l.confirmed) || now < l.asked_at + l.patience() { return }
+    if l.probes == PROBES_MAX {
+        l.end(.Silent, 0)
+        return
+    }
+    for level in 0u64..3 {
+        for i in 0..l.spaces[level].flights.len() {
+            if !l.spaces[level].flights[i].lost { l.lose(level, i) }
+        }
+    }
+    l.probes += 1
+    l.probe = true
+}
+
+/// How long the line may be quiet before the other side forgets it. Nobody makes us call more than once a second.
+priv fn Line.quiet_ns(l: Line) -> u64 {
+    let ms = if l.terms.quiet_ms == 0 { FORGET_MS } else { std.num.min(FORGET_MS, l.terms.quiet_ms) }
+    std.num.max(ms, 3000) * 1_000_000
+}
+
+/// Asks for a sign of life when it has been quiet for a while. Without one the line ends soon.
+pub fn Line.keep(mut l: Line, now: u64) {
+    if l.state == .Open && l.confirmed && now >= l.heard_at + l.quiet_ns() / 3 && now >= l.asked_at + l.quiet_ns() / 3 { l.probe = true }
+}
+
+/// Writes down what has to leave now.
+pub fn Line.speak(mut l: Line, now: u64, mut out: Vec<Letter>) {
+    for _ in 0..AT_ONCE {
+        let body = std.bytes.Bytes.with_capacity(DATAGRAM)
+        if l.is_over() { l.say_goodbye(mut body) } else { l.fill(mut body, now) }
+        if body.is_empty() { return }
+        out.push(Letter { to: l.to, body })
+    }
+}
+
+/// Fills one datagram. What we say behind the handshake goes along with its end: on its own it could arrive
+/// first, and nobody there could read it.
+priv fn Line.fill(mut l: Line, mut body: std.bytes.Bytes, now: u64) {
+    for level in 0u64..3 {
+        if l.spaces[level].write is .None { continue }
+        let around = body.len() + l.front_size(level) + TAG_SIZE
+        if around + ROOM_MIN > DATAGRAM { return }
+        let frames = std.bytes.Bytes.with_capacity(DATAGRAM)
+        let parts: Vec<Part> = []
+        let asks = l.fill_frames(level, DATAGRAM - around, mut frames, mut parts)
+        if frames.is_empty() { continue }
+        let size = if level == AT_FIRST { DATAGRAM - around } else { std.num.max(frames.len(), 4) }
+        while frames.len() < size { frames.push_byte(0) }
+        let number = l.seal(level, frames, mut body)
+        if asks {
+            l.asked_at = now
+            l.probe = false
+            l.spaces[level].flights.push(Flight { number, at: now, lost: false, parts: move parts })
+            if l.spaces[level].flights.len() > FLIGHTS_MAX { let _ = l.spaces[level].flights.try_remove(0) }
+        }
+        // Whoever can read our part of the handshake needs the first keys no more, and neither do we.
+        if level == AT_HANDSHAKE { l.spaces[AT_FIRST].close() }
+        if level == AT_FIRST { return }
+    }
+}
+
+/// How long the front of a packet is.
+priv fn Line.front_size(l: Line, level: u64) -> u64 {
+    if level == AT_LAST { return 1 + l.theirs.len() + NUMBER_SIZE }
+    let token = if level == AT_FIRST { l.token.len() + if l.token.len() < 0x40 { 1u64 } else { 2 } } else { 0 }
+    1 + 4 + 1 + l.theirs.len() + 1 + l.ours.len() + token + 2 + NUMBER_SIZE
+}
+
+/// Adds a packet with these frames to `body` and says its number.
+priv fn Line.seal(mut l: Line, level: u64, frames: [u8], mut body: std.bytes.Bytes) -> u64 {
+    let number = l.spaces[level].next
+    l.spaces[level].next += 1
+    let front = std.bytes.Bytes.with_capacity(64)
+    // The last two bits say that the number has two bytes.
+    if level == AT_LAST {
+        front.push_byte(0x41)
+        front.push_bytes(l.theirs)
+    } else {
+        front.push_byte(if level == AT_FIRST { 0xc1 } else { 0xe1 })
+        front.push_u32_be(1)
+        front.push_byte(l.theirs.len().to_u8())
+        front.push_bytes(l.theirs)
+        front.push_byte(l.ours.len().to_u8())
+        front.push_bytes(l.ours)
+        if level == AT_FIRST {
+            push_vint(mut front, l.token.len())
+            front.push_bytes(l.token)
+        }
+        front.push_u16_be((0x4000 | (NUMBER_SIZE + frames.len() + TAG_SIZE)).to_u16())
+    }
+    front.push_u16_be((number & 0xffff).to_u16())
+    if l.spaces[level].write is .Some(shield) { shield.seal(front, number, frames, mut body) }
+    number
+}
+
+/// Says which packets came in, the newest first.
+priv fn push_answer(mut out: std.bytes.Bytes, seen: Spans) requires !seen.list.is_empty() {
+    let last = seen.list.len() - 1
+    let (from, to) = seen.list[last]
+    let more = std.num.min(last, 8)
+    out.push_byte(0x02)
+    push_vint(mut out, to - 1)
+    push_vint(mut out, 0)
+    push_vint(mut out, more)
+    push_vint(mut out, to - 1 - from)
+    let above = from
+    for i in 1..=more {
+        let (a, b) = seen.list[last - i]
+        push_vint(mut out, above - b - 1)
+        push_vint(mut out, b - 1 - a)
+        above = a
+    }
+}
+
+/// Puts what has to be said under these keys into `frames`, and into `parts` what of it has to arrive. Says
+/// whether the packet asks for an answer.
+priv fn Line.fill_frames(mut l: Line, level: u64, room: u64, mut frames: std.bytes.Bytes, mut parts: Vec<Part>) -> bool requires room >= ROOM_MIN {
+    let asks = false
+    if l.spaces[level].owes {
+        l.spaces[level].owes = false
+        push_answer(mut frames, l.spaces[level].seen)
+    }
+    if level == AT_LAST && l.challenge is .Some(word) {
+        frames.push_byte(0x1b)
+        frames.push_bytes(word)
+        l.challenge = .None
+        asks = true
+    }
+    if level == AT_LAST {
+        // What is not wanted ends where it was broken off.
+        while frames.len() + 24 < room {
+            let .Some(place) = l.refused.try_pop() else { break }
+            frames.push_byte(0x04)
+            push_vint(mut frames, place * 4 + 2)
+            push_vint(mut frames, 0)
+            push_vint(mut frames, l.parcels[place].sent)
+            asks = true
+        }
+    }
+    if l.probe || l.spaces[level].flying() < FLYING_MAX {
+        while !l.spaces[level].left.list.is_empty() && frames.len() + 24 < room {
+            let (from, end) = l.spaces[level].left.list[0]
+            let to = std.num.min(end, from + room - frames.len() - 8)
+            frames.push_byte(0x06)
+            push_vint(mut frames, from)
+            push_vint(mut frames, to - from)
+            frames.push_bytes(l.spaces[level].say[from..to])
+            l.spaces[level].left.cut(from, to)
+            parts.push(.Talk { from, to })
+            asks = true
+        }
+        if level == AT_LAST { l.fill_parcels(room, mut frames, mut parts) }
+    }
+    // An empty question, if there is nothing else to ask with.
+    if l.probe && parts.is_empty() && !asks && (level == AT_LAST || l.spaces[level + 1].write is .None) {
+        frames.push_byte(0x01)
+        asks = true
+    }
+    asks || !parts.is_empty()
+}
+
+/// Puts parcels into `frames`, as many as the other side allows and as fit.
+priv fn Line.fill_parcels(mut l: Line, room: u64, mut frames: std.bytes.Bytes, mut parts: Vec<Part>) {
+    for place in 0..l.parcels.len() {
+        if l.parcels[place].left.list.is_empty() { continue }
+        let size = l.parcels[place].body.len()
+        if !l.parcels[place].counted {
+            if place >= l.terms.streams || size > l.terms.parcel || l.data + size > l.terms.data { return }
+            l.parcels[place].counted = true
+            l.data += size
+        }
+        while !l.parcels[place].left.list.is_empty() {
+            if frames.len() + 32 > room { return }
+            let (from, end) = l.parcels[place].left.list[0]
+            let to = std.num.min(end, from + room - frames.len() - 16)
+            // It says where the piece belongs and how long it is, and the last one that it is the last.
+            frames.push_byte(if to == size { 0x0f } else { 0x0e })
+            push_vint(mut frames, place * 4 + 2)
+            push_vint(mut frames, from)
+            push_vint(mut frames, to - from)
+            frames.push_bytes(l.parcels[place].body[from..to])
+            l.parcels[place].left.cut(from, to)
+            l.parcels[place].sent = std.num.max(l.parcels[place].sent, to)
+            parts.push(.Parcel { place, from, to })
+        }
+    }
+}
+
+/// Says good-bye once, under every key the other side may have by now.
+priv fn Line.say_goodbye(mut l: Line, mut body: std.bytes.Bytes) {
+    let .Some(code) = l.farewell else { return }
+    l.farewell = .None
+    for level in 0u64..3 {
+        if l.spaces[level].write is .None || (level == AT_FIRST && l.spaces[AT_HANDSHAKE].write is .Some(_)) { continue }
+        let frames = std.bytes.Bytes.with_capacity(DATAGRAM)
+        if level == AT_LAST {
+            frames.push_byte(0x1d)
+            push_vint(mut frames, code)
+        } else {
+            // Before the end of the handshake nobody is told more than that we do not go on.
+            frames.push_byte(0x1c)
+            push_vint(mut frames, if code == 0 { APPLICATION_ERROR } else { code })
+            frames.push_byte(0)
+        }
+        frames.push_byte(0)
+        if level == AT_FIRST {
+            let size = DATAGRAM - l.front_size(level) - TAG_SIZE
+            while frames.len() < size { frames.push_byte(0) }
+        }
+        l.seal(level, frames, mut body)
+    }
+}

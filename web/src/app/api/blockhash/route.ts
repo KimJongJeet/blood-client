@@ -1,4 +1,5 @@
 import { PROGRAM } from "@/lib/amm";
+import { hashFromNode } from "@/lib/courier";
 import { fresh, refuse, rpc } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
@@ -24,14 +25,26 @@ async function programIsThere() {
   return program.there;
 }
 
-/** A blockhash for the next transaction. It is good for half a minute only, so nobody keeps this answer. */
-export async function GET() {
+async function forPools() {
+  rent ??= readRent();
+  rent.catch(() => (rent = null));
+  const [held, open] = await Promise.all([rent, programIsThere()]);
+  return { rent: held, open };
+}
+
+/** The RPC server's own, for when our node does not follow the chain. */
+const hashFromRpc = async () => (await rpc<{ value: { blockhash: string } }>("getLatestBlockhash", { commitment: "confirmed" })).value.blockhash;
+
+/**
+ * A blockhash for the next transaction, out of a block that our node read. It is good for half a minute only, so nobody
+ * keeps this answer. With `?pools` comes what a transaction for our pools has to know besides.
+ */
+export async function GET(request: Request) {
+  const pools = new URL(request.url).searchParams.has("pools");
   try {
-    rent ??= readRent();
-    const [{ value }, held, open] = await Promise.all([rpc<{ value: { blockhash: string } }>("getLatestBlockhash", { commitment: "confirmed" }), rent, programIsThere()]);
-    return fresh({ blockhash: value.blockhash, rent: held, open });
+    const [blockhash, more] = await Promise.all([hashFromNode().then((hash) => hash ?? hashFromRpc()), pools ? forPools() : null]);
+    return fresh({ blockhash, ...more });
   } catch {
-    rent = null;
     return refuse("The chain does not answer right now.", 502);
   }
 }

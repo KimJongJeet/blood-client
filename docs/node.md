@@ -24,6 +24,7 @@ bash node/blood.sh build --release
 | `PORT` | `4790` | TCP port of the feed |
 | `HOST` | `127.0.0.1` | IP address the feed listens on |
 | `GOSSIP_PORT` | unset | UDP port for gossip, on a machine with a public address. The node then lists itself on the network. Unset, it takes any free port, lists no address and only asks |
+| `SEND_KEY` | unset | At least 32 letters. Whoever knows them may [hand in transactions](#to-the-leader). Unset, nobody can |
 
 An empty variable counts as unset. If a setting is wrong, a socket fails or no entrypoint answers, the node says so on stderr and exits with code 1.
 
@@ -35,15 +36,16 @@ sudo sysctl -w net.core.rmem_default=8388608
 
 ## The loop
 
-[`main.blood`](../node/main.blood) has three sockets and one readiness queue: UDP for gossip, UDP for repair, TCP for the feed. Every round does this:
+[`main.blood`](../node/main.blood) has four sockets and one readiness queue: UDP for gossip, UDP for repair, UDP for the lines to the leaders, TCP for the feed. Every round does this:
 
 1. Read the sockets that are ready, at most 256 packets from each UDP socket. Shreds are taken in at once. Gossip packets go into a queue with the time they came in. One of them can cost half a millisecond of signature checks, and a pong that waits behind it must not look like a longer road.
 2. Work on that queue for half a millisecond.
 3. Every 50 ms, tick: look after the helpers and the lane of blocks, send the pulls and pings that are due.
 4. Once a second, render the feed.
 5. In every other round, do one slice of work on the blocks, a millisecond or two. The first of these that has something to do gets the slice: send up to 16 questions, try 8 keys on a leader's signature, read one block, check 8 transaction signatures.
+6. Look after the lines to the leaders, and send what is due there.
 
-The files that decide something, [`client.blood`](../node/client.blood), [`helpers.blood`](../node/helpers.blood) and [`ledger.blood`](../node/ledger.blood), touch no socket and no clock. They get a packet and the time, and put letters into an outbox. So the tests can drive them with captured packets and with a made-up network of sixty nodes.
+The files that decide something, [`client.blood`](../node/client.blood), [`helpers.blood`](../node/helpers.blood), [`ledger.blood`](../node/ledger.blood) and [`courier.blood`](../node/courier.blood), touch no socket and no clock. They get a packet and the time, and put letters into an outbox. So the tests can drive them with captured packets and with a made-up network of sixty nodes.
 
 ```mermaid
 flowchart TB
@@ -57,11 +59,14 @@ flowchart TB
   A <--> L
   L --> B["shred.blood, block.blood<br/>proofs, entries, hashes, signatures"]
   L -->|"blocks that passed"| K["coins.blood<br/>new coins"]
+  L -->|"who leads, what is in a block"| D["courier.blood<br/>signed transactions"]
+  D <-->|"UDP: QUIC"| V(["The leader"])
   C --> F["feed.blood, web.blood<br/>JSON over HTTP"]
   L --> F
   K --> F
+  F <--> D
   classDef box fill:#18181a,stroke:#d3202b,color:#f7f4f3
-  class E,N,P,H,C,R,A,L,B,K,F box
+  class E,N,P,H,C,R,A,L,B,K,F,D,V box
 ```
 
 ## Hello
@@ -137,7 +142,7 @@ As long as the end of a block is not known, the node also looks every 50 ms how 
 
 ### Helpers
 
-The nodes it asks are its helpers ([`helpers.blood`](../node/helpers.blood)): up to 400, out of the 600 nearest that list a public repair address. A newcomer first gets one question that only makes it check the node's address. If it does not react to three of them, it is left alone for two minutes. Reading begins when 200 helpers are ready, or half of them in a smaller network, but at least 12.
+The nodes it asks are its helpers ([`helpers.blood`](../node/helpers.blood)): up to 400, out of the 600 nearest that list a public repair address. One machine counts once, however many keys it has. A newcomer first gets one question that only makes it check the node's address. If it does not react to three of them, it is left alone for two minutes. Reading begins when 200 helpers are ready, or half of them in a smaller network, but at least 12.
 
 Between two ticks a helper gets one question at most. Of two drawn at random, the one that answers more often gets it. One time in eight the first one gets it anyway, so that nobody is forgotten.
 
@@ -265,9 +270,41 @@ When a block is taken back, its coins go with it and its transactions leave the 
 
 The node cannot tell whether a launch or a trade went through. A "buy" is one that was sent.
 
+## To the leader
+
+The node can also hand a signed transaction to whoever makes the next blocks ([`courier.blood`](../node/courier.blood)). No RPC stands on that way.
+
+1. **A blockhash.** `/blockhash` gives out the hash of the block ten blocks back. Every leader knows it by then, and it is good for 140 more. While the node does not follow the chain, there is none.
+2. **Take it in.** `POST /send` takes a transaction from somebody who knows the `SEND_KEY`. It keeps 64 of them, and lets in ten a second, or twenty at once. The shape and every signature are checked first.
+3. **Find the leader.** The ledger already looks for the key that signed the first set of every turn, and tells the courier. The address for transactions stands in that leader's contact record.
+4. **Call.** Whoever asks for a blockhash with the `SEND_KEY` is about to sign. For a minute after that, and for as long as something waits, the node calls every new leader and keeps the lines open. So a transaction usually finds one that is.
+5. **Hand over.** Every transaction gets a stream of its own. It goes to every new leader again until it turns up.
+6. **Look for it.** Every block that passed is searched for the signatures. It is over when 150 blocks came after its blockhash. If the network goes on without the block it was in, it waits again.
+
+A transaction in a block may have failed there. The node does not run it, so it cannot tell.
+
+### QUIC and TLS 1.3
+
+They are written from RFC 9000, 9001, 9002 and 8446, on top of X25519, HKDF, AES-128-GCM and SHA-256 from Blood's standard library ([`quic.blood`](../node/quic.blood), [`handshake.blood`](../node/handshake.blood)). The node offers exactly one of each, because Firedancer has nothing else: `TLS_AES_128_GCM_SHA256`, X25519, Ed25519, and `solana-tpu` as the protocol. The tests use the examples of RFC 9001 and RFC 8448.
+
+A line lives for a minute and carries a few kilobytes. So some of QUIC is left out: new keys on an open line, data before the handshake is done, moving to another address, other versions, and datagrams of more than 1,200 bytes.
+
+### Whose door it is
+
+TLS shows a key. The node takes any key that the other side can sign with, as Agave's own client does. It could insist on the leader's key, but most leaders do not show it: many of them take their transactions through a block builder, who has one key for all. We knocked at 646 doors that stand for 98% of the stake, on 28 December 2026:
+
+| | Only the leader's own key | Any key they can sign with |
+|---|---|---|
+| Doors that opened | 93 | 645 |
+| Their part of that stake | 11.9% | all but one node |
+
+The address stands in a record that the leader signed. So the leader vouches for the door, only not for the key behind it. Somebody on the way in between could read a transaction or drop it, but not change it. The next leader gets it again.
+
+[`knock.blood`](../node/knock.blood) is the program that knocks. `bash node/blood.sh knock` builds it.
+
 ## The feed
 
-Plain JSON over HTTP/1.1, `GET` only, one answer for each connection ([`web.blood`](../node/web.blood)). The pages are rendered ahead and everybody gets the same bytes, so a crowd costs little more than one reader. Only the page of a single coin is made when somebody asks. At most 512 connections are open, each for about ten seconds at most.
+Plain JSON over HTTP/1.1, `GET` for everything but `/send`, one answer for each connection ([`web.blood`](../node/web.blood)). The pages are rendered ahead and everybody gets the same bytes, so a crowd costs little more than one reader. Only the page of a single coin is made when somebody asks. At most 512 connections are open, each for about ten seconds at most.
 
 | Page | Rendered | |
 |---|---|---|
@@ -275,6 +312,9 @@ Plain JSON over HTTP/1.1, `GET` only, one answer for each connection ([`web.bloo
 | `/nodes` | every five seconds | `nodes`: every node as `[id, key, client number, release, round trip in ms, 1 if it has a turbine socket]` |
 | `/coins` | every second | `coins`: the newest 120, the 120 named most in the last two minutes and the 60 named most ever, newest first |
 | `/coin/<address>` | when asked for | `coin`: one row like those in `/coins`. `tape`: its last transactions, newest first |
+| `/blockhash` | when asked for | `slot`, `blockhash`, and `left`, for how many blocks more it is good. 503 while the node does not follow the chain |
+| `POST /send` | | Takes the bytes of a signed transaction, with the header `x-send-key`. 200 when it is taken, 400 when it is none, 401 with another key, 404 when the node has no `SEND_KEY`, 429 or 503 when there are too many |
+| `/sent/<signature>` | when asked for | `state`: `waiting`, `read` or `over`. `leaders`: how many have all of it. Once it is read, `slot`, and `ms` from the moment it came in |
 
 Times are milliseconds since 1970. What `/live` has:
 
@@ -294,6 +334,7 @@ Times are milliseconds since 1970. What `/live` has:
 | `asked`, `answered`, `helpers` | Questions for shreds, answers of all kinds, helpers that are ready |
 | `blocks` | The last 32 that passed, oldest first: `[slot, block id, [node id, key, client number] of the leader, shreds, transactions, signatures, made at, ms until it was checked, parent slot]` |
 | `block` | One checked block from inside. It stays for at least two and a half seconds, a refused one for a minute |
+| `courier` | Leaders `called`, lines `opened`, `strangers` with another key, `silent` ones, transactions `taken`, `read` in a block, `over` |
 
 `block` has `slot`, `parent`, `id`, `phase`, `leader`, `transactions`, `signatures`, `checked`, `made` and `late`, and also: `have`, a 32-bit number for every set with a bit for every shred; `loads`, the transactions of every entry; `sealed`, the number of sets under a good signature; `heir` and `next`, the block built on it and its leader; `flaw`, what was wrong with a refused one.
 
@@ -323,7 +364,16 @@ A row on a tape:
 | [`shred.blood`](../node/shred.blood) | One shred: its shape and its proof. The block id |
 | [`block.blood`](../node/block.blood) | A block out of its shreds: sets, header, entries, footer, hash chain, signatures |
 | [`transaction.blood`](../node/transaction.blood) | The three kinds of transactions: where they end, who signed which bytes |
-| [`seal.blood`](../node/seal.blood) | The Ed25519 check |
+| [`seal.blood`](../node/seal.blood) | Whether a key signed a message |
+| [`ed25519.blood`](../node/ed25519.blood) | The Ed25519 check itself: the one of Blood's library, with its smallest steps [put in line](notes.md#a-small-function-can-cost-a-call) |
+| [`courier.blood`](../node/courier.blood) | Transactions on their way to a leader |
+| [`quic.blood`](../node/quic.blood) | A line to a leader: QUIC, as much of it as that takes |
+| [`handshake.blood`](../node/handshake.blood) | The handshake of TLS 1.3 |
+| [`certificate.blood`](../node/certificate.blood) | The certificate a Solana node shows |
+| [`protect.blood`](../node/protect.blood) | The cover over a QUIC packet |
+| [`aes.blood`](../node/aes.blood) | One block of AES-128. It looks nothing up by a secret, so its time tells nothing about the key |
+| [`spans.blood`](../node/spans.blood) | Which packets came in, which bytes still have to leave |
+| [`knock.blood`](../node/knock.blood) | A program of its own that tries the doors of leaders |
 | [`launch.blood`](../node/launch.blood) | New coins in a transaction, and what it asks pump.fun to do with one |
 | [`coins.blood`](../node/coins.blood) | The coins it remembers, their tapes and their pages |
 | [`feed.blood`](../node/feed.blood) | `/live` and `/nodes` |
@@ -335,7 +385,7 @@ A row on a tape:
 | [`package.blood`](../node/package.blood) | Name, version and entry of the package |
 | [`blood.sh`](../node/blood.sh) | Runs `test`, `check`, `lint` and `build` on a copy of the package |
 
-The 68 tests run with `npm test`:
+The 103 tests run with `npm test`:
 
 | File | What it tests |
 |---|---|
@@ -350,6 +400,12 @@ The 68 tests run with `npm test`:
 | [`ledger_tests.blood`](../node/ledger_tests.blood) | The lane in a network of sixty nodes: empty slots, liars, holes, silence |
 | [`coins_tests.blood`](../node/coins_tests.blood) | Seven real launches, the coins, their pages |
 | [`watch_tests.blood`](../node/watch_tests.blood) | The clock |
+| [`courier_tests.blood`](../node/courier_tests.blood) | Transactions in a made-up network: who is called, what is handed over again, when it is over |
+| [`quic_tests.blood`](../node/quic_tests.blood) | A line to a server of our own, with packets that get lost, come late, twice or damaged |
+| [`handshake_tests.blood`](../node/handshake_tests.blood) | The handshake, whole and bent |
+| [`protect_tests.blood`](../node/protect_tests.blood), [`aes_tests.blood`](../node/aes_tests.blood) | The examples of the standards |
+| [`certificate_tests.blood`](../node/certificate_tests.blood) | Certificates, whole and cut |
+| [`ed25519_tests.blood`](../node/ed25519_tests.blood) | Our copy of the check against the library's |
 
 [`fixtures/`](../node/fixtures) was captured from mainnet: `block.bin` has the 416 data shreds of slot 486108995, `neighbours.bin` two shreds of the block before and one of the block after, `launches.hex` seven transactions that make a coin. The other files have a gossip packet each, one for every kind of record.
 
@@ -396,6 +452,19 @@ The 68 tests run with `npm test`:
 | A block that the next leader does not build on | It is taken back | [ledger](../node/ledger_tests.blood) |
 | A leader nobody knows | Its turn and the block behind it are missed | [ledger](../node/ledger_tests.blood) |
 | A full lane, or ten seconds of silence | The node lands on the newest block, and every slot in between is missed | [ledger](../node/ledger_tests.blood) |
+
+### To the leader
+
+| Input | What happens | Test |
+|---|---|---|
+| A handshake that is wrong by one bit | The line is closed, and nothing was sent on it | [handshake](../node/handshake_tests.blood), [quic](../node/quic_tests.blood) |
+| A packet that is lost, late, doubled or damaged, on either side | The transaction arrives once, and whole | [quic](../node/quic_tests.blood) |
+| Random bytes, under the right keys too | The line ends or goes on, and the node runs on | [quic](../node/quic_tests.blood) |
+| A leader that allows less than a transaction needs | It waits for the allowance | [quic](../node/quic_tests.blood) |
+| A transaction with a changed bit, or one that is cut | It is refused | [courier](../node/courier_tests.blood) |
+| No `SEND_KEY`, or one that is wrong by a letter | It is refused, and no leader is called | [courier](../node/courier_tests.blood) |
+| A private address in a leader's record | It is never called | [courier](../node/courier_tests.blood) |
+| A block that the network went on without | Its transactions go to the leaders again | [courier](../node/courier_tests.blood) |
 
 ### Helpers
 

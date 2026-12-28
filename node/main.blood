@@ -4,6 +4,7 @@
 ///   HOST         the address it listens on, 127.0.0.1 unless set
 ///   GOSSIP_PORT  set it on a machine with a public address: the node then lists itself on the
 ///                network. Unset, it asks from any free port and nobody calls it.
+///   SEND_KEY     what somebody has to know to hand in a transaction. Unset, nobody can
 namespace bloodclient
 
 priv const TICK_NS: u64 = 50_000_000
@@ -16,6 +17,9 @@ priv const BURST: u64 = 256
 priv const HELD_MAX: u64 = 4096
 priv const HELD_NS: u64 = 500_000
 
+/// Nobody guesses a SEND_KEY of this many letters.
+priv const WORD_MIN: u64 = 32
+
 /// A gossip packet and the moment it came out of its socket. One of them can take half a millisecond of
 /// signatures, and a pong that waits behind it must not look like a longer road.
 priv struct Held {
@@ -27,7 +31,7 @@ priv struct Held {
 /// Why the node could not start or had to stop.
 pub enum Stopped {
     NoEntrypoint
-    BadSetting { name: str }
+    BadSetting { name: str, want: str }
 }
 
 /// The time, put right by what the time server said.
@@ -46,7 +50,7 @@ priv fn find_time_server() -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
 /// A port from the environment, or `fallback` when the variable is unset.
 priv fn port_setting(name: str, fallback: u16) -> u16 needs { std.sys.Env } fails { Stopped } {
     let .Some(text) = std.sys.Env.var_non_empty(name) else { return fallback }
-    std.num.parse_u16(text) ?? fail Stopped.BadSetting { name: name.clone() }
+    std.num.parse_u16(text) ?? fail Stopped.BadSetting { name: name.clone(), want: "a port number" }
 }
 
 /// The IPv4 addresses of every entrypoint that resolves.
@@ -109,6 +113,8 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     let web_port = port_setting("PORT", 4790)?
     let gossip_port = port_setting("GOSSIP_PORT", 0)?
     let web_host = std.sys.Env.var_non_empty("HOST") ?? "127.0.0.1"
+    let word = std.sys.Env.var_non_empty("SEND_KEY") ?? ""
+    if word.len() > 0 && word.len() < WORD_MIN { fail Stopped.BadSetting { name: "SEND_KEY", want: "at least $WORD_MIN letters long" } }
 
     let entries = find_entries()
     let welcome = first_welcome(entries)?
@@ -118,6 +124,9 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     let repair = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
     defer std.sys.Net.close_quiet(move repair)
     std.sys.Net.set_nonblocking(repair, true)?
+    let courier = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move courier)
+    std.sys.Net.set_nonblocking(courier, true)?
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(web_host, web_port)?, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
@@ -133,15 +142,19 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         version: Version { major: 0, minor: 1, patch: 0, stage: .Stable, commit: 0, feature_set: 0, client: CLIENT_ID }
         gossip: if gossip_port > 0 { .Some(std.sys.SocketAddr.from_ip(welcome.ip, gossip_port)) } else { .None }
         repair: .None
+        door: .None
         sockets: 0
     }
     std.sys.Stdio.eprintln("bloodclient ${base58(me.key)}, shred version ${welcome.shred_version}, feed on http://$web_host:$web_port/live")
     let c = Client.new(move me, contact, move entries, key_of(std.sys.Random.bytes(32)?), start)
-    let l = Ledger.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), welcome.shred_version)
+    // Most leaders stand behind a builder's door, which shows a key of its own. Solana's own client asks for no more either.
+    let sender = Courier.new(key_of(std.sys.Random.bytes(32)?), .Door, std.bytes.of_str(word))
+    let l = Ledger.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), welcome.shred_version, move sender)
 
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register_fd(mut poll, gossip.borrow(), std.sys.Token { raw: GOSSIP }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poll, repair.borrow(), std.sys.Token { raw: REPAIR }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poll, courier.borrow(), std.sys.Token { raw: COURIER }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let desk = Desk { callers: Map.new() }
     let pages = Pages { live: render_live(mut c, l, start), nodes: render_nodes(c, start), coins: render_coins(l.coins, start) }
@@ -155,7 +168,8 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     // Every round looks at the sockets once and then does one slice of work, a millisecond or two.
     while true {
         let now = watch.now()
-        let wait = if busy || !held.is_empty() || tick_at <= now.ns { 0 } else { tick_at - now.ns }
+        let next = std.num.min(tick_at, l.courier.next_ns())
+        let wait = if busy || !held.is_empty() || next <= now.ns { 0 } else { next - now.ns }
         std.sys.Poll.wait(mut poll, mut ready, .Some(wait))?
         for event in ready {
             if event.token.raw == GOSSIP {
@@ -165,10 +179,19 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
                     let .Some(from) = next_packet(repair, mut inbox) else { break }
                     l.on_packet(c.me, from, inbox, watch.now())
                 }
+            } else if event.token.raw == COURIER {
+                // A leader may send what is dear to read. The blocks do not wait for that.
+                let until = watch.now().ns + HELD_NS
+                for _ in 0..BURST {
+                    let .Some(from) = next_packet(courier, mut inbox) else { break }
+                    let at = watch.now()
+                    l.courier.on_packet(c.me, from, inbox, at)
+                    if at.ns >= until { break }
+                }
             } else if event.token.raw == LISTENER {
                 desk.welcome(listener, mut poll, watch.now())
             } else {
-                desk.serve(mut poll, event.token.raw, pages, l.coins, watch.now())
+                desk.serve(mut poll, event.token.raw, pages, mut l, watch.now())
             }
         }
         now = watch.now()
@@ -204,13 +227,15 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
             busy = l.work(c.me, mut c.roster, now)
         }
         deliver(repair, mut l.outbox)
+        l.courier.tick(c.roster, watch.now())
+        deliver(courier, mut l.courier.outbox)
     }
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
     let why: str = try { run()?; "" } catch {
         Stopped.NoEntrypoint => "no Solana entrypoint answered",
-        Stopped.BadSetting { name } => "$name must be a port number",
+        Stopped.BadSetting { name, want } => "$name must be $want",
         std.sys.IoError { path, .. } => "a socket failed: $path",
         std.os.Errno { code } => "the system failed with code $code",
         std.Malformed { .. } => "HOST must be an IP address",

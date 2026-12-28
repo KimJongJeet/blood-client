@@ -266,7 +266,9 @@ test "the page of one coin has its row and its last transactions, newest first" 
         for wrong in ["", "1$address", "dW34DZVVfgpBHiSUj6cShbcm83REYb9UH5zadKgJfA5", "dW34DZVVfgpBHiSUj6cShbcm83REYb9UH5zadKgJfA0", "1111111111111111111111111111111111111111111111111", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
             assert render_coin(c, wrong, after(0)) is .None
         }
-        let asked = answer("GET /coin/$address HTTP/1.1\r\n\r\n", Pages { live: [], nodes: [], coins: [] }, c, after(0)).into_str()?
+        let l = Ledger.new(1, 50093, no_courier())
+        l.coins = move c
+        let asked = answer("GET /coin/$address HTTP/1.1\r\n\r\n", Pages { live: [], nodes: [], coins: [] }, mut l, after(0)).into_str()?
         assert asked.starts_with("HTTP/1.1 200 ") && asked.contains("\"TURBOPIG\"")
     }
 }

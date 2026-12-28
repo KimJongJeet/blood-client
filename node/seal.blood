@@ -3,5 +3,5 @@ namespace bloodclient
 
 /// Whether the owner of `key` signed `message`.
 pub fn is_signed_by(key: [u8; 32], message: [u8], seal: [u8]) -> bool {
-    std.crypto.ed25519_verify_bytes(key, message, seal) == .Valid
+    bloodclient.ed25519.check(key, message, seal) == .Valid
 }

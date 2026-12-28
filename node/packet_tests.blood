@@ -14,6 +14,7 @@ priv fn contact(me: Identity, gossip: Option<std.sys.SocketAddr>) -> Contact {
         version: Version { major: 0, minor: 1, patch: 7, stage: .Beta, commit: 0xdeadbeef, feature_set: 9, client: CLIENT_ID }
         gossip
         repair: .None
+        door: .None
         sockets: if gossip is .Some(_) { 1 } else { 0 }
     }
 }

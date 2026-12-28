@@ -1,4 +1,4 @@
-import { plain } from "@/lib/format";
+import { plain, short } from "@/lib/format";
 import type { Launch } from "@/lib/launch";
 import type { Frame, Market } from "@/lib/market";
 import { type Bounds, orderOf, type Sort, type Tab, type View } from "./view";
@@ -14,6 +14,9 @@ export type Line = {
   site: string | null;
   x: string | null;
   telegram: string | null;
+  /** Made in pump.fun's mayhem mode, and a name like the one of a bigger coin. */
+  mayhem: boolean;
+  copies: boolean;
   /** Out of the blocks, by our node: the last two of these only for coins it saw being made. */
   made: number | null;
   named: number | null;
@@ -48,13 +51,18 @@ const round = (n: number | null | undefined, digits = 3) => (n == null || !Numbe
 /** A stranger's link, if it is one that a browser opens as a page. */
 export const web = (url: string | null | undefined) => (url && /^https?:\/\/[^\s"'<>]+$/i.test(url) ? url : null);
 
+/** The market's own copy of a coin's picture. Before there is one it names the original at ipfs.io, which other sites may not show. */
+export const iconOf = (market: Market | undefined) => (market?.icon?.startsWith("https://ipfs.io/") ? null : web(market?.icon));
+
 function figures(market: Market | undefined, frame: Frame) {
   const stats = market?.stats[frame];
   return {
-    icon: web(market?.icon),
+    icon: iconOf(market),
     site: web(market?.links.site),
     x: web(market?.links.x),
     telegram: web(market?.links.telegram),
+    mayhem: market?.mayhem ?? false,
+    copies: !!market?.copies && market.copies !== market.mint,
     price: round(market?.price, 4),
     buys: stats?.buys ?? null,
     sells: stats?.sells ?? null,
@@ -92,6 +100,13 @@ export function anyLine(market: Market, frame: Frame): Line {
   return { mint: market.mint, name: plain(market.name, 60) || symbol, symbol, against: null, made: market.made, named: null, beats: null, ...figures(market, frame) };
 }
 
+/** A coin of the watchlist, whoever made it. Until somebody has told its name it goes by its address. */
+export function starLine(mint: string, market: Market | undefined, frame: Frame, known: ReadonlyMap<string, Launch>): Line {
+  const launch = known.get(mint);
+  if (launch) return ourLine(launch, market, frame, known);
+  return market ? anyLine(market, frame) : { mint, name: "", symbol: short(mint, 4), against: null, made: null, named: null, beats: null, ...figures(market, frame) };
+}
+
 /** Hands out the line of last time if nothing in it changed, so that its row is left alone. */
 export function steady(had: Map<string, Line>, line: Line): Line {
   const before = had.get(line.mint);
@@ -120,6 +135,7 @@ const BELONGS: Record<Tab, (line: Line, frame: Frame) => boolean> = {
   bonding: (line) => line.bonded === null && (line.curve ?? 0) > 0,
   bonded: (line) => line.bonded !== null,
   trending: () => true,
+  watchlist: () => true,
 };
 
 const inside = (n: number | null, [least, most]: Bounds) => n !== null && (least === null || n >= least) && (most === null || n <= most);

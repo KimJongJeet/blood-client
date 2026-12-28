@@ -1,0 +1,86 @@
+/// The one kind of certificate Solana's nodes show each other: X.509 around an Ed25519 key.
+///
+/// Nobody vouches for such a certificate. What counts is the key in it: whoever shows it has to sign the
+/// handshake with it, and it has to be the key we expect.
+namespace bloodclient
+
+priv const SEQUENCE: u8 = 0x30
+priv const WHOLE_NUMBER: u8 = 0x02
+priv const VERSION: u8 = 0xa0
+
+/// How X.509 names Ed25519, and how it writes such a key down: this, and then its 32 bytes.
+priv const ED25519_NAME: [u8; 7] = [SEQUENCE, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]
+priv const ED25519_KEY: [u8; 12] = [SEQUENCE, 0x2a, SEQUENCE, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]
+
+/// Wraps `inside` up as one piece of DER.
+priv fn wrapped(tag: u8, inside: [u8]) -> std.bytes.Bytes requires inside.len < 0x10000 {
+    let out = std.bytes.Bytes.with_capacity(inside.len() + 4)
+    out.push_byte(tag)
+    if inside.len() >= 0x100 {
+        out.push_byte(0x82)
+        out.push_u16_be(inside.len().to_u16())
+    } else {
+        if inside.len() >= 0x80 { out.push_byte(0x81) }
+        out.push_byte(inside.len().to_u8())
+    }
+    out.push_bytes(inside)
+    out
+}
+
+/// A certificate for our own key, signed with it.
+pub fn own_certificate(me: Identity) -> Vec<u8> {
+    let name = wrapped(SEQUENCE, wrapped(0x31, wrapped(SEQUENCE, b"\x06\x03\x55\x04\x03\x0c\x0bSolana node")))
+    let body = std.bytes.Bytes.with_capacity(256)
+    // The third version, number one.
+    body.push_bytes([VERSION, 0x03, WHOLE_NUMBER, 0x01, 0x02, WHOLE_NUMBER, 0x01, 0x01])
+    body.push_bytes(ED25519_NAME)
+    body.push_bytes(name)
+    // Good from 1970 to 4096, as the ones that Solana's nodes make.
+    body.push_bytes(wrapped(SEQUENCE, b"\x17\x0d700101000000Z\x18\x0f40960101000000Z"))
+    body.push_bytes(name)
+    body.push_bytes(ED25519_KEY)
+    body.push_bytes(me.key)
+    // It speaks for "localhost", and it may not sign other certificates.
+    let host = wrapped(SEQUENCE, b"\x06\x03\x55\x1d\x11\x04\x0d\x30\x0b\x82\x09localhost")
+    host.push_bytes([SEQUENCE, 0x0c, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, SEQUENCE, 0x00])
+    body.push_bytes(wrapped(0xa3, wrapped(SEQUENCE, host)))
+
+    let signed = wrapped(SEQUENCE, body)
+    let seal = me.sign(signed)
+    signed.push_bytes(ED25519_NAME)
+    signed.push_bytes([0x03, 0x41, 0x00])
+    signed.push_bytes(seal)
+    wrapped(SEQUENCE, signed).into_vec()
+}
+
+/// Reads the head of the next piece, which has to carry `tag`, and says how long its inside is.
+priv fn open_piece(mut r: std.bytes.Reader, tag: u8) -> Option<u64> {
+    if r.u8()? != tag { return .None }
+    let first = r.u8()?
+    let size: u64 = match first {
+        0x81 => r.u8()?.to_u64(),
+        0x82 => r.u16_be()?.to_u64(),
+        _ => if first < 0x80 { first.to_u64() } else { return .None },
+    }
+    if size > r.remaining() { return .None }
+    .Some(size)
+}
+
+priv fn skip_piece(mut r: std.bytes.Reader, tag: u8) -> Option<()> {
+    let size = open_piece(mut r, tag)?
+    r.skip(size)
+}
+
+/// The key a certificate is about. `.None` if it holds another kind of key, or is no certificate.
+pub fn key_in_certificate(der: [u8]) -> Option<[u8; 32]> {
+    let r = std.bytes.Reader.new(der)
+    open_piece(mut r, SEQUENCE)?
+    open_piece(mut r, SEQUENCE)?
+    let ahead = r
+    if ahead.u8()? == VERSION { skip_piece(mut r, VERSION)? }
+    skip_piece(mut r, WHOLE_NUMBER)?
+    // How it is signed, by whom, for how long and for whom.
+    for _ in 0..4 { skip_piece(mut r, SEQUENCE)? }
+    if !r.take(ED25519_KEY.len())?.eq(ED25519_KEY) { return .None }
+    read_key(mut r)
+}
