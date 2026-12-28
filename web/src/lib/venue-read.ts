@@ -3,7 +3,8 @@ import { TOKEN_2022, WSOL } from "./amm.ts";
 import { type Book, book, type Get, type Raw, taxOf } from "./book.ts";
 import { SOL_MINT, USDC_MINT } from "./token.ts";
 import type { Kind, Venue, VenueSide } from "./venue.ts";
-import { CPMM, DAMM, RAYDIUM } from "./venue-trade.ts";
+import { CLMM, CPMM, DAMM, DLMM, RAYDIUM } from "./venue-trade.ts";
+import { type Bin, type Bins, binFee, type Swing, type Tick, tickFee, type Ticks } from "./venue-walk.ts";
 
 // Finds the pools that Raydium and Meteora have for two tokens and reads them, for /api/venues. Nobody is asked for a list:
 // the pools are accounts of their programs, and every one of them names its two tokens.
@@ -19,6 +20,20 @@ interface Now {
 
 type Numbers = Pick<Venue, "takes" | "holds">;
 
+/** Some pools have their money in steps along the price, and many steps together in an account of their own: a part. The
+ *  parts are counted from the price of one to one. */
+interface InParts {
+  /** Where the pool says which step has the price now, and where a bit for every part that has something in it. */
+  now: number;
+  bits: number;
+  /** How far a part reaches. */
+  span: (pool: Book) => number;
+  address: (pool: PublicKey, part: number, span: number) => PublicKey;
+}
+
+/** What a swap of a into b goes through, and what one of b into a. */
+type Ways<T> = [T[], T[]];
+
 interface Layout {
   program: PublicKey;
   size: number;
@@ -29,13 +44,61 @@ interface Layout {
   more: number[];
   /** Where it says how much liquidity it has, if it does. In an empty one there may still lie fees that nobody fetched. */
   liquidity?: number;
+  parts?: InParts;
   /** Null while it does not let anybody swap. `held` are the accounts of its tokens, then those of `more`. */
-  read: (pool: Book, held: Book[], now: Now) => Numbers | null;
+  read: (pool: Book, held: Book[], now: Now, parts: Ways<[number, Book]>) => Numbers | null;
 }
 
 const WHOLE = 1_000_000_000n;
 const inside = (account: Book) => account.u64(64);
 const product = (a: bigint, b: bigint): Numbers["holds"] | null => (a > 0n && b > 0n ? { a: String(a), b: String(b) } : null);
+
+/** Where a program keeps the part of a pool that has this number. */
+const partOf = (program: PublicKey, word: string, pool: PublicKey, number: Buffer) => PublicKey.findProgramAddressSync([Buffer.from(word), pool.toBuffer(), number], program)[0];
+const inEight = (n: number) => Buffer.from(new BigInt64Array([BigInt(n)]).buffer);
+const inFour = (n: number) => Buffer.from(new Int32Array([n]).buffer).reverse();
+
+/** So many bins and ticks are in a part. */
+const [BINS, TICKS] = [70, 60];
+/** So many steps are handed out each way. A swap through more of them would be too much work for one transaction. */
+const STEPS = 40;
+
+/** How much a price has swung. After a while without a swap the moves until then count only in part, and later not at all. */
+function swingOf(pool: Book, rules: number, places: { moves: number; rest: number; from: number; last: number }, step: number, time: bigint): Swing {
+  const [calm, forgets, keeps] = [pool.u16(rules), pool.u16(rules + 2), pool.u16(rules + 4)];
+  const [factor, most, idle] = [pool.u32(rules + 6), pool.u32(rules + 10), time - pool.u64(places.last)];
+  if (idle < BigInt(calm)) return { factor, most, rest: pool.u32(places.rest), from: pool.i32(places.from) };
+  return { factor, most, rest: idle < BigInt(forgets) ? Math.floor((pool.u32(places.moves) * keeps) / 10_000) : 0, from: step };
+}
+
+/** The bins with something for a swap, from the one with the price on. */
+function binsOf(parts: [number, Book][], now: number, orders: boolean, forward: boolean): Bin[] {
+  const all = parts.flatMap(([part, bins]) =>
+    Array.from({ length: BINS }, (_, i): Bin => {
+      const at = 56 + i * 144;
+      const heaps = [bins.u64(at + (forward ? 8 : 0))];
+      // The orders of a bin all go one way. Those that somebody has begun to fill are first.
+      if (orders && (bins.u8(at + 140) === 0) === forward) heaps.push(bins.u64(at + 128), bins.u64(at + 112));
+      return [part * BINS + i, String(bins.u128(at + 16)), ...heaps.filter((heap) => heap > 0n).map(String)];
+    }),
+  );
+  return inOrder(all.filter(([id, , ...heaps]) => heaps.length > 0 && (forward ? id <= now : id >= now)), forward);
+}
+
+/** The ticks that a swap comes to, from the price on. */
+function ticksOf(parts: [number, Book][], width: number, now: number, forward: boolean): Tick[] {
+  const all = parts.flatMap(([part, ticks]) =>
+    Array.from({ length: TICKS }, (_, i): Tick[] => {
+      const [at, id] = [44 + i * 168, (part * TICKS + i) * width];
+      const orders = ticks.u64(at + 124) + ticks.u64(at + 132);
+      const used = orders > 0n || ticks.u128(at + 20) > 0n;
+      return used && (forward ? id <= now : id > now) ? [[id, String(ticks.i128(at + 4)), String(orders)]] : [];
+    }).flat(),
+  );
+  return inOrder(all, forward);
+}
+
+const inOrder = <T extends Bin | Tick>(steps: T[], forward: boolean) => steps.sort(([x], [y]) => (forward ? y - x : x - y)).slice(0, STEPS);
 
 const LAYOUTS: Record<Kind, Layout> = {
   raydium: {
@@ -71,6 +134,28 @@ const LAYOUTS: Record<Kind, Layout> = {
       return holds && { holds, takes: [of(false), of(true)] };
     },
   },
+  clmm: {
+    program: CLMM,
+    size: 1544,
+    mints: [73, 105],
+    vaults: [137, 169],
+    more: [9, 201],
+    liquidity: 237,
+    parts: { now: 269, bits: 904, span: (pool) => TICKS * pool.u16(235), address: (pool, part, span) => partOf(CLMM, "tick_array", pool, inFour(part * span)) },
+    read(pool, [, , settings], { time }, [down, up]) {
+      if (pool.u8(389) & 16 || time <= pool.u64(1080)) return null;
+      const [at, width] = [pool.i32(269), pool.u16(235)];
+      const group = Math.floor(at / width);
+      const swing = pool.u32(1102) === 0 ? null : swingOf(pool, 1096, { from: 1110, rest: 1114, moves: 1118, last: 1122 }, group, time);
+      const takesIn = (["paid", "a", "b"] as const)[pool.u8(390)] ?? "paid";
+      const holds: Ticks = {
+        ...{ at, width, root: String(pool.u128(253)), liquidity: String(pool.u128(237)), base: settings.u32(47), swing, takesIn },
+        ...{ down: ticksOf(down, width, at, true), up: ticksOf(up, width, at, false) },
+      };
+      const share = Number(tickFee(holds, group)) * 1_000;
+      return { holds, takes: [takesIn === "b" ? [0, share] : [share, 0], takesIn === "a" ? [0, share] : [share, 0]] };
+    },
+  },
   damm: {
     program: DAMM,
     size: 1112,
@@ -88,6 +173,29 @@ const LAYOUTS: Record<Kind, Layout> = {
         : { liquidity: String(pool.u128(360)), price: String(pool.u128(456)), low: String(pool.u128(424)), high: String(pool.u128(440)) };
       // Of what goes out, unless the pool wants its fee in b alone.
       return holds && { holds, takes: [[0, share], mode === 0 ? [0, share] : [share, 0]] };
+    },
+  },
+  dlmm: {
+    program: DLMM,
+    size: 904,
+    mints: [88, 120],
+    vaults: [152, 184],
+    more: [552],
+    parts: { now: 76, bits: 584, span: () => BINS, address: (pool, part) => partOf(DLMM, "bin_array", pool, inEight(part)) },
+    read(pool, _, { slot, time }, [down, up]) {
+      // Two of the four sorts of pools open at a time of their own.
+      const waits = [1, 2].includes(pool.u8(75)) && (pool.u8(86) === 0 ? slot : time) < pool.u64(816);
+      if (pool.u8(82) !== 0 || waits) return null;
+      const [at, width, sort] = [pool.i32(76), pool.u16(80), pool.u8(35)];
+      const rewards = [264, 408].some((reward) => !pool.key(reward).equals(PublicKey.default));
+      const orders = sort === 2 || (sort === 0 && !rewards);
+      const holds: Bins = {
+        ...{ at, width, base: pool.u16(8) * width * 10 ** (1 + pool.u8(34)), inB: pool.u8(36) === 1 },
+        swing: swingOf(pool, 10, { moves: 40, rest: 44, from: 48, last: 56 }, at, time),
+        ...{ down: binsOf(down, at, orders, true), up: binsOf(up, at, orders, false) },
+      };
+      const share = Number(binFee(holds, at));
+      return { holds, takes: [holds.inB ? [0, share] : [share, 0], [share, 0]] };
     },
   },
 };
@@ -124,13 +232,32 @@ function dammFee(pool: Book, point: bigint): bigint {
   return all < most ? all : most;
 }
 
-/** What never changes about a pool. */
+/** So many parts are looked at each way. */
+const PARTS = 2;
+
+/** The next parts with something in them, from the one with the price on. The few pools with a price so far out that it has
+ *  its bits elsewhere are left out. */
+function waysOf({ now, bits, span }: InParts, pool: Book): Ways<number> {
+  const here = Math.floor(pool.i32(now) / span(pool));
+  const next = (by: number) => {
+    const found: number[] = [];
+    for (let part = here; Math.abs(part + 0.5) < 512 && found.length < PARTS; part += by) {
+      const bit = part + 512;
+      if ((pool.u8(bits + (bit >> 3)) >> (bit & 7)) & 1) found.push(part);
+    }
+    return found;
+  };
+  return [next(-1), next(1)];
+}
+
+/** What never changes about a pool, and the parts of it that were looked at last. */
 interface Spot {
   kind: Kind;
   address: PublicKey;
   mints: [PublicKey, PublicKey];
   vaults: [PublicKey, PublicKey];
   more: PublicKey[];
+  parts: Map<number, PublicKey>;
 }
 
 const known = new Map<string, { until: number; spots: Spot[] }>();
@@ -151,7 +278,7 @@ const spotsAt = async (kind: Kind, keys: [number, PublicKey][], find: Find): Pro
     const pool = book({ data });
     if (liquidity !== undefined && pool.u128(liquidity - from) === 0n) return [];
     const key = (at: number) => pool.key(at - from);
-    return [{ kind, address, mints: [key(mints[0]), key(mints[1])], vaults: [key(vaults[0]), key(vaults[1])], more: more.map(key) }];
+    return [{ kind, address, mints: [key(mints[0]), key(mints[1])], vaults: [key(vaults[0]), key(vaults[1])], more: more.map(key), parts: new Map() }];
   });
 };
 
@@ -186,6 +313,9 @@ async function inParts(keys: PublicKey[], get: Get): Promise<(Raw | null)[]> {
   return (await Promise.all(parts.map(get))).flat();
 }
 
+/** So often a pool is asked before its parts are taken as they are. */
+const TURNS = 3;
+
 const rank = (mint: PublicKey) => (mint.equals(WSOL) ? 2 : mint.toBase58() === USDC_MINT ? 1 : 0);
 
 /** Every pool of a pair that somebody can swap in right now, as it stands at this moment. */
@@ -194,22 +324,61 @@ export async function readVenues(one: PublicKey, other: PublicKey, find: Find, g
   const [first, second] = [one, other].sort((x, y) => rank(x) - rank(y) || (String(x) < String(y) ? -1 : 1));
   const spots = await spotsOf(first, second, find, get);
   if (!spots.length) return [];
-  const needs = spots.map(({ address, vaults, more }) => [address, ...vaults, ...more]);
-  const answer = await get([first, second, SYSVAR_CLOCK_PUBKEY, ...needs.flat()]);
-  const [firstMint, secondMint, clock] = answer.splice(0, 3);
+  const { mints: [firstMint, secondMint], clock, looks } = await lookAt(spots, [first, second], get);
   if (!firstMint || !secondMint || !clock) return [];
   const [slot, epoch, time] = [0, 16, 32].map(book(clock).u64);
-  return spots.flatMap(({ kind, address, mints, vaults, more }, i) => {
-    const [pool, ...held] = answer.splice(0, needs[i].length);
+  return looks.flatMap(({ spot: { kind, address, mints, vaults, more }, pool, held, ways }) => {
     if (!pool || held.some((account) => !account)) return [];
-    const numbers = LAYOUTS[kind].read(book(pool), held.map((account) => book(account!)), { slot, epoch, time });
+    const parts = ways.map((way) => way.map(({ part, account }) => [part, book(account)])) as Ways<[number, Book]>;
+    const numbers = LAYOUTS[kind].read(book(pool), held.map((account) => book(account!)), { slot, epoch, time }, parts);
     if (!numbers) return [];
     const side = (at: 0 | 1): VenueSide => {
       const mint = mints[at].equals(first) ? firstMint : secondMint;
       return { mint: mints[at].toBase58(), newer: mint.owner === TOKEN_2022.toBase58(), tax: taxOf(mint, epoch), vault: vaults[at].toBase58() };
     };
-    return [{ kind, address: address.toBase58(), a: side(0), b: side(1), ...numbers, more: more.map(String) }];
+    const steps = ways.map((way) => way.map(({ address }) => address.toBase58())) as Ways<string>;
+    return [{ kind, address: address.toBase58(), a: side(0), b: side(1), ...numbers, more: more.map(String), steps }];
   });
+}
+
+interface Look {
+  spot: Spot;
+  pool: Raw | null;
+  held: (Raw | null)[];
+  ways: Ways<{ part: number; address: PublicKey; account: Raw }>;
+}
+
+/** All that the pools consist of, with the two tokens and the clock, everything as it was at one and the same moment. */
+async function lookAt(spots: Spot[], tokens: PublicKey[], get: Get): Promise<{ mints: (Raw | null)[]; clock: Raw | null; looks: Look[] }> {
+  for (let turn = 1; ; turn++) {
+    // While this one waits for its answer, another one may put other parts in there.
+    const known = spots.map(({ parts }) => parts);
+    const needs = spots.map(({ address, vaults, more }, i) => [address, ...vaults, ...more, ...known[i].values()]);
+    const [one, other, clock, ...rest] = await get([...tokens, SYSVAR_CLOCK_PUBKEY, ...needs.flat()]);
+    let missed = false;
+    const looks = spots.map((spot, i): Look => {
+      const [pool, ...accounts] = rest.splice(0, needs[i].length);
+      const held = accounts.splice(0, 2 + spot.more.length);
+      const { parts } = LAYOUTS[spot.kind];
+      if (!parts || !pool) return { spot, pool, held, ways: [[], []] };
+      const wanted = waysOf(parts, book(pool));
+      const all = [...new Set(wanted.flat())];
+      if (all.some((part) => !known[i].has(part))) {
+        const span = parts.span(book(pool));
+        spot.parts = new Map(all.map((part) => [part, known[i].get(part) ?? parts.address(spot.address, part, span)]));
+        missed = true;
+      }
+      const seen = new Map([...known[i]].map(([part, address], n) => [part, { part, address, account: accounts[n] }]));
+      // Behind one that is not known no swap gets any further.
+      const ways = wanted.map((way) => {
+        const end = way.findIndex((part) => !seen.get(part)?.account);
+        return (end < 0 ? way : way.slice(0, end)).map((part) => seen.get(part)!);
+      });
+      return { spot, pool, held, ways: ways as Look["ways"] };
+    });
+    // The first time nobody knows the parts yet, and later the price may have moved on to another one. Then it all starts over.
+    if (!missed || turn === TURNS) return { mints: [one, other], clock, looks };
+  }
 }
 
 /** What a coin trades against: the token that stands on the other side of the pool with the most of its coins. */

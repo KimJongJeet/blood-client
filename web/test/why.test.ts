@@ -60,3 +60,10 @@ test("the pools of Raydium and Meteora have numbers of their own", () => {
   assert.deepEqual([why(refused(RAYDIUM, 40)), why(refused(CPMM, 3012)), why(refused(DAMM, 3012))], [POOR, POOR, POOR]);
   assert.equal(why(refused(CPMM, 6000)), "This pool does not trade right now. Try again later.");
 });
+
+test("and so have those whose price goes in steps", () => {
+  const [CLMM, DLMM] = ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK", "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"];
+  assert.deepEqual([why(refused(CLMM, 6018)), why(refused(CLMM, 6023)), why(refused(DLMM, 6003)), why(refused(DLMM, 3005))], [MOVED, MOVED, MOVED, MOVED]);
+  assert.deepEqual([why(refused(CLMM, 6022)), why(refused(DLMM, 6039))], [SMALL, SMALL]);
+  assert.deepEqual([why(refused(CLMM, 3012)), why(refused(DLMM, 3012))], [POOR, POOR]);
+});

@@ -121,7 +121,7 @@ Blood cannot build programs for Solana. So [`amm/build.mjs`](amm/build.mjs) take
 - For the same reason it cannot check the leader schedule, the validators' vote certificate and the bank hash.
 - Price, volume and holders on the screener come from public market data until then.
 - So the site still asks an RPC for balances, for pools and their prices, and for whether a swap went through. The RPC also sends a swap itself if our node does not answer, or has not read it in a block after four seconds.
-- A swap goes to whoever gives the most: a pool of this AMM, pump.fun, or the pools of Raydium (v4 and CPMM) and Meteora (DAMM v2). Raydium's CLMM and Meteora's DLMM are still missing.
+- A swap goes to whoever gives the most: a pool of this AMM, pump.fun, or the pools of Raydium (v4, CPMM and CLMM) and Meteora (DAMM v2 and DLMM). It uses one pool: it does not split an amount yet, nor go through a third token.
 - Nobody outside has audited the AMM, and its deploy key can still change it. Blood itself is pre-alpha.
 
 ## Roadmap

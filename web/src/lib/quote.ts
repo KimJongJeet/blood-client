@@ -26,8 +26,9 @@ export interface Quote {
   pool: { view: PoolView; into: PoolSide; outOf: PoolSide } | null;
   /** Set when pump.fun does. */
   pump: { coin: PumpCoin; buys: boolean } | null;
-  /** Set when a pool of Raydium or Meteora does. `forward` is a swap of its first token into its second. */
-  venue: { at: Venue; forward: boolean } | null;
+  /** Set when a pool of Raydium or Meteora does. `forward` is a swap of its first token into its second, and `turns` says how
+   *  much work it is. */
+  venue: { at: Venue; forward: boolean; turns: number } | null;
 }
 
 /** At least one unit: a swap that may bring nothing is no swap. */
@@ -85,7 +86,8 @@ export function fromVenues(venues: Venue[], from: Token, to: Token, amount: bigi
     const forward = at.a.mint === from.mint;
     const fill = fillAt(at, amount, forward);
     if (!fill || (best && fill.out <= best.out)) continue;
-    best = { from, to, amount, ...fill, least: least(fill.out, slippage), fee: takeOf(at, forward), way: [`${EXCHANGE[at.kind]} pool`], pool: null, pump: null, venue: { at, forward } };
+    const { turns, ...rest } = fill;
+    best = { from, to, amount, ...rest, least: least(fill.out, slippage), fee: takeOf(at, forward), way: [`${EXCHANGE[at.kind]} pool`], pool: null, pump: null, venue: { at, forward, turns } };
   }
   return best;
 }

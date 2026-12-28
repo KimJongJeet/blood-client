@@ -19,8 +19,9 @@ export type Stage =
 
 type Tell = (stage: Stage) => void;
 
-/** What a swap needs at the most, 176,000, and room for the checks that a wallet puts in front of a transaction. */
-const UNITS = 400_000;
+/** Room for the checks that a wallet puts in front of a transaction, what nearly every swap may use together with that, and
+ *  what the chain allows at the most. */
+const [ROOM, UNITS, MOST_UNITS] = [200_000, 400_000, 1_400_000];
 /** Millionths of a lamport for each unit: 0.00004 SOL on top of the network's fee. */
 const TIP = 100_000;
 
@@ -32,6 +33,8 @@ interface Order {
   keys?: Keypair[];
   /** Set if our own program has no part in it. Then nobody has to look whether that is there. */
   elsewhere?: true;
+  /** What it needs at the most, if that may be more than usual. */
+  work?: number;
 }
 
 /** Has the wallet sign one transaction, sends it and waits until it is done. Returns how it got there. */
@@ -41,7 +44,7 @@ async function through(order: Order, user: string, tell: Tell, step: number, ste
   // Said before the wallet opens: it would only warn of a transaction that cannot work.
   if (!open) throw new Said(CLOSED);
   const made = new web3.Transaction({ feePayer: new web3.PublicKey(user), recentBlockhash: blockhash } as never).add(
-    web3.ComputeBudgetProgram.setComputeUnitLimit({ units: UNITS }),
+    web3.ComputeBudgetProgram.setComputeUnitLimit({ units: Math.min(Math.max(UNITS, ROOM + (order.work ?? 0)), MOST_UNITS) }),
     web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports: TIP }),
     ...order.instructions,
   );
@@ -94,8 +97,9 @@ export const doSwap = (user: string, quote: Quote, tell: Tell) =>
       return [{ instructions: pumpSwap(key(user), { ...quote.pump, amount: quote.amount, out: quote.out, least: quote.least }), elsewhere: true }];
     }
     if (quote.venue) {
-      const { venueSwap } = await import("./venue-trade");
-      return [{ instructions: venueSwap(key(user), { venue: quote.venue.at, forward: quote.venue.forward, amount: quote.amount, least: quote.least }), elsewhere: true }];
+      const { venueSwap, workOf } = await import("./venue-trade");
+      const { at, forward, turns } = quote.venue;
+      return [{ instructions: venueSwap(key(user), { venue: at, forward, amount: quote.amount, least: quote.least }), elsewhere: true, work: workOf(turns) }];
     }
     const { view, into, outOf } = quote.pool!;
     const me = key(user);

@@ -6,10 +6,12 @@ const PROGRAM = "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm";
 /** Pump.fun's two programs: the one with the curves, and PumpSwap with the pools behind them. */
 const PUMP = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 const PUMP_SWAP = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
-/** The pools of Raydium, older and newer ones, and those of Meteora. */
+/** The pools of Raydium, older ones, newer ones and those with ticks, then those of Meteora, the second with bins. */
 const RAYDIUM = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8";
 const CPMM = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
+const CLMM = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
 const DAMM = "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG";
+const DLMM = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
 /** For when the program itself is not there. */
 export const CLOSED = "The pools do not answer right now. Try again later.";
 const POOR = /insufficient lamports|insufficient funds|InsufficientFundsForRent|InsufficientFundsForFee|InvalidAccountForFee|no record of a prior credit|(?<!Program)AccountNotFound|debit an account but found no record/i;
@@ -56,11 +58,14 @@ const IN_POOL: Record<number, string> = {
   6079: CHANGED,
 };
 
-/** What the pools of the others refuse with. 3012 is a token account that is not there, so there is nothing in it. */
+/** What the pools of the others refuse with. 3012 is a token account that is not there, so there is nothing in it. A swap that
+ *  brings all accounts it needs lacks one (3005, 6023, 6024) only if the price has gone where nobody expected it. */
 const IN_VENUE: Record<string, Record<number, string>> = {
   [RAYDIUM]: { 22: SHUT, 29: SMALL, 30: MOVED, 36: FEWER, 38: EMPTY, 40: EMPTY },
   [CPMM]: { 3012: EMPTY, 6000: SHUT, 6005: MOVED, 6006: SMALL, 6012: FEWER },
+  [CLMM]: { 3012: EMPTY, 6000: SHUT, 6016: FEWER, 6018: MOVED, 6020: SMALL, 6022: SMALL, 6023: MOVED, 6024: MOVED, 6035: FEWER, 6036: FEWER },
   [DAMM]: { 3012: EMPTY, 6002: MOVED, 6003: SHUT, 6006: SMALL, 6015: FEWER, 6023: FEWER, 6069: SMALL, 6075: SHUT },
+  [DLMM]: { 3005: MOVED, 3012: EMPTY, 6003: MOVED, 6012: FEWER, 6037: FEWER, 6038: FEWER, 6039: SMALL, 6042: SHUT, 6112: SMALL },
 };
 
 /** For when nobody says whose number it is. Where both have one, the likelier reason of the two. */

@@ -148,13 +148,14 @@ const venue = (kind: Venue["kind"], a: Token, hasA: bigint, b: Token, hasB: bigi
   takes: [[take, 0], [take, 0]],
   holds: { a: String(hasA), b: String(hasB) },
   more: [],
+  steps: [[], []],
 });
 
 test("the best pool of Raydium and Meteora is taken, in either direction", async () => {
   const [shallow, deep] = [venue("raydium", STRANGE, 10n ** 12n, SOL, 10n ** 10n), venue("damm", SOL, 10n ** 12n, STRANGE, 10n ** 14n)];
   elsewhere = { venues: [shallow, deep], against: null };
   const one = await swap(SOL, STRANGE, 10n ** 9n);
-  assert.deepEqual([one.way, one.venue, one.pump, one.pool, one.fee], [["Meteora pool"], { at: deep, forward: true }, null, null, 0.0025]);
+  assert.deepEqual([one.way, one.venue, one.pump, one.pool, one.fee], [["Meteora pool"], { at: deep, forward: true, turns: 1 }, null, null, 0.0025]);
   const back = await swap(STRANGE, SOL, one.out);
   assert.ok(back.out < 10n ** 9n && back.out > 990_000_000n && back.venue?.forward === false);
   assert.equal(fromVenues([shallow], SOL, STRANGE, 10n ** 9n, 50)?.way[0], "Raydium pool");

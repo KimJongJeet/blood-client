@@ -6,26 +6,29 @@ import type { Kind, Venue, VenueSide } from "./venue.ts";
 
 export const RAYDIUM = new PublicKey("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8");
 export const CPMM = new PublicKey("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C");
+export const CLMM = new PublicKey("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK");
 export const DAMM = new PublicKey("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG");
+export const DLMM = new PublicKey("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo");
+const MEMO = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
 /** The addresses that sign for all pools of a program. */
 const SIGNS = {
   raydium: new PublicKey("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1"),
   cpmm: new PublicKey("GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL"),
   damm: new PublicKey("HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC"),
 };
-const DAMM_EVENTS = PublicKey.findProgramAddressSync([Buffer.from("__event_authority")], DAMM)[0];
+const [DAMM_EVENTS, DLMM_EVENTS] = [DAMM, DLMM].map((program) => PublicKey.findProgramAddressSync([Buffer.from("__event_authority")], program)[0]);
 
 const read = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: false });
 const write = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: true });
 const sign = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: true, isWritable: false });
 
-/** The bytes an instruction is known by and two amounts of 64 bits, the low byte first. */
-function data(tag: string, amount: bigint, least: bigint): Buffer {
-  const bytes = Buffer.concat([Buffer.from(tag, "hex"), Buffer.alloc(16)]);
+/** The bytes an instruction is known by and two amounts of 64 bits, the low byte first, then what else it wants to be told. */
+function data(tag: string, amount: bigint, least: bigint, rest: string): Buffer {
+  const bytes = Buffer.concat([Buffer.from(tag, "hex"), Buffer.alloc(16), Buffer.from(rest, "hex")]);
   // The Buffer of browsers does not know how to write 64 bits.
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  view.setBigUint64(bytes.length - 16, amount, true);
-  view.setBigUint64(bytes.length - 8, least, true);
+  view.setBigUint64(tag.length / 2, amount, true);
+  view.setBigUint64(tag.length / 2 + 8, least, true);
   return bytes;
 }
 
@@ -38,6 +41,7 @@ interface Parts {
   into: Place;
   outOf: Place;
   more: PublicKey[];
+  steps: PublicKey[];
 }
 
 interface Place extends MintOf {
@@ -46,7 +50,7 @@ interface Place extends MintOf {
   mine: PublicKey;
 }
 
-const CALLS: Record<Kind, { program: PublicKey; tag: string; keys: (parts: Parts) => AccountMeta[] }> = {
+const CALLS: Record<Kind, { program: PublicKey; tag: string; rest?: string; keys: (parts: Parts) => AccountMeta[] }> = {
   raydium: {
     program: RAYDIUM,
     tag: "10",
@@ -71,6 +75,28 @@ const CALLS: Record<Kind, { program: PublicKey; tag: string; keys: (parts: Parts
       write(prices),
     ],
   },
+  clmm: {
+    program: CLMM,
+    tag: "2b04ed0b1ac91e62",
+    // The price may go anywhere, and the amount is that of what comes in.
+    rest: `${"00".repeat(16)}01`,
+    keys: ({ user, pool, into, outOf, more: [settings, prices], steps }) => [
+      sign(user),
+      read(settings),
+      write(pool),
+      write(into.mine),
+      write(outOf.mine),
+      write(into.vault),
+      write(outOf.vault),
+      write(prices),
+      read(TOKEN),
+      read(TOKEN_2022),
+      read(MEMO),
+      read(into.mint),
+      read(outOf.mint),
+      ...steps.map(write),
+    ],
+  },
   damm: {
     program: DAMM,
     tag: "f8c69e91e17587c8",
@@ -92,7 +118,37 @@ const CALLS: Record<Kind, { program: PublicKey; tag: string; keys: (parts: Parts
       read(DAMM),
     ],
   },
+  dlmm: {
+    program: DLMM,
+    tag: "414b3f4ceb5b5b88",
+    // Its tokens need nobody else for a transfer.
+    rest: "00000000",
+    keys: ({ user, pool, a, b, into, outOf, more: [prices], steps }) => [
+      write(pool),
+      // The program's own address stands for what is not there: a second map of the bins, and here again somebody who brought the swap.
+      read(DLMM),
+      write(a.vault),
+      write(b.vault),
+      write(into.mine),
+      write(outOf.mine),
+      read(a.mint),
+      read(b.mint),
+      write(prices),
+      read(DLMM),
+      sign(user),
+      read(a.program),
+      read(b.program),
+      read(MEMO),
+      read(DLMM_EVENTS),
+      read(DLMM),
+      ...steps.map(write),
+    ],
+  },
 };
+
+/** The most work that a swap needs which goes through so many turns: on mainnet 27 of them took 301,081 units at Raydium, and
+ *  40 of them 260,425 at Meteora. */
+export const workOf = (turns: number) => 80_000 + 10_000 * turns;
 
 export interface VenueOrder {
   venue: Venue;
@@ -110,11 +166,12 @@ export function venueSwap(user: PublicKey, { venue, forward, amount, least }: Ve
   };
   const [a, b] = [place(venue.a), place(venue.b)];
   const [into, outOf] = forward ? [a, b] : [b, a];
-  const { program, tag, keys } = CALLS[venue.kind];
+  const { program, tag, rest = "", keys } = CALLS[venue.kind];
+  const [more, steps] = [venue.more, venue.steps[forward ? 0 : 1]].map((list) => list.map((one) => new PublicKey(one)));
   const swap = new TransactionInstruction({
     programId: program,
-    keys: keys({ user, pool: new PublicKey(venue.address), a, b, into, outOf, more: venue.more.map((one) => new PublicKey(one)) }),
-    data: data(tag, amount, least),
+    keys: keys({ user, pool: new PublicKey(venue.address), a, b, into, outOf, more, steps }),
+    data: data(tag, amount, least, rest),
   });
   return [
     ...(into.mint.equals(WSOL) ? wrap(user, amount) : []),

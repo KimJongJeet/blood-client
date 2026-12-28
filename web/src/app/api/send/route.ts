@@ -6,11 +6,11 @@ import type { Given } from "@/lib/journey";
 import { isTooMuch } from "@/lib/pace";
 import { PUMP, PUMP_SWAP } from "@/lib/pump-trade";
 import { fresh, refuse, rpc, RpcError } from "@/lib/rpc";
-import { CPMM, DAMM, RAYDIUM } from "@/lib/venue-trade";
+import { CLMM, CPMM, DAMM, DLMM, RAYDIUM } from "@/lib/venue-trade";
 import { why } from "@/lib/why";
 
 /** Our own AMM, pump.fun with its curves and its pools, and the pools of Raydium and Meteora. */
-const SWAPS = [PROGRAM, PUMP, PUMP_SWAP, RAYDIUM, CPMM, DAMM].map(String);
+const SWAPS = [PROGRAM, PUMP, PUMP_SWAP, RAYDIUM, CPMM, CLMM, DAMM, DLMM].map(String);
 /** The most bytes a transaction may have. */
 const MOST = 1_232;
 /** What one visitor may send in a minute through our node, and in all. Our node tries nothing out, so junk would take places. */
