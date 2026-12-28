@@ -34,7 +34,7 @@ export const Ticker = memo(function Ticker() {
         <span className="max-sm:sr-only">Trending</span>
       </h2>
       {/* It can be pushed along by hand, too. */}
-      <div className="h-full min-w-0 flex-1 overflow-x-auto [mask-image:linear-gradient(90deg,transparent,#000_18px,#000_calc(100%-36px),transparent)] [scrollbar-width:none]">
+      <div className="h-full min-w-0 flex-1 overflow-x-auto [mask-image:linear-gradient(90deg,transparent,#000_28px,#000_calc(100%-36px),transparent)] [scrollbar-width:none]">
         {coins && (
           <div
             onAnimationIteration={() => setOrder(latest)}
@@ -62,7 +62,7 @@ function Coins({ coins, again = false }: { coins: Market[]; again?: boolean }) {
           <li key={mint}>
             <Link href={`/screener/${mint}`} prefetch={false} tabIndex={again ? -1 : undefined} title={plain(name, 60)} className="flex h-full items-center gap-2 px-3 text-[14px] tabular-nums transition-colors hover:bg-white/[0.08] focus-visible:-outline-offset-2">
               <span className="text-white/45">#{i + 1}</span>
-              <Face mint={mint} icon={iconOf(coin)} ours={false} className="size-[22px] !rounded-[6px]" />
+              <Face mint={mint} icon={iconOf(coin)} ours={/pump/i.test(coin.launchpad ?? "") || mint.endsWith("pump")} className="size-[22px] !rounded-[6px]" />
               <span className="whitespace-nowrap font-semibold">{symbol}</span>
               <span className={`min-w-[50px] ${tone(hour)}`}>{percent(hour)}</span>
             </Link>

@@ -6,6 +6,7 @@ import type { Cut } from "@/lib/candles";
 import { plain } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { amount, dollars, percent, price } from "@/lib/money";
+import { SolMark, VenueMark } from "../../icons/BrandIcons";
 import { type Drawing, ends, type RoleFlow } from "./draw";
 import { INDICATOR_META, type IndicatorValues } from "./indicators";
 
@@ -60,7 +61,16 @@ export function Legend({
           <span aria-hidden className="hidden text-white/25 @min-[540px]:inline">
             ·
           </span>
-          <span className="hidden text-white/60 @min-[540px]:inline">{venue}</span>
+          <span className="hidden items-center gap-1 text-white/60 @min-[540px]:inline-flex">
+            <VenueMark
+              venue={venueProp}
+              launchpad={market?.launchpad}
+              bonded={market?.bonded}
+              size={12}
+              className="shrink-0"
+            />
+            <span>{venue}</span>
+          </span>
           <span aria-hidden className="text-white/25">
             ·
           </span>
@@ -138,11 +148,17 @@ export function Legend({
                 : "hidden @min-[540px]:flex"
           }`}
         >
-          <span className="hidden @min-[540px]:inline">
-            Volume{" "}
-            <span className={`font-medium ${tone}`}>
-              {cut.unit === "usd" ? dollars(volume) : `${amount(volume)} SOL`}
-            </span>
+          <span className="hidden items-center gap-1 @min-[540px]:inline-flex">
+            <span>Volume</span>
+            {cut.unit === "usd" ? (
+              <span className={`font-medium ${tone}`}>{dollars(volume)}</span>
+            ) : (
+              <span className={`inline-flex items-center gap-1 font-medium ${tone}`}>
+                <SolMark size={10} className="inline-block shrink-0" />
+                <span>{amount(volume)}</span>
+                <span className="sr-only">SOL</span>
+              </span>
+            )}
           </span>
           <IndicatorReadouts values={indicators} cut={cut} />
         </div>

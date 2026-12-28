@@ -198,6 +198,7 @@ export function CoinPage({ mint }: { mint: string }) {
           pools={pools}
           ath={ath}
           safety={safety}
+          onOpenClusters={openClusters}
         />
       </div>
 

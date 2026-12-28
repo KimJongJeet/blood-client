@@ -33,7 +33,7 @@ export function Beats({ bars, className }: { bars: string; className: string }) 
 }
 
 /** The way of the price over the last day in the colour of its change, and a shade of it down to the foot. */
-export function Trend({ line, className }: { line: Line; className: string }) {
+export function Trend({ line, change, className }: { line: Line; change?: number | null; className: string }) {
   const way = trend(line, now());
   if (!way) return null;
   let [edge, shade] = ["", ""];
@@ -45,7 +45,7 @@ export function Trend({ line, className }: { line: Line; className: string }) {
     if (low) shade += `M${x} ${TALL - low}h1v${low}h-1z`;
   });
   return (
-    <svg viewBox={`0 0 ${WIDE} ${TALL}`} shapeRendering="crispEdges" fill="currentColor" aria-hidden className={`${tone(way.change)} ${className}`}>
+    <svg viewBox={`0 0 ${WIDE} ${TALL}`} shapeRendering="crispEdges" fill="currentColor" aria-hidden className={`${tone(change ?? way.change)} ${className}`}>
       <path d={shade} opacity="0.22" />
       <path d={edge} />
     </svg>
@@ -135,8 +135,10 @@ export function Face({ mint, icon, ours, className = "size-9" }: { mint: string;
   // pump.fun has the picture of a new coin before anybody else, but not always at once. Null until it has said so.
   const [early, setEarly] = useState<boolean | null>(null);
   const [got, setGot] = useState(() => found.get(mint) ?? null);
+  const [failedIcon, setFailedIcon] = useState<string | null>(null);
   const tries = useRef(0);
-  const source = ours ? (got ?? (early ? pictureOf(mint) : early === false ? icon : null)) : icon;
+  const safeIcon = icon && icon !== failedIcon ? icon : null;
+  const source = ours ? (got ?? (early ? pictureOf(mint) : early === false ? safeIcon : null)) : safeIcon;
   const there = got !== null && got === source;
   const asks = ours && !early && got === null;
   useEffect(() => {
@@ -171,7 +173,12 @@ export function Face({ mint, icon, ours, className = "size-9" }: { mint: string;
     if (there) {
       found.delete(mint);
       setGot(null);
-    } else if (source !== icon) setEarly(false);
+    }
+    if (source && source === icon) {
+      setFailedIcon(source);
+    } else if (source !== safeIcon) {
+      setEarly(false);
+    }
   };
   return (
     <span ref={spot} aria-hidden className={`relative grid shrink-0 place-items-center overflow-hidden rounded-[8px] bg-well ${className}`}>

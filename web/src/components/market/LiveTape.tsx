@@ -7,6 +7,7 @@ import type { Market } from "@/lib/market";
 import { age, amount, dollars } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import { type Trade, type Trades as TradesPage, useTradesOf } from "@/lib/trades";
+import { SolMark } from "../icons/BrandIcons";
 import styles from "./market.module.css";
 import { Price, useNow } from "./parts";
 
@@ -215,10 +216,10 @@ export function LiveTape({
           type="button"
           onClick={() => setUnit((current) => (current === "sol" ? "usd" : "sol"))}
           aria-label={`Showing amounts in ${unit.toUpperCase()}. Switch to ${unit === "sol" ? "USD" : "SOL"}`}
-          title={`Switch amount column to ${unit === "sol" ? "USD" : "SOL"}`}
-          className="h-[24px] shrink-0 rounded-[5px] border border-white/15 bg-white/[0.04] px-1.5 text-[11px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white"
+          title={unit === "sol" ? "Showing SOL (click for USD)" : "Showing USD (click for SOL)"}
+          className="inline-flex h-[24px] w-[26px] shrink-0 items-center justify-center rounded-[5px] border border-white/15 bg-white/[0.04] text-[11.5px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white"
         >
-          {unit === "sol" ? "SOL" : "USD"}
+          {unit === "sol" ? <SolMark size={12} /> : "$"}
         </button>
       </div>
 
@@ -233,7 +234,14 @@ export function LiveTape({
         <div
           className={`${COLUMNS} sticky top-0 z-10 h-7 border-b border-white/10 bg-[#161618] text-[11px] font-medium text-white/65`}
         >
-          <span className="text-right">{unit === "sol" ? "SOL" : "USD"}</span>
+          {unit === "sol" ? (
+            <span className="inline-flex items-center justify-end gap-1">
+              <SolMark size={10} />
+              SOL
+            </span>
+          ) : (
+            <span className="text-right">USD</span>
+          )}
           <span className="text-right">{supply ? "MC" : "Price"}</span>
           <span className="pl-1.5">Trader</span>
           <span className="text-right">Age</span>

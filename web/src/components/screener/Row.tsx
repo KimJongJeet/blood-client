@@ -6,6 +6,13 @@ import { memo } from "react";
 import type { Frame } from "@/lib/market";
 import { amount, dollars, percent } from "@/lib/money";
 import { Price } from "../market/parts";
+import {
+  AvatarCornerBadge,
+  avatarRingClass,
+  resolveVenueMeta,
+  SolMark,
+  UsdcMark,
+} from "../icons/BrandIcons";
 import { GRID, HIDES, THEIR_GRID } from "./columns";
 import type { Line } from "./lines";
 import { Age, Beats, CopyMint, Face, Figure, Still, tone, Trend, Vein } from "./parts";
@@ -103,27 +110,46 @@ const OPENS =
 const Who = memo(
   function Who({ line }: { line: Line }) {
     const { mint, name, symbol, against } = line;
+    const venueMeta = resolveVenueMeta(null, line.launchpad, line.bonded);
+    const trimmedName = name.trim();
+    const showName = trimmedName !== "" && trimmedName.toLowerCase() !== symbol.trim().toLowerCase();
+    const hasWays = Boolean(line.site || line.x || line.telegram);
+
     return (
       <span role="cell" className="flex min-w-0 items-center gap-2.5 pr-2.5 text-left">
-        <Face
-          mint={mint}
-          icon={line.icon}
-          ours={line.named !== null}
-          className="size-10 rounded-[10px] ring-1 ring-white/10"
-        />
+        <span className="relative shrink-0">
+          <Face
+            mint={mint}
+            icon={line.icon}
+            ours={line.named !== null}
+            className={`size-10 rounded-[10px] ${avatarRingClass(venueMeta)}`}
+          />
+          <AvatarCornerBadge launchpad={line.launchpad} bonded={line.bonded} size={16} />
+        </span>
         <span className="min-w-0 flex-1">
           <span className="flex items-center gap-0.5">
             <Link
               href={`/screener/${mint}`}
               prefetch={false}
-              title={`${name} (${symbol})`}
+              title={showName ? `${name} (${symbol})` : symbol}
               className={`${OPENS} text-[15px] leading-[20px] text-bone`}
             >
               {symbol}
             </Link>
             {against && (
-              <span className="ml-0.5 max-w-[54px] shrink-0 truncate text-[12.5px] text-white/45">
-                / {against}
+              <span
+                title={`Quoted in ${against}`}
+                className="ml-0.5 inline-flex max-w-[60px] shrink-0 items-center gap-1 truncate text-[12px] text-white/45"
+              >
+                <span className="text-white/30">/</span>
+                {against === "USDC" ? (
+                  <>
+                    <UsdcMark size={11} className="inline-block shrink-0 align-[-1px]" />
+                    <span>USDC</span>
+                  </>
+                ) : (
+                  <span className="truncate">{against}</span>
+                )}
               </span>
             )}
             <CopyMint mint={mint} className="ml-1 h-5 w-[18px] shrink-0" />
@@ -135,15 +161,32 @@ const Who = memo(
             />
             <Marks line={line} />
           </span>
-          <span className="mt-0.5 flex h-[16px] items-center gap-0.5 text-[12.5px] leading-[16px]">
-            <span className="mr-1 truncate text-white/50">{name}</span>
-            <Ways line={line} />
-          </span>
+          {(showName || hasWays) && (
+            <span className="mt-0.5 flex h-[16px] items-center gap-0.5 text-[12.5px] leading-[16px]">
+              {showName && <span className="mr-1 truncate text-white/50">{name}</span>}
+              <Ways line={line} />
+            </span>
+          )}
         </span>
       </span>
     );
   },
-  by(["mint", "name", "symbol", "against", "icon", "site", "x", "telegram", "mayhem", "copies", "mintable", "freezable"]),
+  by([
+    "mint",
+    "name",
+    "symbol",
+    "against",
+    "icon",
+    "launchpad",
+    "bonded",
+    "site",
+    "x",
+    "telegram",
+    "mayhem",
+    "copies",
+    "mintable",
+    "freezable",
+  ]),
 );
 
 const MarketCells = memo(
@@ -175,7 +218,7 @@ const MarketCells = memo(
           </span>
           {drawn ? (
             <span className="mt-0.5 flex h-[16px] items-center justify-end">
-              <Trend line={line} className="h-[15px] w-[54px]" />
+              <Trend line={line} change={frameChange} className="h-[15px] w-[54px]" />
             </span>
           ) : (
             <span className="mt-0.5 truncate text-[11.5px] leading-tight text-white/55">
@@ -227,7 +270,10 @@ const MarketCells = memo(
             {line.traders !== null ? (
               <>{amount(line.traders)} trd</>
             ) : line.fees !== null ? (
-              <>{amount(line.fees)} SOL</>
+              <span title={`${amount(line.fees)} SOL paid in fees`} className="inline-flex items-center justify-end gap-1">
+                <SolMark size={10} className="shrink-0" />
+                {amount(line.fees)}
+              </span>
             ) : (
               "-"
             )}
@@ -238,13 +284,15 @@ const MarketCells = memo(
         <Cell className={`${HIDES.audit} font-mono`}>
           <span
             title={`Top 10: ${shareText(top)} · Dev: ${shareText(dev)}`}
-            className="grid grid-cols-[62px_50px] justify-end gap-x-1.5 text-[11.5px] leading-tight"
+            className="grid grid-cols-[64px_50px] justify-end gap-x-2 text-[11.5px] leading-tight"
           >
-            <span className="text-white/55">
-              T10 <span className={`font-semibold ${auditTone(top, 35, 55)}`}>{shareText(top)}</span>
+            <span className="inline-flex items-baseline justify-between gap-1 text-white/55">
+              <span>T10</span>
+              <span className={`font-semibold ${auditTone(top, 35, 55)}`}>{shareText(top)}</span>
             </span>
-            <span className="text-white/55">
-              D <span className={`font-semibold ${auditTone(dev, 5, 15)}`}>{shareText(dev)}</span>
+            <span className="inline-flex items-baseline justify-between gap-1 text-white/55">
+              <span>D</span>
+              <span className={`font-semibold ${auditTone(dev, 5, 15)}`}>{shareText(dev)}</span>
             </span>
           </span>
           <span
@@ -253,7 +301,7 @@ const MarketCells = memo(
                 ? `${mintable ? "Mint authority active" : ""}${mintable && freezable ? " · " : ""}${freezable ? "Freeze authority active" : ""}`
                 : `Snipers: ${shareText(snipers)} · Insiders: ${shareText(insiders)}`
             }
-            className="mt-1 grid grid-cols-[62px_50px] justify-end gap-x-1.5 text-[11.5px] leading-tight"
+            className="mt-1 grid grid-cols-[64px_50px] justify-end gap-x-2 text-[11.5px] leading-tight"
           >
             {hasAuthorityDanger ? (
               <span className="col-span-2 font-semibold text-down">
@@ -261,11 +309,13 @@ const MarketCells = memo(
               </span>
             ) : (
               <>
-                <span className="text-white/50">
-                  S <span className={`font-medium ${auditTone(snipers, 10, 25)}`}>{shareText(snipers)}</span>
+                <span className="inline-flex items-baseline justify-between gap-1 text-white/50">
+                  <span>S</span>
+                  <span className={`font-medium ${auditTone(snipers, 10, 25)}`}>{shareText(snipers)}</span>
                 </span>
-                <span className="text-white/50">
-                  I <span className={`font-medium ${auditTone(insiders, 8, 20)}`}>{shareText(insiders)}</span>
+                <span className="inline-flex items-baseline justify-between gap-1 text-white/50">
+                  <span>I</span>
+                  <span className={`font-medium ${auditTone(insiders, 8, 20)}`}>{shareText(insiders)}</span>
                 </span>
               </>
             )}
@@ -276,7 +326,7 @@ const MarketCells = memo(
         <Cell className={HIDES.curve}>
           <span className="text-[13px] leading-tight">
             {bonded !== null ? (
-              <span className="font-semibold text-accent">Bonded</span>
+              <span className="font-semibold text-[#e8be59]">Bonded</span>
             ) : (
               <Still n={curve} text={shareText(curve)} className="font-medium text-white/85" />
             )}
@@ -397,6 +447,10 @@ function Marks({ line, className = "" }: { line: Line; className?: string }) {
 /** One coin card on mobile: crisp 2-line layout + one-tap Quick Buy button on the right. */
 export const SmallRow = memo(function SmallRow({ line, frame, fresh }: Props) {
   const { mint, name, symbol, against, made, named, cap, volume, dev, top, curve, bonded } = line;
+  const venueMeta = resolveVenueMeta(null, line.launchpad, bonded);
+  const trimmedName = name.trim();
+  const showName = trimmedName !== "" && trimmedName.toLowerCase() !== symbol.trim().toLowerCase();
+
   return (
     <li
       className={`relative h-[80px] border-t border-white/[0.07] bg-panel active:bg-white/[0.06] ${
@@ -404,14 +458,28 @@ export const SmallRow = memo(function SmallRow({ line, frame, fresh }: Props) {
       }`}
     >
       <div className="grid h-full grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-x-2.5 px-3 text-[14px] tabular-nums">
-        <Face mint={mint} icon={line.icon} ours={line.named !== null} className="size-10 rounded-[10px] ring-1 ring-white/10" />
+        <span className="relative shrink-0">
+          <Face
+            mint={mint}
+            icon={line.icon}
+            ours={line.named !== null}
+            className={`size-10 rounded-[10px] ${avatarRingClass(venueMeta)}`}
+          />
+          <AvatarCornerBadge launchpad={line.launchpad} bonded={bonded} size={16} />
+        </span>
 
         <span className="min-w-0">
           <span className="flex items-center gap-1.5">
             <Link href={`/screener/${mint}`} prefetch={false} className={`${OPENS} max-w-[54%] shrink-0 text-[15px] text-bone`}>
               {symbol}
             </Link>
-            {against && <span className="shrink-0 text-[12px] text-white/50">/ {against}</span>}
+            {against && (
+              <span className="inline-flex shrink-0 items-center gap-1 text-[12px] text-white/50">
+                <span>/</span>
+                {against === "USDC" && <UsdcMark size={11} className="inline-block shrink-0 align-[-1px]" />}
+                <span>{against}</span>
+              </span>
+            )}
             <Age made={made} className="shrink-0 text-[12.5px] font-semibold text-accent" />
             <Star
               mint={mint}
@@ -433,11 +501,11 @@ export const SmallRow = memo(function SmallRow({ line, frame, fresh }: Props) {
           <span className="mt-0.5 flex items-center gap-2 text-[11.5px] text-white/55">
             {named !== null ? (
               <span className="shrink-0">{amount(named)} tx</span>
-            ) : (
+            ) : showName ? (
               <span className="max-w-[96px] truncate">{name}</span>
-            )}
+            ) : null}
             {bonded !== null ? (
-              <span className="shrink-0 font-semibold text-accent">Bonded</span>
+              <span className="shrink-0 font-semibold text-[#e8be59]">Bonded</span>
             ) : curve !== null ? (
               <span className="shrink-0">{shareText(curve)}</span>
             ) : null}

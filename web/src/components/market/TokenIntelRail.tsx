@@ -1,6 +1,21 @@
 "use client";
 
-import { ArrowUpRight, CaretRight, CheckCircle, WarningCircle } from "@phosphor-icons/react";
+import {
+  ArrowUpRight,
+  CaretRight,
+  CheckCircle,
+  Code,
+  Crosshair,
+  DiscordLogo,
+  EyeSlash,
+  GlobeSimple,
+  Graph,
+  Stack,
+  TelegramLogo,
+  UsersThree,
+  WarningCircle,
+  XLogo,
+} from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { elsewhere } from "@/lib/block";
 import type { ForensicsCluster } from "@/lib/forensics-read";
@@ -9,6 +24,7 @@ import { age, percent } from "@/lib/money";
 import { type SafetyReport, useAbout, useBanner } from "@/lib/more";
 import { mix } from "@/lib/pixels";
 import { usePixels } from "@/lib/use-pixels";
+import { resolveVenueMeta, VenueMark } from "../icons/BrandIcons";
 import { ClusterMap, EMPTY_FORENSICS } from "./ClusterMap";
 import { AddressRow, Quiet, safe, useNow } from "./parts";
 import type { Place } from "./pool";
@@ -288,6 +304,7 @@ export function TokenIntelRail({
   const took = bonded && market?.made ? age((bonded - market.made) / 1000) : null;
   const tubeShare = bonded ? 1 : (curveShare ?? 0);
   const tubeBare = bonded === null && curveShare === null;
+  const curveVenue = resolveVenueMeta(place?.dex, market?.launchpad, market?.bonded);
 
   return (
     <section
@@ -347,12 +364,14 @@ export function TokenIntelRail({
             <dl className="grid grid-cols-3 gap-px bg-white/10">
               <MatrixCell
                 label="Top 10"
+                icon={<UsersThree size={12} weight="bold" aria-hidden className="shrink-0 text-[#9c9ca6]" />}
                 value={shareText(top10)}
                 tone={top10Tone}
                 title="Share held by the ten largest non-pool wallets"
               />
               <MatrixCell
                 label="Dev H."
+                icon={<Code size={12} weight="bold" aria-hidden className="shrink-0 text-[#9c9ca6]" />}
                 value={shareText(dev)}
                 sub={devFunderSub?.text}
                 subTone={devFunderSub?.tone}
@@ -361,12 +380,14 @@ export function TokenIntelRail({
               />
               <MatrixCell
                 label="Snipers"
+                icon={<Crosshair size={12} weight="bold" aria-hidden className="shrink-0 text-[#9c9ca6]" />}
                 value={shareText(snipers)}
                 tone={snipersTone}
                 title="Wallets that bought in the opening launch window"
               />
               <MatrixCell
                 label="Bundlers"
+                icon={<Stack size={12} weight="bold" aria-hidden className="shrink-0 text-[#9c9ca6]" />}
                 value={shareText(bundlersPct)}
                 sub={bundlersSub}
                 tone={bundlersTone}
@@ -374,6 +395,7 @@ export function TokenIntelRail({
               />
               <MatrixCell
                 label="Clusters"
+                icon={<Graph size={12} weight="bold" aria-hidden className="shrink-0 text-[#9c9ca6]" />}
                 value={shareText(clusteredPct)}
                 sub={clustersSub}
                 tone={clustersTone}
@@ -381,6 +403,7 @@ export function TokenIntelRail({
               />
               <MatrixCell
                 label="Hidden / Fresh"
+                icon={<EyeSlash size={12} weight="bold" aria-hidden className="shrink-0 text-[#9c9ca6]" />}
                 value={shareText(hiddenFreshPct)}
                 sub={hiddenFreshSub}
                 tone={hiddenFreshTone}
@@ -533,12 +556,23 @@ export function TokenIntelRail({
               {/* Blood pixel Curve glass tube */}
               <div>
                 <div className="flex items-center justify-between gap-2 text-[12px] leading-tight">
-                  <span className="truncate text-white/65">
-                    {bonded
-                      ? "Left the curve"
-                      : market?.launchpad
-                        ? `Curve on ${market.launchpad}`
-                        : "Curve"}
+                  <span className="inline-flex min-w-0 items-center gap-1.5 text-white/65">
+                    {curveVenue.id !== "solana" && (
+                      <VenueMark
+                        venue={place?.dex}
+                        launchpad={market?.launchpad}
+                        bonded={market?.bonded}
+                        size={13}
+                        className="shrink-0"
+                      />
+                    )}
+                    <span className={`truncate ${bonded ? "font-medium text-[#e8be59]" : ""}`}>
+                      {bonded
+                        ? "Left the curve"
+                        : market?.launchpad
+                          ? `Curve on ${market.launchpad}`
+                          : "Curve"}
+                    </span>
                   </span>
                   <span className="shrink-0 font-semibold tabular-nums text-white">
                     {bonded ? (
@@ -555,7 +589,16 @@ export function TokenIntelRail({
                     )}
                   </span>
                 </div>
-                <CompactTube key={mint} share={tubeShare} bare={tubeBare} known={market !== null} />
+                {bonded ? (
+                  <div
+                    aria-hidden
+                    className="relative mt-1 h-[10px] overflow-hidden border border-[#d4a843]/45 bg-[#1b1507] p-[2px]"
+                  >
+                    <div className="size-full bg-gradient-to-r from-[#9e7318] via-[#d4a843] to-[#f5cf6e]" />
+                  </div>
+                ) : (
+                  <CompactTube key={mint} share={tubeShare} bare={tubeBare} known={market !== null} />
+                )}
               </div>
             </div>
           </div>
@@ -577,6 +620,7 @@ export function TokenIntelRail({
 /** One compact hairline cell in the 3x2 holders & forensics matrix. */
 function MatrixCell({
   label,
+  icon,
   value,
   sub,
   subTone,
@@ -584,6 +628,7 @@ function MatrixCell({
   title,
 }: {
   label: string;
+  icon?: React.ReactNode;
   value: string;
   sub?: string;
   subTone?: string;
@@ -591,14 +636,17 @@ function MatrixCell({
   title?: string;
 }) {
   return (
-    <div title={title} className="bg-panel px-2 py-1 text-center">
-      <dt className="truncate text-[10.5px] leading-none text-white/65">{label}</dt>
+    <div title={title} className="flex min-w-0 flex-col items-center bg-panel px-2 py-1 text-center">
+      <dt className="inline-flex max-w-full items-center justify-center gap-1 text-[10.5px] leading-none text-white/65">
+        {icon}
+        <span className="truncate">{label}</span>
+      </dt>
       <dd className={`mt-0.5 text-[13.5px] font-semibold leading-tight tabular-nums ${tone}`}>
         {value}
       </dd>
       {sub !== undefined && (
         <p
-          className={`mt-0.5 truncate text-[10px] leading-none tabular-nums ${
+          className={`mt-0.5 w-full truncate text-[10px] leading-none tabular-nums ${
             sub === "-" ? "text-white/40" : subTone ?? "text-white/65"
           }`}
         >
@@ -632,11 +680,13 @@ function InfoLinksTab({
     insiders === null ? "" : insiders >= 20 ? "text-down" : insiders >= 8 ? "text-accent" : "";
 
   const links = [
-    { label: "Website", href: safe(market?.links.site) },
-    { label: "X", href: safe(market?.links.x) },
-    { label: "Telegram", href: safe(market?.links.telegram) },
-    { label: "Discord", href: safe(market?.links.discord) },
-  ].filter((item): item is { label: string; href: string } => item.href !== null);
+    { label: "Website", href: safe(market?.links.site), icon: GlobeSimple },
+    { label: "X", href: safe(market?.links.x), icon: XLogo },
+    { label: "Telegram", href: safe(market?.links.telegram), icon: TelegramLogo },
+    { label: "Discord", href: safe(market?.links.discord), icon: DiscordLogo },
+  ].filter(
+    (item): item is { label: string; href: string; icon: typeof GlobeSimple } => item.href !== null,
+  );
 
   return (
     <div className="flex flex-col">
@@ -681,16 +731,26 @@ function InfoLinksTab({
       {/* Bare external project links when available */}
       {links.length > 0 && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-white/10 px-3 py-2 text-[12.5px]">
-          {links.map((item) => (
+          {links.map(({ label, href, icon: Icon }) => (
             <a
-              key={item.label}
-              href={item.href}
+              key={label}
+              href={href}
               target="_blank"
               rel="noreferrer nofollow"
-              className="inline-flex items-center gap-0.5 font-medium text-white/75 transition-colors hover:text-white"
+              className="group inline-flex items-center gap-1 font-medium text-white/75 transition-colors hover:text-white"
             >
-              {item.label}
-              <ArrowUpRight size={12} weight="bold" />
+              <Icon
+                size={13}
+                weight="bold"
+                aria-hidden
+                className="shrink-0 text-white/55 transition-colors group-hover:text-white"
+              />
+              {label}
+              <ArrowUpRight
+                size={11}
+                weight="bold"
+                className="shrink-0 text-white/45 transition-colors group-hover:text-white/80"
+              />
             </a>
           ))}
         </div>

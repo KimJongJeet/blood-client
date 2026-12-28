@@ -11,6 +11,7 @@ import { createStore } from "@/lib/store";
 import { nice, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN } from "@/lib/tokens";
 import { connectWallet, wallet } from "@/lib/wallet";
+import { SolMark } from "../icons/BrandIcons";
 import type { Line } from "./lines";
 import {
   DEFAULT_QUICK_BUY,
@@ -262,9 +263,10 @@ export function QuickBuyControl() {
         }`}
       >
         <Lightning size={15} weight="fill" aria-hidden className="shrink-0 text-accent" />
-        <label htmlFor="screener-quick-buy-sol" className="ml-1.5 mr-1 whitespace-nowrap text-[13px] font-medium text-white/65 max-sm:sr-only">
+        <label htmlFor="screener-quick-buy-sol" className="ml-1.5 whitespace-nowrap text-[13px] font-medium text-white/65 max-sm:sr-only">
           Buy
         </label>
+        <SolMark size={12} monochrome className="ml-1.5 shrink-0 text-white/70" />
         <input
           id="screener-quick-buy-sol"
           type="text"
@@ -282,9 +284,8 @@ export function QuickBuyControl() {
           onKeyDown={(event) => {
             if (event.key === "Enter") (event.target as HTMLInputElement).blur();
           }}
-          className="h-7 w-[38px] bg-transparent text-center text-[14px] font-semibold tabular-nums text-white outline-none selection:bg-blood/50 sm:w-[46px] sm:text-right"
+          className="h-7 w-[40px] bg-transparent pl-1 text-left text-[14px] font-semibold tabular-nums text-white outline-none selection:bg-blood/50 sm:w-[46px]"
         />
-        <span className="ml-0.5 mr-0.5 text-[12px] font-semibold text-white/60 sm:ml-1 sm:mr-1">SOL</span>
         <button
           type="button"
           onClick={() => setOpen((now) => !now)}
@@ -309,7 +310,10 @@ export function QuickBuyControl() {
         >
           <div className="flex items-center justify-between text-[12px] text-white/55">
             <span className="font-semibold text-white">Quick buy amount</span>
-            <span className="tabular-nums">{formatQuickSol(config.solAmount)} SOL</span>
+            <span className="inline-flex items-center gap-1 tabular-nums">
+              <SolMark size={11} className="shrink-0" />
+              {formatQuickSol(config.solAmount)} SOL
+            </span>
           </div>
           <div className="mt-2 grid grid-cols-3 gap-1.5">
             {QUICK_BUY_PRESETS.map((preset) => {
@@ -323,13 +327,15 @@ export function QuickBuyControl() {
                     setText(formatQuickSol(preset));
                   }}
                   aria-pressed={active}
-                  className={`h-8 rounded-[8px] border text-[13px] font-semibold tabular-nums transition-colors ${
+                  aria-label={`${formatQuickSol(preset)} SOL`}
+                  className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-[8px] border text-[13px] font-semibold tabular-nums transition-colors ${
                     active
                       ? "border-accent bg-blood text-white"
                       : "border-white/12 bg-well text-white/80 hover:border-white/30 hover:text-white"
                   }`}
                 >
-                  {formatQuickSol(preset)} SOL
+                  <SolMark size={11} className="shrink-0" />
+                  <span>{formatQuickSol(preset)}</span>
                 </button>
               );
             })}
@@ -381,7 +387,7 @@ export function QuickBuyButton({ line, compact = false }: { line: Line; compact?
   const busy = status === "quoting" || status === "signing" || status === "sending";
   const amountLabel = formatQuickSol(solAmount);
 
-  const label =
+  const statusLabel =
     status === "quoting"
       ? "Quote…"
       : status === "signing"
@@ -392,9 +398,7 @@ export function QuickBuyButton({ line, compact = false }: { line: Line; compact?
             ? "Bought"
             : status === "error"
               ? "Retry"
-              : compact
-                ? amountLabel
-                : `${amountLabel} SOL`;
+              : null;
 
   const look =
     status === "done"
@@ -421,15 +425,27 @@ export function QuickBuyButton({ line, compact = false }: { line: Line; compact?
       } ${look}`}
     >
       {busy ? (
-        <SpinnerGap size={13} weight="bold" className="shrink-0 animate-spin" />
+        <>
+          <SpinnerGap size={13} weight="bold" className="shrink-0 animate-spin" />
+          <span className="truncate">{statusLabel}</span>
+        </>
       ) : status === "done" ? (
-        <Check size={13} weight="bold" className="shrink-0" />
+        <>
+          <Check size={13} weight="bold" className="shrink-0" />
+          <span className="truncate">{statusLabel}</span>
+        </>
       ) : status === "error" ? (
-        <WarningCircle size={13} weight="bold" className="shrink-0" />
+        <>
+          <WarningCircle size={13} weight="bold" className="shrink-0" />
+          <span className="truncate">{statusLabel}</span>
+        </>
       ) : (
-        <Lightning size={13} weight="fill" className="shrink-0 text-accent group-hover:text-white" />
+        <>
+          <Lightning size={12} weight="fill" className="shrink-0 text-accent group-hover:text-white" />
+          <SolMark size={11} monochrome className="shrink-0 text-white/85" />
+          <span className="truncate">{amountLabel}</span>
+        </>
       )}
-      <span className="truncate">{label}</span>
     </button>
   );
 }

@@ -45,6 +45,7 @@ export type Line = {
   freezable: boolean | null;
   decimals: number | null;
   newer: boolean | null;
+  launchpad: string | null;
   curve: number | null;
   bonded: number | null;
 };
@@ -93,6 +94,7 @@ function figures(market: Market | undefined, frame: Frame) {
     freezable: market?.freezable ?? null,
     decimals: market?.decimals ?? null,
     newer: market?.newer ?? null,
+    launchpad: market?.launchpad ?? null,
     curve: round(market?.curve),
     bonded: market?.bonded ?? null,
   };
@@ -107,7 +109,7 @@ const beatsOf = (bars: number[]) => {
 /** A coin our node saw being made. */
 export function ourLine([, made, , mint, , pair, name, symbol, named, bars]: Launch, market: Market | undefined, frame: Frame, known: ReadonlyMap<string, Launch>): Line {
   const against = pair && pair !== "SOL" ? (PAIRS[pair] ?? known.get(pair)?.[7] ?? `${pair.slice(0, 4)}…`) : null;
-  return { mint, name, symbol, against, made, named, beats: beatsOf(bars), ...figures(market, frame) };
+  return { mint, name, symbol, against, made, named, beats: beatsOf(bars), ...figures(market, frame), launchpad: market?.launchpad ?? "pump.fun" };
 }
 
 /** Any other coin of Solana. */
@@ -169,7 +171,7 @@ export function pick(lines: Line[], view: View, now: number): Line[] {
   if (holders) left = left.filter((line) => inside(line.holders, holders));
   if (age) left = left.filter((line) => inside(line.made === null ? null : (now - line.made) / 60_000, age));
   if (view.links) left = left.filter((line) => line.site ?? line.x ?? line.telegram);
-  // Where Jupiter knows the holders and names no share for the creator, the creator holds nothing.
+  // Where market feeds know the holders and name no share for the creator, the creator holds nothing.
   if (view.clean) left = left.filter((line) => (line.dev === null ? line.top !== null : line.dev < 5));
   if (view.unique) {
     const largest = new Map<string, Line>();

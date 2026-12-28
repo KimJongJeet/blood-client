@@ -13,6 +13,7 @@ import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumbe
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import { connectWallet, wallet } from "@/lib/wallet";
 import { Glass } from "../Glass";
+import { SolMark, UsdcMark, VenueMark } from "../icons/BrandIcons";
 import { Act, busy } from "../trade/Act";
 import { clean } from "../trade/Amount";
 import { levelOf, LOW, usable } from "../trade/AmountGlass";
@@ -448,7 +449,15 @@ export function TradeBox({
               className="figures h-[28px] w-full min-w-0 flex-1 bg-transparent text-[20px] !font-semibold leading-[28px] outline-none placeholder:text-white/40"
             />
             <span className="flex shrink-0 items-center gap-1.5 text-[13.5px] font-[650] text-white">
-              <TokenFace token={from} className="size-5 text-[11px]" />
+              {from.mint === SOL_MINT ? (
+                <span aria-hidden className="grid size-5 shrink-0 place-items-center rounded-full bg-white/[0.06]">
+                  <SolMark size={13} />
+                </span>
+              ) : from.mint === USDC_MINT ? (
+                <UsdcMark size={18} className="shrink-0" />
+              ) : (
+                <TokenFace token={from} className="size-5 text-[11px]" />
+              )}
               <span className="max-w-[7ch] truncate">{from.symbol}</span>
             </span>
           </div>
@@ -502,13 +511,18 @@ export function TradeBox({
                     type="button"
                     aria-pressed={active}
                     onClick={() => type(clean(label, from), true)}
-                    className={`h-7 min-w-0 truncate rounded-[6px] border text-[12px] font-semibold tabular-nums transition-colors ${
+                    className={`inline-flex h-7 min-w-0 items-center justify-center gap-1 overflow-hidden rounded-[6px] border px-1 text-[12px] font-semibold tabular-nums transition-colors ${
                       active
                         ? "border-up/60 bg-[#1a1d1b] text-up"
                         : "border-white/12 bg-well text-white/80 hover:border-white/30 hover:text-white"
                     }`}
                   >
-                    {label}
+                    {payer.mint === SOL_MINT ? (
+                      <SolMark size={10} className="shrink-0" />
+                    ) : payer.mint === USDC_MINT ? (
+                      <UsdcMark size={10} className="shrink-0" />
+                    ) : null}
+                    <span className="truncate">{label}</span>
                   </button>
                 );
               })}
@@ -604,10 +618,11 @@ export function TradeBox({
               onClick={() => setRouteOpen((open) => !open)}
               aria-expanded={routeOpen}
               title="Route & execution details"
-              className={`flex h-6 items-center gap-0.5 rounded-[6px] px-1 font-semibold transition-colors ${
+              className={`flex h-6 items-center gap-1 rounded-[6px] px-1 font-semibold transition-colors ${
                 routeOpen ? "text-white" : "text-white/60 hover:text-white"
               }`}
             >
+              {best?.way[0] && <VenueMark venue={best.way[0]} size={12} className="shrink-0" />}
               Route
               <CaretDown size={11} weight="bold" className={`transition-transform duration-200 ${routeOpen ? "rotate-180" : ""}`} />
             </button>
@@ -647,7 +662,29 @@ export function TradeBox({
                     1 {from.symbol} ≈ {short(receive / (paid || pay))} {to.symbol}
                   </DetailLine>
                 )}
-                <DetailLine name="Route">{best ? best.way.join(" -> ") : "Blood pools, pump.fun, Raydium or Meteora"}</DetailLine>
+                <DetailLine name="Route">
+                  {best && best.way.length > 0 ? (
+                    <span className="inline-flex flex-wrap items-center justify-end gap-x-1 gap-y-0.5">
+                      {best.way.map((hop, idx) => (
+                        <span key={`${idx}-${hop}`} className="inline-flex items-center gap-1">
+                          {idx > 0 && <span className="text-white/35">-&gt;</span>}
+                          <VenueMark venue={hop} size={12} className="shrink-0" />
+                          <span>{hop}</span>
+                        </span>
+                      ))}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center justify-end gap-1.5">
+                      <span className="inline-flex items-center gap-1" aria-hidden>
+                        <VenueMark venue="blood" size={12} className="shrink-0" />
+                        <VenueMark venue="pump" size={12} className="shrink-0" />
+                        <VenueMark venue="raydium" size={12} className="shrink-0" />
+                        <VenueMark venue="meteora" size={12} className="shrink-0" />
+                      </span>
+                      <span>Auto best route</span>
+                    </span>
+                  )}
+                </DetailLine>
                 <DetailLine name="Min received">
                   {best ? `${nice(toNumber(best.least, best.to.decimals))} ${best.to.symbol}` : `${percent(1 - slippage / 10_000)} of quoted`}
                 </DetailLine>
