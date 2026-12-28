@@ -88,8 +88,9 @@ const REMEMBERED = 3_000;
 const LOOK = 500;
 
 type AboutMeta = { icon: string | null; links: Market["links"] };
-/** Maximum concurrent `/api/about/[mint]` hydration requests. */
-const ABOUT_CONCURRENCY = 6;
+/** Maximum concurrent `/api/about/[mint]` hydration requests and queue cap per wave. */
+const ABOUT_CONCURRENCY = 3;
+const ABOUT_QUEUE_MAX = 24;
 
 let known = NOTHING;
 let ourSol: number | null = null;
@@ -99,6 +100,7 @@ const aboutByMint = new Map<string, AboutMeta>();
 const aboutAsked = new Set<string>();
 const aboutQueue: string[] = [];
 let aboutFlying = 0;
+let aboutQuietUntil = 0;
 const written = new Map<string, number>();
 const asked = new Map<string, number>();
 const wants = new Set<Want>();
@@ -167,13 +169,15 @@ function commit(touched: Iterable<string>) {
 }
 
 async function fetchAbout(mint: string) {
+  if (Date.now() < aboutQuietUntil) return;
   try {
     const answer = await fetch(`/api/about/${mint}`, { signal: AbortSignal.timeout(8_000) });
-    if (answer.status === 404) return;
-    if (!answer.ok) {
-      aboutAsked.delete(mint);
+    if (answer.status === 429 || answer.status === 503) {
+      aboutQuietUntil = Date.now() + 30_000;
+      aboutQueue.length = 0;
       return;
     }
+    if (!answer.ok) return;
     const raw = record(await answer.json());
     const rawLinks = record(raw.links);
     aboutByMint.set(mint, {
@@ -187,11 +191,15 @@ async function fetchAbout(mint: string) {
     });
     commit([mint]);
   } catch {
-    aboutAsked.delete(mint);
+    // Do not tight-loop retry aborted or timed-out metadata lookups.
   }
 }
 
 function drainAbout() {
+  if (Date.now() < aboutQuietUntil) {
+    aboutQueue.length = 0;
+    return;
+  }
   while (aboutFlying < ABOUT_CONCURRENCY && aboutQueue.length) {
     const mint = aboutQueue.shift()!;
     if (!oursByMint.get(mint)?.whole) {
@@ -207,8 +215,10 @@ function drainAbout() {
 }
 
 function hydrateAbout(mints: Iterable<string>) {
+  if (Date.now() < aboutQuietUntil) return;
   let added = false;
   for (const mint of mints) {
+    if (aboutQueue.length >= ABOUT_QUEUE_MAX) break;
     if (mint === SOL || aboutAsked.has(mint) || aboutByMint.has(mint)) continue;
     if (!oursByMint.get(mint)?.whole) continue;
     aboutAsked.add(mint);

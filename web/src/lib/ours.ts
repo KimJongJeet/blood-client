@@ -29,7 +29,31 @@ async function askOurs(path: string, signal?: AbortSignal): Promise<unknown | nu
   }
 }
 
+/** Maximum mints per `/api/market/of/` request so URLs stay well under the Blood node's 4 KB HTTP request buffer. */
+const OF_CHUNK = 32;
+
 export async function ourCoins(path: string): Promise<OurCoins | null> {
+  if (path.startsWith("of/")) {
+    const mints = path.slice(3).split(",").filter(Boolean);
+    if (mints.length > OF_CHUNK) {
+      const batches: string[][] = [];
+      for (let i = 0; i < mints.length; i += OF_CHUNK) batches.push(mints.slice(i, i + OF_CHUNK));
+      const parts = await Promise.all(
+        batches.map(async (chunk) => {
+          const raw = await askOurs(`of/${chunk.join(",")}`);
+          return raw ? readCoins(raw) : null;
+        }),
+      );
+      const ok = parts.filter((part): part is OurCoins => part !== null);
+      if (!ok.length) return null;
+      return {
+        at: Math.max(...ok.map((p) => p.at)),
+        since: Math.min(...ok.map((p) => p.since)),
+        sol: ok.find((p) => p.sol !== null)?.sol ?? null,
+        coins: ok.flatMap((p) => p.coins),
+      };
+    }
+  }
   const raw = await askOurs(path);
   return raw ? readCoins(raw) : null;
 }

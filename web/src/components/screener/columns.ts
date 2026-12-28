@@ -1,63 +1,75 @@
+import type { Frame } from "@/lib/market";
 import type { Sort } from "./view";
 
-// The columns of the table. The ones that come from one source stand side by side.
+// Decluttered, high-signal compound columns for the Blood Screener terminal table.
+// Replaces 18 cramped single-figure columns with 10 breathable two-line compound columns + Quick Buy.
 
-export type Column = { /** What a click on its name sorts by. The trend is only looked at. */ id: Sort | "trend"; name: string; hint: string; /** The windows it has no room in, as classes. */ hides?: string; left?: boolean };
+export type Column = {
+  /** What a click on its heading sorts by, or `"buy"` for the pinned quick-action column. */
+  id: Sort | "buy";
+  name: string;
+  hint: string;
+  /** Responsive visibility classes applied to both header and row cells. */
+  hides?: string;
+  left?: boolean;
+};
 
-const [LG, XL, FULL] = ["max-lg:hidden", "max-xl:hidden", "max-[90rem]:hidden"];
+const [LG, XL, FULL] = ["max-lg:hidden", "max-xl:hidden", "max-[84rem]:hidden"];
 
-/** Read from blocks by our node. */
+/** Read directly from blocks by our Blood node (`Age` also displays `in blocks` count below). */
 export const OURS: Column[] = [
-  { id: "age", name: "Age", hint: "Since the block it was made in" },
-  { id: "beats", name: "Last 2 min", hint: "Transactions in blocks that name the coin, three seconds to a bar", left: true },
-  { id: "named", name: "In blocks", hint: "Transactions in blocks that name the coin, since it was made", hides: XL },
+  { id: "age", name: "Age", hint: "Age since creation block and total block tx mentions" },
+  { id: "beats", name: "Pulse 2m", hint: "Block transactions naming this coin over the last two minutes", left: true },
 ];
-/** The age of a coin that our node did not see being made. */
-export const THEIR_AGE: Column = { id: "age", name: "Age", hint: "Since it was made" };
-/** From Jupiter. On a tablet there is one change of the price, the one in the chosen time. The coins our node saw being made
- *  are hardly ever older than six hours: theirs is there once there is room for a figure that says the same as its neighbour. */
-export const THEIRS: Column[] = [
-  { id: "price", name: "Price", hint: "In dollars" },
-  { id: "txs", name: "Txns", hint: "Buys and sells in the chosen time, and the share of both", hides: LG },
-  { id: "volume", name: "Volume", hint: "Dollars bought and sold in the chosen time" },
-  { id: "traders", name: "Traders", hint: "Wallets that traded it in the chosen time", hides: FULL },
-  { id: "5m", name: "5m", hint: "Change of the price in 5 minutes", hides: "max-lg:group-not-data-[frame=5m]/table:hidden" },
-  { id: "1h", name: "1h", hint: "Change of the price in an hour", hides: "max-lg:group-not-data-[frame=1h]/table:hidden" },
-  { id: "6h", name: "6h", hint: "Change of the price in 6 hours", hides: "max-lg:group-not-data-[frame=6h]/table:hidden lg:max-[90rem]:hidden lg:max-[100rem]:group-data-ours/table:hidden" },
-  { id: "24h", name: "24h", hint: "Change of the price in 24 hours", hides: "max-lg:group-not-data-[frame=24h]/table:hidden" },
-  { id: "trend", name: "Last 24h", hint: "The way its price took in the last 24 hours, as far as the changes tell it", hides: "group-not-data-trend/table:hidden" },
-  { id: "liquidity", name: "Liquidity", hint: "Dollars in its pools", hides: LG },
-  { id: "cap", name: "Mcap", hint: "Market cap" },
-  { id: "holders", name: "Holders", hint: "Wallets that hold it", hides: XL },
-  { id: "top", name: "Top 10", hint: "Share of the ten largest holders", hides: XL },
-  { id: "dev", name: "Creator", hint: "Share the creator holds", hides: FULL },
-  { id: "curve", name: "Curve", hint: "How far it is on its launchpad's curve", hides: XL },
-];
-/** The same classes for the cells below. */
-export const HIDES = Object.fromEntries([...OURS, ...THEIRS].map(({ id, hides = "" }) => [id, hides]));
 
-/** The widths, for the element around the table. It says as data whose columns there are, whether the trend is one of them, and
- *  which time is chosen. A bar for scrolling takes 15 pixels away: at the start of each step they are left over. */
+/** Age column for tabs that include tokens outside the Blood node's live launch window. */
+export const THEIR_AGE: Column = { id: "age", name: "Age", hint: "Time since token creation" };
+
+/** Market, flow, risk, curve, and instant Quick Buy columns. Single active-frame change removes 4x duplicate columns. */
+export function marketColumns(frame: Frame, drawn: boolean): Column[] {
+  return [
+    { id: "cap", name: "Mcap / Liq", hint: "Market cap (primary) and pool liquidity below" },
+    { id: frame, name: drawn ? `${frame} %` : `${frame} % / Price`, hint: drawn ? `Price change and 24h trend over ${frame}` : `Price change over ${frame} and current token price below` },
+    { id: "volume", name: "Vol / Net", hint: `Total ${frame} volume and signed net buy/sell flow below` },
+    { id: "txs", name: "Txns", hint: `${frame} buys vs sells count and ratio bar`, hides: LG },
+    { id: "holders", name: "Holders", hint: `Total holders and active ${frame} traders below`, hides: XL },
+    { id: "top", name: "Audit", hint: "Top 10 share, Dev share, Snipers, Insiders, and active mint/freeze risk", hides: FULL },
+    { id: "curve", name: "Curve", hint: "Bonding curve progress or graduated status", hides: LG },
+    { id: "buy", name: "Quick buy", hint: "Instant 0% Blood fee swap sent straight to the leader" },
+  ];
+}
+
+/** Visibility classes by logical cell key so Row and Screener stay strictly locked in sync. */
+export const HIDES = {
+  txs: LG,
+  holders: XL,
+  audit: FULL,
+  curve: LG,
+} as const;
+
+/**
+ * Responsive grid tracks for the outer table container.
+ * Columns (ours):    # | Coin | Age | Pulse 2m | Mcap/Liq | Frame% | Vol/Net | [Txns] | [Holders] | [Audit] | [Curve] | Quick buy
+ * Columns (theirs):  # | Coin | Age |            Mcap/Liq | Frame% | Vol/Net | [Txns] | [Holders] | [Audit] | [Curve] | Quick buy
+ */
 export const WIDTHS = [
   "group/table",
-  "[--head:30px_minmax(150px,4fr)] lg:[--head:30px_minmax(160px,4fr)] min-[90rem]:[--head:30px_minmax(184px,4fr)]",
-  "[--ours:minmax(44px,.6fr)_94px] xl:[--ours:minmax(44px,.6fr)_94px_minmax(60px,.8fr)]",
-  "data-trend:[--trend:minmax(66px,1fr)]",
-  // Price, volume, change, trend, market cap.
-  "[--theirs:minmax(88px,1.3fr)_minmax(62px,1fr)_minmax(64px,1fr)_var(--trend,)_minmax(62px,1fr)]",
-  // And transactions, two more changes, liquidity.
-  "lg:[--theirs:minmax(88px,1.3fr)_minmax(54px,1fr)_minmax(62px,1fr)_repeat(3,minmax(64px,1fr))_var(--trend,)_repeat(2,minmax(62px,1fr))]",
-  // And holders, top ten, curve.
-  "xl:[--theirs:minmax(88px,1.3fr)_minmax(52px,1fr)_minmax(62px,1fr)_repeat(3,minmax(64px,1fr))_var(--trend,)_repeat(2,minmax(62px,1fr))_minmax(56px,1fr)_minmax(50px,1fr)_minmax(72px,1fr)]",
-  // And traders, creator, the change in six hours.
-  "min-[90rem]:[--theirs:minmax(88px,1.3fr)_minmax(56px,1fr)_minmax(64px,1fr)_minmax(56px,1fr)_repeat(4,minmax(64px,1fr))_var(--trend,)_repeat(2,minmax(64px,1fr))_minmax(58px,1fr)_repeat(2,minmax(56px,1fr))_minmax(72px,1fr)]",
-  "min-[90rem]:max-[100rem]:data-ours:[--theirs:minmax(88px,1.3fr)_minmax(56px,1fr)_minmax(64px,1fr)_minmax(56px,1fr)_repeat(3,minmax(64px,1fr))_var(--trend,)_repeat(2,minmax(64px,1fr))_minmax(58px,1fr)_repeat(2,minmax(56px,1fr))_minmax(72px,1fr)]",
+  "[--head:32px_minmax(176px,2.7fr)] xl:[--head:32px_minmax(216px,2.9fr)]",
+  "[--ours:minmax(62px,0.72fr)_88px] xl:[--ours:minmax(68px,0.75fr)_94px]",
+  // md (768-1023px): Mcap/Liq | Frame% | Vol/Net | Quick buy
+  "[--theirs:minmax(94px,1.05fr)_minmax(76px,0.85fr)_minmax(90px,1fr)_96px]",
+  // lg (1024-1279px): + Txns + Curve
+  "lg:[--theirs:minmax(96px,1.05fr)_minmax(78px,0.85fr)_minmax(94px,1fr)_minmax(80px,0.85fr)_minmax(78px,0.82fr)_102px]",
+  // xl (1280-1343px): + Holders
+  "xl:[--theirs:minmax(100px,1.08fr)_minmax(80px,0.86fr)_minmax(96px,1fr)_minmax(84px,0.88fr)_minmax(76px,0.8fr)_minmax(80px,0.84fr)_104px]",
+  // 84rem+ (1344px+, includes 1440px desktop!): + Audit (fixed 2x2 Top 10 / Dev / Snipers / Insiders)
+  "min-[84rem]:[--theirs:minmax(102px,1.05fr)_minmax(88px,0.9fr)_minmax(98px,1fr)_minmax(84px,0.86fr)_minmax(74px,0.76fr)_minmax(126px,1.12fr)_minmax(80px,0.82fr)_106px]",
 ].join(" ");
-/** A line of the table, with our node's columns and without them. */
+
 export const GRID = "grid [grid-template-columns:var(--head)_var(--ours)_var(--theirs)]";
-export const THEIR_GRID = "grid [grid-template-columns:var(--head)_minmax(44px,.6fr)_var(--theirs)]";
-export const OUR_SPAN = "col-span-2 xl:col-span-3";
-/** From the price to the last column. */
-export const THEIR_SPAN = "col-start-5 -col-end-1 xl:col-start-6";
-/** With the age among them. */
+export const THEIR_GRID = "grid [grid-template-columns:var(--head)_minmax(62px,0.72fr)_var(--theirs)]";
+export const OUR_SPAN = "col-span-2";
+/** Market columns after `#`, `Coin`, `Age`, `Pulse 2m`. */
+export const THEIR_SPAN = "col-start-5 -col-end-1";
+/** All columns after `#`, `Coin`. */
 export const ALL_SPAN = "col-start-3 -col-end-1";

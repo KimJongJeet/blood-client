@@ -22,11 +22,12 @@ export type Line = {
   named: number | null;
   /** The transactions of the last two minutes, three seconds each, as a text. */
   beats: string | null;
-  /** From Jupiter. */
+  /** Market figures from our Blood node or fallback feed. */
   price: number | null;
   buys: number | null;
   sells: number | null;
   volume: number | null;
+  net: number | null;
   traders: number | null;
   "5m": number | null;
   "1h": number | null;
@@ -37,6 +38,13 @@ export type Line = {
   holders: number | null;
   top: number | null;
   dev: number | null;
+  snipers: number | null;
+  insiders: number | null;
+  fees: number | null;
+  mintable: boolean | null;
+  freezable: boolean | null;
+  decimals: number | null;
+  newer: boolean | null;
   curve: number | null;
   bonded: number | null;
 };
@@ -67,6 +75,7 @@ function figures(market: Market | undefined, frame: Frame) {
     buys: stats?.buys ?? null,
     sells: stats?.sells ?? null,
     volume: stats ? round(stats.bought + stats.sold) : null,
+    net: stats ? round(stats.bought - stats.sold) : null,
     traders: round(stats?.traders),
     "5m": round(market?.stats["5m"].change),
     "1h": round(market?.stats["1h"].change),
@@ -77,6 +86,13 @@ function figures(market: Market | undefined, frame: Frame) {
     holders: round(market?.holders),
     top: round(market?.top),
     dev: round(market?.dev),
+    snipers: round(market?.snipers),
+    insiders: round(market?.insiders),
+    fees: round(market?.fees),
+    mintable: market?.mintable ?? null,
+    freezable: market?.freezable ?? null,
+    decimals: market?.decimals ?? null,
+    newer: market?.newer ?? null,
     curve: round(market?.curve),
     bonded: market?.bonded ?? null,
   };

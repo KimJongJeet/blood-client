@@ -29,12 +29,12 @@ export const Ticker = memo(function Ticker() {
 
   return (
     <section aria-label="Trending in the last hour" onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)} className={TICKER}>
-      <h2 className="flex shrink-0 items-center gap-1.5 pl-3 pr-1 text-[15px] font-semibold sm:pl-3.5 sm:pr-3">
-        <Flame size={18} weight="fill" className="text-accent" />
+      <h2 className="flex h-full shrink-0 items-center gap-1.5 border-r border-white/10 pl-3 pr-2.5 text-[14px] font-semibold sm:pl-3.5 sm:pr-3">
+        <Flame size={17} weight="fill" className="text-accent" />
         <span className="max-sm:sr-only">Trending</span>
       </h2>
       {/* It can be pushed along by hand, too. */}
-      <div className="h-full min-w-0 flex-1 overflow-x-auto [mask-image:linear-gradient(90deg,transparent,#000_20px,#000_calc(100%-20px),transparent)] [scrollbar-width:none]">
+      <div className="h-full min-w-0 flex-1 overflow-x-auto [mask-image:linear-gradient(90deg,transparent,#000_18px,#000_calc(100%-36px),transparent)] [scrollbar-width:none]">
         {coins && (
           <div
             onAnimationIteration={() => setOrder(latest)}

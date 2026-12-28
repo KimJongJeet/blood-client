@@ -1,182 +1,462 @@
 "use client";
 
-import { Globe, Robot, TelegramLogo, WarningCircle, XLogo } from "@phosphor-icons/react";
+import { Globe, LockOpen, Robot, TelegramLogo, WarningCircle, XLogo } from "@phosphor-icons/react";
 import Link from "next/link";
 import { memo } from "react";
 import type { Frame } from "@/lib/market";
 import { amount, dollars, percent } from "@/lib/money";
 import { Price } from "../market/parts";
-import { now } from "./clock";
 import { GRID, HIDES, THEIR_GRID } from "./columns";
 import type { Line } from "./lines";
 import { Age, Beats, CopyMint, Face, Figure, Still, tone, Trend, Vein } from "./parts";
+import { QuickBuyButton } from "./QuickBuy";
 import { Star } from "./Star";
 
-/** The height of a row, on a desk and on a phone. */
-export const HIGH = 52;
-export const HIGH_SMALL = 72;
+/** The height of a row, on desktop and on mobile. */
+export const HIGH = 60;
+export const HIGH_SMALL = 80;
 
-/** The columns that our node fills are tinted from the heading down to the last row. */
-export const TINT = "bg-blood/[0.07]";
+/** Subtle Blood tint on columns read directly out of blocks by our node. */
+export const TINT = "bg-blood/[0.065]";
 
-type Props = { line: Line; frame: Frame; fresh: boolean; /** Whether the table has the columns that our node fills. */ ours: boolean };
+type Props = {
+  line: Line;
+  frame: Frame;
+  fresh: boolean;
+  /** Whether the table shows the Blood-node block columns. */
+  ours: boolean;
+  /** Whether a 24h trend sparkline should be drawn beneath the active timeframe %. */
+  drawn: boolean;
+};
 
-/** Draws a part of a row again only when one of these has changed. */
-const by = (keys: (keyof Line)[]) => (a: { line: Line; frame?: Frame }, b: { line: Line; frame?: Frame }) => a.frame === b.frame && keys.every((key) => a.line[key] === b.line[key]);
+/** Re-renders memoized row blocks only when one of the watched fields changes. */
+const by =
+  (keys: (keyof Line)[]) =>
+  (a: { line: Line; frame?: Frame; drawn?: boolean }, b: { line: Line; frame?: Frame; drawn?: boolean }) =>
+    a.frame === b.frame && a.drawn === b.drawn && keys.every((key) => a.line[key] === b.line[key]);
 
-/** One coin on a desk. A row whose figures stay the same is not drawn again. */
-export const Row = memo(function Row({ line, frame, fresh, ours }: Props) {
+const changeText = (n: number | null) => (n !== null && Math.abs(n) < 0.005 ? "0%" : percent(n));
+const shareText = (n: number | null) =>
+  n === null ? "-" : n === 0 ? "0%" : n < 0.01 ? "<.01%" : n >= 10 ? `${Math.round(n)}%` : `${Number(n.toFixed(1))}%`;
+const signedCompact = (n: number | null) => {
+  if (n === null || !Number.isFinite(n)) return "-";
+  if (Math.abs(n) < 0.01) return "$0";
+  return n > 0 ? `+${dollars(n)}` : dollars(n);
+};
+
+function auditTone(n: number | null, warn: number, bad: number): string {
+  if (n === null) return "text-white/30";
+  if (n >= bad) return "text-down";
+  if (n >= warn) return "text-[#f59e0b]";
+  if (n === 0) return "text-up/85";
+  return "text-white/80";
+}
+
+/** One coin row on desktop: clean 2-line compound terminal cells + pinned Quick Buy button. */
+export const Row = memo(function Row({ line, frame, fresh, ours, drawn }: Props) {
   return (
-    <li role="row" className={`relative h-[52px] border-t bg-panel border-white/[0.07] transition-colors [contain-intrinsic-size:auto_52px] [content-visibility:auto] hover:bg-[#1b1b1d] ${fresh ? "animate-fresh" : ""}`}>
-      <div className={`${ours ? GRID : THEIR_GRID} h-full text-right text-[15px] tabular-nums`}>
-        {/* The place in the list stands before the rows and does not move with them. */}
+    <li
+      role="row"
+      className={`group relative h-[60px] border-t border-white/[0.07] bg-panel transition-colors hover:bg-[#19191c] ${
+        fresh ? "animate-fresh" : ""
+      }`}
+    >
+      <div className={`${ours ? GRID : THEIR_GRID} h-full text-right text-[14px] tabular-nums`}>
+        {/* Rank number is rendered by the static overlay list in Screener.tsx */}
         <span role="cell" />
         <Who line={line} />
-        <Cell className={ours ? TINT : ""}><Age made={line.made} className="font-semibold" /></Cell>
+
+        {/* Blood node block columns (or standard Age on Trending/Watchlist) */}
+        <Cell className={ours ? `${TINT} !pr-3` : ""}>
+          <Age made={line.made} className="text-[14px] font-semibold leading-tight text-bone" />
+          {ours && (
+            <span
+              title={line.named != null ? `${amount(line.named)} block transactions naming this coin` : undefined}
+              className="mt-0.5 truncate text-[11.5px] leading-tight text-white/55"
+            >
+              {line.named !== null ? `${amount(line.named)} tx` : "-"}
+            </span>
+          )}
+        </Cell>
+
         {ours && (
-          <>
-            <Cell className={`${TINT} pl-1`}>{line.beats !== null && <Beats bars={line.beats} className="ml-auto h-[22px] w-20" />}</Cell>
-            <Cell className={`${TINT} ${HIDES.named}`}><Figure n={line.named} text={amount(line.named)} /></Cell>
-          </>
+          <Cell className={`${TINT} pl-1`}>
+            {line.beats !== null && <Beats bars={line.beats} className="ml-auto h-[24px] w-[78px]" />}
+          </Cell>
         )}
-        <Theirs line={line} frame={frame} />
+
+        <MarketCells line={line} frame={frame} drawn={drawn} />
+
+        {/* Pinned one-click Quick Buy action cell */}
+        <span role="cell" className="flex items-center justify-end pr-2.5">
+          <QuickBuyButton line={line} />
+        </span>
       </div>
     </li>
   );
 });
 
-/** The whole row leads to the coin, except for what stands above it. */
-const OPENS = "min-w-0 truncate font-semibold after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-white";
+/** Makes the entire row clickable to open the coin page, while keeping buttons/links above it. */
+const OPENS =
+  "min-w-0 truncate font-semibold after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-white";
 
-const Who = memo(function Who({ line }: { line: Line }) {
-  const { mint, name, symbol, against } = line;
-  return (
-    <span role="cell" className="flex min-w-0 items-center gap-2.5 pr-2 text-left">
-      <Face mint={mint} icon={line.icon} ours={line.named !== null} />
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center">
-          <Link href={`/screener/${mint}`} prefetch={false} title={`${name} (${symbol})`} className={`${OPENS} leading-[20px]`}>{symbol}</Link>
-          {against && <span className="ml-1 max-w-[58px] shrink-0 truncate text-[13px] text-white/50">/ {against}</span>}
-          <CopyMint mint={mint} className="ml-1 h-5 w-[19px] shrink-0" />
-          <Star mint={mint} name={symbol} size={14} className="relative z-10 grid h-5 w-[19px] shrink-0 place-items-center text-white/45 transition-colors hover:text-white" />
-        </span>
-        <span className="flex h-[17px] items-center text-[13px] leading-[17px]">
-          <span className="mr-1 truncate text-white/50">{name}</span>
-          <Ways line={line} />
-          <Marks line={line} />
+const Who = memo(
+  function Who({ line }: { line: Line }) {
+    const { mint, name, symbol, against } = line;
+    return (
+      <span role="cell" className="flex min-w-0 items-center gap-2.5 pr-2.5 text-left">
+        <Face
+          mint={mint}
+          icon={line.icon}
+          ours={line.named !== null}
+          className="size-10 rounded-[10px] ring-1 ring-white/10"
+        />
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-0.5">
+            <Link
+              href={`/screener/${mint}`}
+              prefetch={false}
+              title={`${name} (${symbol})`}
+              className={`${OPENS} text-[15px] leading-[20px] text-bone`}
+            >
+              {symbol}
+            </Link>
+            {against && (
+              <span className="ml-0.5 max-w-[54px] shrink-0 truncate text-[12.5px] text-white/45">
+                / {against}
+              </span>
+            )}
+            <CopyMint mint={mint} className="ml-1 h-5 w-[18px] shrink-0" />
+            <Star
+              mint={mint}
+              name={symbol}
+              size={14}
+              className="relative z-10 grid h-5 w-[18px] shrink-0 place-items-center text-white/40 transition-colors hover:text-white"
+            />
+            <Marks line={line} />
+          </span>
+          <span className="mt-0.5 flex h-[16px] items-center gap-0.5 text-[12.5px] leading-[16px]">
+            <span className="mr-1 truncate text-white/50">{name}</span>
+            <Ways line={line} />
+          </span>
         </span>
       </span>
+    );
+  },
+  by(["mint", "name", "symbol", "against", "icon", "site", "x", "telegram", "mayhem", "copies", "mintable", "freezable"]),
+);
+
+const MarketCells = memo(
+  function MarketCells({ line, frame, drawn }: { line: Line; frame: Frame; drawn: boolean }) {
+    const { buys, sells, bonded, curve, net, top, dev, snipers, insiders, mintable, freezable } = line;
+    const frameChange = line[frame];
+    const hasTrades = buys !== null || sells !== null;
+    const buyCount = buys ?? 0;
+    const sellCount = sells ?? 0;
+    const totalTx = buyCount + sellCount;
+    const netTone =
+      net === null ? "text-white/30" : Math.abs(net) < 0.01 ? "text-white/45" : net > 0 ? "text-up" : "text-down";
+    const hasAuthorityDanger = mintable === true || freezable === true;
+
+    return (
+      <>
+        {/* Mcap / Liq */}
+        <Cell title={line.price !== null ? `Price: $${line.price}` : undefined}>
+          <Figure n={line.cap} text={dollars(line.cap)} className="text-[14.5px] font-semibold leading-tight text-bone" />
+          <span className="mt-0.5 truncate text-[11.5px] leading-tight text-white/55">
+            Liq <Still n={line.liquidity} text={dollars(line.liquidity)} className="text-white/75" />
+          </span>
+        </Cell>
+
+        {/* Active frame % change + Trend sparkline (or compact price on New) */}
+        <Cell>
+          <span className={`text-[14px] font-semibold leading-tight ${tone(frameChange)}`}>
+            {changeText(frameChange)}
+          </span>
+          {drawn ? (
+            <span className="mt-0.5 flex h-[16px] items-center justify-end">
+              <Trend line={line} className="h-[15px] w-[54px]" />
+            </span>
+          ) : (
+            <span className="mt-0.5 truncate text-[11.5px] leading-tight text-white/55">
+              <Price of={line.price} />
+            </span>
+          )}
+        </Cell>
+
+        {/* Volume / Signed Net Flow */}
+        <Cell>
+          <Still n={line.volume} text={dollars(line.volume)} className="text-[14px] font-semibold leading-tight text-bone" />
+          <span className={`mt-0.5 truncate text-[11.5px] leading-tight ${netTone}`}>
+            {net !== null ? `Net ${signedCompact(net)}` : "-"}
+          </span>
+        </Cell>
+
+        {/* Txns (Buys / Sells + split bar) */}
+        <Cell className={HIDES.txs}>
+          <span
+            title={hasTrades ? `${amount(buyCount)} buys, ${amount(sellCount)} sells` : undefined}
+            className="text-[13px] font-semibold leading-tight"
+          >
+            {hasTrades ? (
+              <>
+                <span className="text-up">{amount(buyCount)}</span>
+                <span className="mx-0.5 font-normal text-white/30">/</span>
+                <span className="text-down">{amount(sellCount)}</span>
+              </>
+            ) : (
+              <span className="text-white/30">-</span>
+            )}
+          </span>
+          <span aria-hidden className="mt-1.5 ml-auto flex h-[3px] w-full max-w-[66px] gap-px">
+            {totalTx > 0 ? (
+              <>
+                {buyCount > 0 && <span className="bg-up" style={{ flexGrow: buyCount }} />}
+                {sellCount > 0 && <span className="bg-down" style={{ flexGrow: sellCount }} />}
+              </>
+            ) : (
+              <span className="flex-1 bg-white/10" />
+            )}
+          </span>
+        </Cell>
+
+        {/* Holders + Active Traders / Fees */}
+        <Cell className={HIDES.holders}>
+          <Still n={line.holders} text={amount(line.holders)} className="text-[14px] font-semibold leading-tight text-bone" />
+          <span className="mt-0.5 truncate text-[11.5px] leading-tight text-white/55">
+            {line.traders !== null ? (
+              <>{amount(line.traders)} trd</>
+            ) : line.fees !== null ? (
+              <>{amount(line.fees)} SOL</>
+            ) : (
+              "-"
+            )}
+          </span>
+        </Cell>
+
+        {/* Fixed 2x2 bare monospace Audit / Holder Risk grid (zero horizontal jitter, zero pill chrome) */}
+        <Cell className={`${HIDES.audit} font-mono`}>
+          <span
+            title={`Top 10: ${shareText(top)} · Dev: ${shareText(dev)}`}
+            className="grid grid-cols-[62px_50px] justify-end gap-x-1.5 text-[11.5px] leading-tight"
+          >
+            <span className="text-white/55">
+              T10 <span className={`font-semibold ${auditTone(top, 35, 55)}`}>{shareText(top)}</span>
+            </span>
+            <span className="text-white/55">
+              D <span className={`font-semibold ${auditTone(dev, 5, 15)}`}>{shareText(dev)}</span>
+            </span>
+          </span>
+          <span
+            title={
+              hasAuthorityDanger
+                ? `${mintable ? "Mint authority active" : ""}${mintable && freezable ? " · " : ""}${freezable ? "Freeze authority active" : ""}`
+                : `Snipers: ${shareText(snipers)} · Insiders: ${shareText(insiders)}`
+            }
+            className="mt-1 grid grid-cols-[62px_50px] justify-end gap-x-1.5 text-[11.5px] leading-tight"
+          >
+            {hasAuthorityDanger ? (
+              <span className="col-span-2 font-semibold text-down">
+                {mintable && freezable ? "Mint & Freeze!" : mintable ? "Mint active!" : "Freeze active!"}
+              </span>
+            ) : (
+              <>
+                <span className="text-white/50">
+                  S <span className={`font-medium ${auditTone(snipers, 10, 25)}`}>{shareText(snipers)}</span>
+                </span>
+                <span className="text-white/50">
+                  I <span className={`font-medium ${auditTone(insiders, 8, 20)}`}>{shareText(insiders)}</span>
+                </span>
+              </>
+            )}
+          </span>
+        </Cell>
+
+        {/* Bonding Curve / Graduated */}
+        <Cell className={HIDES.curve}>
+          <span className="text-[13px] leading-tight">
+            {bonded !== null ? (
+              <span className="font-semibold text-accent">Bonded</span>
+            ) : (
+              <Still n={curve} text={shareText(curve)} className="font-medium text-white/85" />
+            )}
+          </span>
+          <span className="mt-1.5 flex justify-end">
+            {curve !== null || bonded !== null ? (
+              <Vein share={bonded === null ? curve! : 100} className="!w-[56px]" />
+            ) : (
+              <span className="block h-[6px] w-[56px] bg-white/[0.06]" />
+            )}
+          </span>
+        </Cell>
+      </>
+    );
+  },
+  by([
+    "price",
+    "buys",
+    "sells",
+    "volume",
+    "net",
+    "traders",
+    "5m",
+    "1h",
+    "6h",
+    "24h",
+    "liquidity",
+    "cap",
+    "holders",
+    "top",
+    "dev",
+    "snipers",
+    "insiders",
+    "fees",
+    "mintable",
+    "freezable",
+    "bonded",
+    "curve",
+  ]),
+);
+
+function Cell({ className = "", title, children }: { className?: string; title?: string; children: React.ReactNode }) {
+  return (
+    <span role="cell" title={title} className={`flex min-w-0 flex-col justify-center whitespace-nowrap pr-2.5 ${className}`}>
+      {children}
     </span>
   );
-}, by(["mint", "name", "symbol", "against", "icon", "site", "x", "telegram", "mayhem", "copies"]));
+}
 
-/** What comes from Jupiter. */
-const Theirs = memo(function Theirs({ line, frame }: { line: Line; frame: Frame }) {
-  const { made, buys, sells, bonded, curve } = line;
-  const trades = buys === null ? null : buys + (sells ?? 0);
-  const young = made !== null && now() - made < 86_400_000;
+const WAYS = [
+  ["site", Globe, "Website"],
+  ["x", XLogo, "X"],
+  ["telegram", TelegramLogo, "Telegram"],
+] as const;
+
+function Ways({ line }: { line: Line }) {
+  return WAYS.map(
+    ([key, Icon, where]) =>
+      line[key] && (
+        <a
+          key={key}
+          href={line[key]}
+          target="_blank"
+          rel="noreferrer nofollow"
+          title={where}
+          aria-label={`${line.symbol} on ${where === "Website" ? "its website" : where}`}
+          className="relative z-10 grid h-[16px] w-[17px] shrink-0 place-items-center text-white/50 transition-colors hover:text-white"
+        >
+          <Icon size={12.5} weight="bold" />
+        </a>
+      ),
+  );
+}
+
+function Marks({ line, className = "" }: { line: Line; className?: string }) {
   return (
     <>
-      <Cell><Figure n={line.price} text={<Price of={line.price} />} /></Cell>
-      <Cell className={`${HIDES.txs} relative`}>
-        <Still n={trades} text={amount(trades)} />
-        <Sides buys={buys} sells={sells} />
-      </Cell>
-      <Cell><Still n={line.volume} text={dollars(line.volume)} /></Cell>
-      <Cell className={HIDES.traders}><Still n={line.traders} text={amount(line.traders)} /></Cell>
-      <Change n={line["5m"]} className={HIDES["5m"]} />
-      <Change n={line["1h"]} same={young ? line["5m"] : null} className={HIDES["1h"]} />
-      <Change n={line["6h"]} same={young ? line["1h"] : null} className={HIDES["6h"]} />
-      <Change n={line["24h"]} same={young ? line["6h"] : null} className={HIDES["24h"]} />
-      <Cell className={HIDES.trend}><Trend line={line} className="ml-auto h-[22px] w-[58px]" /></Cell>
-      <Cell className={HIDES.liquidity}><Still n={line.liquidity} text={dollars(line.liquidity)} /></Cell>
-      <Cell><Figure n={line.cap} text={dollars(line.cap)} className="font-semibold" /></Cell>
-      <Cell className={HIDES.holders}><Still n={line.holders} text={amount(line.holders)} /></Cell>
-      <Cell className={HIDES.top}><Still n={line.top} text={share(line.top)} className="text-white/75" /></Cell>
-      <Cell className={HIDES.dev}><Still n={line.dev} text={share(line.dev)} className="text-white/75" /></Cell>
-      <Cell className={`${HIDES.curve} relative !pr-3`}>
-        {bonded !== null ? <span className="font-semibold text-accent">Bonded</span> : <Still n={curve} text={share(curve)} />}
-        {(curve !== null || bonded !== null) && <Vein share={bonded === null ? curve! : 100} className="absolute bottom-[6px] right-3" />}
-      </Cell>
+      {line.copies && (
+        <Link
+          href={`/screener/${line.mint}`}
+          prefetch={false}
+          tabIndex={-1}
+          title="Impersonates another coin"
+          aria-label="Impersonates another coin"
+          className={`relative z-10 grid h-[17px] w-[17px] shrink-0 place-items-center text-accent ${className}`}
+        >
+          <WarningCircle size={13} weight="fill" />
+        </Link>
+      )}
+      {(line.mintable === true || line.freezable === true) && (
+        <Link
+          href={`/screener/${line.mint}`}
+          prefetch={false}
+          tabIndex={-1}
+          title={line.mintable ? "Mint authority active" : "Freeze authority active"}
+          aria-label={line.mintable ? "Mint authority active" : "Freeze authority active"}
+          className={`relative z-10 grid h-[17px] w-[17px] shrink-0 place-items-center text-down ${className}`}
+        >
+          <LockOpen size={12.5} weight="bold" />
+        </Link>
+      )}
+      {line.mayhem && (
+        <Link
+          href={`/screener/${line.mint}`}
+          prefetch={false}
+          tabIndex={-1}
+          title="Launched in mayhem mode"
+          aria-label="Launched in mayhem mode"
+          className={`relative z-10 grid h-[17px] w-[17px] shrink-0 place-items-center text-white/50 ${className}`}
+        >
+          <Robot size={12.5} weight="bold" />
+        </Link>
+      )}
     </>
   );
-}, by(["made", "price", "buys", "sells", "volume", "traders", "5m", "1h", "6h", "24h", "liquidity", "cap", "holders", "top", "dev", "bonded", "curve"]));
-
-function Cell({ className = "", children }: { className?: string; children: React.ReactNode }) {
-  return <span role="cell" className={`flex min-w-0 flex-col justify-center whitespace-nowrap pr-2 ${className}`}>{children}</span>;
 }
 
-/** How much a price has changed. A coin younger than the time says the `same` again, and that steps back where both are there. */
-function Change({ n, same = null, className = "" }: { n: number | null; same?: number | null; className?: string }) {
-  return <Cell className={`${className} text-[14px] min-[100rem]:text-[15px] ${tone(n)} ${n !== null && n === same ? "lg:opacity-45" : ""}`}>{change(n)}</Cell>;
-}
-
-const change = (n: number | null) => (n !== null && Math.abs(n) < 0.005 ? "0%" : percent(n));
-const share = (n: number | null) => (n === 0 ? "0%" : n !== null && n < 0.01 ? "<0.01%" : percent(n, false));
-
-/** Buys against sells. */
-function Sides({ buys, sells }: { buys: number | null; sells: number | null }) {
-  const all = (buys ?? 0) + (sells ?? 0);
-  return (
-    <span title={all ? `${amount(buys)} buys, ${amount(sells)} sells` : undefined} className="absolute inset-x-2 bottom-[7px] z-10 flex h-[3px] gap-px">
-      {all > 0 ? (
-        <>
-          {buys! > 0 && <span className="bg-up" style={{ flexGrow: buys! }} />}
-          {sells! > 0 && <span className="bg-down" style={{ flexGrow: sells! }} />}
-        </>
-      ) : <span className="flex-1 bg-white/10" />}
-    </span>
-  );
-}
-
-const WAYS = [["site", Globe, "Website"], ["x", XLogo, "X"], ["telegram", TelegramLogo, "Telegram"]] as const;
-
-/** Where the coin is at home, as far as its maker says. */
-function Ways({ line }: { line: Line }) {
-  return WAYS.map(([key, Icon, where]) => line[key] && (
-    <a key={key} href={line[key]} target="_blank" rel="noreferrer nofollow" title={where} aria-label={`${line.symbol} on ${where === "Website" ? "its website" : where}`} className="relative z-10 grid h-[17px] w-[18px] shrink-0 place-items-center text-white/55 transition-colors hover:text-white">
-      <Icon size={13} weight="bold" />
-    </a>
-  ));
-}
-
-/** What somebody should know about a coin before its figures. */
-const MARKS = [["mayhem", Robot, "bold", "Made in mayhem mode", "text-white/55"], ["copies", WarningCircle, "fill", "Seems to pretend to be another coin", "text-accent"]] as const;
-
-/** They lead to the coin like the rest of its row, so that no click on one goes nowhere. */
-function Marks({ line, className = "" }: { line: Line; className?: string }) {
-  return MARKS.map(([key, Icon, weight, says, look]) => line[key] && (
-    <Link key={key} href={`/screener/${line.mint}`} prefetch={false} tabIndex={-1} title={says} aria-label={says} className={`relative z-10 grid h-[17px] w-[18px] shrink-0 place-items-center ${look} ${className}`}>
-      <Icon size={13} weight={weight} />
-    </Link>
-  ));
-}
-
-/** One coin on a phone, in two lines. */
+/** One coin card on mobile: crisp 2-line layout + one-tap Quick Buy button on the right. */
 export const SmallRow = memo(function SmallRow({ line, frame, fresh }: Props) {
-  const { mint, name, symbol, against, made, beats, cap, volume } = line;
+  const { mint, name, symbol, against, made, named, cap, volume, dev, top, curve, bonded } = line;
   return (
-    <li className={`relative h-[72px] border-t border-white/[0.07] [contain-intrinsic-size:auto_72px] [content-visibility:auto] active:bg-white/[0.06] ${fresh ? "animate-fresh" : ""}`}>
-      <div className="grid h-full grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-x-3 px-3 text-[15px] tabular-nums">
-        <Face mint={mint} icon={line.icon} ours={line.named !== null} className="size-10" />
+    <li
+      className={`relative h-[80px] border-t border-white/[0.07] bg-panel active:bg-white/[0.06] ${
+        fresh ? "border-l-2 border-l-accent bg-blood/[0.06]" : ""
+      }`}
+    >
+      <div className="grid h-full grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-x-2.5 px-3 text-[14px] tabular-nums">
+        <Face mint={mint} icon={line.icon} ours={line.named !== null} className="size-10 rounded-[10px] ring-1 ring-white/10" />
+
         <span className="min-w-0">
-          <span className="flex items-baseline gap-1.5">
-            <Link href={`/screener/${mint}`} prefetch={false} className={`${OPENS} max-w-[60%] shrink-0 text-[16px]`}>{symbol}</Link>
-            {against && <span className="shrink-0 text-[13px] text-white/50">/ {against}</span>}
-            <Age made={made} className="shrink-0 text-[14px] text-accent" />
-            <Star mint={mint} name={symbol} size={16} className="relative z-10 -mx-2.5 -my-2 grid size-9 shrink-0 place-items-center self-center text-white/40" />
-            <Marks line={line} className="-mx-[3px] self-center" />
-            {beats !== null && <span className="min-w-0 flex-1 truncate text-[14px] text-white/45">{name}</span>}
+          <span className="flex items-center gap-1.5">
+            <Link href={`/screener/${mint}`} prefetch={false} className={`${OPENS} max-w-[54%] shrink-0 text-[15px] text-bone`}>
+              {symbol}
+            </Link>
+            {against && <span className="shrink-0 text-[12px] text-white/50">/ {against}</span>}
+            <Age made={made} className="shrink-0 text-[12.5px] font-semibold text-accent" />
+            <Star
+              mint={mint}
+              name={symbol}
+              size={14}
+              className="relative z-10 -mx-1.5 -my-1.5 grid size-7 shrink-0 place-items-center text-white/45"
+            />
+            <Marks line={line} className="-mx-0.5" />
           </span>
-          <span className="mt-1 flex h-[22px] items-center gap-2.5 text-[14px] text-white/60">
-            {beats !== null ? <Beats bars={beats} className="h-[22px] w-20 min-w-0" /> : <span className="truncate">{name}</span>}
-            <span className="shrink-0">Vol <Still n={volume} text={dollars(volume)} className="text-white/85" /></span>
+
+          <span className="mt-1 flex items-center gap-2 text-[12.5px] text-white/60">
+            <Figure n={cap} text={dollars(cap)} className="font-semibold text-bone" />
+            <span className={`font-semibold ${tone(line[frame])}`}>{changeText(line[frame])}</span>
+            <span className="truncate">
+              Vol <Still n={volume} text={dollars(volume)} className="text-white/85" />
+            </span>
+          </span>
+
+          <span className="mt-0.5 flex items-center gap-2 text-[11.5px] text-white/55">
+            {named !== null ? (
+              <span className="shrink-0">{amount(named)} tx</span>
+            ) : (
+              <span className="max-w-[96px] truncate">{name}</span>
+            )}
+            {bonded !== null ? (
+              <span className="shrink-0 font-semibold text-accent">Bonded</span>
+            ) : curve !== null ? (
+              <span className="shrink-0">{shareText(curve)}</span>
+            ) : null}
+            {top !== null && (
+              <span className="font-mono">
+                T10 <span className={auditTone(top, 35, 55)}>{shareText(top)}</span>
+              </span>
+            )}
+            {dev !== null && (
+              <span className="font-mono">
+                D <span className={auditTone(dev, 5, 15)}>{shareText(dev)}</span>
+              </span>
+            )}
           </span>
         </span>
-        <span className="text-right">
-          <Figure n={cap} text={dollars(cap)} className="block text-[16px] font-semibold" />
-          <span className="mt-1 flex items-center justify-end gap-2"><Trend line={line} className="h-[22px] w-[58px]" /><span className={tone(line[frame])}>{change(line[frame])}</span></span>
-        </span>
+
+        <div className="flex shrink-0 items-center">
+          <QuickBuyButton line={line} compact />
+        </div>
       </div>
     </li>
   );

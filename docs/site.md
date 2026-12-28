@@ -44,7 +44,7 @@ Without an RPC everything about the node still works. Wallets, pools and swaps t
 | `/clients` | Which client the network runs, a tube for each | Node |
 | `/reach` | A dot for every node, by round trip | Node |
 | `/record` | The last signed record, cut open byte by byte | Node |
-| `/screener`, `/screener/[mint]` | New coins on pump.fun, and a 3-column Blood trading terminal per coin (KPI/ATH header, candlestick chart with Dev/Mine/Bundler/Whale markers and cost-basis/Top-Holders/ATH lines, live trade tape, quick Buy/Sell presets + live wallet PnL, volume & net-flow pulse, holder cluster map, and multi-tab workbench: Trades, Position, Holders, Top traders, Early buyers, Clusters, Dev tokens, Pools, In the blocks) | Node, chain, market data |
+| `/screener`, `/screener/[mint]` | Live Blood screener with 2-line compound metrics (`Mcap/Liq`, active-frame `%/Price`, `Vol/Net`, `Txns`, `Holders`, `Audit`, `Curve`), toolbar Quick Buy SOL/slippage control + one-click per-row Quick Buy, and a 3-column Blood trading terminal per coin (KPI/ATH header, candlestick chart with Dev/Mine/Bundler/Whale markers and cost-basis/Top-Holders/ATH lines, live trade tape, quick Buy/Sell presets + live wallet PnL, volume & net-flow pulse, holder cluster map, and 9-tab workbench) | Node, chain, market data |
 | `/pools`, `/pools/[address]` | The AMM's pools: open one, add and take out liquidity | Chain, and market data for names and prices |
 | `/bank` | Figures about the project's coin | The service at `HEART_URL`. Without it the page stays empty |
 | `/docs`, `/docs/[slug]` | Fourteen chapters, ten about the node and four about the AMM | `lib/docs/`, `components/docs/` |

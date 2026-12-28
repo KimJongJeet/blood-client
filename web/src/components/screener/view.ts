@@ -11,7 +11,7 @@ export type Tab = (typeof TABS)[number][0];
 /** Whether a tab has only coins that our node saw being made, and the columns that it fills. */
 export const isOurs = (tab: Tab) => tab !== "trending" && tab !== "watchlist";
 
-export const SORTS = ["age", "beats", "named", "price", "txs", "volume", "traders", ...FRAMES, "liquidity", "cap", "holders", "top", "dev", "curve"] as const;
+export const SORTS = ["age", "beats", "named", "price", "txs", "volume", "net", "traders", ...FRAMES, "liquidity", "cap", "holders", "top", "dev", "curve"] as const;
 export type Sort = (typeof SORTS)[number];
 
 export const RANGES = ["cap", "liquidity", "volume", "txs", "holders", "age"] as const;

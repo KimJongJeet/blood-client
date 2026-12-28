@@ -48,7 +48,7 @@ export function Strip({ launches }: { launches: Launches | null }) {
           <span ref={spot} aria-hidden className="size-[78px] shrink-0" />
           <h1 className="font-display text-[30px] leading-none">Screener</h1>
         </div>
-        <dl ref={words} className="flex items-center gap-x-7 max-lg:w-full max-lg:justify-between max-lg:gap-x-2 xl:gap-x-10">
+        <dl ref={words} className="flex items-center gap-x-7 max-lg:w-full max-lg:justify-between max-lg:gap-x-2 lg:rounded-[10px] lg:bg-black/65 lg:px-3.5 lg:py-1.5 lg:backdrop-blur-[2px] xl:gap-x-10">
           {figures.map(([figure, what]) => (
             <div key={what} className={`flex flex-col-reverse whitespace-nowrap ${what === "followed" ? "lg:max-xl:hidden" : ""}`}>
               <dt className="mt-1 text-[13px] leading-[1.2] tracking-[-0.01em] text-white/65">{what === "followed" && <span className="max-sm:hidden">coins </span>}{what}</dt>
