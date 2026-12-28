@@ -51,7 +51,7 @@ export function Legend({
     : 0;
 
   return (
-    <div className="pointer-events-none absolute left-2.5 top-1.5 z-10 flex max-w-[calc(100%-78px)] flex-col gap-0.5 text-[11.5px] leading-[16px] tabular-nums">
+    <div className="pointer-events-none absolute left-2.5 top-1.5 z-10 flex max-w-[calc(100%-156px)] flex-col gap-0.5 text-[11.5px] leading-[16px] tabular-nums @max-[540px]:max-w-[calc(100%-78px)]">
       {/* Line 1: Compact pair + C/% on narrow screens; full venue/OHLC/flow on desktop */}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-white/60">
         <span className="inline-flex items-center gap-1.5 whitespace-nowrap">

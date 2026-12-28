@@ -384,7 +384,7 @@ function roleSummaryText(node: ForensicsNode): string {
 
 function compactDimensions(compactHeight: number): { width: number; height: number } {
   if (compactHeight === 176) return VIEWBOX.compactDefault;
-  return { width: 344, height: clamp(Math.round(compactHeight), 96, 240) };
+  return { width: 344, height: clamp(Math.round(compactHeight), 84, 340) };
 }
 
 function buildClusterEvidence(cluster: ForensicsCluster): string {

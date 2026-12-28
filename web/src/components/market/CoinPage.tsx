@@ -1,7 +1,14 @@
 "use client";
 
-import { ArrowLeft, ArrowsInSimple, ArrowsOutSimple, SidebarSimple, Table } from "@phosphor-icons/react";
-import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowCounterClockwise,
+  ArrowLeft,
+  ArrowsInSimple,
+  ArrowsOutSimple,
+  SidebarSimple,
+  Table,
+} from "@phosphor-icons/react";
+import { type CSSProperties, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DROP } from "@/lib/art";
 import { plain } from "@/lib/format";
 import { amountOf, useHoldings } from "@/lib/holdings";
@@ -23,6 +30,25 @@ import {
   type TerminalTab,
   visibleBottomTabs,
 } from "@/lib/terminal-layout";
+import {
+  clampPaneSizes,
+  clearPaneSizes,
+  defaultPaneSizes,
+  EXPANDED_CHART_RATIO,
+  isDefaultPaneSizes,
+  loadPaneSizes,
+  MAX_RAIL_WIDTH,
+  MAX_TAPE_WIDTH,
+  MIN_RAIL_WIDTH,
+  MIN_TAPE_WIDTH,
+  type PaneSizes,
+  resizeBubbleDivider,
+  resizeChartDivider,
+  resizeRailDivider,
+  resizeTapeDivider,
+  savePaneSizes,
+  type WorkspaceBounds,
+} from "@/lib/terminal-panes";
 import { type Token, toNumber } from "@/lib/token";
 import { useTraders } from "@/lib/traders";
 import { type Trade, type Trades as TradesPage, useTrades, useTradesOf } from "@/lib/trades";
@@ -41,6 +67,7 @@ import { many } from "./parts";
 import { usePlace } from "./pool";
 import { Pools } from "./Pools";
 import { PositionsTab } from "./PositionsTab";
+import { SplitHandle } from "./SplitHandle";
 import { Tape } from "./Tape";
 import { TokenIntelRail } from "./TokenIntelRail";
 import { type QuickOrder, TradeBox } from "./TradeBox";
@@ -89,11 +116,45 @@ export function CoinPage({ mint }: { mint: string }) {
   const [showTape, setShowTape] = useState(true);
   const [workbenchExpand, setWorkbenchExpand] = useState<false | "manual" | "clusters">(false);
   const [tradeInView, setTradeInView] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState(1440);
+  const [workspaceSize, setWorkspaceSize] = useState({ width: 1440, height: 780 });
+  const [panes, setPanes] = useState<PaneSizes>(() => defaultPaneSizes(1440));
 
+  const workspaceRef = useRef<HTMLDivElement>(null);
   const tablesRef = useRef<HTMLElement>(null);
   const tradeRef = useRef<HTMLDivElement>(null);
   const userPickedTabRef = useRef(false);
   const prevMintRef = useRef(mint);
+  const dragOriginRef = useRef<PaneSizes>(panes);
+  const latestPanesRef = useRef<PaneSizes>(panes);
+
+  // Hydrate persisted desktop split-pane sizes after mount so SSR and initial hydration never diverge.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const width = window.innerWidth;
+    setViewportWidth(width);
+    const saved = loadPaneSizes(width);
+    setPanes(saved ?? defaultPaneSizes(width));
+  }, []);
+
+  // Measure live desktop workspace width & height so drag bounds clamp cleanly on window resizes.
+  useEffect(() => {
+    const node = workspaceRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const sync = () => {
+      const rect = node.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setWorkspaceSize({ width: rect.width, height: rect.height });
+      }
+      if (typeof window !== "undefined") {
+        setViewportWidth(window.innerWidth);
+      }
+    };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [Boolean(token || market)]);
 
   // Track the xl (>= 1280px) desktop breakpoint SSR-safely so LiveTape and bottom Trades stay mutually exclusive.
   useEffect(() => {
@@ -295,13 +356,149 @@ export function CoinPage({ mint }: { mint: string }) {
     scrollIfStacked(tradeRef);
   }, []);
 
+  const expanded = workbenchExpand !== false;
+
+  const workspaceBounds: WorkspaceBounds = useMemo(
+    () => ({
+      width: workspaceSize.width,
+      height: workspaceSize.height,
+      showTape,
+    }),
+    [workspaceSize.width, workspaceSize.height, showTape],
+  );
+  const workspaceBoundsRef = useRef(workspaceBounds);
+  workspaceBoundsRef.current = workspaceBounds;
+
+  const effectivePanes = useMemo(
+    () =>
+      clampPaneSizes(
+        expanded ? { ...panes, chartRatio: EXPANDED_CHART_RATIO } : panes,
+        workspaceBounds,
+      ),
+    [panes, expanded, workspaceBounds],
+  );
+  latestPanesRef.current = effectivePanes;
+
+  const hasCustomLayout = !isDefaultPaneSizes(panes, viewportWidth);
+
+  const beginPaneDrag = useCallback(() => {
+    dragOriginRef.current = latestPanesRef.current;
+  }, []);
+
+  const beginChartDrag = useCallback(() => {
+    dragOriginRef.current = latestPanesRef.current;
+    setWorkbenchExpand(false);
+  }, []);
+
+  const commitPanes = useCallback(() => {
+    savePaneSizes(latestPanesRef.current);
+  }, []);
+
+  const handleTapeDrag = useCallback((deltaX: number) => {
+    const next = resizeTapeDivider(dragOriginRef.current, deltaX, workspaceBoundsRef.current);
+    latestPanesRef.current = next;
+    setPanes(next);
+  }, []);
+
+  const handleTapeStep = useCallback((deltaX: number) => {
+    const next = resizeTapeDivider(latestPanesRef.current, deltaX, workspaceBoundsRef.current);
+    latestPanesRef.current = next;
+    setPanes(next);
+    savePaneSizes(next);
+  }, []);
+
+  const handleTapeReset = useCallback(() => {
+    const base = defaultPaneSizes(viewportWidth);
+    const next = clampPaneSizes({ ...latestPanesRef.current, tapeWidth: base.tapeWidth }, workspaceBoundsRef.current);
+    latestPanesRef.current = next;
+    setPanes(next);
+    savePaneSizes(next);
+  }, [viewportWidth]);
+
+  const handleRailDrag = useCallback((deltaX: number) => {
+    const next = resizeRailDivider(dragOriginRef.current, deltaX, workspaceBoundsRef.current);
+    latestPanesRef.current = next;
+    setPanes(next);
+  }, []);
+
+  const handleRailStep = useCallback((deltaX: number) => {
+    const next = resizeRailDivider(latestPanesRef.current, deltaX, workspaceBoundsRef.current);
+    latestPanesRef.current = next;
+    setPanes(next);
+    savePaneSizes(next);
+  }, []);
+
+  const handleRailReset = useCallback(() => {
+    const base = defaultPaneSizes(viewportWidth);
+    const next = clampPaneSizes({ ...latestPanesRef.current, railWidth: base.railWidth }, workspaceBoundsRef.current);
+    latestPanesRef.current = next;
+    setPanes(next);
+    savePaneSizes(next);
+  }, [viewportWidth]);
+
+  const handleChartDrag = useCallback((deltaY: number) => {
+    const next = resizeChartDivider(dragOriginRef.current, deltaY, workspaceBoundsRef.current);
+    latestPanesRef.current = next;
+    setPanes(next);
+  }, []);
+
+  const handleChartStep = useCallback((deltaY: number) => {
+    setWorkbenchExpand(false);
+    const next = resizeChartDivider(latestPanesRef.current, deltaY, workspaceBoundsRef.current);
+    latestPanesRef.current = next;
+    setPanes(next);
+    savePaneSizes(next);
+  }, []);
+
+  const handleChartReset = useCallback(() => {
+    setWorkbenchExpand(false);
+    const base = defaultPaneSizes(viewportWidth);
+    const next = clampPaneSizes({ ...latestPanesRef.current, chartRatio: base.chartRatio }, workspaceBoundsRef.current);
+    latestPanesRef.current = next;
+    setPanes(next);
+    savePaneSizes(next);
+  }, [viewportWidth]);
+
+  const handleBubbleDrag = useCallback((deltaY: number) => {
+    const next = resizeBubbleDivider(dragOriginRef.current, deltaY);
+    latestPanesRef.current = next;
+    setPanes(next);
+  }, []);
+
+  const handleBubbleStep = useCallback((deltaY: number) => {
+    const next = resizeBubbleDivider(latestPanesRef.current, deltaY);
+    latestPanesRef.current = next;
+    setPanes(next);
+    savePaneSizes(next);
+  }, []);
+
+  const handleBubbleReset = useCallback(() => {
+    const base = defaultPaneSizes(viewportWidth);
+    const next = { ...latestPanesRef.current, bubbleHeight: base.bubbleHeight };
+    latestPanesRef.current = next;
+    setPanes(next);
+    savePaneSizes(next);
+  }, [viewportWidth]);
+
+  const handleResetAllPanes = useCallback(() => {
+    const base = defaultPaneSizes(viewportWidth);
+    setWorkbenchExpand(false);
+    latestPanesRef.current = base;
+    setPanes(base);
+    clearPaneSizes();
+  }, [viewportWidth]);
+
   if (token === null && !market) return <NoCoin mint={mint} />;
 
   const desktopCols = showTape
-    ? "xl:grid-cols-[minmax(0,1fr)_284px_332px] 2xl:grid-cols-[minmax(0,1fr)_300px_348px]"
-    : "xl:grid-cols-[minmax(0,1fr)_332px] 2xl:grid-cols-[minmax(0,1fr)_348px]";
+    ? "xl:grid-cols-[minmax(0,1fr)_var(--pane-tape)_var(--pane-rail)]"
+    : "xl:grid-cols-[minmax(0,1fr)_var(--pane-rail)]";
 
-  const expanded = workbenchExpand !== false;
+  const workspaceVars = {
+    "--pane-tape": `${effectivePanes.tapeWidth}px`,
+    "--pane-rail": `${effectivePanes.railWidth}px`,
+    "--pane-chart": `${(effectivePanes.chartRatio * 100).toFixed(2)}%`,
+  } as CSSProperties;
 
   const handleMobileAction = (side: "buy" | "sell") => {
     setQuickOrder((prev) => ({
@@ -337,17 +534,15 @@ export function CoinPage({ mint }: { mint: string }) {
           />
         </div>
 
-        {/* Row 2: 3-column hairline workspace on desktop (>= 1280px), natural stacked order on mobile/tablet */}
+        {/* Row 2: 3-column resizable hairline workspace on desktop (>= 1280px), natural stacked order on mobile/tablet */}
         <div
+          ref={workspaceRef}
+          style={workspaceVars}
           className={`max-xl:grid max-xl:grid-cols-[minmax(0,1fr)] max-xl:gap-3 max-xl:[grid-template-areas:'chart''trade''figures''intel''tables'] xl:grid xl:min-h-0 xl:flex-1 ${desktopCols}`}
         >
-          {/* Column 1: Candles chart + bottom multi-tab workbench */}
+          {/* Column 1: Candles chart + resizable horizontal split + bottom multi-tab workbench */}
           <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col">
-            <div
-              className={`min-w-0 overflow-hidden max-xl:card max-xl:h-[345px] max-xl:sm:h-[440px] max-xl:[grid-area:chart] xl:rounded-none xl:border-0 ${
-                expanded ? "xl:min-h-[220px] xl:flex-[0.62]" : "xl:min-h-[260px] xl:flex-[1.52]"
-              }`}
-            >
+            <div className="min-w-0 overflow-hidden max-xl:card max-xl:h-[345px] max-xl:sm:h-[440px] max-xl:[grid-area:chart] xl:h-[var(--pane-chart)] xl:min-h-[210px] xl:shrink-0 xl:rounded-none xl:border-0">
               <Chart
                 mint={mint}
                 market={market}
@@ -361,85 +556,138 @@ export function CoinPage({ mint }: { mint: string }) {
               />
             </div>
 
-            <Tables
-              mint={mint}
-              symbol={symbol}
-              market={market}
-              pools={pools}
-              safety={safety}
-              tradesPage={tradesPage}
-              makerHistory={makerHistory}
-              connected={connected}
-              walletAddress={walletAddress}
-              position={position}
-              myTrades={myTrades}
-              isDesktop={isDesktop}
-              viewportReady={viewportReady}
-              tab={effectiveTab}
-              onTab={selectTab}
-              kind={kind}
-              onKind={setKind}
-              who={who}
-              onWho={setWho}
-              onPickWallet={pickWallet}
-              showTape={showTape}
-              onToggleTape={toggleTape}
-              expanded={expanded}
-              onToggleExpand={() => setWorkbenchExpand((prev) => (prev ? false : "manual"))}
-              onQuickSell={handleQuickSell}
-              sectionRef={tablesRef}
-            />
-          </div>
-
-          {/* Column 2: Full-height streaming trade tape on desktop (>= 1280px) */}
-          {showTape && (!viewportReady || isDesktop) && (
-            <div className="hidden xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:overflow-hidden xl:border-l xl:border-white/10">
-              <LiveTape
+            <div className="max-xl:contents xl:relative xl:flex xl:min-h-[155px] xl:flex-1 xl:flex-col">
+              <SplitHandle
+                orientation="horizontal"
+                label="Resize chart and workbench height"
+                valueNow={Math.round(effectivePanes.chartRatio * 100)}
+                valueMin={24}
+                valueMax={80}
+                onDragStart={beginChartDrag}
+                onDrag={handleChartDrag}
+                onDragEnd={commitPanes}
+                onStep={handleChartStep}
+                onReset={handleChartReset}
+                className="hidden xl:flex"
+              />
+              <Tables
                 mint={mint}
-                page={tradesPage}
+                symbol={symbol}
                 market={market}
-                sol={sol}
+                pools={pools}
                 safety={safety}
-                myWallet={walletAddress}
-                who={who}
-                onWho={setWho}
+                tradesPage={tradesPage}
+                makerHistory={makerHistory}
+                connected={connected}
+                walletAddress={walletAddress}
+                position={position}
+                myTrades={myTrades}
+                isDesktop={isDesktop}
+                viewportReady={viewportReady}
+                tab={effectiveTab}
+                onTab={selectTab}
                 kind={kind}
                 onKind={setKind}
+                who={who}
+                onWho={setWho}
                 onPickWallet={pickWallet}
+                showTape={showTape}
+                onToggleTape={toggleTape}
+                expanded={expanded}
+                onToggleExpand={() => setWorkbenchExpand((prev) => (prev ? false : "manual"))}
+                hasCustomLayout={hasCustomLayout}
+                onResetLayout={handleResetAllPanes}
+                onQuickSell={handleQuickSell}
+                sectionRef={tablesRef}
               />
+            </div>
+          </div>
+
+          {/* Column 2: Full-height resizable streaming trade tape on desktop (>= 1280px) */}
+          {showTape && (!viewportReady || isDesktop) && (
+            <div className="hidden xl:relative xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:border-l xl:border-white/10">
+              <SplitHandle
+                orientation="vertical"
+                label="Resize live trade tape width"
+                valueNow={effectivePanes.tapeWidth}
+                valueMin={MIN_TAPE_WIDTH}
+                valueMax={MAX_TAPE_WIDTH}
+                onDragStart={beginPaneDrag}
+                onDrag={handleTapeDrag}
+                onDragEnd={commitPanes}
+                onStep={handleTapeStep}
+                onReset={handleTapeReset}
+                className="hidden xl:flex"
+              />
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <LiveTape
+                  mint={mint}
+                  page={tradesPage}
+                  market={market}
+                  sol={sol}
+                  safety={safety}
+                  myWallet={walletAddress}
+                  who={who}
+                  onWho={setWho}
+                  kind={kind}
+                  onKind={setKind}
+                  onPickWallet={pickWallet}
+                />
+              </div>
             </div>
           )}
 
-          {/* Column 3: Right execution & token intelligence rail */}
-          <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:divide-y xl:divide-white/10 xl:overflow-y-auto xl:border-l xl:border-white/10 xl:bg-panel [scrollbar-width:thin]">
-            <div className="min-w-0 max-xl:[grid-area:figures] xl:shrink-0">
-              <Figures market={market} pools={pools} sol={sol} />
-            </div>
+          {/* Column 3: Resizable right execution & token intelligence rail */}
+          <div className="max-xl:contents xl:relative xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:border-l xl:border-white/10 xl:bg-panel">
+            <SplitHandle
+              orientation="vertical"
+              label="Resize right trade and intel panel width"
+              valueNow={effectivePanes.railWidth}
+              valueMin={MIN_RAIL_WIDTH}
+              valueMax={MAX_RAIL_WIDTH}
+              onDragStart={beginPaneDrag}
+              onDrag={handleRailDrag}
+              onDragEnd={commitPanes}
+              onStep={handleRailStep}
+              onReset={handleRailReset}
+              className="hidden xl:flex"
+            />
+            <div className="max-xl:contents xl:flex xl:min-h-0 xl:flex-1 xl:flex-col xl:divide-y xl:divide-white/10 xl:overflow-y-auto [scrollbar-width:thin]">
+              <div className="min-w-0 max-xl:[grid-area:figures] xl:shrink-0">
+                <Figures market={market} pools={pools} sol={sol} />
+              </div>
 
-            <div ref={tradeRef} className="min-w-0 scroll-mt-4 max-xl:[grid-area:trade] xl:shrink-0">
-              {token ? (
-                <TradeBox
-                  token={token}
+              <div ref={tradeRef} className="min-w-0 scroll-mt-4 max-xl:[grid-area:trade] xl:shrink-0">
+                {token ? (
+                  <TradeBox
+                    token={token}
+                    market={market}
+                    sol={sol}
+                    position={position}
+                    quickOrder={quickOrder}
+                    onOpenPosition={() => openTab("position")}
+                  />
+                ) : (
+                  <div className="h-[265px] bg-panel max-xl:card" />
+                )}
+              </div>
+
+              <div className="min-w-0 max-xl:[grid-area:intel] xl:flex xl:flex-[1_0_auto] xl:flex-col">
+                <TokenIntelRail
+                  mint={mint}
                   market={market}
-                  sol={sol}
-                  position={position}
-                  quickOrder={quickOrder}
-                  onOpenPosition={() => openTab("position")}
+                  place={place}
+                  safety={safety}
+                  symbol={symbol}
+                  onOpenClusters={openClusters}
+                  bubbleHeight={effectivePanes.bubbleHeight}
+                  onBubbleDragStart={beginPaneDrag}
+                  onBubbleDrag={handleBubbleDrag}
+                  onBubbleDragEnd={commitPanes}
+                  onBubbleStep={handleBubbleStep}
+                  onBubbleReset={handleBubbleReset}
                 />
-              ) : (
-                <div className="h-[265px] bg-panel max-xl:card" />
-              )}
-            </div>
-
-            <div className="min-w-0 max-xl:[grid-area:intel] xl:flex xl:flex-[1_0_auto] xl:flex-col">
-              <TokenIntelRail
-                mint={mint}
-                market={market}
-                place={place}
-                safety={safety}
-                symbol={symbol}
-                onOpenClusters={openClusters}
-              />
+              </div>
             </div>
           </div>
         </div>
@@ -498,6 +746,8 @@ function Tables({
   onToggleTape,
   expanded,
   onToggleExpand,
+  hasCustomLayout,
+  onResetLayout,
   onQuickSell,
   sectionRef,
 }: {
@@ -525,6 +775,8 @@ function Tables({
   onToggleTape: () => void;
   expanded: boolean;
   onToggleExpand: () => void;
+  hasCustomLayout: boolean;
+  onResetLayout: () => void;
   onQuickSell: (pct: number) => void;
   sectionRef: RefObject<HTMLElement | null>;
 }) {
@@ -549,9 +801,7 @@ function Tables({
     <section
       ref={sectionRef}
       aria-label="Trades, positions, holders, and forensics"
-      className={`flex min-h-0 min-w-0 scroll-mt-4 flex-col overflow-hidden max-xl:card max-xl:h-[520px] max-xl:[grid-area:tables] xl:rounded-none xl:border-0 xl:border-t xl:border-white/10 xl:bg-panel ${
-        expanded ? "xl:min-h-[420px] xl:flex-[1.38]" : "xl:min-h-[220px] xl:flex-1"
-      }`}
+      className="flex min-h-0 min-w-0 scroll-mt-4 flex-col overflow-hidden max-xl:card max-xl:h-[520px] max-xl:[grid-area:tables] xl:flex-1 xl:rounded-none xl:border-0 xl:border-t xl:border-white/10 xl:bg-panel"
     >
       <div className="flex shrink-0 flex-col gap-y-1.5 border-b border-white/10 px-2 py-1.5 xl:h-[38px] xl:flex-row xl:flex-nowrap xl:items-center xl:justify-between xl:gap-x-1.5 xl:py-0">
         <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto pr-8 [scrollbar-width:none] max-xl:[mask-image:linear-gradient(to_right,black_82%,transparent)] xl:h-full xl:pr-1">
@@ -600,6 +850,17 @@ function Tables({
 
         <div className={`shrink-0 items-center gap-1 ${tab === "trades" ? "flex" : "hidden xl:flex"}`}>
           {tab === "trades" && <Kinds kind={kind} onKind={onKind} />}
+          {hasCustomLayout && (
+            <button
+              type="button"
+              onClick={onResetLayout}
+              aria-label="Reset panel sizes"
+              title="Reset panel sizes"
+              className="hidden h-[26px] w-[26px] items-center justify-center rounded-[6px] border border-white/15 bg-transparent text-white/60 transition-colors hover:border-white/30 hover:text-white xl:inline-flex"
+            >
+              <ArrowCounterClockwise size={13} weight="bold" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleExpand}

@@ -181,11 +181,11 @@ export function Bar({
   const alertToolActive = tool === "alert";
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-1 gap-y-1 border-b border-white/10 bg-[#0b0b0d] px-1.5 py-1 @min-[640px]:h-[36px] @min-[640px]:flex-nowrap @min-[640px]:py-0 @min-[960px]:px-2">
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-1 gap-y-1 border-b border-white/10 bg-[#0b0b0d] px-1.5 py-1 @min-[460px]:h-[36px] @min-[460px]:flex-nowrap @min-[460px]:py-0 @min-[960px]:px-2">
       {/* Left controls */}
       <div className="flex min-w-0 items-center gap-0.5">
         {/* Desktop timeframes */}
-        <div role="group" aria-label="Candle interval" className="hidden gap-0.5 @min-[640px]:flex">
+        <div role="group" aria-label="Candle interval" className="hidden gap-0.5 @min-[740px]:flex">
           {STEPS.map((one) => {
             const active = one === step;
             return (
@@ -209,11 +209,11 @@ export function Bar({
           })}
         </div>
 
-        <span aria-hidden className="mx-0.5 hidden h-4 w-px shrink-0 bg-white/10 @min-[640px]:block" />
+        <span aria-hidden className="mx-0.5 hidden h-4 w-px shrink-0 bg-white/10 @min-[740px]:block" />
 
         <div ref={menusRef} className="flex items-center gap-0.5">
-          {/* Mobile timeframe select */}
-          <div className="relative mr-0.5 @min-[640px]:hidden">
+          {/* Compact timeframe select on mobile or when Chart is dragged narrow */}
+          <div className="relative mr-0.5 @min-[740px]:hidden">
             <select
               aria-label="Candle interval"
               value={step ?? "1m"}
@@ -620,7 +620,7 @@ export function Bar({
         </div>
 
         <div className="flex items-center gap-0.5">
-          <span aria-hidden className="mr-0.5 hidden h-3.5 w-px bg-white/10 @min-[640px]:block" />
+          <span aria-hidden className="mr-0.5 hidden h-3.5 w-px bg-white/10 @min-[740px]:block" />
 
           <button
             type="button"
@@ -628,7 +628,7 @@ export function Bar({
             onClick={() => drawing?.undoDrawing()}
             aria-label="Undo drawing"
             title="Undo drawing (Ctrl+Z)"
-            className={`${CHIP} hidden w-[24px] items-center justify-center px-0 disabled:pointer-events-none disabled:opacity-35 @min-[640px]:inline-flex ${OFF}`}
+            className={`${CHIP} hidden w-[24px] items-center justify-center px-0 disabled:pointer-events-none disabled:opacity-35 @min-[740px]:inline-flex ${OFF}`}
           >
             <ArrowUUpLeft size={13} weight="bold" aria-hidden />
           </button>
@@ -638,7 +638,7 @@ export function Bar({
             onClick={() => drawing?.redoDrawing()}
             aria-label="Redo drawing"
             title="Redo drawing (Ctrl+Shift+Z)"
-            className={`${CHIP} hidden w-[24px] items-center justify-center px-0 disabled:pointer-events-none disabled:opacity-35 @min-[640px]:inline-flex ${OFF}`}
+            className={`${CHIP} hidden w-[24px] items-center justify-center px-0 disabled:pointer-events-none disabled:opacity-35 @min-[740px]:inline-flex ${OFF}`}
           >
             <ArrowUUpRight size={13} weight="bold" aria-hidden />
           </button>

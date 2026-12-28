@@ -26,6 +26,7 @@ import { mix } from "@/lib/pixels";
 import { usePixels } from "@/lib/use-pixels";
 import { resolveVenueMeta, VenueMark } from "../icons/BrandIcons";
 import { ClusterMap, EMPTY_FORENSICS } from "./ClusterMap";
+import { SplitHandle } from "./SplitHandle";
 import { AddressRow, Quiet, safe, useNow } from "./parts";
 import type { Place } from "./pool";
 import {
@@ -81,6 +82,12 @@ export function TokenIntelRail({
   safety,
   symbol,
   onOpenClusters,
+  bubbleHeight = 122,
+  onBubbleDragStart,
+  onBubbleDrag,
+  onBubbleDragEnd,
+  onBubbleStep,
+  onBubbleReset,
 }: {
   mint: string;
   market: Market | null;
@@ -88,6 +95,12 @@ export function TokenIntelRail({
   safety: SafetyReport | null;
   symbol: string;
   onOpenClusters: () => void;
+  bubbleHeight?: number;
+  onBubbleDragStart?: () => void;
+  onBubbleDrag?: (deltaY: number) => void;
+  onBubbleDragEnd?: () => void;
+  onBubbleStep?: (deltaY: number) => void;
+  onBubbleReset?: () => void;
 }) {
   const [tab, setTab] = useState<RailTab>("intel");
   const now = useNow();
@@ -415,12 +428,27 @@ export function TokenIntelRail({
             <ClusterMap
               report={safety ? (safety.forensics ?? EMPTY_FORENSICS) : null}
               compact
-              compactHeight={122}
+              compactHeight={bubbleHeight}
               onOpenClusters={onOpenClusters}
             />
 
             {/* Compact real findings + single-line clean authorities summary */}
-            <div className="border-t border-white/10 px-3 py-1">
+            <div className="relative border-t border-white/10 px-3 py-1">
+              {onBubbleDrag && (
+                <SplitHandle
+                  orientation="horizontal"
+                  label="Resize bubble map height"
+                  valueNow={bubbleHeight}
+                  valueMin={84}
+                  valueMax={340}
+                  onDragStart={onBubbleDragStart}
+                  onDrag={onBubbleDrag}
+                  onDragEnd={onBubbleDragEnd}
+                  onStep={onBubbleStep}
+                  onReset={onBubbleReset}
+                  className="hidden xl:flex"
+                />
+              )}
               <ul className="text-[12.5px]">
                 {displayedFindings.map((item) => {
                   if (item.kind === "cluster") {
