@@ -127,7 +127,7 @@ const MARKS: Record<string, [name: string, says: string]> = {
   topPnl: ["Top trader", "Has made the most with this coin"],
 };
 export function Marks({ of, className = "" }: { of: string[] | undefined; className?: string }) {
-  return of?.map((mark) => MARKS[mark] && <span key={mark} title={MARKS[mark][1]} className={`shrink-0 whitespace-nowrap rounded-[7px] bg-white/10 px-2 py-0.5 font-sans text-[13px] text-white/80 ${className}`}>{MARKS[mark][0]}</span>);
+  return of?.map((mark) => MARKS[mark] && <span key={mark} title={MARKS[mark][1]} className={`shrink-0 whitespace-nowrap font-mono text-[11px] font-semibold tracking-tight text-white/55 ${className}`}>{MARKS[mark][0]}</span>);
 }
 
 /** A wallet by its name or its address. A click shows what it has traded. */
@@ -143,5 +143,5 @@ export function Wallet({ address, name, who, creator, onPick }: { address: strin
   );
 }
 
-/** Marks what the wallet that made the coin does. */
-export const CreatorMark = () => <span className="rounded-[7px] bg-accent/15 px-2 py-0.5 text-[14px] font-semibold text-accent">Creator</span>;
+/** Marks what the wallet that made the coin does (bare crimson monospace, zero pill chrome). */
+export const CreatorMark = () => <span className="font-mono text-[12.5px] font-semibold tracking-tight text-accent">Creator</span>;

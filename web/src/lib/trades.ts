@@ -45,10 +45,12 @@ const own = polled<Trade[] | null>(10_000, null, async (key) => {
   if (!isAddress(mint) || !isAddress(trader)) return () => null;
   const ours = await ourTrader(mint, trader);
   if (ours && (ours.whole || ours.trades.length > 0)) return () => ours.trades;
-  const ask = async (next = "") => readTrades(await page(`txs/${mint}?traderAddress=${trader}${next && `&${next}`}`));
-  let came: Pages = await ask();
-  for (let pages = 1; pages < OWN_PAGES && came.next; pages++) came = extend(came, await ask(came.next));
-  return () => came.trades;
+  try {
+    const came = readTrades(await page(`txs/${mint}?traderAddress=${trader}`));
+    return () => came.trades;
+  } catch {
+    return () => [];
+  }
 });
 /** What one wallet did with the coin, newest first. Null until it is here, and without a wallet. */
 export const useTradesOf = (mint: string, trader: string | null): Trade[] | null => own.use(trader ? `${mint} ${trader}` : "");

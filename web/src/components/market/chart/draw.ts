@@ -1,4 +1,16 @@
-import type { AutoscaleInfo, CandlestickData, HistogramData, IChartApi, ISeriesApi, ISeriesMarkersPluginApi, SeriesMarker, Time, UTCTimestamp } from "lightweight-charts";
+import type {
+  AutoscaleInfo,
+  CandlestickData,
+  HistogramData,
+  IChartApi,
+  IPriceLine,
+  ISeriesApi,
+  ISeriesMarkersPluginApi,
+  LineStyle,
+  SeriesMarker,
+  Time,
+  UTCTimestamp,
+} from "lightweight-charts";
 import { bounds, type Candle, type Cut, indexAt, lasts, type Own } from "@/lib/candles";
 import { amount, dollars, price } from "@/lib/money";
 import { createStore } from "@/lib/store";
@@ -7,10 +19,39 @@ import { Ticker } from "./ticker";
 type Library = typeof import("lightweight-charts");
 
 /** All that is known of a cut so far. `whole` means that there are no older candles, `asked` is when it was last brought up to
- *  date, `ours` that it comes from our Blood node, and `spare` that it is GeckoTerminal's. */
+ *  date, `ours` that it comes from our Blood node, and `spare` that it comes from the secondary feed. */
 export type Track = { cut: Cut; candles: Candle[]; whole: boolean; asked: number; spare: boolean; ours?: boolean };
-/** The candle under the pointer, or the last one, and what the creator traded in it, in dollars. */
-export type Look = { cut: Cut; candle: Candle; bought: number; sold: number };
+
+export type MarkRole = "dev" | "mine" | "bundler" | "whale";
+
+export type ChartMarkEvent = {
+  id: string;
+  at: number; // ms
+  buy: boolean;
+  usd: number;
+  role: MarkRole;
+};
+
+export type ChartLine = {
+  id: string;
+  price: number;
+  title: string;
+  color: string;
+  style?: "dashed" | "dotted" | "solid";
+};
+
+export type RoleFlow = { bought: number; sold: number };
+export type CandleFlow = Record<MarkRole, RoleFlow>;
+
+/** The candle under the pointer, or the last one, and aggregated trader flow inside it, in dollars. */
+export type Look = { cut: Cut; candle: Candle; bought: number; sold: number; flow: CandleFlow };
+
+export type ChartView = {
+  look: Look | null;
+  away: boolean;
+  maxHigh: number | null;
+  cut: Cut | null;
+};
 
 const [UP, DOWN] = ["#46c988", "#d3202b"];
 const [UP_FAINT, DOWN_FAINT] = ["rgba(70, 201, 136, 0.34)", "rgba(211, 32, 43, 0.46)"];
@@ -18,9 +59,69 @@ const [UP_FAINT, DOWN_FAINT] = ["rgba(70, 201, 136, 0.34)", "rgba(211, 32, 43, 0
 const AHEAD = 7;
 /** With fewer candles than this to the left of the view, older ones are asked for. */
 const NEAR = 80;
-
 /** Where the first candle of a young coin stands, in pixels from the left: beside TradingView's logo. */
 const START = 72;
+/** Cap whale markers to the top N largest whale candle-sides so candles stay legible. */
+const MAX_WHALE_MARKERS = 25;
+
+const ROLE_ORDER: Record<MarkRole, number> = {
+  mine: 0,
+  dev: 1,
+  bundler: 2,
+  whale: 3,
+};
+
+const MARKER_STYLE: Record<
+  MarkRole,
+  {
+    up: { color: string; shape: "arrowUp" | "circle" | "square"; text: string };
+    down: { color: string; shape: "arrowDown" | "circle" | "square"; text: string };
+  }
+> = {
+  dev: {
+    up: { color: "#46c988", shape: "arrowUp", text: "DB" },
+    down: { color: "#f0454f", shape: "arrowDown", text: "DS" },
+  },
+  mine: {
+    up: { color: "#f7f4f3", shape: "circle", text: "B" },
+    down: { color: "#ff6f68", shape: "circle", text: "S" },
+  },
+  bundler: {
+    up: { color: "#f59e0b", shape: "square", text: "BND" },
+    down: { color: "#d3202b", shape: "square", text: "BND" },
+  },
+  whale: {
+    up: { color: "#46c988", shape: "arrowUp", text: "W" },
+    down: { color: "#f0454f", shape: "arrowDown", text: "W" },
+  },
+};
+
+function emptyFlow(): CandleFlow {
+  return {
+    dev: { bought: 0, sold: 0 },
+    mine: { bought: 0, sold: 0 },
+    bundler: { bought: 0, sold: 0 },
+    whale: { bought: 0, sold: 0 },
+  };
+}
+
+/** Strips alpha from translucent rgba() strings so price-scale axis labels remain crisp against dark chrome. */
+function opaqueColor(color: string): string {
+  const match = /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,[^)]+\)$/i.exec(color.trim());
+  return match ? `rgb(${match[1]}, ${match[2]}, ${match[3]})` : color;
+}
+
+function sameLines(a: ChartLine[], b: ChartLine[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x.id !== y.id || x.price !== y.price || x.title !== y.title || x.color !== y.color || x.style !== y.style) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Writes a value of this cut the way the rest of the site does. */
 function writer({ what, unit }: Cut): (n: number) => string {
@@ -49,8 +150,8 @@ export function ends({ open, high, low, close }: Candle, cut: Cut): string[] {
 
 /** The chart itself, outside of React. `remove` takes everything with it. */
 export class Drawing {
-  /** What the page around it shows: the candle that is looked at, and whether the newest ones are out of sight. */
-  readonly view = createStore<{ look: Look | null; away: boolean }>({ look: null, away: false });
+  /** What the page around it shows: hovered candle flow, scroll position, active cut, and loaded peak high. */
+  readonly view = createStore<ChartView>({ look: null, away: false, maxHigh: null, cut: null });
   /** Called when somebody comes near the oldest candle that is here. */
   edge: () => void = () => {};
   cut: Cut | null = null;
@@ -59,11 +160,15 @@ export class Drawing {
   private readonly bodies: ISeriesApi<"Candlestick">;
   private readonly volumes: ISeriesApi<"Histogram">;
   private readonly arrows: ISeriesMarkersPluginApi<Time>;
+  private readonly lineStyles: typeof LineStyle;
   private readonly ticker: Ticker;
   private readonly gone = new AbortController();
   private candles: Candle[] = [];
-  private own: Own[] = [];
-  private traded = new Map<number, { bought: number; sold: number }>();
+  private events: ChartMarkEvent[] = [];
+  private traded = new Map<number, CandleFlow>();
+  private priceLines: IPriceLine[] = [];
+  private desiredLines: ChartLine[] = [];
+  private renderedLines: ChartLine[] = [];
   private pointed: number | null = null;
   /** How far two marks of the axis are apart, where the usual digits do not show it. */
   private gap: number | null = null;
@@ -75,6 +180,7 @@ export class Drawing {
 
   constructor(library: Library, private readonly box: HTMLElement) {
     const { createChart, createSeriesMarkers, CandlestickSeries, HistogramSeries, ColorType, CrosshairMode, LineStyle } = library;
+    this.lineStyles = LineStyle;
     const hair = { color: "rgba(255, 255, 255, 0.055)" };
     const cross = { color: "rgba(255, 255, 255, 0.34)", width: 1, style: LineStyle.Dashed, labelBackgroundColor: "#2b2b2e" } as const;
     this.chart = createChart(box, {
@@ -123,6 +229,8 @@ export class Drawing {
   remove() {
     this.gone.abort();
     this.edge = () => {};
+    this.clearPriceLines();
+    this.desiredLines = [];
     this.chart.remove();
   }
 
@@ -159,6 +267,7 @@ export class Drawing {
     }
     this.fill();
     if (!stays) this.home();
+    this.syncPriceLines();
     this.mark();
     this.look();
   }
@@ -168,6 +277,7 @@ export class Drawing {
     this.cut = null;
     this.candles = [];
     this.pointed = null;
+    this.clearPriceLines();
     this.fill();
     this.mark();
     this.look();
@@ -214,14 +324,15 @@ export class Drawing {
     if (this.pointed !== null) this.pointed += older.length;
     this.fill();
     this.mark();
+    this.look();
   }
 
-  /** Keeps the candles clear of the numbers above them, which take two lines on a phone. */
+  /** Keeps the candles and ATH line clear of the OHLC legend above them. */
   private fit() {
     const [wide, tall] = [this.box.clientWidth, this.box.clientHeight];
     if (!wide || !tall) return;
-    const top = Math.min((wide < 620 ? 58 : 44) / tall, 0.3);
-    this.chart.priceScale("right").applyOptions({ scaleMargins: { top, bottom: 0.24 }, minimumWidth: wide < 620 ? 58 : 74 });
+    const top = Math.min((wide < 520 ? 84 : 56) / tall, 0.34);
+    this.chart.priceScale("right").applyOptions({ scaleMargins: { top, bottom: 0.22 }, minimumWidth: wide < 520 ? 64 : 74 });
   }
 
   /** Back to the newest candle. A coin with few of them begins at the left edge and has room to grow. */
@@ -239,6 +350,18 @@ export class Drawing {
     this.chart.timeScale().setVisibleLogicalRange({ from: to - room, to });
   }
 
+  /** Jumps directly to candle index 0 so traders can inspect launch / Block-0 action. */
+  firstCandle() {
+    this.fit();
+    if (!this.candles.length) return;
+    this.touched = true;
+    this.chart.priceScale("right").setAutoScale(true);
+    this.chart.timeScale().setVisibleLogicalRange({
+      from: -2,
+      to: Math.min(Math.max(40, this.candles.length), 90),
+    });
+  }
+
   logarithmic(on: boolean) {
     this.wild = on ? 100 : 5;
     this.chart.priceScale("right").applyOptions({ mode: on ? 1 : 0, autoScale: true });
@@ -249,11 +372,72 @@ export class Drawing {
     this.ticker.write(ticker);
   }
 
-  /** What the creator bought and sold, all that is known of it. */
-  made(own: Own[]) {
-    this.own = own;
+  /** Replaces all horizontal price lines on the candlestick series. */
+  setPriceLines(lines: ChartLine[]) {
+    this.desiredLines = lines.filter((line) => Number.isFinite(line.price) && line.price > 0);
+    this.syncPriceLines();
+  }
+
+  /** Replaces all role-tagged trade marker events on the chart. */
+  setEvents(events: ChartMarkEvent[]) {
+    this.events = events;
     this.mark();
     this.look();
+  }
+
+  /** Backward-compatible creator trade markers helper. */
+  made(own: Own[]) {
+    this.setEvents(own.map((item) => ({ ...item, role: "dev" as const })));
+  }
+
+  private resolveLineStyle(style: ChartLine["style"]): LineStyle {
+    if (style === "solid") return this.lineStyles.Solid;
+    if (style === "dotted") return this.lineStyles.Dotted;
+    return this.lineStyles.Dashed;
+  }
+
+  private clearPriceLines() {
+    for (const line of this.priceLines) {
+      this.bodies.removePriceLine(line);
+    }
+    this.priceLines = [];
+    this.renderedLines = [];
+  }
+
+  private syncPriceLines() {
+    if (!this.candles.length) {
+      if (this.priceLines.length) this.clearPriceLines();
+      return;
+    }
+    if (sameLines(this.renderedLines, this.desiredLines)) return;
+    this.clearPriceLines();
+    for (const line of this.desiredLines) {
+      if (!Number.isFinite(line.price) || line.price <= 0) continue;
+      this.priceLines.push(
+        this.bodies.createPriceLine({
+          id: line.id,
+          price: line.price,
+          title: line.title,
+          color: line.color,
+          lineWidth: 1,
+          lineStyle: this.resolveLineStyle(line.style),
+          lineVisible: true,
+          axisLabelVisible: true,
+          axisLabelColor: "#222226",
+          axisLabelTextColor: opaqueColor(line.color),
+        }),
+      );
+    }
+    this.renderedLines = this.desiredLines;
+  }
+
+  private peak(): number | null {
+    if (!this.candles.length) return null;
+    let max = 0;
+    for (const candle of this.candles) {
+      if (Number.isFinite(candle.high) && candle.high > max) max = candle.high;
+    }
+    return max > 0 ? max : null;
   }
 
   private body = ({ time, open, high, low, close }: Candle): CandlestickData => ({ time: (time + this.shift) as UTCTimestamp, open, high, low, close });
@@ -283,28 +467,83 @@ export class Drawing {
     return found ? { ...usual, priceRange: { minValue: found.low, maxValue: found.high } } : usual;
   }
 
-  /** One arrow to a candle for all that the creator bought in it, and one for all that was sold. */
+  /** Aggregates events per candle + role + side so repeated prints collapse into one crisp marker. */
   private mark() {
     this.traded.clear();
-    for (const { at, buy, usd } of this.own) {
-      const index = indexAt(this.candles, at / 1000);
+    if (!this.candles.length || !this.events.length) {
+      this.arrows.setMarkers([]);
+      return;
+    }
+
+    type Bucket = { index: number; role: MarkRole; buy: boolean; usd: number };
+    const seen = new Set<string>();
+    const buckets = new Map<string, Bucket>();
+
+    for (const event of this.events) {
+      const dedupeKey = `${event.role}:${event.id}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+
+      const index = indexAt(this.candles, event.at / 1000);
       if (index < 0) continue;
-      const sum = this.traded.get(index) ?? { bought: 0, sold: 0 };
-      sum[buy ? "bought" : "sold"] += usd;
-      this.traded.set(index, sum);
+
+      const usd = Number.isFinite(event.usd) && event.usd > 0 ? event.usd : 0;
+      let flow = this.traded.get(index);
+      if (!flow) {
+        flow = emptyFlow();
+        this.traded.set(index, flow);
+      }
+      flow[event.role][event.buy ? "bought" : "sold"] += usd;
+
+      const key = `${index}:${event.role}:${event.buy ? "b" : "s"}`;
+      const existing = buckets.get(key);
+      if (existing) existing.usd += usd;
+      else buckets.set(key, { index, role: event.role, buy: event.buy, usd });
     }
-    const list: SeriesMarker<Time>[] = [];
-    for (const [index, { bought, sold }] of [...this.traded].sort(([a], [b]) => a - b)) {
+
+    const regular: Bucket[] = [];
+    const whales: Bucket[] = [];
+    for (const bucket of buckets.values()) {
+      if (bucket.role === "whale") whales.push(bucket);
+      else regular.push(bucket);
+    }
+
+    // Keep only the top N largest whale candle-sides so whale markers stay readable.
+    whales.sort((a, b) => b.usd - a.usd || a.index - b.index);
+    const chosen = [...regular, ...whales.slice(0, MAX_WHALE_MARKERS)];
+
+    chosen.sort((a, b) => a.index - b.index || ROLE_ORDER[a.role] - ROLE_ORDER[b.role] || (a.buy === b.buy ? 0 : a.buy ? -1 : 1));
+
+    const lastLabeled = new Map<string, number>();
+    const list: SeriesMarker<Time>[] = chosen.map(({ index, role, buy }) => {
       const time = (this.candles[index].time + this.shift) as UTCTimestamp;
-      if (bought) list.push({ time, position: "belowBar", shape: "arrowUp", color: UP, size: 1 });
-      if (sold) list.push({ time, position: "aboveBar", shape: "arrowDown", color: "#f0454f", size: 1 });
-    }
+      const spec = buy ? MARKER_STYLE[role].up : MARKER_STYLE[role].down;
+      const groupKey = `${role}:${buy ? "b" : "s"}`;
+      const prev = lastLabeled.get(groupKey);
+      const showText = prev === undefined || index - prev > 2;
+      if (showText) lastLabeled.set(groupKey, index);
+      return {
+        time,
+        position: buy ? "belowBar" : "aboveBar",
+        shape: spec.shape,
+        color: spec.color,
+        text: showText ? spec.text : "",
+        size: 1,
+      };
+    });
+
     this.arrows.setMarkers(list);
   }
 
   private look() {
     const at = this.pointed ?? this.candles.length - 1;
     const candle = this.candles[at];
-    this.view.set({ look: candle && this.cut ? { cut: this.cut, candle, ...(this.traded.get(at) ?? { bought: 0, sold: 0 }) } : null });
+    const flow = this.traded.get(at) ?? emptyFlow();
+    const maxHigh = this.peak();
+    const look: Look | null =
+      candle && this.cut
+        ? { cut: this.cut, candle, bought: flow.dev.bought, sold: flow.dev.sold, flow }
+        : null;
+    this.view.set({ look, maxHigh, cut: this.cut });
   }
 }

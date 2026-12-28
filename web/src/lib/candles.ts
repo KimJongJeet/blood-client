@@ -146,12 +146,12 @@ export async function ownTrades(mint: string, maker: string, known: Own[]): Prom
     for (const { id, at, buy, usd, trader } of ours.trades) if (trader === maker) all.set(id, { id, at, buy, usd });
     return all.size === known.length ? known : [...all.values()];
   }
-  let next: string | null = "";
-  for (let pages = 0; pages < PAGES && next !== null; pages++) {
-    const came = readTrades(await jupiter(`txs/${mint}?traderAddress=${maker}${next && `&${next}`}`));
-    const met = came.trades.some(({ id }) => all.has(id));
+  // External `traderAddress` queries reject cursor pagination on some windows; fetch the latest page safely.
+  try {
+    const came = readTrades(await jupiter(`txs/${mint}?traderAddress=${maker}`));
     for (const { id, at, buy, usd, trader } of came.trades) if (trader === maker) all.set(id, { id, at, buy, usd });
-    next = met ? null : came.next;
+  } catch {
+    // Keep already collected creator trades when external history rejects or times out.
   }
   return all.size === known.length ? known : [...all.values()];
 }

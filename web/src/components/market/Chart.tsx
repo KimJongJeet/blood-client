@@ -1,26 +1,45 @@
 "use client";
 
 import { ArrowLineRight } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
-import type { Spare } from "@/lib/candles";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { Cut, Spare } from "@/lib/candles";
 import { plain } from "@/lib/format";
 import type { Market } from "@/lib/market";
+import type { SafetyReport } from "@/lib/more";
 import { Bar } from "./chart/Bar";
 import { useChoice } from "./chart/choice";
-import { Creator } from "./chart/Creator";
 import { Drawing, type Track } from "./chart/draw";
 import { follow, type State } from "./chart/follow";
 import { Legend } from "./chart/Legend";
+import { Overlays, useOverlayPrefs } from "./chart/Overlays";
 
-type Props = { mint: string; market: Market | null; sol: number | null };
+export type ChartProps = {
+  mint: string;
+  market: Market | null;
+  sol: number | null;
+  safety?: SafetyReport | null;
+  myAvgBuy?: number | null;          // USD price per token
+  topHoldersAvgBuy?: number | null;  // USD price per token
+  topHoldersAvgSell?: number | null; // USD price per token
+  onAth?: (athUsdCap: number | null) => void;
+};
 
 /** The coin's candles. It fills the box it stands in. */
-export function Chart(props: Props) {
+export function Chart(props: ChartProps) {
   // Another coin gets a chart of its own, and nothing of the last one stays behind.
   return <Board key={props.mint} {...props} />;
 }
 
-function Board({ mint, market, sol }: Props) {
+function Board({
+  mint,
+  market,
+  sol,
+  safety,
+  myAvgBuy,
+  topHoldersAvgBuy,
+  topHoldersAvgSell,
+  onAth,
+}: ChartProps) {
   const box = useRef<HTMLDivElement>(null);
   const tracks = useRef(new Map<string, Track>());
   const spare = useRef<Spare>({ pool: null, supply: null, sol: null });
@@ -28,6 +47,7 @@ function Board({ mint, market, sol }: Props) {
   const [drawing, setDrawing] = useState<Drawing | null>(null);
   const [state, setState] = useState<State>("wait");
   const choice = useChoice(market);
+  const overlays = useOverlayPrefs();
   const { step, what, unit, log } = choice;
   const { frame, full, toggle } = useFull();
 
@@ -58,12 +78,31 @@ function Board({ mint, market, sol }: Props) {
 
   return (
     <div ref={frame} className={`@container flex flex-col overflow-hidden bg-panel ${full === "over" ? "fixed inset-0 z-[100]" : full ? "size-full" : "size-full rounded-[inherit]"}`}>
-      <Bar choice={choice} full={!!full} onFull={toggle} />
+      <Bar
+        choice={choice}
+        full={!!full}
+        onFull={toggle}
+        onFirstCandle={() => drawing?.firstCandle()}
+        overlays={overlays}
+      />
       <div role="figure" aria-label={ticker ? `Candles of ${ticker}` : "Candles"} className="relative min-h-0 flex-1">
         <div ref={box} className="absolute inset-0" />
         {drawing && <Legend drawing={drawing} />}
         {drawing && <Newest drawing={drawing} />}
-        {drawing && market?.maker && <Creator drawing={drawing} mint={mint} maker={market.maker} />}
+        <AthReporter drawing={drawing} supply={market?.supply ?? null} sol={sol} onAth={onAth} />
+        {drawing && (
+          <Overlays
+            drawing={drawing}
+            mint={mint}
+            market={market}
+            sol={sol}
+            safety={safety}
+            myAvgBuy={myAvgBuy}
+            topHoldersAvgBuy={topHoldersAvgBuy}
+            topHoldersAvgSell={topHoldersAvgSell}
+            prefs={overlays}
+          />
+        )}
         {(state === "none" || state === "lost") && (
           <p className="pointer-events-none absolute inset-0 z-10 grid place-items-center pb-6 text-[16px] text-white/65">{state === "none" ? "No candles yet." : "There are no candles right now."}</p>
         )}
@@ -72,9 +111,65 @@ function Board({ mint, market, sol }: Props) {
   );
 }
 
+const NOOP_SUBSCRIBE = () => () => {};
+
+/** Converts the loaded candles' peak high into USD market cap. */
+function toAthUsdCap(maxHigh: number | null, cut: Cut | null, supply: number | null, sol: number | null): number | null {
+  if (maxHigh === null || !cut || !Number.isFinite(maxHigh) || maxHigh <= 0) return null;
+  let value = maxHigh;
+  if (cut.unit === "sol") {
+    if (sol === null || !Number.isFinite(sol) || sol <= 0) return null;
+    value *= sol;
+  }
+  if (cut.what === "price") {
+    if (supply === null || !Number.isFinite(supply) || supply <= 0) return null;
+    value *= supply;
+  }
+  return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** Reports USD market-cap ATH changes to the parent without re-rendering the chart on crosshair moves. */
+function AthReporter({
+  drawing,
+  supply,
+  sol,
+  onAth,
+}: {
+  drawing: Drawing | null;
+  supply: number | null;
+  sol: number | null;
+  onAth?: (athUsdCap: number | null) => void;
+}) {
+  const onAthRef = useRef(onAth);
+  onAthRef.current = onAth;
+
+  const maxHigh = useSyncExternalStore(
+    drawing ? drawing.view.subscribe : NOOP_SUBSCRIBE,
+    () => (drawing ? drawing.view.get().maxHigh : null),
+    () => null,
+  );
+  const cut = useSyncExternalStore(
+    drawing ? drawing.view.subscribe : NOOP_SUBSCRIBE,
+    () => (drawing ? drawing.view.get().cut : null),
+    () => null,
+  );
+
+  const athUsdCap = toAthUsdCap(maxHigh, cut, supply, sol);
+
+  useEffect(() => {
+    onAthRef.current?.(athUsdCap);
+  }, [athUsdCap]);
+
+  return null;
+}
+
 /** The way back for somebody who has scrolled into the past. */
 function Newest({ drawing }: { drawing: Drawing }) {
-  const { away } = drawing.view.use();
+  const away = useSyncExternalStore(
+    drawing.view.subscribe,
+    () => drawing.view.get().away,
+    () => false,
+  );
   if (!away) return null;
   return (
     <button type="button" onClick={() => drawing.home()} aria-label="Back to the newest candle" title="Back to the newest candle" className="absolute bottom-[38px] right-[86px] z-10 grid size-[36px] place-items-center rounded-[9px] border border-white/20 bg-well text-white/80 transition-colors hover:border-white/45 hover:text-white">

@@ -276,14 +276,14 @@ export function Safety({
 
   return (
     <section aria-label="Safety and clusters" className="card overflow-hidden">
-      <header className="flex items-center justify-between gap-2 border-b border-white/10 py-2.5 pl-4 pr-2">
-        <h2 className="truncate text-[16px] font-semibold">Safety &amp; clusters</h2>
+      <header className="flex items-center justify-between gap-2 border-b border-white/10 py-2.5 pl-3.5 pr-2">
+        <h2 className="whitespace-nowrap text-[15px] font-semibold">Safety &amp; clusters</h2>
         <div className="flex shrink-0 items-center gap-1">
           {onOpenClusters && (
             <button
               type="button"
               onClick={onOpenClusters}
-              className="flex h-8 items-center rounded-[9px] border border-white/15 bg-white/[0.04] px-2.5 text-[13px] font-semibold text-white/85 transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white"
+              className="flex h-8 items-center whitespace-nowrap rounded-[8px] border border-white/15 bg-white/[0.04] px-2.5 text-[12.5px] font-semibold text-white/85 transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white"
             >
               Cluster map
             </button>
@@ -292,7 +292,7 @@ export function Safety({
             href={`https://explorer.solana.com/address/${mint}`}
             target="_blank"
             rel="noreferrer nofollow"
-            className="flex h-8 items-center gap-1 rounded-[9px] px-2 text-[13px] text-white/65 transition-colors hover:bg-white/10 hover:text-white"
+            className="flex h-8 items-center gap-1 whitespace-nowrap rounded-[8px] px-2 text-[12.5px] text-white/65 transition-colors hover:bg-white/10 hover:text-white"
           >
             On-chain <ArrowUpRight size={14} weight="bold" />
           </a>

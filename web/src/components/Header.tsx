@@ -51,8 +51,7 @@ export function Header() {
       <div className={`${wrap} flex h-[72px] items-center gap-3 sm:gap-5 xl:gap-9`}>
         <Way href="/" aria-label="Blood Client" className="flex shrink-0 items-center gap-2.5">
           <Mark className="h-[50px] sm:h-[56px]" />
-          {/* On a phone the coin needs the room: the name stands in two lines then. */}
-          <span className={`font-display text-[23px] leading-none ${coin ? "max-sm:w-min max-sm:text-[19px] max-sm:leading-[1.05] max-[21.4rem]:hidden" : "max-[22.9rem]:text-[19px] max-[21rem]:hidden"}`}>Blood Client</span>
+          <span className={`whitespace-nowrap font-display text-[23px] leading-none ${coin ? "max-sm:text-[17px] max-[21.4rem]:hidden" : "max-[22.9rem]:text-[19px] max-[21rem]:hidden"}`}>Blood Client</span>
         </Way>
 
         <nav aria-label="Main" className={`flex h-full items-center whitespace-nowrap text-base font-[550] ${coin ? "gap-4 max-xl:hidden" : "gap-4 max-lg:hidden xl:gap-6"}`}>

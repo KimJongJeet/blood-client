@@ -10,7 +10,7 @@ import { Button } from "../Button";
 import styles from "./market.module.css";
 import { CreatorMark, Look, Marks, Price, useNow } from "./parts";
 
-const COLUMNS = "grid items-center gap-x-2 px-3 sm:gap-x-3 sm:px-4 grid-cols-[38px_minmax(0,1fr)_minmax(0,1fr)_84px_34px] md:grid-cols-[42px_40px_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.1fr)_96px_34px] xl:grid-cols-[42px_40px_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1.1fr)_188px_34px]";
+const COLUMNS = "grid items-center gap-x-2 px-3 sm:gap-x-3 sm:px-4 grid-cols-[36px_minmax(0,1fr)_minmax(0,1fr)_82px_30px] md:grid-cols-[40px_38px_minmax(68px,0.85fr)_minmax(66px,0.85fr)_minmax(56px,0.72fr)_minmax(96px,1.08fr)_116px_30px] xl:grid-cols-[42px_40px_minmax(74px,0.85fr)_minmax(76px,0.9fr)_minmax(62px,0.72fr)_minmax(104px,1.1fr)_138px_32px]";
 /** How long a trade counts as new. */
 const NEW_MS = 2_500;
 const BLANK = Array.from({ length: 14 }, (_, i) => i);
@@ -138,16 +138,16 @@ const Row = memo(function Row({ trade: { tx, at, buy, usd, sol, amount: coins, p
   return (
     <li className={`relative border-b border-white/[0.06] ${fresh ? styles.fresh : ""}`} style={{ "--light": buy ? "rgb(70 201 136 / 0.42)" : "rgb(240 69 79 / 0.42)" } as React.CSSProperties}>
       <span aria-hidden className={`absolute inset-y-0 left-0 ${buy ? "bg-up/[0.08]" : "bg-down/[0.09]"}`} style={{ width: `${wide}%` }} />
-      <div className={`${COLUMNS} relative h-10 text-[15px] tabular-nums transition-colors hover:bg-white/[0.06]`}>
-        <span title={new Date(at).toLocaleString("en-US")} className="text-white/65">{age}</span>
+      <div className={`${COLUMNS} relative h-9 text-[13.5px] tabular-nums transition-colors hover:bg-white/[0.06]`}>
+        <span title={new Date(at).toLocaleString("en-US")} className="text-white/60">{age}</span>
         <span className={`font-semibold max-md:hidden ${tone}`}>{buy ? "Buy" : "Sell"}</span>
         <span className={`truncate text-right font-semibold ${tone}`}><span className="sr-only md:hidden">{buy ? "Buy" : "Sell"} </span>{dollars(usd)}</span>
         <span className="truncate text-right">{amount(coins)}</span>
         <span className="truncate text-right max-md:hidden">{amount(sol)}</span>
-        <span className={`truncate text-right max-md:hidden ${tone}`}><Price of={paid} /></span>
-        <span className="flex min-w-0 items-center gap-2">
-          <button type="button" onClick={() => onPick(trader)} title={`${trader}. Show only its trades`} className="h-[34px] min-w-0 truncate rounded-[8px] pl-2 text-left font-mono text-[14px] text-white/75 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2">
-            {creator ? <span className="font-sans"><CreatorMark /></span> : short(trader, 4)}
+        <span className={`whitespace-nowrap text-right max-md:hidden ${tone}`}><Price of={paid} /></span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          <button type="button" onClick={() => onPick(trader)} title={`${trader}. Show only its trades`} className="h-[32px] min-w-0 truncate rounded-[6px] pl-1.5 text-left font-mono text-[13px] text-white/75 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2">
+            {creator ? <CreatorMark /> : short(trader, 4)}
           </button>
           {!creator && <Marks of={marks?.slice(0, 1)} className="max-xl:hidden" />}
         </span>
