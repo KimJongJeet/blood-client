@@ -149,7 +149,7 @@ test "money that a pool only reckons with may be less than nothing" {
 /// Curves as they stand before and after, with 30 SOL that nobody has paid.
 priv fn standing(coins: u64, money: u64, real: u64) -> Stand { Stand { coins, money, imagined: 0, real, left: coins - less(coins, 279_900_000_000_000), done: false } }
 
-priv fn missing_one(who_did: Key, slot: u64) -> Doubt { Doubt { seal: [7; 64], who: who_did, at: 1_800_000_000, slot, made: false, purse: SYSTEM } }
+priv fn missing_one(who_did: Key, slot: u64) -> Doubt { Doubt { seal: [7; 64], who: who_did, at: 1_800_000_000, slot, made: false, purse: SYSTEM, origin: ORIGIN_EMPTY } }
 
 test "a trade that we could not run is booked from what the chain says afterwards" {
     let l = calm_live()
@@ -420,11 +420,12 @@ test "a market snapshot restores coins, pools, makers and all pages identically"
     l.market.hold([Holding { account: who(22), mint: mint2, owner: fan2, before: 0, after: 4_000_000_000_000 }])
     l.market.note(p2, CoinDeal {
         at: l.market.now, slot: l.market.slot, buy: true, who: .Some(fan2), money: 5_000_000_000, coins: 4_000_000_000_000,
-        inside: 85_000_000_000, imagined: -123_456_789, coins_inside: 200_000_000_000_000, seal: [4; 64],
+        inside: 85_000_000_000, imagined: -123_456_789, coins_inside: 200_000_000_000_000, seal: [4; 64], origin: ORIGIN_EMPTY,
     })
     // Include a CoinTrade with who == std.u32.MAX to exercise the wallet-sentinel guard on restore.
     l.market.coins[p2].trades.push(CoinTrade {
         seal: [5; 64], at: l.market.now.to_u32(), buy: false, money: 0.25, coins: 1000.0, price: 0.00025, rate: 142.75, who: std.u32.MAX,
+        origin: ORIGIN_NONE, masked: ORIGIN_NONE, mask_kind: MASK_NONE,
     })
     l.market.coins[p2].traded += 1
 
@@ -505,7 +506,7 @@ test "corrupted or truncated market snapshots are cleanly refused" {
     assert Market.restore(bad_magic, key_seed) is .None
 
     // Wrong version.
-    for v in [0u32, 4, 99] {
+    for v in [0u32, 5, 99] {
         let bad_ver = snap.clone()
         patch_u32_le(mut bad_ver, 8, v)
         assert Market.restore(bad_ver, key_seed) is .None
@@ -584,8 +585,8 @@ test "corrupted or truncated market snapshots are cleanly refused" {
     bad_pool_tag[pool_tag_off] = 2
     assert Market.restore(bad_pool_tag, key_seed) is .None
 
-    // Out-of-bounds CoinTrade.who sits 4 bytes before v3 transfers_len (u32 = 0) and trailing venues_len (u32 = 0).
-    let trade_who_off = snap.len() - 12
+    // Out-of-bounds CoinTrade.who sits 7 bytes (3 origin/mask bytes + 4 who bytes) before v4 transfers_len (u32 = 0) and trailing venues_len (u32 = 0).
+    let trade_who_off = snap.len() - 15
     assert std.bytes.load_u32_le(snap, trade_who_off) == 0
     let bad_who = snap.clone()
     patch_u32_le(mut bad_who, trade_who_off, 1)
@@ -962,7 +963,7 @@ test "/market/pools merges pump.fun/PumpSwap with Raydium/Meteora sorted deepest
     // PumpSwap pool has 85 SOL inside -> both-sides TVL = $17,000.
     l.market.note(place, CoinDeal {
         at: l.market.now, slot: l.market.slot, buy: true, who: .Some(trader),
-        money: 5_000_000_000, coins: 1_000_000_000_000, inside: 85_000_000_000, imagined: 0, coins_inside: 200_000_000_000_000, seal: [20; 64],
+        money: 5_000_000_000, coins: 1_000_000_000_000, inside: 85_000_000_000, imagined: 0, coins_inside: 200_000_000_000_000, seal: [20; 64], origin: ORIGIN_EMPTY,
     })
 
     // Add a deeper Raydium CPMM pool ($40,000 TVL) and a shallower Meteora DAMM v2 pool ($6,000 TVL) for the SAME coin!
@@ -1016,7 +1017,7 @@ test "snapshot v1 remains backward compatible and v3 roundtrips coins and venues
     let (mint1, maker, mint2, pool1, va1, vb1, trader) = (who(101), who(102), who(103), who(104), who(105), who(106), who(107))
     l.market.births(l.bank.store, [birth(mint1, maker)])
     let snap_only_coins_v3 = l.market.snapshot()
-    assert std.bytes.load_u32_le(snap_only_coins_v3, 8) == 3
+    assert std.bytes.load_u32_le(snap_only_coins_v3, 8) == 4
 
     // Synthesize a genuine legacy v1 snapshot by setting version=1 and stripping transfers_len (= 0) and venues_len (= 0).
     let v1_snap = snap_only_coins_v3.view_of()[0..snap_only_coins_v3.len() - 8].to_vec()
@@ -1156,7 +1157,7 @@ test "/market/maker returns exact maker stats, top rows sorted by USD market cap
     l.market.note(p_bonded, CoinDeal {
         at: l.market.now, slot: l.market.slot, buy: true, who: .Some(trader),
         money: 10_000_000_000, coins: 20_000_000_000_000, inside: 100_000_000_000, imagined: 0,
-        coins_inside: 200_000_000_000_000, seal: [42; 64],
+        coins_inside: 200_000_000_000_000, seal: [42; 64], origin: ORIGIN_EMPTY,
     })
 
     // Coin 3: launched within 7 days, stays on initial curve, lowest USD market cap (~$2,795.90).
@@ -1343,7 +1344,18 @@ priv fn snapshot_as_v2(m: Market) -> Vec<u8> {
             out.push_u32_le(w.last)
             out.push_byte(if w.early { 1 } else { 0 })
         }
-        save_trades(mut out, c.trades, COIN_TRADES)
+        out.push_u32_le(c.trades.len().to_u32())
+        for j in 0..c.trades.len() {
+            let t = c.trades[j]
+            out.push_bytes(t.seal)
+            out.push_u32_le(t.at)
+            out.push_byte(if t.buy { 1 } else { 0 })
+            out.push_u32_le(t.money.to_bits())
+            out.push_u32_le(t.coins.to_bits())
+            out.push_u32_le(t.price.to_bits())
+            out.push_u32_le(t.rate.to_bits())
+            out.push_u32_le(t.who)
+        }
     }
 
     out.push_u32_le(m.venues.pools.len().to_u32())
@@ -1532,7 +1544,7 @@ test "forensics snapshot v2 backward compatibility with wallets and venues, plus
         Holding { account: who(193), mint, owner: hidden, before: 0, after: 4_000_000_000_000 },
     ])
     let v3_bytes = l.market.snapshot()
-    assert std.bytes.load_u32_le(v3_bytes, 8) == 3
+    assert std.bytes.load_u32_le(v3_bytes, 8) == 4
     let .Some(from_v3) = Market.restore(v3_bytes, std.crypto.SipKey.from_bytes([23; 16])) else { assert false; return }
     let p_v3 = from_v3.find(mint) ?? NO_PLACE
     assert p_v3 != NO_PLACE && from_v3.coins[p_v3].transfers.len() == 1 && from_v3.venues.pools.len() == 1

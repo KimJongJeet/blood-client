@@ -40,9 +40,10 @@ pub struct CoinBar {
     rate: f32
 }
 
-/// One trade: the transaction's first signature, when, what was paid, how many coins, the price afterwards, and the wallet's place.
+/// One trade: the transaction's first signature, when, what was paid, how many coins, the price afterwards, the wallet's place,
+/// and the verified terminal origin plus any caught masking spoof (`origin`, `masked`, `mask_kind`).
 @derive(Copy)
-pub struct CoinTrade { seal: [u8; 64], at: u32, buy: bool, money: f32, coins: f32, price: f32, rate: f32, who: u32 }
+pub struct CoinTrade { seal: [u8; 64], at: u32, buy: bool, money: f32, coins: f32, price: f32, rate: f32, who: u32, origin: u8, masked: u8, mask_kind: u8 }
 
 /// A direct wallet-to-wallet SPL token transfer (non-market split / hidden bundler transfer).
 @derive(Copy)
@@ -166,14 +167,19 @@ pub fn Market.births(mut m: Market, store: Store, events: [Event]) {
 
 /// Reads what the two programs told about trades in a transaction that went through, in the order in which they did.
 pub fn Market.hear(mut m: Market, store: Store, events: [Event], seal: [u8; 64]) {
+    m.hear_origin(store, events, seal, ORIGIN_EMPTY)
+}
+
+/// Reads swap events emitted by pump.fun and PumpSwap together with the transaction's verified terminal origin.
+pub fn Market.hear_origin(mut m: Market, store: Store, events: [Event], seal: [u8; 64], origin: TradeOrigin) {
     for i in 0..events.len() {
         let data: [u8] = events[i].data
         if data.len() < 16 || !std.bytes.eq(data[0..8], COIN_TOLD) { continue }
         let tag = std.bytes.load_u64_le(data, 8)
         if events[i].program == PUMP {
-            if tag == COIN_TRADED { let _ = m.on_curve(data, seal) } else if tag == COIN_MOVED { m.move_coin(store, data) }
+            if tag == COIN_TRADED { let _ = m.on_curve(data, seal, origin) } else if tag == COIN_MOVED { m.move_coin(store, data) }
         } else if events[i].program == POOLS {
-            if tag == COIN_BOUGHT { let _ = m.in_pool(data, true, seal) } else if tag == COIN_SOLD { let _ = m.in_pool(data, false, seal) }
+            if tag == COIN_BOUGHT { let _ = m.in_pool(data, true, seal, origin) } else if tag == COIN_SOLD { let _ = m.in_pool(data, false, seal, origin) }
         }
     }
 }
@@ -281,7 +287,7 @@ pub fn Market.bond(mut m: Market, store: Store, place: u64, pool: Key) {
 }
 
 /// A trade on a curve.
-priv fn Market.on_curve(mut m: Market, data: [u8], seal: [u8; 64]) -> Option<()> {
+priv fn Market.on_curve(mut m: Market, data: [u8], seal: [u8; 64], origin: TradeOrigin) -> Option<()> {
     if data.len() < 270 { return .None }
     let place = m.index.get_cloned(key_at(data, 16))?
     let money = std.bytes.load_u64_le(data, 48)
@@ -296,12 +302,12 @@ priv fn Market.on_curve(mut m: Market, data: [u8], seal: [u8; 64]) -> Option<()>
         }
     }
     m.coins[place].unsold = std.bytes.load_u64_le(data, 129)
-    m.trade(place, data[64] == 1, key_at(data, 65), money, std.bytes.load_u64_le(data, 56), inside, 0, std.bytes.load_u64_le(data, 113), seal)
+    m.trade(place, data[64] == 1, key_at(data, 65), money, std.bytes.load_u64_le(data, 56), inside, 0, std.bytes.load_u64_le(data, 113), seal, origin)
     .Some(())
 }
 
 /// A trade in a pool. The program tells what was in it before, and how much money it only reckons with.
-priv fn Market.in_pool(mut m: Market, data: [u8], buy: bool, seal: [u8; 64]) -> Option<()> {
+priv fn Market.in_pool(mut m: Market, data: [u8], buy: bool, seal: [u8; 64], origin: TradeOrigin) -> Option<()> {
     if data.len() < 368 { return .None }
     let place = m.spots.get_cloned(key_at(data, 128))?
     let coins = std.bytes.load_u64_le(data, 24)
@@ -310,7 +316,7 @@ priv fn Market.in_pool(mut m: Market, data: [u8], buy: bool, seal: [u8; 64]) -> 
     let (coins_inside, inside) = (std.bytes.load_u64_le(data, 56), std.bytes.load_u64_le(data, 64))
     if buy { coins_inside -= less(coins, coins_inside); inside += money + kept } else { coins_inside += coins; inside -= less(money - less(kept, money), inside) }
     let at = if buy && data.len() >= 413 { 445 + std.bytes.load_u32_le(data, 409).to_u64() } else { 400 }
-    m.trade(place, buy, key_at(data, 160), money, coins, inside, reckoned(data, at), coins_inside, seal)
+    m.trade(place, buy, key_at(data, 160), money, coins, inside, reckoned(data, at), coins_inside, seal, origin)
     .Some(())
 }
 
@@ -322,9 +328,9 @@ pub fn reckoned(data: [u8], at: u64) -> i64 {
 }
 
 /// Writes a trade down. `inside` and `coins_inside` are what the curve or the pool has afterwards.
-priv fn Market.trade(mut m: Market, place: u64, buy: bool, who: Key, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64]) {
+priv fn Market.trade(mut m: Market, place: u64, buy: bool, who: Key, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64], origin: TradeOrigin) {
     m.coins[place].moved = m.slot
-    m.note(place, CoinDeal { at: m.now, slot: m.slot, buy, who: .Some(who), money, coins, inside, imagined, coins_inside, seal })
+    m.note(place, CoinDeal { at: m.now, slot: m.slot, buy, who: .Some(who), money, coins, inside, imagined, coins_inside, seal, origin })
 }
 
 /// Writes down a trade of now or of a moment ago.
@@ -347,7 +353,7 @@ pub fn Market.rate(m: Market, quote: Key) -> f64 {
 /// A trade as the programs tell it, in the smallest units; `inside` and `coins_inside` are what the curve or the pool has afterwards, `imagined` is money
 /// that it only reckons with. `who` is `None` if we only know that something was traded.
 @derive(Copy)
-pub struct CoinDeal { at: u64, slot: u64, buy: bool, who: Option<Key>, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64] }
+pub struct CoinDeal { at: u64, slot: u64, buy: bool, who: Option<Key>, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64], origin: TradeOrigin }
 
 priv fn Coin.trade(mut c: Coin, deal: CoinDeal, rate: f64) {
     let (now, slot, buy, money, coins) = (deal.at, deal.slot, deal.buy, deal.money, deal.coins)
@@ -393,6 +399,7 @@ priv fn Coin.trade(mut c: Coin, deal: CoinDeal, rate: f64) {
     c.trades.push(CoinTrade {
         seal: deal.seal, at: now.to_u32(), buy, money: sum.to_f32(), coins: amount.to_f32(), price: c.price.to_f32(), rate: rate.to_f32(),
         who: if place == NO_PLACE { std.u32.MAX } else { place.to_u32() },
+        origin: deal.origin.real, masked: deal.origin.masked, mask_kind: deal.origin.kind,
     })
 }
 
@@ -625,6 +632,7 @@ pub fn Market.record_venue_trade(
     quote_rate: f64,
     liq_usd: f64,
     seal: [u8; 64],
+    origin: TradeOrigin,
 ) {
     if !price.is_finite() || price <= 0.0 || !base_whole.is_finite() || base_whole <= 0.0 || !quote_whole.is_finite() || quote_whole <= 0.0 { return }
     let place = match m.find(mint) {
@@ -679,7 +687,7 @@ pub fn Market.record_venue_trade(
         }
     }
     m.trades += 1
-    m.coins[place].venue_trade(m.now, buy, who, sum_in_c, base_whole, price_in_c, best_inside, c_rate, seal)
+    m.coins[place].venue_trade(m.now, buy, who, sum_in_c, base_whole, price_in_c, best_inside, c_rate, seal, origin)
     if who != SYSTEM && m.slot > 0 {
         if m.coins[place].who.get_cloned(who) is .Some(widx) {
             let wi = widx.to_u64()
@@ -691,7 +699,7 @@ pub fn Market.record_venue_trade(
 }
 
 /// Applies one external-venue trade directly to `c`'s live price, bars, trader stats, and trade tape.
-pub fn Coin.venue_trade(mut c: Coin, now: u64, buy: bool, who: Key, sum: f64, amount: f64, price: f64, inside: f64, rate: f64, seal: [u8; 64]) {
+pub fn Coin.venue_trade(mut c: Coin, now: u64, buy: bool, who: Key, sum: f64, amount: f64, price: f64, inside: f64, rate: f64, seal: [u8; 64], origin: TradeOrigin) {
     let was = c.price
     c.price = price
     if c.curve == SYSTEM && inside.is_finite() && inside > 0.0 { c.inside = inside }
@@ -727,5 +735,6 @@ pub fn Coin.venue_trade(mut c: Coin, now: u64, buy: bool, who: Key, sum: f64, am
     c.trades.push(CoinTrade {
         seal, at: now.to_u32(), buy, money: sum.to_f32(), coins: amount.to_f32(), price: c.price.to_f32(), rate: rate.to_f32(),
         who: if place == NO_PLACE { std.u32.MAX } else { place.to_u32() },
+        origin: origin.real, masked: origin.masked, mask_kind: origin.kind,
     })
 }

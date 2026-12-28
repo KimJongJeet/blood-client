@@ -10,6 +10,7 @@ import type { SafetyReport } from "@/lib/more";
 import { type Trade, type Trades as TradesPage, useTradesOf } from "@/lib/trades";
 import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
 import { SolMark } from "../icons/BrandIcons";
+import { TerminalOriginMark } from "../icons/TerminalIcons";
 import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import styles from "./market.module.css";
 import { Look, Price, useNow } from "./parts";
@@ -42,7 +43,7 @@ const SIZES: readonly [least: number, label: string][] = [
 ];
 
 const COLUMNS =
-  "grid items-center gap-x-2 px-2.5 grid-cols-[minmax(48px,0.78fr)_minmax(52px,0.82fr)_minmax(0,1.35fr)_30px]";
+  "grid items-center gap-x-1.5 px-2.5 grid-cols-[54px_54px_minmax(0,1fr)_26px]";
 
 /** Duration in ms a newly arrived trade row stays highlighted. */
 const NEW_MS = 2_500;
@@ -520,7 +521,7 @@ export function LiveTape({
             <span className="text-right">USD</span>
           )}
           <span className="text-right">{supply ? "MC" : "Price"}</span>
-          <span className="pl-1.5">Trader</span>
+          <span className="pl-2.5">Trader</span>
           <span className="text-right">Age</span>
 
           {waiting > 0 && (
@@ -598,7 +599,7 @@ export function LiveTape({
 }
 
 const TapeRow = memo(function TapeRow({
-  trade: { at, buy, marks, price: paid, trader, usd },
+  trade: { at, buy, marks, maskKind, masked, origin, price: paid, trader, usd },
   amtText,
   supply,
   ageText,
@@ -643,9 +644,13 @@ const TapeRow = memo(function TapeRow({
     [trader, myWallet, maker, node, cluster, clusterNumber, marks, usd],
   );
 
+  const isMaskedRow = Boolean(masked);
+
   return (
     <li
-      className={`relative border-b border-white/[0.06] ${fresh ? styles.fresh : ""}`}
+      className={`relative border-b border-white/[0.06] ${fresh ? styles.fresh : ""} ${
+        isMaskedRow ? "bg-amber-400/[0.035] shadow-[inset_2px_0_0_rgba(251,191,36,0.75)]" : ""
+      }`}
       style={
         {
           "--light": buy ? "rgb(70 201 136 / 0.42)" : "rgb(240 69 79 / 0.42)",
@@ -671,7 +676,10 @@ const TapeRow = memo(function TapeRow({
           address={trader}
           tradeUsd={usd}
           feedMarks={marks}
-          className="flex min-w-0 items-center gap-1 pl-1.5"
+          tradeOrigin={origin}
+          tradeMasked={masked}
+          tradeMaskKind={maskKind}
+          className="flex min-w-0 items-center gap-1.5 pl-2.5"
         >
           <button
             type="button"
@@ -685,6 +693,13 @@ const TapeRow = memo(function TapeRow({
           >
             {short(trader, 3)}
           </button>
+          <TerminalOriginMark
+            origin={origin}
+            masked={masked}
+            maskKind={maskKind}
+            size={13}
+            showSpoofGlyph={isMaskedRow}
+          />
           {roles.length > 0 && <WalletRoleIcons roles={roles} max={2} size={13} />}
         </WalletTrigger>
         <span

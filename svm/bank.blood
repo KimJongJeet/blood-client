@@ -19,6 +19,8 @@ pub struct Outcome {
     holdings: Vec<Holding>
     /// Whether it touched something that the store does not know. Then the chain may have seen it end differently.
     doubt: bool
+    /// Verified trading terminal attribution and anti-masking verdict computed from execution trace and balance deltas.
+    origin: TradeOrigin
     /// Its log, a line for each message, if the bank keeps logs.
     log: Vec<u8>
 }
@@ -75,7 +77,7 @@ pub fn Bank.enter(mut b: Bank, slot: u64, time: u64, hash: Key) {
 
 /// An outcome without a run.
 priv fn unrun(refusal: Refusal, doubt: bool) -> Outcome {
-    Outcome { refusal: .Some(refusal), units: 0, events: [], holdings: [], doubt, log: [] }
+    Outcome { refusal: .Some(refusal), units: 0, events: [], holdings: [], doubt, origin: ORIGIN_EMPTY, log: [] }
 }
 
 /// Runs a transaction as it stands in the block. The lookup tables that it names have to be in the store.
@@ -155,12 +157,13 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
             }
         }
         let holdings = if done { r.holdings() } else { [] }
+        let origin = if done && (r.events.len() > 0 || holdings.len() > 0) { classify_run(r, t, holdings) } else { ORIGIN_EMPTY }
         let units = if ran { g.units - r.left } else { 0 }
         r.settle(mut b.store, true)
         let guessed = g.purses.len() > 0 || g.sums.len() > 0 || g.prices.len() > 0 || g.units != terms.units
         return Outcome {
             refusal, units, events: if done { move r.events } else { [] }, holdings: move holdings,
-            doubt: if done { guessed } else { r.doubt }, log: move r.log,
+            doubt: if done { guessed } else { r.doubt }, origin, log: move r.log,
         }
     }
     unrun(.Unknown, true)

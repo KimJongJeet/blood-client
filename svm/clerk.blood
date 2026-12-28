@@ -55,13 +55,50 @@ pub fn Clerk.dismiss(move c: Clerk) {
     std.sync.Channel.release(move answers)
 }
 
+/// Public Solana mainnet fallbacks used automatically when the configured primary `RPC_URL` is unreachable or returns 401/403/429.
+priv const FALLBACK_RPC_1: str = "https://solana-rpc.publicnode.com"
+priv const FALLBACK_RPC_2: str = "https://api.mainnet-beta.solana.com"
+/// How many consecutive primary failures trigger a temporary cooldown before retrying the primary URL.
+priv const PRIMARY_FAIL_LIMIT: u64 = 3
+priv const PRIMARY_COOLDOWN_ASKS: u64 = 60
+
 /// Answers one question after the other, until nobody can ask any more.
 priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let ClerkDesk { url, asks, answers } = move desk
+    let local = url.starts_with("http://127.0.0.1:")
+    let primary_fails: u64 = 0
+    let cooldown: u64 = 0
     provide { http.ClientFetch(clerk_reach(url)) } {
         while true {
             match (try asks.recv()) {
-                .Ok(ask) => { let _ = answers.send(read_accounts(url, ask)) },
+                .Ok(ask) => {
+                    let out = Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
+                    if local {
+                        out = fetch_accounts(url, ask, true)
+                    } else {
+                        let try_primary = cooldown == 0
+                        if cooldown > 0 { cooldown -= 1 }
+                        if try_primary {
+                            let res = fetch_accounts(url, ask, true)
+                            if res.slot > 0 {
+                                primary_fails = 0
+                                out = move res
+                            } else {
+                                primary_fails += 1
+                                if primary_fails >= PRIMARY_FAIL_LIMIT { cooldown = PRIMARY_COOLDOWN_ASKS }
+                            }
+                        }
+                        if out.slot == 0 {
+                            let res1 = fetch_accounts(FALLBACK_RPC_1, ask, false)
+                            if res1.slot > 0 {
+                                out = move res1
+                            } else {
+                                out = fetch_accounts(FALLBACK_RPC_2, ask, false)
+                            }
+                        }
+                    }
+                    let _ = answers.send(move out)
+                },
                 .Err(_) => break,
             }
         }
@@ -76,8 +113,8 @@ pub fn clerk_reach(url: str) -> http.ClientFetchConfig {
     http.ClientFetchConfig { allow_http: near, allow_private_ips: near }
 }
 
-/// Asks the server for some accounts. Whatever goes wrong, the answer is one without a slot.
-priv fn read_accounts(url: str, ask: Ask) -> Answer needs { http.Client } {
+/// Asks the server at `url` for some accounts. Whatever goes wrong, the answer is one without a slot.
+priv fn fetch_accounts(url: str, ask: Ask, use_min_slot: bool) -> Answer needs { http.Client } {
     let nothing = Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
     let body = std.bytes.Bytes.with_capacity(64 + ask.keys.len() * 48)
     body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[")
@@ -88,7 +125,7 @@ priv fn read_accounts(url: str, ask: Ask) -> Answer needs { http.Client } {
         body.push_byte('"')
     }
     body.push_str("],{\"encoding\":\"base64\",\"commitment\":\"processed\"")
-    if ask.least > 0 {
+    if use_min_slot && ask.least > 0 {
         body.push_str(",\"minContextSlot\":")
         body.push_u64(ask.least)
     }

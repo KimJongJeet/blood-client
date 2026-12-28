@@ -37,6 +37,7 @@ import type { Market } from "@/lib/market";
 import { age, amount, dollars, percent } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import { useTraders } from "@/lib/traders";
+import { summarizeWalletTerminals, type WalletTerminalSummary } from "@/lib/trade-origin";
 import { type Trade, useTradesOf } from "@/lib/trades";
 import {
   computeWalletHoverStats,
@@ -46,6 +47,7 @@ import {
   type WalletStatsSnapshot,
 } from "@/lib/wallet-roles";
 import { SolMark } from "../icons/BrandIcons";
+import { SpoofedTerminalMark, TerminalGlyph, TerminalOriginMark } from "../icons/TerminalIcons";
 import { WalletRoleGlyph, WalletRoleIcons } from "../icons/WalletRoleIcons";
 import { Price, useCopy, useNow } from "./parts";
 
@@ -73,6 +75,9 @@ interface ActiveWalletState {
   anchorLeft?: number;
   tradeUsd?: number | null;
   feedMarks?: string[] | null;
+  tradeOrigin?: number | null;
+  tradeMasked?: number | null;
+  tradeMaskKind?: number | null;
 }
 
 export interface WalletInspectorContextValue {
@@ -88,6 +93,9 @@ export interface WalletInspectorContextValue {
     anchorLeft?: number;
     tradeUsd?: number | null;
     feedMarks?: string[] | null;
+    tradeOrigin?: number | null;
+    tradeMasked?: number | null;
+    tradeMaskKind?: number | null;
   }) => void;
   scheduleClose: () => void;
 }
@@ -106,12 +114,18 @@ export function WalletTrigger({
   address,
   tradeUsd,
   feedMarks,
+  tradeOrigin,
+  tradeMasked,
+  tradeMaskKind,
   className = "",
   children,
 }: {
   address: string;
   tradeUsd?: number | null;
   feedMarks?: string[] | null;
+  tradeOrigin?: number | null;
+  tradeMasked?: number | null;
+  tradeMaskKind?: number | null;
   className?: string;
   children: React.ReactNode;
 }): React.JSX.Element {
@@ -131,7 +145,16 @@ export function WalletTrigger({
     if (pointerType !== "mouse" && pointerType !== "pen") return;
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0)) return;
-    inspector.openWallet({ address, rect, anchorLeft: resolveAnchorLeft(), tradeUsd, feedMarks });
+    inspector.openWallet({
+      address,
+      rect,
+      anchorLeft: resolveAnchorLeft(),
+      tradeUsd,
+      feedMarks,
+      tradeOrigin,
+      tradeMasked,
+      tradeMaskKind,
+    });
   };
 
   const openFromFocus = (event: React.FocusEvent<HTMLSpanElement>) => {
@@ -145,7 +168,16 @@ export function WalletTrigger({
     }
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0)) return;
-    inspector.openWallet({ address, rect, anchorLeft: resolveAnchorLeft(), tradeUsd, feedMarks });
+    inspector.openWallet({
+      address,
+      rect,
+      anchorLeft: resolveAnchorLeft(),
+      tradeUsd,
+      feedMarks,
+      tradeOrigin,
+      tradeMasked,
+      tradeMaskKind,
+    });
   };
 
   const handleBlur = (event: React.FocusEvent<HTMLSpanElement>) => {
@@ -245,12 +277,18 @@ export function WalletInspectorProvider({
       anchorLeft,
       tradeUsd,
       feedMarks,
+      tradeOrigin,
+      tradeMasked,
+      tradeMaskKind,
     }: {
       address: string;
       rect: DOMRect;
       anchorLeft?: number;
       tradeUsd?: number | null;
       feedMarks?: string[] | null;
+      tradeOrigin?: number | null;
+      tradeMasked?: number | null;
+      tradeMaskKind?: number | null;
     }) => {
       if (!address) return;
       clearTimers();
@@ -268,6 +306,9 @@ export function WalletInspectorProvider({
         },
         tradeUsd,
         feedMarks,
+        tradeOrigin,
+        tradeMasked,
+        tradeMaskKind,
       };
 
       // Switch instantaneously when moving across rows while a card is already open.
@@ -673,22 +714,21 @@ function SolAmount({
   const [figures, power] = rounded.toExponential(2).split("e");
   const zeros = -Number(power) - 1;
   const sig = figures.replace(".", "").replace(/0+$/, "");
+  const plainDecimal = `${prefix}0.${"0".repeat(Math.max(0, zeros))}${sig}`;
 
-  if (zeros < 2) {
-    return (
-      <>
-        {prefix}0.{"0".repeat(Math.max(0, zeros))}
-        {sig}
-      </>
-    );
+  // Reserve subscript notation strictly for >= 4 leading zeros (< 0.0001) so normal micro-amounts read cleanly.
+  if (zeros < 4) {
+    return <>{plainDecimal}</>;
   }
 
   return (
-    <>
-      {prefix}0.0
-      <span className="relative top-[0.22em] text-[0.72em] leading-none">{zeros}</span>
-      {sig}
-    </>
+    <span aria-label={plainDecimal}>
+      <span aria-hidden="true">
+        {prefix}0.0
+        <span className="relative top-[0.22em] mx-[0.5px] text-[0.72em] leading-none">{zeros}</span>
+        {sig}
+      </span>
+    </span>
   );
 }
 
@@ -769,9 +809,24 @@ function ActiveWalletCardBody({
 
   const mergedTrades = useMemo(() => {
     const byId = new Map<string, Trade>();
-    for (const trade of walletTrades ?? []) byId.set(trade.id, trade);
+    const byTx = new Map<string, Trade>();
     for (const trade of seededTrades) {
-      if (!byId.has(trade.id)) byId.set(trade.id, trade);
+      byTx.set(trade.tx, trade);
+    }
+    for (const trade of walletTrades ?? []) {
+      const seed = byTx.get(trade.tx);
+      if (seed && !trade.origin && !trade.masked && (seed.origin || seed.masked)) {
+        byId.set(trade.id, { ...trade, origin: seed.origin, masked: seed.masked, maskKind: seed.maskKind });
+      } else {
+        byId.set(trade.id, trade);
+      }
+    }
+    for (const trade of seededTrades) {
+      const existing = byId.get(trade.id);
+      if (!existing) byId.set(trade.id, trade);
+      else if (!existing.origin && !existing.masked && (trade.origin || trade.masked)) {
+        byId.set(trade.id, { ...existing, origin: trade.origin, masked: trade.masked, maskKind: trade.maskKind });
+      }
     }
     return [...byId.values()].sort((a, b) => b.at - a.at);
   }, [walletTrades, seededTrades]);
@@ -840,8 +895,31 @@ function ActiveWalletCardBody({
     [mergedTrades, traderRow, holderRow, node, market?.price, sol, supply],
   );
 
+  const terminalSummary = useMemo<WalletTerminalSummary>(() => {
+    const fromMerged = summarizeWalletTerminals(mergedTrades);
+    const hasActiveSignal = Boolean(active.tradeOrigin || active.tradeMasked);
+    if (!hasActiveSignal) return fromMerged;
+    const activeNeedsMask =
+      Boolean(active.tradeMasked) &&
+      !fromMerged.maskEvents.some(
+        (evt) => evt.decoy.code === active.tradeMasked && evt.real.code === (active.tradeOrigin ?? evt.real.code),
+      );
+    if (fromMerged.terminals.length === 0 || activeNeedsMask) {
+      const activeSample: Pick<Trade, "origin" | "masked" | "maskKind"> = {
+        origin: active.tradeOrigin ?? undefined,
+        masked: active.tradeMasked ?? undefined,
+        maskKind: active.tradeMaskKind ?? undefined,
+      };
+      return summarizeWalletTerminals(
+        fromMerged.terminals.length === 0 ? [activeSample] : [activeSample, ...mergedTrades],
+      );
+    }
+    return fromMerged;
+  }, [mergedTrades, active.tradeOrigin, active.tradeMasked, active.tradeMaskKind]);
+
   const totalTrades = stats.buys + stats.sells;
   const recentTrades = mergedTrades.slice(0, 4);
+  const anyRecentHasOrigin = recentTrades.some((trade) => Boolean(trade.origin || trade.masked));
 
   const handleFilterWallet = () => {
     onPickWallet(address);
@@ -909,6 +987,7 @@ function ActiveWalletCardBody({
         cluster={cluster}
         clusterNumber={clusterNumber}
         roles={roles}
+        terminalSummary={terminalSummary}
         onOpenClusters={handleOpenClusters}
       />
 
@@ -949,6 +1028,17 @@ function ActiveWalletCardBody({
                   />
                   <span className={`inline-flex min-w-0 items-center gap-1 truncate font-semibold ${tone}`}>
                     <span className="sr-only">{trade.buy ? "Buy" : "Sell"} </span>
+                    {anyRecentHasOrigin && (
+                      <span className="inline-flex w-[28px] shrink-0 items-center">
+                        <TerminalOriginMark
+                          origin={trade.origin}
+                          masked={trade.masked}
+                          maskKind={trade.maskKind}
+                          size={11.5}
+                          showSpoofGlyph={Boolean(trade.masked)}
+                        />
+                      </span>
+                    )}
                     {unit === "sol" && tradeSol !== null ? (
                       <>
                         <SolMark size={9.5} monochrome className="opacity-60" />
@@ -1034,6 +1124,7 @@ function ForensicsDossier({
   cluster,
   clusterNumber,
   roles,
+  terminalSummary,
   onOpenClusters,
 }: {
   safety: SafetyReport | null;
@@ -1041,6 +1132,7 @@ function ForensicsDossier({
   cluster: ForensicsCluster | null;
   clusterNumber: number | null;
   roles: readonly WalletRoleBadge[];
+  terminalSummary: WalletTerminalSummary;
   onOpenClusters: () => void;
 }): React.JSX.Element {
   const roleSet = new Set(roles.map((r) => r.id));
@@ -1058,6 +1150,8 @@ function ForensicsDossier({
     ? cleanLabel(node.grandparentLabel, node.grandparent)
     : cleanLabel(node?.grandparentLabel, null);
   const hasFunder = Boolean(funderDisplay);
+  const hasTerminals = terminalSummary.terminals.length > 0;
+  const hasMasking = terminalSummary.maskEvents.length > 0;
 
   const secondaryRoles = roles.filter((badge) => {
     if (DEDICATED_DOSSIER_ROLES.has(badge.id)) return false;
@@ -1074,6 +1168,8 @@ function ForensicsDossier({
     hasHop2 ||
     hasCluster ||
     hasFunder ||
+    hasTerminals ||
+    hasMasking ||
     secondaryRoles.length > 0;
 
   if (!hasSignals) {
@@ -1091,8 +1187,67 @@ function ForensicsDossier({
 
   const clusterEvidence = cluster?.evidence?.trim() || null;
 
+  const hasNonTerminalSignals =
+    hasBlock0 ||
+    hasDelayed ||
+    hasSync ||
+    hasHidden ||
+    hasHop2 ||
+    hasCluster ||
+    hasFunder ||
+    secondaryRoles.length > 0;
+
   return (
-    <div className="space-y-1.5 border-b border-white/10 bg-[#161113] px-3 py-2 text-[11.5px] leading-snug">
+    <div className="space-y-1.5 border-b border-white/10 bg-[#131317] px-2.5 py-2 text-[11.5px] leading-snug">
+      {/* Anti-Masking / Terminal Spoofing Exposure — high-contrast amber inset forensic callout */}
+      {hasMasking &&
+        terminalSummary.maskEvents.slice(0, 2).map((evt) => (
+          <div
+            key={`${evt.real.code}-${evt.decoy.code}-${evt.maskKind}`}
+            className="rounded-[7px] border border-amber-400/35 bg-amber-500/[0.08] px-2.5 py-1.5"
+          >
+            <div className="flex min-w-0 items-center gap-1.5 font-semibold text-bone">
+              <TerminalGlyph code={evt.real.code} masked size={13} />
+              <span className="truncate">Real: {evt.real.name}</span>
+              <span aria-hidden className="text-white/35">
+                →
+              </span>
+              <SpoofedTerminalMark decoyCode={evt.decoy.code} size={13} />
+              <span className="truncate text-[#fbbf24]">Masked: {evt.decoy.shortName}</span>
+              {evt.count > 1 && (
+                <span className="ml-auto shrink-0 tabular-nums text-[10.5px] text-amber-200/75">×{evt.count}</span>
+              )}
+            </div>
+            <p className="mt-0.5 truncate text-[10.5px] text-white/75">{evt.proof}</p>
+          </div>
+        ))}
+
+      {/* Verified Executing Trading Terminal(s) — clean bare typography with ×N tabular count */}
+      {hasTerminals && !hasMasking && (
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 px-0.5 text-[11px] text-white/75">
+          <span className="text-white/50">Terminal</span>
+          {terminalSummary.terminals.slice(0, 3).map(({ terminal, count }) => (
+            <span
+              key={terminal.code}
+              className="inline-flex items-center gap-1 font-medium"
+              style={{ color: terminal.color }}
+            >
+              <TerminalGlyph code={terminal.code} size={12.5} />
+              <span>{terminal.name}</span>
+              {terminalSummary.terminals.length > 1 && (
+                <span className="tabular-nums text-[10.5px] text-white/45">×{count}</span>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {!hasNonTerminalSignals && !hasMasking && !hasTerminals && (
+        <div className="flex items-center gap-1.5 px-0.5 text-[11.5px] text-white/60">
+          <ShieldCheck size={13} weight="bold" className="shrink-0 text-up" />
+          <span>No bundle or cluster links detected</span>
+        </div>
+      )}
       {/* Bundle / Launch Entry Provenance */}
       {hasBlock0 && (
         <div className="flex items-center gap-1.5 font-medium text-[#ff5c39]">
@@ -1370,15 +1525,17 @@ function TelemetryGrid({
                   : "-"}
           </span>
           <span className="mt-0.5 max-w-full truncate text-[10.5px] text-white/60">Holds</span>
-          <span
-            aria-hidden
-            className="mt-1 block h-[3px] w-full max-w-[64px] overflow-hidden rounded-full bg-white/10"
-          >
+          {barWidth > 0 && (
             <span
-              className={`block h-full rounded-full transition-[width] duration-300 ${barColor}`}
-              style={{ width: barWidth > 0 ? `max(4px, ${clamp(barWidth, 0, 100)}%)` : "0%" }}
-            />
-          </span>
+              aria-hidden
+              className="mt-1 block h-[3px] w-full max-w-[64px] overflow-hidden rounded-full bg-white/10"
+            >
+              <span
+                className={`block h-full rounded-full transition-[width] duration-300 ${barColor}`}
+                style={{ width: `max(4px, ${clamp(barWidth, 0, 100)}%)` }}
+              />
+            </span>
+          )}
         </div>
 
         {/* 6. Holder Since / Entry Slot */}

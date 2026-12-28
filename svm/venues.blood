@@ -538,6 +538,11 @@ pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
 /// Inspects any Raydium v4, Raydium CPMM, or Meteora DAMM v2 pools touched by a passing transaction,
 /// updating pool liquidity/price/24h stats and recording live coin trades & candles.
 pub fn Market.hear_venues(mut m: Market, store: Store, keys: [Key], holdings: [Holding], seal: [u8; 64]) {
+    m.hear_venues_origin(store, keys, holdings, seal, ORIGIN_EMPTY)
+}
+
+/// Inspects external venue pools touched by a passing transaction, attaching the verified terminal origin.
+pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdings: [Holding], seal: [u8; 64], origin: TradeOrigin) {
     for k in keys {
         let .Some(sample) = read_venue_pool(store, k, m.slot, m.now) else { continue }
         let rate = m.rate(sample.quote)
@@ -570,7 +575,7 @@ pub fn Market.hear_venues(mut m: Market, store: Store, keys: [Key], holdings: [H
         let who = find_venue_trader(holdings, sample.base, sample.vault_base, buy, keys)
         m.record_venue_trade(
             store, sample.base, sample.quote, sample.base_small, sample.quote_small,
-            buy, who, base_whole, quote_whole, sample.price, sample.quote_reserve, rate, liq_usd, seal,
+            buy, who, base_whole, quote_whole, sample.price, sample.quote_reserve, rate, liq_usd, seal, origin,
         )
     }
 }

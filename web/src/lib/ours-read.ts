@@ -5,6 +5,7 @@ import { isAddress, list, number, record, share, SOL, text, whole } from "./mark
 import type { Pool, Pools } from "./more-read.ts";
 import { short } from "./format.ts";
 import type { Trader } from "./traders.ts";
+import { MASK_KIND, ORIGIN, toMaskKindCode, toOriginCode } from "./trade-origin.ts";
 import type { Trade } from "./trades.ts";
 
 // What our own node says about coins. It runs the transactions of every block itself and writes these pages (`svm/pages.blood`), so a price in here
@@ -136,12 +137,28 @@ export function readOurTrades(answer: unknown): OurTrades | null {
   const page = record(answer);
   if (!Array.isArray(page.trades)) return null;
   const trades = page.trades.flatMap((row): Trade[] => {
-    const [n, tx, at, buy, usd, , amount, price, trader] = list(row);
+    const [n, tx, at, buy, usd, , amount, price, trader, rawOrigin, rawMasked, rawMaskKind] = list(row);
     const [id, when, coins] = [whole(n), time(at), number(amount, 0, MANY)];
     if (id === null || when === null || !coins || !isAddress(trader) || typeof tx !== "string" || !SIGNATURE.test(tx)) return [];
     const dollars = number(usd) ?? 0;
     const sol = number(page.sol);
-    return [{ id: String(id), tx, at: when, buy: buy === 1, usd: dollars, sol: sol ? dollars / sol : null, amount: coins, price: number(price) || dollars / coins, trader }];
+    const origin = toOriginCode(rawOrigin);
+    const masked = toOriginCode(rawMasked);
+    const maskKind = toMaskKindCode(rawMaskKind);
+    return [{
+      id: String(id),
+      tx,
+      at: when,
+      buy: buy === 1,
+      usd: dollars,
+      sol: sol ? dollars / sol : null,
+      amount: coins,
+      price: number(price) || dollars / coins,
+      trader,
+      ...(origin !== ORIGIN.NONE ? { origin } : {}),
+      ...(masked !== ORIGIN.NONE ? { masked } : {}),
+      ...(maskKind !== MASK_KIND.NONE ? { maskKind } : {}),
+    }];
   });
   const last = whole(list(page.trades.at(-1))[0]);
   return { whole: isWhole(page), trades, next: page.trades.length >= PAGE && last ? String(last) : null };

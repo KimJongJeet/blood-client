@@ -8,8 +8,23 @@ import { ourTrader, ourTrades } from "./ours";
 import { polled } from "./polled";
 
 /** One trade. `usd` and `sol` are what it was worth, `amount` how many coins changed hands, `at` milliseconds. `marks` labels
- *  the trader when known: `sniper`, `insider`, `influencer`, `topPnl`. */
-export type Trade = { id: string; tx: string; at: number; buy: boolean; usd: number; sol: number | null; amount: number; price: number; trader: string; marks?: string[] };
+ *  the trader when known: `sniper`, `insider`, `influencer`, `topPnl`. `origin`, `masked`, and `maskKind` carry zero-RPC
+ *  terminal attribution and anti-masking proof computed by Blood SVM (`svm/origin.blood`). */
+export type Trade = {
+  id: string;
+  tx: string;
+  at: number;
+  buy: boolean;
+  usd: number;
+  sol: number | null;
+  amount: number;
+  price: number;
+  trader: string;
+  marks?: string[];
+  origin?: number;
+  masked?: number;
+  maskKind?: number;
+};
 /** Newest first. `more` asks for older ones, and is null when there are none. `busy` is true while they are on their way. */
 export type Trades = { trades: Trade[] | null; more: (() => void) | null; busy: boolean };
 
@@ -19,14 +34,25 @@ const PAGES = 4;
 const OUR_CURSOR = /^\d{1,12}$/;
 
 async function read(mint: string, next?: string | null): Promise<Pages> {
+  let ours: Awaited<ReturnType<typeof ourTrades>> = null;
   if (!next || OUR_CURSOR.test(next)) {
-    const ours = await ourTrades(mint, next);
+    ours = await ourTrades(mint, next);
     if (ours && (ours.whole || ours.trades.length >= 60 || (next && OUR_CURSOR.test(next)))) {
       return { trades: ours.trades, next: ours.next };
     }
     if (next && OUR_CURSOR.test(next)) return { trades: [], next: null };
   }
-  return readTrades(await page(`txs/${mint}${next ? `?${next}` : ""}`));
+  const fallback = readTrades(await page(`txs/${mint}${next ? `?${next}` : ""}`));
+  if (!ours?.trades.length) return fallback;
+  const byTx = new Map(ours.trades.map((trade) => [trade.tx, trade]));
+  return {
+    ...fallback,
+    trades: fallback.trades.map((trade) => {
+      const hit = byTx.get(trade.tx);
+      if (!hit || (!hit.origin && !hit.masked)) return trade;
+      return { ...trade, origin: hit.origin, masked: hit.masked, maskKind: hit.maskKind };
+    }),
+  };
 }
 
 const reader = polled<State>(2_500, NOTHING, async (mint, had) => {

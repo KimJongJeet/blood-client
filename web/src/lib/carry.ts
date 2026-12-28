@@ -27,6 +27,9 @@ const TIP = 100_000;
 export const MAX_TX_BYTES = 1_232;
 /** Placeholder blockhash (32 zero bytes) used solely to compile and measure transaction size. */
 const DUMMY_BLOCKHASH = "11111111111111111111111111111111";
+/** SPL Memo v2 program used for zero-fee Blood Client on-chain attribution when swap packet size permits. */
+const MEMO_V2_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+const BLOOD_MEMO_BYTES = new TextEncoder().encode("blood");
 /** Conservative compute estimates for non-venue legs when sizing combined 2-hop transactions. */
 const [POOL_WORK, PUMP_WORK, CURVE_WORK] = [100_000, 180_000, 120_000];
 
@@ -245,11 +248,23 @@ async function buildHopOrders(t: Tools, me: PublicKey, quote: Quote): Promise<Or
   return Promise.all([buildSingleOrder(t, me, first), buildSingleOrder(t, me, second)]);
 }
 
+/** Appends a zero-fee 5-byte Blood Client memo when it fits safely inside Solana's 1,232-byte packet limit. */
+function tagBloodSwap(t: Tools, me: PublicKey, order: Order): Order {
+  const memoIx = new t.web3.TransactionInstruction({
+    programId: t.key(MEMO_V2_ID),
+    keys: [],
+    data: Buffer.from(BLOOD_MEMO_BYTES),
+  });
+  const tagged: Order = { ...order, instructions: [memoIx, ...order.instructions] };
+  return measureOrder(t.web3, me, tagged) <= MAX_TX_BYTES ? tagged : order;
+}
+
 /** Builds the transaction order(s) for any quote: single atomic order when possible, two sequential orders on overflow. */
 export async function buildSwapOrders(user: string, quote: Quote): Promise<Order[]> {
   const t = await tools();
   const me = t.key(user);
-  return quote.hop ? buildHopOrders(t, me, quote) : [await buildSingleOrder(t, me, quote)];
+  const raw = quote.hop ? await buildHopOrders(t, me, quote) : [await buildSingleOrder(t, me, quote)];
+  return raw.map((order) => tagBloodSwap(t, me, order));
 }
 
 export const doSwap = (user: string, quote: Quote, tell: Tell) => run(user, tell, () => buildSwapOrders(user, quote));

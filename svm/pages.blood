@@ -434,7 +434,8 @@ priv fn page_hex(b: u8) -> u64 {
     if b >= '0' && b <= '9' { (b - '0').to_u64() } else if page_low(b) >= 'a' && page_low(b) <= 'f' { (page_low(b) - 'a').to_u64() + 10 } else { 0 }
 }
 
-/// Trades, the last one first: its number, signature, when, 1 for a purchase, dollars, coins of the other side, coins, the price in dollars, the wallet.
+/// Trades, the last one first: its number, signature, when, 1 for a purchase, dollars, coins of the other side, coins, the price in dollars, the wallet,
+/// verified terminal origin code, decoy masked terminal code (0 if honest), and masking proof kind.
 priv fn Market.page_trades(m: Market, place: u64, before: u64, who: Option<Key>) -> Vec<u8> {
     let c: view Coin = m.coins[place]
     let out = m.page_head()
@@ -462,6 +463,9 @@ priv fn Market.page_trades(m: Market, place: u64, before: u64, who: Option<Key>)
         page_next(mut out, t.price.to_f64() * t.rate.to_f64())
         out.push_byte(',')
         if t.who < c.wallets.len().to_u32() { page_quoted(mut out, c.wallets[t.who.to_u64()].key.text()) } else { out.push_str("null") }
+        page_count(mut out, t.origin.to_u64())
+        page_count(mut out, t.masked.to_u64())
+        page_count(mut out, t.mask_kind.to_u64())
         out.push_byte(']')
     }
     out.push_str("]}")

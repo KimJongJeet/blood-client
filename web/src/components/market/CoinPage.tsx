@@ -804,8 +804,9 @@ function Tables({
       className="flex min-h-0 min-w-0 scroll-mt-4 flex-col overflow-hidden max-xl:card max-xl:h-[520px] max-xl:[grid-area:tables] xl:flex-1 xl:rounded-none xl:border-0 xl:border-t xl:border-white/10 xl:bg-panel"
     >
       <div className="flex shrink-0 flex-col gap-y-1.5 border-b border-white/10 px-2 py-1.5 xl:h-[38px] xl:flex-row xl:flex-nowrap xl:items-center xl:justify-between xl:gap-x-1.5 xl:py-0">
-        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto pr-8 [scrollbar-width:none] max-xl:[mask-image:linear-gradient(to_right,black_82%,transparent)] xl:h-full xl:pr-1">
-          {tabs.map(([id, name]) => {
+        <div className="relative min-w-0 flex-1 xl:h-full">
+          <div className="flex h-full min-w-0 items-center gap-0.5 overflow-x-auto pr-8 [scrollbar-width:none] xl:pr-1">
+            {tabs.map(([id, name]) => {
             const active = id === tab;
             const hasHoldingDot = id === "position" && connected && position.hasPosition;
             return (
@@ -846,6 +847,11 @@ function Tables({
               </button>
             );
           })}
+          </div>
+          <span
+            aria-hidden
+            className="pointer-events-none absolute inset-y-0 right-0 w-9 bg-gradient-to-l from-panel via-panel/85 to-transparent xl:hidden"
+          />
         </div>
 
         <div className={`shrink-0 items-center gap-1 ${tab === "trades" ? "flex" : "hidden xl:flex"}`}>

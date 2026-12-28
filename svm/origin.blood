@@ -1,0 +1,596 @@
+/// Zero-RPC trading terminal attribution and anti-masking detector executed directly inside Blood SVM.
+///
+/// Classifies every swap transaction using actual VM execution evidence (`Run.trace`, `Run.held` net
+/// lamport deltas, and WSOL `Holding` deltas) rather than trusting `accountKeys` presence or dust transfers:
+///   1. Unfakeable router invocation (actual executed top-level or CPI program ID in `r.trace`).
+///   2. Verified proportional SOL/WSOL fee payment (`>= 0.15%` of trade SOL leg and not a known flat decoy
+///      such as `1`, `1,000`, or `101,000` lamports used by terminal-masking bots).
+///   3. Explicit masking exposure: detects dust/flat decoy fee transfers, unused terminal account keys,
+///      router-vs-fee conflicts, multi-terminal fee splits, and private wrapper programs spoofing public
+///      terminals. Tier-2 base aggregators (OKX, Jupiter, DFlow) never trigger false conflicts under Tier-1
+///      terminals because legitimate terminals route swaps through them.
+namespace svm
+
+/// Canonical trading terminal / execution origin codes emitted on `/market/trades` and persisted in v4 snapshots.
+pub const ORIGIN_NONE: u8 = 0
+pub const ORIGIN_BLOOD: u8 = 1
+pub const ORIGIN_AXIOM: u8 = 2
+pub const ORIGIN_PHOTON: u8 = 3
+pub const ORIGIN_GMGN: u8 = 4
+pub const ORIGIN_TROJAN: u8 = 5
+pub const ORIGIN_BULLX: u8 = 6
+pub const ORIGIN_BLOOM: u8 = 7
+pub const ORIGIN_PADRE: u8 = 8
+pub const ORIGIN_BONKBOT: u8 = 9
+pub const ORIGIN_MAESTRO: u8 = 10
+pub const ORIGIN_NOVA: u8 = 11
+pub const ORIGIN_BANANA: u8 = 12
+pub const ORIGIN_PEPEBOOST: u8 = 13
+pub const ORIGIN_MEVX: u8 = 14
+pub const ORIGIN_PHANTOM: u8 = 15
+pub const ORIGIN_OKX: u8 = 16
+pub const ORIGIN_JUPITER: u8 = 17
+pub const ORIGIN_DFLOW: u8 = 18
+pub const ORIGIN_CUSTOM_BOT: u8 = 19
+pub const ORIGIN_COUNT: u64 = 20
+
+/// Anti-masking proof reason codes explaining how a spoof attempt was caught.
+pub const MASK_NONE: u8 = 0
+pub const MASK_DUST_FEE: u8 = 1
+pub const MASK_UNUSED_KEY: u8 = 2
+pub const MASK_ROUTER_CONFLICT: u8 = 3
+pub const MASK_SELF_DECOY: u8 = 4
+pub const MASK_CUSTOM_WRAPPER: u8 = 5
+
+/// Attribution result for a single transaction: `real` is the true executing terminal/bot, `masked` is the
+/// decoy terminal it attempted to impersonate (`0` when honest), and `kind` records the forensic proof type.
+@derive(Copy, Eq)
+pub struct TradeOrigin {
+    real: u8
+    masked: u8
+    kind: u8
+}
+
+pub const ORIGIN_EMPTY: TradeOrigin = TradeOrigin { real: ORIGIN_NONE, masked: ORIGIN_NONE, kind: MASK_NONE }
+
+/// Verified Tier-1 trading terminal routers and vault programs on Solana mainnet.
+pub const BLOOD_AMM_PROGRAM: Key = key("PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm")
+pub const AXIOM_ROUTER_PROGRAM: Key = key("FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9")
+pub const AXIOM_VAULT_PROGRAM: Key = key("VAULTkV5rgY9WqZtvaMHvctrKMwQw8bCfSJF4nga2D4")
+pub const PHOTON_ROUTER_PROGRAM: Key = key("BSfD6SHZigAfDWSjzD5Q41jw8LmKwtmjskPH9XW1mrRW")
+pub const BLOOM_ROUTER_PROGRAM: Key = key("b1oomGGqPKGD6errbyfbVMBuzSC8WtAAYo8MwNafWW1")
+pub const PADRE_ROUTER_1: Key = key("term9YPb9mzAsABaqN71A4xdbxHmpBNZavpBiQKZzN3")
+pub const PADRE_ROUTER_2: Key = key("9Fox6i7oT8p4qHn76Qj3dks8RRMGsXQyfMSBScA5yVyX")
+pub const MAESTRO_ROUTER_PROGRAM: Key = key("MaestroAAe9ge5HTc64VbBQZ6fP77pwvrhM8i1XWSAx")
+pub const NOVA_ROUTER_PROGRAM: Key = key("NoVA1TmDUqksaj2hB1nayFkPysjJbFiU76dT4qPw2wm")
+pub const BANANA_ROUTER_PROGRAM: Key = key("BANANAjs7FJiPQqJTGFzkZJndT9o7UmKiYYGaJz6frGu")
+
+/// Verified Tier-2 base DEX aggregators (legitimate terminals routinely route through these).
+pub const OKX_DEX_PROGRAM: Key = key("6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma")
+pub const OKX_ROUTER_PROGRAM: Key = key("HV1KXxWFaSeriyFvXyx48FqG9BoFbfinB8njCJonqP7K")
+pub const JUPITER_V6_PROGRAM: Key = key("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4")
+pub const JUPITER_V4_PROGRAM: Key = key("JUP4Fb2cqiRUcaTHdrPC8h2gNsA2ETXiPDD33WcGuJB")
+pub const JUPITER_DCA_PROGRAM: Key = key("DCA265Vj8a9CEuX1eb1LWRnDT7uK6q1xMipnNyatn23M")
+pub const JUPITER_LIMIT_V1: Key = key("jupoNjAxXgZ4rjzxzPMP4oxduvQsQtZzyknqvzYNrNu")
+pub const JUPITER_LIMIT_V2: Key = key("j1o2qRpjcyUwEvwtcfhEQefh773ZgjxcVRry7LDqg5X")
+pub const DFLOW_ROUTER_PROGRAM: Key = key("DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH")
+
+/// Verified Tier-1 trading terminal fee-collection wallets on Solana mainnet (DefiLlama / on-chain verified).
+priv const AXIOM_FEES: [Key; 20] = [
+    key("7LCZckF6XXGQ1hDY6HFXBKWAtiUgL9QY5vj1C4Bn1Qjj"),
+    key("4V65jvcDG9DSQioUVqVPiUcUY9v6sb6HKtMnsxSKEz5S"),
+    key("CeA3sPZfWWToFEBmw5n1Y93tnV66Vmp8LacLzsVprgxZ"),
+    key("AaG6of1gbj1pbDumvbSiTuJhRCRkkUNaWVxijSbWvTJW"),
+    key("7oi1L8U9MRu5zDz5syFahsiLUric47LzvJBQX6r827ws"),
+    key("9kPrgLggBJ69tx1czYAbp7fezuUmL337BsqQTKETUEhP"),
+    key("DKyUs1xXMDy8Z11zNsLnUg3dy9HZf6hYZidB6WodcaGy"),
+    key("4FobGn5ZWYquoJkxMzh2VUAWvV36xMgxQ3M7uG1pGGhd"),
+    key("76sxKrPtgoJHDJvxwFHqb3cAXWfRHFLe3VpKcLCAHSEf"),
+    key("H2cDR3EkJjtTKDQKk8SJS48du9mhsdzQhy8xJx5UMqQK"),
+    key("8m5GkL7nVy95G4YVUbs79z873oVKqg2afgKRmqxsiiRm"),
+    key("4kuG6NsAFJNwqEkac8GFDMMheCGKUPEbaRVHHyFHSwWz"),
+    key("8vFGAKdwpn4hk7kc1cBgfWZzpyW3MEMDATDzVZhddeQb"),
+    key("86Vh4XGLW2b6nvWbRyDs4ScgMXbuvRCHT7WbUT3RFxKG"),
+    key("DZfEurFKFtSbdWZsKSDTqpqsQgvXxmESpvRtXkAdgLwM"),
+    key("5L2QKqDn5ukJSWGyqR4RPvFvwnBabKWqAqMzH4heaQNB"),
+    key("DYVeNgXGLAhZdeLMMYnCw1nPnMxkBN7fJnNpHmizTrrF"),
+    key("Hbj6XdxX6eV4nfbYTseysibp4zZJtVRRPn2J3BhGRuK9"),
+    key("846ah7iBSu9ApuCyEhA5xpnjHHX7d4QJKetWLbwzmJZ8"),
+    key("5BqYhuD4q1YD3DMAYkc1FeTu9vqQVYYdfBAmkZjamyZg"),
+]
+
+pub const PHOTON_FEE_WALLET: Key = key("AVUCZyuT35YSuj4RH7fwiyPu82Djn2Hfg7y2ND2XcnZH")
+
+priv const GMGN_FEES: [Key; 9] = [
+    key("BB5dnY55FXS1e1NXqZDwCzgdYJdMCj3B92PU6Q5Fb6DT"),
+    key("7sHXjs1j7sDJGVSMSPjD1b4v3FD6uRSvRWfhRdfv5BiA"),
+    key("HeZVpHj9jLwTVtMMbzQRf6mLtFPkWNSg11o68qrbUBa3"),
+    key("ByRRgnZenY6W2sddo1VJzX9o4sMU4gPDUkcmgrpGBxRy"),
+    key("DXfkEGoo6WFsdL7x6gLZ7r6Hw2S6HrtrAQVPWYx2A1s9"),
+    key("3t9EKmRiAUcQUYzTZpNojzeGP1KBAVEEbDNmy6wECQpK"),
+    key("DymeoWc5WLNiQBaoLuxrxDnDRvLgGZ1QGsEoCAM7Jsrx"),
+    key("dBhdrmwBkRa66XxBuAK4WZeZnsZ6bHeHCCLXa3a8bTJ"),
+    key("6TxjC5wJzuuZgTtnTMipwwULEbMPx5JPW3QwWkdTGnrn"),
+]
+
+priv const TROJAN_FEES: [Key; 6] = [
+    key("9yMwSPk9mrXSN7yDHUuZurAh1sjbJsfpUqjZ7SvVtdco"),
+    key("92Med3qeK7duC5iiYsHX38H2f2twJfRsSx93oNrza2VH"),
+    key("2jwHNxavSoMZMEDbT1eV9PcPt5dDcayCqM6MkgaPpmWQ"),
+    key("65gDv7pZQCZELsNpNYSFEBtNFpWZAbxmRFB6BGMqFkHH"),
+    key("BWgb8wR1FEGiu1jCDSKuHKf752W27b4iN6SvoNCiK4qp"),
+    key("8jgg7moFJkHyTtAv9M6RBSPMp2oXeXhuiUMKW8YbYCWn"),
+]
+
+priv const BULLX_FEES: [Key; 2] = [
+    key("9RYJ3qr5eU5xAooqVcbmdeusjcViL5Nkiq7Gske3tiKq"),
+    key("F4hJ3Ee3c5UuaorKAMfELBjYCjiiLH75haZTKqTywRP3"),
+]
+
+pub const BLOOM_FEE_WALLET: Key = key("7HeD6sLLqAnKVRuSfc1Ko3BSPMNKWgGTiWLKXJF31vKM")
+
+priv const PADRE_FEES: [Key; 2] = [
+    key("J5XGHmzrRmnYWbmw45DbYkdZAU2bwERFZ11qCDXPvFB5"),
+    key("DoAsxPQgiyAxyaJNvpAAUb2ups6rbJRdYrCPyWxwRxBb"),
+]
+
+priv const BONKBOT_FEES: [Key; 2] = [
+    key("ZG98FUCjb8mJ824Gbs6RsgVmr1FhXb2oNiJHa2dwmPd"),
+    key("FBYmU5XbRgX2DV2i2SpPPpHpXmf6mdZS98wQChmUyMba"),
+]
+
+priv const MAESTRO_FEES: [Key; 2] = [
+    key("MaestroUL88UBnZr3wfoN7hqmNWFi3ZYCGqZoJJHE36"),
+    key("FRMxAnZgkW58zbYcE7Bxqsg99VWpJh6sMP5xLzAWNabN"),
+]
+
+pub const NOVA_FEE_WALLET: Key = key("noVakKQGTTjpHARvecAUbVnc85AatCLm3ijDFk8JXZB")
+
+priv const BANANA_FEES: [Key; 3] = [
+    key("47hEzz83VFR23rLTEeVm9A7eFzjJwjvdupPPmX3cePqF"),
+    key("4BBNEVRgrxVKv9f7pMNE788XM1tt379X9vNjpDH2KCL7"),
+    key("8r2hZoDfk5hDWJ1sDujAi2Qr45ZyZw5EQxAXiMZWLKh2"),
+]
+
+priv const PEPEBOOST_FEES: [Key; 2] = [
+    key("G9PhF9C9H83mAjjkdJz4MDqkufiTPMJkx7TnKE1kFyCp"),
+    key("CeGo4wh5yi7BWcbLvV77esRkk1f9vdKbFEHycKFb78aE"),
+]
+
+priv const MEVX_FEES: [Key; 3] = [
+    key("3kxSQybWEeQZsMuNWMRJH4TxrhwoDwfv41TNMLRzFP5A"),
+    key("BS3CyJ9rRC4Tp8G7f86r6hGvuu3XdrVGNVpbNM9U5WRZ"),
+    key("4Lpvp1q69SHentfYcMBUrkgvppeEx6ovHCSYjg4UYXiq"),
+]
+
+priv const PHANTOM_FEES: [Key; 8] = [
+    key("25mYnjJ2MXHZH6NvTTdA63JvjgRVcuiaj6MRiEQNs1Dq"),
+    key("9yj3zvLS3fDMqi1F8zhkaWfq8TZpZWHe6cz1Sgt7djXf"),
+    key("8psNvWTrdNTiVRNzAgsou9kETXNJm2SXZyaKuJraVRtf"),
+    key("CnmA6Zb8hLrG33AT4RTzKdGv1vKwRBKQQr8iNckvv8Yg"),
+    key("2rQZb9xqQGwoCMDkpabbzDB9wyPTjSPj9WNhJodTaRHm"),
+    key("9gnLg6NtVxaASvxtADLFKZ9s8yHft1jXb1Vu6gVKvh1J"),
+    key("wtpXRqKLdGc7vpReogsRugv6EFCw4HBHcxm8pFcR84a"),
+    key("D1NJy3Qq3RKBG29EDRj28ozbGwnhmM5yBUp8PonSYUnm"),
+]
+
+/// Standard public Solana, wallet-guard, and DEX programs that are NOT private/custom bots.
+priv const ORIGIN_MEMO_V2: Key = key("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+priv const ORIGIN_MEMO_V1: Key = key("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo")
+priv const ORIGIN_ATA: Key = key("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
+priv const ORIGIN_LIGHTHOUSE: Key = key("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95")
+
+priv const KNOWN_PUBLIC_DEX: [Key; 20] = [
+    PUMP,
+    POOLS,
+    key("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"),
+    key("MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e"),
+    key("675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"),
+    key("5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h"),
+    key("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"),
+    key("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"),
+    key("routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS"),
+    key("LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj"),
+    key("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"),
+    key("Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB"),
+    key("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG"),
+    key("dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN"),
+    key("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"),
+    key("PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY"),
+    key("opnb2LAfJYbRMAHHvqjCwQxanZn7ReEHp1k81EohpZb"),
+    key("stkitrT1Uoy18Dk1fTrgPw8W6MVzoCfYoAFT4MLsmhq"),
+    key("MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG"),
+    key("boop8hVGQGqehUK2iVEMEnMrL5RbjywRzHKBmBE7ry4"),
+]
+
+/// Maps a known Tier-1 trading terminal router program to its origin ID (`ORIGIN_NONE` if unknown).
+pub fn router_terminal(k: Key) -> u8 {
+    if k == BLOOD_AMM_PROGRAM { return ORIGIN_BLOOD }
+    if k == AXIOM_ROUTER_PROGRAM || k == AXIOM_VAULT_PROGRAM { return ORIGIN_AXIOM }
+    if k == PHOTON_ROUTER_PROGRAM { return ORIGIN_PHOTON }
+    if k == BLOOM_ROUTER_PROGRAM { return ORIGIN_BLOOM }
+    if k == PADRE_ROUTER_1 || k == PADRE_ROUTER_2 { return ORIGIN_PADRE }
+    if k == MAESTRO_ROUTER_PROGRAM { return ORIGIN_MAESTRO }
+    if k == NOVA_ROUTER_PROGRAM { return ORIGIN_NOVA }
+    if k == BANANA_ROUTER_PROGRAM { return ORIGIN_BANANA }
+    ORIGIN_NONE
+}
+
+/// Maps a known Tier-2 base DEX aggregator program to its origin ID (`ORIGIN_NONE` if unknown).
+pub fn aggregator_origin(k: Key) -> u8 {
+    if k == OKX_DEX_PROGRAM || k == OKX_ROUTER_PROGRAM { return ORIGIN_OKX }
+    if k == JUPITER_V6_PROGRAM || k == JUPITER_V4_PROGRAM || k == JUPITER_DCA_PROGRAM || k == JUPITER_LIMIT_V1 || k == JUPITER_LIMIT_V2 {
+        return ORIGIN_JUPITER
+    }
+    if k == DFLOW_ROUTER_PROGRAM { return ORIGIN_DFLOW }
+    ORIGIN_NONE
+}
+
+/// Maps a verified Tier-1 trading terminal fee wallet to its origin ID (`ORIGIN_NONE` if unknown).
+pub fn fee_wallet_terminal(k: Key) -> u8 {
+    if k == PHOTON_FEE_WALLET { return ORIGIN_PHOTON }
+    if k == BLOOM_FEE_WALLET { return ORIGIN_BLOOM }
+    if k == NOVA_FEE_WALLET { return ORIGIN_NOVA }
+    for one in AXIOM_FEES { if one == k { return ORIGIN_AXIOM } }
+    for one in GMGN_FEES { if one == k { return ORIGIN_GMGN } }
+    for one in TROJAN_FEES { if one == k { return ORIGIN_TROJAN } }
+    for one in BULLX_FEES { if one == k { return ORIGIN_BULLX } }
+    for one in PADRE_FEES { if one == k { return ORIGIN_PADRE } }
+    for one in BONKBOT_FEES { if one == k { return ORIGIN_BONKBOT } }
+    for one in MAESTRO_FEES { if one == k { return ORIGIN_MAESTRO } }
+    for one in BANANA_FEES { if one == k { return ORIGIN_BANANA } }
+    for one in PEPEBOOST_FEES { if one == k { return ORIGIN_PEPEBOOST } }
+    for one in MEVX_FEES { if one == k { return ORIGIN_MEVX } }
+    for one in PHANTOM_FEES { if one == k { return ORIGIN_PHANTOM } }
+    ORIGIN_NONE
+}
+
+/// Whether `k` is a known public Solana native, wallet-guard, DEX, aggregator, or terminal router program.
+priv fn is_known_program(k: Key) -> bool {
+    if k.native() || k == SYSTEM || k == COMPUTE_BUDGET || k == TOKEN || k == TOKEN_2022 || k == ORIGIN_ATA { return true }
+    if k == ORIGIN_MEMO_V2 || k == ORIGIN_MEMO_V1 || k == ORIGIN_LIGHTHOUSE || k == METAPLEX || k == LOOKUP_TABLE { return true }
+    if k == ED25519 || k == SECP256K1 || k == SECP256R1 { return true }
+    if router_terminal(k) != ORIGIN_NONE || aggregator_origin(k) != ORIGIN_NONE { return true }
+    for one in KNOWN_PUBLIC_DEX { if one == k { return true } }
+    false
+}
+
+/// Whether `tid` is a Tier-1 trading terminal (as opposed to a Tier-2 base aggregator or custom bot).
+priv fn is_tier1_terminal(tid: u8) -> bool {
+    tid >= ORIGIN_BLOOD && tid <= ORIGIN_PHANTOM
+}
+
+/// Detects the exact flat SOL decoy amounts (`1`, `1,000`, `101,000` lamports) used by terminal-masking
+/// bots on Solana mainnet to trick naive address/balance-change trackers.
+pub fn is_flat_decoy_fee(paid: u64, trade_sol: u64) -> bool {
+    if paid == 1 { return true }
+    if paid == 1_000 && (trade_sol == 0 || trade_sol > 250_000) { return true }
+    // 101,000 lamports (~0.000101 SOL) is a documented Solana terminal-spoof constant; only allow it
+    // inside the narrow 0.007..0.022 SOL trade band where a genuine 0.5%-1.5% fee naturally lands near 101k.
+    if paid == 101_000 && (trade_sol == 0 || trade_sol < 7_000_000 || trade_sol > 22_000_000) { return true }
+    false
+}
+
+/// Whether `paid` lamports to a terminal fee wallet represents a genuine proportional trading fee
+/// rather than a flat or dust masking decoy.
+pub fn is_real_terminal_fee(paid: u64, trade_sol: u64) -> bool {
+    if paid == 0 || is_flat_decoy_fee(paid, trade_sol) { return false }
+    if trade_sol > 0 {
+        // Real terminals charge ~25-100+ bps (0.25%-1.5%). Require >= 15 bps (0.15%) to reject dust spoofs.
+        if paid <= std.u64.MAX / 2_000 && trade_sol <= std.u64.MAX / 3 {
+            if paid * 2_000 < trade_sol * 3 { return false }
+        }
+        // Reject tiny sub-1000 lamport payments except on micro-trades (< 0.0002 SOL) paying >= 0.5%.
+        if paid < 1_000 {
+            if trade_sol >= 200_000 || paid < 100 || paid * 200 < trade_sol { return false }
+        }
+        // Sanity upper bound: reject unrelated large SOL transfers (> 25% of trade) unless small fixed floor.
+        if paid > 5_000_000 && paid <= std.u64.MAX / 4 {
+            if paid * 4 > trade_sol { return false }
+        }
+        return true
+    }
+    paid >= 5_000
+}
+
+/// Extracts the primary SOL trade leg (in lamports) and the trader pubkey from emitted swap events or WSOL deltas.
+priv fn extract_trade_context(events: [Event], holdings: [Holding]) -> (u64, Key) {
+    let best_sol: u64 = 0
+    let trader = SYSTEM
+    for i in 0..events.len() {
+        let data: [u8] = events[i].data
+        if data.len() < 16 || !std.bytes.eq(data[0..8], COIN_TOLD) { continue }
+        let tag = std.bytes.load_u64_le(data, 8)
+        if events[i].program == PUMP && tag == COIN_TRADED && data.len() >= 270 {
+            let money = std.bytes.load_u64_le(data, 48)
+            let is_sol = true
+            let tail = 270 + std.bytes.load_u32_le(data, 266).to_u64()
+            if data.len() >= tail + 37 {
+                let at = tail + 37 + less(std.bytes.load_u32_le(data, tail + 33).to_u64(), 1_000) * 34
+                if data.len() >= at + 56 && coin_quote(key_at(data, at)) != WRAPPED { is_sol = false }
+            }
+            if is_sol && money > best_sol { best_sol = money }
+            if trader == SYSTEM { trader = key_at(data, 65) }
+        } else if events[i].program == POOLS && (tag == COIN_BOUGHT || tag == COIN_SOLD) && data.len() >= 368 {
+            let money = std.bytes.load_u64_le(data, 72)
+            if money > best_sol { best_sol = money }
+            if trader == SYSTEM { trader = key_at(data, 160) }
+        }
+    }
+    if best_sol == 0 {
+        for i in 0..holdings.len() {
+            let h = holdings[i]
+            if h.mint != WRAPPED { continue }
+            let delta = if h.after > h.before { h.after - h.before } else { h.before - h.after }
+            if delta > best_sol { best_sol = delta }
+        }
+    }
+    (best_sol, trader)
+}
+
+/// Resolves the final anti-masking verdict from collected execution signals.
+priv fn resolve_origin(
+    router_origin: u8,
+    second_router: u8,
+    agg_origin: u8,
+    has_custom_wrapper: bool,
+    saw_blood_memo: bool,
+    trade_sol: u64,
+    paid: [u64; 20],
+    present: [bool; 20],
+) -> TradeOrigin {
+    let real_fee_term = ORIGIN_NONE
+    let real_fee_best: u64 = 0
+    let second_real_fee = ORIGIN_NONE
+    let second_real_best: u64 = 0
+    let dust_decoy = ORIGIN_NONE
+    let unused_decoy = ORIGIN_NONE
+
+    for tid_u64 in 1..16 {
+        let tid = tid_u64.to_u8()
+        if !is_tier1_terminal(tid) { continue }
+        let amount = paid[tid_u64]
+        if amount > 0 {
+            if is_real_terminal_fee(amount, trade_sol) {
+                if amount > real_fee_best {
+                    second_real_fee = real_fee_term
+                    second_real_best = real_fee_best
+                    real_fee_term = tid
+                    real_fee_best = amount
+                } else if amount > second_real_best {
+                    second_real_fee = tid
+                    second_real_best = amount
+                }
+            } else if tid != router_origin && dust_decoy == ORIGIN_NONE {
+                dust_decoy = tid
+            }
+        } else if present[tid_u64] && tid != router_origin && unused_decoy == ORIGIN_NONE {
+            unused_decoy = tid
+        }
+    }
+
+    // Step 1: Establish the real executing terminal/bot (unfakeable router > verified proportional fee > Blood memo > custom bot > aggregator).
+    let real = ORIGIN_NONE
+    if router_origin != ORIGIN_NONE {
+        real = router_origin
+    } else if real_fee_term != ORIGIN_NONE {
+        real = real_fee_term
+    } else if saw_blood_memo && !has_custom_wrapper && dust_decoy == ORIGIN_NONE && unused_decoy == ORIGIN_NONE {
+        real = ORIGIN_BLOOD
+    } else if has_custom_wrapper || dust_decoy != ORIGIN_NONE || unused_decoy != ORIGIN_NONE {
+        real = ORIGIN_CUSTOM_BOT
+    } else if agg_origin != ORIGIN_NONE {
+        real = agg_origin
+    }
+
+    // Step 2: Detect whether this transaction tried to mask itself as a DIFFERENT Tier-1 terminal.
+    let masked = ORIGIN_NONE
+    let kind = MASK_NONE
+
+    if router_origin != ORIGIN_NONE {
+        if dust_decoy != ORIGIN_NONE && dust_decoy != real {
+            masked = dust_decoy
+            kind = MASK_DUST_FEE
+        } else if real_fee_term != ORIGIN_NONE && real_fee_term != real {
+            masked = real_fee_term
+            kind = MASK_ROUTER_CONFLICT
+        } else if second_router != ORIGIN_NONE && second_router != real {
+            masked = second_router
+            kind = MASK_ROUTER_CONFLICT
+        } else if unused_decoy != ORIGIN_NONE && unused_decoy != real {
+            masked = unused_decoy
+            kind = MASK_UNUSED_KEY
+        } else if saw_blood_memo && real != ORIGIN_BLOOD {
+            masked = ORIGIN_BLOOD
+            kind = MASK_ROUTER_CONFLICT
+        }
+    } else if real_fee_term != ORIGIN_NONE {
+        if dust_decoy != ORIGIN_NONE && dust_decoy != real {
+            masked = dust_decoy
+            kind = MASK_DUST_FEE
+        } else if unused_decoy != ORIGIN_NONE && unused_decoy != real {
+            masked = unused_decoy
+            kind = MASK_UNUSED_KEY
+        } else if second_real_fee != ORIGIN_NONE && second_real_fee != real {
+            masked = second_real_fee
+            kind = MASK_SELF_DECOY
+        } else if saw_blood_memo && real != ORIGIN_BLOOD {
+            masked = ORIGIN_BLOOD
+            kind = MASK_SELF_DECOY
+        }
+    } else if real == ORIGIN_CUSTOM_BOT {
+        if dust_decoy != ORIGIN_NONE {
+            masked = dust_decoy
+            kind = if has_custom_wrapper { MASK_CUSTOM_WRAPPER } else { MASK_DUST_FEE }
+        } else if unused_decoy != ORIGIN_NONE {
+            masked = unused_decoy
+            kind = if has_custom_wrapper { MASK_CUSTOM_WRAPPER } else { MASK_UNUSED_KEY }
+        } else if saw_blood_memo {
+            masked = ORIGIN_BLOOD
+            kind = MASK_CUSTOM_WRAPPER
+        }
+    }
+
+    TradeOrigin { real, masked, kind }
+}
+
+/// Classifies a transaction executed in Blood SVM using full trace (top-level + CPI), exact net SOL lamport
+/// balance deltas across `r.held`, and WSOL SPL deltas across `holdings`.
+pub fn classify_run(r: Run, t: Transaction, holdings: [Holding]) -> TradeOrigin {
+    if t.keys.len() == 0 { return ORIGIN_EMPTY }
+    let payer = t.keys[0]
+    let (trade_sol, trader) = extract_trade_context(r.events, holdings)
+
+    let router_origin = ORIGIN_NONE
+    let second_router = ORIGIN_NONE
+    let agg_origin = ORIGIN_NONE
+    let has_custom_wrapper = false
+    let saw_blood_memo = false
+
+    for i in 0..r.trace.len() {
+        let tr: view Traced = r.trace[i]
+        if tr.program >= r.held.len() { continue }
+        let prog = r.held[tr.program].key
+
+        if prog == ORIGIN_MEMO_V2 && tr.data.len() == 5 && std.bytes.eq(tr.data, b"blood") {
+            saw_blood_memo = true
+        }
+        let rt = router_terminal(prog)
+        if rt != ORIGIN_NONE {
+            if router_origin == ORIGIN_NONE {
+                router_origin = rt
+            } else if rt != router_origin && second_router == ORIGIN_NONE {
+                second_router = rt
+            }
+        }
+        let agg = aggregator_origin(prog)
+        if agg != ORIGIN_NONE && agg_origin == ORIGIN_NONE { agg_origin = agg }
+
+        // Detect private/custom wrapper programs invoking pump.fun or PumpSwap via CPI.
+        if (prog == PUMP || prog == POOLS) && tr.caller != NO_PLACE && tr.caller < r.trace.len() {
+            let cur = tr.caller
+            let steps: u64 = 0
+            while cur != NO_PLACE && cur < r.trace.len() && steps < DEPTH_MOST {
+                let cprog_idx = r.trace[cur].program
+                if cprog_idx < r.held.len() {
+                    let cprog = r.held[cprog_idx].key
+                    let crt = router_terminal(cprog)
+                    if crt != ORIGIN_NONE {
+                        if router_origin == ORIGIN_NONE { router_origin = crt }
+                    } else if !is_known_program(cprog) {
+                        has_custom_wrapper = true
+                    }
+                }
+                cur = r.trace[cur].caller
+                steps += 1
+            }
+        }
+    }
+
+    let paid: [u64; 20] = [0; 20]
+    let present: [bool; 20] = [false; 20]
+
+    for i in 0..r.held.len() {
+        let h: view Held = r.held[i]
+        if h.key == payer || (trader != SYSTEM && h.key == trader) { continue }
+        let ft = fee_wallet_terminal(h.key)
+        if ft != ORIGIN_NONE {
+            present[ft.to_u64()] = true
+            if h.lamports > h.was_lamports {
+                paid[ft.to_u64()] = add_sat_u64(paid[ft.to_u64()], h.lamports - h.was_lamports)
+            }
+        } else {
+            let rt = router_terminal(h.key)
+            if rt != ORIGIN_NONE { present[rt.to_u64()] = true }
+        }
+    }
+
+    for i in 0..holdings.len() {
+        let h = holdings[i]
+        if h.mint != WRAPPED || h.after <= h.before { continue }
+        if h.owner == payer || (trader != SYSTEM && h.owner == trader) { continue }
+        let ft = fee_wallet_terminal(h.owner)
+        if ft != ORIGIN_NONE {
+            present[ft.to_u64()] = true
+            paid[ft.to_u64()] = add_sat_u64(paid[ft.to_u64()], h.after - h.before)
+        }
+    }
+
+    resolve_origin(router_origin, second_router, agg_origin, has_custom_wrapper, saw_blood_memo, trade_sol, paid, present)
+}
+
+/// Fallback static classifier for doubted transactions (when a router program or account wasn't yet loaded).
+/// Inspects top-level `t.orders` invoked program IDs, top-level `SystemProgram.transfer` lamports, and
+/// resolved account keys (including loaded ALT keys) without trusting unused keys as real terminals.
+pub fn classify_raw(t: Transaction, raw: [u8], keys: [Key]) -> TradeOrigin {
+    if keys.len() == 0 { return ORIGIN_EMPTY }
+    let payer = keys[0]
+
+    let router_origin = ORIGIN_NONE
+    let second_router = ORIGIN_NONE
+    let agg_origin = ORIGIN_NONE
+    let has_direct_dex = false
+    let has_unknown_top = false
+    let saw_blood_memo = false
+
+    let paid: [u64; 20] = [0; 20]
+    let present: [bool; 20] = [false; 20]
+
+    for i in 0..t.orders.len() {
+        let order = t.orders[i]
+        if order.program >= keys.len() { continue }
+        let prog = keys[order.program]
+
+        if prog == PUMP || prog == POOLS { has_direct_dex = true }
+        if prog == ORIGIN_MEMO_V2 && order.length == 5 && order.data + 5 <= raw.len() {
+            if std.bytes.eq(raw[order.data..order.data + 5], b"blood") { saw_blood_memo = true }
+        }
+        let rt = router_terminal(prog)
+        if rt != ORIGIN_NONE {
+            if router_origin == ORIGIN_NONE {
+                router_origin = rt
+            } else if rt != router_origin && second_router == ORIGIN_NONE {
+                second_router = rt
+            }
+        } else {
+            let agg = aggregator_origin(prog)
+            if agg != ORIGIN_NONE {
+                if agg_origin == ORIGIN_NONE { agg_origin = agg }
+            } else if !is_known_program(prog) {
+                has_unknown_top = true
+            }
+        }
+
+        // Parse top-level SystemProgram.transfer (instruction tag == 2, u64 lamports at offset 4).
+        if prog == SYSTEM && order.count >= 2 && order.length >= 12 && order.accounts + 2 <= raw.len() && order.data + 12 <= raw.len() {
+            if std.bytes.load_u32_le(raw, order.data) == 2 {
+                let to_idx = raw[order.accounts + 1].to_u64()
+                if to_idx < keys.len() {
+                    let to_key = keys[to_idx]
+                    if to_key != payer {
+                        let ft = fee_wallet_terminal(to_key)
+                        if ft != ORIGIN_NONE {
+                            let lamports = std.bytes.load_u64_le(raw, order.data + 4)
+                            present[ft.to_u64()] = true
+                            paid[ft.to_u64()] = add_sat_u64(paid[ft.to_u64()], lamports)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 1..keys.len() {
+        let k = keys[i]
+        let ft = fee_wallet_terminal(k)
+        if ft != ORIGIN_NONE {
+            present[ft.to_u64()] = true
+        } else {
+            let rt = router_terminal(k)
+            if rt != ORIGIN_NONE { present[rt.to_u64()] = true }
+        }
+    }
+
+    let has_custom_wrapper = has_unknown_top && !has_direct_dex
+    resolve_origin(router_origin, second_router, agg_origin, has_custom_wrapper, saw_blood_memo, 0, paid, present)
+}

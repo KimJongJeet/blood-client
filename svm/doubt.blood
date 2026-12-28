@@ -46,7 +46,7 @@ priv const GAP_LONG: u64 = 900
 /// A transaction that we could not run: its signature, who paid for it, when it was, whether it made the coin, and the token account that tells how
 /// many coins somebody won or lost by it. Nobody's address if we do not know of one.
 @derive(Copy)
-pub struct Doubt { seal: [u8; 64], who: Key, at: u64, slot: u64, made: bool, purse: Key }
+pub struct Doubt { seal: [u8; 64], who: Key, at: u64, slot: u64, made: bool, purse: Key, origin: TradeOrigin }
 
 /// An account that transactions needed: how many, and in which slot the last one did.
 @derive(Copy)
@@ -163,7 +163,7 @@ priv fn Key.pumps(k: Key) -> bool {
 
 /// Remembers a transaction that we could not run, if the chain may have seen it go through. `keys` are its accounts, those out of lookup tables
 /// included, and `writes` says to which of them it may write. `blind`: some of them we could not look up.
-pub fn Live.doubt(mut l: Live, t: Transaction, keys: [Key], writes: [bool], seal: [u8; 64], blind: bool) {
+pub fn Live.doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], seal: [u8; 64], blind: bool) {
     let lost = blind
     for i in 1..keys.len() {
         if keys[i] == INSTRUCTIONS || keys[i].native() || l.bank.store.sure(keys[i]) { continue }
@@ -191,6 +191,7 @@ pub fn Live.doubt(mut l: Live, t: Transaction, keys: [Key], writes: [bool], seal
             if mints.len() < 4 && (i < t.signers || one.pumps()) && !l.market.index.contains(one) && holds(keys, curve_of(one)) && !holds(mints, one) { mints.push(one) }
         }
     }
+    let origin = if mints.len() > 0 { classify_raw(t, raw, keys) } else { ORIGIN_EMPTY }
     for mint in mints {
         let at = l.find_unsure(mint)
         if at == NO_PLACE {
@@ -202,7 +203,7 @@ pub fn Live.doubt(mut l: Live, t: Transaction, keys: [Key], writes: [bool], seal
         let made = false
         for i in 1..t.signers { if keys[i] == mint { made = true } }
         let purse = l.purse_in(keys, t.signers, mint)
-        l.doubts.unsure[at].doubts.push(Doubt { seal, who: keys[0], at: l.market.now, slot: l.market.slot, made, purse })
+        l.doubts.unsure[at].doubts.push(Doubt { seal, who: keys[0], at: l.market.now, slot: l.market.slot, made, purse, origin })
     }
 }
 
@@ -732,7 +733,7 @@ pub fn Live.book(mut l: Live, missed: Missed) {
         let sum = if calm { (to_money - money).abs() } else { bought.abs() * unit }
         let deal = CoinDeal {
             at: l.market.now, slot: l.market.slot, buy: bought > 0.0, who: .None, money: sum.to_u64(), coins: bought.abs().to_u64(),
-            inside: to_money.to_u64(), imagined: is.imagined, coins_inside: to_coins.to_u64(), seal: [0; 64],
+            inside: to_money.to_u64(), imagined: is.imagined, coins_inside: to_coins.to_u64(), seal: [0; 64], origin: ORIGIN_EMPTY,
         }
         if i != NO_PLACE {
             let d: view Doubt = missed.doubts[i]
@@ -740,6 +741,7 @@ pub fn Live.book(mut l: Live, missed: Missed) {
             deal.slot = d.slot
             deal.who = .Some(d.who)
             deal.seal = d.seal
+            deal.origin = d.origin
         }
         l.market.note(place, deal)
         l.doubts.mended += 1

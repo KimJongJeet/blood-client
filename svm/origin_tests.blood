@@ -1,0 +1,310 @@
+namespace svm
+
+// Unit tests for zero-RPC trading terminal attribution and anti-masking detection (`origin.blood`).
+
+priv fn make_held(k: Key, was_lamports: u64, lamports: u64) -> Held {
+    Held {
+        key: k, place: NO_PLACE, writable: true, owner: SYSTEM, lamports, data: [], executable: false,
+        code: .Unread, guess: false, was_owner: SYSTEM, was_lamports, was_length: 0, was: .None, version: 0,
+    }
+}
+
+priv fn make_run(move held: Vec<Held>, move trace: Vec<Traced>, move events: Vec<Event>) -> Run {
+    Run {
+        held: move held, left: 200_000, heap: 32_768, stack: [], trace: move trace, surplus: (0, 0),
+        growth: 0, answer: [], answerer: SYSTEM, watched: [PUMP, POOLS], events: move events,
+        nonce: SYSTEM, doubt: false, generous: true, lack: .Nothing, logging: false, log: [],
+        log_most: 0, logged: 0, full: false,
+    }
+}
+
+priv fn make_tx(move keys: Vec<Key>) -> Transaction {
+    let n = keys.len()
+    let writable = Vec.with_capacity<bool>(n)
+    for _ in 0..n { writable.push(true) }
+    Transaction {
+        kind: 0, signers: 1, keys: move keys, writable: move writable, own: n, orders: [], lendings: [], hash: SYSTEM,
+        terms: Terms { units: 200_000, heap: 32_768, loaded: 64_000_000, tip: 0 },
+    }
+}
+
+priv fn fake_swap_event(mint: Key, trader: Key, sol_lamports: u64) -> Event {
+    deal_told(mint, trader, true, sol_lamports, 1_000_000_000_000, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))
+}
+
+test "all verified router and fee pubkey constants round-trip cleanly" {
+    assert BLOOD_AMM_PROGRAM.text() == "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm"
+    assert AXIOM_ROUTER_PROGRAM.text() == "FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9"
+    assert AXIOM_VAULT_PROGRAM.text() == "VAULTkV5rgY9WqZtvaMHvctrKMwQw8bCfSJF4nga2D4"
+    assert PHOTON_ROUTER_PROGRAM.text() == "BSfD6SHZigAfDWSjzD5Q41jw8LmKwtmjskPH9XW1mrRW"
+    assert BLOOM_ROUTER_PROGRAM.text() == "b1oomGGqPKGD6errbyfbVMBuzSC8WtAAYo8MwNafWW1"
+    assert PADRE_ROUTER_1.text() == "term9YPb9mzAsABaqN71A4xdbxHmpBNZavpBiQKZzN3"
+    assert PADRE_ROUTER_2.text() == "9Fox6i7oT8p4qHn76Qj3dks8RRMGsXQyfMSBScA5yVyX"
+    assert MAESTRO_ROUTER_PROGRAM.text() == "MaestroAAe9ge5HTc64VbBQZ6fP77pwvrhM8i1XWSAx"
+    assert NOVA_ROUTER_PROGRAM.text() == "NoVA1TmDUqksaj2hB1nayFkPysjJbFiU76dT4qPw2wm"
+    assert BANANA_ROUTER_PROGRAM.text() == "BANANAjs7FJiPQqJTGFzkZJndT9o7UmKiYYGaJz6frGu"
+    assert OKX_DEX_PROGRAM.text() == "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma"
+    assert OKX_ROUTER_PROGRAM.text() == "HV1KXxWFaSeriyFvXyx48FqG9BoFbfinB8njCJonqP7K"
+    assert JUPITER_V6_PROGRAM.text() == "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+    assert DFLOW_ROUTER_PROGRAM.text() == "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH"
+    assert PHOTON_FEE_WALLET.text() == "AVUCZyuT35YSuj4RH7fwiyPu82Djn2Hfg7y2ND2XcnZH"
+    assert BLOOM_FEE_WALLET.text() == "7HeD6sLLqAnKVRuSfc1Ko3BSPMNKWgGTiWLKXJF31vKM"
+    assert NOVA_FEE_WALLET.text() == "noVakKQGTTjpHARvecAUbVnc85AatCLm3ijDFk8JXZB"
+}
+
+test "flat decoy fee filter rejects 1, 1000, and non-proportional 101000 lamports" {
+    assert is_flat_decoy_fee(1, 1_000_000_000)
+    assert is_flat_decoy_fee(1_000, 1_000_000_000)
+    assert is_flat_decoy_fee(101_000, 1_000_000_000)
+    assert !is_real_terminal_fee(1, 1_000_000_000)
+    assert !is_real_terminal_fee(1_000, 1_000_000_000)
+    assert !is_real_terminal_fee(101_000, 1_000_000_000)
+    assert !is_real_terminal_fee(500_000, 1_000_000_000)
+    assert is_real_terminal_fee(8_500_000, 1_000_000_000)
+    assert is_real_terminal_fee(10_000_000, 1_000_000_000)
+    assert !is_flat_decoy_fee(101_000, 10_100_000)
+    assert is_real_terminal_fee(101_000, 10_100_000)
+    assert is_real_terminal_fee(10_000, 1_000_000)
+}
+
+test "honest Axiom router execution + fee wallet is clean without false masking" {
+    let trader = who(1)
+    let mint = who(2)
+    let axiom_fee = key("7LCZckF6XXGQ1hDY6HFXBKWAtiUgL9QY5vj1C4Bn1Qjj")
+    let held: Vec<Held> = [
+        make_held(trader, 2_000_000_000, 990_000_000),
+        make_held(AXIOM_ROUTER_PROGRAM, 1_000_000, 1_000_000),
+        make_held(PUMP, 1_000_000, 1_000_000),
+        make_held(axiom_fee, 50_000_000, 59_500_000),
+    ]
+    let trace: Vec<Traced> = [
+        Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [] },
+        Traced { program: 2, height: 1, caller: 0, roles: [], data: [] },
+    ]
+    let events: Vec<Event> = [fake_swap_event(mint, trader, 1_000_000_000)]
+    let r = make_run(move held, move trace, move events)
+    let t = make_tx([trader, AXIOM_ROUTER_PROGRAM, PUMP, axiom_fee])
+    let o = classify_run(r, t, [])
+    assert o == TradeOrigin { real: ORIGIN_AXIOM, masked: ORIGIN_NONE, kind: MASK_NONE }
+}
+
+test "honest GMGN proportional fee via Jupiter aggregator does NOT trigger false conflict" {
+    let trader = who(3)
+    let mint = who(4)
+    let gmgn_fee = key("BB5dnY55FXS1e1NXqZDwCzgdYJdMCj3B92PU6Q5Fb6DT")
+    let held: Vec<Held> = [
+        make_held(trader, 5_000_000_000, 3_990_000_000),
+        make_held(JUPITER_V6_PROGRAM, 1_000_000, 1_000_000),
+        make_held(PUMP, 1_000_000, 1_000_000),
+        make_held(gmgn_fee, 10_000_000, 20_000_000),
+    ]
+    let trace: Vec<Traced> = [
+        Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [] },
+        Traced { program: 2, height: 1, caller: 0, roles: [], data: [] },
+    ]
+    let events: Vec<Event> = [fake_swap_event(mint, trader, 1_000_000_000)]
+    let r = make_run(move held, move trace, move events)
+    let t = make_tx([trader, JUPITER_V6_PROGRAM, PUMP, gmgn_fee])
+    let o = classify_run(r, t, [])
+    assert o == TradeOrigin { real: ORIGIN_GMGN, masked: ORIGIN_NONE, kind: MASK_NONE }
+}
+
+test "catches Bloom router masking as Photon with 101000-lamport flat decoy fee" {
+    let trader = who(5)
+    let mint = who(6)
+    let held: Vec<Held> = [
+        make_held(trader, 5_000_000_000, 3_989_899_000),
+        make_held(BLOOM_ROUTER_PROGRAM, 1_000_000, 1_000_000),
+        make_held(PUMP, 1_000_000, 1_000_000),
+        make_held(BLOOM_FEE_WALLET, 10_000_000, 20_000_000),
+        make_held(PHOTON_FEE_WALLET, 10_000_000, 10_101_000),
+    ]
+    let trace: Vec<Traced> = [
+        Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [] },
+        Traced { program: 2, height: 1, caller: 0, roles: [], data: [] },
+    ]
+    let events: Vec<Event> = [fake_swap_event(mint, trader, 1_000_000_000)]
+    let r = make_run(move held, move trace, move events)
+    let t = make_tx([trader, BLOOM_ROUTER_PROGRAM, PUMP, BLOOM_FEE_WALLET, PHOTON_FEE_WALLET])
+    let o = classify_run(r, t, [])
+    assert o == TradeOrigin { real: ORIGIN_BLOOM, masked: ORIGIN_PHOTON, kind: MASK_DUST_FEE }
+}
+
+test "catches direct swap spoofing GMGN via 1-lamport transfer as Custom Bot masked as GMGN" {
+    let trader = who(7)
+    let mint = who(8)
+    let gmgn_fee = key("BB5dnY55FXS1e1NXqZDwCzgdYJdMCj3B92PU6Q5Fb6DT")
+    let held: Vec<Held> = [
+        make_held(trader, 5_000_000_000, 3_999_999_999),
+        make_held(PUMP, 1_000_000, 1_000_000),
+        make_held(gmgn_fee, 10_000_000, 10_000_001),
+    ]
+    let trace: Vec<Traced> = [
+        Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [] },
+    ]
+    let events: Vec<Event> = [fake_swap_event(mint, trader, 1_000_000_000)]
+    let r = make_run(move held, move trace, move events)
+    let t = make_tx([trader, PUMP, gmgn_fee])
+    let o = classify_run(r, t, [])
+    assert o == TradeOrigin { real: ORIGIN_CUSTOM_BOT, masked: ORIGIN_GMGN, kind: MASK_DUST_FEE }
+}
+
+test "catches unused Axiom router key injection with 0 lamports transferred" {
+    let trader = who(9)
+    let mint = who(10)
+    let held: Vec<Held> = [
+        make_held(trader, 5_000_000_000, 4_000_000_000),
+        make_held(PUMP, 1_000_000, 1_000_000),
+        make_held(AXIOM_ROUTER_PROGRAM, 1_000_000, 1_000_000),
+    ]
+    let trace: Vec<Traced> = [
+        Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [] },
+    ]
+    let events: Vec<Event> = [fake_swap_event(mint, trader, 1_000_000_000)]
+    let r = make_run(move held, move trace, move events)
+    let t = make_tx([trader, PUMP, AXIOM_ROUTER_PROGRAM])
+    let o = classify_run(r, t, [])
+    assert o == TradeOrigin { real: ORIGIN_CUSTOM_BOT, masked: ORIGIN_AXIOM, kind: MASK_UNUSED_KEY }
+}
+
+test "catches private sniper program wrapping pump.fun while spoofing Photon" {
+    let trader = who(11)
+    let mint = who(12)
+    let private_bot = who(99)
+    let held: Vec<Held> = [
+        make_held(trader, 5_000_000_000, 3_999_999_000),
+        make_held(private_bot, 1_000_000, 1_000_000),
+        make_held(PUMP, 1_000_000, 1_000_000),
+        make_held(PHOTON_FEE_WALLET, 10_000_000, 10_001_000),
+    ]
+    let trace: Vec<Traced> = [
+        Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [] },
+        Traced { program: 2, height: 1, caller: 0, roles: [], data: [] },
+    ]
+    let events: Vec<Event> = [fake_swap_event(mint, trader, 1_000_000_000)]
+    let r = make_run(move held, move trace, move events)
+    let t = make_tx([trader, private_bot, PUMP, PHOTON_FEE_WALLET])
+    let o = classify_run(r, t, [])
+    assert o == TradeOrigin { real: ORIGIN_CUSTOM_BOT, masked: ORIGIN_PHOTON, kind: MASK_CUSTOM_WRAPPER }
+}
+
+test "honest Blood Client memo is recognized, and rival terminal spoofing Blood memo is caught" {
+    let trader = who(13)
+    let mint = who(14)
+    let memo = key("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+    let held1: Vec<Held> = [
+        make_held(trader, 5_000_000_000, 4_000_000_000),
+        make_held(PUMP, 1_000_000, 1_000_000),
+        make_held(memo, 1_000_000, 1_000_000),
+    ]
+    let trace1: Vec<Traced> = [
+        Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [] },
+        Traced { program: 2, height: 0, caller: NO_PLACE, roles: [], data: b"blood".to_vec() },
+    ]
+    let events1: Vec<Event> = [fake_swap_event(mint, trader, 1_000_000_000)]
+    let r1 = make_run(move held1, move trace1, move events1)
+    let t1 = make_tx([trader, PUMP, memo])
+    assert classify_run(r1, t1, []) == TradeOrigin { real: ORIGIN_BLOOD, masked: ORIGIN_NONE, kind: MASK_NONE }
+
+    let trojan_fee = key("9yMwSPk9mrXSN7yDHUuZurAh1sjbJsfpUqjZ7SvVtdco")
+    let held2: Vec<Held> = [
+        make_held(trader, 5_000_000_000, 3_990_000_000),
+        make_held(PUMP, 1_000_000, 1_000_000),
+        make_held(memo, 1_000_000, 1_000_000),
+        make_held(trojan_fee, 10_000_000, 20_000_000),
+    ]
+    let trace2: Vec<Traced> = [
+        Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [] },
+        Traced { program: 2, height: 0, caller: NO_PLACE, roles: [], data: b"blood".to_vec() },
+    ]
+    let events2: Vec<Event> = [fake_swap_event(mint, trader, 1_000_000_000)]
+    let r2 = make_run(move held2, move trace2, move events2)
+    let t2 = make_tx([trader, PUMP, memo, trojan_fee])
+    assert classify_run(r2, t2, []) == TradeOrigin { real: ORIGIN_TROJAN, masked: ORIGIN_BLOOD, kind: MASK_SELF_DECOY }
+}
+
+test "WSOL fee payment to Phantom via OKX router resolves cleanly as Phantom" {
+    let trader = who(15)
+    let mint = who(16)
+    let phantom_fee = key("25mYnjJ2MXHZH6NvTTdA63JvjgRVcuiaj6MRiEQNs1Dq")
+    let held: Vec<Held> = [
+        make_held(trader, 5_000_000_000, 4_000_000_000),
+        make_held(OKX_DEX_PROGRAM, 1_000_000, 1_000_000),
+        make_held(PUMP, 1_000_000, 1_000_000),
+    ]
+    let trace: Vec<Traced> = [
+        Traced { program: 1, height: 0, caller: NO_PLACE, roles: [], data: [] },
+        Traced { program: 2, height: 1, caller: 0, roles: [], data: [] },
+    ]
+    let holdings: Vec<Holding> = [
+        Holding { account: who(50), mint: WRAPPED, owner: phantom_fee, before: 0, after: 8_500_000 },
+    ]
+    let events: Vec<Event> = [fake_swap_event(mint, trader, 1_000_000_000)]
+    let r = make_run(move held, move trace, move events)
+    let t = make_tx([trader, OKX_DEX_PROGRAM, PUMP])
+    assert classify_run(r, t, holdings) == TradeOrigin { real: ORIGIN_PHANTOM, masked: ORIGIN_NONE, kind: MASK_NONE }
+}
+
+test "v4 snapshot preserves trade origin and masking proof, v3 upgrades cleanly, and page_trades emits trailing fields" {
+    let l = calm_live()
+    let (mint, maker, fan) = (who(70), who(71), who(72))
+    l.market.births(l.bank.store, [birth(mint, maker)])
+    let origin = TradeOrigin { real: ORIGIN_BLOOM, masked: ORIGIN_PHOTON, kind: MASK_DUST_FEE }
+    l.market.hear_origin(l.bank.store, [deal_told(mint, fan, true, 1_000_000_000, 1_000_000_000_000, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))], [9; 64], origin)
+
+    let snap = l.market.snapshot()
+    assert std.bytes.load_u32_le(snap, 8) == 4
+    let .Some(restored) = Market.restore(snap, std.crypto.SipKey.from_bytes([7; 16])) else { assert false; return }
+    let p = restored.find(mint) ?? NO_PLACE
+    assert p != NO_PLACE && restored.coins[p].trades.len() == 1
+    let tr = restored.coins[p].trades[0]
+    assert tr.origin == ORIGIN_BLOOM && tr.masked == ORIGIN_PHOTON && tr.mask_kind == MASK_DUST_FEE
+
+    // Verify corrupted origin/mask bytes are rejected on restore.
+    // The 3 origin bytes sit immediately before transfers_len (4B) and venues_len (4B) = snap.len() - 11..snap.len() - 8.
+    let bad_origin = snap.clone()
+    bad_origin[snap.len() - 11] = ORIGIN_COUNT.to_u8()
+    assert Market.restore(bad_origin, std.crypto.SipKey.from_bytes([7; 16])) is .None
+
+    let bad_mask_kind = snap.clone()
+    bad_mask_kind[snap.len() - 9] = MASK_CUSTOM_WRAPPER + 1
+    assert Market.restore(bad_mask_kind, std.crypto.SipKey.from_bytes([7; 16])) is .None
+
+    // Verify genuine v3 snapshot (version=3, 89-byte trade without 3 trailing origin bytes) restores cleanly with zeros!
+    let v3_snap = Vec.with_capacity<u8>(snap.len() - 3)
+    for idx in 0..snap.len() - 11 { v3_snap.push(snap[idx]) }
+    for idx in snap.len() - 8..snap.len() { v3_snap.push(snap[idx]) }
+    patch_u32_le(mut v3_snap, 8, 3)
+    let .Some(from_v3) = Market.restore(v3_snap, std.crypto.SipKey.from_bytes([8; 16])) else { assert false; return }
+    let p3 = from_v3.find(mint) ?? NO_PLACE
+    assert p3 != NO_PLACE && from_v3.coins[p3].trades.len() == 1
+    assert from_v3.coins[p3].trades[0].origin == 0 && from_v3.coins[p3].trades[0].masked == 0 && from_v3.coins[p3].trades[0].mask_kind == 0
+
+    let page_bytes = restored.page(l.bank.store, std.bytes.of_str("/market/trades/${mint.text()}")) ?? []
+    let page = Vec.into_str(move page_bytes) ?? ""
+    assert page.contains("\"${fan.text()}\",7,3,1]")
+}
+
+test "classify_raw fallback parses SystemProgram.transfer and catches 101000 decoy on doubted txs" {
+    let trader = who(80)
+    let gmgn_fee = key("BB5dnY55FXS1e1NXqZDwCzgdYJdMCj3B92PU6Q5Fb6DT")
+    let keys: Vec<Key> = [trader, PUMP, SYSTEM, gmgn_fee, PHOTON_FEE_WALLET]
+    // raw holds: [0, 3] (accounts for GMGN transfer), [2u32, 10_000_000u64] (real fee),
+    //            [0, 4] (accounts for Photon decoy),  [2u32, 101_000u64]    (flat decoy)
+    let raw: Vec<u8> = []
+    raw.push(0); raw.push(3)
+    raw.push_u32_le(2); raw.push_u64_le(10_000_000)
+    raw.push(0); raw.push(4)
+    raw.push_u32_le(2); raw.push_u64_le(101_000)
+    let writable: Vec<bool> = [true, false, false, true, true]
+    let orders: Vec<Order> = [
+        Order { program: 1, accounts: 0, count: 0, data: 0, length: 0 },
+        Order { program: 2, accounts: 0, count: 2, data: 2, length: 12 },
+        Order { program: 2, accounts: 14, count: 2, data: 16, length: 12 },
+    ]
+    let t = Transaction {
+        kind: 0, signers: 1, keys: keys.clone(), writable: move writable, own: 5, orders: move orders, lendings: [], hash: SYSTEM,
+        terms: Terms { units: 200_000, heap: 32_768, loaded: 64_000_000, tip: 0 },
+    }
+    assert classify_raw(t, raw, keys) == TradeOrigin { real: ORIGIN_GMGN, masked: ORIGIN_PHOTON, kind: MASK_DUST_FEE }
+}

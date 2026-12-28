@@ -219,7 +219,7 @@ priv fn Live.step(mut l: Live, raw: [u8]) {
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
     if o.refusal is .Some(_) {
         if want_coin {
-            l.doubt(t, keys, writes, seal, blind)
+            l.doubt(t, raw, keys, writes, seal, blind)
         } else {
             l.venue_doubt(t, raw, keys, writes)
         }
@@ -229,8 +229,8 @@ priv fn Live.step(mut l: Live, raw: [u8]) {
     if o.doubt { l.count.doubted += 1 }
     l.market.births(l.bank.store, o.events)
     l.market.hold(o.holdings)
-    l.market.hear(l.bank.store, o.events, seal)
-    if want_venue { l.market.hear_venues(l.bank.store, keys, o.holdings, seal) }
+    l.market.hear_origin(l.bank.store, o.events, seal, o.origin)
+    if want_venue { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
 }
 
 /// Hands the clerk the next question, and takes what he brings.

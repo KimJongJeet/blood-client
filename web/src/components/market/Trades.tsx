@@ -9,13 +9,14 @@ import { type Trade, type Trades as Page, useTradesOf } from "@/lib/trades";
 import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
 import { Button } from "../Button";
 import { SolMark } from "../icons/BrandIcons";
+import { TerminalOriginMark } from "../icons/TerminalIcons";
 import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import styles from "./market.module.css";
 import { Look, Price, useNow } from "./parts";
 import { useWalletInspector, WalletTrigger } from "./WalletHoverCard";
 
 const COLUMNS =
-  "grid items-center gap-x-2 px-2.5 sm:px-3 xl:gap-x-3 xl:px-4 grid-cols-[34px_minmax(56px,0.85fr)_minmax(56px,0.85fr)_minmax(102px,1.25fr)_28px] md:grid-cols-[40px_38px_minmax(68px,1fr)_minmax(68px,1fr)_minmax(62px,0.85fr)_minmax(98px,1.15fr)_136px_28px] 2xl:grid-cols-[44px_40px_minmax(76px,1fr)_minmax(78px,1fr)_minmax(68px,0.85fr)_minmax(110px,1.15fr)_150px_30px]";
+  "grid items-center gap-x-2 px-2.5 sm:px-3 xl:gap-x-3 xl:px-4 grid-cols-[32px_minmax(54px,0.78fr)_minmax(52px,0.78fr)_minmax(112px,1.4fr)_26px] md:grid-cols-[44px_42px_minmax(68px,0.9fr)_minmax(68px,0.9fr)_minmax(62px,0.8fr)_minmax(98px,1.05fr)_minmax(168px,1.35fr)_30px] 2xl:grid-cols-[48px_46px_minmax(76px,0.9fr)_minmax(78px,0.9fr)_minmax(68px,0.8fr)_minmax(110px,1.05fr)_minmax(188px,1.35fr)_32px]";
 /** How long a trade counts as new. */
 const NEW_MS = 2_500;
 const BLANK = Array.from({ length: 14 }, (_, i) => i);
@@ -251,8 +252,8 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
               <SolMark size={11} className="inline-block shrink-0" />
               SOL
             </span>
-            <span className="text-right max-md:hidden">Price</span>
-            <span className="pl-1.5 md:pl-3">Wallet</span>
+            <span className="pr-2 text-right max-md:hidden">Price</span>
+            <span className="pl-2 md:pl-6">Wallet</span>
             <span />
           </div>
           {hasRows ? (
@@ -318,7 +319,7 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
 type WalletInspector = ReturnType<typeof useWalletInspector>;
 
 const Row = memo(function Row({
-  trade: { tx, at, buy, usd, sol, amount: coins, price: paid, trader, marks },
+  trade: { tx, at, buy, usd, sol, amount: coins, price: paid, trader, marks, origin, masked, maskKind },
   age,
   wide,
   fresh,
@@ -352,8 +353,14 @@ const Row = memo(function Row({
     feedMarks: marks,
     tradeUsd: usd,
   });
+  const isMaskedRow = Boolean(masked);
   return (
-    <li className={`relative border-b border-white/[0.06] ${fresh ? styles.fresh : ""}`} style={{ "--light": buy ? "rgb(70 201 136 / 0.42)" : "rgb(240 69 79 / 0.42)" } as React.CSSProperties}>
+    <li
+      className={`relative border-b border-white/[0.06] ${fresh ? styles.fresh : ""} ${
+        isMaskedRow ? "bg-amber-400/[0.035] shadow-[inset_2px_0_0_rgba(251,191,36,0.75)]" : ""
+      }`}
+      style={{ "--light": buy ? "rgb(70 201 136 / 0.42)" : "rgb(240 69 79 / 0.42)" } as React.CSSProperties}
+    >
       <span aria-hidden className={`absolute inset-y-0 left-0 ${buy ? "bg-up/[0.08]" : "bg-down/[0.09]"}`} style={{ width: `${wide}%` }} />
       <div className={`${COLUMNS} relative h-[32px] text-[13px] tabular-nums transition-colors hover:bg-white/[0.06]`}>
         <span title={new Date(at).toLocaleString("en-US")} className="text-white/60">{age}</span>
@@ -361,23 +368,34 @@ const Row = memo(function Row({
         <span className={`truncate text-right font-semibold ${tone}`}><span className="sr-only md:hidden">{buy ? "Buy" : "Sell"} </span>{dollars(usd)}</span>
         <span className="truncate text-right">{amount(coins)}</span>
         <span className="truncate text-right max-md:hidden">{amount(sol)}</span>
-        <span className={`whitespace-nowrap text-right max-md:hidden ${tone}`}><Price of={paid} /></span>
+        <span className={`whitespace-nowrap pr-2 text-right max-md:hidden ${tone}`}><Price of={paid} /></span>
         <WalletTrigger
           address={trader}
           tradeUsd={usd}
           feedMarks={marks}
-          className="flex min-w-0 items-center gap-1.5 pl-1.5 md:pl-3"
+          tradeOrigin={origin}
+          tradeMasked={masked}
+          tradeMaskKind={maskKind}
+          className="flex min-w-0 items-center gap-1.5 pl-2 md:pl-6"
         >
           <button
             type="button"
             onClick={() => onPick(trader)}
             aria-label={`Show only trades by ${trader}`}
-            className={`h-[26px] min-w-0 truncate rounded-[5px] text-left font-mono text-[12.5px] transition-colors hover:underline focus-visible:-outline-offset-2 ${
+            className={`h-[26px] min-w-0 truncate rounded-[5px] text-left font-mono text-[12px] md:text-[12.5px] transition-colors hover:underline focus-visible:-outline-offset-2 ${
               creator ? "font-semibold text-accent" : "text-white/85 hover:text-white"
             }`}
           >
-            {short(trader, 4)}
+            <span className="md:hidden">{short(trader, 3)}</span>
+            <span className="hidden md:inline">{short(trader, 4)}</span>
           </button>
+          <TerminalOriginMark
+            origin={origin}
+            masked={masked}
+            maskKind={maskKind}
+            size={13}
+            showSpoofGlyph={isMaskedRow}
+          />
           {roles.length > 0 && <WalletRoleIcons roles={roles} max={2} size={13} />}
         </WalletTrigger>
         <span className="flex justify-end [&_a]:size-7 [&_a]:rounded-[6px]">
