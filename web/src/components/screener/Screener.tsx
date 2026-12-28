@@ -16,6 +16,7 @@ import { Chips, Filters, NONE } from "./Filters";
 import { anyLine, type Line, ourLine, pick, starLine, steady } from "./lines";
 import { QuickBuyControl, QuickBuyToast } from "./QuickBuy";
 import { HIGH, HIGH_SMALL, Row, SmallRow, TINT } from "./Row";
+import { nextSort } from "./sort-cycle";
 import { Strip } from "./Strip";
 import { Ticker, TICKER } from "./Ticker";
 import { isFiltered, isOurs, orderOf, type Sort, type Tab, TABS, useView, type View } from "./view";
@@ -95,7 +96,8 @@ export function Screener() {
   const One = wide ? Row : SmallRow;
   const heads = ours ? GRID : THEIR_GRID;
   const marketCols = useMemo(() => marketColumns(frame, drawn), [frame, drawn]);
-  const sortBy = (sort: Sort) => change(order?.sort === sort ? { sort, up: !order.up } : { sort, up: sort === "age" });
+  const defaultOrder = orderOf({ ...view, sort: null, up: false });
+  const sortBy = (sort: Sort) => change(nextSort(view, defaultOrder, sort));
   const open = (nextTab: Tab) => {
     change({ tab: nextTab, sort: null, up: false });
     setRoom(ROOM);
