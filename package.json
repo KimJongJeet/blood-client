@@ -1,0 +1,17 @@
+{
+  "name": "blood-client",
+  "version": "0.1.0",
+  "description": "A Solana client written in Blood: it reads every block without an RPC and checks every signature",
+  "homepage": "https://bloodclient.app",
+  "repository": "github:blood-client/blood-client",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "play": "node scripts/play.mjs",
+    "test": "node scripts/blood.mjs test",
+    "check": "node scripts/blood.mjs check",
+    "lint": "node scripts/blood.mjs lint",
+    "amm": "node scripts/amm.mjs"
+  }
+}

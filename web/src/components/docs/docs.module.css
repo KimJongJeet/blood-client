@@ -1,0 +1,63 @@
+/* A drop that runs along a vein. Without motion it rests halfway. */
+.drop {
+  offset-distance: 50%;
+  offset-rotate: 0deg;
+  animation: run var(--time, 2.6s) linear var(--wait, 0s) infinite;
+}
+@keyframes run {
+  0% {
+    offset-distance: 0%;
+    opacity: 0;
+  }
+  10%,
+  90% {
+    opacity: 1;
+  }
+  100% {
+    offset-distance: 100%;
+    opacity: 0;
+  }
+}
+
+/* The code of a chapter: Shiki brings its own colours, we bring the letters. */
+.code :global(pre) {
+  background: transparent !important;
+}
+.code :global(code) {
+  font-family: var(--font-bytes), monospace;
+}
+
+/* A slider in the site's own form: a vein with a drop on it. */
+.vein {
+  appearance: none;
+  height: 44px;
+  background: transparent;
+  cursor: grab;
+}
+.vein::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, #d3202b var(--at), rgb(255 255 255 / 0.16) var(--at));
+}
+.vein::-moz-range-track {
+  height: 6px;
+  border-radius: 3px;
+  background: linear-gradient(to right, #d3202b var(--at), rgb(255 255 255 / 0.16) var(--at));
+}
+.vein::-webkit-slider-thumb {
+  appearance: none;
+  margin-top: -11px;
+  width: 28px;
+  height: 28px;
+  border: 6px solid #d3202b;
+  border-radius: 50%;
+  background: #fff;
+}
+.vein::-moz-range-thumb {
+  width: 28px;
+  height: 28px;
+  box-sizing: border-box;
+  border: 6px solid #d3202b;
+  border-radius: 50%;
+  background: #fff;
+}

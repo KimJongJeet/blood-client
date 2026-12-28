@@ -1,0 +1,65 @@
+/// The time of day, set by a time server. The clock of a PC is easily half a second off, and every block
+/// would look that much fresher or older than it is.
+namespace bloodclient
+
+/// `off_ms` is how far the clock of this machine is behind. `token` stands in the question that is still
+/// open, all zeros when there is none, and `sent_ms` is when it left.
+pub struct Watch {
+    server: Option<std.sys.SocketAddr>
+    token: [u8; 8]
+    sent_ms: u64
+    asked_ns: u64
+    off_ms: i64
+}
+
+pub const TIME_HOST: str = "time.cloudflare.com"
+pub const TIME_PORT: u16 = 123
+
+/// How often we ask, and how soon again when no answer came.
+priv const ASK_NS: u64 = 600_000_000_000
+priv const ASK_AGAIN_NS: u64 = 3_000_000_000
+
+/// Time servers count from 1900, everybody else from 1970.
+priv const SINCE_1900_S: u64 = 2_208_988_800
+
+pub fn Watch.new(server: Option<std.sys.SocketAddr>) -> Watch { Watch { server, token: [0; 8], sent_ms: 0, asked_ns: 0, off_ms: 0 } }
+
+/// The question, when it is time for one. `token` is eight random bytes that the answer has to repeat.
+pub fn Watch.ask(mut w: Watch, token: [u8; 8], now: Now) -> Option<Letter> {
+    let to = w.server?
+    let pause = if w.token == [0u8; 8] { ASK_NS } else { ASK_AGAIN_NS }
+    if w.asked_ns > 0 && now.ns - w.asked_ns < pause { return .None }
+    w.token = token
+    w.sent_ms = now.ms
+    w.asked_ns = now.ns
+    let body = std.bytes.Bytes.with_capacity(48)
+    // The fourth version of the protocol, from a client. The rest may stay empty.
+    body.push_byte(0x23)
+    for _ in 1..40 { body.push_byte(0) }
+    body.push_bytes(token)
+    .Some(Letter { to, body: move body })
+}
+
+/// Takes in the answer. The road there and back counts half each way.
+pub fn Watch.hear(mut w: Watch, packet: [u8], now: Now) {
+    if packet.len() != 48 || packet[0] & 7 != 4 || packet[1] == 0 || packet[1] > 15 || w.token == [0u8; 8] { return }
+    for i in 0..8 {
+        if packet[24 + i] != w.token[i] { return }
+    }
+    let .Some(came) = read_time(packet, 32) else { return }
+    let .Some(went) = read_time(packet, 40) else { return }
+    w.token = [0; 8]
+    w.off_ms += (came.to_i64() - w.sent_ms.to_i64() + went.to_i64() - now.ms.to_i64()) / 2
+}
+
+/// Seconds since 1900 and a fraction of one, as milliseconds since 1970.
+priv fn read_time(packet: [u8], at: u64) -> Option<u64> requires packet.len >= 48 && at <= 40 {
+    let seconds: u64 = 0
+    let part: u64 = 0
+    for i in 0..4 {
+        seconds = (seconds << 8) | packet[at + i].to_u64()
+        part = (part << 8) | packet[at + 4 + i].to_u64()
+    }
+    if seconds <= SINCE_1900_S { return .None }
+    .Some((seconds - SINCE_1900_S) * 1000 + ((part * 1000) >> 32))
+}

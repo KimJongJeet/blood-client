@@ -1,0 +1,103 @@
+namespace plasmamm
+
+/// Numbers of every size, the same for the same seed.
+priv struct Dice { x: u64 }
+
+@overflow(wrap)
+pub fn Dice.next(mut d: Dice) -> u64 {
+    d.x = d.x ^ (d.x << 13)
+    d.x = d.x ^ (d.x >> 7)
+    d.x = d.x ^ (d.x << 17)
+    d.x
+}
+
+pub fn Dice.any(mut d: Dice) -> u64 {
+    let shift = d.next() % 64
+    let n = d.next() >> shift
+    if n == 0 { 1 } else { n }
+}
+
+/// a / b >= c / d, without dividing.
+priv fn ratio_holds(a: u64, b: u64, c: u64, d: u64) -> bool { multiply(a, d).at_least(multiply(c, b)) }
+
+test "a product is made of the right halves" {
+    assert multiply(0, std.u64.MAX) == Wide { high: 0, low: 0 }
+    assert multiply(std.u64.MAX, std.u64.MAX) == Wide { high: std.u64.MAX - 1, low: 1 }
+    assert multiply(1 << 32, 1 << 32) == Wide { high: 1, low: 0 }
+    assert multiply(0xffff_ffff, 0xffff_ffff) == Wide { high: 0, low: 0xffff_fffe_0000_0001 }
+    assert multiply(12_345_678_901_234_567_890, 9_876_543_210_987_654_321) == Wide { high: 6_609_981_178_781_634_653, low: 133_124_662_968_603_442 }
+}
+
+test "dividing undoes multiplying" (seed: u64) {
+    let d = Dice { x: seed + 1 }
+    for _ in 0..20_000u64 {
+        let (a, b) = (d.any(), d.any())
+        let rest = d.next() % b
+        let product = multiply(a, b)
+        let low = product.low.wrapping_add(rest)
+        let n = Wide { high: product.high + (if low < rest { 1 } else { 0 }), low }
+        assert n.divide(b) == (a, rest)
+        assert product.divide(b) == (a, 0)
+    }
+}
+
+test "a root is the last number whose square fits" (seed: u64) {
+    let d = Dice { x: seed + 1 }
+    assert Wide { high: 0, low: 0 }.root() == 0
+    assert Wide { high: std.u64.MAX, low: std.u64.MAX }.root() == std.u64.MAX
+    for _ in 0..2_000u64 {
+        let n = Wide { high: d.any(), low: d.next() }
+        let root = n.root()
+        assert n.at_least(multiply(root, root))
+        assert root == std.u64.MAX || !n.at_least(multiply(root + 1, root + 1))
+        assert multiply(root, root).root() == root
+    }
+}
+
+test "a swap never takes from the shares" (seed: u64) {
+    let d = Dice { x: seed + 1 }
+    let done: u64 = 0
+    for _ in 0..20_000u64 {
+        let (amount, has_in, has_out) = (d.any(), d.any(), d.any())
+        let fee = d.next() % FEE_MAX + 1
+        let t = try { trade(amount, has_in, has_out, fee)? } catch { _ => continue }
+        done += 1
+        assert t.out < has_out && t.owed <= t.fee && t.fee < amount
+        assert multiply(has_in + (amount - t.fee), has_out - t.out).at_least(multiply(has_in, has_out))
+        // One more would be too much.
+        assert !multiply(has_in + (amount - t.fee), has_out - t.out - 1).at_least(multiply(has_in, has_out))
+        // Going back at once never pays.
+        if amount - t.owed > std.u64.MAX - has_in { continue }
+        let back = try { trade(t.out, has_out - t.out, has_in + (amount - t.owed), fee)? } catch { _ => continue }
+        assert back.out <= amount
+    }
+    assert done > 2_000
+}
+
+test "a deposit costs at least what its shares are worth" (seed: u64) {
+    let d = Dice { x: seed + 1 }
+    let done: u64 = 0
+    for _ in 0..20_000u64 {
+        let (has_a, has_b) = (d.any() >> 1, d.any() >> 1)
+        let opened = try { first_stake(has_a, has_b)? } catch { _ => continue }
+        let all = opened.shares
+        let (most_a, most_b) = (d.any(), d.any())
+        let s = try { stake(most_a, most_b, has_a, has_b, all)? } catch { _ => continue }
+        if s.a > std.u64.MAX - has_a || s.b > std.u64.MAX - has_b || s.shares > std.u64.MAX - all { continue }
+        done += 1
+        assert s.a <= most_a && s.b <= most_b && s.a > 0 && s.b > 0
+        assert ratio_holds(has_a + s.a, all + s.shares, has_a, all) && ratio_holds(has_b + s.b, all + s.shares, has_b, all)
+        let back = try { worth(s.shares, has_a + s.a, has_b + s.b, all + s.shares)? } catch { _ => continue }
+        assert back.a <= s.a && back.b <= s.b
+        assert ratio_holds(has_a + s.a - back.a, all, has_a, all) && ratio_holds(has_b + s.b - back.b, all, has_b, all)
+    }
+    assert done > 2_000
+}
+
+test "the locked shares stay" {
+    let all: u64 = 1_000_000
+    assert try { worth(all - LOCKED, 500, 900, all)?.a == 499 } catch { _ => false }
+    assert try { let _ = worth(all - LOCKED + 1, 500, 900, all)?; false } catch { f => f == .TooMuch }
+    assert try { let _ = first_stake(1_000, 1_000)?; false } catch { f => f == .TooLittle }
+    assert try { first_stake(1_001, 1_001)?.shares == 1_001 } catch { _ => false }
+}

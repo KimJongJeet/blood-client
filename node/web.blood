@@ -1,0 +1,139 @@
+/// The smallest HTTP/1.1 server that can hand out a few JSON pages. Every connection gets one answer
+/// and is closed.
+namespace bloodclient
+
+/// The pages as they were last rendered. The one of a single coin is made when somebody asks for it.
+pub struct Pages {
+    live: Vec<u8>
+    nodes: Vec<u8>
+    coins: Vec<u8>
+}
+
+/// One open connection.
+pub struct Caller {
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    sent: u64
+    since_ns: u64
+}
+
+/// The open connections by descriptor. Descriptors come from the kernel, not from strangers.
+pub struct Desk {
+    callers: Map<i32, Caller>
+}
+
+pub const LISTENER: u64 = 1
+pub const GOSSIP: u64 = 2
+pub const REPAIR: u64 = 3
+priv const FIRST_CALLER: u64 = 16
+
+priv const REQUEST_MAX: u64 = 4096
+priv const CALLERS_MAX: u64 = 512
+priv const CALLER_NS: u64 = 10_000_000_000
+
+/// The whole answer to `request`, headers included.
+pub fn answer(request: [u8], pages: Pages, coins: Coins, now: Now) -> std.bytes.Bytes {
+    if !request.starts_with(b"GET ") { return page("405 Method Not Allowed", b"{}") }
+    let end = std.bytes.find_byte(request, 4, request.len(), ' ')
+    let path = request[4..std.bytes.find_byte(request, 4, end, '?')]
+    if path.eq(b"/live") { return page("200 OK", pages.live) }
+    if path.eq(b"/nodes") { return page("200 OK", pages.nodes) }
+    if path.eq(b"/coins") { return page("200 OK", pages.coins) }
+    if path.starts_with(b"/coin/") {
+        if render_coin(coins, path[6..path.len()], now) is .Some(body) { return page("200 OK", body) }
+    }
+    page("404 Not Found", b"{}")
+}
+
+priv fn page(status: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
+    out.push_str("Cache-Control: public, max-age=1\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Accepts whoever is waiting.
+pub fn Desk.welcome(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, now: Now) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let next: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(listener)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
+                let watched = d.callers.len() < CALLERS_MAX && try {
+                    std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if watched {
+                    d.callers.insert(fd, Caller { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, since_ns: now.ns })
+                } else {
+                    close_raw(fd)
+                }
+            },
+        }
+    }
+}
+
+/// Reads or writes as far as the socket allows, and hangs up when the answer is out.
+pub fn Desk.serve(mut d: Desk, mut poll: std.sys.Poller, token: u64, pages: Pages, coins: Coins, now: Now) needs { std.sys.Net, std.sys.Poll } {
+    let fd = (token - FIRST_CALLER).to_i32()
+    let .Some(caller) = d.callers.remove(fd) else { return }
+    if step(fd, mut caller, mut poll, pages, coins, now) {
+        d.callers.insert(fd, move caller)
+    } else {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_raw(fd)
+    }
+}
+
+/// Moves one connection forward. Answers whether it stays open.
+priv fn step(fd: i32, mut caller: Caller, mut poll: std.sys.Poller, pages: Pages, coins: Coins, now: Now) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let f = std.os.from_raw(fd)
+    let open = try {
+        if caller.outbox.is_empty() {
+            let got = std.sys.Net.recv_upto(f, mut caller.inbox, REQUEST_MAX)?
+            let whole = std.bytes.find(caller.inbox, 0, caller.inbox.len(), b"\r\n\r\n") < caller.inbox.len()
+            if whole { caller.outbox = answer(caller.inbox, pages, coins, now) }
+            if !whole && (got == 0 || caller.inbox.len() >= REQUEST_MAX) { fail std.sys.io(.Invalid, "request") }
+        }
+        while caller.sent < caller.outbox.len() {
+            caller.sent += std.sys.Net.send_from(f, caller.outbox, caller.sent)?
+        }
+        caller.outbox.is_empty()
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .WouldBlock,
+    }
+    let _ = std.os.into_raw(move f)
+    if open && !caller.outbox.is_empty() {
+        let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
+        return try {
+            std.sys.Poll.modify(mut poll, fd, token, std.sys.Interest.of(.Writable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    open
+}
+
+/// Hangs up on callers that take too long.
+pub fn Desk.sweep(mut d: Desk, mut poll: std.sys.Poller, now: Now) needs { std.sys.Net, std.sys.Poll } {
+    for fd in d.callers.keys() {
+        let .Some(caller) = d.callers.get_view(fd) else { continue }
+        if now.ns - caller.since_ns < CALLER_NS { continue }
+        let _ = d.callers.remove(fd)
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_raw(fd)
+    }
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}

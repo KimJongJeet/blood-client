@@ -1,0 +1,63 @@
+/// What a pull request asks for: one part of all record hashes, minus the ones we already hold.
+namespace bloodclient
+
+/// Hash space is cut into 64 parts. Solana refuses a request that covers more than one of them.
+pub const PART_BITS: u32 = 6
+pub const PARTS: u64 = 64
+
+priv const WORDS: u64 = 116
+priv const BITS: u64 = 7424
+
+/// A Bloom filter over record hashes. A peer sends the records of `part` that are not in it.
+pub struct Filter {
+    keys: [u64; 8]
+    words: [u64; 116]
+    set: u64
+    part: u64
+}
+
+/// An empty filter with fresh hash keys, so a record hidden by chance this time shows up next time.
+pub fn Filter.new(mut rng: std.rand.Rng, part: u64) -> Filter requires part < PARTS {
+    let keys: [u64; 8] = [0; 8]
+    for i in 0..8 { keys[i] = rng.next() }
+    Filter { keys, words: [0; 116], set: 0, part }
+}
+
+/// The part a record hash belongs to: the top bits of its first word.
+pub fn part_of(hash: [u8; 32]) -> u64 { std.bytes.load_u64_le(hash, 0) >> (64 - PART_BITS) }
+
+/// FNV-1a that starts from `key`.
+@overflow(wrap)
+pub fn fnv(key: u64, bytes: [u8]) -> u64 {
+    let h = key
+    for b in bytes {
+        h ^= b.to_u64()
+        h *= 0x100000001b3
+    }
+    h
+}
+
+/// Marks a record as one we hold.
+pub fn Filter.add(mut f: Filter, hash: [u8; 32]) {
+    for i in 0..8 {
+        let at = fnv(f.keys[i], hash) % BITS
+        let bit = 1u64 << (at & 63)
+        if (f.words[at >> 6] & bit) == 0 {
+            f.words[at >> 6] |= bit
+            f.set += 1
+        }
+    }
+}
+
+/// Writes the filter as Solana's `CrdsFilter`.
+pub fn Filter.push(f: Filter, mut out: std.bytes.Bytes) {
+    out.push_u64_le(8)
+    for key in f.keys { out.push_u64_le(key) }
+    out.push_byte(1)
+    out.push_u64_le(WORDS)
+    for word in f.words { out.push_u64_le(word) }
+    out.push_u64_le(BITS)
+    out.push_u64_le(f.set)
+    out.push_u64_le((f.part << (64 - PART_BITS)) | (std.u64.MAX >> PART_BITS))
+    out.push_u32_le(PART_BITS)
+}

@@ -1,0 +1,284 @@
+/// The node's state as JSON, for the site. Rendered once a second and served as is, so a crowd costs
+/// no more than one reader. IP addresses never go in.
+namespace bloodclient
+
+/// What a client number stands for, from Solana's own list.
+pub fn client_name(id: u16) -> str {
+    match id {
+        0 => "Solana Labs",
+        1 => "Jito",
+        2 => "Frankendancer",
+        3 => "Agave",
+        4 => "Paladin",
+        5 => "Firedancer",
+        6 => "BAM",
+        7 => "Sig",
+        8 => "Rakurai",
+        9 => "Harmonic Firedancer",
+        10 => "Harmonic Agave",
+        11 => "Harmonic Frankendancer",
+        12 => "FireBAM",
+        13 => "Raiku",
+        CLIENT_ID => "Blood Client",
+        _ => "Other",
+    }
+}
+
+pub fn Version.text(v: Version) -> str {
+    match v.stage {
+        .Stable => "${v.major}.${v.minor}.${v.patch}",
+        .Candidate => "${v.major}.${v.minor}.0-rc.${v.patch}",
+        .Beta => "${v.major}.${v.minor}.0-beta.${v.patch}",
+        .Alpha => "${v.major}.${v.minor}.0-alpha.${v.patch}",
+    }
+}
+
+/// How many items share a key, most common first.
+@derive(Copy)
+pub struct Tally {
+    key: u64
+    count: u64
+}
+
+/// Counts equal keys. Sorting first keeps the cost flat no matter which keys strangers pick.
+pub fn tally(mut keys: Vec<u64>) -> Vec<Tally> {
+    keys.sort_u64()
+    let out: Vec<Tally> = []
+    for key in keys {
+        let last = out.len()
+        if last > 0 && out[last - 1].key == key {
+            out[last - 1].count += 1
+        } else {
+            out.push(Tally { key, count: 1 })
+        }
+    }
+    out.sort_by { a, b => b.count.cmp(a.count) }
+    out
+}
+
+/// A round trip in milliseconds, as finely as it means something: 0.34, 3.4, 34. Only a node that
+/// never answered has 0.
+priv fn push_trip(mut out: std.bytes.Bytes, us: u64) {
+    let hundredths = if us == 0 { 0 } else { std.num.max(us / 10, 1) }
+    out.push_u64(hundredths / 100)
+    if us == 0 || us >= 10_000 { return }
+    out.push_byte('.')
+    out.push_u64(hundredths / 10 % 10)
+    if us < 1000 { out.push_u64(hundredths % 10) }
+}
+
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, name: str, value: u64) {
+    push_name(mut out, name)
+    out.push_u64(value)
+}
+
+/// The page that changes every second.
+pub fn render_live(mut c: Client, l: Ledger, now: Now) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16384)
+    out.push_str("{\"me\":\"")
+    out.push_str(base58(c.me.key))
+    out.push_byte('"')
+    push_number(mut out, "at", now.ms)
+    push_number(mut out, "up", (now.ns - c.born_ns) / SECOND_NS)
+    push_number(mut out, "nodes", c.roster.nodes.len())
+    push_number(mut out, "slot", c.roster.slot())
+    push_number(mut out, "packets", c.stats.packets)
+    push_number(mut out, "bytes", c.stats.bytes)
+    push_number(mut out, "sent", c.stats.sent)
+    push_number(mut out, "records", c.stats.records)
+    push_number(mut out, "verified", c.stats.verified)
+    push_number(mut out, "rejected", c.stats.rejected)
+    push_number(mut out, "pongs", c.stats.pongs)
+    push_answering(mut out, c, now)
+    push_name(mut out, "rate")
+    out.push_byte('[')
+    for i in 0..c.rate.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(c.rate[i])
+    }
+    out.push_byte(']')
+    push_beats(mut out, c.beats)
+    c.beats.clear()
+    push_clients(mut out, c.roster)
+    push_versions(mut out, c.roster)
+    push_sample(mut out, c.sample)
+    push_table(mut out, l.table)
+    push_lane(mut out, l.lane)
+    push_past(mut out, l)
+    out.push_byte('}')
+    out.into_vec()
+}
+
+/// How many nodes answered a ping in the last five minutes, and the middle round trip.
+priv fn push_answering(mut out: std.bytes.Bytes, c: Client, now: Now) {
+    let trips: Vec<u64> = []
+    for node in c.roster.nodes {
+        if node.beat_ms + 300_000 > now.ms { trips.push(node.rtt_us) }
+    }
+    push_number(mut out, "answering", trips.len())
+    trips.sort_u64()
+    push_name(mut out, "rtt")
+    push_trip(mut out, if trips.is_empty() { 0 } else { trips[trips.len() / 2] })
+}
+
+/// The pongs since the last page: node id and round trip in milliseconds.
+priv fn push_beats(mut out: std.bytes.Bytes, beats: Vec<Beat>) {
+    push_name(mut out, "beats")
+    out.push_byte('[')
+    for i in 0..beats.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        out.push_u64(beats[i].id)
+        out.push_byte(',')
+        push_trip(mut out, beats[i].rtt_us)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+/// Which clients the network runs, most common first.
+priv fn push_clients(mut out: std.bytes.Bytes, roster: Roster) {
+    let keys: Vec<u64> = Vec.with_capacity(roster.nodes.len())
+    for node in roster.nodes {
+        let id = node.contact.version.client
+        keys.push(if client_name(id) == "Other" { 65535 } else { id.to_u64() })
+    }
+    push_name(mut out, "clients")
+    out.push_byte('[')
+    let rows = tally(mut keys)
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        out.push_u64(rows[i].key)
+        out.push_str(",\"")
+        out.push_str(client_name(rows[i].key.to_u16()))
+        out.push_str("\",")
+        out.push_u64(rows[i].count)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+/// The ten most common releases.
+priv fn push_versions(mut out: std.bytes.Bytes, roster: Roster) {
+    let keys: Vec<u64> = Vec.with_capacity(roster.nodes.len())
+    for node in roster.nodes {
+        let v = node.contact.version
+        let stage: u64 = match v.stage { .Stable => 0, .Candidate => 1, .Beta => 2, .Alpha => 3 }
+        keys.push((v.major.to_u64() << 34) | (v.minor.to_u64() << 18) | (v.patch.to_u64() << 2) | stage)
+    }
+    push_name(mut out, "versions")
+    out.push_byte('[')
+    let rows = tally(mut keys)
+    for i in 0..std.num.min(rows.len(), 10) {
+        let key = rows[i].key
+        let stage: Stage = match key & 3 { 0 => .Stable, 1 => .Candidate, 2 => .Beta, _ => .Alpha }
+        let version = Version {
+            major: (key >> 34).to_u16()
+            minor: ((key >> 18) & 0xffff).to_u16()
+            patch: ((key >> 2) & 0xffff).to_u16()
+            stage
+            commit: 0
+            feature_set: 0
+            client: 0
+        }
+        if i > 0 { out.push_byte(',') }
+        out.push_str("[\"")
+        out.push_str(version.text())
+        out.push_str("\",")
+        out.push_u64(rows[i].count)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+/// The last verified contact record, cut into its fields. The address bytes are left blank.
+priv fn push_sample(mut out: std.bytes.Bytes, sample: Option<Sample>) {
+    push_name(mut out, "sample")
+    let .Some(s) = sample else { out.push_str("null"); return }
+    out.push_str("{\"node\":\"")
+    out.push_str(s.name)
+    out.push_str("\",\"fields\":[")
+    let cuts = cut_contact(s.bytes) ?? []
+    let from: u64 = 0
+    for i in 0..cuts.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("[\"")
+        out.push_str(cuts[i].name)
+        out.push_str("\",\"")
+        for at in from..cuts[i].end {
+            if cuts[i].name == "addresses" { out.push_str("--") } else { out.push_hex(s.bytes[at].to_u64(), 2, .Lower) }
+        }
+        out.push_str("\"]")
+        from = cuts[i].end
+    }
+    out.push_str("]}")
+}
+
+/// A named run of bytes that ends at `end`.
+pub struct Cut {
+    name: str
+    end: u64
+}
+
+/// Where each field of a signed contact record ends.
+pub fn cut_contact(record: [u8]) -> Option<Vec<Cut>> {
+    let r = std.bytes.Reader.new(record)
+    let cuts: Vec<Cut> = []
+    r.skip(64)?
+    cuts.push(Cut { name: "signature", end: r.pos() })
+    r.skip(4)?
+    cuts.push(Cut { name: "kind", end: r.pos() })
+    r.skip(32)?
+    cuts.push(Cut { name: "identity", end: r.pos() })
+    read_varint(mut r, 64)?
+    cuts.push(Cut { name: "wallclock", end: r.pos() })
+    r.skip(8)?
+    cuts.push(Cut { name: "started", end: r.pos() })
+    r.skip(2)?
+    cuts.push(Cut { name: "shred version", end: r.pos() })
+    read_version(mut r)?
+    cuts.push(Cut { name: "software", end: r.pos() })
+    for _ in 0..read_varint(mut r, 16)? { read_ip(mut r)? }
+    cuts.push(Cut { name: "addresses", end: r.pos() })
+    for _ in 0..read_varint(mut r, 16)? {
+        r.skip(2)?
+        read_varint(mut r, 16)?
+    }
+    cuts.push(Cut { name: "sockets", end: r.pos() })
+    if r.remaining() > 0 { cuts.push(Cut { name: "extensions", end: record.len() }) }
+    .Some(cuts)
+}
+
+/// The page with every node on it: id, name, client number, release, round trip, and whether it
+/// follows the chain.
+pub fn render_nodes(c: Client, now: Now) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + c.roster.nodes.len() * 80)
+    out.push_str("{\"at\":")
+    out.push_u64(now.ms)
+    out.push_str(",\"nodes\":[")
+    for i in 0..c.roster.nodes.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        out.push_u64(c.roster.nodes[i].id)
+        out.push_str(",\"")
+        out.push_str(c.roster.nodes[i].name)
+        out.push_str("\",")
+        out.push_u64(c.roster.nodes[i].contact.version.client.to_u64())
+        out.push_str(",\"")
+        out.push_str(c.roster.nodes[i].contact.version.text())
+        out.push_str("\",")
+        push_trip(mut out, c.roster.nodes[i].rtt_us)
+        out.push_byte(',')
+        out.push_byte(if c.roster.nodes[i].contact.has(SOCKET_TVU) { '1' } else { '0' })
+        out.push_byte(']')
+    }
+    out.push_str("]}")
+    out.into_vec()
+}

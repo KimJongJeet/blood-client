@@ -1,0 +1,141 @@
+/// The signed records inside gossip packets. A record does not say how long it is, so finding the
+/// next one means reading this one to its end.
+namespace bloodclient
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Vote, LowestSlot, EpochSlots, DuplicateShred, Snapshot, Contact }
+
+/// One record and where it lies in its packet: `start` is its signature, `start + 64` the bytes the
+/// signature covers, `end` the first byte after it. `slot` is the newest slot it names, or 0.
+@derive(Copy)
+pub struct Value {
+    kind: Kind
+    from: [u8; 32]
+    wallclock: u64
+    slot: u64
+    start: u64
+    end: u64
+    contact: Option<Contact>
+}
+
+priv const SIGNATURE: u64 = 64
+
+/// Solana refuses clocks and slots from here up, and so sums with them cannot overflow.
+priv const CLOCK_MAX: u64 = 1_000_000_000_000_000
+
+/// Reads the record at the cursor, or `.None` when it is cut short or of a kind the network retired.
+pub fn read_value(mut r: std.bytes.Reader) -> Option<Value> {
+    let start = r.pos()
+    r.skip(SIGNATURE)?
+    let value: Value = match r.u32_le()? {
+        1 => read_vote(mut r)?,
+        2 => read_lowest_slot(mut r)?,
+        5 => read_epoch_slots(mut r)?,
+        9 => read_duplicate_shred(mut r)?,
+        10 => read_snapshot(mut r)?,
+        11 => {
+            let c = read_contact(mut r)?
+            Value { kind: .Contact, from: c.key, wallclock: c.wallclock, slot: 0, start: 0, end: 0, contact: .Some(c) }
+        },
+        _ => return .None,
+    }
+    if value.wallclock >= CLOCK_MAX || value.slot >= CLOCK_MAX { return .None }
+    value.start = start
+    value.end = r.pos()
+    .Some(value)
+}
+
+/// Whether the key that `v` names signed these exact bytes.
+pub fn Value.is_signed(v: Value, packet: [u8]) -> bool {
+    let body = v.start + SIGNATURE
+    is_signed_by(v.from, packet[body..v.end], packet[v.start..body])
+}
+
+/// The name gossip gives a record: the SHA-256 of its signature and data.
+pub fn Value.hash(v: Value, packet: [u8]) -> [u8; 32] {
+    std.crypto.sha256(packet[v.start..v.end])
+}
+
+priv fn plain(kind: Kind, from: [u8; 32], wallclock: u64, slot: u64) -> Value {
+    Value { kind, from, wallclock, slot, start: 0, end: 0, contact: .None }
+}
+
+priv fn later(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// Skips a list written as a 64-bit count and then `size` bytes for each item.
+priv fn skip_list(mut r: std.bytes.Reader, size: u64) -> Option<()> {
+    let count = r.u64_le()?
+    if count > r.remaining() / size { return .None }
+    r.skip(count * size)
+}
+
+priv fn read_snapshot(mut r: std.bytes.Reader) -> Option<Value> {
+    let from = read_key(mut r)?
+    let slot = r.u64_le()?
+    r.skip(32)?
+    let count = r.u64_le()?
+    if count > r.remaining() / 40 { return .None }
+    for _ in 0..count {
+        slot = later(slot, r.u64_le()?)
+        r.skip(32)?
+    }
+    .Some(plain(.Snapshot, from, r.u64_le()?, slot))
+}
+
+priv fn read_lowest_slot(mut r: std.bytes.Reader) -> Option<Value> {
+    r.skip(1)?
+    let from = read_key(mut r)?
+    r.skip(8)?
+    let lowest = r.u64_le()?
+    skip_list(mut r, 8)?
+    if r.u64_le()? != 0 { return .None }
+    .Some(plain(.LowestSlot, from, r.u64_le()?, lowest))
+}
+
+priv fn read_epoch_slots(mut r: std.bytes.Reader) -> Option<Value> {
+    r.skip(1)?
+    let from = read_key(mut r)?
+    let slot: u64 = 0
+    let left = r.u64_le()?
+    while left > 0 {
+        let packed = r.u32_le()? == 0
+        slot = later(slot, r.u64_le()?)
+        r.skip(8)?
+        if packed {
+            skip_list(mut r, 1)?
+        } else {
+            if r.u8()? != 0 { skip_list(mut r, 1)? }
+            r.skip(8)?
+        }
+        left -= 1
+    }
+    .Some(plain(.EpochSlots, from, r.u64_le()?, slot))
+}
+
+priv fn read_duplicate_shred(mut r: std.bytes.Reader) -> Option<Value> {
+    r.skip(2)?
+    let from = read_key(mut r)?
+    let wallclock = r.u64_le()?
+    let slot = r.u64_le()?
+    r.skip(7)?
+    skip_list(mut r, 1)?
+    .Some(plain(.DuplicateShred, from, wallclock, slot))
+}
+
+/// A vote carries the whole vote transaction.
+priv fn read_vote(mut r: std.bytes.Reader) -> Option<Value> {
+    r.skip(1)?
+    let from = read_key(mut r)?
+    let signatures = read_varint(mut r, 16)?
+    r.skip(signatures * SIGNATURE + 3)?
+    let keys = read_varint(mut r, 16)?
+    r.skip(keys * 32 + 32)?
+    for _ in 0..read_varint(mut r, 16)? {
+        r.skip(1)?
+        let accounts = read_varint(mut r, 16)?
+        r.skip(accounts)?
+        let size = read_varint(mut r, 16)?
+        r.skip(size)?
+    }
+    .Some(plain(.Vote, from, r.u64_le()?, 0))
+}

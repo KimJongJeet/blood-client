@@ -1,0 +1,65 @@
+{
+ "holders": [
+  {
+   "address": "CumPy1iMbB6agsQVGtYukYaeEMD4vxAd864xZwP8Hj93",
+   "amount": 868698649.55824,
+   "solBalanceDisplay": 2.376685775,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "Bonding Curve",
+     "name": "Pumpfun Bonding Curve"
+    }
+   ]
+  },
+  {
+   "address": "Ho3hb59HGug6mtpsiC3EEaTXmhLCKAYXnat1VGmniZv1",
+   "amount": 56659020.7794,
+   "solBalanceDisplay": 41.532712599,
+   "holderTags": [
+    "insider",
+    "sniper"
+   ],
+   "walletCategories": [],
+   "usernames": {}
+  },
+  {
+   "address": "H9kuqGKNYgPFYCA17uUTkaqXGum7MK8y1GwbS7cxsjDg",
+   "amount": 22858179.043064,
+   "solBalanceDisplay": 44.045111469,
+   "holderTags": [
+    "insider",
+    "sniper"
+   ],
+   "walletCategories": [],
+   "usernames": {}
+  },
+  {
+   "address": "BAoJmpEfo7MQcUeeeH5rHm4ktLBubT5jLeUNhLYKVAak",
+   "amount": 17376518.16691,
+   "solBalanceDisplay": 0.631889096,
+   "holderTags": [
+    "insider",
+    "sniper"
+   ],
+   "walletCategories": [
+    "influencer"
+   ],
+   "usernames": {}
+  },
+  {
+   "address": "3AssbLxqg6uFE2MzxNM3jv6j6NW6VK5WxZ4cRS2f3qKw",
+   "amount": 13297992.454109,
+   "solBalanceDisplay": 9.612184398,
+   "holderTags": [
+    "insider",
+    "sniper"
+   ],
+   "walletCategories": [],
+   "usernames": {}
+  }
+ ],
+ "count": 7
+}

@@ -1,0 +1,57 @@
+/// The formulas. Nothing here knows about accounts, and every rounding goes against whoever is trading, so a pool can
+/// only gain from it.
+namespace plasmamm
+
+/// A fee of 10,000 would be everything that comes in.
+priv const WHOLE: u64 = 10_000
+
+/// The highest fee a pool can be opened with: 10%.
+pub const FEE_MAX: u64 = 1_000
+
+/// Shares of the first deposit that nobody gets. They keep the price of a share from being pushed around while a pool
+/// is almost empty, and the pool from ever being emptied.
+pub const LOCKED: u64 = 1_000
+
+/// What a swap pays out, the fee it leaves behind, and the part of that fee that is not the pool's.
+@derive(Copy, Eq, Show)
+pub struct Trade { out: u64, fee: u64, owed: u64 }
+
+/// The fee comes off first. What is left moves along `x * y = k`. A quarter of the fee is owed to the house, the rest
+/// stays with the shares.
+pub fn trade(amount: u64, has_in: u64, has_out: u64, fee: u64) -> Trade fails { Fault } {
+    if amount == 0 || has_in == 0 || has_out == 0 { fail .NothingToDo }
+    let kept = part_up(amount, fee, WHOLE) ?? 0
+    if fee > FEE_MAX || kept >= amount { fail .NothingToDo }
+    let paid = amount - kept
+    if paid > std.u64.MAX - has_in { fail .TooMuch }
+    let out = part(has_out, paid, has_in + paid) ?? 0
+    if out == 0 { fail .TooLittle }
+    Trade { out, fee: kept, owed: kept / 4 }
+}
+
+/// Two amounts and the shares they stand for.
+@derive(Copy, Eq, Show)
+pub struct Stake { a: u64, b: u64, shares: u64 }
+
+/// The first deposit sets the price. Its shares are the square root of the product, so they do not depend on it.
+pub fn first_stake(a: u64, b: u64) -> Stake fails { Fault } {
+    let shares = multiply(a, b).root()
+    if shares <= LOCKED { fail .TooLittle }
+    Stake { a, b, shares }
+}
+
+/// A later deposit keeps the price: as many shares as both amounts allow, and then only what those shares cost.
+pub fn stake(most_a: u64, most_b: u64, has_a: u64, has_b: u64, shares: u64) -> Stake fails { Fault } {
+    let more = std.num.min(part(most_a, shares, has_a) ?? std.u64.MAX, part(most_b, shares, has_b) ?? std.u64.MAX)
+    if more == 0 { fail .TooLittle }
+    let (.Some(a), .Some(b)) = (part_up(more, has_a, shares), part_up(more, has_b, shares)) else { fail .TooMuch }
+    Stake { a, b, shares: more }
+}
+
+/// What shares are worth. The locked ones stay.
+pub fn worth(shares: u64, has_a: u64, has_b: u64, all: u64) -> Stake fails { Fault } {
+    if shares == 0 { fail .NothingToDo }
+    if all < LOCKED || shares > all - LOCKED { fail .TooMuch }
+    let (.Some(a), .Some(b)) = (part(shares, has_a, all), part(shares, has_b, all)) else { fail .TooMuch }
+    Stake { a, b, shares }
+}

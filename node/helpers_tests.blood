@@ -1,0 +1,134 @@
+namespace bloodclient
+
+/// As long as an answer, with a helper's tag behind it.
+priv fn answer_with(tag: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..SHRED_SIZE { out.push_byte(1) }
+    out.push_u32_le(tag << 16)
+    out
+}
+
+/// All of the sixty nodes, and each of them warm.
+priv fn warm_helpers(c: Client) -> Helpers {
+    let h = Helpers.new(3)
+    let outbox: Vec<Letter> = []
+    while h.all.len() < 60 { h.recruit(c.me, c.roster, START, mut outbox) }
+    for i in 0..h.all.len() { h.all[i].warm = true }
+    h.recruit(c.me, c.roster, START, mut outbox)
+    h
+}
+
+/// Asks everybody who may be asked and says whom that was.
+priv fn ask_all(mut h: Helpers, c: Client, now: Now) -> Vec<std.sys.SocketAddr> {
+    let outbox: Vec<Letter> = []
+    while h.ask(c.me, .Last { slot: 5 }, true, now, mut outbox) is .Some(_) {}
+    let out: Vec<std.sys.SocketAddr> = []
+    for letter in outbox { out.push(letter.to) }
+    out
+}
+
+test "an answer counts if a helper sends it with its own number, and sixteen of them between two ticks" {
+    let c = client_in_a_crowd()
+    let h = warm_helpers(c)
+    let outbox: Vec<Letter> = []
+    let (at, tag) = (h.all[0].at, h.all[0].tag)
+    assert !h.hears(c.me, address(200), answer_with(tag), START, mut outbox)
+    assert !h.hears(c.me, at, answer_with(tag ^ 1), START, mut outbox)
+    assert !h.hears(c.me, at, answer_with(tag).view_range(1, SHRED_SIZE + 4), START, mut outbox)
+    for _ in 0..HELPER_ANSWERS { assert h.hears(c.me, at, answer_with(tag), START, mut outbox) }
+    assert !h.hears(c.me, at, answer_with(tag), START, mut outbox)
+    assert h.answered == HELPER_ANSWERS && outbox.is_empty()
+    h.recruit(c.me, c.roster, after(50), mut outbox)
+    assert h.hears(c.me, at, answer_with(tag), after(50), mut outbox)
+}
+
+test "nobody is asked twice between two ticks" {
+    let c = client_in_a_crowd()
+    let h = warm_helpers(c)
+    let outbox: Vec<Letter> = []
+    let asked = ask_all(mut h, c, START)
+    assert asked.len() == 60
+    for i in 0..asked.len() {
+        for j in 0..i { assert asked[i] != asked[j] }
+    }
+    h.recruit(c.me, c.roster, after(50), mut outbox)
+    assert ask_all(mut h, c, after(50)).len() == 60
+}
+
+test "whoever does not open is asked three times and then left alone for two minutes" {
+    let c = client_in_a_crowd()
+    let h = Helpers.new(3)
+    let outbox: Vec<Letter> = []
+    for i in 0u64..160 { h.recruit(c.me, c.roster, after(i * 50), mut outbox) }
+    assert h.all.is_empty() && !h.ready()
+    for n in 1u8..61 {
+        let letters: u64 = 0
+        for letter in outbox { if letter.to == address(n) { letters += 1 } }
+        assert letters == KNOCKS
+    }
+    outbox.clear()
+    h.recruit(c.me, c.roster, after(100_000), mut outbox)
+    assert outbox.is_empty()
+    h.recruit(c.me, c.roster, after(130_000), mut outbox)
+    assert outbox.len() == HELPERS_NEW
+}
+
+test "whoever opens but does not answer has to go" {
+    let c = client_in_a_crowd()
+    let h = warm_helpers(c)
+    let outbox: Vec<Letter> = []
+    let silent = h.all[7].at
+    for i in 1u64..21 {
+        h.recruit(c.me, c.roster, after(i * 50), mut outbox)
+        for at in ask_all(mut h, c, after(i * 50)) { if at != silent { h.credit(at) } }
+    }
+    assert h.all.len() == 59 && !h.all.any({ one => one.at == silent })
+}
+
+test "a line that loses most answers is not the helpers' fault" {
+    let c = client_in_a_crowd()
+    let h = warm_helpers(c)
+    let outbox: Vec<Letter> = []
+    let n: u64 = 0
+    for i in 1u64..61 {
+        h.recruit(c.me, c.roster, after(i * 50), mut outbox)
+        for at in ask_all(mut h, c, after(i * 50)) {
+            n += 1
+            if n % 7 == 0 { h.credit(at) }
+        }
+    }
+    assert h.all.len() == 60
+}
+
+test "on such a line only whoever says nothing for twenty seconds has to go" {
+    let c = client_in_a_crowd()
+    let h = warm_helpers(c)
+    let outbox: Vec<Letter> = []
+    let silent = h.all[7].at
+    let n: u64 = 0
+    for i in 1u64..130 {
+        let now = after(i * 200)
+        h.recruit(c.me, c.roster, now, mut outbox)
+        for at in ask_all(mut h, c, now) {
+            n += 1
+            if at == silent || n % 3 != 0 { continue }
+            let tag: u32 = 0
+            for one in h.all { if one.at == at { tag = one.tag } }
+            assert h.hears(c.me, at, answer_with(tag), now, mut outbox)
+            h.credit(at)
+        }
+        if i == 90 { assert h.all.len() == 60 }
+    }
+    assert h.all.len() == 59 && !h.all.any({ one => one.at == silent })
+}
+
+test "a helper gets one pong a second, and only with its own key" {
+    let c = client_in_a_crowd()
+    let h = warm_helpers(c)
+    let outbox: Vec<Letter> = []
+    assert !h.hears(c.me, address(3), repair_ping(4), START, mut outbox) && outbox.is_empty()
+    assert !h.hears(c.me, address(200), repair_ping(200), START, mut outbox) && outbox.is_empty()
+    assert !h.hears(c.me, address(3), repair_ping(3), START, mut outbox) && outbox.len() == 1 && outbox[0].to == address(3)
+    assert !h.hears(c.me, address(3), repair_ping(3), after(900), mut outbox) && outbox.len() == 1
+    assert !h.hears(c.me, address(3), repair_ping(3), after(1000), mut outbox) && outbox.len() == 2
+}

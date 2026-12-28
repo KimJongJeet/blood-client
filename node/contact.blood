@@ -1,0 +1,129 @@
+/// A node's signed description of itself: Solana's `ContactInfo` record.
+namespace bloodclient
+
+/// Our number in Solana's list of clients. Nobody else uses it, so other nodes print it as an
+/// unknown client.
+pub const CLIENT_ID: u16 = 0xB10D
+
+/// The socket tag for gossip itself. A node lists one tag per service it runs.
+pub const SOCKET_GOSSIP: u8 = 0
+
+/// The socket tag for repair: a node answers there when somebody misses a piece of a block.
+pub const SOCKET_REPAIR: u8 = 4
+
+/// The socket tag for turbine, which only nodes that follow the chain open.
+pub const SOCKET_TVU: u8 = 10
+
+/// How finished a release is.
+@derive(Copy, Eq, Show)
+pub enum Stage { Stable, Candidate, Beta, Alpha }
+
+/// The software a node says it runs. Before a stable release `patch` counts candidates, betas or
+/// alphas.
+@derive(Copy, Eq, Show)
+pub struct Version {
+    major: u16
+    minor: u16
+    patch: u16
+    stage: Stage
+    commit: u32
+    feature_set: u32
+    client: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct Contact {
+    key: [u8; 32]
+    wallclock: u64
+    outset: u64
+    shred_version: u16
+    version: Version
+    gossip: Option<std.sys.SocketAddr>
+    repair: Option<std.sys.SocketAddr>
+    sockets: u16
+}
+
+/// Whether the node lists a socket with this tag.
+pub fn Contact.has(c: Contact, tag: u8) -> bool { (c.sockets >> tag) & 1 == 1 }
+
+priv fn read_version(mut r: std.bytes.Reader) -> Option<Version> {
+    let major = read_varint(mut r, 16)?.to_u16()
+    let packed = read_varint(mut r, 16)?.to_u16()
+    let patch = read_varint(mut r, 16)?.to_u16()
+    let commit = r.u32_le()?
+    let feature_set = r.u32_le()?
+    let client = read_varint(mut r, 16)?.to_u16()
+    let stage: Stage = match packed >> 14 {
+        0 => .Stable,
+        1 => .Candidate,
+        2 => .Beta,
+        _ => .Alpha,
+    }
+    .Some(Version { major, minor: packed & 0x3fff, patch, stage, commit, feature_set, client })
+}
+
+/// Reads a contact record. Ports are written as steps up from the previous one, so they only grow.
+pub fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> {
+    let key = read_key(mut r)?
+    let wallclock = read_varint(mut r, 64)?
+    let outset = r.u64_le()?
+    let shred_version = r.u16_le()?
+    let version = read_version(mut r)?
+    let addrs: Vec<std.sys.IpAddr> = []
+    for _ in 0..read_varint(mut r, 16)? {
+        addrs.push(read_ip(mut r)?)
+    }
+    let gossip: Option<std.sys.SocketAddr> = .None
+    let repair: Option<std.sys.SocketAddr> = .None
+    let sockets: u16 = 0
+    let port: u64 = 0
+    for _ in 0..read_varint(mut r, 16)? {
+        let tag = r.u8()?
+        let index = r.u8()?.to_u64()
+        port += read_varint(mut r, 16)?
+        if port > 65535 || index >= addrs.len() { return .None }
+        if tag < 16 { sockets |= 1u16 << tag }
+        let addr = std.sys.SocketAddr.from_ip(addrs[index], port.to_u16())
+        if tag == SOCKET_GOSSIP { gossip = .Some(addr) }
+        if tag == SOCKET_REPAIR { repair = .Some(addr) }
+    }
+    for _ in 0..read_varint(mut r, 16)? {
+        r.skip(1)?
+        let size = read_varint(mut r, 16)?
+        r.skip(size)?
+    }
+    .Some(Contact { key, wallclock, outset, shred_version, version, gossip, repair, sockets })
+}
+
+/// Writes a contact record that lists the gossip socket, or no socket at all when `gossip` is
+/// `.None`: a node behind a home router can ask, but nobody can call it.
+pub fn push_contact(mut out: std.bytes.Bytes, c: Contact) {
+    out.push_bytes(c.key)
+    push_varint(mut out, c.wallclock)
+    out.push_u64_le(c.outset)
+    out.push_u16_le(c.shred_version)
+    let stage: u16 = match c.version.stage {
+        .Stable => 0,
+        .Candidate => 1,
+        .Beta => 2,
+        .Alpha => 3,
+    }
+    push_varint(mut out, c.version.major.to_u64())
+    push_varint(mut out, ((stage << 14) | c.version.minor).to_u64())
+    push_varint(mut out, c.version.patch.to_u64())
+    out.push_u32_le(c.version.commit)
+    out.push_u32_le(c.version.feature_set)
+    push_varint(mut out, c.version.client.to_u64())
+    if c.gossip is .Some(addr) {
+        push_varint(mut out, 1)
+        push_ip(mut out, addr.ip())
+        push_varint(mut out, 1)
+        out.push_byte(SOCKET_GOSSIP)
+        out.push_byte(0)
+        push_varint(mut out, addr.port().to_u64())
+    } else {
+        push_varint(mut out, 0)
+        push_varint(mut out, 0)
+    }
+    push_varint(mut out, 0)
+}

@@ -1,0 +1,9 @@
+/* A new trade lights up in its own colour. */
+.fresh {
+  animation: fresh 2s ease-out;
+}
+@keyframes fresh {
+  from {
+    background-color: var(--light);
+  }
+}

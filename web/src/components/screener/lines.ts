@@ -1,0 +1,158 @@
+import { plain } from "@/lib/format";
+import type { Launch } from "@/lib/launch";
+import type { Frame, Market } from "@/lib/market";
+import { type Bounds, orderOf, type Sort, type Tab, type View } from "./view";
+
+/** A coin as its row shows it, in plain values that are rounded like the row writes them. Null is not known. */
+export type Line = {
+  mint: string;
+  name: string;
+  symbol: string;
+  /** What it trades against, if that is not SOL. */
+  against: string | null;
+  icon: string | null;
+  site: string | null;
+  x: string | null;
+  telegram: string | null;
+  /** Out of the blocks, by our node: the last two of these only for coins it saw being made. */
+  made: number | null;
+  named: number | null;
+  /** The transactions of the last two minutes, three seconds each, as a text. */
+  beats: string | null;
+  /** From Jupiter. */
+  price: number | null;
+  buys: number | null;
+  sells: number | null;
+  volume: number | null;
+  traders: number | null;
+  "5m": number | null;
+  "1h": number | null;
+  "6h": number | null;
+  "24h": number | null;
+  liquidity: number | null;
+  cap: number | null;
+  holders: number | null;
+  top: number | null;
+  dev: number | null;
+  curve: number | null;
+  bonded: number | null;
+};
+
+/** What new coins are paired with besides SOL and each other. */
+const PAIRS: Record<string, string> = {
+  EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: "USDC",
+  pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn: "PUMP",
+};
+
+const round = (n: number | null | undefined, digits = 3) => (n == null || !Number.isFinite(n) ? null : Number(n.toPrecision(digits)));
+/** A stranger's link, if it is one that a browser opens as a page. */
+export const web = (url: string | null | undefined) => (url && /^https?:\/\/[^\s"'<>]+$/i.test(url) ? url : null);
+
+function figures(market: Market | undefined, frame: Frame) {
+  const stats = market?.stats[frame];
+  return {
+    icon: web(market?.icon),
+    site: web(market?.links.site),
+    x: web(market?.links.x),
+    telegram: web(market?.links.telegram),
+    price: round(market?.price, 4),
+    buys: stats?.buys ?? null,
+    sells: stats?.sells ?? null,
+    volume: stats ? round(stats.bought + stats.sold) : null,
+    traders: round(stats?.traders),
+    "5m": round(market?.stats["5m"].change),
+    "1h": round(market?.stats["1h"].change),
+    "6h": round(market?.stats["6h"].change),
+    "24h": round(market?.stats["24h"].change),
+    liquidity: round(market?.liquidity),
+    cap: round(market?.cap),
+    holders: round(market?.holders),
+    top: round(market?.top),
+    dev: round(market?.dev),
+    curve: round(market?.curve),
+    bonded: market?.bonded ?? null,
+  };
+}
+
+/** Bars from the first one that has something in it. A coin that nobody touches any more stays the same text. */
+const beatsOf = (bars: number[]) => {
+  const first = bars.findIndex((n) => n > 0);
+  return first < 0 ? "" : bars.slice(first).join();
+};
+
+/** A coin our node saw being made. */
+export function ourLine([, made, , mint, , pair, name, symbol, named, bars]: Launch, market: Market | undefined, frame: Frame, known: ReadonlyMap<string, Launch>): Line {
+  const against = pair && pair !== "SOL" ? (PAIRS[pair] ?? known.get(pair)?.[7] ?? `${pair.slice(0, 4)}…`) : null;
+  return { mint, name, symbol, against, made, named, beats: beatsOf(bars), ...figures(market, frame) };
+}
+
+/** Any other coin of Solana. */
+export function anyLine(market: Market, frame: Frame): Line {
+  const symbol = plain(market.symbol, 24) || "?";
+  return { mint: market.mint, name: plain(market.name, 60) || symbol, symbol, against: null, made: market.made, named: null, beats: null, ...figures(market, frame) };
+}
+
+/** Hands out the line of last time if nothing in it changed, so that its row is left alone. */
+export function steady(had: Map<string, Line>, line: Line): Line {
+  const before = had.get(line.mint);
+  if (before && (Object.keys(line) as (keyof Line)[]).every((key) => before[key] === line[key])) return before;
+  had.set(line.mint, line);
+  return line;
+}
+
+const recent = (beats: string | null) => (beats === null ? null : beats.split(",").reduce((sum, n) => sum + Number(n), 0));
+
+/** What a column sorts by, as large as the figure in it. */
+export function valueOf(line: Line, sort: Sort): number | null {
+  if (sort === "age") return line.made === null ? null : -line.made;
+  if (sort === "beats") return recent(line.beats);
+  if (sort === "txs") return line.buys === null ? null : line.buys + (line.sells ?? 0);
+  // Past the end of the curve the ones that got there last come first.
+  if (sort === "curve") return line.bonded === null ? line.curve : 100 + line.bonded / 1e13;
+  return line[sort];
+}
+
+const BELONGS: Record<Tab, (line: Line, frame: Frame) => boolean> = {
+  new: () => true,
+  active: () => true,
+  gainers: (line, frame) => (line[frame] ?? 0) > 0,
+  volume: (line) => (line.volume ?? 0) > 0,
+  bonding: (line) => line.bonded === null && (line.curve ?? 0) > 0,
+  bonded: (line) => line.bonded !== null,
+  trending: () => true,
+};
+
+const inside = (n: number | null, [least, most]: Bounds) => n !== null && (least === null || n >= least) && (most === null || n <= most);
+
+const ticker = ({ symbol }: Line) => symbol.replace(/^\$/, "").toLowerCase();
+
+/** The lines a view shows, in its order. `now` is the node's time. */
+export function pick(lines: Line[], view: View, now: number): Line[] {
+  const { cap, liquidity, volume, txs, holders, age } = view.bounds;
+  let left = lines.filter((line) => BELONGS[view.tab](line, view.frame));
+  if (cap) left = left.filter((line) => inside(line.cap, cap));
+  if (liquidity) left = left.filter((line) => inside(line.liquidity, liquidity));
+  if (volume) left = left.filter((line) => inside(line.volume, volume));
+  if (txs) left = left.filter((line) => inside(valueOf(line, "txs"), txs));
+  if (holders) left = left.filter((line) => inside(line.holders, holders));
+  if (age) left = left.filter((line) => inside(line.made === null ? null : (now - line.made) / 60_000, age));
+  if (view.links) left = left.filter((line) => line.site ?? line.x ?? line.telegram);
+  // Where Jupiter knows the holders and names no share for the creator, the creator holds nothing.
+  if (view.clean) left = left.filter((line) => (line.dev === null ? line.top !== null : line.dev < 5));
+  if (view.unique) {
+    const largest = new Map<string, Line>();
+    for (const line of lines) {
+      const other = largest.get(ticker(line));
+      if (!other || (line.cap ?? -1) > (other.cap ?? -1) || (line.cap === other.cap && (line.made ?? Infinity) < (other.made ?? Infinity))) largest.set(ticker(line), line);
+    }
+    left = left.filter((line) => largest.get(ticker(line)) === line);
+  }
+  const order = orderOf(view);
+  if (!order) return left;
+  const values = new Map(left.map((line) => [line, valueOf(line, order.sort)]));
+  return [...left].sort((a, b) => {
+    const [x, y] = [values.get(a)!, values.get(b)!];
+    if (x === null || y === null) return x === y ? (b.made ?? 0) - (a.made ?? 0) : x === null ? 1 : -1;
+    return (order.up ? x - y : y - x) || (b.named ?? 0) - (a.named ?? 0) || (b.made ?? 0) - (a.made ?? 0);
+  });
+}

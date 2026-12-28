@@ -1,0 +1,55 @@
+/// First contact. A Solana entrypoint tells a newcomer two things over TCP: the public address it
+/// is seen at, and the shred version of the network, which every contact record must carry.
+namespace bloodclient
+
+@derive(Copy)
+pub struct Welcome {
+    ip: std.sys.IpAddr
+    shred_version: u16
+}
+
+/// Where Solana's documentation tells new nodes to start.
+pub fn entrypoints() -> Vec<str> {
+    [
+        "entrypoint.mainnet-beta.solana.com",
+        "entrypoint2.mainnet-beta.solana.com",
+        "entrypoint3.mainnet-beta.solana.com",
+        "entrypoint4.mainnet-beta.solana.com",
+        "entrypoint5.mainnet-beta.solana.com",
+    ]
+}
+
+pub const ENTRYPOINT_PORT: u16 = 8001
+
+priv const ANSWER_NS: u64 = 5_000_000_000
+
+/// Reads an entrypoint's answer: four zero bytes, our address, then maybe the shred version.
+pub fn read_welcome(answer: [u8]) -> Option<Welcome> {
+    let r = std.bytes.Reader.new(answer)
+    r.skip(4)?
+    let ip = read_ip(mut r)?
+    if r.u8()? != 1 { return .None }
+    let shred_version = r.u16_le()?
+    if shred_version == 0 { return .None }
+    .Some(Welcome { ip, shred_version })
+}
+
+/// Asks one entrypoint. The question is four zero bytes, eight ports we do not want probed, and a
+/// newline.
+pub fn say_hello(entry: std.sys.SocketAddr) -> Option<Welcome> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(entry, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    let question: [u8; 21] = [0; 21]
+    question[20] = '\n'
+    std.sys.Net.send(fd, question)?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let answer = std.bytes.Bytes.with_capacity(64)
+    while answer.len() < 27 {
+        if std.sys.Poll.wait(mut poll, mut ready, .Some(ANSWER_NS))? == 0 { break }
+        if std.sys.Net.recv_upto(fd, mut answer, 64)? == 0 { break }
+    }
+    read_welcome(answer)
+}

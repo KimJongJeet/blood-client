@@ -1,0 +1,514 @@
+"use client";
+
+import type { Transaction, VersionedTransaction } from "@solana/web3.js";
+import { createStore } from "./store";
+
+type Key = { toString(): string };
+
+// A wallet extension that injects itself into the page.
+type InjectedWallet = {
+  publicKey?: Key | null;
+  isConnected?: boolean;
+  isPhantom?: boolean;
+  isSolflare?: boolean;
+  isBackpack?: boolean;
+  connect(options?: { onlyIfTrusted?: boolean }): Promise<{ publicKey?: Key } | void>;
+  disconnect(): Promise<void>;
+  /** Signs without sending. The wallet may hand back a new transaction object. */
+  signTransaction?<T>(transaction: T): Promise<T>;
+  /** The same for several transactions, which the wallet shows as one request. */
+  signAllTransactions?<T>(transactions: T[]): Promise<T[]>;
+  on?(event: string, handler: (...args: unknown[]) => void): void;
+};
+
+// A wallet that announces itself to the page instead of putting itself into it (the Wallet
+// Standard), as far as this site uses one. MetaMask's Solana accounts are reached this way only.
+type StandardAccount = { address: string; chains: readonly string[] };
+type StandardWallet = {
+  name: string;
+  chains: readonly string[];
+  accounts: readonly StandardAccount[];
+  features: {
+    "standard:connect"?: { connect(input?: { silent?: boolean }): Promise<{ accounts: readonly StandardAccount[] }> };
+    "standard:disconnect"?: { disconnect(): Promise<void> };
+    "standard:events"?: {
+      on(event: "change", listener: (changed: { accounts?: readonly StandardAccount[] }) => void): () => void;
+    };
+    "solana:signTransaction"?: {
+      signTransaction(
+        ...inputs: { account: StandardAccount; transaction: Uint8Array; chain: string }[]
+      ): Promise<{ signedTransaction: Uint8Array }[]>;
+    };
+  };
+};
+
+const onSolana = (chain: string) => chain.startsWith("solana:");
+/** The name the Wallet Standard gives Solana's main network. */
+const MAINNET = "solana:mainnet";
+/** How long a wallet is given to bring back the session of an earlier visit. */
+const SESSION_MS = 2_500;
+
+/** The wallets that have announced themselves to this page. */
+const announced: StandardWallet[] = [];
+const adapted = new WeakMap<StandardWallet, InjectedWallet>();
+
+/** An announced wallet in the shape of an injected one, so that the rest of this file knows one kind. */
+function adapt(standard: StandardWallet): InjectedWallet {
+  const made = adapted.get(standard);
+  if (made) return made;
+
+  let account: StandardAccount | null = null;
+  const handlers: Array<(...args: unknown[]) => void> = [];
+  const ofSolana = (accounts: readonly StandardAccount[] | undefined) =>
+    accounts?.find((one) => one.chains.some(onSolana)) ?? null;
+  const key = (): Key | null => {
+    const address = account?.address;
+    return address ? { toString: () => address } : null;
+  };
+  /** The account of a session the wallet still has with this site, once the wallet has brought it back. */
+  const session = () =>
+    new Promise<StandardAccount | null>((resolve) => {
+      const until = Date.now() + SESSION_MS;
+      const look = () => {
+        const found = ofSolana(standard.accounts);
+        if (found || Date.now() > until) resolve(found);
+        else setTimeout(look, 100);
+      };
+      look();
+    });
+
+  try {
+    standard.features["standard:events"]?.on("change", ({ accounts }) => {
+      if (!accounts) return;
+      account = ofSolana(accounts);
+      for (const handler of handlers) handler(key());
+    });
+  } catch {
+    // A wallet that reports no changes: its account stays as it was connected.
+  }
+
+  const shaped: InjectedWallet = {
+    get publicKey() {
+      return key();
+    },
+    async connect(options) {
+      if (options?.onlyIfTrusted) {
+        // Asked quietly, the wallet is only looked at: not every wallet keeps its window shut
+        // when it is asked to connect without one.
+        account = await session();
+        if (!account) throw new Error("The wallet has no session with this site");
+      } else {
+        const connecting = standard.features["standard:connect"];
+        if (!connecting) throw new Error("The wallet cannot connect");
+        const { accounts } = await connecting.connect();
+        account = ofSolana(accounts) ?? ofSolana(standard.accounts);
+        if (!account) throw new Error("The wallet named no Solana account");
+      }
+      return { publicKey: key() ?? undefined };
+    },
+    async disconnect() {
+      account = null;
+      await standard.features["standard:disconnect"]?.disconnect();
+    },
+    async signTransaction<T>(transaction: T): Promise<T> {
+      const signing = standard.features["solana:signTransaction"];
+      const signer = account;
+      if (!signing || !signer) throw new Error("The wallet cannot sign transactions");
+      const web3 = await import("@solana/web3.js");
+      // Such a wallet takes a transaction as bytes and hands bytes back.
+      const versioned = transaction instanceof web3.VersionedTransaction;
+      if (!versioned && !(transaction instanceof web3.Transaction)) throw new Error("Not a transaction");
+      const bytes = versioned
+        ? (transaction as VersionedTransaction).serialize()
+        : (transaction as Transaction).serialize({ requireAllSignatures: false, verifySignatures: false });
+      const chain = signer.chains.includes(MAINNET) ? MAINNET : (signer.chains.find(onSolana) ?? MAINNET);
+      const [signed] = await signing.signTransaction({ account: signer, transaction: bytes, chain });
+      if (!signed) throw new Error("The wallet signed nothing");
+      const answer = new Uint8Array(signed.signedTransaction);
+      return (versioned ? web3.VersionedTransaction.deserialize(answer) : web3.Transaction.from(answer)) as T;
+    },
+    on(event, handler) {
+      if (event === "accountChanged") handlers.push(handler);
+    },
+  };
+  adapted.set(standard, shaped);
+  return shaped;
+}
+
+/** An announced wallet of that name that holds Solana accounts and signs for them. */
+function announcedAs(name: string): InjectedWallet | undefined {
+  const standard = announced.find(
+    (one) =>
+      typeof one?.name === "string" &&
+      one.name.startsWith(name) &&
+      one.chains.some(onSolana) &&
+      one.features["standard:connect"] !== undefined &&
+      one.features["solana:signTransaction"] !== undefined,
+  );
+  return standard && adapt(standard);
+}
+
+type WalletWindow = Window & {
+  phantom?: { solana?: InjectedWallet };
+  solflare?: InjectedWallet;
+  backpack?: { solana?: InjectedWallet } | InjectedWallet;
+  solana?: InjectedWallet;
+};
+
+type Known = {
+  id: string;
+  name: string;
+  /** The wallet's own logo, a file in `public/wallets`. */
+  logo: string;
+  /** Whether that logo is a mark without a tile of its own. */
+  bare?: boolean;
+  /** Where the wallet can be had. */
+  url: string;
+  /** Opens a page inside the wallet's app on a phone, where the wallet can sign for it. */
+  app: (page: string, site: string) => string;
+  /** The wallet as it puts itself into the page, or as it has announced itself. */
+  find: (page: WalletWindow) => InjectedWallet | undefined;
+  /** How the wallet marks itself in the place several wallets share, if it goes there. */
+  mark?: "isPhantom" | "isSolflare" | "isBackpack";
+};
+
+// The wallets the window names, in its order.
+const KNOWN: Known[] = [
+  {
+    id: "phantom",
+    name: "Phantom",
+    logo: "/wallets/phantom.png",
+    url: "https://phantom.com/download",
+    app: (page, site) => `https://phantom.app/ul/browse/${page}?ref=${site}`,
+    find: (page) => page.phantom?.solana,
+    mark: "isPhantom",
+  },
+  {
+    id: "metamask",
+    name: "MetaMask",
+    logo: "/wallets/metamask.png",
+    bare: true,
+    url: "https://metamask.io/download",
+    app: (page) => `https://metamask.app.link/dapp/${decodeURIComponent(page).replace(/^https?:\/\//, "")}`,
+    find: () => announcedAs("MetaMask"),
+  },
+  {
+    id: "solflare",
+    name: "Solflare",
+    logo: "/wallets/solflare.png",
+    url: "https://solflare.com/download",
+    app: (page, site) => `https://solflare.com/ul/v1/browse/${page}?ref=${site}`,
+    find: (page) => page.solflare,
+    mark: "isSolflare",
+  },
+  {
+    id: "backpack",
+    name: "Backpack",
+    logo: "/wallets/backpack.png",
+    bare: true,
+    url: "https://backpack.app/download",
+    app: (page, site) => `https://backpack.app/ul/v1/browse/${page}?ref=${site}`,
+    find: (page) =>
+      page.backpack && "solana" in page.backpack ? page.backpack.solana : (page.backpack as InjectedWallet | undefined),
+    mark: "isBackpack",
+  },
+];
+
+/** A wallet that sits where Solana wallets used to put themselves and is none of the named ones. */
+const UNNAMED = { id: "browser", name: "Browser wallet" };
+
+/** A wallet the visitor can choose. */
+export type WalletOption = {
+  id: string;
+  name: string;
+  /** The wallet's logo. Null for a wallet the site does not know by name. */
+  logo: string | null;
+  /** Whether the logo is a mark without a tile of its own. */
+  bare: boolean;
+  /** Whether the wallet is in this browser. One that is not leads to where it can be had. */
+  installed: boolean;
+  url: string;
+};
+
+/** The page that is open, inside the app of a wallet. */
+export function insideApp(id: string): string | null {
+  const known = KNOWN.find((one) => one.id === id);
+  return known ? known.app(encodeURIComponent(location.href), encodeURIComponent(location.origin)) : null;
+}
+
+export type WalletState = {
+  address: string | null;
+  /** The connected wallet, by the id the window knows it under. */
+  walletId: string | null;
+  /** The wallet that was asked to connect and has not answered yet. */
+  connecting: string | null;
+  /** Whether the wallet window is open: the wallets to choose from, or the connected one. */
+  open: boolean;
+  /** The wallet that said no last. */
+  refused: string | null;
+};
+
+export const wallet = createStore<WalletState>({ address: null, walletId: null, connecting: null, open: false, refused: null });
+
+const options = createStore<{ list: WalletOption[] }>({ list: [] });
+
+/** The wallets that are in this browser, by id. */
+function injected(): Map<string, InjectedWallet> {
+  const found = new Map<string, InjectedWallet>();
+  if (typeof window === "undefined") return found;
+  const page = window as WalletWindow;
+  for (const known of KNOWN) {
+    const provider = known.find(page);
+    if (provider && typeof provider.connect === "function") found.set(known.id, provider);
+  }
+  // The shared place often holds one of the named wallets again.
+  const shared = page.solana;
+  if (shared && typeof shared.connect === "function") {
+    const named = KNOWN.some(
+      (known) =>
+        found.get(known.id) === shared || (known.mark !== undefined && shared[known.mark] === true && found.has(known.id)),
+    );
+    if (!named) found.set(UNNAMED.id, shared);
+  }
+  return found;
+}
+
+/** The wallets in the window's own order, whichever of them are in the browser. */
+function detect(): WalletOption[] {
+  const found = injected();
+  const list: WalletOption[] = KNOWN.map((known) => ({
+    id: known.id,
+    name: known.name,
+    logo: known.logo,
+    bare: known.bare === true,
+    installed: found.has(known.id),
+    url: known.url,
+  }));
+  if (found.has(UNNAMED.id)) list.push({ ...UNNAMED, logo: null, bare: false, installed: true, url: "" });
+  return list;
+}
+
+let listening = false;
+
+/** Looks which wallets are in the browser. A wallet may arrive after the page, so this is asked again. */
+export function findWallets(): void {
+  if (!listening && typeof window !== "undefined") {
+    listening = true;
+    // A wallet announces itself to the page (the Wallet Standard). One that is there already
+    // answers the call below, one that arrives later calls by itself.
+    const registry = Object.freeze({
+      register: (...wallets: StandardWallet[]) => {
+        for (const one of wallets) if (one && !announced.includes(one)) announced.push(one);
+        findWallets();
+        void restoreWallet();
+        return () => {};
+      },
+    });
+    window.addEventListener("wallet-standard:register-wallet", (event) => {
+      try {
+        (event as CustomEvent<(api: typeof registry) => void>).detail(registry);
+      } catch {
+        // A wallet that announces itself some other way is not listed by its name.
+      }
+      findWallets();
+    });
+    try {
+      window.dispatchEvent(new CustomEvent("wallet-standard:app-ready", { detail: registry }));
+    } catch {
+      // No wallet was told: the ones that inject themselves are found all the same.
+    }
+    // A wallet may have been installed while the page was in the background.
+    window.addEventListener("focus", () => findWallets());
+  }
+  const list = detect();
+  const before = options.get().list;
+  const same =
+    list.length === before.length &&
+    list.every((option, index) => option.id === before[index]?.id && option.installed === before[index]?.installed);
+  if (!same) options.set({ list });
+}
+
+/** The wallets to choose from, as `findWallets` last saw them. */
+export function useWalletOptions(): WalletOption[] {
+  return options.use().list;
+}
+
+// The browser remembers which wallet was connected, so that the next visit picks it up again.
+const REMEMBERED = "wallet";
+
+function remember(id: string | null): void {
+  try {
+    if (id) localStorage.setItem(REMEMBERED, id);
+    else localStorage.removeItem(REMEMBERED);
+  } catch {
+    // A browser that keeps nothing: the wallet is chosen again next time.
+  }
+}
+
+function remembered(): string | null {
+  try {
+    return localStorage.getItem(REMEMBERED);
+  } catch {
+    return null;
+  }
+}
+
+/** The wallet that is connected. It signs. */
+let active: InjectedWallet | null = null;
+const watched = new WeakSet<InjectedWallet>();
+
+function watch(provider: InjectedWallet): void {
+  if (watched.has(provider) || !provider.on) return;
+  watched.add(provider);
+  const gone = () => {
+    if (active !== provider) return;
+    active = null;
+    wallet.set({ address: null, walletId: null });
+  };
+  provider.on("disconnect", gone);
+  provider.on("accountChanged", (key) => {
+    if (active !== provider) return;
+    const address = key && typeof key === "object" && "toString" in key ? String(key) : null;
+    if (address) wallet.set({ address });
+    else gone();
+  });
+}
+
+function addressOf(provider: InjectedWallet, result: { publicKey?: Key } | void): string | null {
+  return (result && result.publicKey ? result.publicKey : provider.publicKey)?.toString() ?? null;
+}
+
+// Whoever asked for a wallet waits here until one is connected or the window is closed.
+let waiting: Array<(address: string | null) => void> = [];
+
+function settle(address: string | null): void {
+  const list = waiting;
+  waiting = [];
+  for (const resolve of list) resolve(address);
+}
+
+/** Opens the wallet window: the wallets to choose from, or the connected one. */
+export function openWalletDialog(): void {
+  findWallets();
+  wallet.set({ open: true, refused: null });
+}
+
+/** Closes the window. A wallet that was asked and has not answered is waited for no longer. */
+export function closeWalletDialog(): void {
+  wallet.set({ open: false, connecting: null });
+  settle(wallet.get().address);
+}
+
+/**
+ * Asks for a wallet. Resolves to its address: at once when one is connected, otherwise after the
+ * visitor has chosen one in the window. Resolves to null when the window is closed without one.
+ */
+export function connectWallet(): Promise<string | null> {
+  const current = wallet.get().address;
+  if (current) return Promise.resolve(current);
+  openWalletDialog();
+  return new Promise((resolve) => waiting.push(resolve));
+}
+
+// Every question put to a wallet has a number, so that a refusal of an older question is told
+// from the refusal of the last one.
+let question = 0;
+/** How often a wallet that has not answered is looked at: one may connect and never say so. */
+const LOOK_MS = 400;
+
+/**
+ * Connects the wallet the visitor chose in the window. A wallet may never answer: its window
+ * stayed behind another one, or the wallet was restarted under the open page. So nothing here
+ * waits for good. The visitor can choose the same wallet again, which asks it again, or another
+ * one, or close the window.
+ */
+export async function chooseWallet(id: string): Promise<void> {
+  const provider = injected().get(id);
+  if (!provider) return;
+  const mine = ++question;
+  wallet.set({ connecting: id, refused: null });
+  /** Whether the visitor still waits for this wallet. */
+  const wanted = () => wallet.get().connecting === id && !wallet.get().address;
+  let look: ReturnType<typeof setInterval> | undefined;
+  try {
+    const address = await new Promise<string | null>((resolve, reject) => {
+      provider.connect().then((result) => resolve(addressOf(provider, result)), reject);
+      look = setInterval(() => {
+        if (!wanted()) resolve(null);
+        else if (provider.isConnected !== false && provider.publicKey) resolve(provider.publicKey.toString());
+      }, LOOK_MS);
+    });
+    // An answer nobody waits for any more changes nothing.
+    if (!wanted()) return;
+    if (!address) throw new Error("The wallet named no account");
+    active = provider;
+    watch(provider);
+    remember(id);
+    wallet.set({ address, walletId: id, connecting: null, open: false });
+    settle(address);
+  } catch {
+    // Only a no to the last question is the visitor's answer.
+    if (mine !== question || !wanted()) return;
+    wallet.set({ connecting: null, refused: id });
+  } finally {
+    clearInterval(look);
+  }
+}
+
+export async function disconnectWallet(): Promise<void> {
+  const provider = active;
+  active = null;
+  remember(null);
+  wallet.set({ address: null, walletId: null, open: false });
+  try {
+    await provider?.disconnect();
+  } catch {
+    // It is forgotten here either way.
+  }
+}
+
+let restoring = false;
+
+/** Picks up the wallet of the last visit if it still trusts this site, without opening its window. */
+export async function restoreWallet(): Promise<void> {
+  const id = remembered();
+  if (!id || restoring || wallet.get().address) return;
+  const provider = injected().get(id);
+  if (!provider) return;
+  restoring = true;
+  try {
+    const address = addressOf(provider, await provider.connect({ onlyIfTrusted: true }));
+    // The visitor may have chosen a wallet in the window in the meantime.
+    if (!address || wallet.get().address || wallet.get().connecting) return;
+    active = provider;
+    watch(provider);
+    wallet.set({ address, walletId: id });
+  } catch {
+    // It trusts this site no longer: nothing to restore.
+  } finally {
+    restoring = false;
+  }
+}
+
+/**
+ * Has the connected wallet sign a transaction and returns the signed one. The site sends it
+ * itself, so that every transaction goes through the same RPC as the reads. Throws when the
+ * wallet refuses.
+ */
+export async function signTransaction<T>(transaction: T): Promise<T> {
+  if (!active?.signTransaction) throw new Error("The wallet cannot sign transactions");
+  return active.signTransaction(transaction);
+}
+
+/**
+ * Has the connected wallet sign several transactions. A wallet that can shows them as one
+ * request, any other is asked for each in turn. Throws when the wallet refuses one.
+ */
+export async function signTransactions<T>(transactions: T[]): Promise<T[]> {
+  if (!active?.signTransaction) throw new Error("The wallet cannot sign transactions");
+  if (transactions.length > 1 && active.signAllTransactions) return active.signAllTransactions(transactions);
+  const signed: T[] = [];
+  for (const transaction of transactions) signed.push(await active.signTransaction(transaction));
+  return signed;
+}
+

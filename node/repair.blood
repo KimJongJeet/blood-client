@@ -1,0 +1,50 @@
+/// The repair protocol: how a node asks another one for a piece of a block it does not hold.
+namespace bloodclient
+
+priv const REPAIR_PING: u32 = 0
+priv const REPAIR_PONG: u32 = 7
+priv const REPAIR_SHRED: u32 = 8
+priv const REPAIR_LAST: u32 = 9
+
+/// What to ask for: one data shred, or the last one the peer holds of a slot.
+@derive(Copy, Eq, Show)
+pub enum Wish {
+    Shred { slot: u64, index: u64 }
+    Last { slot: u64 }
+}
+
+/// Writes a request to the node with the key `peer`. It sends `nonce` back behind its answer.
+pub fn push_request(mut out: std.bytes.Bytes, me: Identity, peer: [u8; 32], wish: Wish, nonce: u32, now: Now) {
+    let (tag, slot, index): (u32, u64, u64) = match wish {
+        .Shred { slot, index } => (REPAIR_SHRED, slot, index),
+        .Last { slot } => (REPAIR_LAST, slot, 0),
+    }
+    let body = std.bytes.Bytes.with_capacity(96)
+    body.push_u32_le(tag)
+    body.push_bytes(me.key)
+    body.push_bytes(peer)
+    body.push_u64_le(now.ms)
+    body.push_u32_le(nonce)
+    body.push_u64_le(slot)
+    body.push_u64_le(index)
+    out.push_u32_le(tag)
+    out.push_bytes(me.sign(body))
+    out.push_bytes(body.view_range(4, body.len()))
+}
+
+/// The token of a ping. A peer sends one to a stranger before it answers anything.
+pub fn read_repair_ping(packet: [u8]) -> Option<[u8; 32]> {
+    if packet.len() != 132 || std.bytes.load_u32_le(packet, 0) != REPAIR_PING { return .None }
+    let token = key_of(packet[36..68])
+    if !is_signed_by(key_of(packet[4..36]), token, packet[68..132]) { return .None }
+    .Some(token)
+}
+
+/// Writes the answer to a ping.
+pub fn push_repair_pong(mut out: std.bytes.Bytes, me: Identity, token: [u8; 32]) {
+    let hash = pong_hash(token)
+    out.push_u32_le(REPAIR_PONG)
+    out.push_bytes(me.key)
+    out.push_bytes(hash)
+    out.push_bytes(me.sign(hash))
+}

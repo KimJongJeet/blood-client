@@ -1,0 +1,166 @@
+/// The nodes we know, and what each of them last signed.
+namespace bloodclient
+
+/// As many nodes as Agave keeps. Once the roster is full, strangers are turned away.
+pub const ROSTER_MAX: u64 = 8192
+
+/// A node leaves the roster when nothing it signed is younger than this.
+pub const QUIET_MS: u64 = 600_000
+
+/// Both clocks at once: `ns` only moves forward, `ms` is the wall clock that records are stamped
+/// with.
+@derive(Copy)
+pub struct Now {
+    ns: u64
+    ms: u64
+}
+
+/// One node. `hash` and `snapshot_hash` name the records we hold, so a pull request can leave them
+/// out. `waiting` is the pong we expect after a ping, `led` counts the blocks we saw it sign.
+pub struct Node {
+    id: u64
+    name: str
+    contact: Contact
+    hash: [u8; 32]
+    snapshot: u64
+    snapshot_wallclock: u64
+    snapshot_hash: [u8; 32]
+    waiting: Option<[u8; 32]>
+    pinged_ns: u64
+    rtt_us: u64
+    beat_ms: u64
+    warm_ns: u64
+    led: u64
+}
+
+/// A node as the feed names it.
+pub struct Badge {
+    id: u64
+    name: str
+    client: u16
+}
+
+/// A public key as a map key. The map is keyed with a secret, so strangers cannot pick keys that
+/// pile up in one place.
+@derive(Copy, Eq)
+priv struct NodeKey { bytes: [u8; 32] }
+
+impl std.SipHash for NodeKey {
+    fn sip_hash(x: NodeKey, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+pub struct Roster {
+    nodes: Vec<Node>
+    index: std.SecureMap<NodeKey, u64>
+    next_id: u64
+}
+
+/// What became of a record.
+@derive(Copy, Eq, Show)
+pub enum Verdict { Joined, Updated, Ignored, Forged }
+
+pub fn Roster.new(key: std.crypto.SipKey) -> Roster {
+    Roster { nodes: [], index: std.SecureMap.with_key(key), next_id: 1 }
+}
+
+/// Where in `nodes` the node with this key is.
+pub fn Roster.find(r: Roster, key: [u8; 32]) -> Option<u64> { r.index.get_cloned(NodeKey { bytes: key }) }
+
+/// Takes in one record of `packet`. Nothing changes unless the record is newer than the one we hold
+/// and its signature is good.
+pub fn Roster.learn(mut r: Roster, v: Value, packet: [u8], now: Now) -> Verdict {
+    match v.contact {
+        .Some(c) => r.learn_contact(v, c, packet, now),
+        .None => if v.kind == .Snapshot { r.learn_snapshot(v, packet) } else { .Ignored },
+    }
+}
+
+priv fn Roster.learn_contact(mut r: Roster, v: Value, c: Contact, packet: [u8], now: Now) -> Verdict {
+    if c.wallclock + QUIET_MS < now.ms || c.wallclock > now.ms + QUIET_MS { return .Ignored }
+    if r.find(c.key) is .Some(i) {
+        if c.wallclock <= r.nodes[i].contact.wallclock { return .Ignored }
+        if !v.is_signed(packet) { return .Forged }
+        r.nodes[i].contact = c
+        r.nodes[i].hash = v.hash(packet)
+        return .Updated
+    }
+    if r.nodes.len() >= ROSTER_MAX { return .Ignored }
+    if !v.is_signed(packet) { return .Forged }
+    r.index.insert(NodeKey { bytes: c.key }, r.nodes.len())
+    r.nodes.push(Node {
+        id: r.next_id
+        name: base58(c.key)
+        contact: c
+        hash: v.hash(packet)
+        snapshot: 0
+        snapshot_wallclock: 0
+        snapshot_hash: [0; 32]
+        waiting: .None
+        pinged_ns: 0
+        rtt_us: 0
+        beat_ms: 0
+        warm_ns: 0
+        led: 0
+    })
+    r.next_id += 1
+    .Joined
+}
+
+priv fn Roster.learn_snapshot(mut r: Roster, v: Value, packet: [u8]) -> Verdict {
+    let .Some(i) = r.find(v.from) else { return .Ignored }
+    if v.wallclock <= r.nodes[i].snapshot_wallclock { return .Ignored }
+    if !v.is_signed(packet) { return .Forged }
+    r.nodes[i].snapshot = v.slot
+    r.nodes[i].snapshot_wallclock = v.wallclock
+    r.nodes[i].snapshot_hash = v.hash(packet)
+    .Updated
+}
+
+/// Notes that the node with this key led a block, and gives the feed's name for it.
+pub fn Roster.name_leader(mut r: Roster, key: [u8; 32]) -> Option<Badge> {
+    let i = r.find(key)?
+    r.nodes[i].led += 1
+    .Some(Badge { id: r.nodes[i].id, name: r.nodes[i].name.clone(), client: r.nodes[i].contact.version.client })
+}
+
+/// Drops the nodes that went quiet.
+pub fn Roster.expire(mut r: Roster, now: Now) {
+    let i: u64 = 0
+    while i < r.nodes.len() {
+        let seen = later(r.nodes[i].contact.wallclock, r.nodes[i].beat_ms)
+        if seen + QUIET_MS >= now.ms {
+            i += 1
+            continue
+        }
+        let _ = r.index.remove(NodeKey { bytes: r.nodes[i].contact.key })
+        let _ = r.nodes.try_remove(i)
+        for j in i..r.nodes.len() { r.index.insert(NodeKey { bytes: r.nodes[j].contact.key }, j) }
+    }
+}
+
+/// The newest slot that at least eight nodes hold a snapshot of, so no single node can make one up.
+pub fn Roster.slot(r: Roster) -> u64 {
+    let slots: Vec<u64> = []
+    for node in r.nodes {
+        if node.snapshot > 0 { slots.push(node.snapshot) }
+    }
+    if slots.len() < 8 { return 0 }
+    slots.sort_u64()
+    slots[slots.len() - 8]
+}
+
+/// Whether a packet to `addr` belongs on the open internet. A hostile record must not make us send
+/// packets into our own network or at somebody's DNS server.
+pub fn is_public(addr: std.sys.SocketAddr) -> bool {
+    if !addr.is_v4() || addr.port() < 1024 { return false }
+    let .V4(ip) = addr.ip() else { return false }
+    let o = ip.octets()
+    let (a, b) = (o[0], o[1])
+    let private = a == 0 || a == 10 || a == 127 || a >= 224
+        || (a == 100 && b >= 64 && b < 128)
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b < 32)
+        || (a == 192 && (b == 168 || (b == 0 && o[2] == 0)))
+        || (a == 198 && (b == 18 || b == 19))
+    !private
+}

@@ -1,0 +1,51 @@
+namespace bloodclient
+
+/// One transaction of each kind out of the captured block: older, with a version, and newest.
+priv fn samples() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Flaw } {
+    let out: Vec<Vec<u8>> = [[], [], []]
+    let x = real_block(1)?.read(real_start()?)?
+    for s in x.signed {
+        let lead = x.body[s.from]
+        let kind: u64 = if lead == 0x81 { 2 } else if lead == 0x80 { 1 } else { 0 }
+        // Only transactions with a single signature: they are easy to cut out.
+        let signers = if lead >= 0x80 { x.body[s.from + 1] } else { lead }
+        if signers != 1 || !out[kind].is_empty() { continue }
+        out[kind] = if kind == 2 { x.body.view_range(s.from, s.to + SIGNATURE).to_vec() } else { x.body.view_range(s.seal - 1, s.to).to_vec() }
+    }
+    out
+}
+
+priv fn reads(bytes: [u8]) -> bool {
+    let r = std.bytes.Reader.new(bytes)
+    let signed: Vec<Signed> = []
+    read_transaction(mut r, mut signed) is .Some(_) && r.is_empty()
+}
+
+test "every kind of transaction is read to its end and nowhere short of it" {
+    provide { std.sys.Host } {
+        for bytes in samples()? {
+            assert bytes.len() > 100 && reads(bytes)
+            for end in 0..bytes.len() { assert !reads(bytes.view_range(0, end)) }
+        }
+    }
+}
+
+test "transactions a validator would refuse are refused" {
+    provide { std.sys.Host } {
+        let all = samples()?
+        // Where the message starts: behind one signature, or right away.
+        for (kind, head) in [(0u64, 65u64), (1, 66), (2, 1)] {
+            // No signer, then a signer more than there are signatures or keys that pay.
+            for (at, value) in [(head, 0u8), (head + 1, 1), (head + 1, 200), (head + 2, 250)] {
+                let bent = all[kind].clone()
+                bent[at] = value
+                assert !reads(bent)
+            }
+        }
+        for lead in [0x82u8, 0xff, 0x80, 0] {
+            let bent = all[2].clone()
+            bent[0] = lead
+            assert !reads(bent)
+        }
+    }
+}

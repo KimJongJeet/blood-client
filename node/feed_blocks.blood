@@ -1,0 +1,138 @@
+/// The part of the feed about blocks: those on their way, the one on the table, and the last that passed.
+namespace bloodclient
+
+priv fn Phase.text(p: Phase) -> str {
+    match p {
+        .Filling => "filling",
+        .Checking => "checking",
+        .Passed => "passed",
+        .Loose => "loose",
+        .Refused => "refused",
+    }
+}
+
+priv fn Flaw.text(f: Flaw) -> str {
+    match f {
+        .Unreadable => "unreadable",
+        .Unordered => "parts out of order",
+        .BrokenChain => "broken chain of hashes",
+        .BadSignature => "bad signature",
+    }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, name: str, text: str) {
+    push_name(mut out, name)
+    out.push_byte('"')
+    out.push_str(text)
+    out.push_byte('"')
+}
+
+/// A node as `[id, name, client number]`, or `null`.
+priv fn push_badge(mut out: std.bytes.Bytes, badge: Option<Badge>) {
+    let .Some(b) = badge else { out.push_str("null"); return }
+    out.push_byte('[')
+    out.push_u64(b.id)
+    out.push_str(",\"")
+    out.push_str(b.name)
+    out.push_str("\",")
+    out.push_u64(b.client.to_u64())
+    out.push_byte(']')
+}
+
+/// The block on the table. `have` has one number for every set, a bit for every shred that is in.
+/// `loads` counts the transactions of every entry. `heir` is the slot of the block that names ours.
+priv fn push_table(mut out: std.bytes.Bytes, w: Work) {
+    push_name(mut out, "block")
+    if w.block.slot == 0 { out.push_str("null"); return }
+    out.push_str("{\"slot\":")
+    out.push_u64(w.block.slot)
+    push_number(mut out, "parent", w.block.parent)
+    push_text(mut out, "phase", w.phase.text())
+    push_name(mut out, "have")
+    out.push_byte('[')
+    for i in 0..w.block.have.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(w.block.have[i].to_u64())
+    }
+    out.push_byte(']')
+    push_name(mut out, "loads")
+    out.push_byte('[')
+    for i in 0..w.reading.loads.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(w.reading.loads[i].to_u64())
+    }
+    out.push_byte(']')
+    push_number(mut out, "transactions", w.reading.transactions)
+    push_number(mut out, "signatures", w.signatures)
+    push_number(mut out, "checked", w.checked)
+    push_number(mut out, "sealed", w.block.have.len())
+    push_number(mut out, "made", w.reading.made_ms)
+    push_number(mut out, "late", w.late_ms)
+    push_text(mut out, "id", base58(w.id))
+    push_name(mut out, "leader")
+    push_badge(mut out, w.leader)
+    if w.heir is .Some(slot) { push_number(mut out, "heir", slot) }
+    push_name(mut out, "next")
+    push_badge(mut out, w.next_leader)
+    if w.flaw is .Some(flaw) { push_text(mut out, "flaw", flaw.text()) }
+    out.push_byte('}')
+}
+
+/// The blocks on their way, oldest first: slot, shreds in, shreds in all, signatures checked, signatures in
+/// all. What is not known yet is 0.
+priv fn push_lane(mut out: std.bytes.Bytes, lane: Vec<Work>) {
+    push_name(mut out, "lane")
+    out.push_byte('[')
+    for i in 0..lane.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        out.push_u64(lane[i].block.slot)
+        let size = lane[i].block.size()
+        for n in [size - lane[i].block.missing, if lane[i].block.ended { size } else { 0 }, lane[i].checked, lane[i].signatures] {
+            out.push_byte(',')
+            out.push_u64(n)
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+/// The last blocks that passed, oldest first: slot, id, leader, shreds, transactions, signatures, when it
+/// was made, how many milliseconds later we were done with it, and the slot of the one it is built on.
+priv fn push_past(mut out: std.bytes.Bytes, l: Ledger) {
+    push_number(mut out, "passed", l.passed)
+    push_number(mut out, "refused", l.refused)
+    push_number(mut out, "missed", l.missed)
+    push_number(mut out, "skipped", l.skipped)
+    push_number(mut out, "asked", l.helpers.asked)
+    push_number(mut out, "answered", l.helpers.answered)
+    push_number(mut out, "helpers", l.helpers.warm)
+    push_name(mut out, "run")
+    out.push_byte('[')
+    out.push_u64(if l.run_len > 0 { l.run_from } else { 0 })
+    out.push_byte(',')
+    out.push_u64(l.run_len)
+    out.push_byte(']')
+    push_name(mut out, "blocks")
+    out.push_byte('[')
+    for i in 0..l.past.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        out.push_u64(l.past[i].slot)
+        out.push_str(",\"")
+        out.push_str(base58(l.past[i].id))
+        out.push_str("\",[")
+        out.push_u64(l.past[i].leader.id)
+        out.push_str(",\"")
+        out.push_str(l.past[i].leader.name)
+        out.push_str("\",")
+        out.push_u64(l.past[i].leader.client.to_u64())
+        out.push_byte(']')
+        for n in [l.past[i].shreds, l.past[i].transactions, l.past[i].signatures, l.past[i].made_ms, l.past[i].late_ms, l.past[i].parent] {
+            out.push_byte(',')
+            out.push_u64(n)
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}

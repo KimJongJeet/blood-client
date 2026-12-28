@@ -1,0 +1,168 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-display: var(--font-headline);
+  --font-sans: var(--font-text);
+  --font-mono: var(--font-bytes);
+  --color-ink: #050505;
+  --color-panel: #0d0d0e;
+  --color-well: #18181a;
+  --color-bone: #f7f4f3;
+  --color-blood: #d3202b;
+  --color-accent: #ff6f68;
+  --color-up: #46c988;
+  --color-down: #f0454f;
+  --animate-wave: wave 6s linear infinite;
+  --animate-throb: throb 1s ease-out infinite;
+  --animate-fresh: fresh 2.4s ease-out;
+}
+
+@keyframes wave {
+  to {
+    transform: translateX(-50%);
+  }
+}
+@keyframes fresh {
+  from {
+    background: rgb(211 32 43 / 0.45);
+  }
+}
+@keyframes throb {
+  0%,
+  42%,
+  100% {
+    transform: scale(1);
+  }
+  10% {
+    transform: scale(1.22);
+  }
+  20% {
+    transform: scale(1);
+  }
+  29% {
+    transform: scale(1.13);
+  }
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    scrollbar-color: #4a4a4a #050505;
+    background: #050505;
+    color: #f7f4f3;
+    -webkit-font-smoothing: antialiased;
+    font-synthesis: none;
+  }
+  body {
+    font-family: var(--font-text), sans-serif;
+  }
+  button,
+  summary {
+    cursor: pointer;
+  }
+  ::selection {
+    background: #d3202b;
+    color: #ffffff;
+  }
+  :focus-visible {
+    outline: 2px solid #ffffff;
+    outline-offset: 3px;
+  }
+}
+
+/* The column everything stands in. */
+@utility wrap {
+  margin-inline: auto;
+  width: 100%;
+  max-width: 1296px;
+  padding-inline: clamp(14px, 4.5vw, 56px);
+}
+
+@utility card {
+  border: 1px solid rgb(255 255 255 / 0.1);
+  border-radius: 20px;
+  background: var(--color-panel);
+}
+
+/* Drips of blood in a row, three CSS pixels to a pixel. They hang from what is blood itself. */
+@utility runs {
+  height: 18px;
+  background: var(--color-blood);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='138' height='18' viewBox='0 0 46 6' shape-rendering='crispEdges'%3E%3Cpath d='M2 0h2v2h-2zM8 0h3v5h-1v1h-1v-1h-1zM16 0h2v3h-2zM22 0h2v1h-2zM27 0h3v4h-1v1h-1v-1h-1zM35 0h2v2h-2zM40 0h3v6h-3z'/%3E%3C/svg%3E")
+    repeat-x;
+}
+
+/* The foot of a glass tube, in steps of `--step`, four CSS pixels unless it is said otherwise. */
+@utility vial {
+  --a: var(--step, 4px);
+  --b: calc(2 * var(--a));
+  --c: calc(3 * var(--a));
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - var(--c)), calc(100% - var(--a)) calc(100% - var(--c)), calc(100% - var(--a)) calc(100% - var(--b)), calc(100% - var(--b)) calc(100% - var(--b)), calc(100% - var(--b)) calc(100% - var(--a)), calc(100% - var(--c)) calc(100% - var(--a)), calc(100% - var(--c)) 100%, var(--c) 100%, var(--c) calc(100% - var(--a)), var(--b) calc(100% - var(--a)), var(--b) calc(100% - var(--b)), var(--a) calc(100% - var(--b)), var(--a) calc(100% - var(--c)), 0 calc(100% - var(--c)));
+}
+
+/* Two buttons: side by side, on a phone as wide as the page and without their arrows. */
+@utility pair {
+  display: flex;
+  gap: 12px;
+  @media (width < 40rem) {
+    & > * {
+      flex: 1;
+      padding-inline: 8px;
+    }
+    & svg {
+      display: none;
+    }
+  }
+}
+
+/* A slider: a thin line and a drop to hold it by. */
+@utility slide {
+  height: 32px;
+  width: 100%;
+  cursor: pointer;
+  appearance: none;
+  background: linear-gradient(rgb(255 255 255 / 0.2), rgb(255 255 255 / 0.2)) center / 100% 4px no-repeat;
+  &::-webkit-slider-thumb {
+    appearance: none;
+    width: 26px;
+    height: 26px;
+    border: 5px solid var(--color-blood);
+    border-radius: 50%;
+    background: #fff;
+  }
+  &::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border: 5px solid var(--color-blood);
+    border-radius: 50%;
+    background: #fff;
+  }
+}
+
+@layer components {
+  .font-display {
+    font-weight: 700;
+    letter-spacing: -0.035em;
+  }
+}
+
+/* Figures in the headline's font, all of them equally wide. */
+@utility figures {
+  font-family: var(--font-headline), sans-serif;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  --number-flow-mask-height: 0.08em;
+  & number-flow-react {
+    display: block;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+  }
+}

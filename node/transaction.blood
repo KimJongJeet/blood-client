@@ -1,0 +1,101 @@
+/// Transactions as they lie in a block. Only their shape is read here: who signed which bytes.
+namespace bloodclient
+
+/// One signature in a block: where its key, its own bytes and the message it covers are.
+@derive(Copy)
+pub struct Signed {
+    key: u64
+    seal: u64
+    from: u64
+    to: u64
+}
+
+/// Reads one transaction and adds its signatures to `out`. Refuses what a validator refuses.
+pub fn read_transaction(mut r: std.bytes.Reader, mut out: Vec<Signed>) -> Option<()> {
+    let from = r.pos()
+    let first = r.u8()?
+    if first == 0x81 { return read_new(mut r, from, mut out) }
+    if first == 0 || first > 0x7f { return .None }
+    read_old(mut r, from, first.to_u64(), mut out)
+}
+
+/// How many accounts sign, and how many of the others are only read, once the counts at the top of a
+/// message make sense together.
+priv fn read_signers(mut r: std.bytes.Reader, signers: u8) -> Option<(u64, u64)> {
+    if r.u8()? >= signers { return .None }
+    .Some((signers.to_u64(), r.u8()?.to_u64()))
+}
+
+/// The two older kinds: signatures first, then the message. The younger of them starts with a
+/// version and may name more accounts through lookup tables.
+priv fn read_old(mut r: std.bytes.Reader, start: u64, count: u64, mut out: Vec<Signed>) -> Option<()> {
+    let seals = r.pos()
+    r.skip(count * SIGNATURE)?
+    let from = r.pos()
+    let lead = r.u8()?
+    let versioned = lead > 0x7f
+    if lead > 0x80 { return .None }
+    let head = if versioned { r.u8()? } else { lead }
+    let (signers, readonly) = read_signers(mut r, head)?
+    let keys = read_varint(mut r, 16)?
+    if signers != count || signers + readonly > keys { return .None }
+    let key = r.pos()
+    r.skip(keys * 32 + 32)?
+    let highest: u64 = 0
+    for _ in 0..read_varint(mut r, 16)? {
+        let program = r.u8()?.to_u64()
+        if program == 0 || program >= keys { return .None }
+        let accounts = read_varint(mut r, 16)?
+        for account in r.take(accounts)? { highest = later(highest, account.to_u64()) }
+        let size = read_varint(mut r, 16)?
+        r.skip(size)?
+    }
+    let accounts = keys
+    if versioned {
+        for _ in 0..read_varint(mut r, 16)? {
+            r.skip(32)?
+            let writable = read_varint(mut r, 16)?
+            r.skip(writable)?
+            let readable = read_varint(mut r, 16)?
+            r.skip(readable)?
+            if writable + readable == 0 { return .None }
+            accounts += writable + readable
+        }
+    }
+    let to = r.pos()
+    if highest >= accounts || accounts > 256 || to - start > PACKET_MAX { return .None }
+    for i in 0..count { out.push(Signed { key: key + i * 32, seal: seals + i * SIGNATURE, from, to }) }
+    .Some(())
+}
+
+/// The kind Solana added last: the message first, its lists cut in columns, and the signatures
+/// behind it.
+priv fn read_new(mut r: std.bytes.Reader, from: u64, mut out: Vec<Signed>) -> Option<()> {
+    let head = r.u8()?
+    let (signers, readonly) = read_signers(mut r, head)?
+    let settings = r.u32_le()?
+    // Five settings exist, and the first two make one number.
+    if settings > 0x1f || (settings & 1) != (settings >> 1) & 1 { return .None }
+    r.skip(32)?
+    let instructions = r.u8()?.to_u64()
+    let keys = r.u8()?.to_u64()
+    if signers + readonly > keys { return .None }
+    let key = r.pos()
+    r.skip(keys * 32)?
+    for bit in 0u32..5 {
+        if (settings >> bit) & 1 == 1 { r.skip(4)? }
+    }
+    let heads = r.take(instructions * 4)?.to_vec()
+    for i in 0..instructions {
+        let program = heads[i * 4].to_u64()
+        if program == 0 || program >= keys { return .None }
+        for account in r.take(heads[i * 4 + 1].to_u64())? {
+            if account.to_u64() >= keys { return .None }
+        }
+        r.skip(std.bytes.load_u16_le(heads, i * 4 + 2).to_u64())?
+    }
+    let to = r.pos()
+    r.skip(signers * SIGNATURE)?
+    for i in 0..signers { out.push(Signed { key: key + i * 32, seal: to + i * SIGNATURE, from, to }) }
+    .Some(())
+}

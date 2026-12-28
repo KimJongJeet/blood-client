@@ -1,0 +1,49 @@
+{
+ "holders": [
+  {
+   "address": "7xH9W2u7EJdvoDxmheTrCL46TMByQAVMNXrAEUy77Bbi",
+   "amount": 360287275.074351,
+   "solBalanceDisplay": 0.001104675,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "Pool",
+     "name": "Pumpfun AMM Liquidity Pool"
+    }
+   ]
+  },
+  {
+   "address": "8Powm9KNp8mpiY1mRWXLyu4pNPGL45VcuPLr6kT3gKxA",
+   "amount": 100000000,
+   "solBalanceDisplay": 0.000754475,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {}
+  },
+  {
+   "address": "83o2qYRprf5fAnunX9LXYMv98q4zoCHbWeCRUD9yfRXV",
+   "amount": 37876879.641819,
+   "solBalanceDisplay": 22.303810719,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {}
+  },
+  {
+   "address": "4gkdTbjmQnVRcL7VoM4dkjTLQWch456Goypbq3Q1XmmK",
+   "amount": 368589.54463,
+   "solBalanceDisplay": 0.00086005,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "Bonding Curve",
+     "name": "Pumpfun Bonding Curve"
+    }
+   ]
+  }
+ ],
+ "count": 100
+}

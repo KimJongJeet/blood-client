@@ -1,0 +1,162 @@
+{
+ "holderPnl": {
+  "7QwFhbQYwa77hPAVFymPv8Tes5Nox6TGhBXkyQyEH2Vt": {
+   "realizedPnl": 994.9926660068147,
+   "realizedPnlNative": 16.806151306,
+   "unrealizedPnl": 10.590485815888373,
+   "unrealizedPnlNative": 0.1831815521392789,
+   "totalPnl": 1005.5831518227031,
+   "totalPnlNative": 16.989332858139278,
+   "totalBuys": 6,
+   "totalSells": 3,
+   "boughtAmount": 39884234.296615005,
+   "boughtValue": 760.1951948545702,
+   "boughtValueNative": 12.851952586000001,
+   "soldAmount": 26586508.000733003,
+   "soldValue": 1482.6660235118961,
+   "soldValueNative": 25.044835745999997,
+   "realizedPnlPercentage": 204.02850610850663,
+   "realizedPnlPercentageNative": 203.9907151244162,
+   "unrealizedPnlPercentage": 3.8861053920999664,
+   "unrealizedPnlPercentageNative": 3.9707544920862468,
+   "totalPnlPercentage": 132.27959853325268,
+   "totalPnlPercentageNative": 132.1926201054169
+  },
+  "FUKkAq8YqHpVz6FeMtAZrRhYbe9PGxgjR3vhT3BnqrMY": {
+   "realizedPnl": 646.3562982120184,
+   "realizedPnlNative": 10.864420614,
+   "unrealizedPnl": 0,
+   "unrealizedPnlNative": 0,
+   "totalPnl": 646.3562982120184,
+   "totalPnlNative": 10.864420614,
+   "totalBuys": 1,
+   "totalSells": 1,
+   "boughtAmount": 66336791.225968,
+   "boughtValue": 161.63518339421938,
+   "boughtValueNative": 2.716880184,
+   "soldAmount": 66336791.225968,
+   "soldValue": 807.9914816062378,
+   "soldValueNative": 13.581300798,
+   "realizedPnlPercentage": 399.88589404795033,
+   "realizedPnlPercentageNative": 399.88589404795044,
+   "unrealizedPnlPercentage": 0,
+   "unrealizedPnlPercentageNative": 0,
+   "totalPnlPercentage": 399.88589404795033,
+   "totalPnlPercentageNative": 399.88589404795044
+  },
+  "3dpykPzL2GnDF84uaKVyEfgUur1H8Y2ad9kczozqSqFN": {
+   "realizedPnl": 549.7592622832835,
+   "realizedPnlNative": 9.301589211191878,
+   "unrealizedPnl": 0,
+   "unrealizedPnlNative": 0,
+   "totalPnl": 549.7592622832835,
+   "totalPnlNative": 9.301589211191878,
+   "totalBuys": 5,
+   "totalSells": 6,
+   "boughtAmount": 29608512.057628997,
+   "boughtValue": 364.2789433660743,
+   "boughtValueNative": 6.129921862,
+   "soldAmount": 13606343.315981,
+   "soldValue": 717.160594595236,
+   "soldValueNative": 12.118543376000002,
+   "realizedPnlPercentage": 328.40793719539016,
+   "realizedPnlPercentageNative": 330.200232839978,
+   "unrealizedPnlPercentage": 0,
+   "unrealizedPnlPercentageNative": 0,
+   "totalPnlPercentage": 328.40793719539016,
+   "totalPnlPercentageNative": 330.200232839978
+  },
+  "9PsofDDmHLHGbADu29Y1ukY7p7tN3KywDQ7bKeTqWMfe": {
+   "realizedPnl": 516.9021108033901,
+   "realizedPnlNative": 8.688461709999999,
+   "unrealizedPnl": 0,
+   "unrealizedPnlNative": 0,
+   "totalPnl": 516.9021108033901,
+   "totalPnlNative": 8.688461709999999,
+   "totalBuys": 1,
+   "totalSells": 1,
+   "boughtAmount": 52662906.038555,
+   "boughtValue": 112.62412890033482,
+   "boughtValueNative": 1.8930672,
+   "soldAmount": 52662906.038555,
+   "soldValue": 629.526239703725,
+   "soldValueNative": 10.58152891,
+   "realizedPnlPercentage": 458.9621387978197,
+   "realizedPnlPercentageNative": 458.9621387978197,
+   "unrealizedPnlPercentage": 0,
+   "unrealizedPnlPercentageNative": 0,
+   "totalPnlPercentage": 458.9621387978197,
+   "totalPnlPercentageNative": 458.9621387978197
+  }
+ },
+ "holders": [
+  {
+   "address": "7QwFhbQYwa77hPAVFymPv8Tes5Nox6TGhBXkyQyEH2Vt",
+   "amount": 13297726.295882,
+   "solBalance": "26461506751",
+   "solBalanceDisplay": 26.461506751,
+   "addressInfo": {
+    "fundingAddress": "8ycmQxuyzbPKeXrdzLLe7sADupQbEo3StErhjmJH7NZd",
+    "fundingAmount": 1.572836539,
+    "fundingTx": "5b8myKS1ZrARGqqqNrdFFsniLhUKYQ1gNnKUGEU1KoHnsN9LoUfHFCmzwCNidFDgtYWA6si5C7djseFJ5zpnCqKF",
+    "fundingBlockTime": "2026-08-03T17:01:28Z",
+    "fundingSlot": 437009476
+   },
+   "tags": [],
+   "holderTags": [],
+   "usernames": {},
+   "lastActiveTime": "2026-12-28T05:39:48.000Z"
+  },
+  {
+   "address": "3dpykPzL2GnDF84uaKVyEfgUur1H8Y2ad9kczozqSqFN",
+   "amount": 0,
+   "solBalance": "45579461282",
+   "solBalanceDisplay": 45.579461282,
+   "addressInfo": {
+    "fundingAddress": "Ac4tz4Zq9Mm3akcKAr2FQG1XYgo914K1JSFNzXY2KX1e",
+    "fundingAmount": 94.583316036,
+    "fundingTx": "3PKJ9yaNF1usCbhMKgB8Z5xkczYn3GoHg99sjCUPbrWBUuQRnTHm9oPsXNVSkp1HBbJDnBa8VjEg3nbHRWn1mEXb",
+    "fundingBlockTime": "2026-12-27T02:20:49Z",
+    "fundingSlot": 486428131
+   },
+   "tags": [],
+   "holderTags": [],
+   "usernames": {},
+   "lastActiveTime": "2026-12-28T05:33:10.000Z"
+  },
+  {
+   "address": "9PsofDDmHLHGbADu29Y1ukY7p7tN3KywDQ7bKeTqWMfe",
+   "amount": 0,
+   "solBalance": "584152991",
+   "solBalanceDisplay": 0.584152991,
+   "addressInfo": {
+    "fundingAddress": "986zdWGJuwTtg7HdJWYZ1KUCEcSNhyqRmKvemzjBK6Jz",
+    "fundingAmount": 0.05767344,
+    "fundingTx": "4eYMamkw1TMyeQfDCD38HUSBYzVf2Ka3hxadJ75G2J1cwN1xwtWwbe4ecUw53VdU7XMDHoFrcyfWxjfYMmN6VkF4",
+    "fundingBlockTime": "2026-12-07T21:03:07Z",
+    "fundingSlot": 478731743
+   },
+   "tags": [],
+   "holderTags": [],
+   "usernames": {},
+   "lastActiveTime": "2026-12-28T02:07:47.000Z"
+  },
+  {
+   "address": "FUKkAq8YqHpVz6FeMtAZrRhYbe9PGxgjR3vhT3BnqrMY",
+   "amount": 0,
+   "solBalance": "2786978869",
+   "solBalanceDisplay": 2.786978869,
+   "addressInfo": {
+    "fundingAddress": "iGdFcQoyR2MwbXMHQskhmNsqddZ6rinsipHc4TNSdwu",
+    "fundingAmount": 0.096365,
+    "fundingTx": "5KxCJFxfwcxNkx7GHfJSymwJYUocNf3xE54S97aWGNDcpLxnXdBXBjz6X5xgEb2ty7b4YKDtTZYBQAoPb8YgXtMK",
+    "fundingBlockTime": "2026-11-20T04:58:19Z",
+    "fundingSlot": 471611628
+   },
+   "tags": [],
+   "holderTags": [],
+   "usernames": {},
+   "lastActiveTime": "2026-12-28T02:07:45.000Z"
+  }
+ ]
+}

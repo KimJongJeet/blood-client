@@ -1,0 +1,171 @@
+/// A pool and the five things that can happen to it.
+///
+/// The pool keeps its own books: what it holds, what it owes to the house, how many shares there are. Tokens that
+/// somebody simply sends to a vault are in no book and change no price.
+namespace plasmamm
+
+/// "PLASMAMM"
+priv const MAGIC: u64 = 0x4d4d_414d_5341_4c50
+pub const POOL_LEN: u64 = 216
+
+/// 87Ef24NgfZrKUJRPB7vtTk1wLsnHWumh4Ekx6RbcWPPs. What pools owe to the house can only go here.
+priv const HOUSE: [u64; 4] = [0x27b1_894e_d0bb_9a69, 0x93c8_2e75_3927_b96e, 0xbed3_fd8d_2fc5_42b3, 0xbe90_eecf_cc6f_8960]
+
+// Where a pool keeps what: the fee and the bump share the second word.
+priv const FEE: u64 = 8
+priv const POOL_BUMP: u64 = 10
+priv const SHARES_MINT: u64 = 144
+priv const SHARES: u64 = 208
+
+/// One of the two tokens of a pool, and where the pool keeps what it knows about it.
+@derive(Copy)
+priv struct Side { mint: u64, vault: u64, has: u64, owes: u64 }
+priv const A: Side = Side { mint: 16, vault: 80, has: 176, owes: 192 }
+priv const B: Side = Side { mint: 48, vault: 112, has: 184, owes: 200 }
+
+/// The first account is always the pool, the second the address that signs for it.
+priv fn pool_of(input: Input) -> Account needs { std.Unsafe } fails { Fault } {
+    let pool = input.account(0)?
+    if !pool.owner().is(input.program()) || pool.len() != POOL_LEN || pool.u64(0) != MAGIC { fail .BadPool }
+    pool
+}
+
+pub fn Account.signer(pool: Account) -> Signer needs { std.Unsafe } { Signer.Pool { pool, bump: pool.u8(POOL_BUMP) } }
+
+/// An account that has to be the one the pool names.
+pub fn Input.named(input: Input, i: u64, pool: Account, at: u64) -> Account needs { std.Unsafe } fails { Fault } {
+    let account = input.account(i)?
+    if !account.key().is(pool.key_at(at)) { fail .WrongAccount }
+    account
+}
+
+/// After every change the vault has to hold what the books say.
+@overflow(trap)
+priv fn check_books(pool: Account, side: Side, vault: Account) needs { std.Unsafe } fails { Fault } {
+    if vault.u64(AMOUNT) < pool.u64(side.has) + pool.u64(side.owes) { fail .NotCovered }
+}
+
+/// Opens a pool. The accounts are made in the same transaction, the program only checks them.
+///
+/// Accounts: pool (signs), authority, mint A, mint B, vault A, vault B, shares mint. Data: tag, fee in hundredths of a
+/// percent as u16.
+priv fn open(input: Input) needs { std.Unsafe, Solana } fails { Fault } {
+    input.expect(3)?
+    let fee = load_u16(input.at + 1)
+    if fee == 0 || fee > FEE_MAX { fail .BadFee }
+    let pool = input.signer(0)?
+    if !pool.owner().is(input.program()) || pool.len() != POOL_LEN || pool.u64(0) != 0 { fail .BadPool }
+    let (authority, bump) = find_authority(pool, input.program())?
+    if !input.account(1)?.key().is(authority) { fail .WrongAccount }
+    let mint_a = input.account(2)?
+    let mint_b = input.account(3)?
+    let shares = input.account(6)?
+    if mint_a.key().is(mint_b.key()) { fail .BadMint }
+    for (side, mint, i) in [(A, mint_a, 4u64), (B, mint_b, 5u64)] {
+        let vault = input.account(i)?
+        check_mint(mint)?
+        check_vault(vault, mint, authority)?
+        if mint.key().is(shares.key()) { fail .BadShares }
+        mint.key().copy_to(pool.key_at(side.mint).at)
+        vault.key().copy_to(pool.key_at(side.vault).at)
+    }
+    check_shares(shares, authority)?
+    shares.key().copy_to(pool.key_at(SHARES_MINT).at)
+    pool.set_u64(FEE, fee | (bump.to_u64() << 16))
+    pool.set_u64(0, MAGIC)
+}
+
+/// Accounts: pool, authority, user (signs), the user's A, B and shares, vault A, vault B, mint A, mint B, shares mint,
+/// the token programs. Data: tag, the most of A, the most of B, the fewest shares.
+priv fn deposit(input: Input) needs { std.Unsafe, Solana } fails { Fault } {
+    input.expect(25)?
+    let pool = pool_of(input)?
+    let user = input.signer(2)?
+    let shares_mint = input.named(10, pool, SHARES_MINT)?
+    let (a, b, all) = (pool.u64(A.has), pool.u64(B.has), pool.u64(SHARES))
+    let first = all == 0
+    let added = if first {
+        first_stake(input.number(1), input.number(9))?
+    } else {
+        stake(input.number(1), input.number(9), a, b, all)?
+    }
+    let given = if first { added.shares - LOCKED } else { added.shares }
+    if given < input.number(17) { fail .TooLittle }
+    pool.set_u64(A.has, a.checked_add(added.a) ?? fail_much()?)
+    pool.set_u64(B.has, b.checked_add(added.b) ?? fail_much()?)
+    pool.set_u64(SHARES, all.checked_add(added.shares) ?? fail_much()?)
+    for (side, amount, i) in [(A, added.a, 0u64), (B, added.b, 1u64)] {
+        let vault = input.named(6 + i, pool, side.vault)?
+        transfer(input.account(3 + i)?, input.named(8 + i, pool, side.mint)?, vault, user, amount, .User)?
+        check_books(pool, side, vault)?
+    }
+    mint_shares(shares_mint, input.account(5)?, input.account(1)?, given, pool.signer())?
+}
+
+priv fn fail_much() -> u64 fails { Fault } { fail .TooMuch }
+
+/// Accounts: as for a deposit. Data: tag, the shares, the least of A, the least of B.
+priv fn withdraw(input: Input) needs { std.Unsafe, Solana } fails { Fault } {
+    input.expect(25)?
+    let pool = pool_of(input)?
+    let user = input.signer(2)?
+    let shares_mint = input.named(10, pool, SHARES_MINT)?
+    let (a, b, all) = (pool.u64(A.has), pool.u64(B.has), pool.u64(SHARES))
+    let taken = worth(input.number(1), a, b, all)?
+    if taken.a < input.number(9) || taken.b < input.number(17) { fail .TooLittle }
+    pool.set_u64(A.has, a - taken.a)
+    pool.set_u64(B.has, b - taken.b)
+    pool.set_u64(SHARES, all - taken.shares)
+    burn_shares(shares_mint, input.account(5)?, user, taken.shares)?
+    for (side, amount, i) in [(A, taken.a, 0u64), (B, taken.b, 1u64)] {
+        let vault = input.named(6 + i, pool, side.vault)?
+        transfer(vault, input.named(8 + i, pool, side.mint)?, input.account(3 + i)?, input.account(1)?, amount, pool.signer())?
+        check_books(pool, side, vault)?
+    }
+}
+
+/// Accounts: pool, authority, user (signs), what the user pays from, what the user is paid to, the vault that is paid,
+/// the vault that pays, the mints in the same order, the token programs. Data: tag, the amount, the least to get.
+/// The vaults say which way the swap goes.
+priv fn swap(input: Input) needs { std.Unsafe, Solana } fails { Fault } {
+    input.expect(17)?
+    let amount = input.number(1)
+    let pool = pool_of(input)?
+    let user = input.signer(2)?
+    let forth = input.account(5)?.key().is(pool.key_at(A.vault))
+    let (into, from) = if forth { (A, B) } else { (B, A) }
+    let vault_in = input.named(5, pool, into.vault)?
+    let vault_out = input.named(6, pool, from.vault)?
+    let (has_in, has_out) = (pool.u64(into.has), pool.u64(from.has))
+    let done = trade(amount, has_in, has_out, load_u16(pool.key_at(FEE).at))?
+    if done.out < input.number(9) { fail .TooLittle }
+    let left_in = has_in.checked_add(amount - done.owed) ?? fail_much()?
+    let left_out = has_out - done.out
+    // The formula already says so. This makes the program refuse if the formula were ever wrong.
+    if !multiply(left_in, left_out).at_least(multiply(has_in, has_out)) { fail .NotCovered }
+    pool.set_u64(into.has, left_in)
+    pool.set_u64(into.owes, pool.u64(into.owes) + done.owed)
+    pool.set_u64(from.has, left_out)
+    transfer(input.account(3)?, input.named(7, pool, into.mint)?, vault_in, user, amount, .User)?
+    transfer(vault_out, input.named(8, pool, from.mint)?, input.account(4)?, input.account(1)?, done.out, pool.signer())?
+    check_books(pool, into, vault_in)?
+    check_books(pool, from, vault_out)?
+}
+
+/// Sends the house its part. Anyone may ask for it, the tokens can only go to the house.
+///
+/// Accounts: pool, authority, the house's A and B, vault A, vault B, mint A, mint B, the token programs. Data: tag.
+priv fn collect(input: Input) needs { std.Unsafe, Solana } fails { Fault } {
+    input.expect(1)?
+    let pool = pool_of(input)?
+    for (side, i) in [(A, 0u64), (B, 1u64)] {
+        let to = input.account(2 + i)?
+        let vault = input.named(4 + i, pool, side.vault)?
+        let owed = pool.u64(side.owes)
+        if owed == 0 { continue }
+        if to.len() < HOLDER_LEN || !to.key_at(HOLDER).is_known(HOUSE) { fail .WrongAccount }
+        pool.set_u64(side.owes, 0)
+        transfer(vault, input.named(6 + i, pool, side.mint)?, to, input.account(1)?, owed, pool.signer())?
+        check_books(pool, side, vault)?
+    }
+}

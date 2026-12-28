@@ -1,0 +1,28 @@
+import type { Metadata, Viewport } from "next";
+import { Bricolage_Grotesque, Instrument_Sans, Red_Hat_Mono } from "next/font/google";
+import { Footer } from "@/components/Footer";
+import { Header } from "@/components/Header";
+import "./globals.css";
+
+const headline = Bricolage_Grotesque({ subsets: ["latin"], axes: ["opsz"], variable: "--font-headline" });
+const text = Instrument_Sans({ subsets: ["latin"], variable: "--font-text" });
+const bytes = Red_Hat_Mono({ subsets: ["latin"], variable: "--font-bytes" });
+
+export const metadata: Metadata = {
+  title: "Blood Client",
+  description: "A Solana client written in Blood. It reads every block live, without an RPC.",
+};
+
+export const viewport: Viewport = { themeColor: "#050505" };
+
+export default function Layout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en" className={`${headline.variable} ${text.variable} ${bytes.variable}`}>
+      <body className="overflow-x-clip">
+        <Header />
+        {children}
+        <Footer />
+      </body>
+    </html>
+  );
+}

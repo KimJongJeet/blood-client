@@ -1,0 +1,170 @@
+/// What the program knows about tokens: which mints and token accounts a pool can trust, and how to call the two token
+/// programs.
+namespace plasmamm
+
+/// TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
+priv const TOKEN: [u64; 4] = [0x93a1_65d7_e1f6_dd06, 0xac79_ebce_46e1_cbd9, 0x9137_5b5f_ed85_b41c, 0xa900_ff7e_85f5_8c3a]
+/// TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb
+priv const TOKEN_2022: [u64; 4] = [0xde8f_75ee_e1f6_dd06, 0xdacd_6ce4_bc5d_4218, 0x270d_b983_4dfc_1ab6, 0xfc8b_a1d8_28f9_bdfe]
+
+priv const MINT_LEN: u64 = 82
+priv const SUPPLY: u64 = 36
+priv const DECIMALS: u64 = 44
+priv const MINT_LIVES: u64 = 45
+priv const FREEZER: u64 = 46
+
+priv const HOLDER_LEN: u64 = 165
+priv const HOLDER: u64 = 32
+priv const AMOUNT: u64 = 64
+priv const DELEGATE: u64 = 72
+priv const STATE: u64 = 108
+priv const CLOSER: u64 = 129
+
+/// Token-2022 writes extensions behind both kinds of accounts, after a byte that says which kind it is.
+priv const KIND: u64 = 165
+priv const EXTENSIONS: u64 = 166
+priv const A_MINT: u8 = 1
+priv const A_HOLDER: u8 = 2
+/// An account of this length is a list of signers, whatever its bytes look like.
+priv const SIGNERS_LEN: u64 = 355
+
+/// Refuses an account of Token-2022 with any extension outside `from..=to`. All the others are refused by not being
+/// named: fees on transfers, hooks, a delegate over everyone's tokens, a pause button, a mint that can be closed.
+@overflow(wrap)
+priv fn only_extensions(a: Account, kind: u8, from: u64, to: u64) -> bool needs { std.Unsafe } {
+    let len = a.len()
+    if len <= EXTENSIONS || len == SIGNERS_LEN || a.u8(KIND) != kind { return false }
+    let at = EXTENSIONS
+    while at + 4 <= len {
+        let extension = a.u16(at)
+        if extension == 0 { return true }
+        if extension < from || extension > to { return false }
+        at = at + 4 + a.u16(at + 2)
+    }
+    true
+}
+
+/// A mint a pool can hold: of either token program, and with nothing on it but a name, a picture or a group.
+priv fn check_mint(mint: Account) needs { std.Unsafe } fails { Fault } {
+    let known = mint.owner().is_known(TOKEN)
+    if !known && !mint.owner().is_known(TOKEN_2022) { fail .BadMint }
+    if mint.len() != MINT_LEN && (known || !only_extensions(mint, A_MINT, 18, 23)) { fail .BadMint }
+    if mint.u8(MINT_LIVES) != 1 { fail .BadMint }
+}
+
+/// A vault: an ordinary token account that answers to the pool's authority and to nobody else.
+priv fn check_vault(vault: Account, mint: Account, authority: Key) needs { std.Unsafe } fails { Fault } {
+    if !vault.owner().is(mint.owner()) { fail .BadVault }
+    // The one extension allowed says that the account can never change hands.
+    if vault.len() != HOLDER_LEN && (vault.owner().is_known(TOKEN) || !only_extensions(vault, A_HOLDER, 7, 7)) {
+        fail .BadVault
+    }
+    if !vault.key_at(0).is(mint.key()) || !vault.key_at(HOLDER).is(authority) { fail .BadVault }
+    if vault.u8(STATE) != 1 || vault.u32(DELEGATE) != 0 || vault.u32(CLOSER) != 0 { fail .BadVault }
+}
+
+/// The mint of a pool's shares: empty, and only the pool's authority can mint.
+priv fn check_shares(mint: Account, authority: Key) needs { std.Unsafe } fails { Fault } {
+    if !mint.owner().is_known(TOKEN) || mint.len() != MINT_LEN || mint.u8(MINT_LIVES) != 1 { fail .BadShares }
+    if mint.u32(0) != 1 || !mint.key_at(4).is(authority) { fail .BadShares }
+    if mint.u64(SUPPLY) != 0 || mint.u32(FREEZER) != 0 { fail .BadShares }
+}
+
+/// Calls into the rest of Solana. The addresses point at the structures of its C interface.
+priv extern service Solana {
+    fn invoke(instruction: u64, accounts: u64, accounts_len: u64, signers: u64, signers_len: u64) -> u64 = "sol_invoke_signed_c"
+    fn find_address(seeds: u64, seeds_len: u64, program: u64, address: u64, bump: u64) -> u64 = "sol_try_find_program_address"
+}
+
+// The places of those structures on the heap.
+priv const CALL: u64 = HEAP + 256
+priv const NAMED: u64 = HEAP + 320
+priv const PASSED: u64 = HEAP + 384
+priv const SEEDS: u64 = HEAP + 640
+priv const SIGNER: u64 = HEAP + 672
+priv const BUMP: u64 = HEAP + 688
+priv const FOUND: u64 = HEAP + 696
+/// One byte before a multiple of eight, so that the amount behind the tag is aligned.
+priv const DATA: u64 = HEAP + 735
+
+/// Who signs for a call: whoever signed this instruction, or the pool, whose signature is its address and its bump.
+@derive(Copy)
+priv enum Signer { User, Pool { pool: Account, bump: u8 } }
+
+@overflow(wrap)
+priv fn put_seeds(pool: Account, bump: u8) needs { std.Unsafe } {
+    store_u8(BUMP, bump)
+    store_u64(SEEDS, pool.key().at)
+    store_u64(SEEDS + 8, 32)
+    store_u64(SEEDS + 16, BUMP)
+    store_u64(SEEDS + 24, 1)
+    store_u64(SIGNER, SEEDS)
+    store_u64(SIGNER + 8, 2)
+}
+
+/// Finds the address that signs for a pool, and the bump that leads to it.
+priv fn find_authority(pool: Account, program: Key) -> (Key, u8) needs { std.Unsafe, Solana } fails { Fault } {
+    put_seeds(pool, 0)
+    if Solana.find_address(SEEDS, 1, program.at, FOUND, BUMP) != 0 { fail .CallFailed }
+    (Key { at: FOUND }, load_u8(BUMP))
+}
+
+/// Names one account of a call and passes it along.
+@overflow(wrap)
+priv fn put_account(i: u64, a: Account, written: u64, signs: u64) needs { std.Unsafe } {
+    let name = NAMED + i * 16
+    store_u64(name, a.key().at)
+    store_u64(name + 8, written | (signs << 8))
+    let pass = PASSED + i * 56
+    store_u64(pass, a.key().at)
+    store_u64(pass + 8, a.lamports_at())
+    store_u64(pass + 16, a.len())
+    store_u64(pass + 24, a.data_at())
+    store_u64(pass + 32, a.owner().at)
+    store_u64(pass + 40, 0)
+    store_u64(pass + 48, a.flags() & 0xff_ffff)
+}
+
+@overflow(wrap)
+priv fn call(program: Key, accounts: u64, tag: u8, amount: u64, len: u64, by: Signer) needs { std.Unsafe, Solana } fails { Fault } {
+    store_u8(DATA, tag)
+    store_u64(DATA + 1, amount)
+    store_u64(CALL, program.at)
+    store_u64(CALL + 8, NAMED)
+    store_u64(CALL + 16, accounts)
+    store_u64(CALL + 24, DATA)
+    store_u64(CALL + 32, len)
+    let signers: u64 = match by {
+        .User => 0
+        .Pool { pool, bump } => {
+            put_seeds(pool, bump)
+            1
+        }
+    }
+    if Solana.invoke(CALL, PASSED, accounts, SIGNER, signers) != 0 { fail .CallFailed }
+}
+
+/// `TransferChecked`: the token program compares the mint and its decimals as well.
+priv fn transfer(from: Account, mint: Account, to: Account, authority: Account, amount: u64, by: Signer) needs { std.Unsafe, Solana } fails { Fault } {
+    if amount == 0 { return }
+    put_account(0, from, 1, 0)
+    put_account(1, mint, 0, 0)
+    put_account(2, to, 1, 0)
+    put_account(3, authority, 0, 1)
+    store_u8(DATA + 9, mint.u8(DECIMALS))
+    call(mint.owner(), 4, 12, amount, 10, by)?
+}
+
+priv fn mint_shares(mint: Account, to: Account, authority: Account, amount: u64, by: Signer) needs { std.Unsafe, Solana } fails { Fault } {
+    put_account(0, mint, 1, 0)
+    put_account(1, to, 1, 0)
+    put_account(2, authority, 0, 1)
+    call(mint.owner(), 3, 7, amount, 9, by)?
+}
+
+priv fn burn_shares(mint: Account, from: Account, authority: Account, amount: u64) needs { std.Unsafe, Solana } fails { Fault } {
+    put_account(0, from, 1, 0)
+    put_account(1, mint, 1, 0)
+    put_account(2, authority, 0, 1)
+    call(mint.owner(), 3, 8, amount, 9, .User)?
+}

@@ -1,0 +1,39 @@
+namespace bloodclient
+
+priv fn varint(bytes: [u8], bits: u32) -> Option<u64> {
+    let r = std.bytes.Reader.new(bytes)
+    let got = read_varint(mut r, bits)
+    if r.is_empty() { got } else { .None }
+}
+
+test "a varint reads back what was written" {
+    for value in [0u64, 1, 127, 128, 300, 16383, 16384, 65535, 1766730000123, 18446744073709551615] {
+        let out = std.bytes.Bytes.new()
+        push_varint(mut out, value)
+        assert varint(out, 64) == .Some(value)
+    }
+}
+
+test "a varint has one encoding, and it fits its width" {
+    assert varint(b"\x80\x00", 16) == .None
+    assert varint(b"\xff\xff\x03", 16) == .Some(65535)
+    assert varint(b"\xff\xff\x04", 16) == .None
+    assert varint(b"\xff\xff\xff\x01", 16) == .None
+    assert varint(b"\x80", 64) == .None
+    assert varint(b"", 64) == .None
+}
+
+test "keys print as Solana prints them" {
+    let system: [u8; 32] = [0; 32]
+    assert base58(system) == "11111111111111111111111111111111"
+    let vote: [u8; 32] = [7, 97, 72, 29, 53, 116, 116, 187, 124, 77, 118, 36, 235, 211, 189, 179, 216, 53, 94, 115, 209, 16, 67, 252, 13, 163, 83, 128, 0, 0, 0, 0]
+    assert base58(vote) == "Vote111111111111111111111111111111111111111"
+}
+
+test "an address is a tag and its octets" {
+    let r = std.bytes.Reader.new(b"\x00\x00\x00\x00\x01\x02\x03\x04")
+    let .Some(ip) = read_ip(mut r) else { assert false; return }
+    assert ip.text() == "1.2.3.4"
+    let bad = std.bytes.Reader.new(b"\x02\x00\x00\x00\x01\x02\x03\x04")
+    assert read_ip(mut bad) is .None
+}

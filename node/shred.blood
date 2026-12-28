@@ -1,0 +1,108 @@
+/// Data shreds: the signed pieces a block travels in. Thirty-two of them share one signature, and a
+/// hash tree shows that each one belongs to it.
+namespace bloodclient
+
+/// The size of a data shred, full or not.
+pub const SHRED_SIZE: u64 = 1203
+
+/// How many data shreds share one signature. Solana calls the group an FEC set.
+pub const SET_SIZE: u64 = 32
+
+/// The most data shreds Solana lets a block have.
+pub const SHREDS_MAX: u64 = 32768
+
+priv const SEAL: u64 = 64
+priv const DATA_AT: u64 = 88
+priv const STEPS: u64 = 6
+priv const STEP: u64 = 20
+
+/// One data shred. `root` is what its bytes and its proof lead to: the hash its leader signed.
+/// `chained` is the root of the set before.
+@derive(Copy)
+pub struct Shred {
+    slot: u64
+    parent: u64
+    index: u64
+    version: u16
+    ends_part: bool
+    ends_block: bool
+    end: u64
+    chained: [u8; 32]
+    root: [u8; 32]
+}
+
+/// Reads a data shred and follows its proof. Refuses the shapes a validator throws away.
+pub fn read_shred(bytes: [u8]) -> Option<Shred> {
+    if bytes.len() != SHRED_SIZE { return .None }
+    // Two kinds are left on the network. The second ends in the signature of whoever passed it on,
+    // which the tree does not cover.
+    let proof: u64 = match bytes[SEAL] {
+        0x96 => 1083,
+        0xb6 => 1019,
+        _ => return .None,
+    }
+    let slot = std.bytes.load_u64_le(bytes, 65)
+    let index = std.bytes.load_u32_le(bytes, 73).to_u64()
+    let set = std.bytes.load_u32_le(bytes, 79).to_u64()
+    let back = std.bytes.load_u16_le(bytes, 83).to_u64()
+    let ends_part = (bytes[85] & 0x40) != 0
+    let ends_block = (bytes[85] & 0x80) != 0
+    let end = std.bytes.load_u16_le(bytes, 86).to_u64()
+    let place = index % SET_SIZE
+    if index >= SHREDS_MAX || set != index - place { return .None }
+    if back == 0 || back > slot { return .None }
+    if end < DATA_AT || end > proof - 32 { return .None }
+    if ends_part && place != SET_SIZE - 1 { return .None }
+    if ends_block && !ends_part { return .None }
+    let leaf = std.crypto.Sha256.new()
+    leaf.update(b"\x00SOLANA_MERKLE_SHREDS_LEAF")
+    leaf.update(bytes[SEAL..proof])
+    let root = leaf.finish()
+    for step in 0..STEPS {
+        let at = proof + step * STEP
+        let other = bytes[at..at + STEP]
+        root = if (place >> step) & 1 == 0 { tree_node(root, other) } else { tree_node(other, root) }
+    }
+    .Some(Shred {
+        slot
+        parent: slot - back
+        index
+        version: std.bytes.load_u16_le(bytes, 77)
+        ends_part
+        ends_block
+        end
+        chained: key_of(bytes[proof - 32..proof])
+        root
+    })
+}
+
+/// Joins two branches of a shred tree. Only the first twenty bytes of a hash go up.
+pub fn tree_node(left: [u8], right: [u8]) -> [u8; 32] requires left.len >= 20 && right.len >= 20 {
+    let h = std.crypto.Sha256.new()
+    h.update(b"\x01SOLANA_MERKLE_SHREDS_NODE")
+    h.update(left[0..STEP])
+    h.update(right[0..STEP])
+    h.finish()
+}
+
+/// The name of a block: the root of a second tree, over the roots of its sets and a last leaf that
+/// ties in the parent. A branch without a partner is joined with itself.
+pub fn block_id(roots: Vec<[u8; 32]>, parent: u64, parent_id: [u8; 32]) -> [u8; 32] {
+    let last = std.bytes.Bytes.with_capacity(44)
+    last.push_u64_le(parent)
+    last.push_bytes(parent_id)
+    last.push_u32_le(roots.len().to_u32())
+    let level: Vec<[u8; 32]> = Vec.with_capacity(roots.len() + 1)
+    for root in roots { level.push(root) }
+    level.push(std.crypto.sha256(last))
+    while level.len() > 1 {
+        let above: Vec<[u8; 32]> = Vec.with_capacity(level.len() / 2 + 1)
+        let i: u64 = 0
+        while i < level.len() {
+            above.push(tree_node(level[i], if i + 1 < level.len() { level[i + 1] } else { level[i] }))
+            i += 2
+        }
+        level = move above
+    }
+    level[0]
+}

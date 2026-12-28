@@ -1,0 +1,333 @@
+/// The nodes we ask for the pieces of blocks: who they are, whose turn it is, and who answers. Like the
+/// rest of the decisions this touches no socket.
+///
+/// To read every block takes about 3,000 questions a second. A few hundred near nodes share them, so that
+/// each gets a handful a second and hardly notices.
+namespace bloodclient
+
+/// A node we ask for pieces. `tag` goes into every question to it and comes back behind the answer, so
+/// nobody else can speak for it. It is warm once it took our pong or gave an answer. `trust` is the share
+/// of questions it answers, in 1024ths: a question takes an eighth of it, a good answer gives 128 back.
+/// While an answer is on its way the trust is lower, so the quick ones are asked more often. `heard`
+/// counts its answers since the last tick, and `spoke_ns` is when the last one came.
+@derive(Copy)
+priv struct Helper {
+    key: [u8; 32]
+    at: std.sys.SocketAddr
+    tag: u32
+    rtt_us: u64
+    warm: bool
+    trust: u64
+    heard: u64
+    spoke_ns: u64
+    knocks: u64
+    knocked_ns: u64
+    pinged_ns: u64
+    since_ns: u64
+}
+
+/// `index` says where in `all` an address is, `away` until when one is left alone, `free` who was not
+/// asked since the last tick. `want` and `reach_us` say how many helpers there should be, and how near.
+/// `slack_ns` is how much longer than the road an answer takes, `sway_ns` how much that varies.
+pub struct Helpers {
+    all: Vec<Helper>
+    index: std.SecureMap<u64, u64>
+    away: std.SecureMap<u64, u64>
+    free: Vec<u64>
+    warm: u64
+    slack_ns: u64
+    sway_ns: u64
+    pings: u64
+    want: u64
+    reach_us: u64
+    slot: u64
+    looked_ns: u64
+    asked: u64
+    answered: u64
+    secret: std.crypto.SipKey
+    rng: std.rand.Rng
+}
+
+/// How many nodes we ask, and how many of them have to be warm before we begin: enough to carry every
+/// block. A network with fewer nodes than that has to do with half of what it has.
+priv const HELPERS: u64 = 400
+priv const HELPERS_WARM: u64 = 200
+priv const HELPERS_FEW: u64 = 12
+
+/// They come from this many of the nearest nodes, so that others can take their turn.
+priv const HELPERS_NEAR: u64 = 600
+
+/// An answer gets no less and no more than this on top of the road before it counts as lost.
+priv const GRACE_MIN_NS: u64 = 20_000_000
+priv const GRACE_MAX_NS: u64 = 500_000_000
+
+/// Answers of one helper we look at between two ticks. More than that is no answer to us.
+priv const HELPER_ANSWERS: u64 = 16
+
+/// Newcomers a tick, how long each has to open the door, and how often we knock.
+priv const HELPERS_NEW: u64 = 4
+priv const KNOCK_NS: u64 = 2_100_000_000
+priv const KNOCKS: u64 = 3
+
+/// A ping makes us check one signature and write another. So we look at this many between two ticks, and
+/// at one a second from each helper.
+priv const HELPERS_PINGS: u64 = 6
+priv const HELPER_PING_NS: u64 = 1_000_000_000
+
+/// How long somebody serves before it may rest, and how long one that left is not asked again.
+priv const SHIFT_NS: u64 = 600_000_000_000
+priv const AWAY_NS: u64 = 120_000_000_000
+priv const AWAY_MAX: u64 = 4096
+
+priv const TRUST: u64 = 1024
+
+/// If the helpers answer less than this on average, our own line loses the answers. Then a helper has to
+/// go only if it was silent for so long while others spoke.
+priv const TRUST_FAIR: u64 = 768
+priv const SILENT_NS: u64 = 20_000_000_000
+
+pub fn Helpers.new(seed: u64) -> Helpers {
+    let rng = std.rand.seeded(seed)
+    let secret: [u8; 16] = [0; 16]
+    for i in 0..16 { secret[i] = (rng.next() >> 56).to_u8() }
+    let key = std.crypto.SipKey.from_bytes(secret)
+    Helpers {
+        all: []
+        index: std.SecureMap.with_key(key)
+        away: std.SecureMap.with_key(key)
+        free: []
+        warm: 0
+        slack_ns: 20_000_000
+        sway_ns: 20_000_000
+        pings: 0
+        want: 0
+        reach_us: 0
+        slot: 0
+        looked_ns: 0
+        asked: 0
+        answered: 0
+        secret: key
+        rng
+    }
+}
+
+/// Whether enough of them answer to begin.
+pub fn Helpers.ready(h: Helpers) -> bool {
+    h.warm >= std.num.max(std.num.min(HELPERS_WARM, h.want / 2), HELPERS_FEW)
+}
+
+/// An IPv4 address and its port as one number. Nobody with another kind of address is ever asked.
+priv fn spot(at: std.sys.SocketAddr) -> u64 {
+    let .V4(ip) = at.ip() else { return 0 }
+    (ip.bits().to_u64() << 16) | at.port().to_u64()
+}
+
+priv fn Helpers.find(h: Helpers, at: std.sys.SocketAddr) -> Option<u64> { h.index.get_cloned(spot(at)) }
+
+/// Looks at a packet first. Whatever a stranger sends is over here, and so is a ping, which gets its
+/// pong at once. What is left is an answer to read.
+pub fn Helpers.hears(mut h: Helpers, me: Identity, from: std.sys.SocketAddr, packet: [u8], now: Now, mut outbox: Vec<Letter>) -> bool {
+    let .Some(i) = h.find(from) else { return false }
+    if packet.len() == 132 {
+        h.on_ping(me, i, packet, now, mut outbox)
+        return false
+    }
+    if packet.len() != SHRED_SIZE + 4 { return false }
+    let number = std.bytes.load_u32_le(packet, SHRED_SIZE)
+    if number >> 16 != h.all[i].tag || h.all[i].heard == HELPER_ANSWERS { return false }
+    if h.all[i].heard == 0 { h.clock_answer(h.all[i].rtt_us * 1000, number, now) }
+    h.answered += 1
+    h.all[i].heard += 1
+    h.all[i].spoke_ns = now.ns
+    h.all[i].warm = true
+    true
+}
+
+/// The time in steps of 65 microseconds. It starts over every four seconds, and no answer takes that long.
+priv fn stamp(now: Now) -> u32 { ((now.ns >> 16) & 0xffff).to_u32() }
+
+/// Learns how much longer than the road an answer took. The number tells when its question left.
+priv fn Helpers.clock_answer(mut h: Helpers, road_ns: u64, number: u32, now: Now) {
+    let took_ns = ((stamp(now) + 0x10000 - (number & 0xffff)) & 0xffff).to_u64() << 16
+    let slack = if took_ns > road_ns { took_ns - road_ns } else { 0 }
+    let off = if slack > h.slack_ns { slack - h.slack_ns } else { h.slack_ns - slack }
+    h.sway_ns = (h.sway_ns * 31 + off) / 32
+    h.slack_ns = (h.slack_ns * 31 + slack) / 32
+}
+
+/// Signs the token of a ping. Anybody can write a helper's address on a packet, so the key has to be the
+/// right one before we look any closer.
+priv fn Helpers.on_ping(mut h: Helpers, me: Identity, i: u64, packet: [u8], now: Now, mut outbox: Vec<Letter>) requires packet.len >= 36 {
+    let last = h.all[i].pinged_ns
+    if h.pings == 0 || (last > 0 && now.ns - last < HELPER_PING_NS) || key_of(packet[4..36]) != h.all[i].key { return }
+    h.pings -= 1
+    h.all[i].pinged_ns = now.ns
+    let .Some(token) = read_repair_ping(packet) else { return }
+    let body = std.bytes.Bytes.with_capacity(132)
+    push_repair_pong(mut body, me, token)
+    outbox.push(Letter { to: h.all[i].at, body: move body })
+    h.all[i].warm = true
+}
+
+/// The answer of this node was a good one.
+pub fn Helpers.credit(mut h: Helpers, from: std.sys.SocketAddr) {
+    let .Some(i) = h.find(from) else { return }
+    h.all[i].trust = std.num.min(h.all[i].trust + TRUST / 8, TRUST)
+}
+
+/// Gives everybody a new turn, lets those go who do not answer, and fills their places.
+pub fn Helpers.recruit(mut h: Helpers, me: Identity, roster: Roster, now: Now, mut outbox: Vec<Letter>) {
+    let often = if h.all.len() < h.want || h.want < HELPERS { SECOND_NS } else { 5 * SECOND_NS }
+    if h.looked_ns == 0 || now.ns - h.looked_ns >= often { h.look_around(roster, now) }
+    h.pings = HELPERS_PINGS
+    h.sort_out(me, now, mut outbox)
+    for _ in 0..HELPERS_NEW {
+        if h.all.len() >= h.want || h.slot == 0 { break }
+        let .Some(n) = h.stranger(roster) else { break }
+        let .Some(at) = roster.nodes[n].contact.repair else { break }
+        let key = roster.nodes[n].contact.key
+        h.index.insert(spot(at), h.all.len())
+        h.all.push(Helper {
+            key
+            at
+            tag: (h.secret.hash13(key) >> 48).to_u32()
+            rtt_us: roster.nodes[n].rtt_us
+            warm: false
+            trust: TRUST
+            heard: 0
+            spoke_ns: now.ns
+            knocks: 0
+            knocked_ns: 0
+            pinged_ns: 0
+            since_ns: now.ns
+        })
+        h.knock(me, h.all.len() - 1, now, mut outbox)
+    }
+    h.free.clear()
+    for i in 0..h.all.len() {
+        h.all[i].heard = 0
+        if h.all[i].warm { h.free.push(i) }
+    }
+    h.warm = h.free.len()
+}
+
+/// Where a node of the roster answers questions, if we would ever send one there.
+priv fn door(node: Node) -> Option<std.sys.SocketAddr> {
+    let at = node.contact.repair?
+    if is_public(at) { .Some(at) } else { .None }
+}
+
+/// Learns from the roster how many nodes could help and how near the nearest are, lets those go who are
+/// not where they were, and the one who served longest if its time is up.
+priv fn Helpers.look_around(mut h: Helpers, roster: Roster, now: Now) {
+    h.looked_ns = now.ns
+    h.slot = roster.slot()
+    let doors: u64 = 0
+    let trips: Vec<u64> = Vec.with_capacity(roster.nodes.len())
+    for i in 0..roster.nodes.len() {
+        if door(roster.nodes[i]) is .None { continue }
+        doors += 1
+        if roster.nodes[i].rtt_us > 0 { trips.push(roster.nodes[i].rtt_us) }
+    }
+    trips.sort_u64()
+    h.want = std.num.min(HELPERS, doors)
+    h.reach_us = if trips.is_empty() { 0 } else { trips[std.num.min(trips.len(), HELPERS_NEAR) - 1] }
+    let oldest: u64 = 0
+    let i: u64 = 0
+    while i < h.all.len() {
+        let known = roster.find(h.all[i].key)
+        if known is .Some(n) && roster.nodes[n].contact.repair == .Some(h.all[i].at) {
+            h.all[i].rtt_us = roster.nodes[n].rtt_us
+            if h.all[i].since_ns < h.all[oldest].since_ns { oldest = i }
+            i += 1
+        } else {
+            h.let_go(i, now)
+            oldest = 0
+        }
+    }
+    if h.all.len() == HELPERS && now.ns - h.all[oldest].since_ns >= SHIFT_NS { h.let_go(oldest, now) }
+    h.away.retain { _, until => until > now.ns }
+}
+
+/// Knocks again where nobody opened, and lets go whoever never opens. One a tick has to leave because it
+/// answers less than half as often as the others do, or because it is too far away.
+priv fn Helpers.sort_out(mut h: Helpers, me: Identity, now: Now, mut outbox: Vec<Letter>) {
+    let sum: u64 = 0
+    let warm: u64 = 0
+    let latest: u64 = 0
+    for one in h.all {
+        if !one.warm { continue }
+        warm += 1
+        sum += one.trust
+        latest = std.num.max(latest, one.spoke_ns)
+    }
+    let usual = if warm == 0 { 0 } else { sum / warm }
+    let full = h.all.len() >= h.want
+    let left = false
+    let i: u64 = 0
+    while i < h.all.len() {
+        let one = h.all[i]
+        let is_poor = one.trust < usual / 2 && (usual >= TRUST_FAIR || one.spoke_ns + SILENT_NS < latest)
+        if !one.warm && now.ns - one.knocked_ns >= KNOCK_NS {
+            if one.knocks == KNOCKS { h.let_go(i, now); continue }
+            h.knock(me, i, now, mut outbox)
+        } else if one.warm && !left && (is_poor || (full && one.rtt_us > h.reach_us)) {
+            h.let_go(i, now)
+            left = true
+            continue
+        }
+        i += 1
+    }
+}
+
+/// Somebody within reach who is not a helper and was not one lately.
+priv fn Helpers.stranger(mut h: Helpers, roster: Roster) -> Option<u64> {
+    for _ in 0..16 {
+        let n = h.rng.below(roster.nodes.len())
+        let us = roster.nodes[n].rtt_us
+        if us == 0 || us > h.reach_us { continue }
+        let .Some(at) = door(roster.nodes[n]) else { continue }
+        if h.find(at) is .Some(_) || h.away.contains(spot(at)) { continue }
+        return .Some(n)
+    }
+    .None
+}
+
+/// Takes helper `i` off the list. The last one gets its place.
+priv fn Helpers.let_go(mut h: Helpers, i: u64, now: Now) {
+    let at = spot(h.all[i].at)
+    if h.away.len() < AWAY_MAX { h.away.insert(at, now.ns + AWAY_NS) }
+    let _ = h.index.remove(at)
+    let _ = h.all.swap_remove(i) ?? return
+    if i < h.all.len() { h.index.insert(spot(h.all[i].at), i) }
+}
+
+/// The first question makes a newcomer check our address, so that it answers when it counts.
+priv fn Helpers.knock(mut h: Helpers, me: Identity, i: u64, now: Now, mut outbox: Vec<Letter>) {
+    h.all[i].knocks += 1
+    h.all[i].knocked_ns = now.ns
+    h.send(me, i, .Last { slot: h.slot }, now, mut outbox)
+}
+
+priv fn Helpers.send(h: Helpers, me: Identity, i: u64, wish: Wish, now: Now, mut outbox: Vec<Letter>) {
+    let body = std.bytes.Bytes.with_capacity(160)
+    push_request(mut body, me, h.all[i].key, wish, (h.all[i].tag << 16) | stamp(now), now)
+    outbox.push(Letter { to: h.all[i].at, body: move body })
+}
+
+/// Asks the better one of two that were not asked since the last tick, and tells when the answer is
+/// overdue. One time in eight the first one gets it anyway, so that nobody is forgotten. If nobody may have
+/// what we wish for yet, it is not `sure`, and silence is no fault. `.None` when nobody may be asked now.
+pub fn Helpers.ask(mut h: Helpers, me: Identity, wish: Wish, sure: bool, now: Now, mut outbox: Vec<Letter>) -> Option<u64> {
+    if h.free.is_empty() { return .None }
+    let pick = h.rng.below(h.free.len())
+    let other = h.rng.below(h.free.len())
+    if h.rng.below(8) > 0 && h.all[h.free[other]].trust > h.all[h.free[pick]].trust { pick = other }
+    let i = h.free.swap_remove(pick) ?? return .None
+    if sure {
+        h.asked += 1
+        h.all[i].trust -= h.all[i].trust / 8
+    }
+    h.send(me, i, wish, now, mut outbox)
+    .Some(now.ns + h.all[i].rtt_us * 1000 + std.num.clamp(h.slack_ns + 4 * h.sway_ns, GRACE_MIN_NS, GRACE_MAX_NS))
+}

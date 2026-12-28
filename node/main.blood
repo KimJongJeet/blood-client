@@ -1,0 +1,220 @@
+/// Blood Client: a Solana gossip node.
+///
+///   PORT         where the JSON feed listens, 4790 unless set
+///   HOST         the address it listens on, 127.0.0.1 unless set
+///   GOSSIP_PORT  set it on a machine with a public address: the node then lists itself on the
+///                network. Unset, it asks from any free port and nobody calls it.
+namespace bloodclient
+
+priv const TICK_NS: u64 = 50_000_000
+
+/// Packets taken from one socket before the other gets its turn. An answer costs a few microseconds, so
+/// a full burst of them is over within one millisecond or two.
+priv const BURST: u64 = 256
+
+/// Gossip packets that may wait here, and how long we work on them before we look at the sockets again.
+priv const HELD_MAX: u64 = 4096
+priv const HELD_NS: u64 = 500_000
+
+/// A gossip packet and the moment it came out of its socket. One of them can take half a millisecond of
+/// signatures, and a pong that waits behind it must not look like a longer road.
+priv struct Held {
+    from: std.sys.SocketAddr
+    at: Now
+    body: std.bytes.Bytes
+}
+
+/// Why the node could not start or had to stop.
+pub enum Stopped {
+    NoEntrypoint
+    BadSetting { name: str }
+}
+
+/// The time, put right by what the time server said.
+priv fn Watch.now(w: Watch) -> Now needs { std.sys.Clock } {
+    Now { ns: std.sys.Clock.now(), ms: (std.time.wall_ns() / 1_000_000 + w.off_ms).to_u64() }
+}
+
+priv fn find_time_server() -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let hosts = std.sys.Dns.resolve(TIME_HOST) ?? []
+    for addr in std.sys.SocketAddr.from_dns(hosts, TIME_PORT) ?? [] {
+        if addr.is_v4() { return .Some(addr) }
+    }
+    .None
+}
+
+/// A port from the environment, or `fallback` when the variable is unset.
+priv fn port_setting(name: str, fallback: u16) -> u16 needs { std.sys.Env } fails { Stopped } {
+    let .Some(text) = std.sys.Env.var_non_empty(name) else { return fallback }
+    std.num.parse_u16(text) ?? fail Stopped.BadSetting { name: name.clone() }
+}
+
+/// The IPv4 addresses of every entrypoint that resolves.
+priv fn find_entries() -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let out: Vec<std.sys.SocketAddr> = []
+    for host in entrypoints() {
+        let hosts = std.sys.Dns.resolve(host) ?? []
+        for addr in std.sys.SocketAddr.from_dns(hosts, ENTRYPOINT_PORT) ?? [] {
+            if addr.is_v4() { out.push(addr) }
+        }
+    }
+    out
+}
+
+priv fn first_welcome(entries: Vec<std.sys.SocketAddr>) -> Welcome needs { std.sys.Net, std.sys.Poll } fails { Stopped } {
+    for entry in entries {
+        let got = say_hello(entry) ?? .None
+        if got is .Some(w) { return w }
+    }
+    fail Stopped.NoEntrypoint
+}
+
+/// Puts the next waiting packet into the inbox and says who sent it. The kernel also reports here
+/// that an earlier packet of ours went nowhere, which says nothing about the next one.
+priv fn next_packet(socket: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    for _ in 0..BURST {
+        inbox.clear()
+        let from: Option<std.sys.SocketAddr> = try {
+            .Some(std.sys.Net.recv_from(socket, mut inbox, PACKET_MAX)?.addr)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == .WouldBlock { return .None } else { .None },
+        }
+        if from is .Some(_) { return from }
+    }
+    .None
+}
+
+/// Takes what gossip sent out of the socket, with the time.
+priv fn collect(socket: std.os.Fd, w: Watch, mut held: std.VecDeque<Held>) needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..BURST {
+        if held.len() >= HELD_MAX { return }
+        let body = std.bytes.Bytes.with_capacity(PACKET_MAX + 1)
+        let .Some(from) = next_packet(socket, mut body) else { return }
+        held.push_back(Held { from, at: w.now(), body: move body })
+    }
+}
+
+/// Sends every letter and counts those that left. A packet the kernel refuses is lost, as any packet
+/// can be.
+priv fn deliver(socket: std.os.Fd, mut outbox: Vec<Letter>) -> u64 needs { std.sys.Net } {
+    let sent: u64 = 0
+    for letter in outbox {
+        if (try std.sys.Net.send_to(socket, letter.to, letter.body)) is .Ok(_) { sent += 1 }
+    }
+    outbox.clear()
+    sent
+}
+
+priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { Stopped, std.sys.IoError, std.os.Errno, std.Malformed } {
+    let web_port = port_setting("PORT", 4790)?
+    let gossip_port = port_setting("GOSSIP_PORT", 0)?
+    let web_host = std.sys.Env.var_non_empty("HOST") ?? "127.0.0.1"
+
+    let entries = find_entries()
+    let welcome = first_welcome(entries)?
+    let gossip = std.sys.bind_udp(std.sys.SocketAddr.unspecified(gossip_port))?
+    defer std.sys.Net.close_quiet(move gossip)
+    std.sys.Net.set_nonblocking(gossip, true)?
+    let repair = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move repair)
+    std.sys.Net.set_nonblocking(repair, true)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(web_host, web_port)?, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+
+    let me = Identity.from_seed(std.crypto.ed25519_keygen()?)
+    let watch = Watch.new(find_time_server())
+    let start = watch.now()
+    let contact = Contact {
+        key: me.key
+        wallclock: start.ms
+        outset: start.ms * 1000
+        shred_version: welcome.shred_version
+        version: Version { major: 0, minor: 1, patch: 0, stage: .Stable, commit: 0, feature_set: 0, client: CLIENT_ID }
+        gossip: if gossip_port > 0 { .Some(std.sys.SocketAddr.from_ip(welcome.ip, gossip_port)) } else { .None }
+        repair: .None
+        sockets: 0
+    }
+    std.sys.Stdio.eprintln("bloodclient ${base58(me.key)}, shred version ${welcome.shred_version}, feed on http://$web_host:$web_port/live")
+    let c = Client.new(move me, contact, move entries, key_of(std.sys.Random.bytes(32)?), start)
+    let l = Ledger.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), welcome.shred_version)
+
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, gossip.borrow(), std.sys.Token { raw: GOSSIP }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poll, repair.borrow(), std.sys.Token { raw: REPAIR }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let desk = Desk { callers: Map.new() }
+    let pages = Pages { live: render_live(mut c, l, start), nodes: render_nodes(c, start), coins: render_coins(l.coins, start) }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let inbox = std.bytes.Bytes.with_capacity(2048)
+    let held: std.VecDeque<Held> = std.VecDeque.new()
+    let tick_at = start.ns
+    let second_at = start.ns + SECOND_NS
+    let seconds: u64 = 0
+    let busy = false
+    // Every round looks at the sockets once and then does one slice of work, a millisecond or two.
+    while true {
+        let now = watch.now()
+        let wait = if busy || !held.is_empty() || tick_at <= now.ns { 0 } else { tick_at - now.ns }
+        std.sys.Poll.wait(mut poll, mut ready, .Some(wait))?
+        for event in ready {
+            if event.token.raw == GOSSIP {
+                collect(gossip, watch, mut held)
+            } else if event.token.raw == REPAIR {
+                for _ in 0..BURST {
+                    let .Some(from) = next_packet(repair, mut inbox) else { break }
+                    l.on_packet(c.me, from, inbox, watch.now())
+                }
+            } else if event.token.raw == LISTENER {
+                desk.welcome(listener, mut poll, watch.now())
+            } else {
+                desk.serve(mut poll, event.token.raw, pages, l.coins, watch.now())
+            }
+        }
+        now = watch.now()
+        let until = now.ns + HELD_NS
+        while now.ns < until {
+            let .Some(one) = held.pop_front() else { break }
+            if watch.server == .Some(one.from) { watch.hear(one.body, one.at) } else { c.on_packet(one.from, one.body, one.at) }
+            now = watch.now()
+        }
+        if now.ns >= tick_at {
+            tick_at = now.ns + TICK_NS
+            l.tick(c.me, c.roster, now)
+            // The pings leave before anything else is done: whatever they wait for would count as road.
+            c.tick(watch.now())
+        }
+        c.stats.sent += deliver(gossip, mut c.outbox)
+        now = watch.now()
+        if now.ns >= second_at {
+            second_at = now.ns + SECOND_NS
+            seconds += 1
+            c.second(now)
+            let token: [u8; 8] = [0; 8]
+            let dice = std.sys.Random.bytes(8)?
+            for i in 0..8 { token[i] = dice[i] }
+            if watch.ask(token, now) is .Some(letter) { c.outbox.push(letter) }
+            pages.live = render_live(mut c, l, now)
+            pages.coins = render_coins(l.coins, now)
+            desk.sweep(mut poll, now)
+        } else if seconds >= 5 {
+            seconds = 0
+            pages.nodes = render_nodes(c, now)
+        } else {
+            busy = l.work(c.me, mut c.roster, now)
+        }
+        deliver(repair, mut l.outbox)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let why: str = try { run()?; "" } catch {
+        Stopped.NoEntrypoint => "no Solana entrypoint answered",
+        Stopped.BadSetting { name } => "$name must be a port number",
+        std.sys.IoError { path, .. } => "a socket failed: $path",
+        std.os.Errno { code } => "the system failed with code $code",
+        std.Malformed { .. } => "HOST must be an IP address",
+    }
+    std.sys.Stdio.eprintln("bloodclient stopped: $why")
+    1
+}

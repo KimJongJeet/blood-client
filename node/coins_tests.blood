@@ -1,0 +1,300 @@
+namespace bloodclient
+
+/// Real launches, one of each kind: the three kinds of transaction with SOL, then one against a stock, one that names its
+/// pair through a lookup table, and two that went through other programs.
+priv fn real_launches() -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Vec<u8>> = []
+    for line in std.sys.Fs.read_text("fixtures/launches.hex")?.trim().split("\n") {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_hex_decoded(line.trim())?
+        out.push(bytes.into_vec())
+    }
+    out
+}
+
+/// A block with nothing but these transactions in it.
+priv fn reading_of(transactions: Vec<Vec<u8>>) -> Reading {
+    let x = Reading.empty()
+    x.made_ms = 1_798_000_000_000
+    for bytes in transactions { x.body.push_bytes(bytes) }
+    let r = std.bytes.Reader.new(x.body.clone())
+    for _ in transactions { assert read_transaction(mut r, mut x.signed) is .Some(_) }
+    assert r.is_empty()
+    x
+}
+
+test "real launches are read, whoever asked pump.fun for them" {
+    provide { std.sys.Host } {
+        let c = Coins.new(1)
+        c.read(reading_of(real_launches()?), 7, 300, after(0))
+        assert c.seen == 7 && c.list.len() == 7
+        let said = [
+            ("dW34DZVVfgpBHiSUj6cShbcm83REYb9UH5zadKgJfA4", "7JXZxeQ2TUjJyZw1mdME2GYNeWvyUE6SmiSw39NJMxZs", "SOL", "Turbo Pigeon", "TURBOPIG"),
+            ("5FyVgPLnwbXNcg9FUarUAvR6nBU2WNth1qWcfMAwpump", "4YyTc6TyK7dUkcPR8xVND1Np1KFYPoUNa3YVwE9YCB5J", "SOL", "eCash 2.0", "eCASH2"),
+            ("BtS57TBZzcyELsLgaCdfnTxb7de4FmqDrCnb59tapump", "EWpWyR25HFw7HLJ16ExQQFA9fpQeLpeFdEb9aaSuxiGx", "SOL", "$$CHIMPSHOT", "CHIMP"),
+            ("3pwVLWaDA88LuAKnuhZxf2u56WuEjouG5D3Xf73Jpump", "14onpqnhGahiwPK3PDyr1vrVNNvk6Bdasps15DQxvYuC", "XsCPL9dNWBMvFtTmwcCA5v3xWPSMEBCszbQdiLLq6aN", "hes on spaces", "FOX"),
+            ("6iiwaPtQfrradvr4Re3VtKAFVMZrjFY2UizrUgsVpump", "9MsrGFJqAD1JmQCfTR86XfLMsLFKFGTsUQFCLRoykZZf", "", "eCash", "ECX"),
+            ("4JEMbRMPVPUTB2bE1vvWaoY24DZQADWHk83UUjuJpump", "DUX6YAKmxC3rbNYvF27SUQcKFscwQVdCTFnHAN5Q4ctu", "", "Savage Piranha", "SAVPIR"),
+            ("7aa6Gu9DejXLCgMEmVRqL3Hk8dZGKCznFJpBVXBrETCH", "FgMPWbtxSm5oMVZHWHFbaM5ZCqXVMwxQGjL6sqJ3N456", "", "The Pirate Bay", "TPB"),
+        ]
+        for i in 0..said.len() {
+            let (mint, maker, pair, name, symbol) = said[i]
+            assert c.list[i].mint == mint && c.list[i].maker == maker && (c.list[i].pair ?? "") == pair
+            assert c.list[i].launch.name == name && c.list[i].launch.symbol == symbol
+            assert c.list[i].slot == 7 && c.list[i].named == 0
+            // The transaction that made it stands on its tape, and whoever signed that is its first wallet.
+            assert c.list[i].tape.len() == 1 && c.list[i].tape[0].order == .Create && c.list[i].tape[0].slot == 7
+            assert c.list[i].wallets.len() == 1
+        }
+    }
+}
+
+test "a launch cut short or bent is no launch and does no harm" {
+    provide { std.sys.Host } {
+        for bytes in real_launches()? {
+            let x = reading_of([bytes.clone()])
+            let from = x.signed[0].from
+            for end in from..x.body.len() {
+                let cut = x.body.view_range(0, end).to_vec()
+                if read_keys(cut, from) is .Some(keys) { let _ = read_launches(cut, keys); let _ = read_order(cut, keys, 1) }
+            }
+            for at in from..x.body.len() {
+                let bent = x.body.clone()
+                bent[at] = 0xff
+                if read_keys(bent, from) is .Some(keys) { let _ = read_launches(bent, keys); let _ = read_order(bent, keys, 1) }
+            }
+        }
+    }
+}
+
+test "a coin counts who names it, comes once, and goes with its block" {
+    provide { std.sys.Host } {
+        let all = real_launches()?
+        let c = Coins.new(2)
+        c.read(reading_of([all[0].clone(), all[1].clone()]), 7, 300, after(0))
+        // The same coin once more, in the next block: somebody named it, and it is not a new one.
+        c.read(reading_of([all[1].clone(), all[2].clone()]), 8, 300, after(0))
+        assert c.seen == 3 && c.list[0].named == 0 && c.list[1].named == 1 && c.list[2].named == 0
+        assert c.list[1].tape.len() == 2 && c.list[1].tape[1].slot == 8
+        c.forget(8)
+        assert c.seen == 2 && c.list.len() == 2 && c.list[1].tape.len() == 1
+        c.read(reading_of([all[2].clone()]), 9, 300, after(0))
+        assert c.seen == 3 && c.list[2].slot == 9
+        // The first of three goes, and the others are still found.
+        c.read(reading_of([all[3].clone()]), 10, 300, after(0))
+        c.list[0].slot = 11
+        c.forget(11)
+        assert c.list.len() == 3 && c.seen == 3
+        for i in 0..3 { assert c.find(c.list[i].launch.mint) == .Some(i) }
+        c.read(reading_of([all[1].clone(), all[2].clone(), all[3].clone()]), 12, 300, after(0))
+        assert c.list.len() == 3 && c.seen == 3
+    }
+}
+
+/// A block in which a coin is made, another one for every `n`.
+priv fn made_as(launch: Vec<u8>, n: u64) -> Reading {
+    let x = reading_of([launch.clone()])
+    let .Some(keys) = read_keys(x.body, x.signed[0].from) else { assert false; return x }
+    // The second key is the one the transaction makes.
+    x.body[keys.at + 32] = (n % 251).to_u8()
+    x.body[keys.at + 33] = (n / 251).to_u8()
+    x
+}
+
+test "when the table is full the coin leaves that has been quiet for the longest" {
+    provide { std.sys.Host } {
+        let one = real_launches()?[1].clone()
+        let c = Coins.new(3)
+        for n in 0..COINS_MAX { c.read(made_as(one, n), n + 1, 0, after(n)) }
+        assert c.seen == COINS_MAX && c.list.len() == COINS_MAX
+        // All of them are too young to leave, so there is no room for one more.
+        c.read(made_as(one, 9000), 9000, 0, after(YOUNG_MS - 1))
+        assert c.seen == COINS_MAX && c.list[0].slot == 1
+        // The first coin was named again since. So the second one goes, although it is younger.
+        c.read(made_as(one, 0), 9001, 0, after(YOUNG_MS))
+        c.read(made_as(one, 9000), 9002, 0, after(YOUNG_MS + 1))
+        assert c.list.len() == COINS_MAX && c.seen == COINS_MAX + 1
+        assert c.list[0].slot == 1 && c.list[0].named == 1 && c.list[1].slot == 9002
+        // Whoever left is unknown again, and the new one is found in its place.
+        c.read(made_as(one, 9000), 9003, 0, after(YOUNG_MS + 1))
+        assert c.list[1].named == 1
+        c.read(made_as(one, 1), 9004, 0, after(YOUNG_MS + 2))
+        assert c.list[2].slot == 9004 && c.seen == COINS_MAX + 2
+    }
+}
+
+/// A transaction of the oldest kind: who signs, what else it names, and what it asks of whom.
+priv fn asks(signers: Vec<[u8; 32]>, others: Vec<[u8; 32]>, calls: Vec<(u8, Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_varint(mut out, signers.len())
+    for i in 0..signers.len() * SIGNATURE { out.push_byte((i % 250).to_u8() + 1) }
+    out.push_byte(signers.len().to_u8())
+    out.push_byte(0)
+    out.push_byte(0)
+    push_varint(mut out, signers.len() + others.len())
+    for key in signers { out.push_bytes(key) }
+    for key in others { out.push_bytes(key) }
+    for _ in 0..32 { out.push_byte(9) }
+    push_varint(mut out, calls.len())
+    for (program, accounts, data) in calls {
+        out.push_byte(program)
+        push_varint(mut out, accounts.len())
+        out.push_bytes(accounts)
+        push_varint(mut out, data.len())
+        out.push_bytes(data)
+    }
+    out.into_vec()
+}
+
+/// What pump.fun's instruction with this name starts with, and two numbers behind it.
+priv fn call_of(name: str) -> Vec<u8> {
+    let hash = std.crypto.sha256("global:$name")
+    let data = hash[0..8].to_vec()
+    for _ in 0..16 { data.push(1) }
+    data
+}
+
+test "a buy, a sell and a create are told apart, on the curve and in the pool" {
+    let (curve, pool, other): ([u8; 32], [u8; 32], [u8; 32]) = (PUMP, POOLS, [5; 32])
+    let (me, coin, pair): ([u8; 32], [u8; 32], [u8; 32]) = ([1; 32], [2; 32], [3; 32])
+    let said: Vec<([u8; 32], str, u64, Order)> = [
+        (curve, "create_v2", 0, Order.Create), (curve, "create", 0, Order.Create),
+        (curve, "buy", 2, Order.Buy), (curve, "buy_exact_sol_in", 2, Order.Buy), (curve, "sell", 2, Order.Sell),
+        (curve, "buy_v2", 1, Order.Buy), (curve, "buy_exact_quote_in_v2", 1, Order.Buy), (curve, "sell_v2", 1, Order.Sell),
+        (curve, "buy_v3", 1, Order.Buy), (curve, "buy_exact_quote_in_v3", 1, Order.Buy), (curve, "sell_v3", 1, Order.Sell),
+        (pool, "buy", 3, Order.Buy), (pool, "buy_exact_quote_in", 3, Order.Buy), (pool, "sell", 3, Order.Sell),
+        (pool, "buy_v2", 3, Order.Buy), (pool, "buy_exact_quote_in_v2", 3, Order.Buy), (pool, "sell_v2", 3, Order.Sell),
+        // The coin that another one is paid with, something else that pump.fun is asked for, and a program in between.
+        (curve, "buy_v3", 2, Order.Other), (pool, "sell", 4, Order.Other), (curve, "collect_creator_fee", 1, Order.Other), (other, "buy", 2, Order.Other),
+    ]
+    for (program, name, at, order) in said {
+        let accounts = Vec.filled(17, 2u8)
+        accounts[at] = 1
+        let x = reading_of([asks([me], [coin, pair, program], [(3, accounts.clone(), call_of(name))])])
+        let .Some(keys) = read_keys(x.body, x.signed[0].from) else { assert false; return }
+        assert read_order(x.body, keys, 1) == order
+        // An instruction that says too little, or names too few, asks for nothing.
+        let short = reading_of([asks([me], [coin, pair, program], [(3, accounts[0..at].to_vec(), call_of(name)), (3, accounts, call_of(name)[0..7].to_vec())])])
+        assert read_order(short.body, keys, 1) == .Other
+    }
+}
+
+test "every wallet that signs counts once, and the coin itself is none" {
+    provide { std.sys.Host } {
+        let c = Coins.new(6)
+        c.read(reading_of([real_launches()?[0].clone()]), 7, 0, after(0))
+        let mint = c.list[0].launch.mint
+        let maker = c.list[0].tape[0].signer
+        assert c.list[0].wallets.len() == 1
+        let (me, you): ([u8; 32], [u8; 32]) = ([1; 32], [2; 32])
+        c.read(reading_of([asks([me], [mint, PUMP], []), asks([me], [mint, PUMP], []), asks([you, me], [mint, PUMP], []), asks([maker], [mint], [])]), 8, 0, after(0))
+        assert c.list[0].wallets.len() == 3 && c.list[0].named == 4
+        assert c.list[0].tape[1].signer == me && c.list[0].tape[3].signer == you && c.list[0].tape[4].signer == maker
+        assert base58(c.list[0].tape[1].seal) == base58(reading_of([asks([me], [mint], [])]).body[1..65])
+        // More than the limit are not told apart any more.
+        let crowd: Vec<Vec<u8>> = []
+        for n in 0..WALLETS_MAX + 10 { crowd.push(asks([std.crypto.sha256("$n")], [mint], [])) }
+        c.read(reading_of(crowd), 9, 0, after(0))
+        assert c.list[0].wallets.len() == WALLETS_MAX
+        for i in 1..WALLETS_MAX { assert c.list[0].wallets[i - 1] < c.list[0].wallets[i] }
+    }
+}
+
+test "the page of all coins has the newest, those named most lately, and those named most ever" {
+    provide { std.sys.Host } {
+        let one = real_launches()?[1].clone()
+        let c = Coins.new(7)
+        for n in 0..1000 { c.read(made_as(one, n), n + 1, 0, after(n)) }
+        // Long ago somebody named the coins from 200 to 299 twice, and now those from 100 to 249 once.
+        for n in 200..300 { for _ in 0..2 { c.read(made_as(one, n), 5000, 0, after(1000)) } }
+        let late = after(600_000)
+        for n in 100..250 { c.read(made_as(one, n), 6000, 0, late) }
+        let slots: Vec<u64> = []
+        let rows = std.json.Cursor.new(render_coins(c, late)).field("coins")?
+        while rows.next_elem()? is .Some(row) { slots.push(row.index(0)?.as_u64()?) }
+        for i in 1..slots.len() { assert slots[i - 1] > slots[i] }
+        assert slots.contains(1000) && slots.contains(881) && !slots.contains(880)
+        let recent: u64 = 0
+        for slot in slots { if slot > 100 && slot <= 250 { recent += 1 } }
+        assert recent >= BUSIEST && slots.len() <= NEWEST + BUSIEST + MOST_NAMED
+        // Those that were named three times are ahead of all others, and there are fifty.
+        for n in 200..250 { assert slots.contains(n + 1) }
+    }
+}
+
+test "what strangers write cannot break the page" {
+    let out = std.bytes.Bytes.new()
+    push_quoted(mut out, "a\"b\\c\nd\u{1F525}")
+    assert (out.to_str() ?? "") == "\"a\\\"b\\\\c\\u000ad\u{1F525}\""
+}
+
+test "the page has the newest coin first" {
+    provide { std.sys.Host } {
+        let c = Coins.new(4)
+        c.read(reading_of(real_launches()?), 7, 300, after(0))
+        let page = std.json.Cursor.new(render_coins(c, after(0)))
+        assert page.field("coins")?.index(0)?.index(7)?.as_str()? == "TPB"
+        assert page.field("coins")?.index(6)?.index(5)?.as_str()? == "SOL"
+        assert page.field("coins")?.index(6)?.index(8)?.as_u64()? == 0
+        assert page.field("coins")?.index(6)?.index(10)?.as_u64()? == 1
+    }
+}
+
+test "the page of one coin has its row and its last transactions, newest first" {
+    provide { std.sys.Host } {
+        let one = real_launches()?[0].clone()
+        let c = Coins.new(8)
+        c.read(reading_of([one.clone()]), 7, 300, after(0))
+        let address = "dW34DZVVfgpBHiSUj6cShbcm83REYb9UH5zadKgJfA4"
+        let me: [u8; 32] = [1; 32]
+        let buys = Vec.filled(16, 2u8)
+        buys[2] = 1
+        c.read(reading_of([asks([me], [c.list[0].launch.mint, PUMP], [(2, buys, call_of("buy"))])]), 8, 300, after(0))
+        let .Some(text) = render_coin(c, address, after(0)) else { assert false; return }
+        let page = std.json.Cursor.new(text)
+        assert page.field("coin")?.index(3)?.as_str()? == address
+        assert page.field("coin")?.index(7)?.as_str()? == "TURBOPIG"
+        assert page.field("coin")?.index(10)?.as_u64()? == 2
+        let newest = page.field("tape")?.index(0)?
+        assert newest.index(1)?.as_u64()? == 8 && newest.index(2)?.as_u64()? == 1_798_000_000_000
+        assert newest.index(3)?.as_str()? == base58(me) && newest.index(4)?.as_str()? == "buy"
+        assert newest.index(0)?.as_str()?.len() > 80
+        assert page.field("tape")?.index(1)?.index(4)?.as_str()? == "create"
+        // The tape keeps the last ones.
+        for n in 0..TAPE_MAX { c.read(reading_of([one.clone()]), 9 + n, 300, after(0)) }
+        assert c.list[0].tape.len() == TAPE_MAX && c.list[0].tape[0].slot == 9 && c.list[0].tape[TAPE_MAX - 1].slot == 8 + TAPE_MAX
+        for wrong in ["", "1$address", "dW34DZVVfgpBHiSUj6cShbcm83REYb9UH5zadKgJfA5", "dW34DZVVfgpBHiSUj6cShbcm83REYb9UH5zadKgJfA0", "1111111111111111111111111111111111111111111111111", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            assert render_coin(c, wrong, after(0)) is .None
+        }
+        let asked = answer("GET /coin/$address HTTP/1.1\r\n\r\n", Pages { live: [], nodes: [], coins: [] }, c, after(0)).into_str()?
+        assert asked.starts_with("HTTP/1.1 200 ") && asked.contains("\"TURBOPIG\"")
+    }
+}
+
+test "an address reads back as the key it was made of" {
+    let (zero, full): ([u8; 32], [u8; 32]) = ([0; 32], [255; 32])
+    for key in [zero, full, PUMP, WRAPPED_SOL] {
+        assert key_from(base58(key)) == .Some(key)
+    }
+}
+
+test "the bars of a coin move on with the time" {
+    provide { std.sys.Host } {
+        let one = real_launches()?[0].clone()
+        let c = Coins.new(5)
+        c.read(reading_of([one.clone()]), 7, 0, after(0))
+        // Named twice at once, once six seconds later, and then never again.
+        c.read(reading_of([one.clone(), one.clone()]), 8, 0, after(0))
+        c.read(reading_of([one.clone()]), 9, 0, after(6000))
+        assert shows(c, after(6000), "2,0,1")
+        assert shows(c, after(9000), "2,0,1,0")
+        assert shows(c, after(6000 + (BARS - 1) * BAR_MS), "1${",0".repeat(39)}")
+        assert shows(c, after(6000 + BARS * BAR_MS), "")
+        // A long rest leaves nothing of what was there before.
+        c.read(reading_of([one.clone()]), 10, 0, after(3_600_000))
+        assert shows(c, after(3_600_000), "1") && c.list[0].named == 4
+    }
+}
+
+/// Whether the page of a single coin ends with these bars.
+priv fn shows(c: Coins, now: Now, bars: str) -> bool { (std.bytes.to_str(render_coins(c, now)) ?? "").ends_with(",[$bars],1]]}") }

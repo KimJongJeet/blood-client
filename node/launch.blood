@@ -1,0 +1,235 @@
+/// New coins on pump.fun, read out of the transactions that make them, and what later ones ask it to do with
+/// them. A block does not say whether a transaction went well, and neither do we: that takes replay.
+namespace bloodclient
+
+/// pump.fun's program, and the one with the pools that its coins move to when their curve is sold.
+priv const PUMP: [u8; 32] = b"\x01\x56\xe0\xf6\x93\x66\x5a\xcf\x44\xdb\x15\x68\xbf\x17\x5b\xaa\x51\x89\xcb\x97\xf5\xd2\xff\x3b\x65\x5d\x2b\xb6\xfd\x6d\x18\xb0"
+priv const POOLS: [u8; 32] = b"\x0c\x14\xde\xfc\x82\x5e\xc6\x76\x94\x25\x08\x18\xbb\x65\x40\x65\xf4\x29\x8d\x31\x56\xd5\x71\xb4\xd4\xf8\x09\x0c\x18\xe9\xa8\x63"
+
+/// The start of its instruction `create_v2`.
+priv const CREATE: [u8; 8] = b"\xd6\x90\x4c\xec\x5f\x8b\x31\xb4"
+
+/// What a transaction asks pump.fun to do with a coin. `Other` is everything else that names the coin, a trade
+/// through another program as well.
+@derive(Copy, Eq, Show)
+pub enum Order { Create, Buy, Sell, Other }
+
+/// An instruction by its first eight bytes, and which of its accounts is the coin.
+priv struct Mark {
+    start: [u8; 8]
+    order: Order
+    coin: u64
+}
+
+/// How pump.fun is asked for a trade. The names are its own, the older ones first.
+priv const MARKS: [Mark; 11] = [
+    Mark { start: CREATE, order: .Create, coin: 0 },
+    // create, buy, buy_exact_sol_in, sell
+    Mark { start: b"\x18\x1e\xc8\x28\x05\x1c\x07\x77", order: .Create, coin: 0 },
+    Mark { start: b"\x66\x06\x3d\x12\x01\xda\xeb\xea", order: .Buy, coin: 2 },
+    Mark { start: b"\x38\xfc\x74\x08\x9e\xdf\xcd\x5f", order: .Buy, coin: 2 },
+    Mark { start: b"\x33\xe6\x85\xa4\x01\x7f\x83\xad", order: .Sell, coin: 2 },
+    // buy_v2, buy_exact_quote_in_v2, sell_v2
+    Mark { start: b"\xb8\x17\xee\x61\x67\xc5\xd3\x3d", order: .Buy, coin: 1 },
+    Mark { start: b"\xc2\xab\x1c\x46\x68\x4d\x5b\x2f", order: .Buy, coin: 1 },
+    Mark { start: b"\x5d\xf6\x82\x3c\xe7\xe9\x40\xb2", order: .Sell, coin: 1 },
+    // buy_v3, buy_exact_quote_in_v3, sell_v3
+    Mark { start: b"\x07\x05\x1d\xc4\xf5\x17\x65\x50", order: .Buy, coin: 1 },
+    Mark { start: b"\xe1\xf7\x50\x1e\xd5\xb3\x84\x88", order: .Buy, coin: 1 },
+    Mark { start: b"\x1c\x92\xde\x77\x26\xc4\x69\xd5", order: .Sell, coin: 1 },
+]
+
+/// The pools take the older instructions and those of the second kind under the same marks, and one that only they
+/// know, buy_exact_quote_in. The coin is always the same account there.
+priv const POOL_BUY: [u8; 8] = b"\xc6\x2e\x15\x52\xb4\xd9\xe8\x70"
+priv const POOL_COIN: u64 = 3
+
+/// SOL as a token.
+priv const WRAPPED_SOL: [u8; 32] = b"\x06\x9b\x88\x57\xfe\xab\x81\x84\xfb\x68\x7f\x63\x46\x18\xc0\x35\xda\xc4\x39\xdc\x1a\xeb\x3b\x55\x98\xa0\xf0\x00\x00\x00\x00\x01"
+
+/// `create_v2` names this many accounts. A coin that trades against another one names that one next.
+priv const ACCOUNTS: u64 = 16
+
+/// The longest texts we take. pump.fun itself allows less.
+priv const NAME_MAX: u64 = 128
+priv const LINK_MAX: u64 = 512
+
+/// Another program that has pump.fun make a coin says a few things of its own before the name.
+priv const LEAD_MAX: u64 = 16
+
+/// What a coin trades against. It is hidden when the transaction names it through a lookup table.
+@derive(Copy, Eq, Show)
+pub enum Pair {
+    Sol
+    Coin { mint: [u8; 32] }
+    Hidden
+}
+
+/// A coin that a transaction asks for.
+pub struct Launch {
+    mint: [u8; 32]
+    maker: [u8; 32]
+    pair: Pair
+    name: str
+    symbol: str
+}
+
+/// The keys of a message and where its instructions begin. `signers` counts the keys that sign, and they
+/// come first. In the newest kind of message the lists are cut in columns.
+@derive(Copy)
+pub struct Keys {
+    at: u64
+    count: u64
+    signers: u64
+    calls: u64
+    calls_at: u64
+    columns: bool
+}
+
+/// An instruction: the number of its program, and where its accounts and its data lie.
+@derive(Copy)
+priv struct Call {
+    program: u64
+    accounts: u64
+    count: u64
+    data: u64
+    end: u64
+}
+
+/// Finds the keys of the message that starts at `from`. The whole block was read before, so there is no
+/// need to refuse anything here.
+pub fn read_keys(body: [u8], from: u64) -> Option<Keys> {
+    let r = std.bytes.Reader.new(body)
+    r.skip(from)?
+    let lead = r.u8()?
+    if lead == 0x81 {
+        let signers = r.u8()?.to_u64()
+        r.skip(2)?
+        let settings = r.u32_le()?
+        r.skip(32)?
+        let calls = r.u8()?.to_u64()
+        let count = r.u8()?.to_u64()
+        let at = r.pos()
+        r.skip(count * 32)?
+        for bit in 0u32..5 {
+            if (settings >> bit) & 1 == 1 { r.skip(4)? }
+        }
+        return .Some(Keys { at, count, signers, calls, calls_at: r.pos(), columns: true })
+    }
+    let signers = if lead > 0x7f { r.u8()? } else { lead }
+    r.skip(2)?
+    let count = read_varint(mut r, 16)?
+    let at = r.pos()
+    r.skip(count * 32 + 32)?
+    let calls = read_varint(mut r, 16)?
+    .Some(Keys { at, count, signers: signers.to_u64(), calls, calls_at: r.pos(), columns: false })
+}
+
+pub fn Keys.key(k: Keys, body: [u8], i: u64) -> Option<[u8; 32]> {
+    let at = k.at + i * 32
+    if i >= k.count || at + 32 > body.len() { return .None }
+    .Some(key_of(body[at..at + 32]))
+}
+
+priv fn read_calls(body: [u8], k: Keys) -> Option<Vec<Call>> {
+    let r = std.bytes.Reader.new(body)
+    r.skip(k.calls_at)?
+    let out: Vec<Call> = []
+    let heads = if k.columns { r.take(k.calls * 4)?.to_vec() } else { [] }
+    for i in 0..k.calls {
+        let program = if k.columns { heads[i * 4] } else { r.u8()? }
+        let count = if k.columns { heads[i * 4 + 1].to_u64() } else { read_varint(mut r, 16)? }
+        let accounts = r.pos()
+        r.skip(count)?
+        let size = if k.columns { std.bytes.load_u16_le(heads, i * 4 + 2).to_u64() } else { read_varint(mut r, 16)? }
+        let data = r.pos()
+        r.skip(size)?
+        out.push(Call { program: program.to_u64(), accounts, count, data, end: data + size })
+    }
+    .Some(out)
+}
+
+/// What a message asks pump.fun itself to do with the coin that is its key number `coin`.
+pub fn read_order(body: [u8], k: Keys, coin: u64) -> Order {
+    for call in read_calls(body, k) ?? [] {
+        let .Some(program) = k.key(body, call.program) else { continue }
+        let pool = program == POOLS
+        if !pool && program != PUMP || call.end - call.data < 8 { continue }
+        let start = body[call.data..call.data + 8]
+        if pool && start.eq(POOL_BUY) && names(body, call, POOL_COIN, coin) { return .Buy }
+        for mark in MARKS {
+            if start.eq(mark.start) && names(body, call, if pool { POOL_COIN } else { mark.coin }, coin) { return mark.order }
+        }
+    }
+    .Other
+}
+
+/// Whether account number `at` of an instruction is the key number `i`.
+priv fn names(body: [u8], call: Call, at: u64, i: u64) -> bool { at < call.count && body[call.accounts + at].to_u64() == i }
+
+/// The coins that a message has pump.fun make: the program is asked for them itself, or another one that
+/// names it asks in turn. `None` if there is nothing of pump.fun in it.
+pub fn read_launches(body: [u8], k: Keys) -> Option<Vec<Launch>> {
+    let pump: u64 = 0
+    while k.key(body, pump)? != PUMP { pump += 1 }
+    let out: Vec<Launch> = []
+    for call in read_calls(body, k)? {
+        let found = if call.program == pump { read_asked(body, k, call) } else { read_passed_on(body, k, call, pump) }
+        if found is .Some(launch) { out.push(launch) }
+    }
+    .Some(out)
+}
+
+/// `create_v2`: name, symbol, a link to the rest and the creator, and the new coin as the first account.
+priv fn read_asked(body: [u8], k: Keys, call: Call) -> Option<Launch> {
+    let r = std.bytes.Reader.new(body[call.data..call.end])
+    if !r.take(8)?.eq(CREATE) { return .None }
+    let name = read_text(mut r, NAME_MAX)?
+    let symbol = read_text(mut r, NAME_MAX)?
+    let _ = read_text(mut r, LINK_MAX)?
+    let maker = read_key(mut r)?
+    if call.count < ACCOUNTS { return .None }
+    let mint = k.key(body, body[call.accounts].to_u64())?
+    let pair: Pair = if call.count == ACCOUNTS { .Sol } else {
+        match k.key(body, body[call.accounts + ACCOUNTS].to_u64()) {
+            .Some(other) => if other == WRAPPED_SOL { .Sol } else { .Coin { mint: other } },
+            .None => .Hidden,
+        }
+    }
+    .Some(Launch { mint, maker, pair, name, symbol })
+}
+
+/// Another program's instruction with a name, a symbol and a link in a row. It names pump.fun and the new
+/// coin, and the coin is the one key that signs besides whoever pays.
+priv fn read_passed_on(body: [u8], k: Keys, call: Call, pump: u64) -> Option<Launch> {
+    let named = false
+    let coin: u64 = 0
+    for account in body[call.accounts..call.accounts + call.count] {
+        let i = account.to_u64()
+        if i == pump { named = true }
+        if i == 0 || i >= k.signers || i == coin { continue }
+        if coin > 0 { return .None }
+        coin = i
+    }
+    if !named || coin == 0 { return .None }
+    for lead in 1..std.num.min(LEAD_MAX, call.end - call.data) {
+        let r = std.bytes.Reader.new(body[call.data + lead..call.end])
+        let .Some((name, symbol)) = read_words(mut r) else { continue }
+        return .Some(Launch { mint: k.key(body, coin)?, maker: k.key(body, 0)?, pair: .Hidden, name, symbol })
+    }
+    .None
+}
+
+priv fn read_words(mut r: std.bytes.Reader) -> Option<(str, str)> {
+    let name = read_text(mut r, NAME_MAX)?
+    let symbol = read_text(mut r, NAME_MAX)?
+    let link = read_text(mut r, LINK_MAX)?
+    if name.is_empty() || symbol.is_empty() || !link.starts_with("http") { return .None }
+    .Some((name, symbol))
+}
+
+priv fn read_text(mut r: std.bytes.Reader, most: u64) -> Option<str> {
+    let size = r.u32_le()?.to_u64()
+    if size > most { return .None }
+    match (try std.bytes.to_str(r.take(size)?)) { .Ok(text) => .Some(text), .Err(_) => .None }
+}

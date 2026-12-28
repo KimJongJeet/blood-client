@@ -1,0 +1,147 @@
+<p align="center">
+  <img src="docs/images/banner.png" alt="Blood Client" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://bloodclient.app/verify"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fbloodclient.app%2Fapi%2Flive&query=%24.passed&label=blocks%20verified&color=d3202b&labelColor=111111" alt="Blocks verified since the node's last start"></a>
+  <a href="https://bloodclient.app/nodes"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fbloodclient.app%2Fapi%2Flive&query=%24.nodes&label=nodes%20seen&color=d3202b&labelColor=111111" alt="Solana nodes our node sees"></a>
+  <img src="https://img.shields.io/badge/written%20in-Blood%200.0.23-d3202b?labelColor=111111" alt="Written in Blood 0.0.23">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-d3202b?labelColor=111111" alt="MIT license"></a>
+</p>
+
+<p align="center">
+  <a href="https://bloodclient.app">Site</a> &nbsp;&nbsp;
+  <a href="https://screener.bloodclient.app">Screener</a> &nbsp;&nbsp;
+  <a href="https://bloodclient.app/docs">Docs</a> &nbsp;&nbsp;
+  <a href="https://bloodclient.app/roadmap">Roadmap</a>
+</p>
+
+# Blood Client
+
+A Solana client written in [Blood](https://github.com/anomalyco/blood), Anomaly's new language.
+
+It joins Solana's network as a node, gets every block straight from the validators and checks it by itself: every piece, every hash, every signature. It never asks an RPC.
+
+<p align="center">
+  <a href="https://bloodclient.app/verify"><img src="docs/images/verify.gif" alt="Blocks coming in live, one tube for every slot" width="100%"></a>
+</p>
+
+Every tube is a slot of Solana. It fills up while the pieces of its block come in, and gets its white top once the last signature in it held. This is live on [bloodclient.app/verify](https://bloodclient.app/verify).
+
+## What it does today
+
+| | |
+|---|---|
+| Blocks | Reads every one, live. 20,000 in a row without missing one in the first 73 minutes after its last start |
+| Speed | Half of the blocks are checked 0.28 s after their leader made them, nine in ten within 0.36 s |
+| Size | 12 MB of memory and a third of one CPU core |
+| Dependencies | None. Gossip, repair, shreds, blocks and the web server are all in `node/` |
+| Compared with the cluster | 216 of 216 blocks had the same parent, leader and number of transactions and signatures |
+
+Measured on 27 and 28 December 2026: the first three on a small server in Frankfurt, the last one on a PC at home.
+
+## How a block gets in
+
+```mermaid
+flowchart LR
+  V(["Validators"]) -->|"shreds, 1,203 bytes each"| S["Merkle proof<br/>of every shred"]
+  S --> L["Leader's signature<br/>over the root"]
+  L --> E["Entries and<br/>hash chain"]
+  E --> T["Every signature of<br/>every transaction"]
+  T --> N["The next block<br/>builds on it"]
+  N --> F(["Feed for the site"])
+  classDef step fill:#18181a,stroke:#d3202b,color:#f7f4f3
+  classDef end_ fill:#d3202b,stroke:#d3202b,color:#ffffff
+  class S,L,E,T,N step
+  class V,F end_
+```
+
+1. **Find the others.** The node asks an entrypoint where the network is, then learns every other node through gossip. It checks the signature of every record it is given.
+2. **Ask for the pieces.** A block travels in pieces called shreds. The node asks up to 400 nodes nearby for them, over the repair protocol.
+3. **Find out who made it.** No block says who its leader was. The node tries the keys it knows from gossip on the signature until one fits.
+4. **Refuse what is forged.** Every shred has to lead to a root which that leader signed. One changed bit and it never gets in.
+5. **Read it.** Entries, the hash chain, and every transaction, parsed as strictly as a validator does it.
+6. **Check every signature,** about 1,900 a second.
+
+If the network goes on without a block, the node takes it back.
+
+## What is in here
+
+| Folder | |
+|---|---|
+| [`node/`](node) | The client: 5,500 lines of Blood with its tests, no dependencies |
+| [`amm/`](amm) | A swap program for Solana, 800 lines of Blood, on mainnet at [`PLafnwrJ…ioFqm`](https://explorer.solana.com/address/PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm) |
+| [`web/`](web) | The site and the screener, Next.js |
+
+GitHub cannot count Blood yet, so its language bar only shows the site and the scripts.
+
+<table>
+  <tr>
+    <td width="50%"><a href="https://screener.bloodclient.app"><img src="docs/images/screener.jpg" alt="The screener with new coins"></a></td>
+    <td width="50%"><img src="docs/images/coin.jpg" alt="A coin's page with chart, trades and swap"></td>
+  </tr>
+  <tr>
+    <td>New pump.fun coins, read out of the blocks by the node</td>
+    <td>A coin's page: chart, trades, holders, swap</td>
+  </tr>
+</table>
+
+## Run it
+
+You need Linux, or Windows with Ubuntu in WSL, [Node.js](https://nodejs.org) 24 or newer, `rsync`, and Blood 0.0.23:
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+blood toolchain install 0.0.23 && blood toolchain default 0.0.23
+```
+
+Then:
+
+```sh
+git clone https://github.com/blood-client/blood-client
+cd blood-client
+npm run play
+```
+
+That builds the node, starts it and opens the site on http://localhost:4710. No key, no account, no RPC. Reading every block takes about 4 MB/s of your line.
+
+| Command | |
+|---|---|
+| `npm run play` | The node and the site |
+| `npm test` | The node's tests, on packets captured from mainnet |
+| `npm run amm test` | The AMM's tests |
+| `npm run amm build` | Turns the AMM into a Solana program |
+
+The node's feed is plain JSON on http://127.0.0.1:4790/live.
+
+## From Blood to Solana
+
+Blood cannot build programs for Solana. So [`amm/build.mjs`](amm/build.mjs) takes the LLVM code that Blood prints for Linux, cuts its runtime out, and has Solana's own LLVM make sBPF of the rest. What comes out has 16,496 bytes, and a swap costs 8,663 compute units with the token transfers in it.
+
+## What it can't do yet
+
+- It does not run the transactions. So the node knows no balances and no prices, and cannot tell whether a transaction went through.
+- For the same reason it cannot check the leader schedule, the validators' vote certificate and the bank hash.
+- Price, volume and holders on the screener come from public market data until then.
+- Wallets, pools and swaps on the site still go through an RPC.
+- Nobody outside has audited the AMM, and its deploy key can still change it. Blood itself is pre-alpha.
+
+## Roadmap
+
+| Step | |
+|---|---|
+| Gossip | Done |
+| Block verification | Done |
+| AMM | Done |
+| Every block, live | Done |
+| Screener | Done |
+| Swaps from our node straight to the leader, without an RPC | In the works |
+| Replay: every transaction, so the node knows every price and balance | Next |
+| Turbine: shreds come in without asking | Later |
+| Vote | Later |
+
+## License
+
+The code is [MIT](LICENSE). The name Blood Client and the logo are not part of it.
+
+Thanks to [Anomaly](https://github.com/anomalyco) for Blood, and to [arihantbansal/blood-token](https://github.com/arihantbansal/blood-token), who found the way from Blood to sBPF.

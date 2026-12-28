@@ -1,0 +1,264 @@
+/// A block: put together from its shreds, then read and checked as far as that goes without knowing
+/// the accounts.
+namespace bloodclient
+
+/// A block on its way in. Its leader signs the root of every set of shreds, so a shred is let in, in any
+/// order, when it leads to a root that carries this signature. `links` are the roots that the sets name as
+/// the one before, and `ended` says that the last shred of the block is known.
+pub struct Block {
+    slot: u64
+    parent: u64
+    maker: [u8; 32]
+    roots: Vec<[u8; 32]>
+    links: Vec<[u8; 32]>
+    have: Vec<u32>
+    closes: Vec<bool>
+    data: Vec<Vec<u8>>
+    ended: bool
+    missing: u64
+}
+
+/// A block that nothing is in yet, made by the node with the key `maker`.
+pub fn Block.new(slot: u64, maker: [u8; 32]) -> Block { Block { slot, parent: 0, maker, roots: [], links: [], have: [], closes: [], data: [], ended: false, missing: 0 } }
+
+/// How many shreds we know the block has, in or not.
+pub fn Block.size(b: Block) -> u64 { b.have.len() * SET_SIZE }
+
+/// Whether every shred is in.
+pub fn Block.is_whole(b: Block) -> bool { b.ended && b.missing == 0 }
+
+/// Gives the bytes back. What is left says which shreds came in.
+pub fn Block.let_go(mut b: Block) { b.data = [] }
+
+pub fn Block.has(b: Block, index: u64) -> bool {
+    (b.have[index / SET_SIZE] >> (index % SET_SIZE).to_u32()) & 1 == 1
+}
+
+/// What became of a shred. A wrong one is not from this leader, or the leader contradicts itself.
+@derive(Copy, Eq, Show)
+pub enum Taken { New, Known, Wrong }
+
+/// Lets a shred in. The first one of a set has to carry the leader's signature, the others the same root.
+pub fn Block.take(mut b: Block, s: Shred, bytes: [u8]) -> Taken {
+    if s.slot != b.slot { return .Wrong }
+    let set = s.index / SET_SIZE
+    let opens = set >= b.have.len() || b.have[set] == 0
+    if opens {
+        if b.ended && set >= b.have.len() { return .Wrong }
+        if !is_signed_by(b.maker, s.root, seal_of(bytes)) { return .Wrong }
+    } else {
+        if s.root != b.roots[set] || s.chained != b.links[set] { return .Wrong }
+        if b.has(s.index) { return .Known }
+    }
+    if !b.have.is_empty() && s.parent != b.parent { return .Wrong }
+    if s.ends_block && set + 1 < b.have.len() { return .Wrong }
+    b.parent = s.parent
+    while b.have.len() <= set {
+        b.roots.push([0; 32])
+        b.links.push([0; 32])
+        b.have.push(0)
+        b.closes.push(false)
+        for _ in 0..SET_SIZE { b.data.push([]) }
+        b.missing += SET_SIZE
+    }
+    b.roots[set] = s.root
+    b.links[set] = s.chained
+    b.have[set] |= 1u32 << (s.index % SET_SIZE).to_u32()
+    b.missing -= 1
+    if s.ends_part { b.closes[set] = true }
+    if s.ends_block { b.ended = true }
+    b.data[s.index] = bytes[DATA_AT..s.end].to_vec()
+    .New
+}
+
+/// The signature a shred starts with. Its leader signed the root of the whole set.
+pub fn seal_of(shred: [u8]) -> [u8; 64] requires shred.len >= 64 {
+    let seal: [u8; 64] = [0; 64]
+    for i in 0..64 { seal[i] = shred[i] }
+    seal
+}
+
+/// The last hash of the block, once the first shred of its last set is in: that set holds one tick.
+pub fn Block.last_hash(b: Block) -> Option<[u8; 32]> {
+    if !b.ended || !b.has(b.size() - SET_SIZE) { return .None }
+    let r = std.bytes.Reader.new(b.data[b.size() - SET_SIZE])
+    if r.u64_le()? != 1 || r.u64_le()? != 1 { return .None }
+    let hash = read_key(mut r)?
+    if r.u64_le()? != 0 { return .None }
+    .Some(hash)
+}
+
+/// The name of the block that a block says it is built on, once its first shred is in.
+pub fn Block.parent_id(b: Block) -> Option<[u8; 32]> {
+    if b.have.is_empty() || !b.has(0) { return .None }
+    let r = std.bytes.Reader.new(b.data[0])
+    if r.u64_le()? != 0 { return .None }
+    let .Header { id, .. } = read_marker(mut r)? else { return .None }
+    .Some(id)
+}
+
+/// The name of a whole block, which the next one repeats.
+pub fn Block.id(b: Block) -> Option<[u8; 32]> {
+    if !b.is_whole() { return .None }
+    .Some(block_id(b.roots, b.parent, b.parent_id()?))
+}
+
+/// What a whole block says. `loads` counts the transactions of every entry, and `sure` says that `last` is
+/// proven so far.
+pub struct Reading {
+    body: Vec<u8>
+    parent_id: [u8; 32]
+    made_ms: u64
+    loads: Vec<u8>
+    transactions: u64
+    signed: Vec<Signed>
+    last: [u8; 32]
+    sure: bool
+}
+
+pub fn Reading.empty() -> Reading { Reading { body: [], parent_id: [0; 32], made_ms: 0, loads: [], transactions: 0, signed: [], last: [0; 32], sure: false } }
+
+/// Gives the bytes back and keeps the figures.
+pub fn Reading.let_go(mut x: Reading) {
+    x.body = []
+    x.signed = []
+}
+
+/// Why a whole block does not pass.
+@derive(Copy, Eq, Show)
+pub enum Flaw {
+    Unreadable
+    Unordered
+    BrokenChain
+    BadSignature
+}
+
+/// What may come next in a block.
+@derive(Copy, Eq)
+priv enum Next { Header, Entries, Tick, Nothing }
+
+/// Reads a whole block: a header, entries of transactions, a footer, and one tick at the very end.
+/// Every entry carries a hash over the one before it, and `start` is the last hash of the parent. Without
+/// it the first entry is taken at its word.
+pub fn Block.read(b: Block, start: Option<[u8; 32]>) -> Reading fails { Flaw } requires b.missing == 0 {
+    for set in 1..b.roots.len() {
+        if b.links[set] != b.roots[set - 1] { fail Flaw.BrokenChain }
+    }
+    let out = Reading {
+        body: Vec.with_capacity(b.data.len() * (SHRED_SIZE - DATA_AT))
+        parent_id: [0; 32]
+        made_ms: 0
+        loads: []
+        transactions: 0
+        signed: []
+        last: start ?? [0; 32]
+        sure: start is .Some(_)
+    }
+    let turn: Next = .Header
+    let from: u64 = 0
+    for set in 0..b.roots.len() {
+        for i in 0..SET_SIZE { out.body.push_bytes(b.data[set * SET_SIZE + i]) }
+        if !b.closes[set] { continue }
+        let final_part = set == b.roots.len() - 1
+        turn = out.read_part(b, from, turn, final_part)?
+        from = out.body.len()
+    }
+    if turn != .Nothing { fail Flaw.Unordered }
+    out
+}
+
+/// Reads the part of the body that starts at `from` and says what may follow it.
+priv fn Reading.read_part(mut out: Reading, b: Block, from: u64, turn: Next, final_part: bool) -> Next fails { Flaw } {
+    let body = std.mem.take(mut out.body)
+    defer { out.body = move body }
+    let r = std.bytes.Reader.new(body)
+    r.skip(from) ?? fail Flaw.Unreadable
+    let count = r.u64_le() ?? fail Flaw.Unreadable
+    if count == 0 {
+        let marker = read_marker(mut r) ?? fail Flaw.Unreadable
+        return match marker {
+            .Header { parent, id } => {
+                if turn != .Header || parent != b.parent { fail Flaw.Unordered }
+                out.parent_id = id
+                .Entries
+            },
+            .Footer { made_ms } => {
+                if turn != .Entries { fail Flaw.Unordered }
+                out.made_ms = made_ms
+                .Tick
+            },
+        }
+    }
+    let ticks = turn == .Tick && final_part && count == 1
+    if turn != .Entries && !ticks { fail Flaw.Unordered }
+    for _ in 0..count {
+        let hashes = r.u64_le() ?? fail Flaw.Unreadable
+        let hash = read_key(mut r) ?? fail Flaw.Unreadable
+        let load = r.u64_le() ?? fail Flaw.Unreadable
+        if (load == 0) != ticks { fail Flaw.Unordered }
+        let first = out.signed.len()
+        for _ in 0..load { read_transaction(mut r, mut out.signed) ?? fail Flaw.Unreadable }
+        if hashes != 1 || (out.sure && hash != entry_hash(out.last, body, out.signed, first)) { fail Flaw.BrokenChain }
+        out.last = hash
+        out.sure = true
+        out.transactions += load
+        if load > 0 { out.loads.push(std.num.min(load, 255).to_u8()) }
+    }
+    if ticks { .Nothing } else { .Entries }
+}
+
+/// The marks a leader puts around its entries.
+@derive(Copy)
+priv enum Marker {
+    Header { parent: u64, id: [u8; 32] }
+    Footer { made_ms: u64 }
+}
+
+priv fn read_marker(mut r: std.bytes.Reader) -> Option<Marker> {
+    if r.u16_le()? != 1 { return .None }
+    let kind = r.u8()?
+    let size = r.u16_le()?.to_u64()
+    let inside = std.bytes.Reader.new(r.take(size)?)
+    if inside.u8()? != 1 { return .None }
+    if kind == 1 { return .Some(.Header { parent: inside.u64_le()?, id: read_key(mut inside)? }) }
+    if kind != 0 { return .None }
+    inside.skip(32)?
+    .Some(.Footer { made_ms: inside.u64_le()? / 1_000_000 })
+}
+
+/// The hash an entry must carry after one that carries `before`. A tick hashes nothing else. An entry
+/// with transactions adds the root of a tree over their signatures, `signed[first..]`.
+priv fn entry_hash(before: [u8; 32], body: [u8], signed: Vec<Signed>, first: u64) -> [u8; 32] {
+    if first == signed.len() { return std.crypto.sha256(before) }
+    let level: Vec<[u8; 32]> = Vec.with_capacity(signed.len() - first)
+    for i in first..signed.len() { level.push(hash_two(0, body[signed[i].seal..signed[i].seal + SIGNATURE], [])) }
+    while level.len() > 1 {
+        let above: Vec<[u8; 32]> = Vec.with_capacity(level.len() / 2 + 1)
+        let i: u64 = 0
+        while i < level.len() {
+            above.push(hash_two(1, level[i], if i + 1 < level.len() { level[i + 1] } else { level[i] }))
+            i += 2
+        }
+        level = move above
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(before)
+    h.update(level[0])
+    h.finish()
+}
+
+priv fn hash_two(kind: u8, a: [u8], b: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let prefix: [u8; 1] = [kind]
+    h.update(prefix)
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+/// Whether signature number `i` of the block is good.
+pub fn Reading.is_signed(x: Reading, i: u64) -> bool {
+    let s = x.signed[i]
+    let key = key_of(x.body.view_range(s.key, s.key + 32))
+    is_signed_by(key, x.body.view_range(s.from, s.to), x.body.view_range(s.seal, s.seal + SIGNATURE))
+}

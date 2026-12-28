@@ -1,0 +1,466 @@
+namespace bloodclient
+
+/// A block of our own making: `last` is its last hash, `roots` those of its sets.
+priv struct Made {
+    slot: u64
+    parent: u64
+    made_ms: u64
+    id: [u8; 32]
+    last: [u8; 32]
+    roots: Vec<[u8; 32]>
+    shreds: Vec<Vec<u8>>
+}
+
+/// What a shred of ours holds, up to the root of the set before.
+priv const PAYLOAD: u64 = 963
+
+/// Something for the first block to stand on.
+priv fn genesis(slot: u64) -> Made { Made { slot, parent: slot - 1, made_ms: 0, id: [1; 32], last: [2; 32], roots: [[3; 32]], shreds: [] } }
+
+/// Cuts one part of a block into the 32 shreds of a set and signs them the way a leader does.
+priv fn push_set(mut m: Made, me: Identity, chained: [u8; 32], part: [u8], flags: u8) {
+    let first = m.shreds.len()
+    let bodies: Vec<std.bytes.Bytes> = []
+    let tree: Vec<Vec<[u8; 32]>> = [[]]
+    for i in 0..SET_SIZE {
+        let from = std.num.min(i * PAYLOAD, part.len())
+        let to = std.num.min(from + PAYLOAD, part.len())
+        let b = std.bytes.Bytes.with_capacity(SHRED_SIZE)
+        b.push_byte(0x96)
+        b.push_u64_le(m.slot)
+        b.push_u32_le((first + i).to_u32())
+        b.push_u16_le(50093)
+        b.push_u32_le(first.to_u32())
+        b.push_u16_le((m.slot - m.parent).to_u16())
+        b.push_byte(if i == SET_SIZE - 1 { flags } else { 0 })
+        b.push_u16_le((DATA_AT + to - from).to_u16())
+        b.push_bytes(part[from..to])
+        while b.len() < DATA_AT - SEAL + PAYLOAD { b.push_byte(0) }
+        b.push_bytes(chained)
+        let leaf = std.crypto.Sha256.new()
+        leaf.update(b"\x00SOLANA_MERKLE_SHREDS_LEAF")
+        leaf.update(b)
+        tree[0].push(leaf.finish())
+        bodies.push(move b)
+    }
+    for k in 0..STEPS - 1 {
+        let above: Vec<[u8; 32]> = []
+        for j in 0..tree[k].len() / 2 { above.push(tree_node(tree[k][2 * j], tree[k][2 * j + 1])) }
+        tree.push(move above)
+    }
+    // The other half of the tree belongs to the spare shreds, which we never ask for.
+    let spare: [u8; 32] = [5; 32]
+    let root = tree_node(tree[STEPS - 1][0], spare)
+    let seal = me.sign(root)
+    for i in 0..SET_SIZE {
+        let out: Vec<u8> = Vec.with_capacity(SHRED_SIZE)
+        out.push_bytes(seal)
+        out.push_bytes(bodies[i])
+        for k in 0..STEPS - 1 { out.push_bytes(tree[k][(i >> k) ^ 1][0..STEP]) }
+        out.push_bytes(spare[0..STEP])
+        m.shreds.push(move out)
+    }
+    m.roots.push(root)
+}
+
+/// A payment of `payer`. It is good if `signer` is the same one.
+priv fn payment(payer: Identity, signer: Identity, note: u64) -> std.bytes.Bytes {
+    let message = std.bytes.Bytes.new()
+    message.push_bytes([1u8, 0, 1, 2])
+    message.push_bytes(payer.key)
+    message.push_bytes([9u8; 32])
+    message.push_bytes([8u8; 32])
+    message.push_bytes([1u8, 1, 1, 0, 8])
+    message.push_u64_le(note)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    out.push_bytes(signer.sign(message))
+    out.push_bytes(message)
+    out
+}
+
+/// The block `me` makes in `slot` on top of `before`: a header, `entries` with one payment each, a footer and
+/// a tick. Each of them fills a set.
+priv fn make(me: Identity, slot: u64, before: Made, made_ms: u64, entries: u64) -> Made { make_with(me, me, slot, before, made_ms, entries) }
+
+/// The same with payments that `signer` signed, whoever pays.
+priv fn make_with(me: Identity, signer: Identity, slot: u64, before: Made, made_ms: u64, entries: u64) -> Made {
+    let m = Made { slot, parent: before.slot, made_ms, id: [0; 32], last: before.last, roots: [], shreds: [] }
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(0)
+    head.push_u16_le(1)
+    head.push_byte(1)
+    head.push_u16_le(41)
+    head.push_byte(1)
+    head.push_u64_le(before.slot)
+    head.push_bytes(before.id)
+    push_set(mut m, me, before.roots[before.roots.len() - 1], head, 0x40)
+    for n in 0..entries {
+        let entry = std.bytes.Bytes.new()
+        let paid = payment(me, signer, slot * 100 + n)
+        let h = std.crypto.Sha256.new()
+        h.update(m.last)
+        h.update(hash_two(0, paid.view_range(1, 1 + SIGNATURE), []))
+        m.last = h.finish()
+        entry.push_u64_le(1)
+        entry.push_u64_le(1)
+        entry.push_bytes(m.last)
+        entry.push_u64_le(1)
+        entry.push_bytes(paid)
+        push_set(mut m, me, m.roots[m.roots.len() - 1], entry, 0x40)
+    }
+    let foot = std.bytes.Bytes.new()
+    foot.push_u64_le(0)
+    foot.push_u16_le(1)
+    foot.push_byte(0)
+    foot.push_u16_le(42)
+    foot.push_byte(1)
+    foot.push_bytes([6u8; 32])
+    foot.push_u64_le(made_ms * 1_000_000)
+    foot.push_byte(0)
+    push_set(mut m, me, m.roots[m.roots.len() - 1], foot, 0x40)
+    m.last = std.crypto.sha256(m.last)
+    let tick = std.bytes.Bytes.new()
+    tick.push_u64_le(1)
+    tick.push_u64_le(1)
+    tick.push_bytes(m.last)
+    tick.push_u64_le(0)
+    push_set(mut m, me, m.roots[m.roots.len() - 1], tick, 0xc0)
+    m.id = block_id(m.roots, before.slot, before.id)
+    m
+}
+
+test "a block of our own making is one like any other" {
+    let me = identity(1)
+    let before = genesis(1000)
+    let m = make(me, 1002, before, 777, 2)
+    let b = Block.new(1002, me.key)
+    for shred in m.shreds { assert offer(mut b, shred) == .New }
+    assert b.is_whole() && b.parent == 1000 && b.id() == .Some(m.id) && b.last_hash() == .Some(m.last) && b.parent_id() == .Some(before.id)
+    let x = b.read(.Some(before.last))?
+    assert x.transactions == 2 && x.made_ms == 777 && x.last == m.last && all_signed(x)
+    let spoiled = make_with(me, identity(2), 1002, before, 777, 1)
+    let c = Block.new(1002, me.key)
+    for shred in spoiled.shreds { let _ = offer(mut c, shred) }
+    assert !all_signed(c.read(.Some(before.last))?)
+}
+
+/// The slot and the time our network starts with.
+priv const FIRST: u64 = 1000
+priv const DAWN: u64 = 1798000000000
+
+/// The moment `t` milliseconds into a test. The first block is half a second old when it begins.
+priv fn moment(t: u64) -> Now { Now { ns: START.ns + t * 1_000_000, ms: DAWN + 500 + t } }
+
+/// When the block of a slot is made.
+priv fn hour(slot: u64) -> u64 { DAWN + (slot - FIRST) * SLOT_US / 1000 }
+
+/// Who leads in a slot: one of thirteen, and the next one after four slots.
+priv fn leader_of(slot: u64) -> Identity { identity((slot / TURN % 13 * 3 + 1).to_u8()) }
+
+/// Goes on with a chain up to the slot `end`, without the `empty` slots.
+priv fn grow(mut blocks: Vec<Made>, end: u64, empty: Vec<u64>) {
+    for slot in blocks[blocks.len() - 1].slot + 1..end {
+        if empty.contains(slot) { continue }
+        blocks.push(make(leader_of(slot), slot, blocks[blocks.len() - 1], hour(slot), 1))
+    }
+}
+
+/// A chain from the first slot on.
+priv fn chain(end: u64, empty: Vec<u64>) -> Vec<Made> {
+    let blocks = [make(leader_of(FIRST), FIRST, genesis(FIRST - 1), DAWN, 1)]
+    grow(mut blocks, end, empty)
+    blocks
+}
+
+/// An answer on its way to us.
+priv struct Mail {
+    at: u64
+    from: u8
+    body: std.bytes.Bytes
+}
+
+/// Sixty nodes that hold the same blocks from the moment they are made. A stranger gets a ping first, whatever
+/// it asks. Nobody has a shred in `late` before its time: slot, index, and when that is. If there are `liars`,
+/// every fifth node bends whatever it sends, and every sixth shows a first set that it made and signed itself.
+/// None of the latter ever leads. While it is `quiet`, nothing reaches us.
+priv struct Crowd {
+    blocks: Vec<Made>
+    met: Vec<u8>
+    mail: Vec<Mail>
+    late: Vec<(u64, u64, u64)>
+    liars: bool
+    quiet: bool
+}
+
+priv fn crowd(move blocks: Vec<Made>) -> Crowd { Crowd { blocks: move blocks, met: [], mail: [], late: [], liars: false, quiet: false } }
+
+/// How node `n` finds out whether we are where we say.
+priv fn repair_ping(n: u8) -> std.bytes.Bytes {
+    let token: [u8; 32] = [n; 32]
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(REPAIR_PING)
+    out.push_bytes(identity(n).key)
+    out.push_bytes(token)
+    out.push_bytes(identity(n).sign(token))
+    out
+}
+
+/// What node `n` sends back.
+priv fn answer_of(mut w: Crowd, n: u8, request: [u8], now: Now) -> Option<std.bytes.Bytes> {
+    let tag = std.bytes.load_u32_le(request, 0)
+    if tag == REPAIR_PONG { w.met.push(n); return .None }
+    if !w.met.contains(n) { return .Some(repair_ping(n)) }
+    let slot = std.bytes.load_u64_le(request, 144)
+    let index = std.bytes.load_u64_le(request, 152)
+    for m in w.blocks {
+        if m.slot != slot || m.made_ms > now.ms { continue }
+        let at = if tag == REPAIR_LAST { m.shreds.len() - 1 } else { index }
+        if at >= m.shreds.len() { return .None }
+        for (of, place, ms) in w.late {
+            if of == slot && place == at && ms > now.ms { return .None }
+        }
+        let out = std.bytes.Bytes.new()
+        if w.liars && n % 6 == 3 && at < SET_SIZE {
+            let own = Made { slot, parent: m.parent, made_ms: 0, id: [0; 32], last: [0; 32], roots: [], shreds: [] }
+            push_set(mut own, identity(n), [n; 32], [], 0x40)
+            out.push_bytes(own.shreds[at])
+        } else {
+            out.push_bytes(m.shreds[at])
+        }
+        let bent = 600 + n.to_u64()
+        if w.liars && n % 5 == 0 { out.set(bent, out.byte(bent) ^ 1) }
+        out.push_u32_le(std.bytes.load_u32_le(request, 140))
+        return .Some(move out)
+    }
+    .None
+}
+
+/// A client that knows the sixty nodes.
+priv fn client_in_a_crowd() -> Client {
+    let c = client()
+    for n in 1u8..61 { meet(mut c, n) }
+    for i in 0..c.roster.nodes.len() {
+        c.roster.nodes[i].contact.repair = c.roster.nodes[i].contact.gossip
+        c.roster.nodes[i].contact.sockets |= 1u16 << SOCKET_TVU
+        c.roster.nodes[i].rtt_us = 20_000
+        c.roster.nodes[i].snapshot = FIRST
+    }
+    c
+}
+
+/// Lets the lane work from `from` to `to`. An answer is there twenty milliseconds after its question.
+priv fn play(mut l: Ledger, mut c: Client, mut w: Crowd, from: u64, to: u64) {
+    let t = from
+    while t < to {
+        let now = moment(t)
+        for one in move std.mem.take(mut w.mail) {
+            if one.at > t { w.mail.push(move one); continue }
+            if !w.quiet { l.on_packet(c.me, address(one.from), one.body, now) }
+        }
+        if t % 50 == 0 { l.tick(c.me, c.roster, now) }
+        while l.work(c.me, mut c.roster, now) {}
+        for letter in std.mem.take(mut l.outbox) {
+            let .V4(ip) = letter.to.ip() else { continue }
+            let n = ip.octets()[3]
+            if answer_of(mut w, n, letter.body, now) is .Some(body) { w.mail.push(Mail { at: t + 20, from: n, body: move body }) }
+        }
+        t += 10
+    }
+}
+
+/// Plays until the lane has found the newest block, and says when that was.
+priv fn play_landing(mut l: Ledger, mut c: Client, mut w: Crowd, from: u64) -> u64 {
+    let t = from
+    while (l.lane.is_empty() || l.scouting) && t < from + 5000 {
+        play(mut l, mut c, mut w, t, t + 50)
+        t += 50
+    }
+    t
+}
+
+/// Whether the lane starts with the block that is being made.
+priv fn is_newest(l: Ledger, t: u64) -> bool {
+    let slot = l.lane[0].block.slot
+    hour(slot - 1) <= moment(t).ms && hour(slot + 1) > moment(t).ms
+}
+
+/// Checks that the blocks that passed are those of the chain from `from` on, without the slots in `but`.
+priv fn check_past(l: Ledger, w: Crowd, from: u64, but: Vec<u64>) {
+    let want: Vec<u64> = []
+    for i in 0..w.blocks.len() {
+        if w.blocks[i].slot >= from && !but.contains(w.blocks[i].slot) { want.push(i) }
+    }
+    assert l.past.len() == want.len() && l.passed == want.len()
+    for i in 0..want.len() {
+        let m = want[i]
+        assert l.past[i].slot == w.blocks[m].slot && l.past[i].id == w.blocks[m].id && l.past[i].made_ms == w.blocks[m].made_ms
+        assert l.past[i].leader.name == base58(leader_of(w.blocks[m].slot).key)
+        assert l.past[i].shreds == 128 && l.past[i].transactions == 1 && l.past[i].signatures == 1 && l.past[i].late_ms < 1000
+    }
+}
+
+test "every block passes, one after the other, and slots without one are passed over" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093)
+    // One slot of a leader stays empty, and later a whole turn.
+    let w = crowd(chain(1034, [1010, 1016, 1017, 1018, 1019]))
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    assert is_newest(l, t)
+    play(mut l, mut c, mut w, t, 7400)
+    // The first block only gives the second one its start.
+    check_past(l, w, landed + 1, [])
+    assert l.skipped == 5 && l.missed == 0 && l.refused == 0 && l.run_from == landed + 1 && l.run_len == l.passed
+    let live = render_live(mut c, l, moment(7400))
+    let page = std.json.Cursor.new(live)
+    assert page.field("run")?.index(0)?.as_u64()? == landed + 1 && page.field("run")?.index(1)?.as_u64()? == l.passed
+    assert page.field("blocks")?.index(0)?.index(0)?.as_u64()? == landed + 1
+    assert page.field("lane")?.index(0)?.index(0)?.as_u64()? == 1034
+    let block = page.field("block")?
+    assert block.field("phase")?.as_str()? == "passed" && block.field("checked")?.as_u64()? == 1
+    assert block.field("have")?.index(3)?.as_u64()? == 0xffff_ffff
+    assert !live.into_str()?.contains("203.0.113")
+}
+
+test "nodes that lie change nothing, and those who only lie are soon left alone" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093)
+    let w = crowd(chain(1030, []))
+    w.liars = true
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    let (bent, forged) = (0u64, 0u64)
+    while t < 6500 {
+        play(mut l, mut c, mut w, t, t + 10)
+        t += 10
+        // Both kinds of lies get as far as the search for the leader.
+        for work in l.lane {
+            let i = work.block.slot - FIRST
+            for claim in work.claims {
+                if claim.seal != seal_of(w.blocks[i].shreds[0]) { forged += 1 } else if claim.root != w.blocks[i].roots[0] { bent += 1 }
+            }
+        }
+    }
+    check_past(l, w, landed + 1, [])
+    assert bent > 0 && forged > 0 && l.missed == 0 && l.skipped == 0 && l.refused == 0 && l.run_len == l.passed
+    for n in 1u8..61 {
+        if n % 5 == 0 { assert !l.helpers.all.any({ one => one.at == address(n) }) }
+    }
+}
+
+test "a block with a hole is given up, and the run starts again behind it" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093)
+    let w = crowd(chain(1026, []))
+    w.late = [(1010, 40, std.u64.MAX)]
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    play(mut l, mut c, mut w, t, 5700)
+    check_past(l, w, landed + 1, [1010])
+    assert l.missed == 1 && l.skipped == 0 && l.refused == 0 && l.run_from == 1011 && l.run_len == 15
+}
+
+test "a full lane is left behind for the newest block, and what was in it is missed" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093)
+    let w = crowd(chain(1046, []))
+    // This one holds up all the others: something new comes in just before we run out of patience.
+    w.late = [(1010, 40, hour(1010) + 2500), (1010, 41, hour(1010) + 5000), (1010, 42, std.u64.MAX)]
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    while l.missed == 0 && t < 12_000 {
+        play(mut l, mut c, mut w, t, t + 50)
+        t += 50
+    }
+    let again = l.lane[0].block.slot
+    assert is_newest(l, t) && l.missed == again - 1010 && l.run_len == 0
+    play(mut l, mut c, mut w, t, 10_000)
+    assert l.run_from == again + 1 && l.run_len == 1045 - again
+    // Every slot is in one of the counts. Only the first block after a landing is in none.
+    assert 1046 - landed == 2 + l.passed + l.missed && l.skipped == 0 && l.refused == 0
+}
+
+test "a block that the next leader does not build on is taken back" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093)
+    let blocks = chain(1012, [])
+    // The next leader misses its first slot, and 1011 never reached it.
+    blocks.push(make(leader_of(1013), 1013, blocks[blocks.len() - 2], hour(1013), 1))
+    grow(mut blocks, 1020, [])
+    let w = crowd(move blocks)
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    play(mut l, mut c, mut w, t, 2300)
+    assert l.past[l.past.len() - 1].slot == 1011 && l.run_len == 1011 - landed && l.skipped == 0
+    play(mut l, mut c, mut w, 2300, 4300)
+    check_past(l, w, landed + 1, [1011])
+    assert l.skipped == 2 && l.missed == 0 && l.refused == 0 && l.run_from == landed + 1 && l.run_len == l.passed
+}
+
+test "a block with a payment that its payer did not sign is refused, and stays on the table" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093)
+    let blocks = chain(1010, [])
+    blocks.push(make_with(leader_of(1010), identity(90), 1010, blocks[blocks.len() - 1], hour(1010), 1))
+    grow(mut blocks, 1020, [])
+    let w = crowd(move blocks)
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    play(mut l, mut c, mut w, t, 4300)
+    check_past(l, w, landed + 1, [1010])
+    assert l.refused == 1 && l.missed == 0 && l.skipped == 0 && l.run_from == 1011 && l.run_len == 9
+    assert l.table.block.slot == 1010 && l.table.phase == .Refused && l.table.flaw == .Some(.BadSignature)
+}
+
+test "a leader nobody knows costs its turn and the block behind it" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093)
+    let blocks = chain(1012, [])
+    for slot in 1012u64..1016 { blocks.push(make(identity(90), slot, blocks[blocks.len() - 1], hour(slot), 1)) }
+    grow(mut blocks, 1024, [])
+    let w = crowd(move blocks)
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    play(mut l, mut c, mut w, t, 5200)
+    check_past(l, w, landed + 1, [1012, 1013, 1014, 1015, 1016])
+    assert l.missed == 5 && l.skipped == 0 && l.refused == 0 && l.run_from == 1017 && l.run_len == 7
+}
+
+test "after a long silence it looks for the newest block again" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093)
+    let unseen: Vec<u64> = []
+    for slot in 1010u64..1056 { unseen.push(slot) }
+    let w = crowd(chain(1068, unseen))
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let landed = l.lane[0].block.slot
+    play(mut l, mut c, mut w, t, 1500)
+    assert l.passed > 0 && l.missed == 0
+    w.quiet = true
+    play(mut l, mut c, mut w, 1500, 12_000)
+    assert l.run_len == 0 && l.scouting
+    w.quiet = false
+    t = play_landing(mut l, mut c, mut w, 12_000)
+    let again = l.lane[0].block.slot
+    assert is_newest(l, t)
+    play(mut l, mut c, mut w, t, 15_000)
+    assert l.run_from == again + 1 && l.run_len == 1067 - again
+    // The silence is counted, too.
+    assert 1068 - landed == 2 + l.passed + l.missed
+}
+
+test "a look for new blocks that nobody could take is made up for at the next tick" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093)
+    let w = crowd(chain(1004, []))
+    let t = play_landing(mut l, mut c, mut w, 0)
+    let front = l.lane[0].block.slot
+    // Everybody has been asked something else when the look is due.
+    while l.helpers.ask(c.me, .Last { slot: 1 }, false, moment(t + 10), mut l.outbox) is .Some(_) {}
+    while l.work(c.me, mut c.roster, moment(t + 10)) {}
+    l.outbox.clear()
+    l.tick(c.me, c.roster, moment(t + 50))
+    while l.work(c.me, mut c.roster, moment(t + 50)) {}
+    assert l.outbox.any({ letter => letter.body.len() == 160 && std.bytes.load_u64_le(letter.body, 144) == front })
+}

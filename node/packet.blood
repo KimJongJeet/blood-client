@@ -1,0 +1,88 @@
+/// The messages Solana nodes send each other over gossip, as far as a client needs them.
+namespace bloodclient
+
+/// The key pair a node signs with. It is made at start and never leaves memory.
+pub struct Identity {
+    priv seed: [u8; 32]
+    key: [u8; 32]
+}
+
+pub fn Identity.from_seed(seed: [u8; 32]) -> Identity {
+    Identity { seed, key: std.crypto.ed25519_public(seed) }
+}
+
+pub fn Identity.sign(me: Identity, message: [u8]) -> [u8; 64] {
+    std.crypto.ed25519_sign_bytes(me.seed, message)
+}
+
+/// An incoming packet. Records are read one by one from `at`; pings and pongs are already checked
+/// against their signature.
+@derive(Copy)
+pub enum Packet {
+    Records { count: u64, at: u64 }
+    Ping { from: [u8; 32], token: [u8; 32] }
+    Pong { from: [u8; 32], hash: [u8; 32] }
+    Forged
+    Other
+}
+
+priv const PULL_REQUEST: u32 = 0
+priv const PULL_RESPONSE: u32 = 1
+priv const PUSH: u32 = 2
+priv const PING: u32 = 4
+priv const PONG: u32 = 5
+priv const CONTACT: u32 = 11
+
+/// What a node hashes with a ping's token to answer it.
+pub fn pong_hash(token: [u8; 32]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(b"SOLANA_PING_PONG")
+    h.update(token)
+    h.finish()
+}
+
+/// Sorts an incoming packet.
+pub fn read_packet(packet: [u8]) -> Packet {
+    let r = std.bytes.Reader.new(packet)
+    let tag = r.u32_le() ?? 0
+    if tag == PULL_RESPONSE || tag == PUSH {
+        if r.skip(32) is .None { return .Other }
+        let .Some(count) = r.u64_le() else { return .Other }
+        return .Records { count, at: r.pos() }
+    }
+    if (tag == PING || tag == PONG) && packet.len() == 132 {
+        let from = key_of(packet[4..36])
+        let body = key_of(packet[36..68])
+        if !is_signed_by(from, body, packet[68..132]) { return .Forged }
+        return if tag == PING { .Ping { from, token: body } } else { .Pong { from, hash: body } }
+    }
+    .Other
+}
+
+/// Writes a ping: "sign this token if the address is really yours".
+pub fn push_ping(mut out: std.bytes.Bytes, me: Identity, token: [u8; 32]) {
+    out.push_u32_le(PING)
+    out.push_bytes(me.key)
+    out.push_bytes(token)
+    out.push_bytes(me.sign(token))
+}
+
+/// Writes the answer to a ping.
+pub fn push_pong(mut out: std.bytes.Bytes, me: Identity, token: [u8; 32]) {
+    let hash = pong_hash(token)
+    out.push_u32_le(PONG)
+    out.push_bytes(me.key)
+    out.push_bytes(hash)
+    out.push_bytes(me.sign(hash))
+}
+
+/// Writes a pull request: what we hold, and who is asking.
+pub fn push_pull(mut out: std.bytes.Bytes, me: Identity, filter: Filter, contact: Contact) {
+    let record = std.bytes.Bytes.with_capacity(128)
+    record.push_u32_le(CONTACT)
+    push_contact(mut record, contact)
+    out.push_u32_le(PULL_REQUEST)
+    filter.push(mut out)
+    out.push_bytes(me.sign(record))
+    out.push_bytes(record)
+}

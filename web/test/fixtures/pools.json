@@ -1,0 +1,230 @@
+{
+ "data": [
+  {
+   "id": "solana_7xH9W2u7EJdvoDxmheTrCL46TMByQAVMNXrAEUy77Bbi",
+   "attributes": {
+    "address": "7xH9W2u7EJdvoDxmheTrCL46TMByQAVMNXrAEUy77Bbi",
+    "name": "BLOOD / SOL",
+    "pool_created_at": "2026-12-28T02:16:50Z",
+    "price_change_percentage": {
+     "h24": "-21.67"
+    },
+    "transactions": {
+     "h24": {
+      "buys": 1816,
+      "sells": 1659,
+      "buyers": 655,
+      "sellers": 602,
+      "unique_traders": 763
+     }
+    },
+    "volume_usd": {
+     "h24": "123854.194724823"
+    },
+    "reserve_in_usd": "8045.8767"
+   },
+   "relationships": {
+    "base_token": {
+     "data": {
+      "id": "solana_SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+      "type": "token"
+     }
+    },
+    "quote_token": {
+     "data": {
+      "id": "solana_So11111111111111111111111111111111111111112",
+      "type": "token"
+     }
+    },
+    "dex": {
+     "data": {
+      "id": "pumpswap",
+      "type": "dex"
+     }
+    }
+   }
+  },
+  {
+   "id": "solana_4ySHEmPy6D313gXtpVgfZB6YLQp3Q6BdUoVRBAs6w4mS",
+   "attributes": {
+    "address": "4ySHEmPy6D313gXtpVgfZB6YLQp3Q6BdUoVRBAs6w4mS",
+    "name": "BLOOD / SOL",
+    "pool_created_at": "2026-12-28T05:29:44Z",
+    "price_change_percentage": {
+     "h24": "-33.53"
+    },
+    "transactions": {
+     "h24": {
+      "buys": 35,
+      "sells": 60,
+      "buyers": 32,
+      "sellers": 39,
+      "unique_traders": 63
+     }
+    },
+    "volume_usd": {
+     "h24": "2460.1669710299"
+    },
+    "reserve_in_usd": "616.4957"
+   },
+   "relationships": {
+    "base_token": {
+     "data": {
+      "id": "solana_SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+      "type": "token"
+     }
+    },
+    "quote_token": {
+     "data": {
+      "id": "solana_So11111111111111111111111111111111111111112",
+      "type": "token"
+     }
+    },
+    "dex": {
+     "data": {
+      "id": "meteora",
+      "type": "dex"
+     }
+    }
+   }
+  },
+  {
+   "id": "solana_3EpoeULrTUeEn5nC8ZbXWPeSFhfy4xDSJsy12MGEMGqz",
+   "attributes": {
+    "address": "3EpoeULrTUeEn5nC8ZbXWPeSFhfy4xDSJsy12MGEMGqz",
+    "name": "BLOOD / SOL",
+    "pool_created_at": "2026-12-28T02:06:58Z",
+    "price_change_percentage": {
+     "h24": "1064.76"
+    },
+    "transactions": {
+     "h24": {
+      "buys": 549,
+      "sells": 427,
+      "buyers": 269,
+      "sellers": 188,
+      "unique_traders": 272
+     }
+    },
+    "volume_usd": {
+     "h24": "47794.2101534284"
+    },
+    "reserve_in_usd": "0.0"
+   },
+   "relationships": {
+    "base_token": {
+     "data": {
+      "id": "solana_SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+      "type": "token"
+     }
+    },
+    "quote_token": {
+     "data": {
+      "id": "solana_So11111111111111111111111111111111111111112",
+      "type": "token"
+     }
+    },
+    "dex": {
+     "data": {
+      "id": "pump-fun",
+      "type": "dex"
+     }
+    }
+   }
+  },
+  {
+   "id": "solana_HEcq4zJ2wRqQRdguBFBbjPjZZcPAiZ6S4VaiY9a4KXqQ",
+   "attributes": {
+    "address": "HEcq4zJ2wRqQRdguBFBbjPjZZcPAiZ6S4VaiY9a4KXqQ",
+    "name": "NOVALUE / BLOOD",
+    "pool_created_at": "2026-12-28T02:19:54Z",
+    "price_change_percentage": {
+     "h24": "5.92"
+    },
+    "transactions": {
+     "h24": {
+      "buys": 56,
+      "sells": 132,
+      "buyers": 2,
+      "sellers": 1,
+      "unique_traders": 2
+     }
+    },
+    "volume_usd": {
+     "h24": "7711.1065477362"
+    },
+    "reserve_in_usd": "724.9622"
+   },
+   "relationships": {
+    "base_token": {
+     "data": {
+      "id": "solana_AY8DvDMV7CJ3pibfSzpxPyBZidb8MUF9ZFYQnitR4jAD",
+      "type": "token"
+     }
+    },
+    "quote_token": {
+     "data": {
+      "id": "solana_SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+      "type": "token"
+     }
+    },
+    "dex": {
+     "data": {
+      "id": "pump-fun",
+      "type": "dex"
+     }
+    }
+   }
+  }
+ ],
+ "included": [
+  {
+   "id": "solana_SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+   "type": "token",
+   "attributes": {
+    "address": "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+    "name": "Blood Client",
+    "symbol": "BLOOD"
+   }
+  },
+  {
+   "id": "solana_So11111111111111111111111111111111111111112",
+   "type": "token",
+   "attributes": {
+    "address": "So11111111111111111111111111111111111111112",
+    "name": "Wrapped SOL",
+    "symbol": "SOL"
+   }
+  },
+  {
+   "id": "pumpswap",
+   "type": "dex",
+   "attributes": {
+    "name": "PumpSwap"
+   }
+  },
+  {
+   "id": "solana_AY8DvDMV7CJ3pibfSzpxPyBZidb8MUF9ZFYQnitR4jAD",
+   "type": "token",
+   "attributes": {
+    "address": "AY8DvDMV7CJ3pibfSzpxPyBZidb8MUF9ZFYQnitR4jAD",
+    "name": "Routing helper, do not buy",
+    "symbol": "NOVALUE"
+   }
+  },
+  {
+   "id": "pump-fun",
+   "type": "dex",
+   "attributes": {
+    "name": "Pump.fun"
+   }
+  },
+  {
+   "id": "meteora",
+   "type": "dex",
+   "attributes": {
+    "name": "Meteora"
+   }
+  }
+ ]
+}

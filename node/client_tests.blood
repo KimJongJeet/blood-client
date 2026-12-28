@@ -1,0 +1,193 @@
+namespace bloodclient
+
+priv const START: Now = Now { ns: 1_000_000_000_000, ms: 1766730000500 }
+
+priv fn after(ms: u64) -> Now { Now { ns: START.ns + ms * 1_000_000, ms: START.ms + ms } }
+
+priv fn address(last: u8) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([203, 0, 113, last]), 8001) }
+
+priv fn client() -> Client {
+    let me = identity(99)
+    let mine = contact(me, .None)
+    let secret: [u8; 32] = [42; 32]
+    Client.new(move me, mine, [address(250)], secret, START)
+}
+
+/// Lets `c` meet node `n`, which lives at `address(n)`.
+priv fn meet(mut c: Client, n: u8) {
+    c.on_packet(address(n), response(n, .Some(address(n))), START)
+}
+
+test "only a newer record from the same node counts" {
+    let me = identity(1)
+    let roster = Roster.new(std.crypto.SipKey.from_bytes([1; 16]))
+    let record = contact(me, .None)
+    for (wallclock, want) in [(500u64, Verdict.Joined), (500, .Ignored), (400, .Ignored), (600, .Updated)] {
+        record.wallclock = START.ms - 1000 + wallclock
+        let packet = signed_response(me, record)
+        let .Some(v) = first_value(packet) else { assert false; return }
+        assert roster.learn(v, packet, START) == want
+    }
+    assert roster.nodes.len() == 1 && roster.nodes[0].contact.wallclock == START.ms - 400
+}
+
+test "a forged record changes nothing" {
+    let c = client()
+    let packet = response(1, .Some(address(1)))
+    packet.set(packet.len() - 1, packet.byte(packet.len() - 1) ^ 1)
+    packet.set(100, packet.byte(100) ^ 1)
+    c.on_packet(address(1), packet, START)
+    let signed_by_another = signed_response(identity(2), contact(identity(3), .None))
+    c.on_packet(address(1), signed_by_another, START)
+    assert c.roster.nodes.is_empty() && c.stats.verified == 0 && c.stats.rejected >= 1
+}
+
+test "a record from another network is left out" {
+    let c = client()
+    let me = identity(1)
+    let record = contact(me, .None)
+    record.shred_version = 1
+    c.on_packet(address(1), signed_response(me, record), START)
+    assert c.roster.nodes.is_empty()
+}
+
+test "quiet nodes leave and the rest stay in reach" {
+    let roster = Roster.new(std.crypto.SipKey.from_bytes([1; 16]))
+    for n in 1u8..9 {
+        let me = identity(n)
+        let record = contact(me, .None)
+        record.wallclock = START.ms - n.to_u64() * 60_000
+        let packet = signed_response(me, record)
+        let .Some(v) = first_value(packet) else { assert false; return }
+        assert roster.learn(v, packet, START) == .Joined
+    }
+    // Nodes 6, 7 and 8 were last heard more than ten minutes before this moment.
+    roster.expire(after(270_000))
+    assert roster.nodes.len() == 5
+    for n in 1u8..9 {
+        match roster.find(identity(n).key) {
+            .Some(i) => { assert n <= 5 && roster.nodes[i].contact.key == identity(n).key },
+            .None => { assert n > 5 },
+        }
+    }
+}
+
+test "a ping from somebody we asked gets a pong and the question again" {
+    let c = client()
+    c.tick(START)
+    assert c.outbox.len() == 1 && c.outbox[0].to == address(250)
+    c.outbox.clear()
+    let ping = std.bytes.Bytes.new()
+    push_ping(mut ping, identity(7), [9; 32])
+    c.on_packet(address(250), ping, after(80))
+    assert c.outbox.len() == 2
+    assert read_packet(c.outbox[0].body) is .Pong { .. }
+    assert c.outbox[1].body.len() > 1100 && c.outbox[1].to == address(250)
+    c.on_packet(address(3), ping, after(90))
+    assert c.outbox.len() == 3 && c.outbox[2].to == address(3)
+}
+
+test "only the pong we wait for is a heartbeat" {
+    let c = client()
+    meet(mut c, 1)
+    c.tick(START)
+    let token: Option<[u8; 32]> = .None
+    for letter in c.outbox {
+        if read_packet(letter.body) is .Ping { token: t, .. } { token = .Some(t) }
+    }
+    let .Some(sent) = token else { assert false; return }
+    let wrong = std.bytes.Bytes.new()
+    push_pong(mut wrong, identity(1), [0; 32])
+    c.on_packet(address(1), wrong, after(40))
+    let stranger = std.bytes.Bytes.new()
+    push_pong(mut stranger, identity(2), sent)
+    c.on_packet(address(1), stranger, after(41))
+    assert c.stats.pongs == 0
+    let right = std.bytes.Bytes.new()
+    push_pong(mut right, identity(1), sent)
+    c.on_packet(address(1), right, after(42))
+    c.on_packet(address(1), right, after(43))
+    assert c.stats.pongs == 1 && c.beats.len() == 1 && c.beats[0].rtt_us == 42_000
+}
+
+test "one late pong hardly moves a round trip" {
+    assert steady(0, 42_000) == 42_000
+    assert steady(42_000, 30_000) == 30_000
+    assert steady(42_000, 442_000) == 92_000
+}
+
+test "a client whose roster had time to fill asks at every fourth tick" {
+    let c = client()
+    for _ in 0..8 { c.tick(START) }
+    assert c.outbox.len() == 8
+    c.outbox.clear()
+    for _ in 0..8 { c.tick(after(120_000)) }
+    assert c.outbox.len() == 2
+}
+
+test "round trips are as fine as they are short" {
+    for (us, want) in [(0u64, "0"), (4, "0.01"), (70, "0.07"), (345, "0.34"), (999, "0.99"), (1000, "1.0"), (3456, "3.4"), (9999, "9.9"), (10_000, "10"), (42_900, "42")] {
+        let out = std.bytes.Bytes.new()
+        push_trip(mut out, us)
+        assert out.into_str()? == want
+    }
+}
+
+test "we never send into private networks" {
+    for text in ["10.0.0.1:8001", "127.0.0.1:8001", "192.168.1.1:8001", "172.16.0.1:8001", "169.254.1.1:8001", "100.64.0.1:8001", "224.0.0.1:8001", "0.0.0.0:8001", "8.8.8.8:53", "[::1]:8001"] {
+        assert !is_public(std.sys.SocketAddr.parse(text)?)
+    }
+    assert is_public(std.sys.SocketAddr.parse("145.40.93.1:8001")?)
+}
+
+test "one node cannot invent the slot" {
+    let c = client()
+    for n in 1u8..10 { meet(mut c, n) }
+    for i in 0..8 { c.roster.nodes[i].snapshot = 1000 }
+    c.roster.nodes[8].snapshot = 999_999
+    assert c.roster.slot() == 1000
+}
+
+test "the feed is valid JSON and never shows an address" {
+    let c = client()
+    for n in 1u8..4 { meet(mut c, n) }
+    c.beats.push(Beat { id: 1, rtt_us: 42_000 })
+    c.second(START)
+    let live = render_live(mut c, Ledger.new(1, 50093), after(1500))
+    let page = std.json.Cursor.new(live)
+    assert page.field("nodes")?.as_u64()? == 3
+    assert page.field("up")?.as_u64()? == 1
+    assert page.field("beats")?.index(0)?.index(1)?.as_u64()? == 42
+    assert page.field("clients")?.index(0)?.index(1)?.as_str()? == "Blood Client"
+    assert page.field("versions")?.index(0)?.index(0)?.as_str()? == "0.1.0-beta.7"
+    let fields = page.field("sample")?.field("fields")?
+    let shown: u64 = 0
+    while fields.next_elem()? is .Some(field) {
+        let bytes = field.index(1)?.as_str()?
+        shown += bytes.len() / 2
+        if field.index(0)?.as_str()? == "addresses" { assert bytes == "------------------" }
+    }
+    assert shown == response(3, .Some(address(3))).len() - 44
+    let nodes = std.json.Cursor.new(render_nodes(c, START))
+    assert nodes.field("nodes")?.index(2)?.index(1)?.as_str()? == base58(identity(3).key)
+}
+
+test "the server answers its pages and nothing else" {
+    let pages = Pages { live: b"[1]".to_vec(), nodes: b"[2]".to_vec(), coins: b"[3]".to_vec() }
+    for (request, status, body) in [
+        ("GET /live HTTP/1.1\r\n\r\n", "200", "[1]"),
+        ("GET /nodes?x=1 HTTP/1.1\r\n\r\n", "200", "[2]"),
+        ("GET /coins HTTP/1.1\r\n\r\n", "200", "[3]"),
+        ("GET /coin/SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump HTTP/1.1\r\n\r\n", "404", "{}"),
+        ("GET /coin/", "404", "{}"),
+        ("GET / HTTP/1.1\r\n\r\n", "404", "{}"),
+        ("GET /live", "200", "[1]"),
+        ("GET ", "404", "{}"),
+        ("POST /live HTTP/1.1\r\n\r\n", "405", "{}"),
+        ("", "405", "{}"),
+    ] {
+        let text = answer(request, pages, Coins.new(1), START).into_str()?
+        assert text.starts_with("HTTP/1.1 $status ")
+        assert text.contains("Content-Length: ${body.len()}\r\n") && text.ends_with("\r\n\r\n$body")
+    }
+}

@@ -1,0 +1,354 @@
+/// The coins we saw being made, and how much of the chain goes to them since.
+namespace bloodclient
+
+/// How many of them we remember. When there is no room, the one that has been quiet for the longest leaves, but
+/// never one that is younger than this.
+priv const COINS_MAX: u64 = 2000
+priv const YOUNG_MS: u64 = 120_000
+
+/// The last two minutes of a coin: this many bars, three seconds to each.
+priv const BARS: u64 = 40
+priv const BAR_MS: u64 = 3000
+
+/// So many wallets of a coin are counted. A coin that has them all may have more.
+priv const WALLETS_MAX: u64 = 5000
+
+/// So many of the last transactions that name a coin are kept.
+priv const TAPE_MAX: u64 = 60
+
+/// The page of all coins: the newest, the ones that most transactions named in the last two minutes, and ever.
+priv const NEWEST: u64 = 120
+priv const BUSIEST: u64 = 120
+priv const MOST_NAMED: u64 = 60
+
+/// A transaction that names a coin: its first signature, who paid for it, and what it asks pump.fun for.
+@derive(Copy)
+pub struct Entry {
+    seal: [u8; 64]
+    signer: [u8; 32]
+    slot: u64
+    made_ms: u64
+    order: Order
+}
+
+/// A coin and the block it was made in. `number` grows from one coin to the next, and `heard_ms` is when we last read
+/// of it, by our own clock like `came_ms`. `named` counts the transactions that name it since, and `bars` when they came:
+/// `bar` is the number of the last one, and each stands at the rest of its number. `wallets` are the hashes of all that
+/// signed them, sorted, and `tape` has the last transactions, the newest at the end. Without replay that is all there is
+/// to tell a coin people trade from one that nobody wants, or that never came to be.
+pub struct Coin {
+    mint: str
+    maker: str
+    pair: Option<str>
+    launch: Launch
+    number: u64
+    slot: u64
+    made_ms: u64
+    late_ms: u64
+    came_ms: u64
+    heard_ms: u64
+    named: u64
+    bars: [u64; 40]
+    bar: u64
+    wallets: Vec<u64>
+    tape: Vec<Entry>
+}
+
+/// `list` has no order: a new coin takes the place of the one that leaves. `index` knows the places, and `secret` is
+/// what the wallets are hashed with, so that nobody can make two that count as one.
+pub struct Coins {
+    list: Vec<Coin>
+    index: std.SecureMap<NodeKey, u64>
+    secret: std.crypto.SipKey
+    next: u64
+    seen: u64
+    since_ms: u64
+}
+
+pub fn Coins.new(seed: u64) -> Coins {
+    let rng = std.rand.seeded(seed)
+    let secrets: [[u8; 16]; 2] = [[0; 16]; 2]
+    for i in 0..32 { secrets[i / 16][i % 16] = (rng.next() >> 56).to_u8() }
+    Coins {
+        list: []
+        index: std.SecureMap.with_key(std.crypto.SipKey.from_bytes(secrets[0]))
+        secret: std.crypto.SipKey.from_bytes(secrets[1])
+        next: 1
+        seen: 0
+        since_ms: 0
+    }
+}
+
+/// Goes through a block that passed just now.
+pub fn Coins.read(mut c: Coins, x: Reading, slot: u64, late_ms: u64, now: Now) {
+    if c.since_ms == 0 { c.since_ms = x.made_ms }
+    let done = std.u64.MAX
+    for s in x.signed {
+        // A message with several signatures stands in the list once for each.
+        if s.from == done { continue }
+        done = s.from
+        let .Some(keys) = read_keys(x.body, s.from) else { continue }
+        for i in 0..keys.count {
+            let .Some(key) = keys.key(x.body, i) else { break }
+            let .Some(place) = c.find(key) else { continue }
+            c.list[place].count(now)
+            c.note(place, x, s, keys, slot, read_order(x.body, keys, i))
+        }
+        let launches = read_launches(x.body, keys) ?? []
+        for launch in move launches {
+            let .Some(place) = c.add(move launch, slot, x.made_ms, late_ms, now) else { continue }
+            c.note(place, x, s, keys, slot, .Create)
+        }
+    }
+}
+
+/// Where in `list` the coin with this address is.
+pub fn Coins.find(c: Coins, mint: [u8; 32]) -> Option<u64> { c.index.get_cloned(NodeKey { bytes: mint }) }
+
+/// Finds a place for a coin. There is none if we know it, or if every other one is too young to leave.
+priv fn Coins.add(mut c: Coins, move launch: Launch, slot: u64, made_ms: u64, late_ms: u64, now: Now) -> Option<u64> {
+    if c.find(launch.mint) is .Some(_) { return .None }
+    let place = c.list.len()
+    if place >= COINS_MAX {
+        place = c.quietest(now)?
+        let _ = c.index.remove(NodeKey { bytes: c.list[place].launch.mint })
+    }
+    c.index.insert(NodeKey { bytes: launch.mint }, place)
+    let coin = Coin {
+        mint: base58(launch.mint)
+        maker: base58(launch.maker)
+        pair: match launch.pair { .Sol => .Some("SOL"), .Coin { mint } => .Some(base58(mint)), .Hidden => .None }
+        launch
+        number: c.next
+        slot
+        made_ms
+        late_ms
+        came_ms: now.ms
+        heard_ms: now.ms
+        named: 0
+        bars: [0; 40]
+        bar: now.ms / BAR_MS
+        wallets: []
+        tape: []
+    }
+    c.next += 1
+    c.seen += 1
+    if place < c.list.len() { c.list[place] = move coin } else { c.list.push(move coin) }
+    .Some(place)
+}
+
+/// The place of the coin that has been quiet for the longest, among those that are old enough to leave.
+priv fn Coins.quietest(c: Coins, now: Now) -> Option<u64> {
+    let found: Option<u64> = .None
+    let least = std.u64.MAX
+    for i in 0..c.list.len() {
+        if c.list[i].came_ms + YOUNG_MS > now.ms || c.list[i].heard_ms >= least { continue }
+        least = c.list[i].heard_ms
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn Coin.count(mut coin: Coin, now: Now) {
+    let bar = now.ms / BAR_MS
+    if bar > coin.bar + BARS { coin.bar = bar - BARS }
+    while coin.bar < bar {
+        coin.bar += 1
+        coin.bars[coin.bar % BARS] = 0
+    }
+    coin.bars[coin.bar % BARS] += 1
+    coin.named += 1
+    coin.heard_ms = later(coin.heard_ms, now.ms)
+}
+
+/// Writes down a transaction that names the coin at `place`, and who signed it. A coin signs the transaction that makes
+/// it, and it is no wallet.
+priv fn Coins.note(mut c: Coins, place: u64, x: Reading, s: Signed, keys: Keys, slot: u64, order: Order) {
+    let .Some(signer) = keys.key(x.body, 0) else { return }
+    if c.list[place].tape.len() >= TAPE_MAX { c.list[place].tape.drop_front(1) }
+    c.list[place].tape.push(Entry { seal: seal_of(x.body.view_range(s.seal, s.seal + SIGNATURE)), signer, slot, made_ms: x.made_ms, order })
+    for i in 0..keys.signers {
+        let .Some(wallet) = keys.key(x.body, i) else { return }
+        if wallet != c.list[place].launch.mint { c.list[place].meet(c.secret.hash13(wallet)) }
+    }
+}
+
+priv fn Coin.meet(mut coin: Coin, wallet: u64) {
+    let (from, to) = (0u64, coin.wallets.len())
+    while from < to {
+        let half = (from + to) / 2
+        if coin.wallets[half] < wallet { from = half + 1 } else { to = half }
+    }
+    let known = from < coin.wallets.len() && coin.wallets[from] == wallet
+    if !known && coin.wallets.len() < WALLETS_MAX { coin.wallets.insert_copy(from, wallet) ?? () }
+}
+
+/// Takes back what a block brought that the network went on without: its coins, and its transactions from the tapes.
+/// Most of them come once more, in another block.
+pub fn Coins.forget(mut c: Coins, slot: u64) {
+    let i: u64 = 0
+    while i < c.list.len() {
+        if c.list[i].slot != slot {
+            c.list[i].tape.retain { entry => entry.slot != slot }
+            i += 1
+            continue
+        }
+        let _ = c.index.remove(NodeKey { bytes: c.list[i].launch.mint })
+        let last = c.list.len() - 1
+        c.list.swap(i, last)
+        let _ = c.list.try_pop()
+        if i < last { c.index.insert(NodeKey { bytes: c.list[i].launch.mint }, i) }
+        c.seen -= 1
+    }
+}
+
+/// How many transactions came in the bar with this number, as far as we still know.
+priv fn Coin.came_in(coin: Coin, bar: u64) -> u64 { if bar <= coin.bar && bar + BARS > coin.bar { coin.bars[bar % BARS] } else { 0 } }
+
+/// How many of them came in the last two minutes.
+priv fn Coin.lately(coin: Coin, now: Now) -> u64 {
+    let last = now.ms / BAR_MS
+    let sum: u64 = 0
+    if coin.bar + BARS <= last { return sum }
+    for back in 0..BARS { sum += coin.came_in(last - back) }
+    sum
+}
+
+/// The places of the `most` coins with the highest score above zero, the highest first.
+priv fn Coins.best(c: Coins, most: u64, score: |Coin| -> u64) -> Vec<u64> {
+    let ranks: Vec<u64> = []
+    for i in 0..c.list.len() {
+        let points = score(c.list[i])
+        if points > 0 { ranks.push(points * COINS_MAX + i) }
+    }
+    ranks.sort_u64()
+    let out: Vec<u64> = []
+    while out.len() < most {
+        let .Some(rank) = ranks.try_pop() else { break }
+        out.push(rank % COINS_MAX)
+    }
+    out
+}
+
+/// The page with the coins, newest first: slot, when the block was made, how many milliseconds later we were
+/// done with it, coin, maker, what it trades against, name, symbol, how many transactions named it since, its last
+/// bars up to this moment, or none if they are empty, and how many wallets signed.
+pub fn render_coins(c: Coins, now: Now) -> Vec<u8> {
+    let shown: Vec<bool> = Vec.filled(c.list.len(), false)
+    for i in c.best(NEWEST, { coin => coin.number }) { shown[i] = true }
+    for i in c.best(BUSIEST, { coin => coin.lately(now) }) { shown[i] = true }
+    for i in c.best(MOST_NAMED, { coin => coin.named }) { shown[i] = true }
+    let out = std.bytes.Bytes.with_capacity(128 + (NEWEST + BUSIEST + MOST_NAMED) * 400)
+    push_top(mut out, c, now)
+    push_name(mut out, "coins")
+    out.push_byte('[')
+    let first = true
+    for i in c.best(COINS_MAX, { coin => coin.number }) {
+        if !shown[i] { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        push_coin(mut out, c.list[i], now)
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// The page of a single coin: the same row, and the last transactions that name it, newest first: signature, slot, when
+/// the block was made, first signer, and what it asks pump.fun for. `None` if we do not know the coin.
+pub fn render_coin(c: Coins, address: [u8], now: Now) -> Option<Vec<u8>> {
+    let place = c.find(key_from(address)?)?
+    // A key has one name only, and more ones in front would not change it.
+    if !address.eq(std.bytes.of_str(c.list[place].mint)) { return .None }
+    let out = std.bytes.Bytes.with_capacity(1024 + TAPE_MAX * 200)
+    push_top(mut out, c, now)
+    push_name(mut out, "coin")
+    push_coin(mut out, c.list[place], now)
+    push_name(mut out, "tape")
+    out.push_byte('[')
+    let i = c.list[place].tape.len()
+    while i > 0 {
+        i -= 1
+        push_entry(mut out, c.list[place].tape[i])
+        if i > 0 { out.push_byte(',') }
+    }
+    out.push_str("]}")
+    .Some(out.into_vec())
+}
+
+priv fn push_top(mut out: std.bytes.Bytes, c: Coins, now: Now) {
+    out.push_str("{\"at\":")
+    out.push_u64(now.ms)
+    push_number(mut out, "since", c.since_ms)
+    push_number(mut out, "seen", c.seen)
+}
+
+priv fn push_entry(mut out: std.bytes.Bytes, entry: Entry) {
+    out.push_byte('[')
+    push_quoted(mut out, base58(entry.seal))
+    out.push_byte(',')
+    out.push_u64(entry.slot)
+    out.push_byte(',')
+    out.push_u64(entry.made_ms)
+    out.push_byte(',')
+    push_quoted(mut out, base58(entry.signer))
+    out.push_str(match entry.order {
+        .Create => ",\"create\"]",
+        .Buy => ",\"buy\"]",
+        .Sell => ",\"sell\"]",
+        .Other => ",\"other\"]",
+    })
+}
+
+priv fn push_coin(mut out: std.bytes.Bytes, coin: Coin, now: Now) {
+    out.push_byte('[')
+    out.push_u64(coin.slot)
+    out.push_byte(',')
+    out.push_u64(coin.made_ms)
+    out.push_byte(',')
+    out.push_u64(coin.late_ms)
+    out.push_byte(',')
+    push_quoted(mut out, coin.mint)
+    out.push_byte(',')
+    push_quoted(mut out, coin.maker)
+    out.push_byte(',')
+    match coin.pair {
+        .Some(pair) => push_quoted(mut out, pair),
+        .None => out.push_str("null"),
+    }
+    out.push_byte(',')
+    push_quoted(mut out, coin.launch.name)
+    out.push_byte(',')
+    push_quoted(mut out, coin.launch.symbol)
+    out.push_byte(',')
+    out.push_u64(coin.named)
+    out.push_str(",[")
+    // From the first bar of the window that has something in it to the one that is filling.
+    let last = now.ms / BAR_MS
+    let begun = false
+    for back in 0..BARS {
+        let n = coin.came_in(last + 1 - BARS + back)
+        if begun { out.push_byte(',') }
+        if n > 0 { begun = true }
+        if begun { out.push_u64(n) }
+    }
+    out.push_str("],")
+    out.push_u64(coin.wallets.len())
+    out.push_byte(']')
+}
+
+/// A stranger's text as JSON.
+priv fn push_quoted(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    for b in std.bytes.of_str(text) {
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, .Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}

@@ -1,0 +1,51 @@
+namespace bloodclient
+
+/// What a time server says: when the question reached it and when its answer left, in milliseconds.
+priv fn time_answer(token: [u8; 8], came: u64, went: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x24)
+    out.push_byte(3)
+    for _ in 2..24 { out.push_byte(0) }
+    out.push_bytes(token)
+    for ms in [came, went] {
+        out.push_u32_be((ms / 1000 + SINCE_1900_S).to_u32())
+        out.push_u32_be((((ms % 1000) << 32) / 1000 + 1).to_u32())
+    }
+    out
+}
+
+test "a clock half a second behind is put right, half the road each way" {
+    let w = Watch.new(.Some(address(9)))
+    let token: [u8; 8] = [7; 8]
+    let .Some(letter) = w.ask(token, START) else { assert false; return }
+    assert letter.to == address(9) && letter.body.len() == 48
+    // Twenty milliseconds there, one at the server, twenty back.
+    w.hear(time_answer(token, START.ms + 520, START.ms + 521), after(41))
+    assert w.off_ms == 500
+}
+
+test "only the answer to the open question counts, and only once" {
+    let w = Watch.new(.Some(address(9)))
+    let token: [u8; 8] = [7; 8]
+    let other: [u8; 8] = [8; 8]
+    let zeros: [u8; 8] = [0; 8]
+    w.hear(time_answer(zeros, 5000, 5000), START)
+    assert w.ask(token, START) is .Some(_)
+    w.hear(time_answer(other, START.ms + 900, START.ms + 900), START)
+    w.hear(time_answer(token, START.ms + 900, START.ms + 900).view_range(0, 47), START)
+    assert w.off_ms == 0
+    w.hear(time_answer(token, START.ms + 900, START.ms + 900), START)
+    w.hear(time_answer(token, START.ms + 400, START.ms + 400), START)
+    assert w.off_ms == 900
+}
+
+test "it asks every ten minutes, and after three seconds when nobody answered" {
+    let w = Watch.new(.Some(address(9)))
+    let token: [u8; 8] = [7; 8]
+    assert w.ask(token, START) is .Some(_) && w.ask(token, after(2900)) is .None
+    assert w.ask(token, after(3000)) is .Some(_)
+    w.hear(time_answer(token, START.ms + 3000, START.ms + 3000), after(3000))
+    assert w.ask(token, after(600_000)) is .None && w.ask(token, after(603_000)) is .Some(_)
+    let nobody = Watch.new(.None)
+    assert nobody.ask(token, START) is .None
+}

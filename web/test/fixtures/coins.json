@@ -1,0 +1,379 @@
+[
+ {
+  "id": "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+  "name": "Blood Client",
+  "symbol": "BLOOD",
+  "icon": "https://static.datapi.jup.ag/token-icons/383c06c8a8d01006f02857ded4a9ad4951067fd915f46be2b32039992f0e605e.webp",
+  "decimals": 6,
+  "twitter": "https://x.com/bloodclientapp",
+  "website": "https://bloodclient.app/",
+  "dev": "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE",
+  "circSupply": 956130884.944578,
+  "totalSupply": 956130884.944578,
+  "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "launchpad": "pump.fun",
+  "firstPool": {
+   "id": "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+   "createdAt": "2026-12-28T02:06:58Z"
+  },
+  "graduatedPool": "7xH9W2u7EJdvoDxmheTrCL46TMByQAVMNXrAEUy77Bbi",
+  "graduatedAt": "2026-12-28T02:16:50Z",
+  "holderCount": 96,
+  "audit": {
+   "mintAuthorityDisabled": true,
+   "freezeAuthorityDisabled": true,
+   "topHoldersPercentage": 27.579725949256744,
+   "devBalancePercentage": 0.4787208492397268,
+   "devMigrations": 1,
+   "devMints": 1,
+   "sniperPct": 0.479,
+   "insiderPct": 0.479,
+   "botHoldersCount": 41,
+   "botHoldersPercentage": 26.330048129762446,
+   "devFundedAt": "2026-12-28T02:02:46Z",
+   "bundlerStats": {
+    "totalBundles": 8,
+    "totalNativeVol": 25.758001,
+    "holdingPctATH": 5.059
+   }
+  },
+  "dexBanner": "https://static.datapi.jup.ag/images/dex-profile//SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+  "dexPaidAt": "2026-12-28T03:21:49.647Z",
+  "primaryTwitter": {
+   "handle": "bloodclientapp",
+   "type": "user"
+  },
+  "organicScore": 0,
+  "organicScoreLabel": "low",
+  "tags": [
+   "unknown",
+   "token-2022"
+  ],
+  "createdAt": "2026-12-28T02:06:58Z",
+  "uiFormat": "meme",
+  "fdv": 7595.051702123111,
+  "mcap": 7595.051702123111,
+  "usdPrice": 0.000007943527211301574,
+  "priceBlockId": 486850963,
+  "liquidity": 1858.228441258853,
+  "stats1m": {
+   "priceChange": 2.320723365979863,
+   "buyVolume": 158.98755323861906,
+   "sellVolume": 95.11117564979332,
+   "numBuys": 6,
+   "numSells": 3
+  },
+  "stats5m": {
+   "priceChange": -13.975525914186843,
+   "holderChange": -3.0303030303030303,
+   "liquidityChange": -14.302143668453931,
+   "volumeChange": -20.212721740323705,
+   "buyVolume": 373.7320755622943,
+   "sellVolume": 580.8935708855388,
+   "numBuys": 17,
+   "numSells": 16,
+   "numTraders": 23,
+   "numNetBuyers": 10
+  },
+  "stats1h": {
+   "priceChange": -58.03070140641543,
+   "holderChange": -21.311475409836063,
+   "liquidityChange": -45.175202735644945,
+   "volumeChange": -83.32671040521362,
+   "buyVolume": 4665.6895911294,
+   "sellVolume": 6079.720999804998,
+   "buyOrganicVolume": 1.1573980380482392,
+   "sellOrganicVolume": 8.057197320742786,
+   "numBuys": 160,
+   "numSells": 157,
+   "numTraders": 129,
+   "numNetBuyers": 30
+  },
+  "stats6h": {
+   "priceChange": 282.02986247390356,
+   "holderChange": 3100,
+   "liquidityChange": -5.823942245878085,
+   "buyVolume": 38645.16757334668,
+   "sellVolume": 36547.096950325984,
+   "buyOrganicVolume": 289.37466559829244,
+   "sellOrganicVolume": 44.494123727812756,
+   "numBuys": 1013,
+   "numSells": 982,
+   "numTraders": 485,
+   "numNetBuyers": 126
+  },
+  "stats24h": {
+   "priceChange": 282.02986247390356,
+   "holderChange": 3100,
+   "liquidityChange": -5.823942245878085,
+   "buyVolume": 38645.16757334668,
+   "sellVolume": 36547.096950325984,
+   "buyOrganicVolume": 289.37466559829244,
+   "sellOrganicVolume": 44.494123727812756,
+   "numBuys": 1013,
+   "numSells": 982,
+   "numTraders": 485,
+   "numNetBuyers": 126
+  },
+  "fees": 6.324991874000002,
+  "bondingCurve": 100,
+  "updatedAt": "2026-12-28T03:44:38.666875473Z"
+ },
+ {
+  "id": "So11111111111111111111111111111111111111112",
+  "name": "Wrapped SOL",
+  "symbol": "SOL",
+  "icon": "https://static.datapi.jup.ag/token-icons/79a96c7b893fd899512411dd07a8adf6f9e26dd135989f51d46ddb50f0b8bb6c.webp",
+  "decimals": 9,
+  "circSupply": 596691412.1562488,
+  "totalSupply": 639977700.0737412,
+  "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "firstPool": {
+   "id": "58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2",
+   "createdAt": "2021-03-29T10:05:48Z"
+  },
+  "holderCount": 3820662,
+  "audit": {
+   "mintAuthorityDisabled": true,
+   "freezeAuthorityDisabled": true,
+   "topHoldersPercentage": 0.5757055160518036,
+   "devMints": 1,
+   "botHoldersCount": 13858,
+   "botHoldersPercentage": 0.0015187855309524113,
+   "iconReused": true
+  },
+  "apy": {
+   "jupEarn": 3.6032261144603783
+  },
+  "organicScore": 98.98753956963479,
+  "organicScoreLabel": "high",
+  "ctLikes": 5109,
+  "smartCtLikes": 596,
+  "isVerified": true,
+  "tags": [
+   "verified",
+   "major",
+   "community",
+   "moonshot-verified",
+   "strict"
+  ],
+  "createdAt": "2024-06-05T08:55:25.527Z",
+  "fdv": 37882935643.806786,
+  "mcap": 35320640646.26436,
+  "usdPrice": 59.19414948277376,
+  "priceBlockId": 486851036,
+  "liquidity": 671427108.4768612,
+  "stats1m": {
+   "priceChange": 0.009918366175943855,
+   "buyVolume": 670388.8580915222,
+   "sellVolume": 684093.4140122901,
+   "numBuys": 9344,
+   "numSells": 10822
+  },
+  "stats5m": {
+   "priceChange": 0.11369211385002848,
+   "liquidityChange": 0.01972907986091724,
+   "volumeChange": 12.544177264121931,
+   "buyVolume": 3538232.1178651717,
+   "sellVolume": 3455673.966734765,
+   "buyOrganicVolume": 17684.335103366077,
+   "sellOrganicVolume": 19626.033116013015,
+   "numBuys": 49615,
+   "numSells": 57761,
+   "numTraders": 23437,
+   "numOrganicBuyers": 196,
+   "numNetBuyers": 4532
+  },
+  "stats1h": {
+   "priceChange": -0.11544919956364015,
+   "liquidityChange": -0.06780783094611302,
+   "volumeChange": -37.23220850752817,
+   "buyVolume": 38742717.84169726,
+   "sellVolume": 39896470.08970713,
+   "buyOrganicVolume": 291634.51228590263,
+   "sellOrganicVolume": 351512.15681871155,
+   "numBuys": 552568,
+   "numSells": 675704,
+   "numTraders": 137909,
+   "numOrganicBuyers": 526,
+   "numNetBuyers": 15035
+  },
+  "stats6h": {
+   "priceChange": -1.6975027958416549,
+   "liquidityChange": -0.5842181348490637,
+   "volumeChange": -36.17999333087878,
+   "buyVolume": 305166938.67875326,
+   "sellVolume": 312863985.836675,
+   "buyOrganicVolume": 2458776.01415067,
+   "sellOrganicVolume": 3304498.980818322,
+   "numBuys": 3315453,
+   "numSells": 4050524,
+   "numTraders": 303775,
+   "numOrganicBuyers": 2012,
+   "numNetBuyers": 25699
+  },
+  "stats24h": {
+   "priceChange": -0.9867258728865597,
+   "liquidityChange": -2.6551898467875605,
+   "volumeChange": 34.369592304546195,
+   "buyVolume": 1592956690.1983461,
+   "sellVolume": 1616986903.3659062,
+   "buyOrganicVolume": 9332045.066512039,
+   "sellOrganicVolume": 9709557.763200596,
+   "numBuys": 12651393,
+   "numSells": 15519049,
+   "numTraders": 578392,
+   "numOrganicBuyers": 4800,
+   "numNetBuyers": 73221
+  },
+  "stats7d": {
+   "priceChange": 0.4462188102152145
+  },
+  "stats30d": {
+   "priceChange": -17.3637351547894
+  },
+  "fees": 4614545.869557485,
+  "updatedAt": "2026-12-28T03:44:39.517257733Z"
+ },
+ {
+  "id": "Hq8NoJ842uVZNVAH7Uqx41ySGAU9sGwtEJrvPC3SrvYm",
+  "name": "Count Vexarix",
+  "symbol": "CNTVXR",
+  "icon": "https://static.datapi.jup.ag/token-icons/13bf84dff8d3408d40e3138d9a608fc8af83b924cb0e61c4ed61e4ed014bca68.webp",
+  "decimals": 6,
+  "dev": "HsbAXYBVBd49mqMgN8KMdMP9KE6xYyNtWemSDU35VSXw",
+  "circSupply": 1000000000,
+  "totalSupply": 1999454803.116955,
+  "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "launchpad": "pump.fun",
+  "firstPool": {
+   "id": "Hq8NoJ842uVZNVAH7Uqx41ySGAU9sGwtEJrvPC3SrvYm",
+   "createdAt": "2026-12-28T03:44:29Z"
+  },
+  "holderCount": 2,
+  "audit": {
+   "mintAuthorityDisabled": true,
+   "freezeAuthorityDisabled": true,
+   "topHoldersPercentage": 49.983024559648086,
+   "devMigrations": 11,
+   "devMints": 2760,
+   "devFundedAt": "2026-12-22T12:19:50Z",
+   "iconReused": true
+  },
+  "isMayhem": true,
+  "organicScore": 0,
+  "organicScoreLabel": "low",
+  "tags": [
+   "unknown",
+   "token-2022"
+  ],
+  "createdAt": "2026-12-28T03:44:29Z",
+  "uiFormat": "meme",
+  "fdv": 615.3200343296076,
+  "mcap": 307.74390767442384,
+  "usdPrice": 3.0774390767442384e-7,
+  "priceBlockId": 486851299,
+  "liquidity": 330.87865426081373,
+  "stats1m": {
+   "priceChange": -68.0222235992069,
+   "buyVolume": 2.032779806516725,
+   "sellVolume": 3.6197756920718014,
+   "numBuys": 11,
+   "numSells": 14
+  },
+  "stats5m": {
+   "priceChange": -81.44502637527137,
+   "holderChange": -60,
+   "liquidityChange": -45.99302636912766,
+   "buyVolume": 6.078252695336637,
+   "sellVolume": 6.077695063994721,
+   "buyOrganicVolume": 0.1884573049477027,
+   "sellOrganicVolume": 0.24417168745542936,
+   "numBuys": 13,
+   "numSells": 18,
+   "numTraders": 4,
+   "numNetBuyers": 2
+  },
+  "stats1h": {
+   "priceChange": -81.44502637527137,
+   "holderChange": -60,
+   "liquidityChange": -45.99302636912766,
+   "buyVolume": 6.078252695336637,
+   "sellVolume": 6.077695063994721,
+   "buyOrganicVolume": 0.1884573049477027,
+   "sellOrganicVolume": 0.24417168745542936,
+   "numBuys": 13,
+   "numSells": 18,
+   "numTraders": 4,
+   "numNetBuyers": 2
+  },
+  "stats6h": {
+   "priceChange": -81.44502637527137,
+   "holderChange": -60,
+   "liquidityChange": -45.99302636912766,
+   "buyVolume": 6.078252695336637,
+   "sellVolume": 6.077695063994721,
+   "buyOrganicVolume": 0.1884573049477027,
+   "sellOrganicVolume": 0.24417168745542936,
+   "numBuys": 13,
+   "numSells": 18,
+   "numTraders": 4,
+   "numNetBuyers": 2
+  },
+  "stats24h": {
+   "priceChange": -81.44502637527137,
+   "holderChange": -60,
+   "liquidityChange": -45.99302636912766,
+   "buyVolume": 6.078252695336637,
+   "sellVolume": 6.077695063994721,
+   "buyOrganicVolume": 0.1884573049477027,
+   "sellOrganicVolume": 0.24417168745542936,
+   "numBuys": 13,
+   "numSells": 18,
+   "numTraders": 4,
+   "numNetBuyers": 2
+  },
+  "fees": 0.000676171,
+  "bondingCurve": 0,
+  "updatedAt": "2026-12-28T03:45:38.013119949Z"
+ },
+ {
+  "id": "EkZuy2mTD3CKyVDzTcfXoaYt87M3rje9zEF1YgdCsmnL",
+  "name": "SIGN THE T&C!!!",
+  "symbol": "YO",
+  "icon": "https://static.datapi.jup.ag/token-icons/607cb00932e8163912beb0abde8fa99189c026150e79a840eb0d02cd014f7293.webp",
+  "decimals": 6,
+  "twitter": "https://x.com/Strawberriiisa/status/2137392579054284812?s=20",
+  "dev": "6DpSWpPGKHGEZer8vbWJe29nUcQUwGGdbPpiNxuwWfGP",
+  "circSupply": 1000000000,
+  "totalSupply": 1000000000,
+  "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "launchpad": "pump.fun",
+  "firstPool": {
+   "id": "EkZuy2mTD3CKyVDzTcfXoaYt87M3rje9zEF1YgdCsmnL",
+   "createdAt": "2026-12-28T03:44:27Z"
+  },
+  "audit": {
+   "mintAuthorityDisabled": true,
+   "freezeAuthorityDisabled": true,
+   "devMints": 160,
+   "iconReused": true
+  },
+  "primaryTwitter": {
+   "handle": "Strawberriiisa",
+   "followerCount": 300,
+   "followingCount": 69,
+   "type": "user"
+  },
+  "organicScore": 0,
+  "organicScoreLabel": "low",
+  "tags": [
+   "unknown",
+   "token-2022"
+  ],
+  "createdAt": "2026-12-28T03:44:27Z",
+  "uiFormat": "meme",
+  "bondingCurve": 0,
+  "updatedAt": "2026-12-28T03:44:29.011827021Z"
+ }
+]

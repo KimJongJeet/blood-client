@@ -1,0 +1,28 @@
+namespace bloodclient
+
+/// Checks a packet captured from the network. A signature only holds when the record's start, end
+/// and key were all read right, so this also proves the layouts.
+priv fn check_capture(name: str, kind: Kind) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let packet = std.bytes.Bytes.new()
+    packet.push_hex_decoded(std.sys.Fs.read_text("fixtures/$name.hex")?.trim())?
+    let .Records { count, at } = read_packet(packet) else { assert false; return }
+    let r = std.bytes.Reader.new(packet)
+    r.skip(at)
+    for i in 0..count {
+        let .Some(v) = read_value(mut r) else { assert false; return }
+        assert v.is_signed(packet)
+        if i == 0 { assert v.kind == kind }
+    }
+    assert count > 0 && r.is_empty()
+}
+
+test "every record of a real packet is read to its end and checks out" {
+    provide { std.sys.Host } {
+        check_capture("contacts", .Contact)?
+        check_capture("snapshots", .Snapshot)?
+        check_capture("lowest_slot", .LowestSlot)?
+        check_capture("epoch_slots", .EpochSlots)?
+        check_capture("duplicate_shred", .DuplicateShred)?
+        check_capture("vote", .Vote)?
+    }
+}

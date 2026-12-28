@@ -1,0 +1,146 @@
+namespace bloodclient
+
+/// The nodes that made the captured block and the one after it.
+priv const MAKER: str = "8137ad4edc6ae2fbeebc7285db96b48ef9a656ae03191b913ea8bce06845f4ee"
+priv const NEXT_MAKER: str = "b8a7fdfff88b18cc2598529d0dad9bf9697a8a208ee968d44e618b032e046510"
+
+priv fn from_hex(text: str) -> [u8; 32] fails { std.Malformed } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_hex_decoded(text)?
+    key_of(bytes)
+}
+
+/// Offers a shred to a block the way it came off the network.
+priv fn offer(mut b: Block, bytes: [u8]) -> Taken {
+    let .Some(s) = read_shred(bytes) else { return .Wrong }
+    b.take(s, bytes)
+}
+
+/// The captured block with every shred in, each one taken `stride` places after the last.
+priv fn real_block(stride: u64) -> Block needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let shreds = capture("block")?
+    let b = Block.new(486108995, from_hex(MAKER)?)
+    for i in 0..shreds.len() { let _ = offer(mut b, shreds[i * stride % shreds.len()]) }
+    b
+}
+
+/// The hash the captured block starts from: the tick its parent ends with.
+priv fn real_start() -> Option<[u8; 32]> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let around = capture("neighbours")?
+    let parent = Block.new(486108994, from_hex(MAKER)?)
+    let _ = offer(mut parent, around[1])
+    assert parent.last_hash() is .None
+    let _ = offer(mut parent, around[0])
+    parent.last_hash()
+}
+
+priv fn flaw_of(b: Block, start: Option<[u8; 32]>) -> Option<Flaw> {
+    match (try b.read(start)) { .Ok(_) => .None, .Err(flaw) => .Some(flaw) }
+}
+
+priv fn all_signed(x: Reading) -> bool {
+    for i in 0..x.signed.len() {
+        if !x.is_signed(i) { return false }
+    }
+    true
+}
+
+test "a real block passes, in whatever order its shreds come" {
+    provide { std.sys.Host } {
+        let .Some(start) = real_start()? else { assert false; return }
+        assert base58(start) == "26pVFNNzeiPWYpyWHcCqjBnUKHcAyGHWEEdcYeFW5dEn"
+        // From the first to the last, from the last to the first, and all over the place.
+        for stride in [1u64, 415, 131] {
+            let b = real_block(stride)?
+            assert b.is_whole() && b.size() == 416 && b.parent == 486108994
+            let .Some(last) = b.last_hash() else { assert false; return }
+            assert base58(last) == "4GTfbYMbDooxkbuyYCwC1eYXBN9dj5bVadinNJ9uXFhi"
+            // Whoever does not know where it starts from still reads the same.
+            for from in [Option.Some(start), Option.None] {
+                let x = b.read(from)?
+                assert x.last == last && x.transactions == 247 && x.signed.len() == 254 && x.loads.len() == 241 && x.made_ms == 1798269097548
+            }
+        }
+        assert all_signed(real_block(1)?.read(.Some(start))?)
+    }
+}
+
+test "the next leader names the block it builds on" {
+    provide { std.sys.Host } {
+        let b = real_block(1)?
+        let next = Block.new(486108996, from_hex(NEXT_MAKER)?)
+        assert offer(mut next, capture("neighbours")?[2]) == .New
+        assert next.parent == b.slot && next.parent_id() is .Some(_) && next.parent_id() == b.id()
+        assert next.id() is .None && next.last_hash() is .None && !next.is_whole()
+    }
+}
+
+test "a block with another start does not hang together" {
+    provide { std.sys.Host } {
+        assert flaw_of(real_block(1)?, .Some([7; 32])) == .Some(.BrokenChain)
+    }
+}
+
+test "sets that do not follow each other are no block" {
+    provide { std.sys.Host } {
+        let b = real_block(1)?
+        b.links[5] = b.links[4]
+        assert flaw_of(b, real_start()?) == .Some(.BrokenChain)
+    }
+}
+
+test "one changed bit in any entry is found out" {
+    provide { std.sys.Host } {
+        let start = real_start()?
+        let b = real_block(1)?
+        // The entries lie between the header, which fills the first set, and the footer's set.
+        let i: u64 = 32
+        while i < 352 {
+            let middle = b.data[i].len() / 2
+            if middle > 0 {
+                b.data[i][middle] = b.data[i][middle] ^ 4
+                let passes = match (try b.read(start)) { .Ok(x) => all_signed(x), .Err(_) => false }
+                assert !passes
+                b.data[i][middle] = b.data[i][middle] ^ 4
+            }
+            i += 11
+        }
+        assert flaw_of(b, start) is .None
+    }
+}
+
+test "a block takes only what its leader signed for it" {
+    provide { std.sys.Host } {
+        let shreds = capture("block")?
+        let around = capture("neighbours")?
+        let b = Block.new(486108995, from_hex(MAKER)?)
+        let another = Block.new(486108995, from_hex(NEXT_MAKER)?)
+        assert offer(mut another, shreds[0]) == .Wrong && another.size() == 0
+        // The parent has the same leader. Its shreds are still not ours.
+        assert offer(mut b, around[0]) == .Wrong && offer(mut b, around[2]) == .Wrong && b.size() == 0
+        // A bent shred leads to a root nobody signed, whether it is the first of its set or not.
+        let bent = shreds[300].clone()
+        bent[500] = bent[500] ^ 1
+        assert offer(mut b, bent) == .Wrong && b.size() == 0
+        assert offer(mut b, shreds[301]) == .New && offer(mut b, bent) == .Wrong
+        assert b.size() == 320 && b.missing == 319 && b.has(301) && !b.has(300)
+        assert offer(mut b, shreds[301]) == .Known && b.missing == 319
+        assert offer(mut b, shreds[415]) == .New && b.ended && b.size() == 416 && b.missing == 414 && !b.is_whole()
+    }
+}
+
+test "a leader cannot go on after its last shred or change its mind about the parent" {
+    let me = identity(1)
+    let before = genesis(1000)
+    let long = make(me, 1002, before, 0, 3)
+    let short = make(me, 1002, before, 0, 1)
+    let b = Block.new(1002, me.key)
+    assert offer(mut b, short.shreds[short.shreds.len() - 1]) == .New && b.ended
+    assert offer(mut b, long.shreds[long.shreds.len() - 1]) == .Wrong
+    // The other way round the end would lie in the middle.
+    let c = Block.new(1002, me.key)
+    assert offer(mut c, long.shreds[long.shreds.len() - 1]) == .New
+    assert offer(mut c, short.shreds[short.shreds.len() - 1]) == .Wrong
+    let elsewhere = make(me, 1002, genesis(1001), 0, 3)
+    assert offer(mut c, elsewhere.shreds[0]) == .Wrong && offer(mut c, long.shreds[0]) == .New
+}

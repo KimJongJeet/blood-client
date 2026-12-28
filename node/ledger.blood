@@ -1,0 +1,631 @@
+/// Every block of the chain, one after another: whom to ask for its pieces, who made it, and how far its
+/// check has come. Like the client this touches no socket and no clock.
+///
+/// The blocks on their way stand in a lane, one place for every slot. Their pieces come in in any order,
+/// and they leave at the front in the order of the chain.
+namespace bloodclient
+
+/// How far a block has come. A loose one is whole, but the block it is built on is not here, so nobody can
+/// tell whether it follows from it.
+@derive(Copy, Eq, Show)
+pub enum Phase { Filling, Checking, Passed, Loose, Refused }
+
+/// The first set of a block whose leader we do not know yet, as one helper showed it to us.
+@derive(Copy)
+priv struct Claim {
+    from: std.sys.SocketAddr
+    root: [u8; 32]
+    seal: [u8; 64]
+}
+
+/// A block on its way. `due` says for each shred when the answer to our last question is overdue, 0 if we
+/// did not ask yet. `moved_ns` is when something new came in, `probed_ns` when we last asked how far the
+/// block goes, and `skipped` says that a later block is built on an earlier one.
+pub struct Work {
+    phase: Phase
+    block: Block
+    leader: Option<Badge>
+    claims: Vec<Claim>
+    born_ns: u64
+    moved_ns: u64
+    probed_ns: u64
+    due: Vec<u64>
+    skipped: bool
+    reading: Reading
+    flaw: Option<Flaw>
+    id: [u8; 32]
+    signatures: u64
+    checked: u64
+    late_ms: u64
+    heir: Option<u64>
+    next_leader: Option<Badge>
+}
+
+/// Four slots in a row belong to one leader. It has no badge when nobody we know signed them.
+priv struct Turn {
+    number: u64
+    key: [u8; 32]
+    badge: Option<Badge>
+}
+
+/// The search for the node that signed `root`. The likeliest suspects are last. Turn 0 is no search.
+priv struct Hunt {
+    turn: u64
+    root: [u8; 32]
+    seal: [u8; 64]
+    suspects: Vec<[u8; 32]>
+}
+
+/// What the next block has to start from: the end of one that left the lane, and its name if we had all of it.
+@derive(Copy)
+priv struct End {
+    slot: u64
+    id: Option<[u8; 32]>
+    last: [u8; 32]
+}
+
+/// A block that passed. `late_ms` is how long after it was made we were done with it.
+pub struct Past {
+    slot: u64
+    parent: u64
+    id: [u8; 32]
+    leader: Badge
+    shreds: u64
+    transactions: u64
+    signatures: u64
+    made_ms: u64
+    late_ms: u64
+}
+
+/// `table` is the block the site shows from inside, slot 0 before the first one. `run_from` and `run_len`
+/// tell since when no block was left out. While `scouting` we read one old block, whose time tells where the
+/// newest ones are, and we are `rooted` once the first block after a landing gave the next one its start.
+/// `mark` is the slot of the last block we read and the time it was made. `lost_from` is the slot a long
+/// silence began with, 0 if there was none since we landed.
+pub struct Ledger {
+    outbox: Vec<Letter>
+    helpers: Helpers
+    version: u16
+    lane: Vec<Work>
+    turns: Vec<Turn>
+    hunt: Hunt
+    ends: Vec<End>
+    past: Vec<Past>
+    coins: Coins
+    table: Work
+    table_ns: u64
+    wishes: Vec<Wish>
+    wish_at: u64
+    planned_ns: u64
+    found_ns: u64
+    scouting: bool
+    rooted: bool
+    mark: (u64, u64)
+    lost_from: u64
+    passed: u64
+    refused: u64
+    missed: u64
+    skipped: u64
+    run_from: u64
+    run_len: u64
+}
+
+/// How long the network takes for a slot.
+priv const SLOT_US: u64 = 218_000
+
+/// Slots a leader has in a row.
+priv const TURN: u64 = 4
+
+/// Blocks on their way at once: seven seconds of the chain. If they fill the lane, the line or the machine
+/// does not keep up. Then we leave them out and go on with the newest one.
+priv const LANE_MAX: u64 = 32
+
+/// How long we wait for the rest of a block when nothing comes in any more.
+priv const PATIENCE_NS: u64 = 3_000_000_000
+
+/// We look this many slots ahead of the last end we saw, so that the first shred of a block is asked for
+/// the moment it is out. A slot that shows nothing holds the next ones up no longer than a slot and a bit.
+priv const AHEAD: u64 = 3
+priv const SLOT_WAIT_NS: u64 = 260_000_000
+
+/// What a leader who was passed over left behind gets this long to turn out whole after all.
+priv const SKIP_WAIT_NS: u64 = 1_000_000_000
+
+/// After such a silence we do not know any more where the newest block is.
+priv const SILENCE_NS: u64 = 10_000_000_000
+
+/// Helpers that must show the same first set before we look for the one who signed it.
+priv const AGREE: u64 = 3
+priv const CLAIMS_MAX: u64 = 16
+
+/// How often we look for what is missing.
+priv const PLAN_NS: u64 = 10_000_000
+
+/// How often we ask how far a block goes. One that showed nothing for a second was most likely skipped, and
+/// a look now and then is enough.
+priv const PROBE_NS: u64 = 50_000_000
+priv const PROBE_OLD_NS: u64 = 250_000_000
+priv const OLD_NS: u64 = 1_000_000_000
+
+/// Questions on the road at once. The next one leaves when an answer is here or overdue, so we never ask
+/// for more than the line carries: this many answers are 600 KB, a tenth of a second on a thin one.
+priv const WINDOW: u64 = 480
+
+/// One slice of work, about a millisecond: so many questions, or so many signatures.
+priv const QUESTIONS: u64 = 16
+priv const CHECKS: u64 = 8
+
+/// What the feed remembers, and what we remember of the blocks behind the lane.
+priv const PAST_MAX: u64 = 32
+priv const ENDS_MAX: u64 = 32
+priv const TURNS_MAX: u64 = 16
+
+/// How long a block stays on the table, and how long a refused one does.
+priv const TABLE_NS: u64 = 2_500_000_000
+priv const TABLE_REFUSED_NS: u64 = 60_000_000_000
+
+priv fn Work.new(slot: u64, now: Now) -> Work {
+    Work {
+        phase: .Filling
+        block: Block.new(slot, [0; 32])
+        leader: .None
+        claims: []
+        born_ns: now.ns
+        moved_ns: now.ns
+        probed_ns: 0
+        due: []
+        skipped: false
+        reading: Reading.empty()
+        flaw: .None
+        id: [0; 32]
+        signatures: 0
+        checked: 0
+        late_ms: 0
+        heir: .None
+        next_leader: .None
+    }
+}
+
+/// A ledger for the network with this shred version.
+pub fn Ledger.new(seed: u64, version: u16) -> Ledger {
+    Ledger {
+        outbox: []
+        helpers: Helpers.new(seed)
+        version
+        lane: []
+        turns: []
+        hunt: Hunt { turn: 0, root: [0; 32], seal: [0; 64], suspects: [] }
+        ends: []
+        past: []
+        coins: Coins.new(seed ^ 0x636f696e)
+        table: Work.new(0, Now { ns: 0, ms: 0 })
+        table_ns: 0
+        wishes: []
+        wish_at: 0
+        planned_ns: 0
+        found_ns: 0
+        scouting: false
+        rooted: false
+        mark: (0, 0)
+        lost_from: 0
+        passed: 0
+        refused: 0
+        missed: 0
+        skipped: 0
+        run_from: 0
+        run_len: 0
+    }
+}
+
+/// Looks after the helpers and the lane. The loop calls this twenty times a second.
+pub fn Ledger.tick(mut l: Ledger, me: Identity, roster: Roster, now: Now) {
+    l.helpers.recruit(me, roster, now, mut l.outbox)
+    if !l.lane.is_empty() && now.ns - l.found_ns > SILENCE_NS {
+        if !l.scouting { l.lost_from = l.lane[0].block.slot }
+        l.lane.clear()
+        l.run_len = 0
+    }
+    if l.lane.is_empty() {
+        let slot = roster.slot()
+        if slot == 0 || !l.helpers.ready() { return }
+        l.scouting = true
+        l.found_ns = now.ns
+        l.open(slot, now)
+    }
+    l.settle(now)
+    if l.lane.len() >= LANE_MAX { l.land(now) }
+    l.open_more(now)
+    l.find_heir()
+}
+
+/// Does the most urgent thing for about a millisecond and says whether more is waiting. The loop looks
+/// after the network between two of these.
+pub fn Ledger.work(mut l: Ledger, me: Identity, mut roster: Roster, now: Now) -> bool {
+    if now.ns - l.planned_ns >= PLAN_NS { l.plan(roster, now) }
+    l.ask_some(me, now) || l.hunt_some(mut roster) || l.read_one() || l.check_some(now)
+}
+
+/// Takes in an answer. Only helpers are listened to, and only with the number we gave them.
+pub fn Ledger.on_packet(mut l: Ledger, me: Identity, from: std.sys.SocketAddr, packet: [u8], now: Now) {
+    if !l.helpers.hears(me, from, packet, now, mut l.outbox) { return }
+    let bytes = packet[0..SHRED_SIZE]
+    let .Some(s) = read_shred(bytes) else { return }
+    if l.on_shred(from, s, bytes, now) { l.helpers.credit(from) }
+}
+
+/// Puts a shred where it belongs. False if it is not worth anything to us.
+priv fn Ledger.on_shred(mut l: Ledger, from: std.sys.SocketAddr, s: Shred, bytes: [u8], now: Now) -> bool {
+    let .Some(i) = l.place(s.slot) else { return false }
+    if s.version != l.version || l.lane[i].phase != .Filling { return false }
+    if l.lane[i].leader is .None { return l.lane[i].on_claim(from, s, bytes) }
+    match l.lane[i].block.take(s, bytes) {
+        .Wrong => return false,
+        .Known => return true,
+        .New => if s.index < l.lane[i].due.len() { l.lane[i].due[s.index] = 0 },
+    }
+    l.found_ns = now.ns
+    l.lane[i].moved_ns = now.ns
+    true
+}
+
+/// Where in the lane a slot stands.
+priv fn Ledger.place(l: Ledger, slot: u64) -> Option<u64> {
+    if l.lane.is_empty() || slot < l.lane[0].block.slot { return .None }
+    let i = slot - l.lane[0].block.slot
+    if i < l.lane.len() { .Some(i) } else { .None }
+}
+
+/// Keeps what a helper shows us of the first set, one claim for each helper.
+priv fn Work.on_claim(mut w: Work, from: std.sys.SocketAddr, s: Shred, bytes: [u8]) -> bool {
+    if s.index >= SET_SIZE || w.claims.len() >= CLAIMS_MAX { return false }
+    for claim in w.claims {
+        if claim.from == from { return false }
+    }
+    w.claims.push(Claim { from, root: s.root, seal: seal_of(bytes) })
+    true
+}
+
+/// What enough helpers agree on. One of them alone could have made it up.
+priv fn Work.agreed(w: Work) -> Option<Claim> {
+    for one in w.claims {
+        let same: u64 = 0
+        for other in w.claims {
+            if other.root == one.root && other.seal == one.seal { same += 1 }
+        }
+        if same >= AGREE { return .Some(one) }
+    }
+    .None
+}
+
+/// Opens the lane at `slot`, or its next place.
+priv fn Ledger.open(mut l: Ledger, slot: u64, now: Now) {
+    let work = Work.new(slot, now)
+    for turn in l.turns {
+        if turn.number != slot / TURN { continue }
+        if turn.badge is .Some(badge) {
+            work.leader = .Some(badge.clone())
+            work.block.maker = turn.key
+        }
+    }
+    l.lane.push(move work)
+}
+
+/// Opens the next places.
+priv fn Ledger.open_more(mut l: Ledger, now: Now) {
+    while !l.scouting && !l.lane.is_empty() && l.lane.len() < LANE_MAX {
+        let ahead: u64 = 0
+        for w in l.lane {
+            if w.block.ended || l.is_lost(w.block.slot) { ahead = 0 } else { ahead += 1 }
+        }
+        let newest = l.lane.len() - 1
+        if ahead >= AHEAD && now.ns - l.lane[newest].born_ns < SLOT_WAIT_NS { return }
+        let slot = l.lane[newest].block.slot + 1
+        l.open(slot, now)
+    }
+}
+
+/// Whether we looked for the leader of this slot and found nobody.
+priv fn Ledger.is_lost(l: Ledger, slot: u64) -> bool {
+    for turn in l.turns {
+        if turn.number == slot / TURN { return turn.badge is .None }
+    }
+    false
+}
+
+/// Lists what to ask for: first how far the newest blocks go, then what is missing, from the oldest block
+/// on and no more than there is room for on the road.
+priv fn Ledger.plan(mut l: Ledger, roster: Roster, now: Now) {
+    l.planned_ns = now.ns
+    l.wishes.clear()
+    l.wish_at = 0
+    l.mark_skipped()
+    for i in 0..l.lane.len() {
+        if l.lane[i].phase == .Filling && !l.lane[i].skipped && !l.lane[i].block.ended { l.probe(i, roster, now) }
+    }
+    let room = WINDOW
+    for i in 0..l.lane.len() {
+        for due in l.lane[i].due {
+            if due > now.ns && room > 0 { room -= 1 }
+        }
+    }
+    for i in 0..l.lane.len() {
+        if l.lane[i].phase != .Filling || l.lane[i].skipped { continue }
+        let size = l.lane[i].block.size()
+        while l.lane[i].due.len() < size { l.lane[i].due.push(0) }
+        for index in 0..size {
+            if room == 0 { return }
+            let due = l.lane[i].due[index]
+            if due > now.ns || l.lane[i].block.has(index) { continue }
+            let wish = Wish.Shred { slot: l.lane[i].block.slot, index }
+            // One answer in twenty gets lost. The second time we ask two helpers.
+            if due > 0 { l.wishes.push(wish) }
+            l.wishes.push(wish)
+            room -= 1
+        }
+    }
+}
+
+/// Asks how far block `i` goes, or for its first shreds as long as nobody knows who makes it.
+priv fn Ledger.probe(mut l: Ledger, i: u64, roster: Roster, now: Now) {
+    let slot = l.lane[i].block.slot
+    if l.is_lost(slot) { return }
+    if l.lane[i].leader is .None && l.lane[i].agreed() is .Some(claim) {
+        if l.hunt.turn == 0 { l.hunt = Hunt { turn: slot / TURN, root: claim.root, seal: claim.seal, suspects: suspects(roster) } }
+        return
+    }
+    let pause = if now.ns - l.lane[i].born_ns > OLD_NS && l.lane[i].block.size() == 0 { PROBE_OLD_NS } else { PROBE_NS }
+    if now.ns - l.lane[i].probed_ns < pause { return }
+    if l.lane[i].leader is .None {
+        for index in 0..AGREE { l.wishes.push(.Shred { slot, index }) }
+    } else {
+        for _ in 0..2 { l.wishes.push(.Last { slot }) }
+    }
+}
+
+/// Marks the slots that a later block passes over.
+priv fn Ledger.mark_skipped(mut l: Ledger) {
+    let lowest = std.u64.MAX
+    let i = l.lane.len()
+    while i > 0 {
+        i -= 1
+        l.lane[i].skipped = l.lane[i].block.slot > lowest
+        if l.lane[i].block.size() > 0 { lowest = std.num.min(lowest, l.lane[i].block.parent) }
+    }
+}
+
+/// Sends a few questions from the list.
+priv fn Ledger.ask_some(mut l: Ledger, me: Identity, now: Now) -> bool {
+    let left = QUESTIONS
+    while left > 0 && l.wish_at < l.wishes.len() {
+        let wish = l.wishes[l.wish_at]
+        l.wish_at += 1
+        let (slot, index) = match wish {
+            .Shred { slot, index } => (slot, index),
+            .Last { slot } => (slot, std.u64.MAX),
+        }
+        let .Some(i) = l.place(slot) else { continue }
+        // Anything but a shred we know of is a look at how far the block goes.
+        let known = index < l.lane[i].due.len()
+        if known && l.lane[i].block.has(index) { continue }
+        let .Some(due) = l.helpers.ask(me, wish, known, now, mut l.outbox) else { l.wishes.clear(); return false }
+        if known { l.lane[i].due[index] = due } else { l.lane[i].probed_ns = now.ns }
+        left -= 1
+    }
+    left < QUESTIONS
+}
+
+/// The keys of the roster, those we saw lead most often last.
+priv fn suspects(roster: Roster) -> Vec<[u8; 32]> {
+    let ranks: Vec<(u64, u64)> = Vec.with_capacity(roster.nodes.len())
+    for i in 0..roster.nodes.len() {
+        if roster.nodes[i].contact.has(SOCKET_TVU) { ranks.push((roster.nodes[i].led, i)) }
+    }
+    ranks.sort()
+    let out: Vec<[u8; 32]> = Vec.with_capacity(ranks.len())
+    for (_, i) in ranks { out.push(roster.nodes[i].contact.key) }
+    out
+}
+
+/// Tries a few more suspects on the signature we look into.
+///
+/// Whether it was this node's turn to lead takes the stakes to know, which we do not have yet.
+priv fn Ledger.hunt_some(mut l: Ledger, mut roster: Roster) -> bool {
+    if l.hunt.turn == 0 { return false }
+    for _ in 0..CHECKS {
+        let suspect = l.hunt.suspects.try_pop()
+        if suspect is .Some(key) && !is_signed_by(key, l.hunt.root, l.hunt.seal) { continue }
+        let key = suspect ?? [0; 32]
+        let badge = roster.name_leader(key)
+        let turn = l.hunt.turn
+        l.hunt.turn = 0
+        for i in 0..l.lane.len() {
+            if l.lane[i].block.slot / TURN != turn { continue }
+            l.lane[i].claims = []
+            l.lane[i].block.maker = key
+            l.lane[i].leader = badge.clone()
+            l.lane[i].probed_ns = 0
+        }
+        if l.turns.len() >= TURNS_MAX { let _ = l.turns.try_remove(0) }
+        l.turns.push(Turn { number: turn, key, badge })
+        return true
+    }
+    true
+}
+
+/// What a whole block starts from.
+@derive(Copy)
+priv enum Ground {
+    Coming
+    Known { last: [u8; 32] }
+    Unknown
+}
+
+/// Looks for the end of the block that block `i` is built on. If that one goes by another name, ours is
+/// built on another version of it.
+priv fn Ledger.ground(l: Ledger, i: u64) -> Ground {
+    let parent = l.lane[i].block.parent
+    let named = l.lane[i].block.parent_id()
+    if l.place(parent) is .Some(p) {
+        let .Some(last) = l.lane[p].block.last_hash() else { return .Coming }
+        let id = l.lane[p].block.id()
+        return if id is .None || id == named { .Known { last } } else { .Unknown }
+    }
+    for end in l.ends {
+        if end.slot != parent { continue }
+        return if end.id is .None || end.id == named { .Known { last: end.last } } else { .Unknown }
+    }
+    .Unknown
+}
+
+/// Reads one block that is whole and knows what it starts from.
+priv fn Ledger.read_one(mut l: Ledger) -> bool {
+    for i in 0..l.lane.len() {
+        if l.lane[i].phase != .Filling || !l.lane[i].block.is_whole() { continue }
+        let start: Option<[u8; 32]> = match l.ground(i) {
+            .Coming => continue,
+            .Known { last } => .Some(last),
+            .Unknown => .None,
+        }
+        l.lane[i].id = l.lane[i].block.id() ?? [0; 32]
+        l.lane[i].phase = if start is .Some(_) { .Checking } else { .Loose }
+        match (try l.lane[i].block.read(start)) {
+            .Ok(reading) => {
+                l.lane[i].signatures = reading.signed.len()
+                l.lane[i].reading = reading
+            },
+            .Err(flaw) => {
+                // A block we cannot read may be of a kind that is newer than we are.
+                l.lane[i].phase = if flaw == .Unreadable || start is .None { .Loose } else { .Refused }
+                l.lane[i].flaw = .Some(flaw)
+            },
+        }
+        return true
+    }
+    false
+}
+
+/// Checks a few signatures of the oldest block that waits for it.
+priv fn Ledger.check_some(mut l: Ledger, now: Now) -> bool {
+    for i in 0..l.lane.len() {
+        if l.lane[i].phase != .Checking { continue }
+        for _ in 0..CHECKS {
+            if l.lane[i].checked == l.lane[i].signatures {
+                l.lane[i].phase = .Passed
+                l.lane[i].late_ms = if now.ms > l.lane[i].reading.made_ms { now.ms - l.lane[i].reading.made_ms } else { 0 }
+                l.settle(now)
+                return true
+            }
+            if !l.lane[i].reading.is_signed(l.lane[i].checked) {
+                l.lane[i].phase = .Refused
+                l.lane[i].flaw = .Some(.BadSignature)
+                l.settle(now)
+                return true
+            }
+            l.lane[i].checked += 1
+        }
+        return true
+    }
+    false
+}
+
+/// Takes the blocks that are done, or given up, off the front of the lane.
+priv fn Ledger.settle(mut l: Ledger, now: Now) {
+    while !l.lane.is_empty() {
+        let still = now.ns - l.lane[0].moved_ns
+        let slot = l.lane[0].block.slot
+        match l.lane[0].phase {
+            .Checking => return,
+            .Filling => {
+                if !l.scouting && l.lane[0].skipped && (l.lane[0].block.size() == 0 || still > SKIP_WAIT_NS) {
+                    l.skipped += 1
+                    let _ = l.lane.try_remove(0)
+                    continue
+                }
+                if still < PATIENCE_NS && !l.is_lost(slot) { return }
+            },
+            _ => {},
+        }
+        let work = l.lane.try_remove(0) ?? return
+        if work.block.last_hash() is .Some(last) {
+            if l.ends.len() >= ENDS_MAX { let _ = l.ends.try_remove(0) }
+            l.ends.push(End { slot, id: work.block.id(), last })
+        }
+        if work.reading.made_ms > 0 { l.mark = (slot, work.reading.made_ms) }
+        if !l.scouting { l.close(move work, now) } else if l.mark.0 == slot { l.land(now); return }
+    }
+}
+
+/// Starts the lane over with the block that is being made right now. The time an older one was made tells
+/// how far that is.
+priv fn Ledger.land(mut l: Ledger, now: Now) {
+    let (mark, made_ms) = l.mark
+    let since_ms = if now.ms > made_ms { now.ms - made_ms } else { 0 }
+    let slot = mark + 1 + since_ms * 1000 / SLOT_US
+    let from = if l.scouting || l.lane.is_empty() { l.lost_from } else { l.lane[0].block.slot }
+    if from > 0 && slot > from { l.missed += slot - from }
+    l.lost_from = 0
+    l.lane.clear()
+    l.scouting = false
+    l.rooted = false
+    l.run_len = 0
+    l.open(slot, now)
+}
+
+/// Writes down how a block ended.
+priv fn Ledger.close(mut l: Ledger, move work: Work, now: Now) {
+    match work.phase {
+        .Passed => l.pass(work, now),
+        .Refused => { l.refused += 1; l.run_len = 0 },
+        _ => {
+            if l.rooted { l.missed += 1 }
+            l.run_len = 0
+        },
+    }
+    l.rooted = true
+    if work.phase != .Passed && work.phase != .Refused { return }
+    let stay = if l.table.phase == .Refused { TABLE_REFUSED_NS } else { TABLE_NS }
+    if now.ns - l.table_ns < stay && work.phase != .Refused { return }
+    work.block.let_go()
+    work.reading.let_go()
+    l.table = move work
+    l.table_ns = now.ns
+}
+
+/// Adds a block to the run. If it is built on an older one than the last that passed, the network went on
+/// without that one, and so do we.
+priv fn Ledger.pass(mut l: Ledger, work: Work, now: Now) {
+    while !l.past.is_empty() && l.past[l.past.len() - 1].slot > work.block.parent {
+        if l.past.try_pop() is .Some(gone) { l.coins.forget(gone.slot) }
+        l.passed -= 1
+        l.skipped += 1
+        if l.run_len > 0 { l.run_len -= 1 }
+    }
+    if l.run_len == 0 { l.run_from = work.block.slot }
+    l.run_len += 1
+    l.passed += 1
+    l.coins.read(work.reading, work.block.slot, work.late_ms, now)
+    let .Some(leader) = work.leader else { return }
+    if l.past.len() >= PAST_MAX { let _ = l.past.try_remove(0) }
+    l.past.push(Past {
+        slot: work.block.slot
+        parent: work.block.parent
+        id: work.id
+        leader: leader.clone()
+        shreds: work.block.size()
+        transactions: work.reading.transactions
+        signatures: work.signatures
+        made_ms: work.reading.made_ms
+        late_ms: work.late_ms
+    })
+}
+
+/// Finds the block that is built on the one on the table.
+priv fn Ledger.find_heir(mut l: Ledger) {
+    if l.table.block.slot == 0 || l.table.heir is .Some(_) { return }
+    for w in l.lane {
+        if w.block.parent != l.table.block.slot || w.block.parent_id() != .Some(l.table.id) { continue }
+        l.table.heir = .Some(w.block.slot)
+        l.table.next_leader = w.leader.clone()
+        return
+    }
+}

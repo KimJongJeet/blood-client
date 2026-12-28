@@ -1,0 +1,46 @@
+namespace bloodclient
+
+/// The shreds of a captured file, one after another.
+priv fn capture(name: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read("fixtures/$name.bin")?
+    let out: Vec<Vec<u8>> = []
+    for i in 0..file.len() / SHRED_SIZE { out.push(file.view_range(i * SHRED_SIZE, (i + 1) * SHRED_SIZE).to_vec()) }
+    out
+}
+
+test "every shred of a real block leads to the root its leader signed" {
+    provide { std.sys.Host } {
+        let leader = "9hQqNe3DQTiwhspatewA8EXhz12e6sq5UJVJ2qNRwnTf"
+        let shreds = capture("block")?
+        let before: Option<Shred> = .None
+        for i in 0..shreds.len() {
+            let .Some(s) = read_shred(shreds[i]) else { assert false; return }
+            assert s.slot == 486108995 && s.parent == 486108994 && s.index == i && s.version == 50093
+            assert s.ends_block == (i == shreds.len() - 1)
+            if before is .Some(b) {
+                if i % SET_SIZE == 0 { assert s.chained == b.root } else { assert s.root == b.root && s.chained == b.chained }
+            }
+            before = .Some(s)
+        }
+        assert shreds.len() == 416 && leader.len() == 44
+    }
+}
+
+test "one changed bit gives another root or no shred" {
+    provide { std.sys.Host } {
+        let shreds = capture("block")?
+        // One shred of each kind: the last set carries the signature of whoever passed it on.
+        for (i, covered) in [(40u64, SHRED_SIZE), (415, 1139)] {
+            let .Some(good) = read_shred(shreds[i]) else { assert false; return }
+            for at in SEAL..SHRED_SIZE {
+                let bent = shreds[i].clone()
+                bent[at] = bent[at] ^ 0x10
+                match read_shred(bent) {
+                    .Some(s) => { assert (s.root == good.root) == (at >= covered) },
+                    .None => { assert at < DATA_AT },
+                }
+            }
+            assert read_shred(shreds[i].view_range(0, SHRED_SIZE - 1)) is .None
+        }
+    }
+}

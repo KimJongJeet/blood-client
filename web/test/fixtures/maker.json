@@ -1,0 +1,135 @@
+{
+ "numCreatedInPast7Days": 1,
+ "numCreated": 1,
+ "numMigrated": 1,
+ "topTokens": [
+  {
+   "id": "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+   "name": "Blood Client",
+   "symbol": "BLOOD",
+   "icon": "https://static.datapi.jup.ag/token-icons/383c06c8a8d01006f02857ded4a9ad4951067fd915f46be2b32039992f0e605e.webp",
+   "decimals": 6,
+   "twitter": "https://x.com/bloodclientapp",
+   "website": "https://bloodclient.app/",
+   "dev": "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE",
+   "circSupply": 956130742.172554,
+   "totalSupply": 956130742.172554,
+   "tokenProgram": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+   "launchpad": "pump.fun",
+   "firstPool": {
+    "id": "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+    "createdAt": "2026-12-28T02:06:58Z"
+   },
+   "graduatedPool": "7xH9W2u7EJdvoDxmheTrCL46TMByQAVMNXrAEUy77Bbi",
+   "graduatedAt": "2026-12-28T02:16:50Z",
+   "holderCount": 208,
+   "audit": {
+    "mintAuthorityDisabled": true,
+    "freezeAuthorityDisabled": true,
+    "topHoldersPercentage": 33.396299828233985,
+    "devBalancePercentage": 2.5493423874782186,
+    "devMigrations": 1,
+    "devMints": 1,
+    "sniperPct": 2.549,
+    "insiderPct": 2.549,
+    "botHoldersCount": 87,
+    "botHoldersPercentage": 33.18357521817883,
+    "devFundedAt": "2026-12-28T02:02:46Z",
+    "bundlerStats": {
+     "totalBundles": 8,
+     "totalNativeVol": 25.758001,
+     "holdingPctATH": 5.059
+    }
+   },
+   "dexBanner": "https://static.datapi.jup.ag/images/dex-profile//SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump",
+   "dexPaidAt": "2026-12-28T05:21:59.566Z",
+   "primaryTwitter": {
+    "handle": "bloodclientapp",
+    "type": "user"
+   },
+   "organicScore": 41.99530454711694,
+   "organicScoreLabel": "medium",
+   "tags": [
+    "unknown",
+    "token-2022"
+   ],
+   "createdAt": "2026-12-28T02:06:58Z",
+   "uiFormat": "meme",
+   "fdv": 20356.29171809131,
+   "mcap": 20356.29171809131,
+   "usdPrice": 0.00002129028052359976,
+   "priceBlockId": 486883270,
+   "liquidity": 3951.599856454004,
+   "stats1m": {
+    "priceChange": 11.238579733886723,
+    "buyVolume": 730.444265606632,
+    "sellVolume": 473.57501038665896,
+    "numBuys": 14,
+    "numSells": 18
+   },
+   "stats5m": {
+    "priceChange": -55.144961120366354,
+    "holderChange": -10.344827586206897,
+    "liquidityChange": -16.883625003278276,
+    "volumeChange": -27.4594088550449,
+    "buyVolume": 6308.203745765773,
+    "sellVolume": 8875.982922976273,
+    "buyOrganicVolume": 335.7831143969325,
+    "sellOrganicVolume": 174.17939144588001,
+    "numBuys": 161,
+    "numSells": 158,
+    "numTraders": 167,
+    "numOrganicBuyers": 7,
+    "numNetBuyers": 58
+   },
+   "stats1h": {
+    "priceChange": 144.01447710886484,
+    "holderChange": 131.11111111111111,
+    "liquidityChange": 98.90566623479488,
+    "volumeChange": 2272.2765107822825,
+    "buyVolume": 42542.658417569546,
+    "sellVolume": 40358.4757204099,
+    "buyOrganicVolume": 1616.0867773932675,
+    "sellOrganicVolume": 218.03593968389782,
+    "numBuys": 913,
+    "numSells": 825,
+    "numTraders": 472,
+    "numOrganicBuyers": 9,
+    "numNetBuyers": 145
+   },
+   "stats6h": {
+    "priceChange": 923.918307838079,
+    "holderChange": 6833.333333333333,
+    "liquidityChange": 100.26929307490447,
+    "buyVolume": 82543.76208550675,
+    "sellVolume": 78096.09436426086,
+    "buyOrganicVolume": 2036.3497848722554,
+    "sellOrganicVolume": 262.5300634117106,
+    "numBuys": 1978,
+    "numSells": 1856,
+    "numTraders": 869,
+    "numOrganicBuyers": 8,
+    "numNetBuyers": 245
+   },
+   "stats24h": {
+    "priceChange": 923.918307838079,
+    "holderChange": 6833.333333333333,
+    "liquidityChange": 100.26929307490447,
+    "buyVolume": 82543.76208550675,
+    "sellVolume": 78096.09436426086,
+    "buyOrganicVolume": 2036.3497848722554,
+    "sellOrganicVolume": 262.5300634117106,
+    "numBuys": 1978,
+    "numSells": 1856,
+    "numTraders": 869,
+    "numOrganicBuyers": 8,
+    "numNetBuyers": 245
+   },
+   "fees": 11.224563372000002,
+   "bondingCurve": 100,
+   "updatedAt": "2026-12-28T05:40:46.288187471Z"
+  }
+ ],
+ "solBalance": 0.538842714,
+ "lastTokenLaunchedDate": "2026-12-28T02:06:58.000Z"
+}

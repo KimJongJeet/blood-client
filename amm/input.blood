@@ -1,0 +1,158 @@
+/// The accounts and the instruction Solana hands the program, read where they lie. The VM checks every address, so a
+/// wrong one ends the transaction and changes nothing.
+///
+/// How it lies there: the number of accounts, the accounts, the length of the instruction, the instruction, this
+/// program's address. An account that was named before is only its place in the list, padded to eight bytes.
+namespace plasmamm
+
+/// The heap: 32 KB that start as zeros. Nothing is ever allocated on it, the few tables have fixed places.
+priv const HEAP: u64 = 0x3_0000_0000
+
+/// Where each account lies.
+priv const LIST: u64 = HEAP
+priv const LIST_MAX: u64 = 32
+
+priv const NEW: u8 = 0xff
+priv const HEAD: u64 = 88
+/// Room for an account to grow, then its rent epoch.
+priv const TAIL: u64 = 10_248
+
+@inline(always)
+priv fn load_u8(at: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(at).read() }
+@inline(always)
+priv fn load_u16(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(at).read().to_u64() }
+@inline(always)
+priv fn load_u32(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read().to_u64() }
+@inline(always)
+priv fn load_u64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+@inline(always)
+priv fn store_u8(at: u64, value: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(value) }
+@inline(always)
+priv fn store_u64(at: u64, value: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(value) }
+
+/// Where 32 bytes of an address lie.
+@derive(Copy)
+pub struct Key { priv at: u64 }
+
+@inline(never)
+@overflow(wrap)
+pub fn Key.is(a: Key, b: Key) -> bool needs { std.Unsafe } {
+    load_u64(a.at) == load_u64(b.at)
+        && load_u64(a.at + 8) == load_u64(b.at + 8)
+        && load_u64(a.at + 16) == load_u64(b.at + 16)
+        && load_u64(a.at + 24) == load_u64(b.at + 24)
+}
+
+/// Compares with an address the program knows, written as four little-endian words.
+@inline(always)
+@overflow(wrap)
+pub fn Key.is_known(a: Key, words: [u64; 4]) -> bool needs { std.Unsafe } {
+    load_u64(a.at) == words[0]
+        && load_u64(a.at + 8) == words[1]
+        && load_u64(a.at + 16) == words[2]
+        && load_u64(a.at + 24) == words[3]
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Key.copy_to(a: Key, at: u64) needs { std.Unsafe } {
+    store_u64(at, load_u64(a.at))
+    store_u64(at + 8, load_u64(a.at + 8))
+    store_u64(at + 16, load_u64(a.at + 16))
+    store_u64(at + 24, load_u64(a.at + 24))
+}
+
+/// Where one account lies.
+@derive(Copy)
+pub struct Account { priv at: u64 }
+
+@inline(always)
+@overflow(wrap)
+pub fn Account.signs(a: Account) -> bool needs { std.Unsafe } { load_u8(a.at + 1) != 0 }
+/// Three bytes: signs, can be written, is a program.
+@inline(always)
+@overflow(wrap)
+pub fn Account.flags(a: Account) -> u64 needs { std.Unsafe } { load_u32(a.at) >> 8 }
+@inline(always)
+@overflow(wrap)
+pub fn Account.key(a: Account) -> Key { Key { at: a.at + 8 } }
+@inline(always)
+@overflow(wrap)
+pub fn Account.owner(a: Account) -> Key { Key { at: a.at + 40 } }
+@inline(always)
+@overflow(wrap)
+pub fn Account.lamports_at(a: Account) -> u64 { a.at + 72 }
+@inline(always)
+@overflow(wrap)
+pub fn Account.len(a: Account) -> u64 needs { std.Unsafe } { load_u64(a.at + 80) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.data_at(a: Account) -> u64 { a.at + HEAD }
+
+@inline(always)
+@overflow(wrap)
+pub fn Account.u8(a: Account, at: u64) -> u8 needs { std.Unsafe } { load_u8(a.at + HEAD + at) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.u16(a: Account, at: u64) -> u64 needs { std.Unsafe } { load_u16(a.at + HEAD + at) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.u32(a: Account, at: u64) -> u64 needs { std.Unsafe } { load_u32(a.at + HEAD + at) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.u64(a: Account, at: u64) -> u64 needs { std.Unsafe } { load_u64(a.at + HEAD + at) }
+@inline(always)
+@overflow(wrap)
+pub fn Account.key_at(a: Account, at: u64) -> Key { Key { at: a.at + HEAD + at } }
+@inline(always)
+@overflow(wrap)
+pub fn Account.set_u64(a: Account, at: u64, value: u64) needs { std.Unsafe } { store_u64(a.at + HEAD + at, value) }
+
+/// One call of the program.
+@derive(Copy)
+pub struct Input { priv accounts: u64, priv at: u64, priv len: u64 }
+
+@overflow(wrap)
+pub fn Input.read(from: u64) -> Input needs { std.Unsafe } fails { Fault } {
+    let accounts = load_u64(from)
+    if accounts > LIST_MAX { fail .BadInstruction }
+    let at = from + 8
+    for i in 0..accounts {
+        let mark = load_u8(at)
+        if mark == NEW {
+            store_u64(LIST + i * 8, at)
+            at = at + HEAD + ((load_u64(at + 80) + 7) & 0xffff_ffff_ffff_fff8) + TAIL
+        } else {
+            store_u64(LIST + i * 8, load_u64(LIST + mark.to_u64() * 8))
+            at = at + 8
+        }
+    }
+    Input { accounts, at: at + 8, len: load_u64(at) }
+}
+
+/// The first byte of the instruction says what to do.
+pub fn Input.tag(input: Input) -> u8 needs { std.Unsafe } { if input.len == 0 { NEW } else { load_u8(input.at) } }
+
+/// The instruction has to be exactly as long as its numbers.
+pub fn Input.expect(input: Input, len: u64) fails { Fault } { if input.len != len { fail .BadInstruction } }
+
+@inline(always)
+@overflow(wrap)
+pub fn Input.number(input: Input, at: u64) -> u64 needs { std.Unsafe } { load_u64(input.at + at) }
+
+/// This program's own address comes right after the instruction.
+@inline(always)
+@overflow(wrap)
+pub fn Input.program(input: Input) -> Key { Key { at: input.at + input.len } }
+
+@overflow(wrap)
+pub fn Input.account(input: Input, i: u64) -> Account needs { std.Unsafe } fails { Fault } {
+    if i >= input.accounts { fail .MissingAccount }
+    Account { at: load_u64(LIST + i * 8) }
+}
+
+pub fn Input.signer(input: Input, i: u64) -> Account needs { std.Unsafe } fails { Fault } {
+    let account = input.account(i)?
+    if !account.signs() { fail .MissingSignature }
+    account
+}

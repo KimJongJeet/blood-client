@@ -1,0 +1,173 @@
+{
+ "count": 208,
+ "holders": [
+  {
+   "address": "7xH9W2u7EJdvoDxmheTrCL46TMByQAVMNXrAEUy77Bbi",
+   "amount": 221988442.707923,
+   "solBalance": "1104675",
+   "solBalanceDisplay": 0.001104675,
+   "addressInfo": {
+    "fundingAddress": "HQ2PTimaPR4mN8J5mTh5CmsrPTmDH9tBwWwnoDQjMwvV",
+    "fundingAmount": 0.001068625,
+    "fundingTx": "41zc58eFm9bt2fvn57yaCqqL1EwCSmZwDwWUSQDpzgcN69tSJCXnQVGGPY4XAdm3Jzje96CHDuG2wGxySMpK3HGN",
+    "fundingBlockTime": "2026-12-28T02:16:50Z",
+    "fundingSlot": 486826692
+   },
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "Pool",
+     "name": "Pumpfun AMM Liquidity Pool"
+    }
+   ]
+  },
+  {
+   "address": "8Powm9KNp8mpiY1mRWXLyu4pNPGL45VcuPLr6kT3gKxA",
+   "amount": 100000000,
+   "solBalance": "754475",
+   "solBalanceDisplay": 0.000754475,
+   "addressInfo": {
+    "fundingAddress": "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE",
+    "fundingAmount": 0.000754475,
+    "fundingTx": "2M5iebRNcYJBvanZnbGwg36ZN5K11Uw7LtSjw8ykmuQ6BS4qJUdoxehoNrDwQLtvjb5qgaydaZB9k3bh43FTGHmK",
+    "fundingBlockTime": "2026-12-28T02:20:09Z",
+    "fundingSlot": 486827622
+   },
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {}
+  },
+  {
+   "address": "83o2qYRprf5fAnunX9LXYMv98q4zoCHbWeCRUD9yfRXV",
+   "amount": 36920748.899647,
+   "solBalance": "22822863902",
+   "solBalanceDisplay": 22.822863902,
+   "addressInfo": {
+    "fundingAddress": "iGdFcQoyR2MwbXMHQskhmNsqddZ6rinsipHc4TNSdwu",
+    "fundingAmount": 0.084451,
+    "fundingTx": "sVzJ5vniC1v46c5Q18q4Tea14gkcsgBn5VYk3BuYMHVCDPDHMWPbo2dqxQkhiWSa5oaaKbRgyRzUwStCXU7yRp6",
+    "fundingBlockTime": "2026-11-30T16:20:56Z",
+    "fundingSlot": 475827141
+   },
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "lastActiveTime": "2026-12-28T05:23:05.000Z"
+  },
+  {
+   "address": "4xbeoxDPTUeiaAvt5afxNtLHPYqUW7Xb3X4sK8sMvCqQ",
+   "amount": 28716586.698936,
+   "solBalance": "307011711923",
+   "solBalanceDisplay": 307.011711923,
+   "addressInfo": {
+    "fundingAddress": "5uSNZfK1eLk9j6gR9jhYcfbHd4XtpgHnZP79fVMUcKQH",
+    "fundingAmount": 22.853355881,
+    "fundingTx": "2Epq8m5k8PWpQhF5FgkT8vgAkS6Kcx2f2Yymms2Ltghr7G2QDdq1weHjEfQaLtKuHXMQrcNLksfU941GFQyGyQdn",
+    "fundingBlockTime": "2026-08-20T10:16:36Z",
+    "fundingSlot": 440453915
+   },
+   "holderTags": [],
+   "walletCategories": [
+    "influencer"
+   ],
+   "usernames": {
+    "pump": {
+     "username": "vein",
+     "avatarUrl": "https://static.datapi.jup.ag/images/kol-avatars/e1f6b84db833c71f70c085e49440d07061f80cf0b1761b9af569edcef63081d5.webp"
+    },
+    "twitter": {
+     "username": "veinvariance",
+     "avatarUrl": "https://static.datapi.jup.ag/images/kol-avatars/e1f6b84db833c71f70c085e49440d07061f80cf0b1761b9af569edcef63081d5.webp"
+    }
+   },
+   "lastActiveTime": "2026-12-28T05:09:10.000Z"
+  },
+  {
+   "address": "6NjDpzQcfNAPNEF82epUw2tR5wcAPb3c33fZZHMg1BcK",
+   "amount": 26283065.007706,
+   "solBalance": "551962047",
+   "solBalanceDisplay": 0.551962047,
+   "addressInfo": {
+    "fundingAddress": "5F1seMKUqSNhv45f6FhB2cFmgJbk8U1avJw7M6TexUq1",
+    "fundingAmount": 0.492,
+    "fundingTx": "GiKSFjwW9AkQRKftk6kHPtiLUT82AzntUGd6uYv8iL1Sp39fSqLD8QfxJpthjP5NTT8EnrQbwqC7gCtLAXPrn1t",
+    "fundingBlockTime": "2025-01-20T07:27:16Z",
+    "fundingSlot": 315168983
+   },
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "lastActiveTime": "2026-12-28T05:33:06.000Z"
+  }
+ ],
+ "holderPnl": {
+  "83o2qYRprf5fAnunX9LXYMv98q4zoCHbWeCRUD9yfRXV": {
+   "realizedPnl": 44.107423489800055,
+   "realizedPnlNative": 0.7444823375030379,
+   "unrealizedPnl": 50.04020990531029,
+   "unrealizedPnlNative": 0.9467710945524569,
+   "totalPnl": 94.14763339511035,
+   "totalPnlNative": 1.6912534320554948,
+   "totalBuys": 2,
+   "totalSells": 2,
+   "boughtAmount": 44345766.434383,
+   "boughtValue": 838.7838415043495,
+   "boughtValueNative": 14.098501962,
+   "soldAmount": 7425017.534736,
+   "soldValue": 146.87837368458818,
+   "soldValueNative": 2.471920672,
+   "realizedPnlPercentage": 42.918182040937175,
+   "realizedPnlPercentageNative": 43.09747691918824,
+   "unrealizedPnlPercentage": 6.7988224793556995,
+   "unrealizedPnlPercentageNative": 7.653109894670811,
+   "totalPnlPercentage": 11.224302226215709,
+   "totalPnlPercentageNative": 11.995979690707331
+  },
+  "4xbeoxDPTUeiaAvt5afxNtLHPYqUW7Xb3X4sK8sMvCqQ": {
+   "realizedPnl": 0,
+   "realizedPnlNative": 0,
+   "unrealizedPnl": 26.80431971092873,
+   "unrealizedPnlNative": 0.479959218040295,
+   "totalPnl": 26.80431971092873,
+   "totalPnlNative": 0.479959218040295,
+   "totalBuys": 2,
+   "totalSells": 0,
+   "boughtAmount": 28716586.698936,
+   "boughtValue": 584.5798667896923,
+   "boughtValueNative": 9.878518517,
+   "soldAmount": 0,
+   "soldValue": 0,
+   "soldValueNative": 0,
+   "realizedPnlPercentage": 0,
+   "realizedPnlPercentageNative": 0,
+   "unrealizedPnlPercentage": 4.5852279959843045,
+   "unrealizedPnlPercentageNative": 4.858615360332933,
+   "totalPnlPercentage": 4.5852279959843045,
+   "totalPnlPercentageNative": 4.858615360332933
+  },
+  "6NjDpzQcfNAPNEF82epUw2tR5wcAPb3c33fZZHMg1BcK": {
+   "realizedPnl": 0,
+   "realizedPnlNative": 0,
+   "unrealizedPnl": -1439.9491606192234,
+   "unrealizedPnlNative": -24.34229943539317,
+   "totalPnl": -1439.9491606192234,
+   "totalPnlNative": -24.34229943539317,
+   "totalBuys": 1,
+   "totalSells": 0,
+   "boughtAmount": 26283065.007705998,
+   "boughtValue": 1999.5229876532928,
+   "boughtValueNative": 33.822971583,
+   "soldAmount": 0,
+   "soldValue": 0,
+   "soldValueNative": 0,
+   "realizedPnlPercentage": 0,
+   "realizedPnlPercentageNative": 0,
+   "unrealizedPnlPercentage": -72.0146339657338,
+   "unrealizedPnlPercentageNative": -71.96972440951352,
+   "totalPnlPercentage": -72.0146339657338,
+   "totalPnlPercentageNative": -71.96972440951352
+  }
+ }
+}

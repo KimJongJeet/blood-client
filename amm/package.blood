@@ -1,0 +1,6 @@
+Package {
+    name: "plasmamm"
+    version: "0.1.0"
+    entry: "plasmamm.main"
+    ffi: Ffi { symbols: ["entrypoint", "sol_invoke_signed_c", "sol_try_find_program_address"] }
+}

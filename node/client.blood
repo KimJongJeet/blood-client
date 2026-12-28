@@ -1,0 +1,277 @@
+/// What the node decides: what a packet changes and what to send next. It touches no socket and no
+/// clock, so tests drive it directly.
+namespace bloodclient
+
+/// A packet waiting to be sent.
+pub struct Letter {
+    to: std.sys.SocketAddr
+    body: std.bytes.Bytes
+}
+
+/// A pong that just came in: which node, and how long it took.
+@derive(Copy)
+pub struct Beat {
+    id: u64
+    rtt_us: u64
+}
+
+/// An address we sent a pull to, and when.
+@derive(Copy)
+pub struct Asked {
+    to: std.sys.SocketAddr
+    ns: u64
+}
+
+@derive(Copy)
+pub struct Stats {
+    packets: u64
+    bytes: u64
+    sent: u64
+    records: u64
+    verified: u64
+    rejected: u64
+    pongs: u64
+}
+
+/// The last contact record that passed, kept whole so the site can take it apart.
+pub struct Sample {
+    name: str
+    bytes: Vec<u8>
+    ns: u64
+}
+
+pub struct Client {
+    me: Identity
+    contact: Contact
+    entries: Vec<std.sys.SocketAddr>
+    roster: Roster
+    rng: std.rand.Rng
+    secret: [u8; 32]
+    tokens: u64
+    outbox: Vec<Letter>
+    asked: Vec<Asked>
+    part: u64
+    ping_at: u64
+    ticks: u64
+    stats: Stats
+    counted: u64
+    rate: Vec<u64>
+    beats: Vec<Beat>
+    sample: Option<Sample>
+    born_ns: u64
+}
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+/// How long a peer keeps answering pulls after one good pong. Agave allows 1280 seconds.
+priv const WARM_NS: u64 = 1_200_000_000_000
+
+/// We never ping one node more often than this.
+priv const PING_GAP_NS: u64 = 60_000_000_000
+
+/// How long a new client asks at every tick, so that its roster fills quickly.
+priv const FILL_NS: u64 = 30_000_000_000
+
+/// Ticks between two pulls after that. Five a second keep every record younger than a minute.
+priv const PULL_EVERY: u64 = 4
+
+/// Seconds of history the feed shows.
+priv const HISTORY: u64 = 60
+
+/// A client that knows only the entrypoints. `secret` is 32 random bytes that only this run knows.
+pub fn Client.new(move me: Identity, contact: Contact, move entries: Vec<std.sys.SocketAddr>, secret: [u8; 32], now: Now) -> Client {
+    let key: [u8; 16] = [0; 16]
+    for i in 0..16 { key[i] = secret[i] }
+    Client {
+        me: move me
+        contact
+        entries: move entries
+        roster: Roster.new(std.crypto.SipKey.from_bytes(key))
+        rng: std.rand.seeded(std.bytes.load_u64_le(secret, 16))
+        secret
+        tokens: 0
+        outbox: []
+        asked: []
+        part: 0
+        ping_at: 0
+        ticks: 0
+        stats: Stats { packets: 0, bytes: 0, sent: 0, records: 0, verified: 0, rejected: 0, pongs: 0 }
+        counted: 0
+        rate: []
+        beats: []
+        sample: .None
+        born_ns: now.ns
+    }
+}
+
+/// Takes in one packet.
+pub fn Client.on_packet(mut c: Client, from: std.sys.SocketAddr, packet: [u8], now: Now) {
+    c.stats.packets += 1
+    c.stats.bytes += packet.len()
+    match read_packet(packet) {
+        .Records { count, at } => c.take_records(packet, count, at, now),
+        .Ping { from: key, token } => c.on_ping(from, key, token, now),
+        .Pong { from: key, hash } => c.on_pong(key, hash, now),
+        .Forged => c.stats.rejected += 1,
+        .Other => (),
+    }
+}
+
+priv fn Client.take_records(mut c: Client, packet: [u8], count: u64, at: u64, now: Now) {
+    let r = std.bytes.Reader.new(packet)
+    if r.skip(at) is .None { return }
+    let left = count
+    while left > 0 {
+        let .Some(v) = read_value(mut r) else { return }
+        left -= 1
+        c.stats.records += 1
+        if v.contact is .Some(k) && k.shred_version != c.contact.shred_version { continue }
+        match c.roster.learn(v, packet, now) {
+            .Joined | .Updated => {
+                c.stats.verified += 1
+                c.keep_sample(v, packet, now)
+            },
+            .Forged => c.stats.rejected += 1,
+            .Ignored => (),
+        }
+    }
+}
+
+/// Keeps one fresh contact record a second for the feed.
+priv fn Client.keep_sample(mut c: Client, v: Value, packet: [u8], now: Now) {
+    if v.kind != .Contact { return }
+    if c.sample is .Some(s) && now.ns - s.ns < SECOND_NS { return }
+    c.sample = .Some(Sample { name: base58(v.from), bytes: packet[v.start..v.end].to_vec(), ns: now.ns })
+}
+
+/// A peer checks that our address is ours before it answers a pull. We sign its token, and if we
+/// did ask this address something, we ask again: now it will answer.
+priv fn Client.on_ping(mut c: Client, from: std.sys.SocketAddr, key: [u8; 32], token: [u8; 32], now: Now) {
+    let body = std.bytes.Bytes.with_capacity(132)
+    push_pong(mut body, c.me, token)
+    c.outbox.push(Letter { to: from, body: move body })
+    for i in 0..c.asked.len() {
+        if c.asked[i].to == from && now.ns - c.asked[i].ns < 5 * SECOND_NS {
+            c.asked[i].ns = 0
+            if c.roster.find(key) is .Some(at) { c.roster.nodes[at].warm_ns = now.ns }
+            c.pull_from(from, now)
+            return
+        }
+    }
+}
+
+/// The round trip to keep after one that took `took_us`. A quicker one counts at once. A slower one
+/// says more about a busy machine than about the distance, so it moves the number by an eighth.
+pub fn steady(known_us: u64, took_us: u64) -> u64 {
+    if known_us == 0 || took_us < known_us { return took_us }
+    (known_us * 7 + took_us) / 8
+}
+
+priv fn Client.on_pong(mut c: Client, key: [u8; 32], hash: [u8; 32], now: Now) {
+    let .Some(i) = c.roster.find(key) else { return }
+    if c.roster.nodes[i].waiting != .Some(hash) { return }
+    let rtt_us = steady(c.roster.nodes[i].rtt_us, (now.ns - c.roster.nodes[i].pinged_ns) / 1000)
+    c.roster.nodes[i].waiting = .None
+    c.roster.nodes[i].rtt_us = rtt_us
+    c.roster.nodes[i].beat_ms = now.ms
+    c.stats.pongs += 1
+    if c.beats.len() < 256 { c.beats.push(Beat { id: c.roster.nodes[i].id, rtt_us }) }
+}
+
+/// Sends what is due. The loop calls this twenty times a second, which is what keeps us polite over
+/// the whole network: forty pings a second, and twenty pulls while the roster fills, five later.
+pub fn Client.tick(mut c: Client, now: Now) {
+    c.ticks += 1
+    if now.ns - c.born_ns < FILL_NS || c.ticks % PULL_EVERY == 0 {
+        if c.choose_peer(now) is .Some(peer) { c.pull_from(peer, now) }
+    }
+    c.ping_next(now)
+    c.ping_next(now)
+}
+
+/// Closes one second of history and forgets the nodes that went quiet.
+pub fn Client.second(mut c: Client, now: Now) {
+    if c.rate.len() >= HISTORY { let _ = c.rate.try_remove(0) }
+    c.rate.push(c.stats.packets - c.counted)
+    c.counted = c.stats.packets
+    c.roster.expire(now)
+}
+
+/// Somebody to ask: an entrypoint while we know few nodes, later any node, first of all one that
+/// already accepted a pong from us.
+priv fn Client.choose_peer(mut c: Client, now: Now) -> Option<std.sys.SocketAddr> {
+    let known = c.roster.nodes.len()
+    if known < 64 {
+        if c.entries.is_empty() { return .None }
+        return .Some(c.entries[c.rng.below(c.entries.len())])
+    }
+    let pick: Option<std.sys.SocketAddr> = .None
+    for _ in 0..16 {
+        let i = c.rng.below(known)
+        let .Some(addr) = c.roster.nodes[i].contact.gossip else { continue }
+        if !is_public(addr) { continue }
+        pick = .Some(addr)
+        let warm = c.roster.nodes[i].warm_ns
+        if warm > 0 && now.ns - warm < WARM_NS { break }
+    }
+    pick
+}
+
+/// Asks one peer for the next part of the hash space, leaving out what we hold.
+priv fn Client.pull_from(mut c: Client, peer: std.sys.SocketAddr, now: Now) {
+    c.part = (c.part + 1) % PARTS
+    let filter = Filter.new(mut c.rng, c.part)
+    for node in c.roster.nodes {
+        if part_of(node.hash) == c.part { filter.add(node.hash) }
+        if node.snapshot > 0 && part_of(node.snapshot_hash) == c.part { filter.add(node.snapshot_hash) }
+    }
+    c.contact.wallclock = now.ms
+    let body = std.bytes.Bytes.with_capacity(PACKET_MAX)
+    push_pull(mut body, c.me, filter, c.contact)
+    c.outbox.push(Letter { to: peer, body: move body })
+    c.remember_asking(peer, now)
+}
+
+priv fn Client.remember_asking(mut c: Client, peer: std.sys.SocketAddr, now: Now) {
+    let oldest: u64 = 0
+    for i in 0..c.asked.len() {
+        if c.asked[i].ns < c.asked[oldest].ns { oldest = i }
+    }
+    if c.asked.len() < 128 {
+        c.asked.push(Asked { to: peer, ns: now.ns })
+    } else {
+        c.asked[oldest] = Asked { to: peer, ns: now.ns }
+    }
+}
+
+/// Pings the next node in line.
+priv fn Client.ping_next(mut c: Client, now: Now) {
+    let known = c.roster.nodes.len()
+    if known == 0 { return }
+    for _ in 0..8 {
+        c.ping_at = (c.ping_at + 1) % known
+        let i = c.ping_at
+        let .Some(addr) = c.roster.nodes[i].contact.gossip else { continue }
+        if !is_public(addr) { continue }
+        let last = c.roster.nodes[i].pinged_ns
+        if last > 0 && now.ns - last < PING_GAP_NS { return }
+        let token = c.next_token()
+        c.roster.nodes[i].waiting = .Some(pong_hash(token))
+        c.roster.nodes[i].pinged_ns = now.ns
+        let body = std.bytes.Bytes.with_capacity(132)
+        push_ping(mut body, c.me, token)
+        c.outbox.push(Letter { to: addr, body: move body })
+        return
+    }
+}
+
+/// A token nobody can guess: the hash of our secret and a counter.
+priv fn Client.next_token(mut c: Client) -> [u8; 32] {
+    c.tokens += 1
+    let h = std.crypto.Sha256.new()
+    h.update(c.secret)
+    let n = std.bytes.Bytes.with_capacity(8)
+    n.push_u64_le(c.tokens)
+    h.update(n)
+    h.finish()
+}

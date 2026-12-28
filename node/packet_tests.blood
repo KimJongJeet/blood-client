@@ -1,0 +1,139 @@
+namespace bloodclient
+
+priv fn identity(n: u8) -> Identity {
+    let seed: [u8; 32] = [n; 32]
+    Identity.from_seed(seed)
+}
+
+priv fn contact(me: Identity, gossip: Option<std.sys.SocketAddr>) -> Contact {
+    Contact {
+        key: me.key
+        wallclock: 1766730000123
+        outset: 1766720000000000
+        shred_version: 50093
+        version: Version { major: 0, minor: 1, patch: 7, stage: .Beta, commit: 0xdeadbeef, feature_set: 9, client: CLIENT_ID }
+        gossip
+        repair: .None
+        sockets: if gossip is .Some(_) { 1 } else { 0 }
+    }
+}
+
+/// A pull response from node `n` carrying its own contact record.
+priv fn response(n: u8, gossip: Option<std.sys.SocketAddr>) -> std.bytes.Bytes {
+    let me = identity(n)
+    signed_response(me, contact(me, gossip))
+}
+
+priv fn signed_response(me: Identity, c: Contact) -> std.bytes.Bytes {
+    let record = std.bytes.Bytes.new()
+    record.push_u32_le(11)
+    push_contact(mut record, c)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(1)
+    out.push_bytes(me.key)
+    out.push_u64_le(1)
+    out.push_bytes(me.sign(record))
+    out.push_bytes(record)
+    out
+}
+
+priv fn first_value(packet: [u8]) -> Option<Value> {
+    let .Records { at, .. } = read_packet(packet) else { return .None }
+    let r = std.bytes.Reader.new(packet)
+    r.skip(at)?
+    read_value(mut r)
+}
+
+test "a contact record reads back what was written" {
+    let addr = std.sys.SocketAddr.parse("203.0.113.9:8001")?
+    let me = identity(1)
+    for gossip in [Option.Some(addr), Option.None] {
+        let want = contact(me, gossip)
+        let out = std.bytes.Bytes.new()
+        push_contact(mut out, want)
+        let r = std.bytes.Reader.new(out)
+        assert read_contact(mut r) == .Some(want)
+        assert r.is_empty()
+    }
+}
+
+test "a record cut anywhere is refused" {
+    let packet = response(1, .Some(std.sys.SocketAddr.parse("203.0.113.9:8001")?))
+    let .Some(whole) = first_value(packet) else { assert false; return }
+    assert whole.end == packet.len()
+    for end in 44..packet.len() {
+        assert first_value(packet.view_range(0, end)) is .None
+    }
+}
+
+test "a record is only as good as its signature" {
+    let packet = response(2, .None)
+    let .Some(value) = first_value(packet) else { assert false; return }
+    assert value.is_signed(packet)
+    for at in [value.start, value.start + 63, value.start + 64, value.start + 100, value.end - 1] {
+        let bent = std.bytes.Bytes.from_vec(packet.view_of().to_vec())
+        bent.set(at, bent.byte(at) ^ 1)
+        assert !value.is_signed(bent)
+    }
+}
+
+test "a ping is answered with a signed hash of its token" {
+    let (asker, answerer) = (identity(3), identity(4))
+    let token: [u8; 32] = [7; 32]
+    let ping = std.bytes.Bytes.new()
+    push_ping(mut ping, asker, token)
+    assert ping.len() == 132
+    let .Ping { from, token: got } = read_packet(ping) else { assert false; return }
+    assert from == asker.key && got == token
+    let pong = std.bytes.Bytes.new()
+    push_pong(mut pong, answerer, got)
+    let .Pong { from: who, hash } = read_packet(pong) else { assert false; return }
+    assert who == answerer.key && hash == pong_hash(token)
+    pong.set(40, pong.byte(40) ^ 1)
+    assert read_packet(pong) is .Forged
+}
+
+test "the filter hash is FNV-1a" {
+    assert fnv(0xcbf29ce484222325, b"a") == 0xaf63dc4c8601ec8c
+    assert fnv(0xcbf29ce484222325, b"foobar") == 0x85944171f73967e8
+}
+
+/// Whether a peer that reads the filter takes `hash` as one we hold.
+priv fn holds(f: Filter, hash: [u8; 32]) -> bool {
+    for i in 0..8 {
+        let at = fnv(f.keys[i], hash) % BITS
+        if (f.words[at >> 6] >> (at & 63)) & 1 == 0 { return false }
+    }
+    true
+}
+
+test "a filter holds what was added and little else" {
+    let rng = std.rand.seeded(1)
+    let filter = Filter.new(mut rng, 5)
+    let strangers: u64 = 0
+    for i in 0u64..1000 {
+        let name = std.crypto.sha256("held $i")
+        filter.add(name)
+        assert holds(filter, name)
+    }
+    for i in 0u64..1000 {
+        if holds(filter, std.crypto.sha256("new $i")) { strangers += 1 }
+    }
+    assert strangers < 100
+}
+
+test "a pull request fits one packet and ends in our signed contact" {
+    let me = identity(5)
+    let rng = std.rand.seeded(2)
+    let out = std.bytes.Bytes.new()
+    let addr = std.sys.SocketAddr.parse("[2001:db8::1]:65535")?
+    push_pull(mut out, me, Filter.new(mut rng, 63), contact(me, .Some(addr)))
+    assert out.len() <= PACKET_MAX
+    let r = std.bytes.Reader.new(out)
+    // tag, eight keys, the bit words, the bit length, bits set
+    r.skip(4 + 8 + 64 + 1 + 8 + 928 + 8 + 8)
+    assert r.u64_le() == .Some(std.u64.MAX)
+    assert r.u32_le() == .Some(6)
+    let .Some(value) = read_value(mut r) else { assert false; return }
+    assert value.is_signed(out) && r.is_empty()
+}

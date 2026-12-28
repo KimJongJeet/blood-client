@@ -1,0 +1,79 @@
+/// The small pieces every gossip packet is made of: varints, keys and addresses, all little-endian.
+/// Reads return `.None` for bytes a Solana node would refuse too.
+namespace bloodclient
+
+/// The largest UDP payload a Solana node sends or accepts.
+pub const PACKET_MAX: u64 = 1232
+
+/// Reads an unsigned LEB128 number of at most `bits` bits. Solana allows exactly one encoding per
+/// number, so a padded or overlong one is refused. List lengths are the 16-bit case.
+pub fn read_varint(mut r: std.bytes.Reader, bits: u32) -> Option<u64> {
+    let out: u64 = 0
+    let shift: u32 = 0
+    while shift < bits {
+        let byte = r.u8()?
+        let low = (byte & 0x7f).to_u64()
+        let room = bits - shift
+        if room < 7 && (low >> room) != 0 { return .None }
+        out |= low << shift
+        if (byte & 0x80) == 0 {
+            if byte == 0 && shift != 0 { return .None }
+            return .Some(out)
+        }
+        shift += 7
+    }
+    .None
+}
+
+/// Writes `value` as LEB128.
+pub fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest >= 0x80 {
+        out.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// Reads 32 bytes: a public key, a hash or a ping token.
+pub fn read_key(mut r: std.bytes.Reader) -> Option<[u8; 32]> {
+    let bytes = r.take(32)?
+    .Some(key_of(bytes))
+}
+
+/// The first 32 bytes of `bytes` as an array.
+pub fn key_of(bytes: [u8]) -> [u8; 32] requires bytes.len >= 32 {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = bytes[i] }
+    key
+}
+
+/// Reads an IP address: a 32-bit tag, then 4 or 16 bytes.
+pub fn read_ip(mut r: std.bytes.Reader) -> Option<std.sys.IpAddr> {
+    let tag = r.u32_le()?
+    if tag == 0 {
+        let b = r.take(4)?
+        return .Some(.V4(std.sys.Ipv4Addr.from_octets([b[0], b[1], b[2], b[3]])))
+    }
+    if tag == 1 {
+        let b = r.take(16)?
+        let octets: [u8; 16] = [0; 16]
+        for i in 0..16 { octets[i] = b[i] }
+        return .Some(.V6(std.sys.Ipv6Addr.from_octets(octets)))
+    }
+    .None
+}
+
+/// Writes an IP address the way `read_ip` reads it.
+pub fn push_ip(mut out: std.bytes.Bytes, ip: std.sys.IpAddr) {
+    match ip {
+        .V4(v4) => {
+            out.push_u32_le(0)
+            out.push_bytes(v4.octets())
+        },
+        .V6(v6) => {
+            out.push_u32_le(1)
+            out.push_bytes(v6.octets())
+        },
+    }
+}

@@ -1,0 +1,69 @@
+/// A constant product market maker for Solana. A pool holds two tokens, whoever fills it holds its shares, and every
+/// swap leaves a fee behind.
+namespace plasmamm
+
+/// Why the program refused. Solana shows the number.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    BadInstruction
+    MissingAccount
+    MissingSignature
+    BadPool
+    BadMint
+    BadVault
+    BadShares
+    BadFee
+    WrongAccount
+    NothingToDo
+    TooLittle
+    TooMuch
+    NotCovered
+    CallFailed
+}
+
+pub fn Fault.code(f: Fault) -> u64 {
+    match f {
+        .BadInstruction => 1
+        .MissingAccount => 2
+        .MissingSignature => 3
+        .BadPool => 4
+        .BadMint => 5
+        .BadVault => 6
+        .BadShares => 7
+        .BadFee => 8
+        .WrongAccount => 9
+        .NothingToDo => 10
+        .TooLittle => 11
+        .TooMuch => 12
+        .NotCovered => 13
+        .CallFailed => 14
+    }
+}
+
+/// Solana calls this with the address of the accounts and the instruction. Zero means done.
+@export("entrypoint")
+pub fn entrypoint(input: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { Solana } {
+            try {
+                run(input)?
+                0
+            } catch { fault => fault.code() }
+        }
+    }
+}
+
+priv fn run(from: u64) needs { std.Unsafe, Solana } fails { Fault } {
+    let input = Input.read(from)?
+    match input.tag() {
+        0 => open(input)?
+        1 => deposit(input)?
+        2 => withdraw(input)?
+        3 => swap(input)?
+        4 => collect(input)?
+        _ => fail .BadInstruction
+    }
+}
+
+/// Solana never runs this. Blood compiles what `main` reaches, so it has to name the entrypoint.
+pub fn main() { if std.perf.now_ns() == 0 { let _ = entrypoint(0) } }

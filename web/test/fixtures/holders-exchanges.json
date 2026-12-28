@@ -1,0 +1,161 @@
+{
+ "holders": [
+  {
+   "address": "FVhQ3QHvXudWSdGix2sdcG47YmrmUxRhf3KCBmiKfekf",
+   "amount": 173404950.752821,
+   "solBalanceDisplay": 0.27689663,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "Wallet",
+     "name": "Jupiter Community Hot Wallet"
+    }
+   ]
+  },
+  {
+   "address": "61aq585V8cR2sZBeawJFt2NPqmN7zDi1sws4KLs5xHXV",
+   "amount": 1682700001.58308,
+   "solBalanceDisplay": 0.615749807,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "Wallet",
+     "name": "Jupiter Team Cold Wallet"
+    }
+   ]
+  },
+  {
+   "address": "64abTJaogpAZGRfedFC9HdFeT5rMBEXctrqoYHWWDjn8",
+   "amount": 5000000,
+   "solBalanceDisplay": 0.00295104,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "Lock",
+     "name": "Jupiter Lock"
+    }
+   ]
+  },
+  {
+   "address": "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+   "amount": 60000000,
+   "solBalanceDisplay": 9000003.444332307,
+   "holderTags": [],
+   "walletCategories": [
+    "influencer"
+   ],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "CEX",
+     "name": "BINANCE"
+    }
+   ]
+  },
+  {
+   "address": "8Mm46CsqxiyAputDUp2cXHg41HE3BfynTeMBDwzrMZQH",
+   "amount": 23596177.967203,
+   "solBalanceDisplay": 713221.125787705,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "CEX",
+     "name": "BITTHUMB"
+    }
+   ]
+  },
+  {
+   "address": "CBEADkb8TZAXHjVE3zwad4L995GZE7rJcacJ7asebkVG",
+   "amount": 21944945.79002,
+   "solBalanceDisplay": 2990950.294581748,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "CEX",
+     "name": "OKX"
+    }
+   ]
+  },
+  {
+   "address": "44P5Ct5JkPz76Rs2K6juC65zXMpFRDrHatxcASJ4Dyra",
+   "amount": 12955488.269777,
+   "solBalanceDisplay": 110045.372832739,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "MM",
+     "name": "Wintermute"
+    }
+   ]
+  },
+  {
+   "address": "42brAgAVNzMBP7aaktPvAmBSPEkehnFQejiZc53EpJFd",
+   "amount": 10000002,
+   "solBalanceDisplay": 19995.259454594,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "CEX",
+     "name": "BYBIT"
+    }
+   ]
+  },
+  {
+   "address": "4GC3a1RkRXx5shwGP8pTY6cxXgSWkbfc66vM53a6qSKj",
+   "amount": 8604106.426226,
+   "solBalanceDisplay": 196755.563451998,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "CEX",
+     "name": "COINSPOT"
+    }
+   ]
+  },
+  {
+   "address": "22Wnk8PwyWZV7BfkZGJEKT9jGGdtvu7xY6EXeRh7zkBa",
+   "amount": 6064832.168961,
+   "solBalanceDisplay": 874035.722795594,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "CEX",
+     "name": "CRYPTO.COM"
+    }
+   ]
+  },
+  {
+   "address": "5PAhQiYdLBd6SVdjzBQDxUAEFyDdF5ExNPQfcscnPRj5",
+   "amount": 5606951.14274,
+   "solBalanceDisplay": 311773.031742857,
+   "holderTags": [],
+   "walletCategories": [],
+   "usernames": {},
+   "tags": [
+    {
+     "id": "CEX",
+     "name": "MEXC"
+    }
+   ]
+  }
+ ],
+ "count": 833778
+}
