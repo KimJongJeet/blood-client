@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { type Cut, type Step, STEPS } from "@/lib/candles";
 import type { Market } from "@/lib/market";
 import { createStore } from "@/lib/store";
+import { type ChartStyle, DEFAULT_INDICATORS, type IndicatorId, type IndicatorPrefs } from "./indicators";
 
 // What somebody has chosen on the bar of the chart. The browser remembers it.
 
@@ -18,31 +19,116 @@ const AGES: [age: Age, until: number, step: Step][] = [
   ["minutes", HOUR, "15s"],
   ["hours", 24 * HOUR, "1m"],
   ["days", 14 * 24 * HOUR, "15m"],
-  ["old", Infinity, "1h"],
+  ["old", Infinity, "15m"],
 ];
 
-type Choice = Pick<Cut, "what" | "unit"> & { log: boolean; steps: Partial<Record<Age, Step>> };
+const CHART_STYLES: readonly ChartStyle[] = ["candles", "hollow", "heikin", "line"];
+
+export type Choice = Pick<Cut, "what" | "unit"> & {
+  log: boolean;
+  percent: boolean;
+  autoScale: boolean;
+  chartStyle: ChartStyle;
+  indicators: IndicatorPrefs;
+  showVolume: boolean;
+  showGrid: boolean;
+  showWatermark: boolean;
+  hideAll: boolean;
+  steps: Partial<Record<Age, Step>>;
+};
+
+const DEFAULT_CHOICE: Choice = {
+  what: "cap",
+  unit: "usd",
+  log: false,
+  percent: false,
+  autoScale: true,
+  chartStyle: "candles",
+  indicators: { ...DEFAULT_INDICATORS },
+  showVolume: true,
+  showGrid: true,
+  showWatermark: true,
+  hideAll: false,
+  steps: {},
+};
 
 const KEY = "blood:chart";
-const choice = createStore<Choice>({ what: "cap", unit: "usd", log: false, steps: {} });
+const choice = createStore<Choice>(DEFAULT_CHOICE);
+let hydrated = false;
+
+function isChartStyle(value: unknown): value is ChartStyle {
+  return typeof value === "string" && (CHART_STYLES as readonly string[]).includes(value);
+}
+
+function parseIndicators(raw: unknown): IndicatorPrefs {
+  const input = raw && typeof raw === "object" ? (raw as Partial<Record<IndicatorId, unknown>>) : {};
+  return {
+    ema9: typeof input.ema9 === "boolean" ? input.ema9 : DEFAULT_INDICATORS.ema9,
+    ema20: typeof input.ema20 === "boolean" ? input.ema20 : DEFAULT_INDICATORS.ema20,
+    ema50: typeof input.ema50 === "boolean" ? input.ema50 : DEFAULT_INDICATORS.ema50,
+    vwap: typeof input.vwap === "boolean" ? input.vwap : DEFAULT_INDICATORS.vwap,
+    bb: typeof input.bb === "boolean" ? input.bb : DEFAULT_INDICATORS.bb,
+  };
+}
 
 function remembered(): Partial<Choice> {
   try {
-    const kept = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<Choice>;
-    const steps = Object.fromEntries(AGES.flatMap(([age]) => (STEPS.includes(kept.steps?.[age] as Step) ? [[age, kept.steps![age]]] : [])));
-    return { what: kept.what === "price" ? "price" : "cap", unit: kept.unit === "sol" ? "sol" : "usd", log: kept.log === true, steps };
+    const raw = localStorage.getItem(KEY);
+    if (!raw) return {};
+    const kept = JSON.parse(raw) as Partial<Choice>;
+    if (!kept || typeof kept !== "object") return {};
+    const steps = Object.fromEntries(
+      AGES.flatMap(([age]) => (STEPS.includes(kept.steps?.[age] as Step) ? [[age, kept.steps![age]]] : [])),
+    );
+    const log = kept.log === true;
+    const percent = !log && kept.percent === true;
+    return {
+      what: kept.what === "price" ? "price" : "cap",
+      unit: kept.unit === "sol" ? "sol" : "usd",
+      log,
+      percent,
+      autoScale: typeof kept.autoScale === "boolean" ? kept.autoScale : DEFAULT_CHOICE.autoScale,
+      chartStyle: isChartStyle(kept.chartStyle) ? kept.chartStyle : DEFAULT_CHOICE.chartStyle,
+      indicators: parseIndicators(kept.indicators),
+      showVolume: typeof kept.showVolume === "boolean" ? kept.showVolume : DEFAULT_CHOICE.showVolume,
+      showGrid: typeof kept.showGrid === "boolean" ? kept.showGrid : DEFAULT_CHOICE.showGrid,
+      showWatermark: typeof kept.showWatermark === "boolean" ? kept.showWatermark : DEFAULT_CHOICE.showWatermark,
+      hideAll: kept.hideAll === true,
+      steps,
+    };
   } catch {
     return {};
   }
 }
 
-export function choose(change: Partial<Choice>) {
-  choice.set(change);
+function persist(next: Choice) {
   try {
-    localStorage.setItem(KEY, JSON.stringify(choice.get()));
+    localStorage.setItem(KEY, JSON.stringify(next));
   } catch {
     // Without a place to keep it the choice holds until the page is closed.
   }
+}
+
+export function choose(change: Partial<Choice>) {
+  const next: Partial<Choice> = { ...change };
+  // Logarithmic and percentage price scales are mutually exclusive.
+  if (next.percent === true) {
+    next.log = false;
+  } else if (next.log === true) {
+    next.percent = false;
+  }
+  choice.set(next);
+  persist(choice.get());
+}
+
+export function toggleIndicator(id: IndicatorId) {
+  const current = choice.get();
+  choose({
+    indicators: {
+      ...current.indicators,
+      [id]: !current.indicators[id],
+    },
+  });
 }
 
 /** Seconds to wait for the coin's age before the chart begins without it. */
@@ -52,10 +138,14 @@ const PATIENCE = 2.5;
 export function useChoice(market: Market | null) {
   const { steps, ...rest } = choice.use();
   const [age, setAge] = useState<Age | null>(null);
-  useEffect(() => choice.set(remembered()), []);
+  useEffect(() => {
+    if (hydrated) return;
+    hydrated = true;
+    choice.set(remembered());
+  }, []);
   useEffect(() => {
     if (age) return;
-    if (market) return setAge(market.made ? AGES.find(([, until]) => Date.now() - market.made! < until)![0] : "old");
+    if (market) return setAge(market.made ? AGES.find(([, until]) => Date.now() - market.made! < until)![0] : "hours");
     const timer = setTimeout(() => setAge("hours"), PATIENCE * 1000);
     return () => clearTimeout(timer);
   }, [market, age]);

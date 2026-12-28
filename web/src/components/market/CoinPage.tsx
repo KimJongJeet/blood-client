@@ -215,6 +215,7 @@ export function CoinPage({ mint }: { mint: string }) {
             <Chart
               mint={mint}
               market={market}
+              venue={place?.dex || market?.launchpad || null}
               sol={sol}
               safety={safety}
               myAvgBuy={position.avgBuyPrice}
@@ -420,8 +421,8 @@ function Tables({
         expanded ? "xl:min-h-[420px] xl:flex-[1.38]" : "xl:min-h-[220px] xl:flex-1"
       }`}
     >
-      <div className="flex shrink-0 flex-col gap-y-1.5 border-b border-white/10 px-2 py-1.5 xl:h-[38px] xl:flex-row xl:flex-nowrap xl:items-center xl:justify-between xl:gap-x-2 xl:py-0">
-        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto pr-5 [scrollbar-width:none] max-2xl:[mask-image:linear-gradient(to_right,black_90%,transparent)] xl:h-full xl:pr-2">
+      <div className="flex shrink-0 flex-col gap-y-1.5 border-b border-white/10 px-2 py-1.5 xl:h-[38px] xl:flex-row xl:flex-nowrap xl:items-center xl:justify-between xl:gap-x-1.5 xl:py-0">
+        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto pr-4 [scrollbar-width:none] max-xl:[mask-image:linear-gradient(to_right,black_90%,transparent)] xl:h-full xl:pr-1">
           {TABS.map(([id, name]) => {
             const active = id === tab;
             const hasHoldingDot = id === "position" && connected && position.hasPosition;
@@ -431,7 +432,7 @@ function Tables({
                 type="button"
                 onClick={() => onTab(id)}
                 aria-pressed={active}
-                className={`relative inline-flex h-[28px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-2 text-[12px] font-semibold transition-colors xl:h-full xl:rounded-none ${
+                className={`relative inline-flex h-[28px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-1.5 text-[11.5px] font-semibold transition-colors 2xl:px-2 2xl:text-[12px] xl:h-full xl:rounded-none ${
                   active
                     ? "bg-white/[0.08] text-white xl:bg-white/[0.05]"
                     : "text-white/60 hover:bg-white/[0.05] hover:text-white"
@@ -451,7 +452,7 @@ function Tables({
                   />
                 )}
                 {counts[id] != null && (
-                  <span className="ml-1 text-[11px] font-medium tabular-nums text-white/55 max-sm:hidden">
+                  <span className="ml-1 text-[10.5px] font-medium tabular-nums text-white/55 max-sm:hidden">
                     {many(counts[id])}
                   </span>
                 )}
@@ -463,7 +464,7 @@ function Tables({
           })}
         </div>
 
-        <div className={`shrink-0 items-center gap-1.5 ${tab === "trades" ? "flex" : "hidden xl:flex"}`}>
+        <div className={`shrink-0 items-center gap-1 ${tab === "trades" ? "flex" : "hidden xl:flex"}`}>
           {tab === "trades" && <Kinds kind={kind} onKind={onKind} />}
           <button
             type="button"
@@ -483,15 +484,16 @@ function Tables({
             type="button"
             onClick={onToggleTape}
             aria-pressed={showTape}
+            aria-label={showTape ? "Hide live trade tape rail" : "Show live trade tape rail"}
             title={showTape ? "Hide live trade tape rail" : "Show live trade tape rail"}
-            className={`hidden h-[26px] items-center gap-1 rounded-[6px] border px-2 text-[12px] font-semibold transition-colors xl:inline-flex ${
+            className={`hidden h-[26px] items-center justify-center gap-1 rounded-[6px] border px-1.5 text-[11.5px] font-semibold transition-colors xl:inline-flex 2xl:px-2 ${
               showTape
                 ? "border-accent/55 bg-[#2b070c] text-white hover:border-accent"
                 : "border-white/15 bg-transparent text-white/60 hover:border-white/30 hover:text-white"
             }`}
           >
             <SidebarSimple size={13} weight="bold" />
-            Tape
+            <span className="hidden 2xl:inline">Tape</span>
           </button>
         </div>
       </div>

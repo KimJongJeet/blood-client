@@ -1,18 +1,51 @@
 "use client";
 
-import { ArrowLineLeft, CaretDown, Check, CornersIn, CornersOut } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
+import {
+  ArrowLineLeft,
+  ArrowUUpLeft,
+  ArrowUUpRight,
+  Bell,
+  Camera,
+  CaretDown,
+  ChartBar,
+  ChartLine,
+  ChartLineUp,
+  Check,
+  CornersIn,
+  CornersOut,
+  Eye,
+  EyeSlash,
+  Faders,
+  type Icon,
+  SlidersHorizontal,
+  Trash,
+} from "@phosphor-icons/react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { type Step, STEPS } from "@/lib/candles";
-import { choose, type useChoice } from "./choice";
-import type { MarkRole } from "./draw";
-import { type OverlayLines, type OverlayPrefs, setAllLines, setAllMarks, toggleLineKind, toggleMarkRole } from "./Overlays";
+import { choose, toggleIndicator, type useChoice } from "./choice";
+import type { Drawing, MarkRole } from "./draw";
+import {
+  type ChartStyle,
+  INDICATOR_META,
+  type IndicatorId,
+} from "./indicators";
+import {
+  type OverlayLines,
+  type OverlayPrefs,
+  setAllLines,
+  setAllMarks,
+  toggleLineKind,
+  toggleMarkRole,
+} from "./Overlays";
+
+const NOOP_SUBSCRIBE = () => () => {};
 
 const CHIP =
-  "h-[26px] whitespace-nowrap rounded-[6px] px-1.5 text-[11.5px] font-semibold tabular-nums transition-colors focus-visible:outline-offset-0 @min-[960px]:px-2 @min-[960px]:text-[12px]";
-const ON = "bg-white/[0.13] text-white";
-const OFF = "text-white/60 hover:bg-white/[0.07] hover:text-white";
+  "h-[26px] whitespace-nowrap rounded-[6px] px-1.5 text-[11.5px] font-semibold tabular-nums transition-colors focus-visible:outline-offset-0 @min-[980px]:px-2 @min-[980px]:text-[12px]";
+const ON = "bg-white/[0.11] text-white";
+const OFF = "text-white/60 hover:bg-white/[0.06] hover:text-white";
 const MENU =
-  "absolute top-full z-30 mt-1.5 w-[216px] rounded-[10px] border border-white/15 bg-well p-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.68)]";
+  "absolute top-full z-30 mt-1.5 rounded-[10px] border border-white/15 bg-well p-1.5 shadow-[0_14px_36px_rgba(0,0,0,0.72)]";
 
 const SPOKEN: Record<Step, string> = {
   "1s": "1 second",
@@ -25,11 +58,21 @@ const SPOKEN: Record<Step, string> = {
   "1d": "1 day",
 };
 
+const STYLE_OPTIONS: { id: ChartStyle; label: string; icon: Icon }[] = [
+  { id: "candles", label: "Candles", icon: ChartBar },
+  { id: "hollow", label: "Hollow Candles", icon: Faders },
+  { id: "heikin", label: "Heikin Ashi", icon: ChartLineUp },
+  { id: "line", label: "Line / Area", icon: ChartLine },
+];
+
+const INDICATOR_IDS: IndicatorId[] = ["ema9", "ema20", "ema50", "vwap", "bb"];
+
 const MARK_ROWS: { role: MarkRole; label: string; keyText: string; up: string; down: string }[] = [
-  { role: "dev", label: "Dev", keyText: "DB / DS", up: "#46c988", down: "#f0454f" },
+  { role: "dev", label: "Dev", keyText: "DB / DS", up: "#16a34a", down: "#dc2626" },
   { role: "mine", label: "Mine", keyText: "B / S", up: "#f7f4f3", down: "#ff6f68" },
-  { role: "bundler", label: "Bundlers", keyText: "BND", up: "#f59e0b", down: "#d3202b" },
-  { role: "whale", label: "Whales", keyText: "W · $1K+", up: "#46c988", down: "#f0454f" },
+  { role: "sniper", label: "Snipers", keyText: "SB / SS", up: "#d97706", down: "#92400e" },
+  { role: "bundler", label: "Bundlers", keyText: "BND", up: "#fb923c", down: "#b91c1c" },
+  { role: "whale", label: "Whales", keyText: "W · $1K+", up: "#0d9488", down: "#be123c" },
 ];
 
 const LINE_ROWS: { kind: keyof OverlayLines; label: string; style: "dashed" | "dotted"; color: string }[] = [
@@ -38,24 +81,77 @@ const LINE_ROWS: { kind: keyof OverlayLines; label: string; style: "dashed" | "d
   { kind: "ath", label: "ATH", style: "dotted", color: "rgba(247, 244, 243, 0.55)" },
 ];
 
+type OpenMenu = "style" | "indicators" | "display" | null;
+
 export type BarProps = {
+  drawing: Drawing | null;
   choice: ReturnType<typeof useChoice>;
   full: boolean;
   onFull: () => void;
   onFirstCandle: () => void;
+  onSnapshot: () => void;
   overlays: OverlayPrefs;
 };
 
-/** Chart toolbar: candle interval, overlays, first-candle jump, scale, and fullscreen controls. */
-export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps) {
-  const { step, what, unit, log, cut } = choice;
-  const [openMenu, setOpenMenu] = useState<"marks" | "lines" | null>(null);
+/** Pro single-row chart header: timeframes, series style, indicators, display options, alerts, unit switches, undo/redo, snapshot, and fullscreen. */
+export function Bar({
+  drawing,
+  choice,
+  full,
+  onFull,
+  onFirstCandle,
+  onSnapshot,
+  overlays,
+}: BarProps) {
+  const {
+    step,
+    what,
+    unit,
+    chartStyle,
+    indicators,
+    showVolume,
+    showGrid,
+    showWatermark,
+    hideAll,
+    cut,
+  } = choice;
+
+  const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const menusRef = useRef<HTMLDivElement>(null);
+
+  const subscribe = drawing ? drawing.view.subscribe : NOOP_SUBSCRIBE;
+  const tool = useSyncExternalStore(
+    subscribe,
+    () => (drawing ? drawing.view.get().tool : "cursor"),
+    () => "cursor",
+  );
+  const alertCount = useSyncExternalStore(
+    subscribe,
+    () => (drawing ? drawing.view.get().alertCount : 0),
+    () => 0,
+  );
+  const canUndo = useSyncExternalStore(
+    subscribe,
+    () => (drawing ? drawing.view.get().canUndo : false),
+    () => false,
+  );
+  const canRedo = useSyncExternalStore(
+    subscribe,
+    () => (drawing ? drawing.view.get().canRedo : false),
+    () => false,
+  );
+  const drawingCount = useSyncExternalStore(
+    subscribe,
+    () => (drawing ? drawing.view.get().drawingCount : 0),
+    () => 0,
+  );
 
   useEffect(() => {
     if (!openMenu) return;
     const onPointerDown = (event: PointerEvent) => {
-      if (menusRef.current && !menusRef.current.contains(event.target as Node)) setOpenMenu(null);
+      if (menusRef.current && !menusRef.current.contains(event.target as Node)) {
+        setOpenMenu(null);
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpenMenu(null);
@@ -68,107 +164,120 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
     };
   }, [openMenu]);
 
-  const anyMarks = overlays.marks.dev || overlays.marks.mine || overlays.marks.bundler || overlays.marks.whale;
+  const anyMarks =
+    overlays.marks.dev ||
+    overlays.marks.mine ||
+    overlays.marks.sniper ||
+    overlays.marks.bundler ||
+    overlays.marks.whale;
   const anyLines = overlays.lines.myAvgBuy || overlays.lines.topHolders || overlays.lines.ath;
+  const activeIndicatorsCount = INDICATOR_IDS.reduce(
+    (sum, id) => sum + (indicators[id] ? 1 : 0),
+    0,
+  );
+  const activeStyleMeta =
+    STYLE_OPTIONS.find((item) => item.id === chartStyle) ?? STYLE_OPTIONS[0];
+  const ActiveStyleIcon = activeStyleMeta.icon;
+  const alertToolActive = tool === "alert";
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-1 gap-y-1 border-b border-white/10 px-1.5 py-1 @min-[640px]:h-[36px] @min-[640px]:flex-nowrap @min-[640px]:py-0 @min-[960px]:px-2">
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-1 gap-y-1 border-b border-white/10 bg-[#0b0b0d] px-1.5 py-1 @min-[640px]:h-[36px] @min-[640px]:flex-nowrap @min-[640px]:py-0 @min-[960px]:px-2">
+      {/* Left controls */}
       <div className="flex min-w-0 items-center gap-0.5">
-        <div role="group" aria-label="Length of a candle" className="hidden gap-0.5 @min-[640px]:flex">
-          {STEPS.map((one) => (
-            <button
-              key={one}
-              type="button"
-              onClick={() => cut(one)}
-              aria-pressed={one === step}
-              aria-label={SPOKEN[one]}
-              className={`relative ${CHIP} ${one === step ? "bg-white/[0.11] text-white" : OFF}`}
-            >
-              {one}
-              {one === step && (
-                <span aria-hidden className="absolute inset-x-1 bottom-0 h-[2px] rounded-full bg-blood" />
-              )}
-            </button>
-          ))}
+        {/* Desktop timeframes */}
+        <div role="group" aria-label="Candle interval" className="hidden gap-0.5 @min-[640px]:flex">
+          {STEPS.map((one) => {
+            const active = one === step;
+            return (
+              <button
+                key={one}
+                type="button"
+                onClick={() => cut(one)}
+                aria-pressed={active}
+                aria-label={SPOKEN[one]}
+                className={`relative ${CHIP} ${active ? ON : OFF}`}
+              >
+                {one}
+                {active && (
+                  <span
+                    aria-hidden
+                    className="absolute inset-x-1 bottom-0 h-[2px] rounded-full bg-blood"
+                  />
+                )}
+              </button>
+            );
+          })}
         </div>
 
         <span aria-hidden className="mx-0.5 hidden h-4 w-px shrink-0 bg-white/10 @min-[640px]:block" />
 
         <div ref={menusRef} className="flex items-center gap-0.5">
-          {/* Compact timeframe select on narrow screens so mobile toolbar stays 1–2 crisp rows */}
+          {/* Mobile timeframe select */}
           <div className="relative mr-0.5 @min-[640px]:hidden">
             <select
-              aria-label="Length of a candle"
+              aria-label="Candle interval"
               value={step ?? "1m"}
               onChange={(event) => cut(event.target.value as Step)}
               className="h-[26px] cursor-pointer appearance-none rounded-[6px] border border-white/15 bg-white/[0.09] pl-2 pr-5 text-[11.5px] font-semibold tabular-nums text-white [color-scheme:dark]"
             >
               {STEPS.map((one) => (
-                <option key={one} value={one}>{one}</option>
+                <option key={one} value={one}>
+                  {one}
+                </option>
               ))}
             </select>
-            <CaretDown size={10} weight="bold" aria-hidden className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-white/85" />
+            <CaretDown
+              size={10}
+              weight="bold"
+              aria-hidden
+              className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-white/85"
+            />
           </div>
 
-          <button
-            type="button"
-            onClick={onFirstCandle}
-            aria-label="Jump to first candle"
-            title="Jump to first candle"
-            className={`${CHIP} inline-flex items-center gap-1 @max-[860px]:w-[26px] @max-[860px]:justify-center @max-[860px]:px-0 ${OFF}`}
-          >
-            <ArrowLineLeft size={13} weight="bold" aria-hidden />
-            <span className="@max-[860px]:hidden">First</span>
-          </button>
-
+          {/* Chart Style dropdown */}
           <div className="relative">
             <button
               type="button"
-              onClick={() => setOpenMenu((now) => (now === "marks" ? null : "marks"))}
-              aria-expanded={openMenu === "marks"}
+              onClick={() => setOpenMenu((now) => (now === "style" ? null : "style"))}
+              aria-expanded={openMenu === "style"}
               aria-haspopup="menu"
-              title="Toggle trade markers"
-              className={`${CHIP} inline-flex items-center gap-0.5 ${anyMarks ? ON : OFF}`}
+              aria-label={`Chart style: ${activeStyleMeta.label}`}
+              title={`Chart style: ${activeStyleMeta.label}`}
+              className={`${CHIP} inline-flex items-center gap-0.5 ${openMenu === "style" ? ON : OFF}`}
             >
-              <span>Marks</span>
+              <ActiveStyleIcon size={14} weight="bold" aria-hidden />
               <CaretDown
-                size={10}
+                size={9}
                 weight="bold"
                 aria-hidden
-                className={`opacity-70 transition-transform ${openMenu === "marks" ? "rotate-180" : ""}`}
+                className={`opacity-65 transition-transform ${openMenu === "style" ? "rotate-180" : ""}`}
               />
             </button>
-            {openMenu === "marks" && (
-              <div role="menu" aria-label="Trade markers" className={`${MENU} left-0`}>
-                <div className="flex items-center justify-between px-2 py-1 text-[12px] text-white/50">
-                  <span>Trade markers</span>
-                  <button
-                    type="button"
-                    onClick={() => setAllMarks(!anyMarks)}
-                    className="font-medium text-white/65 transition-colors hover:text-white"
-                  >
-                    {anyMarks ? "Hide all" : "Show default"}
-                  </button>
-                </div>
+            {openMenu === "style" && (
+              <div role="menu" aria-label="Chart style" className={`${MENU} left-0 w-[178px]`}>
+                <div className="px-2 py-1 text-[11px] font-medium text-white/45">Chart style</div>
                 <div className="mt-0.5 flex flex-col gap-0.5">
-                  {MARK_ROWS.map(({ role, label, keyText, up, down }) => {
-                    const active = overlays.marks[role];
+                  {STYLE_OPTIONS.map(({ id, label, icon: Glyph }) => {
+                    const active = chartStyle === id;
                     return (
                       <button
-                        key={role}
+                        key={id}
                         type="button"
-                        role="menuitemcheckbox"
+                        role="menuitemradio"
                         aria-checked={active}
-                        onClick={() => toggleMarkRole(role)}
-                        className={`flex h-8 w-full items-center gap-2 rounded-[8px] px-2 text-left text-[13px] transition-colors ${active ? "text-white hover:bg-white/[0.08]" : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"}`}
+                        onClick={() => {
+                          choose({ chartStyle: id });
+                          setOpenMenu(null);
+                        }}
+                        className={`flex h-7 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] transition-colors ${
+                          active
+                            ? "bg-white/[0.08] text-white"
+                            : "text-white/60 hover:bg-white/[0.06] hover:text-white"
+                        }`}
                       >
-                        <span aria-hidden className="flex w-3.5 shrink-0 items-center justify-center gap-0.5">
-                          <span className="size-[6px] rounded-[2px]" style={{ backgroundColor: up }} />
-                          <span className="size-[6px] rounded-[2px]" style={{ backgroundColor: down }} />
-                        </span>
+                        <Glyph size={14} weight={active ? "bold" : "regular"} aria-hidden />
                         <span className="font-medium">{label}</span>
-                        <span className="ml-auto font-mono text-[11px] text-white/40">{keyText}</span>
-                        <span className="grid w-4 place-items-center text-white">
+                        <span className="ml-auto grid w-4 place-items-center text-accent">
                           {active && <Check size={13} weight="bold" aria-hidden />}
                         </span>
                       </button>
@@ -179,31 +288,176 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
             )}
           </div>
 
+          {/* fx Indicators dropdown — flat unified hairline style with crimson bottom indicator */}
           <div className="relative">
             <button
               type="button"
-              onClick={() => setOpenMenu((now) => (now === "lines" ? null : "lines"))}
-              aria-expanded={openMenu === "lines"}
+              onClick={() => setOpenMenu((now) => (now === "indicators" ? null : "indicators"))}
+              aria-expanded={openMenu === "indicators"}
               aria-haspopup="menu"
-              title="Toggle horizontal price lines"
-              className={`${CHIP} inline-flex items-center gap-0.5 ${anyLines ? ON : OFF}`}
+              title="Technical indicators"
+              className={`relative ${CHIP} inline-flex items-center gap-1 ${
+                openMenu === "indicators" ? ON : activeIndicatorsCount > 0 ? "text-white hover:bg-white/[0.06]" : OFF
+              }`}
             >
-              <span>Lines</span>
+              <span aria-hidden className="font-serif text-[12.5px] italic leading-none text-white/85">
+                fx
+              </span>
+              <span className="hidden @min-[860px]:inline">Indicators</span>
+              {activeIndicatorsCount > 0 && (
+                <span className="text-[10.5px] font-semibold tabular-nums text-accent">
+                  {activeIndicatorsCount}
+                </span>
+              )}
               <CaretDown
-                size={10}
+                size={9}
                 weight="bold"
                 aria-hidden
-                className={`opacity-70 transition-transform ${openMenu === "lines" ? "rotate-180" : ""}`}
+                className={`opacity-65 transition-transform ${openMenu === "indicators" ? "rotate-180" : ""}`}
+              />
+              {activeIndicatorsCount > 0 && (
+                <span
+                  aria-hidden
+                  className="absolute inset-x-1.5 bottom-0 h-[2px] rounded-full bg-blood"
+                />
+              )}
+            </button>
+            {openMenu === "indicators" && (
+              <div role="menu" aria-label="Technical indicators" className={`${MENU} left-0 w-[228px]`}>
+                <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-white/45">
+                  <span>Indicators</span>
+                  {activeIndicatorsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        choose({
+                          indicators: {
+                            ema9: false,
+                            ema20: false,
+                            ema50: false,
+                            vwap: false,
+                            bb: false,
+                          },
+                        })
+                      }
+                      className="text-white/60 transition-colors hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+                <div className="mt-0.5 flex flex-col gap-0.5">
+                  {INDICATOR_IDS.map((id) => {
+                    const meta = INDICATOR_META[id];
+                    const active = indicators[id];
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={active}
+                        title={meta.description}
+                        onClick={() => toggleIndicator(id)}
+                        className={`flex h-7 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] transition-colors ${
+                          active
+                            ? "text-white hover:bg-white/[0.08]"
+                            : "text-white/55 hover:bg-white/[0.06] hover:text-white/85"
+                        }`}
+                      >
+                        <span
+                          aria-hidden
+                          className="h-[2.5px] w-3.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: meta.color }}
+                        />
+                        <span className="font-medium">{meta.label}</span>
+                        <span className="ml-auto grid w-4 place-items-center text-white">
+                          {active && <Check size={13} weight="bold" aria-hidden />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Unified Display dropdown */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu((now) => (now === "display" ? null : "display"))}
+              aria-expanded={openMenu === "display"}
+              aria-haspopup="menu"
+              title="Display markers, price lines, and canvas layers"
+              className={`${CHIP} inline-flex items-center gap-1 ${
+                openMenu === "display" ? ON : OFF
+              }`}
+            >
+              <SlidersHorizontal size={13} weight="bold" aria-hidden className="@min-[720px]:hidden" />
+              <span className="hidden @min-[720px]:inline">Display</span>
+              <CaretDown
+                size={9}
+                weight="bold"
+                aria-hidden
+                className={`opacity-65 transition-transform ${openMenu === "display" ? "rotate-180" : ""}`}
               />
             </button>
-            {openMenu === "lines" && (
-              <div role="menu" aria-label="Horizontal price lines" className={`${MENU} -left-8 @min-[640px]:left-0`}>
-                <div className="flex items-center justify-between px-2 py-1 text-[12px] text-white/50">
+            {openMenu === "display" && (
+              <div
+                role="menu"
+                aria-label="Chart display options"
+                className={`${MENU} -left-10 w-[238px] @min-[640px]:left-0`}
+              >
+                {/* Trade Markers */}
+                <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-white/45">
+                  <span>Trade markers</span>
+                  <button
+                    type="button"
+                    onClick={() => setAllMarks(!anyMarks)}
+                    className="text-white/60 transition-colors hover:text-white"
+                  >
+                    {anyMarks ? "Hide all" : "Show default"}
+                  </button>
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  {MARK_ROWS.map(({ role, label, keyText, up, down }) => {
+                    const active = overlays.marks[role];
+                    return (
+                      <button
+                        key={role}
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={active}
+                        onClick={() => toggleMarkRole(role)}
+                        className={`flex h-7 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] transition-colors ${
+                          active
+                            ? "text-white hover:bg-white/[0.08]"
+                            : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"
+                        }`}
+                      >
+                        <span aria-hidden className="flex w-3.5 shrink-0 items-center justify-center gap-0.5">
+                          <span className="size-[6px] rounded-[2px]" style={{ backgroundColor: up }} />
+                          <span className="size-[6px] rounded-[2px]" style={{ backgroundColor: down }} />
+                        </span>
+                        <span className="font-medium">{label}</span>
+                        <span className="ml-auto font-mono text-[10.5px] text-white/40">{keyText}</span>
+                        <span className="grid w-4 place-items-center text-white">
+                          {active && <Check size={13} weight="bold" aria-hidden />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="my-1.5 h-px bg-white/10" />
+
+                {/* Price Lines */}
+                <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-white/45">
                   <span>Price lines</span>
                   <button
                     type="button"
                     onClick={() => setAllLines(!anyLines)}
-                    className="font-medium text-white/65 transition-colors hover:text-white"
+                    className="text-white/60 transition-colors hover:text-white"
                   >
                     {anyLines ? "Hide all" : "Show all"}
                   </button>
@@ -218,11 +472,15 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
                         role="menuitemcheckbox"
                         aria-checked={active}
                         onClick={() => toggleLineKind(kind)}
-                        className={`flex h-8 w-full items-center gap-2 rounded-[8px] px-2 text-left text-[13px] transition-colors ${active ? "text-white hover:bg-white/[0.08]" : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"}`}
+                        className={`flex h-7 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] transition-colors ${
+                          active
+                            ? "text-white hover:bg-white/[0.08]"
+                            : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"
+                        }`}
                       >
                         <span
                           aria-hidden
-                          className="w-4 shrink-0 border-t-2"
+                          className="w-3.5 shrink-0 border-t-2"
                           style={{ borderColor: color, borderStyle: style }}
                         />
                         <span className="font-medium">{label}</span>
@@ -233,28 +491,169 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
                     );
                   })}
                 </div>
+
+                <div className="my-1.5 h-px bg-white/10" />
+
+                {/* Canvas layers */}
+                <div className="px-2 py-0.5 text-[11px] font-medium text-white/45">Canvas</div>
+                <div className="mt-0.5 flex flex-col gap-0.5">
+                  <CanvasToggle
+                    label="Volume"
+                    checked={showVolume}
+                    onToggle={() => choose({ showVolume: !showVolume })}
+                  />
+                  <CanvasToggle
+                    label="Grid"
+                    checked={showGrid}
+                    onToggle={() => choose({ showGrid: !showGrid })}
+                  />
+                  <CanvasToggle
+                    label="Watermark"
+                    checked={showWatermark}
+                    onToggle={() => choose({ showWatermark: !showWatermark })}
+                  />
+                </div>
               </div>
             )}
           </div>
+
+          {/* Hide All overlays quick toggle — distinct label so it never reads as duplicate Eye icon */}
+          <button
+            type="button"
+            onClick={() => choose({ hideAll: !hideAll })}
+            aria-pressed={hideAll}
+            aria-label={hideAll ? "Show markers and overlays" : "Hide all markers and overlays"}
+            title={hideAll ? "Show all markers & lines" : "Hide all markers & lines"}
+            className={`${CHIP} inline-flex items-center gap-1 @max-[720px]:w-[26px] @max-[720px]:justify-center @max-[720px]:px-0 ${
+              hideAll ? "bg-white/[0.11] text-accent" : OFF
+            }`}
+          >
+            {hideAll ? (
+              <EyeSlash size={13} weight="bold" aria-hidden />
+            ) : (
+              <Eye size={13} weight="bold" aria-hidden />
+            )}
+            <span className="hidden @min-[720px]:inline">{hideAll ? "Show" : "Hide"}</span>
+          </button>
+
+          {/* First candle jump */}
+          <button
+            type="button"
+            onClick={onFirstCandle}
+            aria-label="Jump to first candle"
+            title="Jump to first candle"
+            className={`${CHIP} inline-flex items-center gap-1 @max-[940px]:w-[26px] @max-[940px]:justify-center @max-[940px]:px-0 ${OFF}`}
+          >
+            <ArrowLineLeft size={13} weight="bold" aria-hidden />
+            <span className="hidden @min-[940px]:inline">First</span>
+          </button>
+
+          {/* Price alerts toggle: shown on mobile (<640px where DrawRail is hidden) or when alerts exist */}
+          <button
+            type="button"
+            disabled={!drawing}
+            onClick={() => drawing?.setTool(alertToolActive ? "cursor" : "alert")}
+            aria-pressed={alertToolActive}
+            aria-label={alertCount > 0 ? `Price alerts (${alertCount} active)` : "Drop price alert on chart"}
+            title={alertToolActive ? "Click chart to place alert (Esc to cancel)" : "Drop price alert on chart"}
+            className={`${CHIP} relative items-center gap-1 disabled:pointer-events-none disabled:opacity-40 ${
+              alertCount > 0 || alertToolActive ? "inline-flex" : "inline-flex @min-[640px]:hidden"
+            } ${alertToolActive ? "bg-white/[0.11] text-white" : OFF}`}
+          >
+            <Bell
+              size={13}
+              weight={alertToolActive || alertCount > 0 ? "bold" : "regular"}
+              aria-hidden
+              className={alertToolActive ? "text-accent" : ""}
+            />
+            {alertCount > 0 && (
+              <span className="text-[10.5px] font-semibold tabular-nums text-accent">
+                {alertCount}
+              </span>
+            )}
+            {alertToolActive && (
+              <span
+                aria-hidden
+                className="absolute inset-x-1 bottom-0 h-[2px] rounded-full bg-blood"
+              />
+            )}
+          </button>
+
+          {/* Mobile clear-drawings button when drawings exist (DrawRail is hidden < 640px) */}
+          {drawingCount > 0 && (
+            <button
+              type="button"
+              disabled={!drawing}
+              onClick={() => drawing?.clearDrawings()}
+              aria-label="Clear all chart drawings"
+              title="Clear all drawings"
+              className={`${CHIP} inline-flex w-[26px] items-center justify-center px-0 text-white/65 hover:bg-[#2b070c] hover:text-accent @min-[640px]:hidden`}
+            >
+              <Trash size={13} weight="regular" aria-hidden />
+            </button>
+          )}
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-1 @max-[440px]:w-full @max-[440px]:justify-between">
-        <div className="flex items-center gap-1">
-          <Switch name="Shown as" at={what} of={[["cap", "MC"], ["price", "Price"]]} pick={(next) => choose({ what: next })} />
-          <Switch name="Currency" at={unit} of={[["usd", "USD"], ["sol", "SOL"]]} pick={(next) => choose({ unit: next })} />
+      {/* Right controls */}
+      <div className="flex shrink-0 items-center gap-1.5 @max-[440px]:w-full @max-[440px]:justify-between">
+        <div className="flex items-center gap-1.5">
+          <InlinePair
+            name="Currency"
+            value={unit}
+            options={[
+              ["usd", "USD"],
+              ["sol", "SOL"],
+            ]}
+            onPick={(next) => choose({ unit: next })}
+          />
+          <span aria-hidden className="h-3.5 w-px bg-white/10" />
+          <InlinePair
+            name="Display metric"
+            value={what}
+            options={[
+              ["cap", "MC"],
+              ["price", "Price"],
+            ]}
+            onPick={(next) => choose({ what: next })}
+          />
         </div>
+
         <div className="flex items-center gap-0.5">
+          <span aria-hidden className="mr-0.5 hidden h-3.5 w-px bg-white/10 @min-[640px]:block" />
+
           <button
             type="button"
-            onClick={() => choose({ log: !log })}
-            aria-pressed={log}
-            aria-label="Logarithmic scale"
-            title="Logarithmic scale"
-            className={`${CHIP} ${log ? ON : OFF}`}
+            disabled={!drawing || !canUndo}
+            onClick={() => drawing?.undoDrawing()}
+            aria-label="Undo drawing"
+            title="Undo drawing (Ctrl+Z)"
+            className={`${CHIP} hidden w-[24px] items-center justify-center px-0 disabled:pointer-events-none disabled:opacity-35 @min-[640px]:inline-flex ${OFF}`}
           >
-            Log
+            <ArrowUUpLeft size={13} weight="bold" aria-hidden />
           </button>
+          <button
+            type="button"
+            disabled={!drawing || !canRedo}
+            onClick={() => drawing?.redoDrawing()}
+            aria-label="Redo drawing"
+            title="Redo drawing (Ctrl+Shift+Z)"
+            className={`${CHIP} hidden w-[24px] items-center justify-center px-0 disabled:pointer-events-none disabled:opacity-35 @min-[640px]:inline-flex ${OFF}`}
+          >
+            <ArrowUUpRight size={13} weight="bold" aria-hidden />
+          </button>
+
+          <button
+            type="button"
+            disabled={!drawing}
+            onClick={onSnapshot}
+            aria-label="Download chart PNG snapshot"
+            title="Download PNG snapshot"
+            className={`${CHIP} grid w-[26px] place-items-center px-0 disabled:pointer-events-none disabled:opacity-40 ${OFF}`}
+          >
+            <Camera size={14} weight="regular" aria-hidden />
+          </button>
+
           <button
             type="button"
             onClick={onFull}
@@ -271,20 +670,76 @@ export function Bar({ choice, full, onFull, onFirstCandle, overlays }: BarProps)
   );
 }
 
-function Switch<T extends string>({ name, at, of, pick }: { name: string; at: T; of: [T, string][]; pick: (one: T) => void }) {
+function InlinePair<T extends string>({
+  name,
+  value,
+  options,
+  onPick,
+}: {
+  name: string;
+  value: T;
+  options: [[T, string], [T, string]];
+  onPick: (next: T) => void;
+}) {
+  const [[firstVal, firstLabel], [secondVal, secondLabel]] = options;
   return (
-    <div role="group" aria-label={name} className="flex rounded-[7px] border border-white/10">
-      {of.map(([one, text]) => (
-        <button
-          key={one}
-          type="button"
-          onClick={() => pick(one)}
-          aria-pressed={one === at}
-          className={`${CHIP} -my-px first:-ml-px last:-mr-px ${one === at ? ON : OFF}`}
-        >
-          {text}
-        </button>
-      ))}
+    <div
+      role="group"
+      aria-label={name}
+      className="inline-flex h-[26px] items-center text-[11.5px] font-semibold tabular-nums"
+    >
+      <button
+        type="button"
+        onClick={() => onPick(firstVal)}
+        aria-pressed={value === firstVal}
+        className={`rounded-[4px] px-1 py-0.5 transition-colors ${
+          value === firstVal ? "text-bone" : "text-white/45 hover:text-white/75"
+        }`}
+      >
+        {firstLabel}
+      </button>
+      <span aria-hidden className="select-none text-white/20">
+        /
+      </span>
+      <button
+        type="button"
+        onClick={() => onPick(secondVal)}
+        aria-pressed={value === secondVal}
+        className={`rounded-[4px] px-1 py-0.5 transition-colors ${
+          value === secondVal ? "text-bone" : "text-white/45 hover:text-white/75"
+        }`}
+      >
+        {secondLabel}
+      </button>
     </div>
+  );
+}
+
+function CanvasToggle({
+  label,
+  checked,
+  onToggle,
+}: {
+  label: string;
+  checked: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitemcheckbox"
+      aria-checked={checked}
+      onClick={onToggle}
+      className={`flex h-7 w-full items-center justify-between rounded-[7px] px-2 text-left text-[12.5px] transition-colors ${
+        checked
+          ? "text-white hover:bg-white/[0.08]"
+          : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"
+      }`}
+    >
+      <span className="font-medium">{label}</span>
+      <span className="grid w-4 place-items-center text-white">
+        {checked && <Check size={13} weight="bold" aria-hidden />}
+      </span>
+    </button>
   );
 }

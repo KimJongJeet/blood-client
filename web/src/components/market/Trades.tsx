@@ -20,7 +20,7 @@ const BLANK = Array.from({ length: 14 }, (_, i) => i);
 export type Kind = { side: "all" | "buys" | "sells"; least: number };
 export const EVERY: Kind = { side: "all", least: 0 };
 const SIDES = [["all", "All"], ["buys", "Buys"], ["sells", "Sells"]] as const;
-const SIZES = [[0, "Any size"], [100, "$100+"], [500, "$500+"], [1_000, "$1K+"], [10_000, "$10K+"]] as const;
+const SIZES = [[0, "Size"], [100, "$100+"], [500, "$500+"], [1_000, "$1K+"], [10_000, "$10K+"]] as const;
 
 /** Chooses between buys and sells, and how large they have to be. */
 export function Kinds({ kind, onKind }: { kind: Kind; onKind: (kind: Kind) => void }) {

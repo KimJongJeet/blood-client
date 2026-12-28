@@ -13,6 +13,8 @@ import type { ChartLine, ChartMarkEvent, Drawing, MarkRole } from "./draw";
 const CREATOR_POLL_MS = 30_000;
 /** Minimum USD size for whale markers when enabled. */
 const WHALE_MIN_USD = 1_000;
+/** Maximum slot delta from token birth for classifying early sniper wallets from forensics. */
+const SNIPER_MAX_SLOT_DELTA = 12;
 const STORAGE_KEY = "blood:chart:overlays";
 
 export type OverlayMarks = Record<MarkRole, boolean>;
@@ -27,7 +29,7 @@ export type OverlayPrefs = {
 };
 
 export const DEFAULT_OVERLAYS: OverlayPrefs = {
-  marks: { dev: true, mine: true, bundler: true, whale: false },
+  marks: { dev: true, mine: true, sniper: true, bundler: true, whale: false },
   lines: { myAvgBuy: true, topHolders: true, ath: true },
 };
 
@@ -42,6 +44,7 @@ function readStoredOverlays(): OverlayPrefs | null {
       marks: {
         dev: typeof raw.marks?.dev === "boolean" ? raw.marks.dev : DEFAULT_OVERLAYS.marks.dev,
         mine: typeof raw.marks?.mine === "boolean" ? raw.marks.mine : DEFAULT_OVERLAYS.marks.mine,
+        sniper: typeof raw.marks?.sniper === "boolean" ? raw.marks.sniper : DEFAULT_OVERLAYS.marks.sniper,
         bundler: typeof raw.marks?.bundler === "boolean" ? raw.marks.bundler : DEFAULT_OVERLAYS.marks.bundler,
         whale: typeof raw.marks?.whale === "boolean" ? raw.marks.whale : DEFAULT_OVERLAYS.marks.whale,
       },
@@ -82,7 +85,7 @@ export function setAllMarks(show: boolean) {
     ...current,
     marks: show
       ? { ...DEFAULT_OVERLAYS.marks }
-      : { dev: false, mine: false, bundler: false, whale: false },
+      : { dev: false, mine: false, sniper: false, bundler: false, whale: false },
   }));
 }
 
@@ -139,7 +142,7 @@ type OverlaysProps = {
   prefs: OverlayPrefs;
 };
 
-/** Drives chart trade markers (Dev, Mine, Bundlers, Whales) and horizontal price lines (Avg Buy/Sell, ATH). */
+/** Drives chart trade markers (Dev, Mine, Snipers, Bundlers, Whales) and horizontal price lines (Avg Buy/Sell, ATH). */
 export function Overlays({
   drawing,
   mint,
@@ -201,9 +204,23 @@ export function Overlays({
     return set;
   }, [safety?.forensics]);
 
+  const sniperWallets = useMemo(() => {
+    const set = new Set<string>();
+    const nodes = safety?.forensics?.nodes;
+    if (!nodes) return set;
+    for (const node of nodes) {
+      if (node.isHub) continue;
+      if (node.slotDelta !== null && node.slotDelta <= SNIPER_MAX_SLOT_DELTA) {
+        set.add(node.address);
+      }
+    }
+    return set;
+  }, [safety?.forensics?.nodes]);
+
   const events = useMemo<ChartMarkEvent[]>(() => {
     const out: ChartMarkEvent[] = [];
     const live = trades ?? [];
+    const tagged = new Set<string>();
 
     if (prefs.marks.dev && maker) {
       const devMap = new Map<string, Own>(knownDev.map((one) => [one.id, one]));
@@ -213,6 +230,7 @@ export function Overlays({
         }
       }
       for (const item of devMap.values()) {
+        tagged.add(item.id);
         out.push({ id: item.id, at: item.at, buy: item.buy, usd: item.usd, role: "dev" });
       }
     }
@@ -228,15 +246,31 @@ export function Overlays({
         }
       }
       for (const item of myMap.values()) {
+        tagged.add(item.id);
         out.push({ id: item.id, at: item.at, buy: item.buy, usd: item.usd, role: "mine" });
       }
     }
 
     if (prefs.marks.bundler && bundlerWallets.size > 0) {
       for (const trade of live) {
-        if (bundlerWallets.has(trade.trader)) {
-          out.push({ id: trade.id, at: trade.at, buy: trade.buy, usd: trade.usd, role: "bundler" });
-        }
+        if (!bundlerWallets.has(trade.trader)) continue;
+        if (tagged.has(trade.id)) continue;
+        tagged.add(trade.id);
+        out.push({ id: trade.id, at: trade.at, buy: trade.buy, usd: trade.usd, role: "bundler" });
+      }
+    }
+
+    if (prefs.marks.sniper) {
+      for (const trade of live) {
+        const isSniper = sniperWallets.has(trade.trader) || trade.marks?.includes("sniper") === true;
+        if (!isSniper) continue;
+        // Never duplicate a trade already covered by dev, mine, or bundler roles.
+        if (tagged.has(trade.id)) continue;
+        if (maker && trade.trader === maker) continue;
+        if (address && trade.trader === address) continue;
+        if (bundlerWallets.has(trade.trader)) continue;
+        tagged.add(trade.id);
+        out.push({ id: trade.id, at: trade.at, buy: trade.buy, usd: trade.usd, role: "sniper" });
       }
     }
 
@@ -244,15 +278,17 @@ export function Overlays({
       for (const trade of live) {
         if (trade.usd < WHALE_MIN_USD) continue;
         // Avoid stacking a redundant whale mark on trades already tagged by a specific active role.
+        if (tagged.has(trade.id)) continue;
         if (prefs.marks.dev && maker && trade.trader === maker) continue;
         if (prefs.marks.mine && address && trade.trader === address) continue;
         if (prefs.marks.bundler && bundlerWallets.has(trade.trader)) continue;
+        if (prefs.marks.sniper && (sniperWallets.has(trade.trader) || trade.marks?.includes("sniper"))) continue;
         out.push({ id: trade.id, at: trade.at, buy: trade.buy, usd: trade.usd, role: "whale" });
       }
     }
 
     return out;
-  }, [trades, knownDev, myHistory, maker, address, bundlerWallets, prefs.marks]);
+  }, [trades, knownDev, myHistory, maker, address, bundlerWallets, sniperWallets, prefs.marks]);
 
   useEffect(() => {
     drawing.setEvents(events);
