@@ -72,16 +72,7 @@
    "walletCategories": [
     "influencer"
    ],
-   "usernames": {
-    "pump": {
-     "username": "vein",
-     "avatarUrl": "https://static.datapi.jup.ag/images/kol-avatars/e1f6b84db833c71f70c085e49440d07061f80cf0b1761b9af569edcef63081d5.webp"
-    },
-    "twitter": {
-     "username": "veinvariance",
-     "avatarUrl": "https://static.datapi.jup.ag/images/kol-avatars/e1f6b84db833c71f70c085e49440d07061f80cf0b1761b9af569edcef63081d5.webp"
-    }
-   },
+   "usernames": {},
    "lastActiveTime": "2026-12-28T05:09:10.000Z"
   },
   {

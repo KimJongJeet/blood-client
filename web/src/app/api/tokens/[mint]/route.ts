@@ -6,7 +6,9 @@ export async function GET(_: Request, { params }: RouteContext<"/api/tokens/[min
   if (!ADDRESS.test(mint)) return refuse("This is no address.", 400);
   try {
     const token = (await facts([mint])).get(mint);
-    return token ? shared({ token }, 15) : refuse("There is no token at this address.", 404);
+    if (token) return shared({ token }, 15);
+    // Kept for a moment too: made-up addresses should not cost a question each.
+    return Response.json({ error: "There is no token at this address." }, { status: 404, headers: { "cache-control": "public, max-age=0, s-maxage=15" } });
   } catch {
     return refuse("The token cannot be read right now.", 502);
   }

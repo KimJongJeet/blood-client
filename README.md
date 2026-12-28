@@ -56,14 +56,14 @@ flowchart LR
   class V,F end_
 ```
 
-1. **Find the others.** The node asks an entrypoint where the network is, then learns every other node through gossip. It checks the signature of every record it is given.
+1. **Find the others.** The node asks an entrypoint where the network is, then learns every other node through gossip. It uses no record whose signature it has not checked.
 2. **Ask for the pieces.** A block travels in pieces called shreds. The node asks up to 400 nodes nearby for them, over the repair protocol.
 3. **Find out who made it.** No block says who its leader was. The node tries the keys it knows from gossip on the signature until one fits.
-4. **Refuse what is forged.** Every shred has to lead to a root which that leader signed. One changed bit and it never gets in.
-5. **Read it.** Entries, the hash chain, and every transaction, parsed as strictly as a validator does it.
+4. **Refuse what is forged.** Every shred has to lead to a root which that leader signed. Change one bit of the data and it never gets in.
+5. **Read it.** Entries, the hash chain, and every transaction, parsed strictly to its last byte.
 6. **Check every signature,** about 1,900 a second.
 
-If the network goes on without a block, the node takes it back.
+If the network goes on without a block, the node takes it back. [How the node works](docs/node.md) has all of it.
 
 ## What is in here
 
@@ -91,8 +91,7 @@ GitHub cannot count Blood yet, so its language bar only shows the site and the s
 You need Linux, or Windows with Ubuntu in WSL, [Node.js](https://nodejs.org) 24 or newer, `rsync`, and Blood 0.0.23:
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
-blood toolchain install 0.0.23 && blood toolchain default 0.0.23
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23
 ```
 
 Then:
@@ -109,8 +108,11 @@ That builds the node, starts it and opens the site on http://localhost:4710. No 
 |---|---|
 | `npm run play` | The node and the site |
 | `npm test` | The node's tests, on packets captured from mainnet |
-| `npm run amm test` | The AMM's tests |
 | `npm run amm build` | Turns the AMM into a Solana program |
+| `npm run amm test` | Builds it and tests it in a Solana in memory |
+| `npm run amm verify` | Checks that mainnet holds exactly the program that this code builds |
+
+The AMM also needs LLVM and Solana's platform tools: [what to install](docs/amm.md#build-it-yourself).
 
 The node's feed is plain JSON on http://127.0.0.1:4790/live.
 
@@ -135,10 +137,21 @@ Blood cannot build programs for Solana. So [`amm/build.mjs`](amm/build.mjs) take
 | AMM | Done |
 | Every block, live | Done |
 | Screener | Done |
-| Swaps from our node straight to the leader, without an RPC | In the works |
 | Replay: every transaction, so the node knows every price and balance | Next |
+| Swaps from our node straight to the leader, without an RPC | Next |
 | Turbine: shreds come in without asking | Later |
 | Vote | Later |
+
+## Read on
+
+| | |
+|---|---|
+| [How the node works](docs/node.md) | From the first packet to the last signature |
+| [The AMM](docs/amm.md) | Its instructions, its formulas, and how to check the one on mainnet |
+| [Notes](docs/notes.md) | What the live network taught us, and what to know before you write Blood |
+| [The site](docs/site.md) | How the screener and the drawings are made |
+| [Contributing](CONTRIBUTING.md) | Where to start, and what is welcome |
+| [Security](SECURITY.md) | How to report a hole |
 
 ## License
 

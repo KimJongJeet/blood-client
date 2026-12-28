@@ -343,7 +343,7 @@
   "symbol": "YO",
   "icon": "https://static.datapi.jup.ag/token-icons/607cb00932e8163912beb0abde8fa99189c026150e79a840eb0d02cd014f7293.webp",
   "decimals": 6,
-  "twitter": "https://x.com/Strawberriiisa/status/2137392579054284812?s=20",
+  "twitter": "https://x.com/somebody/status/1",
   "dev": "6DpSWpPGKHGEZer8vbWJe29nUcQUwGGdbPpiNxuwWfGP",
   "circSupply": 1000000000,
   "totalSupply": 1000000000,
@@ -360,7 +360,7 @@
    "iconReused": true
   },
   "primaryTwitter": {
-   "handle": "Strawberriiisa",
+   "handle": "somebody",
    "followerCount": 300,
    "followingCount": 69,
    "type": "user"

@@ -14,7 +14,7 @@ const MOST_NAMED = 20;
 const QUIET_MS = 15_000;
 
 export async function GET() {
-  const page = await readNode("/coins");
+  const page = await readNode("/coins", 2);
   if (!page) return refuse("The node cannot be reached right now.", 503);
   const { at: told, coins } = JSON.parse(page) as { at: number; coins: Launch[] };
   // The coins of such an answer still stand, but none of them is new any more, and nothing is known about the last minutes.

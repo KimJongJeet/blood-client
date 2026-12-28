@@ -3,6 +3,10 @@ import { fileURLToPath } from "node:url";
 
 export const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
+// WSL only hands on the variables that WSLENV names.
+const HANDED_ON = ["RPC_URL", "WALLET", "BLOOD_CLIENT_WORK", "LLVM_BIN", "SOLANA_LLVM_BIN", "SOLANA_BIN"];
+if (process.platform === "win32") process.env.WSLENV = [process.env.WSLENV, ...HANDED_ON.filter((name) => process.env[name])].filter(Boolean).join(":");
+
 /** The command and arguments that run a Bash line in Linux, with `$1` standing for the project folder. */
 export function linux(line) {
   if (process.platform !== "win32") return ["bash", ["-c", line, "bash", ROOT]];

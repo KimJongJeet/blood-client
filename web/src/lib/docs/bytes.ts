@@ -9,9 +9,6 @@ export function fromBase64(text: string): Uint8Array<ArrayBuffer> {
 
 export const hex = (bytes: ArrayLike<number>) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
-/** Pairs of digits with a space between them. */
-export const pairs = (bytes: ArrayLike<number>) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(" ");
-
 export function little(bytes: ArrayLike<number>): bigint {
   let sum = 0n;
   for (let i = bytes.length - 1; i >= 0; i--) sum = sum * 256n + BigInt(bytes[i]);

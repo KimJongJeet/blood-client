@@ -53,5 +53,3 @@ export function useNodeTape(mint: string): Tape | null | undefined {
   return tape;
 }
 
-/** Null while nothing is here, or when the node does not follow the coin. */
-export const useTape = (mint: string): Tape | null => useNodeTape(mint) ?? null;

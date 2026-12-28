@@ -3,6 +3,10 @@ Two pieces of this repository come from other projects, both under the MIT licen
 - `web/src/content/blood.tmLanguage.json`, the grammar that colours Blood code: https://github.com/anomalyco/blood, Copyright (c) 2026 Anomaly
 - The way from Blood to sBPF in `amm/build.mjs` and `amm/program.ld`: https://github.com/arihantbansal/blood-token, Copyright (c) 2026 arihantbansal
 
+The logos of wallets and tokens in `web/public/` belong to their owners and are not under this repository's license.
+
+The MIT license of the two pieces above:
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights

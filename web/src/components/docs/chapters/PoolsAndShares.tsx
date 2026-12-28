@@ -61,7 +61,7 @@ export function PoolsAndShares() {
           caption="A pool of SOL and USDC with a fee of 1%, right after one swap of 10 SOL. All numbers are little-endian."
         />
         <P>
-          There is no field for an owner, a pause or a new fee, because there is nothing that could change them. A fee is a whole number from 1 to {whole(FEE_MAX)}, so from 0.01% to 10%.
+          There is no field for an owner, a pause or a new fee, because no instruction could change them. A fee is a whole number from 1 to {whole(FEE_MAX)}, so from 0.01% to 10%.
         </P>
       </Part>
 

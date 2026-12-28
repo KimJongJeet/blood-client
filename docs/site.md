@@ -1,0 +1,131 @@
+# The site
+
+How [`web/`](../web) is built. It is a Next.js app with Tailwind CSS that shows what the node reads, and has the screener, the swap and the pools.
+
+![The front page: the bloody sea with the swap card](images/home.jpg)
+
+## Run it
+
+`npm run play` in the root folder starts the node and the site together. To work on the site alone:
+
+```sh
+npm --prefix web ci
+npm --prefix web run dev
+```
+
+It opens on http://localhost:4710 and reloads when you save. Without a node its figures show "…". `npm --prefix web test` runs the tests, `npm --prefix web run build` makes the production build.
+
+A build of `web/` needs `node/` beside it: `/source` cuts two functions out of `node/packet.blood` at build time, and stops the build if one of them is gone.
+
+## Settings
+
+All of them are optional. They go into `web/.env.local`, which git ignores. [`web/.env.example`](../web/.env.example) is the template.
+
+| Setting | What it is for |
+|---|---|
+| `NODE_URL` | The node to read, `http://127.0.0.1:4790` unless set |
+| `RPC_URL` | An RPC for wallets, pools and swaps |
+| `HELIUS_API_KEY` | A key of Helius, used when `RPC_URL` is not set |
+| `COIN` | Another coin to show in the place of the project's own, to try things out |
+| `HEART_URL` | The service behind `/bank`, which is not in this repository |
+
+Without an RPC everything about the node still works. Wallets, pools and swaps then answer with an error.
+
+## Pages
+
+| Page | What it shows | Where that comes from |
+|---|---|---|
+| `/` | The sea with the swap card, a tube for every slot, the nodes, the roadmap | Node, chain, market data |
+| `/verify` | The same tubes, one block with its check step by step, the last blocks by leader | Node |
+| `/nodes` | Every node, searchable | Node |
+| `/pulse` | One beat a second, as high as the packets of that second | Node |
+| `/clients` | Which client the network runs, a tube for each | Node |
+| `/reach` | A dot for every node, by round trip | Node |
+| `/record` | The last signed record, cut open byte by byte | Node |
+| `/screener`, `/screener/[mint]` | New coins on pump.fun, and a page for each | Node, market data |
+| `/pools`, `/pools/[address]` | The AMM's pools: open one, add and take out liquidity | Chain, and market data for names and prices |
+| `/bank` | Figures about the project's coin | The service at `HEART_URL`. Without it the page stays empty |
+| `/docs`, `/docs/[slug]` | Fourteen chapters, ten about the node and four about the AMM | `lib/docs/`, `components/docs/` |
+| `/source` | Two functions of the node | `node/packet.blood` |
+| `/roadmap` | What is done and what comes next | `lib/road.ts` |
+
+`lib/pages.ts` is the list behind the menus and the footer.
+
+## One reader of the feed
+
+[`lib/feed.ts`](../web/src/lib/feed.ts) reads the node's feed once for the whole page, however many components show something of it. They all call `useFeed()`.
+
+- It asks `/api/live` every second and `/api/nodes` every minute. New round trips come with the live answer in between and are put into the list.
+- It starts with the first component that watches and stops with the last. While the tab is hidden it asks nothing.
+- The node's answer has the last 32 blocks. The reader keeps 280, about a minute of them. If old and new ones do not meet, the page or the node slept, and only the new ones count.
+
+The screener has a reader of its own for the list of coins, and a coin's page one for its transactions. Both ask every two seconds.
+
+## API routes
+
+The browser never talks to the node or to the RPC. That keeps the RPC's key on the server, and a crowd of readers costs the node next to nothing: a CDN in front of the site may hand the same answer to everybody for the time in the last column.
+
+| Route | Why it exists | Kept for |
+|---|---|---|
+| `/api/live` | The state of the node: blocks, rates, round trips | 1 s |
+| `/api/nodes` | The list of nodes. It is long, so it has a route of its own | 10 s |
+| `/api/coins` | The new coins. The node sends up to 300; this passes on the newest 100 and up to 80 older ones, and cleans their names | 2 s |
+| `/api/coins/[mint]` | One coin and the last 60 transactions that name it | 2 s |
+| `/api/coin` | Whether the project's coin is out, and its price | 5 s, 2 s before it is out |
+| `/api/bank` | The figures for `/bank` | 5 s |
+| `/api/banner/[mint]` | Whether a coin has a banner of its own. pump.fun answers with a picture either way, so this compares it with the one for an address that no coin has | 1 hour, 2 minutes if there is none |
+| `/api/tokens` | The tokens that the swap card offers without a search | 20 s |
+| `/api/tokens/[mint]` | Name, decimals and price of one token. What the market data does not know is read from the mint | 15 s |
+| `/api/pools` | Every pool of the AMM, read from the chain | 5 s |
+| `/api/pools/[address]` | One pool, for whoever is trading in it | 1 s |
+| `/api/wallet/[address]` | What a wallet holds | Never |
+| `/api/blockhash` | A blockhash to sign with, and the rent of a new pool | Never |
+| `/api/send` | Sends a signed transaction. It only takes one that has a swap or a call of the AMM in it | Never |
+| `/api/tx/[signature]` | Whether a transaction is pending, done, or failed and why | Never |
+
+[`lib/node.ts`](../web/src/lib/node.ts) asks the node. It asks for `/live`, `/nodes` and `/coins` only as often as the table says, and keeps the last good answer of each, so a restart of the node does not empty the page. [`lib/rpc.ts`](../web/src/lib/rpc.ts) asks the chain.
+
+What a swap brings in one of our own pools is worked out in the browser. `lib/curve.ts` has the formulas of `amm/curve.blood`, so a change to one needs the same change in the other.
+
+## Pictures in large pixels
+
+The drawings are made of large pixels, and nothing in them is smoother than that: no blur, no glow, no round gradients. Most of them are a field of numbers that point into one palette.
+
+- [`lib/pixels.ts`](../web/src/lib/pixels.ts) has the palette, 14 inks from black over blood to bone, and `Field`, one byte for every pixel. `mix` picks between two neighbouring inks with an ordered 4 by 4 dither. `noise` gives the same number for the same input, so a scene is laid out the same way after every reload.
+- [`lib/use-pixels.ts`](../web/src/lib/use-pixels.ts) paints a field into a canvas that has exactly as many pixels as the field, and CSS stretches it. It only paints while the canvas is on screen, and once a second for readers who ask for less motion.
+- [`lib/shore.ts`](../web/src/lib/shore.ts) is the sea on the front page. What stands still is painted once, and every frame starts from a copy of it. What moves is the network: a drop falls for every block that passed, and a star flares up when its node answers.
+- [`lib/night.ts`](../web/src/lib/night.ts) is the same night at the top of the other pages.
+- [`lib/rack.ts`](../web/src/lib/rack.ts) is the row of tubes, one for every slot and four to a leader. It fills rectangles with the same inks, straight on its canvas.
+
+Small pictures such as the heart are written down as text in `lib/art.ts`, a character for every pixel.
+
+The rack moves as fast as the chain. A tube's place follows from its slot number, and the speed from a line through the last 32 blocks. It plays about three seconds behind the slowest of them, so it knows what comes next and never has to jump back. A tube is full at 1,100 shreds. It gets its white top when every signature held. A dashed one is a slot without a block, or one whose block the node did not read. The rack stands still under the pointer, so that you can read a tube.
+
+## Where the screener's numbers come from
+
+The node finds these by itself, in the blocks:
+
+- new coins on pump.fun: name, symbol, creator, slot, and when the block was made
+- how many transactions named a coin, in all and in steps of three seconds over the last two minutes
+- how many different wallets signed those, up to 5,000
+- the last 60 of them, each marked as create, buy, sell or other
+
+It follows 2,000 coins. A "buy" is one that was sent. The node does not run transactions yet, so it cannot say whether it went through.
+
+Price, volume, holders and trades still come from outside, from public market data. The visitor's browser asks for them directly, and they do not pass through our server. They are to be replaced by the node's own numbers once it has replay. Until then, do not present one of them as something the node read. If you add a figure, make sure the reader can tell which of the two it is.
+
+## The screener's own address
+
+A host that starts with `screener.` shows the screener at `/` and a coin at `/<address>`. All other pages lead back to the main site. At home that is http://screener.localhost:4710. [`proxy.ts`](../web/src/proxy.ts) does the routing. In a component that also shows up on the screener, link with `Way` instead of `Link`, and the links lead to the right host.
+
+`proxy.ts` also answers the preview bots of chat apps and social networks. They get `public/og.jpg` and nothing else, so a shared link shows only the picture.
+
+## Keep the docs pages true
+
+The chapters under `/docs` quote the source and name its constants. After a change in `node/` or `amm/`, run this from the root folder:
+
+```sh
+node web/src/lib/docs/check.mjs
+```
+
+It lists every quote and every number that no longer matches.

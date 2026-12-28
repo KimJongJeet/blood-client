@@ -23,7 +23,8 @@ interface Listed {
   usdPrice?: number | null;
 }
 
-const known = new Map<string, { token: Token; at: number }>();
+/** `null` stands for an address that is no token. */
+const known = new Map<string, { token: Token | null; at: number }>();
 
 /** Only pictures that come over https from a named host: they are shown as they are. */
 const picture = (url: unknown) => (typeof url === "string" && /^https:\/\/[^\s"'<>]+$/.test(url) && url.length < 600 ? url : null);
@@ -87,9 +88,13 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
     } catch {
       // The chain still knows the decimals, and what was known before stands.
     }
-    const strangers = old.filter((mint) => !known.has(mint));
+    const strangers = old.filter((mint) => !known.get(mint)?.token);
     if (strangers.length) for (const token of await fromChain(strangers)) learn(token);
+    for (const mint of strangers) if (!known.get(mint)?.token) known.set(mint, { token: null, at: now });
     if (known.size > MOST) for (const mint of [...known.keys()].slice(0, known.size - MOST)) known.delete(mint);
   }
-  return new Map(mints.flatMap((mint) => (known.has(mint) ? [[mint, known.get(mint)!.token] as const] : [])));
+  return new Map(mints.flatMap((mint) => {
+    const token = known.get(mint)?.token;
+    return token ? [[mint, token] as const] : [];
+  }));
 }

@@ -6,7 +6,7 @@ export const STEPS: { name: string; says: string; done?: boolean }[] = [
   { name: "Verification", says: "Verifies every signature in a block.", done: true },
   { name: "AMM", says: "Swap and pools, written in Blood.", done: true },
   { name: "Every block", says: "Reads the whole chain live, without an RPC.", done: true },
-  { name: "Screener", says: "New coins and trades, straight from the blocks.", done: true },
+  { name: "Screener", says: "New coins, straight from the blocks.", done: true },
   { name: "Replay", says: "Runs every transaction, so it knows every price and balance." },
   { name: "RPC-free DEX", says: "Your swap goes from our node straight to the leader." },
   { name: "Turbine", says: "Shreds come in without asking for them." },

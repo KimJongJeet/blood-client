@@ -59,13 +59,13 @@ async function pool(a: MintOf, b: MintOf, amountA: bigint, amountB: bigint, fee:
   console.log("pool", at.publicKey.toBase58());
 }
 
-const [plasma, vein] = [await coin("Plasma", "PLASMA", 10n ** 15n), await coin("Vein", "VEIN", 10n ** 15n)];
-await pool(SOL, plasma, 800n * 10n ** 9n, 180n * 10n ** 12n, 100);
+const [clot, vein] = [await coin("Clot", "CLOT", 10n ** 15n), await coin("Vein", "VEIN", 10n ** 15n)];
+await pool(SOL, clot, 800n * 10n ** 9n, 180n * 10n ** 12n, 100);
 await pool(SOL, vein, 95n * 10n ** 9n, 60n * 10n ** 12n, 200);
-await pool(plasma, vein, 20n * 10n ** 12n, 45n * 10n ** 12n, 30);
+await pool(clot, vein, 20n * 10n ** 12n, 45n * 10n ** 12n, 30);
 if (process.env.WALLET) {
   const to = new PublicKey(process.env.WALLET);
   await airdrop(to, 12);
-  await send([plasma, vein].flatMap((of) => [makeAccount(me, to, of), createMintToInstruction(of.mint, accountOf(to, of), me, 2_500_000n * 10n ** 6n, [], TOKEN_2022)]));
+  await send([clot, vein].flatMap((of) => [makeAccount(me, to, of), createMintToInstruction(of.mint, accountOf(to, of), me, 2_500_000n * 10n ** 6n, [], TOKEN_2022)]));
 }
 console.log("coins", plasma.mint.toBase58(), vein.mint.toBase58());

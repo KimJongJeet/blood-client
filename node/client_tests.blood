@@ -137,7 +137,7 @@ test "we never send into private networks" {
     for text in ["10.0.0.1:8001", "127.0.0.1:8001", "192.168.1.1:8001", "172.16.0.1:8001", "169.254.1.1:8001", "100.64.0.1:8001", "224.0.0.1:8001", "0.0.0.0:8001", "8.8.8.8:53", "[::1]:8001"] {
         assert !is_public(std.sys.SocketAddr.parse(text)?)
     }
-    assert is_public(std.sys.SocketAddr.parse("145.40.93.1:8001")?)
+    assert is_public(std.sys.SocketAddr.parse("203.0.113.9:8001")?)
 }
 
 test "one node cannot invent the slot" {

@@ -7,7 +7,7 @@ import type { Coin } from "@/lib/coin";
 
 export const dynamic = "force-dynamic";
 
-/** Another address only for a rehearsal on this computer. */
+/** The page can be tried out with another coin. */
 const MINT = process.env.COIN ?? COIN;
 const HEART_URL = process.env.HEART_URL ?? "http://127.0.0.1:4780";
 /** Milliseconds between two looks. Jupiter answers 30 requests a minute to those who bring no key. */

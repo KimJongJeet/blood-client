@@ -10,7 +10,7 @@ pub struct Signed {
     to: u64
 }
 
-/// Reads one transaction and adds its signatures to `out`. Refuses what a validator refuses.
+/// Reads one transaction and adds its signatures to `out`. Refuses whatever does not read as one.
 pub fn read_transaction(mut r: std.bytes.Reader, mut out: Vec<Signed>) -> Option<()> {
     let from = r.pos()
     let first = r.u8()?
