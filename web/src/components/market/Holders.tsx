@@ -14,7 +14,7 @@ import { Look, Wallet } from "./parts";
 import { useWalletInspector, WalletTrigger } from "./WalletHoverCard";
 
 const COLUMNS =
-  "grid items-center gap-x-2 px-3 sm:gap-x-3 sm:px-4 grid-cols-[24px_minmax(0,1fr)_56px_62px_34px] md:grid-cols-[36px_minmax(0,1.75fr)_64px_minmax(0,.65fr)_78px_78px_84px_66px_34px]";
+  "grid items-center gap-x-2 px-3 sm:gap-x-2.5 grid-cols-[24px_minmax(0,1fr)_54px_62px_28px] md:grid-cols-[30px_minmax(0,1.8fr)_60px_minmax(0,.6fr)_76px_76px_80px_64px_28px]";
 const BLANK = Array.from({ length: 12 }, (_, i) => i);
 
 /** The largest wallets that hold the coin, enriched with vector forensic role marks and hover inspector cards. */
@@ -62,7 +62,7 @@ export function Holders({
     <div className="relative min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]">
       <Spread holders={holders} />
       <div
-        className={`${COLUMNS} sticky top-0 z-10 h-10 border-y border-white/10 bg-[#161618] text-[14px] text-white/60`}
+        className={`${COLUMNS} sticky top-0 z-10 h-8 border-b border-white/10 bg-[#161618] text-[12px] font-medium text-white/55`}
       >
         <span>#</span>
         <span>Wallet</span>
@@ -102,13 +102,13 @@ export function Holders({
               return (
                 <li
                   key={address}
-                  className={`${COLUMNS} h-10 border-b border-white/[0.06] text-[15px] tabular-nums transition-colors hover:bg-white/[0.05]`}
+                  className={`${COLUMNS} h-[33px] border-b border-white/[0.06] text-[13px] tabular-nums transition-colors hover:bg-white/[0.05]`}
                 >
-                  <span className="text-white/50">{i + 1}</span>
+                  <span className="text-[12px] text-white/45">{i + 1}</span>
                   <WalletTrigger
                     address={address}
                     feedMarks={feedMarks}
-                    className="flex min-w-0 items-center gap-2"
+                    className="flex min-w-0 items-center gap-1.5 [&_button]:h-[28px] [&_button]:rounded-[6px] [&_button]:text-[13px] [&_span]:text-[12px]"
                   >
                     <Wallet
                       address={address}
@@ -120,13 +120,15 @@ export function Holders({
                     {roles.length > 0 && <WalletRoleIcons roles={roles} max={4} size={14} />}
                   </WalletTrigger>
                   <span className="text-right font-semibold">{percent(share, false)}</span>
-                  <span aria-hidden className="h-[6px] bg-white/[0.07] max-md:hidden">
+                  <span aria-hidden className="h-[5px] bg-white/[0.07] max-md:hidden">
                     <span
                       className="block h-full bg-blood"
                       style={{ width: `${((share ?? 0) / most) * 100}%` }}
                     />
                   </span>
-                  <span className="truncate text-right max-md:hidden">{amount(held)}</span>
+                  <span className="truncate text-right text-white/85 max-md:hidden">
+                    {amount(held)}
+                  </span>
                   <span className="truncate text-right text-white/75">
                     {dollars(market?.price == null ? null : held * market.price)}
                   </span>
@@ -140,16 +142,18 @@ export function Holders({
                   <span className="truncate text-right text-white/65 max-md:hidden">
                     {sol == null || name ? "-" : amount(sol)}
                   </span>
-                  <Look at={address} />
+                  <span className="flex justify-end [&_a]:size-7 [&_a]:rounded-[6px]">
+                    <Look at={address} />
+                  </span>
                 </li>
               );
             })
           : BLANK.map((i) => (
               <li
                 key={i}
-                className={`${COLUMNS} h-10 border-b border-white/[0.06] text-[15px] text-white/25`}
+                className={`${COLUMNS} h-[33px] border-b border-white/[0.06] text-[13px] tabular-nums text-white/25`}
               >
-                <span>{i + 1}</span>
+                <span className="text-[12px]">{i + 1}</span>
                 <span>-</span>
                 <span className="text-right">-</span>
                 <span className="max-md:hidden" />
@@ -162,7 +166,7 @@ export function Holders({
             ))}
       </ol>
       {holders && !holders.length && (
-        <p className="px-6 py-14 text-center text-[16px] text-white/65">Nobody holds it yet.</p>
+        <p className="px-6 py-10 text-center text-[14px] text-white/60">Nobody holds it yet.</p>
       )}
     </div>
   );
@@ -179,23 +183,23 @@ function Spread({ holders }: { holders: Holder[] | null }) {
   const named: [name: string, share: number, ink: string][] = [
     ["Pools", sum(pools), INK[5]],
     ["Top 10", sum(wallets.slice(0, 10)), INK[7]],
-    ["11 to 50", sum(wallets.slice(10, 50)), INK[9]],
-    ["51 to 100", sum(wallets.slice(50)), INK[10]],
+    ["11–50", sum(wallets.slice(10, 50)), INK[9]],
+    ["51–100", sum(wallets.slice(50)), INK[10]],
   ];
   const parts: typeof named = [
     ...named,
-    ["Everyone else", Math.max(100 - named.reduce((all, [, share]) => all + share, 0), 0), INK[12]],
+    ["Other", Math.max(100 - named.reduce((all, [, share]) => all + share, 0), 0), INK[12]],
   ];
   return (
-    <div className="px-3 pb-3.5 pt-3.5 sm:px-4">
-      <div aria-hidden className="flex h-[14px] gap-[3px]">
+    <div className="border-b border-white/10 bg-white/[0.015] px-3 py-2">
+      <div aria-hidden className="flex h-[7px] gap-[2px]">
         {known ? (
           parts.map(
             ([name, share, ink]) =>
               share > 0.05 && (
                 <span
                   key={name}
-                  className="min-w-[3px] transition-[flex-grow] duration-500"
+                  className="min-w-[2px] transition-[flex-grow] duration-500"
                   style={{ flexGrow: share, flexBasis: 0, background: ink }}
                 />
               ),
@@ -204,14 +208,14 @@ function Spread({ holders }: { holders: Holder[] | null }) {
           <span className="flex-1 bg-white/10" />
         )}
       </div>
-      <dl className="mt-2.5 flex flex-wrap gap-x-6 gap-y-1.5 text-[14px]">
+      <dl className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11.5px] leading-[1.25]">
         {parts.map(([name, share, ink]) => (
-          <div key={name} className="flex items-center gap-2">
-            <dt className="flex items-center gap-2 text-white/60">
-              <span aria-hidden className="size-[10px]" style={{ background: ink }} />
+          <div key={name} className="flex items-center gap-1.5">
+            <dt className="flex items-center gap-1.5 text-white/55">
+              <span aria-hidden className="size-[7px] shrink-0" style={{ background: ink }} />
               {name}
             </dt>
-            <dd className="font-semibold tabular-nums">
+            <dd className="font-semibold tabular-nums text-white/90">
               {known ? percent(share, false) : <span className="font-normal text-white/35">-</span>}
             </dd>
           </div>

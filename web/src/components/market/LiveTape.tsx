@@ -1,18 +1,19 @@
 "use client";
 
-import { ArrowUp } from "@phosphor-icons/react";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowUp, CaretDown, Funnel, X } from "@phosphor-icons/react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ForensicsCluster, ForensicsNode } from "@/lib/forensics-read";
 import { short } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import { type Trade, type Trades as TradesPage, useTradesOf } from "@/lib/trades";
-import { resolveWalletRoles } from "@/lib/wallet-roles";
+import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
 import { SolMark } from "../icons/BrandIcons";
 import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import styles from "./market.module.css";
-import { Price, useNow } from "./parts";
+import { Look, Price, useNow } from "./parts";
+import { EVERY, type Kind } from "./Trades";
 import { useWalletInspector, WalletTrigger } from "./WalletHoverCard";
 
 type TapeFilter = "all" | "mine" | "dev" | "bundlers" | "whales";
@@ -24,6 +25,20 @@ const FILTERS: readonly [id: TapeFilter, label: string][] = [
   ["dev", "Dev"],
   ["bundlers", "Bundlers"],
   ["whales", "Whales"],
+];
+
+const SIDES: readonly [side: Kind["side"], label: string][] = [
+  ["all", "All"],
+  ["buys", "Buys"],
+  ["sells", "Sells"],
+];
+
+const SIZES: readonly [least: number, label: string][] = [
+  [0, "Size"],
+  [100, "$100+"],
+  [500, "$500+"],
+  [1_000, "$1K+"],
+  [10_000, "$10K+"],
 ];
 
 const COLUMNS =
@@ -57,6 +72,10 @@ export function LiveTape({
   safety,
   myWallet,
   onPickWallet,
+  who = null,
+  onWho,
+  kind,
+  onKind,
 }: {
   mint: string;
   page: TradesPage;
@@ -65,25 +84,47 @@ export function LiveTape({
   safety: SafetyReport | null;
   myWallet: string | null;
   onPickWallet: (wallet: string) => void;
+  who?: string | null;
+  onWho?: (wallet: string | null) => void;
+  kind?: Kind;
+  onKind?: (kind: Kind) => void;
 }) {
   const now = useNow();
   const [filter, setFilter] = useState<TapeFilter>("all");
   const [unit, setUnit] = useState<AmountUnit>("sol");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [localKind, setLocalKind] = useState<Kind>(EVERY);
   const [over, setOver] = useState(false);
   const [down, setDown] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const top = useRef<string | null>(null);
   const seen = useRef(new Map<string, number>());
 
+  useEffect(() => {
+    setLocalKind(EVERY);
+  }, [mint]);
+
+  const activeWho = who ?? null;
+  const activeKind = kind ?? localKind;
+  const hasKindFilter = activeKind.side !== "all" || activeKind.least > 0;
+  const setKind = useCallback(
+    (next: Kind) => {
+      if (onKind) onKind(next);
+      else setLocalKind(next);
+    },
+    [onKind],
+  );
+
   const activeFilter: TapeFilter = filter === "mine" && !myWallet ? "all" : filter;
 
-  // When filtering specifically by own wallet or creator, also pull that wallet's history so older trades appear.
+  // In-place wallet focus takes priority over preset filter tabs; otherwise pull history for Mine/Dev.
   const focusedWallet =
-    activeFilter === "mine"
+    activeWho ??
+    (activeFilter === "mine"
       ? myWallet
       : activeFilter === "dev"
         ? (market?.maker ?? null)
-        : null;
+        : null);
   const focusedTrades = useTradesOf(mint, focusedWallet);
 
   const inspector = useWalletInspector();
@@ -118,9 +159,9 @@ export function LiveTape({
     return set;
   }, [safety]);
 
-  const trades = useMemo(() => {
+  const baseTrades = useMemo(() => {
     if (!all) return null;
-    if (activeFilter === "mine" || activeFilter === "dev") {
+    if (activeWho || activeFilter === "mine" || activeFilter === "dev") {
       if (!focusedWallet) return [];
       const merged = new Map<string, Trade>();
       for (const trade of focusedTrades ?? []) merged.set(trade.id, trade);
@@ -137,9 +178,19 @@ export function LiveTape({
       return all.filter((trade) => trade.usd >= WHALE_FILTER_USD);
     }
     return all;
-  }, [all, activeFilter, focusedWallet, focusedTrades, bundlers]);
+  }, [all, activeWho, activeFilter, focusedWallet, focusedTrades, bundlers]);
 
-  const scopeKey = `${mint}:${activeFilter}`;
+  const trades = useMemo(() => {
+    if (!baseTrades) return null;
+    if (activeKind.side === "all" && activeKind.least <= 0) return baseTrades;
+    return baseTrades.filter(
+      ({ buy, usd }) =>
+        usd >= activeKind.least &&
+        (activeKind.side === "all" || buy === (activeKind.side === "buys")),
+    );
+  }, [baseTrades, activeKind]);
+
+  const scopeKey = `${mint}:${activeWho ?? activeFilter}:${activeKind.side}:${activeKind.least}`;
   const scopeRef = useRef(scopeKey);
   const scopeChanged = scopeRef.current !== scopeKey;
 
@@ -174,28 +225,104 @@ export function LiveTape({
     box.current?.scrollTo({ top: 0 });
   };
 
+  const handlePickTrader = useCallback(
+    (trader: string) => {
+      if (activeWho === trader) {
+        onWho?.(null);
+      } else {
+        onPickWallet(trader);
+      }
+      box.current?.scrollTo({ top: 0 });
+    },
+    [activeWho, onWho, onPickWallet],
+  );
+
   const supply = market?.supply && market.supply > 0 ? market.supply : null;
   const maker = market?.maker ?? inspector?.maker ?? null;
   const resolvedMyWallet = myWallet ?? inspector?.myWallet ?? null;
 
-  const emptyMessage =
-    activeFilter === "mine"
-      ? focusedTrades
-        ? "No trades from your wallet yet."
-        : "Loading wallet trades."
+  const whoFeedMarks = useMemo(() => {
+    if (!activeWho || !baseTrades?.length) return undefined;
+    const found = new Set<string>();
+    for (const trade of baseTrades) {
+      if (trade.marks) {
+        for (const mark of trade.marks) found.add(mark);
+      }
+    }
+    return found.size ? [...found] : undefined;
+  }, [activeWho, baseTrades]);
+
+  const whoRoles = useMemo(() => {
+    if (!activeWho) return [] as WalletRoleBadge[];
+    const node = nodeByAddress?.get(activeWho) ?? null;
+    const cluster =
+      node?.clusterId != null ? (clusterById?.get(node.clusterId) ?? null) : null;
+    const clusterNumber =
+      node?.clusterId != null
+        ? (clusterNumberById?.get(node.clusterId) ?? node.clusterId + 1)
+        : null;
+    return resolveWalletRoles({
+      address: activeWho,
+      myWallet: resolvedMyWallet,
+      maker,
+      node,
+      cluster,
+      clusterNumber,
+      feedMarks: whoFeedMarks,
+    });
+  }, [
+    activeWho,
+    nodeByAddress,
+    clusterById,
+    clusterNumberById,
+    resolvedMyWallet,
+    maker,
+    whoFeedMarks,
+  ]);
+
+  const { boughtSum, soldSum } = useMemo(() => {
+    let bought = 0;
+    let sold = 0;
+    for (const trade of rows ?? []) {
+      if (trade.buy) bought += trade.usd;
+      else sold += trade.usd;
+    }
+    return { boughtSum: bought, soldSum: sold };
+  }, [rows]);
+
+  const emptyMessage = activeWho
+    ? !focusedTrades
+      ? "Loading wallet trades."
+      : hasKindFilter
+        ? "No matching trades for this wallet."
+        : "No trades seen for this wallet."
+    : activeFilter === "mine"
+      ? !focusedTrades
+        ? "Loading wallet trades."
+        : hasKindFilter
+          ? "No matching trades from your wallet."
+          : "No trades from your wallet yet."
       : activeFilter === "dev"
         ? !maker
           ? "Creator wallet unknown."
-          : focusedTrades
-            ? "No creator trades seen."
-            : "Loading creator trades."
+          : !focusedTrades
+            ? "Loading creator trades."
+            : hasKindFilter
+              ? "No matching creator trades."
+              : "No creator trades seen."
         : activeFilter === "bundlers"
-          ? safety
-            ? "No bundler trades seen."
-            : "Checking bundlers."
+          ? !safety
+            ? "Checking bundlers."
+            : hasKindFilter
+              ? "No matching bundler trades."
+              : "No bundler trades seen."
           : activeFilter === "whales"
-            ? "No $500+ trades yet."
-            : "No trades yet.";
+            ? hasKindFilter
+              ? "No matching whale trades."
+              : "No $500+ trades yet."
+            : hasKindFilter
+              ? "No matching trades yet."
+              : "No trades yet.";
 
   return (
     <section
@@ -203,7 +330,7 @@ export function LiveTape({
       data-inspector-rail="left"
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-panel"
     >
-      {/* Compact top filter bar + SOL/USD amount unit toggle (36px exact height to align with Chart toolbar) */}
+      {/* Compact top filter bar + side/size funnel + SOL/USD amount toggle (36px exact height to align with Chart toolbar) */}
       <div className="flex h-[36px] shrink-0 items-center justify-between gap-1 border-b border-white/10 px-1.5">
         <div
           role="group"
@@ -212,7 +339,7 @@ export function LiveTape({
         >
           {FILTERS.map(([id, label]) => {
             const disabled = id === "mine" && !myWallet;
-            const active = activeFilter === id;
+            const active = !activeWho && activeFilter === id;
             return (
               <button
                 key={id}
@@ -220,12 +347,15 @@ export function LiveTape({
                 disabled={disabled}
                 aria-pressed={active}
                 title={disabled ? "Connect wallet to view your trades" : undefined}
-                onClick={() => setFilter(id)}
-                className={`relative h-[24px] shrink-0 rounded-[5px] px-1.5 text-[11px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+                onClick={() => {
+                  setFilter(id);
+                  if (activeWho) onWho?.(null);
+                }}
+                className={`relative h-[24px] shrink-0 rounded-[5px] px-1 text-[10.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
                   active
                     ? "bg-white/[0.09] text-white"
                     : disabled
-                      ? "cursor-not-allowed text-white/25"
+                      ? "cursor-not-allowed text-white/40"
                       : "text-white/60 hover:bg-white/[0.07] hover:text-white"
                 }`}
               >
@@ -238,16 +368,137 @@ export function LiveTape({
           })}
         </div>
 
-        <button
-          type="button"
-          onClick={() => setUnit((current) => (current === "sol" ? "usd" : "sol"))}
-          aria-label={`Showing amounts in ${unit.toUpperCase()}. Switch to ${unit === "sol" ? "USD" : "SOL"}`}
-          title={unit === "sol" ? "Showing SOL (click for USD)" : "Showing USD (click for SOL)"}
-          className="inline-flex h-[24px] w-[26px] shrink-0 items-center justify-center rounded-[5px] border border-white/15 bg-white/[0.04] text-[11.5px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white"
-        >
-          {unit === "sol" ? <SolMark size={12} /> : "$"}
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setFilterOpen((open) => !open)}
+            aria-expanded={filterOpen}
+            aria-label={
+              hasKindFilter
+                ? "Side and size filters active. Toggle filter controls"
+                : "Toggle side and size filters"
+            }
+            title="Filter by side and minimum trade size"
+            className={`inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] border transition-colors focus-visible:-outline-offset-2 ${
+              hasKindFilter || filterOpen
+                ? "border-accent/60 bg-[#2b070c] text-accent hover:border-accent"
+                : "border-white/15 bg-white/[0.04] text-white/70 hover:border-white/30 hover:text-white"
+            }`}
+          >
+            <Funnel size={12} weight="bold" aria-hidden />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setUnit((current) => (current === "sol" ? "usd" : "sol"))}
+            aria-label={`Showing amounts in ${unit.toUpperCase()}. Switch to ${unit === "sol" ? "USD" : "SOL"}`}
+            title={unit === "sol" ? "Showing SOL (click for USD)" : "Showing USD (click for SOL)"}
+            className="inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] border border-white/15 bg-white/[0.04] text-[11px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white focus-visible:-outline-offset-2"
+          >
+            {unit === "sol" ? <SolMark size={12} /> : "$"}
+          </button>
+        </div>
       </div>
+
+      {/* Compact inline side & minimum size filter drawer */}
+      {filterOpen && (
+        <div
+          role="region"
+          aria-label="Trade side and minimum size filters"
+          className="flex h-[32px] shrink-0 items-center justify-between gap-1 border-b border-white/10 bg-[#141417] px-2 py-1"
+        >
+          <div
+            role="group"
+            aria-label="Trade side"
+            className="flex items-center overflow-hidden rounded-[5px] border border-white/10 bg-white/[0.04]"
+          >
+            {SIDES.map(([side, label]) => {
+              const active = activeKind.side === side;
+              const activeTone =
+                side === "buys"
+                  ? "bg-up/20 text-up"
+                  : side === "sells"
+                    ? "bg-down/20 text-down"
+                    : "bg-white/[0.15] text-white";
+              return (
+                <button
+                  key={side}
+                  type="button"
+                  onClick={() => setKind({ ...activeKind, side })}
+                  aria-pressed={active}
+                  className={`h-[22px] px-1.5 text-[11px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+                    active ? activeTone : "text-white/60 hover:text-white"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+
+          <span className="relative shrink-0">
+            <select
+              aria-label="Minimum trade size"
+              value={activeKind.least}
+              onChange={(event) => setKind({ ...activeKind, least: Number(event.target.value) })}
+              className={`h-[22px] cursor-pointer appearance-none rounded-[5px] border pl-2 pr-5 text-[11px] font-semibold tabular-nums transition-colors [color-scheme:dark] focus-visible:-outline-offset-2 ${
+                activeKind.least > 0
+                  ? "border-accent/60 bg-[#2b070c] text-white hover:border-accent"
+                  : "border-white/10 bg-white/[0.04] text-white/75 hover:border-white/25 hover:text-white"
+              }`}
+            >
+              {SIZES.map(([least, label]) => (
+                <option key={least} value={least}>
+                  {label}
+                </option>
+              ))}
+            </select>
+            <CaretDown
+              size={10}
+              weight="bold"
+              aria-hidden
+              className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-white/60"
+            />
+          </span>
+        </div>
+      )}
+
+      {/* Compact single-row in-place wallet filter strip (hairline chip, zero solid-CTA competition) */}
+      {activeWho && (
+        <div className="flex h-[30px] shrink-0 items-center justify-between gap-1.5 border-b border-white/10 bg-white/[0.03] px-2 text-[11px] tabular-nums">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <WalletTrigger
+              address={activeWho}
+              feedMarks={whoFeedMarks}
+              className="inline-flex shrink-0 items-center gap-1"
+            >
+              <button
+                type="button"
+                onClick={() => onWho?.(null)}
+                aria-label={`Clear wallet filter for ${activeWho}`}
+                className="inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[4px] border border-blood/50 bg-blood/15 px-1.5 font-mono text-[11px] font-medium text-bone transition-colors hover:border-blood hover:bg-blood/25 focus-visible:-outline-offset-2"
+              >
+                <span>{short(activeWho, 3)}</span>
+                <X size={10} weight="bold" aria-hidden className="text-white/75" />
+              </button>
+              {whoRoles.length > 0 && <WalletRoleIcons roles={whoRoles} max={2} size={12} />}
+            </WalletTrigger>
+            <span className="min-w-0 truncate text-white/60">
+              {rows ? (
+                <>
+                  {rows.length}tx · <span className="font-medium text-up">B {dollars(boughtSum)}</span> ·{" "}
+                  <span className="font-medium text-down">S {dollars(soldSum)}</span>
+                </>
+              ) : (
+                "Loading..."
+              )}
+            </span>
+          </div>
+          <span className="flex shrink-0 [&_a]:size-6 [&_a]:rounded-[5px] [&_svg]:size-3">
+            <Look at={activeWho} />
+          </span>
+        </div>
+      )}
 
       {/* Scrollable trade list — freezes while hovered or scrolled down */}
       <div
@@ -299,7 +550,7 @@ export function LiveTape({
                       ? trade.usd / sol
                       : null;
                 const amtText = unit === "sol" ? compactSol(tradeSol) : dollars(trade.usd);
-                const wide = Math.round((trade.usd / most) ** 0.75 * 100);
+                const wide = Math.min(100, Math.max(2, Math.round((trade.usd / most) * 100)));
                 const fresh =
                   !scopeChanged && (i < fold || now - (seen.current.get(trade.id) ?? 0) < NEW_MS);
                 return (
@@ -311,12 +562,13 @@ export function LiveTape({
                     ageText={age((now - trade.at) / 1000)}
                     wide={wide}
                     fresh={fresh}
+                    picked={activeWho === trade.trader}
                     myWallet={resolvedMyWallet}
                     maker={maker}
                     node={node}
                     cluster={cluster}
                     clusterNumber={clusterNumber}
-                    onPickWallet={onPickWallet}
+                    onPickTrader={handlePickTrader}
                   />
                 );
               })
@@ -352,12 +604,13 @@ const TapeRow = memo(function TapeRow({
   ageText,
   wide,
   fresh,
+  picked,
   myWallet,
   maker,
   node,
   cluster,
   clusterNumber,
-  onPickWallet,
+  onPickTrader,
 }: {
   trade: Trade;
   amtText: string;
@@ -365,12 +618,13 @@ const TapeRow = memo(function TapeRow({
   ageText: string;
   wide: number;
   fresh: boolean;
+  picked: boolean;
   myWallet: string | null;
   maker: string | null;
   node: ForensicsNode | null;
   cluster: ForensicsCluster | null;
   clusterNumber: number | null;
-  onPickWallet: (wallet: string) => void;
+  onPickTrader: (wallet: string) => void;
 }) {
   const tone = buy ? "text-up" : "text-down";
   const mc = supply !== null ? paid * supply : null;
@@ -421,9 +675,13 @@ const TapeRow = memo(function TapeRow({
         >
           <button
             type="button"
-            onClick={() => onPickWallet(trader)}
-            aria-label={`Filter trades by ${trader}`}
-            className="min-w-0 truncate rounded-[4px] py-0.5 text-left font-mono text-[11.5px] text-white/80 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2"
+            onClick={() => onPickTrader(trader)}
+            aria-label={
+              picked ? `Clear trade filter for ${trader}` : `Filter trades by ${trader}`
+            }
+            className={`min-w-0 truncate rounded-[4px] py-0.5 text-left font-mono text-[11.5px] transition-colors hover:underline focus-visible:-outline-offset-2 ${
+              picked ? "font-semibold text-accent hover:text-white" : "text-white/80 hover:text-white"
+            }`}
           >
             {short(trader, 3)}
           </button>

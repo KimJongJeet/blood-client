@@ -32,7 +32,7 @@ const SMALL = "₀₁₂₃₄₅₆₇₈₉";
 export function Price({ of, sign = "$" }: { of: number | null | undefined; sign?: string }) {
   const [, before, zeros, after] = /^([^₀-₉]*)([₀-₉]*)(.*)$/.exec(price(of, sign)) ?? [];
   if (!zeros) return <Quiet>{before ?? "-"}</Quiet>;
-  return <>{before}<span className="relative top-[0.22em] text-[0.72em] leading-none">{[...zeros].map((digit) => SMALL.indexOf(digit)).join("")}</span>{after}</>;
+  return <>{before}<span className="relative top-[0.22em] mx-[0.06em] text-[0.72em] leading-none text-white/75">{[...zeros].map((digit) => SMALL.indexOf(digit)).join("")}</span>{after}</>;
 }
 
 /** A figure that lights up for a moment when it changes, in the colour of its change. */

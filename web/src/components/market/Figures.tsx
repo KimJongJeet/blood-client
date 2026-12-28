@@ -82,7 +82,7 @@ export function Figures({ market, pools, sol }: { market: Market | null; pools: 
               aria-pressed={active}
               title={change != null ? `${one} change: ${percent(change)}` : `${one} change`}
               onClick={() => setFrame(one)}
-              className={`relative flex h-[28px] min-w-0 items-center justify-center gap-1 overflow-hidden px-1 text-[11px] leading-none tabular-nums transition-colors focus-visible:-outline-offset-2 ${
+              className={`relative flex h-[28px] min-w-0 items-center justify-center gap-1 overflow-hidden px-1 text-[11px] leading-none tabular-nums transition-colors focus-visible:-outline-offset-2 xl:h-[36px] ${
                 active ? "bg-[#19191c]" : "bg-panel hover:bg-well"
               }`}
             >

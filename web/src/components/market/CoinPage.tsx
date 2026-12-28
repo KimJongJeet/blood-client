@@ -1,13 +1,13 @@
 "use client";
 
-import { ArrowLeft, ArrowsInSimple, ArrowsOutSimple, SidebarSimple } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowsInSimple, ArrowsOutSimple, SidebarSimple, Table } from "@phosphor-icons/react";
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DROP } from "@/lib/art";
 import { plain } from "@/lib/format";
 import { amountOf, useHoldings } from "@/lib/holdings";
 import type { LaunchPage } from "@/lib/launch";
 import { type Market, useMarket, useSol } from "@/lib/market";
-import { price } from "@/lib/money";
+import { dollars, price } from "@/lib/money";
 import { type SafetyReport, useChecked, useMaker, usePoolsOf } from "@/lib/more";
 import type { Maker, Pools as AllPools } from "@/lib/more-read";
 import {
@@ -15,6 +15,14 @@ import {
   computeWalletPosition,
   type WalletPosition,
 } from "@/lib/position";
+import {
+  ALL_TERMINAL_TABS,
+  defaultBottomTab,
+  resolveAfterTapeToggle,
+  resolveWalletPickTarget,
+  type TerminalTab,
+  visibleBottomTabs,
+} from "@/lib/terminal-layout";
 import { type Token, toNumber } from "@/lib/token";
 import { useTraders } from "@/lib/traders";
 import { type Trade, type Trades as TradesPage, useTrades, useTradesOf } from "@/lib/trades";
@@ -40,6 +48,20 @@ import { Traders } from "./Traders";
 import { EVERY, type Kind, Kinds, Trades } from "./Trades";
 import { WalletInspectorProvider } from "./WalletHoverCard";
 
+const DESKTOP_MEDIA_QUERY = "(min-width: 1280px)";
+
+function scrollToRef(ref: RefObject<HTMLElement | null>) {
+  const reduced =
+    typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  ref.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+}
+
+function scrollIfStacked(ref: RefObject<HTMLElement | null>) {
+  if (typeof matchMedia === "function" && matchMedia("(max-width: 1279px)").matches) {
+    scrollToRef(ref);
+  }
+}
+
 /** Blood single-viewport 3-column coin trading terminal: header strip, candles + workbench, full-height live tape, and execution/intel rail. */
 export function CoinPage({ mint }: { mint: string }) {
   const market = useMarket([mint]).get(mint) ?? null;
@@ -57,7 +79,9 @@ export function CoinPage({ mint }: { mint: string }) {
   const holdings = useHoldings();
   const myTrades = useTradesOf(mint, walletAddress);
 
-  const [tab, setTab] = useState<Tab>("trades");
+  const [viewportReady, setViewportReady] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(true);
+  const [tab, setTab] = useState<TerminalTab>("holders");
   const [kind, setKind] = useState<Kind>(EVERY);
   const [who, setWho] = useState<string | null>(null);
   const [ath, setAth] = useState<number | null>(null);
@@ -68,6 +92,32 @@ export function CoinPage({ mint }: { mint: string }) {
 
   const tablesRef = useRef<HTMLElement>(null);
   const tradeRef = useRef<HTMLDivElement>(null);
+  const userPickedTabRef = useRef(false);
+  const prevMintRef = useRef(mint);
+
+  // Track the xl (>= 1280px) desktop breakpoint SSR-safely so LiveTape and bottom Trades stay mutually exclusive.
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      setViewportReady(true);
+      return;
+    }
+    const media = window.matchMedia(DESKTOP_MEDIA_QUERY);
+    const syncViewport = (desktop: boolean) => {
+      setIsDesktop(desktop);
+      setViewportReady(true);
+      if (!desktop && !userPickedTabRef.current) {
+        setTab("trades");
+      }
+    };
+    syncViewport(media.matches);
+    const onChange = (event: MediaQueryListEvent) => syncViewport(event.matches);
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", onChange);
+      return () => media.removeEventListener("change", onChange);
+    }
+    media.addListener(onChange);
+    return () => media.removeListener(onChange);
+  }, []);
 
   // Auto-hide the sticky mobile Buy/Sell bar while the inline TradeBox is on screen.
   useEffect(() => {
@@ -80,15 +130,6 @@ export function CoinPage({ mint }: { mint: string }) {
     observer.observe(node);
     return () => observer.disconnect();
   }, [Boolean(token)]);
-
-  // Reset per-coin transient terminal state when switching mints.
-  useEffect(() => {
-    setAth(null);
-    setQuickOrder(null);
-    setWho(null);
-    setKind(EVERY);
-    setWorkbenchExpand(false);
-  }, [mint]);
 
   const holdingTokens = useMemo(() => {
     if (!connected) return 0;
@@ -112,34 +153,92 @@ export function CoinPage({ mint }: { mint: string }) {
     [connected, myTrades, holdingTokens, market?.price, token?.price, sol, market?.supply],
   );
 
+  const hasPosition = connected && position.hasPosition;
+  const layoutStateRef = useRef({ isDesktop, showTape, hasPosition });
+  layoutStateRef.current = { isDesktop, showTape, hasPosition };
+
+  // Reset per-coin transient terminal state when switching mints.
+  useEffect(() => {
+    setAth(null);
+    setQuickOrder(null);
+    setWho(null);
+    setKind(EVERY);
+    setWorkbenchExpand(false);
+    if (prevMintRef.current !== mint) {
+      prevMintRef.current = mint;
+      userPickedTabRef.current = false;
+      setTab(defaultBottomTab(layoutStateRef.current));
+    }
+  }, [mint]);
+
+  // Guarantee desktop never renders bottom Trades alongside the vertical LiveTape rail.
+  useEffect(() => {
+    if (isDesktop && showTape && tab === "trades") {
+      setTab(defaultBottomTab({ isDesktop: true, showTape: true, hasPosition }));
+    }
+  }, [isDesktop, showTape, tab, hasPosition]);
+
+  const effectiveTab: TerminalTab =
+    isDesktop && showTape && tab === "trades"
+      ? defaultBottomTab({ isDesktop: true, showTape: true, hasPosition })
+      : tab;
+
   const benchmarks = useMemo(() => computeHoldersBenchmarks(traders), [traders]);
 
   const symbol = plain(market?.symbol ?? token?.symbol ?? "", 20);
+  const liveCap = market?.cap != null && Number.isFinite(market.cap) && market.cap > 0 ? market.cap : null;
+  const livePrice = market?.price != null && Number.isFinite(market.price) && market.price > 0 ? market.price : null;
+  const tabMetric = liveCap ?? livePrice;
+  const [tickArrow, setTickArrow] = useState<"↑" | "↓" | null>(null);
+  const lastTabMetric = useRef<number | null>(null);
+
+  useEffect(() => {
+    lastTabMetric.current = null;
+    setTickArrow(null);
+  }, [mint]);
+
+  useEffect(() => {
+    if (tabMetric === null) return;
+    const prev = lastTabMetric.current;
+    lastTabMetric.current = tabMetric;
+    if (prev !== null && tabMetric !== prev) {
+      setTickArrow(tabMetric > prev ? "↑" : "↓");
+    }
+  }, [tabMetric]);
+
+  const fallbackArrow =
+    market?.stats["5m"].change != null && Math.abs(market.stats["5m"].change) >= 0.005
+      ? market.stats["5m"].change > 0
+        ? "↑"
+        : "↓"
+      : null;
+  const tabArrow = tickArrow ?? fallbackArrow;
+  const tabValue = liveCap !== null ? dollars(liveCap) : livePrice !== null ? price(livePrice) : null;
   useTitle(
-    symbol && market?.price != null ? `${symbol} ${price(market.price)}, Blood Client` : null,
+    symbol
+      ? tabValue
+        ? `${symbol}${tabArrow ? ` ${tabArrow}` : ""} ${tabValue} | Blood`
+        : `${symbol} | Blood`
+      : null,
   );
 
-  const scrollToRef = (ref: RefObject<HTMLElement | null>) => {
-    const reduced =
-      typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-    ref.current?.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
-  };
-
-  const scrollIfStacked = (ref: RefObject<HTMLElement | null>) => {
-    if (typeof matchMedia === "function" && matchMedia("(max-width: 1279px)").matches) {
-      scrollToRef(ref);
-    }
-  };
-
-  const selectTab = useCallback((next: Tab) => {
-    setTab(next);
-    if (next !== "clusters") {
-      setWorkbenchExpand((prev) => (prev === "clusters" ? false : prev));
-    }
-  }, []);
+  const selectTab = useCallback(
+    (next: TerminalTab) => {
+      userPickedTabRef.current = true;
+      const resolved =
+        isDesktop && showTape && next === "trades"
+          ? defaultBottomTab({ isDesktop: true, showTape: true, hasPosition })
+          : next;
+      setTab(resolved);
+      if (resolved !== "clusters") {
+        setWorkbenchExpand((prev) => (prev === "clusters" ? false : prev));
+      }
+    },
+    [isDesktop, showTape, hasPosition],
+  );
 
   const openTab = useCallback(
-    (next: Tab) => {
+    (next: TerminalTab) => {
       selectTab(next);
       scrollIfStacked(tablesRef);
     },
@@ -147,19 +246,44 @@ export function CoinPage({ mint }: { mint: string }) {
   );
 
   const openClusters = useCallback(() => {
+    userPickedTabRef.current = true;
     setTab("clusters");
     setWorkbenchExpand((prev) => prev || "clusters");
     scrollIfStacked(tablesRef);
   }, []);
 
+  const toggleTape = useCallback(() => {
+    const nextShowTape = !showTape;
+    const nextTab = resolveAfterTapeToggle({
+      nextShowTape,
+      currentTab: effectiveTab,
+      hasPosition,
+    });
+    setShowTape(nextShowTape);
+    setTab(nextTab);
+    userPickedTabRef.current = true;
+    if (nextTab !== "clusters") {
+      setWorkbenchExpand((prev) => (prev === "clusters" ? false : prev));
+    }
+  }, [showTape, effectiveTab, hasPosition]);
+
   const pickWallet = useCallback(
     (walletAddr: string) => {
       setWho(walletAddr);
       setKind(EVERY);
-      selectTab("trades");
-      scrollIfStacked(tablesRef);
+      const target = resolveWalletPickTarget({
+        isDesktop,
+        showTape,
+        currentTab: effectiveTab,
+      });
+      if (target.nextTab !== effectiveTab) {
+        selectTab(target.nextTab);
+      }
+      if (target.scrollStacked) {
+        scrollToRef(tablesRef);
+      }
     },
-    [selectTab],
+    [isDesktop, showTape, effectiveTab, selectTab],
   );
 
   const handleQuickSell = useCallback((pct: number) => {
@@ -174,8 +298,8 @@ export function CoinPage({ mint }: { mint: string }) {
   if (token === null && !market) return <NoCoin mint={mint} />;
 
   const desktopCols = showTape
-    ? "xl:grid-cols-[minmax(0,1fr)_268px_336px] 2xl:grid-cols-[minmax(0,1fr)_286px_352px]"
-    : "xl:grid-cols-[minmax(0,1fr)_336px] 2xl:grid-cols-[minmax(0,1fr)_352px]";
+    ? "xl:grid-cols-[minmax(0,1fr)_284px_332px] 2xl:grid-cols-[minmax(0,1fr)_300px_348px]"
+    : "xl:grid-cols-[minmax(0,1fr)_332px] 2xl:grid-cols-[minmax(0,1fr)_348px]";
 
   const expanded = workbenchExpand !== false;
 
@@ -220,7 +344,7 @@ export function CoinPage({ mint }: { mint: string }) {
           {/* Column 1: Candles chart + bottom multi-tab workbench */}
           <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col">
             <div
-              className={`min-w-0 overflow-hidden max-xl:card max-xl:h-[420px] max-xl:sm:h-[480px] max-xl:[grid-area:chart] xl:rounded-none xl:border-0 ${
+              className={`min-w-0 overflow-hidden max-xl:card max-xl:h-[345px] max-xl:sm:h-[440px] max-xl:[grid-area:chart] xl:rounded-none xl:border-0 ${
                 expanded ? "xl:min-h-[220px] xl:flex-[0.62]" : "xl:min-h-[260px] xl:flex-[1.52]"
               }`}
             >
@@ -249,14 +373,17 @@ export function CoinPage({ mint }: { mint: string }) {
               walletAddress={walletAddress}
               position={position}
               myTrades={myTrades}
-              tab={tab}
+              isDesktop={isDesktop}
+              viewportReady={viewportReady}
+              tab={effectiveTab}
               onTab={selectTab}
               kind={kind}
               onKind={setKind}
               who={who}
               onWho={setWho}
+              onPickWallet={pickWallet}
               showTape={showTape}
-              onToggleTape={() => setShowTape((open) => !open)}
+              onToggleTape={toggleTape}
               expanded={expanded}
               onToggleExpand={() => setWorkbenchExpand((prev) => (prev ? false : "manual"))}
               onQuickSell={handleQuickSell}
@@ -265,7 +392,7 @@ export function CoinPage({ mint }: { mint: string }) {
           </div>
 
           {/* Column 2: Full-height streaming trade tape on desktop (>= 1280px) */}
-          {showTape && (
+          {showTape && (!viewportReady || isDesktop) && (
             <div className="hidden xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:overflow-hidden xl:border-l xl:border-white/10">
               <LiveTape
                 mint={mint}
@@ -274,6 +401,10 @@ export function CoinPage({ mint }: { mint: string }) {
                 sol={sol}
                 safety={safety}
                 myWallet={walletAddress}
+                who={who}
+                onWho={setWho}
+                kind={kind}
+                onKind={setKind}
                 onPickWallet={pickWallet}
               />
             </div>
@@ -342,19 +473,6 @@ export function CoinPage({ mint }: { mint: string }) {
   );
 }
 
-const TABS = [
-  ["trades", "Trades"],
-  ["position", "Position"],
-  ["holders", "Holders"],
-  ["traders", "Traders"],
-  ["early", "Early"],
-  ["clusters", "Clusters"],
-  ["dev", "Dev"],
-  ["pools", "Pools"],
-  ["blocks", "Blocks"],
-] as const;
-type Tab = (typeof TABS)[number][0];
-
 function Tables({
   mint,
   symbol,
@@ -367,12 +485,15 @@ function Tables({
   walletAddress,
   position,
   myTrades,
+  isDesktop,
+  viewportReady,
   tab,
   onTab,
   kind,
   onKind,
   who,
   onWho,
+  onPickWallet,
   showTape,
   onToggleTape,
   expanded,
@@ -391,12 +512,15 @@ function Tables({
   walletAddress: string | null;
   position: WalletPosition;
   myTrades: Trade[] | null;
-  tab: Tab;
-  onTab: (tab: Tab) => void;
+  isDesktop: boolean;
+  viewportReady: boolean;
+  tab: TerminalTab;
+  onTab: (tab: TerminalTab) => void;
   kind: Kind;
   onKind: (kind: Kind) => void;
   who: string | null;
   onWho: (wallet: string | null) => void;
+  onPickWallet: (wallet: string) => void;
   showTape: boolean;
   onToggleTape: () => void;
   expanded: boolean;
@@ -411,7 +535,7 @@ function Tables({
     return count > 0 ? count : null;
   }, [safety]);
 
-  const counts: Partial<Record<Tab, number | null>> = {
+  const counts: Partial<Record<TerminalTab, number | null>> = {
     holders: market?.holders ?? null,
     early: earlyCount,
     clusters: safety?.forensics?.clusters.length || null,
@@ -419,12 +543,7 @@ function Tables({
     pools: pools && pools.pools.length > 0 ? pools.pools.length : null,
   };
 
-  /** Filter trades tab to one wallet's activity on this coin. */
-  const showWallet = (walletAddr: string) => {
-    onWho(walletAddr);
-    onKind(EVERY);
-    onTab("trades");
-  };
+  const tabs = viewportReady ? visibleBottomTabs({ isDesktop, showTape }) : ALL_TERMINAL_TABS;
 
   return (
     <section
@@ -435,8 +554,8 @@ function Tables({
       }`}
     >
       <div className="flex shrink-0 flex-col gap-y-1.5 border-b border-white/10 px-2 py-1.5 xl:h-[38px] xl:flex-row xl:flex-nowrap xl:items-center xl:justify-between xl:gap-x-1.5 xl:py-0">
-        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto pr-4 [scrollbar-width:none] max-xl:[mask-image:linear-gradient(to_right,black_90%,transparent)] xl:h-full xl:pr-1">
-          {TABS.map(([id, name]) => {
+        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto pr-8 [scrollbar-width:none] max-xl:[mask-image:linear-gradient(to_right,black_82%,transparent)] xl:h-full xl:pr-1">
+          {tabs.map(([id, name]) => {
             const active = id === tab;
             const hasHoldingDot = id === "position" && connected && position.hasPosition;
             return (
@@ -446,6 +565,8 @@ function Tables({
                 onClick={() => onTab(id)}
                 aria-pressed={active}
                 className={`relative inline-flex h-[28px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-1.5 text-[11.5px] font-semibold transition-colors 2xl:px-2 2xl:text-[12px] xl:h-full xl:rounded-none ${
+                  id === "trades" && showTape ? "xl:hidden" : ""
+                } ${
                   active
                     ? "bg-white/[0.08] text-white xl:bg-white/[0.05]"
                     : "text-white/60 hover:bg-white/[0.05] hover:text-white"
@@ -496,17 +617,33 @@ function Tables({
           <button
             type="button"
             onClick={onToggleTape}
-            aria-pressed={showTape}
-            aria-label={showTape ? "Hide live trade tape rail" : "Show live trade tape rail"}
-            title={showTape ? "Hide live trade tape rail" : "Show live trade tape rail"}
-            className={`hidden h-[26px] items-center justify-center gap-1 rounded-[6px] border px-1.5 text-[11.5px] font-semibold transition-colors xl:inline-flex 2xl:px-2 ${
+            aria-label={
               showTape
-                ? "border-accent/55 bg-[#2b070c] text-white hover:border-accent"
-                : "border-white/15 bg-transparent text-white/60 hover:border-white/30 hover:text-white"
+                ? "Move trades to bottom table for a wider chart"
+                : "Dock trades as a vertical live tape beside the chart"
+            }
+            title={
+              showTape
+                ? "Move trades to bottom table for a wider chart"
+                : "Dock trades as a vertical live tape beside the chart"
+            }
+            className={`hidden h-[26px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-[6px] border px-2 text-[11.5px] font-semibold transition-colors xl:inline-flex ${
+              showTape
+                ? "border-white/15 bg-white/[0.03] text-white/75 hover:border-white/30 hover:bg-white/[0.07] hover:text-white"
+                : "border-accent/55 bg-[#2b070c] text-white hover:border-accent"
             }`}
           >
-            <SidebarSimple size={13} weight="bold" />
-            <span className="hidden 2xl:inline">Tape</span>
+            {showTape ? (
+              <>
+                <Table size={13} weight="bold" />
+                <span>Trades table</span>
+              </>
+            ) : (
+              <>
+                <SidebarSimple size={13} weight="bold" />
+                <span>Live tape</span>
+              </>
+            )}
           </button>
         </div>
       </div>
@@ -537,22 +674,22 @@ function Tables({
       )}
 
       {tab === "holders" && (
-        <Holders mint={mint} market={market} safety={safety} onPick={showWallet} />
+        <Holders mint={mint} market={market} safety={safety} onPick={onPickWallet} />
       )}
 
       {tab === "traders" && (
-        <Traders mint={mint} market={market} safety={safety} onPick={showWallet} />
+        <Traders mint={mint} market={market} safety={safety} onPick={onPickWallet} />
       )}
 
       {tab === "early" && (
-        <EarlyBuyers market={market} safety={safety} onPick={showWallet} />
+        <EarlyBuyers market={market} safety={safety} onPick={onPickWallet} />
       )}
 
       {tab === "clusters" && (
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto [scrollbar-width:thin]">
           <ClusterMap
             report={safety ? (safety.forensics ?? EMPTY_FORENSICS) : null}
-            onPick={showWallet}
+            onPick={onPickWallet}
           />
         </div>
       )}
