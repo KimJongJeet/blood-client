@@ -1,112 +1,22 @@
 "use client";
 
 import { useMemo } from "react";
-import type { ForensicsNode } from "@/lib/forensics-read";
+import type { ForensicsCluster, ForensicsNode } from "@/lib/forensics-read";
 import type { Market } from "@/lib/market";
 import { amount, dollars, percent, price } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import { useTraders } from "@/lib/traders";
+import { resolveWalletRoles } from "@/lib/wallet-roles";
+import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import { Look, Wallet } from "./parts";
+import { useWalletInspector, WalletTrigger } from "./WalletHoverCard";
 
 const COLUMNS =
   "grid items-center gap-x-2 px-3 sm:gap-x-3 sm:px-4 grid-cols-[24px_minmax(0,1fr)_74px_84px_34px] md:grid-cols-[36px_minmax(0,1.65fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_34px]";
 const BLANK = Array.from({ length: 12 }, (_, i) => i);
 const often = (n: number, what: string) => `${amount(n)} ${n === 1 ? what : `${what}s`}`;
 
-type BareMark = { key: string; text: string; tone: string; title: string };
-
-const FEED_MARK_META: Record<string, { text: string; tone: string; title: string }> = {
-  sniper: { text: "SNIPER", tone: "text-accent", title: "Bought in the launch window" },
-  insider: { text: "INSIDER", tone: "text-[#f59e0b]", title: "Linked to the creator" },
-  influencer: { text: "KOL", tone: "text-[#e5d8cf]", title: "Widely followed wallet" },
-};
-
-function buildTraderMarks(
-  node: ForensicsNode | undefined,
-  clusterNumber: number | null,
-  feedMarks: string[] | undefined,
-): BareMark[] {
-  const out: BareMark[] = [];
-  let hasBundle = false;
-  let hasSplit = false;
-
-  if (node) {
-    if (node.roles.includes("bundler") || node.slotDelta === 0) {
-      hasBundle = true;
-      out.push({
-        key: "b0",
-        text: "B0",
-        tone: "text-accent font-semibold",
-        title: "Block-0 launch bundler",
-      });
-    } else if (node.roles.includes("delayed")) {
-      hasBundle = true;
-      out.push({
-        key: "del",
-        text: node.slotDelta !== null ? `+${node.slotDelta}S` : "DEL",
-        tone: "text-[#f59e0b]",
-        title:
-          node.slotDelta !== null
-            ? `Delayed launch bundler (+${node.slotDelta} slots)`
-            : "Delayed launch bundler",
-      });
-    }
-
-    if (node.roles.includes("hidden")) {
-      hasSplit = true;
-      out.push({
-        key: "split",
-        text: "SPLIT",
-        tone: "text-[#f59e0b] font-semibold",
-        title: "Hidden transfer split — received supply with zero buys",
-      });
-    }
-
-    if (clusterNumber !== null) {
-      out.push({
-        key: `c-${clusterNumber}`,
-        text: `C#${clusterNumber}`,
-        tone: "text-[#f59e0b]",
-        title: `Linked wallet cluster #${clusterNumber}`,
-      });
-    }
-
-    if (node.roles.includes("fresh")) {
-      out.push({
-        key: "fresh",
-        text: "FRESH",
-        tone: "text-[#e5d8cf]",
-        title: "Fresh wallet funded within 24h of launch",
-      });
-    }
-
-    if (node.funderLabel) {
-      out.push({
-        key: `funder-${node.funderLabel}`,
-        text: node.funderLabel,
-        tone:
-          node.funderKind === "mixer" || node.funderKind === "bridge"
-            ? "text-[#e5d8cf]"
-            : "text-white/55",
-        title: `Funded via ${node.funderLabel}${node.funderKind ? ` (${node.funderKind})` : ""}`,
-      });
-    }
-  }
-
-  for (const mark of feedMarks ?? []) {
-    if (mark === "topPnl") continue;
-    if (mark === "sniper" && hasBundle) continue;
-    if (mark === "insider" && hasSplit) continue;
-    const meta = FEED_MARK_META[mark];
-    if (meta && out.length < 4) {
-      out.push({ key: `feed-${mark}`, ...meta });
-    }
-  }
-
-  return out.slice(0, 4);
-}
-
-/** The wallets that made the most with the coin, with average execution levels and forensic marks. */
+/** The wallets that made the most with the coin, with average execution levels, vector role marks, and hover inspector cards. */
 export function Traders({
   mint,
   market,
@@ -119,21 +29,32 @@ export function Traders({
   onPick: (wallet: string) => void;
 }) {
   const traders = useTraders(mint);
+  const inspector = useWalletInspector();
 
-  const { nodeByAddress, clusterNumberById } = useMemo(() => {
-    const nodes = new Map<string, ForensicsNode>();
-    const clusterNums = new Map<number, number>();
+  const fallbackForensics = useMemo(() => {
+    if (inspector) return null;
+    const nodeByAddress = new Map<string, ForensicsNode>();
+    const clusterById = new Map<number, ForensicsCluster>();
+    const clusterNumberById = new Map<number, number>();
     const forensics = safety?.forensics;
     if (forensics) {
-      for (const node of forensics.nodes) nodes.set(node.address, node);
+      for (const node of forensics.nodes) nodeByAddress.set(node.address, node);
       const sorted = [...forensics.clusters].sort(
         (a, b) => b.totalPct - a.totalPct || b.count - a.count || a.id - b.id,
       );
-      sorted.forEach((cluster, idx) => clusterNums.set(cluster.id, idx + 1));
+      sorted.forEach((cluster, idx) => {
+        clusterById.set(cluster.id, cluster);
+        clusterNumberById.set(cluster.id, idx + 1);
+      });
     }
-    return { nodeByAddress: nodes, clusterNumberById: clusterNums };
-  }, [safety]);
+    return { nodeByAddress, clusterById, clusterNumberById };
+  }, [inspector, safety]);
 
+  const nodeByAddress = inspector?.nodeByAddress ?? fallbackForensics?.nodeByAddress;
+  const clusterById = inspector?.clusterById ?? fallbackForensics?.clusterById;
+  const clusterNumberById = inspector?.clusterNumberById ?? fallbackForensics?.clusterNumberById;
+  const maker = market?.maker ?? inspector?.maker ?? null;
+  const myWallet = inspector?.myWallet ?? null;
   const supply = market?.supply ?? null;
 
   return (
@@ -152,17 +73,27 @@ export function Traders({
       <ol>
         {traders
           ? traders.map((one, i) => {
-              const isCreator = one.address === market?.maker;
-              const node = nodeByAddress.get(one.address);
-              const clusterNum =
+              const isCreator = maker !== null && one.address === maker;
+              const triggerFeedMarks = isCreator ? undefined : one.marks;
+              const rowFeedMarks = isCreator
+                ? undefined
+                : one.marks.filter((mark) => mark !== "topPnl");
+              const node = nodeByAddress?.get(one.address) ?? null;
+              const cluster =
+                node?.clusterId != null ? (clusterById?.get(node.clusterId) ?? null) : null;
+              const clusterNumber =
                 node?.clusterId != null
-                  ? (clusterNumberById.get(node.clusterId) ?? node.clusterId + 1)
+                  ? (clusterNumberById?.get(node.clusterId) ?? node.clusterId + 1)
                   : null;
-              const forensicMarks = buildTraderMarks(
+              const roles = resolveWalletRoles({
+                address: one.address,
+                myWallet,
+                maker,
                 node,
-                clusterNum,
-                isCreator ? undefined : one.marks,
-              );
+                cluster,
+                clusterNumber,
+                feedMarks: rowFeedMarks,
+              });
               const tone =
                 one.gained > 0 ? "text-up" : one.gained < 0 ? "text-down" : "text-white/60";
               // Coins that came by a transfer were not bought.
@@ -189,7 +120,11 @@ export function Traders({
                   className={`${COLUMNS} h-[54px] border-b border-white/[0.06] text-[15px] tabular-nums transition-colors hover:bg-white/[0.05]`}
                 >
                   <span className="text-white/50">{i + 1}</span>
-                  <span className="flex min-w-0 items-center gap-2">
+                  <WalletTrigger
+                    address={one.address}
+                    feedMarks={triggerFeedMarks}
+                    className="flex min-w-0 items-center gap-2"
+                  >
                     <Wallet
                       address={one.address}
                       name={one.name}
@@ -197,28 +132,8 @@ export function Traders({
                       creator={false}
                       onPick={onPick}
                     />
-                    {isCreator && (
-                      <span
-                        title="Token creator wallet"
-                        className="shrink-0 font-mono text-[11px] font-semibold uppercase tracking-[0.03em] text-accent"
-                      >
-                        DEV
-                      </span>
-                    )}
-                    {forensicMarks.length > 0 && (
-                      <span className="flex min-w-0 items-center gap-1.5 overflow-hidden max-lg:hidden">
-                        {forensicMarks.map((mark) => (
-                          <span
-                            key={mark.key}
-                            title={mark.title}
-                            className={`shrink-0 truncate font-mono text-[11px] tracking-[0.02em] ${mark.tone}`}
-                          >
-                            {mark.text}
-                          </span>
-                        ))}
-                      </span>
-                    )}
-                  </span>
+                    {roles.length > 0 && <WalletRoleIcons roles={roles} max={4} size={14} />}
+                  </WalletTrigger>
                   <Two
                     className="max-md:hidden"
                     top={dollars(one.bought)}

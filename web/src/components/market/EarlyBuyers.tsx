@@ -1,15 +1,18 @@
 "use client";
 
 import { useMemo } from "react";
-import type { ForensicsNode } from "@/lib/forensics-read";
+import type { ForensicsCluster, ForensicsNode } from "@/lib/forensics-read";
 import { short } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { amount, dollars, percent } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
+import { resolveWalletRoles } from "@/lib/wallet-roles";
+import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import { Look, Quiet } from "./parts";
+import { useWalletInspector, WalletTrigger } from "./WalletHoverCard";
 
 const COLUMNS =
-  "grid items-center gap-x-2 px-3 sm:gap-x-3 sm:px-4 grid-cols-[24px_minmax(0,1fr)_66px_58px_34px] md:grid-cols-[28px_minmax(0,1.15fr)_74px_minmax(0,1fr)_44px_minmax(0,1.05fr)_76px_minmax(0,.95fr)_34px]";
+  "grid items-center gap-x-2 px-3 sm:gap-x-3 sm:px-4 grid-cols-[24px_minmax(0,1fr)_74px_58px_34px] md:grid-cols-[28px_minmax(0,1.08fr)_90px_minmax(0,0.92fr)_44px_minmax(0,1.05fr)_76px_minmax(0,.95fr)_34px]";
 const BLANK = Array.from({ length: 10 }, (_, i) => i);
 
 function formatShare(value: number | null): string {
@@ -17,31 +20,6 @@ function formatShare(value: number | null): string {
   if (value <= 0) return "0%";
   if (value < 0.01) return "<0.01%";
   return percent(value, false);
-}
-
-type RolePiece = { text: string; tone: string };
-
-function rolePieces(
-  node: ForensicsNode,
-  isCreator: boolean,
-  clusterNumber: number | null,
-): RolePiece[] {
-  const pieces: RolePiece[] = [];
-  if (isCreator || node.roles.includes("creator")) {
-    pieces.push({ text: "Creator", tone: "text-accent font-semibold" });
-  }
-  if (node.roles.includes("bundler") || node.slotDelta === 0) {
-    pieces.push({ text: "Block-0", tone: "text-accent" });
-  } else if (node.roles.includes("delayed")) {
-    pieces.push({ text: "Delayed", tone: "text-[#f59e0b]" });
-  }
-  if (node.roles.includes("hidden")) {
-    pieces.push({ text: "Hidden split", tone: "text-[#f59e0b]" });
-  }
-  if (clusterNumber !== null) {
-    pieces.push({ text: `Cluster #${clusterNumber}`, tone: "text-[#f59e0b]" });
-  }
-  return pieces;
 }
 
 /** Earliest launch-slot entrants tracked by on-chain forensics, sorted by slot delta then remaining share. */
@@ -55,16 +33,27 @@ export function EarlyBuyers({
   onPick: (wallet: string) => void;
 }) {
   const forensics = safety?.forensics ?? null;
+  const inspector = useWalletInspector();
 
-  const clusterNumberById = useMemo(() => {
-    const map = new Map<number, number>();
-    if (!forensics) return map;
+  const { clusterById, clusterNumberById } = useMemo(() => {
+    if (inspector) {
+      return {
+        clusterById: inspector.clusterById,
+        clusterNumberById: inspector.clusterNumberById,
+      };
+    }
+    const byId = new Map<number, ForensicsCluster>();
+    const numById = new Map<number, number>();
+    if (!forensics) return { clusterById: byId, clusterNumberById: numById };
     const sorted = [...forensics.clusters].sort(
       (a, b) => b.totalPct - a.totalPct || b.count - a.count || a.id - b.id,
     );
-    sorted.forEach((cluster, index) => map.set(cluster.id, index + 1));
-    return map;
-  }, [forensics]);
+    sorted.forEach((cluster, index) => {
+      byId.set(cluster.id, cluster);
+      numById.set(cluster.id, index + 1);
+    });
+    return { clusterById: byId, clusterNumberById: numById };
+  }, [inspector, forensics]);
 
   const rows = useMemo(() => {
     if (!forensics) return [];
@@ -87,6 +76,8 @@ export function EarlyBuyers({
   const most = Math.max(...rows.map((node) => node.pct), 0.0001);
   const block0 = forensics?.block0Bundlers ?? null;
   const delayed = forensics?.delayedBundlers ?? null;
+  const maker = market?.maker ?? inspector?.maker ?? null;
+  const myWallet = inspector?.myWallet ?? null;
 
   return (
     <div className="relative min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]">
@@ -174,13 +165,21 @@ export function EarlyBuyers({
               </li>
             ))
           : rows.map((node, index) => {
-              const isCreator = node.address === market?.maker;
               const isDelayed = node.roles.includes("delayed") || (node.slotDelta > 0 && node.slotDelta <= 8);
+              const cluster =
+                node.clusterId !== null ? (clusterById.get(node.clusterId) ?? null) : null;
               const clusterNumber =
                 node.clusterId !== null
                   ? (clusterNumberById.get(node.clusterId) ?? node.clusterId + 1)
                   : null;
-              const roles = rolePieces(node, isCreator, clusterNumber);
+              const roles = resolveWalletRoles({
+                address: node.address,
+                myWallet,
+                maker,
+                node,
+                cluster,
+                clusterNumber,
+              });
               const worth = market?.cap != null ? (node.pct / 100) * market.cap : null;
               const funderText = node.funderLabel ?? (node.funder ? short(node.funder, 4) : null);
               const funderTitle = node.funder
@@ -196,16 +195,24 @@ export function EarlyBuyers({
                 >
                   <span className="text-white/50">{index + 1}</span>
 
-                  <span className="flex min-w-0 items-center">
+                  <WalletTrigger
+                    address={node.address}
+                    className="flex min-w-0 items-center gap-1.5"
+                  >
                     <button
                       type="button"
                       onClick={() => onPick(node.address)}
-                      title={`${node.address}. Show its trades`}
+                      aria-label={`Show trades by ${node.address}`}
                       className="h-[34px] min-w-0 truncate rounded-[8px] text-left font-mono text-[13px] text-white/85 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2"
                     >
                       {short(node.address, 4)}
                     </button>
-                  </span>
+                    {roles.length > 0 && (
+                      <span className="inline-flex shrink-0 items-center md:hidden">
+                        <WalletRoleIcons roles={roles} max={2} size={13} />
+                      </span>
+                    )}
+                  </WalletTrigger>
 
                   <span
                     className={`truncate font-mono text-[13px] ${
@@ -223,20 +230,22 @@ export function EarlyBuyers({
                   >
                     {node.slotDelta === 0
                       ? "Block 0"
-                      : `+${node.slotDelta} ${node.slotDelta === 1 ? "slot" : "slots"}`}
+                      : node.slotDelta < 1000
+                        ? `+${node.slotDelta} ${node.slotDelta === 1 ? "slot" : "slots"}`
+                        : `+${amount(node.slotDelta)} sl`}
                   </span>
 
-                  <span className="truncate text-[13px] max-md:hidden">
-                    {roles.length > 0 ? (
-                      roles.map((piece, roleIdx) => (
-                        <span key={piece.text}>
-                          {roleIdx > 0 && <span className="mx-1 text-white/25">·</span>}
-                          <span className={piece.tone}>{piece.text}</span>
-                        </span>
-                      ))
-                    ) : (
-                      <span className="text-white/40">Early</span>
-                    )}
+                  <span className="flex min-w-0 items-center max-md:hidden">
+                    <WalletTrigger
+                      address={node.address}
+                      className="inline-flex items-center gap-1.5"
+                    >
+                      {roles.length > 0 ? (
+                        <WalletRoleIcons roles={roles} max={4} size={14} />
+                      ) : (
+                        <span className="text-[13px] text-white/40">Early</span>
+                      )}
+                    </WalletTrigger>
                   </span>
 
                   <span

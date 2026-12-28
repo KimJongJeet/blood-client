@@ -6,9 +6,13 @@ import { plain, short } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars } from "@/lib/money";
 import { type Trade, type Trades as Page, useTradesOf } from "@/lib/trades";
+import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
 import { Button } from "../Button";
+import { SolMark } from "../icons/BrandIcons";
+import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import styles from "./market.module.css";
-import { CreatorMark, Look, Marks, Price, useNow } from "./parts";
+import { Look, Price, useNow } from "./parts";
+import { useWalletInspector, WalletTrigger } from "./WalletHoverCard";
 
 const COLUMNS =
   "grid items-center gap-x-2 px-2.5 sm:px-3 grid-cols-[36px_minmax(0,1fr)_minmax(0,1fr)_82px_28px] md:grid-cols-[38px_36px_minmax(64px,0.85fr)_minmax(62px,0.85fr)_minmax(54px,0.7fr)_minmax(96px,1.08fr)_minmax(104px,1.1fr)_28px] 2xl:gap-x-3 2xl:px-4 2xl:grid-cols-[42px_38px_minmax(74px,0.85fr)_minmax(76px,0.9fr)_minmax(62px,0.72fr)_minmax(106px,1.1fr)_144px_30px]";
@@ -74,6 +78,8 @@ export function Kinds({ kind, onKind }: { kind: Kind; onKind: (kind: Kind) => vo
 /** Every trade of the coin, newest first. The list holds still under the mouse and as long as somebody reads further down. */
 export function Trades({ mint, page: { trades: all, more, busy }, market, kind, who, onWho }: { mint: string; page: Page; market: Market | null; kind: Kind; who: string | null; onWho: (wallet: string | null) => void }) {
   const now = useNow();
+  const inspector = useWalletInspector();
+  const maker = market?.maker ?? inspector?.maker ?? null;
   const own = useTradesOf(mint, who);
   const trades = useMemo(() => {
     if (!all) return null;
@@ -81,6 +87,34 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
     const list = who ? [...new Map([...(own ?? []), ...all.filter(({ trader }) => trader === who)].map((trade) => [trade.id, trade])).values()].sort((a, b) => b.at - a.at) : all;
     return list.filter(({ buy, usd }) => usd >= kind.least && (kind.side === "all" || buy === (kind.side === "buys")));
   }, [all, own, who, kind]);
+  const whoFeedMarks = useMemo(() => {
+    if (!who || !trades?.length) return undefined;
+    const found = new Set<string>();
+    for (const trade of trades) {
+      if (trade.marks) {
+        for (const mark of trade.marks) found.add(mark);
+      }
+    }
+    return found.size ? [...found] : undefined;
+  }, [who, trades]);
+  const whoRoles = useMemo(() => {
+    if (!who) return [] as WalletRoleBadge[];
+    const node = inspector?.nodeByAddress.get(who);
+    const cluster = node?.clusterId != null ? inspector?.clusterById.get(node.clusterId) : undefined;
+    const clusterNumber =
+      node?.clusterId != null
+        ? (inspector?.clusterNumberById.get(node.clusterId) ?? node.clusterId + 1)
+        : undefined;
+    return resolveWalletRoles({
+      address: who,
+      myWallet: inspector?.myWallet,
+      maker,
+      node,
+      cluster,
+      clusterNumber,
+      feedMarks: whoFeedMarks,
+    });
+  }, [who, inspector, maker, whoFeedMarks]);
   const [over, setOver] = useState(false);
   const [down, setDown] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -110,15 +144,17 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
     <>
       {who && rows && (
         <div className="flex min-h-[38px] flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-white/10 px-2.5 py-1.5 text-[13px] sm:px-3">
-          <button
-            type="button"
-            onClick={() => onWho(null)}
-            className="flex h-7 items-center gap-1.5 rounded-[7px] bg-blood px-2.5 text-[12.5px] font-semibold transition-colors hover:bg-[#b51a24]"
-          >
-            <span className="font-mono">{short(who, 4)}</span>
-            <X size={13} weight="bold" aria-label="Show every wallet" />
-          </button>
-          {who === market?.maker && <CreatorMark />}
+          <WalletTrigger address={who} feedMarks={whoFeedMarks} className="inline-flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onWho(null)}
+              className="flex h-7 items-center gap-1.5 rounded-[7px] bg-blood px-2.5 text-[12.5px] font-semibold transition-colors hover:bg-[#b51a24]"
+            >
+              <span className="font-mono">{short(who, 4)}</span>
+              <X size={13} weight="bold" aria-label="Show every wallet" />
+            </button>
+            {whoRoles.length > 0 && <WalletRoleIcons roles={whoRoles} max={3} size={14} />}
+          </WalletTrigger>
           <span className="tabular-nums text-white/65">
             {rows.length === 1 ? "1 trade" : `${rows.length} trades`}, bought <span className="font-semibold text-up">{dollars(sum(true))}</span>, sold <span className="font-semibold text-down">{dollars(sum(false))}</span>
           </span>
@@ -151,7 +187,7 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
           <span className="max-md:hidden">Side</span>
           <span className="text-right">USD</span>
           <span className="truncate text-right">{plain(market?.symbol ?? "", 14) || "Coins"}</span>
-          <span className="text-right max-md:hidden">SOL</span>
+          <span className="inline-flex items-center justify-end gap-1 max-md:hidden"><SolMark size={10} />SOL</span>
           <span className="text-right max-md:hidden">Price</span>
           <span className="pl-3">Wallet</span>
           <span />
@@ -159,7 +195,16 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
         <ul>
           {rows
             ? rows.map((trade, i) => (
-                <Row key={trade.id} trade={trade} age={age((now - trade.at) / 1000)} wide={Math.round((trade.usd / most) ** 0.75 * 100)} fresh={i < fold || now - (seen.current.get(trade.id) ?? 0) < NEW_MS} creator={trade.trader === market?.maker} onPick={pick} />
+                <Row
+                  key={trade.id}
+                  trade={trade}
+                  age={age((now - trade.at) / 1000)}
+                  wide={Math.round((trade.usd / most) ** 0.75 * 100)}
+                  fresh={i < fold || now - (seen.current.get(trade.id) ?? 0) < NEW_MS}
+                  maker={maker}
+                  inspector={inspector}
+                  onPick={pick}
+                />
               ))
             : BLANK.map((i) => (
                 <li key={i} className={`${COLUMNS} h-[31px] border-b border-white/[0.06] text-[13px] text-white/25`}>
@@ -182,8 +227,43 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
   );
 }
 
-const Row = memo(function Row({ trade: { tx, at, buy, usd, sol, amount: coins, price: paid, trader, marks }, age, wide, fresh, creator, onPick }: { trade: Trade; age: string; wide: number; fresh: boolean; creator: boolean; onPick: (trader: string) => void }) {
+type WalletInspector = ReturnType<typeof useWalletInspector>;
+
+const Row = memo(function Row({
+  trade: { tx, at, buy, usd, sol, amount: coins, price: paid, trader, marks },
+  age,
+  wide,
+  fresh,
+  maker,
+  inspector,
+  onPick,
+}: {
+  trade: Trade;
+  age: string;
+  wide: number;
+  fresh: boolean;
+  maker: string | null;
+  inspector: WalletInspector;
+  onPick: (trader: string) => void;
+}) {
   const tone = buy ? "text-up" : "text-down";
+  const creator = maker !== null && trader === maker;
+  const node = inspector?.nodeByAddress.get(trader);
+  const cluster = node?.clusterId != null ? inspector?.clusterById.get(node.clusterId) : undefined;
+  const clusterNumber =
+    node?.clusterId != null
+      ? (inspector?.clusterNumberById.get(node.clusterId) ?? node.clusterId + 1)
+      : undefined;
+  const roles = resolveWalletRoles({
+    address: trader,
+    myWallet: inspector?.myWallet,
+    maker,
+    node,
+    cluster,
+    clusterNumber,
+    feedMarks: marks,
+    tradeUsd: usd,
+  });
   return (
     <li className={`relative border-b border-white/[0.06] ${fresh ? styles.fresh : ""}`} style={{ "--light": buy ? "rgb(70 201 136 / 0.42)" : "rgb(240 69 79 / 0.42)" } as React.CSSProperties}>
       <span aria-hidden className={`absolute inset-y-0 left-0 ${buy ? "bg-up/[0.08]" : "bg-down/[0.09]"}`} style={{ width: `${wide}%` }} />
@@ -194,12 +274,24 @@ const Row = memo(function Row({ trade: { tx, at, buy, usd, sol, amount: coins, p
         <span className="truncate text-right">{amount(coins)}</span>
         <span className="truncate text-right max-md:hidden">{amount(sol)}</span>
         <span className={`whitespace-nowrap text-right max-md:hidden ${tone}`}><Price of={paid} /></span>
-        <span className="flex min-w-0 items-center gap-1 pl-3">
-          <button type="button" onClick={() => onPick(trader)} title={`${trader}. Show only its trades`} className="h-[26px] min-w-0 truncate rounded-[5px] text-left font-mono text-[12.5px] text-white/80 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2">
-            {creator ? <CreatorMark /> : short(trader, 4)}
+        <WalletTrigger
+          address={trader}
+          tradeUsd={usd}
+          feedMarks={marks}
+          className="flex min-w-0 items-center gap-1.5 pl-3"
+        >
+          <button
+            type="button"
+            onClick={() => onPick(trader)}
+            aria-label={`Show only trades by ${trader}`}
+            className={`h-[26px] min-w-0 truncate rounded-[5px] text-left font-mono text-[12.5px] transition-colors hover:underline focus-visible:-outline-offset-2 ${
+              creator ? "font-semibold text-accent" : "text-white/85 hover:text-white"
+            }`}
+          >
+            {short(trader, 4)}
           </button>
-          {!creator && <Marks of={marks?.slice(0, 1)} className="max-2xl:hidden" />}
-        </span>
+          {roles.length > 0 && <WalletRoleIcons roles={roles} max={2} size={13} />}
+        </WalletTrigger>
         <span className="flex justify-end [&_a]:size-7 [&_a]:rounded-[6px]">
           <Look at={tx} kind="tx" />
         </span>

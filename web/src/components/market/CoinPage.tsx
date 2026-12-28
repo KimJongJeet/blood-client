@@ -38,6 +38,7 @@ import { TokenIntelRail } from "./TokenIntelRail";
 import { type QuickOrder, TradeBox } from "./TradeBox";
 import { Traders } from "./Traders";
 import { EVERY, type Kind, Kinds, Trades } from "./Trades";
+import { WalletInspectorProvider } from "./WalletHoverCard";
 
 /** Blood single-viewport 3-column coin trading terminal: header strip, candles + workbench, full-height live tape, and execution/intel rail. */
 export function CoinPage({ mint }: { mint: string }) {
@@ -188,119 +189,130 @@ export function CoinPage({ mint }: { mint: string }) {
 
   return (
     <main className="mx-auto w-full max-xl:max-w-[1600px] max-xl:px-[clamp(14px,4.5vw,56px)] max-xl:pb-20 max-xl:pt-3 xl:flex xl:h-[calc(100dvh-61px)] xl:max-w-[1920px] xl:flex-col xl:overflow-hidden xl:border-x xl:border-white/[0.08] xl:bg-ink">
-      {/* Row 1: Full-width flush coin header strip */}
-      <div className="max-xl:mb-3 xl:shrink-0">
-        <Head
-          mint={mint}
-          market={market}
-          token={token ?? null}
-          place={place}
-          pools={pools}
-          ath={ath}
-          safety={safety}
-          onOpenClusters={openClusters}
-        />
-      </div>
-
-      {/* Row 2: 3-column hairline workspace on desktop (>= 1280px), natural stacked order on mobile/tablet */}
-      <div
-        className={`max-xl:grid max-xl:grid-cols-[minmax(0,1fr)] max-xl:gap-3 max-xl:[grid-template-areas:'chart''trade''figures''intel''tables'] xl:grid xl:min-h-0 xl:flex-1 ${desktopCols}`}
+      <WalletInspectorProvider
+        mint={mint}
+        market={market}
+        sol={sol}
+        safety={safety}
+        trades={tradesPage.trades}
+        myWallet={walletAddress}
+        onPickWallet={pickWallet}
+        onOpenClusters={openClusters}
       >
-        {/* Column 1: Candles chart + bottom multi-tab workbench */}
-        <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col">
-          <div
-            className={`min-w-0 overflow-hidden max-xl:card max-xl:h-[420px] max-xl:sm:h-[480px] max-xl:[grid-area:chart] xl:rounded-none xl:border-0 ${
-              expanded ? "xl:min-h-[220px] xl:flex-[0.62]" : "xl:min-h-[260px] xl:flex-[1.52]"
-            }`}
-          >
-            <Chart
-              mint={mint}
-              market={market}
-              venue={place?.dex || market?.launchpad || null}
-              sol={sol}
-              safety={safety}
-              myAvgBuy={position.avgBuyPrice}
-              topHoldersAvgBuy={benchmarks.avgBuyPrice}
-              topHoldersAvgSell={benchmarks.avgSellPrice}
-              onAth={setAth}
-            />
-          </div>
-
-          <Tables
+        {/* Row 1: Full-width flush coin header strip */}
+        <div className="max-xl:mb-3 xl:shrink-0">
+          <Head
             mint={mint}
-            symbol={symbol}
             market={market}
+            token={token ?? null}
+            place={place}
             pools={pools}
+            ath={ath}
             safety={safety}
-            tradesPage={tradesPage}
-            makerHistory={makerHistory}
-            connected={connected}
-            walletAddress={walletAddress}
-            position={position}
-            myTrades={myTrades}
-            tab={tab}
-            onTab={selectTab}
-            kind={kind}
-            onKind={setKind}
-            who={who}
-            onWho={setWho}
-            showTape={showTape}
-            onToggleTape={() => setShowTape((open) => !open)}
-            expanded={expanded}
-            onToggleExpand={() => setWorkbenchExpand((prev) => (prev ? false : "manual"))}
-            onQuickSell={handleQuickSell}
-            sectionRef={tablesRef}
+            onOpenClusters={openClusters}
           />
         </div>
 
-        {/* Column 2: Full-height streaming trade tape on desktop (>= 1280px) */}
-        {showTape && (
-          <div className="hidden xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:overflow-hidden xl:border-l xl:border-white/10">
-            <LiveTape
+        {/* Row 2: 3-column hairline workspace on desktop (>= 1280px), natural stacked order on mobile/tablet */}
+        <div
+          className={`max-xl:grid max-xl:grid-cols-[minmax(0,1fr)] max-xl:gap-3 max-xl:[grid-template-areas:'chart''trade''figures''intel''tables'] xl:grid xl:min-h-0 xl:flex-1 ${desktopCols}`}
+        >
+          {/* Column 1: Candles chart + bottom multi-tab workbench */}
+          <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col">
+            <div
+              className={`min-w-0 overflow-hidden max-xl:card max-xl:h-[420px] max-xl:sm:h-[480px] max-xl:[grid-area:chart] xl:rounded-none xl:border-0 ${
+                expanded ? "xl:min-h-[220px] xl:flex-[0.62]" : "xl:min-h-[260px] xl:flex-[1.52]"
+              }`}
+            >
+              <Chart
+                mint={mint}
+                market={market}
+                venue={place?.dex || market?.launchpad || null}
+                sol={sol}
+                safety={safety}
+                myAvgBuy={position.avgBuyPrice}
+                topHoldersAvgBuy={benchmarks.avgBuyPrice}
+                topHoldersAvgSell={benchmarks.avgSellPrice}
+                onAth={setAth}
+              />
+            </div>
+
+            <Tables
               mint={mint}
-              page={tradesPage}
+              symbol={symbol}
               market={market}
-              sol={sol}
+              pools={pools}
               safety={safety}
-              myWallet={walletAddress}
-              onPickWallet={pickWallet}
+              tradesPage={tradesPage}
+              makerHistory={makerHistory}
+              connected={connected}
+              walletAddress={walletAddress}
+              position={position}
+              myTrades={myTrades}
+              tab={tab}
+              onTab={selectTab}
+              kind={kind}
+              onKind={setKind}
+              who={who}
+              onWho={setWho}
+              showTape={showTape}
+              onToggleTape={() => setShowTape((open) => !open)}
+              expanded={expanded}
+              onToggleExpand={() => setWorkbenchExpand((prev) => (prev ? false : "manual"))}
+              onQuickSell={handleQuickSell}
+              sectionRef={tablesRef}
             />
           </div>
-        )}
 
-        {/* Column 3: Right execution & token intelligence rail */}
-        <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:divide-y xl:divide-white/10 xl:overflow-y-auto xl:border-l xl:border-white/10 xl:bg-panel [scrollbar-width:thin]">
-          <div className="min-w-0 max-xl:[grid-area:figures] xl:shrink-0">
-            <Figures market={market} pools={pools} sol={sol} />
-          </div>
-
-          <div ref={tradeRef} className="min-w-0 scroll-mt-4 max-xl:[grid-area:trade] xl:shrink-0">
-            {token ? (
-              <TradeBox
-                token={token}
+          {/* Column 2: Full-height streaming trade tape on desktop (>= 1280px) */}
+          {showTape && (
+            <div className="hidden xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:overflow-hidden xl:border-l xl:border-white/10">
+              <LiveTape
+                mint={mint}
+                page={tradesPage}
                 market={market}
                 sol={sol}
-                position={position}
-                quickOrder={quickOrder}
-                onOpenPosition={() => openTab("position")}
+                safety={safety}
+                myWallet={walletAddress}
+                onPickWallet={pickWallet}
               />
-            ) : (
-              <div className="h-[265px] bg-panel max-xl:card" />
-            )}
-          </div>
+            </div>
+          )}
 
-          <div className="min-w-0 max-xl:[grid-area:intel] xl:flex xl:flex-[1_0_auto] xl:flex-col">
-            <TokenIntelRail
-              mint={mint}
-              market={market}
-              place={place}
-              safety={safety}
-              symbol={symbol}
-              onOpenClusters={openClusters}
-            />
+          {/* Column 3: Right execution & token intelligence rail */}
+          <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col xl:divide-y xl:divide-white/10 xl:overflow-y-auto xl:border-l xl:border-white/10 xl:bg-panel [scrollbar-width:thin]">
+            <div className="min-w-0 max-xl:[grid-area:figures] xl:shrink-0">
+              <Figures market={market} pools={pools} sol={sol} />
+            </div>
+
+            <div ref={tradeRef} className="min-w-0 scroll-mt-4 max-xl:[grid-area:trade] xl:shrink-0">
+              {token ? (
+                <TradeBox
+                  token={token}
+                  market={market}
+                  sol={sol}
+                  position={position}
+                  quickOrder={quickOrder}
+                  onOpenPosition={() => openTab("position")}
+                />
+              ) : (
+                <div className="h-[265px] bg-panel max-xl:card" />
+              )}
+            </div>
+
+            <div className="min-w-0 max-xl:[grid-area:intel] xl:flex xl:flex-[1_0_auto] xl:flex-col">
+              <TokenIntelRail
+                mint={mint}
+                market={market}
+                place={place}
+                safety={safety}
+                symbol={symbol}
+                onOpenClusters={openClusters}
+              />
+            </div>
           </div>
         </div>
-      </div>
+      </WalletInspectorProvider>
 
       {/* Sticky mobile quick-trade bar — balanced polarity, auto-hides when inline TradeBox is in view */}
       <div

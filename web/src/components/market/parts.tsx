@@ -134,7 +134,7 @@ export function Marks({ of, className = "" }: { of: string[] | undefined; classN
 export function Wallet({ address, name, who, creator, onPick }: { address: string; name: string | null; who?: string | null; creator: boolean; onPick: (address: string) => void }) {
   return (
     <>
-      <button type="button" onClick={() => onPick(address)} title={`${address}. Show its trades`} className={`h-[34px] min-w-0 truncate rounded-[8px] text-left transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2 ${name ? "font-semibold" : "font-mono text-[14px] text-white/85"}`}>
+      <button type="button" onClick={() => onPick(address)} aria-label={`Show trades by ${name ?? address}`} className={`h-[34px] min-w-0 truncate rounded-[8px] text-left transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2 ${name ? "font-semibold" : "font-mono text-[14px] text-white/85"}`}>
         {name ?? short(address, 4)}
       </button>
       {creator && <CreatorMark />}

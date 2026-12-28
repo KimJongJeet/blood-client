@@ -2,14 +2,18 @@
 
 import { ArrowUp } from "@phosphor-icons/react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import type { ForensicsCluster, ForensicsNode } from "@/lib/forensics-read";
 import { short } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import { type Trade, type Trades as TradesPage, useTradesOf } from "@/lib/trades";
+import { resolveWalletRoles } from "@/lib/wallet-roles";
 import { SolMark } from "../icons/BrandIcons";
+import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import styles from "./market.module.css";
 import { Price, useNow } from "./parts";
+import { useWalletInspector, WalletTrigger } from "./WalletHoverCard";
 
 type TapeFilter = "all" | "mine" | "dev" | "bundlers" | "whales";
 type AmountUnit = "sol" | "usd";
@@ -30,10 +34,7 @@ const NEW_MS = 2_500;
 /** Cap rendered DOM rows so the live tape stays 60fps beside the chart. */
 const MAX_ROWS = 150;
 const WHALE_FILTER_USD = 500;
-const WHALE_MARK_USD = 1_000;
 const BLANK = Array.from({ length: 24 }, (_, i) => i);
-
-type RoleMark = { text: string; tone: string; title: string };
 
 /** Compact SOL amount without a trailing unit (the column header shows SOL). */
 function compactSol(n: number | null): string {
@@ -85,12 +86,35 @@ export function LiveTape({
         : null;
   const focusedTrades = useTradesOf(mint, focusedWallet);
 
+  const inspector = useWalletInspector();
+  const fallbackForensics = useMemo(() => {
+    if (inspector) return null;
+    const forensics = safety?.forensics;
+    const nodeByAddress = new Map<string, ForensicsNode>();
+    const clusterById = new Map<number, ForensicsCluster>();
+    const clusterNumberById = new Map<number, number>();
+    if (!forensics) return { nodeByAddress, clusterById, clusterNumberById };
+    for (const node of forensics.nodes) {
+      nodeByAddress.set(node.address, node);
+    }
+    forensics.clusters.forEach((cluster, index) => {
+      clusterById.set(cluster.id, cluster);
+      clusterNumberById.set(cluster.id, index + 1);
+    });
+    return { nodeByAddress, clusterById, clusterNumberById };
+  }, [inspector, safety]);
+
+  const nodeByAddress = inspector?.nodeByAddress ?? fallbackForensics?.nodeByAddress;
+  const clusterById = inspector?.clusterById ?? fallbackForensics?.clusterById;
+  const clusterNumberById = inspector?.clusterNumberById ?? fallbackForensics?.clusterNumberById;
+
   const bundlers = useMemo(() => {
     const set = new Set<string>();
     const forensics = safety?.forensics;
     if (!forensics) return set;
     for (const wallet of forensics.block0Bundlers.wallets) set.add(wallet);
     for (const wallet of forensics.delayedBundlers.wallets) set.add(wallet);
+    for (const wallet of forensics.syncWaves?.wallets ?? []) set.add(wallet);
     return set;
   }, [safety]);
 
@@ -151,7 +175,8 @@ export function LiveTape({
   };
 
   const supply = market?.supply && market.supply > 0 ? market.supply : null;
-  const maker = market?.maker ?? null;
+  const maker = market?.maker ?? inspector?.maker ?? null;
+  const resolvedMyWallet = myWallet ?? inspector?.myWallet ?? null;
 
   const emptyMessage =
     activeFilter === "mine"
@@ -175,6 +200,7 @@ export function LiveTape({
   return (
     <section
       aria-label="Live trade tape"
+      data-inspector-rail="left"
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-panel"
     >
       {/* Compact top filter bar + SOL/USD amount unit toggle (36px exact height to align with Chart toolbar) */}
@@ -261,7 +287,11 @@ export function LiveTape({
         <ul>
           {rows
             ? rows.map((trade, i) => {
-                const role = roleOf(trade, myWallet, maker, bundlers);
+                const node = nodeByAddress?.get(trade.trader) ?? null;
+                const cluster =
+                  node?.clusterId != null ? (clusterById?.get(node.clusterId) ?? null) : null;
+                const clusterNumber =
+                  node?.clusterId != null ? (clusterNumberById?.get(node.clusterId) ?? null) : null;
                 const tradeSol =
                   trade.sol !== null && trade.sol !== undefined
                     ? trade.sol
@@ -281,7 +311,11 @@ export function LiveTape({
                     ageText={age((now - trade.at) / 1000)}
                     wide={wide}
                     fresh={fresh}
-                    role={role}
+                    myWallet={resolvedMyWallet}
+                    maker={maker}
+                    node={node}
+                    cluster={cluster}
+                    clusterNumber={clusterNumber}
                     onPickWallet={onPickWallet}
                   />
                 );
@@ -311,39 +345,18 @@ export function LiveTape({
   );
 }
 
-/** Resolves the highest-priority bare monospace role mark for a trade row. */
-function roleOf(
-  trade: Trade,
-  myWallet: string | null,
-  maker: string | null,
-  bundlers: ReadonlySet<string>,
-): RoleMark | null {
-  if (myWallet && trade.trader === myWallet) {
-    return { text: "YOU", tone: "text-white", title: "Your connected wallet" };
-  }
-  if (maker && trade.trader === maker) {
-    return { text: "DEV", tone: "text-accent", title: "Token creator" };
-  }
-  if (bundlers.has(trade.trader)) {
-    return { text: "BND", tone: "text-[#f59e0b]", title: "Detected launch bundler" };
-  }
-  if (trade.marks?.includes("sniper")) {
-    return { text: "SNP", tone: "text-white/60", title: "Early sniper wallet" };
-  }
-  if (trade.usd >= WHALE_MARK_USD) {
-    return { text: "WHL", tone: "text-white/70", title: "$1,000+ whale trade" };
-  }
-  return null;
-}
-
 const TapeRow = memo(function TapeRow({
-  trade: { at, buy, price: paid, trader },
+  trade: { at, buy, marks, price: paid, trader, usd },
   amtText,
   supply,
   ageText,
   wide,
   fresh,
-  role,
+  myWallet,
+  maker,
+  node,
+  cluster,
+  clusterNumber,
   onPickWallet,
 }: {
   trade: Trade;
@@ -352,11 +365,29 @@ const TapeRow = memo(function TapeRow({
   ageText: string;
   wide: number;
   fresh: boolean;
-  role: RoleMark | null;
+  myWallet: string | null;
+  maker: string | null;
+  node: ForensicsNode | null;
+  cluster: ForensicsCluster | null;
+  clusterNumber: number | null;
   onPickWallet: (wallet: string) => void;
 }) {
   const tone = buy ? "text-up" : "text-down";
   const mc = supply !== null ? paid * supply : null;
+  const roles = useMemo(
+    () =>
+      resolveWalletRoles({
+        address: trader,
+        myWallet,
+        maker,
+        node,
+        cluster,
+        clusterNumber,
+        feedMarks: marks,
+        tradeUsd: usd,
+      }),
+    [trader, myWallet, maker, node, cluster, clusterNumber, marks, usd],
+  );
 
   return (
     <li
@@ -382,24 +413,22 @@ const TapeRow = memo(function TapeRow({
         <span className="truncate text-right text-white/80">
           {mc !== null ? dollars(mc) : <Price of={paid} />}
         </span>
-        <span className="flex min-w-0 items-center gap-1 pl-1.5">
+        <WalletTrigger
+          address={trader}
+          tradeUsd={usd}
+          feedMarks={marks}
+          className="flex min-w-0 items-center gap-1 pl-1.5"
+        >
           <button
             type="button"
             onClick={() => onPickWallet(trader)}
-            title={`${trader}. Filter trades by this wallet`}
+            aria-label={`Filter trades by ${trader}`}
             className="min-w-0 truncate rounded-[4px] py-0.5 text-left font-mono text-[11.5px] text-white/80 transition-colors hover:text-white hover:underline focus-visible:-outline-offset-2"
           >
             {short(trader, 3)}
           </button>
-          {role && (
-            <span
-              title={role.title}
-              className={`shrink-0 font-mono text-[10px] font-semibold tracking-tight ${role.tone}`}
-            >
-              {role.text}
-            </span>
-          )}
-        </span>
+          {roles.length > 0 && <WalletRoleIcons roles={roles} max={2} size={13} />}
+        </WalletTrigger>
         <span
           title={new Date(at).toLocaleString("en-US")}
           className="text-right text-[11.5px] text-white/60"
