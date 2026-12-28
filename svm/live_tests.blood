@@ -343,3 +343,345 @@ test "nothing that comes through the pipe stops the program" {
         assert std.bytes.load_u32_le(back, 0).to_u64() == back.len() - 4 && std.bytes.load_u64_le(back, 4) == 9
     }
 }
+
+priv fn synth_key(n: u64, tag: u8) -> Key {
+    Key { bytes: std.crypto.sha256([tag, (n & 0xff).to_u8(), ((n >> 8) & 0xff).to_u8(), ((n >> 16) & 0xff).to_u8(), 0x5a]) }
+}
+
+priv fn birth_named(mint: Key, maker: Key, name: str, symbol: str, uri: str, mayhem: bool) -> Event {
+    let data = told(COIN_CREATED)
+    worded(mut data, name)
+    worded(mut data, symbol)
+    worded(mut data, uri)
+    for one in [mint, curve_of(mint), maker, maker] { data.push_bytes(one.bytes) }
+    data.push_u64_le(1_800_000_000)
+    for n in [1_073_000_000_000_000u64, 30_000_000_000, 793_100_000_000_000, 1_000_000_000_000_000] { data.push_u64_le(n) }
+    data.push_bytes(TOKEN_2022.bytes)
+    data.push(if mayhem { 1 } else { 0 })
+    data.push(0)
+    data.push_bytes(SYSTEM.bytes)
+    data.push_u64_le(0)
+    Event { program: PUMP, data: move data }
+}
+
+priv fn patch_u32_le(mut buf: Vec<u8>, at: u64, v: u32) {
+    buf[at] = (v & 0xff).to_u8()
+    buf[at + 1] = ((v >> 8) & 0xff).to_u8()
+    buf[at + 2] = ((v >> 16) & 0xff).to_u8()
+    buf[at + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+priv fn patch_u64_le(mut buf: Vec<u8>, at: u64, v: u64) {
+    for i in 0u64..8 { buf[at + i] = ((v >> (i * 8)) & 0xff).to_u8() }
+}
+
+priv fn empty_block_frame(slot: u64, parent: u64, made_ms: u64, hash: Key) -> Vec<u8> {
+    let frame: Vec<u8> = [1]
+    frame.push_u64_le(slot)
+    frame.push_u64_le(parent)
+    frame.push_u64_le(made_ms)
+    frame.push_u64_le(0)
+    frame.push_bytes(hash.bytes)
+    frame.push_u32_le(0)
+    frame
+}
+
+test "a market snapshot restores coins, pools, makers and all pages identically" {
+    let l = calm_live()
+    l.market.sol = 142.75
+    l.market.sol_at = 1_800_000_005
+    l.market.since = 1_799_990_000
+
+    let (mint1, mint2, mint3) = (who(1), who(2), who(3))
+    let (maker1, maker2, fan1, fan2) = (who(10), who(11), who(12), who(13))
+
+    // Coin 1: active on bonding curve with multiple candles, wallets, and early buyer flags.
+    l.market.births(l.bank.store, [birth_named(mint1, maker1, "Drop Alpha", "DROP", "https://example.com/drop.json", false)])
+    let p1 = l.market.find(mint1) ?? NO_PLACE
+    assert p1 != NO_PLACE
+    l.market.hold([Holding { account: who(20), mint: mint1, owner: maker1, before: 0, after: 1_500_000_000_000 }])
+    l.market.hear(l.bank.store, [deal_told(mint1, maker1, true, 1_000_000_000, 1_500_000_000_000, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))], [1; 64])
+    l.market.now += 65
+    l.market.slot += 150
+    l.market.hold([Holding { account: who(21), mint: mint1, owner: fan1, before: 0, after: 2_500_000_000_000 }])
+    l.market.hear(l.bank.store, [deal_told(mint1, fan1, true, 2_000_000_000, 2_500_000_000_000, 33_000_000_000, 975_454_545_454_545, 0, SYSTEM, (0, 0))], [2; 64])
+    l.market.now += 3_605
+    l.market.slot += 9_000
+    l.market.hold([Holding { account: who(21), mint: mint1, owner: fan1, before: 2_500_000_000_000, after: 500_000_000_000 }])
+    l.market.hear(l.bank.store, [deal_told(mint1, fan1, false, 1_500_000_000, 2_000_000_000_000, 31_500_000_000, 1_021_904_761_904_761, 0, SYSTEM, (0, 0))], [3; 64])
+    l.market.coins[p1].checked = l.market.slot
+
+    // Coin 2: mayhem enabled, bonded to pool with negative imagined reserve, parts/sides, and anonymous trade sentinel (who == u32.MAX).
+    l.market.births(l.bank.store, [birth_named(mint2, maker1, "Mayhem Pool", "MPOOL", "https://example.com/mpool.json", true)])
+    let p2 = l.market.find(mint2) ?? NO_PLACE
+    assert p2 != NO_PLACE && l.market.coins[p2].mayhem && l.market.coins[p2].sides.len() == 2
+    let pool2 = pool_of(mint2, WRAPPED)
+    l.market.bond(l.bank.store, p2, pool2)
+    l.market.hold([Holding { account: who(22), mint: mint2, owner: fan2, before: 0, after: 4_000_000_000_000 }])
+    l.market.note(p2, CoinDeal {
+        at: l.market.now, slot: l.market.slot, buy: true, who: .Some(fan2), money: 5_000_000_000, coins: 4_000_000_000_000,
+        inside: 85_000_000_000, imagined: -123_456_789, coins_inside: 200_000_000_000_000, seal: [4; 64],
+    })
+    // Include a CoinTrade with who == std.u32.MAX to exercise the wallet-sentinel guard on restore.
+    l.market.coins[p2].trades.push(CoinTrade {
+        seal: [5; 64], at: l.market.now.to_u32(), buy: false, money: 0.25, coins: 1000.0, price: 0.00025, rate: 142.75, who: std.u32.MAX,
+    })
+    l.market.coins[p2].traded += 1
+
+    // Coin 3: second maker so makers map holds multiple entries with distinct (created, bonded) pairs.
+    l.market.births(l.bank.store, [birth_named(mint3, maker2, "Third Coin", "THRD", "https://example.com/thrd.json", false)])
+
+    let snap = l.market.snapshot()
+    assert snap.len() > 12 && std.bytes.eq(snap.view_of()[0..8], b"BLOODMK1")
+
+    // Restore under a completely different SipKey.
+    let .Some(restored) = Market.restore(snap, std.crypto.SipKey.from_bytes([9; 16])) else { assert false; return }
+    assert restored.since == l.market.since && restored.now == l.market.now && restored.slot == l.market.slot
+    assert restored.sol.to_bits() == l.market.sol.to_bits() && restored.sol_at == l.market.sol_at
+    assert restored.made == l.market.made && restored.trades == l.market.trades
+    assert restored.coins.len() == l.market.coins.len()
+    assert restored.makers.get_cloned(maker1) == .Some((2, 1))
+    assert restored.makers.get_cloned(maker2) == .Some((1, 0))
+    assert restored.spots.get_cloned(curve_of(mint1)) == .Some(p1)
+    assert restored.spots.get_cloned(curve_of(mint2)) == .Some(p2)
+    assert restored.spots.get_cloned(pool2) == .Some(p2)
+
+    let rc2: view Coin = restored.coins[p2]
+    assert rc2.pool == .Some(pool2) && rc2.mayhem && rc2.imagined == -123_456_789
+    assert rc2.parts.len() == l.market.coins[p2].parts.len() && rc2.sides.len() == l.market.coins[p2].sides.len()
+    assert rc2.trades[rc2.trades.len() - 1].who == std.u32.MAX
+    assert rc2.who.get_cloned(fan2) == l.market.coins[p2].who.get_cloned(fan2)
+
+    let l2 = calm_live()
+    l2.market = move restored
+
+    let (m1, m2) = (mint1.text(), mint2.text())
+    for path in [
+        "/market/new",
+        "/market/top/1h",
+        "/market/of/$m1,$m2",
+        "/market/find/drop",
+        "/market/find/mpool",
+        "/market/trades/$m1",
+        "/market/trades/$m2",
+        "/market/trader/$m1/${maker1.text()}",
+        "/market/trader/$m2/${fan2.text()}",
+        "/market/holders/$m1",
+        "/market/holders/$m2",
+        "/market/traders/$m1",
+        "/market/traders/$m2",
+        "/market/candles/$m1/1/10",
+        "/market/candles/$m1/60/10",
+        "/market/candles/$m1/3600/10",
+        "/market/candles/$m2/60/10",
+        "/market/about/$m1",
+        "/market/about/$m2",
+    ] {
+        let before = paged(l, path)
+        let after = paged(l2, path)
+        assert before != "none" && before == after
+    }
+}
+
+test "corrupted or truncated market snapshots are cleanly refused" {
+    let key_seed = std.crypto.SipKey.from_bytes([7; 16])
+    // Empty and short buffers.
+    assert Market.restore([], key_seed) is .None
+    assert Market.restore(b"BLOODMK", key_seed) is .None
+    assert Market.restore(b"BLOODMK1", key_seed) is .None
+
+    // Build a small valid snapshot with 1 coin, 1 maker, 1 wallet, 1 trade, and bars.
+    let l = calm_live()
+    let (mint, maker) = (who(1), who(2))
+    l.market.births(l.bank.store, [birth(mint, maker)])
+    l.market.hold([Holding { account: who(20), mint, owner: maker, before: 0, after: 1_000_000_000_000 }])
+    l.market.hear(l.bank.store, [deal_told(mint, maker, true, 1_000_000_000, 1_000_000_000_000, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))], [1; 64])
+    let snap = l.market.snapshot()
+    assert Market.restore(snap, key_seed) is .Some(_)
+
+    // Wrong magic.
+    let bad_magic = snap.clone()
+    bad_magic[7] = '2'
+    assert Market.restore(bad_magic, key_seed) is .None
+
+    // Wrong version.
+    for v in [0u32, 2, 99] {
+        let bad_ver = snap.clone()
+        patch_u32_le(mut bad_ver, 8, v)
+        assert Market.restore(bad_ver, key_seed) is .None
+    }
+
+    // Trailing garbage byte.
+    let extra = snap.clone()
+    extra.push(0)
+    assert Market.restore(extra, key_seed) is .None
+
+    // Truncated at many offsets across header, makers, coin fields, bars, wallets, and trades.
+    for cut in 0u64..less(250, snap.len()) { assert Market.restore(snap.view_of()[0..cut], key_seed) is .None }
+    let step: u64 = 17
+    let cut: u64 = 250
+    while cut < snap.len() {
+        assert Market.restore(snap.view_of()[0..cut], key_seed) is .None
+        cut += step
+    }
+    assert Market.restore(snap.view_of()[0..snap.len() - 1], key_seed) is .None
+
+    // Bogus huge lengths: makers count and coins count.
+    let huge_makers = snap.clone()
+    patch_u32_le(mut huge_makers, 68, 0xffff_ffff)
+    assert Market.restore(huge_makers, key_seed) is .None
+
+    let over_makers = snap.clone()
+    patch_u32_le(mut over_makers, 68, (COINS_FULL * 2 + 1).to_u32())
+    assert Market.restore(over_makers, key_seed) is .None
+
+    // With 1 maker (40 bytes), coins_len sits at 72 + 40 = 112.
+    let coins_len_off: u64 = 72 + 40
+    assert std.bytes.load_u32_le(snap, coins_len_off) == 1
+    let huge_coins = snap.clone()
+    patch_u32_le(mut huge_coins, coins_len_off, 0xffff_ffff)
+    assert Market.restore(huge_coins, key_seed) is .None
+
+    let over_coins = snap.clone()
+    patch_u32_le(mut over_coins, coins_len_off, (COINS_FULL + 1).to_u32())
+    assert Market.restore(over_coins, key_seed) is .None
+
+    // Non-finite or negative sol.
+    for bits in [std.f64.NAN.to_bits(), std.f64.INFINITY.to_bits(), (-1.0f64).to_bits()] {
+        let bad_sol = snap.clone()
+        patch_u64_le(mut bad_sol, 36, bits)
+        assert Market.restore(bad_sol, key_seed) is .None
+    }
+
+    // Coin 0 starts at 116: mint(32), name_len(4) + "Drop"(4), symbol_len(4) + "DROP"(4), uri_len(4) + 29 bytes.
+    let name_len_off: u64 = 116 + 32
+    assert std.bytes.load_u32_le(snap, name_len_off) == 4
+    let bad_name_len = snap.clone()
+    patch_u32_le(mut bad_name_len, name_len_off, 65)
+    assert Market.restore(bad_name_len, key_seed) is .None
+
+    let bad_utf8 = snap.clone()
+    bad_utf8[name_len_off + 4] = 0xff
+    assert Market.restore(bad_utf8, key_seed) is .None
+
+    // small sits at: 116 + 32 + 8 + 8 + 33 + 32(maker) + 8(made) + 8(slot) + 32(quote) = 277.
+    let small_off: u64 = 116 + 32 + 8 + 8 + 33 + 32 + 8 + 8 + 32
+    assert std.bytes.load_u64_le(snap, small_off) == (1_000_000.0f64).to_bits()
+    assert std.bytes.load_u64_le(snap, small_off + 8) == (1_000_000_000.0f64).to_bits()
+    for bits in [(0.0f64).to_bits(), (-1.0f64).to_bits(), std.f64.NAN.to_bits(), std.f64.INFINITY.to_bits()] {
+        let bad_small = snap.clone()
+        patch_u64_le(mut bad_small, small_off, bits)
+        assert Market.restore(bad_small, key_seed) is .None
+        let bad_qsmall = snap.clone()
+        patch_u64_le(mut bad_qsmall, small_off + 8, bits)
+        assert Market.restore(bad_qsmall, key_seed) is .None
+    }
+
+    // Invalid pool tag (small_off + 16(small/qsmall) + 8(supply) + 32(curve) + 16(for_sale/unsold) = small_off + 72).
+    let pool_tag_off = small_off + 72
+    assert snap[pool_tag_off] == 0
+    let bad_pool_tag = snap.clone()
+    bad_pool_tag[pool_tag_off] = 2
+    assert Market.restore(bad_pool_tag, key_seed) is .None
+
+    // Out-of-bounds CoinTrade.who sits at the very last 4 bytes of this 1-trade snapshot.
+    let trade_who_off = snap.len() - 4
+    assert std.bytes.load_u32_le(snap, trade_who_off) == 0
+    let bad_who = snap.clone()
+    patch_u32_le(mut bad_who, trade_who_off, 1)
+    assert Market.restore(bad_who, key_seed) is .None
+
+    // traded < trades.len() (pool_tag_off + 1 + 8(bonded) + 1(mayhem) + 16(price/inside) + 8(holders) = pool_tag_off + 34).
+    let traded_off = pool_tag_off + 34
+    assert std.bytes.load_u64_le(snap, traded_off) == 1
+    let bad_traded = snap.clone()
+    patch_u64_le(mut bad_traded, traded_off, 0)
+    assert Market.restore(bad_traded, key_seed) is .None
+}
+
+test "loading a market snapshot preserves since and audits active coins on gap" {
+    let l = calm_live()
+    l.market.since = 1_799_999_000
+    l.market.now = 1_800_000_100
+    l.market.slot = 1000
+    let (active_mint, stale_mint, maker) = (who(1), who(2), who(3))
+    l.market.births(l.bank.store, [birth(active_mint, maker), birth(stale_mint, maker)])
+    let p_active = l.market.find(active_mint) ?? NO_PLACE
+    let p_stale = l.market.find(stale_mint) ?? NO_PLACE
+    l.market.coins[p_active].heard = 1_800_000_050
+    l.market.coins[p_active].moved = 1000
+    l.market.coins[p_active].checked = 1000
+    l.market.coins[p_stale].heard = 1_799_990_000
+    l.market.coins[p_stale].moved = 1000
+    l.market.coins[p_stale].checked = 1000
+    let snap = l.market.snapshot()
+
+    let l2 = calm_live()
+    l2.market = Market.new(l2.market.secret)
+    assert !l2.load_market(b"not a snapshot")
+    assert l2.market.coins.len() == 0
+    assert l2.load_market(snap)
+    assert l2.market.coins.len() == 2 && l2.market.since == 1_799_999_000
+
+    // First block arrives 5 minutes later (slot jumped from 1000 -> 1500): Live.block detects gap and preserves since.
+    let _ = l2.take(empty_block_frame(1500, 1499, 1_800_000_300_000, who(9)))
+    assert l2.market.since == 1_799_999_000
+    assert l2.market.slot == 1500 && l2.market.now == 1_800_000_300
+    assert l2.market.coins[p_active].moved == 1500 && l2.market.coins[p_active].checked == 1000
+    assert l2.market.coins[p_stale].moved == 1000 && l2.market.coins[p_stale].checked == 1000
+    let .Some(ask) = l2.ask() else { assert false; return }
+    assert holds(ask.keys, curve_of(active_mint))
+}
+
+test "background saver writes snapshots atomically and dismisses cleanly" {
+    let l = calm_live()
+    let (mint, maker) = (who(1), who(2))
+    l.market.births(l.bank.store, [birth(mint, maker)])
+    let expected = l.market.snapshot()
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let path = "/tmp/blood-svm-save-test-${std.perf.now_ns()}.bin"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let saver = Saver.start(path)?
+        assert saver.save(expected.clone())
+        saver.dismiss()
+        let on_disk = std.sys.Fs.read_regular_bounded(path, SAVE_READ_MAX)?
+        assert std.bytes.eq(on_disk, expected)
+        let .Some(restored) = Market.restore(on_disk, std.crypto.SipKey.from_bytes([5; 16])) else { assert false; return }
+        assert restored.coins.len() == 1 && restored.find(mint) is .Some(_)
+    }
+}
+
+test "snapshot and restore of 200 synthetic coins stay well under 50ms" {
+    let l = calm_live()
+    l.market.sol = 150.0
+    for i in 0u64..200 {
+        let mint = synth_key(i, 1)
+        let maker = synth_key(i % 40, 2)
+        l.market.births(l.bank.store, [birth_named(mint, maker, "Coin $i", "C$i", "https://example.com/coin/$i.json", i % 5 == 0)])
+        let place = l.market.find(mint) ?? NO_PLACE
+        for t in 0u64..6 {
+            let trader = synth_key(i * 10 + t, 3)
+            l.market.now += 1
+            l.market.slot += 1
+            l.market.hold([Holding { account: synth_key(i * 10 + t, 4), mint, owner: trader, before: 0, after: 1_000_000_000_000 }])
+            l.market.hear(l.bank.store, [deal_told(mint, trader, t % 2 == 0, 500_000_000, 1_000_000_000_000, 31_000_000_000 + t * 100_000_000, 1_030_000_000_000_000, 0, SYSTEM, (0, 0))], [(t + 1).to_u8(); 64])
+        }
+        if i % 4 == 0 { l.market.bond(l.bank.store, place, pool_of(mint, WRAPPED)) }
+    }
+    assert l.market.coins.len() == 200
+
+    let t0 = std.perf.now_ns()
+    let snap = l.market.snapshot()
+    let t1 = std.perf.now_ns()
+    let .Some(restored) = Market.restore(snap, std.crypto.SipKey.from_bytes([11; 16])) else { assert false; return }
+    let t2 = std.perf.now_ns()
+
+    let snap_us = (t1 - t0) / 1000
+    let restore_us = (t2 - t1) / 1000
+    let total_ms = (t2 - t0) / 1_000_000
+    provide { std.sys.SystemStdio } {
+        std.sys.Stdio.eprintln("save bench (200 coins, ${snap.len()} bytes): snapshot=${snap_us}us restore=${restore_us}us total=${total_ms}ms")
+    }
+    assert restored.coins.len() == 200 && restored.trades == l.market.trades
+    assert t2 - t0 < 50_000_000
+}

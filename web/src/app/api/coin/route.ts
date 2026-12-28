@@ -1,9 +1,11 @@
 import { COIN } from "@/lib/addresses";
 import type { Bank } from "@/lib/bank-types";
 import type { Coin } from "@/lib/coin";
+import { readMarket } from "@/lib/node";
+import { readCoins } from "@/lib/ours-read";
 
-// Says whether the coin is launched and what it is worth. The heart reads the chain and knows best. While it is silent or
-// has not looked yet, Jupiter stands in: it knows a coin a second or two after its launch.
+// Says whether the coin is launched and what it is worth. The heart reads the chain and knows best, followed by our own
+// Blood node. External metadata only stands in while both are silent or have not seen the coin yet.
 
 export const dynamic = "force-dynamic";
 
@@ -40,6 +42,24 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
     if (coin?.mint !== MINT) return;
     const { mint, name, symbol, stage } = coin;
     return { mint, name, symbol, stage, image: picture(coin.image), price: amount(coin.price), cap: amount(coin.cap), progress: Math.min(amount(coin.progress), 1) };
+  },
+  async () => {
+    if (!MINT) return;
+    const body = await readMarket(`/market/of/${MINT}`, 3);
+    if (!body) return;
+    const market = readCoins(JSON.parse(body))?.coins.find(({ market }) => market.mint === MINT)?.market;
+    if (!market) return;
+    const bonded = Boolean(market.bonded || market.pool);
+    return {
+      mint: MINT,
+      name: market.name,
+      symbol: market.symbol,
+      image: last?.mint === MINT ? last.image : null,
+      price: amount(market.price),
+      cap: amount(market.cap),
+      stage: bonded ? "pool" : "curve",
+      progress: bonded ? 1 : market.curve !== null ? Math.min(market.curve / 100, 1) : null,
+    };
   },
   async () => {
     const token = (await read<Token[]>(`https://api.jup.ag/tokens/v2/search?query=${MINT}`, 2500)).find(({ id }) => id === MINT);

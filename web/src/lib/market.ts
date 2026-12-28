@@ -3,13 +3,14 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { type Answer, coins } from "./jupiter";
 import { due, LANES, type Lane, MOST, rank, wait, type Want } from "./market-plan";
-import { isAddress, merge, readAll, SOL, writtenAt } from "./market-read";
+import { isAddress, merge, picture, readAll, record, SOL, writtenAt } from "./market-read";
 import { ourCoins } from "./ours";
 import { both, type OurCoins, type Ours } from "./ours-read";
 import { polled } from "./polled";
 
-// Live prices, volumes, holders and stats come from our own Blood node first (`/api/market/*`).
-// External metadata fills in icons, links and older coins that predate the node's start, with one store for the whole page.
+// Live prices, volumes, holders and stats come from our own Blood node first (`/api/market/*`),
+// and icons/links for node-tracked coins come from `/api/about/*`. External fallbacks only fill in
+// older coins that predate the node's start or non-pump tokens, with one store for the whole page.
 
 export const FRAMES = ["5m", "1h", "6h", "24h"] as const;
 export type Frame = (typeof FRAMES)[number];
@@ -86,10 +87,18 @@ const REMEMBERED = 3_000;
 /** How often the page looks whether something is due. It costs nothing. */
 const LOOK = 500;
 
+type AboutMeta = { icon: string | null; links: Market["links"] };
+/** Maximum concurrent `/api/about/[mint]` hydration requests. */
+const ABOUT_CONCURRENCY = 6;
+
 let known = NOTHING;
 let ourSol: number | null = null;
 const oursByMint = new Map<string, Ours>();
 const theirsByMint = new Map<string, Market>();
+const aboutByMint = new Map<string, AboutMeta>();
+const aboutAsked = new Set<string>();
+const aboutQueue: string[] = [];
+let aboutFlying = 0;
 const written = new Map<string, number>();
 const asked = new Map<string, number>();
 const wants = new Set<Want>();
@@ -107,16 +116,44 @@ function prune(next: Map<string, Market>) {
   const wanted = new Set([...fast, ...slow]);
   for (const mint of next.keys()) {
     if (next.size <= REMEMBERED * 0.8) break;
-    if (!wanted.has(mint)) for (const map of [next, oursByMint, theirsByMint, written, asked]) map.delete(mint);
+    if (!wanted.has(mint)) {
+      for (const map of [next, oursByMint, theirsByMint, aboutByMint, written, asked]) map.delete(mint);
+      aboutAsked.delete(mint);
+    }
   }
+}
+
+function href(v: unknown): string | null {
+  if (typeof v !== "string" || v.length > 600) return null;
+  try {
+    const url = new URL(v.trim());
+    return /^https?:$/.test(url.protocol) && url.hostname.includes(".") && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function applyAbout(market: Market, meta: AboutMeta | undefined): Market {
+  if (!meta) return market;
+  return {
+    ...market,
+    icon: meta.icon ?? market.icon,
+    links: {
+      site: meta.links.site ?? market.links.site,
+      x: meta.links.x ?? market.links.x,
+      telegram: meta.links.telegram ?? market.links.telegram,
+      discord: meta.links.discord ?? market.links.discord ?? null,
+    },
+  };
 }
 
 function commit(touched: Iterable<string>) {
   const next = new Map(known);
   let changed = false;
   for (const mint of touched) {
-    const combined = both(oursByMint.get(mint), theirsByMint.get(mint));
-    if (!combined) continue;
+    const base = both(oursByMint.get(mint), theirsByMint.get(mint));
+    if (!base) continue;
+    const combined = applyAbout(base, aboutByMint.get(mint));
     const had = next.get(mint);
     const now = merge(had, combined);
     if (now === had) continue;
@@ -127,6 +164,58 @@ function commit(touched: Iterable<string>) {
   prune(next);
   known = next;
   notify();
+}
+
+async function fetchAbout(mint: string) {
+  try {
+    const answer = await fetch(`/api/about/${mint}`, { signal: AbortSignal.timeout(8_000) });
+    if (answer.status === 404) return;
+    if (!answer.ok) {
+      aboutAsked.delete(mint);
+      return;
+    }
+    const raw = record(await answer.json());
+    const rawLinks = record(raw.links);
+    aboutByMint.set(mint, {
+      icon: picture(raw.image),
+      links: {
+        site: href(rawLinks.site),
+        x: href(rawLinks.x),
+        telegram: href(rawLinks.telegram),
+        discord: href(rawLinks.discord),
+      },
+    });
+    commit([mint]);
+  } catch {
+    aboutAsked.delete(mint);
+  }
+}
+
+function drainAbout() {
+  while (aboutFlying < ABOUT_CONCURRENCY && aboutQueue.length) {
+    const mint = aboutQueue.shift()!;
+    if (!oursByMint.get(mint)?.whole) {
+      aboutAsked.delete(mint);
+      continue;
+    }
+    aboutFlying++;
+    void fetchAbout(mint).finally(() => {
+      aboutFlying--;
+      drainAbout();
+    });
+  }
+}
+
+function hydrateAbout(mints: Iterable<string>) {
+  let added = false;
+  for (const mint of mints) {
+    if (mint === SOL || aboutAsked.has(mint) || aboutByMint.has(mint)) continue;
+    if (!oursByMint.get(mint)?.whole) continue;
+    aboutAsked.add(mint);
+    aboutQueue.push(mint);
+    added = true;
+  }
+  if (added) drainAbout();
 }
 
 /** Takes a page from our own Blood node in. */
@@ -164,7 +253,7 @@ function learn({ coins: answer, full }: Answer) {
   if (touched.length) commit(touched);
 }
 
-async function fetchOurs(lane: Lane, mints: string[]) {
+async function fetchOurs(lane: Lane, mints: string[]): Promise<string[]> {
   const seen = new Set<string>();
   if (lane === "fast") {
     const fresh = await ourCoins("new");
@@ -175,6 +264,7 @@ async function fetchOurs(lane: Lane, mints: string[]) {
   }
   const rest = mints.filter((mint) => !seen.has(mint) && mint !== SOL).sort();
   if (rest.length) learnOurs(await ourCoins(`of/${rest.join(",")}`));
+  return [...seen];
 }
 
 async function call(lane: Lane, mints: string[]) {
@@ -182,14 +272,17 @@ async function call(lane: Lane, mints: string[]) {
   const now = Date.now();
   for (const mint of mints) asked.set(mint, now);
   try {
-    await fetchOurs(lane, mints);
-    // Only ask the fallback for coins our node does not know completely yet (or once for icon/links).
+    const learnedNew = await fetchOurs(lane, mints);
+    // Hydrate icon and links from our own `/api/about/[mint]` for coins our node knows completely.
+    const { fast, slow } = rank(wants);
+    const wanted = new Set([...fast, ...slow]);
+    hydrateAbout([...mints, ...learnedNew.filter((mint) => wanted.has(mint))]);
+
+    // Only ask the external fallback for coins our node does not know completely yet.
     const needFallback = mints.filter((mint) => {
       if (mint === SOL) return ourSol === null;
       const ours = oursByMint.get(mint);
-      if (!ours) return true;
-      if (!ours.whole) return true;
-      return !theirsByMint.has(mint);
+      return !ours?.whole;
     });
     if (needFallback.length) {
       try {
@@ -266,6 +359,7 @@ const trends = polled<Market[] | null>(30_000, null, async (frame) => {
   if (ours) learnOurs(ours);
   const fullSpan = ours !== null && ours.at - ours.since >= FRAME_MS[span] && ours.coins.length >= 10;
   if (fullSpan) {
+    hydrateAbout(ours.coins.map((one) => one.market.mint));
     const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
     return (had) => (list.length ? list : had);
   }

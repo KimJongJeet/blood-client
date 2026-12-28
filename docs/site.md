@@ -73,6 +73,7 @@ The browser never talks to the node or to the RPC. That keeps the RPC's key on t
 | `/api/coins` | The new coins. The node sends up to 300; this passes on the newest 100 and up to 80 older ones, and cleans their names | 2 s |
 | `/api/coins/[mint]` | One coin and the last 60 transactions that name it | 2 s |
 | `/api/market/[...path]` | Live prices, volume, trades, holders, top traders, candles and SOL/USD price computed in Blood by `svm/` behind the node's pipe | 2–30 s |
+| `/api/about/[mint]` | Token name, symbol, description, image and social links from our Blood node or on-chain Token-2022/Metaplex metadata, fetching off-chain JSON only from allow-listed public IPFS/Arweave gateways | 1 hour (1 min degraded, 30 s missing) |
 | `/api/coin` | Whether the project's coin is out, and its price | 5 s, 2 s before it is out |
 | `/api/bank` | The figures for `/bank` | 5 s |
 | `/api/banner/[mint]` | Whether a coin has a banner of its own. pump.fun answers with a picture either way, so this compares it with the one for an address that no coin has | 1 hour, 2 minutes if there is none |
@@ -122,7 +123,7 @@ The node finds these by itself, in the blocks:
 
 It follows 2,000 coins. A "buy" is one that was sent. The node does not run transactions yet, so it cannot say whether it went through.
 
-Price, volume, trades, holders, top traders and candles for coins seen since startup come straight from our Blood transaction runtime (`svm/`) via `/api/market/[...path]`. Older coins predating the node's last restart, off-chain icons/links and non-pump.fun tokens still fall back to public market data until full replay replaces them.
+Price, volume, trades, holders, top traders and candles for tracked pump.fun and PumpSwap coins come straight from our Blood transaction runtime (`svm/`, persisted across restarts when `MARKET_STATE` is set) via `/api/market/[...path]`, while descriptions, images and social links come from our Blood node and on-chain metadata via `/api/about/[mint]`. Older coins predating tracked history, non-pump.fun tokens, multi-DEX pool tables and LP lock reports still fall back to public market data until full replay replaces them.
 
 The list has a tab with the coins you gave a star. They stay in your browser. Its other tabs, sorting and filters stand in the address, so a link shows the same list.
 

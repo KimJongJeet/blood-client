@@ -9,6 +9,8 @@ namespace svm
 /// The longest thing that the node may send, and how many bytes are taken from the line at once.
 priv const LINE_MOST: u64 = 16_000_000
 priv const LINE_TAKE: u64 = 262_144
+/// How often the live market snapshot is persisted in the background, in nanoseconds.
+priv const SAVE_EVERY_NS: u64 = 60_000_000_000
 
 /// How it stands, for the page about itself.
 priv struct LineCount {
@@ -47,6 +49,14 @@ pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed 
     }
     if !sown { l.begin(read_list(world)?) }
     l
+}
+
+/// Restores market state from a binary snapshot and marks recently active coins for audit.
+pub fn Live.load_market(mut l: Live, bytes: [u8]) -> bool {
+    let .Some(market) = Market.restore(bytes, l.market.secret) else { return false }
+    l.market = move market
+    l.gap()
+    true
 }
 
 /// Addresses, one on each line.
@@ -190,14 +200,34 @@ priv fn Live.see_clerk(mut l: Live, clerk: Clerk) {
 }
 
 /// Follows the node for good. If the line breaks, it knocks again a second later: what it knows, it keeps.
-pub fn follow(world: [u8], address: str, word: str, clerk: Clerk) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { BadSeed, std.Malformed, std.os.Errno } {
+pub fn follow(world: [u8], address: str, word: str, clerk: Clerk, state_path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Threads } fails { BadSeed, std.Malformed, std.os.Errno } {
     let secret: [u8; 16] = [0; 16]
     let dice = std.sys.Random.bytes(16)?
     for i in 0..16 { secret[i] = dice[i] }
     let l = Live.new(world, std.crypto.SipKey.from_bytes(secret))?
     let at = std.sys.SocketAddr.parse(address)?
+    if state_path != "" {
+        match (try std.sys.Fs.read_regular_bounded(state_path, SAVE_READ_MAX)) {
+            .Ok(bytes) => {
+                if l.load_market(bytes) {
+                    std.sys.Stdio.eprintln("loaded ${l.market.coins.len()} coins from $state_path")
+                } else {
+                    std.sys.Stdio.eprintln("ignoring invalid market snapshot at $state_path")
+                }
+            },
+            .Err(why) => { std.sys.Stdio.eprintln("starting fresh ($state_path: $why)") },
+        }
+    }
+    let saver: Option<Saver> = if state_path != "" {
+        match (try Saver.start(state_path)) {
+            .Ok(s) => .Some(move s),
+            .Err(why) => { std.sys.Stdio.eprintln("market saver disabled: $why"); .None },
+        }
+    } else { .None }
+    defer { if move saver is .Some(s) { s.dismiss() } }
+    let last_save = std.perf.now_ns()
     while true {
-        match (try l.talk(at, word, clerk)) {
+        match (try l.talk(at, word, clerk, saver, mut last_save)) {
             .Ok(_) => {},
             .Err(why) => { std.sys.Stdio.eprintln("the line broke: $why") },
         }
@@ -205,8 +235,17 @@ pub fn follow(world: [u8], address: str, word: str, clerk: Clerk) needs { std.sy
     }
 }
 
+priv fn Live.maybe_save(l: Live, saver: Option<Saver>, mut last_save: u64) {
+    if !l.doubts.ready || l.market.coins.len() == 0 { return }
+    let .Some(s) = saver else { return }
+    let now_ns = std.perf.now_ns()
+    if now_ns < last_save || now_ns - last_save < SAVE_EVERY_NS { return }
+    last_save = now_ns
+    let _ = s.save(l.market.snapshot())
+}
+
 /// One conversation with the node, until it hangs up.
-priv fn Live.talk(mut l: Live, at: std.sys.SocketAddr, word: str, clerk: Clerk) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn Live.talk(mut l: Live, at: std.sys.SocketAddr, word: str, clerk: Clerk, saver: Option<Saver>, mut last_save: u64) needs { std.sys.Net } fails { std.sys.IoError } {
     let line = std.sys.Net.connect(at, .None)?
     defer std.sys.Net.close_quiet(move line)
     std.sys.Net.send(line, std.bytes.of_str("GET /pipe HTTP/1.1\r\nx-send-key: $word\r\n\r\n"))?
@@ -234,5 +273,6 @@ priv fn Live.talk(mut l: Live, at: std.sys.SocketAddr, word: str, clerk: Clerk) 
             l.see_clerk(clerk)
         }
         heard.consume(from)
+        l.maybe_save(saver, mut last_save)
     }
 }

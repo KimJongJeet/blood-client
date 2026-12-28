@@ -97,6 +97,53 @@ test("merges our live figures over external metadata and respects timeframe cove
   assert.equal(merged.makerCoins, 5);
 });
 
+test("both preserves non-null icon and merges links from ours and theirs", () => {
+  const page = readCoins({
+    at: 1_800_004_000,
+    since: 1_800_000_000,
+    sol: 60,
+    rows: [[MINT, "Blood", "BLOOD", 1_800_000_500, 0.0005, 0.000008, 1_000_000_000, 12_000, 42, 18.5, 4.2, 9.1, 100, 1_800_001_000, POOL, null, MAKER, 2, 1, 0, 1_800_003_990, stat, stat, stat, emptyStat, emptyStat]],
+  })!;
+  const [base] = page.coins;
+  const ours = {
+    ...base,
+    market: {
+      ...base.market,
+      icon: "https://cdn.example.com/ours.png",
+      links: {
+        site: "https://ours.example.com",
+        x: null,
+        telegram: "https://t.me/bloodours",
+        discord: "https://discord.gg/bloodours",
+      },
+    },
+  };
+  const theirs: Market = {
+    ...base.market,
+    name: "Blood Client",
+    symbol: "BLOOD",
+    icon: "https://cdn.example.com/theirs.png",
+    links: {
+      site: null,
+      x: "https://x.com/bloodtheirs",
+      telegram: null,
+      discord: null,
+    },
+  };
+  const merged = both(ours, theirs)!;
+  assert.equal(merged.icon, "https://cdn.example.com/ours.png");
+  assert.deepEqual(merged.links, {
+    site: "https://ours.example.com",
+    x: "https://x.com/bloodtheirs",
+    telegram: "https://t.me/bloodours",
+    discord: "https://discord.gg/bloodours",
+  });
+
+  // Also preserves ours icon when theirs has null icon.
+  const mergedNoTheirIcon = both(ours, { ...theirs, icon: null })!;
+  assert.equal(mergedNoTheirIcon.icon, "https://cdn.example.com/ours.png");
+});
+
 test("reads trades, holders, traders, candles and about from our node", () => {
   const trades = readOurTrades({
     at: 1_800_000_100,

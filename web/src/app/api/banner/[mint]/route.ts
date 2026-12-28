@@ -1,3 +1,4 @@
+import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse, shared } from "@/lib/rpc";
 
 /** The wide picture a coin was given at pump.fun, where it costs nothing. */
@@ -17,7 +18,8 @@ async function look(mint: string): Promise<string> {
   return `${changed} ${long}`;
 }
 
-export async function GET(_: Request, { params }: RouteContext<"/api/banner/[mint]">) {
+export async function GET(request: Request, { params }: RouteContext<"/api/banner/[mint]">) {
+  if (isTooMuch(request, "banner", 120)) return refuse("Too much at once. Wait a minute.", 429);
   const { mint } = await params;
   if (!ADDRESS.test(mint)) return refuse("This is no address.", 400);
   try {

@@ -118,9 +118,9 @@ Blood cannot build programs for Solana. So [`amm/build.mjs`](amm/build.mjs) take
 
 ## What it can't do yet
 
-- It runs pump.fun and PumpSwap transactions in Blood (`svm/`, piped from the node) for live prices, volume, trades, holders and candles on coins seen since startup, plus Pyth SOL/USD prices from the blocks. It does not replay the whole chain yet, so it cannot verify the leader schedule, vote certificates or bank hash.
+- It runs pump.fun and PumpSwap transactions in Blood (`svm/`, piped from the node) for live prices, volume, trades, holders and candles, plus Pyth SOL/USD prices from the blocks, and persists its tracked market state atomically across restarts when `MARKET_STATE` is set (`svm/save.blood`). It does not replay the whole chain yet, so it cannot verify the leader schedule, vote certificates or bank hash.
 - Accounts that predate the node's startup (programs, lookup tables, older coins) are fetched from an RPC by `svm/clerk.blood`.
-- Older coins predating the node's last restart, off-chain icons/links, and non-pump.fun tokens still fall back to public market data.
+- Token names, descriptions, images and social links resolve from our Blood node and on-chain Token-2022/Metaplex metadata via `/api/about/[mint]` (using allow-listed public IPFS/Arweave gateways). Older coins predating tracked history, non-pump.fun tokens, multi-DEX pool tables and LP lock risk summaries still fall back to public market data.
 - The site still asks an RPC for wallet balances, for swap pool quotes, and for whether a swap went through. The RPC also sends a swap itself if our node does not answer, or has not read it in a block after four seconds.
 - A swap goes to whoever gives the most: a pool of this AMM, pump.fun, or the pools of Raydium (v4, CPMM and CLMM) and Meteora (DAMM v2 and DLMM). It uses one pool: it does not split an amount yet, nor go through a third token.
 - Nobody outside has audited the AMM, and its deploy key can still change it. Blood itself is pre-alpha.

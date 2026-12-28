@@ -1,10 +1,13 @@
 import "server-only";
 import { plain } from "./format";
+import type { Market } from "./market";
+import { readMarket } from "./node";
+import { readCoins } from "./ours-read";
 import { type Account, bytesOf, rpc } from "./rpc";
-import { SOL_MINT, type Token } from "./token";
+import { SOL_MINT, type Token, USDC_MINT } from "./token";
 
-// Names, pictures and prices of tokens. Jupiter knows them for nearly every token; what it has not seen yet is read from
-// the mint itself.
+// Names, pictures and prices of tokens. Coins tracked by our Blood node are read from our node first (with on-chain
+// decimals and token program); external metadata handles core tokens and everything else, and on-chain mints stand in last.
 
 const SEARCH = "https://lite-api.jup.ag/tokens/v2/search?query=";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -76,21 +79,103 @@ async function fromChain(mints: string[]): Promise<Token[]> {
   });
 }
 
+async function readOurCoins(path: string) {
+  try {
+    const body = await readMarket(path, 5);
+    return body ? readCoins(JSON.parse(body)) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** What is known about each of these mints, at most a hundred. What is no mint is left out. */
 export async function facts(mints: string[]): Promise<Map<string, Token>> {
   const now = Date.now();
-  const old = mints.filter((mint) => now - (known.get(mint)?.at ?? 0) > FRESH_MS).slice(0, 100);
+  const old = [...new Set(mints)].filter((mint) => now - (known.get(mint)?.at ?? 0) > FRESH_MS).slice(0, 100);
   if (old.length) {
     const learn = (token: Token) => known.set(token.mint, { token, at: now });
-    try {
-      const answer = await fetch(SEARCH + old.join(","), { cache: "no-store", signal: AbortSignal.timeout(4_000) });
-      if (answer.ok) for (const one of (await answer.json()) as Listed[]) if (old.includes(one.id)) learn(fromJupiter(one));
-    } catch {
-      // The chain still knows the decimals, and what was known before stands.
+
+    // Check our Blood node first for non-SOL/non-USDC mints so tracked coins get live prices without hitting Jupiter.
+    const sorted = old.filter((mint) => mint !== SOL_MINT && mint !== USDC_MINT).sort();
+    const ourPage = sorted.length ? await readOurCoins(`/market/of/${sorted.join(",")}`) : null;
+    let ourSol: number | null = ourPage?.sol ?? null;
+    const oursByMint = new Map<string, Market>();
+    for (const one of ourPage?.coins ?? []) {
+      if (sorted.includes(one.market.mint)) oursByMint.set(one.market.mint, one.market);
     }
-    const strangers = old.filter((mint) => !known.get(mint)?.token);
-    if (strangers.length) for (const token of await fromChain(strangers)) learn(token);
-    for (const mint of strangers) if (!known.get(mint)?.token) known.set(mint, { token: null, at: now });
+
+    // Only query external metadata for mints our Blood node did not return (including core tokens like SOL/USDC).
+    const needExternal = old.filter((mint) => !oursByMint.has(mint));
+    const externalLearned = new Set<string>();
+    if (needExternal.length) {
+      try {
+        const answer = await fetch(SEARCH + needExternal.join(","), { cache: "no-store", signal: AbortSignal.timeout(4_000) });
+        if (answer.ok) {
+          for (const one of (await answer.json()) as Listed[]) {
+            if (!needExternal.includes(one.id)) continue;
+            const token = fromJupiter(one);
+            if (token.mint === SOL_MINT && token.price === null && ourSol !== null) token.price = ourSol;
+            learn(token);
+            externalLearned.add(one.id);
+          }
+        }
+      } catch {
+        // The chain still knows the decimals, and what was known before stands.
+      }
+    }
+
+    // If SOL was requested and external metadata failed, fall back to our Blood node's live SOL price.
+    if (old.includes(SOL_MINT) && !externalLearned.has(SOL_MINT)) {
+      if (ourSol === null) ourSol = (await readOurCoins("/market/new"))?.sol ?? null;
+      if (ourSol !== null) {
+        const prior = known.get(SOL_MINT)?.token;
+        learn({
+          mint: SOL_MINT,
+          symbol: "SOL",
+          name: "Solana",
+          image: prior?.image ?? null,
+          decimals: 9,
+          newer: false,
+          price: ourSol,
+        });
+      }
+    }
+
+    // Fetch on-chain mints for decimals/Token-2022 flag on newly seen Blood-node coins and unresolved mints.
+    const oursNeedChain = [...oursByMint.keys()].filter((mint) => !known.get(mint)?.token);
+    const strangers = needExternal.filter((mint) => !known.get(mint)?.token);
+    const needChain = [...oursNeedChain, ...strangers];
+    const chainByMint = new Map<string, Token>();
+    if (needChain.length) {
+      try {
+        for (const token of await fromChain(needChain)) chainByMint.set(token.mint, token);
+      } catch (error) {
+        if (strangers.length) throw error;
+      }
+    }
+
+    for (const [mint, market] of oursByMint) {
+      const prior = known.get(mint)?.token ?? null;
+      const onChain = chainByMint.get(mint);
+      const fallbackName = `${mint.slice(0, 4)}…${mint.slice(-4)}`;
+      const ourName = market.name !== fallbackName ? text(market.name, 40) : "";
+      const ourSymbol = market.symbol !== fallbackName ? text(market.symbol, 14) : "";
+      learn({
+        mint,
+        symbol: ourSymbol || prior?.symbol || onChain?.symbol || fallbackName,
+        name: ourName || prior?.name || onChain?.name || ourSymbol || fallbackName,
+        image: prior?.image ?? null,
+        decimals: prior?.decimals ?? onChain?.decimals ?? market.decimals,
+        newer: prior?.newer ?? onChain?.newer ?? false,
+        price: market.price ?? prior?.price ?? null,
+      });
+    }
+
+    for (const mint of strangers) {
+      const onChain = chainByMint.get(mint);
+      if (onChain) learn(onChain);
+      else known.set(mint, { token: null, at: now });
+    }
     if (known.size > MOST) for (const mint of [...known.keys()].slice(0, known.size - MOST)) known.delete(mint);
   }
   return new Map(mints.flatMap((mint) => {

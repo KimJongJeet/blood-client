@@ -106,8 +106,15 @@ export function both(ours: Ours | undefined, theirs: Market | undefined): Market
   for (const [key, value] of Object.entries(market)) if (value !== null && value !== undefined && key !== "links" && key !== "stats") all[key] = value;
   // How many coins somebody made before our node began, it cannot know.
   for (const key of ["makerCoins", "makerBonded"] as const) all[key] = Math.max(market[key] ?? 0, theirs[key] ?? 0) || (market[key] ?? theirs[key]);
-  // Names as whoever looks at all coins writes them.
-  [all.name, all.symbol, all.links] = [theirs.name, theirs.symbol, theirs.links];
+  // Names as whoever looks at all coins writes them; preserve our icon and merge links from both sides.
+  [all.name, all.symbol] = [theirs.name, theirs.symbol];
+  all.icon = market.icon ?? theirs.icon;
+  all.links = {
+    site: market.links.site ?? theirs.links.site,
+    x: market.links.x ?? theirs.links.x,
+    telegram: market.links.telegram ?? theirs.links.telegram,
+    discord: market.links.discord ?? theirs.links.discord ?? null,
+  };
   all.stats = Object.fromEntries(STRETCHES.map(([frame]) => [frame, full.includes(frame) ? market.stats[frame] : theirs.stats[frame]]));
   return all as Market;
 }

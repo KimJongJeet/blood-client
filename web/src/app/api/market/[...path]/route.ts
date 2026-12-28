@@ -22,7 +22,7 @@ function target(segments: string[]): { path: string; seconds: number } | null {
   }
   if (what === "find" && segments.length === 2) {
     const query = a.trim().slice(0, 60);
-    if (!query || /[/?#\\]/.test(query)) return null;
+    if (!query || query === "." || query === ".." || /[/?#\\]/.test(query)) return null;
     return { path: `/market/find/${encodeURIComponent(query)}`, seconds: 5 };
   }
   if (!a || !ADDRESS.test(a)) return null;
