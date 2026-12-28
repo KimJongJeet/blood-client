@@ -1,6 +1,6 @@
 "use client";
 
-import { CaretDown, Check, PencilSimple, SlidersHorizontal, Warning } from "@phosphor-icons/react";
+import { CaretDown, CaretRight, Check, Lightning, PencilSimple, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { doSwap, type Stage } from "@/lib/carry";
@@ -11,7 +11,7 @@ import type { WalletPosition } from "@/lib/position";
 import { pumpCoin, type Quote, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits, USDC_MINT } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
-import { connectWallet, wallet } from "@/lib/wallet";
+import { connectWallet, openWalletDialog, setWalletMode, useWalletOptions, wallet } from "@/lib/wallet";
 import { Glass } from "../Glass";
 import { SolMark, UsdcMark, VenueMark } from "../icons/BrandIcons";
 import { Act, busy } from "../trade/Act";
@@ -25,6 +25,8 @@ import { PositionStrip } from "./PositionStrip";
 const SLIPPAGES = [50, 100, 300, 1000];
 /** SOL kept in the wallet for fees and rent when Max is used. */
 const KEEP = 10_000_000n;
+/** Minimum SOL balance (0.005 SOL) below which Instant Wallet buy orders prompt direct funding. */
+const INSTANT_MIN_SOL = 5_000_000n;
 /** Price impact threshold at which a warning is surfaced. */
 const HEAVY = 0.1;
 /** Quote refresh cadence while the tab is visible. */
@@ -82,7 +84,12 @@ export function TradeBox({
   quickOrder?: QuickOrder | null;
   onOpenPosition?: () => void;
 }) {
-  const { address } = wallet.use();
+  const { address, instant, instantAddress, externalAddress, externalWalletId } = wallet.use();
+  const walletOptions = useWalletOptions();
+  const isInstant = Boolean(address && instant);
+  const externalWalletName = externalWalletId
+    ? walletOptions.find(({ id }) => id === externalWalletId)?.name ?? null
+    : null;
   const common = useCommon();
   const holdings = useHoldings();
   const pools = usePools() ?? [];
@@ -109,6 +116,14 @@ export function TradeBox({
   const lastNonce = useRef<number | null>(null);
   const pendingOrder = useRef<QuickOrder | null>(null);
   const prevMint = useRef(token.mint);
+  const prevAddress = useRef(address);
+
+  // Clear stale non-busy execution state when switching between Instant and external wallets.
+  useEffect(() => {
+    if (prevAddress.current === address) return;
+    prevAddress.current = address;
+    setStage((current) => (busy(current) ? current : null));
+  }, [address]);
 
   // Hydrate persisted buy presets on client mount to guarantee zero SSR mismatch.
   useEffect(() => {
@@ -338,9 +353,33 @@ export function TradeBox({
     }
   };
 
+  const instantLowSol =
+    isInstant &&
+    side === "buy" &&
+    payer.mint === SOL_MINT &&
+    payerBalance !== null &&
+    payerBalance < INSTANT_MIN_SOL;
+
+  const showInstantFundAction =
+    isInstant &&
+    side === "buy" &&
+    stage?.at === "failed" &&
+    balance !== null &&
+    units > 0n &&
+    balance < units;
+
+  const fundActionLabel =
+    externalAddress && externalWalletName
+      ? `Deposit from ${externalWalletName}`
+      : "Fund wallet";
+
   const act = async () => {
     const user = address ?? (await connectWallet());
     if (!user || !address) return;
+    if (instantLowSol) {
+      openWalletDialog("fund");
+      return;
+    }
     if (!units || stage?.at === "done") {
       type("");
       return field.current?.focus();
@@ -372,28 +411,38 @@ export function TradeBox({
 
   const heldLabel = balance !== null ? nice(toNumber(balance, from.decimals)) : null;
   const shortSymbol = token.symbol.slice(0, 12);
-  const ctaLabel =
-    stage?.at === "done"
-      ? side === "buy"
-        ? "Buy again"
-        : "Sell again"
-      : !units
-        ? "Enter an amount"
-        : fetchingNow
-          ? "Quoting…"
-          : side === "buy"
-            ? `Buy ${shortSymbol}`
-            : `Sell ${shortSymbol}`;
+  const ctaLabel = instantLowSol ? (
+    "Deposit SOL to trade"
+  ) : stage?.at === "done" ? (
+    side === "buy" ? (
+      "Buy again"
+    ) : (
+      "Sell again"
+    )
+  ) : !units ? (
+    "Enter an amount"
+  ) : fetchingNow ? (
+    "Quoting…"
+  ) : isInstant ? (
+    <span className="inline-flex items-center gap-1.5">
+      <Lightning size={14} weight="fill" aria-hidden className="shrink-0" />
+      <span>{side === "buy" ? `Buy ${shortSymbol}` : `Sell ${shortSymbol}`}</span>
+    </span>
+  ) : side === "buy" ? (
+    `Buy ${shortSymbol}`
+  ) : (
+    `Sell ${shortSymbol}`
+  );
 
   return (
     <section aria-label={`Trade ${token.symbol}`} className="max-xl:card overflow-hidden bg-panel">
-      {/* Buy / Sell segmented mode bar (36px) */}
+      {/* Buy / Sell segmented mode bar (34px) */}
       <div role="group" aria-label="Order side" className="grid grid-cols-2 border-b border-white/10 bg-panel">
         <button
           type="button"
           aria-pressed={side === "buy"}
           onClick={() => switchSide("buy")}
-          className={`relative h-[36px] text-[13.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+          className={`relative h-[34px] text-[13.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
             side === "buy" ? "bg-[#1a1d1b] text-up" : "bg-panel text-white/55 hover:bg-white/[0.04] hover:text-white/85"
           }`}
         >
@@ -404,7 +453,7 @@ export function TradeBox({
           type="button"
           aria-pressed={side === "sell"}
           onClick={() => switchSide("sell")}
-          className={`relative h-[36px] border-l border-white/10 text-[13.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+          className={`relative h-[34px] border-l border-white/10 text-[13.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
             side === "sell" ? "bg-blood text-white" : "bg-panel text-white/55 hover:bg-white/[0.04] hover:text-white/85"
           }`}
         >
@@ -412,8 +461,77 @@ export function TradeBox({
         </button>
       </div>
 
+      {/* Compact 1-click Instant Wallet mode bar (28px height, clean bare-text interactive controls, zero pill chips) */}
+      {address && (
+        <div className="flex h-[28px] items-center justify-between gap-2 border-b border-white/10 bg-[#101012] px-2.5 text-[12px]">
+          {isInstant ? (
+            <>
+              <button
+                type="button"
+                onClick={() => openWalletDialog("instant")}
+                title="Manage Blood Instant Wallet"
+                className="group/inst inline-flex h-7 min-w-0 items-center gap-1 text-left transition-colors focus-visible:outline-offset-1"
+              >
+                <Lightning size={12} weight="fill" aria-hidden className="shrink-0 text-up" />
+                <span className="truncate">
+                  <span className="font-semibold text-up">Instant</span>
+                  <span className="mx-1 text-white/35">·</span>
+                  <span className="text-white/65 transition-colors group-hover/inst:text-white">0 popups</span>
+                </span>
+                <CaretRight size={11} weight="bold" aria-hidden className="shrink-0 text-white/35 transition-transform group-hover/inst:translate-x-0.5 group-hover/inst:text-white/75" />
+              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => openWalletDialog("fund")}
+                  title="Deposit SOL into Instant Wallet"
+                  className="inline-flex h-7 items-center whitespace-nowrap px-1.5 text-[12px] font-semibold text-up transition-colors hover:text-white focus-visible:outline-offset-1"
+                >
+                  + Fund
+                </button>
+                {externalAddress && (
+                  <>
+                    <span aria-hidden className="text-white/20">·</span>
+                    <button
+                      type="button"
+                      onClick={() => setWalletMode("external")}
+                      title="Switch to external extension wallet"
+                      aria-label="Switch to external extension wallet"
+                      className="inline-flex h-7 items-center whitespace-nowrap px-1 text-[11.5px] font-medium text-white/55 transition-colors hover:text-white focus-visible:outline-offset-1"
+                    >
+                      Ext
+                    </button>
+                  </>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <span className="truncate text-white/55">Wallet popup mode</span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (instantAddress) setWalletMode("instant");
+                  else openWalletDialog("instant");
+                }}
+                title={
+                  instantAddress
+                    ? "Switch to your Blood Instant Wallet for 1-click zero-popup trades"
+                    : "Create a self-custodial Instant Wallet for 1-click zero-popup trades"
+                }
+                className="group/en inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap px-1 text-[12px] font-semibold text-up transition-colors hover:text-white focus-visible:outline-offset-1"
+              >
+                <Lightning size={12} weight="fill" aria-hidden className="shrink-0 text-up" />
+                <span>Enable 1-click</span>
+                <CaretRight size={11} weight="bold" aria-hidden className="shrink-0 transition-transform group-hover/en:translate-x-0.5" />
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {/* Compact execution body */}
-      <div className="p-2.5">
+      <div className={address ? "px-2.5 py-1.5" : "p-2.5"}>
         {/* Blood pixel-liquid amount input (~62px) */}
         <Glass share={bloodShare} seconds={flowing ? 2.4 : 0.7} className="[&>span]:!rounded-[10px] [&>div]:!px-3 [&>div]:!py-2">
           <div className="flex h-4 items-center justify-between gap-2 text-[11.5px] leading-none">
@@ -701,10 +819,35 @@ export function TradeBox({
 
         {/* Primary Blood CTA (40px) + live courier progress */}
         <div className="[&>button]:!mt-1.5 [&>button]:!h-10 [&>button]:!rounded-[8px] [&>button]:!text-[14px] [&_[aria-live]>div>div]:!mt-2 [&_[aria-live]>div>div]:!rounded-[8px] [&_[aria-live]>div>div]:!px-2.5 [&_[aria-live]>div>div]:!py-2 [&_[aria-live]>div>div]:!text-[12px]">
-          <Act stage={stage} onClick={() => void act()} done={got}>
+          <Act
+            stage={stage}
+            onClick={() => void act()}
+            done={got}
+            tone={
+              instantLowSol
+                ? "blood"
+                : !units && stage?.at !== "done"
+                  ? "idle"
+                  : side === "buy"
+                    ? "buy"
+                    : "sell"
+            }
+          >
             {ctaLabel}
           </Act>
         </div>
+
+        {/* Inline 1-click funding escape hatch when an Instant buy exceeds available balance */}
+        {showInstantFundAction && (
+          <button
+            type="button"
+            onClick={() => openWalletDialog("fund")}
+            className="mt-1.5 flex h-8 w-full items-center justify-center gap-1.5 rounded-[7px] border border-up/45 bg-up/12 px-2.5 text-[12px] font-semibold text-up transition-colors hover:border-up/75 hover:bg-up/20 hover:text-white focus-visible:outline-offset-1"
+          >
+            <Lightning size={13} weight="fill" aria-hidden className="shrink-0" />
+            <span>{fundActionLabel}</span>
+          </button>
+        )}
       </div>
 
       {/* Embedded wallet position strip (renders its own top 1px hairline) */}

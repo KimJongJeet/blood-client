@@ -10,7 +10,7 @@ import { quote } from "@/lib/quote";
 import { createStore } from "@/lib/store";
 import { nice, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN } from "@/lib/tokens";
-import { connectWallet, wallet } from "@/lib/wallet";
+import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
 import { SolMark } from "../icons/BrandIcons";
 import type { Line } from "./lines";
 import {
@@ -35,7 +35,10 @@ export interface QuickBuyNotice {
   status: Exclude<RowStatus, "idle">;
   text: string;
   signature?: string;
+  action?: "fund";
 }
+
+const NEEDS_FUNDING = /enough|insufficient|lamports|balance|funds/i;
 
 const configStore = createStore<QuickBuyConfig>(DEFAULT_QUICK_BUY);
 const rowStatusStore = createStore<Record<string, RowStatus>>({});
@@ -98,13 +101,20 @@ function setRowStatus(mint: string, status: RowStatus, autoResetMs?: number) {
   }
 }
 
-function showNotice(mint: string, symbol: string, status: Exclude<RowStatus, "idle">, text: string, signature?: string) {
+function showNotice(
+  mint: string,
+  symbol: string,
+  status: Exclude<RowStatus, "idle">,
+  text: string,
+  signature?: string,
+  action?: QuickBuyNotice["action"],
+) {
   const id = ++noticeSeq;
-  noticeStore.set({ notice: { id, mint, symbol, status, text, signature } });
+  noticeStore.set({ notice: { id, mint, symbol, status, text, signature, action } });
   if (status === "done" || status === "error") {
     setTimeout(() => {
       if (noticeStore.get().notice?.id === id) noticeStore.set({ notice: null });
-    }, status === "done" ? 8_000 : 6_500);
+    }, status === "done" ? 8_000 : action === "fund" ? 9_000 : 6_500);
   }
 }
 
@@ -154,6 +164,8 @@ async function executeQuickBuy(line: Line) {
     if (!user) return;
   }
 
+  const isInstant = wallet.get().instant;
+
   setRowStatus(line.mint, "quoting");
   showNotice(line.mint, label, "quoting", `Quoting ${formatQuickSol(solAmount)} SOL -> ${label}…`);
 
@@ -167,7 +179,14 @@ async function executeQuickBuy(line: Line) {
       finalStage = stage;
       if (stage.at === "signing") {
         setRowStatus(line.mint, "signing");
-        showNotice(line.mint, label, "signing", `Approve ${formatQuickSol(solAmount)} SOL -> ~${estOut} ${label}`);
+        showNotice(
+          line.mint,
+          label,
+          "signing",
+          isInstant
+            ? `Instant signing ${formatQuickSol(solAmount)} SOL -> ~${estOut} ${label}…`
+            : `Approve ${formatQuickSol(solAmount)} SOL -> ~${estOut} ${label}`,
+        );
       } else if (stage.at === "sending") {
         setRowStatus(line.mint, "sending");
         showNotice(
@@ -188,7 +207,8 @@ async function executeQuickBuy(line: Line) {
         );
       } else if (stage.at === "failed") {
         setRowStatus(line.mint, "error", 3_000);
-        showNotice(line.mint, label, "error", stage.why);
+        const action = isInstant && NEEDS_FUNDING.test(stage.why) ? "fund" : undefined;
+        showNotice(line.mint, label, "error", stage.why, undefined, action);
       }
     });
 
@@ -204,6 +224,8 @@ async function executeQuickBuy(line: Line) {
 
 /** Compact toolbar control placed beside Filters to set Quick Buy SOL amount and slippage. */
 export function QuickBuyControl() {
+  const { address, instant, instantAddress } = wallet.use();
+  const isInstant = Boolean(address && instant);
   const config = useQuickBuyConfig();
   const [text, setText] = useState(() => formatQuickSol(config.solAmount));
   const [open, setOpen] = useState(false);
@@ -258,11 +280,18 @@ export function QuickBuyControl() {
           invalid
             ? "border-down"
             : open
-              ? "border-accent/65 bg-[#1b090c]"
-              : "border-white/20 hover:border-accent/55"
+              ? isInstant
+                ? "border-up/55 bg-[#0f1a15]"
+                : "border-accent/65 bg-[#1b090c]"
+              : "border-white/20 hover:border-white/35"
         }`}
       >
-        <Lightning size={15} weight="fill" aria-hidden className="shrink-0 text-accent" />
+        <Lightning
+          size={15}
+          weight="fill"
+          aria-hidden
+          className={`shrink-0 transition-colors ${isInstant ? "text-up" : "text-accent"}`}
+        />
         <label htmlFor="screener-quick-buy-sol" className="ml-1.5 whitespace-nowrap text-[13px] font-medium text-white/65 max-sm:sr-only">
           Buy
         </label>
@@ -291,7 +320,11 @@ export function QuickBuyControl() {
           onClick={() => setOpen((now) => !now)}
           aria-expanded={open}
           aria-label="Quick buy presets and slippage"
-          title={`Quick buy presets (${config.slippageBps / 100}% slippage)`}
+          title={
+            isInstant
+              ? `Quick buy presets · Instant 1-click (${config.slippageBps / 100}% slippage)`
+              : `Quick buy presets (${config.slippageBps / 100}% slippage)`
+          }
           className="grid size-8 place-items-center rounded-[8px] text-white/60 transition-colors hover:bg-white/10 hover:text-white"
         >
           <CaretDown
@@ -354,10 +387,10 @@ export function QuickBuyControl() {
                   type="button"
                   onClick={() => setQuickBuyConfig({ slippageBps: bps })}
                   aria-pressed={active}
-                  className={`h-7 rounded-[7px] text-[12px] font-semibold tabular-nums transition-colors ${
+                  className={`h-7 rounded-[7px] border text-[12px] font-semibold tabular-nums transition-colors ${
                     active
-                      ? "bg-white/[0.18] text-white"
-                      : "bg-well text-white/60 hover:bg-white/[0.08] hover:text-white"
+                      ? "border-white/40 bg-white/[0.15] text-white"
+                      : "border-white/12 bg-well text-white/65 hover:border-white/30 hover:text-white"
                   }`}
                 >
                   {bps / 100}%
@@ -366,7 +399,46 @@ export function QuickBuyControl() {
             })}
           </div>
 
-          <p className="mt-3 border-t border-white/10 pt-2.5 text-[11.5px] leading-snug text-white/45">
+          <div className="mt-3.5 border-t border-white/10 pt-3">
+            <div className="flex items-center justify-between text-[12px] text-white/55">
+              <span className="font-semibold text-white">Signing</span>
+              {isInstant ? (
+                <span className="inline-flex items-center gap-1 font-medium text-up">
+                  <Lightning size={12} weight="fill" aria-hidden className="shrink-0 text-up" />
+                  Instant · 0 popups
+                </span>
+              ) : (
+                <span>Wallet popup</span>
+              )}
+            </div>
+            {isInstant ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  openWalletDialog("fund");
+                }}
+                className="mt-2 flex h-8 w-full items-center justify-center rounded-[8px] border border-white/15 bg-well text-[12.5px] font-semibold text-white/90 transition-colors hover:border-white/35 hover:text-white"
+              >
+                Manage / Fund
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  if (instantAddress) setWalletMode("instant");
+                  else openWalletDialog("instant");
+                }}
+                className="mt-2 flex h-8 w-full items-center justify-center gap-1.5 rounded-[8px] border border-white/15 bg-well text-[12.5px] font-semibold text-white/90 transition-colors hover:border-up/50 hover:bg-[#0f1a15] hover:text-up"
+              >
+                <Lightning size={12} weight="fill" aria-hidden className="shrink-0 text-up" />
+                Enable 1-click
+              </button>
+            )}
+          </div>
+
+          <p className="mt-3 border-t border-white/10 pt-2.5 text-[11.5px] leading-snug text-white/60">
             0% Blood fee · routed straight to the leader via Blood Courier.
           </p>
         </div>
@@ -378,6 +450,8 @@ export function QuickBuyControl() {
 /** One-click Quick Buy button rendered inside each screener row. Stops row link navigation cleanly. */
 export function QuickBuyButton({ line, compact = false }: { line: Line; compact?: boolean }) {
   const { solAmount } = useQuickBuyConfig();
+  const { address, instant } = wallet.use();
+  const isInstant = Boolean(address && instant);
   const status = rowStatusStore.use()[line.mint] ?? "idle";
 
   if (line.mint === SOL_MINT) {
@@ -441,7 +515,11 @@ export function QuickBuyButton({ line, compact = false }: { line: Line; compact?
         </>
       ) : (
         <>
-          <Lightning size={12} weight="fill" className="shrink-0 text-accent group-hover:text-white" />
+          <Lightning
+            size={12}
+            weight="fill"
+            className={`shrink-0 transition-colors ${isInstant ? "text-up group-hover:text-white" : "text-accent group-hover:text-white"}`}
+          />
           <SolMark size={11} monochrome className="shrink-0 text-white/85" />
           <span className="truncate">{amountLabel}</span>
         </>
@@ -467,7 +545,7 @@ export function QuickBuyToast() {
     <div
       role="status"
       aria-live="polite"
-      className={`fixed bottom-4 right-4 z-50 flex max-w-[360px] items-center gap-3 rounded-[12px] border bg-[#111113]/95 px-3.5 py-2.5 text-[13.5px] shadow-[0_18px_48px_rgba(0,0,0,0.75)] backdrop-blur ${border}`}
+      className={`fixed bottom-4 right-4 z-50 flex max-w-[min(390px,calc(100vw-2rem))] items-center gap-3 rounded-[12px] border bg-[#111113]/95 px-3.5 py-2.5 text-[13.5px] shadow-[0_18px_48px_rgba(0,0,0,0.75)] backdrop-blur ${border}`}
     >
       <span className="shrink-0">
         {busy ? (
@@ -479,7 +557,15 @@ export function QuickBuyToast() {
         )}
       </span>
       <div className="min-w-0 flex-1">
-        <p className="truncate font-semibold text-white">{notice.text}</p>
+        <p
+          className={
+            notice.status === "error"
+              ? "line-clamp-2 font-semibold leading-snug text-white"
+              : "truncate font-semibold text-white"
+          }
+        >
+          {notice.text}
+        </p>
         {notice.signature && (
           <a
             href={elsewhere("tx", notice.signature)}
@@ -491,6 +577,19 @@ export function QuickBuyToast() {
           </a>
         )}
       </div>
+      {notice.action === "fund" && (
+        <button
+          type="button"
+          onClick={() => {
+            noticeStore.set({ notice: null });
+            openWalletDialog("fund");
+          }}
+          aria-label="Fund wallet"
+          className="inline-flex h-7 shrink-0 items-center rounded-[7px] border border-up/45 bg-up/15 px-2.5 text-[12px] font-semibold text-up transition-colors hover:border-up/70 hover:bg-up/25"
+        >
+          Fund
+        </button>
+      )}
       <button
         type="button"
         onClick={() => noticeStore.set({ notice: null })}

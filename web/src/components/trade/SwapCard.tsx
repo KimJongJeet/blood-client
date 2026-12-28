@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowsDownUp, ArrowsLeftRight, CaretDown, SlidersHorizontal } from "@phosphor-icons/react";
+import { ArrowsDownUp, ArrowsLeftRight, CaretDown, CaretRight, Lightning, SlidersHorizontal } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { doSwap, type Stage } from "@/lib/carry";
@@ -10,7 +10,7 @@ import { usePools } from "@/lib/pools";
 import { priceIn, pumpCoin, type Quote, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
-import { connectWallet, wallet } from "@/lib/wallet";
+import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
 import { Glass } from "../Glass";
 import { Way } from "../Way";
 import { Act, busy } from "./Act";
@@ -46,7 +46,7 @@ async function payerOf(mint: string): Promise<Token> {
 
 /** `receive` is the coin it starts with on that coin's own page, with the price it has there. */
 export function SwapCard({ receive: goal }: { receive?: Token }) {
-  const { address } = wallet.use();
+  const { address, instant, instantAddress, externalAddress } = wallet.use();
   const coin = useCoin();
   const common = useCommon();
   const holdings = useHoldings();
@@ -158,9 +158,16 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
     setText(best ? fromUnits(best.out, to.decimals) : "");
   };
 
+  const isInstant = Boolean(address && instant);
+  const instantLowSol = isInstant && from.mint === SOL_MINT && balance !== null && balance < 5_000_000n;
+
   const act = async () => {
     const user = address ?? (await connectWallet());
     if (!user || !address) return;
+    if (instantLowSol) {
+      openWalletDialog("fund");
+      return;
+    }
     if (!units || stage?.at === "done") {
       type("");
       return field.current?.focus();
@@ -224,8 +231,94 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
         </dl>
       </details>
 
-      <Act stage={stage} onClick={() => void act()} done={got}>
-        {stage?.at === "done" ? "Swap again" : units ? "Swap" : "Enter an amount"}
+      {address && (
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-white/10 px-1 pt-2 text-[13.5px]">
+          {isInstant ? (
+            <>
+              <button
+                type="button"
+                onClick={() => openWalletDialog("instant")}
+                title="Manage Blood Instant Wallet"
+                className="group/inst inline-flex h-7 items-center gap-1.5 text-left transition-colors"
+              >
+                <Lightning size={14} weight="fill" aria-hidden className="shrink-0 text-up" />
+                <span>
+                  <span className="font-semibold text-up">Instant</span>
+                  <span className="mx-1 text-white/35">·</span>
+                  <span className="text-white/65 transition-colors group-hover/inst:text-white">0 popups</span>
+                </span>
+                <CaretRight size={12} weight="bold" aria-hidden className="shrink-0 text-white/35 transition-transform group-hover/inst:translate-x-0.5 group-hover/inst:text-white/75" />
+              </button>
+              <span className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => openWalletDialog("fund")}
+                  className="inline-flex h-7 items-center px-1.5 font-semibold text-up transition-colors hover:text-white"
+                >
+                  + Fund
+                </button>
+                {externalAddress && (
+                  <>
+                    <span aria-hidden className="text-white/20">·</span>
+                    <button
+                      type="button"
+                      disabled={busy(stage)}
+                      onClick={() => {
+                        settle();
+                        setWalletMode("external");
+                      }}
+                      className="inline-flex h-7 items-center px-1.5 font-medium text-white/55 transition-colors hover:text-white disabled:pointer-events-none disabled:opacity-40"
+                    >
+                      Extension
+                    </button>
+                  </>
+                )}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="text-white/55">Wallet popup mode</span>
+              <button
+                type="button"
+                disabled={busy(stage)}
+                onClick={() => {
+                  settle();
+                  if (instantAddress) setWalletMode("instant");
+                  else openWalletDialog("instant");
+                }}
+                className="group inline-flex h-7 items-center gap-1 px-1.5 font-semibold text-up transition-colors hover:text-white disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Lightning size={13} weight="fill" aria-hidden className="shrink-0 text-up" />
+                <span>Enable 1-click</span>
+                <CaretRight size={12} weight="bold" aria-hidden className="shrink-0 transition-transform group-hover:translate-x-0.5" />
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      <Act
+        stage={stage}
+        onClick={() => void act()}
+        done={got}
+        tone={instantLowSol ? "blood" : !units && stage?.at !== "done" ? "idle" : "blood"}
+      >
+        {instantLowSol ? (
+          "Deposit SOL to trade"
+        ) : stage?.at === "done" ? (
+          "Swap again"
+        ) : units ? (
+          isInstant ? (
+            <span className="inline-flex items-center gap-1.5">
+              <Lightning size={16} weight="fill" aria-hidden className="shrink-0" />
+              <span>Swap</span>
+            </span>
+          ) : (
+            "Swap"
+          )
+        ) : (
+          "Enter an amount"
+        )}
       </Act>
       <p className="mt-4 flex flex-wrap justify-center gap-x-3 text-[14px] text-white/60">
         <Way href="/docs/amm-fees" className="font-semibold text-white transition-colors hover:text-accent">How fees work</Way>

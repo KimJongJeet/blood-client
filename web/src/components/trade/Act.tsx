@@ -10,15 +10,46 @@ import { Button } from "../Button";
 
 export const busy = (stage: Stage | null) => stage?.at === "signing" || stage?.at === "sending";
 
+export type ActTone = "blood" | "buy" | "sell" | "idle";
+
+const TONE_CLASS: Record<ActTone, string> = {
+  blood: "",
+  sell: "",
+  buy: "!bg-up !text-[#05140a] hover:!bg-[#56d696]",
+  idle: "!border !border-white/14 !bg-well !text-white/60 hover:!border-white/30 hover:!bg-[#222226] hover:!text-white/85",
+};
+
 /** The big button of a card that ends in the wallet. Under it stands how far the last press is and who took it to the chain. */
-export function Act({ stage, onClick, done, children }: { stage: Stage | null; onClick: () => void; done: React.ReactNode; children: React.ReactNode }) {
-  const { address, walletId } = wallet.use();
+export function Act({
+  stage,
+  onClick,
+  done,
+  tone = "blood",
+  children,
+}: {
+  stage: Stage | null;
+  onClick: () => void;
+  done: React.ReactNode;
+  tone?: ActTone;
+  children: React.ReactNode;
+}) {
+  const { address, walletId, instant } = wallet.use();
   const name = useWalletOptions().find(({ id }) => id === walletId)?.name ?? "your wallet";
   const step = stage && "steps" in stage && stage.steps > 1 ? ` ${stage.step + 1} of ${stage.steps}` : "";
+  const resolvedTone = !address || busy(stage) ? "blood" : tone;
   return (
     <>
-      <Button onClick={() => void (busy(stage) || onClick())} className="mt-3 h-[54px] w-full rounded-[13px] text-[18px]">
-        {stage?.at === "signing" && <><CircleNotch size={22} weight="bold" className="animate-spin" /> Confirm{step} in {name}</>}
+      <Button
+        look={resolvedTone === "idle" || resolvedTone === "buy" ? "quiet" : "blood"}
+        onClick={() => void (busy(stage) || onClick())}
+        className={`mt-3 h-[54px] w-full rounded-[13px] text-[18px] ${TONE_CLASS[resolvedTone]}`}
+      >
+        {stage?.at === "signing" && (
+          <>
+            <CircleNotch size={22} weight="bold" className="animate-spin" />
+            {instant ? `Signing${step}…` : `Confirm${step} in ${name}`}
+          </>
+        )}
         {stage?.at === "sending" && <><CircleNotch size={22} weight="bold" className="animate-spin" /> On its way{step}</>}
         {!busy(stage) && (address ? children : "Connect wallet")}
       </Button>

@@ -90,7 +90,7 @@ The browser never talks to the node or to the RPC. That keeps the RPC's key on t
 | `/api/venues/[one]/[other]` | The pools of Raydium and Meteora for two tokens, with all that the browser needs to work out a swap. Without a pool it says what the coin trades against instead | 1 s |
 | `/api/wallet/[address]` | What a wallet holds | Never |
 | `/api/blockhash` | A blockhash to sign with, and the rent of a new pool | Never |
-| `/api/send` | Hands a signed transaction to our node, or to the RPC if the node does not take it. Only one that calls this AMM, pump.fun, Raydium (AMM, CPMM, CLMM, LaunchLab) or Meteora (DAMM v2, DLMM, DBC), and only so many a minute from one visitor | Never |
+| `/api/send` | Hands a signed transaction to our node, or to the RPC if the node does not take it. Only allows swaps on our AMM, pump.fun, Raydium (AMM, CPMM, CLMM, LaunchLab), or Meteora (DAMM v2, DLMM, DBC), plus pure SOL/SPL transfers for funding or withdrawing from the local Instant Trade Wallet, with per-visitor rate limits | Never |
 | `/api/tx/[signature]` | Whether a transaction is pending, done, or failed and why | Never |
 
 [`lib/node.ts`](../web/src/lib/node.ts) asks the node. It asks for `/live`, `/nodes` and `/coins` only as often as the table says, and keeps the last good answer of each, so a restart of the node does not empty the page. [`lib/rpc.ts`](../web/src/lib/rpc.ts) asks the chain.
@@ -101,7 +101,7 @@ For coins of pump.fun the site goes to pump.fun's own programs, to the curve or 
 
 The tests hold these formulas against accounts and results recorded from mainnet, to the last unit.
 
-Once it is signed, [`lib/journey.ts`](../web/src/lib/journey.ts) follows it. The node gets it first. If it is not in a block after four seconds, the RPC sends it as well: the same signature lands only once. Whether it went through is always the RPC's word, because the node reads transactions and does not run them.
+Once it is signed, [`lib/journey.ts`](../web/src/lib/journey.ts) follows it. Visitors can trade with an external browser wallet (Phantom, MetaMask, Solflare, Backpack) or switch into the self-custodial in-browser **Blood Instant Trade Wallet** ([`lib/trade-wallet.ts`](../web/src/lib/trade-wallet.ts), [`lib/wallet.ts`](../web/src/lib/wallet.ts)) kept only in `localStorage` on their device: deposit SOL once from a linked browser wallet (or transfer directly), then every buy, sell, and Screener Quick Buy signs locally with zero popups and can be withdrawn back or exported at any time. The node gets it first. If it is not in a block after four seconds, the RPC sends it as well: the same signature lands only once. Whether it went through is always the RPC's word, because the node reads transactions and does not run them.
 
 ## Pictures in large pixels
 

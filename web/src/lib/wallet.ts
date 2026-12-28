@@ -2,6 +2,15 @@
 
 import type { Transaction, VersionedTransaction } from "@solana/web3.js";
 import { createStore } from "./store";
+import {
+  clearInstantWallet,
+  createInstantWallet,
+  importInstantWallet,
+  INSTANT_WALLET_ID,
+  type InstantWalletRecord,
+  loadInstantWallet,
+  signWithSecret,
+} from "./trade-wallet";
 
 type Key = { toString(): string };
 
@@ -236,19 +245,43 @@ export function insideApp(id: string): string | null {
   return known ? known.app(encodeURIComponent(location.href), encodeURIComponent(location.origin)) : null;
 }
 
+export type WalletDialogView = "default" | "instant" | "fund";
+export type WalletMode = "instant" | "external";
+
 export type WalletState = {
   address: string | null;
-  /** The connected wallet, by the id the window knows it under. */
+  /** The connected wallet, by the id the window knows it under, or `INSTANT_WALLET_ID` in instant mode. */
   walletId: string | null;
+  /** Whether the local Instant Trade Wallet is currently the active signer. */
+  instant: boolean;
+  /** Address of the local Instant Trade Wallet stored in this browser, if any. */
+  instantAddress: string | null;
+  /** Address of the linked external browser extension wallet, if any. */
+  externalAddress: string | null;
+  /** Id of the linked external browser extension wallet, if any. */
+  externalWalletId: string | null;
   /** The wallet that was asked to connect and has not answered yet. */
   connecting: string | null;
   /** Whether the wallet window is open: the wallets to choose from, or the connected one. */
   open: boolean;
+  /** Active view inside the wallet dialog. */
+  dialogView: WalletDialogView;
   /** The wallet that said no last. */
   refused: string | null;
 };
 
-export const wallet = createStore<WalletState>({ address: null, walletId: null, connecting: null, open: false, refused: null });
+export const wallet = createStore<WalletState>({
+  address: null,
+  walletId: null,
+  instant: false,
+  instantAddress: null,
+  externalAddress: null,
+  externalWalletId: null,
+  connecting: null,
+  open: false,
+  dialogView: "default",
+  refused: null,
+});
 
 const options = createStore<{ list: WalletOption[] }>({ list: [] });
 
@@ -333,8 +366,9 @@ export function useWalletOptions(): WalletOption[] {
   return options.use().list;
 }
 
-// The browser remembers which wallet was connected, so that the next visit picks it up again.
+// The browser remembers which external wallet and mode were last used, so the next visit picks them up again.
 const REMEMBERED = "wallet";
+const REMEMBERED_MODE = "blood.walletMode";
 
 function remember(id: string | null): void {
   try {
@@ -353,9 +387,71 @@ function remembered(): string | null {
   }
 }
 
-/** The wallet that is connected. It signs. */
+function rememberMode(mode: WalletMode | null): void {
+  try {
+    if (mode) localStorage.setItem(REMEMBERED_MODE, mode);
+    else localStorage.removeItem(REMEMBERED_MODE);
+  } catch {
+    // Storage unavailable: mode resets on the next visit.
+  }
+}
+
+function rememberedMode(): WalletMode | null {
+  try {
+    const saved = localStorage.getItem(REMEMBERED_MODE);
+    return saved === "instant" || saved === "external" ? saved : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The linked external browser extension wallet. */
 let active: InjectedWallet | null = null;
+let externalAddress: string | null = null;
+let externalWalletId: string | null = null;
+/** The loaded local Blood Instant Wallet, kept strictly in memory and localStorage. */
+let instantRecord: InstantWalletRecord | null = null;
+let instantLoaded = false;
+
 const watched = new WeakSet<InjectedWallet>();
+
+/** Derives the active wallet state cleanly from `instantRecord`, external wallet state, and preferred mode. */
+function syncState(modePref?: WalletMode, extra?: Partial<WalletState>): void {
+  const current = wallet.get();
+  const desired: WalletMode =
+    modePref ?? (current.instant ? "instant" : current.address ? "external" : rememberedMode() ?? (remembered() ? "external" : "instant"));
+  const instantAddr = instantRecord?.address ?? null;
+  const extAddr = externalAddress;
+  const extId = externalWalletId;
+
+  let address: string | null = null;
+  let walletId: string | null = null;
+  let instant = false;
+
+  if (desired === "instant" && instantAddr) {
+    address = instantAddr;
+    walletId = INSTANT_WALLET_ID;
+    instant = true;
+  } else if (extAddr && extId) {
+    address = extAddr;
+    walletId = extId;
+    instant = false;
+  } else if (instantAddr) {
+    address = instantAddr;
+    walletId = INSTANT_WALLET_ID;
+    instant = true;
+  }
+
+  wallet.set({
+    ...extra,
+    address,
+    walletId,
+    instant,
+    instantAddress: instantAddr,
+    externalAddress: extAddr,
+    externalWalletId: extId,
+  });
+}
 
 function watch(provider: InjectedWallet): void {
   if (watched.has(provider) || !provider.on) return;
@@ -363,14 +459,20 @@ function watch(provider: InjectedWallet): void {
   const gone = () => {
     if (active !== provider) return;
     active = null;
-    wallet.set({ address: null, walletId: null });
+    externalAddress = null;
+    externalWalletId = null;
+    syncState();
   };
   provider.on("disconnect", gone);
   provider.on("accountChanged", (key) => {
     if (active !== provider) return;
     const address = key && typeof key === "object" && "toString" in key ? String(key) : null;
-    if (address) wallet.set({ address });
-    else gone();
+    if (address) {
+      externalAddress = address;
+      syncState();
+    } else {
+      gone();
+    }
   });
 }
 
@@ -387,15 +489,19 @@ function settle(address: string | null): void {
   for (const resolve of list) resolve(address);
 }
 
-/** Opens the wallet window: the wallets to choose from, or the connected one. */
-export function openWalletDialog(): void {
+/** Opens the wallet window: the wallets to choose from, the connected one, or a specific Instant Wallet view. */
+export function openWalletDialog(view?: WalletDialogView): void;
+export function openWalletDialog(event: { preventDefault(): void }): void;
+export function openWalletDialog(viewOrEvent?: WalletDialogView | { preventDefault(): void }): void {
   findWallets();
-  wallet.set({ open: true, refused: null });
+  const dialogView: WalletDialogView =
+    viewOrEvent === "instant" || viewOrEvent === "fund" || viewOrEvent === "default" ? viewOrEvent : "default";
+  wallet.set({ open: true, dialogView, refused: null });
 }
 
 /** Closes the window. A wallet that was asked and has not answered is waited for no longer. */
 export function closeWalletDialog(): void {
-  wallet.set({ open: false, connecting: null });
+  wallet.set({ open: false, connecting: null, dialogView: "default" });
   settle(wallet.get().address);
 }
 
@@ -406,7 +512,7 @@ export function closeWalletDialog(): void {
 export function connectWallet(): Promise<string | null> {
   const current = wallet.get().address;
   if (current) return Promise.resolve(current);
-  openWalletDialog();
+  openWalletDialog("default");
   return new Promise((resolve) => waiting.push(resolve));
 }
 
@@ -417,10 +523,9 @@ let question = 0;
 const LOOK_MS = 400;
 
 /**
- * Connects the wallet the visitor chose in the window. A wallet may never answer: its window
- * stayed behind another one, or the wallet was restarted under the open page. So nothing here
- * waits for good. The visitor can choose the same wallet again, which asks it again, or another
- * one, or close the window.
+ * Connects the external browser wallet the visitor chose in the window. A wallet may never answer:
+ * its window stayed behind another one, or the wallet was restarted under the open page. So nothing
+ * here waits for good. The visitor can choose the same wallet again, another one, or close the window.
  */
 export async function chooseWallet(id: string): Promise<void> {
   const provider = injected().get(id);
@@ -428,7 +533,7 @@ export async function chooseWallet(id: string): Promise<void> {
   const mine = ++question;
   wallet.set({ connecting: id, refused: null });
   /** Whether the visitor still waits for this wallet. */
-  const wanted = () => wallet.get().connecting === id && !wallet.get().address;
+  const wanted = () => wallet.get().connecting === id;
   let look: ReturnType<typeof setInterval> | undefined;
   try {
     const address = await new Promise<string | null>((resolve, reject) => {
@@ -441,11 +546,25 @@ export async function chooseWallet(id: string): Promise<void> {
     // An answer nobody waits for any more changes nothing.
     if (!wanted()) return;
     if (!address) throw new Error("The wallet named no account");
+    const current = wallet.get();
+    const stayInstant = current.instant && instantRecord !== null;
+    const keepDialogOpen = stayInstant && current.dialogView !== "default";
     active = provider;
+    externalAddress = address;
+    externalWalletId = id;
     watch(provider);
     remember(id);
-    wallet.set({ address, walletId: id, connecting: null, open: false });
-    settle(address);
+    if (stayInstant) {
+      syncState("instant", {
+        connecting: null,
+        refused: null,
+        ...(keepDialogOpen ? {} : { open: false, dialogView: "default" }),
+      });
+    } else {
+      rememberMode("external");
+      syncState("external", { connecting: null, refused: null, open: false, dialogView: "default" });
+    }
+    settle(wallet.get().address);
   } catch {
     // Only a no to the last question is the visitor's answer.
     if (mine !== question || !wanted()) return;
@@ -455,11 +574,20 @@ export async function chooseWallet(id: string): Promise<void> {
   }
 }
 
-export async function disconnectWallet(): Promise<void> {
+/** Disconnects only the linked external browser extension wallet without deleting the local Instant Wallet. */
+export async function disconnectExternalWallet(): Promise<void> {
   const provider = active;
   active = null;
+  externalAddress = null;
+  externalWalletId = null;
   remember(null);
-  wallet.set({ address: null, walletId: null, open: false });
+  if (instantRecord) {
+    rememberMode("instant");
+    syncState("instant");
+  } else {
+    rememberMode(null);
+    syncState("external");
+  }
   try {
     await provider?.disconnect();
   } catch {
@@ -467,22 +595,115 @@ export async function disconnectWallet(): Promise<void> {
   }
 }
 
+/** Disconnects the external browser wallet and closes the dialog, falling back cleanly to the local Instant Wallet if present. */
+export async function disconnectWallet(): Promise<void> {
+  const provider = active;
+  active = null;
+  externalAddress = null;
+  externalWalletId = null;
+  remember(null);
+  if (instantRecord) {
+    rememberMode("instant");
+    syncState("instant", { open: false, connecting: null, dialogView: "default" });
+  } else {
+    rememberMode(null);
+    syncState("external", { open: false, connecting: null, dialogView: "default" });
+  }
+  try {
+    await provider?.disconnect();
+  } catch {
+    // It is forgotten here either way.
+  }
+}
+
+/** Creates or loads the browser-local Instant Trade Wallet, activates instant mode, and returns its address. */
+export async function enableInstantWallet(): Promise<string> {
+  const record = instantRecord ?? loadInstantWallet() ?? (await createInstantWallet());
+  instantRecord = record;
+  instantLoaded = true;
+  rememberMode("instant");
+  syncState("instant", { connecting: null, refused: null });
+  settle(record.address);
+  return record.address;
+}
+
+/** Imports an existing secret key into the browser-local Instant Trade Wallet, activates instant mode, and returns its address. */
+export async function importAndEnableInstantWallet(secretInput: string): Promise<string> {
+  const record = await importInstantWallet(secretInput);
+  instantRecord = record;
+  instantLoaded = true;
+  rememberMode("instant");
+  syncState("instant", { connecting: null, refused: null });
+  settle(record.address);
+  return record.address;
+}
+
+/** Switches seamlessly between instant and external signing modes without disconnecting the linked external wallet. */
+export function setWalletMode(mode: WalletMode): void {
+  if (mode === "instant") {
+    if (!instantRecord) {
+      const loaded = loadInstantWallet();
+      if (loaded) {
+        instantRecord = loaded;
+        instantLoaded = true;
+      }
+    }
+    if (!instantRecord) return;
+    rememberMode("instant");
+    syncState("instant");
+    return;
+  }
+  if (!externalAddress || !active) return;
+  rememberMode("external");
+  syncState("external");
+}
+
+/** Permanently deletes the browser-local Instant Trade Wallet and falls back to the external wallet if connected. */
+export function deleteInstantWallet(): void {
+  clearInstantWallet();
+  instantRecord = null;
+  instantLoaded = true;
+  if (externalAddress && active) {
+    rememberMode("external");
+    syncState("external");
+  } else {
+    rememberMode(null);
+    syncState("external");
+  }
+}
+
 let restoring = false;
 
-/** Picks up the wallet of the last visit if it still trusts this site, without opening its window. */
+/** Loads the local Instant Wallet immediately and silently reconnects any remembered external wallet in parallel. */
 export async function restoreWallet(): Promise<void> {
+  if (!instantLoaded) {
+    instantLoaded = true;
+    instantRecord = loadInstantWallet();
+    if (instantRecord) {
+      const savedMode = rememberedMode();
+      const hasExternal = Boolean(remembered());
+      const preferInstant = savedMode === "instant" || (!savedMode && !hasExternal);
+      syncState(preferInstant ? "instant" : "external");
+    }
+  }
+
   const id = remembered();
-  if (!id || restoring || wallet.get().address) return;
+  if (!id || restoring || externalAddress || active) return;
   const provider = injected().get(id);
   if (!provider) return;
   restoring = true;
   try {
     const address = addressOf(provider, await provider.connect({ onlyIfTrusted: true }));
-    // The visitor may have chosen a wallet in the window in the meantime.
-    if (!address || wallet.get().address || wallet.get().connecting) return;
+    // The visitor may have connected an external wallet in the window in the meantime.
+    if (!address || externalAddress || active || wallet.get().connecting) return;
     active = provider;
+    externalAddress = address;
+    externalWalletId = id;
     watch(provider);
-    wallet.set({ address, walletId: id });
+    const savedMode = rememberedMode();
+    const desired: WalletMode =
+      savedMode === "instant" ? "instant" : savedMode === "external" ? "external" : instantRecord ? "instant" : "external";
+    syncState(desired);
   } catch {
     // It trusts this site no longer: nothing to restore.
   } finally {
@@ -490,21 +711,42 @@ export async function restoreWallet(): Promise<void> {
   }
 }
 
+/** Signs a transaction strictly with the linked external browser extension wallet. */
+export async function signExternalTransaction<T>(transaction: T): Promise<T> {
+  if (!active?.signTransaction) throw new Error("Connect an external wallet like Phantom first.");
+  return active.signTransaction(transaction);
+}
+
+/** Signs a transaction strictly with the browser-local Instant Trade Wallet (zero popup). */
+export async function signInstantTransaction<T>(transaction: T): Promise<T> {
+  const record = instantRecord ?? loadInstantWallet();
+  if (!record) throw new Error("Create or import an Instant Trade Wallet first.");
+  instantRecord = record;
+  instantLoaded = true;
+  return signWithSecret(transaction, record.secret);
+}
+
 /**
- * Has the connected wallet sign a transaction and returns the signed one. The site sends it
- * itself, so that every transaction goes through the same RPC as the reads. Throws when the
- * wallet refuses.
+ * Has the active wallet sign a transaction and returns the signed one. In instant mode, signs locally
+ * with zero popup; otherwise delegates to the linked external wallet. Throws when signing fails or is refused.
  */
 export async function signTransaction<T>(transaction: T): Promise<T> {
+  if (wallet.get().instant && instantRecord) return signWithSecret(transaction, instantRecord.secret);
   if (!active?.signTransaction) throw new Error("The wallet cannot sign transactions");
   return active.signTransaction(transaction);
 }
 
 /**
- * Has the connected wallet sign several transactions. A wallet that can shows them as one
- * request, any other is asked for each in turn. Throws when the wallet refuses one.
+ * Has the active wallet sign several transactions. In instant mode, signs all locally with zero popup;
+ * otherwise uses the external wallet's batch signer or signs each in turn.
  */
 export async function signTransactions<T>(transactions: T[]): Promise<T[]> {
+  if (wallet.get().instant && instantRecord) {
+    const secret = instantRecord.secret;
+    const signed: T[] = [];
+    for (const transaction of transactions) signed.push(await signWithSecret(transaction, secret));
+    return signed;
+  }
   if (!active?.signTransaction) throw new Error("The wallet cannot sign transactions");
   if (transactions.length > 1 && active.signAllTransactions) return active.signAllTransactions(transactions);
   const signed: T[] = [];

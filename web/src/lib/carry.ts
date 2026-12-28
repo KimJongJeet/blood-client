@@ -16,6 +16,7 @@ export type Stage =
   | { at: "failed"; why: string };
 
 type Tell = (stage: Stage) => void;
+type Signer = "active" | "external" | "instant";
 
 /** Room for the checks that a wallet puts in front of a transaction, what nearly every swap may use together with that, and
  *  what the chain allows at the most. */
@@ -52,9 +53,15 @@ export function measureOrder(web3: typeof import("@solana/web3.js"), user: Publi
   return 1 + message.header.numRequiredSignatures * 64 + message.serialize().length;
 }
 
-/** Has the wallet sign one transaction, sends it and waits until it is done. Returns how it got there. */
-async function through(order: Order, user: string, tell: Tell, step: number, steps: number): Promise<Journey> {
-  const [web3, { signTransaction }] = await Promise.all([import("@solana/web3.js"), import("./wallet")]);
+/** Has the selected wallet sign one transaction, sends it and waits until it is done. Returns how it got there. */
+async function through(order: Order, user: string, tell: Tell, step: number, steps: number, signer: Signer = "active"): Promise<Journey> {
+  const [web3, walletMod] = await Promise.all([import("@solana/web3.js"), import("./wallet")]);
+  const sign =
+    signer === "external"
+      ? walletMod.signExternalTransaction
+      : signer === "instant"
+        ? walletMod.signInstantTransaction
+        : walletMod.signTransaction;
   const { blockhash, open } = order.elsewhere ? { ...(await ask<{ blockhash: string }>("/api/blockhash", { cache: "no-store" })), open: true } : await chain();
   // Said before the wallet opens: it would only warn of a transaction that cannot work.
   if (!open) throw new Said(CLOSED);
@@ -64,8 +71,11 @@ async function through(order: Order, user: string, tell: Tell, step: number, ste
     ...order.instructions,
   );
   tell({ at: "signing", step, steps });
-  const signed = await signTransaction(made).catch((error: unknown) => {
+  const signed = await sign(made).catch((error: unknown) => {
     const text = error instanceof Error ? error.message : "";
+    if (text === "Connect an external wallet like Phantom first." || text === "Create or import an Instant Trade Wallet first.") {
+      throw new Said(text);
+    }
     throw new Said(/reject|cancel|denied|declin|refus/i.test(text) || !text ? "You said no in your wallet." : `Your wallet said: ${text.slice(0, 140)}`);
   });
   // The wallet signs first, because it may add checks of its own; the fresh keys sign what it hands back.
@@ -82,11 +92,11 @@ async function through(order: Order, user: string, tell: Tell, step: number, ste
  * Runs orders one after the other and tells how far they are. Whatever goes wrong is told as well, never thrown.
  * Returns how many of them went through, and whether that was all.
  */
-async function run(user: string, tell: Tell, orders: () => Promise<Order[]>): Promise<{ went: number; all: boolean }> {
+async function run(user: string, tell: Tell, orders: () => Promise<Order[]>, signer: Signer = "active"): Promise<{ went: number; all: boolean }> {
   const went: Journey[] = [];
   try {
     const list = await orders();
-    for (const order of list) went.push(await through(order, user, tell, went.length, list.length));
+    for (const order of list) went.push(await through(order, user, tell, went.length, list.length, signer));
     tell({ at: "done", journey: went[went.length - 1] });
     return { went: went.length, all: true };
   } catch (error) {
@@ -309,3 +319,77 @@ export async function openWith(user: string, a: Token, b: Token, amountA: bigint
   });
   return went ? address : null;
 }
+
+function parseAddress(t: Tools, address: string, label: string): PublicKey {
+  try {
+    return t.key(address.trim());
+  } catch {
+    throw new Said(`Enter a valid ${label} Solana address.`);
+  }
+}
+
+/** Deposits native SOL from the linked external browser wallet into the local Instant Trade Wallet. */
+export const depositSolToInstant = (fromExternal: string, toInstant: string, lamports: bigint, tell: Tell) =>
+  run(
+    fromExternal,
+    tell,
+    async () => {
+      if (lamports <= 0n) throw new Said("Amount must be greater than zero.");
+      const t = await tools();
+      const fromPubkey = parseAddress(t, fromExternal, "source");
+      const toPubkey = parseAddress(t, toInstant, "destination");
+      return [{ instructions: [t.web3.SystemProgram.transfer({ fromPubkey, toPubkey, lamports })], elsewhere: true }];
+    },
+    "external",
+  );
+
+/** Withdraws native SOL from the local Instant Trade Wallet to any destination address with zero wallet popup. */
+export const withdrawSolFromInstant = (fromInstant: string, toDestination: string, lamports: bigint, tell: Tell) =>
+  run(
+    fromInstant,
+    tell,
+    async () => {
+      if (lamports <= 0n) throw new Said("Amount must be greater than zero.");
+      const t = await tools();
+      const fromPubkey = parseAddress(t, fromInstant, "source");
+      const toPubkey = parseAddress(t, toDestination, "destination");
+      return [{ instructions: [t.web3.SystemProgram.transfer({ fromPubkey, toPubkey, lamports })], elsewhere: true }];
+    },
+    "instant",
+  );
+
+/** Withdraws an SPL or Token-2022 token from the local Instant Trade Wallet to any destination address with zero wallet popup. */
+export const withdrawTokenFromInstant = (
+  fromInstant: string,
+  toDestination: string,
+  token: Pick<Token, "mint" | "newer">,
+  units: bigint,
+  tell: Tell,
+) =>
+  run(
+    fromInstant,
+    tell,
+    async () => {
+      if (units <= 0n) throw new Said("Amount must be greater than zero.");
+      const t = await tools();
+      const me = parseAddress(t, fromInstant, "source");
+      const dest = parseAddress(t, toDestination, "destination");
+      const of = t.mintOf(token);
+      const sourceAta = t.amm.accountOf(me, of);
+      const destAta = t.amm.accountOf(dest, of);
+      const data = Buffer.alloc(9);
+      data[0] = 3;
+      new DataView(data.buffer, data.byteOffset, data.byteLength).setBigUint64(1, units, true);
+      const transfer = new t.web3.TransactionInstruction({
+        programId: of.program,
+        keys: [
+          { pubkey: sourceAta, isSigner: false, isWritable: true },
+          { pubkey: destAta, isSigner: false, isWritable: true },
+          { pubkey: me, isSigner: true, isWritable: false },
+        ],
+        data,
+      });
+      return [{ instructions: [t.amm.makeAccount(me, dest, of), transfer], elsewhere: true }];
+    },
+    "instant",
+  );
