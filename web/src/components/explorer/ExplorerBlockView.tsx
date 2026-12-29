@@ -4,7 +4,7 @@ import { ArrowClockwise, CaretLeft, CaretRight } from "@phosphor-icons/react";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { SolMark } from "@/components/icons/BrandIcons";
-import { TerminalOriginMark } from "@/components/icons/TerminalIcons";
+import { SpoofMaskMark, TerminalOriginMark } from "@/components/icons/TerminalIcons";
 import type { ExplorerBlockDetailData, ExplorerTxSummary } from "@/lib/explorer-read";
 import { count, short } from "@/lib/format";
 import { age, amount, dollars } from "@/lib/money";
@@ -225,7 +225,15 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
       },
       {
         label: "Spoofs Caught",
-        value: count(spoofCount),
+        value:
+          spoofCount > 0 ? (
+            <span className="inline-flex items-center gap-1.5">
+              <SpoofMaskMark size={18} animate />
+              <span>{count(spoofCount)}</span>
+            </span>
+          ) : (
+            count(spoofCount)
+          ),
         sub: spoofCount > 0 ? "Anti-masking hit" : "No decoys detected",
         tone: spoofCount > 0 ? "text-[#fbbf24]" : "text-bone",
       },
@@ -418,6 +426,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
                   {FILTERS.map((item) => {
                     const active = filter === item.id;
                     const n = filterCounts[item.id];
+                    const showSpoofIcon = item.id === "spoofs" && filterCounts.spoofs > 0;
                     return (
                       <button
                         key={item.id}
@@ -425,15 +434,16 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
                         role="tab"
                         aria-selected={active}
                         onClick={() => setFilter(item.id)}
-                        className={`rounded-[6px] px-2.5 py-1 text-[12px] font-semibold transition-colors ${
+                        className={`inline-flex items-center gap-1 rounded-[6px] px-2.5 py-1 text-[12px] font-semibold transition-colors ${
                           active ? "bg-well text-bone" : "text-white/50 hover:text-white/85"
                         }`}
                       >
-                        {item.label}
+                        {showSpoofIcon && <SpoofMaskMark size={13} />}
+                        <span>{item.label}</span>
                         <span
-                          className={`ml-1.5 font-mono text-[11px] tabular-nums ${
-                            item.id === "spoofs" && n > 0
-                              ? "text-[#fbbf24]"
+                          className={`ml-0.5 font-mono text-[11px] tabular-nums ${
+                            showSpoofIcon
+                              ? "font-semibold text-[#fbbf24]"
                               : active
                                 ? "text-white/70"
                                 : "text-white/35"
@@ -450,7 +460,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
               {filteredTxs.length > 0 ? (
                 <div>
                   {/* Desktop header */}
-                  <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/60 md:grid md:grid-cols-[minmax(0,1.25fr)_70px_minmax(0,1.15fr)_minmax(80px,0.7fr)_96px_96px_68px] md:items-center md:gap-3">
+                  <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/60 md:grid md:grid-cols-[minmax(0,1.2fr)_70px_minmax(0,1.2fr)_minmax(80px,0.7fr)_96px_96px_68px] md:items-center md:gap-3">
                     <span>Signature</span>
                     <span>Kind</span>
                     <span>Signer / Terminal</span>
@@ -503,8 +513,8 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
 
   return (
     <li
-      className={`px-4 py-2.5 transition-colors hover:bg-blood/[0.09] md:grid md:grid-cols-[minmax(0,1.25fr)_70px_minmax(0,1.15fr)_minmax(80px,0.7fr)_96px_96px_68px] md:items-center md:gap-3 ${
-        isSpoof ? "border-l-2 border-l-[#fbbf24] bg-[#fbbf24]/[0.045] pl-[14px]" : ""
+      className={`px-4 py-2.5 transition-colors hover:bg-blood/[0.09] md:grid md:grid-cols-[minmax(0,1.2fr)_70px_minmax(0,1.2fr)_minmax(80px,0.7fr)_96px_96px_68px] md:items-center md:gap-3 ${
+        isSpoof ? "border-l-[3px] border-l-[#fbbf24] bg-[#fbbf24]/[0.075] pl-[13px]" : ""
       }`}
     >
       {/* Mobile view (< md) */}
@@ -527,6 +537,14 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
 
         <div className="flex items-center justify-between gap-2 text-[11.5px] text-white/55">
           <div className="flex min-w-0 items-center gap-1.5">
+            <TerminalOriginMark
+              origin={tx.origin}
+              masked={tx.masked}
+              maskKind={tx.maskKind}
+              size={15}
+              showSpoofGlyph={isSpoof}
+              showDecoyLogo={isSpoof}
+            />
             {tx.signer ? (
               <Link href={`/explorer/address/${tx.signer}`} className="truncate font-mono hover:text-white">
                 {short(tx.signer, 4)}
@@ -534,13 +552,6 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
             ) : (
               <span className="font-mono text-white/35">—</span>
             )}
-            <TerminalOriginMark
-              origin={tx.origin}
-              masked={tx.masked}
-              maskKind={tx.maskKind}
-              size={13}
-              showSpoofGlyph={isSpoof}
-            />
             {tx.mint && (
               <>
                 <span className="text-white/25">·</span>
@@ -578,6 +589,14 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
 
       {/* Desktop Col 3: Signer + Terminal / Anti-masking mark */}
       <div className="hidden min-w-0 items-center gap-1.5 md:flex">
+        <TerminalOriginMark
+          origin={tx.origin}
+          masked={tx.masked}
+          maskKind={tx.maskKind}
+          size={15}
+          showSpoofGlyph={isSpoof}
+          showDecoyLogo={isSpoof}
+        />
         {tx.signer ? (
           <Link
             href={`/explorer/address/${tx.signer}`}
@@ -589,13 +608,6 @@ function BlockTxRow({ tx }: { tx: ExplorerTxSummary }) {
         ) : (
           <span className="font-mono text-[12.5px] text-white/35">—</span>
         )}
-        <TerminalOriginMark
-          origin={tx.origin}
-          masked={tx.masked}
-          maskKind={tx.maskKind}
-          size={13}
-          showSpoofGlyph={isSpoof}
-        />
       </div>
 
       {/* Desktop Col 4: Asset */}

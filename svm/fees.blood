@@ -1,0 +1,331 @@
+/// Zero-RPC live Solana Priority Fee Oracle inside Blood SVM.
+///
+/// Observes every Solana transaction streamed from `node/` (without slowing per-block execution
+/// or modifying `BLOODMK1` v5 snapshots) and maintains a bounded 150-slot circular ring of
+/// `microLamports/CU` percentiles plus a bounded rolling map of up to 256 hot writable accounts
+/// storing the last 20 non-zero tips each.
+namespace svm
+
+/// Bounded capacities for runtime priority fee tracking (~25-60 KB RAM total).
+pub const FEES_SLOTS: u64 = 150
+pub const FEE_WINDOW_DEFAULT: u64 = 20
+pub const FEE_RECENT_MAX: u64 = 40
+pub const FEE_BLOCK_TIPS_MAX: u64 = 4_096
+pub const FEE_ACCOUNTS_MAX: u64 = 256
+pub const FEE_ACCOUNT_SAMPLES: u64 = 20
+priv const FEE_TX_ACCOUNTS_MAX: u64 = 4
+priv const FEE_EVICT_PROBES: u64 = 4
+
+/// Summary of priority fees (`microLamports` per compute unit) observed in a single Solana block.
+@derive(Copy, Eq)
+pub struct FeeSlot {
+    slot: u64
+    at: u64
+    tx_count: u32
+    paid_txs: u32
+    min: u64
+    p25: u64
+    p50: u64
+    p75: u64
+    p90: u64
+    p99: u64
+    max: u64
+}
+
+/// Recommended priority fee tiers (`microLamports` per compute unit) over a rolling window or account.
+@derive(Copy, Eq)
+pub struct FeeTiers {
+    samples: u64
+    min: u64
+    economy: u64
+    standard: u64
+    fast: u64
+    turbo: u64
+    ultra: u64
+    max: u64
+}
+
+/// Rolling buffer of the last 20 non-zero priority fees paid on a hot writable account.
+@derive(Copy)
+pub struct FeeAccount {
+    key: Key
+    tips: [u64; 20]
+    len: u8
+    cursor: u8
+    total_paid: u32
+    last_seq: u64
+}
+
+/// Pure runtime RAM priority fee oracle updated live on every transaction and block.
+pub struct FeeOracle {
+    slots: Vec<FeeSlot>
+    slot_cursor: u64
+    cur_tips: Vec<u64>
+    cur_tx_count: u32
+    cur_paid_txs: u32
+    accounts: Vec<FeeAccount>
+    account_index: std.SecureMap<Key, u32>
+    account_cursor: u64
+    block_seq: u64
+}
+
+pub fn FeeOracle.new(secret: std.crypto.SipKey) -> FeeOracle {
+    FeeOracle {
+        slots: [],
+        slot_cursor: 0,
+        cur_tips: [],
+        cur_tx_count: 0,
+        cur_paid_txs: 0,
+        accounts: [],
+        account_index: std.SecureMap.with_key(secret),
+        account_cursor: 0,
+        block_seq: 1,
+    }
+}
+
+/// Default empty oracle used when restoring a `BLOODMK1` snapshot without modifying `save.blood`.
+pub fn FeeOracle.empty() -> FeeOracle {
+    FeeOracle.new(std.crypto.SipKey.from_bytes([0x5a; 16]))
+}
+
+/// Extracts a transaction's priority fee (`microLamports` per CU), or 0 if none was set.
+pub fn extract_priority_fee(t: Transaction, raw: [u8], keys: [Key]) -> u64 {
+    if t.kind == 2 { return t.terms.tip }
+    for i in 0..t.orders.len() {
+        let order = t.orders[i]
+        if order.program >= keys.len() || keys[order.program] != COMPUTE_BUDGET { continue }
+        if order.length >= 9 && order.data + 9 <= raw.len() && raw[order.data] == 3 {
+            return std.bytes.load_u64_le(raw, order.data + 1)
+        }
+    }
+    0
+}
+
+/// Records one non-zero tip against a hot writable account inside the bounded `FEE_ACCOUNTS_MAX` table.
+priv fn FeeOracle.record_account_tip(mut f: FeeOracle, account: Key, tip: u64) {
+    if f.account_index.get_cloned(account) is .Some(existing) {
+        let ei = existing.to_u64()
+        if ei < f.accounts.len() && f.accounts[ei].key == account {
+            let cur_len = f.accounts[ei].len.to_u64()
+            if cur_len < FEE_ACCOUNT_SAMPLES {
+                f.accounts[ei].tips[cur_len] = tip
+                f.accounts[ei].len = (cur_len + 1).to_u8()
+            } else {
+                let pos = f.accounts[ei].cursor.to_u64() % FEE_ACCOUNT_SAMPLES
+                f.accounts[ei].tips[pos] = tip
+                f.accounts[ei].cursor = ((pos + 1) % FEE_ACCOUNT_SAMPLES).to_u8()
+            }
+            if f.accounts[ei].total_paid < std.u32.MAX { f.accounts[ei].total_paid += 1 }
+            f.accounts[ei].last_seq = f.block_seq
+            return
+        }
+    }
+
+    let fresh = FeeAccount {
+        key: account,
+        tips: [0; 20],
+        len: 1,
+        cursor: 0,
+        total_paid: 1,
+        last_seq: f.block_seq,
+    }
+    fresh.tips[0] = tip
+
+    if f.accounts.len() < FEE_ACCOUNTS_MAX {
+        let place = f.accounts.len().to_u32()
+        f.accounts.push(fresh)
+        f.account_index.insert(account, place)
+        return
+    }
+
+    // Evict the coldest candidate among a small 4-slot probe window so hot pools/mints stay resident.
+    let victim = f.account_cursor % FEE_ACCOUNTS_MAX
+    for step in 1..FEE_EVICT_PROBES {
+        let cand = (f.account_cursor + step) % FEE_ACCOUNTS_MAX
+        if f.accounts[cand].last_seq < f.accounts[victim].last_seq
+            || (f.accounts[cand].last_seq == f.accounts[victim].last_seq && f.accounts[cand].total_paid < f.accounts[victim].total_paid)
+        {
+            victim = cand
+        }
+    }
+    let old_key = f.accounts[victim].key
+    if f.account_index.get_cloned(old_key) is .Some(existing) {
+        if existing.to_u64() == victim { let _ = f.account_index.remove(old_key) }
+    }
+    f.accounts[victim] = fresh
+    f.account_index.insert(account, victim.to_u32())
+    f.account_cursor = (victim + 1) % FEE_ACCOUNTS_MAX
+}
+
+/// Observes a single transaction in the current block before coin/venue filtering.
+pub fn FeeOracle.hear_tx(mut f: FeeOracle, t: Transaction, raw: [u8], keys: [Key], writes: [bool]) {
+    if f.cur_tx_count < std.u32.MAX { f.cur_tx_count += 1 }
+    let tip = extract_priority_fee(t, raw, keys)
+    if tip == 0 { return }
+    if f.cur_paid_txs < std.u32.MAX { f.cur_paid_txs += 1 }
+    if f.cur_tips.len() < FEE_BLOCK_TIPS_MAX { f.cur_tips.push(tip) }
+
+    let limit = less(keys.len(), writes.len())
+    let recorded: u64 = 0
+    let i = t.signers
+    while i < limit && recorded < FEE_TX_ACCOUNTS_MAX {
+        if writes[i] {
+            let k = keys[i]
+            if k != SYSTEM && !k.reserved() {
+                f.record_account_tip(k, tip)
+                recorded += 1
+            }
+        }
+        i += 1
+    }
+}
+
+/// Nearest-rank percentile (`pct` in `1..=100`) on a non-empty sorted ascending slice.
+priv fn fee_percentile(sorted: [u64], pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0 { return 0 }
+    if pct == 0 { return sorted[0] }
+    if pct >= 100 { return sorted[n - 1] }
+    let rank = (n * pct + 99) / 100
+    let idx = if rank == 0 { 0 } else { less(rank - 1, n - 1) }
+    sorted[idx]
+}
+
+/// Finalizes the current block's priority fee statistics into the bounded 150-slot ring and clears scratch state.
+pub fn FeeOracle.finish_block(mut f: FeeOracle, slot: u64, at: u64) {
+    let min_v: u64 = 0
+    let p25_v: u64 = 0
+    let p50_v: u64 = 0
+    let p75_v: u64 = 0
+    let p90_v: u64 = 0
+    let p99_v: u64 = 0
+    let max_v: u64 = 0
+
+    let n = f.cur_tips.len()
+    if n > 0 {
+        Vec.sort_u64(mut f.cur_tips)
+        min_v = f.cur_tips[0]
+        p25_v = fee_percentile(f.cur_tips, 25)
+        p50_v = fee_percentile(f.cur_tips, 50)
+        p75_v = fee_percentile(f.cur_tips, 75)
+        p90_v = fee_percentile(f.cur_tips, 90)
+        p99_v = fee_percentile(f.cur_tips, 99)
+        max_v = f.cur_tips[n - 1]
+    }
+
+    let entry = FeeSlot {
+        slot,
+        at,
+        tx_count: f.cur_tx_count,
+        paid_txs: f.cur_paid_txs,
+        min: min_v,
+        p25: p25_v,
+        p50: p50_v,
+        p75: p75_v,
+        p90: p90_v,
+        p99: p99_v,
+        max: max_v,
+    }
+
+    let len = f.slots.len()
+    let updated = false
+    if len > 0 {
+        let newest = exp_ring_newest(len, f.slot_cursor, FEES_SLOTS)
+        if f.slots[newest].slot == slot {
+            f.slots[newest] = entry
+            updated = true
+        }
+    }
+    if !updated {
+        if len < FEES_SLOTS {
+            f.slots.push(entry)
+        } else {
+            let idx = f.slot_cursor % FEES_SLOTS
+            f.slots[idx] = entry
+            f.slot_cursor = (idx + 1) % FEES_SLOTS
+        }
+    }
+
+    f.cur_tips.clear()
+    f.cur_tx_count = 0
+    f.cur_paid_txs = 0
+    f.block_seq += 1
+}
+
+/// Computes rolling median priority fee tiers across the newest `window` slots (default 20).
+pub fn FeeOracle.tiers(f: FeeOracle, window: u64) -> FeeTiers {
+    let empty = FeeTiers { samples: 0, min: 0, economy: 0, standard: 0, fast: 0, turbo: 0, ultra: 0, max: 0 }
+    let len = f.slots.len()
+    if len == 0 || window == 0 { return empty }
+
+    let take = less(len, window)
+    let p25s: Vec<u64> = Vec.with_capacity(take)
+    let p50s: Vec<u64> = Vec.with_capacity(take)
+    let p75s: Vec<u64> = Vec.with_capacity(take)
+    let p90s: Vec<u64> = Vec.with_capacity(take)
+    let p99s: Vec<u64> = Vec.with_capacity(take)
+    let samples: u64 = 0
+    let min_v: u64 = std.u64.MAX
+    let max_v: u64 = 0
+
+    let idx = exp_ring_newest(len, f.slot_cursor, FEES_SLOTS)
+    for _ in 0..take {
+        let s = f.slots[idx]
+        if s.paid_txs > 0 {
+            samples += s.paid_txs.to_u64()
+            if s.min < min_v { min_v = s.min }
+            if s.max > max_v { max_v = s.max }
+            p25s.push(s.p25)
+            p50s.push(s.p50)
+            p75s.push(s.p75)
+            p90s.push(s.p90)
+            p99s.push(s.p99)
+        }
+        idx = if idx == 0 { len - 1 } else { idx - 1 }
+    }
+
+    if p50s.len() == 0 { return empty }
+    Vec.sort_u64(mut p25s)
+    Vec.sort_u64(mut p50s)
+    Vec.sort_u64(mut p75s)
+    Vec.sort_u64(mut p90s)
+    Vec.sort_u64(mut p99s)
+
+    FeeTiers {
+        samples,
+        min: min_v,
+        economy: fee_percentile(p25s, 50),
+        standard: fee_percentile(p50s, 50),
+        fast: fee_percentile(p75s, 50),
+        turbo: fee_percentile(p90s, 50),
+        ultra: fee_percentile(p99s, 50),
+        max: max_v,
+    }
+}
+
+/// Computes priority fee tiers specifically for one tracked hot writable account from its last up to 20 paid txs.
+pub fn FeeOracle.account_tiers(f: FeeOracle, account: Key) -> FeeTiers {
+    let empty = FeeTiers { samples: 0, min: 0, economy: 0, standard: 0, fast: 0, turbo: 0, ultra: 0, max: 0 }
+    let .Some(idx_u32) = f.account_index.get_cloned(account) else { return empty }
+    let idx = idx_u32.to_u64()
+    if idx >= f.accounts.len() || f.accounts[idx].key != account { return empty }
+
+    let acc = f.accounts[idx]
+    let n = less(acc.len.to_u64(), FEE_ACCOUNT_SAMPLES)
+    if n == 0 { return empty }
+
+    let vals: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { vals.push(acc.tips[i]) }
+    Vec.sort_u64(mut vals)
+
+    FeeTiers {
+        samples: n,
+        min: vals[0],
+        economy: fee_percentile(vals, 25),
+        standard: fee_percentile(vals, 50),
+        fast: fee_percentile(vals, 75),
+        turbo: fee_percentile(vals, 90),
+        ultra: fee_percentile(vals, 99),
+        max: vals[n - 1],
+    }
+}

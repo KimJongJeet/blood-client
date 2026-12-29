@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { SolMark } from "@/components/icons/BrandIcons";
-import { MaskCaughtGlyph, TerminalOriginMark } from "@/components/icons/TerminalIcons";
+import { SpoofMaskMark, TerminalOriginMark } from "@/components/icons/TerminalIcons";
 import type {
   ExplorerBlockRow,
   ExplorerFundingEdge,
@@ -278,16 +278,17 @@ export function ExplorerHome() {
                 role="tab"
                 aria-selected={tab === "swaps"}
                 onClick={() => setUserTab("swaps")}
-                className={`rounded-[6px] px-2.5 py-1 text-[12px] font-semibold transition-colors ${
+                className={`inline-flex items-center rounded-[6px] px-2.5 py-1 text-[12px] font-semibold transition-colors ${
                   tab === "swaps"
                     ? "bg-well text-bone"
                     : "text-white/55 hover:text-white/90"
                 }`}
               >
-                Swaps &amp; Spoofs
+                <span>Swaps &amp; Spoofs</span>
                 {spoofCount > 0 ? (
-                  <span className="ml-1.5 font-mono text-[11px] text-[#fbbf24] tabular-nums">
-                    {spoofCount}
+                  <span className="ml-1.5 inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#fbbf24] tabular-nums">
+                    <SpoofMaskMark size={13} />
+                    <span>{spoofCount}</span>
                   </span>
                 ) : swapTxs.length > 0 ? (
                   <span className="ml-1.5 font-mono text-[11px] text-white/55 tabular-nums">
@@ -300,7 +301,7 @@ export function ExplorerHome() {
                 role="tab"
                 aria-selected={tab === "fundings"}
                 onClick={() => setUserTab("fundings")}
-                className={`rounded-[6px] px-2.5 py-1 text-[12px] font-semibold transition-colors ${
+                className={`inline-flex items-center rounded-[6px] px-2.5 py-1 text-[12px] font-semibold transition-colors ${
                   tab === "fundings"
                     ? "bg-well text-bone"
                     : "text-white/55 hover:text-white/90"
@@ -319,7 +320,7 @@ export function ExplorerHome() {
           {tab === "swaps" ? (
             visibleSwaps.length > 0 ? (
               <div>
-                <div className="hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[11.5px] font-medium text-white/60 sm:grid sm:grid-cols-[54px_minmax(0,0.95fr)_74px_minmax(0,1fr)_84px_34px] sm:items-center sm:gap-2.5">
+                <div className="hidden border-b border-white/10 bg-white/[0.02] px-3.5 py-2 text-[11.5px] font-medium text-white/60 sm:grid sm:grid-cols-[54px_minmax(0,0.85fr)_74px_minmax(0,1.15fr)_84px_34px] sm:items-center sm:gap-2.5">
                   <span>Kind</span>
                   <span>Token</span>
                   <span className="text-right">Amount</span>
@@ -435,7 +436,7 @@ function BlockRowItem({
       <Link
         href={`/explorer/block/${block.slot}`}
         className={`block px-3.5 py-2.5 transition-colors hover:bg-blood/[0.1] ${gridCols} sm:py-2.5 ${
-          block.maskedCount > 0 ? "border-l-2 border-l-[#fbbf24]/80 pl-3" : ""
+          block.maskedCount > 0 ? "border-l-[3px] border-l-[#fbbf24] bg-[#fbbf24]/[0.055] pl-[11px]" : ""
         }`}
       >
         {/* Mobile stacked layout / Desktop Col 1: Slot */}
@@ -464,8 +465,8 @@ function BlockRowItem({
             {block.births > 0 && <span className="text-[#fbbf24]">{block.births}L</span>}
             {block.swaps > 0 && <span className="text-white/80">{block.swaps}S</span>}
             {block.maskedCount > 0 && (
-              <span className="inline-flex items-center gap-1 text-[#fbbf24]">
-                <MaskCaughtGlyph size={11} />
+              <span className="inline-flex items-center gap-1 font-semibold text-[#fbbf24]">
+                <SpoofMaskMark size={13} />
                 {block.maskedCount}
               </span>
             )}
@@ -503,9 +504,9 @@ function BlockRowItem({
                 {block.maskedCount > 0 && (
                   <span
                     title={`${block.maskedCount} caught anti-masking spoofs`}
-                    className="inline-flex items-center gap-0.5 font-semibold text-[#fbbf24]"
+                    className="inline-flex items-center gap-1 font-semibold text-[#fbbf24]"
                   >
-                    <MaskCaughtGlyph size={11} />
+                    <SpoofMaskMark size={13} />
                     {block.maskedCount}
                   </span>
                 )}
@@ -567,8 +568,8 @@ function ActivityTxRow({
   return (
     <li
       onClick={handleRowClick}
-      className={`${hideOnMobile ? "hidden sm:grid" : ""} cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-blood/[0.1] sm:grid sm:grid-cols-[54px_minmax(0,0.95fr)_74px_minmax(0,1fr)_84px_34px] sm:items-center sm:gap-2.5 ${
-        isSpoof ? "border-l-2 border-l-[#fbbf24] bg-[#fbbf24]/[0.045] pl-3" : ""
+      className={`${hideOnMobile ? "hidden sm:grid" : ""} cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-blood/[0.1] sm:grid sm:grid-cols-[54px_minmax(0,0.85fr)_74px_minmax(0,1.15fr)_84px_34px] sm:items-center sm:gap-2.5 ${
+        isSpoof ? "border-l-[3px] border-l-[#fbbf24] bg-[#fbbf24]/[0.075] pl-[11px]" : ""
       }`}
     >
       {/* Mobile top row / Desktop Col 1: Kind */}
@@ -590,6 +591,14 @@ function ActivityTxRow({
       {/* Mobile bottom row */}
       <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] sm:hidden">
         <div className="flex min-w-0 items-center gap-1.5">
+          <TerminalOriginMark
+            origin={tx.origin}
+            masked={tx.masked}
+            maskKind={tx.maskKind}
+            size={15}
+            showSpoofGlyph={isSpoof}
+            showDecoyLogo={isSpoof}
+          />
           {tx.signer ? (
             <Link
               href={`/explorer/address/${tx.signer}`}
@@ -600,13 +609,6 @@ function ActivityTxRow({
           ) : (
             <span className="font-mono text-white/35">—</span>
           )}
-          <TerminalOriginMark
-            origin={tx.origin}
-            masked={tx.masked}
-            maskKind={tx.maskKind}
-            size={13}
-            showSpoofGlyph={isSpoof}
-          />
         </div>
         {tx.slot !== null && (
           <Link
@@ -645,6 +647,14 @@ function ActivityTxRow({
 
       {/* Desktop Col 4: Trader + Terminal / Spoof mark */}
       <div className="hidden min-w-0 items-center gap-1.5 pl-1 sm:flex">
+        <TerminalOriginMark
+          origin={tx.origin}
+          masked={tx.masked}
+          maskKind={tx.maskKind}
+          size={15}
+          showSpoofGlyph={isSpoof}
+          showDecoyLogo={isSpoof}
+        />
         {tx.signer ? (
           <Link
             href={`/explorer/address/${tx.signer}`}
@@ -656,13 +666,6 @@ function ActivityTxRow({
         ) : (
           <span className="font-mono text-[12px] text-white/35">—</span>
         )}
-        <TerminalOriginMark
-          origin={tx.origin}
-          masked={tx.masked}
-          maskKind={tx.maskKind}
-          size={13}
-          showSpoofGlyph={isSpoof}
-        />
       </div>
 
       {/* Desktop Col 5: Slot */}

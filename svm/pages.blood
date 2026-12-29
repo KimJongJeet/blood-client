@@ -17,6 +17,12 @@
 ///   /market/explorer/block/SLOT           single block summary and its transactions
 ///   /market/explorer/tx/SIG               single recent transaction detail from the 20,000-tx ring
 ///   /market/explorer/address/ADDRESS      unified zero-RPC intelligence page for any Solana address
+///   /market/rpc/fees[/ACCOUNT]            live zero-RPC priority fee tiers and recent block fee stats
+///   /market/rpc/account/ADDRESS           local SVM account state with base64 data
+///   /market/rpc/balance/ADDRESS           local SVM SOL balance and tracked token position count
+///   /market/rpc/tokens/OWNER              tracked non-zero token balances for an owner wallet
+///   /market/rpc/asset/MINT                zero-RPC Token DAS metadata, supply, authorities, and extensions
+///   /market/rpc/stream[/SINCE_SLOT]       compact delta feed of recent blocks, swaps, spoofs, and fundings
 ///
 /// `whole` is 1 on the pages of a coin that we have seen from its first trade on.
 namespace svm
@@ -51,6 +57,7 @@ pub fn Market.page(m: Market, store: Store, path: [u8]) -> Option<Vec<u8>> {
     if what.eq(b"new") { return .Some(m.page_new(store)) }
     if parts.len() < 3 { return .None }
     if what.eq(b"explorer") { return m.page_explorer(store, parts) }
+    if what.eq(b"rpc") { return m.page_rpc(store, parts) }
     if what.eq(b"top") { return m.page_top(store, parts[2]) }
     if what.eq(b"of") { return .Some(m.page_of(store, page_mints(path))) }
     if what.eq(b"find") { return .Some(m.page_find(store, parts[2])) }

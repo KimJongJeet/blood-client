@@ -56,6 +56,7 @@ pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed 
 /// Restores market state from a binary snapshot and marks recently active coins for audit.
 pub fn Live.load_market(mut l: Live, bytes: [u8]) -> bool {
     let .Some(market) = Market.restore(bytes, l.market.secret) else { return false }
+    market.fees = FeeOracle.new(l.market.secret)
     l.market = move market
     l.gap()
     true
@@ -84,6 +85,11 @@ pub fn Live.take(mut l: Live, frame: [u8]) -> Option<std.bytes.Bytes> {
             let number = r.u64_le()?
             let path = r.take(r.remaining())?
             for mint in page_mints(path) { l.wish_for(mint) }
+            if l.doubts.ready {
+                if rpc_hydrate_key(path) is .Some(addr) {
+                    if !l.bank.store.sure(addr) { l.lack(addr) }
+                }
+            }
             .Some(l.answer(number, path))
         },
         _ => .None,
@@ -142,6 +148,7 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     l.count.blocks += 1
     l.count.last_ns = std.perf.now_ns() - start
     l.count.all_ns += l.count.last_ns
+    l.market.fees.finish_block(slot, l.market.now)
     l.market.explorer.record_block(ExpBlock {
         slot,
         parent,
@@ -221,6 +228,7 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc) {
     let fund_cur_before = l.market.funders.cursor
     l.market.hear_funders(l.bank.store, t, raw, keys, writes, key_cap)
     l.market.exp_record_step_funding(t, raw, keys, fund_len_before, fund_cur_before, mut acc)
+    l.market.fees.hear_tx(t, raw, keys, writes)
     let want_coin = false
     let want_venue = false
     if l.doubts.ready {
@@ -232,7 +240,9 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc) {
     }
     let run_it = want_coin || (want_venue && !blind && l.bank.spent < VENUE_PATIENCE)
     if !run_it {
-        for i in 0..keys.len() { if writes[i] { l.bank.store.spoil(keys[i]) } }
+        if !l.try_apply_sol_transfer(t, raw, keys, writes, blind) {
+            for i in 0..keys.len() { if writes[i] { l.bank.store.spoil(keys[i]) } }
+        }
         return
     }
     let seal: [u8; 64] = [0; 64]

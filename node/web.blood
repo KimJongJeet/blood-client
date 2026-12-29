@@ -26,13 +26,27 @@ pub struct Desk {
     heard: std.bytes.Bytes
     /// Who waits for the answer to which question.
     asked: Map<u64, i32>
+    /// Connected RFC 6455 WebSocket clients by descriptor.
+    ws_clients: Map<i32, WsClient>
+    ws_next_sub: u64
+    ws_seen_blocks: u64
 }
 
-pub fn Desk.new() -> Desk { Desk { callers: Map.new(), pipe: -1, heard: std.bytes.Bytes.new(), asked: Map.new() } }
+pub fn Desk.new() -> Desk {
+    Desk {
+        callers: Map.new()
+        pipe: -1
+        heard: std.bytes.Bytes.new()
+        asked: Map.new()
+        ws_clients: Map.new()
+        ws_next_sub: 1
+        ws_seen_blocks: 0
+    }
+}
 
-/// How a connection goes on: it stays, it is over, or it is the pipe from now on.
+/// How a connection goes on: it stays, it is over, it becomes the pipe, or it upgrades to WebSocket.
 @derive(Copy, Eq)
-priv enum Way { Stay, Over, Pipe }
+priv enum Way { Stay, Over, Pipe, Ws }
 
 pub const LISTENER: u64 = 1
 pub const GOSSIP: u64 = 2
@@ -60,11 +74,20 @@ pub fn answer(request: [u8], pages: Pages, mut l: Ledger, now: Now) -> std.bytes
         if render_coin(l.coins, path[6..path.len()], now) is .Some(body) { return page("200 OK", body) }
     }
     if path.starts_with(b"/sent/") {
-        if render_errand(l.courier, path[6..path.len()]) is .Some(body) { return page("200 OK", body) }
+        if render_errand(l.courier, path[6..path.len()], now) is .Some(body) { return page("200 OK", body) }
     }
     if path.eq(b"/blockhash") {
         if knows_word(request, l.courier.word) { l.courier.wake(now) }
         return if render_blockhash(l.courier, now) is .Some(body) { page("200 OK", body) } else { page("503 Service Unavailable", b"{}") }
+    }
+    if path.starts_with(b"/blockhash/") && path.len() > 11 {
+        return page("200 OK", render_blockhash_valid(l.courier, path[11..path.len()]))
+    }
+    if path.eq(b"/ws") {
+        if parse_ws_upgrade(request) is .Some((k_from, k_to, _)) {
+            return ws_handshake_response(request[k_from..k_to])
+        }
+        return page("426 Upgrade Required", b"{\"error\":\"websocket upgrade required\"}")
     }
     page("404 Not Found", b"{}")
 }
@@ -77,7 +100,8 @@ priv fn hand_in(request: [u8], mut c: Courier, now: Now) -> std.bytes.Bytes {
     if header(request[0..head], b"content-length") is .None { return page("411 Length Required", b"{}") }
     if request.len() - head > PACKET_MAX { return page("413 Content Too Large", b"{}") }
     match c.take(request[head..request.len()], now) {
-        .Taken | .Known => page("200 OK", b"{}"),
+        .Taken => page("200 OK", render_intake("taken", c.last_sig, c.last_leaders)),
+        .Known => page("200 OK", render_intake("known", c.last_sig, c.last_leaders)),
         .Wrong => page("400 Bad Request", b"{}"),
         .Busy => page("429 Too Many Requests", b"{}"),
         .Full => page("503 Service Unavailable", b"{}"),
@@ -91,7 +115,7 @@ priv fn knows_word(request: [u8], word: [u8]) -> bool {
 }
 
 /// Where in the head of a request the value of a header stands. `name` is in small letters.
-priv fn header(head: [u8], name: [u8]) -> Option<(u64, u64)> {
+fn header(head: [u8], name: [u8]) -> Option<(u64, u64)> {
     let at = std.bytes.find(head, 0, head.len(), b"\r\n")
     while at + 2 < head.len() {
         let line = at + 2
@@ -160,12 +184,18 @@ pub fn Desk.welcome(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, 
 pub fn Desk.serve(mut d: Desk, mut poll: std.sys.Poller, token: u64, pages: Pages, mut l: Ledger, now: Now) needs { std.sys.Net, std.sys.Poll } {
     let fd = (token - FIRST_CALLER).to_i32()
     if fd == d.pipe { d.hear(mut poll, mut l.pipe); return }
+    if d.ws_clients.contains(fd) { d.serve_ws(fd, mut poll, mut l.courier, now); return }
     let .Some(caller) = d.callers.remove(fd) else { return }
-    let way: Way = if caller.outbox.is_empty() { take_in(fd, mut caller, pages, mut l, now) } else { .Stay }
+    let ws_full = d.ws_clients.len() >= WS_MAX
+    let way: Way = if caller.outbox.is_empty() { take_in(fd, mut caller, pages, mut l, ws_full, now) } else { .Stay }
     if way == .Pipe {
         d.hang_up(mut poll, mut l.pipe)
         d.pipe = fd
         l.pipe.start()
+        return
+    }
+    if way == .Ws {
+        d.upgrade_ws(fd, move caller, mut poll, mut l.courier, now)
         return
     }
     if way == .Stay && !caller.outbox.is_empty() { way = send_out(fd, mut caller, mut poll) }
@@ -185,7 +215,7 @@ priv fn Desk.settle(mut d: Desk, fd: i32, move caller: Caller, way: Way, mut pol
 }
 
 /// Reads what a caller wants, and answers or passes it on once it is all there.
-priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, now: Now) -> Way needs { std.sys.Net } {
+priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_full: bool, now: Now) -> Way needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     let way: Way = try {
         let got = std.sys.Net.recv_upto(f, mut caller.inbox, REQUEST_MAX)?
@@ -194,6 +224,13 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, now: N
             let request = caller.inbox.view_range(0, size)
             if request.starts_with(b"GET /pipe ") && knows_word(request, l.courier.word) {
                 .Pipe
+            } else if parse_ws_upgrade(request) is .Some(_) {
+                if ws_full {
+                    caller.outbox = page("503 Service Unavailable", b"{}")
+                    .Stay
+                } else {
+                    .Ws
+                }
             } else if request.starts_with(b"GET /market") {
                 match l.pipe.ask(request[4..std.bytes.find_byte(request, 4, request.len(), ' ')]) {
                     .Some(number) => caller.question = number,
@@ -299,8 +336,194 @@ priv fn Desk.hang_up(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe) needs {
     n.stop()
 }
 
-/// Hangs up on callers that take too long.
-pub fn Desk.sweep(mut d: Desk, mut poll: std.sys.Poller, now: Now) needs { std.sys.Net, std.sys.Poll } {
+/// Upgrades an HTTP caller to an RFC 6455 WebSocket client.
+priv fn Desk.upgrade_ws(mut d: Desk, fd: i32, move caller: Caller, mut poll: std.sys.Poller, mut courier: Courier, now: Now) needs { std.sys.Net, std.sys.Poll } {
+    let .Some((k_from, k_to, head_end)) = parse_ws_upgrade(caller.inbox) else {
+        close_ws_fd(fd, mut poll)
+        return
+    }
+    if d.ws_clients.is_empty() {
+        d.ws_seen_blocks = courier.blocks_seen
+        courier.matched_sigs.clear()
+    }
+    let client = WsClient.new(now)
+    client.outbox = ws_handshake_response(caller.inbox.view_range(k_from, k_to))
+    if caller.inbox.len() > head_end {
+        client.inbox.push_bytes(caller.inbox.view_range(head_end, caller.inbox.len()))
+    }
+    let (keep, sig_changed) = if !client.inbox.is_empty() {
+        client.process_inbox(mut d.ws_next_sub, courier, now)
+    } else {
+        (true, false)
+    }
+    if !keep {
+        close_ws_fd(fd, mut poll)
+        return
+    }
+    let ok = flush_ws(fd, mut client, mut poll)
+    if !ok || (client.closing && client.outbox.is_empty()) {
+        close_ws_fd(fd, mut poll)
+        return
+    }
+    d.ws_clients.insert(fd, move client)
+    if sig_changed { d.sync_watch_seals(mut courier) }
+}
+
+/// Reads incoming WebSocket frames and flushes any queued outbound frames for `fd`.
+priv fn Desk.serve_ws(mut d: Desk, fd: i32, mut poll: std.sys.Poller, mut courier: Courier, now: Now) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(client) = d.ws_clients.remove(fd) else { return }
+    let f = std.os.from_raw(fd)
+    let read_ok = try {
+        for _ in 0..8 {
+            if client.inbox.len() >= WS_INBOX_MAX { break }
+            let space = WS_INBOX_MAX - client.inbox.len()
+            let got = std.sys.Net.recv_upto(f, mut client.inbox, space)?
+            if got == 0 { fail std.sys.io(.Invalid, "ws eof") }
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .WouldBlock,
+    }
+    let _ = std.os.into_raw(move f)
+    if !read_ok {
+        let had_sig = client.has_sig_sub()
+        close_ws_fd(fd, mut poll)
+        if had_sig { d.sync_watch_seals(mut courier) }
+        return
+    }
+    let (keep, sig_changed) = client.process_inbox(mut d.ws_next_sub, courier, now)
+    if !keep {
+        let had_sig = sig_changed || client.has_sig_sub()
+        close_ws_fd(fd, mut poll)
+        if had_sig { d.sync_watch_seals(mut courier) }
+        return
+    }
+    let write_ok = flush_ws(fd, mut client, mut poll)
+    if !write_ok || (client.closing && client.outbox.is_empty()) {
+        let had_sig = sig_changed || client.has_sig_sub()
+        close_ws_fd(fd, mut poll)
+        if had_sig { d.sync_watch_seals(mut courier) }
+        return
+    }
+    d.ws_clients.insert(fd, move client)
+    if sig_changed { d.sync_watch_seals(mut courier) }
+}
+
+/// Flushes queued WebSocket frames non-blockingly and keeps poll interest synchronized.
+priv fn flush_ws(fd: i32, mut client: WsClient, mut poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if client.sent < client.outbox.len() {
+        let f = std.os.from_raw(fd)
+        let ok = try {
+            while client.sent < client.outbox.len() {
+                let n = std.sys.Net.send_from(f, client.outbox, client.sent)?
+                if n == 0 { break }
+                client.sent += n
+            }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => kind == .WouldBlock,
+        }
+        let _ = std.os.into_raw(move f)
+        if !ok { return false }
+        if client.sent == client.outbox.len() {
+            client.outbox.clear()
+            client.sent = 0
+        } else if client.sent >= 4096 {
+            client.outbox.consume(client.sent)
+            client.sent = 0
+        }
+    }
+    let need_write = client.sent < client.outbox.len()
+    if need_write != client.want_write {
+        let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
+        let interest = if need_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let modified = try {
+            std.sys.Poll.modify(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !modified { return false }
+        client.want_write = need_write
+    }
+    true
+}
+
+priv fn close_ws_fd(fd: i32, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_raw(fd)
+}
+
+/// Rebuilds `courier.watch_seals` from all currently active `signatureSubscribe` entries.
+priv fn Desk.sync_watch_seals(d: Desk, mut courier: Courier) {
+    courier.watch_seals.clear()
+    for fd in d.ws_clients.keys() {
+        let .Some(client) = d.ws_clients.get_view(fd) else { continue }
+        for sub in client.subs {
+            if sub is .Signature { seal, .. } && !courier.watch_seals.contains(seal) {
+                courier.watch_seals.push(seal)
+            }
+        }
+    }
+}
+
+/// Pushes newly verified blocks and matched transaction signatures to connected WebSocket clients.
+pub fn Desk.notify_blocks(mut d: Desk, mut l: Ledger, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if d.ws_clients.is_empty() { return }
+    if l.courier.blocks_seen == d.ws_seen_blocks && l.courier.matched_sigs.is_empty() { return }
+    let delta = if l.courier.blocks_seen >= d.ws_seen_blocks { l.courier.blocks_seen - d.ws_seen_blocks } else { 0 }
+    d.ws_seen_blocks = l.courier.blocks_seen
+    let matched = std.mem.take(mut l.courier.matched_sigs)
+    let blocks: Vec<WsBlock> = []
+    let count = std.num.min(delta, l.past.len())
+    let oldest_root = if !l.past.is_empty() { l.past[0].slot } else { 0 }
+    for idx in (l.past.len() - count)..l.past.len() {
+        let p = l.past[idx]
+        let root = std.num.min(oldest_root, p.parent)
+        let hash = l.courier.hash_for_slot(p.slot) ?? p.id
+        blocks.push(WsBlock {
+            slot: p.slot
+            parent: p.parent
+            root
+            leader: p.leader.name.clone()
+            txs: p.transactions
+            shreds: p.shreds
+            sigs: p.signatures
+            verify_ms: p.late_ms
+            hash
+        })
+    }
+    if blocks.is_empty() && matched.is_empty() { return }
+    let sig_changed = false
+    for fd in d.ws_clients.keys() {
+        let .Some(client) = d.ws_clients.remove(fd) else { continue }
+        let ok = for b in blocks {
+            if !client.on_block(b) { break false }
+        } else { true }
+        if ok && !matched.is_empty() && client.has_sig_sub() {
+            for (slot, seal) in matched {
+                let (sent_ok, removed) = client.on_signature(slot, seal)
+                if removed { sig_changed = true }
+                if !sent_ok { ok = false; break }
+            }
+        }
+        if ok { ok = flush_ws(fd, mut client, mut poll) }
+        if ok && !(client.closing && client.outbox.is_empty()) {
+            d.ws_clients.insert(fd, move client)
+        } else {
+            if client.has_sig_sub() { sig_changed = true }
+            close_ws_fd(fd, mut poll)
+        }
+    }
+    if sig_changed { d.sync_watch_seals(mut l.courier) }
+}
+
+/// Hangs up on callers that take too long, pings active WebSocket clients, and drops idle ones.
+pub fn Desk.sweep(mut d: Desk, mut poll: std.sys.Poller, mut courier: Courier, now: Now) needs { std.sys.Net, std.sys.Poll } {
     for fd in d.callers.keys() {
         let .Some(caller) = d.callers.get_view(fd) else { continue }
         if now.ns - caller.since_ns < CALLER_NS { continue }
@@ -309,6 +532,28 @@ pub fn Desk.sweep(mut d: Desk, mut poll: std.sys.Poller, now: Now) needs { std.s
         std.sys.Poll.deregister(mut poll, fd) ?? ()
         close_raw(fd)
     }
+    if d.ws_clients.is_empty() { return }
+    let sig_changed = false
+    for fd in d.ws_clients.keys() {
+        let .Some(client) = d.ws_clients.remove(fd) else { continue }
+        if now.ns >= client.last_seen_ns + WS_IDLE_NS {
+            if client.has_sig_sub() { sig_changed = true }
+            close_ws_fd(fd, mut poll)
+            continue
+        }
+        let ok = true
+        if now.ns >= client.last_ping_ns + WS_PING_NS {
+            client.last_ping_ns = now.ns
+            ok = client.queue_frame(WS_OP_PING, []) && flush_ws(fd, mut client, mut poll)
+        }
+        if ok {
+            d.ws_clients.insert(fd, move client)
+        } else {
+            if client.has_sig_sub() { sig_changed = true }
+            close_ws_fd(fd, mut poll)
+        }
+    }
+    if sig_changed { d.sync_watch_seals(mut courier) }
 }
 
 priv fn close_raw(fd: i32) needs { std.sys.Net } {

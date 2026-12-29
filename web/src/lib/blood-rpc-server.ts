@@ -1,0 +1,144 @@
+import "server-only";
+import { aboutOf } from "./about-server";
+import {
+  type BatchDispatchOutcome,
+  createBloodRpcDispatcher,
+  type FeesOracleResponse,
+  HYBRID_CACHE_MAX,
+  HYBRID_CACHE_TTL_MS,
+  HybridStateCache,
+  normalizeRpcPriorityFees,
+  type ParsedRpcEnvelope,
+  parseNodeLiveInfo,
+  parseSvmFees,
+  toFeesOracleResponse,
+} from "./blood-rpc";
+import { giveToNode, seenByNode } from "./courier";
+import { readMarket, readNode } from "./node";
+import { rpc } from "./rpc";
+
+// Server-only Blood RPC runtime wiring Blood Node HTTP + QUIC courier, Blood SVM zero-RPC endpoints,
+// bounded hybrid account-state LRU cache, and failover Solana RPC. Never exposes internal URLs or keys.
+
+const NODE_URL = process.env.NODE_URL ?? "http://127.0.0.1:4790";
+const SEND_KEY = process.env.SEND_KEY ?? "";
+const NODE_BLOCKHASH_TTL_MS = 400;
+const NODE_TIMEOUT_MS = 1_000;
+const NODE_CHECK_TIMEOUT_MS = 800;
+
+const hybridAccountCache = new HybridStateCache(HYBRID_CACHE_MAX, HYBRID_CACHE_TTL_MS);
+
+let cachedBlockhash: { until: number; promise: Promise<unknown> } | null = null;
+
+function parseJsonSafe(raw: string | null | undefined): unknown {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchNodeJson(path: string, timeoutMs: number): Promise<unknown> {
+  try {
+    const headers: Record<string, string> = SEND_KEY ? { "x-send-key": SEND_KEY } : {};
+    const response = await fetch(NODE_URL + path, {
+      headers,
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) return null;
+    return await response.json().catch(() => null);
+  } catch {
+    return null;
+  }
+}
+
+function fetchNodeBlockhash(): Promise<unknown> {
+  const now = Date.now();
+  if (cachedBlockhash && cachedBlockhash.until > now) return cachedBlockhash.promise;
+  const promise = fetchNodeJson("/blockhash", NODE_TIMEOUT_MS);
+  cachedBlockhash = { until: now + NODE_BLOCKHASH_TTL_MS, promise };
+  promise.then((value) => {
+    if (value === null && cachedBlockhash?.promise === promise) cachedBlockhash = null;
+  });
+  return promise;
+}
+
+function fetchNodeBlockhashValid(hash: string): Promise<unknown> {
+  return fetchNodeJson(`/blockhash/${hash}`, NODE_CHECK_TIMEOUT_MS);
+}
+
+const dispatcher = createBloodRpcDispatcher({
+  async readNodeLive() {
+    return parseJsonSafe(await readNode("/live", 1));
+  },
+  fetchNodeBlockhash,
+  fetchNodeBlockhashValid,
+  giveToNode,
+  seenByNode,
+  async readMarketJson(path: string, seconds: number) {
+    return parseJsonSafe(await readMarket(path, seconds));
+  },
+  readAbout: aboutOf,
+  rpcCall: rpc,
+  cache: hybridAccountCache,
+});
+
+/** Dispatches a validated single or batched Solana JSON-RPC 2.0 envelope through Blood RPC. */
+export function dispatchBloodRpcEnvelope(
+  envelope: ParsedRpcEnvelope,
+): Promise<BatchDispatchOutcome> {
+  return dispatcher.dispatchEnvelope(envelope);
+}
+
+export type FeeOracleOutcome =
+  | {
+      ok: true;
+      data: FeesOracleResponse;
+      source: "blood-svm" | "rpc-fallback";
+      rpcCalls: number;
+    }
+  | {
+      ok: false;
+      source: "rpc-fallback";
+      rpcCalls: number;
+    };
+
+/** Resolves the live Priority Fee Oracle from Blood SVM (0 RPC), falling back to RPC only if Blood SVM is offline. */
+export async function resolvePriorityFeeOracle(
+  account: string | null,
+): Promise<FeeOracleOutcome> {
+  const path = account ? `/market/rpc/fees/${account}` : "/market/rpc/fees";
+  const svmFees = parseSvmFees(parseJsonSafe(await readMarket(path, 1)));
+  if (svmFees) {
+    return {
+      ok: true,
+      data: toFeesOracleResponse(svmFees, "blood-svm"),
+      source: "blood-svm",
+      rpcCalls: 0,
+    };
+  }
+
+  try {
+    const [rpcRows, liveRaw] = await Promise.all([
+      rpc<unknown>("getRecentPrioritizationFees", ...(account ? [[account]] : [])),
+      readNode("/live", 1),
+    ]);
+    const liveSlot = parseNodeLiveInfo(parseJsonSafe(liveRaw))?.slot ?? 0;
+    const normalized = normalizeRpcPriorityFees(rpcRows, liveSlot, account);
+    return {
+      ok: true,
+      data: toFeesOracleResponse(normalized, "rpc-fallback"),
+      source: "rpc-fallback",
+      rpcCalls: 1,
+    };
+  } catch {
+    return {
+      ok: false,
+      source: "rpc-fallback",
+      rpcCalls: 1,
+    };
+  }
+}

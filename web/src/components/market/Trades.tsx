@@ -9,26 +9,37 @@ import { type Trade, type Trades as Page, useTradesOf } from "@/lib/trades";
 import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
 import { Button } from "../Button";
 import { SolMark } from "../icons/BrandIcons";
-import { TerminalOriginMark } from "../icons/TerminalIcons";
+import { SpoofMaskMark, TerminalOriginMark } from "../icons/TerminalIcons";
 import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import styles from "./market.module.css";
 import { Look, Price, useNow } from "./parts";
 import { useWalletInspector, WalletTrigger } from "./WalletHoverCard";
 
 const COLUMNS =
-  "grid items-center gap-x-2 px-2.5 sm:px-3 xl:gap-x-3 xl:px-4 grid-cols-[32px_minmax(54px,0.78fr)_minmax(52px,0.78fr)_minmax(112px,1.4fr)_26px] md:grid-cols-[44px_42px_minmax(68px,0.9fr)_minmax(68px,0.9fr)_minmax(62px,0.8fr)_minmax(98px,1.05fr)_minmax(168px,1.35fr)_30px] 2xl:grid-cols-[48px_46px_minmax(76px,0.9fr)_minmax(78px,0.9fr)_minmax(68px,0.8fr)_minmax(110px,1.05fr)_minmax(188px,1.35fr)_32px]";
+  "grid items-center gap-x-2 px-2.5 sm:px-3 xl:gap-x-3 xl:px-4 grid-cols-[32px_minmax(54px,0.78fr)_minmax(52px,0.78fr)_minmax(122px,1.5fr)_26px] md:grid-cols-[44px_42px_minmax(68px,0.9fr)_minmax(68px,0.9fr)_minmax(62px,0.8fr)_minmax(96px,1fr)_minmax(188px,1.5fr)_30px] 2xl:grid-cols-[48px_46px_minmax(76px,0.9fr)_minmax(78px,0.9fr)_minmax(68px,0.8fr)_minmax(106px,1fr)_minmax(210px,1.55fr)_32px]";
 /** How long a trade counts as new. */
 const NEW_MS = 2_500;
 const BLANK = Array.from({ length: 14 }, (_, i) => i);
 
 /** Which trades somebody wants to see. `least` is in dollars. */
-export type Kind = { side: "all" | "buys" | "sells"; least: number };
-export const EVERY: Kind = { side: "all", least: 0 };
+export type Kind = { side: "all" | "buys" | "sells"; least: number; maskedOnly?: boolean };
+export const EVERY: Kind = { side: "all", least: 0, maskedOnly: false };
 const SIDES = [["all", "All"], ["buys", "Buys"], ["sells", "Sells"]] as const;
 const SIZES = [[0, "Size"], [100, "$100+"], [500, "$500+"], [1_000, "$1K+"], [10_000, "$10K+"]] as const;
 
-/** Chooses between buys and sells, and how large they have to be. */
-export function Kinds({ kind, onKind }: { kind: Kind; onKind: (kind: Kind) => void }) {
+/** Chooses between buys and sells, minimum trade size, and caught masked-only trades. */
+export function Kinds({
+  kind,
+  onKind,
+  maskedCount,
+}: {
+  kind: Kind;
+  onKind: (kind: Kind) => void;
+  maskedCount?: number;
+}) {
+  const hasMaskedHits = Boolean(maskedCount && maskedCount > 0);
+  const maskedActive = Boolean(kind.maskedOnly);
+
   return (
     <div className="flex shrink-0 items-center gap-1">
       <div
@@ -83,6 +94,34 @@ export function Kinds({ kind, onKind }: { kind: Kind; onKind: (kind: Kind) => vo
           className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 text-white/55"
         />
       </span>
+      <button
+        type="button"
+        onClick={() => onKind({ ...kind, maskedOnly: !maskedActive })}
+        aria-pressed={maskedActive}
+        aria-label={
+          maskedActive
+            ? "Showing only masked or spoofed trades. Click to show all trades."
+            : hasMaskedHits
+              ? `Filter to ${maskedCount} caught masked or spoofed trades`
+              : "Filter to masked or spoofed trades"
+        }
+        title={
+          maskedActive
+            ? "Show all trades"
+            : "Show only trades caught masking or spoofing another terminal"
+        }
+        className={`inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-[6px] border px-2 text-[11.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
+          maskedActive
+            ? "border-[#fbbf24]/70 bg-[#fbbf24]/15 text-[#fbbf24]"
+            : hasMaskedHits
+              ? "border-[#fbbf24]/40 bg-[#fbbf24]/[0.07] text-[#fbbf24] hover:border-[#fbbf24]/70"
+              : "border-white/10 bg-white/[0.04] text-white/65 hover:border-white/25 hover:text-white"
+        }`}
+      >
+        <SpoofMaskMark size={14} animate={hasMaskedHits && !maskedActive} />
+        <span>Masked</span>
+        {hasMaskedHits && <span className="tabular-nums text-[#fbbf24]">{maskedCount}</span>}
+      </button>
     </div>
   );
 }
@@ -105,7 +144,12 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
   }, [all, own, who]);
   const trades = useMemo(() => {
     if (!walletTrades) return null;
-    return walletTrades.filter(({ buy, usd }) => usd >= kind.least && (kind.side === "all" || buy === (kind.side === "buys")));
+    return walletTrades.filter(
+      ({ buy, usd, masked }) =>
+        usd >= kind.least &&
+        (kind.side === "all" || buy === (kind.side === "buys")) &&
+        (!kind.maskedOnly || Boolean(masked)),
+    );
   }, [walletTrades, kind]);
   const whoFeedMarks = useMemo(() => {
     if (!who || !walletTrades?.length) return undefined;
@@ -164,7 +208,7 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
     box.current?.scrollTo({ top: 0 });
   };
   const sum = (buy: boolean) => (rows ?? []).reduce((total, trade) => (trade.buy === buy ? total + trade.usd : total), 0);
-  const hasFilters = kind.side !== "all" || kind.least > 0;
+  const hasFilters = kind.side !== "all" || kind.least > 0 || Boolean(kind.maskedOnly);
   const hasRows = rows === null || rows.length > 0;
 
   return (
@@ -253,7 +297,7 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
               SOL
             </span>
             <span className="pr-2 text-right max-md:hidden">Price</span>
-            <span className="pl-2 md:pl-6">Wallet</span>
+            <span className="pl-2 md:pl-4">Wallet</span>
             <span />
           </div>
           {hasRows ? (
@@ -279,7 +323,7 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
                       <span className="text-right">-</span>
                       <span className="text-right max-md:hidden">-</span>
                       <span className="text-right max-md:hidden">-</span>
-                      <span className="pl-1.5 md:pl-3">-</span>
+                      <span className="pl-2 md:pl-4">-</span>
                       <span />
                     </li>
                   ))}
@@ -293,9 +337,11 @@ export function Trades({ mint, page: { trades: all, more, busy }, market, kind, 
                       ? "No matching trades for this wallet."
                       : "No trades recorded for this wallet."
                     : "Loading wallet trades..."
-                  : all?.length
-                    ? "No trades match the current filters."
-                    : "No trades recorded yet."}
+                  : kind.maskedOnly
+                    ? "No masked or spoofed trades recorded yet."
+                    : all?.length
+                      ? "No trades match the current filters."
+                      : "No trades recorded yet."}
               </p>
             </div>
           )}
@@ -357,7 +403,7 @@ const Row = memo(function Row({
   return (
     <li
       className={`relative border-b border-white/[0.06] ${fresh ? styles.fresh : ""} ${
-        isMaskedRow ? "bg-amber-400/[0.035] shadow-[inset_2px_0_0_rgba(251,191,36,0.75)]" : ""
+        isMaskedRow ? "bg-[#fbbf24]/[0.08] shadow-[inset_3px_0_0_#fbbf24]" : ""
       }`}
       style={{ "--light": buy ? "rgb(70 201 136 / 0.42)" : "rgb(240 69 79 / 0.42)" } as React.CSSProperties}
     >
@@ -376,8 +422,17 @@ const Row = memo(function Row({
           tradeOrigin={origin}
           tradeMasked={masked}
           tradeMaskKind={maskKind}
-          className="flex min-w-0 items-center gap-1.5 pl-2 md:pl-6"
+          className="flex min-w-0 items-center gap-1.5 pl-2 md:pl-4"
         >
+          <TerminalOriginMark
+            origin={origin}
+            masked={masked}
+            maskKind={maskKind}
+            size={15}
+            showSpoofGlyph={isMaskedRow}
+            showDecoyLogo={isMaskedRow}
+            disableTooltip
+          />
           <button
             type="button"
             onClick={() => onPick(trader)}
@@ -389,13 +444,6 @@ const Row = memo(function Row({
             <span className="md:hidden">{short(trader, 3)}</span>
             <span className="hidden md:inline">{short(trader, 4)}</span>
           </button>
-          <TerminalOriginMark
-            origin={origin}
-            masked={masked}
-            maskKind={maskKind}
-            size={13}
-            showSpoofGlyph={isMaskedRow}
-          />
           {roles.length > 0 && <WalletRoleIcons roles={roles} max={2} size={13} />}
         </WalletTrigger>
         <span className="flex justify-end [&_a]:size-7 [&_a]:rounded-[6px]">

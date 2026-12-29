@@ -15,6 +15,7 @@
   --animate-wave: wave 6s linear infinite;
   --animate-throb: throb 1s ease-out infinite;
   --animate-fresh: fresh 2.4s ease-out;
+  --animate-mask-pupil: mask-pupil-pulse 2.2s ease-in-out infinite;
 }
 
 @keyframes wave {
@@ -41,6 +42,15 @@
   }
   29% {
     transform: scale(1.13);
+  }
+}
+@keyframes mask-pupil-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
   }
 }
 

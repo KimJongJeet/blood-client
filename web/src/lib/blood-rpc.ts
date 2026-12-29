@@ -1,0 +1,3002 @@
+import { PublicKey, VersionedTransaction } from "@solana/web3.js";
+import type { CoinAbout } from "./about-read.ts";
+import { base58, decodeBase58 } from "./base58.ts";
+import {
+  type ExplorerAddressData,
+  type ExplorerBlockDetailData,
+  type ExplorerOverviewData,
+  type ExplorerTxDetailData,
+  parseSvmAddress,
+  parseSvmBlock,
+  parseSvmOverview,
+  parseSvmTx,
+} from "./explorer-read.ts";
+import { plain, short } from "./format.ts";
+import type { Sent } from "./journey.ts";
+import { maskProofShort, ORIGIN, terminalMeta } from "./trade-origin.ts";
+
+// Pure Blood RPC helpers, JSON-RPC 2.0 validators, binary transaction/account decoders,
+// priority fee oracle normalizer, hybrid LRU account-state cache, Metaplex/Helius DAS formatters,
+// and dependency-injected dispatcher. Kept free of `server-only` so Node tests import it directly.
+
+export const RPC_ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+export const RPC_SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
+export const RPC_BLOCKHASH_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+
+export const MAX_BATCH_SIZE = 10;
+export const MAX_TX_BYTES = 1_232;
+export const MAX_RPC_BODY_BYTES = 262_144;
+export const HYBRID_CACHE_MAX = 2_000;
+export const HYBRID_CACHE_TTL_MS = 10_000;
+
+export const BLOOD_SOLANA_CORE_VERSION = "blood-client-0.0.23";
+export const BLOOD_WS_ENDPOINT = "wss://plasmaclient-node.fly.dev/ws";
+export const BLOOD_SSE_ENDPOINT = "/api/stream";
+
+export const TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+export const TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
+const ATA_PROGRAM_KEY = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const SPL_TOKEN_ACCOUNT_RENT_LAMPORTS = 2_039_280;
+const SPL_TOKEN_ACCOUNT_SPACE = 165;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export const RPC_ERR = {
+  PARSE_ERROR: -32700,
+  INVALID_REQUEST: -32600,
+  METHOD_NOT_FOUND: -32601,
+  INVALID_PARAMS: -32602,
+  INTERNAL_ERROR: -32603,
+  SERVER_ERROR: -32000,
+  SEND_ERROR: -32002,
+  RATE_LIMITED: -32005,
+} as const;
+
+export const BLOOD_RPC_METHODS = [
+  "getHealth",
+  "getVersion",
+  "getSlot",
+  "getBlockHeight",
+  "getLatestBlockhash",
+  "isBlockhashValid",
+  "getRecentPrioritizationFees",
+  "getPriorityFeeEstimate",
+  "sendTransaction",
+  "getSignatureStatuses",
+  "getBalance",
+  "getAccountInfo",
+  "getMultipleAccounts",
+  "getTokenAccountsByOwner",
+  "getBlock",
+  "getTransaction",
+  "getAsset",
+  "getAssetsByOwner",
+  "blood_getPriorityFees",
+  "blood_getExplorerOverview",
+  "blood_getFundingAncestry",
+  "blood_getTerminalSpoofs",
+] as const;
+
+export type BloodRpcMethod = (typeof BLOOD_RPC_METHODS)[number];
+
+export type BloodSource =
+  | "blood-node"
+  | "blood-svm"
+  | "blood-quic"
+  | "blood-hybrid-cache"
+  | "rpc-fallback"
+  | "mixed";
+
+export type JsonRpcId = string | number | null;
+
+export interface JsonRpcRequest {
+  jsonrpc: "2.0";
+  id: JsonRpcId;
+  method: string;
+  params?: unknown;
+}
+
+export interface JsonRpcErrorObject {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export interface JsonRpcSuccessResponse {
+  jsonrpc: "2.0";
+  id: JsonRpcId;
+  result: unknown;
+}
+
+export interface JsonRpcErrorResponse {
+  jsonrpc: "2.0";
+  id: JsonRpcId;
+  error: JsonRpcErrorObject;
+}
+
+export type JsonRpcResponse = JsonRpcSuccessResponse | JsonRpcErrorResponse;
+
+export type ParsedRpcItem =
+  | { ok: true; request: JsonRpcRequest }
+  | { ok: false; response: JsonRpcErrorResponse };
+
+export type ParsedRpcEnvelope =
+  | { ok: true; batch: boolean; items: ParsedRpcItem[] }
+  | { ok: false; response: JsonRpcErrorResponse };
+
+export interface NodeLiveInfo {
+  slot: number;
+  blockHeight: number;
+  passed: number;
+  missed: number;
+  nodes: number;
+}
+
+export interface NodeBlockhashInfo {
+  slot: number;
+  blockhash: string;
+  left: number;
+  lastValidBlockHeight: number;
+}
+
+export interface NodeBlockhashValidInfo {
+  valid: boolean;
+  slot: number | null;
+  left: number | null;
+}
+
+export interface SvmFeeSlot {
+  slot: number;
+  at: number | null;
+  txs: number;
+  paid: number;
+  min: number;
+  p50: number;
+  p75: number;
+  p90: number;
+  p99: number;
+  max: number;
+}
+
+export interface SvmFeeTiersRaw {
+  min: number;
+  economy: number;
+  standard: number;
+  fast: number;
+  turbo: number;
+  ultra: number;
+  max: number;
+}
+
+export interface NormalizedSvmFees {
+  at: number | null;
+  slot: number;
+  account: string | null;
+  window: number;
+  samples: number;
+  tiers: SvmFeeTiersRaw;
+  recent: SvmFeeSlot[];
+}
+
+export interface FeeTierQuote {
+  microLamportsPerCu: number;
+  solPer200kCu: number;
+}
+
+export interface FeesOracleResponse {
+  at: number | null;
+  slot: number;
+  account: string | null;
+  window: number;
+  samples: number;
+  source: "blood-svm" | "rpc-fallback";
+  tiers: {
+    min: FeeTierQuote;
+    economy: FeeTierQuote;
+    standard: FeeTierQuote;
+    fast: FeeTierQuote;
+    turbo: FeeTierQuote;
+    ultra: FeeTierQuote;
+    max: FeeTierQuote;
+  };
+  recent: SvmFeeSlot[];
+}
+
+export interface PriorityFeeEstimateResult {
+  priorityFeeEstimate: number;
+  priorityFeeLevels: {
+    min: number;
+    low: number;
+    medium: number;
+    high: number;
+    veryHigh: number;
+    unsafeMax: number;
+  };
+  slot: number;
+  samples: number;
+  source: "blood-svm" | "rpc-fallback";
+}
+
+export interface RpcAccountValue {
+  data: [string, "base64"];
+  executable: boolean;
+  lamports: number;
+  owner: string;
+  rentEpoch: number;
+  space: number;
+}
+
+export interface SvmAccountRecord {
+  lamports: number;
+  owner: string;
+  executable: boolean;
+  space: number;
+  dataBase64: string;
+}
+
+export interface SvmAccountResponse {
+  slot: number;
+  known: boolean;
+  sure: boolean;
+  stale: boolean;
+  changedSlot: number | null;
+  account: SvmAccountRecord | null;
+}
+
+export interface SvmBalanceResponse {
+  slot: number;
+  known: boolean;
+  sure: boolean;
+  stale: boolean;
+  lamports: number;
+  changedSlot: number | null;
+  trackedTokens: number;
+}
+
+export interface SvmTokenHolding {
+  mint: string;
+  symbol: string;
+  name: string;
+  amountRaw: string;
+  decimals: number;
+  uiAmount: number;
+  priceUsd: number | null;
+  valueUsd: number | null;
+  tokenProgram: string;
+  pubkey: string | null;
+}
+
+export interface SvmTokensResponse {
+  slot: number;
+  owner: string;
+  tokens: SvmTokenHolding[];
+}
+
+export interface SvmAssetResponse {
+  slot: number;
+  found: boolean;
+  id: string;
+  name: string;
+  symbol: string;
+  uri: string;
+  decimals: number;
+  supply: number | null;
+  priceUsd: number | null;
+  marketCapUsd: number | null;
+  holders: number | null;
+  creator: string | null;
+  tokenProgram: string;
+  mintAuthority: string | null;
+  freezeAuthority: string | null;
+  curve: number | null;
+  pool: string | null;
+  bonded: boolean;
+  whole: boolean;
+  extensions: string[];
+}
+
+export interface DecodedSplMint {
+  mintAuthority: string | null;
+  supply: bigint;
+  decimals: number;
+  isInitialized: boolean;
+  freezeAuthority: string | null;
+  tokenProgram: string;
+}
+
+export interface DecodedSignedTransaction {
+  wireBytes: Uint8Array<ArrayBuffer>;
+  base64: string;
+  signature: string;
+  encoding: "base64" | "base58";
+  bloodOnly: boolean;
+  skipPreflight?: boolean;
+  preflightCommitment?: string;
+  maxRetries?: number;
+  minContextSlot?: number;
+}
+
+export interface DasAsset {
+  interface: "FungibleToken";
+  id: string;
+  content: {
+    $schema: string;
+    json_uri: string;
+    files: { uri: string; cdn_uri: string; mime: string }[];
+    metadata: {
+      name: string;
+      symbol: string;
+      description: string;
+      token_standard: "Fungible";
+    };
+    links: {
+      image?: string;
+      external_url?: string;
+    };
+  };
+  authorities: { address: string; scopes: string[] }[];
+  compression: {
+    eligible: boolean;
+    compressed: boolean;
+    data_hash: string;
+    creator_hash: string;
+    asset_hash: string;
+    tree: string;
+    seq: number;
+    leaf_id: number;
+  };
+  grouping: unknown[];
+  royalty: {
+    royalty_model: "creators";
+    target: null;
+    percent: number;
+    basis_points: number;
+    primary_sale_happened: boolean;
+    locked: boolean;
+  };
+  creators: { address: string; share: number; verified: boolean }[];
+  ownership: {
+    frozen: boolean;
+    delegated: boolean;
+    delegate: null;
+    ownership_model: "token";
+    owner: string;
+  };
+  supply: null;
+  mutable: boolean;
+  burnt: boolean;
+  token_info: {
+    symbol: string;
+    balance?: number;
+    supply?: number;
+    decimals: number;
+    token_program: string;
+    associated_token_address?: string;
+    mint_authority?: string;
+    freeze_authority?: string;
+    price_info?: {
+      price_per_token: number;
+      total_price?: number;
+      currency: "USDC";
+    };
+  };
+  blood_forensics?: {
+    market_cap_usd: number | null;
+    holders: number | null;
+    creator: string | null;
+    curve: number | null;
+    pool: string | null;
+    bonded: boolean;
+    whole: boolean;
+    mint_authority: string | null;
+    freeze_authority: string | null;
+    extensions: string[];
+  };
+}
+
+export interface DispatchOutcome {
+  response: JsonRpcResponse;
+  source: BloodSource;
+  rpcCalls: number;
+}
+
+export interface BatchDispatchOutcome {
+  batch: boolean;
+  body: JsonRpcResponse | JsonRpcResponse[];
+  source: BloodSource;
+  rpcCalls: number;
+}
+
+type Raw = Record<string, unknown>;
+
+export const BLOOD_RPC_CORS_HEADERS: Readonly<Record<string, string>> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Expose-Headers": "X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms",
+};
+
+export function isPlainObject(value: unknown): value is Raw {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function isValidAddress(value: unknown): value is string {
+  return typeof value === "string" && RPC_ADDRESS_RE.test(value);
+}
+
+export function isValidSignature(value: unknown): value is string {
+  return typeof value === "string" && RPC_SIGNATURE_RE.test(value);
+}
+
+export function isValidBlockhash(value: unknown): value is string {
+  return typeof value === "string" && RPC_BLOCKHASH_RE.test(value);
+}
+
+function asNonNegInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  const n = Math.floor(value);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function asPosInt(value: unknown): number | null {
+  const n = asNonNegInt(value);
+  return n !== null && n > 0 ? n : null;
+}
+
+function asFiniteNonNeg(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  return value;
+}
+
+function toUnixMs(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return value > 1e12 ? Math.round(value) : Math.round(value * 1000);
+}
+
+export function sanitizeErrorMessage(message: unknown, fallback = "RPC request failed"): string {
+  if (typeof message !== "string") return fallback;
+  const cleaned = message
+    .replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted-url]")
+    .replace(/(api[-_]?key|send[-_]?key|token)=[^\s&"'<>]+/gi, "$1=[redacted]")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .trim()
+    .slice(0, 240);
+  return cleaned || fallback;
+}
+
+export function makeRpcResult(id: JsonRpcId, result: unknown): JsonRpcSuccessResponse {
+  return { jsonrpc: "2.0", id, result };
+}
+
+export function makeRpcError(
+  id: JsonRpcId,
+  code: number,
+  message: string,
+  data?: unknown,
+): JsonRpcErrorResponse {
+  const error: JsonRpcErrorObject =
+    data !== undefined ? { code, message, data } : { code, message };
+  return { jsonrpc: "2.0", id, error };
+}
+
+export function extractValidRpcId(raw: unknown): { ok: true; id: JsonRpcId } | { ok: false } {
+  if (raw === undefined || raw === null) return { ok: true, id: null };
+  if (typeof raw === "string") return { ok: true, id: raw };
+  if (typeof raw === "number" && Number.isFinite(raw)) return { ok: true, id: raw };
+  return { ok: false };
+}
+
+export function validateRpcItem(raw: unknown): ParsedRpcItem {
+  if (!isPlainObject(raw)) {
+    return { ok: false, response: makeRpcError(null, RPC_ERR.INVALID_REQUEST, "Invalid Request") };
+  }
+
+  const parsedId = extractValidRpcId(raw.id);
+  if (!parsedId.ok) {
+    return {
+      ok: false,
+      response: makeRpcError(null, RPC_ERR.INVALID_REQUEST, "Invalid JSON-RPC id"),
+    };
+  }
+  const id = parsedId.id;
+
+  if (raw.jsonrpc !== "2.0") {
+    return {
+      ok: false,
+      response: makeRpcError(id, RPC_ERR.INVALID_REQUEST, 'jsonrpc must be "2.0"'),
+    };
+  }
+
+  if (typeof raw.method !== "string" || raw.method.length === 0 || raw.method.length > 64) {
+    return {
+      ok: false,
+      response: makeRpcError(id, RPC_ERR.INVALID_REQUEST, "method must be a non-empty string"),
+    };
+  }
+
+  if (raw.params !== undefined && !Array.isArray(raw.params) && !isPlainObject(raw.params)) {
+    return {
+      ok: false,
+      response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "params must be an array or object"),
+    };
+  }
+
+  return {
+    ok: true,
+    request: {
+      jsonrpc: "2.0",
+      id,
+      method: raw.method,
+      ...(raw.params !== undefined ? { params: raw.params } : {}),
+    },
+  };
+}
+
+export function parseRpcEnvelope(raw: unknown): ParsedRpcEnvelope {
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) {
+      return {
+        ok: false,
+        response: makeRpcError(null, RPC_ERR.INVALID_REQUEST, "Empty JSON-RPC batch"),
+      };
+    }
+    if (raw.length > MAX_BATCH_SIZE) {
+      return {
+        ok: false,
+        response: makeRpcError(
+          null,
+          RPC_ERR.INVALID_REQUEST,
+          `Batch size exceeds limit of ${MAX_BATCH_SIZE} requests`,
+        ),
+      };
+    }
+    return {
+      ok: true,
+      batch: true,
+      items: raw.map(validateRpcItem),
+    };
+  }
+
+  if (!isPlainObject(raw)) {
+    return {
+      ok: false,
+      response: makeRpcError(null, RPC_ERR.INVALID_REQUEST, "Invalid Request"),
+    };
+  }
+
+  return {
+    ok: true,
+    batch: false,
+    items: [validateRpcItem(raw)],
+  };
+}
+
+export function envelopeContainsMethod(envelope: ParsedRpcEnvelope, method: string): boolean {
+  if (!envelope.ok) return false;
+  return envelope.items.some((item) => item.ok && item.request.method === method);
+}
+
+export function mergeBloodSources(sources: readonly BloodSource[]): BloodSource {
+  if (sources.length === 0) return "blood-node";
+  const first = sources[0];
+  for (let i = 1; i < sources.length; i++) {
+    if (sources[i] !== first) return "mixed";
+  }
+  return first;
+}
+
+export function buildRpcCapabilitySummary() {
+  return {
+    name: "Blood RPC",
+    protocol: "JSON-RPC 2.0",
+    version: BLOOD_SOLANA_CORE_VERSION,
+    endpoint: "/api/rpc",
+    feesEndpoint: "/api/fees",
+    wsEndpoint: BLOOD_WS_ENDPOINT,
+    sseEndpoint: BLOOD_SSE_ENDPOINT,
+    maxBatchSize: MAX_BATCH_SIZE,
+    methods: [...BLOOD_RPC_METHODS],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Blood Node & Blood SVM Pure Decoders
+// ---------------------------------------------------------------------------
+
+export function parseNodeLiveInfo(raw: unknown): NodeLiveInfo | null {
+  if (!isPlainObject(raw)) return null;
+  const slot = asPosInt(raw.slot);
+  if (slot === null) return null;
+  const blockHeight = asPosInt(raw.blockHeight ?? raw.block_height) ?? slot;
+  return {
+    slot,
+    blockHeight,
+    passed: asNonNegInt(raw.passed) ?? 0,
+    missed: asNonNegInt(raw.missed) ?? 0,
+    nodes: asNonNegInt(raw.nodes) ?? 0,
+  };
+}
+
+export function parseNodeBlockhash(raw: unknown): NodeBlockhashInfo | null {
+  if (!isPlainObject(raw)) return null;
+  if (!isValidBlockhash(raw.blockhash)) return null;
+  const slot = asPosInt(raw.slot);
+  if (slot === null) return null;
+  const left = asNonNegInt(raw.left) ?? 150;
+  const validUntil = asPosInt(raw.valid_until_slot ?? raw.validUntilSlot ?? raw.lastValidBlockHeight);
+  return {
+    slot,
+    blockhash: raw.blockhash,
+    left,
+    lastValidBlockHeight: validUntil ?? slot + left,
+  };
+}
+
+export function parseNodeBlockhashValid(raw: unknown): NodeBlockhashValidInfo | null {
+  if (!isPlainObject(raw) || typeof raw.valid !== "boolean") return null;
+  return {
+    valid: raw.valid,
+    slot: asPosInt(raw.slot),
+    left: asNonNegInt(raw.left),
+  };
+}
+
+export function microLamportsToSolFor200kCu(microLamportsPerCu: number): number {
+  if (!Number.isFinite(microLamportsPerCu) || microLamportsPerCu <= 0) return 0;
+  // microLamports/CU * 200,000 CU / 1e6 microLamports/lamport / 1e9 lamports/SOL
+  // = microLamportsPerCu * 200 / 1e12
+  return Math.round(microLamportsPerCu * 200) / 1e12;
+}
+
+export function makeFeeTierQuote(microLamportsPerCu: number): FeeTierQuote {
+  const safe = Math.max(0, Math.floor(Number.isFinite(microLamportsPerCu) ? microLamportsPerCu : 0));
+  return {
+    microLamportsPerCu: safe,
+    solPer200kCu: microLamportsToSolFor200kCu(safe),
+  };
+}
+
+function percentileSorted(sorted: readonly number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * p)));
+  return sorted[idx];
+}
+
+export function parseSvmFees(raw: unknown): NormalizedSvmFees | null {
+  if (!isPlainObject(raw)) return null;
+  const recentRaw = Array.isArray(raw.recent) ? raw.recent : [];
+  const recent: SvmFeeSlot[] = [];
+
+  for (const item of recentRaw) {
+    if (!isPlainObject(item)) continue;
+    const slot = asPosInt(item.slot);
+    if (slot === null) continue;
+    const p50 = asNonNegInt(item.p50 ?? item.prioritizationFee) ?? 0;
+    const min = asNonNegInt(item.min) ?? p50;
+    const p75 = asNonNegInt(item.p75) ?? p50;
+    const p90 = asNonNegInt(item.p90) ?? p75;
+    const p99 = asNonNegInt(item.p99) ?? p90;
+    const max = asNonNegInt(item.max) ?? p99;
+    recent.push({
+      slot,
+      at: toUnixMs(item.at),
+      txs: asNonNegInt(item.txs) ?? 0,
+      paid: asNonNegInt(item.paid) ?? 0,
+      min,
+      p50,
+      p75,
+      p90,
+      p99,
+      max,
+    });
+  }
+
+  const slot = asPosInt(raw.slot) ?? recent[recent.length - 1]?.slot ?? recent[0]?.slot ?? 0;
+  const rawTiers = isPlainObject(raw.tiers) ? raw.tiers : null;
+  if (!rawTiers && recent.length === 0 && slot === 0) return null;
+
+  const p50s = recent.map((r) => r.p50).sort((a, b) => a - b);
+  const fallbackStandard = percentileSorted(p50s, 0.5);
+
+  const min = asNonNegInt(rawTiers?.min) ?? percentileSorted(p50s, 0);
+  const economy = asNonNegInt(rawTiers?.economy) ?? percentileSorted(p50s, 0.25);
+  const standard = asNonNegInt(rawTiers?.standard) ?? fallbackStandard;
+  const fast = asNonNegInt(rawTiers?.fast) ?? percentileSorted(p50s, 0.75);
+  const turbo = asNonNegInt(rawTiers?.turbo) ?? percentileSorted(p50s, 0.9);
+  const ultra = asNonNegInt(rawTiers?.ultra) ?? percentileSorted(p50s, 0.99);
+  const max = asNonNegInt(rawTiers?.max) ?? percentileSorted(p50s, 1);
+
+  return {
+    at: toUnixMs(raw.at),
+    slot,
+    account: isValidAddress(raw.account) ? raw.account : null,
+    window: asNonNegInt(raw.window) ?? recent.length,
+    samples: asNonNegInt(raw.samples) ?? recent.reduce((acc, r) => acc + r.paid, 0),
+    tiers: { min, economy, standard, fast, turbo, ultra, max },
+    recent,
+  };
+}
+
+export function normalizeRpcPriorityFees(
+  rows: unknown,
+  fallbackSlot = 0,
+  account: string | null = null,
+): NormalizedSvmFees {
+  const recent: SvmFeeSlot[] = [];
+  if (Array.isArray(rows)) {
+    for (const item of rows) {
+      if (!isPlainObject(item)) continue;
+      const slot = asPosInt(item.slot);
+      const fee = asNonNegInt(item.prioritizationFee);
+      if (slot === null || fee === null) continue;
+      recent.push({
+        slot,
+        at: null,
+        txs: 0,
+        paid: fee > 0 ? 1 : 0,
+        min: fee,
+        p50: fee,
+        p75: fee,
+        p90: fee,
+        p99: fee,
+        max: fee,
+      });
+    }
+  }
+  recent.sort((a, b) => a.slot - b.slot);
+  const fees = recent.map((r) => r.p50).sort((a, b) => a - b);
+  const nonZero = fees.filter((f) => f > 0);
+  const pool = nonZero.length > 0 ? nonZero : fees;
+  const maxSlot = recent.length > 0 ? recent[recent.length - 1].slot : fallbackSlot;
+
+  return {
+    at: Date.now(),
+    slot: maxSlot,
+    account,
+    window: recent.length,
+    samples: nonZero.length,
+    tiers: {
+      min: percentileSorted(fees, 0),
+      economy: percentileSorted(pool, 0.25),
+      standard: percentileSorted(pool, 0.5),
+      fast: percentileSorted(pool, 0.75),
+      turbo: percentileSorted(pool, 0.9),
+      ultra: percentileSorted(pool, 0.95),
+      max: percentileSorted(pool, 1),
+    },
+    recent,
+  };
+}
+
+export function toRecentPrioritizationFees(
+  fees: NormalizedSvmFees,
+): { slot: number; prioritizationFee: number }[] {
+  return fees.recent.map((row) => ({
+    slot: row.slot,
+    prioritizationFee: row.p50,
+  }));
+}
+
+export function toPriorityFeeEstimate(
+  fees: NormalizedSvmFees,
+  priorityLevel?: string,
+  source: "blood-svm" | "rpc-fallback" = "blood-svm",
+): PriorityFeeEstimateResult {
+  const levels = {
+    min: fees.tiers.min,
+    low: fees.tiers.economy,
+    medium: fees.tiers.standard,
+    high: fees.tiers.fast,
+    veryHigh: fees.tiers.turbo,
+    unsafeMax: Math.max(fees.tiers.ultra, fees.tiers.max),
+  };
+
+  const normalizedLevel = typeof priorityLevel === "string" ? priorityLevel.trim().toLowerCase() : "medium";
+  let estimate = levels.medium;
+  switch (normalizedLevel) {
+    case "min":
+      estimate = levels.min;
+      break;
+    case "low":
+    case "economy":
+      estimate = levels.low;
+      break;
+    case "medium":
+    case "standard":
+    case "default":
+    case "":
+      estimate = levels.medium;
+      break;
+    case "high":
+    case "fast":
+      estimate = levels.high;
+      break;
+    case "veryhigh":
+    case "very_high":
+    case "turbo":
+      estimate = levels.veryHigh;
+      break;
+    case "unsafemax":
+    case "unsafe_max":
+    case "ultra":
+    case "max":
+      estimate = levels.unsafeMax;
+      break;
+    default:
+      estimate = levels.medium;
+      break;
+  }
+
+  return {
+    priorityFeeEstimate: estimate,
+    priorityFeeLevels: levels,
+    slot: fees.slot,
+    samples: fees.samples,
+    source,
+  };
+}
+
+export function toFeesOracleResponse(
+  fees: NormalizedSvmFees,
+  source: "blood-svm" | "rpc-fallback",
+): FeesOracleResponse {
+  return {
+    at: fees.at,
+    slot: fees.slot,
+    account: fees.account,
+    window: fees.window,
+    samples: fees.samples,
+    source,
+    tiers: {
+      min: makeFeeTierQuote(fees.tiers.min),
+      economy: makeFeeTierQuote(fees.tiers.economy),
+      standard: makeFeeTierQuote(fees.tiers.standard),
+      fast: makeFeeTierQuote(fees.tiers.fast),
+      turbo: makeFeeTierQuote(fees.tiers.turbo),
+      ultra: makeFeeTierQuote(fees.tiers.ultra),
+      max: makeFeeTierQuote(fees.tiers.max),
+    },
+    recent: fees.recent,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid Account-State Decoders & Bounded LRU Cache
+// ---------------------------------------------------------------------------
+
+export function parseSvmAccount(raw: unknown): SvmAccountResponse | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.known !== "boolean" || typeof raw.sure !== "boolean") return null;
+  const slot = asNonNegInt(raw.slot) ?? 0;
+  const stale = raw.stale === true;
+  const changedSlot = asPosInt(raw.changedSlot ?? raw.changed_slot);
+
+  let account: SvmAccountRecord | null = null;
+  if (isPlainObject(raw.account)) {
+    const lamports = asNonNegInt(raw.account.lamports);
+    const owner = isValidAddress(raw.account.owner) ? raw.account.owner : null;
+    const dataBase64 = typeof raw.account.dataBase64 === "string" ? raw.account.dataBase64 : "";
+    if (lamports !== null && owner) {
+      const space =
+        asNonNegInt(raw.account.space) ??
+        (dataBase64 ? Buffer.from(dataBase64, "base64").length : 0);
+      account = {
+        lamports,
+        owner,
+        executable: raw.account.executable === true,
+        space,
+        dataBase64,
+      };
+    }
+  }
+
+  return { slot, known: raw.known, sure: raw.sure, stale, changedSlot, account };
+}
+
+export function parseSvmBalance(raw: unknown): SvmBalanceResponse | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.known !== "boolean" || typeof raw.sure !== "boolean") return null;
+  const lamports = asNonNegInt(raw.lamports) ?? 0;
+  return {
+    slot: asNonNegInt(raw.slot) ?? 0,
+    known: raw.known,
+    sure: raw.sure,
+    stale: raw.stale === true,
+    lamports,
+    changedSlot: asPosInt(raw.changedSlot ?? raw.changed_slot),
+    trackedTokens: asNonNegInt(raw.trackedTokens ?? raw.tracked_tokens) ?? 0,
+  };
+}
+
+export function sliceAccountBase64(
+  dataBase64: string,
+  offset: number,
+  length: number,
+): string {
+  const raw = Buffer.from(dataBase64, "base64");
+  const start = Math.max(0, Math.min(raw.length, Math.floor(offset)));
+  const end = Math.max(start, Math.min(raw.length, start + Math.max(0, Math.floor(length))));
+  return raw.subarray(start, end).toString("base64");
+}
+
+export function toRpcAccountValue(
+  acc: SvmAccountRecord | RpcAccountValue,
+  dataSlice?: { offset: number; length: number } | null,
+): RpcAccountValue {
+  const base64 = "dataBase64" in acc ? acc.dataBase64 : acc.data[0];
+  const finalData = dataSlice
+    ? sliceAccountBase64(base64, dataSlice.offset, dataSlice.length)
+    : base64;
+  return {
+    data: [finalData, "base64"],
+    executable: acc.executable,
+    lamports: acc.lamports,
+    owner: acc.owner,
+    rentEpoch: 0,
+    space: acc.space,
+  };
+}
+
+interface HybridCacheEntry {
+  slot: number;
+  lamports: number;
+  hasFullAccount: boolean;
+  account: RpcAccountValue | null;
+  updatedAt: number;
+}
+
+/** Bounded LRU cache for hybrid local account state (`HYBRID_CACHE_MAX` entries, `HYBRID_CACHE_TTL_MS` TTL). */
+export class HybridStateCache {
+  private readonly entries = new Map<string, HybridCacheEntry>();
+  private readonly maxEntries: number;
+  private readonly ttlMs: number;
+
+  constructor(maxEntries = HYBRID_CACHE_MAX, ttlMs = HYBRID_CACHE_TTL_MS) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries));
+    this.ttlMs = Math.max(1, Math.floor(ttlMs));
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  prune(now = Date.now()): number {
+    let removed = 0;
+    for (const [key, entry] of this.entries) {
+      if (now - entry.updatedAt > this.ttlMs) {
+        this.entries.delete(key);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  getBalance(address: string, now = Date.now()): { slot: number; lamports: number } | null {
+    const entry = this.entries.get(address);
+    if (!entry) return null;
+    if (now - entry.updatedAt > this.ttlMs) {
+      this.entries.delete(address);
+      return null;
+    }
+    // Refresh LRU order.
+    this.entries.delete(address);
+    this.entries.set(address, entry);
+    return { slot: entry.slot, lamports: entry.lamports };
+  }
+
+  getAccount(
+    address: string,
+    now = Date.now(),
+  ): { slot: number; value: RpcAccountValue | null } | null {
+    const entry = this.entries.get(address);
+    if (!entry) return null;
+    if (now - entry.updatedAt > this.ttlMs) {
+      this.entries.delete(address);
+      return null;
+    }
+    if (!entry.hasFullAccount) return null;
+    // Refresh LRU order.
+    this.entries.delete(address);
+    this.entries.set(address, entry);
+    return { slot: entry.slot, value: entry.account };
+  }
+
+  setBalance(address: string, slot: number, lamports: number, now = Date.now()): void {
+    const existing = this.entries.get(address);
+    if (existing && now - existing.updatedAt <= this.ttlMs && existing.hasFullAccount) {
+      // Preserve full account if lamports match, otherwise demote to balance-only until refreshed.
+      const keepFull = existing.lamports === lamports;
+      this.entries.delete(address);
+      this.entries.set(address, {
+        slot: Math.max(existing.slot, slot),
+        lamports,
+        hasFullAccount: keepFull,
+        account: keepFull ? existing.account : null,
+        updatedAt: now,
+      });
+      return;
+    }
+    this.write(address, {
+      slot,
+      lamports,
+      hasFullAccount: false,
+      account: null,
+      updatedAt: now,
+    }, now);
+  }
+
+  setAccount(
+    address: string,
+    slot: number,
+    account: RpcAccountValue | null,
+    now = Date.now(),
+  ): void {
+    this.write(address, {
+      slot,
+      lamports: account?.lamports ?? 0,
+      hasFullAccount: true,
+      account,
+      updatedAt: now,
+    }, now);
+  }
+
+  private write(address: string, entry: HybridCacheEntry, now: number): void {
+    this.entries.delete(address);
+    if (this.entries.size >= this.maxEntries) {
+      this.prune(now);
+      while (this.entries.size >= this.maxEntries) {
+        const oldestKey = this.entries.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.entries.delete(oldestKey);
+      }
+    }
+    this.entries.set(address, entry);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// General Solana Signed Transaction Decoder (Legacy & Versioned v0)
+// ---------------------------------------------------------------------------
+
+export function decodeSignedTransaction(
+  encoded: unknown,
+  configRaw?: unknown,
+): { ok: true; tx: DecodedSignedTransaction } | { ok: false; message: string } {
+  if (typeof encoded !== "string" || encoded.length === 0) {
+    return { ok: false, message: "Transaction must be a non-empty encoded string" };
+  }
+
+  const config = isPlainObject(configRaw) ? configRaw : {};
+  const encodingRaw = config.encoding ?? "base64";
+  if (encodingRaw !== "base64" && encodingRaw !== "base58") {
+    return { ok: false, message: 'Unsupported encoding: use "base64" or "base58"' };
+  }
+
+  let decodedBytes: Uint8Array;
+  if (encodingRaw === "base64") {
+    const trimmed = encoded.trim();
+    if (trimmed.length === 0 || trimmed.length > 1_700 || !BASE64_RE.test(trimmed)) {
+      return { ok: false, message: "Invalid base64 transaction payload" };
+    }
+    const buf = Buffer.from(trimmed, "base64");
+    if (buf.length < 1 || buf.length > MAX_TX_BYTES) {
+      return { ok: false, message: `Transaction size must be between 1 and ${MAX_TX_BYTES} bytes` };
+    }
+    // Verify canonical base64 decoding did not silently drop invalid trailing characters.
+    const reencoded = buf.toString("base64").replace(/=+$/, "");
+    if (reencoded !== trimmed.replace(/=+$/, "")) {
+      return { ok: false, message: "Malformed base64 transaction payload" };
+    }
+    decodedBytes = buf;
+  } else {
+    const trimmed = encoded.trim();
+    if (trimmed.length === 0 || trimmed.length > 1_750) {
+      return { ok: false, message: "Invalid base58 transaction payload" };
+    }
+    try {
+      decodedBytes = decodeBase58(trimmed);
+    } catch {
+      return { ok: false, message: "Invalid base58 transaction payload" };
+    }
+    if (decodedBytes.length < 1 || decodedBytes.length > MAX_TX_BYTES) {
+      return { ok: false, message: `Transaction size must be between 1 and ${MAX_TX_BYTES} bytes` };
+    }
+  }
+
+  const wireBytes = new Uint8Array(new ArrayBuffer(decodedBytes.length));
+  wireBytes.set(decodedBytes);
+
+  let parsed: VersionedTransaction;
+  try {
+    parsed = VersionedTransaction.deserialize(wireBytes);
+  } catch {
+    return { ok: false, message: "Unable to deserialize Solana transaction (legacy or v0)" };
+  }
+
+  if (!parsed.signatures || parsed.signatures.length === 0) {
+    return { ok: false, message: "Transaction contains no signatures" };
+  }
+
+  const firstSig = parsed.signatures[0];
+  if (firstSig.length !== 64 || !firstSig.some((byte) => byte !== 0)) {
+    return { ok: false, message: "Transaction must have a non-zero first signature" };
+  }
+
+  const signature = base58(firstSig);
+  if (!RPC_SIGNATURE_RE.test(signature)) {
+    return { ok: false, message: "Invalid transaction signature" };
+  }
+
+  return {
+    ok: true,
+    tx: {
+      wireBytes,
+      base64: Buffer.from(wireBytes).toString("base64"),
+      signature,
+      encoding: encodingRaw,
+      bloodOnly: config.bloodOnly === true,
+      ...(typeof config.skipPreflight === "boolean" ? { skipPreflight: config.skipPreflight } : {}),
+      ...(typeof config.preflightCommitment === "string"
+        ? { preflightCommitment: config.preflightCommitment }
+        : {}),
+      ...(asNonNegInt(config.maxRetries) !== null ? { maxRetries: asNonNegInt(config.maxRetries)! } : {}),
+      ...(asNonNegInt(config.minContextSlot) !== null
+        ? { minContextSlot: asNonNegInt(config.minContextSlot)! }
+        : {}),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Token Account & SPL Mint Binary Codecs + DAS Formatters
+// ---------------------------------------------------------------------------
+
+export function deriveAssociatedTokenAddress(
+  owner: string,
+  mint: string,
+  tokenProgram = TOKEN_PROGRAM_ID,
+): string {
+  const ownerKey = new PublicKey(owner);
+  const mintKey = new PublicKey(mint);
+  const programKey = new PublicKey(tokenProgram);
+  const [ata] = PublicKey.findProgramAddressSync(
+    [ownerKey.toBuffer(), programKey.toBuffer(), mintKey.toBuffer()],
+    ATA_PROGRAM_KEY,
+  );
+  return ata.toBase58();
+}
+
+/** Encodes a standard 165-byte SPL Token Account binary layout as base64. */
+export function encodeSplTokenAccountBase64(
+  mint: string,
+  owner: string,
+  amountRaw: string,
+): string {
+  const buf = Buffer.alloc(SPL_TOKEN_ACCOUNT_SPACE, 0);
+  new PublicKey(mint).toBuffer().copy(buf, 0);
+  new PublicKey(owner).toBuffer().copy(buf, 32);
+  let amount = 0n;
+  try {
+    amount = BigInt(amountRaw);
+    if (amount < 0n) amount = 0n;
+    if (amount > 0xffff_ffff_ffff_ffffn) amount = 0xffff_ffff_ffff_ffffn;
+  } catch {
+    amount = 0n;
+  }
+  buf.writeBigUInt64LE(amount, 64);
+  // AccountState::Initialized = 1 at offset 108.
+  buf[108] = 1;
+  return buf.toString("base64");
+}
+
+/** Decodes a standard 82+ byte SPL Token or Token-2022 Mint account buffer. */
+export function decodeSplMintAccount(bytes: Uint8Array, tokenProgram: string): DecodedSplMint | null {
+  if (bytes.length < 82) return null;
+  if (tokenProgram !== TOKEN_PROGRAM_ID && tokenProgram !== TOKEN_2022_PROGRAM_ID) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const mintAuthOpt = view.getUint32(0, true);
+  if (mintAuthOpt !== 0 && mintAuthOpt !== 1) return null;
+  const mintAuthority = mintAuthOpt === 1 ? base58(bytes.subarray(4, 36)) : null;
+  const supply = view.getBigUint64(36, true);
+  const decimals = bytes[44];
+  const isInitialized = bytes[45] === 1;
+  if (!isInitialized) return null;
+  const freezeAuthOpt = view.getUint32(46, true);
+  if (freezeAuthOpt !== 0 && freezeAuthOpt !== 1) return null;
+  const freezeAuthority = freezeAuthOpt === 1 ? base58(bytes.subarray(50, 82)) : null;
+
+  return {
+    mintAuthority,
+    supply,
+    decimals,
+    isInitialized,
+    freezeAuthority,
+    tokenProgram,
+  };
+}
+
+export function parseSvmTokens(raw: unknown, expectedOwner?: string): SvmTokensResponse | null {
+  if (!isPlainObject(raw)) return null;
+  const owner = isValidAddress(raw.owner) ? raw.owner : expectedOwner;
+  if (!owner) return null;
+  const slot = asNonNegInt(raw.slot) ?? 0;
+  const list = Array.isArray(raw.tokens) ? raw.tokens : [];
+  const tokens: SvmTokenHolding[] = [];
+
+  for (const item of list) {
+    if (!isPlainObject(item) || !isValidAddress(item.mint)) continue;
+    const mint = item.mint;
+    const decimals = Math.min(18, asNonNegInt(item.decimals) ?? 6);
+    let amountRaw = "0";
+    if (typeof item.amountRaw === "string" && /^\d+$/.test(item.amountRaw)) {
+      amountRaw = item.amountRaw;
+    } else if (typeof item.amountRaw === "number" && Number.isFinite(item.amountRaw) && item.amountRaw >= 0) {
+      amountRaw = Math.floor(item.amountRaw).toString();
+    } else if (typeof item.amount === "string" && /^\d+$/.test(item.amount)) {
+      amountRaw = item.amount;
+    }
+    const uiAmount =
+      asFiniteNonNeg(item.uiAmount ?? item.ui_amount) ??
+      Number(amountRaw) / 10 ** decimals;
+    const tokenProgram =
+      item.tokenProgram === TOKEN_2022_PROGRAM_ID || item.token_program === TOKEN_2022_PROGRAM_ID
+        ? TOKEN_2022_PROGRAM_ID
+        : TOKEN_PROGRAM_ID;
+    const symbol = typeof item.symbol === "string" ? plain(item.symbol, 20) : "";
+    const name = typeof item.name === "string" ? plain(item.name, 60) : "";
+
+    tokens.push({
+      mint,
+      symbol: symbol || short(mint, 4),
+      name: name || symbol || short(mint, 4),
+      amountRaw,
+      decimals,
+      uiAmount: Number.isFinite(uiAmount) ? uiAmount : 0,
+      priceUsd: asFiniteNonNeg(item.priceUsd ?? item.price_usd),
+      valueUsd: asFiniteNonNeg(item.valueUsd ?? item.value_usd),
+      tokenProgram,
+      pubkey: isValidAddress(item.pubkey) ? item.pubkey : null,
+    });
+  }
+
+  return { slot, owner, tokens };
+}
+
+export function formatTokenAccountsByOwner(
+  data: SvmTokensResponse,
+  filter: { mint?: string; programId?: string },
+  encoding: "base64" | "jsonParsed" = "base64",
+) {
+  const filtered = data.tokens.filter((token) => {
+    if (filter.mint && token.mint !== filter.mint) return false;
+    if (filter.programId && token.tokenProgram !== filter.programId) return false;
+    return true;
+  });
+
+  const value = filtered.map((token) => {
+    const pubkey =
+      token.pubkey ?? deriveAssociatedTokenAddress(data.owner, token.mint, token.tokenProgram);
+    if (encoding === "jsonParsed") {
+      return {
+        pubkey,
+        account: {
+          data: {
+            parsed: {
+              info: {
+                isNative: false,
+                mint: token.mint,
+                owner: data.owner,
+                state: "initialized",
+                tokenAmount: {
+                  amount: token.amountRaw,
+                  decimals: token.decimals,
+                  uiAmount: token.uiAmount,
+                  uiAmountString: String(token.uiAmount),
+                },
+              },
+              type: "account",
+            },
+            program: token.tokenProgram === TOKEN_2022_PROGRAM_ID ? "spl-token-2022" : "spl-token",
+            space: SPL_TOKEN_ACCOUNT_SPACE,
+          },
+          executable: false,
+          lamports: SPL_TOKEN_ACCOUNT_RENT_LAMPORTS,
+          owner: token.tokenProgram,
+          rentEpoch: 0,
+          space: SPL_TOKEN_ACCOUNT_SPACE,
+        },
+      };
+    }
+
+    return {
+      pubkey,
+      account: {
+        data: [encodeSplTokenAccountBase64(token.mint, data.owner, token.amountRaw), "base64"] as [
+          string,
+          "base64",
+        ],
+        executable: false,
+        lamports: SPL_TOKEN_ACCOUNT_RENT_LAMPORTS,
+        owner: token.tokenProgram,
+        rentEpoch: 0,
+        space: SPL_TOKEN_ACCOUNT_SPACE,
+      },
+    };
+  });
+
+  return {
+    context: { slot: data.slot },
+    value,
+  };
+}
+
+export function parseSvmAsset(raw: unknown, expectedMint?: string): SvmAssetResponse | null {
+  if (!isPlainObject(raw)) return null;
+  const id = isValidAddress(raw.id) ? raw.id : expectedMint;
+  if (!id) return null;
+  const found = raw.found === true;
+  const tokenProgram =
+    raw.tokenProgram === TOKEN_2022_PROGRAM_ID || raw.token_program === TOKEN_2022_PROGRAM_ID
+      ? TOKEN_2022_PROGRAM_ID
+      : TOKEN_PROGRAM_ID;
+  const extensions = Array.isArray(raw.extensions)
+    ? raw.extensions.filter((e): e is string => typeof e === "string").map((e) => plain(e, 48)).filter(Boolean)
+    : [];
+
+  return {
+    slot: asNonNegInt(raw.slot) ?? 0,
+    found,
+    id,
+    name: typeof raw.name === "string" ? plain(raw.name, 60) : "",
+    symbol: typeof raw.symbol === "string" ? plain(raw.symbol, 20) : "",
+    uri: typeof raw.uri === "string" ? raw.uri.trim().slice(0, 500) : "",
+    decimals: Math.min(18, asNonNegInt(raw.decimals) ?? 6),
+    supply: asFiniteNonNeg(raw.supply),
+    priceUsd: asFiniteNonNeg(raw.priceUsd ?? raw.price_usd),
+    marketCapUsd: asFiniteNonNeg(raw.marketCapUsd ?? raw.market_cap_usd),
+    holders: asNonNegInt(raw.holders),
+    creator: isValidAddress(raw.creator) ? raw.creator : null,
+    tokenProgram,
+    mintAuthority: isValidAddress(raw.mintAuthority ?? raw.mint_authority)
+      ? ((raw.mintAuthority ?? raw.mint_authority) as string)
+      : null,
+    freezeAuthority: isValidAddress(raw.freezeAuthority ?? raw.freeze_authority)
+      ? ((raw.freezeAuthority ?? raw.freeze_authority) as string)
+      : null,
+    curve: asFiniteNonNeg(raw.curve),
+    pool: isValidAddress(raw.pool) ? raw.pool : null,
+    bonded: raw.bonded === true || (typeof raw.bonded === "number" && raw.bonded > 0),
+    whole: raw.whole === true || raw.whole === 1,
+    extensions,
+  };
+}
+
+function inferImageMime(url: string): string {
+  const lower = url.toLowerCase().split(/[?#]/, 1)[0];
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  return "image/png";
+}
+
+export function formatDasAsset(asset: SvmAssetResponse, about?: CoinAbout | null): DasAsset {
+  const name = about?.name || asset.name || asset.symbol || short(asset.id, 4);
+  const symbol = about?.symbol || asset.symbol || name.slice(0, 20) || short(asset.id, 4);
+  const image = about?.image ?? null;
+  const externalUrl = about?.links.site ?? null;
+  const authorities: { address: string; scopes: string[] }[] = [];
+  if (asset.mintAuthority) {
+    authorities.push({ address: asset.mintAuthority, scopes: ["full"] });
+  } else if (asset.creator) {
+    authorities.push({ address: asset.creator, scopes: ["metadata"] });
+  }
+
+  return {
+    interface: "FungibleToken",
+    id: asset.id,
+    content: {
+      $schema: "https://schema.metaplex.com/nft1.0.json",
+      json_uri: asset.uri,
+      files: image ? [{ uri: image, cdn_uri: image, mime: inferImageMime(image) }] : [],
+      metadata: {
+        name,
+        symbol,
+        description: about?.description ?? "",
+        token_standard: "Fungible",
+      },
+      links: {
+        ...(image ? { image } : {}),
+        ...(externalUrl ? { external_url: externalUrl } : {}),
+      },
+    },
+    authorities,
+    compression: {
+      eligible: false,
+      compressed: false,
+      data_hash: "",
+      creator_hash: "",
+      asset_hash: "",
+      tree: "",
+      seq: 0,
+      leaf_id: 0,
+    },
+    grouping: [],
+    royalty: {
+      royalty_model: "creators",
+      target: null,
+      percent: 0,
+      basis_points: 0,
+      primary_sale_happened: false,
+      locked: false,
+    },
+    creators: asset.creator ? [{ address: asset.creator, share: 100, verified: true }] : [],
+    ownership: {
+      frozen: false,
+      delegated: false,
+      delegate: null,
+      ownership_model: "token",
+      owner: "",
+    },
+    supply: null,
+    mutable: asset.mintAuthority !== null,
+    burnt: false,
+    token_info: {
+      symbol,
+      ...(asset.supply !== null ? { supply: asset.supply } : {}),
+      decimals: asset.decimals,
+      token_program: asset.tokenProgram,
+      ...(asset.mintAuthority ? { mint_authority: asset.mintAuthority } : {}),
+      ...(asset.freezeAuthority ? { freeze_authority: asset.freezeAuthority } : {}),
+      ...(asset.priceUsd !== null
+        ? { price_info: { price_per_token: asset.priceUsd, currency: "USDC" as const } }
+        : {}),
+    },
+    blood_forensics: {
+      market_cap_usd: asset.marketCapUsd,
+      holders: asset.holders,
+      creator: asset.creator,
+      curve: asset.curve,
+      pool: asset.pool,
+      bonded: asset.bonded,
+      whole: asset.whole,
+      mint_authority: asset.mintAuthority,
+      freeze_authority: asset.freezeAuthority,
+      extensions: asset.extensions,
+    },
+  };
+}
+
+export function formatDasAssetsByOwner(
+  data: SvmTokensResponse,
+  page = 1,
+  limit = 100,
+): { total: number; limit: number; page: number; items: DasAsset[] } {
+  const safePage = Math.max(1, Math.min(1_000, Math.floor(page)));
+  const safeLimit = Math.max(1, Math.min(1_000, Math.floor(limit)));
+  const start = (safePage - 1) * safeLimit;
+  const slice = data.tokens.slice(start, start + safeLimit);
+
+  const items: DasAsset[] = slice.map((token) => {
+    const ata =
+      token.pubkey ?? deriveAssociatedTokenAddress(data.owner, token.mint, token.tokenProgram);
+    const numericBalance = Number(token.amountRaw);
+    return {
+      interface: "FungibleToken",
+      id: token.mint,
+      content: {
+        $schema: "https://schema.metaplex.com/nft1.0.json",
+        json_uri: "",
+        files: [],
+        metadata: {
+          name: token.name,
+          symbol: token.symbol,
+          description: "",
+          token_standard: "Fungible",
+        },
+        links: {},
+      },
+      authorities: [],
+      compression: {
+        eligible: false,
+        compressed: false,
+        data_hash: "",
+        creator_hash: "",
+        asset_hash: "",
+        tree: "",
+        seq: 0,
+        leaf_id: 0,
+      },
+      grouping: [],
+      royalty: {
+        royalty_model: "creators",
+        target: null,
+        percent: 0,
+        basis_points: 0,
+        primary_sale_happened: false,
+        locked: false,
+      },
+      creators: [],
+      ownership: {
+        frozen: false,
+        delegated: false,
+        delegate: null,
+        ownership_model: "token",
+        owner: data.owner,
+      },
+      supply: null,
+      mutable: false,
+      burnt: false,
+      token_info: {
+        symbol: token.symbol,
+        balance: Number.isSafeInteger(numericBalance) ? numericBalance : token.uiAmount,
+        decimals: token.decimals,
+        token_program: token.tokenProgram,
+        associated_token_address: ata,
+        ...(token.priceUsd !== null
+          ? {
+              price_info: {
+                price_per_token: token.priceUsd,
+                ...(token.valueUsd !== null ? { total_price: token.valueUsd } : {}),
+                currency: "USDC" as const,
+              },
+            }
+          : {}),
+      },
+    };
+  });
+
+  return {
+    total: data.tokens.length,
+    limit: safeLimit,
+    page: safePage,
+    items,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Explorer & Forensics Formatters for Standard + Blood-Native RPC Methods
+// ---------------------------------------------------------------------------
+
+export function formatSvmBlockAsRpc(
+  detail: ExplorerBlockDetailData,
+  transactionDetails: "full" | "signatures" | "accounts" | "none" = "full",
+) {
+  const { block, txs } = detail;
+  const base = {
+    blockHeight: block.slot,
+    blockTime: block.at !== null ? Math.floor(block.at / 1000) : null,
+    blockhash: block.hash ?? "",
+    parentSlot: block.parent ?? Math.max(0, block.slot - 1),
+    previousBlockhash: "",
+    blood: {
+      execUs: block.execUs,
+      txCount: block.txCount,
+      ran: block.ran,
+      passed: block.passed,
+      births: block.births,
+      swaps: block.swaps,
+      fundings: block.fundings,
+      maskedCount: block.maskedCount,
+      leader: block.leader,
+      leaderName: block.leaderName,
+      shreds: block.shreds,
+      signatures: block.signatures,
+      lateMs: block.lateMs,
+    },
+  };
+
+  if (transactionDetails === "none") return base;
+  if (transactionDetails === "signatures") {
+    return { ...base, signatures: txs.map((t) => t.sig) };
+  }
+  return {
+    ...base,
+    transactions: txs.map((t) => ({
+      meta: {
+        err: t.ok ? null : { Custom: 0 },
+        fee: t.fee ?? 5_000,
+        ...(t.units !== null ? { computeUnitsConsumed: t.units } : {}),
+      },
+      transaction: {
+        signatures: [t.sig],
+        message: {
+          accountKeys: [t.signer, t.mint].filter((k): k is string => Boolean(k)),
+        },
+      },
+      blood: {
+        kind: t.kind,
+        signer: t.signer,
+        mint: t.mint,
+        symbol: t.symbol,
+        sol: t.sol,
+        usd: t.usd,
+        origin: t.origin,
+        masked: t.masked,
+        maskKind: t.maskKind,
+      },
+    })),
+  };
+}
+
+export function formatSvmTxAsRpc(tx: ExplorerTxDetailData) {
+  return {
+    slot: tx.slot,
+    blockTime: tx.at !== null ? Math.floor(tx.at / 1000) : null,
+    meta: {
+      err: tx.ok ? null : (tx.err ?? { Custom: 0 }),
+      fee: tx.fee ?? 5_000,
+      ...(tx.units !== null ? { computeUnitsConsumed: tx.units } : {}),
+      preBalances: [],
+      postBalances: [],
+      preTokenBalances: [],
+      postTokenBalances: [],
+      logMessages: tx.logs,
+    },
+    transaction: {
+      signatures: [tx.sig],
+      message: {
+        accountKeys: [tx.signer, tx.mint, tx.program].filter((k): k is string => Boolean(k)),
+      },
+    },
+    blood: {
+      kind: tx.kind,
+      signer: tx.signer,
+      mint: tx.mint,
+      symbol: tx.symbol,
+      name: tx.name,
+      sol: tx.sol,
+      usd: tx.usd,
+      tokens: tx.tokens,
+      priceUsd: tx.priceUsd,
+      origin: tx.origin,
+      masked: tx.masked,
+      maskKind: tx.maskKind,
+      program: tx.program,
+      programName: tx.programName,
+      funder: tx.funder,
+      funderLabel: tx.funderLabel,
+    },
+  };
+}
+
+export function formatFundingAncestry(data: ExplorerAddressData) {
+  return {
+    address: data.address,
+    label: data.label,
+    labelKind: data.labelKind,
+    hops: data.fundingChain.length,
+    fundingChain: data.fundingChain,
+    fundedChildren: data.fundedChildren,
+    rootFunder:
+      data.fundingChain.length > 0 ? data.fundingChain[data.fundingChain.length - 1] : null,
+    source: "blood-svm" as const,
+  };
+}
+
+export function formatTerminalSpoofs(data: ExplorerAddressData) {
+  const terminals = data.terminals.map((t) => {
+    const meta = terminalMeta(t.code);
+    return {
+      code: t.code,
+      id: meta?.id ?? "unknown",
+      name: meta?.name ?? "Unknown",
+      tier: meta?.tier ?? "bot",
+      count: t.count,
+      maskedCount: t.maskedCount,
+    };
+  });
+
+  const spoofs = data.maskEvents.map((e) => {
+    const realMeta = terminalMeta(e.real === ORIGIN.NONE ? ORIGIN.CUSTOM_BOT : e.real);
+    const decoyMeta = terminalMeta(e.decoy);
+    return {
+      realCode: e.real,
+      realName: realMeta?.name ?? "Custom Bot",
+      decoyCode: e.decoy,
+      decoyName: decoyMeta?.name ?? "Unknown",
+      maskKind: e.maskKind,
+      count: e.count,
+      proof: maskProofShort(e.maskKind, decoyMeta?.shortName ?? "Unknown"),
+    };
+  });
+
+  return {
+    address: data.address,
+    primaryTerminal: terminals[0] ?? null,
+    terminals,
+    spoofs,
+    totalMaskedTrades: spoofs.reduce((sum, s) => sum + s.count, 0),
+    caughtSpoofing: spoofs.length > 0,
+    source: "blood-svm" as const,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Dependency-Injected JSON-RPC 2.0 Dispatcher (0-RPC-First)
+// ---------------------------------------------------------------------------
+
+export interface BloodRpcDeps {
+  readNodeLive(): Promise<unknown>;
+  fetchNodeBlockhash(): Promise<unknown>;
+  fetchNodeBlockhashValid(hash: string): Promise<unknown>;
+  giveToNode(wireBytes: Uint8Array<ArrayBuffer>): Promise<boolean>;
+  seenByNode(signature: string): Promise<Sent | null>;
+  readMarketJson(path: string, seconds: number): Promise<unknown>;
+  readAbout(mint: string): Promise<CoinAbout | null>;
+  rpcCall<T>(method: string, ...params: unknown[]): Promise<T>;
+  cache: HybridStateCache;
+  now?: () => number;
+}
+
+function parseDataSlice(config: Raw): { offset: number; length: number } | null {
+  if (!isPlainObject(config.dataSlice)) return null;
+  const offset = asNonNegInt(config.dataSlice.offset);
+  const length = asNonNegInt(config.dataSlice.length);
+  if (offset === null || length === null) return null;
+  return { offset, length };
+}
+
+function normalizeUpstreamAccountValue(raw: unknown): RpcAccountValue | null {
+  if (!isPlainObject(raw)) return null;
+  const lamports = asNonNegInt(raw.lamports);
+  const owner = isValidAddress(raw.owner) ? raw.owner : null;
+  if (lamports === null || !owner) return null;
+  let dataBase64 = "";
+  if (Array.isArray(raw.data) && typeof raw.data[0] === "string") {
+    dataBase64 = raw.data[0];
+  } else if (typeof raw.data === "string") {
+    dataBase64 = raw.data;
+  }
+  const space =
+    asNonNegInt(raw.space) ?? (dataBase64 ? Buffer.from(dataBase64, "base64").length : 0);
+  return {
+    data: [dataBase64, "base64"],
+    executable: raw.executable === true,
+    lamports,
+    owner,
+    rentEpoch: asNonNegInt(raw.rentEpoch) ?? 0,
+    space,
+  };
+}
+
+function extractAddressParam(params: unknown, objectKeys: readonly string[]): string | null {
+  if (Array.isArray(params)) {
+    const first = params[0];
+    if (isValidAddress(first)) return first;
+    if (isPlainObject(first)) {
+      for (const key of objectKeys) {
+        if (isValidAddress(first[key])) return first[key] as string;
+      }
+    }
+    return null;
+  }
+  if (isPlainObject(params)) {
+    for (const key of objectKeys) {
+      if (isValidAddress(params[key])) return params[key] as string;
+    }
+  }
+  return null;
+}
+
+function extractRpcErrorDetails(err: unknown): { message: string; data?: unknown } {
+  const message = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+  const data =
+    typeof err === "object" && err !== null && "data" in err
+      ? (err as { data?: unknown }).data
+      : undefined;
+  return { message, data };
+}
+
+export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
+  const now = () => (deps.now ? deps.now() : Date.now());
+
+  async function currentLiveSlot(): Promise<number> {
+    const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
+    return live?.slot ?? 0;
+  }
+
+  async function dispatchSingle(req: JsonRpcRequest): Promise<DispatchOutcome> {
+    const { id, method, params } = req;
+    const arr = Array.isArray(params) ? params : [];
+    const obj = isPlainObject(params) ? params : null;
+
+    switch (method) {
+      // 1. getHealth (0 RPC)
+      case "getHealth":
+        return { response: makeRpcResult(id, "ok"), source: "blood-node", rpcCalls: 0 };
+
+      // 2. getVersion (0 RPC)
+      case "getVersion":
+        return {
+          response: makeRpcResult(id, {
+            "solana-core": BLOOD_SOLANA_CORE_VERSION,
+            "feature-set": 0,
+            "blood-svm": true,
+          }),
+          source: "blood-node",
+          rpcCalls: 0,
+        };
+
+      // 3. getSlot (0 RPC via Blood Node /live; RPC fallback only if unreachable)
+      case "getSlot": {
+        const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
+        if (live) {
+          return { response: makeRpcResult(id, live.slot), source: "blood-node", rpcCalls: 0 };
+        }
+        try {
+          const slot = await deps.rpcCall<number>("getSlot", ...arr);
+          return { response: makeRpcResult(id, slot), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 4. getBlockHeight (0 RPC via Blood Node /live)
+      case "getBlockHeight": {
+        const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
+        if (live) {
+          return {
+            response: makeRpcResult(id, live.blockHeight),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+        try {
+          const height = await deps.rpcCall<number>("getBlockHeight", ...arr);
+          return { response: makeRpcResult(id, height), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 5. getLatestBlockhash (0 RPC via Blood Node /blockhash)
+      case "getLatestBlockhash": {
+        const bh = parseNodeBlockhash(await deps.fetchNodeBlockhash().catch(() => null));
+        if (bh) {
+          return {
+            response: makeRpcResult(id, {
+              context: { slot: bh.slot },
+              value: {
+                blockhash: bh.blockhash,
+                lastValidBlockHeight: bh.lastValidBlockHeight,
+              },
+            }),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+        try {
+          const res = await deps.rpcCall<unknown>("getLatestBlockhash", ...arr);
+          return { response: makeRpcResult(id, res), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 6. isBlockhashValid (0 RPC via Blood Node /blockhash/<HASH>)
+      case "isBlockhashValid": {
+        const hash = arr[0];
+        if (!isValidBlockhash(hash)) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid blockhash parameter"),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+        const check = parseNodeBlockhashValid(
+          await deps.fetchNodeBlockhashValid(hash).catch(() => null),
+        );
+        if (check) {
+          const slot = check.slot ?? (await currentLiveSlot());
+          return {
+            response: makeRpcResult(id, { context: { slot }, value: check.valid }),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+        try {
+          const res = await deps.rpcCall<unknown>("isBlockhashValid", ...arr);
+          return { response: makeRpcResult(id, res), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 7. getRecentPrioritizationFees (0 RPC via Blood SVM /market/rpc/fees)
+      case "getRecentPrioritizationFees": {
+        let account: string | null = null;
+        if (arr[0] !== undefined) {
+          if (!Array.isArray(arr[0]) || arr[0].length > 128) {
+            return {
+              response: makeRpcError(
+                id,
+                RPC_ERR.INVALID_PARAMS,
+                "params[0] must be an array of up to 128 Solana addresses",
+              ),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+          for (const key of arr[0]) {
+            if (!isValidAddress(key)) {
+              return {
+                response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid address in account list"),
+                source: "blood-svm",
+                rpcCalls: 0,
+              };
+            }
+          }
+          if (arr[0].length > 0) account = arr[0][0] as string;
+        }
+
+        const path = account ? `/market/rpc/fees/${account}` : "/market/rpc/fees";
+        const fees = parseSvmFees(await deps.readMarketJson(path, 1).catch(() => null));
+        if (fees) {
+          return {
+            response: makeRpcResult(id, toRecentPrioritizationFees(fees)),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        try {
+          const res = await deps.rpcCall<unknown>("getRecentPrioritizationFees", ...arr);
+          return { response: makeRpcResult(id, res), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 8. getPriorityFeeEstimate (Helius-compatible, 0 RPC via Blood SVM /market/rpc/fees)
+      case "getPriorityFeeEstimate": {
+        const cfg: Raw = isPlainObject(arr[0]) ? arr[0] : obj ?? {};
+        const nestedOptions = isPlainObject(cfg.options) ? cfg.options : {};
+        const priorityLevel =
+          typeof cfg.priorityLevel === "string"
+            ? cfg.priorityLevel
+            : typeof nestedOptions.priorityLevel === "string"
+              ? nestedOptions.priorityLevel
+              : undefined;
+
+        let account: string | null = null;
+        if (Array.isArray(cfg.accountKeys)) {
+          for (const key of cfg.accountKeys) {
+            if (!isValidAddress(key)) {
+              return {
+                response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid address in accountKeys"),
+                source: "blood-svm",
+                rpcCalls: 0,
+              };
+            }
+          }
+          if (cfg.accountKeys.length > 0) account = cfg.accountKeys[0] as string;
+        } else if (cfg.account !== undefined) {
+          if (!isValidAddress(cfg.account)) {
+            return {
+              response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid account address"),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+          account = cfg.account;
+        }
+
+        const path = account ? `/market/rpc/fees/${account}` : "/market/rpc/fees";
+        const fees = parseSvmFees(await deps.readMarketJson(path, 1).catch(() => null));
+        if (fees) {
+          return {
+            response: makeRpcResult(id, toPriorityFeeEstimate(fees, priorityLevel, "blood-svm")),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        try {
+          const rpcRows = await deps.rpcCall<unknown>(
+            "getRecentPrioritizationFees",
+            ...(account ? [[account]] : []),
+          );
+          const slot = await currentLiveSlot();
+          const fallbackFees = normalizeRpcPriorityFees(rpcRows, slot, account);
+          return {
+            response: makeRpcResult(
+              id,
+              toPriorityFeeEstimate(fallbackFees, priorityLevel, "rpc-fallback"),
+            ),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 9. sendTransaction — GENERAL SOLANA WRITE PATH via Blood Node QUIC + TLS 1.3 courier
+      case "sendTransaction": {
+        const decoded = decodeSignedTransaction(arr[0], arr[1]);
+        if (!decoded.ok) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, decoded.message),
+            source: "blood-quic",
+            rpcCalls: 0,
+          };
+        }
+        const tx = decoded.tx;
+
+        const accepted = await deps.giveToNode(tx.wireBytes).catch(() => false);
+        if (accepted) {
+          return {
+            response: makeRpcResult(id, tx.signature),
+            source: "blood-quic",
+            rpcCalls: 0,
+          };
+        }
+
+        if (tx.bloodOnly) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.SEND_ERROR,
+              "Blood Node QUIC courier did not accept the transaction",
+            ),
+            source: "blood-quic",
+            rpcCalls: 0,
+          };
+        }
+
+        try {
+          const rpcCfg: Raw = {
+            encoding: "base64",
+            skipPreflight: tx.skipPreflight ?? false,
+            preflightCommitment: tx.preflightCommitment ?? "confirmed",
+            ...(tx.maxRetries !== undefined ? { maxRetries: tx.maxRetries } : {}),
+            ...(tx.minContextSlot !== undefined ? { minContextSlot: tx.minContextSlot } : {}),
+          };
+          const rpcSig = await deps.rpcCall<string>("sendTransaction", tx.base64, rpcCfg);
+          return {
+            response: makeRpcResult(id, isValidSignature(rpcSig) ? rpcSig : tx.signature),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SEND_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 10. getSignatureStatuses (Blood Node /sent + Blood SVM /market/explorer/tx FIRST -> 0 RPC)
+      case "getSignatureStatuses": {
+        const sigs = arr[0];
+        if (!Array.isArray(sigs) || sigs.length === 0 || sigs.length > 256) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "params[0] must be an array of 1 to 256 transaction signatures",
+            ),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        for (const sig of sigs) {
+          if (!isValidSignature(sig)) {
+            return {
+              response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid transaction signature"),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+        }
+        const config = isPlainObject(arr[1]) ? arr[1] : undefined;
+
+        const results: unknown[] = new Array(sigs.length).fill(null);
+        const missingIndices: number[] = [];
+        const sources: BloodSource[] = [];
+        let maxSlot = 0;
+
+        await Promise.all(
+          sigs.map(async (sig, idx) => {
+            const [sent, svmRaw] = await Promise.all([
+              deps.seenByNode(sig as string).catch(() => null),
+              deps.readMarketJson(`/market/explorer/tx/${sig}`, 5).catch(() => null),
+            ]);
+
+            const svmTx = parseSvmTx(svmRaw);
+            if (svmTx && svmTx.slot !== null) {
+              if (svmTx.slot > maxSlot) maxSlot = svmTx.slot;
+              const errVal = svmTx.ok ? null : (svmTx.err ?? { Custom: 0 });
+              results[idx] = {
+                slot: svmTx.slot,
+                confirmations: null,
+                err: errVal,
+                status: svmTx.ok ? { Ok: null } : { Err: errVal },
+                confirmationStatus: "confirmed",
+              };
+              sources.push("blood-svm");
+              return;
+            }
+
+            if (sent && sent.slot !== undefined) {
+              if (sent.slot > maxSlot) maxSlot = sent.slot;
+              results[idx] = {
+                slot: sent.slot,
+                confirmations: null,
+                err: null,
+                status: { Ok: null },
+                confirmationStatus: "confirmed",
+              };
+              sources.push("blood-node");
+              return;
+            }
+
+            missingIndices.push(idx);
+          }),
+        );
+
+        let rpcCalls = 0;
+        if (missingIndices.length > 0) {
+          const missingSigs = missingIndices.map((idx) => sigs[idx] as string);
+          try {
+            const rpcRes = await deps.rpcCall<{
+              context?: { slot?: number };
+              value?: unknown[];
+            }>("getSignatureStatuses", missingSigs, ...(config ? [config] : []));
+            rpcCalls = 1;
+            sources.push("rpc-fallback");
+            const rpcSlot = asPosInt(rpcRes?.context?.slot);
+            if (rpcSlot !== null && rpcSlot > maxSlot) maxSlot = rpcSlot;
+            const rpcValues = Array.isArray(rpcRes?.value) ? rpcRes.value : [];
+            for (let i = 0; i < missingIndices.length; i++) {
+              results[missingIndices[i]] = rpcValues[i] ?? null;
+            }
+          } catch (err) {
+            if (sources.length === 0) {
+              const info = extractRpcErrorDetails(err);
+              return {
+                response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+                source: "rpc-fallback",
+                rpcCalls: 1,
+              };
+            }
+          }
+        }
+
+        if (maxSlot === 0) maxSlot = await currentLiveSlot();
+        return {
+          response: makeRpcResult(id, { context: { slot: maxSlot }, value: results }),
+          source: mergeBloodSources(sources),
+          rpcCalls,
+        };
+      }
+
+      // 11. getBalance (Hybrid Local Account-State: Blood SVM -> LRU Cache -> RPC)
+      case "getBalance": {
+        const address = arr[0];
+        if (!isValidAddress(address)) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid Solana address"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        const svmBal = parseSvmBalance(
+          await deps.readMarketJson(`/market/rpc/balance/${address}`, 1).catch(() => null),
+        );
+        if (svmBal && svmBal.known && svmBal.sure && !svmBal.stale) {
+          deps.cache.setBalance(address, svmBal.slot, svmBal.lamports, now());
+          return {
+            response: makeRpcResult(id, {
+              context: { slot: svmBal.slot },
+              value: svmBal.lamports,
+            }),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        const cached = deps.cache.getBalance(address, now());
+        if (cached) {
+          return {
+            response: makeRpcResult(id, {
+              context: { slot: cached.slot },
+              value: cached.lamports,
+            }),
+            source: "blood-hybrid-cache",
+            rpcCalls: 0,
+          };
+        }
+
+        try {
+          const rpcRes = await deps.rpcCall<{ context?: { slot?: number }; value?: number }>(
+            "getBalance",
+            ...arr,
+          );
+          const slot = asNonNegInt(rpcRes?.context?.slot) ?? (await currentLiveSlot());
+          const lamports = asNonNegInt(rpcRes?.value) ?? 0;
+          deps.cache.setBalance(address, slot, lamports, now());
+          return {
+            response: makeRpcResult(id, { context: { slot }, value: lamports }),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 12a. getAccountInfo (Hybrid Local Account-State)
+      case "getAccountInfo": {
+        const address = arr[0];
+        if (!isValidAddress(address)) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid Solana address"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        const config = isPlainObject(arr[1]) ? arr[1] : {};
+        const encoding = config.encoding;
+        const canUseBase64FastPath = encoding === undefined || encoding === "base64";
+        const dataSlice = parseDataSlice(config);
+
+        if (canUseBase64FastPath) {
+          const svmAcc = parseSvmAccount(
+            await deps.readMarketJson(`/market/rpc/account/${address}`, 1).catch(() => null),
+          );
+          if (svmAcc && svmAcc.known && svmAcc.sure && !svmAcc.stale) {
+            const fullValue = svmAcc.account ? toRpcAccountValue(svmAcc.account) : null;
+            deps.cache.setAccount(address, svmAcc.slot, fullValue, now());
+            return {
+              response: makeRpcResult(id, {
+                context: { slot: svmAcc.slot },
+                value: fullValue ? toRpcAccountValue(fullValue, dataSlice) : null,
+              }),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+
+          const cached = deps.cache.getAccount(address, now());
+          if (cached) {
+            return {
+              response: makeRpcResult(id, {
+                context: { slot: cached.slot },
+                value: cached.value ? toRpcAccountValue(cached.value, dataSlice) : null,
+              }),
+              source: "blood-hybrid-cache",
+              rpcCalls: 0,
+            };
+          }
+        }
+
+        try {
+          const rpcRes = await deps.rpcCall<{ context?: { slot?: number }; value?: unknown }>(
+            "getAccountInfo",
+            ...arr,
+          );
+          if (canUseBase64FastPath && !dataSlice) {
+            const slot = asNonNegInt(rpcRes?.context?.slot) ?? (await currentLiveSlot());
+            const normalized =
+              rpcRes?.value === null ? null : normalizeUpstreamAccountValue(rpcRes?.value);
+            if (rpcRes?.value === null || normalized !== null) {
+              deps.cache.setAccount(address, slot, normalized, now());
+            }
+          }
+          return { response: makeRpcResult(id, rpcRes), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 12b. getMultipleAccounts (Hybrid Local Account-State + single batched RPC fill)
+      case "getMultipleAccounts": {
+        const keys = arr[0];
+        if (!Array.isArray(keys) || keys.length > 100) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "params[0] must be an array of up to 100 Solana addresses",
+            ),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        for (const key of keys) {
+          if (!isValidAddress(key)) {
+            return {
+              response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid Solana address in list"),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+        }
+
+        if (keys.length === 0) {
+          const slot = await currentLiveSlot();
+          return {
+            response: makeRpcResult(id, { context: { slot }, value: [] }),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        const config = isPlainObject(arr[1]) ? arr[1] : {};
+        const encoding = config.encoding;
+        const canUseBase64FastPath = encoding === undefined || encoding === "base64";
+        const dataSlice = parseDataSlice(config);
+
+        if (!canUseBase64FastPath) {
+          try {
+            const rpcRes = await deps.rpcCall<unknown>("getMultipleAccounts", ...arr);
+            return { response: makeRpcResult(id, rpcRes), source: "rpc-fallback", rpcCalls: 1 };
+          } catch (err) {
+            const info = extractRpcErrorDetails(err);
+            return {
+              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+              source: "rpc-fallback",
+              rpcCalls: 1,
+            };
+          }
+        }
+
+        const values: (RpcAccountValue | null)[] = new Array(keys.length).fill(null);
+        const missingIndices: number[] = [];
+        const sources: BloodSource[] = [];
+        let maxSlot = 0;
+
+        await Promise.all(
+          keys.map(async (addr, idx) => {
+            const address = addr as string;
+            const svmAcc = parseSvmAccount(
+              await deps.readMarketJson(`/market/rpc/account/${address}`, 1).catch(() => null),
+            );
+            if (svmAcc && svmAcc.known && svmAcc.sure && !svmAcc.stale) {
+              if (svmAcc.slot > maxSlot) maxSlot = svmAcc.slot;
+              const fullValue = svmAcc.account ? toRpcAccountValue(svmAcc.account) : null;
+              deps.cache.setAccount(address, svmAcc.slot, fullValue, now());
+              values[idx] = fullValue ? toRpcAccountValue(fullValue, dataSlice) : null;
+              sources.push("blood-svm");
+              return;
+            }
+
+            const cached = deps.cache.getAccount(address, now());
+            if (cached) {
+              if (cached.slot > maxSlot) maxSlot = cached.slot;
+              values[idx] = cached.value ? toRpcAccountValue(cached.value, dataSlice) : null;
+              sources.push("blood-hybrid-cache");
+              return;
+            }
+
+            missingIndices.push(idx);
+          }),
+        );
+
+        let rpcCalls = 0;
+        if (missingIndices.length > 0) {
+          const missingKeys = missingIndices.map((idx) => keys[idx] as string);
+          try {
+            const rpcCfg: Raw = { ...config, encoding: "base64" };
+            const rpcRes = await deps.rpcCall<{
+              context?: { slot?: number };
+              value?: unknown[];
+            }>("getMultipleAccounts", missingKeys, rpcCfg);
+            rpcCalls = 1;
+            sources.push("rpc-fallback");
+            const rpcSlot = asNonNegInt(rpcRes?.context?.slot) ?? 0;
+            if (rpcSlot > maxSlot) maxSlot = rpcSlot;
+            const rpcVals = Array.isArray(rpcRes?.value) ? rpcRes.value : [];
+            for (let i = 0; i < missingIndices.length; i++) {
+              const idx = missingIndices[i];
+              const address = keys[idx] as string;
+              const rawVal = rpcVals[i] ?? null;
+              const normalized = rawVal === null ? null : normalizeUpstreamAccountValue(rawVal);
+              if (!dataSlice && (rawVal === null || normalized !== null)) {
+                deps.cache.setAccount(address, rpcSlot, normalized, now());
+              }
+              values[idx] = normalized;
+            }
+          } catch (err) {
+            const info = extractRpcErrorDetails(err);
+            return {
+              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+              source: "rpc-fallback",
+              rpcCalls: 1,
+            };
+          }
+        }
+
+        if (maxSlot === 0) maxSlot = await currentLiveSlot();
+        return {
+          response: makeRpcResult(id, { context: { slot: maxSlot }, value: values }),
+          source: mergeBloodSources(sources),
+          rpcCalls,
+        };
+      }
+
+      // 13. getTokenAccountsByOwner (Blood SVM /market/rpc/tokens/<owner> + RPC fallback)
+      case "getTokenAccountsByOwner": {
+        const owner = arr[0];
+        const filterRaw = arr[1];
+        if (!isValidAddress(owner) || !isPlainObject(filterRaw)) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "Expected [ownerAddress, { mint } | { programId }, config?]",
+            ),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        const mintFilter = filterRaw.mint !== undefined ? filterRaw.mint : undefined;
+        const programFilter = filterRaw.programId !== undefined ? filterRaw.programId : undefined;
+        if ((mintFilter === undefined && programFilter === undefined) || (mintFilter !== undefined && programFilter !== undefined)) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "Filter must specify exactly one of mint or programId",
+            ),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        if (mintFilter !== undefined && !isValidAddress(mintFilter)) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid mint filter address"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        if (programFilter !== undefined && !isValidAddress(programFilter)) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid programId filter address"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        const config = isPlainObject(arr[2]) ? arr[2] : {};
+        const bloodOnly = config.bloodOnly === true;
+        const encoding =
+          config.encoding === "jsonParsed"
+            ? "jsonParsed"
+            : config.encoding === undefined || config.encoding === "base64"
+              ? "base64"
+              : null;
+
+        const svmTokens =
+          encoding !== null
+            ? parseSvmTokens(
+                await deps.readMarketJson(`/market/rpc/tokens/${owner}`, 2).catch(() => null),
+                owner,
+              )
+            : null;
+
+        if (svmTokens && encoding !== null) {
+          const formatted = formatTokenAccountsByOwner(
+            svmTokens,
+            {
+              mint: mintFilter as string | undefined,
+              programId: programFilter as string | undefined,
+            },
+            encoding,
+          );
+          if (formatted.value.length > 0 || bloodOnly) {
+            return {
+              response: makeRpcResult(id, formatted),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+        }
+
+        try {
+          const rpcRes = await deps.rpcCall<unknown>("getTokenAccountsByOwner", ...arr);
+          return { response: makeRpcResult(id, rpcRes), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          if (svmTokens && encoding !== null) {
+            return {
+              response: makeRpcResult(
+                id,
+                formatTokenAccountsByOwner(
+                  svmTokens,
+                  {
+                    mint: mintFilter as string | undefined,
+                    programId: programFilter as string | undefined,
+                  },
+                  encoding,
+                ),
+              ),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 14. getBlock (Blood SVM /market/explorer/block/<slot> FIRST -> 0 RPC)
+      case "getBlock": {
+        const slot = asNonNegInt(arr[0]);
+        if (slot === null) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "slot must be a non-negative integer"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        const config = isPlainObject(arr[1]) ? arr[1] : {};
+        const encoding = config.encoding;
+        const rawTxDetails = config.transactionDetails;
+        const txDetails: "full" | "signatures" | "accounts" | "none" =
+          rawTxDetails === "none" ||
+          rawTxDetails === "signatures" ||
+          rawTxDetails === "accounts" ||
+          rawTxDetails === "full"
+            ? rawTxDetails
+            : "full";
+        const wantsBinaryEncoding =
+          encoding === "base64" || encoding === "base58" || encoding === "base64+zstd";
+
+        if (!wantsBinaryEncoding || config.bloodOnly === true) {
+          const [svmRaw, liveRaw] = await Promise.all([
+            deps.readMarketJson(`/market/explorer/block/${slot}`, 5).catch(() => null),
+            deps.readNodeLive().catch(() => null),
+          ]);
+          const parsed = parseSvmBlock(slot, svmRaw, liveRaw);
+          if (parsed) {
+            return {
+              response: makeRpcResult(id, formatSvmBlockAsRpc(parsed, txDetails)),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+        }
+
+        try {
+          const rpcBlock = await deps.rpcCall<unknown>("getBlock", ...arr);
+          return { response: makeRpcResult(id, rpcBlock), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 15. getTransaction (Blood SVM /market/explorer/tx/<sig> FIRST -> 0 RPC)
+      case "getTransaction": {
+        const sig = arr[0];
+        if (!isValidSignature(sig)) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid transaction signature"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        const config = isPlainObject(arr[1]) ? arr[1] : {};
+        const encoding = config.encoding;
+        const wantsRawOrFullRpc =
+          config.fullMeta === true ||
+          encoding === "base64" ||
+          encoding === "base58" ||
+          encoding === "base64+zstd";
+
+        if (!wantsRawOrFullRpc || config.bloodOnly === true) {
+          const svmRaw = await deps.readMarketJson(`/market/explorer/tx/${sig}`, 10).catch(() => null);
+          const parsed = parseSvmTx(svmRaw);
+          if (parsed) {
+            return {
+              response: makeRpcResult(id, formatSvmTxAsRpc(parsed)),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+        }
+
+        try {
+          const rpcTx = await deps.rpcCall<unknown>("getTransaction", ...arr);
+          return { response: makeRpcResult(id, rpcTx), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 16. getAsset (Metaplex / Helius DAS Standard — 0 RPC for tracked coins!)
+      case "getAsset": {
+        const mint = extractAddressParam(params, ["id", "mint", "address"]);
+        if (!mint) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Expected { id: <mint> } or [<mint>]"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        const svmAsset = parseSvmAsset(
+          await deps.readMarketJson(`/market/rpc/asset/${mint}`, 5).catch(() => null),
+          mint,
+        );
+
+        if (svmAsset && svmAsset.found) {
+          // Only invoke readAbout when off-chain URI or metadata is present so tracked coins stay 0 RPC.
+          const about = svmAsset.uri
+            ? await deps.readAbout(mint).catch(() => null)
+            : null;
+          return {
+            response: makeRpcResult(id, formatDasAsset(svmAsset, about)),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        // Untracked mint fallback: read on-chain mint account + metadata.
+        try {
+          const [accRes, about] = await Promise.all([
+            deps.rpcCall<{ context?: { slot?: number }; value?: unknown }>(
+              "getAccountInfo",
+              mint,
+              { encoding: "base64", commitment: "confirmed" },
+            ),
+            deps.readAbout(mint).catch(() => null),
+          ]);
+          const acc = normalizeUpstreamAccountValue(accRes?.value);
+          if (!acc) {
+            return {
+              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Asset not found"),
+              source: "rpc-fallback",
+              rpcCalls: 1,
+            };
+          }
+          const decodedMint = decodeSplMintAccount(Buffer.from(acc.data[0], "base64"), acc.owner);
+          if (!decodedMint) {
+            return {
+              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Account is not a valid SPL mint"),
+              source: "rpc-fallback",
+              rpcCalls: 1,
+            };
+          }
+          const fallbackAsset: SvmAssetResponse = {
+            slot: asNonNegInt(accRes?.context?.slot) ?? 0,
+            found: true,
+            id: mint,
+            name: about?.name || short(mint, 4),
+            symbol: about?.symbol || short(mint, 4),
+            uri: "",
+            decimals: decodedMint.decimals,
+            supply: Number(decodedMint.supply) / 10 ** decodedMint.decimals,
+            priceUsd: null,
+            marketCapUsd: null,
+            holders: null,
+            creator: null,
+            tokenProgram: decodedMint.tokenProgram,
+            mintAuthority: decodedMint.mintAuthority,
+            freezeAuthority: decodedMint.freezeAuthority,
+            curve: null,
+            pool: null,
+            bonded: false,
+            whole: false,
+            extensions: [],
+          };
+          return {
+            response: makeRpcResult(id, formatDasAsset(fallbackAsset, about)),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 17. getAssetsByOwner (DAS Standard — 0 RPC via Blood SVM /market/rpc/tokens/<owner>)
+      case "getAssetsByOwner": {
+        const owner = extractAddressParam(params, ["ownerAddress", "owner", "address"]);
+        if (!owner) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "Expected { ownerAddress: <wallet>, page?, limit? } or [<wallet>]",
+            ),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        const optObj: Raw = obj ?? (isPlainObject(arr[0]) ? arr[0] : isPlainObject(arr[1]) ? arr[1] : {});
+        const page = asPosInt(optObj.page) ?? 1;
+        const limit = asPosInt(optObj.limit) ?? 100;
+
+        const svmTokens = parseSvmTokens(
+          await deps.readMarketJson(`/market/rpc/tokens/${owner}`, 2).catch(() => null),
+          owner,
+        );
+        if (svmTokens) {
+          return {
+            response: makeRpcResult(id, formatDasAssetsByOwner(svmTokens, page, limit)),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        // Fallback if Blood SVM is temporarily offline during restart.
+        try {
+          const rpcRes = await deps.rpcCall<{
+            context?: { slot?: number };
+            value?: {
+              pubkey?: string;
+              account?: {
+                owner?: string;
+                data?: {
+                  parsed?: {
+                    info?: {
+                      mint?: string;
+                      tokenAmount?: { amount?: string; decimals?: number; uiAmount?: number };
+                    };
+                  };
+                };
+              };
+            }[];
+          }>(
+            "getTokenAccountsByOwner",
+            owner,
+            { programId: TOKEN_PROGRAM_ID },
+            { encoding: "jsonParsed", commitment: "confirmed" },
+          );
+          const slot = asNonNegInt(rpcRes?.context?.slot) ?? 0;
+          const rows = Array.isArray(rpcRes?.value) ? rpcRes.value : [];
+          const holdings: SvmTokenHolding[] = [];
+          for (const row of rows) {
+            const info = row?.account?.data?.parsed?.info;
+            if (!info || !isValidAddress(info.mint)) continue;
+            const amountRaw = typeof info.tokenAmount?.amount === "string" ? info.tokenAmount.amount : "0";
+            if (amountRaw === "0") continue;
+            const decimals = asNonNegInt(info.tokenAmount?.decimals) ?? 6;
+            const uiAmount = asFiniteNonNeg(info.tokenAmount?.uiAmount) ?? Number(amountRaw) / 10 ** decimals;
+            holdings.push({
+              mint: info.mint,
+              symbol: short(info.mint, 4),
+              name: short(info.mint, 4),
+              amountRaw,
+              decimals,
+              uiAmount,
+              priceUsd: null,
+              valueUsd: null,
+              tokenProgram:
+                row.account?.owner === TOKEN_2022_PROGRAM_ID
+                  ? TOKEN_2022_PROGRAM_ID
+                  : TOKEN_PROGRAM_ID,
+              pubkey: isValidAddress(row.pubkey) ? row.pubkey : null,
+            });
+          }
+          return {
+            response: makeRpcResult(
+              id,
+              formatDasAssetsByOwner({ slot, owner, tokens: holdings }, page, limit),
+            ),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
+      // 18a. blood_getPriorityFees (0 RPC)
+      case "blood_getPriorityFees": {
+        const maybeAccount = extractAddressParam(params, ["account", "address"]);
+        const hadParam =
+          (Array.isArray(params) && params.length > 0 && params[0] !== undefined) ||
+          (obj !== null && (obj.account !== undefined || obj.address !== undefined));
+        if (hadParam && !maybeAccount) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid account address"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        const path = maybeAccount ? `/market/rpc/fees/${maybeAccount}` : "/market/rpc/fees";
+        const fees = parseSvmFees(await deps.readMarketJson(path, 1).catch(() => null));
+        if (!fees) {
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood SVM priority fee oracle unavailable"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        return {
+          response: makeRpcResult(id, toFeesOracleResponse(fees, "blood-svm")),
+          source: "blood-svm",
+          rpcCalls: 0,
+        };
+      }
+
+      // 18b. blood_getExplorerOverview (0 RPC)
+      case "blood_getExplorerOverview": {
+        const [svmRaw, stateRaw, liveRaw] = await Promise.all([
+          deps.readMarketJson("/market/explorer/overview", 2).catch(() => null),
+          deps.readMarketJson("/market/state", 2).catch(() => null),
+          deps.readNodeLive().catch(() => null),
+        ]);
+        if (!svmRaw && !stateRaw && !liveRaw) {
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood Explorer overview unavailable"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        const overview: ExplorerOverviewData = parseSvmOverview(svmRaw, liveRaw, stateRaw);
+        return {
+          response: makeRpcResult(id, overview),
+          source: svmRaw ? "blood-svm" : "blood-node",
+          rpcCalls: 0,
+        };
+      }
+
+      // 18c. blood_getFundingAncestry (0 RPC)
+      case "blood_getFundingAncestry": {
+        const wallet = extractAddressParam(params, ["address", "wallet"]);
+        if (!wallet) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Expected [<wallet>] or { address: <wallet> }"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        const svmRaw = await deps.readMarketJson(`/market/explorer/address/${wallet}`, 5).catch(() => null);
+        const parsed = parseSvmAddress(wallet, svmRaw);
+        if (!parsed) {
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood SVM funding ancestry unavailable"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        return {
+          response: makeRpcResult(id, formatFundingAncestry(parsed)),
+          source: "blood-svm",
+          rpcCalls: 0,
+        };
+      }
+
+      // 18d. blood_getTerminalSpoofs (0 RPC)
+      case "blood_getTerminalSpoofs": {
+        const wallet = extractAddressParam(params, ["address", "wallet"]);
+        if (!wallet) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Expected [<wallet>] or { address: <wallet> }"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        const svmRaw = await deps.readMarketJson(`/market/explorer/address/${wallet}`, 5).catch(() => null);
+        const parsed = parseSvmAddress(wallet, svmRaw);
+        if (!parsed) {
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood SVM terminal telemetry unavailable"),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+        return {
+          response: makeRpcResult(id, formatTerminalSpoofs(parsed)),
+          source: "blood-svm",
+          rpcCalls: 0,
+        };
+      }
+
+      default:
+        return {
+          response: makeRpcError(id, RPC_ERR.METHOD_NOT_FOUND, `Method not found: ${method}`),
+          source: "blood-node",
+          rpcCalls: 0,
+        };
+    }
+  }
+
+  async function dispatchEnvelope(envelope: ParsedRpcEnvelope): Promise<BatchDispatchOutcome> {
+    if (!envelope.ok) {
+      return {
+        batch: false,
+        body: envelope.response,
+        source: "blood-node",
+        rpcCalls: 0,
+      };
+    }
+
+    const outcomes = await Promise.all(
+      envelope.items.map(async (item): Promise<DispatchOutcome> => {
+        if (!item.ok) {
+          return { response: item.response, source: "blood-node", rpcCalls: 0 };
+        }
+        return dispatchSingle(item.request);
+      }),
+    );
+
+    const sources = outcomes.map((o) => o.source);
+    const rpcCalls = outcomes.reduce((sum, o) => sum + o.rpcCalls, 0);
+    const responses = outcomes.map((o) => o.response);
+
+    return {
+      batch: envelope.batch,
+      body: envelope.batch ? responses : responses[0],
+      source: mergeBloodSources(sources),
+      rpcCalls,
+    };
+  }
+
+  return { dispatchSingle, dispatchEnvelope };
+}

@@ -219,7 +219,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
             if watch.ask(token, now) is .Some(letter) { c.outbox.push(letter) }
             pages.live = render_live(mut c, l, now)
             pages.coins = render_coins(l.coins, now)
-            desk.sweep(mut poll, now)
+            desk.sweep(mut poll, mut l.courier, now)
         } else if seconds >= 5 {
             seconds = 0
             pages.nodes = render_nodes(c, now)
@@ -230,6 +230,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         l.courier.tick(c.roster, watch.now())
         deliver(courier, mut l.courier.outbox)
         desk.tell(mut l.pipe, mut poll)
+        if !desk.ws_clients.is_empty() { desk.notify_blocks(mut l, mut poll) }
     }
 }
 

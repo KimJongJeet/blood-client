@@ -5,7 +5,7 @@ import Link from "next/link";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { SolMark } from "@/components/icons/BrandIcons";
-import { SpoofedTerminalMark, TerminalGlyph, TerminalOriginMark } from "@/components/icons/TerminalIcons";
+import { SpoofedTerminalMark, SpoofMaskMark, TerminalGlyph, TerminalOriginMark } from "@/components/icons/TerminalIcons";
 import { Price } from "@/components/market/parts";
 import {
   type ExplorerBalanceDelta,
@@ -210,13 +210,19 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
         label: "Terminal",
         value: originDesc ? (
           <span className="inline-flex max-w-full items-center gap-1.5 text-[16px] sm:text-[18px]">
-            <TerminalOriginMark
-              origin={data.origin}
-              masked={data.masked}
-              maskKind={data.maskKind}
-              size={15}
-              showSpoofGlyph={originDesc.isMasked}
-            />
+            {originDesc.isMasked ? (
+              <>
+                <SpoofMaskMark size={17} animate />
+                <TerminalGlyph code={originDesc.real.code} masked size={17} />
+              </>
+            ) : (
+              <TerminalOriginMark
+                origin={data.origin}
+                masked={data.masked}
+                maskKind={data.maskKind}
+                size={17}
+              />
+            )}
             <span className="truncate" style={{ color: originDesc.real.color }}>
               {originDesc.real.name}
             </span>
@@ -224,11 +230,18 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
         ) : (
           <span className="text-white/50">Direct</span>
         ),
-        sub: originDesc
-          ? originDesc.isMasked && originDesc.masked
-            ? `Spoofed ${originDesc.masked.shortName}`
-            : originDesc.proof
-          : "No terminal fingerprint",
+        sub: originDesc ? (
+          originDesc.isMasked && originDesc.masked ? (
+            <span className="inline-flex max-w-full items-center gap-1 text-[#fbbf24]">
+              <SpoofedTerminalMark decoyCode={originDesc.masked.code} size={13} />
+              <span className="truncate">Faking {originDesc.masked.shortName}</span>
+            </span>
+          ) : (
+            originDesc.proof
+          )
+        ) : (
+          "No terminal fingerprint"
+        ),
       },
       {
         label: "Fee / Compute",
@@ -352,25 +365,40 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
         {isMasked && (
           <section
             aria-label="Anti-masking forensic verdict"
-            className="rounded-[10px] border border-amber-400/40 bg-amber-500/[0.09] p-3.5"
+            className="rounded-[12px] border border-[#fbbf24]/45 border-l-[4px] border-l-[#fbbf24] bg-[#fbbf24]/[0.095] px-4 py-3.5"
           >
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13.5px] font-semibold text-bone">
-              <span className="inline-flex items-center gap-1.5">
-                <TerminalGlyph code={realCode} masked size={15} />
-                <span>Real: {realMeta?.name ?? "Custom Bot"}</span>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <div className="inline-flex items-center gap-2">
+                <SpoofMaskMark size={20} animate />
+                <span className="font-mono text-[12.5px] font-bold uppercase tracking-[0.07em] text-[#fbbf24]">
+                  MASKING CAUGHT
+                </span>
+              </div>
+
+              <span aria-hidden className="hidden text-white/25 sm:inline">
+                ·
               </span>
-              <span aria-hidden className="text-white/35">
-                →
-              </span>
-              <span className="inline-flex items-center gap-1.5 text-[#fbbf24]">
-                <SpoofedTerminalMark decoyCode={data.masked} size={15} />
-                <span>Masked: {decoyMeta?.name ?? "Unknown Terminal"}</span>
-              </span>
-              <span className="ml-auto font-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-amber-200/75">
-                Anti-Masking Caught
-              </span>
+
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13.5px] font-semibold text-bone">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="font-normal text-white/60">Real:</span>
+                  <TerminalGlyph code={realCode} masked size={16} />
+                  <span style={{ color: realMeta?.color ?? "#f59e0b" }}>
+                    {realMeta?.name ?? "Custom Bot"}
+                  </span>
+                </span>
+                <span aria-hidden className="text-white/35">
+                  →
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="font-normal text-white/60">Faking:</span>
+                  <SpoofedTerminalMark decoyCode={data.masked} size={16} />
+                  <span className="text-[#fbbf24]">{decoyMeta?.name ?? "Unknown Terminal"}</span>
+                </span>
+              </div>
             </div>
-            <p className="mt-1.5 text-[12.5px] leading-relaxed text-white/80">
+
+            <p className="mt-2 text-[12.5px] leading-relaxed text-white/85">
               {maskProofShort(data.maskKind, decoyMeta?.shortName ?? "decoy")} — Blood SVM verified the real
               executing router and exposed the injected decoy signature on-chain.
             </p>

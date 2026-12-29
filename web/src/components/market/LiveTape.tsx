@@ -7,10 +7,11 @@ import { short } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
+import { summarizeWalletTerminals } from "@/lib/trade-origin";
 import { type Trade, type Trades as TradesPage, useTradesOf } from "@/lib/trades";
 import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
 import { SolMark } from "../icons/BrandIcons";
-import { TerminalOriginMark } from "../icons/TerminalIcons";
+import { SpoofMaskMark, TerminalOriginMark } from "../icons/TerminalIcons";
 import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import styles from "./market.module.css";
 import { Look, Price, useNow } from "./parts";
@@ -43,7 +44,7 @@ const SIZES: readonly [least: number, label: string][] = [
 ];
 
 const COLUMNS =
-  "grid items-center gap-x-1.5 px-2.5 grid-cols-[54px_54px_minmax(0,1fr)_26px]";
+  "grid items-center gap-x-1 px-1.5 grid-cols-[50px_50px_minmax(0,1fr)_24px]";
 
 /** Duration in ms a newly arrived trade row stays highlighted. */
 const NEW_MS = 2_500;
@@ -92,6 +93,7 @@ export function LiveTape({
 }) {
   const now = useNow();
   const [filter, setFilter] = useState<TapeFilter>("all");
+  const [maskedOnly, setMaskedOnly] = useState(false);
   const [unit, setUnit] = useState<AmountUnit>("sol");
   const [filterOpen, setFilterOpen] = useState(false);
   const [localKind, setLocalKind] = useState<Kind>(EVERY);
@@ -103,7 +105,13 @@ export function LiveTape({
 
   useEffect(() => {
     setLocalKind(EVERY);
+    setMaskedOnly(false);
   }, [mint]);
+
+  const maskedCount = useMemo(
+    () => (all ?? []).reduce((n, t) => n + (t.masked ? 1 : 0), 0),
+    [all],
+  );
 
   const activeWho = who ?? null;
   const activeKind = kind ?? localKind;
@@ -183,15 +191,16 @@ export function LiveTape({
 
   const trades = useMemo(() => {
     if (!baseTrades) return null;
-    if (activeKind.side === "all" && activeKind.least <= 0) return baseTrades;
+    if (!maskedOnly && activeKind.side === "all" && activeKind.least <= 0) return baseTrades;
     return baseTrades.filter(
-      ({ buy, usd }) =>
+      ({ buy, masked, usd }) =>
+        (!maskedOnly || Boolean(masked)) &&
         usd >= activeKind.least &&
         (activeKind.side === "all" || buy === (activeKind.side === "buys")),
     );
-  }, [baseTrades, activeKind]);
+  }, [baseTrades, activeKind, maskedOnly]);
 
-  const scopeKey = `${mint}:${activeWho ?? activeFilter}:${activeKind.side}:${activeKind.least}`;
+  const scopeKey = `${mint}:${activeWho ?? activeFilter}:${activeKind.side}:${activeKind.least}:${maskedOnly ? "masked" : "all"}`;
   const scopeRef = useRef(scopeKey);
   const scopeChanged = scopeRef.current !== scopeKey;
 
@@ -253,6 +262,20 @@ export function LiveTape({
     return found.size ? [...found] : undefined;
   }, [activeWho, baseTrades]);
 
+  const whoTerminal = useMemo(() => {
+    if (!activeWho || !baseTrades?.length) return null;
+    const summary = summarizeWalletTerminals(baseTrades);
+    const topMask = summary.maskEvents[0] ?? null;
+    const origin = topMask?.real.code ?? summary.primary?.code ?? null;
+    if (!origin && !topMask) return null;
+    return {
+      origin,
+      masked: topMask?.decoy.code ?? null,
+      maskKind: topMask?.maskKind ?? null,
+      isMasked: Boolean(topMask),
+    };
+  }, [activeWho, baseTrades]);
+
   const whoRoles = useMemo(() => {
     if (!activeWho) return [] as WalletRoleBadge[];
     const node = nodeByAddress?.get(activeWho) ?? null;
@@ -291,39 +314,63 @@ export function LiveTape({
     return { boughtSum: bought, soldSum: sold };
   }, [rows]);
 
+  const maskFilterLabel = maskedOnly
+    ? maskedCount > 0
+      ? `Showing ${maskedCount} caught masked/spoofed ${maskedCount === 1 ? "trade" : "trades"}. Click to show all`
+      : "Showing masked/spoofed trades only. Click to show all"
+    : maskedCount > 0
+      ? `Filter to ${maskedCount} caught masked/spoofed ${maskedCount === 1 ? "trade" : "trades"}`
+      : "Filter masked/spoofed trades";
+
   const emptyMessage = activeWho
     ? !focusedTrades
       ? "Loading wallet trades."
-      : hasKindFilter
-        ? "No matching trades for this wallet."
-        : "No trades seen for this wallet."
+      : maskedOnly
+        ? hasKindFilter
+          ? "No matching masked trades for this wallet."
+          : "No masked or spoofed trades detected for this wallet."
+        : hasKindFilter
+          ? "No matching trades for this wallet."
+          : "No trades seen for this wallet."
     : activeFilter === "mine"
       ? !focusedTrades
         ? "Loading wallet trades."
-        : hasKindFilter
-          ? "No matching trades from your wallet."
-          : "No trades from your wallet yet."
+        : maskedOnly
+          ? "No masked or spoofed trades from your wallet."
+          : hasKindFilter
+            ? "No matching trades from your wallet."
+            : "No trades from your wallet yet."
       : activeFilter === "dev"
         ? !maker
           ? "Creator wallet unknown."
           : !focusedTrades
             ? "Loading creator trades."
-            : hasKindFilter
-              ? "No matching creator trades."
-              : "No creator trades seen."
+            : maskedOnly
+              ? "No masked or spoofed creator trades detected."
+              : hasKindFilter
+                ? "No matching creator trades."
+                : "No creator trades seen."
         : activeFilter === "bundlers"
           ? !safety
             ? "Checking bundlers."
-            : hasKindFilter
-              ? "No matching bundler trades."
-              : "No bundler trades seen."
+            : maskedOnly
+              ? "No masked or spoofed bundler trades detected."
+              : hasKindFilter
+                ? "No matching bundler trades."
+                : "No bundler trades seen."
           : activeFilter === "whales"
-            ? hasKindFilter
-              ? "No matching whale trades."
-              : "No $500+ trades yet."
-            : hasKindFilter
-              ? "No matching trades yet."
-              : "No trades yet.";
+            ? maskedOnly
+              ? "No masked or spoofed whale trades detected."
+              : hasKindFilter
+                ? "No matching whale trades."
+                : "No $500+ trades yet."
+            : maskedOnly
+              ? hasKindFilter
+                ? "No matching masked or spoofed trades."
+                : "No masked or spoofed trades detected yet."
+              : hasKindFilter
+                ? "No matching trades yet."
+                : "No trades yet.";
 
   return (
     <section
@@ -372,6 +419,38 @@ export function LiveTape({
         <div className="flex shrink-0 items-center gap-1">
           <button
             type="button"
+            onClick={() => setMaskedOnly((only) => !only)}
+            aria-pressed={maskedOnly}
+            aria-label={maskFilterLabel}
+            title={maskFilterLabel}
+            className={`group inline-flex h-6 shrink-0 items-center justify-center rounded-[5px] border transition-colors focus-visible:-outline-offset-2 ${
+              maskedCount > 0 ? "gap-1 px-1.5" : "w-6"
+            } ${
+              maskedOnly
+                ? "border-[#fbbf24]/70 bg-[#fbbf24]/15 text-[#fbbf24]"
+                : maskedCount > 0
+                  ? "border-[#fbbf24]/40 bg-[#fbbf24]/[0.07] text-[#fbbf24] hover:border-[#fbbf24]/70"
+                  : "border-white/10 text-white/55 hover:border-white/25 hover:text-white"
+            }`}
+          >
+            <SpoofMaskMark
+              size={14}
+              animate={maskedCount > 0 && !maskedOnly}
+              className={
+                maskedCount === 0 && !maskedOnly
+                  ? "opacity-70 transition-opacity group-hover:opacity-100"
+                  : undefined
+              }
+            />
+            {maskedCount > 0 && (
+              <span className="text-[11px] font-semibold tabular-nums leading-none text-[#fbbf24]">
+                {maskedCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setFilterOpen((open) => !open)}
             aria-expanded={filterOpen}
             aria-label={
@@ -380,7 +459,7 @@ export function LiveTape({
                 : "Toggle side and size filters"
             }
             title="Filter by side and minimum trade size"
-            className={`inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] border transition-colors focus-visible:-outline-offset-2 ${
+            className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] border transition-colors focus-visible:-outline-offset-2 ${
               hasKindFilter || filterOpen
                 ? "border-accent/60 bg-[#2b070c] text-accent hover:border-accent"
                 : "border-white/15 bg-white/[0.04] text-white/70 hover:border-white/30 hover:text-white"
@@ -394,7 +473,7 @@ export function LiveTape({
             onClick={() => setUnit((current) => (current === "sol" ? "usd" : "sol"))}
             aria-label={`Showing amounts in ${unit.toUpperCase()}. Switch to ${unit === "sol" ? "USD" : "SOL"}`}
             title={unit === "sol" ? "Showing SOL (click for USD)" : "Showing USD (click for SOL)"}
-            className="inline-flex h-[24px] w-[24px] shrink-0 items-center justify-center rounded-[5px] border border-white/15 bg-white/[0.04] text-[11px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white focus-visible:-outline-offset-2"
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] border border-white/15 bg-white/[0.04] text-[11px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white focus-visible:-outline-offset-2"
           >
             {unit === "sol" ? <SolMark size={12} /> : "$"}
           </button>
@@ -466,13 +545,32 @@ export function LiveTape({
 
       {/* Compact single-row in-place wallet filter strip (hairline chip, zero solid-CTA competition) */}
       {activeWho && (
-        <div className="flex h-[30px] shrink-0 items-center justify-between gap-1.5 border-b border-white/10 bg-white/[0.03] px-2 text-[11px] tabular-nums">
+        <div
+          className={`flex h-[30px] shrink-0 items-center justify-between gap-1.5 border-b border-white/10 px-2 text-[11px] tabular-nums ${
+            whoTerminal?.isMasked
+              ? "bg-[#fbbf24]/[0.06] shadow-[inset_3px_0_0_#fbbf24]"
+              : "bg-white/[0.03]"
+          }`}
+        >
           <div className="flex min-w-0 items-center gap-1.5">
             <WalletTrigger
               address={activeWho}
               feedMarks={whoFeedMarks}
+              tradeOrigin={whoTerminal?.origin}
+              tradeMasked={whoTerminal?.masked}
+              tradeMaskKind={whoTerminal?.maskKind}
               className="inline-flex shrink-0 items-center gap-1"
             >
+              {whoTerminal && (
+                <TerminalOriginMark
+                  origin={whoTerminal.origin}
+                  masked={whoTerminal.masked}
+                  maskKind={whoTerminal.maskKind}
+                  size={14}
+                  showSpoofGlyph={whoTerminal.isMasked}
+                  disableTooltip
+                />
+              )}
               <button
                 type="button"
                 onClick={() => onWho?.(null)}
@@ -521,7 +619,7 @@ export function LiveTape({
             <span className="text-right">USD</span>
           )}
           <span className="text-right">{supply ? "MC" : "Price"}</span>
-          <span className="pl-2.5">Trader</span>
+          <span className="pl-2">Trader</span>
           <span className="text-right">Age</span>
 
           {waiting > 0 && (
@@ -580,7 +678,7 @@ export function LiveTape({
                 >
                   <span>-</span>
                   <span className="text-right">-</span>
-                  <span className="pl-1">-</span>
+                  <span className="pl-2">-</span>
                   <span className="text-right">-</span>
                 </li>
               ))}
@@ -649,7 +747,7 @@ const TapeRow = memo(function TapeRow({
   return (
     <li
       className={`relative border-b border-white/[0.06] ${fresh ? styles.fresh : ""} ${
-        isMaskedRow ? "bg-amber-400/[0.035] shadow-[inset_2px_0_0_rgba(251,191,36,0.75)]" : ""
+        isMaskedRow ? "bg-[#fbbf24]/[0.08] shadow-[inset_3px_0_0_#fbbf24]" : ""
       }`}
       style={
         {
@@ -663,7 +761,9 @@ const TapeRow = memo(function TapeRow({
         style={{ width: `${wide}%` }}
       />
       <div
-        className={`${COLUMNS} relative h-[29px] text-[12.5px] tabular-nums transition-colors hover:bg-white/[0.06]`}
+        className={`${COLUMNS} relative h-[29px] text-[12.5px] tabular-nums transition-colors ${
+          isMaskedRow ? "hover:bg-[#fbbf24]/[0.07]" : "hover:bg-white/[0.06]"
+        }`}
       >
         <span className={`truncate text-right font-semibold ${tone}`}>
           <span className="sr-only">{buy ? "Buy" : "Sell"} </span>
@@ -679,27 +779,28 @@ const TapeRow = memo(function TapeRow({
           tradeOrigin={origin}
           tradeMasked={masked}
           tradeMaskKind={maskKind}
-          className="flex min-w-0 items-center gap-1.5 pl-2.5"
+          className="flex min-w-0 items-center gap-1 overflow-hidden pl-2"
         >
+          <TerminalOriginMark
+            origin={origin}
+            masked={masked}
+            maskKind={maskKind}
+            size={15}
+            showSpoofGlyph={isMaskedRow}
+            disableTooltip
+          />
           <button
             type="button"
             onClick={() => onPickTrader(trader)}
             aria-label={
               picked ? `Clear trade filter for ${trader}` : `Filter trades by ${trader}`
             }
-            className={`min-w-0 truncate rounded-[4px] py-0.5 text-left font-mono text-[11.5px] transition-colors hover:underline focus-visible:-outline-offset-2 ${
+            className={`min-w-0 truncate rounded-[4px] py-0.5 text-left font-mono text-[11.5px] tracking-[-0.015em] transition-colors hover:underline focus-visible:-outline-offset-2 ${
               picked ? "font-semibold text-accent hover:text-white" : "text-white/80 hover:text-white"
             }`}
           >
             {short(trader, 3)}
           </button>
-          <TerminalOriginMark
-            origin={origin}
-            masked={masked}
-            maskKind={maskKind}
-            size={13}
-            showSpoofGlyph={isMaskedRow}
-          />
           {roles.length > 0 && <WalletRoleIcons roles={roles} max={2} size={13} />}
         </WalletTrigger>
         <span

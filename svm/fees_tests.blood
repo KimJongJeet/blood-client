@@ -1,0 +1,272 @@
+/// Unit tests for Blood SVM's zero-RPC live Priority Fee Oracle (`svm/fees.blood`).
+namespace svm
+
+priv fn cb_limit_data(units: u32) -> Vec<u8> {
+    let d = Vec.zeroed_u8(5)
+    d[0] = 2
+    d.put_u32_le(1, units)
+    d
+}
+
+priv fn cb_price_data(micro_lamports: u64) -> Vec<u8> {
+    let d = Vec.zeroed_u8(9)
+    d[0] = 3
+    d.put_u64_le(1, micro_lamports)
+    d
+}
+
+/// Builds a legacy (`versioned == false`) or v0 (`versioned == true`) Solana transaction with explicit
+/// writable non-signers, readonly non-signers, and instructions `(program_idx, account_idxs, data)`.
+priv fn build_fee_tx(
+    versioned: bool,
+    signers: [Key],
+    writable_others: [Key],
+    readonly_others: [Key],
+    ixs: [(u8, Vec<u8>, Vec<u8>)],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let sig_count = signers.len()
+    out.push_byte(sig_count.to_u8())
+    for _ in 0..sig_count {
+        for _ in 0..64 { out.push_byte(0x21) }
+    }
+    if versioned { out.push_byte(0x80) }
+    out.push_byte(sig_count.to_u8())
+    out.push_byte(0)
+    out.push_byte(readonly_others.len().to_u8())
+    let total_keys = signers.len() + writable_others.len() + readonly_others.len()
+    out.push_byte(total_keys.to_u8())
+    for k in signers { out.push_bytes(k.bytes) }
+    for k in writable_others { out.push_bytes(k.bytes) }
+    for k in readonly_others { out.push_bytes(k.bytes) }
+    for _ in 0..32 { out.push_byte(0xcc) }
+    out.push_byte(ixs.len().to_u8())
+    for i in 0..ixs.len() {
+        out.push_byte(ixs[i].0)
+        out.push_byte(ixs[i].1.len().to_u8())
+        out.push_bytes(ixs[i].1)
+        out.push_byte(ixs[i].2.len().to_u8())
+        out.push_bytes(ixs[i].2)
+    }
+    if versioned { out.push_byte(0) } // 0 address lookup tables
+    out.into_vec()
+}
+
+/// Builds a youngest (`kind == 2`, `0x81` prefix) Solana transaction with a priority fee in `terms.tip`.
+priv fn build_v2_fee_tx(payer: Key, dest: Key, tip: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte(0x81)
+    out.push_byte(1) // signers
+    out.push_byte(0) // read_signed
+    out.push_byte(1) // read_other (SYSTEM)
+    // settings: bit0=1, bit1=1 (tip present), bit2=1 (units present), bit3=1 (loaded present) -> 0x0f
+    out.push_u32_le(0x0f)
+    for _ in 0..32 { out.push_byte(0xdd) }
+    out.push_byte(1) // 1 instruction
+    out.push_byte(3) // 3 accounts: payer (w), dest (w), SYSTEM (ro)
+    out.push_bytes(payer.bytes)
+    out.push_bytes(dest.bytes)
+    out.push_bytes(SYSTEM.bytes)
+    out.push_u64_le(tip)
+    out.push_u32_le(200_000)
+    out.push_u32_le(1_000_000)
+    // Instruction header: program=2 (SYSTEM), accounts=2, length=12
+    out.push_byte(2)
+    out.push_byte(2)
+    out.push_u16_le(12)
+    // Instruction body: accounts [0, 1] + transfer data
+    out.push_byte(0)
+    out.push_byte(1)
+    out.push_bytes(sys_transfer_data(1_000_000))
+    // Signature tail (1 signer = 64 bytes)
+    for _ in 0..64 { out.push_byte(0x33) }
+    out.into_vec()
+}
+
+test "extract_priority_fee decodes legacy, v0, and v2 transactions and ignores malformed or zero-tip txs" {
+    let payer = synth_key(1, 0xf1)
+    let target = synth_key(2, 0xf1)
+
+    // 1. Legacy tx with SetComputeUnitLimit + SetComputeUnitPrice(250_000).
+    let raw_legacy = build_fee_tx(
+        false,
+        [payer],
+        [target],
+        [COMPUTE_BUDGET, SYSTEM],
+        [
+            (2, [], cb_limit_data(150_000)),
+            (2, [], cb_price_data(250_000)),
+            (3, [0, 1], sys_transfer_data(1_000_000)),
+        ],
+    )
+    let .Some(t_legacy) = read_transaction(raw_legacy) else { assert false; return }
+    assert t_legacy.kind == 0
+    assert extract_priority_fee(t_legacy, raw_legacy, t_legacy.keys) == 250_000
+
+    // 2. Versioned v0 tx with SetComputeUnitPrice(750_000).
+    let raw_v0 = build_fee_tx(
+        true,
+        [payer],
+        [target],
+        [COMPUTE_BUDGET, SYSTEM],
+        [
+            (2, [], cb_price_data(750_000)),
+            (3, [0, 1], sys_transfer_data(2_000_000)),
+        ],
+    )
+    let .Some(t_v0) = read_transaction(raw_v0) else { assert false; return }
+    assert t_v0.kind == 1
+    assert extract_priority_fee(t_v0, raw_v0, t_v0.keys) == 750_000
+
+    // 3. Youngest v2 tx with terms.tip = 1_250_000.
+    let raw_v2 = build_v2_fee_tx(payer, target, 1_250_000)
+    let .Some(t_v2) = read_transaction(raw_v2) else { assert false; return }
+    assert t_v2.kind == 2
+    assert extract_priority_fee(t_v2, raw_v2, t_v2.keys) == 1_250_000
+
+    // 4. Bare transfer with no ComputeBudget -> 0.
+    let raw_free = build_fee_tx(false, [payer], [target], [SYSTEM], [(2, [0, 1], sys_transfer_data(1_000_000))])
+    let .Some(t_free) = read_transaction(raw_free) else { assert false; return }
+    assert extract_priority_fee(t_free, raw_free, t_free.keys) == 0
+
+    // 5. Truncated tag=3 ComputeBudget instruction (only 5 bytes) -> 0 without trapping.
+    let short_cb: Vec<u8> = [3, 1, 2, 3, 4]
+    let raw_bad = build_fee_tx(false, [payer], [target], [COMPUTE_BUDGET], [(2, [], move short_cb)])
+    let .Some(t_bad) = read_transaction(raw_bad) else { assert false; return }
+    assert extract_priority_fee(t_bad, raw_bad, t_bad.keys) == 0
+}
+
+test "FeeOracle computes exact single-block percentiles and rolling 20-slot median tiers" {
+    let f = FeeOracle.new(std.crypto.SipKey.from_bytes([12; 16]))
+    let payer = synth_key(10, 0xf2)
+    let pool = synth_key(11, 0xf2)
+
+    // Block 1: 100 paid txs (10_000..1_000_000 step 10_000, inserted out of order) + 25 unpaid txs.
+    for i in 0u64..100 {
+        let rev = 100 - i
+        let tip = rev * 10_000
+        let raw = build_fee_tx(false, [payer], [pool], [COMPUTE_BUDGET], [(2, [], cb_price_data(tip))])
+        let .Some(tx) = read_transaction(raw) else { assert false; return }
+        f.hear_tx(tx, raw, tx.keys, tx.writable)
+    }
+    let raw_zero = build_fee_tx(false, [payer], [pool], [SYSTEM], [(2, [0, 1], sys_transfer_data(1_000_000))])
+    let .Some(tx_zero) = read_transaction(raw_zero) else { assert false; return }
+    for _ in 0..25 { f.hear_tx(tx_zero, raw_zero, tx_zero.keys, tx_zero.writable) }
+
+    f.finish_block(700_001, 1_800_100_001)
+    assert f.cur_tips.len() == 0 && f.cur_tx_count == 0 && f.cur_paid_txs == 0
+    assert f.slots.len() == 1
+    let s0 = f.slots[0]
+    assert s0.slot == 700_001 && s0.at == 1_800_100_001
+    assert s0.tx_count == 125 && s0.paid_txs == 100
+    assert s0.min == 10_000
+    assert s0.p25 == 250_000
+    assert s0.p50 == 500_000
+    assert s0.p75 == 750_000
+    assert s0.p90 == 900_000
+    assert s0.p99 == 990_000
+    assert s0.max == 1_000_000
+
+    // Add an empty unpaid block and a spike block, then verify rolling median ignores unpaid block and resists spike.
+    f.finish_block(700_002, 1_800_100_002)
+    let raw_med = build_fee_tx(false, [payer], [pool], [COMPUTE_BUDGET], [(2, [], cb_price_data(400_000))])
+    let .Some(tx_med) = read_transaction(raw_med) else { assert false; return }
+    f.hear_tx(tx_med, raw_med, tx_med.keys, tx_med.writable)
+    f.finish_block(700_003, 1_800_100_003)
+
+    let raw_spike = build_fee_tx(false, [payer], [pool], [COMPUTE_BUDGET], [(2, [], cb_price_data(99_000_000))])
+    let .Some(tx_spike) = read_transaction(raw_spike) else { assert false; return }
+    f.hear_tx(tx_spike, raw_spike, tx_spike.keys, tx_spike.writable)
+    f.finish_block(700_004, 1_800_100_004)
+
+    // 3 paid slots in window: p50s are [400_000, 500_000, 99_000_000] -> median is 500_000!
+    let t = f.tiers(FEE_WINDOW_DEFAULT)
+    assert t.samples == 102
+    assert t.min == 10_000 && t.max == 99_000_000
+    assert t.standard == 500_000
+    assert t.min <= t.economy && t.economy <= t.standard && t.standard <= t.fast
+    assert t.fast <= t.turbo && t.turbo <= t.ultra && t.ultra <= t.max
+}
+
+test "FeeOracle tracks per-account rolling 20-tip fees, skips signers/readonly/reserved, and caps at 4 per tx" {
+    let f = FeeOracle.new(std.crypto.SipKey.from_bytes([13; 16]))
+    let signer = synth_key(1, 0xf3)
+    let a1 = synth_key(2, 0xf3)
+    let a2 = synth_key(3, 0xf3)
+    let a3 = synth_key(4, 0xf3)
+    let a4 = synth_key(5, 0xf3)
+    let a5 = synth_key(6, 0xf3)
+    let ro = synth_key(7, 0xf3)
+
+    let raw = build_fee_tx(
+        false,
+        [signer],
+        [a1, a2, a3, a4, a5],
+        [ro, COMPUTE_BUDGET, SYSTEM],
+        [(7, [], cb_price_data(55_000))],
+    )
+    let .Some(tx) = read_transaction(raw) else { assert false; return }
+    f.hear_tx(tx, raw, tx.keys, tx.writable)
+
+    assert f.account_tiers(a1).samples == 1 && f.account_tiers(a1).standard == 55_000
+    assert f.account_tiers(a2).samples == 1
+    assert f.account_tiers(a3).samples == 1
+    assert f.account_tiers(a4).samples == 1
+    // 5th writable account, signer, readonly account, and reserved programs must NOT be tracked.
+    assert f.account_tiers(a5).samples == 0
+    assert f.account_tiers(signer).samples == 0
+    assert f.account_tiers(ro).samples == 0
+    assert f.account_tiers(COMPUTE_BUDGET).samples == 0
+    assert f.account_tiers(SYSTEM).samples == 0
+
+    // Feed 25 tips (1_000..25_000) to a dedicated hot account -> circular 20-tip buffer retains 6_000..25_000.
+    let hot = synth_key(20, 0xf3)
+    for k in 1u64..26 {
+        let r = build_fee_tx(false, [signer], [hot], [COMPUTE_BUDGET], [(2, [], cb_price_data(k * 1_000))])
+        let .Some(t) = read_transaction(r) else { assert false; return }
+        f.hear_tx(t, r, t.keys, t.writable)
+    }
+    let ht = f.account_tiers(hot)
+    assert ht.samples == 20
+    assert ht.min == 6_000 && ht.max == 25_000
+    assert ht.economy == 10_000 && ht.standard == 15_000 && ht.fast == 20_000 && ht.turbo == 23_000 && ht.ultra == 25_000
+}
+
+test "FeeOracle rings wrap cleanly at FEES_SLOTS (150) and FEE_ACCOUNTS_MAX (256) keeping hot accounts resident" {
+    let f = FeeOracle.new(std.crypto.SipKey.from_bytes([14; 16]))
+    let signer = synth_key(1, 0xf4)
+    let hot_pool = synth_key(2, 0xf4)
+
+    // Push 175 blocks (FEES_SLOTS + 25) with tip = block_index * 1_000.
+    let total = FEES_SLOTS + 25
+    for b in 1u64..total + 1 {
+        let r = build_fee_tx(false, [signer], [hot_pool], [COMPUTE_BUDGET], [(2, [], cb_price_data(b * 1_000))])
+        let .Some(t) = read_transaction(r) else { assert false; return }
+        f.hear_tx(t, r, t.keys, t.writable)
+        f.finish_block(800_000 + b, 1_800_200_000 + b)
+    }
+    assert f.slots.len() == FEES_SLOTS
+    let newest = exp_ring_newest(f.slots.len(), f.slot_cursor, FEES_SLOTS)
+    assert f.slots[newest].slot == 800_000 + total
+    // Window of newest 20 slots covers b = 156..175 -> min = 156_000, max = 175_000, median = 165_000.
+    let wt = f.tiers(FEE_WINDOW_DEFAULT)
+    assert wt.samples == 20 && wt.min == 156_000 && wt.max == 175_000 && wt.standard == 165_000
+
+    // Flood 320 unique one-off cold accounts while touching hot_pool periodically; cap must stay at FEE_ACCOUNTS_MAX (256)
+    // and hot_pool must remain resident.
+    for i in 1u64..321 {
+        let cold = synth_key(100 + i, 0xf4)
+        let rc = build_fee_tx(false, [signer], [cold], [COMPUTE_BUDGET], [(2, [], cb_price_data(9_000))])
+        let .Some(tc) = read_transaction(rc) else { assert false; return }
+        f.hear_tx(tc, rc, tc.keys, tc.writable)
+        if i % 40 == 0 {
+            let rh = build_fee_tx(false, [signer], [hot_pool], [COMPUTE_BUDGET], [(2, [], cb_price_data(200_000))])
+            let .Some(th) = read_transaction(rh) else { assert false; return }
+            f.hear_tx(th, rh, th.keys, th.writable)
+            f.finish_block(800_500 + i, 1_800_201_000 + i)
+        }
+    }
+    assert f.accounts.len() == FEE_ACCOUNTS_MAX
+    assert f.account_index.len() == FEE_ACCOUNTS_MAX
+    assert f.account_tiers(hot_pool).samples == 20
+}

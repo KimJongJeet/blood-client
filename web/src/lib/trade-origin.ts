@@ -52,10 +52,10 @@ export interface TerminalMeta {
 export const TERMINAL_META: Readonly<Record<TradeOriginCode, TerminalMeta>> = {
   [ORIGIN.NONE]: { code: ORIGIN.NONE, id: "direct", name: "Direct", shortName: "Direct", color: "#94a3b8", tier: "direct" },
   [ORIGIN.BLOOD]: { code: ORIGIN.BLOOD, id: "blood", name: "Blood Client", shortName: "Blood", color: "#ff4250", tier: "terminal" },
-  [ORIGIN.AXIOM]: { code: ORIGIN.AXIOM, id: "axiom", name: "Axiom", shortName: "Axiom", color: "#e5e7eb", tier: "terminal" },
+  [ORIGIN.AXIOM]: { code: ORIGIN.AXIOM, id: "axiom", name: "Axiom", shortName: "Axiom", color: "#f8fafc", tier: "terminal" },
   [ORIGIN.PHOTON]: { code: ORIGIN.PHOTON, id: "photon", name: "Photon", shortName: "Photon", color: "#a78bfa", tier: "terminal" },
   [ORIGIN.GMGN]: { code: ORIGIN.GMGN, id: "gmgn", name: "GMGN", shortName: "GMGN", color: "#4ade80", tier: "terminal" },
-  [ORIGIN.TROJAN]: { code: ORIGIN.TROJAN, id: "trojan", name: "Trojan", shortName: "Trojan", color: "#c4b5fd", tier: "terminal" },
+  [ORIGIN.TROJAN]: { code: ORIGIN.TROJAN, id: "trojan", name: "Trojan", shortName: "Trojan", color: "#ddd6fe", tier: "terminal" },
   [ORIGIN.BULLX]: { code: ORIGIN.BULLX, id: "bullx", name: "BullX", shortName: "BullX", color: "#2dd4bf", tier: "terminal" },
   [ORIGIN.BLOOM]: { code: ORIGIN.BLOOM, id: "bloom", name: "Bloom", shortName: "Bloom", color: "#f472b6", tier: "terminal" },
   [ORIGIN.PADRE]: { code: ORIGIN.PADRE, id: "padre", name: "Padre", shortName: "Padre", color: "#fbbf24", tier: "terminal" },
@@ -66,10 +66,10 @@ export const TERMINAL_META: Readonly<Record<TradeOriginCode, TerminalMeta>> = {
   [ORIGIN.PEPEBOOST]: { code: ORIGIN.PEPEBOOST, id: "pepeboost", name: "PepeBoost", shortName: "PepeBoost", color: "#22c55e", tier: "terminal" },
   [ORIGIN.MEVX]: { code: ORIGIN.MEVX, id: "mevx", name: "MevX", shortName: "MevX", color: "#22d3ee", tier: "terminal" },
   [ORIGIN.PHANTOM]: { code: ORIGIN.PHANTOM, id: "phantom", name: "Phantom", shortName: "Phantom", color: "#ab9ff2", tier: "terminal" },
-  [ORIGIN.OKX]: { code: ORIGIN.OKX, id: "okx", name: "OKX DEX", shortName: "OKX", color: "#e5e7eb", tier: "aggregator" },
+  [ORIGIN.OKX]: { code: ORIGIN.OKX, id: "okx", name: "OKX DEX", shortName: "OKX", color: "#f1f5f9", tier: "aggregator" },
   [ORIGIN.JUPITER]: { code: ORIGIN.JUPITER, id: "jupiter", name: "Jupiter", shortName: "Jup", color: "#34d399", tier: "aggregator" },
   [ORIGIN.DFLOW]: { code: ORIGIN.DFLOW, id: "dflow", name: "DFlow", shortName: "DFlow", color: "#38bdf8", tier: "aggregator" },
-  [ORIGIN.CUSTOM_BOT]: { code: ORIGIN.CUSTOM_BOT, id: "custom-bot", name: "Custom Bot", shortName: "Bot", color: "#f59e0b", tier: "bot" },
+  [ORIGIN.CUSTOM_BOT]: { code: ORIGIN.CUSTOM_BOT, id: "custom-bot", name: "Custom Bot", shortName: "Bot", color: "#cbd5e1", tier: "bot" },
 };
 
 export function toOriginCode(value: unknown): TradeOriginCode {

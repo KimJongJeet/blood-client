@@ -5,7 +5,7 @@ import Link from "next/link";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { SolMark } from "@/components/icons/BrandIcons";
-import { SpoofedTerminalMark, TerminalGlyph, TerminalOriginMark } from "@/components/icons/TerminalIcons";
+import { SpoofedTerminalMark, SpoofMaskMark, TerminalGlyph, TerminalOriginMark } from "@/components/icons/TerminalIcons";
 import { Price } from "@/components/market/parts";
 import {
   type ExplorerAddressData,
@@ -662,8 +662,9 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
             title="Trading Terminals & Anti-Masking"
             right={
               totalMaskedTrades > 0 ? (
-                <span className="font-mono text-[12px] font-semibold tabular-nums text-[#fbbf24]">
-                  {count(totalMaskedTrades)} spoofed
+                <span className="inline-flex items-center gap-1.5 font-mono text-[12px] font-semibold tabular-nums text-[#fbbf24]">
+                  <SpoofMaskMark size={14} />
+                  <span>{count(totalMaskedTrades)} spoofed</span>
                 </span>
               ) : totalTerminalTrades > 0 ? (
                 <span className="font-mono text-[12px] tabular-nums text-white/50">
@@ -673,35 +674,54 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
             }
           >
             <div className="space-y-3.5 p-4">
-              {/* Caught Anti-Masking Spoofs (exact WalletHoverCard amber forensic callout aesthetic) */}
+              {/* Caught Anti-Masking Spoofs */}
               {data.maskEvents.length > 0 && (
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   {data.maskEvents.map((evt, idx) => {
                     const realCode = evt.real === ORIGIN.NONE ? ORIGIN.CUSTOM_BOT : evt.real;
                     const realMeta = terminalMeta(realCode);
                     const decoyMeta = terminalMeta(evt.decoy);
                     const realName = realMeta?.name ?? "Custom Bot";
-                    const decoyShort = decoyMeta?.shortName ?? "Unknown";
+                    const decoyName = decoyMeta?.name ?? "Unknown";
+                    const decoyShort = decoyMeta?.shortName ?? decoyName;
                     const proof = maskProofShort(evt.maskKind, decoyShort);
 
                     return (
                       <div
                         key={`${evt.real}-${evt.decoy}-${evt.maskKind}-${idx}`}
-                        className="rounded-[8px] border border-amber-400/35 bg-amber-500/[0.08] px-3 py-2"
+                        className="rounded-[9px] border border-[#fbbf24]/40 border-l-[3px] border-l-[#fbbf24] bg-[#fbbf24]/[0.085] px-3.5 py-2.5"
                       >
-                        <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-bone">
-                          <TerminalGlyph code={realCode} masked size={14} />
-                          <span className="truncate">Real: {realName}</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <SpoofMaskMark size={18} animate />
+                            <span className="font-mono text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#fbbf24]">
+                              MASKING CAUGHT
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-mono text-[11.5px] font-semibold tabular-nums text-[#fde68a]">
+                            {count(evt.count)} {evt.count === 1 ? "trade" : "trades"}
+                          </span>
+                        </div>
+
+                        <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] font-semibold text-bone">
+                          <span className="inline-flex min-w-0 items-center gap-1.5">
+                            <span className="font-normal text-white/55">Real:</span>
+                            <TerminalGlyph code={realCode} masked size={16} />
+                            <span className="truncate" style={{ color: realMeta?.color ?? "#f59e0b" }}>
+                              {realName}
+                            </span>
+                          </span>
                           <span aria-hidden className="text-white/35">
                             →
                           </span>
-                          <SpoofedTerminalMark decoyCode={evt.decoy} size={14} />
-                          <span className="truncate text-[#fbbf24]">Masked: {decoyShort}</span>
-                          <span className="ml-auto shrink-0 font-mono text-[11.5px] tabular-nums text-amber-200/80">
-                            ×{count(evt.count)}
+                          <span className="inline-flex min-w-0 items-center gap-1.5">
+                            <span className="font-normal text-white/55">Faking:</span>
+                            <SpoofedTerminalMark decoyCode={evt.decoy} size={16} />
+                            <span className="truncate text-[#fbbf24]">{decoyName}</span>
                           </span>
                         </div>
-                        <p className="mt-1 text-[11.5px] leading-snug text-white/75">{proof}</p>
+
+                        <p className="mt-1.5 text-[12px] leading-snug text-white/80">{proof}</p>
                       </div>
                     );
                   })}
@@ -718,16 +738,17 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                     const barColor = meta.code === ORIGIN.BLOOD ? "#d3202b" : meta.color;
 
                     return (
-                      <li key={entry.code} className="space-y-1">
-                        <div className="flex items-center justify-between gap-2 text-[12.5px]">
+                      <li key={entry.code} className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[13px]">
                           <div className="flex min-w-0 items-center gap-2">
-                            <TerminalGlyph code={entry.code} masked={entry.maskedCount > 0} size={14} />
+                            <TerminalGlyph code={entry.code} masked={entry.maskedCount > 0} size={16} />
                             <span className="truncate font-semibold" style={{ color: meta.color }}>
                               {meta.name}
                             </span>
                             {entry.maskedCount > 0 && (
-                              <span className="shrink-0 font-mono text-[11px] font-medium tabular-nums text-[#fbbf24]">
-                                {count(entry.maskedCount)} masked
+                              <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] font-semibold tabular-nums text-[#fbbf24]">
+                                <SpoofMaskMark size={13} />
+                                <span>{count(entry.maskedCount)} masked</span>
                               </span>
                             )}
                           </div>
@@ -738,7 +759,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                             </span>
                           </div>
                         </div>
-                        <div className="h-[3px] w-full overflow-hidden rounded-full bg-white/[0.07]">
+                        <div className="h-[4px] w-full overflow-hidden rounded-full bg-white/[0.07]">
                           <div
                             className="h-full rounded-full transition-[width] duration-300"
                             style={{
@@ -848,14 +869,14 @@ function AddressTradesTable({
         </thead>
         <tbody className="divide-y divide-white/[0.06]">
           {trades.map((t, idx) => {
-            const isMasked = t.masked > 0 && t.masked !== t.origin;
+            const isSpoof = t.masked > 0 && t.masked !== t.origin;
             const desc = describeTradeOrigin(t.origin, t.masked, t.maskKind);
 
             return (
               <tr
                 key={`${t.sig}-${idx}`}
                 className={`transition-colors hover:bg-white/[0.03] ${
-                  isMasked ? "border-l-2 border-l-[#fbbf24] bg-amber-500/[0.04]" : ""
+                  isSpoof ? "border-l-[3px] border-l-[#fbbf24] bg-[#fbbf24]/[0.075]" : ""
                 }`}
               >
                 <td
@@ -884,23 +905,21 @@ function AddressTradesTable({
                 </td>
                 <td className="whitespace-nowrap px-3 py-2.5">
                   {desc ? (
-                    <span
-                      title={`${desc.summary} — ${desc.proof}`}
-                      className="inline-flex items-center gap-1.5 text-[12px]"
-                    >
+                    <span className="inline-flex items-center gap-1.5 text-[12.5px]">
                       <TerminalOriginMark
                         origin={t.origin}
                         masked={t.masked}
                         maskKind={t.maskKind}
-                        size={13}
-                        showSpoofGlyph={isMasked}
+                        size={15}
+                        showSpoofGlyph={isSpoof}
+                        showDecoyLogo={isSpoof}
                       />
-                      <span className="font-medium" style={{ color: desc.real.color }}>
+                      <span className="font-semibold" style={{ color: desc.real.color }}>
                         {desc.real.shortName}
                       </span>
                       {desc.isMasked && desc.masked && (
-                        <span className="font-mono text-[11px] text-[#fbbf24]">
-                          (spoofed {desc.masked.shortName})
+                        <span className="font-mono text-[11px] font-medium text-[#fbbf24]">
+                          faking {desc.masked.shortName}
                         </span>
                       )}
                     </span>

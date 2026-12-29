@@ -1,0 +1,860 @@
+/// Hybrid Zero-RPC Local Account-State, Token DAS, Priority Fee, and Delta Stream Engine inside Blood SVM.
+///
+/// Serves 6 JSON endpoints under `/market/rpc/...` straight out of Blood SVM's live RAM (`Store`, `Market`,
+/// `FeeOracle`, `Explorer`, `Funders`), plus lightweight zero-allocation SOL transfer preservation for unrun
+/// `SystemProgram.Transfer` transactions and background read-through account hydration via `Live.lack`.
+///
+///   - `GET /market/rpc/fees` and `GET /market/rpc/fees/<ACCOUNT>`
+///   - `GET /market/rpc/account/<ADDRESS>`
+///   - `GET /market/rpc/balance/<ADDRESS>`
+///   - `GET /market/rpc/tokens/<OWNER>`
+///   - `GET /market/rpc/asset/<MINT>`
+///   - `GET /market/rpc/stream` and `GET /market/rpc/stream/<SINCE_SLOT>`
+namespace svm
+
+priv const RPC_ACCOUNT_DATA_MAX: u64 = 65_536
+priv const RPC_TOKENS_MAX: u64 = 60
+priv const RPC_STREAM_BLOCKS: u64 = 8
+priv const RPC_STREAM_SWAPS: u64 = 16
+priv const RPC_STREAM_SPOOFS: u64 = 8
+priv const RPC_STREAM_FUNDINGS: u64 = 10
+priv const RPC_STREAM_SCAN_CAP: u64 = 2_048
+priv const RPC_STREAM_OLD_STREAK: u64 = 64
+
+/// Parses an account or balance RPC path to determine if read-through hydration via `Live.lack` applies.
+pub fn rpc_hydrate_key(path: [u8]) -> Option<Key> {
+    let parts = page_parts(path)
+    if parts.len() < 4 || !parts[0].view_of().eq(b"market") || !parts[1].view_of().eq(b"rpc") { return .None }
+    let sub: [u8] = parts[2]
+    if !(sub.eq(b"account") || sub.eq(b"balance") || sub.eq(b"asset")) { return .None }
+    let k = page_key(parts[3])?
+    if k == INSTRUCTIONS || k.native() { return .None }
+    .Some(k)
+}
+
+/// Fast-path SOL balance preservation for unrun simple `SystemProgram.Transfer` transactions
+/// (either bare `Transfer` or `ComputeBudget` + `Transfer`) where every writable account is already
+/// known and non-stale in `l.bank.store` and the fee-payer signer has enough lamports for `amount + fee`.
+///
+/// Returns `true` when `l.bank.store` was updated in place without spoiling; returns `false` to fall
+/// back to the standard `Store.spoil` loop.
+pub fn Live.try_apply_sol_transfer(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], blind: bool) -> bool {
+    if blind || t.orders.len() == 0 || t.signers == 0 || keys.len() != writes.len() || keys.len() == 0 { return false }
+
+    let xfer_found = false
+    let xfer_to: u64 = 0
+    let xfer_amount: u64 = 0
+
+    let has_heap = false
+    let has_units = false
+    let has_price = false
+    let has_loaded = false
+    let units_val: u64 = 0
+    let price_val: u64 = 0
+    let loaded_val: u64 = LOADED_MOST
+    let given_units: u64 = 0
+
+    for i in 0..t.orders.len() {
+        let order = t.orders[i]
+        if order.program >= keys.len() || order.data + order.length > raw.len() { return false }
+        let prog = keys[order.program]
+
+        if prog == SYSTEM {
+            if xfer_found { return false }
+            if order.length != 12 || order.count < 2 || order.accounts + 2 > raw.len() { return false }
+            if std.bytes.load_u32_le(raw, order.data) != 2 { return false }
+            let fi = raw[order.accounts].to_u64()
+            let ti = raw[order.accounts + 1].to_u64()
+            if fi != 0 || ti >= keys.len() || !writes[0] || !writes[ti] { return false }
+            xfer_found = true
+            xfer_to = ti
+            xfer_amount = std.bytes.load_u64_le(raw, order.data + 4)
+            given_units += 3_000
+        } else if prog == COMPUTE_BUDGET {
+            if t.kind == 2 { return false }
+            if order.length < 5 { return false }
+            let kind = raw[order.data]
+            if kind == 1 {
+                if has_heap || order.length != 5 { return false }
+                let heap = std.bytes.load_u32_le(raw, order.data + 1).to_u64()
+                if !good_heap(heap) { return false }
+                has_heap = true
+            } else if kind == 2 {
+                if has_units || order.length != 5 { return false }
+                units_val = std.bytes.load_u32_le(raw, order.data + 1).to_u64()
+                has_units = true
+            } else if kind == 3 {
+                if has_price || order.length != 9 { return false }
+                price_val = std.bytes.load_u64_le(raw, order.data + 1)
+                has_price = true
+            } else if kind == 4 {
+                if has_loaded || order.length != 5 { return false }
+                loaded_val = std.bytes.load_u32_le(raw, order.data + 1).to_u64()
+                has_loaded = true
+            } else {
+                return false
+            }
+            given_units += 3_000
+        } else {
+            return false
+        }
+    }
+
+    if !xfer_found { return false }
+
+    // Compute exact Solana transaction fee (base signature fee + priority fee).
+    let base_fee = t.signers * SIGNATURE_FEE
+    let priority_fee: u64 = if t.kind == 2 {
+        if !good_heap(t.terms.heap) || t.terms.loaded == 0 { return false }
+        t.terms.tip
+    } else {
+        if loaded_val == 0 { return false }
+        let limit = less(if has_units { units_val } else { less(given_units, UNITS_MOST) }, UNITS_MOST)
+        tip_for(if has_price { price_val } else { 0 }, limit)
+    }
+    let fee = if priority_fee > std.u64.MAX - base_fee { std.u64.MAX } else { base_fee + priority_fee }
+
+    // Require every non-reserved writable account to already be known and non-stale in Store.
+    for i in 0..keys.len() {
+        if !writes[i] { continue }
+        let k = keys[i]
+        if k.reserved() { continue }
+        if !l.bank.store.sure(k) { return false }
+    }
+
+    let from_place = l.bank.store.place(keys[0])
+    let to_place = l.bank.store.place(keys[xfer_to])
+    if from_place == NO_PLACE || to_place == NO_PLACE { return false }
+
+    // SystemProgram.Transfer requires `from` to be owned by SystemProgram with empty data.
+    let from_owner = l.bank.store.kept[from_place].account.owner
+    let from_data_len = l.bank.store.kept[from_place].account.data.len()
+    if from_owner != SYSTEM || from_data_len != 0 { return false }
+
+    let from_lamports = l.bank.store.kept[from_place].account.lamports
+    if xfer_amount > std.u64.MAX - fee { return false }
+    let needed = xfer_amount + fee
+    if from_lamports < needed { return false }
+
+    let slot = l.market.slot
+    if from_place == to_place {
+        l.bank.store.kept[from_place].account.lamports = from_lamports - fee
+        l.bank.store.kept[from_place].changed = slot
+        if l.bank.store.kept[from_place].used != FOREVER { l.bank.store.kept[from_place].used = slot }
+        return true
+    }
+
+    let to_lamports = l.bank.store.kept[to_place].account.lamports
+    if xfer_amount > std.u64.MAX - to_lamports { return false }
+
+    l.bank.store.kept[from_place].account.lamports = from_lamports - needed
+    l.bank.store.kept[from_place].changed = slot
+    if l.bank.store.kept[from_place].used != FOREVER { l.bank.store.kept[from_place].used = slot }
+
+    l.bank.store.kept[to_place].account.lamports = to_lamports + xfer_amount
+    l.bank.store.kept[to_place].changed = slot
+    if l.bank.store.kept[to_place].used != FOREVER { l.bank.store.kept[to_place].used = slot }
+    true
+}
+
+/// Emits a finite JSON number (clamping non-finite values to `0` so output is always valid JSON).
+priv fn rpc_push_num(mut out: std.bytes.Bytes, x: f64) {
+    let short = x.to_f32()
+    if short.is_finite() { out.push_str("$short") } else { out.push_byte('0') }
+}
+
+priv fn rpc_pow10(decimals: u64) -> f64 {
+    let out: f64 = 1.0
+    for _ in 0..less(decimals, 18) { out = out * 10.0 }
+    out
+}
+
+priv fn rpc_small_to_decimals(small: f64) -> u64 {
+    if !small.is_finite() || small <= 0.0 { return 6 }
+    let v: f64 = 1.0
+    let d: u64 = 0
+    while d < 18 && v * 3.162 < small {
+        v = v * 10.0
+        d += 1
+    }
+    d
+}
+
+/// Maps a Token-2022 TLV extension type discriminator to a readable DAS extension identifier.
+priv fn rpc_t22_ext_name(kind: u16) -> str {
+    match kind {
+        1 => "transferFeeConfig",
+        3 => "mintCloseAuthority",
+        4 => "confidentialTransferMint",
+        6 => "defaultAccountState",
+        9 => "nonTransferable",
+        10 => "interestBearingConfig",
+        12 => "permanentDelegate",
+        14 => "transferHook",
+        18 => "metadataPointer",
+        19 => "tokenMetadata",
+        20 => "groupPointer",
+        21 => "tokenGroup",
+        22 => "groupMemberPointer",
+        23 => "tokenGroupMember",
+        24 => "confidentialTransferFeeConfig",
+        25 => "scaledUiAmount",
+        26 => "pausable",
+        _ => "ext_${kind}",
+    }
+}
+
+/// Decoded SPL Token / Token-2022 mint layout read straight from `Store`.
+priv struct DecodedMint {
+    program: Key
+    decimals: u64
+    supply: u64
+    mint_authority: Option<Key>
+    freeze_authority: Option<Key>
+    extensions: Vec<str>
+}
+
+priv fn rpc_decode_mint(acc: Account) -> Option<DecodedMint> {
+    let is_t22 = acc.owner == TOKEN_2022
+    if !is_t22 && acc.owner != TOKEN { return .None }
+    let data: [u8] = acc.data
+    if data.len() < 82 || data.len() == 165 { return .None }
+    if is_t22 && data.len() > 165 && data[165] != 1 { return .None }
+    let mint_opt = std.bytes.load_u32_le(data, 0)
+    let freeze_opt = std.bytes.load_u32_le(data, 46)
+    if (mint_opt != 0 && mint_opt != 1) || (freeze_opt != 0 && freeze_opt != 1) || data[45] != 1 { return .None }
+
+    let mint_authority: Option<Key> = if mint_opt == 1 { .Some(key_at(data, 4)) } else { .None }
+    let supply = std.bytes.load_u64_le(data, 36)
+    let decimals = less(data[44].to_u64(), 18)
+    let freeze_authority: Option<Key> = if freeze_opt == 1 { .Some(key_at(data, 50)) } else { .None }
+
+    let extensions: Vec<str> = []
+    if is_t22 && data.len() > 166 && data[165] == 1 {
+        let at: u64 = 166
+        while at + 4 <= data.len() {
+            let kind = std.bytes.load_u16_le(data, at)
+            let length = std.bytes.load_u16_le(data, at + 2).to_u64()
+            if kind == 0 { break }
+            let end = at + 4 + length
+            if end > data.len() { break }
+            let ext_name = rpc_t22_ext_name(kind)
+            let dup = for e in extensions { if e == ext_name { break true } } else { false }
+            if !dup { extensions.push(move ext_name) }
+            at = end
+        }
+    }
+
+    .Some(DecodedMint {
+        program: acc.owner,
+        decimals,
+        supply,
+        mint_authority,
+        freeze_authority,
+        extensions: move extensions,
+    })
+}
+
+priv fn Market.rpc_mint_symbol(m: Market, mint: Key) -> Option<str> {
+    if mint == SYSTEM { return .None }
+    if mint == WRAPPED { return .Some("SOL") }
+    if mint == USDC { return .Some("USDC") }
+    if mint == PUMP_TOKEN { return .Some("PUMP") }
+    if m.find(mint) is .Some(place) {
+        if m.coins[place].symbol.len() > 0 { return .Some(m.coins[place].symbol.clone()) }
+    }
+    .None
+}
+
+priv fn Market.rpc_mint_name(m: Market, mint: Key) -> Option<str> {
+    if mint == SYSTEM { return .None }
+    if mint == WRAPPED { return .Some("Wrapped SOL") }
+    if mint == USDC { return .Some("USD Coin") }
+    if mint == PUMP_TOKEN { return .Some("Pump") }
+    if m.find(mint) is .Some(place) {
+        if m.coins[place].name.len() > 0 { return .Some(m.coins[place].name.clone()) }
+    }
+    .None
+}
+
+/// Emits one 15-element transaction tuple matching `svm/explorer.blood` `exp_push_tx_row`:
+/// `["sig", slot, at, ok_01, kind, "signer", "mint_or_null", "symbol_or_null", sol, usd, origin, masked, mask_kind, units, fee]`
+priv fn Market.rpc_push_tx_row(m: Market, mut out: std.bytes.Bytes, tx: ExpTx) {
+    out.push_byte('[')
+    page_quoted(mut out, page_seal(tx.seal))
+    page_count(mut out, tx.slot)
+    page_count(mut out, tx.at.to_u64())
+    page_count(mut out, if tx.ok { 1 } else { 0 })
+    page_count(mut out, tx.kind.to_u64())
+    out.push_byte(',')
+    page_quoted(mut out, tx.signer.text())
+    out.push_byte(',')
+    if tx.mint == SYSTEM { out.push_str("null") } else { page_quoted(mut out, tx.mint.text()) }
+    out.push_byte(',')
+    match m.rpc_mint_symbol(tx.mint) {
+        .Some(sym) => page_quoted(mut out, sym),
+        .None => out.push_str("null"),
+    }
+    page_next(mut out, tx.sol_lamports.to_f64() / 1_000_000_000.0)
+    page_next(mut out, tx.usd.to_f64())
+    page_count(mut out, tx.origin.to_u64())
+    page_count(mut out, tx.masked.to_u64())
+    page_count(mut out, tx.mask_kind.to_u64())
+    page_count(mut out, tx.units)
+    page_count(mut out, tx.fee)
+    out.push_byte(']')
+}
+
+/// Routes all `/market/rpc/...` endpoints.
+pub fn Market.page_rpc(m: Market, store: Store, parts: [Vec<u8>]) -> Option<Vec<u8>> {
+    if parts.len() < 3 { return .None }
+    let sub: [u8] = parts[2]
+    if sub.eq(b"fees") {
+        if parts.len() >= 4 {
+            let account = page_key(parts[3])?
+            return .Some(m.page_rpc_fees(.Some(account)))
+        }
+        return .Some(m.page_rpc_fees(.None))
+    }
+    if sub.eq(b"stream") {
+        let since: u64 = if parts.len() >= 4 { exp_parse_u64(parts[3])? } else { 0 }
+        return .Some(m.page_rpc_stream(store, since))
+    }
+    if parts.len() < 4 { return .None }
+    if sub.eq(b"account") {
+        let addr = page_key(parts[3])?
+        return .Some(m.page_rpc_account(store, addr))
+    }
+    if sub.eq(b"balance") {
+        let addr = page_key(parts[3])?
+        return .Some(m.page_rpc_balance(store, addr))
+    }
+    if sub.eq(b"tokens") {
+        let owner = page_key(parts[3])?
+        return .Some(m.page_rpc_tokens(store, owner))
+    }
+    if sub.eq(b"asset") {
+        let mint = page_key(parts[3])?
+        return .Some(m.page_rpc_asset(store, mint))
+    }
+    .None
+}
+
+/// `GET /market/rpc/fees` and `GET /market/rpc/fees/<ACCOUNT>`.
+priv fn Market.page_rpc_fees(m: Market, account: Option<Key>) -> Vec<u8> {
+    let tiers = match account {
+        .Some(acc) => m.fees.account_tiers(acc),
+        .None => m.fees.tiers(FEE_WINDOW_DEFAULT),
+    }
+    let out = std.bytes.Bytes.with_capacity(4_096)
+    out.push_str("{\"at\":")
+    out.push_u64(m.now)
+    out.push_str(",\"slot\":")
+    out.push_u64(m.slot)
+    out.push_str(",\"account\":")
+    match account {
+        .Some(acc) => page_quoted(mut out, acc.text()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"window\":")
+    out.push_u64(FEE_WINDOW_DEFAULT)
+    out.push_str(",\"samples\":")
+    out.push_u64(tiers.samples)
+    out.push_str(",\"tiers\":{\"min\":")
+    out.push_u64(tiers.min)
+    out.push_str(",\"economy\":")
+    out.push_u64(tiers.economy)
+    out.push_str(",\"standard\":")
+    out.push_u64(tiers.standard)
+    out.push_str(",\"fast\":")
+    out.push_u64(tiers.fast)
+    out.push_str(",\"turbo\":")
+    out.push_u64(tiers.turbo)
+    out.push_str(",\"ultra\":")
+    out.push_u64(tiers.ultra)
+    out.push_str(",\"max\":")
+    out.push_u64(tiers.max)
+    out.push_str("},\"recent\":[")
+
+    let len = m.fees.slots.len()
+    if len > 0 {
+        let count = less(len, FEE_RECENT_MAX)
+        let idx = exp_ring_newest(len, m.fees.slot_cursor, FEES_SLOTS)
+        for step in 0..count {
+            let s = m.fees.slots[idx]
+            if step > 0 { out.push_byte(',') }
+            out.push_str("{\"slot\":")
+            out.push_u64(s.slot)
+            out.push_str(",\"at\":")
+            out.push_u64(s.at)
+            out.push_str(",\"txs\":")
+            out.push_u64(s.tx_count.to_u64())
+            out.push_str(",\"paid\":")
+            out.push_u64(s.paid_txs.to_u64())
+            out.push_str(",\"min\":")
+            out.push_u64(s.min)
+            out.push_str(",\"p50\":")
+            out.push_u64(s.p50)
+            out.push_str(",\"p75\":")
+            out.push_u64(s.p75)
+            out.push_str(",\"p90\":")
+            out.push_u64(s.p90)
+            out.push_str(",\"p99\":")
+            out.push_u64(s.p99)
+            out.push_str(",\"max\":")
+            out.push_u64(s.max)
+            out.push_byte('}')
+            idx = if idx == 0 { len - 1 } else { idx - 1 }
+        }
+    }
+
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// `GET /market/rpc/account/<ADDRESS>`.
+priv fn Market.page_rpc_account(m: Market, store: Store, addr: Key) -> Vec<u8> {
+    let place = store.place(addr)
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"slot\":")
+    out.push_u64(m.slot)
+
+    if place == NO_PLACE {
+        out.push_str(",\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null}")
+        return out.into_vec()
+    }
+
+    let k: view Kept = store.kept[place]
+    let a: view Account = k.account
+    out.push_str(",\"known\":true,\"sure\":")
+    exp_push_bool(mut out, !k.stale)
+    out.push_str(",\"stale\":")
+    exp_push_bool(mut out, k.stale)
+    out.push_str(",\"changedSlot\":")
+    out.push_u64(k.changed)
+    out.push_str(",\"account\":{\"lamports\":")
+    out.push_u64(a.lamports)
+    out.push_str(",\"owner\":")
+    page_quoted(mut out, a.owner.text())
+    out.push_str(",\"executable\":")
+    exp_push_bool(mut out, a.executable)
+    out.push_str(",\"space\":")
+    out.push_u64(a.data.len())
+    if a.data.len() <= RPC_ACCOUNT_DATA_MAX {
+        out.push_str(",\"dataBase64\":\"")
+        out.push_str(std.enc.base64_str(a.data, .Standard))
+        out.push_str("\"}}")
+    } else {
+        out.push_str(",\"dataBase64\":null,\"truncated\":true}}")
+    }
+    out.into_vec()
+}
+
+/// `GET /market/rpc/balance/<ADDRESS>`.
+priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key) -> Vec<u8> {
+    let place = store.place(addr)
+    let known = place != NO_PLACE
+    let stale = if known { store.kept[place].stale } else { false }
+    let sure = known && !stale
+    let lamports = if known { store.kept[place].account.lamports } else { 0 }
+    let changed_slot = if known { store.kept[place].changed } else { 0 }
+
+    let tracked_tokens: u64 = 0
+    for ci in 0..m.coins.len() {
+        let c: view Coin = m.coins[ci]
+        let .Some(wid) = c.who.get_cloned(addr) else { continue }
+        let wi = wid.to_u64()
+        if wi < c.wallets.len() && c.wallets[wi].amount > 0 { tracked_tokens += 1 }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"slot\":")
+    out.push_u64(m.slot)
+    out.push_str(",\"known\":")
+    exp_push_bool(mut out, known)
+    out.push_str(",\"sure\":")
+    exp_push_bool(mut out, sure)
+    out.push_str(",\"stale\":")
+    exp_push_bool(mut out, stale)
+    out.push_str(",\"lamports\":")
+    out.push_u64(lamports)
+    out.push_str(",\"changedSlot\":")
+    out.push_u64(changed_slot)
+    out.push_str(",\"trackedTokens\":")
+    out.push_u64(tracked_tokens)
+    out.push_byte('}')
+    out.into_vec()
+}
+
+@derive(Copy)
+priv struct RpcTokenRow {
+    coin_idx: u64
+    amount_raw: u64
+    decimals: u64
+    ui_amount: f64
+    price_usd: f64
+    value_usd: f64
+    program: Key
+}
+
+priv fn rpc_token_better(a: RpcTokenRow, b: RpcTokenRow) -> bool {
+    if a.value_usd > b.value_usd { return true }
+    if a.value_usd < b.value_usd { return false }
+    if a.ui_amount > b.ui_amount { return true }
+    if a.ui_amount < b.ui_amount { return false }
+    a.amount_raw > b.amount_raw
+}
+
+/// `GET /market/rpc/tokens/<OWNER>`: up to 60 largest non-zero token holdings sorted by USD value.
+priv fn Market.page_rpc_tokens(m: Market, store: Store, owner: Key) -> Vec<u8> {
+    let rows: Vec<RpcTokenRow> = Vec.with_capacity(RPC_TOKENS_MAX)
+    for ci in 0..m.coins.len() {
+        let c: view Coin = m.coins[ci]
+        let .Some(wid) = c.who.get_cloned(owner) else { continue }
+        let wi = wid.to_u64()
+        if wi >= c.wallets.len() { continue }
+        let amount_raw = c.wallets[wi].amount
+        if amount_raw == 0 { continue }
+
+        let decimals = rpc_small_to_decimals(c.small)
+        let program = TOKEN
+        let mp = store.place(c.mint)
+        if mp != NO_PLACE {
+            let ma: view Account = store.kept[mp].account
+            if ma.owner == TOKEN || ma.owner == TOKEN_2022 {
+                program = ma.owner
+                if ma.data.len() > 44 { decimals = less(ma.data[44].to_u64(), 18) }
+            }
+        }
+        let ui_amount = amount_raw.to_f64() / rpc_pow10(decimals)
+        let rate = m.rate(c.quote)
+        let price_usd = if rate > 0.0 && c.price > 0.0 { c.price * rate } else { 0.0 }
+        let value_usd = ui_amount * price_usd
+        let row = RpcTokenRow {
+            coin_idx: ci,
+            amount_raw,
+            decimals,
+            ui_amount: if ui_amount.is_finite() { ui_amount } else { 0.0 },
+            price_usd: if price_usd.is_finite() { price_usd } else { 0.0 },
+            value_usd: if value_usd.is_finite() { value_usd } else { 0.0 },
+            program,
+        }
+
+        if rows.len() < RPC_TOKENS_MAX {
+            rows.push(row)
+            let j = rows.len() - 1
+            while j > 0 && rpc_token_better(rows[j], rows[j - 1]) {
+                let prev = rows[j - 1]
+                rows[j - 1] = rows[j]
+                rows[j] = prev
+                j -= 1
+            }
+        } else if rpc_token_better(row, rows[RPC_TOKENS_MAX - 1]) {
+            rows[RPC_TOKENS_MAX - 1] = row
+            let j = RPC_TOKENS_MAX - 1
+            while j > 0 && rpc_token_better(rows[j], rows[j - 1]) {
+                let prev = rows[j - 1]
+                rows[j - 1] = rows[j]
+                rows[j] = prev
+                j -= 1
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4_096)
+    out.push_str("{\"slot\":")
+    out.push_u64(m.slot)
+    out.push_str(",\"owner\":")
+    page_quoted(mut out, owner.text())
+    out.push_str(",\"tokens\":[")
+
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let c: view Coin = m.coins[r.coin_idx]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"mint\":")
+        page_quoted(mut out, c.mint.text())
+        out.push_str(",\"symbol\":")
+        page_quoted(mut out, c.symbol)
+        out.push_str(",\"name\":")
+        page_quoted(mut out, c.name)
+        out.push_str(",\"amountRaw\":\"")
+        out.push_u64(r.amount_raw)
+        out.push_str("\",\"decimals\":")
+        out.push_u64(r.decimals)
+        out.push_str(",\"uiAmount\":")
+        rpc_push_num(mut out, r.ui_amount)
+        out.push_str(",\"priceUsd\":")
+        rpc_push_num(mut out, r.price_usd)
+        out.push_str(",\"valueUsd\":")
+        rpc_push_num(mut out, r.value_usd)
+        out.push_str(",\"tokenProgram\":")
+        page_quoted(mut out, r.program.text())
+        out.push_byte('}')
+    }
+
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// `GET /market/rpc/asset/<MINT>`: Zero-RPC Token DAS combining `Market.coins` and live `Store` mint accounts.
+priv fn Market.page_rpc_asset(m: Market, store: Store, mint: Key) -> Vec<u8> {
+    let coin_place = m.find(mint)
+    let store_acc = store.account(mint)
+    let decoded: Option<DecodedMint> = match store_acc {
+        .Some(acc) => rpc_decode_mint(acc),
+        .None => .None,
+    }
+
+    let found = coin_place is .Some(_) || decoded is .Some(_)
+    let name = ""
+    let symbol = ""
+    let uri = ""
+    let decimals: u64 = 6
+    let supply: u64 = 0
+    let price_usd: f64 = 0.0
+    let holders: u64 = 0
+    let creator: Option<Key> = .None
+    let token_program = TOKEN
+    let mint_authority: Option<Key> = .None
+    let freeze_authority: Option<Key> = .None
+    let curve: Option<Key> = .None
+    let pool: Option<Key> = .None
+    let bonded: u64 = 0
+    let whole: u64 = 0
+    let extensions: Vec<str> = []
+
+    if coin_place is .Some(place) {
+        let c: view Coin = m.coins[place]
+        name = c.name.clone()
+        symbol = c.symbol.clone()
+        uri = c.uri.clone()
+        decimals = rpc_small_to_decimals(c.small)
+        supply = c.supply
+        let rate = m.rate(c.quote)
+        if rate > 0.0 && c.price > 0.0 { price_usd = c.price * rate }
+        holders = c.holders
+        if c.maker != SYSTEM { creator = .Some(c.maker) }
+        if c.curve != SYSTEM { curve = .Some(c.curve) }
+        pool = c.pool
+        bonded = c.bonded
+        whole = if c.whole { 1 } else { 0 }
+    }
+
+    if move decoded is .Some(dm) {
+        token_program = dm.program
+        decimals = dm.decimals
+        supply = dm.supply
+        mint_authority = dm.mint_authority
+        freeze_authority = dm.freeze_authority
+        extensions = move dm.extensions
+        if (name.len() == 0 || symbol.len() == 0 || uri.len() == 0) {
+            if store_acc is .Some(acc) {
+                if store.words_of(mint, acc) is .Some(words) {
+                    if name.len() == 0 { name = words.0 }
+                    if symbol.len() == 0 { symbol = words.1 }
+                    if uri.len() == 0 { uri = words.2 }
+                }
+            }
+        }
+    }
+
+    if found {
+        if name.len() == 0 {
+            if m.rpc_mint_name(mint) is .Some(nm) { name = nm }
+        }
+        if symbol.len() == 0 {
+            if m.rpc_mint_symbol(mint) is .Some(sym) { symbol = sym }
+        }
+        if coin_place is .None {
+            if mint == WRAPPED && m.sol > 0.0 { price_usd = m.sol } else if mint == USDC { price_usd = 1.0 }
+        }
+    }
+
+    let market_cap_usd = if price_usd > 0.0 && supply > 0 {
+        price_usd * (supply.to_f64() / rpc_pow10(decimals))
+    } else {
+        0.0
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1_024)
+    out.push_str("{\"slot\":")
+    out.push_u64(m.slot)
+    out.push_str(",\"found\":")
+    exp_push_bool(mut out, found)
+    out.push_str(",\"id\":")
+    page_quoted(mut out, mint.text())
+    out.push_str(",\"name\":")
+    page_quoted(mut out, name)
+    out.push_str(",\"symbol\":")
+    page_quoted(mut out, symbol)
+    out.push_str(",\"uri\":")
+    page_quoted(mut out, uri)
+    out.push_str(",\"decimals\":")
+    out.push_u64(decimals)
+    out.push_str(",\"supply\":\"")
+    out.push_u64(supply)
+    out.push_str("\",\"priceUsd\":")
+    rpc_push_num(mut out, price_usd)
+    out.push_str(",\"marketCapUsd\":")
+    rpc_push_num(mut out, market_cap_usd)
+    out.push_str(",\"holders\":")
+    out.push_u64(holders)
+    out.push_str(",\"creator\":")
+    match creator {
+        .Some(k) => page_quoted(mut out, k.text()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"tokenProgram\":")
+    page_quoted(mut out, token_program.text())
+    out.push_str(",\"mintAuthority\":")
+    match mint_authority {
+        .Some(k) => page_quoted(mut out, k.text()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"freezeAuthority\":")
+    match freeze_authority {
+        .Some(k) => page_quoted(mut out, k.text()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"curve\":")
+    match curve {
+        .Some(k) => page_quoted(mut out, k.text()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"pool\":")
+    match pool {
+        .Some(k) => page_quoted(mut out, k.text()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"bonded\":")
+    out.push_u64(bonded)
+    out.push_str(",\"whole\":")
+    out.push_u64(whole)
+    out.push_str(",\"extensions\":[")
+    for i in 0..extensions.len() {
+        if i > 0 { out.push_byte(',') }
+        page_quoted(mut out, extensions[i])
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// `GET /market/rpc/stream` and `GET /market/rpc/stream/<SINCE_SLOT>`: compact delta feed for SSE/live UI.
+priv fn Market.page_rpc_stream(m: Market, store: Store, since: u64) -> Vec<u8> {
+    let tiers = m.fees.tiers(FEE_WINDOW_DEFAULT)
+    let out = std.bytes.Bytes.with_capacity(8_192)
+    out.push_str("{\"slot\":")
+    out.push_u64(m.slot)
+    out.push_str(",\"at\":")
+    out.push_u64(m.now)
+    out.push_str(",\"sol\":")
+    page_figure(mut out, m.sol)
+    out.push_str(",\"accounts\":")
+    out.push_u64(store.len())
+    out.push_str(",\"funders\":")
+    out.push_u64(m.funders.len())
+    out.push_str(",\"coins\":")
+    out.push_u64(m.coins.len())
+    out.push_str(",\"fees\":{\"economy\":")
+    out.push_u64(tiers.economy)
+    out.push_str(",\"standard\":")
+    out.push_u64(tiers.standard)
+    out.push_str(",\"fast\":")
+    out.push_u64(tiers.fast)
+    out.push_str(",\"turbo\":")
+    out.push_u64(tiers.turbo)
+    out.push_str(",\"ultra\":")
+    out.push_u64(tiers.ultra)
+
+    // Up to 8 newest blocks with `slot > since`.
+    out.push_str("},\"blocks\":[")
+    let b_len = m.explorer.blocks.len()
+    if b_len > 0 {
+        let idx = exp_ring_newest(b_len, m.explorer.block_cursor, EXP_BLOCKS_FULL)
+        let shown: u64 = 0
+        for _ in 0..b_len {
+            let blk = m.explorer.blocks[idx]
+            if blk.slot > since {
+                if shown > 0 { out.push_byte(',') }
+                exp_push_block(mut out, blk)
+                shown += 1
+                if shown >= RPC_STREAM_BLOCKS { break }
+            }
+            idx = if idx == 0 { b_len - 1 } else { idx - 1 }
+        }
+    }
+
+    // Collect up to 16 newest swaps/launches and 8 newest masked spoofs with `slot > since` in one backward pass.
+    let swap_idxs: Vec<u64> = Vec.with_capacity(RPC_STREAM_SWAPS)
+    let spoof_idxs: Vec<u64> = Vec.with_capacity(RPC_STREAM_SPOOFS)
+    let t_len = m.explorer.txs.len()
+    if t_len > 0 {
+        let idx = exp_ring_newest(t_len, m.explorer.tx_cursor, EXP_TXS_FULL)
+        let max_scan = less(t_len, RPC_STREAM_SCAN_CAP)
+        let old_streak: u64 = 0
+        for _ in 0..max_scan {
+            let tx = m.explorer.txs[idx]
+            if tx.slot > since {
+                old_streak = 0
+                if swap_idxs.len() < RPC_STREAM_SWAPS && (tx.kind == EXP_KIND_BUY || tx.kind == EXP_KIND_SELL || tx.kind == EXP_KIND_CREATE) {
+                    swap_idxs.push(idx)
+                }
+                if spoof_idxs.len() < RPC_STREAM_SPOOFS && tx.masked != ORIGIN_NONE {
+                    spoof_idxs.push(idx)
+                }
+                if swap_idxs.len() >= RPC_STREAM_SWAPS && spoof_idxs.len() >= RPC_STREAM_SPOOFS { break }
+            } else {
+                old_streak += 1
+                if old_streak >= RPC_STREAM_OLD_STREAK { break }
+            }
+            idx = if idx == 0 { t_len - 1 } else { idx - 1 }
+        }
+    }
+
+    out.push_str("],\"swaps\":[")
+    for i in 0..swap_idxs.len() {
+        if i > 0 { out.push_byte(',') }
+        m.rpc_push_tx_row(mut out, m.explorer.txs[swap_idxs[i]])
+    }
+
+    out.push_str("],\"spoofs\":[")
+    for i in 0..spoof_idxs.len() {
+        if i > 0 { out.push_byte(',') }
+        m.rpc_push_tx_row(mut out, m.explorer.txs[spoof_idxs[i]])
+    }
+
+    // Up to 10 newest fundings with `slot > since`, using identical tuple layout to `/market/explorer/overview`.
+    out.push_str("],\"fundings\":[")
+    let f_len = m.funders.ring.len()
+    if f_len > 0 {
+        let idx = exp_ring_newest(f_len, m.funders.cursor, FUNDERS_FULL)
+        let max_scan = less(f_len, RPC_STREAM_SCAN_CAP)
+        let shown: u64 = 0
+        let old_streak: u64 = 0
+        for _ in 0..max_scan {
+            let fe = m.funders.ring[idx]
+            if fe.slot > since {
+                old_streak = 0
+                if shown > 0 { out.push_byte(',') }
+                out.push_byte('[')
+                page_quoted(mut out, fe.wallet.text())
+                out.push_byte(',')
+                page_quoted(mut out, fe.funder.text())
+                page_next(mut out, fe.lamports.to_f64() / 1_000_000_000.0)
+                page_count(mut out, fe.at.to_u64())
+                page_count(mut out, fe.slot)
+                out.push_byte(']')
+                shown += 1
+                if shown >= RPC_STREAM_FUNDINGS { break }
+            } else {
+                old_streak += 1
+                if old_streak >= RPC_STREAM_OLD_STREAK { break }
+            }
+            idx = if idx == 0 { f_len - 1 } else { idx - 1 }
+        }
+    }
+
+    out.push_str("]}")
+    out.into_vec()
+}

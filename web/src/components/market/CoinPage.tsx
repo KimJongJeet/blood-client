@@ -787,6 +787,16 @@ function Tables({
     return count > 0 ? count : null;
   }, [safety]);
 
+  const maskedTradeCount = useMemo(() => {
+    const trades = tradesPage.trades;
+    if (!trades?.length) return 0;
+    let count = 0;
+    for (const trade of trades) {
+      if (trade.masked) count += 1;
+    }
+    return count;
+  }, [tradesPage.trades]);
+
   const counts: Partial<Record<TerminalTab, number | null>> = {
     holders: market?.holders ?? null,
     early: earlyCount,
@@ -855,7 +865,9 @@ function Tables({
         </div>
 
         <div className={`shrink-0 items-center gap-1 ${tab === "trades" ? "flex" : "hidden xl:flex"}`}>
-          {tab === "trades" && <Kinds kind={kind} onKind={onKind} />}
+          {tab === "trades" && (
+            <Kinds kind={kind} onKind={onKind} maskedCount={maskedTradeCount} />
+          )}
           {hasCustomLayout && (
             <button
               type="button"

@@ -1,0 +1,556 @@
+/// Unit and integration tests for Blood SVM's Hybrid Zero-RPC Account-State, Token DAS,
+/// Priority Fee, and Delta Stream Engine (`svm/state_rpc.blood` + `svm/line.blood` wiring).
+namespace svm
+
+@derive(std.Json)
+priv struct RpcSlotEnvelope { slot: u64 }
+
+@derive(std.Json)
+priv struct RpcAccountBody {
+    lamports: u64
+    owner: str
+    executable: bool
+    space: u64
+    dataBase64: Option<str> = .None
+    truncated: bool = false
+}
+
+@derive(std.Json)
+priv struct RpcAccountResp {
+    slot: u64
+    known: bool
+    sure: bool
+    stale: bool
+    changedSlot: u64
+    account: Option<RpcAccountBody> = .None
+}
+
+@derive(std.Json)
+priv struct RpcBalanceResp {
+    slot: u64
+    known: bool
+    sure: bool
+    stale: bool
+    lamports: u64
+    changedSlot: u64
+    trackedTokens: u64
+}
+
+@derive(std.Json)
+priv struct RpcFeesTiersJson {
+    min: u64
+    economy: u64
+    standard: u64
+    fast: u64
+    turbo: u64
+    ultra: u64
+    max: u64
+}
+
+@derive(std.Json)
+priv struct RpcFeesRecentJson {
+    slot: u64
+    at: u64
+    txs: u64
+    paid: u64
+    min: u64
+    p50: u64
+    p75: u64
+    p90: u64
+    p99: u64
+    max: u64
+}
+
+@derive(std.Json)
+priv struct RpcFeesResp {
+    at: u64
+    slot: u64
+    account: Option<str> = .None
+    window: u64
+    samples: u64
+    tiers: RpcFeesTiersJson
+    recent: Vec<RpcFeesRecentJson>
+}
+
+@derive(std.Json)
+priv struct RpcAssetResp {
+    slot: u64
+    found: bool
+    id: str
+    name: str
+    symbol: str
+    uri: str
+    decimals: u64
+    supply: str
+    priceUsd: f64
+    marketCapUsd: f64
+    holders: u64
+    creator: Option<str> = .None
+    tokenProgram: str
+    mintAuthority: Option<str> = .None
+    freezeAuthority: Option<str> = .None
+    curve: Option<str> = .None
+    pool: Option<str> = .None
+    bonded: u64
+    whole: u64
+    extensions: Vec<str>
+}
+
+priv fn rpc_assert_valid_json(text: str) {
+    let ok = match (try std.json.decode_bytes<RpcSlotEnvelope>(std.bytes.of_str(text))) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    assert ok
+}
+
+/// Builds a pipe query frame (type 2 = query) for end-to-end `Live.take` testing.
+priv fn rpc_query_frame(number: u64, path: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + path.len())
+    out.push_byte(2)
+    out.push_u64_le(number)
+    out.push_str(path)
+    out.into_vec()
+}
+
+/// Builds a Metaplex metadata account payload readable by `Store.words_of`.
+priv fn put_metaplex_metadata(mut store: Store, mint: Key, name: str, symbol: str, uri: str) {
+    let data = Vec.zeroed_u8(65)
+    worded(mut data, name)
+    worded(mut data, symbol)
+    worded(mut data, uri)
+    while data.len() < 120 { data.push(0) }
+    store.put(metadata_of(mint), Account { owner: METAPLEX, lamports: 5_000_000, data: move data, executable: false })
+}
+
+test "rpc fees endpoint serves global and per-account tiers with newest-first recent slots" {
+    let l = calm_live()
+    let payer = synth_key(1, 0xa1)
+    let hot_pool = synth_key(2, 0xa1)
+    let cold_addr = synth_key(3, 0xa1)
+
+    for b in 1u64..46 {
+        l.market.slot = 900_000 + b
+        l.market.now = 1_800_500_000 + b
+        let raw1 = build_fee_tx(false, [payer], [hot_pool], [COMPUTE_BUDGET], [(2, [], cb_price_data(b * 10_000))])
+        let .Some(t1) = read_transaction(raw1) else { assert false; return }
+        l.market.fees.hear_tx(t1, raw1, t1.keys, t1.writable)
+        let raw2 = build_fee_tx(false, [payer], [hot_pool], [COMPUTE_BUDGET], [(2, [], cb_price_data(b * 20_000))])
+        let .Some(t2) = read_transaction(raw2) else { assert false; return }
+        l.market.fees.hear_tx(t2, raw2, t2.keys, t2.writable)
+        l.market.fees.finish_block(l.market.slot, l.market.now)
+    }
+
+    let global_json = paged(l, "/market/rpc/fees")
+    let global = std.json.decode_bytes<RpcFeesResp>(std.bytes.of_str(global_json))?
+    assert global.slot == 900_045 && global.at == 1_800_500_045
+    assert global.account is .None
+    assert global.window == 20 && global.samples == 40
+    assert global.recent.len() == 40
+    assert global.recent[0].slot == 900_045 && global.recent[1].slot == 900_044 && global.recent[39].slot == 900_006
+    assert global.recent[0].txs == 2 && global.recent[0].paid == 2
+    assert global.recent[0].min == 450_000 && global.recent[0].max == 900_000
+    assert global.tiers.min <= global.tiers.economy && global.tiers.economy <= global.tiers.standard
+    assert global.tiers.standard <= global.tiers.fast && global.tiers.fast <= global.tiers.turbo
+    assert global.tiers.turbo <= global.tiers.ultra && global.tiers.ultra <= global.tiers.max
+
+    let acc_json = paged(l, "/market/rpc/fees/${hot_pool.text()}")
+    let acc = std.json.decode_bytes<RpcFeesResp>(std.bytes.of_str(acc_json))?
+    assert acc.account == .Some(hot_pool.text())
+    assert acc.samples == 20 && acc.tiers.min > 0 && acc.tiers.max == 900_000
+
+    let cold_json = paged(l, "/market/rpc/fees/${cold_addr.text()}")
+    let cold = std.json.decode_bytes<RpcFeesResp>(std.bytes.of_str(cold_json))?
+    assert cold.account == .Some(cold_addr.text()) && cold.samples == 0 && cold.tiers.standard == 0
+
+    assert paged(l, "/market/rpc/fees/not-a-valid-key") == "none"
+}
+
+test "rpc account and balance endpoints return base64 state, truncation, staleness, and tracked token counts" {
+    let l = calm_live()
+    l.market.slot = 910_000
+    l.bank.store.slot = 909_500
+
+    let wallet = synth_key(10, 0xa2)
+    let stale_acc = synth_key(11, 0xa2)
+    let huge_acc = synth_key(12, 0xa2)
+    let stranger = synth_key(13, 0xa2)
+
+    let payload: Vec<u8> = [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0xff]
+    l.bank.store.put(wallet, Account { owner: PUMP, lamports: 4_567_890_123, data: payload.clone(), executable: false })
+    l.bank.store.put(stale_acc, Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false })
+    l.bank.store.spoil(stale_acc)
+    l.bank.store.put(huge_acc, Account { owner: THIRD_LOADER, lamports: 99_000_000, data: Vec.filled<u8>(70_000, 0xab), executable: true })
+
+    // Give wallet 2 active token positions and 1 closed (zero-balance) position.
+    let (m1, m2, m3, maker) = (synth_key(20, 0xa2), synth_key(21, 0xa2), synth_key(22, 0xa2), synth_key(23, 0xa2))
+    l.market.births(l.bank.store, [
+        birth_named(m1, maker, "Alpha", "ALP", "https://example.com/a.json", false),
+        birth_named(m2, maker, "Beta", "BET", "https://example.com/b.json", false),
+        birth_named(m3, maker, "Gamma", "GAM", "https://example.com/g.json", false),
+    ])
+    l.market.hold([
+        Holding { account: synth_key(30, 0xa2), mint: m1, owner: wallet, before: 0, after: 5_000_000 },
+        Holding { account: synth_key(31, 0xa2), mint: m2, owner: wallet, before: 0, after: 8_000_000 },
+        Holding { account: synth_key(32, 0xa2), mint: m3, owner: wallet, before: 0, after: 1_000_000 },
+    ])
+    l.market.hold([Holding { account: synth_key(32, 0xa2), mint: m3, owner: wallet, before: 1_000_000, after: 0 }])
+
+    // 1. Known non-stale account with exact base64 roundtrip.
+    let acc_json = paged(l, "/market/rpc/account/${wallet.text()}")
+    let acc = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(acc_json))?
+    assert acc.slot == 910_000 && acc.known && acc.sure && !acc.stale && acc.changedSlot == 909_500
+    let .Some(body) = acc.account else { assert false; return }
+    assert body.lamports == 4_567_890_123 && body.owner == PUMP.text() && !body.executable && body.space == 9 && !body.truncated
+    let .Some(b64) = body.dataBase64 else { assert false; return }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?
+    assert std.bytes.eq(decoded, payload)
+
+    // 2. Stale account reports known=true, sure=false, stale=true.
+    let stale_json = paged(l, "/market/rpc/account/${stale_acc.text()}")
+    let stale_resp = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(stale_json))?
+    assert stale_resp.known && !stale_resp.sure && stale_resp.stale
+
+    // 3. Oversized (> 65,536 byte) account truncates cleanly.
+    let huge_json = paged(l, "/market/rpc/account/${huge_acc.text()}")
+    let huge_resp = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(huge_json))?
+    let .Some(hbody) = huge_resp.account else { assert false; return }
+    assert hbody.space == 70_000 && hbody.executable && hbody.truncated && hbody.dataBase64 is .None
+
+    // 4. Unknown account.
+    let unk_json = paged(l, "/market/rpc/account/${stranger.text()}")
+    let unk = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(unk_json))?
+    assert !unk.known && !unk.sure && !unk.stale && unk.changedSlot == 0 && unk.account is .None
+
+    // 5. Balance endpoint reports lamports + trackedTokens (2 non-zero, excluding sold-out m3).
+    let bal_json = paged(l, "/market/rpc/balance/${wallet.text()}")
+    let bal = std.json.decode_bytes<RpcBalanceResp>(std.bytes.of_str(bal_json))?
+    assert bal.slot == 910_000 && bal.known && bal.sure && !bal.stale
+    assert bal.lamports == 4_567_890_123 && bal.changedSlot == 909_500 && bal.trackedTokens == 2
+
+    let unk_bal_json = paged(l, "/market/rpc/balance/${stranger.text()}")
+    let unk_bal = std.json.decode_bytes<RpcBalanceResp>(std.bytes.of_str(unk_bal_json))?
+    assert !unk_bal.known && !unk_bal.sure && unk_bal.lamports == 0 && unk_bal.trackedTokens == 0
+
+    assert paged(l, "/market/rpc/account/bad") == "none"
+    assert paged(l, "/market/rpc/balance/bad") == "none"
+}
+
+test "rpc tokens endpoint sorts owner positions by USD value with live decimals and token programs" {
+    let l = calm_live()
+    l.market.slot = 920_000
+    l.market.sol = 100.0
+
+    let owner = synth_key(1, 0xa3)
+    let maker = synth_key(2, 0xa3)
+    let mint_big = synth_key(3, 0xa3)
+    let mint_small = synth_key(4, 0xa3)
+    let mint_zero = synth_key(5, 0xa3)
+
+    // mint_big is Token-2022 with 9 decimals; mint_small is absent from store (defaults to 6 decimals / TOKEN).
+    let t22_data = Vec.zeroed_u8(82)
+    t22_data.put_u64_le(36, 1_000_000_000_000_000)
+    t22_data[44] = 9
+    t22_data[45] = 1
+    l.bank.store.put(mint_big, Account { owner: TOKEN_2022, lamports: 2_000_000, data: move t22_data, executable: false })
+
+    l.market.births(l.bank.store, [
+        birth_named(mint_big, maker, "Big Coin", "BIG", "https://example.com/big.json", false),
+        birth_named(mint_small, maker, "Small Coin", "SML", "https://example.com/sml.json", false),
+        birth_named(mint_zero, maker, "Zero Coin", "ZRO", "https://example.com/zro.json", false),
+    ])
+    let p_big = l.market.find(mint_big) ?? NO_PLACE
+    let p_small = l.market.find(mint_small) ?? NO_PLACE
+    // Set clear USD prices: BIG = 0.01 SOL ($1.00), SML = 0.001 SOL ($0.10).
+    l.market.coins[p_big].price = 0.01
+    l.market.coins[p_small].price = 0.001
+
+    l.market.hold([
+        Holding { account: synth_key(10, 0xa3), mint: mint_big, owner, before: 0, after: 50_000_000_000 }, // 50.0 BIG = $50
+        Holding { account: synth_key(11, 0xa3), mint: mint_small, owner, before: 0, after: 20_000_000 },   // 20.0 SML = $2
+        Holding { account: synth_key(12, 0xa3), mint: mint_zero, owner, before: 0, after: 5_000_000 },
+    ])
+    l.market.hold([Holding { account: synth_key(12, 0xa3), mint: mint_zero, owner, before: 5_000_000, after: 0 }])
+
+    let json = paged(l, "/market/rpc/tokens/${owner.text()}")
+    rpc_assert_valid_json(json)
+    assert json.contains("\"slot\":920000,\"owner\":\"${owner.text()}\"")
+    // BIG ($50, 9 decimals, TOKEN_2022) must appear BEFORE SML ($2, 6 decimals, TOKEN), and ZRO must be absent.
+    let big_pos = json.find(mint_big.text())?
+    let sml_pos = json.find(mint_small.text())?
+    assert big_pos < sml_pos
+    assert !json.contains(mint_zero.text())
+    assert json.contains("\"amountRaw\":\"50000000000\",\"decimals\":9,\"uiAmount\":50.0,\"priceUsd\":1.0,\"valueUsd\":50.0,\"tokenProgram\":\"${TOKEN_2022.text()}\"")
+    assert json.contains("\"amountRaw\":\"20000000\",\"decimals\":6,\"uiAmount\":20.0,\"priceUsd\":0.1,\"valueUsd\":2.0,\"tokenProgram\":\"${TOKEN.text()}\"")
+}
+
+test "rpc asset endpoint delivers zero-RPC Token DAS for combined, store-only SPL, store-only Token-2022, coin-only, and unknown mints" {
+    let l = calm_live()
+    l.market.slot = 930_000
+    l.market.now = 1_800_750_000
+    l.market.sol = 150.0
+
+    let maker = synth_key(1, 0xa4)
+    let mint_auth = synth_key(2, 0xa4)
+    let freeze_auth = synth_key(3, 0xa4)
+
+    // Case A: Token-2022 mint in BOTH Market.coins AND Store with authorities + extensions + bonded pool.
+    let mint_both = synth_key(10, 0xa4)
+    let data_t22 = Vec.zeroed_u8(166 + (4 + 108) + (4 + 32) + (4 + 32))
+    data_t22.put_u32_le(0, 1)
+    Vec.copy_from_slice(mut data_t22, 4, mint_auth.bytes, 0, 32)
+    data_t22.put_u64_le(36, 900_000_000_000_000)
+    data_t22[44] = 6
+    data_t22[45] = 1
+    data_t22.put_u32_le(46, 1)
+    Vec.copy_from_slice(mut data_t22, 50, freeze_auth.bytes, 0, 32)
+    data_t22[165] = 1
+    let off: u64 = 166
+    data_t22.put_u16_le(off, 1); data_t22.put_u16_le(off + 2, 108); off += 112       // transferFeeConfig
+    data_t22.put_u16_le(off, 12); data_t22.put_u16_le(off + 2, 32); off += 36        // permanentDelegate
+    data_t22.put_u16_le(off, 19); data_t22.put_u16_le(off + 2, 32)                   // tokenMetadata
+    l.bank.store.put(mint_both, Account { owner: TOKEN_2022, lamports: 2_000_000, data: move data_t22, executable: false })
+
+    l.market.births(l.bank.store, [birth_named(mint_both, maker, "Blood DAS", "BDAS", "https://example.com/bdas.json", false)])
+    let place = l.market.find(mint_both) ?? NO_PLACE
+    let pool = pool_of(mint_both, WRAPPED)
+    l.market.bond(l.bank.store, place, pool)
+    l.market.coins[place].price = 0.002 // $0.30 at $150 SOL
+    l.market.coins[place].holders = 42
+
+    let resp_a = std.json.decode_bytes<RpcAssetResp>(std.bytes.of_str(paged(l, "/market/rpc/asset/${mint_both.text()}")))?
+    assert resp_a.found && resp_a.id == mint_both.text()
+    assert resp_a.name == "Blood DAS" && resp_a.symbol == "BDAS" && resp_a.uri == "https://example.com/bdas.json"
+    assert resp_a.decimals == 6 && resp_a.supply == "900000000000000"
+    assert near(resp_a.priceUsd, 0.30) && resp_a.holders == 42
+    assert resp_a.creator == .Some(maker.text())
+    assert resp_a.tokenProgram == TOKEN_2022.text()
+    assert resp_a.mintAuthority == .Some(mint_auth.text())
+    assert resp_a.freezeAuthority == .Some(freeze_auth.text())
+    assert resp_a.curve == .Some(curve_of(mint_both).text())
+    assert resp_a.pool == .Some(pool.text())
+    assert resp_a.bonded == 1_800_750_000 && resp_a.whole == 1
+    assert resp_a.extensions.len() == 3
+    assert resp_a.extensions[0] == "transferFeeConfig"
+    assert resp_a.extensions[1] == "permanentDelegate"
+    assert resp_a.extensions[2] == "tokenMetadata"
+
+    // Case B: Classic SPL Token mint ONLY in Store (not in Market.coins), with Metaplex metadata PDA in Store.
+    let mint_spl = synth_key(11, 0xa4)
+    let data_spl = Vec.zeroed_u8(82)
+    data_spl.put_u32_le(0, 1)
+    Vec.copy_from_slice(mut data_spl, 4, mint_auth.bytes, 0, 32)
+    data_spl.put_u64_le(36, 123_456_789_000)
+    data_spl[44] = 9
+    data_spl[45] = 1
+    data_spl.put_u32_le(46, 0)
+    l.bank.store.put(mint_spl, Account { owner: TOKEN, lamports: 1_461_600, data: move data_spl, executable: false })
+    put_metaplex_metadata(mut l.bank.store, mint_spl, "Store SPL", "SSPL", "https://example.com/sspl.json")
+
+    let resp_b = std.json.decode_bytes<RpcAssetResp>(std.bytes.of_str(paged(l, "/market/rpc/asset/${mint_spl.text()}")))?
+    assert resp_b.found && resp_b.name == "Store SPL" && resp_b.symbol == "SSPL" && resp_b.uri == "https://example.com/sspl.json"
+    assert resp_b.decimals == 9 && resp_b.supply == "123456789000"
+    assert resp_b.tokenProgram == TOKEN.text()
+    assert resp_b.mintAuthority == .Some(mint_auth.text()) && resp_b.freezeAuthority is .None
+    assert resp_b.curve is .None && resp_b.pool is .None && resp_b.whole == 0 && resp_b.extensions.is_empty()
+
+    // Case B2: Token-2022 mint ONLY in Store (not in Market.coins) with embedded TokenMetadata TLV (kind 19) + TransferHook.
+    let mint_t22_only = synth_key(15, 0xa4)
+    let meta_body = Vec.zeroed_u8(64)
+    worded(mut meta_body, "T22 Store Only")
+    worded(mut meta_body, "T22S")
+    worded(mut meta_body, "https://example.com/t22s.json")
+    let data_t22_only = Vec.zeroed_u8(166 + (4 + 64) + (4 + meta_body.len()))
+    data_t22_only.put_u64_le(36, 555_000_000)
+    data_t22_only[44] = 6
+    data_t22_only[45] = 1
+    data_t22_only[165] = 1
+    let o2: u64 = 166
+    data_t22_only.put_u16_le(o2, 14); data_t22_only.put_u16_le(o2 + 2, 64); o2 += 68 // transferHook
+    data_t22_only.put_u16_le(o2, 19); data_t22_only.put_u16_le(o2 + 2, meta_body.len().to_u16())
+    Vec.copy_from_slice(mut data_t22_only, o2 + 4, meta_body, 0, meta_body.len())
+    l.bank.store.put(mint_t22_only, Account { owner: TOKEN_2022, lamports: 2_000_000, data: move data_t22_only, executable: false })
+
+    let resp_b2 = std.json.decode_bytes<RpcAssetResp>(std.bytes.of_str(paged(l, "/market/rpc/asset/${mint_t22_only.text()}")))?
+    assert resp_b2.found && resp_b2.name == "T22 Store Only" && resp_b2.symbol == "T22S" && resp_b2.uri == "https://example.com/t22s.json"
+    assert resp_b2.tokenProgram == TOKEN_2022.text() && resp_b2.supply == "555000000" && resp_b2.decimals == 6
+    assert resp_b2.extensions.len() == 2 && resp_b2.extensions[0] == "transferHook" && resp_b2.extensions[1] == "tokenMetadata"
+
+    // Case C: Coin ONLY in Market.coins (mint not in Store).
+    let mint_coin_only = synth_key(12, 0xa4)
+    l.market.births(l.bank.store, [birth_named(mint_coin_only, maker, "Coin Only", "CONL", "https://example.com/conl.json", false)])
+    let resp_c = std.json.decode_bytes<RpcAssetResp>(std.bytes.of_str(paged(l, "/market/rpc/asset/${mint_coin_only.text()}")))?
+    assert resp_c.found && resp_c.name == "Coin Only" && resp_c.symbol == "CONL" && resp_c.decimals == 6
+    assert resp_c.supply == "1000000000000000" && resp_c.tokenProgram == TOKEN.text() && resp_c.mintAuthority is .None
+
+    // Case D: Unknown pubkey AND a non-mint System wallet in Store both report found=false.
+    let wallet_acc = synth_key(13, 0xa4)
+    l.bank.store.put(wallet_acc, Account { owner: SYSTEM, lamports: 5_000_000, data: [], executable: false })
+    let resp_d1 = std.json.decode_bytes<RpcAssetResp>(std.bytes.of_str(paged(l, "/market/rpc/asset/${wallet_acc.text()}")))?
+    assert !resp_d1.found && resp_d1.id == wallet_acc.text()
+    let resp_d2 = std.json.decode_bytes<RpcAssetResp>(std.bytes.of_str(paged(l, "/market/rpc/asset/${synth_key(14, 0xa4).text()}")))?
+    assert !resp_d2.found
+}
+
+test "rpc stream endpoint filters delta blocks, swaps, spoofs, and fundings strictly by slot > since" {
+    let l = calm_live()
+    l.market.sol = 180.0
+    let signer = synth_key(1, 0xa5)
+    let mint = synth_key(2, 0xa5)
+    let maker = synth_key(3, 0xa5)
+    l.market.births(l.bank.store, [birth_named(mint, maker, "Stream Coin", "STRM", "https://example.com/strm.json", false)])
+
+    // Record 10 blocks (slots 940_001..940_010), plus swaps, spoofs, fundings, and fees across them.
+    for i in 1u64..11 {
+        let sl = 940_000 + i
+        l.market.slot = sl
+        l.market.now = 1_800_800_000 + i
+        let raw_fee = build_fee_tx(false, [signer], [mint], [COMPUTE_BUDGET], [(2, [], cb_price_data(i * 5_000))])
+        let .Some(tf) = read_transaction(raw_fee) else { assert false; return }
+        l.market.fees.hear_tx(tf, raw_fee, tf.keys, tf.writable)
+        l.market.fees.finish_block(sl, l.market.now)
+
+        l.market.explorer.record_block(ExpBlock {
+            slot: sl, parent: sl - 1, at: l.market.now, late_ms: 10, tx_count: 50, ran: 4, passed: 4, exec_us: 200,
+            births: 0, swaps: 1, fundings: 1, masked_count: if i % 2 == 0 { 1 } else { 0 }, hash: synth_key(50 + i, 0xa5),
+        })
+        l.market.explorer.record_tx(ExpTx {
+            seal: exp_test_seal(i, 0xa5),
+            slot: sl,
+            at: l.market.now.to_u32(),
+            ok: true,
+            kind: if i % 2 == 0 { EXP_KIND_SELL } else { EXP_KIND_BUY },
+            signer,
+            mint,
+            sol_lamports: 1_000_000_000,
+            usd: 180.0,
+            tokens: 1000.0,
+            price_usd: 0.18,
+            origin: if i % 2 == 0 { ORIGIN_CUSTOM_BOT } else { ORIGIN_AXIOM },
+            masked: if i % 2 == 0 { ORIGIN_PHOTON } else { ORIGIN_NONE },
+            mask_kind: if i % 2 == 0 { MASK_DUST_FEE } else { MASK_NONE },
+            program: PUMP,
+            fee: 5_000,
+            units: 80_000,
+            accounts: 6,
+            ix_count: 2,
+            funder: SYSTEM,
+        })
+        l.market.funders.record(synth_key(100 + i, 0xa5), signer, 2_000_000_000, l.market.now.to_u32(), sl)
+    }
+
+    // Full stream (since = 0): newest 8 blocks (940_010..940_003), swaps, spoofs, fundings, fees.
+    let full = paged(l, "/market/rpc/stream")
+    rpc_assert_valid_json(full)
+    assert full.contains("\"slot\":940010,\"at\":1800800010,\"sol\":180.0,")
+    assert full.contains("\"funders\":10,\"coins\":1,\"fees\":{\"economy\":")
+    assert full.contains("[940010,940009,")
+    assert full.contains("[940003,940002,")
+    assert !full.contains("[940002,940001,") // capped at 8 blocks
+
+    // Delta stream since slot 940_008: only slots 940_009 and 940_010!
+    let delta = paged(l, "/market/rpc/stream/940008")
+    rpc_assert_valid_json(delta)
+    assert delta.contains("[940010,940009,") && delta.contains("[940009,940008,")
+    assert !delta.contains("[940008,940007,")
+    assert delta.contains(page_seal(exp_test_seal(10, 0xa5)))
+    assert delta.contains(page_seal(exp_test_seal(9, 0xa5)))
+    assert !delta.contains(page_seal(exp_test_seal(8, 0xa5)))
+    // Spoofs: slot 940_010 is even (masked), slot 940_009 is odd (honest).
+    assert delta.contains("\"spoofs\":[[\"${page_seal(exp_test_seal(10, 0xa5))}\",940010,")
+    assert delta.contains("\"fundings\":[[\"${synth_key(110, 0xa5).text()}\",")
+    assert !delta.contains(synth_key(108, 0xa5).text())
+
+    // Caught up stream (since = 940_010): all delta lists empty.
+    let empty = paged(l, "/market/rpc/stream/940010")
+    rpc_assert_valid_json(empty)
+    assert empty.contains("\"blocks\":[],\"swaps\":[],\"spoofs\":[],\"fundings\":[]")
+
+    assert paged(l, "/market/rpc/stream/bad") == "none"
+}
+
+test "Live.step preserves local SOL balances on raw SystemProgram transfers and Live.take hydrates unknown/stale accounts" {
+    let l = calm_live()
+    l.market.sol = 150.0
+
+    let alice = synth_key(1, 0xa6)
+    let bob = synth_key(2, 0xa6)
+    let charlie = synth_key(3, 0xa6)
+    let unknown_dest = synth_key(4, 0xa6)
+    let blk_hash = synth_key(5, 0xa6)
+
+    // Pre-populate alice (10 SOL), bob (2 SOL), charlie (5 SOL) as known & non-stale in Store.
+    l.bank.store.put(alice, Account { owner: SYSTEM, lamports: 10_000_000_000, data: [], executable: false })
+    l.bank.store.put(bob, Account { owner: SYSTEM, lamports: 2_000_000_000, data: [], executable: false })
+    l.bank.store.put(charlie, Account { owner: SYSTEM, lamports: 5_000_000_000, data: [], executable: false })
+
+    // Tx 1: Bare SystemProgram.Transfer alice -> bob (1.5 SOL, base fee = 5_000).
+    let tx1 = build_system_tx([alice], [bob], [(0, 1, sys_transfer_data(1_500_000_000))])
+    // Tx 2: ComputeBudget(limit=10_000, price=500_000 -> priority=5_000) + SystemProgram.Transfer alice -> bob (0.5 SOL, total fee = 10_000).
+    let tx2 = build_fee_tx(
+        false,
+        [alice],
+        [bob],
+        [COMPUTE_BUDGET, SYSTEM],
+        [
+            (2, [], cb_limit_data(10_000)),
+            (2, [], cb_price_data(500_000)),
+            (3, [0, 1], sys_transfer_data(500_000_000)),
+        ],
+    )
+    let frame1 = exp_test_block_frame(950_001, 950_000, 1_800_900_001_000, 12, blk_hash, [tx1, tx2])
+    let _ = l.take(frame1)
+
+    // Both alice and bob MUST remain sure == true with exact updated lamports & changedSlot == 950_001!
+    assert l.bank.store.sure(alice) && l.bank.store.sure(bob)
+    assert l.bank.store.balance(alice) == 10_000_000_000 - 1_500_005_000 - 500_010_000
+    assert l.bank.store.balance(bob) == 2_000_000_000 + 1_500_000_000 + 500_000_000
+    assert l.bank.store.changed(alice) == 950_001 && l.bank.store.changed(bob) == 950_001
+    // FeeOracle also observed both txs in block 950_001 (1 unpaid, 1 paid at 500_000 microLamports/CU).
+    assert l.market.fees.slots.len() == 1
+    assert l.market.fees.slots[0].tx_count == 2 && l.market.fees.slots[0].paid_txs == 1 && l.market.fees.slots[0].p50 == 500_000
+
+    // Tx 3: Insufficient balance (alice tries to send 50 SOL) -> falls back to spoil!
+    let tx3 = build_system_tx([alice], [bob], [(0, 1, sys_transfer_data(50_000_000_000))])
+    // Tx 4: Transfer to unknown recipient (charlie -> unknown_dest) -> falls back to spoil!
+    let tx4 = build_system_tx([charlie], [unknown_dest], [(0, 1, sys_transfer_data(1_000_000_000))])
+    let frame2 = exp_test_block_frame(950_002, 950_001, 1_800_900_002_000, 14, blk_hash, [tx3, tx4])
+    let _ = l.take(frame2)
+
+    assert !l.bank.store.sure(alice) && !l.bank.store.sure(bob) && !l.bank.store.sure(charlie)
+    // Balances remain unchanged on failed fast-path (spoiled instead of corrupted).
+    assert l.bank.store.balance(alice) == 7_999_985_000
+    assert l.bank.store.balance(charlie) == 5_000_000_000
+
+    // Read-through hydration via Live.take query frames:
+    let fresh_wallet = synth_key(6, 0xa6)
+    let unknown_wallet = synth_key(7, 0xa6)
+    let unknown_when_not_ready = synth_key(8, 0xa6)
+    l.bank.store.put(fresh_wallet, Account { owner: SYSTEM, lamports: 1_234_567, data: [], executable: false })
+
+    // 1. Unknown account queried via /market/rpc/account/<ADDR> -> enqueued in l.doubts.lacks!
+    let .Some(resp1) = l.take(rpc_query_frame(1, "/market/rpc/account/${unknown_wallet.text()}")) else { assert false; return }
+    assert resp1.byte(12) == 1 // found == 1
+    assert l.doubts.known.contains(unknown_wallet)
+
+    // 2. Stale account (charlie) queried via /market/rpc/balance/<ADDR> -> enqueued in l.doubts.lacks!
+    let .Some(resp2) = l.take(rpc_query_frame(2, "/market/rpc/balance/${charlie.text()}")) else { assert false; return }
+    assert resp2.byte(12) == 1
+    assert l.doubts.known.contains(charlie)
+
+    // 3. Fresh known account (fresh_wallet) queried via /market/rpc/balance/<ADDR> -> NOT enqueued!
+    let _ = l.take(rpc_query_frame(3, "/market/rpc/balance/${fresh_wallet.text()}"))
+    assert !l.doubts.known.contains(fresh_wallet)
+
+    // 4. When doubts.ready is false, queries must NOT enqueue lacks.
+    l.doubts.ready = false
+    let _ = l.take(rpc_query_frame(4, "/market/rpc/account/${unknown_when_not_ready.text()}"))
+    assert !l.doubts.known.contains(unknown_when_not_ready)
+
+    // 5. BLOODMK1 v5 snapshot format remains untouched and Live.load_market restores cleanly with a fresh FeeOracle.
+    let snap = l.market.snapshot()
+    assert std.bytes.load_u32_le(snap, 8) == 5
+    let l2 = calm_live()
+    assert l2.load_market(snap)
+    assert l2.market.fees.slots.len() == 0 && l2.market.fees.accounts.len() == 0
+}

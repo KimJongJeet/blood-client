@@ -26,7 +26,7 @@ const MAIN: Entry[] = [
 ];
 const MORE: [string, Entry[]][] = [
   ["Look closer", [["/bank", "Blood bank"], ["/clients", "Blood count"], ["/reach", "Reach"], ["/record", "Signed record"]]],
-  ["Build", [["/roadmap", "Roadmap"], ["/source", "Source"], ["/api/live", "Live feed"], [OURS, "GitHub"], [BLOOD, "Blood language"]]],
+  ["Build", [["/rpc", "RPC & API"], ["/roadmap", "Roadmap"], ["/source", "Source"], ["/api/live", "Live feed"], [OURS, "GitHub"], [BLOOD, "Blood language"]]],
 ];
 /** The square buttons beside the wallet. */
 const TOOL = "grid h-9 shrink-0 place-items-center rounded-[10px] border border-white/15 text-white/85 transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white";
@@ -36,6 +36,7 @@ export function Header() {
   const path = usePathname();
   // Not the path: the screener's own address has another one for the same page.
   const here = `/${useSelectedLayoutSegment() ?? ""}`;
+  const inMore = MORE.some(([, entries]) => entries.some(([href]) => href === here));
   const [open, setOpen] = useState<"more" | "all" | null>(null);
   const bar = useRef<HTMLElement>(null);
 
@@ -78,7 +79,7 @@ export function Header() {
             );
           })}
           <div className="relative flex h-full items-center">
-            <button type="button" onClick={() => setOpen(open === "more" ? null : "more")} aria-expanded={open === "more"} className={`flex h-full items-center gap-1.5 transition-colors ${open === "more" ? "text-white" : "text-white/85 hover:text-white"}`}>
+            <button type="button" onClick={() => setOpen(open === "more" ? null : "more")} aria-expanded={open === "more"} className={`flex h-full items-center gap-1.5 transition-colors ${inMore ? "text-accent" : open === "more" ? "text-white" : "text-white/85 hover:text-white"}`}>
               More <CaretDown size={14} weight="bold" className={`transition-transform duration-200 ${open === "more" ? "rotate-180" : ""}`} />
             </button>
             <AnimatePresence>

@@ -32,6 +32,8 @@ pub struct Errand {
     priv body: Vec<u8>
     priv came_ns: u64
     priv turn: u64
+    priv tried: Vec<[u8; 32]>
+    priv tried_turn: u64
 }
 
 /// An errand on a line that has not arrived yet: its place there, and the leader it is meant for.
@@ -49,7 +51,6 @@ priv struct Visit {
 
 /// How the lines and the errands went so far. A stranger is somebody who answered at the leader's address with
 /// another key.
-@derive(Copy)
 pub struct Tale {
     called: u64
     opened: u64
@@ -58,6 +59,8 @@ pub struct Tale {
     taken: u64
     read: u64
     over: u64
+    waiting: u64
+    rebroadcasts: u64
 }
 
 /// `word` is what somebody has to know to hand in a transaction. Without one nobody can. `hashes` are the last
@@ -69,6 +72,13 @@ pub struct Courier {
     word: Vec<u8>
     errands: Vec<Errand>
     tale: Tale
+    recent_leaders: Vec<[u8; 32]>
+    landed_sigs: Vec<(u64, [u8; 64])>
+    watch_seals: Vec<[u8; 64]>
+    matched_sigs: Vec<(u64, [u8; 64])>
+    blocks_seen: u64
+    last_sig: str
+    last_leaders: u64
     priv secret: [u8; 32]
     priv trust: Trust
     priv visits: Vec<Visit>
@@ -96,12 +106,19 @@ priv const LEADS_NS: u64 = 900_000_000
 priv const AWAKE_NS: u64 = 60_000_000_000
 
 /// Errands we remember, and for how long after they came if we need their room for nothing else.
-priv const ERRANDS_MAX: u64 = 64
+priv const ERRANDS_MAX: u64 = 256
 priv const REMEMBER_NS: u64 = 300_000_000_000
 
 /// One errand in a tenth of a second, and so many more at once.
 priv const PACE_NS: u64 = 100_000_000
-priv const RUSH: u64 = 20
+priv const RUSH: u64 = 40
+
+/// Recent slot leaders remembered for multi-leader fan-out, and how many extra open warm lines receive a waiting errand.
+priv const RECENT_LEADERS_MAX: u64 = 4
+priv const FANOUT_MAX: u64 = 2
+
+/// Landed transaction signatures remembered for immediate signatureSubscribe resolution.
+priv const LANDED_MAX: u64 = 512
 
 /// Lines at the same time, and errands on one of them. A line that had more is closed and called anew.
 priv const VISITS_MAX: u64 = 24
@@ -134,7 +151,14 @@ pub fn Courier.new(secret: [u8; 32], trust: Trust, word: [u8]) -> Courier {
         outbox: []
         word: word.to_vec()
         errands: []
-        tale: Tale { called: 0, opened: 0, strangers: 0, silent: 0, taken: 0, read: 0, over: 0 }
+        tale: Tale { called: 0, opened: 0, strangers: 0, silent: 0, taken: 0, read: 0, over: 0, waiting: 0, rebroadcasts: 0 }
+        recent_leaders: []
+        landed_sigs: []
+        watch_seals: []
+        matched_sigs: []
+        blocks_seen: 0
+        last_sig: ""
+        last_leaders: 0
         secret, trust
         visits: []
         hashes: []
@@ -154,22 +178,32 @@ pub fn Courier.new(secret: [u8; 32], trust: Trust, word: [u8]) -> Courier {
 
 // Errands
 
-/// Takes a transaction in.
+/// Takes a transaction in. Records `last_sig` and `last_leaders` on `.Taken` or `.Known`.
 pub fn Courier.take(mut c: Courier, body: [u8], now: Now) -> Intake {
     let paced = later(c.paced_ns, now.ns) + PACE_NS
     if paced > now.ns + PACE_NS * RUSH { return .Busy }
     c.paced_ns = paced
     let .Some(errand) = read_errand(body) else { return .Wrong }
     for e in c.errands {
-        if e.seal == errand.seal { return .Known }
+        if e.seal == errand.seal {
+            c.last_sig = e.name.clone()
+            c.last_leaders = e.leaders.len()
+            return .Known
+        }
     }
     if c.errands.len() >= ERRANDS_MAX && !c.make_room() { return .Full }
+    c.last_sig = errand.name.clone()
+    c.last_leaders = 0
     errand.number = c.next
     errand.came_ns = now.ns
     c.next += 1
     c.errands.push(move errand)
     c.tale.taken += 1
+    c.tale.waiting += 1
     c.due_ns = 0
+    let idx = c.errands.len() - 1
+    let leader_vi = c.send_warm_leader(idx, now)
+    c.fan_out_errand(idx, leader_vi)
     .Taken
 }
 
@@ -188,7 +222,19 @@ priv fn read_errand(body: [u8]) -> Option<Errand> {
     // The newest kind of message names it before the accounts, the others behind them.
     let at = if keys.columns { first.from + 8 } else { keys.at + keys.count * 32 }
     let seal = seal_of(body[first.seal..first.seal + SIGNATURE])
-    .Some(Errand { name: base58(seal), fate: .Waiting, leaders: [], number: 0, seal, hash: key_of(body[at..at + 32]), body: body.to_vec(), came_ns: 0, turn: 0 })
+    .Some(Errand {
+        name: base58(seal)
+        fate: .Waiting
+        leaders: []
+        number: 0
+        seal
+        hash: key_of(body[at..at + 32])
+        body: body.to_vec()
+        came_ns: 0
+        turn: 0
+        tried: []
+        tried_turn: 0
+    })
 }
 
 /// Forgets the oldest errand that is done.
@@ -198,7 +244,13 @@ priv fn Courier.make_room(mut c: Courier) -> bool {
     }
     // Two leaders had all of it, and it is in no block: it most likely never will be.
     for i in 0..c.errands.len() {
-        if c.errands[i].leaders.len() >= 2 { return c.errands.try_remove(i) is .Some(_) }
+        if c.errands[i].leaders.len() >= 2 {
+            if c.errands.try_remove(i) is .Some(_) {
+                if c.tale.waiting > 0 { c.tale.waiting -= 1 }
+                return true
+            }
+            return false
+        }
     }
     false
 }
@@ -211,24 +263,68 @@ fn Courier.is_awake(c: Courier, now: Now) -> bool {
     false
 }
 
+/// Records a landed signature in the bounded ring.
+priv fn Courier.remember_landed(mut c: Courier, slot: u64, seal: [u8; 64]) {
+    if c.landed_sigs.len() >= LANDED_MAX { c.landed_sigs.drop_front(1) }
+    c.landed_sigs.push((slot, seal))
+}
+
 /// Looks for our errands in a block that passed just now.
 pub fn Courier.read(mut c: Courier, x: Reading, slot: u64, now: Now) {
     if c.hashes.len() >= HASHES_MAX { c.hashes.drop_front(1) }
     c.hashes.push((slot, x.last))
     c.read_ns = now.ns
+    c.blocks_seen += 1
     for i in 0..c.errands.len() {
         if c.errands[i].fate is .Read { .. } { continue }
         let seal = c.errands[i].seal
         let start = std.bytes.load_u64_le(seal, 0)
         for s in x.signed {
             if std.bytes.load_u64_le(x.body, s.seal) != start || !x.body[s.seal..s.seal + SIGNATURE].eq(seal) { continue }
+            if c.errands[i].fate == .Waiting && c.tale.waiting > 0 { c.tale.waiting -= 1 }
             if c.errands[i].fate == .Over { c.tale.over -= 1 }
             c.tale.read += 1
             c.errands[i].fate = .Read { slot, ms: (now.ns - c.errands[i].came_ns) / 1_000_000 }
+            c.remember_landed(slot, seal)
             break
         }
         if c.errands[i].fate == .Waiting && c.age_of(c.errands[i].hash) is .Some(age) && age >= HASH_BLOCKS { c.give_up(i) }
     }
+    // Only scan block signatures for WebSocket subscribers when at least one signatureSubscribe is active.
+    if !c.watch_seals.is_empty() {
+        for seal in c.watch_seals {
+            let start = std.bytes.load_u64_le(seal, 0)
+            for s in x.signed {
+                if std.bytes.load_u64_le(x.body, s.seal) != start || !x.body[s.seal..s.seal + SIGNATURE].eq(seal) { continue }
+                c.matched_sigs.push((slot, seal))
+                c.remember_landed(slot, seal)
+                break
+            }
+        }
+    }
+}
+
+/// Returns the slot where `seal` was already observed as landed, if known.
+pub fn Courier.landed_slot(c: Courier, seal: [u8; 64]) -> Option<u64> {
+    for e in c.errands {
+        if e.seal == seal && e.fate is .Read { slot, .. } { return .Some(slot) }
+    }
+    let i = c.landed_sigs.len()
+    while i > 0 {
+        i -= 1
+        if c.landed_sigs[i].1 == seal { return .Some(c.landed_sigs[i].0) }
+    }
+    .None
+}
+
+/// Returns the blockhash recorded for `slot`, if still in `hashes`.
+pub fn Courier.hash_for_slot(c: Courier, slot: u64) -> Option<[u8; 32]> {
+    let i = c.hashes.len()
+    while i > 0 {
+        i -= 1
+        if c.hashes[i].0 == slot { return .Some(c.hashes[i].1) }
+    }
+    .None
 }
 
 /// How many blocks passed since the one with this hash.
@@ -239,7 +335,21 @@ priv fn Courier.age_of(c: Courier, hash: [u8; 32]) -> Option<u64> {
     .None
 }
 
+/// Checks if a blockhash is still valid within `HASH_BLOCKS`. Returns `(slot, left)` if valid.
+pub fn Courier.check_hash(c: Courier, hash: [u8; 32]) -> Option<(u64, u64)> {
+    let count = c.hashes.len()
+    for i in 0..count {
+        if c.hashes[i].1 == hash {
+            let age = count - 1 - i
+            if age < HASH_BLOCKS { return .Some((c.hashes[i].0, HASH_BLOCKS - age)) }
+            return .None
+        }
+    }
+    .None
+}
+
 priv fn Courier.give_up(mut c: Courier, i: u64) {
+    if c.errands[i].fate == .Waiting && c.tale.waiting > 0 { c.tale.waiting -= 1 }
     c.errands[i].fate = .Over
     c.tale.over += 1
 }
@@ -247,11 +357,14 @@ priv fn Courier.give_up(mut c: Courier, i: u64) {
 /// Takes back what we read in a block that the network went on without.
 pub fn Courier.forget(mut c: Courier, slot: u64) {
     c.hashes.retain { one => one.0 != slot }
+    c.landed_sigs.retain { one => one.0 != slot }
+    c.matched_sigs.retain { one => one.0 != slot }
     for i in 0..c.errands.len() {
         let .Read { slot: of, .. } = c.errands[i].fate else { continue }
         if of != slot { continue }
         c.errands[i].fate = .Waiting
         c.tale.read -= 1
+        c.tale.waiting += 1
         c.due_ns = 0
     }
 }
@@ -278,6 +391,9 @@ pub fn Courier.on_leader(mut c: Courier, turn: u64, key: [u8; 32]) {
     c.leader = key
     c.fresh = true
     c.due_ns = 0
+    c.recent_leaders.retain { one => one != key }
+    if c.recent_leaders.len() >= RECENT_LEADERS_MAX { c.recent_leaders.drop_front(1) }
+    c.recent_leaders.push(key)
 }
 
 /// When the lines have to be looked after again.
@@ -303,7 +419,12 @@ pub fn Courier.tick(mut c: Courier, roster: Roster, now: Now) {
     }
     if !c.errands.is_empty() && c.errands[0].fate != .Waiting && now.ns > c.errands[0].came_ns + REMEMBER_NS { let _ = c.errands.try_remove(0) }
     let awake = c.is_awake(now)
-    if awake && now.ns < c.turn_end_ns { c.visit_leader(roster, now) }
+    let leader_vi: Option<u64> = if awake && now.ns < c.turn_end_ns { c.visit_leader(roster, now) } else { .None }
+    if awake {
+        for e in 0..c.errands.len() {
+            if c.errands[e].fate == .Waiting { c.fan_out_errand(e, leader_vi) }
+        }
+    }
     for v in move std.mem.take(mut c.visits) {
         c.look_after(mut v, awake, now)
         if !v.line.is_over() { c.visits.push(move v) }
@@ -336,9 +457,60 @@ priv fn Courier.look_after(mut c: Courier, mut v: Visit, awake: bool, now: Now) 
     }
 }
 
+/// Immediately sends a newly accepted errand over an already-open warm line to the current leader.
+priv fn Courier.send_warm_leader(mut c: Courier, e: u64, now: Now) -> Option<u64> {
+    if c.turn == 0 || now.ns >= c.turn_end_ns { return .None }
+    for i in 0..c.visits.len() {
+        if c.visits[i].key != c.leader || c.visits[i].line.state != .Open { continue }
+        if c.visits[i].line.parcels.len() >= HANDED_MAX { continue }
+        c.visits[i].turn = c.turn
+        c.errands[e].turn = c.turn
+        let place = c.visits[i].line.give(c.errands[e].body)
+        c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
+        return .Some(i)
+    }
+    .None
+}
+
+/// Finds an open warm visit for `key`, excluding `skip_visit` and its destination address.
+priv fn Courier.find_open_visit(c: Courier, key: [u8; 32], skip_visit: Option<u64>) -> Option<u64> {
+    for i in 0..c.visits.len() {
+        if skip_visit is .Some(sv) {
+            if sv == i || c.visits[i].line.to == c.visits[sv].line.to { continue }
+        }
+        if c.visits[i].key != key || c.visits[i].line.state != .Open { continue }
+        if c.visits[i].line.parcels.len() >= HANDED_MAX { continue }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Fans out a waiting errand to up to `FANOUT_MAX` other open warm lines from `recent_leaders`.
+priv fn Courier.fan_out_errand(mut c: Courier, e: u64, skip_visit: Option<u64>) {
+    if c.errands[e].fate != .Waiting || c.visits.is_empty() || c.recent_leaders.is_empty() { return }
+    if c.errands[e].tried_turn != c.turn {
+        c.errands[e].tried.clear()
+        c.errands[e].tried_turn = c.turn
+    }
+    let sent_extra = c.errands[e].tried.len()
+    if sent_extra >= FANOUT_MAX { return }
+    let r = c.recent_leaders.len()
+    while r > 0 && sent_extra < FANOUT_MAX {
+        r -= 1
+        let key = c.recent_leaders[r]
+        if key == c.leader || c.errands[e].leaders.contains(key) || c.errands[e].tried.contains(key) { continue }
+        let .Some(i) = c.find_open_visit(key, skip_visit) else { continue }
+        let place = c.visits[i].line.give(c.errands[e].body)
+        c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: key })
+        c.errands[e].tried.push(key)
+        c.tale.rebroadcasts += 1
+        sent_extra += 1
+    }
+}
+
 /// Puts everything that waits on a line to the leader, once in every turn.
-priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) {
-    let .Some(i) = c.line_to_leader(roster, now) else { return }
+priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) -> Option<u64> {
+    let .Some(i) = c.line_to_leader(roster, now) else { return .None }
     c.visits[i].turn = c.turn
     for e in 0..c.errands.len() {
         if c.errands[e].fate != .Waiting || c.errands[e].turn == c.turn { continue }
@@ -346,6 +518,7 @@ priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) {
         let place = c.visits[i].line.give(c.errands[e].body)
         c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
     }
+    .Some(i)
 }
 
 /// The place of the line to the leader. If there is none, the leader is called, but only once in a turn.
@@ -401,25 +574,55 @@ pub fn push_tale(mut out: std.bytes.Bytes, t: Tale) {
     push_number(mut out, "taken", t.taken)
     push_number(mut out, "read", t.read)
     push_number(mut out, "over", t.over)
+    push_number(mut out, "waiting", t.waiting)
+    push_number(mut out, "rebroadcasts", t.rebroadcasts)
     out.push_byte('}')
+}
+
+/// JSON response for `POST /send`.
+pub fn render_intake(state: str, signature: str, leaders: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"signature\":\"")
+    out.push_str(signature)
+    out.push_byte('"')
+    push_text(mut out, "state", state)
+    push_number(mut out, "leaders", leaders)
+    out.push_byte('}')
+    out.into_vec()
 }
 
 /// The page with a blockhash: the slot of its block, the hash, and for how many blocks more it is good.
 pub fn render_blockhash(c: Courier, now: Now) -> Option<Vec<u8>> {
     let (slot, hash, left) = c.recent(now)?
-    let out = std.bytes.Bytes.with_capacity(128)
+    let out = std.bytes.Bytes.with_capacity(160)
     out.push_str("{\"slot\":")
     out.push_u64(slot)
     push_text(mut out, "blockhash", base58(hash))
     push_number(mut out, "left", left)
+    push_number(mut out, "valid_until_slot", slot + left)
     out.push_byte('}')
     .Some(out.into_vec())
 }
 
-/// The page of the errand with this name: how many leaders have it, and in which block we read it.
-pub fn render_errand(c: Courier, name: [u8]) -> Option<Vec<u8>> {
+/// Checks whether a base58 blockhash is still valid within `HASH_BLOCKS`.
+pub fn render_blockhash_valid(c: Courier, text: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96)
+    if key_from(text) is .Some(hash) && c.check_hash(hash) is .Some((slot, left)) {
+        out.push_str("{\"valid\":true")
+        push_number(mut out, "slot", slot)
+        push_number(mut out, "left", left)
+        out.push_byte('}')
+    } else {
+        out.push_str("{\"valid\":false}")
+    }
+    out.into_vec()
+}
+
+/// The page of the errand with this name: how many leaders have it, in which block we read it, and its age.
+pub fn render_errand(c: Courier, name: [u8], now: Now) -> Option<Vec<u8>> {
     for e in c.errands {
         if !name.eq(std.bytes.of_str(e.name)) { continue }
+        let age_ms = if now.ns >= e.came_ns { (now.ns - e.came_ns) / 1_000_000 } else { 0 }
         let out = std.bytes.Bytes.with_capacity(256)
         out.push_str("{\"leaders\":")
         out.push_u64(e.leaders.len())
@@ -429,6 +632,7 @@ pub fn render_errand(c: Courier, name: [u8]) -> Option<Vec<u8>> {
             push_number(mut out, "slot", slot)
             push_number(mut out, "ms", ms)
         }
+        push_number(mut out, "age_ms", age_ms)
         out.push_byte('}')
         return .Some(out.into_vec())
     }

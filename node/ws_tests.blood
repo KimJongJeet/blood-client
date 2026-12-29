@@ -1,0 +1,480 @@
+namespace bloodclient
+
+/// Encodes one unmasked server-to-client frame using `ws_push_frame`.
+priv fn encode_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    ws_push_frame(mut out, opcode, payload)
+    out.into_vec()
+}
+
+/// Builds a masked client-to-server RFC 6455 frame for testing.
+priv fn mask_frame(fin: bool, opcode: u8, mask: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(14 + payload.len())
+    out.push_byte((if fin { 0x80u8 } else { 0 }) | (opcode & 0x0F))
+    let n = payload.len()
+    if n < 126 {
+        out.push_byte(0x80 | n.to_u8())
+    } else if n <= 65_535 {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(mask)
+    for i in 0..n { out.push_byte(payload[i] ^ mask[i & 3]) }
+    out.into_vec()
+}
+
+/// Decodes all unmasked server-to-client frames from `buf` into `(opcode, payload)` pairs.
+priv fn decode_server_frames(buf: [u8]) -> Vec<(u8, Vec<u8>)> {
+    let out: Vec<(u8, Vec<u8>)> = []
+    let at: u64 = 0
+    while at < buf.len() {
+        assert at + 2 <= buf.len()
+        let b0 = buf[at]
+        let b1 = buf[at + 1]
+        assert (b0 & 0x80) != 0 && (b1 & 0x80) == 0
+        let opcode = b0 & 0x0F
+        let len7 = (b1 & 0x7F).to_u64()
+        let start = at + 2
+        let plen = len7
+        if len7 == 126 {
+            plen = std.bytes.load_u16_be(buf, at + 2).to_u64()
+            start = at + 4
+        } else if len7 == 127 {
+            plen = std.bytes.load_u64_be(buf, at + 2)
+            start = at + 10
+        }
+        assert start + plen <= buf.len()
+        out.push((opcode, buf[start..start + plen].to_vec()))
+        at = start + plen
+    }
+    out
+}
+
+priv fn sample_block(slot: u64, parent: u64, root: u64) -> WsBlock {
+    WsBlock {
+        slot
+        parent
+        root
+        leader: base58(identity(2).key)
+        txs: 42
+        shreds: 128
+        sigs: 55
+        verify_ms: 7
+        hash: hash_of(slot)
+    }
+}
+
+test "sha1 matches NIST FIPS 180-4 test vectors" {
+    assert std.enc.hex_str(sha1(b"")) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert std.enc.hex_str(sha1(b"abc")) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert std.enc.hex_str(sha1(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+}
+
+test "RFC 6455 handshake computes exact Sec-WebSocket-Accept and upgrades GET /ws" {
+    // Exact RFC 6455 Section 1.3 handshake vector.
+    assert ws_accept_key(b"dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let req = b"GET /ws HTTP/1.1\r\nHost: localhost:4790\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let .Some((kf, kt, head_end)) = parse_ws_upgrade(req) else { assert false; return }
+    assert req[kf..kt].eq(b"dGhlIHNhbXBsZSBub25jZQ==") && head_end == req.len()
+
+    let l = Ledger.new(1, 50093, courier())
+    let pages = Pages { live: [], nodes: [], coins: [] }
+    let resp = answer(req, pages, mut l, after(0)).into_str()?
+    assert resp == "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+
+    // Query parameters on /ws still upgrade cleanly; plain GET /ws without Upgrade returns 426.
+    let req_q = b"GET /ws?client=wscat HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    assert parse_ws_upgrade(req_q) is .Some(_)
+    let plain = answer(b"GET /ws HTTP/1.1\r\nHost: localhost\r\n\r\n", pages, mut l, after(0)).into_str()?
+    assert plain.starts_with("HTTP/1.1 426 ")
+}
+
+test "RFC 6455 masked frame decode and unmasked frame encode enforce protocol bounds" {
+    let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+    let short = mask_frame(true, WS_OP_TEXT, mask, b"hello")
+    // Truncated frames ask for more bytes.
+    for cut in 0..short.len() {
+        assert ws_decode_frame(short[0..cut]) is .NeedMore
+    }
+    let .Frame { opcode, fin, payload, consumed } = ws_decode_frame(short) else { assert false; return }
+    assert opcode == WS_OP_TEXT && fin && payload.view_of().eq(b"hello") && consumed == short.len()
+
+    // Extended 16-bit payload length (200 bytes).
+    let med_body = Vec.filled(200, 0x41u8)
+    let med = mask_frame(true, WS_OP_TEXT, mask, med_body)
+    let .Frame { opcode: op2, payload: p2, consumed: c2, .. } = ws_decode_frame(med) else { assert false; return }
+    assert op2 == WS_OP_TEXT && p2 == med_body && c2 == med.len()
+
+    // Unmasked client frame is rejected.
+    let unmasked = encode_frame(WS_OP_TEXT, b"nope")
+    assert ws_decode_frame(unmasked) is .Invalid
+
+    // Oversized frame (> 4096 bytes) is rejected immediately from its header.
+    let huge = mask_frame(true, WS_OP_TEXT, mask, Vec.filled(WS_FRAME_MAX + 1, 0x42u8))
+    assert ws_decode_frame(huge) is .Invalid
+
+    // Non-final control frame or RSV bit set is rejected.
+    let bad_ctrl = mask_frame(false, WS_OP_PING, mask, b"p")
+    assert ws_decode_frame(bad_ctrl) is .Invalid
+    let bad_rsv = short.clone()
+    bad_rsv[0] |= 0x40
+    assert ws_decode_frame(bad_rsv) is .Invalid
+
+    // Server-to-client unmasked frame encoding (short & 16-bit extended).
+    let enc_short = encode_frame(WS_OP_TEXT, b"ok")
+    assert enc_short == [0x81u8, 2, 'o', 'k']
+    let enc_med = encode_frame(WS_OP_TEXT, med_body)
+    assert enc_med[0] == 0x81 && enc_med[1] == 126 && std.bytes.load_u16_be(enc_med, 2) == 200 && enc_med.len() == 204
+    assert encode_frame(WS_OP_PING, b"")[0] == 0x89
+    assert encode_frame(WS_OP_PONG, b"x") == [0x8Au8, 1, 'x']
+    assert encode_frame(WS_OP_CLOSE, b"") == [0x88u8, 0]
+}
+
+test "WebSocket ping replies with pong, close responds cleanly, and unknown or bad JSON returns RPC errors" {
+    let mask: [u8; 4] = [0x11, 0x22, 0x33, 0x44]
+    let c = courier()
+    let client = WsClient.new(after(0))
+    let next_sub: u64 = 1
+
+    // Ping -> Pong
+    client.inbox.push_bytes(mask_frame(true, WS_OP_PING, mask, b"hb"))
+    // Unknown method -> -32601
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"programSubscribe\"}"))
+    // Malformed JSON -> -32700
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{not json"))
+    let (keep, changed) = client.process_inbox(mut next_sub, c, after(500))
+    assert keep && !changed && client.last_seen_ns == after(500).ns
+
+    let frames = decode_server_frames(client.outbox.view_of())
+    assert frames.len() == 3
+    assert frames[0].0 == WS_OP_PONG && frames[0].1.view_of().eq(b"hb")
+    assert frames[1].0 == WS_OP_TEXT
+    let j_unk = std.json.Cursor.new(frames[1].1)
+    assert j_unk.field("id")?.as_u64()? == 7 && j_unk.field("error")?.field("code")?.as_i64()? == -32601
+    assert frames[2].0 == WS_OP_TEXT
+    let j_bad = std.json.Cursor.new(frames[2].1)
+    assert j_bad.field("error")?.field("code")?.as_i64()? == -32700
+
+    // Close -> Close echo and closing flag set.
+    client.outbox.clear()
+    client.inbox.push_bytes(mask_frame(true, WS_OP_CLOSE, mask, b""))
+    let (keep2, _) = client.process_inbox(mut next_sub, c, after(600))
+    assert keep2 && client.closing
+    let close_frames = decode_server_frames(client.outbox.view_of())
+    assert close_frames.len() == 1 && close_frames[0].0 == WS_OP_CLOSE
+}
+
+test "slotSubscribe and slotUnsubscribe push slotNotification on verified blocks" {
+    let mask: [u8; 4] = [0xaa, 0xbb, 0xcc, 0xdd]
+    let c = courier()
+    let client = WsClient.new(after(0))
+    let next_sub: u64 = 1
+
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slotSubscribe\"}"))
+    let (keep, _) = client.process_inbox(mut next_sub, c, after(10))
+    assert keep && next_sub == 2 && client.subs.len() == 1
+    let sub_frames = decode_server_frames(client.outbox.view_of())
+    assert sub_frames.len() == 1
+    let j_sub = std.json.Cursor.new(sub_frames[0].1)
+    assert j_sub.field("result")?.as_u64()? == 1 && j_sub.field("id")?.as_u64()? == 1
+
+    client.outbox.clear()
+    assert client.on_block(sample_block(1050, 1049, 1018))
+    let push_frames = decode_server_frames(client.outbox.view_of())
+    assert push_frames.len() == 1 && push_frames[0].0 == WS_OP_TEXT
+    let j_not = std.json.Cursor.new(push_frames[0].1)
+    assert j_not.field("method")?.as_str()? == "slotNotification"
+    let params = j_not.field("params")?
+    assert params.field("subscription")?.as_u64()? == 1
+    let res = params.field("result")?
+    assert res.field("slot")?.as_u64()? == 1050 && res.field("parent")?.as_u64()? == 1049 && res.field("root")?.as_u64()? == 1018
+
+    // Unsubscribe stops further notifications; second unsubscribe returns false.
+    client.outbox.clear()
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"slotUnsubscribe\",\"params\":[1]}"))
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"slotUnsubscribe\",\"params\":[1]}"))
+    let (keep2, _) = client.process_inbox(mut next_sub, c, after(20))
+    assert keep2 && client.subs.is_empty()
+    let unsub_frames = decode_server_frames(client.outbox.view_of())
+    assert unsub_frames.len() == 2
+    assert std.json.Cursor.new(unsub_frames[0].1).field("result")?.as_bool()?
+    assert !std.json.Cursor.new(unsub_frames[1].1).field("result")?.as_bool()?
+
+    client.outbox.clear()
+    assert client.on_block(sample_block(1051, 1050, 1019))
+    assert client.outbox.is_empty()
+}
+
+test "blocksSubscribe and blocksUnsubscribe push blockNotification with verified block details" {
+    let mask: [u8; 4] = [0x01, 0x02, 0x03, 0x04]
+    let c = courier()
+    let client = WsClient.new(after(0))
+    let next_sub: u64 = 10
+
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":\"b1\",\"method\":\"blocksSubscribe\",\"params\":[\"all\"]}"))
+    let (keep, _) = client.process_inbox(mut next_sub, c, after(10))
+    assert keep && next_sub == 11
+    let sub_frames = decode_server_frames(client.outbox.view_of())
+    let j_sub = std.json.Cursor.new(sub_frames[0].1)
+    assert j_sub.field("result")?.as_u64()? == 10 && j_sub.field("id")?.as_str()? == "b1"
+
+    client.outbox.clear()
+    let blk = sample_block(2000, 1999, 1968)
+    assert client.on_block(blk)
+    let push_frames = decode_server_frames(client.outbox.view_of())
+    assert push_frames.len() == 1
+    let j_not = std.json.Cursor.new(push_frames[0].1)
+    assert j_not.field("method")?.as_str()? == "blockNotification"
+    let params = j_not.field("params")?
+    assert params.field("subscription")?.as_u64()? == 10
+    let r = params.field("result")?
+    assert r.field("slot")?.as_u64()? == 2000 && r.field("parent")?.as_u64()? == 1999
+    assert r.field("leader")?.as_str()? == base58(identity(2).key)
+    assert r.field("txs")?.as_u64()? == 42 && r.field("shreds")?.as_u64()? == 128 && r.field("sigs")?.as_u64()? == 55 && r.field("verifyMs")?.as_u64()? == 7
+    assert r.field("hash")?.as_str()? == base58(hash_of(2000))
+
+    client.outbox.clear()
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":\"b2\",\"method\":\"blocksUnsubscribe\",\"params\":[10]}"))
+    let (keep2, _) = client.process_inbox(mut next_sub, c, after(20))
+    assert keep2 && client.subs.is_empty()
+    let u = decode_server_frames(client.outbox.view_of())
+    assert std.json.Cursor.new(u[0].1).field("result")?.as_bool()?
+}
+
+test "signatureSubscribe fires signatureNotification and auto-unsubscribes one-shot" {
+    let mask: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+    let c = courier()
+    let tx_live = swap(501)
+    let seal_live = seal_of(tx_live[1..65])
+    let sig_live = base58(seal_live)
+    assert seal_from(std.bytes.of_str(sig_live)) == .Some(seal_live)
+
+    // Path 1: subscribe before the transaction lands, observe in verified block via Courier.read + matched_sigs.
+    let client = WsClient.new(after(0))
+    let next_sub: u64 = 1
+    let req_live = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"signatureSubscribe\",\"params\":[\"$sig_live\"]}"
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(req_live)))
+    let (keep, sig_changed) = client.process_inbox(mut next_sub, c, after(10))
+    assert keep && sig_changed && client.has_sig_sub()
+    let f1 = decode_server_frames(client.outbox.view_of())
+    assert f1.len() == 1 && std.json.Cursor.new(f1[0].1).field("result")?.as_u64()? == 1
+
+    // Register watched seal on courier and pass a verified block containing tx_live.
+    client.outbox.clear()
+    c.watch_seals.push(seal_live)
+    c.read(reading_of([swap(502), tx_live.clone()]), 3333, after(500))
+    assert c.matched_sigs.len() == 1 && c.matched_sigs[0].0 == 3333 && c.matched_sigs[0].1 == seal_live
+    let (ok, removed) = client.on_signature(c.matched_sigs[0].0, c.matched_sigs[0].1)
+    assert ok && removed && !client.has_sig_sub() && client.subs.is_empty()
+    let f_not = decode_server_frames(client.outbox.view_of())
+    assert f_not.len() == 1
+    let j = std.json.Cursor.new(f_not[0].1)
+    assert j.field("method")?.as_str()? == "signatureNotification"
+    let p = j.field("params")?
+    assert p.field("subscription")?.as_u64()? == 1
+    assert p.field("result")?.field("context")?.field("slot")?.as_u64()? == 3333
+    assert p.field("result")?.field("value")?.field("err")?.kind()? == .Null
+
+    // One-shot guarantee: repeated matching does not push again.
+    client.outbox.clear()
+    let (ok2, removed2) = client.on_signature(3334, seal_live)
+    assert ok2 && !removed2 && client.outbox.is_empty()
+
+    // Path 2: subscribe AFTER a transaction has already landed in Courier.errands.
+    let tx_done = swap(503)
+    let sig_done = base58(seal_of(tx_done[1..65]))
+    assert c.take(tx_done.clone(), after(600)) == .Taken
+    c.read(reading_of([tx_done.clone()]), 4444, after(700))
+
+    client.outbox.clear()
+    let req_done = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"signatureSubscribe\",\"params\":[\"$sig_done\"]}"
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(req_done)))
+    let (keep_done, changed_done) = client.process_inbox(mut next_sub, c, after(750))
+    assert keep_done && !changed_done && client.subs.is_empty()
+    let f_done = decode_server_frames(client.outbox.view_of())
+    assert f_done.len() == 2
+    assert std.json.Cursor.new(f_done[0].1).field("result")?.as_u64()? == 2
+    let j_done = std.json.Cursor.new(f_done[1].1)
+    assert j_done.field("method")?.as_str()? == "signatureNotification"
+    assert j_done.field("params")?.field("subscription")?.as_u64()? == 2
+    assert j_done.field("params")?.field("result")?.field("context")?.field("slot")?.as_u64()? == 4444
+
+    // Path 3: fragmented RFC 6455 text frame continuation for signatureSubscribe + signatureUnsubscribe.
+    let tx_frag = swap(504)
+    let seal_frag = seal_of(tx_frag[1..65])
+    let sig_frag = base58(seal_frag)
+    client.outbox.clear()
+    let req_frag = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"signatureSubscribe\",\"params\":[\"$sig_frag\"]}"
+    let frag_bytes = std.bytes.of_str(req_frag)
+    client.inbox.push_bytes(mask_frame(false, WS_OP_TEXT, mask, frag_bytes[0..25]))
+    client.inbox.push_bytes(mask_frame(true, WS_OP_CONT, mask, frag_bytes[25..frag_bytes.len()]))
+    let (keep_frag, changed_frag) = client.process_inbox(mut next_sub, c, after(800))
+    assert keep_frag && changed_frag && client.has_sig_sub()
+    let f_frag = decode_server_frames(client.outbox.view_of())
+    assert f_frag.len() == 1 && std.json.Cursor.new(f_frag[0].1).field("result")?.as_u64()? == 3
+
+    client.outbox.clear()
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"signatureUnsubscribe\",\"params\":[3]}"))
+    let (keep_u, changed_u) = client.process_inbox(mut next_sub, c, after(850))
+    assert keep_u && changed_u && client.subs.is_empty()
+    let f_u = decode_server_frames(client.outbox.view_of())
+    assert std.json.Cursor.new(f_u[0].1).field("result")?.as_bool()?
+
+    // Invalid signature returns -32602.
+    client.outbox.clear()
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"signatureSubscribe\",\"params\":[\"bad!sig\"]}"))
+    let _ = client.process_inbox(mut next_sub, c, after(900))
+    let f_bad = decode_server_frames(client.outbox.view_of())
+    assert std.json.Cursor.new(f_bad[0].1).field("error")?.field("code")?.as_i64()? == -32602
+}
+
+test "slow WebSocket client hitting WS_OUTBOX_MAX and WS_SUBS_MAX caps is handled safely" {
+    let mask: [u8; 4] = [0x42, 0x24, 0x13, 0x31]
+    let c = courier()
+    let client = WsClient.new(after(0))
+    let next_sub: u64 = 1
+
+    // Cap at WS_SUBS_MAX (16) subscriptions per client.
+    for i in 0..WS_SUBS_MAX {
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"blocksSubscribe\"}"
+        client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(req)))
+    }
+    let (ok, _) = client.process_inbox(mut next_sub, c, after(10))
+    assert ok && client.subs.len() == WS_SUBS_MAX
+
+    // 17th subscription is rejected with -32005.
+    client.outbox.clear()
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"slotSubscribe\"}"))
+    let (ok_over, _) = client.process_inbox(mut next_sub, c, after(20))
+    assert ok_over && client.subs.len() == WS_SUBS_MAX
+    let f_over = decode_server_frames(client.outbox.view_of())
+    assert std.json.Cursor.new(f_over[0].1).field("error")?.field("code")?.as_i64()? == -32005
+
+    // Slow reader that never drains outbox fails once WS_OUTBOX_MAX (65,536 bytes) would be exceeded.
+    client.outbox.clear()
+    let dropped = false
+    for slot in 1u64..100 {
+        if !client.on_block(sample_block(slot, slot - 1, 0)) {
+            dropped = true
+            break
+        }
+    }
+    assert dropped && client.outbox.len() <= WS_OUTBOX_MAX
+}
+
+/// Binds a loopback listener on the first free test port.
+priv fn test_listener() -> (std.os.Fd, std.sys.SocketAddr) needs { std.sys.Net } fails { std.sys.IoError } {
+    for port in 47920u16..47990 {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port)
+        let bound: Option<std.os.Fd> = try { .Some(std.sys.Net.listen(addr, std.sys.ListenOptions {})?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match bound {
+            .Some(fd) => return (move fd, addr),
+            .None => {},
+        }
+    }
+    fail std.sys.io(.Invalid, "no free test port")
+}
+
+/// Drains currently available bytes from a non-blocking test socket.
+priv fn recv_available(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let _ = try {
+        for _ in 0..8 {
+            let n = std.sys.Net.recv_upto(fd, mut buf, 16_384)?
+            if n == 0 { break }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    buf.into_vec()
+}
+
+test "Desk upgrades live TCP WebSocket client, pushes block and signature events, pings, and sweeps idle" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(1, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+
+        // Connect TCP client and upgrade on GET /ws.
+        let peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        desk.welcome(listener, mut poll, after(0))
+        assert desk.callers.len() == 1
+        let server_fd = desk.callers.keys()[0]
+        let token = server_fd.to_u64() + FIRST_CALLER
+
+        let upgrade = b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        std.sys.Net.send(peer, upgrade)?
+        std.sys.Net.set_nonblocking(peer, true)?
+        desk.serve(mut poll, token, pages, mut l, after(10))
+        assert desk.callers.is_empty() && desk.ws_clients.len() == 1
+
+        let hs = recv_available(peer)
+        assert hs.view_of().eq(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+
+        // Subscribe to slots, blocks, and a live transaction signature over the upgraded socket.
+        let mask: [u8; 4] = [0x12, 0x34, 0x56, 0x78]
+        let tx = swap(808)
+        let sig = base58(seal_of(tx[1..65]))
+        std.sys.Net.send(peer, mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slotSubscribe\"}"))?
+        std.sys.Net.send(peer, mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"blocksSubscribe\"}"))?
+        std.sys.Net.send(peer, mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"signatureSubscribe\",\"params\":[\"$sig\"]}")))?
+        desk.serve(mut poll, token, pages, mut l, after(20))
+        assert l.courier.watch_seals.len() == 1
+
+        let ack_frames = decode_server_frames(recv_available(peer))
+        assert ack_frames.len() == 3
+        assert std.json.Cursor.new(ack_frames[0].1).field("result")?.as_u64()? == 1
+        assert std.json.Cursor.new(ack_frames[1].1).field("result")?.as_u64()? == 2
+        assert std.json.Cursor.new(ack_frames[2].1).field("result")?.as_u64()? == 3
+
+        // Pass a verified block carrying tx and push through Desk.notify_blocks.
+        let reading = reading_of([tx])
+        reading.last = hash_of(7001)
+        l.courier.read(reading, 7001, after(100))
+        l.past.push(Past {
+            slot: 7001
+            parent: 7000
+            id: hash_of(7001)
+            leader: Badge { id: 1, name: base58(identity(2).key), client: 5 }
+            shreds: 64
+            transactions: 1
+            signatures: 1
+            made_ms: 90
+            late_ms: 10
+        })
+        desk.notify_blocks(mut l, mut poll)
+        // One-shot signatureSubscribe auto-unsubscribes and clears watch_seals!
+        assert l.courier.watch_seals.is_empty()
+
+        let push_frames = decode_server_frames(recv_available(peer))
+        assert push_frames.len() == 3
+        assert std.json.Cursor.new(push_frames[0].1).field("method")?.as_str()? == "slotNotification"
+        assert std.json.Cursor.new(push_frames[1].1).field("method")?.as_str()? == "blockNotification"
+        let j_sig = std.json.Cursor.new(push_frames[2].1)
+        assert j_sig.field("method")?.as_str()? == "signatureNotification"
+        assert j_sig.field("params")?.field("result")?.field("context")?.field("slot")?.as_u64()? == 7001
+
+        // 30s sweep sends a server ping frame.
+        desk.sweep(mut poll, mut l.courier, after(35_000))
+        assert desk.ws_clients.len() == 1
+        let ping_frames = decode_server_frames(recv_available(peer))
+        assert ping_frames.len() == 1 && ping_frames[0].0 == WS_OP_PING
+
+        // 2-minute idle sweep disconnects the silent client cleanly.
+        desk.sweep(mut poll, mut l.courier, after(130_000))
+        assert desk.ws_clients.is_empty()
+    }
+}

@@ -75,8 +75,9 @@ test "a transaction goes to everybody who leads until we read it in a block" {
     c.on_leader(502, identity(2).key)
     c.on_leader(501, identity(4).key)
     carry(mut c, around, mut s, 1801, 1900)
-    assert s.booths[3].parcels == [swap(1), swap(2)] && s.booths[2].parcels == [swap(1), swap(1), swap(2)]
+    assert s.booths[3].parcels == [swap(1), swap(2)] && s.booths[2].parcels == [swap(1), swap(2), swap(1), swap(2)]
     assert s.calls == 2 && s.booths[4].parcels.is_empty() && c.errands[0].leaders.len() == 2 && c.errands[1].leaders.len() == 2
+    assert c.tale.rebroadcasts == 1 && c.tale.waiting == 2
     // Both are in a block. Nobody else gets them, and the lines are closed with a good-bye.
     c.read(reading_of([swap(3), swap(2), swap(1)]), 2009, after(1900))
     assert c.errands[0].fate == .Read { slot: 2009, ms: 1900 } && c.errands[1].fate == .Read { slot: 2009, ms: 900 }
@@ -238,7 +239,7 @@ test "a blockhash is ten blocks deep, and there is none without the chain" {
     pass_blocks(mut c, 65, 400)
     assert c.recent(after(80_000)) == .Some((389, hash_of(389), 140)) && c.hashes.len() == HASHES_MAX
     let page = std.json.Cursor.new(render_blockhash(c, after(80_000)) ?? [])
-    assert page.field("slot")?.as_u64()? == 389 && page.field("blockhash")?.as_str()? == base58(hash_of(389)) && page.field("left")?.as_u64()? == 140
+    assert page.field("slot")?.as_u64()? == 389 && page.field("blockhash")?.as_str()? == base58(hash_of(389)) && page.field("left")?.as_u64()? == 140 && page.field("valid_until_slot")?.as_u64()? == 529
 }
 
 test "an errand ends with its blockhash" {
@@ -298,9 +299,9 @@ test "a transaction is handed in with the right word, and its page tells what be
     assert answer("POST /send HTTP/1.1\r\n$right\r\n", pages, mut l, after(t)).into_str()?.starts_with("HTTP/1.1 411 ")
     let name = base58(seal_of(swap(1)[1..65]))
     let waiting = answer("GET /sent/$name HTTP/1.1\r\n\r\n", pages, mut l, after(t)).into_str()?
-    assert waiting.starts_with("HTTP/1.1 200 ") && waiting.ends_with("{\"leaders\":0,\"signature\":\"$name\",\"state\":\"waiting\"}")
+    assert waiting.starts_with("HTTP/1.1 200 ") && waiting.ends_with("{\"leaders\":0,\"signature\":\"$name\",\"state\":\"waiting\",\"age_ms\":200}")
     l.courier.read(reading_of([swap(1)]), 2000, after(3000))
-    assert answer("GET /sent/$name HTTP/1.1\r\n\r\n", pages, mut l, after(t)).into_str()?.ends_with("\"state\":\"read\",\"slot\":2000,\"ms\":1200}")
+    assert answer("GET /sent/$name HTTP/1.1\r\n\r\n", pages, mut l, after(3000)).into_str()?.ends_with("\"state\":\"read\",\"slot\":2000,\"ms\":1200,\"age_ms\":1200}")
     for path in ["/sent/", "/sent/${name}1", "/sent/1$name", "/send"] {
         assert answer("GET $path HTTP/1.1\r\n\r\n", pages, mut l, after(t)).into_str()?.starts_with("HTTP/1.1 404 ")
     }
@@ -310,7 +311,7 @@ test "a transaction is handed in with the right word, and its page tells what be
         assert l.courier.is_awake(after(3000)) == awake
     }
     pass_blocks(mut l.courier, 20, 40)
-    assert answer("GET /blockhash?x HTTP/1.1\r\n\r\n", pages, mut l, after(8000)).into_str()?.ends_with(",\"left\":140}")
+    assert answer("GET /blockhash?x HTTP/1.1\r\n\r\n", pages, mut l, after(8000)).into_str()?.ends_with(",\"left\":140,\"valid_until_slot\":169}")
     // Without a word the road is closed.
     let closed = Ledger.new(1, 50093, no_courier())
     for head in ["", "X-Send-Key: \r\n", right] {
@@ -362,4 +363,108 @@ test "the ledger tells the courier who leads and what is in the blocks" {
     for m in w.blocks {
         for (slot, hash) in l.courier.hashes { assert slot != m.slot || hash == m.last }
     }
+}
+
+/// Extracts the JSON body after `\r\n\r\n` from an HTTP response.
+priv fn http_body(resp: [u8]) -> [u8] {
+    let at = std.bytes.find(resp, 0, resp.len(), b"\r\n\r\n")
+    if at + 4 <= resp.len() { resp[at + 4..resp.len()] } else { b"" }
+}
+
+test "blockhash validity endpoint checks recent hashes within HASH_BLOCKS" {
+    let l = Ledger.new(1, 50093, courier())
+    let pages = Pages { live: [], nodes: [], coins: [] }
+    pass_blocks(mut l.courier, 1, 170)
+    // Latest slot is 169; slot 20 has age 149 (valid, left = 1); slot 19 has age 150 (expired).
+    let fresh_b58 = base58(hash_of(169))
+    let edge_b58 = base58(hash_of(20))
+    let expired_b58 = base58(hash_of(19))
+    let unknown_b58 = base58(hash_of(999))
+
+    let r_fresh = answer("GET /blockhash/$fresh_b58 HTTP/1.1\r\n\r\n", pages, mut l, after(34_000))
+    assert r_fresh.view_of().starts_with(b"HTTP/1.1 200 ")
+    let j_fresh = std.json.Cursor.new(http_body(r_fresh.view_of()))
+    assert j_fresh.field("valid")?.as_bool()? && j_fresh.field("slot")?.as_u64()? == 169 && j_fresh.field("left")?.as_u64()? == 150
+
+    let r_edge = answer("GET /blockhash/$edge_b58 HTTP/1.1\r\n\r\n", pages, mut l, after(34_000))
+    let j_edge = std.json.Cursor.new(http_body(r_edge.view_of()))
+    assert j_edge.field("valid")?.as_bool()? && j_edge.field("slot")?.as_u64()? == 20 && j_edge.field("left")?.as_u64()? == 1
+
+    for bad in [expired_b58, unknown_b58, "not-valid-base58!!!"] {
+        let resp = answer("GET /blockhash/$bad HTTP/1.1\r\n\r\n", pages, mut l, after(34_000))
+        assert resp.view_of().starts_with(b"HTTP/1.1 200 ")
+        let j = std.json.Cursor.new(http_body(resp.view_of()))
+        assert !j.field("valid")?.as_bool()?
+    }
+    assert answer("GET /blockhash/ HTTP/1.1\r\n\r\n", pages, mut l, after(34_000)).view_of().starts_with(b"HTTP/1.1 404 ")
+}
+
+test "POST /send returns JSON signature state and leaders and GET /sent tracks age_ms" {
+    let l = Ledger.new(1, 50093, courier())
+    let pages = Pages { live: [], nodes: [], coins: [] }
+    let right = "X-Send-Key: $WORD\r\n"
+    let tx = swap(77)
+    let sig = base58(seal_of(tx[1..65]))
+
+    let first = answer(hands_in(right, tx.clone()), pages, mut l, after(1000))
+    assert first.view_of().starts_with(b"HTTP/1.1 200 ")
+    let j1 = std.json.Cursor.new(http_body(first.view_of()))
+    assert j1.field("signature")?.as_str()? == sig && j1.field("state")?.as_str()? == "taken" && j1.field("leaders")?.as_u64()? == 0
+
+    let second = answer(hands_in(right, tx.clone()), pages, mut l, after(1500))
+    assert second.view_of().starts_with(b"HTTP/1.1 200 ")
+    let j2 = std.json.Cursor.new(http_body(second.view_of()))
+    assert j2.field("signature")?.as_str()? == sig && j2.field("state")?.as_str()? == "known" && j2.field("leaders")?.as_u64()? == 0
+
+    let sent1 = answer("GET /sent/$sig HTTP/1.1\r\n\r\n", pages, mut l, after(2750))
+    let js1 = std.json.Cursor.new(http_body(sent1.view_of()))
+    assert js1.field("state")?.as_str()? == "waiting" && js1.field("age_ms")?.as_u64()? == 1750
+
+    l.courier.read(reading_of([tx]), 5000, after(3200))
+    let sent2 = answer("GET /sent/$sig HTTP/1.1\r\n\r\n", pages, mut l, after(4000))
+    let js2 = std.json.Cursor.new(http_body(sent2.view_of()))
+    assert js2.field("state")?.as_str()? == "read" && js2.field("slot")?.as_u64()? == 5000 && js2.field("ms")?.as_u64()? == 2200 && js2.field("age_ms")?.as_u64()? == 3000
+}
+
+test "multi-leader fan-out spreads waiting errands to up to two warm recent leaders without spamming" {
+    let (c, around, s) = (courier(), neighbours(), street())
+    // Keep courier awake and open warm QUIC lines to 4 distinct recent leaders: 1, 2, 3, 4.
+    c.wake(after(0))
+    c.on_leader(600, identity(1).key)
+    carry(mut c, around, mut s, 0, 150)
+    c.on_leader(601, identity(2).key)
+    carry(mut c, around, mut s, 150, 300)
+    c.on_leader(602, identity(3).key)
+    carry(mut c, around, mut s, 300, 450)
+    c.on_leader(603, identity(4).key)
+    carry(mut c, around, mut s, 450, 600)
+    assert c.recent_leaders == [identity(1).key, identity(2).key, identity(3).key, identity(4).key]
+    assert c.visits.len() == 4
+
+    // Hand in a transaction during leader 4's turn: it should go to active leader 4 plus
+    // the 2 most recent warm leaders (3 and 2), NOT leader 1, and only once per line in this turn.
+    let tx = swap(99)
+    assert c.take(tx.clone(), after(600)) == .Taken
+    carry(mut c, around, mut s, 600, 800)
+    assert s.booths[4].parcels == [tx.clone()]
+    assert s.booths[3].parcels == [tx.clone()]
+    assert s.booths[2].parcels == [tx.clone()]
+    assert s.booths[1].parcels.is_empty()
+    assert c.errands[0].leaders.len() == 3
+    assert c.tale.rebroadcasts == 2 && c.tale.waiting == 1
+
+    // Deduplicating recent_leaders moves leader 2 to the back and stays capped at 4.
+    c.on_leader(604, identity(2).key)
+    assert c.recent_leaders == [identity(1).key, identity(3).key, identity(4).key, identity(2).key]
+    c.on_leader(605, identity(6).key)
+    assert c.recent_leaders == [identity(3).key, identity(4).key, identity(2).key, identity(6).key]
+
+    // Verify tale JSON renders waiting and rebroadcasts alongside all existing fields.
+    let tale_json = std.bytes.Bytes.new()
+    tale_json.push_str("{\"x\":0")
+    push_tale(mut tale_json, c.tale)
+    tale_json.push_byte('}')
+    let root = std.json.Cursor.new(tale_json.view_of())
+    let cf = root.field("courier")?
+    assert cf.field("waiting")?.as_u64()? == 1 && cf.field("rebroadcasts")?.as_u64()? == 2 && cf.field("taken")?.as_u64()? == 1
 }

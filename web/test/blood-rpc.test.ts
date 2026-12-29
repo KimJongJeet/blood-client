@@ -1,0 +1,1568 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  Keypair,
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  TransactionInstruction,
+  TransactionMessage,
+  VersionedTransaction,
+} from "@solana/web3.js";
+import { base58 } from "../src/lib/base58.ts";
+import {
+  BLOOD_RPC_CORS_HEADERS,
+  BLOOD_RPC_METHODS,
+  BLOOD_SOLANA_CORE_VERSION,
+  BLOOD_SSE_ENDPOINT,
+  BLOOD_WS_ENDPOINT,
+  type BloodRpcDeps,
+  buildRpcCapabilitySummary,
+  createBloodRpcDispatcher,
+  decodeSignedTransaction,
+  decodeSplMintAccount,
+  deriveAssociatedTokenAddress,
+  encodeSplTokenAccountBase64,
+  envelopeContainsMethod,
+  formatDasAsset,
+  formatDasAssetsByOwner,
+  formatTokenAccountsByOwner,
+  HybridStateCache,
+  makeFeeTierQuote,
+  MAX_BATCH_SIZE,
+  mergeBloodSources,
+  microLamportsToSolFor200kCu,
+  normalizeRpcPriorityFees,
+  parseNodeBlockhash,
+  parseNodeBlockhashValid,
+  parseNodeLiveInfo,
+  parseRpcEnvelope,
+  parseSvmAccount,
+  parseSvmAsset,
+  parseSvmBalance,
+  parseSvmFees,
+  parseSvmTokens,
+  RPC_ERR,
+  sanitizeErrorMessage,
+  sliceAccountBase64,
+  SYSTEM_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
+  toFeesOracleResponse,
+  toPriorityFeeEstimate,
+  toRecentPrioritizationFees,
+} from "../src/lib/blood-rpc.ts";
+import { MASK_KIND, ORIGIN } from "../src/lib/trade-origin.ts";
+
+const WALLET_A = "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE";
+const WALLET_B = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
+const WALLET_C = "7xH9W2u7EJdvoDxmheTrCL46TMByQAVMNXrAEUy77Bbi";
+const BINANCE_HOT = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9";
+const MINT_A = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
+const MINT_B = "BjdvnudrRnjvpiBEoG3uevey841WArmYy35rry3opump";
+const POOL_A = "8uKzq9nHjHtuvGxMTRybhtrx9pqs4nXxpFyLhwDhduuK";
+const BLOCKHASH_A = "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N";
+const SIG_A = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
+const SIG_B = "4sGjMW1sUnHzSxGspuhpqLDx6wiyjNtZAMdL4VZHirAnRqrDCn4ZGs1oCAktWBgee5Z1z7Q2t7M6tE5wG4qT9n1a";
+const SIG_C = "3mX9pL2vQ8rN5tY7wB4cK6jH1fD8sA2gP9eU3zM5xC7vN2bR4kW6qT8yF1hJ3dG5sL9pV2mN4cX6zB8rK1wQ7eA2";
+const MEMO_V2 = new PublicKey("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+function buildSignedLegacyTx(): { bytes: Uint8Array; base64: string; base58: string; signature: string } {
+  const payer = Keypair.generate();
+  const tx = new Transaction({
+    feePayer: payer.publicKey,
+    recentBlockhash: BLOCKHASH_A,
+  });
+  // Arbitrary non-DEX instruction (Memo v2) to prove general write path accepts any Solana program.
+  tx.add(
+    new TransactionInstruction({
+      programId: MEMO_V2,
+      keys: [{ pubkey: payer.publicKey, isSigner: true, isWritable: false }],
+      data: Buffer.from("blood-rpc-general-write-path", "utf8"),
+    }),
+  );
+  tx.sign(payer);
+  const bytes = new Uint8Array(tx.serialize());
+  const signature = base58(tx.signature!);
+  return {
+    bytes,
+    base64: Buffer.from(bytes).toString("base64"),
+    base58: base58(bytes),
+    signature,
+  };
+}
+
+function buildSignedV0Tx(): { bytes: Uint8Array; base64: string; base58: string; signature: string } {
+  const payer = Keypair.generate();
+  const recipient = Keypair.generate().publicKey;
+  const messageV0 = new TransactionMessage({
+    payerKey: payer.publicKey,
+    recentBlockhash: BLOCKHASH_A,
+    instructions: [
+      SystemProgram.transfer({
+        fromPubkey: payer.publicKey,
+        toPubkey: recipient,
+        lamports: 1_000,
+      }),
+    ],
+  }).compileToV0Message();
+  const tx = new VersionedTransaction(messageV0);
+  tx.sign([payer]);
+  const bytes = new Uint8Array(tx.serialize());
+  const signature = base58(tx.signatures[0]);
+  return {
+    bytes,
+    base64: Buffer.from(bytes).toString("base64"),
+    base58: base58(bytes),
+    signature,
+  };
+}
+
+function buildUnsignedV0TxBase64(): string {
+  const payer = Keypair.generate();
+  const messageV0 = new TransactionMessage({
+    payerKey: payer.publicKey,
+    recentBlockhash: BLOCKHASH_A,
+    instructions: [
+      new TransactionInstruction({
+        programId: MEMO_V2,
+        keys: [],
+        data: Buffer.from("unsigned", "utf8"),
+      }),
+    ],
+  }).compileToV0Message();
+  const tx = new VersionedTransaction(messageV0);
+  return Buffer.from(tx.serialize()).toString("base64");
+}
+
+function buildSplMintBase64(opts: {
+  mintAuthority: string | null;
+  supply: bigint;
+  decimals: number;
+  freezeAuthority: string | null;
+}): string {
+  const buf = Buffer.alloc(82, 0);
+  if (opts.mintAuthority) {
+    buf.writeUInt32LE(1, 0);
+    new PublicKey(opts.mintAuthority).toBuffer().copy(buf, 4);
+  }
+  buf.writeBigUInt64LE(opts.supply, 36);
+  buf[44] = opts.decimals;
+  buf[45] = 1; // isInitialized
+  if (opts.freezeAuthority) {
+    buf.writeUInt32LE(1, 46);
+    new PublicKey(opts.freezeAuthority).toBuffer().copy(buf, 50);
+  }
+  return buf.toString("base64");
+}
+
+function createMockDeps(overrides: Partial<BloodRpcDeps> = {}) {
+  const rpcLog: { method: string; params: unknown[] }[] = [];
+  const marketMap = new Map<string, unknown>();
+  const cache = overrides.cache ?? new HybridStateCache(100, 10_000);
+  let clock = 1_750_000_000_000;
+
+  const deps: BloodRpcDeps = {
+    async readNodeLive() {
+      return { slot: 350_000_120, passed: 9_820, missed: 4, nodes: 1_120 };
+    },
+    async fetchNodeBlockhash() {
+      return { slot: 350_000_120, blockhash: BLOCKHASH_A, left: 148, valid_until_slot: 350_000_270 };
+    },
+    async fetchNodeBlockhashValid(hash: string) {
+      return { valid: hash === BLOCKHASH_A, slot: 350_000_120, left: hash === BLOCKHASH_A ? 140 : 0 };
+    },
+    async giveToNode() {
+      return true;
+    },
+    async seenByNode() {
+      return null;
+    },
+    async readMarketJson(path: string) {
+      return marketMap.has(path) ? marketMap.get(path) : null;
+    },
+    async readAbout() {
+      return null;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      throw new Error(`Unexpected upstream RPC call: ${method}`);
+    },
+    cache,
+    now: () => clock,
+    ...overrides,
+  };
+
+  return {
+    deps,
+    rpcLog,
+    marketMap,
+    cache,
+    advanceClock(ms: number) {
+      clock += ms;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. JSON-RPC 2.0 Envelope, Capability, CORS & Error Sanitization Tests
+// ---------------------------------------------------------------------------
+
+test("parseRpcEnvelope validates single requests, batches up to 10, mixed valid/invalid items, and rejects malformed envelopes", () => {
+  const single = parseRpcEnvelope({ jsonrpc: "2.0", id: 1, method: "getHealth" });
+  assert.equal(single.ok, true);
+  assert.equal(single.batch, false);
+  assert.equal(single.items.length, 1);
+  assert.equal(single.items[0].ok, true);
+
+  // Batch with 1 valid + 1 invalid sibling preserves JSON-RPC 2.0 per-item semantics
+  const mixedBatch = parseRpcEnvelope([
+    { jsonrpc: "2.0", id: "a", method: "getSlot" },
+    { jsonrpc: "1.0", id: "b", method: "getSlot" },
+    { jsonrpc: "2.0", id: { bad: true }, method: "getSlot" },
+  ]);
+  assert.equal(mixedBatch.ok, true);
+  assert.equal(mixedBatch.batch, true);
+  assert.equal(mixedBatch.items[0].ok, true);
+  assert.equal(mixedBatch.items[1].ok, false);
+  if (!mixedBatch.items[1].ok) {
+    assert.equal(mixedBatch.items[1].response.error.code, RPC_ERR.INVALID_REQUEST);
+    assert.equal(mixedBatch.items[1].response.id, "b");
+  }
+  assert.equal(mixedBatch.items[2].ok, false);
+  if (!mixedBatch.items[2].ok) {
+    assert.equal(mixedBatch.items[2].response.error.code, RPC_ERR.INVALID_REQUEST);
+    assert.equal(mixedBatch.items[2].response.id, null);
+  }
+
+  // Empty batch rejected
+  const emptyBatch = parseRpcEnvelope([]);
+  assert.equal(emptyBatch.ok, false);
+  if (!emptyBatch.ok) assert.equal(emptyBatch.response.error.code, RPC_ERR.INVALID_REQUEST);
+
+  // Over-limit batch (> 10) rejected
+  const hugeBatch = parseRpcEnvelope(
+    Array.from({ length: MAX_BATCH_SIZE + 1 }, (_, i) => ({
+      jsonrpc: "2.0",
+      id: i,
+      method: "getHealth",
+    })),
+  );
+  assert.equal(hugeBatch.ok, false);
+  if (!hugeBatch.ok) assert.equal(hugeBatch.response.error.code, RPC_ERR.INVALID_REQUEST);
+
+  // Non-object envelope rejected
+  const primitive = parseRpcEnvelope("not-an-object");
+  assert.equal(primitive.ok, false);
+
+  // Named object params (DAS / Helius style) accepted; primitive params rejected
+  const dasReq = parseRpcEnvelope({
+    jsonrpc: "2.0",
+    id: 42,
+    method: "getAsset",
+    params: { id: MINT_A },
+  });
+  assert.equal(dasReq.ok, true);
+  assert.equal(dasReq.items[0].ok, true);
+
+  const badParams = parseRpcEnvelope({
+    jsonrpc: "2.0",
+    id: 43,
+    method: "getBalance",
+    params: "not-array-or-object",
+  });
+  assert.equal(badParams.ok, true);
+  assert.equal(badParams.items[0].ok, false);
+  if (!badParams.items[0].ok) {
+    assert.equal(badParams.items[0].response.error.code, RPC_ERR.INVALID_PARAMS);
+  }
+
+  // Method detection for sendTransaction rate-limit gating
+  const sendBatch = parseRpcEnvelope([
+    { jsonrpc: "2.0", id: 1, method: "getLatestBlockhash" },
+    { jsonrpc: "2.0", id: 2, method: "sendTransaction", params: ["AAAA"] },
+  ]);
+  assert.equal(envelopeContainsMethod(sendBatch, "sendTransaction"), true);
+  assert.equal(envelopeContainsMethod(single, "sendTransaction"), false);
+});
+
+test("buildRpcCapabilitySummary, CORS headers, source merging, and error sanitization match exact contract", () => {
+  const summary = buildRpcCapabilitySummary();
+  assert.equal(summary.name, "Blood RPC");
+  assert.equal(summary.protocol, "JSON-RPC 2.0");
+  assert.equal(summary.version, BLOOD_SOLANA_CORE_VERSION);
+  assert.equal(summary.wsEndpoint, BLOOD_WS_ENDPOINT);
+  assert.equal(summary.sseEndpoint, BLOOD_SSE_ENDPOINT);
+  assert.ok(summary.methods.length >= 22);
+  for (const required of [
+    "getHealth",
+    "getVersion",
+    "getSlot",
+    "getBlockHeight",
+    "getLatestBlockhash",
+    "isBlockhashValid",
+    "getRecentPrioritizationFees",
+    "getPriorityFeeEstimate",
+    "sendTransaction",
+    "getSignatureStatuses",
+    "getBalance",
+    "getAccountInfo",
+    "getMultipleAccounts",
+    "getTokenAccountsByOwner",
+    "getBlock",
+    "getTransaction",
+    "getAsset",
+    "getAssetsByOwner",
+    "blood_getPriorityFees",
+    "blood_getExplorerOverview",
+    "blood_getFundingAncestry",
+    "blood_getTerminalSpoofs",
+  ]) {
+    assert.ok(BLOOD_RPC_METHODS.includes(required as (typeof BLOOD_RPC_METHODS)[number]));
+  }
+
+  assert.equal(BLOOD_RPC_CORS_HEADERS["Access-Control-Allow-Origin"], "*");
+  assert.equal(BLOOD_RPC_CORS_HEADERS["Access-Control-Allow-Methods"], "POST, GET, OPTIONS");
+  assert.equal(BLOOD_RPC_CORS_HEADERS["Access-Control-Allow-Headers"], "Content-Type");
+  assert.equal(
+    BLOOD_RPC_CORS_HEADERS["Access-Control-Expose-Headers"],
+    "X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms",
+  );
+
+  assert.equal(mergeBloodSources([]), "blood-node");
+  assert.equal(mergeBloodSources(["blood-svm", "blood-svm"]), "blood-svm");
+  assert.equal(mergeBloodSources(["blood-svm", "rpc-fallback"]), "mixed");
+
+  // Secret & URL redaction
+  const leaked = sanitizeErrorMessage(
+    "Upstream failed at https://mainnet.helius-rpc.com/?api-key=supersecret123 with send-key=abc999",
+  );
+  assert.ok(!leaked.includes("supersecret123"));
+  assert.ok(!leaked.includes("abc999"));
+  assert.ok(!leaked.includes("helius-rpc.com"));
+});
+
+// ---------------------------------------------------------------------------
+// 2. Priority Fee Oracle & Node Parsers Tests
+// ---------------------------------------------------------------------------
+
+test("priority fee math, Blood SVM fee parser, RPC normalizer, and Helius priority levels are exact", () => {
+  assert.equal(microLamportsToSolFor200kCu(0), 0);
+  assert.equal(microLamportsToSolFor200kCu(50_000), 0.00001);
+  assert.equal(microLamportsToSolFor200kCu(1_000_000), 0.0002);
+  assert.deepEqual(makeFeeTierQuote(50_000), {
+    microLamportsPerCu: 50_000,
+    solPer200kCu: 0.00001,
+  });
+
+  const parsed = parseSvmFees({
+    at: 1_750_000_000,
+    slot: 350_000_200,
+    account: MINT_A,
+    window: 2,
+    samples: 185,
+    tiers: {
+      min: 1_000,
+      economy: 5_000,
+      standard: 25_000,
+      fast: 80_000,
+      turbo: 250_000,
+      ultra: 900_000,
+      max: 1_500_000,
+    },
+    recent: [
+      { slot: 350_000_199, at: 1_750_000_000, txs: 410, paid: 90, min: 1_000, p50: 20_000, p75: 60_000, p90: 200_000, p99: 800_000, max: 1_200_000 },
+      { slot: 350_000_200, at: 1_750_000_001, txs: 430, paid: 95, min: 1_500, p50: 30_000, p75: 95_000, p90: 280_000, p99: 950_000, max: 1_500_000 },
+    ],
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.at, 1_750_000_000_000);
+  assert.equal(parsed.slot, 350_000_200);
+  assert.equal(parsed.account, MINT_A);
+  assert.deepEqual(toRecentPrioritizationFees(parsed), [
+    { slot: 350_000_199, prioritizationFee: 20_000 },
+    { slot: 350_000_200, prioritizationFee: 30_000 },
+  ]);
+
+  const estDefault = toPriorityFeeEstimate(parsed);
+  assert.equal(estDefault.priorityFeeEstimate, 25_000);
+  assert.equal(estDefault.source, "blood-svm");
+  assert.deepEqual(estDefault.priorityFeeLevels, {
+    min: 1_000,
+    low: 5_000,
+    medium: 25_000,
+    high: 80_000,
+    veryHigh: 250_000,
+    unsafeMax: 1_500_000,
+  });
+  assert.equal(toPriorityFeeEstimate(parsed, "High").priorityFeeEstimate, 80_000);
+  assert.equal(toPriorityFeeEstimate(parsed, "VeryHigh").priorityFeeEstimate, 250_000);
+  assert.equal(toPriorityFeeEstimate(parsed, "UnsafeMax").priorityFeeEstimate, 1_500_000);
+  assert.equal(toPriorityFeeEstimate(parsed, "Low").priorityFeeEstimate, 5_000);
+  assert.equal(toPriorityFeeEstimate(parsed, "Min").priorityFeeEstimate, 1_000);
+
+  const apiPayload = toFeesOracleResponse(parsed, "blood-svm");
+  assert.equal(apiPayload.source, "blood-svm");
+  assert.equal(apiPayload.tiers.fast.microLamportsPerCu, 80_000);
+  assert.equal(apiPayload.tiers.fast.solPer200kCu, 0.000016);
+
+  // RPC fallback normalizer
+  const fallback = normalizeRpcPriorityFees(
+    [
+      { slot: 102, prioritizationFee: 100_000 },
+      { slot: 100, prioritizationFee: 0 },
+      { slot: 101, prioritizationFee: 20_000 },
+      { slot: 103, prioritizationFee: 50_000 },
+    ],
+    99,
+    null,
+  );
+  assert.equal(fallback.slot, 103);
+  assert.equal(fallback.recent.length, 4);
+  assert.equal(fallback.recent[0].slot, 100);
+  assert.equal(fallback.tiers.min, 0);
+  assert.equal(fallback.tiers.max, 100_000);
+  assert.equal(fallback.tiers.standard, 50_000);
+
+  // Blood Node live & blockhash parsers
+  assert.deepEqual(parseNodeLiveInfo({ slot: 350_000_500, passed: 10, missed: 1, nodes: 800 }), {
+    slot: 350_000_500,
+    blockHeight: 350_000_500,
+    passed: 10,
+    missed: 1,
+    nodes: 800,
+  });
+  assert.deepEqual(
+    parseNodeBlockhash({ slot: 350_000_500, blockhash: BLOCKHASH_A, left: 145 }),
+    {
+      slot: 350_000_500,
+      blockhash: BLOCKHASH_A,
+      left: 145,
+      lastValidBlockHeight: 350_000_645,
+    },
+  );
+  assert.deepEqual(
+    parseNodeBlockhash({
+      slot: 350_000_500,
+      blockhash: BLOCKHASH_A,
+      left: 145,
+      valid_until_slot: 350_000_650,
+    }),
+    {
+      slot: 350_000_500,
+      blockhash: BLOCKHASH_A,
+      left: 145,
+      lastValidBlockHeight: 350_000_650,
+    },
+  );
+  assert.deepEqual(parseNodeBlockhashValid({ valid: true, slot: 350_000_501, left: 120 }), {
+    valid: true,
+    slot: 350_000_501,
+    left: 120,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Hybrid LRU Account-State Cache & Binary Codecs Tests
+// ---------------------------------------------------------------------------
+
+test("HybridStateCache enforces LRU eviction, TTL expiration, and distinguishes balance-only vs full account entries", () => {
+  const cache = new HybridStateCache(2, 10_000);
+  const t0 = 1_000_000;
+
+  // Balance-only entry must NOT satisfy getAccount()
+  cache.setBalance(WALLET_A, 100, 5_000_000_000, t0);
+  assert.deepEqual(cache.getBalance(WALLET_A, t0 + 1000), { slot: 100, lamports: 5_000_000_000 });
+  assert.equal(cache.getAccount(WALLET_A, t0 + 1000), null);
+
+  // Full account entry satisfies BOTH getAccount() and getBalance()
+  cache.setAccount(
+    WALLET_B,
+    101,
+    {
+      data: ["AQID", "base64"],
+      executable: false,
+      lamports: 9_000_000,
+      owner: SYSTEM_PROGRAM_ID,
+      rentEpoch: 0,
+      space: 3,
+    },
+    t0 + 1_000,
+  );
+  assert.deepEqual(cache.getBalance(WALLET_B, t0 + 2_000), { slot: 101, lamports: 9_000_000 });
+  assert.equal(cache.getAccount(WALLET_B, t0 + 2_000)?.value?.owner, SYSTEM_PROGRAM_ID);
+
+  // Touch WALLET_A so WALLET_B becomes least recently used, then insert WALLET_C -> evicts WALLET_B
+  assert.ok(cache.getBalance(WALLET_A, t0 + 2_500));
+  cache.setAccount(WALLET_C, 102, null, t0 + 3_000);
+  assert.equal(cache.size, 2);
+  assert.equal(cache.getAccount(WALLET_B, t0 + 3_001), null);
+  assert.deepEqual(cache.getAccount(WALLET_C, t0 + 3_001), { slot: 102, value: null });
+
+  // After TTL (> 10s), entries expire
+  assert.equal(cache.getBalance(WALLET_A, t0 + 10_001), null);
+  assert.equal(cache.getAccount(WALLET_C, t0 + 13_001), null);
+
+  // Base64 slicing helper
+  const raw = Buffer.from([10, 20, 30, 40, 50, 60]).toString("base64");
+  assert.deepEqual(
+    [...Buffer.from(sliceAccountBase64(raw, 2, 3), "base64")],
+    [30, 40, 50],
+  );
+});
+
+test("decodeSignedTransaction accepts Legacy and Versioned v0 transactions in base64/base58 and rejects invalid/unsigned payloads", () => {
+  const legacy = buildSignedLegacyTx();
+  const decLegacyB64 = decodeSignedTransaction(legacy.base64);
+  assert.equal(decLegacyB64.ok, true);
+  if (decLegacyB64.ok) {
+    assert.equal(decLegacyB64.tx.signature, legacy.signature);
+    assert.equal(decLegacyB64.tx.encoding, "base64");
+    assert.equal(decLegacyB64.tx.wireBytes.byteLength, legacy.bytes.byteLength);
+  }
+
+  const decLegacyB58 = decodeSignedTransaction(legacy.base58, { encoding: "base58", bloodOnly: true });
+  assert.equal(decLegacyB58.ok, true);
+  if (decLegacyB58.ok) {
+    assert.equal(decLegacyB58.tx.signature, legacy.signature);
+    assert.equal(decLegacyB58.tx.bloodOnly, true);
+    assert.equal(decLegacyB58.tx.base64, legacy.base64);
+  }
+
+  const v0 = buildSignedV0Tx();
+  const decV0 = decodeSignedTransaction(v0.base64, { encoding: "base64", skipPreflight: true });
+  assert.equal(decV0.ok, true);
+  if (decV0.ok) {
+    assert.equal(decV0.tx.signature, v0.signature);
+    assert.equal(decV0.tx.skipPreflight, true);
+  }
+
+  // Reject all-zero unsigned tx
+  const unsigned = decodeSignedTransaction(buildUnsignedV0TxBase64());
+  assert.equal(unsigned.ok, false);
+
+  // Reject oversized (> 1232 bytes)
+  const oversized = decodeSignedTransaction(Buffer.alloc(1_233, 1).toString("base64"));
+  assert.equal(oversized.ok, false);
+
+  // Reject unsupported encoding
+  const badEnc = decodeSignedTransaction(legacy.base64, { encoding: "hex" });
+  assert.equal(badEnc.ok, false);
+
+  // Reject garbage non-transaction bytes
+  const garbage = decodeSignedTransaction(Buffer.from("hello world").toString("base64"));
+  assert.equal(garbage.ok, false);
+});
+
+test("SPL Token Account base64 encoder, SPL Mint decoder, and DAS formatters produce spec-accurate structures", () => {
+  // SPL Token Account 165-byte layout round-trip
+  const b64 = encodeSplTokenAccountBase64(MINT_A, WALLET_A, "123456789012");
+  const raw = Buffer.from(b64, "base64");
+  assert.equal(raw.length, 165);
+  assert.equal(new PublicKey(raw.subarray(0, 32)).toBase58(), MINT_A);
+  assert.equal(new PublicKey(raw.subarray(32, 64)).toBase58(), WALLET_A);
+  assert.equal(raw.readBigUInt64LE(64), 123_456_789_012n);
+  assert.equal(raw[108], 1); // Initialized
+
+  // SPL Mint 82-byte layout round-trip
+  const mintB64 = buildSplMintBase64({
+    mintAuthority: WALLET_A,
+    supply: 1_000_000_000_000_000n,
+    decimals: 6,
+    freezeAuthority: null,
+  });
+  const decodedMint = decodeSplMintAccount(Buffer.from(mintB64, "base64"), TOKEN_2022_PROGRAM_ID);
+  assert.ok(decodedMint);
+  assert.equal(decodedMint.mintAuthority, WALLET_A);
+  assert.equal(decodedMint.freezeAuthority, null);
+  assert.equal(decodedMint.supply, 1_000_000_000_000_000n);
+  assert.equal(decodedMint.decimals, 6);
+  assert.equal(decodedMint.tokenProgram, TOKEN_2022_PROGRAM_ID);
+
+  // Reject non-token owner or short buffer
+  assert.equal(decodeSplMintAccount(Buffer.from(mintB64, "base64"), SYSTEM_PROGRAM_ID), null);
+  assert.equal(decodeSplMintAccount(Buffer.alloc(40), TOKEN_PROGRAM_ID), null);
+
+  // Token accounts filter + jsonParsed formatting
+  const svmTokens = parseSvmTokens(
+    {
+      slot: 350_000_300,
+      owner: WALLET_A,
+      tokens: [
+        {
+          mint: MINT_A,
+          symbol: "SNKY",
+          name: "Sneaky",
+          amountRaw: "500000000",
+          decimals: 6,
+          uiAmount: 500,
+          priceUsd: 0.02,
+          valueUsd: 10,
+          tokenProgram: TOKEN_PROGRAM_ID,
+        },
+        {
+          mint: MINT_B,
+          symbol: "BLD",
+          name: "Blood",
+          amountRaw: "2000000",
+          decimals: 6,
+          uiAmount: 2,
+          priceUsd: 1.5,
+          valueUsd: 3,
+          tokenProgram: TOKEN_2022_PROGRAM_ID,
+        },
+      ],
+    },
+    WALLET_A,
+  );
+  assert.ok(svmTokens);
+  const byMint = formatTokenAccountsByOwner(svmTokens, { mint: MINT_A }, "jsonParsed");
+  assert.equal(byMint.value.length, 1);
+  assert.equal(byMint.value[0].pubkey, deriveAssociatedTokenAddress(WALLET_A, MINT_A, TOKEN_PROGRAM_ID));
+  const parsedTokenData = byMint.value[0].account.data;
+  assert.ok(!Array.isArray(parsedTokenData));
+  assert.equal(parsedTokenData.parsed.info.tokenAmount.amount, "500000000");
+
+  const byProgram = formatTokenAccountsByOwner(svmTokens, { programId: TOKEN_2022_PROGRAM_ID }, "base64");
+  assert.equal(byProgram.value.length, 1);
+  assert.equal(byProgram.value[0].account.owner, TOKEN_2022_PROGRAM_ID);
+
+  // DAS formatters
+  const svmAsset = parseSvmAsset({
+    slot: 350_000_300,
+    found: true,
+    id: MINT_A,
+    name: "Sneaky Coin",
+    symbol: "SNKY",
+    uri: "https://ipfs.io/ipfs/QmTestHash123456",
+    decimals: 6,
+    supply: 1_000_000_000,
+    priceUsd: 0.025,
+    marketCapUsd: 25_000_000,
+    holders: 4_200,
+    creator: WALLET_B,
+    tokenProgram: TOKEN_PROGRAM_ID,
+    mintAuthority: null,
+    freezeAuthority: null,
+    curve: 100,
+    pool: POOL_A,
+    bonded: true,
+    whole: true,
+    extensions: [],
+  });
+  assert.ok(svmAsset);
+  const das = formatDasAsset(svmAsset, {
+    name: "Sneaky Coin",
+    symbol: "SNKY",
+    description: "Zero-RPC native coin",
+    image: "https://ipfs.filebase.io/ipfs/QmImage123.png",
+    links: { site: "https://bloodclient.app", x: null, telegram: null, discord: null },
+  });
+  assert.equal(das.interface, "FungibleToken");
+  assert.equal(das.id, MINT_A);
+  assert.equal(das.content.metadata.description, "Zero-RPC native coin");
+  assert.equal(das.content.links.image, "https://ipfs.filebase.io/ipfs/QmImage123.png");
+  assert.equal(das.content.links.external_url, "https://bloodclient.app");
+  assert.equal(das.token_info.price_info?.price_per_token, 0.025);
+  assert.equal(das.token_info.price_info?.currency, "USDC");
+  assert.equal(das.blood_forensics?.bonded, true);
+  assert.equal(das.blood_forensics?.holders, 4_200);
+
+  const owned = formatDasAssetsByOwner(svmTokens, 2, 1);
+  assert.equal(owned.total, 2);
+  assert.equal(owned.page, 2);
+  assert.equal(owned.limit, 1);
+  assert.equal(owned.items.length, 1);
+  assert.equal(owned.items[0].id, MINT_B);
+  assert.equal(owned.items[0].ownership.owner, WALLET_A);
+});
+
+// ---------------------------------------------------------------------------
+// 4. End-to-End Dispatcher Tests for ALL 22 Methods (Zero-RPC, Cache, Fallbacks, Batches)
+// ---------------------------------------------------------------------------
+
+test("dispatcher serves getHealth, getVersion, getSlot, getBlockHeight, getLatestBlockhash, and isBlockhashValid at 0 RPC", async () => {
+  const { deps, rpcLog } = createMockDeps();
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  const envelope = parseRpcEnvelope([
+    { jsonrpc: "2.0", id: 1, method: "getHealth" },
+    { jsonrpc: "2.0", id: 2, method: "getVersion" },
+    { jsonrpc: "2.0", id: 3, method: "getSlot" },
+    { jsonrpc: "2.0", id: 4, method: "getBlockHeight" },
+    { jsonrpc: "2.0", id: 5, method: "getLatestBlockhash" },
+    { jsonrpc: "2.0", id: 6, method: "isBlockhashValid", params: [BLOCKHASH_A] },
+    { jsonrpc: "2.0", id: 7, method: "isBlockhashValid", params: [MINT_A] },
+  ]);
+
+  const outcome = await dispatcher.dispatchEnvelope(envelope);
+  assert.equal(outcome.batch, true);
+  assert.equal(outcome.source, "blood-node");
+  assert.equal(outcome.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+
+  const res = outcome.body as { id: number; result: unknown }[];
+  assert.equal(res[0].result, "ok");
+  assert.deepEqual(res[1].result, {
+    "solana-core": BLOOD_SOLANA_CORE_VERSION,
+    "feature-set": 0,
+    "blood-svm": true,
+  });
+  assert.equal(res[2].result, 350_000_120);
+  assert.equal(res[3].result, 350_000_120);
+  assert.deepEqual(res[4].result, {
+    context: { slot: 350_000_120 },
+    value: { blockhash: BLOCKHASH_A, lastValidBlockHeight: 350_000_270 },
+  });
+  assert.deepEqual(res[5].result, { context: { slot: 350_000_120 }, value: true });
+  assert.deepEqual(res[6].result, { context: { slot: 350_000_120 }, value: false });
+});
+
+test("sendTransaction routes general signed legacy & v0 transactions through Blood QUIC first, respects bloodOnly, and falls back cleanly", async () => {
+  const legacy = buildSignedLegacyTx();
+  const v0 = buildSignedV0Tx();
+  let quicCalls = 0;
+  let acceptQuic = true;
+
+  const { deps, rpcLog } = createMockDeps({
+    async giveToNode(wire) {
+      quicCalls++;
+      assert.ok(wire.byteLength > 0 && wire.byteLength <= 1_232);
+      return acceptQuic;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "sendTransaction") return v0.signature as T;
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. Legacy non-DEX Memo tx accepted by Blood QUIC -> 0 RPC
+  const quicHit = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "sendTransaction",
+    params: [legacy.base64],
+  });
+  assert.equal(quicHit.source, "blood-quic");
+  assert.equal(quicHit.rpcCalls, 0);
+  assert.equal(quicCalls, 1);
+  assert.equal(rpcLog.length, 0);
+  assert.equal("result" in quicHit.response && quicHit.response.result, legacy.signature);
+
+  // 2. QUIC declines + bloodOnly: true -> -32002 error, 0 RPC
+  acceptQuic = false;
+  const blocked = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "sendTransaction",
+    params: [v0.base58, { encoding: "base58", bloodOnly: true }],
+  });
+  assert.equal(blocked.source, "blood-quic");
+  assert.equal(blocked.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  assert.ok("error" in blocked.response);
+  assert.equal(blocked.response.error.code, RPC_ERR.SEND_ERROR);
+
+  // 3. QUIC declines + default (bloodOnly: false) -> falls back to upstream RPC with base64
+  const fallback = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "sendTransaction",
+    params: [v0.base58, { encoding: "base58", skipPreflight: true }],
+  });
+  assert.equal(fallback.source, "rpc-fallback");
+  assert.equal(fallback.rpcCalls, 1);
+  assert.equal(rpcLog.length, 1);
+  assert.equal(rpcLog[0].method, "sendTransaction");
+  assert.equal(rpcLog[0].params[0], v0.base64);
+  assert.equal("result" in fallback.response && fallback.response.result, v0.signature);
+
+  // 4. Unsigned tx rejected with -32602 without calling QUIC or RPC
+  const bad = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "sendTransaction",
+    params: [buildUnsignedV0TxBase64()],
+  });
+  assert.ok("error" in bad.response);
+  assert.equal(bad.response.error.code, RPC_ERR.INVALID_PARAMS);
+  assert.equal(bad.rpcCalls, 0);
+});
+
+test("Hybrid Local Account-State Engine serves getBalance, getAccountInfo, and getMultipleAccounts via Blood SVM -> LRU Cache -> RPC", async () => {
+  const { deps, marketMap, rpcLog, advanceClock } = createMockDeps({
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getBalance") {
+        return { context: { slot: 350_000_400 }, value: 4_200_000_000 } as T;
+      }
+      if (method === "getAccountInfo") {
+        return {
+          context: { slot: 350_000_401 },
+          value: {
+            data: [Buffer.from([1, 2, 3, 4, 5, 6]).toString("base64"), "base64"],
+            executable: false,
+            lamports: 888_000,
+            owner: SYSTEM_PROGRAM_ID,
+            rentEpoch: 0,
+            space: 6,
+          },
+        } as T;
+      }
+      if (method === "getMultipleAccounts") {
+        const keys = params[0] as string[];
+        return {
+          context: { slot: 350_000_405 },
+          value: keys.map(() => ({
+            data: ["AQID", "base64"],
+            executable: false,
+            lamports: 777_000,
+            owner: SYSTEM_PROGRAM_ID,
+            rentEpoch: 0,
+            space: 3,
+          })),
+        } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  // Hot balance & account in Blood SVM (known && sure && !stale)
+  marketMap.set(`/market/rpc/balance/${WALLET_A}`, {
+    slot: 350_000_390,
+    known: true,
+    sure: true,
+    stale: false,
+    lamports: 12_500_000_000,
+    changedSlot: 350_000_380,
+    trackedTokens: 3,
+  });
+  marketMap.set(`/market/rpc/account/${WALLET_A}`, {
+    slot: 350_000_390,
+    known: true,
+    sure: true,
+    stale: false,
+    changedSlot: 350_000_380,
+    account: {
+      lamports: 12_500_000_000,
+      owner: SYSTEM_PROGRAM_ID,
+      executable: false,
+      space: 4,
+      dataBase64: Buffer.from([9, 8, 7, 6]).toString("base64"),
+    },
+  });
+  // Cold wallet in Blood SVM (known: false)
+  marketMap.set(`/market/rpc/balance/${WALLET_B}`, {
+    slot: 350_000_390,
+    known: false,
+    sure: false,
+    stale: true,
+    lamports: 0,
+    changedSlot: null,
+    trackedTokens: 0,
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. Hot getBalance -> Blood SVM, 0 RPC
+  const hotBal = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getBalance",
+    params: [WALLET_A],
+  });
+  assert.equal(hotBal.source, "blood-svm");
+  assert.equal(hotBal.rpcCalls, 0);
+  assert.deepEqual("result" in hotBal.response && hotBal.response.result, {
+    context: { slot: 350_000_390 },
+    value: 12_500_000_000,
+  });
+
+  // 2. Cold getBalance -> 1 RPC call, populates Hybrid LRU Cache
+  const coldBal = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getBalance",
+    params: [WALLET_B],
+  });
+  assert.equal(coldBal.source, "rpc-fallback");
+  assert.equal(coldBal.rpcCalls, 1);
+  assert.deepEqual("result" in coldBal.response && coldBal.response.result, {
+    context: { slot: 350_000_400 },
+    value: 4_200_000_000,
+  });
+
+  // 3. Second getBalance for WALLET_B within 10s -> Hybrid LRU Cache hit, 0 RPC!
+  advanceClock(3_000);
+  const cachedBal = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "getBalance",
+    params: [WALLET_B],
+  });
+  assert.equal(cachedBal.source, "blood-hybrid-cache");
+  assert.equal(cachedBal.rpcCalls, 0);
+  assert.deepEqual("result" in cachedBal.response && cachedBal.response.result, {
+    context: { slot: 350_000_400 },
+    value: 4_200_000_000,
+  });
+
+  // 4. Hot getAccountInfo with dataSlice -> 0 RPC and accurately sliced base64
+  const sliced = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "getAccountInfo",
+    params: [WALLET_A, { encoding: "base64", dataSlice: { offset: 1, length: 2 } }],
+  });
+  assert.equal(sliced.source, "blood-svm");
+  assert.equal(sliced.rpcCalls, 0);
+  assert.ok("result" in sliced.response);
+  const slicedVal = (sliced.response.result as { value: { data: [string, string] } }).value;
+  assert.deepEqual([...Buffer.from(slicedVal.data[0], "base64")], [8, 7]);
+
+  // 5. jsonParsed encoding bypasses base64 fast path cleanly -> rpc-fallback
+  const parsedAcc = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "getAccountInfo",
+    params: [WALLET_A, { encoding: "jsonParsed" }],
+  });
+  assert.equal(parsedAcc.source, "rpc-fallback");
+  assert.equal(parsedAcc.rpcCalls, 1);
+
+  // 6. Cold getAccountInfo for WALLET_B caches full account, then getMultipleAccounts mixes Blood SVM + Cache + 1 RPC for WALLET_C!
+  await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "getAccountInfo",
+    params: [WALLET_B, { encoding: "base64" }],
+  });
+  const beforeMulti = rpcLog.length;
+  const multi = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "getMultipleAccounts",
+    params: [[WALLET_A, WALLET_B, WALLET_C], { encoding: "base64" }],
+  });
+  assert.equal(multi.source, "mixed");
+  assert.equal(multi.rpcCalls, 1);
+  assert.equal(rpcLog.length, beforeMulti + 1);
+  // Only WALLET_C was sent to upstream RPC!
+  assert.deepEqual(rpcLog[rpcLog.length - 1].params[0], [WALLET_C]);
+  assert.ok("result" in multi.response);
+  const multiValues = (multi.response.result as { value: { lamports: number }[] }).value;
+  assert.equal(multiValues[0].lamports, 12_500_000_000);
+  assert.equal(multiValues[1].lamports, 888_000);
+  assert.equal(multiValues[2].lamports, 777_000);
+});
+
+test("getSignatureStatuses checks Blood Node /sent and Blood SVM /explorer/tx first and only calls RPC for missing signatures", async () => {
+  const { deps, marketMap, rpcLog } = createMockDeps({
+    async seenByNode(sig) {
+      if (sig === SIG_A) return { leaders: 4, slot: 350_000_510, ms: 340, over: false };
+      return null;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getSignatureStatuses") {
+        assert.deepEqual(params[0], [SIG_C]);
+        return {
+          context: { slot: 350_000_515 },
+          value: [
+            {
+              slot: 350_000_499,
+              confirmations: null,
+              err: null,
+              status: { Ok: null },
+              confirmationStatus: "finalized",
+            },
+          ],
+        } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  marketMap.set(`/market/explorer/tx/${SIG_B}`, {
+    sig: SIG_B,
+    slot: 350_000_512,
+    at: 1_750_000_000,
+    ok: true,
+    kind: 1,
+    signer: WALLET_A,
+    mint: MINT_A,
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. Both SIG_A (Blood Node) & SIG_B (Blood SVM) -> 0 RPC!
+  const zeroRpc = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getSignatureStatuses",
+    params: [[SIG_A, SIG_B]],
+  });
+  assert.equal(zeroRpc.rpcCalls, 0);
+  assert.equal(zeroRpc.source, "mixed");
+  assert.equal(rpcLog.length, 0);
+  assert.ok("result" in zeroRpc.response);
+  const pair = (zeroRpc.response.result as { value: { slot: number; confirmationStatus: string }[] }).value;
+  assert.equal(pair[0].slot, 350_000_510);
+  assert.equal(pair[1].slot, 350_000_512);
+  assert.equal(pair[0].confirmationStatus, "confirmed");
+
+  // 2. Mix of SIG_A, SIG_B, and missing SIG_C -> only SIG_C sent to RPC (1 call total)
+  const mixed = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getSignatureStatuses",
+    params: [[SIG_A, SIG_B, SIG_C]],
+  });
+  assert.equal(mixed.rpcCalls, 1);
+  assert.equal(mixed.source, "mixed");
+  assert.ok("result" in mixed.response);
+  const triple = (mixed.response.result as { value: { slot: number; confirmationStatus: string }[] }).value;
+  assert.equal(triple[0].slot, 350_000_510);
+  assert.equal(triple[1].slot, 350_000_512);
+  assert.equal(triple[2].slot, 350_000_499);
+  assert.equal(triple[2].confirmationStatus, "finalized");
+});
+
+test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwner, getBlock, and getTransaction serve 0 RPC from Blood SVM", async () => {
+  const { deps, marketMap, rpcLog } = createMockDeps();
+
+  marketMap.set("/market/rpc/fees", {
+    at: 1_750_000_000,
+    slot: 350_000_600,
+    account: null,
+    window: 1,
+    samples: 50,
+    tiers: { min: 1_000, economy: 4_000, standard: 15_000, fast: 60_000, turbo: 180_000, ultra: 500_000, max: 900_000 },
+    recent: [{ slot: 350_000_600, at: 1_750_000_000, txs: 300, paid: 50, min: 1_000, p50: 15_000, p75: 60_000, p90: 180_000, p99: 500_000, max: 900_000 }],
+  });
+  marketMap.set(`/market/rpc/tokens/${WALLET_A}`, {
+    slot: 350_000_600,
+    owner: WALLET_A,
+    tokens: [
+      {
+        mint: MINT_A,
+        symbol: "SNKY",
+        name: "Sneaky",
+        amountRaw: "99000000",
+        decimals: 6,
+        uiAmount: 99,
+        priceUsd: 0.1,
+        valueUsd: 9.9,
+        tokenProgram: TOKEN_PROGRAM_ID,
+      },
+    ],
+  });
+  marketMap.set("/market/explorer/block/350000600", {
+    block: {
+      slot: 350_000_600,
+      parent: 350_000_599,
+      at: 1_750_000_000,
+      txCount: 250,
+      ran: 250,
+      passed: 248,
+      execUs: 920,
+      births: 1,
+      swaps: 14,
+      fundings: 2,
+      maskedCount: 1,
+      hash: BLOCKHASH_A,
+    },
+    txs: [
+      { sig: SIG_A, slot: 350_000_600, at: 1_750_000_000, ok: true, kind: 1, signer: WALLET_A, mint: MINT_A, symbol: "SNKY", sol: 1.2, usd: 180 },
+    ],
+  });
+  marketMap.set(`/market/explorer/tx/${SIG_A}`, {
+    sig: SIG_A,
+    slot: 350_000_600,
+    at: 1_750_000_000,
+    ok: true,
+    kind: 1,
+    signer: WALLET_A,
+    mint: MINT_A,
+    symbol: "SNKY",
+    sol: 1.2,
+    usd: 180,
+    origin: ORIGIN.AXIOM,
+    masked: ORIGIN.PHOTON,
+    maskKind: MASK_KIND.DUST_FEE,
+    units: 42_000,
+    fee: 15_000,
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+  const env = parseRpcEnvelope([
+    { jsonrpc: "2.0", id: 1, method: "getRecentPrioritizationFees" },
+    { jsonrpc: "2.0", id: 2, method: "getPriorityFeeEstimate", params: [{ priorityLevel: "high" }] },
+    {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "getTokenAccountsByOwner",
+      params: [WALLET_A, { mint: MINT_A }, { encoding: "jsonParsed" }],
+    },
+    { jsonrpc: "2.0", id: 4, method: "getBlock", params: [350_000_600, { transactionDetails: "signatures" }] },
+    { jsonrpc: "2.0", id: 5, method: "getTransaction", params: [SIG_A] },
+  ]);
+
+  const out = await dispatcher.dispatchEnvelope(env);
+  assert.equal(out.source, "blood-svm");
+  assert.equal(out.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+
+  const items = out.body as { result: Record<string, unknown> }[];
+  assert.deepEqual(items[0].result, [{ slot: 350_000_600, prioritizationFee: 15_000 }]);
+  assert.equal(items[1].result.priorityFeeEstimate, 60_000);
+  assert.equal((items[2].result.value as unknown[]).length, 1);
+  assert.deepEqual(items[3].result.signatures, [SIG_A]);
+  assert.equal(items[4].result.slot, 350_000_600);
+  assert.equal((items[4].result.blood as { origin: number }).origin, ORIGIN.AXIOM);
+});
+
+test("DAS getAsset & getAssetsByOwner serve tracked coins at 0 RPC and fall back on-chain for untracked mints", async () => {
+  const untrackedMintB64 = buildSplMintBase64({
+    mintAuthority: WALLET_C,
+    supply: 50_000_000_000n,
+    decimals: 6,
+    freezeAuthority: null,
+  });
+
+  const { deps, marketMap, rpcLog } = createMockDeps({
+    async readAbout(mint) {
+      if (mint === MINT_A) {
+        return {
+          name: "Sneaky",
+          symbol: "SNKY",
+          description: "Tracked on Blood SVM",
+          image: "https://ipfs.filebase.io/ipfs/QmSnky.png",
+          links: { site: "https://snky.example", x: null, telegram: null, discord: null },
+        };
+      }
+      return {
+        name: "External Coin",
+        symbol: "EXT",
+        description: "Untracked mint fallback",
+        image: null,
+        links: { site: null, x: null, telegram: null, discord: null },
+      };
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getAccountInfo" && params[0] === MINT_B) {
+        return {
+          context: { slot: 350_000_700 },
+          value: {
+            data: [untrackedMintB64, "base64"],
+            executable: false,
+            lamports: 1_461_600,
+            owner: TOKEN_PROGRAM_ID,
+            rentEpoch: 0,
+            space: 82,
+          },
+        } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  marketMap.set(`/market/rpc/asset/${MINT_A}`, {
+    slot: 350_000_700,
+    found: true,
+    id: MINT_A,
+    name: "Sneaky",
+    symbol: "SNKY",
+    uri: "https://ipfs.io/ipfs/QmSnkyMeta",
+    decimals: 6,
+    supply: 1_000_000_000,
+    priceUsd: 0.05,
+    marketCapUsd: 50_000_000,
+    holders: 12_345,
+    creator: WALLET_A,
+    tokenProgram: TOKEN_PROGRAM_ID,
+    mintAuthority: null,
+    freezeAuthority: null,
+    curve: 100,
+    pool: POOL_A,
+    bonded: true,
+    whole: true,
+    extensions: [],
+  });
+  marketMap.set(`/market/rpc/asset/${MINT_B}`, { slot: 350_000_700, found: false, id: MINT_B });
+  marketMap.set(`/market/rpc/tokens/${WALLET_A}`, {
+    slot: 350_000_700,
+    owner: WALLET_A,
+    tokens: [
+      {
+        mint: MINT_A,
+        symbol: "SNKY",
+        name: "Sneaky",
+        amountRaw: "100000000",
+        decimals: 6,
+        uiAmount: 100,
+        priceUsd: 0.05,
+        valueUsd: 5,
+        tokenProgram: TOKEN_PROGRAM_ID,
+      },
+    ],
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. Tracked mint via named object param -> 0 RPC
+  const tracked = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getAsset",
+    params: { id: MINT_A },
+  });
+  assert.equal(tracked.source, "blood-svm");
+  assert.equal(tracked.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  assert.ok("result" in tracked.response);
+  const assetA = tracked.response.result as {
+    interface: string;
+    token_info: { price_info: { price_per_token: number } };
+    blood_forensics: { holders: number };
+  };
+  assert.equal(assetA.interface, "FungibleToken");
+  assert.equal(assetA.token_info.price_info.price_per_token, 0.05);
+  assert.equal(assetA.blood_forensics.holders, 12_345);
+
+  // 2. Untracked mint -> on-chain SPL mint fallback (1 RPC)
+  const untracked = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getAsset",
+    params: [MINT_B],
+  });
+  assert.equal(untracked.source, "rpc-fallback");
+  assert.equal(untracked.rpcCalls, 1);
+  assert.ok("result" in untracked.response);
+  const assetB = untracked.response.result as {
+    token_info: { supply: number; mint_authority: string; decimals: number };
+    content: { metadata: { name: string } };
+  };
+  assert.equal(assetB.token_info.supply, 50_000);
+  assert.equal(assetB.token_info.mint_authority, WALLET_C);
+  assert.equal(assetB.token_info.decimals, 6);
+  assert.equal(assetB.content.metadata.name, "External Coin");
+
+  // 3. getAssetsByOwner -> 0 RPC
+  const owned = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "getAssetsByOwner",
+    params: { ownerAddress: WALLET_A, page: 1, limit: 10 },
+  });
+  assert.equal(owned.source, "blood-svm");
+  assert.equal(owned.rpcCalls, 0);
+  assert.ok("result" in owned.response);
+  const pageRes = owned.response.result as { total: number; items: { id: string }[] };
+  assert.equal(pageRes.total, 1);
+  assert.equal(pageRes.items[0].id, MINT_A);
+});
+
+test("Blood-native bonus methods (blood_getPriorityFees, blood_getExplorerOverview, blood_getFundingAncestry, blood_getTerminalSpoofs) return 0-RPC intelligence", async () => {
+  const { deps, marketMap, rpcLog } = createMockDeps();
+
+  marketMap.set("/market/rpc/fees", {
+    at: 1_750_000_000,
+    slot: 350_000_800,
+    account: null,
+    window: 1,
+    samples: 40,
+    tiers: { min: 500, economy: 2_000, standard: 10_000, fast: 40_000, turbo: 120_000, ultra: 400_000, max: 800_000 },
+    recent: [],
+  });
+  marketMap.set("/market/explorer/overview", {
+    at: 1_750_000_000,
+    solPrice: 150,
+    slot: 350_000_800,
+    blocks: [],
+    txs: [],
+    fundings: [],
+  });
+  marketMap.set(`/market/explorer/address/${WALLET_A}`, {
+    address: WALLET_A,
+    kind: "wallet",
+    fundingChain: [
+      [WALLET_A, WALLET_B, 2.5, 1_750_000_000, 350_000_100],
+      [WALLET_B, BINANCE_HOT, 10.0, 1_749_990_000, 349_990_000],
+    ],
+    fundedChildren: [[WALLET_C, 0.5, 1_750_000_050, 350_000_200]],
+    terminals: [
+      [ORIGIN.CUSTOM_BOT, 12, 5],
+      [ORIGIN.BLOOD, 3, 0],
+    ],
+    maskEvents: [[ORIGIN.CUSTOM_BOT, ORIGIN.AXIOM, MASK_KIND.DUST_FEE, 5]],
+    positions: [],
+    trades: [],
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+  const env = parseRpcEnvelope([
+    { jsonrpc: "2.0", id: 1, method: "blood_getPriorityFees" },
+    { jsonrpc: "2.0", id: 2, method: "blood_getExplorerOverview" },
+    { jsonrpc: "2.0", id: 3, method: "blood_getFundingAncestry", params: [WALLET_A] },
+    { jsonrpc: "2.0", id: 4, method: "blood_getTerminalSpoofs", params: [WALLET_A] },
+    { jsonrpc: "2.0", id: 5, method: "doesNotExistMethod" },
+  ]);
+
+  const out = await dispatcher.dispatchEnvelope(env);
+  assert.equal(out.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+
+  const items = out.body as ({ result: Record<string, unknown> } | { error: { code: number } })[];
+  assert.ok("result" in items[0]);
+  assert.equal((items[0].result.tiers as { standard: { microLamportsPerCu: number } }).standard.microLamportsPerCu, 10_000);
+
+  assert.ok("result" in items[1]);
+  assert.equal(items[1].result.slot, 350_000_800);
+
+  assert.ok("result" in items[2]);
+  assert.equal(items[2].result.hops, 2);
+  assert.equal((items[2].result.rootFunder as { funder: string }).funder, BINANCE_HOT);
+  assert.equal((items[2].result.fundedChildren as unknown[]).length, 1);
+
+  assert.ok("result" in items[3]);
+  assert.equal(items[3].result.caughtSpoofing, true);
+  assert.equal(items[3].result.totalMaskedTrades, 5);
+  assert.equal((items[3].result.spoofs as { decoyName: string }[])[0].decoyName, "Axiom");
+
+  assert.ok("error" in items[4]);
+  assert.equal(items[4].error.code, RPC_ERR.METHOD_NOT_FOUND);
+});
+
+test("parseSvmAccount and parseSvmBalance handle valid, null, and malformed Blood SVM payloads safely", () => {
+  const acc = parseSvmAccount({
+    slot: 350_000_900,
+    known: true,
+    sure: true,
+    stale: false,
+    changedSlot: 350_000_895,
+    account: {
+      lamports: 1_000_000,
+      owner: SYSTEM_PROGRAM_ID,
+      executable: false,
+      space: 0,
+      dataBase64: "",
+    },
+  });
+  assert.ok(acc);
+  assert.equal(acc.account?.lamports, 1_000_000);
+  assert.equal(acc.stale, false);
+
+  const empty = parseSvmAccount({
+    slot: 350_000_900,
+    known: true,
+    sure: true,
+    stale: false,
+    changedSlot: null,
+    account: null,
+  });
+  assert.ok(empty);
+  assert.equal(empty.account, null);
+
+  assert.equal(parseSvmAccount({ slot: 1 }), null);
+  assert.equal(parseSvmBalance({ slot: 1 }), null);
+
+  const bal = parseSvmBalance({
+    slot: 350_000_900,
+    known: true,
+    sure: true,
+    stale: false,
+    lamports: 2_500_000_000,
+    changedSlot: 350_000_890,
+    trackedTokens: 4,
+  });
+  assert.ok(bal);
+  assert.equal(bal.lamports, 2_500_000_000);
+  assert.equal(bal.trackedTokens, 4);
+});
+
+test("dispatcher falls back gracefully to RPC when Blood Node or Blood SVM is restarting", async () => {
+  const { deps, rpcLog } = createMockDeps({
+    async readNodeLive() {
+      return null;
+    },
+    async fetchNodeBlockhash() {
+      return null;
+    },
+    async fetchNodeBlockhashValid() {
+      return null;
+    },
+    async readMarketJson() {
+      return null;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      switch (method) {
+        case "getSlot":
+          return 351_000_001 as T;
+        case "getBlockHeight":
+          return 330_000_001 as T;
+        case "getLatestBlockhash":
+          return { context: { slot: 351_000_001 }, value: { blockhash: BLOCKHASH_A, lastValidBlockHeight: 330_000_151 } } as T;
+        case "isBlockhashValid":
+          return { context: { slot: 351_000_001 }, value: true } as T;
+        case "getRecentPrioritizationFees":
+          return [
+            { slot: 351_000_000, prioritizationFee: 12_000 },
+            { slot: 351_000_001, prioritizationFee: 48_000 },
+          ] as T;
+        case "getBlock":
+          return { parentSlot: 350_999_999, blockhash: BLOCKHASH_A, transactions: [] } as T;
+        case "getTransaction":
+          return { slot: 350_999_999, meta: { err: null, fee: 5_000 } } as T;
+        case "getTokenAccountsByOwner":
+          return {
+            context: { slot: 351_000_001 },
+            value: [
+              {
+                pubkey: POOL_A,
+                account: {
+                  owner: TOKEN_PROGRAM_ID,
+                  data: {
+                    parsed: {
+                      info: {
+                        mint: MINT_A,
+                        tokenAmount: { amount: "5000000", decimals: 6, uiAmount: 5 },
+                      },
+                    },
+                  },
+                },
+              },
+            ],
+          } as T;
+        default:
+          throw new Error(`Unexpected ${method}`);
+      }
+    },
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+  const env = parseRpcEnvelope([
+    { jsonrpc: "2.0", id: 1, method: "getSlot" },
+    { jsonrpc: "2.0", id: 2, method: "getBlockHeight" },
+    { jsonrpc: "2.0", id: 3, method: "getLatestBlockhash" },
+    { jsonrpc: "2.0", id: 4, method: "isBlockhashValid", params: [BLOCKHASH_A] },
+    { jsonrpc: "2.0", id: 5, method: "getPriorityFeeEstimate", params: [{ priorityLevel: "max" }] },
+    { jsonrpc: "2.0", id: 6, method: "getBlock", params: [100] },
+    { jsonrpc: "2.0", id: 7, method: "getTransaction", params: [SIG_A] },
+    { jsonrpc: "2.0", id: 8, method: "getAssetsByOwner", params: [WALLET_A] },
+  ]);
+
+  const out = await dispatcher.dispatchEnvelope(env);
+  assert.equal(out.source, "rpc-fallback");
+  assert.equal(out.rpcCalls, 8);
+  assert.equal(rpcLog.length, 8);
+  const items = out.body as { result: unknown }[];
+  assert.equal(items[0].result, 351_000_001);
+  assert.equal(items[1].result, 330_000_001);
+  assert.equal((items[4].result as { priorityFeeEstimate: number; source: string }).priorityFeeEstimate, 48_000);
+  assert.equal((items[4].result as { source: string }).source, "rpc-fallback");
+  assert.equal((items[7].result as { total: number }).total, 1);
+});
+
+test("dispatcher enforces strict -32602 param validation across all methods without burning RPC calls", async () => {
+  const { deps, rpcLog } = createMockDeps();
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  const invalidCalls = [
+    { jsonrpc: "2.0", id: 1, method: "isBlockhashValid", params: ["not-a-hash!"] },
+    { jsonrpc: "2.0", id: 2, method: "getRecentPrioritizationFees", params: [["bad-key!"]] },
+    { jsonrpc: "2.0", id: 3, method: "getSignatureStatuses", params: [[]] },
+    { jsonrpc: "2.0", id: 4, method: "getBalance", params: ["invalid-addr"] },
+    { jsonrpc: "2.0", id: 5, method: "getAccountInfo", params: ["invalid-addr"] },
+    { jsonrpc: "2.0", id: 6, method: "getMultipleAccounts", params: [["bad-addr"]] },
+    { jsonrpc: "2.0", id: 7, method: "getTokenAccountsByOwner", params: [WALLET_A, { mint: MINT_A, programId: TOKEN_PROGRAM_ID }] },
+    { jsonrpc: "2.0", id: 8, method: "getBlock", params: [-5] },
+    { jsonrpc: "2.0", id: 9, method: "getTransaction", params: ["too-short"] },
+    { jsonrpc: "2.0", id: 10, method: "getAsset", params: { id: "bad!" } },
+  ];
+
+  const batch1 = await dispatcher.dispatchEnvelope(parseRpcEnvelope(invalidCalls));
+  assert.equal(batch1.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  for (const res of batch1.body as { error: { code: number } }[]) {
+    assert.ok("error" in res);
+    assert.equal(res.error.code, RPC_ERR.INVALID_PARAMS);
+  }
+
+  const extraInvalid = [
+    { jsonrpc: "2.0", id: 11, method: "getAssetsByOwner", params: { ownerAddress: "bad!" } },
+    { jsonrpc: "2.0", id: 12, method: "blood_getFundingAncestry", params: ["bad!"] },
+    { jsonrpc: "2.0", id: 13, method: "blood_getTerminalSpoofs", params: ["bad!"] },
+    { jsonrpc: "2.0", id: 14, method: "blood_getPriorityFees", params: ["bad!"] },
+  ];
+  const batch2 = await dispatcher.dispatchEnvelope(parseRpcEnvelope(extraInvalid));
+  assert.equal(batch2.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  for (const res of batch2.body as { error: { code: number } }[]) {
+    assert.ok("error" in res);
+    assert.equal(res.error.code, RPC_ERR.INVALID_PARAMS);
+  }
+});
+
+test("stale Blood SVM balance falls through to RPC while known-null Blood SVM account resolves at 0 RPC", async () => {
+  const { deps, marketMap, rpcLog } = createMockDeps({
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getBalance") {
+        return { context: { slot: 350_000_999 }, value: 9_999_000 } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  marketMap.set(`/market/rpc/balance/${WALLET_A}`, {
+    slot: 350_000_100,
+    known: true,
+    sure: true,
+    stale: true,
+    lamports: 1_000,
+    changedSlot: 350_000_050,
+    trackedTokens: 0,
+  });
+  marketMap.set(`/market/rpc/account/${WALLET_B}`, {
+    slot: 350_000_950,
+    known: true,
+    sure: true,
+    stale: false,
+    changedSlot: null,
+    account: null,
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  const staleBal = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getBalance",
+    params: [WALLET_A],
+  });
+  assert.equal(staleBal.source, "rpc-fallback");
+  assert.equal(staleBal.rpcCalls, 1);
+  assert.deepEqual("result" in staleBal.response && staleBal.response.result, {
+    context: { slot: 350_000_999 },
+    value: 9_999_000,
+  });
+
+  const knownNull = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getAccountInfo",
+    params: [WALLET_B, { encoding: "base64" }],
+  });
+  assert.equal(knownNull.source, "blood-svm");
+  assert.equal(knownNull.rpcCalls, 0);
+  assert.deepEqual("result" in knownNull.response && knownNull.response.result, {
+    context: { slot: 350_000_950 },
+    value: null,
+  });
+});

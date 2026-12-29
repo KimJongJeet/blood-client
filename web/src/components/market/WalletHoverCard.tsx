@@ -47,7 +47,12 @@ import {
   type WalletStatsSnapshot,
 } from "@/lib/wallet-roles";
 import { SolMark } from "../icons/BrandIcons";
-import { SpoofedTerminalMark, TerminalGlyph, TerminalOriginMark } from "../icons/TerminalIcons";
+import {
+  SpoofedTerminalMark,
+  SpoofMaskMark,
+  TerminalGlyph,
+  TerminalOriginMark,
+} from "../icons/TerminalIcons";
 import { WalletRoleGlyph, WalletRoleIcons } from "../icons/WalletRoleIcons";
 import { Price, useCopy, useNow } from "./parts";
 
@@ -1018,7 +1023,9 @@ function ActiveWalletCardBody({
               return (
                 <li
                   key={trade.id}
-                  className="relative grid h-[24px] grid-cols-[minmax(0,1fr)_56px_66px_38px] items-center px-3 text-[11.5px] tabular-nums transition-colors hover:bg-white/[0.04]"
+                  className={`relative grid h-[24px] grid-cols-[minmax(0,1fr)_56px_66px_38px] items-center px-3 text-[11.5px] tabular-nums transition-colors hover:bg-white/[0.04] ${
+                    trade.masked ? "bg-[#fbbf24]/[0.05]" : ""
+                  }`}
                 >
                   <span
                     aria-hidden
@@ -1029,13 +1036,14 @@ function ActiveWalletCardBody({
                   <span className={`inline-flex min-w-0 items-center gap-1 truncate font-semibold ${tone}`}>
                     <span className="sr-only">{trade.buy ? "Buy" : "Sell"} </span>
                     {anyRecentHasOrigin && (
-                      <span className="inline-flex w-[28px] shrink-0 items-center">
+                      <span className="inline-flex w-[34px] shrink-0 items-center">
                         <TerminalOriginMark
                           origin={trade.origin}
                           masked={trade.masked}
                           maskKind={trade.maskKind}
-                          size={11.5}
+                          size={13}
                           showSpoofGlyph={Boolean(trade.masked)}
+                          disableTooltip
                         />
                       </span>
                     )}
@@ -1199,46 +1207,64 @@ function ForensicsDossier({
 
   return (
     <div className="space-y-1.5 border-b border-white/10 bg-[#131317] px-2.5 py-2 text-[11.5px] leading-snug">
-      {/* Anti-Masking / Terminal Spoofing Exposure — high-contrast amber inset forensic callout */}
+      {/* Anti-Masking / Terminal Spoofing Exposure — unmistakable high-impact forensic alert inset */}
       {hasMasking &&
         terminalSummary.maskEvents.slice(0, 2).map((evt) => (
           <div
             key={`${evt.real.code}-${evt.decoy.code}-${evt.maskKind}`}
-            className="rounded-[7px] border border-amber-400/35 bg-amber-500/[0.08] px-2.5 py-1.5"
+            className="rounded-[8px] border border-[#fbbf24]/45 bg-gradient-to-r from-[#fbbf24]/[0.13] via-[#fbbf24]/[0.07] to-[#ff2d46]/[0.06] px-2.5 py-2"
           >
-            <div className="flex min-w-0 items-center gap-1.5 font-semibold text-bone">
-              <TerminalGlyph code={evt.real.code} masked size={13} />
-              <span className="truncate">Real: {evt.real.name}</span>
-              <span aria-hidden className="text-white/35">
-                →
+            <div className="flex items-center gap-1.5">
+              <SpoofMaskMark size={17} animate />
+              <span className="text-[11px] font-bold tracking-[0.04em] text-[#fbbf24]">
+                MASKING CAUGHT
               </span>
-              <SpoofedTerminalMark decoyCode={evt.decoy.code} size={13} />
-              <span className="truncate text-[#fbbf24]">Masked: {evt.decoy.shortName}</span>
               {evt.count > 1 && (
-                <span className="ml-auto shrink-0 tabular-nums text-[10.5px] text-amber-200/75">×{evt.count}</span>
+                <span className="ml-auto shrink-0 tabular-nums text-[10.5px] font-semibold text-[#fbbf24]/85">
+                  ×{evt.count}
+                </span>
               )}
             </div>
-            <p className="mt-0.5 truncate text-[10.5px] text-white/75">{evt.proof}</p>
+            <div className="mt-1.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px]">
+              <span className="inline-flex min-w-0 items-center gap-1">
+                <span className="text-[10.5px] text-white/55">Real</span>
+                <TerminalGlyph code={evt.real.code} masked size={15} />
+                <span className="truncate font-semibold text-bone">{evt.real.name}</span>
+              </span>
+              <span aria-hidden className="text-[#fbbf24]/70">
+                →
+              </span>
+              <span className="inline-flex min-w-0 items-center gap-1">
+                <span className="text-[10.5px] text-white/55">Faking</span>
+                <SpoofedTerminalMark decoyCode={evt.decoy.code} size={15} />
+                <span className="truncate font-semibold text-[#fbbf24]">{evt.decoy.shortName}</span>
+              </span>
+            </div>
+            <p className="mt-1.5 text-[10.5px] leading-snug text-white/80">{evt.proof}</p>
           </div>
         ))}
 
-      {/* Verified Executing Trading Terminal(s) — clean bare typography with ×N tabular count */}
+      {/* Verified Executing Trading Terminal(s) — crisp scannable execution strip */}
       {hasTerminals && !hasMasking && (
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 px-0.5 text-[11px] text-white/75">
-          <span className="text-white/50">Terminal</span>
-          {terminalSummary.terminals.slice(0, 3).map(({ terminal, count }) => (
-            <span
-              key={terminal.code}
-              className="inline-flex items-center gap-1 font-medium"
-              style={{ color: terminal.color }}
-            >
-              <TerminalGlyph code={terminal.code} size={12.5} />
-              <span>{terminal.name}</span>
-              {terminalSummary.terminals.length > 1 && (
-                <span className="tabular-nums text-[10.5px] text-white/45">×{count}</span>
-              )}
-            </span>
-          ))}
+        <div className="flex items-center justify-between gap-2 rounded-[7px] border border-white/10 bg-white/[0.03] px-2.5 py-1.5">
+          <span className="shrink-0 text-[10.5px] font-medium text-white/55">Terminal</span>
+          <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-1">
+            {terminalSummary.terminals.slice(0, 3).map(({ terminal, count }) => (
+              <span
+                key={terminal.code}
+                className="inline-flex min-w-0 items-center gap-1.5 text-[12px] font-semibold"
+                style={{ color: terminal.color }}
+              >
+                <TerminalGlyph code={terminal.code} size={15} />
+                <span className="truncate">{terminal.name}</span>
+                {terminalSummary.terminals.length > 1 && (
+                  <span className="shrink-0 text-[10.5px] font-medium tabular-nums text-white/50">
+                    ×{count}
+                  </span>
+                )}
+              </span>
+            ))}
+          </div>
         </div>
       )}
 
