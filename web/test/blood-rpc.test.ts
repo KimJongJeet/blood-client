@@ -312,7 +312,7 @@ test("buildRpcCapabilitySummary, CORS headers, source merging, and error sanitiz
   );
   assert.doesNotMatch(BLOOD_WS_ENDPOINT, /fly\.dev/i);
   assert.equal(summary.sseEndpoint, BLOOD_SSE_ENDPOINT);
-  assert.equal(summary.methods.length, 25);
+  assert.equal(summary.methods.length, 29);
   for (const required of [
     "getHealth",
     "getVersion",

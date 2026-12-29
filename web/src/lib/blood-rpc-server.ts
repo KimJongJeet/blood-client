@@ -14,6 +14,12 @@ import {
   toFeesOracleResponse,
 } from "./blood-rpc";
 import { giveToNode, seenByNode } from "./courier";
+import {
+  jitoGetBundleStatuses,
+  jitoGetInflightBundleStatuses,
+  jitoSendBundle,
+  jitoSendTransaction,
+} from "./jito";
 import { postMarket, postState, readMarket, readNode, readState } from "./node";
 import { rpc } from "./rpc";
 
@@ -22,6 +28,8 @@ import { rpc } from "./rpc";
 
 const NODE_URL = (process.env.NODE_URL ?? "http://127.0.0.1:4790").trim().replace(/\/+$/, "");
 const SEND_KEY = (process.env.SEND_KEY ?? "").trim();
+const JITO_UUID = (process.env.JITO_UUID ?? "").trim();
+const JITO_CALL_OPTS = { uuid: JITO_UUID || undefined };
 const NODE_BLOCKHASH_TTL_MS = 400;
 const NODE_TIMEOUT_MS = 1_500;
 const NODE_CHECK_TIMEOUT_MS = 1_200;
@@ -93,6 +101,21 @@ const dispatcher = createBloodRpcDispatcher({
   readAbout: aboutOf,
   rpcCall: rpc,
   cache: hybridAccountCache,
+  jitoSendBundle(encodedTxs, encoding) {
+    return jitoSendBundle(encodedTxs, encoding, JITO_CALL_OPTS);
+  },
+  jitoSendTransaction(encodedTx, encoding, bundleOnly) {
+    return jitoSendTransaction(encodedTx, encoding, {
+      ...JITO_CALL_OPTS,
+      ...(bundleOnly === true ? { bundleOnly: true } : {}),
+    });
+  },
+  jitoGetBundleStatuses(bundleIds) {
+    return jitoGetBundleStatuses(bundleIds, JITO_CALL_OPTS);
+  },
+  jitoGetInflightBundleStatuses(bundleIds) {
+    return jitoGetInflightBundleStatuses(bundleIds, JITO_CALL_OPTS);
+  },
 });
 
 /** Dispatches a validated single or batched Solana JSON-RPC 2.0 envelope through Blood RPC. */

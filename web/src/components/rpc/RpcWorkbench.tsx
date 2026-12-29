@@ -79,6 +79,7 @@ type PresetKey =
   | "getLatestBlockhash"
   | "getPriorityFeeEstimate"
   | "getRecentPrioritizationFees"
+  | "getTipAccounts"
   | "getAsset"
   | "getBalance"
   | "getSlot"
@@ -96,12 +97,13 @@ interface RpcResponseState {
   error: string | null;
 }
 
-type SnippetKey = "web3" | "curl" | "ws" | "das";
+type SnippetKey = "web3" | "jito" | "curl" | "ws" | "das";
 
 interface MethodMatrixRow {
   method: string;
   note?: string;
   engine: string;
+  detail?: string;
   cost: "0 RPC" | "0 RPC (warm)" | "Fallback";
   preset?: PresetKey;
 }
@@ -115,6 +117,35 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
   { method: "isBlockhashValid", engine: "Blood QUIC", cost: "0 RPC" },
   { method: "sendTransaction", engine: "Blood QUIC", cost: "0 RPC", preset: "sendTransaction" },
   { method: "getSignatureStatuses", engine: "Blood QUIC + SVM", cost: "0 RPC" },
+  {
+    method: "sendBundle",
+    note: "Jito",
+    engine: "Jito Block Engine · 1–5 txs",
+    detail: "Atomic 1–5 tx bundle submission via multi-region Jito Block Engine",
+    cost: "0 RPC",
+  },
+  {
+    method: "getBundleStatuses",
+    note: "Jito",
+    engine: "Jito + Blood NVMe",
+    detail: "Landed bundle confirmation across Jito + Blood NVMe",
+    cost: "0 RPC",
+  },
+  {
+    method: "getInflightBundleStatuses",
+    note: "Jito",
+    engine: "Jito Block Engine · inflight",
+    detail: "In-flight Jito bundle tracking",
+    cost: "0 RPC",
+  },
+  {
+    method: "getTipAccounts",
+    note: "Jito",
+    engine: "Jito Mainnet · 8 tips",
+    detail: "Official mainnet Jito tip accounts",
+    cost: "0 RPC",
+    preset: "getTipAccounts",
+  },
   { method: "getRecentPrioritizationFees", engine: "Blood SVM", cost: "0 RPC", preset: "getRecentPrioritizationFees" },
   { method: "getPriorityFeeEstimate", note: "Helius-compatible", engine: "Blood SVM", cost: "0 RPC", preset: "getPriorityFeeEstimate" },
   { method: "getBlock", engine: "Blood Node + SVM", cost: "0 RPC (warm)" },
@@ -129,6 +160,7 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
 
 const QUICKSTART_TABS: { key: SnippetKey; label: string }[] = [
   { key: "web3", label: "@solana/web3.js" },
+  { key: "jito", label: "Jito Bundle" },
   { key: "curl", label: "curl" },
   { key: "ws", label: "WebSocket" },
   { key: "das", label: "DAS getAsset" },
@@ -138,6 +170,7 @@ const PRESET_LIST: { key: PresetKey; label: string }[] = [
   { key: "getLatestBlockhash", label: "getLatestBlockhash" },
   { key: "getPriorityFeeEstimate", label: "getPriorityFeeEstimate" },
   { key: "getRecentPrioritizationFees", label: "getRecentPrioritizationFees" },
+  { key: "getTipAccounts", label: "getTipAccounts" },
   { key: "getAsset", label: "getAsset (DAS)" },
   { key: "getBalance", label: "getBalance" },
   { key: "getSlot", label: "getSlot" },
@@ -406,6 +439,13 @@ function buildPresetPayload(
           jsonrpc: "2.0",
           id: 1,
           method: "getRecentPrioritizationFees",
+          params: [],
+        };
+      case "getTipAccounts":
+        return {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getTipAccounts",
           params: [],
         };
       case "getAsset":
@@ -879,8 +919,8 @@ export function RpcWorkbench() {
       },
       {
         label: "Method Coverage",
-        value: "25 methods",
-        sub: "JSON-RPC · DAS · WS/SSE",
+        value: "29 methods",
+        sub: "JSON-RPC · Jito · DAS · WS/SSE",
         tone: "text-accent",
       },
     ];
@@ -924,6 +964,38 @@ const bal = await connection.getBalance(
   new PublicKey("${liveContext.wallet}")
 );
 console.log({ slot, blockhash: bh.blockhash, bal });`,
+
+      jito: `// One endpoint for Solana RPC + Jito atomic bundles
+const RPC = "${RPC_ENDPOINT}";
+
+// 1. Fetch mainnet Jito tip accounts (0 RPC)
+const { result: tips } = await fetch(RPC, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTipAccounts",
+    params: [],
+  }),
+}).then((r) => r.json());
+
+// 2. Submit 1-5 signed txs atomically (tip tips[0])
+const { result: bundleId } = await fetch(RPC, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "sendBundle",
+    params: [
+      [signedTxBase64, signedTipTxBase64],
+      { encoding: "base64" },
+    ],
+  }),
+}).then((r) => r.json());
+
+console.log({ tipAccount: tips[0], bundleId });`,
 
       curl: `# 0-RPC live priority fee estimate
 curl -sS -X POST ${RPC_ENDPOINT} \\
@@ -1005,7 +1077,7 @@ console.log(await res.json());`,
         <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
           <div className="flex items-center justify-between gap-2 text-[12px]">
             <span className="font-medium text-white/65">HTTP JSON-RPC 2.0</span>
-            <span className="font-mono text-[11.5px] text-up">0-RPC reads · QUIC writes</span>
+            <span className="font-mono text-[11.5px] text-up">0-RPC reads · QUIC · Jito</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
             <code className="min-w-0 flex-1 break-all font-mono text-[12.5px] font-semibold text-bone sm:truncate sm:text-[14px]">
@@ -1500,7 +1572,7 @@ console.log(await res.json());`,
         {/* Left: Method Support Matrix */}
         <ExplorerSection
           title="Method Coverage Matrix"
-          right={<span className="font-mono text-[12px] text-white/60">21 core + 4 blood_*</span>}
+          right={<span className="font-mono text-[12px] text-white/60">21 core + 4 Jito bundle + 4 blood_*</span>}
           className="min-w-0"
         >
           <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/65 sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_96px] sm:items-center sm:gap-3">
@@ -1550,7 +1622,10 @@ console.log(await res.json());`,
                     </span>
                   </div>
 
-                  <p className="mt-0.5 truncate text-[12px] text-white/65 sm:mt-0 sm:text-[12.5px] sm:text-white/75">
+                  <p
+                    title={row.detail ?? row.engine}
+                    className="mt-0.5 truncate text-[12px] text-white/65 sm:mt-0 sm:text-[12.5px] sm:text-white/75"
+                  >
                     {row.engine}
                   </p>
 

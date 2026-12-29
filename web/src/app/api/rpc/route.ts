@@ -61,9 +61,9 @@ export async function GET() {
 }
 
 /**
- * Drop-in Solana JSON-RPC 2.0 + DAS + Priority Fee + General QUIC Write Path endpoint.
- * Serves zero-RPC-first directly from Blood Node and Blood SVM, transparently reporting
- * `X-Blood-Source`, `X-Blood-Rpc-Calls`, and `X-Blood-Latency-Ms`.
+ * Drop-in Solana JSON-RPC 2.0 + DAS + Priority Fee + General QUIC & Jito Bundle Write Path endpoint.
+ * Serves zero-RPC-first directly from Blood Node, Blood SVM, Blood State NVMe, and Jito Block Engine,
+ * transparently reporting `X-Blood-Source`, `X-Blood-Rpc-Calls`, and `X-Blood-Latency-Ms`.
  */
 export async function POST(request: Request) {
   const startedAt = performance.now();
@@ -133,14 +133,19 @@ export async function POST(request: Request) {
     return jsonRpcResponse(envelope.response, 200, "blood-node", 0, startedAt);
   }
 
-  if (
-    envelopeContainsMethod(envelope, "sendTransaction") &&
-    isTooMuch(request, "blood-rpc-send", SEND_RATE_LIMIT)
-  ) {
+  const isTxWrite = envelopeContainsMethod(envelope, "sendTransaction");
+  const isBundleWrite = envelopeContainsMethod(envelope, "sendBundle");
+  if ((isTxWrite || isBundleWrite) && isTooMuch(request, "blood-rpc-send", SEND_RATE_LIMIT)) {
     return jsonRpcResponse(
-      makeRpcError(null, RPC_ERR.RATE_LIMITED, "Transaction submission rate limit exceeded."),
+      makeRpcError(
+        null,
+        RPC_ERR.RATE_LIMITED,
+        isBundleWrite && !isTxWrite
+          ? "Bundle submission rate limit exceeded."
+          : "Transaction submission rate limit exceeded.",
+      ),
       429,
-      "blood-quic",
+      isBundleWrite && !isTxWrite ? "blood-jito" : "blood-quic",
       0,
       startedAt,
     );

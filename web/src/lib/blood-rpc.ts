@@ -12,6 +12,14 @@ import {
   parseSvmTx,
 } from "./explorer-read.ts";
 import { plain, short } from "./format.ts";
+import {
+  getJitoTipAccounts,
+  isValidJitoBundleId,
+  type JitoEncoding,
+  type JitoRpcResult,
+  type JitoSendBundleResult,
+  type JitoSendTxResult,
+} from "./jito.ts";
 import type { Sent } from "./journey.ts";
 import { maskProofShort, ORIGIN, terminalMeta } from "./trade-origin.ts";
 
@@ -28,6 +36,9 @@ export const MAX_TX_BYTES = 1_232;
 export const MAX_RPC_BODY_BYTES = 262_144;
 export const HYBRID_CACHE_MAX = 2_000;
 export const HYBRID_CACHE_TTL_MS = 10_000;
+export const MAX_TRACKED_BUNDLES = 1_000;
+export const MAX_BUNDLE_TXS = 5;
+export const MAX_BUNDLE_STATUS_IDS = 5;
 
 export const BLOOD_SOLANA_CORE_VERSION = "blood-client-0.0.23";
 export const BLOOD_WS_ENDPOINT =
@@ -51,6 +62,7 @@ export const RPC_ERR = {
   INTERNAL_ERROR: -32603,
   SERVER_ERROR: -32000,
   SEND_ERROR: -32002,
+  NOT_CONFIGURED: -32004,
   RATE_LIMITED: -32005,
 } as const;
 
@@ -76,6 +88,10 @@ export const BLOOD_RPC_METHODS = [
   "getTransaction",
   "getAsset",
   "getAssetsByOwner",
+  "sendBundle",
+  "getBundleStatuses",
+  "getInflightBundleStatuses",
+  "getTipAccounts",
   "blood_getPriorityFees",
   "blood_getExplorerOverview",
   "blood_getFundingAncestry",
@@ -89,6 +105,7 @@ export type BloodSource =
   | "blood-svm"
   | "blood-state"
   | "blood-quic"
+  | "blood-jito"
   | "blood-hybrid-cache"
   | "rpc-fallback"
   | "mixed";
@@ -419,6 +436,8 @@ export interface DecodedSignedTransaction {
   signature: string;
   encoding: "base64" | "base58";
   bloodOnly: boolean;
+  jito?: boolean;
+  bundleOnly?: boolean;
   skipPreflight?: boolean;
   preflightCommitment?: string;
   maxRetries?: number;
@@ -566,7 +585,7 @@ export function sanitizeErrorMessage(message: unknown, fallback = "RPC request f
   if (typeof message !== "string") return fallback;
   const cleaned = message
     .replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted-url]")
-    .replace(/(api[-_]?key|send[-_]?key|token)=[^\s&"'<>]+/gi, "$1=[redacted]")
+    .replace(/(api[-_]?key|send[-_]?key|x-jito-auth|uuid|token)\s*[:=]\s*[^\s&"'<>]+/gi, "$1=[redacted]")
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
     .trim()
     .slice(0, 240);
@@ -1779,7 +1798,8 @@ export function decodeSignedTransaction(
   }
 
   const config = isPlainObject(configRaw) ? configRaw : {};
-  const encodingRaw = config.encoding ?? "base64";
+  const encodingRaw =
+    typeof configRaw === "string" ? configRaw : (config.encoding ?? "base64");
   if (encodingRaw !== "base64" && encodingRaw !== "base58") {
     return { ok: false, message: 'Unsupported encoding: use "base64" or "base58"' };
   }
@@ -1847,6 +1867,8 @@ export function decodeSignedTransaction(
       signature,
       encoding: encodingRaw,
       bloodOnly: config.bloodOnly === true,
+      ...(config.jito === true ? { jito: true } : {}),
+      ...(config.bundleOnly === true ? { bundleOnly: true } : {}),
       ...(typeof config.skipPreflight === "boolean" ? { skipPreflight: config.skipPreflight } : {}),
       ...(typeof config.preflightCommitment === "string"
         ? { preflightCommitment: config.preflightCommitment }
@@ -2458,6 +2480,17 @@ export interface BloodRpcDeps {
   rpcCall<T>(method: string, ...params: unknown[]): Promise<T>;
   cache: HybridStateCache;
   now?: () => number;
+  jitoSendBundle?: (
+    encodedTxs: readonly string[],
+    encoding: JitoEncoding,
+  ) => Promise<JitoSendBundleResult>;
+  jitoSendTransaction?: (
+    encodedTx: string,
+    encoding: JitoEncoding,
+    bundleOnly?: boolean,
+  ) => Promise<JitoSendTxResult>;
+  jitoGetBundleStatuses?: (bundleIds: readonly string[]) => Promise<JitoRpcResult>;
+  jitoGetInflightBundleStatuses?: (bundleIds: readonly string[]) => Promise<JitoRpcResult>;
 }
 
 function parseDataSlice(config: Raw): { offset: number; length: number } | null {
@@ -2521,6 +2554,29 @@ function extractRpcErrorDetails(err: unknown): { message: string; data?: unknown
 
 export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
   const now = () => (deps.now ? deps.now() : Date.now());
+  const bundleSignatures = new Map<string, { signatures: string[]; submittedAt: number }>();
+
+  function trackBundleSignatures(bundleId: string, signatures: string[]): void {
+    const key = bundleId.toLowerCase();
+    bundleSignatures.delete(key);
+    while (bundleSignatures.size >= MAX_TRACKED_BUNDLES) {
+      const oldestKey = bundleSignatures.keys().next().value;
+      if (oldestKey === undefined) break;
+      bundleSignatures.delete(oldestKey);
+    }
+    bundleSignatures.set(key, { signatures: [...signatures], submittedAt: now() });
+  }
+
+  function getTrackedBundle(
+    bundleId: string,
+  ): { signatures: string[]; submittedAt: number } | undefined {
+    const key = bundleId.toLowerCase();
+    const entry = bundleSignatures.get(key);
+    if (!entry) return undefined;
+    bundleSignatures.delete(key);
+    bundleSignatures.set(key, entry);
+    return entry;
+  }
 
   async function currentLiveSlot(): Promise<number> {
     const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
@@ -2938,7 +2994,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 9. sendTransaction — GENERAL SOLANA WRITE PATH via Blood Node QUIC + TLS 1.3 courier
+      // 9. sendTransaction — GENERAL SOLANA WRITE PATH via Blood Node QUIC + TLS 1.3 courier & optional Jito Block Engine
       case "sendTransaction": {
         const decoded = decodeSignedTransaction(arr[0], arr[1]);
         if (!decoded.ok) {
@@ -2949,14 +3005,125 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           };
         }
         const tx = decoded.tx;
+        const rawEncoded = tx.encoding === "base64" ? tx.base64 : (arr[0] as string).trim();
 
-        const accepted = await deps.giveToNode(tx.wireBytes).catch(() => false);
-        if (accepted) {
-          return {
-            response: makeRpcResult(id, tx.signature),
-            source: "blood-quic",
-            rpcCalls: 0,
-          };
+        // MEV-protected bundle-only path: route exclusively to Jito Block Engine, NEVER leak to QUIC or public RPC.
+        if (tx.bundleOnly === true) {
+          if (typeof deps.jitoSendTransaction !== "function") {
+            return {
+              response: makeRpcError(
+                id,
+                RPC_ERR.NOT_CONFIGURED,
+                "Jito bundle relay not configured",
+              ),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          }
+          try {
+            const jitoRes = await deps.jitoSendTransaction(rawEncoded, tx.encoding, true);
+            if (jitoRes.ok) {
+              return {
+                response: makeRpcResult(
+                  id,
+                  isValidSignature(jitoRes.signature) ? jitoRes.signature : tx.signature,
+                ),
+                source: "blood-jito",
+                rpcCalls: 0,
+              };
+            }
+            return {
+              response: makeRpcError(
+                id,
+                typeof jitoRes.code === "number" && Number.isFinite(jitoRes.code)
+                  ? jitoRes.code
+                  : RPC_ERR.SEND_ERROR,
+                sanitizeErrorMessage(jitoRes.message, "Jito bundle-only transaction rejected"),
+              ),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          } catch (err) {
+            const info = extractRpcErrorDetails(err);
+            return {
+              response: makeRpcError(id, RPC_ERR.SEND_ERROR, info.message),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          }
+        }
+
+        // Dual-rail fan-out: race Blood QUIC courier AND Jito Block Engine in parallel at 0 RPC.
+        if (tx.jito === true && typeof deps.jitoSendTransaction === "function") {
+          const quicPromise = deps.giveToNode(tx.wireBytes).catch(() => false);
+          const jitoPromise = deps
+            .jitoSendTransaction(rawEncoded, tx.encoding, false)
+            .catch(() => ({ ok: false as const, code: RPC_ERR.SEND_ERROR, message: "Jito send failed" }));
+
+          const winner = await new Promise<
+            | { ok: true; source: "blood-jito" | "blood-quic"; signature: string }
+            | { ok: false }
+          >((resolve) => {
+            let settled = false;
+            let remaining = 2;
+
+            const finishFail = () => {
+              remaining--;
+              if (!settled && remaining === 0) {
+                settled = true;
+                resolve({ ok: false });
+              }
+            };
+
+            void jitoPromise.then(
+              (res) => {
+                if (!settled && res.ok) {
+                  settled = true;
+                  resolve({
+                    ok: true,
+                    source: "blood-jito",
+                    signature: isValidSignature(res.signature) ? res.signature : tx.signature,
+                  });
+                  return;
+                }
+                finishFail();
+              },
+              () => finishFail(),
+            );
+
+            void quicPromise.then(
+              (accepted) => {
+                if (!settled && accepted) {
+                  settled = true;
+                  resolve({
+                    ok: true,
+                    source: "blood-quic",
+                    signature: tx.signature,
+                  });
+                  return;
+                }
+                finishFail();
+              },
+              () => finishFail(),
+            );
+          });
+
+          if (winner.ok) {
+            return {
+              response: makeRpcResult(id, winner.signature),
+              source: winner.source,
+              rpcCalls: 0,
+            };
+          }
+        } else {
+          const accepted = await deps.giveToNode(tx.wireBytes).catch(() => false);
+          if (accepted) {
+            return {
+              response: makeRpcResult(id, tx.signature),
+              source: "blood-quic",
+              rpcCalls: 0,
+            };
+          }
         }
 
         if (tx.bloodOnly) {
@@ -2972,6 +3139,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
 
         try {
+          // Only standard Solana RPC options are forwarded; bloodOnly, jito, and bundleOnly are stripped.
           const rpcCfg: Raw = {
             encoding: "base64",
             skipPreflight: tx.skipPreflight ?? false,
@@ -4283,6 +4451,399 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
             response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
+          };
+        }
+      }
+
+      // 17a. getTipAccounts (0 RPC — 8 official Jito mainnet tip accounts)
+      case "getTipAccounts": {
+        if (params !== undefined && (!Array.isArray(params) || params.length > 0)) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "getTipAccounts does not accept parameters",
+            ),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+        return {
+          response: makeRpcResult(id, getJitoTipAccounts()),
+          source: "blood-node",
+          rpcCalls: 0,
+        };
+      }
+
+      // 17b. sendBundle (Jito Block Engine atomic 1-5 tx bundle — local validation before relay, 0 RPC)
+      case "sendBundle": {
+        const rawTxs = arr[0];
+        if (!Array.isArray(rawTxs) || rawTxs.length === 0 || rawTxs.length > MAX_BUNDLE_TXS) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              `params[0] must be an array of 1 to ${MAX_BUNDLE_TXS} signed transactions`,
+            ),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+        if (arr[1] !== undefined && !isPlainObject(arr[1])) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "Optional config parameter must be an object",
+            ),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+        const cfg = isPlainObject(arr[1]) ? arr[1] : {};
+        const encodingRaw = cfg.encoding ?? "base58";
+        if (encodingRaw !== "base58" && encodingRaw !== "base64") {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              'Unsupported encoding: use "base58" or "base64"',
+            ),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+        const encoding: JitoEncoding = encodingRaw;
+
+        const encodedTxs: string[] = [];
+        const signatures: string[] = [];
+        for (let i = 0; i < rawTxs.length; i++) {
+          const raw = rawTxs[i];
+          if (typeof raw !== "string" || raw.trim().length === 0) {
+            return {
+              response: makeRpcError(
+                id,
+                RPC_ERR.INVALID_PARAMS,
+                `Bundle transaction[${i}] must be a non-empty encoded string`,
+              ),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          }
+          const decoded = decodeSignedTransaction(raw, encoding);
+          if (!decoded.ok) {
+            return {
+              response: makeRpcError(
+                id,
+                RPC_ERR.INVALID_PARAMS,
+                `Bundle transaction[${i}]: ${decoded.message}`,
+              ),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          }
+          encodedTxs.push(raw.trim());
+          signatures.push(decoded.tx.signature);
+        }
+
+        if (typeof deps.jitoSendBundle !== "function") {
+          return {
+            response: makeRpcError(id, RPC_ERR.NOT_CONFIGURED, "Jito bundle relay not configured"),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+
+        try {
+          const res = await deps.jitoSendBundle(encodedTxs, encoding);
+          if (res.ok) {
+            trackBundleSignatures(res.bundleId, signatures);
+            return {
+              response: makeRpcResult(id, res.bundleId),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          }
+          return {
+            response: makeRpcError(
+              id,
+              typeof res.code === "number" && Number.isFinite(res.code)
+                ? res.code
+                : RPC_ERR.SEND_ERROR,
+              sanitizeErrorMessage(res.message, "Jito bundle submission failed"),
+            ),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SEND_ERROR, info.message),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+      }
+
+      // 17c. getBundleStatuses (Jito Block Engine + Blood NVMe / SVM 0-RPC cross-verification)
+      case "getBundleStatuses": {
+        const bundleIds = arr[0];
+        if (
+          !Array.isArray(bundleIds) ||
+          bundleIds.length === 0 ||
+          bundleIds.length > MAX_BUNDLE_STATUS_IDS
+        ) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              `params[0] must be an array of 1 to ${MAX_BUNDLE_STATUS_IDS} Jito bundle IDs`,
+            ),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+        for (const bundleId of bundleIds) {
+          if (!isValidJitoBundleId(bundleId)) {
+            return {
+              response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid Jito bundle ID"),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          }
+        }
+        if (typeof deps.jitoGetBundleStatuses !== "function") {
+          return {
+            response: makeRpcError(id, RPC_ERR.NOT_CONFIGURED, "Jito bundle relay not configured"),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+
+        try {
+          const res = await deps.jitoGetBundleStatuses(bundleIds as string[]);
+          if (!res.ok) {
+            return {
+              response: makeRpcError(
+                id,
+                typeof res.code === "number" && Number.isFinite(res.code)
+                  ? res.code
+                  : RPC_ERR.SERVER_ERROR,
+                sanitizeErrorMessage(res.message, "Jito bundle status query failed"),
+              ),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          }
+
+          const rawResult = res.result;
+          const resultObj = isPlainObject(rawResult) ? rawResult : null;
+          const validExisting = Array.isArray(resultObj?.value)
+            ? resultObj.value.filter((item) => isPlainObject(item))
+            : [];
+          let contextSlot =
+            resultObj && isPlainObject(resultObj.context)
+              ? (asNonNegInt(resultObj.context.slot) ?? 0)
+              : 0;
+
+          const foundIds = new Set<string>();
+          for (const item of validExisting) {
+            if (typeof item.bundle_id === "string") {
+              foundIds.add(item.bundle_id.toLowerCase());
+            }
+          }
+
+          const missingTracked: { bundleId: string; signatures: string[] }[] = [];
+          const seenMissing = new Set<string>();
+          for (const bundleId of bundleIds as string[]) {
+            const norm = bundleId.toLowerCase();
+            if (foundIds.has(norm) || seenMissing.has(norm)) continue;
+            const tracked = getTrackedBundle(bundleId);
+            if (tracked && tracked.signatures.length > 0) {
+              seenMissing.add(norm);
+              missingTracked.push({ bundleId, signatures: tracked.signatures });
+            }
+          }
+
+          if (
+            missingTracked.length > 0 &&
+            (typeof deps.postStateJson === "function" || typeof deps.postMarketJson === "function")
+          ) {
+            const allSigs = Array.from(
+              new Set(missingTracked.flatMap((entry) => entry.signatures)),
+            );
+            const sigStatuses = new Map<
+              string,
+              { slot: number; err: unknown; source: "blood-state" | "blood-svm" }
+            >();
+
+            if (typeof deps.postStateJson === "function" && allSigs.length > 0) {
+              const stateRaw = await deps
+                .postStateJson("/state/statuses", allSigs.join("\n"), 2_000)
+                .catch(() => null);
+              const parsedState = parseStateStatusesBatch(stateRaw, allSigs.length);
+              if (parsedState) {
+                if (parsedState.slot > contextSlot) contextSlot = parsedState.slot;
+                for (let i = 0; i < allSigs.length; i++) {
+                  const entry = parsedState.statuses[i];
+                  if (entry) {
+                    sigStatuses.set(allSigs[i], {
+                      slot: entry.slot,
+                      err: entry.err,
+                      source: "blood-state",
+                    });
+                    if (entry.slot > contextSlot) contextSlot = entry.slot;
+                  }
+                }
+              }
+            }
+
+            const unresolvedSigs = allSigs.filter((sig) => !sigStatuses.has(sig));
+            if (typeof deps.postMarketJson === "function" && unresolvedSigs.length > 0) {
+              const svmRaw = await deps
+                .postMarketJson("/market/rpc/statuses", unresolvedSigs.join("\n"), 2_000)
+                .catch(() => null);
+              const parsedSvm = parseSvmStatusesBatch(svmRaw, unresolvedSigs.length);
+              if (parsedSvm) {
+                if (parsedSvm.slot > contextSlot) contextSlot = parsedSvm.slot;
+                for (let i = 0; i < unresolvedSigs.length; i++) {
+                  const entry = parsedSvm.statuses[i];
+                  if (entry) {
+                    sigStatuses.set(unresolvedSigs[i], {
+                      slot: entry.slot,
+                      err: entry.ok ? null : (entry.err ?? { Custom: 0 }),
+                      source: "blood-svm",
+                    });
+                    if (entry.slot > contextSlot) contextSlot = entry.slot;
+                  }
+                }
+              }
+            }
+
+            const sources: BloodSource[] = validExisting.length > 0 ? ["blood-jito"] : [];
+            const mergedValue: unknown[] = [...validExisting];
+            let synthesizedCount = 0;
+
+            for (const item of missingTracked) {
+              let allLanded = true;
+              let bundleMaxSlot = 0;
+              let firstErr: unknown = null;
+              const bundleSources: ("blood-state" | "blood-svm")[] = [];
+
+              for (const sig of item.signatures) {
+                const st = sigStatuses.get(sig);
+                if (!st) {
+                  allLanded = false;
+                  break;
+                }
+                if (st.slot > bundleMaxSlot) bundleMaxSlot = st.slot;
+                if (firstErr === null && st.err !== null) firstErr = st.err;
+                bundleSources.push(st.source);
+              }
+
+              if (allLanded) {
+                if (bundleMaxSlot > contextSlot) contextSlot = bundleMaxSlot;
+                mergedValue.push({
+                  bundle_id: item.bundleId,
+                  transactions: [...item.signatures],
+                  slot: bundleMaxSlot,
+                  confirmation_status: "confirmed",
+                  err: firstErr === null ? { Ok: null } : { Err: firstErr },
+                });
+                synthesizedCount++;
+                for (const s of bundleSources) sources.push(s);
+              }
+            }
+
+            if (synthesizedCount > 0) {
+              if (contextSlot === 0) contextSlot = await currentLiveSlot();
+              return {
+                response: makeRpcResult(id, {
+                  context: { slot: contextSlot },
+                  value: mergedValue,
+                }),
+                source: mergeBloodSources(sources),
+                rpcCalls: 0,
+              };
+            }
+          }
+
+          return {
+            response: makeRpcResult(id, rawResult),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+      }
+
+      // 17d. getInflightBundleStatuses (Jito Block Engine real-time inflight tracker — 0 RPC)
+      case "getInflightBundleStatuses": {
+        const bundleIds = arr[0];
+        if (
+          !Array.isArray(bundleIds) ||
+          bundleIds.length === 0 ||
+          bundleIds.length > MAX_BUNDLE_STATUS_IDS
+        ) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              `params[0] must be an array of 1 to ${MAX_BUNDLE_STATUS_IDS} Jito bundle IDs`,
+            ),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+        for (const bundleId of bundleIds) {
+          if (!isValidJitoBundleId(bundleId)) {
+            return {
+              response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid Jito bundle ID"),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          }
+        }
+        if (typeof deps.jitoGetInflightBundleStatuses !== "function") {
+          return {
+            response: makeRpcError(id, RPC_ERR.NOT_CONFIGURED, "Jito bundle relay not configured"),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        }
+
+        try {
+          const res = await deps.jitoGetInflightBundleStatuses(bundleIds as string[]);
+          if (!res.ok) {
+            return {
+              response: makeRpcError(
+                id,
+                typeof res.code === "number" && Number.isFinite(res.code)
+                  ? res.code
+                  : RPC_ERR.SERVER_ERROR,
+                sanitizeErrorMessage(res.message, "Jito inflight bundle status query failed"),
+              ),
+              source: "blood-jito",
+              rpcCalls: 0,
+            };
+          }
+          return {
+            response: makeRpcResult(id, res.result),
+            source: "blood-jito",
+            rpcCalls: 0,
+          };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message),
+            source: "blood-jito",
+            rpcCalls: 0,
           };
         }
       }
