@@ -5,6 +5,7 @@
 export const PACKET_MAX = 1232;
 export const CLIENT_ID = 0xb10d;
 export const ENTRYPOINT_PORT = 8001;
+export const SOCKET_DOOR = 8;
 
 // filter
 export const PARTS = 64;
@@ -17,7 +18,7 @@ export const QUIET_MS = 600_000;
 
 // main and client
 export const TICK_NS = 50_000_000;
-export const BURST = 256;
+export const BURST = 512;
 export const HELD_NS = 500_000;
 export const WARM_NS = 1_200_000_000_000;
 export const PING_GAP_NS = 60_000_000_000;
@@ -43,9 +44,9 @@ export const PATIENCE_NS = 3_000_000_000;
 export const AHEAD = 3;
 export const AGREE = 3;
 export const PLAN_NS = 10_000_000;
-export const WINDOW = 480;
-export const QUESTIONS = 16;
-export const CHECKS = 8;
+export const WINDOW = 1024;
+export const QUESTIONS = 32;
+export const CHECKS = 32;
 export const PAST_MAX = 32;
 
 // shred
@@ -56,10 +57,35 @@ export const DATA_AT = 88;
 export const STEPS = 6;
 export const STEP = 20;
 
+// quic and courier
+export const DATAGRAM = 1200;
+export const FLYING_MAX = 10;
+export const FLIGHTS_MAX = 64;
+export const AT_ONCE = 16;
+export const TALK_MAX = 16384;
+export const OPENING_NS = 2_000_000_000;
+export const PROBES_MAX = 5;
+export const FORGET_MS = 15_000;
+export const LOST_MAX = 300;
+export const LEADS_NS = 900_000_000;
+export const AWAKE_NS = 60_000_000_000;
+export const ERRANDS_MAX = 2048;
+export const RECENT_LEADERS_MAX = 4;
+export const FANOUT_MAX = 2;
+export const LANDED_MAX = 4096;
+export const VISITS_MAX = 48;
+export const HANDED_MAX = 100;
+export const SHUT_NS = 600_000_000_000;
+export const SHUT_MAX = 2048;
+export const HASH_BLOCKS = 150;
+
 // web
-export const REQUEST_MAX = 4096;
-export const CALLERS_MAX = 512;
-export const CALLER_NS = 10_000_000_000;
+export const HEADER_MAX = 16_384;
+export const RPC_POST_MAX = 262_144;
+export const RPC_SEED_MAX = 4_194_304;
+export const REQUEST_MAX = HEADER_MAX + RPC_SEED_MAX + 16;
+export const CALLERS_MAX = 2048;
+export const CALLER_NS = 30_000_000_000;
 
 /** Ticks in a second. */
 export const TICKS = 1_000_000_000 / TICK_NS;

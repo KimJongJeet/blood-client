@@ -8,7 +8,7 @@ export function P({ children }: { children: React.ReactNode }) {
 
 /** Bytes and code inside a sentence. */
 export function C({ children }: { children: React.ReactNode }) {
-  return <code className="whitespace-nowrap font-mono text-[0.94em] text-[#ffc9a8]">{children}</code>;
+  return <code className="break-words [overflow-wrap:anywhere] font-mono text-[0.94em] text-[#ffc9a8]">{children}</code>;
 }
 
 /** A link inside a sentence. */
@@ -32,7 +32,7 @@ export function Callout({ look = "note", title, children }: { look?: keyof typeo
   return (
     <aside className={`flex gap-4 rounded-[16px] border p-5 ${box}`}>
       <Sign size={26} weight={look === "rule" ? "fill" : "bold"} className={`mt-px shrink-0 ${mark}`} />
-      <div className="max-w-[66ch] text-pretty text-[17px] leading-[1.6] text-white/80">
+      <div className="min-w-0 flex-1 max-w-[66ch] text-pretty text-[17px] leading-[1.6] text-white/80">
         {title && <p className="font-semibold text-white">{title}</p>}
         {children}
       </div>
@@ -42,12 +42,19 @@ export function Callout({ look = "note", title, children }: { look?: keyof typeo
 
 /** Large figures in a row, `[value, what it is]`. */
 export function Figures({ items }: { items: readonly (readonly [value: string, label: string])[] }) {
+  const fourUp = items.length === 4;
   return (
-    <dl className="grid grid-cols-2 gap-x-6 gap-y-7 sm:flex sm:flex-wrap sm:gap-x-12">
+    <dl
+      className={
+        fourUp
+          ? "grid grid-cols-2 gap-x-6 gap-y-6 sm:grid-cols-4 sm:gap-x-5"
+          : "grid grid-cols-2 gap-x-6 gap-y-7 sm:flex sm:flex-wrap sm:gap-x-10"
+      }
+    >
       {items.map(([value, label]) => (
-        <div key={label} className="flex flex-col gap-2">
-          <dt className="order-2 text-[16px] leading-snug text-white/65">{label}</dt>
-          <dd className="figures text-[42px]">{value}</dd>
+        <div key={label} className="flex min-w-0 flex-col gap-1.5">
+          <dt className="order-2 text-[15px] leading-snug text-white/65">{label}</dt>
+          <dd className="figures text-[32px] xl:text-[36px]">{value}</dd>
         </div>
       ))}
     </dl>

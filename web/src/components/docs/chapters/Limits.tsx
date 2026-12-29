@@ -1,4 +1,4 @@
-import { BURST, CALLER_NS, CALLERS_MAX, FILL_NS, HELPERS, LANE_MAX, PACKET_MAX, PAST_MAX, PULL_EVERY, QUIET_MS, REQUEST_MAX, ROSTER_MAX, seconds, SHREDS_MAX, TICKS, WINDOW } from "@/lib/docs/facts";
+import { BURST, CALLER_NS, CALLERS_MAX, ERRANDS_MAX, FILL_NS, HANDED_MAX, HEADER_MAX, HELPERS, LANE_MAX, PACKET_MAX, PAST_MAX, PULL_EVERY, QUIET_MS, REQUEST_MAX, ROSTER_MAX, RPC_POST_MAX, RPC_SEED_MAX, seconds, SHREDS_MAX, TICKS, VISITS_MAX, WINDOW } from "@/lib/docs/facts";
 import { count } from "@/lib/format";
 import { Chapter, partsOf } from "../Chapter";
 import { Source } from "../Code";
@@ -6,7 +6,7 @@ import { Bounds } from "../figures/Bounds";
 import { Buffer } from "../figures/Buffer";
 import { Sending } from "../figures/Sending";
 import { Table } from "../Table";
-import { Callout, Figures, P } from "../Text";
+import { C, Callout, Figures, P } from "../Text";
 
 const Part = partsOf("limits");
 /** Bytes a packet has without the headers in front of it. */
@@ -25,17 +25,20 @@ export function Limits() {
           label="Tables and how large they can get"
           head={["What", "At most", "When it is full"]}
           named={[1]}
-          widths="250px 110px minmax(0,1fr)"
+          widths="250px 132px minmax(0,1fr)"
           rows={[
             ["Nodes in the roster", count(ROSTER_MAX), `New ones are turned away. A node silent for ${QUIET_MS / 60_000} minutes makes room.`],
             ["Helpers for repair", String(HELPERS), "No more are asked for shreds."],
-            ["Questions on the road", String(WINDOW), "The next one waits until an answer is in or overdue."],
+            ["Questions on the road", count(WINDOW), "The next one waits until an answer is in or overdue."],
             ["Blocks in the lane", String(LANE_MAX), "They are left out, and the node goes on with the newest one."],
             ["Pull requests remembered", "128", "The oldest is forgotten."],
             ["Shreds in a block", count(SHREDS_MAX), "Solana lets no block be longer."],
             ["Blocks kept for the site", String(PAST_MAX), "The oldest goes."],
-            ["Browsers at the feed", String(CALLERS_MAX), `The next one is hung up on. Each has ${seconds(CALLER_NS)} seconds.`],
-            ["A question to the feed", `${count(REQUEST_MAX)} bytes`, "Anything longer is closed."],
+            ["Active QUIC leader lines", `${VISITS_MAX} lines`, `The oldest unused line is hung up on. Each line carries at most ${HANDED_MAX} transactions before rotating.`],
+            ["Queued write errands", count(ERRANDS_MAX), "Completed errands are evicted first; if still full, new submissions receive 503."],
+            ["Callers at the HTTP desk", count(CALLERS_MAX), `The next connection is closed. Idle callers time out after ${seconds(CALLER_NS)} seconds.`],
+            ["HTTP request headers", `${count(HEADER_MAX)} bytes`, "Closed before body parsing when no \\r\\n\\r\\n terminator arrives within the cap."],
+            ["Total HTTP request size", `${count(REQUEST_MAX)} bytes`, `Open RPC POST routes cap bodies at ${count(RPC_POST_MAX)} bytes; authenticated /market/rpc/seed caps at ${count(RPC_SEED_MAX)} bytes.`],
             ["Packets taken in one turn", `${BURST} a socket`, "The rest waits for the next turn."],
           ]}
         />
@@ -88,7 +91,7 @@ export function Limits() {
           ]}
         />
         <P>
-          Nobody is pinged more than once a minute. The questions for shreds go to {HELPERS} helpers, about eight a second to each. No more than {WINDOW} of them
+          Nobody is pinged more than once a minute. The questions for shreds go to {HELPERS} helpers, about eight a second to each. No more than {count(WINDOW)} of them
           are on the road at once, so the first bar has an end too.
         </P>
       </Part>
@@ -97,20 +100,26 @@ export function Limits() {
         <Figures
           items={[
             ["0.28 s", "behind the leader, median"],
-            ["31%", "of one core"],
-            ["11 MB", "of memory"],
+            ["31%", "of one core (blood-node)"],
+            ["11 MB", "resident memory (blood-node)"],
             ["209", "of 209 blocks as on Solana"],
           ]}
         />
         <P>
-          Measured on 27 December 2026, on the machine behind this site, in a data centre in Frankfurt. Its first 2,207 blocks came in a row, none left out. 209 of
-          them were held against Solana&apos;s own record: all had the parent, the leader and the number of transactions that it has. The slowest was done 0.49 s
-          after its leader&apos;s timestamp. About 4.2 MB came in every second.
+          The standalone Blood Node baseline was measured in Frankfurt: 2,207 consecutive blocks assembled without a miss, 209 cross-checked directly against
+          Solana&apos;s own record with matching parent, leader, and transaction counts, and a worst-case verification lag of 0.49 s at roughly 4.2 MB/s inbound.
+          The entire P2P and verification loop stays inside 11 MB of RAM and 31% of a single core.
+        </P>
+        <P>
+          The full Level 3 production stack—running <C>blood-node</C>, the <C>svm/</C> sBPF runtime, and the Rust/RocksDB <C>blood-state</C> daemon
+          together—operates on dedicated Amsterdam bare-metal hardware: an AMD Ryzen 9 7950X, 124 GiB RAM, and dual 1.7 TiB NVMe data volumes storing 1.25B+
+          mainnet accounts, 771M+ SPL token entries, and 58M+ indexed signatures. RocksDB enforces a strict 2 GiB <C>max_total_wal_size</C> cap so low-volume
+          column families flush cleanly and never accumulate unbounded WAL files across multi-week uptimes.
         </P>
         <Buffer rows={[["Linux as it comes", "208 KB", 18], ["With a wider room", "8 MB", 0]]} />
         <P>
           In a data centre a neighbour&apos;s whole answer lands at once, faster than the node reads. What does not fit into the socket&apos;s waiting room is
-          thrown away by the kernel, before the node ever sees it. On a machine in Frankfurt a wider room was all it took.
+          thrown away by the kernel, before the node ever sees it. Widening the UDP receive buffer to 8 MB eliminates those drops completely.
         </P>
       </Part>
     </Chapter>

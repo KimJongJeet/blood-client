@@ -16,13 +16,13 @@ const theme = {
   ],
 };
 
-export type Lang = "blood" | "text" | "shellscript" | "typescript" | "json" | "llvm" | "asm";
+export type Lang = "blood" | "rust" | "text" | "shellscript" | "typescript" | "json" | "llvm" | "asm";
 
 let made: ReturnType<typeof createHighlighter> | undefined;
 
 /** Coloured HTML of `code`, with the indentation that all its lines share taken off. */
 export async function highlight(code: string, lang: Lang): Promise<string> {
-  made ??= createHighlighter({ themes: [theme], langs: [{ ...grammar, name: "blood" } as never, "shellscript", "typescript", "json", "llvm", "asm"] });
+  made ??= createHighlighter({ themes: [theme], langs: [{ ...grammar, name: "blood" } as never, "rust", "shellscript", "typescript", "json", "llvm", "asm"] });
   const lines = code.replace(/^\n+|\s+$/g, "").split("\n");
   const shared = Math.min(...lines.filter((line) => line.trim()).map((line) => line.search(/\S/)));
   return (await made).codeToHtml(lines.map((line) => line.slice(shared)).join("\n"), { lang, theme: "smear" });

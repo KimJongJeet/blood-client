@@ -61,7 +61,7 @@ export function Sidebar() {
   };
 
   return (
-    <aside ref={box} className="lg:sticky lg:top-[77px] lg:max-h-[calc(100dvh-77px)] lg:self-start lg:overflow-y-auto lg:pb-4 lg:pl-3.5 lg:pt-10 lg:-ml-3.5 lg:[scrollbar-color:rgb(255_255_255/0.25)_transparent] lg:[scrollbar-width:thin]" onKeyDown={move}>
+    <aside ref={box} className="lg:sticky lg:top-[77px] lg:max-h-[calc(100dvh-77px)] lg:self-start lg:overflow-y-auto lg:pb-8 lg:pl-3.5 lg:pt-7 lg:-ml-3.5 lg:[scrollbar-color:rgb(255_255_255/0.25)_transparent] lg:[scrollbar-width:thin]" onKeyDown={move}>
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="card flex h-[58px] w-full items-center gap-3 px-4 text-left lg:hidden">
         {open ? <X size={24} weight="bold" /> : <List size={24} weight="bold" />}
         <span className="min-w-0 flex-1 truncate text-[18px]">
@@ -102,16 +102,16 @@ export function Sidebar() {
             </ul>
           </div>
         ) : (
-          <nav aria-label="Docs" className="mt-6 grid gap-6 max-lg:grid-cols-2 max-lg:gap-x-4 lg:gap-[18px]">
+          <nav aria-label="Docs" className="mt-5 grid gap-5 max-lg:grid-cols-2 max-lg:gap-x-4 lg:gap-3.5">
             {GROUPS.map(([name, chapters]) => (
               <div key={name}>
-                <p className="text-[16px] text-white/55">{name}</p>
-                <ul className="mt-1.5 lg:mt-1">
+                <p className="text-[14.5px] text-white/55">{name}</p>
+                <ul className="mt-1">
                   {chapters.map((one) => {
                     const active = hrefOf(one.slug) === here;
                     return (
                       <li key={one.slug}>
-                        <Link href={hrefOf(one.slug)} aria-current={active ? "page" : undefined} className={`relative flex min-h-11 items-center py-1.5 text-[17px] leading-snug transition-colors lg:min-h-[33px] lg:py-0.5 ${active ? "font-semibold text-white" : "text-white/70 hover:text-white"}`}>
+                        <Link href={hrefOf(one.slug)} aria-current={active ? "page" : undefined} className={`relative flex min-h-10 items-center py-1 text-[16px] leading-snug transition-colors lg:min-h-[29px] lg:py-0.5 ${active ? "font-semibold text-white" : "text-white/70 hover:text-white"}`}>
                           {active && <span className="absolute inset-y-1 -left-3.5 w-[4px] rounded-full bg-blood max-lg:hidden" />}
                           <span className={active ? "max-lg:text-accent" : ""}>{one.name}</span>
                         </Link>

@@ -12,11 +12,48 @@ const files = { ...node, ...read("amm", "amm/") };
 const source = Object.values(node).join("\n");
 const wrong = [];
 
+// Collect every `const NAME: TYPE = EXPR` in `node/*.blood` so expressions like `HEADER_MAX + RPC_SEED_MAX + 16` resolve cleanly.
+const rawConsts = new Map();
+for (const match of source.matchAll(/const ([A-Z0-9_]+): \w+ = ([^\n]+)/g)) {
+  const expr = match[2].replace(/\/\/.*$/, "").trim();
+  if (!rawConsts.has(match[1])) rawConsts.set(match[1], expr);
+}
+
+const resolveConst = (name, seen = new Set()) => {
+  const expr = rawConsts.get(name);
+  if (expr === undefined || seen.has(name)) return { ok: false, raw: expr };
+  seen.add(name);
+  const terms = expr.split(/([+-])/).map((part) => part.trim()).filter(Boolean);
+  let total = 0;
+  let sign = 1;
+  for (const term of terms) {
+    if (term === "+") { sign = 1; continue; }
+    if (term === "-") { sign = -1; continue; }
+    let n;
+    if (/^(?:0x[0-9a-fA-F_]+|\d[\d_]*)$/.test(term)) {
+      n = Number(term.replaceAll("_", ""));
+    } else if (/^[A-Z0-9_]+$/.test(term)) {
+      const sub = resolveConst(term, seen);
+      if (!sub.ok) return { ok: false, raw: expr };
+      n = sub.value;
+    } else {
+      return { ok: false, raw: expr };
+    }
+    total += sign * n;
+  }
+  seen.delete(name);
+  return { ok: true, value: total, raw: expr };
+};
+
 for (const [name, value] of Object.entries(facts)) {
   if (typeof value !== "number" || name === "TICKS") continue;
-  const found = source.match(new RegExp(`const ${name}: \\w+ = ([\\w]+)`));
-  if (!found) wrong.push(`${name} is not in the source any more`);
-  else if (Number(found[1].replaceAll("_", "")) !== value) wrong.push(`${name} is ${found[1]}, the docs say ${value}`);
+  if (!rawConsts.has(name)) {
+    wrong.push(`${name} is not in the source any more`);
+    continue;
+  }
+  const resolved = resolveConst(name);
+  if (!resolved.ok) wrong.push(`${name} could not be evaluated from "${resolved.raw}"`);
+  else if (resolved.value !== value) wrong.push(`${name} is ${resolved.value} (${resolved.raw}), the docs say ${value}`);
 }
 for (const [name, { file, text }] of Object.entries(QUOTES)) {
   if (!files[file]?.includes(text)) wrong.push(`the quote "${name}" does not stand in ${file} like that`);
