@@ -78,7 +78,7 @@ priv fn ed_zero_p3(mut p: EdPoint) {
 /// the stack. Every secret intermediate (`SHA-512(seed)`, the clamped scalar, the nonce hash and
 /// nonce) is written straight into this frame's arrays, never a callee's `sret` return slot, and
 /// zeroed before returning.
-pub fn sign_slice(seed: [u8], message: [u8]) -> [u8; 64] requires seed.len == 32 {
+priv fn sign_slice(seed: [u8], message: [u8]) -> [u8; 64] requires seed.len == 32 {
     let hst = std.crypto.Sha512.new()
     hst.update(seed)
     let h: [u8; 64] = [0u8; 64]
@@ -134,8 +134,80 @@ pub fn sign_slice(seed: [u8], message: [u8]) -> [u8; 64] requires seed.len == 32
 
 /// Zero-allocation RFC 8032 Ed25519 deterministic signing from a 32-byte secret seed over a
 /// borrowed `[u8]` message slice; delegates to `sign_slice`.
-pub fn sign(seed: [u8; 32], message: [u8]) -> [u8; 64] {
+priv fn sign(seed: [u8; 32], message: [u8]) -> [u8; 64] {
     sign_slice(seed[0..32], message)
+}
+
+/// Pre-expanded RFC 8032 Ed25519 signing key holding the clamped scalar `a`, nonce prefix
+/// `SHA-512(seed)[32..64]`, and encoded public key `a * B`. Preparing this once per static
+/// identity skips both `SHA-512(seed)` and `a * B` scalar multiplication on every signature.
+pub struct PreparedKey {
+    priv a: [u8; 32]
+    priv prefix: [u8; 32]
+    pubkey: [u8; 32]
+}
+
+/// Expands a 32-byte Ed25519 secret seed slice into a reusable `PreparedKey`.
+pub fn PreparedKey.from_seed_slice(seed: [u8]) -> PreparedKey requires seed.len == 32 {
+    let hst = std.crypto.Sha512.new()
+    hst.update(seed)
+    let h: [u8; 64] = [0u8; 64]
+    hst.finish_into_wipe(mut h)
+    let a: [u8; 32] = [0u8; 32]
+    ed_clamp_scalar(h, mut a)
+    let prefix: [u8; 32] = [0u8; 32]
+    for i in 0..32 { prefix[i] = h[32 + i] }
+    std.mem.volatile_zero(mut h)
+    let p_pub = EdP2 { x: FE_ZERO, y: FE_ZERO, z: FE_ZERO }
+    ed_scale_base_ct(a, mut p_pub)
+    let pub_inv = fe_invert(p_pub.z)
+    let pubkey = ed_encode_with_inv(p_pub, pub_inv)
+    ed_zero_p2(mut p_pub)
+    std.mem.volatile_zero_slice(mut pub_inv)
+    PreparedKey { a, prefix, pubkey }
+}
+
+/// Expands a 32-byte Ed25519 secret seed array into a reusable `PreparedKey`.
+pub fn PreparedKey.from_seed(seed: [u8; 32]) -> PreparedKey {
+    PreparedKey.from_seed_slice(seed[0..32])
+}
+
+/// Zero-allocation RFC 8032 Ed25519 deterministic signing using a pre-expanded `PreparedKey`,
+/// performing only the per-message nonce point `r * B` (eliminating static `a * B` recomputation).
+pub fn sign_slice_prepared(k: PreparedKey, message: [u8]) -> [u8; 64] {
+    let rst = std.crypto.Sha512.new()
+    rst.update(k.prefix)
+    rst.update(message)
+    let r_hash: [u8; 64] = [0u8; 64]
+    rst.finish_into_wipe(mut r_hash)
+    let r: [u8; 32] = [0u8; 32]
+    ed_reduce_64(r_hash, mut r)
+    std.mem.volatile_zero(mut r_hash)
+    let p_r = EdP2 { x: FE_ZERO, y: FE_ZERO, z: FE_ZERO }
+    ed_scale_base_ct(r, mut p_r)
+    let r_inv = fe_invert(p_r.z)
+    let r_enc = ed_encode_with_inv(p_r, r_inv)
+    ed_zero_p2(mut p_r)
+    std.mem.volatile_zero_slice(mut r_inv)
+    let kst = std.crypto.Sha512.new()
+    kst.update(r_enc)
+    kst.update(k.pubkey)
+    kst.update(message)
+    let k_hash: [u8; 64] = [0u8; 64]
+    kst.finish_into_wipe(mut k_hash)
+    let h_k: [u8; 32] = [0u8; 32]
+    ed_reduce_64(k_hash, mut h_k)
+    std.mem.volatile_zero(mut k_hash)
+    let s: [u8; 32] = [0u8; 32]
+    ed_mul_add_mod_l(r, h_k, k.a, mut s)
+    std.mem.volatile_zero(mut r)
+    std.mem.volatile_zero(mut h_k)
+    let out: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        out[i] = r_enc[i]
+        out[32 + i] = s[i]
+    }
+    out
 }
 
 // --- GF(2^255 - 19) radix-2^64 field arithmetic (elements in [0, 2^256), 2^256 == 38 mod p) ---
@@ -987,6 +1059,32 @@ priv fn ed_niels_select_ct(pos: u64, digit: i64, mut out: EdNiels) {
 @inline @overflow(wrap) priv fn ed_niels_to_p3_ct(niels: EdNiels, mut sc: EdCtScratch) -> EdPoint {
     sc.a = fe_sub(niels.ypx, niels.ymx); sc.b = fe_add(niels.ypx, niels.ymx)
     EdPoint { x: fe_add(sc.a, sc.a), y: fe_add(sc.b, sc.b), z: [4u64, 0u64, 0u64, 0u64], t: fe_mul(sc.a, sc.b) }
+}
+
+/// Single constant-time fixed-base scalar multiplication `s * B` for `PreparedKey` derivation
+/// and per-message nonce point `r * B` in `sign_slice_prepared`.
+@overflow(wrap) priv fn ed_scale_base_ct(s: [u8; 32], mut out: EdP2) {
+    let e: [u8; 64] = [0u8; 64]
+    ed_recode_radix16_ct(s, mut e)
+    let sc = ed_ct_scratch_new()
+    let n = EdNiels { ypx: FE_ZERO, ymx: FE_ZERO, xy2d: FE_ZERO }
+    ed_niels_select_ct(0, e[1].to_i64() - 8i64, mut n)
+    let h = ed_niels_to_p3_ct(n, mut sc)
+    for step in 0..2 {
+        let rem = 1u64 - step; let start: u64 = if step == 0u64 { 1u64 } else { 0u64 }
+        for i in start..31 {
+            ed_niels_select_ct(i, e[2 * i + rem].to_i64() - 8i64, mut n)
+            ed_add_niels_p3_ct(mut h, n, mut sc)
+        }
+        ed_niels_select_ct(31, e[62 + rem].to_i64() - 8i64, mut n)
+        ed_add_niels_p2_ct(h, n, mut out, mut sc)
+        if rem > 0u64 {
+            for _d in 0..3 { ed_dbl_p2_ct(mut out, mut sc) }
+            ed_dbl_p3_ct(out, mut h, mut sc)
+        }
+    }
+    std.mem.volatile_zero(mut e); ed_zero_niels(mut n)
+    ed_zero_p3(mut h); ed_zero_scratch(mut sc)
 }
 
 /// Dual constant-time fixed-base scalar multiplication `(s1 * B, s2 * B)` interleaving `ED_BASE_U32`

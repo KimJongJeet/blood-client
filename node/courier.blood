@@ -33,6 +33,8 @@ pub struct Errand {
     priv body: Vec<u8>
     priv came_ns: u64
     priv turn: u64
+    priv last_sent_ns: u64
+    priv sends_this_turn: u32
     priv tried: Vec<[u8; 32]>
     priv tried_turn: u64
 }
@@ -50,6 +52,8 @@ priv struct Visit {
     counted: bool
     keep_upcoming: bool
     is_forward: bool
+    opened_at: u64
+    streams_expired: bool
 }
 
 /// How the lines and the errands went so far. A stranger is somebody who answered at the leader's address with
@@ -137,6 +141,17 @@ priv const LANDED_MAX: u64 = 4096
 /// Lines at the same time, and errands on one of them before recycling the warm QUIC connection.
 priv const VISITS_MAX: u64 = 64
 priv const HANDED_MAX: u64 = 10_000
+
+/// Grace period after a QUIC line opens with `initial_max_streams_uni = 0` to wait for the peer's
+/// post-handshake `MAX_STREAMS (0x13)` frame before treating the line as throttled and skipping it.
+priv const MAX_STREAMS_GRACE_NS: u64 = 200_000_000
+
+/// Intra-turn sub-slot re-broadcast schedule to the active leader for unconfirmed errands:
+/// 0 ms, +80 ms, +200 ms (+120 ms after second send), then every 400 ms sub-slot up to 6 sends per turn.
+priv const REBROADCAST_TURN_MAX: u32 = 6
+priv const REBROADCAST_FIRST_NS: u64 = 80_000_000
+priv const REBROADCAST_SECOND_NS: u64 = 120_000_000
+priv const REBROADCAST_SLOT_NS: u64 = 400_000_000
 
 /// What we take for the way there and back as long as a node did not answer a ping.
 priv const TRIP_NS: u64 = 100_000_000
@@ -253,6 +268,8 @@ priv fn read_errand(body: [u8]) -> Option<Errand> {
         body: body.to_vec()
         came_ns: 0
         turn: 0
+        last_sent_ns: 0
+        sends_this_turn: 0
         tried: []
         tried_turn: 0
     })
@@ -384,6 +401,9 @@ pub fn Courier.forget(mut c: Courier, slot: u64) {
         let .Read { slot: of, .. } = c.errands[i].fate else { continue }
         if of != slot { continue }
         c.errands[i].fate = .Waiting
+        c.errands[i].turn = 0
+        c.errands[i].last_sent_ns = 0
+        c.errands[i].sends_this_turn = 0
         c.tale.read -= 1
         c.tale.waiting += 1
         c.due_ns = 0
@@ -453,6 +473,45 @@ priv fn Visit.has_room(v: Visit) -> bool {
     v.line.parcels.len() < limit
 }
 
+/// Records the first timestamp at which a visit's QUIC line reached `.Open`.
+priv fn Visit.note_open(mut v: Visit, now: Now) {
+    if v.line.state == .Open && v.opened_at == 0 {
+        v.opened_at = if v.line.open_at > 0 { v.line.open_at } else { now.ns }
+    }
+}
+
+/// Whether an open line advertised `initial_max_streams_uni = 0` and is still within the grace
+/// window waiting for the peer's post-handshake `MAX_STREAMS (0x13)` frame.
+priv fn Visit.awaiting_streams(v: Visit, now: Now) -> bool {
+    v.line.state == .Open
+        && v.line.parcels.is_empty()
+        && v.line.allowance().0 == 0
+        && (v.opened_at == 0 || now.ns < v.opened_at + MAX_STREAMS_GRACE_NS)
+}
+
+/// Whether an open line advertised `initial_max_streams_uni = 0` and still has zero stream
+/// allowance after `MAX_STREAMS_GRACE_NS` elapsed.
+priv fn Visit.streams_timed_out(v: Visit, now: Now) -> bool {
+    v.line.state == .Open
+        && v.line.parcels.is_empty()
+        && v.line.allowance().0 == 0
+        && v.opened_at > 0
+        && now.ns >= v.opened_at + MAX_STREAMS_GRACE_NS
+}
+
+/// Whether errand `number` already has an unacknowledged QUIC stream in flight on this visit.
+priv fn Visit.has_handed(v: Visit, number: u64) -> bool {
+    for h in v.handed {
+        if h.number == number { return true }
+    }
+    false
+}
+
+/// Delay before the next intra-turn active-leader re-broadcast given `sends` already dispatched this turn.
+priv fn rebroadcast_gap_ns(sends: u32) -> u64 {
+    if sends <= 1 { REBROADCAST_FIRST_NS } else if sends == 2 { REBROADCAST_SECOND_NS } else { REBROADCAST_SLOT_NS }
+}
+
 /// Counts how many distinct keys in `c.upcoming` currently have an open warm line with room.
 pub fn Courier.upcoming_warm(c: Courier) -> u64 {
     let warm: u64 = 0
@@ -486,7 +545,10 @@ pub fn Courier.wants_flush(c: Courier) -> bool {
 pub fn Courier.on_packet(mut c: Courier, me: Identity, from: std.sys.SocketAddr, datagram: [u8], now: Now) {
     // Two lines may lead to the same address. Each of them only listens to what carries its own name.
     for i in 0..c.visits.len() {
-        if c.visits[i].line.to == from { c.visits[i].line.on_datagram(me, datagram, now.ns) }
+        if c.visits[i].line.to == from {
+            c.visits[i].line.on_datagram(me, datagram, now.ns)
+            c.visits[i].note_open(now)
+        }
     }
     c.due_ns = 0
 }
@@ -507,6 +569,7 @@ pub fn Courier.tick(mut c: Courier, roster: Roster, now: Now) {
         if v.line.is_over() {
             c.finish_visit(mut v, now)
         } else {
+            v.note_open(now)
             v.keep_upcoming = false
             c.visits.push(move v)
         }
@@ -535,11 +598,14 @@ priv fn Courier.look_after(mut c: Courier, mut v: Visit, awake: bool, now: Now) 
             if c.errands[e].number == one.number && !c.errands[e].leaders.contains(one.leader) { c.errands[e].leaders.push(one.leader) }
         }
     }
+    v.note_open(now)
     if v.line.state == .Open && !v.counted {
         v.counted = true
         c.tale.opened += 1
     }
-    let keep_line = (awake || v.keep_upcoming || c.is_upcoming(v.key)) && (v.has_room() || !v.handed.is_empty())
+    let wanted = awake || v.keep_upcoming || c.is_upcoming(v.key)
+    if wanted && v.streams_timed_out(now) { v.streams_expired = true }
+    let keep_line = wanted && (v.has_room() || v.awaiting_streams(now) || !v.handed.is_empty())
     if keep_line { v.line.keep(now.ns) } else { v.line.hang_up() }
     v.line.tick(now.ns)
     v.line.speak(now.ns, mut c.outbox)
@@ -557,11 +623,11 @@ priv fn Courier.record_over(mut c: Courier, v: Visit, now: Now) {
     let .Over { how } = v.line.state else { return }
     if how == .Silent { c.tale.silent += 1 }
     if v.is_forward {
-        if how != .Done { c.note_forward_skip(v.key, later(c.upcoming_turn, c.turn)) }
+        if how != .Done || v.streams_expired { c.note_forward_skip(v.key, later(c.upcoming_turn, c.turn)) }
         if how == (.Refused { why: .OtherKey }) { c.tale.strangers += 1 }
         return
     }
-    if how != .Done { c.note_prewarm_skip(v.key) }
+    if how != .Done || v.streams_expired { c.note_prewarm_skip(v.key) }
     if how == (.Refused { why: .OtherKey }) {
         c.tale.strangers += 1
         c.shut.retain { one => one.1 > now.ns }
@@ -593,7 +659,11 @@ priv fn Courier.send_warm_leader(mut c: Courier, e: u64, now: Now) -> Option<u64
     }
     let .Some(pi) = primary else { return .None }
     c.visits[pi].turn = later(c.visits[pi].turn, use_turn)
-    if c.leader != zero && target == c.leader && use_turn > 0 { c.errands[e].turn = use_turn }
+    if c.leader != zero && target == c.leader && use_turn > 0 {
+        c.errands[e].turn = use_turn
+        c.errands[e].last_sent_ns = now.ns
+        c.errands[e].sends_this_turn = 1
+    }
     let place = c.visits[pi].line.give(c.errands[e].body)
     c.visits[pi].handed.push(Handed { number: c.errands[e].number, place, leader: target })
     c.visits[pi].line.speak(now.ns, mut c.outbox)
@@ -698,22 +768,16 @@ priv fn Courier.fan_out_errand(mut c: Courier, e: u64, skip_visit: Option<u64>, 
     }
 }
 
-/// Puts everything that waits on lines to the active leader (primary `door` and companion `door_forward`), once in every turn.
+/// Puts everything that waits on lines to the active leader (primary `door` and companion `door_forward`),
+/// re-broadcasting unconfirmed errands across sub-slots within the turn on the crisp retry schedule.
 priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) -> Option<u64> {
     let primary = c.ensure_line(c.leader, c.turn, roster, now, false)
     let forward = c.ensure_forward_line(c.leader, c.turn, roster, now, false)
-    let .Some(i) = primary else {
-        let .Some(fi) = forward else { return .None }
-        c.visits[fi].turn = c.turn
-        for e in 0..c.errands.len() {
-            if c.errands[e].fate != .Waiting || c.errands[e].turn == c.turn { continue }
-            if !c.visits[fi].has_room() { break }
-            c.errands[e].turn = c.turn
-            let place = c.visits[fi].line.give(c.errands[e].body)
-            c.visits[fi].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
-        }
-        return .Some(fi)
+    let main_idx: Option<u64> = match primary {
+        .Some(i) => .Some(i),
+        .None => forward,
     }
+    let .Some(i) = main_idx else { return .None }
     c.visits[i].turn = c.turn
     let fwd_idx: Option<u64> = match forward {
         .Some(fi) => if fi != i && c.visits[fi].line.to != c.visits[i].line.to {
@@ -725,14 +789,36 @@ priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) -> Option
         .None => .None,
     }
     for e in 0..c.errands.len() {
-        if c.errands[e].fate != .Waiting || c.errands[e].turn == c.turn { continue }
-        if !c.visits[i].has_room() { break }
+        if c.errands[e].fate != .Waiting { continue }
+        if c.errands[e].turn != c.turn {
+            c.errands[e].sends_this_turn = 0
+            c.errands[e].last_sent_ns = 0
+        }
+        let is_retry = c.errands[e].sends_this_turn > 0
+        if is_retry {
+            if c.errands[e].sends_this_turn >= REBROADCAST_TURN_MAX { continue }
+            if now.ns < c.errands[e].last_sent_ns + rebroadcast_gap_ns(c.errands[e].sends_this_turn) { continue }
+        }
+        let number = c.errands[e].number
+        let can_main = c.visits[i].has_room() && (!is_retry || (c.visits[i].line.state == .Open && !c.visits[i].has_handed(number)))
+        let can_fwd = match fwd_idx {
+            .Some(fi) => c.visits[fi].has_room() && (!is_retry || (c.visits[fi].line.state == .Open && !c.visits[fi].has_handed(number))),
+            .None => false,
+        }
+        if !can_main && !can_fwd { continue }
         c.errands[e].turn = c.turn
-        let place = c.visits[i].line.give(c.errands[e].body)
-        c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
-        if fwd_idx is .Some(fi) && c.visits[fi].has_room() {
-            let fplace = c.visits[fi].line.give(c.errands[e].body)
-            c.visits[fi].handed.push(Handed { number: c.errands[e].number, place: fplace, leader: c.leader })
+        c.errands[e].last_sent_ns = now.ns
+        c.errands[e].sends_this_turn += 1
+        if is_retry { c.tale.rebroadcasts += 1 }
+        if can_main {
+            let place = c.visits[i].line.give(c.errands[e].body)
+            c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
+        }
+        if can_fwd {
+            if fwd_idx is .Some(fi) {
+                let fplace = c.visits[fi].line.give(c.errands[e].body)
+                c.visits[fi].handed.push(Handed { number: c.errands[e].number, place: fplace, leader: c.leader })
+            }
         }
     }
     .Some(i)
@@ -791,10 +877,12 @@ priv fn Courier.ensure_forward_line(mut c: Courier, key: [u8; 32], target_turn: 
 /// Reuses or dials a QUIC line to `door` for `key`, respecting capacity, peer `MAX_STREAMS`, public-address checks, and skip state.
 priv fn Courier.ensure_line_addr(mut c: Courier, key: [u8; 32], door: std.sys.SocketAddr, rtt_us: u64, target_turn: u64, now: Now, prewarm: bool, is_forward: bool) -> Option<u64> {
     let recycled = false
+    let timed_out_zero = false
     for i in 0..c.visits.len() {
         if c.visits[i].line.is_over() || c.visits[i].line.to != door { continue }
         if c.trust == .Itself && c.visits[i].key != key { continue }
-        if c.visits[i].has_room() {
+        c.visits[i].note_open(now)
+        if c.visits[i].has_room() || c.visits[i].awaiting_streams(now) {
             if c.trust == .Door && c.visits[i].key != key {
                 if !prewarm || (c.visits[i].key != c.leader && !c.is_upcoming(c.visits[i].key)) {
                     c.visits[i].key = key
@@ -802,8 +890,28 @@ priv fn Courier.ensure_line_addr(mut c: Courier, key: [u8; 32], door: std.sys.So
             }
             return .Some(i)
         }
+        if c.visits[i].streams_timed_out(now) {
+            timed_out_zero = true
+            c.visits[i].streams_expired = true
+            if c.visits[i].is_forward {
+                let skip_turn = later(c.upcoming_turn, c.turn)
+                c.note_forward_skip(c.visits[i].key, skip_turn)
+                if c.visits[i].key != key { c.note_forward_skip(key, skip_turn) }
+            } else {
+                c.note_prewarm_skip(c.visits[i].key)
+                if c.visits[i].key != key { c.note_prewarm_skip(key) }
+            }
+            if c.visits[i].handed.is_empty() { c.visits[i].line.hang_up() }
+            continue
+        }
         if !c.visits[i].line.parcels.is_empty() { recycled = true }
         if c.visits[i].handed.is_empty() { c.visits[i].line.hang_up() }
+    }
+    if timed_out_zero {
+        if !prewarm {
+            if is_forward { c.called_fwd_in = c.turn } else { c.called_in = c.turn }
+        }
+        return .None
     }
     if !is_public(door) || c.is_shut_key(key, now) { return .None }
     if is_forward {
@@ -816,6 +924,7 @@ priv fn Courier.ensure_line_addr(mut c: Courier, key: [u8; 32], door: std.sys.So
     } else if prewarm {
         if c.is_prewarm_skipped(key) { return .None }
     } else if !recycled {
+        if c.prewarm_skip_turn == c.turn && c.prewarm_skip.contains(key) { return .None }
         if c.called_in == c.turn { return .None }
         c.called_in = c.turn
     }
@@ -825,7 +934,7 @@ priv fn Courier.ensure_line_addr(mut c: Courier, key: [u8; 32], door: std.sys.So
     c.next += 1
     let trip = rtt_us * 1000
     let line = Line.call(door, key, c.trust, next_secret(c.secret, "line", count), if trip == 0 { TRIP_NS } else { trip }, now.ns)
-    c.visits.push(Visit { key, line: move line, handed: [], turn: target_turn, counted: false, keep_upcoming: prewarm, is_forward })
+    c.visits.push(Visit { key, line: move line, handed: [], turn: target_turn, counted: false, keep_upcoming: prewarm, is_forward, opened_at: 0, streams_expired: false })
     c.tale.called += 1
     if prewarm { c.tale.prewarmed += 1 }
     .Some(c.visits.len() - 1)

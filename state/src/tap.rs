@@ -3,7 +3,7 @@ use crate::events::{
     EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, SubscriptionHub,
 };
 use crate::solana::{
-    parse_transaction, parse_transaction_with_lookup, try_compute_fast_path_with_overlay, ParsedTx,
+    parse_transaction, parse_transaction_with_lookup, try_compute_fast_path_with_lookup, ParsedTx,
 };
 use crate::types::{
     decode_pubkey, encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx,
@@ -35,6 +35,9 @@ const BTAP_MAX_FRAME_LEN: usize = 64 * 1024 * 1024; // 64 MiB safety cap
 const MAX_HYDRATION_QUEUE: usize = 4_096;
 const SVM_ACCOUNTS_BATCH_MAX: usize = 100;
 const MAX_CONCURRENT_WATCHED_SVM_TASKS: usize = 4;
+const BLOCK_COMMIT_QUEUE_CAPACITY: usize = 8;
+const MAX_CONCURRENT_EARLY_PREWARM_TASKS: usize = 4;
+const EARLY_PREWARM_MAX_KEYS: usize = 512;
 
 static TAP_PARSE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 
@@ -176,7 +179,8 @@ fn decode_btap_v2_payload(payload: &[u8]) -> Result<BtapFrame> {
 }
 
 /// Parses raw Solana wire transactions from an opt-in BTAP v2 `EARLY_BATCH` purely in memory
-/// (never touching RocksDB) on the isolated 2-thread `tap-parse` pool.
+/// (without ALT lookups) on the isolated 2-thread `tap-parse` pool.
+#[allow(dead_code)]
 pub fn parse_early_batch_events(raw_txs: Vec<Vec<u8>>) -> Vec<EarlyTxEvent> {
     if raw_txs.is_empty() {
         return Vec::new();
@@ -196,6 +200,112 @@ pub fn parse_early_batch_events(raw_txs: Vec<Vec<u8>>) -> Vec<EarlyTxEvent> {
             })
             .collect()
     })
+}
+
+/// Parses raw Solana wire transactions from an opt-in BTAP v2 `EARLY_BATCH` on the isolated
+/// 2-thread `tap-parse` pool using `StateDb` ALT resolution (`HotAccountCache` + RocksDB) so v0
+/// Pump.fun / Raydium / Meteora / Jupiter swaps include ALL resolved pool & token keys in
+/// `processed` WebSocket notifications AND returns unique non-vote writable account keys for
+/// mid-slot `HotAccountCache` pre-warming ahead of block completion.
+pub fn parse_early_batch_with_db(
+    raw_txs: Vec<Vec<u8>>,
+    db: &StateDb,
+    collect_events: bool,
+    collect_writable: bool,
+) -> (Vec<EarlyTxEvent>, Vec<[u8; 32]>) {
+    if raw_txs.is_empty() || (!collect_events && !collect_writable) {
+        return (Vec::new(), Vec::new());
+    }
+
+    let parsed_items: Vec<(Option<EarlyTxEvent>, Vec<[u8; 32]>)> = tap_parse_pool().install(|| {
+        raw_txs
+            .into_par_iter()
+            .filter_map(|raw| {
+                let parsed = parse_transaction(&raw, db)?;
+                let event = if collect_events {
+                    let sig = parsed.signatures.first()?;
+                    Some(EarlyTxEvent {
+                        signature: encode_signature(sig),
+                        account_keys: parsed.all_keys.clone(),
+                        program_ids: parsed.programs.clone(),
+                        logs: build_tx_logs(&parsed, None),
+                    })
+                } else {
+                    None
+                };
+                let writable = if collect_writable && !parsed.is_vote_only() {
+                    parsed.writable
+                } else {
+                    Vec::new()
+                };
+                Some((event, writable))
+            })
+            .collect()
+    });
+
+    let mut events = if collect_events {
+        Vec::with_capacity(parsed_items.len())
+    } else {
+        Vec::new()
+    };
+    let mut writable_keys = Vec::new();
+    let mut seen_writable: HashSet<[u8; 32]> = if collect_writable {
+        HashSet::with_capacity(parsed_items.len().saturating_mul(4).min(EARLY_PREWARM_MAX_KEYS))
+    } else {
+        HashSet::new()
+    };
+
+    for (ev, wkeys) in parsed_items {
+        if let Some(e) = ev {
+            events.push(e);
+        }
+        if collect_writable && writable_keys.len() < EARLY_PREWARM_MAX_KEYS {
+            for k in wkeys {
+                if seen_writable.insert(k) {
+                    writable_keys.push(k);
+                    if writable_keys.len() >= EARLY_PREWARM_MAX_KEYS {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (events, writable_keys)
+}
+
+/// Pre-warms `HotAccountCache` mid-slot with cold writable accounts discovered in `EARLY_BATCH`
+/// (skipping keys already resident in `HotAccountCache`), returning the count of cold keys warmed.
+fn prewarm_hot_accounts_batch(db: &StateDb, writable_keys: &[[u8; 32]]) -> usize {
+    if writable_keys.is_empty() {
+        return 0;
+    }
+    let cold_keys: Vec<[u8; 32]> = writable_keys
+        .iter()
+        .copied()
+        .filter(|k| db.get_account_hot_arc(k).is_none())
+        .collect();
+    if cold_keys.is_empty() {
+        return 0;
+    }
+    let count = cold_keys.len();
+    let _ = db.multi_get_accounts_arc(&cold_keys);
+    count
+}
+
+#[inline]
+fn is_fast_path_candidate_tx(parsed: &ParsedTx) -> bool {
+    parsed.alt_resolved
+        && !parsed.instructions.is_empty()
+        && !parsed.programs.is_empty()
+        && parsed.programs.iter().all(|p| {
+            *p == SYSTEM_PROGRAM_ID
+                || *p == COMPUTE_BUDGET_PROGRAM_ID
+                || *p == MEMO_V1_PROGRAM_ID
+                || *p == MEMO_V2_PROGRAM_ID
+                || *p == SPL_TOKEN_PROGRAM_ID
+                || *p == TOKEN_2022_PROGRAM_ID
+        })
 }
 
 /// Extracts the effective `ComputeBudget::SetComputeUnitPrice` (micro-lamports per CU) from `parsed`.
@@ -550,6 +660,48 @@ fn prepare_and_persist_block(
         all_writable.extend_from_slice(&vote_writable);
         db.record_dirty_slot(slot, &all_writable)?;
     } else if db.is_snapshot_ready() {
+        // Prefetch all writable accounts (plus TransferChecked readonly mints) for fast-path
+        // candidate transactions in ONE parallel QD=32 `multi_get_accounts_arc` wave instead of
+        // issuing sequential per-key `db.get_account` lookups inside the transaction loop.
+        let mut prefetch_seen: HashSet<[u8; 32]> = HashSet::new();
+        let mut prefetch_keys: Vec<[u8; 32]> = Vec::new();
+        for parsed in &non_vote_parsed {
+            if !is_fast_path_candidate_tx(parsed) {
+                continue;
+            }
+            for &k in &parsed.writable {
+                if prefetch_seen.insert(k) {
+                    prefetch_keys.push(k);
+                }
+            }
+            for ix in &parsed.instructions {
+                let pidx = ix.program_id_index as usize;
+                if pidx < parsed.static_key_count && pidx < parsed.all_keys.len() {
+                    let prog = parsed.all_keys[pidx];
+                    if (prog == SPL_TOKEN_PROGRAM_ID || prog == TOKEN_2022_PROGRAM_ID)
+                        && ix.data.first().copied() == Some(12)
+                        && ix.accounts.len() >= 4
+                    {
+                        let mint_i = ix.accounts[1] as usize;
+                        if let Some(&mint_key) = parsed.all_keys.get(mint_i) {
+                            if prefetch_seen.insert(mint_key) {
+                                prefetch_keys.push(mint_key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut prefetched: HashMap<[u8; 32], Option<Arc<StoredAccount>>> =
+            HashMap::with_capacity(prefetch_keys.len());
+        if !prefetch_keys.is_empty() {
+            let fetched = db.multi_get_accounts_arc(&prefetch_keys)?;
+            for (k, v) in prefetch_keys.into_iter().zip(fetched.into_iter()) {
+                prefetched.insert(k, v);
+            }
+        }
+
         let mut overlay: HashMap<[u8; 32], StoredAccount> = HashMap::new();
         let mut poisoned: HashSet<[u8; 32]> = HashSet::new();
         let mut hot_stale: Vec<[u8; 32]> = Vec::new();
@@ -557,7 +709,7 @@ fn prepare_and_persist_block(
 
         for parsed in &non_vote_parsed {
             let touches_poisoned = parsed.writable.iter().any(|k| poisoned.contains(k));
-            if touches_poisoned {
+            if touches_poisoned || !is_fast_path_candidate_tx(parsed) {
                 for &k in &parsed.writable {
                     overlay.remove(&k);
                     poisoned.insert(k);
@@ -568,13 +720,18 @@ fn prepare_and_persist_block(
                 continue;
             }
 
-            let fp = try_compute_fast_path_with_overlay(
-                parsed,
-                db.as_ref(),
-                &overlay,
-                &poisoned,
-                slot,
-            );
+            let fp = try_compute_fast_path_with_lookup(parsed, slot, |key| {
+                if poisoned.contains(key) {
+                    return None;
+                }
+                if let Some(acct) = overlay.get(key) {
+                    return Some(acct.clone());
+                }
+                if let Some(entry) = prefetched.get(key) {
+                    return entry.as_deref().cloned();
+                }
+                db.get_account(key).ok().flatten()
+            });
             if !fp.needs_stale_mark {
                 for (k, acct) in fp.updates {
                     overlay.insert(k, acct);
@@ -1080,9 +1237,148 @@ async fn run_svm_hydration_loop(
     }
 }
 
-/// Persistently consumes the live `BTAP` v1 block stream from `{node_url}/tap` with auto-reconnect/backoff,
-/// indexing blocks/txs/addr_sigs into `StateDb`, hydrating hot stale accounts from local Blood SVM,
-/// and fanning out real-time Yellowstone/Geyser-style WebSocket notifications via `SubscriptionHub`.
+struct BlockCommitterDeps {
+    db: Arc<StateDb>,
+    snapshot_active: Arc<AtomicBool>,
+    hub: Arc<SubscriptionHub>,
+    hydration_queue: Arc<Mutex<StaleHydrationQueue>>,
+    hydration_notify: Arc<Notify>,
+    watched_svm_sem: Arc<Semaphore>,
+    watched_svm_client: reqwest::Client,
+    accounts_url: String,
+    send_key: String,
+}
+
+/// Spawns a single dedicated ordered block-committer task consuming `BtapBlock`s from a bounded
+/// FIFO `mpsc::channel(BLOCK_COMMIT_QUEUE_CAPACITY)` so `run_tap_loop` never freezes reading
+/// `EARLY_SLOT` / `EARLY_BATCH` frames during RocksDB block persistence while strictly preserving
+/// sequential slot commit order.
+fn spawn_ordered_block_committer(
+    deps: BlockCommitterDeps,
+) -> (
+    tokio::sync::mpsc::Sender<BtapBlock>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<BtapBlock>(BLOCK_COMMIT_QUEUE_CAPACITY);
+    let handle = tokio::spawn(async move {
+        let BlockCommitterDeps {
+            db,
+            snapshot_active,
+            hub,
+            hydration_queue,
+            hydration_notify,
+            watched_svm_sem,
+            watched_svm_client,
+            accounts_url,
+            send_key,
+        } = deps;
+
+        while let Some(block) = rx.recv().await {
+            let snap_busy = snapshot_active.load(Ordering::Acquire);
+            let db_clone = Arc::clone(&db);
+            let hub_clone = Arc::clone(&hub);
+            match tokio::task::spawn_blocking(move || {
+                prepare_and_persist_block(&db_clone, block, snap_busy, Some(hub_clone.as_ref()))
+            })
+            .await
+            {
+                Ok(Ok(prepared)) => {
+                    let report = prepared.report;
+
+                    // Decouple WebSocket fanout from Blood SVM latency:
+                    // publish slot/block/logs/signature + fast-path accounts IMMEDIATELY,
+                    // then hydrate exotic watched accounts asynchronously in a bounded task.
+                    if let Some(pending) = prepared.publish {
+                        hub.publish_block(
+                            &pending.live_block,
+                            &pending.live_txs,
+                            &pending.live_accounts,
+                        );
+
+                        if !pending.watched_need_svm.is_empty() {
+                            let watched_keys = pending.watched_need_svm;
+                            let mut fallbacks = pending.watched_fallbacks;
+                            if let Ok(permit) = Arc::clone(&watched_svm_sem).try_acquire_owned() {
+                                let client = watched_svm_client.clone();
+                                let url = accounts_url.clone();
+                                let key = send_key.clone();
+                                let db_bg = Arc::clone(&db);
+                                let hub_bg = Arc::clone(&hub);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let fresh = fetch_and_apply_svm_accounts(
+                                        &client,
+                                        &url,
+                                        &key,
+                                        &db_bg,
+                                        &watched_keys,
+                                    )
+                                    .await;
+                                    let mut hydrated_set: HashSet<[u8; 32]> =
+                                        HashSet::with_capacity(fresh.len());
+                                    let mut followup: Vec<LiveAccountChange> =
+                                        Vec::with_capacity(watched_keys.len());
+                                    for (k, acct) in fresh {
+                                        hydrated_set.insert(k);
+                                        followup.push(stored_account_to_live(k, &acct));
+                                    }
+                                    for k in &watched_keys {
+                                        if !hydrated_set.contains(k) {
+                                            if let Some(acct) = fallbacks.remove(k) {
+                                                followup.push(stored_account_to_live(*k, &acct));
+                                            }
+                                        }
+                                    }
+                                    if !followup.is_empty() {
+                                        hub_bg.publish_accounts(&followup);
+                                    }
+                                });
+                            } else {
+                                let mut followup = Vec::with_capacity(watched_keys.len());
+                                for k in &watched_keys {
+                                    if let Some(acct) = fallbacks.remove(k) {
+                                        followup.push(stored_account_to_live(*k, &acct));
+                                    }
+                                }
+                                if !followup.is_empty() {
+                                    hub.publish_accounts(&followup);
+                                }
+                            }
+                        }
+                    }
+
+                    // Wake hydration worker immediately on any dirty account (no 100-item / 200ms stall).
+                    if !report.hot_stale_keys.is_empty() {
+                        if let Ok(mut q) = hydration_queue.lock() {
+                            q.push_many(&report.hot_stale_keys);
+                        }
+                        hydration_notify.notify_one();
+                    }
+                    debug!(
+                        slot = report.slot,
+                        txs = report.total_txs,
+                        stored = report.stored_txs,
+                        fast_path = report.fast_path_accounts,
+                        stale = report.stale_marked,
+                        "indexed BTAP block"
+                    );
+                }
+                Ok(Err(e)) => {
+                    warn!("failed to process BTAP block: {e}");
+                }
+                Err(e) => {
+                    warn!("block processor task panicked: {e}");
+                }
+            }
+        }
+    });
+    (tx, handle)
+}
+
+/// Persistently consumes the live `BTAP` v1/v2 block stream from `{node_url}/tap` with auto-reconnect/backoff,
+/// indexing blocks/txs/addr_sigs into `StateDb` on a dedicated ordered committer task (0 ms read-loop freeze),
+/// resolving ALTs & pre-warming `HotAccountCache` mid-slot from `EARLY_BATCH`, hydrating hot stale accounts
+/// from local Blood SVM, and fanning out real-time Yellowstone/Geyser-style WebSocket notifications via `SubscriptionHub`.
 pub async fn run_tap_loop(
     db: Arc<StateDb>,
     node_url: String,
@@ -1105,6 +1401,7 @@ pub async fn run_tap_loop(
     let hydration_queue = Arc::new(Mutex::new(StaleHydrationQueue::default()));
     let hydration_notify = Arc::new(Notify::new());
     let watched_svm_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WATCHED_SVM_TASKS));
+    let early_prewarm_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_EARLY_PREWARM_TASKS));
 
     // Background task draining hot stale accounts from local Blood SVM at 0 external RPC.
     tokio::spawn(run_svm_hydration_loop(
@@ -1126,6 +1423,19 @@ pub async fn run_tap_loop(
             return;
         }
     };
+
+    // Dedicated ordered block-committer task decoupled from the BTAP TCP read loop.
+    let (block_tx, _committer_handle) = spawn_ordered_block_committer(BlockCommitterDeps {
+        db: Arc::clone(&db),
+        snapshot_active: Arc::clone(&snapshot_active),
+        hub: Arc::clone(&hub),
+        hydration_queue: Arc::clone(&hydration_queue),
+        hydration_notify: Arc::clone(&hydration_notify),
+        watched_svm_sem: Arc::clone(&watched_svm_sem),
+        watched_svm_client: watched_svm_client.clone(),
+        accounts_url: accounts_url.clone(),
+        send_key: send_key.clone(),
+    });
 
     let stream_client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -1176,158 +1486,60 @@ pub async fn run_tap_loop(
                                         ..
                                     })) => {
                                         backoff_ms = 500;
-                                        if tap_early
-                                            && !raw_txs.is_empty()
-                                            && hub.has_processed_subs()
-                                        {
-                                            let hub_early = Arc::clone(&hub);
-                                            tokio::spawn(async move {
-                                                if let Ok(events) =
-                                                    tokio::task::spawn_blocking(move || {
-                                                        parse_early_batch_events(raw_txs)
-                                                    })
-                                                    .await
-                                                {
-                                                    if !events.is_empty() {
-                                                        hub_early
-                                                            .publish_early_batch(slot, &events);
+                                        if tap_early && !raw_txs.is_empty() {
+                                            let want_events = hub.has_processed_subs();
+                                            let want_prewarm = db.is_snapshot_ready()
+                                                && !snapshot_active.load(Ordering::Acquire);
+                                            if want_events || want_prewarm {
+                                                let hub_early = Arc::clone(&hub);
+                                                let db_early = Arc::clone(&db);
+                                                let prewarm_sem = Arc::clone(&early_prewarm_sem);
+                                                tokio::spawn(async move {
+                                                    let db_parse = Arc::clone(&db_early);
+                                                    if let Ok((events, writable_keys)) =
+                                                        tokio::task::spawn_blocking(move || {
+                                                            parse_early_batch_with_db(
+                                                                raw_txs,
+                                                                db_parse.as_ref(),
+                                                                want_events,
+                                                                want_prewarm,
+                                                            )
+                                                        })
+                                                        .await
+                                                    {
+                                                        if want_events && !events.is_empty() {
+                                                            hub_early
+                                                                .publish_early_batch(slot, &events);
+                                                        }
+                                                        if want_prewarm && !writable_keys.is_empty()
+                                                        {
+                                                            if let Ok(permit) =
+                                                                prewarm_sem.try_acquire_owned()
+                                                            {
+                                                                tokio::task::spawn_blocking(
+                                                                    move || {
+                                                                        let _permit = permit;
+                                                                        prewarm_hot_accounts_batch(
+                                                                            db_early.as_ref(),
+                                                                            &writable_keys,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
                                                     }
-                                                }
-                                            });
+                                                });
+                                            }
                                         }
                                     }
                                     Ok(Some(BtapFrame::Block(block))) => {
                                         backoff_ms = 500;
-                                        let snap_busy = snapshot_active.load(Ordering::Acquire);
-                                        let db_clone = Arc::clone(&db);
-                                        let hub_clone = Arc::clone(&hub);
-                                        match tokio::task::spawn_blocking(move || {
-                                            prepare_and_persist_block(
-                                                &db_clone,
-                                                block,
-                                                snap_busy,
-                                                Some(hub_clone.as_ref()),
-                                            )
-                                        })
-                                        .await
-                                        {
-                                            Ok(Ok(prepared)) => {
-                                                let report = prepared.report;
-
-                                                // Decouple WebSocket fanout from Blood SVM latency:
-                                                // publish slot/block/logs/signature + fast-path accounts IMMEDIATELY,
-                                                // then hydrate exotic watched accounts asynchronously in a bounded task.
-                                                if let Some(pending) = prepared.publish {
-                                                    hub.publish_block(
-                                                        &pending.live_block,
-                                                        &pending.live_txs,
-                                                        &pending.live_accounts,
-                                                    );
-
-                                                    if !pending.watched_need_svm.is_empty() {
-                                                        let watched_keys = pending.watched_need_svm;
-                                                        let mut fallbacks =
-                                                            pending.watched_fallbacks;
-                                                        if let Ok(permit) =
-                                                            Arc::clone(&watched_svm_sem)
-                                                                .try_acquire_owned()
-                                                        {
-                                                            let client = watched_svm_client.clone();
-                                                            let url = accounts_url.clone();
-                                                            let key = send_key.clone();
-                                                            let db_bg = Arc::clone(&db);
-                                                            let hub_bg = Arc::clone(&hub);
-                                                            tokio::spawn(async move {
-                                                                let _permit = permit;
-                                                                let fresh =
-                                                                    fetch_and_apply_svm_accounts(
-                                                                        &client,
-                                                                        &url,
-                                                                        &key,
-                                                                        &db_bg,
-                                                                        &watched_keys,
-                                                                    )
-                                                                    .await;
-                                                                let mut hydrated_set: HashSet<
-                                                                    [u8; 32],
-                                                                > = HashSet::with_capacity(
-                                                                    fresh.len(),
-                                                                );
-                                                                let mut followup: Vec<
-                                                                    LiveAccountChange,
-                                                                > = Vec::with_capacity(
-                                                                    watched_keys.len(),
-                                                                );
-                                                                for (k, acct) in fresh {
-                                                                    hydrated_set.insert(k);
-                                                                    followup.push(
-                                                                        stored_account_to_live(
-                                                                            k, &acct,
-                                                                        ),
-                                                                    );
-                                                                }
-                                                                for k in &watched_keys {
-                                                                    if !hydrated_set.contains(k) {
-                                                                        if let Some(acct) =
-                                                                            fallbacks.remove(k)
-                                                                        {
-                                                                            followup.push(
-                                                                                stored_account_to_live(
-                                                                                    *k, &acct,
-                                                                                ),
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                }
-                                                                if !followup.is_empty() {
-                                                                    hub_bg
-                                                                        .publish_accounts(&followup);
-                                                                }
-                                                            });
-                                                        } else {
-                                                            let mut followup = Vec::with_capacity(
-                                                                watched_keys.len(),
-                                                            );
-                                                            for k in &watched_keys {
-                                                                if let Some(acct) =
-                                                                    fallbacks.remove(k)
-                                                                {
-                                                                    followup.push(
-                                                                        stored_account_to_live(
-                                                                            *k, &acct,
-                                                                        ),
-                                                                    );
-                                                                }
-                                                            }
-                                                            if !followup.is_empty() {
-                                                                hub.publish_accounts(&followup);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                                // Wake hydration worker immediately on any dirty account (no 100-item / 200ms stall).
-                                                if !report.hot_stale_keys.is_empty() {
-                                                    if let Ok(mut q) = hydration_queue.lock() {
-                                                        q.push_many(&report.hot_stale_keys);
-                                                    }
-                                                    hydration_notify.notify_one();
-                                                }
-                                                debug!(
-                                                    slot = report.slot,
-                                                    txs = report.total_txs,
-                                                    stored = report.stored_txs,
-                                                    fast_path = report.fast_path_accounts,
-                                                    stale = report.stale_marked,
-                                                    "indexed BTAP block"
-                                                );
-                                            }
-                                            Ok(Err(e)) => {
-                                                warn!("failed to process BTAP block: {e}");
-                                            }
-                                            Err(e) => {
-                                                warn!("block processor task panicked: {e}");
-                                            }
+                                        // Hand off immediately to the dedicated ordered committer task so
+                                        // `run_tap_loop` keeps reading `EARLY_SLOT` / `EARLY_BATCH` for slot S+1
+                                        // with 0 ms freeze.
+                                        if block_tx.send(block).await.is_err() {
+                                            warn!("ordered BTAP block committer stopped unexpectedly");
+                                            break 'read_stream;
                                         }
                                     }
                                     Ok(None) => break,
@@ -1974,5 +2186,236 @@ mod tests {
 
         // Verify isolated tap-parse pool uses dedicated 2 threads.
         assert_eq!(tap_parse_pool().current_num_threads(), 2);
+    }
+
+    #[test]
+    fn early_batch_resolves_v0_alt_keys_and_prewarms_hot_account_cache() {
+        use crate::types::ALT_PROGRAM_ID;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+
+        let payer = [0x11u8; 32];
+        let alt_key = [0x77u8; 32];
+        let pool_writable = [0x88u8; 32];
+        let mint_readonly = [0x99u8; 32];
+        let dex_prog = [0xAAu8; 32];
+
+        // Build a valid Address Lookup Table account (56-byte header + 2 * 32-byte addresses).
+        let mut alt_data = vec![0u8; 56 + 64];
+        alt_data[56..88].copy_from_slice(&pool_writable);
+        alt_data[88..120].copy_from_slice(&mint_readonly);
+
+        db.bulk_put_snapshot_batch(&[
+            (
+                alt_key,
+                StoredAccount {
+                    slot: 900,
+                    lamports: 1_500_000,
+                    owner: ALT_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: alt_data,
+                },
+            ),
+            (
+                pool_writable,
+                StoredAccount {
+                    slot: 900,
+                    lamports: 2_500_000,
+                    owner: dex_prog,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![1, 2, 3, 4],
+                },
+            ),
+            (
+                payer,
+                StoredAccount {
+                    slot: 900,
+                    lamports: 9_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(900).unwrap();
+
+        // Confirm payer and pool_writable are COLD in HotAccountCache before EARLY_BATCH pre-warm.
+        assert!(db.get_account_hot_arc(&payer).is_none());
+        assert!(db.get_account_hot_arc(&pool_writable).is_none());
+
+        // Construct a versioned v0 transaction invoking dex_prog using ALT index 0 (writable) and index 1 (readonly).
+        let mut v0_tx = Vec::new();
+        v0_tx.push(1); // 1 signature
+        v0_tx.extend_from_slice(&[0x5Bu8; 64]);
+        v0_tx.push(0x80); // v0 prefix
+        v0_tx.push(1); // num_required_signatures
+        v0_tx.push(0); // num_readonly_signed
+        v0_tx.push(1); // num_readonly_unsigned (dex_prog)
+        v0_tx.push(2); // 2 static keys: payer, dex_prog
+        v0_tx.extend_from_slice(&payer);
+        v0_tx.extend_from_slice(&dex_prog);
+        v0_tx.extend_from_slice(&[0xEEu8; 32]); // recent blockhash
+        v0_tx.push(1); // 1 instruction
+        v0_tx.push(1); // program_id_index = dex_prog
+        v0_tx.push(3); // 3 accounts: payer (0), pool_writable (2), mint_readonly (3)
+        v0_tx.push(0);
+        v0_tx.push(2);
+        v0_tx.push(3);
+        v0_tx.push(2); // ix data len
+        v0_tx.extend_from_slice(&[0xDE, 0xAD]);
+        v0_tx.push(1); // 1 address table lookup
+        v0_tx.extend_from_slice(&alt_key);
+        v0_tx.push(1); // 1 writable index
+        v0_tx.push(0); // idx 0 -> pool_writable
+        v0_tx.push(1); // 1 readonly index
+        v0_tx.push(1); // idx 1 -> mint_readonly
+
+        let (events, writable_keys) = parse_early_batch_with_db(vec![v0_tx], db.as_ref(), true, true);
+        assert_eq!(events.len(), 1);
+        assert!(events[0].account_keys.contains(&payer));
+        assert!(events[0].account_keys.contains(&dex_prog));
+        assert!(
+            events[0].account_keys.contains(&pool_writable),
+            "v0 EARLY_BATCH must include ALT-resolved writable pool key"
+        );
+        assert!(
+            events[0].account_keys.contains(&mint_readonly),
+            "v0 EARLY_BATCH must include ALT-resolved readonly mint key"
+        );
+        assert!(writable_keys.contains(&payer));
+        assert!(writable_keys.contains(&pool_writable));
+        assert!(!writable_keys.contains(&mint_readonly));
+
+        // Mid-slot HotAccountCache pre-warm loads cold writable accounts into RAM before block completion!
+        let warmed = prewarm_hot_accounts_batch(db.as_ref(), &writable_keys);
+        assert_eq!(warmed, 2);
+        assert!(db.get_account_hot_arc(&payer).is_some());
+        assert!(db.get_account_hot_arc(&pool_writable).is_some());
+
+        // Second pre-warm call skips already-hot accounts (0 cold misses).
+        assert_eq!(prewarm_hot_accounts_batch(db.as_ref(), &writable_keys), 0);
+    }
+
+    #[tokio::test]
+    async fn ordered_block_committer_preserves_strict_slot_order_without_blocking_early_batch() {
+        use crate::events::{Commitment, LogsFilter};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let snapshot_active = Arc::new(AtomicBool::new(false));
+
+        let alice = [0x21u8; 32];
+        let bob = [0x22u8; 32];
+        let mk_sol = |lamports: u64| StoredAccount {
+            slot: 1_000,
+            lamports,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+        db.bulk_put_snapshot_batch(&[(alice, mk_sol(10_000_000)), (bob, mk_sol(5_000_000))])
+            .unwrap();
+        db.set_snapshot_ready(1_000).unwrap();
+
+        let (client_id, mut ws_rx) = hub.register_client().unwrap();
+        let _processed_sub = hub
+            .subscribe_logs_with_commitment(client_id, LogsFilter::All, Commitment::Processed)
+            .unwrap();
+
+        let (block_tx, committer_handle) = spawn_ordered_block_committer(BlockCommitterDeps {
+            db: Arc::clone(&db),
+            snapshot_active: Arc::clone(&snapshot_active),
+            hub: Arc::clone(&hub),
+            hydration_queue: Arc::new(Mutex::new(StaleHydrationQueue::default())),
+            hydration_notify: Arc::new(Notify::new()),
+            watched_svm_sem: Arc::new(Semaphore::new(2)),
+            watched_svm_client: reqwest::Client::new(),
+            accounts_url: String::new(),
+            send_key: String::new(),
+        });
+
+        let make_xfer = |sig: u8, from: [u8; 32], to: [u8; 32], lamports: u64| {
+            let mut ix = Vec::with_capacity(12);
+            ix.extend_from_slice(&2u32.to_le_bytes());
+            ix.extend_from_slice(&lamports.to_le_bytes());
+            build_simple_legacy_tx(sig, from, to, SYSTEM_PROGRAM_ID, &ix)
+        };
+
+        // 3 sequential blocks with chained transfers depending on strict slot order 1001 -> 1002 -> 1003.
+        let b1 = BtapBlock {
+            slot: 1_001,
+            parent_slot: 1_000,
+            block_time: 1_750_001_001,
+            blockhash: [0x11; 32],
+            tx_count: 1,
+            raw_txs: vec![make_xfer(0xC1, alice, bob, 1_000_000)],
+        };
+        let b2 = BtapBlock {
+            slot: 1_002,
+            parent_slot: 1_001,
+            block_time: 1_750_001_002,
+            blockhash: [0x12; 32],
+            tx_count: 1,
+            raw_txs: vec![make_xfer(0xC2, bob, alice, 250_000)],
+        };
+        let b3 = BtapBlock {
+            slot: 1_003,
+            parent_slot: 1_002,
+            block_time: 1_750_001_003,
+            blockhash: [0x13; 32],
+            tx_count: 1,
+            raw_txs: vec![make_xfer(0xC3, alice, bob, 500_000)],
+        };
+
+        // Enqueue all 3 blocks immediately via the bounded channel without blocking the caller,
+        // and simultaneously publish an EARLY_BATCH for slot 1004 before commits even finish.
+        block_tx.send(b1).await.unwrap();
+        block_tx.send(b2).await.unwrap();
+        block_tx.send(b3).await.unwrap();
+
+        let early_tx = make_xfer(0xC4, alice, bob, 100_000);
+        let (early_events, _) = parse_early_batch_with_db(vec![early_tx], db.as_ref(), true, false);
+        assert_eq!(early_events.len(), 1);
+        hub.publish_early_batch(1_004, &early_events);
+
+        // Processed WS notification for slot 1004 must be delivered immediately!
+        let early_raw = tokio::time::timeout(Duration::from_millis(200), ws_rx.recv())
+            .await
+            .expect("EARLY_BATCH notification should arrive immediately")
+            .expect("ws msg");
+        let early_json: serde_json::Value = serde_json::from_str(&early_raw).unwrap();
+        assert_eq!(early_json["params"]["result"]["context"]["slot"], 1_004u64);
+
+        // Drop sender and await committer drain to verify strict sequential commits.
+        drop(block_tx);
+        committer_handle.await.unwrap();
+
+        assert_eq!(db.indexed_slot(), 1_003);
+        // Exact chained balances across 1001 -> 1002 -> 1003:
+        // alice: 10_000_000 - 5_000 - 1_000_000 + 250_000 - 5_000 - 500_000 = 8_740_000
+        // bob:    5_000_000 + 1_000_000 - 5_000 - 250_000 + 500_000         = 6_245_000
+        let alice_acct = db.get_account(&alice).unwrap().unwrap();
+        let bob_acct = db.get_account(&bob).unwrap().unwrap();
+        assert_eq!(alice_acct.slot, 1_003);
+        assert_eq!(alice_acct.lamports, 8_740_000);
+        assert!(!alice_acct.stale);
+        assert_eq!(bob_acct.slot, 1_003);
+        assert_eq!(bob_acct.lamports, 6_245_000);
+        assert!(!bob_acct.stale);
     }
 }

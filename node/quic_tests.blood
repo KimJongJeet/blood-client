@@ -147,6 +147,13 @@ priv fn Booth.seal(mut b: Booth, level: u64, frames: [u8], mut out: std.bytes.By
     b.next[level] += 1
 }
 
+/// Seals a standalone 1-RTT server packet carrying `frames` (e.g. post-handshake `MAX_STREAMS`).
+fn Booth.send_1rtt(mut b: Booth, frames: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    b.seal(2, frames, mut out)
+    out.into_vec()
+}
+
 /// What the booth sends back for a datagram. `me` is who it expects to call.
 fn Booth.on_datagram(mut b: Booth, me: Identity, datagram: [u8]) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
@@ -192,7 +199,7 @@ fn Booth.on_datagram(mut b: Booth, me: Identity, datagram: [u8]) -> Vec<Vec<u8>>
             size = (read_vint(mut r) ?? 0)
             size += r.pos()
         } else {
-            r.skip(8) ?? ()
+            r.skip(b.id.len()) ?? ()
         }
         at += size
         if at > datagram.len() { return out }
@@ -347,7 +354,7 @@ test "a transaction reaches the leader right behind the handshake" {
         assert whole_at == if wants_token { 5 * ONE_WAY } else { 3 * ONE_WAY }
         assert l.state == .Open && l.open_at == whole_at - ONE_WAY && b.is_sure(identity(1))
         assert b.parcels[0] == parcel(200, 1) && b.parcels[1] == parcel(1232, 2) && b.whole.eq([true, true])
-        assert l.has_arrived(0) && l.has_arrived(1) && l.confirmed && road.longest <= DATAGRAM
+        assert l.has_arrived(0) && l.has_arrived(1) && l.confirmed && road.longest <= DATAGRAM_1RTT
         // One that comes later takes one way. Then the line is quiet, and ends with a good-bye.
         assert l.give(parcel(700, 3)) == 2
         let count = road.count
@@ -523,7 +530,7 @@ test "whatever is in a packet, reading it ends" (seed: u64) {
             let out: Vec<Letter> = []
             l.tick(ms * 1_000_000)
             l.speak(ms * 1_000_000, mut out)
-            for letter in out { assert letter.body.len() <= PACKET_MAX }
+            for letter in out { assert letter.body.len() <= DATAGRAM_1RTT }
         }
         if l.is_over() { ended += 1 }
     }
@@ -551,4 +558,35 @@ test "QUIC congestion uncap and tightened PTO constants allow burst flights past
     road.run(mut l, mut b, 101_000_000, 250_000_000)
     assert b.parcels.len() == 24
     for i in 0u64..24 { assert l.has_arrived(i) && b.whole[i] }
+}
+
+test "1-RTT datagram cap 1280B carries a full 1232B Solana tx in one atomic packet while Initial pads to 1200B" {
+    assert DATAGRAM == 1200 && DATAGRAM_1RTT == 1280
+    for cid in [b"BOOTHID1".to_vec(), b"01234567890123456789".to_vec()] {
+        let host = identity(2)
+        let l0 = call_to(host)
+        let init_out: Vec<Letter> = []
+        l0.speak(0, mut init_out)
+        assert init_out.len() == 1 && init_out[0].body.len() == DATAGRAM
+
+        let l = call_to(host)
+        let b = Booth.new(2, own_certificate(host), GENEROUS, false)
+        b.id = cid.clone()
+        let road = Road.new([])
+        road.run(mut l, mut b, 0, 120_000_000)
+        assert l.state == .Open && l.confirmed
+
+        let tx = parcel(PACKET_MAX, 42)
+        assert tx.len() == 1232
+        let place = l.give(tx.clone())
+        let out: Vec<Letter> = []
+        l.speak(120_000_000, mut out)
+        assert out.len() == 1
+        assert out[0].body.len() > DATAGRAM && out[0].body.len() <= DATAGRAM_1RTT
+
+        let replies = b.on_datagram(identity(1), out[0].body)
+        assert b.parcels.len() == 1 && b.parcels[0] == tx && b.whole == [true]
+        for reply in replies { l.on_datagram(identity(1), reply, 140_000_000) }
+        assert l.has_arrived(place)
+    }
 }

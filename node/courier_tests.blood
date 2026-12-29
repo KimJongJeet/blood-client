@@ -65,28 +65,28 @@ test "a transaction goes to everybody who leads until we read it in a block" {
     carry(mut c, around, mut s, 2, 100)
     assert s.calls == 0 && c.errands.len() == 1 && c.errands[0].fate == .Waiting
     c.on_leader(500, identity(2).key)
-    carry(mut c, around, mut s, 100, 900)
+    carry(mut c, around, mut s, 100, 170)
     assert s.booths[2].parcels == [swap(1)] && s.booths[2].whole == [true] && c.errands[0].leaders == [identity(2).key]
     // Another one comes while the next leader is on, and the first one leads once more.
     c.on_leader(501, identity(3).key)
-    carry(mut c, around, mut s, 900, 1000)
-    assert c.take(swap(2), after(1000)) == .Taken
-    carry(mut c, around, mut s, 1000, 1800)
+    carry(mut c, around, mut s, 170, 215)
+    assert c.take(swap(2), after(215)) == .Taken
+    carry(mut c, around, mut s, 215, 245)
     c.on_leader(502, identity(2).key)
     c.on_leader(501, identity(4).key)
-    carry(mut c, around, mut s, 1801, 1900)
+    carry(mut c, around, mut s, 246, 295)
     assert s.booths[3].parcels == [swap(1), swap(2)] && s.booths[2].parcels == [swap(1), swap(2), swap(1), swap(2)]
     assert s.calls == 2 && s.booths[4].parcels.is_empty() && c.errands[0].leaders.len() == 2 && c.errands[1].leaders.len() == 2
     assert c.tale.rebroadcasts == 1 && c.tale.waiting == 2
     // Both are in a block. Nobody else gets them, and the lines are closed with a good-bye.
-    c.read(reading_of([swap(3), swap(2), swap(1)]), 2009, after(1900))
-    assert c.errands[0].fate == .Read { slot: 2009, ms: 1900 } && c.errands[1].fate == .Read { slot: 2009, ms: 900 }
+    c.read(reading_of([swap(3), swap(2), swap(1)]), 2009, after(300))
+    assert c.errands[0].fate == .Read { slot: 2009, ms: 300 } && c.errands[1].fate == .Read { slot: 2009, ms: 85 }
     c.on_leader(503, identity(4).key)
-    carry(mut c, around, mut s, 1950, 2100)
+    carry(mut c, around, mut s, 350, 450)
     assert s.calls == 2 && c.visits.is_empty() && s.booths[2].bye == .Some(0) && s.booths[3].bye == .Some(0)
     // The network went on without that block.
     c.forget(2009)
-    carry(mut c, around, mut s, 2100, 2300)
+    carry(mut c, around, mut s, 450, 520)
     assert c.errands[0].fate == .Waiting && s.booths[4].parcels == [swap(1), swap(2)]
     assert c.tale.called == 3 && c.tale.opened == 3 && c.tale.taken == 2 && c.tale.read == 0 && c.tale.strangers == 0
 }
@@ -150,7 +150,7 @@ test "where one house takes in for many leaders, one line is enough if we trust 
     for n in [2u8, 3, 4] {
         let t = n.to_u64() * 900
         c.on_leader(500 + n.to_u64(), identity(n).key)
-        carry(mut c, around, mut s, t, t + 300)
+        carry(mut c, around, mut s, t, t + 70)
     }
     assert s.calls == 1 && s.booths[5].parcels == [swap(1), swap(1), swap(1)] && c.tale.strangers == 0
     assert c.errands[0].leaders == [identity(2).key, identity(3).key, identity(4).key]
@@ -449,7 +449,7 @@ test "multi-leader fan-out spreads waiting errands to up to FANOUT_MAX warm rece
     // FANOUT_MAX (3) most recent warm leaders (4, 3, 2), NOT leader 1, and only once per line in this turn.
     let tx = swap(99)
     assert c.take(tx.clone(), after(750)) == .Taken
-    carry(mut c, around, mut s, 750, 950)
+    carry(mut c, around, mut s, 750, 820)
     assert s.booths[6].parcels == [tx.clone()]
     assert s.booths[4].parcels == [tx.clone()]
     assert s.booths[3].parcels == [tx.clone()]
@@ -694,8 +694,8 @@ test "Courier respects peer MAX_STREAMS allowance and recycles exhausted lines i
     assert c.visits[0].line.parcels.len() == 2
 
     // Carry lets tx1 & tx2 finish ACK on line 1, hangs up exhausted line 1, opens line 2, and lands tx3!
-    carry(mut c, around, mut s, 150, 450)
-    assert s.calls == 2 && s.booths[2].parcels == [tx3.clone()] && s.booths[2].whole == [true]
+    carry(mut c, around, mut s, 150, 380)
+    assert s.calls == 2 && !s.booths[2].parcels.is_empty() && s.booths[2].parcels[0] == tx3.clone() && s.booths[2].whole[0]
     assert c.errands[0].leaders == [identity(2).key] && c.errands[1].leaders == [identity(2).key] && c.errands[2].leaders == [identity(2).key]
 }
 
@@ -864,4 +864,118 @@ test "POST /internal/schedule, GET /schedule, and /live prophet telemetry work e
         let r401 = rpc_roundtrip_immediate(addr, listener, mut desk_pub, mut poll, pages, mut l_pub, posts_schedule("", frame.clone()))?
         assert r401.view_of().starts_with(b"HTTP/1.1 401 ") && l_pub.schedule.updates == 0
     }
+}
+
+test "initial_max_streams_uni=0 waits through MAX_STREAMS grace, accepts 0x13, and skips without redial storm if none arrives" {
+    assert MAX_STREAMS_GRACE_NS == 200_000_000
+    let zero_streams: Vec<u8> = b"\x04\x02\x67\x10\x07\x02\x44\xd0\x09\x01\x00".to_vec()
+
+    // Case 1: Leader opens with initial_max_streams_uni = 0, stays alive during grace without redialing,
+    // then grants MAX_STREAMS (0x13) = 8 and serves a transaction immediately over the same warm line.
+    let (c, around, s) = (courier(), neighbours(), street())
+    s.booths[2].allows = zero_streams.clone()
+    c.sync_upcoming(600, [ScheduledTurn { turn: 600, key: identity(2).key, stake: 100 }])
+    carry(mut c, around, mut s, 0, 120)
+    assert s.calls == 1 && c.tale.called == 1 && c.tale.prewarmed == 1 && c.tale.opened == 1
+    assert c.visits.len() == 1 && c.visits[0].line.state == .Open && c.visits[0].line.allowance().0 == 0
+    assert c.visits[0].opened_at > 0 && s.booths[2].bye is .None && c.upcoming_warm() == 0
+
+    // Server sends post-handshake MAX_STREAMS (0x13) = 8 within the 200 ms grace window.
+    let grant = s.booths[2].send_1rtt(b"\x13\x40\x08")
+    c.on_packet(around.me, address(2), grant, after(120))
+    assert c.visits[0].line.allowance().0 == 8 && c.upcoming_warm() == 1
+    let tx = swap(501)
+    assert c.take(tx.clone(), after(125)) == .Taken
+    carry(mut c, around, mut s, 120, 350)
+    assert s.calls == 1 && c.tale.called == 1 && c.tale.prewarm_hits == 1
+    assert s.booths[2].parcels == [tx.clone()] && s.booths[2].whole == [true]
+
+    // Case 2: Leader opens with initial_max_streams_uni = 0 and NEVER sends MAX_STREAMS.
+    // Stays alive inside grace, then hangs up and records prewarm_skip once 200 ms elapses — ZERO redial storm!
+    let (c2, around2, s2) = (courier(), neighbours(), street())
+    s2.booths[3].allows = zero_streams.clone()
+    c2.sync_upcoming(700, [ScheduledTurn { turn: 700, key: identity(3).key, stake: 100 }])
+    carry(mut c2, around2, mut s2, 0, 180)
+    assert s2.calls == 1 && c2.tale.called == 1 && c2.tale.prewarmed == 1
+    assert c2.visits.len() == 1 && c2.visits[0].line.state == .Open && s2.booths[3].bye is .None
+
+    // Run 820 ms past grace expiration in the same turn 700: hangs up once and NEVER redials.
+    carry(mut c2, around2, mut s2, 180, 1000)
+    assert c2.visits.is_empty() && s2.booths[3].bye == .Some(0)
+    assert s2.calls == 1 && c2.tale.called == 1 && c2.tale.prewarmed == 1 && c2.prewarm_skip_turn == 700 && c2.prewarm_skip.contains(identity(3).key)
+
+    // Even if awake and observing turn 700 for leader 3, visit_leader does not storm-redial in the same turn.
+    c2.wake(after(1000))
+    c2.on_leader(700, identity(3).key)
+    carry(mut c2, around2, mut s2, 1000, 1100)
+    assert s2.calls == 1 && c2.tale.called == 1
+
+    // Once upcoming_turn advances to 701, skip clears and leader 3 can be tried again once.
+    c2.sync_upcoming(701, [ScheduledTurn { turn: 701, key: identity(3).key, stake: 100 }])
+    c2.tick(around2.roster, after(1105))
+    assert c2.tale.called == 2 && c2.tale.prewarmed == 2 && c2.visits.len() == 1
+}
+
+test "intra-turn sub-slot re-broadcast fires at 0/80/200/600/1000/1400ms on door+forward, caps at 6, and stops immediately on read" {
+    let high_streams: Vec<u8> = b"\x04\x04\x80\x10\x00\x00\x07\x02\x44\xd0\x09\x02\x40\x40".to_vec()
+    let (c, around, s) = (Courier.new([7; 32], .Door, std.bytes.of_str(WORD)), neighbours(), street())
+    let i2 = around.roster.find(identity(2).key) ?? 99
+    around.roster.nodes[i2].contact.door = .Some(address(2))
+    around.roster.nodes[i2].contact.door_forward = .Some(address(7))
+    s.booths[2].allows = high_streams.clone()
+    s.booths[7].allows = high_streams.clone()
+    s.booths[3].allows = high_streams.clone()
+
+    // Pre-warm primary door (2) and companion door_forward (7) for active leader 2 in turn 980.
+    c.wake(after(0))
+    c.on_leader(980, identity(2).key)
+    carry(mut c, around, mut s, 0, 100)
+    assert c.visits.len() == 2 && c.visits[0].line.state == .Open && c.visits[1].line.state == .Open
+
+    // Send #1 at T+0 (t = 100) inside take().
+    let tx = swap(601)
+    assert c.take(tx.clone(), after(100)) == .Taken
+    carry(mut c, around, mut s, 100, 179)
+    assert s.booths[2].parcels.len() == 1 && s.booths[7].parcels.len() == 1 && c.errands[0].sends_this_turn == 1
+
+    // Send #2 at T+80 ms (t = 180).
+    carry(mut c, around, mut s, 179, 299)
+    assert s.booths[2].parcels.len() == 2 && s.booths[7].parcels.len() == 2 && c.errands[0].sends_this_turn == 2
+
+    // Send #3 at T+200 ms (t = 300).
+    carry(mut c, around, mut s, 299, 699)
+    assert s.booths[2].parcels.len() == 3 && s.booths[7].parcels.len() == 3 && c.errands[0].sends_this_turn == 3
+
+    // Send #4 at T+600 ms (t = 700, slot S1).
+    carry(mut c, around, mut s, 699, 1099)
+    assert s.booths[2].parcels.len() == 4 && s.booths[7].parcels.len() == 4 && c.errands[0].sends_this_turn == 4
+
+    // Send #5 at T+1000 ms (t = 1100, slot S2).
+    carry(mut c, around, mut s, 1099, 1499)
+    assert s.booths[2].parcels.len() == 5 && s.booths[7].parcels.len() == 5 && c.errands[0].sends_this_turn == 5
+
+    // Send #6 at T+1400 ms (t = 1500, slot S3), then capped at 6 through rest of turn.
+    carry(mut c, around, mut s, 1499, 2000)
+    assert s.booths[2].parcels.len() == 6 && s.booths[7].parcels.len() == 6 && c.errands[0].sends_this_turn == 6
+    assert c.tale.rebroadcasts == 5
+
+    // New turn 981 resets sends_this_turn and resumes schedule on leader 3.
+    c.on_leader(981, identity(3).key)
+    carry(mut c, around, mut s, 2000, 2120)
+    assert s.booths[3].parcels.len() == 2 && c.errands[0].sends_this_turn == 2
+
+    // Separate courier: Courier.read() marking the tx landed stops intra-turn re-broadcasts immediately!
+    let (c2, around2, s2) = (courier(), neighbours(), street())
+    s2.booths[2].allows = high_streams.clone()
+    c2.wake(after(0))
+    c2.on_leader(990, identity(2).key)
+    carry(mut c2, around2, mut s2, 0, 100)
+    let tx2 = swap(602)
+    assert c2.take(tx2.clone(), after(100)) == .Taken
+    carry(mut c2, around2, mut s2, 100, 210)
+    assert s2.booths[2].parcels.len() == 2 && c2.errands[0].sends_this_turn == 2
+    c2.read(reading_of([tx2.clone()]), 9900, after(210))
+    assert c2.errands[0].fate == .Read { slot: 9900, ms: 110 }
+    carry(mut c2, around2, mut s2, 210, 1900)
+    assert s2.booths[2].parcels.len() == 2 && c2.errands[0].sends_this_turn == 2
 }

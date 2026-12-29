@@ -71,3 +71,21 @@ test "keys and points at the edges get the library's verdict" {
 priv fn is_alike(key: [u8; 32], text: [u8], seal: [u8]) -> bool {
     (check(key, text, seal) == .Valid) == (std.crypto.ed25519_verify_bytes(key, text, seal) == .Valid)
 }
+
+test "PreparedKey and sign_slice_prepared produce byte-for-byte identical signatures to sign_slice" (seed: u64) {
+    let dice = std.rand.seeded(seed + 1337)
+    for _ in 0u64..16 {
+        let secret: [u8; 32] = [0; 32]
+        for i in 0u64..32 { secret[i] = dice.below(256).to_u8() }
+        let prepared = PreparedKey.from_seed(secret)
+        assert prepared.pubkey == std.crypto.ed25519_public(secret)
+        for len in [0u64, 32, 96, 1232] {
+            let msg: Vec<u8> = Vec.with_capacity(len)
+            for _ in 0..len { msg.push(dice.below(256).to_u8()) }
+            let fast = sign_slice_prepared(prepared, msg)
+            let full = sign_slice(secret[0..32], msg)
+            assert fast == full
+            assert check(prepared.pubkey, msg, fast) == .Valid
+        }
+    }
+}

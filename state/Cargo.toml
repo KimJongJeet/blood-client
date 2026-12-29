@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "High-speed Rust NVMe State & Archive Engine for Level 3 Blood RPC"
 
+[features]
+default = []
+io-uring = ["rocksdb/io-uring"]
+
 [dependencies]
 rocksdb = { version = "0.22", default-features = false, features = ["lz4", "zstd", "multi-threaded-cf"] }
 tokio = { version = "1", features = ["full"] }
@@ -38,7 +42,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "ht
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-tikv-jemallocator = "0.6"
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
 
 [dev-dependencies]
 tempfile = "3"

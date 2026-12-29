@@ -1,11 +1,11 @@
 //! Native Amsterdam-first Jito Block Engine JSON-RPC relay for Blood RPC.
 //!
 //! Designed to run directly on our Amsterdam state engine host, where persistent
-//! HTTP/2 keep-alive connections reach Jito's Amsterdam Block Engine in ~3.6 ms,
-//! Frankfurt in ~8 ms, and London in ~10 ms. Provides:
+//! HTTP/2 keep-alive connections reach Jito's Amsterdam Block Engine in ~3.40 ms,
+//! London in ~8.93 ms, and Frankfurt in ~9.12 ms. Provides:
 //! - Verified mainnet Jito tip accounts (`JITO_TIP_ACCOUNTS`) and atomic tip rotation
 //! - Strict proximity-ordered Block Engine regions (`JITO_REGIONS`: Amsterdam ->
-//!   Frankfurt -> London -> NY -> Tokyo)
+//!   London -> Frankfurt -> NY -> Tokyo)
 //! - Lock-free latency-priority healthy region selection (always pinning to the
 //!   nearest healthy endpoint, failing over in proximity order with per-region
 //!   atomic cooldowns on HTTP 429 / JSON-RPC `-32097`, HTTP 5xx, and transport
@@ -41,12 +41,12 @@ pub const JITO_TIP_ACCOUNTS: [&str; 8] = [
     "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
 ];
 
-/// Jito mainnet Block Engine endpoints ordered strictly by network proximity from Amsterdam:
-/// Amsterdam (~3.6 ms) -> Frankfurt (~8 ms) -> London (~10 ms) -> New York (~80 ms) -> Tokyo (~240 ms).
+/// Jito mainnet Block Engine endpoints ordered strictly by measured network proximity from Amsterdam:
+/// Amsterdam (~3.40 ms) -> London (~8.93 ms) -> Frankfurt (~9.12 ms) -> New York (~80 ms) -> Tokyo (~240 ms).
 pub const JITO_REGIONS: [&str; 5] = [
     "https://amsterdam.mainnet.block-engine.jito.wtf",
-    "https://frankfurt.mainnet.block-engine.jito.wtf",
     "https://london.mainnet.block-engine.jito.wtf",
+    "https://frankfurt.mainnet.block-engine.jito.wtf",
     "https://ny.mainnet.block-engine.jito.wtf",
     "https://tokyo.mainnet.block-engine.jito.wtf",
 ];
@@ -677,7 +677,7 @@ impl JitoRelay {
     }
 
     /// Races a Jito write JSON-RPC call across the top 2 healthy proximity regions
-    /// (e.g. Amsterdam `~3.6 ms` + Frankfurt `~8 ms`, or a Prophet leader-preferred region
+    /// (e.g. Amsterdam `~3.40 ms` + London `~8.93 ms`, or a Prophet leader-preferred region
     /// paired with the nearest healthy neighbor) via `tokio::select!`, returning immediately
     /// on the first 200 OK while letting the second region complete detached in the background.
     ///
@@ -951,14 +951,14 @@ impl JitoRelay {
     }
 
     /// Builds the region attempt order for one request using strict latency-priority selection:
-    /// 1. All healthy (non-cooled-down) regions in strict proximity order (Amsterdam -> Frankfurt -> London -> NY -> Tokyo).
+    /// 1. All healthy (non-cooled-down) regions in strict proximity order (Amsterdam -> London -> Frankfurt -> NY -> Tokyo).
     /// 2. Any cooled-down regions sorted by least-recently-failed (then soonest cooldown expiry, then proximity) as last-resort fallback.
     fn select_attempt_order(&self) -> Vec<usize> {
         self.select_attempt_order_with_preference(None)
     }
 
     /// Same as [`Self::select_attempt_order`], optionally promoting a healthy leader-preferred
-    /// region matching `preferred_region` (e.g. `"frankfurt"`, `"london"`, `"ny"`, `"tokyo"`)
+    /// region matching `preferred_region` (e.g. `"london"`, `"frankfurt"`, `"ny"`, `"tokyo"`)
     /// to position 0 while preserving strict proximity order for all remaining regions.
     fn select_attempt_order_with_preference(&self, preferred_region: Option<&str>) -> Vec<usize> {
         let len = self.regions.len();
@@ -1280,7 +1280,7 @@ async fn execute_single_region_attempt(
 }
 
 /// Spawns a lightweight background keep-alive warm-up task that keeps TLS + HTTP/2
-/// connections warm to the top proximity regions (Amsterdam & Frankfurt) every 25 s.
+/// connections warm to the top proximity regions (Amsterdam & London) every 25 s.
 /// Guarded with `Handle::try_current()` so synchronous callers and unit tests never panic.
 fn spawn_jito_keepalive(
     client: Client,
@@ -1540,11 +1540,11 @@ mod tests {
         );
         assert_eq!(
             JITO_REGIONS[1],
-            "https://frankfurt.mainnet.block-engine.jito.wtf"
+            "https://london.mainnet.block-engine.jito.wtf"
         );
         assert_eq!(
             JITO_REGIONS[2],
-            "https://london.mainnet.block-engine.jito.wtf"
+            "https://frankfurt.mainnet.block-engine.jito.wtf"
         );
         assert_eq!(JITO_REGIONS[3], "https://ny.mainnet.block-engine.jito.wtf");
         assert_eq!(JITO_REGIONS[4], "https://tokyo.mainnet.block-engine.jito.wtf");
@@ -1574,15 +1574,15 @@ mod tests {
     }
 
     #[test]
-    fn proximity_selection_pins_amsterdam_fails_over_to_frankfurt_and_recovers() {
+    fn proximity_selection_pins_amsterdam_fails_over_to_london_and_recovers() {
         let relay = JitoRelay::new(JitoConfig::default()).expect("valid relay");
 
-        // When all regions are healthy, every request pins to Amsterdam (0) -> Frankfurt (1) -> London (2) -> NY (3) -> Tokyo (4).
+        // When all regions are healthy, every request pins to Amsterdam (0) -> London (1) -> Frankfurt (2) -> NY (3) -> Tokyo (4).
         assert_eq!(relay.select_attempt_order(), vec![0, 1, 2, 3, 4]);
         assert_eq!(relay.select_attempt_order(), vec![0, 1, 2, 3, 4]);
         assert_eq!(relay.select_attempt_order(), vec![0, 1, 2, 3, 4]);
 
-        // Put Amsterdam (0) into cooldown -> Frankfurt (1) becomes primary.
+        // Put Amsterdam (0) into cooldown -> London (1) becomes primary.
         let now = relay.now_ms();
         relay.regions[0].record_failure_at(now);
         relay.regions[0].apply_cooldown(now + 20_000);
@@ -1591,7 +1591,7 @@ mod tests {
         assert_eq!(relay.select_attempt_order(), vec![1, 2, 3, 4, 0]);
         assert_eq!(relay.select_attempt_order(), vec![1, 2, 3, 4, 0]);
 
-        // Also cool down Frankfurt (1) later -> London (2) becomes primary; cooled regions keep least-recently-failed order [0, 1].
+        // Also cool down London (1) later -> Frankfurt (2) becomes primary; cooled regions keep least-recently-failed order [0, 1].
         relay.regions[1].record_failure_at(now + 50);
         relay.regions[1].apply_cooldown(now + 10_000);
         assert_eq!(relay.healthy_region_count(), 3);
@@ -1941,8 +1941,12 @@ mod tests {
 
         // Prophet leader-preferred hint promotes matching healthy region to index 0, keeping Amsterdam next.
         assert_eq!(
-            relay.select_attempt_order_with_preference(Some("frankfurt")),
+            relay.select_attempt_order_with_preference(Some("london")),
             vec![1, 0, 2, 3, 4]
+        );
+        assert_eq!(
+            relay.select_attempt_order_with_preference(Some("frankfurt")),
+            vec![2, 0, 1, 3, 4]
         );
         assert_eq!(
             relay.select_attempt_order_with_preference(Some("ny")),

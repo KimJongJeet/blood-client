@@ -340,11 +340,16 @@ test "rpc account and balance endpoints return base64 state, null closed account
     let unk = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(unk_json))?
     assert !unk.known && !unk.sure && !unk.stale && unk.changedSlot == 0 && unk.account is .None
 
-    // 8. Balance endpoint reports lamports + trackedTokens (2 non-zero, excluding sold-out m3).
+    // 8. Balance endpoint is O(1) by default (trackedTokens == 0) and computes trackedTokens (2 non-zero, excluding sold-out m3) when ?tokens=1 is passed.
     let bal_json = paged(l, "/market/rpc/balance/${wallet.text()}")
     let bal = std.json.decode_bytes<RpcBalanceResp>(std.bytes.of_str(bal_json))?
     assert bal.slot == 910_000 && bal.known && bal.sure && !bal.stale
-    assert bal.lamports == 4_567_890_123 && bal.changedSlot == 909_500 && bal.trackedTokens == 2
+    assert bal.lamports == 4_567_890_123 && bal.changedSlot == 909_500 && bal.trackedTokens == 0
+
+    let bal_tok_json = paged(l, "/market/rpc/balance/${wallet.text()}?tokens=1")
+    let bal_tok = std.json.decode_bytes<RpcBalanceResp>(std.bytes.of_str(bal_tok_json))?
+    assert bal_tok.slot == 910_000 && bal_tok.known && bal_tok.sure && !bal_tok.stale
+    assert bal_tok.lamports == 4_567_890_123 && bal_tok.changedSlot == 909_500 && bal_tok.trackedTokens == 2
 
     let unk_bal_json = paged(l, "/market/rpc/balance/${stranger.text()}")
     let unk_bal = std.json.decode_bytes<RpcBalanceResp>(std.bytes.of_str(unk_bal_json))?
@@ -352,6 +357,86 @@ test "rpc account and balance endpoints return base64 state, null closed account
 
     assert paged(l, "/market/rpc/account/bad") == "none"
     assert paged(l, "/market/rpc/balance/bad") == "none"
+}
+
+test "page_rpc_balance skips O(N) coin scan by default and supports ?tokens=1 opt-in and query hydration" {
+    let l = calm_live()
+    l.market.slot = 915_000
+    l.bank.store.slot = 914_999
+
+    let wallet = synth_key(1, 0xa9)
+    let stale_w = synth_key(2, 0xa9)
+    let unknown_w = synth_key(3, 0xa9)
+    let maker = synth_key(4, 0xa9)
+    l.bank.store.put_at(wallet, Account { owner: SYSTEM, lamports: 7_777_000_000, data: [], executable: false }, 914_999)
+    l.bank.store.put_at(stale_w, Account { owner: SYSTEM, lamports: 1_000_000, data: [], executable: false }, 914_900)
+    l.bank.store.spoil(stale_w)
+
+    // Populate 64 tracked coins where wallet holds a non-zero position in 5 of them and 0 in 1 of them.
+    let births: Vec<Event> = Vec.with_capacity(64)
+    let holds: Vec<Holding> = []
+    for i in 0u64..64 {
+        let mint = Key { bytes: std.crypto.sha256([0xa9, (i % 256).to_u8(), (i / 256).to_u8(), 7]) }
+        births.push(birth_named(mint, maker, "Coin $i", "C$i", "https://example.com/$i.json", false))
+        if i < 6 {
+            holds.push(Holding {
+                account: Key { bytes: std.crypto.sha256([0xaa, i.to_u8(), 1]) },
+                mint,
+                owner: wallet,
+                before: 0,
+                after: if i == 5 { 0 } else { (i + 1) * 1_000_000 },
+            })
+        }
+    }
+    l.market.births(l.bank.store, births)
+    l.market.hold(holds)
+    assert l.market.coins.len() == 64
+
+    // Default and non-opt-in query strings skip the coin scan and emit trackedTokens: 0 with full backwards-compatible JSON schema.
+    for path in [
+        "/market/rpc/balance/${wallet.text()}",
+        "/market/rpc/balance/${wallet.text()}?tokens=0",
+        "/market/rpc/balance/${wallet.text()}?other=1",
+        "/market/rpc/balance/${wallet.text()}?not_tokens=1",
+        "/market/rpc/balance/${wallet.text()}?",
+    ] {
+        let raw = paged(l, path)
+        assert raw.contains("\"trackedTokens\":0}")
+        let resp = std.json.decode_bytes<RpcBalanceResp>(std.bytes.of_str(raw))?
+        assert resp.slot == 915_000 && resp.known && resp.sure && !resp.stale
+        assert resp.lamports == 7_777_000_000 && resp.changedSlot == 914_999 && resp.trackedTokens == 0
+    }
+
+    // Opt-in query strings run the scan and return exact non-zero holding count (5).
+    for path in [
+        "/market/rpc/balance/${wallet.text()}?tokens=1",
+        "/market/rpc/balance/${wallet.text()}?tokens=true",
+        "/market/rpc/balance/${wallet.text()}?foo=bar&tokens=1&baz=2",
+    ] {
+        let resp = std.json.decode_bytes<RpcBalanceResp>(std.bytes.of_str(paged(l, path)))?
+        assert resp.slot == 915_000 && resp.known && resp.sure && !resp.stale
+        assert resp.lamports == 7_777_000_000 && resp.changedSlot == 914_999 && resp.trackedTokens == 5
+    }
+
+    // End-to-end Live.take pipe Frame Type 2 routing preserves query string and hydrates unknown/stale keys cleanly.
+    let .Some(f_default) = l.take(rpc_query_frame(10, "/market/rpc/balance/${wallet.text()}")) else { assert false; return }
+    assert f_default.byte(12) == 1
+    let r_default = std.json.decode_bytes<RpcBalanceResp>(f_default.view_of()[13..].to_vec())?
+    assert r_default.lamports == 7_777_000_000 && r_default.trackedTokens == 0
+
+    let .Some(f_opt) = l.take(rpc_query_frame(11, "/market/rpc/balance/${wallet.text()}?tokens=1")) else { assert false; return }
+    assert f_opt.byte(12) == 1
+    let r_opt = std.json.decode_bytes<RpcBalanceResp>(f_opt.view_of()[13..].to_vec())?
+    assert r_opt.lamports == 7_777_000_000 && r_opt.trackedTokens == 5
+
+    // Querying unknown or stale balance with ?tokens=1 still triggers read-through hydration via rpc_hydrate_key.
+    assert rpc_hydrate_key(std.bytes.of_str("/market/rpc/balance/${unknown_w.text()}?tokens=1")) == .Some(unknown_w)
+    assert rpc_hydrate_key(std.bytes.of_str("/market/rpc/account/${stale_w.text()}")) == .Some(stale_w)
+    assert rpc_hydrate_key(b"/market/rpc/fees") is .None
+    assert rpc_hydrate_key(b"/market/new") is .None
+    let _ = l.take(rpc_query_frame(12, "/market/rpc/balance/${unknown_w.text()}?tokens=1"))
+    let _ = l.take(rpc_query_frame(13, "/market/rpc/balance/${stale_w.text()}?tokens=1"))
+    assert l.doubts.known.contains(unknown_w) && l.doubts.known.contains(stale_w)
 }
 
 test "rpc tokens endpoint sorts owner positions by USD value with live decimals and token programs" {

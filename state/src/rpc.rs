@@ -12,8 +12,8 @@ use crate::schedule::ScheduleManager;
 use crate::solana::parse_transaction;
 use crate::types::{
     decode_base58_32, decode_pubkey, decode_signature, encode_pubkey, encode_signature,
-    parse_token_account_meta, StoredAccount, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
-    TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
+    parse_token_account_meta, StoredAccount, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::body::{Body, Bytes};
@@ -104,6 +104,10 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_GENERAL_PER_MIN: usize = 600;
 const RATE_LIMIT_WRITE_PER_MIN: usize = 60;
 const RATE_LIMIT_MAX_ENTRIES: usize = 4_096;
+
+const SVM_STALE_MEMO_SHARDS: usize = 64;
+const SVM_STALE_MEMO_SHARD_MASK: usize = SVM_STALE_MEMO_SHARDS - 1;
+const SVM_STALE_MEMO_MAX_PER_SHARD: usize = 256;
 
 const ERR_PARSE_ERROR: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
@@ -596,6 +600,69 @@ impl BundleTracker {
     }
 }
 
+#[inline]
+fn svm_stale_shard_index(key: &[u8; 32]) -> usize {
+    let mixed = (key[0] as usize)
+        ^ ((key[7] as usize).wrapping_mul(31))
+        ^ ((key[15] as usize).wrapping_mul(131))
+        ^ ((key[23] as usize).wrapping_mul(197))
+        ^ ((key[31] as usize).wrapping_mul(257));
+    mixed & SVM_STALE_MEMO_SHARD_MASK
+}
+
+/// 64-shard bounded per-slot memoization table recording `(pubkey -> indexed_slot)` when
+/// localhost `blood-svm` returned `stale || !sure || !known`. Eliminates repeated ~1.28 ms
+/// localhost SVM HTTP hops for already-checked stale accounts within the same indexed slot.
+struct SvmStaleMemo {
+    shards: Box<[ParkingMutex<HashMap<[u8; 32], u64>>; SVM_STALE_MEMO_SHARDS]>,
+}
+
+impl SvmStaleMemo {
+    fn new() -> Self {
+        let vec: Vec<ParkingMutex<HashMap<[u8; 32], u64>>> = (0..SVM_STALE_MEMO_SHARDS)
+            .map(|_| ParkingMutex::new(HashMap::with_capacity(16)))
+            .collect();
+        let shards: Box<[ParkingMutex<HashMap<[u8; 32], u64>>; SVM_STALE_MEMO_SHARDS]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exact SvmStaleMemo shard count"));
+        Self { shards }
+    }
+
+    #[inline]
+    fn is_checked_at(&self, key: &[u8; 32], indexed_slot: u64) -> bool {
+        let shard = self.shards[svm_stale_shard_index(key)].lock();
+        shard
+            .get(key)
+            .is_some_and(|&checked_slot| checked_slot >= indexed_slot)
+    }
+
+    #[inline]
+    fn record(&self, key: [u8; 32], indexed_slot: u64) {
+        let mut shard = self.shards[svm_stale_shard_index(&key)].lock();
+        if !shard.contains_key(&key) && shard.len() >= SVM_STALE_MEMO_MAX_PER_SHARD {
+            shard.retain(|_, &mut s| s >= indexed_slot);
+            if shard.len() >= SVM_STALE_MEMO_MAX_PER_SHARD {
+                shard.clear();
+            }
+        }
+        shard
+            .entry(key)
+            .and_modify(|s| {
+                if indexed_slot > *s {
+                    *s = indexed_slot;
+                }
+            })
+            .or_insert(indexed_slot);
+    }
+
+    #[inline]
+    fn remove(&self, key: &[u8; 32]) {
+        let mut shard = self.shards[svm_stale_shard_index(key)].lock();
+        shard.remove(key);
+    }
+}
+
 #[derive(Deserialize)]
 struct BorrowedRpcRequest<'a> {
     jsonrpc: Option<&'a str>,
@@ -630,6 +697,7 @@ pub struct RpcEngine {
     warm_refreshers: Vec<tokio::task::JoinHandle<()>>,
     rate_limiter: ShardedRateLimiter,
     tracked_bundles: Mutex<BundleTracker>,
+    svm_stale_memo: SvmStaleMemo,
 }
 
 impl Drop for RpcEngine {
@@ -712,15 +780,41 @@ fn build_epoch_info_result(epoch: &Value) -> Option<(Value, u64)> {
     Some((val, block_height))
 }
 
+fn normalize_jito_region_hint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let normalized = match lower.as_str() {
+        "ams" | "amsterdam" => "amsterdam",
+        "lon" | "lhr" | "london" => "london",
+        "fra" | "frankfurt" => "frankfurt",
+        "ny" | "nyc" | "ewr" | "new-york" | "new_york" | "newyork" => "ny",
+        "tyo" | "nrt" | "hnd" | "tok" | "tokyo" => "tokyo",
+        _ => return Some(lower),
+    };
+    Some(normalized.to_string())
+}
+
 fn parse_leader_region_hint(live: &Value) -> Option<String> {
-    for key in ["leaderRegion", "leader_region", "jitoRegion", "region"] {
-        if let Some(s) = live
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(s.to_string());
+    const KEYS: [&str; 5] = [
+        "leaderRegion",
+        "leader_region",
+        "jitoRegion",
+        "jito_region",
+        "region",
+    ];
+    for container in [Some(live), live.get("prophet")] {
+        let Some(obj) = container else {
+            continue;
+        };
+        for key in KEYS {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                if let Some(norm) = normalize_jito_region_hint(s) {
+                    return Some(norm);
+                }
+            }
         }
     }
     None
@@ -937,9 +1031,7 @@ impl RpcEngine {
                                         next.block_height =
                                             HotTemplate::dynamic_value(&json!(live_bh), "blood-node");
                                     }
-                                    if leader_region.is_some() {
-                                        next.last_leader_region = leader_region.clone();
-                                    }
+                                    next.last_leader_region = leader_region.clone();
                                     let live_payload = build_blood_live_value(
                                         &bg_db,
                                         &bg_sched,
@@ -1229,6 +1321,7 @@ impl RpcEngine {
                 RATE_LIMIT_WRITE_PER_MIN,
             ),
             tracked_bundles: Mutex::new(BundleTracker::new()),
+            svm_stale_memo: SvmStaleMemo::new(),
         }
     }
 
@@ -2128,6 +2221,33 @@ impl RpcEngine {
     ) -> Option<(Vec<u8>, &'static str)> {
         let tpl = self.templates.load();
         match method {
+            "getBalance" => {
+                let key = parse_fast_get_balance_pubkey(params_raw)?;
+                let cached = self.db.get_account_hot_arc(&key)?;
+                let head = self.head_slot_local();
+                match cached {
+                    Some(acct) => {
+                        if (acct.sure && !acct.stale)
+                            || (acct.stale && self.svm_stale_memo.is_checked_at(&key, head))
+                        {
+                            return Some((
+                                splice_balance_response_raw(
+                                    id_raw,
+                                    head.max(acct.slot),
+                                    acct.lamports,
+                                ),
+                                "blood-state",
+                            ));
+                        }
+                        None
+                    }
+                    None if self.db.is_snapshot_ready() => Some((
+                        splice_balance_response_raw(id_raw, head, 0),
+                        "blood-state",
+                    )),
+                    None => None,
+                }
+            }
             "getHealth" => {
                 if !is_valid_jsonrpc_params_shape(params_raw) {
                     return None;
@@ -2446,25 +2566,28 @@ impl RpcEngine {
     }
 
     /// Hydrates missing/stale accounts from in-process RocksDB NVMe directly into localhost Blood SVM
-    /// via binary `POST /market/rpc/seed` (0 external RPC). Returns `true` if all requested keys
-    /// were resolved and seeded successfully.
+    /// via binary `POST /market/rpc/seed` (0 external RPC). Skips individual stale/unsure NVMe entries
+    /// (allowing `blood-svm` to use its own live RAM copy for those) while still seeding all fresh NVMe
+    /// accounts. Returns `true` if at least one fresh account was seeded successfully.
     async fn hydrate_svm_from_nvme(&self, needed_keys: &[String], hint_slot: u64) -> bool {
         if needed_keys.is_empty() || needed_keys.len() > MAX_ACCOUNTS_BATCH {
             return false;
         }
         let mut decoded_keys = Vec::with_capacity(needed_keys.len());
         for k in needed_keys {
-            let Some(pk) = decode_pubkey(k) else {
-                return false;
-            };
-            decoded_keys.push(pk);
+            if let Some(pk) = decode_pubkey(k) {
+                decoded_keys.push(pk);
+            }
+        }
+        if decoded_keys.is_empty() {
+            return false;
         }
 
         let db = Arc::clone(&self.db);
         let batch_res = tokio::task::spawn_blocking(move || {
             let head = db.indexed_slot().max(db.snapshot_slot());
             let snap_ready = db.is_snapshot_ready();
-            let accounts = db.get_accounts_batch(&decoded_keys)?;
+            let accounts = db.multi_get_accounts_arc(&decoded_keys)?;
             Ok::<_, anyhow::Error>((head, snap_ready, decoded_keys, accounts))
         })
         .await;
@@ -2484,16 +2607,22 @@ impl RpcEngine {
                     if acct.lamports == 0 {
                         seed_records.push((pk, None));
                     } else {
-                        seed_records.push((pk, Some(acct)));
+                        seed_records.push((pk, Some((*acct).clone())));
                     }
                 }
                 None if snap_ready => {
                     seed_records.push((pk, None));
                 }
                 _ => {
-                    return false;
+                    // Skip stale/unsure NVMe accounts so blood-svm keeps its live RAM copy
+                    // while all remaining fresh NVMe accounts are still seeded cleanly.
+                    continue;
                 }
             }
+        }
+
+        if seed_records.is_empty() {
+            return false;
         }
 
         if seed_slot == 0 {
@@ -2901,34 +3030,29 @@ impl RpcEngine {
             };
 
         if let Some(ref acct) = stored {
-            if acct.sure && !acct.stale {
-                return ok_outcome(
-                    id,
-                    json!({
-                        "context": {
-                            "apiVersion": RPC_API_VERSION,
-                            "slot": head.max(acct.slot),
-                        },
-                        "value": acct.lamports,
-                    }),
-                    "blood-state",
-                );
+            if (acct.sure && !acct.stale)
+                || (acct.stale && self.svm_stale_memo.is_checked_at(&key, head))
+            {
+                return DispatchOutcome {
+                    payload: RpcResponsePayload::Raw(splice_balance_response_from_value_id(
+                        &id,
+                        head.max(acct.slot),
+                        acct.lamports,
+                    )),
+                    source: "blood-state",
+                };
             }
         } else if snap_ready {
-            return ok_outcome(
-                id,
-                json!({
-                    "context": {
-                        "apiVersion": RPC_API_VERSION,
-                        "slot": head,
-                    },
-                    "value": 0,
-                }),
-                "blood-state",
-            );
+            return DispatchOutcome {
+                payload: RpcResponsePayload::Raw(splice_balance_response_from_value_id(
+                    &id, head, 0,
+                )),
+                source: "blood-state",
+            };
         }
 
-        // Snapshot not ready or account marked stale: check localhost Blood SVM RAM.
+        // Snapshot not ready or account marked stale (not yet memoized at current slot):
+        // check localhost Blood SVM RAM.
         if let Some(svm) = self
             .fetch_node_json(&format!("/market/rpc/balance/{pubkey_str}"), false)
             .await
@@ -2937,19 +3061,71 @@ impl RpcEngine {
                 && svm.get("sure").and_then(Value::as_bool) == Some(true)
                 && svm.get("stale").and_then(Value::as_bool) != Some(true)
             {
+                self.svm_stale_memo.remove(&key);
                 let slot = json_u64_any(&svm, &["slot"]).unwrap_or(head);
+                let changed_slot = json_u64_any(&svm, &["changedSlot", "changed_slot"]).unwrap_or(0);
+                let eff_slot = slot.max(changed_slot).max(head);
                 let lamports = json_u64_any(&svm, &["lamports"]).unwrap_or(0);
-                return ok_outcome(
-                    id,
-                    json!({
-                        "context": {
-                            "apiVersion": RPC_API_VERSION,
-                            "slot": slot.max(head),
-                        },
-                        "value": lamports,
-                    }),
-                    "blood-svm",
-                );
+
+                // Write-through fresh balance to StateDb + warm HotAccountCache so repeat calls
+                // hit RAM in <15 us instead of making another localhost SVM HTTP hop.
+                let can_direct_write_through = lamports == 0
+                    || stored.as_ref().is_some_and(|prev| {
+                        prev.owner == SYSTEM_PROGRAM_ID && prev.data.is_empty()
+                    });
+                if can_direct_write_through {
+                    let rent_epoch = stored.as_ref().map_or(0, |a| a.rent_epoch);
+                    let wt_acct = StoredAccount {
+                        slot: eff_slot,
+                        lamports,
+                        owner: SYSTEM_PROGRAM_ID,
+                        executable: false,
+                        rent_epoch,
+                        sure: true,
+                        stale: false,
+                        data: Vec::new(),
+                    };
+                    write_through_svm_accounts(&self.db, vec![(key, wt_acct)]).await;
+                } else if !self.node_url.is_empty() {
+                    // For non-system/data-bearing or unseen non-zero accounts, fetch full account
+                    // asynchronously so we never clear `stale` with stale `data`.
+                    let bg_client = self.client.clone();
+                    let bg_node_url = self.node_url.clone();
+                    let bg_send_key = self.send_key.clone();
+                    let bg_db = Arc::clone(&self.db);
+                    let bg_path = format!("/market/rpc/account/{pubkey_str}");
+                    tokio::spawn(async move {
+                        if let Some(full_svm) =
+                            fetch_node_json_with(&bg_client, &bg_node_url, &bg_send_key, &bg_path, false)
+                                .await
+                        {
+                            if let Some((acct_slot, svm_acct)) =
+                                parse_svm_account_response(&full_svm, eff_slot)
+                            {
+                                let wt = svm_acct.unwrap_or_else(|| StoredAccount {
+                                    slot: acct_slot,
+                                    lamports: 0,
+                                    owner: SYSTEM_PROGRAM_ID,
+                                    executable: false,
+                                    rent_epoch: 0,
+                                    sure: true,
+                                    stale: false,
+                                    data: Vec::new(),
+                                });
+                                write_through_svm_accounts(&bg_db, vec![(key, wt)]).await;
+                            }
+                        }
+                    });
+                }
+
+                return DispatchOutcome {
+                    payload: RpcResponsePayload::Raw(splice_balance_response_from_value_id(
+                        &id, eff_slot, lamports,
+                    )),
+                    source: "blood-svm",
+                };
+            } else if svm_response_is_stale_or_unknown(&svm) {
+                self.svm_stale_memo.record(key, head);
             }
         }
 
@@ -2957,17 +3133,12 @@ impl RpcEngine {
             Some(acct) => (head.max(acct.slot), acct.lamports),
             None => (self.current_slot().await, 0),
         };
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": slot,
-                },
-                "value": lamports,
-            }),
-            "blood-state",
-        )
+        DispatchOutcome {
+            payload: RpcResponsePayload::Raw(splice_balance_response_from_value_id(
+                &id, slot, lamports,
+            )),
+            source: "blood-state",
+        }
     }
 
     async fn rpc_get_account_info(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -3073,6 +3244,7 @@ impl RpcEngine {
         let mut eff_slot = head;
 
         let needs_svm = match &stored {
+            Some(a) if a.stale && self.svm_stale_memo.is_checked_at(&key, head) => false,
             Some(a) => !a.sure || a.stale,
             None => !snap_ready,
         };
@@ -3083,8 +3255,20 @@ impl RpcEngine {
                 .await
             {
                 if let Some((svm_slot, svm_acct)) = parse_svm_account_response(&svm, head) {
+                    self.svm_stale_memo.remove(&key);
                     eff_slot = eff_slot.max(svm_slot);
                     source = "blood-svm";
+                    let wt_acct = svm_acct.clone().unwrap_or_else(|| StoredAccount {
+                        slot: svm_slot,
+                        lamports: 0,
+                        owner: SYSTEM_PROGRAM_ID,
+                        executable: false,
+                        rent_epoch: 0,
+                        sure: true,
+                        stale: false,
+                        data: Vec::new(),
+                    });
+                    write_through_svm_accounts(&self.db, vec![(key, wt_acct)]).await;
                     if encoding == AccountEncoding::JsonParsed {
                         if let Some(ref a) = svm_acct {
                             if let Some((mint_pk, _, _, _)) =
@@ -3114,6 +3298,8 @@ impl RpcEngine {
                         }
                     }
                     stored = svm_acct.map(Arc::new);
+                } else if svm_response_is_stale_or_unknown(&svm) {
+                    self.svm_stale_memo.record(key, head);
                 }
             }
         }
@@ -3255,10 +3441,11 @@ impl RpcEngine {
             (head, snap_ready, hot_accounts, mint_decimals)
         } else {
             let db = Arc::clone(&self.db);
+            let keys_bg = keys.clone();
             let batch_res = tokio::task::spawn_blocking(move || {
                 let head = db.indexed_slot().max(db.snapshot_slot());
                 let snap_ready = db.is_snapshot_ready();
-                let accounts = db.multi_get_accounts_arc(&keys)?;
+                let accounts = db.multi_get_accounts_arc(&keys_bg)?;
 
                 let mut mint_decimals = HashMap::new();
                 if encoding == AccountEncoding::JsonParsed {
@@ -3316,12 +3503,16 @@ impl RpcEngine {
                 Some(a) if a.sure && !a.stale => {
                     max_slot = max_slot.max(a.slot);
                 }
+                Some(a) if a.stale && self.svm_stale_memo.is_checked_at(&keys[idx], head) => {
+                    max_slot = max_slot.max(a.slot);
+                }
                 None if snap_ready => {}
                 _ => svm_needed_indices.push(idx),
             }
         }
 
         let mut used_svm = false;
+        let mut write_through_batch: Vec<([u8; 32], StoredAccount)> = Vec::new();
         if !svm_needed_indices.is_empty() {
             let body_lines: String = svm_needed_indices
                 .iter()
@@ -3341,17 +3532,35 @@ impl RpcEngine {
                 if let Some(arr) = raw.get("accounts").and_then(Value::as_array) {
                     if arr.len() == svm_needed_indices.len() {
                         for (&orig_idx, item) in svm_needed_indices.iter().zip(arr.iter()) {
+                            let pk = keys[orig_idx];
                             if let Some((slot, svm_acct)) =
                                 parse_svm_account_response(item, batch_slot)
                             {
+                                self.svm_stale_memo.remove(&pk);
                                 max_slot = max_slot.max(slot);
+                                let wt_acct = svm_acct.clone().unwrap_or_else(|| StoredAccount {
+                                    slot,
+                                    lamports: 0,
+                                    owner: SYSTEM_PROGRAM_ID,
+                                    executable: false,
+                                    rent_epoch: 0,
+                                    sure: true,
+                                    stale: false,
+                                    data: Vec::new(),
+                                });
+                                write_through_batch.push((pk, wt_acct));
                                 accounts[orig_idx] = svm_acct.map(Arc::new);
                                 used_svm = true;
+                            } else if svm_response_is_stale_or_unknown(item) {
+                                self.svm_stale_memo.record(pk, head);
                             }
                         }
                     }
                 }
             }
+        }
+        if !write_through_batch.is_empty() {
+            write_through_svm_accounts(&self.db, write_through_batch).await;
         }
 
         let mut values = Vec::with_capacity(accounts.len());
@@ -4729,7 +4938,7 @@ impl RpcEngine {
         let preferred_region = cfg
             .and_then(|c| c.get("jitoRegion").or_else(|| c.get("region")))
             .and_then(Value::as_str)
-            .map(ToString::to_string)
+            .and_then(normalize_jito_region_hint)
             .or_else(|| self.templates.load().last_leader_region.clone());
 
         // MEV-protected bundle-only path: route exclusively through Jito (parallel dual-region), never leak to QUIC.
@@ -5149,7 +5358,7 @@ impl RpcEngine {
         let preferred_region = cfg
             .and_then(|c| c.get("jitoRegion").or_else(|| c.get("region")))
             .and_then(Value::as_str)
-            .map(ToString::to_string)
+            .and_then(normalize_jito_region_hint)
             .or_else(|| self.templates.load().last_leader_region.clone());
 
         match self
@@ -5241,7 +5450,7 @@ impl RpcEngine {
         let preferred_region = cfg
             .and_then(|c| c.get("jitoRegion").or_else(|| c.get("region")))
             .and_then(Value::as_str)
-            .map(ToString::to_string)
+            .and_then(normalize_jito_region_hint)
             .or_else(|| self.templates.load().last_leader_region.clone());
 
         match self
@@ -6466,6 +6675,149 @@ fn splice_rpc_result_from_value_id(id: &Value, result_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Zero-DOM parser for simple `getBalance` params: `["<pubkey>"]`, `["<pubkey>", null]`,
+/// `["<pubkey>", {}]`, or `["<pubkey>", {"commitment":"confirmed"|"processed"|"finalized"}]`.
+fn parse_fast_get_balance_pubkey(params_raw: Option<&str>) -> Option<[u8; 32]> {
+    let s = params_raw?.trim();
+    let inner = s.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let after_open = inner.strip_prefix('"')?;
+    let end_quote = after_open.find('"')?;
+    let pk_str = &after_open[..end_quote];
+    if pk_str.len() < 32 || pk_str.len() > 44 || pk_str.contains('\\') {
+        return None;
+    }
+    let rest = after_open[end_quote + 1..].trim();
+    if !rest.is_empty() {
+        let cfg = rest.strip_prefix(',')?.trim();
+        if cfg != "null" {
+            let obj_inner = cfg.strip_prefix('{')?.strip_suffix('}')?.trim();
+            if !obj_inner.is_empty() {
+                let after_key = obj_inner.strip_prefix("\"commitment\"")?.trim_start();
+                let after_colon = after_key.strip_prefix(':')?.trim_start();
+                let rem = after_colon
+                    .strip_prefix("\"confirmed\"")
+                    .or_else(|| after_colon.strip_prefix("\"processed\""))
+                    .or_else(|| after_colon.strip_prefix("\"finalized\""))?;
+                if !rem.trim().is_empty() {
+                    return None;
+                }
+            }
+        }
+    }
+    decode_pubkey(pk_str)
+}
+
+#[inline]
+fn splice_balance_response_raw(id_raw: &str, slot: u64, lamports: u64) -> Vec<u8> {
+    let mut sbuf = itoa::Buffer::new();
+    let mut lbuf = itoa::Buffer::new();
+    let slot_s = sbuf.format(slot);
+    let lamp_s = lbuf.format(lamports);
+    let mut out = Vec::with_capacity(96 + id_raw.len() + slot_s.len() + lamp_s.len());
+    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    out.extend_from_slice(id_raw.as_bytes());
+    out.extend_from_slice(br#","result":{"context":{"apiVersion":""#);
+    out.extend_from_slice(RPC_API_VERSION.as_bytes());
+    out.extend_from_slice(br#"","slot":"#);
+    out.extend_from_slice(slot_s.as_bytes());
+    out.extend_from_slice(br#"},"value":"#);
+    out.extend_from_slice(lamp_s.as_bytes());
+    out.extend_from_slice(br#"}}"#);
+    out
+}
+
+fn splice_balance_response_from_value_id(id: &Value, slot: u64, lamports: u64) -> Vec<u8> {
+    let mut sbuf = itoa::Buffer::new();
+    let mut lbuf = itoa::Buffer::new();
+    let slot_s = sbuf.format(slot);
+    let lamp_s = lbuf.format(lamports);
+    let mut out = Vec::with_capacity(112 + slot_s.len() + lamp_s.len());
+    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    if serde_json::to_writer(&mut out, id).is_err() {
+        out.extend_from_slice(b"null");
+    }
+    out.extend_from_slice(br#","result":{"context":{"apiVersion":""#);
+    out.extend_from_slice(RPC_API_VERSION.as_bytes());
+    out.extend_from_slice(br#"","slot":"#);
+    out.extend_from_slice(slot_s.as_bytes());
+    out.extend_from_slice(br#"},"value":"#);
+    out.extend_from_slice(lamp_s.as_bytes());
+    out.extend_from_slice(br#"}}"#);
+    out
+}
+
+/// Returns `true` when localhost `blood-svm` explicitly reported `!known || !sure || stale`
+/// (excluding `truncated: true` on otherwise fresh accounts so `getBalance` is never suppressed).
+#[inline]
+fn svm_response_is_stale_or_unknown(raw: &Value) -> bool {
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    let known = obj.get("known").and_then(Value::as_bool).unwrap_or(false);
+    let sure = obj.get("sure").and_then(Value::as_bool).unwrap_or(false);
+    let stale = obj.get("stale").and_then(Value::as_bool).unwrap_or(false);
+    let truncated = obj.get("truncated").and_then(Value::as_bool).unwrap_or(false)
+        || obj
+            .get("account")
+            .and_then(Value::as_object)
+            .and_then(|a| a.get("truncated"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    if truncated && known && !stale {
+        return false;
+    }
+    !known || !sure || stale
+}
+
+/// Writes fresh accounts returned by `blood-svm` through to `StateDb` (preserving slot
+/// monotonicity against newer non-stale state) and immediately warms `HotAccountCache` from
+/// RocksDB's memtable so repeat calls hit RAM without touching `blood-svm` again.
+async fn write_through_svm_accounts(
+    db: &Arc<StateDb>,
+    mut updates: Vec<([u8; 32], StoredAccount)>,
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let db_clone = Arc::clone(db);
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut dedup: HashMap<[u8; 32], StoredAccount> = HashMap::with_capacity(updates.len());
+        for (k, acct) in updates.drain(..) {
+            dedup
+                .entry(k)
+                .and_modify(|cur| {
+                    if acct.slot >= cur.slot {
+                        *cur = acct.clone();
+                    }
+                })
+                .or_insert(acct);
+        }
+        let keys: Vec<[u8; 32]> = dedup.keys().copied().collect();
+        let existing = match db_clone.multi_get_accounts_arc(&keys) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let mut to_write: Vec<([u8; 32], StoredAccount)> = Vec::with_capacity(keys.len());
+        let mut written_keys: Vec<[u8; 32]> = Vec::with_capacity(keys.len());
+        for (key, maybe_cur) in keys.into_iter().zip(existing.into_iter()) {
+            let Some(new_acct) = dedup.remove(&key) else {
+                continue;
+            };
+            if let Some(ref cur) = maybe_cur {
+                if !cur.stale && cur.sure && cur.slot > new_acct.slot {
+                    continue;
+                }
+            }
+            written_keys.push(key);
+            to_write.push((key, new_acct));
+        }
+        if !to_write.is_empty() && db_clone.put_accounts_batch(&to_write).is_ok() {
+            let _ = db_clone.multi_get_accounts_arc(&written_keys);
+        }
+    })
+    .await;
+}
+
 fn parse_query_rpc_id(raw: Option<&str>) -> Value {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => json!(1),
@@ -7515,7 +7867,9 @@ fn parse_svm_account_response(
     if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let slot = json_u64_any(raw, &["slot"]).unwrap_or(fallback_slot);
+    let slot = json_u64_any(raw, &["slot"])
+        .unwrap_or(fallback_slot)
+        .max(json_u64_any(raw, &["changedSlot", "changed_slot"]).unwrap_or(0));
     let Some(acct_val) = obj.get("account") else {
         return Some((slot, None));
     };
@@ -9016,7 +9370,7 @@ fn format_das_assets_by_owner_json(
 mod tests {
     use super::*;
     use crate::jito::JitoConfig;
-    use crate::types::{StoredBlock, StoredTx, SYSTEM_PROGRAM_ID};
+    use crate::types::{StoredBlock, StoredTx};
     use axum::extract::Path;
     use axum::routing::{get, post};
     use axum::{Json, Router};
@@ -10899,5 +11253,512 @@ mod tests {
             assert_eq!(hdr_405.get(header::ALLOW).unwrap(), "POST, OPTIONS");
             assert_eq!(val_405["error"]["code"], ERR_INVALID_REQUEST);
         }
+    }
+
+    #[tokio::test]
+    async fn zero_dom_get_balance_fast_path_per_slot_svm_stale_memo_and_write_through() {
+        let balance_hits = Arc::new(AtomicUsize::new(0));
+        let account_hits = Arc::new(AtomicUsize::new(0));
+        let accounts_batch_hits = Arc::new(AtomicUsize::new(0));
+
+        let stale_pk = [0xD1u8; 32];
+        let fresh_svm_pk = [0xD2u8; 32];
+        let batch_pk = [0xD3u8; 32];
+        let hot_pk = [0xD4u8; 32];
+        let fresh_ai_pk = [0xD5u8; 32];
+
+        let stale_b58 = encode_pubkey(&stale_pk);
+        let fresh_svm_b58 = encode_pubkey(&fresh_svm_pk);
+        let batch_b58 = encode_pubkey(&batch_pk);
+        let hot_b58 = encode_pubkey(&hot_pk);
+        let fresh_ai_b58 = encode_pubkey(&fresh_ai_pk);
+
+        let b_hits = Arc::clone(&balance_hits);
+        let a_hits = Arc::clone(&account_hits);
+        let ab_hits = Arc::clone(&accounts_batch_hits);
+        let stale_b58_c1 = stale_b58.clone();
+        let stale_b58_c2 = stale_b58.clone();
+        let batch_b58_c = batch_b58.clone();
+
+        let router = Router::new()
+            .route(
+                "/market/rpc/balance/:pk",
+                get(move |Path(pk): Path<String>| {
+                    let hits = Arc::clone(&b_hits);
+                    let stale_s = stale_b58_c1.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if pk == stale_s {
+                            Json(json!({
+                                "slot": 410_000_000u64,
+                                "known": true,
+                                "sure": false,
+                                "stale": true,
+                                "lamports": 0u64
+                            }))
+                        } else {
+                            Json(json!({
+                                "slot": 410_000_005u64,
+                                "changedSlot": 410_000_005u64,
+                                "known": true,
+                                "sure": true,
+                                "stale": false,
+                                "lamports": 7_777_000_000u64
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/account/:pk",
+                get(move |Path(pk): Path<String>| {
+                    let hits = Arc::clone(&a_hits);
+                    let stale_s = stale_b58_c2.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if pk == stale_s {
+                            Json(json!({
+                                "slot": 410_000_000u64,
+                                "known": false,
+                                "sure": false,
+                                "stale": true,
+                                "account": null
+                            }))
+                        } else {
+                            Json(json!({
+                                "slot": 410_000_005u64,
+                                "known": true,
+                                "sure": true,
+                                "stale": false,
+                                "account": {
+                                    "lamports": 7_777_000_000u64,
+                                    "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
+                                    "executable": false,
+                                    "space": 0,
+                                    "dataBase64": ""
+                                }
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/accounts",
+                post(move |body: Bytes| {
+                    let hits = Arc::clone(&ab_hits);
+                    let batch_s = batch_b58_c.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let text = std::str::from_utf8(&body).unwrap_or("");
+                        let accounts: Vec<Value> = text
+                            .lines()
+                            .map(|line| {
+                                if line == batch_s {
+                                    json!({
+                                        "slot": 410_000_005u64,
+                                        "known": true,
+                                        "sure": true,
+                                        "stale": false,
+                                        "account": {
+                                            "lamports": 3_333_000_000u64,
+                                            "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
+                                            "executable": false,
+                                            "space": 0,
+                                            "dataBase64": ""
+                                        }
+                                    })
+                                } else {
+                                    json!({
+                                        "slot": 410_000_000u64,
+                                        "known": false,
+                                        "sure": false,
+                                        "stale": true,
+                                        "account": null
+                                    })
+                                }
+                            })
+                            .collect();
+                        Json(json!({
+                            "slot": 410_000_005u64,
+                            "accounts": accounts
+                        }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (engine, db, _dir) = build_engine(format!("http://{addr}"), "");
+        db.put_accounts_batch(&[
+            (
+                hot_pk,
+                StoredAccount {
+                    slot: 410_000_000,
+                    lamports: 1_234_567_890,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                stale_pk,
+                StoredAccount {
+                    slot: 410_000_000,
+                    lamports: 5_000_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: true,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                fresh_svm_pk,
+                StoredAccount {
+                    slot: 410_000_000,
+                    lamports: 1_000_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: true,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                batch_pk,
+                StoredAccount {
+                    slot: 410_000_000,
+                    lamports: 2_000_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: true,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                fresh_ai_pk,
+                StoredAccount {
+                    slot: 410_000_000,
+                    lamports: 900_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: true,
+                    data: Vec::new(),
+                },
+            ),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(410_000_000).unwrap();
+        // Warm hot_pk into HotAccountCache.
+        let _ = db.get_account(&hot_pk).unwrap();
+
+        let headers = HeaderMap::new();
+
+        // 1. Zero-DOM `getBalance` fast path handles `["<pk>"]` and `["<pk>",{"commitment":"confirmed"|"processed"}]`.
+        for raw_params in [
+            format!(r#"["{hot_b58}"]"#),
+            format!(r#"["{hot_b58}",{{"commitment":"confirmed"}}]"#),
+            format!(r#"["{hot_b58}",{{"commitment":"processed"}}]"#),
+        ] {
+            let (spliced, src) = engine
+                .try_fast_path_template("getBalance", Some(&raw_params), "77")
+                .expect("warm getBalance must hit zero-DOM fast path");
+            assert_eq!(src, "blood-state");
+            let parsed: Value = serde_json::from_slice(&spliced).unwrap();
+            assert_eq!(parsed["id"], 77);
+            assert_eq!(parsed["result"]["context"]["apiVersion"], "2.2.0");
+            assert_eq!(parsed["result"]["context"]["slot"], 410_000_000u64);
+            assert_eq!(parsed["result"]["value"], 1_234_567_890u64);
+        }
+
+        // 2. Stale account where SVM also returns stale/unsure:
+        //    First call hits SVM ONCE, memoizes (stale_pk -> 410_000_000).
+        let stale_req = Bytes::from(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["{stale_b58}"]}}"#
+        ));
+        let (_, hdr1, body1) =
+            read_response_json(engine.handle_post(&headers, stale_req.clone()).await).await;
+        assert_eq!(hdr1.get("x-blood-source").unwrap(), "blood-state");
+        assert_eq!(body1["result"]["value"], 5_000_000_000u64);
+        assert_eq!(balance_hits.load(Ordering::SeqCst), 1);
+
+        //    Repeat getBalance AND getAccountInfo at the SAME slot MUST skip SVM completely (0 new SVM calls)!
+        let (_, hdr2, body2) =
+            read_response_json(engine.handle_post(&headers, stale_req.clone()).await).await;
+        assert_eq!(hdr2.get("x-blood-source").unwrap(), "blood-state");
+        assert_eq!(body2["result"]["value"], 5_000_000_000u64);
+        assert_eq!(
+            balance_hits.load(Ordering::SeqCst),
+            1,
+            "second getBalance at same slot must hit svm_stale_memo with 0 SVM HTTP calls"
+        );
+        // Zero-DOM fast path also serves memoized stale account directly from HotAccountCache!
+        assert!(engine
+            .try_fast_path_template("getBalance", Some(&format!(r#"["{stale_b58}"]"#)), "2")
+            .is_some());
+
+        let stale_acct_req = Bytes::from(format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"getAccountInfo","params":["{stale_b58}"]}}"#
+        ));
+        let (_, _, body_ai) =
+            read_response_json(engine.handle_post(&headers, stale_acct_req).await).await;
+        assert_eq!(body_ai["result"]["value"]["lamports"], 5_000_000_000u64);
+        assert_eq!(
+            account_hits.load(Ordering::SeqCst),
+            0,
+            "getAccountInfo must also skip SVM when svm_stale_memo checked current slot"
+        );
+
+        //    Advancing indexed_slot to 410_000_001 expires the per-slot memo and re-checks SVM once!
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 410_000_001,
+                blockhash: encode_pubkey(&[0xAA; 32]),
+                parent_slot: 410_000_000,
+                block_time: 1_750_000_001,
+                tx_count: 0,
+                signatures: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+        let _ = read_response_json(engine.handle_post(&headers, stale_req).await).await;
+        assert_eq!(
+            balance_hits.load(Ordering::SeqCst),
+            2,
+            "new indexed_slot must invalidate per-slot svm_stale_memo"
+        );
+
+        // 3. Fresh SVM hit on `getBalance` writes through to StateDb + HotAccountCache:
+        //    First call hits SVM (returns 7_777_000_000), repeat call hits RAM with ZERO SVM hop!
+        let fresh_req = Bytes::from(format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"getBalance","params":["{fresh_svm_b58}"]}}"#
+        ));
+        let (_, hdr_f1, body_f1) =
+            read_response_json(engine.handle_post(&headers, fresh_req.clone()).await).await;
+        assert_eq!(hdr_f1.get("x-blood-source").unwrap(), "blood-svm");
+        assert_eq!(body_f1["result"]["value"], 7_777_000_000u64);
+        let hits_after_first = balance_hits.load(Ordering::SeqCst);
+
+        let (_, hdr_f2, body_f2) =
+            read_response_json(engine.handle_post(&headers, fresh_req).await).await;
+        assert_eq!(hdr_f2.get("x-blood-source").unwrap(), "blood-state");
+        assert_eq!(body_f2["result"]["value"], 7_777_000_000u64);
+        assert_eq!(
+            balance_hits.load(Ordering::SeqCst),
+            hits_after_first,
+            "write-through must populate HotAccountCache so repeat getBalance hits RAM"
+        );
+
+        // 4. Fresh SVM hit on `getAccountInfo` writes through so repeat call hits RAM!
+        let fresh_ai_req = Bytes::from(format!(
+            r#"{{"jsonrpc":"2.0","id":45,"method":"getAccountInfo","params":["{fresh_ai_b58}"]}}"#
+        ));
+        let (_, hdr_ai1, body_ai1) =
+            read_response_json(engine.handle_post(&headers, fresh_ai_req.clone()).await).await;
+        assert_eq!(hdr_ai1.get("x-blood-source").unwrap(), "blood-svm");
+        assert_eq!(body_ai1["result"]["value"]["lamports"], 7_777_000_000u64);
+        assert_eq!(account_hits.load(Ordering::SeqCst), 1);
+
+        let (_, hdr_ai2, body_ai2) =
+            read_response_json(engine.handle_post(&headers, fresh_ai_req).await).await;
+        assert_eq!(hdr_ai2.get("x-blood-source").unwrap(), "blood-state");
+        assert_eq!(body_ai2["result"]["value"]["lamports"], 7_777_000_000u64);
+        assert_eq!(
+            account_hits.load(Ordering::SeqCst),
+            1,
+            "write-through must eliminate repeat SVM hop on getAccountInfo"
+        );
+
+        // 5. Fresh SVM hit on `getMultipleAccounts` writes through so repeat call hits RAM!
+        let multi_req = Bytes::from(format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"getMultipleAccounts","params":[["{batch_b58}","{hot_b58}"]]}}"#
+        ));
+        let (_, hdr_m1, body_m1) =
+            read_response_json(engine.handle_post(&headers, multi_req.clone()).await).await;
+        assert_eq!(hdr_m1.get("x-blood-source").unwrap(), "mixed");
+        assert_eq!(body_m1["result"]["value"][0]["lamports"], 3_333_000_000u64);
+        assert_eq!(accounts_batch_hits.load(Ordering::SeqCst), 1);
+
+        let (_, hdr_m2, body_m2) =
+            read_response_json(engine.handle_post(&headers, multi_req).await).await;
+        assert_eq!(hdr_m2.get("x-blood-source").unwrap(), "blood-state");
+        assert_eq!(body_m2["result"]["value"][0]["lamports"], 3_333_000_000u64);
+        assert_eq!(
+            accounts_batch_hits.load(Ordering::SeqCst),
+            1,
+            "write-through must eliminate repeat SVM hop on getMultipleAccounts"
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn hydrate_svm_from_nvme_skips_stale_accounts_and_seeds_fresh_ones() {
+        let fresh_pk = [0xE1u8; 32];
+        let stale_pk = [0xE2u8; 32];
+        let fresh_b58 = encode_pubkey(&fresh_pk);
+        let stale_b58 = encode_pubkey(&stale_pk);
+
+        let seeded_payloads: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sim_calls = Arc::new(AtomicUsize::new(0));
+
+        let sp = Arc::clone(&seeded_payloads);
+        let sc = Arc::clone(&sim_calls);
+        let fresh_s = fresh_b58.clone();
+        let stale_s = stale_b58.clone();
+
+        let router = Router::new()
+            .route(
+                "/market/rpc/simulate",
+                post(move |_body: Bytes| {
+                    let calls = Arc::clone(&sc);
+                    let f = fresh_s.clone();
+                    let s = stale_s.clone();
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            // First attempt asks StateDb to hydrate BOTH a fresh account and a stale account.
+                            Json(json!({
+                                "slot": 420_000_000u64,
+                                "sure": false,
+                                "missing": [f],
+                                "stale": [s]
+                            }))
+                        } else {
+                            // Second attempt succeeds once fresh account was seeded while SVM kept live copy of stale_pk!
+                            Json(json!({
+                                "slot": 420_000_000u64,
+                                "sure": true,
+                                "err": null,
+                                "logs": ["Program 11111111111111111111111111111111 success"],
+                                "unitsConsumed": 300u64,
+                                "loadedAccountsDataSize": 128u64
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/seed",
+                post(move |body: Bytes| {
+                    let sp_c = Arc::clone(&sp);
+                    async move {
+                        sp_c.lock().unwrap().push(body.to_vec());
+                        (StatusCode::OK, Json(json!({ "ok": true })))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (engine, db, _dir) = build_engine(format!("http://{addr}"), "seed-key");
+        db.put_accounts_batch(&[
+            (
+                fresh_pk,
+                StoredAccount {
+                    slot: 420_000_000,
+                    lamports: 9_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                stale_pk,
+                StoredAccount {
+                    slot: 419_999_990,
+                    lamports: 4_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: true,
+                    data: Vec::new(),
+                },
+            ),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(420_000_000).unwrap();
+
+        let (wire, _) = build_minimal_signed_tx(0x99);
+        let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&wire);
+        let req = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "simulateTransaction",
+                "params": [tx_b64]
+            }))
+            .unwrap(),
+        );
+
+        let headers = HeaderMap::new();
+        let (status, resp_hdrs, body) =
+            read_response_json(engine.handle_post(&headers, req).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("error").is_none(), "must not abort with -32000: {body}");
+        assert_eq!(resp_hdrs.get("x-blood-source").unwrap(), "blood-state");
+        assert_eq!(body["result"]["value"]["unitsConsumed"], 300u64);
+        assert_eq!(sim_calls.load(Ordering::SeqCst), 2);
+
+        // Verify `/market/rpc/seed` received ONLY the 1 fresh account (fresh_pk), skipping stale_pk!
+        let payloads = seeded_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        let raw_seed = &payloads[0];
+        let count = u16::from_le_bytes(raw_seed[8..10].try_into().unwrap());
+        assert_eq!(count, 1, "seed batch must contain only the 1 fresh account");
+        assert_eq!(&raw_seed[10..42], &fresh_pk);
+
+        srv.abort();
+    }
+
+    #[test]
+    fn parse_leader_region_hint_handles_prophet_nested_and_short_codes() {
+        assert_eq!(
+            parse_leader_region_hint(&json!({ "leaderRegion": "London" })).as_deref(),
+            Some("london")
+        );
+        assert_eq!(
+            parse_leader_region_hint(&json!({ "prophet": { "leader_region": "lon" } })).as_deref(),
+            Some("london")
+        );
+        assert_eq!(
+            parse_leader_region_hint(&json!({ "prophet": { "jitoRegion": "fra" } })).as_deref(),
+            Some("frankfurt")
+        );
+        assert_eq!(
+            parse_leader_region_hint(&json!({ "prophet": { "region": "ams" } })).as_deref(),
+            Some("amsterdam")
+        );
+        assert_eq!(
+            parse_leader_region_hint(&json!({ "leader_region": "NYC" })).as_deref(),
+            Some("ny")
+        );
+        assert_eq!(
+            parse_leader_region_hint(&json!({ "prophet": { "leaderRegion": "TYO" } })).as_deref(),
+            Some("tokyo")
+        );
+        assert_eq!(parse_leader_region_hint(&json!({ "slot": 123 })), None);
     }
 }

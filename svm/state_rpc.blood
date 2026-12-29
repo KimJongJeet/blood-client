@@ -38,11 +38,16 @@ priv const RPC_STREAM_OLD_STREAK: u64 = 64
 
 /// Parses an account or balance RPC path to determine if read-through hydration via `Live.lack` applies.
 pub fn rpc_hydrate_key(path: [u8]) -> Option<Key> {
-    let parts = page_parts(path)
-    if parts.len() < 4 || !parts[0].view_of().eq(b"market") || !parts[1].view_of().eq(b"rpc") { return .None }
-    let sub: [u8] = parts[2]
-    if !(sub.eq(b"account") || sub.eq(b"balance") || sub.eq(b"asset")) { return .None }
-    let k = page_key(parts[3])?
+    let off: u64 = if path.starts_with(b"/market/rpc/account/") || path.starts_with(b"/market/rpc/balance/") {
+        20
+    } else if path.starts_with(b"/market/rpc/asset/") {
+        18
+    } else {
+        return .None
+    }
+    let end = off
+    while end < path.len() && path[end] != '/' && path[end] != '?' { end += 1 }
+    let k = page_key(path[off..end])?
     if k == INSTRUCTIONS || k.native() { return .None }
     .Some(k)
 }
@@ -616,8 +621,26 @@ priv fn Market.rpc_push_tx_row(m: Market, mut out: std.bytes.Bytes, tx: ExpTx) {
     out.push_byte(']')
 }
 
+/// Whether a `/market/rpc/balance/<ADDRESS>` query string explicitly requests the O(N) coin scan (`?tokens=1` or `?tokens=true`).
+priv fn rpc_path_wants_tokens(path: [u8]) -> bool {
+    let q: u64 = NO_PLACE
+    for i in 0..path.len() {
+        if path[i] == '?' { q = i + 1; break }
+    }
+    if q == NO_PLACE || q >= path.len() { return false }
+    let cur = q
+    while cur < path.len() {
+        let end = cur
+        while end < path.len() && path[end] != '&' { end += 1 }
+        let seg = path[cur..end]
+        if seg.eq(b"tokens=1") || seg.eq(b"tokens=true") { return true }
+        cur = end + 1
+    }
+    false
+}
+
 /// Routes all `/market/rpc/...` endpoints.
-pub fn Market.page_rpc(m: Market, store: Store, parts: [Vec<u8>]) -> Option<Vec<u8>> {
+pub fn Market.page_rpc(m: Market, store: Store, parts: [Vec<u8>], path: [u8]) -> Option<Vec<u8>> {
     if parts.len() < 3 { return .None }
     let sub: [u8] = parts[2]
     if sub.eq(b"fees") {
@@ -638,7 +661,7 @@ pub fn Market.page_rpc(m: Market, store: Store, parts: [Vec<u8>]) -> Option<Vec<
     }
     if sub.eq(b"balance") {
         let addr = page_key(parts[3])?
-        return .Some(m.page_rpc_balance(store, addr))
+        return .Some(m.page_rpc_balance(store, addr, rpc_path_wants_tokens(path)))
     }
     if sub.eq(b"tokens") {
         let owner = page_key(parts[3])?
@@ -762,11 +785,10 @@ priv fn rpc_push_unknown_account(mut out: std.bytes.Bytes, slot: u64) {
     out.push_str(",\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null}")
 }
 
-/// Emits one local SVM account payload JSON object at `slot`.
+/// Emits one local SVM account payload JSON object for a pre-resolved store slot `place` at `slot`.
 /// Known zero-lamport accounts emit `"account":null`; oversized accounts (> `store.rpc_data_max` or exceeding
 /// `batch_budget` when non-zero) emit `"sure":false,"truncated":true,"account":null`; guessed accounts emit `"sure":false,"stale":true`.
-priv fn rpc_push_account_object(mut out: std.bytes.Bytes, store: Store, slot: u64, addr: Key, batch_budget: u64) {
-    let place = store.place(addr)
+priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, place: u64, batch_budget: u64) {
     if place == NO_PLACE {
         rpc_push_unknown_account(mut out, slot)
         return
@@ -774,9 +796,8 @@ priv fn rpc_push_account_object(mut out: std.bytes.Bytes, store: Store, slot: u6
 
     let k: view Kept = store.kept[place]
     let a: view Account = k.account
-    let guessed = store.is_guessed(addr)
-    let sure = store.sure(addr) && !guessed
-    let stale = store.is_stale(addr) || guessed
+    let sure = !k.stale && !k.guessed
+    let stale = k.stale || k.guessed
 
     out.push_str("{\"slot\":")
     out.push_u64(slot)
@@ -818,36 +839,57 @@ priv fn rpc_push_account_object(mut out: std.bytes.Bytes, store: Store, slot: u6
     out.push_str(",\"space\":")
     out.push_u64(a.data.len())
     out.push_str(",\"dataBase64\":\"")
-    out.push_str(std.enc.base64_str(a.data, .Standard))
+    if a.data.len() > 0 { out.push_str(std.enc.base64_str(a.data, .Standard)) }
     out.push_str("\"}}")
+}
+
+/// Emits one local SVM account payload JSON object at `slot` using a single `store.place(addr)` lookup.
+priv fn rpc_push_account_object(mut out: std.bytes.Bytes, store: Store, slot: u64, addr: Key, batch_budget: u64) {
+    rpc_push_account_at(mut out, store, slot, store.place(addr), batch_budget)
 }
 
 /// `GET /market/rpc/account/<ADDRESS>`.
 priv fn Market.page_rpc_account(m: Market, store: Store, addr: Key) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(512)
-    rpc_push_account_object(mut out, store, m.slot, addr, 0)
+    let place = store.place(addr)
+    let cap: u64 = 256
+    if place != NO_PLACE {
+        let a: view Account = store.kept[place].account
+        if a.lamports > 0 && a.data.len() <= store.rpc_data_max {
+            cap = 256 + (a.data.len() + 2) / 3 * 4
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    rpc_push_account_at(mut out, store, m.slot, place, 0)
     out.into_vec()
 }
 
-/// `GET /market/rpc/balance/<ADDRESS>`.
-priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key) -> Vec<u8> {
+/// `GET /market/rpc/balance/<ADDRESS>` (O(1) by default with `"trackedTokens":0`; pass `?tokens=1` to scan `m.coins`).
+priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key, include_tokens: bool) -> Vec<u8> {
     let place = store.place(addr)
     let known = place != NO_PLACE
-    let guessed = store.is_guessed(addr)
-    let sure = store.sure(addr) && !guessed
-    let stale = store.is_stale(addr) || guessed
-    let lamports = if known { store.kept[place].account.lamports } else { 0 }
-    let changed_slot = if known { store.kept[place].changed } else { 0 }
-
-    let tracked_tokens: u64 = 0
-    for ci in 0..m.coins.len() {
-        let c: view Coin = m.coins[ci]
-        let .Some(wid) = c.who.get_cloned(addr) else { continue }
-        let wi = wid.to_u64()
-        if wi < c.wallets.len() && c.wallets[wi].amount > 0 { tracked_tokens += 1 }
+    let sure = false
+    let stale = false
+    let lamports: u64 = 0
+    let changed_slot: u64 = 0
+    if known {
+        let k: view Kept = store.kept[place]
+        sure = !k.stale && !k.guessed
+        stale = k.stale || k.guessed
+        lamports = k.account.lamports
+        changed_slot = k.changed
     }
 
-    let out = std.bytes.Bytes.with_capacity(256)
+    let tracked_tokens: u64 = 0
+    if include_tokens {
+        for ci in 0..m.coins.len() {
+            let c: view Coin = m.coins[ci]
+            let .Some(wid) = c.who.get_cloned(addr) else { continue }
+            let wi = wid.to_u64()
+            if wi < c.wallets.len() && c.wallets[wi].amount > 0 { tracked_tokens += 1 }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(192)
     out.push_str("{\"slot\":")
     out.push_u64(m.slot)
     out.push_str(",\"known\":")
@@ -981,7 +1023,7 @@ priv fn Market.page_rpc_tokens(m: Market, store: Store, owner: Key) -> Vec<u8> {
 /// `GET /market/rpc/asset/<MINT>`: Zero-RPC Token DAS combining `Market.coins` and live `Store` mint accounts.
 priv fn Market.page_rpc_asset(m: Market, store: Store, mint: Key) -> Vec<u8> {
     let coin_place = m.find(mint)
-    let store_acc = store.account(mint)
+    let store_acc: Option<Account> = if store.is_guessed(mint) { .None } else { store.account(mint) }
     let decoded: Option<DecodedMint> = match store_acc {
         .Some(acc) => rpc_decode_mint(acc),
         .None => .None,

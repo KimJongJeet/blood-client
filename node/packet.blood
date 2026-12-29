@@ -3,16 +3,18 @@ namespace bloodclient
 
 /// The key pair a node signs with. It is made at start and never leaves memory.
 pub struct Identity {
-    priv seed: [u8; 32]
+    priv prepared: bloodclient.ed25519.PreparedKey
     key: [u8; 32]
 }
 
 pub fn Identity.from_seed(seed: [u8; 32]) -> Identity {
-    Identity { seed, key: std.crypto.ed25519_public(seed) }
+    let prepared = bloodclient.ed25519.PreparedKey.from_seed(seed)
+    let key = prepared.pubkey
+    Identity { prepared: move prepared, key }
 }
 
 pub fn Identity.sign(me: Identity, message: [u8]) -> [u8; 64] {
-    bloodclient.ed25519.sign(me.seed, message)
+    bloodclient.ed25519.sign_slice_prepared(me.prepared, message)
 }
 
 /// An incoming packet. Records are read one by one from `at`; pings and pongs are already checked
