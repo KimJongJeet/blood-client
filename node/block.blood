@@ -2,6 +2,40 @@
 /// the accounts.
 namespace bloodclient
 
+/// In-flight Reed-Solomon erasure scratchpad for one incomplete FEC set (32 data + up to 32 coding).
+/// Lazily allocated only while a set is incomplete and freed immediately upon completion or recovery.
+priv struct FecSet {
+    resigned: bool
+    version: u16
+    num_coding: u64
+    first_coding_index: u64
+    has_coding_meta: bool
+    data_count: u64
+    coding_count: u64
+    coding_have: u32
+    data_shards: Vec<Vec<u8>>
+    coding_shards: Vec<Vec<u8>>
+}
+
+priv fn FecSet.new(resigned: bool, version: u16) -> FecSet {
+    let data_shards: Vec<Vec<u8>> = Vec.with_capacity(SET_SIZE)
+    for _ in 0..SET_SIZE { data_shards.push([]) }
+    let coding_shards: Vec<Vec<u8>> = Vec.with_capacity(FEC_MAX_CODING)
+    for _ in 0..FEC_MAX_CODING { coding_shards.push([]) }
+    FecSet {
+        resigned
+        version
+        num_coding: 0
+        first_coding_index: 0
+        has_coding_meta: false
+        data_count: 0
+        coding_count: 0
+        coding_have: 0
+        data_shards
+        coding_shards
+    }
+}
+
 /// A block on its way in. Its leader signs the root of every set of shreds, so a shred is let in, in any
 /// order, when it leads to a root that carries this signature. `links` are the roots that the sets name as
 /// the one before, and `ended` says that the last shred of the block is known.
@@ -14,12 +48,14 @@ pub struct Block {
     have: Vec<u32>
     closes: Vec<bool>
     data: Vec<Vec<u8>>
+    fec: Vec<Option<FecSet>>
+    fec_recovered: u64
     ended: bool
     missing: u64
 }
 
 /// A block that nothing is in yet, made by the node with the key `maker`.
-pub fn Block.new(slot: u64, maker: [u8; 32]) -> Block { Block { slot, parent: 0, maker, roots: [], links: [], have: [], closes: [], data: [], ended: false, missing: 0 } }
+pub fn Block.new(slot: u64, maker: [u8; 32]) -> Block { Block { slot, parent: 0, maker, roots: [], links: [], have: [], closes: [], data: [], fec: [], fec_recovered: 0, ended: false, missing: 0 } }
 
 /// How many shreds we know the block has, in or not.
 pub fn Block.size(b: Block) -> u64 { b.have.len() * SET_SIZE }
@@ -28,7 +64,10 @@ pub fn Block.size(b: Block) -> u64 { b.have.len() * SET_SIZE }
 pub fn Block.is_whole(b: Block) -> bool { b.ended && b.missing == 0 }
 
 /// Gives the bytes back. What is left says which shreds came in.
-pub fn Block.let_go(mut b: Block) { b.data = [] }
+pub fn Block.let_go(mut b: Block) {
+    b.data = []
+    b.fec = []
+}
 
 pub fn Block.has(b: Block, index: u64) -> bool {
     (b.have[index / SET_SIZE] >> (index % SET_SIZE).to_u32()) & 1 == 1
@@ -77,11 +116,26 @@ pub fn Block.extract_part_txs(b: Block, from_set: u64, to_set: u64) -> Vec<Vec<u
 @derive(Copy, Eq, Show)
 pub enum Taken { New, Known, Wrong }
 
-/// Lets a shred in. The first one of a set has to carry the leader's signature, the others the same root.
+priv fn Block.ensure_set(mut b: Block, set: u64) {
+    while b.have.len() <= set {
+        b.roots.push([0; 32])
+        b.links.push([0; 32])
+        b.have.push(0)
+        b.closes.push(false)
+        b.fec.push(.None)
+        for _ in 0..SET_SIZE { b.data.push([]) }
+        b.missing += SET_SIZE
+    }
+}
+
+/// Lets a data shred in. The first shred of a set has to carry the leader's signature, the others
+/// the same Merkle root. If coding shreds are already cached for this set and `data + coding >= 32`,
+/// immediately runs GF(2^8) Reed-Solomon recovery for any remaining missing data shreds and adds the
+/// recovered count to `b.fec_recovered`.
 pub fn Block.take(mut b: Block, s: Shred, bytes: [u8]) -> Taken {
     if s.slot != b.slot { return .Wrong }
     let set = s.index / SET_SIZE
-    let opens = set >= b.have.len() || b.have[set] == 0
+    let opens = set >= b.have.len() || (b.have[set] == 0 && b.fec[set] is .None)
     if opens {
         if b.ended && set >= b.have.len() { return .Wrong }
         if !is_signed_by(b.maker, s.root, seal_of(bytes)) { return .Wrong }
@@ -89,25 +143,224 @@ pub fn Block.take(mut b: Block, s: Shred, bytes: [u8]) -> Taken {
         if s.root != b.roots[set] || s.chained != b.links[set] { return .Wrong }
         if b.has(s.index) { return .Known }
     }
-    if !b.have.is_empty() && s.parent != b.parent { return .Wrong }
+    if b.parent != 0 && s.parent != b.parent { return .Wrong }
     if s.ends_block && set + 1 < b.have.len() { return .Wrong }
     b.parent = s.parent
-    while b.have.len() <= set {
-        b.roots.push([0; 32])
-        b.links.push([0; 32])
-        b.have.push(0)
-        b.closes.push(false)
-        for _ in 0..SET_SIZE { b.data.push([]) }
-        b.missing += SET_SIZE
-    }
+    b.ensure_set(set)
     b.roots[set] = s.root
     b.links[set] = s.chained
-    b.have[set] |= 1u32 << (s.index % SET_SIZE).to_u32()
+    let place = s.index % SET_SIZE
+    b.have[set] |= 1u32 << place.to_u32()
     b.missing -= 1
     if s.ends_part { b.closes[set] = true }
     if s.ends_block { b.ended = true }
     b.data[s.index] = bytes[DATA_AT..s.end].to_vec()
+
+    // Release FEC scratchpad immediately when set is complete; otherwise retain erasure shard.
+    if b.set_complete(set) {
+        b.fec[set] = .None
+        return .New
+    }
+    let shard_len = erasure_shard_len(s.resigned)
+    if SEAL_LEN + shard_len <= bytes.len() {
+        let fs = match b.fec[set].take() {
+            .Some(existing) => existing,
+            .None => FecSet.new(s.resigned, s.version),
+        }
+        if fs.resigned == s.resigned && fs.version == s.version {
+            if fs.data_shards[place].is_empty() {
+                fs.data_shards[place] = bytes[SEAL_LEN..SEAL_LEN + shard_len].to_vec()
+                fs.data_count += 1
+            }
+            let can_recover = fs.has_coding_meta && fs.data_count + fs.coding_count >= SET_SIZE
+            b.fec[set] = .Some(move fs)
+            if can_recover {
+                b.fec_recovered += b.try_recover_set(set)
+            }
+        } else {
+            b.fec[set] = .Some(move fs)
+        }
+    }
     .New
+}
+
+/// Lets a Merkle-authenticated Reed-Solomon coding shred (`0x66` / `0x76`) in and triggers
+/// immediate GF(2^8) erasure recovery once `data + coding >= 32` for that FEC set.
+/// Returns `(Taken, recovered_data_shreds)`.
+pub fn Block.take_coding(mut b: Block, cs: CodingShred, bytes: [u8]) -> (Taken, u64) {
+    if cs.slot != b.slot || cs.num_data != SET_SIZE || cs.num_coding == 0 || cs.num_coding > FEC_MAX_CODING {
+        return (.Wrong, 0)
+    }
+    let set = cs.fec_set_index / SET_SIZE
+    if set < b.have.len() && b.set_complete(set) { return (.Known, 0) }
+    let opens = set >= b.have.len() || (b.have[set] == 0 && b.fec[set] is .None)
+    if opens {
+        if b.ended && set >= b.have.len() { return (.Wrong, 0) }
+        if !is_signed_by(b.maker, cs.root, seal_of(bytes)) { return (.Wrong, 0) }
+    } else {
+        if cs.root != b.roots[set] || cs.chained != b.links[set] { return (.Wrong, 0) }
+    }
+    b.ensure_set(set)
+    b.roots[set] = cs.root
+    b.links[set] = cs.chained
+
+    let fs = match b.fec[set].take() {
+        .Some(existing) => existing,
+        .None => FecSet.new(cs.resigned, cs.version),
+    }
+    if fs.resigned != cs.resigned || fs.version != cs.version {
+        b.fec[set] = .Some(move fs)
+        return (.Wrong, 0)
+    }
+    if fs.has_coding_meta && (fs.num_coding != cs.num_coding || fs.first_coding_index != cs.index - cs.position) {
+        b.fec[set] = .Some(move fs)
+        return (.Wrong, 0)
+    }
+    let bit = 1u32 << cs.position.to_u32()
+    if (fs.coding_have & bit) != 0 {
+        b.fec[set] = .Some(move fs)
+        return (.Known, 0)
+    }
+    let shard_len = erasure_shard_len(cs.resigned)
+    if CODING_HEADER_LEN + shard_len > bytes.len() {
+        b.fec[set] = .Some(move fs)
+        return (.Wrong, 0)
+    }
+    fs.has_coding_meta = true
+    fs.num_coding = cs.num_coding
+    fs.first_coding_index = cs.index - cs.position
+    fs.coding_have |= bit
+    fs.coding_shards[cs.position] = bytes[CODING_HEADER_LEN..CODING_HEADER_LEN + shard_len].to_vec()
+    fs.coding_count += 1
+    let can_recover = fs.data_count + fs.coding_count >= SET_SIZE
+    b.fec[set] = .Some(move fs)
+    if can_recover {
+        let recovered = b.try_recover_set(set)
+        return (.New, recovered)
+    }
+    (.New, 0)
+}
+
+/// Runs pure-Blood GF(2^8) Reed-Solomon erasure recovery on FEC set `set`, verifies the full
+/// 64-leaf Merkle tree against the leader-signed `b.roots[set]`, and commits all recovered data
+/// shreds atomically. Returns the number of newly recovered data shreds (0 on mismatch/failure).
+priv fn Block.try_recover_set(mut b: Block, set: u64) -> u64 {
+    if set >= b.fec.len() || b.set_complete(set) { return 0 }
+    let .Some(fs) = b.fec[set].take() else { return 0 }
+    if !fs.has_coding_meta || fs.data_count + fs.coding_count < SET_SIZE {
+        b.fec[set] = .Some(move fs)
+        return 0
+    }
+    let num_data = SET_SIZE
+    let num_coding = fs.num_coding
+    let total = num_data + num_coding
+    let shards: Vec<Vec<u8>> = Vec.with_capacity(total)
+    let present: Vec<bool> = Vec.with_capacity(total)
+    for i in 0..num_data {
+        if !fs.data_shards[i].is_empty() {
+            shards.push(fs.data_shards[i].clone())
+            present.push(true)
+        } else {
+            shards.push([])
+            present.push(false)
+        }
+    }
+    for p in 0..num_coding {
+        if !fs.coding_shards[p].is_empty() {
+            shards.push(fs.coding_shards[p].clone())
+            present.push(true)
+        } else {
+            shards.push([])
+            present.push(false)
+        }
+    }
+    if !fec_reconstruct(num_data, num_coding, mut shards, mut present, true) {
+        b.fec[set] = .Some(move fs)
+        return 0
+    }
+
+    // Cryptographically verify ALL recovered data + parity shards against the leader-signed Merkle root.
+    let chained = b.links[set]
+    let shard_len = erasure_shard_len(fs.resigned)
+    let leaves: Vec<[u8; 32]> = Vec.with_capacity(total)
+    let leaf_buf = std.bytes.Bytes.with_capacity(shard_len + 64)
+    for i in 0..num_data {
+        leaf_buf.clear()
+        leaf_buf.push_bytes(shards[i])
+        leaf_buf.push_bytes(chained)
+        leaves.push(shred_leaf_hash(leaf_buf))
+    }
+    let code_variant: u8 = if fs.resigned { 0x76 } else { 0x66 }
+    let fec_set_index = (set * SET_SIZE).to_u32()
+    for p in 0..num_coding {
+        leaf_buf.clear()
+        leaf_buf.push_byte(code_variant)
+        leaf_buf.push_u64_le(b.slot)
+        leaf_buf.push_u32_le((fs.first_coding_index + p).to_u32())
+        leaf_buf.push_u16_le(fs.version)
+        leaf_buf.push_u32_le(fec_set_index)
+        leaf_buf.push_u16_le(num_data.to_u16())
+        leaf_buf.push_u16_le(num_coding.to_u16())
+        leaf_buf.push_u16_le(p.to_u16())
+        leaf_buf.push_bytes(shards[num_data + p])
+        leaf_buf.push_bytes(chained)
+        leaves.push(shred_leaf_hash(leaf_buf))
+    }
+    let root = merkle_root_of_leaves(leaves)
+    if root != b.roots[set] {
+        b.fec[set] = .Some(move fs)
+        return 0
+    }
+
+    // Parse and validate every missing data shred before mutating `b`.
+    let parsed: Vec<Option<Shred>> = Vec.with_capacity(num_data)
+    let parent_seen = b.parent
+    for i in 0..num_data {
+        let idx = set * SET_SIZE + i
+        if b.has(idx) {
+            parsed.push(.None)
+            continue
+        }
+        let .Some(s) = read_recovered_data_shred(
+            shards[i],
+            b.slot,
+            idx,
+            fs.version,
+            fs.resigned,
+            chained,
+            root,
+        ) else {
+            b.fec[set] = .Some(move fs)
+            return 0
+        }
+        if parent_seen != 0 && s.parent != parent_seen {
+            b.fec[set] = .Some(move fs)
+            return 0
+        }
+        if s.ends_block && set + 1 < b.have.len() {
+            b.fec[set] = .Some(move fs)
+            return 0
+        }
+        parent_seen = s.parent
+        parsed.push(.Some(s))
+    }
+
+    // Commit all recovered data shreds atomically and release the FEC scratchpad.
+    let recovered: u64 = 0
+    b.parent = parent_seen
+    for i in 0..num_data {
+        let .Some(s) = parsed[i] else { continue }
+        let idx = set * SET_SIZE + i
+        let data_len = s.end - DATA_AT
+        b.data[idx] = shards[i][(DATA_AT - SEAL_LEN)..(DATA_AT - SEAL_LEN + data_len)].to_vec()
+        b.have[set] |= 1u32 << i.to_u32()
+        b.missing -= 1
+        if s.ends_part { b.closes[set] = true }
+        if s.ends_block { b.ended = true }
+        recovered += 1
+    }
+    // `b.fec[set]` remains `.None` (freed) now that the set is 32/32 complete.
+    recovered
 }
 
 /// The signature a shred starts with. Its leader signed the root of the whole set.
@@ -303,4 +556,19 @@ pub fn Reading.is_signed(x: Reading, i: u64) -> bool {
     let s = x.signed[i]
     let key = key_of(x.body.view_range(s.key, s.key + 32))
     is_signed_by(key, x.body.view_range(s.from, s.to), x.body.view_range(s.seal, s.seal + SIGNATURE))
+}
+
+/// Extracts signature `i` into a portable `VerifyItem` for background Verify Tile workers.
+pub fn Reading.verify_item(x: Reading, i: u64) -> VerifyItem {
+    let s = x.signed[i]
+    let key = key_of(x.body.view_range(s.key, s.key + 32))
+    let seal = seal_of(x.body.view_range(s.seal, s.seal + SIGNATURE))
+    VerifyItem { key, seal, msg: x.body.view_range(s.from, s.to).to_vec() }
+}
+
+/// Computes `SHA256(key || seal || msg)` for signature `i` to match mid-slot Verify Tile digests.
+pub fn Reading.sig_digest_at(x: Reading, i: u64) -> SigDigest {
+    let s = x.signed[i]
+    let key = key_of(x.body.view_range(s.key, s.key + 32))
+    sig_digest(key, x.body.view_range(s.seal, s.seal + SIGNATURE), x.body.view_range(s.from, s.to))
 }

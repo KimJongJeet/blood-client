@@ -1,7 +1,7 @@
 use crate::types::{
     decode_base58_32, parse_token_account_meta, AddrSigEntry, OwnerTokenEntry, SnapshotProgress,
-    StateStats, StoredAccount, StoredBlock, StoredTx, TOKEN_PROGRAM_TAG_2022,
-    TOKEN_PROGRAM_TAG_SPL,
+    StateStats, StoredAccount, StoredBlock, StoredTx, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
 };
 pub use crate::types::VOTE_PROGRAM_ID;
 use anyhow::{anyhow, bail, Context, Result};
@@ -35,8 +35,11 @@ const CF_ADDR_SIGS: &str = "addr_sigs";
 const CF_DIRTY_SLOTS: &str = "dirty_slots";
 const CF_META: &str = "meta";
 const CF_EPOCH_STAKES: &str = "epoch_stakes";
+const CF_PROGRAM_ACCOUNTS: &str = "program_accounts";
+const CF_MINT_HOLDERS: &str = "mint_holders";
 
-const ALL_CFS: [&str; 9] = [
+#[allow(dead_code)]
+const ALL_CFS: [&str; 11] = [
     CF_ACCOUNTS,
     CF_OWNER_TOKENS,
     CF_OWNER_BY_TOKEN,
@@ -46,6 +49,8 @@ const ALL_CFS: [&str; 9] = [
     CF_DIRTY_SLOTS,
     CF_META,
     CF_EPOCH_STAKES,
+    CF_PROGRAM_ACCOUNTS,
+    CF_MINT_HOLDERS,
 ];
 
 const MIRROR_PREFIX_STAKE: u8 = 0x01;
@@ -67,6 +72,7 @@ const META_BLOCKS_COUNT: &[u8] = b"blocks_count";
 const META_TXS_COUNT: &[u8] = b"txs_count";
 const META_SIGS_COUNT: &[u8] = b"sigs_count";
 const META_STAKE_VOTE_MIRRORED: &[u8] = b"stake_vote_mirrored";
+const META_INDEXES_READY: &[u8] = b"indexes_ready";
 
 const HOT_ACCOUNT_SHARDS: usize = 256;
 const HOT_ACCOUNT_SHARD_MASK: usize = HOT_ACCOUNT_SHARDS - 1;
@@ -1026,6 +1032,7 @@ pub struct StateDb {
     dirty_seq: AtomicU64,
     snapshot_ready: AtomicBool,
     stake_vote_mirrored: AtomicBool,
+    indexes_ready: AtomicBool,
     snapshot_slot: AtomicU64,
     indexed_slot: AtomicU64,
     accounts_count: AtomicU64,
@@ -1192,6 +1199,14 @@ impl StateDb {
                 CF_EPOCH_STAKES,
                 make_cf_opts(small_wb, true, false, false, false, DBCompressionType::Lz4),
             ),
+            ColumnFamilyDescriptor::new(
+                CF_PROGRAM_ACCOUNTS,
+                make_cf_opts(secondary_wb, true, true, false, true, DBCompressionType::Lz4),
+            ),
+            ColumnFamilyDescriptor::new(
+                CF_MINT_HOLDERS,
+                make_cf_opts(secondary_wb, true, true, false, true, DBCompressionType::Lz4),
+            ),
         ];
 
         let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)
@@ -1200,6 +1215,7 @@ impl StateDb {
         let (
             snapshot_ready,
             stake_vote_mirrored,
+            indexes_ready,
             snapshot_slot,
             indexed_slot,
             accounts_count,
@@ -1230,6 +1246,7 @@ impl StateDb {
             (
                 read_bool(META_SNAPSHOT_READY)?,
                 read_bool(META_STAKE_VOTE_MIRRORED)?,
+                read_bool(META_INDEXES_READY)?,
                 read_u64(META_SNAPSHOT_SLOT)?,
                 read_u64(META_INDEXED_SLOT)?,
                 read_u64(META_ACCOUNTS_COUNT)?,
@@ -1260,6 +1277,7 @@ impl StateDb {
             dirty_seq: AtomicU64::new(0),
             snapshot_ready: AtomicBool::new(snapshot_ready),
             stake_vote_mirrored: AtomicBool::new(stake_vote_mirrored),
+            indexes_ready: AtomicBool::new(indexes_ready),
             snapshot_slot: AtomicU64::new(snapshot_slot),
             indexed_slot: AtomicU64::new(indexed_slot),
             accounts_count: AtomicU64::new(accounts_count),
@@ -1665,6 +1683,8 @@ impl StateDb {
         let cf_owner_tokens = self.cf(CF_OWNER_TOKENS)?;
         let cf_owner_by_token = self.cf(CF_OWNER_BY_TOKEN)?;
         let cf_epoch_stakes = self.cf(CF_EPOCH_STAKES)?;
+        let cf_program_accounts = self.cf(CF_PROGRAM_ACCOUNTS)?;
+        let cf_mint_holders = self.cf(CF_MINT_HOLDERS)?;
         let cf_meta = self.cf(CF_META)?;
 
         let _guard = self
@@ -1727,6 +1747,58 @@ impl StateDb {
                     batch.put_cf(&cf_epoch_stakes, mkey, &item.encoded_acct);
                 } else {
                     batch.delete_cf(&cf_epoch_stakes, mkey);
+                }
+            }
+
+            // Maintain `CF_PROGRAM_ACCOUNTS` (`owner(32)||pubkey(32) -> slot(8)|len(4)|disc8(8)`)
+            // and `CF_MINT_HOLDERS` (`mint(32)||(!amount_be)(8)||ata(32) -> owner(32)|tag(1)`)
+            // atomically using the already-loaded `existing_acc_bytes` (0 extra RocksDB reads).
+            let prev_idx_meta = existing_acc_bytes
+                .as_deref()
+                .and_then(extract_prev_index_meta);
+            let next_prog_owner = if item.acct.lamports > 0 && item.acct.owner != SYSTEM_PROGRAM_ID
+            {
+                Some(item.acct.owner)
+            } else {
+                None
+            };
+            if let Some((prev_lamports, prev_prog_owner, prev_tok_holder)) = prev_idx_meta {
+                if prev_lamports > 0
+                    && prev_prog_owner != SYSTEM_PROGRAM_ID
+                    && Some(prev_prog_owner) != next_prog_owner
+                {
+                    batch.delete_cf(
+                        &cf_program_accounts,
+                        program_account_key(&prev_prog_owner, &item.key),
+                    );
+                }
+                if let Some((prev_mint, prev_amt)) = prev_tok_holder {
+                    let unchanged = matches!(
+                        item.token_meta,
+                        Some((m, _, a, _)) if m == prev_mint && a == prev_amt && a > 0
+                    );
+                    if !unchanged && prev_amt > 0 {
+                        batch.delete_cf(
+                            &cf_mint_holders,
+                            mint_holder_key(&prev_mint, prev_amt, &item.key),
+                        );
+                    }
+                }
+            }
+            if let Some(owner) = next_prog_owner {
+                batch.put_cf(
+                    &cf_program_accounts,
+                    program_account_key(&owner, &item.key),
+                    program_account_meta(item.acct.slot, &item.acct.data),
+                );
+            }
+            if let Some((mint, new_owner, amount, program)) = item.token_meta {
+                if amount > 0 {
+                    batch.put_cf(
+                        &cf_mint_holders,
+                        mint_holder_key(&mint, amount, &item.key),
+                        mint_holder_val(&new_owner, program),
+                    );
                 }
             }
 
@@ -3137,6 +3209,350 @@ impl StateDb {
             snapshot: progress,
         }
     }
+    /// Returns whether `CF_PROGRAM_ACCOUNTS` and `CF_MINT_HOLDERS` have completed historical backfill.
+    #[allow(dead_code)]
+    pub fn is_indexes_ready(&self) -> bool {
+        self.indexes_ready.load(Ordering::Acquire)
+    }
+
+    /// Indexed `getProgramAccounts` / `getProgramAccountsV2` (`GPAv2`) query backed by
+    /// `CF_PROGRAM_ACCOUNTS` (`owner(32) || pubkey(32) -> slot(8)|len(4)|disc8(8)`).
+    ///
+    /// Pre-filters `data_size` and `offset == 0 && bytes.len() <= 8` `memcmp` directly inside the
+    /// 20-byte index before fetching full accounts via parallel `multi_get_accounts_arc`, and
+    /// supports cursor-based `GPAv2` pagination via `after_pubkey`.
+    pub fn get_program_accounts_indexed(
+        &self,
+        program_id: &[u8; 32],
+        data_size: Option<usize>,
+        memcmp: &[(usize, Vec<u8>)],
+        after_pubkey: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<(Vec<([u8; 32], Arc<StoredAccount>)>, Option<[u8; 32]>)> {
+        let cap = limit.clamp(1, 10_000);
+        let cf_prog = self.cf(CF_PROGRAM_ACCOUNTS)?;
+        let mut ropts = ReadOptions::default();
+        ropts.set_prefix_same_as_start(true);
+        if let Some(upper) = next_prefix_32(program_id) {
+            ropts.set_iterate_upper_bound(upper);
+        }
+
+        // Start either at `owner || 0..0` or strictly after `owner || after_pubkey`.
+        let mut start_key = [0u8; 64];
+        start_key[0..32].copy_from_slice(program_id);
+        let mut skip_exact_start = false;
+        if let Some(cursor) = after_pubkey {
+            start_key[32..64].copy_from_slice(cursor);
+            skip_exact_start = true;
+        }
+
+        let iter = self.db.iterator_cf_opt(
+            &cf_prog,
+            ropts,
+            IteratorMode::From(&start_key, Direction::Forward),
+        );
+
+        let mut results: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::with_capacity(cap.min(256));
+        let mut candidates: Vec<[u8; 32]> = Vec::with_capacity(128);
+        let mut last_scanned_key: Option<[u8; 32]> = None;
+        let mut has_more = false;
+        let mut scanned: usize = 0;
+        const MAX_INDEX_SCAN: usize = 250_000;
+
+        let flush_candidates = |cands: &mut Vec<[u8; 32]>,
+                                out: &mut Vec<([u8; 32], Arc<StoredAccount>)>,
+                                last_returned: &mut Option<[u8; 32]>,
+                                more: &mut bool|
+         -> Result<()> {
+            if cands.is_empty() {
+                return Ok(());
+            }
+            let fetched = self.multi_get_accounts_arc(cands)?;
+            for (pk, opt_acct) in cands.drain(..).zip(fetched.into_iter()) {
+                let Some(acct) = opt_acct else { continue };
+                if acct.lamports == 0 || acct.owner != *program_id {
+                    continue;
+                }
+                if let Some(want_len) = data_size {
+                    if acct.data.len() != want_len {
+                        continue;
+                    }
+                }
+                let mut matched = true;
+                for (off, needle) in memcmp {
+                    if off
+                        .checked_add(needle.len())
+                        .is_none_or(|end| end > acct.data.len())
+                        || &acct.data[*off..*off + needle.len()] != needle.as_slice()
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+                if !matched {
+                    continue;
+                }
+                if out.len() < cap {
+                    *last_returned = Some(pk);
+                    out.push((pk, acct));
+                } else {
+                    *more = true;
+                    break;
+                }
+            }
+            Ok(())
+        };
+
+        for item in iter {
+            let (k, v) = item?;
+            if k.len() != 64 || &k[0..32] != program_id.as_slice() {
+                break;
+            }
+            if skip_exact_start && k.as_ref() == start_key.as_slice() {
+                continue;
+            }
+            scanned += 1;
+            if scanned > MAX_INDEX_SCAN {
+                has_more = true;
+                break;
+            }
+
+            // Fast inline pre-filtering on `slot(8)|data_len(4)|disc8(8)` before touching `CF_ACCOUNTS`.
+            if v.len() >= 20 {
+                let idx_data_len = u32::from_le_bytes(v[8..12].try_into().unwrap()) as usize;
+                if let Some(want_len) = data_size {
+                    if idx_data_len != want_len {
+                        continue;
+                    }
+                }
+                let disc8 = &v[12..20];
+                let mut inline_ok = true;
+                for (off, needle) in memcmp {
+                    if off
+                        .checked_add(needle.len())
+                        .is_none_or(|end| end > idx_data_len)
+                    {
+                        inline_ok = false;
+                        break;
+                    }
+                    if *off < 8 && *off + needle.len() <= 8 {
+                        if &disc8[*off..*off + needle.len()] != needle.as_slice() {
+                            inline_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !inline_ok {
+                    continue;
+                }
+            }
+
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(&k[32..64]);
+            candidates.push(pk);
+
+            if candidates.len() >= 128 {
+                flush_candidates(&mut candidates, &mut results, &mut last_scanned_key, &mut has_more)?;
+                if has_more {
+                    break;
+                }
+            }
+        }
+
+        if !has_more && !candidates.is_empty() {
+            flush_candidates(&mut candidates, &mut results, &mut last_scanned_key, &mut has_more)?;
+        }
+
+        let next_cursor = if has_more { last_scanned_key } else { None };
+        Ok((results, next_cursor))
+    }
+
+    /// O(K) descending top-holder lookup for `getTokenLargestAccounts` via `CF_MINT_HOLDERS`
+    /// (`mint(32) || (!amount_be)(8) || token_account(32)`).
+    pub fn get_token_largest_accounts_indexed(
+        &self,
+        mint: &[u8; 32],
+        limit: usize,
+    ) -> Result<Vec<([u8; 32], u64)>> {
+        let cap = limit.clamp(1, 20);
+        let cf_holders = self.cf(CF_MINT_HOLDERS)?;
+        let mut ropts = ReadOptions::default();
+        ropts.set_prefix_same_as_start(true);
+        if let Some(upper) = next_prefix_32(mint) {
+            ropts.set_iterate_upper_bound(upper);
+        }
+
+        let mut start_key = [0u8; 72];
+        start_key[0..32].copy_from_slice(mint);
+        let iter = self.db.iterator_cf_opt(
+            &cf_holders,
+            ropts,
+            IteratorMode::From(&start_key, Direction::Forward),
+        );
+
+        let mut out = Vec::with_capacity(cap);
+        for item in iter {
+            let (k, _) = item?;
+            if k.len() != 72 || &k[0..32] != mint.as_slice() {
+                break;
+            }
+            let inv_amt = u64::from_be_bytes(k[32..40].try_into().unwrap());
+            let amount = !inv_amt;
+            let mut ata = [0u8; 32];
+            ata.copy_from_slice(&k[40..72]);
+            out.push((ata, amount));
+            if out.len() >= cap {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Online non-blocking backfill populating `CF_PROGRAM_ACCOUNTS` and `CF_MINT_HOLDERS` from
+    /// existing `CF_ACCOUNTS` records in 10,000-entry `disable_wal` batches without halting live RPC.
+    pub fn backfill_program_and_mint_indexes(&self) -> Result<(u64, u64)> {
+        let cf_accounts = self.cf(CF_ACCOUNTS)?;
+        let cf_prog = self.cf(CF_PROGRAM_ACCOUNTS)?;
+        let cf_holders = self.cf(CF_MINT_HOLDERS)?;
+        let cf_meta = self.cf(CF_META)?;
+
+        let mut ropts = ReadOptions::default();
+        ropts.fill_cache(false);
+        let iter = self
+            .db
+            .iterator_cf_opt(&cf_accounts, ropts, IteratorMode::Start);
+
+        let mut wopts = WriteOptions::default();
+        wopts.disable_wal(true);
+        wopts.set_sync(false);
+
+        let mut batch = WriteBatch::default();
+        let mut batch_ops: usize = 0;
+        let mut prog_indexed: u64 = 0;
+        let mut holders_indexed: u64 = 0;
+
+        for item in iter {
+            let (k, v) = item?;
+            if k.len() != 32 || v.len() < STORED_ACCOUNT_HEADER_BYTES {
+                continue;
+            }
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(&k);
+
+            let slot = u64::from_le_bytes(v[0..8].try_into().unwrap());
+            let lamports = u64::from_le_bytes(v[8..16].try_into().unwrap());
+            if lamports == 0 {
+                continue;
+            }
+            let mut owner = [0u8; 32];
+            owner.copy_from_slice(&v[16..48]);
+            let data_len = u64::from_le_bytes(v[59..67].try_into().unwrap()) as usize;
+            let data = if 67 + data_len <= v.len() {
+                &v[67..67 + data_len]
+            } else {
+                &v[67..]
+            };
+
+            if owner != SYSTEM_PROGRAM_ID {
+                batch.put_cf(
+                    &cf_prog,
+                    program_account_key(&owner, &pk),
+                    program_account_meta(slot, data),
+                );
+                prog_indexed += 1;
+                batch_ops += 1;
+            }
+
+            if let Some((mint, tok_owner, amount, prog_tag)) =
+                parse_token_account_meta(&owner, data)
+            {
+                if amount > 0 {
+                    batch.put_cf(
+                        &cf_holders,
+                        mint_holder_key(&mint, amount, &pk),
+                        mint_holder_val(&tok_owner, prog_tag),
+                    );
+                    holders_indexed += 1;
+                    batch_ops += 1;
+                }
+            }
+
+            if batch_ops >= 10_000 {
+                self.db.write_opt(batch, &wopts)?;
+                batch = WriteBatch::default();
+                batch_ops = 0;
+            }
+        }
+
+        if batch_ops > 0 {
+            self.db.write_opt(batch, &wopts)?;
+        }
+
+        self.db.put_cf(&cf_meta, META_INDEXES_READY, [1u8])?;
+        self.indexes_ready.store(true, Ordering::Release);
+        Ok((prog_indexed, holders_indexed))
+    }
+}
+
+#[inline]
+fn program_account_key(owner: &[u8; 32], pubkey: &[u8; 32]) -> [u8; 64] {
+    let mut key = [0u8; 64];
+    key[0..32].copy_from_slice(owner);
+    key[32..64].copy_from_slice(pubkey);
+    key
+}
+
+#[inline]
+fn program_account_meta(slot: u64, data: &[u8]) -> [u8; 20] {
+    let mut val = [0u8; 20];
+    val[0..8].copy_from_slice(&slot.to_le_bytes());
+    val[8..12].copy_from_slice(&(data.len().min(u32::MAX as usize) as u32).to_le_bytes());
+    let copy_len = data.len().min(8);
+    val[12..12 + copy_len].copy_from_slice(&data[..copy_len]);
+    val
+}
+
+#[inline]
+fn mint_holder_key(mint: &[u8; 32], amount: u64, token_account: &[u8; 32]) -> [u8; 72] {
+    let mut key = [0u8; 72];
+    key[0..32].copy_from_slice(mint);
+    key[32..40].copy_from_slice(&(!amount).to_be_bytes());
+    key[40..72].copy_from_slice(token_account);
+    key
+}
+
+#[inline]
+fn mint_holder_val(owner: &[u8; 32], program: u8) -> [u8; 33] {
+    let mut val = [0u8; 33];
+    val[0..32].copy_from_slice(owner);
+    val[32] = program;
+    val
+}
+
+/// Zero-allocation header parser on bincode-encoded `StoredAccount` bytes extracting
+/// `(lamports, owner, Option<(mint, token_amount)>)` for atomic index cleanup on update/close.
+#[inline]
+fn extract_prev_index_meta(raw: &[u8]) -> Option<(u64, [u8; 32], Option<([u8; 32], u64)>)> {
+    if raw.len() < STORED_ACCOUNT_HEADER_BYTES {
+        return None;
+    }
+    let lamports = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let mut owner = [0u8; 32];
+    owner.copy_from_slice(&raw[16..48]);
+    let data_len = u64::from_le_bytes(raw[59..67].try_into().unwrap()) as usize;
+    let tok = if lamports > 0
+        && (owner == SPL_TOKEN_PROGRAM_ID || owner == TOKEN_2022_PROGRAM_ID)
+        && data_len >= 165
+        && 67 + 72 <= raw.len()
+    {
+        let mut mint = [0u8; 32];
+        mint.copy_from_slice(&raw[67..99]);
+        let amount = u64::from_le_bytes(raw[67 + 64..67 + 72].try_into().unwrap());
+        Some((mint, amount))
+    } else {
+        None
+    };
+    Some((lamports, owner, tok))
 }
 
 #[inline]
@@ -4551,5 +4967,110 @@ mod tests {
             .get_owner_tokens_cached(&empty_owner, None, None, 10)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn program_accounts_gpav2_and_mint_holders_index_maintain_and_backfill_cleanly() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        let prog_a = [0x11u8; 32];
+        let prog_b = [0x22u8; 32];
+        let disc_pool: [u8; 8] = *b"PLASMAMM";
+        let disc_other: [u8; 8] = *b"OTHERACT";
+
+        let mut pool_data = vec![0u8; 216];
+        pool_data[0..8].copy_from_slice(&disc_pool);
+        pool_data[16..20].copy_from_slice(b"GOLD");
+        let mut other_data = vec![0u8; 64];
+        other_data[0..8].copy_from_slice(&disc_other);
+
+        for i in 1u8..=4u8 {
+            let mut pk = [0u8; 32];
+            pk[0] = i;
+            let acct = StoredAccount {
+                slot: 100,
+                lamports: 5_000_000,
+                owner: prog_a,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: if i == 4 {
+                    other_data.clone()
+                } else {
+                    pool_data.clone()
+                },
+            };
+            db.put_account(&pk, &acct).unwrap();
+        }
+
+        // Inline dataSize + disc8 + deep offset memcmp filtering + GPAv2 pagination (limit = 2).
+        let filters = vec![(0usize, disc_pool.to_vec()), (16usize, b"GOLD".to_vec())];
+        let (page1, cursor1) = db
+            .get_program_accounts_indexed(&prog_a, Some(216), &filters, None, 2)
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].0[0], 1);
+        assert_eq!(page1[1].0[0], 2);
+        assert!(cursor1.is_some());
+
+        let (page2, cursor2) = db
+            .get_program_accounts_indexed(&prog_a, Some(216), &filters, cursor1.as_ref(), 2)
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].0[0], 3);
+        assert!(cursor2.is_none());
+
+        // Reassign account #2 to prog_b -> removed from prog_a index immediately.
+        let mut pk2 = [0u8; 32];
+        pk2[0] = 2;
+        db.put_account(
+            &pk2,
+            &StoredAccount {
+                slot: 101,
+                lamports: 5_000_000,
+                owner: prog_b,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: pool_data.clone(),
+            },
+        )
+        .unwrap();
+        let (after_move, _) = db
+            .get_program_accounts_indexed(&prog_a, Some(216), &filters, None, 10)
+            .unwrap();
+        assert_eq!(after_move.len(), 2);
+        assert_eq!(after_move[0].0[0], 1);
+        assert_eq!(after_move[1].0[0], 3);
+
+        // Mint top-holders descending sort + ghost cleanup on balance update.
+        let mint = [0x99u8; 32];
+        let owner = [0x88u8; 32];
+        let ata1 = [0xA1u8; 32];
+        let ata2 = [0xA2u8; 32];
+        let ata3 = [0xA3u8; 32];
+        db.put_account(&ata1, &make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner, 100, 100))
+            .unwrap();
+        db.put_account(&ata2, &make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner, 9_000, 100))
+            .unwrap();
+        db.put_account(&ata3, &make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner, 500, 100))
+            .unwrap();
+
+        let top = db.get_token_largest_accounts_indexed(&mint, 20).unwrap();
+        assert_eq!(top, vec![(ata2, 9_000), (ata3, 500), (ata1, 100)]);
+
+        // Update ata2 balance down to 50 -> old 9_000 row removed, no ghost duplicate!
+        db.put_account(&ata2, &make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner, 50, 102))
+            .unwrap();
+        let top2 = db.get_token_largest_accounts_indexed(&mint, 20).unwrap();
+        assert_eq!(top2, vec![(ata3, 500), (ata1, 100), (ata2, 50)]);
+
+        // Backfill scans cleanly and flips indexes_ready.
+        let (p_cnt, h_cnt) = db.backfill_program_and_mint_indexes().unwrap();
+        assert!(p_cnt >= 7);
+        assert_eq!(h_cnt, 3);
+        assert!(db.is_indexes_ready());
     }
 }

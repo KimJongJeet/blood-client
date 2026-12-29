@@ -1,0 +1,1756 @@
+/// Pure-Blood cryptographic primitives for 2026 Solana mainnet syscalls:
+/// - `sol_secp256k1_recover` (secp256k1 ECDSA public key recovery)
+/// - `sol_alt_bn128_group_op` (BN254 G1/G2 add/sub/mul & optimal Ate pairing)
+/// - `sol_alt_bn128_compression` (BN254 G1/G2 point compression & decompression)
+/// - `sol_poseidon` (BN254 Fr x^5 Circomlib/Agave Poseidon hash, 1..=12 inputs)
+/// Zero external dependencies: only Blood's standard library.
+namespace svm
+
+// ============================================================================
+// Section 1: 256-bit Unsigned & CIOS Montgomery Modular Arithmetic
+// ============================================================================
+
+priv const U256_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+priv const U256_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+
+@inline(always)
+priv fn u256_is_zero(a: [u64; 4]) -> bool {
+    (a[0] | a[1] | a[2] | a[3]) == 0
+}
+
+@inline(always)
+priv fn u256_eq(a: [u64; 4], b: [u64; 4]) -> bool {
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+/// Returns true iff unsigned `a >= b`.
+@inline(always)
+priv fn u256_ge(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] > b[3] }
+    if a[2] != b[2] { return a[2] > b[2] }
+    if a[1] != b[1] { return a[1] > b[1] }
+    a[0] >= b[0]
+}
+
+/// Returns true iff unsigned `a > b`.
+@inline(always)
+priv fn u256_gt(a: [u64; 4], b: [u64; 4]) -> bool {
+    if a[3] != b[3] { return a[3] > b[3] }
+    if a[2] != b[2] { return a[2] > b[2] }
+    if a[1] != b[1] { return a[1] > b[1] }
+    a[0] > b[0]
+}
+
+@inline(always) @overflow(wrap)
+priv fn u64_adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let (s, c) = std.u64.carrying_add(a, b, carry != 0)
+    (s, if c { 1u64 } else { 0u64 })
+}
+
+@inline(always) @overflow(wrap)
+priv fn u64_sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let (d, w) = std.u64.borrowing_sub(a, b, borrow != 0)
+    (d, if w { 1u64 } else { 0u64 })
+}
+
+/// `acc + a * b + carry` -> `(lo, hi)`. Max value is `(2^64-1) + (2^64-1)^2 + (2^64-1) = 2^128 - 1`.
+@inline(always) @overflow(wrap)
+priv fn u64_mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let p = a.mul_wide(b)
+    let (lo1, c1) = std.u64.carrying_add(p.lo, acc, false)
+    let (lo2, c2) = std.u64.carrying_add(lo1, carry, false)
+    let hi = p.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+    (lo2, hi)
+}
+
+@inline(always) @overflow(wrap)
+priv fn u256_add_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (s0, c) = u64_adc(a[0], b[0], 0)
+    let (s1, c) = u64_adc(a[1], b[1], c)
+    let (s2, c) = u64_adc(a[2], b[2], c)
+    let (s3, c) = u64_adc(a[3], b[3], c)
+    ([s0, s1, s2, s3], c)
+}
+
+@inline(always) @overflow(wrap)
+priv fn u256_sub_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+    let (d0, w) = u64_sbb(a[0], b[0], 0)
+    let (d1, w) = u64_sbb(a[1], b[1], w)
+    let (d2, w) = u64_sbb(a[2], b[2], w)
+    let (d3, w) = u64_sbb(a[3], b[3], w)
+    ([d0, d1, d2, d3], w)
+}
+
+priv fn u256_from_be(b: [u8], at: u64) -> [u64; 4] {
+    [
+        std.bytes.load_u64_be(b, at + 24),
+        std.bytes.load_u64_be(b, at + 16),
+        std.bytes.load_u64_be(b, at + 8),
+        std.bytes.load_u64_be(b, at),
+    ]
+}
+
+priv fn u256_from_le(b: [u8], at: u64) -> [u64; 4] {
+    [
+        std.bytes.load_u64_le(b, at),
+        std.bytes.load_u64_le(b, at + 8),
+        std.bytes.load_u64_le(b, at + 16),
+        std.bytes.load_u64_le(b, at + 24),
+    ]
+}
+
+priv fn u256_store_be(mut out: [u8], at: u64, x: [u64; 4]) {
+    std.bytes.store_u64_le_slice(mut out, at, x[3].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 8, x[2].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 16, x[1].swap_bytes())
+    std.bytes.store_u64_le_slice(mut out, at + 24, x[0].swap_bytes())
+}
+
+priv fn u256_store_le(mut out: [u8], at: u64, x: [u64; 4]) {
+    std.bytes.store_u64_le_slice(mut out, at, x[0])
+    std.bytes.store_u64_le_slice(mut out, at + 8, x[1])
+    std.bytes.store_u64_le_slice(mut out, at + 16, x[2])
+    std.bytes.store_u64_le_slice(mut out, at + 24, x[3])
+}
+
+@inline(always) @overflow(wrap)
+priv fn mod_add(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (s, c) = u256_add_raw(a, b)
+    if c != 0 || u256_ge(s, m) { u256_sub_raw(s, m).0 } else { s }
+}
+
+@inline(always) @overflow(wrap)
+priv fn mod_sub(a: [u64; 4], b: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    let (d, w) = u256_sub_raw(a, b)
+    if w != 0 { u256_add_raw(d, m).0 } else { d }
+}
+
+@inline(always)
+priv fn mod_neg(a: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    if u256_is_zero(a) { U256_ZERO } else { u256_sub_raw(m, a).0 }
+}
+
+/// CIOS Montgomery multiplication: `a * b * R^{-1} mod m`, valid for any odd 256-bit modulus `m`
+/// (including `m >= 2^255`) with `a, b < m` and `inv = -m[0]^{-1} mod 2^64`.
+@overflow(wrap)
+priv fn mont_mul(a: [u64; 4], b: [u64; 4], m: [u64; 4], inv: u64) -> [u64; 4] {
+    let t0: u64 = 0
+    let t1: u64 = 0
+    let t2: u64 = 0
+    let t3: u64 = 0
+    let t4: u64 = 0
+    for i in 0..4 {
+        let ai = a[i]
+        let (n0, c) = u64_mac(t0, ai, b[0], 0)
+        let (n1, c) = u64_mac(t1, ai, b[1], c)
+        let (n2, c) = u64_mac(t2, ai, b[2], c)
+        let (n3, c) = u64_mac(t3, ai, b[3], c)
+        let (n4, t5) = u64_adc(t4, c, 0)
+
+        let u = n0 * inv
+        let (_, k) = u64_mac(n0, u, m[0], 0)
+        let (r0, k) = u64_mac(n1, u, m[1], k)
+        let (r1, k) = u64_mac(n2, u, m[2], k)
+        let (r2, k) = u64_mac(n3, u, m[3], k)
+        let (r3, c2) = u64_adc(n4, k, 0)
+        t0 = r0
+        t1 = r1
+        t2 = r2
+        t3 = r3
+        t4 = t5 + c2
+    }
+    let res = [t0, t1, t2, t3]
+    if t4 != 0 || u256_ge(res, m) { u256_sub_raw(res, m).0 } else { res }
+}
+
+/// Binary exponentiation in Montgomery form: `base^exp mod m`.
+priv fn mont_pow(base: [u64; 4], exp: [u64; 4], m: [u64; 4], inv: u64, r1: [u64; 4]) -> [u64; 4] {
+    let res = r1
+    let started = false
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let w = exp[limb]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            let set = ((w >> bit) & 1) == 1
+            if started {
+                res = mont_mul(res, res, m, inv)
+                if set { res = mont_mul(res, base, m, inv) }
+            } else if set {
+                res = base
+                started = true
+            }
+        }
+    }
+    res
+}
+
+// ============================================================================
+// Section 2: secp256k1 ECDSA Public Key Recovery (`sol_secp256k1_recover`)
+// ============================================================================
+
+pub const SECP256K1_RECOVER_SUCCESS: u64 = 0
+pub const SECP256K1_RECOVER_INVALID_HASH: u64 = 1
+pub const SECP256K1_RECOVER_INVALID_RECOVERY_ID: u64 = 2
+pub const SECP256K1_RECOVER_INVALID_SIGNATURE: u64 = 3
+
+priv const SECP_P: [u64; 4] = [0xfffffffefffffc2f, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]
+priv const SECP_P_INV: u64 = 0xd838091dd2253531
+priv const SECP_P_R1: [u64; 4] = [0x00000001000003d1, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000]
+priv const SECP_P_R2: [u64; 4] = [0x000007a2000e90a1, 0x0000000000000001, 0x0000000000000000, 0x0000000000000000]
+priv const SECP_P_M2: [u64; 4] = [0xfffffffefffffc2d, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]
+priv const SECP_P_SQRT_EXP: [u64; 4] = [0xffffffffbfffff0c, 0xffffffffffffffff, 0xffffffffffffffff, 0x3fffffffffffffff]
+
+priv const SECP_N: [u64; 4] = [0xbfd25e8cd0364141, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff]
+priv const SECP_N_INV: u64 = 0x4b0dff665588b13f
+priv const SECP_N_R1: [u64; 4] = [0x402da1732fc9bebf, 0x4551231950b75fc4, 0x0000000000000001, 0x0000000000000000]
+priv const SECP_N_R2: [u64; 4] = [0x896cf21467d7d140, 0x741496c20e7cf878, 0xe697f5e45bcd07c6, 0x9d671cd581c69bc5]
+priv const SECP_N_M2: [u64; 4] = [0xbfd25e8cd036413f, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff]
+
+priv const SECP_GX: [u64; 4] = [0xd7362e5a487e2097, 0x231e295329bc66db, 0x979f48c033fd129c, 0x9981e643e9089f48]
+priv const SECP_GY: [u64; 4] = [0xb15ea6d2d3dbabe2, 0x8dfc5d5d1f1dc64d, 0x70b6b59aac19c136, 0xcf3f851fd4a582d6]
+priv const SECP_B: [u64; 4] = [0x0000000700001ab7, 0x0000000000000000, 0x0000000000000000, 0x0000000000000000]
+
+@inline(always)
+priv fn secp_fp_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_add(a, b, SECP_P) }
+@inline(always)
+priv fn secp_fp_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_sub(a, b, SECP_P) }
+@inline(always)
+priv fn secp_fp_neg(a: [u64; 4]) -> [u64; 4] { mod_neg(a, SECP_P) }
+@inline(always)
+priv fn secp_fp_dbl(a: [u64; 4]) -> [u64; 4] { mod_add(a, a, SECP_P) }
+@inline(always)
+priv fn secp_fp_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mont_mul(a, b, SECP_P, SECP_P_INV) }
+@inline(always)
+priv fn secp_fp_sqr(a: [u64; 4]) -> [u64; 4] { mont_mul(a, a, SECP_P, SECP_P_INV) }
+@inline(always)
+priv fn secp_fp_to(a: [u64; 4]) -> [u64; 4] { mont_mul(a, SECP_P_R2, SECP_P, SECP_P_INV) }
+@inline(always)
+priv fn secp_fp_from(a: [u64; 4]) -> [u64; 4] { mont_mul(a, U256_ONE, SECP_P, SECP_P_INV) }
+
+priv fn secp_fp_inv(a: [u64; 4]) -> [u64; 4] {
+    if u256_is_zero(a) { return U256_ZERO }
+    mont_pow(a, SECP_P_M2, SECP_P, SECP_P_INV, SECP_P_R1)
+}
+
+priv fn secp_fp_sqrt(a: [u64; 4]) -> Option<[u64; 4]> {
+    if u256_is_zero(a) { return .Some(U256_ZERO) }
+    let r = mont_pow(a, SECP_P_SQRT_EXP, SECP_P, SECP_P_INV, SECP_P_R1)
+    if u256_eq(secp_fp_sqr(r), a) { .Some(r) } else { .None }
+}
+
+@inline(always)
+priv fn secp_fn_neg(a: [u64; 4]) -> [u64; 4] { mod_neg(a, SECP_N) }
+@inline(always)
+priv fn secp_fn_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mont_mul(a, b, SECP_N, SECP_N_INV) }
+@inline(always)
+priv fn secp_fn_to(a: [u64; 4]) -> [u64; 4] { mont_mul(a, SECP_N_R2, SECP_N, SECP_N_INV) }
+@inline(always)
+priv fn secp_fn_from(a: [u64; 4]) -> [u64; 4] { mont_mul(a, U256_ONE, SECP_N, SECP_N_INV) }
+
+priv fn secp_fn_inv(a: [u64; 4]) -> [u64; 4] {
+    if u256_is_zero(a) { return U256_ZERO }
+    mont_pow(a, SECP_N_M2, SECP_N, SECP_N_INV, SECP_N_R1)
+}
+
+/// Jacobian point on secp256k1 (coordinates in Montgomery form mod SECP_P).
+priv struct SecpJac {
+    x: [u64; 4]
+    y: [u64; 4]
+    z: [u64; 4]
+    inf: bool
+}
+
+priv fn secp_jac_inf() -> SecpJac {
+    SecpJac { x: U256_ZERO, y: SECP_P_R1, z: U256_ZERO, inf: true }
+}
+
+priv fn secp_jac_double(p: SecpJac) -> SecpJac {
+    if p.inf || u256_is_zero(p.y) { return secp_jac_inf() }
+    let a = secp_fp_sqr(p.x)
+    let b = secp_fp_sqr(p.y)
+    let c = secp_fp_sqr(b)
+    let xb = secp_fp_add(p.x, b)
+    let d = secp_fp_dbl(secp_fp_sub(secp_fp_sub(secp_fp_sqr(xb), a), c))
+    let e = secp_fp_add(secp_fp_dbl(a), a)
+    let f = secp_fp_sqr(e)
+    let x3 = secp_fp_sub(f, secp_fp_dbl(d))
+    let c8 = secp_fp_dbl(secp_fp_dbl(secp_fp_dbl(c)))
+    let y3 = secp_fp_sub(secp_fp_mul(e, secp_fp_sub(d, x3)), c8)
+    let z3 = secp_fp_dbl(secp_fp_mul(p.y, p.z))
+    SecpJac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn secp_jac_add(p: SecpJac, q: SecpJac) -> SecpJac {
+    if p.inf { return SecpJac { x: q.x, y: q.y, z: q.z, inf: q.inf } }
+    if q.inf { return SecpJac { x: p.x, y: p.y, z: p.z, inf: p.inf } }
+    let z1z1 = secp_fp_sqr(p.z)
+    let z2z2 = secp_fp_sqr(q.z)
+    let u1 = secp_fp_mul(p.x, z2z2)
+    let u2 = secp_fp_mul(q.x, z1z1)
+    let s1 = secp_fp_mul(p.y, secp_fp_mul(q.z, z2z2))
+    let s2 = secp_fp_mul(q.y, secp_fp_mul(p.z, z1z1))
+    let h = secp_fp_sub(u2, u1)
+    let r = secp_fp_sub(s2, s1)
+    if u256_is_zero(h) {
+        if u256_is_zero(r) { return secp_jac_double(p) }
+        return secp_jac_inf()
+    }
+    let hh = secp_fp_sqr(h)
+    let hhh = secp_fp_mul(h, hh)
+    let v = secp_fp_mul(u1, hh)
+    let x3 = secp_fp_sub(secp_fp_sub(secp_fp_sqr(r), hhh), secp_fp_dbl(v))
+    let y3 = secp_fp_sub(secp_fp_mul(r, secp_fp_sub(v, x3)), secp_fp_mul(s1, hhh))
+    let z3 = secp_fp_mul(secp_fp_mul(p.z, q.z), h)
+    SecpJac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn secp_jac_mul(p: SecpJac, s: [u64; 4]) -> SecpJac {
+    let acc = secp_jac_inf()
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let w = s[limb]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            acc = secp_jac_double(acc)
+            if ((w >> bit) & 1) == 1 {
+                acc = secp_jac_add(acc, p)
+            }
+        }
+    }
+    acc
+}
+
+priv fn secp_jac_to_affine(p: SecpJac) -> Option<([u64; 4], [u64; 4])> {
+    if p.inf || u256_is_zero(p.z) { return .None }
+    let z_inv = secp_fp_inv(p.z)
+    let z_inv2 = secp_fp_sqr(z_inv)
+    let z_inv3 = secp_fp_mul(z_inv2, z_inv)
+    let x = secp_fp_from(secp_fp_mul(p.x, z_inv2))
+    let y = secp_fp_from(secp_fp_mul(p.y, z_inv3))
+    .Some((x, y))
+}
+
+/// Recovers an uncompressed 64-byte big-endian secp256k1 public key `(x, y)` from a 32-byte message hash,
+/// recovery ID `0..=3`, and 64-byte compact big-endian `(r, s)` signature.
+/// Returns exact Agave `Secp256k1RecoverError` codes: 1=InvalidHash, 2=InvalidRecoveryId, 3=InvalidSignature.
+pub fn secp256k1_recover(hash: [u8], recovery_id: u64, signature: [u8]) -> Result<[u8; 64], u64> {
+    if hash.len() != 32 { return .Err(SECP256K1_RECOVER_INVALID_HASH) }
+    if recovery_id > 3 { return .Err(SECP256K1_RECOVER_INVALID_RECOVERY_ID) }
+    if signature.len() != 64 { return .Err(SECP256K1_RECOVER_INVALID_SIGNATURE) }
+
+    let r = u256_from_be(signature, 0)
+    let s = u256_from_be(signature, 32)
+    if u256_is_zero(r) || u256_ge(r, SECP_N) || u256_is_zero(s) || u256_ge(s, SECP_N) {
+        return .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+    }
+
+    let x = r
+    if recovery_id >= 2 {
+        let (xn, carry) = u256_add_raw(x, SECP_N)
+        if carry != 0 || u256_ge(xn, SECP_P) {
+            return .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+        }
+        x = xn
+    }
+    if u256_ge(x, SECP_P) {
+        return .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+    }
+
+    let xm = secp_fp_to(x)
+    let rhs = secp_fp_add(secp_fp_mul(secp_fp_sqr(xm), xm), SECP_B)
+    let .Some(ym_raw) = secp_fp_sqrt(rhs) else {
+        return .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+    }
+    let y_std = secp_fp_from(ym_raw)
+    let ym = if (y_std[0] & 1) != (recovery_id & 1) { secp_fp_neg(ym_raw) } else { ym_raw }
+
+    let z = u256_from_be(hash, 0)
+    if u256_ge(z, SECP_N) { z = u256_sub_raw(z, SECP_N).0 }
+
+    let rm = secp_fn_to(r)
+    let sm = secp_fn_to(s)
+    let zm = secp_fn_to(z)
+    let r_inv = secp_fn_inv(rm)
+    let u1 = secp_fn_from(secp_fn_mul(secp_fn_neg(zm), r_inv))
+    let u2 = secp_fn_from(secp_fn_mul(sm, r_inv))
+
+    let g = SecpJac { x: SECP_GX, y: SECP_GY, z: SECP_P_R1, inf: false }
+    let rp = SecpJac { x: xm, y: ym, z: SECP_P_R1, inf: false }
+    let q = secp_jac_add(secp_jac_mul(g, u1), secp_jac_mul(rp, u2))
+    let .Some((qx, qy)) = secp_jac_to_affine(q) else {
+        return .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+    }
+
+    let out: [u8; 64] = [0u8; 64]
+    u256_store_be(mut out, 0, qx)
+    u256_store_be(mut out, 32, qy)
+    .Ok(out)
+}
+
+// ============================================================================
+// Section 3: BN254 (`alt_bn128`) Fp / Fp2 / Fp6 / Fp12 / G1 / G2 / Pairing / Compression
+// ============================================================================
+
+priv const BN_Q: [u64; 4] = [0x3c208c16d87cfd47, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029]
+priv const BN_Q_INV: u64 = 0x87d20782e4866389
+priv const BN_Q_R1: [u64; 4] = [0xd35d438dc58f0d9d, 0x0a78eb28f5c70b3d, 0x666ea36f7879462c, 0x0e0a77c19a07df2f]
+priv const BN_Q_R2: [u64; 4] = [0xf32cfc5b538afa89, 0xb5e71911d44501fb, 0x47ab1eff0a417ff6, 0x06d89f71cab8351f]
+priv const BN_Q_M2: [u64; 4] = [0x3c208c16d87cfd45, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029]
+priv const BN_Q_SQRT_EXP: [u64; 4] = [0x4f082305b61f3f52, 0x65e05aa45a1c72a3, 0x6e14116da0605617, 0x0c19139cb84c680a]
+priv const BN_Q_HALF: [u64; 4] = [0x9e10460b6c3e7ea3, 0xcbc0b548b438e546, 0xdc2822db40c0ac2e, 0x183227397098d014]
+priv const BN_Q_TWO_INV: [u64; 4] = [0x87bee7d24f060572, 0xd0fd2add2f1c6ae5, 0x8f5f7492fcfd4f44, 0x1f37631a3d9cbfac]
+
+priv const BN_R: [u64; 4] = [0x43e1f593f0000001, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029]
+priv const BN_R_INV: u64 = 0xc2e1f593efffffff
+priv const BN_R_R1: [u64; 4] = [0xac96341c4ffffffb, 0x36fc76959f60cd29, 0x666ea36f7879462e, 0x0e0a77c19a07df2f]
+priv const BN_R_R2: [u64; 4] = [0x1bb8e645ae216da7, 0x53fe3ab1e35c59e3, 0x8c49833d53bb8085, 0x0216d0b17f4e44a5]
+priv const BN_R_M2: [u64; 4] = [0x43e1f593efffffff, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029]
+
+priv const BN_G1_B: [u64; 4] = [0x7a17caa950ad28d7, 0x1f6ac17ae15521b9, 0x334bea4e696bd284, 0x2a1f6744ce179d8e]
+priv const BN_G2_B_C0: [u64; 4] = [0x3bf938e377b802a8, 0x020b1b273633535d, 0x26b7edf049755260, 0x2514c6324384a86d]
+priv const BN_G2_B_C1: [u64; 4] = [0x38e7ecccd1dcff67, 0x65f0b37d93ce0d3e, 0xd749d0dd22ac00aa, 0x0141b9ce4a688d4d]
+
+priv const BN_TWIST_Q_X_C0: [u64; 4] = [0xb5773b104563ab30, 0x347f91c8a9aa6454, 0x7a007127242e0991, 0x1956bcd8118214ec]
+priv const BN_TWIST_Q_X_C1: [u64; 4] = [0x6e849f1ea0aa4757, 0xaa1c7b6d89f89141, 0xb6e713cdfae0ca3a, 0x26694fbb4e82ebc3]
+priv const BN_TWIST_Q_Y_C0: [u64; 4] = [0xe4bbdd0c2936b629, 0xbb30f162e133bacb, 0x31a9d1b6f9645366, 0x253570bea500f8dd]
+priv const BN_TWIST_Q_Y_C1: [u64; 4] = [0xa1d77ce45ffe77c7, 0x07affd117826d1db, 0x6d16bd27bb7edc6b, 0x2c87200285defecc]
+
+priv const BN_F6_C1_1_C0: [u64; 4] = [0xb5773b104563ab30, 0x347f91c8a9aa6454, 0x7a007127242e0991, 0x1956bcd8118214ec]
+priv const BN_F6_C1_1_C1: [u64; 4] = [0x6e849f1ea0aa4757, 0xaa1c7b6d89f89141, 0xb6e713cdfae0ca3a, 0x26694fbb4e82ebc3]
+priv const BN_F6_C2_1_C0: [u64; 4] = [0x7361d77f843abe92, 0xa5bb2bd3273411fb, 0x9c941f314b3e2399, 0x15df9cddbb9fd3ec]
+priv const BN_F6_C2_1_C1: [u64; 4] = [0x5dddfd154bd8c949, 0x62cb29a5a4445b60, 0x37bc870a0c7dd2b9, 0x24830a9d3171f0fd]
+priv const BN_F12_C1_1_C0: [u64; 4] = [0xaf9ba69633144907, 0xca6b1d7387afb78a, 0x11bded5ef08a2087, 0x02f34d751a1f3a7c]
+priv const BN_F12_C1_1_C1: [u64; 4] = [0xa222ae234c492d72, 0xd00f02a4565de15b, 0xdc2ff3a253dfc926, 0x10a75716b3899551]
+
+priv const BN_F6_C1_2_C0: [u64; 4] = [0x3350c88e13e80b9c, 0x7dce557cdb5e56b9, 0x6001b4b8b615564a, 0x2682e617020217e0]
+priv const BN_F6_C2_2_C0: [u64; 4] = [0x71930c11d782e155, 0xa6bb947cffbe3323, 0xaa303344d4741444, 0x2c3b3f0d26594943]
+priv const BN_F12_C1_2_C0: [u64; 4] = [0xca8d800500fa1bf2, 0xf0c5d61468b39769, 0x0e201271ad0d4418, 0x04290f65bad856e6]
+
+priv const BN_F6_C1_3_C0: [u64; 4] = [0xc9af22f716ad6bad, 0xb311782a4aa662b2, 0x19eeaf64e248c7f4, 0x20273e77e3439f82]
+priv const BN_F6_C1_3_C1: [u64; 4] = [0xacc02860f7ce93ac, 0x3933d5817ba76b4c, 0x69e6188b446c8467, 0x0a46036d4417cc55]
+priv const BN_F6_C2_3_C0: [u64; 4] = [0x448a93a57b6762df, 0xbfd62df528fdeadf, 0xd858f5d00e9bd47a, 0x06b03d4d3476ec58]
+priv const BN_F6_C2_3_C1: [u64; 4] = [0x2b19daf4bcc936d1, 0xa1a54e7a56f4299f, 0xb533eee05adeaef1, 0x170c812b84dda0b2]
+priv const BN_F12_C1_3_C0: [u64; 4] = [0x365316184e46d97d, 0x0af7129ed4c96d9f, 0x659da72fca1009b5, 0x08116d8983a20d23]
+priv const BN_F12_C1_3_C1: [u64; 4] = [0xb1df4af7c39c1939, 0x3d9f02878a73bf7f, 0x9b2220928caf0ae0, 0x26684515eff054a6]
+
+priv const BN_X: u64 = 4965661367192848881
+priv const BN_SIX_X_SQUARED: [u64; 4] = [17887900258952609094, 8020209761171036667, 0, 0]
+
+priv const BN_ATE_LOOP_COUNT: [i8; 65] = [
+    0, 0, 0, 1, 0, 1, 0, -1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, -1, 0, 0, 0, 1, 0, -1, 0, 0, 0,
+    0, -1, 0, 0, 1, 0, -1, 0, 0, 1, 0, 0, 0, 0, 0, -1, 0, 0, -1, 0, 1, 0, -1, 0, 0, 0, -1, 0,
+    -1, 0, 0, 0, 1, 0, 1, 1,
+]
+
+@inline(always)
+priv fn bn_fp_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_add(a, b, BN_Q) }
+@inline(always)
+priv fn bn_fp_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_sub(a, b, BN_Q) }
+@inline(always)
+priv fn bn_fp_neg(a: [u64; 4]) -> [u64; 4] { mod_neg(a, BN_Q) }
+@inline(always)
+priv fn bn_fp_dbl(a: [u64; 4]) -> [u64; 4] { mod_add(a, a, BN_Q) }
+@inline(always)
+priv fn bn_fp_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mont_mul(a, b, BN_Q, BN_Q_INV) }
+@inline(always)
+priv fn bn_fp_sqr(a: [u64; 4]) -> [u64; 4] { mont_mul(a, a, BN_Q, BN_Q_INV) }
+@inline(always)
+priv fn bn_fp_to(a: [u64; 4]) -> [u64; 4] { mont_mul(a, BN_Q_R2, BN_Q, BN_Q_INV) }
+@inline(always)
+priv fn bn_fp_from(a: [u64; 4]) -> [u64; 4] { mont_mul(a, U256_ONE, BN_Q, BN_Q_INV) }
+
+priv fn bn_fp_inv(a: [u64; 4]) -> [u64; 4] {
+    if u256_is_zero(a) { return U256_ZERO }
+    mont_pow(a, BN_Q_M2, BN_Q, BN_Q_INV, BN_Q_R1)
+}
+
+priv fn bn_fp_sqrt(a: [u64; 4]) -> Option<[u64; 4]> {
+    if u256_is_zero(a) { return .Some(U256_ZERO) }
+    let r = mont_pow(a, BN_Q_SQRT_EXP, BN_Q, BN_Q_INV, BN_Q_R1)
+    if u256_eq(bn_fp_sqr(r), a) { .Some(r) } else { .None }
+}
+
+/// BN254 `Fp2 = Fp[u] / (u^2 + 1)`, exact 64 bytes (safe for `@derive(Copy)`).
+@derive(Copy, Eq)
+priv struct BnFp2 {
+    c0: [u64; 4]
+    c1: [u64; 4]
+}
+
+priv const BN_FP2_ZERO: BnFp2 = BnFp2 { c0: U256_ZERO, c1: U256_ZERO }
+priv const BN_FP2_ONE: BnFp2 = BnFp2 { c0: BN_Q_R1, c1: U256_ZERO }
+priv const BN_G2_B: BnFp2 = BnFp2 { c0: BN_G2_B_C0, c1: BN_G2_B_C1 }
+
+@inline(always)
+priv fn bn_fp2_is_zero(a: BnFp2) -> bool { u256_is_zero(a.c0) && u256_is_zero(a.c1) }
+
+@inline(always)
+priv fn bn_fp2_add(a: BnFp2, b: BnFp2) -> BnFp2 {
+    BnFp2 { c0: bn_fp_add(a.c0, b.c0), c1: bn_fp_add(a.c1, b.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_sub(a: BnFp2, b: BnFp2) -> BnFp2 {
+    BnFp2 { c0: bn_fp_sub(a.c0, b.c0), c1: bn_fp_sub(a.c1, b.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_neg(a: BnFp2) -> BnFp2 {
+    BnFp2 { c0: bn_fp_neg(a.c0), c1: bn_fp_neg(a.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_dbl(a: BnFp2) -> BnFp2 {
+    BnFp2 { c0: bn_fp_dbl(a.c0), c1: bn_fp_dbl(a.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_conj(a: BnFp2) -> BnFp2 {
+    BnFp2 { c0: a.c0, c1: bn_fp_neg(a.c1) }
+}
+
+@inline(always)
+priv fn bn_fp2_mul_fp(a: BnFp2, k: [u64; 4]) -> BnFp2 {
+    BnFp2 { c0: bn_fp_mul(a.c0, k), c1: bn_fp_mul(a.c1, k) }
+}
+
+/// Karatsuba multiplication in `Fp2 = Fp[u] / (u^2 + 1)`.
+@inline(always)
+priv fn bn_fp2_mul(a: BnFp2, b: BnFp2) -> BnFp2 {
+    let v0 = bn_fp_mul(a.c0, b.c0)
+    let v1 = bn_fp_mul(a.c1, b.c1)
+    let c0 = bn_fp_sub(v0, v1)
+    let c1 = bn_fp_sub(bn_fp_sub(bn_fp_mul(bn_fp_add(a.c0, a.c1), bn_fp_add(b.c0, b.c1)), v0), v1)
+    BnFp2 { c0, c1 }
+}
+
+/// Squaring in `Fp2 = Fp[u] / (u^2 + 1)` using 2 `Fp` multiplications.
+@inline(always)
+priv fn bn_fp2_sqr(a: BnFp2) -> BnFp2 {
+    let c0 = bn_fp_mul(bn_fp_add(a.c0, a.c1), bn_fp_sub(a.c0, a.c1))
+    let c1 = bn_fp_dbl(bn_fp_mul(a.c0, a.c1))
+    BnFp2 { c0, c1 }
+}
+
+/// Multiply by `xi = 9 + u`: `(c0 + c1*u)*(9 + u) = (9*c0 - c1) + (9*c1 + c0)*u`.
+@inline(always)
+priv fn bn_fp2_mul_xi(a: BnFp2) -> BnFp2 {
+    let a0_2 = bn_fp_dbl(a.c0)
+    let a0_8 = bn_fp_dbl(bn_fp_dbl(a0_2))
+    let a0_9 = bn_fp_add(a0_8, a.c0)
+    let a1_2 = bn_fp_dbl(a.c1)
+    let a1_8 = bn_fp_dbl(bn_fp_dbl(a1_2))
+    let a1_9 = bn_fp_add(a1_8, a.c1)
+    BnFp2 { c0: bn_fp_sub(a0_9, a.c1), c1: bn_fp_add(a1_9, a.c0) }
+}
+
+priv fn bn_fp2_inv(a: BnFp2) -> Option<BnFp2> {
+    if bn_fp2_is_zero(a) { return .None }
+    let norm = bn_fp_add(bn_fp_sqr(a.c0), bn_fp_sqr(a.c1))
+    if u256_is_zero(norm) { return .None }
+    let inv_norm = bn_fp_inv(norm)
+    .Some(BnFp2 { c0: bn_fp_mul(a.c0, inv_norm), c1: bn_fp_mul(bn_fp_neg(a.c1), inv_norm) })
+}
+
+/// Square root in `Fp2 = Fp[u] / (u^2 + 1)` with `q ≡ 3 (mod 4)`.
+priv fn bn_fp2_sqrt(a: BnFp2) -> Option<BnFp2> {
+    if u256_is_zero(a.c1) {
+        if u256_is_zero(a.c0) { return .Some(BN_FP2_ZERO) }
+        if bn_fp_sqrt(a.c0) is .Some(r) {
+            return .Some(BnFp2 { c0: r, c1: U256_ZERO })
+        }
+        let r = bn_fp_sqrt(bn_fp_neg(a.c0))?
+        return .Some(BnFp2 { c0: U256_ZERO, c1: r })
+    }
+    let norm = bn_fp_add(bn_fp_sqr(a.c0), bn_fp_sqr(a.c1))
+    let delta = bn_fp_sqrt(norm)?
+    let x0_sq = bn_fp_mul(bn_fp_add(a.c0, delta), BN_Q_TWO_INV)
+    let x0 = match bn_fp_sqrt(x0_sq) {
+        .Some(r) => r,
+        .None => bn_fp_sqrt(bn_fp_mul(bn_fp_sub(a.c0, delta), BN_Q_TWO_INV))?,
+    }
+    if u256_is_zero(x0) { return .None }
+    let x1 = bn_fp_mul(a.c1, bn_fp_inv(bn_fp_dbl(x0)))
+    let res = BnFp2 { c0: x0, c1: x1 }
+    if bn_fp2_sqr(res) == a { .Some(res) } else { .None }
+}
+
+/// Lexicographic sign check matching `ark-ff` `QuadExtField::cmp` (`y > -y`):
+/// checks `c1` first, falling back to `c0` when `c1 == 0`.
+priv fn bn_fp2_is_neg(a: BnFp2) -> bool {
+    let c1 = bn_fp_from(a.c1)
+    if !u256_is_zero(c1) { return u256_gt(c1, BN_Q_HALF) }
+    let c0 = bn_fp_from(a.c0)
+    u256_gt(c0, BN_Q_HALF)
+}
+
+/// BN254 `Fp6 = Fp2[v] / (v^3 - xi)` where `xi = 9 + u` (192 bytes, non-Copy).
+priv struct BnFp6 {
+    c0: BnFp2
+    c1: BnFp2
+    c2: BnFp2
+}
+
+priv fn bn_fp6_zero() -> BnFp6 { BnFp6 { c0: BN_FP2_ZERO, c1: BN_FP2_ZERO, c2: BN_FP2_ZERO } }
+priv fn bn_fp6_one() -> BnFp6 { BnFp6 { c0: BN_FP2_ONE, c1: BN_FP2_ZERO, c2: BN_FP2_ZERO } }
+
+priv fn bn_fp6_eq(a: BnFp6, b: BnFp6) -> bool {
+    a.c0 == b.c0 && a.c1 == b.c1 && a.c2 == b.c2
+}
+
+priv fn bn_fp6_add(a: BnFp6, b: BnFp6) -> BnFp6 {
+    BnFp6 { c0: bn_fp2_add(a.c0, b.c0), c1: bn_fp2_add(a.c1, b.c1), c2: bn_fp2_add(a.c2, b.c2) }
+}
+
+priv fn bn_fp6_sub(a: BnFp6, b: BnFp6) -> BnFp6 {
+    BnFp6 { c0: bn_fp2_sub(a.c0, b.c0), c1: bn_fp2_sub(a.c1, b.c1), c2: bn_fp2_sub(a.c2, b.c2) }
+}
+
+priv fn bn_fp6_neg(a: BnFp6) -> BnFp6 {
+    BnFp6 { c0: bn_fp2_neg(a.c0), c1: bn_fp2_neg(a.c1), c2: bn_fp2_neg(a.c2) }
+}
+
+/// Multiply `a` by `v` in `Fp6`: `(a0, a1, a2) * v = (xi * a2, a0, a1)`.
+priv fn bn_fp6_mul_by_v(a: BnFp6) -> BnFp6 {
+    BnFp6 { c0: bn_fp2_mul_xi(a.c2), c1: a.c0, c2: a.c1 }
+}
+
+priv fn bn_fp6_mul(a: BnFp6, b: BnFp6) -> BnFp6 {
+    let v0 = bn_fp2_mul(a.c0, b.c0)
+    let v1 = bn_fp2_mul(a.c1, b.c1)
+    let v2 = bn_fp2_mul(a.c2, b.c2)
+    let c0 = bn_fp2_add(
+        v0,
+        bn_fp2_mul_xi(bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c1, a.c2), bn_fp2_add(b.c1, b.c2)), v1), v2)),
+    )
+    let c1 = bn_fp2_add(
+        bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c0, a.c1), bn_fp2_add(b.c0, b.c1)), v0), v1),
+        bn_fp2_mul_xi(v2),
+    )
+    let c2 = bn_fp2_add(
+        bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(a.c0, a.c2), bn_fp2_add(b.c0, b.c2)), v0), v2),
+        v1,
+    )
+    BnFp6 { c0, c1, c2 }
+}
+
+/// Sparse multiplication in `Fp6`: `a * (b0 + b1 * v)`.
+priv fn bn_fp6_mul_by_01(a: BnFp6, b0: BnFp2, b1: BnFp2) -> BnFp6 {
+    let aa = bn_fp2_mul(a.c0, b0)
+    let bb = bn_fp2_mul(a.c1, b1)
+    let t1 = bn_fp2_add(bn_fp2_mul_xi(bn_fp2_sub(bn_fp2_mul(b1, bn_fp2_add(a.c1, a.c2)), bb)), aa)
+    let t2 = bn_fp2_sub(bn_fp2_sub(bn_fp2_mul(bn_fp2_add(b0, b1), bn_fp2_add(a.c0, a.c1)), aa), bb)
+    let t3 = bn_fp2_add(bn_fp2_sub(bn_fp2_mul(b0, bn_fp2_add(a.c0, a.c2)), aa), bb)
+    BnFp6 { c0: t1, c1: t2, c2: t3 }
+}
+
+priv fn bn_fp6_inv(a: BnFp6) -> Option<BnFp6> {
+    let t0 = bn_fp2_sub(bn_fp2_sqr(a.c0), bn_fp2_mul_xi(bn_fp2_mul(a.c1, a.c2)))
+    let t1 = bn_fp2_sub(bn_fp2_mul_xi(bn_fp2_sqr(a.c2)), bn_fp2_mul(a.c0, a.c1))
+    let t2 = bn_fp2_sub(bn_fp2_sqr(a.c1), bn_fp2_mul(a.c0, a.c2))
+    let norm = bn_fp2_add(bn_fp2_mul(a.c0, t0), bn_fp2_mul_xi(bn_fp2_add(bn_fp2_mul(a.c2, t1), bn_fp2_mul(a.c1, t2))))
+    let inv_norm = bn_fp2_inv(norm)?
+    .Some(BnFp6 { c0: bn_fp2_mul(t0, inv_norm), c1: bn_fp2_mul(t1, inv_norm), c2: bn_fp2_mul(t2, inv_norm) })
+}
+
+priv fn bn_fp6_frobenius(a: BnFp6, power: u64) -> BnFp6 {
+    if power == 1 {
+        let c0 = bn_fp2_conj(a.c0)
+        let c1 = bn_fp2_mul(bn_fp2_conj(a.c1), BnFp2 { c0: BN_F6_C1_1_C0, c1: BN_F6_C1_1_C1 })
+        let c2 = bn_fp2_mul(bn_fp2_conj(a.c2), BnFp2 { c0: BN_F6_C2_1_C0, c1: BN_F6_C2_1_C1 })
+        return BnFp6 { c0, c1, c2 }
+    }
+    if power == 2 {
+        let c0 = a.c0
+        let c1 = bn_fp2_mul_fp(a.c1, BN_F6_C1_2_C0)
+        let c2 = bn_fp2_mul_fp(a.c2, BN_F6_C2_2_C0)
+        return BnFp6 { c0, c1, c2 }
+    }
+    // power == 3
+    let c0 = bn_fp2_conj(a.c0)
+    let c1 = bn_fp2_mul(bn_fp2_conj(a.c1), BnFp2 { c0: BN_F6_C1_3_C0, c1: BN_F6_C1_3_C1 })
+    let c2 = bn_fp2_mul(bn_fp2_conj(a.c2), BnFp2 { c0: BN_F6_C2_3_C0, c1: BN_F6_C2_3_C1 })
+    BnFp6 { c0, c1, c2 }
+}
+
+/// BN254 `Fp12 = Fp6[w] / (w^2 - v)` (384 bytes, non-Copy).
+priv struct BnFp12 {
+    c0: BnFp6
+    c1: BnFp6
+}
+
+priv fn bn_fp12_one() -> BnFp12 { BnFp12 { c0: bn_fp6_one(), c1: bn_fp6_zero() } }
+priv fn bn_fp12_clone(a: BnFp12) -> BnFp12 {
+    BnFp12 {
+        c0: BnFp6 { c0: a.c0.c0, c1: a.c0.c1, c2: a.c0.c2 },
+        c1: BnFp6 { c0: a.c1.c0, c1: a.c1.c1, c2: a.c1.c2 },
+    }
+}
+
+priv fn bn_fp12_is_one(a: BnFp12) -> bool {
+    bn_fp6_eq(a.c0, bn_fp6_one()) && bn_fp6_eq(a.c1, bn_fp6_zero())
+}
+
+priv fn bn_fp12_conj(a: BnFp12) -> BnFp12 {
+    BnFp12 {
+        c0: BnFp6 { c0: a.c0.c0, c1: a.c0.c1, c2: a.c0.c2 },
+        c1: bn_fp6_neg(a.c1),
+    }
+}
+
+priv fn bn_fp12_mul(a: BnFp12, b: BnFp12) -> BnFp12 {
+    let v0 = bn_fp6_mul(a.c0, b.c0)
+    let v1 = bn_fp6_mul(a.c1, b.c1)
+    let c0 = bn_fp6_add(v0, bn_fp6_mul_by_v(v1))
+    let c1 = bn_fp6_sub(bn_fp6_sub(bn_fp6_mul(bn_fp6_add(a.c0, a.c1), bn_fp6_add(b.c0, b.c1)), v0), v1)
+    BnFp12 { c0, c1 }
+}
+
+priv fn bn_fp12_sqr(a: BnFp12) -> BnFp12 {
+    let ab = bn_fp6_mul(a.c0, a.c1)
+    let c0 = bn_fp6_sub(
+        bn_fp6_sub(bn_fp6_mul(bn_fp6_add(a.c0, a.c1), bn_fp6_add(a.c0, bn_fp6_mul_by_v(a.c1))), ab),
+        bn_fp6_mul_by_v(ab),
+    )
+    let c1 = bn_fp6_add(ab, ab)
+    BnFp12 { c0, c1 }
+}
+
+priv fn bn_fp12_mul_by_034(f: BnFp12, c0: BnFp2, c3: BnFp2, c4: BnFp2) -> BnFp12 {
+    let a = BnFp6 {
+        c0: bn_fp2_mul(f.c0.c0, c0),
+        c1: bn_fp2_mul(f.c0.c1, c0),
+        c2: bn_fp2_mul(f.c0.c2, c0),
+    }
+    let b = bn_fp6_mul_by_01(f.c1, c3, c4)
+    let e = bn_fp6_mul_by_01(bn_fp6_add(f.c0, f.c1), bn_fp2_add(c0, c3), c4)
+    let out_c1 = bn_fp6_sub(e, bn_fp6_add(a, b))
+    let out_c0 = bn_fp6_add(bn_fp6_mul_by_v(b), a)
+    BnFp12 { c0: out_c0, c1: out_c1 }
+}
+
+priv fn bn_fp12_inv(a: BnFp12) -> Option<BnFp12> {
+    let norm = bn_fp6_sub(bn_fp6_mul(a.c0, a.c0), bn_fp6_mul_by_v(bn_fp6_mul(a.c1, a.c1)))
+    let inv_norm = bn_fp6_inv(norm)?
+    .Some(BnFp12 { c0: bn_fp6_mul(a.c0, inv_norm), c1: bn_fp6_mul(bn_fp6_neg(a.c1), inv_norm) })
+}
+
+priv fn bn_fp12_frobenius(a: BnFp12, power: u64) -> BnFp12 {
+    let c0 = bn_fp6_frobenius(a.c0, power)
+    let c1_raw = bn_fp6_frobenius(a.c1, power)
+    if power == 2 {
+        let k = BN_F12_C1_2_C0
+        let c1 = BnFp6 {
+            c0: bn_fp2_mul_fp(c1_raw.c0, k),
+            c1: bn_fp2_mul_fp(c1_raw.c1, k),
+            c2: bn_fp2_mul_fp(c1_raw.c2, k),
+        }
+        return BnFp12 { c0, c1 }
+    }
+    let k = if power == 1 {
+        BnFp2 { c0: BN_F12_C1_1_C0, c1: BN_F12_C1_1_C1 }
+    } else {
+        BnFp2 { c0: BN_F12_C1_3_C0, c1: BN_F12_C1_3_C1 }
+    }
+    let c1 = BnFp6 {
+        c0: bn_fp2_mul(c1_raw.c0, k),
+        c1: bn_fp2_mul(c1_raw.c1, k),
+        c2: bn_fp2_mul(c1_raw.c2, k),
+    }
+    BnFp12 { c0, c1 }
+}
+
+/// Computes `f^(-X)` for `f` in the cyclotomic subgroup (`X = 4965661367192848881`, positive 63-bit).
+priv fn bn_fp12_exp_by_neg_x(f: BnFp12) -> BnFp12 {
+    let res = bn_fp12_clone(f)
+    // Bit 62 is the MSB of BN_X = 0x44e992b44a6909f1
+    let bit: u64 = 62
+    while bit > 0 {
+        bit -= 1
+        res = bn_fp12_sqr(res)
+        if ((BN_X >> bit) & 1) == 1 {
+            res = bn_fp12_mul(res, f)
+        }
+    }
+    bn_fp12_conj(res)
+}
+
+// ---------- BN254 G1 ----------
+
+priv struct BnG1Aff {
+    x: [u64; 4]
+    y: [u64; 4]
+    inf: bool
+}
+
+priv struct BnG1Jac {
+    x: [u64; 4]
+    y: [u64; 4]
+    z: [u64; 4]
+    inf: bool
+}
+
+priv fn bn_g1_aff_inf() -> BnG1Aff { BnG1Aff { x: U256_ZERO, y: U256_ZERO, inf: true } }
+priv fn bn_g1_jac_inf() -> BnG1Jac { BnG1Jac { x: U256_ZERO, y: BN_Q_R1, z: U256_ZERO, inf: true } }
+
+priv fn bn_g1_neg(p: BnG1Aff) -> BnG1Aff {
+    if p.inf { bn_g1_aff_inf() } else { BnG1Aff { x: p.x, y: bn_fp_neg(p.y), inf: false } }
+}
+
+priv fn bn_g1_from_aff(p: BnG1Aff) -> BnG1Jac {
+    if p.inf { bn_g1_jac_inf() } else { BnG1Jac { x: p.x, y: p.y, z: BN_Q_R1, inf: false } }
+}
+
+priv fn bn_g1_jac_double(p: BnG1Jac) -> BnG1Jac {
+    if p.inf || u256_is_zero(p.y) { return bn_g1_jac_inf() }
+    let a = bn_fp_sqr(p.x)
+    let b = bn_fp_sqr(p.y)
+    let c = bn_fp_sqr(b)
+    let xb = bn_fp_add(p.x, b)
+    let d = bn_fp_dbl(bn_fp_sub(bn_fp_sub(bn_fp_sqr(xb), a), c))
+    let e = bn_fp_add(bn_fp_dbl(a), a)
+    let f = bn_fp_sqr(e)
+    let x3 = bn_fp_sub(f, bn_fp_dbl(d))
+    let c8 = bn_fp_dbl(bn_fp_dbl(bn_fp_dbl(c)))
+    let y3 = bn_fp_sub(bn_fp_mul(e, bn_fp_sub(d, x3)), c8)
+    let z3 = bn_fp_dbl(bn_fp_mul(p.y, p.z))
+    BnG1Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn_g1_jac_add(p: BnG1Jac, q: BnG1Jac) -> BnG1Jac {
+    if p.inf { return BnG1Jac { x: q.x, y: q.y, z: q.z, inf: q.inf } }
+    if q.inf { return BnG1Jac { x: p.x, y: p.y, z: p.z, inf: p.inf } }
+    let z1z1 = bn_fp_sqr(p.z)
+    let z2z2 = bn_fp_sqr(q.z)
+    let u1 = bn_fp_mul(p.x, z2z2)
+    let u2 = bn_fp_mul(q.x, z1z1)
+    let s1 = bn_fp_mul(p.y, bn_fp_mul(q.z, z2z2))
+    let s2 = bn_fp_mul(q.y, bn_fp_mul(p.z, z1z1))
+    let h = bn_fp_sub(u2, u1)
+    let r = bn_fp_sub(s2, s1)
+    if u256_is_zero(h) {
+        if u256_is_zero(r) { return bn_g1_jac_double(p) }
+        return bn_g1_jac_inf()
+    }
+    let hh = bn_fp_sqr(h)
+    let hhh = bn_fp_mul(h, hh)
+    let v = bn_fp_mul(u1, hh)
+    let x3 = bn_fp_sub(bn_fp_sub(bn_fp_sqr(r), hhh), bn_fp_dbl(v))
+    let y3 = bn_fp_sub(bn_fp_mul(r, bn_fp_sub(v, x3)), bn_fp_mul(s1, hhh))
+    let z3 = bn_fp_mul(bn_fp_mul(p.z, q.z), h)
+    BnG1Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn_g1_to_aff(p: BnG1Jac) -> BnG1Aff {
+    if p.inf || u256_is_zero(p.z) { return bn_g1_aff_inf() }
+    let zi = bn_fp_inv(p.z)
+    let zi2 = bn_fp_sqr(zi)
+    let zi3 = bn_fp_mul(zi2, zi)
+    BnG1Aff { x: bn_fp_mul(p.x, zi2), y: bn_fp_mul(p.y, zi3), inf: false }
+}
+
+priv fn bn_g1_mul_scalar(p: BnG1Aff, s: [u64; 4]) -> BnG1Aff {
+    if p.inf || u256_is_zero(s) { return bn_g1_aff_inf() }
+    let base = bn_g1_from_aff(p)
+    let acc = bn_g1_jac_inf()
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let w = s[limb]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            acc = bn_g1_jac_double(acc)
+            if ((w >> bit) & 1) == 1 {
+                acc = bn_g1_jac_add(acc, base)
+            }
+        }
+    }
+    bn_g1_to_aff(acc)
+}
+
+priv fn bn_g1_decode(bytes: [u8], at: u64, le: bool) -> Option<BnG1Aff> {
+    let x = if le { u256_from_le(bytes, at) } else { u256_from_be(bytes, at) }
+    let y = if le { u256_from_le(bytes, at + 32) } else { u256_from_be(bytes, at + 32) }
+    if u256_is_zero(x) && u256_is_zero(y) { return .Some(bn_g1_aff_inf()) }
+    if u256_ge(x, BN_Q) || u256_ge(y, BN_Q) { return .None }
+    let xm = bn_fp_to(x)
+    let ym = bn_fp_to(y)
+    let lhs = bn_fp_sqr(ym)
+    let rhs = bn_fp_add(bn_fp_mul(bn_fp_sqr(xm), xm), BN_G1_B)
+    if !u256_eq(lhs, rhs) { return .None }
+    .Some(BnG1Aff { x: xm, y: ym, inf: false })
+}
+
+priv fn bn_g1_encode(p: BnG1Aff, le: bool) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    if p.inf { return out }
+    let x = bn_fp_from(p.x)
+    let y = bn_fp_from(p.y)
+    if le {
+        u256_store_le(mut out, 0, x)
+        u256_store_le(mut out, 32, y)
+    } else {
+        u256_store_be(mut out, 0, x)
+        u256_store_be(mut out, 32, y)
+    }
+    out
+}
+
+// ---------- BN254 G2 ----------
+
+priv struct BnG2Aff {
+    x: BnFp2
+    y: BnFp2
+    inf: bool
+}
+
+priv struct BnG2Jac {
+    x: BnFp2
+    y: BnFp2
+    z: BnFp2
+    inf: bool
+}
+
+/// Homogeneous projective coordinates for Miller loop line evaluation.
+priv struct BnG2Hom {
+    x: BnFp2
+    y: BnFp2
+    z: BnFp2
+}
+
+priv fn bn_g2_aff_inf() -> BnG2Aff { BnG2Aff { x: BN_FP2_ZERO, y: BN_FP2_ZERO, inf: true } }
+priv fn bn_g2_jac_inf() -> BnG2Jac { BnG2Jac { x: BN_FP2_ZERO, y: BN_FP2_ONE, z: BN_FP2_ZERO, inf: true } }
+
+priv fn bn_g2_neg(p: BnG2Aff) -> BnG2Aff {
+    if p.inf { bn_g2_aff_inf() } else { BnG2Aff { x: p.x, y: bn_fp2_neg(p.y), inf: false } }
+}
+
+priv fn bn_g2_from_aff(p: BnG2Aff) -> BnG2Jac {
+    if p.inf { bn_g2_jac_inf() } else { BnG2Jac { x: p.x, y: p.y, z: BN_FP2_ONE, inf: false } }
+}
+
+priv fn bn_g2_jac_double(p: BnG2Jac) -> BnG2Jac {
+    if p.inf || bn_fp2_is_zero(p.y) { return bn_g2_jac_inf() }
+    let a = bn_fp2_sqr(p.x)
+    let b = bn_fp2_sqr(p.y)
+    let c = bn_fp2_sqr(b)
+    let xb = bn_fp2_add(p.x, b)
+    let d = bn_fp2_dbl(bn_fp2_sub(bn_fp2_sub(bn_fp2_sqr(xb), a), c))
+    let e = bn_fp2_add(bn_fp2_dbl(a), a)
+    let f = bn_fp2_sqr(e)
+    let x3 = bn_fp2_sub(f, bn_fp2_dbl(d))
+    let c8 = bn_fp2_dbl(bn_fp2_dbl(bn_fp2_dbl(c)))
+    let y3 = bn_fp2_sub(bn_fp2_mul(e, bn_fp2_sub(d, x3)), c8)
+    let z3 = bn_fp2_dbl(bn_fp2_mul(p.y, p.z))
+    BnG2Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn_g2_jac_add(p: BnG2Jac, q: BnG2Jac) -> BnG2Jac {
+    if p.inf { return BnG2Jac { x: q.x, y: q.y, z: q.z, inf: q.inf } }
+    if q.inf { return BnG2Jac { x: p.x, y: p.y, z: p.z, inf: p.inf } }
+    let z1z1 = bn_fp2_sqr(p.z)
+    let z2z2 = bn_fp2_sqr(q.z)
+    let u1 = bn_fp2_mul(p.x, z2z2)
+    let u2 = bn_fp2_mul(q.x, z1z1)
+    let s1 = bn_fp2_mul(p.y, bn_fp2_mul(q.z, z2z2))
+    let s2 = bn_fp2_mul(q.y, bn_fp2_mul(p.z, z1z1))
+    let h = bn_fp2_sub(u2, u1)
+    let r = bn_fp2_sub(s2, s1)
+    if bn_fp2_is_zero(h) {
+        if bn_fp2_is_zero(r) { return bn_g2_jac_double(p) }
+        return bn_g2_jac_inf()
+    }
+    let hh = bn_fp2_sqr(h)
+    let hhh = bn_fp2_mul(h, hh)
+    let v = bn_fp2_mul(u1, hh)
+    let x3 = bn_fp2_sub(bn_fp2_sub(bn_fp2_sqr(r), hhh), bn_fp2_dbl(v))
+    let y3 = bn_fp2_sub(bn_fp2_mul(r, bn_fp2_sub(v, x3)), bn_fp2_mul(s1, hhh))
+    let z3 = bn_fp2_mul(bn_fp2_mul(p.z, q.z), h)
+    BnG2Jac { x: x3, y: y3, z: z3, inf: false }
+}
+
+priv fn bn_g2_to_aff(p: BnG2Jac) -> BnG2Aff {
+    if p.inf || bn_fp2_is_zero(p.z) { return bn_g2_aff_inf() }
+    let .Some(zi) = bn_fp2_inv(p.z) else { return bn_g2_aff_inf() }
+    let zi2 = bn_fp2_sqr(zi)
+    let zi3 = bn_fp2_mul(zi2, zi)
+    BnG2Aff { x: bn_fp2_mul(p.x, zi2), y: bn_fp2_mul(p.y, zi3), inf: false }
+}
+
+priv fn bn_g2_mul_scalar(p: BnG2Aff, s: [u64; 4]) -> BnG2Aff {
+    if p.inf || u256_is_zero(s) { return bn_g2_aff_inf() }
+    let base = bn_g2_from_aff(p)
+    let acc = bn_g2_jac_inf()
+    let limb: u64 = 4
+    while limb > 0 {
+        limb -= 1
+        let w = s[limb]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            acc = bn_g2_jac_double(acc)
+            if ((w >> bit) & 1) == 1 {
+                acc = bn_g2_jac_add(acc, base)
+            }
+        }
+    }
+    bn_g2_to_aff(acc)
+}
+
+/// Untwist-Frobenius-twist endomorphism `psi(Q)` on `E'(Fp2)`.
+priv fn bn_g2_psi(q: BnG2Aff) -> BnG2Aff {
+    if q.inf { return bn_g2_aff_inf() }
+    let tx = BnFp2 { c0: BN_TWIST_Q_X_C0, c1: BN_TWIST_Q_X_C1 }
+    let ty = BnFp2 { c0: BN_TWIST_Q_Y_C0, c1: BN_TWIST_Q_Y_C1 }
+    BnG2Aff {
+        x: bn_fp2_mul(bn_fp2_conj(q.x), tx),
+        y: bn_fp2_mul(bn_fp2_conj(q.y), ty),
+        inf: false,
+    }
+}
+
+/// Fast G2 subgroup check (eprint 2022/352 sec 4.3, matching `ark-bn254`): `[6x^2]Q == psi(Q)`.
+priv fn bn_g2_in_subgroup(q: BnG2Aff) -> bool {
+    if q.inf { return true }
+    let lhs = bn_g2_mul_scalar(q, BN_SIX_X_SQUARED)
+    let rhs = bn_g2_psi(q)
+    lhs.inf == rhs.inf && lhs.x == rhs.x && lhs.y == rhs.y
+}
+
+priv fn bn_g2_decode(bytes: [u8], at: u64, le: bool, check_subgroup: bool) -> Option<BnG2Aff> {
+    let x0: [u64; 4] = U256_ZERO
+    let x1: [u64; 4] = U256_ZERO
+    let y0: [u64; 4] = U256_ZERO
+    let y1: [u64; 4] = U256_ZERO
+    if le {
+        x0 = u256_from_le(bytes, at)
+        x1 = u256_from_le(bytes, at + 32)
+        y0 = u256_from_le(bytes, at + 64)
+        y1 = u256_from_le(bytes, at + 96)
+    } else {
+        // EIP-197 / Agave BE layout: [x.c1_be, x.c0_be, y.c1_be, y.c0_be]
+        x1 = u256_from_be(bytes, at)
+        x0 = u256_from_be(bytes, at + 32)
+        y1 = u256_from_be(bytes, at + 64)
+        y0 = u256_from_be(bytes, at + 96)
+    }
+    if u256_is_zero(x0) && u256_is_zero(x1) && u256_is_zero(y0) && u256_is_zero(y1) {
+        return .Some(bn_g2_aff_inf())
+    }
+    if u256_ge(x0, BN_Q) || u256_ge(x1, BN_Q) || u256_ge(y0, BN_Q) || u256_ge(y1, BN_Q) {
+        return .None
+    }
+    let xm = BnFp2 { c0: bn_fp_to(x0), c1: bn_fp_to(x1) }
+    let ym = BnFp2 { c0: bn_fp_to(y0), c1: bn_fp_to(y1) }
+    let lhs = bn_fp2_sqr(ym)
+    let rhs = bn_fp2_add(bn_fp2_mul(bn_fp2_sqr(xm), xm), BN_G2_B)
+    if lhs != rhs { return .None }
+    let pt = BnG2Aff { x: xm, y: ym, inf: false }
+    if check_subgroup && !bn_g2_in_subgroup(pt) { return .None }
+    .Some(pt)
+}
+
+priv fn bn_g2_encode(p: BnG2Aff, le: bool) -> [u8; 128] {
+    let out: [u8; 128] = [0u8; 128]
+    if p.inf { return out }
+    let x0 = bn_fp_from(p.x.c0)
+    let x1 = bn_fp_from(p.x.c1)
+    let y0 = bn_fp_from(p.y.c0)
+    let y1 = bn_fp_from(p.y.c1)
+    if le {
+        u256_store_le(mut out, 0, x0)
+        u256_store_le(mut out, 32, x1)
+        u256_store_le(mut out, 64, y0)
+        u256_store_le(mut out, 96, y1)
+    } else {
+        u256_store_be(mut out, 0, x1)
+        u256_store_be(mut out, 32, x0)
+        u256_store_be(mut out, 64, y1)
+        u256_store_be(mut out, 96, y0)
+    }
+    out
+}
+
+// ---------- BN254 Optimal Ate Pairing ----------
+
+/// Doubling step for BN254 D-twist Miller loop (exact `ark-ec` `G2HomProjective::double_in_place`).
+priv fn bn_line_double(mut r: BnG2Hom) -> (BnFp2, BnFp2, BnFp2) {
+    let a = bn_fp2_mul_fp(bn_fp2_mul(r.x, r.y), BN_Q_TWO_INV)
+    let b = bn_fp2_sqr(r.y)
+    let c = bn_fp2_sqr(r.z)
+    let c3 = bn_fp2_add(bn_fp2_dbl(c), c)
+    let e = bn_fp2_mul(BN_G2_B, c3)
+    let f = bn_fp2_add(bn_fp2_dbl(e), e)
+    let g = bn_fp2_mul_fp(bn_fp2_add(b, f), BN_Q_TWO_INV)
+    let h = bn_fp2_sub(bn_fp2_sqr(bn_fp2_add(r.y, r.z)), bn_fp2_add(b, c))
+    let i = bn_fp2_sub(e, b)
+    let j = bn_fp2_sqr(r.x)
+    let e_sq = bn_fp2_sqr(e)
+
+    r.x = bn_fp2_mul(a, bn_fp2_sub(b, f))
+    r.y = bn_fp2_sub(bn_fp2_sqr(g), bn_fp2_add(bn_fp2_dbl(e_sq), e_sq))
+    r.z = bn_fp2_mul(b, h)
+
+    (bn_fp2_neg(h), bn_fp2_add(bn_fp2_dbl(j), j), i)
+}
+
+/// Addition step for BN254 D-twist Miller loop (exact `ark-ec` `G2HomProjective::add_in_place`).
+priv fn bn_line_add(mut r: BnG2Hom, q: BnG2Aff) -> (BnFp2, BnFp2, BnFp2) {
+    let theta = bn_fp2_sub(r.y, bn_fp2_mul(q.y, r.z))
+    let lambda = bn_fp2_sub(r.x, bn_fp2_mul(q.x, r.z))
+    let c = bn_fp2_sqr(theta)
+    let d = bn_fp2_sqr(lambda)
+    let e = bn_fp2_mul(lambda, d)
+    let f = bn_fp2_mul(r.z, c)
+    let g = bn_fp2_mul(r.x, d)
+    let h = bn_fp2_sub(bn_fp2_add(e, f), bn_fp2_dbl(g))
+
+    r.x = bn_fp2_mul(lambda, h)
+    r.y = bn_fp2_sub(bn_fp2_mul(theta, bn_fp2_sub(g, h)), bn_fp2_mul(e, r.y))
+    r.z = bn_fp2_mul(r.z, e)
+    let j = bn_fp2_sub(bn_fp2_mul(theta, q.x), bn_fp2_mul(lambda, q.y))
+
+    (lambda, bn_fp2_neg(theta), j)
+}
+
+priv fn bn_ell(f: BnFp12, c0: BnFp2, c1: BnFp2, c2: BnFp2, p: BnG1Aff) -> BnFp12 {
+    bn_fp12_mul_by_034(f, bn_fp2_mul_fp(c0, p.y), bn_fp2_mul_fp(c1, p.x), c2)
+}
+
+priv fn bn_final_exponentiation(f: BnFp12) -> Option<BnFp12> {
+    // Easy part: f^((q^6 - 1)(q^2 + 1))
+    let f1 = bn_fp12_conj(f)
+    let f2 = bn_fp12_inv(f)?
+    let r = bn_fp12_mul(f1, f2)
+    let r_f2 = bn_fp12_frobenius(r, 2)
+    let r = bn_fp12_mul(r_f2, r)
+
+    // Hard part: Fuentes-Castaneda et al. (exact `ark-ec` `Bn::final_exponentiation`)
+    let y0 = bn_fp12_exp_by_neg_x(r)
+    let y1 = bn_fp12_sqr(y0)
+    let y2 = bn_fp12_sqr(y1)
+    let y3 = bn_fp12_mul(y2, y1)
+    let y4 = bn_fp12_exp_by_neg_x(y3)
+    let y5 = bn_fp12_sqr(y4)
+    let y6 = bn_fp12_exp_by_neg_x(y5)
+    let y3_inv = bn_fp12_conj(y3)
+    let y6_inv = bn_fp12_conj(y6)
+    let y7 = bn_fp12_mul(y6_inv, y4)
+    let y8 = bn_fp12_mul(y7, y3_inv)
+    let y9 = bn_fp12_mul(y8, y1)
+    let y10 = bn_fp12_mul(y8, y4)
+    let y11 = bn_fp12_mul(y10, r)
+    let y12 = bn_fp12_frobenius(y9, 1)
+    let y13 = bn_fp12_mul(y12, y11)
+    let y8_f2 = bn_fp12_frobenius(y8, 2)
+    let y14 = bn_fp12_mul(y8_f2, y13)
+    let r_inv = bn_fp12_conj(r)
+    let y15 = bn_fp12_frobenius(bn_fp12_mul(r_inv, y9), 3)
+    .Some(bn_fp12_mul(y15, y14))
+}
+
+priv fn alt_bn128_g1_add_inner(input: [u8], sub: bool, le: bool) -> Option<[u8; 64]> {
+    if le {
+        if input.len() != 128 { return .None }
+    } else if input.len() > 128 {
+        return .None
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    for i in 0..input.len() { buf[i] = input[i] }
+    let p = bn_g1_decode(buf, 0, le)?
+    let q = bn_g1_decode(buf, 64, le)?
+    let q_eff = if sub { bn_g1_neg(q) } else { q }
+    let sum = bn_g1_to_aff(bn_g1_jac_add(bn_g1_from_aff(p), bn_g1_from_aff(q_eff)))
+    .Some(bn_g1_encode(sum, le))
+}
+
+/// Public BN254 `G1_ADD`.
+/// In BE mode accepts `input.len() <= 128` (zero-padded on right); in LE mode requires exact 128 bytes.
+pub fn alt_bn128_g1_add(input: [u8], le: bool) -> Option<[u8; 64]> {
+    alt_bn128_g1_add_inner(input, false, le)
+}
+
+/// Public BN254 `G1_SUB` (`P - Q`).
+/// In BE mode accepts `input.len() <= 128` (zero-padded on right); in LE mode requires exact 128 bytes.
+pub fn alt_bn128_g1_sub(input: [u8], le: bool) -> Option<[u8; 64]> {
+    alt_bn128_g1_add_inner(input, true, le)
+}
+
+/// Public BN254 `G1_MUL`.
+/// In BE mode accepts `input.len() <= 96` (zero-padded on right); in LE mode requires exact 96 bytes.
+pub fn alt_bn128_g1_mul(input: [u8], le: bool) -> Option<[u8; 64]> {
+    if le {
+        if input.len() != 96 { return .None }
+    } else if input.len() > 96 {
+        return .None
+    }
+    let buf: [u8; 96] = [0u8; 96]
+    for i in 0..input.len() { buf[i] = input[i] }
+    let p = bn_g1_decode(buf, 0, le)?
+    let s = if le { u256_from_le(buf, 64) } else { u256_from_be(buf, 64) }
+    let prod = bn_g1_mul_scalar(p, s)
+    .Some(bn_g1_encode(prod, le))
+}
+
+priv fn alt_bn128_g2_add_inner(input: [u8], sub: bool, le: bool) -> Option<[u8; 128]> {
+    if input.len() != 256 { return .None }
+    let p = bn_g2_decode(input, 0, le, true)?
+    let q = bn_g2_decode(input, 128, le, true)?
+    let q_eff = if sub { bn_g2_neg(q) } else { q }
+    let sum = bn_g2_to_aff(bn_g2_jac_add(bn_g2_from_aff(p), bn_g2_from_aff(q_eff)))
+    .Some(bn_g2_encode(sum, le))
+}
+
+/// Public BN254 `G2_ADD` (exact 256-byte input).
+pub fn alt_bn128_g2_add(input: [u8], le: bool) -> Option<[u8; 128]> {
+    alt_bn128_g2_add_inner(input, false, le)
+}
+
+/// Public BN254 `G2_SUB` (`P - Q`, exact 256-byte input).
+pub fn alt_bn128_g2_sub(input: [u8], le: bool) -> Option<[u8; 128]> {
+    alt_bn128_g2_add_inner(input, true, le)
+}
+
+/// Public BN254 `G2_MUL` (exact 160-byte input).
+pub fn alt_bn128_g2_mul(input: [u8], le: bool) -> Option<[u8; 128]> {
+    if input.len() != 160 { return .None }
+    let p = bn_g2_decode(input, 0, le, true)?
+    let s = if le { u256_from_le(input, 128) } else { u256_from_be(input, 128) }
+    let prod = bn_g2_mul_scalar(p, s)
+    .Some(bn_g2_encode(prod, le))
+}
+
+/// Public BN254 multi-pairing check (`input.len()` must be a multiple of 192).
+/// Returns 32-byte BE (or LE) encoding of `1` if product of pairings equals 1, else `0`.
+pub fn alt_bn128_pairing(input: [u8], le: bool) -> Option<[u8; 32]> {
+    if input.len() % 192 != 0 { return .None }
+    let count = input.len() / 192
+    let ps: Vec<BnG1Aff> = Vec.with_capacity<BnG1Aff>(count)
+    let qs: Vec<BnG2Aff> = Vec.with_capacity<BnG2Aff>(count)
+    let neg_qs: Vec<BnG2Aff> = Vec.with_capacity<BnG2Aff>(count)
+    let rs: Vec<BnG2Hom> = Vec.with_capacity<BnG2Hom>(count)
+
+    for i in 0..count {
+        let off = i * 192
+        let g1 = bn_g1_decode(input, off, le)?
+        let g2 = bn_g2_decode(input, off + 64, le, true)?
+        if !g1.inf && !g2.inf {
+            let nq = bn_g2_neg(g2)
+            let hom = BnG2Hom { x: g2.x, y: g2.y, z: BN_FP2_ONE }
+            ps.push(move g1)
+            qs.push(move g2)
+            neg_qs.push(move nq)
+            rs.push(move hom)
+        }
+    }
+
+    let ok = true
+    if ps.len() > 0 {
+        let f = bn_fp12_one()
+        let k: u64 = 64
+        while k > 0 {
+            k -= 1
+            if k != 63 { f = bn_fp12_sqr(f) }
+            for j in 0..ps.len() {
+                let (c0, c1, c2) = bn_line_double(mut rs[j])
+                f = bn_ell(f, c0, c1, c2, ps[j])
+            }
+            let bit = BN_ATE_LOOP_COUNT[k]
+            if bit == 1 {
+                for j in 0..ps.len() {
+                    let (c0, c1, c2) = bn_line_add(mut rs[j], qs[j])
+                    f = bn_ell(f, c0, c1, c2, ps[j])
+                }
+            } else if bit == -1 {
+                for j in 0..ps.len() {
+                    let (c0, c1, c2) = bn_line_add(mut rs[j], neg_qs[j])
+                    f = bn_ell(f, c0, c1, c2, ps[j])
+                }
+            }
+        }
+        // Final Frobenius-twist line evaluations
+        for j in 0..ps.len() {
+            let q1 = bn_g2_psi(qs[j])
+            let (c0, c1, c2) = bn_line_add(mut rs[j], q1)
+            f = bn_ell(f, c0, c1, c2, ps[j])
+            let q2 = bn_g2_neg(bn_g2_psi(q1))
+            let (d0, d1, d2) = bn_line_add(mut rs[j], q2)
+            f = bn_ell(f, d0, d1, d2, ps[j])
+        }
+        let .Some(final_val) = bn_final_exponentiation(f) else { return .None }
+        ok = bn_fp12_is_one(final_val)
+    }
+
+    let out: [u8; 32] = [0u8; 32]
+    if ok {
+        if le { out[0] = 1 } else { out[31] = 1 }
+    }
+    .Some(out)
+}
+
+// ---------- BN254 Compression & Decompression ----------
+
+priv fn all_zero(b: [u8]) -> bool {
+    for x in b { if x != 0 { return false } }
+    true
+}
+
+/// Compresses a 64-byte BN254 G1 point to 32 bytes with flag `0x80` if `y > (q-1)/2` (all-zero infinity -> all-zero).
+pub fn alt_bn128_g1_compress(input: [u8], le: bool) -> Option<[u8; 32]> {
+    if input.len() != 64 { return .None }
+    if all_zero(input) { return .Some([0u8; 32]) }
+    let x = if le { u256_from_le(input, 0) } else { u256_from_be(input, 0) }
+    let y = if le { u256_from_le(input, 32) } else { u256_from_be(input, 32) }
+    if u256_ge(x, BN_Q) || u256_ge(y, BN_Q) { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    if le {
+        u256_store_le(mut out, 0, x)
+        if u256_gt(y, BN_Q_HALF) { out[31] = out[31] | 0x80 }
+    } else {
+        u256_store_be(mut out, 0, x)
+        if u256_gt(y, BN_Q_HALF) { out[0] = out[0] | 0x80 }
+    }
+    .Some(out)
+}
+
+/// Decompresses a 32-byte BN254 G1 point to 64 bytes (`0x80` = negative y, `0x40` = infinity, `0xC0` = invalid).
+pub fn alt_bn128_g1_decompress(input: [u8], le: bool) -> Option<[u8; 64]> {
+    if input.len() != 32 { return .None }
+    if all_zero(input) { return .Some([0u8; 64]) }
+    let buf: [u8; 32] = [0u8; 32]
+    for i in 0..32 { buf[i] = input[i] }
+    let flag_idx: u64 = if le { 31 } else { 0 }
+    let flags = buf[flag_idx] & 0xc0
+    if flags == 0xc0 { return .None }
+    buf[flag_idx] = buf[flag_idx] & 0x3f
+    let x = if le { u256_from_le(buf, 0) } else { u256_from_be(buf, 0) }
+    if u256_ge(x, BN_Q) { return .None }
+    if flags == 0x40 { return .Some([0u8; 64]) }
+    let xm = bn_fp_to(x)
+    let rhs = bn_fp_add(bn_fp_mul(bn_fp_sqr(xm), xm), BN_G1_B)
+    let ym_raw = bn_fp_sqrt(rhs)?
+    let y_std = bn_fp_from(ym_raw)
+    let want_neg = flags == 0x80
+    let ym = if u256_gt(y_std, BN_Q_HALF) != want_neg { bn_fp_neg(ym_raw) } else { ym_raw }
+    .Some(bn_g1_encode(BnG1Aff { x: xm, y: ym, inf: false }, le))
+}
+
+/// Compresses a 128-byte BN254 G2 point to 64 bytes with flag `0x80` if `y > -y` lexicographically.
+pub fn alt_bn128_g2_compress(input: [u8], le: bool) -> Option<[u8; 64]> {
+    if input.len() != 128 { return .None }
+    if all_zero(input) { return .Some([0u8; 64]) }
+    let x0: [u64; 4] = U256_ZERO
+    let x1: [u64; 4] = U256_ZERO
+    let y0: [u64; 4] = U256_ZERO
+    let y1: [u64; 4] = U256_ZERO
+    if le {
+        x0 = u256_from_le(input, 0)
+        x1 = u256_from_le(input, 32)
+        y0 = u256_from_le(input, 64)
+        y1 = u256_from_le(input, 96)
+    } else {
+        x1 = u256_from_be(input, 0)
+        x0 = u256_from_be(input, 32)
+        y1 = u256_from_be(input, 64)
+        y0 = u256_from_be(input, 96)
+    }
+    if u256_ge(x0, BN_Q) || u256_ge(x1, BN_Q) || u256_ge(y0, BN_Q) || u256_ge(y1, BN_Q) {
+        return .None
+    }
+    let y_neg = if !u256_is_zero(y1) { u256_gt(y1, BN_Q_HALF) } else { u256_gt(y0, BN_Q_HALF) }
+    let out: [u8; 64] = [0u8; 64]
+    if le {
+        u256_store_le(mut out, 0, x0)
+        u256_store_le(mut out, 32, x1)
+        if y_neg { out[63] = out[63] | 0x80 }
+    } else {
+        u256_store_be(mut out, 0, x1)
+        u256_store_be(mut out, 32, x0)
+        if y_neg { out[0] = out[0] | 0x80 }
+    }
+    .Some(out)
+}
+
+/// Decompresses a 64-byte BN254 G2 point to 128 bytes (`0x80` = negative y, `0x40` = infinity, `0xC0` = invalid).
+pub fn alt_bn128_g2_decompress(input: [u8], le: bool) -> Option<[u8; 128]> {
+    if input.len() != 64 { return .None }
+    if all_zero(input) { return .Some([0u8; 128]) }
+    let buf: [u8; 64] = [0u8; 64]
+    for i in 0..64 { buf[i] = input[i] }
+    let flag_idx: u64 = if le { 63 } else { 0 }
+    let flags = buf[flag_idx] & 0xc0
+    if flags == 0xc0 { return .None }
+    buf[flag_idx] = buf[flag_idx] & 0x3f
+    let x0 = if le { u256_from_le(buf, 0) } else { u256_from_be(buf, 32) }
+    let x1 = if le { u256_from_le(buf, 32) } else { u256_from_be(buf, 0) }
+    if u256_ge(x0, BN_Q) || u256_ge(x1, BN_Q) { return .None }
+    if flags == 0x40 { return .Some([0u8; 128]) }
+    let xm = BnFp2 { c0: bn_fp_to(x0), c1: bn_fp_to(x1) }
+    let rhs = bn_fp2_add(bn_fp2_mul(bn_fp2_sqr(xm), xm), BN_G2_B)
+    let ym_raw = bn_fp2_sqrt(rhs)?
+    let want_neg = flags == 0x80
+    let ym = if bn_fp2_is_neg(ym_raw) != want_neg { bn_fp2_neg(ym_raw) } else { ym_raw }
+    .Some(bn_g2_encode(BnG2Aff { x: xm, y: ym, inf: false }, le))
+}
+
+// ============================================================================
+// Section 4: BN254 Poseidon Hash (`sol_poseidon`, Circomlib / `light-poseidon`)
+// ============================================================================
+
+@inline(always)
+priv fn bn_fr_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mod_add(a, b, BN_R) }
+@inline(always)
+priv fn bn_fr_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { mont_mul(a, b, BN_R, BN_R_INV) }
+@inline(always)
+priv fn bn_fr_sqr(a: [u64; 4]) -> [u64; 4] { mont_mul(a, a, BN_R, BN_R_INV) }
+@inline(always)
+priv fn bn_fr_to(a: [u64; 4]) -> [u64; 4] { mont_mul(a, BN_R_R2, BN_R, BN_R_INV) }
+@inline(always)
+priv fn bn_fr_from(a: [u64; 4]) -> [u64; 4] { mont_mul(a, U256_ONE, BN_R, BN_R_INV) }
+
+priv fn bn_fr_inv(a: [u64; 4]) -> [u64; 4] {
+    if u256_is_zero(a) { return U256_ZERO }
+    mont_pow(a, BN_R_M2, BN_R, BN_R_INV, BN_R_R1)
+}
+
+@inline(always)
+priv fn bn_fr_sbox5(x: [u64; 4]) -> [u64; 4] {
+    let x2 = bn_fr_sqr(x)
+    let x4 = bn_fr_sqr(x2)
+    bn_fr_mul(x4, x)
+}
+
+priv const POSEIDON_FULL_ROUNDS: u64 = 8
+priv const POSEIDON_PARTIAL_ROUNDS: [u64; 12] = [56, 57, 56, 60, 60, 63, 64, 63, 60, 66, 60, 65]
+priv const POSEIDON_MDS_X_OFF: [u64; 12] = [0, 1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 66]
+priv const POSEIDON_MDS_Y_OFF: [u64; 12] = [0, 2, 5, 9, 14, 20, 27, 35, 44, 54, 65, 77]
+
+/// Cauchy MDS generator vectors `x_1..x_{t-1}` (`x_0 = 0`) and `y_0..y_{t-1}` in Montgomery form mod `BN_R`
+/// for widths `t = 2..=13`, reproducing `light-poseidon` / `solana-poseidon` `bn254_x5` bit-for-bit.
+priv const POSEIDON_MDS_X: [[u64; 4]; 78] = [
+    [0xd5bc377e88cdec7d, 0xd05456e0dbaed77f, 0x78c80e944dcdb290, 0x16e3c1a2f04036b0],
+    [0xe6e0a6baf96fe3c6, 0x0d217151554046ea, 0xbf0c0dfc42c1f20a, 0x1d3e04fdd7d72052],
+    [0x6ec165852eae4c47, 0xde37d73df931b03c, 0xaec705b7ab1ce8ed, 0x1e3f01e42b20a503],
+    [0x4ab85c07f51fee39, 0x2ace239cab6c05c5, 0x1dc8dc11672e61ca, 0x2cf12e0c8ca040f3],
+    [0xcbc25f68b891a7aa, 0xd53a32dff8ee01e9, 0x6c8667f5741f4628, 0x2145601b19c37798],
+    [0x5fae085f31864839, 0x43d4c47dbca65374, 0xe08ffa429014ce7f, 0x011c5f42b813cb3f],
+    [0x7fbc1febaf8001dc, 0xbd2306888a88f1a3, 0x1ce590ce31bb73a7, 0x2997c5034334b138],
+    [0xcdaa9038c13f3ef2, 0x0713b3157dc6378c, 0x0bb56245ae95f8cb, 0x2825609536f6d46b],
+    [0xdef009fb2854f508, 0x8bad6d921543c32a, 0x9266bd36b436618e, 0x2f2c3d8030920485],
+    [0x07d7aabe68b70733, 0x8832829ff19604d1, 0x240fcbbdc1a422cf, 0x29ce4097da427eac],
+    [0x90191a1ca6aae56a, 0xfa584f71e60f3ab1, 0x9fcfe24d181fb175, 0x30088a66e906ba00],
+    [0x4932a0bb14a3343e, 0xf1e1233cf1574b4c, 0xb274f566ef3476de, 0x277247ded6eda2e5],
+    [0x7a0b8cfde371917a, 0x64c1247c615a68c1, 0x2920a02f13a6102a, 0x2109f1ff25d65121],
+    [0xd14b861a70d3f7bf, 0xa0085b2b7bd616d8, 0x30268e54664ba258, 0x0ff096bc9c4f1b8c],
+    [0xce4f8ead4afd44ed, 0x65bc15e28dc19d0b, 0x907c1df460ebece7, 0x1f8b6692f7fda1d3],
+    [0x185a021da918d34c, 0x967b55c812a1e7fb, 0xebdcd3d3bf55a17d, 0x2d26244ae5bbc655],
+    [0xf78a5964cb652b3d, 0x1d76e1f8ddf9538c, 0xcde296f5e66722e3, 0x0cb56360860db78b],
+    [0xc9ca4fb0f99fe1af, 0x43630322914ce4f0, 0x1a70ccb558944447, 0x23742fccef2b633e],
+    [0x9658cdc56c96376d, 0xfa3007072d27aa11, 0x447b57cacefd0e82, 0x2870fe273ad5dc1d],
+    [0x9b1aedc9034ff8a6, 0x1b14068bd1029182, 0x22181bd27b2ccd67, 0x0b3588d7f249521b],
+    [0x897ae8b1f71a2930, 0xe3b712ac836f4649, 0x99f67ea7c10f404f, 0x2653d8fcb0da339c],
+    [0xe3a9e583c9695faf, 0x645306b036754a1d, 0x4bd2018852c71e02, 0x041dfa458753548c],
+    [0x175c3a392e07608e, 0xd32b5be2753a8ee0, 0x97501b8a111efe39, 0x0c0f314a47d4ce62],
+    [0xead5714b84a07131, 0xec007263e09232f2, 0x05fa78bf1d7f9325, 0x0644aa8b201c8886],
+    [0x1274ffc495eed06d, 0x303f126569c95b2a, 0xc35be1b637a8e146, 0x1ea6aa716b9bdba1],
+    [0x801731351787a181, 0xbfb1cd337893466d, 0x1151aea4c0230e83, 0x1d58fbc60e4246c0],
+    [0xf99dce02d020169c, 0xdb0cdda851ea2052, 0x5a8345b32eab0b23, 0x270d75d86a9666ab],
+    [0xf95bbbefe9ab083e, 0x862f014400bbefd2, 0x92db2f911e64ce14, 0x0fe75c65b74f0338],
+    [0x271ff438f5a28e13, 0xb494cc475618b5a9, 0x8d35369bc53c685c, 0x259de2e4e0281a04],
+    [0x85cd744963b56833, 0xb94987e0e187791a, 0x2b0d7083b84578f6, 0x030ac03d98498876],
+    [0xab4cdaa8fe95af97, 0x9ad276dc9634f353, 0x6f6b34398c6427b2, 0x174dad7cd6eada71],
+    [0x6e7bfcf3a18c24e9, 0x4c3adf4fb611bfae, 0x38624c8c94149642, 0x2e5aa7cbc67b5a96],
+    [0x575fb3366a268b7f, 0xe1ab1e9ba933be04, 0xae7ad3a126b16e17, 0x22b0b10630128f28],
+    [0x6b2edbb508576b1f, 0xb64c034505e8d995, 0x051eb996989ae066, 0x1bda135ffe9efbf1],
+    [0x59ed2fa0f0e467a7, 0xe50f85b8eeb46dcb, 0x515dea25c12cd4da, 0x21fa84d9f238d091],
+    [0x467edd9c55bb3111, 0xf51c5245f09d2ced, 0xd229db44cea85ea9, 0x1e51aaa878ec6ded],
+    [0x34b92b8d44be66cc, 0xdf60e62dd018995d, 0xbd854927d0353fe3, 0x19d56ccaf18a9820],
+    [0xda97f4d6ecf71d92, 0x402527216424665e, 0x8abd09349a451814, 0x09f027d9175e6e58],
+    [0xcf39988dca4a1920, 0x63755d8c187f7c40, 0xc16dea211f290bee, 0x15a3e8a7cbc0b1d5],
+    [0x7ab5d23cac36510f, 0x3e6740652595fdf2, 0xcba27fdd170d399b, 0x2f75cfe92c11235a],
+    [0x91903b0697651769, 0x97a70eeb201dfe65, 0x6defbef22005c35e, 0x039f7a41135cdb3d],
+    [0x812dc3c7a4a8d991, 0x743f7a3746e3fe6a, 0xc115d2f55cd956f8, 0x1de45e04154dbcff],
+    [0x9e6eaf63607b98ed, 0xee89dbdcb3513776, 0x67e51060b9504c1f, 0x0e6704a2fdcb65f6],
+    [0x79bd3a34a1578d88, 0xb88a63b8164ed1f1, 0xbb842a27e0540710, 0x15698eb42a4ec4c1],
+    [0xcc2c0cad54ad49fb, 0x4c8187a6be479bb1, 0x61a78aafa5071247, 0x01dd6e14a3f9e731],
+    [0xa8f698e769b512b3, 0x72715bfe0fdb7392, 0x4712bba22b1a026b, 0x2a91c7c9baa634d4],
+    [0x5bcd8f26b60feda6, 0x0a90ff9b5ae68272, 0x75ec26f6de2b637b, 0x0ad3055cc3459bbe],
+    [0x4393b10c231a6931, 0xfada65e30b3f136c, 0xf143ca461bc30384, 0x29dc2ffaac4f40cb],
+    [0x412dd1b4e3f942c9, 0xfa20143f8e2fcf9a, 0x0f8d4d153b383d19, 0x11e0a0451c43cac1],
+    [0x58b8e52477ab36bb, 0x9b482ba048e8170d, 0x00924b350b9b1e01, 0x07040f483ddd6631],
+    [0x12dc04fac3918a0f, 0xb37145d635f4a284, 0x8f45fac6311447bc, 0x2b134a9244dd16cc],
+    [0x79bbca89529212d6, 0x721383d6f42b200a, 0xd121c4705134f70e, 0x0f68493fa07d8f06],
+    [0x248c7ce198ae84be, 0x20ee336fc61af19c, 0x81c5b6cf482fab1f, 0x004a5a31cee65761],
+    [0x0a4ff9b8a6183bc5, 0xdea3a454037e7698, 0x6a9a25c175942f66, 0x2df56b49e26a0f36],
+    [0x11766bd644163e0d, 0x74219ea862992964, 0xa7174d6221c5be6b, 0x2affeb495058b7dd],
+    [0x28b4340dba170c62, 0xba9a36b8fa4292d0, 0xf4d2bf06cda34305, 0x0dec078e423dfcdc],
+    [0xfa839bfc7159e2dc, 0x1c605b3213013e8d, 0xe93aef439fd3d4c7, 0x2a7861278f5cac38],
+    [0xc73755963b2767df, 0x602802ea378249c5, 0x471d16a075d8c09d, 0x1a900da7d364687b],
+    [0xfbe1bc4971e239ee, 0x05d7003b4aa295e5, 0x2e0439a8de988131, 0x0e1a162f303a8acd],
+    [0x7b10d8338fe39371, 0x36b8fde9619fd207, 0xa3de64c4535e5de3, 0x27b0bcc47e8c8bc0],
+    [0x5a47f5d0270ee497, 0x61ad1be45e0a7f38, 0xae9970dcd2fc97cd, 0x179bbc8173c23dd9],
+    [0xa79f9c78854b6cc8, 0x543be3a231f28c85, 0x929795494d5f3341, 0x1bcb70be4d145a84],
+    [0x250fe184ce61ddc0, 0xb8cfb0de749d3e10, 0x7ba9ec65b5ed7fa1, 0x1a162e834367aeb6],
+    [0x3bd6f9710ae65984, 0x5431841707e67efd, 0xe14e44b672e7a667, 0x0d9b4a486b8954fe],
+    [0x3cacab806c52764b, 0x569bb7f6daa05758, 0xc941e2dffe85318c, 0x2efb2a8da47d2303],
+    [0x6654887addd668ef, 0x67f4cdbb37590a06, 0x8a08aac12a22909b, 0x1575e3d30a3599e4],
+    [0xca75dd315a59dac7, 0x6665c6c32d277313, 0xf083f9904de67552, 0x1bcb471f3a01c94e],
+    [0x38daa699952470b3, 0x194fb96258408279, 0x57e4841b209cfdb6, 0x2ec93278a73e32b3],
+    [0x8527d515bdfa5aa3, 0x9e5c9413837ce016, 0xaba911ee71ba409a, 0x0835e5bc211577ac],
+    [0xfae9496c28307757, 0x92f9590907404e6f, 0xad3a70b87e18b353, 0x0eef8e7a80a70115],
+    [0xa372724f5d29ebca, 0x4e7bdf91e4a5b31e, 0x5685da5b90efe92a, 0x27740f3bf20f7911],
+    [0x5bb8a1b5c62051e5, 0x60c2244827b2aa95, 0x4f4c6dead6bec7d0, 0x29ed1c5afa97e233],
+    [0x37458a4a74de4bc5, 0xb228f77dfa87b4d3, 0xbe21382de05598ce, 0x090d9b1af5042719],
+    [0xc0d3b3d3b1fc1ce7, 0xbbdce2d43d9ee1a5, 0xd168728e382526c6, 0x2ab8e847aa05af6e],
+    [0x5501281ef75542b3, 0xa5316a8c61ed7477, 0x4ca914043328e9e2, 0x26ebbdfe97602f77],
+    [0x979273dd64ffe970, 0x3ecc7f7fe8dbb451, 0x2dbfc78e92e22cb6, 0x06046553615cb140],
+    [0x301eeabb62b4f97d, 0x44afef8f28f115e8, 0x736e4245be2e6fe2, 0x09155ef7fdc09fe3],
+    [0x9e7bf74cdd447515, 0xadb2aa6a6cf4351e, 0xd9cae5ac351a226d, 0x185e41f9c46e3cc5],
+]
+
+priv const POSEIDON_MDS_Y: [[u64; 4]; 90] = [
+    [0x19a6845383cecc51, 0x5f3cb8784be6cf17, 0xcc26f2f710406884, 0x1a2ec48ea1ee06e5],
+    [0x740c1e4df36b6826, 0x2c68d1f392484d7b, 0xa28518390950b30b, 0x144ada8f7b767d91],
+    [0xd9dad87a3f725ceb, 0x3c224f188f1724f4, 0x851e79d7a22dec06, 0x0413ac9cda3312f0],
+    [0xf00cb2161d3dbf7a, 0xbafa93548368e168, 0xed32eeb987aa6b7a, 0x1424df254131fbe4],
+    [0xd13518700782b38e, 0x20872d09ef0ea4f5, 0x443e89b6a87850c0, 0x1753b94a412d00dc],
+    [0x8690ff7f6ce35810, 0x2c40d77813e35fef, 0x2f7ede7b3e639948, 0x1fd140bd4100722a],
+    [0x751ce4ed77188180, 0x2ff2239e37080f28, 0xe68f1735e41a80a7, 0x26b459b6fcf181fb],
+    [0xbce0b5ead2d19f93, 0xe1bc7976c7900fb3, 0xc654f8301ab67375, 0x0172a8fd2c914936],
+    [0xe7821ec9552eb220, 0xfdbdd726f4e0c338, 0x8e717d208611da0c, 0x22f161e990f42f6d],
+    [0x290b2e9114bb0c0a, 0xaf51e608587e707b, 0xba7e7b4b63c6194b, 0x0fa55b9c2fd07d1c],
+    [0x65b3da8ece161c8d, 0x740eb871cdbb1d67, 0xaaadc416b9b879fc, 0x1be25b260a705f4e],
+    [0x27105ee46b9f8a5b, 0x9c6f4ba39eaf4b84, 0xb01152e594575e07, 0x02100dfed6013fda],
+    [0x60f14486e26a8a59, 0xd0d84bbb10093334, 0x3c9b5168dceac4ca, 0x02af04f23518d599],
+    [0x6a9f70c4b7b68330, 0x4b2871f69c385921, 0x658e115f1fd5557a, 0x16715cd3a9f69f52],
+    [0x3f5692631ca53996, 0xfb1ce5d9817767c3, 0xc0c3f0cea9a978f3, 0x165db7b823336447],
+    [0xb902d7d744b1b83c, 0xe6f1b08d56ada4ff, 0x69af7a32f184762a, 0x12f9aacf471db5e2],
+    [0xab065d7cd5839762, 0x1d69183168912315, 0xe129ab3df9235872, 0x1410a63623f13359],
+    [0xa0aa285919e9066d, 0xf254a73d13af413b, 0x43208d39aa4944eb, 0x0e50fc0e92062df8],
+    [0xe5a9294e665644a7, 0x754f989b0a331810, 0x0f41ea0155e6a938, 0x0e3258ac4834806e],
+    [0x63e1eeca15bbc007, 0xa1468183523e3f3f, 0x849fbe8e687ba7cc, 0x272637b6117fbc93],
+    [0x0923b07c91195666, 0x6cc1534d315ca759, 0x097a453df26dc171, 0x28deb82fa675f522],
+    [0x9b7402a888df84ce, 0x5e17fbe2ec35cff4, 0x199e0e7f9979d017, 0x24dffd29bcc95cbc],
+    [0x8e68d0c0e16613f9, 0x251ad484097c0934, 0xf53ce453861cdaeb, 0x184846120491a3a2],
+    [0x6ce65c0824c3d620, 0xa50221ff4cd92cea, 0xf0db58beaf17c21f, 0x22b1d767ad2a6950],
+    [0x2dd08847a3c61366, 0xca1039545fa9978b, 0xebb5ab0b9cdead8b, 0x27e42513c08306a3],
+    [0x317ffee22f9efbb3, 0xea6a324e2d216eb9, 0x4f7820e0dcd956a3, 0x1cf17df278b41706],
+    [0xf18da9bdd0b15ed6, 0xdc4aa5186eab30f7, 0xdf5dbbeb6143857d, 0x0151838d8385eaf3],
+    [0xee30fd6e0f29b91b, 0xc61a1ebf33388813, 0xbe08d5fe1a2515bd, 0x19c0a84dbd77e652],
+    [0x16553a933e6cb0d9, 0x9f5498640b4db490, 0x295769ade6c930dc, 0x2fc9c5f749cb5075],
+    [0x452f0134cd10368a, 0x58cfa9efae47275f, 0xbcd8a66f9c92e914, 0x28c0a7777f8c09d7],
+    [0xe58490f6d9299f3a, 0x4f895c5bc054204b, 0xaaca3db95f67eb8f, 0x0039086d296d722d],
+    [0x71d7b573270cbb4a, 0x24ae0a8af8282bb7, 0x89b0edf4d4e9f091, 0x2adf29d63a1a9c19],
+    [0xc093e6e52db8ef93, 0x3fd81a93cbae8d28, 0xc162ee6f4ee7733c, 0x1eb9245b8e17fc81],
+    [0x573bdfb98215298a, 0x0284703380bbd5e6, 0x35ed0e625c7eb224, 0x206f9bc59dc7ce94],
+    [0x1be47e24247dce8e, 0x107824cf7e1d5250, 0x22997c37186bbf1c, 0x1e76e8d7afedf12e],
+    [0xecda39c7c2feadc1, 0x87ea7e8fbe207f01, 0xbfd88d89a5e299f8, 0x118dd4cb51a15291],
+    [0xc48092260bbfe72f, 0x6561a4f2414dffa8, 0x4b88a89ffc682cea, 0x072343d5676bbb2d],
+    [0x34b30393ba8abe1c, 0x441da4d2c53f4b13, 0xf8cefc430d577452, 0x10b760de9bcf4f0a],
+    [0x45df181f9f430d20, 0xb4473c75f072d553, 0xfefad36500c33847, 0x19d5e518d6df45d5],
+    [0xa25be58451c14488, 0x51251200369e4b2a, 0x75ab46afa2e0f1f3, 0x226c2756c81283a1],
+    [0xe20c561449718d8b, 0x01798a03f1674b02, 0x30ee78f23ccd6651, 0x0cf88852482f17f7],
+    [0x14186914229cb289, 0x1b3ddf61bd9ddf51, 0x4b4209264ae894a8, 0x2cade27716458ac8],
+    [0x4b92f6ffaff7dd19, 0x05401c9a8225e450, 0xb795f9c65f4deac3, 0x1058abb2d3fd2dd7],
+    [0x7cbffd75ddee07f2, 0x68e2b701f502cda9, 0x0dbac6f73a6b5a1c, 0x10f1c76e72cb168b],
+    [0xaf84fd88535c1681, 0x20e75b293d28381f, 0x5eaf7f54edb122d1, 0x08ac1811c4e7ca99],
+    [0x277c29c203f9393e, 0x448ae3757d2ba469, 0xb4c8f65b05492b7b, 0x1d0274fcfede45be],
+    [0x6642bcf5f680f922, 0xef6de985e0927fbe, 0x390301837973c691, 0x130ef56dc8612ffa],
+    [0x405aa31b14a8ad25, 0xe31fca7232d404b0, 0xd70a7946e828a674, 0x25d868a33e963e4d],
+    [0x3fbdf65c59524ee0, 0x4a1821f99e169805, 0xd3d951c9815dc383, 0x2ba90ad9e87b8dae],
+    [0xc952b3423551f2e7, 0x1e77378a9b130d23, 0xe000a10ceff7f874, 0x077b48fff0330d8b],
+    [0x0395193427e75760, 0x9eb1d1977e2b52f0, 0x670ab89c467c07e8, 0x01d6e1e922fbebd8],
+    [0x236d72613336afe9, 0x9f0a0f92c5afafaf, 0x84ac6b715069a83f, 0x11a418542a04a0ce],
+    [0x29a2c575255ea895, 0x61b0d01dd7fbb9a2, 0x5204fa440495757d, 0x17b684640a39ce63],
+    [0xfbf4e0ad8104d8db, 0x00150f6bebddc64e, 0x8af9ff662094bc34, 0x27d3dd24c4232303],
+    [0xb9d448c99f61d5c5, 0x4b9ed2a3d5813900, 0x4d72ffa570a96ce0, 0x1d8a45a988beaed1],
+    [0x074082cecb80676e, 0x79c756e4ee034f90, 0x593f09aeeaeaaf4f, 0x2ed951eb54a1f068],
+    [0xf07e6a6bb9f557cc, 0x52b79c406f3555db, 0x720af1e7221dc790, 0x0ec0446de36cd8a8],
+    [0xa40772da78163a5d, 0xf4ca6fce1640cc50, 0xe9c7126345405d04, 0x2b7e878878c43fd2],
+    [0x540b5ac229488415, 0xb8379eb689775bca, 0xbb4d2b75e4dc1191, 0x2ca4447c81c2d030],
+    [0x721d811cc779d2aa, 0x07b78886ea6a2622, 0x0126760658cf10d8, 0x1b1d4c82ef6e93f7],
+    [0x12f1a7d3b2db2659, 0xc7cada2a16489cbe, 0x5b901aa66a290e7a, 0x13a937fc83901249],
+    [0x347c0e00ec7297ac, 0x4d54c9e7a9ac4632, 0xdf449f358aa139bd, 0x1d86b303d89a7202],
+    [0x40fb1f76bc916e05, 0x7244a1602f00889a, 0xf564fa65c95c0b66, 0x1cad4bb0978f993a],
+    [0x9372687cca8f76eb, 0x6b721f01aa8ffe1f, 0xa087b8727256aa2c, 0x1ccd6edbeb29d6d6],
+    [0xcf3a99fd912bb527, 0x47db2a38698a847b, 0x5bf0f50659dfabf5, 0x07a7beb403f27e27],
+    [0x1adc1ef068de33ba, 0x993dc4454006abb7, 0x5cd6f21ea9cc43c1, 0x2f08b9498da94ed3],
+    [0x574570232a7f2e69, 0x171eeb1da8b02eca, 0x208c2d92f186e984, 0x17a2d70187db8191],
+    [0x9948d97738b43372, 0x6aa7b68c56dcc6b8, 0x421ce90a1eb66479, 0x28b18776856ecf99],
+    [0x5bb0c163d9229f1b, 0x9c7128a9367b0a29, 0xc4301d81af67a135, 0x0006e8997131cab7],
+    [0x7f2381abfd24363a, 0x46df30b26daaa4d8, 0xf433498394616181, 0x2e76829b0f6a60fd],
+    [0xa8bb94ef0c2dc268, 0xc28b761b3a518480, 0x63b8b8a5c4af6013, 0x0e60572e6f30d7a9],
+    [0xc5b77314873b5dae, 0xa172431b921ba3fd, 0xfd2b298bc01c2dad, 0x27801b51059c77aa],
+    [0xeb0bab8ab94fb7d6, 0x7d3cd054431bb22f, 0x6d09e82f0dce9be5, 0x0c15004402c6afe1],
+    [0x3179d8310b7d2290, 0x366e454cbc26386b, 0xc38442a19b03877e, 0x1c2e46262e3dbbcd],
+    [0x9105c1ff319f92d6, 0x8742712f64007304, 0xecf821f9a9a18543, 0x18edea2659d893d4],
+    [0xab8b852bb5ef9efb, 0x7c619e4d7f33ea85, 0xf093cbdfccc47794, 0x280e0247d89f848a],
+    [0xf0c305baee18f90e, 0x5442e0463a47dd05, 0x385471763e098886, 0x14723c0a2832de71],
+    [0x79c85ff7f30e7b97, 0x4e8686ae3a74dc23, 0x40a6059d8b66cd66, 0x06a448d1e8af431e],
+    [0xb6522f76721f507b, 0x49997ed62ab0549f, 0x45552bc4a261bf30, 0x0ccbfc55071dd5ec],
+    [0x492bd4c843318c2f, 0x4ce09470a7e6fe61, 0x28d397dc9a59a310, 0x2e0b06a4ff40a815],
+    [0x140e788f7a7008bd, 0x7ee42b2b5c751fd5, 0x76a8ebe4917094d6, 0x1eb12344958042ae],
+    [0x4e6b55f3a9d3d246, 0x015c45ff71519b2f, 0x8619aa807994b547, 0x1417a16566b6eda3],
+    [0xd782bc91a2273039, 0x824b5f173ad284c3, 0x35d4e9b4ed58ba5c, 0x0d9df4ab1f22cbe7],
+    [0x4c917aced71f5297, 0x199c9ff6adb4868e, 0x21971eeb22adf640, 0x03ca1cc64b8ef955],
+    [0x62eec601b9b5c9fa, 0xafad6a1b1f3efaf0, 0x8ef5da4ee012dd1e, 0x1b393bc52817617d],
+    [0x643361db4132b570, 0x2a14313ccb78826a, 0xb0775788b70112ef, 0x07b0c35e0a1bc4f4],
+    [0x52c4f5a38c6f6eb6, 0x899c320bb417616c, 0xc13e91ac67c1c94b, 0x029f811538c0b522],
+    [0x35c926f368cb744b, 0xb7c0d04cdf7b0371, 0xd9d9861a2acd636d, 0x04cd3898b7a54af6],
+    [0xb4d72aec46a09ea7, 0x69f249d6696ed793, 0x11a926b6892fbd14, 0x2e7dab4e9617e5e8],
+    [0xc0e520b2644c3886, 0x80529d8ca29a3577, 0xd8ad23c3d4d7ee8f, 0x0ea7ba2f5867f13e],
+]
+
+/// 80-bit Grain LFSR packed into `(lo, hi)` (16 bytes, Copy) for exact Poseidon round constant generation.
+@derive(Copy)
+priv struct PoseidonGrain {
+    lo: u64
+    hi: u64
+}
+
+priv fn grain_push(mut g: PoseidonGrain, mut pos: u64, val: u64, nbits: u64) {
+    let i = nbits
+    while i > 0 {
+        i -= 1
+        if ((val >> i) & 1) == 1 {
+            if pos < 64 { g.lo = g.lo | (1u64 << pos) } else { g.hi = g.hi | (1u64 << (pos - 64)) }
+        }
+        pos += 1
+    }
+}
+
+@inline(always)
+priv fn grain_raw_bit(mut g: PoseidonGrain) -> u64 {
+    let b = ((g.lo >> 62) ^ (g.lo >> 51) ^ (g.lo >> 38) ^ (g.lo >> 23) ^ (g.lo >> 13) ^ g.lo) & 1
+    g.lo = (g.lo >> 1) | ((g.hi & 1) << 63)
+    g.hi = ((g.hi >> 1) | (b << 15)) & 0xffff
+    b
+}
+
+@inline(always)
+priv fn grain_bit(mut g: PoseidonGrain) -> u64 {
+    while true {
+        let b1 = grain_raw_bit(mut g)
+        let b2 = grain_raw_bit(mut g)
+        if b1 == 1 { return b2 }
+    }
+    0
+}
+
+priv fn grain_init(t: u64, rf: u64, rp: u64) -> PoseidonGrain {
+    let g = PoseidonGrain { lo: 0, hi: 0 }
+    let pos: u64 = 0
+    grain_push(mut g, mut pos, 1, 2)
+    grain_push(mut g, mut pos, 0, 4)
+    grain_push(mut g, mut pos, 254, 12)
+    grain_push(mut g, mut pos, t, 12)
+    grain_push(mut g, mut pos, rf, 10)
+    grain_push(mut g, mut pos, rp, 10)
+    for _ in 0..30 { grain_push(mut g, mut pos, 1, 1) }
+    for _ in 0..160 { let _ = grain_raw_bit(mut g) }
+    g
+}
+
+priv fn grain_next_fr_mont(mut g: PoseidonGrain) -> [u64; 4] {
+    while true {
+        let w3: u64 = 0
+        for _ in 0..62 { w3 = (w3 << 1) | grain_bit(mut g) }
+        let w2: u64 = 0
+        for _ in 0..64 { w2 = (w2 << 1) | grain_bit(mut g) }
+        let w1: u64 = 0
+        for _ in 0..64 { w1 = (w1 << 1) | grain_bit(mut g) }
+        let w0: u64 = 0
+        for _ in 0..64 { w0 = (w0 << 1) | grain_bit(mut g) }
+        let v = [w0, w1, w2, w3]
+        if !u256_ge(v, BN_R) { return bn_fr_to(v) }
+    }
+    U256_ZERO
+}
+
+/// Builds the `t x t` Cauchy MDS matrix in Montgomery form mod `BN_R` using a single Montgomery batch inversion.
+priv fn poseidon_build_mds(nr_inputs: u64) -> Vec<[u64; 4]> {
+    let idx = nr_inputs - 1
+    let t = nr_inputs + 1
+    let xo = POSEIDON_MDS_X_OFF[idx]
+    let yo = POSEIDON_MDS_Y_OFF[idx]
+    let total = t * t
+    let denoms = Vec.with_capacity<[u64; 4]>(total)
+    for i in 0..t {
+        let xi = if i == 0 { U256_ZERO } else { POSEIDON_MDS_X[xo + i - 1] }
+        for j in 0..t {
+            denoms.push(bn_fr_add(xi, POSEIDON_MDS_Y[yo + j]))
+        }
+    }
+    // Montgomery batch inversion: prefix products, 1 inversion, backward sweep
+    let prefix = Vec.with_capacity<[u64; 4]>(total)
+    let acc = BN_R_R1
+    for i in 0..total {
+        acc = bn_fr_mul(acc, denoms[i])
+        prefix.push(acc)
+    }
+    let inv_all = bn_fr_inv(acc)
+    let mds = Vec.filled<[u64; 4]>(total, U256_ZERO)
+    let k = total
+    while k > 0 {
+        k -= 1
+        let prev = if k == 0 { BN_R_R1 } else { prefix[k - 1] }
+        mds[k] = bn_fr_mul(inv_all, prev)
+        inv_all = bn_fr_mul(inv_all, denoms[k])
+    }
+    mds
+}
+
+/// Computes the BN254 Poseidon hash (Circomlib / Agave `Parameters::Bn254X5`) over 1..=12 inputs of 32 bytes each.
+/// Returns `None` if `inputs.len()` is outside `1..=12`, any input length != 32, or any decoded scalar >= `BN_R`.
+pub fn poseidon_hash(inputs: [Vec<u8>], little_endian: bool) -> Option<[u8; 32]> {
+    let n = inputs.len()
+    if n == 0 || n > 12 { return .None }
+    let t = n + 1
+    let state = Vec.with_capacity<[u64; 4]>(t)
+    state.push(U256_ZERO) // domain tag = 0 (Circom convention)
+    for i in 0..n {
+        if inputs[i].len() != 32 { return .None }
+        let v = if little_endian { u256_from_le(inputs[i], 0) } else { u256_from_be(inputs[i], 0) }
+        if u256_ge(v, BN_R) { return .None }
+        state.push(bn_fr_to(v))
+    }
+
+    let rf = POSEIDON_FULL_ROUNDS
+    let rp = POSEIDON_PARTIAL_ROUNDS[n - 1]
+    let total_rounds = rf + rp
+    let half = rf / 2
+    let g = grain_init(t, rf, rp)
+    let mds = poseidon_build_mds(n)
+    let next_state = Vec.filled<[u64; 4]>(t, U256_ZERO)
+
+    for r in 0..total_rounds {
+        for i in 0..t {
+            state[i] = bn_fr_add(state[i], grain_next_fr_mont(mut g))
+        }
+        if r < half || r >= half + rp {
+            for i in 0..t { state[i] = bn_fr_sbox5(state[i]) }
+        } else {
+            state[0] = bn_fr_sbox5(state[0])
+        }
+        for i in 0..t {
+            let acc = U256_ZERO
+            let row = i * t
+            for j in 0..t {
+                acc = bn_fr_add(acc, bn_fr_mul(mds[row + j], state[j]))
+            }
+            next_state[i] = acc
+        }
+        for i in 0..t { state[i] = next_state[i] }
+    }
+
+    let digest = bn_fr_from(state[0])
+    let out: [u8; 32] = [0u8; 32]
+    if little_endian { u256_store_le(mut out, 0, digest) } else { u256_store_be(mut out, 0, digest) }
+    .Some(out)
+}

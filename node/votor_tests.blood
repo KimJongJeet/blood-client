@@ -1,0 +1,582 @@
+/// Unit tests for pure-Blood BLS12-381 cryptography (`bls12381.blood`) and
+/// Solana Alpenglow Votor (SIMD-0326) certificate verification (`votor.blood`).
+namespace bloodclient
+
+priv fn test_hex_nibble(c: u8) -> u8 {
+    if c >= 0x30u8 && c <= 0x39u8 { c - 0x30u8 }
+    else if c >= 0x61u8 && c <= 0x66u8 { 10u8 + (c - 0x61u8) }
+    else { 10u8 + (c - 0x41u8) }
+}
+
+priv fn test_hex_to_48(hex: [u8]) -> [u8; 48] requires hex.len == 96 {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0u64..48 {
+        out[i] = (test_hex_nibble(hex[2 * i]) << 4) | test_hex_nibble(hex[2 * i + 1])
+    }
+    out
+}
+
+priv fn test_hex_to_96(hex: [u8]) -> [u8; 96] requires hex.len == 192 {
+    let out: [u8; 96] = [0u8; 96]
+    for i in 0u64..96 {
+        out[i] = (test_hex_nibble(hex[2 * i]) << 4) | test_hex_nibble(hex[2 * i + 1])
+    }
+    out
+}
+
+priv fn test_validator_sk(id: u64) -> BlsScalar {
+    let h = std.crypto.Sha256.new()
+    h.update(b"votor-test-validator-sk:")
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0, id)
+    h.update(buf)
+    let digest = h.finish()
+    bls_scalar_from_be_bytes_mod_r(digest)
+}
+
+priv fn test_aggregate_sign(
+    sks: [BlsScalar],
+    indices: [u64],
+    epoch: u64,
+    kind: VotorCertKind,
+    slot: u64,
+    block_hash: [u8; 32],
+) -> [u8; 96] {
+    let msg = votor_signing_message(epoch, kind, slot, block_hash)
+    let hm = bls_hash_to_g2(msg)
+    let agg_sig = bls_g2_infinity()
+    for i in 0..indices.len() {
+        let sig_i = bls_g2_mul_scalar(hm, sks[indices[i]])
+        agg_sig = bls_g2_add(agg_sig, sig_i)
+    }
+    bls_g2_compress(agg_sig)
+}
+
+// ============================================================================
+// 1. BLS12-381 Field Identities (Fp, Fp2, Fp6, Fp12)
+// ============================================================================
+
+test "bls12381 Fp field arithmetic, inversion, sqrt, and canonical encoding" {
+    let z = bls_fp_zero()
+    let one = bls_fp_one()
+    let a = bls_fp_from_u64(0x123456789abcdef0u64)
+    let b = bls_fp_from_u64(0xfedcba9876543211u64)
+    let c = bls_fp_from_u64(42u64)
+
+    // Additive and multiplicative identities & distributivity
+    assert bls_fp_add(a, z) == a
+    assert bls_fp_mul(a, one) == a
+    assert bls_fp_sub(a, a) == z
+    assert bls_fp_add(a, bls_fp_neg(a)) == z
+    assert bls_fp_mul(a, bls_fp_add(b, c)) == bls_fp_add(bls_fp_mul(a, b), bls_fp_mul(a, c))
+
+    // Multiplicative inverse: a * a^(-1) == 1
+    let .Some(a_inv) = bls_fp_inv(a) else { assert false; return }
+    assert bls_fp_mul(a, a_inv) == one
+    assert bls_fp_inv(z) is .None
+
+    // Square root roundtrip
+    let a_sq = bls_fp_sq(a)
+    let .Some(root) = bls_fp_sqrt(a_sq) else { assert false; return }
+    assert root == a || root == bls_fp_neg(a)
+    // -1 is a non-square in Fp since p == 3 (mod 4)
+    assert bls_fp_sqrt(bls_fp_neg(one)) is .None
+
+    // Canonical 48B big-endian encoding roundtrip & modulus rejection
+    let enc = bls_fp_to_be_bytes(a)
+    let .Some(dec) = bls_fp_from_be_bytes(enc) else { assert false; return }
+    assert dec == a
+    let bad_p = test_hex_to_48(b"1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab")
+    assert bls_fp_from_be_bytes(bad_p) is .None
+}
+
+test "bls12381 Fp2 and Fp12 tower identities, Frobenius, and cyclotomic squaring" {
+    let a = bls_fp2_new(bls_fp_from_u64(7), bls_fp_from_u64(13))
+    let b = bls_fp2_new(bls_fp_from_u64(19), bls_fp_from_u64(29))
+    // u^2 == -1
+    let u = bls_fp2_new(bls_fp_zero(), bls_fp_one())
+    assert bls_fp2_eq(bls_fp2_sq(u), bls_fp2_new(bls_fp_neg(bls_fp_one()), bls_fp_zero()))
+
+    // Fp2 inverse and sqrt
+    let .Some(a_inv) = bls_fp2_inv(a) else { assert false; return }
+    assert bls_fp2_eq(bls_fp2_mul(a, a_inv), bls_fp2_one())
+    let a_sq = bls_fp2_sq(a)
+    let .Some(a_rt) = bls_fp2_sqrt(a_sq) else { assert false; return }
+    assert bls_fp2_eq(a_rt, a) || bls_fp2_eq(a_rt, bls_fp2_neg(a))
+    assert bls_fp2_eq(bls_fp2_mul(a, b), bls_fp2_mul(b, a))
+
+    // Fp12 inverse, conjugate, Frobenius^12 == identity, and cyclotomic squaring
+    let f = BlsFp12 {
+        c0: BlsFp6 {
+            c0: bls_fp2_new(bls_fp_from_u64(1), bls_fp_from_u64(2))
+            c1: bls_fp2_new(bls_fp_from_u64(3), bls_fp_from_u64(4))
+            c2: bls_fp2_new(bls_fp_from_u64(5), bls_fp_from_u64(6))
+        }
+        c1: BlsFp6 {
+            c0: bls_fp2_new(bls_fp_from_u64(7), bls_fp_from_u64(8))
+            c1: bls_fp2_new(bls_fp_from_u64(9), bls_fp_from_u64(10))
+            c2: bls_fp2_new(bls_fp_from_u64(11), bls_fp_from_u64(12))
+        }
+    }
+    let .Some(f_inv) = bls_fp12_inv(f) else { assert false; return }
+    assert bls_fp12_is_one(bls_fp12_mul(f, f_inv))
+
+    // Frobenius applied 12 times returns to f; applied 6 times equals conjugate on easy part
+    let cur = BlsFp12 {
+        c0: BlsFp6 {
+            c0: bls_fp2_new(f.c0.c0.c0, f.c0.c0.c1)
+            c1: bls_fp2_new(f.c0.c1.c0, f.c0.c1.c1)
+            c2: bls_fp2_new(f.c0.c2.c0, f.c0.c2.c1)
+        }
+        c1: BlsFp6 {
+            c0: bls_fp2_new(f.c1.c0.c0, f.c1.c0.c1)
+            c1: bls_fp2_new(f.c1.c1.c0, f.c1.c1.c1)
+            c2: bls_fp2_new(f.c1.c2.c0, f.c1.c2.c1)
+        }
+    }
+    for _ in 0u64..12 { cur = bls_fp12_frobenius_p(cur) }
+    assert bls_fp12_eq(cur, f)
+
+    // Project f into cyclotomic subgroup G_phi6 and verify Granger-Scott cyclotomic squaring == full sq
+    let t0 = bls_fp12_mul(bls_fp12_conjugate(f), f_inv)
+    let cyc = bls_fp12_mul(bls_fp12_frobenius_p(bls_fp12_frobenius_p(t0)), t0)
+    assert bls_fp12_is_one(bls_fp12_mul(cyc, bls_fp12_conjugate(cyc)))
+    assert bls_fp12_eq(bls_fp12_cyclotomic_sq(cyc), bls_fp12_sq(cyc))
+}
+
+// ============================================================================
+// 2. G1 & G2 Compression Roundtrips, Subgroup Checks & RFC 9380 Vector
+// ============================================================================
+
+test "bls12381 G1 and G2 generator compression roundtrip and strict subgroup rejection" {
+    let g1 = bls_g1_generator()
+    let g1_bytes = bls_g1_compress(g1)
+    let exp_g1 = test_hex_to_48(b"97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb")
+    assert g1_bytes == exp_g1
+    let .Some(g1_dec) = bls_g1_decompress(g1_bytes) else { assert false; return }
+    assert bls_g1_eq(g1_dec, g1)
+    assert bls_g1_in_subgroup(g1_dec)
+
+    // Infinity roundtrip & malformed infinity flag rejection
+    let g1_inf_bytes = bls_g1_compress(bls_g1_infinity())
+    assert g1_inf_bytes[0] == 0xc0u8
+    let .Some(g1_inf_dec) = bls_g1_decompress(g1_inf_bytes) else { assert false; return }
+    assert bls_g1_is_infinity(g1_inf_dec)
+    let bad_inf = g1_inf_bytes
+    bad_inf[0] = 0xe0u8 // I=1 with S=1 is illegal
+    assert bls_g1_decompress(bad_inf) is .None
+    let bad_inf2 = g1_inf_bytes
+    bad_inf2[47] = 1u8 // I=1 with non-zero payload is illegal
+    assert bls_g1_decompress(bad_inf2) is .None
+
+    // Reject a curve point on E1(Fp) NOT in prime-order subgroup G1: x = 1, y^2 = 5? Try x = 0 -> y = 2!
+    // (0, 2) is on y^2 = x^3 + 4 and has order 3 (cofactor 3-torsion, NOT in G1!)
+    let torsion3 = BlsG1 { x: bls_fp_zero(), y: bls_fp_from_u64(2), z: bls_fp_one() }
+    assert !bls_g1_in_subgroup(torsion3)
+    let torsion3_bytes = bls_g1_compress(torsion3)
+    assert bls_g1_decompress(torsion3_bytes) is .None
+
+    // G2 generator compression roundtrip
+    let g2 = bls_g2_generator()
+    let g2_bytes = bls_g2_compress(g2)
+    let exp_g2 = test_hex_to_96(b"93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8")
+    assert g2_bytes == exp_g2
+    let .Some(g2_dec) = bls_g2_decompress(g2_bytes) else { assert false; return }
+    assert bls_g2_eq(g2_dec, g2)
+    assert bls_g2_in_subgroup(g2_dec)
+
+    // Group arithmetic sanity: 5*G1 == 2*G1 + 3*G1 and 5*G2 == 2*G2 + 3*G2
+    assert bls_g1_eq(bls_g1_mul_u64(g1, 5), bls_g1_add(bls_g1_mul_u64(g1, 2), bls_g1_mul_u64(g1, 3)))
+    assert bls_g2_eq(bls_g2_mul_u64(g2, 5), bls_g2_add(bls_g2_mul_u64(g2, 2), bls_g2_mul_u64(g2, 3)))
+
+    // Reject a curve point on E2(Fp2) OUTSIDE prime-order subgroup G2 (cofactor point)
+    let found_cofactor_g2 = false
+    for k in 1u64..16 {
+        let x2 = bls_fp2_new(bls_fp_from_u64(k), bls_fp_one())
+        let rhs2 = bls_fp2_add(bls_fp2_mul(bls_fp2_sq(x2), x2), bls_fp2_new(bls_fp_from_u64(4), bls_fp_from_u64(4)))
+        match bls_fp2_sqrt(rhs2) {
+            .Some(y2) => {
+                let raw_g2 = BlsG2 { x: move x2, y: move y2, z: bls_fp2_one() }
+                assert !bls_g2_in_subgroup(raw_g2)
+                let raw_g2_bytes = bls_g2_compress(raw_g2)
+                assert bls_g2_decompress(raw_g2_bytes) is .None
+                found_cofactor_g2 = true
+                break
+            },
+            .None => (),
+        }
+    }
+    assert found_cofactor_g2
+}
+
+test "bls12381 RFC 9380 Appendix J.10.1 hash_to_g2 exact vectors (empty, abc, hex16)" {
+    let dst = b"QUUX-V01-CS02-with-BLS12381G2_XMD:SHA-256_SSWU_RO_"
+    let pt_empty = bls_hash_to_g2_with_dst(b"", dst)
+    assert bls_g2_in_subgroup(pt_empty)
+    assert bls_g2_compress(pt_empty) == test_hex_to_96(b"a5cb8437535e20ecffaef7752baddf98034139c38452458baeefab379ba13dff5bf5dd71b72418717047f5b0f37da03d0141ebfbdca40eb85b87142e130ab689c673cf60f1a3e98d69335266f30d9b8d4ac44c1038e9dcdd5393faf5c41fb78a")
+
+    let pt_abc = bls_hash_to_g2_with_dst(b"abc", dst)
+    assert bls_g2_in_subgroup(pt_abc)
+    assert bls_g2_compress(pt_abc) == test_hex_to_96(b"939cddbccdc5e91b9623efd38c49f81a6f83f175e80b06fc374de9eb4b41dfe4ca3a230ed250fbe3a2acf73a41177fd802c2d18e033b960562aae3cab37a27ce00d80ccd5ba4b7fe0e7a210245129dbec7780ccc7954725f4168aff2787776e6")
+
+    let pt_hex16 = bls_hash_to_g2_with_dst(b"abcdef0123456789", dst)
+    assert bls_g2_in_subgroup(pt_hex16)
+    assert bls_g2_compress(pt_hex16) == test_hex_to_96(b"990d119345b94fbd15497bcba94ecf7db2cbfd1e1fe7da034d26cbba169fb3968288b3fafb265f9ebd380512a71c3f2c121982811d2491fde9ba7ed31ef9ca474f0e1501297f68c298e9f4c0028add35aea8bb83d53c08cfc007c1e005723cd0")
+}
+
+// ============================================================================
+// 3. Optimal Ate Pairing Bilinearity & BLS PoP / Aggregate Verification
+// ============================================================================
+
+test "bls12381 pairing bilinearity e(a*G1, b*G2) == e(b*G1, a*G2) == e(G1, G2)^(a*b)" {
+    let g1 = bls_g1_generator()
+    let g2 = bls_g2_generator()
+    let a: u64 = 1234567u64
+    let b: u64 = 89101112u64
+    let ab = bls_scalar_mul(bls_scalar_from_u64(a), bls_scalar_from_u64(b))
+
+    let e_gen = bls_pairing(g1, g2)
+    assert !bls_fp12_is_one(e_gen)
+
+    let a_g1 = bls_g1_mul_u64(g1, a)
+    let b_g1 = bls_g1_mul_u64(g1, b)
+    let a_g2 = bls_g2_mul_u64(g2, a)
+    let b_g2 = bls_g2_mul_u64(g2, b)
+
+    let e_ab = bls_pairing(a_g1, b_g2)
+    let e_ba = bls_pairing(b_g1, a_g2)
+    let e_pow = bls_fp12_pow_scalar(e_gen, ab)
+
+    assert bls_fp12_eq(e_ab, e_ba)
+    assert bls_fp12_eq(e_ab, e_pow)
+
+    // Single-final-exp multi-pairing check: e(a*G1, b*G2) * e(-G1, (a*b)*G2) == 1
+    let ab_g2 = bls_g2_mul_scalar(g2, ab)
+    assert bls_pairing_product_is_one(a_g1, b_g2, bls_g1_neg(g1), ab_g2)
+}
+
+test "bls12381 PoP, multi-validator aggregate G1-pk/G2-sig, and min-sig G2-pk/G1-sig helpers" {
+    let sk1 = test_validator_sk(1)
+    let sk2 = test_validator_sk(2)
+    let sk3 = test_validator_sk(3)
+
+    let pk1 = bls_sk_to_pk_g1(sk1)
+    let pk2 = bls_sk_to_pk_g1(sk2)
+    let pk3 = bls_sk_to_pk_g1(sk3)
+    let pk1_b = bls_g1_compress(pk1)
+    let pk2_b = bls_g1_compress(pk2)
+    let pk3_b = bls_g1_compress(pk3)
+
+    // Proof-of-Possession valid & tampered rejection
+    let pop1 = bls_g2_compress(bls_sign_pop_g2(sk1, pk1_b))
+    assert bls_verify_pop(pk1_b, pop1)
+    assert !bls_verify_pop(pk2_b, pop1)
+
+    // Multi-validator aggregate BLS signature over common message
+    let msg = b"solana-alpenglow-votor-block-420"
+    let s1 = bls_sign_g2(sk1, msg)
+    let s2 = bls_sign_g2(sk2, msg)
+    let s3 = bls_sign_g2(sk3, msg)
+    let agg_sig = bls_g2_add(bls_g2_add(s1, s2), s3)
+    let agg_sig_b = bls_g2_compress(agg_sig)
+
+    let pks: Vec<[u8; 48]> = [pk1_b, pk2_b, pk3_b]
+    assert bls_verify_aggregate_bytes(pks, msg, agg_sig_b)
+    // Wrong message rejected
+    assert !bls_verify_aggregate_bytes(pks, b"solana-alpenglow-votor-block-421", agg_sig_b)
+    // Missing one signer pubkey rejected
+    let partial_pks: Vec<[u8; 48]> = [pk1_b, pk2_b]
+    assert !bls_verify_aggregate_bytes(partial_pks, msg, agg_sig_b)
+
+    // Min-sig helper (96B G2 pubkey, 48B G1 signature)
+    let pk_g2_b = bls_g2_compress(bls_sk_to_pk_g2(sk1))
+    let hm_g1 = bls_g1_mul_u64(bls_g1_generator(), 777)
+    let sig_g1_b = bls_g1_compress(bls_sign_g1_point(sk1, hm_g1))
+    assert bls_verify_g1_sig_bytes(pk_g2_b, hm_g1, sig_g1_b)
+    let wrong_hm_g1 = bls_g1_mul_u64(bls_g1_generator(), 778)
+    assert !bls_verify_g1_sig_bytes(pk_g2_b, wrong_hm_g1, sig_g1_b)
+}
+
+// ============================================================================
+// 4. Alpenglow Votor (SIMD-0326) Thresholds, Slow/Fast Finality & Tampering
+// ============================================================================
+
+test "votor FastFinalization enforces exact 80% pass vs 79% reject and advances finalized_slot" {
+    // 5 validators with stakes [40, 20, 19, 1, 20] -> total stake = 100
+    // Indices [0, 1, 2] = 79% (must FAIL FastFinalization, PASS Notarization!)
+    // Indices [0, 1, 2, 3] = 80% (must PASS FastFinalization!)
+    let sks: [BlsScalar; 5] = [
+        test_validator_sk(10),
+        test_validator_sk(11),
+        test_validator_sk(12),
+        test_validator_sk(13),
+        test_validator_sk(14),
+    ]
+    let stakes: [u64; 5] = [40_000_000_000_000u64, 20_000_000_000_000u64, 19_000_000_000_000u64, 1_000_000_000_000u64, 20_000_000_000_000u64]
+
+    let epoch_id: u64 = 750
+    let ep = VotorEpoch.new(epoch_id)
+    for i in 0u64..5 {
+        let pk_b = bls_g1_compress(bls_sk_to_pk_g1(sks[i]))
+        let pop_b = bls_g2_compress(bls_sign_pop_g2(sks[i], pk_b))
+        assert ep.add_validator_with_pop(pk_b, pop_b, stakes[i])
+    }
+    assert ep.validator_count() == 5
+    assert ep.total_stake() == 100_000_000_000_000u64
+
+    let tracker = VotorTracker.new(epoch_id)
+    let slot: u64 = 310_000_128
+    let bhash = std.crypto.sha256(b"alpenglow-slot-310000128")
+
+    // 79% FastFinalization MUST be rejected with InsufficientStake
+    let idx79: [u64; 3] = [0, 1, 2]
+    let sig79 = test_aggregate_sign(sks, idx79, epoch_id, .FastFinalization, slot, bhash)
+    let cert79 = VotorCertificate {
+        epoch: epoch_id
+        kind: .FastFinalization
+        slot
+        block_hash: bhash
+        signers: votor_build_bitset(idx79, 5)
+        signature: sig79
+    }
+    assert tracker.apply_certificate(ep, cert79) == .InsufficientStake
+    assert tracker.finalized_slot == 0
+    assert tracker.notarized_slot == 0
+    assert tracker.certs_rejected == 1
+
+    // Exact 80% FastFinalization MUST pass and immediately finalize slot
+    let idx80: [u64; 4] = [0, 1, 2, 3]
+    let sig80 = test_aggregate_sign(sks, idx80, epoch_id, .FastFinalization, slot, bhash)
+    let cert80 = VotorCertificate {
+        epoch: epoch_id
+        kind: .FastFinalization
+        slot
+        block_hash: bhash
+        signers: votor_build_bitset(idx80, 5)
+        signature: sig80
+    }
+    assert tracker.apply_certificate(ep, cert80) == .Accepted
+    assert tracker.notarized_slot == slot
+    assert tracker.finalized_slot == slot
+    assert tracker.finalized_hash == bhash
+    assert tracker.fast_finalizations == 1
+    assert tracker.is_finalized(slot)
+}
+
+test "votor SlowFinalization requires >= 60% Notarization + >= 60% FinalVote, Skip, and rejects tampered signatures" {
+    // 4 validators with stakes [30, 30, 20, 20] -> total = 100
+    // [0, 1] = 60% (pass), [0, 2] = 50% (reject)
+    let sks: [BlsScalar; 4] = [
+        test_validator_sk(20),
+        test_validator_sk(21),
+        test_validator_sk(22),
+        test_validator_sk(23),
+    ]
+    let stakes: [u64; 4] = [30, 30, 20, 20]
+    let epoch_id: u64 = 751
+    let ep = VotorEpoch.new(epoch_id)
+    for i in 0u64..4 {
+        assert ep.add_validator(bls_g1_compress(bls_sk_to_pk_g1(sks[i])), stakes[i])
+    }
+
+    let tracker = VotorTracker.new(epoch_id)
+    let slot: u64 = 500_001
+    let bhash = std.crypto.sha256(b"alpenglow-slot-500001")
+    let idx60_a: [u64; 2] = [0, 1] // 60%
+    let idx60_b: [u64; 3] = [1, 2, 3] // 70%
+    let idx50: [u64; 2] = [0, 2] // 50%
+
+    // 1. SlowFinalization BEFORE Notarization MUST fail with MissingNotarization
+    let final_sig = test_aggregate_sign(sks, idx60_b, epoch_id, .SlowFinalization, slot, bhash)
+    let final_cert = VotorCertificate {
+        epoch: epoch_id
+        kind: .SlowFinalization
+        slot
+        block_hash: bhash
+        signers: votor_build_bitset(idx60_b, 4)
+        signature: final_sig
+    }
+    assert tracker.apply_certificate(ep, final_cert) == .MissingNotarization
+    assert tracker.finalized_slot == 0
+
+    // 2. 50% Notarization MUST fail with InsufficientStake
+    let notar50 = VotorCertificate {
+        epoch: epoch_id
+        kind: .Notarization
+        slot
+        block_hash: bhash
+        signers: votor_build_bitset(idx50, 4)
+        signature: test_aggregate_sign(sks, idx50, epoch_id, .Notarization, slot, bhash)
+    }
+    assert tracker.apply_certificate(ep, notar50) == .InsufficientStake
+
+    // 3. Tampered aggregate BLS signature MUST fail with InvalidSignature
+    let notar60_sig = test_aggregate_sign(sks, idx60_a, epoch_id, .Notarization, slot, bhash)
+    let tampered_sig = notar60_sig
+    tampered_sig[95] = tampered_sig[95] ^ 0x01u8
+    let tampered_cert = VotorCertificate {
+        epoch: epoch_id
+        kind: .Notarization
+        slot
+        block_hash: bhash
+        signers: votor_build_bitset(idx60_a, 4)
+        signature: tampered_sig
+    }
+    assert tracker.apply_certificate(ep, tampered_cert) == .InvalidSignature
+    assert tracker.notarized_slot == 0
+
+    // 4. Out-of-range signer bit MUST fail with InvalidBitset
+    let bad_bits: Vec<u8> = [0x13u8] // bit 4 is out of range for 4 validators
+    let bad_bitset_cert = VotorCertificate {
+        epoch: epoch_id
+        kind: .Notarization
+        slot
+        block_hash: bhash
+        signers: move bad_bits
+        signature: notar60_sig
+    }
+    assert tracker.apply_certificate(ep, bad_bitset_cert) == .InvalidBitset
+
+    // 5. Valid >= 60% Notarization advances notarized_slot ONLY (not finalized_slot yet!)
+    let notar60 = VotorCertificate {
+        epoch: epoch_id
+        kind: .Notarization
+        slot
+        block_hash: bhash
+        signers: votor_build_bitset(idx60_a, 4)
+        signature: notar60_sig
+    }
+    assert tracker.apply_certificate(ep, notar60) == .Accepted
+    assert tracker.notarized_slot == slot
+    assert tracker.finalized_slot == 0
+
+    // 6. Now valid >= 60% SlowFinalization advances finalized_slot!
+    let final_cert_ok = VotorCertificate {
+        epoch: epoch_id
+        kind: .SlowFinalization
+        slot
+        block_hash: bhash
+        signers: votor_build_bitset(idx60_b, 4)
+        signature: final_sig
+    }
+    assert tracker.apply_certificate(ep, final_cert_ok) == .Accepted
+    assert tracker.finalized_slot == slot
+    assert tracker.finalized_hash == bhash
+    assert tracker.slow_finalizations == 1
+
+    // 7. Conflicting Skip certificate for an already-finalized slot MUST fail with EquivocationConflict
+    let zero_hash: [u8; 32] = [0u8; 32]
+    let conflict_skip = VotorCertificate {
+        epoch: epoch_id
+        kind: .Skip
+        slot
+        block_hash: zero_hash
+        signers: votor_build_bitset(idx60_a, 4)
+        signature: test_aggregate_sign(sks, idx60_a, epoch_id, .Skip, slot, zero_hash)
+    }
+    assert tracker.apply_certificate(ep, conflict_skip) == .EquivocationConflict
+
+    // 8. Valid Skip certificate for next slot succeeds and records skipped slot
+    let skip_slot = slot + 1
+    let good_skip = VotorCertificate {
+        epoch: epoch_id
+        kind: .Skip
+        slot: skip_slot
+        block_hash: zero_hash
+        signers: votor_build_bitset(idx60_a, 4)
+        signature: test_aggregate_sign(sks, idx60_a, epoch_id, .Skip, skip_slot, zero_hash)
+    }
+    assert tracker.apply_certificate(ep, good_skip) == .Accepted
+    assert tracker.is_skipped(skip_slot)
+    assert tracker.skips == 1
+}
+
+test "votor overflow-safe 128-bit stake threshold arithmetic" {
+    // Full Solana lamport scale (~400M SOL = 4e17 lamports; 4e17 * 100 = 4e19 > u64::MAX!)
+    let total: u64 = 400_000_000_000_000_000u64
+    let exact80: u64 = 320_000_000_000_000_000u64
+    let just_under80: u64 = 319_999_999_999_999_999u64
+    let exact60: u64 = 240_000_000_000_000_000u64
+    let just_under60: u64 = 239_999_999_999_999_999u64
+
+    assert votor_meets_stake_threshold(exact80, total, 80)
+    assert !votor_meets_stake_threshold(just_under80, total, 80)
+    assert votor_meets_stake_threshold(exact60, total, 60)
+    assert !votor_meets_stake_threshold(just_under60, total, 60)
+    assert !votor_meets_stake_threshold(0, total, 60)
+    assert !votor_meets_stake_threshold(100, 0, 60)
+}
+
+test "votor rejects infinity pubkeys, forged PoPs, epoch mismatch, and verifies slow-finalization pair" {
+    let sk0 = test_validator_sk(30)
+    let sk1 = test_validator_sk(31)
+    let pk0 = bls_g1_compress(bls_sk_to_pk_g1(sk0))
+    let pk1 = bls_g1_compress(bls_sk_to_pk_g1(sk1))
+    let pop0 = bls_g2_compress(bls_sign_pop_g2(sk0, pk0))
+    let pop1 = bls_g2_compress(bls_sign_pop_g2(sk1, pk1))
+
+    let ep = VotorEpoch.new(800)
+    // Reject infinity pubkey and mismatched PoP
+    assert !ep.add_validator(bls_g1_compress(bls_g1_infinity()), 50)
+    assert !ep.add_validator_with_pop(pk0, pop1, 50)
+    assert ep.validator_count() == 0
+
+    // Register both validators with valid PoPs (60% / 40%)
+    assert ep.add_validator_with_pop(pk0, pop0, 60)
+    assert ep.add_validator_with_pop(pk1, pop1, 40)
+    assert ep.validator_count() == 2
+
+    let tracker = VotorTracker.new(800)
+    let sks: [BlsScalar; 2] = [sk0, sk1]
+    let idx0: [u64; 1] = [0] // 60% stake
+    let slot: u64 = 900_000
+    let hash_a = std.crypto.sha256(b"block-900000-a")
+    let hash_b = std.crypto.sha256(b"block-900000-b")
+
+    // Wrong epoch rejected
+    let wrong_epoch_cert = VotorCertificate {
+        epoch: 799
+        kind: .Notarization
+        slot
+        block_hash: hash_a
+        signers: votor_build_bitset(idx0, 2)
+        signature: test_aggregate_sign(sks, idx0, 799, .Notarization, slot, hash_a)
+    }
+    assert tracker.apply_certificate(ep, wrong_epoch_cert) == .EpochMismatch
+
+    // Mismatched hash SlowFinalization pair rejected without finalizing
+    let notar_a = VotorCertificate {
+        epoch: 800
+        kind: .Notarization
+        slot
+        block_hash: hash_a
+        signers: votor_build_bitset(idx0, 2)
+        signature: test_aggregate_sign(sks, idx0, 800, .Notarization, slot, hash_a)
+    }
+    let final_b = VotorCertificate {
+        epoch: 800
+        kind: .SlowFinalization
+        slot
+        block_hash: hash_b
+        signers: votor_build_bitset(idx0, 2)
+        signature: test_aggregate_sign(sks, idx0, 800, .SlowFinalization, slot, hash_b)
+    }
+    assert tracker.apply_slow_finalization_pair(ep, notar_a, final_b) == .MissingNotarization
+    assert tracker.finalized_slot == 0
+
+    // Valid SlowFinalization pair (60% notar + 60% final on same hash_a) succeeds!
+    let final_a = VotorCertificate {
+        epoch: 800
+        kind: .SlowFinalization
+        slot
+        block_hash: hash_a
+        signers: votor_build_bitset(idx0, 2)
+        signature: test_aggregate_sign(sks, idx0, 800, .SlowFinalization, slot, hash_a)
+    }
+    assert tracker.apply_slow_finalization_pair(ep, notar_a, final_a) == .Accepted
+    assert tracker.notarized_slot == slot
+    assert tracker.finalized_slot == slot
+    assert tracker.finalized_hash == hash_a
+    assert tracker.is_notarized(slot, hash_a)
+    assert tracker.is_finalized(slot)
+}

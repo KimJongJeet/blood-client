@@ -114,6 +114,13 @@ pub fn render_live(mut c: Client, l: Ledger, now: Now) -> Vec<u8> {
     push_tale(mut out, l.courier.tale)
     push_prophet(mut out, l.schedule, l.courier.tale.prewarmed, l.courier.tale.prewarm_hits, l.courier.tale.forward_fanouts, l.courier.upcoming_warm())
     push_number(mut out, "tap_clients", l.tap.clients)
+    push_number(mut out, "tvuShreds", l.tvu_shreds)
+    push_number(mut out, "codingShreds", l.coding_shreds)
+    push_number(mut out, "fecRecovered", l.fec_recovered)
+    push_number(mut out, "verifyWorkers", l.verify_workers)
+    push_number(mut out, "verifyParallel", l.verify_parallel_sigs)
+    push_number(mut out, "verifyMidSlotHits", l.verify_mid_slot_hits)
+    push_number(mut out, "shmPublished", l.shm_published)
     let zero: [u8; 32] = [0; 32]
     if !l.past.is_empty() {
         let latest = l.past[l.past.len() - 1].bank_hash

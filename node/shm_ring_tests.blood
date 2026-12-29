@@ -1,0 +1,71 @@
+/// Tests for the zero-copy `/dev/shm` `BSHM` v3 shared-memory ring writer and seqlock reader contract.
+namespace bloodclient
+
+test "ShmRing writes BSHM v3 header, seqlock mcache, wrap-around dcache, and exact BTAP payloads" {
+    provide { std.sys.Host } {
+        let path = "/tmp/blood-test-btap-v3.ring"
+        let dcache_size: u64 = 4096
+        let ring = match (try ShmRing.open_sized(path, dcache_size, 0xdead_beef_cafe_1234u64)) {
+            .Ok(r) => move r,
+            .Err(_) => { assert false; return },
+        }
+        defer { let _ = ring.close() }
+        assert ring.is_live()
+
+        let f1 = tap_early_slot_frame(487_600_001, 487_600_000)
+        assert ring.publish_btap(1_000_000, f1)
+        assert ring.published == 1
+
+        let fd = match (try std.sys.Fs.open(path, .Read)) {
+            .Ok(f) => move f,
+            .Err(_) => { assert false; return },
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let ro = match (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
+            .Ok(m) => move m,
+            .Err(_) => { assert false; return },
+        }
+        defer { let _ = try ro.close() }
+
+        assert ro.load_u32_le(0) == SHM_MAGIC
+        assert ro.load_u32_le(4) == SHM_VERSION
+        assert ro.load_u32_le(8) == SHM_MCACHE_ENTRIES.to_u32()
+        assert ro.load_u32_le(12) == dcache_size.to_u32()
+        assert ro.load_u64_le(16) == 1
+        assert ro.load_u64_le(32) == 0xdead_beef_cafe_1234u64
+
+        // Verify Entry 0 (EARLY_SLOT) live through independent read-only shared mapping.
+        let m0 = SHM_MCACHE_OFFSET
+        assert ro.load_u64_le(m0) == 2
+        assert ro.load_u32_le(m0 + 8) == TAP_TYPE_EARLY_SLOT.to_u32()
+        let len0 = ro.load_u32_le(m0 + 12).to_u64()
+        let off0 = ro.load_u64_le(m0 + 16)
+        assert len0 == f1.len()
+        assert ro.load_u64_le(m0 + 24) == 487_600_001
+        let out0: Vec<u8> = Vec.with_capacity(len0)
+        for _ in 0..len0 { out0.push(0) }
+        assert ro.copy_out(SHM_DCACHE_OFFSET + off0, mut out0) == len0
+        assert out0.eq(f1.view_of().to_vec())
+
+        // Publish two 2200B+ EARLY_BATCH frames to force dcache wrap-around back to offset 0.
+        let big_tx: Vec<u8> = Vec.with_capacity(2200)
+        for i in 0..2200 { big_tx.push(((i * 31 + 5) & 0xff).to_u8()) }
+        let f2 = tap_early_batch_frame(487_600_001, 487_600_000, 3, [big_tx.clone()])
+        assert ring.publish_btap(2_000_000, f2)
+        assert ring.publish_btap(3_000_000, f2)
+        assert ring.published == 3
+        assert ro.load_u64_le(16) == 3
+
+        let m2 = SHM_MCACHE_OFFSET + 2 * SHM_MCACHE_ENTRY_BYTES
+        assert ro.load_u64_le(m2) == 6
+        assert ro.load_u32_le(m2 + 8) == TAP_TYPE_EARLY_BATCH.to_u32()
+        let len2 = ro.load_u32_le(m2 + 12).to_u64()
+        let off2 = ro.load_u64_le(m2 + 16)
+        assert off2 == 0
+        assert len2 == f2.len()
+        let out2: Vec<u8> = Vec.with_capacity(len2)
+        for _ in 0..len2 { out2.push(0) }
+        assert ro.copy_out(SHM_DCACHE_OFFSET + off2, mut out2) == len2
+        assert out2.eq(f2.view_of().to_vec())
+    }
+}

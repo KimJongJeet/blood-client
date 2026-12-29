@@ -145,9 +145,12 @@ const SUPPORTED_METHODS: &[&str] = &[
     "getBalance",
     "getAccountInfo",
     "getMultipleAccounts",
+    "getProgramAccounts",
+    "getProgramAccountsV2",
     "getTokenAccountsByOwner",
     "getTokenAccountBalance",
     "getTokenSupply",
+    "getTokenLargestAccounts",
     "getSignaturesForAddress",
     "getSignatureStatuses",
     "getTransaction",
@@ -165,6 +168,7 @@ const SUPPORTED_METHODS: &[&str] = &[
     "getBundleStatuses",
     "getInflightBundleStatuses",
     "getTipAccounts",
+    "getTipFloor",
     "getAsset",
     "getAssetsByOwner",
     "blood_getPriorityFees",
@@ -193,9 +197,12 @@ const READ_ONLY_GET_RPC_METHODS: &[&str] = &[
     "getBalance",
     "getAccountInfo",
     "getMultipleAccounts",
+    "getProgramAccounts",
+    "getProgramAccountsV2",
     "getTokenAccountsByOwner",
     "getTokenAccountBalance",
     "getTokenSupply",
+    "getTokenLargestAccounts",
     "getSignaturesForAddress",
     "getSignatureStatuses",
     "getTransaction",
@@ -210,6 +217,7 @@ const READ_ONLY_GET_RPC_METHODS: &[&str] = &[
     "getBundleStatuses",
     "getInflightBundleStatuses",
     "getTipAccounts",
+    "getTipFloor",
     "getAsset",
     "getAssetsByOwner",
     "blood_getPriorityFees",
@@ -2739,9 +2747,12 @@ impl RpcEngine {
             "getBalance" => self.rpc_get_balance(id, &params).await,
             "getAccountInfo" => self.rpc_get_account_info(id, &params).await,
             "getMultipleAccounts" => self.rpc_get_multiple_accounts(id, &params).await,
+            "getProgramAccounts" => self.rpc_get_program_accounts(id, &params, false).await,
+            "getProgramAccountsV2" => self.rpc_get_program_accounts(id, &params, true).await,
             "getTokenAccountsByOwner" => self.rpc_get_token_accounts_by_owner(id, &params).await,
             "getTokenAccountBalance" => self.rpc_get_token_account_balance(id, &params).await,
             "getTokenSupply" => self.rpc_get_token_supply(id, &params).await,
+            "getTokenLargestAccounts" => self.rpc_get_token_largest_accounts(id, &params).await,
             "getSignaturesForAddress" => self.rpc_get_signatures_for_address(id, &params).await,
             "getSignatureStatuses" => self.rpc_get_signature_statuses(id, &params).await,
             "getTransaction" => self.rpc_get_transaction(id, &params).await,
@@ -2763,6 +2774,7 @@ impl RpcEngine {
             "getInflightBundleStatuses" => {
                 self.rpc_get_inflight_bundle_statuses(id, &params).await
             }
+            "getTipFloor" => self.rpc_get_tip_floor(id, &params).await,
             "getTipAccounts" => {
                 if let Some(arr) = params.as_array() {
                     if !arr.is_empty() {
@@ -5739,6 +5751,294 @@ impl RpcEngine {
                 "blood-state",
             ),
         }
+    }
+
+    async fn rpc_get_program_accounts(
+        &self,
+        id: Value,
+        params: &Value,
+        v2: bool,
+    ) -> DispatchOutcome {
+        let Some(arr) = params.as_array() else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "getProgramAccounts expects [programId, optional config]",
+                "blood-state",
+            );
+        };
+        let Some(prog_str) = arr.first().and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "first param must be a Base58 program pubkey",
+                "blood-state",
+            );
+        };
+        let Some(program_id) = decode_pubkey(prog_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "invalid Base58 programId", "blood-state");
+        };
+        if program_id == SYSTEM_PROGRAM_ID {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "getProgramAccounts on SystemProgram is disabled for safety",
+                "blood-state",
+            );
+        }
+
+        let cfg = arr.get(1).and_then(Value::as_object);
+        let encoding = match cfg
+            .and_then(|c| c.get("encoding"))
+            .and_then(Value::as_str)
+            .unwrap_or("base64")
+        {
+            "base64" => AccountEncoding::Base64,
+            "base64+zstd" => AccountEncoding::Base64Zstd,
+            "base58" => AccountEncoding::Base58,
+            "jsonParsed" => AccountEncoding::JsonParsed,
+            _ => {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "unsupported encoding; expected base64, base64+zstd, base58, or jsonParsed",
+                    "blood-state",
+                );
+            }
+        };
+        let with_context = cfg
+            .and_then(|c| c.get("withContext"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let data_slice = match cfg.and_then(|c| c.get("dataSlice")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(obj)) => {
+                let Some(offset) = obj.get("offset").and_then(Value::as_u64) else {
+                    return err_outcome(id, ERR_INVALID_PARAMS, "dataSlice.offset required", "blood-state");
+                };
+                let Some(length) = obj.get("length").and_then(Value::as_u64) else {
+                    return err_outcome(id, ERR_INVALID_PARAMS, "dataSlice.length required", "blood-state");
+                };
+                Some(DataSlice {
+                    offset: offset as usize,
+                    length: length as usize,
+                })
+            }
+            Some(_) => {
+                return err_outcome(id, ERR_INVALID_PARAMS, "dataSlice must be an object", "blood-state");
+            }
+        };
+
+        let mut data_size: Option<usize> = None;
+        let mut memcmp: Vec<(usize, Vec<u8>)> = Vec::new();
+        if let Some(filters) = cfg.and_then(|c| c.get("filters")).and_then(Value::as_array) {
+            if filters.len() > 8 {
+                return err_outcome(id, ERR_INVALID_PARAMS, "at most 8 filters supported", "blood-state");
+            }
+            for f in filters {
+                let Some(obj) = f.as_object() else {
+                    return err_outcome(id, ERR_INVALID_PARAMS, "filter must be an object", "blood-state");
+                };
+                if let Some(sz) = obj.get("dataSize").and_then(Value::as_u64) {
+                    data_size = Some(sz as usize);
+                } else if let Some(mc) = obj.get("memcmp").and_then(Value::as_object) {
+                    let Some(offset) = mc.get("offset").and_then(Value::as_u64) else {
+                        return err_outcome(id, ERR_INVALID_PARAMS, "memcmp.offset required", "blood-state");
+                    };
+                    let Some(bytes_str) = mc.get("bytes").and_then(Value::as_str) else {
+                        return err_outcome(id, ERR_INVALID_PARAMS, "memcmp.bytes string required", "blood-state");
+                    };
+                    let enc = mc.get("encoding").and_then(Value::as_str).unwrap_or("base58");
+                    let decoded = match enc {
+                        "base64" => base64::engine::general_purpose::STANDARD.decode(bytes_str).ok(),
+                        _ => bs58::decode(bytes_str).into_vec().ok(),
+                    };
+                    let Some(bytes) = decoded else {
+                        return err_outcome(id, ERR_INVALID_PARAMS, "invalid memcmp.bytes encoding", "blood-state");
+                    };
+                    if bytes.len() > 128 {
+                        return err_outcome(id, ERR_INVALID_PARAMS, "memcmp.bytes max length is 128", "blood-state");
+                    }
+                    memcmp.push((offset as usize, bytes));
+                }
+            }
+        }
+
+        let after_pubkey = match cfg
+            .and_then(|c| c.get("paginationKey"))
+            .and_then(Value::as_str)
+        {
+            Some(s) if !s.is_empty() => match decode_pubkey(s) {
+                Some(pk) => Some(pk),
+                None => {
+                    return err_outcome(id, ERR_INVALID_PARAMS, "invalid Base58 paginationKey", "blood-state");
+                }
+            },
+            _ => None,
+        };
+        let default_limit = if v2 { 1_000 } else { 2_500 };
+        let limit = cfg
+            .and_then(|c| c.get("limit"))
+            .and_then(Value::as_u64)
+            .map(|n| (n as usize).clamp(1, 10_000))
+            .unwrap_or(default_limit);
+
+        let db = Arc::clone(&self.db);
+        let ctx_slot = self.db.indexed_slot().max(self.db.snapshot_slot());
+        let db_res = tokio::task::spawn_blocking(move || {
+            let (rows, next_cursor) = db.get_program_accounts_indexed(
+                &program_id,
+                data_size,
+                &memcmp,
+                after_pubkey.as_ref(),
+                limit,
+            )?;
+            let mut mint_decimals: HashMap<[u8; 32], u8> = HashMap::new();
+            if encoding == AccountEncoding::JsonParsed {
+                for (_, acct) in &rows {
+                    if let Some((mint, _, _, _)) = parse_token_account_meta(&acct.owner, &acct.data)
+                    {
+                        if !mint_decimals.contains_key(&mint) {
+                            if let Some(d) = db.get_mint_decimals_hot(&mint) {
+                                mint_decimals.insert(mint, d);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut encoded_rows = Vec::with_capacity(rows.len());
+            for (pk, acct) in rows {
+                let val = match encode_account_value(&acct, encoding, data_slice, &mint_decimals) {
+                    Ok(v) => v,
+                    Err(msg) => return Err(anyhow::anyhow!(msg)),
+                };
+                encoded_rows.push(json!({
+                    "pubkey": encode_pubkey(&pk),
+                    "account": val,
+                }));
+            }
+            Ok((encoded_rows, next_cursor.map(|k| encode_pubkey(&k))))
+        })
+        .await;
+
+        match db_res {
+            Ok(Ok((accounts, pagination_key))) => {
+                let result = if v2 {
+                    let body = json!({
+                        "accounts": accounts,
+                        "paginationKey": pagination_key,
+                    });
+                    if with_context {
+                        json!({ "context": { "slot": ctx_slot }, "value": body })
+                    } else {
+                        body
+                    }
+                } else if with_context {
+                    json!({ "context": { "slot": ctx_slot }, "value": accounts })
+                } else {
+                    json!(accounts)
+                };
+                ok_outcome(id, result, "blood-state")
+            }
+            Ok(Err(err)) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("getProgramAccounts error: {err}"),
+                "blood-state",
+            ),
+            Err(err) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("blocking task error: {err}"),
+                "blood-state",
+            ),
+        }
+    }
+
+    async fn rpc_get_token_largest_accounts(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(arr) = params.as_array() else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "getTokenLargestAccounts expects [mintPubkey]",
+                "blood-state",
+            );
+        };
+        let Some(mint_str) = arr.first().and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "first param must be a Base58 mint pubkey",
+                "blood-state",
+            );
+        };
+        let Some(mint) = decode_pubkey(mint_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "invalid Base58 mint pubkey", "blood-state");
+        };
+
+        let db = Arc::clone(&self.db);
+        let ctx_slot = self.db.indexed_slot().max(self.db.snapshot_slot());
+        let db_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+            let decimals = db.get_mint_decimals_hot(&mint).unwrap_or(0);
+            let rows = db.get_token_largest_accounts_indexed(&mint, 20)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (ata, amount) in rows {
+                let mut entry = token_amount_json(amount, decimals);
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("address".to_string(), json!(encode_pubkey(&ata)));
+                }
+                out.push(entry);
+            }
+            Ok(out)
+        })
+        .await;
+
+        match db_res {
+            Ok(Ok(holders)) => ok_outcome(
+                id,
+                json!({
+                    "context": { "slot": ctx_slot },
+                    "value": holders,
+                }),
+                "blood-state",
+            ),
+            Ok(Err(err)) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("getTokenLargestAccounts error: {err}"),
+                "blood-state",
+            ),
+            Err(err) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("blocking task error: {err}"),
+                "blood-state",
+            ),
+        }
+    }
+
+    async fn rpc_get_tip_floor(&self, id: Value, _params: &Value) -> DispatchOutcome {
+        let snap = self.hub.load_full().and_then(|h| h.tip_oracle().snapshot());
+        let value = match snap {
+            Some(s) => serde_json::to_value(&s).unwrap_or(Value::Null),
+            None => json!({
+                "slot": self.db.indexed_slot().max(self.db.snapshot_slot()),
+                "slots": 0,
+                "samples": 0,
+                "landed_tips_25th_percentile": 0.0,
+                "landed_tips_50th_percentile": 0.0,
+                "landed_tips_75th_percentile": 0.0,
+                "landed_tips_95th_percentile": 0.0,
+                "landed_tips_99th_percentile": 0.0,
+                "ema_landed_tips_50th_percentile": 0.0,
+                "p25_lamports": 0,
+                "p50_lamports": 0,
+                "p75_lamports": 0,
+                "p95_lamports": 0,
+                "p99_lamports": 0,
+            }),
+        };
+        ok_outcome(id, value, "blood-jito")
     }
 
     // -----------------------------------------------------------------------

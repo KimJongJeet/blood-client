@@ -1,0 +1,594 @@
+namespace svm
+
+priv fn ext_hex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    out.push_hex_decoded(text)?
+    out
+}
+
+priv fn ext_rev_chunks(src: [u8], chunk: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(src.len())
+    let n = src.len() / chunk
+    for c in 0..n {
+        let base = c * chunk
+        for i in 0..chunk {
+            out[base + i] = src[base + chunk - 1 - i]
+        }
+    }
+    out
+}
+
+priv fn ext_test_run() -> Run {
+    Run {
+        held: [], left: 1_000_000, heap: 32_768, stack: [], trace: [], surplus: (0, 0),
+        growth: 0, answer: [], answerer: SYSTEM, watched: [], events: [], nonce: SYSTEM,
+        doubt: false, generous: false, lack: .Nothing, logging: false, log: [],
+        log_most: 0, logged: 0, full: false,
+    }
+}
+
+priv fn ext_test_frame() -> Frame {
+    Frame { program: 0, id: SYSTEM, roles: [], spots: [], old: false, place: 0 }
+}
+
+/// Runs a single host-dispatched syscall inside an assembled SBF v3 program through `Run.serve`,
+/// returning `(result_r0, cu_spent, heap_snapshot, doubt, fault_if_any)`.
+priv fn run_host_syscall(
+    store: Store,
+    name: str,
+    heap: [u8],
+    args: [u64; 5],
+    budget: u64,
+) -> (u64, u64, Vec<u8>, bool, Option<Fault>) fails { BadProgram } {
+    let p = assemble(3, [word(0x85, 0, 0, 0, syscall(name).to_i64()), LEAVE])?
+    let m = machine(p, budget)
+    m.heap.copy_from_slice(0, heap, 0, heap.len())
+    for i in 0..5 { m.r[i + 1] = args[i] }
+    let r = ext_test_run()
+    let frame = ext_test_frame()
+    let first = m.run(p)
+    let .Call { name: call_id } = first else {
+        return (0, 0, m.heap.clone(), r.doubt, .Some(.Unsupported))
+    }
+    let before = m.left()
+    let served: Result<u64, Fault> = try {
+        .Ok(r.serve(store, mut m, p, mut frame, call_id)?)
+    } catch {
+        Wrong { number, code: _ } => {
+            if number == NO_UNITS.number { .Err(.OverBudget) } else { .Err(.Unsupported) }
+        }
+        Broke { why } => .Err(why),
+        Words { text: _ } => .Err(.Unsupported),
+    }
+    match served {
+        .Ok(val) => {
+            let took = before - m.left()
+            m.answer(val)
+            let end = m.run(p)
+            assert end == Stop.Done { result: val }
+            (val, took, m.heap.clone(), r.doubt, .None)
+        }
+        .Err(why) => (0, before - m.left(), m.heap.clone(), r.doubt, .Some(why)),
+    }
+}
+
+// ============================================================================
+// 1. secp256k1_recover tests
+// ============================================================================
+
+test "secp256k1_recover verifies known vectors across recovery IDs 0, 1, 3 and high-S" {
+    // Vector 1: priv = 1 (pubkey = G), hash = sha256("hello solana"), recovery_id = 1
+    let h1 = ext_hex("e33f0cade5733c8be398632565d2b9c48c3f8ef5360b656a0370c116a5937b04")?
+    let s1 = ext_hex("84bf7562262bbd6940085748f3be6afa52ae317155181ece31b66351ccffa4b0022e7bb61f0e6a849ee3de509aee722b23793cee9192d26ac0f326c60474b4fe")?
+    let p1 = ext_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8")?
+    let .Ok(got1) = secp256k1_recover(h1, 1, s1) else { assert false; return }
+    assert std.bytes.eq(got1, p1)
+
+    // Vector 2: priv = [7; 32], hash = [9; 32]; low-S (recid 0) AND high-S (recid 1) recover identical pubkey
+    let h2 = ext_hex("0909090909090909090909090909090909090909090909090909090909090909")?
+    let s2_low = ext_hex("4bca9b775a47786bbee40f7a1ad0e4a318ef892cb1577f339bec01709677463f5806ef3c204aa2cdece46f31fc32e6a05efb44b214c3c8d9eef9bd0570f744f9")?
+    let s2_high = ext_hex("4bca9b775a47786bbee40f7a1ad0e4a318ef892cb1577f339bec01709677463fa7f910c3dfb55d32131b90ce03cd195e5bb398349a84d761d0d8a1875f3efc48")?
+    let p2 = ext_hex("989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f631f4d05b3ae518776ee08755a7703e64b2ebc32547504de0b55a142d4ecdf80")?
+    let .Ok(got2_low) = secp256k1_recover(h2, 0, s2_low) else { assert false; return }
+    let .Ok(got2_high) = secp256k1_recover(h2, 1, s2_high) else { assert false; return }
+    assert std.bytes.eq(got2_low, p2) && std.bytes.eq(got2_high, p2)
+
+    // Vector 3: overflow recovery_id = 3 (R.x = r + n < p)
+    let h3 = ext_hex("000000000000000000000000000000000000000000000000000000003ade68b1")?
+    let s3 = ext_hex("000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000075bcd15")?
+    let p3 = ext_hex("ad9ef6329e5454cdbb05a75d54c2e49faaaa9d01f947b25415ebd67428c626c3a3107999d7ad7d8e570616dc4246539b5ef21c3673bc16f18d2716ddb559013c")?
+    let .Ok(got3) = secp256k1_recover(h3, 3, s3) else { assert false; return }
+    assert std.bytes.eq(got3, p3)
+}
+
+test "secp256k1_recover enforces exact Agave error codes 1, 2, 3" {
+    let hash = Vec.filled<u8>(32, 0x11)
+    let valid_sig = ext_hex("84bf7562262bbd6940085748f3be6afa52ae317155181ece31b66351ccffa4b0022e7bb61f0e6a849ee3de509aee722b23793cee9192d26ac0f326c60474b4fe")?
+    // 1 = InvalidHash
+    assert secp256k1_recover(Vec.filled<u8>(31, 0), 0, valid_sig) == .Err(SECP256K1_RECOVER_INVALID_HASH)
+    // 2 = InvalidRecoveryId
+    assert secp256k1_recover(hash, 4, valid_sig) == .Err(SECP256K1_RECOVER_INVALID_RECOVERY_ID)
+    assert secp256k1_recover(hash, 255, valid_sig) == .Err(SECP256K1_RECOVER_INVALID_RECOVERY_ID)
+    // 3 = InvalidSignature: r = 0, s = 0, r = n, s = n, r + n >= p with recid = 2
+    let zero_r = Vec.filled<u8>(64, 0)
+    zero_r[63] = 1
+    assert secp256k1_recover(hash, 0, zero_r) == .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+    let zero_s = Vec.filled<u8>(64, 0)
+    zero_s[31] = 1
+    assert secp256k1_recover(hash, 0, zero_s) == .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+    let r_eq_n = ext_hex("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd03641410000000000000000000000000000000000000000000000000000000000000001")?
+    assert secp256k1_recover(hash, 0, r_eq_n) == .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+    let s_eq_n = ext_hex("0000000000000000000000000000000000000000000000000000000000000001fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")?
+    assert secp256k1_recover(hash, 0, s_eq_n) == .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+    // With recid = 2, r + n overflows p for large r
+    assert secp256k1_recover(hash, 2, valid_sig) == .Err(SECP256K1_RECOVER_INVALID_SIGNATURE)
+}
+
+// ============================================================================
+// 2. Poseidon (BN254 Fr x^5) tests
+// ============================================================================
+
+test "poseidon_hash matches all official Agave solana-poseidon vectors (BE, LE, widths 1..=12)" {
+    // [1u8; 32] BE & LE
+    let ones = Vec.filled<u8>(32, 1)
+    let twos = Vec.filled<u8>(32, 2)
+    let .Some(h_ones_be) = poseidon_hash([ones.clone()], false) else { assert false; return }
+    assert std.bytes.eq(h_ones_be, ext_hex("05bface581ee6177cc19c6c56363a68882f11e8407ac639db991e0d27f1b75e6")?)
+    let .Some(h_ones_le) = poseidon_hash([ones.clone()], true) else { assert false; return }
+    assert std.bytes.eq(h_ones_le, ext_hex("e6751b7fd2e091b99d63ac07841ef18288a66363c5c619cc7761ee81e5acbf05")?)
+
+    // [1u8; 32], [2u8; 32] BE & LE
+    let .Some(h_12_be) = poseidon_hash([ones.clone(), twos.clone()], false) else { assert false; return }
+    assert std.bytes.eq(h_12_be, ext_hex("0d54e1938f8a8c1c7deb5e0355f26319207b84fe9ca2ce1b26e735c829821990")?)
+    let .Some(h_12_le) = poseidon_hash([ones, twos], true) else { assert false; return }
+    assert std.bytes.eq(h_12_le, ext_hex("90198229c835e7261bcea29cfe847b201963f255035eeb7d1c8c8a8f93e1540d")?)
+
+    // Official solana-poseidon `test_poseidon_input_one` across all 12 widths (n = 1..=12)
+    let one_be = Vec.filled<u8>(32, 0)
+    one_be[31] = 1
+    let expected: [str; 12] = [
+        "29176100eaa962bdc1fe6c654d6a3c130e96a4d1168b33848b897dc502820133",
+        "007af346e2d304279e79e0a9f3023f771294a78acb70e73f90afe27cad401e81",
+        "02c0066e10a72abd2b33c3b214cb3e81bcb1b6e30961cd23c202b18673bf2543",
+        "082c9c370a0d24f4416fbc414a37681f78442d27d86385991c17d6fc0c4b7d71",
+        "10389605ae688d4f14db853122c47d66a803c72b41589cb1bf868741b206b9bb",
+        "2a73f679328c3eab724aa3e5bdbf50b39035d7729f135b9709890f85c5dc5e76",
+        "2276310aa7f3343a284214139d9da959be2a31b2c708a5f81954b265e53a30b8",
+        "177e1453c446e1b07d2b4233425147095c4fcabb233d230b6d46a214d95b2884",
+        "0e8fee2fe49da30fdeeb48c42ebb44cc6ee7055f61fbca5e313b8a5fca834c47",
+        "2ec4c65e6378ab8c7330854f4a7077c1ff9260e44885c4b81dd131ad3a86cd96",
+        "00713d41eca635f117d4ecbceb5f3a66dc4142eb70b56765bc358f1bec40bb9b",
+        "14390be0baef249bd47c65ddac65c2e52e8513c081c1cd72c98006098e9a8fbe",
+    ]
+    let batch: Vec<Vec<u8>> = []
+    for n in 0..12 {
+        batch.push(one_be.clone())
+        let .Some(got) = poseidon_hash(batch, false) else { assert false; return }
+        assert std.bytes.eq(got, ext_hex(expected[n])?)
+    }
+
+    // Invalid inputs: 0 inputs, 13 inputs, wrong byte len, value >= BN_R
+    assert poseidon_hash([], false) is .None
+    batch.push(one_be.clone())
+    assert poseidon_hash(batch, false) is .None
+    assert poseidon_hash([Vec.filled<u8>(31, 0)], false) is .None
+    assert poseidon_hash([ext_hex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001")?], false) is .None
+}
+
+// ============================================================================
+// 3. BN254 (`alt_bn128`) G1, G2, Pairing, and Compression tests
+// ============================================================================
+
+priv const BN_G1_1_HEX: str = "00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000002"
+priv const BN_G1_2_HEX: str = "030644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd315ed738c0e0a7c92e7845f96b2ae9c0a68a6a449e3538fc7ff3ebf7a5a18a2c4"
+priv const BN_G1_3_HEX: str = "0769bf9ac56bea3ff40232bcb1b6bd159315d84715b8e679f2d355961915abf02ab799bee0489429554fdb7c8d086475319e63b40b9c5b57cdf1ff3dd9fe2261"
+priv const BN_G1_5_HEX: str = "17c139df0efee0f766bc0204762b774362e4ded88953a39ce849a8a7fa163fa901e0559bacb160664764a357af8a9fe70baa9258e0b959273ffc5718c6d4cc7c"
+priv const BN_G1_NEG1_HEX: str = "000000000000000000000000000000000000000000000000000000000000000130644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45"
+
+priv const BN_G2_1_HEX: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa"
+priv const BN_G2_2_HEX: str = "203e205db4f19b37b60121b83a7333706db86431c6d835849957ed8c3928ad7927dc7234fd11d3e8c36c59277c3e6f149d5cd3cfa9a62aee49f8130962b4b3b9195e8aa5b7827463722b8c153931579d3505566b4edf48d498e185f0509de15204bb53b8977e5f92a0bc372742c4830944a59b4fe6b1c0466e2a6dad122b5d2e"
+priv const BN_G2_3_HEX: str = "1014772f57bb9742735191cd5dcfe4ebbc04156b6878a0a7c9824f32ffb66e8506064e784db10e9051e52826e192715e8d7e478cb09a5e0012defa0694fbc7f5021e2335f3354bb7922ffcc2f38d3323dd9453ac49b55441452aeaca147711b2058e1d5681b5b9e0074b0f9c8d2c68a069b920d74521e79765036d57666c5597"
+priv const BN_G2_5_HEX: str = "0a09ccf561b55fd99d1c1208dee1162457b57ac5af3759d50671e510e428b2a12e539c423b302d13f4e5773c603948eaf5db5df8ae8a9a9113708390a06410d819b763513924a736e4eebd0d78c91c1bc1d657fee4214057d21414011cfcc7632f8d9f9ab83727c77a2fec063cb7b6e5eb23044ccf535ad49d46d394fb6f6bf6"
+priv const BN_G2_NEG1_HEX: str = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c21800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed275dc4a288d1afb3cbb1ac09187524c7db36395df7be3b99e673b13a075a65ec1d9befcd05a5323e6da4d435f3b617cdb3af83285c2df711ef39c01571827f9d"
+priv const BN_G2_BAD_SUBGROUP_HEX: str = "000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000022b76c179599bb92a963dac85546a005a777f7c13f6a7b75d5918b6b5808f5fde101f7278419308b95099eca02dcee0c5381f4d26d1d62313f057167f064101ce"
+
+test "alt_bn128 G1 add, sub, mul (BE & LE, padding, order wrap, invalid points)" {
+    let g1 = ext_hex(BN_G1_1_HEX)?
+    let g1_2 = ext_hex(BN_G1_2_HEX)?
+    let g1_3 = ext_hex(BN_G1_3_HEX)?
+    let g1_5 = ext_hex(BN_G1_5_HEX)?
+    let inf = Vec.filled<u8>(64, 0)
+
+    // G1 + G1 == 2*G1, 2*G1 + 3*G1 == 5*G1, 5*G1 - 3*G1 == 2*G1, G1 - G1 == inf
+    let add11 = g1.clone(); add11.push_bytes(g1)
+    let .Some(r2) = alt_bn128_g1_add(add11, false) else { assert false; return }
+    assert std.bytes.eq(r2, g1_2)
+
+    let add23 = g1_2.clone(); add23.push_bytes(g1_3)
+    let .Some(r5) = alt_bn128_g1_add(add23, false) else { assert false; return }
+    assert std.bytes.eq(r5, g1_5)
+
+    let sub53 = g1_5.clone(); sub53.push_bytes(g1_3)
+    let .Some(r2b) = alt_bn128_g1_sub(sub53, false) else { assert false; return }
+    assert std.bytes.eq(r2b, g1_2)
+
+    let .Some(r_inf) = alt_bn128_g1_sub(add11, false) else { assert false; return }
+    assert std.bytes.eq(r_inf, inf)
+
+    // Short BE input right-padded with zeros -> (G1 + inf == G1) and (empty -> inf)
+    let .Some(pad_g1) = alt_bn128_g1_add(g1, false) else { assert false; return }
+    assert std.bytes.eq(pad_g1, g1)
+    let .Some(pad_inf) = alt_bn128_g1_add([], false) else { assert false; return }
+    assert std.bytes.eq(pad_inf, inf)
+
+    // G1_MUL: 5 * G1 == 5*G1, 0 * G1 == inf, r * G1 == inf, (r + 2) * G1 == 2*G1
+    let mul5 = g1.clone(); mul5.push_bytes(ext_hex("0000000000000000000000000000000000000000000000000000000000000005")?)
+    let .Some(m5) = alt_bn128_g1_mul(mul5, false) else { assert false; return }
+    assert std.bytes.eq(m5, g1_5)
+
+    let mul_r = g1.clone(); mul_r.push_bytes(ext_hex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001")?)
+    let .Some(mr) = alt_bn128_g1_mul(mul_r, false) else { assert false; return }
+    assert std.bytes.eq(mr, inf)
+
+    let mul_r2 = g1.clone(); mul_r2.push_bytes(ext_hex("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000003")?)
+    let .Some(mr2) = alt_bn128_g1_mul(mul_r2, false) else { assert false; return }
+    assert std.bytes.eq(mr2, g1_2)
+
+    // LE G1_ADD & G1_MUL round-trip
+    let le_add = ext_rev_chunks(add23, 32)
+    let .Some(r5_le) = alt_bn128_g1_add(le_add, true) else { assert false; return }
+    assert std.bytes.eq(r5_le, ext_rev_chunks(g1_5, 32))
+    let le_mul = ext_rev_chunks(mul5, 32)
+    let .Some(m5_le) = alt_bn128_g1_mul(le_mul, true) else { assert false; return }
+    assert std.bytes.eq(m5_le, ext_rev_chunks(g1_5, 32))
+
+    // Reject off-curve point (1, 3) and LE wrong length
+    let off = ext_hex("00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000003")?
+    assert alt_bn128_g1_add(off, false) is .None
+    assert alt_bn128_g1_add(g1, true) is .None
+}
+
+test "alt_bn128 G2 add, sub, mul and optimal Ate pairing (EIP-197 & Agave)" {
+    let g1 = ext_hex(BN_G1_1_HEX)?
+    let g1_2 = ext_hex(BN_G1_2_HEX)?
+    let g1_3 = ext_hex(BN_G1_3_HEX)?
+    let g1_5 = ext_hex(BN_G1_5_HEX)?
+    let g1_neg = ext_hex(BN_G1_NEG1_HEX)?
+    let g2 = ext_hex(BN_G2_1_HEX)?
+    let g2_2 = ext_hex(BN_G2_2_HEX)?
+    let g2_3 = ext_hex(BN_G2_3_HEX)?
+    let g2_5 = ext_hex(BN_G2_5_HEX)?
+    let g2_neg = ext_hex(BN_G2_NEG1_HEX)?
+    let g2_bad = ext_hex(BN_G2_BAD_SUBGROUP_HEX)?
+    let one_be = ext_hex("0000000000000000000000000000000000000000000000000000000000000001")?
+    let zero_be = Vec.filled<u8>(32, 0)
+
+    // G2 arithmetic
+    let g2_23 = g2_2.clone(); g2_23.push_bytes(g2_3)
+    let .Some(g2_sum) = alt_bn128_g2_add(g2_23, false) else { assert false; return }
+    assert std.bytes.eq(g2_sum, g2_5)
+    let g2_53 = g2_5.clone(); g2_53.push_bytes(g2_3)
+    let .Some(g2_diff) = alt_bn128_g2_sub(g2_53, false) else { assert false; return }
+    assert std.bytes.eq(g2_diff, g2_2)
+    let g2_m5 = g2.clone(); g2_m5.push_bytes(ext_hex("0000000000000000000000000000000000000000000000000000000000000005")?)
+    let .Some(g2_p5) = alt_bn128_g2_mul(g2_m5, false) else { assert false; return }
+    assert std.bytes.eq(g2_p5, g2_5)
+
+    // Pairing: 0 pairs -> 1
+    let .Some(p_empty) = alt_bn128_pairing([], false) else { assert false; return }
+    assert std.bytes.eq(p_empty, one_be)
+
+    // Pairing: e(G1, G2) * e(-G1, G2) == 1 (BE & LE)
+    let pair_cancel = g1.clone()
+    pair_cancel.push_bytes(g2)
+    pair_cancel.push_bytes(g1_neg)
+    pair_cancel.push_bytes(g2)
+    let .Some(res_cancel) = alt_bn128_pairing(pair_cancel, false) else { assert false; return }
+    assert std.bytes.eq(res_cancel, one_be)
+
+    // LE encoding of the same pairing: G1 chunks of 32, G2 chunks of 64
+    let pair_cancel_le = ext_rev_chunks(g1, 32)
+    pair_cancel_le.push_bytes(ext_rev_chunks(g2, 64))
+    pair_cancel_le.push_bytes(ext_rev_chunks(g1_neg, 32))
+    pair_cancel_le.push_bytes(ext_rev_chunks(g2, 64))
+    let .Some(res_cancel_le) = alt_bn128_pairing(pair_cancel_le, true) else { assert false; return }
+    assert res_cancel_le[0] == 1 && res_cancel_le[31] == 0
+
+    // Bilinearity: e(2*G1, 3*G2) * e(3*G1, -2*G2) == e(2*G1, 3*G2) * e(-6*G1, G2)
+    // Use 3 pairs: e(2*G1, G2) * e(3*G1, G2) * e(5*G1, -G2) == 1
+    let pair_3 = g1_2.clone(); pair_3.push_bytes(g2)
+    pair_3.push_bytes(g1_3); pair_3.push_bytes(g2)
+    pair_3.push_bytes(g1_5); pair_3.push_bytes(g2_neg)
+    let .Some(res_3) = alt_bn128_pairing(pair_3, false) else { assert false; return }
+    assert std.bytes.eq(res_3, one_be)
+
+    // Non-trivial bilinearity: e(2*G1, 3*G2) * e(3*G1, 2*(-G2)) => test e(2*G1, 3*G2) * e(G1, G2) != 1 -> 0
+    let pair_bad = g1_2.clone(); pair_bad.push_bytes(g2_3)
+    pair_bad.push_bytes(g1); pair_bad.push_bytes(g2)
+    let .Some(res_bad) = alt_bn128_pairing(pair_bad, false) else { assert false; return }
+    assert std.bytes.eq(res_bad, zero_be)
+
+    // Single non-identity pair e(G1, G2) != 1 -> 0
+    let pair_single = g1.clone(); pair_single.push_bytes(g2)
+    let .Some(res_single) = alt_bn128_pairing(pair_single, false) else { assert false; return }
+    assert std.bytes.eq(res_single, zero_be)
+
+    // Reject invalid length (193) and on-curve non-subgroup G2 point!
+    assert alt_bn128_pairing(Vec.filled<u8>(193, 0), false) is .None
+    let pair_subgroup = g1.clone(); pair_subgroup.push_bytes(g2_bad)
+    assert alt_bn128_pairing(pair_subgroup, false) is .None
+}
+
+test "alt_bn128 G1 and G2 compression/decompression match Agave vectors and 0x80/0x40 flags" {
+    // Official Agave `solana-bn254` G1 test point & its negation
+    let g1_be: [u8; 64] = [
+        45, 206, 255, 166, 152, 55, 128, 138, 79, 217, 145, 164, 25, 74, 120, 234, 234, 217,
+        68, 149, 162, 44, 133, 120, 184, 205, 12, 44, 175, 98, 168, 172, 20, 24, 216, 15, 209,
+        175, 106, 75, 147, 236, 90, 101, 123, 219, 245, 151, 209, 202, 218, 104, 148, 8, 32,
+        254, 243, 191, 218, 122, 42, 81, 193, 84,
+    ]
+    let .Some(c1_be) = alt_bn128_g1_compress(g1_be, false) else { assert false; return }
+    let .Some(d1_be) = alt_bn128_g1_decompress(c1_be, false) else { assert false; return }
+    assert std.bytes.eq(d1_be, g1_be)
+
+    // LE round-trip of the same G1 point
+    let g1_le = ext_rev_chunks(g1_be, 32)
+    let .Some(c1_le) = alt_bn128_g1_compress(g1_le, true) else { assert false; return }
+    assert std.bytes.eq(ext_rev_chunks(c1_le, 32), c1_be)
+    let .Some(d1_le) = alt_bn128_g1_decompress(c1_le, true) else { assert false; return }
+    assert std.bytes.eq(d1_le, g1_le)
+
+    // G1 positive y (G1 = (1, 2)) has flag 0x00, negative y (-G1 = (1, q-2)) has flag 0x80
+    let g1_pos = ext_hex(BN_G1_1_HEX)?
+    let g1_neg = ext_hex(BN_G1_NEG1_HEX)?
+    let .Some(cp_pos) = alt_bn128_g1_compress(g1_pos, false) else { assert false; return }
+    let .Some(cp_neg) = alt_bn128_g1_compress(g1_neg, false) else { assert false; return }
+    assert (cp_pos[0] & 0xc0) == 0x00 && (cp_neg[0] & 0xc0) == 0x80
+    let .Some(dp_pos) = alt_bn128_g1_decompress(cp_pos, false) else { assert false; return }
+    let .Some(dp_neg) = alt_bn128_g1_decompress(cp_neg, false) else { assert false; return }
+    assert std.bytes.eq(dp_pos, g1_pos) && std.bytes.eq(dp_neg, g1_neg)
+
+    // Official Agave `solana-bn254` G2 test point & G2 generator +/- round-trip
+    let g2_be: [u8; 128] = [
+        40, 57, 233, 205, 180, 46, 35, 111, 215, 5, 23, 93, 12, 71, 118, 225, 7, 46, 247, 147,
+        47, 130, 106, 189, 184, 80, 146, 103, 141, 52, 242, 25, 0, 203, 124, 176, 110, 34, 151,
+        212, 66, 180, 238, 151, 236, 189, 133, 209, 17, 137, 205, 183, 168, 196, 92, 159, 75,
+        174, 81, 168, 18, 86, 176, 56, 16, 26, 210, 20, 18, 81, 122, 142, 104, 62, 251, 169,
+        98, 141, 21, 253, 50, 130, 182, 15, 33, 109, 228, 31, 79, 183, 88, 147, 174, 108, 4,
+        22, 14, 129, 168, 6, 80, 246, 254, 100, 218, 131, 94, 49, 247, 211, 3, 245, 22, 200,
+        177, 91, 60, 144, 147, 174, 90, 17, 19, 189, 62, 147, 152, 18,
+    ]
+    let .Some(c2_be) = alt_bn128_g2_compress(g2_be, false) else { assert false; return }
+    let .Some(d2_be) = alt_bn128_g2_decompress(c2_be, false) else { assert false; return }
+    assert std.bytes.eq(d2_be, g2_be)
+
+    let g2_le = ext_rev_chunks(g2_be, 64)
+    let .Some(c2_le) = alt_bn128_g2_compress(g2_le, true) else { assert false; return }
+    assert std.bytes.eq(ext_rev_chunks(c2_le, 64), c2_be)
+    let .Some(d2_le) = alt_bn128_g2_decompress(c2_le, true) else { assert false; return }
+    assert std.bytes.eq(d2_le, g2_le)
+
+    let g2_neg = ext_hex(BN_G2_NEG1_HEX)?
+    let .Some(c2_neg) = alt_bn128_g2_compress(g2_neg, false) else { assert false; return }
+    assert (c2_neg[0] & 0xc0) == 0x80
+    let .Some(d2_neg) = alt_bn128_g2_decompress(c2_neg, false) else { assert false; return }
+    assert std.bytes.eq(d2_neg, g2_neg)
+
+    // Infinity: all-zero round-trip AND 0x40 flag decompress -> all-zero; 0xC0 flag rejected
+    let .Some(inf1_c) = alt_bn128_g1_compress(Vec.filled<u8>(64, 0), false) else { assert false; return }
+    assert std.bytes.eq(inf1_c, Vec.filled<u8>(32, 0))
+    let .Some(inf1_d) = alt_bn128_g1_decompress(inf1_c, false) else { assert false; return }
+    assert std.bytes.eq(inf1_d, Vec.filled<u8>(64, 0))
+    let flag40_g1 = Vec.filled<u8>(32, 0); flag40_g1[0] = 0x40
+    let .Some(inf1_40) = alt_bn128_g1_decompress(flag40_g1, false) else { assert false; return }
+    assert std.bytes.eq(inf1_40, Vec.filled<u8>(64, 0))
+    let flagc0_g1 = Vec.filled<u8>(32, 0); flagc0_g1[0] = 0xc0
+    assert alt_bn128_g1_decompress(flagc0_g1, false) is .None
+
+    let .Some(inf2_c) = alt_bn128_g2_compress(Vec.filled<u8>(128, 0), false) else { assert false; return }
+    assert std.bytes.eq(inf2_c, Vec.filled<u8>(64, 0))
+    let flag40_g2 = Vec.filled<u8>(64, 0); flag40_g2[0] = 0x40
+    let .Some(inf2_40) = alt_bn128_g2_decompress(flag40_g2, false) else { assert false; return }
+    assert std.bytes.eq(inf2_40, Vec.filled<u8>(128, 0))
+    let flagc0_g2 = Vec.filled<u8>(64, 0); flagc0_g2[0] = 0xc0
+    assert alt_bn128_g2_decompress(flagc0_g2, false) is .None
+}
+
+// ============================================================================
+// 4. End-to-end VM syscall dispatch, CU costs, and `sol_get_epoch_stake` tests
+// ============================================================================
+
+test "VM syscalls dispatch secp256k1_recover, poseidon, and alt_bn128 with exact Agave CU costs" {
+    let store = Store.new(std.crypto.SipKey.from_bytes([1; 16]))
+
+    // --- sol_secp256k1_recover (25,000 CU) ---
+    let h1 = ext_hex("e33f0cade5733c8be398632565d2b9c48c3f8ef5360b656a0370c116a5937b04")?
+    let s1 = ext_hex("84bf7562262bbd6940085748f3be6afa52ae317155181ece31b66351ccffa4b0022e7bb61f0e6a849ee3de509aee722b23793cee9192d26ac0f326c60474b4fe")?
+    let p1 = ext_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8")?
+    let secp_heap: Vec<u8> = []
+    secp_heap.push_bytes(h1)
+    secp_heap.push_bytes(s1)
+    let (r0, cu, heap_out, doubt, err) = run_host_syscall(
+        store, "sol_secp256k1_recover", secp_heap, [HEAP_AT, 1, HEAP_AT + 32, HEAP_AT + 128, 0], 1_000_000
+    )?
+    assert r0 == 0 && cu == 25_000 && !doubt && err is .None
+    assert std.bytes.eq(heap_out.view_range(128, 192), p1)
+
+    // Invalid recovery id returns 2 in r0 and still charges 25,000 CU
+    let (r0_bad, cu_bad, _, _, err_bad) = run_host_syscall(
+        store, "sol_secp256k1_recover", secp_heap, [HEAP_AT, 5, HEAP_AT + 32, HEAP_AT + 128, 0], 1_000_000
+    )?
+    assert r0_bad == 2 && cu_bad == 25_000 && err_bad is .None
+
+    // --- sol_poseidon (61*n^2 + 542 CU) ---
+    let pos_heap: Vec<u8> = []
+    pos_heap.push_u64_le(HEAP_AT + 64)
+    pos_heap.push_u64_le(32)
+    pos_heap.push_u64_le(HEAP_AT + 96)
+    pos_heap.push_u64_le(32)
+    pos_heap.resize_u8(64, 0)
+    pos_heap.push_bytes(Vec.filled<u8>(32, 1))
+    pos_heap.push_bytes(Vec.filled<u8>(32, 2))
+    let (pr0, pcu, pheap, pdoubt, perr) = run_host_syscall(
+        store, "sol_poseidon", pos_heap, [0, 0, HEAP_AT, 2, HEAP_AT + 256], 1_000_000
+    )?
+    assert pr0 == 0 && pcu == 61 * 4 + 542 && !pdoubt && perr is .None
+    assert std.bytes.eq(pheap.view_range(256, 288), ext_hex("0d54e1938f8a8c1c7deb5e0355f26319207b84fe9ca2ce1b26e735c829821990")?)
+    // Bad parameter -> BadAttribute, n > 12 -> BadLength
+    let (_, _, _, _, perr_param) = run_host_syscall(store, "sol_poseidon", pos_heap, [1, 0, HEAP_AT, 2, HEAP_AT + 256], 1_000_000)?
+    assert perr_param == .Some(.BadAttribute)
+    let (_, _, _, _, perr_len) = run_host_syscall(store, "sol_poseidon", pos_heap, [0, 0, HEAP_AT, 13, HEAP_AT + 256], 1_000_000)?
+    assert perr_len == .Some(.BadLength)
+
+    // --- sol_alt_bn128_group_op (G1_ADD=334, G1_SUB=334, G1_MUL=3840, PAIRING) ---
+    let g1 = ext_hex(BN_G1_1_HEX)?
+    let g1_2 = ext_hex(BN_G1_2_HEX)?
+    let g1_neg = ext_hex(BN_G1_NEG1_HEX)?
+    let g2 = ext_hex(BN_G2_1_HEX)?
+    let add_in = g1.clone(); add_in.push_bytes(g1)
+    let (ar0, acu, aheap, adoubt, aerr) = run_host_syscall(
+        store, "sol_alt_bn128_group_op", add_in, [0, HEAP_AT, 128, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert ar0 == 0 && acu == 334 && !adoubt && aerr is .None
+    assert std.bytes.eq(aheap.view_range(256, 320), g1_2)
+
+    let (sr0, scu, sheap, _, serr) = run_host_syscall(
+        store, "sol_alt_bn128_group_op", add_in, [1, HEAP_AT, 128, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert sr0 == 0 && scu == 334 && serr is .None
+    assert std.bytes.eq(sheap.view_range(256, 320), Vec.filled<u8>(64, 0))
+
+    let mul_in = g1.clone(); mul_in.push_bytes(ext_hex("0000000000000000000000000000000000000000000000000000000000000002")?)
+    let (mr0, mcu, mheap, _, merr) = run_host_syscall(
+        store, "sol_alt_bn128_group_op", mul_in, [2, HEAP_AT, 96, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert mr0 == 0 && mcu == 3_840 && merr is .None
+    assert std.bytes.eq(mheap.view_range(256, 320), g1_2)
+
+    let pair_in = g1.clone(); pair_in.push_bytes(g2); pair_in.push_bytes(g1_neg); pair_in.push_bytes(g2)
+    let (pr_r0, pr_cu, pr_heap, _, pr_err) = run_host_syscall(
+        store, "sol_alt_bn128_group_op", pair_in, [3, HEAP_AT, 384, HEAP_AT + 512, 0], 1_000_000
+    )?
+    assert pr_r0 == 0 && pr_cu == 36_364 + 12_121 + 85 + 384 + 32 && pr_err is .None
+    assert pr_heap[543] == 1
+
+    // --- sol_alt_bn128_compression (130 / 498 / 186 / 13710 CU) ---
+    let (c1r0, c1cu, c1heap, _, c1err) = run_host_syscall(
+        store, "sol_alt_bn128_compression", g1, [0, HEAP_AT, 64, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert c1r0 == 0 && c1cu == 130 && c1err is .None
+    let (d1r0, d1cu, d1heap, _, d1err) = run_host_syscall(
+        store, "sol_alt_bn128_compression", c1heap.view_range(256, 288), [1, HEAP_AT, 32, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert d1r0 == 0 && d1cu == 498 && d1err is .None
+    assert std.bytes.eq(d1heap.view_range(256, 320), g1)
+
+    let (c2r0, c2cu, c2heap, _, c2err) = run_host_syscall(
+        store, "sol_alt_bn128_compression", g2, [2, HEAP_AT, 128, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert c2r0 == 0 && c2cu == 186 && c2err is .None
+    let (d2r0, d2cu, d2heap, _, d2err) = run_host_syscall(
+        store, "sol_alt_bn128_compression", c2heap.view_range(256, 320), [3, HEAP_AT, 64, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert d2r0 == 0 && d2cu == 13_710 && d2err is .None
+    assert std.bytes.eq(d2heap.view_range(256, 384), g2)
+
+    // --- Over-budget, alignment, unknown op, and 0-input edge cases ---
+    let (_, _, _, _, secp_oob) = run_host_syscall(
+        store, "sol_secp256k1_recover", secp_heap, [HEAP_AT, 1, HEAP_AT + 32, HEAP_AT + 128, 0], 25_000
+    )?
+    // Budget 25,000 minus 1 CU for CALL instruction leaves 24,999 -> OverBudget
+    assert secp_oob == .Some(.OverBudget)
+
+    let (p0_r0, p0_cu, _, _, p0_err) = run_host_syscall(
+        store, "sol_poseidon", pos_heap, [0, 0, HEAP_AT, 0, HEAP_AT + 256], 1_000_000
+    )?
+    assert p0_r0 == 1 && p0_cu == 542 && p0_err is .None
+    let (_, _, _, _, p_unaligned) = run_host_syscall(
+        store, "sol_poseidon", pos_heap, [0, 0, HEAP_AT + 4, 1, HEAP_AT + 256], 1_000_000
+    )?
+    assert p_unaligned == .Some(.Unaligned)
+
+    // Empty pairing (0 pairs): returns 1, costs 36364 + 0 + 85 + 0 + 32 = 36481
+    let (ep_r0, ep_cu, ep_heap, _, ep_err) = run_host_syscall(
+        store, "sol_alt_bn128_group_op", [], [3, HEAP_AT, 0, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert ep_r0 == 0 && ep_cu == 36_481 && ep_err is .None && ep_heap[287] == 1
+
+    // Unknown group_op / compression op -> BadAttribute with 0 CU charged
+    let (_, bad_op_cu, _, _, bad_op_err) = run_host_syscall(
+        store, "sol_alt_bn128_group_op", [], [99, HEAP_AT, 0, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert bad_op_cu == 0 && bad_op_err == .Some(.BadAttribute)
+    let (_, bad_cmp_cu, _, _, bad_cmp_err) = run_host_syscall(
+        store, "sol_alt_bn128_compression", [], [4, HEAP_AT, 0, HEAP_AT + 256, 0], 1_000_000
+    )?
+    assert bad_cmp_cu == 0 && bad_cmp_err == .Some(.BadAttribute)
+}
+
+priv fn seed_test_stakes(mut store: Store, entries: [(Key, u64)]) {
+    let encoded: Vec<u8> = Vec.with_capacity_u8(entries.len() * 40)
+    for entry in entries {
+        encoded.push_bytes(entry.0.bytes)
+        encoded.push_u64_le(entry.1)
+    }
+    store.put(EPOCH_STAKES_TABLE, Account { owner: SYSVAR, lamports: 1, data: move encoded, executable: false })
+    store.pin(EPOCH_STAKES_TABLE)
+}
+
+test "sol_get_epoch_stake defaults cleanly to 0 when unseeded and reads seeded vote/total stakes" {
+    let store = Store.new(std.crypto.SipKey.from_bytes([2; 16]))
+    let vote_a = Key { bytes: [0xaa; 32] }
+    let vote_b = Key { bytes: [0xbb; 32] }
+    let vote_c = Key { bytes: [0xcc; 32] }
+
+    // Unseeded store: defaults to 0 for total (100 CU) and per-vote (110 CU), marking doubt
+    let (tot0, cu0, _, doubt0, err0) = run_host_syscall(
+        store, "sol_get_epoch_stake", [], [0, 0, 0, 0, 0], 10_000
+    )?
+    assert tot0 == 0 && cu0 == 100 && doubt0 && err0 is .None
+
+    let (va0, cu1, _, doubt1, err1) = run_host_syscall(
+        store, "sol_get_epoch_stake", vote_a.bytes, [HEAP_AT, 0, 0, 0, 0], 10_000
+    )?
+    assert va0 == 0 && cu1 == 110 && doubt1 && err1 is .None
+
+    // Seed stake table and verify it survives store.settle() / read_sysvars()
+    seed_test_stakes(mut store, [(vote_a, 500_000_000_000), (vote_b, 1_250_000_000_000)])
+    store.settle()
+
+    let (tot_s, cu_t, _, dt, et) = run_host_syscall(
+        store, "sol_get_epoch_stake", [], [0, 0, 0, 0, 0], 10_000
+    )?
+    assert tot_s == 1_750_000_000_000 && cu_t == 100 && !dt && et is .None
+
+    let (va_s, cu_a, _, da, ea) = run_host_syscall(
+        store, "sol_get_epoch_stake", vote_a.bytes, [HEAP_AT, 0, 0, 0, 0], 10_000
+    )?
+    assert va_s == 500_000_000_000 && cu_a == 110 && !da && ea is .None
+
+    let (vb_s, cu_b, _, db, eb) = run_host_syscall(
+        store, "sol_get_epoch_stake", vote_b.bytes, [HEAP_AT, 0, 0, 0, 0], 10_000
+    )?
+    assert vb_s == 1_250_000_000_000 && cu_b == 110 && !db && eb is .None
+
+    let (vc_s, cu_c, _, dc, ec) = run_host_syscall(
+        store, "sol_get_epoch_stake", vote_c.bytes, [HEAP_AT, 0, 0, 0, 0], 10_000
+    )?
+    assert vc_s == 0 && cu_c == 110 && !dc && ec is .None
+
+    // Unreadable vote_addr triggers Memory fault; sol_get_sysvar blocks EPOCH_STAKES_TABLE (returns 2)
+    let (_, _, _, _, bad_ptr_err) = run_host_syscall(
+        store, "sol_get_epoch_stake", [], [0x9_0000_0000, 0, 0, 0, 0], 10_000
+    )?
+    assert bad_ptr_err == .Some(.Memory { at: 0x9_0000_0000, length: 32, write: false })
+    let (sys_r0, _, _, _, sys_err) = run_host_syscall(
+        store, "sol_get_sysvar", EPOCH_STAKES_TABLE.bytes, [HEAP_AT, HEAP_AT + 64, 0, 40, 0], 10_000
+    )?
+    assert sys_r0 == 2 && sys_err is .None
+
+    // Removing the stake table returns cleanly to unseeded default 0
+    store.remove(EPOCH_STAKES_TABLE)
+    let (tot_clr, _, _, dclr, _) = run_host_syscall(store, "sol_get_epoch_stake", [], [0, 0, 0, 0, 0], 10_000)?
+    assert tot_clr == 0 && dclr
+}

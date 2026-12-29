@@ -310,3 +310,170 @@ priv fn Machine.pure_heap(mut m: Machine, size: u64, free: u64) -> u64 {
     m.taken = from + size
     HEAP_AT + from
 }
+
+/// `sol_secp256k1_recover`: recovers a 64-byte uncompressed big-endian secp256k1 pubkey from a 32-byte hash,
+/// recovery ID `0..=3`, and 64-byte compact `(r, s)` signature. Costs 25,000 CU.
+fn Machine.pure_secp256k1_recover(mut m: Machine, program: Program) -> u64 fails { Fault } {
+    let hash_addr = m.r[1]
+    let recovery_id = m.r[2]
+    let sig_addr = m.r[3]
+    let result_addr = m.r[4]
+    m.spend(25_000)?
+    let _ = m.range(program, result_addr, 64, 1, 1, true)?
+    let hash_r = m.range(program, hash_addr, 32, 1, 1, false)?
+    let sig_r = m.range(program, sig_addr, 64, 1, 1, false)?
+    match secp256k1_recover(m.view(program, hash_r), recovery_id, m.view(program, sig_r)) {
+        .Ok(pubkey) => {
+            let out = m.range(program, result_addr, 64, 1, 1, true)?
+            m.put(out, pubkey)
+            0
+        }
+        .Err(code) => code,
+    }
+}
+
+/// `sol_poseidon`: BN254 Poseidon hash (Circomlib / Agave `Parameters::Bn254X5`), up to 12 inputs of 32B.
+/// Exact CU cost: `61 * n^2 + 542`.
+fn Machine.pure_poseidon(mut m: Machine, program: Program) -> u64 fails { Fault } {
+    let parameters = m.r[1]
+    let endianness = m.r[2]
+    let vals_addr = m.r[3]
+    let vals_len = m.r[4]
+    let result_addr = m.r[5]
+    if parameters != 0 || endianness > 1 { fail Fault.BadAttribute }
+    if vals_len > 12 { fail Fault.BadLength }
+    m.spend(61 * vals_len * vals_len + 542)?
+    let _ = m.range(program, result_addr, 32, 1, 1, true)?
+    let list = m.range(program, vals_addr, vals_len, 16, 8, false)?
+    let inputs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(vals_len)
+    for i in 0..vals_len {
+        let (at, length) = pure_piece(m.view(program, list), i)
+        let piece = m.range(program, at, length, 1, 1, false)?
+        inputs.push(m.view(program, piece).to_vec())
+    }
+    let .Some(digest) = poseidon_hash(inputs, endianness == 1) else { return 1 }
+    let out = m.range(program, result_addr, 32, 1, 1, true)?
+    m.put(out, digest)
+    0
+}
+
+/// `sol_alt_bn128_group_op`: BN254 G1_ADD(0), G1_SUB(1), G1_MUL(2), PAIRING(3), G2_ADD(4), G2_SUB(5), G2_MUL(6),
+/// plus little-endian variants (`op | 0x80`).
+fn Machine.pure_alt_bn128_group_op(mut m: Machine, program: Program) -> u64 fails { Fault } {
+    let op = m.r[1]
+    let input_addr = m.r[2]
+    let input_size = m.r[3]
+    let result_addr = m.r[4]
+    let le = (op & 0x80) != 0
+    let base_op = op & 0x7f
+    if (op & 0xffffffffffffff00) != 0 { fail Fault.BadAttribute }
+    let (cost, out_len): (u64, u64) = match base_op {
+        0 | 1 => (334, 64),
+        2 => (3_840, 64),
+        3 => {
+            let pairs = input_size / 192
+            let extra = pairs.saturating_sub(1)
+            let pair_extra = if extra > std.u64.MAX / 12_121 { std.u64.MAX } else { 12_121 * extra }
+            let total = 36_364u64.saturating_add(pair_extra).saturating_add(85).saturating_add(input_size).saturating_add(32)
+            (total, 32)
+        }
+        4 | 5 => (535, 128),
+        6 => (15_670, 128),
+        _ => fail Fault.BadAttribute,
+    }
+    m.spend(cost)?
+    let _ = m.range(program, result_addr, out_len, 1, 1, true)?
+    let inp = m.range(program, input_addr, input_size, 1, 1, false)?
+    match base_op {
+        0 => {
+            let .Some(res) = alt_bn128_g1_add(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 64, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+        1 => {
+            let .Some(res) = alt_bn128_g1_sub(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 64, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+        2 => {
+            let .Some(res) = alt_bn128_g1_mul(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 64, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+        3 => {
+            let .Some(res) = alt_bn128_pairing(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 32, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+        4 => {
+            let .Some(res) = alt_bn128_g2_add(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 128, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+        5 => {
+            let .Some(res) = alt_bn128_g2_sub(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 128, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+        _ => {
+            let .Some(res) = alt_bn128_g2_mul(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 128, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+    }
+}
+
+/// `sol_alt_bn128_compression`: G1 compress(0)/decompress(1) and G2 compress(2)/decompress(3),
+/// plus little-endian variants (`op | 0x80`). Costs `syscall_base_cost (100) + op_cost`.
+fn Machine.pure_alt_bn128_compression(mut m: Machine, program: Program) -> u64 fails { Fault } {
+    let op = m.r[1]
+    let input_addr = m.r[2]
+    let input_size = m.r[3]
+    let result_addr = m.r[4]
+    let le = (op & 0x80) != 0
+    let base_op = op & 0x7f
+    if (op & 0xffffffffffffff00) != 0 { fail Fault.BadAttribute }
+    let (cost, out_len): (u64, u64) = match base_op {
+        0 => (130, 32),
+        1 => (498, 64),
+        2 => (186, 64),
+        3 => (13_710, 128),
+        _ => fail Fault.BadAttribute,
+    }
+    m.spend(cost)?
+    let _ = m.range(program, result_addr, out_len, 1, 1, true)?
+    let inp = m.range(program, input_addr, input_size, 1, 1, false)?
+    match base_op {
+        0 => {
+            let .Some(res) = alt_bn128_g1_compress(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 32, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+        1 => {
+            let .Some(res) = alt_bn128_g1_decompress(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 64, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+        2 => {
+            let .Some(res) = alt_bn128_g2_compress(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 64, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+        _ => {
+            let .Some(res) = alt_bn128_g2_decompress(m.view(program, inp), le) else { return 1 }
+            let out = m.range(program, result_addr, 128, 1, 1, true)?
+            m.put(out, res)
+            0
+        }
+    }
+}

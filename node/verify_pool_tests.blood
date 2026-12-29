@@ -1,0 +1,60 @@
+/// Tests for the multi-core Ed25519 Verify Tile pool.
+namespace bloodclient
+
+test "VerifyPool verifies valid and invalid Ed25519 batches concurrently across worker threads" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let id = Identity.from_seed([7u8; 32])
+        let msg1 = b"blood-client-verify-tile-msg-1".to_vec()
+        let msg2 = b"blood-client-verify-tile-msg-2".to_vec()
+        let sig1 = id.sign(msg1)
+        let sig2 = id.sign(msg2)
+        let bad_sig = sig2
+        bad_sig[0] ^= 0xff
+
+        let pool = VerifyPool.start(2)
+        defer pool.close()
+        assert pool.worker_count() == 2
+
+        let ok_job = VerifyJob {
+            slot: 100
+            kind: .BlockChunk
+            raw_txs: []
+            items: [
+                VerifyItem { key: id.key, seal: sig1, msg: msg1.clone() },
+                VerifyItem { key: id.key, seal: sig2, msg: msg2.clone() },
+            ]
+        }
+        let bad_job = VerifyJob {
+            slot: 101
+            kind: .BlockChunk
+            raw_txs: []
+            items: [
+                VerifyItem { key: id.key, seal: bad_sig, msg: msg2.clone() },
+            ]
+        }
+        assert pool.try_submit(move ok_job) is .None
+        assert pool.try_submit(move bad_job) is .None
+
+        let got: Vec<VerifyResult> = []
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        while got.len() < 2 && std.sys.Clock.now() < deadline {
+            let _ = pool.drain_results(mut got)
+        }
+        assert got.len() == 2
+
+        let saw_ok = false
+        let saw_bad = false
+        for r in got {
+            if r.slot == 100 {
+                assert !r.failed
+                assert r.checked == 2
+                saw_ok = true
+            } else if r.slot == 101 {
+                assert r.failed
+                saw_bad = true
+            }
+        }
+        assert saw_ok
+        assert saw_bad
+    }
+}

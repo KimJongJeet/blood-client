@@ -1,0 +1,187 @@
+/// Zero-copy `/dev/shm` lock-free Single-Producer Multi-Consumer (SPMC) ring (`BSHM` v3) for
+/// streaming `BTAP` v1/v2 frames (`Block`, `EARLY_SLOT`, `EARLY_BATCH`) from Blood `node` to
+/// Rust `blood-state` and Blood `svm` with sub-50us IPC latency and zero TCP loopback copies.
+///
+/// Exact shared binary layout (little-endian, 64-byte cache-line aligned):
+///   Header (bytes 0..64):
+///     +0..4   magic          = "BSHM" (0x4d48_5342 u32 LE)
+///     +4..8   version        = 3 (u32 LE)
+///     +8..12  mcache_entries = 256 (u32 LE, power of 2)
+///     +12..16 dcache_size    = 67_108_864 (u32 LE, 64 MiB)
+///     +16..24 write_seq      = monotonically increasing published frame count (u64 LE, Release)
+///     +24..32 dcache_head    = next byte offset in dcache (u64 LE)
+///     +32..40 writer_epoch   = random 64-bit startup epoch so readers detect node restarts
+///     +40..64 reserved (zeros)
+///
+///   Metadata ring `mcache` (bytes 64..16_448, 256 entries × 64 bytes):
+///     Entry `idx = seq & 255` at offset `64 + idx * 64`:
+///     +0..8   seqlock        = odd (`seq*2 + 1`) while writing, even (`seq*2 + 2`) when published
+///     +8..12  frame_type     = 1 (Block), 2 (EARLY_SLOT), 3 (EARLY_BATCH)
+///     +12..16 frame_len      = exact byte length of the BTAP wire frame in `dcache`
+///     +16..24 dcache_off     = contiguous 8-byte aligned offset inside `dcache`
+///     +24..32 slot           = Solana slot number
+///     +32..40 written_ns     = monotonic publish timestamp (ns)
+///     +40..64 reserved (zeros)
+///
+///   Data ring `dcache` (bytes 16_448 .. 67_125_312, 64 MiB):
+///     Contiguous 8-byte aligned raw `BTAP` frames (`magic[4] | frame_len[4] | payload[...]`).
+namespace bloodclient
+
+pub const SHM_MAGIC: u32 = 0x4d48_5342u32
+pub const SHM_VERSION: u32 = 3u32
+pub const SHM_HEADER_BYTES: u64 = 64
+pub const SHM_MCACHE_ENTRIES: u64 = 256
+pub const SHM_MCACHE_MASK: u64 = 255
+pub const SHM_MCACHE_ENTRY_BYTES: u64 = 64
+pub const SHM_MCACHE_OFFSET: u64 = 64
+pub const SHM_DCACHE_OFFSET: u64 = SHM_HEADER_BYTES + SHM_MCACHE_ENTRIES * SHM_MCACHE_ENTRY_BYTES
+pub const SHM_DCACHE_SIZE: u64 = 67_108_864
+pub const SHM_TOTAL_BYTES: u64 = SHM_DCACHE_OFFSET + SHM_DCACHE_SIZE
+
+/// Linear owner of the `/dev/shm` `BSHM` v3 shared-memory ring writer.
+pub linear struct ShmRing {
+    map: std.SharedReadWriteMap
+    dcache_size: u64
+    write_seq: u64
+    dcache_head: u64
+    writer_epoch: u64
+    published: u64
+    skipped_oversize: u64
+}
+
+/// Returns an inactive no-op ring (used when `BTAP_SHM_PATH` is unset).
+pub fn ShmRing.inactive() -> ShmRing {
+    ShmRing {
+        map: std.SharedReadWriteMap.empty()
+        dcache_size: 0
+        write_seq: 0
+        dcache_head: 0
+        writer_epoch: 0
+        published: 0
+        skipped_oversize: 0
+    }
+}
+
+/// Whether this shared-memory ring is mapped and live.
+pub fn ShmRing.is_live(r: ShmRing) -> bool { r.map.is_live() }
+
+/// Opens or creates a `BSHM` v3 ring at `path` with explicit `dcache_size` (64 MiB in prod,
+/// smaller sizes permitted in unit tests) and initializes the header cleanly.
+pub fn ShmRing.open_sized(path: str, dcache_size: u64, epoch: u64) -> ShmRing needs { std.sys.Fs } fails { std.sys.IoError } {
+    let total = SHM_DCACHE_OFFSET + dcache_size
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, total)?
+    let map = std.sys.mmap_shm_rw_fd(fd)?
+    let h = map.handle()
+    if h.try_pin() is .Some(pin) {
+        let _ = pin.zero(0, SHM_DCACHE_OFFSET)
+        let _ = pin.store_u32_le(0, SHM_MAGIC)
+        let _ = pin.store_u32_le(4, SHM_VERSION)
+        let _ = pin.store_u32_le(8, SHM_MCACHE_ENTRIES.to_u32())
+        let _ = pin.store_u32_le(12, dcache_size.to_u32())
+        let _ = pin.store_u64_le(16, 0)
+        let _ = pin.store_u64_le(24, 0)
+        let _ = pin.store_u64_le(32, epoch)
+        pin.fence_release()
+        pin.release()
+    }
+    ShmRing {
+        map: move map
+        dcache_size
+        write_seq: 0
+        dcache_head: 0
+        writer_epoch: epoch
+        published: 0
+        skipped_oversize: 0
+    }
+}
+
+/// Opens the production 64 MiB `BSHM` v3 ring at `path`.
+pub fn ShmRing.open(path: str, epoch: u64) -> ShmRing needs { std.sys.Fs } fails { std.sys.IoError } {
+    ShmRing.open_sized(path, SHM_DCACHE_SIZE, epoch)?
+}
+
+/// Writes `bytes` into `pin` at 8-byte aligned `dst_off` using 8-byte `store_u64_le` strides
+/// (zero unsafe pointers, ~3us for a 50 KB Solana block).
+priv fn write_bytes_aligned(pin: std.SharedRwPin, dst_off: u64, bytes: [u8]) -> bool {
+    let len = bytes.len()
+    let full = len & 0xffff_ffff_ffff_fff8u64
+    let i: u64 = 0
+    while i < full {
+        let word = std.bytes.load_u64_le(bytes, i)
+        if !pin.store_u64_le(dst_off + i, word) { return false }
+        i += 8
+    }
+    let rem = len - full
+    if rem > 0 {
+        let tail: u64 = 0
+        for b in 0..rem {
+            tail |= bytes[full + b].to_u64() << (b * 8)
+        }
+        if !pin.store_u64_le(dst_off + full, tail) { return false }
+    }
+    true
+}
+
+/// Publishes one raw `BTAP` v1/v2 wire frame into the lock-free `/dev/shm` ring.
+/// Returns `true` if published, `false` if the ring is inactive or the frame exceeds `dcache_size`.
+pub fn ShmRing.publish(mut r: ShmRing, frame_type: u8, slot: u64, now_ns: u64, frame: [u8]) -> bool {
+    if !r.map.is_live() || frame.is_empty() { return false }
+    let aligned = (frame.len() + 7) & 0xffff_ffff_ffff_fff8u64
+    if aligned > r.dcache_size {
+        r.skipped_oversize += 1
+        return false
+    }
+    let off = r.dcache_head
+    if off + aligned > r.dcache_size { off = 0 }
+
+    let h = r.map.handle()
+    let .Some(pin) = h.try_pin() else { return false }
+    defer pin.release()
+
+    let seq = r.write_seq
+    let moff = SHM_MCACHE_OFFSET + (seq & SHM_MCACHE_MASK) * SHM_MCACHE_ENTRY_BYTES
+
+    // 1. Mark mcache slot odd (write-in-progress) and issue release fence.
+    let _ = pin.store_u64_le(moff, seq * 2 + 1)
+    pin.fence_release()
+
+    // 2. Copy raw BTAP frame contiguously into dcache.
+    if !write_bytes_aligned(pin, SHM_DCACHE_OFFSET + off, frame) { return false }
+
+    // 3. Populate mcache metadata fields.
+    let _ = pin.store_u32_le(moff + 8, frame_type.to_u32())
+    let _ = pin.store_u32_le(moff + 12, frame.len().to_u32())
+    let _ = pin.store_u64_le(moff + 16, off)
+    let _ = pin.store_u64_le(moff + 24, slot)
+    let _ = pin.store_u64_le(moff + 32, now_ns)
+    pin.fence_release()
+
+    // 4. Commit mcache slot even seqlock (`seq*2 + 2`) and advance header `write_seq`.
+    let _ = pin.store_u64_le(moff, seq * 2 + 2)
+    let next_head = off + aligned
+    let _ = pin.store_u64_le(24, next_head)
+    pin.fence_release()
+    let _ = pin.store_u64_le(16, seq + 1)
+    pin.fence_release()
+
+    r.write_seq = seq + 1
+    r.dcache_head = next_head
+    r.published += 1
+    true
+}
+
+/// Inspects a raw `BTAP` frame header (`magic[4] | frame_len[4] | type[1] | slot[8]`) and publishes it.
+pub fn ShmRing.publish_btap(mut r: ShmRing, now_ns: u64, frame: [u8]) -> bool {
+    if !r.map.is_live() || frame.len() < TAP_HEADER_LEN + 9 { return false }
+    let frame_type = frame[TAP_HEADER_LEN]
+    let slot = std.bytes.load_u64_le(frame, TAP_HEADER_LEN + 1)
+    r.publish(frame_type, slot, now_ns, frame)
+}
+
+/// Closes and unmaps the shared-memory ring cleanly. Returns `true` if unmapped without error.
+pub fn ShmRing.close(move r: ShmRing) -> bool {
+    let ShmRing { map, .. } = move r
+    try { map.close()?; true } catch { std.os.Errno { .. } => false }
+}

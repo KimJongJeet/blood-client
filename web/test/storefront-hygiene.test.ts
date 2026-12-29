@@ -275,8 +275,8 @@ test("RpcWorkbench.tsx keeps RpcBenchmark below the playground and preserves Wav
     "RpcWorkbench.tsx must not hoist a #speed-test jump link above the playground",
   );
 
-  // Wave B polish + sharpened 3rd KPI invariants
-  assert.ok(code.includes("35 RPC · 7 WS"), 'RpcWorkbench.tsx must preserve "35 RPC · 7 WS"');
+  // Wave B + Wave 1–3 polish + sharpened 3rd KPI invariants
+  assert.ok(code.includes("48 RPC · 7 WS"), 'RpcWorkbench.tsx must preserve "48 RPC · 7 WS"');
   assert.ok(code.includes("JSON-RPC 2.0"), 'RpcWorkbench.tsx must preserve "JSON-RPC 2.0"');
   assert.ok(code.includes("FEE_BAR_SLOTS = 30"), "RpcWorkbench.tsx must preserve 30-bar priority fee chart");
   assert.ok(code.includes("SVM Local State"), 'RpcWorkbench.tsx must render "SVM Local State" KPI');

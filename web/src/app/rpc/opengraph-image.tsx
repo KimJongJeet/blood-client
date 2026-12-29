@@ -6,7 +6,7 @@ export const contentType = "image/png";
 
 const STATS = [
   { value: "0.37ms", label: "500-Token Whale", accent: false },
-  { value: "35 RPC · 7 WS", label: "Full Surface", accent: false },
+  { value: "48 RPC · gRPC", label: "Yellowstone + WS", accent: false },
   { value: "$0", label: "Zero External RPC", accent: true },
 ] as const;
 

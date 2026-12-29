@@ -19,8 +19,23 @@ priv const CALL_SCHEDULE: u32 = syscall("sol_get_epoch_schedule_sysvar")
 priv const CALL_REWARDS: u32 = syscall("sol_get_epoch_rewards_sysvar")
 priv const CALL_RESTART: u32 = syscall("sol_get_last_restart_slot")
 priv const CALL_STAKE: u32 = syscall("sol_get_epoch_stake")
+priv const CALL_SECP256K1_RECOVER: u32 = syscall("sol_secp256k1_recover")
+priv const CALL_POSEIDON: u32 = syscall("sol_poseidon")
+priv const CALL_ALT_BN128_GROUP_OP: u32 = syscall("sol_alt_bn128_group_op")
+priv const CALL_ALT_BN128_COMPRESSION: u32 = syscall("sol_alt_bn128_compression")
 priv const CALL_ABORT: u32 = syscall("abort")
 priv const CALL_PANIC: u32 = syscall("sol_panic_")
+
+/// Internal reserved key storing the seeded epoch stake map `(vote_pubkey: 32B, stake: u64_le)*` in `Store`.
+/// Blocked from `sol_get_sysvar` so programs can only observe it through `sol_get_epoch_stake`.
+pub const EPOCH_STAKES_TABLE: Key = Key {
+    bytes: [
+        0xee, 0x57, 0xac, 0xe0, 0x42, 0x6c, 0x6f, 0x6f,
+        0x64, 0x53, 0x74, 0x61, 0x6b, 0x65, 0x54, 0x61,
+        0x62, 0x6c, 0x65, 0x56, 0x31, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ],
+}
 
 /// The most bytes a program may return.
 priv const ANSWER_MOST: u64 = 1024
@@ -91,18 +106,39 @@ pub fn Run.serve(mut r: Run, store: Store, mut m: Machine, program: Program, mut
     if name == CALL_RESTART { return r.tell(store, mut m, frame, RESTART, 8)? }
     if name == CALL_SYSVAR { return r.tell_part(store, mut m, program, frame)? }
     if name == CALL_STAKE {
-        // Nobody asks how much is staked with whom, and we do not know: nothing.
-        pay(mut m, if m.register(1) == 0 { 100 } else { 110 })?
-        let _ = reach(m, program, m.register(1), if m.register(1) == 0 { 0 } else { 32 })?
-        r.doubt = true
-        return 0
+        let vote_addr = m.register(1)
+        if vote_addr == 0 {
+            pay(mut m, 100)?
+            match r.epoch_stake(store, .None) {
+                .Some(total) => return total,
+                .None => { r.doubt = true; return 0 }
+            }
+        }
+        pay(mut m, 110)?
+        let vote = key_at(reach(m, program, vote_addr, 32)?, 0)
+        match r.epoch_stake(store, .Some(vote)) {
+            .Some(amount) => return amount,
+            .None => { r.doubt = true; return 0 }
+        }
+    }
+    if name == CALL_SECP256K1_RECOVER {
+        return try { m.pure_secp256k1_recover(program)? } catch { why => fail Broke { why } }
+    }
+    if name == CALL_POSEIDON {
+        return try { m.pure_poseidon(program)? } catch { why => fail Broke { why } }
+    }
+    if name == CALL_ALT_BN128_GROUP_OP {
+        return try { m.pure_alt_bn128_group_op(program)? } catch { why => fail Broke { why } }
+    }
+    if name == CALL_ALT_BN128_COMPRESSION {
+        return try { m.pure_alt_bn128_compression(program)? } catch { why => fail Broke { why } }
     }
     if name == CALL_ABORT { fail Words { text: "SBF program panicked" } }
     if name == CALL_PANIC {
         pay(mut m, m.register(2))?
         let file = reach(m, program, m.register(1), m.register(2))?.to_vec()
-        let name = Vec.into_str(move file) ?? "?"
-        fail Words { text: "SBF program Panicked in $name at ${m.register(3)}:${m.register(4)}" }
+        let file_name = Vec.into_str(move file) ?? "?"
+        fail Words { text: "SBF program Panicked in $file_name at ${m.register(3)}:${m.register(4)}" }
     }
     r.doubt = true
     fail Broke { why: .Unsupported }
@@ -199,8 +235,40 @@ priv fn Run.tell_part(r: Run, store: Store, mut m: Machine, program: Program, fr
     let key = key_at(reach(m, program, m.register(1), 32)?, 0)
     if length > std.u64.MAX - offset || length > std.u64.MAX - at { fail OVERFLOW }
     let .Some(data) = store.sysvar(key) else { return 2 }
-    if key == BLOCKHASHES { return 2 }
+    if key == BLOCKHASHES || key == EPOCH_STAKES_TABLE { return 2 }
     if offset + length > data.len() { return 1 }
     put(mut m, at, data[offset..offset + length])?
     0
+}
+
+/// Reads the seeded epoch stake table for `sol_get_epoch_stake`: total active stake when `vote` is `None`,
+/// or active stake for a specific vote account when `vote` is `Some(key)`. Checks `Store` account storage
+/// under `EPOCH_STAKES_TABLE` (which persists across `Store.read_sysvars()` / `Store.settle()`) and falls back
+/// to `Store.sysvar(EPOCH_STAKES_TABLE)`. Returns `None` when no stake table is seeded.
+pub fn Run.epoch_stake(r: Run, store: Store, vote: Option<Key>) -> Option<u64> {
+    let _ = r.left
+    let place = store.place(EPOCH_STAKES_TABLE)
+    let data: [u8] = if place != NO_PLACE {
+        store.kept[place].account.data
+    } else {
+        store.sysvar(EPOCH_STAKES_TABLE)?
+    }
+    let n = data.len() / 40
+    match vote {
+        .None => {
+            let total: u64 = 0
+            for i in 0..n {
+                total = total.saturating_add(std.bytes.load_u64_le(data, i * 40 + 32))
+            }
+            .Some(total)
+        }
+        .Some(target) => {
+            for i in 0..n {
+                if key_at(data, i * 40) == target {
+                    return .Some(std.bytes.load_u64_le(data, i * 40 + 32))
+                }
+            }
+            .Some(0)
+        }
+    }
 }

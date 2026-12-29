@@ -1,0 +1,833 @@
+/// Native Solana signature verification precompile programs:
+/// - `Ed25519SigVerify111111111111111111111111111` (RFC 8032 strict Ed25519)
+/// - `KeccakSecp256k11111111111111111111111111111` (Keccak-256 + secp256k1 Ethereum address recovery)
+/// - `Secp256r1SigVerify1111111111111111111111111` (SIMD-0075 NIST P-256 ECDSA with strict low-S enforcement)
+namespace svm
+
+/// Exact Solana `PrecompileError` discriminant codes mapped to `InstructionError::Custom(code)`.
+pub const PRECOMPILE_INVALID_PUBLIC_KEY: Wrong = custom(0)
+pub const PRECOMPILE_INVALID_RECOVERY_ID: Wrong = custom(1)
+pub const PRECOMPILE_INVALID_SIGNATURE: Wrong = custom(2)
+pub const PRECOMPILE_INVALID_DATA_OFFSETS: Wrong = custom(3)
+pub const PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE: Wrong = custom(4)
+
+/// Special `instruction_index` sentinel in Ed25519 / Secp256r1 offsets referring to the current instruction's own data.
+priv const PC_CURRENT_IX: u16 = 0xffffu16
+
+/// Ed25519 header and payload sizes.
+priv const PC_ED25519_OFFSETS_START: u64 = 2
+priv const PC_ED25519_OFFSETS_SIZE: u64 = 14
+priv const PC_ED25519_PUBKEY_SIZE: u64 = 32
+priv const PC_ED25519_SIG_SIZE: u64 = 64
+
+/// KeccakSecp256k1 header and payload sizes.
+priv const PC_SECP256K1_OFFSETS_START: u64 = 1
+priv const PC_SECP256K1_OFFSETS_SIZE: u64 = 11
+priv const PC_SECP256K1_ETH_ADDR_SIZE: u64 = 20
+priv const PC_SECP256K1_SIG_SIZE: u64 = 64
+
+/// SIMD-0075 Secp256r1 header and payload sizes.
+priv const PC_SECP256R1_OFFSETS_START: u64 = 2
+priv const PC_SECP256R1_OFFSETS_SIZE: u64 = 14
+priv const PC_SECP256R1_PUBKEY_SIZE: u64 = 33
+priv const PC_SECP256R1_SIG_SIZE: u64 = 64
+priv const PC_SECP256R1_MAX_SIGS: u64 = 8
+
+// ============================================================================
+// 256-bit unsigned integer & 4-limb CIOS Montgomery modular arithmetic
+// ============================================================================
+
+priv struct PcMontMod {
+    m: [u64; 4]
+    m_inv: u64
+    one: [u64; 4]
+    r2: [u64; 4]
+    m_minus_2: [u64; 4]
+}
+
+priv struct PcCurve {
+    fp: PcMontMod
+    fn_mod: PcMontMod
+    a_m: [u64; 4]
+    b_m: [u64; 4]
+    gx_m: [u64; 4]
+    gy_m: [u64; 4]
+    sqrt_exp: [u64; 4]
+}
+
+/// Jacobian projective point `(X, Y, Z)` in Montgomery coordinates over `fp`.
+/// Point at infinity is represented by `inf == true` (or `z == 0`).
+@derive(Copy)
+priv struct PcJacPoint {
+    x: [u64; 4]
+    y: [u64; 4]
+    z: [u64; 4]
+    inf: bool
+}
+
+priv const PC_U256_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+priv const PC_U256_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+
+/// Ed25519 field prime `2^255 - 19`, `p - 1`, and group order `L`.
+priv const PC_ED25519_P: [u64; 4] = [0xffffffffffffffedu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64]
+priv const PC_ED25519_P_MINUS_1: [u64; 4] = [0xffffffffffffffecu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffffffffffffu64]
+priv const PC_ED25519_L: [u64; 4] = [0x5812631a5cf5d3edu64, 0x14def9dea2f79cd6u64, 0x0000000000000000u64, 0x1000000000000000u64]
+
+/// secp256k1 field `p = 2^256 - 2^32 - 977` and scalar order `n`.
+priv const PC_K256_P: PcMontMod = PcMontMod {
+    m: [0xfffffffefffffc2fu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64],
+    m_inv: 0xd838091dd2253531u64,
+    one: [0x00000001000003d1u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64],
+    r2: [0x000007a2000e90a1u64, 0x0000000000000001u64, 0x0000000000000000u64, 0x0000000000000000u64],
+    m_minus_2: [0xfffffffefffffc2du64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64],
+}
+
+priv const PC_K256_N: PcMontMod = PcMontMod {
+    m: [0xbfd25e8cd0364141u64, 0xbaaedce6af48a03bu64, 0xfffffffffffffffeu64, 0xffffffffffffffffu64],
+    m_inv: 0x4b0dff665588b13fu64,
+    one: [0x402da1732fc9bebfu64, 0x4551231950b75fc4u64, 0x0000000000000001u64, 0x0000000000000000u64],
+    r2: [0x896cf21467d7d140u64, 0x741496c20e7cf878u64, 0xe697f5e45bcd07c6u64, 0x9d671cd581c69bc5u64],
+    m_minus_2: [0xbfd25e8cd036413fu64, 0xbaaedce6af48a03bu64, 0xfffffffffffffffeu64, 0xffffffffffffffffu64],
+}
+
+priv const PC_K256_SQRT_EXP: [u64; 4] = [0xffffffffbfffff0cu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x3fffffffffffffffu64]
+priv const PC_K256_GX: [u64; 4] = [0x59f2815b16f81798u64, 0x029bfcdb2dce28d9u64, 0x55a06295ce870b07u64, 0x79be667ef9dcbbacu64]
+priv const PC_K256_GY: [u64; 4] = [0x9c47d08ffb10d4b8u64, 0xfd17b448a6855419u64, 0x5da4fbfc0e1108a8u64, 0x483ada7726a3c465u64]
+
+/// NIST P-256 (secp256r1) field `p`, scalar order `n`, and half-order `n / 2` for SIMD-0075 low-S enforcement.
+priv const PC_P256_P: PcMontMod = PcMontMod {
+    m: [0xffffffffffffffffu64, 0x00000000ffffffffu64, 0x0000000000000000u64, 0xffffffff00000001u64],
+    m_inv: 0x0000000000000001u64,
+    one: [0x0000000000000001u64, 0xffffffff00000000u64, 0xffffffffffffffffu64, 0x00000000fffffffeu64],
+    r2: [0x0000000000000003u64, 0xfffffffbffffffffu64, 0xfffffffffffffffeu64, 0x00000004fffffffdu64],
+    m_minus_2: [0xfffffffffffffffdu64, 0x00000000ffffffffu64, 0x0000000000000000u64, 0xffffffff00000001u64],
+}
+
+priv const PC_P256_N: PcMontMod = PcMontMod {
+    m: [0xf3b9cac2fc632551u64, 0xbce6faada7179e84u64, 0xffffffffffffffffu64, 0xffffffff00000000u64],
+    m_inv: 0xccd1c8aaee00bc4fu64,
+    one: [0x0c46353d039cdaafu64, 0x4319055258e8617bu64, 0x0000000000000000u64, 0x00000000ffffffffu64],
+    r2: [0x83244c95be79eea2u64, 0x4699799c49bd6fa6u64, 0x2845b2392b6bec59u64, 0x66e12d94f3d95620u64],
+    m_minus_2: [0xf3b9cac2fc63254fu64, 0xbce6faada7179e84u64, 0xffffffffffffffffu64, 0xffffffff00000000u64],
+}
+
+priv const PC_P256_HALF_N: [u64; 4] = [0x79dce5617e3192a8u64, 0xde737d56d38bcf42u64, 0x7fffffffffffffffu64, 0x7fffffff80000000u64]
+priv const PC_P256_SQRT_EXP: [u64; 4] = [0x0000000000000000u64, 0x0000000040000000u64, 0x4000000000000000u64, 0x3fffffffc0000000u64]
+priv const PC_P256_A: [u64; 4] = [0xfffffffffffffffcu64, 0x00000000ffffffffu64, 0x0000000000000000u64, 0xffffffff00000001u64]
+priv const PC_P256_B: [u64; 4] = [0x3bce3c3e27d2604bu64, 0x651d06b0cc53b0f6u64, 0xb3ebbd55769886bcu64, 0x5ac635d8aa3a93e7u64]
+priv const PC_P256_GX: [u64; 4] = [0xf4a13945d898c296u64, 0x77037d812deb33a0u64, 0xf8bce6e563a440f2u64, 0x6b17d1f2e12c4247u64]
+priv const PC_P256_GY: [u64; 4] = [0xcbb6406837bf51f5u64, 0x2bce33576b315eceu64, 0x8ee7eb4a7c0f9e16u64, 0x4fe342e2fe1a7f9bu64]
+
+@inline
+priv fn pc_u256_is_zero(a: [u64; 4]) -> bool {
+    (a[0] | a[1] | a[2] | a[3]) == 0
+}
+
+/// Returns -1 if `a < b`, 0 if `a == b`, +1 if `a > b`.
+@inline
+priv fn pc_u256_cmp(a: [u64; 4], b: [u64; 4]) -> i64 {
+    let i: u64 = 4
+    while i > 0 {
+        i -= 1
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    0
+}
+
+@inline @overflow(wrap)
+priv fn pc_u256_add_carry(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let (s0, c0) = std.u64.carrying_add(a[0], b[0], false)
+    let (s1, c1) = std.u64.carrying_add(a[1], b[1], c0)
+    let (s2, c2) = std.u64.carrying_add(a[2], b[2], c1)
+    let (s3, c3) = std.u64.carrying_add(a[3], b[3], c2)
+    ([s0, s1, s2, s3], c3)
+}
+
+@inline @overflow(wrap)
+priv fn pc_u256_sub_borrow(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let (d0, b0) = std.u64.borrowing_sub(a[0], b[0], false)
+    let (d1, b1) = std.u64.borrowing_sub(a[1], b[1], b0)
+    let (d2, b2) = std.u64.borrowing_sub(a[2], b[2], b1)
+    let (d3, b3) = std.u64.borrowing_sub(a[3], b[3], b2)
+    ([d0, d1, d2, d3], b3)
+}
+
+@inline @overflow(wrap)
+priv fn pc_u256_add_raw(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s, _) = pc_u256_add_carry(a, b)
+    s
+}
+
+@inline @overflow(wrap)
+priv fn pc_u256_sub_raw(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (d, _) = pc_u256_sub_borrow(a, b)
+    d
+}
+
+priv fn pc_load_u64_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 56)
+        | (b[at + 1].to_u64() << 48)
+        | (b[at + 2].to_u64() << 40)
+        | (b[at + 3].to_u64() << 32)
+        | (b[at + 4].to_u64() << 24)
+        | (b[at + 5].to_u64() << 16)
+        | (b[at + 6].to_u64() << 8)
+        | b[at + 7].to_u64()
+}
+
+priv fn pc_store_u64_be(mut dst: [u8], at: u64, v: u64) {
+    dst[at] = ((v >> 56) & 0xff).to_u8()
+    dst[at + 1] = ((v >> 48) & 0xff).to_u8()
+    dst[at + 2] = ((v >> 40) & 0xff).to_u8()
+    dst[at + 3] = ((v >> 32) & 0xff).to_u8()
+    dst[at + 4] = ((v >> 24) & 0xff).to_u8()
+    dst[at + 5] = ((v >> 16) & 0xff).to_u8()
+    dst[at + 6] = ((v >> 8) & 0xff).to_u8()
+    dst[at + 7] = (v & 0xff).to_u8()
+}
+
+priv fn pc_be_to_u256(b: [u8]) -> [u64; 4] {
+    [
+        pc_load_u64_be(b, 24),
+        pc_load_u64_be(b, 16),
+        pc_load_u64_be(b, 8),
+        pc_load_u64_be(b, 0),
+    ]
+}
+
+priv fn pc_u256_to_be(x: [u64; 4], mut dst: [u8], at: u64) {
+    pc_store_u64_be(mut dst, at, x[3])
+    pc_store_u64_be(mut dst, at + 8, x[2])
+    pc_store_u64_be(mut dst, at + 16, x[1])
+    pc_store_u64_be(mut dst, at + 24, x[0])
+}
+
+@inline
+priv fn pc_u256_bit(x: [u64; 4], bit: u64) -> bool {
+    ((x[bit / 64] >> (bit % 64)) & 1u64) == 1u64
+}
+
+/// Reduces any 256-bit value `x` modulo `m` when `m > 2^255`.
+@inline
+priv fn pc_u256_reduce_once(x: [u64; 4], m: [u64; 4]) -> [u64; 4] {
+    if pc_u256_cmp(x, m) >= 0 { pc_u256_sub_raw(x, m) } else { x }
+}
+
+/// 4-limb CIOS Montgomery multiplication: returns `a * b * R^-1 mod m` strictly in `[0, m - 1]`.
+@overflow(wrap)
+priv fn pc_mont_mul(a: [u64; 4], b: [u64; 4], md: PcMontMod) -> [u64; 4] {
+    let t: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let m = md.m
+    for i in 0..4 {
+        let ai = a[i]
+        let carry: u64 = 0
+        for j in 0..4 {
+            let prod = ai.mul_wide(b[j])
+            let (s1, c1) = std.u64.carrying_add(t[j], prod.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry, false)
+            t[j] = s2
+            carry = prod.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+        }
+        let (t4_new, c_top) = std.u64.carrying_add(t[4], carry, false)
+        t[4] = t4_new
+        let t5: u64 = if c_top { 1u64 } else { 0u64 }
+
+        let u = t[0] * md.m_inv
+        let p0 = u.mul_wide(m[0])
+        let (_, c0) = std.u64.carrying_add(t[0], p0.lo, false)
+        let carry2 = p0.hi + (if c0 { 1u64 } else { 0u64 })
+        for j in 1..4 {
+            let prod = u.mul_wide(m[j])
+            let (s1, c1) = std.u64.carrying_add(t[j], prod.lo, false)
+            let (s2, c2) = std.u64.carrying_add(s1, carry2, false)
+            t[j - 1] = s2
+            carry2 = prod.hi + (if c1 { 1u64 } else { 0u64 }) + (if c2 { 1u64 } else { 0u64 })
+        }
+        let (s4, c4) = std.u64.carrying_add(t[4], carry2, false)
+        t[3] = s4
+        t[4] = t5 + (if c4 { 1u64 } else { 0u64 })
+    }
+    let out: [u64; 4] = [t[0], t[1], t[2], t[3]]
+    if t[4] != 0 || pc_u256_cmp(out, m) >= 0 {
+        out = pc_u256_sub_raw(out, m)
+    }
+    out
+}
+
+@inline
+priv fn pc_mont_sq(a: [u64; 4], md: PcMontMod) -> [u64; 4] { pc_mont_mul(a, a, md) }
+
+@inline
+priv fn pc_mont_to(x: [u64; 4], md: PcMontMod) -> [u64; 4] { pc_mont_mul(x, md.r2, md) }
+
+@inline
+priv fn pc_mont_from(x: [u64; 4], md: PcMontMod) -> [u64; 4] { pc_mont_mul(x, PC_U256_ONE, md) }
+
+@inline
+priv fn pc_mont_add(a: [u64; 4], b: [u64; 4], md: PcMontMod) -> [u64; 4] {
+    let (s, carry) = pc_u256_add_carry(a, b)
+    if carry || pc_u256_cmp(s, md.m) >= 0 { pc_u256_sub_raw(s, md.m) } else { s }
+}
+
+@inline
+priv fn pc_mont_sub(a: [u64; 4], b: [u64; 4], md: PcMontMod) -> [u64; 4] {
+    let (d, borrow) = pc_u256_sub_borrow(a, b)
+    if borrow { pc_u256_add_raw(d, md.m) } else { d }
+}
+
+@inline
+priv fn pc_mont_neg(a: [u64; 4], md: PcMontMod) -> [u64; 4] {
+    if pc_u256_is_zero(a) { a } else { pc_u256_sub_raw(md.m, a) }
+}
+
+@inline
+priv fn pc_mont_double(a: [u64; 4], md: PcMontMod) -> [u64; 4] { pc_mont_add(a, a, md) }
+
+priv fn pc_mont_pow(base_m: [u64; 4], exp: [u64; 4], md: PcMontMod) -> [u64; 4] {
+    let acc = md.one
+    let bit: u64 = 256
+    while bit > 0 {
+        bit -= 1
+        acc = pc_mont_sq(acc, md)
+        if pc_u256_bit(exp, bit) {
+            acc = pc_mont_mul(acc, base_m, md)
+        }
+    }
+    acc
+}
+
+priv fn pc_mont_inv(a_m: [u64; 4], md: PcMontMod) -> [u64; 4] {
+    pc_mont_pow(a_m, md.m_minus_2, md)
+}
+
+// ============================================================================
+// Short Weierstrass Jacobian EC operations (shared by secp256k1 & secp256r1)
+// ============================================================================
+
+priv fn pc_k256_curve() -> PcCurve {
+    PcCurve {
+        fp: PC_K256_P,
+        fn_mod: PC_K256_N,
+        a_m: PC_U256_ZERO,
+        b_m: pc_mont_to([7u64, 0u64, 0u64, 0u64], PC_K256_P),
+        gx_m: pc_mont_to(PC_K256_GX, PC_K256_P),
+        gy_m: pc_mont_to(PC_K256_GY, PC_K256_P),
+        sqrt_exp: PC_K256_SQRT_EXP,
+    }
+}
+
+priv fn pc_p256_curve() -> PcCurve {
+    PcCurve {
+        fp: PC_P256_P,
+        fn_mod: PC_P256_N,
+        a_m: pc_mont_to(PC_P256_A, PC_P256_P),
+        b_m: pc_mont_to(PC_P256_B, PC_P256_P),
+        gx_m: pc_mont_to(PC_P256_GX, PC_P256_P),
+        gy_m: pc_mont_to(PC_P256_GY, PC_P256_P),
+        sqrt_exp: PC_P256_SQRT_EXP,
+    }
+}
+
+priv fn pc_jac_inf() -> PcJacPoint {
+    PcJacPoint { x: PC_U256_ZERO, y: PC_U256_ZERO, z: PC_U256_ZERO, inf: true }
+}
+
+priv fn pc_jac_double(p: PcJacPoint, c: PcCurve) -> PcJacPoint {
+    if p.inf || pc_u256_is_zero(p.y) || pc_u256_is_zero(p.z) { return pc_jac_inf() }
+    let fp = c.fp
+    let y2 = pc_mont_sq(p.y, fp)
+    let xy2 = pc_mont_mul(p.x, y2, fp)
+    let s = pc_mont_double(pc_mont_double(xy2, fp), fp) // 4 * X * Y^2
+    let x2 = pc_mont_sq(p.x, fp)
+    let three_x2 = pc_mont_add(pc_mont_double(x2, fp), x2, fp)
+    let m = if pc_u256_is_zero(c.a_m) {
+        three_x2
+    } else {
+        let z2 = pc_mont_sq(p.z, fp)
+        let z4 = pc_mont_sq(z2, fp)
+        pc_mont_add(three_x2, pc_mont_mul(c.a_m, z4, fp), fp)
+    }
+    let m2 = pc_mont_sq(m, fp)
+    let x3 = pc_mont_sub(m2, pc_mont_double(s, fp), fp)
+    let y4 = pc_mont_sq(y2, fp)
+    let eight_y4 = pc_mont_double(pc_mont_double(pc_mont_double(y4, fp), fp), fp)
+    let y3 = pc_mont_sub(pc_mont_mul(m, pc_mont_sub(s, x3, fp), fp), eight_y4, fp)
+    let z3 = pc_mont_double(pc_mont_mul(p.y, p.z, fp), fp)
+    PcJacPoint { x: x3, y: y3, z: z3, inf: pc_u256_is_zero(z3) }
+}
+
+priv fn pc_jac_add(p1: PcJacPoint, p2: PcJacPoint, c: PcCurve) -> PcJacPoint {
+    if p1.inf { return p2 }
+    if p2.inf { return p1 }
+    let fp = c.fp
+    let z1z1 = pc_mont_sq(p1.z, fp)
+    let z2z2 = pc_mont_sq(p2.z, fp)
+    let u1 = pc_mont_mul(p1.x, z2z2, fp)
+    let u2 = pc_mont_mul(p2.x, z1z1, fp)
+    let s1 = pc_mont_mul(p1.y, pc_mont_mul(p2.z, z2z2, fp), fp)
+    let s2 = pc_mont_mul(p2.y, pc_mont_mul(p1.z, z1z1, fp), fp)
+    if u1 == u2 {
+        if s1 == s2 { return pc_jac_double(p1, c) }
+        return pc_jac_inf()
+    }
+    let h = pc_mont_sub(u2, u1, fp)
+    let r = pc_mont_sub(s2, s1, fp)
+    let h2 = pc_mont_sq(h, fp)
+    let h3 = pc_mont_mul(h, h2, fp)
+    let u1h2 = pc_mont_mul(u1, h2, fp)
+    let r2 = pc_mont_sq(r, fp)
+    let x3 = pc_mont_sub(pc_mont_sub(r2, h3, fp), pc_mont_double(u1h2, fp), fp)
+    let y3 = pc_mont_sub(pc_mont_mul(r, pc_mont_sub(u1h2, x3, fp), fp), pc_mont_mul(s1, h3, fp), fp)
+    let z3 = pc_mont_mul(pc_mont_mul(p1.z, p2.z, fp), h, fp)
+    PcJacPoint { x: x3, y: y3, z: z3, inf: pc_u256_is_zero(z3) }
+}
+
+/// Simultaneous double scalar multiplication `u1 * P1 + u2 * P2` via Shamir's trick.
+priv fn pc_jac_mul2(u1: [u64; 4], p1: PcJacPoint, u2: [u64; 4], p2: PcJacPoint, c: PcCurve) -> PcJacPoint {
+    let p12 = pc_jac_add(p1, p2, c)
+    let acc = pc_jac_inf()
+    let bit: u64 = 256
+    while bit > 0 {
+        bit -= 1
+        acc = pc_jac_double(acc, c)
+        let b1 = pc_u256_bit(u1, bit)
+        let b2 = pc_u256_bit(u2, bit)
+        if b1 && b2 {
+            acc = pc_jac_add(acc, p12, c)
+        } else if b1 {
+            acc = pc_jac_add(acc, p1, c)
+        } else if b2 {
+            acc = pc_jac_add(acc, p2, c)
+        }
+    }
+    acc
+}
+
+/// Decompresses an x-coordinate (`x_std < p`) with parity `odd_y` onto short Weierstrass curve `c` (`p ≡ 3 mod 4`).
+/// Returns `Some(y_m)` in Montgomery form if `x^3 + a*x + b` is a quadratic residue mod `p`.
+priv fn pc_decompress_y_m(x_m: [u64; 4], odd_y: bool, c: PcCurve) -> Option<[u64; 4]> {
+    let fp = c.fp
+    let x2 = pc_mont_sq(x_m, fp)
+    let x3 = pc_mont_mul(x2, x_m, fp)
+    let rhs = if pc_u256_is_zero(c.a_m) {
+        pc_mont_add(x3, c.b_m, fp)
+    } else {
+        pc_mont_add(pc_mont_add(x3, pc_mont_mul(c.a_m, x_m, fp), fp), c.b_m, fp)
+    }
+    let y_m = pc_mont_pow(rhs, c.sqrt_exp, fp)
+    if pc_mont_sq(y_m, fp) != rhs { return .None }
+    let y_std = pc_mont_from(y_m, fp)
+    let is_odd = (y_std[0] & 1u64) == 1u64
+    if is_odd != odd_y { y_m = pc_mont_neg(y_m, fp) }
+    .Some(y_m)
+}
+
+// ============================================================================
+// Core cryptographic verifiers
+// ============================================================================
+
+/// Strict Ed25519 verification matching Solana `ed25519-dalek` `verify_strict`:
+/// distinguishes invalid public key encoding (`PRECOMPILE_INVALID_PUBLIC_KEY`) from invalid/malleable signatures.
+priv fn pc_ed25519_verify(pk: [u8], msg: [u8], sig: [u8]) fails { Wrong } {
+    if pk.len() != PC_ED25519_PUBKEY_SIZE { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+    if sig.len() != PC_ED25519_SIG_SIZE { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    // Validate canonical public key y < 2^255 - 19, curve membership, and reject non-canonical -0.
+    let sign_bit = pk[31] >> 7
+    let y_le: [u64; 4] = [
+        std.bytes.load_u64_le(pk, 0),
+        std.bytes.load_u64_le(pk, 8),
+        std.bytes.load_u64_le(pk, 16),
+        std.bytes.load_u64_le(pk, 24) & 0x7fff_ffff_ffff_ffffu64,
+    ]
+    if pc_u256_cmp(y_le, PC_ED25519_P) >= 0 { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+    if sign_bit == 1 && (y_le == PC_U256_ONE || y_le == PC_ED25519_P_MINUS_1) {
+        fail PRECOMPILE_INVALID_PUBLIC_KEY
+    }
+    if !on_curve(pk) { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+
+    // Reject malleable signatures with S >= L.
+    let s_le: [u64; 4] = [
+        std.bytes.load_u64_le(sig, 32),
+        std.bytes.load_u64_le(sig, 40),
+        std.bytes.load_u64_le(sig, 48),
+        std.bytes.load_u64_le(sig, 56),
+    ]
+    if pc_u256_cmp(s_le, PC_ED25519_L) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    let pk_arr: [u8; 32] = [0u8; 32]
+    for i in 0..32 { pk_arr[i] = pk[i] }
+    match std.crypto.ed25519_verify_bytes(pk_arr, msg, sig) {
+        .Valid => {},
+        .Invalid => fail PRECOMPILE_INVALID_SIGNATURE,
+    }
+}
+
+/// Recovers the 20-byte Ethereum address (`keccak256(uncompressed_pubkey_64)[12..32]`) from a
+/// 32-byte message hash, 64-byte `(r || s)` signature, and `recovery_id` (`0..=3`) on secp256k1.
+priv fn pc_secp256k1_recover_eth_addr(msg_hash: [u8; 32], sig64: [u8], recovery_id: u8) -> [u8; 20] fails { Wrong } {
+    if recovery_id >= 4u8 { fail PRECOMPILE_INVALID_RECOVERY_ID }
+    if sig64.len() != PC_SECP256K1_SIG_SIZE { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    let c = pc_k256_curve()
+    let r = pc_be_to_u256(sig64[0..32])
+    let s = pc_be_to_u256(sig64[32..64])
+    if pc_u256_is_zero(r) || pc_u256_cmp(r, c.fn_mod.m) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+    if pc_u256_is_zero(s) || pc_u256_cmp(s, c.fn_mod.m) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    // Reconstruct R.x = r (if recid < 2) or r + n (if recid >= 2, checking < p).
+    let rx = r
+    if (recovery_id & 2u8) != 0u8 {
+        let (sum, carry) = pc_u256_add_carry(r, c.fn_mod.m)
+        if carry || pc_u256_cmp(sum, c.fp.m) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+        rx = sum
+    }
+    let rx_m = pc_mont_to(rx, c.fp)
+    let .Some(ry_m) = pc_decompress_y_m(rx_m, (recovery_id & 1u8) == 1u8, c) else {
+        fail PRECOMPILE_INVALID_SIGNATURE
+    }
+
+    // Q = (-z * r^-1 mod n) * G + (s * r^-1 mod n) * R
+    let z = pc_u256_reduce_once(pc_be_to_u256(msg_hash), c.fn_mod.m)
+    let z_m = pc_mont_to(z, c.fn_mod)
+    let r_m = pc_mont_to(r, c.fn_mod)
+    let s_m = pc_mont_to(s, c.fn_mod)
+    let r_inv_m = pc_mont_inv(r_m, c.fn_mod)
+    let u1 = pc_mont_from(pc_mont_mul(pc_mont_neg(z_m, c.fn_mod), r_inv_m, c.fn_mod), c.fn_mod)
+    let u2 = pc_mont_from(pc_mont_mul(s_m, r_inv_m, c.fn_mod), c.fn_mod)
+
+    let g_pt = PcJacPoint { x: c.gx_m, y: c.gy_m, z: c.fp.one, inf: false }
+    let r_pt = PcJacPoint { x: rx_m, y: ry_m, z: c.fp.one, inf: false }
+    let q_pt = pc_jac_mul2(u1, g_pt, u2, r_pt, c)
+    if q_pt.inf || pc_u256_is_zero(q_pt.z) { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    // Convert Jacobian Q to affine (Qx, Qy) and hash uncompressed 64-byte key with Keccak-256.
+    let z_inv = pc_mont_inv(q_pt.z, c.fp)
+    let z_inv2 = pc_mont_sq(z_inv, c.fp)
+    let z_inv3 = pc_mont_mul(z_inv2, z_inv, c.fp)
+    let qx = pc_mont_from(pc_mont_mul(q_pt.x, z_inv2, c.fp), c.fp)
+    let qy = pc_mont_from(pc_mont_mul(q_pt.y, z_inv3, c.fp), c.fp)
+
+    let uncomp: [u8; 64] = [0u8; 64]
+    pc_u256_to_be(qx, mut uncomp, 0)
+    pc_u256_to_be(qy, mut uncomp, 32)
+    let digest = std.crypto.keccak256(uncomp)
+    let addr: [u8; 20] = [0u8; 20]
+    for i in 0..20 { addr[i] = digest[12 + i] }
+    addr
+}
+
+/// Pure-Blood SIMD-0075 NIST P-256 (secp256r1) ECDSA verification over SHA-256(msg) with strict low-S enforcement.
+priv fn pc_p256_verify_ecdsa(pubkey33: [u8], msg: [u8], sig64: [u8]) fails { Wrong } {
+    if pubkey33.len() != PC_SECP256R1_PUBKEY_SIZE { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+    if sig64.len() != PC_SECP256R1_SIG_SIZE { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    let prefix = pubkey33[0]
+    if prefix != 0x02u8 && prefix != 0x03u8 { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+
+    let c = pc_p256_curve()
+    let qx = pc_be_to_u256(pubkey33[1..33])
+    if pc_u256_cmp(qx, c.fp.m) >= 0 { fail PRECOMPILE_INVALID_PUBLIC_KEY }
+    let qx_m = pc_mont_to(qx, c.fp)
+    let .Some(qy_m) = pc_decompress_y_m(qx_m, prefix == 0x03u8, c) else {
+        fail PRECOMPILE_INVALID_PUBLIC_KEY
+    }
+
+    // Strict SIMD-0075 bounds: 1 <= r < n and 1 <= s <= n/2 (low-S enforcement).
+    let r = pc_be_to_u256(sig64[0..32])
+    let s = pc_be_to_u256(sig64[32..64])
+    if pc_u256_is_zero(r) || pc_u256_cmp(r, c.fn_mod.m) >= 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+    if pc_u256_is_zero(s) || pc_u256_cmp(s, PC_P256_HALF_N) > 0 { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    // z = SHA-256(msg) mod n
+    let digest = std.crypto.sha256(msg)
+    let z = pc_u256_reduce_once(pc_be_to_u256(digest), c.fn_mod.m)
+
+    // u1 = z * s^-1 mod n, u2 = r * s^-1 mod n
+    let s_m = pc_mont_to(s, c.fn_mod)
+    let s_inv_m = pc_mont_inv(s_m, c.fn_mod)
+    let z_m = pc_mont_to(z, c.fn_mod)
+    let r_m = pc_mont_to(r, c.fn_mod)
+    let u1 = pc_mont_from(pc_mont_mul(z_m, s_inv_m, c.fn_mod), c.fn_mod)
+    let u2 = pc_mont_from(pc_mont_mul(r_m, s_inv_m, c.fn_mod), c.fn_mod)
+
+    let g_pt = PcJacPoint { x: c.gx_m, y: c.gy_m, z: c.fp.one, inf: false }
+    let q_pt = PcJacPoint { x: qx_m, y: qy_m, z: c.fp.one, inf: false }
+    let r_pt = pc_jac_mul2(u1, g_pt, u2, q_pt, c)
+    if r_pt.inf || pc_u256_is_zero(r_pt.z) { fail PRECOMPILE_INVALID_SIGNATURE }
+
+    // Affine Rx = R.x / R.z^2 mod p, then check Rx mod n == r.
+    let z_inv = pc_mont_inv(r_pt.z, c.fp)
+    let z_inv2 = pc_mont_sq(z_inv, c.fp)
+    let rx = pc_mont_from(pc_mont_mul(r_pt.x, z_inv2, c.fp), c.fp)
+    let rx_mod_n = pc_u256_reduce_once(rx, c.fn_mod.m)
+    if rx_mod_n != r { fail PRECOMPILE_INVALID_SIGNATURE }
+}
+
+// ============================================================================
+// Instruction data offset lookup helpers (zero-copy over raw tx or Vec<[u8]>)
+// ============================================================================
+
+/// Resolves a byte slice inside a transaction's instruction data for u16-indexed precompiles (Ed25519 / Secp256r1).
+/// `0xffff` targets the precompile instruction itself; any other index targets `t.orders[ix_idx]`.
+priv fn pc_tx_slice_u16(
+    cur_data: [u8],
+    t: Transaction,
+    raw: [u8],
+    ix_idx: u16,
+    offset: u16,
+    size: u64,
+) -> [u8] from { cur_data, raw } fails { Wrong } {
+    let target: [u8] = if ix_idx == PC_CURRENT_IX {
+        cur_data
+    } else {
+        let idx = ix_idx.to_u64()
+        if idx >= t.orders.len() { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+        let order = t.orders[idx]
+        raw[order.data..order.data + order.length]
+    }
+    let start = offset.to_u64()
+    if start > target.len() || size > target.len() - start { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+    target[start..start + size]
+}
+
+/// Resolves a byte slice inside a transaction's instruction data for u8-indexed KeccakSecp256k1.
+priv fn pc_tx_slice_u8(
+    t: Transaction,
+    raw: [u8],
+    ix_idx: u8,
+    offset: u16,
+    size: u64,
+) -> [u8] from { raw } fails { Wrong } {
+    let idx = ix_idx.to_u64()
+    if idx >= t.orders.len() { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+    let order = t.orders[idx]
+    let target = raw[order.data..order.data + order.length]
+    let start = offset.to_u64()
+    if start > target.len() || size > target.len() - start { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+    target[start..start + size]
+}
+
+priv fn pc_list_slice_u16(
+    cur_data: [u8],
+    instruction_datas: [Vec<u8>],
+    ix_idx: u16,
+    offset: u16,
+    size: u64,
+) -> [u8] from { cur_data, instruction_datas } fails { Wrong } {
+    let target: [u8] = if ix_idx == PC_CURRENT_IX {
+        cur_data
+    } else {
+        let idx = ix_idx.to_u64()
+        if idx >= instruction_datas.len() { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+        instruction_datas[idx]
+    }
+    let start = offset.to_u64()
+    if start > target.len() || size > target.len() - start { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+    target[start..start + size]
+}
+
+priv fn pc_list_slice_u8(
+    instruction_datas: [Vec<u8>],
+    ix_idx: u8,
+    offset: u16,
+    size: u64,
+) -> [u8] from { instruction_datas } fails { Wrong } {
+    let idx = ix_idx.to_u64()
+    if idx >= instruction_datas.len() { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+    let target: [u8] = instruction_datas[idx]
+    let start = offset.to_u64()
+    if start > target.len() || size > target.len() - start { fail PRECOMPILE_INVALID_DATA_OFFSETS }
+    target[start..start + size]
+}
+
+// ============================================================================
+// Precompile instruction verifiers (transaction-backed + standalone)
+// ============================================================================
+
+priv fn pc_verify_ed25519_tx(data: [u8], t: Transaction, raw: [u8]) fails { Wrong } {
+    if data.len() < PC_ED25519_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let num_sigs = data[0].to_u64()
+    if num_sigs == 0 && data.len() > PC_ED25519_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let expected = num_sigs * PC_ED25519_OFFSETS_SIZE + PC_ED25519_OFFSETS_START
+    if data.len() < expected { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+
+    for i in 0..num_sigs {
+        let at = PC_ED25519_OFFSETS_START + i * PC_ED25519_OFFSETS_SIZE
+        let sig_off = std.bytes.load_u16_le(data, at)
+        let sig_ix = std.bytes.load_u16_le(data, at + 2)
+        let pk_off = std.bytes.load_u16_le(data, at + 4)
+        let pk_ix = std.bytes.load_u16_le(data, at + 6)
+        let msg_off = std.bytes.load_u16_le(data, at + 8)
+        let msg_size = std.bytes.load_u16_le(data, at + 10).to_u64()
+        let msg_ix = std.bytes.load_u16_le(data, at + 12)
+
+        let sig = pc_tx_slice_u16(data, t, raw, sig_ix, sig_off, PC_ED25519_SIG_SIZE)?
+        let pk = pc_tx_slice_u16(data, t, raw, pk_ix, pk_off, PC_ED25519_PUBKEY_SIZE)?
+        let msg = pc_tx_slice_u16(data, t, raw, msg_ix, msg_off, msg_size)?
+        pc_ed25519_verify(pk, msg, sig)?
+    }
+}
+
+priv fn pc_verify_secp256k1_tx(data: [u8], t: Transaction, raw: [u8]) fails { Wrong } {
+    if data.len() < PC_SECP256K1_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let num_sigs = data[0].to_u64()
+    if num_sigs == 0 && data.len() > PC_SECP256K1_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let expected = num_sigs * PC_SECP256K1_OFFSETS_SIZE + PC_SECP256K1_OFFSETS_START
+    if data.len() < expected { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+
+    for i in 0..num_sigs {
+        let at = PC_SECP256K1_OFFSETS_START + i * PC_SECP256K1_OFFSETS_SIZE
+        let sig_off = std.bytes.load_u16_le(data, at)
+        let sig_ix = data[at + 2]
+        let eth_off = std.bytes.load_u16_le(data, at + 3)
+        let eth_ix = data[at + 5]
+        let msg_off = std.bytes.load_u16_le(data, at + 6)
+        let msg_size = std.bytes.load_u16_le(data, at + 8).to_u64()
+        let msg_ix = data[at + 10]
+
+        let sig65 = pc_tx_slice_u8(t, raw, sig_ix, sig_off, PC_SECP256K1_SIG_SIZE + 1)?
+        let eth_addr = pc_tx_slice_u8(t, raw, eth_ix, eth_off, PC_SECP256K1_ETH_ADDR_SIZE)?
+        let msg = pc_tx_slice_u8(t, raw, msg_ix, msg_off, msg_size)?
+
+        let msg_hash = std.crypto.keccak256(msg)
+        let recovered = pc_secp256k1_recover_eth_addr(msg_hash, sig65[0..64], sig65[64])?
+        if !std.bytes.eq(recovered, eth_addr) { fail PRECOMPILE_INVALID_SIGNATURE }
+    }
+}
+
+priv fn pc_verify_secp256r1_tx(data: [u8], t: Transaction, raw: [u8]) fails { Wrong } {
+    if data.len() < PC_SECP256R1_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let num_sigs = data[0].to_u64()
+    if num_sigs == 0 || num_sigs > PC_SECP256R1_MAX_SIGS { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let expected = num_sigs * PC_SECP256R1_OFFSETS_SIZE + PC_SECP256R1_OFFSETS_START
+    if data.len() < expected { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+
+    for i in 0..num_sigs {
+        let at = PC_SECP256R1_OFFSETS_START + i * PC_SECP256R1_OFFSETS_SIZE
+        let sig_off = std.bytes.load_u16_le(data, at)
+        let sig_ix = std.bytes.load_u16_le(data, at + 2)
+        let pk_off = std.bytes.load_u16_le(data, at + 4)
+        let pk_ix = std.bytes.load_u16_le(data, at + 6)
+        let msg_off = std.bytes.load_u16_le(data, at + 8)
+        let msg_size = std.bytes.load_u16_le(data, at + 10).to_u64()
+        let msg_ix = std.bytes.load_u16_le(data, at + 12)
+
+        let sig = pc_tx_slice_u16(data, t, raw, sig_ix, sig_off, PC_SECP256R1_SIG_SIZE)?
+        let pk = pc_tx_slice_u16(data, t, raw, pk_ix, pk_off, PC_SECP256R1_PUBKEY_SIZE)?
+        let msg = pc_tx_slice_u16(data, t, raw, msg_ix, msg_off, msg_size)?
+        pc_p256_verify_ecdsa(pk, msg, sig)?
+    }
+}
+
+/// Standalone Ed25519 precompile verifier (accepts explicit `instruction_datas` slice for direct unit testing).
+priv fn verify_ed25519_precompile(data: [u8], instruction_datas: [Vec<u8>]) fails { Wrong } {
+    if data.len() < PC_ED25519_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let num_sigs = data[0].to_u64()
+    if num_sigs == 0 && data.len() > PC_ED25519_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let expected = num_sigs * PC_ED25519_OFFSETS_SIZE + PC_ED25519_OFFSETS_START
+    if data.len() < expected { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+
+    for i in 0..num_sigs {
+        let at = PC_ED25519_OFFSETS_START + i * PC_ED25519_OFFSETS_SIZE
+        let sig_off = std.bytes.load_u16_le(data, at)
+        let sig_ix = std.bytes.load_u16_le(data, at + 2)
+        let pk_off = std.bytes.load_u16_le(data, at + 4)
+        let pk_ix = std.bytes.load_u16_le(data, at + 6)
+        let msg_off = std.bytes.load_u16_le(data, at + 8)
+        let msg_size = std.bytes.load_u16_le(data, at + 10).to_u64()
+        let msg_ix = std.bytes.load_u16_le(data, at + 12)
+
+        let sig = pc_list_slice_u16(data, instruction_datas, sig_ix, sig_off, PC_ED25519_SIG_SIZE)?
+        let pk = pc_list_slice_u16(data, instruction_datas, pk_ix, pk_off, PC_ED25519_PUBKEY_SIZE)?
+        let msg = pc_list_slice_u16(data, instruction_datas, msg_ix, msg_off, msg_size)?
+        pc_ed25519_verify(pk, msg, sig)?
+    }
+}
+
+/// Standalone KeccakSecp256k1 precompile verifier (accepts explicit `instruction_datas` slice for direct unit testing).
+priv fn verify_secp256k1_precompile(data: [u8], instruction_datas: [Vec<u8>]) fails { Wrong } {
+    if data.len() < PC_SECP256K1_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let num_sigs = data[0].to_u64()
+    if num_sigs == 0 && data.len() > PC_SECP256K1_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let expected = num_sigs * PC_SECP256K1_OFFSETS_SIZE + PC_SECP256K1_OFFSETS_START
+    if data.len() < expected { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+
+    for i in 0..num_sigs {
+        let at = PC_SECP256K1_OFFSETS_START + i * PC_SECP256K1_OFFSETS_SIZE
+        let sig_off = std.bytes.load_u16_le(data, at)
+        let sig_ix = data[at + 2]
+        let eth_off = std.bytes.load_u16_le(data, at + 3)
+        let eth_ix = data[at + 5]
+        let msg_off = std.bytes.load_u16_le(data, at + 6)
+        let msg_size = std.bytes.load_u16_le(data, at + 8).to_u64()
+        let msg_ix = data[at + 10]
+
+        let sig65 = pc_list_slice_u8(instruction_datas, sig_ix, sig_off, PC_SECP256K1_SIG_SIZE + 1)?
+        let eth_addr = pc_list_slice_u8(instruction_datas, eth_ix, eth_off, PC_SECP256K1_ETH_ADDR_SIZE)?
+        let msg = pc_list_slice_u8(instruction_datas, msg_ix, msg_off, msg_size)?
+
+        let msg_hash = std.crypto.keccak256(msg)
+        let recovered = pc_secp256k1_recover_eth_addr(msg_hash, sig65[0..64], sig65[64])?
+        if !std.bytes.eq(recovered, eth_addr) { fail PRECOMPILE_INVALID_SIGNATURE }
+    }
+}
+
+/// Standalone SIMD-0075 Secp256r1 precompile verifier (accepts explicit `instruction_datas` slice for direct unit testing).
+priv fn verify_secp256r1_precompile(data: [u8], instruction_datas: [Vec<u8>]) fails { Wrong } {
+    if data.len() < PC_SECP256R1_OFFSETS_START { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let num_sigs = data[0].to_u64()
+    if num_sigs == 0 || num_sigs > PC_SECP256R1_MAX_SIGS { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+    let expected = num_sigs * PC_SECP256R1_OFFSETS_SIZE + PC_SECP256R1_OFFSETS_START
+    if data.len() < expected { fail PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE }
+
+    for i in 0..num_sigs {
+        let at = PC_SECP256R1_OFFSETS_START + i * PC_SECP256R1_OFFSETS_SIZE
+        let sig_off = std.bytes.load_u16_le(data, at)
+        let sig_ix = std.bytes.load_u16_le(data, at + 2)
+        let pk_off = std.bytes.load_u16_le(data, at + 4)
+        let pk_ix = std.bytes.load_u16_le(data, at + 6)
+        let msg_off = std.bytes.load_u16_le(data, at + 8)
+        let msg_size = std.bytes.load_u16_le(data, at + 10).to_u64()
+        let msg_ix = std.bytes.load_u16_le(data, at + 12)
+
+        let sig = pc_list_slice_u16(data, instruction_datas, sig_ix, sig_off, PC_SECP256R1_SIG_SIZE)?
+        let pk = pc_list_slice_u16(data, instruction_datas, pk_ix, pk_off, PC_SECP256R1_PUBKEY_SIZE)?
+        let msg = pc_list_slice_u16(data, instruction_datas, msg_ix, msg_off, msg_size)?
+        pc_p256_verify_ecdsa(pk, msg, sig)?
+    }
+}
+
+/// Verifies every Ed25519, KeccakSecp256k1, and Secp256r1 precompile instruction in `t`.
+/// Zero-allocation fast path when no precompile instructions are present.
+pub fn verify_transaction_precompiles(t: Transaction, raw: [u8]) -> Option<Refusal> {
+    let has_precompile = for order in t.orders {
+        let id = t.keys[order.program]
+        if id == ED25519 || id == SECP256K1 || id == SECP256R1 { break true }
+    } else {
+        false
+    }
+    if !has_precompile { return .None }
+
+    for i in 0..t.orders.len() {
+        let order = t.orders[i]
+        let id = t.keys[order.program]
+        if id != ED25519 && id != SECP256K1 && id != SECP256R1 { continue }
+        let data = raw[order.data..order.data + order.length]
+        let err: Option<Wrong> = try {
+            if id == ED25519 {
+                pc_verify_ed25519_tx(data, t, raw)?
+            } else if id == SECP256K1 {
+                pc_verify_secp256k1_tx(data, t, raw)?
+            } else {
+                pc_verify_secp256r1_tx(data, t, raw)?
+            }
+            .None
+        } catch {
+            Wrong { number, code } => .Some(Wrong { number, code }),
+        }
+        if err is .Some(why) { return .Some(Refusal.Instruction { index: i, why }) }
+    }
+    .None
+}

@@ -32,6 +32,10 @@ pub const CLIENT_CHANNEL_CAPACITY: usize = 512;
 
 /// Bounded broadcast channel capacity for `bloodStateSubscribe` snapshots.
 const BLOOD_STATE_CHANNEL_CAPACITY: usize = 256;
+/// Bounded broadcast channel capacity for Yellowstone Dragon's Mouth gRPC live subscribers.
+const GRPC_EVENT_CHANNEL_CAPACITY: usize = 1_024;
+/// Rolling slot window maintained by [`TipFloorOracle`] for zero-hop Jito/BAM tip percentiles.
+const TIP_ORACLE_WINDOW_SLOTS: usize = 30;
 
 /// Rolling slot window maintained by [`FeeOracle`] for `getRecentPrioritizationFees` history.
 const FEE_ORACLE_WINDOW_SLOTS: usize = 150;
@@ -82,6 +86,167 @@ pub struct FeeOracleSnapshot {
     pub p90: u64,
     pub p99: u64,
     pub recent: Vec<FeeOracleSlot>,
+}
+
+/// Zero-hop in-process Jito/BAM tip-floor snapshot derived strictly from live confirmed blocks.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TipFloorSnapshot {
+    pub slot: u64,
+    pub slots: usize,
+    pub samples: u64,
+    pub landed_tips_25th_percentile: f64,
+    pub landed_tips_50th_percentile: f64,
+    pub landed_tips_75th_percentile: f64,
+    pub landed_tips_95th_percentile: f64,
+    pub landed_tips_99th_percentile: f64,
+    pub ema_landed_tips_50th_percentile: f64,
+    pub p25_lamports: u64,
+    pub p50_lamports: u64,
+    pub p75_lamports: u64,
+    pub p95_lamports: u64,
+    pub p99_lamports: u64,
+}
+
+#[derive(Clone, Debug)]
+struct TipSlotRecord {
+    slot: u64,
+    samples: u32,
+    p25: u64,
+    p50: u64,
+    p75: u64,
+    p95: u64,
+    p99: u64,
+}
+
+#[derive(Debug, Default)]
+struct TipOracleInner {
+    slots: VecDeque<TipSlotRecord>,
+    ema_p50_lamports: f64,
+}
+
+/// Lock-free readable rolling 30-slot median Jito/BAM tip-floor oracle (0 external HTTP calls).
+pub struct TipFloorOracle {
+    inner: parking_lot::RwLock<TipOracleInner>,
+    latest: ArcSwapOption<TipFloorSnapshot>,
+}
+
+impl Default for TipFloorOracle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TipFloorOracle {
+    pub fn new() -> Self {
+        Self {
+            inner: parking_lot::RwLock::new(TipOracleInner::default()),
+            latest: ArcSwapOption::empty(),
+        }
+    }
+
+    pub fn record_slot_tips(&self, slot: u64, tips: &[u64]) {
+        if tips.is_empty() {
+            return;
+        }
+        let mut sorted: Vec<u64> = tips.iter().copied().filter(|&v| v > 0).collect();
+        if sorted.is_empty() {
+            return;
+        }
+        sorted.sort_unstable();
+        let rec = TipSlotRecord {
+            slot,
+            samples: sorted.len().min(u32::MAX as usize) as u32,
+            p25: tip_percentile(&sorted, 25),
+            p50: tip_percentile(&sorted, 50),
+            p75: tip_percentile(&sorted, 75),
+            p95: tip_percentile(&sorted, 95),
+            p99: tip_percentile(&sorted, 99),
+        };
+        let snap = {
+            let mut inner = self.inner.write();
+            if let Some(back) = inner.slots.back_mut() {
+                if back.slot == slot {
+                    *back = rec.clone();
+                } else if slot > back.slot {
+                    inner.slots.push_back(rec.clone());
+                    while inner.slots.len() > TIP_ORACLE_WINDOW_SLOTS {
+                        inner.slots.pop_front();
+                    }
+                }
+            } else {
+                inner.slots.push_back(rec.clone());
+            }
+            if inner.ema_p50_lamports == 0.0 {
+                inner.ema_p50_lamports = rec.p50 as f64;
+            } else {
+                inner.ema_p50_lamports = inner.ema_p50_lamports * 0.8 + (rec.p50 as f64) * 0.2;
+            }
+            let median = |f: fn(&TipSlotRecord) -> u64| -> u64 {
+                let mut vals: Vec<u64> = inner.slots.iter().map(f).collect();
+                vals.sort_unstable();
+                vals[vals.len() / 2]
+            };
+            let p25 = median(|r| r.p25);
+            let p50 = median(|r| r.p50);
+            let p75 = median(|r| r.p75);
+            let p95 = median(|r| r.p95);
+            let p99 = median(|r| r.p99);
+            let samples: u64 = inner.slots.iter().map(|r| r.samples as u64).sum();
+            let lamports_to_sol = |l: u64| (l as f64) / 1_000_000_000.0;
+            TipFloorSnapshot {
+                slot: inner.slots.back().map(|r| r.slot).unwrap_or(slot),
+                slots: inner.slots.len(),
+                samples,
+                landed_tips_25th_percentile: lamports_to_sol(p25),
+                landed_tips_50th_percentile: lamports_to_sol(p50),
+                landed_tips_75th_percentile: lamports_to_sol(p75),
+                landed_tips_95th_percentile: lamports_to_sol(p95),
+                landed_tips_99th_percentile: lamports_to_sol(p99),
+                ema_landed_tips_50th_percentile: inner.ema_p50_lamports / 1_000_000_000.0,
+                p25_lamports: p25,
+                p50_lamports: p50,
+                p75_lamports: p75,
+                p95_lamports: p95,
+                p99_lamports: p99,
+            }
+        };
+        self.latest.store(Some(Arc::new(snap)));
+    }
+
+    pub fn snapshot(&self) -> Option<TipFloorSnapshot> {
+        self.latest.load_full().map(|arc| (*arc).clone())
+    }
+}
+
+#[inline]
+fn tip_percentile(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() - 1) * pct) / 100;
+    sorted[idx]
+}
+
+/// Real-time events broadcast from `SubscriptionHub` to active Yellowstone Dragon's Mouth gRPC
+/// streams (allocated and emitted ONLY when at least one gRPC subscriber is connected).
+#[derive(Debug, Clone)]
+pub enum GrpcStreamEvent {
+    EarlySlot {
+        slot: u64,
+        parent: u64,
+    },
+    EarlyBatch {
+        slot: u64,
+        txs: Vec<EarlyTxEvent>,
+    },
+    ConfirmedBlock {
+        block: LiveBlockEvent,
+        txs: Vec<LiveTxEvent>,
+        accounts: Vec<LiveAccountChange>,
+    },
+    AccountUpdates {
+        accounts: Vec<LiveAccountChange>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -499,10 +664,11 @@ struct HubInner {
     early_sigs_set: HashSet<[u8; 64]>,
 }
 
-/// Thread-safe (`Send + Sync`) real-time WebSocket subscription hub + in-process `FeeOracle`
-/// + `bloodStateSubscribe` broadcast hub.
+/// Thread-safe (`Send + Sync`) real-time WebSocket + Yellowstone gRPC subscription hub +
+/// in-process `FeeOracle` + `TipFloorOracle` + `bloodStateSubscribe` broadcast hub.
 pub struct SubscriptionHub {
     pub fee_oracle: Arc<FeeOracle>,
+    pub tip_oracle: Arc<TipFloorOracle>,
     inner: RwLock<HubInner>,
     next_client_id: AtomicU64,
     next_sub_id: AtomicU64,
@@ -510,6 +676,7 @@ pub struct SubscriptionHub {
     processed_subs: AtomicU64,
     blood_state_tx: broadcast::Sender<Arc<String>>,
     latest_blood_state: ArcSwapOption<String>,
+    grpc_tx: broadcast::Sender<Arc<GrpcStreamEvent>>,
 }
 
 impl Default for SubscriptionHub {
@@ -597,12 +764,14 @@ impl SubscriptionHub {
     #[allow(dead_code)]
     pub const MAX_SUBS_PER_CLIENT: usize = 128;
 
-    /// Creates a new empty `SubscriptionHub` with an attached in-process [`FeeOracle`]
-    /// and `bloodStateSubscribe` broadcast channel.
+    /// Creates a new empty `SubscriptionHub` with an attached in-process [`FeeOracle`],
+    /// [`TipFloorOracle`], `bloodStateSubscribe`, and Yellowstone gRPC broadcast channels.
     pub fn new() -> Self {
         let (blood_state_tx, _) = broadcast::channel(BLOOD_STATE_CHANNEL_CAPACITY);
+        let (grpc_tx, _) = broadcast::channel(GRPC_EVENT_CHANNEL_CAPACITY);
         Self {
             fee_oracle: Arc::new(FeeOracle::new()),
+            tip_oracle: Arc::new(TipFloorOracle::new()),
             inner: RwLock::new(HubInner::default()),
             next_client_id: AtomicU64::new(1),
             next_sub_id: AtomicU64::new(1),
@@ -610,6 +779,7 @@ impl SubscriptionHub {
             processed_subs: AtomicU64::new(0),
             blood_state_tx,
             latest_blood_state: ArcSwapOption::empty(),
+            grpc_tx,
         }
     }
 
@@ -617,6 +787,24 @@ impl SubscriptionHub {
     #[inline]
     pub fn fee_oracle(&self) -> &Arc<FeeOracle> {
         &self.fee_oracle
+    }
+
+    /// Returns a reference to the shared in-process [`TipFloorOracle`].
+    #[inline]
+    pub fn tip_oracle(&self) -> &Arc<TipFloorOracle> {
+        &self.tip_oracle
+    }
+
+    /// Subscribes a Yellowstone Dragon's Mouth gRPC client to live stream events.
+    #[inline]
+    pub fn subscribe_grpc(&self) -> broadcast::Receiver<Arc<GrpcStreamEvent>> {
+        self.grpc_tx.subscribe()
+    }
+
+    /// Returns `true` when at least one WebSocket or Yellowstone gRPC subscriber is active.
+    #[inline]
+    pub fn has_live_consumers(&self) -> bool {
+        self.grpc_tx.receiver_count() > 0 || self.stats().subscriptions > 0
     }
 
     /// Subscribes to the `bloodStateSubscribe` live JSON frame broadcast stream.
@@ -639,10 +827,11 @@ impl SubscriptionHub {
         self.latest_blood_state.load_full()
     }
 
-    /// Lock-free check indicating whether at least one `Commitment::Processed` subscription is active.
+    /// Lock-free check indicating whether at least one `Commitment::Processed` WebSocket or gRPC
+    /// subscription is active.
     #[inline]
     pub fn has_processed_subs(&self) -> bool {
-        self.processed_subs.load(Ordering::Relaxed) > 0
+        self.processed_subs.load(Ordering::Relaxed) > 0 || self.grpc_tx.receiver_count() > 0
     }
 
     /// Associated alias for [`format_account_value`].
@@ -982,9 +1171,14 @@ impl SubscriptionHub {
     }
 
     /// Delivers a BTAP v2 `EARLY_SLOT` notification exclusively to `Commitment::Processed`
-    /// `slotSubscribe` subscribers without touching RocksDB.
+    /// `slotSubscribe` and Yellowstone gRPC subscribers without touching RocksDB.
     pub fn publish_early_slot(&self, slot: u64, parent: u64) {
-        if !self.has_processed_subs() {
+        if self.grpc_tx.receiver_count() > 0 {
+            let _ = self
+                .grpc_tx
+                .send(Arc::new(GrpcStreamEvent::EarlySlot { slot, parent }));
+        }
+        if self.processed_subs.load(Ordering::Relaxed) == 0 {
             return;
         }
         let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
@@ -1033,10 +1227,19 @@ impl SubscriptionHub {
         }
     }
 
-    /// Delivers BTAP v2 `EARLY_BATCH` transaction notifications (`logsNotification` and one-shot
-    /// `signatureNotification`) exclusively to `Commitment::Processed` subscribers without touching RocksDB.
+    /// Delivers BTAP v2 `EARLY_BATCH` transaction notifications (`logsNotification`, one-shot
+    /// `signatureNotification`, and Yellowstone gRPC `PROCESSED` stream) without touching RocksDB.
     pub fn publish_early_batch(&self, slot: u64, events: &[EarlyTxEvent]) {
-        if events.is_empty() || !self.has_processed_subs() {
+        if events.is_empty() {
+            return;
+        }
+        if self.grpc_tx.receiver_count() > 0 {
+            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::EarlyBatch {
+                slot,
+                txs: events.to_vec(),
+            }));
+        }
+        if self.processed_subs.load(Ordering::Relaxed) == 0 {
             return;
         }
 
@@ -1225,6 +1428,13 @@ impl SubscriptionHub {
         if accounts.is_empty() {
             return;
         }
+        if self.grpc_tx.receiver_count() > 0 {
+            let _ = self
+                .grpc_tx
+                .send(Arc::new(GrpcStreamEvent::AccountUpdates {
+                    accounts: accounts.to_vec(),
+                }));
+        }
         let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
         {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
@@ -1254,6 +1464,15 @@ impl SubscriptionHub {
         txs: &[LiveTxEvent],
         accounts: &[LiveAccountChange],
     ) {
+        if self.grpc_tx.receiver_count() > 0 {
+            let _ = self
+                .grpc_tx
+                .send(Arc::new(GrpcStreamEvent::ConfirmedBlock {
+                    block: block.clone(),
+                    txs: txs.to_vec(),
+                    accounts: accounts.to_vec(),
+                }));
+        }
         let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
         let mut matched_sig_tx_indices: Vec<usize> = Vec::new();
 

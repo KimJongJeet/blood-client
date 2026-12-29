@@ -62,6 +62,7 @@ pub const LISTENER: u64 = 1
 pub const GOSSIP: u64 = 2
 pub const REPAIR: u64 = 3
 pub const COURIER: u64 = 4
+pub const TVU: u64 = 5
 pub const FIRST_CALLER: u64 = 16
 
 /// Maximum HTTP header block size before `\r\n\r\n`, including reverse-proxy headers (`X-Forwarded-*`).

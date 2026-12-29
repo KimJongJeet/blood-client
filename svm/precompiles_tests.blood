@@ -1,0 +1,1099 @@
+namespace svm
+
+// Comprehensive tests for native Solana precompiles (Ed25519, KeccakSecp256k1, SIMD-0075 Secp256r1),
+// native BPFLoaderUpgradeable (InitializeBuffer, Write, DeployWithMaxDataLen, Upgrade, SetAuthority, Close),
+// rolling SysvarSlotHashes / SysvarRecentBlockhashes maintenance, and strict ALT deactivation/extension rules.
+
+priv const PC_TEST_SOL: u64 = 1_000_000_000
+
+priv fn pc_test_key(tag: u8, id: u8) -> Key {
+    Key { bytes: std.crypto.sha256([0xee, tag, id, 0x42]) }
+}
+
+priv fn pc_test_hex(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out = Vec.with_capacity_u8(raw.len() / 2)
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let hi = pc_test_nibble(raw[i])
+        let lo = pc_test_nibble(raw[i + 1])
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn pc_test_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { 0 }
+}
+
+priv fn pc_test_push_shortvec(mut out: Vec<u8>, n: u64) {
+    let v = n
+    while true {
+        let elem = (v & 0x7f).to_u8()
+        v = v >> 7
+        if v == 0 {
+            out.push(elem)
+            break
+        }
+        out.push(elem | 0x80)
+    }
+}
+
+priv struct PcStep {
+    program: Key
+    accounts: Vec<(Key, bool, bool)>
+    data: Vec<u8>
+}
+
+priv fn pc_test_enlist(mut all: Vec<(Key, bool, bool)>, one: (Key, bool, bool)) {
+    for i in 0..all.len() {
+        if all[i].0 != one.0 { continue }
+        all[i] = (one.0, all[i].1 || one.1, all[i].2 || one.2)
+        return
+    }
+    all.push(one)
+}
+
+priv fn pc_test_at_key(keys: [Key], k: Key) -> u8 {
+    for i in 0..keys.len() { if keys[i] == k { return i.to_u8() } }
+    255
+}
+
+/// Builds a legacy Solana transaction with proper compact-u16 shortvec lengths (supports large instruction data > 127 B).
+priv fn pc_test_draft(payer: Key, steps: [PcStep], hash: Key) -> Vec<u8> {
+    let all: Vec<(Key, bool, bool)> = [(payer, true, true)]
+    for step in steps {
+        for one in step.accounts { pc_test_enlist(mut all, one) }
+        pc_test_enlist(mut all, (step.program, false, false))
+    }
+    let keys: Vec<Key> = []
+    let counts: Vec<u64> = []
+    for kind in 0u64..4 {
+        for one in all { if one.1 == (kind < 2) && one.2 == (kind % 2 == 0) { keys.push(one.0) } }
+        counts.push(keys.len())
+    }
+    let raw: Vec<u8> = [counts[1].to_u8()]
+    raw.resize_u8(1 + counts[1] * 64, 0)
+    raw.push(counts[1].to_u8())
+    raw.push((counts[1] - counts[0]).to_u8())
+    raw.push((counts[3] - counts[2]).to_u8())
+    pc_test_push_shortvec(mut raw, keys.len())
+    for k in keys { raw.push_bytes(k.bytes) }
+    raw.push_bytes(hash.bytes)
+    pc_test_push_shortvec(mut raw, steps.len())
+    for step in steps {
+        raw.push(pc_test_at_key(keys, step.program))
+        pc_test_push_shortvec(mut raw, step.accounts.len())
+        for one in step.accounts { raw.push(pc_test_at_key(keys, one.0)) }
+        pc_test_push_shortvec(mut raw, step.data.len())
+        raw.push_bytes(step.data)
+    }
+    raw
+}
+
+priv fn pc_test_transfer(from: Key, to: Key, lamports: u64) -> PcStep {
+    let data: Vec<u8> = []
+    data.push_u32_le(2)
+    data.push_u64_le(lamports)
+    PcStep { program: SYSTEM, accounts: [(from, true, true), (to, false, true)], data: move data }
+}
+
+priv fn pc_test_create_account(payer: Key, new_acc: Key, lamports: u64, space: u64, owner: Key) -> PcStep {
+    let data: Vec<u8> = []
+    data.push_u32_le(0)
+    data.push_u64_le(lamports)
+    data.push_u64_le(space)
+    data.push_bytes(owner.bytes)
+    PcStep { program: SYSTEM, accounts: [(payer, true, true), (new_acc, true, true)], data: move data }
+}
+
+priv fn pc_test_bank() -> Bank {
+    let store = Store.new(std.crypto.SipKey.from_bytes([19; 16]))
+    let rent: Vec<u8> = []
+    rent.push_u64_le(2575)
+    rent.push_u64_le(0x3ff0_0000_0000_0000)
+    rent.push(50)
+    store.put(RENT, Account { owner: SYSVAR, lamports: PC_TEST_SOL, data: move rent, executable: false })
+    store.put(CLOCK, Account { owner: SYSVAR, lamports: PC_TEST_SOL, data: Vec.zeroed_u8(40), executable: false })
+    store.put(pc_test_key(1, 1), Account { owner: SYSTEM, lamports: 50 * PC_TEST_SOL, data: [], executable: false })
+    store.put(pc_test_key(1, 2), Account { owner: SYSTEM, lamports: 50 * PC_TEST_SOL, data: [], executable: false })
+    store.read_sysvars()
+    let bank = Bank.new(move store, [])
+    bank.generous = false
+    bank.logging = true
+    bank.enter(100, 1_700_000_000, pc_test_key(9, 100))
+    bank
+}
+
+/// Builds a minimal valid SBPF v3 ELF (136 bytes) that sets `r0 = exit_code` and exits cleanly.
+priv fn pc_test_minimal_elf(exit_code: u32) -> Vec<u8> {
+    let elf = Vec.zeroed_u8(136)
+    // ELF64 header
+    elf.put_u32_le(0, 0x464c457f)
+    elf[4] = 2 // 64-bit
+    elf[5] = 1 // little-endian
+    elf[6] = 1 // ELF v1
+    elf.put_u16_le(18, 247) // EM_BPF
+    elf.put_u32_le(20, 1) // EV_CURRENT
+    elf.put_u64_le(24, TEXT_AT) // e_entry
+    elf.put_u64_le(32, 64) // e_phoff
+    elf.put_u32_le(48, 3) // e_flags = SBPF v3
+    elf.put_u16_le(52, 64) // e_ehsize
+    elf.put_u16_le(54, 56) // e_phentsize
+    elf.put_u16_le(56, 1) // e_phnum
+    // Program header (PT_LOAD, PF_X)
+    elf.put_u32_le(64, 1) // p_type = PT_LOAD
+    elf.put_u32_le(68, 1) // p_flags = PF_X
+    elf.put_u64_le(72, 120) // p_offset
+    elf.put_u64_le(80, TEXT_AT) // p_vaddr
+    elf.put_u64_le(88, TEXT_AT) // p_paddr
+    elf.put_u64_le(96, 16) // p_filesz
+    elf.put_u64_le(104, 16) // p_memsz
+    // Instructions: mov64 r0, exit_code; exit (0x95)
+    elf.put_u64_le(120, 0xb7u64 | (exit_code.to_u64() << 32))
+    elf.put_u64_le(128, 0x95u64)
+    elf
+}
+
+/// Builds a single-signature inline Ed25519 precompile instruction payload (`0xffff` current-instruction offsets).
+priv fn pc_test_ed25519_inline(pk: [u8; 32], sig: [u8; 64], msg: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(1u8) // num_signatures
+    out.push(0u8) // padding
+    let pk_off: u16 = 16
+    let sig_off: u16 = 48
+    let msg_off: u16 = 112
+    out.push_u16_le(sig_off)
+    out.push_u16_le(0xffffu16)
+    out.push_u16_le(pk_off)
+    out.push_u16_le(0xffffu16)
+    out.push_u16_le(msg_off)
+    out.push_u16_le(msg.len().to_u16())
+    out.push_u16_le(0xffffu16)
+    out.push_bytes(pk)
+    out.push_bytes(sig)
+    out.push_bytes(msg)
+    out
+}
+
+/// Builds a single-signature inline KeccakSecp256k1 precompile instruction payload referencing `ix_idx`.
+priv fn pc_test_secp256k1_ix(eth_addr: [u8], sig65: [u8], msg: [u8], ix_idx: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(1u8) // num_signatures (no padding byte!)
+    let eth_off: u16 = 12
+    let sig_off: u16 = 32
+    let msg_off: u16 = 97
+    out.push_u16_le(sig_off)
+    out.push(ix_idx)
+    out.push_u16_le(eth_off)
+    out.push(ix_idx)
+    out.push_u16_le(msg_off)
+    out.push_u16_le(msg.len().to_u16())
+    out.push(ix_idx)
+    out.push_bytes(eth_addr)
+    out.push_bytes(sig65)
+    out.push_bytes(msg)
+    out
+}
+
+/// Builds a single-signature inline SIMD-0075 Secp256r1 precompile instruction payload (`0xffff` current-instruction offsets).
+priv fn pc_test_secp256r1_inline(pub33: [u8], sig64: [u8], msg: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(1u8) // num_signatures
+    out.push(0u8) // padding
+    let pk_off: u16 = 16
+    let sig_off: u16 = 49
+    let msg_off: u16 = 113
+    out.push_u16_le(sig_off)
+    out.push_u16_le(0xffffu16)
+    out.push_u16_le(pk_off)
+    out.push_u16_le(0xffffu16)
+    out.push_u16_le(msg_off)
+    out.push_u16_le(msg.len().to_u16())
+    out.push_u16_le(0xffffu16)
+    out.push_bytes(pub33)
+    out.push_bytes(sig64)
+    out.push_bytes(msg)
+    out
+}
+
+/// Builds a real Solana `LookupTableState::LookupTable` (`discriminant = 1`) account buffer.
+priv fn pc_test_alt_data(
+    deactivation_slot: u64,
+    last_extended_slot: u64,
+    last_extended_start_index: u8,
+    authority: Option<Key>,
+    addrs: [Key],
+) -> Vec<u8> {
+    let out = Vec.zeroed_u8(56 + addrs.len() * 32)
+    out.put_u32_le(0, 1u32)
+    out.put_u64_le(4, deactivation_slot)
+    out.put_u64_le(12, last_extended_slot)
+    out[20] = last_extended_start_index
+    if authority is .Some(auth) {
+        out[21] = 1u8
+        Vec.copy_from_slice(mut out, 22, auth.bytes, 0, 32)
+    }
+    for i in 0..addrs.len() {
+        Vec.copy_from_slice(mut out, 56 + i * 32, addrs[i].bytes, 0, 32)
+    }
+    out
+}
+
+/// Builds a v0 versioned transaction that transfers 1 SOL from `payer` to the account at `alt_idx` in `table`.
+priv fn pc_test_v0_alt_transfer(payer: Key, table: Key, alt_idx: u8, hash: Key) -> Vec<u8> {
+    let raw: Vec<u8> = [1u8]
+    raw.resize_u8(65, 0)
+    raw.push_bytes([0x80, 1, 0, 1, 2])
+    raw.push_bytes(payer.bytes)
+    raw.push_bytes(SYSTEM.bytes)
+    raw.push_bytes(hash.bytes)
+    raw.push_bytes([1, 1, 2, 0, 2, 12, 2, 0, 0, 0])
+    raw.push_u64_le(PC_TEST_SOL)
+    raw.push(1u8)
+    raw.push_bytes(table.bytes)
+    raw.push_bytes([1, alt_idx, 0])
+    raw
+}
+
+// ============================================================================
+// 1. Ed25519 Precompile Tests
+// ============================================================================
+
+test "Ed25519 precompile verifies valid inline and cross-instruction signatures and rejects tampered/malformed inputs" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let dest = pc_test_key(1, 2)
+    let seed: [u8; 32] = [0x4au8; 32]
+    let pk = std.crypto.ed25519_public(seed)
+    let msg: [u8] = b"blood-svm-ed25519-precompile-verify"
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+
+    // 1. Valid inline Ed25519 precompile + System transfer in Bank.simulate and Bank.run.
+    let ed_data = pc_test_ed25519_inline(pk, sig, msg)
+    let tx_ok = pc_test_draft(
+        payer,
+        [
+            PcStep { program: ED25519, accounts: [], data: ed_data.clone() },
+            pc_test_transfer(payer, dest, PC_TEST_SOL),
+        ],
+        pc_test_key(9, 100),
+    )
+    let sim = b.simulate(tx_ok, false)
+    assert sim.sure && sim.refusal is .None && sim.units == 150
+    let out = b.run(tx_ok)
+    assert out.refusal is .None && out.units == 150
+    assert b.store.balance(dest) == 51 * PC_TEST_SOL
+
+    // 2. Valid cross-instruction lookup: Ed25519 at ix 0 reads message from ix 1 (Transfer instruction bytes).
+    let xfer_step = pc_test_transfer(payer, dest, 500_000)
+    let sig_cross = std.crypto.ed25519_sign_bytes(seed, xfer_step.data)
+    let cross_ed: Vec<u8> = []
+    cross_ed.push(1u8)
+    cross_ed.push(0u8)
+    cross_ed.push_u16_le(48) // sig_offset (in current ix)
+    cross_ed.push_u16_le(0xffffu16) // current ix
+    cross_ed.push_u16_le(16) // pk_offset (in current ix)
+    cross_ed.push_u16_le(0xffffu16)
+    cross_ed.push_u16_le(0) // msg_offset in ix 1
+    cross_ed.push_u16_le(xfer_step.data.len().to_u16())
+    cross_ed.push_u16_le(1u16) // explicit instruction_index = 1!
+    cross_ed.push_bytes(pk)
+    cross_ed.push_bytes(sig_cross)
+    let tx_cross = pc_test_draft(
+        payer,
+        [PcStep { program: ED25519, accounts: [], data: move cross_ed }, xfer_step],
+        pc_test_key(9, 100),
+    )
+    let out_cross = b.run(tx_cross)
+    assert out_cross.refusal is .None && b.store.balance(dest) == 51 * PC_TEST_SOL + 500_000
+
+    // 3. Tampered message byte -> fails with PRECOMPILE_INVALID_SIGNATURE (custom(2)), transfer NOT executed.
+    let bad_msg_data = ed_data.clone()
+    bad_msg_data[112] = bad_msg_data[112] ^ 0x01u8
+    let tx_bad_msg = pc_test_draft(
+        payer,
+        [
+            PcStep { program: ED25519, accounts: [], data: move bad_msg_data },
+            pc_test_transfer(payer, dest, PC_TEST_SOL),
+        ],
+        pc_test_key(9, 100),
+    )
+    let out_bad_msg = b.run(tx_bad_msg)
+    assert out_bad_msg.refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+    assert b.store.balance(dest) == 51 * PC_TEST_SOL + 500_000
+
+    // 4. Tampered signature byte -> fails with PRECOMPILE_INVALID_SIGNATURE (custom(2)).
+    let bad_sig_data = ed_data.clone()
+    bad_sig_data[48] = bad_sig_data[48] ^ 0x80u8
+    let tx_bad_sig = pc_test_draft(payer, [PcStep { program: ED25519, accounts: [], data: move bad_sig_data }], pc_test_key(9, 100))
+    assert b.run(tx_bad_sig).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+
+    // 5. Non-canonical public key (y >= 2^255 - 19) -> fails with PRECOMPILE_INVALID_PUBLIC_KEY (custom(0)).
+    let bad_pk_data = ed_data.clone()
+    for k in 0..32 { bad_pk_data[16 + k] = 0xffu8 }
+    let tx_bad_pk = pc_test_draft(payer, [PcStep { program: ED25519, accounts: [], data: move bad_pk_data }], pc_test_key(9, 100))
+    assert b.run(tx_bad_pk).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_PUBLIC_KEY })
+
+    // 6. Malleable Ed25519 signature (S >= L: set top byte of S to 0x10..0xff) -> PRECOMPILE_INVALID_SIGNATURE.
+    let mall_data = ed_data.clone()
+    mall_data[48 + 63] = 0x20u8
+    let tx_mall = pc_test_draft(payer, [PcStep { program: ED25519, accounts: [], data: move mall_data }], pc_test_key(9, 100))
+    assert b.run(tx_mall).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+
+    // 7. Out-of-bounds instruction index and data offset -> PRECOMPILE_INVALID_DATA_OFFSETS (custom(3)).
+    let oob_ix = ed_data.clone()
+    oob_ix.put_u16_le(14, 9u16) // msg_instruction_index = 9 (does not exist)
+    let tx_oob_ix = pc_test_draft(payer, [PcStep { program: ED25519, accounts: [], data: move oob_ix }], pc_test_key(9, 100))
+    assert b.run(tx_oob_ix).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_DATA_OFFSETS })
+
+    let oob_off = ed_data.clone()
+    oob_off.put_u16_le(10, 0xffffu16) // msg_offset = 65535
+    let tx_oob_off = pc_test_draft(payer, [PcStep { program: ED25519, accounts: [], data: move oob_off }], pc_test_key(9, 100))
+    assert b.run(tx_oob_off).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_DATA_OFFSETS })
+
+    // 8. Header size edge cases: 0 signatures with exact 2 bytes passes; trailing byte fails; truncated fails.
+    let tx_zero_ok = pc_test_draft(payer, [PcStep { program: ED25519, accounts: [], data: [0u8, 0u8] }], pc_test_key(9, 100))
+    assert b.run(tx_zero_ok).refusal is .None
+    let tx_zero_trail = pc_test_draft(payer, [PcStep { program: ED25519, accounts: [], data: [0u8, 0u8, 0u8] }], pc_test_key(9, 100))
+    assert b.run(tx_zero_trail).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE })
+    let tx_trunc = pc_test_draft(payer, [PcStep { program: ED25519, accounts: [], data: [1u8, 0u8, 1u8] }], pc_test_key(9, 100))
+    assert b.run(tx_trunc).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE })
+}
+
+// ============================================================================
+// 2. KeccakSecp256k1 Precompile Tests
+// ============================================================================
+
+test "KeccakSecp256k1 precompile verifies real Ethereum signatures across recid 0/1, cross-ix, and rejects invalid/tampered inputs" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let dest = pc_test_key(1, 2)
+
+    // Real verified secp256k1 vector #0 (recid = 1) and #1 (recid = 0)
+    let addr0 = pc_test_hex("2c7536e3605d9c16a7a3d7b1898e529396a65c23")
+    let sig0 = pc_test_hex("bb50e2d89a4ed70663d080659fe0ad4b9bc3e06c17a227433966cb59ceee020d354ed8ff8534361931b8532f3f905e95d5593d4884e2123d83a010993df1649201")
+    let sig0_high = pc_test_hex("bb50e2d89a4ed70663d080659fe0ad4b9bc3e06c17a227433966cb59ceee020dcab127007acbc9e6ce47acd0c06fa168e5559f9e2a668dfe3c324df39244dcaf00")
+    let msg0: [u8] = b"hello solana secp256k1"
+
+    let addr1 = pc_test_hex("fcad0b19bb29d4674531d6f115237e16afce377c")
+    let sig1 = pc_test_hex("0c825198f47c3077fbeaa5f45f508a836ce2b67f6cf61dc8a0cc21e14891f59057b79e3b249c6d92b27304800c577713bd198c7efe49bb10599295ee0b045bdc00")
+    let msg1: [u8] = b"cross-ix-keccak-msg"
+
+    // 1. Valid inline secp256k1 (recid = 1) + transfer via simulate & run.
+    let k0_data = pc_test_secp256k1_ix(addr0, sig0, msg0, 0u8)
+    let tx0 = pc_test_draft(
+        payer,
+        [PcStep { program: SECP256K1, accounts: [], data: k0_data.clone() }, pc_test_transfer(payer, dest, PC_TEST_SOL)],
+        pc_test_key(9, 100),
+    )
+    assert b.simulate(tx0, false).refusal is .None
+    assert b.run(tx0).refusal is .None && b.store.balance(dest) == 51 * PC_TEST_SOL
+
+    // 2. Valid secp256k1 high-S twin with flipped recid^1 (Agave libsecp256k1::recover allows high-S).
+    let k0_high = pc_test_secp256k1_ix(addr0, sig0_high, msg0, 0u8)
+    let tx_high = pc_test_draft(payer, [PcStep { program: SECP256K1, accounts: [], data: move k0_high }], pc_test_key(9, 100))
+    assert b.run(tx_high).refusal is .None
+
+    // 3. Valid cross-instruction secp256k1 (recid = 0): precompile at ix 0 reads message from ix 1 data!
+    let k1_cross: Vec<u8> = []
+    k1_cross.push(1u8)
+    k1_cross.push_u16_le(32) // sig_offset in ix 0
+    k1_cross.push(0u8)
+    k1_cross.push_u16_le(12) // eth_offset in ix 0
+    k1_cross.push(0u8)
+    k1_cross.push_u16_le(0) // msg_offset in ix 1
+    k1_cross.push_u16_le(msg1.len().to_u16())
+    k1_cross.push(1u8) // msg_instruction_index = 1!
+    k1_cross.push_bytes(addr1)
+    k1_cross.push_bytes(sig1)
+    let dummy_ix1: Vec<u8> = msg1.to_vec()
+    let check_cross: Option<Wrong> = try {
+        verify_secp256k1_precompile(k1_cross, [k1_cross.clone(), move dummy_ix1])?
+        .None
+    } catch {
+        Wrong { number, code } => .Some(Wrong { number, code }),
+    }
+    assert check_cross is .None
+
+    // 4. Invalid recovery_id >= 4 -> PRECOMPILE_INVALID_RECOVERY_ID (custom(1)).
+    let bad_recid = k0_data.clone()
+    bad_recid[32 + 64] = 4u8
+    let tx_recid = pc_test_draft(payer, [PcStep { program: SECP256K1, accounts: [], data: move bad_recid }], pc_test_key(9, 100))
+    assert b.run(tx_recid).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_RECOVERY_ID })
+
+    // 5. Wrong Ethereum address / tampered message -> PRECOMPILE_INVALID_SIGNATURE (custom(2)).
+    let bad_addr = k0_data.clone()
+    bad_addr[12] = bad_addr[12] ^ 0xffu8
+    let tx_bad_addr = pc_test_draft(payer, [PcStep { program: SECP256K1, accounts: [], data: move bad_addr }], pc_test_key(9, 100))
+    assert b.run(tx_bad_addr).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+
+    let bad_msg = k0_data.clone()
+    bad_msg[97] = bad_msg[97] ^ 0x01u8
+    let tx_bad_msg = pc_test_draft(payer, [PcStep { program: SECP256K1, accounts: [], data: move bad_msg }], pc_test_key(9, 100))
+    assert b.run(tx_bad_msg).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+
+    // 6. Out-of-bounds offset & truncated header -> PRECOMPILE_INVALID_DATA_OFFSETS (3) / SIZE (4).
+    let oob_k = k0_data.clone()
+    oob_k[11] = 5u8 // msg_instruction_index = 5
+    let tx_oob_k = pc_test_draft(payer, [PcStep { program: SECP256K1, accounts: [], data: move oob_k }], pc_test_key(9, 100))
+    assert b.run(tx_oob_k).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_DATA_OFFSETS })
+
+    let tx_empty_k = pc_test_draft(payer, [PcStep { program: SECP256K1, accounts: [], data: [] }], pc_test_key(9, 100))
+    assert b.run(tx_empty_k).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE })
+}
+
+// ============================================================================
+// 3. SIMD-0075 Secp256r1 (NIST P-256) Precompile Tests with Low-S Enforcement
+// ============================================================================
+
+test "Secp256r1 (SIMD-0075) precompile verifies P-256 low-S signatures (0x02/0x03) and strictly rejects high-S and tampered inputs" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let dest = pc_test_key(1, 2)
+
+    // Vector 0: RFC 6979 P-256 vector with 0x03 (odd y) compressed pubkey
+    let pub0 = pc_test_hex("0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6")
+    let sig0_low = pc_test_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf37160834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9")
+    let sig0_high = pc_test_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    let msg0: [u8] = b"sample"
+
+    // Vector 1: P-256 passkey vector with 0x02 (even y) compressed pubkey
+    let pub1 = pc_test_hex("020fab8dc5b2d2acd516978f7ad9917903e515c37a7b82cc05c4d06a625df0e02a")
+    let sig1_low = pc_test_hex("dffba0768c90f29471c3b977f413cc73cff7188fd4971eb271ece2fb43b466871bce18b561d20a9b86c4bc51b35daab86d402124b9d5c3e91ff861862b3bad6b")
+    let sig1_high = pc_test_hex("dffba0768c90f29471c3b977f413cc73cff7188fd4971eb271ece2fb43b46687e431e7499e2df565793b43ae4ca255474fa6d988ed41da9bd3c1693cd12777e6")
+    let msg1: [u8] = b"blood-svm-passkey-auth-v1"
+
+    // 1. Valid 0x03 pubkey + low-S signature passes Bank.simulate and Bank.run.
+    let r1_data0 = pc_test_secp256r1_inline(pub0, sig0_low, msg0)
+    let tx0 = pc_test_draft(
+        payer,
+        [PcStep { program: SECP256R1, accounts: [], data: r1_data0.clone() }, pc_test_transfer(payer, dest, PC_TEST_SOL)],
+        pc_test_key(9, 100),
+    )
+    assert b.simulate(tx0, false).refusal is .None
+    assert b.run(tx0).refusal is .None && b.store.balance(dest) == 51 * PC_TEST_SOL
+
+    // 2. Valid 0x02 pubkey + low-S signature passes!
+    let r1_data1 = pc_test_secp256r1_inline(pub1, sig1_low, msg1)
+    let tx1 = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: r1_data1.clone() }], pc_test_key(9, 100))
+    assert b.run(tx1).refusal is .None
+
+    // 3. STRICT LOW-S ENFORCEMENT: mathematically valid high-S twins MUST fail with PRECOMPILE_INVALID_SIGNATURE!
+    let r1_high0 = pc_test_secp256r1_inline(pub0, sig0_high, msg0)
+    let tx_high0 = pc_test_draft(
+        payer,
+        [PcStep { program: SECP256R1, accounts: [], data: move r1_high0 }, pc_test_transfer(payer, dest, PC_TEST_SOL)],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_high0).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+    assert b.store.balance(dest) == 51 * PC_TEST_SOL // transfer blocked
+
+    let r1_high1 = pc_test_secp256r1_inline(pub1, sig1_high, msg1)
+    let tx_high1 = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: move r1_high1 }], pc_test_key(9, 100))
+    assert b.run(tx_high1).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+
+    // 4. Multi-signature (2 signatures in one instruction) + cross-instruction lookup.
+    let multi: Vec<u8> = []
+    multi.push(2u8)
+    multi.push(0u8)
+    let payload_base: u16 = 2 + 28 // 30
+    // Entry 0: inline pk0 (30..63), inline sig0 (63..127), msg0 in ix 1 (0..6)
+    multi.push_u16_le(payload_base + 33)
+    multi.push_u16_le(0xffffu16)
+    multi.push_u16_le(payload_base)
+    multi.push_u16_le(0xffffu16)
+    multi.push_u16_le(0)
+    multi.push_u16_le(msg0.len().to_u16())
+    multi.push_u16_le(1u16)
+    // Entry 1: inline pk1 (127..160), inline sig1 (160..224), inline msg1 (224..249)
+    let base1: u16 = payload_base + 97
+    multi.push_u16_le(base1 + 33)
+    multi.push_u16_le(0xffffu16)
+    multi.push_u16_le(base1)
+    multi.push_u16_le(0xffffu16)
+    multi.push_u16_le(base1 + 97)
+    multi.push_u16_le(msg1.len().to_u16())
+    multi.push_u16_le(0xffffu16)
+    multi.push_bytes(pub0)
+    multi.push_bytes(sig0_low)
+    multi.push_bytes(pub1)
+    multi.push_bytes(sig1_low)
+    multi.push_bytes(msg1)
+    let res_multi: Option<Wrong> = try {
+        verify_secp256r1_precompile(multi, [multi.clone(), msg0.to_vec()])?
+        .None
+    } catch {
+        Wrong { number, code } => .Some(Wrong { number, code }),
+    }
+    assert res_multi is .None
+
+    // 5. Tampered message / signature -> PRECOMPILE_INVALID_SIGNATURE (custom(2)).
+    let bad_msg = r1_data0.clone()
+    bad_msg[113] = bad_msg[113] ^ 0x04u8
+    let tx_bad_msg = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: move bad_msg }], pc_test_key(9, 100))
+    assert b.run(tx_bad_msg).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+
+    // 6. Invalid compressed pubkey prefix (0x04) & off-curve x -> PRECOMPILE_INVALID_PUBLIC_KEY (custom(0)).
+    let bad_prefix = r1_data0.clone()
+    bad_prefix[16] = 0x04u8
+    let tx_bad_prefix = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: move bad_prefix }], pc_test_key(9, 100))
+    assert b.run(tx_bad_prefix).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_PUBLIC_KEY })
+
+    let bad_x = r1_data0.clone()
+    for k in 0..32 { bad_x[17 + k] = 0xffu8 } // x = 2^256 - 1 >= p
+    let tx_bad_x = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: move bad_x }], pc_test_key(9, 100))
+    assert b.run(tx_bad_x).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_PUBLIC_KEY })
+
+    // 7. SIMD-0075 count bounds: num_signatures == 0 or > 8 -> PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE (custom(4)).
+    let tx_z = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: [0u8, 0u8] }], pc_test_key(9, 100))
+    assert b.run(tx_z).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE })
+    let over9 = Vec.zeroed_u8(2 + 9 * 14)
+    over9[0] = 9u8
+    let tx_9 = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: move over9 }], pc_test_key(9, 100))
+    assert b.run(tx_9).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_INSTRUCTION_DATA_SIZE })
+}
+
+// ============================================================================
+// 4. Native BPFLoaderUpgradeable Lifecycle Tests
+// ============================================================================
+
+priv fn pc_test_loader_init_buf(buf: Key, auth: Key) -> PcStep {
+    let data: Vec<u8> = []
+    data.push_u32_le(0)
+    PcStep { program: THIRD_LOADER, accounts: [(buf, false, true), (auth, false, false)], data: move data }
+}
+
+priv fn pc_test_loader_write(buf: Key, auth: Key, signed: bool, offset: u32, chunk: [u8]) -> PcStep {
+    let data: Vec<u8> = []
+    data.push_u32_le(1)
+    data.push_u32_le(offset)
+    data.push_u64_le(chunk.len())
+    data.push_bytes(chunk)
+    PcStep { program: THIRD_LOADER, accounts: [(buf, false, true), (auth, signed, false)], data: move data }
+}
+
+priv fn pc_test_loader_deploy(
+    payer: Key,
+    pd: Key,
+    prog: Key,
+    buf: Key,
+    auth: Option<Key>,
+    max_data_len: u64,
+) -> PcStep {
+    let data: Vec<u8> = []
+    data.push_u32_le(2)
+    data.push_u64_le(max_data_len)
+    let accs: Vec<(Key, bool, bool)> = [
+        (payer, true, true),
+        (pd, false, true),
+        (prog, false, true),
+        (buf, false, true),
+        (RENT, false, false),
+        (CLOCK, false, false),
+        (SYSTEM, false, false),
+    ]
+    if auth is .Some(a) { accs.push((a, true, false)) }
+    PcStep { program: THIRD_LOADER, accounts: move accs, data: move data }
+}
+
+priv fn pc_test_loader_upgrade(pd: Key, prog: Key, buf: Key, spill: Key, auth: Key, signed: bool) -> PcStep {
+    let data: Vec<u8> = []
+    data.push_u32_le(3)
+    PcStep {
+        program: THIRD_LOADER,
+        accounts: [
+            (pd, false, true),
+            (prog, false, true),
+            (buf, false, true),
+            (spill, false, true),
+            (RENT, false, false),
+            (CLOCK, false, false),
+            (auth, signed, false),
+        ],
+        data: move data,
+    }
+}
+
+priv fn pc_test_loader_set_auth(acc: Key, cur_auth: Key, new_auth: Option<Key>) -> PcStep {
+    let data: Vec<u8> = []
+    data.push_u32_le(4)
+    let accs: Vec<(Key, bool, bool)> = [(acc, false, true), (cur_auth, true, false)]
+    if new_auth is .Some(na) { accs.push((na, false, false)) }
+    PcStep { program: THIRD_LOADER, accounts: move accs, data: move data }
+}
+
+priv fn pc_test_loader_close(acc: Key, recip: Key, auth: Key, prog: Option<Key>) -> PcStep {
+    let data: Vec<u8> = []
+    data.push_u32_le(5)
+    let accs: Vec<(Key, bool, bool)> = [(acc, false, true), (recip, false, true), (auth, true, false)]
+    if prog is .Some(p) { accs.push((p, false, true)) }
+    PcStep { program: THIRD_LOADER, accounts: move accs, data: move data }
+}
+
+test "BPFLoaderUpgradeable full lifecycle: InitializeBuffer -> Write -> Deploy -> Execute -> Upgrade -> SetAuthority -> Close" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let auth1 = pc_test_key(1, 1)
+    let auth2 = pc_test_key(1, 2)
+    let spill = pc_test_key(2, 10)
+    b.store.put(spill, Account { owner: SYSTEM, lamports: PC_TEST_SOL, data: [], executable: false })
+
+    let buf1 = pc_test_key(3, 1)
+    let prog = pc_test_key(3, 2)
+    let .Some(pd) = loader_programdata_address(prog) else { assert false; return }
+
+    let elf_v1 = pc_test_minimal_elf(0) // returns 0 (success)
+    let elf_v2 = pc_test_minimal_elf(42) // returns custom error 42
+
+    // 1. Create Buffer account + InitializeBuffer (0).
+    let buf_len = 37 + elf_v1.len()
+    let buf_rent = b.store.rent(buf_len)
+    let tx_init = pc_test_draft(
+        payer,
+        [
+            pc_test_create_account(payer, buf1, buf_rent, buf_len, THIRD_LOADER),
+            pc_test_loader_init_buf(buf1, auth1),
+        ],
+        pc_test_key(9, 100),
+    )
+    let o_init = b.run(tx_init)
+    assert o_init.refusal is .None && !o_init.doubt
+    let .Some(buf_acc) = b.store.account(buf1) else { assert false; return }
+    assert buf_acc.owner == THIRD_LOADER && std.bytes.load_u32_le(buf_acc.data, 0) == 1
+    assert buf_acc.data[4] == 1 && key_at(buf_acc.data, 5) == auth1
+
+    // 2. Write (1): wrong authority and missing signer fail; valid chunked writes succeed.
+    let tx_write_bad_auth = pc_test_draft(
+        payer,
+        [pc_test_loader_write(buf1, auth2, true, 0, elf_v1.view_range(0, 64))],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_write_bad_auth).refusal == .Some(Refusal.Instruction { index: 0, why: Wrong { number: 42, code: 0 } })
+
+    let tx_write_nosig = pc_test_draft(
+        auth2,
+        [pc_test_loader_write(buf1, auth1, false, 0, elf_v1.view_range(0, 64))],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_write_nosig).refusal == .Some(Refusal.Instruction { index: 0, why: MISSING_SIGNATURE })
+
+    let tx_write_chunks = pc_test_draft(
+        payer,
+        [
+            pc_test_loader_write(buf1, auth1, true, 0, elf_v1.view_range(0, 64)),
+            pc_test_loader_write(buf1, auth1, true, 64, elf_v1.view_range(64, elf_v1.len())),
+        ],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_write_chunks).refusal is .None
+
+    // 3. DeployWithMaxDataLen (2): create Program account + deploy ELF v1.
+    let prog_rent = b.store.rent(36)
+    let tx_deploy = pc_test_draft(
+        payer,
+        [
+            pc_test_create_account(payer, prog, prog_rent, 36, THIRD_LOADER),
+            pc_test_loader_deploy(payer, pd, prog, buf1, .Some(auth1), 256),
+        ],
+        pc_test_key(9, 100),
+    )
+    let o_dep = b.run(tx_deploy)
+    assert o_dep.refusal is .None && !o_dep.doubt
+
+    // Verify Program, ProgramData, and drained Buffer exact bincode state!
+    let .Some(prog_acc) = b.store.account(prog) else { assert false; return }
+    assert prog_acc.executable && prog_acc.owner == THIRD_LOADER
+    assert std.bytes.load_u32_le(prog_acc.data, 0) == 2 && key_at(prog_acc.data, 4) == pd
+
+    let .Some(pd_acc) = b.store.account(pd) else { assert false; return }
+    assert pd_acc.owner == THIRD_LOADER && pd_acc.data.len() == 45 + 256
+    assert std.bytes.load_u32_le(pd_acc.data, 0) == 3
+    assert std.bytes.load_u64_le(pd_acc.data, 4) == 100 // deployment slot
+    assert pd_acc.data[12] == 1 && key_at(pd_acc.data, 13) == auth1
+    assert b.store.balance(buf1) == 0 // buffer drained back to payer
+
+    // 4. Execute the freshly deployed SBF v3 program -> returns 0 (success)!
+    let tx_call_v1 = pc_test_draft(payer, [PcStep { program: prog, accounts: [], data: [] }], pc_test_key(9, 100))
+    let o_call_v1 = b.run(tx_call_v1)
+    assert o_call_v1.refusal is .None && o_call_v1.units == 2
+
+    // 5. Prepare Buffer 2 with ELF v2 (returns custom error 42) and test same-slot upgrade refusal.
+    let buf2 = pc_test_key(3, 3)
+    let buf2_len = 37 + elf_v2.len()
+    let buf2_rent = b.store.rent(buf2_len)
+    let tx_buf2 = pc_test_draft(
+        payer,
+        [
+            pc_test_create_account(payer, buf2, buf2_rent, buf2_len, THIRD_LOADER),
+            pc_test_loader_init_buf(buf2, auth1),
+            pc_test_loader_write(buf2, auth1, true, 0, elf_v2),
+        ],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_buf2).refusal is .None
+
+    // Same-slot upgrade (slot 100 == deploy slot 100) MUST fail with INVALID_ARGUMENT!
+    let tx_upg_same = pc_test_draft(
+        payer,
+        [pc_test_loader_upgrade(pd, prog, buf2, spill, auth1, true)],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_upg_same).refusal == .Some(Refusal.Instruction { index: 0, why: INVALID_ARGUMENT })
+
+    // 6. Advance to slot 101: Upgrade (3) succeeds, updates ProgramData slot, refunds buffer to spill, invalidates code cache!
+    b.enter(101, 1_700_000_001, pc_test_key(9, 101))
+    let spill_before = b.store.balance(spill)
+    let tx_upg = pc_test_draft(
+        payer,
+        [pc_test_loader_upgrade(pd, prog, buf2, spill, auth1, true)],
+        pc_test_key(9, 101),
+    )
+    assert b.run(tx_upg).refusal is .None
+    assert b.store.balance(buf2) == 0 && b.store.balance(spill) == spill_before + buf2_rent
+    let .Some(pd_after_upg) = b.store.account(pd) else { assert false; return }
+    assert std.bytes.load_u64_le(pd_after_upg.data, 4) == 101
+
+    // Invoke upgraded program: cached v1 code was invalidated, now executes v2 ELF returning custom(42)!
+    let tx_call_v2 = pc_test_draft(payer, [PcStep { program: prog, accounts: [], data: [] }], pc_test_key(9, 101))
+    assert b.run(tx_call_v2).refusal == .Some(Refusal.Instruction { index: 0, why: custom(42) })
+
+    // 7. SetAuthority (4): transfer ProgramData authority from auth1 -> auth2.
+    let tx_set_auth = pc_test_draft(
+        payer,
+        [pc_test_loader_set_auth(pd, auth1, .Some(auth2))],
+        pc_test_key(9, 101),
+    )
+    assert b.run(tx_set_auth).refusal is .None
+    let .Some(pd_auth2) = b.store.account(pd) else { assert false; return }
+    assert pd_auth2.data[12] == 1 && key_at(pd_auth2.data, 13) == auth2
+
+    // Old authority auth1 can no longer close; new authority auth2 can close in slot 102!
+    b.enter(102, 1_700_000_002, pc_test_key(9, 102))
+    let tx_close_bad = pc_test_draft(payer, [pc_test_loader_close(pd, spill, auth1, .Some(prog))], pc_test_key(9, 102))
+    assert b.run(tx_close_bad).refusal == .Some(Refusal.Instruction { index: 0, why: Wrong { number: 42, code: 0 } })
+
+    let pd_lamports = b.store.balance(pd)
+    let spill_before_close = b.store.balance(spill)
+    let tx_close_ok = pc_test_draft(auth2, [pc_test_loader_close(pd, spill, auth2, .Some(prog))], pc_test_key(9, 102))
+    assert b.run(tx_close_ok).refusal is .None
+    assert b.store.balance(pd) == 0 && b.store.balance(spill) == spill_before_close + pd_lamports
+
+    // Closed program can no longer execute!
+    let tx_call_closed = pc_test_draft(payer, [PcStep { program: prog, accounts: [], data: [] }], pc_test_key(9, 102))
+    assert b.run(tx_call_closed).refusal == .Some(Refusal.Instruction { index: 0, why: UNSUPPORTED_PROGRAM })
+}
+
+test "BPFLoaderUpgradeable enforces Buffer Close, immutable authority revocation, invalid ELF rejection, and failed-tx rollback" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let recip = pc_test_key(1, 2)
+    let buf = pc_test_key(4, 1)
+    let prog = pc_test_key(4, 2)
+    let .Some(pd) = loader_programdata_address(prog) else { assert false; return }
+
+    // 1. Corrupt ELF in Buffer is rejected by DeployWithMaxDataLen; Buffer can be closed to reclaim rent.
+    let bad_len: u64 = 37 + 64
+    let bad_rent = b.store.rent(bad_len)
+    let tx_bad_buf = pc_test_draft(
+        payer,
+        [
+            pc_test_create_account(payer, buf, bad_rent, bad_len, THIRD_LOADER),
+            pc_test_loader_init_buf(buf, payer),
+            pc_test_loader_write(buf, payer, true, 0, Vec.filled<u8>(64, 0xaa)),
+        ],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_bad_buf).refusal is .None
+
+    let prog_rent = b.store.rent(36)
+    let tx_bad_deploy = pc_test_draft(
+        payer,
+        [
+            pc_test_create_account(payer, prog, prog_rent, 36, THIRD_LOADER),
+            pc_test_loader_deploy(payer, pd, prog, buf, .Some(payer), 128),
+        ],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_bad_deploy).refusal == .Some(Refusal.Instruction { index: 1, why: INVALID_ACCOUNT })
+    assert !b.store.knows(prog) // rolled back cleanly
+
+    // Buffer authority cannot be revoked to None (fails IncorrectAuthority = 42).
+    let tx_buf_none = pc_test_draft(payer, [pc_test_loader_set_auth(buf, payer, .None)], pc_test_key(9, 100))
+    assert b.run(tx_buf_none).refusal == .Some(Refusal.Instruction { index: 0, why: Wrong { number: 42, code: 0 } })
+
+    // Close Buffer reclaims full rent to recipient.
+    let recip_before = b.store.balance(recip)
+    let tx_close_buf = pc_test_draft(payer, [pc_test_loader_close(buf, recip, payer, .None)], pc_test_key(9, 100))
+    assert b.run(tx_close_buf).refusal is .None
+    assert b.store.balance(buf) == 0 && b.store.balance(recip) == recip_before + bad_rent
+
+    // 2. Deploy valid program, then revoke authority to None -> permanently immutable!
+    let elf = pc_test_minimal_elf(0)
+    let buf2 = pc_test_key(4, 3)
+    let b2_len = 37 + elf.len()
+    let tx_dep2 = pc_test_draft(
+        payer,
+        [
+            pc_test_create_account(payer, buf2, b.store.rent(b2_len), b2_len, THIRD_LOADER),
+            pc_test_loader_init_buf(buf2, payer),
+            pc_test_loader_write(buf2, payer, true, 0, elf),
+            pc_test_create_account(payer, prog, prog_rent, 36, THIRD_LOADER),
+            pc_test_loader_deploy(payer, pd, prog, buf2, .Some(payer), 256),
+            pc_test_loader_set_auth(pd, payer, .None),
+        ],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_dep2).refusal is .None
+    let .Some(pd_imm) = b.store.account(pd) else { assert false; return }
+    assert pd_imm.data[12] == 0
+
+    b.enter(101, 1_700_000_001, pc_test_key(9, 101))
+    let tx_close_imm = pc_test_draft(payer, [pc_test_loader_close(pd, recip, payer, .Some(prog))], pc_test_key(9, 101))
+    assert b.run(tx_close_imm).refusal == .Some(Refusal.Instruction { index: 0, why: Wrong { number: 41, code: 0 } })
+    let tx_reauth_imm = pc_test_draft(payer, [pc_test_loader_set_auth(pd, payer, .Some(recip))], pc_test_key(9, 101))
+    assert b.run(tx_reauth_imm).refusal == .Some(Refusal.Instruction { index: 0, why: Wrong { number: 41, code: 0 } })
+}
+
+// ============================================================================
+// 5. Rolling SysvarSlotHashes / SysvarRecentBlockhashes & Strict ALT Tests
+// ============================================================================
+
+test "Bank.enter maintains rolling SysvarSlotHashes (512 cap) and SysvarRecentBlockhashes (150 cap) without duplicates" {
+    let b = pc_test_bank()
+    // Initial bank entered slot 100 -> parent slot 99 in SlotHashes, hash(9,100) in RecentBlockhashes.
+    let .Some(sh0) = b.store.sysvar(SLOT_HASHES) else { assert false; return }
+    assert std.bytes.load_u64_le(sh0, 0) == 1 && std.bytes.load_u64_le(sh0, 8) == 99 && key_at(sh0, 16) == pc_test_key(9, 100)
+    let .Some(bh0) = b.store.sysvar(BLOCKHASHES) else { assert false; return }
+    assert std.bytes.load_u64_le(bh0, 0) == 1 && key_at(bh0, 8) == pc_test_key(9, 100) && std.bytes.load_u64_le(bh0, 40) == SIGNATURE_FEE
+
+    // Re-entering the same slot 100 must NOT duplicate entries.
+    b.enter(100, 1_700_000_000, pc_test_key(9, 100))
+    let .Some(sh_same) = b.store.sysvar(SLOT_HASHES) else { assert false; return }
+    assert std.bytes.load_u64_le(sh_same, 0) == 1
+    let .Some(bh_same) = b.store.sysvar(BLOCKHASHES) else { assert false; return }
+    assert std.bytes.load_u64_le(bh_same, 0) == 1
+
+    // Advance 525 slots (101..625) to verify exact 512 / 150 rolling caps and strict descending order!
+    for s in 101u64..626 {
+        let h = Key { bytes: std.crypto.sha256([0x55, (s & 0xff).to_u8(), ((s >> 8) & 0xff).to_u8()]) }
+        b.enter(s, 1_700_000_000 + s, h)
+    }
+    let .Some(sh) = b.store.sysvar(SLOT_HASHES) else { assert false; return }
+    assert std.bytes.load_u64_le(sh, 0) == 512 && sh.len() == 8 + 512 * 40
+    // Entry 0 is parent of 625 = 624; entry 511 is 624 - 511 = 113; slot 112 has rolled out!
+    assert std.bytes.load_u64_le(sh, 8) == 624
+    assert std.bytes.load_u64_le(sh, 8 + 511 * 40) == 113
+    assert b.slot_hashes_contains(624) && b.slot_hashes_contains(113) && !b.slot_hashes_contains(112)
+
+    let .Some(bh) = b.store.sysvar(BLOCKHASHES) else { assert false; return }
+    assert std.bytes.load_u64_le(bh, 0) == 150 && bh.len() == 8 + 150 * 40
+    let newest_h = Key { bytes: std.crypto.sha256([0x55, (625u64 & 0xff).to_u8(), ((625u64 >> 8) & 0xff).to_u8()]) }
+    assert key_at(bh, 8) == newest_h && std.bytes.load_u64_le(bh, 40) == SIGNATURE_FEE
+}
+
+test "Strict Address Lookup Table enforces last_extended_slot visibility and 512-slot deactivation_slot cooldown" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let dest0 = pc_test_key(1, 2)
+    let dest1 = pc_test_key(5, 9)
+    b.store.put(dest1, Account { owner: SYSTEM, lamports: PC_TEST_SOL, data: [], executable: false })
+
+    // 1. Strict `last_extended_slot` enforcement:
+    // Table was extended at slot 100 starting at index 1 (`dest0` at 0 existed earlier; `dest1` at 1 was added in slot 100).
+    let alt_ext = pc_test_key(6, 1)
+    let ext_data = pc_test_alt_data(std.u64.MAX, 100, 1u8, .Some(payer), [dest0, dest1])
+    b.store.put(alt_ext, Account { owner: LOOKUP_TABLE, lamports: PC_TEST_SOL, data: move ext_data, executable: false })
+
+    // In slot 100: index 0 is active and succeeds; index 1 is NOT active yet -> deterministic TABLE_INDEX!
+    let tx_idx0 = pc_test_v0_alt_transfer(payer, alt_ext, 0u8, pc_test_key(9, 100))
+    let tx_idx1 = pc_test_v0_alt_transfer(payer, alt_ext, 1u8, pc_test_key(9, 100))
+    assert b.run(tx_idx0).refusal is .None && b.store.balance(dest0) == 51 * PC_TEST_SOL
+
+    let sim_blocked = b.simulate(tx_idx1, false)
+    assert sim_blocked.sure && sim_blocked.refusal == .Some(TABLE_INDEX) && sim_blocked.stale.is_empty()
+    let out_blocked = b.run(tx_idx1)
+    assert out_blocked.refusal == .Some(TABLE_INDEX) && !out_blocked.doubt
+
+    // Once slot advances to 101 (> last_extended_slot 100), index 1 becomes active and succeeds!
+    b.enter(101, 1_700_000_001, pc_test_key(9, 101))
+    assert b.run(tx_idx1).refusal is .None && b.store.balance(dest1) == 2 * PC_TEST_SOL
+
+    // 2. Strict `deactivation_slot` cooldown enforcement:
+    // Table deactivated at slot 101.
+    let alt_deact = pc_test_key(6, 2)
+    let deact_data = pc_test_alt_data(101, 50, 0u8, .Some(payer), [dest0])
+    b.store.put(alt_deact, Account { owner: LOOKUP_TABLE, lamports: PC_TEST_SOL, data: move deact_data, executable: false })
+    let tx_deact = pc_test_v0_alt_transfer(payer, alt_deact, 0u8, pc_test_key(9, 101))
+
+    // In slot 101 (deactivation slot itself): still active!
+    assert b.run(tx_deact).refusal is .None && b.store.balance(dest0) == 52 * PC_TEST_SOL
+
+    // Advance 512 slots (102..613): at slot 613, parent slot 612 is at index 0 and slot 101 is at index 511 -> still cooling down!
+    for s in 102u64..614 {
+        let h = Key { bytes: std.crypto.sha256([0x77, (s & 0xff).to_u8(), ((s >> 8) & 0xff).to_u8()]) }
+        b.enter(s, 1_700_000_000 + s, h)
+    }
+    assert b.slot_hashes_contains(101)
+    assert b.run(tx_deact).refusal is .None && b.store.balance(dest0) == 53 * PC_TEST_SOL
+
+    // One more slot (614): parent 613 enters SlotHashes, pushing slot 101 out -> table is now DEACTIVATED!
+    b.enter(614, 1_700_000_614, pc_test_key(9, 250))
+    assert !b.slot_hashes_contains(101)
+    let sim_deact = b.simulate(tx_deact, false)
+    assert sim_deact.sure && sim_deact.refusal == .Some(TABLE_MISSING)
+    let out_deact = b.run(tx_deact)
+    assert out_deact.refusal == .Some(TABLE_MISSING) && !out_deact.doubt
+    assert b.store.balance(dest0) == 53 * PC_TEST_SOL
+
+    // 3. Invalid ALT discriminant (2) fails with TABLE_DATA.
+    let alt_bad = pc_test_key(6, 3)
+    let bad_alt_data = Vec.zeroed_u8(56 + 32)
+    bad_alt_data.put_u32_le(0, 2u32)
+    b.store.put(alt_bad, Account { owner: LOOKUP_TABLE, lamports: PC_TEST_SOL, data: move bad_alt_data, executable: false })
+    let tx_bad_alt = pc_test_v0_alt_transfer(payer, alt_bad, 0u8, pc_test_key(9, 250))
+    assert b.run(tx_bad_alt).refusal == .Some(TABLE_DATA)
+}
+
+test "Precompile edge boundaries: multi-precompile tx index, non-canonical Ed25519 -0, P-256 n/2+1 & non-residue x, secp256k1 zero r/s" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+
+    // 1. Multi-precompile tx: ix 0 valid Ed25519 + ix 1 tampered Secp256r1 -> fails cleanly at index 1.
+    let seed: [u8; 32] = [0x99u8; 32]
+    let pk = std.crypto.ed25519_public(seed)
+    let ed_msg: [u8] = b"multi-precompile-ix0"
+    let ed_sig = std.crypto.ed25519_sign_bytes(seed, ed_msg)
+    let ed_ok = pc_test_ed25519_inline(pk, ed_sig, ed_msg)
+
+    let pub0 = pc_test_hex("0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6")
+    let sig0_high = pc_test_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    let r1_bad = pc_test_secp256r1_inline(pub0, sig0_high, b"sample")
+    let tx_multi = pc_test_draft(
+        payer,
+        [
+            PcStep { program: ED25519, accounts: [], data: move ed_ok },
+            PcStep { program: SECP256R1, accounts: [], data: move r1_bad },
+        ],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_multi).refusal == .Some(Refusal.Instruction { index: 1, why: PRECOMPILE_INVALID_SIGNATURE })
+
+    // 2. Ed25519 non-canonical -0 pubkey (y = 1 with sign bit 1 -> [1, 0..0, 0x80]) -> PRECOMPILE_INVALID_PUBLIC_KEY.
+    let neg_zero_pk: [u8; 32] = [0u8; 32]
+    neg_zero_pk[0] = 1u8
+    neg_zero_pk[31] = 0x80u8
+    let ed_neg0 = pc_test_ed25519_inline(neg_zero_pk, ed_sig, ed_msg)
+    let tx_neg0 = pc_test_draft(payer, [PcStep { program: ED25519, accounts: [], data: move ed_neg0 }], pc_test_key(9, 100))
+    assert b.run(tx_neg0).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_PUBLIC_KEY })
+
+    // 3. Secp256r1 exact low-S boundary: s = n/2 + 1 MUST fail, r = 0 MUST fail, non-residue x < p MUST fail as InvalidPublicKey.
+    // n/2 + 1 = 0x7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9
+    let sig_half_plus_1 = pc_test_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf37167fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a9")
+    let r1_hp1 = pc_test_secp256r1_inline(pub0, sig_half_plus_1, b"sample")
+    let tx_hp1 = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: move r1_hp1 }], pc_test_key(9, 100))
+    assert b.run(tx_hp1).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+
+    let sig_zero_r = Vec.zeroed_u8(64)
+    sig_zero_r[63] = 1u8
+    let r1_zr = pc_test_secp256r1_inline(pub0, sig_zero_r, b"sample")
+    let tx_zr = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: move r1_zr }], pc_test_key(9, 100))
+    assert b.run(tx_zr).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+
+    // x = 1 on P-256: 1^3 - 3*1 + b is a quadratic non-residue mod p -> PRECOMPILE_INVALID_PUBLIC_KEY.
+    let non_res_pub = Vec.zeroed_u8(33)
+    non_res_pub[0] = 0x02u8
+    non_res_pub[32] = 1u8
+    let sig0_low = pc_test_hex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf37160834e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9")
+    let r1_nr = pc_test_secp256r1_inline(non_res_pub, sig0_low, b"sample")
+    let tx_nr = pc_test_draft(payer, [PcStep { program: SECP256R1, accounts: [], data: move r1_nr }], pc_test_key(9, 100))
+    assert b.run(tx_nr).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_PUBLIC_KEY })
+
+    // 4. KeccakSecp256k1 zero r and zero s -> PRECOMPILE_INVALID_SIGNATURE.
+    let addr0 = pc_test_hex("2c7536e3605d9c16a7a3d7b1898e529396a65c23")
+    let k_zero_sig = Vec.zeroed_u8(65)
+    let k_bad = pc_test_secp256k1_ix(addr0, k_zero_sig, b"hello", 0u8)
+    let tx_kz = pc_test_draft(payer, [PcStep { program: SECP256K1, accounts: [], data: move k_bad }], pc_test_key(9, 100))
+    assert b.run(tx_kz).refusal == .Some(Refusal.Instruction { index: 0, why: PRECOMPILE_INVALID_SIGNATURE })
+}
+
+test "BPFLoaderUpgradeable supports SetAuthorityChecked, rolls back executable bit on failed tx, and chains inside simulate_bundle" {
+    let b = pc_test_bank()
+    let payer = pc_test_key(1, 1)
+    let auth2 = pc_test_key(1, 2)
+    let buf = pc_test_key(7, 1)
+    let prog = pc_test_key(7, 2)
+    let .Some(pd) = loader_programdata_address(prog) else { assert false; return }
+
+    let elf = pc_test_minimal_elf(0)
+    let buf_len = 37 + elf.len()
+    let buf_rent = b.store.rent(buf_len)
+    let prog_rent = b.store.rent(36)
+
+    // Pre-create Program and populated Buffer in Store.
+    let tx_prep = pc_test_draft(
+        payer,
+        [
+            pc_test_create_account(payer, buf, buf_rent, buf_len, THIRD_LOADER),
+            pc_test_loader_init_buf(buf, payer),
+            pc_test_loader_write(buf, payer, true, 0, elf),
+            pc_test_create_account(payer, prog, prog_rent, 36, THIRD_LOADER),
+        ],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_prep).refusal is .None
+
+    // 1. Chained simulate_bundle: Tx 0 deploys program, Tx 1 invokes deployed program -> succeeds then rolls back 100%!
+    let tx_deploy = pc_test_draft(
+        payer,
+        [pc_test_loader_deploy(payer, pd, prog, buf, .Some(payer), 256)],
+        pc_test_key(9, 100),
+    )
+    let tx_invoke = pc_test_draft(
+        payer,
+        [PcStep { program: prog, accounts: [], data: [] }],
+        pc_test_key(9, 100),
+    )
+    let bundle = b.simulate_bundle([tx_deploy.clone(), tx_invoke], false)
+    assert bundle.sure && bundle.failed_index is .None && bundle.results.len() == 2
+    assert bundle.results[0].refusal is .None && bundle.results[1].refusal is .None && bundle.results[1].units == 2
+    let .Some(prog_after_sim) = b.store.account(prog) else { assert false; return }
+    assert !prog_after_sim.executable && !b.store.knows(pd)
+
+    // 2. Deploy in ix 0 followed by failing transfer in ix 1 -> Program.executable MUST roll back to false!
+    let tx_fail_after_deploy = pc_test_draft(
+        payer,
+        [
+            pc_test_loader_deploy(payer, pd, prog, buf, .Some(payer), 256),
+            pc_test_transfer(payer, auth2, 500 * PC_TEST_SOL),
+        ],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_fail_after_deploy).refusal is .Some(.Instruction { index: 1, .. })
+    let .Some(prog_rolled) = b.store.account(prog) else { assert false; return }
+    assert !prog_rolled.executable && std.bytes.load_u32_le(prog_rolled.data, 0) == 0
+    assert !b.store.knows(pd)
+
+    // 3. SetAuthorityChecked (7) requires BOTH current and new authority to sign.
+    assert b.run(tx_deploy).refusal is .None
+    let set_checked_data: Vec<u8> = []
+    set_checked_data.push_u32_le(7)
+    let tx_checked_nosig = pc_test_draft(
+        payer,
+        [PcStep { program: THIRD_LOADER, accounts: [(pd, false, true), (payer, true, false), (auth2, false, false)], data: set_checked_data.clone() }],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_checked_nosig).refusal == .Some(Refusal.Instruction { index: 0, why: MISSING_SIGNATURE })
+    let tx_checked_ok = pc_test_draft(
+        payer,
+        [PcStep { program: THIRD_LOADER, accounts: [(pd, false, true), (payer, true, false), (auth2, true, false)], data: move set_checked_data }],
+        pc_test_key(9, 100),
+    )
+    assert b.run(tx_checked_ok).refusal is .None
+    let .Some(pd_after) = b.store.account(pd) else { assert false; return }
+    assert pd_after.data[12] == 1 && key_at(pd_after.data, 13) == auth2
+}

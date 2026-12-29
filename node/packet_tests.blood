@@ -16,6 +16,7 @@ priv fn contact(me: Identity, gossip: Option<std.sys.SocketAddr>) -> Contact {
         repair: .None
         door: .None
         door_forward: .None
+        tvu: .None
         sockets: if gossip is .Some(_) { 1 } else { 0 }
     }
 }

@@ -48,6 +48,7 @@ pub struct Contact {
     repair: Option<std.sys.SocketAddr>
     door: Option<std.sys.SocketAddr>
     door_forward: Option<std.sys.SocketAddr>
+    tvu: Option<std.sys.SocketAddr>
     sockets: u16
 }
 
@@ -85,6 +86,7 @@ pub fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> {
     let repair: Option<std.sys.SocketAddr> = .None
     let door: Option<std.sys.SocketAddr> = .None
     let door_forward: Option<std.sys.SocketAddr> = .None
+    let tvu: Option<std.sys.SocketAddr> = .None
     let sockets: u16 = 0
     let port: u64 = 0
     for _ in 0..read_varint(mut r, 16)? {
@@ -98,13 +100,14 @@ pub fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> {
         if tag == SOCKET_REPAIR { repair = .Some(addr) }
         if tag == SOCKET_DOOR { door = .Some(addr) }
         if tag == SOCKET_DOOR_FORWARD { door_forward = .Some(addr) }
+        if tag == SOCKET_TVU { tvu = .Some(addr) }
     }
     for _ in 0..read_varint(mut r, 16)? {
         r.skip(1)?
         let size = read_varint(mut r, 16)?
         r.skip(size)?
     }
-    .Some(Contact { key, wallclock, outset, shred_version, version, gossip, repair, door, door_forward, sockets })
+    .Some(Contact { key, wallclock, outset, shred_version, version, gossip, repair, door, door_forward, tvu, sockets })
 }
 
 /// Writes a contact record that lists the gossip socket, or no socket at all when `gossip` is
@@ -126,11 +129,39 @@ pub fn push_contact(mut out: std.bytes.Bytes, c: Contact) {
     out.push_u32_le(c.version.commit)
     out.push_u32_le(c.version.feature_set)
     push_varint(mut out, c.version.client.to_u64())
-    if c.gossip is .Some(addr) {
+    if c.gossip is .Some(g) && c.tvu is .Some(t) {
+        push_varint(mut out, 1)
+        push_ip(mut out, g.ip())
+        push_varint(mut out, 2)
+        let gp = g.port().to_u64()
+        let tp = t.port().to_u64()
+        if gp <= tp {
+            out.push_byte(SOCKET_GOSSIP)
+            out.push_byte(0)
+            push_varint(mut out, gp)
+            out.push_byte(SOCKET_TVU)
+            out.push_byte(0)
+            push_varint(mut out, tp - gp)
+        } else {
+            out.push_byte(SOCKET_TVU)
+            out.push_byte(0)
+            push_varint(mut out, tp)
+            out.push_byte(SOCKET_GOSSIP)
+            out.push_byte(0)
+            push_varint(mut out, gp - tp)
+        }
+    } else if c.gossip is .Some(addr) {
         push_varint(mut out, 1)
         push_ip(mut out, addr.ip())
         push_varint(mut out, 1)
         out.push_byte(SOCKET_GOSSIP)
+        out.push_byte(0)
+        push_varint(mut out, addr.port().to_u64())
+    } else if c.tvu is .Some(addr) {
+        push_varint(mut out, 1)
+        push_ip(mut out, addr.ip())
+        push_varint(mut out, 1)
+        out.push_byte(SOCKET_TVU)
         out.push_byte(0)
         push_varint(mut out, addr.port().to_u64())
     } else {

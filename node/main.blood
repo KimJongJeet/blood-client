@@ -4,6 +4,9 @@
 ///   HOST         the address it listens on, 127.0.0.1 unless set
 ///   GOSSIP_PORT  set it on a machine with a public address: the node then lists itself on the
 ///                network. Unset, it asks from any free port and nobody calls it.
+///   TVU_PORT     optional UDP port for native Solana Turbine shred ingress (`SOCKET_TVU = 10`).
+///   VERIFY_WORKERS number of background Ed25519 Verify Tile threads (default 4, 0 for sync).
+///   BTAP_SHM_PATH optional `/dev/shm` path for zero-copy `BSHM` v3 SPMC block/early ring.
 ///   SEND_KEY               what somebody has to know to hand in a transaction. Unset, nobody can
 ///   TPU_IDENTITY_KEY_FILE  optional path to a 64-byte Ed25519 keypair (raw or Solana JSON array)
 ///                          used as the mTLS client identity on QUIC TPU lines for SWQoS readiness
@@ -181,9 +184,44 @@ priv fn load_tpu_identity() -> Option<Identity> needs { std.sys.Env, std.sys.Fs,
     id
 }
 
-priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stopped, std.sys.IoError, std.os.Errno, std.Malformed } {
+priv fn u64_setting(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { Stopped } {
+    let .Some(text) = std.sys.Env.var_non_empty(name) else { return fallback }
+    std.num.parse_u64(text) ?? fail Stopped.BadSetting { name: name.clone(), want: "a whole number" }
+}
+
+priv fn pump_verify(mut l: Ledger, pool: VerifyPool, now: Now) {
+    let jobs = std.mem.take(mut l.verify_outbox)
+    for job in move jobs {
+        if pool.try_submit(move job) is .Some(returned) {
+            // Queue temporarily saturated: run inline so `verify_in_flight` never deadlocks.
+            let res = run_verify_job(returned)
+            l.on_verify_result(res, now)
+        }
+    }
+    let done: Vec<VerifyResult> = []
+    if pool.drain_results(mut done) > 0 {
+        for res in move done { l.on_verify_result(res, now) }
+    }
+}
+
+priv fn flush_tap_and_shm(mut desk: Desk, mut l: Ledger, mut shm: ShmRing, mut poll: std.sys.Poller, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    if shm.is_live() {
+        for frame in l.tap.early_ready {
+            if shm.publish_btap(now_ns, frame.view_of()) { l.shm_published = shm.published }
+        }
+        for frame in l.tap.ready {
+            if shm.publish_btap(now_ns, frame.view_of()) { l.shm_published = shm.published }
+        }
+    }
+    desk.tell_tap(mut l.tap, mut poll)
+}
+
+priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { Stopped, std.sys.IoError, std.os.Errno, std.Malformed } {
     let web_port = port_setting("PORT", 4790)?
     let gossip_port = port_setting("GOSSIP_PORT", 0)?
+    let tvu_port = port_setting("TVU_PORT", 0)?
+    let verify_workers = u64_setting("VERIFY_WORKERS", DEFAULT_VERIFY_WORKERS)?
+    let shm_path = std.sys.Env.var_non_empty("BTAP_SHM_PATH") ?? ""
     let web_host = std.sys.Env.var_non_empty("HOST") ?? "127.0.0.1"
     let word = std.sys.Env.var_non_empty("SEND_KEY") ?? ""
     if word.len() > 0 && word.len() < WORD_MIN { fail Stopped.BadSetting { name: "SEND_KEY", want: "at least $WORD_MIN letters long" } }
@@ -199,6 +237,9 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     let courier = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
     defer std.sys.Net.close_quiet(move courier)
     std.sys.Net.set_nonblocking(courier, true)?
+    let tvu = std.sys.bind_udp(std.sys.SocketAddr.unspecified(tvu_port))?
+    defer std.sys.Net.close_quiet(move tvu)
+    std.sys.Net.set_nonblocking(tvu, true)?
     let web_addr = std.sys.SocketAddr.parse_ip(web_host, web_port)?
     let listener = std.sys.Net.listen(web_addr, std.sys.ListenOptions { backlog: LISTEN_BACKLOG })?
     defer std.sys.Net.close_quiet(move listener)
@@ -208,6 +249,9 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     let tpu_me = load_tpu_identity()
     let watch = Watch.new(find_time_server())
     let start = watch.now()
+    let sock_mask: u16 = 0
+    if gossip_port > 0 { sock_mask |= 1u16 << SOCKET_GOSSIP }
+    if tvu_port > 0 { sock_mask |= 1u16 << SOCKET_TVU }
     let contact = Contact {
         key: me.key
         wallclock: start.ms
@@ -218,9 +262,13 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         repair: .None
         door: .None
         door_forward: .None
-        sockets: 0
+        tvu: if tvu_port > 0 { .Some(std.sys.SocketAddr.from_ip(welcome.ip, tvu_port)) } else { .None }
+        sockets: sock_mask
     }
     std.sys.Stdio.eprintln("bloodclient ${base58(me.key)}, shred version ${welcome.shred_version}, feed on http://$web_host:$web_port/live")
+    if tvu_port > 0 {
+        std.sys.Stdio.eprintln("bloodclient turbine tvu udp port $tvu_port (SOCKET_TVU advertised)")
+    }
     if tpu_me is .Some(tid) {
         std.sys.Stdio.eprintln("bloodclient tpu mTLS identity ${base58(tid.key)}")
     }
@@ -229,10 +277,38 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     let sender = Courier.new(key_of(std.sys.Random.bytes(32)?), .Door, std.bytes.of_str(word))
     let l = Ledger.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), welcome.shred_version, move sender)
 
+    let verify_pool = VerifyPool.start(verify_workers)
+    defer verify_pool.close()
+    l.enable_verify_pool(verify_pool.worker_count())
+    if verify_pool.worker_count() > 0 {
+        std.sys.Stdio.eprintln("bloodclient verify tiles: ${verify_pool.worker_count()} worker threads")
+    }
+
+    let shm_ring = if !shm_path.is_empty() {
+        let epoch = std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
+        match (try ShmRing.open(shm_path, epoch)) {
+            .Ok(r) => {
+                std.sys.Stdio.eprintln("bloodclient bshm v3 ring active at $shm_path (64 MiB)")
+                move r
+            },
+            .Err(std.sys.IoError { .. }) => {
+                std.sys.Stdio.eprintln("bloodclient warning: failed to open BTAP_SHM_PATH=$shm_path, continuing with TCP /tap")
+                ShmRing.inactive()
+            },
+        }
+    } else {
+        ShmRing.inactive()
+    }
+    defer { let _ = shm_ring.close() }
+    if shm_ring.is_live() { l.tap.shm_active = true }
+
     let poll = std.sys.Poll.open()?
     std.sys.Poll.register_fd(mut poll, gossip.borrow(), std.sys.Token { raw: GOSSIP }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poll, repair.borrow(), std.sys.Token { raw: REPAIR }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poll, courier.borrow(), std.sys.Token { raw: COURIER }, std.sys.Interest.of(.Readable))?
+    if tvu_port > 0 {
+        std.sys.Poll.register_fd(mut poll, tvu.borrow(), std.sys.Token { raw: TVU }, std.sys.Interest.of(.Readable))?
+    }
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let desk = Desk.new()
     desk.loopback_listener = is_loopback_addr(web_addr)
@@ -249,6 +325,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         let now = watch.now()
         let next = std.num.min(tick_at, l.courier.next_ns())
         let wait = if busy || !held.is_empty() || next <= now.ns { 0 } else { next - now.ns }
+        if l.has_verify_in_flight() && wait > 200_000 { wait = 200_000 }
         std.sys.Poll.wait(mut poll, mut ready, .Some(wait))?
         // Pass 1 (hot write-path): prioritize HTTP callers (POST /send) and QUIC courier packets,
         // flushing sealed outbound transaction datagrams immediately before background repair/gossip.
@@ -276,9 +353,17 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
             l.courier.tick(c.roster, watch.now())
             deliver(courier, mut l.courier.outbox)
         }
-        // Pass 2 (read-path & network maintenance): bounded shred repair, gossip collection, and TCP accepts.
+        // Pass 2 (read-path & network maintenance): Turbine TVU ingress, bounded shred repair, gossip collection, and TCP accepts.
         for event in ready {
-            if event.token.raw == REPAIR {
+            if event.token.raw == TVU {
+                let until = watch.now().ns + HELD_NS
+                for _ in 0..BURST {
+                    let .Some(from) = next_packet(tvu, mut inbox) else { break }
+                    let at = watch.now()
+                    let _ = l.on_tvu_packet(from, inbox, at)
+                    if at.ns >= until { break }
+                }
+            } else if event.token.raw == REPAIR {
                 let until = watch.now().ns + HELD_NS
                 for _ in 0..BURST {
                     let .Some(from) = next_packet(repair, mut inbox) else { break }
@@ -292,12 +377,13 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
                 desk.welcome(listener, mut poll, watch.now())
             }
         }
+        pump_verify(mut l, verify_pool, watch.now())
         // If shred ends_block just switched active_turn to T+1 or emitted BTAP v2 early frames, flush immediately.
         if l.courier.wants_flush() {
             l.courier.tick(c.roster, watch.now())
             deliver(courier, mut l.courier.outbox)
         }
-        if !l.tap.early_ready.is_empty() { desk.tell_tap(mut l.tap, mut poll) }
+        if !l.tap.early_ready.is_empty() { flush_tap_and_shm(mut desk, mut l, mut shm_ring, mut poll, watch.now().ns) }
         now = watch.now()
         let until = now.ns + HELD_NS
         while now.ns < until {
@@ -330,18 +416,19 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         } else {
             busy = l.work(c.me, mut c.roster, now)
         }
+        pump_verify(mut l, verify_pool, watch.now())
         deliver(repair, mut l.outbox)
         l.courier.tick(c.roster, watch.now())
         deliver(courier, mut l.courier.outbox)
         l.pipe.confirm_from_lane(l.lane, l.past)
         desk.tell(mut l.pipe, mut poll)
         l.tap.confirm_from_lane(l.lane, l.past)
-        desk.tell_tap(mut l.tap, mut poll)
+        flush_tap_and_shm(mut desk, mut l, mut shm_ring, mut poll, watch.now().ns)
         if !desk.ws_clients.is_empty() { desk.notify_blocks(mut l, mut poll) }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Threads } {
     let why: str = try { run()?; "" } catch {
         Stopped.NoEntrypoint => "no Solana entrypoint answered",
         Stopped.BadSetting { name, want } => "$name must be $want",

@@ -18,7 +18,7 @@ use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -171,6 +171,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/v1/fees", get(handle_v1_fees).options(handle_rpc_options))
         .route(
+            "/v1/tip-floor",
+            get(handle_v1_tip_floor).options(handle_rpc_options),
+        )
+        .route(
             "/v1/schedule",
             get(handle_v1_schedule).options(handle_rpc_options),
         )
@@ -193,6 +197,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handle_v1_blockhash).options(handle_rpc_options),
         )
         .route("/state/v1/fees", get(handle_v1_fees).options(handle_rpc_options))
+        .route(
+            "/state/v1/tip-floor",
+            get(handle_v1_tip_floor).options(handle_rpc_options),
+        )
         .route(
             "/state/v1/schedule",
             get(handle_v1_schedule).options(handle_rpc_options),
@@ -224,6 +232,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/state/block/:slot", get(handle_get_block))
         .route("/state/seed", seed_route)
         .route("/state/snapshot/start", post(handle_snapshot_start))
+        .route("/state/backfill-indexes", post(handle_backfill_indexes))
         .route("/state/jito/tips", get(handle_jito_tips))
         .route("/state/jito/bundles", post(handle_jito_bundles))
         .route("/state/jito/transactions", post(handle_jito_transactions))
@@ -920,6 +929,70 @@ async fn handle_v1_fees(
     Query(q): Query<V1FeesQuery>,
 ) -> Response {
     state.rpc.handle_v1_fees(&headers, q.account.as_deref()).await
+}
+
+async fn handle_v1_tip_floor(State(state): State<Arc<AppState>>) -> Response {
+    let val = match state.hub.tip_oracle().snapshot() {
+        Some(s) => serde_json::to_value(&s).unwrap_or(serde_json::Value::Null),
+        None => serde_json::json!({
+            "slot": state.db.indexed_slot().max(state.db.snapshot_slot()),
+            "slots": 0,
+            "samples": 0,
+            "landed_tips_25th_percentile": 0.0,
+            "landed_tips_50th_percentile": 0.0,
+            "landed_tips_75th_percentile": 0.0,
+            "landed_tips_95th_percentile": 0.0,
+            "landed_tips_99th_percentile": 0.0,
+            "ema_landed_tips_50th_percentile": 0.0,
+        }),
+    };
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+            (
+                axum::http::header::CACHE_CONTROL,
+                "public, max-age=1, stale-while-revalidate=3",
+            ),
+            (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
+        val.to_string(),
+    )
+        .into_response()
+}
+
+async fn handle_backfill_indexes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(err_resp) = verify_send_key(&headers, &state.send_key) {
+        return err_resp.into_response();
+    }
+    if state.db.is_indexes_ready() {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "status": "already_ready" })),
+        )
+            .into_response();
+    }
+    let db = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || match db.backfill_program_and_mint_indexes() {
+        Ok((prog, holders)) => {
+            info!(
+                program_accounts = prog,
+                mint_holders = holders,
+                "completed online CF_PROGRAM_ACCOUNTS & CF_MINT_HOLDERS backfill"
+            );
+        }
+        Err(err) => {
+            warn!(error = %err, "online index backfill failed");
+        }
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "ok": true, "status": "started" })),
+    )
+        .into_response()
 }
 
 async fn handle_v1_schedule(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

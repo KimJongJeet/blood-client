@@ -1,0 +1,519 @@
+/// Solana Alpenglow Votor (SIMD-0326) stake-weighted BLS12-381 certificate verification
+/// and cryptographic finality state machine.
+///
+/// Replaces the legacy `slot - 32` finality heuristic with verifiable BLS12-381 aggregate
+/// certificates over epoch validator stake tables:
+/// - `Notarization` (>= 60% stake on `NotarVote`)
+/// - `FastFinalization` (>= 80% stake on `NotarVote`, single-round finality)
+/// - `SlowFinalization` (>= 60% stake on `NotarVote` + >= 60% stake on `FinalVote`)
+/// - `Skip` (>= 60% stake on `SkipVote`)
+namespace bloodclient
+
+/// Minimum active-stake percentages (integer percent `0..=100`) per SIMD-0326 certificate kind.
+pub const VOTOR_THRESHOLD_NOTAR: u64 = 60
+pub const VOTOR_THRESHOLD_FAST_FINAL: u64 = 80
+pub const VOTOR_THRESHOLD_SLOW_FINAL: u64 = 60
+pub const VOTOR_THRESHOLD_SKIP: u64 = 60
+
+/// Domain separation prefix for canonical Alpenglow Votor vote payloads.
+priv const VOTOR_MSG_PREFIX: [u8; 8] = b"VOTOR_V1"
+
+/// Bounded slot history kept inside `VotorTracker` for slow-finalization and safety checks.
+priv const VOTOR_HISTORY_MAX: u64 = 1024
+
+/// One registered validator in a Votor epoch table, keyed by its bit index in signer bitsets.
+pub struct VotorValidator {
+    pubkey: [u8; 48]
+    stake: u64
+    priv pk_point: BlsG1
+}
+
+/// Stake-weighted BLS12-381 validator registry for a single epoch.
+pub struct VotorEpoch {
+    epoch: u64
+    validators: Vec<VotorValidator>
+    total_stake: u64
+}
+
+/// Alpenglow Votor certificate kind (SIMD-0326).
+@derive(Copy, Eq, Show)
+pub enum VotorCertKind {
+    /// >= 60% stake signed `NotarVote(epoch, slot, block_hash)`.
+    Notarization
+    /// >= 80% stake signed `NotarVote(epoch, slot, block_hash)` (1-round finality).
+    FastFinalization
+    /// >= 60% stake signed `FinalVote(epoch, slot, block_hash)` after >= 60% notarization.
+    SlowFinalization
+    /// >= 60% stake signed `SkipVote(epoch, slot)`.
+    Skip
+}
+
+/// Outcome of verifying or applying a Votor certificate.
+@derive(Copy, Eq, Show)
+pub enum VotorStatus {
+    Accepted
+    EpochMismatch
+    InvalidBitset
+    InsufficientStake
+    InvalidSignature
+    MissingNotarization
+    EquivocationConflict
+}
+
+/// Detailed verification breakdown from stateless certificate verification.
+@derive(Copy, Eq)
+pub struct VotorCheckDetail {
+    status: VotorStatus
+    signed_stake: u64
+    signer_count: u64
+}
+
+/// Wire-level Votor aggregate BLS certificate with compact signer bitset and 96B G2 signature.
+pub struct VotorCertificate {
+    epoch: u64
+    kind: VotorCertKind
+    slot: u64
+    block_hash: [u8; 32]
+    signers: Vec<u8>
+    signature: [u8; 96]
+}
+
+/// Tracked notarization/finalization record for one `(slot, block_hash)` pair (56 bytes <= 64B).
+@derive(Copy, Eq)
+pub struct VotorSlotRecord {
+    slot: u64
+    block_hash: [u8; 32]
+    notarized_stake: u64
+    finalized: bool
+}
+
+/// Cryptographic Alpenglow Votor finality tracker (`notarized_slot` and `finalized_slot`).
+pub struct VotorTracker {
+    epoch: u64
+    notarized_slot: u64
+    notarized_hash: [u8; 32]
+    finalized_slot: u64
+    finalized_hash: [u8; 32]
+    records: Vec<VotorSlotRecord>
+    skipped: Vec<u64>
+    certs_accepted: u64
+    certs_rejected: u64
+    fast_finalizations: u64
+    slow_finalizations: u64
+    skips: u64
+}
+
+// ============================================================================
+// VotorEpoch: Stake-Weighted Validator BLS Registry
+// ============================================================================
+
+pub fn VotorEpoch.new(epoch: u64) -> VotorEpoch {
+    VotorEpoch { epoch, validators: [], total_stake: 0 }
+}
+
+/// Registers a validator with a 48B compressed G1 BLS pubkey and active stake.
+/// Strictly validates canonical encoding, curve membership, subgroup order, non-infinity,
+/// and non-overflowing epoch total stake.
+pub fn VotorEpoch.add_validator(mut e: VotorEpoch, pubkey: [u8; 48], stake: u64) -> bool {
+    let .Some(pt) = bls_g1_decompress(pubkey) else { return false }
+    if bls_g1_is_infinity(pt) { return false }
+    let (next_total, overflow) = std.u64.carrying_add(e.total_stake, stake, false)
+    if overflow { return false }
+    e.validators.push(VotorValidator { pubkey, stake, pk_point: move pt })
+    e.total_stake = next_total
+    true
+}
+
+/// Registers a validator only after verifying its Proof-of-Possession signature (`BLS_DST_POP`)
+/// to defend aggregate verification against rogue-key attacks.
+pub fn VotorEpoch.add_validator_with_pop(
+    mut e: VotorEpoch,
+    pubkey: [u8; 48],
+    pop_sig: [u8; 96],
+    stake: u64,
+) -> bool {
+    if !bls_verify_pop(pubkey, pop_sig) { return false }
+    e.add_validator(pubkey, stake)
+}
+
+pub fn VotorEpoch.validator_count(e: VotorEpoch) -> u64 { e.validators.len() }
+pub fn VotorEpoch.total_stake(e: VotorEpoch) -> u64 { e.total_stake }
+
+// ============================================================================
+// Certificate Payload Encoding, Bitsets, Stake Thresholds & Verification
+// ============================================================================
+
+/// Returns the required integer percentage threshold (`60` or `80`) for `kind`.
+pub fn votor_cert_threshold(kind: VotorCertKind) -> u64 {
+    match kind {
+        .Notarization => VOTOR_THRESHOLD_NOTAR,
+        .FastFinalization => VOTOR_THRESHOLD_FAST_FINAL,
+        .SlowFinalization => VOTOR_THRESHOLD_SLOW_FINAL,
+        .Skip => VOTOR_THRESHOLD_SKIP,
+    }
+}
+
+/// Returns the SIMD-0326 vote-type domain tag byte.
+/// Both `Notarization` (>= 60%) and `FastFinalization` (>= 80%) aggregate `NotarVote` (tag `1`);
+/// `SlowFinalization` aggregates `FinalVote` (tag `2`); `Skip` aggregates `SkipVote` (tag `3`).
+pub fn votor_vote_tag(kind: VotorCertKind) -> u8 {
+    match kind {
+        .Notarization => 1u8,
+        .FastFinalization => 1u8,
+        .SlowFinalization => 2u8,
+        .Skip => 3u8,
+    }
+}
+
+/// Builds the canonical 57-byte Alpenglow Votor vote message signed by validators:
+/// `"VOTOR_V1" (8B) || vote_tag (1B) || epoch (8B LE) || slot (8B LE) || block_hash (32B)`.
+/// For `.Skip` votes, the trailing 32-byte hash field is canonically zeroed.
+pub fn votor_signing_message(
+    epoch: u64,
+    kind: VotorCertKind,
+    slot: u64,
+    block_hash: [u8; 32],
+) -> [u8; 57] {
+    let out: [u8; 57] = [0u8; 57]
+    for i in 0u64..8 { out[i] = VOTOR_MSG_PREFIX[i] }
+    out[8] = votor_vote_tag(kind)
+    std.bytes.store_u64_le_slice(mut out, 9, epoch)
+    std.bytes.store_u64_le_slice(mut out, 17, slot)
+    if kind != .Skip {
+        for i in 0u64..32 { out[25 + i] = block_hash[i] }
+    }
+    out
+}
+
+/// Overflow-free 128-bit stake threshold check: `signed_stake * 100 >= total_stake * threshold_pct`.
+/// Safe for full Solana lamport totals (`> 4e17` lamports where `u64 * 100` would overflow).
+pub fn votor_meets_stake_threshold(signed_stake: u64, total_stake: u64, threshold_pct: u64) -> bool {
+    if total_stake == 0 || signed_stake == 0 { return false }
+    let lhs = signed_stake.mul_wide(100u64)
+    let rhs = total_stake.mul_wide(threshold_pct)
+    lhs.hi > rhs.hi || (lhs.hi == rhs.hi && lhs.lo >= rhs.lo)
+}
+
+/// Builds a canonical compact LSB-first signer bitset covering `validator_count` validators.
+pub fn votor_build_bitset(indices: [u64], validator_count: u64) -> Vec<u8> {
+    let n_bytes = (validator_count + 7) / 8
+    let bits: Vec<u8> = Vec.with_capacity(n_bytes)
+    for _ in 0..n_bytes { bits.push(0u8) }
+    for i in 0..indices.len() {
+        let idx = indices[i]
+        if idx < validator_count {
+            let byte_i = idx / 8
+            let bit_i = (idx % 8).to_u8()
+            bits[byte_i] = bits[byte_i] | (1u8 << bit_i)
+        }
+    }
+    bits
+}
+
+priv fn votor_hash_is_zero(h: [u8; 32]) -> bool {
+    for i in 0u64..32 {
+        if h[i] != 0u8 { return false }
+    }
+    true
+}
+
+/// Stateless verification of a single Alpenglow Votor aggregate BLS certificate against `epoch`:
+/// 1. Validates epoch match, bitset bounds (no out-of-range bits set), and skip hash canon.
+/// 2. Sums participating validator active stakes and aggregates their G1 public keys.
+/// 3. Enforces exact 128-bit stake threshold (`signed_stake * 100 >= total_stake * threshold`)
+///    BEFORE invoking pairing operations (DoS resistance).
+/// 4. Decompresses the 96B G2 aggregate signature with strict subgroup check and verifies
+///    `e(agg_pk_g1, H_G2(msg)) == e(G1, agg_sig_g2)` in one final exponentiation.
+pub fn votor_verify_certificate(epoch: VotorEpoch, cert: VotorCertificate) -> VotorCheckDetail {
+    if cert.epoch != epoch.epoch {
+        return VotorCheckDetail { status: .EpochMismatch, signed_stake: 0, signer_count: 0 }
+    }
+    let n_vals = epoch.validators.len()
+    if n_vals == 0 || epoch.total_stake == 0 {
+        return VotorCheckDetail { status: .InvalidBitset, signed_stake: 0, signer_count: 0 }
+    }
+    let max_bytes = (n_vals + 7) / 8
+    if cert.signers.is_empty() || cert.signers.len() > max_bytes {
+        return VotorCheckDetail { status: .InvalidBitset, signed_stake: 0, signer_count: 0 }
+    }
+    if cert.kind == .Skip && !votor_hash_is_zero(cert.block_hash) {
+        return VotorCheckDetail { status: .InvalidSignature, signed_stake: 0, signer_count: 0 }
+    }
+
+    let signed_stake: u64 = 0
+    let signer_count: u64 = 0
+    let agg_pk = bls_g1_infinity()
+    for b_idx in 0..cert.signers.len() {
+        let byte = cert.signers[b_idx]
+        if byte == 0u8 { continue }
+        for bit in 0u64..8 {
+            if ((byte >> bit.to_u8()) & 1u8) != 0u8 {
+                let v_idx = b_idx * 8 + bit
+                if v_idx >= n_vals {
+                    return VotorCheckDetail { status: .InvalidBitset, signed_stake: 0, signer_count: 0 }
+                }
+                let (next_stake, overflow) = std.u64.carrying_add(signed_stake, epoch.validators[v_idx].stake, false)
+                if overflow {
+                    return VotorCheckDetail { status: .InvalidBitset, signed_stake: 0, signer_count: 0 }
+                }
+                signed_stake = next_stake
+                signer_count += 1
+                agg_pk = bls_g1_add(agg_pk, epoch.validators[v_idx].pk_point)
+            }
+        }
+    }
+
+    if signer_count == 0 || bls_g1_is_infinity(agg_pk) {
+        return VotorCheckDetail { status: .InvalidBitset, signed_stake: 0, signer_count: 0 }
+    }
+    let threshold = votor_cert_threshold(cert.kind)
+    if !votor_meets_stake_threshold(signed_stake, epoch.total_stake, threshold) {
+        return VotorCheckDetail { status: .InsufficientStake, signed_stake, signer_count }
+    }
+
+    let .Some(sig) = bls_g2_decompress(cert.signature) else {
+        return VotorCheckDetail { status: .InvalidSignature, signed_stake, signer_count }
+    }
+    if bls_g2_is_infinity(sig) {
+        return VotorCheckDetail { status: .InvalidSignature, signed_stake, signer_count }
+    }
+    let msg = votor_signing_message(cert.epoch, cert.kind, cert.slot, cert.block_hash)
+    let hm = bls_hash_to_g2(msg)
+    if !bls_pairing_product_is_one(agg_pk, hm, bls_g1_neg(bls_g1_generator()), sig) {
+        return VotorCheckDetail { status: .InvalidSignature, signed_stake, signer_count }
+    }
+    VotorCheckDetail { status: .Accepted, signed_stake, signer_count }
+}
+
+// ============================================================================
+// VotorTracker: Cryptographic Notarized & Finalized Slot State Machine
+// ============================================================================
+
+pub fn VotorTracker.new(epoch: u64) -> VotorTracker {
+    VotorTracker {
+        epoch
+        notarized_slot: 0
+        notarized_hash: [0u8; 32]
+        finalized_slot: 0
+        finalized_hash: [0u8; 32]
+        records: []
+        skipped: []
+        certs_accepted: 0
+        certs_rejected: 0
+        fast_finalizations: 0
+        slow_finalizations: 0
+        skips: 0
+    }
+}
+
+/// Transitions the tracker to a new epoch while preserving the cryptographic finality watermark.
+pub fn VotorTracker.advance_epoch(mut t: VotorTracker, new_epoch: u64) {
+    if new_epoch > t.epoch {
+        t.epoch = new_epoch
+    }
+}
+
+pub fn VotorTracker.is_notarized(t: VotorTracker, slot: u64, block_hash: [u8; 32]) -> bool {
+    for i in 0..t.records.len() {
+        if t.records[i].slot == slot && t.records[i].block_hash == block_hash {
+            return true
+        }
+    }
+    false
+}
+
+pub fn VotorTracker.is_finalized(t: VotorTracker, slot: u64) -> bool {
+    if slot == 0 { return false }
+    for i in 0..t.records.len() {
+        if t.records[i].slot == slot && t.records[i].finalized {
+            return true
+        }
+    }
+    slot <= t.finalized_slot && !t.is_skipped(slot)
+}
+
+pub fn VotorTracker.is_skipped(t: VotorTracker, slot: u64) -> bool {
+    for i in 0..t.skipped.len() {
+        if t.skipped[i] == slot { return true }
+    }
+    false
+}
+
+priv fn VotorTracker.find_record(t: VotorTracker, slot: u64, block_hash: [u8; 32]) -> Option<u64> {
+    for i in 0..t.records.len() {
+        if t.records[i].slot == slot && t.records[i].block_hash == block_hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn VotorTracker.has_finalized_conflict(t: VotorTracker, slot: u64, block_hash: [u8; 32]) -> bool {
+    for i in 0..t.records.len() {
+        if t.records[i].slot == slot && t.records[i].finalized && t.records[i].block_hash != block_hash {
+            return true
+        }
+    }
+    false
+}
+
+priv fn VotorTracker.has_any_finalized(t: VotorTracker, slot: u64) -> bool {
+    for i in 0..t.records.len() {
+        if t.records[i].slot == slot && t.records[i].finalized {
+            return true
+        }
+    }
+    false
+}
+
+priv fn VotorTracker.prune(mut t: VotorTracker) {
+    while t.records.len() > VOTOR_HISTORY_MAX {
+        let min_i: u64 = 0
+        for i in 1..t.records.len() {
+            if t.records[i].slot < t.records[min_i].slot { min_i = i }
+        }
+        let _ = t.records.swap_remove(min_i) ?? return
+    }
+    while t.skipped.len() > VOTOR_HISTORY_MAX {
+        let min_i: u64 = 0
+        for i in 1..t.skipped.len() {
+            if t.skipped[i] < t.skipped[min_i] { min_i = i }
+        }
+        let _ = t.skipped.swap_remove(min_i) ?? return
+    }
+}
+
+/// Verifies and applies one Alpenglow Votor certificate to the cryptographic finality tracker.
+///
+/// State transitions:
+/// - `Notarization` (>= 60%): records `(slot, block_hash)` and advances `notarized_slot`.
+/// - `FastFinalization` (>= 80%): records and immediately finalizes `(slot, block_hash)`,
+///   advancing both `notarized_slot` and `finalized_slot`.
+/// - `SlowFinalization` (>= 60%): requires an existing verified `Notarization` for the exact
+///   same `(slot, block_hash)` before advancing `finalized_slot`.
+/// - `Skip` (>= 60%): marks `slot` as skipped (rejected if `slot` is already finalized).
+pub fn VotorTracker.apply_certificate(
+    mut t: VotorTracker,
+    epoch: VotorEpoch,
+    cert: VotorCertificate,
+) -> VotorStatus {
+    if cert.epoch != t.epoch || epoch.epoch != t.epoch {
+        t.certs_rejected += 1
+        return .EpochMismatch
+    }
+    let detail = votor_verify_certificate(epoch, cert)
+    if detail.status != .Accepted {
+        t.certs_rejected += 1
+        return detail.status
+    }
+
+    match cert.kind {
+        .Notarization => {
+            if t.has_finalized_conflict(cert.slot, cert.block_hash) {
+                t.certs_rejected += 1
+                return .EquivocationConflict
+            }
+            match t.find_record(cert.slot, cert.block_hash) {
+                .Some(idx) => {
+                    if detail.signed_stake > t.records[idx].notarized_stake {
+                        t.records[idx].notarized_stake = detail.signed_stake
+                    }
+                },
+                .None => {
+                    t.records.push(VotorSlotRecord {
+                        slot: cert.slot
+                        block_hash: cert.block_hash
+                        notarized_stake: detail.signed_stake
+                        finalized: false
+                    })
+                },
+            }
+            if cert.slot > t.notarized_slot {
+                t.notarized_slot = cert.slot
+                t.notarized_hash = cert.block_hash
+            }
+        },
+        .FastFinalization => {
+            if t.has_finalized_conflict(cert.slot, cert.block_hash) || t.is_skipped(cert.slot) {
+                t.certs_rejected += 1
+                return .EquivocationConflict
+            }
+            match t.find_record(cert.slot, cert.block_hash) {
+                .Some(idx) => {
+                    if detail.signed_stake > t.records[idx].notarized_stake {
+                        t.records[idx].notarized_stake = detail.signed_stake
+                    }
+                    t.records[idx].finalized = true
+                },
+                .None => {
+                    t.records.push(VotorSlotRecord {
+                        slot: cert.slot
+                        block_hash: cert.block_hash
+                        notarized_stake: detail.signed_stake
+                        finalized: true
+                    })
+                },
+            }
+            if cert.slot > t.notarized_slot {
+                t.notarized_slot = cert.slot
+                t.notarized_hash = cert.block_hash
+            }
+            if cert.slot > t.finalized_slot {
+                t.finalized_slot = cert.slot
+                t.finalized_hash = cert.block_hash
+            }
+            t.fast_finalizations += 1
+        },
+        .SlowFinalization => {
+            if t.has_finalized_conflict(cert.slot, cert.block_hash) || t.is_skipped(cert.slot) {
+                t.certs_rejected += 1
+                return .EquivocationConflict
+            }
+            let .Some(idx) = t.find_record(cert.slot, cert.block_hash) else {
+                t.certs_rejected += 1
+                return .MissingNotarization
+            }
+            t.records[idx].finalized = true
+            if cert.slot > t.finalized_slot {
+                t.finalized_slot = cert.slot
+                t.finalized_hash = cert.block_hash
+            }
+            t.slow_finalizations += 1
+        },
+        .Skip => {
+            if t.has_any_finalized(cert.slot) {
+                t.certs_rejected += 1
+                return .EquivocationConflict
+            }
+            if !t.is_skipped(cert.slot) {
+                t.skipped.push(cert.slot)
+                t.skips += 1
+            }
+        },
+    }
+
+    t.prune()
+    t.certs_accepted += 1
+    .Accepted
+}
+
+/// Atomically verifies and applies a 2-round Alpenglow SlowFinalization bundle:
+/// >= 60% `Notarization` certificate + >= 60% `SlowFinalization` certificate for the same `(slot, block_hash)`.
+pub fn VotorTracker.apply_slow_finalization_pair(
+    mut t: VotorTracker,
+    epoch: VotorEpoch,
+    notar: VotorCertificate,
+    final_cert: VotorCertificate,
+) -> VotorStatus {
+    if notar.kind != .Notarization || final_cert.kind != .SlowFinalization {
+        t.certs_rejected += 1
+        return .InvalidSignature
+    }
+    if notar.epoch != final_cert.epoch || notar.slot != final_cert.slot || notar.block_hash != final_cert.block_hash {
+        t.certs_rejected += 1
+        return .MissingNotarization
+    }
+    let s1 = t.apply_certificate(epoch, notar)
+    if s1 != .Accepted { return s1 }
+    t.apply_certificate(epoch, final_cert)
+}

@@ -24,9 +24,15 @@ pub fn Run.native(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wr
         if frame.id == SYSTEM { r.system(store, frame, data)? }
         return
     }
-    // Nobody trades with the loaders or the vote program.
+    if frame.id == THIRD_LOADER {
+        if r.left < LOADER_V3_UNITS { r.left = 0; fail NO_UNITS }
+        r.left -= LOADER_V3_UNITS
+        r.bpf_loader_upgradeable(store, frame, data)?
+        return
+    }
+    // Nobody trades with the legacy loaders or the vote program.
     r.doubt = true
-    let cost: u64 = if frame.id == THIRD_LOADER { 2370 } else if frame.id == SECOND_LOADER { 570 } else if frame.id == FIRST_LOADER { 1140 } else { 2100 }
+    let cost: u64 = if frame.id == SECOND_LOADER { 570 } else if frame.id == FIRST_LOADER { 1140 } else { 2100 }
     if r.left < cost { r.left = 0; fail NO_UNITS }
     r.left -= cost
     fail UNSUPPORTED_PROGRAM
@@ -391,4 +397,491 @@ priv fn Run.authorize(mut r: Run, frame: Frame, authority: Key) fails { Wrong } 
         fail MISSING_SIGNATURE
     }
     r.keep_nonce(frame, 0, Nonce { authority, ..nonce })?
+}
+
+// ============================================================================
+// Native BPFLoaderUpgradeable (`BPFLoaderUpgradeab1e11111111111111111111111`)
+// ============================================================================
+
+/// Default compute unit budget for a `BPFLoaderUpgradeable` builtin instruction.
+priv const LOADER_V3_UNITS: u64 = 2370
+
+/// Exact bincode 4-byte discriminants of `UpgradeableLoaderState`.
+priv const LOADER_STATE_UNINITIALIZED: u32 = 0
+priv const LOADER_STATE_BUFFER: u32 = 1
+priv const LOADER_STATE_PROGRAM: u32 = 2
+priv const LOADER_STATE_PROGRAMDATA: u32 = 3
+
+/// Exact serialized metadata sizes of `UpgradeableLoaderState` variants.
+priv const LOADER_PROGRAM_SIZE: u64 = 36
+priv const LOADER_BUFFER_META: u64 = 37
+priv const LOADER_PROGRAMDATA_META: u64 = 45
+
+/// Solana `InstructionError` numbers used by `BPFLoaderUpgradeable`.
+priv const LOADER_ALREADY_INITIALIZED: Wrong = Wrong { number: 8, code: 0 }
+priv const LOADER_EXEC_NOT_RENT_EXEMPT: Wrong = Wrong { number: 28, code: 0 }
+priv const LOADER_IMMUTABLE: Wrong = Wrong { number: 41, code: 0 }
+priv const LOADER_INCORRECT_AUTHORITY: Wrong = Wrong { number: 42, code: 0 }
+
+/// Derives the `ProgramData` PDA (`find_program_address([program], THIRD_LOADER)`).
+pub fn loader_programdata_address(program: Key) -> Option<Key> {
+    let buf = Vec.with_capacity_u8(86)
+    buf.push_bytes(program.bytes)
+    buf.push(255u8)
+    buf.push_bytes(THIRD_LOADER.bytes)
+    buf.push_str("ProgramDerivedAddress")
+    let bump: u64 = 255
+    while true {
+        buf[32] = bump.to_u8()
+        let hash = std.crypto.sha256(buf)
+        if !on_curve(hash) { return .Some(Key { bytes: hash }) }
+        if bump == 0 { break }
+        bump -= 1
+    }
+    .None
+}
+
+priv fn loader_current_slot(store: Store) -> u64 {
+    if store.sysvar(CLOCK) is .Some(clock) {
+        if clock.len() >= 8 { return std.bytes.load_u64_le(clock, 0) }
+    }
+    store.slot
+}
+
+priv fn loader_read_disc(data: [u8]) -> u32 {
+    if data.len() < 4 { LOADER_STATE_UNINITIALIZED } else { std.bytes.load_u32_le(data, 0) }
+}
+
+priv fn loader_read_opt_key(data: [u8], at: u64) -> Option<Option<Key>> {
+    if at + 33 > data.len() { return .None }
+    let tag = data[at]
+    if tag == 0 { .Some(.None) }
+    else if tag == 1 { .Some(.Some(key_at(data, at + 1))) }
+    else { .None }
+}
+
+priv fn loader_verify_elf(mut r: Run, elf: [u8]) fails { Wrong } {
+    if elf.len() == 0 {
+        r.say(b"ELF error: Empty program bytecode")
+        fail INVALID_ACCOUNT
+    }
+    let ok = try { let _ = read_program(elf)?; true } catch {
+        BadProgram.Unreadable => false,
+        BadProgram.Version => false,
+        BadProgram.Text { .. } => false,
+    }
+    if !ok {
+        r.say(b"ELF error: Failed to parse or verify program")
+        fail INVALID_ACCOUNT
+    }
+}
+
+/// Dispatches native `BPFLoaderUpgradeable` instructions (`0..=5`, plus `7` SetAuthorityChecked).
+priv fn Run.bpf_loader_upgradeable(mut r: Run, store: Store, frame: Frame, data: [u8]) fails { Wrong } {
+    let it = std.bytes.Reader.new(data)
+    let kind = it.u32_le() ?? fail INVALID_INSTRUCTION
+    match kind {
+        0 => r.loader_init_buffer(frame)?,
+        1 => {
+            let offset = it.u32_le() ?? fail INVALID_INSTRUCTION
+            let bytes_len = it.u64_le() ?? fail INVALID_INSTRUCTION
+            let payload = it.take(bytes_len) ?? fail INVALID_INSTRUCTION
+            r.loader_write(frame, offset.to_u64(), payload)?
+        },
+        2 => {
+            let max_data_len = it.u64_le() ?? fail INVALID_INSTRUCTION
+            r.loader_deploy(store, frame, max_data_len)?
+        },
+        3 => r.loader_upgrade(store, frame)?,
+        4 => r.loader_set_authority(frame, false)?,
+        5 => r.loader_close(store, frame)?,
+        7 => r.loader_set_authority(frame, true)?,
+        _ => fail INVALID_INSTRUCTION,
+    }
+}
+
+/// `InitializeBuffer (0)`: initializes an uninitialized `THIRD_LOADER`-owned buffer account with an authority.
+/// Accounts: `[0]` writable buffer, `[1]` authority.
+priv fn Run.loader_init_buffer(mut r: Run, frame: Frame) fails { Wrong } {
+    need(frame, 2)?
+    let buf_role = frame.roles[0]
+    r.check_change(THIRD_LOADER, buf_role)?
+    if r.held[buf_role.index].executable { fail INVALID_ACCOUNT }
+    if r.held[buf_role.index].data.len() < LOADER_BUFFER_META { fail DATA_TOO_SMALL }
+    if loader_read_disc(r.held[buf_role.index].data) != LOADER_STATE_UNINITIALIZED {
+        r.say(b"Buffer account already initialized")
+        fail LOADER_ALREADY_INITIALIZED
+    }
+    let authority = r.key_of(frame, 1)
+    let next = r.held[buf_role.index].data.clone()
+    next.put_u32_le(0, LOADER_STATE_BUFFER)
+    next[4] = 1u8
+    Vec.copy_from_slice(mut next, 5, authority.bytes, 0, 32)
+    r.set_data(buf_role.index, move next)
+}
+
+/// `Write (1)`: writes ELF bytecode chunks into an initialized `Buffer` account at `offset`.
+/// Accounts: `[0]` writable buffer, `[1]` signer buffer authority.
+priv fn Run.loader_write(mut r: Run, frame: Frame, offset: u64, payload: [u8]) fails { Wrong } {
+    need(frame, 2)?
+    let buf_role = frame.roles[0]
+    r.check_change(THIRD_LOADER, buf_role)?
+    if r.held[buf_role.index].data.len() < LOADER_BUFFER_META { fail DATA_TOO_SMALL }
+    if loader_read_disc(r.held[buf_role.index].data) != LOADER_STATE_BUFFER { fail INVALID_ACCOUNT }
+    let auth_opt = loader_read_opt_key(r.held[buf_role.index].data, 4) ?? fail INVALID_ACCOUNT
+    let .Some(auth) = auth_opt else {
+        r.say(b"Buffer is immutable")
+        fail LOADER_IMMUTABLE
+    }
+    if r.key_of(frame, 1) != auth {
+        r.say(b"Incorrect buffer authority provided")
+        fail LOADER_INCORRECT_AUTHORITY
+    }
+    if !r.signed(frame, 1) {
+        r.say(b"Buffer authority did not sign")
+        fail MISSING_SIGNATURE
+    }
+    if offset > std.u64.MAX - LOADER_BUFFER_META { fail DATA_TOO_SMALL }
+    let start = LOADER_BUFFER_META + offset
+    let len = r.held[buf_role.index].data.len()
+    if start > len || payload.len() > len - start {
+        r.say(b"Write overflow")
+        fail DATA_TOO_SMALL
+    }
+    let next = r.held[buf_role.index].data.clone()
+    if payload.len() > 0 { Vec.copy_from_slice(mut next, start, payload, 0, payload.len()) }
+    r.set_data(buf_role.index, move next)
+}
+
+/// `DeployWithMaxDataLen (2)`: creates `ProgramData`, copies and verifies ELF from `Buffer`, marks `Program` executable, and drains `Buffer`.
+/// Accounts: `[0]` payer (w, s), `[1]` programdata (w), `[2]` program (w), `[3]` buffer (w),
+/// `[4]` rent, `[5]` clock, `[6]` system, `[7]` optional upgrade authority (s).
+priv fn Run.loader_deploy(mut r: Run, store: Store, frame: Frame, max_data_len: u64) fails { Wrong } {
+    need(frame, 7)?
+    r.names(frame, 4, RENT)?
+    r.names(frame, 5, CLOCK)?
+    r.names(frame, 6, SYSTEM)?
+
+    let payer_role = frame.roles[0]
+    let pd_role = frame.roles[1]
+    let prog_role = frame.roles[2]
+    let buf_role = frame.roles[3]
+
+    if !payer_role.writable || !r.signed(frame, 0) { fail MISSING_SIGNATURE }
+    if r.held[payer_role.index].owner != SYSTEM { fail INVALID_OWNER }
+    if !pd_role.writable || !prog_role.writable || !buf_role.writable { fail READONLY_DATA }
+    if prog_role.index == pd_role.index || prog_role.index == buf_role.index || pd_role.index == buf_role.index {
+        fail INVALID_ARGUMENT
+    }
+
+    let authority: Option<Key> = if frame.roles.len() >= 8 {
+        if !r.signed(frame, 7) {
+            r.say(b"Upgrade authority did not sign")
+            fail MISSING_SIGNATURE
+        }
+        .Some(r.key_of(frame, 7))
+    } else {
+        .None
+    }
+
+    // Validate Program account (`Uninitialized`, `THIRD_LOADER`-owned, rent-exempt, >= 36 bytes).
+    if r.held[prog_role.index].owner != THIRD_LOADER { fail INVALID_OWNER }
+    if r.held[prog_role.index].executable { fail LOADER_ALREADY_INITIALIZED }
+    if r.held[prog_role.index].data.len() < LOADER_PROGRAM_SIZE { fail DATA_TOO_SMALL }
+    if loader_read_disc(r.held[prog_role.index].data) != LOADER_STATE_UNINITIALIZED {
+        r.say(b"Program account already initialized")
+        fail LOADER_ALREADY_INITIALIZED
+    }
+    if r.held[prog_role.index].lamports < store.rent(r.held[prog_role.index].data.len()) {
+        r.say(b"Program account not rent-exempt")
+        fail LOADER_EXEC_NOT_RENT_EXEMPT
+    }
+
+    // Validate Buffer account (`Buffer`, `THIRD_LOADER`-owned, matching authority, valid ELF).
+    if r.held[buf_role.index].owner != THIRD_LOADER { fail INVALID_OWNER }
+    if r.held[buf_role.index].data.len() < LOADER_BUFFER_META { fail DATA_TOO_SMALL }
+    if loader_read_disc(r.held[buf_role.index].data) != LOADER_STATE_BUFFER { fail INVALID_ACCOUNT }
+    let buf_auth = loader_read_opt_key(r.held[buf_role.index].data, 4) ?? fail INVALID_ACCOUNT
+    if buf_auth is .Some(expected_auth) {
+        match authority {
+            .Some(given) => if given != expected_auth { fail LOADER_INCORRECT_AUTHORITY },
+            .None => fail LOADER_INCORRECT_AUTHORITY,
+        }
+    }
+
+    let elf_len = r.held[buf_role.index].data.len() - LOADER_BUFFER_META
+    if max_data_len < elf_len {
+        r.say(b"max_data_len is too small for buffer bytecode")
+        fail DATA_TOO_SMALL
+    }
+    if max_data_len > LARGEST_ACCOUNT - LOADER_PROGRAMDATA_META { fail INVALID_ARGUMENT }
+    let pd_len = LOADER_PROGRAMDATA_META + max_data_len
+    let elf_copy = r.held[buf_role.index].data.view_of()[LOADER_BUFFER_META..LOADER_BUFFER_META + elf_len].to_vec()
+    loader_verify_elf(mut r, elf_copy)?
+
+    // Validate ProgramData PDA and ensure it is uninitialized.
+    let prog_key = r.key_of(frame, 2)
+    let pd_key = r.key_of(frame, 1)
+    let expected_pd = loader_programdata_address(prog_key) ?? fail INVALID_ARGUMENT
+    if pd_key != expected_pd {
+        r.say(b"ProgramData address does not match derived PDA")
+        fail INVALID_ARGUMENT
+    }
+    if r.held[pd_role.index].owner != SYSTEM || r.held[pd_role.index].data.len() > 0 || r.held[pd_role.index].lamports > 0 {
+        r.say(b"ProgramData account already in use")
+        fail LOADER_ALREADY_INITIALIZED
+    }
+
+    // Create and fund ProgramData account from Payer.
+    let pd_rent = store.rent(pd_len)
+    let payer_have = r.held[payer_role.index].lamports
+    if payer_have < pd_rent { fail INSUFFICIENT_FUNDS }
+    r.set_owner(SYSTEM, pd_role, THIRD_LOADER)?
+    r.check_length(THIRD_LOADER, pd_role, 0, pd_len)?
+    r.set_lamports(SYSTEM, payer_role, payer_have - pd_rent)?
+    r.add_lamports(pd_role, pd_rent)?
+
+    // Write ProgramData header + ELF payload.
+    let pd_data = Vec.zeroed_u8(pd_len)
+    pd_data.put_u32_le(0, LOADER_STATE_PROGRAMDATA)
+    pd_data.put_u64_le(4, loader_current_slot(store))
+    if authority is .Some(auth) {
+        pd_data[12] = 1u8
+        Vec.copy_from_slice(mut pd_data, 13, auth.bytes, 0, 32)
+    } else {
+        pd_data[12] = 0u8
+    }
+    if elf_len > 0 { Vec.copy_from_slice(mut pd_data, LOADER_PROGRAMDATA_META, elf_copy, 0, elf_len) }
+    r.set_data(pd_role.index, move pd_data)
+
+    // Write Program state (`Program { programdata_address }`) and mark executable.
+    let prog_data = Vec.zeroed_u8(r.held[prog_role.index].data.len())
+    prog_data.put_u32_le(0, LOADER_STATE_PROGRAM)
+    Vec.copy_from_slice(mut prog_data, 4, pd_key.bytes, 0, 32)
+    r.set_data(prog_role.index, move prog_data)
+    r.held[prog_role.index].executable = true
+
+    // Close Buffer and return its lamports to Payer.
+    let buf_lamports = r.held[buf_role.index].lamports
+    if buf_lamports > 0 {
+        r.set_lamports(THIRD_LOADER, buf_role, 0)?
+        r.add_lamports(payer_role, buf_lamports)?
+    }
+    r.set_data(buf_role.index, Vec.zeroed_u8(4))
+}
+
+/// `Upgrade (3)`: replaces deployed bytecode in `ProgramData` from a `Buffer`, updates slot, and drains `Buffer` to `Spill`.
+/// Accounts: `[0]` programdata (w), `[1]` program (w), `[2]` buffer (w), `[3]` spill (w),
+/// `[4]` rent, `[5]` clock, `[6]` upgrade authority (s).
+priv fn Run.loader_upgrade(mut r: Run, store: Store, frame: Frame) fails { Wrong } {
+    need(frame, 7)?
+    r.names(frame, 4, RENT)?
+    r.names(frame, 5, CLOCK)?
+
+    let pd_role = frame.roles[0]
+    let prog_role = frame.roles[1]
+    let buf_role = frame.roles[2]
+    let spill_role = frame.roles[3]
+
+    if !pd_role.writable || !prog_role.writable || !buf_role.writable || !spill_role.writable { fail READONLY_DATA }
+    if pd_role.index == buf_role.index || pd_role.index == prog_role.index || buf_role.index == prog_role.index {
+        fail INVALID_ARGUMENT
+    }
+
+    // Validate Program account (`Program`, executable, pointing to `ProgramData`).
+    if r.held[prog_role.index].owner != THIRD_LOADER { fail INVALID_OWNER }
+    if !r.held[prog_role.index].executable { fail INVALID_ACCOUNT }
+    if r.held[prog_role.index].data.len() < LOADER_PROGRAM_SIZE { fail DATA_TOO_SMALL }
+    if loader_read_disc(r.held[prog_role.index].data) != LOADER_STATE_PROGRAM { fail INVALID_ACCOUNT }
+    if key_at(r.held[prog_role.index].data, 4) != r.key_of(frame, 0) { fail INVALID_ACCOUNT }
+
+    // Validate ProgramData account (`ProgramData`, mutable authority matching signer, distinct slot).
+    if r.held[pd_role.index].owner != THIRD_LOADER { fail INVALID_OWNER }
+    if r.held[pd_role.index].data.len() < LOADER_PROGRAMDATA_META { fail DATA_TOO_SMALL }
+    if loader_read_disc(r.held[pd_role.index].data) != LOADER_STATE_PROGRAMDATA { fail INVALID_ACCOUNT }
+    let last_slot = std.bytes.load_u64_le(r.held[pd_role.index].data, 4)
+    let cur_slot = loader_current_slot(store)
+    if cur_slot <= last_slot {
+        r.say(b"Program was deployed or upgraded in this slot already")
+        fail INVALID_ARGUMENT
+    }
+    let pd_auth_opt = loader_read_opt_key(r.held[pd_role.index].data, 12) ?? fail INVALID_ACCOUNT
+    let .Some(pd_auth) = pd_auth_opt else {
+        r.say(b"Program is immutable")
+        fail LOADER_IMMUTABLE
+    }
+    if r.key_of(frame, 6) != pd_auth {
+        r.say(b"Incorrect upgrade authority provided")
+        fail LOADER_INCORRECT_AUTHORITY
+    }
+    if !r.signed(frame, 6) {
+        r.say(b"Upgrade authority did not sign")
+        fail MISSING_SIGNATURE
+    }
+
+    // Validate Buffer account (`Buffer`, authority matches, ELF fits and verifies).
+    if r.held[buf_role.index].owner != THIRD_LOADER { fail INVALID_OWNER }
+    if r.held[buf_role.index].data.len() < LOADER_BUFFER_META { fail DATA_TOO_SMALL }
+    if loader_read_disc(r.held[buf_role.index].data) != LOADER_STATE_BUFFER { fail INVALID_ACCOUNT }
+    let buf_auth = loader_read_opt_key(r.held[buf_role.index].data, 4) ?? fail INVALID_ACCOUNT
+    if buf_auth is .Some(expected_auth) {
+        if expected_auth != pd_auth { fail LOADER_INCORRECT_AUTHORITY }
+    }
+    let new_elf_len = r.held[buf_role.index].data.len() - LOADER_BUFFER_META
+    let pd_len = r.held[pd_role.index].data.len()
+    let pd_cap = pd_len - LOADER_PROGRAMDATA_META
+    if new_elf_len > pd_cap {
+        r.say(b"ProgramData account too small for upgraded bytecode")
+        fail DATA_TOO_SMALL
+    }
+    let elf_copy = r.held[buf_role.index].data.view_of()[LOADER_BUFFER_META..LOADER_BUFFER_META + new_elf_len].to_vec()
+    loader_verify_elf(mut r, elf_copy)?
+
+    // Ensure ProgramData meets rent-exemption (topping up from Buffer if needed), send surplus Buffer lamports to Spill.
+    let pd_rent = store.rent(pd_len)
+    let pd_have = r.held[pd_role.index].lamports
+    let buf_have = r.held[buf_role.index].lamports
+    let top_up = if pd_have < pd_rent { pd_rent - pd_have } else { 0u64 }
+    if buf_have < top_up { fail INSUFFICIENT_FUNDS }
+    let refund = buf_have - top_up
+    if buf_have > 0 {
+        r.set_lamports(THIRD_LOADER, buf_role, 0)?
+        if top_up > 0 { r.add_lamports(pd_role, top_up)? }
+        if refund > 0 { r.add_lamports(spill_role, refund)? }
+    }
+
+    // Write updated slot and new ELF bytecode (zero-padding any tail) into ProgramData.
+    let next_pd = Vec.zeroed_u8(pd_len)
+    next_pd.put_u32_le(0, LOADER_STATE_PROGRAMDATA)
+    next_pd.put_u64_le(4, cur_slot)
+    next_pd[12] = 1u8
+    Vec.copy_from_slice(mut next_pd, 13, pd_auth.bytes, 0, 32)
+    if new_elf_len > 0 { Vec.copy_from_slice(mut next_pd, LOADER_PROGRAMDATA_META, elf_copy, 0, new_elf_len) }
+    r.set_data(pd_role.index, move next_pd)
+
+    // Close Buffer.
+    r.set_data(buf_role.index, Vec.zeroed_u8(4))
+}
+
+/// `SetAuthority (4)` and `SetAuthorityChecked (7)`: updates or revokes authority on a `Buffer` or `ProgramData` account.
+/// Accounts: `[0]` buffer or programdata (w), `[1]` current authority (s), `[2]` optional new authority (s if checked).
+priv fn Run.loader_set_authority(mut r: Run, frame: Frame, checked: bool) fails { Wrong } {
+    need(frame, if checked { 3 } else { 2 })?
+    let acc_role = frame.roles[0]
+    r.check_change(THIRD_LOADER, acc_role)?
+    if !r.signed(frame, 1) {
+        r.say(b"Current authority did not sign")
+        fail MISSING_SIGNATURE
+    }
+    let has_new = frame.roles.len() >= 3
+    if checked && !r.signed(frame, 2) {
+        r.say(b"New authority did not sign")
+        fail MISSING_SIGNATURE
+    }
+
+    let disc = loader_read_disc(r.held[acc_role.index].data)
+    if disc == LOADER_STATE_BUFFER {
+        if r.held[acc_role.index].data.len() < LOADER_BUFFER_META { fail DATA_TOO_SMALL }
+        let cur_opt = loader_read_opt_key(r.held[acc_role.index].data, 4) ?? fail INVALID_ACCOUNT
+        let .Some(cur) = cur_opt else { fail LOADER_IMMUTABLE }
+        if r.key_of(frame, 1) != cur { fail LOADER_INCORRECT_AUTHORITY }
+        if !has_new {
+            r.say(b"Buffer authority is not optional")
+            fail LOADER_INCORRECT_AUTHORITY
+        }
+        let new_auth = r.key_of(frame, 2)
+        let next = r.held[acc_role.index].data.clone()
+        next[4] = 1u8
+        Vec.copy_from_slice(mut next, 5, new_auth.bytes, 0, 32)
+        r.set_data(acc_role.index, move next)
+        return
+    }
+    if disc == LOADER_STATE_PROGRAMDATA {
+        if r.held[acc_role.index].data.len() < LOADER_PROGRAMDATA_META { fail DATA_TOO_SMALL }
+        let cur_opt = loader_read_opt_key(r.held[acc_role.index].data, 12) ?? fail INVALID_ACCOUNT
+        let .Some(cur) = cur_opt else { fail LOADER_IMMUTABLE }
+        if r.key_of(frame, 1) != cur { fail LOADER_INCORRECT_AUTHORITY }
+        let next = r.held[acc_role.index].data.clone()
+        if has_new {
+            let new_auth = r.key_of(frame, 2)
+            next[12] = 1u8
+            Vec.copy_from_slice(mut next, 13, new_auth.bytes, 0, 32)
+        } else {
+            next[12] = 0u8
+            for k in 13..45 { next[k] = 0u8 }
+        }
+        r.set_data(acc_role.index, move next)
+        return
+    }
+    fail INVALID_ARGUMENT
+}
+
+/// `Close (5)`: closes an `Uninitialized`, `Buffer`, or `ProgramData` account, reclaiming all lamports to `Recipient`.
+/// Accounts: `[0]` account to close (w), `[1]` recipient (w), `[2]` authority (s, for Buffer/ProgramData),
+/// `[3]` associated Program account (w, for ProgramData).
+priv fn Run.loader_close(mut r: Run, store: Store, frame: Frame) fails { Wrong } {
+    need(frame, 2)?
+    let close_role = frame.roles[0]
+    let recip_role = frame.roles[1]
+    if close_role.index == recip_role.index { fail INVALID_ARGUMENT }
+    r.check_change(THIRD_LOADER, close_role)?
+    if !recip_role.writable { fail READONLY_LAMPORTS }
+
+    let disc = loader_read_disc(r.held[close_role.index].data)
+    if disc == LOADER_STATE_UNINITIALIZED {
+        let have = r.held[close_role.index].lamports
+        if have > 0 {
+            r.set_lamports(THIRD_LOADER, close_role, 0)?
+            r.add_lamports(recip_role, have)?
+        }
+        r.set_data(close_role.index, Vec.zeroed_u8(4))
+        return
+    }
+    if disc == LOADER_STATE_BUFFER {
+        need(frame, 3)?
+        if r.held[close_role.index].data.len() < LOADER_BUFFER_META { fail DATA_TOO_SMALL }
+        let cur_opt = loader_read_opt_key(r.held[close_role.index].data, 4) ?? fail INVALID_ACCOUNT
+        let .Some(cur) = cur_opt else { fail LOADER_IMMUTABLE }
+        if r.key_of(frame, 2) != cur { fail LOADER_INCORRECT_AUTHORITY }
+        if !r.signed(frame, 2) { fail MISSING_SIGNATURE }
+        let have = r.held[close_role.index].lamports
+        if have > 0 {
+            r.set_lamports(THIRD_LOADER, close_role, 0)?
+            r.add_lamports(recip_role, have)?
+        }
+        r.set_data(close_role.index, Vec.zeroed_u8(4))
+        return
+    }
+    if disc == LOADER_STATE_PROGRAMDATA {
+        need(frame, 4)?
+        if r.held[close_role.index].data.len() < LOADER_PROGRAMDATA_META { fail DATA_TOO_SMALL }
+        let cur_opt = loader_read_opt_key(r.held[close_role.index].data, 12) ?? fail INVALID_ACCOUNT
+        let .Some(cur) = cur_opt else { fail LOADER_IMMUTABLE }
+        if r.key_of(frame, 2) != cur { fail LOADER_INCORRECT_AUTHORITY }
+        if !r.signed(frame, 2) { fail MISSING_SIGNATURE }
+
+        let prog_role = frame.roles[3]
+        if !prog_role.writable { fail READONLY_DATA }
+        if r.held[prog_role.index].owner != THIRD_LOADER { fail INVALID_OWNER }
+        if !r.held[prog_role.index].executable { fail INVALID_ACCOUNT }
+        if r.held[prog_role.index].data.len() < LOADER_PROGRAM_SIZE { fail DATA_TOO_SMALL }
+        if loader_read_disc(r.held[prog_role.index].data) != LOADER_STATE_PROGRAM { fail INVALID_ACCOUNT }
+        if key_at(r.held[prog_role.index].data, 4) != r.key_of(frame, 0) { fail INVALID_ACCOUNT }
+
+        let last_slot = std.bytes.load_u64_le(r.held[close_role.index].data, 4)
+        let cur_slot = loader_current_slot(store)
+        if cur_slot <= last_slot {
+            r.say(b"Program was deployed or upgraded in this slot already")
+            fail INVALID_ARGUMENT
+        }
+
+        let have = r.held[close_role.index].lamports
+        if have > 0 {
+            r.set_lamports(THIRD_LOADER, close_role, 0)?
+            r.add_lamports(recip_role, have)?
+        }
+        r.set_data(close_role.index, Vec.zeroed_u8(4))
+        return
+    }
+    fail INVALID_ARGUMENT
 }

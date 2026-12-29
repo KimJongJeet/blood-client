@@ -106,6 +106,18 @@ priv const PATIENCE: u64 = 80_000_000
 priv const SIM_PATIENCE: u64 = 25_000_000
 /// A transaction that took so long is not run once more with another guess.
 priv const LONG_RUN: u64 = 5_000_000
+/// Maximum entries kept in rolling `SysvarSlotHashes` and `SysvarRecentBlockhashes`.
+priv const SLOT_HASHES_MAX: u64 = 512
+priv const RECENT_BLOCKHASHES_MAX: u64 = 150
+/// Fixed header size of a Solana `AddressLookupTable` account (`LookupTableMeta`).
+priv const ALT_META_SIZE: u64 = 56
+
+/// Result of validating one Address Lookup Table account against the current slot and `SlotHashes`.
+@derive(Copy)
+priv enum AltCheck {
+    Ok { active_len: u64, total_len: u64 }
+    Err { refusal: Refusal }
+}
 
 pub fn Bank.new(move store: Store, move watched: Vec<Key>) -> Bank {
     Bank {
@@ -121,10 +133,130 @@ pub fn Bank.apply_scale(mut b: Bank, scale: Scale) {
     b.store.apply_scale(scale)
 }
 
+/// Writes `data` to both the sysvar account in `b.store` (creating and pinning it if absent) and `b.store.sysvars`.
+priv fn Bank.write_sysvar(mut b: Bank, key: Key, move data: Vec<u8>) {
+    let place = b.store.place(key)
+    if place == NO_PLACE {
+        b.store.put(key, Account { owner: SYSVAR, lamports: 1, data: data.clone(), executable: false })
+        b.store.pin(key)
+    } else {
+        b.store.kept[place].account.data = data.clone()
+    }
+    let found = for i in 0..b.store.sysvars.len() {
+        if b.store.sysvars[i].0 == key {
+            b.store.sysvars[i].1 = data.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !found { b.store.sysvars.push((key, move data)) }
+}
+
+/// Prepends `(parent_slot, hash)` to rolling `SysvarSlotHashes` (`u64 len` + up to 512 descending `(u64 slot, [u8; 32] hash)` entries).
+priv fn Bank.roll_slot_hashes(mut b: Bank, parent_slot: u64, hash: Key) {
+    let old_entries: Vec<(u64, Key)> = []
+    if b.store.sysvar(SLOT_HASHES) is .Some(raw) {
+        if raw.len() >= 8 {
+            let count = less(std.bytes.load_u64_le(raw, 0), (raw.len() - 8) / 40)
+            for i in 0..count {
+                let at = 8 + i * 40
+                old_entries.push((std.bytes.load_u64_le(raw, at), key_at(raw, at + 8)))
+            }
+        }
+    }
+    if old_entries.len() > 0 && parent_slot < old_entries[0].0 { return }
+    let next: Vec<(u64, Key)> = Vec.with_capacity(less(old_entries.len() + 1, SLOT_HASHES_MAX))
+    next.push((parent_slot, hash))
+    let start: u64 = if old_entries.len() > 0 && old_entries[0].0 == parent_slot { 1 } else { 0 }
+    for i in start..old_entries.len() {
+        if next.len() >= SLOT_HASHES_MAX { break }
+        next.push(old_entries[i])
+    }
+    let out = Vec.with_capacity_u8(8 + next.len() * 40)
+    out.push_u64_le(next.len())
+    for one in next {
+        out.push_u64_le(one.0)
+        out.push_bytes(one.1.bytes)
+    }
+    b.write_sysvar(SLOT_HASHES, move out)
+}
+
+/// Prepends `(hash, SIGNATURE_FEE)` to rolling `SysvarRecentBlockhashes` (`u64 len` + up to 150 `([u8; 32] hash, u64 fee)` entries).
+priv fn Bank.roll_recent_blockhashes(mut b: Bank, hash: Key) {
+    let old_entries: Vec<(Key, u64)> = []
+    if b.store.sysvar(BLOCKHASHES) is .Some(raw) {
+        if raw.len() >= 8 {
+            let count = less(std.bytes.load_u64_le(raw, 0), (raw.len() - 8) / 40)
+            for i in 0..count {
+                let at = 8 + i * 40
+                old_entries.push((key_at(raw, at), std.bytes.load_u64_le(raw, at + 32)))
+            }
+        }
+    }
+    if old_entries.len() > 0 && old_entries[0].0 == hash { return }
+    let next: Vec<(Key, u64)> = Vec.with_capacity(less(old_entries.len() + 1, RECENT_BLOCKHASHES_MAX))
+    next.push((hash, SIGNATURE_FEE))
+    for i in 0..old_entries.len() {
+        if next.len() >= RECENT_BLOCKHASHES_MAX { break }
+        next.push(old_entries[i])
+    }
+    let out = Vec.with_capacity_u8(8 + next.len() * 40)
+    out.push_u64_le(next.len())
+    for one in next {
+        out.push_bytes(one.0.bytes)
+        out.push_u64_le(one.1)
+    }
+    b.write_sysvar(BLOCKHASHES, move out)
+}
+
+/// Returns whether `target_slot` is currently present in `SysvarSlotHashes` (the 512-slot ALT deactivation cooldown window).
+pub fn Bank.slot_hashes_contains(b: Bank, target_slot: u64) -> bool {
+    let .Some(raw) = b.store.sysvar(SLOT_HASHES) else { return false }
+    if raw.len() < 8 { return false }
+    let count = less(std.bytes.load_u64_le(raw, 0), (raw.len() - 8) / 40)
+    for i in 0..count {
+        if std.bytes.load_u64_le(raw, 8 + i * 40) == target_slot { return true }
+    }
+    false
+}
+
+/// Validates an Address Lookup Table account's owner, header, `deactivation_slot` cooldown, and `last_extended_slot` visibility.
+priv fn Bank.check_alt_table(b: Bank, table: view Account) -> AltCheck {
+    if table.owner != LOOKUP_TABLE { return .Err { refusal: TABLE_OWNER } }
+    if table.data.len() < ALT_META_SIZE || (table.data.len() - ALT_META_SIZE) % 32 != 0 {
+        return .Err { refusal: TABLE_DATA }
+    }
+    let total_len = (table.data.len() - ALT_META_SIZE) / 32
+    let disc = std.bytes.load_u32_le(table.data, 0)
+    if disc == 0 {
+        let all_zero = for k in 4..ALT_META_SIZE {
+            if table.data[k] != 0 { break false }
+        } else {
+            true
+        }
+        if all_zero && total_len > 0 { return .Ok { active_len: total_len, total_len } }
+        return .Err { refusal: TABLE_DATA }
+    }
+    if disc != 1 || table.data[21] > 1 { return .Err { refusal: TABLE_DATA } }
+
+    let deactivation_slot = std.bytes.load_u64_le(table.data, 4)
+    let is_active = deactivation_slot == std.u64.MAX
+        || deactivation_slot == b.store.slot
+        || b.slot_hashes_contains(deactivation_slot)
+    if !is_active { return .Err { refusal: TABLE_MISSING } }
+
+    let last_extended_slot = std.bytes.load_u64_le(table.data, 12)
+    let start_idx = table.data[20].to_u64()
+    let active_len = if b.store.slot > last_extended_slot { total_len } else { less(start_idx, total_len) }
+    .Ok { active_len, total_len }
+}
+
 /// Goes on to another block. `hash` is the hash of the block before it: from that nonce accounts get their new value.
 pub fn Bank.enter(mut b: Bank, slot: u64, time: u64, hash: Key) {
+    let prev_slot = b.store.slot
     b.nonce = durable(hash)
-    if slot != b.store.slot { b.spent = 0 }
+    if slot != prev_slot { b.spent = 0 }
     b.store.slot = slot
     b.store.sweep()
     let data: Vec<u8> = Vec.with_capacity_u8(40)
@@ -137,6 +269,11 @@ pub fn Bank.enter(mut b: Bank, slot: u64, time: u64, hash: Key) {
     data.push_u64_le(epoch + 1)
     data.push_u64_le(time)
     b.store.set_sysvar(CLOCK, data)
+    if slot != prev_slot {
+        let parent_slot = if prev_slot > 0 && prev_slot < slot { prev_slot } else if slot > 0 { slot - 1 } else { 0u64 }
+        b.roll_slot_hashes(parent_slot, hash)
+        b.roll_recent_blockhashes(hash)
+    }
 }
 
 /// An outcome without a run.
@@ -153,13 +290,16 @@ pub fn Bank.run(mut b: Bank, raw: [u8]) -> Outcome {
         let stands = b.store.place(one.table)
         if stands == NO_PLACE { return unrun(.Unknown, true) }
         let table: view Account = b.store.kept[stands].account
-        if table.owner != LOOKUP_TABLE { return unrun(TABLE_OWNER, false) }
-        if table.data.len() < 56 || (table.data.len() - 56) % 32 != 0 { return unrun(TABLE_DATA, false) }
+        let (active_len, total_len) = match b.check_alt_table(table) {
+            .Ok { active_len, total_len } => (active_len, total_len),
+            .Err { refusal } => return unrun(refusal, false),
+        }
         for i in 0..one.writables + one.readables {
             let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
-            let at = 56 + raw[place].to_u64() * 32
-            if at + 32 > table.data.len() { return unrun(TABLE_INDEX, true) }
-            let key = key_at(table.data, at)
+            let idx = raw[place].to_u64()
+            if idx >= total_len { return unrun(TABLE_INDEX, true) }
+            if idx >= active_len { return unrun(TABLE_INDEX, false) }
+            let key = key_at(table.data, ALT_META_SIZE + idx * 32)
             if i < one.writables { writable.push(key) } else { readable.push(key) }
         }
     }
@@ -257,23 +397,26 @@ priv fn Bank.sim_prepare(b: Bank, raw: [u8]) -> Result<SimPrepared, SimOutcome> 
         }
         if b.store.is_stale(one.table) { push_unique_key(mut stale, one.table) }
         let table: view Account = b.store.kept[stands].account
-        if table.owner != LOOKUP_TABLE {
-            if table_err is .None { table_err = .Some(TABLE_OWNER) }
-            continue
-        }
-        if table.data.len() < 56 || (table.data.len() - 56) % 32 != 0 {
-            if table_err is .None { table_err = .Some(TABLE_DATA) }
-            continue
+        let (active_len, total_len) = match b.check_alt_table(table) {
+            .Ok { active_len, total_len } => (active_len, total_len),
+            .Err { refusal } => {
+                if table_err is .None { table_err = .Some(refusal) }
+                continue
+            },
         }
         for i in 0..one.writables + one.readables {
             let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
-            let at = 56 + raw[place].to_u64() * 32
-            if at + 32 > table.data.len() {
+            let idx = raw[place].to_u64()
+            if idx >= total_len {
                 push_unique_key(mut stale, one.table)
                 if table_err is .None { table_err = .Some(TABLE_INDEX) }
                 break
             }
-            let key = key_at(table.data, at)
+            if idx >= active_len {
+                if table_err is .None { table_err = .Some(TABLE_INDEX) }
+                break
+            }
+            let key = key_at(table.data, ALT_META_SIZE + idx * 32)
             if i < one.writables { writable.push(key) } else { readable.push(key) }
         }
     }
@@ -284,7 +427,7 @@ priv fn Bank.sim_prepare(b: Bank, raw: [u8]) -> Result<SimPrepared, SimOutcome> 
             if b.store.is_stale(k) { push_unique_key(mut stale, k) }
             else if !b.store.knows(k) && (i == 0 || is_invoked_program(t, i)) { push_unique_key(mut missing, k) }
         }
-        let sure = missing.is_empty() && stale.is_empty() && why != .Unknown && why != TABLE_INDEX
+        let sure = missing.is_empty() && stale.is_empty() && why != .Unknown
         return .Err(sim_empty(sure, .Some(why), move missing, move stale))
     }
 
@@ -296,6 +439,9 @@ priv fn Bank.sim_prepare(b: Bank, raw: [u8]) -> Result<SimPrepared, SimOutcome> 
     let terms = match t.settle_terms(raw) {
         .Ok(terms) => terms,
         .Err(refusal) => { return .Err(sim_empty(missing.is_empty() && stale.is_empty(), .Some(refusal), move missing, move stale)) },
+    }
+    if verify_transaction_precompiles(t, raw) is .Some(refusal) {
+        return .Err(sim_empty(missing.is_empty() && stale.is_empty(), .Some(refusal), move missing, move stale))
     }
     let fee = t.fee(raw, terms)
 
@@ -599,6 +745,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
     if t.check(raw) is .Some(refusal) { return unrun(refusal, false) }
     t.demote()
     let terms = match t.settle_terms(raw) { .Ok(terms) => terms, .Err(refusal) => { return unrun(refusal, false) } }
+    if verify_transaction_precompiles(t, raw) is .Some(refusal) { return unrun(refusal, false) }
     let fee = t.fee(raw, terms)
     let g = Guesses { rich: false, looked: false, purses: [], units: terms.units, sums: [], prices: if b.generous { b.store.named_prices(t, raw) } else { [] } }
     let tries: u64 = 0
@@ -628,7 +775,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
             g.prices = []
             let tired = tries >= TRIES_MOST || b.patience > 0 && std.perf.now_ns() - start > LONG_RUN
             let again = !tired && (named || r.guess(b.store, t, mut g))
-            r.undo(t, raw)
+            r.undo(b.store, t, raw)
             if again {
                 r.settle(mut b.store, false, false)
                 continue
@@ -809,7 +956,7 @@ priv fn Run.run_all_inner(mut r: Run, store: Store, t: Transaction, raw: [u8], m
         }
         let id = t.keys[order.program]
         if id == ED25519 || id == SECP256K1 || id == SECP256R1 {
-            // Signatures that a validator checks itself. Whoever put it into a block has.
+            // Cryptographically verified up-front by `verify_transaction_precompiles`; record trace for sibling introspection.
             r.trace.push(Traced { program: order.program, height: 0, caller: NO_PLACE, roles: move roles, data: raw[order.data..order.data + order.length].to_vec() })
             continue
         }
@@ -837,9 +984,10 @@ priv fn Run.check_rent(r: Run, store: Store) -> Option<Refusal> {
 }
 
 /// Takes back all that the instructions did. The fee stays paid, and the nonce of a transaction that came with one stays used.
-priv fn Run.undo(mut r: Run, t: Transaction, raw: [u8]) {
+priv fn Run.undo(mut r: Run, store: Store, t: Transaction, raw: [u8]) {
     for i in 0..r.held.len() {
         r.held[i].owner = r.held[i].was_owner
+        r.held[i].executable = if r.held[i].place != NO_PLACE { store.kept[r.held[i].place].account.executable } else { false }
         // Only of the payer we know now that it has something.
         r.held[i].lamports = if r.held[i].guess && i > 0 { 0 } else { r.held[i].was_lamports }
         if std.mem.take(mut r.held[i].was) is .Some(was) { r.held[i].data = was.clone() }
@@ -867,6 +1015,23 @@ priv fn Run.restore(mut r: Run, mut store: Store) {
     }
 }
 
+/// Invalidates any cached SBF program whose account or `ProgramData` home is `key`.
+priv fn invalidate_loaded_code(mut store: Store, key: Key) {
+    let place = store.place(key)
+    if place != NO_PLACE {
+        if store.kept[place].code is .Ready { at } { store.spare.push(at) }
+        store.kept[place].code = .Unread
+    }
+    for i in 0..store.kept.len() {
+        if store.kept[i].code is .Ready { at } {
+            if store.programs[at].home == key {
+                store.spare.push(at)
+                store.kept[i].code = .Unread
+            }
+        }
+    }
+}
+
 /// Commits a succeeding simulated transaction's writable post-state into `store` with authoritative provenance
 /// (`stale: false, guessed: false`) so subsequent transactions in a bundle observe its exact effects.
 /// Read-only accounts have their borrowed data buffers returned untouched.
@@ -888,6 +1053,7 @@ priv fn Run.commit_sim(
             }
             continue
         }
+        let code_changed = held.version > 0 && (held.owner.loads() || held.was_owner.loads())
         if held.place != NO_PLACE {
             if held.lamports == 0 {
                 store.put_empty_at(held.key, store.slot)
@@ -898,6 +1064,7 @@ priv fn Run.commit_sim(
                     store.slot,
                 )
             }
+            if code_changed { invalidate_loaded_code(mut store, held.key) }
             if seen.get_cloned(held.key) is .Some(oi) { orig[oi].dirty = true }
         } else if held.lamports > 0 {
             store.put_at(
@@ -905,6 +1072,7 @@ priv fn Run.commit_sim(
                 Account { owner: held.owner, lamports: held.lamports, data: move held.data, executable: held.executable },
                 store.slot,
             )
+            if code_changed { invalidate_loaded_code(mut store, held.key) }
             if seen.get_cloned(held.key) is .Some(oi) { orig[oi].dirty = true }
         }
     }
@@ -914,6 +1082,7 @@ priv fn Run.commit_sim(
 priv fn Run.settle(mut r: Run, mut store: Store, keep: bool, doubt: bool) {
     for held in move std.mem.take(mut r.held) {
         if held.key == INSTRUCTIONS { continue }
+        let code_changed = keep && held.writable && held.version > 0 && (held.owner.loads() || held.was_owner.loads())
         if held.place != NO_PLACE {
             // Its data was taken out, and counted when it came in.
             store.weigh(if keep { held.was_length } else { 0 }, if keep { held.data.len() } else { 0 })
@@ -932,14 +1101,17 @@ priv fn Run.settle(mut r: Run, mut store: Store, keep: bool, doubt: bool) {
             if keep && held.writable {
                 store.kept[held.place].account.owner = held.owner
                 store.kept[held.place].account.lamports = held.lamports
+                store.kept[held.place].account.executable = held.executable
                 if held.lamports == 0 { store.empty(held.place) }
                 if held.guess || doubt { store.mark_guessed(held.key) }
             }
+            if code_changed { invalidate_loaded_code(mut store, held.key) }
             if bloated { store.remove(held.key) }
         } else if keep && held.writable && held.lamports > 0 {
             let unverified_wallet = held.owner == SYSTEM && held.data.len() == 0 && held.version == 0
             let mark = held.guess || doubt || unverified_wallet
-            store.put(held.key, Account { owner: held.owner, lamports: held.lamports, data: move held.data, executable: false })
+            store.put(held.key, Account { owner: held.owner, lamports: held.lamports, data: move held.data, executable: held.executable })
+            if code_changed { invalidate_loaded_code(mut store, held.key) }
             if mark { store.mark_guessed(held.key) }
         }
     }

@@ -5,11 +5,13 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 mod appendvec;
 mod db;
 mod events;
+mod grpc;
 mod http;
 mod jito;
 mod manifest;
 mod rpc;
 mod schedule;
+mod shm_tap;
 mod snapshot;
 mod solana;
 mod tap;
@@ -341,6 +343,20 @@ async fn async_main() -> Result<()> {
         spawn_snapshot_if_idle(&app_state);
     }
 
+    // Optional background online backfill for `CF_PROGRAM_ACCOUNTS` & `CF_MINT_HOLDERS`.
+    if env_bool("STATE_BACKFILL_INDEXES") && db.is_snapshot_ready() && !db.is_indexes_ready() {
+        info!("STATE_BACKFILL_INDEXES enabled; starting background GPAv2 + MintHolders backfill");
+        let db_bg = Arc::clone(&db);
+        tokio::task::spawn_blocking(move || match db_bg.backfill_program_and_mint_indexes() {
+            Ok((p, h)) => info!(
+                program_accounts = p,
+                mint_holders = h,
+                "completed background GPAv2 & MintHolders backfill"
+            ),
+            Err(err) => warn!(error = %err, "background index backfill failed"),
+        });
+    }
+
     let router = build_router(Arc::clone(&app_state));
     let bind_addr = format!("{state_host}:{state_port}");
     let listener = bind_tcp_listener(&bind_addr)
@@ -348,6 +364,53 @@ async fn async_main() -> Result<()> {
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut tcp_shutdown_rx = shutdown_rx.clone();
+
+    // Optional Yellowstone Dragon's Mouth gRPC listener (Unix socket for Caddy h2c TLS and/or TCP).
+    let grpc_token = env_string("GRPC_X_TOKEN", "");
+    let grpc_svc = grpc::BloodGeyserService::new(
+        Arc::clone(&db),
+        Arc::clone(&hub),
+        Arc::clone(&rpc),
+        grpc_token,
+    );
+    #[cfg(unix)]
+    let grpc_unix_handle = {
+        let grpc_sock_env = env_string("STATE_GRPC_UNIX_SOCKET", "");
+        if !grpc_sock_env.is_empty() {
+            let sock_path = PathBuf::from(grpc_sock_env);
+            let svc = grpc_svc.clone();
+            let rx = shutdown_rx.clone();
+            Some(tokio::spawn(async move {
+                if let Err(err) = grpc::serve_grpc_unix(&sock_path, svc, rx).await {
+                    warn!(error = %err, "Yellowstone gRPC Unix server stopped");
+                }
+            }))
+        } else {
+            None
+        }
+    };
+    let grpc_tcp_handle = {
+        let grpc_addr_env = env_string("STATE_GRPC_ADDR", "");
+        if !grpc_addr_env.is_empty() {
+            match grpc_addr_env.parse::<std::net::SocketAddr>() {
+                Ok(addr) => {
+                    let svc = grpc_svc.clone();
+                    let rx = shutdown_rx.clone();
+                    Some(tokio::spawn(async move {
+                        if let Err(err) = grpc::serve_grpc_tcp(addr, svc, rx).await {
+                            warn!(error = %err, "Yellowstone gRPC TCP server stopped");
+                        }
+                    }))
+                }
+                Err(err) => {
+                    warn!(addr = %grpc_addr_env, error = %err, "invalid STATE_GRPC_ADDR");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
 
     #[cfg(unix)]
     let (unix_socket_path, unix_handle) = {
@@ -390,6 +453,12 @@ async fn async_main() -> Result<()> {
         if let Some(sock_path) = unix_socket_path {
             let _ = std::fs::remove_file(&sock_path);
         }
+        if let Some(handle) = grpc_unix_handle {
+            let _ = handle.await;
+        }
+    }
+    if let Some(handle) = grpc_tcp_handle {
+        let _ = handle.await;
     }
 
     // Cancel background tasks and drop remaining Arc<StateDb> handles so RocksDB flushes cleanly.

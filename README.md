@@ -36,12 +36,12 @@ Blood Client deliberately splits P2P verification, sBPF execution, and on-chain 
 
 | Subsystem | Language | Scale & Tests | Responsibilities |
 | --- | --- | --- | --- |
-| [`node/`](node) | Blood 0.0.23 | ~17.4k LOC · 166+ tests | Zero-dependency P2P gossip (CRDS, 8,192-peer roster), windowed repair (400 scored peers), Merkle shred verification, PoH & Ed25519 verification, RFC 9000/9001 QUIC + TLS 1.3 TPU courier, Alpenglow ~218 ms slot markers, native RFC 6455 WebSockets, and BTAP v2 early shred streaming |
-| [`svm/`](svm) | Blood 0.0.23 | ~23k LOC · 128+ tests | From-scratch sBPF v0–v3 ELF loader & VM interpreter, Curve25519/Ristretto syscalls, CPI engine, SIMD-0215 BLAKE3 `AccountsLtHash`, `svm/compare/` LiteSVM differential parity harness (`16,675 / 16,675` parity), `11,000 tx/s` single-core throughput, live DEX/forensics/fee/DAS indexing |
-| [`amm/`](amm) | Blood -> sBPF v3 | ~700 LOC | Byte-reproducible `16,496`-byte sBPF v3 mainnet constant-product AMM at [`PLafnwrJ…ioFqm`](https://bloodclient.app/explorer/address/PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm) (`6,011` own CU / `8,663` total CU swap, sha256-verified against mainnet) |
-| [`state/`](state) | Rust + RocksDB | ~40k LOC · 123+ tests | Bare-metal `1.25B`-account / `772M`-ATA NVMe state engine (`io_uring`, unprefixed `jemalloc`, 2 MiB THP memtable arenas, lock-free `HyperClockCache`, ChaCha20 Prophet leader schedule engine, 40+ JSON-RPC 2.0 & `/v1/*` methods, native multiplexed WebSockets, HTTP/2 Jito relay) |
-| [`blood-edge/`](blood-edge), [`edge/`](edge), [`deploy/edge/`](deploy/edge) | Rust + TS | ~6k LOC · 27+ Rust / 15 Worker tests | Standalone regional Push-Edge mirror (`bloodStateSubscribe`, dynamic `accountSubscribe`, 2.5 s post-write consistency bypass) and concurrent regional Jito vs. Prophet/QUIC write-relay, plus optional Cloudflare Anycast Worker and Caddy HTTP/3 templates |
-| [`web/`](web) | Next.js 16 / TS | 470 tests | Live Block Verifier (`/verify`), Blood Explorer (`/explorer`), Screener (`/screener`), 0%-fee Swap (`/`), RPC Workbench & Benchmark (`/rpc`), Replay monitor (`/replay`), and Technical Docs (`/docs`) |
+| [`node/`](node) | Blood 0.0.23 | ~21k LOC · 186 tests | Zero-dependency P2P gossip (CRDS, 8,192-peer roster), native Turbine `SOCKET_TVU` + windowed repair (400 scored peers), pure-Blood `GF(2^8)` (`0x11d`) Reed-Solomon 32+32 coding-shred FEC, 4-thread mid-slot Ed25519 Verify Tiles (`89%` mid-slot hit rate live), SIMD-0385 Transaction v1 (`0x81`, `4,096B`), `BlockFooterV1.bank_hash`, zero-copy `/dev/shm` `BSHM` v3 SPMC ring, RFC 9000/9001 QUIC + TLS 1.3 TPU courier, and pure-Blood BLS12-381 (RFC 9380 Appendix J.10.1) + Alpenglow Votor (SIMD-0326) certificate verifier |
+| [`svm/`](svm) | Blood 0.0.23 | ~28k LOC · 153 tests + `62/62` Protosol | From-scratch sBPF v0–v3 ELF loader & VM interpreter, 2026 crypto syscalls (`sol_secp256k1_recover`, `sol_poseidon` 12 widths, `sol_alt_bn128_group_op`/`compression`, `sol_get_epoch_stake`, Curve25519/Ristretto), native precompiles (`Ed25519`, `KeccakSecp256k1`, `Secp256r1` SIMD-0075 low-S), native `BPFLoaderUpgradeable`, SIMD-0215 BLAKE3 `AccountsLtHash`, `svm/conformance/` Firedancer `protosol` harness (`62/62` golden + `4/4` official `.fix` bit-for-bit), `svm/compare/` LiteSVM parity (`16,675 / 16,675`), `11,000 tx/s` single-core throughput |
+| [`amm/`](amm) | Blood -> sBPF v3 | 693 LOC | Byte-reproducible `16,496`-byte sBPF v3 mainnet constant-product AMM at [`PLafnwrJ…ioFqm`](https://bloodclient.app/explorer/address/PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm) (`6,005` own / `6,215` total CU SPL-to-SPL, `6,011` own / `8,663` total CU SPL-to-T22 via `amm/amm.sh bench`, sha256-verified against mainnet) |
+| [`state/`](state) | Rust + RocksDB | ~43k LOC · 140 tests | Bare-metal `1.25B`-account / `772M`-ATA NVMe state engine (`io_uring`, unprefixed `jemalloc`, 2 MiB THP arenas, `HyperClockCache`, ChaCha20 Prophet leader schedule, **48** native JSON-RPC 2.0 + `/v1/*` methods, live **Yellowstone Dragon's Mouth gRPC** at `https://grpc.bloodclient.app:443`, `CF_PROGRAM_ACCOUNTS` GPAv2 + `CF_MINT_HOLDERS` top-20 indexes, zero-copy `BSHM` v3 reader, Jito + BAM Direct Bundle Ingest, zero-hop `TipFloorOracle`, multiplexed WebSockets) |
+| [`blood-edge/`](blood-edge), [`edge/`](edge), [`deploy/edge/`](deploy/edge) | Rust + TS | ~6.5k LOC · 36 Rust / 15 Worker tests | Standalone regional Push-Edge mirror (`bloodStateSubscribe`, dynamic `accountSubscribe`, 2.5 s post-write consistency bypass, MEV privacy, batch mirror resolution) and concurrent `SIN`/`AMS`/`LON` Jito vs. Prophet/QUIC write-relay, plus optional Cloudflare Anycast Worker and Caddy HTTP/3 + gRPC h2c templates |
+| [`web/`](web) | Next.js 16 / TS | 470 tests | Live Block Verifier (`/verify`), Blood Explorer (`/explorer`), Screener (`/screener`), 0%-fee Swap (`/`), 48-RPC Workbench & Benchmark (`/rpc`), Replay monitor (`/replay`), and Technical Docs (`/docs`) |
 
 GitHub's Linguist does not yet classify `.blood` source files, so the repository language bar reflects Rust and TypeScript only.
 
@@ -59,17 +59,22 @@ All figures below are measured on real mainnet workloads and reproducible agains
 | `getBalance` (hot account) | `0.00–0.05 ms` | 64-shard in-RAM `HotAccountCache` + `HyperClockCache` NVMe backing |
 | `getTokenAccountsByOwner` (mega-whale, 500 token accounts, warm) | `0.14 ms` | `OwnerTokenIndex` + zero-DOM streaming JSON + in-Rust `zstd` |
 | `getTokenAccountsByOwner` (cold 0-token wallet) | `0.05 ms` | RocksDB Bloom filter negative lookup across 772M indexed ATAs |
+| Yellowstone Dragon's Mouth gRPC (`grpc.bloodclient.app:443`) | HTTP/2 TLS (`tonic`) | Live `geyser.Geyser` bidi `Subscribe` + unary `GetSlot`/`Ping`/`GetLatestBlockhash` over `/run/bloodclient/grpc.sock` |
+| `getProgramAccountsV2` & `getTokenLargestAccounts` | RocksDB secondary CFs | `CF_PROGRAM_ACCOUNTS` cursor pagination + `CF_MINT_HOLDERS` O(20) descending seek |
+| `getTipFloor` (`GET /v1/tip-floor`) | `0` external API calls | In-process 30-slot rolling percentiles + EMA from verified on-chain Jito/BAM tips |
 | Prophet ChaCha20 leader schedule | `6 / 6` warm leaders | Zero-RPC epoch leader schedule from P2P snapshot `EpochStakes` + pre-warmed QUIC streams |
-| Indexed mainnet state footprint | `1.25B` accounts · `772M` ATAs | Full snapshot AppendVec ingestion + live BTAP v1/v2 mutation tailing |
+| Indexed mainnet state footprint | `1.25B` accounts · `772M` ATAs | Full snapshot AppendVec ingestion + zero-copy `/dev/shm` `BSHM` v3 SPMC tailing |
 
 ### P2P Verification, Blood sBPF VM & Mainnet AMM (`node/` + `svm/` + `amm/`)
 
 | Subsystem | Measured Result | Notes |
 | --- | --- | --- |
-| Live block verification (`node/`) | `20,000` consecutive blocks without a miss | `216 / 216` exact cluster match (parent, leader, tx count, signature count); `0.28 s` p50 / `0.36 s` p90 after leader timestamp; `~12 MB` RSS |
-| Blood sBPF VM parity (`svm/compare/`) | `16,675 / 16,675` LiteSVM parity | Differential verification across real mainnet transactions, malformed ELFs, and Curve25519/Ristretto syscalls |
+| Live block verification (`node/`) | `20,000` consecutive blocks without a miss | `216 / 216` exact cluster match; 4-thread mid-slot Ed25519 Verify Tiles (`89%` mid-slot pre-verify hit rate live); `GF(2^8)` RS 32+32 FEC |
+| Firedancer `protosol` conformance (`svm/conformance/`) | `62 / 62` golden + `4 / 4` official `.fix` | Bit-for-bit pass across `elf_loader_v1`, `vm_validate_v1`, `vm_interp_v1`, and `syscall_v1` (zero external proto deps) |
+| Blood sBPF VM differential parity (`svm/compare/`) | `16,675 / 16,675` LiteSVM parity | Differential verification across real mainnet transactions, malformed ELFs, and Curve25519/Ristretto syscalls |
 | Blood sBPF VM throughput (`svm/`) | `11,000 tx/s` | Single-core interpreter execution with strict compute-unit metering |
-| Blood AMM mainnet binary (`amm/`) | `16,496` bytes (`16.5 KB`) | Compiled Blood LLVM IR -> Solana sBPF v3 ELF; `6,011` own CU (`8,663` total CU with Token + Token-2022 CPIs), sha256-verifiable against mainnet |
+| Pure-Blood BLS12-381 & Votor (`node/bls12381.blood`) | `3 / 3` RFC 9380 Appendix J.10.1 vectors | Optimal Ate pairing + hash-to-curve + Alpenglow Votor (SIMD-0326) 80% / 60%+60% / Skip cert verifier |
+| Blood AMM mainnet binary (`amm/`) | `16,496` bytes (`16.5 KB`) | Compiled Blood LLVM IR -> Solana sBPF v3 ELF; `6,005` own CU (`6,215` total) SPL->SPL; `6,011` own CU (`8,663` total) SPL->T22 (`amm/amm.sh bench`) |
 
 ## How a Block Enters the Client
 
@@ -117,10 +122,10 @@ Blood targets Linux x86_64/arm64, not Solana sBPF directly. [`amm/build.mjs`](am
 ### Local Test Suites
 
 ```sh
-# Rust Level 3 NVMe state engine (123+ tests)
+# Rust Level 3 NVMe state engine & Yellowstone gRPC (140 tests)
 cargo test --manifest-path state/Cargo.toml
 
-# Rust standalone Push-Edge & regional write-relay (27+ tests)
+# Rust standalone Push-Edge & regional write-relay (36 tests)
 cargo test --manifest-path blood-edge/Cargo.toml
 
 # Cloudflare Anycast Edge Worker (15 tests, zero npm install required on Node 24)
@@ -132,22 +137,28 @@ node web/src/lib/docs/check.mjs
 (cd web && npx next typegen && npx tsc --noEmit)
 npm --prefix web test
 
-# Blood P2P node verifier (166+ tests, requires Blood 0.0.23)
+# Blood P2P node verifier, GF(2^8) RS FEC, Verify Tiles & BLS12-381 Votor (186 tests, requires Blood 0.0.23)
 bash node/blood.sh test
 
-# Blood sBPF VM & runtime (128+ tests, requires Blood 0.0.23)
+# Blood sBPF VM, 2026 crypto syscalls, precompiles & runtime (153 tests, requires Blood 0.0.23)
 bash svm/blood.sh test
 
-# Blood AMM formulas + in-memory Solana program tests (requires Blood 0.0.23 + Solana LLVM)
+# Firedancer protosol conformance harness (62/62 golden vectors + .fix loader tests)
+node svm/conformance/runner.mjs
+node --test svm/conformance/conformance.test.mjs
+
+# Blood AMM formulas, CU benchmark & in-memory Solana program tests (requires Blood 0.0.23 + Solana LLVM)
 npm run amm test
+bash amm/amm.sh bench
 
 # Reproduce and sha256-verify mainnet AMM bytecode
 RPC_URL=https://rpc.bloodclient.app npm run amm verify
 ```
 
-### Differential Parity Harness (`svm/compare/`)
+### Firedancer Protosol & Differential Parity Harnesses (`svm/conformance/` + `svm/compare/`)
 
-`svm/compare/` contains the LiteSVM differential fuzzing and parity harness used to validate Blood SVM against Agave/LiteSVM across sBPF v0–v3 ELF parsing (`elfs.mjs`), instruction semantics (`fuzz.mjs`), Curve25519/Ristretto syscalls (`curves.mjs`), and `16,675` real mainnet transactions (`real.mjs`, `tool.blood`, `tool.sh`).
+- [`svm/conformance/`](svm/conformance) implements a zero-dependency Firedancer `protosol` protobuf fixture harness (`sol_compat_elf_loader_v1`, `sol_compat_vm_validate_v1`, `sol_compat_vm_interp_v1`, `sol_compat_syscall_v1`) scoring **62 / 62** golden vectors and **4 / 4** official `firedancer-io/test-vectors` `.fix` fixtures bit-for-bit, with live `--dir <path>` loading for arbitrary `.fix` corpora.
+- [`svm/compare/`](svm/compare) contains the LiteSVM differential fuzzing and parity harness validating Blood SVM against Agave/LiteSVM across sBPF v0–v3 ELF parsing (`elfs.mjs`), instruction semantics (`fuzz.mjs`), Curve25519/Ristretto syscalls (`curves.mjs`), and `16,675` real mainnet transactions (`real.mjs`, `tool.blood`, `tool.sh`).
 
 ### Docker & Unified CLI (`Dockerfile` + `scripts/bloodclient-cli.sh`)
 
@@ -188,16 +199,16 @@ npm run play
 
 ## Current Scope & Active Roadmap
 
-Blood Client is live in production for independent block verification, NVMe-backed JSON-RPC 2.0 / WebSocket serving, DEX execution replay, and direct QUIC / Jito transaction submission. It is **not** yet a full voting validator.
+Blood Client is live in production for independent block verification, 48-method NVMe JSON-RPC 2.0, Yellowstone Dragon's Mouth gRPC (`https://grpc.bloodclient.app:443`), WebSocket streaming, DEX execution replay, and direct QUIC / Jito / BAM transaction submission. It is **not** yet a live mainnet voting validator.
 
-### Active Milestones
+### Milestone Status
 
-| Area | Current State | Active Work |
+| Area | Current State | Remaining Work |
 | --- | --- | --- |
-| **Firedancer `test-vectors` conformance** | `16,675 / 16,675` LiteSVM differential parity in `svm/compare/` | Wiring full Firedancer protobuf `test-vectors` conformance suites across ELF loading, VM execution, syscalls, and transaction fixtures |
-| **Turbine TVU + Reed-Solomon FEC** | Windowed repair ingress across 400 scored peers (`~280 ms` p50) | Native stake-weighted Turbine push receiver and Reed-Solomon coding-shred FEC recovery to eliminate repair round-trips |
-| **Yellowstone gRPC (Geyser)** | Native multiplexed WebSockets (`bloodStateSubscribe`, `accountSubscribe`, `slotSubscribe`, `signatureSubscribe`, `logsSubscribe`) + BTAP v2 early shred stream | Yellowstone-compatible gRPC subscription server backed directly by `state/` |
-| **Full-Chain Replay & Alpenglow BLS Finality** | Partial DEX + account-mutation replay with SIMD-0215 BLAKE3 `AccountsLtHash` primitives in `svm/` | Full vote and non-vote BankHash / `AccountsLtHash` state-root verification on every slot, stake-weighted fork choice, and Alpenglow BLS finality certificate verification |
+| **Firedancer `test-vectors` conformance** | **Shipped:** `62 / 62` golden + `4 / 4` official `.fix` bit-for-bit in `svm/conformance/`, plus `16,675 / 16,675` LiteSVM parity in `svm/compare/` | Expanding automated nightly runs across full upstream `firedancer-io/test-vectors` archive |
+| **Turbine TVU, RS FEC & Verify Tiles** | **Shipped live:** Native `SOCKET_TVU` (`TVU_PORT=8002`), pure-Blood `GF(2^8)` RS 32+32 FEC, 4-thread mid-slot Verify Tiles (`89%` mid-slot hit rate), and `/dev/shm` `BSHM` v3 ring | Multi-layer stake-weighted Turbine retransmit participation |
+| **Yellowstone gRPC, GPAv2 & Jito BAM** | **Shipped live:** `https://grpc.bloodclient.app:443` (`tonic`/`prost`), `CF_PROGRAM_ACCOUNTS` GPAv2, `CF_MINT_HOLDERS` top-20, Jito BAM DBI, and zero-hop `TipFloorOracle` | Additional Geyser transaction-status & entry filter modes |
+| **Full-Chain Replay & Alpenglow Votor** | **Primitives shipped:** 2026 crypto syscalls (`secp256k1_recover`, `poseidon`, `alt_bn128`), native precompiles (`Ed25519`, `Secp256k1`, `Secp256r1`), `BPFLoaderUpgradeable`, SIMD-0215 `AccountsLtHash`, pure-Blood BLS12-381 (RFC 9380 J.10.1), and Votor cert verifier | Continuous full-slot BankHash / `AccountsLtHash` state-root matching and live mainnet Tower/Votor voting |
 
 ### Known Limitations & Security Notes
 

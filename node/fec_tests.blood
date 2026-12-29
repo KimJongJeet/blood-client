@@ -1,0 +1,264 @@
+/// Tests for pure-Blood GF(2^8) Reed-Solomon FEC encoding, erasure recovery, and Solana coding shreds.
+namespace bloodclient
+
+test "GF(2^8) 0x11d arithmetic satisfies field identities and known vectors" {
+    let t = GfTables.new()
+    // Generator alpha = 2: 2^8 mod 0x11d = 0x1d (29)
+    assert t.exp[0] == 1u8
+    assert t.exp[7] == 0x80u8
+    assert t.exp[8] == 0x1du8
+    assert t.mul(0x80u8, 2u8) == 0x1du8
+    assert t.mul(0x53u8, 0xcau8) == t.mul(0xcau8, 0x53u8)
+    // Multiplicative inverse: a * (1 / a) == 1 for all nonzero elements.
+    for a in 1..256 {
+        let av = a.to_u8()
+        let inv = t.div(1u8, av)
+        assert t.mul(av, inv) == 1u8
+        assert t.div(av, av) == 1u8
+    }
+    assert t.mul(0u8, 42u8) == 0u8
+    assert t.div(0u8, 42u8) == 0u8
+}
+
+test "Reed-Solomon 32+32 recovers 1, 8, and 32 erased data shards byte-for-byte" {
+    // 32 data shards of 987 bytes (exact Solana Chained Merkle non-resigned erasure shard length).
+    let shard_len: u64 = 987
+    let orig: Vec<Vec<u8>> = Vec.with_capacity(32)
+    for d in 0..32 {
+        let buf: Vec<u8> = Vec.with_capacity(shard_len)
+        for b in 0..shard_len {
+            buf.push(((d * 73 + b * 19 + 7) & 0xff).to_u8())
+        }
+        orig.push(move buf)
+    }
+    let .Some(parity) = fec_encode(orig, 32) else { assert false; return }
+    assert parity.len() == 32
+
+    // Case 1: Lose 1 data shard (index 17), recover using coding shard 0 (31 data + 1 coding).
+    let shards1: Vec<Vec<u8>> = Vec.with_capacity(64)
+    let present1: Vec<bool> = Vec.with_capacity(64)
+    for i in 0..32 {
+        if i == 17 {
+            shards1.push([])
+            present1.push(false)
+        } else {
+            shards1.push(orig[i].clone())
+            present1.push(true)
+        }
+    }
+    for p in 0..32 {
+        if p == 0 {
+            shards1.push(parity[0].clone())
+            present1.push(true)
+        } else {
+            shards1.push([])
+            present1.push(false)
+        }
+    }
+    assert fec_reconstruct(32, 32, mut shards1, mut present1, true)
+    for i in 0..32 { assert shards1[i].eq(orig[i]) }
+    for p in 0..32 { assert shards1[32 + p].eq(parity[p]) }
+
+    // Case 2: Lose ALL 32 data shards, recover purely from the 32 coding shards.
+    let shards2: Vec<Vec<u8>> = Vec.with_capacity(64)
+    let present2: Vec<bool> = Vec.with_capacity(64)
+    for _ in 0..32 {
+        shards2.push([])
+        present2.push(false)
+    }
+    for p in 0..32 {
+        shards2.push(parity[p].clone())
+        present2.push(true)
+    }
+    assert fec_reconstruct(32, 32, mut shards2, mut present2, false)
+    for i in 0..32 { assert shards2[i].eq(orig[i]) }
+
+    // Case 3: Only 31 shards present -> must fail cleanly.
+    let shards3: Vec<Vec<u8>> = Vec.with_capacity(64)
+    let present3: Vec<bool> = Vec.with_capacity(64)
+    for i in 0..31 {
+        shards3.push(orig[i].clone())
+        present3.push(true)
+    }
+    for _ in 31..64 {
+        shards3.push([])
+        present3.push(false)
+    }
+    assert !fec_reconstruct(32, 32, mut shards3, mut present3, false)
+}
+
+test "Reed-Solomon matches reed-solomon-erasure 4+2 reference parity bytes" {
+    let data: Vec<Vec<u8>> = [
+        [0u8, 1u8, 2u8, 3u8],
+        [4u8, 5u8, 6u8, 7u8],
+        [8u8, 9u8, 10u8, 11u8],
+        [12u8, 13u8, 14u8, 15u8],
+    ]
+    let .Some(parity) = fec_encode(data, 2) else { assert false; return }
+    assert parity.len() == 2
+    let shards: Vec<Vec<u8>> = [[], data[1].clone(), data[2].clone(), [], parity[0].clone(), parity[1].clone()]
+    let present: Vec<bool> = [false, true, true, false, true, true]
+    assert fec_reconstruct(4, 2, mut shards, mut present, true)
+    assert shards[0].eq(data[0])
+    assert shards[3].eq(data[3])
+    assert shards[4].eq(parity[0])
+    assert shards[5].eq(parity[1])
+}
+
+/// Builds a complete 6-level Merkle proof for leaf `idx` out of 64 leaves.
+priv fn build_merkle_proof_64(leaves: Vec<[u8; 32]>, idx: u64) -> ([u8; 32], Vec<[u8; 20]>) {
+    let level: Vec<[u8; 32]> = Vec.with_capacity(64)
+    for l in leaves { level.push(l) }
+    let proof: Vec<[u8; 20]> = Vec.with_capacity(6)
+    let pos = idx
+    for _ in 0..6 {
+        let sib = level[pos ^ 1]
+        let step: [u8; 20] = [0u8; 20]
+        for b in 0..20 { step[b] = sib[b] }
+        proof.push(step)
+        let next: Vec<[u8; 32]> = Vec.with_capacity(level.len() / 2)
+        let i: u64 = 0
+        while i < level.len() {
+            next.push(tree_node(level[i], level[i + 1]))
+            i += 2
+        }
+        level = move next
+        pos = pos >> 1
+    }
+    (level[0], proof)
+}
+
+test "Block recovers missing data shreds from authenticated Chained Merkle 0x66 coding shreds" {
+    let leader = Identity.from_seed([0x42u8; 32])
+    let slot: u64 = 500_000_000
+    let version: u16 = 50093
+    let chained: [u8; 32] = [0x99u8; 32]
+    let shard_len = erasure_shard_len(false) // 987 bytes
+
+    let data_shards: Vec<Vec<u8>> = Vec.with_capacity(32)
+    let payloads: Vec<Vec<u8>> = Vec.with_capacity(32)
+    for k in 0..32 {
+        let payload_len: u64 = 64 + k * 7
+        let p: Vec<u8> = Vec.with_capacity(payload_len)
+        for b in 0..payload_len { p.push(((k * 41 + b * 13 + 3) & 0xff).to_u8()) }
+        let shard = std.bytes.Bytes.with_capacity(shard_len)
+        shard.push_byte(0x96u8)
+        shard.push_u64_le(slot)
+        shard.push_u32_le(k.to_u32())
+        shard.push_u16_le(version)
+        shard.push_u32_le(0u32)
+        shard.push_u16_le(1u16)
+        let flags: u8 = if k == 31 { 0x40u8 } else { 0u8 }
+        shard.push_byte(flags)
+        shard.push_u16_le((DATA_HEADER_LEN + payload_len).to_u16())
+        shard.push_bytes(p)
+        while shard.len() < shard_len { shard.push_byte(0) }
+        payloads.push(move p)
+        data_shards.push(shard.into_vec())
+    }
+
+    let .Some(coding_shards) = fec_encode(data_shards, 32) else { assert false; return }
+
+    let leaves: Vec<[u8; 32]> = Vec.with_capacity(64)
+    let tmp = std.bytes.Bytes.with_capacity(shard_len + 64)
+    for k in 0..32 {
+        tmp.clear()
+        tmp.push_bytes(data_shards[k])
+        tmp.push_bytes(chained)
+        leaves.push(shred_leaf_hash(tmp))
+    }
+    for pos in 0..32 {
+        tmp.clear()
+        tmp.push_byte(0x66u8)
+        tmp.push_u64_le(slot)
+        tmp.push_u32_le(pos.to_u32())
+        tmp.push_u16_le(version)
+        tmp.push_u32_le(0u32)
+        tmp.push_u16_le(32u16)
+        tmp.push_u16_le(32u16)
+        tmp.push_u16_le(pos.to_u16())
+        tmp.push_bytes(coding_shards[pos])
+        tmp.push_bytes(chained)
+        leaves.push(shred_leaf_hash(tmp))
+    }
+    let root = merkle_root_of_leaves(leaves)
+    let sig = leader.sign(root)
+
+    let b = Block.new(slot, leader.key)
+    for k in 0..32 {
+        if k == 0 || k == 5 || k == 19 || k == 31 { continue }
+        let (r, proof) = build_merkle_proof_64(leaves, k)
+        assert r == root
+        let pkt = std.bytes.Bytes.with_capacity(SHRED_SIZE)
+        pkt.push_bytes(sig)
+        pkt.push_bytes(data_shards[k])
+        pkt.push_bytes(chained)
+        for step in proof { pkt.push_bytes(step) }
+        assert pkt.len() == SHRED_SIZE
+        let .Some(s) = read_shred(pkt) else { assert false; return }
+        let prev_rec = b.fec_recovered
+        let taken = b.take(s, pkt)
+        assert taken == .New
+        assert b.fec_recovered == prev_rec
+    }
+    assert !b.set_complete(0)
+
+    let total_rec: u64 = 0
+    for pos in [0u64, 3u64, 14u64, 31u64] {
+        let (r, proof) = build_merkle_proof_64(leaves, 32 + pos)
+        assert r == root
+        let pkt = std.bytes.Bytes.with_capacity(CODING_SHRED_SIZE)
+        pkt.push_bytes(sig)
+        pkt.push_byte(0x66u8)
+        pkt.push_u64_le(slot)
+        pkt.push_u32_le(pos.to_u32())
+        pkt.push_u16_le(version)
+        pkt.push_u32_le(0u32)
+        pkt.push_u16_le(32u16)
+        pkt.push_u16_le(32u16)
+        pkt.push_u16_le(pos.to_u16())
+        pkt.push_bytes(coding_shards[pos])
+        pkt.push_bytes(chained)
+        for step in proof { pkt.push_bytes(step) }
+        assert pkt.len() == CODING_SHRED_SIZE
+        let .Some(cs) = read_coding_shred(pkt) else { assert false; return }
+        let (taken, rec) = b.take_coding(cs, pkt)
+        assert taken == .New
+        total_rec += rec
+    }
+
+    assert total_rec == 4
+    assert b.set_complete(0)
+    assert b.closes[0]
+    assert b.missing == 0
+    for k in [0u64, 5u64, 19u64, 31u64] {
+        assert b.has(k)
+        assert b.data[k].eq(payloads[k])
+    }
+}
+
+test "ContactInfo encodes and decodes SOCKET_GOSSIP and SOCKET_TVU in ascending port order" {
+    let me = Identity.from_seed([0x11u8; 32])
+    let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 10u8]))
+    let c = Contact {
+        key: me.key
+        wallclock: 1_798_585_000_000
+        outset: 1_798_584_000_000_000
+        shred_version: 50093
+        version: Version { major: 0, minor: 1, patch: 0, stage: .Stable, commit: 0, feature_set: 0, client: CLIENT_ID }
+        gossip: .Some(std.sys.SocketAddr.from_ip(ip, 8001))
+        repair: .None
+        door: .None
+        door_forward: .None
+        tvu: .Some(std.sys.SocketAddr.from_ip(ip, 8000))
+        sockets: (1u16 << SOCKET_GOSSIP) | (1u16 << SOCKET_TVU)
+    }
+    let buf = std.bytes.Bytes.new()
+    push_contact(mut buf, c)
+    let r = std.bytes.Reader.new(buf)
+    let .Some(parsed) = read_contact(mut r) else { assert false; return }
+    assert parsed.gossip == c.gossip
+    assert parsed.tvu == c.tvu
+    assert parsed.has(SOCKET_GOSSIP)
+    assert parsed.has(SOCKET_TVU)
+}

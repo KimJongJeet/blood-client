@@ -83,10 +83,7 @@ pub fn pong_hash(token: [u8; 32]) -> [u8; 32] {
   },
   climb: {
     file: "shred.blood",
-    text: raw`    let leaf = std.crypto.Sha256.new()
-    leaf.update(b"\x00SOLANA_MERKLE_SHREDS_LEAF")
-    leaf.update(bytes[SEAL..proof])
-    let root = leaf.finish()
+    text: raw`    let root = shred_leaf_hash(bytes[SEAL..proof])
     for step in 0..STEPS {
         let at = proof + step * STEP
         let other = bytes[at..at + STEP]

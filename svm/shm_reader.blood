@@ -1,0 +1,126 @@
+/// Zero-copy `/dev/shm` `BSHM` v3 seqlock reader for `blood-svm` matching `node/shm_ring.blood`.
+/// Consumes `BTAP` v1/v2 frames directly out of shared RAM with zero kernel socket copies.
+namespace svm
+
+pub const BSHM_MAGIC: u32 = 0x4d48_5342u32
+pub const BSHM_VERSION: u32 = 3u32
+pub const BSHM_HEADER_BYTES: u64 = 64
+pub const BSHM_MCACHE_ENTRIES: u64 = 256
+pub const BSHM_MCACHE_MASK: u64 = 255
+pub const BSHM_MCACHE_ENTRY_BYTES: u64 = 64
+pub const BSHM_MCACHE_OFFSET: u64 = 64
+pub const BSHM_DCACHE_OFFSET: u64 = BSHM_HEADER_BYTES + BSHM_MCACHE_ENTRIES * BSHM_MCACHE_ENTRY_BYTES
+
+/// One decoded frame read atomically from the `/dev/shm` `BSHM` v3 ring.
+pub struct ShmFrame {
+    seq: u64
+    frame_type: u32
+    slot: u64
+    written_ns: u64
+    bytes: Vec<u8>
+}
+
+/// Linear read-only handle to a `BSHM` v3 ring mapped via `std.SharedReadMap`.
+pub linear struct ShmReader {
+    map: std.SharedReadMap
+    dcache_size: u64
+    writer_epoch: u64
+    next_seq: u64
+    overruns: u64
+}
+
+/// Opens an existing `BSHM` v3 ring file read-only via `std.sys.Fs.mmap_shm_ro_fd`.
+pub fn ShmReader.open(path: str) -> Option<ShmReader> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .Read)) {
+        .Ok(f) => move f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let map = match (try std.sys.Fs.mmap_shm_ro_fd(fd)) {
+        .Ok(m) => move m,
+        .Err(_) => return .None,
+    }
+    if map.len() < BSHM_DCACHE_OFFSET {
+        let _ = try map.close()
+        return .None
+    }
+    if map.load_u32_le(0) != BSHM_MAGIC || map.load_u32_le(4) != BSHM_VERSION {
+        let _ = try map.close()
+        return .None
+    }
+    let mcache_entries = map.load_u32_le(8).to_u64()
+    let dcache_size = map.load_u32_le(12).to_u64()
+    if mcache_entries != BSHM_MCACHE_ENTRIES || BSHM_DCACHE_OFFSET + dcache_size > map.len() {
+        let _ = try map.close()
+        return .None
+    }
+    let write_seq = map.load_u64_le(16)
+    let writer_epoch = map.load_u64_le(32)
+    .Some(ShmReader { map: move map, dcache_size, writer_epoch, next_seq: write_seq, overruns: 0 })
+}
+
+/// Creates a `ShmReader` starting at `start_seq` over an already-mapped `SharedReadMap` (tests).
+pub fn ShmReader.from_map(move map: std.SharedReadMap, start_seq: u64) -> Option<ShmReader> {
+    if map.len() < BSHM_DCACHE_OFFSET {
+        let _ = try map.close()
+        return .None
+    }
+    if map.load_u32_le(0) != BSHM_MAGIC || map.load_u32_le(4) != BSHM_VERSION {
+        let _ = try map.close()
+        return .None
+    }
+    let dcache_size = map.load_u32_le(12).to_u64()
+    if BSHM_DCACHE_OFFSET + dcache_size > map.len() {
+        let _ = try map.close()
+        return .None
+    }
+    let writer_epoch = map.load_u64_le(32)
+    .Some(ShmReader { map: move map, dcache_size, writer_epoch, next_seq: start_seq, overruns: 0 })
+}
+
+/// Non-blocking seqlock read of the next available frame from the shared-memory ring.
+/// Handles node restart (`writer_epoch` change) and slow-consumer ring overrun cleanly.
+pub fn ShmReader.try_next(mut r: ShmReader) -> Option<ShmFrame> {
+    let epoch = r.map.load_u64_le(32)
+    let write_seq = r.map.load_u64_le(16)
+    if epoch != r.writer_epoch {
+        r.writer_epoch = epoch
+        r.next_seq = write_seq
+        return .None
+    }
+    if r.next_seq >= write_seq { return .None }
+    if write_seq - r.next_seq > BSHM_MCACHE_ENTRIES {
+        r.overruns += write_seq - r.next_seq - BSHM_MCACHE_ENTRIES
+        r.next_seq = write_seq - BSHM_MCACHE_ENTRIES
+    }
+    let seq = r.next_seq
+    let moff = BSHM_MCACHE_OFFSET + (seq & BSHM_MCACHE_MASK) * BSHM_MCACHE_ENTRY_BYTES
+    let want_lock = seq * 2 + 2
+    let s1 = r.map.load_u64_le(moff)
+    if s1 != want_lock { return .None }
+    let frame_type = r.map.load_u32_le(moff + 8)
+    let frame_len = r.map.load_u32_le(moff + 12).to_u64()
+    let dcache_off = r.map.load_u64_le(moff + 16)
+    let slot = r.map.load_u64_le(moff + 24)
+    let written_ns = r.map.load_u64_le(moff + 32)
+    if frame_len == 0 || dcache_off + frame_len > r.dcache_size { return .None }
+
+    let bytes: Vec<u8> = Vec.with_capacity(frame_len)
+    for _ in 0..frame_len { bytes.push(0) }
+    if r.map.copy_out(BSHM_DCACHE_OFFSET + dcache_off, mut bytes) != frame_len { return .None }
+
+    let s2 = r.map.load_u64_le(moff)
+    if s2 != want_lock {
+        // Writer lapped this slot mid-read; jump cleanly to current tail.
+        r.overruns += 1
+        r.next_seq = r.map.load_u64_le(16)
+        return .None
+    }
+    r.next_seq = seq + 1
+    .Some(ShmFrame { seq, frame_type, slot, written_ns, bytes: move bytes })
+}
+
+pub fn ShmReader.close(move r: ShmReader) {
+    let ShmReader { map, .. } = move r
+    let _ = try map.close()
+}

@@ -1,9 +1,12 @@
-/// Data shreds: the signed pieces a block travels in. Thirty-two of them share one signature, and a
-/// hash tree shows that each one belongs to it.
+/// Data and coding shreds: the signed pieces a block travels in. Thirty-two data shreds and
+/// thirty-two Reed-Solomon coding shreds share one Merkle root and leader signature (an FEC set).
 namespace bloodclient
 
 /// The size of a data shred, full or not.
 pub const SHRED_SIZE: u64 = 1203
+
+/// The size of a coding (parity) shred on the Solana wire.
+pub const CODING_SHRED_SIZE: u64 = 1228
 
 /// How many data shreds share one signature. Solana calls the group an FEC set.
 pub const SET_SIZE: u64 = 32
@@ -11,10 +14,37 @@ pub const SET_SIZE: u64 = 32
 /// The most data shreds Solana lets a block have.
 pub const SHREDS_MAX: u64 = 32768
 
+pub const SEAL_LEN: u64 = 64
+pub const DATA_HEADER_LEN: u64 = 88
+pub const CODING_HEADER_LEN: u64 = 89
+
 priv const SEAL: u64 = 64
 priv const DATA_AT: u64 = 88
 priv const STEPS: u64 = 6
 priv const STEP: u64 = 20
+
+/// Proof offset of a Chained Merkle data shred (`0x96` non-resigned -> 1083, `0xb6` resigned -> 1019).
+pub fn data_shred_proof_offset(variant: u8) -> Option<u64> {
+    match variant {
+        0x96 => .Some(1083),
+        0xb6 => .Some(1019),
+        _ => .None,
+    }
+}
+
+/// Proof offset of a Chained Merkle coding shred (`0x66` non-resigned -> 1108, `0x76` resigned -> 1044).
+pub fn coding_shred_proof_offset(variant: u8) -> Option<u64> {
+    match variant {
+        0x66 => .Some(1108),
+        0x76 => .Some(1044),
+        _ => .None,
+    }
+}
+
+/// Erasure shard payload byte length (`987` for non-resigned, `923` for resigned).
+pub fn erasure_shard_len(resigned: bool) -> u64 {
+    if resigned { 923 } else { 987 }
+}
 
 /// One data shred. `root` is what its bytes and its proof lead to: the hash its leader signed.
 /// `chained` is the root of the set before.
@@ -27,8 +57,50 @@ pub struct Shred {
     ends_part: bool
     ends_block: bool
     end: u64
+    resigned: bool
     chained: [u8; 32]
     root: [u8; 32]
+}
+
+/// One Reed-Solomon coding (parity) shred authenticated by its Merkle proof.
+pub struct CodingShred {
+    slot: u64
+    index: u64
+    version: u16
+    fec_set_index: u64
+    num_data: u64
+    num_coding: u64
+    position: u64
+    resigned: bool
+    proof_off: u64
+    chained: [u8; 32]
+    root: [u8; 32]
+}
+
+/// Computes the Merkle leaf hash of a shred slice (`bytes[64..proof]`).
+pub fn shred_leaf_hash(payload: [u8]) -> [u8; 32] {
+    let leaf = std.crypto.Sha256.new()
+    leaf.update(b"\x00SOLANA_MERKLE_SHREDS_LEAF")
+    leaf.update(payload)
+    leaf.finish()
+}
+
+/// Computes the Merkle root over all `leaves` (typically 64 leaves = 32 data + 32 coding).
+/// Matches Solana's `make_merkle_tree` where an odd trailing leaf is paired with itself.
+pub fn merkle_root_of_leaves(leaves: Vec<[u8; 32]>) -> [u8; 32] {
+    if leaves.is_empty() { return [0; 32] }
+    let level: Vec<[u8; 32]> = Vec.with_capacity(leaves.len())
+    for l in leaves { level.push(l) }
+    while level.len() > 1 {
+        let above: Vec<[u8; 32]> = Vec.with_capacity(level.len() / 2 + 1)
+        let i: u64 = 0
+        while i < level.len() {
+            above.push(tree_node(level[i], if i + 1 < level.len() { level[i + 1] } else { level[i] }))
+            i += 2
+        }
+        level = move above
+    }
+    level[0]
 }
 
 /// Reads a data shred and follows its proof. Refuses the shapes a validator throws away.
@@ -36,11 +108,9 @@ pub fn read_shred(bytes: [u8]) -> Option<Shred> {
     if bytes.len() != SHRED_SIZE { return .None }
     // Two kinds are left on the network. The second ends in the signature of whoever passed it on,
     // which the tree does not cover.
-    let proof: u64 = match bytes[SEAL] {
-        0x96 => 1083,
-        0xb6 => 1019,
-        _ => return .None,
-    }
+    let variant = bytes[SEAL]
+    let proof = data_shred_proof_offset(variant)?
+    let resigned = variant == 0xb6
     let slot = std.bytes.load_u64_le(bytes, 65)
     let index = std.bytes.load_u32_le(bytes, 73).to_u64()
     let set = std.bytes.load_u32_le(bytes, 79).to_u64()
@@ -54,10 +124,7 @@ pub fn read_shred(bytes: [u8]) -> Option<Shred> {
     if end < DATA_AT || end > proof - 32 { return .None }
     if ends_part && place != SET_SIZE - 1 { return .None }
     if ends_block && !ends_part { return .None }
-    let leaf = std.crypto.Sha256.new()
-    leaf.update(b"\x00SOLANA_MERKLE_SHREDS_LEAF")
-    leaf.update(bytes[SEAL..proof])
-    let root = leaf.finish()
+    let root = shred_leaf_hash(bytes[SEAL..proof])
     for step in 0..STEPS {
         let at = proof + step * STEP
         let other = bytes[at..at + STEP]
@@ -71,7 +138,92 @@ pub fn read_shred(bytes: [u8]) -> Option<Shred> {
         ends_part
         ends_block
         end
+        resigned
         chained: key_of(bytes[proof - 32..proof])
+        root
+    })
+}
+
+/// Parses an RS-recovered data shred header (`bytes[64..proof]`, with `root` already verified
+/// via the full 64-leaf FEC Merkle tree against the leader's signature).
+pub fn read_recovered_data_shred(
+    bytes: [u8],
+    expected_slot: u64,
+    expected_index: u64,
+    expected_version: u16,
+    resigned: bool,
+    chained: [u8; 32],
+    root: [u8; 32],
+) -> Option<Shred> {
+    let want_variant: u8 = if resigned { 0xb6 } else { 0x96 }
+    let proof = data_shred_proof_offset(want_variant)?
+    let shard_len = proof - 32 - SEAL
+    if bytes.len() != shard_len { return .None }
+    if bytes[0] != want_variant { return .None }
+    let slot = std.bytes.load_u64_le(bytes, 1)
+    let index = std.bytes.load_u32_le(bytes, 9).to_u64()
+    let version = std.bytes.load_u16_le(bytes, 13)
+    let set = std.bytes.load_u32_le(bytes, 15).to_u64()
+    let back = std.bytes.load_u16_le(bytes, 19).to_u64()
+    let ends_part = (bytes[21] & 0x40) != 0
+    let ends_block = (bytes[21] & 0x80) != 0
+    let end = std.bytes.load_u16_le(bytes, 22).to_u64()
+    let place = index % SET_SIZE
+    if slot != expected_slot || index != expected_index || version != expected_version { return .None }
+    if index >= SHREDS_MAX || set != index - place { return .None }
+    if back == 0 || back > slot { return .None }
+    if end < DATA_AT || end > proof - 32 { return .None }
+    if ends_part && place != SET_SIZE - 1 { return .None }
+    if ends_block && !ends_part { return .None }
+    .Some(Shred {
+        slot
+        parent: slot - back
+        index
+        version
+        ends_part
+        ends_block
+        end
+        resigned
+        chained
+        root
+    })
+}
+
+/// Reads a Chained Merkle coding shred (`0x66` / `0x76`, 1228 bytes) and verifies its 6-level
+/// Merkle proof at leaf index `num_data + position`.
+pub fn read_coding_shred(bytes: [u8]) -> Option<CodingShred> {
+    if bytes.len() != CODING_SHRED_SIZE { return .None }
+    let variant = bytes[SEAL]
+    let proof_off = coding_shred_proof_offset(variant)?
+    let resigned = variant == 0x76
+    let slot = std.bytes.load_u64_le(bytes, 65)
+    let index = std.bytes.load_u32_le(bytes, 73).to_u64()
+    let version = std.bytes.load_u16_le(bytes, 77)
+    let fec_set_index = std.bytes.load_u32_le(bytes, 79).to_u64()
+    let num_data = std.bytes.load_u16_le(bytes, 83).to_u64()
+    let num_coding = std.bytes.load_u16_le(bytes, 85).to_u64()
+    let position = std.bytes.load_u16_le(bytes, 87).to_u64()
+    if num_data != SET_SIZE || num_coding == 0 || num_coding > FEC_MAX_CODING { return .None }
+    if position >= num_coding || fec_set_index >= SHREDS_MAX || (fec_set_index % SET_SIZE) != 0 { return .None }
+    if num_data + num_coding > FEC_MAX_TOTAL { return .None }
+    let tree_index = num_data + position
+    let root = shred_leaf_hash(bytes[SEAL..proof_off])
+    for step in 0..STEPS {
+        let at = proof_off + step * STEP
+        let other = bytes[at..at + STEP]
+        root = if (tree_index >> step) & 1 == 0 { tree_node(root, other) } else { tree_node(other, root) }
+    }
+    .Some(CodingShred {
+        slot
+        index
+        version
+        fec_set_index
+        num_data
+        num_coding
+        position
+        resigned
+        proof_off
+        chained: key_of(bytes[proof_off - 32..proof_off])
         root
     })
 }

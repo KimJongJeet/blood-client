@@ -83,6 +83,8 @@ pub struct Tap {
     clients: u64
     /// Active opt-in BTAP v2 (`?early=1`) reader count, kept synchronized by `Desk`.
     early_clients: u64
+    /// Whether a zero-copy `/dev/shm` `BSHM` v3 ring writer is active alongside TCP `/tap`.
+    shm_active: bool
     /// The last passed block and its slot; released once a subsequent block builds on it.
     held: Option<(u64, std.bytes.Bytes)>
     /// Confirmed `BTAP` v1 frames awaiting fan-out by `Desk.tell_tap`.
@@ -102,6 +104,7 @@ pub fn Tap.new() -> Tap {
     Tap {
         clients: 0
         early_clients: 0
+        shm_active: false
         held: .None
         ready: []
         early_ready: []
@@ -113,32 +116,38 @@ pub fn Tap.new() -> Tap {
     }
 }
 
+/// Whether any confirmed BTAP consumer (TCP `/tap` or `/dev/shm` ring) is active.
+pub fn Tap.has_consumer(t: Tap) -> bool { t.clients > 0 || t.shm_active }
+
+/// Whether any BTAP v2 early consumer (`GET /tap?early=1` or `/dev/shm` ring) is active.
+pub fn Tap.has_early_consumer(t: Tap) -> bool { t.early_clients > 0 || t.shm_active }
+
 /// Synchronizes total and opt-in `?early=1` reader counts from `Desk`, dropping unneeded buffers immediately.
 pub fn Tap.sync_clients(mut t: Tap, total: u64, early: u64) {
     t.clients = total
     t.early_clients = early
-    if total == 0 {
+    if !t.has_consumer() {
         t.held = .None
         t.ready.clear()
     }
-    if early == 0 {
+    if !t.has_early_consumer() {
         t.early_ready.clear()
     }
 }
 
-/// Enqueues a BTAP v2 `EARLY_SLOT` (`type = 2`) frame when at least one `?early=1` reader is connected.
-/// Zero allocation when `t.early_clients == 0`.
+/// Enqueues a BTAP v2 `EARLY_SLOT` (`type = 2`) frame when at least one `?early=1` or `/dev/shm` consumer is active.
+/// Zero allocation when no early consumer is active.
 pub fn Tap.emit_early_slot(mut t: Tap, slot: u64, parent_slot: u64) {
-    if t.early_clients == 0 { return }
+    if !t.has_early_consumer() { return }
     if t.early_ready.len() >= TAP_EARLY_READY_MAX { let _ = t.early_ready.try_remove(0) }
     t.early_ready.push(tap_early_slot_frame(slot, parent_slot))
     t.early_slots += 1
 }
 
-/// Enqueues a BTAP v2 `EARLY_BATCH` (`type = 3`) frame when at least one `?early=1` reader is connected
-/// and `txs` is non-empty. Zero allocation when `t.early_clients == 0`.
+/// Enqueues a BTAP v2 `EARLY_BATCH` (`type = 3`) frame when at least one `?early=1` or `/dev/shm` consumer is active
+/// and `txs` is non-empty. Zero allocation when no early consumer is active.
 pub fn Tap.emit_early_batch(mut t: Tap, slot: u64, parent_slot: u64, set_idx: u32, txs: Vec<Vec<u8>>) {
-    if t.early_clients == 0 || txs.is_empty() { return }
+    if !t.has_early_consumer() || txs.is_empty() { return }
     if t.early_ready.len() >= TAP_EARLY_READY_MAX { let _ = t.early_ready.try_remove(0) }
     t.early_ready.push(tap_early_batch_frame(slot, parent_slot, set_idx, txs))
     t.early_batches += 1
@@ -154,7 +163,7 @@ pub fn Tap.emit_early_batch(mut t: Tap, slot: u64, parent_slot: u64, set_idx: u3
 /// `Tap.confirm_from_lane` releases `held` immediately once any later slot in `Ledger.lane` receives
 /// a leader-signed shred 0 header matching `held`'s exact `(slot, block_id)`.
 pub fn Tap.read(mut t: Tap, x: Reading, slot: u64, parent_slot: u64, block_time: i64) {
-    if t.clients == 0 { return }
+    if !t.has_consumer() { return }
     match t.held.take() {
         .Some((was, block)) => if parent_slot >= was {
             t.told += 1
@@ -171,7 +180,7 @@ pub fn Tap.read(mut t: Tap, x: Reading, slot: u64, parent_slot: u64, block_time:
 /// Preserves the 1-block canonical confirmation invariant while avoiding the +218..400 ms wait for
 /// the child slot's remaining shreds and Ed25519 signature checks to finish.
 pub fn Tap.confirm_from_lane(mut t: Tap, lane: Vec<Work>, past: Vec<Past>) {
-    if t.clients == 0 { return }
+    if !t.has_consumer() { return }
     let .Some((was, block)) = t.held.take() else { return }
     let was_id: Option<[u8; 32]> = .None
     let p = past.len()

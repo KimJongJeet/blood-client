@@ -1,0 +1,39 @@
+/// Tests for `svm/shm_reader.blood` BSHM v3 seqlock reader.
+namespace svm
+
+test "ShmReader decodes valid BSHM v3 frames and ignores incomplete seqlocks" {
+    let dcache_size: u64 = 1024
+    let raw = std.bytes.Bytes.with_capacity(BSHM_DCACHE_OFFSET + dcache_size)
+    for _ in 0..BSHM_DCACHE_OFFSET + dcache_size { raw.push_byte(0) }
+    raw.put_u32_le(0, BSHM_MAGIC)
+    raw.put_u32_le(4, BSHM_VERSION)
+    raw.put_u32_le(8, BSHM_MCACHE_ENTRIES.to_u32())
+    raw.put_u32_le(12, dcache_size.to_u32())
+    raw.put_u64_le(16, 1)
+    raw.put_u64_le(24, 16)
+    raw.put_u64_le(32, 0x1122_3344_5566_7788u64)
+
+    let m0 = BSHM_MCACHE_OFFSET
+    raw.put_u64_le(m0, 2)
+    raw.put_u32_le(m0 + 8, 2)
+    raw.put_u32_le(m0 + 12, 8)
+    raw.put_u64_le(m0 + 16, 0)
+    raw.put_u64_le(m0 + 24, 487_700_001)
+    raw.put_u64_le(m0 + 32, 999_000)
+    raw.put_u32_le(BSHM_DCACHE_OFFSET, 0x5041_5442u32)
+    raw.put_u32_le(BSHM_DCACHE_OFFSET + 4, 0x0102_0304u32)
+
+    let ro = std.SharedReadMap.from_bytes(move raw)
+    let .Some(reader) = ShmReader.from_map(move ro, 0) else { assert false; return }
+    defer reader.close()
+
+    let .Some(frame) = reader.try_next() else { assert false; return }
+    assert frame.seq == 0
+    assert frame.frame_type == 2
+    assert frame.slot == 487_700_001
+    assert frame.written_ns == 999_000
+    assert frame.bytes.len() == 8
+    assert frame.bytes[0] == 0x42u8
+    assert frame.bytes[3] == 0x50u8
+    assert reader.try_next() is .None
+}

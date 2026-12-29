@@ -1,0 +1,654 @@
+{
+  "engine": "Blood SVM (native blood build)",
+  "sourceMode": "golden-protosol-suite",
+  "bloodSourcesHash": "8c5cf6965ba0d9a0",
+  "blake3FeatureId": "0xe994a4b8eeea84f4",
+  "timestamp": "2026-12-29T23:35:34.476Z",
+  "timingMs": {
+    "buildCheck": 98,
+    "bloodExecution": 452,
+    "total": 555
+  },
+  "summary": {
+    "total": 62,
+    "passed": 62,
+    "failed": 0,
+    "skipped": 0,
+    "passRatePct": 100
+  },
+  "suites": {
+    "elf_loader": {
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "total": 12,
+      "passed": 12,
+      "failed": 0
+    },
+    "vm_validate": {
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "total": 14,
+      "passed": 14,
+      "failed": 0
+    },
+    "vm_interp": {
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "total": 18,
+      "passed": 18,
+      "failed": 0
+    },
+    "syscall": {
+      "entrypoint": "sol_compat_syscall_v1",
+      "total": 18,
+      "passed": 18,
+      "failed": 0
+    }
+  },
+  "categories": {
+    "elf_loader": {
+      "total": 12,
+      "passed": 12,
+      "failed": 0
+    },
+    "vm_validate": {
+      "total": 14,
+      "passed": 14,
+      "failed": 0
+    },
+    "vm_interp_alu": {
+      "total": 10,
+      "passed": 10,
+      "failed": 0
+    },
+    "vm_interp_mem": {
+      "total": 3,
+      "passed": 3,
+      "failed": 0
+    },
+    "vm_interp_call": {
+      "total": 5,
+      "passed": 5,
+      "failed": 0
+    },
+    "syscall_hash": {
+      "total": 8,
+      "passed": 8,
+      "failed": 0
+    },
+    "syscall_mem": {
+      "total": 2,
+      "passed": 2,
+      "failed": 0
+    },
+    "syscall_crypto": {
+      "total": 2,
+      "passed": 2,
+      "failed": 0
+    },
+    "syscall_cpi": {
+      "total": 6,
+      "passed": 6,
+      "failed": 0
+    }
+  },
+  "failures": [],
+  "skipped": [],
+  "vectors": [
+    {
+      "id": "elf/v3-strict-minimal-ok",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 178,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/v3-strict-rodata-entry-offset-ok",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 270,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/v0-lenient-reloc-syscall-and-lddw-ok",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 1075,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/v1-lenient-dynamic-frame-em-sbpf-ok",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 939,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/v2-lenient-pqr-hor64-mem-ok",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 963,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/v3-call-into-lddw-loads-ok",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 202,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/reject-bad-magic",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 168,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/reject-truncated-header",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 45,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/reject-unsupported-version-v4",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 168,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/reject-v3-unaligned-entry",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 176,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/reject-lenient-writable-data-section",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 1000,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "elf/reject-lenient-bad-reloc-type",
+      "schema": "elf_loader",
+      "entrypoint": "sol_compat_elf_loader_v1",
+      "category": "elf_loader",
+      "wireBytes": 992,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/v0-valid-lddw-and-jump-past-ok",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 71,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/v1-valid-r10-frame-align-ok",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 66,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/v2-valid-pqr-and-hor64-ok",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 66,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/v3-valid-jmp32-ok",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 66,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-unknown-opcode",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 55,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-invalid-register-r11",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 58,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-write-r10-in-v3",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 58,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-unaligned-r10-in-v1",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 58,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-div-by-zero-imm",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 55,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-shift-overflow-64-imm",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 55,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-jump-into-lddw-second-word",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 74,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-callx-frame-register-r10",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 58,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-v2-legacy-lddw",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 66,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "validate/reject-v0-jmp32-not-enabled",
+      "schema": "vm_validate",
+      "entrypoint": "sol_compat_vm_validate_v1",
+      "category": "vm_validate",
+      "wireBytes": 55,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/alu64-add-sub-mul-div-mod",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 191,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/alu64-div-by-zero-fault",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 106,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/alu32-sign-ext-vs-zero-ext",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 205,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/alu32-div-by-zero-high-bits-ignored",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 113,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/v2-sdiv64-srem64-uhmul-shmul-hor64",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 229,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/v2-sdiv64-min-by-neg1-overflow",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 126,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/v2-sdiv32-min-by-neg1-overflow",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 116,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/shifts-lsh-rsh-arsh-64-and-32-masking",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 216,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/endian-le16-le32-be16-be32-be64",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 238,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/v3-jmp32-ignores-upper-bits",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_alu",
+      "wireBytes": 160,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/mem-stack-heap-rodata-bounds-ok",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_mem",
+      "wireBytes": 419,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/mem-oob-heap-read-fault",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_mem",
+      "wireBytes": 120,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/mem-rodata-write-fault",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_mem",
+      "wireBytes": 299,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/stack-frames-callee-saved-and-r10",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_call",
+      "wireBytes": 184,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/stack-max-call-depth-64-fault",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_call",
+      "wireBytes": 114,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/callx-unaligned-truncation-v3",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_call",
+      "wireBytes": 124,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/callx-outside-text-fault",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_call",
+      "wireBytes": 126,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "interp/v3-call-into-lddw-runtime-fault",
+      "schema": "vm_interp",
+      "entrypoint": "sol_compat_vm_interp_v1",
+      "category": "vm_interp_call",
+      "wireBytes": 120,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/sha256-multi-slice-abc",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_hash",
+      "wireBytes": 145,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/sha256-empty-slices",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_hash",
+      "wireBytes": 100,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/sha256-too-many-slices-fault",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_hash",
+      "wireBytes": 114,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/keccak256-multi-slice-abc",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_hash",
+      "wireBytes": 148,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/sha512-multi-slice-abc",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_hash",
+      "wireBytes": 145,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/blake3-disabled-mainnet-unsupported",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_hash",
+      "wireBytes": 149,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/blake3-multi-slice-abc",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_hash",
+      "wireBytes": 157,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/blake3-multichunk-2049b-tree",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_hash",
+      "wireBytes": 2222,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/memcpy-overlap-fault",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_mem",
+      "wireBytes": 123,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/memmove-overlap-ok",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_mem",
+      "wireBytes": 120,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/try-find-program-address-pda",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_crypto",
+      "wireBytes": 1201,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/curve25519-validate-edwards-identity",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_crypto",
+      "wireBytes": 148,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/cpi-invoke-signed-c-mutate-and-return",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_cpi",
+      "wireBytes": 693,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/cpi-invoke-signed-c-pda-signer",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_cpi",
+      "wireBytes": 781,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/cpi-invoke-signed-rust-stack-height",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_cpi",
+      "wireBytes": 704,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/cpi-privilege-escalation-rejected",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_cpi",
+      "wireBytes": 616,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/cpi-system-transfer-lamports",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_cpi",
+      "wireBytes": 679,
+      "status": "PASS",
+      "diffs": []
+    },
+    {
+      "id": "syscall/cpi-disallowed-loader-rejected",
+      "schema": "syscall",
+      "entrypoint": "sol_compat_syscall_v1",
+      "category": "syscall_cpi",
+      "wireBytes": 304,
+      "status": "PASS",
+      "diffs": []
+    }
+  ]
+}

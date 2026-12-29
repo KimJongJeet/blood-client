@@ -1,0 +1,1685 @@
+/// Pure-Blood BLS12-381 pairing-friendly elliptic curve cryptography.
+///
+/// Implements:
+/// - `Fp` (381-bit prime `p`) in 6x64-bit Montgomery limbs via CIOS multiplication
+/// - `Fr` (255-bit prime subgroup order `r`) scalar helpers
+/// - Extension field tower `Fp2 = Fp[u]/(u^2 + 1)`, `Fp6 = Fp2[v]/(v^3 - (1+u))`,
+///   `Fp12 = Fp6[w]/(w^2 - v)` with Frobenius maps and Granger-Scott cyclotomic squaring
+/// - `G1` (`y^2 = x^3 + 4`) and `G2` (`y^2 = x^3 + 4(1+u)`) Jacobian point arithmetic
+/// - ZCash/IETF 48-byte G1 and 96-byte G2 compressed serialization/deserialization with
+///   strict canonical checks and fast endomorphism subgroup checks (Bowe G1, Scott G2)
+/// - Optimal Ate pairing `e(P, Q)` with single-final-exponentiation multi-pairing
+/// - RFC 9380 `hash_to_g2` (`BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_` / custom DST)
+///   using `expand_message_xmd(SHA-256)`, SSWU on `E2'`, 3-isogeny map, and Budroni-Pintore
+///   cofactor clearing
+/// - BLS signature verification in min-pk mode (48B G1 pubkeys, 96B G2 signatures:
+///   `bls_verify_g2`, `bls_verify_pop`, `bls_verify_aggregate`) plus min-sig helpers
+///   (96B G2 pubkeys, 48B G1 signatures: `bls_verify_g1_point`, `bls_verify_g1_sig_bytes`).
+namespace bloodclient
+
+// ============================================================================
+// 1. Low-level 64-bit carry/borrow helpers
+// ============================================================================
+
+@inline(always) @overflow(wrap)
+priv fn bls_adc(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let (sum, over) = std.u64.carrying_add(a, b, carry != 0u64)
+    (sum, if over { 1u64 } else { 0u64 })
+}
+
+@inline(always) @overflow(wrap)
+priv fn bls_sbb(a: u64, b: u64, borrow: u64) -> (u64, u64) {
+    let (diff, under) = std.u64.borrowing_sub(a, b, borrow != 0u64)
+    (diff, if under { 1u64 } else { 0u64 })
+}
+
+/// Computes `a + b * c + carry` returning `(lo, hi)`.
+@inline(always) @overflow(wrap)
+priv fn bls_mac(a: u64, b: u64, c: u64, carry: u64) -> (u64, u64) {
+    let prod = b.mul_wide(c)
+    let (s0, c0) = bls_adc(a, prod.lo, 0u64)
+    let (s1, c1) = bls_adc(s0, carry, 0u64)
+    (s1, prod.hi + c0 + c1)
+}
+
+@inline(always)
+priv fn bls_load_u64_be(buf: [u8], off: u64) -> u64 requires buf.len >= off + 8 {
+    (buf[off].to_u64() << 56)
+        | (buf[off + 1].to_u64() << 48)
+        | (buf[off + 2].to_u64() << 40)
+        | (buf[off + 3].to_u64() << 32)
+        | (buf[off + 4].to_u64() << 24)
+        | (buf[off + 5].to_u64() << 16)
+        | (buf[off + 6].to_u64() << 8)
+        | buf[off + 7].to_u64()
+}
+
+@inline(always)
+priv fn bls_store_u64_be(mut buf: [u8], off: u64, v: u64) requires buf.len >= off + 8 {
+    buf[off] = ((v >> 56) & 0xffu64).to_u8()
+    buf[off + 1] = ((v >> 48) & 0xffu64).to_u8()
+    buf[off + 2] = ((v >> 40) & 0xffu64).to_u8()
+    buf[off + 3] = ((v >> 32) & 0xffu64).to_u8()
+    buf[off + 4] = ((v >> 24) & 0xffu64).to_u8()
+    buf[off + 5] = ((v >> 16) & 0xffu64).to_u8()
+    buf[off + 6] = ((v >> 8) & 0xffu64).to_u8()
+    buf[off + 7] = (v & 0xffu64).to_u8()
+}
+
+// ============================================================================
+// 2. Base Field Fp (381-bit prime, 6x64-bit Montgomery limbs, 48 bytes <= 64B)
+// ============================================================================
+
+/// Element of `Fp` stored in Montgomery form (`a * 2^384 mod p`), canonical `[0, p)`.
+@derive(Copy, Eq)
+pub struct BlsFp {
+    limbs: [u64; 6]
+}
+
+/// Element of scalar field `Fr` (`[0, r)` in 4 little-endian `u64` limbs, 32 bytes <= 64B).
+@derive(Copy, Eq)
+pub struct BlsScalar {
+    limbs: [u64; 4]
+}
+
+/// `p = 0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab`
+priv const BLS_FP_MOD: [u64; 6] = [
+    0xb9feffffffffaaabu64, 0x1eabfffeb153ffffu64, 0x6730d2a0f6b0f624u64,
+    0x64774b84f38512bfu64, 0x4b1ba7b6434bacd7u64, 0x1a0111ea397fe69au64,
+]
+
+/// `-p^(-1) mod 2^64`
+priv const BLS_FP_INV: u64 = 0x89f3fffcfffcfffdu64
+
+/// `R = 2^384 mod p` (Montgomery representation of `1`)
+priv const BLS_FP_R: [u64; 6] = [
+    0x760900000002fffdu64, 0xebf4000bc40c0002u64, 0x5f48985753c758bau64,
+    0x77ce585370525745u64, 0x5c071a97a256ec6du64, 0x15f65ec3fa80e493u64,
+]
+
+/// `R^2 = 2^768 mod p`
+priv const BLS_FP_R2: [u64; 6] = [
+    0xf4df1f341c341746u64, 0x0a76e6a609d104f1u64, 0x8de5476c4c95b6d5u64,
+    0x67eb88a9939d83c0u64, 0x9a793e85b519952du64, 0x11988fe592cae3aau64,
+]
+
+/// `(p - 1) / 2` for ZCash lexicographical sign check
+priv const BLS_FP_HALF_P_MINUS_1: [u64; 6] = [
+    0xdcff7fffffffd555u64, 0x0f55ffff58a9ffffu64, 0xb39869507b587b12u64,
+    0xb23ba5c279c2895fu64, 0x258dd3db21a5d66bu64, 0x0d0088f51cbff34du64,
+]
+
+/// `p - 2` for Fermat inversion `a^(p-2) mod p`
+priv const BLS_FP_P_MINUS_2: [u64; 6] = [
+    0xb9feffffffffaaa9u64, 0x1eabfffeb153ffffu64, 0x6730d2a0f6b0f624u64,
+    0x64774b84f38512bfu64, 0x4b1ba7b6434bacd7u64, 0x1a0111ea397fe69au64,
+]
+
+/// `(p + 1) / 4` for square root (`p == 3 mod 4`)
+priv const BLS_FP_P_PLUS_1_DIV_4: [u64; 6] = [
+    0xee7fbfffffffeaabu64, 0x07aaffffac54ffffu64, 0xd9cc34a83dac3d89u64,
+    0xd91dd2e13ce144afu64, 0x92c6e9ed90d2eb35u64, 0x0680447a8e5ff9a6u64,
+]
+
+/// Subgroup order `r = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001`
+priv const BLS_FR_ORDER: [u64; 4] = [
+    0xffffffff00000001u64, 0x53bda402fffe5bfeu64, 0x3339d80809a1d805u64, 0x73eda753299d7d48u64,
+]
+
+/// BLS12-381 curve parameter `|x| = 0xd201000000010000` (`x = -|x|`).
+priv const BLS_X_ABS: u64 = 0xd201000000010000u64
+
+/// `(|x| + 1) / 3 = -(x - 1) / 3` used in exact final exponentiation.
+priv const BLS_X_ABS_PLUS_1_DIV_3: u64 = 0x460055555555aaabu64
+
+priv const BLS_FP_ZERO: BlsFp = BlsFp { limbs: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+priv const BLS_FP_ONE: BlsFp = BlsFp { limbs: BLS_FP_R }
+priv const BLS_FP_R2_VAL: BlsFp = BlsFp { limbs: BLS_FP_R2 }
+priv const BLS_FP_INV2: BlsFp = BlsFp { limbs: [0x1804000000015554u64, 0x855000053ab00001u64, 0x633cb57c253c276fu64, 0x6e22d1ec31ebb502u64, 0xd3916126f2d14ca2u64, 0x17fbb8571a006596u64] }
+priv const BLS_FP_TWO_POW_256: BlsFp = BlsFp { limbs: [0x075b3cd7c5ce820fu64, 0x3ec6ba621c3edb0bu64, 0x168a13d82bff6bceu64, 0x87663c4bf8c449d2u64, 0x15f34c83ddc8d830u64, 0x0f9628b49caa2e85u64] }
+priv const BLS_FP_4: BlsFp = BlsFp { limbs: [0xaa270000000cfff3u64, 0x53cc0032fc34000au64, 0x478fe97a6b0a807fu64, 0xb1d37ebee6ba24d7u64, 0x8ec9733bbf78ab2fu64, 0x09d645513d83de7eu64] }
+priv const BLS_FP_240: BlsFp = BlsFp { limbs: [0xe53a000003135242u64, 0x01080c0fdef80285u64, 0xe7889edbe340f6bdu64, 0x0b51375126310601u64, 0x02d6985717c744abu64, 0x1220b4e979ea5467u64] }
+priv const BLS_FP_1012: BlsFp = BlsFp { limbs: [0x22ea00000cf89db2u64, 0x6ec832df71380aa4u64, 0x6e1b94403db5a66eu64, 0x75bf3c53a79473bau64, 0x3dd3a569412c0a34u64, 0x125cdb5e74dc4fd1u64] }
+priv const BLS_FP_NEG_1: BlsFp = BlsFp { limbs: [0x43f5fffffffcaaaeu64, 0x32b7fff2ed47fffdu64, 0x07e83a49a2e99d69u64, 0xeca8f3318332bb7au64, 0xef148d1ea0f4c069u64, 0x040ab3263eff0206u64] }
+priv const BLS_FP_NEG_2: BlsFp = BlsFp { limbs: [0x87ebfffffff9555cu64, 0x656fffe5da8ffffau64, 0x0fd0749345d33ad2u64, 0xd951e663066576f4u64, 0xde291a3d41e980d3u64, 0x0815664c7dfe040du64] }
+
+/// G1 generator coordinates in Montgomery form.
+priv const BLS_FP_G1_X: BlsFp = BlsFp { limbs: [0x5cb38790fd530c16u64, 0x7817fc679976fff5u64, 0x154f95c7143ba1c1u64, 0xf0ae6acdf3d0e747u64, 0xedce6ecc21dbf440u64, 0x120177419e0bfb75u64] }
+priv const BLS_FP_G1_Y: BlsFp = BlsFp { limbs: [0xbaac93d50ce72271u64, 0x8c22631a7918fd8eu64, 0xdd595f13570725ceu64, 0x51ac582950405194u64, 0x0e1c8c3fad0059c0u64, 0x0bbc3efc5008a26au64] }
+
+/// Cube root of unity `beta in Fp` with `sigma(x, y) = (beta*x, y) = [-x^2]*P` on G1.
+priv const BLS_FP_BETA_G1: BlsFp = BlsFp { limbs: [0x30f1361b798a64e8u64, 0xf3b8ddab7ece5a2au64, 0x16a8ca3ac61577f7u64, 0xc26a2ff874fd029bu64, 0x3636b76660701c6eu64, 0x051ba4ab241b6160u64] }
+
+/// G2 generator coordinates in Montgomery form.
+priv const BLS_FP_G2_X0: BlsFp = BlsFp { limbs: [0xf5f28fa202940a10u64, 0xb3f5fb2687b4961au64, 0xa1a893b53e2ae580u64, 0x9894999d1a3caee9u64, 0x6f67b7631863366bu64, 0x058191924350bcd7u64] }
+priv const BLS_FP_G2_X1: BlsFp = BlsFp { limbs: [0xa5a9c0759e23f606u64, 0xaaa0c59dbccd60c3u64, 0x3bb17e18e2867806u64, 0x1b1ab6cc8541b367u64, 0xc2b6ed0ef2158547u64, 0x11922a097360edf3u64] }
+priv const BLS_FP_G2_Y0: BlsFp = BlsFp { limbs: [0x4c730af860494c4au64, 0x597cfa1f5e369c5au64, 0xe7e6856caa0a635au64, 0xbbefb5e96e0d495fu64, 0x07d3a975f0ef25a2u64, 0x0083fd8e7e80dae5u64] }
+priv const BLS_FP_G2_Y1: BlsFp = BlsFp { limbs: [0xadc0fc92df64b05du64, 0x18aa270a2b1461dcu64, 0x86adac6a3be4eba0u64, 0x79495c4ec93da33au64, 0xe7175850a43ccaedu64, 0x0b2bc2a163de1bf2u64] }
+
+/// Frobenius `p` coefficients in `Fp12` (Montgomery form): powers of `xi = 1 + u`.
+priv const BLS_FROB_V1_C1: BlsFp = BlsFp { limbs: [0xcd03c9e48671f071u64, 0x5dab22461fcda5d2u64, 0x587042afd3851b95u64, 0x8eb60ebe01bacb9eu64, 0x03f97d6e83d050d2u64, 0x18f0206554638741u64] }
+priv const BLS_FROB_V2_C0: BlsFp = BlsFp { limbs: [0x890dc9e4867545c3u64, 0x2af322533285a5d5u64, 0x50880866309b7e2cu64, 0xa20d1b8c7e881024u64, 0x14e4f04fe2db9068u64, 0x14e56d3f1564853au64] }
+priv const BLS_FROB_W1_C0: BlsFp = BlsFp { limbs: [0x07089552b319d465u64, 0xc6695f92b50a8313u64, 0x97e83cccd117228fu64, 0xa35baecab2dc29eeu64, 0x1ce393ea5daace4du64, 0x08f2220fb0fb66ebu64] }
+priv const BLS_FROB_W1_C1: BlsFp = BlsFp { limbs: [0xb2f66aad4ce5d646u64, 0x5842a06bfc497cecu64, 0xcf4895d42599d394u64, 0xc11b9cba40a8e8d0u64, 0x2e3813cbe5a0de89u64, 0x110eefda88847fafu64] }
+priv const BLS_FROB_W3_C0: BlsFp = BlsFp { limbs: [0x7bcfa7a25aa30fdau64, 0xdc17dec12a927e7cu64, 0x2f088dd86b4ebef1u64, 0xd1ca2087da74d4a7u64, 0x2da2596696cebc1du64, 0x0e2b7eedbbfd87d2u64] }
+priv const BLS_FROB_W5_C0: BlsFp = BlsFp { limbs: [0x82d83cf50dbce43fu64, 0xa2813e53df9d018fu64, 0xc6f0caa53c65e181u64, 0x7525cf528d50fe95u64, 0x4a85ed50f4798a6bu64, 0x171da0fd6cf8eebdu64] }
+priv const BLS_FROB_W5_C1: BlsFp = BlsFp { limbs: [0x3726c30af242c66cu64, 0x7c2ac1aad1b6fe70u64, 0xa04007fbba4b14a2u64, 0xef517c3266341429u64, 0x0095ba654ed2226bu64, 0x02e370eccc86f7ddu64] }
+
+/// Untwist-Frobenius-twist endomorphism `psi: E2(Fp2) -> E2(Fp2)` constants (`psi(Q) = [x]*Q` on G2).
+priv const BLS_PSI_X_C1: BlsFp = BlsFp { limbs: [0x890dc9e4867545c3u64, 0x2af322533285a5d5u64, 0x50880866309b7e2cu64, 0xa20d1b8c7e881024u64, 0x14e4f04fe2db9068u64, 0x14e56d3f1564853au64] }
+priv const BLS_PSI_Y_C0: BlsFp = BlsFp { limbs: [0x3e2f585da55c9ad1u64, 0x4294213d86c18183u64, 0x382844c88b623732u64, 0x92ad2afd19103e18u64, 0x1d794e4fac7cf0b9u64, 0x0bd592fc7d825ec8u64] }
+priv const BLS_PSI_Y_C1: BlsFp = BlsFp { limbs: [0x7bcfa7a25aa30fdau64, 0xdc17dec12a927e7cu64, 0x2f088dd86b4ebef1u64, 0xd1ca2087da74d4a7u64, 0x2da2596696cebc1du64, 0x0e2b7eedbbfd87d2u64] }
+
+/// RFC 9380 Section 8.8.2 SSWU precomputed ratios `-B'/A'` and `B'/(Z*A')`.
+priv const BLS_SSWU_NEG_B_OVER_A_C0: BlsFp = BlsFp { limbs: [0x903c555555474fb3u64, 0x5f98cc95ce451105u64, 0x9f8e582eefe0fadeu64, 0xc68946b6aebbd062u64, 0x467a4ad10ee6de53u64, 0x0e7146f483e23a05u64] }
+priv const BLS_SSWU_NEG_B_OVER_A_C1: BlsFp = BlsFp { limbs: [0x29c2aaaaaab85af8u64, 0xbf133368e30eeefau64, 0xc7a27a7206cffb45u64, 0x9dee04ce44c9425cu64, 0x04a15ce53464ce83u64, 0x0b8fcaf5b59dac95u64] }
+priv const BLS_SSWU_B_OVER_ZA_C0: BlsFp = BlsFp { limbs: [0xf2d8444444414324u64, 0x2585c28393a69d00u64, 0x5dd35cd05d972c42u64, 0xfd963b744ea89b53u64, 0x07f5d9fd91c1fa91u64, 0x127db28a3ce062c4u64] }
+priv const BLS_SSWU_B_OVER_ZA_C1: BlsFp = BlsFp { limbs: [0x55743333333b3695u64, 0xeb72b871590828fcu64, 0x1c186171cb4d5da5u64, 0x34a33031ee956644u64, 0xc971692a149d16d0u64, 0x168a1e1ff5de8b82u64] }
+
+/// RFC 9380 Appendix E.3 3-isogeny map constants (`E2' -> E2`) in Montgomery form.
+priv const BLS_ISO_K10_C0: BlsFp = BlsFp { limbs: [0x47f671c71ce05e62u64, 0x06dd57071206393eu64, 0x7c80cd2af3fd71a2u64, 0x048103ea9e6cd062u64, 0xc54516acc8d037f6u64, 0x13808f550920ea41u64] }
+priv const BLS_ISO_K11_C1: BlsFp = BlsFp { limbs: [0x5fe55555554c71d0u64, 0x873fffdd236aaaa3u64, 0x6a6b4619b26ef918u64, 0x21c2888408874945u64, 0x2836cda7028cabc5u64, 0x0ac73310a7fd5abdu64] }
+priv const BLS_ISO_K12_C0: BlsFp = BlsFp { limbs: [0x0a0c5555555971c3u64, 0xdb0c00101f9eaaaeu64, 0xb1fb2f941d797997u64, 0xd3960742ef416e1cu64, 0xb70040e2c20556f4u64, 0x149d7861e581393bu64] }
+priv const BLS_ISO_K12_C1: BlsFp = BlsFp { limbs: [0xaff2aaaaaaa638e8u64, 0x439fffee91b55551u64, 0xb535a30cd9377c8cu64, 0x90e144420443a4a2u64, 0x941b66d3814655e2u64, 0x0563998853fead5eu64] }
+priv const BLS_ISO_K13_C0: BlsFp = BlsFp { limbs: [0x40aac71c71c725edu64, 0x190955557a84e38eu64, 0xd817050a8f41abc3u64, 0xd86485d4c87f6fb1u64, 0x696eb479f885d059u64, 0x198e1a74328002d2u64] }
+priv const BLS_ISO_K20_C1: BlsFp = BlsFp { limbs: [0x1f3affffff13ab97u64, 0xf25bfc611da3ff3eu64, 0xca3757cb3819b208u64, 0x3e6427366f8cec18u64, 0x03977bc86095b089u64, 0x04f69db13f39a952u64] }
+priv const BLS_ISO_K21_C0: BlsFp = BlsFp { limbs: [0x447600000027552eu64, 0xdcb8009a43480020u64, 0x6f7ee9ce4a6e8b59u64, 0xb10330b7c0a95bc6u64, 0x6140b1fcfb1e54b7u64, 0x0381be097f0bb4e1u64] }
+priv const BLS_ISO_K21_C1: BlsFp = BlsFp { limbs: [0x7588ffffffd8557du64, 0x41f3ff646e0bffdfu64, 0xf7b1e8d2ac426acau64, 0xb3741acd32dbb6f8u64, 0xe9daf5b9482d581fu64, 0x167f53e0ba7431b8u64] }
+priv const BLS_ISO_K30_C0: BlsFp = BlsFp { limbs: [0x96d8f684bdfc77beu64, 0xb530e4f43b66d0e2u64, 0x184a88ff379652fdu64, 0x57cb23ecfae804e1u64, 0x0fd2e39eada3eba9u64, 0x08c8055e31c5d5c3u64] }
+priv const BLS_ISO_K31_C1: BlsFp = BlsFp { limbs: [0xbf0a71c71c91b406u64, 0x4d6d55d28b7638fdu64, 0x9d82f98e5f205aeeu64, 0xa27aa27b1d1a18d5u64, 0x02c3b2b2d2938e86u64, 0x0c7d13420b09807fu64] }
+priv const BLS_ISO_K32_C0: BlsFp = BlsFp { limbs: [0xd7f9555555531c74u64, 0x21cffff748daaaa8u64, 0x5a9ad1866c9bbe46u64, 0x4870a2210221d251u64, 0x4a0db369c0a32af1u64, 0x02b1ccc429ff56afu64] }
+priv const BLS_ISO_K32_C1: BlsFp = BlsFp { limbs: [0xe205aaaaaaac8e37u64, 0xfcdc000768795556u64, 0x0c96011a8a1537ddu64, 0x1c06a963f163406eu64, 0x010df44c82a881e6u64, 0x174f45260f808febu64] }
+priv const BLS_ISO_K33_C0: BlsFp = BlsFp { limbs: [0xa470bda12f67f35cu64, 0xc0fe38e23327b425u64, 0xc9d3d0f2c6f0678du64, 0x1c55c9935b5a982eu64, 0x27f6c0e2f0746764u64, 0x117c5e6e28aa9054u64] }
+priv const BLS_ISO_K40_C0: BlsFp = BlsFp { limbs: [0x0162fffffa765adfu64, 0x8f7bea480083fb75u64, 0x561b3c2259e93611u64, 0x11e19fc1a9c875d5u64, 0xca713efc00367660u64, 0x03c6a03d41da1151u64] }
+priv const BLS_ISO_K41_C1: BlsFp = BlsFp { limbs: [0x5db0fffffd3b02c5u64, 0xd713f52358ebfdbau64, 0x5ea60761a84d161au64, 0xbb2c75a34ea6c44au64, 0x0ac6735921c1119bu64, 0x0ee3d913bdacfbf6u64] }
+priv const BLS_ISO_K42_C0: BlsFp = BlsFp { limbs: [0x66b10000003affc5u64, 0xcb1400e764ec0030u64, 0xa73e5eb56fa5d106u64, 0x8984c913a0fe09a9u64, 0x11e10afb78ad7f13u64, 0x05429d0e3e918f52u64] }
+priv const BLS_ISO_K42_C1: BlsFp = BlsFp { limbs: [0x534dffffffc4aae6u64, 0x5397ff174c67ffcfu64, 0xbff273eb870b251du64, 0xdaf2827152870915u64, 0x393a9cbaca9e2dc3u64, 0x14be74dbfaee5748u64] }
+
+/// Standard IETF BLS POP ciphersuite DSTs (min-pk: G1 pubkey, G2 signature).
+pub const BLS_DST_SIG: [u8; 43] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
+pub const BLS_DST_POP: [u8; 43] = b"BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_"
+
+/// Subtracts `BLS_FP_MOD` if `a >= BLS_FP_MOD`.
+@inline(always) @overflow(wrap)
+priv fn bls_fp_sub_mod_if_ge(a: [u64; 6]) -> BlsFp {
+    let (d0, bw) = bls_sbb(a[0], BLS_FP_MOD[0], 0u64)
+    let (d1, bw) = bls_sbb(a[1], BLS_FP_MOD[1], bw)
+    let (d2, bw) = bls_sbb(a[2], BLS_FP_MOD[2], bw)
+    let (d3, bw) = bls_sbb(a[3], BLS_FP_MOD[3], bw)
+    let (d4, bw) = bls_sbb(a[4], BLS_FP_MOD[4], bw)
+    let (d5, bw) = bls_sbb(a[5], BLS_FP_MOD[5], bw)
+    if bw == 0u64 {
+        BlsFp { limbs: [d0, d1, d2, d3, d4, d5] }
+    } else {
+        BlsFp { limbs: a }
+    }
+}
+
+/// Returns `true` iff raw 384-bit integer `a < p`.
+priv fn bls_limbs6_lt_p(a: [u64; 6]) -> bool {
+    let (_, bw) = bls_sbb(a[0], BLS_FP_MOD[0], 0u64)
+    let (_, bw) = bls_sbb(a[1], BLS_FP_MOD[1], bw)
+    let (_, bw) = bls_sbb(a[2], BLS_FP_MOD[2], bw)
+    let (_, bw) = bls_sbb(a[3], BLS_FP_MOD[3], bw)
+    let (_, bw) = bls_sbb(a[4], BLS_FP_MOD[4], bw)
+    let (_, bw) = bls_sbb(a[5], BLS_FP_MOD[5], bw)
+    bw != 0u64
+}
+
+pub fn bls_fp_zero() -> BlsFp { BLS_FP_ZERO }
+pub fn bls_fp_one() -> BlsFp { BLS_FP_ONE }
+
+pub fn bls_fp_is_zero(a: BlsFp) -> bool {
+    (a.limbs[0] | a.limbs[1] | a.limbs[2] | a.limbs[3] | a.limbs[4] | a.limbs[5]) == 0u64
+}
+
+@overflow(wrap)
+pub fn bls_fp_add(a: BlsFp, b: BlsFp) -> BlsFp {
+    let (s0, c) = bls_adc(a.limbs[0], b.limbs[0], 0u64)
+    let (s1, c) = bls_adc(a.limbs[1], b.limbs[1], c)
+    let (s2, c) = bls_adc(a.limbs[2], b.limbs[2], c)
+    let (s3, c) = bls_adc(a.limbs[3], b.limbs[3], c)
+    let (s4, c) = bls_adc(a.limbs[4], b.limbs[4], c)
+    let (s5, _) = bls_adc(a.limbs[5], b.limbs[5], c)
+    bls_fp_sub_mod_if_ge([s0, s1, s2, s3, s4, s5])
+}
+
+@overflow(wrap)
+pub fn bls_fp_double(a: BlsFp) -> BlsFp { bls_fp_add(a, a) }
+
+@overflow(wrap)
+pub fn bls_fp_sub(a: BlsFp, b: BlsFp) -> BlsFp {
+    let (d0, bw) = bls_sbb(a.limbs[0], b.limbs[0], 0u64)
+    let (d1, bw) = bls_sbb(a.limbs[1], b.limbs[1], bw)
+    let (d2, bw) = bls_sbb(a.limbs[2], b.limbs[2], bw)
+    let (d3, bw) = bls_sbb(a.limbs[3], b.limbs[3], bw)
+    let (d4, bw) = bls_sbb(a.limbs[4], b.limbs[4], bw)
+    let (d5, bw) = bls_sbb(a.limbs[5], b.limbs[5], bw)
+    if bw == 0u64 {
+        return BlsFp { limbs: [d0, d1, d2, d3, d4, d5] }
+    }
+    let (r0, c) = bls_adc(d0, BLS_FP_MOD[0], 0u64)
+    let (r1, c) = bls_adc(d1, BLS_FP_MOD[1], c)
+    let (r2, c) = bls_adc(d2, BLS_FP_MOD[2], c)
+    let (r3, c) = bls_adc(d3, BLS_FP_MOD[3], c)
+    let (r4, c) = bls_adc(d4, BLS_FP_MOD[4], c)
+    let (r5, _) = bls_adc(d5, BLS_FP_MOD[5], c)
+    BlsFp { limbs: [r0, r1, r2, r3, r4, r5] }
+}
+
+@overflow(wrap)
+pub fn bls_fp_neg(a: BlsFp) -> BlsFp {
+    if bls_fp_is_zero(a) { return BLS_FP_ZERO }
+    let (d0, bw) = bls_sbb(BLS_FP_MOD[0], a.limbs[0], 0u64)
+    let (d1, bw) = bls_sbb(BLS_FP_MOD[1], a.limbs[1], bw)
+    let (d2, bw) = bls_sbb(BLS_FP_MOD[2], a.limbs[2], bw)
+    let (d3, bw) = bls_sbb(BLS_FP_MOD[3], a.limbs[3], bw)
+    let (d4, bw) = bls_sbb(BLS_FP_MOD[4], a.limbs[4], bw)
+    let (d5, _) = bls_sbb(BLS_FP_MOD[5], a.limbs[5], bw)
+    BlsFp { limbs: [d0, d1, d2, d3, d4, d5] }
+}
+
+/// Montgomery multiplication `a * b * R^(-1) mod p` via 6-limb CIOS.
+/// Because `p < 2^381 < 2^384 / 8`, the intermediate 7th limb `t6` never overflows `u64`.
+@overflow(wrap)
+pub fn bls_fp_mul(a: BlsFp, b: BlsFp) -> BlsFp {
+    let t0: u64 = 0u64
+    let t1: u64 = 0u64
+    let t2: u64 = 0u64
+    let t3: u64 = 0u64
+    let t4: u64 = 0u64
+    let t5: u64 = 0u64
+    let b0 = b.limbs[0]; let b1 = b.limbs[1]; let b2 = b.limbs[2]
+    let b3 = b.limbs[3]; let b4 = b.limbs[4]; let b5 = b.limbs[5]
+    for i in 0u64..6 {
+        let ai = a.limbs[i]
+        let (nt0, c) = bls_mac(t0, ai, b0, 0u64)
+        let (nt1, c) = bls_mac(t1, ai, b1, c)
+        let (nt2, c) = bls_mac(t2, ai, b2, c)
+        let (nt3, c) = bls_mac(t3, ai, b3, c)
+        let (nt4, c) = bls_mac(t4, ai, b4, c)
+        let (nt5, c) = bls_mac(t5, ai, b5, c)
+        let t6 = c
+
+        let m = nt0 * BLS_FP_INV
+        let (_, c) = bls_mac(nt0, m, BLS_FP_MOD[0], 0u64)
+        let (r0, c) = bls_mac(nt1, m, BLS_FP_MOD[1], c)
+        let (r1, c) = bls_mac(nt2, m, BLS_FP_MOD[2], c)
+        let (r2, c) = bls_mac(nt3, m, BLS_FP_MOD[3], c)
+        let (r3, c) = bls_mac(nt4, m, BLS_FP_MOD[4], c)
+        let (r4, c) = bls_mac(nt5, m, BLS_FP_MOD[5], c)
+        let r5 = t6 + c
+
+        t0 = r0; t1 = r1; t2 = r2; t3 = r3; t4 = r4; t5 = r5
+    }
+    bls_fp_sub_mod_if_ge([t0, t1, t2, t3, t4, t5])
+}
+
+@overflow(wrap)
+pub fn bls_fp_sq(a: BlsFp) -> BlsFp { bls_fp_mul(a, a) }
+
+/// Converts canonical raw limbs (`< p`) into Montgomery form `a * R mod p`.
+pub fn bls_fp_from_raw(raw: [u64; 6]) -> BlsFp {
+    bls_fp_mul(BlsFp { limbs: raw }, BLS_FP_R2_VAL)
+}
+
+/// Converts Montgomery form `a * R mod p` back to canonical raw limbs `[0, p)`.
+pub fn bls_fp_to_raw(a: BlsFp) -> [u64; 6] {
+    bls_fp_mul(a, BlsFp { limbs: [1u64, 0u64, 0u64, 0u64, 0u64, 0u64] }).limbs
+}
+
+pub fn bls_fp_from_u64(v: u64) -> BlsFp {
+    bls_fp_from_raw([v, 0u64, 0u64, 0u64, 0u64, 0u64])
+}
+
+/// Computes `a^exp mod p` where `exp` is a 384-bit little-endian unsigned integer.
+pub fn bls_fp_pow(a: BlsFp, exp: [u64; 6]) -> BlsFp {
+    let res = BLS_FP_ONE
+    let started = false
+    let w_idx: u64 = 6
+    while w_idx > 0 {
+        w_idx -= 1
+        let word = exp[w_idx]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            if started { res = bls_fp_sq(res) }
+            if ((word >> bit) & 1u64) == 1u64 {
+                res = if started { bls_fp_mul(res, a) } else { a }
+                started = true
+            }
+        }
+    }
+    res
+}
+
+/// Multiplicative inverse in `Fp` (`Option.None` for zero).
+pub fn bls_fp_inv(a: BlsFp) -> Option<BlsFp> {
+    if bls_fp_is_zero(a) { return .None }
+    .Some(bls_fp_pow(a, BLS_FP_P_MINUS_2))
+}
+
+/// Square root in `Fp` (`p == 3 mod 4`): `y = a^((p+1)/4)`, verified via `y^2 == a`.
+pub fn bls_fp_sqrt(a: BlsFp) -> Option<BlsFp> {
+    if bls_fp_is_zero(a) { return .Some(BLS_FP_ZERO) }
+    let y = bls_fp_pow(a, BLS_FP_P_PLUS_1_DIV_4)
+    if bls_fp_sq(y) == a { .Some(y) } else { .None }
+}
+
+/// ZCash/IETF sign predicate: `true` iff canonical integer `v > (p - 1) / 2`.
+pub fn bls_fp_lexicographically_largest(a: BlsFp) -> bool {
+    let raw = bls_fp_to_raw(a)
+    let i: u64 = 6
+    while i > 0 {
+        i -= 1
+        if raw[i] != BLS_FP_HALF_P_MINUS_1[i] {
+            return raw[i] > BLS_FP_HALF_P_MINUS_1[i]
+        }
+    }
+    false
+}
+
+/// RFC 9380 `sgn0_m_eq_1(a)`: returns `raw(a) mod 2` (`0` or `1`).
+pub fn bls_fp_sgn0(a: BlsFp) -> u64 {
+    bls_fp_to_raw(a)[0] & 1u64
+}
+
+/// Decodes 48 big-endian bytes into `Fp`, rejecting any value `>= p`.
+pub fn bls_fp_from_be_bytes(bytes: [u8]) -> Option<BlsFp> {
+    if bytes.len() != 48 { return .None }
+    let raw: [u64; 6] = [
+        bls_load_u64_be(bytes, 40),
+        bls_load_u64_be(bytes, 32),
+        bls_load_u64_be(bytes, 24),
+        bls_load_u64_be(bytes, 16),
+        bls_load_u64_be(bytes, 8),
+        bls_load_u64_be(bytes, 0),
+    ]
+    if !bls_limbs6_lt_p(raw) { return .None }
+    .Some(bls_fp_from_raw(raw))
+}
+
+/// Encodes `Fp` element into 48 canonical big-endian bytes.
+pub fn bls_fp_to_be_bytes(a: BlsFp) -> [u8; 48] {
+    let raw = bls_fp_to_raw(a)
+    let out: [u8; 48] = [0u8; 48]
+    bls_store_u64_be(mut out, 0, raw[5])
+    bls_store_u64_be(mut out, 8, raw[4])
+    bls_store_u64_be(mut out, 16, raw[3])
+    bls_store_u64_be(mut out, 24, raw[2])
+    bls_store_u64_be(mut out, 32, raw[1])
+    bls_store_u64_be(mut out, 40, raw[0])
+    out
+}
+
+/// Reduces a 64-byte (512-bit) big-endian unsigned integer modulo `p` (RFC 9380 `hash_to_field`).
+pub fn bls_fp_from_be_bytes_mod_p(bytes: [u8]) -> BlsFp requires bytes.len == 64 {
+    // Split 512-bit integer into hi * 2^256 + lo; both hi and lo are < 2^256 < p.
+    let hi = bls_fp_from_raw([
+        bls_load_u64_be(bytes, 24),
+        bls_load_u64_be(bytes, 16),
+        bls_load_u64_be(bytes, 8),
+        bls_load_u64_be(bytes, 0),
+        0u64,
+        0u64,
+    ])
+    let lo = bls_fp_from_raw([
+        bls_load_u64_be(bytes, 56),
+        bls_load_u64_be(bytes, 48),
+        bls_load_u64_be(bytes, 40),
+        bls_load_u64_be(bytes, 32),
+        0u64,
+        0u64,
+    ])
+    bls_fp_add(bls_fp_mul(hi, BLS_FP_TWO_POW_256), lo)
+}
+
+// ============================================================================
+// 3. Scalar Field Fr Helpers (255-bit subgroup order r)
+// ============================================================================
+
+pub fn bls_scalar_zero() -> BlsScalar { BlsScalar { limbs: [0u64, 0u64, 0u64, 0u64] } }
+pub fn bls_scalar_from_u64(v: u64) -> BlsScalar { BlsScalar { limbs: [v, 0u64, 0u64, 0u64] } }
+
+pub fn bls_scalar_is_zero(s: BlsScalar) -> bool {
+    (s.limbs[0] | s.limbs[1] | s.limbs[2] | s.limbs[3]) == 0u64
+}
+
+priv fn bls_limbs4_lt_r(a: [u64; 4]) -> bool {
+    let (_, bw) = bls_sbb(a[0], BLS_FR_ORDER[0], 0u64)
+    let (_, bw) = bls_sbb(a[1], BLS_FR_ORDER[1], bw)
+    let (_, bw) = bls_sbb(a[2], BLS_FR_ORDER[2], bw)
+    let (_, bw) = bls_sbb(a[3], BLS_FR_ORDER[3], bw)
+    bw != 0u64
+}
+
+@overflow(wrap)
+priv fn bls_scalar_sub_r_if_ge(a: [u64; 4]) -> BlsScalar {
+    let (d0, bw) = bls_sbb(a[0], BLS_FR_ORDER[0], 0u64)
+    let (d1, bw) = bls_sbb(a[1], BLS_FR_ORDER[1], bw)
+    let (d2, bw) = bls_sbb(a[2], BLS_FR_ORDER[2], bw)
+    let (d3, bw) = bls_sbb(a[3], BLS_FR_ORDER[3], bw)
+    if bw == 0u64 { BlsScalar { limbs: [d0, d1, d2, d3] } } else { BlsScalar { limbs: a } }
+}
+
+@overflow(wrap)
+pub fn bls_scalar_add(a: BlsScalar, b: BlsScalar) -> BlsScalar {
+    let (s0, c) = bls_adc(a.limbs[0], b.limbs[0], 0u64)
+    let (s1, c) = bls_adc(a.limbs[1], b.limbs[1], c)
+    let (s2, c) = bls_adc(a.limbs[2], b.limbs[2], c)
+    let (s3, _) = bls_adc(a.limbs[3], b.limbs[3], c)
+    bls_scalar_sub_r_if_ge([s0, s1, s2, s3])
+}
+
+/// Multiplies two canonical scalars modulo `r` via MSB double-and-add (simple, exact).
+pub fn bls_scalar_mul(a: BlsScalar, b: BlsScalar) -> BlsScalar {
+    let acc = bls_scalar_zero()
+    let w_idx: u64 = 4
+    while w_idx > 0 {
+        w_idx -= 1
+        let word = b.limbs[w_idx]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            acc = bls_scalar_add(acc, acc)
+            if ((word >> bit) & 1u64) == 1u64 {
+                acc = bls_scalar_add(acc, a)
+            }
+        }
+    }
+    acc
+}
+
+/// Decodes a 32-byte big-endian scalar strictly `< r`.
+pub fn bls_scalar_from_be_bytes(bytes: [u8]) -> Option<BlsScalar> {
+    if bytes.len() != 32 { return .None }
+    let raw: [u64; 4] = [
+        bls_load_u64_be(bytes, 24),
+        bls_load_u64_be(bytes, 16),
+        bls_load_u64_be(bytes, 8),
+        bls_load_u64_be(bytes, 0),
+    ]
+    if !bls_limbs4_lt_r(raw) { return .None }
+    .Some(BlsScalar { limbs: raw })
+}
+
+/// Reduces an arbitrary big-endian byte string modulo `r` (useful for deterministic key derivation).
+pub fn bls_scalar_from_be_bytes_mod_r(bytes: [u8]) -> BlsScalar {
+    let acc = bls_scalar_zero()
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        let bit: u64 = 8
+        while bit > 0 {
+            bit -= 1
+            acc = bls_scalar_add(acc, acc)
+            if ((byte >> bit.to_u8()) & 1u8) == 1u8 {
+                acc = bls_scalar_add(acc, BlsScalar { limbs: [1u64, 0u64, 0u64, 0u64] })
+            }
+        }
+    }
+    acc
+}
+
+// ============================================================================
+// 4. Quadratic Extension Fp2 = Fp[u] / (u^2 + 1) (96 bytes -> no @derive(Copy))
+// ============================================================================
+
+pub struct BlsFp2 {
+    c0: BlsFp
+    c1: BlsFp
+}
+
+pub fn bls_fp2_new(c0: BlsFp, c1: BlsFp) -> BlsFp2 { BlsFp2 { c0, c1 } }
+pub fn bls_fp2_zero() -> BlsFp2 { BlsFp2 { c0: BLS_FP_ZERO, c1: BLS_FP_ZERO } }
+pub fn bls_fp2_one() -> BlsFp2 { BlsFp2 { c0: BLS_FP_ONE, c1: BLS_FP_ZERO } }
+pub fn bls_fp2_is_zero(a: BlsFp2) -> bool { bls_fp_is_zero(a.c0) && bls_fp_is_zero(a.c1) }
+pub fn bls_fp2_eq(a: BlsFp2, b: BlsFp2) -> bool { a.c0 == b.c0 && a.c1 == b.c1 }
+
+pub fn bls_fp2_add(a: BlsFp2, b: BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: bls_fp_add(a.c0, b.c0), c1: bls_fp_add(a.c1, b.c1) }
+}
+
+pub fn bls_fp2_double(a: BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: bls_fp_double(a.c0), c1: bls_fp_double(a.c1) }
+}
+
+pub fn bls_fp2_sub(a: BlsFp2, b: BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: bls_fp_sub(a.c0, b.c0), c1: bls_fp_sub(a.c1, b.c1) }
+}
+
+pub fn bls_fp2_neg(a: BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: bls_fp_neg(a.c0), c1: bls_fp_neg(a.c1) }
+}
+
+pub fn bls_fp2_conjugate(a: BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: a.c0, c1: bls_fp_neg(a.c1) }
+}
+
+/// Multiplies `a` by `Fp` scalar `s`.
+pub fn bls_fp2_mul_fp(a: BlsFp2, s: BlsFp) -> BlsFp2 {
+    BlsFp2 { c0: bls_fp_mul(a.c0, s), c1: bls_fp_mul(a.c1, s) }
+}
+
+/// Karatsuba multiplication in `Fp2` (3 `Fp` muls).
+pub fn bls_fp2_mul(a: BlsFp2, b: BlsFp2) -> BlsFp2 {
+    let v0 = bls_fp_mul(a.c0, b.c0)
+    let v1 = bls_fp_mul(a.c1, b.c1)
+    let c0 = bls_fp_sub(v0, v1)
+    let t = bls_fp_mul(bls_fp_add(a.c0, a.c1), bls_fp_add(b.c0, b.c1))
+    let c1 = bls_fp_sub(bls_fp_sub(t, v0), v1)
+    BlsFp2 { c0, c1 }
+}
+
+/// Complex squaring in `Fp2` (2 `Fp` muls).
+pub fn bls_fp2_sq(a: BlsFp2) -> BlsFp2 {
+    let ab = bls_fp_mul(a.c0, a.c1)
+    let c0 = bls_fp_mul(bls_fp_add(a.c0, a.c1), bls_fp_sub(a.c0, a.c1))
+    let c1 = bls_fp_double(ab)
+    BlsFp2 { c0, c1 }
+}
+
+/// Multiplies `a` by quadratic non-residue `xi = 1 + u`: `(c0 - c1) + (c0 + c1)*u`.
+pub fn bls_fp2_mul_xi(a: BlsFp2) -> BlsFp2 {
+    BlsFp2 { c0: bls_fp_sub(a.c0, a.c1), c1: bls_fp_add(a.c0, a.c1) }
+}
+
+pub fn bls_fp2_inv(a: BlsFp2) -> Option<BlsFp2> {
+    let norm = bls_fp_add(bls_fp_sq(a.c0), bls_fp_sq(a.c1))
+    let inv_norm = bls_fp_inv(norm)?
+    .Some(BlsFp2 { c0: bls_fp_mul(a.c0, inv_norm), c1: bls_fp_neg(bls_fp_mul(a.c1, inv_norm)) })
+}
+
+/// Square root in `Fp2` (`p == 3 mod 4`).
+pub fn bls_fp2_sqrt(a: BlsFp2) -> Option<BlsFp2> {
+    if bls_fp_is_zero(a.c1) {
+        match bls_fp_sqrt(a.c0) {
+            .Some(s) => return .Some(BlsFp2 { c0: s, c1: BLS_FP_ZERO }),
+            .None => {
+                let s = bls_fp_sqrt(bls_fp_neg(a.c0))?
+                return .Some(BlsFp2 { c0: BLS_FP_ZERO, c1: s })
+            },
+        }
+    }
+    let norm = bls_fp_add(bls_fp_sq(a.c0), bls_fp_sq(a.c1))
+    let alpha = bls_fp_sqrt(norm)?
+    let delta = bls_fp_mul(bls_fp_add(a.c0, alpha), BLS_FP_INV2)
+    let x0 = match bls_fp_sqrt(delta) {
+        .Some(v) => v,
+        .None => {
+            let delta2 = bls_fp_mul(bls_fp_sub(a.c0, alpha), BLS_FP_INV2)
+            bls_fp_sqrt(delta2)?
+        },
+    }
+    let inv_2x0 = bls_fp_inv(bls_fp_double(x0))?
+    let x1 = bls_fp_mul(a.c1, inv_2x0)
+    let res = BlsFp2 { c0: x0, c1: x1 }
+    if bls_fp2_eq(bls_fp2_sq(res), a) { .Some(move res) } else { .None }
+}
+
+/// ZCash/IETF sign predicate for `Fp2`: inspects `c1` if non-zero, otherwise `c0`.
+pub fn bls_fp2_lexicographically_largest(a: BlsFp2) -> bool {
+    if !bls_fp_is_zero(a.c1) {
+        bls_fp_lexicographically_largest(a.c1)
+    } else {
+        bls_fp_lexicographically_largest(a.c0)
+    }
+}
+
+/// RFC 9380 `sgn0_m_eq_2(a)`.
+pub fn bls_fp2_sgn0(a: BlsFp2) -> u64 {
+    let s0 = bls_fp_sgn0(a.c0)
+    if bls_fp_is_zero(a.c0) { bls_fp_sgn0(a.c1) } else { s0 }
+}
+
+// ============================================================================
+// 5. Sextic Extension Fp6 = Fp2[v] / (v^3 - (1 + u))
+// ============================================================================
+
+pub struct BlsFp6 {
+    c0: BlsFp2
+    c1: BlsFp2
+    c2: BlsFp2
+}
+
+pub fn bls_fp6_zero() -> BlsFp6 {
+    BlsFp6 { c0: bls_fp2_zero(), c1: bls_fp2_zero(), c2: bls_fp2_zero() }
+}
+
+pub fn bls_fp6_one() -> BlsFp6 {
+    BlsFp6 { c0: bls_fp2_one(), c1: bls_fp2_zero(), c2: bls_fp2_zero() }
+}
+
+pub fn bls_fp6_eq(a: BlsFp6, b: BlsFp6) -> bool {
+    bls_fp2_eq(a.c0, b.c0) && bls_fp2_eq(a.c1, b.c1) && bls_fp2_eq(a.c2, b.c2)
+}
+
+pub fn bls_fp6_add(a: BlsFp6, b: BlsFp6) -> BlsFp6 {
+    BlsFp6 { c0: bls_fp2_add(a.c0, b.c0), c1: bls_fp2_add(a.c1, b.c1), c2: bls_fp2_add(a.c2, b.c2) }
+}
+
+pub fn bls_fp6_sub(a: BlsFp6, b: BlsFp6) -> BlsFp6 {
+    BlsFp6 { c0: bls_fp2_sub(a.c0, b.c0), c1: bls_fp2_sub(a.c1, b.c1), c2: bls_fp2_sub(a.c2, b.c2) }
+}
+
+pub fn bls_fp6_neg(a: BlsFp6) -> BlsFp6 {
+    BlsFp6 { c0: bls_fp2_neg(a.c0), c1: bls_fp2_neg(a.c1), c2: bls_fp2_neg(a.c2) }
+}
+
+/// Multiplies `a` by `v`: `(xi*c2, c0, c1)`.
+pub fn bls_fp6_mul_v(a: BlsFp6) -> BlsFp6 {
+    BlsFp6 { c0: bls_fp2_mul_xi(a.c2), c1: BlsFp2 { c0: a.c0.c0, c1: a.c0.c1 }, c2: BlsFp2 { c0: a.c1.c0, c1: a.c1.c1 } }
+}
+
+/// Karatsuba multiplication in `Fp6` (6 `Fp2` muls).
+pub fn bls_fp6_mul(a: BlsFp6, b: BlsFp6) -> BlsFp6 {
+    let v0 = bls_fp2_mul(a.c0, b.c0)
+    let v1 = bls_fp2_mul(a.c1, b.c1)
+    let v2 = bls_fp2_mul(a.c2, b.c2)
+    let t0 = bls_fp2_sub(bls_fp2_sub(bls_fp2_mul(bls_fp2_add(a.c1, a.c2), bls_fp2_add(b.c1, b.c2)), v1), v2)
+    let c0 = bls_fp2_add(bls_fp2_mul_xi(t0), v0)
+    let t1 = bls_fp2_sub(bls_fp2_sub(bls_fp2_mul(bls_fp2_add(a.c0, a.c1), bls_fp2_add(b.c0, b.c1)), v0), v1)
+    let c1 = bls_fp2_add(t1, bls_fp2_mul_xi(v2))
+    let t2 = bls_fp2_mul(bls_fp2_add(a.c0, a.c2), bls_fp2_add(b.c0, b.c2))
+    let c2 = bls_fp2_sub(bls_fp2_add(bls_fp2_sub(t2, v0), v1), v2)
+    BlsFp6 { c0: move c0, c1: move c1, c2: move c2 }
+}
+
+/// Chung-Hasan SQR2 squaring in `Fp6`.
+pub fn bls_fp6_sq(a: BlsFp6) -> BlsFp6 {
+    let s0 = bls_fp2_sq(a.c0)
+    let ab = bls_fp2_mul(a.c0, a.c1)
+    let s1 = bls_fp2_double(ab)
+    let s2 = bls_fp2_sq(bls_fp2_add(bls_fp2_sub(a.c0, a.c1), a.c2))
+    let bc = bls_fp2_mul(a.c1, a.c2)
+    let s3 = bls_fp2_double(bc)
+    let s4 = bls_fp2_sq(a.c2)
+    let c0 = bls_fp2_add(bls_fp2_mul_xi(s3), s0)
+    let c1 = bls_fp2_add(bls_fp2_mul_xi(s4), s1)
+    let c2 = bls_fp2_sub(bls_fp2_sub(bls_fp2_add(bls_fp2_add(s1, s2), s3), s0), s4)
+    BlsFp6 { c0: move c0, c1: move c1, c2: move c2 }
+}
+
+/// Sparse multiplication by `b0 + b1*v` (5 `Fp2` muls).
+priv fn bls_fp6_mul_by_01(a: BlsFp6, b0: BlsFp2, b1: BlsFp2) -> BlsFp6 {
+    let aa = bls_fp2_mul(a.c0, b0)
+    let bb = bls_fp2_mul(a.c1, b1)
+    let t0 = bls_fp2_sub(bls_fp2_mul(bls_fp2_add(a.c1, a.c2), b1), bb)
+    let c0 = bls_fp2_add(bls_fp2_mul_xi(t0), aa)
+    let c1 = bls_fp2_sub(bls_fp2_sub(bls_fp2_mul(bls_fp2_add(a.c0, a.c1), bls_fp2_add(b0, b1)), aa), bb)
+    let c2 = bls_fp2_add(bls_fp2_sub(bls_fp2_mul(bls_fp2_add(a.c0, a.c2), b0), aa), bb)
+    BlsFp6 { c0: move c0, c1: move c1, c2: move c2 }
+}
+
+/// Sparse multiplication by `b1*v` (3 `Fp2` muls).
+priv fn bls_fp6_mul_by_1(a: BlsFp6, b1: BlsFp2) -> BlsFp6 {
+    BlsFp6 {
+        c0: bls_fp2_mul_xi(bls_fp2_mul(a.c2, b1))
+        c1: bls_fp2_mul(a.c0, b1)
+        c2: bls_fp2_mul(a.c1, b1)
+    }
+}
+
+pub fn bls_fp6_inv(a: BlsFp6) -> Option<BlsFp6> {
+    let c0 = bls_fp2_sub(bls_fp2_sq(a.c0), bls_fp2_mul_xi(bls_fp2_mul(a.c1, a.c2)))
+    let c1 = bls_fp2_sub(bls_fp2_mul_xi(bls_fp2_sq(a.c2)), bls_fp2_mul(a.c0, a.c1))
+    let c2 = bls_fp2_sub(bls_fp2_sq(a.c1), bls_fp2_mul(a.c0, a.c2))
+    let norm = bls_fp2_add(
+        bls_fp2_mul_xi(bls_fp2_add(bls_fp2_mul(a.c2, c1), bls_fp2_mul(a.c1, c2))),
+        bls_fp2_mul(a.c0, c0),
+    )
+    let t = bls_fp2_inv(norm)?
+    .Some(BlsFp6 { c0: bls_fp2_mul(c0, t), c1: bls_fp2_mul(c1, t), c2: bls_fp2_mul(c2, t) })
+}
+
+// ============================================================================
+// 6. Degree-12 Extension Fp12 = Fp6[w] / (w^2 - v) (Pairing Target Field GT)
+// ============================================================================
+
+pub struct BlsFp12 {
+    c0: BlsFp6
+    c1: BlsFp6
+}
+
+pub fn bls_fp12_one() -> BlsFp12 {
+    BlsFp12 { c0: bls_fp6_one(), c1: bls_fp6_zero() }
+}
+
+pub fn bls_fp12_eq(a: BlsFp12, b: BlsFp12) -> bool {
+    bls_fp6_eq(a.c0, b.c0) && bls_fp6_eq(a.c1, b.c1)
+}
+
+pub fn bls_fp12_is_one(a: BlsFp12) -> bool {
+    bls_fp12_eq(a, bls_fp12_one())
+}
+
+pub fn bls_fp12_conjugate(a: BlsFp12) -> BlsFp12 {
+    BlsFp12 {
+        c0: BlsFp6 {
+            c0: BlsFp2 { c0: a.c0.c0.c0, c1: a.c0.c0.c1 }
+            c1: BlsFp2 { c0: a.c0.c1.c0, c1: a.c0.c1.c1 }
+            c2: BlsFp2 { c0: a.c0.c2.c0, c1: a.c0.c2.c1 }
+        }
+        c1: bls_fp6_neg(a.c1)
+    }
+}
+
+pub fn bls_fp12_mul(a: BlsFp12, b: BlsFp12) -> BlsFp12 {
+    let aa = bls_fp6_mul(a.c0, b.c0)
+    let bb = bls_fp6_mul(a.c1, b.c1)
+    let c0 = bls_fp6_add(aa, bls_fp6_mul_v(bb))
+    let c1 = bls_fp6_sub(bls_fp6_sub(bls_fp6_mul(bls_fp6_add(a.c0, a.c1), bls_fp6_add(b.c0, b.c1)), aa), bb)
+    BlsFp12 { c0: move c0, c1: move c1 }
+}
+
+pub fn bls_fp12_sq(a: BlsFp12) -> BlsFp12 {
+    let ab = bls_fp6_mul(a.c0, a.c1)
+    let t = bls_fp6_mul(bls_fp6_add(a.c0, a.c1), bls_fp6_add(a.c0, bls_fp6_mul_v(a.c1)))
+    let c0 = bls_fp6_sub(bls_fp6_sub(t, ab), bls_fp6_mul_v(ab))
+    let c1 = bls_fp6_add(ab, ab)
+    BlsFp12 { c0: move c0, c1: move c1 }
+}
+
+priv fn bls_fp4_sq(a: BlsFp2, b: BlsFp2) -> (BlsFp2, BlsFp2) {
+    let t0 = bls_fp2_sq(a)
+    let t1 = bls_fp2_sq(b)
+    let c0 = bls_fp2_add(bls_fp2_mul_xi(t1), t0)
+    let c1 = bls_fp2_sub(bls_fp2_sub(bls_fp2_sq(bls_fp2_add(a, b)), t0), t1)
+    (move c0, move c1)
+}
+
+/// Granger-Scott cyclotomic squaring for elements in `G_phi6(Fp12)`.
+pub fn bls_fp12_cyclotomic_sq(f: BlsFp12) -> BlsFp12 {
+    let (t0, t1) = bls_fp4_sq(f.c0.c0, f.c1.c1)
+    let a0 = bls_fp2_sub(t0, f.c0.c0); a0 = bls_fp2_add(bls_fp2_double(a0), t0)
+    let a1 = bls_fp2_add(t1, f.c1.c1); a1 = bls_fp2_add(bls_fp2_double(a1), t1)
+
+    let (t2, t3) = bls_fp4_sq(f.c1.c0, f.c0.c2)
+    let b0 = bls_fp2_sub(t2, f.c0.c1); b0 = bls_fp2_add(bls_fp2_double(b0), t2)
+    let b1 = bls_fp2_add(t3, f.c1.c2); b1 = bls_fp2_add(bls_fp2_double(b1), t3)
+
+    let (t4, t5) = bls_fp4_sq(f.c0.c1, f.c1.c2)
+    let t5_xi = bls_fp2_mul_xi(t5)
+    let c0 = bls_fp2_sub(t4, f.c0.c2); c0 = bls_fp2_add(bls_fp2_double(c0), t4)
+    let c1 = bls_fp2_add(t5_xi, f.c1.c0); c1 = bls_fp2_add(bls_fp2_double(c1), t5_xi)
+
+    BlsFp12 {
+        c0: BlsFp6 { c0: move a0, c1: move b0, c2: move c0 }
+        c1: BlsFp6 { c0: move c1, c1: move a1, c2: move b1 }
+    }
+}
+
+/// Sparse multiplication by M-type Miller line `(b0 + b1*v) + (b4*v)*w`.
+priv fn bls_fp12_mul_by_014(a: BlsFp12, b0: BlsFp2, b1: BlsFp2, b4: BlsFp2) -> BlsFp12 {
+    let aa = bls_fp6_mul_by_01(a.c0, b0, b1)
+    let bb = bls_fp6_mul_by_1(a.c1, b4)
+    let c0 = bls_fp6_add(bls_fp6_mul_v(bb), aa)
+    let c1 = bls_fp6_sub(bls_fp6_sub(bls_fp6_mul_by_01(bls_fp6_add(a.c0, a.c1), b0, bls_fp2_add(b1, b4)), aa), bb)
+    BlsFp12 { c0: move c0, c1: move c1 }
+}
+
+pub fn bls_fp12_inv(a: BlsFp12) -> Option<BlsFp12> {
+    let norm = bls_fp6_sub(bls_fp6_sq(a.c0), bls_fp6_mul_v(bls_fp6_sq(a.c1)))
+    let t = bls_fp6_inv(norm)?
+    .Some(BlsFp12 { c0: bls_fp6_mul(a.c0, t), c1: bls_fp6_neg(bls_fp6_mul(a.c1, t)) })
+}
+
+/// Frobenius endomorphism `a^p` in `Fp12`.
+pub fn bls_fp12_frobenius_p(a: BlsFp12) -> BlsFp12 {
+    let v1 = BlsFp2 { c0: BLS_FP_ZERO, c1: BLS_FROB_V1_C1 }
+    let v2 = BlsFp2 { c0: BLS_FROB_V2_C0, c1: BLS_FP_ZERO }
+    let w1 = BlsFp2 { c0: BLS_FROB_W1_C0, c1: BLS_FROB_W1_C1 }
+    let w3 = BlsFp2 { c0: BLS_FROB_W3_C0, c1: BLS_FROB_W3_C0 }
+    let w5 = BlsFp2 { c0: BLS_FROB_W5_C0, c1: BLS_FROB_W5_C1 }
+    let c0 = BlsFp6 {
+        c0: bls_fp2_conjugate(a.c0.c0)
+        c1: bls_fp2_mul(bls_fp2_conjugate(a.c0.c1), v1)
+        c2: bls_fp2_mul(bls_fp2_conjugate(a.c0.c2), v2)
+    }
+    let c1 = BlsFp6 {
+        c0: bls_fp2_mul(bls_fp2_conjugate(a.c1.c0), w1)
+        c1: bls_fp2_mul(bls_fp2_conjugate(a.c1.c1), w3)
+        c2: bls_fp2_mul(bls_fp2_conjugate(a.c1.c2), w5)
+    }
+    BlsFp12 { c0: move c0, c1: move c1 }
+}
+
+/// Raises `f` in `Fp12` to an arbitrary `u64` exponent.
+pub fn bls_fp12_pow_u64(f: BlsFp12, exp: u64) -> BlsFp12 {
+    let res = bls_fp12_one()
+    let started = false
+    let bit: u64 = 64
+    while bit > 0 {
+        bit -= 1
+        if started { res = bls_fp12_sq(res) }
+        if ((exp >> bit) & 1u64) == 1u64 {
+            res = bls_fp12_mul(res, f)
+            started = true
+        }
+    }
+    res
+}
+
+/// Raises `f` in `Fp12` to a 256-bit `BlsScalar` exponent.
+pub fn bls_fp12_pow_scalar(f: BlsFp12, s: BlsScalar) -> BlsFp12 {
+    let res = bls_fp12_one()
+    let started = false
+    let w_idx: u64 = 4
+    while w_idx > 0 {
+        w_idx -= 1
+        let word = s.limbs[w_idx]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            if started { res = bls_fp12_sq(res) }
+            if ((word >> bit) & 1u64) == 1u64 {
+                res = bls_fp12_mul(res, f)
+                started = true
+            }
+        }
+    }
+    res
+}
+
+/// Raises cyclotomic element `f` to `|x|` using Granger-Scott cyclotomic squaring, then conjugates (`x < 0`).
+priv fn bls_fp12_pow_x(f: BlsFp12) -> BlsFp12 {
+    let res = bls_fp12_one()
+    let started = false
+    let bit: u64 = 64
+    while bit > 0 {
+        bit -= 1
+        if started { res = bls_fp12_cyclotomic_sq(res) }
+        if ((BLS_X_ABS >> bit) & 1u64) == 1u64 {
+            res = bls_fp12_mul(res, f)
+            started = true
+        }
+    }
+    bls_fp12_conjugate(res)
+}
+
+/// Raises cyclotomic element `f` to `u64` exponent using cyclotomic squaring.
+priv fn bls_fp12_cyclotomic_pow_u64(f: BlsFp12, exp: u64) -> BlsFp12 {
+    let res = bls_fp12_one()
+    let started = false
+    let bit: u64 = 64
+    while bit > 0 {
+        bit -= 1
+        if started { res = bls_fp12_cyclotomic_sq(res) }
+        if ((exp >> bit) & 1u64) == 1u64 {
+            res = bls_fp12_mul(res, f)
+            started = true
+        }
+    }
+    res
+}
+
+// ============================================================================
+// 7. Elliptic Curve G1: y^2 = x^3 + 4 over Fp (Jacobian & Affine)
+// ============================================================================
+
+/// Point on `E1(Fp)` in Jacobian coordinates `(X, Y, Z)` (`x = X/Z^2, y = Y/Z^3`, infinity iff `Z == 0`).
+pub struct BlsG1 {
+    x: BlsFp
+    y: BlsFp
+    z: BlsFp
+}
+
+pub struct BlsG1Affine {
+    x: BlsFp
+    y: BlsFp
+    infinity: bool
+}
+
+pub fn bls_g1_infinity() -> BlsG1 { BlsG1 { x: BLS_FP_ZERO, y: BLS_FP_ONE, z: BLS_FP_ZERO } }
+pub fn bls_g1_generator() -> BlsG1 { BlsG1 { x: BLS_FP_G1_X, y: BLS_FP_G1_Y, z: BLS_FP_ONE } }
+pub fn bls_g1_is_infinity(p: BlsG1) -> bool { bls_fp_is_zero(p.z) }
+pub fn bls_g1_clone(p: BlsG1) -> BlsG1 { BlsG1 { x: p.x, y: p.y, z: p.z } }
+
+pub fn bls_g1_neg(p: BlsG1) -> BlsG1 {
+    if bls_g1_is_infinity(p) { return bls_g1_infinity() }
+    BlsG1 { x: p.x, y: bls_fp_neg(p.y), z: p.z }
+}
+
+pub fn bls_g1_eq(p: BlsG1, q: BlsG1) -> bool {
+    let p_inf = bls_g1_is_infinity(p)
+    let q_inf = bls_g1_is_infinity(q)
+    if p_inf && q_inf { return true }
+    if p_inf || q_inf { return false }
+    let z1sq = bls_fp_sq(p.z)
+    let z2sq = bls_fp_sq(q.z)
+    if bls_fp_mul(p.x, z2sq) != bls_fp_mul(q.x, z1sq) { return false }
+    bls_fp_mul(bls_fp_mul(p.y, z2sq), q.z) == bls_fp_mul(bls_fp_mul(q.y, z1sq), p.z)
+}
+
+/// Jacobian point doubling on `E1(Fp): y^2 = x^3 + 4` (`a = 0`).
+pub fn bls_g1_double(p: BlsG1) -> BlsG1 {
+    if bls_g1_is_infinity(p) || bls_fp_is_zero(p.y) { return bls_g1_infinity() }
+    let a = bls_fp_sq(p.x)
+    let b = bls_fp_sq(p.y)
+    let c = bls_fp_sq(b)
+    let d = bls_fp_double(bls_fp_sub(bls_fp_sub(bls_fp_sq(bls_fp_add(p.x, b)), a), c))
+    let e = bls_fp_add(bls_fp_double(a), a)
+    let f = bls_fp_sq(e)
+    let x3 = bls_fp_sub(f, bls_fp_double(d))
+    let c8 = bls_fp_double(bls_fp_double(bls_fp_double(c)))
+    let y3 = bls_fp_sub(bls_fp_mul(e, bls_fp_sub(d, x3)), c8)
+    let z3 = bls_fp_double(bls_fp_mul(p.y, p.z))
+    BlsG1 { x: x3, y: y3, z: z3 }
+}
+
+/// Complete Jacobian point addition on `E1(Fp)`.
+pub fn bls_g1_add(p: BlsG1, q: BlsG1) -> BlsG1 {
+    if bls_g1_is_infinity(p) { return bls_g1_clone(q) }
+    if bls_g1_is_infinity(q) { return bls_g1_clone(p) }
+    let z1z1 = bls_fp_sq(p.z)
+    let z2z2 = bls_fp_sq(q.z)
+    let u1 = bls_fp_mul(p.x, z2z2)
+    let u2 = bls_fp_mul(q.x, z1z1)
+    let s1 = bls_fp_mul(bls_fp_mul(p.y, q.z), z2z2)
+    let s2 = bls_fp_mul(bls_fp_mul(q.y, p.z), z1z1)
+    let h = bls_fp_sub(u2, u1)
+    let r = bls_fp_sub(s2, s1)
+    if bls_fp_is_zero(h) {
+        if bls_fp_is_zero(r) { return bls_g1_double(p) }
+        return bls_g1_infinity()
+    }
+    let hh = bls_fp_sq(h)
+    let i = bls_fp_double(bls_fp_double(hh))
+    let j = bls_fp_mul(h, i)
+    let r2 = bls_fp_double(r)
+    let v = bls_fp_mul(u1, i)
+    let x3 = bls_fp_sub(bls_fp_sub(bls_fp_sq(r2), j), bls_fp_double(v))
+    let y3 = bls_fp_sub(bls_fp_mul(r2, bls_fp_sub(v, x3)), bls_fp_double(bls_fp_mul(s1, j)))
+    let z3 = bls_fp_mul(bls_fp_sub(bls_fp_sub(bls_fp_sq(bls_fp_add(p.z, q.z)), z1z1), z2z2), h)
+    BlsG1 { x: x3, y: y3, z: z3 }
+}
+
+pub fn bls_g1_sub(p: BlsG1, q: BlsG1) -> BlsG1 { bls_g1_add(p, bls_g1_neg(q)) }
+
+pub fn bls_g1_mul_u64(p: BlsG1, k: u64) -> BlsG1 {
+    if k == 0u64 || bls_g1_is_infinity(p) { return bls_g1_infinity() }
+    let acc = bls_g1_infinity()
+    let bit: u64 = 64
+    while bit > 0 {
+        bit -= 1
+        acc = bls_g1_double(acc)
+        if ((k >> bit) & 1u64) == 1u64 {
+            acc = bls_g1_add(acc, p)
+        }
+    }
+    acc
+}
+
+pub fn bls_g1_mul_scalar(p: BlsG1, s: BlsScalar) -> BlsG1 {
+    if bls_scalar_is_zero(s) || bls_g1_is_infinity(p) { return bls_g1_infinity() }
+    let acc = bls_g1_infinity()
+    let w_idx: u64 = 4
+    while w_idx > 0 {
+        w_idx -= 1
+        let word = s.limbs[w_idx]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            acc = bls_g1_double(acc)
+            if ((word >> bit) & 1u64) == 1u64 {
+                acc = bls_g1_add(acc, p)
+            }
+        }
+    }
+    acc
+}
+
+pub fn bls_g1_to_affine(p: BlsG1) -> BlsG1Affine {
+    if bls_g1_is_infinity(p) {
+        return BlsG1Affine { x: BLS_FP_ZERO, y: BLS_FP_ZERO, infinity: true }
+    }
+    let z_inv = bls_fp_inv(p.z) ?? return BlsG1Affine { x: BLS_FP_ZERO, y: BLS_FP_ZERO, infinity: true }
+    let z_inv2 = bls_fp_sq(z_inv)
+    let z_inv3 = bls_fp_mul(z_inv2, z_inv)
+    BlsG1Affine { x: bls_fp_mul(p.x, z_inv2), y: bls_fp_mul(p.y, z_inv3), infinity: false }
+}
+
+/// Checks whether affine point satisfies `y^2 == x^3 + 4`.
+priv fn bls_g1_on_curve(x: BlsFp, y: BlsFp) -> bool {
+    bls_fp_sq(y) == bls_fp_add(bls_fp_mul(bls_fp_sq(x), x), BLS_FP_4)
+}
+
+/// Strict G1 prime-order subgroup check via Bowe's endomorphism:
+/// `[x^2] P == -sigma(P)` where `sigma(X, Y, Z) = (beta * X, Y, Z)`.
+/// Rejects every non-`r` torsion factor of `h1 = (x - 1)^2 / 3`.
+pub fn bls_g1_in_subgroup(p: BlsG1) -> bool {
+    if bls_g1_is_infinity(p) { return true }
+    let x_p = bls_g1_mul_u64(p, BLS_X_ABS)
+    let x2_p = bls_g1_mul_u64(x_p, BLS_X_ABS)
+    let neg_sigma = BlsG1 { x: bls_fp_mul(p.x, BLS_FP_BETA_G1), y: bls_fp_neg(p.y), z: p.z }
+    bls_g1_eq(x2_p, neg_sigma)
+}
+
+/// ZCash/IETF 48-byte compressed G1 serialization.
+pub fn bls_g1_compress(p: BlsG1) -> [u8; 48] {
+    let aff = bls_g1_to_affine(p)
+    let out: [u8; 48] = [0u8; 48]
+    if aff.infinity {
+        out[0] = 0xc0u8
+        return out
+    }
+    out = bls_fp_to_be_bytes(aff.x)
+    out[0] |= 0x80u8
+    if bls_fp_lexicographically_largest(aff.y) {
+        out[0] |= 0x20u8
+    }
+    out
+}
+
+/// ZCash/IETF 48-byte compressed G1 deserialization with strict canonical, curve, and subgroup checks.
+pub fn bls_g1_decompress(bytes: [u8]) -> Option<BlsG1> {
+    if bytes.len() != 48 { return .None }
+    let b0 = bytes[0]
+    let c_flag = (b0 & 0x80u8) != 0u8
+    let i_flag = (b0 & 0x40u8) != 0u8
+    let s_flag = (b0 & 0x20u8) != 0u8
+    if !c_flag { return .None }
+    if i_flag {
+        if s_flag || (b0 & 0x1fu8) != 0u8 { return .None }
+        for i in 1u64..48 {
+            if bytes[i] != 0u8 { return .None }
+        }
+        return .Some(bls_g1_infinity())
+    }
+    let clean: [u8; 48] = [0u8; 48]
+    for i in 0u64..48 { clean[i] = bytes[i] }
+    clean[0] &= 0x1fu8
+    let x = bls_fp_from_be_bytes(clean)?
+    let rhs = bls_fp_add(bls_fp_mul(bls_fp_sq(x), x), BLS_FP_4)
+    let y = bls_fp_sqrt(rhs)?
+    if bls_fp_lexicographically_largest(y) != s_flag {
+        y = bls_fp_neg(y)
+    }
+    if !bls_g1_on_curve(x, y) { return .None }
+    let pt = BlsG1 { x, y, z: BLS_FP_ONE }
+    if !bls_g1_in_subgroup(pt) { return .None }
+    .Some(move pt)
+}
+
+// ============================================================================
+// 8. Elliptic Curve G2: y^2 = x^3 + 4(1 + u) over Fp2 (Jacobian & Affine)
+// ============================================================================
+
+/// Point on `E2(Fp2)` in Jacobian coordinates `(X, Y, Z)` (infinity iff `Z == 0`).
+pub struct BlsG2 {
+    x: BlsFp2
+    y: BlsFp2
+    z: BlsFp2
+}
+
+pub struct BlsG2Affine {
+    x: BlsFp2
+    y: BlsFp2
+    infinity: bool
+}
+
+priv fn bls_g2_b() -> BlsFp2 { BlsFp2 { c0: BLS_FP_4, c1: BLS_FP_4 } }
+
+pub fn bls_g2_infinity() -> BlsG2 {
+    BlsG2 { x: bls_fp2_zero(), y: bls_fp2_one(), z: bls_fp2_zero() }
+}
+
+pub fn bls_g2_generator() -> BlsG2 {
+    BlsG2 {
+        x: BlsFp2 { c0: BLS_FP_G2_X0, c1: BLS_FP_G2_X1 }
+        y: BlsFp2 { c0: BLS_FP_G2_Y0, c1: BLS_FP_G2_Y1 }
+        z: bls_fp2_one()
+    }
+}
+
+pub fn bls_g2_is_infinity(p: BlsG2) -> bool { bls_fp2_is_zero(p.z) }
+
+pub fn bls_g2_clone(p: BlsG2) -> BlsG2 {
+    BlsG2 {
+        x: BlsFp2 { c0: p.x.c0, c1: p.x.c1 }
+        y: BlsFp2 { c0: p.y.c0, c1: p.y.c1 }
+        z: BlsFp2 { c0: p.z.c0, c1: p.z.c1 }
+    }
+}
+
+pub fn bls_g2_neg(p: BlsG2) -> BlsG2 {
+    if bls_g2_is_infinity(p) { return bls_g2_infinity() }
+    BlsG2 {
+        x: BlsFp2 { c0: p.x.c0, c1: p.x.c1 }
+        y: bls_fp2_neg(p.y)
+        z: BlsFp2 { c0: p.z.c0, c1: p.z.c1 }
+    }
+}
+
+pub fn bls_g2_eq(p: BlsG2, q: BlsG2) -> bool {
+    let p_inf = bls_g2_is_infinity(p)
+    let q_inf = bls_g2_is_infinity(q)
+    if p_inf && q_inf { return true }
+    if p_inf || q_inf { return false }
+    let z1sq = bls_fp2_sq(p.z)
+    let z2sq = bls_fp2_sq(q.z)
+    if !bls_fp2_eq(bls_fp2_mul(p.x, z2sq), bls_fp2_mul(q.x, z1sq)) { return false }
+    bls_fp2_eq(bls_fp2_mul(bls_fp2_mul(p.y, z2sq), q.z), bls_fp2_mul(bls_fp2_mul(q.y, z1sq), p.z))
+}
+
+/// Jacobian point doubling on `E2(Fp2): y^2 = x^3 + 4(1 + u)` (`a = 0`).
+pub fn bls_g2_double(p: BlsG2) -> BlsG2 {
+    if bls_g2_is_infinity(p) || bls_fp2_is_zero(p.y) { return bls_g2_infinity() }
+    let a = bls_fp2_sq(p.x)
+    let b = bls_fp2_sq(p.y)
+    let c = bls_fp2_sq(b)
+    let d = bls_fp2_double(bls_fp2_sub(bls_fp2_sub(bls_fp2_sq(bls_fp2_add(p.x, b)), a), c))
+    let e = bls_fp2_add(bls_fp2_double(a), a)
+    let f = bls_fp2_sq(e)
+    let x3 = bls_fp2_sub(f, bls_fp2_double(d))
+    let c8 = bls_fp2_double(bls_fp2_double(bls_fp2_double(c)))
+    let y3 = bls_fp2_sub(bls_fp2_mul(e, bls_fp2_sub(d, x3)), c8)
+    let z3 = bls_fp2_double(bls_fp2_mul(p.y, p.z))
+    BlsG2 { x: move x3, y: move y3, z: move z3 }
+}
+
+/// Complete Jacobian point addition on `E2(Fp2)`.
+pub fn bls_g2_add(p: BlsG2, q: BlsG2) -> BlsG2 {
+    if bls_g2_is_infinity(p) { return bls_g2_clone(q) }
+    if bls_g2_is_infinity(q) { return bls_g2_clone(p) }
+    let z1z1 = bls_fp2_sq(p.z)
+    let z2z2 = bls_fp2_sq(q.z)
+    let u1 = bls_fp2_mul(p.x, z2z2)
+    let u2 = bls_fp2_mul(q.x, z1z1)
+    let s1 = bls_fp2_mul(bls_fp2_mul(p.y, q.z), z2z2)
+    let s2 = bls_fp2_mul(bls_fp2_mul(q.y, p.z), z1z1)
+    let h = bls_fp2_sub(u2, u1)
+    let r = bls_fp2_sub(s2, s1)
+    if bls_fp2_is_zero(h) {
+        if bls_fp2_is_zero(r) { return bls_g2_double(p) }
+        return bls_g2_infinity()
+    }
+    let hh = bls_fp2_sq(h)
+    let i = bls_fp2_double(bls_fp2_double(hh))
+    let j = bls_fp2_mul(h, i)
+    let r2 = bls_fp2_double(r)
+    let v = bls_fp2_mul(u1, i)
+    let x3 = bls_fp2_sub(bls_fp2_sub(bls_fp2_sq(r2), j), bls_fp2_double(v))
+    let y3 = bls_fp2_sub(bls_fp2_mul(r2, bls_fp2_sub(v, x3)), bls_fp2_double(bls_fp2_mul(s1, j)))
+    let z3 = bls_fp2_mul(bls_fp2_sub(bls_fp2_sub(bls_fp2_sq(bls_fp2_add(p.z, q.z)), z1z1), z2z2), h)
+    BlsG2 { x: move x3, y: move y3, z: move z3 }
+}
+
+pub fn bls_g2_sub(p: BlsG2, q: BlsG2) -> BlsG2 { bls_g2_add(p, bls_g2_neg(q)) }
+
+pub fn bls_g2_mul_u64(p: BlsG2, k: u64) -> BlsG2 {
+    if k == 0u64 || bls_g2_is_infinity(p) { return bls_g2_infinity() }
+    let acc = bls_g2_infinity()
+    let bit: u64 = 64
+    while bit > 0 {
+        bit -= 1
+        acc = bls_g2_double(acc)
+        if ((k >> bit) & 1u64) == 1u64 {
+            acc = bls_g2_add(acc, p)
+        }
+    }
+    acc
+}
+
+pub fn bls_g2_mul_scalar(p: BlsG2, s: BlsScalar) -> BlsG2 {
+    if bls_scalar_is_zero(s) || bls_g2_is_infinity(p) { return bls_g2_infinity() }
+    let acc = bls_g2_infinity()
+    let w_idx: u64 = 4
+    while w_idx > 0 {
+        w_idx -= 1
+        let word = s.limbs[w_idx]
+        let bit: u64 = 64
+        while bit > 0 {
+            bit -= 1
+            acc = bls_g2_double(acc)
+            if ((word >> bit) & 1u64) == 1u64 {
+                acc = bls_g2_add(acc, p)
+            }
+        }
+    }
+    acc
+}
+
+pub fn bls_g2_to_affine(p: BlsG2) -> BlsG2Affine {
+    if bls_g2_is_infinity(p) {
+        return BlsG2Affine { x: bls_fp2_zero(), y: bls_fp2_zero(), infinity: true }
+    }
+    let z_inv = bls_fp2_inv(p.z) ?? return BlsG2Affine { x: bls_fp2_zero(), y: bls_fp2_zero(), infinity: true }
+    let z_inv2 = bls_fp2_sq(z_inv)
+    let z_inv3 = bls_fp2_mul(z_inv2, z_inv)
+    BlsG2Affine { x: bls_fp2_mul(p.x, z_inv2), y: bls_fp2_mul(p.y, z_inv3), infinity: false }
+}
+
+priv fn bls_g2_on_curve(x: BlsFp2, y: BlsFp2) -> bool {
+    bls_fp2_eq(bls_fp2_sq(y), bls_fp2_add(bls_fp2_mul(bls_fp2_sq(x), x), bls_g2_b()))
+}
+
+/// Untwist-Frobenius-twist endomorphism `psi(X, Y, Z)` directly in Jacobian coordinates.
+priv fn bls_g2_psi(p: BlsG2) -> BlsG2 {
+    if bls_g2_is_infinity(p) { return bls_g2_infinity() }
+    let psi_x = BlsFp2 { c0: BLS_FP_ZERO, c1: BLS_PSI_X_C1 }
+    let psi_y = BlsFp2 { c0: BLS_PSI_Y_C0, c1: BLS_PSI_Y_C1 }
+    BlsG2 {
+        x: bls_fp2_mul(bls_fp2_conjugate(p.x), psi_x)
+        y: bls_fp2_mul(bls_fp2_conjugate(p.y), psi_y)
+        z: bls_fp2_conjugate(p.z)
+    }
+}
+
+/// Strict G2 prime-order subgroup check (Scott 2021): `psi(Q) == [x] Q = -([|x|] Q)`.
+pub fn bls_g2_in_subgroup(q: BlsG2) -> bool {
+    if bls_g2_is_infinity(q) { return true }
+    bls_g2_eq(bls_g2_psi(q), bls_g2_neg(bls_g2_mul_u64(q, BLS_X_ABS)))
+}
+
+/// ZCash/IETF 96-byte compressed G2 serialization (`x.c1 || x.c0`, flags in byte 0).
+pub fn bls_g2_compress(p: BlsG2) -> [u8; 96] {
+    let aff = bls_g2_to_affine(p)
+    let out: [u8; 96] = [0u8; 96]
+    if aff.infinity {
+        out[0] = 0xc0u8
+        return out
+    }
+    let c1_bytes = bls_fp_to_be_bytes(aff.x.c1)
+    let c0_bytes = bls_fp_to_be_bytes(aff.x.c0)
+    for i in 0u64..48 {
+        out[i] = c1_bytes[i]
+        out[48 + i] = c0_bytes[i]
+    }
+    out[0] |= 0x80u8
+    if bls_fp2_lexicographically_largest(aff.y) {
+        out[0] |= 0x20u8
+    }
+    out
+}
+
+/// ZCash/IETF 96-byte compressed G2 deserialization with strict canonical, curve, and subgroup checks.
+pub fn bls_g2_decompress(bytes: [u8]) -> Option<BlsG2> {
+    if bytes.len() != 96 { return .None }
+    let b0 = bytes[0]
+    let c_flag = (b0 & 0x80u8) != 0u8
+    let i_flag = (b0 & 0x40u8) != 0u8
+    let s_flag = (b0 & 0x20u8) != 0u8
+    if !c_flag { return .None }
+    if i_flag {
+        if s_flag || (b0 & 0x1fu8) != 0u8 { return .None }
+        for i in 1u64..96 {
+            if bytes[i] != 0u8 { return .None }
+        }
+        return .Some(bls_g2_infinity())
+    }
+    let c1_buf: [u8; 48] = [0u8; 48]
+    let c0_buf: [u8; 48] = [0u8; 48]
+    for i in 0u64..48 {
+        c1_buf[i] = bytes[i]
+        c0_buf[i] = bytes[48 + i]
+    }
+    c1_buf[0] &= 0x1fu8
+    let x1 = bls_fp_from_be_bytes(c1_buf)?
+    let x0 = bls_fp_from_be_bytes(c0_buf)?
+    let x = BlsFp2 { c0: x0, c1: x1 }
+    let rhs = bls_fp2_add(bls_fp2_mul(bls_fp2_sq(x), x), bls_g2_b())
+    let y = bls_fp2_sqrt(rhs)?
+    if bls_fp2_lexicographically_largest(y) != s_flag {
+        y = bls_fp2_neg(y)
+    }
+    if !bls_g2_on_curve(x, y) { return .None }
+    let pt = BlsG2 { x: move x, y: move y, z: bls_fp2_one() }
+    if !bls_g2_in_subgroup(pt) { return .None }
+    .Some(move pt)
+}
+
+// ============================================================================
+// 9. Optimal Ate Pairing e(P, Q) (Miller Loop + Exact Final Exponentiation)
+// ============================================================================
+
+priv struct BlsLine {
+    c0: BlsFp2
+    c1: BlsFp2
+    c4: BlsFp2
+}
+
+/// Jacobian doubling step on `T in E2(Fp2)` + tangent line evaluation at affine `P in E1(Fp)`.
+priv fn bls_miller_double_step(mut t: BlsG2, p: BlsG1Affine) -> BlsLine {
+    let tmp0 = bls_fp2_sq(t.x)
+    let tmp1 = bls_fp2_sq(t.y)
+    let tmp2 = bls_fp2_sq(tmp1)
+    let tmp3 = bls_fp2_double(bls_fp2_sub(bls_fp2_sub(bls_fp2_sq(bls_fp2_add(t.x, tmp1)), tmp0), tmp2))
+    let tmp4 = bls_fp2_add(bls_fp2_double(tmp0), tmp0)
+    let tmp5 = bls_fp2_sq(tmp4)
+    let zsq = bls_fp2_sq(t.z)
+    let x_new = bls_fp2_sub(tmp5, bls_fp2_double(tmp3))
+    let z_new = bls_fp2_sub(bls_fp2_sub(bls_fp2_sq(bls_fp2_add(t.y, t.z)), tmp1), zsq)
+    let tmp2_8 = bls_fp2_double(bls_fp2_double(bls_fp2_double(tmp2)))
+    let y_new = bls_fp2_sub(bls_fp2_mul(bls_fp2_sub(tmp3, x_new), tmp4), tmp2_8)
+
+    let c0 = bls_fp2_sub(bls_fp2_mul(tmp4, t.x), bls_fp2_double(tmp1))
+    let c1 = bls_fp2_mul_fp(bls_fp2_neg(bls_fp2_mul(tmp4, zsq)), p.x)
+    let c4 = bls_fp2_mul_fp(bls_fp2_mul(z_new, zsq), p.y)
+
+    t = BlsG2 { x: move x_new, y: move y_new, z: move z_new }
+    BlsLine { c0: move c0, c1: move c1, c4: move c4 }
+}
+
+/// Jacobian mixed addition `T + Q_aff` + chord line evaluation at affine `P in E1(Fp)`.
+priv fn bls_miller_add_step(mut t: BlsG2, q: BlsG2Affine, p: BlsG1Affine) -> BlsLine {
+    let z1sq = bls_fp2_sq(t.z)
+    let h = bls_fp2_sub(bls_fp2_mul(q.x, z1sq), t.x)
+    let r = bls_fp2_sub(bls_fp2_mul(bls_fp2_mul(q.y, z1sq), t.z), t.y)
+    let hh = bls_fp2_sq(h)
+    let i = bls_fp2_double(bls_fp2_double(hh))
+    let j = bls_fp2_mul(h, i)
+    let r2 = bls_fp2_double(r)
+    let v = bls_fp2_mul(t.x, i)
+    let x3 = bls_fp2_sub(bls_fp2_sub(bls_fp2_sq(r2), j), bls_fp2_double(v))
+    let y3 = bls_fp2_sub(bls_fp2_mul(r2, bls_fp2_sub(v, x3)), bls_fp2_double(bls_fp2_mul(t.y, j)))
+    let z3 = bls_fp2_sub(bls_fp2_sub(bls_fp2_sq(bls_fp2_add(t.z, h)), z1sq), hh)
+
+    let c0 = bls_fp2_sub(bls_fp2_mul(r2, q.x), bls_fp2_mul(z3, q.y))
+    let c1 = bls_fp2_mul_fp(bls_fp2_neg(r2), p.x)
+    let c4 = bls_fp2_mul_fp(z3, p.y)
+
+    t = BlsG2 { x: move x3, y: move y3, z: move z3 }
+    BlsLine { c0: move c0, c1: move c1, c4: move c4 }
+}
+
+/// Optimal Ate Miller loop over `(P, Q)` (returns `1` if either point is infinity).
+pub fn bls_miller_loop(p: BlsG1, q: BlsG2) -> BlsFp12 {
+    let p_aff = bls_g1_to_affine(p)
+    let q_aff = bls_g2_to_affine(q)
+    if p_aff.infinity || q_aff.infinity { return bls_fp12_one() }
+    let t = BlsG2 {
+        x: BlsFp2 { c0: q_aff.x.c0, c1: q_aff.x.c1 }
+        y: BlsFp2 { c0: q_aff.y.c0, c1: q_aff.y.c1 }
+        z: bls_fp2_one()
+    }
+    let f = bls_fp12_one()
+    let bit: u64 = 63
+    while bit > 0 {
+        bit -= 1
+        f = bls_fp12_sq(f)
+        let d_line = bls_miller_double_step(mut t, p_aff)
+        f = bls_fp12_mul_by_014(f, d_line.c0, d_line.c1, d_line.c4)
+        if ((BLS_X_ABS >> bit) & 1u64) == 1u64 {
+            let a_line = bls_miller_add_step(mut t, q_aff, p_aff)
+            f = bls_fp12_mul_by_014(f, a_line.c0, a_line.c1, a_line.c4)
+        }
+    }
+    // Since x < 0, conjugate before final exponentiation (inverts after easy part f^(p^6 - 1)).
+    bls_fp12_conjugate(f)
+}
+
+/// Exact BLS12-381 final exponentiation `f^((p^12 - 1) / r)`.
+pub fn bls_final_exponentiation(f: BlsFp12) -> BlsFp12 {
+    // Easy part: f1 = f^((p^6 - 1)(p^2 + 1))
+    let f_inv = bls_fp12_inv(f) ?? return bls_fp12_one()
+    let t0 = bls_fp12_mul(bls_fp12_conjugate(f), f_inv)
+    let f_easy = bls_fp12_mul(bls_fp12_frobenius_p(bls_fp12_frobenius_p(t0)), t0)
+
+    // Hard part: exact (p^4 - p^2 + 1) / r = ((x - 1)^2 / 3) * (x + p) * (x^2 + p^2 - 1) + 1
+    let y1 = bls_fp12_mul(bls_fp12_pow_x(f_easy), bls_fp12_frobenius_p(f_easy))
+    let y1_x2 = bls_fp12_pow_x(bls_fp12_pow_x(y1))
+    let y1_p2 = bls_fp12_frobenius_p(bls_fp12_frobenius_p(y1))
+    let y2 = bls_fp12_mul(bls_fp12_mul(y1_x2, y1_p2), bls_fp12_conjugate(y1))
+    let y3 = bls_fp12_mul(bls_fp12_pow_x(y2), bls_fp12_conjugate(y2))
+    let y4 = bls_fp12_conjugate(bls_fp12_cyclotomic_pow_u64(y3, BLS_X_ABS_PLUS_1_DIV_3))
+    bls_fp12_mul(y4, f_easy)
+}
+
+/// Optimal Ate pairing `e(P, Q) in GT <= Fp12*`.
+pub fn bls_pairing(p: BlsG1, q: BlsG2) -> BlsFp12 {
+    bls_final_exponentiation(bls_miller_loop(p, q))
+}
+
+/// Checks `e(p1, q1) * e(p2, q2) == 1` using a single final exponentiation.
+pub fn bls_pairing_product_is_one(p1: BlsG1, q1: BlsG2, p2: BlsG1, q2: BlsG2) -> bool {
+    let m1 = bls_miller_loop(p1, q1)
+    let m2 = bls_miller_loop(p2, q2)
+    bls_fp12_is_one(bls_final_exponentiation(bls_fp12_mul(m1, m2)))
+}
+
+// ============================================================================
+// 10. RFC 9380 Hash-to-Curve `hash_to_g2` (XMD:SHA-256 + SSWU + 3-Isogeny)
+// ============================================================================
+
+/// RFC 9380 Section 5.3.1 `expand_message_xmd` with SHA-256 (`len_in_bytes == 256` for `hash_to_g2`).
+priv fn bls_expand_message_xmd_256(msg: [u8], dst: [u8]) -> [u8; 256] {
+    // Handle oversize DST (> 255 bytes) per RFC 9380 Section 5.3.3.
+    let dst_eff: Vec<u8> = []
+    if dst.len() > 255 {
+        let hd = std.crypto.Sha256.new()
+        hd.update(b"H2C-OVERSIZE-DST-")
+        hd.update(dst)
+        let digest = hd.finish()
+        for i in 0u64..32 { dst_eff.push(digest[i]) }
+    } else {
+        for i in 0..dst.len() { dst_eff.push(dst[i]) }
+    }
+    let dst_len_byte: [u8; 1] = [dst_eff.len().to_u8()]
+    let z_pad: [u8; 64] = [0u8; 64]
+    let lib_and_zero: [u8; 3] = [0x01u8, 0x00u8, 0x00u8] // I2OSP(256, 2) || I2OSP(0, 1)
+
+    let h0 = std.crypto.Sha256.new()
+    h0.update(z_pad)
+    h0.update(msg)
+    h0.update(lib_and_zero)
+    h0.update(dst_eff)
+    h0.update(dst_len_byte)
+    let b0 = h0.finish()
+
+    let out: [u8; 256] = [0u8; 256]
+    let h1 = std.crypto.Sha256.new()
+    let idx1: [u8; 1] = [1u8]
+    h1.update(b0)
+    h1.update(idx1)
+    h1.update(dst_eff)
+    h1.update(dst_len_byte)
+    let prev = h1.finish()
+    for j in 0u64..32 { out[j] = prev[j] }
+
+    // Blocks 2..=8 (256 / 32 = 8 blocks)
+    for blk in 2u64..9 {
+        let xored: [u8; 32] = [0u8; 32]
+        for j in 0u64..32 { xored[j] = b0[j] ^ prev[j] }
+        let idx_b: [u8; 1] = [blk.to_u8()]
+        let hi = std.crypto.Sha256.new()
+        hi.update(xored)
+        hi.update(idx_b)
+        hi.update(dst_eff)
+        hi.update(dst_len_byte)
+        prev = hi.finish()
+        let off = (blk - 1) * 32
+        for j in 0u64..32 { out[off + j] = prev[j] }
+    }
+    out
+}
+
+/// Simplified SWU map onto isogenous curve `E2': y^2 = x^3 + 240u*x + 1012(1+u)` (RFC 9380 Section 6.6.2).
+priv fn bls_map_to_curve_sswu_g2(u: BlsFp2) -> (BlsFp2, BlsFp2) {
+    let a_iso = BlsFp2 { c0: BLS_FP_ZERO, c1: BLS_FP_240 }
+    let b_iso = BlsFp2 { c0: BLS_FP_1012, c1: BLS_FP_1012 }
+    let z_sswu = BlsFp2 { c0: BLS_FP_NEG_2, c1: BLS_FP_NEG_1 }
+    let neg_b_over_a = BlsFp2 { c0: BLS_SSWU_NEG_B_OVER_A_C0, c1: BLS_SSWU_NEG_B_OVER_A_C1 }
+    let b_over_za = BlsFp2 { c0: BLS_SSWU_B_OVER_ZA_C0, c1: BLS_SSWU_B_OVER_ZA_C1 }
+
+    let tv1 = bls_fp2_mul(z_sswu, bls_fp2_sq(u))
+    let tv2 = bls_fp2_add(bls_fp2_sq(tv1), tv1)
+    let x1 = if bls_fp2_is_zero(tv2) {
+        move b_over_za
+    } else {
+        let tv2_inv = bls_fp2_inv(tv2) ?? bls_fp2_zero()
+        bls_fp2_mul(neg_b_over_a, bls_fp2_add(bls_fp2_one(), tv2_inv))
+    }
+    let gx1 = bls_fp2_add(bls_fp2_add(bls_fp2_mul(bls_fp2_sq(x1), x1), bls_fp2_mul(a_iso, x1)), b_iso)
+    let x2 = bls_fp2_mul(tv1, x1)
+    let gx2 = bls_fp2_add(bls_fp2_add(bls_fp2_mul(bls_fp2_sq(x2), x2), bls_fp2_mul(a_iso, x2)), b_iso)
+
+    let x = bls_fp2_zero()
+    let y = bls_fp2_zero()
+    match bls_fp2_sqrt(gx1) {
+        .Some(sy) => {
+            x = move x1
+            y = move sy
+        },
+        .None => {
+            x = move x2
+            y = bls_fp2_sqrt(gx2) ?? bls_fp2_zero()
+        },
+    }
+    if bls_fp2_sgn0(u) != bls_fp2_sgn0(y) {
+        y = bls_fp2_neg(y)
+    }
+    (move x, move y)
+}
+
+/// RFC 9380 Appendix E.3 3-isogeny map from `E2'(Fp2)` to `E2(Fp2)`.
+priv fn bls_iso_map_g2(x: BlsFp2, y: BlsFp2) -> BlsG2 {
+    let k10 = BlsFp2 { c0: BLS_ISO_K10_C0, c1: BLS_ISO_K10_C0 }
+    let k11 = BlsFp2 { c0: BLS_FP_ZERO, c1: BLS_ISO_K11_C1 }
+    let k12 = BlsFp2 { c0: BLS_ISO_K12_C0, c1: BLS_ISO_K12_C1 }
+    let k13 = BlsFp2 { c0: BLS_ISO_K13_C0, c1: BLS_FP_ZERO }
+
+    let k20 = BlsFp2 { c0: BLS_FP_ZERO, c1: BLS_ISO_K20_C1 }
+    let k21 = BlsFp2 { c0: BLS_ISO_K21_C0, c1: BLS_ISO_K21_C1 }
+
+    let k30 = BlsFp2 { c0: BLS_ISO_K30_C0, c1: BLS_ISO_K30_C0 }
+    let k31 = BlsFp2 { c0: BLS_FP_ZERO, c1: BLS_ISO_K31_C1 }
+    let k32 = BlsFp2 { c0: BLS_ISO_K32_C0, c1: BLS_ISO_K32_C1 }
+    let k33 = BlsFp2 { c0: BLS_ISO_K33_C0, c1: BLS_FP_ZERO }
+
+    let k40 = BlsFp2 { c0: BLS_ISO_K40_C0, c1: BLS_ISO_K40_C0 }
+    let k41 = BlsFp2 { c0: BLS_FP_ZERO, c1: BLS_ISO_K41_C1 }
+    let k42 = BlsFp2 { c0: BLS_ISO_K42_C0, c1: BLS_ISO_K42_C1 }
+
+    let x_num = bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(k13, x), k12), x), k11), x), k10)
+    let x_den = bls_fp2_add(bls_fp2_mul(bls_fp2_add(x, k21), x), k20)
+    let y_num = bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(k33, x), k32), x), k31), x), k30)
+    let y_den = bls_fp2_add(bls_fp2_mul(bls_fp2_add(bls_fp2_mul(bls_fp2_add(x, k42), x), k41), x), k40)
+
+    let xd_inv = bls_fp2_inv(x_den) ?? return bls_g2_infinity()
+    let yd_inv = bls_fp2_inv(y_den) ?? return bls_g2_infinity()
+    let out_x = bls_fp2_mul(x_num, xd_inv)
+    let out_y = bls_fp2_mul(bls_fp2_mul(y, y_num), yd_inv)
+    BlsG2 { x: move out_x, y: move out_y, z: bls_fp2_one() }
+}
+
+/// Fast Budroni-Pintore G2 cofactor clearing (RFC 9380 Appendix G.3), exact `[h_eff] * Q`:
+/// `[x^2 - x - 1] Q + [x - 1] psi(Q) + psi^2(2 * Q)`.
+priv fn bls_clear_cofactor_g2(q: BlsG2) -> BlsG2 {
+    if bls_g2_is_infinity(q) { return bls_g2_infinity() }
+    let x_q = bls_g2_neg(bls_g2_mul_u64(q, BLS_X_ABS))      // [x] Q
+    let x2_q = bls_g2_neg(bls_g2_mul_u64(x_q, BLS_X_ABS))   // [x^2] Q
+    let t1 = bls_g2_sub(bls_g2_sub(x2_q, x_q), q)           // [x^2 - x - 1] Q
+
+    let psi_q = bls_g2_psi(q)
+    let x_psi_q = bls_g2_neg(bls_g2_mul_u64(psi_q, BLS_X_ABS))
+    let t2 = bls_g2_sub(x_psi_q, psi_q)                     // [x - 1] psi(Q)
+
+    let t3 = bls_g2_psi(bls_g2_psi(bls_g2_double(q)))       // psi^2(2 * Q)
+    bls_g2_add(bls_g2_add(t1, t2), t3)
+}
+
+/// RFC 9380 `hash_to_curve` for BLS12-381 G2 (`XMD:SHA-256`, SSWU, 3-isogeny, cofactor clear).
+pub fn bls_hash_to_g2_with_dst(msg: [u8], dst: [u8]) -> BlsG2 {
+    let uniform = bls_expand_message_xmd_256(msg, dst)
+    let u0 = BlsFp2 {
+        c0: bls_fp_from_be_bytes_mod_p(uniform[0..64])
+        c1: bls_fp_from_be_bytes_mod_p(uniform[64..128])
+    }
+    let u1 = BlsFp2 {
+        c0: bls_fp_from_be_bytes_mod_p(uniform[128..192])
+        c1: bls_fp_from_be_bytes_mod_p(uniform[192..256])
+    }
+    let (x0, y0) = bls_map_to_curve_sswu_g2(u0)
+    let (x1, y1) = bls_map_to_curve_sswu_g2(u1)
+    let q0 = bls_iso_map_g2(x0, y0)
+    let q1 = bls_iso_map_g2(x1, y1)
+    bls_clear_cofactor_g2(bls_g2_add(q0, q1))
+}
+
+/// RFC 9380 `hash_to_g2` with standard BLS POP signature DST (`BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`).
+pub fn bls_hash_to_g2(msg: [u8]) -> BlsG2 {
+    bls_hash_to_g2_with_dst(msg, BLS_DST_SIG)
+}
+
+// ============================================================================
+// 11. BLS Signatures: Min-PK (G1 pubkey, G2 sig) & Min-Sig (G2 pubkey, G1 sig)
+// ============================================================================
+
+/// Derives G1 public key `[sk] G1` (min-pk scheme, 48-byte compressed pubkeys).
+pub fn bls_sk_to_pk_g1(sk: BlsScalar) -> BlsG1 {
+    bls_g1_mul_scalar(bls_g1_generator(), sk)
+}
+
+/// Signs `msg` in G2 under the standard BLS POP signature DST (`[sk] H_G2(msg)`).
+pub fn bls_sign_g2(sk: BlsScalar, msg: [u8]) -> BlsG2 {
+    bls_g2_mul_scalar(bls_hash_to_g2(msg), sk)
+}
+
+/// Produces a Proof-of-Possession signature in G2 over a 48-byte compressed G1 public key.
+pub fn bls_sign_pop_g2(sk: BlsScalar, pk_bytes: [u8; 48]) -> BlsG2 {
+    bls_g2_mul_scalar(bls_hash_to_g2_with_dst(pk_bytes, BLS_DST_POP), sk)
+}
+
+/// Verifies a Proof-of-Possession (48B G1 pubkey, 96B G2 PoP signature) under `BLS_DST_POP`.
+pub fn bls_verify_pop(pk_bytes: [u8; 48], pop_sig_bytes: [u8; 96]) -> bool {
+    let .Some(pk) = bls_g1_decompress(pk_bytes) else { return false }
+    if bls_g1_is_infinity(pk) { return false }
+    let .Some(sig) = bls_g2_decompress(pop_sig_bytes) else { return false }
+    if bls_g2_is_infinity(sig) { return false }
+    let hm = bls_hash_to_g2_with_dst(pk_bytes, BLS_DST_POP)
+    bls_pairing_product_is_one(pk, hm, bls_g1_neg(bls_g1_generator()), sig)
+}
+
+/// Verifies an individual or same-message aggregate BLS signature (`pk` in G1, `sig` in G2):
+/// checks `e(agg_pk_g1, H_G2(msg)) == e(G1, agg_sig_g2)` via a single final exponentiation.
+/// Rejects identity/infinity public keys/signatures and points outside the prime-order subgroup.
+pub fn bls_verify_aggregate(agg_pk_g1: BlsG1, msg: [u8], agg_sig_g2: BlsG2) -> bool {
+    if bls_g1_is_infinity(agg_pk_g1) || bls_g2_is_infinity(agg_sig_g2) { return false }
+    if !bls_g1_in_subgroup(agg_pk_g1) || !bls_g2_in_subgroup(agg_sig_g2) { return false }
+    let hm = bls_hash_to_g2(msg)
+    bls_pairing_product_is_one(agg_pk_g1, hm, bls_g1_neg(bls_g1_generator()), agg_sig_g2)
+}
+
+/// Verifies a same-message aggregate BLS signature from compressed 48B G1 pubkeys and a 96B G2 signature.
+pub fn bls_verify_aggregate_bytes(pubkeys: Vec<[u8; 48]>, msg: [u8], agg_sig_bytes: [u8; 96]) -> bool {
+    if pubkeys.is_empty() { return false }
+    let agg_pk = bls_g1_infinity()
+    for i in 0..pubkeys.len() {
+        let .Some(pk) = bls_g1_decompress(pubkeys[i]) else { return false }
+        if bls_g1_is_infinity(pk) { return false }
+        agg_pk = bls_g1_add(agg_pk, pk)
+    }
+    if bls_g1_is_infinity(agg_pk) { return false }
+    let .Some(sig) = bls_g2_decompress(agg_sig_bytes) else { return false }
+    if bls_g2_is_infinity(sig) { return false }
+    let hm = bls_hash_to_g2(msg)
+    bls_pairing_product_is_one(agg_pk, hm, bls_g1_neg(bls_g1_generator()), sig)
+}
+
+/// Min-sig helper: derives G2 public key `[sk] G2` (96-byte compressed pubkeys, 48-byte G1 signatures).
+pub fn bls_sk_to_pk_g2(sk: BlsScalar) -> BlsG2 {
+    bls_g2_mul_scalar(bls_g2_generator(), sk)
+}
+
+/// Min-sig helper: signs a pre-hashed G1 message point `[sk] hm_g1`.
+pub fn bls_sign_g1_point(sk: BlsScalar, hm_g1: BlsG1) -> BlsG1 {
+    bls_g1_mul_scalar(hm_g1, sk)
+}
+
+/// Min-sig helper: verifies `e(sig_g1, G2) == e(hm_g1, pk_g2)` (G1 signature, G2 public key).
+pub fn bls_verify_g1_point(pk_g2: BlsG2, hm_g1: BlsG1, sig_g1: BlsG1) -> bool {
+    if bls_g2_is_infinity(pk_g2) { return false }
+    if !bls_g2_in_subgroup(pk_g2) || !bls_g1_in_subgroup(sig_g1) || !bls_g1_in_subgroup(hm_g1) {
+        return false
+    }
+    bls_pairing_product_is_one(hm_g1, pk_g2, sig_g1, bls_g2_neg(bls_g2_generator()))
+}
+
+/// Min-sig helper: verifies compressed 96B G2 pubkey + 48B G1 signature against `hm_g1`.
+pub fn bls_verify_g1_sig_bytes(pk_g2_bytes: [u8; 96], hm_g1: BlsG1, sig_g1_bytes: [u8; 48]) -> bool {
+    let .Some(pk) = bls_g2_decompress(pk_g2_bytes) else { return false }
+    if bls_g2_is_infinity(pk) { return false }
+    let .Some(sig) = bls_g1_decompress(sig_g1_bytes) else { return false }
+    if !bls_g1_in_subgroup(hm_g1) { return false }
+    bls_pairing_product_is_one(hm_g1, pk, sig, bls_g2_neg(bls_g2_generator()))
+}

@@ -2,6 +2,7 @@ use crate::db::StateDb;
 use crate::events::{
     EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, SubscriptionHub,
 };
+use crate::jito::is_jito_tip_account;
 use crate::solana::{
     parse_transaction, parse_transaction_with_lookup, try_compute_fast_path_with_lookup, ParsedTx,
 };
@@ -544,7 +545,7 @@ fn prepare_and_persist_block(
 ) -> Result<PreparedBlockPublish> {
     let slot = block.slot;
     let block_time = block.block_time;
-    let has_subs = hub.map_or(false, |h| h.stats().subscriptions > 0);
+    let has_subs = hub.map_or(false, |h| h.has_live_consumers());
 
     // 1. Parse all raw transactions on the isolated 2-thread tap-parse Rayon pool (never touching
     // the global Rayon pool used by concurrent RPC multi-get reads), preserving block `tx_index` order.
@@ -615,17 +616,40 @@ fn prepare_and_persist_block(
         non_vote_parsed.push(parsed);
     }
 
-    // 1b. Feed zero-hop in-process FeeOracle from every indexed block's ComputeBudget priority prices,
-    // even when zero WebSocket clients are subscribed (HTTP priority fee endpoints read it directly).
+    // 1b. Feed zero-hop in-process FeeOracle AND TipFloorOracle from every indexed block,
+    // even when zero WebSocket/gRPC clients are subscribed.
     if let Some(hub_ref) = hub {
         let mut fee_samples: Vec<(u64, Vec<[u8; 32]>)> = Vec::with_capacity(non_vote_parsed.len());
+        let mut tip_samples: Vec<u64> = Vec::new();
         for parsed in &non_vote_parsed {
             let cu_price = extract_cu_price(parsed);
             if cu_price > 0 {
                 fee_samples.push((cu_price, parsed.writable.clone()));
             }
+            // Extract on-chain Jito/BAM System Transfer tips (opcode 2u32 LE + lamports u64 LE).
+            for ix in &parsed.instructions {
+                let pidx = ix.program_id_index as usize;
+                if parsed.all_keys.get(pidx) == Some(&SYSTEM_PROGRAM_ID)
+                    && ix.data.len() >= 12
+                    && u32::from_le_bytes(ix.data[0..4].try_into().unwrap()) == 2
+                    && ix.accounts.len() >= 2
+                {
+                    let to_idx = ix.accounts[1] as usize;
+                    if let Some(to_key) = parsed.all_keys.get(to_idx) {
+                        if is_jito_tip_account(to_key) {
+                            let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
+                            if lamports > 0 {
+                                tip_samples.push(lamports);
+                            }
+                        }
+                    }
+                }
+            }
         }
         hub_ref.fee_oracle().record_block(slot, &fee_samples);
+        if !tip_samples.is_empty() {
+            hub_ref.tip_oracle().record_slot_tips(slot, &tip_samples);
+        }
     }
 
     let stored_block = StoredBlock {
@@ -1450,8 +1474,127 @@ pub async fn run_tap_loop(
     };
 
     let mut backoff_ms: u64 = 500;
+    let shm_path = std::env::var("BTAP_SHM_PATH")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
 
     loop {
+        // Preferred zero-copy `/dev/shm` `BSHM` v3 SPMC ring transport when configured and live.
+        if let Some(ref path) = shm_path {
+            match crate::shm_tap::ShmTapReader::open(path, false) {
+                Ok(mut reader) => {
+                    info!(
+                        path = %path,
+                        epoch = reader.writer_epoch(),
+                        start_seq = reader.next_seq(),
+                        "connected to zero-copy BSHM v3 shared-memory ring"
+                    );
+                    backoff_ms = 500;
+                    let mut idle_spins: u32 = 0;
+                    loop {
+                        match reader.check_replaced() {
+                            Ok(true) => {
+                                warn!(path = %path, "BSHM v3 ring file replaced; reopening");
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(path = %path, error = %e, "BSHM v3 ring stat failed; falling back");
+                                break;
+                            }
+                            Ok(false) => {}
+                        }
+                        match reader.try_pop() {
+                            Ok(Some(popped)) => {
+                                idle_spins = 0;
+                                match popped.frame {
+                                    BtapFrame::EarlySlot { slot, parent_slot } => {
+                                        if tap_early {
+                                            hub.publish_early_slot(slot, parent_slot);
+                                        }
+                                    }
+                                    BtapFrame::EarlyBatch { slot, raw_txs, .. } => {
+                                        if tap_early && !raw_txs.is_empty() {
+                                            let want_events = hub.has_processed_subs();
+                                            let want_prewarm = db.is_snapshot_ready()
+                                                && !snapshot_active.load(Ordering::Acquire);
+                                            if want_events || want_prewarm {
+                                                let hub_early = Arc::clone(&hub);
+                                                let db_early = Arc::clone(&db);
+                                                let prewarm_sem = Arc::clone(&early_prewarm_sem);
+                                                tokio::spawn(async move {
+                                                    let db_parse = Arc::clone(&db_early);
+                                                    if let Ok((events, writable_keys)) =
+                                                        tokio::task::spawn_blocking(move || {
+                                                            parse_early_batch_with_db(
+                                                                raw_txs,
+                                                                db_parse.as_ref(),
+                                                                want_events,
+                                                                want_prewarm,
+                                                            )
+                                                        })
+                                                        .await
+                                                    {
+                                                        if want_events && !events.is_empty() {
+                                                            hub_early
+                                                                .publish_early_batch(slot, &events);
+                                                        }
+                                                        if want_prewarm && !writable_keys.is_empty()
+                                                        {
+                                                            if let Ok(permit) =
+                                                                prewarm_sem.try_acquire_owned()
+                                                            {
+                                                                tokio::task::spawn_blocking(
+                                                                    move || {
+                                                                        let _permit = permit;
+                                                                        prewarm_hot_accounts_batch(
+                                                                            db_early.as_ref(),
+                                                                            &writable_keys,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                    BtapFrame::Block(block) => {
+                                        if block_tx.send(block).await.is_err() {
+                                            warn!("ordered BTAP block committer stopped unexpectedly");
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                idle_spins = idle_spins.saturating_add(1);
+                                if idle_spins < 8 {
+                                    tokio::task::yield_now().await;
+                                } else {
+                                    tokio::time::sleep(Duration::from_micros(50)).await;
+                                }
+                            }
+                            Err(e) => {
+                                warn!(path = %path, error = %e, "BSHM v3 ring read error; reconnecting");
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        path = %path,
+                        error = %e,
+                        "BSHM v3 ring unavailable; falling back to HTTP TCP BTAP stream"
+                    );
+                }
+            }
+        }
+
         info!("connecting to BTAP stream at {tap_url}");
         let mut req = stream_client.get(&tap_url);
         if !send_key.is_empty() {
