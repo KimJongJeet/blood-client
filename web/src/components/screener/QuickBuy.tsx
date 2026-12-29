@@ -12,19 +12,26 @@ import { nice, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN } from "@/lib/tokens";
 import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
 import { SolMark } from "../icons/BrandIcons";
+import { Way } from "../Way";
 import type { Line } from "./lines";
 import {
   DEFAULT_QUICK_BUY,
+  formatFeeMicroLamports,
+  formatFeeSol,
   formatQuickSol,
+  type LiveFeeTiers,
   parseQuickSol,
+  QUICK_BUY_FEE_TIERS,
   QUICK_BUY_KEY,
   QUICK_BUY_PRESETS,
   QUICK_BUY_SLIPPAGES,
   type QuickBuyConfig,
+  type QuickBuyFeeTier,
+  resolveQuickBuyFeeMicroLamports,
   sanitizeQuickBuyConfig,
 } from "./quick-buy-prefs";
 
-/** Floating quick-buy execution state per mint + toolbar SOL/slippage store. */
+/** Floating quick-buy execution state per mint + toolbar SOL/slippage/priority-fee store. */
 
 type RowStatus = "idle" | "quoting" | "signing" | "sending" | "done" | "error";
 
@@ -34,10 +41,26 @@ export interface QuickBuyNotice {
   symbol: string;
   status: Exclude<RowStatus, "idle">;
   text: string;
+  meta?: string;
   signature?: string;
   action?: "fund";
 }
 
+interface CachedLiveFees {
+  tiers: LiveFeeTiers;
+  source: "blood-svm" | "rpc-fallback";
+  fetchedAt: number;
+}
+
+const FEE_TIER_LABELS: Record<QuickBuyFeeTier, string> = {
+  auto: "Auto",
+  fast: "Fast",
+  turbo: "Turbo",
+  ultra: "Ultra",
+};
+
+const LIVE_FEES_TTL_MS = 5_000;
+const QUICK_BUY_FEE_TIMEOUT_MS = 800;
 const NEEDS_FUNDING = /enough|insufficient|lamports|balance|funds/i;
 
 const configStore = createStore<QuickBuyConfig>(DEFAULT_QUICK_BUY);
@@ -46,7 +69,79 @@ const noticeStore = createStore<{ notice: QuickBuyNotice | null }>({ notice: nul
 
 let hydrated = false;
 let noticeSeq = 0;
+let cachedLiveFees: CachedLiveFees | null = null;
+let inflightLiveFees: Promise<CachedLiveFees | null> | null = null;
 const resetTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function parseLiveFeesPayload(raw: unknown): CachedLiveFees | null {
+  if (!raw || typeof raw !== "object") return null;
+  const body = raw as {
+    source?: unknown;
+    tiers?: Record<string, { microLamportsPerCu?: unknown } | undefined>;
+  };
+  const tiers = body.tiers;
+  if (!tiers || typeof tiers !== "object") return null;
+  const readTier = (key: "fast" | "turbo" | "ultra") => {
+    const value = tiers[key]?.microLamportsPerCu;
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  };
+  const fast = readTier("fast");
+  const turbo = readTier("turbo");
+  const ultra = readTier("ultra");
+  if (fast === undefined && turbo === undefined && ultra === undefined) return null;
+  return {
+    tiers: { fast, turbo, ultra },
+    source: body.source === "rpc-fallback" ? "rpc-fallback" : "blood-svm",
+    fetchedAt: Date.now(),
+  };
+}
+
+function fetchLiveFees(): Promise<CachedLiveFees | null> {
+  if (cachedLiveFees && Date.now() - cachedLiveFees.fetchedAt < LIVE_FEES_TTL_MS) {
+    return Promise.resolve(cachedLiveFees);
+  }
+  if (!inflightLiveFees) {
+    inflightLiveFees = fetch("/api/fees", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(2_500),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        const parsed = parseLiveFeesPayload(json);
+        if (parsed) cachedLiveFees = parsed;
+        return parsed;
+      })
+      .catch(() => null)
+      .finally(() => {
+        inflightLiveFees = null;
+      });
+  }
+  return inflightLiveFees;
+}
+
+/** Reads cached live 0-RPC Blood SVM priority fees, capping cold-cache waits so Quick Buy never stalls. */
+async function readLiveFees(maxWaitMs: number): Promise<CachedLiveFees | null> {
+  if (cachedLiveFees && Date.now() - cachedLiveFees.fetchedAt < LIVE_FEES_TTL_MS) {
+    return cachedLiveFees;
+  }
+  const pending = fetchLiveFees();
+  return new Promise<CachedLiveFees | null>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(cachedLiveFees);
+      }
+    }, maxWaitMs);
+    pending.then((value) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(value ?? cachedLiveFees);
+      }
+    });
+  });
+}
 
 function persistConfig(next: QuickBuyConfig) {
   try {
@@ -108,9 +203,10 @@ function showNotice(
   text: string,
   signature?: string,
   action?: QuickBuyNotice["action"],
+  meta?: string,
 ) {
   const id = ++noticeSeq;
-  noticeStore.set({ notice: { id, mint, symbol, status, text, signature, action } });
+  noticeStore.set({ notice: { id, mint, symbol, status, text, meta, signature, action } });
   if (status === "done" || status === "error") {
     setTimeout(() => {
       if (noticeStore.get().notice?.id === id) noticeStore.set({ notice: null });
@@ -150,7 +246,7 @@ async function executeQuickBuy(line: Line) {
   const active = rowStatusStore.get()[line.mint];
   if (active === "quoting" || active === "signing" || active === "sending") return;
 
-  const { solAmount, slippageBps } = configStore.get();
+  const { solAmount, slippageBps, priorityTier } = configStore.get();
   const label = line.symbol || line.mint.slice(0, 5);
   const units = toUnits(String(solAmount), SOL_TOKEN.decimals);
   if (units <= 0n) {
@@ -170,47 +266,74 @@ async function executeQuickBuy(line: Line) {
   showNotice(line.mint, label, "quoting", `Quoting ${formatQuickSol(solAmount)} SOL -> ${label}…`);
 
   try {
-    const [target, pools] = await Promise.all([resolveTargetToken(line), readPools()]);
+    const [target, pools, liveFees] = await Promise.all([
+      resolveTargetToken(line),
+      readPools(),
+      readLiveFees(QUICK_BUY_FEE_TIMEOUT_MS),
+    ]);
+    const priorityFeeMicroLamports = resolveQuickBuyFeeMicroLamports(priorityTier, liveFees?.tiers);
     const best = await quote(pools, SOL_TOKEN, target, units, slippageBps, AbortSignal.timeout(12_000));
     const estOut = nice(toNumber(best.out, best.to.decimals));
 
     let finalStage: Stage | null = null;
-    await doSwap(user, best, (stage) => {
-      finalStage = stage;
-      if (stage.at === "signing") {
-        setRowStatus(line.mint, "signing");
-        showNotice(
-          line.mint,
-          label,
-          "signing",
-          isInstant
-            ? `Instant signing ${formatQuickSol(solAmount)} SOL -> ~${estOut} ${label}…`
-            : `Approve ${formatQuickSol(solAmount)} SOL -> ~${estOut} ${label}`,
-        );
-      } else if (stage.at === "sending") {
-        setRowStatus(line.mint, "sending");
-        showNotice(
-          line.mint,
-          label,
-          "sending",
-          `Sending to leader (${best.way.join(" -> ")})…`,
-          stage.journey.signature,
-        );
-      } else if (stage.at === "done") {
-        setRowStatus(line.mint, "done", 3_000);
-        showNotice(
-          line.mint,
-          label,
-          "done",
-          `Bought ~${estOut} ${label} for ${formatQuickSol(solAmount)} SOL`,
-          stage.journey.signature,
-        );
-      } else if (stage.at === "failed") {
-        setRowStatus(line.mint, "error", 3_000);
-        const action = isInstant && NEEDS_FUNDING.test(stage.why) ? "fund" : undefined;
-        showNotice(line.mint, label, "error", stage.why, undefined, action);
-      }
-    });
+    await doSwap(
+      user,
+      best,
+      (stage) => {
+        finalStage = stage;
+        if (stage.at === "signing") {
+          setRowStatus(line.mint, "signing");
+          showNotice(
+            line.mint,
+            label,
+            "signing",
+            isInstant
+              ? `Instant signing ${formatQuickSol(solAmount)} SOL -> ~${estOut} ${label}…`
+              : `Approve ${formatQuickSol(solAmount)} SOL -> ~${estOut} ${label}`,
+          );
+        } else if (stage.at === "sending") {
+          setRowStatus(line.mint, "sending");
+          const { leaders } = stage.journey;
+          showNotice(
+            line.mint,
+            label,
+            "sending",
+            leaders > 0
+              ? `Sent to ${leaders} leader${leaders === 1 ? "" : "s"} via QUIC…`
+              : `Sending to leader (${best.way.join(" -> ")})…`,
+            stage.journey.signature,
+            undefined,
+            leaders > 0 ? `${best.way.join(" -> ")} · 0% fee` : undefined,
+          );
+        } else if (stage.at === "done") {
+          setRowStatus(line.mint, "done", 3_000);
+          const { leaders, ms, helped } = stage.journey;
+          const secs = ms && ms > 0 ? (ms / 1000).toFixed(1) : null;
+          const landingDetail =
+            secs && leaders > 0
+              ? `Landed in ${secs}s via ${leaders} leader${leaders === 1 ? "" : "s"} · 0% fee`
+              : secs
+                ? `Landed in ${secs}s · 0% fee`
+                : leaders > 0
+                  ? `Landed via ${leaders} leader${leaders === 1 ? "" : "s"} · 0% fee`
+                  : `${formatQuickSol(solAmount)} SOL · ${helped ? "RPC assist · " : ""}0% fee`;
+          showNotice(
+            line.mint,
+            label,
+            "done",
+            `Bought ~${estOut} ${label}${secs ? ` in ${secs}s` : ""}${leaders > 0 ? ` · ${leaders}L QUIC` : ""}`,
+            stage.journey.signature,
+            undefined,
+            landingDetail,
+          );
+        } else if (stage.at === "failed") {
+          setRowStatus(line.mint, "error", 3_000);
+          const action = isInstant && NEEDS_FUNDING.test(stage.why) ? "fund" : undefined;
+          showNotice(line.mint, label, "error", stage.why, undefined, action);
+        }
+      },
+      { priorityFeeMicroLamports },
+    );
 
     if ((finalStage as Stage | null)?.at === "done") {
       void readHoldings();
@@ -229,6 +352,7 @@ export function QuickBuyControl() {
   const config = useQuickBuyConfig();
   const [text, setText] = useState(() => formatQuickSol(config.solAmount));
   const [open, setOpen] = useState(false);
+  const [liveFees, setLiveFees] = useState<CachedLiveFees | null>(() => cachedLiveFees);
   const box = useRef<HTMLDivElement>(null);
   const focused = useRef(false);
 
@@ -236,6 +360,22 @@ export function QuickBuyControl() {
   useEffect(() => {
     if (!focused.current) setText(formatQuickSol(config.solAmount));
   }, [config.solAmount]);
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    const refresh = () => {
+      void fetchLiveFees().then((next) => {
+        if (active && next) setLiveFees(next);
+      });
+    };
+    refresh();
+    const timer = setInterval(refresh, LIVE_FEES_TTL_MS);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -255,6 +395,10 @@ export function QuickBuyControl() {
   }, [open]);
 
   const invalid = text.trim() !== "" && parseQuickSol(text) === null;
+  const activeFeeMicroLamports = resolveQuickBuyFeeMicroLamports(
+    config.priorityTier,
+    liveFees?.tiers,
+  );
 
   const handleType = (next: string) => {
     setText(next);
@@ -319,11 +463,11 @@ export function QuickBuyControl() {
           type="button"
           onClick={() => setOpen((now) => !now)}
           aria-expanded={open}
-          aria-label="Quick buy presets and slippage"
+          aria-label="Quick buy presets, slippage, and priority fee"
           title={
             isInstant
-              ? `Quick buy presets · Instant 1-click (${config.slippageBps / 100}% slippage)`
-              : `Quick buy presets (${config.slippageBps / 100}% slippage)`
+              ? `Quick buy settings · Instant 1-click (${config.slippageBps / 100}% slippage · ${FEE_TIER_LABELS[config.priorityTier]} fee)`
+              : `Quick buy settings (${config.slippageBps / 100}% slippage · ${FEE_TIER_LABELS[config.priorityTier]} fee)`
           }
           className="grid size-8 place-items-center rounded-[8px] text-white/60 transition-colors hover:bg-white/10 hover:text-white"
         >
@@ -339,7 +483,7 @@ export function QuickBuyControl() {
         <div
           role="dialog"
           aria-label="Quick buy settings"
-          className="absolute right-0 top-[calc(100%+8px)] z-50 w-[264px] rounded-[14px] border border-white/18 bg-panel p-3.5 shadow-[0_24px_60px_rgba(0,0,0,0.82)]"
+          className="absolute top-[calc(100%+8px)] z-50 w-[288px] max-w-[calc(100vw-1.5rem)] rounded-[14px] border border-white/18 bg-panel p-3.5 shadow-[0_24px_60px_rgba(0,0,0,0.82)] max-sm:left-0 sm:right-0"
         >
           <div className="flex items-center justify-between text-[12px] text-white/55">
             <span className="font-semibold text-white">Quick buy amount</span>
@@ -397,6 +541,50 @@ export function QuickBuyControl() {
                 </button>
               );
             })}
+          </div>
+
+          <div className="mt-3.5 border-t border-white/10 pt-3">
+            <div className="flex items-center justify-between text-[12px] text-white/55">
+              <span className="font-semibold text-white">Priority fee</span>
+              <span className="tabular-nums text-white/50">
+                {liveFees?.source === "rpc-fallback" ? "RPC fallback" : "Blood 0-RPC"}
+              </span>
+            </div>
+            <div className="mt-2 grid grid-cols-4 gap-1">
+              {QUICK_BUY_FEE_TIERS.map((tier) => {
+                const active = config.priorityTier === tier;
+                return (
+                  <button
+                    key={tier}
+                    type="button"
+                    onClick={() => setQuickBuyConfig({ priorityTier: tier })}
+                    aria-pressed={active}
+                    className={`h-7 rounded-[7px] border text-[12px] font-semibold transition-colors ${
+                      active
+                        ? "border-blood bg-blood/25 text-white"
+                        : "border-white/12 bg-well text-white/75 hover:border-accent/55 hover:bg-[#2a0b0f] hover:text-white"
+                    }`}
+                  >
+                    {FEE_TIER_LABELS[tier]}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-2 text-[11px] leading-tight text-white/65">
+              <span
+                className="truncate tabular-nums"
+                title="Live Blood SVM priority fee rate and estimated cost for 200,000 compute units"
+              >
+                {formatFeeMicroLamports(activeFeeMicroLamports)} µL/CU · ~{formatFeeSol(activeFeeMicroLamports)}
+              </span>
+              <Way
+                href="/rpc"
+                onClick={() => setOpen(false)}
+                className="inline-flex shrink-0 items-center gap-0.5 font-medium text-white/80 transition-colors hover:text-white"
+              >
+                Blood RPC <ArrowUpRight size={11} weight="bold" aria-hidden />
+              </Way>
+            </div>
           </div>
 
           <div className="mt-3.5 border-t border-white/10 pt-3">
@@ -545,7 +733,7 @@ export function QuickBuyToast() {
     <div
       role="status"
       aria-live="polite"
-      className={`fixed bottom-4 right-4 z-50 flex max-w-[min(390px,calc(100vw-2rem))] items-center gap-3 rounded-[12px] border bg-[#111113]/95 px-3.5 py-2.5 text-[13.5px] shadow-[0_18px_48px_rgba(0,0,0,0.75)] backdrop-blur ${border}`}
+      className={`fixed bottom-4 right-4 z-50 flex max-w-[min(410px,calc(100vw-2rem))] items-center gap-3 rounded-[12px] border bg-[#111113]/95 px-3.5 py-2.5 text-[13.5px] shadow-[0_18px_48px_rgba(0,0,0,0.75)] backdrop-blur ${border}`}
     >
       <span className="shrink-0">
         {busy ? (
@@ -561,20 +749,25 @@ export function QuickBuyToast() {
           className={
             notice.status === "error"
               ? "line-clamp-2 font-semibold leading-snug text-white"
-              : "truncate font-semibold text-white"
+              : "truncate font-semibold tabular-nums text-white"
           }
         >
           {notice.text}
         </p>
+        {notice.meta && (
+          <p className="mt-0.5 truncate text-[11.5px] tabular-nums text-white/55">
+            {notice.meta}
+          </p>
+        )}
         {notice.signature && (
-          <a
+          <Way
             href={elsewhere("tx", notice.signature)}
             target="_blank"
             rel="noreferrer nofollow"
             className="mt-0.5 inline-flex items-center gap-1 text-[12px] text-white/60 transition-colors hover:text-white"
           >
-            View transaction <ArrowUpRight size={12} weight="bold" />
-          </a>
+            Blood Explorer <ArrowUpRight size={12} weight="bold" aria-hidden />
+          </Way>
         )}
       </div>
       {notice.action === "fund" && (

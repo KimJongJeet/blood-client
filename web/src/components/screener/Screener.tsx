@@ -199,7 +199,7 @@ export function Screener() {
         <div
           onPointerEnter={(event) => setHeld(event.pointerType === "mouse")}
           onPointerLeave={() => setHeld(false)}
-          className="relative"
+          className="relative overflow-clip"
         >
           {wide && rows.length > 0 && (
             <ol

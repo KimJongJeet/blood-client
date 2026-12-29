@@ -94,10 +94,10 @@ The browser never talks to the node or to the RPC. That keeps the RPC's key on t
 | `/api/pools/[address]` | One pool, for whoever is trading in it | 1 s |
 | `/api/curve/[mint]` | A coin of pump.fun, with all that the browser needs to work out a swap to the last unit and to build it | 1 s |
 | `/api/venues/[one]/[other]` | The pools of Raydium and Meteora for two tokens, with all that the browser needs to work out a swap. Without a pool it says what the coin trades against instead | 1 s |
-| `/api/wallet/[address]` | What a wallet holds | Never |
+| `/api/wallet/[address]` | Hybrid local account-state wallet balances: reads warm/sure SOL balances and tracked SPL/Token-2022 positions from Blood SVM RAM (`/market/rpc/balance`, `/market/rpc/tokens`) first, merging fresh RPC token accounts and degrading gracefully to Blood SVM live holdings if upstream RPC is slow | Never |
 | `/api/blockhash` | A blockhash to sign with, and the rent of a new pool | Never |
 | `/api/send` | Hands a signed transaction to our node, or to the RPC if the node does not take it. Only allows swaps on our AMM, pump.fun, Raydium (AMM, CPMM, CLMM, LaunchLab), or Meteora (DAMM v2, DLMM, DBC), plus pure SOL/SPL transfers for funding or withdrawing from the local Instant Trade Wallet, with per-visitor rate limits | Never |
-| `/api/tx/[signature]` | Whether a transaction is pending, done, or failed and why | Never |
+| `/api/tx/[signature]` | Checks Blood Node (`/sent`) and Blood SVM (`/market/explorer/tx`) first — confirming Blood-executed swaps at 0 RPC — and falls back to upstream RPC for failed error details or non-tracked programs | Never |
 
 [`lib/node.ts`](../web/src/lib/node.ts) asks the node. It asks for `/live`, `/nodes` and `/coins` only as often as the table says, and keeps the last good answer of each, so a restart of the node does not empty the page. [`lib/rpc.ts`](../web/src/lib/rpc.ts) asks the chain.
 
@@ -107,7 +107,7 @@ For coins of pump.fun the site goes to pump.fun's own programs, to the curve or 
 
 The tests hold these formulas against accounts and results recorded from mainnet, to the last unit.
 
-Once it is signed, [`lib/journey.ts`](../web/src/lib/journey.ts) follows it. Visitors can trade with an external browser wallet (Phantom, MetaMask, Solflare, Backpack) or switch into the self-custodial in-browser **Blood Instant Trade Wallet** ([`lib/trade-wallet.ts`](../web/src/lib/trade-wallet.ts), [`lib/wallet.ts`](../web/src/lib/wallet.ts)) kept only in `localStorage` on their device: deposit SOL once from a linked browser wallet (or transfer directly), then every buy, sell, and Screener Quick Buy signs locally with zero popups and can be withdrawn back or exported at any time. The node gets it first. If it is not in a block after four seconds, the RPC sends it as well: the same signature lands only once. Whether it went through is always the RPC's word, because the node reads transactions and does not run them.
+Once it is signed, [`lib/journey.ts`](../web/src/lib/journey.ts) follows it. Visitors can trade with an external browser wallet (Phantom, MetaMask, Solflare, Backpack) or switch into the self-custodial in-browser **Blood Instant Trade Wallet** ([`lib/trade-wallet.ts`](../web/src/lib/trade-wallet.ts), [`lib/wallet.ts`](../web/src/lib/wallet.ts)) kept only in `localStorage` on their device: deposit SOL once from a linked browser wallet (or transfer directly), then every buy, sell, and Screener Quick Buy signs locally with zero popups and can be withdrawn back or exported at any time. Swaps dynamically price their compute-unit priority fee from Blood SVM's zero-RPC Priority Fee Oracle (`Auto / Fast / Turbo / Ultra`, persisted in `localStorage` across Screener Quick Buy and Coin Terminal `TradeBox`) and subscribe directly to Blood Node's native WebSocket `signatureSubscribe` for sub-second block confirmation alongside `/api/tx/[signature]`. The node gets it first. If it is not in a block after four seconds, the RPC sends it as well: the same signature lands only once.
 
 ## Pictures in large pixels
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { CaretDown, CaretRight, Check, Lightning, PencilSimple, SlidersHorizontal, Warning } from "@phosphor-icons/react";
+import { ArrowUpRight, CaretDown, CaretRight, Check, Lightning, PencilSimple, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { doSwap, type Stage } from "@/lib/carry";
@@ -19,6 +19,7 @@ import { clean } from "../trade/Amount";
 import { levelOf, LOW, usable } from "../trade/AmountGlass";
 import { Rates } from "../trade/Rates";
 import { TokenFace } from "../trade/TokenPicker";
+import { Way } from "../Way";
 import { PositionStrip } from "./PositionStrip";
 
 /** Slippage options in hundredths of a percent. */
@@ -31,10 +32,128 @@ const INSTANT_MIN_SOL = 5_000_000n;
 const HEAVY = 0.1;
 /** Quote refresh cadence while the tab is visible. */
 const PACE_MS = 9_000;
+/** Priority fee oracle refresh cadence while the tab is visible. */
+const FEE_POLL_MS = 6_000;
+const FEE_TIMEOUT_MS = 4_000;
+/** LocalStorage key for persisted Blood 0-RPC priority fee tier. */
+const PRIORITY_FEE_KEY = "blood.priorityFee.v1";
 /** LocalStorage key for customizable buy presets. */
 const PRESETS_KEY = "blood.buyPresets";
 const DEFAULT_BUY_PRESETS = [0.1, 0.25, 0.5, 1];
 const SELL_PERCENTS = [25, 50, 75, 100] as const;
+
+type PriorityFeeTier = "auto" | "fast" | "turbo" | "ultra";
+const PRIORITY_FEE_TIERS: readonly PriorityFeeTier[] = ["auto", "fast", "turbo", "ultra"] as const;
+const PRIORITY_FEE_LABELS: Record<PriorityFeeTier, string> = {
+  auto: "Auto",
+  fast: "Fast",
+  turbo: "Turbo",
+  ultra: "Ultra",
+};
+
+interface FeeOracle {
+  fast: number | null;
+  turbo: number | null;
+  ultra: number | null;
+  source: "blood-svm" | "rpc-fallback" | null;
+}
+
+const EMPTY_FEE_ORACLE: FeeOracle = { fast: null, turbo: null, ultra: null, source: null };
+
+function clampFee(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function computePriorityFee(tier: PriorityFeeTier, oracle: FeeOracle): number {
+  switch (tier) {
+    case "fast":
+      return clampFee(Math.max(oracle.fast ?? 150_000, 50_000), 1_000, 8_000_000);
+    case "turbo":
+      return clampFee(Math.max(oracle.turbo ?? 300_000, 150_000), 1_000, 12_000_000);
+    case "ultra":
+      return clampFee(Math.max(oracle.ultra ?? 1_000_000, 500_000), 1_000, 15_000_000);
+    case "auto":
+    default:
+      return clampFee(Math.max(oracle.fast ?? 100_000, 25_000), 1_000, 5_000_000);
+  }
+}
+
+function parsePriorityTier(raw: string | null): PriorityFeeTier | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const direct = trimmed.toLowerCase();
+  if (direct === "auto" || direct === "fast" || direct === "turbo" || direct === "ultra") {
+    return direct;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    const candidate =
+      typeof parsed === "string"
+        ? parsed
+        : parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>).tier
+          : null;
+    if (typeof candidate === "string") {
+      const normalized = candidate.trim().toLowerCase();
+      if (normalized === "auto" || normalized === "fast" || normalized === "turbo" || normalized === "ultra") {
+        return normalized;
+      }
+    }
+  } catch {
+    // Ignore malformed stored values.
+  }
+  return null;
+}
+
+function readFeeQuote(entry: unknown): number | null {
+  if (typeof entry === "number" && Number.isFinite(entry) && entry >= 0) return Math.round(entry);
+  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    const val = (entry as Record<string, unknown>).microLamportsPerCu;
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) return Math.round(val);
+  }
+  return null;
+}
+
+function parseFeeOraclePayload(raw: unknown): FeeOracle | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const tiers =
+    obj.tiers && typeof obj.tiers === "object" && !Array.isArray(obj.tiers)
+      ? (obj.tiers as Record<string, unknown>)
+      : obj;
+  const fast = readFeeQuote(tiers.fast);
+  const turbo = readFeeQuote(tiers.turbo);
+  const ultra = readFeeQuote(tiers.ultra);
+  if (fast === null && turbo === null && ultra === null) return null;
+  return {
+    fast,
+    turbo,
+    ultra,
+    source: obj.source === "rpc-fallback" ? "rpc-fallback" : "blood-svm",
+  };
+}
+
+function formatCompactFee(microLamports: number): string {
+  if (!Number.isFinite(microLamports) || microLamports <= 0) return "0";
+  if (microLamports >= 999_500) {
+    return `${Number((microLamports / 1_000_000).toFixed(1))}M`;
+  }
+  if (microLamports >= 1_000) {
+    const k = microLamports / 1_000;
+    return k >= 100 ? `${Math.round(k)}k` : `${Number(k.toFixed(1))}k`;
+  }
+  return String(Math.round(microLamports));
+}
+
+function formatFeeSol(microLamports: number): string {
+  const sol = (microLamports * 200_000) / 1e15;
+  if (!Number.isFinite(sol) || sol <= 0) return "0 SOL";
+  if (sol < 0.000001) return "<0.000001 SOL";
+  if (sol >= 0.01) return `${sol.toFixed(4).replace(/\.?0+$/, "")} SOL`;
+  return `${sol.toFixed(6).replace(/\.?0+$/, "")} SOL`;
+}
 
 export type QuickOrder = {
   side: "buy" | "sell";
@@ -98,8 +217,9 @@ export function TradeBox({
   const [payer, setPayer] = useState<Token>(() => (token.mint === SOL_MINT ? USDC_TOKEN : SOL_TOKEN));
   const [text, setText] = useState("");
   const [slippage, setSlippage] = useState(SLIPPAGES[1]);
-  const [slippageOpen, setSlippageOpen] = useState(false);
-  const [routeOpen, setRouteOpen] = useState(false);
+  const [openPanel, setOpenPanel] = useState<null | "fee" | "slippage" | "route">(null);
+  const [feeTier, setFeeTier] = useState<PriorityFeeTier>("auto");
+  const [feeOracle, setFeeOracle] = useState<FeeOracle>(EMPTY_FEE_ORACLE);
   const [buyPresets, setBuyPresets] = useState<number[]>(DEFAULT_BUY_PRESETS);
   const [editingPresets, setEditingPresets] = useState(false);
   const [draftPresets, setDraftPresets] = useState<string[]>(() => DEFAULT_BUY_PRESETS.map(formatPreset));
@@ -125,23 +245,84 @@ export function TradeBox({
     setStage((current) => (busy(current) ? current : null));
   }, [address]);
 
-  // Hydrate persisted buy presets on client mount to guarantee zero SSR mismatch.
+  // Hydrate persisted buy presets and priority fee tier on client mount to guarantee zero SSR mismatch.
   useEffect(() => {
     try {
       const raw = localStorage.getItem(PRESETS_KEY);
-      if (!raw) return;
-      const parsed: unknown = JSON.parse(raw);
-      if (
-        Array.isArray(parsed) &&
-        parsed.length === 4 &&
-        parsed.every((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0 && n <= 1_000_000)
-      ) {
-        setBuyPresets(parsed);
-        setDraftPresets(parsed.map(formatPreset));
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (
+          Array.isArray(parsed) &&
+          parsed.length === 4 &&
+          parsed.every((n): n is number => typeof n === "number" && Number.isFinite(n) && n > 0 && n <= 1_000_000)
+        ) {
+          setBuyPresets(parsed);
+          setDraftPresets(parsed.map(formatPreset));
+        }
       }
     } catch {
       // Ignore unavailable or malformed localStorage.
     }
+    try {
+      const savedTier = parsePriorityTier(localStorage.getItem(PRIORITY_FEE_KEY));
+      if (savedTier) setFeeTier(savedTier);
+    } catch {
+      // Ignore unavailable localStorage.
+    }
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== PRIORITY_FEE_KEY) return;
+      const next = parsePriorityTier(event.newValue);
+      if (next) setFeeTier(next);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  // Poll Blood SVM's 0-RPC priority fee oracle (/api/fees) on mount and every 6s while visible.
+  useEffect(() => {
+    let active = true;
+    let controller: AbortController | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const loadFees = async () => {
+      if (!active || document.hidden) return;
+      controller?.abort();
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      const nextController = new AbortController();
+      controller = nextController;
+      timeoutId = setTimeout(() => nextController.abort(), FEE_TIMEOUT_MS);
+      try {
+        const response = await fetch("/api/fees", {
+          cache: "no-store",
+          signal: nextController.signal,
+        });
+        if (!response.ok || !active) return;
+        const parsed = parseFeeOraclePayload(await response.json().catch(() => null));
+        if (parsed && active) setFeeOracle(parsed);
+      } catch {
+        // Silent fallback to built-in tier floors when offline or restarting.
+      } finally {
+        if (timeoutId !== null) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+      }
+    };
+
+    void loadFees();
+    const intervalId = setInterval(() => void loadFees(), FEE_POLL_MS);
+    const onVisible = () => {
+      if (!document.hidden) void loadFees();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+
+    return () => {
+      active = false;
+      clearInterval(intervalId);
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      controller?.abort();
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, []);
 
   // Resolve quote payer whenever the coin mint changes, and reset transient order state on coin switch.
@@ -373,6 +554,20 @@ export function TradeBox({
       ? `Deposit from ${externalWalletName}`
       : "Fund wallet";
 
+  const feeOpen = openPanel === "fee";
+  const slippageOpen = openPanel === "slippage";
+  const routeOpen = openPanel === "route";
+  const priorityFeeMicroLamports = computePriorityFee(feeTier, feeOracle);
+
+  const selectFeeTier = (next: PriorityFeeTier) => {
+    setFeeTier(next);
+    try {
+      localStorage.setItem(PRIORITY_FEE_KEY, next);
+    } catch {
+      // Ignore storage write errors.
+    }
+  };
+
   const act = async () => {
     const user = address ?? (await connectWallet());
     if (!user || !address) return;
@@ -404,7 +599,7 @@ export function TradeBox({
     }
     const outNum = toNumber(ready.out, ready.to.decimals);
     setGot(`${side === "buy" ? "Bought" : "Received"} ~${nice(outNum)} ${to.symbol}`);
-    await doSwap(user, ready, setStage);
+    await doSwap(user, ready, setStage, { priorityFeeMicroLamports });
     await readHoldings();
     setRound((n) => n + 1);
   };
@@ -690,7 +885,7 @@ export function TradeBox({
         )}
 
         {/* Compact quote & execution meta row (24px) */}
-        <div className="mt-1.5 flex items-center justify-between gap-2 text-[11.5px]">
+        <div className="mt-1.5 flex items-center justify-between gap-1.5 text-[11.5px]">
           <div className="min-w-0 flex-1">
             {say ? (
               <span title={say} className="flex min-w-0 items-center gap-1 tabular-nums text-accent">
@@ -719,7 +914,7 @@ export function TradeBox({
           <div className="flex shrink-0 items-center gap-1">
             <button
               type="button"
-              onClick={() => setSlippageOpen((open) => !open)}
+              onClick={() => setOpenPanel((cur) => (cur === "slippage" ? null : "slippage"))}
               aria-expanded={slippageOpen}
               title="Slippage tolerance"
               className={`flex h-6 items-center gap-1 rounded-[6px] border px-1.5 font-semibold tabular-nums transition-colors ${
@@ -733,11 +928,35 @@ export function TradeBox({
             </button>
             <button
               type="button"
-              onClick={() => setRouteOpen((open) => !open)}
+              onClick={() => setOpenPanel((cur) => (cur === "fee" ? null : "fee"))}
+              aria-expanded={feeOpen}
+              title={`Blood 0-RPC priority fee: ${PRIORITY_FEE_LABELS[feeTier]} (${priorityFeeMicroLamports.toLocaleString("en-US")} µL/CU · ${formatFeeSol(priorityFeeMicroLamports)} / 200k CU) · Click to change speed`}
+              className={`flex h-6 items-center gap-1 rounded-[6px] border px-1.5 font-semibold tabular-nums transition-colors ${
+                feeOpen
+                  ? "border-accent/60 bg-[#2a0b0f] text-white"
+                  : "border-white/12 text-white/80 hover:border-white/30 hover:text-white"
+              }`}
+            >
+              <Lightning
+                size={11}
+                weight="fill"
+                aria-hidden
+                className={feeOpen ? "text-accent" : "text-white/55"}
+              />
+              <span className="max-2xl:hidden">{PRIORITY_FEE_LABELS[feeTier]}</span>
+              <span className={feeOpen ? "text-white/90" : "text-white/65"}>
+                {formatCompactFee(priorityFeeMicroLamports)}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOpenPanel((cur) => (cur === "route" ? null : "route"))}
               aria-expanded={routeOpen}
               title="Route & execution details"
-              className={`flex h-6 items-center gap-1 rounded-[6px] px-1 font-semibold transition-colors ${
-                routeOpen ? "text-white" : "text-white/60 hover:text-white"
+              className={`flex h-6 items-center gap-1 rounded-[6px] border px-1.5 font-semibold transition-colors ${
+                routeOpen
+                  ? "border-accent/60 bg-[#2a0b0f] text-white"
+                  : "border-transparent text-white/70 hover:border-white/20 hover:text-white"
               }`}
             >
               {best?.way[0] && <VenueMark venue={best.way[0]} size={12} className="shrink-0" />}
@@ -746,6 +965,63 @@ export function TradeBox({
             </button>
           </div>
         </div>
+
+        {/* Collapsible 0-RPC priority fee tier selector */}
+        <AnimatePresence initial={false}>
+          {feeOpen && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="overflow-hidden"
+            >
+              <div className="mt-1.5 border-t border-white/[0.08] pt-1.5">
+                <div role="group" aria-label="Priority fee speed" className="grid grid-cols-4 gap-1">
+                  {PRIORITY_FEE_TIERS.map((tier) => {
+                    const ul = computePriorityFee(tier, feeOracle);
+                    const active = feeTier === tier;
+                    return (
+                      <button
+                        key={tier}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => selectFeeTier(tier)}
+                        title={`${PRIORITY_FEE_LABELS[tier]}: ${ul.toLocaleString("en-US")} µL/CU (${formatFeeSol(ul)} / 200k CU)`}
+                        className={`flex flex-col items-center justify-center rounded-[6px] border px-0.5 py-1 text-center tabular-nums transition-colors ${
+                          active
+                            ? "border-blood bg-blood/25 text-white"
+                            : "border-white/12 bg-well text-white/80 hover:border-accent/55 hover:bg-[#2a0b0f] hover:text-white"
+                        }`}
+                      >
+                        <span className="text-[11.5px] font-semibold leading-tight">
+                          {PRIORITY_FEE_LABELS[tier]}
+                        </span>
+                        <span className={`mt-0.5 text-[10.5px] leading-none ${active ? "text-white/90" : "text-white/65"}`}>
+                          {formatCompactFee(ul)} µL/CU
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] tabular-nums text-white/65">
+                  <span
+                    className="truncate"
+                    title={`${feeOracle.source === "rpc-fallback" ? "RPC fallback" : feeOracle.source === "blood-svm" ? "Blood SVM 0-RPC oracle" : "Default priority fee floor"} · Estimated priority fee for 200,000 CU`}
+                  >
+                    {feeOracle.source === "rpc-fallback" ? "RPC fallback" : "0-RPC oracle"} · ~{formatFeeSol(priorityFeeMicroLamports)}
+                  </span>
+                  <Way
+                    href="/rpc"
+                    className="inline-flex shrink-0 items-center gap-0.5 font-medium text-white/80 transition-colors hover:text-white"
+                  >
+                    Blood RPC <ArrowUpRight size={11} weight="bold" aria-hidden />
+                  </Way>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Collapsible slippage selector */}
         <AnimatePresence initial={false}>
@@ -810,6 +1086,9 @@ export function TradeBox({
                   <span className={best && best.impact >= HEAVY ? "text-down" : best && best.impact >= 0.03 ? "text-accent" : ""}>
                     {best ? percent(best.impact) : "-"}
                   </span>
+                </DetailLine>
+                <DetailLine name="Priority fee">
+                  {PRIORITY_FEE_LABELS[feeTier]} · {formatCompactFee(priorityFeeMicroLamports)} µL/CU
                 </DetailLine>
                 <DetailLine name="Venue fee">{best ? percent(best.fee) : "-"}</DetailLine>
               </dl>

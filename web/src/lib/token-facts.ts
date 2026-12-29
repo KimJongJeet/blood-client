@@ -6,9 +6,11 @@ import { readMarket } from "./node";
 import { readCoins } from "./ours-read";
 import { type Account, bytesOf, rpc } from "./rpc";
 import { SOL_MINT, type Token, USDC_MINT } from "./token";
+import { hydrateMintsViaSvmDas, parseJsonSafe, type SvmDasToken } from "./wallet-hybrid";
 
-// Names, pictures and prices of tokens. Coins tracked by our Blood node are read from our node first (with on-chain
-// decimals and token program); external metadata handles core tokens and everything else, and on-chain mints stand in last.
+// Names, pictures and prices of tokens. Coins tracked by our Blood node are read from our node first, Blood SVM Token
+// DAS (`/market/rpc/asset/<mint>`) resolves decimals, Token-2022 flags, and metadata at 0 RPC, external metadata handles
+// core tokens, and on-chain RPC mints stand in last.
 
 const SEARCH = "https://lite-api.jup.ag/tokens/v2/search?query=";
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -142,16 +144,28 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
       }
     }
 
-    // Fetch on-chain mints for decimals/Token-2022 flag on newly seen Blood-node coins and unresolved mints.
+    // Check Blood SVM Token DAS (`/market/rpc/asset/<mint>`) first at 0 RPC for newly seen Blood-node coins and
+    // unresolved mints to learn decimals, Token-2022 program, symbol, name, priceUsd, and uri before calling RPC.
     const oursNeedChain = [...oursByMint.keys()].filter((mint) => !known.get(mint)?.token);
     const strangers = needExternal.filter((mint) => !known.get(mint)?.token);
-    const needChain = [...oursNeedChain, ...strangers];
+    const needDas = [...oursNeedChain, ...strangers];
+    const dasByMint: Map<string, SvmDasToken> = needDas.length
+      ? (
+          await hydrateMintsViaSvmDas(needDas, async (mint) =>
+            parseJsonSafe(await readMarket(`/market/rpc/asset/${mint}`, 10)),
+          )
+        ).dasByMint
+      : new Map<string, SvmDasToken>();
+
+    const needChainOurs = oursNeedChain.filter((mint) => !dasByMint.has(mint));
+    const needChainStrangers = strangers.filter((mint) => !dasByMint.has(mint));
+    const needChain = [...needChainOurs, ...needChainStrangers];
     const chainByMint = new Map<string, Token>();
     if (needChain.length) {
       try {
         for (const token of await fromChain(needChain)) chainByMint.set(token.mint, token);
       } catch (error) {
-        if (strangers.length) throw error;
+        if (needChainStrangers.length) throw error;
       }
     }
 
@@ -169,25 +183,30 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
 
     for (const [mint, market] of oursByMint) {
       const prior = known.get(mint)?.token ?? null;
+      const das = dasByMint.get(mint);
       const onChain = chainByMint.get(mint);
       const about = aboutByMint.get(mint);
       const fallbackName = `${mint.slice(0, 4)}…${mint.slice(-4)}`;
       const ourName = market.name !== fallbackName ? text(market.name, 40) : "";
       const ourSymbol = market.symbol !== fallbackName ? text(market.symbol, 14) : "";
+      const dasName = das && das.token.name !== fallbackName ? das.token.name : "";
+      const dasSymbol = das && das.token.symbol !== fallbackName ? das.token.symbol : "";
       learn({
         mint,
-        symbol: ourSymbol || text(about?.symbol, 14) || prior?.symbol || onChain?.symbol || fallbackName,
-        name: ourName || text(about?.name, 40) || prior?.name || onChain?.name || ourSymbol || fallbackName,
+        symbol: ourSymbol || dasSymbol || text(about?.symbol, 14) || prior?.symbol || onChain?.symbol || fallbackName,
+        name: ourName || dasName || text(about?.name, 40) || prior?.name || onChain?.name || ourSymbol || dasSymbol || fallbackName,
         image: prior?.image ?? about?.image ?? null,
-        decimals: prior?.decimals ?? onChain?.decimals ?? market.decimals,
-        newer: prior?.newer ?? onChain?.newer ?? false,
-        price: market.price ?? prior?.price ?? null,
+        decimals: prior?.decimals ?? das?.token.decimals ?? onChain?.decimals ?? market.decimals,
+        newer: prior?.newer ?? das?.token.newer ?? onChain?.newer ?? false,
+        price: market.price ?? das?.token.price ?? prior?.price ?? null,
       });
     }
 
     for (const mint of strangers) {
+      const das = dasByMint.get(mint);
       const onChain = chainByMint.get(mint);
-      if (onChain) learn(onChain);
+      if (das) learn(das.token);
+      else if (onChain) learn(onChain);
       else known.set(mint, { token: null, at: now });
     }
     if (known.size > MOST) for (const mint of [...known.keys()].slice(0, known.size - MOST)) known.delete(mint);

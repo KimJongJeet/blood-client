@@ -1,4 +1,4 @@
-import { Said, sleep } from "./ask.ts";
+import { Said } from "./ask.ts";
 
 // What becomes of a transaction once it is signed. Our node takes it straight to whoever leads and looks for it in the
 // blocks. If it does not turn up there in time, an RPC server sends it as well: the same signature lands only once.
@@ -36,6 +36,8 @@ export interface Journey extends Omit<Sent, "over"> {
   signature: string;
   helped: boolean;
   doubt?: string;
+  /** True when block landing was detected in real time via Blood Node WebSocket `signatureSubscribe`. */
+  viaWs?: boolean;
 }
 
 /** Our node reads it within a second if the leader took it. After this long the RPC server is asked to send it, too. */
@@ -55,47 +57,121 @@ export function readSent(body: unknown): Sent | null {
   return state === "waiting" || state === "over" ? { leaders: had, over: state === "over" } : null;
 }
 
-interface Hands {
+export interface Hands {
   /** Hands the transaction in, or asks for the RPC server's help if that is not the first time. */
   give(again: boolean): Promise<Given>;
   look(signature: string): Promise<Look>;
   tell(journey: Journey): void;
+  /** Optional real-time watcher (e.g. Blood Node WebSocket `signatureSubscribe`). Returns an unsubscribe cleanup. */
+  watch?: (signature: string, onLanded: (slot: number) => void) => () => void;
 }
 
 /**
  * Hands a signed transaction in and follows it until it went through. Throws a sentence if it did not, but never as long
  * as it still might: whoever tries again too early would pay twice.
  */
-export async function follow({ give, look, tell }: Hands): Promise<Journey> {
+export async function follow({ give, look, tell, watch }: Hands): Promise<Journey> {
   const { signature, by, doubt } = await give(false);
+  const start = Date.now();
   let journey: Journey = { signature, helped: by === "rpc", leaders: 0, doubt };
   let asked = journey.helped;
-  tell(journey);
-  for (const start = Date.now(); Date.now() - start < PATIENCE_MS; await sleep(STEP_MS)) {
-    const seen = await look(signature).catch(() => null);
-    if (seen) {
-      const { status, error, slot, node } = seen;
-      journey = { ...journey, leaders: node?.leaders ?? journey.leaders, slot: node?.slot ?? slot, ms: node?.ms };
-      if (status === "done") return journey;
-      if (status === "failed") throw new Said(error);
-      tell(journey);
-      if (node?.over) break;
+  const live: {
+    finished: boolean;
+    landed: { slot: number; ms: number } | null;
+    woke: boolean;
+    wake: (() => void) | null;
+  } = {
+    finished: false,
+    landed: null,
+    woke: false,
+    wake: null,
+  };
+
+  const waitStep = () => {
+    if (live.woke) {
+      live.woke = false;
+      return Promise.resolve();
     }
-    if (asked || journey.slot !== undefined || Date.now() - start < HELP_MS) continue;
-    const help = await give(true).catch(() => null);
-    if (!help) continue;
-    asked = true;
-    journey = { ...journey, helped: help.by === "rpc", doubt: help.doubt };
-    tell(journey);
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        if (live.wake !== done) return;
+        live.wake = null;
+        clearTimeout(timer);
+        live.woke = false;
+        resolve();
+      };
+      const timer = setTimeout(done, STEP_MS);
+      live.wake = done;
+    });
+  };
+
+  let unwatch: (() => void) | undefined;
+  tell(journey);
+
+  if (watch) {
+    try {
+      unwatch = watch(signature, (slot) => {
+        if (live.finished || typeof slot !== "number" || !Number.isSafeInteger(slot) || slot <= 0) return;
+        const ms = journey.ms ?? Math.max(0, Date.now() - start);
+        live.landed = { slot, ms };
+        journey = { ...journey, slot, ms, viaWs: true };
+        tell(journey);
+        live.woke = true;
+        live.wake?.();
+      });
+    } catch {
+      unwatch = undefined;
+    }
+  }
+
+  try {
+    for (; Date.now() - start < PATIENCE_MS; await waitStep()) {
+      live.woke = false;
+      const seen = await look(signature).catch(() => null);
+      if (seen) {
+        const { status, error, slot, node } = seen;
+        const landed = live.landed;
+        journey = {
+          ...journey,
+          leaders: node?.leaders ?? journey.leaders,
+          slot: node?.slot ?? slot ?? landed?.slot,
+          ms: node?.ms ?? (landed ? (journey.ms ?? landed.ms) : undefined),
+        };
+        if (status === "done") return journey;
+        if (status === "failed") throw new Said(error);
+        tell(journey);
+        if (node?.over) break;
+      }
+      if (asked || journey.slot !== undefined || Date.now() - start < HELP_MS) continue;
+      const help = await give(true).catch(() => null);
+      if (!help) continue;
+      asked = true;
+      journey = { ...journey, helped: help.by === "rpc", doubt: help.doubt };
+      tell(journey);
+    }
+  } finally {
+    live.finished = true;
+    live.wake?.();
+    try {
+      unwatch?.();
+    } catch {
+      // Ignore watcher cleanup errors.
+    }
   }
   if (journey.slot !== undefined) throw new Said(`It is in block ${journey.slot.toLocaleString("en-US")}, but nobody has said yet whether it went through. Look into your wallet before you try again.`);
   throw new Said(journey.doubt ?? "It did not get through in time. Look into your wallet before you try again.");
 }
 
 /** How far a transaction is, in plain words. Our node gets no credit for what an RPC server sent. */
-export function inWords({ helped, leaders, slot, ms, doubt }: Journey): string {
+export function inWords({ helped, leaders, slot, ms, doubt, viaWs }: Journey): string {
   if (slot === undefined && doubt) return `It may not go through. ${doubt.replace(/ Try again.*$/, "")}`;
-  const where = slot === undefined ? "" : `In block ${slot.toLocaleString("en-US")}${ms === undefined ? "" : `, ${(ms / 1_000).toFixed(1)} s after it was sent`}.`;
+  const timing = ms === undefined ? "" : `, ${(ms / 1_000).toFixed(1)} s after it was sent`;
+  const where =
+    slot === undefined
+      ? ""
+      : viaWs
+        ? `Confirmed directly in block ${slot.toLocaleString("en-US")}${timing}.`
+        : `In block ${slot.toLocaleString("en-US")}${timing}.`;
   if (helped) return `${leaders ? "Our node and an RPC server both sent it." : "An RPC server sent it this time."} ${where}`.trim();
   if (leaders) return `Our node sent it straight to ${leaders === 1 ? "the leader" : `${leaders} leaders`}. ${where}`.trim();
   return where || "Our node has it and waits for the next leader.";

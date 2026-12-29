@@ -1,7 +1,9 @@
 import type { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { ask, Said } from "./ask.ts";
-import { follow, type Given, type Journey, type Look } from "./journey.ts";
+import { follow, type Given, type Journey, type Look, PATIENCE_MS } from "./journey.ts";
+import { clampPriorityFee, DEFAULT_PRIORITY_FEE_UL } from "./priority-fee-read.ts";
 import type { Quote } from "./quote.ts";
+import { buildWsSubscribe, DEFAULT_WS_URL, LOCAL_WS_URL, parseWsNotification } from "./stream-read.ts";
 import { SOL_MINT, type Token } from "./token.ts";
 import { CLOSED } from "./why.ts";
 
@@ -18,11 +20,18 @@ export type Stage =
 type Tell = (stage: Stage) => void;
 type Signer = "active" | "external" | "instant";
 
+export interface SwapOptions {
+  /** Priority fee in microLamports per compute unit (clamped 1_000..15_000_000). */
+  priorityFeeMicroLamports?: number;
+}
+
 /** Room for the checks that a wallet puts in front of a transaction, what nearly every swap may use together with that, and
  *  what the chain allows at the most. */
 const [ROOM, UNITS, MOST_UNITS] = [200_000, 400_000, 1_400_000];
-/** Millionths of a lamport for each unit: 0.00004 SOL on top of the network's fee. */
-const TIP = 100_000;
+/** Fallback priority fee in microLamports/CU when the live oracle is not yet available (0.00004 SOL per 400k CU). */
+const TIP = DEFAULT_PRIORITY_FEE_UL;
+/** Safety ceiling on the one-shot signature WebSocket lifetime so it can never outlive `follow()`. */
+const WS_MAX_LIFE_MS = PATIENCE_MS + 2_000;
 /** Legacy Solana packet size limit in bytes. */
 export const MAX_TX_BYTES = 1_232;
 /** Placeholder blockhash (32 zero bytes) used solely to compile and measure transaction size. */
@@ -46,19 +55,144 @@ export interface Order {
 }
 
 /** Measures the serialized legacy wire size of a transaction carrying `order` (including compute budget instructions and signatures). */
-export function measureOrder(web3: typeof import("@solana/web3.js"), user: PublicKey, order: Order): number {
+export function measureOrder(
+  web3: typeof import("@solana/web3.js"),
+  user: PublicKey,
+  order: Order,
+  priorityFeeMicroLamports?: number,
+): number {
+  const microLamports = clampPriorityFee(priorityFeeMicroLamports, TIP);
   const made = new web3.Transaction({ feePayer: user, recentBlockhash: DUMMY_BLOCKHASH }).add(
     web3.ComputeBudgetProgram.setComputeUnitLimit({ units: Math.min(Math.max(UNITS, ROOM + (order.work ?? 0)), MOST_UNITS) }),
-    web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports: TIP }),
+    web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports }),
     ...order.instructions,
   );
   const message = made.compileMessage();
   return 1 + message.header.numRequiredSignatures * 64 + message.serialize().length;
 }
 
+function resolveSignatureWsUrl(): string {
+  if (typeof window !== "undefined") {
+    const host = window.location?.hostname;
+    if (host === "localhost" || host === "127.0.0.1") return LOCAL_WS_URL;
+  }
+  return DEFAULT_WS_URL;
+}
+
+/**
+ * Opens a lightweight native browser WebSocket to Blood Node and sends `signatureSubscribe` for one transaction.
+ * Fires `onLanded(slot)` the instant the signature lands in a verified block, and tears down silently on any error so
+ * HTTP polling in `follow()` is never disrupted.
+ */
+export function watchSignatureViaWs(signature: string, onLanded: (slot: number) => void): () => void {
+  if (typeof WebSocket === "undefined" || !signature) return () => {};
+
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(resolveSignatureWsUrl());
+  } catch {
+    return () => {};
+  }
+
+  let closed = false;
+  let notified = false;
+  let subscriptionId: number | null = null;
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(lifeTimer);
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    try {
+      ws.close();
+    } catch {
+      // Ignore close errors on already-closed or connecting sockets.
+    }
+  };
+
+  const lifeTimer = setTimeout(cleanup, WS_MAX_LIFE_MS);
+
+  ws.onopen = () => {
+    if (closed) {
+      cleanup();
+      return;
+    }
+    try {
+      ws.send(buildWsSubscribe(1, "signatureSubscribe", [signature]));
+    } catch {
+      cleanup();
+    }
+  };
+
+  ws.onmessage = (event) => {
+    if (closed || notified) return;
+    const raw = typeof event.data === "string" ? event.data : "";
+    if (!raw) return;
+    const parsed = parseWsNotification(raw);
+    if (!parsed) return;
+
+    if ("ackId" in parsed) {
+      if (parsed.ackId === 1) subscriptionId = parsed.subscriptionId;
+      return;
+    }
+    if ("error" in parsed) {
+      cleanup();
+      return;
+    }
+
+    if (parsed.payload.kind !== "signature") return;
+    const payloadSig = typeof parsed.payload.signature === "string" ? parsed.payload.signature : null;
+    if (payloadSig && payloadSig !== signature) return;
+    const payloadSub = typeof parsed.payload.subscription === "number" ? parsed.payload.subscription : null;
+    if (subscriptionId !== null && payloadSub !== null && payloadSub !== subscriptionId) return;
+
+    if (parsed.slot > 0) {
+      notified = true;
+      cleanup();
+      onLanded(parsed.slot);
+    }
+  };
+
+  ws.onerror = () => cleanup();
+  ws.onclose = () => cleanup();
+
+  return cleanup;
+}
+
+async function resolveLivePriorityFeeMicroLamports(): Promise<number> {
+  try {
+    const mod = await import("./priority-fee");
+    return clampPriorityFee(mod.resolveLivePriorityFeeMicroLamports(), TIP);
+  } catch {
+    return TIP;
+  }
+}
+
+async function resolveEffectivePriorityFee(explicit?: number): Promise<number> {
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) {
+    return clampPriorityFee(explicit, TIP);
+  }
+  return resolveLivePriorityFeeMicroLamports();
+}
+
 /** Has the selected wallet sign one transaction, sends it and waits until it is done. Returns how it got there. */
-async function through(order: Order, user: string, tell: Tell, step: number, steps: number, signer: Signer = "active"): Promise<Journey> {
-  const [web3, walletMod] = await Promise.all([import("@solana/web3.js"), import("./wallet")]);
+async function through(
+  order: Order,
+  user: string,
+  tell: Tell,
+  step: number,
+  steps: number,
+  signer: Signer = "active",
+  priorityFeeMicroLamports?: number,
+): Promise<Journey> {
+  const [web3, walletMod, microLamports] = await Promise.all([
+    import("@solana/web3.js"),
+    import("./wallet"),
+    resolveEffectivePriorityFee(priorityFeeMicroLamports),
+  ]);
   const sign =
     signer === "external"
       ? walletMod.signExternalTransaction
@@ -70,7 +204,7 @@ async function through(order: Order, user: string, tell: Tell, step: number, ste
   if (!open) throw new Said(CLOSED);
   const made = new web3.Transaction({ feePayer: new web3.PublicKey(user), recentBlockhash: blockhash } as never).add(
     web3.ComputeBudgetProgram.setComputeUnitLimit({ units: Math.min(Math.max(UNITS, ROOM + (order.work ?? 0)), MOST_UNITS) }),
-    web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports: TIP }),
+    web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports }),
     ...order.instructions,
   );
   tell({ at: "signing", step, steps });
@@ -88,6 +222,7 @@ async function through(order: Order, user: string, tell: Tell, step: number, ste
     give: (again) => ask<Given>("/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ transaction, again }) }),
     look: (signature) => ask<Look>(`/api/tx/${signature}`, { cache: "no-store" }),
     tell: (journey) => tell({ at: "sending", step, steps, journey }),
+    watch: watchSignatureViaWs,
   });
 }
 
@@ -95,11 +230,19 @@ async function through(order: Order, user: string, tell: Tell, step: number, ste
  * Runs orders one after the other and tells how far they are. Whatever goes wrong is told as well, never thrown.
  * Returns how many of them went through, and whether that was all.
  */
-async function run(user: string, tell: Tell, orders: () => Promise<Order[]>, signer: Signer = "active"): Promise<{ went: number; all: boolean }> {
+async function run(
+  user: string,
+  tell: Tell,
+  orders: () => Promise<Order[]>,
+  signer: Signer = "active",
+  options?: SwapOptions,
+): Promise<{ went: number; all: boolean }> {
   const went: Journey[] = [];
   try {
     const list = await orders();
-    for (const order of list) went.push(await through(order, user, tell, went.length, list.length, signer));
+    for (const order of list) {
+      went.push(await through(order, user, tell, went.length, list.length, signer, options?.priorityFeeMicroLamports));
+    }
     tell({ at: "done", journey: went[went.length - 1] });
     return { went: went.length, all: true };
   } catch (error) {
@@ -267,7 +410,8 @@ export async function buildSwapOrders(user: string, quote: Quote): Promise<Order
   return raw.map((order) => tagBloodSwap(t, me, order));
 }
 
-export const doSwap = (user: string, quote: Quote, tell: Tell) => run(user, tell, () => buildSwapOrders(user, quote));
+export const doSwap = (user: string, quote: Quote, tell: Tell, options?: SwapOptions) =>
+  run(user, tell, () => buildSwapOrders(user, quote), "active", options);
 
 /** The two sides of a pool that lies on the chain, as the program's client wants them. */
 interface Place {
