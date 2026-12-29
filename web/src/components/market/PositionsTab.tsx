@@ -81,6 +81,8 @@ export function PositionsTab({
     );
   }
 
+  const hasHolding = position.holdingTokens > 0;
+  const hasTrades = Boolean(myTrades && myTrades.length > 0);
   const hasCostBasis = position.boughtUsd > 0;
   const flatPnl = hasCostBasis && Math.abs(position.totalPnlUsd) < 0.005;
   const pnlTone = !hasCostBasis
@@ -157,211 +159,213 @@ export function PositionsTab({
                 {signedDollars(position.realizedUsd)}
               </span>
             </span>
-            <span aria-hidden className="text-white/25">
-              ·
-            </span>
-            <span>
-              Unrealized{" "}
-              <span className={`font-semibold ${unrealizedTone}`}>
-                {signedDollars(position.unrealizedUsd)}
-              </span>
-            </span>
+            {hasHolding && (
+              <>
+                <span aria-hidden className="text-white/25">
+                  ·
+                </span>
+                <span>
+                  Unrealized{" "}
+                  <span className={`font-semibold ${unrealizedTone}`}>
+                    {signedDollars(position.unrealizedUsd)}
+                  </span>
+                </span>
+              </>
+            )}
           </div>
         )}
       </div>
 
-      {/* Active position summary table */}
-      <div className="shrink-0 overflow-x-auto border-b border-white/10 [scrollbar-width:thin]">
-        <div
-          className={`${POSITION_COLS} h-8 border-b border-white/10 bg-[#161618] text-[12px] font-medium text-white/55`}
-        >
-          <span>Token</span>
-          <span className="text-right">Bought</span>
-          <span className="text-right">Sold</span>
-          <span className="text-right">Remaining</span>
-          <span className="text-right">Avg Buy MC</span>
-          <span className="text-right">PnL</span>
-          <span className="text-right">Actions</span>
-        </div>
+      {/* Active position summary table — only shown when the wallet holds this coin */}
+      {hasHolding && (
+        <div className="shrink-0 overflow-x-auto border-b border-white/10 [scrollbar-width:thin]">
+          <div
+            className={`${POSITION_COLS} h-8 border-b border-white/10 bg-[#161618] text-[12px] font-medium text-white/55`}
+          >
+            <span>Token</span>
+            <span className="text-right">Bought</span>
+            <span className="text-right">Sold</span>
+            <span className="text-right">Remaining</span>
+            <span className="text-right">Avg Buy MC</span>
+            <span className="text-right">PnL</span>
+            <span className="text-right">Actions</span>
+          </div>
 
-        <div className={`${POSITION_COLS} h-[52px] bg-panel text-[13px] tabular-nums`}>
-          {/* Token */}
-          <span className="flex min-w-0 items-center gap-2">
-            <Face sources={[market?.icon]} className="size-7 rounded-[7px]" />
-            <span className="min-w-0 leading-[1.2]">
-              <span className="block truncate font-semibold text-bone">{ticker}</span>
-              <span className="block truncate text-[11.5px] text-white/50">
-                {supplyShare !== null
-                  ? `${supplyShare < 0.01 ? "<0.01%" : percent(supplyShare, false)} supply`
-                  : position.tradeCount > 0
-                    ? `${position.tradeCount} ${position.tradeCount === 1 ? "fill" : "fills"}`
-                    : "No open balance"}
+          <div className={`${POSITION_COLS} h-[52px] bg-panel text-[13px] tabular-nums`}>
+            {/* Token */}
+            <span className="flex min-w-0 items-center gap-2">
+              <Face sources={[market?.icon]} className="size-7 rounded-[7px]" />
+              <span className="min-w-0 leading-[1.2]">
+                <span className="block truncate font-semibold text-bone">{ticker}</span>
+                <span className="block truncate text-[11.5px] text-white/50">
+                  {supplyShare !== null
+                    ? `${supplyShare < 0.01 ? "<0.01%" : percent(supplyShare, false)} supply`
+                    : position.tradeCount > 0
+                      ? `${position.tradeCount} ${position.tradeCount === 1 ? "fill" : "fills"}`
+                      : "Holding"}
+                </span>
               </span>
             </span>
-          </span>
 
-          {/* Bought */}
-          <TwoLine
-            top={<SolFigure value={solDigits(position.boughtSol)} muted={position.boughtUsd <= 0} />}
-            bottom={dollars(position.boughtUsd)}
-            tone={position.boughtUsd > 0 ? "text-bone" : "text-white/40"}
-            title={`Bought ${solDigits(position.boughtSol)} SOL (${dollars(position.boughtUsd)})`}
-          />
+            {/* Bought */}
+            <TwoLine
+              top={<SolFigure value={solDigits(position.boughtSol)} muted={position.boughtUsd <= 0} />}
+              bottom={dollars(position.boughtUsd)}
+              tone={position.boughtUsd > 0 ? "text-bone" : "text-white/40"}
+              title={`Bought ${solDigits(position.boughtSol)} SOL (${dollars(position.boughtUsd)})`}
+            />
 
-          {/* Sold */}
-          <TwoLine
-            top={<SolFigure value={solDigits(position.soldSol)} muted={position.soldUsd <= 0} />}
-            bottom={dollars(position.soldUsd)}
-            tone={position.soldUsd > 0 ? "text-bone" : "text-white/40"}
-            title={`Sold ${solDigits(position.soldSol)} SOL (${dollars(position.soldUsd)})`}
-          />
+            {/* Sold */}
+            <TwoLine
+              top={<SolFigure value={solDigits(position.soldSol)} muted={position.soldUsd <= 0} />}
+              bottom={dollars(position.soldUsd)}
+              tone={position.soldUsd > 0 ? "text-bone" : "text-white/40"}
+              title={`Sold ${solDigits(position.soldSol)} SOL (${dollars(position.soldUsd)})`}
+            />
 
-          {/* Remaining */}
-          <TwoLine
-            top={remainingTop}
-            bottom={
-              position.holdingTokens > 0 ? `${amount(position.holdingTokens)} ${ticker}` : "0"
-            }
-            tone={position.holdingTokens > 0 ? "text-bone" : "text-white/40"}
-            title={
-              position.holdingTokens > 0
-                ? `${amount(position.holdingTokens)} ${ticker} (${dollars(position.holdingUsd)})`
-                : undefined
-            }
-          />
+            {/* Remaining */}
+            <TwoLine
+              top={remainingTop}
+              bottom={`${amount(position.holdingTokens)} ${ticker}`}
+              tone="text-bone"
+              title={`${amount(position.holdingTokens)} ${ticker} (${dollars(position.holdingUsd)})`}
+            />
 
-          {/* Avg Buy MC */}
-          <span className="min-w-0 text-right leading-[1.2]">
-            <span
-              className={`block truncate font-semibold ${
-                position.avgBuyCap !== null ? "text-bone" : "text-white/40"
-              }`}
-            >
-              <Quiet>{dollars(position.avgBuyCap)}</Quiet>
-            </span>
-            <span className="mt-0.5 block truncate text-[11.5px] text-white/50">
-              {position.avgBuyPrice !== null ? <Price of={position.avgBuyPrice} /> : "-"}
-            </span>
-          </span>
-
-          {/* PnL */}
-          <TwoLine
-            top={pnlTop}
-            bottom={pnlSub}
-            tone={pnlTone}
-            bottomTone={hasCostBasis ? pnlTone : "text-white/35"}
-            title={
-              hasCostBasis
-                ? `Total ${signedDollars(position.totalPnlUsd)} · Realized ${signedDollars(position.realizedUsd)} · Unrealized ${signedDollars(position.unrealizedUsd)}`
-                : "No buy trades recorded for cost basis"
-            }
-          />
-
-          {/* Quick-sell interactive actions */}
-          <span className="flex items-center justify-end gap-1.5">
-            {position.holdingTokens > 0 ? (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onQuickSell(50)}
-                  className="h-7 rounded-[7px] border border-white/15 bg-white/[0.04] px-2.5 text-[12px] font-semibold text-white/85 transition-colors hover:border-down/70 hover:bg-down/15 hover:text-white"
-                >
-                  Sell 50%
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onQuickSell(100)}
-                  className="h-7 rounded-[7px] border border-down/50 bg-down/15 px-2.5 text-[12px] font-semibold text-down transition-colors hover:border-down hover:bg-down hover:text-white"
-                >
-                  Sell 100%
-                </button>
-              </>
-            ) : (
-              <span className="text-[12.5px] text-white/35">-</span>
-            )}
-          </span>
-        </div>
-      </div>
-
-      {/* Wallet trade history on this coin */}
-      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-white/[0.02] px-3 py-1.5 text-[12px] sm:px-4">
-        <span className="font-semibold text-white/85">
-          Your trades
-          {myTrades && (
-            <span className="ml-1.5 font-normal tabular-nums text-white/50">
-              {myTrades.length}
-            </span>
-          )}
-        </span>
-      </div>
-
-      <div
-        className={`${TRADE_COLS} sticky top-0 z-10 h-8 shrink-0 border-b border-white/10 bg-[#161618] text-[12px] font-medium text-white/55`}
-      >
-        <span>Age</span>
-        <span>Side</span>
-        <span className="inline-flex items-center justify-end gap-1 max-md:hidden">
-          <SolMark size={11} className="inline-block shrink-0" />
-          SOL
-        </span>
-        <span className="text-right">USD</span>
-        <span className="truncate text-right max-md:hidden">Tokens</span>
-        <span className="text-right">MC</span>
-        <span />
-      </div>
-
-      <ul>
-        {myTrades
-          ? myTrades.map((trade) => {
-              const tone = trade.buy ? "text-up" : "text-down";
-              const mc = supply !== null ? trade.price * supply : null;
-              return (
-                <li
-                  key={trade.id}
-                  className={`${TRADE_COLS} h-[32px] border-b border-white/[0.06] text-[13px] tabular-nums transition-colors hover:bg-white/[0.05]`}
-                >
-                  <span title={new Date(trade.at).toLocaleString("en-US")} className="text-white/60">
-                    {age((now - trade.at) / 1000)}
-                  </span>
-                  <span className={`font-semibold ${tone}`}>{trade.buy ? "Buy" : "Sell"}</span>
-                  <span className="truncate text-right text-white/80 max-md:hidden">
-                    {trade.sol !== null ? solDigits(trade.sol) : "-"}
-                  </span>
-                  <span className={`truncate text-right font-semibold ${tone}`}>
-                    {dollars(trade.usd)}
-                  </span>
-                  <span className="truncate text-right text-white/80 max-md:hidden">
-                    {amount(trade.amount)}
-                  </span>
-                  <span className="truncate text-right text-white/75">
-                    {mc !== null ? dollars(mc) : <Price of={trade.price} />}
-                  </span>
-                  <span className="flex justify-end [&_a]:size-7 [&_a]:rounded-[6px]">
-                    <Look at={trade.tx} kind="tx" />
-                  </span>
-                </li>
-              );
-            })
-          : BLANK.map((i) => (
-              <li
-                key={i}
-                className={`${TRADE_COLS} h-[32px] border-b border-white/[0.06] text-[13px] text-white/25`}
+            {/* Avg Buy MC */}
+            <span className="min-w-0 text-right leading-[1.2]">
+              <span
+                className={`block truncate font-semibold ${
+                  position.avgBuyCap !== null ? "text-bone" : "text-white/40"
+                }`}
               >
-                <span>-</span>
-                <span>-</span>
-                <span className="text-right max-md:hidden">-</span>
-                <span className="text-right">-</span>
-                <span className="text-right max-md:hidden">-</span>
-                <span className="text-right">-</span>
-                <span />
-              </li>
-            ))}
-      </ul>
+                <Quiet>{dollars(position.avgBuyCap)}</Quiet>
+              </span>
+              <span className="mt-0.5 block truncate text-[11.5px] text-white/50">
+                {position.avgBuyPrice !== null ? <Price of={position.avgBuyPrice} /> : "-"}
+              </span>
+            </span>
 
-      {myTrades && myTrades.length === 0 && (
-        <p className="px-5 py-6 text-center text-[13px] text-white/55">
-          No trades from this wallet on {ticker} yet.
-        </p>
+            {/* PnL */}
+            <TwoLine
+              top={pnlTop}
+              bottom={pnlSub}
+              tone={pnlTone}
+              bottomTone={hasCostBasis ? pnlTone : "text-white/35"}
+              title={
+                hasCostBasis
+                  ? `Total ${signedDollars(position.totalPnlUsd)} · Realized ${signedDollars(position.realizedUsd)} · Unrealized ${signedDollars(position.unrealizedUsd)}`
+                  : "No buy trades recorded for cost basis"
+              }
+            />
+
+            {/* Quick-sell interactive actions */}
+            <span className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => onQuickSell(50)}
+                className="h-7 rounded-[7px] border border-white/15 bg-white/[0.04] px-2.5 text-[12px] font-semibold text-white/85 transition-colors hover:border-down/70 hover:bg-down/15 hover:text-white"
+              >
+                Sell 50%
+              </button>
+              <button
+                type="button"
+                onClick={() => onQuickSell(100)}
+                className="h-7 rounded-[7px] border border-down/50 bg-down/15 px-2.5 text-[12px] font-semibold text-down transition-colors hover:border-down hover:bg-down hover:text-white"
+              >
+                Sell 100%
+              </button>
+            </span>
+          </div>
+        </div>
+      )}
+
+      {!hasHolding && !hasTrades ? (
+        <div className="grid min-h-0 flex-1 place-items-center px-5 py-8 text-center">
+          <p className="text-[13px] text-white/55">No open position in {ticker}.</p>
+        </div>
+      ) : (
+        <>
+          {/* Wallet trade history on this coin */}
+          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/[0.08] bg-white/[0.02] px-3 py-1.5 text-[12px] sm:px-4">
+            <span className="font-semibold text-white/85">
+              Your trades
+              {myTrades && (
+                <span className="ml-1.5 font-normal tabular-nums text-white/50">
+                  {myTrades.length}
+                </span>
+              )}
+            </span>
+          </div>
+
+          <div
+            className={`${TRADE_COLS} sticky top-0 z-10 h-8 shrink-0 border-b border-white/10 bg-[#161618] text-[12px] font-medium text-white/55`}
+          >
+            <span>Age</span>
+            <span>Side</span>
+            <span className="inline-flex items-center justify-end gap-1 max-md:hidden">
+              <SolMark size={11} className="inline-block shrink-0" />
+              SOL
+            </span>
+            <span className="text-right">USD</span>
+            <span className="truncate text-right max-md:hidden">Tokens</span>
+            <span className="text-right">MC</span>
+            <span />
+          </div>
+
+          <ul>
+            {myTrades
+              ? myTrades.map((trade) => {
+                  const tone = trade.buy ? "text-up" : "text-down";
+                  const mc = supply !== null ? trade.price * supply : null;
+                  return (
+                    <li
+                      key={trade.id}
+                      className={`${TRADE_COLS} h-[32px] border-b border-white/[0.06] text-[13px] tabular-nums transition-colors hover:bg-white/[0.05]`}
+                    >
+                      <span title={new Date(trade.at).toLocaleString("en-US")} className="text-white/60">
+                        {age((now - trade.at) / 1000)}
+                      </span>
+                      <span className={`font-semibold ${tone}`}>{trade.buy ? "Buy" : "Sell"}</span>
+                      <span className="truncate text-right text-white/80 max-md:hidden">
+                        {trade.sol !== null ? solDigits(trade.sol) : "-"}
+                      </span>
+                      <span className={`truncate text-right font-semibold ${tone}`}>
+                        {dollars(trade.usd)}
+                      </span>
+                      <span className="truncate text-right text-white/80 max-md:hidden">
+                        {amount(trade.amount)}
+                      </span>
+                      <span className="truncate text-right text-white/75">
+                        {mc !== null ? dollars(mc) : <Price of={trade.price} />}
+                      </span>
+                      <span className="flex justify-end [&_a]:size-7 [&_a]:rounded-[6px]">
+                        <Look at={trade.tx} kind="tx" />
+                      </span>
+                    </li>
+                  );
+                })
+              : BLANK.map((i) => (
+                  <li
+                    key={i}
+                    className={`${TRADE_COLS} h-[32px] border-b border-white/[0.06] text-[13px] text-white/25`}
+                  >
+                    <span>-</span>
+                    <span>-</span>
+                    <span className="text-right max-md:hidden">-</span>
+                    <span className="text-right">-</span>
+                    <span className="text-right max-md:hidden">-</span>
+                    <span className="text-right">-</span>
+                    <span />
+                  </li>
+                ))}
+          </ul>
+
+          {myTrades && myTrades.length === 0 && (
+            <p className="px-5 py-6 text-center text-[13px] text-white/55">
+              No trades from this wallet on {ticker} yet.
+            </p>
+          )}
+        </>
       )}
     </div>
   );
