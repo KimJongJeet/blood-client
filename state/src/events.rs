@@ -33,12 +33,12 @@ pub const CLIENT_CHANNEL_CAPACITY: usize = 512;
 /// Bounded broadcast channel capacity for `bloodStateSubscribe` snapshots.
 const BLOOD_STATE_CHANNEL_CAPACITY: usize = 256;
 
-/// Rolling slot window maintained by [`FeeOracle`].
+/// Rolling slot window maintained by [`FeeOracle`] for `getRecentPrioritizationFees` history.
 const FEE_ORACLE_WINDOW_SLOTS: usize = 150;
+/// Rolling recent-slot window used to compute smooth median fee tiers (matches `svm/fees.blood`).
+const FEE_ORACLE_TIER_WINDOW_SLOTS: usize = 20;
 /// Maximum tracked writable accounts in [`FeeOracle`] before O(1) FIFO eviction.
 const FEE_ORACLE_MAX_ACCOUNTS: usize = 4_096;
-/// Max representative sorted fee samples retained per slot for fast aggregate percentile calculation.
-const FEE_ORACLE_SLOT_SAMPLES_CAP: usize = 64;
 
 const EARLY_SLOTS_DEDUP_CAP: usize = 128;
 const EARLY_SIGS_DEDUP_CAP: usize = 8_192;
@@ -87,7 +87,6 @@ pub struct FeeOracleSnapshot {
 #[derive(Clone, Debug)]
 struct OracleSlotRecord {
     summary: FeeOracleSlot,
-    samples: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -157,7 +156,6 @@ fn build_slot_record(slot: u64, mut paid_fees: Vec<u64>) -> OracleSlotRecord {
                 p99: 0,
                 paid_txs: 0,
             },
-            samples: Vec::new(),
         };
     }
 
@@ -172,42 +170,49 @@ fn build_slot_record(slot: u64, mut paid_fees: Vec<u64>) -> OracleSlotRecord {
         paid_txs,
     };
 
-    let samples = if paid_fees.len() <= FEE_ORACLE_SLOT_SAMPLES_CAP {
-        paid_fees
-    } else {
-        let n = paid_fees.len();
-        let mut downsampled = Vec::with_capacity(FEE_ORACLE_SLOT_SAMPLES_CAP);
-        for i in 0..FEE_ORACLE_SLOT_SAMPLES_CAP {
-            let idx = (i * (n - 1)) / (FEE_ORACLE_SLOT_SAMPLES_CAP - 1);
-            downsampled.push(paid_fees[idx]);
-        }
-        downsampled
-    };
-
-    OracleSlotRecord { summary, samples }
+    OracleSlotRecord { summary }
 }
 
 fn compute_snapshot_from_ring(slots: &VecDeque<OracleSlotRecord>) -> Option<FeeOracleSnapshot> {
     let latest_slot = slots.back()?.summary.slot;
-    let mut total_samples: u64 = 0;
-    let mut combined: Vec<u64> = Vec::new();
-    let mut recent: Vec<FeeOracleSlot> = Vec::with_capacity(slots.len());
+    let recent: Vec<FeeOracleSlot> = slots.iter().map(|rec| rec.summary.clone()).collect();
 
-    for rec in slots {
-        total_samples = total_samples.saturating_add(rec.summary.paid_txs as u64);
-        combined.extend_from_slice(&rec.samples);
-        recent.push(rec.summary.clone());
+    // Match `svm/fees.blood` (`FeeOracle.tiers(20)`): compute each tier as the median of
+    // per-slot quantiles across the newest 20 paid slots so single-tx MEV/oracle spikes
+    // (e.g. 300-CU transactions bidding 550M uL/CU) never blow up the Ultra (p99) tier.
+    let mut tier_samples: u64 = 0;
+    let mut p25s: Vec<u64> = Vec::with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS);
+    let mut p50s: Vec<u64> = Vec::with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS);
+    let mut p75s: Vec<u64> = Vec::with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS);
+    let mut p90s: Vec<u64> = Vec::with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS);
+    let mut p99s: Vec<u64> = Vec::with_capacity(FEE_ORACLE_TIER_WINDOW_SLOTS);
+
+    for rec in slots.iter().rev().take(FEE_ORACLE_TIER_WINDOW_SLOTS) {
+        if rec.summary.paid_txs == 0 {
+            continue;
+        }
+        tier_samples = tier_samples.saturating_add(rec.summary.paid_txs as u64);
+        p25s.push(rec.summary.p25);
+        p50s.push(rec.summary.p50);
+        p75s.push(rec.summary.p75);
+        p90s.push(rec.summary.p90);
+        p99s.push(rec.summary.p99);
     }
 
-    combined.sort_unstable();
+    p25s.sort_unstable();
+    p50s.sort_unstable();
+    p75s.sort_unstable();
+    p90s.sort_unstable();
+    p99s.sort_unstable();
+
     Some(FeeOracleSnapshot {
         slot: latest_slot,
-        samples: total_samples,
-        p25: percentile_sorted(&combined, 25),
-        p50: percentile_sorted(&combined, 50),
-        p75: percentile_sorted(&combined, 75),
-        p90: percentile_sorted(&combined, 90),
-        p99: percentile_sorted(&combined, 99),
+        samples: tier_samples,
+        p25: percentile_sorted(&p25s, 50),
+        p50: percentile_sorted(&p50s, 50),
+        p75: percentile_sorted(&p75s, 50),
+        p90: percentile_sorted(&p90s, 50),
+        p99: percentile_sorted(&p99s, 50),
         recent,
     })
 }
@@ -2539,6 +2544,23 @@ mod tests {
         oracle.record_block(261, &many_fees);
         let acct_count = oracle.inner.read().accounts.len();
         assert!(acct_count <= FEE_ORACLE_MAX_ACCOUNTS);
+
+        // Single-tx p100 outlier (e.g. 550M uL/CU on a tiny CU tx) must NOT blow up p99.
+        let outlier_oracle = FeeOracle::new();
+        for s in 1_000u64..1_020 {
+            let mut fees: Vec<(u64, Vec<[u8; 32]>)> = (0..199)
+                .map(|j| (10_000 + (j as u64) * 5_000, vec![acct_a]))
+                .collect();
+            fees.push((550_000_000, vec![acct_a]));
+            outlier_oracle.record_block(s, &fees);
+        }
+        let snap = outlier_oracle.snapshot(None).unwrap();
+        assert_eq!(snap.samples, 20 * 200);
+        assert!(
+            snap.p99 < 2_000_000,
+            "single-tx 550M outlier must not inflate p99: got {}",
+            snap.p99
+        );
     }
 
     #[test]
