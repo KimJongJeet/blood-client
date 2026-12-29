@@ -1,0 +1,253 @@
+/// Unit tests for zero-RPC live SOL funding graph (`svm/funder.blood`), on-chain mint/LP safety decoding,
+/// `/market/forensics/<MINT>` 1-hop/2-hop funder & safety emission, and `BLOODMK1` v5 snapshot compatibility.
+namespace svm
+
+/// Builds a minimal legacy Solana transaction executing one or more `SystemProgram` instructions.
+priv fn build_system_tx(signers: [Key], others: [Key], ixs: [(u8, u8, Vec<u8>)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let sig_count = signers.len()
+    out.push_byte(sig_count.to_u8())
+    for _ in 0..sig_count {
+        for _ in 0..64 { out.push_byte(0x11) }
+    }
+    // Message header: num_required_signatures, num_readonly_signed, num_readonly_unsigned (1 for SYSTEM program).
+    out.push_byte(sig_count.to_u8())
+    out.push_byte(0)
+    out.push_byte(1)
+    let total_keys = signers.len() + others.len() + 1
+    out.push_byte(total_keys.to_u8())
+    for k in signers { out.push_bytes(k.bytes) }
+    for k in others { out.push_bytes(k.bytes) }
+    out.push_bytes(SYSTEM.bytes)
+    let sys_idx = (total_keys - 1).to_u8()
+    // Recent blockhash (32 bytes).
+    for _ in 0..32 { out.push_byte(0xaa) }
+    // Instructions count.
+    out.push_byte(ixs.len().to_u8())
+    for i in 0..ixs.len() {
+        out.push_byte(sys_idx)
+        out.push_byte(2)
+        out.push_byte(ixs[i].0)
+        out.push_byte(ixs[i].1)
+        out.push_byte(ixs[i].2.len().to_u8())
+        out.push_bytes(ixs[i].2)
+    }
+    out.into_vec()
+}
+
+priv fn sys_transfer_data(lamports: u64) -> Vec<u8> {
+    let d = Vec.zeroed_u8(12)
+    d.put_u32_le(0, 2)
+    d.put_u64_le(4, lamports)
+    d
+}
+
+priv fn sys_create_account_data(lamports: u64, space: u64, owner: Key) -> Vec<u8> {
+    let d = Vec.zeroed_u8(52)
+    d.put_u32_le(0, 0)
+    d.put_u64_le(4, lamports)
+    d.put_u64_le(12, space)
+    Vec.copy_from_slice(mut d, 20, owner.bytes, 0, 32)
+    d
+}
+
+test "hear_funders captures multi-ix transfers and zero-space create_account, enforces first-funder-wins" {
+    let l = calm_live()
+    l.market.slot = 510_000_001
+    l.market.now = 1_800_200_000
+
+    let mother = synth_key(1, 0x91)
+    let child_a = synth_key(2, 0x91)
+    let child_b = synth_key(3, 0x91)
+    let child_c = synth_key(4, 0x91)
+    let later_funder = synth_key(5, 0x91)
+
+    // Multi-ix bundler funding tx: mother -> child_a (2 SOL) & mother -> child_b (1.5 SOL) + CreateAccount(SYSTEM, 0) -> child_c (0.5 SOL).
+    let raw = build_system_tx(
+        [mother],
+        [child_a, child_b, child_c],
+        [
+            (0, 1, sys_transfer_data(2_000_000_000)),
+            (0, 2, sys_transfer_data(1_500_000_000)),
+            (0, 3, sys_create_account_data(500_000_000, 0, SYSTEM)),
+        ],
+    )
+    let .Some(tx) = read_transaction(raw) else { assert false; return }
+    l.market.hear_funders(l.bank.store, tx, raw, tx.keys, tx.writable, tx.keys.len())
+
+    let .Some(fa) = l.market.funders.get(child_a) else { assert false; return }
+    assert fa.funder == mother && fa.lamports == 2_000_000_000 && fa.slot == 510_000_001 && fa.at == 1_800_200_000
+    let .Some(fb) = l.market.funders.get(child_b) else { assert false; return }
+    assert fb.funder == mother && fb.lamports == 1_500_000_000
+    let .Some(fc) = l.market.funders.get(child_c) else { assert false; return }
+    assert fc.funder == mother && fc.lamports == 500_000_000
+
+    // Later funding of child_a must NOT overwrite its first observed funder.
+    l.market.slot = 510_000_050
+    let raw2 = build_system_tx([later_funder], [child_a], [(0, 1, sys_transfer_data(9_000_000_000))])
+    let .Some(tx2) = read_transaction(raw2) else { assert false; return }
+    l.market.hear_funders(l.bank.store, tx2, raw2, tx2.keys, tx2.writable, tx2.keys.len())
+    let .Some(fa2) = l.market.funders.get(child_a) else { assert false; return }
+    assert fa2.funder == mother && fa2.lamports == 2_000_000_000
+}
+
+test "hear_funders rejects dust, non-signer transfers, PDA creations, Jito tips, and terminal fee wallets" {
+    let l = calm_live()
+    l.market.slot = 510_000_100
+    l.market.now = 1_800_200_100
+
+    let sender = synth_key(10, 0x92)
+    let dust_target = synth_key(11, 0x92)
+    let pda_target = synth_key(12, 0x92)
+    let spoof_target = synth_key(13, 0x92)
+    let token_acc_dest = synth_key(14, 0x92)
+    let jito_tip = key("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5")
+    let photon_fee = key("AVUCZyuT35YSuj4RH7fwiyPu82Djn2Hfg7y2ND2XcnZH")
+    let pump_fee = key("CebN5WGQ4jvEPvsVU4EoHEpgzq1VV7AbicfhtW4xC9iM")
+
+    // Mark token_acc_dest as a non-system account in store (e.g. an SPL token account).
+    put_spl_vault(mut l.bank.store, token_acc_dest, synth_key(99, 0x92), sender, 100)
+
+    let raw = build_system_tx(
+        [sender],
+        [dust_target, pda_target, spoof_target, token_acc_dest, jito_tip, photon_fee, pump_fee],
+        [
+            // Dust (< 0.001 SOL) -> rejected
+            (0, 1, sys_transfer_data(999_999)),
+            // CreateAccount with space > 0 and non-system owner (ATA/PDA) -> rejected
+            (0, 2, sys_create_account_data(2_039_280, 165, TOKEN)),
+            // Non-signer source (index 1 is NOT a signer) -> rejected
+            (1, 3, sys_transfer_data(5_000_000_000)),
+            // Destination is a non-system account in store -> rejected
+            (0, 4, sys_transfer_data(1_000_000_000)),
+            // Jito tip -> rejected
+            (0, 5, sys_transfer_data(50_000_000)),
+            // Terminal fee wallet -> rejected
+            (0, 6, sys_transfer_data(50_000_000)),
+            // Pump.fun protocol fee recipient -> rejected
+            (0, 7, sys_transfer_data(50_000_000)),
+        ],
+    )
+    let .Some(tx) = read_transaction(raw) else { assert false; return }
+    l.market.hear_funders(l.bank.store, tx, raw, tx.keys, tx.writable, tx.keys.len())
+
+    assert l.market.funders.len() == 0
+
+    // Swap transaction containing an arbitrary unknown MEV tip transfer (PumpSwap + SystemProgram.Transfer) -> skipped!
+    let tip_wallet = synth_key(15, 0x92)
+    let raw_swap = std.bytes.Bytes.with_capacity(200)
+    raw_swap.push_byte(1)
+    for _ in 0..64 { raw_swap.push_byte(0x22) }
+    raw_swap.push_byte(1); raw_swap.push_byte(0); raw_swap.push_byte(2) // 1 signer, 0 ro-signed, 2 ro-unsigned (SYSTEM, PUMP)
+    raw_swap.push_byte(4)
+    raw_swap.push_bytes(sender.bytes)
+    raw_swap.push_bytes(tip_wallet.bytes)
+    raw_swap.push_bytes(SYSTEM.bytes)
+    raw_swap.push_bytes(PUMP.bytes)
+    for _ in 0..32 { raw_swap.push_byte(0xbb) }
+    raw_swap.push_byte(2)
+    // ix 0: PUMP swap stub
+    raw_swap.push_byte(3); raw_swap.push_byte(1); raw_swap.push_byte(0); raw_swap.push_byte(1); raw_swap.push_byte(0)
+    // ix 1: SystemProgram.Transfer(0.05 SOL) to unknown MEV tip sink
+    let tip_data = sys_transfer_data(50_000_000)
+    raw_swap.push_byte(2); raw_swap.push_byte(2); raw_swap.push_byte(0); raw_swap.push_byte(1); raw_swap.push_byte(12); raw_swap.push_bytes(tip_data)
+    let swap_bytes = raw_swap.into_vec()
+    let .Some(swap_tx) = read_transaction(swap_bytes) else { assert false; return }
+    l.market.hear_funders(l.bank.store, swap_tx, swap_bytes, swap_tx.keys, swap_tx.writable, swap_tx.keys.len())
+    assert l.market.funders.len() == 0
+}
+
+test "page_forensics emits 1-hop and 2-hop SOL funders plus SPL/Token-2022 safety and PumpSwap burned LP" {
+    let l = calm_live()
+    l.market.slot = 512_000_000
+    l.market.now = 1_800_300_000
+
+    let mint = synth_key(20, 0x93)
+    let maker = synth_key(21, 0x93)
+    let holder = synth_key(22, 0x93)
+    let parent = synth_key(23, 0x93)
+    let grandparent = synth_key(24, 0x93)
+    let curve = curve_of(mint)
+
+    // Record 2-hop chain: grandparent -> parent -> holder, and parent -> maker.
+    l.market.funders.record(parent, grandparent, 12_500_000_000, 1_800_299_000, 511_990_000)
+    l.market.funders.record(holder, parent, 3_000_000_000, 1_800_299_500, 511_995_000)
+    l.market.funders.record(maker, parent, 1_500_000_000, 1_800_299_400, 511_994_000)
+
+    // Put a Token-2022 mint with TransferFeeConfig (250 bps = 2.5%), PermanentDelegate, and immutable TokenMetadata.
+    let mint_data = Vec.zeroed_u8(166 + (4 + 108) + (4 + 32) + (4 + 32))
+    mint_data.put_u64_le(36, 1_000_000_000_000_000)
+    mint_data[44] = 6
+    mint_data[45] = 1
+    mint_data[165] = 1 // AccountType::Mint
+    // Ext 1: TransferFeeConfig (type=1, len=108), newer_epoch=0, newer_bps=250.
+    let off: u64 = 166
+    mint_data.put_u16_le(off, 1)
+    mint_data.put_u16_le(off + 2, 108)
+    mint_data.put_u16_le(off + 4 + 106, 250)
+    off += 112
+    // Ext 2: PermanentDelegate (type=12, len=32), non-zero delegate key.
+    mint_data.put_u16_le(off, 12)
+    mint_data.put_u16_le(off + 2, 32)
+    mint_data[off + 4] = 7
+    off += 36
+    // Ext 3: TokenMetadata (type=19, len=32), zero update_authority -> immutable (mutable=false).
+    mint_data.put_u16_le(off, 19)
+    mint_data.put_u16_le(off + 2, 32)
+    l.bank.store.put(mint, Account { owner: TOKEN_2022, lamports: 2_000_000, data: move mint_data, executable: false })
+
+    l.market.births(l.bank.store, [birth_named(mint, maker, "Zero RPC", "ZRPC", "https://example.com/zrpc.json", false)])
+    l.market.hold([
+        Holding { account: synth_key(25, 0x93), mint, owner: curve, before: 793_100_000_000_000, after: 780_000_000_000_000 },
+        Holding { account: synth_key(26, 0x93), mint, owner: holder, before: 0, after: 13_100_000_000_000 },
+    ])
+    l.market.hear(l.bank.store, [deal_told(mint, holder, true, 1_000_000_000, 13_100_000_000_000, 31_000_000_000, 1_060_000_000_000_000, 0, SYSTEM, (0, 0))], [77; 64])
+
+    let json = paged(l, "/market/forensics/${mint.text()}")
+    // Verifies 1-hop holder funder, 1-hop maker funder, and 2-hop grandparent edge are all emitted!
+    assert json.contains("\"${holder.text()}\",\"${parent.text()}\",3.0,1800299500,511995000")
+    assert json.contains("\"${parent.text()}\",\"${grandparent.text()}\",12.5,1800299000,511990000")
+    assert json.contains("\"${maker.text()}\",\"${parent.text()}\",1.5,1800299400,511994000")
+    // Verifies Token-2022 mint safety + curve lock decoded straight from Blood SVM store!
+    assert json.contains("\"safety\":{\"mintable\":false,\"freezable\":false,\"mutable\":false,\"transferFeePct\":2.5,\"permanentDelegate\":true,\"transferHook\":false,\"defaultFrozen\":false,\"closeAuthority\":false,\"lockKind\":\"curve\",\"locked\":100,\"lpMint\":null}")
+
+    // Now simulate graduation to PumpSwap with burned LP (lp_mint supply == 0 in store).
+    let pool = pool_of(mint, WRAPPED)
+    let lp_mint = synth_key(27, 0x93)
+    let pool_data = Vec.zeroed_u8(211)
+    Vec.copy_from_slice(mut pool_data, 0, PUMPSWAP_POOL_DISC, 0, 8)
+    Vec.copy_from_slice(mut pool_data, 107, lp_mint.bytes, 0, 32)
+    l.bank.store.put(pool, Account { owner: POOLS, lamports: 3_000_000, data: move pool_data, executable: false })
+    put_spl_mint(mut l.bank.store, lp_mint, 0, 6)
+    let place = l.market.find(mint) ?? NO_PLACE
+    l.market.bond(l.bank.store, place, pool)
+    l.market.coins[place].inside = 85.0
+
+    let grad_json = paged(l, "/market/forensics/${mint.text()}")
+    assert grad_json.contains("\"lockKind\":\"burned\",\"locked\":100,\"lpMint\":\"${lp_mint.text()}\"")
+}
+
+test "BLOODMK1 v5 snapshot roundtrip preserves funders and remains backward-compatible with v4" {
+    let l = calm_live()
+    l.market.slot = 515_000_000
+    l.market.now = 1_800_400_000
+    let (w1, f1, w2, f2) = (synth_key(31, 0x94), synth_key(32, 0x94), synth_key(33, 0x94), synth_key(34, 0x94))
+    l.market.funders.record(w1, f1, 4_200_000_000, 1_800_399_000, 514_999_000)
+    l.market.funders.record(w2, f2, 750_000_000, 1_800_399_500, 514_999_500)
+
+    let snap = l.market.snapshot()
+    assert std.bytes.load_u32_le(snap, 8) == 5
+    let .Some(restored) = Market.restore(snap, std.crypto.SipKey.from_bytes([44; 16])) else { assert false; return }
+    assert restored.funders.len() == 2
+    let .Some(r1) = restored.funders.get(w1) else { assert false; return }
+    assert r1.funder == f1 && r1.lamports == 4_200_000_000 && r1.at == 1_800_399_000 && r1.slot == 514_999_000
+    let .Some(r2) = restored.funders.get(w2) else { assert false; return }
+    assert r2.funder == f2 && r2.lamports == 750_000_000
+
+    // Craft a v4 snapshot by stripping the v5 funders tail (12 + 2 * 84 = 180 bytes) and setting version = 4.
+    let v4_len = snap.len() - (12 + 2 * SAVE_FUNDER_BYTES)
+    let v4_bytes = snap.view_of()[0..v4_len].to_vec()
+    patch_u32_le(mut v4_bytes, 8, 4)
+    let .Some(from_v4) = Market.restore(v4_bytes, std.crypto.SipKey.from_bytes([45; 16])) else { assert false; return }
+    assert from_v4.funders.len() == 0
+}

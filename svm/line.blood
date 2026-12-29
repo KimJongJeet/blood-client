@@ -107,7 +107,7 @@ priv fn Live.answer(l: Live, number: u64, path: [u8]) -> std.bytes.Bytes {
 priv fn Live.state(l: Live) -> Vec<u8> {
     let c: view LineCount = l.count
     let d: view Doubts = l.doubts
-    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted}}"
+    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted}}"
     std.bytes.of_str(text)
 }
 
@@ -197,6 +197,8 @@ priv fn Live.step(mut l: Live, raw: [u8]) {
         }
     }
     if blind { l.count.dark += 1 }
+    let key_cap = if blind { t.own } else { keys.len() }
+    l.market.hear_funders(l.bank.store, t, raw, keys, writes, key_cap)
     let want_coin = false
     let want_venue = false
     if l.doubts.ready {

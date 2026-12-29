@@ -122,6 +122,20 @@ export interface NodeForensicsTransfer {
   slot: number | null;
 }
 
+export interface NodeSafety {
+  mintable: boolean;
+  freezable: boolean;
+  mutable: boolean | null;
+  transferFeePct: number | null;
+  permanentDelegate: boolean;
+  transferHook: boolean;
+  defaultFrozen: boolean;
+  closeAuthority: boolean;
+  lockKind: "curve" | "burned" | null;
+  locked: number | null;
+  lpMint: string | null;
+}
+
 export interface NodeForensics {
   whole: boolean;
   birthSlot: number | null;
@@ -129,6 +143,8 @@ export interface NodeForensics {
   supply: number | null;
   wallets: NodeForensicsWallet[];
   transfers: NodeForensicsTransfer[];
+  funders?: Map<string, SolFunderInfo>;
+  safety?: NodeSafety | null;
 }
 
 export interface SolFunderInfo {
@@ -473,6 +489,62 @@ export function parseNodeForensics(answer: unknown): NodeForensics | null {
     transfers.push({ from, to, amount, slot });
   }
 
+  const funders = new Map<string, SolFunderInfo>();
+  for (const entry of list(page.funders)) {
+    let wallet: unknown;
+    let funder: unknown;
+    let fundedSol: number;
+    let fundedAt: number | null;
+
+    if (Array.isArray(entry)) {
+      wallet = entry[0];
+      funder = entry[1];
+      fundedSol = finiteNonNeg(entry[2], 1e9) ?? 0;
+      fundedAt = positiveInt(entry[3]);
+    } else {
+      const obj = record(entry);
+      wallet = obj.wallet;
+      funder = obj.funder;
+      fundedSol = finiteNonNeg(obj.sol ?? obj.fundedSol, 1e9) ?? 0;
+      fundedAt = positiveInt(obj.at ?? obj.fundedAt);
+    }
+
+    if (!isAddress(wallet) || !isAddress(funder) || wallet === funder || funder === SYSTEM_PROGRAM) continue;
+    if (funders.has(wallet)) continue;
+    const known = KNOWN_FUNDERS.get(funder);
+    funders.set(wallet, {
+      funder,
+      fundedAt,
+      fundedSol,
+      funderLabel: known?.label ?? null,
+      funderKind: known?.kind ?? "wallet",
+    });
+  }
+
+  let safety: NodeSafety | null = null;
+  if (page.safety && typeof page.safety === "object" && !Array.isArray(page.safety)) {
+    const rawSafety = record(page.safety);
+    if (typeof rawSafety.mintable === "boolean" && typeof rawSafety.freezable === "boolean") {
+      const rawLockKind = rawSafety.lockKind;
+      const lockKind: "curve" | "burned" | null =
+        rawLockKind === "curve" || rawLockKind === "burned" ? rawLockKind : null;
+      const rawLocked = finiteNonNeg(rawSafety.locked, 100);
+      safety = {
+        mintable: rawSafety.mintable,
+        freezable: rawSafety.freezable,
+        mutable: typeof rawSafety.mutable === "boolean" ? rawSafety.mutable : null,
+        transferFeePct: finiteNonNeg(rawSafety.transferFeePct, 100),
+        permanentDelegate: rawSafety.permanentDelegate === true,
+        transferHook: rawSafety.transferHook === true,
+        defaultFrozen: rawSafety.defaultFrozen === true,
+        closeAuthority: rawSafety.closeAuthority === true,
+        lockKind,
+        locked: lockKind !== null ? (rawLocked ?? 100) : null,
+        lpMint: isAddress(rawSafety.lpMint) ? rawSafety.lpMint : null,
+      };
+    }
+  }
+
   return {
     whole,
     birthSlot,
@@ -480,6 +552,8 @@ export function parseNodeForensics(answer: unknown): NodeForensics | null {
     supply,
     wallets: [...walletMap.values()],
     transfers,
+    ...(funders.size > 0 ? { funders } : {}),
+    ...(safety ? { safety } : {}),
   };
 }
 

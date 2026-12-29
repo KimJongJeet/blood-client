@@ -1,5 +1,6 @@
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from "@solana/web3.js";
 import { accountOf, TOKEN, TOKEN_2022, WSOL } from "@/lib/amm";
+import { parseNodeForensics } from "@/lib/forensics-read";
 import { analyzeCoinForensics } from "@/lib/forensics-server";
 import { readMarket } from "@/lib/node";
 import { type Ours, readCoins, readOurHolders, readOurPools } from "@/lib/ours-read";
@@ -169,18 +170,12 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   const pumpCurveAddr = pumpCurvePda.toBase58();
   const pumpSwapPoolAddr = pumpSwapPoolPda.toBase58();
 
-  // Wave 1: query our Blood node and core on-chain accounts in parallel.
-  const [ofRaw, poolsRaw, holdersRaw, coreAccounts] = await Promise.all([
+  // Wave 1: query ONLY our Blood node first — zero RPC calls when Blood SVM already holds the full coin state.
+  const [ofRaw, poolsRaw, holdersRaw, forensicsRaw] = await Promise.all([
     readMarket(`/market/of/${mint}`, 5),
     readMarket(`/market/pools/${mint}`, 5),
     readMarket(`/market/holders/${mint}`, 5),
-    fetchAccounts([
-      mint,
-      metaplexPda.toBase58(),
-      pumpCurveAddr,
-      pumpSwapPoolAddr,
-      SYSVAR_CLOCK_PUBKEY.toBase58(),
-    ]).catch(() => null),
+    readMarket(`/market/forensics/${mint}`, 5),
   ]);
 
   const ourPage = readCoins(parseJsonSafe(ofRaw));
@@ -189,7 +184,94 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   const holdersJson = parseJsonSafe(holdersRaw);
   const ourHolders = readOurHolders(holdersJson);
   const nodeHolders = extractNodeHolders(ourHolders, holdersJson);
+  const nodeForensics = parseNodeForensics(parseJsonSafe(forensicsRaw));
+  const nodeSafety = nodeForensics?.safety ?? null;
   const hasNodeWholeHolders = Boolean(ours?.whole && ourHolders !== null);
+
+  const nodeOnBondingCurve =
+    (ours?.market.launchpad != null && ours.market.bonded === null && ours.market.curve !== null) ||
+    Boolean(
+      ourPools?.pools.length === 1 &&
+        /curve/i.test(ourPools.pools[0].dex) &&
+        (ourPools.liquidity ?? 0) > 0,
+    );
+
+  // Zero-RPC Fast Path: when Blood SVM has seen this coin from Block 0 (`whole`) AND decoded its live
+  // mint authorities, Token-2022 extensions, and curve/LP burn state directly from SVM RAM, serve the
+  // entire safety + 2-hop funding forensics report with ZERO RPC calls!
+  if (hasNodeWholeHolders && ourHolders && nodeSafety && (nodeSafety.lockKind !== null || nodeOnBondingCurve)) {
+    const excludeOwners = new Set<string>([pumpCurveAddr, pumpSwapPoolAddr]);
+    for (const pool of ourPools?.pools ?? []) excludeOwners.add(pool.address);
+    if (ours?.market.pool) excludeOwners.add(ours.market.pool);
+    for (const h of nodeHolders) {
+      if (h.kind === "curve" || h.kind === "pool" || isBurnAddress(h.address) || isLockAccount(h.address)) {
+        excludeOwners.add(h.address);
+      }
+    }
+
+    const supplyWhole = nodeForensics?.supply ?? ours?.market.supply ?? null;
+    let top10Pct: number | null = ours?.market.top ?? null;
+    let top1Pct: number | null = null;
+    if (supplyWhole && supplyWhole > 0) {
+      const nonMarket = ourHolders
+        .filter((h) => h.kind !== "curve" && h.kind !== "pool" && !isBurnAddress(h.address) && !isLockAccount(h.address))
+        .sort((a, b) => b.amount - a.amount);
+      top1Pct = Math.min(100, ((nonMarket[0]?.amount ?? 0) / supplyWhole) * 100);
+      if (top10Pct === null) {
+        top10Pct = Math.min(100, (nonMarket.slice(0, 10).reduce((sum, h) => sum + h.amount, 0) / supplyWhole) * 100);
+      }
+    }
+
+    const poolMadeAt =
+      ourPools?.pools.reduce<number | null>(
+        (earliest, pool) => (pool.made !== null && (earliest === null || pool.made < earliest) ? pool.made : earliest),
+        null,
+      ) ?? null;
+    const madeAt = ours?.market.made ?? poolMadeAt;
+    const creatorAddress = ours?.market.maker ?? nodeForensics?.maker ?? null;
+
+    const forensics = await analyzeCoinForensics({
+      mint,
+      creator: creatorAddress,
+      madeAt,
+      supply: supplyWhole,
+      excludeOwners,
+      nodeData: nodeForensics,
+      skipRpc: true,
+    }).catch(() => null);
+
+    const lockKind = nodeSafety.lockKind ?? (nodeOnBondingCurve ? "curve" : null);
+    const locked = lockKind !== null ? (nodeSafety.locked ?? 100) : null;
+
+    const report = scoreSafety({
+      mintable: nodeSafety.mintable,
+      freezable: nodeSafety.freezable,
+      mutable: nodeSafety.mutable,
+      transferFeePct: nodeSafety.transferFeePct,
+      permanentDelegate: nodeSafety.permanentDelegate,
+      transferHook: nodeSafety.transferHook,
+      defaultFrozen: nodeSafety.defaultFrozen,
+      closeAuthority: nodeSafety.closeAuthority,
+      locked,
+      lockKind,
+      top10Pct,
+      top1Pct,
+      devPct: ours?.market.dev ?? null,
+      snipersPct: ours?.market.snipers ?? null,
+      lpMint: lockKind === "curve" ? null : nodeSafety.lpMint,
+      forensics,
+    });
+    return { status: 200, report };
+  }
+
+  // Fallback path for older coins predating Blood SVM tracking (or mints not yet cached in SVM RAM).
+  const coreAccounts = await fetchAccounts([
+    mint,
+    metaplexPda.toBase58(),
+    pumpCurveAddr,
+    pumpSwapPoolAddr,
+    SYSVAR_CLOCK_PUBKEY.toBase58(),
+  ]).catch(() => null);
 
   if (!coreAccounts) {
     // Even if every upstream RPC fails simultaneously, serve Blood SVM's own zero-RPC
@@ -205,14 +287,8 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       }
     }
 
-    const supplyWhole = ours?.market.supply ?? null;
-    const onBondingCurve =
-      (ours?.market.launchpad != null && ours.market.bonded === null && ours.market.curve !== null) ||
-      Boolean(
-        ourPools?.pools.length === 1 &&
-          /curve/i.test(ourPools.pools[0].dex) &&
-          (ourPools.liquidity ?? 0) > 0,
-      );
+    const supplyWhole = nodeForensics?.supply ?? ours?.market.supply ?? null;
+    const onBondingCurve = nodeOnBondingCurve;
 
     let top10Pct: number | null = ours?.whole ? ours.market.top : null;
     let top1Pct: number | null = null;
@@ -235,28 +311,31 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
 
     const forensics = await analyzeCoinForensics({
       mint,
-      creator: ours?.market.maker ?? null,
+      creator: ours?.market.maker ?? nodeForensics?.maker ?? null,
       madeAt,
       supply: supplyWhole,
       excludeOwners,
+      nodeData: nodeForensics,
+      skipRpc: true,
     }).catch(() => null);
 
+    const lockKind = nodeSafety?.lockKind ?? (onBondingCurve ? "curve" : null);
     const report = scoreSafety({
-      mintable: null,
-      freezable: null,
-      mutable: null,
-      transferFeePct: null,
-      permanentDelegate: false,
-      transferHook: false,
-      defaultFrozen: false,
-      closeAuthority: false,
-      locked: onBondingCurve ? 100 : null,
-      lockKind: onBondingCurve ? "curve" : null,
+      mintable: nodeSafety?.mintable ?? null,
+      freezable: nodeSafety?.freezable ?? null,
+      mutable: nodeSafety?.mutable ?? null,
+      transferFeePct: nodeSafety?.transferFeePct ?? null,
+      permanentDelegate: nodeSafety?.permanentDelegate ?? false,
+      transferHook: nodeSafety?.transferHook ?? false,
+      defaultFrozen: nodeSafety?.defaultFrozen ?? false,
+      closeAuthority: nodeSafety?.closeAuthority ?? false,
+      locked: lockKind !== null ? (nodeSafety?.locked ?? 100) : null,
+      lockKind,
       top10Pct,
       top1Pct,
       devPct: ours?.market.dev ?? null,
       snipersPct: ours?.market.snipers ?? null,
-      lpMint: null,
+      lpMint: lockKind === "curve" ? null : (nodeSafety?.lpMint ?? null),
       forensics,
     });
     return { status: 200, report, degraded: true };
@@ -663,6 +742,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     supply: supplyWhole,
     excludeOwners,
     fallbackHolders: fallbackHolders.length > 0 ? fallbackHolders : undefined,
+    nodeData: nodeForensics,
   }).catch(() => null);
 
   const report = scoreSafety({

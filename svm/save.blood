@@ -5,7 +5,8 @@ priv const SAVE_MAGIC: [u8; 8] = b"BLOODMK1"
 priv const SAVE_VERSION_V1: u32 = 1
 priv const SAVE_VERSION_V2: u32 = 2
 priv const SAVE_VERSION_V3: u32 = 3
-priv const SAVE_VERSION: u32 = 4
+priv const SAVE_VERSION_V4: u32 = 4
+priv const SAVE_VERSION: u32 = 5
 priv const SAVE_MAKERS_MAX: u64 = COINS_FULL * 2
 priv const SAVE_NAME_MAX: u64 = 64
 priv const SAVE_SYMBOL_MAX: u64 = 24
@@ -37,8 +38,9 @@ pub fn Market.snapshot(m: Market) -> Vec<u8> {
     let makers_count = makers_total - makers_start
     let coins_count = less(m.coins.len(), COINS_FULL)
     let venues_count = less(m.venues.pools.len(), VENUES_FULL)
+    let funders_count = less(m.funders.ring.len(), FUNDERS_FULL)
 
-    let cap: u64 = 8 + 4 + 56 + 4 + makers_count * SAVE_MAKER_BYTES + 4 + 4
+    let cap: u64 = 8 + 4 + 56 + 4 + makers_count * SAVE_MAKER_BYTES + 4 + 4 + 12 + funders_count * SAVE_FUNDER_BYTES
     for i in 0..coins_count {
         let c: view Coin = m.coins[i]
         cap += SAVE_COIN_MIN_BYTES
@@ -84,16 +86,18 @@ pub fn Market.snapshot(m: Market) -> Vec<u8> {
 
     out.push_u32_le(venues_count.to_u32())
     for i in 0..venues_count { save_venue(mut out, m.venues.pools[i]) }
+
+    save_funders(mut out, m.funders)
     out.into_vec()
 }
 
-/// Restores a market from a binary snapshot (v1, v2, v3, or v4), rebuilding all hash indexes cleanly.
+/// Restores a market from a binary snapshot (v1, v2, v3, v4, or v5), rebuilding all hash indexes cleanly.
 /// Returns `.None` on any truncated, malformed, or out-of-bounds input.
 pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> {
     let r = std.bytes.Reader.new(bytes)
     if !std.bytes.eq(r.take(8)?, SAVE_MAGIC) { return .None }
     let version = r.u32_le()?
-    if version != SAVE_VERSION_V1 && version != SAVE_VERSION_V2 && version != SAVE_VERSION_V3 && version != SAVE_VERSION { return .None }
+    if version != SAVE_VERSION_V1 && version != SAVE_VERSION_V2 && version != SAVE_VERSION_V3 && version != SAVE_VERSION_V4 && version != SAVE_VERSION { return .None }
 
     let since = r.u64_le()?
     let now = r.u64_le()?
@@ -131,6 +135,7 @@ pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> 
     }
 
     let venues = if version >= SAVE_VERSION_V2 { load_venues(mut r, secret)? } else { Venues.new(secret) }
+    let funders = if version >= SAVE_VERSION { load_funders(mut r, secret)? } else { Funders.new(secret) }
 
     if r.remaining() != 0 { return .None }
 
@@ -142,7 +147,7 @@ pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> 
 
     .Some(Market {
         coins: move coins, index: move index, spots: move spots, makers: move makers, secret,
-        slot, now, sol, sol_at, since, made, trades, quotes: move quotes, venues: move venues,
+        slot, now, sol, sol_at, since, made, trades, quotes: move quotes, venues: move venues, funders: move funders,
     })
 }
 
@@ -358,7 +363,7 @@ priv fn load_transfers(mut r: std.bytes.Reader, wallets_len: u64) -> Option<Vec<
 
 priv fn load_trades(mut r: std.bytes.Reader, wallets_len: u64, version: u32) -> Option<Vec<CoinTrade>> {
     let count = r.u32_le()?.to_u64()
-    let trade_bytes = if version >= SAVE_VERSION { SAVE_TRADE_BYTES } else { SAVE_TRADE_BYTES_V3 }
+    let trade_bytes = if version >= SAVE_VERSION_V4 { SAVE_TRADE_BYTES } else { SAVE_TRADE_BYTES_V3 }
     if count > COIN_TRADES || r.remaining() < count * trade_bytes { return .None }
     let trades = Vec.with_capacity<CoinTrade>(count)
     for _ in 0..count {
@@ -372,7 +377,7 @@ priv fn load_trades(mut r: std.bytes.Reader, wallets_len: u64, version: u32) -> 
         let price = std.f32.from_bits(r.u32_le()?)
         let rate = std.f32.from_bits(r.u32_le()?)
         let who = r.u32_le()?
-        let (origin, masked, mask_kind) = if version >= SAVE_VERSION { (r.u8()?, r.u8()?, r.u8()?) } else { (0u8, 0u8, 0u8) }
+        let (origin, masked, mask_kind) = if version >= SAVE_VERSION_V4 { (r.u8()?, r.u8()?, r.u8()?) } else { (0u8, 0u8, 0u8) }
         if who != std.u32.MAX && who.to_u64() >= wallets_len { return .None }
         if origin.to_u64() >= ORIGIN_COUNT || masked.to_u64() >= ORIGIN_COUNT || mask_kind > MASK_CUSTOM_WRAPPER { return .None }
         trades.push(CoinTrade { seal, at, buy, money, coins, price, rate, who, origin, masked, mask_kind })
@@ -505,6 +510,42 @@ priv fn load_venues(mut r: std.bytes.Reader, secret: std.crypto.SipKey) -> Optio
         })
     }
     .Some(Venues { pools: move pools, by_pool: move by_pool, by_mint: move by_mint })
+}
+
+priv fn save_funders(mut out: std.bytes.Bytes, f: Funders) {
+    let count = less(f.ring.len(), FUNDERS_FULL)
+    let cursor = if count > 0 { f.cursor % count } else { 0 }
+    out.push_u64_le(cursor)
+    out.push_u32_le(count.to_u32())
+    for i in 0..count {
+        let e = f.ring[i]
+        out.push_bytes(e.wallet.bytes)
+        out.push_bytes(e.funder.bytes)
+        out.push_u64_le(e.lamports)
+        out.push_u32_le(e.at)
+        out.push_u64_le(e.slot)
+    }
+}
+
+priv fn load_funders(mut r: std.bytes.Reader, secret: std.crypto.SipKey) -> Option<Funders> {
+    let cursor = r.u64_le()?
+    let count = r.u32_le()?.to_u64()
+    if count > FUNDERS_FULL || r.remaining() < count * SAVE_FUNDER_BYTES { return .None }
+    if count > 0 && cursor >= count { return .None }
+    if count == 0 && cursor != 0 { return .None }
+    let ring = Vec.with_capacity<FunderEntry>(count)
+    let index = std.SecureMap.with_key_and_capacity<Key, u32>(secret, count)
+    for i in 0..count {
+        let wallet = key_at(r.take(32)?, 0)
+        let funder = key_at(r.take(32)?, 0)
+        let lamports = r.u64_le()?
+        let at = r.u32_le()?
+        let slot = r.u64_le()?
+        if slot > SAVE_U64_MAX || index.contains(wallet) { return .None }
+        index.insert(wallet, i.to_u32())
+        ring.push(FunderEntry { wallet, funder, lamports, at, slot })
+    }
+    .Some(Funders { ring: move ring, index: move index, cursor })
 }
 
 /// Background snapshot writer backed by a single-slot bounded channel so disk I/O never stalls blocks.

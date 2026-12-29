@@ -136,12 +136,14 @@ pub struct Market {
     quotes: Vec<Key>
     /// External AMM pools (Raydium AMM v4, Raydium CPMM, Meteora DAMM v2).
     venues: Venues
+    /// Live circular index of earliest SOL funders observed across every Solana block.
+    funders: Funders
 }
 
 pub fn Market.new(secret: std.crypto.SipKey) -> Market {
     Market {
         coins: [], index: std.SecureMap.with_key(secret), spots: std.SecureMap.with_key(secret), makers: std.SecureMap.with_key(secret), secret,
-        slot: 0, now: 0, sol: 0.0, sol_at: 0, since: 0, made: 0, trades: 0, quotes: [], venues: Venues.new(secret),
+        slot: 0, now: 0, sol: 0.0, sol_at: 0, since: 0, made: 0, trades: 0, quotes: [], venues: Venues.new(secret), funders: Funders.new(secret),
     }
 }
 

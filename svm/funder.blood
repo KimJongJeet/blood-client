@@ -1,0 +1,338 @@
+/// Zero-RPC live SOL funding graph and on-chain mint/LP safety decoder inside Blood SVM.
+///
+/// Observes every Solana block piped from `node/` to index the earliest meaningful SOL funder
+/// (`>= 0.001 SOL` via top-level `SystemProgram.Transfer` or zero-space system `CreateAccount`)
+/// for up to 150,000 wallets in a fixed O(1) ring buffer. Serves 1-hop and 2-hop funding ancestry
+/// plus live SPL / Token-2022 mint authorities, extensions, and curve/LP burn state directly out
+/// of Blood SVM memory on `/market/forensics/<MINT>` with zero RPC calls.
+namespace svm
+
+/// Maximum number of funded wallets kept in the live circular ring (~35 MB RAM).
+pub const FUNDERS_FULL: u64 = 400_000
+/// Minimum SOL transfer counted as wallet funding (0.001 SOL = 1,000,000 lamports).
+pub const FUNDER_MIN_LAMPORTS: u64 = 1_000_000
+/// Serialized byte size of one `FunderEntry` in `BLOODMK1` v5 snapshots (32 + 32 + 8 + 4 + 8).
+pub const SAVE_FUNDER_BYTES: u64 = 84
+
+pub const LOCK_KIND_NONE: u8 = 0
+pub const LOCK_KIND_CURVE: u8 = 1
+pub const LOCK_KIND_BURNED: u8 = 2
+
+priv const PUMPSWAP_POOL_DISC: [u8; 8] = [0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc]
+
+/// Official Solana mainnet Jito tip accounts (excluded as funding destinations).
+priv const JITO_TIPS: [Key; 8] = [
+    key("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"),
+    key("HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe"),
+    key("Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY"),
+    key("ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49"),
+    key("DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh"),
+    key("ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt"),
+    key("DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL"),
+    key("3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"),
+]
+
+/// Known pump.fun protocol fee recipients (excluded as funding destinations).
+priv const PUMP_PROTOCOL_FEES: [Key; 8] = [
+    key("CebN5WGQ4jvEPvsVU4EoHEpgzq1VV7AbicfhtW4xC9iM"),
+    key("62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV"),
+    key("AVmoTthdrX6tKt4nDjco2D775W2YK3sDhxPcMmzUAmTY"),
+    key("G5UZAVbAf46s7cKWoyKu8kYTip9DGTpbLZ2qa9Aq69dP"),
+    key("7VtfL8fvgNfhz17qKRMjzQEXgbdpnHHHQRh54R9jP2RJ"),
+    key("7hTckgnGnLQR6sdH7YkqFTAA7VwTfYFaZ6EhEsU3saCX"),
+    key("9rPYyANsfQZw3DnDmKE3YCQF5E8oD89UXoHn9JFEhJUz"),
+    key("FWsW1xNtWscwNmKv6wVsU1iTzRN6wmmk3MjxRP5tT7hz"),
+]
+
+/// Earliest observed meaningful SOL funding edge for a wallet.
+@derive(Copy, Eq)
+pub struct FunderEntry {
+    wallet: Key
+    funder: Key
+    lamports: u64
+    at: u32
+    slot: u64
+}
+
+/// Bounded O(1) circular ring buffer mapping recipient wallets to their first observed SOL funder.
+pub struct Funders {
+    ring: Vec<FunderEntry>
+    index: std.SecureMap<Key, u32>
+    cursor: u64
+}
+
+pub fn Funders.new(secret: std.crypto.SipKey) -> Funders {
+    Funders { ring: [], index: std.SecureMap.with_key(secret), cursor: 0 }
+}
+
+pub fn Funders.len(f: Funders) -> u64 { f.ring.len() }
+
+pub fn Funders.get(f: Funders, wallet: Key) -> Option<FunderEntry> {
+    let idx = f.index.get_cloned(wallet)?.to_u64()
+    if idx < f.ring.len() && f.ring[idx].wallet == wallet { .Some(f.ring[idx]) } else { .None }
+}
+
+/// Records `wallet <- funder` using first-funder-wins semantics with bounded circular eviction.
+pub fn Funders.record(mut f: Funders, wallet: Key, funder: Key, lamports: u64, at: u32, slot: u64) {
+    if f.index.contains(wallet) { return }
+    let entry = FunderEntry { wallet, funder, lamports, at, slot }
+    if f.ring.len() < FUNDERS_FULL {
+        let place = f.ring.len().to_u32()
+        f.ring.push(entry)
+        f.index.insert(wallet, place)
+        return
+    }
+    let slot_idx = f.cursor % FUNDERS_FULL
+    let old = f.ring[slot_idx]
+    if f.index.get_cloned(old.wallet) is .Some(existing) {
+        if existing.to_u64() == slot_idx { let _ = f.index.remove(old.wallet) }
+    }
+    f.ring[slot_idx] = entry
+    f.index.insert(wallet, slot_idx.to_u32())
+    f.cursor = (slot_idx + 1) % FUNDERS_FULL
+}
+
+/// Returns true when `to` is a known tip sink, fee collector, program, or non-system account in `store`.
+priv fn is_ignored_funder_dest(store: Store, to: Key) -> bool {
+    if to == SYSTEM || is_known_program(to) || fee_wallet_terminal(to) != ORIGIN_NONE { return true }
+    for one in JITO_TIPS { if one == to { return true } }
+    for one in PUMP_PROTOCOL_FEES { if one == to { return true } }
+    let p = store.place(to)
+    if p != NO_PLACE {
+        let a: view Account = store.kept[p].account
+        if a.executable || a.owner != SYSTEM { return true }
+    }
+    false
+}
+
+/// Returns true if `prog` is a DEX, AMM, aggregator, or trading-terminal router program.
+/// Transactions invoking swap/router programs carry MEV tips and trading-fee transfers rather than
+/// fresh-wallet SOL funding, so excluding them keeps the 400k ring dedicated to genuine funding edges.
+priv fn is_swap_or_router_program(prog: Key) -> bool {
+    if prog == PUMP || prog == POOLS { return true }
+    if router_terminal(prog) != ORIGIN_NONE || aggregator_origin(prog) != ORIGIN_NONE { return true }
+    for one in KNOWN_PUBLIC_DEX { if one == prog { return true } }
+    false
+}
+
+/// Scans one transaction's top-level instructions for verified signer-authorized SOL transfers
+/// (`SystemProgram.Transfer` and zero-space `CreateAccount` owned by SystemProgram) and records
+/// the earliest funder per recipient wallet. Runs in O(instructions) with zero allocations.
+pub fn Market.hear_funders(mut m: Market, store: Store, t: Transaction, raw: [u8], keys: [Key], writes: [bool], key_cap: u64) {
+    if t.signers == 0 || key_cap < 2 { return }
+    let has_system = false
+    for i in 0..t.orders.len() {
+        let p = t.orders[i].program
+        if p >= key_cap { continue }
+        let prog = keys[p]
+        if prog == SYSTEM {
+            has_system = true
+        } else if is_swap_or_router_program(prog) {
+            return
+        }
+    }
+    if !has_system { return }
+    let now_u32 = m.now.to_u32()
+    for i in 0..t.orders.len() {
+        let ix = t.orders[i]
+        if ix.program >= key_cap || keys[ix.program] != SYSTEM { continue }
+        if ix.count < 2 || ix.accounts + 2 > raw.len() || ix.length < 12 || ix.data + ix.length > raw.len() { continue }
+        let op = std.bytes.load_u32_le(raw, ix.data)
+        let lamports: u64 = 0
+        if op == 2 && ix.length == 12 {
+            lamports = std.bytes.load_u64_le(raw, ix.data + 4)
+        } else if op == 0 && ix.length == 52 {
+            let space = std.bytes.load_u64_le(raw, ix.data + 12)
+            if space != 0 || key_at(raw, ix.data + 20) != SYSTEM { continue }
+            lamports = std.bytes.load_u64_le(raw, ix.data + 4)
+        } else {
+            continue
+        }
+        if lamports < FUNDER_MIN_LAMPORTS { continue }
+        let fi = raw[ix.accounts].to_u64()
+        let ti = raw[ix.accounts + 1].to_u64()
+        if fi >= t.signers || fi >= key_cap || ti >= key_cap || !writes[fi] || !writes[ti] { continue }
+        let (from, to) = (keys[fi], keys[ti])
+        if from == to || from == SYSTEM || is_ignored_funder_dest(store, to) { continue }
+        m.funders.record(to, from, lamports, now_u32, m.slot)
+    }
+}
+
+/// Live on-chain mint & LP safety properties decoded directly from Blood SVM's account store.
+@derive(Copy, Eq)
+pub struct CoinSafety {
+    mintable: bool
+    freezable: bool
+    has_mutable: bool
+    mutable: bool
+    has_transfer_fee: bool
+    transfer_fee_bps: u16
+    permanent_delegate: bool
+    transfer_hook: bool
+    default_frozen: bool
+    close_authority: bool
+    lock_kind: u8
+    locked: u8
+    lp_mint: Key
+}
+
+priv fn nonzero_key_at(data: [u8], offset: u64) -> bool {
+    if offset + 32 > data.len() { return false }
+    for i in 0..32 { if data[offset + i] != 0 { return true } }
+    false
+}
+
+/// Decodes SPL Token / Token-2022 mint authorities, TLV extensions, and curve/PumpSwap LP burn state
+/// directly from Blood SVM's live account store without touching any RPC.
+pub fn read_coin_safety(store: Store, c: Coin, slot: u64) -> Option<CoinSafety> {
+    let place = store.place(c.mint)
+    if place == NO_PLACE || store.kept[place].stale { return .None }
+    let acc: view Account = store.kept[place].account
+    let is_t22 = acc.owner == TOKEN_2022
+    if !is_t22 && acc.owner != TOKEN { return .None }
+    let data: [u8] = acc.data
+    if data.len() < 82 || data.len() == 165 { return .None }
+    if is_t22 && data.len() > 165 && data[165] != 1 { return .None }
+    let mint_opt = std.bytes.load_u32_le(data, 0)
+    let freeze_opt = std.bytes.load_u32_le(data, 46)
+    if (mint_opt != 0 && mint_opt != 1) || (freeze_opt != 0 && freeze_opt != 1) || data[45] != 1 { return .None }
+
+    let has_mutable = false
+    let mutable = false
+    let has_transfer_fee = false
+    let transfer_fee_bps: u16 = 0
+    let permanent_delegate = false
+    let transfer_hook = false
+    let default_frozen = false
+    let close_authority = false
+
+    if is_t22 && data.len() > 166 && data[165] == 1 {
+        let epoch = slot / 432_000
+        let at: u64 = 166
+        while at + 4 <= data.len() {
+            let kind = std.bytes.load_u16_le(data, at)
+            let length = std.bytes.load_u16_le(data, at + 2).to_u64()
+            if kind == 0 { break }
+            let start = at + 4
+            let end = start + length
+            if end > data.len() { break }
+
+            if kind == 1 && length >= 108 {
+                let older_epoch = std.bytes.load_u64_le(data, start + 72)
+                let older_bps = std.bytes.load_u16_le(data, start + 88)
+                let newer_epoch = std.bytes.load_u64_le(data, start + 90)
+                let newer_bps = std.bytes.load_u16_le(data, start + 106)
+                let active_bps = if slot > 0 {
+                    if epoch >= newer_epoch {
+                        if newer_epoch == 0 && newer_bps == 0 && older_bps > 0 { older_bps } else { newer_bps }
+                    } else {
+                        if older_bps > newer_bps { older_bps } else { newer_bps }
+                    }
+                } else {
+                    if newer_epoch > older_epoch { newer_bps } else if older_bps > newer_bps { older_bps } else { newer_bps }
+                }
+                has_transfer_fee = true
+                transfer_fee_bps = if active_bps > 10_000 { 10_000 } else { active_bps }
+            } else if kind == 3 && length >= 32 {
+                close_authority = nonzero_key_at(data, start)
+            } else if kind == 6 && length >= 1 {
+                default_frozen = data[start] == 2
+            } else if kind == 12 && length >= 32 {
+                permanent_delegate = nonzero_key_at(data, start)
+            } else if kind == 14 && length >= 64 {
+                transfer_hook = nonzero_key_at(data, start + 32)
+            } else if kind == 19 && length >= 32 {
+                has_mutable = true
+                mutable = nonzero_key_at(data, start)
+            }
+
+            at = end
+        }
+    }
+
+    let lock_kind = LOCK_KIND_NONE
+    let locked: u8 = 0
+    let lp_mint = SYSTEM
+
+    if c.curve != SYSTEM && c.pool is .None {
+        lock_kind = LOCK_KIND_CURVE
+        locked = 100
+    } else if c.pool is .Some(pool) {
+        let pp = store.place(pool)
+        if pp != NO_PLACE && !store.kept[pp].stale {
+            let pacc: view Account = store.kept[pp].account
+            if pacc.owner == POOLS && pacc.data.len() >= 139 && std.bytes.eq(pacc.data[0..8], PUMPSWAP_POOL_DISC) {
+                let candidate_lp = key_at(pacc.data, 107)
+                if candidate_lp != SYSTEM {
+                    lp_mint = candidate_lp
+                    let lp_place = store.place(candidate_lp)
+                    if lp_place != NO_PLACE && !store.kept[lp_place].stale {
+                        let lacc: view Account = store.kept[lp_place].account
+                        if (lacc.owner == TOKEN || lacc.owner == TOKEN_2022) && lacc.data.len() >= 44 {
+                            if std.bytes.load_u64_le(lacc.data, 36) == 0 && c.inside > 0.0 {
+                                lock_kind = LOCK_KIND_BURNED
+                                locked = 100
+                            }
+                        }
+                    } else if pacc.data.len() >= 211 && std.bytes.load_u64_le(pacc.data, 203) == 0 && c.inside > 0.0 {
+                        lock_kind = LOCK_KIND_BURNED
+                        locked = 100
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(CoinSafety {
+        mintable: mint_opt != 0,
+        freezable: freeze_opt != 0,
+        has_mutable,
+        mutable,
+        has_transfer_fee,
+        transfer_fee_bps,
+        permanent_delegate,
+        transfer_hook,
+        default_frozen,
+        close_authority,
+        lock_kind,
+        locked,
+        lp_mint,
+    })
+}
+
+/// Appends `"safety":{...}` JSON block for `/market/forensics/<MINT>`.
+pub fn push_coin_safety(mut out: std.bytes.Bytes, s: CoinSafety) {
+    out.push_str(",\"safety\":{\"mintable\":")
+    out.push_str(if s.mintable { "true" } else { "false" })
+    out.push_str(",\"freezable\":")
+    out.push_str(if s.freezable { "true" } else { "false" })
+    out.push_str(",\"mutable\":")
+    if s.has_mutable { out.push_str(if s.mutable { "true" } else { "false" }) } else { out.push_str("null") }
+    out.push_str(",\"transferFeePct\":")
+    if s.has_transfer_fee {
+        page_figure(mut out, s.transfer_fee_bps.to_f64() / 100.0)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"permanentDelegate\":")
+    out.push_str(if s.permanent_delegate { "true" } else { "false" })
+    out.push_str(",\"transferHook\":")
+    out.push_str(if s.transfer_hook { "true" } else { "false" })
+    out.push_str(",\"defaultFrozen\":")
+    out.push_str(if s.default_frozen { "true" } else { "false" })
+    out.push_str(",\"closeAuthority\":")
+    out.push_str(if s.close_authority { "true" } else { "false" })
+    out.push_str(",\"lockKind\":")
+    if s.lock_kind == LOCK_KIND_CURVE {
+        out.push_str("\"curve\"")
+    } else if s.lock_kind == LOCK_KIND_BURNED {
+        out.push_str("\"burned\"")
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"locked\":")
+    if s.lock_kind != LOCK_KIND_NONE { out.push_u64(s.locked.to_u64()) } else { out.push_str("null") }
+    out.push_str(",\"lpMint\":")
+    if s.lp_mint != SYSTEM { page_quoted(mut out, s.lp_mint.text()) } else { out.push_str("null") }
+    out.push_byte('}')
+}

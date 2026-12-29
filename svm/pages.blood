@@ -799,6 +799,42 @@ priv fn Market.page_forensics(m: Market, store: Store, place: u64) -> Vec<u8> {
         page_count(mut out, tr.slot)
         out.push_byte(']')
     }
-    out.push_str("]}")
+    out.push_str("],\"funders\":[")
+    let f_seen: Vec<Key> = []
+    let f_first = true
+    let targets: Vec<Key> = Vec.with_capacity(picked.len() + 1)
+    for k in 0..picked.len() { targets.push(c.wallets[picked[k].0].key) }
+    if c.maker != SYSTEM && !holds(targets, c.maker) { targets.push(c.maker) }
+    for target in targets {
+        if holds(f_seen, target) { continue }
+        let .Some(f1) = m.funders.get(target) else { continue }
+        f_seen.push(target)
+        if !f_first { out.push_byte(',') }
+        f_first = false
+        out.push_byte('[')
+        page_quoted(mut out, f1.wallet.text())
+        out.push_byte(',')
+        page_quoted(mut out, f1.funder.text())
+        page_next(mut out, f1.lamports.to_f64() / 1_000_000_000.0)
+        page_count(mut out, f1.at.to_u64())
+        page_count(mut out, f1.slot)
+        out.push_byte(']')
+        if !holds(f_seen, f1.funder) {
+            if m.funders.get(f1.funder) is .Some(f2) {
+                f_seen.push(f1.funder)
+                out.push_str(",[")
+                page_quoted(mut out, f2.wallet.text())
+                out.push_byte(',')
+                page_quoted(mut out, f2.funder.text())
+                page_next(mut out, f2.lamports.to_f64() / 1_000_000_000.0)
+                page_count(mut out, f2.at.to_u64())
+                page_count(mut out, f2.slot)
+                out.push_byte(']')
+            }
+        }
+    }
+    out.push_byte(']')
+    if read_coin_safety(store, c, m.slot) is .Some(safety) { push_coin_safety(mut out, safety) }
+    out.push_byte('}')
     out.into_vec()
 }

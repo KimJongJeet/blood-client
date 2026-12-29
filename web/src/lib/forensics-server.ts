@@ -230,8 +230,10 @@ async function resolveFresh(params: {
   supply: number | null;
   excludeOwners: Set<string>;
   fallbackHolders?: { address: string; pct: number }[];
+  nodeData?: NodeForensics | null;
+  skipRpc?: boolean;
 }): Promise<ForensicsReport | null> {
-  const nodeData = await readNodeForensics(params.mint);
+  const nodeData = params.nodeData !== undefined ? params.nodeData : await readNodeForensics(params.mint);
 
   const creator =
     (params.creator && ADDRESS.test(params.creator) ? params.creator : null) ??
@@ -302,7 +304,7 @@ async function resolveFresh(params: {
 
   if (holders.length === 0) return null;
 
-  const needBirthRpc = !nodeData || !nodeData.whole || nodeData.birthSlot === null;
+  const needBirthRpc = !params.skipRpc && (!nodeData || !nodeData.whole || nodeData.birthSlot === null);
   const fundingTargets = holders.slice(0, MAX_FUNDING_LOOKUPS).map((h) => h.address);
   const fundingTargetSet = new Set(fundingTargets);
 
@@ -312,15 +314,29 @@ async function resolveFresh(params: {
     fundingTargetSet.add(creator);
   }
 
+  // Seed Hop-1 funders FIRST from Blood SVM's zero-RPC live block funder index.
+  const nodeFunders = nodeData?.funders;
+  const funders = new Map<string, SolFunderInfo>();
+  const rpcFundingTargets: string[] = [];
+  for (const wallet of fundingTargets) {
+    const fromNode = nodeFunders?.get(wallet);
+    if (fromNode) {
+      funders.set(wallet, fromNode);
+    } else if (!params.skipRpc && !isPrimaryRpcBlocked()) {
+      rpcFundingTargets.push(wallet);
+    }
+  }
+
   const [birthResult, fundingResults] = await Promise.all([
     needBirthRpc ? fetchBirthBundlers(params.mint) : Promise.resolve(null),
-    mapConcurrent(fundingTargets, FUNDING_CONCURRENCY, (wallet) => fetchWalletFunderCached(wallet)),
+    rpcFundingTargets.length > 0
+      ? mapConcurrent(rpcFundingTargets, FUNDING_CONCURRENCY, (wallet) => fetchWalletFunderCached(wallet))
+      : Promise.resolve([]),
   ]);
 
-  const funders = new Map<string, SolFunderInfo>();
-  for (let i = 0; i < fundingTargets.length; i++) {
+  for (let i = 0; i < rpcFundingTargets.length; i++) {
     const info = fundingResults[i];
-    if (info) funders.set(fundingTargets[i], info);
+    if (info) funders.set(rpcFundingTargets[i], info);
   }
 
   const creatorFunder: SolFunderInfo | null = creator ? (funders.get(creator) ?? null) : null;
@@ -401,14 +417,26 @@ async function resolveFresh(params: {
     .map(([addr]) => addr);
 
   if (grandparentTargets.length > 0) {
-    const grandparentResults = await mapConcurrent(
-      grandparentTargets,
-      FUNDING_CONCURRENCY,
-      (parent) => fetchWalletFunderCached(parent),
-    );
-    for (let i = 0; i < grandparentTargets.length; i++) {
-      const gpInfo = grandparentResults[i];
-      if (gpInfo) grandparents.set(grandparentTargets[i], gpInfo);
+    // Seed Hop-2 grandparents FIRST from Blood SVM's zero-RPC live block funder index.
+    const rpcGrandparents: string[] = [];
+    for (const parent of grandparentTargets) {
+      const fromNode = nodeFunders?.get(parent);
+      if (fromNode) {
+        grandparents.set(parent, fromNode);
+      } else if (!params.skipRpc && !isPrimaryRpcBlocked()) {
+        rpcGrandparents.push(parent);
+      }
+    }
+    if (rpcGrandparents.length > 0) {
+      const grandparentResults = await mapConcurrent(
+        rpcGrandparents,
+        FUNDING_CONCURRENCY,
+        (parent) => fetchWalletFunderCached(parent),
+      );
+      for (let i = 0; i < rpcGrandparents.length; i++) {
+        const gpInfo = grandparentResults[i];
+        if (gpInfo) grandparents.set(rpcGrandparents[i], gpInfo);
+      }
     }
   }
 
@@ -442,6 +470,8 @@ export async function analyzeCoinForensics(params: {
   supply: number | null;
   excludeOwners: Set<string>;
   fallbackHolders?: { address: string; pct: number }[];
+  nodeData?: NodeForensics | null;
+  skipRpc?: boolean;
 }): Promise<ForensicsReport | null> {
   if (!ADDRESS.test(params.mint)) return null;
 

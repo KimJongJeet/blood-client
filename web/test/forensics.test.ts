@@ -1107,3 +1107,71 @@ test("analyzeForensics computes deduplicated cabalPct across overlapping roles a
   assert.ok(report.nodes.some((n) => n.isHub && n.address === motherWallet));
   assert.equal(report.analyzedHolders, 9);
 });
+
+test("parseNodeForensics decodes zero-RPC Blood SVM funders (1-hop, 2-hop, KNOWN_FUNDERS) and mint/LP safety", () => {
+  const parent = testWallet(700);
+  const parsed = parseNodeForensics({
+    whole: 1,
+    birthSlot: 512_000_000,
+    maker: CREATOR,
+    supply: 1_000_000_000,
+    wallets: [[W[0], 50_000_000, 512_000_000, 1, 0, 0, 1]],
+    transfers: [],
+    funders: [
+      [W[0], parent, 2.5, 1_798_470_000, 511_999_000],
+      [parent, BINANCE_1, 14.0, 1_798_469_500, 511_998_000],
+      [CREATOR, CHANGENOW, 3.2, 1_798_469_800, 511_998_500],
+      // Invalid rows ignored cleanly
+      ["bad", parent, 1.0, 1_798_470_000, 1],
+      [W[1], W[1], 1.0, 1_798_470_000, 1],
+      [W[2], SYSTEM_PROGRAM, 1.0, 1_798_470_000, 1],
+    ],
+    safety: {
+      mintable: false,
+      freezable: false,
+      mutable: false,
+      transferFeePct: 2.5,
+      permanentDelegate: true,
+      transferHook: false,
+      defaultFrozen: false,
+      closeAuthority: false,
+      lockKind: "burned",
+      locked: 100,
+      lpMint: W[10],
+    },
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.funders?.size, 3);
+
+  const w0Funder = parsed.funders?.get(W[0]);
+  assert.equal(w0Funder?.funder, parent);
+  assert.equal(w0Funder?.fundedSol, 2.5);
+  assert.equal(w0Funder?.fundedAt, 1_798_470_000);
+  assert.equal(w0Funder?.funderKind, "wallet");
+  assert.equal(w0Funder?.funderLabel, null);
+
+  const parentFunder = parsed.funders?.get(parent);
+  assert.equal(parentFunder?.funder, BINANCE_1);
+  assert.equal(parentFunder?.funderKind, "cex");
+  assert.equal(parentFunder?.funderLabel, "Binance");
+
+  const creatorFunder = parsed.funders?.get(CREATOR);
+  assert.equal(creatorFunder?.funder, CHANGENOW);
+  assert.equal(creatorFunder?.funderKind, "bridge");
+  assert.equal(creatorFunder?.funderLabel, "ChangeNOW");
+
+  assert.deepEqual(parsed.safety, {
+    mintable: false,
+    freezable: false,
+    mutable: false,
+    transferFeePct: 2.5,
+    permanentDelegate: true,
+    transferHook: false,
+    defaultFrozen: false,
+    closeAuthority: false,
+    lockKind: "burned",
+    locked: 100,
+    lpMint: W[10],
+  });
+});

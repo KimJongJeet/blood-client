@@ -253,7 +253,7 @@ test "v4 snapshot preserves trade origin and masking proof, v3 upgrades cleanly,
     l.market.hear_origin(l.bank.store, [deal_told(mint, fan, true, 1_000_000_000, 1_000_000_000_000, 31_000_000_000, 1_038_387_096_774_193, 0, SYSTEM, (0, 0))], [9; 64], origin)
 
     let snap = l.market.snapshot()
-    assert std.bytes.load_u32_le(snap, 8) == 4
+    assert std.bytes.load_u32_le(snap, 8) == 5
     let .Some(restored) = Market.restore(snap, std.crypto.SipKey.from_bytes([7; 16])) else { assert false; return }
     let p = restored.find(mint) ?? NO_PLACE
     assert p != NO_PLACE && restored.coins[p].trades.len() == 1
@@ -261,19 +261,19 @@ test "v4 snapshot preserves trade origin and masking proof, v3 upgrades cleanly,
     assert tr.origin == ORIGIN_BLOOM && tr.masked == ORIGIN_PHOTON && tr.mask_kind == MASK_DUST_FEE
 
     // Verify corrupted origin/mask bytes are rejected on restore.
-    // The 3 origin bytes sit immediately before transfers_len (4B) and venues_len (4B) = snap.len() - 11..snap.len() - 8.
+    // The 3 origin bytes sit immediately before transfers_len (4B), venues_len (4B), and empty v5 funders (12B) = snap.len() - 23..snap.len() - 20.
     let bad_origin = snap.clone()
-    bad_origin[snap.len() - 11] = ORIGIN_COUNT.to_u8()
+    bad_origin[snap.len() - 23] = ORIGIN_COUNT.to_u8()
     assert Market.restore(bad_origin, std.crypto.SipKey.from_bytes([7; 16])) is .None
 
     let bad_mask_kind = snap.clone()
-    bad_mask_kind[snap.len() - 9] = MASK_CUSTOM_WRAPPER + 1
+    bad_mask_kind[snap.len() - 21] = MASK_CUSTOM_WRAPPER + 1
     assert Market.restore(bad_mask_kind, std.crypto.SipKey.from_bytes([7; 16])) is .None
 
-    // Verify genuine v3 snapshot (version=3, 89-byte trade without 3 trailing origin bytes) restores cleanly with zeros!
-    let v3_snap = Vec.with_capacity<u8>(snap.len() - 3)
-    for idx in 0..snap.len() - 11 { v3_snap.push(snap[idx]) }
-    for idx in snap.len() - 8..snap.len() { v3_snap.push(snap[idx]) }
+    // Verify genuine v3 snapshot (version=3, 89-byte trade without 3 trailing origin bytes and without v5 funders tail) restores cleanly with zeros!
+    let v3_snap = Vec.with_capacity<u8>(snap.len() - 15)
+    for idx in 0..snap.len() - 23 { v3_snap.push(snap[idx]) }
+    for idx in snap.len() - 20..snap.len() - 12 { v3_snap.push(snap[idx]) }
     patch_u32_le(mut v3_snap, 8, 3)
     let .Some(from_v3) = Market.restore(v3_snap, std.crypto.SipKey.from_bytes([8; 16])) else { assert false; return }
     let p3 = from_v3.find(mint) ?? NO_PLACE

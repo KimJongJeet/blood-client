@@ -506,7 +506,7 @@ test "corrupted or truncated market snapshots are cleanly refused" {
     assert Market.restore(bad_magic, key_seed) is .None
 
     // Wrong version.
-    for v in [0u32, 5, 99] {
+    for v in [0u32, 6, 99] {
         let bad_ver = snap.clone()
         patch_u32_le(mut bad_ver, 8, v)
         assert Market.restore(bad_ver, key_seed) is .None
@@ -1017,10 +1017,10 @@ test "snapshot v1 remains backward compatible and v3 roundtrips coins and venues
     let (mint1, maker, mint2, pool1, va1, vb1, trader) = (who(101), who(102), who(103), who(104), who(105), who(106), who(107))
     l.market.births(l.bank.store, [birth(mint1, maker)])
     let snap_only_coins_v3 = l.market.snapshot()
-    assert std.bytes.load_u32_le(snap_only_coins_v3, 8) == 4
+    assert std.bytes.load_u32_le(snap_only_coins_v3, 8) == 5
 
-    // Synthesize a genuine legacy v1 snapshot by setting version=1 and stripping transfers_len (= 0) and venues_len (= 0).
-    let v1_snap = snap_only_coins_v3.view_of()[0..snap_only_coins_v3.len() - 8].to_vec()
+    // Synthesize a genuine legacy v1 snapshot by setting version=1 and stripping transfers_len (4B), venues_len (4B), and empty v5 funders (12B).
+    let v1_snap = snap_only_coins_v3.view_of()[0..snap_only_coins_v3.len() - 20].to_vec()
     patch_u32_le(mut v1_snap, 8, 1)
     let .Some(from_v1) = Market.restore(v1_snap, std.crypto.SipKey.from_bytes([17; 16])) else { assert false; return }
     assert from_v1.coins.len() == 1 && from_v1.find(mint1) is .Some(_) && from_v1.venues.pools.len() == 0
@@ -1064,8 +1064,8 @@ test "snapshot v1 remains backward compatible and v3 roundtrips coins and venues
     // Corrupted v2 venues section (truncated tail and bogus huge venues count) must be rejected cleanly.
     assert Market.restore(v2_snap.view_of()[0..v2_snap.len() - 1], std.crypto.SipKey.from_bytes([19; 16])) is .None
     let bad_kind = v2_snap.clone()
-    // Find venues_len right before the 2 pools and corrupt kind byte of pool 0 (32 bytes past address).
-    let tail_start = v2_snap.len() - (SAVE_VENUE_MIN_BYTES * 2 + SAVE_VENUE_HOUR_BYTES)
+    // Find venues_len right before the 2 pools (ahead of empty 12B v5 funders tail) and corrupt kind byte of pool 0 (32 bytes past address).
+    let tail_start = v2_snap.len() - 12 - (SAVE_VENUE_MIN_BYTES * 2 + SAVE_VENUE_HOUR_BYTES)
     bad_kind[tail_start + 32] = 9
     assert Market.restore(bad_kind, std.crypto.SipKey.from_bytes([19; 16])) is .None
 }
@@ -1464,7 +1464,7 @@ test "forensics tracks block-0 bundlers, delayed waves, direct splits, ignores s
     assert c.transfers[1].from == i_maker.to_u32() && c.transfers[1].to == i_h2.to_u32() && c.transfers[1].amount == 10_000_000_000_000 && c.transfers[1].slot == 486_976_012
 
     // Verify exact /market/forensics/<MINT> JSON output (sorted by amount desc: bundler0 12.5M, hidden2 10M, wave3 8M, hidden1 7.5M, maker 2.5M, dumped_early 0).
-    let expected = "{\"at\":1798456000,\"since\":1798453281,\"sol\":58.5,\"whole\":1,\"birthSlot\":486976000,\"maker\":\"${maker.text()}\",\"supply\":1000000000.0,\"wallets\":[[\"${bundler0.text()}\",12500000.0,486976000,1,0,0.0,1],[\"${hidden2.text()}\",10000000.0,486976012,0,0,10000000.0,0],[\"${wave3.text()}\",8000000.0,486976003,1,0,0.0,1],[\"${hidden1.text()}\",7500000.0,486976012,0,0,7500000.0,0],[\"${maker.text()}\",2500000.0,486976000,1,0,0.0,1],[\"${dumped_early.text()}\",0.0,486976006,1,1,0.0,0]],\"transfers\":[[\"${maker.text()}\",\"${hidden1.text()}\",7500000.0,486976012],[\"${maker.text()}\",\"${hidden2.text()}\",10000000.0,486976012]]}"
+    let expected = "{\"at\":1798456000,\"since\":1798453281,\"sol\":58.5,\"whole\":1,\"birthSlot\":486976000,\"maker\":\"${maker.text()}\",\"supply\":1000000000.0,\"wallets\":[[\"${bundler0.text()}\",12500000.0,486976000,1,0,0.0,1],[\"${hidden2.text()}\",10000000.0,486976012,0,0,10000000.0,0],[\"${wave3.text()}\",8000000.0,486976003,1,0,0.0,1],[\"${hidden1.text()}\",7500000.0,486976012,0,0,7500000.0,0],[\"${maker.text()}\",2500000.0,486976000,1,0,0.0,1],[\"${dumped_early.text()}\",0.0,486976006,1,1,0.0,0]],\"transfers\":[[\"${maker.text()}\",\"${hidden1.text()}\",7500000.0,486976012],[\"${maker.text()}\",\"${hidden2.text()}\",10000000.0,486976012]],\"funders\":[]}"
     let actual = paged(l, "/market/forensics/${mint.text()}")
     assert actual == expected
     assert !actual.contains(curve.text()) && !actual.contains(late20.text())
@@ -1544,7 +1544,7 @@ test "forensics snapshot v2 backward compatibility with wallets and venues, plus
         Holding { account: who(193), mint, owner: hidden, before: 0, after: 4_000_000_000_000 },
     ])
     let v3_bytes = l.market.snapshot()
-    assert std.bytes.load_u32_le(v3_bytes, 8) == 4
+    assert std.bytes.load_u32_le(v3_bytes, 8) == 5
     let .Some(from_v3) = Market.restore(v3_bytes, std.crypto.SipKey.from_bytes([23; 16])) else { assert false; return }
     let p_v3 = from_v3.find(mint) ?? NO_PLACE
     assert p_v3 != NO_PLACE && from_v3.coins[p_v3].transfers.len() == 1 && from_v3.venues.pools.len() == 1
@@ -1561,8 +1561,8 @@ test "forensics snapshot v2 backward compatibility with wallets and venues, plus
     assert before_json != "none" && before_json == after_json
 
     // Decode guards on v3 transfers: out-of-bounds `from`, out-of-bounds `to`, count > COIN_TRANSFERS.
-    // The 1 venue pool (0 hours) occupies `4 + SAVE_VENUE_MIN_BYTES` at the tail; right before it sits the 1 transfer (24B) + transfers_len (4B).
-    let transfers_len_off = v3_bytes.len() - (4 + SAVE_VENUE_MIN_BYTES) - (4 + SAVE_TRANSFER_BYTES)
+    // The 1 venue pool (0 hours) + empty v5 funders tail (12B) sit at the end; right before them sits the 1 transfer (24B) + transfers_len (4B).
+    let transfers_len_off = v3_bytes.len() - 12 - (4 + SAVE_VENUE_MIN_BYTES) - (4 + SAVE_TRANSFER_BYTES)
     assert std.bytes.load_u32_le(v3_bytes, transfers_len_off) == 1
     let bad_from = v3_bytes.clone()
     patch_u32_le(mut bad_from, transfers_len_off + 4, 99)
