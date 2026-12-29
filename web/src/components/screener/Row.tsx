@@ -1,6 +1,6 @@
 "use client";
 
-import { EyeSlash, Globe, LockOpen, Robot, TelegramLogo, UsersThree, WarningCircle, XLogo } from "@phosphor-icons/react";
+import { EyeSlash, Globe, LockOpen, TelegramLogo, UsersThree, WarningCircle, XLogo } from "@phosphor-icons/react";
 import Link from "next/link";
 import { memo, useCallback, useState } from "react";
 import { createPortal } from "react-dom";
@@ -10,6 +10,7 @@ import { Price } from "../market/parts";
 import {
   AvatarCornerBadge,
   avatarRingClass,
+  MayhemMark,
   resolveVenueMeta,
   SolMark,
   UsdcMark,
@@ -526,11 +527,11 @@ function Marks({ line, className = "" }: { line: Line; className?: string }) {
           href={`/screener/${line.mint}`}
           prefetch={false}
           tabIndex={-1}
-          title="Launched in mayhem mode"
-          aria-label="Launched in mayhem mode"
-          className={`relative z-10 grid h-[17px] w-[17px] shrink-0 place-items-center text-white/50 ${className}`}
+          title="Launched in pump.fun Mayhem Mode"
+          aria-label="Launched in pump.fun Mayhem Mode"
+          className={`relative z-10 grid h-[17px] w-[17px] shrink-0 place-items-center ${className}`}
         >
-          <Robot size={12.5} weight="bold" />
+          <MayhemMark size={14} />
         </Link>
       )}
     </>

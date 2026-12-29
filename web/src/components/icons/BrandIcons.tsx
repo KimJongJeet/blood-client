@@ -137,6 +137,9 @@ function PumpPillMark({
   className: string;
   label?: string;
 }): React.JSX.Element {
+  const lowerGradId = useSvgId(graduated ? "ps-gold" : "pf-green");
+  const capGradId = useSvgId(graduated ? "ps-ivory" : "pf-white");
+
   return (
     <svg
       width={size}
@@ -147,56 +150,133 @@ function PumpPillMark({
       className={svgClass(className)}
       {...a11yProps(label)}
     >
-      <g transform="rotate(45 12 12)">
+      <defs>
         {graduated ? (
           <>
-            <rect
-              x="1.5"
-              y="6.1"
-              width="21"
-              height="11.8"
-              rx="5.9"
-              stroke="#E8BE59"
-              strokeWidth="1.25"
-            />
-            <path d="M12 7.1H7.5A4.9 4.9 0 0 0 7.5 16.9H12Z" fill="#F5B942" />
-            <path d="M12 7.1H16.5A4.9 4.9 0 0 1 16.5 16.9H12Z" fill="#FFF7DF" />
-            <line x1="6.4" y1="9.7" x2="9.7" y2="9.7" stroke="#FFFBEB" strokeOpacity="0.85" strokeWidth="1.35" strokeLinecap="round" />
-            <line x1="12" y1="7.1" x2="12" y2="16.9" stroke="#4A3204" strokeWidth="1.5" />
-            <rect
-              x="2.6"
-              y="7.1"
-              width="18.8"
-              height="9.8"
-              rx="4.9"
-              stroke="#4A3204"
-              strokeWidth="1.5"
-            />
+            <linearGradient id={lowerGradId} x1="12" y1="6.3" x2="12" y2="17.7" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#FEF08A" />
+              <stop offset="38%" stopColor="#F5B942" />
+              <stop offset="78%" stopColor="#D98C14" />
+              <stop offset="100%" stopColor="#9A5708" />
+            </linearGradient>
+            <linearGradient id={capGradId} x1="12" y1="6.1" x2="12" y2="17.9" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#FFFFFF" />
+              <stop offset="52%" stopColor="#FFFBEB" />
+              <stop offset="84%" stopColor="#F2E1B3" />
+              <stop offset="100%" stopColor="#D2BA80" />
+            </linearGradient>
           </>
         ) : (
           <>
-            <path d="M12 6.4H7A5.6 5.6 0 0 0 7 17.6H12Z" fill="#34D399" />
-            <path d="M12 6.4H17A5.6 5.6 0 0 1 17 17.6H12Z" fill="#FFFFFF" />
-            <line x1="5.7" y1="9.3" x2="9.5" y2="9.3" stroke="#FFFFFF" strokeOpacity="0.78" strokeWidth="1.45" strokeLinecap="round" />
-            <line x1="12" y1="6.4" x2="12" y2="17.6" stroke="#0B2819" strokeWidth="1.55" />
-            <rect
-              x="1.4"
-              y="6.4"
-              width="21.2"
-              height="11.2"
-              rx="5.6"
-              stroke="#0B2819"
-              strokeWidth="1.6"
-            />
+            <linearGradient id={lowerGradId} x1="12" y1="6.3" x2="12" y2="17.7" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#72F5AD" />
+              <stop offset="40%" stopColor="#2ED97C" />
+              <stop offset="80%" stopColor="#19B45E" />
+              <stop offset="100%" stopColor="#108C48" />
+            </linearGradient>
+            <linearGradient id={capGradId} x1="12" y1="6.1" x2="12" y2="17.9" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#FFFFFF" />
+              <stop offset="54%" stopColor="#F3F6F9" />
+              <stop offset="85%" stopColor="#DDE3EA" />
+              <stop offset="100%" stopColor="#C1CAD5" />
+            </linearGradient>
           </>
         )}
+      </defs>
+
+      {/* Authentic pump.fun diagonal capsule: bottom-left green/gold half to top-right white cap (-45°) */}
+      <g transform="rotate(-45 12 12)">
+        {/* Bottom-left glossy emerald (or PumpSwap gold) half */}
+        <path
+          d="M12.2 6.3H7.1A5.7 5.7 0 0 0 7.1 17.7H12.2Z"
+          fill={`url(#${lowerGradId})`}
+        />
+        {/* Subtle shadow cast beneath the overlapping outer cap */}
+        <line
+          x1="11.75"
+          y1="6.35"
+          x2="11.75"
+          y2="17.65"
+          stroke={graduated ? "#78450A" : "#0B5E31"}
+          strokeOpacity="0.65"
+          strokeWidth="0.95"
+        />
+        {/* Top-right glossy white overlapping cap */}
+        <path
+          d="M12 6.1H16.8A5.9 5.9 0 0 1 16.8 17.9H12Z"
+          fill={`url(#${capGradId})`}
+        />
+        {/* Crisp curved specular crescent reflection on the rounded lower-left tip */}
+        <path
+          d="M3.1 11.45C3.3 8.95 5.15 7.55 7.55 7.5C7.95 7.5 8 8.15 7.55 8.3C5.85 8.85 4.7 10 4.3 11.7C4.15 12.35 3.05 12.15 3.1 11.45Z"
+          fill="#FFFFFF"
+          fillOpacity="0.9"
+        />
+        {/* Elongated upper-left glossy specular glint along the white cap */}
+        <rect
+          x="13.3"
+          y="7.45"
+          width="5.1"
+          height="1.45"
+          rx="0.72"
+          fill="#FFFFFF"
+          fillOpacity="0.92"
+        />
       </g>
+
       {graduated && (
         <path
-          d="M19.4 1.6L20.2 3.8L22.4 4.6L20.2 5.4L19.4 7.6L18.6 5.4L16.4 4.6L18.6 3.8Z"
-          fill="#F3CD6A"
+          d="M4.6 1.8L5.35 3.85L7.4 4.6L5.35 5.35L4.6 7.4L3.85 5.35L1.8 4.6L3.85 3.85Z"
+          fill="#F5CD62"
         />
       )}
+    </svg>
+  );
+}
+
+/**
+ * Official pump.fun Mayhem Mode circular mark: vertical mint-green to red gradient ring
+ * framing the oscillating volatility waveform on an obsidian core.
+ */
+export function MayhemMark({
+  size = 16,
+  className = "",
+  label,
+}: {
+  size?: number;
+  className?: string;
+  label?: string;
+}): React.JSX.Element {
+  const ringGradId = useSvgId("mayhem-ring");
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={svgClass(className)}
+      {...a11yProps(label)}
+    >
+      <defs>
+        <linearGradient id={ringGradId} x1="12" y1="1.6" x2="12" y2="22.4" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#86EFAC" />
+          <stop offset="44%" stopColor="#4ADE80" />
+          <stop offset="68%" stopColor="#F87171" />
+          <stop offset="100%" stopColor="#EF4444" />
+        </linearGradient>
+      </defs>
+      <circle cx="12" cy="12" r="10.2" fill="#0F1014" stroke={`url(#${ringGradId})`} strokeWidth="2.15" />
+      <g transform="translate(12 12) scale(0.62) translate(-12 -12)">
+        <path
+          d="M3 13.0111L3.96947 10.6961C4.32751 9.84105 5.54801 9.88818 5.83978 10.7683L7.02062 14.3301C7.32755 15.256 8.63428 15.2436 8.92378 14.3121L11.9095 4.7056C12.213 3.72899 13.6043 3.77923 13.8374 4.77521L17.2188 19.2248C17.4475 20.2021 18.8029 20.2759 19.1352 19.3291L21 14.0166"
+          stroke="#52E59F"
+          strokeWidth="2.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </g>
     </svg>
   );
 }
@@ -603,7 +683,7 @@ export function AvatarCornerBadge({
 
   const meta = resolveVenueMeta(venue, launchpad, bonded);
   const isGold = meta.id === "pumpswap" || (meta.graduated && meta.id !== "solana");
-  const markSize = Math.max(10, Math.round(size * 0.68));
+  const markSize = Math.max(11, Math.round(size * 0.74));
 
   return (
     <span

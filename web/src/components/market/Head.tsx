@@ -34,6 +34,7 @@ import type { Token } from "@/lib/token";
 import {
   AvatarCornerBadge,
   avatarRingClass,
+  MayhemMark,
   resolveVenueMeta,
   SolMark,
   UsdcMark,
@@ -255,11 +256,11 @@ export function Head({
 
               {market?.mayhem && (
                 <span
-                  title="Launched in pump.fun mayhem mode"
-                  aria-label="Launched in pump.fun mayhem mode"
-                  className="inline-flex shrink-0 items-center text-accent"
+                  title="Launched in pump.fun Mayhem Mode"
+                  aria-label="Launched in pump.fun Mayhem Mode"
+                  className="inline-flex shrink-0 items-center"
                 >
-                  <Flame size={12} weight="fill" aria-hidden />
+                  <MayhemMark size={16} />
                 </span>
               )}
             </div>
@@ -336,7 +337,7 @@ export function Head({
                       venue={place?.dex}
                       launchpad={market?.launchpad}
                       bonded={market?.bonded}
-                      size={12}
+                      size={14}
                     />
                   </a>
                 )}

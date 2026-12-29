@@ -168,6 +168,7 @@ test("BrandIcons.tsx exports all required public APIs and uses unique gradient I
     "avatarRingClass",
     "SolMark",
     "UsdcMark",
+    "MayhemMark",
     "VenueMark",
     "AvatarCornerBadge",
     "VenueId",
@@ -179,4 +180,23 @@ test("BrandIcons.tsx exports all required public APIs and uses unique gradient I
   // Ensure useId() backs every SVG gradient ID to avoid multi-instance ID collisions
   assert.match(source, /useId\(/);
   assert.doesNotMatch(source, /<linearGradient[^>]*id=["'][^"']+["']/);
+});
+
+test("Pump.fun pill uses authentic -45° bottom-left green to top-right white orientation and MayhemMark uses official waveform badge", () => {
+  const brandSource = readFileSync(new URL("../src/components/icons/BrandIcons.tsx", import.meta.url), "utf8");
+  const headSource = readFileSync(new URL("../src/components/market/Head.tsx", import.meta.url), "utf8");
+  const rowSource = readFileSync(new URL("../src/components/screener/Row.tsx", import.meta.url), "utf8");
+
+  // Authentic pump.fun diagonal slant (-45°, never reversed +45°)
+  assert.ok(brandSource.includes('transform="rotate(-45 12 12)"'), "PumpPillMark must tilt -45°");
+  assert.ok(!brandSource.includes('transform="rotate(45 12 12)"'), "PumpPillMark must not use backwards +45° tilt");
+
+  // Official pump.fun Mayhem Mode green-to-red ring + EKG volatility waveform
+  assert.ok(brandSource.includes("M3 13.0111L3.96947 10.6961"), "MayhemMark must render the official Mayhem waveform");
+  assert.ok(brandSource.includes("#86EFAC") && brandSource.includes("#EF4444"), "MayhemMark must use green-to-red ring gradient");
+
+  // Head.tsx and Row.tsx both use MayhemMark instead of generic Flame / Robot icons for mayhem mode
+  assert.ok(headSource.includes("<MayhemMark"), "Head.tsx must render MayhemMark for mayhem coins");
+  assert.ok(rowSource.includes("<MayhemMark"), "Row.tsx must render MayhemMark for mayhem coins");
+  assert.ok(!rowSource.includes("<Robot"), "Row.tsx must not render generic Robot icon for mayhem coins");
 });
