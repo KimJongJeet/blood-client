@@ -6,7 +6,6 @@ compatibility_date = "2026-01-01"
 ORIGIN_URL = "https://node.bloodclient.app/state/rpc"
 ORIGIN_WS_URL = "https://node.bloodclient.app/state/ws"
 
-# Uncomment once bloodclient.app DNS is active on Cloudflare:
-# routes = [
-#   { pattern = "rpc.bloodclient.app/*", zone_name = "bloodclient.app" }
-# ]
+routes = [
+  { pattern = "rpc.bloodclient.app/*", zone_name = "bloodclient.app" }
+]
