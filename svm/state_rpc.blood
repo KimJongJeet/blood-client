@@ -1,8 +1,8 @@
-/// Hybrid Zero-RPC Local Account-State, Token DAS, Priority Fee, and Delta Stream Engine inside Blood SVM.
+/// Hybrid Zero-RPC Local Account-State, Token DAS, Priority Fee, Simulation, and Delta Stream Engine inside Blood SVM.
 ///
-/// Serves 6 JSON endpoints under `/market/rpc/...` straight out of Blood SVM's live RAM (`Store`, `Market`,
-/// `FeeOracle`, `Explorer`, `Funders`), plus lightweight zero-allocation SOL transfer preservation for unrun
-/// `SystemProgram.Transfer` transactions and background read-through account hydration via `Live.lack`.
+/// Serves JSON and binary RPC endpoints under `/market/rpc/...` straight out of Blood SVM's live RAM (`Store`, `Market`,
+/// `FeeOracle`, `Explorer`, `Funders`, `Bank`), plus atomic native/SPL fast-path state preservation for unrun
+/// System/Token/Memo/ComputeBudget transactions and background read-through account hydration via `Live.lack`.
 ///
 ///   - `GET /market/rpc/fees` and `GET /market/rpc/fees/<ACCOUNT>`
 ///   - `GET /market/rpc/account/<ADDRESS>`
@@ -10,9 +10,18 @@
 ///   - `GET /market/rpc/tokens/<OWNER>`
 ///   - `GET /market/rpc/asset/<MINT>`
 ///   - `GET /market/rpc/stream` and `GET /market/rpc/stream/<SINCE_SLOT>`
+///   - `GET /market/rpc/epoch`
+///   - `POST /market/rpc/accounts`
+///   - `POST /market/rpc/statuses`
+///   - `POST /market/rpc/simulate`
+///   - `POST /market/rpc/seed`
 namespace svm
 
-priv const RPC_ACCOUNT_DATA_MAX: u64 = 65_536
+priv const RPC_ACCOUNT_DATA_MAX: u64 = 524_288
+priv const RPC_ACCOUNTS_BATCH_MAX: u64 = 100
+priv const RPC_STATUSES_BATCH_MAX: u64 = 256
+priv const RPC_SEED_BATCH_MAX: u64 = 100
+priv const RPC_SLOTS_PER_EPOCH: u64 = 432_000
 priv const RPC_TOKENS_MAX: u64 = 60
 priv const RPC_STREAM_BLOCKS: u64 = 8
 priv const RPC_STREAM_SWAPS: u64 = 16
@@ -32,19 +41,97 @@ pub fn rpc_hydrate_key(path: [u8]) -> Option<Key> {
     .Some(k)
 }
 
-/// Fast-path SOL balance preservation for unrun simple `SystemProgram.Transfer` transactions
-/// (either bare `Transfer` or `ComputeBudget` + `Transfer`) where every writable account is already
-/// known and non-stale in `l.bank.store` and the fee-payer signer has enough lamports for `amount + fee`.
+/// Checks whether a Token-2022 token account contains TLV extensions that alter transfer or close semantics.
+/// Plain 165-byte accounts and `ImmutableOwner` (kind 7) are allowed on the fast-path; all other extensions bail out.
+priv fn rpc_t22_account_has_blocked_ext(data: [u8]) -> bool {
+    if data.len() == 165 { return false }
+    if data.len() < 166 || data[165] != 2 { return true }
+    let at: u64 = 166
+    while at + 4 <= data.len() {
+        let kind = std.bytes.load_u16_le(data, at)
+        let length = std.bytes.load_u16_le(data, at + 2).to_u64()
+        if kind == 0 { break }
+        let end = at + 4 + length
+        if end > data.len() { return true }
+        if kind != 7 { return true }
+        at = end
+    }
+    false
+}
+
+/// Checks whether a Token-2022 mint carries transfer-altering extensions (transfer fee, non-transferable, hook, pausable).
+priv fn rpc_t22_mint_has_blocked_ext(data: [u8]) -> bool {
+    if data.len() <= 165 { return false }
+    if data.len() < 166 || data[165] != 1 { return true }
+    let at: u64 = 166
+    while at + 4 <= data.len() {
+        let kind = std.bytes.load_u16_le(data, at)
+        let length = std.bytes.load_u16_le(data, at + 2).to_u64()
+        if kind == 0 { break }
+        let end = at + 4 + length
+        if end > data.len() { return true }
+        if kind == 1 || kind == 9 || kind == 14 || kind == 26 { return true }
+        at = end
+    }
+    false
+}
+
+/// Staged writable account copy mutated during atomic native/SPL fast-path execution before committing to `Store`.
+priv struct FastAcc {
+    key_idx: u64
+    lamports: u64
+    was_lamports: u64
+    owner: Key
+    was_owner: Key
+    executable: bool
+    data: Vec<u8>
+    was_len: u64
+    dirty: bool
+}
+
+/// Atomic fast-path state preservation for unrun non-DEX transactions composed strictly of:
+///   - `ComputeBudget` (no-op on account state; validated for fee calculation)
+///   - `Memo` v1 / v2 (no-op on account state; UTF-8 and signer checks enforced)
+///   - `SystemProgram.Transfer` (opcode 2, supports multiple transfers in one tx, e.g. transfer + Jito tip)
+///   - `SPL Token` / `Token-2022` `Transfer` (tag 3), `TransferChecked` (tag 12), `SyncNative` (tag 17), and `CloseAccount` (tag 9)
 ///
-/// Returns `true` when `l.bank.store` was updated in place without spoiling; returns `false` to fall
-/// back to the standard `Store.spoil` loop.
-pub fn Live.try_apply_sol_transfer(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], blind: bool) -> bool {
-    if blind || t.orders.len() == 0 || t.signers == 0 || keys.len() != writes.len() || keys.len() == 0 { return false }
+/// Deducts the exact Solana transaction fee from `keys[0]` once atomically and commits only if every instruction
+/// succeeds, every touched writable account is `store.sure`, and post-transaction rent rules hold.
+/// Returns `false` without mutating `store` whenever any check fails or any unsupported instruction appears.
+pub fn try_apply_native_fastpath(
+    mut store: Store,
+    t: Transaction,
+    raw: [u8],
+    keys: [Key],
+    writes: [bool],
+    blind: bool,
+    slot: u64,
+) -> bool {
+    if blind || t.orders.len() == 0 || t.signers == 0 || keys.len() != writes.len() || keys.len() == 0 || keys.len() > LOCKS_MOST {
+        return false
+    }
 
-    let xfer_found = false
-    let xfer_to: u64 = 0
-    let xfer_amount: u64 = 0
+    // Solana rejects transactions that load the same account key twice.
+    for i in 1..keys.len() {
+        for k in 0..i {
+            if keys[i] == keys[k] { return false }
+        }
+    }
 
+    // Compute effective writability matching `Transaction.demote()`.
+    let has_loader = for k in keys { if k == THIRD_LOADER { break true } } else { false }
+    let eff_writes = Vec.with_capacity<bool>(keys.len())
+    for i in 0..keys.len() {
+        let w = writes[i] && !keys[i].reserved()
+        if w && !has_loader {
+            let called = for o in t.orders { if o.program == i { break true } } else { false }
+            if called { w = false }
+        }
+        eff_writes.push(w)
+    }
+    if !eff_writes[0] { return false }
+
+    // Pass 1: zero-allocation instruction shape validation and exact ComputeBudget / fee parsing.
     let has_heap = false
     let has_units = false
     let has_price = false
@@ -56,23 +143,16 @@ pub fn Live.try_apply_sol_transfer(mut l: Live, t: Transaction, raw: [u8], keys:
 
     for i in 0..t.orders.len() {
         let order = t.orders[i]
-        if order.program >= keys.len() || order.data + order.length > raw.len() { return false }
+        if order.program == 0 || order.program >= t.own || order.program >= keys.len() { return false }
+        if order.accounts + order.count > raw.len() || order.data + order.length > raw.len() { return false }
+        for k in 0..order.count {
+            if raw[order.accounts + k].to_u64() >= keys.len() { return false }
+        }
         let prog = keys[order.program]
+        given_units += if prog.native() { 3_000 } else { 200_000 }
 
-        if prog == SYSTEM {
-            if xfer_found { return false }
-            if order.length != 12 || order.count < 2 || order.accounts + 2 > raw.len() { return false }
-            if std.bytes.load_u32_le(raw, order.data) != 2 { return false }
-            let fi = raw[order.accounts].to_u64()
-            let ti = raw[order.accounts + 1].to_u64()
-            if fi != 0 || ti >= keys.len() || !writes[0] || !writes[ti] { return false }
-            xfer_found = true
-            xfer_to = ti
-            xfer_amount = std.bytes.load_u64_le(raw, order.data + 4)
-            given_units += 3_000
-        } else if prog == COMPUTE_BUDGET {
-            if t.kind == 2 { return false }
-            if order.length < 5 { return false }
+        if prog == COMPUTE_BUDGET {
+            if t.kind == 2 || order.length < 5 { return false }
             let kind = raw[order.data]
             if kind == 1 {
                 if has_heap || order.length != 5 { return false }
@@ -94,13 +174,32 @@ pub fn Live.try_apply_sol_transfer(mut l: Live, t: Transaction, raw: [u8], keys:
             } else {
                 return false
             }
-            given_units += 3_000
+        } else if prog == ORIGIN_MEMO_V1 || prog == ORIGIN_MEMO_V2 {
+            for k in 0..order.count {
+                if raw[order.accounts + k].to_u64() >= t.signers { return false }
+            }
+            if !std.bytes.is_valid_utf8(raw[order.data..order.data + order.length]) { return false }
+        } else if prog == SYSTEM {
+            if order.length != 12 || order.count < 2 { return false }
+            if std.bytes.load_u32_le(raw, order.data) != 2 { return false }
+        } else if prog == TOKEN || prog == TOKEN_2022 {
+            if order.length == 0 { return false }
+            let tag = raw[order.data]
+            if tag == 3 {
+                if order.length != 9 || order.count < 3 { return false }
+            } else if tag == 12 {
+                if order.length != 10 || order.count < 4 { return false }
+            } else if tag == 17 {
+                if order.length != 1 || order.count < 1 { return false }
+            } else if tag == 9 {
+                if order.length != 1 || order.count < 3 { return false }
+            } else {
+                return false
+            }
         } else {
             return false
         }
     }
-
-    if !xfer_found { return false }
 
     // Compute exact Solana transaction fee (base signature fee + priority fee).
     let base_fee = t.signers * SIGNATURE_FEE
@@ -114,47 +213,253 @@ pub fn Live.try_apply_sol_transfer(mut l: Live, t: Transaction, raw: [u8], keys:
     }
     let fee = if priority_fee > std.u64.MAX - base_fee { std.u64.MAX } else { base_fee + priority_fee }
 
-    // Require every non-reserved writable account to already be known and non-stale in Store.
+    // Require every effectively writable account to already be `store.sure`.
     for i in 0..keys.len() {
-        if !writes[i] { continue }
-        let k = keys[i]
-        if k.reserved() { continue }
-        if !l.bank.store.sure(k) { return false }
+        if !eff_writes[i] { continue }
+        if !store.sure(keys[i]) { return false }
     }
 
-    let from_place = l.bank.store.place(keys[0])
-    let to_place = l.bank.store.place(keys[xfer_to])
-    if from_place == NO_PLACE || to_place == NO_PLACE { return false }
-
-    // SystemProgram.Transfer requires `from` to be owned by SystemProgram with empty data.
-    let from_owner = l.bank.store.kept[from_place].account.owner
-    let from_data_len = l.bank.store.kept[from_place].account.data.len()
-    if from_owner != SYSTEM || from_data_len != 0 { return false }
-
-    let from_lamports = l.bank.store.kept[from_place].account.lamports
-    if xfer_amount > std.u64.MAX - fee { return false }
-    let needed = xfer_amount + fee
-    if from_lamports < needed { return false }
-
-    let slot = l.market.slot
-    if from_place == to_place {
-        l.bank.store.kept[from_place].account.lamports = from_lamports - fee
-        l.bank.store.kept[from_place].changed = slot
-        if l.bank.store.kept[from_place].used != FOREVER { l.bank.store.kept[from_place].used = slot }
-        return true
+    // Stage local writable copies so any mid-transaction failure leaves `store` completely untouched.
+    let key_to_staged = Vec.with_capacity<u64>(keys.len())
+    let staged: Vec<FastAcc> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        if !eff_writes[i] {
+            key_to_staged.push(NO_PLACE)
+            continue
+        }
+        let place = store.place(keys[i])
+        if place == NO_PLACE { return false }
+        let a: view Account = store.kept[place].account
+        key_to_staged.push(staged.len())
+        staged.push(FastAcc {
+            key_idx: i,
+            lamports: a.lamports,
+            was_lamports: a.lamports,
+            owner: a.owner,
+            was_owner: a.owner,
+            executable: a.executable,
+            data: a.data.clone(),
+            was_len: a.data.len(),
+            dirty: false,
+        })
     }
 
-    let to_lamports = l.bank.store.kept[to_place].account.lamports
-    if xfer_amount > std.u64.MAX - to_lamports { return false }
+    // Charge transaction fee from fee payer (`keys[0]`) once atomically.
+    if staged.len() == 0 || key_to_staged[0] != 0 { return false }
+    if staged[0].owner != SYSTEM || staged[0].data.len() != 0 { return false }
+    if staged[0].lamports < fee { return false }
+    let payer_left = staged[0].lamports - fee
+    let rent0 = store.rent(0)
+    if payer_left > 0 && payer_left < rent0 && staged[0].lamports >= rent0 { return false }
+    staged[0].lamports = payer_left
+    staged[0].was_lamports = payer_left
+    staged[0].dirty = true
 
-    l.bank.store.kept[from_place].account.lamports = from_lamports - needed
-    l.bank.store.kept[from_place].changed = slot
-    if l.bank.store.kept[from_place].used != FOREVER { l.bank.store.kept[from_place].used = slot }
+    // Pass 2: execute every instruction sequentially against the staged writable state.
+    for i in 0..t.orders.len() {
+        let order = t.orders[i]
+        let prog = keys[order.program]
+        if prog == COMPUTE_BUDGET || prog == ORIGIN_MEMO_V1 || prog == ORIGIN_MEMO_V2 { continue }
 
-    l.bank.store.kept[to_place].account.lamports = to_lamports + xfer_amount
-    l.bank.store.kept[to_place].changed = slot
-    if l.bank.store.kept[to_place].used != FOREVER { l.bank.store.kept[to_place].used = slot }
+        if prog == SYSTEM {
+            let fi = raw[order.accounts].to_u64()
+            let ti = raw[order.accounts + 1].to_u64()
+            if fi >= t.signers { return false }
+            let fs = key_to_staged[fi]
+            let ts = key_to_staged[ti]
+            if fs == NO_PLACE || ts == NO_PLACE { return false }
+            let amount = std.bytes.load_u64_le(raw, order.data + 4)
+            if staged[fs].owner != SYSTEM || staged[fs].data.len() != 0 { return false }
+            if staged[fs].lamports < amount { return false }
+            if fs != ts {
+                if amount > std.u64.MAX - staged[ts].lamports { return false }
+                staged[fs].lamports -= amount
+                staged[fs].dirty = true
+                staged[ts].lamports += amount
+                staged[ts].dirty = true
+            }
+            continue
+        }
+
+        // SPL Token / Token-2022 instructions.
+        let tag = raw[order.data]
+        if tag == 3 || tag == 12 {
+            let checked = tag == 12
+            let src_i = raw[order.accounts].to_u64()
+            let dst_i = raw[order.accounts + (if checked { 2 } else { 1 })].to_u64()
+            let auth_i = raw[order.accounts + (if checked { 3 } else { 2 })].to_u64()
+            if auth_i >= t.signers { return false }
+            let ss = key_to_staged[src_i]
+            let ds = key_to_staged[dst_i]
+            if ss == NO_PLACE || ds == NO_PLACE { return false }
+            let amount = std.bytes.load_u64_le(raw, order.data + 1)
+
+            if staged[ss].owner != prog || staged[ds].owner != prog { return false }
+            if prog == TOKEN {
+                if staged[ss].data.len() != 165 || staged[ds].data.len() != 165 { return false }
+            } else {
+                if staged[ss].data.len() < 165 || staged[ds].data.len() < 165 { return false }
+                if rpc_t22_account_has_blocked_ext(staged[ss].data) || rpc_t22_account_has_blocked_ext(staged[ds].data) {
+                    return false
+                }
+            }
+            if staged[ss].data[108] != 1 || staged[ds].data[108] != 1 { return false }
+
+            let src_mint = key_at(staged[ss].data, 0)
+            let dst_mint = key_at(staged[ds].data, 0)
+            if src_mint != dst_mint { return false }
+            let src_owner = key_at(staged[ss].data, 32)
+            if keys[auth_i] != src_owner { return false }
+
+            if checked {
+                let mint_i = raw[order.accounts + 1].to_u64()
+                if keys[mint_i] != src_mint { return false }
+                let ix_dec = raw[order.data + 9]
+                if store.sure(src_mint) {
+                    let mp = store.place(src_mint)
+                    if mp != NO_PLACE {
+                        let ma: view Account = store.kept[mp].account
+                        if ma.owner != prog || ma.data.len() < 82 || ma.data[45] != 1 || ma.data[44] != ix_dec {
+                            return false
+                        }
+                    }
+                }
+            }
+            if prog == TOKEN_2022 && store.sure(src_mint) {
+                let mp = store.place(src_mint)
+                if mp != NO_PLACE && rpc_t22_mint_has_blocked_ext(store.kept[mp].account.data) { return false }
+            }
+
+            let src_amt = std.bytes.load_u64_le(staged[ss].data, 64)
+            let dst_amt = std.bytes.load_u64_le(staged[ds].data, 64)
+            if src_amt < amount { return false }
+            let src_native = std.bytes.load_u32_le(staged[ss].data, 109) == 1
+            let dst_native = std.bytes.load_u32_le(staged[ds].data, 109) == 1
+            if src_native != dst_native { return false }
+
+            if ss != ds {
+                if amount > std.u64.MAX - dst_amt { return false }
+                if src_native {
+                    if staged[ss].lamports < amount || amount > std.u64.MAX - staged[ds].lamports { return false }
+                    staged[ss].lamports -= amount
+                    staged[ds].lamports += amount
+                }
+                staged[ss].data.put_u64_le(64, src_amt - amount)
+                staged[ss].dirty = true
+                staged[ds].data.put_u64_le(64, dst_amt + amount)
+                staged[ds].dirty = true
+            }
+        } else if tag == 17 {
+            let acc_i = raw[order.accounts].to_u64()
+            let as_ = key_to_staged[acc_i]
+            if as_ == NO_PLACE { return false }
+            if staged[as_].owner != prog { return false }
+            if prog == TOKEN {
+                if staged[as_].data.len() != 165 { return false }
+            } else {
+                if staged[as_].data.len() < 165 || (staged[as_].data.len() > 165 && staged[as_].data[165] != 2) {
+                    return false
+                }
+            }
+            if staged[as_].data[108] != 1 { return false }
+            if key_at(staged[as_].data, 0) != WRAPPED { return false }
+            let rent_reserve = if std.bytes.load_u32_le(staged[as_].data, 109) == 1 {
+                std.bytes.load_u64_le(staged[as_].data, 113)
+            } else {
+                store.rent(staged[as_].data.len())
+            }
+            if staged[as_].lamports < rent_reserve { return false }
+            let new_amt = staged[as_].lamports - rent_reserve
+            let old_amt = std.bytes.load_u64_le(staged[as_].data, 64)
+            if new_amt < old_amt { return false }
+            staged[as_].data.put_u64_le(64, new_amt)
+            staged[as_].dirty = true
+        } else if tag == 9 {
+            let acc_i = raw[order.accounts].to_u64()
+            let dst_i = raw[order.accounts + 1].to_u64()
+            let auth_i = raw[order.accounts + 2].to_u64()
+            if acc_i == dst_i || auth_i >= t.signers { return false }
+            let as_ = key_to_staged[acc_i]
+            let ds = key_to_staged[dst_i]
+            if as_ == NO_PLACE || ds == NO_PLACE { return false }
+            if staged[as_].owner != prog { return false }
+            if prog == TOKEN {
+                if staged[as_].data.len() != 165 { return false }
+            } else {
+                if staged[as_].data.len() < 165 || rpc_t22_account_has_blocked_ext(staged[as_].data) { return false }
+            }
+            if staged[as_].data[108] == 0 { return false }
+            let expected_auth = if std.bytes.load_u32_le(staged[as_].data, 129) == 1 {
+                key_at(staged[as_].data, 133)
+            } else {
+                key_at(staged[as_].data, 32)
+            }
+            if keys[auth_i] != expected_auth { return false }
+            let tok_amt = std.bytes.load_u64_le(staged[as_].data, 64)
+            let is_wsol = key_at(staged[as_].data, 0) == WRAPPED
+            if tok_amt != 0 && !is_wsol { return false }
+            let close_lamports = staged[as_].lamports
+            if close_lamports > std.u64.MAX - staged[ds].lamports { return false }
+            staged[ds].lamports += close_lamports
+            staged[ds].dirty = true
+            staged[as_].lamports = 0
+            staged[as_].owner = SYSTEM
+            staged[as_].data = []
+            staged[as_].executable = false
+            staged[as_].dirty = true
+        } else {
+            return false
+        }
+    }
+
+    // Enforce Solana post-transaction rent-exemption rules across all staged writable accounts.
+    for i in 0..staged.len() {
+        let s: view FastAcc = staged[i]
+        if s.lamports == 0 || keys[s.key_idx] == INCINERATOR { continue }
+        if s.lamports >= store.rent(s.data.len()) { continue }
+        let had = s.was_lamports > 0
+        if had && s.owner == s.was_owner && s.data.len() <= s.was_len && s.lamports >= s.was_lamports { continue }
+        return false
+    }
+
+    // Commit all modified accounts atomically at `slot`.
+    for s in move staged {
+        if !s.dirty { continue }
+        let k = keys[s.key_idx]
+        if s.lamports == 0 {
+            store.put_empty_at(k, slot)
+        } else {
+            store.put_at(k, Account { owner: s.owner, lamports: s.lamports, data: move s.data, executable: s.executable }, slot)
+        }
+    }
     true
+}
+
+/// Convenience raw-transaction wrapper for `try_apply_native_fastpath` (resolves lookup tables from `store`).
+priv fn try_apply_native_fastpath_raw(mut store: Store, raw: [u8], slot: u64) -> bool {
+    let .Some(t) = read_transaction(raw) else { return false }
+    if t.keys.len() == 0 { return false }
+    let (keys, writes) = (t.keys.clone(), t.writable.clone())
+    for one in t.lendings {
+        let stands = store.place(one.table)
+        if stands == NO_PLACE || !store.sure(one.table) { return false }
+        let table: view Account = store.kept[stands].account
+        if table.owner != LOOKUP_TABLE || table.data.len() < 56 || (table.data.len() - 56) % 32 != 0 { return false }
+        for i in 0..one.writables + one.readables {
+            let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
+            if place >= raw.len() { return false }
+            let at = 56 + raw[place].to_u64() * 32
+            if at + 32 > table.data.len() { return false }
+            keys.push(key_at(table.data, at))
+            writes.push(i < one.writables)
+        }
+    }
+    try_apply_native_fastpath(mut store, t, raw, keys, writes, false, slot)
+}
+
+/// Thin compatibility wrapper calling `try_apply_native_fastpath` on `Live.bank.store`.
+pub fn Live.try_apply_sol_transfer(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], blind: bool) -> bool {
+    try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot)
 }
 
 /// Emits a finite JSON number (clamping non-finite values to `0` so output is always valid JSON).
@@ -412,24 +717,56 @@ priv fn Market.page_rpc_fees(m: Market, account: Option<Key>) -> Vec<u8> {
     out.into_vec()
 }
 
-/// `GET /market/rpc/account/<ADDRESS>`.
-priv fn Market.page_rpc_account(m: Market, store: Store, addr: Key) -> Vec<u8> {
-    let place = store.place(addr)
-    let out = std.bytes.Bytes.with_capacity(512)
+/// Emits one account payload object for an unknown/unparseable key.
+priv fn rpc_push_unknown_account(mut out: std.bytes.Bytes, slot: u64) {
     out.push_str("{\"slot\":")
-    out.push_u64(m.slot)
+    out.push_u64(slot)
+    out.push_str(",\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null}")
+}
 
+/// Emits one local SVM account payload JSON object at `slot`.
+/// Known zero-lamport accounts emit `"account":null`; oversized accounts (> 512 KiB) emit
+/// `"sure":false,"truncated":true,"account":null`; guessed accounts emit `"sure":false,"stale":true`.
+priv fn rpc_push_account_object(mut out: std.bytes.Bytes, store: Store, slot: u64, addr: Key) {
+    let place = store.place(addr)
     if place == NO_PLACE {
-        out.push_str(",\"known\":false,\"sure\":false,\"stale\":false,\"changedSlot\":0,\"account\":null}")
-        return out.into_vec()
+        rpc_push_unknown_account(mut out, slot)
+        return
     }
 
     let k: view Kept = store.kept[place]
     let a: view Account = k.account
+    let guessed = store.is_guessed(addr)
+    let sure = store.sure(addr) && !guessed
+    let stale = store.is_stale(addr) || guessed
+
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+
+    if a.lamports == 0 {
+        out.push_str(",\"known\":true,\"sure\":")
+        exp_push_bool(mut out, sure)
+        out.push_str(",\"stale\":")
+        exp_push_bool(mut out, stale)
+        out.push_str(",\"changedSlot\":")
+        out.push_u64(k.changed)
+        out.push_str(",\"account\":null}")
+        return
+    }
+
+    if a.data.len() > RPC_ACCOUNT_DATA_MAX {
+        out.push_str(",\"known\":true,\"sure\":false,\"stale\":")
+        exp_push_bool(mut out, stale)
+        out.push_str(",\"truncated\":true,\"changedSlot\":")
+        out.push_u64(k.changed)
+        out.push_str(",\"account\":null}")
+        return
+    }
+
     out.push_str(",\"known\":true,\"sure\":")
-    exp_push_bool(mut out, !k.stale)
+    exp_push_bool(mut out, sure)
     out.push_str(",\"stale\":")
-    exp_push_bool(mut out, k.stale)
+    exp_push_bool(mut out, stale)
     out.push_str(",\"changedSlot\":")
     out.push_u64(k.changed)
     out.push_str(",\"account\":{\"lamports\":")
@@ -440,13 +777,15 @@ priv fn Market.page_rpc_account(m: Market, store: Store, addr: Key) -> Vec<u8> {
     exp_push_bool(mut out, a.executable)
     out.push_str(",\"space\":")
     out.push_u64(a.data.len())
-    if a.data.len() <= RPC_ACCOUNT_DATA_MAX {
-        out.push_str(",\"dataBase64\":\"")
-        out.push_str(std.enc.base64_str(a.data, .Standard))
-        out.push_str("\"}}")
-    } else {
-        out.push_str(",\"dataBase64\":null,\"truncated\":true}}")
-    }
+    out.push_str(",\"dataBase64\":\"")
+    out.push_str(std.enc.base64_str(a.data, .Standard))
+    out.push_str("\"}}")
+}
+
+/// `GET /market/rpc/account/<ADDRESS>`.
+priv fn Market.page_rpc_account(m: Market, store: Store, addr: Key) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    rpc_push_account_object(mut out, store, m.slot, addr)
     out.into_vec()
 }
 
@@ -454,8 +793,9 @@ priv fn Market.page_rpc_account(m: Market, store: Store, addr: Key) -> Vec<u8> {
 priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key) -> Vec<u8> {
     let place = store.place(addr)
     let known = place != NO_PLACE
-    let stale = if known { store.kept[place].stale } else { false }
-    let sure = known && !stale
+    let guessed = store.is_guessed(addr)
+    let sure = store.sure(addr) && !guessed
+    let stale = store.is_stale(addr) || guessed
     let lamports = if known { store.kept[place].account.lamports } else { 0 }
     let changed_slot = if known { store.kept[place].changed } else { 0 }
 
@@ -856,5 +1196,395 @@ priv fn Market.page_rpc_stream(m: Market, store: Store, since: u64) -> Vec<u8> {
     }
 
     out.push_str("]}")
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Level 1 Blood RPC Handlers
+// ---------------------------------------------------------------------------
+
+priv fn rpc_is_sep(b: u8) -> bool {
+    b == '\n' || b == '\r' || b == ',' || b == ' ' || b == '\t'
+}
+
+/// Encodes arbitrary instruction bytes as canonical Solana base58 (used for `innerInstructions[].instructions[].data`).
+priv fn rpc_base58(bytes: [u8]) -> str {
+    if bytes.len() == 0 { return "" }
+    let cap = bytes.len() * 138 / 100 + 2
+    let digits: Vec<u8> = Vec.with_capacity(cap)
+    for b in bytes {
+        let carry = b.to_u32()
+        for d in mut digits {
+            carry += d.to_u32() << 8
+            d = (carry % 58).to_u8()
+            carry = carry / 58
+        }
+        while carry > 0 {
+            digits.push((carry % 58).to_u8())
+            carry = carry / 58
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for b in bytes {
+        if b != 0 { break }
+        out.push_byte('1')
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(LETTERS.byte(digits[i].to_u64()))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Official Solana JSON-RPC `InstructionError` variant names aligned 1:1 with `WRONG_WORDS` in `svm/wrong.blood`.
+priv const RPC_INSTRUCTION_ERR_NAMES: [str; 53] = [
+    "GenericError",
+    "InvalidArgument",
+    "InvalidInstructionData",
+    "InvalidAccountData",
+    "AccountDataTooSmall",
+    "InsufficientFunds",
+    "IncorrectProgramId",
+    "MissingRequiredSignature",
+    "AccountAlreadyInitialized",
+    "UninitializedAccount",
+    "UnbalancedInstruction",
+    "ModifiedProgramId",
+    "ExternalAccountLamportSpend",
+    "ExternalAccountDataModified",
+    "ReadonlyLamportChange",
+    "ReadonlyDataModified",
+    "DuplicateAccountIndex",
+    "ExecutableModified",
+    "RentEpochModified",
+    "NotEnoughAccountKeys",
+    "AccountDataSizeChanged",
+    "AccountNotExecutable",
+    "AccountBorrowFailed",
+    "AccountBorrowOutstanding",
+    "DuplicateAccountOutOfSync",
+    "InvalidError",
+    "ExecutableDataModified",
+    "ExecutableLamportChange",
+    "ExecutableAccountNotRentExempt",
+    "UnsupportedProgramId",
+    "CallDepth",
+    "MissingAccount",
+    "ReentrancyNotAllowed",
+    "MaxSeedLengthExceeded",
+    "InvalidSeeds",
+    "InvalidRealloc",
+    "ComputationalBudgetExceeded",
+    "PrivilegeEscalation",
+    "ProgramEnvironmentSetupFailure",
+    "ProgramFailedToComplete",
+    "ProgramFailedToCompile",
+    "Immutable",
+    "IncorrectAuthority",
+    "AccountNotRentExempt",
+    "InvalidAccountOwner",
+    "ArithmeticOverflow",
+    "UnsupportedSysvar",
+    "IllegalOwner",
+    "MaxAccountsDataAllocationsExceeded",
+    "MaxAccountsExceeded",
+    "MaxInstructionTraceLengthExceeded",
+    "BuiltinProgramsMustConsumeComputeUnits",
+    "BorshIoError",
+]
+
+/// Formats a `Refusal` into canonical Solana JSON-RPC `TransactionError` JSON.
+priv fn rpc_push_refusal(mut out: std.bytes.Bytes, r: Refusal) {
+    match r {
+        .Transaction { number } => {
+            let label = match number {
+                1 => "AccountLoadedTwice",
+                2 => "AccountNotFound",
+                3 => "ProgramAccountNotFound",
+                4 => "InsufficientFundsForFee",
+                5 => "InvalidAccountForFee",
+                12 => "InvalidProgramForExecution",
+                13 => "SanitizeFailure",
+                21 => "TooManyAccountLocks",
+                22 => "AddressLookupTableNotFound",
+                23 => "InvalidAddressLookupTableOwner",
+                24 => "InvalidAddressLookupTableData",
+                25 => "InvalidAddressLookupTableIndex",
+                29 => "MaxLoadedAccountsDataSizeExceeded",
+                31 => "InvalidLoadedAccountsDataSizeLimit",
+                _ => "TransactionError",
+            }
+            page_quoted(mut out, label)
+        },
+        .Instruction { index, why } => {
+            out.push_str("{\"InstructionError\":[")
+            out.push_u64(index)
+            out.push_byte(',')
+            if why.number == CUSTOM {
+                out.push_str("{\"Custom\":")
+                out.push_u64(why.code.to_u64())
+                out.push_byte('}')
+            } else {
+                let i = why.number.to_u64()
+                let name = if i < 53 { RPC_INSTRUCTION_ERR_NAMES[i] } else { "GenericError" }
+                page_quoted(mut out, name)
+            }
+            out.push_str("]}")
+        },
+        .TwoSettings { index } => {
+            out.push_str("{\"DuplicateInstruction\":")
+            out.push_u64(index)
+            out.push_byte('}')
+        },
+        .Rent { index } => {
+            out.push_str("{\"InsufficientFundsForRent\":{\"account_index\":")
+            out.push_u64(index)
+            out.push_str("}}")
+        },
+        .Unknown => {
+            out.push_str("\"Unknown\"")
+        },
+    }
+}
+
+/// Emits grouped Solana JSON-RPC `innerInstructions` (`[{"index":<parent_ix>,"instructions":[...]}]`).
+priv fn rpc_push_sim_inner(mut out: std.bytes.Bytes, inner: [SimInner]) {
+    out.push_byte('[')
+    let emitted_groups: u64 = 0
+    let done: Vec<bool> = Vec.filled<bool>(inner.len(), false)
+    for i in 0..inner.len() {
+        if done[i] { continue }
+        let parent = inner[i].parent_ix
+        if emitted_groups > 0 { out.push_byte(',') }
+        emitted_groups += 1
+        out.push_str("{\"index\":")
+        out.push_u64(parent.to_u64())
+        out.push_str(",\"instructions\":[")
+        let emitted_ix: u64 = 0
+        for j in i..inner.len() {
+            if done[j] || inner[j].parent_ix != parent { continue }
+            done[j] = true
+            if emitted_ix > 0 { out.push_byte(',') }
+            emitted_ix += 1
+            out.push_str("{\"programId\":")
+            page_quoted(mut out, inner[j].program.text())
+            out.push_str(",\"accounts\":[],\"data\":")
+            page_quoted(mut out, rpc_base58(inner[j].data))
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+}
+
+/// Formats a `SimOutcome` at `slot` into the Level 1 Blood RPC simulation JSON payload.
+priv fn rpc_format_sim_outcome(slot: u64, sim: SimOutcome) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2_048)
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"sure\":")
+    exp_push_bool(mut out, sim.sure)
+    out.push_str(",\"err\":")
+    match sim.refusal {
+        .Some(r) => rpc_push_refusal(mut out, r),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"logs\":[")
+    for i in 0..sim.logs.len() {
+        if i > 0 { out.push_byte(',') }
+        page_quoted(mut out, sim.logs[i])
+    }
+    out.push_str("],\"unitsConsumed\":")
+    out.push_u64(sim.units)
+    out.push_str(",\"loadedAccountsDataSize\":")
+    out.push_u64(sim.loaded_size)
+    out.push_str(",\"returnData\":")
+    match sim.return_data {
+        .Some(rd) => {
+            out.push_str("{\"programId\":")
+            page_quoted(mut out, rd.0.text())
+            out.push_str(",\"data\":[\"")
+            out.push_str(std.enc.base64_str(rd.1, .Standard))
+            out.push_str("\",\"base64\"]}")
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"innerInstructions\":")
+    rpc_push_sim_inner(mut out, sim.inner)
+    out.push_str(",\"missing\":[")
+    for i in 0..sim.missing.len() {
+        if i > 0 { out.push_byte(',') }
+        page_quoted(mut out, sim.missing[i].text())
+    }
+    out.push_str("],\"stale\":[")
+    for i in 0..sim.stale.len() {
+        if i > 0 { out.push_byte(',') }
+        page_quoted(mut out, sim.stale[i].text())
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// `POST /market/rpc/accounts`: atomic single-slot batch lookup for up to 100 base58 pubkeys
+/// separated by `\n`, `\r`, `,`, or space.
+pub fn page_rpc_accounts_batch(store: Store, slot: u64, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4_096)
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"accounts\":[")
+
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < body.len() && count < RPC_ACCOUNTS_BATCH_MAX {
+        while i < body.len() && rpc_is_sep(body[i]) { i += 1 }
+        if i >= body.len() { break }
+        let start = i
+        while i < body.len() && !rpc_is_sep(body[i]) { i += 1 }
+        if count > 0 { out.push_byte(',') }
+        match page_key(body[start..i]) {
+            .Some(addr) => rpc_push_account_object(mut out, store, slot, addr),
+            .None => rpc_push_unknown_account(mut out, slot),
+        }
+        count += 1
+    }
+
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// `POST /market/rpc/statuses`: batch confirmation lookup for up to 256 base58 signatures in `m.explorer`.
+pub fn page_rpc_statuses_batch(m: Market, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2_048)
+    out.push_str("{\"slot\":")
+    out.push_u64(m.slot)
+    out.push_str(",\"statuses\":[")
+
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < body.len() && count < RPC_STATUSES_BATCH_MAX {
+        while i < body.len() && rpc_is_sep(body[i]) { i += 1 }
+        if i >= body.len() { break }
+        let start = i
+        while i < body.len() && !rpc_is_sep(body[i]) { i += 1 }
+        if count > 0 { out.push_byte(',') }
+        let emitted = false
+        if exp_parse_seal(body[start..i]) is .Some(seal) {
+            if m.explorer.get_tx(seal) is .Some(tx) {
+                out.push_str("{\"found\":true,\"slot\":")
+                out.push_u64(tx.slot)
+                out.push_str(",\"ok\":")
+                exp_push_bool(mut out, tx.ok)
+                out.push_byte('}')
+                emitted = true
+            }
+        }
+        if !emitted { out.push_str("null") }
+        count += 1
+    }
+
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// `POST /market/rpc/simulate`: pure, non-mutating local simulation of a serialized Solana transaction.
+pub fn page_rpc_simulate(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> Vec<u8> {
+    let sim = b.simulate(body, want_inner)
+    rpc_format_sim_outcome(slot, sim)
+}
+
+/// Pre-validates a binary `/market/rpc/seed` payload before mutating `Store`.
+priv fn rpc_seed_validate(body: [u8]) -> Option<(u64, u64)> {
+    let r = std.bytes.Reader.new(body)
+    let slot = r.u64_le()?
+    let count = r.u16_le()?.to_u64()
+    if count > RPC_SEED_BATCH_MAX { return .None }
+    for _ in 0..count {
+        let _ = r.take(32)?
+        let present = r.u8()?
+        if present == 0 { continue }
+        if present != 1 { return .None }
+        let _ = r.take(32)?
+        let _ = r.u64_le()?
+        let exec_b = r.u8()?
+        if exec_b > 1 { return .None }
+        let data_len = r.u32_le()?.to_u64()
+        if data_len > LARGEST_ACCOUNT { return .None }
+        let _ = r.take(data_len)?
+    }
+    .Some((slot, count))
+}
+
+/// `POST /market/rpc/seed`: decodes the binary account seed batch and writes records into `store`
+/// without overwriting fresher non-stale state (`!knows || is_stale || changed <= slot`).
+/// Returns `(slot, seeded_keys, json_bytes)` so the caller can replay buffered slots over `seeded_keys`.
+pub fn apply_rpc_seed(mut store: Store, body: [u8]) -> (u64, Vec<Key>, Vec<u8>) {
+    let .Some((slot, count)) = rpc_seed_validate(body) else {
+        return (0, [], std.bytes.of_str("{\"ok\":false,\"seeded\":0,\"slot\":0}"))
+    }
+
+    let r = std.bytes.Reader.new(body)
+    let _ = r.u64_le()
+    let _ = r.u16_le()
+    let seeded_keys: Vec<Key> = Vec.with_capacity(count)
+
+    for _ in 0..count {
+        let .Some(kb) = r.take(32) else { break }
+        let key = key_at(kb, 0)
+        let .Some(present) = r.u8() else { break }
+
+        if present == 0 {
+            if key != INSTRUCTIONS && (!store.knows(key) || store.is_stale(key) || store.changed(key) <= slot) {
+                store.put_empty_at(key, slot)
+                if store.knows(key) { seeded_keys.push(key) }
+            }
+            continue
+        }
+
+        let .Some(ob) = r.take(32) else { break }
+        let owner = key_at(ob, 0)
+        let .Some(lamports) = r.u64_le() else { break }
+        let .Some(exec_b) = r.u8() else { break }
+        let .Some(dl) = r.u32_le() else { break }
+        let .Some(data_slice) = r.take(dl.to_u64()) else { break }
+
+        if key == INSTRUCTIONS { continue }
+        if !store.knows(key) || store.is_stale(key) || store.changed(key) <= slot {
+            if lamports == 0 {
+                store.put_empty_at(key, slot)
+            } else {
+                store.put_at(key, Account { owner, lamports, data: data_slice.to_vec(), executable: exec_b == 1 }, slot)
+            }
+            if store.knows(key) { seeded_keys.push(key) }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"ok\":true,\"seeded\":")
+    out.push_u64(seeded_keys.len())
+    out.push_str(",\"slot\":")
+    out.push_u64(slot)
+    out.push_byte('}')
+    (slot, move seeded_keys, out.into_vec())
+}
+
+/// `GET /market/rpc/epoch`: chain epoch info, true block height, transaction count, and anchor status.
+pub fn page_rpc_epoch(slot: u64, block_height: u64, tx_count: u64, anchored: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"blockHeight\":")
+    out.push_u64(block_height)
+    out.push_str(",\"epoch\":")
+    out.push_u64(slot / RPC_SLOTS_PER_EPOCH)
+    out.push_str(",\"slotIndex\":")
+    out.push_u64(slot % RPC_SLOTS_PER_EPOCH)
+    out.push_str(",\"slotsInEpoch\":")
+    out.push_u64(RPC_SLOTS_PER_EPOCH)
+    out.push_str(",\"transactionCount\":")
+    out.push_u64(tx_count)
+    out.push_str(",\"anchored\":")
+    exp_push_bool(mut out, anchored)
+    out.push_byte('}')
     out.into_vec()
 }

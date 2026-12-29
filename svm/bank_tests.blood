@@ -381,3 +381,155 @@ test "a coin's price as Mayhem names it" {
     let .Some(t) = read_transaction(raw) else { assert false; return }
     assert b.store.named_prices(t, raw).len() == 0
 }
+
+test "Bank.simulate runs transfers, SBF programs, and nonces purely without mutating Store or Bank" {
+    let b = small_bank()
+    b.logging = false
+    b.spent = 12_345
+    let raw = draft(who(1), [sending(who(1), who(2), 3 * SOL)], who(99))
+    let sim = b.simulate(raw, false)
+    assert sim.sure && sim.refusal is .None && sim.units == 150 && sim.loaded_size > 0
+    assert sim.logs.len() >= 2 && sim.missing.is_empty() && sim.stale.is_empty() && sim.inner.is_empty()
+    // Store balances and Bank settings remain completely unchanged.
+    assert b.store.balance(who(1)) == 10 * SOL && b.store.balance(who(2)) == 10 * SOL
+    assert b.generous && !b.logging && b.spent == 12_345 && b.patience == PATIENCE
+
+    // Real SBF execution with CPI inner instructions (ATokenGPv -> System + Token).
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        b.store.put(PURSES, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[2].clone(), executable: true })
+        b.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    }
+    let mint = Vec.zeroed_u8(82)
+    mint[44] = 9
+    mint[45] = 1
+    b.store.put(WRAPPED, Account { owner: TOKEN, lamports: SOL, data: move mint, executable: false })
+
+    let (purse, steps) = wrapping(who(1), 2 * SOL)
+    let wrap_raw = draft(who(1), steps, who(99))
+    let sim_inner = b.simulate(wrap_raw, true)
+    assert sim_inner.sure && sim_inner.refusal is .None && sim_inner.units > 0 && sim_inner.logs.len() > 0
+    assert sim_inner.inner.len() > 0 && sim_inner.inner[0].parent_ix == 0
+    assert sim_inner.missing.is_empty() && sim_inner.stale.is_empty()
+    assert b.store.balance(who(1)) == 10 * SOL && !b.store.knows(purse)
+
+    let sim_no_inner = b.simulate(wrap_raw, false)
+    assert sim_no_inner.sure && sim_no_inner.refusal is .None && sim_no_inner.inner.is_empty()
+
+    // Durable nonce simulation must never advance the nonce in Store (neither on success nor on failure).
+    let nonce_key = who(8)
+    assert went(b.run(draft(who(1), nonce_steps(nonce_key), who(99))))
+    let bal_before = b.store.balance(who(1))
+    b.enter(101, 1_700_000_000, who(201))
+    let sim_nonce_ok = b.simulate(draft(who(1), [advancing(nonce_key)], durable(who(200))), false)
+    assert sim_nonce_ok.sure && sim_nonce_ok.refusal is .None
+    let .Some(after_ok) = b.store.account(nonce_key) else { assert false; return }
+    assert key_at(after_ok.data, 40) == durable(who(200)) && b.store.balance(who(1)) == bal_before
+
+    let sim_nonce_fail = b.simulate(draft(who(1), [advancing(nonce_key), sending(who(1), who(2), 100 * SOL)], durable(who(200))), false)
+    assert sim_nonce_fail.sure && sim_nonce_fail.refusal is .Some(.Instruction { index: 1, .. })
+    let .Some(after_fail) = b.store.account(nonce_key) else { assert false; return }
+    assert key_at(after_fail.data, 40) == durable(who(200)) && b.store.balance(who(1)) == bal_before
+}
+
+test "Bank.simulate and strict Bank.run never inject RICHES for 0-lamport fee payers" {
+    let b = small_bank()
+    let broke_known = who(50)
+    b.store.put_empty_at(broke_known, 100)
+    let raw_known = draft(broke_known, [sending(broke_known, who(2), SOL)], who(99))
+    let sim_known = b.simulate(raw_known, false)
+    assert sim_known.sure && sim_known.refusal == .Some(NO_PAYER)
+    assert sim_known.missing.is_empty() && sim_known.stale.is_empty()
+    assert b.store.balance(broke_known) == 0 && b.store.balance(who(2)) == 10 * SOL
+
+    let broke_unknown = who(51)
+    let raw_unknown = draft(broke_unknown, [sending(broke_unknown, who(2), SOL)], who(99))
+    let sim_unknown = b.simulate(raw_unknown, false)
+    assert !sim_unknown.sure && sim_unknown.refusal == .Some(NO_PAYER)
+    assert holds(sim_unknown.missing, broke_unknown) && !b.store.knows(broke_unknown)
+
+    // Strict Bank.run (generous == false) also rejects 0-lamport payers without injecting RICHES.
+    b.generous = false
+    let o = b.run(raw_known)
+    assert o.refusal == .Some(NO_PAYER) && b.store.balance(broke_known) == 0 && b.store.balance(who(2)) == 10 * SOL
+}
+
+test "Bank.simulate reports sure == false with stale and missing keys, while allowing read-only guards on success" {
+    let b = small_bank()
+    // Spoiled account -> sure == false with key in stale.
+    b.store.spoil(who(2))
+    let sim_stale = b.simulate(draft(who(1), [sending(who(1), who(2), SOL)], who(99)), false)
+    assert !sim_stale.sure && sim_stale.refusal is .None
+    assert holds(sim_stale.stale, who(2)) && sim_stale.missing.is_empty()
+    assert b.store.balance(who(1)) == 10 * SOL && b.store.balance(who(2)) == 10 * SOL
+    b.store.fresh(who(2))
+
+    // Missing ALT -> sure == false with table in missing.
+    let sim_alt = b.simulate(lent(who(30), 1), false)
+    assert !sim_alt.sure && sim_alt.refusal == .Some(.Unknown)
+    assert holds(sim_alt.missing, who(30))
+
+    // Missing invoked program -> sure == false with program in missing.
+    let missing_prog = who(77)
+    let sim_prog = b.simulate(draft(who(1), [Step { program: missing_prog, accounts: [(who(1), true, true)], data: [1] }], who(99)), false)
+    assert !sim_prog.sure && sim_prog.refusal == .Some(NOT_A_PROGRAM)
+    assert holds(sim_prog.missing, missing_prog)
+
+    // Read-only unknown guard account (e.g. jitodontfront) on a succeeding tx stays sure == true.
+    let guard = who(88)
+    let xfer = sending(who(1), who(2), SOL)
+    xfer.accounts.push((guard, false, false))
+    let sim_guard = b.simulate(draft(who(1), [xfer], who(99)), false)
+    assert sim_guard.sure && sim_guard.refusal is .None && sim_guard.missing.is_empty() && sim_guard.stale.is_empty()
+}
+
+test "Store provenance tracks guessed state, write-through put_at/put_empty_at, and prevents RICHES leaks" {
+    let s = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
+    s.slot = 200
+    let k = who(60)
+    assert !s.knows(k) && !s.sure(k) && !s.is_stale(k) && !s.is_guessed(k)
+
+    s.put(k, Account { owner: SYSTEM, lamports: 5 * SOL, data: [], executable: false })
+    assert s.sure(k) && !s.is_stale(k) && !s.is_guessed(k)
+
+    s.mark_guessed(k)
+    assert s.knows(k) && !s.sure(k) && s.is_stale(k) && s.is_guessed(k)
+
+    s.fresh(k)
+    assert s.sure(k) && !s.is_stale(k) && !s.is_guessed(k)
+
+    // put_at clears guessed/stale, sets changed slot, and preserves FOREVER pin.
+    s.pin(k)
+    s.spoil(k)
+    s.mark_guessed(k)
+    assert !s.sure(k)
+    s.put_at(k, Account { owner: SYSTEM, lamports: 9 * SOL, data: [1, 2, 3], executable: false }, 250)
+    assert s.sure(k) && !s.is_stale(k) && !s.is_guessed(k)
+    assert s.balance(k) == 9 * SOL && s.changed(k) == 250
+    let place = s.place(k)
+    assert place != NO_PLACE && s.kept[place].used == FOREVER
+
+    // put_empty_at records an authoritative empty account at slot.
+    let empty_k = who(61)
+    s.put_empty_at(empty_k, 255)
+    assert s.knows(empty_k) && s.sure(empty_k) && !s.is_stale(empty_k) && !s.is_guessed(empty_k)
+    assert s.balance(empty_k) == 0 && s.owner(empty_k) is .None && s.changed(empty_k) == 255
+
+    // Run.settle marks RICHES-injected payer as guessed so it never reports sure == true.
+    let b = small_bank()
+    let o = b.run(draft(who(5), [sending(who(5), who(6), 3 * SOL)], who(99)))
+    assert went(o)
+    assert b.store.is_guessed(who(5)) && b.store.is_stale(who(5)) && !b.store.sure(who(5))
+    assert b.store.is_guessed(who(6)) && !b.store.sure(who(6))
+    // Simulating with a guessed payer reports sure == false and lists payer in stale.
+    let sim_guessed = b.simulate(draft(who(5), [sending(who(5), who(2), SOL)], who(99)), false)
+    assert !sim_guessed.sure && holds(sim_guessed.stale, who(5))
+    // Authoritative write-through seed clears guessed provenance.
+    b.store.put_at(who(5), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false }, 105)
+    assert b.store.sure(who(5)) && !b.store.is_guessed(who(5))
+    let sim_fixed = b.simulate(draft(who(5), [sending(who(5), who(2), SOL)], who(99)), false)
+    assert sim_fixed.sure && sim_fixed.refusal is .None && sim_fixed.stale.is_empty()
+}

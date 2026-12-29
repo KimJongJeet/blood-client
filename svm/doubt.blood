@@ -29,6 +29,9 @@ priv const WISH_NONE: u64 = 20_000
 priv const LACKS_MOST: u64 = 4_000
 priv const LACKS_ONCE: u64 = 30
 priv const LACK_OLD: u64 = 400
+/// High-priority queue of accounts requested by RPC misses, hydrated on the very next ask.
+priv const RPC_LACKS_MOST: u64 = 256
+priv const RPC_LACKS_ONCE: u64 = 40
 /// How many programs go into one question: one can be 10 MB (14 MB in base64).
 priv const HOMES_ONCE: u64 = 1
 priv const HOMES_MOST: u64 = 2_000
@@ -78,6 +81,8 @@ pub struct Doubts {
     none: std.SecureMap<Key, u64>
     /// Accounts that transactions needed and that we do not know, or not as they are now. Where each stands in that list, `NO_PLACE` if it is asked for.
     lacks: Vec<Missing>
+    /// High-priority accounts requested by RPC queries; hydrated ahead of regular lacks on the next ask.
+    rpc_lacks: Vec<Key> = []
     known: std.SecureMap<Key, u64>
     /// The code of programs fetched in the background once we are ready.
     homes: Vec<Key>
@@ -105,7 +110,7 @@ pub struct Doubts {
 
 pub fn Doubts.new(secret: std.crypto.SipKey) -> Doubts {
     Doubts {
-        unsure: [], wishes: [], none: std.SecureMap.with_key(secret), lacks: [], known: std.SecureMap.with_key(secret), homes: [], venue_homes: [], core: [], first: [], early: 0, ready: true, letters: [],
+        unsure: [], wishes: [], none: std.SecureMap.with_key(secret), lacks: [], rpc_lacks: [], known: std.SecureMap.with_key(secret), homes: [], venue_homes: [], core: [], first: [], early: 0, ready: true, letters: [],
         slot: 0, number: 0, out: false, coins: [], read: 0, mended: 0, adopted: 0, right: 0, wrong: 0,
     }
 }
@@ -118,7 +123,7 @@ priv const PUMP_FEES: Key = key("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ")
 priv const MEMO_V2: Key = key("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
 
 priv fn Key.is_core(k: Key) -> bool {
-    k == PUMP || k == POOLS || k == PUMP_FEES || k == MAYHEM || k == TOKEN || k == TOKEN_2022 || k == METAPLEX || k == MEMO_V2 || k == LOOKUP_TABLE
+    k == PUMP || k == POOLS || k == PUMP_FEES || k == MAYHEM || k == BLOOD_AMM || k == TOKEN || k == TOKEN_2022 || k == METAPLEX || k == MEMO_V2 || k == LOOKUP_TABLE
 }
 
 pub fn Account.is_curve(a: Account) -> bool { a.owner == PUMP && a.data.len() >= 81 && std.bytes.load_u64_le(a.data, 0) == CURVE_MARK }
@@ -177,7 +182,7 @@ pub fn Live.doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [
     for i in 0..keys.len() {
         let one = keys[i]
         if one == PUMP { pumps = true }
-        if writes[i] { l.bank.store.spoil(one) }
+        if writes[i] && !one.reserved() { l.bank.store.spoil(one) }
         let place = l.market.spots.get_cloned(one) ?? (l.market.index.get_cloned(one) ?? NO_PLACE)
         if place != NO_PLACE {
             l.market.coins[place].moved = l.market.slot
@@ -253,6 +258,48 @@ pub fn Live.lack(mut l: Live, one: Key) {
     l.doubts.lacks.push(Missing { key: one, times: 1, slot })
 }
 
+/// High-priority hydration request triggered by an RPC miss; picked ahead of regular lacks on the next ask.
+pub fn Live.rpc_lack(mut l: Live, one: Key) {
+    if one == INSTRUCTIONS || one.native() || one.reserved() || l.bank.store.sure(one) { return }
+    if l.doubts.known.get_cloned(one) is .Some(place) {
+        if place == NO_PLACE { return }
+    }
+    if !holds(l.doubts.rpc_lacks, one) && l.doubts.rpc_lacks.len() < RPC_LACKS_MOST {
+        l.doubts.rpc_lacks.push(one)
+    }
+    l.lack(one)
+}
+
+/// Removes `one` from `l.doubts.lacks` if present, preserving the `known[lacks[i].key] == i` invariant.
+priv fn Live.drop_lack(mut l: Live, one: Key) {
+    let .Some(place) = l.doubts.known.get_cloned(one) else { return }
+    if place >= l.doubts.lacks.len() || l.doubts.lacks[place].key != one { return }
+    let last = l.doubts.lacks.len() - 1
+    if place != last {
+        l.doubts.lacks[place] = l.doubts.lacks[last]
+        l.doubts.known.insert(l.doubts.lacks[place].key, place)
+    }
+    let _ = l.doubts.lacks.try_pop()
+}
+
+/// Pops up to `most` high-priority RPC-requested accounts in FIFO order and marks them in-flight.
+pub fn Live.pick_rpc_lacks(mut l: Live, most: u64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    while out.len() < most && l.doubts.rpc_lacks.len() > 0 {
+        let .Some(one) = taken(mut l.doubts.rpc_lacks, 0) else { break }
+        if l.doubts.known.get_cloned(one) == .Some(NO_PLACE) { continue }
+        l.drop_lack(one)
+        if l.bank.store.sure(one) {
+            let _ = l.doubts.known.remove(one)
+            continue
+        }
+        if holds(out, one) { continue }
+        l.doubts.known.insert(one, NO_PLACE)
+        out.push(one)
+    }
+    out
+}
+
 /// Takes the accounts off the list that were needed most, and of those the ones that were needed last.
 pub fn Live.pick_lacks(mut l: Live, most: u64) -> Vec<Key> {
     let out: Vec<Key> = []
@@ -311,7 +358,7 @@ priv fn Live.is_venue_home(l: Live, one: Key) -> bool {
 /// Lightweight failure handler for venue-only transactions (Raydium v4, CPMM, Meteora DAMM v2).
 /// Never populates `unsure`, and caps venue-driven `lacks` at 1,000 entries (at most 2 accounts per failed tx).
 pub fn Live.venue_doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool]) {
-    for i in 0..keys.len() { if writes[i] { l.bank.store.spoil(keys[i]) } }
+    for i in 0..keys.len() { if writes[i] && !keys[i].reserved() { l.bank.store.spoil(keys[i]) } }
     if l.doubts.lacks.len() >= 1_000 { return }
     let added: u64 = 0
     // First prioritize direct pool accounts from top-level Raydium/Meteora swap instructions.
@@ -404,12 +451,14 @@ pub fn Live.ask(mut l: Live) -> Option<Ask> {
         return .Some(l.sent(move code, move coins, 0))
     }
     // The code of a program may be large. It never changes from one slot to the next, so it goes by itself.
-    if l.doubts.homes.len() > 0 && number % 3 == 0 {
+    if l.doubts.homes.len() > 0 && number % 3 == 0 && l.doubts.rpc_lacks.len() == 0 {
         let code: Vec<Key> = []
         while code.len() < HOMES_ONCE { match l.doubts.homes.try_pop() { .Some(home) => code.push(home), .None => break } }
         return .Some(l.sent(move code, move coins, 0))
     }
-    let keys = l.pick_lacks(LACKS_ONCE)
+    let keys = l.pick_rpc_lacks(RPC_LACKS_ONCE)
+    let room = if keys.len() < ASK_MOST { less(LACKS_ONCE, ASK_MOST - keys.len()) } else { 0 }
+    for one in l.pick_lacks(room) { if !holds(keys, one) { keys.push(one) } }
     let once: u64 = 0
     for i in 0..l.doubts.wishes.len() {
         if l.doubts.wishes[i].asked > 0 || once == WISHES_ONCE { continue }
@@ -449,9 +498,9 @@ pub fn Live.ask(mut l: Live) -> Option<Ask> {
     .Some(l.sent(move keys, move coins, slot + 1))
 }
 
-/// Whether there is a coin to look into that is not part of a question already.
+/// Whether there is an RPC miss, venue program, or coin to look into that is not part of a question already.
 priv fn Live.urgent(l: Live) -> bool {
-    if l.doubts.venue_homes.len() > 0 { return true }
+    if l.doubts.rpc_lacks.len() > 0 || l.doubts.venue_homes.len() > 0 { return true }
     for one in l.doubts.unsure { if one.asked == 0 { return true } }
     for one in l.doubts.wishes { if one.asked == 0 { return true } }
     false
@@ -630,13 +679,21 @@ priv fn Live.take_doubts(mut l: Live, mint: Key, slot: u64) -> Vec<Doubt> {
     now
 }
 
-/// Puts what the server knows into the store, but for what has changed here since, and tells the market whose balances that changes.
+/// Puts what the server knows into the store, replaying recent ring deltas when an answer is older than tip,
+/// and tells the market whose balances that changes.
 priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
     let holdings: Vec<Holding> = []
     let venue_pools: Vec<Key> = []
+    let replay_keys: Vec<Key> = []
+    let can_replay = slot < l.market.slot && l.replay_covers(slot)
     for i in 0..answer.keys.len() {
         let one = answer.keys[i]
-        if l.bank.store.changed(one) > slot { continue }
+        if l.bank.store.changed(one) > slot {
+            if l.bank.store.sure(one) || !can_replay {
+                l.unmark(one)
+                continue
+            }
+        }
         let was = l.bank.store.account(one)
         let is = std.mem.take(mut answer.accounts[i])
         let before: Option<(Key, Key, u64)> = match was { .Some(a) => read_holding(a.owner, a.data), .None => .None }
@@ -674,14 +731,17 @@ priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
                         }
                     }
                 }
-                l.bank.store.put(one, move a)
+                l.bank.store.put_at(one, move a, slot)
             },
-            // Nobody has made it so far. That is worth knowing, too.
-            .None => l.bank.store.put(one, Account { owner: SYSTEM, lamports: 0, data: [], executable: false }),
+            // Nobody has made it so far. Record authoritatively at `slot` so RPC returns `"account": null` with `sure: true`.
+            .None => l.bank.store.put_empty_at(one, slot),
         }
-        l.bank.store.fresh(one)
         l.unmark(one)
         if !l.doubts.ready || l.is_venue_home(one) { l.bank.store.pin(one) }
+        if l.doubts.ready && slot < l.market.slot && !holds(replay_keys, one) { replay_keys.push(one) }
+    }
+    if replay_keys.len() > 0 && slot < l.market.slot {
+        l.replay_recent(slot, replay_keys)
     }
     l.market.hold(holdings)
     for pool in venue_pools { l.market.sync_venue_pool(l.bank.store, pool) }

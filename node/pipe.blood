@@ -1,8 +1,9 @@
 /// The pipe to the program that runs the transactions (`svm live`), on the same machine. It gets every block that the
 /// network has built on, and the questions of visitors that only it can answer. What it says to them comes back the same way.
 ///
-/// Whatever goes through the pipe begins with its own length, four bytes. To the program: 1 and a block, or 2, the number of a
-/// question and the path that was asked for. From it: the number of the question, 1 if it found something, and the page.
+/// Whatever goes through the pipe begins with its own length, four bytes. To the program: 1 and a block, 2 with the number of a
+/// question and the path, or 3 with the number of a question, the path length, the path, and the body. From it: the number of the
+/// question, 1 if it found something, and the page.
 namespace bloodclient
 
 /// So many bytes may wait for the program. If it falls behind further, it is cut off and begins anew.
@@ -10,7 +11,7 @@ priv const WAITING_MAX: u64 = 100_000_000
 
 /// The shortest and the longest thing it may say.
 priv const SAID_MIN: u64 = 9
-priv const SAID_MAX: u64 = 8_000_000
+priv const SAID_MAX: u64 = 16_000_000
 
 pub struct Pipe {
     /// Whether somebody is at the other end.
@@ -75,6 +76,24 @@ pub fn Pipe.ask(mut n: Pipe, path: [u8]) -> Option<u64> {
     out.push_byte(2)
     out.push_u64_le(n.asked)
     out.push_bytes(path)
+    n.push(move out)
+    .Some(n.asked)
+}
+
+/// Sends a POST request with `path` and `body` over the pipe (frame type 3).
+/// Returns the question number, or `None` if the pipe is closed, full, or `path` exceeds 65,535 bytes.
+pub fn Pipe.post(mut n: Pipe, path: [u8], body: [u8]) -> Option<u64> {
+    if !n.open || n.is_full() || path.len() > 65_535 { return .None }
+    let payload_len = 11 + path.len() + body.len()
+    if payload_len > 0xffff_ffff { return .None }
+    n.asked += 1
+    let out = std.bytes.Bytes.with_capacity(4 + payload_len)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_byte(3)
+    out.push_u64_le(n.asked)
+    out.push_u16_le(path.len().to_u16())
+    out.push_bytes(path)
+    out.push_bytes(body)
     n.push(move out)
     .Some(n.asked)
 }

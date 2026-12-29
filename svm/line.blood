@@ -13,6 +13,37 @@ priv const LINE_TAKE: u64 = 262_144
 priv const SAVE_EVERY_NS: u64 = 60_000_000_000
 /// Per-block execution budget cap (40ms) for external AMM venue transactions so pump.fun/PumpSwap are never starved.
 priv const VENUE_PATIENCE: u64 = 40_000_000
+/// Blood AMM program on Solana mainnet (watched and kept live in Store for zero-RPC swaps & simulation).
+pub const BLOOD_AMM: Key = key("PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm")
+/// Bounded 16-slot replay ring limits so recently seeded accounts catch up cleanly without exceeding 12 MB RAM.
+priv const REPLAY_RING_SLOTS: u64 = 16
+priv const REPLAY_RING_MAX_BYTES: u64 = 12_000_000
+/// Maximum wall-clock nanoseconds spent in a single replay catch-up call.
+priv const REPLAY_PATIENCE_NS: u64 = 25_000_000
+/// Minimum slots between retries if a 1-shot `getEpochInfo` anchor request fails.
+priv const EPOCH_RETRY_SLOTS: u64 = 32
+/// Maximum number of accounts queued from a single `POST /market/rpc/accounts` batch for read-through hydration.
+priv const RPC_BATCH_HYDRATE_MAX: u64 = 100
+
+/// Raw non-vote transactions retained for one recent block in the 16-slot replay ring.
+priv struct ReplaySlot {
+    slot: u64
+    parent: u64
+    time: u64
+    parent_hash: Key
+    bytes: u64
+    txs: Vec<Vec<u8>>
+}
+
+/// Snapshot of a non-target Store entry already at or ahead of a replay slot so replay never double-applies it.
+priv struct SavedKept {
+    key: Key
+    account: Account
+    used: u64
+    changed: u64
+    stale: bool
+    guessed: bool
+}
 
 /// How it stands, for the page about itself.
 priv struct LineCount {
@@ -38,16 +69,28 @@ pub struct Live {
     before: Key
     /// What we could not run (`doubt.blood`).
     doubts: Doubts
+    /// True chain block height and total transaction count anchored once via `getEpochInfo`.
+    block_height: u64 = 0
+    tx_total: u64 = 0
+    epoch_anchored: bool = false
+    epoch_anchor_slot: u64 = 0
+    epoch_asking: bool = false
+    epoch_ask_slot: u64 = 0
+    /// Contiguous 16-slot replay ring of recent non-vote transactions (`<= REPLAY_RING_MAX_BYTES`).
+    replay: Vec<ReplaySlot> = []
+    replay_bytes: u64 = 0
 }
 
 pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed } {
     let store = Store.new(secret)
     let sown = world.len() > 8 && std.bytes.eq(world[0..8], b"BLOODSVM")
     if sown { store.sow(world)? }
-    let watched: Vec<Key> = [PUMP, POOLS]
+    let watched: Vec<Key> = [PUMP, POOLS, BLOOD_AMM]
     let l = Live {
         bank: Bank.new(move store, move watched), market: Market.new(secret),
         count: LineCount { blocks: 0, seen: 0, ran: 0, passed: 0, doubted: 0, dark: 0, last_ns: 0, all_ns: 0, late_ms: 0 }, before: SYSTEM, doubts: Doubts.new(secret),
+        block_height: 0, tx_total: 0, epoch_anchored: false, epoch_anchor_slot: 0, epoch_asking: false, epoch_ask_slot: 0,
+        replay: [], replay_bytes: 0,
     }
     if !sown { l.begin(read_list(world)?) }
     l
@@ -58,6 +101,7 @@ pub fn Live.load_market(mut l: Live, bytes: [u8]) -> bool {
     let .Some(market) = Market.restore(bytes, l.market.secret) else { return false }
     market.fees = FeeOracle.new(l.market.secret)
     l.market = move market
+    l.epoch_anchored = false
     l.gap()
     true
 }
@@ -76,7 +120,7 @@ priv fn read_list(text: [u8]) -> Vec<Key> fails { BadSeed } {
     out
 }
 
-/// One thing out of the pipe: a block, or a question. What comes back goes to the node.
+/// One thing out of the pipe: a block, a GET query, or a POST query. What comes back goes to the node.
 pub fn Live.take(mut l: Live, frame: [u8]) -> Option<std.bytes.Bytes> {
     let r = std.bytes.Reader.new(frame)
     match r.u8()? {
@@ -87,21 +131,30 @@ pub fn Live.take(mut l: Live, frame: [u8]) -> Option<std.bytes.Bytes> {
             for mint in page_mints(path) { l.wish_for(mint) }
             if l.doubts.ready {
                 if rpc_hydrate_key(path) is .Some(addr) {
-                    if !l.bank.store.sure(addr) { l.lack(addr) }
+                    if !l.bank.store.sure(addr) { l.rpc_lack(addr) }
                 }
             }
             .Some(l.answer(number, path))
+        },
+        3 => {
+            let number = r.u64_le()?
+            let path_len = r.u16_le()?.to_u64()
+            let path_start = r.pos()
+            if path_start + path_len > frame.len() { return .None }
+            let path = frame[path_start..path_start + path_len]
+            let body = frame[path_start + path_len..frame.len()]
+            .Some(l.post(number, path, body))
         },
         _ => .None,
     }
 }
 
-priv fn Live.answer(l: Live, number: u64, path: [u8]) -> std.bytes.Bytes {
-    let page: Option<Vec<u8>> = if path.eq(b"/market/state") { .Some(l.state()) } else { l.market.page(l.bank.store, path) }
-    let out = std.bytes.Bytes.with_capacity(64)
+/// Packs a response into the standard pipe `Said` frame (`len[4 LE] + number[8 LE] + found[1] + json`).
+priv fn pack_said(number: u64, move page: Option<Vec<u8>>) -> std.bytes.Bytes {
     let body: Vec<u8> = []
     let found: u8 = 0
     if move page is .Some(text) { body = move text; found = 1 }
+    let out = std.bytes.Bytes.with_capacity(13 + body.len())
     out.push_u32_le((9 + body.len()).to_u32())
     out.push_u64_le(number)
     out.push_byte(found)
@@ -109,12 +162,298 @@ priv fn Live.answer(l: Live, number: u64, path: [u8]) -> std.bytes.Bytes {
     out
 }
 
+priv fn Live.answer(l: Live, number: u64, path: [u8]) -> std.bytes.Bytes {
+    let page: Option<Vec<u8>> = if path.eq(b"/market/state") {
+        .Some(l.state())
+    } else if path.eq(b"/market/rpc/epoch") {
+        .Some(page_rpc_epoch(l.market.slot, l.block_height, l.tx_total, l.epoch_anchored))
+    } else {
+        l.market.page(l.bank.store, path)
+    }
+    pack_said(number, move page)
+}
+
+priv fn line_is_key_sep(b: u8) -> bool {
+    b == '\n' || b == '\r' || b == ',' || b == ' ' || b == '\t' || b == '"' || b == '[' || b == ']' || b == '{' || b == '}' || b == ':'
+}
+
+/// Enqueues any missing or stale keys from a `POST /market/rpc/accounts` request body into high-priority `rpc_lacks`.
+priv fn Live.hydrate_rpc_batch(mut l: Live, body: [u8]) {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < body.len() && count < RPC_BATCH_HYDRATE_MAX {
+        while i < body.len() && line_is_key_sep(body[i]) { i += 1 }
+        if i >= body.len() { break }
+        let start = i
+        while i < body.len() && !line_is_key_sep(body[i]) { i += 1 }
+        if page_key(body[start..i]) is .Some(addr) {
+            if !l.bank.store.sure(addr) { l.rpc_lack(addr) }
+            count += 1
+        }
+    }
+}
+
+/// Whether a simulate path query string requests inner instructions (`inner=1` or `inner=true`).
+priv fn path_has_inner(path: [u8]) -> bool {
+    if path.eq(b"/market/rpc/simulate?inner=1") { return true }
+    let q: u64 = NO_PLACE
+    for i in 0..path.len() {
+        if path[i] == '?' { q = i + 1; break }
+    }
+    if q == NO_PLACE || q >= path.len() { return false }
+    let cur = q
+    while cur < path.len() {
+        let end = cur
+        while end < path.len() && path[end] != '&' { end += 1 }
+        let seg = path[cur..end]
+        if seg.eq(b"inner=1") || seg.eq(b"inner=true") { return true }
+        cur = end + 1
+    }
+    false
+}
+
+/// Handles Pipe Frame Type `3` (`POST /market/rpc/...`) requests.
+priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes.Bytes {
+    let page: Option<Vec<u8>> = if path.eq(b"/market/rpc/accounts") {
+        if l.doubts.ready { l.hydrate_rpc_batch(body) }
+        .Some(page_rpc_accounts_batch(l.bank.store, l.market.slot, body))
+    } else if path.eq(b"/market/rpc/statuses") {
+        .Some(page_rpc_statuses_batch(l.market, body))
+    } else if path.eq(b"/market/rpc/simulate") || path.starts_with(b"/market/rpc/simulate?") {
+        let want_inner = path_has_inner(path)
+        .Some(page_rpc_simulate(mut l.bank, l.market.slot, body, want_inner))
+    } else if path.eq(b"/market/rpc/seed") {
+        let (seed_slot, keys, json) = apply_rpc_seed(mut l.bank.store, body)
+        if keys.len() > 0 && seed_slot > 0 && seed_slot < l.market.slot {
+            l.replay_recent(seed_slot, keys)
+        }
+        .Some(move json)
+    } else {
+        .None
+    }
+    pack_said(number, move page)
+}
+
 /// How the program itself is doing.
 priv fn Live.state(l: Live) -> Vec<u8> {
     let c: view LineCount = l.count
     let d: view Doubts = l.doubts
-    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted}}"
+    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${l.block_height},\"epochAnchored\":${l.epoch_anchored}}"
     std.bytes.of_str(text)
+}
+
+/// Applies a confirmed `getEpochInfo` anchor `(info_slot, info_height, info_txs)` and rolls forward across
+/// any contiguous blocks already ingested in `l.market.explorer.blocks` above `info_slot`.
+pub fn Live.apply_epoch_anchor(mut l: Live, info_slot: u64, info_height: u64, info_txs: u64) {
+    if info_slot == 0 || info_height == 0 { return }
+    let delta_blocks: u64 = 0
+    let delta_txs: u64 = 0
+    if info_slot < l.market.slot {
+        let b_len = l.market.explorer.blocks.len()
+        if b_len > 0 {
+            let idx = exp_ring_newest(b_len, l.market.explorer.block_cursor, EXP_BLOCKS_FULL)
+            let expect = l.market.slot
+            for _ in 0..b_len {
+                let blk = l.market.explorer.blocks[idx]
+                if blk.slot <= info_slot { break }
+                if blk.slot == expect {
+                    delta_blocks += 1
+                    delta_txs += blk.tx_count.to_u64()
+                    expect = blk.parent
+                    if blk.parent <= info_slot { break }
+                }
+                idx = if idx == 0 { b_len - 1 } else { idx - 1 }
+            }
+        }
+    }
+    l.block_height = info_height + delta_blocks
+    l.tx_total = info_txs + delta_txs
+    l.epoch_anchor_slot = std.num.max(info_slot, l.market.slot)
+    l.epoch_anchored = true
+}
+
+/// Commits one block's non-vote transactions into the 16-slot replay ring, enforcing both slot and 12 MB byte caps.
+priv fn Live.push_replay_slot(mut l: Live, move ring_slot: ReplaySlot) {
+    l.replay_bytes += ring_slot.bytes
+    l.replay.push(move ring_slot)
+    while l.replay.len() > REPLAY_RING_SLOTS || (l.replay.len() > 1 && l.replay_bytes > REPLAY_RING_MAX_BYTES) {
+        l.replay_bytes -= less(l.replay_bytes, l.replay[0].bytes)
+        Vec.drop_front(mut l.replay, 1)
+    }
+}
+
+/// Whether the contiguous 16-slot replay ring covers every block strictly after `since_slot` up to tip.
+pub fn Live.replay_covers(l: Live, since_slot: u64) -> bool {
+    if l.replay.len() == 0 { return false }
+    since_slot >= l.replay[0].parent
+}
+
+priv fn set_clock_sysvar(mut store: Store, slot: u64, time: u64) {
+    let data: Vec<u8> = Vec.with_capacity_u8(40)
+    let start = time
+    if store.sysvar(CLOCK) is .Some(was) { if was.len() >= 16 { start = std.bytes.load_u64_le(was, 8) } }
+    let epoch = slot / 432_000
+    data.push_u64_le(slot)
+    data.push_u64_le(start)
+    data.push_u64_le(epoch)
+    data.push_u64_le(epoch + 1)
+    data.push_u64_le(time)
+    store.set_sysvar(CLOCK, data)
+}
+
+/// Checks if a raw transaction in the replay ring writes any non-reserved key in `targets`, resolving ALTs if needed.
+priv fn inspect_replay_tx(store: Store, raw: [u8], targets: [Key]) -> (bool, bool, Vec<Key>, Vec<bool>) {
+    let .Some(t) = read_transaction(raw) else { return (false, false, [], []) }
+    if t.keys.len() == 0 { return (false, false, [], []) }
+    if t.lendings.len() == 0 {
+        let hit = for i in 0..t.keys.len() {
+            if t.writable[i] && !t.keys[i].reserved() && holds(targets, t.keys[i]) { break true }
+        } else { false }
+        if !hit { return (false, false, [], []) }
+        return (true, false, move t.keys, move t.writable)
+    }
+    let (tx_keys, tx_writes) = (t.keys.clone(), t.writable.clone())
+    let blind = false
+    for one in t.lendings {
+        let stands = store.place(one.table)
+        if stands == NO_PLACE { blind = true; continue }
+        let table: view Account = store.kept[stands].account
+        for i in 0..one.writables + one.readables {
+            let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
+            let at = 56 + raw[place].to_u64() * 32
+            if at + 32 <= table.data.len() { tx_keys.push(key_at(table.data, at)); tx_writes.push(i < one.writables) } else { blind = true }
+        }
+    }
+    let hit = for i in 0..tx_keys.len() {
+        if tx_writes[i] && !tx_keys[i].reserved() && holds(targets, tx_keys[i]) { break true }
+    } else { false }
+    if !hit { return (false, false, [], []) }
+    (true, blind, move tx_keys, move tx_writes)
+}
+
+/// Replays transactions from the 16-slot replay ring with `slot > since_slot` that write any key in `keys`,
+/// updating ONLY `l.bank.store` (never double-counting `l.market`) so seeded accounts converge cleanly to tip.
+pub fn Live.replay_recent(mut l: Live, since_slot: u64, keys: [Key]) {
+    if keys.len() == 0 || l.replay.len() == 0 { return }
+    let first_idx: u64 = NO_PLACE
+    for si in 0..l.replay.len() {
+        if l.replay[si].slot > since_slot { first_idx = si; break }
+    }
+    if first_idx == NO_PLACE { return }
+
+    let saved_slot = l.bank.store.slot
+    let saved_spent = l.bank.spent
+    let saved_nonce = l.bank.nonce
+    let saved_clock: Option<Vec<u8>> = match l.bank.store.sysvar(CLOCK) {
+        .Some(data) => .Some(data.to_vec()),
+        .None => .None,
+    }
+    let start_ns = std.perf.now_ns()
+    let timed_out = false
+
+    for si in first_idx..l.replay.len() {
+        let blk_slot = l.replay[si].slot
+        let blk_time = l.replay[si].time
+        let blk_parent_hash = l.replay[si].parent_hash
+        l.bank.store.slot = blk_slot
+        l.bank.spent = 0
+        l.bank.nonce = durable(blk_parent_hash)
+        set_clock_sysvar(mut l.bank.store, blk_slot, blk_time)
+
+        let tx_len = l.replay[si].txs.len()
+        for ti in 0..tx_len {
+            let now_ns = std.perf.now_ns()
+            if now_ns >= start_ns && now_ns - start_ns >= REPLAY_PATIENCE_NS {
+                timed_out = true
+                break
+            }
+            let (touches_write, blind, tx_keys, tx_writes) = inspect_replay_tx(l.bank.store, l.replay[si].txs[ti], keys)
+            if !touches_write { continue }
+
+            let raw = l.replay[si].txs[ti].clone()
+            let .Some(t) = read_transaction(raw) else { continue }
+
+            let saved_non_targets: Vec<SavedKept> = []
+            for k_i in 0..tx_keys.len() {
+                let k = tx_keys[k_i]
+                if !tx_writes[k_i] || k.reserved() || holds(keys, k) { continue }
+                let p = l.bank.store.place(k)
+                if p != NO_PLACE && l.bank.store.kept[p].changed >= blk_slot {
+                    let entry: view Kept = l.bank.store.kept[p]
+                    saved_non_targets.push(SavedKept {
+                        key: k,
+                        account: entry.account.clone(),
+                        used: entry.used,
+                        changed: entry.changed,
+                        stale: entry.stale,
+                        guessed: entry.guessed,
+                    })
+                }
+            }
+
+            let applied = try_apply_native_fastpath(mut l.bank.store, t, raw, tx_keys, tx_writes, blind, blk_slot)
+            if !applied && !blind {
+                let o = l.bank.run(raw)
+                if o.refusal is .None {
+                    applied = true
+                    for k_i in 0..tx_keys.len() {
+                        let k = tx_keys[k_i]
+                        if tx_writes[k_i] && !k.reserved() && holds(keys, k) {
+                            let p = l.bank.store.place(k)
+                            if p != NO_PLACE && !l.bank.store.kept[p].guessed {
+                                l.bank.store.kept[p].stale = false
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !applied {
+                for k_i in 0..tx_keys.len() {
+                    let k = tx_keys[k_i]
+                    if tx_writes[k_i] && !k.reserved() && holds(keys, k) {
+                        l.bank.store.spoil(k)
+                    }
+                }
+            }
+
+            for sv in move saved_non_targets {
+                let sv_key = sv.key
+                let sv_used = sv.used
+                let sv_stale = sv.stale
+                let sv_guessed = sv.guessed
+                l.bank.store.put_at(sv_key, move sv.account, sv.changed)
+                let p = l.bank.store.place(sv_key)
+                if p != NO_PLACE {
+                    l.bank.store.kept[p].used = sv_used
+                    l.bank.store.kept[p].stale = sv_stale
+                    l.bank.store.kept[p].guessed = sv_guessed
+                }
+            }
+        }
+        if timed_out { break }
+    }
+
+    if timed_out {
+        for k in keys {
+            if !k.reserved() { l.bank.store.spoil(k) }
+        }
+    }
+
+    l.bank.store.slot = saved_slot
+    l.bank.spent = saved_spent
+    l.bank.nonce = saved_nonce
+    if saved_clock is .Some(clock_bytes) { l.bank.store.set_sysvar(CLOCK, clock_bytes) }
+}
+
+/// Whether every instruction in `t` invokes only the Solana Vote program.
+priv fn is_vote_only(t: Transaction, keys: [Key]) -> bool {
+    if t.orders.len() == 0 { return true }
+    for order in t.orders {
+        if order.program >= keys.len() { return false }
+        if keys[order.program] != VOTE { return false }
+    }
+    true
 }
 
 /// A block: its slot, the one it is built on, when it was made, how much later the node was done with it, its last hash, and its transactions.
@@ -132,17 +471,29 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     l.market.slot = slot
     l.market.now = made_ms / 1000
     if l.market.since == 0 { l.market.since = l.market.now }
-    if gap { l.gap() }
-    l.bank.enter(slot, made_ms / 1000, l.before)
+    if gap {
+        l.gap()
+        l.epoch_anchored = false
+        l.replay = []
+        l.replay_bytes = 0
+    }
+    let parent_hash = l.before
+    l.bank.enter(slot, made_ms / 1000, parent_hash)
     let tx_count = r.u32_le()?
+    if l.epoch_anchored && !gap && slot > l.epoch_anchor_slot {
+        l.block_height += 1
+        l.tx_total += tx_count.to_u64()
+    }
     let ran_before = l.count.ran
     let passed_before = l.count.passed
     let acc = ExpBlockAcc { births: 0, swaps: 0, fundings: 0, masked_count: 0 }
+    let ring_slot = ReplaySlot { slot, parent, time: made_ms / 1000, parent_hash, bytes: 0, txs: [] }
     for _ in 0..tx_count.to_u64() {
         let size = r.u16_le()?.to_u64()
-        l.step(r.take(size)?, mut acc)
+        l.step(r.take(size)?, mut acc, mut ring_slot)
     }
     l.before = last
+    l.push_replay_slot(move ring_slot)
     l.open_letters(slot)
     for quote in move std.mem.take(mut l.market.quotes) { l.wish_for(quote) }
     l.count.blocks += 1
@@ -180,15 +531,16 @@ priv fn Live.program_loaded(l: Live, prog: Key) -> bool {
     a.owner.loads()
 }
 
-/// Whether an account says that a transaction has to do with pump.fun / PumpSwap coins or lookup tables.
+/// Whether an account says that a transaction has to do with pump.fun / PumpSwap / Blood AMM coins or lookup tables.
 priv fn Live.cares_coin(l: Live, one: Key) -> bool {
-    if one == PUMP || one == LOOKUP_TABLE || l.market.spots.contains(one) { return true }
+    if one == PUMP || one == BLOOD_AMM || one == LOOKUP_TABLE || l.market.spots.contains(one) { return true }
     if l.market.index.get_cloned(one) is .Some(p) {
         if l.market.coins[p].curve != SYSTEM { return true }
     }
     let place = l.bank.store.place(one)
     if place == NO_PLACE { return false }
     let a: view Account = l.bank.store.kept[place].account
+    if a.owner == BLOOD_AMM { return true }
     if a.data.len() >= 165 && (a.owner == TOKEN || a.owner == TOKEN_2022) {
         if l.market.index.get_cloned(key_at(a.data, 0)) is .Some(p) {
             return l.market.coins[p].curve != SYSTEM
@@ -204,7 +556,7 @@ priv fn Live.cares_venue(l: Live, one: Key) -> bool {
 }
 
 /// A transaction. Most have nothing to do with coins.
-priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc) {
+priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: ReplaySlot) {
     l.count.seen += 1
     let .Some(t) = read_transaction(raw) else { return }
     if t.keys.len() == 0 { return }
@@ -223,6 +575,10 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc) {
         }
     }
     if blind { l.count.dark += 1 }
+    if !is_vote_only(t, keys) && ring_slot.bytes + raw.len() <= REPLAY_RING_MAX_BYTES {
+        ring_slot.bytes += raw.len()
+        ring_slot.txs.push(raw.to_vec())
+    }
     let key_cap = if blind { t.own } else { keys.len() }
     let fund_len_before = l.market.funders.ring.len()
     let fund_cur_before = l.market.funders.cursor
@@ -240,8 +596,10 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc) {
     }
     let run_it = want_coin || (want_venue && !blind && l.bank.spent < VENUE_PATIENCE)
     if !run_it {
-        if !l.try_apply_sol_transfer(t, raw, keys, writes, blind) {
-            for i in 0..keys.len() { if writes[i] { l.bank.store.spoil(keys[i]) } }
+        if !try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
+            for i in 0..keys.len() {
+                if writes[i] && !keys[i].reserved() { l.bank.store.spoil(keys[i]) }
+            }
         }
         return
     }
@@ -270,10 +628,27 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc) {
     l.market.exp_record_step_tx(t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
 }
 
-/// Hands the clerk the next question, and takes what he brings.
+/// Hands the clerk the next question, takes what he brings, and anchors `blockHeight`/`transactionCount` once on boot or after any gap.
 priv fn Live.see_clerk(mut l: Live, clerk: Clerk) {
     while true {
         match clerk.answers.try_recv() { .Ok(answer) => l.answered(move answer), .Err(_) => break }
+    }
+    while clerk.take_epoch() is .Some(reply) {
+        l.epoch_asking = false
+        if reply is .Some((info_slot, info_height, info_txs)) {
+            l.apply_epoch_anchor(info_slot, info_height, info_txs)
+        }
+    }
+    if !l.epoch_anchored && l.market.slot > 0 {
+        if l.epoch_asking && l.market.slot >= l.epoch_ask_slot + ASK_LOST {
+            l.epoch_asking = false
+        }
+        if !l.epoch_asking && (l.epoch_ask_slot == 0 || l.market.slot >= l.epoch_ask_slot + EPOCH_RETRY_SLOTS) {
+            if clerk.ask_epoch() {
+                l.epoch_asking = true
+                l.epoch_ask_slot = l.market.slot
+            }
+        }
     }
     while l.ask() is .Some(ask) {
         let keys = ask.keys.clone()

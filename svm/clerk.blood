@@ -12,13 +12,25 @@ pub struct Ask { keys: Vec<Key>, least: u64 }
 pub struct Answer { slot: u64, keys: Vec<Key>, accounts: Vec<Option<Account>> }
 
 /// Our end of the line to the clerk.
-pub linear struct Clerk { asks: std.sync.Sink<Ask>, answers: std.sync.Channel<Answer>, thread: std.sys.Thread<()> }
+pub linear struct Clerk {
+    asks: std.sync.Sink<Ask>
+    answers: std.sync.Channel<Answer>
+    epochs: std.sync.Channel<Option<(u64, u64, u64)>>
+    thread: std.sys.Thread<()>
+}
 
-priv linear struct ClerkDesk { url: str, asks: std.sync.Channel<Ask>, answers: std.sync.Sink<Answer> }
+priv linear struct ClerkDesk {
+    url: str
+    asks: std.sync.Channel<Ask>
+    answers: std.sync.Sink<Answer>
+    epochs: std.sync.Sink<Option<(u64, u64, u64)>>
+}
 
 /// The longest answer that is taken: a program may have ten megabytes, and they come as text.
 priv const REPLY_MOST: u64 = 96 * 1024 * 1024
 priv const REPLY_MS: u64 = 60_000
+priv const EPOCH_REPLY_MOST: u64 = 65_536
+priv const EPOCH_REPLY_MS: u64 = 10_000
 /// How many questions wait for the clerk, and how many answers for us.
 priv const CLERK_LINE: u64 = 8
 
@@ -27,20 +39,26 @@ priv const CLERK_LINE: u64 = 8
 @derive(std.Json) priv struct RpcValue { context: RpcSlot, value: Vec<Option<RpcAccount>> }
 @derive(std.Json) priv struct RpcReply { result: Option<RpcValue> = .None }
 
+@derive(Copy, std.Json) priv struct RpcEpochInfo { absoluteSlot: u64, blockHeight: u64, transactionCount: Option<u64> = .None }
+@derive(Copy, std.Json) priv struct RpcEpochReply { result: Option<RpcEpochInfo> = .None }
+
 /// Hires a clerk who asks the server at `url`. That address has a secret in it: it is never printed.
 pub fn hire(url: str) -> Clerk needs { std.sys.Threads, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { std.sys.IoError } {
     let asks = std.sync.Channel.new<Ask>(CLERK_LINE)
     let answers = std.sync.Channel.new<Answer>(CLERK_LINE)
-    let (to_clerk, to_us) = (asks.sink(), answers.sink())
-    match std.sys.Thread.spawn(ClerkDesk { url: url.clone(), asks: move asks, answers: move to_us }, std.sys.Thread.Options {}, { move desk => clerk_works(move desk) }) {
-        .Ok(thread) => Clerk { asks: move to_clerk, answers: move answers, thread: move thread },
+    let epochs = std.sync.Channel.new<Option<(u64, u64, u64)>>(2)
+    let (to_clerk, to_us, to_epochs) = (asks.sink(), answers.sink(), epochs.sink())
+    match std.sys.Thread.spawn(ClerkDesk { url: url.clone(), asks: move asks, answers: move to_us, epochs: move to_epochs }, std.sys.Thread.Options {}, { move desk => clerk_works(move desk) }) {
+        .Ok(thread) => Clerk { asks: move to_clerk, answers: move answers, epochs: move epochs, thread: move thread },
         .Err(refused) => {
             let std.sys.Thread.SpawnError { arg, error } = move refused
-            let ClerkDesk { url: _, asks: line, answers: back } = move arg
+            let ClerkDesk { url: _, asks: line, answers: back, epochs: ep_back } = move arg
             std.sync.Channel.release(move line)
             std.sync.Sink.release(move back)
+            std.sync.Sink.release(move ep_back)
             std.sync.Sink.release(move to_clerk)
             std.sync.Channel.release(move answers)
+            std.sync.Channel.release(move epochs)
             fail error
         },
     }
@@ -48,23 +66,48 @@ pub fn hire(url: str) -> Clerk needs { std.sys.Threads, std.sys.Net, std.sys.Clo
 
 /// Lets the clerk go when he is done with what he is at.
 pub fn Clerk.dismiss(move c: Clerk) {
-    let Clerk { asks, answers, thread } = move c
+    let Clerk { asks, answers, epochs, thread } = move c
     std.sync.Sink.release(move asks)
     std.sync.Channel.close(answers)
+    std.sync.Channel.close(epochs)
     std.sys.Thread.join(move thread)
     std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move epochs)
+}
+
+/// Queues a non-blocking 1-shot `getEpochInfo` request on the clerk thread.
+pub fn Clerk.ask_epoch(c: Clerk) -> bool {
+    c.asks.try_send(Ask { keys: [], least: 0 }) is .Ok(_)
+}
+
+/// Polls for a completed `getEpochInfo` reply without blocking (`.None` while still in flight).
+pub fn Clerk.take_epoch(c: Clerk) -> Option<Option<(u64, u64, u64)>> {
+    match c.epochs.try_recv() {
+        .Ok(info) => .Some(info),
+        .Err(_) => .None,
+    }
+}
+
+/// 1-shot `getEpochInfo` fetch returning `(slot, block_height, tx_count)` via the clerk's primary + public failover.
+pub fn Clerk.epoch_info(c: Clerk) -> Option<(u64, u64, u64)> {
+    if c.asks.send(Ask { keys: [], least: 0 }) is .Err(_) { return .None }
+    match (try c.epochs.recv()) {
+        .Ok(info) => info,
+        .Err(_) => .None,
+    }
 }
 
 /// Public Solana mainnet fallbacks used automatically when the configured primary `RPC_URL` is unreachable or returns 401/403/429.
 priv const FALLBACK_RPC_1: str = "https://solana-rpc.publicnode.com"
 priv const FALLBACK_RPC_2: str = "https://api.mainnet-beta.solana.com"
-/// How many consecutive primary failures trigger a temporary cooldown before retrying the primary URL.
+/// How many consecutive primary failures trigger a cooldown before retrying the primary URL.
 priv const PRIMARY_FAIL_LIMIT: u64 = 3
-priv const PRIMARY_COOLDOWN_ASKS: u64 = 60
+/// Cooldown duration (in asks) after consecutive failures or HTTP 401/403 auth rejection on primary RPC.
+priv const PRIMARY_COOLDOWN_ASKS: u64 = 300
 
 /// Answers one question after the other, until nobody can ask any more.
 priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let ClerkDesk { url, asks, answers } = move desk
+    let ClerkDesk { url, asks, answers, epochs } = move desk
     let local = url.starts_with("http://127.0.0.1:")
     let primary_fails: u64 = 0
     let cooldown: u64 = 0
@@ -72,28 +115,67 @@ priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, st
         while true {
             match (try asks.recv()) {
                 .Ok(ask) => {
+                    if ask.keys.len() == 0 {
+                        let info: Option<(u64, u64, u64)> = .None
+                        if local {
+                            let (res, _) = fetch_epoch_info(url)
+                            info = res
+                        } else {
+                            let try_primary = url.len() > 0 && cooldown == 0
+                            if cooldown > 0 { cooldown -= 1 }
+                            if try_primary {
+                                let (res, auth_denied) = fetch_epoch_info(url)
+                                if res is .Some(_) {
+                                    primary_fails = 0
+                                    info = res
+                                } else if auth_denied {
+                                    primary_fails = PRIMARY_FAIL_LIMIT
+                                    cooldown = PRIMARY_COOLDOWN_ASKS
+                                } else {
+                                    primary_fails += 1
+                                    if primary_fails >= PRIMARY_FAIL_LIMIT { cooldown = PRIMARY_COOLDOWN_ASKS }
+                                }
+                            }
+                            if info is .None {
+                                let (res1, _) = fetch_epoch_info(FALLBACK_RPC_1)
+                                if res1 is .Some(_) {
+                                    info = res1
+                                } else {
+                                    let (res2, _) = fetch_epoch_info(FALLBACK_RPC_2)
+                                    info = res2
+                                }
+                            }
+                        }
+                        let _ = epochs.send(move info)
+                        continue
+                    }
                     let out = Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
                     if local {
-                        out = fetch_accounts(url, ask, true)
+                        let (res, _) = fetch_accounts(url, ask, true)
+                        out = move res
                     } else {
-                        let try_primary = cooldown == 0
+                        let try_primary = url.len() > 0 && cooldown == 0
                         if cooldown > 0 { cooldown -= 1 }
                         if try_primary {
-                            let res = fetch_accounts(url, ask, true)
+                            let (res, auth_denied) = fetch_accounts(url, ask, true)
                             if res.slot > 0 {
                                 primary_fails = 0
                                 out = move res
+                            } else if auth_denied {
+                                primary_fails = PRIMARY_FAIL_LIMIT
+                                cooldown = PRIMARY_COOLDOWN_ASKS
                             } else {
                                 primary_fails += 1
                                 if primary_fails >= PRIMARY_FAIL_LIMIT { cooldown = PRIMARY_COOLDOWN_ASKS }
                             }
                         }
                         if out.slot == 0 {
-                            let res1 = fetch_accounts(FALLBACK_RPC_1, ask, false)
+                            let (res1, _) = fetch_accounts(FALLBACK_RPC_1, ask, false)
                             if res1.slot > 0 {
                                 out = move res1
                             } else {
-                                out = fetch_accounts(FALLBACK_RPC_2, ask, false)
+                                let (res2, _) = fetch_accounts(FALLBACK_RPC_2, ask, false)
+                                out = move res2
                             }
                         }
                     }
@@ -105,6 +187,7 @@ priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, st
     }
     std.sync.Channel.release(move asks)
     std.sync.Sink.release(move answers)
+    std.sync.Sink.release(move epochs)
 }
 
 /// Only a rehearsal's server, on this very machine, may be asked without TLS.
@@ -113,8 +196,8 @@ pub fn clerk_reach(url: str) -> http.ClientFetchConfig {
     http.ClientFetchConfig { allow_http: near, allow_private_ips: near }
 }
 
-/// Asks the server at `url` for some accounts. Whatever goes wrong, the answer is one without a slot.
-priv fn fetch_accounts(url: str, ask: Ask, use_min_slot: bool) -> Answer needs { http.Client } {
+/// Asks the server at `url` for some accounts. Returns `(answer, auth_denied)` where `auth_denied` is true on HTTP 401/403.
+priv fn fetch_accounts(url: str, ask: Ask, use_min_slot: bool) -> (Answer, bool) needs { http.Client } {
     let nothing = Answer { slot: 0, keys: ask.keys.clone(), accounts: [] }
     let body = std.bytes.Bytes.with_capacity(64 + ask.keys.len() * 48)
     body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getMultipleAccounts\",\"params\":[[")
@@ -133,9 +216,37 @@ priv fn fetch_accounts(url: str, ask: Ask, use_min_slot: bool) -> Answer needs {
     let request = http.ClientRequest.post(url).with_json_body(std.bytes.Bytes.into_str(move body) ?? "")
         .with_timeout(http.ClientTimeout { total_ms: REPLY_MS }).with_max_response_bytes(REPLY_MOST)
     match (try http.Client.execute(request)) {
-        .Ok(reply) => if reply.status == 200 { read_reply(reply.body, ask) ?? move nothing } else { move nothing },
-        .Err(_) => move nothing,
+        .Ok(reply) => if reply.status == 200 {
+            (read_reply(reply.body, ask) ?? move nothing, false)
+        } else {
+            (move nothing, reply.status == 401 || reply.status == 403)
+        },
+        .Err(_) => (move nothing, false),
     }
+}
+
+/// Fetches confirmed `(absoluteSlot, blockHeight, transactionCount)` from `url` via `getEpochInfo`.
+priv fn fetch_epoch_info(url: str) -> (Option<(u64, u64, u64)>, bool) needs { http.Client } {
+    let request = http.ClientRequest.post(url)
+        .with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getEpochInfo\",\"params\":[{\"commitment\":\"confirmed\"}]}")
+        .with_timeout(http.ClientTimeout { total_ms: EPOCH_REPLY_MS })
+        .with_max_response_bytes(EPOCH_REPLY_MOST)
+    match (try http.Client.execute(request)) {
+        .Ok(reply) => if reply.status == 200 {
+            (read_epoch_reply(reply.body), false)
+        } else {
+            (.None, reply.status == 401 || reply.status == 403)
+        },
+        .Err(_) => (.None, false),
+    }
+}
+
+/// Decodes a `getEpochInfo` JSON-RPC reply into `(slot, block_height, tx_count)`.
+pub fn read_epoch_reply(text: [u8]) -> Option<(u64, u64, u64)> {
+    let reply: Option<RpcEpochReply> = try { .Some(std.json.decode_bytes<RpcEpochReply>(text)?) } catch { _ => .None }
+    let info = (move reply)?.result?
+    if info.absoluteSlot == 0 || info.blockHeight == 0 { return .None }
+    .Some((info.absoluteSlot, info.blockHeight, info.transactionCount ?? 0))
 }
 
 /// What the server wrote, if it is an answer to the question.

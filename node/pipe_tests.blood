@@ -84,7 +84,9 @@ test "a question goes through the pipe, and what comes back finds its way" {
     let second = read_said(said, first.to)? ?? fail std.NotFound {}
     assert second.number == 1 && !second.found && second.to == said.len()
     assert read_said(said, second.to)? is .None
-    for size in [0u32, 8, 8_000_001, 0xffff_ffff] {
+    said.put_u32_le(0, 16_000_000)
+    assert read_said(said, 0)? is .None
+    for size in [0u32, 8, 16_000_001, 0xffff_ffff] {
         said.put_u32_le(0, size)
         assert (try read_said(said, 0)) is .Err(_)
     }
@@ -95,5 +97,241 @@ test "whoever does not keep up is cut off" {
     p.start()
     assert !p.is_full()
     p.waiting = WAITING_MAX + 1
-    assert p.is_full() && p.ask(b"/market") is .None
+    assert p.is_full() && p.ask(b"/market") is .None && p.post(b"/market/rpc/accounts", b"{}") is .None
+}
+
+test "Pipe.post encodes frame type 3 with path length, path, and body" {
+    let p = Pipe.new()
+    assert p.post(b"/market/rpc/simulate", b"abc") is .None && p.asked == 0
+    p.start()
+
+    let path = b"/market/rpc/simulate?inner=1"
+    let body = b"\x01\x02\x03\x04\xfe\xff"
+    assert p.post(path, body) == .Some(1)
+    let frame = p.queue[1].view_of()
+    let expected_size = (11 + path.len() + body.len()).to_u32()
+    assert std.bytes.load_u32_le(frame, 0) == expected_size
+    assert frame.len() == 4 + expected_size.to_u64()
+    assert frame[4] == 3
+    assert std.bytes.load_u64_le(frame, 5) == 1
+    assert std.bytes.load_u16_le(frame, 13) == path.len().to_u16()
+    assert frame[15..15 + path.len()].eq(path)
+    assert frame[15 + path.len()..frame.len()].eq(body)
+
+    // Empty body is valid.
+    assert p.post(b"/market/rpc/accounts", b"") == .Some(2)
+    let frame2 = p.queue[2].view_of()
+    assert std.bytes.load_u32_le(frame2, 0) == 11 + 20 && frame2[4] == 3 && std.bytes.load_u64_le(frame2, 5) == 2
+    assert std.bytes.load_u16_le(frame2, 13) == 20 && frame2[15..35].eq(b"/market/rpc/accounts") && frame2.len() == 35
+
+    // Max RPC POST body fits cleanly.
+    let big_body = Vec.filled(RPC_POST_MAX, 0x5au8)
+    assert p.post(b"/market/rpc/seed", big_body) == .Some(3)
+    let frame3 = p.queue[3].view_of()
+    assert std.bytes.load_u32_le(frame3, 0) == (11 + 16 + RPC_POST_MAX).to_u32()
+    assert frame3[4] == 3 && std.bytes.load_u64_le(frame3, 5) == 3 && std.bytes.load_u16_le(frame3, 13) == 16
+    assert frame3[15..31].eq(b"/market/rpc/seed") && frame3[31..frame3.len()].eq(big_body)
+
+    // Path exceeding 65,535 bytes is rejected without advancing `asked`.
+    let too_long_path = Vec.filled(65_536, 0x61u8)
+    assert p.post(too_long_path, b"") is .None && p.asked == 3
+}
+
+test "request_size handles POST /market/rpc/ routes and seed authorization" {
+    let word = std.bytes.of_str(WORD)
+    let right = "X-Send-Key: $WORD\r\n"
+
+    // Open RPC routes wait for Content-Length up to RPC_POST_MAX + 1 without auth.
+    for path in ["/market/rpc/accounts", "/market/rpc/statuses", "/market/rpc/simulate", "/market/rpc/simulate?inner=1"] {
+        let head_part = "POST $path HTTP/1.1\r\nHost: node\r\nContent-Length: 500\r\n\r\n"
+        assert request_size(std.bytes.of_str(head_part)[0..head_part.len() - 1], word) is .None
+        assert request_size(std.bytes.of_str(head_part), word) == .Some(head_part.len() + 500)
+
+        let head_max = "POST $path HTTP/1.1\r\nContent-Length: 61440\r\n\r\n"
+        assert request_size(std.bytes.of_str(head_max), word) == .Some(head_max.len() + RPC_POST_MAX)
+
+        let head_over = "POST $path HTTP/1.1\r\nContent-Length: 999999\r\n\r\n"
+        assert request_size(std.bytes.of_str(head_over), word) == .Some(head_over.len() + RPC_POST_MAX + 1)
+
+        let head_no_cl = "POST $path HTTP/1.1\r\nHost: node\r\n\r\n"
+        assert request_size(std.bytes.of_str(head_no_cl), word) == .Some(head_no_cl.len())
+    }
+
+    // Seed route waits for body only when X-Send-Key matches, including with query strings.
+    for path in ["/market/rpc/seed", "/market/rpc/seed?slot=99"] {
+        let no_auth = "POST $path HTTP/1.1\r\nContent-Length: 2048\r\n\r\n"
+        assert request_size(std.bytes.of_str(no_auth), word) == .Some(no_auth.len())
+
+        let bad_auth = "POST $path HTTP/1.1\r\nX-Send-Key: wrong\r\nContent-Length: 2048\r\n\r\n"
+        assert request_size(std.bytes.of_str(bad_auth), word) == .Some(bad_auth.len())
+
+        let ok_auth = "POST $path HTTP/1.1\r\n${right}Content-Length: 2048\r\n\r\n"
+        assert request_size(std.bytes.of_str(ok_auth), word) == .Some(ok_auth.len() + 2048)
+        assert request_size(std.bytes.of_str(ok_auth), b"") == .Some(ok_auth.len())
+
+        let ok_over = "POST $path HTTP/1.1\r\n${right}Content-Length: 100000\r\n\r\n"
+        assert request_size(std.bytes.of_str(ok_over), word) == .Some(ok_over.len() + RPC_POST_MAX + 1)
+    }
+
+    // Unknown POST /market/rpc/* routes do not wait for body.
+    for path in ["/market/rpc/unknown", "/market/rpc/accounts/extra", "/market/rpc/simulate2", "/market/rpc/"] {
+        let head = "POST $path HTTP/1.1\r\n${right}Content-Length: 2048\r\n\r\n"
+        assert request_size(std.bytes.of_str(head), word) == .Some(head.len())
+    }
+}
+
+/// Builds a raw HTTP POST request to `path` with optional extra headers and binary `body`.
+priv fn rpc_post_request(path: str, extra_head: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128 + path.len() + extra_head.len() + body.len())
+    out.push_str("POST $path HTTP/1.1\r\nHost: 127.0.0.1\r\n${extra_head}Content-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Returns the file descriptor of the newly accepted caller that has not yet sent a pipe question.
+priv fn pending_caller_fd(desk: Desk) -> i32 {
+    for fd in desk.callers.keys() {
+        if desk.callers.get_view(fd) is .Some(c) && c.question == 0 { return fd }
+    }
+    -1
+}
+
+/// Sends one HTTP request to `addr`, serves it on `desk`, and returns the raw HTTP response.
+priv fn rpc_roundtrip_immediate(addr: std.sys.SocketAddr, listener: std.os.Fd, mut desk: Desk, mut poll: std.sys.Poller, pages: Pages, mut l: Ledger, req: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let peer = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move peer)
+    desk.welcome(listener, mut poll, after(100))
+    let fd = pending_caller_fd(desk)
+    let token = fd.to_u64() + FIRST_CALLER
+    std.sys.Net.send(peer, req)?
+    std.sys.Net.set_nonblocking(peer, true)?
+    desk.serve(mut poll, token, pages, mut l, after(110))
+    recv_available(peer)
+}
+
+test "Desk forwards POST /market/rpc/* over pipe frame type 3 and enforces auth and limits" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(1, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+        let right = "X-Send-Key: $WORD\r\n"
+
+        // Before pipe connects, allowed RPC POST returns 503.
+        let r503 = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, rpc_post_request("/market/rpc/simulate", "", b"tx"))?
+        assert r503.view_of().starts_with(b"HTTP/1.1 503 ")
+
+        // Connect the pipe peer via GET /pipe.
+        let pipe_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move pipe_peer)
+        desk.welcome(listener, mut poll, after(200))
+        let pipe_fd = desk.callers.keys()[0]
+        let pipe_token = pipe_fd.to_u64() + FIRST_CALLER
+        std.sys.Net.send(pipe_peer, std.bytes.of_str("GET /pipe HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(pipe_peer, true)?
+        desk.serve(mut poll, pipe_token, pages, mut l, after(210))
+        assert desk.pipe == pipe_fd && l.pipe.open
+        desk.tell(mut l.pipe, mut poll)
+        assert recv_available(pipe_peer).view_of().eq(b"HTTP/1.1 200 OK\r\n\r\n")
+
+        // 404 for unknown POST /market/rpc/* route.
+        let r404 = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, rpc_post_request("/market/rpc/other", right, b"{}"))?
+        assert r404.view_of().starts_with(b"HTTP/1.1 404 ") && l.pipe.queue.is_empty()
+
+        // 401 for unauthenticated /market/rpc/seed (including with query string).
+        let r401 = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, rpc_post_request("/market/rpc/seed", "", b"seed"))?
+        assert r401.view_of().starts_with(b"HTTP/1.1 401 ") && l.pipe.queue.is_empty()
+        let r401q = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, rpc_post_request("/market/rpc/seed?slot=5", "", b"seed"))?
+        assert r401q.view_of().starts_with(b"HTTP/1.1 401 ") && l.pipe.queue.is_empty()
+
+        // 411 for missing Content-Length.
+        let r411 = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, b"POST /market/rpc/simulate HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r411.view_of().starts_with(b"HTTP/1.1 411 ") && l.pipe.queue.is_empty()
+
+        // 413 for body exceeding RPC_POST_MAX.
+        let over_body = Vec.filled(RPC_POST_MAX + 1, 0x77u8)
+        let r413 = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, rpc_post_request("/market/rpc/simulate", "", over_body))?
+        assert r413.view_of().starts_with(b"HTTP/1.1 413 ") && l.pipe.queue.is_empty()
+
+        // Valid POST /market/rpc/simulate?inner=1 with a 50 KiB body (exceeding legacy 4 KiB cap)
+        // forwards exact frame type 3 over the pipe and relays the pipe's Said answer back to caller.
+        let big_body = Vec.filled(50_000, 0xabu8)
+        let client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        desk.welcome(listener, mut poll, after(300))
+        let client_fd = desk.callers.keys()[0]
+        let client_token = client_fd.to_u64() + FIRST_CALLER
+        let req = rpc_post_request("/market/rpc/simulate?inner=1", "", big_body)
+        std.sys.Net.send(client, req)?
+        std.sys.Net.set_nonblocking(client, true)?
+        desk.serve(mut poll, client_token, pages, mut l, after(310))
+        assert l.pipe.asked == 1 && desk.asked.contains(1)
+
+        desk.tell(mut l.pipe, mut poll)
+        let frame = recv_available(pipe_peer)
+        let expect_path = b"/market/rpc/simulate?inner=1"
+        assert std.bytes.load_u32_le(frame, 0) == (11 + expect_path.len() + 50_000).to_u32()
+        assert frame[4] == 3 && std.bytes.load_u64_le(frame, 5) == 1 && std.bytes.load_u16_le(frame, 13) == expect_path.len().to_u16()
+        assert frame[15..15 + expect_path.len()].eq(expect_path)
+        assert frame[15 + expect_path.len()..frame.len()].eq(big_body)
+
+        // Pipe replies with Said frame -> caller receives 200 OK with body.
+        let reply = std.bytes.Bytes.new()
+        let json = b"{\"units\":4200}"
+        reply.push_u32_le((9 + json.len()).to_u32())
+        reply.push_u64_le(1)
+        reply.push_byte(1)
+        reply.push_bytes(json)
+        std.sys.Net.send(pipe_peer, reply)?
+        desk.serve(mut poll, pipe_token, pages, mut l, after(320))
+        let http_resp = recv_available(client)
+        assert http_resp.view_of().starts_with(b"HTTP/1.1 200 OK\r\n")
+        assert http_body(http_resp.view_of()).eq(json)
+
+        // Authenticated POST /market/rpc/seed forwards frame type 3 as well.
+        let seed_client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move seed_client)
+        desk.welcome(listener, mut poll, after(400))
+        let seed_fd = desk.callers.keys()[0]
+        std.sys.Net.send(seed_client, rpc_post_request("/market/rpc/seed", right, b"\xde\xad\xbe\xef"))?
+        desk.serve(mut poll, seed_fd.to_u64() + FIRST_CALLER, pages, mut l, after(410))
+        desk.tell(mut l.pipe, mut poll)
+        let seed_frame = recv_available(pipe_peer)
+        assert seed_frame[4] == 3 && std.bytes.load_u64_le(seed_frame, 5) == 2 && std.bytes.load_u16_le(seed_frame, 13) == 16
+        assert seed_frame[15..31].eq(b"/market/rpc/seed") && seed_frame[31..35].eq(b"\xde\xad\xbe\xef")
+
+        // POST /market/rpc/accounts, POST /market/rpc/statuses, and GET /market/rpc/epoch forward cleanly.
+        for (idx, path, payload) in [(3u64, "/market/rpc/accounts", b"[\"k1\"]".to_vec()), (4u64, "/market/rpc/statuses", b"[\"s1\"]".to_vec())] {
+            let rpc_client = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move rpc_client)
+            desk.welcome(listener, mut poll, after(420 + idx * 10))
+            let rpc_fd = pending_caller_fd(desk)
+            std.sys.Net.send(rpc_client, rpc_post_request(path, "", payload))?
+            desk.serve(mut poll, rpc_fd.to_u64() + FIRST_CALLER, pages, mut l, after(425 + idx * 10))
+            desk.tell(mut l.pipe, mut poll)
+            let f = recv_available(pipe_peer)
+            let pbytes = std.bytes.of_str(path)
+            assert f[4] == 3 && std.bytes.load_u64_le(f, 5) == idx && std.bytes.load_u16_le(f, 13) == pbytes.len().to_u16()
+            assert f[15..15 + pbytes.len()].eq(pbytes) && f[15 + pbytes.len()..f.len()].eq(payload)
+        }
+        let epoch_client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move epoch_client)
+        desk.welcome(listener, mut poll, after(500))
+        let epoch_fd = pending_caller_fd(desk)
+        std.sys.Net.send(epoch_client, b"GET /market/rpc/epoch HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        desk.serve(mut poll, epoch_fd.to_u64() + FIRST_CALLER, pages, mut l, after(510))
+        desk.tell(mut l.pipe, mut poll)
+        let epoch_frame = recv_available(pipe_peer)
+        assert epoch_frame[4] == 2 && std.bytes.load_u64_le(epoch_frame, 5) == 5 && epoch_frame[13..epoch_frame.len()].eq(b"/market/rpc/epoch")
+
+        // When courier word is empty, /market/rpc/seed returns 404 Not Found.
+        let closed_l = Ledger.new(1, 50093, no_courier())
+        let closed_desk = Desk.new()
+        let r_closed = rpc_roundtrip_immediate(addr, listener, mut closed_desk, mut poll, pages, mut closed_l, rpc_post_request("/market/rpc/seed", right, b"seed"))?
+        assert r_closed.view_of().starts_with(b"HTTP/1.1 404 ")
+    }
 }

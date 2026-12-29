@@ -29,8 +29,8 @@ priv enum Code {
 }
 
 /// An account, and the slots in which a transaction last named it and last changed it. `stale`: a transaction that was not run here may have
-/// changed it.
-priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool }
+/// changed it. `guessed`: its balance or data came from speculative execution and has not been confirmed from the chain.
+priv struct Kept { key: Key, account: Account, code: Code, used: u64, changed: u64, stale: bool, guessed: bool }
 
 /// A program that is ready to run. The younger loader keeps its bytes in a second account, `home`; `size` is what loading that
 /// one counts for.
@@ -86,7 +86,25 @@ pub fn Store.knows(s: Store, key: Key) -> bool { s.places.contains(key) }
 /// Whether we know an account as it is now.
 pub fn Store.sure(s: Store, key: Key) -> bool {
     let place = s.place(key)
-    place != NO_PLACE && !s.kept[place].stale
+    place != NO_PLACE && !s.kept[place].stale && !s.kept[place].guessed
+}
+
+/// Whether the store holds the account, but its state is stale or guessed.
+pub fn Store.is_stale(s: Store, key: Key) -> bool {
+    let place = s.place(key)
+    place != NO_PLACE && (s.kept[place].stale || s.kept[place].guessed)
+}
+
+/// Whether the account holds speculative/guessed state that has not yet been confirmed on-chain.
+pub fn Store.is_guessed(s: Store, key: Key) -> bool {
+    let place = s.place(key)
+    place != NO_PLACE && s.kept[place].guessed
+}
+
+/// Marks the account as holding speculative/guessed state until refreshed from authoritative chain data.
+pub fn Store.mark_guessed(mut s: Store, key: Key) {
+    let place = s.place(key)
+    if place != NO_PLACE { s.kept[place].guessed = true }
 }
 
 /// Somebody may have changed the account, and we have not seen to what.
@@ -98,7 +116,10 @@ pub fn Store.spoil(mut s: Store, key: Key) {
 /// The account is as it stands here.
 pub fn Store.fresh(mut s: Store, key: Key) {
     let place = s.place(key)
-    if place != NO_PLACE { s.kept[place].stale = false }
+    if place != NO_PLACE {
+        s.kept[place].stale = false
+        s.kept[place].guessed = false
+    }
 }
 
 /// Never forgets the account.
@@ -151,16 +172,47 @@ pub fn Store.put(mut s: Store, key: Key, move account: Account) {
     if place != NO_PLACE {
         s.weigh(s.kept[place].account.data.len(), account.data.len())
         s.kept[place].account = move account
+        s.kept[place].stale = false
+        s.kept[place].guessed = false
         s.unread(place)
         return
     }
     if s.stuffed() { return }
     s.weigh(0, account.data.len())
-    let kept = Kept { key, account: move account, code: .Unread, used: s.slot, changed: s.slot, stale: false }
+    let kept = Kept { key, account: move account, code: .Unread, used: s.slot, changed: s.slot, stale: false, guessed: false }
     match s.free.try_pop() {
         .Some(at) => { s.kept[at] = move kept; s.places.insert(key, at); },
         .None => { s.places.insert(key, s.kept.len()); s.kept.push(move kept) },
     }
+}
+
+/// Inserts or updates an authoritative account observed at `slot`, clearing stale/guessed flags and preserving pin status.
+pub fn Store.put_at(mut s: Store, key: Key, move account: Account, slot: u64) {
+    let place = s.place(key)
+    if place != NO_PLACE {
+        s.weigh(s.kept[place].account.data.len(), account.data.len())
+        s.kept[place].account = move account
+        s.kept[place].stale = false
+        s.kept[place].guessed = false
+        s.kept[place].changed = slot
+        if s.kept[place].used != FOREVER { s.kept[place].used = std.num.max(s.kept[place].used, slot) }
+        s.unread(place)
+        return
+    }
+    if s.stuffed() { return }
+    s.weigh(0, account.data.len())
+    let kept = Kept {
+        key, account: move account, code: .Unread, used: std.num.max(s.slot, slot), changed: slot, stale: false, guessed: false,
+    }
+    match s.free.try_pop() {
+        .Some(at) => { s.kept[at] = move kept; s.places.insert(key, at); },
+        .None => { s.places.insert(key, s.kept.len()); s.kept.push(move kept) },
+    }
+}
+
+/// Records an authoritative non-existent account as of `slot`.
+pub fn Store.put_empty_at(mut s: Store, key: Key, slot: u64) {
+    s.put_at(key, Account { owner: SYSTEM, lamports: 0, data: [], executable: false }, slot)
 }
 
 /// Forgets an account.
@@ -170,6 +222,8 @@ pub fn Store.remove(mut s: Store, key: Key) {
     let _ = s.places.remove(key)
     s.weigh(s.kept[place].account.data.len(), 0)
     s.kept[place].account = Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
+    s.kept[place].stale = false
+    s.kept[place].guessed = false
     s.unread(place)
     s.kept[place].used = FOREVER
     s.free.push(place)
@@ -195,7 +249,8 @@ pub fn Store.code(mut s: Store, place: u64) -> Code {
         if data.len() >= 36 && std.bytes.load_u32_le(data, 0) == 2 {
             let home = key_at(data, 4)
             let at = s.place(home)
-            if at != NO_PLACE && s.kept[at].account.owner == THIRD_LOADER && s.kept[at].account.data.len() > 45 {
+            if at == NO_PLACE { return .Broken }
+            if s.kept[at].account.owner == THIRD_LOADER && s.kept[at].account.data.len() > 45 {
                 let size = s.kept[at].account.data.len() + ACCOUNT_SIZE
                 code = s.load(at, 45, home, size)
             }

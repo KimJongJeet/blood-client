@@ -172,12 +172,26 @@ async function fetchMetadata(base: ChainMeta): Promise<{ about: CoinAbout; degra
   return { about: fallback, degraded: hadError };
 }
 
-async function resolveFresh(mint: string, mintKey: PublicKey): Promise<AboutResult> {
+async function resolveFresh(
+  mint: string,
+  mintKey: PublicKey,
+  skipChainRpc = false,
+): Promise<AboutResult> {
   const nodeMeta = await readFromNode(mint);
   const nodeHasUri = Boolean(nodeMeta?.uri);
   const nodeHasRealName = Boolean(nodeMeta && nodeMeta.name && nodeMeta.name !== mint);
   if (nodeMeta && nodeHasUri && nodeHasRealName) {
     const { about, degraded } = await fetchMetadata(nodeMeta);
+    return { status: 200, about, degraded };
+  }
+
+  if (skipChainRpc) {
+    const localOnly: ChainMeta | null =
+      nodeMeta && (nodeHasRealName || nodeMeta.symbol || nodeMeta.uri)
+        ? { name: nodeHasRealName ? nodeMeta.name : "", symbol: nodeMeta.symbol, uri: nodeMeta.uri }
+        : null;
+    if (!localOnly) return { status: 404, cacheable: false };
+    const { about, degraded } = await fetchMetadata(localOnly);
     return { status: 200, about, degraded };
   }
 
@@ -199,10 +213,21 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<AboutResu
 }
 
 /** Resolves and caches token metadata for a valid Solana mint address. */
-export function resolveAboutMint(mint: string, mintKey?: PublicKey): Promise<AboutResult> {
+export function resolveAboutMint(
+  mint: string,
+  mintKey?: PublicKey,
+  options?: { skipChainRpc?: boolean },
+): Promise<AboutResult> {
+  const skipChainRpc = options?.skipChainRpc === true;
   const now = Date.now();
-  const cached = inflight.get(mint);
-  if (cached && cached.until > now) return cached.pending;
+  const fullCached = inflight.get(mint);
+  if (fullCached && fullCached.until > now) return fullCached.pending;
+
+  const cacheKey = skipChainRpc ? `${mint}:nochain` : mint;
+  if (skipChainRpc) {
+    const noChainCached = inflight.get(cacheKey);
+    if (noChainCached && noChainCached.until > now) return noChainCached.pending;
+  }
 
   let key: PublicKey;
   try {
@@ -224,16 +249,16 @@ export function resolveAboutMint(mint: string, mintKey?: PublicKey): Promise<Abo
 
   const entry: CacheEntry = {
     until: now + HIT_TTL_MS,
-    pending: resolveFresh(mint, key),
+    pending: resolveFresh(mint, key, skipChainRpc),
   };
-  inflight.delete(mint);
-  inflight.set(mint, entry);
+  inflight.delete(cacheKey);
+  inflight.set(cacheKey, entry);
 
   entry.pending.then(
     (result) => {
-      if (inflight.get(mint) !== entry) return;
+      if (inflight.get(cacheKey) !== entry) return;
       if (result.status === 404) {
-        if (!result.cacheable) inflight.delete(mint);
+        if (!result.cacheable) inflight.delete(cacheKey);
         else entry.until = Date.now() + SHORT_TTL_MS;
       } else if (result.degraded) {
         entry.until = Date.now() + SHORT_TTL_MS;
@@ -242,7 +267,7 @@ export function resolveAboutMint(mint: string, mintKey?: PublicKey): Promise<Abo
       }
     },
     () => {
-      if (inflight.get(mint) === entry) inflight.delete(mint);
+      if (inflight.get(cacheKey) === entry) inflight.delete(cacheKey);
     },
   );
 
@@ -250,7 +275,10 @@ export function resolveAboutMint(mint: string, mintKey?: PublicKey): Promise<Abo
 }
 
 /** Convenience helper returning just the sanitized `CoinAbout` record (or null). */
-export async function aboutOf(mint: string): Promise<CoinAbout | null> {
-  const result = await resolveAboutMint(mint);
+export async function aboutOf(
+  mint: string,
+  options?: { skipChainRpc?: boolean },
+): Promise<CoinAbout | null> {
+  const result = await resolveAboutMint(mint, undefined, options);
   return result.status === 200 ? result.about : null;
 }

@@ -23,6 +23,11 @@
 ///   /market/rpc/tokens/OWNER              tracked non-zero token balances for an owner wallet
 ///   /market/rpc/asset/MINT                zero-RPC Token DAS metadata, supply, authorities, and extensions
 ///   /market/rpc/stream[/SINCE_SLOT]       compact delta feed of recent blocks, swaps, spoofs, and fundings
+///   /market/rpc/epoch                     true chain blockHeight, transactionCount, and epoch anchor (served in line.blood)
+///   POST /market/rpc/accounts             batch local SVM account state lookup (pipe frame 3 in line.blood)
+///   POST /market/rpc/statuses             batch signature confirmation statuses (pipe frame 3 in line.blood)
+///   POST /market/rpc/simulate[?inner=1]   zero-RPC transaction simulation against live Store (pipe frame 3 in line.blood)
+///   POST /market/rpc/seed                 read-through account seeding + 16-slot replay catch-up (pipe frame 3 in line.blood)
 ///
 /// `whole` is 1 on the pages of a coin that we have seen from its first trade on.
 namespace svm

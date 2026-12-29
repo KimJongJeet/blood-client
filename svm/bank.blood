@@ -29,6 +29,26 @@ pub struct Outcome {
 @derive(Copy)
 pub struct Holding { account: Key, mint: Key, owner: Key, before: u64, after: u64 }
 
+/// One inner CPI instruction captured during `Bank.simulate`.
+pub struct SimInner {
+    parent_ix: u32
+    program: Key
+    data: Vec<u8>
+}
+
+/// Result of a pure, non-mutating local simulation via `Bank.simulate`.
+pub struct SimOutcome {
+    sure: bool
+    refusal: Option<Refusal>
+    units: u64
+    loaded_size: u64
+    logs: Vec<str>
+    return_data: Option<(Key, Vec<u8>)>
+    inner: Vec<SimInner>
+    missing: Vec<Key>
+    stale: Vec<Key>
+}
+
 /// The accounts, and the block that is being run.
 pub struct Bank {
     store: Store
@@ -50,6 +70,8 @@ pub struct Bank {
 
 /// So much time a block has, unless told otherwise: a slot is about 218 ms.
 priv const PATIENCE: u64 = 80_000_000
+/// Generous isolated patience budget for a pure RPC simulation (25 ms).
+priv const SIM_PATIENCE: u64 = 25_000_000
 /// A transaction that took so long is not run once more with another guess.
 priv const LONG_RUN: u64 = 5_000_000
 
@@ -108,6 +130,199 @@ pub fn Bank.run_with(mut b: Bank, raw: [u8], writable: [Key], readable: [Key]) -
     b.run_opened(raw, move t, writable, readable)
 }
 
+/// Simulates a transaction locally with zero mutations to `b.store`, `b.spent`, nonces, or bank settings.
+pub fn Bank.simulate(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome {
+    let was_generous = b.generous
+    let was_logging = b.logging
+    let was_spent = b.spent
+    let was_patience = b.patience
+    b.generous = false
+    b.logging = true
+    b.patience = SIM_PATIENCE
+    b.spent = 0
+    let out = b.simulate_inner(raw, want_inner)
+    b.generous = was_generous
+    b.logging = was_logging
+    b.spent = was_spent
+    b.patience = was_patience
+    out
+}
+
+priv fn sim_empty(sure: bool, refusal: Option<Refusal>, move missing: Vec<Key>, move stale: Vec<Key>) -> SimOutcome {
+    SimOutcome {
+        sure, refusal, units: 0, loaded_size: 0, logs: [], return_data: .None, inner: [],
+        missing: move missing, stale: move stale,
+    }
+}
+
+priv fn push_unique_key(mut list: Vec<Key>, key: Key) {
+    if key == INSTRUCTIONS { return }
+    if !holds(list, key) { list.push(key) }
+}
+
+priv fn is_invoked_program(t: Transaction, index: u64) -> bool {
+    for order in t.orders { if order.program == index { return true } }
+    false
+}
+
+priv fn split_sim_logs(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.len() == 0 { return out }
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 10 {
+            out.push(std.text.from_utf8_lossy(raw[start..i]))
+            start = i + 1
+        }
+    }
+    out.push(std.text.from_utf8_lossy(raw[start..raw.len()]))
+    out
+}
+
+priv fn collect_sim_inner(r: Run) -> Vec<SimInner> {
+    let out: Vec<SimInner> = []
+    let top_count: u32 = 0
+    let cur_top: u32 = 0
+    for i in 0..r.trace.len() {
+        let tr: view Traced = r.trace[i]
+        if tr.height == 0 {
+            cur_top = top_count
+            top_count += 1
+        } else if tr.program < r.held.len() {
+            out.push(SimInner {
+                parent_ix: cur_top,
+                program: r.held[tr.program].key,
+                data: tr.data.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn Bank.simulate_inner(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome {
+    let .Some(t) = read_transaction(raw) else { return sim_empty(true, .Some(MALFORMED), [], []) }
+    let missing: Vec<Key> = []
+    let stale: Vec<Key> = []
+    let writable: Vec<Key> = []
+    let readable: Vec<Key> = []
+    let table_err: Option<Refusal> = .None
+    for one in t.lendings {
+        let stands = b.store.place(one.table)
+        if stands == NO_PLACE {
+            push_unique_key(mut missing, one.table)
+            if table_err is .None { table_err = .Some(.Unknown) }
+            continue
+        }
+        if b.store.is_stale(one.table) { push_unique_key(mut stale, one.table) }
+        let table: view Account = b.store.kept[stands].account
+        if table.owner != LOOKUP_TABLE {
+            if table_err is .None { table_err = .Some(TABLE_OWNER) }
+            continue
+        }
+        if table.data.len() < 56 || (table.data.len() - 56) % 32 != 0 {
+            if table_err is .None { table_err = .Some(TABLE_DATA) }
+            continue
+        }
+        for i in 0..one.writables + one.readables {
+            let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
+            let at = 56 + raw[place].to_u64() * 32
+            if at + 32 > table.data.len() {
+                push_unique_key(mut stale, one.table)
+                if table_err is .None { table_err = .Some(TABLE_INDEX) }
+                break
+            }
+            let key = key_at(table.data, at)
+            if i < one.writables { writable.push(key) } else { readable.push(key) }
+        }
+    }
+    if table_err is .Some(why) {
+        for i in 0..t.keys.len() {
+            let k = t.keys[i]
+            if k == INSTRUCTIONS { continue }
+            if b.store.is_stale(k) { push_unique_key(mut stale, k) }
+            else if !b.store.knows(k) && (i == 0 || is_invoked_program(t, i)) { push_unique_key(mut missing, k) }
+        }
+        let sure = missing.is_empty() && stale.is_empty() && why != .Unknown && why != TABLE_INDEX
+        return sim_empty(sure, .Some(why), move missing, move stale)
+    }
+
+    t.lend(writable, readable)
+    if t.check(raw) is .Some(refusal) {
+        return sim_empty(missing.is_empty() && stale.is_empty(), .Some(refusal), move missing, move stale)
+    }
+    t.demote()
+    let terms = match t.settle_terms(raw) {
+        .Ok(terms) => terms,
+        .Err(refusal) => { return sim_empty(missing.is_empty() && stale.is_empty(), .Some(refusal), move missing, move stale) },
+    }
+    let fee = t.fee(raw, terms)
+
+    let was_unknown = Vec.with_capacity<bool>(t.keys.len())
+    for i in 0..t.keys.len() {
+        let k = t.keys[i]
+        if k == INSTRUCTIONS {
+            was_unknown.push(false)
+            continue
+        }
+        let place = b.store.place(k)
+        let unknown = place == NO_PLACE
+        was_unknown.push(unknown)
+        if unknown {
+            if i == 0 || is_invoked_program(t, i) { push_unique_key(mut missing, k) }
+        } else {
+            if b.store.is_stale(k) { push_unique_key(mut stale, k) }
+            let acc: view Account = b.store.kept[place].account
+            if acc.executable && acc.owner == THIRD_LOADER && acc.data.len() >= 36 && std.bytes.load_u32_le(acc.data, 0) == 2 {
+                let home = key_at(acc.data, 4)
+                if !b.store.knows(home) {
+                    push_unique_key(mut missing, home)
+                } else if b.store.is_stale(home) {
+                    push_unique_key(mut stale, home)
+                }
+            }
+        }
+    }
+
+    let g = Guesses { rich: false, looked: false, purses: [], units: terms.units, sums: [], prices: [] }
+    let r = Run {
+        held: Vec.with_capacity<Held>(t.keys.len()), left: terms.units, heap: terms.heap, stack: [], trace: [], surplus: (0, 0),
+        growth: 0, answer: [], answerer: SYSTEM, watched: b.watched.clone(), events: [], nonce: b.nonce, doubt: false,
+        generous: false, lack: .Nothing, logging: true, log: [], log_most: b.log_most, logged: 0, full: false,
+    }
+    let size = r.load(mut b.store, t, raw, g)
+    // From here on `b.store` is missing borrowed data buffers of `r.held`; `r.restore` puts every buffer back untouched.
+    let refusal = r.charge_payer(b.store, fee)
+    let charged = refusal is .None
+    if charged && size > terms.loaded { refusal = .Some(LOADED_TOO_MUCH) }
+    if refusal is .None { refusal = r.check_programs(t) }
+    let ran = refusal is .None
+    if ran { refusal = r.run_all_inner(b.store, t, raw, false) }
+    if refusal is .None { refusal = r.check_rent(b.store) }
+    let done = refusal is .None
+
+    if charged {
+        for i in 1..t.keys.len() {
+            if !was_unknown[i] { continue }
+            if !done {
+                push_unique_key(mut missing, t.keys[i])
+            } else if t.writable[i] && r.held[i].lamports == 0 && r.held[i].data.len() == 0 {
+                push_unique_key(mut missing, t.keys[i])
+            }
+        }
+    }
+
+    let units = if ran { terms.units - r.left } else { 0 }
+    let logs = split_sim_logs(r.log)
+    let inner = if want_inner { collect_sim_inner(r) } else { [] }
+    let return_data: Option<(Key, Vec<u8>)> = if r.answer.len() > 0 { .Some((r.answerer, std.mem.take(mut r.answer))) } else { .None }
+    let sure = missing.is_empty() && stale.is_empty() && !r.doubt
+    r.restore(mut b.store)
+    SimOutcome {
+        sure, refusal, units, loaded_size: size, logs: move logs, return_data: move return_data,
+        inner: move inner, missing: move missing, stale: move stale,
+    }
+}
+
 priv fn Bank.run_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [Key], readable: [Key]) -> Outcome {
     if b.patience > 0 && b.spent >= b.patience { return unrun(.Unknown, true) }
     let start = std.perf.now_ns()
@@ -134,7 +349,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
         // From here on the store misses the data of these accounts: every way out leads through `settle`.
         let refusal = r.charge_payer(b.store, fee)
         if refusal is .Some(why) {
-            r.settle(mut b.store, false)
+            r.settle(mut b.store, false, false)
             return unrun(why, r.doubt)
         }
         if size > terms.loaded { refusal = .Some(LOADED_TOO_MUCH) }
@@ -152,18 +367,19 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
             let again = !tired && (named || r.guess(b.store, t, mut g))
             r.undo(t, raw)
             if again {
-                r.settle(mut b.store, false)
+                r.settle(mut b.store, false, false)
                 continue
             }
         }
         let holdings = if done { r.holdings() } else { [] }
         let origin = if done && (r.events.len() > 0 || holdings.len() > 0) { classify_run(r, t, holdings) } else { ORIGIN_EMPTY }
         let units = if ran { g.units - r.left } else { 0 }
-        r.settle(mut b.store, true)
         let guessed = g.purses.len() > 0 || g.sums.len() > 0 || g.prices.len() > 0 || g.units != terms.units
+        let doubt = if done { guessed } else { r.doubt }
+        r.settle(mut b.store, true, doubt)
         return Outcome {
             refusal, units, events: if done { move r.events } else { [] }, holdings: move holdings,
-            doubt: if done { guessed } else { r.doubt }, origin, log: move r.log,
+            doubt, origin, log: move r.log,
         }
     }
     unrun(.Unknown, true)
@@ -190,12 +406,12 @@ priv struct Guesses {
 
 /// Finds something that the store may have wrong and that would explain the failure. `false` if there is nothing left to try.
 priv fn Run.guess(r: Run, store: Store, t: Transaction, mut g: Guesses) -> bool {
+    if !r.generous { return false }
     // Somebody signed of whom we know nothing, and does not pay the fee. That is either the address of an account that is made here,
     // and empty, or a wallet that has something to spend.
     if !g.rich {
         for i in 1..t.signers { if r.held[i].was_lamports == 0 { g.rich = true; return true } }
     }
-    if !r.generous { return false }
     match r.lack {
         .Units => if g.units < UNITS_MOST { g.units = UNITS_MOST; return true },
         .Tokens { index, amount } => if note(mut g.sums, index, amount) { return true },
@@ -254,7 +470,7 @@ priv fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Gue
             held.data = std.mem.take(mut store.kept[place].account.data)
             size += ACCOUNT_SIZE + held.data.len()
         }
-        if held.lamports == 0 && (i == 0 || g.rich && i < t.signers) {
+        if r.generous && held.lamports == 0 && (i == 0 || g.rich && i < t.signers) {
             held.lamports = RICHES
             held.guess = true
             if held.place == NO_PLACE { size += ACCOUNT_SIZE }
@@ -269,6 +485,7 @@ priv fn Run.load(mut r: Run, mut store: Store, t: Transaction, raw: [u8], g: Gue
         r.held[i].owner = g.purses[k].1.owner
         r.held[i].lamports = g.purses[k].1.lamports
         r.held[i].data = g.purses[k].1.data.clone()
+        r.held[i].guess = true
     }
     for one in g.prices { r.set_price(one.0, one.1) }
     for one in g.sums { r.set_tokens(store, one.0, one.1) }
@@ -308,6 +525,10 @@ priv fn Run.check_programs(r: Run, t: Transaction) -> Option<Refusal> {
 
 /// Runs the instructions one after the other, until one fails.
 priv fn Run.run_all(mut r: Run, store: Store, t: Transaction, raw: [u8]) -> Option<Refusal> {
+    r.run_all_inner(store, t, raw, true)
+}
+
+priv fn Run.run_all_inner(mut r: Run, store: Store, t: Transaction, raw: [u8], mark_unknown_doubt: bool) -> Option<Refusal> {
     let book: u64 = r.find(INSTRUCTIONS)
     for i in 0..t.orders.len() {
         let order = t.orders[i]
@@ -317,7 +538,7 @@ priv fn Run.run_all(mut r: Run, store: Store, t: Transaction, raw: [u8]) -> Opti
             let first = k
             for before in 0..k { if roles[before].index == index { first = before; break } }
             roles.push(Role { index, signer: index < t.signers, writable: t.writable[index], first })
-            if r.held[index].place == NO_PLACE && index >= t.signers && r.held[index].key != INSTRUCTIONS { r.doubt = true }
+            if mark_unknown_doubt && r.held[index].place == NO_PLACE && index >= t.signers && r.held[index].key != INSTRUCTIONS { r.doubt = true }
         }
         if book != NO_PLACE {
             let at = r.held[book].data.len() - 2
@@ -371,25 +592,49 @@ priv fn Run.undo(mut r: Run, t: Transaction, raw: [u8]) {
     Vec.copy_from_slice(mut r.held[index].data, 40, r.nonce.bytes, 0, 32)
 }
 
+/// Restores every borrowed account buffer back into `store` with zero mutations (no balance, owner, data, nonce, or `used` changes).
+priv fn Run.restore(mut r: Run, mut store: Store) {
+    for held in move std.mem.take(mut r.held) {
+        if held.key == INSTRUCTIONS || held.place == NO_PLACE { continue }
+        let original = match move held.was {
+            .Some(was) => move was,
+            .None => move held.data,
+        }
+        store.kept[held.place].account.data = move original
+    }
+}
+
 /// Puts the accounts back into the store, with what has become of them if `keep` says so.
-priv fn Run.settle(mut r: Run, mut store: Store, keep: bool) {
+priv fn Run.settle(mut r: Run, mut store: Store, keep: bool, doubt: bool) {
     for held in move std.mem.take(mut r.held) {
         if held.key == INSTRUCTIONS { continue }
         if held.place != NO_PLACE {
             // Its data was taken out, and counted when it came in.
             store.weigh(if keep { held.was_length } else { 0 }, if keep { held.data.len() } else { 0 })
             let bloated = keep && held.data.len() > held.was_length && store.stuffed()
-            store.kept[held.place].account.data = move held.data
+            let data = if !keep {
+                match move held.was {
+                    .Some(was) => move was,
+                    .None => move held.data,
+                }
+            } else {
+                move held.data
+            }
+            store.kept[held.place].account.data = move data
             if store.kept[held.place].used != FOREVER { store.kept[held.place].used = store.slot }
             if keep && held.version > 0 { store.kept[held.place].changed = store.slot }
             if keep && held.writable {
                 store.kept[held.place].account.owner = held.owner
                 store.kept[held.place].account.lamports = held.lamports
                 if held.lamports == 0 { store.empty(held.place) }
+                if held.guess || doubt { store.mark_guessed(held.key) }
             }
             if bloated { store.remove(held.key) }
         } else if keep && held.writable && held.lamports > 0 {
+            let unverified_wallet = held.owner == SYSTEM && held.data.len() == 0 && held.version == 0
+            let mark = held.guess || doubt || unverified_wallet
             store.put(held.key, Account { owner: held.owner, lamports: held.lamports, data: move held.data, executable: false })
+            if mark { store.mark_guessed(held.key) }
         }
     }
 }

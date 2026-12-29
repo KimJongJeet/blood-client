@@ -291,11 +291,51 @@ export interface SvmAssetResponse {
   tokenProgram: string;
   mintAuthority: string | null;
   freezeAuthority: string | null;
-  curve: number | null;
+  curve: string | number | null;
   pool: string | null;
   bonded: boolean;
   whole: boolean;
   extensions: string[];
+}
+
+export interface SvmEpochResponse {
+  slot: number;
+  blockHeight: number;
+  epoch: number;
+  slotIndex: number;
+  slotsInEpoch: number;
+  transactionCount: number | null;
+  anchored: boolean;
+}
+
+export interface SvmSimulateReturnData {
+  programId: string;
+  data: [string, "base64"];
+}
+
+export interface SvmSimulateResponse {
+  slot: number;
+  sure: boolean;
+  err: unknown;
+  logs: string[];
+  unitsConsumed: number;
+  loadedAccountsDataSize: number;
+  returnData: SvmSimulateReturnData | null;
+  innerInstructions: unknown[];
+  missing: string[];
+  stale: string[];
+}
+
+export interface SvmStatusBatchItem {
+  found: true;
+  slot: number;
+  ok: boolean;
+  err?: unknown;
+}
+
+export interface SeedAccountItem {
+  address: string;
+  account: RpcAccountValue | null;
 }
 
 export interface DecodedSplMint {
@@ -387,7 +427,7 @@ export interface DasAsset {
     market_cap_usd: number | null;
     holders: number | null;
     creator: string | null;
-    curve: number | null;
+    curve: string | number | null;
     pool: string | null;
     bonded: boolean;
     whole: boolean;
@@ -864,20 +904,115 @@ export function toFeesOracleResponse(
 }
 
 // ---------------------------------------------------------------------------
-// Hybrid Account-State Decoders & Bounded LRU Cache
+// Hybrid Account-State Decoders, Binary Seed Encoder & Bounded LRU Cache
 // ---------------------------------------------------------------------------
 
-export function parseSvmAccount(raw: unknown): SvmAccountResponse | null {
+export function parseSvmEpoch(raw: unknown): SvmEpochResponse | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.anchored !== "boolean") return null;
+  const slot = asPosInt(raw.slot);
+  const blockHeight = asNonNegInt(raw.blockHeight ?? raw.block_height);
+  const epoch = asNonNegInt(raw.epoch);
+  const slotIndex = asNonNegInt(raw.slotIndex ?? raw.slot_index);
+  const slotsInEpoch = asPosInt(raw.slotsInEpoch ?? raw.slots_in_epoch) ?? 432_000;
+  if (slot === null || blockHeight === null || epoch === null || slotIndex === null) return null;
+  const transactionCount = asNonNegInt(raw.transactionCount ?? raw.transaction_count);
+  return {
+    slot,
+    blockHeight,
+    epoch,
+    slotIndex,
+    slotsInEpoch,
+    transactionCount,
+    anchored: raw.anchored,
+  };
+}
+
+export function parseSvmSimulate(raw: unknown): SvmSimulateResponse | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.sure !== "boolean") return null;
+  const slot = asNonNegInt(raw.slot) ?? 0;
+  const logs = Array.isArray(raw.logs)
+    ? raw.logs.filter((line): line is string => typeof line === "string")
+    : [];
+  const unitsConsumed = asNonNegInt(raw.unitsConsumed ?? raw.units_consumed) ?? 0;
+  const loadedAccountsDataSize =
+    asNonNegInt(raw.loadedAccountsDataSize ?? raw.loaded_accounts_data_size) ?? 0;
+
+  let returnData: SvmSimulateReturnData | null = null;
+  if (
+    isPlainObject(raw.returnData) &&
+    isValidAddress(raw.returnData.programId) &&
+    Array.isArray(raw.returnData.data) &&
+    typeof raw.returnData.data[0] === "string"
+  ) {
+    returnData = {
+      programId: raw.returnData.programId,
+      data: [raw.returnData.data[0], "base64"],
+    };
+  }
+
+  const innerInstructions = Array.isArray(raw.innerInstructions) ? raw.innerInstructions : [];
+  const missing = Array.isArray(raw.missing) ? raw.missing.filter(isValidAddress) : [];
+  const stale = Array.isArray(raw.stale) ? raw.stale.filter(isValidAddress) : [];
+
+  return {
+    slot,
+    sure: raw.sure,
+    err: raw.err === undefined ? null : raw.err,
+    logs,
+    unitsConsumed,
+    loadedAccountsDataSize,
+    returnData,
+    innerInstructions,
+    missing,
+    stale,
+  };
+}
+
+export function parseSvmStatusesBatch(
+  raw: unknown,
+  expectedLength: number,
+): { slot: number; statuses: (SvmStatusBatchItem | null)[] } | null {
+  if (!isPlainObject(raw) || !Array.isArray(raw.statuses) || raw.statuses.length !== expectedLength) {
+    return null;
+  }
+  const slot = asNonNegInt(raw.slot) ?? 0;
+  const statuses: (SvmStatusBatchItem | null)[] = raw.statuses.map((item) => {
+    if (!isPlainObject(item) || item.found !== true) return null;
+    const itemSlot = asNonNegInt(item.slot);
+    if (itemSlot === null || typeof item.ok !== "boolean") return null;
+    return {
+      found: true,
+      slot: itemSlot,
+      ok: item.ok,
+      ...(item.err !== undefined ? { err: item.err } : {}),
+    };
+  });
+  return { slot, statuses };
+}
+
+export function parseSvmAccount(raw: unknown, fallbackSlot = 0): SvmAccountResponse | null {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.known !== "boolean" || typeof raw.sure !== "boolean") return null;
-  const slot = asNonNegInt(raw.slot) ?? 0;
+  const slot = asNonNegInt(raw.slot) ?? fallbackSlot;
   const stale = raw.stale === true;
   const changedSlot = asPosInt(raw.changedSlot ?? raw.changed_slot);
+  const truncated =
+    raw.truncated === true ||
+    (isPlainObject(raw.account) && raw.account.truncated === true);
+
+  if (truncated) {
+    return { slot, known: raw.known, sure: false, stale, changedSlot, account: null };
+  }
 
   let account: SvmAccountRecord | null = null;
   if (isPlainObject(raw.account)) {
     const lamports = asNonNegInt(raw.account.lamports);
     const owner = isValidAddress(raw.account.owner) ? raw.account.owner : null;
+    if (raw.account.dataBase64 === null) {
+      return { slot, known: raw.known, sure: false, stale, changedSlot, account: null };
+    }
     const dataBase64 = typeof raw.account.dataBase64 === "string" ? raw.account.dataBase64 : "";
     if (lamports !== null && owner) {
       const space =
@@ -894,6 +1029,109 @@ export function parseSvmAccount(raw: unknown): SvmAccountResponse | null {
   }
 
   return { slot, known: raw.known, sure: raw.sure, stale, changedSlot, account };
+}
+
+function decodePubkey32(address: string): Uint8Array | null {
+  if (!isValidAddress(address)) return null;
+  try {
+    const bytes = decodeBase58(address);
+    return bytes.length === 32 ? bytes : null;
+  } catch {
+    return null;
+  }
+}
+
+function isOnCurveAddress(address: string): boolean {
+  const bytes = decodePubkey32(address);
+  if (!bytes) return false;
+  try {
+    return PublicKey.isOnCurve(bytes);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Encodes up to 100 fetched accounts into Blood SVM's compact binary `/market/rpc/seed` wire format:
+ * `slot: u64 LE` (8B) + `count: u16 LE` (2B) + `count` records:
+ *   `key(32B)` + `present(1B: 0|1)` + (if present === 1: `owner(32B)` + `lamports(u64 LE)` + `executable(1B)` + `data_len(u32 LE)` + `data(data_len B)`).
+ */
+export function encodeSeedBatch(
+  slot: number,
+  items: readonly SeedAccountItem[],
+): Uint8Array {
+  type PreparedRecord =
+    | { key: Uint8Array; present: false }
+    | {
+        key: Uint8Array;
+        present: true;
+        owner: Uint8Array;
+        lamports: bigint;
+        executable: boolean;
+        data: Uint8Array;
+      };
+
+  const prepared: PreparedRecord[] = [];
+  let totalBytes = 10;
+
+  for (const item of items) {
+    if (prepared.length >= 100) break;
+    const key = decodePubkey32(item.address);
+    if (!key) continue;
+
+    if (item.account === null) {
+      prepared.push({ key, present: false });
+      totalBytes += 33;
+      continue;
+    }
+
+    const owner = decodePubkey32(item.account.owner);
+    const lamports = asNonNegInt(item.account.lamports);
+    if (!owner || lamports === null) continue;
+    const rawBase64 = Array.isArray(item.account.data) ? item.account.data[0] : "";
+    const data = rawBase64 ? Buffer.from(rawBase64, "base64") : new Uint8Array(0);
+    if (data.byteLength > 0xffff_ffff) continue;
+
+    prepared.push({
+      key,
+      present: true,
+      owner,
+      lamports: BigInt(lamports),
+      executable: item.account.executable === true,
+      data,
+    });
+    totalBytes += 78 + data.byteLength;
+  }
+
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  const safeSlot = BigInt(Math.max(0, Math.floor(Number.isFinite(slot) ? slot : 0)));
+  view.setBigUint64(0, safeSlot, true);
+  view.setUint16(8, prepared.length, true);
+
+  let offset = 10;
+  for (const rec of prepared) {
+    out.set(rec.key, offset);
+    offset += 32;
+    if (!rec.present) {
+      out[offset++] = 0;
+      continue;
+    }
+    out[offset++] = 1;
+    out.set(rec.owner, offset);
+    offset += 32;
+    view.setBigUint64(offset, rec.lamports, true);
+    offset += 8;
+    out[offset++] = rec.executable ? 1 : 0;
+    view.setUint32(offset, rec.data.byteLength, true);
+    offset += 4;
+    if (rec.data.byteLength > 0) {
+      out.set(rec.data, offset);
+      offset += rec.data.byteLength;
+    }
+  }
+
+  return out;
 }
 
 export function parseSvmBalance(raw: unknown): SvmBalanceResponse | null {
@@ -1062,8 +1300,75 @@ export class HybridStateCache {
 }
 
 // ---------------------------------------------------------------------------
-// General Solana Signed Transaction Decoder (Legacy & Versioned v0)
+// General Solana Transaction Decoders (Legacy & Versioned v0)
 // ---------------------------------------------------------------------------
+
+function tryDecodeRawBase64Tx(trimmed: string): Uint8Array<ArrayBuffer> | null {
+  if (trimmed.length === 0 || trimmed.length > 1_700 || !BASE64_RE.test(trimmed)) return null;
+  const buf = Buffer.from(trimmed, "base64");
+  if (buf.length < 1 || buf.length > MAX_TX_BYTES) return null;
+  const reencoded = buf.toString("base64").replace(/=+$/, "");
+  if (reencoded !== trimmed.replace(/=+$/, "")) return null;
+  const wireBytes = new Uint8Array(new ArrayBuffer(buf.length));
+  wireBytes.set(buf);
+  return wireBytes;
+}
+
+function tryDecodeRawBase58Tx(trimmed: string): Uint8Array<ArrayBuffer> | null {
+  if (trimmed.length === 0 || trimmed.length > 1_750) return null;
+  let decoded: Uint8Array;
+  try {
+    decoded = decodeBase58(trimmed);
+  } catch {
+    return null;
+  }
+  if (decoded.length < 1 || decoded.length > MAX_TX_BYTES) return null;
+  const wireBytes = new Uint8Array(new ArrayBuffer(decoded.length));
+  wireBytes.set(decoded);
+  return wireBytes;
+}
+
+/**
+ * Decodes either a signed or unsigned legacy/v0 Solana transaction into raw wire bytes.
+ * Used by `simulateTransaction` so unsigned `sigVerify: false` draft transactions decode cleanly.
+ */
+export function decodeTransactionBytes(
+  encoded: unknown,
+  configRaw?: unknown,
+):
+  | { ok: true; wireBytes: Uint8Array<ArrayBuffer>; encoding: "base64" | "base58" }
+  | { ok: false; message: string } {
+  if (typeof encoded !== "string" || encoded.trim().length === 0) {
+    return { ok: false, message: "Transaction must be a non-empty encoded string" };
+  }
+  const trimmed = encoded.trim();
+  const config = isPlainObject(configRaw) ? configRaw : {};
+  const explicitEncoding = config.encoding;
+
+  if (explicitEncoding !== undefined && explicitEncoding !== "base64" && explicitEncoding !== "base58") {
+    return { ok: false, message: 'Unsupported encoding: use "base64" or "base58"' };
+  }
+
+  const order: readonly ("base64" | "base58")[] =
+    explicitEncoding === "base58"
+      ? ["base58"]
+      : explicitEncoding === "base64"
+        ? ["base64"]
+        : ["base64", "base58"];
+
+  for (const enc of order) {
+    const wireBytes = enc === "base64" ? tryDecodeRawBase64Tx(trimmed) : tryDecodeRawBase58Tx(trimmed);
+    if (!wireBytes) continue;
+    try {
+      VersionedTransaction.deserialize(wireBytes);
+      return { ok: true, wireBytes, encoding: enc };
+    } catch {
+      // Try next candidate encoding when encoding was omitted.
+    }
+  }
+
+  return { ok: false, message: "Unable to deserialize Solana transaction (legacy or v0)" };
+}
 
 export function decodeSignedTransaction(
   encoded: unknown,
@@ -1349,6 +1654,22 @@ export function parseSvmAsset(raw: unknown, expectedMint?: string): SvmAssetResp
   const extensions = Array.isArray(raw.extensions)
     ? raw.extensions.filter((e): e is string => typeof e === "string").map((e) => plain(e, 48)).filter(Boolean)
     : [];
+  const decimals = Math.min(18, asNonNegInt(raw.decimals) ?? 6);
+
+  let supply: number | null = asFiniteNonNeg(raw.supply);
+  if (supply === null && typeof raw.supply === "string") {
+    const trimmed = raw.supply.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const scaled = Number(trimmed) / 10 ** decimals;
+      supply = Number.isFinite(scaled) && scaled >= 0 ? scaled : null;
+    } else if (/^\d+\.\d+$/.test(trimmed)) {
+      supply = asFiniteNonNeg(Number(trimmed));
+    }
+  }
+
+  const curve: string | number | null = isValidAddress(raw.curve)
+    ? raw.curve
+    : asFiniteNonNeg(raw.curve);
 
   return {
     slot: asNonNegInt(raw.slot) ?? 0,
@@ -1357,8 +1678,8 @@ export function parseSvmAsset(raw: unknown, expectedMint?: string): SvmAssetResp
     name: typeof raw.name === "string" ? plain(raw.name, 60) : "",
     symbol: typeof raw.symbol === "string" ? plain(raw.symbol, 20) : "",
     uri: typeof raw.uri === "string" ? raw.uri.trim().slice(0, 500) : "",
-    decimals: Math.min(18, asNonNegInt(raw.decimals) ?? 6),
-    supply: asFiniteNonNeg(raw.supply),
+    decimals,
+    supply,
     priceUsd: asFiniteNonNeg(raw.priceUsd ?? raw.price_usd),
     marketCapUsd: asFiniteNonNeg(raw.marketCapUsd ?? raw.market_cap_usd),
     holders: asNonNegInt(raw.holders),
@@ -1370,7 +1691,7 @@ export function parseSvmAsset(raw: unknown, expectedMint?: string): SvmAssetResp
     freezeAuthority: isValidAddress(raw.freezeAuthority ?? raw.freeze_authority)
       ? ((raw.freezeAuthority ?? raw.freeze_authority) as string)
       : null,
-    curve: asFiniteNonNeg(raw.curve),
+    curve,
     pool: isValidAddress(raw.pool) ? raw.pool : null,
     bonded: raw.bonded === true || (typeof raw.bonded === "number" && raw.bonded > 0),
     whole: raw.whole === true || raw.whole === 1,
@@ -1730,7 +2051,8 @@ export interface BloodRpcDeps {
   giveToNode(wireBytes: Uint8Array<ArrayBuffer>): Promise<boolean>;
   seenByNode(signature: string): Promise<Sent | null>;
   readMarketJson(path: string, seconds: number): Promise<unknown>;
-  readAbout(mint: string): Promise<CoinAbout | null>;
+  postMarketJson?: (path: string, body: string | Uint8Array, timeoutMs?: number) => Promise<unknown>;
+  readAbout(mint: string, options?: { skipChainRpc?: boolean }): Promise<CoinAbout | null>;
   rpcCall<T>(method: string, ...params: unknown[]): Promise<T>;
   cache: HybridStateCache;
   now?: () => number;
@@ -1803,6 +2125,27 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
     return live?.slot ?? 0;
   }
 
+  function seedColdAccounts(slot: number, items: readonly SeedAccountItem[]): void {
+    if (!deps.postMarketJson || items.length === 0) return;
+    const payload = encodeSeedBatch(slot, items);
+    if (payload.byteLength <= 10) return;
+    void deps.postMarketJson("/market/rpc/seed", payload, 1_500).catch(() => {});
+  }
+
+  function stripConfigKey(args: readonly unknown[], cfgIdx: number, keyToStrip: string): unknown[] {
+    const cfg = isPlainObject(args[cfgIdx]) ? args[cfgIdx] : undefined;
+    if (!cfg || !(keyToStrip in cfg)) return [...args];
+    const cleaned: Raw = {};
+    for (const [k, v] of Object.entries(cfg)) {
+      if (k !== keyToStrip) cleaned[k] = v;
+    }
+    const head = args.slice(0, cfgIdx);
+    const tail = args.slice(cfgIdx + 1);
+    return Object.keys(cleaned).length > 0 || tail.length > 0
+      ? [...head, cleaned, ...tail]
+      : [...head];
+  }
+
   async function dispatchSingle(req: JsonRpcRequest): Promise<DispatchOutcome> {
     const { id, method, params } = req;
     const arr = Array.isArray(params) ? params : [];
@@ -1844,18 +2187,44 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 4. getBlockHeight (0 RPC via Blood Node /live)
+      // 4. getBlockHeight (0 RPC via anchored Blood SVM /market/rpc/epoch, fallback to Blood Node /live or RPC)
       case "getBlockHeight": {
-        const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
-        if (live) {
-          return {
-            response: makeRpcResult(id, live.blockHeight),
-            source: "blood-node",
-            rpcCalls: 0,
-          };
+        const cfg = isPlainObject(arr[0]) ? arr[0] : undefined;
+        const bloodOnly = cfg?.bloodOnly === true;
+        const wantsFinalized = cfg?.commitment === "finalized";
+        const forwardArgs = stripConfigKey(arr, 0, "bloodOnly");
+
+        if (!wantsFinalized || bloodOnly) {
+          const svmEpoch = parseSvmEpoch(
+            await deps.readMarketJson("/market/rpc/epoch", 1).catch(() => null),
+          );
+          if (svmEpoch && svmEpoch.anchored) {
+            return {
+              response: makeRpcResult(id, svmEpoch.blockHeight),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+          if (svmEpoch === null || bloodOnly) {
+            const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
+            if (live) {
+              return {
+                response: makeRpcResult(id, live.blockHeight),
+                source: "blood-node",
+                rpcCalls: 0,
+              };
+            }
+            if (bloodOnly) {
+              return {
+                response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood Node block height unavailable"),
+                source: "blood-node",
+                rpcCalls: 0,
+              };
+            }
+          }
         }
         try {
-          const height = await deps.rpcCall<number>("getBlockHeight", ...arr);
+          const height = await deps.rpcCall<number>("getBlockHeight", ...forwardArgs);
           return { response: makeRpcResult(id, height), source: "rpc-fallback", rpcCalls: 1 };
         } catch (err) {
           const info = extractRpcErrorDetails(err);
@@ -1867,7 +2236,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 4b. getEpochInfo (RPC-first for accurate finalized blockHeight; bloodOnly synthesizes from Blood Node /live at 0 RPC)
+      // 4b. getEpochInfo (0 RPC via anchored Blood SVM /market/rpc/epoch for default/confirmed; finalized stays exact via RPC unless bloodOnly)
       case "getEpochInfo": {
         if (arr[0] !== undefined && !isPlainObject(arr[0])) {
           return {
@@ -1881,42 +2250,53 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           };
         }
         const cfg = isPlainObject(arr[0]) ? arr[0] : undefined;
-        if (cfg?.bloodOnly === true) {
-          const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
-          if (live) {
-            const slotsInEpoch = 432_000;
+        const bloodOnly = cfg?.bloodOnly === true;
+        const wantsFinalized = cfg?.commitment === "finalized";
+
+        if (!wantsFinalized || bloodOnly) {
+          const svmEpoch = parseSvmEpoch(
+            await deps.readMarketJson("/market/rpc/epoch", 1).catch(() => null),
+          );
+          if (svmEpoch && svmEpoch.anchored) {
             return {
               response: makeRpcResult(id, {
-                absoluteSlot: live.slot,
-                blockHeight: live.blockHeight,
-                epoch: Math.floor(live.slot / slotsInEpoch),
-                slotIndex: live.slot % slotsInEpoch,
-                slotsInEpoch,
-                transactionCount: null,
+                absoluteSlot: svmEpoch.slot,
+                blockHeight: svmEpoch.blockHeight,
+                epoch: svmEpoch.epoch,
+                slotIndex: svmEpoch.slotIndex,
+                slotsInEpoch: svmEpoch.slotsInEpoch,
+                transactionCount: svmEpoch.transactionCount,
               }),
+              source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+          if (bloodOnly) {
+            const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
+            if (live) {
+              const slotsInEpoch = 432_000;
+              return {
+                response: makeRpcResult(id, {
+                  absoluteSlot: live.slot,
+                  blockHeight: live.blockHeight,
+                  epoch: Math.floor(live.slot / slotsInEpoch),
+                  slotIndex: live.slot % slotsInEpoch,
+                  slotsInEpoch,
+                  transactionCount: null,
+                }),
+                source: "blood-node",
+                rpcCalls: 0,
+              };
+            }
+            return {
+              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood Node live slot unavailable"),
               source: "blood-node",
               rpcCalls: 0,
             };
           }
-          return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood Node live slot unavailable"),
-            source: "blood-node",
-            rpcCalls: 0,
-          };
         }
 
-        let forwardArgs = arr;
-        if (cfg && "bloodOnly" in cfg) {
-          const cleaned: Raw = {};
-          for (const [k, v] of Object.entries(cfg)) {
-            if (k !== "bloodOnly") cleaned[k] = v;
-          }
-          forwardArgs =
-            Object.keys(cleaned).length > 0 || arr.length > 1
-              ? [cleaned, ...arr.slice(1)]
-              : [];
-        }
-
+        const forwardArgs = stripConfigKey(arr, 0, "bloodOnly");
         try {
           const epochInfo = await deps.rpcCall<unknown>("getEpochInfo", ...forwardArgs);
           return { response: makeRpcResult(id, epochInfo), source: "rpc-fallback", rpcCalls: 1 };
@@ -1930,16 +2310,25 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 5. getLatestBlockhash (0 RPC via Blood Node /blockhash)
+      // 5. getLatestBlockhash (0 RPC via Blood Node /blockhash + anchored Blood SVM /market/rpc/epoch blockHeight)
       case "getLatestBlockhash": {
-        const bh = parseNodeBlockhash(await deps.fetchNodeBlockhash().catch(() => null));
+        const [bhRaw, epochRaw] = await Promise.all([
+          deps.fetchNodeBlockhash().catch(() => null),
+          deps.readMarketJson("/market/rpc/epoch", 1).catch(() => null),
+        ]);
+        const bh = parseNodeBlockhash(bhRaw);
         if (bh) {
+          const svmEpoch = parseSvmEpoch(epochRaw);
+          const lastValidBlockHeight =
+            svmEpoch && svmEpoch.anchored
+              ? svmEpoch.blockHeight + bh.left
+              : bh.lastValidBlockHeight;
           return {
             response: makeRpcResult(id, {
               context: { slot: bh.slot },
               value: {
                 blockhash: bh.blockhash,
-                lastValidBlockHeight: bh.lastValidBlockHeight,
+                lastValidBlockHeight,
               },
             }),
             source: "blood-node",
@@ -2168,7 +2557,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 9b. simulateTransaction (validated passthrough to upstream RPC)
+      // 9b. simulateTransaction (Blood SVM POST /market/rpc/simulate FIRST -> 0 RPC when sure, clean fallback to RPC)
       case "simulateTransaction": {
         if (typeof arr[0] !== "string" || arr[0].trim().length === 0) {
           return {
@@ -2192,6 +2581,43 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
             rpcCalls: 0,
           };
         }
+
+        const config = isPlainObject(arr[1]) ? arr[1] : {};
+        const wantInner = config.innerInstructions === true;
+        const canUseLocalSvm =
+          typeof deps.postMarketJson === "function" &&
+          config.sigVerify !== true &&
+          config.replaceRecentBlockhash !== false &&
+          !isPlainObject(config.accounts);
+
+        if (canUseLocalSvm) {
+          const decoded = decodeTransactionBytes(arr[0], config);
+          if (decoded.ok) {
+            const path = wantInner ? "/market/rpc/simulate?inner=1" : "/market/rpc/simulate";
+            const svmSim = parseSvmSimulate(
+              await deps.postMarketJson!(path, decoded.wireBytes, 2_500).catch(() => null),
+            );
+            if (svmSim && svmSim.sure) {
+              return {
+                response: makeRpcResult(id, {
+                  context: { slot: svmSim.slot },
+                  value: {
+                    err: svmSim.err,
+                    logs: svmSim.logs,
+                    accounts: null,
+                    unitsConsumed: svmSim.unitsConsumed,
+                    returnData: svmSim.returnData,
+                    loadedAccountsDataSize: svmSim.loadedAccountsDataSize,
+                    ...(wantInner ? { innerInstructions: svmSim.innerInstructions } : {}),
+                  },
+                }),
+                source: "blood-svm",
+                rpcCalls: 0,
+              };
+            }
+          }
+        }
+
         try {
           const sim = await deps.rpcCall<unknown>("simulateTransaction", ...arr);
           return { response: makeRpcResult(id, sim), source: "rpc-fallback", rpcCalls: 1 };
@@ -2205,7 +2631,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 10. getSignatureStatuses (Blood Node /sent + Blood SVM /market/explorer/tx FIRST -> 0 RPC)
+      // 10. getSignatureStatuses (Single batch POST /market/rpc/statuses FIRST -> 0 RPC, bounded courier check, single RPC fill)
       case "getSignatureStatuses": {
         const sigs = arr[0];
         if (!Array.isArray(sigs) || sigs.length === 0 || sigs.length > 256) {
@@ -2235,44 +2661,94 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         const sources: BloodSource[] = [];
         let maxSlot = 0;
 
-        await Promise.all(
-          sigs.map(async (sig, idx) => {
-            const [sent, svmRaw] = await Promise.all([
-              deps.seenByNode(sig as string).catch(() => null),
-              deps.readMarketJson(`/market/explorer/tx/${sig}`, 5).catch(() => null),
-            ]);
+        if (typeof deps.postMarketJson === "function") {
+          const batchRaw = await deps
+            .postMarketJson("/market/rpc/statuses", (sigs as string[]).join("\n"), 1_500)
+            .catch(() => null);
+          const parsedBatch = parseSvmStatusesBatch(batchRaw, sigs.length);
+          if (parsedBatch && parsedBatch.slot > maxSlot) maxSlot = parsedBatch.slot;
 
-            const svmTx = parseSvmTx(svmRaw);
-            if (svmTx && svmTx.slot !== null) {
-              if (svmTx.slot > maxSlot) maxSlot = svmTx.slot;
-              const errVal = svmTx.ok ? null : (svmTx.err ?? { Custom: 0 });
+          const unresolvedIndices: number[] = [];
+          for (let idx = 0; idx < sigs.length; idx++) {
+            const entry = parsedBatch?.statuses[idx] ?? null;
+            if (entry) {
+              if (entry.slot > maxSlot) maxSlot = entry.slot;
+              const errVal = entry.ok ? null : (entry.err ?? { Custom: 0 });
               results[idx] = {
-                slot: svmTx.slot,
+                slot: entry.slot,
                 confirmations: null,
                 err: errVal,
-                status: svmTx.ok ? { Ok: null } : { Err: errVal },
+                status: entry.ok ? { Ok: null } : { Err: errVal },
                 confirmationStatus: "confirmed",
               };
               sources.push("blood-svm");
-              return;
+            } else {
+              unresolvedIndices.push(idx);
             }
+          }
 
-            if (sent && sent.slot !== undefined) {
-              if (sent.slot > maxSlot) maxSlot = sent.slot;
-              results[idx] = {
-                slot: sent.slot,
-                confirmations: null,
-                err: null,
-                status: { Ok: null },
-                confirmationStatus: "confirmed",
-              };
-              sources.push("blood-node");
-              return;
-            }
+          if (unresolvedIndices.length > 0 && unresolvedIndices.length <= 8) {
+            await Promise.all(
+              unresolvedIndices.map(async (idx) => {
+                const sent = await deps.seenByNode(sigs[idx] as string).catch(() => null);
+                if (sent && sent.slot !== undefined) {
+                  if (sent.slot > maxSlot) maxSlot = sent.slot;
+                  results[idx] = {
+                    slot: sent.slot,
+                    confirmations: null,
+                    err: null,
+                    status: { Ok: null },
+                    confirmationStatus: "confirmed",
+                  };
+                  sources.push("blood-node");
+                  return;
+                }
+                missingIndices.push(idx);
+              }),
+            );
+          } else {
+            for (const idx of unresolvedIndices) missingIndices.push(idx);
+          }
+        } else {
+          await Promise.all(
+            sigs.map(async (sig, idx) => {
+              const [sent, svmRaw] = await Promise.all([
+                deps.seenByNode(sig as string).catch(() => null),
+                deps.readMarketJson(`/market/explorer/tx/${sig}`, 5).catch(() => null),
+              ]);
 
-            missingIndices.push(idx);
-          }),
-        );
+              const svmTx = parseSvmTx(svmRaw);
+              if (svmTx && svmTx.slot !== null) {
+                if (svmTx.slot > maxSlot) maxSlot = svmTx.slot;
+                const errVal = svmTx.ok ? null : (svmTx.err ?? { Custom: 0 });
+                results[idx] = {
+                  slot: svmTx.slot,
+                  confirmations: null,
+                  err: errVal,
+                  status: svmTx.ok ? { Ok: null } : { Err: errVal },
+                  confirmationStatus: "confirmed",
+                };
+                sources.push("blood-svm");
+                return;
+              }
+
+              if (sent && sent.slot !== undefined) {
+                if (sent.slot > maxSlot) maxSlot = sent.slot;
+                results[idx] = {
+                  slot: sent.slot,
+                  confirmations: null,
+                  err: null,
+                  status: { Ok: null },
+                  confirmationStatus: "confirmed",
+                };
+                sources.push("blood-node");
+                return;
+              }
+
+              missingIndices.push(idx);
+            }),
+          );
+        }
 
         let rpcCalls = 0;
         if (missingIndices.length > 0) {
@@ -2407,6 +2883,23 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           const slot = asNonNegInt(rpcRes?.context?.slot) ?? (await currentLiveSlot());
           const lamports = asNonNegInt(rpcRes?.value) ?? 0;
           deps.cache.setBalance(address, slot, lamports, now());
+          if (lamports === 0) {
+            seedColdAccounts(slot, [{ address, account: null }]);
+          } else if (!svmBal?.known && isOnCurveAddress(address)) {
+            seedColdAccounts(slot, [
+              {
+                address,
+                account: {
+                  data: ["", "base64"],
+                  executable: false,
+                  lamports,
+                  owner: SYSTEM_PROGRAM_ID,
+                  rentEpoch: 0,
+                  space: 0,
+                },
+              },
+            ]);
+          }
           return {
             response: makeRpcResult(id, { context: { slot }, value: lamports }),
             source: "rpc-fallback",
@@ -2422,7 +2915,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 12a. getAccountInfo (Hybrid Local Account-State)
+      // 12a. getAccountInfo (Hybrid Local Account-State + write-through seed)
       case "getAccountInfo": {
         const address = arr[0];
         if (!isValidAddress(address)) {
@@ -2478,6 +2971,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               rpcRes?.value === null ? null : normalizeUpstreamAccountValue(rpcRes?.value);
             if (rpcRes?.value === null || normalized !== null) {
               deps.cache.setAccount(address, slot, normalized, now());
+              seedColdAccounts(slot, [{ address, account: normalized }]);
             }
           }
           return { response: makeRpcResult(id, rpcRes), source: "rpc-fallback", rpcCalls: 1 };
@@ -2491,7 +2985,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 12b. getMultipleAccounts (Hybrid Local Account-State + single batched RPC fill)
+      // 12b. getMultipleAccounts (Atomic POST /market/rpc/accounts + LRU cache + single batched RPC fill + write-through seed)
       case "getMultipleAccounts": {
         const keys = arr[0];
         if (!Array.isArray(keys) || keys.length > 100) {
@@ -2558,8 +3052,40 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         const sources: BloodSource[] = [];
         let maxSlot = 0;
 
-        if (noCache) {
+        if (typeof deps.postMarketJson === "function") {
+          const batchRaw = await deps
+            .postMarketJson("/market/rpc/accounts", (keys as string[]).join("\n"), 2_000)
+            .catch(() => null);
+          const validBatch =
+            isPlainObject(batchRaw) &&
+            Array.isArray(batchRaw.accounts) &&
+            batchRaw.accounts.length === keys.length;
+          const batchSlot = validBatch ? asNonNegInt(batchRaw.slot) ?? 0 : 0;
+          const batchAccounts = validBatch ? (batchRaw.accounts as unknown[]) : null;
+          if (batchSlot > maxSlot) maxSlot = batchSlot;
+
           for (let idx = 0; idx < keys.length; idx++) {
+            const address = keys[idx] as string;
+            const svmAcc = batchAccounts ? parseSvmAccount(batchAccounts[idx], batchSlot) : null;
+            if (svmAcc && svmAcc.known && svmAcc.sure && !svmAcc.stale) {
+              if (svmAcc.slot > maxSlot) maxSlot = svmAcc.slot;
+              const fullValue = svmAcc.account ? toRpcAccountValue(svmAcc.account) : null;
+              deps.cache.setAccount(address, svmAcc.slot, fullValue, now());
+              values[idx] = fullValue ? toRpcAccountValue(fullValue, dataSlice) : null;
+              sources.push("blood-svm");
+              continue;
+            }
+
+            if (!noCache) {
+              const cached = deps.cache.getAccount(address, now());
+              if (cached) {
+                if (cached.slot > maxSlot) maxSlot = cached.slot;
+                values[idx] = cached.value ? toRpcAccountValue(cached.value, dataSlice) : null;
+                sources.push("blood-hybrid-cache");
+                continue;
+              }
+            }
+
             missingIndices.push(idx);
           }
         } else {
@@ -2578,12 +3104,14 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
                 return;
               }
 
-              const cached = deps.cache.getAccount(address, now());
-              if (cached) {
-                if (cached.slot > maxSlot) maxSlot = cached.slot;
-                values[idx] = cached.value ? toRpcAccountValue(cached.value, dataSlice) : null;
-                sources.push("blood-hybrid-cache");
-                return;
+              if (!noCache) {
+                const cached = deps.cache.getAccount(address, now());
+                if (cached) {
+                  if (cached.slot > maxSlot) maxSlot = cached.slot;
+                  values[idx] = cached.value ? toRpcAccountValue(cached.value, dataSlice) : null;
+                  sources.push("blood-hybrid-cache");
+                  return;
+                }
               }
 
               missingIndices.push(idx);
@@ -2605,6 +3133,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
             const rpcSlot = asNonNegInt(rpcRes?.context?.slot) ?? 0;
             if (rpcSlot > maxSlot) maxSlot = rpcSlot;
             const rpcVals = Array.isArray(rpcRes?.value) ? rpcRes.value : [];
+            const seededItems: SeedAccountItem[] = [];
             for (let i = 0; i < missingIndices.length; i++) {
               const idx = missingIndices[i];
               const address = keys[idx] as string;
@@ -2612,8 +3141,14 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               const normalized = rawVal === null ? null : normalizeUpstreamAccountValue(rawVal);
               if (!dataSlice && (rawVal === null || normalized !== null)) {
                 deps.cache.setAccount(address, rpcSlot, normalized, now());
+                seededItems.push({ address, account: normalized });
               }
               values[idx] = normalized;
+            }
+            if (seededItems.length > 0) {
+              const seedSlot =
+                rpcSlot > 0 ? rpcSlot : maxSlot > 0 ? maxSlot : await currentLiveSlot();
+              seedColdAccounts(seedSlot, seededItems);
             }
           } catch (err) {
             const info = extractRpcErrorDetails(err);
@@ -2703,7 +3238,9 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
             },
             encoding,
           );
-          if (formatted.value.length > 0 || bloodOnly) {
+          const canShortCircuitSvm =
+            bloodOnly || (mintFilter !== undefined && formatted.value.length > 0);
+          if (canShortCircuitSvm) {
             return {
               response: makeRpcResult(id, formatted),
               source: "blood-svm",
@@ -2712,8 +3249,9 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           }
         }
 
+        const forwardArgs = stripConfigKey(arr, 2, "bloodOnly");
         try {
-          const rpcRes = await deps.rpcCall<unknown>("getTokenAccountsByOwner", ...arr);
+          const rpcRes = await deps.rpcCall<unknown>("getTokenAccountsByOwner", ...forwardArgs);
           return { response: makeRpcResult(id, rpcRes), source: "rpc-fallback", rpcCalls: 1 };
         } catch (err) {
           if (svmTokens && encoding !== null) {
@@ -2854,9 +3392,9 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         );
 
         if (svmAsset && svmAsset.found) {
-          // Only invoke readAbout when off-chain URI or metadata is present so tracked coins stay 0 RPC.
+          // Only invoke readAbout with skipChainRpc: true so tracked coins stay strictly 0 RPC.
           const about = svmAsset.uri
-            ? await deps.readAbout(mint).catch(() => null)
+            ? await deps.readAbout(mint, { skipChainRpc: true }).catch(() => null)
             : null;
           return {
             response: makeRpcResult(id, formatDasAsset(svmAsset, about)),

@@ -3,6 +3,7 @@ import "server-only";
 // The node's feed, read by this site's server so that browsers never talk to the node itself.
 
 const NODE_URL = process.env.NODE_URL ?? "http://127.0.0.1:4790";
+const SEND_KEY = process.env.SEND_KEY ?? "";
 
 /** The last good answer of each page, served while the node restarts. */
 const last = new Map<string, string>();
@@ -64,6 +65,33 @@ export function readMarket(path: string, seconds: number): Promise<string | null
   })();
   marketAsked.set(path, { until: now + seconds * 1000, answer });
   return answer;
+}
+
+/** Direct uncached POST to the node's `/market/...` RPC endpoints (batch accounts, statuses, simulate, seed).
+ *  Attaches `x-send-key` when `SEND_KEY` is configured and returns the response text on 2xx, or `null` on failure. */
+export async function postMarket(
+  path: string,
+  body: string | Uint8Array,
+  timeoutMs = 2_000,
+): Promise<string | null> {
+  try {
+    const headers: Record<string, string> = {
+      "content-type": typeof body === "string" ? "text/plain; charset=utf-8" : "application/octet-stream",
+    };
+    if (SEND_KEY) headers["x-send-key"] = SEND_KEY;
+    const payload: BodyInit = typeof body === "string" ? body : new Uint8Array(body);
+    const response = await fetch(NODE_URL + path, {
+      method: "POST",
+      headers,
+      body: payload,
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok ? await response.text() : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Answers a browser. `seconds` is how long the CDN may hand the same answer to everybody. */
