@@ -396,13 +396,73 @@ test("parseBschHeader validates BSCH v1 strict/audit frames and rejects invalid 
 // 3. `GET /api/schedule` — Zero-RPC live aggregation, headers, and degradation
 // ---------------------------------------------------------------------------
 
-test("GET /api/schedule merges blood-state + blood-node with X-Blood-Rpc-Calls: 0 and degrades gracefully without 500", async () => {
+test("GET /api/schedule merges blood-state + blood-node with X-Blood-Rpc-Calls: 0, caches 10s, and degrades gracefully without 500", async () => {
   const { GET, dynamic } = await loadScheduleRoute();
   assert.equal(dynamic, "force-dynamic");
 
   const originalFetch = globalThis.fetch;
+  const originalNow = Date.now;
+  let fakeNow = originalNow();
+  Date.now = () => fakeNow;
+
   try {
-    // Case A: Both blood-state and blood-node respond cleanly
+    // Case C first (empty cache): Both upstreams restarting -> 503 with no-store (never 500)
+    globalThis.fetch = (async () => {
+      throw new Error("Upstream restarting");
+    }) as typeof fetch;
+
+    const resDown = await GET(
+      new Request("http://localhost/api/schedule", { headers: { "x-forwarded-for": "10.0.0.3" } }),
+    );
+    assert.equal(resDown.status, 503);
+    assert.equal(resDown.headers.get("cache-control"), "no-store");
+    assert.equal(resDown.headers.get("x-blood-rpc-calls"), "0");
+    assert.equal(resDown.headers.get("x-blood-source"), "blood-state+blood-node");
+    const bodyDown = await resDown.json();
+    assert.equal(bodyDown.ok, false);
+    assert.equal(bodyDown.source, "unavailable");
+
+    // Advance past the 10s in-memory TTL for Case B.
+    fakeNow += 11_000;
+
+    // Case B: blood-state restarting (network error), blood-node alive -> 200 degraded (never 500)
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/state/schedule")) {
+        throw new Error("ECONNREFUSED");
+      }
+      return new Response(
+        JSON.stringify({
+          epoch: 765,
+          strict: false,
+          turns: 128,
+          hits: 42,
+          misses: 1,
+          strict_rejects: 0,
+          upcoming: [],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const resNodeOnly = await GET(
+      new Request("http://localhost/api/schedule", { headers: { "x-forwarded-for": "10.0.0.2" } }),
+    );
+    assert.equal(resNodeOnly.status, 200);
+    assert.equal(resNodeOnly.headers.get("x-blood-rpc-calls"), "0");
+    assert.equal(resNodeOnly.headers.get("x-blood-source"), "blood-state+blood-node");
+    const bodyNodeOnly = await resNodeOnly.json();
+    assert.equal(bodyNodeOnly.ok, true);
+    assert.equal(bodyNodeOnly.source, "blood-node");
+    assert.equal(bodyNodeOnly.epoch, 765);
+    assert.equal(bodyNodeOnly.nodeTurns, 128);
+    assert.equal(bodyNodeOnly.nodeHits, 42);
+    assert.equal(bodyNodeOnly.accuracyBps, null);
+
+    // Advance past the 10s in-memory TTL for Case A.
+    fakeNow += 11_000;
+
+    // Case A: Both blood-state and blood-node respond cleanly and stay cached for 10s
     const requestedUrls: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -455,7 +515,7 @@ test("GET /api/schedule merges blood-state + blood-node with X-Blood-Rpc-Calls: 
     assert.equal(resOk.headers.get("x-blood-rpc-calls"), "0");
     assert.equal(
       resOk.headers.get("cache-control"),
-      "public, s-maxage=2, stale-while-revalidate=5",
+      "public, max-age=0, s-maxage=10, stale-while-revalidate=60",
     );
 
     const bodyOk = await resOk.json();
@@ -487,56 +547,14 @@ test("GET /api/schedule merges blood-state + blood-node with X-Blood-Rpc-Calls: 
     assert.ok(requestedUrls.some((u) => u.endsWith("/state/schedule")));
     assert.ok(requestedUrls.some((u) => u.endsWith("/schedule")));
 
-    // Case B: blood-state restarting (network error), blood-node alive -> 200 degraded (never 500)
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url.endsWith("/state/schedule")) {
-        throw new Error("ECONNREFUSED");
-      }
-      return new Response(
-        JSON.stringify({
-          epoch: 765,
-          strict: false,
-          turns: 128,
-          hits: 42,
-          misses: 1,
-          strict_rejects: 0,
-          upcoming: [],
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    }) as typeof fetch;
-
-    const resNodeOnly = await GET(
-      new Request("http://localhost/api/schedule", { headers: { "x-forwarded-for": "10.0.0.2" } }),
+    // Second request within the 10s window reuses in-memory cached state + node responses (0 extra fetches).
+    const resCached = await GET(
+      new Request("http://localhost/api/schedule", { headers: { "x-forwarded-for": "10.0.0.4" } }),
     );
-    assert.equal(resNodeOnly.status, 200);
-    assert.equal(resNodeOnly.headers.get("x-blood-rpc-calls"), "0");
-    assert.equal(resNodeOnly.headers.get("x-blood-source"), "blood-state+blood-node");
-    const bodyNodeOnly = await resNodeOnly.json();
-    assert.equal(bodyNodeOnly.ok, true);
-    assert.equal(bodyNodeOnly.source, "blood-node");
-    assert.equal(bodyNodeOnly.epoch, 765);
-    assert.equal(bodyNodeOnly.nodeTurns, 128);
-    assert.equal(bodyNodeOnly.nodeHits, 42);
-    assert.equal(bodyNodeOnly.accuracyBps, null);
-
-    // Case C: Both upstreams restarting -> 503 with no-store (never 500)
-    globalThis.fetch = (async () => {
-      throw new Error("Upstream restarting");
-    }) as typeof fetch;
-
-    const resDown = await GET(
-      new Request("http://localhost/api/schedule", { headers: { "x-forwarded-for": "10.0.0.3" } }),
-    );
-    assert.equal(resDown.status, 503);
-    assert.equal(resDown.headers.get("cache-control"), "no-store");
-    assert.equal(resDown.headers.get("x-blood-rpc-calls"), "0");
-    assert.equal(resDown.headers.get("x-blood-source"), "blood-state+blood-node");
-    const bodyDown = await resDown.json();
-    assert.equal(bodyDown.ok, false);
-    assert.equal(bodyDown.source, "unavailable");
+    assert.equal(resCached.status, 200);
+    assert.equal(requestedUrls.length, 2);
   } finally {
+    Date.now = originalNow;
     globalThis.fetch = originalFetch;
   }
 });

@@ -8,9 +8,10 @@ use parking_lot::RwLock;
 use rayon::prelude::*;
 use rocksdb::{
     BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DBCompressionType,
-    Direction, IteratorMode, Options, ReadOptions, SliceTransform, WriteBatch, WriteOptions, DB,
+    DataBlockIndexType, Direction, IteratorMode, Options, ReadOptions, SliceTransform, WriteBatch,
+    WriteOptions, DB,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -66,38 +67,98 @@ const META_TXS_COUNT: &[u8] = b"txs_count";
 const META_SIGS_COUNT: &[u8] = b"sigs_count";
 const META_STAKE_VOTE_MIRRORED: &[u8] = b"stake_vote_mirrored";
 
-const HOT_ACCOUNT_SHARDS: usize = 64;
+const HOT_ACCOUNT_SHARDS: usize = 256;
 const HOT_ACCOUNT_SHARD_MASK: usize = HOT_ACCOUNT_SHARDS - 1;
-const HOT_ACCOUNT_MAX_ENTRIES_PER_SHARD: usize = 4_096;
-/// Hard per-shard memory cap (2 MiB * 64 shards = 128 MiB max total RAM).
-const HOT_ACCOUNT_MAX_BYTES_PER_SHARD: usize = 2 * 1024 * 1024;
+/// Default hot account RAM budget when `STATE_HOT_CACHE_MB` is unset (production sets 6144 MiB).
+const HOT_ACCOUNT_DEFAULT_MB: usize = 512;
 /// Skip caching giant single accounts (e.g., multi-MB BPF program binaries) in the hot RAM tier.
 const HOT_ACCOUNT_MAX_ENTRY_DATA_BYTES: usize = 256 * 1024;
 
-const MINT_DECIMALS_SHARDS: usize = 16;
+const MINT_DECIMALS_SHARDS: usize = 64;
 const MINT_DECIMALS_SHARD_MASK: usize = MINT_DECIMALS_SHARDS - 1;
-const MINT_DECIMALS_MAX_ENTRIES_PER_SHARD: usize = 4_096;
+/// 64 shards * 16,500 = 1,056,000 cached SPL/Token-2022 mints (~50 MiB total RAM).
+const MINT_DECIMALS_MAX_ENTRIES_PER_SHARD: usize = 16_500;
+
+const OWNER_TOKEN_CACHE_SHARDS: usize = 64;
+const OWNER_TOKEN_CACHE_SHARD_MASK: usize = OWNER_TOKEN_CACHE_SHARDS - 1;
+/// Owners with more than this many token accounts bypass full-list caching to keep shard memory predictable.
+const OWNER_TOKEN_MAX_ENTRIES_PER_OWNER: usize = 4_096;
 
 /// Minimum number of unique RocksDB misses before dispatching parallel NVMe chunks across Rayon.
 const PARALLEL_MULTI_GET_THRESHOLD: usize = 16;
-const PARALLEL_MULTI_GET_TARGET_QD: usize = 16;
+const PARALLEL_MULTI_GET_TARGET_QD: usize = 32;
+
+/// Compact RAM-cached token account index entry with pre-encoded ASCII Base58 strings
+/// so hot `getTokenAccountsByOwner` responses avoid repeated Base58 encoding and RocksDB prefix scans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedOwnerToken {
+    pub token_account: [u8; 32],
+    pub mint: [u8; 32],
+    pub program: u8,
+    pub token_b58: [u8; 44],
+    pub token_b58_len: u8,
+    pub mint_b58: [u8; 44],
+    pub mint_b58_len: u8,
+}
+
+impl CachedOwnerToken {
+    /// Builds a `CachedOwnerToken` with pre-encoded Base58 strings for both `token_account` and `mint`.
+    pub fn from_parts(token_account: [u8; 32], mint: [u8; 32], program: u8) -> Self {
+        let mut token_b58 = [0u8; 44];
+        let token_b58_len = bs58::encode(&token_account)
+            .onto(&mut token_b58[..])
+            .expect("32-byte pubkey base58 fits in 44 bytes") as u8;
+        let mut mint_b58 = [0u8; 44];
+        let mint_b58_len = bs58::encode(&mint)
+            .onto(&mut mint_b58[..])
+            .expect("32-byte pubkey base58 fits in 44 bytes") as u8;
+        Self {
+            token_account,
+            mint,
+            program,
+            token_b58,
+            token_b58_len,
+            mint_b58,
+            mint_b58_len,
+        }
+    }
+
+    #[inline]
+    pub fn token_str(&self) -> &str {
+        let len = (self.token_b58_len as usize).min(self.token_b58.len());
+        std::str::from_utf8(&self.token_b58[..len]).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn mint_str(&self) -> &str {
+        let len = (self.mint_b58_len as usize).min(self.mint_b58.len());
+        std::str::from_utf8(&self.mint_b58[..len]).unwrap_or("")
+    }
+}
 
 #[inline]
 fn cache_shard_index(key: &[u8; 32], mask: usize) -> usize {
     let mixed = (key[0] as usize)
         ^ ((key[7] as usize).wrapping_mul(31))
         ^ ((key[15] as usize).wrapping_mul(131))
+        ^ ((key[23] as usize).wrapping_mul(197))
         ^ ((key[31] as usize).wrapping_mul(257));
     mixed & mask
 }
 
 #[inline]
-fn approx_hot_account_bytes(val: &Option<StoredAccount>) -> usize {
-    const BASE_OVERHEAD: usize = 128;
+fn approx_hot_account_bytes(val: &Option<Arc<StoredAccount>>) -> usize {
+    const BASE_OVERHEAD: usize = 160;
     match val {
         Some(acct) => BASE_OVERHEAD.saturating_add(acct.data.len()),
-        None => 64,
+        None => 80,
     }
+}
+
+#[inline]
+fn approx_owner_tokens_bytes(entries: &[CachedOwnerToken]) -> usize {
+    const OWNER_OVERHEAD: usize = 128;
+    OWNER_OVERHEAD.saturating_add(entries.len().saturating_mul(std::mem::size_of::<CachedOwnerToken>()))
 }
 
 enum CacheLookup<T> {
@@ -105,8 +166,15 @@ enum CacheLookup<T> {
     Miss(u64),
 }
 
+struct HotAccountEntry {
+    value: Option<Arc<StoredAccount>>,
+    gen: u64,
+}
+
 struct HotAccountShard {
-    entries: HashMap<[u8; 32], Option<StoredAccount>>,
+    entries: HashMap<[u8; 32], HotAccountEntry>,
+    fifo: VecDeque<([u8; 32], u64)>,
+    next_gen: u64,
     approx_bytes: usize,
     write_epoch: u64,
 }
@@ -115,21 +183,48 @@ impl HotAccountShard {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            fifo: VecDeque::new(),
+            next_gen: 1,
             approx_bytes: 0,
             write_epoch: 0,
         }
     }
+
+    #[inline]
+    fn prune_front_tombstones(&mut self, max_steps: usize) {
+        for _ in 0..max_steps {
+            let Some(&(k, g)) = self.fifo.front() else {
+                break;
+            };
+            let is_live = self.entries.get(&k).is_some_and(|e| e.gen == g);
+            if is_live {
+                break;
+            }
+            self.fifo.pop_front();
+        }
+    }
 }
 
-/// 64-shard bounded in-process cache of hot account lookups (`Some(acct)` or cached absence `None`).
+/// 256-shard bounded in-process cache of hot account lookups (`Some(Arc<StoredAccount>)` or cached absence `None`).
 ///
-/// Uses per-shard monotonic write epochs so concurrent read-fills cannot resurrect pre-write values.
+/// Uses per-shard monotonic write epochs so concurrent read-fills cannot resurrect pre-write values,
+/// and O(1) incremental FIFO eviction to avoid bulk `retain` latency stalls.
 struct HotAccountCache {
     shards: Box<[RwLock<HotAccountShard>; HOT_ACCOUNT_SHARDS]>,
+    max_entries_per_shard: usize,
+    max_bytes_per_shard: usize,
 }
 
 impl HotAccountCache {
-    fn new() -> Self {
+    fn new_with_budget_mb(budget_mb: usize) -> Self {
+        let total_bytes = budget_mb.max(1).saturating_mul(1024 * 1024);
+        let max_bytes_per_shard = (total_bytes / HOT_ACCOUNT_SHARDS).max(64 * 1024);
+        // Scale entry limit proportionally to RAM budget (~256B average entry => ~25M accounts at 6 GiB).
+        let max_entries_per_shard = (max_bytes_per_shard / 256).max(1_024);
+        Self::with_limits(max_entries_per_shard, max_bytes_per_shard)
+    }
+
+    fn with_limits(max_entries_per_shard: usize, max_bytes_per_shard: usize) -> Self {
         let vec: Vec<RwLock<HotAccountShard>> = (0..HOT_ACCOUNT_SHARDS)
             .map(|_| RwLock::new(HotAccountShard::new()))
             .collect();
@@ -137,7 +232,11 @@ impl HotAccountCache {
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!("exact HotAccountCache shard count"));
-        Self { shards }
+        Self {
+            shards,
+            max_entries_per_shard: max_entries_per_shard.max(1),
+            max_bytes_per_shard: max_bytes_per_shard.max(256),
+        }
     }
 
     #[inline]
@@ -146,16 +245,16 @@ impl HotAccountCache {
     }
 
     #[inline]
-    fn get_cached(&self, key: &[u8; 32]) -> Option<Option<StoredAccount>> {
+    fn get_cached(&self, key: &[u8; 32]) -> Option<Option<Arc<StoredAccount>>> {
         let guard = self.shard(key).read();
-        guard.entries.get(key).cloned()
+        guard.entries.get(key).map(|e| e.value.clone())
     }
 
     #[inline]
-    fn get_or_epoch(&self, key: &[u8; 32]) -> CacheLookup<Option<StoredAccount>> {
+    fn get_or_epoch(&self, key: &[u8; 32]) -> CacheLookup<Option<Arc<StoredAccount>>> {
         let guard = self.shard(key).read();
-        if let Some(val) = guard.entries.get(key) {
-            CacheLookup::Hit(val.clone())
+        if let Some(entry) = guard.entries.get(key) {
+            CacheLookup::Hit(entry.value.clone())
         } else {
             CacheLookup::Miss(guard.write_epoch)
         }
@@ -164,7 +263,7 @@ impl HotAccountCache {
     fn insert_if_epoch_matches(
         &self,
         key: [u8; 32],
-        value: Option<StoredAccount>,
+        value: Option<Arc<StoredAccount>>,
         expected_epoch: u64,
     ) {
         if let Some(ref acct) = value {
@@ -173,37 +272,51 @@ impl HotAccountCache {
             }
         }
         let entry_bytes = approx_hot_account_bytes(&value);
+        if entry_bytes > self.max_bytes_per_shard {
+            return;
+        }
+
         let mut guard = self.shard(&key).write();
         if guard.write_epoch != expected_epoch {
             return;
         }
+
         if let Some(prev) = guard.entries.remove(&key) {
             guard.approx_bytes = guard
                 .approx_bytes
-                .saturating_sub(approx_hot_account_bytes(&prev));
+                .saturating_sub(approx_hot_account_bytes(&prev.value));
         }
-        if guard.entries.len() >= HOT_ACCOUNT_MAX_ENTRIES_PER_SHARD
-            || guard.approx_bytes.saturating_add(entry_bytes) > HOT_ACCOUNT_MAX_BYTES_PER_SHARD
+
+        // O(1) amortized incremental eviction from FIFO head (zero bulk `retain` stall).
+        while guard.entries.len() >= self.max_entries_per_shard
+            || guard.approx_bytes.saturating_add(entry_bytes) > self.max_bytes_per_shard
         {
-            let mut keep = false;
-            guard.entries.retain(|_, _| {
-                keep = !keep;
-                keep
-            });
-            guard.approx_bytes = guard
-                .entries
-                .values()
-                .map(approx_hot_account_bytes)
-                .sum();
-            if guard.entries.len() >= HOT_ACCOUNT_MAX_ENTRIES_PER_SHARD
-                || guard.approx_bytes.saturating_add(entry_bytes) > HOT_ACCOUNT_MAX_BYTES_PER_SHARD
-            {
+            let Some((old_key, old_gen)) = guard.fifo.pop_front() else {
                 guard.entries.clear();
                 guard.approx_bytes = 0;
+                break;
+            };
+            let is_live = guard
+                .entries
+                .get(&old_key)
+                .is_some_and(|e| e.gen == old_gen);
+            if is_live {
+                if let Some(evicted) = guard.entries.remove(&old_key) {
+                    guard.approx_bytes = guard
+                        .approx_bytes
+                        .saturating_sub(approx_hot_account_bytes(&evicted.value));
+                }
             }
         }
+
+        // Keep FIFO tombstone slack strictly bounded under high invalidation churn.
+        guard.prune_front_tombstones(4);
+
+        let gen = guard.next_gen;
+        guard.next_gen = guard.next_gen.wrapping_add(1);
         guard.approx_bytes = guard.approx_bytes.saturating_add(entry_bytes);
-        guard.entries.insert(key, value);
+        guard.entries.insert(key, HotAccountEntry { value, gen });
+        guard.fifo.push_back((key, gen));
     }
 
     /// Removes `key` and advances the shard's write epoch so in-flight reads cannot refill stale state.
@@ -214,7 +327,12 @@ impl HotAccountCache {
         if let Some(prev) = guard.entries.remove(key) {
             guard.approx_bytes = guard
                 .approx_bytes
-                .saturating_sub(approx_hot_account_bytes(&prev));
+                .saturating_sub(approx_hot_account_bytes(&prev.value));
+            if guard.entries.is_empty() {
+                guard.fifo.clear();
+            } else {
+                guard.prune_front_tombstones(2);
+            }
         }
     }
 
@@ -226,8 +344,15 @@ impl HotAccountCache {
     }
 }
 
+struct MintDecimalsEntry {
+    decimals: u8,
+    gen: u64,
+}
+
 struct MintDecimalsShard {
-    entries: HashMap<[u8; 32], u8>,
+    entries: HashMap<[u8; 32], MintDecimalsEntry>,
+    fifo: VecDeque<([u8; 32], u64)>,
+    next_gen: u64,
     write_epoch: u64,
 }
 
@@ -235,12 +360,28 @@ impl MintDecimalsShard {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            fifo: VecDeque::new(),
+            next_gen: 1,
             write_epoch: 0,
+        }
+    }
+
+    #[inline]
+    fn prune_front_tombstones(&mut self, max_steps: usize) {
+        for _ in 0..max_steps {
+            let Some(&(k, g)) = self.fifo.front() else {
+                break;
+            };
+            if self.entries.get(&k).is_some_and(|e| e.gen == g) {
+                break;
+            }
+            self.fifo.pop_front();
         }
     }
 }
 
-/// 16-shard bounded in-process cache of SPL Token / Token-2022 mint decimals (`data[44]`).
+/// 64-shard bounded in-process cache of SPL Token / Token-2022 mint decimals (`data[44]`),
+/// sized for ~1.05M mints with O(1) incremental FIFO eviction.
 struct MintDecimalsCache {
     shards: Box<[RwLock<MintDecimalsShard>; MINT_DECIMALS_SHARDS]>,
 }
@@ -265,16 +406,16 @@ impl MintDecimalsCache {
     #[inline]
     fn get_or_epoch(&self, key: &[u8; 32]) -> CacheLookup<u8> {
         let guard = self.shard(key).read();
-        if let Some(&decimals) = guard.entries.get(key) {
-            CacheLookup::Hit(decimals)
+        if let Some(entry) = guard.entries.get(key) {
+            CacheLookup::Hit(entry.decimals)
         } else {
             CacheLookup::Miss(guard.write_epoch)
         }
     }
 
-    #[cfg(test)]
+    #[inline]
     fn get_cached(&self, key: &[u8; 32]) -> Option<u8> {
-        self.shard(key).read().entries.get(key).copied()
+        self.shard(key).read().entries.get(key).map(|e| e.decimals)
     }
 
     fn insert_if_epoch_matches(&self, key: [u8; 32], decimals: u8, expected_epoch: u64) {
@@ -282,23 +423,34 @@ impl MintDecimalsCache {
         if guard.write_epoch != expected_epoch {
             return;
         }
-        if !guard.entries.contains_key(&key)
-            && guard.entries.len() >= MINT_DECIMALS_MAX_ENTRIES_PER_SHARD
-        {
-            let mut keep = false;
-            guard.entries.retain(|_, _| {
-                keep = !keep;
-                keep
-            });
+        guard.entries.remove(&key);
+        while guard.entries.len() >= MINT_DECIMALS_MAX_ENTRIES_PER_SHARD {
+            let Some((old_key, old_gen)) = guard.fifo.pop_front() else {
+                guard.entries.clear();
+                break;
+            };
+            if guard.entries.get(&old_key).is_some_and(|e| e.gen == old_gen) {
+                guard.entries.remove(&old_key);
+            }
         }
-        guard.entries.insert(key, decimals);
+        guard.prune_front_tombstones(4);
+        let gen = guard.next_gen;
+        guard.next_gen = guard.next_gen.wrapping_add(1);
+        guard.entries.insert(key, MintDecimalsEntry { decimals, gen });
+        guard.fifo.push_back((key, gen));
     }
 
     #[inline]
     fn invalidate(&self, key: &[u8; 32]) {
         let mut guard = self.shard(key).write();
         guard.write_epoch = guard.write_epoch.wrapping_add(1);
-        guard.entries.remove(key);
+        if guard.entries.remove(key).is_some() {
+            if guard.entries.is_empty() {
+                guard.fifo.clear();
+            } else {
+                guard.prune_front_tombstones(2);
+            }
+        }
     }
 
     #[inline]
@@ -308,13 +460,276 @@ impl MintDecimalsCache {
     }
 }
 
+struct OwnerTokenIndexEntry {
+    tokens: Arc<Vec<CachedOwnerToken>>,
+    bytes: usize,
+    gen: u64,
+}
+
+struct OwnerTokenIndexShard {
+    entries: HashMap<[u8; 32], OwnerTokenIndexEntry>,
+    fifo: VecDeque<([u8; 32], u64)>,
+    next_gen: u64,
+    approx_bytes: usize,
+    write_epoch: u64,
+}
+
+impl OwnerTokenIndexShard {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            fifo: VecDeque::new(),
+            next_gen: 1,
+            approx_bytes: 0,
+            write_epoch: 0,
+        }
+    }
+
+    #[inline]
+    fn prune_front_tombstones(&mut self, max_steps: usize) {
+        for _ in 0..max_steps {
+            let Some(&(k, g)) = self.fifo.front() else {
+                break;
+            };
+            if self.entries.get(&k).is_some_and(|e| e.gen == g) {
+                break;
+            }
+            self.fifo.pop_front();
+        }
+    }
+}
+
+/// 64-shard epoch-fenced RAM index mapping wallet owner pubkeys to their complete pre-encoded
+/// `CachedOwnerToken` list. Invalidated ONLY when token membership changes (ATA create/close/reassign),
+/// never on ordinary balance transfers.
+struct OwnerTokenIndexCache {
+    shards: Box<[RwLock<OwnerTokenIndexShard>; OWNER_TOKEN_CACHE_SHARDS]>,
+    max_entries_per_shard: usize,
+    max_bytes_per_shard: usize,
+}
+
+impl OwnerTokenIndexCache {
+    fn new_with_budget_mb(budget_mb: usize) -> Self {
+        let total_bytes = budget_mb.max(1).saturating_mul(1024 * 1024);
+        let max_bytes_per_shard = (total_bytes / OWNER_TOKEN_CACHE_SHARDS).max(64 * 1024);
+        let max_entries_per_shard = (max_bytes_per_shard / 512).max(1_024);
+        let vec: Vec<RwLock<OwnerTokenIndexShard>> = (0..OWNER_TOKEN_CACHE_SHARDS)
+            .map(|_| RwLock::new(OwnerTokenIndexShard::new()))
+            .collect();
+        let shards: Box<[RwLock<OwnerTokenIndexShard>; OWNER_TOKEN_CACHE_SHARDS]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exact OwnerTokenIndexCache shard count"));
+        Self {
+            shards,
+            max_entries_per_shard,
+            max_bytes_per_shard,
+        }
+    }
+
+    #[inline]
+    fn shard(&self, owner: &[u8; 32]) -> &RwLock<OwnerTokenIndexShard> {
+        &self.shards[cache_shard_index(owner, OWNER_TOKEN_CACHE_SHARD_MASK)]
+    }
+
+    #[inline]
+    fn get_cached(&self, owner: &[u8; 32]) -> Option<Arc<Vec<CachedOwnerToken>>> {
+        let guard = self.shard(owner).read();
+        guard.entries.get(owner).map(|e| Arc::clone(&e.tokens))
+    }
+
+    #[inline]
+    fn get_or_epoch(&self, owner: &[u8; 32]) -> CacheLookup<Arc<Vec<CachedOwnerToken>>> {
+        let guard = self.shard(owner).read();
+        if let Some(entry) = guard.entries.get(owner) {
+            CacheLookup::Hit(Arc::clone(&entry.tokens))
+        } else {
+            CacheLookup::Miss(guard.write_epoch)
+        }
+    }
+
+    fn insert_if_epoch_matches(
+        &self,
+        owner: [u8; 32],
+        tokens: Arc<Vec<CachedOwnerToken>>,
+        expected_epoch: u64,
+    ) {
+        let entry_bytes = approx_owner_tokens_bytes(&tokens);
+        if entry_bytes > self.max_bytes_per_shard {
+            return;
+        }
+        let mut guard = self.shard(&owner).write();
+        if guard.write_epoch != expected_epoch {
+            return;
+        }
+        if let Some(prev) = guard.entries.remove(&owner) {
+            guard.approx_bytes = guard.approx_bytes.saturating_sub(prev.bytes);
+        }
+
+        while guard.entries.len() >= self.max_entries_per_shard
+            || guard.approx_bytes.saturating_add(entry_bytes) > self.max_bytes_per_shard
+        {
+            let Some((old_owner, old_gen)) = guard.fifo.pop_front() else {
+                guard.entries.clear();
+                guard.approx_bytes = 0;
+                break;
+            };
+            if guard
+                .entries
+                .get(&old_owner)
+                .is_some_and(|e| e.gen == old_gen)
+            {
+                if let Some(evicted) = guard.entries.remove(&old_owner) {
+                    guard.approx_bytes = guard.approx_bytes.saturating_sub(evicted.bytes);
+                }
+            }
+        }
+        guard.prune_front_tombstones(4);
+
+        let gen = guard.next_gen;
+        guard.next_gen = guard.next_gen.wrapping_add(1);
+        guard.approx_bytes = guard.approx_bytes.saturating_add(entry_bytes);
+        guard.entries.insert(
+            owner,
+            OwnerTokenIndexEntry {
+                tokens,
+                bytes: entry_bytes,
+                gen,
+            },
+        );
+        guard.fifo.push_back((owner, gen));
+    }
+
+    #[inline]
+    fn invalidate(&self, owner: &[u8; 32]) {
+        let mut guard = self.shard(owner).write();
+        guard.write_epoch = guard.write_epoch.wrapping_add(1);
+        if let Some(prev) = guard.entries.remove(owner) {
+            guard.approx_bytes = guard.approx_bytes.saturating_sub(prev.bytes);
+            if guard.entries.is_empty() {
+                guard.fifo.clear();
+            } else {
+                guard.prune_front_tombstones(2);
+            }
+        }
+    }
+
+    #[inline]
+    fn bump_epoch(&self, owner: &[u8; 32]) {
+        let mut guard = self.shard(owner).write();
+        guard.write_epoch = guard.write_epoch.wrapping_add(1);
+    }
+}
+
+fn filter_cached_owner_tokens(
+    entries: &[CachedOwnerToken],
+    program_filter: Option<u8>,
+    mint_filter: Option<&[u8; 32]>,
+    limit: usize,
+) -> Vec<CachedOwnerToken> {
+    if limit == 0 || entries.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(entries.len().min(limit));
+    for entry in entries {
+        if let Some(prog) = program_filter {
+            if entry.program != prog {
+                continue;
+            }
+        }
+        if let Some(mint) = mint_filter {
+            if entry.mint != *mint {
+                continue;
+            }
+        }
+        out.push(entry.clone());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+fn env_usize_opt(key: &str) -> Option<usize> {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+}
+
+/// Determines whether RocksDB flush/compaction should use `O_DIRECT`.
+///
+/// Honors `STATE_DIRECT_IO_COMPACTION=1|true` or `0|false` explicitly; otherwise enables it only
+/// on Linux production stores backed by direct-IO-capable filesystems (skipping tmpfs/WSL/unit tests).
+fn should_use_direct_io_for_compaction(path: &Path, is_prod: bool) -> bool {
+    if let Ok(val) = std::env::var("STATE_DIRECT_IO_COMPACTION") {
+        let norm = val.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "1" | "true" | "yes") {
+            return true;
+        }
+        if matches!(norm.as_str(), "0" | "false" | "no") {
+            return false;
+        }
+    }
+    if !is_prod || cfg!(test) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !is_non_direct_io_linux_fs(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_non_direct_io_linux_fs(path: &Path) -> bool {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = canonical.to_string_lossy();
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return true;
+    };
+    let mut best_len = 0usize;
+    let mut best_fstype = "";
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let _dev = parts.next();
+        let Some(mount_point) = parts.next() else {
+            continue;
+        };
+        let Some(fstype) = parts.next() else {
+            continue;
+        };
+        let matches_mount = if mount_point == "/" {
+            target.starts_with('/')
+        } else {
+            target.as_ref() == mount_point
+                || (target.starts_with(mount_point)
+                    && target.as_bytes().get(mount_point.len()) == Some(&b'/'))
+        };
+        if matches_mount && mount_point.len() >= best_len {
+            best_len = mount_point.len();
+            best_fstype = fstype;
+        }
+    }
+    matches!(
+        best_fstype,
+        "" | "tmpfs" | "ramfs" | "9p" | "drvfs" | "wslfs" | "overlay" | "fuse" | "fuseblk"
+    )
+}
+
 /// Thread-safe RocksDB NVMe state and archive engine backing Level 3 Blood RPC.
 pub struct StateDb {
     db: Arc<DB>,
     path: PathBuf,
-    write_lock: Mutex<()>,
+    account_write_lock: Mutex<()>,
+    block_write_lock: Mutex<()>,
     hot_accounts: HotAccountCache,
     mint_decimals: MintDecimalsCache,
+    owner_tokens_cache: OwnerTokenIndexCache,
     dirty_seq: AtomicU64,
     snapshot_ready: AtomicBool,
     stake_vote_mirrored: AtomicBool,
@@ -346,7 +761,14 @@ impl StateDb {
         db_opts.create_if_missing(true);
         db_opts.create_missing_column_families(true);
         db_opts.increase_parallelism(cpus);
-        db_opts.set_max_background_jobs(8);
+        // Isolate background compaction from live RPC P99 tail latency.
+        db_opts.set_max_background_jobs(4);
+        db_opts.set_ratelimiter(256 * 1024 * 1024, 100_000, 10);
+        db_opts.set_bytes_per_sync(1024 * 1024);
+        db_opts.set_wal_bytes_per_sync(1024 * 1024);
+        if should_use_direct_io_for_compaction(path, is_prod) {
+            db_opts.set_use_direct_io_for_flush_and_compaction(true);
+        }
         // Keep all SST table readers open to eliminate TableCache eviction thrashing on NVMe.
         db_opts.set_max_open_files(-1);
         db_opts.set_allow_concurrent_memtable_write(true);
@@ -379,6 +801,7 @@ impl StateDb {
         let make_cf_opts = |wb_size: usize,
                             bloom: bool,
                             prefix32: bool,
+                            hash_data_block: bool,
                             bottommost_compression: DBCompressionType|
          -> Options {
             let mut opts = Options::default();
@@ -398,6 +821,10 @@ impl StateDb {
             if bloom {
                 block_opts.set_bloom_filter(10.0, false);
             }
+            if hash_data_block {
+                block_opts.set_data_block_index_type(DataBlockIndexType::BinaryAndHash);
+                block_opts.set_data_block_hash_ratio(0.75);
+            }
             if prefix32 {
                 opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(32));
                 opts.set_memtable_prefix_bloom_ratio(0.1);
@@ -410,39 +837,39 @@ impl StateDb {
         let cf_descriptors = vec![
             ColumnFamilyDescriptor::new(
                 CF_ACCOUNTS,
-                make_cf_opts(primary_wb, true, false, DBCompressionType::Lz4),
+                make_cf_opts(primary_wb, true, false, true, DBCompressionType::Lz4),
             ),
             ColumnFamilyDescriptor::new(
                 CF_OWNER_TOKENS,
-                make_cf_opts(secondary_wb, true, true, DBCompressionType::Lz4),
+                make_cf_opts(secondary_wb, true, true, false, DBCompressionType::Lz4),
             ),
             ColumnFamilyDescriptor::new(
                 CF_OWNER_BY_TOKEN,
-                make_cf_opts(secondary_wb, true, false, DBCompressionType::Lz4),
+                make_cf_opts(secondary_wb, true, false, true, DBCompressionType::Lz4),
             ),
             ColumnFamilyDescriptor::new(
                 CF_BLOCKS,
-                make_cf_opts(secondary_wb, false, false, DBCompressionType::Zstd),
+                make_cf_opts(secondary_wb, false, false, false, DBCompressionType::Zstd),
             ),
             ColumnFamilyDescriptor::new(
                 CF_TXS,
-                make_cf_opts(primary_wb, true, false, DBCompressionType::Zstd),
+                make_cf_opts(primary_wb, true, false, false, DBCompressionType::Zstd),
             ),
             ColumnFamilyDescriptor::new(
                 CF_ADDR_SIGS,
-                make_cf_opts(secondary_wb, true, true, DBCompressionType::Lz4),
+                make_cf_opts(secondary_wb, true, true, false, DBCompressionType::Lz4),
             ),
             ColumnFamilyDescriptor::new(
                 CF_DIRTY_SLOTS,
-                make_cf_opts(small_wb, false, false, DBCompressionType::Lz4),
+                make_cf_opts(small_wb, false, false, false, DBCompressionType::Lz4),
             ),
             ColumnFamilyDescriptor::new(
                 CF_META,
-                make_cf_opts(small_wb, false, false, DBCompressionType::Lz4),
+                make_cf_opts(small_wb, false, false, false, DBCompressionType::Lz4),
             ),
             ColumnFamilyDescriptor::new(
                 CF_EPOCH_STAKES,
-                make_cf_opts(small_wb, true, false, DBCompressionType::Lz4),
+                make_cf_opts(small_wb, true, false, false, DBCompressionType::Lz4),
             ),
         ];
 
@@ -492,12 +919,23 @@ impl StateDb {
             )
         };
 
+        let hot_cache_mb = env_usize_opt("STATE_HOT_CACHE_MB").unwrap_or(HOT_ACCOUNT_DEFAULT_MB);
+        let owner_token_cache_mb = env_usize_opt("STATE_OWNER_TOKEN_CACHE_MB").unwrap_or_else(|| {
+            if hot_cache_mb >= 2048 {
+                512
+            } else {
+                128
+            }
+        });
+
         Ok(Self {
             db: Arc::new(db),
             path: path.to_path_buf(),
-            write_lock: Mutex::new(()),
-            hot_accounts: HotAccountCache::new(),
+            account_write_lock: Mutex::new(()),
+            block_write_lock: Mutex::new(()),
+            hot_accounts: HotAccountCache::new_with_budget_mb(hot_cache_mb),
             mint_decimals: MintDecimalsCache::new(),
+            owner_tokens_cache: OwnerTokenIndexCache::new_with_budget_mb(owner_token_cache_mb),
             dirty_seq: AtomicU64::new(0),
             snapshot_ready: AtomicBool::new(snapshot_ready),
             stake_vote_mirrored: AtomicBool::new(stake_vote_mirrored),
@@ -523,15 +961,41 @@ impl StateDb {
     /// Returns `Some(Some(acct))` on cached account hit, `Some(None)` on cached absence,
     /// and `None` on cache miss.
     #[inline]
+    #[allow(dead_code)]
     pub fn get_account_hot_cached(&self, pubkey: &[u8; 32]) -> Option<Option<StoredAccount>> {
+        self.hot_accounts
+            .get_cached(pubkey)
+            .map(|opt| opt.map(|arc| (*arc).clone()))
+    }
+
+    /// Zero-copy synchronous probe of the 256-shard `HotAccountCache` returning `Arc<StoredAccount>`.
+    ///
+    /// Returns `Some(Some(arc))` on cached hit, `Some(None)` on cached absence, and `None` on miss.
+    #[inline]
+    pub fn get_account_hot_arc(&self, pubkey: &[u8; 32]) -> Option<Option<Arc<StoredAccount>>> {
         self.hot_accounts.get_cached(pubkey)
+    }
+
+    /// Synchronously probes `HotAccountCache` for every key in `keys`, returning `Some(vec)` ONLY if
+    /// 100% of requested keys hit RAM (zero `spawn_blocking`, zero `Vec<u8>` data clones).
+    #[inline]
+    pub fn get_accounts_hot_all(&self, keys: &[[u8; 32]]) -> Option<Vec<Option<Arc<StoredAccount>>>> {
+        if keys.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let cached = self.hot_accounts.get_cached(key)?;
+            out.push(cached);
+        }
+        Some(out)
     }
 
     /// Reads a single account by 32-byte pubkey, serving from `HotAccountCache` on hit
     /// and populating it on RocksDB miss.
     pub fn get_account(&self, key: &[u8; 32]) -> Result<Option<StoredAccount>> {
         let epoch_before = match self.hot_accounts.get_or_epoch(key) {
-            CacheLookup::Hit(acct) => return Ok(acct),
+            CacheLookup::Hit(acct) => return Ok(acct.map(|arc| (*arc).clone())),
             CacheLookup::Miss(epoch) => epoch,
         };
 
@@ -540,25 +1004,29 @@ impl StateDb {
             Some(raw) => {
                 let acct: StoredAccount =
                     bincode::deserialize(raw.as_ref()).context("failed to decode StoredAccount")?;
-                Some(acct)
+                Some(Arc::new(acct))
             }
             None => None,
         };
 
         self.hot_accounts
             .insert_if_epoch_matches(*key, loaded.clone(), epoch_before);
-        Ok(loaded)
+        Ok(loaded.map(|arc| (*arc).clone()))
     }
 
-    /// Batch-reads accounts from `HotAccountCache` first, fetching remaining misses from RocksDB
-    /// in parallel across Rayon chunks (`QD=16`) using sorted `batched_multi_get_cf_opt`,
-    /// populating `HotAccountCache`, and returning results in exact caller key order.
-    pub fn multi_get_accounts(&self, keys: &[[u8; 32]]) -> Result<Vec<Option<StoredAccount>>> {
+    /// Batch-reads accounts as zero-copy `Arc<StoredAccount>` from `HotAccountCache` first,
+    /// fetching remaining misses from RocksDB in parallel across Rayon chunks (`QD=32`) using sorted
+    /// `batched_multi_get_cf_opt` with `async_io = true`, populating `HotAccountCache`, and returning
+    /// results in exact caller key order.
+    pub fn multi_get_accounts_arc(
+        &self,
+        keys: &[[u8; 32]],
+    ) -> Result<Vec<Option<Arc<StoredAccount>>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut results: Vec<Option<StoredAccount>> = vec![None; keys.len()];
+        let mut results: Vec<Option<Arc<StoredAccount>>> = vec![None; keys.len()];
         let mut unique_misses: Vec<([u8; 32], u64)> = Vec::new();
         let mut miss_index_by_key: HashMap<[u8; 32], usize> = HashMap::new();
         let mut miss_positions: Vec<(usize, usize)> = Vec::new();
@@ -596,38 +1064,40 @@ impl StateDb {
             .collect();
         sorted_misses.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        let mut fetched: Vec<Option<StoredAccount>> = vec![None; unique_misses.len()];
+        let mut fetched: Vec<Option<Arc<StoredAccount>>> = vec![None; unique_misses.len()];
 
         if sorted_misses.len() >= PARALLEL_MULTI_GET_THRESHOLD {
             let chunk_size = ((sorted_misses.len() + PARALLEL_MULTI_GET_TARGET_QD - 1)
                 / PARALLEL_MULTI_GET_TARGET_QD)
                 .clamp(4, 32);
 
-            let chunk_results: Vec<Result<Vec<(usize, Option<StoredAccount>)>>> = sorted_misses
-                .par_chunks(chunk_size)
-                .map(|chunk| {
-                    let cf = self.cf(CF_ACCOUNTS)?;
-                    let ropts = ReadOptions::default();
-                    let raw_res = self.db.batched_multi_get_cf_opt(
-                        &cf,
-                        chunk.iter().map(|(k, _)| k),
-                        true,
-                        &ropts,
-                    );
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for ((_, miss_id), res) in chunk.iter().zip(raw_res.into_iter()) {
-                        let acct = match res? {
-                            Some(pinned) => Some(
-                                bincode::deserialize::<StoredAccount>(pinned.as_ref())
-                                    .context("failed to decode StoredAccount")?,
-                            ),
-                            None => None,
-                        };
-                        out.push((*miss_id, acct));
-                    }
-                    Ok(out)
-                })
-                .collect();
+            let chunk_results: Vec<Result<Vec<(usize, Option<Arc<StoredAccount>>)>>> =
+                sorted_misses
+                    .par_chunks(chunk_size)
+                    .map(|chunk| {
+                        let cf = self.cf(CF_ACCOUNTS)?;
+                        let mut ropts = ReadOptions::default();
+                        ropts.set_async_io(true);
+                        let raw_res = self.db.batched_multi_get_cf_opt(
+                            &cf,
+                            chunk.iter().map(|(k, _)| k),
+                            true,
+                            &ropts,
+                        );
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for ((_, miss_id), res) in chunk.iter().zip(raw_res.into_iter()) {
+                            let acct = match res? {
+                                Some(pinned) => Some(Arc::new(
+                                    bincode::deserialize::<StoredAccount>(pinned.as_ref())
+                                        .context("failed to decode StoredAccount")?,
+                                )),
+                                None => None,
+                            };
+                            out.push((*miss_id, acct));
+                        }
+                        Ok(out)
+                    })
+                    .collect();
 
             for chunk_res in chunk_results {
                 for (miss_id, acct) in chunk_res? {
@@ -636,7 +1106,8 @@ impl StateDb {
             }
         } else {
             let cf = self.cf(CF_ACCOUNTS)?;
-            let ropts = ReadOptions::default();
+            let mut ropts = ReadOptions::default();
+            ropts.set_async_io(true);
             let raw_res = self.db.batched_multi_get_cf_opt(
                 &cf,
                 sorted_misses.iter().map(|(k, _)| k),
@@ -645,10 +1116,10 @@ impl StateDb {
             );
             for ((_, miss_id), res) in sorted_misses.iter().zip(raw_res.into_iter()) {
                 fetched[*miss_id] = match res? {
-                    Some(pinned) => Some(
+                    Some(pinned) => Some(Arc::new(
                         bincode::deserialize::<StoredAccount>(pinned.as_ref())
                             .context("failed to decode StoredAccount")?,
-                    ),
+                    )),
                     None => None,
                 };
             }
@@ -666,14 +1137,31 @@ impl StateDb {
         Ok(results)
     }
 
+    /// Batch-reads accounts from `HotAccountCache` first, fetching remaining misses from RocksDB
+    /// in parallel across Rayon chunks (`QD=32`) using sorted `batched_multi_get_cf_opt`,
+    /// populating `HotAccountCache`, and returning results in exact caller key order.
+    pub fn multi_get_accounts(&self, keys: &[[u8; 32]]) -> Result<Vec<Option<StoredAccount>>> {
+        let arcs = self.multi_get_accounts_arc(keys)?;
+        Ok(arcs
+            .into_iter()
+            .map(|opt| opt.map(|arc| (*arc).clone()))
+            .collect())
+    }
+
     /// Batch-reads accounts using `HotAccountCache` + parallel NVMe `multi_get_accounts`.
     #[inline]
     pub fn get_accounts_batch(&self, keys: &[[u8; 32]]) -> Result<Vec<Option<StoredAccount>>> {
         self.multi_get_accounts(keys)
     }
 
-    /// Batch-resolves SPL Token / Token-2022 mint decimals (`data[44]`) using the sharded
-    /// `MintDecimalsCache`, falling back to parallel NVMe `multi_get_accounts` for misses.
+    /// Synchronously probes the 64-shard `MintDecimalsCache` in RAM without touching RocksDB.
+    #[inline]
+    pub fn get_mint_decimals_hot(&self, mint: &[u8; 32]) -> Option<u8> {
+        self.mint_decimals.get_cached(mint)
+    }
+
+    /// Batch-resolves SPL Token / Token-2022 mint decimals (`data[44]`) using the 64-shard
+    /// `MintDecimalsCache`, falling back to parallel NVMe `multi_get_accounts_arc` for misses.
     pub fn get_mint_decimals_batch(&self, mints: &[[u8; 32]]) -> Result<HashMap<[u8; 32], u8>> {
         if mints.is_empty() {
             return Ok(HashMap::new());
@@ -704,7 +1192,7 @@ impl StateDb {
             return Ok(out);
         }
 
-        let fetched = self.multi_get_accounts(&missing_keys)?;
+        let fetched = self.multi_get_accounts_arc(&missing_keys)?;
         for ((mint, epoch_before), opt_acct) in missing_keys
             .into_iter()
             .zip(missing_epochs.into_iter())
@@ -724,6 +1212,7 @@ impl StateDb {
     }
 
     /// Writes a single account and updates its `owner_tokens` secondary index atomically.
+    #[allow(dead_code)]
     pub fn put_account(&self, key: &[u8; 32], acct: &StoredAccount) -> Result<()> {
         self.write_accounts_internal(&[(*key, acct)], false, false)?;
         Ok(())
@@ -831,9 +1320,9 @@ impl StateDb {
         let cf_meta = self.cf(CF_META)?;
 
         let _guard = self
-            .write_lock
+            .account_write_lock
             .lock()
-            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+            .map_err(|_| anyhow!("state db account write lock poisoned"))?;
 
         let existing_accounts = self
             .db
@@ -844,6 +1333,7 @@ impl StateDb {
 
         let mut batch = WriteBatch::default();
         let mut written_keys: Vec<[u8; 32]> = Vec::with_capacity(prepared.len());
+        let mut membership_changed_owners: HashSet<[u8; 32]> = HashSet::new();
         let mut accounts_written: u64 = 0;
         let mut owner_tokens_written: u64 = 0;
         let mut new_accounts_delta: u64 = 0;
@@ -903,15 +1393,19 @@ impl StateDb {
 
             match (item.token_meta, item.encoded_token.as_ref()) {
                 (Some((_mint, new_owner, _amount, _program)), Some(enc_tok)) => {
-                    if let Some(old_owner) = prev_owner {
-                        if old_owner != new_owner {
+                    // Only invalidate OwnerTokenIndexCache when membership changes (create/reassign),
+                    // keeping the RAM index hot across ordinary token balance transfers.
+                    if prev_owner != Some(new_owner) {
+                        if let Some(old_owner) = prev_owner {
                             batch.delete_cf(
                                 &cf_owner_tokens,
                                 owner_token_key(&old_owner, &item.key),
                             );
+                            membership_changed_owners.insert(old_owner);
+                        } else {
+                            owner_tokens_delta += 1;
                         }
-                    } else {
-                        owner_tokens_delta += 1;
+                        membership_changed_owners.insert(new_owner);
                     }
                     batch.put_cf(
                         &cf_owner_tokens,
@@ -926,6 +1420,7 @@ impl StateDb {
                         batch.delete_cf(&cf_owner_tokens, owner_token_key(&old_owner, &item.key));
                         batch.delete_cf(&cf_owner_by_token, item.key);
                         owner_tokens_delta -= 1;
+                        membership_changed_owners.insert(old_owner);
                     }
                 }
             }
@@ -954,6 +1449,9 @@ impl StateDb {
             self.hot_accounts.invalidate(key);
             self.mint_decimals.invalidate(key);
         }
+        for owner in &membership_changed_owners {
+            self.owner_tokens_cache.invalidate(owner);
+        }
 
         if disable_wal {
             let mut wopts = WriteOptions::default();
@@ -970,6 +1468,9 @@ impl StateDb {
             self.hot_accounts.bump_epoch(key);
             self.mint_decimals.bump_epoch(key);
         }
+        for owner in &membership_changed_owners {
+            self.owner_tokens_cache.bump_epoch(owner);
+        }
 
         self.accounts_count.store(new_accts, Ordering::Release);
         self.owner_tokens_count.store(new_ot, Ordering::Release);
@@ -978,6 +1479,7 @@ impl StateDb {
     }
 
     /// Marks an existing account as `stale = true` if its stored `slot` is strictly older than `slot`.
+    #[allow(dead_code)]
     pub fn mark_stale_if_older(&self, key: &[u8; 32], slot: u64) -> Result<()> {
         self.mark_stale_batch_if_older(&[*key], slot)?;
         Ok(())
@@ -990,9 +1492,9 @@ impl StateDb {
         }
         let cf_accounts = self.cf(CF_ACCOUNTS)?;
         let _guard = self
-            .write_lock
+            .account_write_lock
             .lock()
-            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+            .map_err(|_| anyhow!("state db account write lock poisoned"))?;
 
         let mut unique = Vec::with_capacity(keys.len());
         let mut seen = HashSet::with_capacity(keys.len());
@@ -1042,6 +1544,131 @@ impl StateDb {
             }
         }
         Ok(marked)
+    }
+
+    /// Synchronously probes the 64-shard `OwnerTokenIndexCache` in RAM without touching RocksDB.
+    ///
+    /// Returns `Some(vec)` on RAM hit (already filtered by `program_filter`, `mint_filter`, and `limit`),
+    /// or `None` on cache miss.
+    pub fn get_owner_tokens_hot(
+        &self,
+        owner: &[u8; 32],
+        program_filter: Option<u8>,
+        mint_filter: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Option<Vec<CachedOwnerToken>> {
+        if limit == 0 {
+            return Some(Vec::new());
+        }
+        let cached = self.owner_tokens_cache.get_cached(owner)?;
+        Some(filter_cached_owner_tokens(
+            &cached,
+            program_filter,
+            mint_filter,
+            limit,
+        ))
+    }
+
+    /// Returns token accounts owned by `owner` using the 64-shard epoch-fenced `OwnerTokenIndexCache`,
+    /// falling back to a RocksDB `CF_OWNER_TOKENS` prefix scan on miss and populating the complete
+    /// owner token list with pre-encoded Base58 strings into RAM.
+    pub fn get_owner_tokens_cached(
+        &self,
+        owner: &[u8; 32],
+        program_filter: Option<u8>,
+        mint_filter: Option<&[u8; 32]>,
+        limit: usize,
+    ) -> Result<Vec<CachedOwnerToken>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let epoch_before = match self.owner_tokens_cache.get_or_epoch(owner) {
+            CacheLookup::Hit(entries) => {
+                return Ok(filter_cached_owner_tokens(
+                    &entries,
+                    program_filter,
+                    mint_filter,
+                    limit,
+                ));
+            }
+            CacheLookup::Miss(epoch) => epoch,
+        };
+
+        let cf = self.cf(CF_OWNER_TOKENS)?;
+        let mut ropts = ReadOptions::default();
+        ropts.set_prefix_same_as_start(true);
+        ropts.set_iterate_lower_bound(owner.to_vec());
+        if let Some(upper) = next_prefix_32(owner) {
+            ropts.set_iterate_upper_bound(upper.to_vec());
+        }
+
+        let iter = self
+            .db
+            .iterator_cf_opt(&cf, ropts, IteratorMode::From(owner, Direction::Forward));
+
+        let mut all_entries: Vec<CachedOwnerToken> = Vec::with_capacity(limit.min(64));
+        let mut filtered: Vec<CachedOwnerToken> = Vec::with_capacity(limit.min(64));
+        let mut exceeds_cache_cap = false;
+
+        for item in iter {
+            let (k, v) = item?;
+            if k.len() != 64 || &k[0..32] != owner {
+                break;
+            }
+            let entry: OwnerTokenEntry =
+                bincode::deserialize(&v).context("failed to decode OwnerTokenEntry")?;
+            let matches_filter = program_filter.map_or(true, |p| entry.program == p)
+                && mint_filter.map_or(true, |m| entry.mint == *m);
+
+            if !exceeds_cache_cap {
+                if all_entries.len() < OWNER_TOKEN_MAX_ENTRIES_PER_OWNER {
+                    let cached = CachedOwnerToken::from_parts(
+                        entry.token_account,
+                        entry.mint,
+                        entry.program,
+                    );
+                    if matches_filter && filtered.len() < limit {
+                        filtered.push(cached.clone());
+                    }
+                    all_entries.push(cached);
+                } else {
+                    exceeds_cache_cap = true;
+                    all_entries.clear();
+                    all_entries.shrink_to_fit();
+                    if matches_filter && filtered.len() < limit {
+                        filtered.push(CachedOwnerToken::from_parts(
+                            entry.token_account,
+                            entry.mint,
+                            entry.program,
+                        ));
+                    }
+                    if filtered.len() >= limit {
+                        break;
+                    }
+                }
+            } else {
+                if matches_filter {
+                    filtered.push(CachedOwnerToken::from_parts(
+                        entry.token_account,
+                        entry.mint,
+                        entry.program,
+                    ));
+                    if filtered.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !exceeds_cache_cap {
+            self.owner_tokens_cache.insert_if_epoch_matches(
+                *owner,
+                Arc::new(all_entries),
+                epoch_before,
+            );
+        }
+
+        Ok(filtered)
     }
 
     /// Returns token accounts owned by `owner`, optionally filtered by `mint` and/or `program` (`0` = SPL, `1` = Token-2022).
@@ -1145,9 +1772,9 @@ impl StateDb {
         let slot_key = block.slot.to_be_bytes();
 
         let _guard = self
-            .write_lock
+            .block_write_lock
             .lock()
-            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+            .map_err(|_| anyhow!("state db block write lock poisoned"))?;
 
         let block_existed = self.db.get_cf(&cf_blocks, slot_key)?.is_some();
 
@@ -1373,9 +2000,9 @@ impl StateDb {
         let cf_accounts = self.cf(CF_ACCOUNTS)?;
 
         let _guard = self
-            .write_lock
+            .account_write_lock
             .lock()
-            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+            .map_err(|_| anyhow!("state db account write lock poisoned"))?;
 
         let mut old_dirty_keys: Vec<Vec<u8>> = Vec::new();
         let mut dirty_pubkeys: HashSet<[u8; 32]> = HashSet::new();
@@ -1457,10 +2084,15 @@ impl StateDb {
     /// Marks the full snapshot as ready at `snap_slot`, flushing bulk-loaded memtables to disk
     /// and persisting durable metadata counters in `meta`.
     pub fn set_snapshot_ready(&self, snap_slot: u64) -> Result<()> {
-        let _guard = self
-            .write_lock
+        // Canonical lock acquisition order: account_write_lock -> block_write_lock (deadlock-free).
+        let _acct_guard = self
+            .account_write_lock
             .lock()
-            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+            .map_err(|_| anyhow!("state db account write lock poisoned"))?;
+        let _block_guard = self
+            .block_write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db block write lock poisoned"))?;
 
         // Flush bulk-ingested column families (written with disable_wal = true) to durable SSTs.
         for cf_name in [
@@ -1847,9 +2479,9 @@ impl StateDb {
                         return Ok(());
                     }
                     let _guard = self
-                        .write_lock
+                        .account_write_lock
                         .lock()
-                        .map_err(|_| anyhow!("state db write lock poisoned"))?;
+                        .map_err(|_| anyhow!("state db account write lock poisoned"))?;
 
                     let existing = self.db.multi_get_cf(
                         pending
@@ -1932,9 +2564,9 @@ impl StateDb {
 
         if !cancel.load(Ordering::Acquire) {
             let _guard = self
-                .write_lock
+                .account_write_lock
                 .lock()
-                .map_err(|_| anyhow!("state db write lock poisoned"))?;
+                .map_err(|_| anyhow!("state db account write lock poisoned"))?;
             self.db.put_cf(&cf_meta, META_STAKE_VOTE_MIRRORED, [1u8])?;
             self.stake_vote_mirrored.store(true, Ordering::Release);
         }
@@ -2701,5 +3333,258 @@ mod tests {
         // get_accounts_batch delegates to multi_get_accounts and returns identical results from cache.
         let got_alias = db.get_accounts_batch(&query).unwrap();
         assert_eq!(got_alias, got);
+    }
+
+    #[test]
+    fn hot_account_cache_arc_hot_all_and_incremental_fifo_eviction() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let k1 = [0x11u8; 32];
+        let k2 = [0x22u8; 32];
+        let k3 = [0x33u8; 32];
+        let mk_sol = |lamports: u64, slot: u64| StoredAccount {
+            slot,
+            lamports,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: vec![7u8; 32],
+        };
+
+        db.put_accounts_batch(&[(k1, mk_sol(100, 10)), (k2, mk_sol(200, 10))])
+            .unwrap();
+
+        // Cold: get_accounts_hot_all returns None when any key misses.
+        assert!(db.get_account_hot_arc(&k1).is_none());
+        assert!(db.get_accounts_hot_all(&[k1, k2]).is_none());
+
+        // Populate k1 only -> partial hit still returns None for [k1, k2].
+        let _ = db.get_account(&k1).unwrap();
+        assert!(db.get_account_hot_arc(&k1).is_some());
+        assert!(db.get_accounts_hot_all(&[k1, k2]).is_none());
+
+        // multi_get_accounts_arc fills k2 and cached absence k3, sharing Arc for duplicate keys.
+        let arcs = db.multi_get_accounts_arc(&[k1, k2, k3, k2]).unwrap();
+        assert_eq!(arcs.len(), 4);
+        assert_eq!(arcs[0].as_ref().unwrap().lamports, 100);
+        assert_eq!(arcs[1].as_ref().unwrap().lamports, 200);
+        assert!(arcs[2].is_none());
+        assert!(Arc::ptr_eq(arcs[1].as_ref().unwrap(), arcs[3].as_ref().unwrap()));
+
+        // Now 100% of [k1, k2, k3] hit HotAccountCache RAM via get_accounts_hot_all!
+        let all_hot = db.get_accounts_hot_all(&[k1, k2, k3]).unwrap();
+        assert_eq!(all_hot.len(), 3);
+        assert!(Arc::ptr_eq(
+            all_hot[1].as_ref().unwrap(),
+            arcs[1].as_ref().unwrap()
+        ));
+        assert!(all_hot[2].is_none());
+        assert!(db.get_accounts_hot_all(&[]).unwrap().is_empty());
+
+        // Verify O(1) incremental FIFO eviction drops only oldest entries instead of bulk 50% retain.
+        let small_cache = HotAccountCache::with_limits(4, 1024 * 1024);
+        // Generate 6 keys guaranteed to land on the exact same shard (shard 0).
+        let mut same_shard_keys: Vec<[u8; 32]> = Vec::new();
+        for n in 0u32..50_000 {
+            let mut k = [0u8; 32];
+            k[0..4].copy_from_slice(&n.to_le_bytes());
+            if cache_shard_index(&k, HOT_ACCOUNT_SHARD_MASK) == 0 {
+                same_shard_keys.push(k);
+                if same_shard_keys.len() == 6 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_shard_keys.len(), 6);
+
+        for (i, &k) in same_shard_keys.iter().enumerate() {
+            small_cache.insert_if_epoch_matches(k, Some(Arc::new(mk_sol(i as u64, 1))), 0);
+        }
+        // Capacity is 4 -> keys 0 & 1 evicted FIFO; keys 2, 3, 4, 5 MUST ALL remain hot!
+        assert!(small_cache.get_cached(&same_shard_keys[0]).is_none());
+        assert!(small_cache.get_cached(&same_shard_keys[1]).is_none());
+        for k in &same_shard_keys[2..6] {
+            assert!(small_cache.get_cached(k).is_some());
+        }
+    }
+
+    #[test]
+    fn get_mint_decimals_hot_serves_ram_hits_and_invalidates_cleanly() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let mint = [0x5Au8; 32];
+        db.put_account(
+            &mint,
+            &make_mint_account(SPL_TOKEN_PROGRAM_ID, 6, 82, 1_500_000, 10),
+        )
+        .unwrap();
+
+        assert_eq!(db.get_mint_decimals_hot(&mint), None);
+        let map = db.get_mint_decimals_batch(&[mint]).unwrap();
+        assert_eq!(map.get(&mint), Some(&6));
+        assert_eq!(db.get_mint_decimals_hot(&mint), Some(6));
+
+        db.put_account(
+            &mint,
+            &make_mint_account(SPL_TOKEN_PROGRAM_ID, 9, 82, 1_500_000, 11),
+        )
+        .unwrap();
+        assert_eq!(db.get_mint_decimals_hot(&mint), None);
+    }
+
+    #[test]
+    fn owner_token_index_cache_coherency_and_preencoded_base58() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let owner_a = [0xA1u8; 32];
+        let owner_b = [0xB2u8; 32];
+        let mint_1 = [0x11u8; 32];
+        let mint_2 = [0x22u8; 32];
+        let tok_1 = [0x31u8; 32];
+        let tok_2 = [0x32u8; 32];
+        let tok_3 = [0x33u8; 32];
+
+        db.put_accounts_batch(&[
+            (tok_1, make_token_account(SPL_TOKEN_PROGRAM_ID, mint_1, owner_a, 100, 10)),
+            (tok_2, make_token_account(TOKEN_2022_PROGRAM_ID, mint_2, owner_a, 200, 10)),
+        ])
+        .unwrap();
+
+        // Cold RAM miss before first cached lookup.
+        assert!(db.get_owner_tokens_hot(&owner_a, None, None, 10).is_none());
+
+        // Populate via get_owner_tokens_cached with a filter; FULL owner list is cached in RAM!
+        let spl_only = db
+            .get_owner_tokens_cached(&owner_a, Some(0), None, 10)
+            .unwrap();
+        assert_eq!(spl_only.len(), 1);
+        assert_eq!(spl_only[0].token_account, tok_1);
+        assert_eq!(spl_only[0].token_str(), crate::types::encode_pubkey(&tok_1));
+        assert_eq!(spl_only[0].mint_str(), crate::types::encode_pubkey(&mint_1));
+
+        // Subsequent RAM-only hot lookups with different filters/limits hit immediately!
+        let all_hot = db.get_owner_tokens_hot(&owner_a, None, None, 10).unwrap();
+        assert_eq!(all_hot.len(), 2);
+        let t22_hot = db.get_owner_tokens_hot(&owner_a, Some(1), None, 10).unwrap();
+        assert_eq!(t22_hot.len(), 1);
+        assert_eq!(t22_hot[0].token_account, tok_2);
+        let mint2_hot = db
+            .get_owner_tokens_hot(&owner_a, None, Some(&mint_2), 10)
+            .unwrap();
+        assert_eq!(mint2_hot.len(), 1);
+        assert_eq!(mint2_hot[0].token_account, tok_2);
+        let limited = db.get_owner_tokens_hot(&owner_a, None, None, 1).unwrap();
+        assert_eq!(limited.len(), 1);
+
+        // CRITICAL COHERENCY #1: Ordinary balance transfer (owner unchanged) must NOT invalidate cache!
+        db.put_account(
+            &tok_1,
+            &make_token_account(SPL_TOKEN_PROGRAM_ID, mint_1, owner_a, 999_999, 11),
+        )
+        .unwrap();
+        assert!(
+            db.get_owner_tokens_hot(&owner_a, None, None, 10).is_some(),
+            "ordinary balance transfer must keep OwnerTokenIndexCache warm"
+        );
+
+        // CRITICAL COHERENCY #2: ATA creation (prev_owner == None -> Some(owner_a)) MUST invalidate!
+        db.put_account(
+            &tok_3,
+            &make_token_account(SPL_TOKEN_PROGRAM_ID, mint_1, owner_a, 50, 12),
+        )
+        .unwrap();
+        assert!(db.get_owner_tokens_hot(&owner_a, None, None, 10).is_none());
+        let after_create = db.get_owner_tokens_cached(&owner_a, None, None, 10).unwrap();
+        assert_eq!(after_create.len(), 3);
+
+        // Warm owner_b (currently empty -> cached as empty vec).
+        assert!(db.get_owner_tokens_cached(&owner_b, None, None, 10).unwrap().is_empty());
+        assert!(db.get_owner_tokens_hot(&owner_b, None, None, 10).unwrap().is_empty());
+
+        // CRITICAL COHERENCY #3: ATA reassignment (owner_a -> owner_b) MUST invalidate BOTH owners!
+        db.put_account(
+            &tok_3,
+            &make_token_account(SPL_TOKEN_PROGRAM_ID, mint_1, owner_b, 50, 13),
+        )
+        .unwrap();
+        assert!(db.get_owner_tokens_hot(&owner_a, None, None, 10).is_none());
+        assert!(db.get_owner_tokens_hot(&owner_b, None, None, 10).is_none());
+        assert_eq!(db.get_owner_tokens_cached(&owner_a, None, None, 10).unwrap().len(), 2);
+        let b_tokens = db.get_owner_tokens_cached(&owner_b, None, None, 10).unwrap();
+        assert_eq!(b_tokens.len(), 1);
+        assert_eq!(b_tokens[0].token_account, tok_3);
+
+        // CRITICAL COHERENCY #4: ATA close (lamports == 0) MUST invalidate old owner!
+        let closed = StoredAccount {
+            slot: 14,
+            lamports: 0,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+        db.put_account(&tok_3, &closed).unwrap();
+        assert!(db.get_owner_tokens_hot(&owner_b, None, None, 10).is_none());
+        assert!(db.get_owner_tokens_cached(&owner_b, None, None, 10).unwrap().is_empty());
+        // owner_a was unaffected by tok_3 close and stays warm!
+        assert!(db.get_owner_tokens_hot(&owner_a, None, None, 10).is_some());
+    }
+
+    #[test]
+    fn split_block_and_account_write_locks_allow_concurrent_writes() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+
+        let db_a = Arc::clone(&db);
+        let db_b = Arc::clone(&db);
+
+        let t_accts = std::thread::spawn(move || {
+            for i in 0u64..40 {
+                let mut k = [0u8; 32];
+                k[0..8].copy_from_slice(&i.to_le_bytes());
+                db_a.put_account(
+                    &k,
+                    &StoredAccount {
+                        slot: 100 + i,
+                        lamports: 1_000 + i,
+                        owner: SYSTEM_PROGRAM_ID,
+                        executable: false,
+                        rent_epoch: 0,
+                        sure: true,
+                        stale: false,
+                        data: Vec::new(),
+                    },
+                )
+                .unwrap();
+            }
+        });
+
+        let t_blocks = std::thread::spawn(move || {
+            for slot in 100u64..140 {
+                let blk = StoredBlock {
+                    slot,
+                    blockhash: format!("bh-{slot}"),
+                    parent_slot: slot - 1,
+                    block_time: 1_750_000_000 + slot as i64,
+                    tx_count: 0,
+                    signatures: Vec::new(),
+                };
+                db_b.put_block_and_txs(&blk, &[]).unwrap();
+            }
+        });
+
+        t_accts.join().unwrap();
+        t_blocks.join().unwrap();
+
+        assert_eq!(db.indexed_slot(), 139);
+        assert_eq!(db.stats(SnapshotProgress::default()).accounts_count, 40);
+        assert_eq!(db.stats(SnapshotProgress::default()).blocks_count, 40);
     }
 }

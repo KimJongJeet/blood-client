@@ -4,7 +4,9 @@
 ///   HOST         the address it listens on, 127.0.0.1 unless set
 ///   GOSSIP_PORT  set it on a machine with a public address: the node then lists itself on the
 ///                network. Unset, it asks from any free port and nobody calls it.
-///   SEND_KEY     what somebody has to know to hand in a transaction. Unset, nobody can
+///   SEND_KEY               what somebody has to know to hand in a transaction. Unset, nobody can
+///   TPU_IDENTITY_KEY_FILE  optional path to a 64-byte Ed25519 keypair (raw or Solana JSON array)
+///                          used as the mTLS client identity on QUIC TPU lines for SWQoS readiness
 namespace bloodclient
 
 priv const TICK_NS: u64 = 50_000_000
@@ -112,7 +114,74 @@ priv fn deliver(socket: std.os.Fd, mut outbox: Vec<Letter>) -> u64 needs { std.s
     sent
 }
 
-priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } fails { Stopped, std.sys.IoError, std.os.Errno, std.Malformed } {
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Parses a 64-byte Ed25519 keypair (`seed[32] || pubkey[32]`) from either raw 64-byte binary
+/// or a standard Solana CLI JSON byte array (`[u8; 64]`), verifying that `seed` derives `pubkey`.
+pub fn parse_ed25519_keypair(bytes: [u8]) -> Option<Identity> {
+    if bytes.len() == 64 {
+        let id = Identity.from_seed(key_of(bytes[0..32]))
+        return if id.key == key_of(bytes[32..64]) { .Some(id) } else { .None }
+    }
+    let at: u64 = 0
+    while at < bytes.len() && is_json_ws(bytes[at]) { at += 1 }
+    if at >= bytes.len() || bytes[at] != '[' { return .None }
+    at += 1
+    let raw: [u8; 64] = [0; 64]
+    let count: u64 = 0
+    while at < bytes.len() {
+        while at < bytes.len() && is_json_ws(bytes[at]) { at += 1 }
+        if at >= bytes.len() { return .None }
+        if bytes[at] == ']' {
+            at += 1
+            while at < bytes.len() && is_json_ws(bytes[at]) { at += 1 }
+            if at != bytes.len() || count != 64 { return .None }
+            let id = Identity.from_seed(key_of(raw[0..32]))
+            return if id.key == key_of(raw[32..64]) { .Some(id) } else { .None }
+        }
+        if count >= 64 || bytes[at] < '0' || bytes[at] > '9' { return .None }
+        let val: u64 = 0
+        while at < bytes.len() && bytes[at] >= '0' && bytes[at] <= '9' {
+            val = val * 10 + (bytes[at] - '0').to_u64()
+            if val > 255 { return .None }
+            at += 1
+        }
+        raw[count] = val.to_u8()
+        count += 1
+        while at < bytes.len() && is_json_ws(bytes[at]) { at += 1 }
+        if at >= bytes.len() { return .None }
+        if bytes[at] == ',' {
+            at += 1
+            while at < bytes.len() && is_json_ws(bytes[at]) { at += 1 }
+            if at >= bytes.len() || bytes[at] == ']' { return .None }
+        } else if bytes[at] != ']' {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Loads an optional staked TPU mTLS identity from `TPU_IDENTITY_KEY_FILE`.
+/// Returns `.None` cleanly when unset or unreadable/invalid so the node falls back to random `me`.
+priv fn load_tpu_identity() -> Option<Identity> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(path) = std.sys.Env.var_non_empty("TPU_IDENTITY_KEY_FILE") else { return .None }
+    let raw: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = raw else {
+        std.sys.Stdio.eprintln("bloodclient warning: failed to read TPU_IDENTITY_KEY_FILE=$path, falling back to ephemeral identity")
+        return .None
+    }
+    let id = parse_ed25519_keypair(bytes)
+    if id is .None {
+        std.sys.Stdio.eprintln("bloodclient warning: invalid 64-byte Ed25519 keypair in TPU_IDENTITY_KEY_FILE=$path, falling back to ephemeral identity")
+    }
+    id
+}
+
+priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stopped, std.sys.IoError, std.os.Errno, std.Malformed } {
     let web_port = port_setting("PORT", 4790)?
     let gossip_port = port_setting("GOSSIP_PORT", 0)?
     let web_host = std.sys.Env.var_non_empty("HOST") ?? "127.0.0.1"
@@ -136,6 +205,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     std.sys.Net.set_nonblocking(listener, true)?
 
     let me = Identity.from_seed(std.crypto.ed25519_keygen()?)
+    let tpu_me = load_tpu_identity()
     let watch = Watch.new(find_time_server())
     let start = watch.now()
     let contact = Contact {
@@ -151,6 +221,9 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         sockets: 0
     }
     std.sys.Stdio.eprintln("bloodclient ${base58(me.key)}, shred version ${welcome.shred_version}, feed on http://$web_host:$web_port/live")
+    if tpu_me is .Some(tid) {
+        std.sys.Stdio.eprintln("bloodclient tpu mTLS identity ${base58(tid.key)}")
+    }
     let c = Client.new(move me, contact, move entries, key_of(std.sys.Random.bytes(32)?), start)
     // Most leaders stand behind a builder's door, which shows a key of its own. Solana's own client asks for no more either.
     let sender = Courier.new(key_of(std.sys.Random.bytes(32)?), .Door, std.bytes.of_str(word))
@@ -177,36 +250,54 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         let next = std.num.min(tick_at, l.courier.next_ns())
         let wait = if busy || !held.is_empty() || next <= now.ns { 0 } else { next - now.ns }
         std.sys.Poll.wait(mut poll, mut ready, .Some(wait))?
+        // Pass 1 (hot write-path): prioritize HTTP callers (POST /send) and QUIC courier packets,
+        // flushing sealed outbound transaction datagrams immediately before background repair/gossip.
         for event in ready {
-            if event.token.raw == GOSSIP {
-                collect(gossip, watch, mut held)
-            } else if event.token.raw == REPAIR {
-                for _ in 0..BURST {
-                    let .Some(from) = next_packet(repair, mut inbox) else { break }
-                    l.on_packet(c.me, from, inbox, watch.now())
-                }
+            if event.token.raw >= FIRST_CALLER {
+                desk.serve(mut poll, event.token.raw, pages, mut l, watch.now())
+                if !l.courier.outbox.is_empty() { deliver(courier, mut l.courier.outbox) }
             } else if event.token.raw == COURIER {
                 // A leader may send what is dear to read. The blocks do not wait for that.
                 let until = watch.now().ns + HELD_NS
                 for _ in 0..BURST {
                     let .Some(from) = next_packet(courier, mut inbox) else { break }
                     let at = watch.now()
-                    l.courier.on_packet(c.me, from, inbox, at)
+                    if tpu_me is .Some(tid) {
+                        l.courier.on_packet(tid, from, inbox, at)
+                    } else {
+                        l.courier.on_packet(c.me, from, inbox, at)
+                    }
                     if at.ns >= until { break }
                 }
-            } else if event.token.raw == LISTENER {
-                desk.welcome(listener, mut poll, watch.now())
-            } else {
-                desk.serve(mut poll, event.token.raw, pages, mut l, watch.now())
-                // Immediately flush sealed QUIC tx datagrams on POST /send without waiting for the rest of the loop.
-                if !l.courier.outbox.is_empty() { deliver(courier, mut l.courier.outbox) }
             }
         }
-        // Flush any cold-dial or QUIC handshake/tx courier work before gossip draining and block verification.
+        // Flush any cold-dial or QUIC handshake/tx courier work before repair/gossip draining.
         if l.courier.wants_flush() {
             l.courier.tick(c.roster, watch.now())
             deliver(courier, mut l.courier.outbox)
         }
+        // Pass 2 (read-path & network maintenance): bounded shred repair, gossip collection, and TCP accepts.
+        for event in ready {
+            if event.token.raw == REPAIR {
+                let until = watch.now().ns + HELD_NS
+                for _ in 0..BURST {
+                    let .Some(from) = next_packet(repair, mut inbox) else { break }
+                    let at = watch.now()
+                    l.on_packet(c.me, from, inbox, at)
+                    if at.ns >= until { break }
+                }
+            } else if event.token.raw == GOSSIP {
+                collect(gossip, watch, mut held)
+            } else if event.token.raw == LISTENER {
+                desk.welcome(listener, mut poll, watch.now())
+            }
+        }
+        // If shred ends_block just switched active_turn to T+1 or emitted BTAP v2 early frames, flush immediately.
+        if l.courier.wants_flush() {
+            l.courier.tick(c.roster, watch.now())
+            deliver(courier, mut l.courier.outbox)
+        }
+        if !l.tap.early_ready.is_empty() { desk.tell_tap(mut l.tap, mut poll) }
         now = watch.now()
         let until = now.ns + HELD_NS
         while now.ns < until {
@@ -242,6 +333,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         deliver(repair, mut l.outbox)
         l.courier.tick(c.roster, watch.now())
         deliver(courier, mut l.courier.outbox)
+        l.pipe.confirm_from_lane(l.lane, l.past)
         desk.tell(mut l.pipe, mut poll)
         l.tap.confirm_from_lane(l.lane, l.past)
         desk.tell_tap(mut l.tap, mut poll)
@@ -249,7 +341,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let why: str = try { run()?; "" } catch {
         Stopped.NoEntrypoint => "no Solana entrypoint answered",
         Stopped.BadSetting { name, want } => "$name must be $want",

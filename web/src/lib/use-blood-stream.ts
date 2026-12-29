@@ -2,6 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  bloodSocket,
+  type BloodSocketTransport,
+  subscribeBloodState,
+} from "./blood-socket";
+import {
   ALL_STREAM_CHANNELS,
   buildWsSubscribe,
   DEFAULT_WS_URL,
@@ -24,6 +29,8 @@ export interface UseBloodStreamOptions {
   paused?: boolean;
   maxEvents?: number;
   wsUrl?: string;
+  /** Optional callback triggered when native WS fails its initial connection so callers can switch to SSE cleanly. */
+  onWsFallback?: () => void;
 }
 
 export interface UseBloodStreamResult {
@@ -42,7 +49,46 @@ const DEFAULT_MAX_EVENTS = 80;
 const MAX_SEEN_RING = 1_000;
 const RATE_WINDOW_MS = 5_000;
 const MAX_TRACKED_SIGS = 64;
+const WS_CONNECT_FALLBACK_MS = 3_500;
 const SSE_CHANNELS: readonly StreamChannel[] = ALL_STREAM_CHANNELS;
+
+interface SendableSocket {
+  readonly readyState: number;
+  send: (data: string) => void;
+  nextId?: () => number;
+}
+
+const UNSUBSCRIBE_METHOD: Record<WsSubscribeMethod, string> = {
+  slotSubscribe: "slotUnsubscribe",
+  blockSubscribe: "blockUnsubscribe",
+  signatureSubscribe: "signatureUnsubscribe",
+};
+
+function extractStateStreamFees(rawFees: Record<string, unknown> | null): StreamFees | null {
+  if (!rawFees) return null;
+  const direct = extractStreamFees(rawFees);
+  if (direct) return direct;
+  const tiers =
+    rawFees.tiers && typeof rawFees.tiers === "object" && !Array.isArray(rawFees.tiers)
+      ? (rawFees.tiers as Record<string, unknown>)
+      : null;
+  if (!tiers) return null;
+  const readTier = (val: unknown): number | undefined => {
+    if (typeof val === "number" && Number.isFinite(val)) return val;
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      const n = (val as Record<string, unknown>).microLamportsPerCu;
+      if (typeof n === "number" && Number.isFinite(n)) return n;
+    }
+    return undefined;
+  };
+  return extractStreamFees({
+    economy: readTier(tiers.economy),
+    standard: readTier(tiers.standard),
+    fast: readTier(tiers.fast),
+    turbo: readTier(tiers.turbo),
+    ultra: readTier(tiers.ultra),
+  });
+}
 
 function normalizeChannelKey(channels?: StreamChannel[]): string {
   if (!channels || channels.length === 0) return ALL_STREAM_CHANNELS.join(",");
@@ -96,11 +142,16 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
   const rateTimestampsRef = useRef<number[]>([]);
   const lastSlotRef = useRef<number>(0);
   const maxEventsRef = useRef<number>(maxEvents);
-  const wsRef = useRef<WebSocket | null>(null);
+  const wsRef = useRef<SendableSocket | null>(null);
+  const onWsFallbackRef = useRef<(() => void) | undefined>(options?.onWsFallback);
   const nextRpcIdRef = useRef<number>(1);
   const pendingSigsRef = useRef<Set<string>>(new Set());
   const sigByRpcIdRef = useRef<Map<number, string>>(new Map());
   const sigBySubIdRef = useRef<Map<number, string>>(new Map());
+
+  useEffect(() => {
+    onWsFallbackRef.current = options?.onWsFallback;
+  }, [options?.onWsFallback]);
 
   useEffect(() => {
     maxEventsRef.current = maxEvents;
@@ -250,20 +301,184 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
     }
 
     // Native Blood Node WebSocket mode (`slotSubscribe` + `blockSubscribe` + `signatureSubscribe`).
+    // Shares the singleton `BloodSocket` whenever the target URL matches so the browser keeps one socket open.
     const targetWsUrl = resolveWsUrl(explicitWsUrl);
-    let socket: WebSocket | null = null;
+    const ownedRpcIds = new Map<number, WsSubscribeMethod>();
+    const ownedSubIds = new Map<number, WsSubscribeMethod>();
+    let everOpened = false;
+    let fallbackFired = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const sendSubscribe = (ws: WebSocket, method: WsSubscribeMethod, params?: unknown[]) => {
-      const id = nextRpcIdRef.current++;
+    const clearFallbackTimer = () => {
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+
+    const triggerWsFallback = () => {
+      if (cancelled || everOpened || fallbackFired || !onWsFallbackRef.current) return;
+      fallbackFired = true;
+      clearFallbackTimer();
+      onWsFallbackRef.current();
+    };
+
+    if (onWsFallbackRef.current) {
+      fallbackTimer = setTimeout(triggerWsFallback, WS_CONNECT_FALLBACK_MS);
+    }
+
+    const sendSubscribe = (
+      socket: SendableSocket,
+      method: WsSubscribeMethod,
+      params?: unknown[],
+    ) => {
+      const id = socket.nextId ? socket.nextId() : nextRpcIdRef.current++;
+      ownedRpcIds.set(id, method);
       if (method === "signatureSubscribe" && typeof params?.[0] === "string") {
         sigByRpcIdRef.current.set(id, params[0]);
       }
       try {
-        ws.send(buildWsSubscribe(id, method, params));
+        socket.send(buildWsSubscribe(id, method, params));
       } catch {
-        // Socket closing; onclose will schedule reconnect.
+        ownedRpcIds.delete(id);
+        // Socket closing; reconnect lifecycle will re-subscribe.
       }
     };
+
+    const handleWsMessage = (rawData: string) => {
+      if (cancelled) return;
+      const parsed = parseWsNotification(rawData);
+      if (!parsed) return;
+
+      if ("ackId" in parsed) {
+        const method = ownedRpcIds.get(parsed.ackId);
+        if (method) {
+          ownedRpcIds.delete(parsed.ackId);
+          ownedSubIds.set(parsed.subscriptionId, method);
+        }
+        const trackedSig = sigByRpcIdRef.current.get(parsed.ackId);
+        if (trackedSig) {
+          sigByRpcIdRef.current.delete(parsed.ackId);
+          sigBySubIdRef.current.set(parsed.subscriptionId, trackedSig);
+        }
+        return;
+      }
+
+      if ("error" in parsed) {
+        return;
+      }
+
+      // Enrich signatureNotification with locally tracked signature if server omitted it.
+      if (parsed.payload.kind === "signature" && !parsed.payload.signature) {
+        const subId =
+          typeof parsed.payload.subscription === "number" ? parsed.payload.subscription : null;
+        const knownSig = subId !== null ? sigBySubIdRef.current.get(subId) : undefined;
+        if (knownSig) {
+          const enriched: StreamEvent = {
+            ...parsed,
+            id: `ws-sig-${knownSig}`,
+            payload: { ...parsed.payload, signature: knownSig },
+          };
+          ingestEvent(enriched);
+          return;
+        }
+      }
+
+      ingestEvent(parsed);
+    };
+
+    const unsubscribeOwned = (socket: SendableSocket | null) => {
+      if (!socket || socket.readyState !== WebSocket.OPEN || ownedSubIds.size === 0) {
+        ownedSubIds.clear();
+        return;
+      }
+      for (const [subId, method] of ownedSubIds) {
+        const unsubMethod = UNSUBSCRIBE_METHOD[method];
+        const id = socket.nextId ? socket.nextId() : nextRpcIdRef.current++;
+        try {
+          socket.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id,
+              method: unsubMethod,
+              params: [subId],
+            }),
+          );
+        } catch {
+          // Ignore send errors while closing.
+        }
+      }
+      ownedSubIds.clear();
+    };
+
+    // Multiplex onto the shared `BloodSocket` singleton when targeting the default WS endpoint.
+    if (targetWsUrl === bloodSocket.wsUrl) {
+      setStatus(bloodSocket.isOpen() ? "live" : "connecting");
+
+      const unsubState = subscribeBloodState((snap) => {
+        if (cancelled) return;
+        if (snap.slot !== null && snap.slot > lastSlotRef.current) {
+          lastSlotRef.current = snap.slot;
+          setLastSlot(snap.slot);
+        }
+        const pushedFees = extractStateStreamFees(snap.fees);
+        if (pushedFees) setLastFees(pushedFees);
+      });
+
+      const detachConsumer = bloodSocket.attachConsumer({
+        onOpen: (socket: BloodSocketTransport) => {
+          if (cancelled) return;
+          everOpened = true;
+          clearFallbackTimer();
+          attempts = 0;
+          wsRef.current = socket;
+          ownedRpcIds.clear();
+          ownedSubIds.clear();
+          sigByRpcIdRef.current.clear();
+          sigBySubIdRef.current.clear();
+          setStatus("live");
+          sendSubscribe(socket, "slotSubscribe");
+          sendSubscribe(socket, "blockSubscribe", ["all"]);
+          for (const sig of pendingSigsRef.current) {
+            sendSubscribe(socket, "signatureSubscribe", [sig]);
+          }
+        },
+        onMessage: (raw) => handleWsMessage(raw),
+        onError: () => {
+          if (cancelled) return;
+          if (!everOpened) {
+            triggerWsFallback();
+            return;
+          }
+          setStatus(attempts >= 3 ? "error" : "reconnecting");
+        },
+        onClose: (hadOpened) => {
+          wsRef.current = null;
+          ownedRpcIds.clear();
+          ownedSubIds.clear();
+          if (cancelled) return;
+          if (!everOpened && !hadOpened) {
+            triggerWsFallback();
+            return;
+          }
+          attempts += 1;
+          setStatus(attempts >= 3 ? "error" : "reconnecting");
+        },
+      });
+
+      return () => {
+        cancelled = true;
+        clearTimer();
+        clearFallbackTimer();
+        unsubscribeOwned(wsRef.current);
+        wsRef.current = null;
+        detachConsumer();
+        unsubState();
+      };
+    }
+
+    // Standalone WebSocket path when caller overrides `wsUrl` to a non-default endpoint.
+    let socket: WebSocket | null = null;
 
     const connectWs = (isReconnect: boolean) => {
       if (cancelled) return;
@@ -273,14 +488,22 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
       try {
         socket = new WebSocket(targetWsUrl);
       } catch {
-        setStatus("error");
+        if (!everOpened) {
+          triggerWsFallback();
+        } else {
+          setStatus("error");
+        }
         return;
       }
       wsRef.current = socket;
 
       socket.onopen = () => {
         if (cancelled || !socket) return;
+        everOpened = true;
+        clearFallbackTimer();
         attempts = 0;
+        ownedRpcIds.clear();
+        ownedSubIds.clear();
         sigByRpcIdRef.current.clear();
         sigBySubIdRef.current.clear();
         setStatus("live");
@@ -293,42 +516,15 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
 
       socket.onmessage = (message) => {
         if (cancelled || typeof message.data !== "string") return;
-        const parsed = parseWsNotification(message.data);
-        if (!parsed) return;
-
-        if ("ackId" in parsed) {
-          const trackedSig = sigByRpcIdRef.current.get(parsed.ackId);
-          if (trackedSig) {
-            sigByRpcIdRef.current.delete(parsed.ackId);
-            sigBySubIdRef.current.set(parsed.subscriptionId, trackedSig);
-          }
-          return;
-        }
-
-        if ("error" in parsed) {
-          return;
-        }
-
-        // Enrich signatureNotification with locally tracked signature if server omitted it.
-        if (parsed.payload.kind === "signature" && !parsed.payload.signature) {
-          const subId = typeof parsed.payload.subscription === "number" ? parsed.payload.subscription : null;
-          const knownSig = subId !== null ? sigBySubIdRef.current.get(subId) : undefined;
-          if (knownSig) {
-            const enriched: StreamEvent = {
-              ...parsed,
-              id: `ws-sig-${knownSig}`,
-              payload: { ...parsed.payload, signature: knownSig },
-            };
-            ingestEvent(enriched);
-            return;
-          }
-        }
-
-        ingestEvent(parsed);
+        handleWsMessage(message.data);
       };
 
       socket.onerror = () => {
         if (cancelled) return;
+        if (!everOpened) {
+          triggerWsFallback();
+          return;
+        }
         setStatus(attempts >= 3 ? "error" : "reconnecting");
       };
 
@@ -336,6 +532,10 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
         if (wsRef.current === socket) wsRef.current = null;
         socket = null;
         if (cancelled) return;
+        if (!everOpened) {
+          triggerWsFallback();
+          return;
+        }
         attempts += 1;
         setStatus(attempts >= 3 ? "error" : "reconnecting");
         const delay = Math.min(1_000 * 2 ** (attempts - 1), 15_000);
@@ -348,6 +548,7 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
     return () => {
       cancelled = true;
       clearTimer();
+      clearFallbackTimer();
       if (socket) {
         socket.onopen = null;
         socket.onmessage = null;
@@ -384,7 +585,7 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
 
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
-      const rpcId = nextRpcIdRef.current++;
+      const rpcId = ws.nextId ? ws.nextId() : nextRpcIdRef.current++;
       sigByRpcIdRef.current.set(rpcId, trimmed);
       try {
         ws.send(buildWsSubscribe(rpcId, "signatureSubscribe", [trimmed]));

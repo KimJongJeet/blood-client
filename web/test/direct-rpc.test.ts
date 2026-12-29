@@ -432,7 +432,7 @@ test("executeRpcCall parses x-blood-edge-cache, x-blood-edge-colo, and x-blood-o
 // 2. RpcWorkbench & RpcBenchmark Direct Endpoint Wiring
 // ---------------------------------------------------------------------------
 
-test("RpcWorkbench.tsx uses direct https://rpc.bloodclient.app + wss://rpc.bloodclient.app and omits top #speed-test link", () => {
+test("RpcWorkbench.tsx uses direct https://rpc.bloodclient.app + wss://rpc.bloodclient.app/ws and omits top #speed-test link", () => {
   const workbenchSrc = readFileSync(
     resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
     "utf8",
@@ -442,8 +442,8 @@ test("RpcWorkbench.tsx uses direct https://rpc.bloodclient.app + wss://rpc.blood
     'RpcWorkbench.tsx must reference "https://rpc.bloodclient.app"',
   );
   assert.ok(
-    workbenchSrc.includes('"wss://rpc.bloodclient.app"'),
-    'RpcWorkbench.tsx must reference "wss://rpc.bloodclient.app"',
+    workbenchSrc.includes('"wss://rpc.bloodclient.app/ws"'),
+    'RpcWorkbench.tsx must reference "wss://rpc.bloodclient.app/ws"',
   );
   assert.ok(
     workbenchSrc.includes('"/api/rpc"'),

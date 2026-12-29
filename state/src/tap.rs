@@ -1,10 +1,14 @@
 use crate::db::StateDb;
-use crate::events::{LiveAccountChange, LiveBlockEvent, LiveTxEvent, SubscriptionHub};
-use crate::solana::{parse_transaction, try_compute_fast_path_with_overlay, ParsedTx};
+use crate::events::{
+    EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, SubscriptionHub,
+};
+use crate::solana::{
+    parse_transaction, parse_transaction_with_lookup, try_compute_fast_path_with_overlay, ParsedTx,
+};
 use crate::types::{
     decode_pubkey, encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx,
-    MEMO_V1_PROGRAM_ID, MEMO_V2_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
-    TOKEN_2022_PROGRAM_ID, VOTE_PROGRAM_ID,
+    COMPUTE_BUDGET_PROGRAM_ID, MEMO_V1_PROGRAM_ID, MEMO_V2_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID,
+    SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, VOTE_PROGRAM_ID,
 };
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
@@ -14,18 +18,37 @@ use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tracing::{debug, info, warn};
 
 pub const BTAP_MAGIC: &[u8; 4] = b"BTAP";
 pub const BTAP_VERSION: u8 = 1;
+pub const BTAP_TYPE_EARLY_SLOT: u8 = 2;
+pub const BTAP_TYPE_EARLY_BATCH: u8 = 3;
 const BTAP_HEADER_LEN: usize = 8; // 4-byte magic + 4-byte frame_len
-const BTAP_MIN_PAYLOAD_LEN: usize = 1 + 8 + 8 + 8 + 32 + 4; // 61 bytes
+const BTAP_MIN_PAYLOAD_LEN: usize = 1 + 8 + 8 + 8 + 32 + 4; // 61 bytes (v1 block)
+const BTAP_EARLY_SLOT_PAYLOAD_LEN: usize = 1 + 8 + 8; // 17 bytes
+const BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN: usize = 1 + 8 + 8 + 4 + 4; // 25 bytes
 const BTAP_MAX_FRAME_LEN: usize = 64 * 1024 * 1024; // 64 MiB safety cap
 const MAX_HYDRATION_QUEUE: usize = 4_096;
 const SVM_ACCOUNTS_BATCH_MAX: usize = 100;
+const MAX_CONCURRENT_WATCHED_SVM_TASKS: usize = 4;
+
+static TAP_PARSE_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+
+/// Isolated 2-thread Rayon pool for BTAP transaction parsing so block ingestion never steals
+/// global Rayon threads from concurrent RPC `multi_get_accounts_arc` point reads.
+fn tap_parse_pool() -> &'static rayon::ThreadPool {
+    TAP_PARSE_POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("tap-parse-{i}"))
+            .build()
+            .expect("failed to build dedicated 2-thread tap-parse rayon pool")
+    })
+}
 
 /// One decoded `BTAP` v1 block frame received from Blood Node `/tap`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +59,22 @@ pub struct BtapBlock {
     pub blockhash: [u8; 32],
     pub tx_count: u32,
     pub raw_txs: Vec<Vec<u8>>,
+}
+
+/// Decoded `BTAP` v1/v2 frame (confirmed block or opt-in shred-level early slot / batch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtapFrame {
+    Block(BtapBlock),
+    EarlySlot {
+        slot: u64,
+        parent_slot: u64,
+    },
+    EarlyBatch {
+        slot: u64,
+        parent_slot: u64,
+        set_idx: u32,
+        raw_txs: Vec<Vec<u8>>,
+    },
 }
 
 /// Summary produced by `process_block` for metrics and downstream stale hydration.
@@ -49,11 +88,141 @@ pub struct BlockProcessReport {
     pub hot_stale_keys: Vec<[u8; 32]>,
 }
 
+/// Attempts to decode one complete `BTAP` v1 or v2 frame from the front of `buf`.
+///
+/// Supports frame types `1` (confirmed block), `2` (`EARLY_SLOT`), and `3` (`EARLY_BATCH`).
+pub fn try_decode_btap_v2_frame(buf: &mut BytesMut) -> Result<Option<BtapFrame>> {
+    if buf.len() < BTAP_HEADER_LEN {
+        return Ok(None);
+    }
+    if &buf[0..4] != BTAP_MAGIC {
+        bail!("invalid BTAP magic: {:?}", &buf[0..4]);
+    }
+    let frame_len = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+    if frame_len < 1 || frame_len > BTAP_MAX_FRAME_LEN {
+        bail!("invalid BTAP frame_len: {frame_len}");
+    }
+    let total_len = BTAP_HEADER_LEN + frame_len;
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+
+    let frame = buf.split_to(total_len);
+    let payload = &frame[BTAP_HEADER_LEN..];
+    let decoded = decode_btap_v2_payload(payload)?;
+    Ok(Some(decoded))
+}
+
+fn decode_btap_v2_payload(payload: &[u8]) -> Result<BtapFrame> {
+    if payload.is_empty() {
+        bail!("empty BTAP payload");
+    }
+    match payload[0] {
+        BTAP_VERSION => Ok(BtapFrame::Block(decode_btap_payload(payload)?)),
+        BTAP_TYPE_EARLY_SLOT => {
+            if payload.len() < BTAP_EARLY_SLOT_PAYLOAD_LEN {
+                bail!(
+                    "BTAP EARLY_SLOT payload shorter than {} bytes ({} bytes)",
+                    BTAP_EARLY_SLOT_PAYLOAD_LEN,
+                    payload.len()
+                );
+            }
+            let slot = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+            let parent_slot = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+            Ok(BtapFrame::EarlySlot { slot, parent_slot })
+        }
+        BTAP_TYPE_EARLY_BATCH => {
+            if payload.len() < BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN {
+                bail!(
+                    "BTAP EARLY_BATCH payload shorter than {} bytes ({} bytes)",
+                    BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN,
+                    payload.len()
+                );
+            }
+            let slot = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+            let parent_slot = u64::from_le_bytes(payload[9..17].try_into().unwrap());
+            let set_idx = u32::from_le_bytes(payload[17..21].try_into().unwrap());
+            let tx_count = u32::from_le_bytes(payload[21..25].try_into().unwrap());
+
+            let mut pos = BTAP_EARLY_BATCH_FIXED_PAYLOAD_LEN;
+            let mut raw_txs = Vec::with_capacity((tx_count as usize).min(4_096));
+            for i in 0..tx_count {
+                if pos + 4 > payload.len() {
+                    bail!(
+                        "BTAP EARLY_BATCH truncated reading tx_len at index {i}/{tx_count} (slot {slot})"
+                    );
+                }
+                let tx_len =
+                    u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if pos + tx_len > payload.len() {
+                    bail!(
+                        "BTAP EARLY_BATCH truncated reading tx_bytes ({tx_len} bytes) at index {i}/{tx_count} (slot {slot})"
+                    );
+                }
+                raw_txs.push(payload[pos..pos + tx_len].to_vec());
+                pos += tx_len;
+            }
+
+            Ok(BtapFrame::EarlyBatch {
+                slot,
+                parent_slot,
+                set_idx,
+                raw_txs,
+            })
+        }
+        other => bail!("unsupported BTAP frame type: {other}"),
+    }
+}
+
+/// Parses raw Solana wire transactions from an opt-in BTAP v2 `EARLY_BATCH` purely in memory
+/// (never touching RocksDB) on the isolated 2-thread `tap-parse` pool.
+pub fn parse_early_batch_events(raw_txs: Vec<Vec<u8>>) -> Vec<EarlyTxEvent> {
+    if raw_txs.is_empty() {
+        return Vec::new();
+    }
+    tap_parse_pool().install(|| {
+        raw_txs
+            .into_par_iter()
+            .filter_map(|raw| {
+                let parsed = parse_transaction_with_lookup(&raw, |_| None)?;
+                let sig = parsed.signatures.first()?;
+                Some(EarlyTxEvent {
+                    signature: encode_signature(sig),
+                    account_keys: parsed.all_keys.clone(),
+                    program_ids: parsed.programs.clone(),
+                    logs: build_tx_logs(&parsed, None),
+                })
+            })
+            .collect()
+    })
+}
+
+/// Extracts the effective `ComputeBudget::SetComputeUnitPrice` (micro-lamports per CU) from `parsed`.
+#[inline]
+fn extract_cu_price(parsed: &ParsedTx) -> u64 {
+    let mut cu_price: u64 = 0;
+    for ix in &parsed.instructions {
+        let pidx = ix.program_id_index as usize;
+        if pidx >= parsed.static_key_count {
+            continue;
+        }
+        if parsed.all_keys[pidx] == COMPUTE_BUDGET_PROGRAM_ID
+            && ix.data.len() == 9
+            && ix.data[0] == 3
+        {
+            cu_price = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
+        }
+    }
+    cu_price
+}
+
 /// Attempts to decode one complete `BTAP` v1 frame from the front of `buf`.
 ///
 /// - Returns `Ok(None)` when more bytes are needed from the stream.
 /// - Returns `Ok(Some(block))` and advances `buf` past the consumed frame when complete.
 /// - Returns `Err(_)` on invalid magic, unsupported version, oversized frame, or truncated payload.
+#[allow(dead_code)]
 pub fn try_decode_btap_frame(buf: &mut BytesMut) -> Result<Option<BtapBlock>> {
     if buf.len() < BTAP_HEADER_LEN {
         return Ok(None);
@@ -267,16 +436,19 @@ fn prepare_and_persist_block(
     let block_time = block.block_time;
     let has_subs = hub.map_or(false, |h| h.stats().subscriptions > 0);
 
-    // 1. Parse all raw transactions in parallel while preserving block `tx_index` order.
-    let parsed_all: Vec<(u32, Option<ParsedTx>, Vec<u8>)> = block
-        .raw_txs
-        .into_par_iter()
-        .enumerate()
-        .map(|(idx, raw)| {
-            let parsed = parse_transaction(&raw, db.as_ref());
-            (idx as u32, parsed, raw)
-        })
-        .collect();
+    // 1. Parse all raw transactions on the isolated 2-thread tap-parse Rayon pool (never touching
+    // the global Rayon pool used by concurrent RPC multi-get reads), preserving block `tx_index` order.
+    let parsed_all: Vec<(u32, Option<ParsedTx>, Vec<u8>)> = tap_parse_pool().install(|| {
+        block
+            .raw_txs
+            .into_par_iter()
+            .enumerate()
+            .map(|(idx, raw)| {
+                let parsed = parse_transaction(&raw, db.as_ref());
+                (idx as u32, parsed, raw)
+            })
+            .collect()
+    });
 
     let mut stored_txs: Vec<StoredTx> = Vec::with_capacity(parsed_all.len() / 3 + 1);
     let mut signatures: Vec<String> = Vec::with_capacity(parsed_all.len() / 3 + 1);
@@ -331,6 +503,19 @@ fn prepare_and_persist_block(
             });
         }
         non_vote_parsed.push(parsed);
+    }
+
+    // 1b. Feed zero-hop in-process FeeOracle from every indexed block's ComputeBudget priority prices,
+    // even when zero WebSocket clients are subscribed (HTTP priority fee endpoints read it directly).
+    if let Some(hub_ref) = hub {
+        let mut fee_samples: Vec<(u64, Vec<[u8; 32]>)> = Vec::with_capacity(non_vote_parsed.len());
+        for parsed in &non_vote_parsed {
+            let cu_price = extract_cu_price(parsed);
+            if cu_price > 0 {
+                fee_samples.push((cu_price, parsed.writable.clone()));
+            }
+        }
+        hub_ref.fee_oracle().record_block(slot, &fee_samples);
     }
 
     let stored_block = StoredBlock {
@@ -557,6 +742,7 @@ fn prepare_and_persist_block(
 /// 3. Records dirty writable slots during snapshot ingestion, or runs exact native/SPL fast-path
 ///    deltas and marks exotic writable accounts stale once live.
 /// 4. Fans out live block, transaction, and account events to `hub` (when present and subscribed).
+#[allow(dead_code)]
 pub fn process_block(
     db: &Arc<StateDb>,
     block: BtapBlock,
@@ -905,11 +1091,20 @@ pub async fn run_tap_loop(
     hub: Arc<SubscriptionHub>,
 ) {
     let base = node_url.trim_end_matches('/');
-    let tap_url = format!("{base}/tap");
+    let tap_early = std::env::var("STATE_TAP_EARLY")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let tap_url = if tap_early {
+        format!("{base}/tap?early=1")
+    } else {
+        format!("{base}/tap")
+    };
     let accounts_url = format!("{base}/market/rpc/accounts");
 
     let hydration_queue = Arc::new(Mutex::new(StaleHydrationQueue::default()));
     let hydration_notify = Arc::new(Notify::new());
+    let watched_svm_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WATCHED_SVM_TASKS));
 
     // Background task draining hot stale accounts from local Blood SVM at 0 external RPC.
     tokio::spawn(run_svm_hydration_loop(
@@ -968,8 +1163,40 @@ pub async fn run_tap_loop(
                             buf.extend_from_slice(&chunk);
 
                             loop {
-                                match try_decode_btap_frame(&mut buf) {
-                                    Ok(Some(block)) => {
+                                match try_decode_btap_v2_frame(&mut buf) {
+                                    Ok(Some(BtapFrame::EarlySlot { slot, parent_slot })) => {
+                                        backoff_ms = 500;
+                                        if tap_early {
+                                            hub.publish_early_slot(slot, parent_slot);
+                                        }
+                                    }
+                                    Ok(Some(BtapFrame::EarlyBatch {
+                                        slot,
+                                        raw_txs,
+                                        ..
+                                    })) => {
+                                        backoff_ms = 500;
+                                        if tap_early
+                                            && !raw_txs.is_empty()
+                                            && hub.has_processed_subs()
+                                        {
+                                            let hub_early = Arc::clone(&hub);
+                                            tokio::spawn(async move {
+                                                if let Ok(events) =
+                                                    tokio::task::spawn_blocking(move || {
+                                                        parse_early_batch_events(raw_txs)
+                                                    })
+                                                    .await
+                                                {
+                                                    if !events.is_empty() {
+                                                        hub_early
+                                                            .publish_early_batch(slot, &events);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                    Ok(Some(BtapFrame::Block(block))) => {
                                         backoff_ms = 500;
                                         let snap_busy = snapshot_active.load(Ordering::Acquire);
                                         let db_clone = Arc::clone(&db);
@@ -986,72 +1213,105 @@ pub async fn run_tap_loop(
                                         {
                                             Ok(Ok(prepared)) => {
                                                 let report = prepared.report;
-                                                let mut hydrated_keys: HashSet<[u8; 32]> =
-                                                    HashSet::new();
 
-                                                if let Some(mut pending) = prepared.publish {
-                                                    if !pending.watched_need_svm.is_empty() {
-                                                        let fresh = fetch_and_apply_svm_accounts(
-                                                            &watched_svm_client,
-                                                            &accounts_url,
-                                                            &send_key,
-                                                            &db,
-                                                            &pending.watched_need_svm,
-                                                        )
-                                                        .await;
-
-                                                        for (key, acct) in fresh {
-                                                            hydrated_keys.insert(key);
-                                                            pending.live_accounts.push(
-                                                                stored_account_to_live(key, &acct),
-                                                            );
-                                                        }
-
-                                                        for key in &pending.watched_need_svm {
-                                                            if !hydrated_keys.contains(key) {
-                                                                if let Some(acct) =
-                                                                    pending.watched_fallbacks.remove(key)
-                                                                {
-                                                                    pending.live_accounts.push(
-                                                                        stored_account_to_live(
-                                                                            *key, &acct,
-                                                                        ),
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-
+                                                // Decouple WebSocket fanout from Blood SVM latency:
+                                                // publish slot/block/logs/signature + fast-path accounts IMMEDIATELY,
+                                                // then hydrate exotic watched accounts asynchronously in a bounded task.
+                                                if let Some(pending) = prepared.publish {
                                                     hub.publish_block(
                                                         &pending.live_block,
                                                         &pending.live_txs,
                                                         &pending.live_accounts,
                                                     );
-                                                }
 
-                                                if !report.hot_stale_keys.is_empty() {
-                                                    let remaining: Vec<[u8; 32]> =
-                                                        if hydrated_keys.is_empty() {
-                                                            report.hot_stale_keys
+                                                    if !pending.watched_need_svm.is_empty() {
+                                                        let watched_keys = pending.watched_need_svm;
+                                                        let mut fallbacks =
+                                                            pending.watched_fallbacks;
+                                                        if let Ok(permit) =
+                                                            Arc::clone(&watched_svm_sem)
+                                                                .try_acquire_owned()
+                                                        {
+                                                            let client = watched_svm_client.clone();
+                                                            let url = accounts_url.clone();
+                                                            let key = send_key.clone();
+                                                            let db_bg = Arc::clone(&db);
+                                                            let hub_bg = Arc::clone(&hub);
+                                                            tokio::spawn(async move {
+                                                                let _permit = permit;
+                                                                let fresh =
+                                                                    fetch_and_apply_svm_accounts(
+                                                                        &client,
+                                                                        &url,
+                                                                        &key,
+                                                                        &db_bg,
+                                                                        &watched_keys,
+                                                                    )
+                                                                    .await;
+                                                                let mut hydrated_set: HashSet<
+                                                                    [u8; 32],
+                                                                > = HashSet::with_capacity(
+                                                                    fresh.len(),
+                                                                );
+                                                                let mut followup: Vec<
+                                                                    LiveAccountChange,
+                                                                > = Vec::with_capacity(
+                                                                    watched_keys.len(),
+                                                                );
+                                                                for (k, acct) in fresh {
+                                                                    hydrated_set.insert(k);
+                                                                    followup.push(
+                                                                        stored_account_to_live(
+                                                                            k, &acct,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                for k in &watched_keys {
+                                                                    if !hydrated_set.contains(k) {
+                                                                        if let Some(acct) =
+                                                                            fallbacks.remove(k)
+                                                                        {
+                                                                            followup.push(
+                                                                                stored_account_to_live(
+                                                                                    *k, &acct,
+                                                                                ),
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if !followup.is_empty() {
+                                                                    hub_bg
+                                                                        .publish_accounts(&followup);
+                                                                }
+                                                            });
                                                         } else {
-                                                            report
-                                                                .hot_stale_keys
-                                                                .into_iter()
-                                                                .filter(|k| {
-                                                                    !hydrated_keys.contains(k)
-                                                                })
-                                                                .collect()
-                                                        };
-                                                    if !remaining.is_empty() {
-                                                        if let Ok(mut q) = hydration_queue.lock() {
-                                                            q.push_many(&remaining);
-                                                            if q.queue.len()
-                                                                >= SVM_ACCOUNTS_BATCH_MAX
-                                                            {
-                                                                hydration_notify.notify_one();
+                                                            let mut followup = Vec::with_capacity(
+                                                                watched_keys.len(),
+                                                            );
+                                                            for k in &watched_keys {
+                                                                if let Some(acct) =
+                                                                    fallbacks.remove(k)
+                                                                {
+                                                                    followup.push(
+                                                                        stored_account_to_live(
+                                                                            *k, &acct,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                            if !followup.is_empty() {
+                                                                hub.publish_accounts(&followup);
                                                             }
                                                         }
                                                     }
+                                                }
+
+                                                // Wake hydration worker immediately on any dirty account (no 100-item / 200ms stall).
+                                                if !report.hot_stale_keys.is_empty() {
+                                                    if let Ok(mut q) = hydration_queue.lock() {
+                                                        q.push_many(&report.hot_stale_keys);
+                                                    }
+                                                    hydration_notify.notify_one();
                                                 }
                                                 debug!(
                                                     slot = report.slot,
@@ -1559,5 +1819,160 @@ mod tests {
         );
 
         assert!(hub.stats().notifications_sent >= 10);
+    }
+
+    fn build_tx_with_cu_price(
+        sig_byte: u8,
+        payer: [u8; 32],
+        dest: [u8; 32],
+        cu_price: u64,
+    ) -> Vec<u8> {
+        let mut xfer = Vec::new();
+        xfer.extend_from_slice(&2u32.to_le_bytes());
+        xfer.extend_from_slice(&100_000u64.to_le_bytes());
+
+        let mut price_ix = Vec::with_capacity(9);
+        price_ix.push(3u8); // SetComputeUnitPrice
+        price_ix.extend_from_slice(&cu_price.to_le_bytes());
+
+        let mut raw = Vec::new();
+        raw.push(1); // 1 signature
+        raw.extend_from_slice(&[sig_byte; 64]);
+        raw.push(1); // num_required_signatures
+        raw.push(0); // num_readonly_signed
+        raw.push(2); // num_readonly_unsigned (System + ComputeBudget)
+        raw.push(4); // 4 static keys
+        raw.extend_from_slice(&payer);
+        raw.extend_from_slice(&dest);
+        raw.extend_from_slice(&SYSTEM_PROGRAM_ID);
+        raw.extend_from_slice(&COMPUTE_BUDGET_PROGRAM_ID);
+        raw.extend_from_slice(&[0xEEu8; 32]); // blockhash
+        raw.push(2); // 2 instructions
+        // ix 0: ComputeBudget::SetComputeUnitPrice
+        raw.push(3); // ComputeBudget program index
+        raw.push(0); // 0 accounts
+        raw.push(price_ix.len() as u8);
+        raw.extend_from_slice(&price_ix);
+        // ix 1: System::Transfer
+        raw.push(2); // System program index
+        raw.push(2); // 2 accounts
+        raw.push(0);
+        raw.push(1);
+        raw.push(xfer.len() as u8);
+        raw.extend_from_slice(&xfer);
+        raw
+    }
+
+    #[test]
+    fn process_block_feeds_fee_oracle_even_with_zero_ws_subscribers() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        assert_eq!(hub.stats().subscriptions, 0);
+
+        let alice = [0x11u8; 32];
+        let bob = [0x22u8; 32];
+        let charlie = [0x33u8; 32];
+
+        let tx1 = build_tx_with_cu_price(0x01, alice, bob, 25_000);
+        let tx2 = build_tx_with_cu_price(0x02, bob, charlie, 75_000);
+        let tx3 = build_tx_with_cu_price(0x03, charlie, alice, 150_000);
+
+        let block = BtapBlock {
+            slot: 888,
+            parent_slot: 887,
+            block_time: 1_750_000_888,
+            blockhash: [0xAB; 32],
+            tx_count: 3,
+            raw_txs: vec![tx1, tx2, tx3],
+        };
+
+        process_block(&db, block, false, Some(Arc::clone(&hub))).unwrap();
+
+        let snap = hub.fee_oracle().snapshot(None).expect("global fee oracle populated");
+        assert_eq!(snap.slot, 888);
+        assert_eq!(snap.samples, 3);
+        assert_eq!(snap.p25, 25_000);
+        assert_eq!(snap.p50, 75_000);
+        assert_eq!(snap.p99, 150_000);
+
+        let alice_snap = hub.fee_oracle().snapshot(Some(&alice)).expect("per-account fee oracle");
+        assert_eq!(alice_snap.samples, 2);
+        assert_eq!(alice_snap.p50, 25_000);
+        assert_eq!(alice_snap.p99, 150_000);
+    }
+
+    #[test]
+    fn btap_v2_decodes_early_slot_early_batch_and_block_frames_without_touching_db() {
+        let mut early_slot_frame = Vec::new();
+        early_slot_frame.extend_from_slice(BTAP_MAGIC);
+        early_slot_frame.extend_from_slice(&(BTAP_EARLY_SLOT_PAYLOAD_LEN as u32).to_le_bytes());
+        early_slot_frame.push(BTAP_TYPE_EARLY_SLOT);
+        early_slot_frame.extend_from_slice(&950u64.to_le_bytes());
+        early_slot_frame.extend_from_slice(&949u64.to_le_bytes());
+
+        let alice = [0x11u8; 32];
+        let bob = [0x22u8; 32];
+        let tx = build_tx_with_cu_price(0x91, alice, bob, 42_000);
+
+        let mut early_batch_payload = Vec::new();
+        early_batch_payload.push(BTAP_TYPE_EARLY_BATCH);
+        early_batch_payload.extend_from_slice(&950u64.to_le_bytes());
+        early_batch_payload.extend_from_slice(&949u64.to_le_bytes());
+        early_batch_payload.extend_from_slice(&7u32.to_le_bytes()); // set_idx
+        early_batch_payload.extend_from_slice(&1u32.to_le_bytes()); // tx_count
+        early_batch_payload.extend_from_slice(&(tx.len() as u32).to_le_bytes());
+        early_batch_payload.extend_from_slice(&tx);
+
+        let mut early_batch_frame = Vec::new();
+        early_batch_frame.extend_from_slice(BTAP_MAGIC);
+        early_batch_frame.extend_from_slice(&(early_batch_payload.len() as u32).to_le_bytes());
+        early_batch_frame.extend_from_slice(&early_batch_payload);
+
+        let block_frame = encode_btap_frame(950, 949, 1_750_000_950, [0x44; 32], &[tx.clone()]);
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&early_slot_frame);
+        buf.extend_from_slice(&early_batch_frame);
+        buf.extend_from_slice(&block_frame);
+
+        assert_eq!(
+            try_decode_btap_v2_frame(&mut buf).unwrap(),
+            Some(BtapFrame::EarlySlot {
+                slot: 950,
+                parent_slot: 949
+            })
+        );
+
+        let batch = try_decode_btap_v2_frame(&mut buf).unwrap().unwrap();
+        match batch {
+            BtapFrame::EarlyBatch {
+                slot,
+                parent_slot,
+                set_idx,
+                raw_txs,
+            } => {
+                assert_eq!(slot, 950);
+                assert_eq!(parent_slot, 949);
+                assert_eq!(set_idx, 7);
+                let events = parse_early_batch_events(raw_txs);
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].signature, encode_signature(&[0x91u8; 64]));
+                assert!(events[0].account_keys.contains(&alice));
+                assert!(events[0].program_ids.contains(&SYSTEM_PROGRAM_ID));
+                assert!(events[0]
+                    .logs
+                    .iter()
+                    .any(|l| l.contains("Transfer: 100000 lamports")));
+            }
+            other => panic!("expected EarlyBatch, got {other:?}"),
+        }
+
+        let blk = try_decode_btap_v2_frame(&mut buf).unwrap().unwrap();
+        assert!(matches!(blk, BtapFrame::Block(BtapBlock { slot: 950, .. })));
+        assert!(buf.is_empty());
+
+        // Verify isolated tap-parse pool uses dedicated 2 threads.
+        assert_eq!(tap_parse_pool().current_num_threads(), 2);
     }
 }

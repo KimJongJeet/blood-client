@@ -6,15 +6,17 @@
 //! non-blocking backpressure (`try_send` only; slow clients never stall fast ones).
 
 use crate::types::{
-    encode_pubkey, encode_signature, parse_token_account_meta, TOKEN_PROGRAM_TAG_2022,
+    decode_signature, encode_pubkey, encode_signature, parse_token_account_meta,
+    COMPUTE_BUDGET_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, VOTE_PROGRAM_ID,
 };
+use arc_swap::ArcSwapOption;
 use base64::Engine as _;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
-use tokio::sync::mpsc;
+use std::sync::{Arc, RwLock};
+use tokio::sync::{broadcast, mpsc};
 
 /// Maximum simultaneous WebSocket clients allowed in the hub.
 #[allow(dead_code)]
@@ -27,6 +29,312 @@ pub const MAX_SUBS_PER_CLIENT: usize = 128;
 /// Bounded per-client outbound notification channel capacity.
 #[allow(dead_code)]
 pub const CLIENT_CHANNEL_CAPACITY: usize = 512;
+
+/// Bounded broadcast channel capacity for `bloodStateSubscribe` snapshots.
+const BLOOD_STATE_CHANNEL_CAPACITY: usize = 256;
+
+/// Rolling slot window maintained by [`FeeOracle`].
+const FEE_ORACLE_WINDOW_SLOTS: usize = 150;
+/// Maximum tracked writable accounts in [`FeeOracle`] before O(1) FIFO eviction.
+const FEE_ORACLE_MAX_ACCOUNTS: usize = 4_096;
+/// Max representative sorted fee samples retained per slot for fast aggregate percentile calculation.
+const FEE_ORACLE_SLOT_SAMPLES_CAP: usize = 64;
+
+const EARLY_SLOTS_DEDUP_CAP: usize = 128;
+const EARLY_SIGS_DEDUP_CAP: usize = 8_192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Commitment {
+    Processed,
+    #[default]
+    Confirmed,
+    Finalized,
+}
+
+#[derive(Clone, Debug)]
+pub struct EarlyTxEvent {
+    pub signature: String,
+    pub account_keys: Vec<[u8; 32]>,
+    pub program_ids: Vec<[u8; 32]>,
+    pub logs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeeOracleSlot {
+    pub slot: u64,
+    pub p25: u64,
+    pub p50: u64,
+    pub p75: u64,
+    pub p90: u64,
+    pub p99: u64,
+    pub paid_txs: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeeOracleSnapshot {
+    pub slot: u64,
+    pub samples: u64,
+    pub p25: u64,
+    pub p50: u64,
+    pub p75: u64,
+    pub p90: u64,
+    pub p99: u64,
+    pub recent: Vec<FeeOracleSlot>,
+}
+
+#[derive(Clone, Debug)]
+struct OracleSlotRecord {
+    summary: FeeOracleSlot,
+    samples: Vec<u64>,
+}
+
+#[derive(Debug)]
+struct AccountFeeRing {
+    slots: VecDeque<OracleSlotRecord>,
+    gen: u64,
+}
+
+#[derive(Debug, Default)]
+struct FeeOracleInner {
+    global_slots: VecDeque<OracleSlotRecord>,
+    accounts: HashMap<[u8; 32], AccountFeeRing>,
+    account_fifo: VecDeque<([u8; 32], u64)>,
+    next_gen: u64,
+}
+
+impl FeeOracleInner {
+    fn prune_front_tombstones(&mut self, max_steps: usize) {
+        for _ in 0..max_steps {
+            let Some(&(k, g)) = self.account_fifo.front() else {
+                break;
+            };
+            if self.accounts.get(&k).is_some_and(|ring| ring.gen == g) {
+                break;
+            }
+            self.account_fifo.pop_front();
+        }
+    }
+}
+
+/// Zero-hop in-process Solana priority-fee oracle fed directly by `tap.rs` from parsed
+/// `ComputeBudget::SetComputeUnitPrice` instructions.
+///
+/// Serves lock-free global snapshots via `ArcSwapOption` alongside a 150-slot rolling window
+/// and a bounded 4,096-account per-key fee ring.
+pub struct FeeOracle {
+    global_snapshot: ArcSwapOption<FeeOracleSnapshot>,
+    inner: parking_lot::RwLock<FeeOracleInner>,
+}
+
+impl Default for FeeOracle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn percentile_sorted(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let n = sorted.len();
+    let rank = (n * pct).div_ceil(100).saturating_sub(1).min(n - 1);
+    sorted[rank]
+}
+
+fn build_slot_record(slot: u64, mut paid_fees: Vec<u64>) -> OracleSlotRecord {
+    let paid_txs = paid_fees.len().min(u32::MAX as usize) as u32;
+    if paid_fees.is_empty() {
+        return OracleSlotRecord {
+            summary: FeeOracleSlot {
+                slot,
+                p25: 0,
+                p50: 0,
+                p75: 0,
+                p90: 0,
+                p99: 0,
+                paid_txs: 0,
+            },
+            samples: Vec::new(),
+        };
+    }
+
+    paid_fees.sort_unstable();
+    let summary = FeeOracleSlot {
+        slot,
+        p25: percentile_sorted(&paid_fees, 25),
+        p50: percentile_sorted(&paid_fees, 50),
+        p75: percentile_sorted(&paid_fees, 75),
+        p90: percentile_sorted(&paid_fees, 90),
+        p99: percentile_sorted(&paid_fees, 99),
+        paid_txs,
+    };
+
+    let samples = if paid_fees.len() <= FEE_ORACLE_SLOT_SAMPLES_CAP {
+        paid_fees
+    } else {
+        let n = paid_fees.len();
+        let mut downsampled = Vec::with_capacity(FEE_ORACLE_SLOT_SAMPLES_CAP);
+        for i in 0..FEE_ORACLE_SLOT_SAMPLES_CAP {
+            let idx = (i * (n - 1)) / (FEE_ORACLE_SLOT_SAMPLES_CAP - 1);
+            downsampled.push(paid_fees[idx]);
+        }
+        downsampled
+    };
+
+    OracleSlotRecord { summary, samples }
+}
+
+fn compute_snapshot_from_ring(slots: &VecDeque<OracleSlotRecord>) -> Option<FeeOracleSnapshot> {
+    let latest_slot = slots.back()?.summary.slot;
+    let mut total_samples: u64 = 0;
+    let mut combined: Vec<u64> = Vec::new();
+    let mut recent: Vec<FeeOracleSlot> = Vec::with_capacity(slots.len());
+
+    for rec in slots {
+        total_samples = total_samples.saturating_add(rec.summary.paid_txs as u64);
+        combined.extend_from_slice(&rec.samples);
+        recent.push(rec.summary.clone());
+    }
+
+    combined.sort_unstable();
+    Some(FeeOracleSnapshot {
+        slot: latest_slot,
+        samples: total_samples,
+        p25: percentile_sorted(&combined, 25),
+        p50: percentile_sorted(&combined, 50),
+        p75: percentile_sorted(&combined, 75),
+        p90: percentile_sorted(&combined, 90),
+        p99: percentile_sorted(&combined, 99),
+        recent,
+    })
+}
+
+impl FeeOracle {
+    pub fn new() -> Self {
+        Self {
+            global_snapshot: ArcSwapOption::empty(),
+            inner: parking_lot::RwLock::new(FeeOracleInner::default()),
+        }
+    }
+
+    /// Records one indexed block's per-transaction `(cu_price_micro_lamports, account_keys)` samples,
+    /// updating both the 150-slot global ring (publishing a lock-free `ArcSwap` snapshot) and the
+    /// bounded 4,096-account per-key ring.
+    pub fn record_block(&self, slot: u64, fees: &[(u64, Vec<[u8; 32]>)]) {
+        let mut paid_global: Vec<u64> = Vec::with_capacity(fees.len());
+        let mut per_account: HashMap<[u8; 32], Vec<u64>> = HashMap::new();
+        let mut tx_seen_keys: HashSet<[u8; 32]> = HashSet::new();
+
+        for (cu_price, keys) in fees {
+            if *cu_price == 0 {
+                continue;
+            }
+            paid_global.push(*cu_price);
+            tx_seen_keys.clear();
+            for &key in keys {
+                if tx_seen_keys.insert(key) {
+                    per_account.entry(key).or_default().push(*cu_price);
+                }
+            }
+        }
+
+        let global_record = build_slot_record(slot, paid_global);
+        let account_records: Vec<([u8; 32], OracleSlotRecord)> = per_account
+            .into_iter()
+            .map(|(k, vals)| (k, build_slot_record(slot, vals)))
+            .collect();
+
+        let new_global_snapshot = {
+            let mut inner = self.inner.write();
+
+            // Maintain monotonic 150-slot global ring.
+            if let Some(back) = inner.global_slots.back_mut() {
+                if back.summary.slot == slot {
+                    *back = global_record;
+                } else if slot > back.summary.slot {
+                    inner.global_slots.push_back(global_record);
+                    while inner.global_slots.len() > FEE_ORACLE_WINDOW_SLOTS {
+                        inner.global_slots.pop_front();
+                    }
+                }
+            } else {
+                inner.global_slots.push_back(global_record);
+            }
+
+            // Update per-account rings with bounded 4,096-account O(1) FIFO eviction.
+            for (acct_key, rec) in account_records {
+                let gen = {
+                    inner.next_gen = inner.next_gen.wrapping_add(1);
+                    if inner.next_gen == 0 {
+                        inner.next_gen = 1;
+                    }
+                    inner.next_gen
+                };
+
+                if let Some(ring) = inner.accounts.get_mut(&acct_key) {
+                    ring.gen = gen;
+                    if let Some(back) = ring.slots.back_mut() {
+                        if back.summary.slot == slot {
+                            *back = rec;
+                        } else if slot > back.summary.slot {
+                            ring.slots.push_back(rec);
+                            while ring.slots.len() > FEE_ORACLE_WINDOW_SLOTS {
+                                ring.slots.pop_front();
+                            }
+                        }
+                    } else {
+                        ring.slots.push_back(rec);
+                    }
+                    inner.account_fifo.push_back((acct_key, gen));
+                    inner.prune_front_tombstones(2);
+                } else {
+                    while inner.accounts.len() >= FEE_ORACLE_MAX_ACCOUNTS {
+                        let Some((old_key, old_gen)) = inner.account_fifo.pop_front() else {
+                            inner.accounts.clear();
+                            break;
+                        };
+                        if inner
+                            .accounts
+                            .get(&old_key)
+                            .is_some_and(|ring| ring.gen == old_gen)
+                        {
+                            inner.accounts.remove(&old_key);
+                        }
+                    }
+                    inner.prune_front_tombstones(4);
+                    let mut slots = VecDeque::with_capacity(8);
+                    slots.push_back(rec);
+                    inner
+                        .accounts
+                        .insert(acct_key, AccountFeeRing { slots, gen });
+                    inner.account_fifo.push_back((acct_key, gen));
+                }
+            }
+
+            compute_snapshot_from_ring(&inner.global_slots)
+        };
+
+        if let Some(snap) = new_global_snapshot {
+            self.global_snapshot.store(Some(Arc::new(snap)));
+        }
+    }
+
+    /// Returns the latest fee oracle snapshot globally (`account == None`, lock-free `ArcSwap`)
+    /// or scoped to a specific writable account (`account == Some(pubkey)`).
+    pub fn snapshot(&self, account: Option<&[u8; 32]>) -> Option<FeeOracleSnapshot> {
+        match account {
+            None => self.global_snapshot.load_full().map(|arc| (*arc).clone()),
+            Some(key) => {
+                let inner = self.inner.read();
+                let ring = inner.accounts.get(key)?;
+                compute_snapshot_from_ring(&ring.slots)
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LiveAccountChange {
@@ -55,6 +363,7 @@ pub struct LiveBlockEvent {
     pub parent_slot: u64,
     pub blockhash: String,
     pub block_time: i64,
+    #[allow(dead_code)]
     pub tx_count: u32,
     pub signatures: Vec<String>,
 }
@@ -109,7 +418,29 @@ enum SubKind {
 #[derive(Debug)]
 struct ClientEntry {
     sender: mpsc::Sender<String>,
-    subs: HashMap<u64, SubKind>,
+    subs: HashMap<u64, (SubKind, Commitment)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SlotSub {
+    sub_id: u64,
+    client_id: u64,
+    commitment: Commitment,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockSub {
+    sub_id: u64,
+    client_id: u64,
+    #[allow(dead_code)]
+    commitment: Commitment,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SignatureSub {
+    sub_id: u64,
+    client_id: u64,
+    commitment: Commitment,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +448,8 @@ struct AccountSub {
     sub_id: u64,
     client_id: u64,
     encoding: AccountEncoding,
+    #[allow(dead_code)]
+    commitment: Commitment,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -124,6 +457,14 @@ struct LogsAllSub {
     sub_id: u64,
     client_id: u64,
     include_votes: bool,
+    commitment: Commitment,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LogsMentionSub {
+    sub_id: u64,
+    client_id: u64,
+    commitment: Commitment,
 }
 
 #[derive(Debug, Clone)]
@@ -131,28 +472,39 @@ struct ProgramSub {
     sub_id: u64,
     client_id: u64,
     filter: ProgramSubFilter,
+    #[allow(dead_code)]
+    commitment: Commitment,
 }
 
 #[derive(Debug, Default)]
 struct HubInner {
     clients: HashMap<u64, ClientEntry>,
     total_subscriptions: usize,
-    slot_subs: Vec<(u64, u64)>,
-    block_all_subs: Vec<(u64, u64)>,
-    block_mention_subs: HashMap<[u8; 32], Vec<(u64, u64)>>,
-    signature_subs: HashMap<[u8; 64], Vec<(u64, u64)>>,
+    slot_subs: Vec<SlotSub>,
+    block_all_subs: Vec<BlockSub>,
+    block_mention_subs: HashMap<[u8; 32], Vec<BlockSub>>,
+    signature_subs: HashMap<[u8; 64], Vec<SignatureSub>>,
     account_subs: HashMap<[u8; 32], Vec<AccountSub>>,
     logs_all_subs: Vec<LogsAllSub>,
-    logs_mention_subs: HashMap<[u8; 32], Vec<(u64, u64)>>,
+    logs_mention_subs: HashMap<[u8; 32], Vec<LogsMentionSub>>,
     program_subs: HashMap<[u8; 32], Vec<ProgramSub>>,
+    early_slots_ring: VecDeque<u64>,
+    early_slots_set: HashSet<u64>,
+    early_sigs_ring: VecDeque<[u8; 64]>,
+    early_sigs_set: HashSet<[u8; 64]>,
 }
 
-/// Thread-safe (`Send + Sync`) real-time WebSocket subscription hub.
+/// Thread-safe (`Send + Sync`) real-time WebSocket subscription hub + in-process `FeeOracle`
+/// + `bloodStateSubscribe` broadcast hub.
 pub struct SubscriptionHub {
+    pub fee_oracle: Arc<FeeOracle>,
     inner: RwLock<HubInner>,
     next_client_id: AtomicU64,
     next_sub_id: AtomicU64,
     notifications_sent: AtomicU64,
+    processed_subs: AtomicU64,
+    blood_state_tx: broadcast::Sender<Arc<String>>,
+    latest_blood_state: ArcSwapOption<String>,
 }
 
 impl Default for SubscriptionHub {
@@ -240,14 +592,52 @@ impl SubscriptionHub {
     #[allow(dead_code)]
     pub const MAX_SUBS_PER_CLIENT: usize = 128;
 
-    /// Creates a new empty `SubscriptionHub`.
+    /// Creates a new empty `SubscriptionHub` with an attached in-process [`FeeOracle`]
+    /// and `bloodStateSubscribe` broadcast channel.
     pub fn new() -> Self {
+        let (blood_state_tx, _) = broadcast::channel(BLOOD_STATE_CHANNEL_CAPACITY);
         Self {
+            fee_oracle: Arc::new(FeeOracle::new()),
             inner: RwLock::new(HubInner::default()),
             next_client_id: AtomicU64::new(1),
             next_sub_id: AtomicU64::new(1),
             notifications_sent: AtomicU64::new(0),
+            processed_subs: AtomicU64::new(0),
+            blood_state_tx,
+            latest_blood_state: ArcSwapOption::empty(),
         }
+    }
+
+    /// Returns a reference to the shared in-process [`FeeOracle`].
+    #[inline]
+    pub fn fee_oracle(&self) -> &Arc<FeeOracle> {
+        &self.fee_oracle
+    }
+
+    /// Subscribes to the `bloodStateSubscribe` live JSON frame broadcast stream.
+    #[inline]
+    pub fn subscribe_blood_state(&self) -> broadcast::Receiver<Arc<String>> {
+        self.blood_state_tx.subscribe()
+    }
+
+    /// Atomically stores `frame_json` as the latest snapshot and broadcasts it to all
+    /// `bloodStateSubscribe` receivers without blocking.
+    #[inline]
+    pub fn publish_blood_state(&self, frame_json: Arc<String>) {
+        self.latest_blood_state.store(Some(Arc::clone(&frame_json)));
+        let _ = self.blood_state_tx.send(frame_json);
+    }
+
+    /// Lock-free read of the latest published `bloodStateSubscribe` snapshot frame.
+    #[inline]
+    pub fn latest_blood_state(&self) -> Option<Arc<String>> {
+        self.latest_blood_state.load_full()
+    }
+
+    /// Lock-free check indicating whether at least one `Commitment::Processed` subscription is active.
+    #[inline]
+    pub fn has_processed_subs(&self) -> bool {
+        self.processed_subs.load(Ordering::Relaxed) > 0
     }
 
     /// Associated alias for [`format_account_value`].
@@ -283,74 +673,159 @@ impl SubscriptionHub {
         let Some(client) = inner.clients.remove(&client_id) else {
             return;
         };
-        for (sub_id, kind) in client.subs {
+        let mut removed_processed = 0u64;
+        for (sub_id, (kind, commitment)) in client.subs {
             remove_sub_from_index(&mut inner, sub_id, kind);
             inner.total_subscriptions = inner.total_subscriptions.saturating_sub(1);
+            if commitment == Commitment::Processed {
+                removed_processed += 1;
+            }
+        }
+        if removed_processed > 0 {
+            self.processed_subs
+                .fetch_sub(removed_processed, Ordering::Relaxed);
         }
     }
 
-    fn alloc_sub(&self, inner: &mut HubInner, client_id: u64, kind: SubKind) -> Option<u64> {
+    fn alloc_sub(
+        &self,
+        inner: &mut HubInner,
+        client_id: u64,
+        kind: SubKind,
+        commitment: Commitment,
+    ) -> Option<u64> {
         let client = inner.clients.get_mut(&client_id)?;
         if client.subs.len() >= MAX_SUBS_PER_CLIENT {
             return None;
         }
         let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
-        client.subs.insert(sub_id, kind);
+        client.subs.insert(sub_id, (kind, commitment));
         inner.total_subscriptions += 1;
+        if commitment == Commitment::Processed {
+            self.processed_subs.fetch_add(1, Ordering::Relaxed);
+        }
         Some(sub_id)
     }
 
-    /// Registers a `slotSubscribe` subscription for `client_id`.
+    /// Registers a `slotSubscribe` subscription for `client_id` (`Commitment::Confirmed`).
+    #[allow(dead_code)]
     pub fn subscribe_slot(&self, client_id: u64) -> Option<u64> {
+        self.subscribe_slot_with_commitment(client_id, Commitment::Confirmed)
+    }
+
+    /// Registers a `slotSubscribe` subscription for `client_id` with explicit [`Commitment`].
+    pub fn subscribe_slot_with_commitment(
+        &self,
+        client_id: u64,
+        commitment: Commitment,
+    ) -> Option<u64> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Slot)?;
-        inner.slot_subs.push((sub_id, client_id));
+        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Slot, commitment)?;
+        inner.slot_subs.push(SlotSub {
+            sub_id,
+            client_id,
+            commitment,
+        });
         Some(sub_id)
     }
 
     /// Registers a `blockSubscribe` subscription for `client_id`, optionally filtered to
     /// blocks containing at least one transaction mentioning `mentions`.
+    #[allow(dead_code)]
     pub fn subscribe_block(&self, client_id: u64, mentions: Option<[u8; 32]>) -> Option<u64> {
+        self.subscribe_block_with_commitment(client_id, mentions, Commitment::Confirmed)
+    }
+
+    /// Registers a `blockSubscribe` subscription with explicit [`Commitment`].
+    pub fn subscribe_block_with_commitment(
+        &self,
+        client_id: u64,
+        mentions: Option<[u8; 32]>,
+        commitment: Commitment,
+    ) -> Option<u64> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         match mentions {
             None => {
-                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::BlockAll)?;
-                inner.block_all_subs.push((sub_id, client_id));
+                let sub_id =
+                    self.alloc_sub(&mut inner, client_id, SubKind::BlockAll, commitment)?;
+                inner.block_all_subs.push(BlockSub {
+                    sub_id,
+                    client_id,
+                    commitment,
+                });
                 Some(sub_id)
             }
             Some(addr) => {
-                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::BlockMention(addr))?;
+                let sub_id = self.alloc_sub(
+                    &mut inner,
+                    client_id,
+                    SubKind::BlockMention(addr),
+                    commitment,
+                )?;
                 inner
                     .block_mention_subs
                     .entry(addr)
                     .or_default()
-                    .push((sub_id, client_id));
+                    .push(BlockSub {
+                        sub_id,
+                        client_id,
+                        commitment,
+                    });
                 Some(sub_id)
             }
         }
     }
 
-    /// Registers a one-shot `signatureSubscribe` subscription for `client_id`.
+    /// Registers a one-shot `signatureSubscribe` subscription for `client_id` (`Commitment::Confirmed`).
+    #[allow(dead_code)]
     pub fn subscribe_signature(&self, client_id: u64, sig: [u8; 64]) -> Option<u64> {
+        self.subscribe_signature_with_commitment(client_id, sig, Commitment::Confirmed)
+    }
+
+    /// Registers a one-shot `signatureSubscribe` subscription with explicit [`Commitment`].
+    pub fn subscribe_signature_with_commitment(
+        &self,
+        client_id: u64,
+        sig: [u8; 64],
+        commitment: Commitment,
+    ) -> Option<u64> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Signature(sig))?;
+        let sub_id =
+            self.alloc_sub(&mut inner, client_id, SubKind::Signature(sig), commitment)?;
         inner
             .signature_subs
             .entry(sig)
             .or_default()
-            .push((sub_id, client_id));
+            .push(SignatureSub {
+                sub_id,
+                client_id,
+                commitment,
+            });
         Some(sub_id)
     }
 
-    /// Registers an `accountSubscribe` subscription for `client_id`.
+    /// Registers an `accountSubscribe` subscription for `client_id` (`Commitment::Confirmed`).
+    #[allow(dead_code)]
     pub fn subscribe_account(
         &self,
         client_id: u64,
         pubkey: [u8; 32],
         encoding: AccountEncoding,
     ) -> Option<u64> {
+        self.subscribe_account_with_commitment(client_id, pubkey, encoding, Commitment::Confirmed)
+    }
+
+    /// Registers an `accountSubscribe` subscription with explicit [`Commitment`].
+    pub fn subscribe_account_with_commitment(
+        &self,
+        client_id: u64,
+        pubkey: [u8; 32],
+        encoding: AccountEncoding,
+        commitment: Commitment,
+    ) -> Option<u64> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Account(pubkey))?;
+        let sub_id =
+            self.alloc_sub(&mut inner, client_id, SubKind::Account(pubkey), commitment)?;
         inner
             .account_subs
             .entry(pubkey)
@@ -359,53 +834,100 @@ impl SubscriptionHub {
                 sub_id,
                 client_id,
                 encoding,
+                commitment,
             });
         Some(sub_id)
     }
 
-    /// Registers a `logsSubscribe` subscription for `client_id`.
+    /// Registers a `logsSubscribe` subscription for `client_id` (`Commitment::Confirmed`).
+    #[allow(dead_code)]
     pub fn subscribe_logs(&self, client_id: u64, filter: LogsFilter) -> Option<u64> {
+        self.subscribe_logs_with_commitment(client_id, filter, Commitment::Confirmed)
+    }
+
+    /// Registers a `logsSubscribe` subscription with explicit [`Commitment`].
+    pub fn subscribe_logs_with_commitment(
+        &self,
+        client_id: u64,
+        filter: LogsFilter,
+        commitment: Commitment,
+    ) -> Option<u64> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         match filter {
             LogsFilter::All => {
-                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::LogsAll)?;
+                let sub_id =
+                    self.alloc_sub(&mut inner, client_id, SubKind::LogsAll, commitment)?;
                 inner.logs_all_subs.push(LogsAllSub {
                     sub_id,
                     client_id,
                     include_votes: false,
+                    commitment,
                 });
                 Some(sub_id)
             }
             LogsFilter::AllWithVotes => {
-                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::LogsAll)?;
+                let sub_id =
+                    self.alloc_sub(&mut inner, client_id, SubKind::LogsAll, commitment)?;
                 inner.logs_all_subs.push(LogsAllSub {
                     sub_id,
                     client_id,
                     include_votes: true,
+                    commitment,
                 });
                 Some(sub_id)
             }
             LogsFilter::Mentions(pubkey) => {
-                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::LogsMention(pubkey))?;
+                let sub_id = self.alloc_sub(
+                    &mut inner,
+                    client_id,
+                    SubKind::LogsMention(pubkey),
+                    commitment,
+                )?;
                 inner
                     .logs_mention_subs
                     .entry(pubkey)
                     .or_default()
-                    .push((sub_id, client_id));
+                    .push(LogsMentionSub {
+                        sub_id,
+                        client_id,
+                        commitment,
+                    });
                 Some(sub_id)
             }
         }
     }
 
-    /// Registers a `programSubscribe` subscription for `client_id`.
+    /// Registers a `programSubscribe` subscription for `client_id` (`Commitment::Confirmed`).
+    #[allow(dead_code)]
     pub fn subscribe_program(
         &self,
         client_id: u64,
         program_id: [u8; 32],
         filter: ProgramSubFilter,
     ) -> Option<u64> {
+        self.subscribe_program_with_commitment(
+            client_id,
+            program_id,
+            filter,
+            Commitment::Confirmed,
+        )
+    }
+
+    /// Registers a `programSubscribe` subscription with explicit [`Commitment`].
+    pub fn subscribe_program_with_commitment(
+        &self,
+        client_id: u64,
+        program_id: [u8; 32],
+        filter: ProgramSubFilter,
+        commitment: Commitment,
+    ) -> Option<u64> {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Program(program_id))?;
+        let sub_id = self.alloc_sub(
+            &mut inner,
+            client_id,
+            SubKind::Program(program_id),
+            commitment,
+        )?;
         inner
             .program_subs
             .entry(program_id)
@@ -414,6 +936,7 @@ impl SubscriptionHub {
                 sub_id,
                 client_id,
                 filter,
+                commitment,
             });
         Some(sub_id)
     }
@@ -424,11 +947,14 @@ impl SubscriptionHub {
         let Some(client) = inner.clients.get_mut(&client_id) else {
             return false;
         };
-        let Some(kind) = client.subs.remove(&sub_id) else {
+        let Some((kind, commitment)) = client.subs.remove(&sub_id) else {
             return false;
         };
         remove_sub_from_index(&mut inner, sub_id, kind);
         inner.total_subscriptions = inner.total_subscriptions.saturating_sub(1);
+        if commitment == Commitment::Processed {
+            self.processed_subs.fetch_sub(1, Ordering::Relaxed);
+        }
         true
     }
 
@@ -450,6 +976,271 @@ impl SubscriptionHub {
         inner.program_subs.keys().copied().collect()
     }
 
+    /// Delivers a BTAP v2 `EARLY_SLOT` notification exclusively to `Commitment::Processed`
+    /// `slotSubscribe` subscribers without touching RocksDB.
+    pub fn publish_early_slot(&self, slot: u64, parent: u64) {
+        if !self.has_processed_subs() {
+            return;
+        }
+        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            if inner.clients.is_empty() || inner.slot_subs.is_empty() {
+                return;
+            }
+            if inner.early_slots_set.insert(slot) {
+                inner.early_slots_ring.push_back(slot);
+                while inner.early_slots_ring.len() > EARLY_SLOTS_DEDUP_CAP {
+                    if let Some(evicted) = inner.early_slots_ring.pop_front() {
+                        inner.early_slots_set.remove(&evicted);
+                    }
+                }
+            }
+
+            let result_str = json!({
+                "parent": parent,
+                "root": slot.saturating_sub(32),
+                "slot": slot,
+            })
+            .to_string();
+
+            for sub in &inner.slot_subs {
+                if sub.commitment != Commitment::Processed {
+                    continue;
+                }
+                if let Some(client) = inner.clients.get(&sub.client_id) {
+                    deliveries.push((
+                        client.sender.clone(),
+                        build_notification("slotNotification", &result_str, sub.sub_id),
+                    ));
+                }
+            }
+        }
+
+        let mut sent = 0u64;
+        for (sender, msg) in deliveries {
+            if sender.try_send(msg).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            self.notifications_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+    }
+
+    /// Delivers BTAP v2 `EARLY_BATCH` transaction notifications (`logsNotification` and one-shot
+    /// `signatureNotification`) exclusively to `Commitment::Processed` subscribers without touching RocksDB.
+    pub fn publish_early_batch(&self, slot: u64, events: &[EarlyTxEvent]) {
+        if events.is_empty() || !self.has_processed_subs() {
+            return;
+        }
+
+        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut decoded_sigs: Vec<Option<[u8; 64]>> = Vec::new();
+        let mut matched_sig_indices: Vec<(usize, [u8; 64])> = Vec::new();
+
+        {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if inner.clients.is_empty() || inner.total_subscriptions == 0 {
+                return;
+            }
+
+            let check_sigs = !inner.signature_subs.is_empty();
+            let check_logs = !inner.logs_all_subs.is_empty() || !inner.logs_mention_subs.is_empty();
+            if !check_sigs && !check_logs {
+                return;
+            }
+
+            decoded_sigs.reserve(events.len());
+            for (idx, ev) in events.iter().enumerate() {
+                let sig_bytes = decode_signature(&ev.signature);
+                if check_sigs {
+                    if let Some(sb) = sig_bytes {
+                        if inner
+                            .signature_subs
+                            .get(&sb)
+                            .is_some_and(|subs| subs.iter().any(|s| s.commitment == Commitment::Processed))
+                        {
+                            matched_sig_indices.push((idx, sb));
+                        }
+                    }
+                }
+                decoded_sigs.push(sig_bytes);
+            }
+
+            if check_logs {
+                let mut matched: Vec<(u64, u64)> = Vec::new();
+                let mut seen_subs: HashSet<u64> = HashSet::new();
+
+                for ev in events {
+                    matched.clear();
+                    seen_subs.clear();
+
+                    let is_vote = !ev.program_ids.is_empty()
+                        && ev.program_ids.iter().any(|p| *p == VOTE_PROGRAM_ID)
+                        && ev
+                            .program_ids
+                            .iter()
+                            .all(|p| *p == VOTE_PROGRAM_ID || *p == COMPUTE_BUDGET_PROGRAM_ID);
+
+                    for sub in &inner.logs_all_subs {
+                        if sub.commitment == Commitment::Processed
+                            && (!is_vote || sub.include_votes)
+                            && seen_subs.insert(sub.sub_id)
+                        {
+                            matched.push((sub.sub_id, sub.client_id));
+                        }
+                    }
+
+                    if !inner.logs_mention_subs.is_empty() {
+                        for key in ev.account_keys.iter().chain(ev.program_ids.iter()) {
+                            if let Some(subs) = inner.logs_mention_subs.get(key) {
+                                for sub in subs {
+                                    if sub.commitment == Commitment::Processed
+                                        && seen_subs.insert(sub.sub_id)
+                                    {
+                                        matched.push((sub.sub_id, sub.client_id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if matched.is_empty() {
+                        continue;
+                    }
+
+                    let result_str = json!({
+                        "context": { "slot": slot },
+                        "value": {
+                            "signature": &ev.signature,
+                            "err": Value::Null,
+                            "logs": &ev.logs,
+                        }
+                    })
+                    .to_string();
+
+                    for &(sub_id, client_id) in &matched {
+                        if let Some(client) = inner.clients.get(&client_id) {
+                            deliveries.push((
+                                client.sender.clone(),
+                                build_notification("logsNotification", &result_str, sub_id),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Record early signatures for Processed dedup against later confirmed block + fire one-shot Processed sigs.
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            for sig_bytes in decoded_sigs.into_iter().flatten() {
+                if inner.early_sigs_set.insert(sig_bytes) {
+                    inner.early_sigs_ring.push_back(sig_bytes);
+                    while inner.early_sigs_ring.len() > EARLY_SIGS_DEDUP_CAP {
+                        if let Some(evicted) = inner.early_sigs_ring.pop_front() {
+                            inner.early_sigs_set.remove(&evicted);
+                        }
+                    }
+                }
+            }
+
+            if !matched_sig_indices.is_empty() {
+                let mut removed_processed = 0u64;
+                for (_ev_idx, sig_bytes) in matched_sig_indices {
+                    let Some(bucket) = inner.signature_subs.get_mut(&sig_bytes) else {
+                        continue;
+                    };
+                    let mut fired: Vec<SignatureSub> = Vec::new();
+                    bucket.retain(|s| {
+                        if s.commitment == Commitment::Processed {
+                            fired.push(*s);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if bucket.is_empty() {
+                        inner.signature_subs.remove(&sig_bytes);
+                    }
+                    if fired.is_empty() {
+                        continue;
+                    }
+                    let result_str = json!({
+                        "context": { "slot": slot },
+                        "value": {
+                            "err": Value::Null,
+                        }
+                    })
+                    .to_string();
+
+                    for sub in fired {
+                        let removed_sender =
+                            inner.clients.get_mut(&sub.client_id).and_then(|client| {
+                                client.subs.remove(&sub.sub_id).map(|_| client.sender.clone())
+                            });
+                        if let Some(sender) = removed_sender {
+                            inner.total_subscriptions =
+                                inner.total_subscriptions.saturating_sub(1);
+                            removed_processed += 1;
+                            deliveries.push((
+                                sender,
+                                build_notification(
+                                    "signatureNotification",
+                                    &result_str,
+                                    sub.sub_id,
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if removed_processed > 0 {
+                    self.processed_subs
+                        .fetch_sub(removed_processed, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let mut sent = 0u64;
+        for (sender, msg) in deliveries {
+            if sender.try_send(msg).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            self.notifications_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+    }
+
+    /// Fans out `accountNotification` and `programNotification` frames only (used by decoupled
+    /// background SVM hydration tasks so watched exotic accounts push immediately when fresh
+    /// without re-emitting slot/block/logs notifications).
+    pub fn publish_accounts(&self, accounts: &[LiveAccountChange]) {
+        if accounts.is_empty() {
+            return;
+        }
+        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if inner.clients.is_empty()
+                || (inner.account_subs.is_empty() && inner.program_subs.is_empty())
+            {
+                return;
+            }
+            collect_account_and_program_deliveries(&inner, accounts, &mut deliveries);
+        }
+        let mut sent = 0u64;
+        for (sender, msg) in deliveries {
+            if sender.try_send(msg).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            self.notifications_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+    }
+
     /// Fans out Solana JSON-RPC 2.0 notifications for a newly indexed block to all matching
     /// subscribers without blocking or awaiting while holding any lock.
     pub fn publish_block(
@@ -467,8 +1258,9 @@ impl SubscriptionHub {
                 return;
             }
 
-            // 1. slotNotification
+            // 1. slotNotification (skip Processed subs if this slot was already emitted via publish_early_slot)
             if !inner.slot_subs.is_empty() {
+                let slot_sent_early = inner.early_slots_set.contains(&block.slot);
                 let result_str = json!({
                     "parent": block.parent_slot,
                     "root": block.slot.saturating_sub(32),
@@ -476,11 +1268,14 @@ impl SubscriptionHub {
                 })
                 .to_string();
 
-                for &(sub_id, client_id) in &inner.slot_subs {
-                    if let Some(client) = inner.clients.get(&client_id) {
+                for sub in &inner.slot_subs {
+                    if slot_sent_early && sub.commitment == Commitment::Processed {
+                        continue;
+                    }
+                    if let Some(client) = inner.clients.get(&sub.client_id) {
                         deliveries.push((
                             client.sender.clone(),
-                            build_notification("slotNotification", &result_str, sub_id),
+                            build_notification("slotNotification", &result_str, sub.sub_id),
                         ));
                     }
                 }
@@ -503,11 +1298,11 @@ impl SubscriptionHub {
                         .collect()
                 };
                 let result_str = format_block_result(block, txs_json);
-                for &(sub_id, client_id) in &inner.block_all_subs {
-                    if let Some(client) = inner.clients.get(&client_id) {
+                for sub in &inner.block_all_subs {
+                    if let Some(client) = inner.clients.get(&sub.client_id) {
                         deliveries.push((
                             client.sender.clone(),
-                            build_notification("blockNotification", &result_str, sub_id),
+                            build_notification("blockNotification", &result_str, sub.sub_id),
                         ));
                     }
                 }
@@ -533,11 +1328,11 @@ impl SubscriptionHub {
                             .map(|&idx| format_block_tx(&txs[idx]))
                             .collect();
                         let result_str = format_block_result(block, txs_json);
-                        for &(sub_id, client_id) in subs {
-                            if let Some(client) = inner.clients.get(&client_id) {
+                        for sub in subs {
+                            if let Some(client) = inner.clients.get(&sub.client_id) {
                                 deliveries.push((
                                     client.sender.clone(),
-                                    build_notification("blockNotification", &result_str, sub_id),
+                                    build_notification("blockNotification", &result_str, sub.sub_id),
                                 ));
                             }
                         }
@@ -556,71 +1351,7 @@ impl SubscriptionHub {
 
             // 4 & 6. accountNotification + programNotification (O(1) map lookups + shared encoding cache)
             if !inner.account_subs.is_empty() || !inner.program_subs.is_empty() {
-                for acct in accounts {
-                    let acct_subs = inner.account_subs.get(&acct.pubkey);
-                    let prog_subs = inner.program_subs.get(&acct.owner);
-                    if acct_subs.is_none() && prog_subs.is_none() {
-                        continue;
-                    }
-
-                    let mut cached_acct_val: [Option<Value>; 3] = [None, None, None];
-
-                    if let Some(subs) = acct_subs {
-                        let mut cached_acct_result: [Option<String>; 3] = [None, None, None];
-                        for sub in subs {
-                            let Some(client) = inner.clients.get(&sub.client_id) else {
-                                continue;
-                            };
-                            let idx = encoding_idx(sub.encoding);
-                            let result_str = cached_acct_result[idx].get_or_insert_with(|| {
-                                let val = cached_acct_val[idx]
-                                    .get_or_insert_with(|| format_account_value(acct, sub.encoding));
-                                json!({
-                                    "context": { "slot": acct.slot },
-                                    "value": val,
-                                })
-                                .to_string()
-                            });
-                            deliveries.push((
-                                client.sender.clone(),
-                                build_notification("accountNotification", result_str, sub.sub_id),
-                            ));
-                        }
-                    }
-
-                    if let Some(subs) = prog_subs {
-                        let mut pubkey_b58: Option<String> = None;
-                        let mut cached_prog_result: [Option<String>; 3] = [None, None, None];
-                        for sub in subs {
-                            if !matches_program_filter(&acct.data, &sub.filter) {
-                                continue;
-                            }
-                            let Some(client) = inner.clients.get(&sub.client_id) else {
-                                continue;
-                            };
-                            let idx = encoding_idx(sub.filter.encoding);
-                            let result_str = cached_prog_result[idx].get_or_insert_with(|| {
-                                let pk_str =
-                                    pubkey_b58.get_or_insert_with(|| encode_pubkey(&acct.pubkey));
-                                let val = cached_acct_val[idx].get_or_insert_with(|| {
-                                    format_account_value(acct, sub.filter.encoding)
-                                });
-                                json!({
-                                    "context": { "slot": acct.slot },
-                                    "value": {
-                                        "pubkey": pk_str,
-                                        "account": val,
-                                    }
-                                })
-                                .to_string()
-                            });
-                            deliveries.push((
-                                client.sender.clone(),
-                                build_notification("programNotification", result_str, sub.sub_id),
-                            ));
-                        }
-                    }
-                }
+                collect_account_and_program_deliveries(&inner, accounts, &mut deliveries);
             }
 
             // 5. logsNotification (O(1) mentions lookup with per-tx sub_id deduplication + all/allWithVotes)
@@ -631,8 +1362,12 @@ impl SubscriptionHub {
                 for tx in txs {
                     matched.clear();
                     seen_subs.clear();
+                    let tx_sent_early = inner.early_sigs_set.contains(&tx.signature);
 
                     for sub in &inner.logs_all_subs {
+                        if tx_sent_early && sub.commitment == Commitment::Processed {
+                            continue;
+                        }
                         if (!tx.is_vote || sub.include_votes) && seen_subs.insert(sub.sub_id) {
                             matched.push((sub.sub_id, sub.client_id));
                         }
@@ -641,9 +1376,12 @@ impl SubscriptionHub {
                     if !inner.logs_mention_subs.is_empty() {
                         for mention in &tx.mentions {
                             if let Some(subs) = inner.logs_mention_subs.get(mention) {
-                                for &(sub_id, client_id) in subs {
-                                    if seen_subs.insert(sub_id) {
-                                        matched.push((sub_id, client_id));
+                                for sub in subs {
+                                    if tx_sent_early && sub.commitment == Commitment::Processed {
+                                        continue;
+                                    }
+                                    if seen_subs.insert(sub.sub_id) {
+                                        matched.push((sub.sub_id, sub.client_id));
                                     }
                                 }
                             }
@@ -679,6 +1417,7 @@ impl SubscriptionHub {
         // 3b. One-shot signatureNotification removal under a brief write lock.
         if !matched_sig_tx_indices.is_empty() {
             let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let mut removed_processed = 0u64;
             for tx_idx in matched_sig_tx_indices {
                 let tx = &txs[tx_idx];
                 let Some(subs) = inner.signature_subs.remove(&tx.signature) else {
@@ -692,18 +1431,26 @@ impl SubscriptionHub {
                 })
                 .to_string();
 
-                for (sub_id, client_id) in subs {
-                    let removed_sender = inner.clients.get_mut(&client_id).and_then(|client| {
-                        client.subs.remove(&sub_id).map(|_| client.sender.clone())
-                    });
+                for sub in subs {
+                    let removed_sender =
+                        inner.clients.get_mut(&sub.client_id).and_then(|client| {
+                            client.subs.remove(&sub.sub_id).map(|_| client.sender.clone())
+                        });
                     if let Some(sender) = removed_sender {
                         inner.total_subscriptions = inner.total_subscriptions.saturating_sub(1);
+                        if sub.commitment == Commitment::Processed {
+                            removed_processed += 1;
+                        }
                         deliveries.push((
                             sender,
-                            build_notification("signatureNotification", &result_str, sub_id),
+                            build_notification("signatureNotification", &result_str, sub.sub_id),
                         ));
                     }
                 }
+            }
+            if removed_processed > 0 {
+                self.processed_subs
+                    .fetch_sub(removed_processed, Ordering::Relaxed);
             }
         }
 
@@ -807,17 +1554,87 @@ fn matches_program_filter(data: &[u8], filter: &ProgramSubFilter) -> bool {
     true
 }
 
+fn collect_account_and_program_deliveries(
+    inner: &HubInner,
+    accounts: &[LiveAccountChange],
+    deliveries: &mut Vec<(mpsc::Sender<String>, String)>,
+) {
+    for acct in accounts {
+        let acct_subs = inner.account_subs.get(&acct.pubkey);
+        let prog_subs = inner.program_subs.get(&acct.owner);
+        if acct_subs.is_none() && prog_subs.is_none() {
+            continue;
+        }
+
+        let mut cached_acct_val: [Option<Value>; 3] = [None, None, None];
+
+        if let Some(subs) = acct_subs {
+            let mut cached_acct_result: [Option<String>; 3] = [None, None, None];
+            for sub in subs {
+                let Some(client) = inner.clients.get(&sub.client_id) else {
+                    continue;
+                };
+                let idx = encoding_idx(sub.encoding);
+                let result_str = cached_acct_result[idx].get_or_insert_with(|| {
+                    let val = cached_acct_val[idx]
+                        .get_or_insert_with(|| format_account_value(acct, sub.encoding));
+                    json!({
+                        "context": { "slot": acct.slot },
+                        "value": val,
+                    })
+                    .to_string()
+                });
+                deliveries.push((
+                    client.sender.clone(),
+                    build_notification("accountNotification", result_str, sub.sub_id),
+                ));
+            }
+        }
+
+        if let Some(subs) = prog_subs {
+            let mut pubkey_b58: Option<String> = None;
+            let mut cached_prog_result: [Option<String>; 3] = [None, None, None];
+            for sub in subs {
+                if !matches_program_filter(&acct.data, &sub.filter) {
+                    continue;
+                }
+                let Some(client) = inner.clients.get(&sub.client_id) else {
+                    continue;
+                };
+                let idx = encoding_idx(sub.filter.encoding);
+                let result_str = cached_prog_result[idx].get_or_insert_with(|| {
+                    let pk_str = pubkey_b58.get_or_insert_with(|| encode_pubkey(&acct.pubkey));
+                    let val = cached_acct_val[idx]
+                        .get_or_insert_with(|| format_account_value(acct, sub.filter.encoding));
+                    json!({
+                        "context": { "slot": acct.slot },
+                        "value": {
+                            "pubkey": pk_str,
+                            "account": val,
+                        }
+                    })
+                    .to_string()
+                });
+                deliveries.push((
+                    client.sender.clone(),
+                    build_notification("programNotification", result_str, sub.sub_id),
+                ));
+            }
+        }
+    }
+}
+
 fn remove_sub_from_index(inner: &mut HubInner, sub_id: u64, kind: SubKind) {
     match kind {
         SubKind::Slot => {
-            inner.slot_subs.retain(|&(id, _)| id != sub_id);
+            inner.slot_subs.retain(|s| s.sub_id != sub_id);
         }
         SubKind::BlockAll => {
-            inner.block_all_subs.retain(|&(id, _)| id != sub_id);
+            inner.block_all_subs.retain(|s| s.sub_id != sub_id);
         }
         SubKind::BlockMention(addr) => {
             if let Some(bucket) = inner.block_mention_subs.get_mut(&addr) {
-                bucket.retain(|&(id, _)| id != sub_id);
+                bucket.retain(|s| s.sub_id != sub_id);
                 if bucket.is_empty() {
                     inner.block_mention_subs.remove(&addr);
                 }
@@ -825,7 +1642,7 @@ fn remove_sub_from_index(inner: &mut HubInner, sub_id: u64, kind: SubKind) {
         }
         SubKind::Signature(sig) => {
             if let Some(bucket) = inner.signature_subs.get_mut(&sig) {
-                bucket.retain(|&(id, _)| id != sub_id);
+                bucket.retain(|s| s.sub_id != sub_id);
                 if bucket.is_empty() {
                     inner.signature_subs.remove(&sig);
                 }
@@ -844,7 +1661,7 @@ fn remove_sub_from_index(inner: &mut HubInner, sub_id: u64, kind: SubKind) {
         }
         SubKind::LogsMention(pubkey) => {
             if let Some(bucket) = inner.logs_mention_subs.get_mut(&pubkey) {
-                bucket.retain(|&(id, _)| id != sub_id);
+                bucket.retain(|s| s.sub_id != sub_id);
                 if bucket.is_empty() {
                     inner.logs_mention_subs.remove(&pubkey);
                 }
@@ -1658,5 +2475,179 @@ mod tests {
             hub.stats().notifications_sent,
             (total_blocks + CLIENT_CHANNEL_CAPACITY) as u64
         );
+    }
+
+    #[test]
+    fn fee_oracle_computes_global_and_per_account_percentiles_and_bounds_rings() {
+        let oracle = FeeOracle::new();
+        assert!(oracle.snapshot(None).is_none());
+
+        let acct_a = [0xAAu8; 32];
+        let acct_b = [0xBBu8; 32];
+
+        // Record slot 100 with 4 paid txs and 1 zero-fee tx (zero-fee excluded from paid quantiles).
+        oracle.record_block(
+            100,
+            &[
+                (0, vec![acct_a]),
+                (1_000, vec![acct_a, acct_a]), // duplicate key in one tx counted once
+                (2_000, vec![acct_a, acct_b]),
+                (3_000, vec![acct_b]),
+                (4_000, vec![acct_b]),
+            ],
+        );
+
+        let global = oracle.snapshot(None).expect("global snapshot");
+        assert_eq!(global.slot, 100);
+        assert_eq!(global.samples, 4);
+        assert_eq!(global.p25, 1_000);
+        assert_eq!(global.p50, 2_000);
+        assert_eq!(global.p75, 3_000);
+        assert_eq!(global.p90, 4_000);
+        assert_eq!(global.p99, 4_000);
+        assert_eq!(global.recent.len(), 1);
+        assert_eq!(global.recent[0].paid_txs, 4);
+
+        let snap_a = oracle.snapshot(Some(&acct_a)).expect("acct_a snapshot");
+        assert_eq!(snap_a.samples, 2);
+        assert_eq!(snap_a.p50, 1_000);
+        assert_eq!(snap_a.p99, 2_000);
+
+        let snap_b = oracle.snapshot(Some(&acct_b)).expect("acct_b snapshot");
+        assert_eq!(snap_b.samples, 3);
+        assert_eq!(snap_b.p50, 3_000);
+        assert_eq!(snap_b.p99, 4_000);
+        assert!(oracle.snapshot(Some(&[0xCCu8; 32])).is_none());
+
+        // Push 160 more slots -> rolling global window capped strictly at 150 slots.
+        for s in 101u64..=260 {
+            oracle.record_block(s, &[(s * 10, vec![acct_a])]);
+        }
+        let rolled = oracle.snapshot(None).unwrap();
+        assert_eq!(rolled.slot, 260);
+        assert_eq!(rolled.recent.len(), FEE_ORACLE_WINDOW_SLOTS);
+        assert_eq!(rolled.recent[0].slot, 111);
+        assert_eq!(rolled.recent.last().unwrap().slot, 260);
+
+        // Enforce 4,096-account cap via O(1) FIFO eviction.
+        let mut many_fees = Vec::with_capacity(4_200);
+        for i in 0u32..4_200 {
+            let mut k = [0u8; 32];
+            k[0..4].copy_from_slice(&i.to_le_bytes());
+            many_fees.push((5_000 + i as u64, vec![k]));
+        }
+        oracle.record_block(261, &many_fees);
+        let acct_count = oracle.inner.read().accounts.len();
+        assert!(acct_count <= FEE_ORACLE_MAX_ACCOUNTS);
+    }
+
+    #[test]
+    fn early_slot_and_batch_deliver_only_to_processed_and_dedup_against_confirmed_block() {
+        let hub = SubscriptionHub::new();
+        let (c_proc, mut rx_proc) = hub.register_client().unwrap();
+        let (c_conf, mut rx_conf) = hub.register_client().unwrap();
+
+        let watched_acct = [0x42u8; 32];
+        let sig_bytes = [0x77u8; 64];
+        let sig_b58 = encode_signature(&sig_bytes);
+
+        let proc_slot_sub = hub
+            .subscribe_slot_with_commitment(c_proc, Commitment::Processed)
+            .unwrap();
+        let conf_slot_sub = hub.subscribe_slot(c_conf).unwrap();
+
+        let proc_logs_sub = hub
+            .subscribe_logs_with_commitment(
+                c_proc,
+                LogsFilter::Mentions(watched_acct),
+                Commitment::Processed,
+            )
+            .unwrap();
+        let conf_logs_sub = hub
+            .subscribe_logs(c_conf, LogsFilter::Mentions(watched_acct))
+            .unwrap();
+
+        let proc_sig_sub = hub
+            .subscribe_signature_with_commitment(c_proc, sig_bytes, Commitment::Processed)
+            .unwrap();
+        let conf_sig_sub = hub.subscribe_signature(c_conf, sig_bytes).unwrap();
+
+        assert!(hub.has_processed_subs());
+
+        // 1. Early slot arrives -> ONLY Processed client receives it.
+        hub.publish_early_slot(900, 899);
+        let m_slot = parse_frame(&mut rx_proc);
+        assert_eq!(m_slot["method"], "slotNotification");
+        assert_eq!(m_slot["params"]["subscription"], proc_slot_sub);
+        assert_eq!(m_slot["params"]["result"]["slot"], 900);
+        assert!(rx_conf.try_recv().is_err());
+
+        // 2. Early batch arrives -> ONLY Processed client gets logs + one-shot signatureNotification.
+        hub.publish_early_batch(
+            900,
+            &[EarlyTxEvent {
+                signature: sig_b58.clone(),
+                account_keys: vec![watched_acct],
+                program_ids: vec![SYSTEM_PROGRAM_ID],
+                logs: vec!["Program log: early transfer".to_string()],
+            }],
+        );
+        let m1 = parse_frame(&mut rx_proc);
+        let m2 = parse_frame(&mut rx_proc);
+        let methods: HashSet<&str> = [
+            m1["method"].as_str().unwrap(),
+            m2["method"].as_str().unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(methods.contains("logsNotification"));
+        assert!(methods.contains("signatureNotification"));
+        let sig_frame = if m1["method"] == "signatureNotification" { &m1 } else { &m2 };
+        assert_eq!(sig_frame["params"]["subscription"], proc_sig_sub);
+        let log_frame = if m1["method"] == "logsNotification" { &m1 } else { &m2 };
+        assert_eq!(log_frame["params"]["subscription"], proc_logs_sub);
+        assert!(rx_conf.try_recv().is_err());
+
+        // 3. Confirmed block 900 arrives -> Confirmed client gets slot + logs + signature;
+        //    Processed client does NOT receive duplicate slot/logs/signature for slot 900!
+        let tx = LiveTxEvent {
+            signature: sig_bytes,
+            slot: 900,
+            err: None,
+            mentions: vec![watched_acct],
+            logs: vec!["Program log: early transfer".to_string()],
+            is_vote: false,
+        };
+        hub.publish_block(&make_block(900), &[tx], &[]);
+
+        assert!(rx_proc.try_recv().is_err(), "Processed must not double-receive slot 900");
+
+        let mut conf_msgs = Vec::new();
+        while let Ok(raw) = rx_conf.try_recv() {
+            conf_msgs.push(serde_json::from_str::<Value>(&raw).unwrap());
+        }
+        assert_eq!(conf_msgs.len(), 3);
+        assert!(conf_msgs.iter().any(|m| m["params"]["subscription"] == conf_slot_sub));
+        assert!(conf_msgs.iter().any(|m| m["params"]["subscription"] == conf_logs_sub));
+        assert!(conf_msgs.iter().any(|m| m["params"]["subscription"] == conf_sig_sub));
+    }
+
+    #[test]
+    fn blood_state_broadcast_and_lock_free_latest_snapshot() {
+        let hub = SubscriptionHub::new();
+        assert!(hub.latest_blood_state().is_none());
+
+        let mut rx = hub.subscribe_blood_state();
+        let frame1 = Arc::new(r#"{"slot":123,"feeP50":5000}"#.to_string());
+        hub.publish_blood_state(Arc::clone(&frame1));
+
+        assert_eq!(hub.latest_blood_state().as_deref(), Some(frame1.as_ref()));
+        let got = rx.try_recv().expect("received blood state frame");
+        assert!(Arc::ptr_eq(&got, &frame1));
+
+        // Late subscriber immediately sees latest snapshot via lock-free ArcSwapOption.
+        let frame2 = Arc::new(r#"{"slot":124,"feeP50":6000}"#.to_string());
+        hub.publish_blood_state(Arc::clone(&frame2));
+        assert_eq!(hub.latest_blood_state().as_deref(), Some(frame2.as_ref()));
     }
 }

@@ -34,7 +34,7 @@ priv fn valid_bsch_frame(flags: u8, epoch: u64, entries: [ScheduledTurn]) -> Vec
 test "Schedule.new starts empty with locked capacity constants" {
     assert SCHEDULE_MAX == 256
     assert SCHEDULE_POST_MAX == 65_536
-    assert UPCOMING_MAX == 4
+    assert UPCOMING_MAX == 6
 
     let s = Schedule.new()
     assert s.epoch == 0 && !s.strict && s.entries.is_empty()
@@ -192,7 +192,7 @@ test "Schedule.leader_for_turn binary search handles gapped schedules accurately
     }
 }
 
-test "Schedule.upcoming returns T, T+1, T+2, T+3 in ascending order across gaps and bounds" {
+test "Schedule.upcoming returns T..T+5 in ascending order across gaps and bounds" {
     let s = Schedule.new()
     let entries: Vec<ScheduledTurn> = [
         ScheduledTurn { turn: 200, key: schedule_test_key(1), stake: 100 },
@@ -201,27 +201,28 @@ test "Schedule.upcoming returns T, T+1, T+2, T+3 in ascending order across gaps 
         ScheduledTurn { turn: 203, key: schedule_test_key(4), stake: 400 },
         ScheduledTurn { turn: 204, key: schedule_test_key(5), stake: 500 },
         ScheduledTurn { turn: 210, key: schedule_test_key(6), stake: 600 },
+        ScheduledTurn { turn: 211, key: schedule_test_key(7), stake: 700 },
     ]
     assert s.apply_bsch(valid_bsch_frame(0x01, 812, entries), after(500))
 
-    // Exact hit at turn 200 returns [200, 201, 202, 203].
+    // Exact hit at turn 200 returns UPCOMING_MAX (6) entries [200..210], capping before 211.
     let w0 = s.upcoming(200, UPCOMING_MAX)
-    assert w0 == [entries[0], entries[1], entries[2], entries[3]]
+    assert w0 == [entries[0], entries[1], entries[2], entries[3], entries[4], entries[5]]
 
-    // Exact hit at turn 202 returns [202, 203, 204, 210].
+    // Exact hit at turn 202 returns remaining 5 entries [202, 203, 204, 210, 211].
     let w1 = s.upcoming(202, UPCOMING_MAX)
-    assert w1 == [entries[2], entries[3], entries[4], entries[5]]
+    assert w1 == [entries[2], entries[3], entries[4], entries[5], entries[6]]
 
     // cur_turn before start (including 0) starts at the earliest entry.
     assert s.upcoming(0, 2) == [entries[0], entries[1]]
     assert s.upcoming(150, 3) == [entries[0], entries[1], entries[2]]
 
     // cur_turn inside a gap skips ahead to first entry >= cur_turn.
-    assert s.upcoming(205, UPCOMING_MAX) == [entries[5]]
+    assert s.upcoming(205, UPCOMING_MAX) == [entries[5], entries[6]]
 
     // Near tail clamps cleanly; past end or count == 0 returns empty.
-    assert s.upcoming(204, UPCOMING_MAX) == [entries[4], entries[5]]
-    assert s.upcoming(211, UPCOMING_MAX).is_empty()
+    assert s.upcoming(204, UPCOMING_MAX) == [entries[4], entries[5], entries[6]]
+    assert s.upcoming(212, UPCOMING_MAX).is_empty()
     assert s.upcoming(200, 0).is_empty()
     assert s.upcoming(200, 1) == [entries[0]]
     assert s.upcoming(200, 100) == entries
@@ -269,7 +270,7 @@ test "render_schedule, render_schedule_ack, and push_prophet emit exact valid JS
     let e_up = ej.field("upcoming")?
     assert e_up.next_elem()? is .None
 
-    // Populated schedule with 5 turns (render_schedule caps upcoming at UPCOMING_MAX = 4).
+    // Populated schedule with 7 turns (render_schedule caps upcoming at UPCOMING_MAX = 6).
     let s = Schedule.new()
     let entries: Vec<ScheduledTurn> = [
         ScheduledTurn { turn: 500, key: schedule_test_key(21), stake: 11_000_000 },
@@ -277,6 +278,8 @@ test "render_schedule, render_schedule_ack, and push_prophet emit exact valid JS
         ScheduledTurn { turn: 502, key: schedule_test_key(23), stake: 33_000_000 },
         ScheduledTurn { turn: 503, key: schedule_test_key(24), stake: 44_000_000 },
         ScheduledTurn { turn: 504, key: schedule_test_key(25), stake: 55_000_000 },
+        ScheduledTurn { turn: 505, key: schedule_test_key(26), stake: 66_000_000 },
+        ScheduledTurn { turn: 506, key: schedule_test_key(27), stake: 77_000_000 },
     ]
     assert s.apply_bsch(valid_bsch_frame(0x01, 830, entries), after(7777))
     s.hits = 120
@@ -288,7 +291,7 @@ test "render_schedule, render_schedule_ack, and push_prophet emit exact valid JS
     let sj = std.json.Cursor.new(render_schedule(s, 500))
     assert sj.field("epoch")?.as_u64()? == 830
     assert sj.field("strict")?.as_bool()?
-    assert sj.field("turns")?.as_u64()? == 5
+    assert sj.field("turns")?.as_u64()? == 7
     assert sj.field("updates")?.as_u64()? == 1
     assert sj.field("hits")?.as_u64()? == 120
     assert sj.field("misses")?.as_u64()? == 4
@@ -312,7 +315,7 @@ test "render_schedule, render_schedule_ack, and push_prophet emit exact valid JS
     let ack = std.json.Cursor.new(render_schedule_ack(s))
     assert ack.field("ok")?.as_bool()?
     assert ack.field("epoch")?.as_u64()? == 830
-    assert ack.field("turns")?.as_u64()? == 5
+    assert ack.field("turns")?.as_u64()? == 7
     assert ack.field("strict")?.as_bool()?
     assert ack.field("updates")?.as_u64()? == 1
 
@@ -324,7 +327,7 @@ test "render_schedule, render_schedule_ack, and push_prophet emit exact valid JS
     let lj = std.json.Cursor.new(live.view_of())
     let p = lj.field("prophet")?
     assert p.field("epoch")?.as_u64()? == 830
-    assert p.field("turns")?.as_u64()? == 5
+    assert p.field("turns")?.as_u64()? == 7
     assert p.field("strict")?.as_bool()?
     assert p.field("updates")?.as_u64()? == 1
     assert p.field("hits")?.as_u64()? == 120

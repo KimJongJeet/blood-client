@@ -5,10 +5,11 @@ import type { Coin } from "@/lib/coin";
 import { readMarket } from "@/lib/node";
 import { readCoins } from "@/lib/ours-read";
 
-// Says whether the coin is launched and what it is worth. The heart reads the chain and knows best, followed by our own
-// Blood node. External metadata only stands in while both are silent or have not seen the coin yet.
+// Says whether the coin is launched and what it is worth. Our own Blood Node answers first at 0-hop AMS,
+// followed by Heart and external metadata only when Blood Node is silent or has not seen the coin yet.
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 /** The page can be tried out with another coin. */
 const MINT = process.env.COIN ?? COIN;
@@ -38,21 +39,8 @@ const amount = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n
 
 type Token = { id: string; name: string; symbol: string; icon?: string; usdPrice?: number; mcap?: number; graduatedPool?: string };
 
-/** Each answers the coin at MINT, or nothing. */
+/** Each answers the coin at MINT, or nothing. Queries 0-hop AMS Blood Node first. */
 const SOURCES: (() => Promise<Coin | undefined>)[] = [
-  async () => {
-    const { coin, at } = await read<Bank>(`${HEART_URL}/bank`, 1500);
-    if (
-      coin?.mint !== MINT ||
-      typeof at !== "number" ||
-      !Number.isFinite(at) ||
-      Date.now() - at > HEART_MAX_STALE_MS
-    ) {
-      return;
-    }
-    const { mint, name, symbol, stage } = coin;
-    return { mint, name, symbol, stage, image: picture(coin.image), price: amount(coin.price), cap: amount(coin.cap), progress: Math.min(amount(coin.progress), 1) };
-  },
   async () => {
     if (!MINT) return;
     const body = await readMarket(`/market/of/${MINT}`, 3);
@@ -72,6 +60,19 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
       stage: bonded ? "pool" : "curve",
       progress: bonded ? 1 : market.curve !== null ? Math.min(market.curve / 100, 1) : null,
     };
+  },
+  async () => {
+    const { coin, at } = await read<Bank>(`${HEART_URL}/bank`, 1500);
+    if (
+      coin?.mint !== MINT ||
+      typeof at !== "number" ||
+      !Number.isFinite(at) ||
+      Date.now() - at > HEART_MAX_STALE_MS
+    ) {
+      return;
+    }
+    const { mint, name, symbol, stage } = coin;
+    return { mint, name, symbol, stage, image: picture(coin.image), price: amount(coin.price), cap: amount(coin.cap), progress: Math.min(amount(coin.progress), 1) };
   },
   async () => {
     const token = (await read<Token[]>(`https://api.jup.ag/tokens/v2/search?query=${MINT}`, 2500)).find(({ id }) => id === MINT);

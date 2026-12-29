@@ -8,6 +8,12 @@ import {
   ExplorerSection,
 } from "@/components/explorer/ExplorerParts";
 import { RpcBenchmark } from "@/components/rpc/RpcBenchmark";
+import {
+  type BloodStateSnapshot,
+  getBloodStateSnapshot,
+  isBloodSocketOpen,
+  subscribeBloodState,
+} from "@/lib/blood-socket";
 import { toClipboard } from "@/lib/clipboard";
 import type { ExplorerOverviewData } from "@/lib/explorer-read";
 import { count } from "@/lib/format";
@@ -31,12 +37,15 @@ const RPC_ENDPOINT_HOST = (() => {
 })();
 const WS_ENDPOINT =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_WS_URL?.trim()) ||
-  "wss://rpc.bloodclient.app";
+  "wss://rpc.bloodclient.app/ws";
+const DIRECT_API_BASE = RPC_ENDPOINT.replace(/\/+$/, "");
 const SSE_PATH = "/api/stream";
 const DEFAULT_BLOOD_MINT = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
 const DEFAULT_BLOOD_WALLET = "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE";
-const POLL_MS = 3000;
-const SCHEDULE_POLL_MS = 15_000;
+const FALLBACK_POLL_MS = 5_000;
+const WS_PUSH_FRESH_MS = 10_000;
+const OVERVIEW_POLL_MS = 30_000;
+const SCHEDULE_POLL_MS = 30_000;
 const MAX_STREAM_ROWS = 14;
 const MOBILE_STREAM_ROWS = 7;
 const MOBILE_MATRIX_ROWS = 8;
@@ -626,14 +635,19 @@ function JsonSyntaxView({ text }: { text: string }) {
   );
 }
 
-/** Polls `/api/fees`, `/api/live`, and `/api/explorer/overview` every 3s (and `/api/schedule` every 15s) while tab is visible. */
-function useRpcTelemetry(intervalMs = POLL_MS) {
+/**
+ * Subscribes to `BloodSocket` `bloodStateSubscribe` pushes for 0.00 ms telemetry updates,
+ * falling back to direct `GET https://rpc.bloodclient.app/v1/live` + `/v1/fees` + `/v1/schedule`
+ * (and gracefully to `/api/*` only if direct fails) when WS has not yet pushed fresh state.
+ */
+function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
   const [state, setState] = useState<{
     fees: NormalizedFees | null;
     live: LiveTelemetry | null;
     overview: ExplorerOverviewData | null;
     schedule: ScheduleTelemetry | null;
     ramAccounts: number | null;
+    wsSlot: number | null;
     offline: boolean;
   }>({
     fees: null,
@@ -641,6 +655,7 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
     overview: null,
     schedule: null,
     ramAccounts: null,
+    wsSlot: null,
     offline: false,
   });
 
@@ -648,7 +663,39 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
     let stopped = false;
     let inFlight = false;
     let lastScheduleAt = 0;
+    let lastOverviewAt = 0;
+    let lastWsFeesAt = 0;
+    let lastWsLiveAt = 0;
+    let lastWsScheduleAt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const applySocketSnapshot = (snap: BloodStateSnapshot) => {
+      if (stopped) return;
+      const now = Date.now();
+      const pushedFees = snap.fees ? parseFeesPayload(snap.fees) : null;
+      const pushedLive = snap.live ? parseLivePayload(snap.live) : null;
+      const pushedSchedule = snap.schedule ? parseSchedulePayload(snap.schedule) : null;
+      if (pushedFees) lastWsFeesAt = snap.feesUpdatedAt ?? snap.updatedAt ?? now;
+      if (pushedLive) lastWsLiveAt = snap.liveUpdatedAt ?? snap.updatedAt ?? now;
+      if (pushedSchedule) lastWsScheduleAt = snap.updatedAt ?? now;
+
+      if (!pushedFees && !pushedLive && !pushedSchedule && snap.slot === null) return;
+      setState((prev) => ({
+        fees: pushedFees ?? prev.fees,
+        live: pushedLive ?? prev.live,
+        overview: prev.overview,
+        schedule: pushedSchedule ?? prev.schedule,
+        ramAccounts: pushedFees?.accounts ?? prev.ramAccounts,
+        wsSlot:
+          snap.slot !== null && (prev.wsSlot === null || snap.slot > prev.wsSlot)
+            ? snap.slot
+            : prev.wsSlot,
+        offline: false,
+      }));
+    };
+
+    const unsubSocket = subscribeBloodState(applySocketSnapshot);
+    applySocketSnapshot(getBloodStateSnapshot());
 
     const schedulePoll = () => {
       clearTimeout(timer);
@@ -660,7 +707,7 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
         const res = await fetch(url, {
           cache: "no-store",
           ...init,
-          signal: init?.signal ?? AbortSignal.timeout(4500),
+          signal: init?.signal ?? AbortSignal.timeout(4_000),
         });
         if (!res.ok) return null;
         return await res.json();
@@ -669,29 +716,55 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
       }
     };
 
+    const fetchDirectOrFallback = async (
+      directPath: string,
+      fallbackPath: string,
+      timeoutMs = 3_500,
+    ): Promise<unknown | null> => {
+      const direct = await fetchJson(`${DIRECT_API_BASE}${directPath}`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (direct !== null) return direct;
+      return fetchJson(fallbackPath, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    };
+
     const poll = async () => {
       if (stopped || inFlight || document.hidden) return;
       inFlight = true;
       try {
         const now = Date.now();
-        const shouldPollSchedule =
-          lastScheduleAt === 0 || now - lastScheduleAt >= SCHEDULE_POLL_MS;
-        if (shouldPollSchedule) lastScheduleAt = now;
+        const wsOpen = isBloodSocketOpen();
+        const needFees = !(wsOpen && lastWsFeesAt > 0 && now - lastWsFeesAt < WS_PUSH_FRESH_MS);
+        const needLive = !(wsOpen && lastWsLiveAt > 0 && now - lastWsLiveAt < WS_PUSH_FRESH_MS);
+        const needSchedule =
+          !(wsOpen && lastWsScheduleAt > 0 && now - lastWsScheduleAt < SCHEDULE_POLL_MS) &&
+          (lastScheduleAt === 0 || now - lastScheduleAt >= SCHEDULE_POLL_MS);
+        const needOverview =
+          lastOverviewAt === 0 || now - lastOverviewAt >= OVERVIEW_POLL_MS;
+
+        if (!needFees && !needLive && !needSchedule && !needOverview) {
+          return;
+        }
+
+        if (needSchedule) lastScheduleAt = now;
+        if (needOverview) lastOverviewAt = now;
 
         const [feesRaw, liveRaw, overviewRaw, scheduleRaw] = await Promise.all([
-          fetchJson("/api/fees"),
-          fetchJson("/api/live"),
-          fetchJson("/api/explorer/overview"),
-          shouldPollSchedule
-            ? fetchJson("/api/schedule", { signal: AbortSignal.timeout(4000) })
+          needFees ? fetchDirectOrFallback("/v1/fees", "/api/fees") : Promise.resolve(null),
+          needLive ? fetchDirectOrFallback("/v1/live", "/api/live") : Promise.resolve(null),
+          needOverview ? fetchJson("/api/explorer/overview") : Promise.resolve(null),
+          needSchedule
+            ? fetchDirectOrFallback("/v1/schedule", "/api/schedule", 4_000)
             : Promise.resolve(null),
         ]);
 
-        let fees = parseFeesPayload(feesRaw);
-        if (!fees) {
+        let fees = needFees ? parseFeesPayload(feesRaw) : null;
+        if (needFees && !fees) {
           const rpcFallback = await fetchJson("/api/rpc", {
             method: "POST",
-            headers: { "content-type": "application/json" },
+            headers: { "content-type": "text/plain" },
             body: JSON.stringify({
               jsonrpc: "2.0",
               id: 1,
@@ -705,7 +778,7 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
           }
         }
 
-        const live = parseLivePayload(liveRaw);
+        const live = needLive ? parseLivePayload(liveRaw) : null;
         const scheduleData = scheduleRaw !== null ? parseSchedulePayload(scheduleRaw) : null;
         const overview =
           overviewRaw && typeof overviewRaw === "object" && !Array.isArray(overviewRaw)
@@ -718,14 +791,15 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
           null;
 
         if (!stopped) {
-          const anyOk = Boolean(fees || live || overview);
+          const anyOk = Boolean(fees || live || overview || wsOpen);
           setState((prev) => ({
             fees: fees ?? prev.fees,
             live: live ?? prev.live,
             overview: overview ?? prev.overview,
             schedule: scheduleData ?? prev.schedule,
             ramAccounts: ramAccounts ?? prev.ramAccounts,
-            offline: !anyOk,
+            wsSlot: prev.wsSlot,
+            offline: !anyOk && !prev.live && !prev.fees,
           }));
         }
       } finally {
@@ -745,6 +819,7 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
     return () => {
       stopped = true;
       clearTimeout(timer);
+      unsubSocket();
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [intervalMs]);
@@ -754,7 +829,8 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
 
 /** Interactive Blood RPC & Live Infrastructure Workbench (`/rpc`). */
 export function RpcWorkbench() {
-  const { fees, live, overview, schedule, ramAccounts, offline } = useRpcTelemetry(POLL_MS);
+  const { fees, live, overview, schedule, ramAccounts, wsSlot, offline } =
+    useRpcTelemetry(FALLBACK_POLL_MS);
 
   // Live mainnet addresses sourced from Blood Explorer overview with `$BLOOD` fallbacks.
   const liveContext = useMemo(() => {
@@ -794,14 +870,18 @@ export function RpcWorkbench() {
   const playgroundRef = useRef<HTMLDivElement>(null);
   const autoRanRef = useRef(false);
 
-  // Live Push Stream powered by Blood's shared SSE (`/api/stream`) & native WS (`wss://.../ws`) hook.
-  const [transport, setTransport] = useState<StreamMode>("sse");
+  // Live Push Stream defaults to native WS (`wss://rpc.bloodclient.app/ws`) and falls back gracefully to SSE (`/api/stream`).
+  const [transport, setTransport] = useState<StreamMode>("ws");
   const [paused, setPaused] = useState(false);
+  const handleWsFallback = useCallback(() => {
+    setTransport((prev) => (prev === "ws" ? "sse" : prev));
+  }, []);
   const stream = useBloodStream({
     mode: transport,
     paused,
     maxEvents: MAX_STREAM_ROWS,
     wsUrl: WS_ENDPOINT,
+    onWsFallback: handleWsFallback,
   });
 
   // Smooth 1s age ticker for the live push stream.
@@ -854,7 +934,7 @@ export function RpcWorkbench() {
       const started = performance.now();
       const res = await fetch(url, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "text/plain" },
         body: trimmed,
         cache: "no-store",
         signal: AbortSignal.timeout(12_000),
@@ -1003,7 +1083,13 @@ export function RpcWorkbench() {
 
   // Top 4-column open hairline telemetry strip (no redundant Standard Fee, honest QUIC state).
   const kpiItems = useMemo(() => {
-    const headSlot = Math.max(live?.slot ?? 0, overview?.slot ?? 0, fees?.slot ?? 0, stream.lastSlot);
+    const headSlot = Math.max(
+      live?.slot ?? 0,
+      overview?.slot ?? 0,
+      fees?.slot ?? 0,
+      stream.lastSlot,
+      wsSlot ?? 0,
+    );
     const courier = live?.courier ?? null;
     const prophet = live?.prophet ?? null;
     const coins = overview?.svmCoins ?? null;
@@ -1052,7 +1138,7 @@ export function RpcWorkbench() {
         tone: "text-accent",
       },
     ];
-  }, [fees, live, overview, ramAccounts, schedule, stream.lastSlot]);
+  }, [fees, live, overview, ramAccounts, schedule, stream.lastSlot, wsSlot]);
 
   // 30-slot chart bounds & active slot bar readout.
   const feeHistory = fees?.history ?? [];

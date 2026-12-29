@@ -84,7 +84,7 @@ export async function GET(request: Request) {
       ...BLOOD_RPC_CORS_HEADERS,
       "Cache-Control":
         outcome.source === "blood-svm"
-          ? "public, max-age=0, s-maxage=1, stale-while-revalidate=5"
+          ? "public, max-age=0, s-maxage=2, stale-while-revalidate=10"
           : "no-store",
       "X-Blood-Source": outcome.source,
       "X-Blood-Rpc-Calls": String(outcome.rpcCalls),

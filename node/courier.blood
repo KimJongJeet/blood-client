@@ -1,7 +1,7 @@
 /// Takes signed transactions to whoever leads right now, and looks for them in the blocks.
 ///
 /// Like the client and the ledger it touches no socket and no clock. When an authoritative leader
-/// schedule is available, it proactively pre-warms QUIC lines to `T, T+1, T+2, T+3` ahead of each
+/// schedule is available, it proactively pre-warms QUIC lines to `T..T+5` ahead of each
 /// leader's turn and fans out transactions forward to upcoming leaders. Otherwise it falls back to
 /// the observed turn leader and recent leaders. Nothing leaves before all of its signatures are checked.
 namespace bloodclient
@@ -110,7 +110,7 @@ pub struct Courier {
 }
 
 /// How often we look after the lines when nothing happens.
-priv const STEP_NS: u64 = 5_000_000
+priv const STEP_NS: u64 = 1_000_000
 
 /// Four slots (1,600 ms on Solana) plus clock skew: keeps active leader targeting locked through the full turn.
 priv const LEADS_NS: u64 = 2_000_000_000
@@ -129,13 +129,13 @@ priv const RUSH: u64 = 80
 
 /// Recent slot leaders remembered for multi-leader fan-out, and how many extra open warm lines receive a waiting errand.
 priv const RECENT_LEADERS_MAX: u64 = 4
-priv const FANOUT_MAX: u64 = 2
+priv const FANOUT_MAX: u64 = 3
 
 /// Landed transaction signatures remembered for immediate signatureSubscribe resolution.
 priv const LANDED_MAX: u64 = 4096
 
 /// Lines at the same time, and errands on one of them before recycling the warm QUIC connection.
-priv const VISITS_MAX: u64 = 48
+priv const VISITS_MAX: u64 = 64
 priv const HANDED_MAX: u64 = 10_000
 
 /// What we take for the way there and back as long as a node did not answer a ping.
@@ -445,6 +445,14 @@ pub fn Courier.sync_upcoming(mut c: Courier, cur_turn: u64, entries: Vec<Schedul
     if changed || (cur_turn != prev_turn && !c.upcoming.is_empty()) { c.due_ns = 0 }
 }
 
+/// Maximum parcels a visit can carry before recycling: bounded by `HANDED_MAX` and, once open,
+/// the peer's advertised unidirectional `MAX_STREAMS` allowance so Agave/Firedancer stream limits
+/// never blackhole transactions into an exhausted line.
+priv fn Visit.has_room(v: Visit) -> bool {
+    let limit = if v.line.state == .Open { std.num.min(HANDED_MAX, v.line.allowance().0) } else { HANDED_MAX }
+    v.line.parcels.len() < limit
+}
+
 /// Counts how many distinct keys in `c.upcoming` currently have an open warm line with room.
 pub fn Courier.upcoming_warm(c: Courier) -> u64 {
     let warm: u64 = 0
@@ -455,7 +463,7 @@ pub fn Courier.upcoming_warm(c: Courier) -> u64 {
         } else { false }
         if dup { continue }
         for v in c.visits {
-            if v.key == key && v.line.state == .Open && v.line.parcels.len() < HANDED_MAX {
+            if v.key == key && v.line.state == .Open && v.has_room() {
                 warm += 1
                 break
             }
@@ -531,7 +539,7 @@ priv fn Courier.look_after(mut c: Courier, mut v: Visit, awake: bool, now: Now) 
         v.counted = true
         c.tale.opened += 1
     }
-    let keep_line = awake || v.keep_upcoming || c.is_upcoming(v.key)
+    let keep_line = (awake || v.keep_upcoming || c.is_upcoming(v.key)) && (v.has_room() || !v.handed.is_empty())
     if keep_line { v.line.keep(now.ns) } else { v.line.hang_up() }
     v.line.tick(now.ns)
     v.line.speak(now.ns, mut c.outbox)
@@ -576,7 +584,7 @@ priv fn Courier.send_warm_leader(mut c: Courier, e: u64, now: Now) -> Option<u64
     let primary: Option<u64> = .None
     for i in 0..c.visits.len() {
         if c.visits[i].key != target || c.visits[i].line.state != .Open { continue }
-        if c.visits[i].line.parcels.len() >= HANDED_MAX { continue }
+        if !c.visits[i].has_room() { continue }
         if !c.visits[i].is_forward {
             primary = .Some(i)
             break
@@ -593,7 +601,7 @@ priv fn Courier.send_warm_leader(mut c: Courier, e: u64, now: Now) -> Option<u64
     let primary_to = c.visits[pi].line.to
     for j in 0..c.visits.len() {
         if j == pi || c.visits[j].key != target || c.visits[j].line.state != .Open { continue }
-        if c.visits[j].line.to == primary_to || c.visits[j].line.parcels.len() >= HANDED_MAX { continue }
+        if c.visits[j].line.to == primary_to || !c.visits[j].has_room() { continue }
         c.visits[j].turn = later(c.visits[j].turn, use_turn)
         let fplace = c.visits[j].line.give(c.errands[e].body)
         c.visits[j].handed.push(Handed { number: c.errands[e].number, place: fplace, leader: target })
@@ -612,7 +620,7 @@ priv fn Courier.find_open_visit(c: Courier, key: [u8; 32], skip_visit: Option<u6
             if sv == i || c.visits[i].line.to == c.visits[sv].line.to { continue }
         }
         if c.visits[i].key != key || c.visits[i].line.state != .Open { continue }
-        if c.visits[i].line.parcels.len() >= HANDED_MAX { continue }
+        if !c.visits[i].has_room() { continue }
         if !c.visits[i].is_forward { return .Some(i) }
         if fallback is .None { fallback = .Some(i) }
     }
@@ -626,7 +634,7 @@ priv fn Courier.send_companion_open(mut c: Courier, e: u64, key: [u8; 32], prima
     let number = c.errands[e].number
     for j in 0..c.visits.len() {
         if j == primary_vi || c.visits[j].key != key || c.visits[j].line.state != .Open { continue }
-        if c.visits[j].line.to == primary_to || c.visits[j].line.parcels.len() >= HANDED_MAX { continue }
+        if c.visits[j].line.to == primary_to || !c.visits[j].has_room() { continue }
         if skip_visit is .Some(sv) {
             if sv == j || c.visits[j].line.to == c.visits[sv].line.to { continue }
         }
@@ -699,6 +707,7 @@ priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) -> Option
         c.visits[fi].turn = c.turn
         for e in 0..c.errands.len() {
             if c.errands[e].fate != .Waiting || c.errands[e].turn == c.turn { continue }
+            if !c.visits[fi].has_room() { break }
             c.errands[e].turn = c.turn
             let place = c.visits[fi].line.give(c.errands[e].body)
             c.visits[fi].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
@@ -717,10 +726,11 @@ priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) -> Option
     }
     for e in 0..c.errands.len() {
         if c.errands[e].fate != .Waiting || c.errands[e].turn == c.turn { continue }
+        if !c.visits[i].has_room() { break }
         c.errands[e].turn = c.turn
         let place = c.visits[i].line.give(c.errands[e].body)
         c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
-        if fwd_idx is .Some(fi) {
+        if fwd_idx is .Some(fi) && c.visits[fi].has_room() {
             let fplace = c.visits[fi].line.give(c.errands[e].body)
             c.visits[fi].handed.push(Handed { number: c.errands[e].number, place: fplace, leader: c.leader })
         }
@@ -778,12 +788,13 @@ priv fn Courier.ensure_forward_line(mut c: Courier, key: [u8; 32], target_turn: 
     c.ensure_line_addr(key, fwd_door, rtt_us, target_turn, now, prewarm, true)
 }
 
-/// Reuses or dials a QUIC line to `door` for `key`, respecting capacity, public-address checks, and skip state.
+/// Reuses or dials a QUIC line to `door` for `key`, respecting capacity, peer `MAX_STREAMS`, public-address checks, and skip state.
 priv fn Courier.ensure_line_addr(mut c: Courier, key: [u8; 32], door: std.sys.SocketAddr, rtt_us: u64, target_turn: u64, now: Now, prewarm: bool, is_forward: bool) -> Option<u64> {
+    let recycled = false
     for i in 0..c.visits.len() {
         if c.visits[i].line.is_over() || c.visits[i].line.to != door { continue }
         if c.trust == .Itself && c.visits[i].key != key { continue }
-        if c.visits[i].line.parcels.len() < HANDED_MAX {
+        if c.visits[i].has_room() {
             if c.trust == .Door && c.visits[i].key != key {
                 if !prewarm || (c.visits[i].key != c.leader && !c.is_upcoming(c.visits[i].key)) {
                     c.visits[i].key = key
@@ -791,19 +802,20 @@ priv fn Courier.ensure_line_addr(mut c: Courier, key: [u8; 32], door: std.sys.So
             }
             return .Some(i)
         }
-        c.visits[i].line.hang_up()
+        if !c.visits[i].line.parcels.is_empty() { recycled = true }
+        if c.visits[i].handed.is_empty() { c.visits[i].line.hang_up() }
     }
     if !is_public(door) || c.is_shut_key(key, now) { return .None }
     if is_forward {
         let skip_turn = if prewarm { c.upcoming_turn } else { c.turn }
         if c.is_forward_skipped(key, skip_turn) { return .None }
-        if !prewarm {
+        if !prewarm && !recycled {
             if c.called_fwd_in == c.turn { return .None }
             c.called_fwd_in = c.turn
         }
     } else if prewarm {
         if c.is_prewarm_skipped(key) { return .None }
-    } else {
+    } else if !recycled {
         if c.called_in == c.turn { return .None }
         c.called_in = c.turn
     }

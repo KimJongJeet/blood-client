@@ -1,5 +1,6 @@
 import type { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { ask, Said } from "./ask.ts";
+import { BLOOD_DIRECT_RPC_URL, getBloodStateSnapshot } from "./blood-socket.ts";
 import { JITO_TIP_ACCOUNTS } from "./jito.ts";
 import { follow, type Given, type Journey, type Look, PATIENCE_MS } from "./journey.ts";
 import { pickJitoTipAccount } from "./mev-shield.ts";
@@ -49,10 +50,107 @@ const MEMO_V2_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 const BLOOD_MEMO_BYTES = new TextEncoder().encode("blood");
 const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 const JITO_TIP_SET = new Set<string>(JITO_TIP_ACCOUNTS);
+/** Maximum age (ms) for an in-RAM `BloodSocket` blockhash to be reused immediately at 0.00 ms. */
+export const BLOCKHASH_CACHE_MAX_AGE_MS = 12_000;
+const DIRECT_BLOCKHASH_URL = `${BLOOD_DIRECT_RPC_URL.replace(/\/+$/, "")}/v1/blockhash`;
+const DIRECT_BLOCKHASH_TIMEOUT_MS = 3_500;
+const BLOCKHASH_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 /** Conservative compute estimates for non-venue legs when sizing combined 2-hop transactions. */
 const [POOL_WORK, PUMP_WORK, CURVE_WORK] = [100_000, 180_000, 120_000];
 
 const chain = () => ask<{ blockhash: string; rent: { pool: number; mint: number }; open: boolean }>("/api/blockhash?pools", { cache: "no-store" });
+
+function extractValidBlockhash(raw: unknown): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return BLOCKHASH_RE.test(trimmed) && trimmed !== DUMMY_BLOCKHASH ? trimmed : null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const direct = extractValidBlockhash(obj.blockhash);
+  if (direct) return direct;
+  const value = obj.value && typeof obj.value === "object" ? (obj.value as Record<string, unknown>) : null;
+  if (value) {
+    const nested = extractValidBlockhash(value.blockhash);
+    if (nested) return nested;
+  }
+  const result = obj.result && typeof obj.result === "object" ? (obj.result as Record<string, unknown>) : null;
+  if (result) return extractValidBlockhash(result);
+  return null;
+}
+
+/**
+ * Returns the live in-RAM `BloodSocket` blockhash synchronously (`0.00 ms`) when present
+ * and fresher than `BLOCKHASH_CACHE_MAX_AGE_MS` (12s, well within Solana's ~60s blockhash validity).
+ */
+export function getCachedBlockhash(now = Date.now()): string | null {
+  const snap = getBloodStateSnapshot();
+  const hash = extractValidBlockhash(snap.blockhash);
+  if (!hash) return null;
+  const updatedAt = snap.blockhashUpdatedAt ?? snap.updatedAt;
+  if (updatedAt === null) return null;
+  const ageMs = now - updatedAt;
+  if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs >= BLOCKHASH_CACHE_MAX_AGE_MS) {
+    return null;
+  }
+  return hash;
+}
+
+export interface FastBlockhashResult {
+  blockhash: string;
+  source: "blood-socket" | "direct-edge" | "api-fallback";
+}
+
+/**
+ * Resolves a fresh blockhash with zero-RTT RAM fast-path:
+ * 1. `BloodSocket` in-RAM pushed blockhash (<12s old) -> 0.00 ms, 0 network requests.
+ * 2. Direct `GET https://rpc.bloodclient.app/v1/blockhash` (CORS-safelisted GET, zero preflight).
+ * 3. Graceful fallback to `/api/blockhash`.
+ */
+export async function resolveFastBlockhash(options?: {
+  now?: number;
+  fetcher?: typeof fetch;
+}): Promise<FastBlockhashResult> {
+  const cached = getCachedBlockhash(options?.now);
+  if (cached) {
+    return { blockhash: cached, source: "blood-socket" };
+  }
+
+  const fetchFn = options?.fetcher ?? globalThis.fetch;
+  if (typeof fetchFn === "function") {
+    try {
+      const res = await fetchFn(DIRECT_BLOCKHASH_URL, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(DIRECT_BLOCKHASH_TIMEOUT_MS),
+      });
+      if (res.ok) {
+        const body: unknown = await res.json().catch(() => null);
+        const directHash = extractValidBlockhash(body);
+        if (directHash) {
+          return { blockhash: directHash, source: "direct-edge" };
+        }
+      }
+    } catch {
+      // Fall through cleanly to `/api/blockhash`.
+    }
+  }
+
+  if (options?.fetcher) {
+    const res = await options.fetcher("/api/blockhash", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(12_000),
+    });
+    const body = (await res.json().catch(() => null)) as { blockhash?: unknown; error?: string } | null;
+    const fallbackHash = extractValidBlockhash(body);
+    if (!res.ok || !fallbackHash) {
+      throw new Said(body?.error ?? "There is no answer right now.");
+    }
+    return { blockhash: fallbackHash, source: "api-fallback" };
+  }
+
+  const { blockhash } = await ask<{ blockhash: string }>("/api/blockhash", { cache: "no-store" });
+  return { blockhash, source: "api-fallback" };
+}
 
 export interface Order {
   instructions: TransactionInstruction[];
@@ -261,7 +359,9 @@ async function through(
       : signer === "instant"
         ? walletMod.signInstantTransaction
         : walletMod.signTransaction;
-  const { blockhash, open } = order.elsewhere ? { ...(await ask<{ blockhash: string }>("/api/blockhash", { cache: "no-store" })), open: true } : await chain();
+  const { blockhash, open } = order.elsewhere
+    ? { blockhash: (await resolveFastBlockhash()).blockhash, open: true }
+    : await chain();
   // Said before the wallet opens: it would only warn of a transaction that cannot work.
   if (!open) throw new Said(CLOSED);
   const feePayer = new web3.PublicKey(user);

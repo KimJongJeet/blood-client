@@ -123,7 +123,7 @@ pub fn Roster.name_leader(mut r: Roster, key: [u8; 32]) -> Option<Badge> {
     .Some(Badge { id: r.nodes[i].id, name: r.nodes[i].name.clone(), client: r.nodes[i].contact.version.client })
 }
 
-/// Drops the nodes that went quiet.
+/// Drops the nodes that went quiet in O(1) per removal via swap-remove.
 pub fn Roster.expire(mut r: Roster, now: Now) {
     let i: u64 = 0
     while i < r.nodes.len() {
@@ -133,8 +133,10 @@ pub fn Roster.expire(mut r: Roster, now: Now) {
             continue
         }
         let _ = r.index.remove(NodeKey { bytes: r.nodes[i].contact.key })
-        let _ = r.nodes.try_remove(i)
-        for j in i..r.nodes.len() { r.index.insert(NodeKey { bytes: r.nodes[j].contact.key }, j) }
+        let _ = r.nodes.swap_remove(i) ?? return
+        if i < r.nodes.len() {
+            r.index.insert(NodeKey { bytes: r.nodes[i].contact.key }, i)
+        }
     }
 }
 

@@ -5,7 +5,8 @@
 //! state, in-process `ScheduleManager` / `JitoRelay`, and localhost Blood Node /
 //! Blood SVM with zero external RPC calls (`X-Blood-Rpc-Calls: 0`).
 
-use crate::db::StateDb;
+use crate::db::{CachedOwnerToken, StateDb};
+use crate::events::{FeeOracleSnapshot, SubscriptionHub};
 use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
 use crate::schedule::ScheduleManager;
 use crate::solana::parse_transaction;
@@ -14,18 +15,23 @@ use crate::types::{
     parse_token_account_meta, StoredAccount, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
     TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
 };
+use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use base64::Engine as _;
 use futures_util::future::join_all;
+use parking_lot::Mutex as ParkingMutex;
 use reqwest::redirect::Policy;
 use reqwest::Client;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Write as _};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +42,12 @@ const RPC_API_VERSION: &str = "2.2.0";
 const BLOOD_SOLANA_CORE_VERSION: &str = "blood-client-0.0.23";
 const RPC_PUBLIC_ENDPOINT: &str = "https://rpc.bloodclient.app";
 const WS_PUBLIC_ENDPOINT: &str = "wss://rpc.bloodclient.app";
+
+const SPL_TOKEN_PROGRAM_STR: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022_PROGRAM_STR: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+const ZSTD_MIN_RESPONSE_BYTES: usize = 1_024;
+const ZSTD_COMPRESSION_LEVEL: i32 = 1;
 
 const MAX_BATCH_SIZE: usize = 10;
 const MAX_RPC_BODY_BYTES: usize = 262_144;
@@ -58,10 +70,20 @@ const LIVE_CACHE_TTL: Duration = Duration::from_millis(250);
 const BLOCKHASH_CACHE_TTL: Duration = Duration::from_millis(250);
 const FEES_CACHE_TTL: Duration = Duration::from_millis(350);
 const EPOCH_CACHE_TTL: Duration = Duration::from_millis(500);
-const WARM_REFRESH_INTERVAL: Duration = Duration::from_millis(150);
+const WARM_REFRESH_LIVE_INTERVAL: Duration = Duration::from_millis(150);
+const WARM_REFRESH_BLOCKHASH_INTERVAL: Duration = Duration::from_millis(150);
+const WARM_REFRESH_EPOCH_INTERVAL: Duration = Duration::from_millis(300);
+const WARM_REFRESH_FEES_INTERVAL: Duration = Duration::from_millis(250);
 const WARM_REFRESH_TIMEOUT: Duration = Duration::from_millis(1_000);
 const SWR_STALE_WINDOW: Duration = Duration::from_secs(4);
 const SWR_CRITICAL_STALE_WINDOW: Duration = Duration::from_secs(5);
+const SCHEDULE_TEMPLATE_TTL: Duration = Duration::from_millis(500);
+
+/// Precomputed powers of 10 for zero-allocation `uiAmount` float conversion.
+const POW10_F64: [f64; 20] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19,
+];
 
 /// Compile-time decoded 32-byte pubkeys for all 8 official mainnet Jito tip accounts
 /// used by zero-allocation auto-tip detection in `sendTransaction`.
@@ -76,6 +98,8 @@ const JITO_TIP_PUBKEYS: [[u8; 32]; 8] = [
     decode_base58_32(JITO_TIP_ACCOUNTS[7]),
 ];
 
+const RATE_LIMIT_SHARDS: usize = 64;
+const RATE_LIMIT_SHARD_MASK: usize = RATE_LIMIT_SHARDS - 1;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_GENERAL_PER_MIN: usize = 600;
 const RATE_LIMIT_WRITE_PER_MIN: usize = 60;
@@ -122,10 +146,50 @@ const SUPPORTED_METHODS: &[&str] = &[
     "getAssetsByOwner",
     "blood_getPriorityFees",
     "blood_getSchedule",
+    "blood_getLive",
     "blood_getExplorerOverview",
     "blood_getFundingAncestry",
     "blood_getTerminalSpoofs",
 ];
+
+/// Read-only allowlist accepted on HTTP/3 0-RTT idempotent `GET /rpc?m=<method>`.
+const READ_ONLY_GET_RPC_METHODS: &[&str] = &[
+    "getHealth",
+    "getVersion",
+    "getSlot",
+    "getBlockHeight",
+    "getEpochInfo",
+    "getLatestBlockhash",
+    "isBlockhashValid",
+    "getBalance",
+    "getAccountInfo",
+    "getMultipleAccounts",
+    "getTokenAccountsByOwner",
+    "getTokenAccountBalance",
+    "getTokenSupply",
+    "getSignaturesForAddress",
+    "getSignatureStatuses",
+    "getTransaction",
+    "getBlock",
+    "getPriorityFeeEstimate",
+    "getRecentPrioritizationFees",
+    "simulateTransaction",
+    "simulateBundle",
+    "getBundleStatuses",
+    "getInflightBundleStatuses",
+    "getTipAccounts",
+    "getAsset",
+    "getAssetsByOwner",
+    "blood_getPriorityFees",
+    "blood_getSchedule",
+    "blood_getLive",
+    "blood_getExplorerOverview",
+    "blood_getFundingAncestry",
+    "blood_getTerminalSpoofs",
+];
+
+/// Mutating write methods that MUST be rejected with HTTP 405 on `GET /rpc?m=...`.
+const WRITE_RPC_METHODS: &[&str] = &["sendTransaction", "sendBundle", "sendJitoTransaction"];
 
 const WS_SUBSCRIPTIONS: &[&str] = &[
     "slotSubscribe",
@@ -134,10 +198,51 @@ const WS_SUBSCRIPTIONS: &[&str] = &[
     "accountSubscribe",
     "logsSubscribe",
     "programSubscribe",
+    "bloodStateSubscribe",
 ];
 
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        RefCell::new(zstd::bulk::Compressor::new(ZSTD_COMPRESSION_LEVEL).ok());
+}
+
+#[inline]
+pub(crate) fn accepts_zstd(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| {
+            enc.split(',').any(|part| {
+                let mut segs = part.split(';');
+                let token = segs.next().unwrap_or("").trim();
+                if !token.eq_ignore_ascii_case("zstd") {
+                    return false;
+                }
+                for param in segs {
+                    let p = param.trim();
+                    if let Some(q) = p.strip_prefix("q=").or_else(|| p.strip_prefix("Q=")) {
+                        if let Ok(val) = q.trim().parse::<f32>() {
+                            if val <= 0.0 {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            })
+        })
+}
+
+fn compress_zstd_tls(input: &[u8]) -> Option<Vec<u8>> {
+    ZSTD_COMPRESSOR.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let comp = borrow.as_mut()?;
+        comp.compress(input).ok()
+    })
+}
+
 // ---------------------------------------------------------------------------
-// Internal Cache, Rate Limiter, and Bundle Tracker
+// Internal Cache, Pre-Baked ArcSwap Templates, 64-Shard GCRA Limiter, Bundle Tracker
 // ---------------------------------------------------------------------------
 
 struct CachedJson {
@@ -170,6 +275,16 @@ impl SwrCacheSlot {
         });
         arc
     }
+
+    async fn peek_recent(&self, max_age: Duration) -> Option<Arc<Value>> {
+        let guard = self.entry.read().await;
+        let entry = guard.as_ref()?;
+        if entry.fetched_at.elapsed() <= max_age {
+            Some(Arc::clone(&entry.value))
+        } else {
+            None
+        }
+    }
 }
 
 struct RevalidateGuard(Arc<SwrCacheSlot>);
@@ -180,109 +295,267 @@ impl Drop for RevalidateGuard {
     }
 }
 
-struct IpRateBucket {
-    general: VecDeque<Instant>,
-    write: VecDeque<Instant>,
-    last_seen: Instant,
+#[derive(Clone)]
+struct HotTemplate {
+    result_json: Arc<[u8]>,
+    source: &'static str,
+    updated_at: Option<Instant>,
 }
 
-struct RateLimiter {
-    entries: HashMap<String, IpRateBucket>,
-    window: Duration,
+impl HotTemplate {
+    fn static_bytes(bytes: &[u8], source: &'static str) -> Self {
+        Self {
+            result_json: Arc::from(bytes),
+            source,
+            updated_at: None,
+        }
+    }
+
+    fn dynamic_value(val: &Value, source: &'static str) -> Option<Self> {
+        let bytes = serde_json::to_vec(val).ok()?;
+        Some(Self {
+            result_json: Arc::from(bytes.into_boxed_slice()),
+            source,
+            updated_at: Some(Instant::now()),
+        })
+    }
+
+    #[inline]
+    fn is_fresh(&self, max_age: Duration) -> bool {
+        match self.updated_at {
+            None => true,
+            Some(ts) => ts.elapsed() <= max_age,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HotTemplates {
+    health: HotTemplate,
+    version: HotTemplate,
+    tip_accounts: HotTemplate,
+    latest_blockhash: Option<HotTemplate>,
+    epoch_info: Option<HotTemplate>,
+    block_height: Option<HotTemplate>,
+    priority_fee_estimate: Option<HotTemplate>,
+    priority_fees_full: Option<HotTemplate>,
+    fee_oracle_slot: u64,
+    schedule: Option<HotTemplate>,
+    live: Option<HotTemplate>,
+    overview: Option<HotTemplate>,
+    last_live_slot: u64,
+    last_block_height: u64,
+    last_blockhash: Option<String>,
+    last_valid_block_height: u64,
+    last_leader_region: Option<String>,
+    last_fee_tiers: Option<[u64; 7]>,
+    last_fee_samples: u64,
+    last_published_state: (u64, u64, u64),
+}
+
+impl HotTemplates {
+    fn new() -> Self {
+        let version_bytes = serde_json::to_vec(&json!({
+            "solana-core": BLOOD_SOLANA_CORE_VERSION,
+            "feature-set": 0,
+            "blood-svm": true,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        let tips_bytes = serde_json::to_vec(&JITO_TIP_ACCOUNTS).unwrap_or_else(|_| b"[]".to_vec());
+        Self {
+            health: HotTemplate::static_bytes(br#""ok""#, "blood-node"),
+            version: HotTemplate::static_bytes(&version_bytes, "blood-node"),
+            tip_accounts: HotTemplate::static_bytes(&tips_bytes, "blood-jito"),
+            latest_blockhash: None,
+            epoch_info: None,
+            block_height: None,
+            priority_fee_estimate: None,
+            priority_fees_full: None,
+            fee_oracle_slot: 0,
+            schedule: None,
+            live: None,
+            overview: None,
+            last_live_slot: 0,
+            last_block_height: 0,
+            last_blockhash: None,
+            last_valid_block_height: 0,
+            last_leader_region: None,
+            last_fee_tiers: None,
+            last_fee_samples: 0,
+            last_published_state: (0, 0, 0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GcraBucket {
+    general_tat_ns: u64,
+    write_tat_ns: u64,
+    last_seen_ns: u64,
+}
+
+struct RateLimiterShard {
+    entries: HashMap<IpAddr, GcraBucket>,
+}
+
+/// 64-shard `parking_lot::Mutex` O(1) GCRA rate limiter keyed directly by `IpAddr`
+/// (zero heap `String` allocations per request, bounded memory per shard).
+struct ShardedRateLimiter {
+    shards: Box<[ParkingMutex<RateLimiterShard>; RATE_LIMIT_SHARDS]>,
+    epoch: Instant,
+    window_ns: u64,
+    general_emission_ns: u64,
+    general_burst_ns: u64,
+    write_emission_ns: u64,
+    write_burst_ns: u64,
     general_limit: usize,
     write_limit: usize,
-    max_entries: usize,
+    max_entries_per_shard: usize,
 }
 
-impl RateLimiter {
+#[inline]
+fn ip_shard_index(ip: IpAddr) -> usize {
+    let h: usize = match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            (o[0] as usize)
+                ^ ((o[1] as usize).wrapping_mul(31))
+                ^ ((o[2] as usize).wrapping_mul(131))
+                ^ ((o[3] as usize).wrapping_mul(257))
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] as usize)
+                ^ ((s[3] as usize).wrapping_mul(31))
+                ^ ((s[6] as usize).wrapping_mul(131))
+                ^ ((s[7] as usize).wrapping_mul(257))
+        }
+    };
+    h & RATE_LIMIT_SHARD_MASK
+}
+
+impl ShardedRateLimiter {
     fn new(general_limit: usize, write_limit: usize) -> Self {
+        let window_ns = RATE_LIMIT_WINDOW.as_nanos() as u64;
+        let general_emission_ns = if general_limit > 0 {
+            (window_ns / (general_limit as u64)).max(1)
+        } else {
+            u64::MAX
+        };
+        let general_burst_ns = general_emission_ns.saturating_mul(general_limit as u64);
+        let write_emission_ns = if write_limit > 0 {
+            (window_ns / (write_limit as u64)).max(1)
+        } else {
+            u64::MAX
+        };
+        let write_burst_ns = write_emission_ns.saturating_mul(write_limit as u64);
+        let max_entries_per_shard = (RATE_LIMIT_MAX_ENTRIES / RATE_LIMIT_SHARDS).max(64);
+
+        let vec: Vec<ParkingMutex<RateLimiterShard>> = (0..RATE_LIMIT_SHARDS)
+            .map(|_| {
+                ParkingMutex::new(RateLimiterShard {
+                    entries: HashMap::with_capacity(16),
+                })
+            })
+            .collect();
+        let shards: Box<[ParkingMutex<RateLimiterShard>; RATE_LIMIT_SHARDS]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exact rate limiter shard count"));
+
         Self {
-            entries: HashMap::with_capacity(256),
-            window: RATE_LIMIT_WINDOW,
+            shards,
+            epoch: Instant::now(),
+            window_ns,
+            general_emission_ns,
+            general_burst_ns,
+            write_emission_ns,
+            write_burst_ns,
             general_limit,
             write_limit,
-            max_entries: RATE_LIMIT_MAX_ENTRIES,
+            max_entries_per_shard,
         }
     }
 
-    fn evict_if_full(&mut self, now: Instant) {
-        if self.entries.len() < self.max_entries {
+    #[inline]
+    fn now_ns(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.epoch).as_nanos() as u64
+    }
+
+    fn evict_if_full(&self, shard: &mut RateLimiterShard, now_ns: u64) {
+        if shard.entries.len() < self.max_entries_per_shard {
             return;
         }
-        let window = self.window;
-        self.entries
-            .retain(|_, b| now.saturating_duration_since(b.last_seen) < window);
-
-        if self.entries.len() < self.max_entries {
+        let window_ns = self.window_ns;
+        shard
+            .entries
+            .retain(|_, b| now_ns.saturating_sub(b.last_seen_ns) < window_ns);
+        if shard.entries.len() < self.max_entries_per_shard {
             return;
         }
-
-        // Still at capacity with active IPs: evict the oldest 64 entries so memory stays strictly bounded.
-        let mut by_age: Vec<(Instant, String)> = self
+        let mut by_age: Vec<(u64, IpAddr)> = shard
             .entries
             .iter()
-            .map(|(k, v)| (v.last_seen, k.clone()))
+            .map(|(&k, v)| (v.last_seen_ns, k))
             .collect();
-        by_age.sort_unstable_by_key(|(ts, _)| *ts);
-        let to_remove = by_age.len().min(64.max(self.entries.len() - self.max_entries + 1));
+        by_age.sort_unstable_by_key(|&(ts, _)| ts);
+        let to_remove = by_age
+            .len()
+            .min(8.max(shard.entries.len() - self.max_entries_per_shard + 1));
         for (_, key) in by_age.into_iter().take(to_remove) {
-            self.entries.remove(&key);
+            shard.entries.remove(&key);
         }
     }
 
-    fn check_general(&mut self, ip: &str, now: Instant) -> bool {
-        if !self.entries.contains_key(ip) {
-            self.evict_if_full(now);
-        }
-        let window = self.window;
-        let bucket = self
-            .entries
-            .entry(ip.to_string())
-            .or_insert_with(|| IpRateBucket {
-                general: VecDeque::new(),
-                write: VecDeque::new(),
-                last_seen: now,
-            });
-        bucket.last_seen = now;
-        while let Some(&front) = bucket.general.front() {
-            if now.saturating_duration_since(front) >= window {
-                bucket.general.pop_front();
-            } else {
-                break;
-            }
-        }
-        if bucket.general.len() >= self.general_limit {
+    fn check_general(&self, ip: IpAddr, now: Instant) -> bool {
+        if self.general_limit == 0 {
             return false;
         }
-        bucket.general.push_back(now);
+        let now_ns = self.now_ns(now);
+        let mut shard = self.shards[ip_shard_index(ip)].lock();
+        if !shard.entries.contains_key(&ip) {
+            self.evict_if_full(&mut shard, now_ns);
+        }
+        let bucket = shard.entries.entry(ip).or_insert(GcraBucket {
+            general_tat_ns: 0,
+            write_tat_ns: 0,
+            last_seen_ns: now_ns,
+        });
+        bucket.last_seen_ns = now_ns;
+        let new_tat = bucket
+            .general_tat_ns
+            .max(now_ns)
+            .saturating_add(self.general_emission_ns);
+        if new_tat > now_ns.saturating_add(self.general_burst_ns) {
+            return false;
+        }
+        bucket.general_tat_ns = new_tat;
         true
     }
 
-    fn check_write(&mut self, ip: &str, now: Instant) -> bool {
-        if !self.entries.contains_key(ip) {
-            self.evict_if_full(now);
-        }
-        let window = self.window;
-        let bucket = self
-            .entries
-            .entry(ip.to_string())
-            .or_insert_with(|| IpRateBucket {
-                general: VecDeque::new(),
-                write: VecDeque::new(),
-                last_seen: now,
-            });
-        bucket.last_seen = now;
-        while let Some(&front) = bucket.write.front() {
-            if now.saturating_duration_since(front) >= window {
-                bucket.write.pop_front();
-            } else {
-                break;
-            }
-        }
-        if bucket.write.len() >= self.write_limit {
+    fn check_write(&self, ip: IpAddr, now: Instant) -> bool {
+        if self.write_limit == 0 {
             return false;
         }
-        bucket.write.push_back(now);
+        let now_ns = self.now_ns(now);
+        let mut shard = self.shards[ip_shard_index(ip)].lock();
+        if !shard.entries.contains_key(&ip) {
+            self.evict_if_full(&mut shard, now_ns);
+        }
+        let bucket = shard.entries.entry(ip).or_insert(GcraBucket {
+            general_tat_ns: 0,
+            write_tat_ns: 0,
+            last_seen_ns: now_ns,
+        });
+        bucket.last_seen_ns = now_ns;
+        let new_tat = bucket
+            .write_tat_ns
+            .max(now_ns)
+            .saturating_add(self.write_emission_ns);
+        if new_tat > now_ns.saturating_add(self.write_burst_ns) {
+            return false;
+        }
+        bucket.write_tat_ns = new_tat;
         true
     }
 }
@@ -323,16 +596,28 @@ impl BundleTracker {
     }
 }
 
+#[derive(Deserialize)]
+struct BorrowedRpcRequest<'a> {
+    jsonrpc: Option<&'a str>,
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    method: Option<&'a str>,
+    #[serde(borrow)]
+    params: Option<&'a RawValue>,
+}
+
 // ---------------------------------------------------------------------------
 // Public RpcEngine & Locked Axum Entrypoints
 // ---------------------------------------------------------------------------
 
 /// Native single-hop JSON-RPC 2.0 execution engine backed by RocksDB NVMe,
-/// in-process `ScheduleManager` and `JitoRelay`, and localhost Blood Node / SVM.
+/// in-process `ScheduleManager` / `JitoRelay` / `FeeOracle`, pre-baked `ArcSwap`
+/// templates, zero-DOM token streaming, and localhost Blood Node / SVM.
 pub struct RpcEngine {
     db: Arc<StateDb>,
     jito: Arc<JitoRelay>,
     schedule: Arc<ScheduleManager>,
+    hub: Arc<ArcSwapOption<SubscriptionHub>>,
     node_url: String,
     send_key: String,
     client: Client,
@@ -340,17 +625,229 @@ pub struct RpcEngine {
     blockhash_cache: Arc<SwrCacheSlot>,
     fees_cache: Arc<SwrCacheSlot>,
     epoch_cache: Arc<SwrCacheSlot>,
-    warm_refresher: Option<tokio::task::JoinHandle<()>>,
-    rate_limiter: Mutex<RateLimiter>,
+    overview_cache: Arc<SwrCacheSlot>,
+    templates: Arc<ArcSwap<HotTemplates>>,
+    warm_refreshers: Vec<tokio::task::JoinHandle<()>>,
+    rate_limiter: ShardedRateLimiter,
     tracked_bundles: Mutex<BundleTracker>,
 }
 
 impl Drop for RpcEngine {
     fn drop(&mut self) {
-        if let Some(handle) = self.warm_refresher.take() {
+        for handle in self.warm_refreshers.drain(..) {
             handle.abort();
         }
     }
+}
+
+fn fnv1a_hash_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn build_latest_blockhash_result(
+    bh: &Value,
+    epoch_opt: Option<&Value>,
+    fallback_slot: u64,
+) -> Option<(Value, u64, String, u64)> {
+    let blockhash = bh
+        .get("blockhash")
+        .and_then(Value::as_str)
+        .filter(|s| decode_pubkey(s).is_some())?;
+    let slot = json_u64_any(bh, &["slot"]).unwrap_or(fallback_slot);
+    let left = json_u64_any(bh, &["left"]).unwrap_or(150);
+    let fallback_last_valid = json_u64_any(
+        bh,
+        &["valid_until_slot", "validUntilSlot", "lastValidBlockHeight"],
+    )
+    .unwrap_or_else(|| slot.saturating_add(left));
+
+    let last_valid_block_height = epoch_opt
+        .filter(|ep| ep.get("anchored").and_then(Value::as_bool) == Some(true))
+        .and_then(|ep| json_u64_any(ep, &["blockHeight", "block_height"]))
+        .map(|h| h.saturating_add(left))
+        .unwrap_or(fallback_last_valid);
+
+    let val = json!({
+        "context": {
+            "apiVersion": RPC_API_VERSION,
+            "slot": slot,
+        },
+        "value": {
+            "blockhash": blockhash,
+            "lastValidBlockHeight": last_valid_block_height,
+        }
+    });
+    Some((val, slot, blockhash.to_string(), last_valid_block_height))
+}
+
+fn build_epoch_info_result(epoch: &Value) -> Option<(Value, u64)> {
+    if epoch.get("anchored").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let (Some(slot), Some(block_height), Some(ep), Some(slot_index)) = (
+        json_u64_any(epoch, &["slot", "absoluteSlot"]),
+        json_u64_any(epoch, &["blockHeight", "block_height"]),
+        json_u64_any(epoch, &["epoch"]),
+        json_u64_any(epoch, &["slotIndex", "slot_index"]),
+    ) else {
+        return None;
+    };
+    let slots_in_epoch = json_u64_any(epoch, &["slotsInEpoch", "slots_in_epoch"])
+        .filter(|&v| v > 0)
+        .unwrap_or(432_000);
+    let tx_count = json_u64_any(epoch, &["transactionCount", "transaction_count"]);
+    let val = json!({
+        "absoluteSlot": slot,
+        "blockHeight": block_height,
+        "epoch": ep,
+        "slotIndex": slot_index,
+        "slotsInEpoch": slots_in_epoch,
+        "transactionCount": tx_count,
+    });
+    Some((val, block_height))
+}
+
+fn parse_leader_region_hint(live: &Value) -> Option<String> {
+    for key in ["leaderRegion", "leader_region", "jitoRegion", "region"] {
+        if let Some(s) = live
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn build_blood_live_value(
+    db: &StateDb,
+    schedule: &ScheduleManager,
+    tpl: &HotTemplates,
+    raw_live: Option<&Value>,
+    raw_overview: Option<&Value>,
+) -> Value {
+    let slot = db
+        .indexed_slot()
+        .max(db.snapshot_slot())
+        .max(tpl.last_live_slot);
+    let es = schedule.epoch_schedule();
+    let epoch = es.get_epoch(slot);
+    let slot_index = es.get_slot_index_in_epoch(slot);
+    let slots_in_epoch = es.get_slots_in_epoch(epoch);
+    let block_height = if tpl.last_block_height > 0 {
+        tpl.last_block_height
+    } else {
+        slot
+    };
+    let sched_status = schedule.status();
+    let fees_obj = match tpl.last_fee_tiers {
+        Some([min, economy, standard, fast, turbo, ultra, max]) => json!({
+            "min": min,
+            "economy": economy,
+            "standard": standard,
+            "fast": fast,
+            "turbo": turbo,
+            "ultra": ultra,
+            "max": max,
+            "samples": tpl.last_fee_samples,
+        }),
+        None => Value::Null,
+    };
+
+    json!({
+        "slot": slot,
+        "blockHeight": block_height,
+        "epoch": epoch,
+        "slotIndex": slot_index,
+        "slotsInEpoch": slots_in_epoch,
+        "blockhash": tpl.last_blockhash,
+        "lastValidBlockHeight": if tpl.last_valid_block_height > 0 { json!(tpl.last_valid_block_height) } else { Value::Null },
+        "fees": fees_obj,
+        "schedule": {
+            "ready": sched_status.ready,
+            "strict": sched_status.strict,
+            "epoch": sched_status.epoch,
+            "source": sched_status.source,
+            "accuracyBps": sched_status.accuracy_bps,
+        },
+        "live": raw_live.cloned().unwrap_or(Value::Null),
+        "overview": raw_overview.cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn maybe_publish_blood_state(
+    hub_slot: &ArcSwapOption<SubscriptionHub>,
+    db: &StateDb,
+    schedule: &ScheduleManager,
+    templates: &ArcSwap<HotTemplates>,
+) {
+    let Some(hub) = hub_slot.load_full() else {
+        return;
+    };
+    let snap = templates.load();
+    let slot = db
+        .indexed_slot()
+        .max(db.snapshot_slot())
+        .max(snap.last_live_slot);
+    let bh_hash = snap
+        .last_blockhash
+        .as_deref()
+        .map(fnv1a_hash_str)
+        .unwrap_or(0);
+    let fee_p50 = snap.last_fee_tiers.map(|t| t[2]).unwrap_or(0);
+    if slot == 0 && bh_hash == 0 && fee_p50 == 0 {
+        return;
+    }
+    let key = (slot, bh_hash, fee_p50);
+    if key == snap.last_published_state {
+        return;
+    }
+
+    let sched = schedule.status();
+    let fees_json = match snap.last_fee_tiers {
+        Some([min, low, medium, high, very_high, ultra, max]) => json!({
+            "min": min,
+            "low": low,
+            "medium": medium,
+            "high": high,
+            "veryHigh": very_high,
+            "unsafeMax": ultra.max(max),
+            "samples": snap.last_fee_samples,
+        }),
+        None => Value::Null,
+    };
+    let block_height = if snap.last_block_height > 0 {
+        snap.last_block_height
+    } else {
+        slot
+    };
+    let delta = json!({
+        "slot": slot,
+        "blockHeight": block_height,
+        "blockhash": snap.last_blockhash,
+        "lastValidBlockHeight": if snap.last_valid_block_height > 0 { json!(snap.last_valid_block_height) } else { Value::Null },
+        "fees": fees_json,
+        "schedule": {
+            "ready": sched.ready,
+            "strict": sched.strict,
+            "epoch": sched.epoch,
+        },
+    })
+    .to_string();
+
+    templates.rcu(|old| {
+        let mut next = (**old).clone();
+        next.last_published_state = key;
+        next
+    });
+    hub.publish_blood_state(Arc::new(delta));
 }
 
 impl RpcEngine {
@@ -386,93 +883,337 @@ impl RpcEngine {
         let blockhash_cache = SwrCacheSlot::new();
         let fees_cache = SwrCacheSlot::new();
         let epoch_cache = SwrCacheSlot::new();
+        let overview_cache = SwrCacheSlot::new();
+        let hub = Arc::new(ArcSwapOption::empty());
+        let templates = Arc::new(ArcSwap::from_pointee(HotTemplates::new()));
 
-        // Proactive 150 ms background warm refresher so hot-path RPC calls
-        // (`getLatestBlockhash`, `getEpochInfo`, `getSlot`, `getPriorityFeeEstimate`)
-        // read straight from RAM without stalling on mid-block SVM replay.
+        // Decoupled independent background warm refreshers so slow `/market/rpc/fees`
+        // or `/market/explorer/overview` NEVER blocks `/live` or `/blockhash` refreshes.
         // Guarded via `Handle::try_current()` so synchronous unit tests never panic.
-        let warm_refresher = if !normalized_node_url.is_empty() {
-            tokio::runtime::Handle::try_current().ok().map(|handle| {
-                let bg_client = client.clone();
-                let bg_node_url = normalized_node_url.clone();
-                let bg_send_key = normalized_send_key.clone();
-                let bg_live = Arc::clone(&live_cache);
-                let bg_bh = Arc::clone(&blockhash_cache);
-                let bg_fees = Arc::clone(&fees_cache);
-                let bg_epoch = Arc::clone(&epoch_cache);
-                handle.spawn(async move {
-                    let mut interval = tokio::time::interval(WARM_REFRESH_INTERVAL);
-                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    // Consume immediate tick 0 so construction never races short unit tests;
-                    // first proactive refresh runs at 150 ms and every 150 ms thereafter.
-                    interval.tick().await;
-                    loop {
+        let mut warm_refreshers = Vec::new();
+        if !normalized_node_url.is_empty() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                // Task 1: Independent `/live` refresher (150 ms)
+                {
+                    let bg_client = client.clone();
+                    let bg_node_url = normalized_node_url.clone();
+                    let bg_send_key = normalized_send_key.clone();
+                    let bg_live = Arc::clone(&live_cache);
+                    let bg_overview = Arc::clone(&overview_cache);
+                    let bg_tpl = Arc::clone(&templates);
+                    let bg_db = Arc::clone(&db);
+                    let bg_sched = Arc::clone(&schedule);
+                    let bg_hub = Arc::clone(&hub);
+                    warm_refreshers.push(handle.spawn(async move {
+                        let mut interval = tokio::time::interval(WARM_REFRESH_LIVE_INTERVAL);
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         interval.tick().await;
-                        let (live_res, bh_res, epoch_res, fees_res) = tokio::join!(
-                            tokio::time::timeout(
+                        loop {
+                            interval.tick().await;
+                            if let Ok(Some(val)) = tokio::time::timeout(
                                 WARM_REFRESH_TIMEOUT,
                                 fetch_node_json_with(
                                     &bg_client,
                                     &bg_node_url,
                                     &bg_send_key,
                                     "/live",
-                                    false
-                                )
-                            ),
-                            tokio::time::timeout(
+                                    false,
+                                ),
+                            )
+                            .await
+                            {
+                                let live_arc = bg_live.store(val, LIVE_CACHE_TTL).await;
+                                let live_slot = parse_live_slot(&live_arc).unwrap_or(0);
+                                let live_bh = parse_live_block_height(&live_arc).unwrap_or(0);
+                                let leader_region = parse_leader_region_hint(&live_arc);
+                                let ov_opt = bg_overview.peek_recent(Duration::from_secs(10)).await;
+                                bg_tpl.rcu(|old| {
+                                    let mut next = (**old).clone();
+                                    if live_slot > 0 {
+                                        next.last_live_slot = next.last_live_slot.max(live_slot);
+                                    }
+                                    if live_bh > 0 && next.block_height.is_none() {
+                                        next.last_block_height = next.last_block_height.max(live_bh);
+                                        next.block_height =
+                                            HotTemplate::dynamic_value(&json!(live_bh), "blood-node");
+                                    }
+                                    if leader_region.is_some() {
+                                        next.last_leader_region = leader_region.clone();
+                                    }
+                                    let live_payload = build_blood_live_value(
+                                        &bg_db,
+                                        &bg_sched,
+                                        &next,
+                                        Some(live_arc.as_ref()),
+                                        ov_opt.as_deref(),
+                                    );
+                                    next.live =
+                                        HotTemplate::dynamic_value(&live_payload, "blood-node");
+                                    next
+                                });
+                                maybe_publish_blood_state(&bg_hub, &bg_db, &bg_sched, &bg_tpl);
+                            }
+                        }
+                    }));
+                }
+
+                // Task 2: Independent `/blockhash` refresher (150 ms)
+                {
+                    let bg_client = client.clone();
+                    let bg_node_url = normalized_node_url.clone();
+                    let bg_send_key = normalized_send_key.clone();
+                    let bg_bh = Arc::clone(&blockhash_cache);
+                    let bg_epoch = Arc::clone(&epoch_cache);
+                    let bg_tpl = Arc::clone(&templates);
+                    let bg_db = Arc::clone(&db);
+                    let bg_sched = Arc::clone(&schedule);
+                    let bg_hub = Arc::clone(&hub);
+                    warm_refreshers.push(handle.spawn(async move {
+                        let mut interval = tokio::time::interval(WARM_REFRESH_BLOCKHASH_INTERVAL);
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        interval.tick().await;
+                        loop {
+                            interval.tick().await;
+                            if let Ok(Some(val)) = tokio::time::timeout(
                                 WARM_REFRESH_TIMEOUT,
                                 fetch_node_json_with(
                                     &bg_client,
                                     &bg_node_url,
                                     &bg_send_key,
                                     "/blockhash",
-                                    true
-                                )
-                            ),
-                            tokio::time::timeout(
+                                    true,
+                                ),
+                            )
+                            .await
+                            {
+                                let bh_arc = bg_bh.store(val, BLOCKHASH_CACHE_TTL).await;
+                                let ep_opt = bg_epoch.peek_recent(SWR_CRITICAL_STALE_WINDOW).await;
+                                let fallback_slot =
+                                    bg_db.indexed_slot().max(bg_db.snapshot_slot());
+                                if let Some((res_val, slot, bh_str, lvh)) =
+                                    build_latest_blockhash_result(
+                                        &bh_arc,
+                                        ep_opt.as_deref(),
+                                        fallback_slot,
+                                    )
+                                {
+                                    let baked =
+                                        HotTemplate::dynamic_value(&res_val, "blood-node");
+                                    bg_tpl.rcu(|old| {
+                                        let mut next = (**old).clone();
+                                        next.latest_blockhash = baked.clone();
+                                        if slot > 0 {
+                                            next.last_live_slot = next.last_live_slot.max(slot);
+                                        }
+                                        next.last_blockhash = Some(bh_str.clone());
+                                        next.last_valid_block_height = lvh;
+                                        next
+                                    });
+                                    maybe_publish_blood_state(&bg_hub, &bg_db, &bg_sched, &bg_tpl);
+                                }
+                            }
+                        }
+                    }));
+                }
+
+                // Task 3: Independent `/market/rpc/epoch` refresher (300 ms)
+                {
+                    let bg_client = client.clone();
+                    let bg_node_url = normalized_node_url.clone();
+                    let bg_send_key = normalized_send_key.clone();
+                    let bg_epoch = Arc::clone(&epoch_cache);
+                    let bg_bh = Arc::clone(&blockhash_cache);
+                    let bg_tpl = Arc::clone(&templates);
+                    let bg_db = Arc::clone(&db);
+                    warm_refreshers.push(handle.spawn(async move {
+                        tokio::time::sleep(WARM_REFRESH_LIVE_INTERVAL).await;
+                        let mut interval = tokio::time::interval(WARM_REFRESH_EPOCH_INTERVAL);
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            interval.tick().await;
+                            if let Ok(Some(val)) = tokio::time::timeout(
                                 WARM_REFRESH_TIMEOUT,
                                 fetch_node_json_with(
                                     &bg_client,
                                     &bg_node_url,
                                     &bg_send_key,
                                     "/market/rpc/epoch",
-                                    false
-                                )
-                            ),
-                            tokio::time::timeout(
+                                    false,
+                                ),
+                            )
+                            .await
+                            {
+                                let ep_arc = bg_epoch.store(val, EPOCH_CACHE_TTL).await;
+                                if let Some((ep_val, bh)) = build_epoch_info_result(&ep_arc) {
+                                    let ep_tpl =
+                                        HotTemplate::dynamic_value(&ep_val, "blood-svm");
+                                    let bh_height_tpl =
+                                        HotTemplate::dynamic_value(&json!(bh), "blood-svm");
+                                    let cached_bh =
+                                        bg_bh.peek_recent(SWR_CRITICAL_STALE_WINDOW).await;
+                                    let fallback_slot =
+                                        bg_db.indexed_slot().max(bg_db.snapshot_slot());
+                                    let updated_bh = cached_bh.as_deref().and_then(|raw_bh| {
+                                        build_latest_blockhash_result(
+                                            raw_bh,
+                                            Some(ep_arc.as_ref()),
+                                            fallback_slot,
+                                        )
+                                    });
+                                    bg_tpl.rcu(|old| {
+                                        let mut next = (**old).clone();
+                                        next.epoch_info = ep_tpl.clone();
+                                        next.block_height = bh_height_tpl.clone();
+                                        next.last_block_height = bh;
+                                        if let Some((ref res_val, _, ref bh_str, lvh)) = updated_bh
+                                        {
+                                            next.latest_blockhash =
+                                                HotTemplate::dynamic_value(res_val, "blood-node");
+                                            next.last_blockhash = Some(bh_str.clone());
+                                            next.last_valid_block_height = lvh;
+                                        }
+                                        next
+                                    });
+                                }
+                            }
+                        }
+                    }));
+                }
+
+                // Task 4: Independent 0-hop `FeeOracle` + `/market/rpc/fees` + schedule + overview refresher (250 ms)
+                {
+                    let bg_client = client.clone();
+                    let bg_node_url = normalized_node_url.clone();
+                    let bg_send_key = normalized_send_key.clone();
+                    let bg_fees = Arc::clone(&fees_cache);
+                    let bg_live = Arc::clone(&live_cache);
+                    let bg_overview = Arc::clone(&overview_cache);
+                    let bg_tpl = Arc::clone(&templates);
+                    let bg_db = Arc::clone(&db);
+                    let bg_sched = Arc::clone(&schedule);
+                    let bg_hub = Arc::clone(&hub);
+                    warm_refreshers.push(handle.spawn(async move {
+                        tokio::time::sleep(WARM_REFRESH_LIVE_INTERVAL).await;
+                        let mut interval = tokio::time::interval(WARM_REFRESH_FEES_INTERVAL);
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut tick_count: u64 = 0;
+                        loop {
+                            interval.tick().await;
+                            tick_count = tick_count.wrapping_add(1);
+
+                            // 1. Prefer 0-hop in-process FeeOracle before touching localhost SVM HTTP.
+                            let oracle_fees = bg_hub
+                                .load_full()
+                                .and_then(|h| h.fee_oracle().snapshot(None))
+                                .map(|snap| fee_oracle_to_normalized(&snap, None));
+
+                            // 2. Independently keep `/market/rpc/fees` SWR cache warm without blocking other tasks.
+                            let svm_fees = if let Ok(Some(val)) = tokio::time::timeout(
                                 WARM_REFRESH_TIMEOUT,
                                 fetch_node_json_with(
                                     &bg_client,
                                     &bg_node_url,
                                     &bg_send_key,
                                     "/market/rpc/fees",
-                                    false
+                                    false,
+                                ),
+                            )
+                            .await
+                            {
+                                let arc = bg_fees.store(val, FEES_CACHE_TTL).await;
+                                parse_svm_fees(&arc)
+                            } else {
+                                None
+                            };
+
+                            let chosen_fees = oracle_fees.or(svm_fees);
+                            let sched_tpl = serde_json::to_value(bg_sched.status())
+                                .ok()
+                                .and_then(|v| HotTemplate::dynamic_value(&v, "blood-state"));
+
+                            // Periodically refresh `/market/explorer/overview` (every 4th tick ~1s).
+                            let overview_arc = if tick_count == 1 || tick_count % 4 == 0 {
+                                if let Ok(Some(ov)) = tokio::time::timeout(
+                                    WARM_REFRESH_TIMEOUT,
+                                    fetch_node_json_with(
+                                        &bg_client,
+                                        &bg_node_url,
+                                        &bg_send_key,
+                                        "/market/explorer/overview",
+                                        false,
+                                    ),
                                 )
-                            ),
-                        );
-                        if let Ok(Some(val)) = live_res {
-                            bg_live.store(val, LIVE_CACHE_TTL).await;
+                                .await
+                                {
+                                    Some(bg_overview.store(ov, Duration::from_secs(2)).await)
+                                } else {
+                                    bg_overview.peek_recent(Duration::from_secs(10)).await
+                                }
+                            } else {
+                                bg_overview.peek_recent(Duration::from_secs(10)).await
+                            };
+                            let live_arc = bg_live.peek_recent(SWR_CRITICAL_STALE_WINDOW).await;
+
+                            let est_tpl = chosen_fees.as_ref().and_then(|f| {
+                                let v = format_priority_fee_estimate(f, None);
+                                HotTemplate::dynamic_value(&v, f.source)
+                            });
+                            let full_tpl = chosen_fees.as_ref().and_then(|f| {
+                                let v = format_fees_oracle(f);
+                                HotTemplate::dynamic_value(&v, f.source)
+                            });
+                            let ov_tpl = overview_arc
+                                .as_deref()
+                                .and_then(|v| HotTemplate::dynamic_value(v, "blood-svm"));
+
+                            bg_tpl.rcu(|old| {
+                                let mut next = (**old).clone();
+                                if let Some(ref f) = chosen_fees {
+                                    next.priority_fee_estimate = est_tpl.clone();
+                                    next.priority_fees_full = full_tpl.clone();
+                                    if f.source == "blood-state" {
+                                        next.fee_oracle_slot = f.slot;
+                                    }
+                                    next.last_fee_tiers = Some([
+                                        f.tiers.min,
+                                        f.tiers.economy,
+                                        f.tiers.standard,
+                                        f.tiers.fast,
+                                        f.tiers.turbo,
+                                        f.tiers.ultra,
+                                        f.tiers.max,
+                                    ]);
+                                    next.last_fee_samples = f.samples;
+                                }
+                                if sched_tpl.is_some() {
+                                    next.schedule = sched_tpl.clone();
+                                }
+                                if ov_tpl.is_some() {
+                                    next.overview = ov_tpl.clone();
+                                }
+                                let live_payload = build_blood_live_value(
+                                    &bg_db,
+                                    &bg_sched,
+                                    &next,
+                                    live_arc.as_deref(),
+                                    overview_arc.as_deref(),
+                                );
+                                next.live =
+                                    HotTemplate::dynamic_value(&live_payload, "blood-state");
+                                next
+                            });
+                            maybe_publish_blood_state(&bg_hub, &bg_db, &bg_sched, &bg_tpl);
                         }
-                        if let Ok(Some(val)) = bh_res {
-                            bg_bh.store(val, BLOCKHASH_CACHE_TTL).await;
-                        }
-                        if let Ok(Some(val)) = epoch_res {
-                            bg_epoch.store(val, EPOCH_CACHE_TTL).await;
-                        }
-                        if let Ok(Some(val)) = fees_res {
-                            bg_fees.store(val, FEES_CACHE_TTL).await;
-                        }
-                    }
-                })
-            })
-        } else {
-            None
-        };
+                    }));
+                }
+            }
+        }
 
         Self {
             db,
             jito,
             schedule,
+            hub,
             node_url: normalized_node_url,
             send_key: normalized_send_key,
             client,
@@ -480,18 +1221,33 @@ impl RpcEngine {
             blockhash_cache,
             fees_cache,
             epoch_cache,
-            warm_refresher,
-            rate_limiter: Mutex::new(RateLimiter::new(
+            overview_cache,
+            templates,
+            warm_refreshers,
+            rate_limiter: ShardedRateLimiter::new(
                 RATE_LIMIT_GENERAL_PER_MIN,
                 RATE_LIMIT_WRITE_PER_MIN,
-            )),
+            ),
             tracked_bundles: Mutex::new(BundleTracker::new()),
         }
     }
 
+    /// Attaches the live [`SubscriptionHub`] so `RpcEngine` can read the 0-hop in-process
+    /// `FeeOracle` and publish `bloodStateSubscribe` deltas without breaking the 5-arg `new` signature.
+    pub fn attach_hub(&self, hub: Arc<SubscriptionHub>) {
+        self.hub.store(Some(hub));
+    }
+
+    /// Builder variant of [`Self::attach_hub`].
+    #[allow(dead_code)]
+    pub fn with_hub(self, hub: Arc<SubscriptionHub>) -> Self {
+        self.attach_hub(hub);
+        self
+    }
+
     #[cfg(test)]
     fn with_rate_limits(mut self, general_limit: usize, write_limit: usize) -> Self {
-        self.rate_limiter = Mutex::new(RateLimiter::new(general_limit, write_limit));
+        self.rate_limiter = ShardedRateLimiter::new(general_limit, write_limit);
         self
     }
 
@@ -516,23 +1272,31 @@ impl RpcEngine {
             "blood-state",
             started,
             "public, max-age=60",
+            false,
         )
     }
 
-    /// Serves a single or batched JSON-RPC 2.0 `POST` request with per-IP rate limiting,
-    /// full CORS headers, and zero external RPC calls (`X-Blood-Rpc-Calls: 0`).
-    pub async fn handle_post(&self, headers: &HeaderMap, body: Bytes) -> Response {
+    /// Serves `GET /rpc` (and `GET /`, `GET /state/rpc`):
+    /// - If `?m=<method>` is present, executes the read-only JSON-RPC allowlist (HTTP/3 0-RTT &
+    ///   CDN-cacheable) and rejects mutating writes (`sendTransaction`, `sendBundle`,
+    ///   `sendJitoTransaction`) with HTTP `405 Method Not Allowed`.
+    /// - Otherwise returns the capability JSON summary.
+    pub async fn handle_get_query(
+        &self,
+        headers: &HeaderMap,
+        method: Option<&str>,
+        params_raw: Option<&str>,
+        id_raw: Option<&str>,
+    ) -> Response {
+        let Some(method_str) = method.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self.handle_get().await;
+        };
+
         let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
         let client_ip = extract_client_ip(headers);
 
-        let general_allowed = {
-            let mut rl = self
-                .rate_limiter
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            rl.check_general(&client_ip, started)
-        };
-        if !general_allowed {
+        if !self.rate_limiter.check_general(client_ip, started) {
             return build_json_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 &make_rpc_error(
@@ -544,6 +1308,622 @@ impl RpcEngine {
                 "blood-state",
                 started,
                 "no-store",
+                accept_zstd,
+            );
+        }
+
+        let id = parse_query_rpc_id(id_raw);
+
+        if WRITE_RPC_METHODS.contains(&method_str) {
+            let mut resp = build_json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &make_rpc_error(
+                    id,
+                    ERR_INVALID_REQUEST,
+                    "Mutating JSON-RPC write methods require HTTP POST",
+                    None,
+                ),
+                "blood-state",
+                started,
+                "no-store",
+                accept_zstd,
+            );
+            resp.headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("POST, OPTIONS"));
+            return resp;
+        }
+
+        if !READ_ONLY_GET_RPC_METHODS.contains(&method_str) {
+            return build_json_response(
+                StatusCode::OK,
+                &make_rpc_error(
+                    id,
+                    ERR_METHOD_NOT_FOUND,
+                    &format!("Method not found: {method_str}"),
+                    None,
+                ),
+                "blood-state",
+                started,
+                "no-store",
+                accept_zstd,
+            );
+        }
+
+        let params = match params_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Value::Array(Vec::new()),
+            Some(raw) => match serde_json::from_str::<Value>(raw) {
+                Ok(v @ Value::Array(_)) | Ok(v @ Value::Object(_)) => v,
+                Ok(Value::Null) => Value::Array(Vec::new()),
+                _ => {
+                    return build_json_response(
+                        StatusCode::OK,
+                        &make_rpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "Query parameter 'p' must be a JSON array or object",
+                            None,
+                        ),
+                        "blood-state",
+                        started,
+                        "no-store",
+                        accept_zstd,
+                    );
+                }
+            },
+        };
+
+        let outcome = self
+            .dispatch_single(RpcRequest {
+                id,
+                method: method_str.to_string(),
+                params,
+            })
+            .await;
+
+        let (cache_control, cdn_cache) = match method_str {
+            "getHealth" | "getVersion" | "getTipAccounts" => ("public, max-age=60", None),
+            "getLatestBlockhash" => (
+                "public, max-age=1, stale-while-revalidate=2",
+                Some("public, max-age=1, stale-while-revalidate=2"),
+            ),
+            "getPriorityFeeEstimate"
+            | "getRecentPrioritizationFees"
+            | "blood_getPriorityFees"
+            | "blood_getLive"
+            | "blood_getExplorerOverview" => (
+                "public, max-age=1, stale-while-revalidate=3",
+                Some("public, max-age=1, stale-while-revalidate=3"),
+            ),
+            "blood_getSchedule" => (
+                "public, max-age=5, stale-while-revalidate=30",
+                Some("public, max-age=5, stale-while-revalidate=30"),
+            ),
+            "getTransaction" | "getBlock" => {
+                let non_null_result = match &outcome.payload {
+                    RpcResponsePayload::Json(v) => {
+                        v.get("error").is_none()
+                            && v.get("result").is_some_and(|r| !r.is_null())
+                    }
+                    RpcResponsePayload::Raw(_) => false,
+                };
+                if non_null_result {
+                    (
+                        "public, max-age=60, s-maxage=86400, immutable",
+                        Some("public, max-age=86400, immutable"),
+                    )
+                } else {
+                    ("no-store", None)
+                }
+            }
+            _ => ("no-store", None),
+        };
+
+        let raw_bytes = outcome.payload.into_bytes();
+        build_raw_json_response(
+            StatusCode::OK,
+            raw_bytes,
+            outcome.source,
+            started,
+            cache_control,
+            cdn_cache,
+            accept_zstd,
+            true,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Idempotent `GET /v1/*` Endpoints (HTTP/3 0-RTT + Native CDN Cache)
+    // -----------------------------------------------------------------------
+
+    /// `GET /v1/slot` — 0-RTT safe live slot (`Cache-Control: no-store`).
+    pub async fn handle_v1_slot(&self, headers: &HeaderMap) -> Response {
+        let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
+        if !self
+            .rate_limiter
+            .check_general(extract_client_ip(headers), started)
+        {
+            return v1_rate_limited_response(started, accept_zstd);
+        }
+
+        let local = self.head_slot_local();
+        let tpl = self.templates.load();
+        let slot_and_src = if tpl.last_live_slot > 0 || (local > 0 && self.node_url.is_empty()) {
+            let best = local.max(tpl.last_live_slot);
+            let src = if local > tpl.last_live_slot {
+                "blood-state"
+            } else {
+                "blood-node"
+            };
+            Some((best, src))
+        } else {
+            self.cached_slot().await
+        };
+
+        match slot_and_src {
+            Some((slot, source)) => {
+                let mut buf = Vec::with_capacity(64);
+                let mut ibuf = itoa::Buffer::new();
+                buf.extend_from_slice(br#"{"slot":"#);
+                buf.extend_from_slice(ibuf.format(slot).as_bytes());
+                buf.extend_from_slice(br#","source":""#);
+                buf.extend_from_slice(source.as_bytes());
+                buf.extend_from_slice(br#""}"#);
+                build_raw_json_response(
+                    StatusCode::OK,
+                    buf,
+                    source,
+                    started,
+                    "no-store",
+                    None,
+                    accept_zstd,
+                    true,
+                )
+            }
+            None => build_raw_json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                br#"{"error":"Live slot unavailable"}"#.to_vec(),
+                "blood-node",
+                started,
+                "no-store",
+                None,
+                accept_zstd,
+                true,
+            ),
+        }
+    }
+
+    /// `GET /v1/blockhash` — CDN-cacheable (`max-age=1, stale-while-revalidate=2`).
+    pub async fn handle_v1_blockhash(&self, headers: &HeaderMap) -> Response {
+        let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
+        if !self
+            .rate_limiter
+            .check_general(extract_client_ip(headers), started)
+        {
+            return v1_rate_limited_response(started, accept_zstd);
+        }
+
+        const CC: &str = "public, max-age=1, stale-while-revalidate=2";
+        let tpl = self.templates.load();
+        if let Some(ref entry) = tpl.latest_blockhash {
+            if entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                return build_raw_json_response(
+                    StatusCode::OK,
+                    entry.result_json.to_vec(),
+                    entry.source,
+                    started,
+                    CC,
+                    Some(CC),
+                    accept_zstd,
+                    true,
+                );
+            }
+        }
+        drop(tpl);
+
+        let outcome = self
+            .rpc_get_latest_blockhash(Value::Null, &Value::Array(Vec::new()))
+            .await;
+        extract_v1_from_rpc_outcome(outcome, started, CC, Some(CC), accept_zstd)
+    }
+
+    /// `GET /v1/fees` — CDN-cacheable (`max-age=1, stale-while-revalidate=3`), reads 0-hop `FeeOracle` first.
+    pub async fn handle_v1_fees(&self, headers: &HeaderMap, account: Option<&str>) -> Response {
+        let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
+        if !self
+            .rate_limiter
+            .check_general(extract_client_ip(headers), started)
+        {
+            return v1_rate_limited_response(started, accept_zstd);
+        }
+
+        const CC: &str = "public, max-age=1, stale-while-revalidate=3";
+        let clean_account = account.map(str::trim).filter(|s| !s.is_empty());
+
+        if clean_account.is_none() {
+            if let Some(entry) = self.fresh_global_fees_full_template() {
+                return build_raw_json_response(
+                    StatusCode::OK,
+                    entry.result_json.to_vec(),
+                    entry.source,
+                    started,
+                    CC,
+                    Some(CC),
+                    accept_zstd,
+                    true,
+                );
+            }
+        }
+
+        let params = match clean_account {
+            Some(addr) => json!([addr]),
+            None => Value::Array(Vec::new()),
+        };
+        let outcome = self.rpc_blood_get_priority_fees(Value::Null, &params).await;
+        extract_v1_from_rpc_outcome(outcome, started, CC, Some(CC), accept_zstd)
+    }
+
+    /// `GET /v1/schedule` — CDN-cacheable (`max-age=5, stale-while-revalidate=30`).
+    pub async fn handle_v1_schedule(&self, headers: &HeaderMap) -> Response {
+        let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
+        if !self
+            .rate_limiter
+            .check_general(extract_client_ip(headers), started)
+        {
+            return v1_rate_limited_response(started, accept_zstd);
+        }
+
+        const CC: &str = "public, max-age=5, stale-while-revalidate=30";
+        let tpl = self.templates.load();
+        if let Some(ref entry) = tpl.schedule {
+            if entry.is_fresh(SCHEDULE_TEMPLATE_TTL) {
+                return build_raw_json_response(
+                    StatusCode::OK,
+                    entry.result_json.to_vec(),
+                    entry.source,
+                    started,
+                    CC,
+                    Some(CC),
+                    accept_zstd,
+                    true,
+                );
+            }
+        }
+        drop(tpl);
+
+        match serde_json::to_vec(&self.schedule.status()) {
+            Ok(bytes) => build_raw_json_response(
+                StatusCode::OK,
+                bytes,
+                "blood-state",
+                started,
+                CC,
+                Some(CC),
+                accept_zstd,
+                true,
+            ),
+            Err(err) => build_raw_json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": format!("failed to serialize schedule status: {err}") })
+                    .to_string()
+                    .into_bytes(),
+                "blood-state",
+                started,
+                "no-store",
+                None,
+                accept_zstd,
+                true,
+            ),
+        }
+    }
+
+    /// `GET /v1/live` — Compact live telemetry (`max-age=1, stale-while-revalidate=3`).
+    pub async fn handle_v1_live(&self, headers: &HeaderMap) -> Response {
+        let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
+        if !self
+            .rate_limiter
+            .check_general(extract_client_ip(headers), started)
+        {
+            return v1_rate_limited_response(started, accept_zstd);
+        }
+
+        const CC: &str = "public, max-age=1, stale-while-revalidate=3";
+        let tpl = self.templates.load();
+        if let Some(ref entry) = tpl.live {
+            if entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                return build_raw_json_response(
+                    StatusCode::OK,
+                    entry.result_json.to_vec(),
+                    entry.source,
+                    started,
+                    CC,
+                    Some(CC),
+                    accept_zstd,
+                    true,
+                );
+            }
+        }
+        drop(tpl);
+
+        let outcome = self.rpc_blood_get_live(Value::Null).await;
+        extract_v1_from_rpc_outcome(outcome, started, CC, Some(CC), accept_zstd)
+    }
+
+    /// `GET /v1/overview` — Blood Explorer overview (`max-age=1, stale-while-revalidate=3`).
+    pub async fn handle_v1_overview(&self, headers: &HeaderMap) -> Response {
+        let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
+        if !self
+            .rate_limiter
+            .check_general(extract_client_ip(headers), started)
+        {
+            return v1_rate_limited_response(started, accept_zstd);
+        }
+
+        const CC: &str = "public, max-age=1, stale-while-revalidate=3";
+        let tpl = self.templates.load();
+        if let Some(ref entry) = tpl.overview {
+            if entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                return build_raw_json_response(
+                    StatusCode::OK,
+                    entry.result_json.to_vec(),
+                    entry.source,
+                    started,
+                    CC,
+                    Some(CC),
+                    accept_zstd,
+                    true,
+                );
+            }
+        }
+        drop(tpl);
+
+        let outcome = self.rpc_blood_get_explorer_overview(Value::Null).await;
+        extract_v1_from_rpc_outcome(outcome, started, CC, Some(CC), accept_zstd)
+    }
+
+    /// `GET /v1/tx/:sig` — Immutable transaction lookup (`public, max-age=60, s-maxage=86400, immutable` when found).
+    pub async fn handle_v1_tx(
+        &self,
+        headers: &HeaderMap,
+        sig: &str,
+        encoding: Option<&str>,
+    ) -> Response {
+        let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
+        if !self
+            .rate_limiter
+            .check_general(extract_client_ip(headers), started)
+        {
+            return v1_rate_limited_response(started, accept_zstd);
+        }
+        if decode_signature(sig).is_none() {
+            return build_raw_json_response(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"Invalid transaction signature"}"#.to_vec(),
+                "blood-state",
+                started,
+                "no-store",
+                None,
+                accept_zstd,
+                true,
+            );
+        }
+
+        let enc = encoding
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("json");
+        let outcome = self
+            .rpc_get_transaction(Value::Null, &json!([sig, { "encoding": enc }]))
+            .await;
+
+        let source = outcome.source;
+        let val = outcome.payload.into_value();
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Invalid request");
+            let code = if err.get("code").and_then(Value::as_i64) == Some(ERR_INVALID_PARAMS) {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return build_raw_json_response(
+                code,
+                json!({ "error": msg }).to_string().into_bytes(),
+                source,
+                started,
+                "no-store",
+                None,
+                accept_zstd,
+                true,
+            );
+        }
+
+        match val.get("result") {
+            Some(res) if !res.is_null() => {
+                let bytes = serde_json::to_vec(res).unwrap_or_else(|_| b"{}".to_vec());
+                build_raw_json_response(
+                    StatusCode::OK,
+                    bytes,
+                    source,
+                    started,
+                    "public, max-age=60, s-maxage=86400, immutable",
+                    Some("public, max-age=86400, immutable"),
+                    accept_zstd,
+                    true,
+                )
+            }
+            _ => build_raw_json_response(
+                StatusCode::NOT_FOUND,
+                br#"{"found":false,"error":"transaction not found"}"#.to_vec(),
+                source,
+                started,
+                "no-store",
+                None,
+                accept_zstd,
+                true,
+            ),
+        }
+    }
+
+    /// `GET /v1/block/:slot` — Immutable block lookup (`public, max-age=60, s-maxage=86400, immutable` when found).
+    pub async fn handle_v1_block(
+        &self,
+        headers: &HeaderMap,
+        slot_str: &str,
+        tx_details: Option<&str>,
+    ) -> Response {
+        let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
+        if !self
+            .rate_limiter
+            .check_general(extract_client_ip(headers), started)
+        {
+            return v1_rate_limited_response(started, accept_zstd);
+        }
+        let Ok(slot) = slot_str.trim().parse::<u64>() else {
+            return build_raw_json_response(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"Invalid slot number"}"#.to_vec(),
+                "blood-state",
+                started,
+                "no-store",
+                None,
+                accept_zstd,
+                true,
+            );
+        };
+
+        let details = tx_details
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("full");
+        let outcome = self
+            .rpc_get_block(Value::Null, &json!([slot, { "transactionDetails": details }]))
+            .await;
+
+        let source = outcome.source;
+        let val = outcome.payload.into_value();
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Invalid request");
+            let code = if err.get("code").and_then(Value::as_i64) == Some(ERR_INVALID_PARAMS) {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return build_raw_json_response(
+                code,
+                json!({ "error": msg }).to_string().into_bytes(),
+                source,
+                started,
+                "no-store",
+                None,
+                accept_zstd,
+                true,
+            );
+        }
+
+        match val.get("result") {
+            Some(res) if !res.is_null() => {
+                let bytes = serde_json::to_vec(res).unwrap_or_else(|_| b"{}".to_vec());
+                build_raw_json_response(
+                    StatusCode::OK,
+                    bytes,
+                    source,
+                    started,
+                    "public, max-age=60, s-maxage=86400, immutable",
+                    Some("public, max-age=86400, immutable"),
+                    accept_zstd,
+                    true,
+                )
+            }
+            _ => build_raw_json_response(
+                StatusCode::NOT_FOUND,
+                br#"{"found":false,"error":"block not found"}"#.to_vec(),
+                source,
+                started,
+                "no-store",
+                None,
+                accept_zstd,
+                true,
+            ),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Multiplexed Full-Duplex WebSocket Unary JSON-RPC Entrypoint
+    // -----------------------------------------------------------------------
+
+    /// Executes a single unary JSON-RPC 2.0 request arriving over a native WebSocket
+    /// connection, enforcing the 64-shard `IpAddr` GCRA general + write rate limits,
+    /// supporting BOTH `Array` and `Object` params, and hitting pre-baked `ArcSwap`
+    /// templates when warm.
+    pub async fn execute_ws_item(
+        &self,
+        client_ip: IpAddr,
+        id: Value,
+        method: String,
+        params: Value,
+    ) -> String {
+        let now = Instant::now();
+        if !self.rate_limiter.check_general(client_ip, now) {
+            return make_rpc_error(
+                id,
+                ERR_RATE_LIMITED,
+                "Rate limit exceeded. Slow down and retry.",
+                None,
+            )
+            .to_string();
+        }
+
+        if WRITE_RPC_METHODS.contains(&method.as_str())
+            && !self.rate_limiter.check_write(client_ip, now)
+        {
+            let msg = if method == "sendTransaction" {
+                "Transaction submission rate limit exceeded."
+            } else {
+                "Bundle submission rate limit exceeded."
+            };
+            return make_rpc_error(id, ERR_RATE_LIMITED, msg, None).to_string();
+        }
+
+        let outcome = self
+            .dispatch_single(RpcRequest { id, method, params })
+            .await;
+        outcome.payload.into_string()
+    }
+
+    /// Serves a single or batched JSON-RPC 2.0 `POST` request with 64-shard `IpAddr`
+    /// GCRA rate limiting, borrowed `RawValue` + `ArcSwap<HotTemplates>` zero-DOM fast path,
+    /// in-Rust thread-local `zstd` compression (`>= 1024 B`), and zero external RPC calls.
+    pub async fn handle_post(&self, headers: &HeaderMap, body: Bytes) -> Response {
+        let started = Instant::now();
+        let accept_zstd = accepts_zstd(headers);
+        let client_ip = extract_client_ip(headers);
+
+        if !self.rate_limiter.check_general(client_ip, started) {
+            return build_json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &make_rpc_error(
+                    Value::Null,
+                    ERR_RATE_LIMITED,
+                    "Rate limit exceeded. Slow down and retry.",
+                    None,
+                ),
+                "blood-state",
+                started,
+                "no-store",
+                accept_zstd,
             );
         }
 
@@ -559,7 +1939,37 @@ impl RpcEngine {
                 "blood-state",
                 started,
                 "no-store",
+                accept_zstd,
             );
+        }
+
+        // Borrowed `RawValue` zero-DOM fast-path for single non-batch JSON-RPC objects (`{...}`).
+        let trimmed = trim_ascii_start(&body);
+        if trimmed.first() == Some(&b'{') {
+            if let Ok(borrowed) = serde_json::from_slice::<BorrowedRpcRequest<'_>>(trimmed) {
+                if borrowed.jsonrpc == Some("2.0") {
+                    if let Some(method) = borrowed.method {
+                        let id_raw = borrowed.id.map(RawValue::get).unwrap_or("null");
+                        if is_valid_jsonrpc_id_raw(id_raw) {
+                            let params_raw = borrowed.params.map(RawValue::get);
+                            if let Some((spliced, source)) =
+                                self.try_fast_path_template(method, params_raw, id_raw)
+                            {
+                                return build_raw_json_response(
+                                    StatusCode::OK,
+                                    spliced,
+                                    source,
+                                    started,
+                                    "no-store",
+                                    None,
+                                    accept_zstd,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         let parsed_json: Value = match serde_json::from_slice(&body) {
@@ -571,6 +1981,7 @@ impl RpcEngine {
                     "blood-state",
                     started,
                     "no-store",
+                    accept_zstd,
                 );
             }
         };
@@ -584,6 +1995,7 @@ impl RpcEngine {
                     "blood-state",
                     started,
                     "no-store",
+                    accept_zstd,
                 );
             }
         };
@@ -593,14 +2005,7 @@ impl RpcEngine {
             || envelope.contains_method("sendJitoTransaction");
 
         if has_tx_write || has_bundle_write {
-            let write_allowed = {
-                let mut rl = self
-                    .rate_limiter
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                rl.check_write(&client_ip, Instant::now())
-            };
-            if !write_allowed {
+            if !self.rate_limiter.check_write(client_ip, Instant::now()) {
                 let (msg, src) = if has_bundle_write && !has_tx_write {
                     ("Bundle submission rate limit exceeded.", "blood-jito")
                 } else {
@@ -612,6 +2017,7 @@ impl RpcEngine {
                     src,
                     started,
                     "no-store",
+                    accept_zstd,
                 );
             }
         }
@@ -621,13 +2027,24 @@ impl RpcEngine {
                 .await;
             let sources: Vec<&'static str> = outcomes.iter().map(|o| o.source).collect();
             let merged_source = merge_sources(&sources);
-            let responses: Vec<Value> = outcomes.into_iter().map(|o| o.response).collect();
-            build_json_response(
+            let mut buf = Vec::with_capacity(outcomes.len() * 128 + 16);
+            buf.push(b'[');
+            for (idx, outcome) in outcomes.into_iter().enumerate() {
+                if idx > 0 {
+                    buf.push(b',');
+                }
+                outcome.payload.write_into(&mut buf);
+            }
+            buf.push(b']');
+            build_raw_json_response(
                 StatusCode::OK,
-                &Value::Array(responses),
+                buf,
                 merged_source,
                 started,
                 "no-store",
+                None,
+                accept_zstd,
+                false,
             )
         } else {
             let item = envelope.items.into_iter().next().unwrap_or_else(|| {
@@ -639,13 +2056,202 @@ impl RpcEngine {
                 ))
             });
             let outcome = self.dispatch_item(item).await;
-            build_json_response(
+            build_raw_json_response(
                 StatusCode::OK,
-                &outcome.response,
+                outcome.payload.into_bytes(),
                 outcome.source,
                 started,
                 "no-store",
+                None,
+                accept_zstd,
+                false,
             )
+        }
+    }
+
+    /// Synchronously refreshes the pre-baked global fee templates if the 0-hop in-process
+    /// `FeeOracle` has advanced past `templates.fee_oracle_slot`.
+    fn maybe_refresh_fee_templates_from_oracle(&self) -> Option<(HotTemplate, HotTemplate)> {
+        let hub = self.hub.load_full()?;
+        let snap = hub.fee_oracle().snapshot(None)?;
+        let cur = self.templates.load();
+        if snap.slot > 0 && snap.slot == cur.fee_oracle_slot {
+            if let (Some(est), Some(full)) = (
+                cur.priority_fee_estimate.as_ref(),
+                cur.priority_fees_full.as_ref(),
+            ) {
+                return Some((est.clone(), full.clone()));
+            }
+        }
+        let norm = fee_oracle_to_normalized(&snap, None);
+        let est_val = format_priority_fee_estimate(&norm, None);
+        let full_val = format_fees_oracle(&norm);
+        let est_tpl = HotTemplate::dynamic_value(&est_val, "blood-state")?;
+        let full_tpl = HotTemplate::dynamic_value(&full_val, "blood-state")?;
+        self.templates.rcu(|old| {
+            let mut next = (**old).clone();
+            next.fee_oracle_slot = snap.slot;
+            next.priority_fee_estimate = Some(est_tpl.clone());
+            next.priority_fees_full = Some(full_tpl.clone());
+            next.last_fee_tiers = Some([
+                norm.tiers.min,
+                norm.tiers.economy,
+                norm.tiers.standard,
+                norm.tiers.fast,
+                norm.tiers.turbo,
+                norm.tiers.ultra,
+                norm.tiers.max,
+            ]);
+            next.last_fee_samples = norm.samples;
+            next
+        });
+        Some((est_tpl, full_tpl))
+    }
+
+    fn fresh_global_fees_full_template(&self) -> Option<HotTemplate> {
+        if let Some((_, full)) = self.maybe_refresh_fee_templates_from_oracle() {
+            return Some(full);
+        }
+        let tpl = self.templates.load();
+        tpl.priority_fees_full
+            .as_ref()
+            .filter(|e| e.is_fresh(SWR_CRITICAL_STALE_WINDOW))
+            .cloned()
+    }
+
+    /// Attempts a lock-free, zero-DOM `ArcSwap<HotTemplates>` splice for single JSON-RPC requests.
+    fn try_fast_path_template(
+        &self,
+        method: &str,
+        params_raw: Option<&str>,
+        id_raw: &str,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        let tpl = self.templates.load();
+        match method {
+            "getHealth" => {
+                if !is_valid_jsonrpc_params_shape(params_raw) {
+                    return None;
+                }
+                Some((
+                    splice_rpc_result(id_raw, &tpl.health.result_json),
+                    tpl.health.source,
+                ))
+            }
+            "getVersion" => {
+                if !is_valid_jsonrpc_params_shape(params_raw) {
+                    return None;
+                }
+                Some((
+                    splice_rpc_result(id_raw, &tpl.version.result_json),
+                    tpl.version.source,
+                ))
+            }
+            "getTipAccounts" => {
+                if !is_empty_or_null_params_raw(params_raw) {
+                    return None;
+                }
+                Some((
+                    splice_rpc_result(id_raw, &tpl.tip_accounts.result_json),
+                    tpl.tip_accounts.source,
+                ))
+            }
+            "getSlot" => {
+                if !is_optional_config_params_raw(params_raw) {
+                    return None;
+                }
+                let local = self.head_slot_local();
+                if tpl.last_live_slot == 0 && !self.node_url.is_empty() {
+                    return None;
+                }
+                let best = local.max(tpl.last_live_slot);
+                if best == 0 {
+                    return None;
+                }
+                let source = if local > tpl.last_live_slot {
+                    "blood-state"
+                } else {
+                    "blood-node"
+                };
+                let mut ibuf = itoa::Buffer::new();
+                let s = ibuf.format(best);
+                Some((splice_rpc_result(id_raw, s.as_bytes()), source))
+            }
+            "getBlockHeight" => {
+                if !is_optional_config_params_raw(params_raw) {
+                    return None;
+                }
+                let entry = tpl.block_height.as_ref()?;
+                if !entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                    return None;
+                }
+                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+            }
+            "getEpochInfo" => {
+                if !is_optional_config_params_raw(params_raw) {
+                    return None;
+                }
+                let entry = tpl.epoch_info.as_ref()?;
+                if !entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                    return None;
+                }
+                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+            }
+            "getLatestBlockhash" => {
+                if !is_optional_config_params_raw(params_raw) {
+                    return None;
+                }
+                let entry = tpl.latest_blockhash.as_ref()?;
+                if !entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                    return None;
+                }
+                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+            }
+            "getPriorityFeeEstimate" => {
+                if !is_empty_object_or_null_params_raw(params_raw) {
+                    return None;
+                }
+                drop(tpl);
+                if let Some((est, _)) = self.maybe_refresh_fee_templates_from_oracle() {
+                    return Some((splice_rpc_result(id_raw, &est.result_json), est.source));
+                }
+                let tpl2 = self.templates.load();
+                let entry = tpl2.priority_fee_estimate.as_ref()?;
+                if !entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                    return None;
+                }
+                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+            }
+            "blood_getSchedule" => {
+                if !is_empty_object_or_null_params_raw(params_raw) {
+                    return None;
+                }
+                let entry = tpl.schedule.as_ref()?;
+                if !entry.is_fresh(SCHEDULE_TEMPLATE_TTL) {
+                    return None;
+                }
+                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+            }
+            "blood_getLive" => {
+                if !is_empty_object_or_null_params_raw(params_raw) {
+                    return None;
+                }
+                let entry = tpl.live.as_ref()?;
+                if !entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                    return None;
+                }
+                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+            }
+            "blood_getExplorerOverview" => {
+                if !is_empty_object_or_null_params_raw(params_raw) {
+                    return None;
+                }
+                let entry = tpl.overview.as_ref()?;
+                if !entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                    return None;
+                }
+                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+            }
+            _ => None,
         }
     }
 
@@ -913,7 +2519,7 @@ impl RpcEngine {
     async fn dispatch_item(&self, item: ParsedItem) -> DispatchOutcome {
         match item {
             ParsedItem::Invalid(err_resp) => DispatchOutcome {
-                response: err_resp,
+                payload: RpcResponsePayload::Json(err_resp),
                 source: "blood-state",
             },
             ParsedItem::Valid(req) => self.dispatch_single(req).await,
@@ -923,21 +2529,26 @@ impl RpcEngine {
     async fn dispatch_single(&self, req: RpcRequest) -> DispatchOutcome {
         let RpcRequest { id, method, params } = req;
         match method.as_str() {
-            "getHealth" => DispatchOutcome {
-                response: make_rpc_result(id, json!("ok")),
-                source: "blood-node",
-            },
-            "getVersion" => DispatchOutcome {
-                response: make_rpc_result(
-                    id,
-                    json!({
-                        "solana-core": BLOOD_SOLANA_CORE_VERSION,
-                        "feature-set": 0,
-                        "blood-svm": true,
-                    }),
-                ),
-                source: "blood-node",
-            },
+            "getHealth" => {
+                let tpl = self.templates.load();
+                DispatchOutcome {
+                    payload: RpcResponsePayload::Raw(splice_rpc_result_from_value_id(
+                        &id,
+                        &tpl.health.result_json,
+                    )),
+                    source: tpl.health.source,
+                }
+            }
+            "getVersion" => {
+                let tpl = self.templates.load();
+                DispatchOutcome {
+                    payload: RpcResponsePayload::Raw(splice_rpc_result_from_value_id(
+                        &id,
+                        &tpl.version.result_json,
+                    )),
+                    source: tpl.version.source,
+                }
+            }
             "getSlot" => self.rpc_get_slot(id, &params).await,
             "getBlockHeight" => self.rpc_get_block_height(id, &params).await,
             "getEpochInfo" => self.rpc_get_epoch_info(id, &params).await,
@@ -971,48 +2582,53 @@ impl RpcEngine {
                 if let Some(arr) = params.as_array() {
                     if !arr.is_empty() {
                         return DispatchOutcome {
-                            response: make_rpc_error(
+                            payload: RpcResponsePayload::Json(make_rpc_error(
                                 id,
                                 ERR_INVALID_PARAMS,
                                 "getTipAccounts does not accept parameters",
                                 None,
-                            ),
+                            )),
                             source: "blood-jito",
                         };
                     }
                 } else if !params.is_null() {
                     return DispatchOutcome {
-                        response: make_rpc_error(
+                        payload: RpcResponsePayload::Json(make_rpc_error(
                             id,
                             ERR_INVALID_PARAMS,
                             "getTipAccounts does not accept parameters",
                             None,
-                        ),
+                        )),
                         source: "blood-jito",
                     };
                 }
+                let tpl = self.templates.load();
                 DispatchOutcome {
-                    response: make_rpc_result(id, json!(JITO_TIP_ACCOUNTS)),
-                    source: "blood-jito",
+                    payload: RpcResponsePayload::Raw(splice_rpc_result_from_value_id(
+                        &id,
+                        &tpl.tip_accounts.result_json,
+                    )),
+                    source: tpl.tip_accounts.source,
                 }
             }
             "getAsset" => self.rpc_get_asset(id, &params).await,
             "getAssetsByOwner" => self.rpc_get_assets_by_owner(id, &params).await,
             "blood_getSchedule" => match serde_json::to_value(self.schedule.status()) {
                 Ok(val) => DispatchOutcome {
-                    response: make_rpc_result(id, val),
+                    payload: RpcResponsePayload::Json(make_rpc_result(id, val)),
                     source: "blood-state",
                 },
                 Err(err) => DispatchOutcome {
-                    response: make_rpc_error(
+                    payload: RpcResponsePayload::Json(make_rpc_error(
                         id,
                         ERR_INTERNAL_ERROR,
                         &format!("failed to serialize schedule status: {err}"),
                         None,
-                    ),
+                    )),
                     source: "blood-state",
                 },
             },
+            "blood_getLive" => self.rpc_blood_get_live(id).await,
             "blood_getExplorerOverview" => {
                 self.rpc_blood_get_explorer_overview(id).await
             }
@@ -1023,12 +2639,12 @@ impl RpcEngine {
                 self.rpc_blood_get_terminal_spoofs(id, &params).await
             }
             _ => DispatchOutcome {
-                response: make_rpc_error(
+                payload: RpcResponsePayload::Json(make_rpc_error(
                     id,
                     ERR_METHOD_NOT_FOUND,
                     &format!("Method not found: {method}"),
                     None,
-                ),
+                )),
                 source: "blood-state",
             },
         }
@@ -1055,7 +2671,16 @@ impl RpcEngine {
         if let Some(epoch) = self.cached_epoch().await {
             if epoch.get("anchored").and_then(Value::as_bool) == Some(true) {
                 if let Some(bh) = json_u64_any(&epoch, &["blockHeight", "block_height"]) {
-                    return ok_outcome(id, json!(bh), "blood-svm");
+                    let val = json!(bh);
+                    if let Some(baked) = HotTemplate::dynamic_value(&val, "blood-svm") {
+                        self.templates.rcu(|old| {
+                            let mut next = (**old).clone();
+                            next.block_height = Some(baked.clone());
+                            next.last_block_height = bh;
+                            next
+                        });
+                    }
+                    return ok_outcome(id, val, "blood-svm");
                 }
             }
         }
@@ -1081,32 +2706,16 @@ impl RpcEngine {
             return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-svm");
         }
         if let Some(epoch) = self.cached_epoch().await {
-            if epoch.get("anchored").and_then(Value::as_bool) == Some(true) {
-                if let (Some(slot), Some(block_height), Some(ep), Some(slot_index)) = (
-                    json_u64_any(&epoch, &["slot", "absoluteSlot"]),
-                    json_u64_any(&epoch, &["blockHeight", "block_height"]),
-                    json_u64_any(&epoch, &["epoch"]),
-                    json_u64_any(&epoch, &["slotIndex", "slot_index"]),
-                ) {
-                    let slots_in_epoch =
-                        json_u64_any(&epoch, &["slotsInEpoch", "slots_in_epoch"])
-                            .filter(|&v| v > 0)
-                            .unwrap_or(432_000);
-                    let tx_count =
-                        json_u64_any(&epoch, &["transactionCount", "transaction_count"]);
-                    return ok_outcome(
-                        id,
-                        json!({
-                            "absoluteSlot": slot,
-                            "blockHeight": block_height,
-                            "epoch": ep,
-                            "slotIndex": slot_index,
-                            "slotsInEpoch": slots_in_epoch,
-                            "transactionCount": tx_count,
-                        }),
-                        "blood-svm",
-                    );
+            if let Some((val, bh)) = build_epoch_info_result(&epoch) {
+                if let Some(baked) = HotTemplate::dynamic_value(&val, "blood-svm") {
+                    self.templates.rcu(|old| {
+                        let mut next = (**old).clone();
+                        next.epoch_info = Some(baked.clone());
+                        next.last_block_height = bh;
+                        next
+                    });
                 }
+                return ok_outcome(id, val, "blood-svm");
             }
         }
 
@@ -1160,11 +2769,11 @@ impl RpcEngine {
                 "blood-node",
             );
         };
-        let Some(blockhash) = bh
-            .get("blockhash")
-            .and_then(Value::as_str)
-            .filter(|s| decode_pubkey(s).is_some())
-        else {
+        let Some((val, slot, bh_str, lvh)) = build_latest_blockhash_result(
+            &bh,
+            epoch_opt.as_deref(),
+            self.head_slot_local(),
+        ) else {
             return err_outcome(
                 id,
                 ERR_SERVER_ERROR,
@@ -1172,35 +2781,21 @@ impl RpcEngine {
                 "blood-node",
             );
         };
-        let slot = json_u64_any(&bh, &["slot"]).unwrap_or_else(|| self.head_slot_local());
-        let left = json_u64_any(&bh, &["left"]).unwrap_or(150);
-        let fallback_last_valid = json_u64_any(
-            &bh,
-            &["valid_until_slot", "validUntilSlot", "lastValidBlockHeight"],
-        )
-        .unwrap_or_else(|| slot.saturating_add(left));
 
-        let last_valid_block_height = epoch_opt
-            .as_deref()
-            .filter(|ep| ep.get("anchored").and_then(Value::as_bool) == Some(true))
-            .and_then(|ep| json_u64_any(ep, &["blockHeight", "block_height"]))
-            .map(|h| h.saturating_add(left))
-            .unwrap_or(fallback_last_valid);
-
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": slot,
-                },
-                "value": {
-                    "blockhash": blockhash,
-                    "lastValidBlockHeight": last_valid_block_height,
+        if let Some(baked) = HotTemplate::dynamic_value(&val, "blood-node") {
+            self.templates.rcu(|old| {
+                let mut next = (**old).clone();
+                next.latest_blockhash = Some(baked.clone());
+                if slot > 0 {
+                    next.last_live_slot = next.last_live_slot.max(slot);
                 }
-            }),
-            "blood-node",
-        )
+                next.last_blockhash = Some(bh_str.clone());
+                next.last_valid_block_height = lvh;
+                next
+            });
+        }
+
+        ok_outcome(id, val, "blood-node")
     }
 
     async fn rpc_is_blockhash_valid(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -1266,45 +2861,44 @@ impl RpcEngine {
             return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
         }
 
-        // Zero-spawn_blocking hot RAM fast-path before touching the blocking threadpool.
-        let (head, snap_ready, stored) = if let Some(cached_acct) =
-            self.db.get_account_hot_cached(&key)
-        {
-            (
-                self.head_slot_local(),
-                self.db.is_snapshot_ready(),
-                cached_acct,
-            )
-        } else {
-            let db = Arc::clone(&self.db);
-            let lookup = tokio::task::spawn_blocking(move || {
-                let head = db.indexed_slot().max(db.snapshot_slot());
-                let snap_ready = db.is_snapshot_ready();
-                let acct = db.get_account(&key)?;
-                Ok::<_, anyhow::Error>((head, snap_ready, acct))
-            })
-            .await;
+        // Zero-spawn_blocking, zero-clone hot RAM Arc fast-path before touching the blocking threadpool.
+        let (head, snap_ready, stored): (u64, bool, Option<Arc<StoredAccount>>) =
+            if let Some(cached_acct) = self.db.get_account_hot_arc(&key) {
+                (
+                    self.head_slot_local(),
+                    self.db.is_snapshot_ready(),
+                    cached_acct,
+                )
+            } else {
+                let db = Arc::clone(&self.db);
+                let lookup = tokio::task::spawn_blocking(move || {
+                    let head = db.indexed_slot().max(db.snapshot_slot());
+                    let snap_ready = db.is_snapshot_ready();
+                    let acct = db.get_account(&key)?.map(Arc::new);
+                    Ok::<_, anyhow::Error>((head, snap_ready, acct))
+                })
+                .await;
 
-            match lookup {
-                Ok(Ok(v)) => v,
-                Ok(Err(err)) => {
-                    return err_outcome(
-                        id,
-                        ERR_INTERNAL_ERROR,
-                        &format!("state db error: {err}"),
-                        "blood-state",
-                    );
+                match lookup {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(err)) => {
+                        return err_outcome(
+                            id,
+                            ERR_INTERNAL_ERROR,
+                            &format!("state db error: {err}"),
+                            "blood-state",
+                        );
+                    }
+                    Err(err) => {
+                        return err_outcome(
+                            id,
+                            ERR_INTERNAL_ERROR,
+                            &format!("blocking task error: {err}"),
+                            "blood-state",
+                        );
+                    }
                 }
-                Err(err) => {
-                    return err_outcome(
-                        id,
-                        ERR_INTERNAL_ERROR,
-                        &format!("blocking task error: {err}"),
-                        "blood-state",
-                    );
-                }
-            }
-        };
+            };
 
         if let Some(ref acct) = stored {
             if acct.sure && !acct.stale {
@@ -1388,81 +2982,92 @@ impl RpcEngine {
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
 
-        // Zero-spawn_blocking hot RAM fast-path before touching the blocking threadpool.
-        let (head, snap_ready, mut stored, mut mint_decimals) =
-            if let Some(cached_acct) = self.db.get_account_hot_cached(&key) {
-                let head = self.head_slot_local();
-                let snap_ready = self.db.is_snapshot_ready();
-                let mut mint_decimals = HashMap::new();
-                if encoding == AccountEncoding::JsonParsed {
-                    if let Some(ref a) = cached_acct {
-                        if a.lamports > 0 {
-                            if let Some((mint_pk, _, _, _)) =
-                                parse_token_account_meta(&a.owner, &a.data)
+        // Zero-spawn_blocking, zero-clone hot RAM Arc fast-path + hot mint decimals probe.
+        let (head, snap_ready, mut stored, mut mint_decimals): (
+            u64,
+            bool,
+            Option<Arc<StoredAccount>>,
+            HashMap<[u8; 32], u8>,
+        ) = if let Some(cached_acct) = self.db.get_account_hot_arc(&key) {
+            let head = self.head_slot_local();
+            let snap_ready = self.db.is_snapshot_ready();
+            let mut mint_decimals = HashMap::new();
+            if encoding == AccountEncoding::JsonParsed {
+                if let Some(ref a) = cached_acct {
+                    if a.lamports > 0 {
+                        if let Some((mint_pk, _, _, _)) =
+                            parse_token_account_meta(&a.owner, &a.data)
+                        {
+                            if let Some(dec) = self.db.get_mint_decimals_hot(&mint_pk) {
+                                mint_decimals.insert(mint_pk, dec);
+                            } else if let Some(maybe_mint) = self.db.get_account_hot_arc(&mint_pk)
                             {
-                                if let Some(Some(mint_acct)) =
-                                    self.db.get_account_hot_cached(&mint_pk)
-                                {
+                                if let Some(mint_acct) = maybe_mint {
                                     if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
                                         mint_decimals.insert(mint_pk, dec);
                                     }
-                                } else {
-                                    let db_m = Arc::clone(&self.db);
-                                    if let Ok(Ok(map)) = tokio::task::spawn_blocking(move || {
-                                        db_m.get_mint_decimals_batch(&[mint_pk])
-                                    })
-                                    .await
-                                    {
-                                        mint_decimals = map;
-                                    }
+                                }
+                            } else {
+                                let db_m = Arc::clone(&self.db);
+                                if let Ok(Ok(map)) = tokio::task::spawn_blocking(move || {
+                                    db_m.get_mint_decimals_batch(&[mint_pk])
+                                })
+                                .await
+                                {
+                                    mint_decimals = map;
                                 }
                             }
                         }
                     }
                 }
-                (head, snap_ready, cached_acct, mint_decimals)
-            } else {
-                let db = Arc::clone(&self.db);
-                let lookup = tokio::task::spawn_blocking(move || {
-                    let head = db.indexed_slot().max(db.snapshot_slot());
-                    let snap_ready = db.is_snapshot_ready();
-                    let acct = db.get_account(&key)?;
-                    let mut mint_decimals = HashMap::new();
-                    if encoding == AccountEncoding::JsonParsed {
-                        if let Some(ref a) = acct {
-                            if a.lamports > 0 {
-                                if let Some((mint_pk, _, _, _)) =
-                                    parse_token_account_meta(&a.owner, &a.data)
-                                {
+            }
+            (head, snap_ready, cached_acct, mint_decimals)
+        } else {
+            let db = Arc::clone(&self.db);
+            let lookup = tokio::task::spawn_blocking(move || {
+                let head = db.indexed_slot().max(db.snapshot_slot());
+                let snap_ready = db.is_snapshot_ready();
+                let acct = db.get_account(&key)?.map(Arc::new);
+                let mut mint_decimals = HashMap::new();
+                if encoding == AccountEncoding::JsonParsed {
+                    if let Some(ref a) = acct {
+                        if a.lamports > 0 {
+                            if let Some((mint_pk, _, _, _)) =
+                                parse_token_account_meta(&a.owner, &a.data)
+                            {
+                                if let Some(dec) = db.get_mint_decimals_hot(&mint_pk) {
+                                    mint_decimals.insert(mint_pk, dec);
+                                } else {
                                     mint_decimals = db.get_mint_decimals_batch(&[mint_pk])?;
                                 }
                             }
                         }
                     }
-                    Ok::<_, anyhow::Error>((head, snap_ready, acct, mint_decimals))
-                })
-                .await;
-
-                match lookup {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(err)) => {
-                        return err_outcome(
-                            id,
-                            ERR_INTERNAL_ERROR,
-                            &format!("state db error: {err}"),
-                            "blood-state",
-                        );
-                    }
-                    Err(err) => {
-                        return err_outcome(
-                            id,
-                            ERR_INTERNAL_ERROR,
-                            &format!("blocking task error: {err}"),
-                            "blood-state",
-                        );
-                    }
                 }
-            };
+                Ok::<_, anyhow::Error>((head, snap_ready, acct, mint_decimals))
+            })
+            .await;
+
+            match lookup {
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) => {
+                    return err_outcome(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("state db error: {err}"),
+                        "blood-state",
+                    );
+                }
+                Err(err) => {
+                    return err_outcome(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("blocking task error: {err}"),
+                        "blood-state",
+                    );
+                }
+            }
+        };
 
         let mut source = "blood-state";
         let mut eff_slot = head;
@@ -1486,8 +3091,10 @@ impl RpcEngine {
                                 parse_token_account_meta(&a.owner, &a.data)
                             {
                                 if !mint_decimals.contains_key(&mint_pk) {
-                                    if let Some(Some(mint_acct)) =
-                                        self.db.get_account_hot_cached(&mint_pk)
+                                    if let Some(dec) = self.db.get_mint_decimals_hot(&mint_pk) {
+                                        mint_decimals.insert(mint_pk, dec);
+                                    } else if let Some(Some(mint_acct)) =
+                                        self.db.get_account_hot_arc(&mint_pk)
                                     {
                                         if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
                                             mint_decimals.insert(mint_pk, dec);
@@ -1506,7 +3113,7 @@ impl RpcEngine {
                             }
                         }
                     }
-                    stored = svm_acct;
+                    stored = svm_acct.map(Arc::new);
                 }
             }
         }
@@ -1598,52 +3205,107 @@ impl RpcEngine {
             );
         }
 
-        let db = Arc::clone(&self.db);
-        let batch_res = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let snap_ready = db.is_snapshot_ready();
-            let accounts = db.get_accounts_batch(&keys)?;
-
+        // Synchronous hot RAM probe (`get_accounts_hot_all`) before touching `spawn_blocking`.
+        let (head, snap_ready, mut accounts, mint_decimals): (
+            u64,
+            bool,
+            Vec<Option<Arc<StoredAccount>>>,
+            HashMap<[u8; 32], u8>,
+        ) = if let Some(hot_accounts) = self.db.get_accounts_hot_all(&keys) {
+            let head = self.head_slot_local();
+            let snap_ready = self.db.is_snapshot_ready();
             let mut mint_decimals = HashMap::new();
             if encoding == AccountEncoding::JsonParsed {
-                let mut unique_mints = Vec::new();
+                let mut uncached_mints = Vec::new();
                 let mut seen = HashSet::new();
-                for acct in accounts.iter().flatten() {
+                for acct in hot_accounts.iter().flatten() {
                     if acct.lamports > 0 {
                         if let Some((mint_pk, _, _, _)) =
                             parse_token_account_meta(&acct.owner, &acct.data)
                         {
                             if seen.insert(mint_pk) {
-                                unique_mints.push(mint_pk);
+                                if let Some(dec) = self.db.get_mint_decimals_hot(&mint_pk) {
+                                    mint_decimals.insert(mint_pk, dec);
+                                } else if let Some(maybe_mint) =
+                                    self.db.get_account_hot_arc(&mint_pk)
+                                {
+                                    if let Some(mint_acct) = maybe_mint {
+                                        if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
+                                            mint_decimals.insert(mint_pk, dec);
+                                        }
+                                    }
+                                } else {
+                                    uncached_mints.push(mint_pk);
+                                }
                             }
                         }
                     }
                 }
-                if !unique_mints.is_empty() {
-                    mint_decimals = db.get_mint_decimals_batch(&unique_mints)?;
+                if !uncached_mints.is_empty() {
+                    let db_m = Arc::clone(&self.db);
+                    if let Ok(Ok(map)) = tokio::task::spawn_blocking(move || {
+                        db_m.get_mint_decimals_batch(&uncached_mints)
+                    })
+                    .await
+                    {
+                        mint_decimals.extend(map);
+                    }
                 }
             }
-            Ok::<_, anyhow::Error>((head, snap_ready, accounts, mint_decimals))
-        })
-        .await;
+            (head, snap_ready, hot_accounts, mint_decimals)
+        } else {
+            let db = Arc::clone(&self.db);
+            let batch_res = tokio::task::spawn_blocking(move || {
+                let head = db.indexed_slot().max(db.snapshot_slot());
+                let snap_ready = db.is_snapshot_ready();
+                let accounts = db.multi_get_accounts_arc(&keys)?;
 
-        let (head, snap_ready, mut accounts, mint_decimals) = match batch_res {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
+                let mut mint_decimals = HashMap::new();
+                if encoding == AccountEncoding::JsonParsed {
+                    let mut unique_mints = Vec::new();
+                    let mut seen = HashSet::new();
+                    for acct in accounts.iter().flatten() {
+                        if acct.lamports > 0 {
+                            if let Some((mint_pk, _, _, _)) =
+                                parse_token_account_meta(&acct.owner, &acct.data)
+                            {
+                                if seen.insert(mint_pk) {
+                                    if let Some(dec) = db.get_mint_decimals_hot(&mint_pk) {
+                                        mint_decimals.insert(mint_pk, dec);
+                                    } else {
+                                        unique_mints.push(mint_pk);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !unique_mints.is_empty() {
+                        let fetched_mints = db.get_mint_decimals_batch(&unique_mints)?;
+                        mint_decimals.extend(fetched_mints);
+                    }
+                }
+                Ok::<_, anyhow::Error>((head, snap_ready, accounts, mint_decimals))
+            })
+            .await;
+
+            match batch_res {
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) => {
+                    return err_outcome(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("state db error: {err}"),
+                        "blood-state",
+                    );
+                }
+                Err(err) => {
+                    return err_outcome(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("blocking task error: {err}"),
+                        "blood-state",
+                    );
+                }
             }
         };
 
@@ -1683,7 +3345,7 @@ impl RpcEngine {
                                 parse_svm_account_response(item, batch_slot)
                             {
                                 max_slot = max_slot.max(slot);
-                                accounts[orig_idx] = svm_acct;
+                                accounts[orig_idx] = svm_acct.map(Arc::new);
                                 used_svm = true;
                             }
                         }
@@ -1825,97 +3487,171 @@ impl RpcEngine {
             );
         }
 
-        let db = Arc::clone(&self.db);
-        let query_res = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let snap_ready = db.is_snapshot_ready();
-            let entries = db.get_owner_tokens(
-                &owner_key,
-                mint_filter.as_ref(),
-                program_filter,
-                MAX_TOKENS_LIMIT,
-            )?;
+        // 1. Synchronous zero-`spawn_blocking` HOT RAM fast-path:
+        //    Probe `get_owner_tokens_hot` -> `get_accounts_hot_all` -> `get_mint_decimals_hot` / `get_account_hot_arc`.
+        let mut hot_hit: Option<(
+            u64,
+            bool,
+            Vec<(CachedOwnerToken, Arc<StoredAccount>)>,
+            HashMap<[u8; 32], u8>,
+        )> = None;
+
+        if let Some(entries) = self.db.get_owner_tokens_hot(
+            &owner_key,
+            program_filter,
+            mint_filter.as_ref(),
+            MAX_TOKENS_LIMIT,
+        ) {
+            let head = self.head_slot_local();
+            let snap_ready = self.db.is_snapshot_ready();
             if entries.is_empty() {
-                return Ok::<_, anyhow::Error>((head, snap_ready, Vec::new(), HashMap::new()));
-            }
-
-            let token_keys: Vec<[u8; 32]> = entries.iter().map(|e| e.token_account).collect();
-            let token_accts = db.get_accounts_batch(&token_keys)?;
-
-            let mint_decimals = if encoding == AccountEncoding::JsonParsed {
-                let mut unique_mints = Vec::new();
-                let mut seen = HashSet::new();
-                for e in &entries {
-                    if seen.insert(e.mint) {
-                        unique_mints.push(e.mint);
-                    }
-                }
-                db.get_mint_decimals_batch(&unique_mints)?
+                hot_hit = Some((head, snap_ready, Vec::new(), HashMap::new()));
             } else {
-                HashMap::new()
-            };
-
-            let mut paired = Vec::with_capacity(entries.len());
-            for (entry, maybe_acct) in entries.into_iter().zip(token_accts.into_iter()) {
-                if let Some(acct) = maybe_acct {
-                    if acct.lamports > 0 {
-                        paired.push((entry, acct));
+                let token_keys: Vec<[u8; 32]> = entries.iter().map(|e| e.token_account).collect();
+                if let Some(token_accts) = self.db.get_accounts_hot_all(&token_keys) {
+                    let mut all_mints_warm = true;
+                    let mut mint_decimals = HashMap::new();
+                    if encoding == AccountEncoding::JsonParsed {
+                        for e in &entries {
+                            if mint_decimals.contains_key(&e.mint) {
+                                continue;
+                            }
+                            if let Some(dec) = self.db.get_mint_decimals_hot(&e.mint) {
+                                mint_decimals.insert(e.mint, dec);
+                            } else if let Some(maybe_mint) = self.db.get_account_hot_arc(&e.mint) {
+                                let dec = maybe_mint
+                                    .as_deref()
+                                    .and_then(parse_spl_mint_decimals)
+                                    .unwrap_or(0);
+                                mint_decimals.insert(e.mint, dec);
+                            } else {
+                                all_mints_warm = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_mints_warm {
+                        let mut paired = Vec::with_capacity(entries.len());
+                        for (entry, maybe_acct) in entries.into_iter().zip(token_accts.into_iter())
+                        {
+                            if let Some(acct) = maybe_acct {
+                                if acct.lamports > 0 {
+                                    paired.push((entry, acct));
+                                }
+                            }
+                        }
+                        hot_hit = Some((head, snap_ready, paired, mint_decimals));
                     }
                 }
             }
+        }
 
-            Ok((head, snap_ready, paired, mint_decimals))
-        })
-        .await;
+        // 2. Cold miss path: ONE `spawn_blocking` with ONE coalesced `multi_get_accounts_arc` wave
+        //    fetching `token_keys ∪ uncached_mints` together (cuts 2 sequential NVMe waves to 1).
+        let (head, snap_ready, paired, mint_decimals) = if let Some(warm) = hot_hit {
+            warm
+        } else {
+            let db = Arc::clone(&self.db);
+            let query_res = tokio::task::spawn_blocking(move || {
+                let head = db.indexed_slot().max(db.snapshot_slot());
+                let snap_ready = db.is_snapshot_ready();
+                let entries = db.get_owner_tokens_cached(
+                    &owner_key,
+                    program_filter,
+                    mint_filter.as_ref(),
+                    MAX_TOKENS_LIMIT,
+                )?;
+                if entries.is_empty() {
+                    return Ok::<_, anyhow::Error>((head, snap_ready, Vec::new(), HashMap::new()));
+                }
 
-        let (head, snap_ready, paired, mint_decimals) = match query_res {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
+                let token_count = entries.len();
+                let mut combined: Vec<[u8; 32]> = Vec::with_capacity(token_count + 32);
+                for e in &entries {
+                    combined.push(e.token_account);
+                }
+
+                let mut mint_decimals: HashMap<[u8; 32], u8> = HashMap::new();
+                let mut uncached_mints: Vec<[u8; 32]> = Vec::new();
+                if encoding == AccountEncoding::JsonParsed {
+                    let mut seen_mints: HashSet<[u8; 32]> = HashSet::new();
+                    for e in &entries {
+                        if seen_mints.insert(e.mint) {
+                            if let Some(dec) = db.get_mint_decimals_hot(&e.mint) {
+                                mint_decimals.insert(e.mint, dec);
+                            } else {
+                                uncached_mints.push(e.mint);
+                                combined.push(e.mint);
+                            }
+                        }
+                    }
+                }
+
+                // Single coalesced parallel NVMe `multi_get_accounts_arc` wave!
+                let all_accts = db.multi_get_accounts_arc(&combined)?;
+                let mut acct_iter = all_accts.into_iter();
+
+                let mut paired = Vec::with_capacity(token_count);
+                for entry in entries {
+                    if let Some(Some(acct)) = acct_iter.next() {
+                        if acct.lamports > 0 {
+                            paired.push((entry, acct));
+                        }
+                    }
+                }
+
+                for (mint_pk, maybe_mint_acct) in uncached_mints.into_iter().zip(acct_iter) {
+                    if let Some(mint_acct) = maybe_mint_acct {
+                        if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
+                            mint_decimals.insert(mint_pk, dec);
+                        }
+                    }
+                }
+
+                Ok((head, snap_ready, paired, mint_decimals))
+            })
+            .await;
+
+            match query_res {
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) => {
+                    return err_outcome(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("state db error: {err}"),
+                        "blood-state",
+                    );
+                }
+                Err(err) => {
+                    return err_outcome(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("blocking task error: {err}"),
+                        "blood-state",
+                    );
+                }
             }
         };
 
         if !paired.is_empty() || snap_ready {
-            let mut max_slot = head;
-            let mut items = Vec::with_capacity(paired.len());
-            for (entry, acct) in paired {
-                max_slot = max_slot.max(acct.slot).max(entry.slot);
-                let encoded_acct =
-                    match encode_account_value(&acct, encoding, data_slice, &mint_decimals) {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-                        }
-                    };
-                items.push(json!({
-                    "pubkey": encode_pubkey(&entry.token_account),
-                    "account": encoded_acct,
-                }));
-            }
-            return ok_outcome(
-                id,
-                json!({
-                    "context": {
-                        "apiVersion": RPC_API_VERSION,
-                        "slot": max_slot,
-                    },
-                    "value": items,
-                }),
-                "blood-state",
-            );
+            // 3. Zero-DOM direct byte streaming into a single pre-sized Vec<u8> buffer!
+            let streamed = match stream_token_accounts_response(
+                &id,
+                head,
+                owner_str,
+                &owner_key,
+                &paired,
+                encoding,
+                data_slice,
+                &mint_decimals,
+            ) {
+                Ok(bytes) => bytes,
+                Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+            };
+            return DispatchOutcome {
+                payload: RpcResponsePayload::Raw(streamed),
+                source: "blood-state",
+            };
         }
 
         // Snapshot not ready and owner_tokens empty in RocksDB: fallback to localhost Blood SVM RAM tokens.
@@ -2626,6 +4362,14 @@ impl RpcEngine {
     // -----------------------------------------------------------------------
 
     async fn fetch_normalized_fees(&self, account: Option<&str>) -> Option<NormalizedSvmFees> {
+        // 0-hop in-process `FeeOracle` fast-path (both global and per-account) — zero HTTP!
+        if let Some(hub) = self.hub.load_full() {
+            let acct_pk = account.and_then(decode_pubkey);
+            if let Some(snap) = hub.fee_oracle().snapshot(acct_pk.as_ref()) {
+                return Some(fee_oracle_to_normalized(&snap, account));
+            }
+        }
+
         match account {
             None => {
                 let raw = self.cached_priority_fee().await?;
@@ -2669,6 +4413,7 @@ impl RpcEngine {
 
         let mut priority_level: Option<String> = None;
         let mut account: Option<String> = None;
+        let mut account_pks: Vec<[u8; 32]> = Vec::new();
 
         if let Some(cfg) = cfg_obj {
             if let Some(lvl) = cfg.get("priorityLevel").and_then(Value::as_str) {
@@ -2705,20 +4450,21 @@ impl RpcEngine {
                             "blood-svm",
                         );
                     };
-                    if decode_pubkey(s).is_none() {
+                    let Some(pk) = decode_pubkey(s) else {
                         return err_outcome(
                             id,
                             ERR_INVALID_PARAMS,
                             "Invalid address in accountKeys",
                             "blood-svm",
                         );
-                    }
+                    };
+                    account_pks.push(pk);
                 }
                 if let Some(first) = keys.first().and_then(Value::as_str) {
                     account = Some(first.to_string());
                 }
             } else if let Some(acct_val) = cfg.get("account").filter(|v| !v.is_null()) {
-                let Some(s) = acct_val.as_str().filter(|s| decode_pubkey(s).is_some()) else {
+                let Some(s) = acct_val.as_str() else {
                     return err_outcome(
                         id,
                         ERR_INVALID_PARAMS,
@@ -2726,7 +4472,57 @@ impl RpcEngine {
                         "blood-svm",
                     );
                 };
+                let Some(pk) = decode_pubkey(s) else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid account address",
+                        "blood-svm",
+                    );
+                };
+                account_pks.push(pk);
                 account = Some(s.to_string());
+            }
+        }
+
+        // 0-hop in-process `FeeOracle` probe across all supplied `accountKeys` (or global) FIRST!
+        if let Some(hub) = self.hub.load_full() {
+            let oracle = hub.fee_oracle();
+            let oracle_hit = if account_pks.is_empty() {
+                oracle
+                    .snapshot(None)
+                    .map(|snap| fee_oracle_to_normalized(&snap, None))
+            } else {
+                // Pick the hottest matching account from `accountKeys` in O(k) RAM reads.
+                let mut best: Option<FeeOracleSnapshot> = None;
+                for pk in &account_pks {
+                    if let Some(snap) = oracle.snapshot(Some(pk)) {
+                        let replace = match &best {
+                            None => true,
+                            Some(cur) => snap.p75 > cur.p75 || (snap.p75 == cur.p75 && snap.samples > cur.samples),
+                        };
+                        if replace {
+                            best = Some(snap);
+                        }
+                    }
+                }
+                best.map(|snap| fee_oracle_to_normalized(&snap, account.as_deref()))
+            };
+
+            if let Some(fees) = oracle_hit {
+                let source = fees.source;
+                let formatted = format_priority_fee_estimate(&fees, priority_level.as_deref());
+                if account_pks.is_empty() && priority_level.is_none() {
+                    if let Some(est_tpl) = HotTemplate::dynamic_value(&formatted, source) {
+                        self.templates.rcu(|old| {
+                            let mut next = (**old).clone();
+                            next.priority_fee_estimate = Some(est_tpl.clone());
+                            next.fee_oracle_slot = fees.slot;
+                            next
+                        });
+                    }
+                }
+                return ok_outcome(id, formatted, source);
             }
         }
 
@@ -2739,11 +4535,18 @@ impl RpcEngine {
             );
         };
 
-        ok_outcome(
-            id,
-            format_priority_fee_estimate(&fees, priority_level.as_deref()),
-            "blood-svm",
-        )
+        let source = fees.source;
+        let formatted = format_priority_fee_estimate(&fees, priority_level.as_deref());
+        if account.is_none() && priority_level.is_none() {
+            if let Some(est_tpl) = HotTemplate::dynamic_value(&formatted, source) {
+                self.templates.rcu(|old| {
+                    let mut next = (**old).clone();
+                    next.priority_fee_estimate = Some(est_tpl.clone());
+                    next
+                });
+            }
+        }
+        ok_outcome(id, formatted, source)
     }
 
     async fn rpc_get_recent_prioritization_fees(
@@ -2793,6 +4596,7 @@ impl RpcEngine {
             );
         };
 
+        let source = fees.source;
         let rows: Vec<Value> = fees
             .recent
             .iter()
@@ -2803,7 +4607,7 @@ impl RpcEngine {
                 })
             })
             .collect();
-        ok_outcome(id, Value::Array(rows), "blood-svm")
+        ok_outcome(id, Value::Array(rows), source)
     }
 
     async fn rpc_blood_get_priority_fees(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -2834,7 +4638,18 @@ impl RpcEngine {
             );
         };
 
-        ok_outcome(id, format_fees_oracle(&fees), "blood-svm")
+        let source = fees.source;
+        let formatted = format_fees_oracle(&fees);
+        if maybe_account.is_none() {
+            if let Some(full_tpl) = HotTemplate::dynamic_value(&formatted, source) {
+                self.templates.rcu(|old| {
+                    let mut next = (**old).clone();
+                    next.priority_fees_full = Some(full_tpl.clone());
+                    next
+                });
+            }
+        }
+        ok_outcome(id, formatted, source)
     }
 
     // -----------------------------------------------------------------------
@@ -2911,12 +4726,22 @@ impl RpcEngine {
         let skip_preflight = cfg
             .and_then(|c| c.get("skipPreflight"))
             .and_then(Value::as_bool);
+        let preferred_region = cfg
+            .and_then(|c| c.get("jitoRegion").or_else(|| c.get("region")))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| self.templates.load().last_leader_region.clone());
 
-        // MEV-protected bundle-only path: route exclusively through Jito, never leak to QUIC.
+        // MEV-protected bundle-only path: route exclusively through Jito (parallel dual-region), never leak to QUIC.
         if bundle_only {
             return match self
                 .jito
-                .send_transaction(encoded, Some(encoding), true)
+                .send_transaction_parallel_dual(
+                    encoded,
+                    Some(encoding),
+                    true,
+                    preferred_region.as_deref(),
+                )
                 .await
             {
                 Ok(res) => {
@@ -2963,7 +4788,7 @@ impl RpcEngine {
                             .cloned()
                             .unwrap_or_else(|| Value::Array(Vec::new()));
                         return DispatchOutcome {
-                            response: make_rpc_error(
+                            payload: RpcResponsePayload::Json(make_rpc_error(
                                 id,
                                 ERR_SEND_ERROR,
                                 "Transaction simulation failed",
@@ -2971,7 +4796,7 @@ impl RpcEngine {
                                     "err": err_val,
                                     "logs": logs,
                                 })),
-                            ),
+                            )),
                             source: "blood-svm",
                         };
                     }
@@ -2980,8 +4805,9 @@ impl RpcEngine {
         }
 
         // Dual-rail Blood Turbo race (`jito: true` OR auto-detected Jito tip account in static keys):
-        // Launch BOTH Blood Prophet QUIC (`blood-node`) and Jito Block Engine in parallel, returning on
-        // the FIRST rail ACK while letting the slower rail finish detached in the background.
+        // Launch BOTH Blood Prophet QUIC (`blood-node`) and Prophet geo-pinned parallel dual-region
+        // Jito Block Engine in parallel, returning on the FIRST rail ACK while letting the slower
+        // rail finish detached in the background.
         let auto_jito_tip = tx_contains_jito_tip(&wire);
         if use_jito || auto_jito_tip {
             let quic_client = self.client.clone();
@@ -3004,9 +4830,15 @@ impl RpcEngine {
             let jito = Arc::clone(&self.jito);
             let jito_encoded = encoded.to_string();
             let jito_encoding: &'static str = encoding;
+            let jito_pref = preferred_region;
             let mut jito_handle = tokio::spawn(async move {
-                jito.send_transaction(&jito_encoded, Some(jito_encoding), false)
-                    .await
+                jito.send_transaction_parallel_dual(
+                    &jito_encoded,
+                    Some(jito_encoding),
+                    false,
+                    jito_pref.as_deref(),
+                )
+                .await
             });
 
             tokio::select! {
@@ -3314,7 +5146,17 @@ impl RpcEngine {
             signatures.push(sig);
         }
 
-        match self.jito.send_bundle(&encoded_txs, Some(encoding)).await {
+        let preferred_region = cfg
+            .and_then(|c| c.get("jitoRegion").or_else(|| c.get("region")))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| self.templates.load().last_leader_region.clone());
+
+        match self
+            .jito
+            .send_bundle_parallel_dual(&encoded_txs, Some(encoding), preferred_region.as_deref())
+            .await
+        {
             Ok(res) => {
                 if is_valid_jito_bundle_id(&res.result) {
                     let mut tracker = self
@@ -3396,9 +5238,20 @@ impl RpcEngine {
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-jito"),
         };
 
+        let preferred_region = cfg
+            .and_then(|c| c.get("jitoRegion").or_else(|| c.get("region")))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .or_else(|| self.templates.load().last_leader_region.clone());
+
         match self
             .jito
-            .send_transaction(encoded, Some(encoding), bundle_only)
+            .send_transaction_parallel_dual(
+                encoded,
+                Some(encoding),
+                bundle_only,
+                preferred_region.as_deref(),
+            )
             .await
         {
             Ok(res) => {
@@ -4019,13 +5872,115 @@ impl RpcEngine {
         ok_outcome(id, result, source)
     }
 
+    async fn rpc_blood_get_live(&self, id: Value) -> DispatchOutcome {
+        let tpl_snap = self.templates.load();
+        if let Some(ref entry) = tpl_snap.live {
+            if entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
+                return DispatchOutcome {
+                    payload: RpcResponsePayload::Raw(splice_rpc_result_from_value_id(
+                        &id,
+                        &entry.result_json,
+                    )),
+                    source: entry.source,
+                };
+            }
+        }
+        drop(tpl_snap);
+
+        let (live_opt, bh_opt, ov_opt, fees_opt) = tokio::join!(
+            self.cached_live(),
+            self.cached_blockhash(),
+            self.fetch_node_json("/market/explorer/overview", false),
+            self.fetch_normalized_fees(None),
+        );
+        let fallback_slot = self.head_slot_local();
+        let live_slot = live_opt.as_deref().and_then(parse_live_slot).unwrap_or(0);
+        let live_bh = live_opt
+            .as_deref()
+            .and_then(parse_live_block_height)
+            .unwrap_or(0);
+        let parsed_bh = bh_opt
+            .as_deref()
+            .and_then(|raw| build_latest_blockhash_result(raw, None, fallback_slot));
+
+        let mut next = (**self.templates.load()).clone();
+        if live_slot > 0 {
+            next.last_live_slot = next.last_live_slot.max(live_slot);
+        }
+        if live_bh > 0 {
+            next.last_block_height = next.last_block_height.max(live_bh);
+        }
+        if let Some((_, s, bh_str, lvh)) = parsed_bh {
+            next.last_live_slot = next.last_live_slot.max(s);
+            next.last_blockhash = Some(bh_str);
+            next.last_valid_block_height = lvh;
+        }
+        if let Some(ref f) = fees_opt {
+            next.last_fee_tiers = Some([
+                f.tiers.min,
+                f.tiers.economy,
+                f.tiers.standard,
+                f.tiers.fast,
+                f.tiers.turbo,
+                f.tiers.ultra,
+                f.tiers.max,
+            ]);
+            next.last_fee_samples = f.samples;
+        }
+
+        let payload = build_blood_live_value(
+            &self.db,
+            &self.schedule,
+            &next,
+            live_opt.as_deref(),
+            ov_opt.as_ref(),
+        );
+        let source = if live_opt.is_some() {
+            "blood-node"
+        } else if ov_opt.is_some() {
+            "blood-svm"
+        } else {
+            "blood-state"
+        };
+        if let Some(baked) = HotTemplate::dynamic_value(&payload, source) {
+            self.templates.rcu(|old| {
+                let mut updated = (**old).clone();
+                updated.live = Some(baked.clone());
+                updated.last_live_slot = updated.last_live_slot.max(next.last_live_slot);
+                updated.last_block_height = updated.last_block_height.max(next.last_block_height);
+                if next.last_blockhash.is_some() {
+                    updated.last_blockhash = next.last_blockhash.clone();
+                    updated.last_valid_block_height = next.last_valid_block_height;
+                }
+                if next.last_fee_tiers.is_some() {
+                    updated.last_fee_tiers = next.last_fee_tiers;
+                    updated.last_fee_samples = next.last_fee_samples;
+                }
+                updated
+            });
+        }
+        ok_outcome(id, payload, source)
+    }
+
     async fn rpc_blood_get_explorer_overview(&self, id: Value) -> DispatchOutcome {
         let (overview_opt, live_opt) = tokio::join!(
-            self.fetch_node_json("/market/explorer/overview", false),
+            self.get_cached_json(
+                &self.overview_cache,
+                "/market/explorer/overview",
+                Duration::from_secs(2),
+                false,
+            ),
             self.cached_live()
         );
         if let Some(overview) = overview_opt {
-            return ok_outcome(id, overview, "blood-svm");
+            if let Some(baked) = HotTemplate::dynamic_value(&overview, "blood-svm") {
+                self.templates.rcu(|old| {
+                    let mut next = (**old).clone();
+                    next.overview = Some(baked.clone());
+                    next
+                });
+            }
+            return ok_outcome(id, (*overview).clone(), "blood-svm");
         }
         if let Some(live) = live_opt {
             return ok_outcome(id, (*live).clone(), "blood-node");
@@ -4241,9 +6196,33 @@ pub async fn handle_rpc_options() -> Response {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-/// JSON-RPC capability summary handler (`GET /`, `GET /rpc`, `GET /state/rpc`).
-pub async fn handle_rpc_get(State(state): State<Arc<crate::http::AppState>>) -> Response {
-    state.rpc.handle_get().await
+/// Optional query parameters for idempotent HTTP/3 0-RTT read-only `GET /rpc?m=<method>`.
+#[derive(Debug, Default, Deserialize)]
+pub struct RpcGetQuery {
+    pub m: Option<String>,
+    pub p: Option<String>,
+    pub params: Option<String>,
+    pub id: Option<String>,
+}
+
+/// JSON-RPC GET handler (`GET /`, `GET /rpc`, `GET /state/rpc`):
+/// executes read-only `?m=<method>` allowlist when query param `m` is present,
+/// or serves the capability summary otherwise.
+pub async fn handle_rpc_get(
+    State(state): State<Arc<crate::http::AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<RpcGetQuery>,
+) -> Response {
+    let params_str = query.p.as_deref().or(query.params.as_deref());
+    state
+        .rpc
+        .handle_get_query(
+            &headers,
+            query.m.as_deref(),
+            params_str,
+            query.id.as_deref(),
+        )
+        .await
 }
 
 /// Native single-hop JSON-RPC 2.0 POST handler (`POST /`, `POST /rpc`, `POST /state/rpc`).
@@ -4256,7 +6235,7 @@ pub async fn handle_rpc_post(
 }
 
 // ---------------------------------------------------------------------------
-// JSON-RPC 2.0 Envelope Parsing, Validation & Response Builders
+// JSON-RPC 2.0 Envelope Parsing, Zero-DOM Streaming & Response Builders
 // ---------------------------------------------------------------------------
 
 struct RpcRequest {
@@ -4284,23 +6263,569 @@ impl ParsedEnvelope {
     }
 }
 
+enum RpcResponsePayload {
+    Json(Value),
+    /// Complete pre-formatted JSON-RPC 2.0 response bytes (`{"jsonrpc":"2.0","id":...,"result":...}`).
+    Raw(Vec<u8>),
+}
+
+impl RpcResponsePayload {
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Raw(bytes) => bytes,
+            Self::Json(val) => {
+                let mut payload = Vec::with_capacity(256);
+                if serde_json::to_writer(&mut payload, &val).is_err() {
+                    payload.clear();
+                    payload.extend_from_slice(b"{}");
+                }
+                payload
+            }
+        }
+    }
+
+    fn write_into(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Raw(bytes) => out.extend_from_slice(&bytes),
+            Self::Json(val) => {
+                if serde_json::to_writer(&mut *out, &val).is_err() {
+                    out.extend_from_slice(b"{}");
+                }
+            }
+        }
+    }
+
+    fn into_string(self) -> String {
+        match self {
+            Self::Raw(bytes) => {
+                String::from_utf8(bytes).unwrap_or_else(|_| "{}".to_string())
+            }
+            Self::Json(val) => val.to_string(),
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            Self::Json(v) => v,
+            Self::Raw(bytes) => serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        }
+    }
+}
+
 struct DispatchOutcome {
-    response: Value,
+    payload: RpcResponsePayload,
     source: &'static str,
 }
 
 fn ok_outcome(id: Value, result: Value, source: &'static str) -> DispatchOutcome {
     DispatchOutcome {
-        response: make_rpc_result(id, result),
+        payload: RpcResponsePayload::Json(make_rpc_result(id, result)),
         source,
     }
 }
 
 fn err_outcome(id: Value, code: i64, message: &str, source: &'static str) -> DispatchOutcome {
     DispatchOutcome {
-        response: make_rpc_error(id, code, message, None),
+        payload: RpcResponsePayload::Json(make_rpc_error(id, code, message, None)),
         source,
     }
+}
+
+fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    &bytes[i..]
+}
+
+#[inline]
+fn is_valid_jsonrpc_id_raw(raw: &str) -> bool {
+    let s = raw.trim();
+    match s.as_bytes().first() {
+        Some(b'"') | Some(b'-') | Some(b'0'..=b'9') => true,
+        Some(b'n') => s == "null",
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_valid_jsonrpc_params_shape(params_raw: Option<&str>) -> bool {
+    match params_raw.map(str::trim) {
+        None => true,
+        Some("null") => true,
+        Some(s) => matches!(s.as_bytes().first(), Some(b'[') | Some(b'{')),
+    }
+}
+
+#[inline]
+fn is_empty_or_null_params_raw(params_raw: Option<&str>) -> bool {
+    match params_raw.map(str::trim) {
+        None | Some("null") => true,
+        Some(s) => {
+            if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+                inner.trim().is_empty()
+            } else {
+                false
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_empty_object_or_null_params_raw(params_raw: Option<&str>) -> bool {
+    if is_empty_or_null_params_raw(params_raw) {
+        return true;
+    }
+    let Some(s) = params_raw.map(str::trim) else {
+        return true;
+    };
+    if let Some(inner) = s.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+        return inner.trim().is_empty();
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+        let t = inner.trim();
+        if t == "null" {
+            return true;
+        }
+        if let Some(obj_inner) = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
+            return obj_inner.trim().is_empty();
+        }
+    }
+    false
+}
+
+/// Checks whether raw JSON `params` is empty/null, `[null]`, or `[{...}]` (a single optional config object).
+fn is_optional_config_params_raw(params_raw: Option<&str>) -> bool {
+    if is_empty_or_null_params_raw(params_raw) {
+        return true;
+    }
+    let Some(s) = params_raw.map(str::trim) else {
+        return true;
+    };
+    let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) else {
+        return false;
+    };
+    let t = inner.trim();
+    if t == "null" {
+        return true;
+    }
+    // Single config object `[ {...} ]` without a second top-level array element:
+    if t.starts_with('{') && t.ends_with('}') {
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut escape = false;
+        for (idx, b) in t.bytes().enumerate() {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        // Must be the very last character (no `, {...}` trailing item).
+                        return idx + 1 == t.len();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn splice_rpc_result(id_raw: &str, result_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + id_raw.len() + result_bytes.len());
+    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    out.extend_from_slice(id_raw.as_bytes());
+    out.extend_from_slice(br#","result":"#);
+    out.extend_from_slice(result_bytes);
+    out.push(b'}');
+    out
+}
+
+fn splice_rpc_result_from_value_id(id: &Value, result_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48 + result_bytes.len());
+    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    if serde_json::to_writer(&mut out, id).is_err() {
+        out.extend_from_slice(b"null");
+    }
+    out.extend_from_slice(br#","result":"#);
+    out.extend_from_slice(result_bytes);
+    out.push(b'}');
+    out
+}
+
+fn parse_query_rpc_id(raw: Option<&str>) -> Value {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => json!(1),
+        Some(s) => {
+            if let Ok(n) = s.parse::<i64>() {
+                json!(n)
+            } else {
+                Value::String(s.to_string())
+            }
+        }
+    }
+}
+
+fn v1_rate_limited_response(started: Instant, accept_zstd: bool) -> Response {
+    build_raw_json_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        br#"{"error":"Rate limit exceeded. Slow down and retry."}"#.to_vec(),
+        "blood-state",
+        started,
+        "no-store",
+        None,
+        accept_zstd,
+        true,
+    )
+}
+
+fn extract_v1_from_rpc_outcome(
+    outcome: DispatchOutcome,
+    started: Instant,
+    cache_control: &'static str,
+    cdn_cache_control: Option<&'static str>,
+    accept_zstd: bool,
+) -> Response {
+    let source = outcome.source;
+    let val = outcome.payload.into_value();
+    if let Some(err) = val.get("error") {
+        let code = if err.get("code").and_then(Value::as_i64) == Some(ERR_INVALID_PARAMS) {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Service unavailable");
+        return build_raw_json_response(
+            code,
+            json!({ "error": msg }).to_string().into_bytes(),
+            source,
+            started,
+            "no-store",
+            None,
+            accept_zstd,
+            true,
+        );
+    }
+    let bytes = match val.get("result") {
+        Some(res) => serde_json::to_vec(res).unwrap_or_else(|_| b"{}".to_vec()),
+        None => b"null".to_vec(),
+    };
+    build_raw_json_response(
+        StatusCode::OK,
+        bytes,
+        source,
+        started,
+        cache_control,
+        cdn_cache_control,
+        accept_zstd,
+        true,
+    )
+}
+
+/// Zero-DOM streaming writer for SPL `tokenAmount` JSON objects using `itoa` + `ryu`
+/// (zero heap allocations, zero `parse::<f64>()`).
+fn write_token_amount_json(
+    out: &mut Vec<u8>,
+    amount: u64,
+    decimals: u8,
+    ibuf: &mut itoa::Buffer,
+    dbuf: &mut itoa::Buffer,
+    rbuf: &mut ryu::Buffer,
+) {
+    let amount_str = ibuf.format(amount);
+    let dec_str = dbuf.format(decimals);
+
+    out.extend_from_slice(br#"{"amount":""#);
+    out.extend_from_slice(amount_str.as_bytes());
+    out.extend_from_slice(br#"","decimals":"#);
+    out.extend_from_slice(dec_str.as_bytes());
+    out.extend_from_slice(br#","uiAmount":"#);
+
+    if amount == 0 {
+        out.extend_from_slice(br#"0,"uiAmountString":"0"}"#);
+        return;
+    }
+
+    if decimals == 0 {
+        out.extend_from_slice(amount_str.as_bytes());
+        out.extend_from_slice(br#","uiAmountString":""#);
+        out.extend_from_slice(amount_str.as_bytes());
+        out.extend_from_slice(br#""}"#);
+        return;
+    }
+
+    let divisor = POW10_F64
+        .get(decimals as usize)
+        .copied()
+        .unwrap_or_else(|| 10f64.powi(i32::from(decimals)));
+    let ui_f64 = (amount as f64) / divisor;
+    if ui_f64.is_finite() {
+        out.extend_from_slice(rbuf.format_finite(ui_f64).as_bytes());
+    } else {
+        out.push(b'0');
+    }
+
+    out.extend_from_slice(br#","uiAmountString":""#);
+    let dec = decimals as usize;
+    let digits = amount_str.as_bytes();
+    if digits.len() <= dec {
+        out.extend_from_slice(b"0.");
+        let zeros = dec - digits.len();
+        for _ in 0..zeros {
+            out.push(b'0');
+        }
+        let mut end = digits.len();
+        while end > 0 && digits[end - 1] == b'0' {
+            end -= 1;
+        }
+        out.extend_from_slice(&digits[..end]);
+    } else {
+        let split = digits.len() - dec;
+        out.extend_from_slice(&digits[..split]);
+        let mut end = digits.len();
+        while end > split && digits[end - 1] == b'0' {
+            end -= 1;
+        }
+        if end > split {
+            out.push(b'.');
+            out.extend_from_slice(&digits[split..end]);
+        }
+    }
+    out.extend_from_slice(br#""}"#);
+}
+
+#[inline]
+fn program_owner_str<'a>(owner: &[u8; 32], scratch: &'a mut String) -> &'a str {
+    if *owner == SPL_TOKEN_PROGRAM_ID {
+        SPL_TOKEN_PROGRAM_STR
+    } else if *owner == TOKEN_2022_PROGRAM_ID {
+        TOKEN_2022_PROGRAM_STR
+    } else {
+        scratch.clear();
+        scratch.push_str(&encode_pubkey(owner));
+        scratch.as_str()
+    }
+}
+
+/// Zero-DOM streaming serializer for `getTokenAccountsByOwner`.
+///
+/// Writes the complete JSON-RPC 2.0 envelope directly into a single pre-sized `Vec<u8>`
+/// (`128 + count * 540`) using `CachedOwnerToken::token_str()` / `mint_str()`, caller's
+/// `owner_str`, static `&'static str` program IDs, `itoa::Buffer`, and `ryu::Buffer` —
+/// eliminating ~18,000 `serde_json::Value` allocations, 1,000+ redundant `bs58::encode`
+/// calls, and 500 `parse::<f64>()` calls per 500-token wallet query.
+#[allow(clippy::too_many_arguments)]
+fn stream_token_accounts_response(
+    id: &Value,
+    head_slot: u64,
+    owner_str: &str,
+    owner_key: &[u8; 32],
+    paired: &[(CachedOwnerToken, Arc<StoredAccount>)],
+    encoding: AccountEncoding,
+    data_slice: Option<DataSlice>,
+    mint_decimals: &HashMap<[u8; 32], u8>,
+) -> Result<Vec<u8>, &'static str> {
+    let mut max_slot = head_slot;
+    for (_, acct) in paired {
+        if acct.slot > max_slot {
+            max_slot = acct.slot;
+        }
+    }
+
+    let mut ibuf = itoa::Buffer::new();
+    let mut dbuf = itoa::Buffer::new();
+    let mut rbuf = ryu::Buffer::new();
+    let mut b64_scratch = String::new();
+    let mut owner_scratch = String::new();
+    let mut pk_scratch = String::new();
+
+    let mut out = Vec::with_capacity(128 + paired.len() * 540);
+    out.extend_from_slice(br#"{"jsonrpc":"2.0","id":"#);
+    if serde_json::to_writer(&mut out, id).is_err() {
+        out.extend_from_slice(b"null");
+    }
+    out.extend_from_slice(br#","result":{"context":{"apiVersion":""#);
+    out.extend_from_slice(RPC_API_VERSION.as_bytes());
+    out.extend_from_slice(br#"","slot":"#);
+    out.extend_from_slice(ibuf.format(max_slot).as_bytes());
+    out.extend_from_slice(br#"},"value":["#);
+
+    for (idx, (entry, acct)) in paired.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#"{"pubkey":""#);
+        out.extend_from_slice(entry.token_str().as_bytes());
+        out.extend_from_slice(br#"","account":{"data":"#);
+
+        match encoding {
+            AccountEncoding::Base64 => {
+                let slice = slice_bytes(&acct.data, data_slice);
+                b64_scratch.clear();
+                base64::engine::general_purpose::STANDARD.encode_string(slice, &mut b64_scratch);
+                out.extend_from_slice(br#"["#);
+                out.push(b'"');
+                out.extend_from_slice(b64_scratch.as_bytes());
+                out.extend_from_slice(br#"","base64"]"#);
+            }
+            AccountEncoding::Base64Zstd => {
+                let slice = slice_bytes(&acct.data, data_slice);
+                let compressed = compress_zstd_tls(slice)
+                    .or_else(|| zstd::encode_all(slice, 3).ok())
+                    .ok_or("failed to compress account data with zstd")?;
+                b64_scratch.clear();
+                base64::engine::general_purpose::STANDARD
+                    .encode_string(&compressed, &mut b64_scratch);
+                out.extend_from_slice(br#"["#);
+                out.push(b'"');
+                out.extend_from_slice(b64_scratch.as_bytes());
+                out.extend_from_slice(br#"","base64+zstd"]"#);
+            }
+            AccountEncoding::Base58 => {
+                let slice = slice_bytes(&acct.data, data_slice);
+                if slice.len() > MAX_BASE58_ACCOUNT_LEN {
+                    return Err(
+                        "Encoded binary (base 58) data should be less than 128 bytes, please use Base64 encoding.",
+                    );
+                }
+                let encoded = bs58::encode(slice).into_string();
+                out.extend_from_slice(br#"["#);
+                out.push(b'"');
+                out.extend_from_slice(encoded.as_bytes());
+                out.extend_from_slice(br#"","base58"]"#);
+            }
+            AccountEncoding::JsonParsed => {
+                let program_name = if acct.owner == TOKEN_2022_PROGRAM_ID {
+                    Some("spl-token-2022")
+                } else if acct.owner == SPL_TOKEN_PROGRAM_ID {
+                    Some("spl-token")
+                } else {
+                    None
+                };
+
+                if let (Some(prog_name), Some((mint_pk, tok_owner_pk, amount, _tag))) =
+                    (program_name, parse_token_account_meta(&acct.owner, &acct.data))
+                {
+                    let decimals = mint_decimals.get(&mint_pk).copied().unwrap_or(0);
+                    let state = match acct.data[108] {
+                        0 => "uninitialized",
+                        2 => "frozen",
+                        _ => "initialized",
+                    };
+                    let is_native = u32::from_le_bytes(acct.data[109..113].try_into().unwrap()) == 1;
+
+                    let mint_s = if mint_pk == entry.mint {
+                        entry.mint_str()
+                    } else {
+                        pk_scratch.clear();
+                        pk_scratch.push_str(&encode_pubkey(&mint_pk));
+                        pk_scratch.as_str()
+                    };
+
+                    out.extend_from_slice(br#"{"parsed":{"info":{"isNative":"#);
+                    out.extend_from_slice(if is_native { b"true" } else { b"false" });
+                    out.extend_from_slice(br#","mint":""#);
+                    out.extend_from_slice(mint_s.as_bytes());
+                    out.extend_from_slice(br#"","owner":""#);
+                    if tok_owner_pk == *owner_key {
+                        out.extend_from_slice(owner_str.as_bytes());
+                    } else {
+                        out.extend_from_slice(encode_pubkey(&tok_owner_pk).as_bytes());
+                    }
+                    out.extend_from_slice(br#"","state":""#);
+                    out.extend_from_slice(state.as_bytes());
+                    out.extend_from_slice(br#"","tokenAmount":"#);
+                    write_token_amount_json(
+                        &mut out,
+                        amount,
+                        decimals,
+                        &mut ibuf,
+                        &mut dbuf,
+                        &mut rbuf,
+                    );
+
+                    if is_native {
+                        let reserve = u64::from_le_bytes(acct.data[113..121].try_into().unwrap());
+                        out.extend_from_slice(br#","rentExemptReserve":"#);
+                        write_token_amount_json(
+                            &mut out,
+                            reserve,
+                            decimals,
+                            &mut ibuf,
+                            &mut dbuf,
+                            &mut rbuf,
+                        );
+                    }
+
+                    if u32::from_le_bytes(acct.data[72..76].try_into().unwrap()) == 1 {
+                        let mut del_pk = [0u8; 32];
+                        del_pk.copy_from_slice(&acct.data[76..108]);
+                        let del_amt = u64::from_le_bytes(acct.data[121..129].try_into().unwrap());
+                        out.extend_from_slice(br#","delegate":""#);
+                        out.extend_from_slice(encode_pubkey(&del_pk).as_bytes());
+                        out.extend_from_slice(br#"","delegatedAmount":"#);
+                        write_token_amount_json(
+                            &mut out,
+                            del_amt,
+                            decimals,
+                            &mut ibuf,
+                            &mut dbuf,
+                            &mut rbuf,
+                        );
+                    }
+
+                    if u32::from_le_bytes(acct.data[129..133].try_into().unwrap()) == 1 {
+                        let mut close_pk = [0u8; 32];
+                        close_pk.copy_from_slice(&acct.data[133..165]);
+                        out.extend_from_slice(br#","closeAuthority":""#);
+                        out.extend_from_slice(encode_pubkey(&close_pk).as_bytes());
+                        out.push(b'"');
+                    }
+
+                    out.extend_from_slice(br#"},"type":"account"},"program":""#);
+                    out.extend_from_slice(prog_name.as_bytes());
+                    out.extend_from_slice(br#"","space":"#);
+                    out.extend_from_slice(ibuf.format(acct.data.len()).as_bytes());
+                    out.push(b'}');
+                } else {
+                    let fallback = encode_json_parsed_account_data(acct, mint_decimals);
+                    let _ = serde_json::to_writer(&mut out, &fallback);
+                }
+            }
+        }
+
+        out.extend_from_slice(br#","executable":"#);
+        out.extend_from_slice(if acct.executable { b"true" } else { b"false" });
+        out.extend_from_slice(br#","lamports":"#);
+        out.extend_from_slice(ibuf.format(acct.lamports).as_bytes());
+        out.extend_from_slice(br#","owner":""#);
+        let acct_owner_s = program_owner_str(&acct.owner, &mut owner_scratch);
+        out.extend_from_slice(acct_owner_s.as_bytes());
+        out.extend_from_slice(br#"","rentEpoch":"#);
+        out.extend_from_slice(ibuf.format(acct.rent_epoch).as_bytes());
+        out.extend_from_slice(br#","space":"#);
+        out.extend_from_slice(ibuf.format(acct.data.len()).as_bytes());
+        out.extend_from_slice(br#"}}"#);
+    }
+
+    out.extend_from_slice(br#"]}}"#);
+    Ok(out)
 }
 
 fn make_rpc_result(id: Value, result: Value) -> Value {
@@ -4437,17 +6962,23 @@ fn merge_sources(sources: &[&'static str]) -> &'static str {
     }
 }
 
-fn build_json_response(
+#[allow(clippy::too_many_arguments)]
+fn build_raw_json_response(
     status: StatusCode,
-    body: &Value,
+    mut payload: Vec<u8>,
     source: &'static str,
     started: Instant,
     cache_control: &'static str,
+    cdn_cache_control: Option<&'static str>,
+    accept_zstd: bool,
+    always_vary: bool,
 ) -> Response {
-    let mut payload = Vec::with_capacity(256);
-    if serde_json::to_writer(&mut payload, body).is_err() {
-        payload.clear();
-        payload.extend_from_slice(b"{}");
+    let mut compressed_zstd = false;
+    if accept_zstd && payload.len() >= ZSTD_MIN_RESPONSE_BYTES {
+        if let Some(compressed) = compress_zstd_tls(&payload) {
+            payload = compressed;
+            compressed_zstd = true;
+        }
     }
 
     // Format latency header into a 24-byte stack buffer to avoid heap `format!` allocation.
@@ -4467,12 +6998,27 @@ fn build_json_response(
         HeaderValue::from_static("0")
     };
 
-    let mut headers = HeaderMap::with_capacity(12);
+    let mut headers = HeaderMap::with_capacity(14);
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Some(cdn_cc) = cdn_cache_control {
+        headers.insert(
+            HeaderName::from_static("cdn-cache-control"),
+            HeaderValue::from_static(cdn_cc),
+        );
+    }
+    if compressed_zstd {
+        headers.insert(
+            header::CONTENT_ENCODING,
+            HeaderValue::from_static("zstd"),
+        );
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    } else if always_vary {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
@@ -4505,6 +7051,31 @@ fn build_json_response(
     resp
 }
 
+fn build_json_response(
+    status: StatusCode,
+    body: &Value,
+    source: &'static str,
+    started: Instant,
+    cache_control: &'static str,
+    accept_zstd: bool,
+) -> Response {
+    let mut payload = Vec::with_capacity(256);
+    if serde_json::to_writer(&mut payload, body).is_err() {
+        payload.clear();
+        payload.extend_from_slice(b"{}");
+    }
+    build_raw_json_response(
+        status,
+        payload,
+        source,
+        started,
+        cache_control,
+        None,
+        accept_zstd,
+        false,
+    )
+}
+
 fn parse_ip_token(raw: &str) -> Option<IpAddr> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4519,20 +7090,21 @@ fn parse_ip_token(raw: &str) -> Option<IpAddr> {
     None
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> String {
+/// Extracts client IP directly as `std::net::IpAddr` with zero heap `String` allocation.
+pub(crate) fn extract_client_ip(headers: &HeaderMap) -> IpAddr {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         for part in xff.split(',') {
             if let Some(ip) = parse_ip_token(part) {
-                return ip.to_string();
+                return ip;
             }
         }
     }
     if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
         if let Some(ip) = parse_ip_token(xri) {
-            return ip.to_string();
+            return ip;
         }
     }
-    "local".to_string()
+    IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
 // ---------------------------------------------------------------------------
@@ -5366,8 +7938,63 @@ struct NormalizedSvmFees {
     account: Option<String>,
     window: u64,
     samples: u64,
+    source: &'static str,
     tiers: SvmFeeTiers,
     recent: Vec<SvmFeeSlot>,
+}
+
+fn fee_oracle_to_normalized(
+    snap: &FeeOracleSnapshot,
+    account: Option<&str>,
+) -> NormalizedSvmFees {
+    let recent: Vec<SvmFeeSlot> = snap
+        .recent
+        .iter()
+        .map(|s| SvmFeeSlot {
+            slot: s.slot,
+            at: None,
+            txs: s.paid_txs as u64,
+            paid: s.paid_txs as u64,
+            min: s.p25,
+            p50: s.p50,
+            p75: s.p75,
+            p90: s.p90,
+            p99: s.p99,
+            max: s.p99,
+        })
+        .collect();
+    let min_fee = recent
+        .iter()
+        .filter(|r| r.paid > 0)
+        .map(|r| r.min)
+        .min()
+        .map(|m| m.min(snap.p25))
+        .unwrap_or(snap.p25);
+    let max_fee = recent
+        .iter()
+        .map(|r| r.max)
+        .max()
+        .map(|m| m.max(snap.p99))
+        .unwrap_or(snap.p99);
+
+    NormalizedSvmFees {
+        at: None,
+        slot: snap.slot,
+        account: account.map(ToString::to_string),
+        window: recent.len() as u64,
+        samples: snap.samples,
+        source: "blood-state",
+        tiers: SvmFeeTiers {
+            min: min_fee,
+            economy: snap.p25,
+            standard: snap.p50,
+            fast: snap.p75,
+            turbo: snap.p90,
+            ultra: snap.p99,
+            max: max_fee,
+        },
+        recent,
+    }
 }
 
 fn percentile_sorted(sorted: &[u64], p: f64) -> u64 {
@@ -5458,6 +8085,7 @@ fn parse_svm_fees(raw: &Value) -> Option<NormalizedSvmFees> {
         account,
         window,
         samples,
+        source: "blood-svm",
         tiers,
         recent,
     })
@@ -5495,7 +8123,7 @@ fn format_priority_fee_estimate(fees: &NormalizedSvmFees, priority_level: Option
         },
         "slot": fees.slot,
         "samples": fees.samples,
-        "source": "blood-svm",
+        "source": fees.source,
     })
 }
 
@@ -5533,7 +8161,7 @@ fn format_fees_oracle(fees: &NormalizedSvmFees) -> Value {
         "account": &fees.account,
         "window": fees.window,
         "samples": fees.samples,
-        "source": "blood-svm",
+        "source": fees.source,
         "tiers": {
             "min": fee_tier_quote_json(fees.tiers.min),
             "economy": fee_tier_quote_json(fees.tiers.economy),
@@ -6861,7 +9489,17 @@ mod tests {
         assert_eq!(body["websocket"], "wss://rpc.bloodclient.app");
         assert_eq!(body["zeroRpc"], true);
         assert!(body["methods"].as_array().unwrap().len() >= 30);
-        assert_eq!(body["wsSubscriptions"].as_array().unwrap().len(), 6);
+        assert!(body["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "blood_getLive"));
+        assert_eq!(body["wsSubscriptions"].as_array().unwrap().len(), 7);
+        assert!(body["wsSubscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "bloodStateSubscribe"));
     }
 
     #[tokio::test]
@@ -7691,9 +10329,9 @@ mod tests {
 
     #[test]
     fn rpc_engine_constructs_safely_without_tokio_runtime() {
-        // Synchronous test (no Tokio runtime): RpcEngine::new must not panic when spawning warm refresher.
+        // Synchronous test (no Tokio runtime): RpcEngine::new must not panic when spawning warm refreshers.
         let (engine, _db, _dir) = build_engine("http://127.0.0.1:1".to_string(), "k");
-        assert!(engine.warm_refresher.is_none());
+        assert!(engine.warm_refreshers.is_empty());
     }
 
     #[tokio::test]
@@ -7993,5 +10631,273 @@ mod tests {
 
         node_srv.abort();
         jito_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn zero_dom_token_streaming_matches_schema_and_compresses_zstd_over_1024b() {
+        let (engine, db, _dir) = build_engine(String::new(), "");
+
+        let owner = [0x51u8; 32];
+        let mut records = Vec::new();
+        for i in 0u8..12 {
+            let mut mint = [0x60u8; 32];
+            mint[31] = i;
+            let mut tok = [0x70u8; 32];
+            tok[31] = i;
+            let decimals = if i % 2 == 0 { 6 } else { 9 };
+            let amount: u64 = if i == 0 {
+                0
+            } else if i == 1 {
+                5
+            } else {
+                (i as u64) * 1_250_000
+            };
+            let mut tok_data = make_token_account_data(mint, owner, amount);
+            if i == 2 {
+                // Set delegate + closeAuthority + frozen to verify every optional field streams validly.
+                tok_data[72..76].copy_from_slice(&1u32.to_le_bytes());
+                tok_data[76..108].copy_from_slice(&[0x91u8; 32]);
+                tok_data[108] = 2; // frozen
+                tok_data[121..129].copy_from_slice(&500_000u64.to_le_bytes());
+                tok_data[129..133].copy_from_slice(&1u32.to_le_bytes());
+                tok_data[133..165].copy_from_slice(&[0x92u8; 32]);
+            }
+            let program = if i % 3 == 0 {
+                TOKEN_2022_PROGRAM_ID
+            } else {
+                SPL_TOKEN_PROGRAM_ID
+            };
+            records.push((
+                mint,
+                StoredAccount {
+                    slot: 500_000_000,
+                    lamports: 1_461_600,
+                    owner: program,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_mint_data(decimals, 1_000_000_000_000, None),
+                },
+            ));
+            records.push((
+                tok,
+                StoredAccount {
+                    slot: 500_000_001 + (i as u64),
+                    lamports: 2_039_280,
+                    owner: program,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: tok_data,
+                },
+            ));
+        }
+        db.put_accounts_batch(&records).unwrap();
+        db.set_snapshot_ready(500_000_020).unwrap();
+
+        let req_bytes = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": "tok-stream",
+                "method": "getTokenAccountsByOwner",
+                "params": [
+                    encode_pubkey(&owner),
+                    { "programId": encode_pubkey(&SPL_TOKEN_PROGRAM_ID) },
+                    { "encoding": "jsonParsed" }
+                ]
+            }))
+            .unwrap(),
+        );
+
+        // 1. Cold coalesced path (plain JSON) -> 8 SPL tokens, valid schema + optional fields.
+        let plain_headers = HeaderMap::new();
+        let (st1, hdr1, body1) =
+            read_response_json(engine.handle_post(&plain_headers, req_bytes.clone()).await).await;
+        assert_eq!(st1, StatusCode::OK);
+        assert!(hdr1.get(header::CONTENT_ENCODING).is_none());
+        assert_eq!(body1["id"], "tok-stream");
+        let list = body1["result"]["value"].as_array().unwrap();
+        assert_eq!(list.len(), 8);
+        let frozen_item = list
+            .iter()
+            .find(|item| item["account"]["data"]["parsed"]["info"]["state"] == "frozen")
+            .expect("frozen token account with delegate & closeAuthority");
+        assert_eq!(
+            frozen_item["account"]["data"]["parsed"]["info"]["delegate"],
+            encode_pubkey(&[0x91u8; 32])
+        );
+        assert_eq!(
+            frozen_item["account"]["data"]["parsed"]["info"]["closeAuthority"],
+            encode_pubkey(&[0x92u8; 32])
+        );
+        assert_eq!(
+            frozen_item["account"]["data"]["parsed"]["info"]["delegatedAmount"]["uiAmountString"],
+            "0.5"
+        );
+        let small_item = list
+            .iter()
+            .find(|item| {
+                item["account"]["data"]["parsed"]["info"]["tokenAmount"]["amount"] == "5"
+            })
+            .expect("5 base-unit 9-decimal token");
+        assert_eq!(
+            small_item["account"]["data"]["parsed"]["info"]["tokenAmount"]["uiAmountString"],
+            "0.000000005"
+        );
+
+        // 2. Warm hot RAM path WITH `Accept-Encoding: gzip, zstd` -> response > 1024 B MUST be zstd compressed!
+        let mut zstd_headers = HeaderMap::new();
+        zstd_headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, zstd"),
+        );
+        let zstd_resp = engine.handle_post(&zstd_headers, req_bytes).await;
+        assert_eq!(zstd_resp.status(), StatusCode::OK);
+        assert_eq!(
+            zstd_resp.headers().get(header::CONTENT_ENCODING).unwrap(),
+            "zstd"
+        );
+        assert_eq!(
+            zstd_resp.headers().get(header::VARY).unwrap(),
+            "Accept-Encoding"
+        );
+        let compressed_body = axum::body::to_bytes(zstd_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let decompressed = zstd::decode_all(compressed_body.as_ref()).expect("valid zstd frame");
+        assert!(decompressed.len() >= ZSTD_MIN_RESPONSE_BYTES);
+        let body2: Value = serde_json::from_slice(&decompressed).expect("valid decompressed JSON");
+        assert_eq!(body2, body1);
+
+        // 3. Small response (< 1024 B) MUST NOT be zstd compressed even with `Accept-Encoding: zstd`.
+        let small_req = Bytes::from_static(br#"{"jsonrpc":"2.0","id":7,"method":"getHealth"}"#);
+        let small_resp = engine.handle_post(&zstd_headers, small_req).await;
+        assert_eq!(small_resp.status(), StatusCode::OK);
+        assert!(small_resp.headers().get(header::CONTENT_ENCODING).is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_value_template_splice_zero_hop_fee_oracle_and_blood_state_publish() {
+        let (mock_url, _) = spawn_mock_node("secret-key", String::new(), String::new()).await;
+        let (engine, _db, _dir) = build_engine(mock_url, "secret-key");
+        let hub = Arc::new(SubscriptionHub::new());
+        engine.attach_hub(Arc::clone(&hub));
+
+        let mut state_rx = hub.subscribe_blood_state();
+
+        // Record live 0-hop priority fees directly into `hub.fee_oracle()`!
+        let hot_acct = [0xABu8; 32];
+        hub.fee_oracle().record_block(
+            555_000_001,
+            &[
+                (10_000, vec![hot_acct]),
+                (40_000, vec![hot_acct]),
+                (120_000, vec![hot_acct]),
+                (450_000, vec![hot_acct]),
+            ],
+        );
+
+        let headers = HeaderMap::new();
+
+        // 1. Borrowed RawValue fast-path splices `id` (string, number, null) cleanly for static templates.
+        for (raw_req, expected_id) in [
+            (r#"{"jsonrpc":"2.0","id":42,"method":"getHealth"}"#, json!(42)),
+            (
+                r#"{"jsonrpc":"2.0","id":"req-abc","method":"getVersion"}"#,
+                json!("req-abc"),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":null,"method":"getTipAccounts","params":[]}"#,
+                Value::Null,
+            ),
+        ] {
+            let (st, _, val) = read_response_json(
+                engine
+                    .handle_post(&headers, Bytes::from(raw_req.as_bytes().to_vec()))
+                    .await,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(val["jsonrpc"], "2.0");
+            assert_eq!(val["id"], expected_id);
+            assert!(!val["result"].is_null());
+        }
+
+        // 2. 0-hop FeeOracle serves global AND per-accountKeys `getPriorityFeeEstimate` directly from RAM (`blood-state`)!
+        let global_fee_req = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":"fee-g","method":"getPriorityFeeEstimate","params":[{}]}"#,
+        );
+        let (_, hdr_g, body_g) =
+            read_response_json(engine.handle_post(&headers, global_fee_req).await).await;
+        assert_eq!(hdr_g.get("x-blood-source").unwrap(), "blood-state");
+        assert_eq!(body_g["result"]["slot"], 555_000_001u64);
+        assert_eq!(body_g["result"]["samples"], 4u64);
+        assert_eq!(body_g["result"]["source"], "blood-state");
+
+        let acct_fee_req = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": "fee-a",
+                "method": "getPriorityFeeEstimate",
+                "params": [{ "accountKeys": [encode_pubkey(&hot_acct)], "priorityLevel": "veryHigh" }]
+            }))
+            .unwrap(),
+        );
+        let (_, hdr_a, body_a) =
+            read_response_json(engine.handle_post(&headers, acct_fee_req).await).await;
+        assert_eq!(hdr_a.get("x-blood-source").unwrap(), "blood-state");
+        assert_eq!(body_a["result"]["slot"], 555_000_001u64);
+        assert!(body_a["result"]["priorityFeeEstimate"].as_u64().unwrap() >= 120_000);
+
+        // 3. Decoupled warm refreshers populate `HotTemplates` + `blood_getLive` + publish `bloodStateSubscribe` delta!
+        let published = tokio::time::timeout(Duration::from_secs(2), state_rx.recv())
+            .await
+            .expect("warm refresher should publish bloodStateSubscribe delta")
+            .expect("broadcast message");
+        let state_json: Value = serde_json::from_str(&published).expect("valid delta JSON");
+        assert!(state_json["slot"].as_u64().unwrap() >= 320_000_500);
+        assert!(hub.latest_blood_state().is_some());
+
+        // `blood_getLive` serves compact pre-baked live telemetry via RawValue fast-path.
+        let live_req = Bytes::from_static(br#"{"jsonrpc":"2.0","id":99,"method":"blood_getLive"}"#);
+        let (_, _, live_val) =
+            read_response_json(engine.handle_post(&headers, live_req).await).await;
+        assert_eq!(live_val["id"], 99);
+        assert!(live_val["result"]["slot"].as_u64().unwrap() >= 320_000_500);
+        assert!(live_val["result"]["schedule"].is_object());
+    }
+
+    #[tokio::test]
+    async fn get_rpc_query_allowlist_rejects_writes_with_405_and_serves_reads() {
+        let (mock_url, _) = spawn_mock_node("k", String::new(), String::new()).await;
+        let (engine, _db, _dir) = build_engine(mock_url, "k");
+        let headers = HeaderMap::new();
+
+        // Read-only method succeeds over GET /rpc?m=getHealth&id=5
+        let (st_ok, hdr_ok, val_ok) = read_response_json(
+            engine
+                .handle_get_query(&headers, Some("getHealth"), None, Some("5"))
+                .await,
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(val_ok["id"], 5);
+        assert_eq!(val_ok["result"], "ok");
+        assert_eq!(hdr_ok.get(header::VARY).unwrap(), "Accept-Encoding");
+
+        // Mutating write methods MUST return 405 Method Not Allowed with Allow: POST, OPTIONS
+        for write_method in ["sendTransaction", "sendBundle", "sendJitoTransaction"] {
+            let (st_405, hdr_405, val_405) = read_response_json(
+                engine
+                    .handle_get_query(&headers, Some(write_method), Some("[\"AQID\"]"), Some("1"))
+                    .await,
+            )
+            .await;
+            assert_eq!(st_405, StatusCode::METHOD_NOT_ALLOWED, "{write_method}");
+            assert_eq!(hdr_405.get(header::ALLOW).unwrap(), "POST, OPTIONS");
+            assert_eq!(val_405["error"]["code"], ERR_INVALID_REQUEST);
+        }
     }
 }

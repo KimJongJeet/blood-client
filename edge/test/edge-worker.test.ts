@@ -5,7 +5,11 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EdgeCache, type EdgeWaitUntilCtx } from "../src/cache.ts";
 import { createEdgeHandler, DEFAULT_ORIGIN_URL, DEFAULT_ORIGIN_WS_URL, MAX_RPC_BODY_BYTES } from "../src/index.ts";
-import { classifyRpcRequest } from "../src/policy.ts";
+import {
+  classifyRpcRequest,
+  FAST_REWRITE_THRESHOLD_BYTES,
+  rewriteJsonRpcIds,
+} from "../src/policy.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const EDGE_ROOT = resolve(__dirname, "..");
@@ -1018,9 +1022,11 @@ test("10. EdgeCache evicts oldest entries cleanly, malformed JSON passes safely 
 // 11. L2 PoP Cache (caches.default) Hit + Promotion to L1 & Security Hygiene
 // ---------------------------------------------------------------------------
 
-test("11. Cold isolate hits L2 caches.default (HIT-L2) with 0 origin calls, rewrites id, and promotes entry to L1", async () => {
+test("11. L2 caches.default is used ONLY for immutable entries (>=60s) and skipped completely for slot-hot & account-read misses", async () => {
   const nowMs = 1_700_000_800_000;
   const l2Store = new Map<string, Response>();
+  let l2MatchCalls = 0;
+  let l2PutCalls = 0;
   const globalRecord = globalThis as unknown as {
     caches?: { default?: { match(k: string): Promise<Response | undefined>; put(k: string, r: Response): Promise<void> } };
   };
@@ -1029,10 +1035,12 @@ test("11. Cold isolate hits L2 caches.default (HIT-L2) with 0 origin calls, rewr
   globalRecord.caches = {
     default: {
       async match(key: string) {
+        l2MatchCalls += 1;
         const hit = l2Store.get(key);
         return hit ? hit.clone() : undefined;
       },
       async put(key: string, response: Response) {
+        l2PutCalls += 1;
         l2Store.set(key, response.clone());
       },
     },
@@ -1042,41 +1050,83 @@ test("11. Cold isolate hits L2 caches.default (HIT-L2) with 0 origin calls, rewr
     let originCalls = 0;
     const fetcher = (async (_input: string | URL | Request, init?: RequestInit) => {
       originCalls += 1;
-      const parsed = JSON.parse(String(init?.body ?? "{}")) as { id: unknown };
-      return jsonOriginResponse({ jsonrpc: "2.0", id: parsed.id, result: 370_000_000 });
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { id: unknown; method: string };
+      if (parsed.method === "getSlot") {
+        return jsonOriginResponse({ jsonrpc: "2.0", id: parsed.id, result: 370_000_000 });
+      }
+      if (parsed.method === "getBalance") {
+        return jsonOriginResponse({
+          jsonrpc: "2.0",
+          id: parsed.id,
+          result: { context: { slot: 370_000_000 }, value: 4_200_000_000 },
+        });
+      }
+      return jsonOriginResponse({
+        jsonrpc: "2.0",
+        id: parsed.id,
+        result: { slot: 350_123_456, meta: { err: null }, transaction: { signatures: ["sig-imm"] } },
+      });
     }) as typeof fetch;
 
     const { ctx, flush } = makeWaitUntilCtx();
 
-    // Isolate A warms L1 and writes L2
+    // 11a. slot-hot (getSlot) & account-read (getBalance) MUST skip L2 completely (0 match, 0 put)
+    const isolateHot = createEdgeHandler({ cache: new EdgeCache(), fetcher, now: () => nowMs });
+    const slotRes = await isolateHot.fetch(
+      makeRpcRequest({ jsonrpc: "2.0", id: "slot-1", method: "getSlot", params: [] }),
+      undefined,
+      ctx,
+    );
+    const balRes = await isolateHot.fetch(
+      makeRpcRequest({
+        jsonrpc: "2.0",
+        id: "bal-1",
+        method: "getBalance",
+        params: ["11111111111111111111111111111111"],
+      }),
+      undefined,
+      ctx,
+    );
+    await flush();
+    assert.equal(slotRes.headers.get("x-blood-edge-cache"), "MISS");
+    assert.equal(balRes.headers.get("x-blood-edge-cache"), "MISS");
+    assert.equal(originCalls, 2);
+    assert.equal(l2MatchCalls, 0, "slot-hot & account-read must NEVER query caches.default on L1 miss");
+    assert.equal(l2PutCalls, 0, "slot-hot & account-read must NEVER write to caches.default");
+    assert.equal(l2Store.size, 0);
+
+    // 11b. immutable (getTransaction, l2MaxAgeSec = 86400) warms L1 and writes L2
     const isolateA = createEdgeHandler({ cache: new EdgeCache(), fetcher, now: () => nowMs });
     const rA = await isolateA.fetch(
-      makeRpcRequest({ jsonrpc: "2.0", id: "iso-a", method: "getSlot", params: [] }),
+      makeRpcRequest({ jsonrpc: "2.0", id: "iso-a", method: "getTransaction", params: ["sig-imm"] }),
       undefined,
       ctx,
     );
     assert.equal(rA.headers.get("x-blood-edge-cache"), "MISS");
-    assert.equal(originCalls, 1);
+    assert.equal(originCalls, 3);
     await flush();
-    assert.equal(l2Store.size, 1, "Isolate A must populate L2 caches.default");
+    assert.equal(l2MatchCalls, 1, "immutable miss checks L2 once");
+    assert.equal(l2PutCalls, 1, "immutable non-null response populates L2");
+    assert.equal(l2Store.size, 1);
 
     // Isolate B starts with empty L1 -> hits L2 (HIT-L2), 0 origin calls, rewrites id, promotes to L1
     const isolateB = createEdgeHandler({ cache: new EdgeCache(), fetcher, now: () => nowMs + 50 });
     const rB1 = await isolateB.fetch(
-      makeRpcRequest({ jsonrpc: "2.0", id: "iso-b-1", method: "getSlot", params: [] }),
+      makeRpcRequest({ jsonrpc: "2.0", id: "iso-b-1", method: "getTransaction", params: ["sig-imm"] }),
     );
     assert.equal(rB1.status, 200);
     assert.equal(rB1.headers.get("x-blood-edge-cache"), "HIT-L2");
     assert.equal(rB1.headers.get("x-blood-origin-ms"), "0.00");
-    assert.equal(originCalls, 1);
+    assert.equal(originCalls, 3);
     assert.equal(((await rB1.json()) as { id: string }).id, "iso-b-1");
 
-    // Second call on Isolate B hits promoted L1 directly
+    // Second call on Isolate B hits promoted L1 directly without hitting L2 again
     const rB2 = await isolateB.fetch(
-      makeRpcRequest({ jsonrpc: "2.0", id: "iso-b-2", method: "getSlot", params: [] }),
+      makeRpcRequest({ jsonrpc: "2.0", id: "iso-b-2", method: "getTransaction", params: ["sig-imm"] }),
     );
     assert.equal(rB2.headers.get("x-blood-edge-cache"), "HIT-L1");
-    assert.equal(originCalls, 1);
+    assert.equal(originCalls, 3);
+    assert.equal(l2MatchCalls, 2);
     assert.equal(((await rB2.json()) as { id: string }).id, "iso-b-2");
   } finally {
     if (previousCaches === undefined) {
@@ -1084,6 +1134,450 @@ test("11. Cold isolate hits L2 caches.default (HIT-L2) with 0 origin calls, rewr
     } else {
       globalRecord.caches = previousCaches;
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 13. HTTP/3 0-RTT GET /v1/* Forwarding, L1 SWR, and Immutable L2 Caching
+// ---------------------------------------------------------------------------
+
+test("13. GET /v1/* routes forward cleanly to /state/v1/* with L1 SWR on hot routes and L2 immutable caching on non-null /v1/tx & /v1/block", async () => {
+  let nowMs = 1_700_000_900_000;
+  const l2Store = new Map<string, Response>();
+  let l2MatchCalls = 0;
+  let l2PutCalls = 0;
+  const globalRecord = globalThis as unknown as {
+    caches?: { default?: { match(k: string): Promise<Response | undefined>; put(k: string, r: Response): Promise<void> } };
+  };
+  const previousCaches = globalRecord.caches;
+
+  globalRecord.caches = {
+    default: {
+      async match(key: string) {
+        l2MatchCalls += 1;
+        const hit = l2Store.get(key);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(key: string, response: Response) {
+        l2PutCalls += 1;
+        l2Store.set(key, response.clone());
+      },
+    },
+  };
+
+  try {
+    const requestedUrls: string[] = [];
+    let slotVersion = 0;
+
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+
+      if (url.includes("/state/v1/slot")) {
+        slotVersion += 1;
+        return jsonOriginResponse({ slot: 380_000_000 + slotVersion });
+      }
+      if (url.includes("/state/v1/tx/pending-null")) {
+        return jsonOriginResponse({ found: false, tx: null });
+      }
+      if (url.includes("/state/v1/tx/missing-404")) {
+        return jsonOriginResponse({ ok: false, error: "transaction not found" }, { status: 404 });
+      }
+      if (url.includes("/state/v1/tx/confirmed-sig")) {
+        return jsonOriginResponse({ found: true, slot: 350_000_001, err: null });
+      }
+      if (url.includes("/state/v1/block/999999999")) {
+        return jsonOriginResponse(null);
+      }
+      if (url.includes("/state/v1/block/350000001")) {
+        return jsonOriginResponse({ found: true, slot: 350_000_001, blockhash: "BlkHash111" });
+      }
+      return jsonOriginResponse({ ok: true, path: new URL(url).pathname });
+    }) as typeof fetch;
+
+    const { ctx, flush } = makeWaitUntilCtx();
+    const handler = createEdgeHandler({ cache: new EdgeCache(), fetcher, now: () => nowMs });
+
+    // 13a. All 6 hot /v1/* endpoints forward to https://node.bloodclient.app/state/v1/* and skip L2
+    for (const ep of [
+      "/v1/slot",
+      "/v1/blockhash",
+      "/v1/fees",
+      "/v1/schedule",
+      "/v1/live",
+      "/v1/overview",
+    ]) {
+      const r1 = await handler.fetch(new Request(`https://rpc.bloodclient.app${ep}`), undefined, ctx);
+      assert.equal(r1.status, 200);
+      assert.equal(r1.headers.get("x-blood-edge-cache"), "MISS");
+
+      const r2 = await handler.fetch(new Request(`https://rpc.bloodclient.app${ep}`), undefined, ctx);
+      assert.equal(r2.status, 200);
+      assert.equal(r2.headers.get("x-blood-edge-cache"), "HIT-L1");
+    }
+    await flush();
+
+    assert.deepEqual(requestedUrls.slice(0, 6), [
+      "https://node.bloodclient.app/state/v1/slot",
+      "https://node.bloodclient.app/state/v1/blockhash",
+      "https://node.bloodclient.app/state/v1/fees",
+      "https://node.bloodclient.app/state/v1/schedule",
+      "https://node.bloodclient.app/state/v1/live",
+      "https://node.bloodclient.app/state/v1/overview",
+    ]);
+    assert.equal(l2MatchCalls, 0, "Hot /v1/* routes must skip L2");
+    assert.equal(l2PutCalls, 0, "Hot /v1/* routes must not write L2");
+
+    // 13b. SWR refresh on /v1/slot past 300 ms fresh window
+    nowMs += 350;
+    const staleSlot = await handler.fetch(new Request("https://rpc.bloodclient.app/v1/slot"), undefined, ctx);
+    assert.equal(staleSlot.headers.get("x-blood-edge-cache"), "STALE-L1");
+    assert.equal(((await staleSlot.json()) as { slot: number }).slot, 380_000_001);
+    await flush();
+
+    nowMs += 10;
+    const freshSlot = await handler.fetch(new Request("https://rpc.bloodclient.app/v1/slot"), undefined, ctx);
+    assert.equal(freshSlot.headers.get("x-blood-edge-cache"), "HIT-L1");
+    assert.equal(((await freshSlot.json()) as { slot: number }).slot, 380_000_002);
+
+    // 13c. Custom ORIGIN_URL base forwarding & query canonicalization
+    const customEnv = { ORIGIN_URL: "https://ams-origin.example/state/rpc" };
+    const q1 = await handler.fetch(
+      new Request("https://rpc.bloodclient.app/v1/fees?b=2&a=1"),
+      customEnv,
+      ctx,
+    );
+    const q2 = await handler.fetch(
+      new Request("https://rpc.bloodclient.app/v1/fees?a=1&b=2"),
+      customEnv,
+      ctx,
+    );
+    assert.equal(q1.headers.get("x-blood-edge-cache"), "MISS");
+    assert.equal(q2.headers.get("x-blood-edge-cache"), "HIT-L1");
+    assert.ok(requestedUrls.includes("https://ams-origin.example/state/v1/fees?b=2&a=1"));
+
+    // 13d. Null / 404 /v1/tx/* and /v1/block/* are NEVER cached in L1 or L2
+    const nullTx1 = await handler.fetch(
+      new Request("https://rpc.bloodclient.app/v1/tx/pending-null"),
+      undefined,
+      ctx,
+    );
+    const nullTx2 = await handler.fetch(
+      new Request("https://rpc.bloodclient.app/v1/tx/pending-null"),
+      undefined,
+      ctx,
+    );
+    assert.equal(nullTx1.headers.get("x-blood-edge-cache"), "MISS");
+    assert.equal(nullTx2.headers.get("x-blood-edge-cache"), "MISS");
+
+    const notFoundTx = await handler.fetch(
+      new Request("https://rpc.bloodclient.app/v1/tx/missing-404"),
+      undefined,
+      ctx,
+    );
+    assert.equal(notFoundTx.status, 404);
+
+    const nullBlk = await handler.fetch(
+      new Request("https://rpc.bloodclient.app/v1/block/999999999"),
+      undefined,
+      ctx,
+    );
+    assert.equal(nullBlk.headers.get("x-blood-edge-cache"), "MISS");
+    await flush();
+    assert.equal(l2PutCalls, 0, "Null/404 /v1/tx and /v1/block must NEVER be stored in L2");
+
+    // 13e. Non-null /v1/tx/:sig & /v1/block/:slot populate L2 and serve HIT-L2 on cold isolate
+    const txOk = await handler.fetch(
+      new Request("https://rpc.bloodclient.app/v1/tx/confirmed-sig"),
+      undefined,
+      ctx,
+    );
+    const blkOk = await handler.fetch(
+      new Request("https://rpc.bloodclient.app/v1/block/350000001"),
+      undefined,
+      ctx,
+    );
+    await flush();
+    assert.equal(txOk.status, 200);
+    assert.equal(blkOk.status, 200);
+    assert.equal(l2PutCalls, 2);
+
+    const originCountBeforeCold = requestedUrls.length;
+    const coldIsolate = createEdgeHandler({ cache: new EdgeCache(), fetcher, now: () => nowMs + 500 });
+    const coldTx = await coldIsolate.fetch(
+      new Request("https://rpc.bloodclient.app/v1/tx/confirmed-sig"),
+    );
+    const coldBlk = await coldIsolate.fetch(
+      new Request("https://rpc.bloodclient.app/v1/block/350000001"),
+    );
+    assert.equal(coldTx.headers.get("x-blood-edge-cache"), "HIT-L2");
+    assert.equal(coldBlk.headers.get("x-blood-edge-cache"), "HIT-L2");
+    assert.equal(requestedUrls.length, originCountBeforeCold, "Cold isolate hits L2 with 0 origin calls");
+    assert.equal(((await coldTx.json()) as { slot: number }).slot, 350_000_001);
+    assert.equal(((await coldBlk.json()) as { blockhash: string }).blockhash, "BlkHash111");
+  } finally {
+    if (previousCaches === undefined) {
+      delete globalRecord.caches;
+    } else {
+      globalRecord.caches = previousCaches;
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. HTTP/3 0-RTT Read-Only GET /rpc?m=...&p=...&id=...
+// ---------------------------------------------------------------------------
+
+test("14. GET /rpc?m=... enforces strict read-only allowlist (405 on writes) and shares L1 cache & singleflight with POST", async () => {
+  let nowMs = 1_700_001_000_000;
+  let originCalls = 0;
+  let releaseGate: (() => void) | null = null;
+  let markStarted: (() => void) | null = null;
+
+  const handler = createEdgeHandler({
+    cache: new EdgeCache(),
+    now: () => nowMs,
+    fetcher: (async (_input: string | URL | Request, init?: RequestInit) => {
+      originCalls += 1;
+      if (markStarted) {
+        const cb = markStarted;
+        markStarted = null;
+        cb();
+      }
+      if (releaseGate) {
+        await new Promise<void>((resolveWait) => {
+          const prev = releaseGate;
+          releaseGate = () => {
+            prev?.();
+            resolveWait();
+          };
+        });
+      }
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { id: unknown; method: string };
+      if (parsed.method === "getBalance") {
+        return jsonOriginResponse({
+          jsonrpc: "2.0",
+          id: parsed.id,
+          result: { context: { slot: 381_000_000 }, value: 9_876_543_210 },
+        });
+      }
+      return jsonOriginResponse({
+        jsonrpc: "2.0",
+        id: parsed.id,
+        result: { value: { blockhash: "SharedSingleflightHash111111111111111111111" } },
+      });
+    }) as typeof fetch,
+  });
+
+  // 14a. Writes and non-allowlisted methods MUST return 405 with Allow: POST and 0 origin calls
+  for (const blockedMethod of [
+    "sendTransaction",
+    "sendBundle",
+    "sendJitoTransaction",
+    "simulateTransaction",
+    "simulateBundle",
+    "requestAirdrop",
+    "sendRawTransaction",
+    "arbitraryUnknownMethod",
+  ]) {
+    const res = await handler.fetch(
+      new Request(`https://rpc.bloodclient.app/rpc?m=${encodeURIComponent(blockedMethod)}&id=99`),
+    );
+    assert.equal(res.status, 405, `${blockedMethod} must return 405 over GET`);
+    assert.equal(res.headers.get("allow"), "POST");
+    assert.equal(res.headers.get("x-blood-edge-cache"), "BYPASS");
+    const body = (await res.json()) as { id: number; error: { code: number } };
+    assert.equal(body.id, 99);
+    assert.equal(body.error.code, -32601);
+  }
+  assert.equal(originCalls, 0);
+
+  // 14b. Malformed p JSON returns 400 with 0 origin calls
+  const badParamsRes = await handler.fetch(
+    new Request("https://rpc.bloodclient.app/rpc?m=getBalance&p=%7Bnot-json&id=bad"),
+  );
+  assert.equal(badParamsRes.status, 400);
+  assert.equal(originCalls, 0);
+
+  // 14c. POST warms L1 -> GET /rpc hits the EXACT SAME L1 entry with id rewriting
+  const postWarm = await handler.fetch(
+    makeRpcRequest({
+      jsonrpc: "2.0",
+      id: "post-1",
+      method: "getBalance",
+      params: ["11111111111111111111111111111111"],
+    }),
+  );
+  assert.equal(postWarm.headers.get("x-blood-edge-cache"), "MISS");
+  assert.equal(originCalls, 1);
+
+  nowMs += 20;
+  const pEncoded = encodeURIComponent(JSON.stringify(["11111111111111111111111111111111"]));
+  const getHit = await handler.fetch(
+    new Request(`https://rpc.bloodclient.app/rpc?m=getBalance&p=${pEncoded}&id=42`),
+  );
+  assert.equal(getHit.status, 200);
+  assert.equal(getHit.headers.get("x-blood-edge-cache"), "HIT-L1");
+  assert.equal(originCalls, 1, "GET /rpc must reuse POST L1 cache entry with 0 new origin calls");
+  const getHitJson = (await getHit.json()) as { id: number; result: { value: number } };
+  assert.equal(getHitJson.id, 42);
+  assert.equal(getHitJson.result.value, 9_876_543_210);
+
+  // 14d. Concurrent GET /rpc and POST coalesce on the exact same singleflight key
+  let startedResolve!: () => void;
+  const startedPromise = new Promise<void>((r) => {
+    startedResolve = r;
+  });
+  markStarted = startedResolve;
+  releaseGate = () => undefined;
+
+  const getFlight = handler.fetch(
+    new Request("https://rpc.bloodclient.app/rpc?m=getLatestBlockhash&p=%5B%5D&id=get-sf"),
+  );
+  const postFlight = handler.fetch(
+    makeRpcRequest({ jsonrpc: "2.0", id: "post-sf", method: "getLatestBlockhash", params: [] }),
+  );
+
+  await startedPromise;
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(originCalls, 2, "Concurrent GET /rpc and POST must coalesce into 1 origin call");
+
+  const unlock = releaseGate as (() => void) | null;
+  releaseGate = null;
+  unlock?.();
+
+  const [sfGetRes, sfPostRes] = await Promise.all([getFlight, postFlight]);
+  assert.equal(originCalls, 2);
+  assert.equal(((await sfGetRes.json()) as { id: string }).id, "get-sf");
+  assert.equal(((await sfPostRes.json()) as { id: string }).id, "post-sf");
+});
+
+// ---------------------------------------------------------------------------
+// 15. Large Payload (>4 KiB / 264 KiB) Fast-Path JSON-RPC id Rewrite
+// ---------------------------------------------------------------------------
+
+test("15. Large 264 KiB getTokenAccountsByOwner payloads rewrite top-level id without full JSON.parse/JSON.stringify", async () => {
+  // Construct realistic ~264 KiB token accounts array containing nested `"id"` keys inside parsed objects.
+  const accounts = Array.from({ length: 1200 }, (_, i) => ({
+    pubkey: `TokenAccount${String(i).padStart(32, "0")}`,
+    account: {
+      lamports: 2_039_280,
+      owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      data: {
+        program: "spl-token",
+        parsed: {
+          info: {
+            id: `nested-token-id-${i}`,
+            mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+            tokenAmount: { amount: String(i * 1_000_000), decimals: 6 },
+          },
+          type: "account",
+        },
+      },
+    },
+  }));
+  const resultJson = JSON.stringify({ context: { slot: 382_000_000 }, value: accounts });
+  assert.ok(resultJson.length > 260_000, `Expected >260 KB payload, got ${resultJson.length}`);
+  assert.ok(resultJson.length > FAST_REWRITE_THRESHOLD_BYTES);
+
+  // Test all 3 real-world key orderings: id second (JS/Node), id first (Rust BTreeMap), id last (Agave/Solana)
+  const variants = [
+    { name: "id-second", body: `{"jsonrpc":"2.0","id":1,"result":${resultJson}}` },
+    { name: "id-first", body: `{"id":1,"jsonrpc":"2.0","result":${resultJson}}` },
+    { name: "id-last", body: `{"jsonrpc":"2.0","result":${resultJson},"id":1}` },
+  ];
+
+  const origParse = JSON.parse;
+  const origStringify = JSON.stringify;
+  let parseCalls = 0;
+  let largeStringifyCalls = 0;
+
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parseCalls += 1;
+    return origParse(...args);
+  }) as typeof JSON.parse;
+
+  JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+    const out = origStringify(...args);
+    if (typeof out === "string" && out.length > 1024) {
+      largeStringifyCalls += 1;
+    }
+    return out;
+  }) as typeof JSON.stringify;
+
+  try {
+    for (const v of variants) {
+      // Identical id -> zero-allocation reference return
+      const same = rewriteJsonRpcIds(v.body, 1, false);
+      assert.equal(same, v.body, `${v.name}: identical id must return original string reference`);
+
+      // Rewrite numeric -> string with quotes/backslash
+      const strId = 'whale-"req"\\42';
+      const rewrittenStr = rewriteJsonRpcIds(v.body, strId, false);
+      assert.equal(parseCalls, 0, `${v.name}: fast rewrite must call JSON.parse 0 times`);
+      assert.equal(largeStringifyCalls, 0, `${v.name}: fast rewrite must not stringify full payload`);
+
+      const parsedStr = origParse(rewrittenStr) as {
+        id: unknown;
+        result: { value: Array<{ account: { data: { parsed: { info: { id: string } } } } }> };
+      };
+      assert.equal(parsedStr.id, strId);
+      assert.equal(parsedStr.result.value[0].account.data.parsed.info.id, "nested-token-id-0");
+      assert.equal(parsedStr.result.value[1199].account.data.parsed.info.id, "nested-token-id-1199");
+
+      // Rewrite string -> null, then -> undefined (delete top-level id)
+      const rewrittenNull = rewriteJsonRpcIds(rewrittenStr, null, false);
+      assert.equal((origParse(rewrittenNull) as { id: unknown }).id, null);
+
+      const rewrittenDeleted = rewriteJsonRpcIds(rewrittenNull, undefined, false);
+      const parsedDeleted = origParse(rewrittenDeleted) as Record<string, unknown>;
+      assert.equal(Object.prototype.hasOwnProperty.call(parsedDeleted, "id"), false);
+      assert.equal(parseCalls, 0, `${v.name}: all fast-path rewrites must avoid JSON.parse`);
+    }
+
+    // End-to-end HIT-L1 on a 264 KiB getTokenAccountsByOwner payload: 0 full-body parse/stringify
+    const whaleBody = variants[2].body;
+    const handler = createEdgeHandler({
+      cache: new EdgeCache(),
+      now: () => 1_700_001_100_000,
+      fetcher: (async () =>
+        new Response(whaleBody, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch,
+    });
+
+    const reqPayload = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "getTokenAccountsByOwner",
+      params: ["WhaleOwner111111111111111111111111111111111"],
+    };
+    const missRes = await handler.fetch(makeRpcRequest(reqPayload));
+    assert.equal(missRes.headers.get("x-blood-edge-cache"), "MISS");
+    assert.equal(largeStringifyCalls, 0, "MISS must never full-stringify 264 KiB payload");
+
+    // Reset parse counter before HIT-L1 (only the small request body is parsed by classifyRpcRequest)
+    parseCalls = 0;
+    largeStringifyCalls = 0;
+    const hitRes = await handler.fetch(
+      makeRpcRequest({ ...reqPayload, id: "whale-hit-77" }),
+    );
+    assert.equal(hitRes.headers.get("x-blood-edge-cache"), "HIT-L1");
+    assert.equal(parseCalls, 1, "HIT-L1 must parse ONLY the tiny request body, never the 264 KiB response");
+    assert.equal(largeStringifyCalls, 0, "HIT-L1 must never stringify the 264 KiB response");
+    const hitBody = await hitRes.text();
+    assert.equal((origParse(hitBody) as { id: string }).id, "whale-hit-77");
+
+    // Unusual shape fallback: large object with NO top-level id falls back safely to JSON.parse
+    const noIdBody = `{"jsonrpc":"2.0","result":${resultJson}}`;
+    parseCalls = 0;
+    const addedId = rewriteJsonRpcIds(noIdBody, "injected-id", false);
+    assert.equal(parseCalls, 1, "Missing top-level id falls back safely to JSON.parse");
+    assert.equal((origParse(addedId) as { id: string }).id, "injected-id");
+  } finally {
+    JSON.parse = origParse;
+    JSON.stringify = origStringify;
   }
 });
 

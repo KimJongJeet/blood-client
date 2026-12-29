@@ -61,9 +61,9 @@ export const STEP = 20;
 
 // quic and courier
 export const DATAGRAM = 1200;
-export const FLYING_MAX = 10;
-export const FLIGHTS_MAX = 64;
-export const AT_ONCE = 16;
+export const FLYING_MAX = 64;
+export const FLIGHTS_MAX = 128;
+export const AT_ONCE = 32;
 export const TALK_MAX = 16384;
 export const OPENING_NS = 2_000_000_000;
 export const PROBES_MAX = 5;
@@ -73,10 +73,10 @@ export const LEADS_NS = 2_000_000_000;
 export const AWAKE_NS = 60_000_000_000;
 export const ERRANDS_MAX = 2048;
 export const RECENT_LEADERS_MAX = 4;
-export const UPCOMING_MAX = 4;
-export const FANOUT_MAX = 2;
+export const UPCOMING_MAX = 6;
+export const FANOUT_MAX = 3;
 export const LANDED_MAX = 4096;
-export const VISITS_MAX = 48;
+export const VISITS_MAX = 64;
 export const HANDED_MAX = 10_000;
 export const SHUT_NS = 600_000_000_000;
 export const SHUT_MAX = 2048;

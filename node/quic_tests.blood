@@ -529,3 +529,26 @@ test "whatever is in a packet, reading it ends" (seed: u64) {
     }
     assert ended > 10 && ended < 60
 }
+
+test "QUIC congestion uncap and tightened PTO constants allow burst flights past legacy cap of 10" {
+    assert FLYING_MAX == 64 && FLIGHTS_MAX == 128 && AT_ONCE == 32
+    assert WORK_NS == 3_000_000 && HOLD_NS == 5_000_000
+    let host = identity(2)
+    let l = call_to(host)
+    // Peer allows 64 unidirectional streams (0x4040), 1232 bytes per stream, and 1 MiB connection data.
+    let big_allows: [u8; 14] = b"\x04\x04\x80\x10\x00\x00\x07\x02\x44\xd0\x09\x02\x40\x40"
+    let b = Booth.new(2, own_certificate(host), big_allows, false)
+    let road = Road.new([])
+    road.run(mut l, mut b, 0, 100_000_000)
+    assert l.state == .Open && l.confirmed && l.allowance().0 == 64
+
+    // Queue 24 parcels of 1000 bytes each: a single speak() burst sends > 20 datagrams simultaneously (past legacy FLYING_MAX = 10).
+    for i in 0u8..24 { let _ = l.give(parcel(1000, i)) }
+    let burst: Vec<Letter> = []
+    l.speak(100_000_000, mut burst)
+    assert burst.len() >= 20 && burst.len() <= AT_ONCE
+    for letter in burst { road.send(true, 100_000_000, letter.body) }
+    road.run(mut l, mut b, 101_000_000, 250_000_000)
+    assert b.parcels.len() == 24
+    for i in 0u64..24 { assert l.has_arrived(i) && b.whole[i] }
+}

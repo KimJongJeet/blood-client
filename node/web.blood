@@ -1,5 +1,5 @@
 /// Non-blocking HTTP/1.1 server for JSON feeds, transaction intake, WebSocket upgrades, `/pipe`, and `/tap`.
-/// Supports safe HTTP/1.1 keep-alive (5s idle timeout, max 100 requests per connection) without blocking the event loop.
+/// Supports safe HTTP/1.1 keep-alive (120s idle timeout, max 100,000 requests per connection) without blocking the event loop.
 namespace bloodclient
 
 /// The pages as they were last rendered. The one of a single coin is made when somebody asks for it.
@@ -54,15 +54,15 @@ pub fn Desk.new() -> Desk {
     }
 }
 
-/// How a connection goes on: it stays, it is over, it becomes the pipe, it upgrades to WebSocket, or it becomes a raw block tap.
+/// How a connection goes on: it stays, it is over, it becomes the pipe, it upgrades to WebSocket, or it becomes a raw block tap (v1 or opt-in v2 early).
 @derive(Copy, Eq)
-priv enum Way { Stay, Over, Pipe, Ws, Tap }
+priv enum Way { Stay, Over, Pipe, Ws, Tap, TapEarly }
 
 pub const LISTENER: u64 = 1
 pub const GOSSIP: u64 = 2
 pub const REPAIR: u64 = 3
 pub const COURIER: u64 = 4
-priv const FIRST_CALLER: u64 = 16
+pub const FIRST_CALLER: u64 = 16
 
 /// Maximum HTTP header block size before `\r\n\r\n`, including reverse-proxy headers (`X-Forwarded-*`).
 priv const HEADER_MAX: u64 = 16_384
@@ -73,10 +73,10 @@ priv const RPC_SEED_MAX: u64 = 4_194_304
 priv const REQUEST_MAX: u64 = HEADER_MAX + RPC_SEED_MAX + 16
 priv const CALLERS_MAX: u64 = 2048
 priv const CALLER_NS: u64 = 30_000_000_000
-/// Idle timeout for a keep-alive HTTP/1.1 connection between requests (5 seconds).
-priv const KEEP_ALIVE_IDLE_NS: u64 = 5_000_000_000
+/// Idle timeout for a keep-alive HTTP/1.1 connection between requests (120 seconds, avoiding loopback pool teardown).
+priv const KEEP_ALIVE_IDLE_NS: u64 = 120_000_000_000
 /// Maximum requests served over one keep-alive HTTP/1.1 connection before closing cleanly.
-priv const KEEP_ALIVE_MAX_REQS: u64 = 100
+priv const KEEP_ALIVE_MAX_REQS: u64 = 100_000
 /// Maximum pipelined requests processed on one connection in a single event-loop turn.
 priv const PIPELINE_SLICE_MAX: u64 = 8
 /// How much of what the program at the other end of the pipe says is read in one go, and how often in a row.
@@ -326,7 +326,7 @@ priv fn page_with_conn(status: str, body: [u8], keep_alive: bool) -> std.bytes.B
     let out = std.bytes.Bytes.with_capacity(288 + body.len())
     out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
     if keep_alive {
-        out.push_str("Cache-Control: public, max-age=1\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=100\r\n\r\n")
+        out.push_str("Cache-Control: public, max-age=1\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\nKeep-Alive: timeout=120, max=100000\r\n\r\n")
     } else {
         out.push_str("Cache-Control: public, max-age=1\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
     }
@@ -415,7 +415,11 @@ pub fn Desk.serve(mut d: Desk, mut poll: std.sys.Poller, token: u64, pages: Page
             return
         }
         if way == .Tap {
-            d.start_tap(fd, mut poll, mut l.tap)
+            d.start_tap(fd, false, mut poll, mut l.tap)
+            return
+        }
+        if way == .TapEarly {
+            d.start_tap(fd, true, mut poll, mut l.tap)
             return
         }
         if way == .Stay && !caller.outbox.is_empty() { way = send_out(fd, mut caller, mut poll, now) }
@@ -480,7 +484,7 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
                 caller.inbox.consume(size)
                 return .Stay
             }
-            return .Tap
+            return if is_tap_early_request(request) { .TapEarly } else { .Tap }
         }
         if parse_ws_upgrade(request) is .Some(_) {
             if ws_full {
@@ -697,17 +701,27 @@ priv fn Desk.hang_up(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe) needs {
     n.stop()
 }
 
+/// Synchronizes total and opt-in `?early=1` tap reader counts into `tap`.
+priv fn Desk.sync_tap_counts(d: Desk, mut tap: Tap) {
+    let early: u64 = 0
+    for fd in d.tap_clients.keys() {
+        if d.tap_clients.get_view(fd) is .Some(c) && c.early { early += 1 }
+    }
+    tap.sync_clients(d.tap_clients.len(), early)
+}
+
 /// Promotes an authorized `GET /tap` connection into a non-blocking read-only raw block tap reader.
-priv fn Desk.start_tap(mut d: Desk, fd: i32, mut poll: std.sys.Poller, mut tap: Tap) needs { std.sys.Net, std.sys.Poll } {
-    let client = TapClient.new()
+/// Only `GET /tap?early=1` connections opt into BTAP v2 `EARLY_SLOT` / `EARLY_BATCH` frames.
+priv fn Desk.start_tap(mut d: Desk, fd: i32, early: bool, mut poll: std.sys.Poller, mut tap: Tap) needs { std.sys.Net, std.sys.Poll } {
+    let client = TapClient.new(early)
     if !flush_tap(fd, mut client, mut poll) {
         tap.evicted += 1
         close_tap_fd(fd, mut poll)
-        tap.sync_clients(d.tap_clients.len())
+        d.sync_tap_counts(mut tap)
         return
     }
     d.tap_clients.insert(fd, move client)
-    tap.sync_clients(d.tap_clients.len())
+    d.sync_tap_counts(mut tap)
 }
 
 /// Handles poll events on a connected `/tap` reader: detects peer close/errors and drains queued frames.
@@ -728,37 +742,47 @@ priv fn Desk.serve_tap(mut d: Desk, fd: i32, mut poll: std.sys.Poller, mut tap: 
     let _ = std.os.into_raw(move f)
     if !alive {
         close_tap_fd(fd, mut poll)
-        tap.sync_clients(d.tap_clients.len())
+        d.sync_tap_counts(mut tap)
         return
     }
     let write_ok = flush_tap(fd, mut client, mut poll)
     if !write_ok || client.is_full() {
         tap.evicted += 1
         close_tap_fd(fd, mut poll)
-        tap.sync_clients(d.tap_clients.len())
+        d.sync_tap_counts(mut tap)
         return
     }
     d.tap_clients.insert(fd, move client)
-    tap.sync_clients(d.tap_clients.len())
+    d.sync_tap_counts(mut tap)
 }
 
-/// Fans out confirmed `BTAP` frames to all connected `/tap` readers and flushes them non-blockingly.
+/// Fans out confirmed `BTAP` v1 frames to all `/tap` readers and opt-in `BTAP` v2 early frames
+/// (`EARLY_SLOT` / `EARLY_BATCH`) strictly to `GET /tap?early=1` readers, flushing non-blockingly.
 /// Any reader whose bounded 64 MB outbox overflows or whose socket errors is cleanly disconnected
 /// without affecting `bloodclient` or `svm`'s primary `/pipe`.
 pub fn Desk.tell_tap(mut d: Desk, mut tap: Tap, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     let frames = std.mem.take(mut tap.ready)
+    let early_frames = std.mem.take(mut tap.early_ready)
     if d.tap_clients.is_empty() {
-        tap.sync_clients(0)
+        tap.sync_clients(0, 0)
         return
     }
     let fds = d.tap_clients.keys()
     if fds.len() == 1 {
         let fd = fds[0]
         if d.tap_clients.remove(fd) is .Some(client) {
-            let ok = for frame in move frames {
-                if !client.push(move frame) { break false }
-            } else { true }
-            if ok { ok = flush_tap(fd, mut client, mut poll) }
+            let ok = true
+            if client.early {
+                ok = for frame in move early_frames {
+                    if !client.push(move frame) { break false }
+                } else { true }
+            }
+            if ok {
+                ok = for frame in move frames {
+                    if !client.push(move frame) { break false }
+                } else { true }
+            }
+            if ok && !client.queue.is_empty() { ok = flush_tap(fd, mut client, mut poll) }
             if ok && !client.is_full() {
                 d.tap_clients.insert(fd, move client)
             } else {
@@ -769,10 +793,18 @@ pub fn Desk.tell_tap(mut d: Desk, mut tap: Tap, mut poll: std.sys.Poller) needs 
     } else {
         for fd in fds {
             let .Some(client) = d.tap_clients.remove(fd) else { continue }
-            let ok = for frame in frames {
-                if !client.push(std.bytes.Bytes.from_vec(frame.view_of().to_vec())) { break false }
-            } else { true }
-            if ok { ok = flush_tap(fd, mut client, mut poll) }
+            let ok = true
+            if client.early {
+                ok = for frame in early_frames {
+                    if !client.push(std.bytes.Bytes.from_vec(frame.view_of().to_vec())) { break false }
+                } else { true }
+            }
+            if ok {
+                ok = for frame in frames {
+                    if !client.push(std.bytes.Bytes.from_vec(frame.view_of().to_vec())) { break false }
+                } else { true }
+            }
+            if ok && !client.queue.is_empty() { ok = flush_tap(fd, mut client, mut poll) }
             if ok && !client.is_full() {
                 d.tap_clients.insert(fd, move client)
             } else {
@@ -781,7 +813,7 @@ pub fn Desk.tell_tap(mut d: Desk, mut tap: Tap, mut poll: std.sys.Poller) needs 
             }
         }
     }
-    tap.sync_clients(d.tap_clients.len())
+    d.sync_tap_counts(mut tap)
 }
 
 /// Flushes queued tap frames non-blockingly (up to `TAP_FLUSH_SLICE` bytes per turn)
@@ -1022,7 +1054,7 @@ pub fn Desk.notify_blocks(mut d: Desk, mut l: Ledger, mut poll: std.sys.Poller) 
     if sig_changed { d.sync_watch_seals(mut l.courier) }
 }
 
-/// Hangs up on callers that take too long (5s idle for keep-alive, 30s active), pings active WebSocket clients, and drops idle ones.
+/// Hangs up on callers that take too long (120s idle for keep-alive, 30s active), pings active WebSocket clients, and drops idle ones.
 pub fn Desk.sweep(mut d: Desk, mut poll: std.sys.Poller, mut courier: Courier, now: Now) needs { std.sys.Net, std.sys.Poll } {
     for fd in d.callers.keys() {
         let .Some(caller) = d.callers.get_view(fd) else { continue }

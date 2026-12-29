@@ -1,17 +1,21 @@
 use crate::db::StateDb;
 use crate::events::{
-    AccountEncoding, LogsFilter, MemcmpFilter, ProgramSubFilter, SubscriptionHub,
+    AccountEncoding, Commitment, LogsFilter, MemcmpFilter, ProgramSubFilter, SubscriptionHub,
 };
+use crate::rpc::RpcEngine;
 use crate::types::{decode_pubkey, decode_signature};
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use base64::Engine as _;
+use futures_util::future::join_all;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, Semaphore};
 use tracing::{debug, warn};
 
 /// Maximum inbound WebSocket frame / message size (64 KiB) for DoS protection.
@@ -22,6 +26,10 @@ pub const MAX_WS_BATCH_SIZE: usize = 16;
 pub const MAX_PROGRAM_FILTERS: usize = 8;
 /// Maximum decoded byte length allowed in a single `memcmp` filter.
 pub const MAX_MEMCMP_BYTES: usize = 128;
+/// Maximum concurrent in-flight unary JSON-RPC calls per WebSocket connection.
+const MAX_WS_CONCURRENT_RPC: usize = 16;
+/// Bounded per-socket outbound channel capacity for async unary RPC replies.
+const WS_RPC_REPLY_CHANNEL_CAPACITY: usize = 64;
 /// Pre-decode character cap for `memcmp.bytes` (128 bytes in base58 <= 177 chars, base64 <= 172 chars).
 const MAX_MEMCMP_ENCODED_LEN: usize = 256;
 /// Keep-alive Ping heartbeat cadence.
@@ -30,6 +38,8 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 /// Stays well below JS `Number.MAX_SAFE_INTEGER` (2^53 - 1) while avoiding collision
 /// with sequential `SubscriptionHub` IDs starting at 1.
 const IMMEDIATE_SIG_SUB_ID_START: u64 = 1_000_000_000_000;
+/// Synthetic subscription ID range for `bloodStateSubscribe` stream subscriptions.
+const BLOOD_STATE_SUB_ID_START: u64 = 2_000_000_000_000;
 
 const RPC_ERR_PARSE: i64 = -32700;
 const RPC_ERR_INVALID_REQUEST: i64 = -32600;
@@ -39,6 +49,7 @@ const RPC_ERR_INTERNAL: i64 = -32603;
 const RPC_ERR_SUB_LIMIT: i64 = -32005;
 
 static NEXT_IMMEDIATE_SIG_SUB_ID: AtomicU64 = AtomicU64::new(IMMEDIATE_SIG_SUB_ID_START);
+static NEXT_BLOOD_STATE_SUB_ID: AtomicU64 = AtomicU64::new(BLOOD_STATE_SUB_ID_START);
 
 /// RAII drop guard guaranteeing `SubscriptionHub::unregister_client` runs on disconnect,
 /// task cancellation, error, or panic so zero subscriptions ever leak.
@@ -54,19 +65,29 @@ impl Drop for ClientGuard {
     }
 }
 
-/// Upgrades an HTTP connection into a Solana-compatible JSON-RPC 2.0 WebSocket stream
-/// supporting all 12 standard subscribe/unsubscribe methods backed by `SubscriptionHub` and `StateDb`.
+/// Upgrades an HTTP connection into a full-duplex multiplexed Solana JSON-RPC 2.0 WebSocket
+/// stream supporting all 12 standard subscribe/unsubscribe methods, `bloodStateSubscribe` /
+/// `bloodStateUnsubscribe`, `Commitment::Processed` shred-level pushes, AND non-blocking
+/// unary JSON-RPC dispatch for all 35 RPC methods over the same persistent socket.
 pub async fn handle_ws_upgrade(
     ws: WebSocketUpgrade,
     hub: Arc<SubscriptionHub>,
     db: Arc<StateDb>,
+    rpc: Arc<RpcEngine>,
+    client_ip: IpAddr,
 ) -> Response {
     ws.max_frame_size(MAX_WS_FRAME_BYTES)
         .max_message_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, hub, db))
+        .on_upgrade(move |socket| handle_socket(socket, hub, db, rpc, client_ip))
 }
 
-async fn handle_socket(mut socket: WebSocket, hub: Arc<SubscriptionHub>, db: Arc<StateDb>) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    hub: Arc<SubscriptionHub>,
+    db: Arc<StateDb>,
+    rpc: Arc<RpcEngine>,
+    client_ip: IpAddr,
+) {
     let Some((client_id, rx)) = hub.register_client() else {
         warn!("rejecting websocket connection: subscription hub client capacity reached");
         let _ = socket
@@ -82,9 +103,29 @@ async fn handle_socket(mut socket: WebSocket, hub: Arc<SubscriptionHub>, db: Arc
         hub: Arc::clone(&hub),
         client_id,
     };
-    debug!(client_id, "registered websocket client");
+    debug!(client_id, %client_ip, "registered websocket client");
 
-    run_ws_loop(socket, client_id, rx, hub, db).await;
+    run_ws_loop(socket, client_id, rx, hub, db, rpc, client_ip).await;
+}
+
+async fn recv_blood_state(
+    rx_opt: &mut Option<broadcast::Receiver<Arc<String>>>,
+) -> Result<Arc<String>, broadcast::error::RecvError> {
+    match rx_opt {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn build_blood_state_notification(sub_id: u64, state_json: &str) -> String {
+    let mut out = String::with_capacity(state_json.len() + 96);
+    out.push_str(r#"{"jsonrpc":"2.0","method":"bloodStateNotification","params":{"result":"#);
+    out.push_str(state_json);
+    out.push_str(r#","subscription":"#);
+    let mut ibuf = itoa::Buffer::new();
+    out.push_str(ibuf.format(sub_id));
+    out.push_str("}}");
+    out
 }
 
 async fn run_ws_loop(
@@ -93,12 +134,19 @@ async fn run_ws_loop(
     mut rx: mpsc::Receiver<String>,
     hub: Arc<SubscriptionHub>,
     db: Arc<StateDb>,
+    rpc: Arc<RpcEngine>,
+    client_ip: IpAddr,
 ) {
     let mut heartbeat = tokio::time::interval(WS_PING_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate first tick so the first keep-alive Ping fires after 20 seconds.
     heartbeat.tick().await;
     let mut awaiting_pong = false;
+
+    let (rpc_tx, mut rpc_rx) = mpsc::channel::<String>(WS_RPC_REPLY_CHANNEL_CAPACITY);
+    let rpc_sem = Arc::new(Semaphore::new(MAX_WS_CONCURRENT_RPC));
+    let mut blood_state_subs: HashSet<u64> = HashSet::new();
+    let mut blood_state_rx: Option<broadcast::Receiver<Arc<String>>> = None;
 
     loop {
         tokio::select! {
@@ -117,6 +165,31 @@ async fn run_ws_loop(
                             })))
                             .await;
                         break;
+                    }
+                }
+            }
+            maybe_rpc_reply = rpc_rx.recv() => {
+                if let Some(payload) = maybe_rpc_reply {
+                    if socket.send(Message::Text(payload)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            state_res = recv_blood_state(&mut blood_state_rx), if !blood_state_subs.is_empty() => {
+                match state_res {
+                    Ok(state_json) => {
+                        for &sub_id in &blood_state_subs {
+                            let frame = build_blood_state_notification(sub_id, &state_json);
+                            if socket.send(Message::Text(frame)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Skip lagged frames smoothly without dropping the live socket.
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        blood_state_rx = None;
                     }
                 }
             }
@@ -139,7 +212,19 @@ async fn run_ws_loop(
             maybe_inbound = socket.recv() => {
                 match maybe_inbound {
                     Some(Ok(Message::Text(txt))) => {
-                        let frames = dispatch_ws_text(&txt, client_id, &hub, &db).await;
+                        let frames = dispatch_ws_text(
+                            &txt,
+                            client_id,
+                            client_ip,
+                            &hub,
+                            &db,
+                            &rpc,
+                            &rpc_tx,
+                            &rpc_sem,
+                            &mut blood_state_subs,
+                            &mut blood_state_rx,
+                        )
+                        .await;
                         for frame in frames {
                             if socket.send(Message::Text(frame)).await.is_err() {
                                 return;
@@ -177,11 +262,11 @@ async fn run_ws_loop(
 }
 
 // ---------------------------------------------------------------------------
-// JSON-RPC 2.0 Parsing & Dispatch
+// JSON-RPC 2.0 Parsing & Multiplexed Dispatch
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RpcFailure {
+pub(crate) struct RpcFailure {
     code: i64,
     message: String,
 }
@@ -212,30 +297,60 @@ impl RpcFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParsedWsMethod {
-    SlotSubscribe,
+    SlotSubscribe {
+        commitment: Commitment,
+    },
     SlotUnsubscribe(u64),
     BlockSubscribe {
         mentions: Option<[u8; 32]>,
+        commitment: Commitment,
     },
     BlockUnsubscribe(u64),
     SignatureSubscribe {
         signature: [u8; 64],
+        commitment: Commitment,
     },
     SignatureUnsubscribe(u64),
     AccountSubscribe {
         pubkey: [u8; 32],
         encoding: AccountEncoding,
+        commitment: Commitment,
     },
     AccountUnsubscribe(u64),
     LogsSubscribe {
         filter: LogsFilter,
+        commitment: Commitment,
     },
     LogsUnsubscribe(u64),
     ProgramSubscribe {
         program_id: [u8; 32],
         filter: ProgramSubFilter,
+        commitment: Commitment,
     },
     ProgramUnsubscribe(u64),
+    BloodStateSubscribe,
+    BloodStateUnsubscribe(u64),
+}
+
+#[inline]
+fn is_ws_subscription_method(method: &str) -> bool {
+    matches!(
+        method,
+        "slotSubscribe"
+            | "slotUnsubscribe"
+            | "blockSubscribe"
+            | "blockUnsubscribe"
+            | "signatureSubscribe"
+            | "signatureUnsubscribe"
+            | "accountSubscribe"
+            | "accountUnsubscribe"
+            | "logsSubscribe"
+            | "logsUnsubscribe"
+            | "programSubscribe"
+            | "programUnsubscribe"
+            | "bloodStateSubscribe"
+            | "bloodStateUnsubscribe"
+    )
 }
 
 fn rpc_result(id: Value, result: Value) -> Value {
@@ -283,17 +398,35 @@ fn build_signature_notification(sub_id: u64, slot: u64, err: Option<String>) -> 
     .to_string()
 }
 
+enum ClassifiedItem {
+    ImmediateReply(String),
+    UnaryRpc {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+}
+
 /// Parses and dispatches a single JSON-RPC 2.0 WebSocket text frame (either a single
 /// request object or a batch array of up to `MAX_WS_BATCH_SIZE` requests).
 ///
-/// Returns the outbound WebSocket text frames in exact wire order: the JSON-RPC reply
-/// first, followed by any immediate notifications (e.g. `signatureNotification` for a
-/// transaction already present in `StateDb`).
+/// Subscription calls execute inline and return immediate outbound frames (reply first,
+/// followed by any immediate notifications such as already-confirmed `signatureNotification`
+/// or `bloodStateNotification` snapshot). Non-subscription unary JSON-RPC calls are spawned
+/// asynchronously onto `rpc.execute_ws_item(...)` bounded by `rpc_sem` (16 permits) and send
+/// their reply over `rpc_tx` with zero head-of-line blocking on live subscriptions.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_ws_text(
     txt: &str,
     client_id: u64,
+    client_ip: IpAddr,
     hub: &Arc<SubscriptionHub>,
     db: &Arc<StateDb>,
+    rpc: &Arc<RpcEngine>,
+    rpc_tx: &mpsc::Sender<String>,
+    rpc_sem: &Arc<Semaphore>,
+    blood_state_subs: &mut HashSet<u64>,
+    blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
 ) -> Vec<String> {
     if txt.len() > MAX_WS_FRAME_BYTES {
         return vec![rpc_error(
@@ -314,12 +447,37 @@ async fn dispatch_ws_text(
     match parsed {
         Value::Object(obj) => {
             let mut immediate_notifications = Vec::new();
-            let reply =
-                dispatch_single_object(obj, client_id, hub, db, &mut immediate_notifications).await;
-            let mut frames = Vec::with_capacity(1 + immediate_notifications.len());
-            frames.push(reply.to_string());
-            frames.extend(immediate_notifications);
-            frames
+            match classify_and_run_object(
+                obj,
+                client_id,
+                hub,
+                db,
+                &mut immediate_notifications,
+                blood_state_subs,
+                blood_state_rx,
+            )
+            .await
+            {
+                ClassifiedItem::ImmediateReply(reply) => {
+                    let mut frames = Vec::with_capacity(1 + immediate_notifications.len());
+                    frames.push(reply);
+                    frames.extend(immediate_notifications);
+                    frames
+                }
+                ClassifiedItem::UnaryRpc { id, method, params } => {
+                    let rpc_clone = Arc::clone(rpc);
+                    let tx_clone = rpc_tx.clone();
+                    let sem_clone = Arc::clone(rpc_sem);
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem_clone.acquire_owned().await else {
+                            return;
+                        };
+                        let reply = rpc_clone.execute_ws_item(client_ip, id, method, params).await;
+                        let _ = tx_clone.send(reply).await;
+                    });
+                    Vec::new()
+                }
+            }
         }
         Value::Array(items) => {
             if items.is_empty() {
@@ -339,35 +497,89 @@ async fn dispatch_ws_text(
                 .to_string()];
             }
 
-            let mut replies = Vec::with_capacity(items.len());
+            let mut replies: Vec<Option<String>> = vec![None; items.len()];
+            let mut unary_jobs: Vec<(usize, Value, String, Value)> = Vec::new();
             let mut immediate_notifications = Vec::new();
-            for item in items {
+
+            for (idx, item) in items.into_iter().enumerate() {
                 match item {
                     Value::Object(obj) => {
-                        let reply = dispatch_single_object(
+                        match classify_and_run_object(
                             obj,
                             client_id,
                             hub,
                             db,
                             &mut immediate_notifications,
+                            blood_state_subs,
+                            blood_state_rx,
                         )
-                        .await;
-                        replies.push(reply);
+                        .await
+                        {
+                            ClassifiedItem::ImmediateReply(reply) => {
+                                replies[idx] = Some(reply);
+                            }
+                            ClassifiedItem::UnaryRpc { id, method, params } => {
+                                unary_jobs.push((idx, id, method, params));
+                            }
+                        }
                     }
                     _ => {
-                        replies.push(rpc_error(
-                            Value::Null,
-                            RPC_ERR_INVALID_REQUEST,
-                            "Invalid Request: batch element must be an object",
-                        ));
+                        replies[idx] = Some(
+                            rpc_error(
+                                Value::Null,
+                                RPC_ERR_INVALID_REQUEST,
+                                "Invalid Request: batch element must be an object",
+                            )
+                            .to_string(),
+                        );
                     }
                 }
             }
 
-            let mut frames = Vec::with_capacity(1 + immediate_notifications.len());
-            frames.push(Value::Array(replies).to_string());
-            frames.extend(immediate_notifications);
-            frames
+            if unary_jobs.is_empty() {
+                let mut frames = Vec::with_capacity(1 + immediate_notifications.len());
+                frames.push(assemble_json_array_strings(
+                    replies.into_iter().map(|r| r.unwrap_or_else(|| "null".to_string())),
+                ));
+                frames.extend(immediate_notifications);
+                frames
+            } else {
+                let rpc_clone = Arc::clone(rpc);
+                let tx_clone = rpc_tx.clone();
+                let sem_clone = Arc::clone(rpc_sem);
+                tokio::spawn(async move {
+                    let Ok(_permit) = sem_clone.acquire_owned().await else {
+                        return;
+                    };
+                    let results = join_all(unary_jobs.into_iter().map(
+                        |(idx, id, method, params)| {
+                            let rpc_ref = Arc::clone(&rpc_clone);
+                            async move {
+                                let out = rpc_ref
+                                    .execute_ws_item(client_ip, id, method, params)
+                                    .await;
+                                (idx, out)
+                            }
+                        },
+                    ))
+                    .await;
+                    for (idx, out) in results {
+                        replies[idx] = Some(out);
+                    }
+                    let batch_frame = assemble_json_array_strings(
+                        replies.into_iter().map(|r| r.unwrap_or_else(|| "null".to_string())),
+                    );
+                    if tx_clone.send(batch_frame).await.is_err() {
+                        return;
+                    }
+                    for notif in immediate_notifications {
+                        if tx_clone.send(notif).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                Vec::new()
+            }
         }
         _ => vec![rpc_error(
             Value::Null,
@@ -378,62 +590,125 @@ async fn dispatch_ws_text(
     }
 }
 
-async fn dispatch_single_object(
+fn assemble_json_array_strings(items: impl IntoIterator<Item = String>) -> String {
+    let mut out = String::from("[");
+    let mut first = true;
+    for item in items {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&item);
+    }
+    out.push(']');
+    out
+}
+
+async fn classify_and_run_object(
     mut obj: Map<String, Value>,
     client_id: u64,
     hub: &Arc<SubscriptionHub>,
     db: &Arc<StateDb>,
     immediate_notifications: &mut Vec<String>,
-) -> Value {
+    blood_state_subs: &mut HashSet<u64>,
+    blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
+) -> ClassifiedItem {
     let id = match obj.remove("id") {
         None => Value::Null,
         Some(v @ (Value::Null | Value::Number(_) | Value::String(_))) => v,
         Some(_) => {
-            return rpc_error(
-                Value::Null,
-                RPC_ERR_INVALID_REQUEST,
-                "Invalid Request: id must be a string, number, or null",
+            return ClassifiedItem::ImmediateReply(
+                rpc_error(
+                    Value::Null,
+                    RPC_ERR_INVALID_REQUEST,
+                    "Invalid Request: id must be a string, number, or null",
+                )
+                .to_string(),
             );
         }
     };
 
     let version_ok = matches!(obj.get("jsonrpc"), Some(Value::String(v)) if v == "2.0");
     if !version_ok {
-        return rpc_error(
-            id,
-            RPC_ERR_INVALID_REQUEST,
-            "Invalid Request: jsonrpc must be \"2.0\"",
+        return ClassifiedItem::ImmediateReply(
+            rpc_error(
+                id,
+                RPC_ERR_INVALID_REQUEST,
+                "Invalid Request: jsonrpc must be \"2.0\"",
+            )
+            .to_string(),
         );
     }
 
     let method = match obj.remove("method") {
         Some(Value::String(m)) if !m.is_empty() => m,
         _ => {
-            return rpc_error(
-                id,
-                RPC_ERR_INVALID_REQUEST,
-                "Invalid Request: method must be a non-empty string",
+            return ClassifiedItem::ImmediateReply(
+                rpc_error(
+                    id,
+                    RPC_ERR_INVALID_REQUEST,
+                    "Invalid Request: method must be a non-empty string",
+                )
+                .to_string(),
             );
         }
     };
 
-    let params: Vec<Value> = match obj.remove("params") {
+    let raw_params = obj.remove("params");
+
+    if !is_ws_subscription_method(&method) {
+        // Unary JSON-RPC method: supports BOTH `Array` and `Object` params (e.g. DAS `getAsset` / `getPriorityFeeEstimate`).
+        let params = match raw_params {
+            None | Some(Value::Null) => Value::Array(Vec::new()),
+            Some(v @ Value::Array(_)) | Some(v @ Value::Object(_)) => v,
+            Some(_) => {
+                return ClassifiedItem::ImmediateReply(
+                    rpc_error(
+                        id,
+                        RPC_ERR_INVALID_PARAMS,
+                        "Invalid params: expected array or object",
+                    )
+                    .to_string(),
+                );
+            }
+        };
+        return ClassifiedItem::UnaryRpc { id, method, params };
+    }
+
+    let params: Vec<Value> = match raw_params {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(arr)) => arr,
         Some(_) => {
-            return rpc_error(id, RPC_ERR_INVALID_PARAMS, "Invalid params: expected array");
+            return ClassifiedItem::ImmediateReply(
+                rpc_error(id, RPC_ERR_INVALID_PARAMS, "Invalid params: expected array").to_string(),
+            );
         }
     };
 
     let parsed = match parse_ws_method(&method, &params) {
         Ok(m) => m,
-        Err(err) => return rpc_error(id, err.code, err.message),
+        Err(err) => {
+            return ClassifiedItem::ImmediateReply(
+                rpc_error(id, err.code, err.message).to_string(),
+            );
+        }
     };
 
-    match execute_ws_method(parsed, client_id, hub, db, immediate_notifications).await {
+    let reply_val = match execute_ws_method(
+        parsed,
+        client_id,
+        hub,
+        db,
+        immediate_notifications,
+        blood_state_subs,
+        blood_state_rx,
+    )
+    .await
+    {
         Ok(result) => rpc_result(id, result),
         Err(err) => rpc_error(id, err.code, err.message),
-    }
+    };
+    ClassifiedItem::ImmediateReply(reply_val.to_string())
 }
 
 async fn execute_ws_method(
@@ -442,11 +717,13 @@ async fn execute_ws_method(
     hub: &Arc<SubscriptionHub>,
     db: &Arc<StateDb>,
     immediate_notifications: &mut Vec<String>,
+    blood_state_subs: &mut HashSet<u64>,
+    blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
 ) -> Result<Value, RpcFailure> {
     match parsed {
-        ParsedWsMethod::SlotSubscribe => {
+        ParsedWsMethod::SlotSubscribe { commitment } => {
             let sub_id = hub
-                .subscribe_slot(client_id)
+                .subscribe_slot_with_commitment(client_id, commitment)
                 .ok_or_else(RpcFailure::sub_limit)?;
             Ok(json!(sub_id))
         }
@@ -458,13 +735,19 @@ async fn execute_ws_method(
         | ParsedWsMethod::ProgramUnsubscribe(sub_id) => {
             Ok(json!(hub.unsubscribe(client_id, sub_id)))
         }
-        ParsedWsMethod::BlockSubscribe { mentions } => {
+        ParsedWsMethod::BlockSubscribe {
+            mentions,
+            commitment,
+        } => {
             let sub_id = hub
-                .subscribe_block(client_id, mentions)
+                .subscribe_block_with_commitment(client_id, mentions, commitment)
                 .ok_or_else(RpcFailure::sub_limit)?;
             Ok(json!(sub_id))
         }
-        ParsedWsMethod::SignatureSubscribe { signature } => {
+        ParsedWsMethod::SignatureSubscribe {
+            signature,
+            commitment,
+        } => {
             // Check StateDb immediately: if the transaction is already indexed, reply with
             // a subscription ID and queue an immediate `signatureNotification` without leaving
             // a lingering subscription in `SubscriptionHub`.
@@ -485,7 +768,7 @@ async fn execute_ws_method(
             }
 
             let sub_id = hub
-                .subscribe_signature(client_id, signature)
+                .subscribe_signature_with_commitment(client_id, signature, commitment)
                 .ok_or_else(RpcFailure::sub_limit)?;
 
             // Re-check StateDb after registration to close the microsecond race window where
@@ -510,41 +793,63 @@ async fn execute_ws_method(
 
             Ok(json!(sub_id))
         }
-        ParsedWsMethod::AccountSubscribe { pubkey, encoding } => {
+        ParsedWsMethod::AccountSubscribe {
+            pubkey,
+            encoding,
+            commitment,
+        } => {
             let sub_id = hub
-                .subscribe_account(client_id, pubkey, encoding)
+                .subscribe_account_with_commitment(client_id, pubkey, encoding, commitment)
                 .ok_or_else(RpcFailure::sub_limit)?;
             Ok(json!(sub_id))
         }
-        ParsedWsMethod::LogsSubscribe { filter } => {
+        ParsedWsMethod::LogsSubscribe { filter, commitment } => {
             let sub_id = hub
-                .subscribe_logs(client_id, filter)
+                .subscribe_logs_with_commitment(client_id, filter, commitment)
                 .ok_or_else(RpcFailure::sub_limit)?;
             Ok(json!(sub_id))
         }
-        ParsedWsMethod::ProgramSubscribe { program_id, filter } => {
+        ParsedWsMethod::ProgramSubscribe {
+            program_id,
+            filter,
+            commitment,
+        } => {
             let sub_id = hub
-                .subscribe_program(client_id, program_id, filter)
+                .subscribe_program_with_commitment(client_id, program_id, filter, commitment)
                 .ok_or_else(RpcFailure::sub_limit)?;
             Ok(json!(sub_id))
+        }
+        ParsedWsMethod::BloodStateSubscribe => {
+            if blood_state_subs.len() >= crate::events::MAX_SUBS_PER_CLIENT {
+                return Err(RpcFailure::sub_limit());
+            }
+            let sub_id = NEXT_BLOOD_STATE_SUB_ID.fetch_add(1, Ordering::Relaxed);
+            if blood_state_rx.is_none() {
+                *blood_state_rx = Some(hub.subscribe_blood_state());
+            }
+            blood_state_subs.insert(sub_id);
+            if let Some(latest) = hub.latest_blood_state() {
+                immediate_notifications.push(build_blood_state_notification(sub_id, &latest));
+            }
+            Ok(json!(sub_id))
+        }
+        ParsedWsMethod::BloodStateUnsubscribe(sub_id) => {
+            let removed = blood_state_subs.remove(&sub_id);
+            if blood_state_subs.is_empty() {
+                *blood_state_rx = None;
+            }
+            Ok(json!(removed))
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Strict Parameter Parsers for All 12 Solana WebSocket Methods
+// Strict Parameter Parsers for All 14 WebSocket Subscription Methods
 // ---------------------------------------------------------------------------
 
 pub(crate) fn parse_ws_method(method: &str, params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
     match method {
-        "slotSubscribe" => {
-            if !params.is_empty() {
-                return Err(RpcFailure::invalid_params(
-                    "slotSubscribe takes no parameters",
-                ));
-            }
-            Ok(ParsedWsMethod::SlotSubscribe)
-        }
+        "slotSubscribe" => parse_slot_subscribe(params),
         "slotUnsubscribe" => Ok(ParsedWsMethod::SlotUnsubscribe(parse_unsubscribe_id(
             method, params,
         )?)),
@@ -568,7 +873,53 @@ pub(crate) fn parse_ws_method(method: &str, params: &[Value]) -> Result<ParsedWs
         "programUnsubscribe" => Ok(ParsedWsMethod::ProgramUnsubscribe(parse_unsubscribe_id(
             method, params,
         )?)),
+        "bloodStateSubscribe" => parse_blood_state_subscribe(params),
+        "bloodStateUnsubscribe" => Ok(ParsedWsMethod::BloodStateUnsubscribe(
+            parse_unsubscribe_id(method, params)?,
+        )),
         other => Err(RpcFailure::method_not_found(other)),
+    }
+}
+
+fn parse_slot_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
+    if params.is_empty() {
+        return Ok(ParsedWsMethod::SlotSubscribe {
+            commitment: Commitment::Confirmed,
+        });
+    }
+    if params.len() > 1 {
+        return Err(RpcFailure::invalid_params(
+            "slotSubscribe accepts at most 1 optional config object",
+        ));
+    }
+    match &params[0] {
+        Value::Null => Ok(ParsedWsMethod::SlotSubscribe {
+            commitment: Commitment::Confirmed,
+        }),
+        Value::Object(cfg) => {
+            let commitment = parse_optional_commitment(cfg)?;
+            Ok(ParsedWsMethod::SlotSubscribe { commitment })
+        }
+        _ => Err(RpcFailure::invalid_params(
+            "slotSubscribe optional parameter must be a config object",
+        )),
+    }
+}
+
+fn parse_blood_state_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
+    if params.is_empty() {
+        return Ok(ParsedWsMethod::BloodStateSubscribe);
+    }
+    if params.len() > 1 {
+        return Err(RpcFailure::invalid_params(
+            "bloodStateSubscribe takes at most 1 optional config object",
+        ));
+    }
+    match &params[0] {
+        Value::Null | Value::Object(_) => Ok(ParsedWsMethod::BloodStateSubscribe),
+        _ => Err(RpcFailure::invalid_params(
+            "bloodStateSubscribe optional parameter must be a config object",
+        )),
     }
 }
 
@@ -598,24 +949,23 @@ fn parse_optional_config<'a>(
     }
 }
 
-fn validate_optional_commitment(cfg: &Map<String, Value>) -> Result<(), RpcFailure> {
-    if let Some(val) = cfg.get("commitment") {
-        if val.is_null() {
-            return Ok(());
-        }
-        let s = val
-            .as_str()
-            .ok_or_else(|| RpcFailure::invalid_params("commitment must be a string"))?;
-        match s {
-            "processed" | "confirmed" | "finalized" => {}
-            _ => {
-                return Err(RpcFailure::invalid_params(format!(
+fn parse_optional_commitment(cfg: &Map<String, Value>) -> Result<Commitment, RpcFailure> {
+    match cfg.get("commitment") {
+        None | Some(Value::Null) => Ok(Commitment::Confirmed),
+        Some(val) => {
+            let s = val
+                .as_str()
+                .ok_or_else(|| RpcFailure::invalid_params("commitment must be a string"))?;
+            match s {
+                "processed" => Ok(Commitment::Processed),
+                "confirmed" => Ok(Commitment::Confirmed),
+                "finalized" => Ok(Commitment::Finalized),
+                _ => Err(RpcFailure::invalid_params(format!(
                     "unsupported commitment: {s}"
-                )));
+                ))),
             }
         }
     }
-    Ok(())
 }
 
 fn parse_optional_account_encoding(cfg: &Map<String, Value>) -> Result<AccountEncoding, RpcFailure> {
@@ -668,8 +1018,9 @@ fn parse_block_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure>
         }
     };
 
+    let mut commitment = Commitment::Confirmed;
     if let Some(cfg) = parse_optional_config("blockSubscribe", params)? {
-        validate_optional_commitment(cfg)?;
+        commitment = parse_optional_commitment(cfg)?;
         if let Some(v) = cfg.get("showRewards") {
             if !v.is_null() && !v.is_boolean() {
                 return Err(RpcFailure::invalid_params("showRewards must be a boolean"));
@@ -706,7 +1057,10 @@ fn parse_block_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure>
         }
     }
 
-    Ok(ParsedWsMethod::BlockSubscribe { mentions })
+    Ok(ParsedWsMethod::BlockSubscribe {
+        mentions,
+        commitment,
+    })
 }
 
 fn parse_signature_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
@@ -722,8 +1076,9 @@ fn parse_signature_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFail
     let signature = decode_signature(sig_str)
         .ok_or_else(|| RpcFailure::invalid_params("invalid base58 transaction signature"))?;
 
+    let mut commitment = Commitment::Confirmed;
     if let Some(cfg) = parse_optional_config("signatureSubscribe", params)? {
-        validate_optional_commitment(cfg)?;
+        commitment = parse_optional_commitment(cfg)?;
         if let Some(v) = cfg.get("enableReceivedNotification") {
             if !v.is_null() && !v.is_boolean() {
                 return Err(RpcFailure::invalid_params(
@@ -733,7 +1088,10 @@ fn parse_signature_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFail
         }
     }
 
-    Ok(ParsedWsMethod::SignatureSubscribe { signature })
+    Ok(ParsedWsMethod::SignatureSubscribe {
+        signature,
+        commitment,
+    })
 }
 
 fn parse_account_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
@@ -749,15 +1107,19 @@ fn parse_account_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailur
     let pubkey = decode_pubkey(pk_str)
         .ok_or_else(|| RpcFailure::invalid_params("invalid base58 account pubkey"))?;
 
-    let encoding = match parse_optional_config("accountSubscribe", params)? {
-        Some(cfg) => {
-            validate_optional_commitment(cfg)?;
-            parse_optional_account_encoding(cfg)?
-        }
-        None => AccountEncoding::Base64,
+    let (encoding, commitment) = match parse_optional_config("accountSubscribe", params)? {
+        Some(cfg) => (
+            parse_optional_account_encoding(cfg)?,
+            parse_optional_commitment(cfg)?,
+        ),
+        None => (AccountEncoding::Base64, Commitment::Confirmed),
     };
 
-    Ok(ParsedWsMethod::AccountSubscribe { pubkey, encoding })
+    Ok(ParsedWsMethod::AccountSubscribe {
+        pubkey,
+        encoding,
+        commitment,
+    })
 }
 
 fn parse_logs_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
@@ -803,11 +1165,12 @@ fn parse_logs_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> 
         }
     };
 
-    if let Some(cfg) = parse_optional_config("logsSubscribe", params)? {
-        validate_optional_commitment(cfg)?;
-    }
+    let commitment = match parse_optional_config("logsSubscribe", params)? {
+        Some(cfg) => parse_optional_commitment(cfg)?,
+        None => Commitment::Confirmed,
+    };
 
-    Ok(ParsedWsMethod::LogsSubscribe { filter })
+    Ok(ParsedWsMethod::LogsSubscribe { filter, commitment })
 }
 
 fn parse_program_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
@@ -824,11 +1187,12 @@ fn parse_program_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailur
         .ok_or_else(|| RpcFailure::invalid_params("invalid base58 programId"))?;
 
     let mut encoding = AccountEncoding::Base64;
+    let mut commitment = Commitment::Confirmed;
     let mut data_size: Option<usize> = None;
     let mut memcmp: Vec<MemcmpFilter> = Vec::new();
 
     if let Some(cfg) = parse_optional_config("programSubscribe", params)? {
-        validate_optional_commitment(cfg)?;
+        commitment = parse_optional_commitment(cfg)?;
         encoding = parse_optional_account_encoding(cfg)?;
 
         if let Some(filters_val) = cfg.get("filters") {
@@ -887,6 +1251,7 @@ fn parse_program_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailur
             data_size,
             memcmp,
         },
+        commitment,
     })
 }
 
@@ -961,17 +1326,36 @@ fn parse_memcmp_filter(val: &Value) -> Result<MemcmpFilter, RpcFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{LiveAccountChange, LiveBlockEvent, LiveTxEvent, MAX_SUBS_PER_CLIENT};
+    use crate::events::{
+        EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, MAX_SUBS_PER_CLIENT,
+    };
+    use crate::jito::{JitoConfig, JitoRelay};
+    use crate::schedule::ScheduleManager;
     use crate::types::{
-        encode_pubkey, encode_signature, StoredBlock, StoredTx, SPL_TOKEN_PROGRAM_ID,
-        SYSTEM_PROGRAM_ID,
+        encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx,
+        SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
     };
     use axum::routing::get;
     use axum::Router;
-    use std::net::SocketAddr;
+    use std::net::{Ipv4Addr, SocketAddr};
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+
+    fn make_test_rpc(db: &Arc<StateDb>, hub: &Arc<SubscriptionHub>) -> Arc<RpcEngine> {
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        Arc::new(
+            RpcEngine::new(
+                Arc::clone(db),
+                jito,
+                schedule,
+                String::new(),
+                String::new(),
+            )
+            .with_hub(Arc::clone(hub)),
+        )
+    }
 
     // -----------------------------------------------------------------------
     // Minimal RFC 6455 WebSocket Test Client (zero extra dev-dependencies)
@@ -1125,7 +1509,15 @@ mod tests {
         // 1 & 2. slotSubscribe / slotUnsubscribe
         assert_eq!(
             parse_ws_method("slotSubscribe", &[]).unwrap(),
-            ParsedWsMethod::SlotSubscribe
+            ParsedWsMethod::SlotSubscribe {
+                commitment: Commitment::Confirmed
+            }
+        );
+        assert_eq!(
+            parse_ws_method("slotSubscribe", &[json!({ "commitment": "processed" })]).unwrap(),
+            ParsedWsMethod::SlotSubscribe {
+                commitment: Commitment::Processed
+            }
         );
         assert_eq!(
             parse_ws_method("slotUnsubscribe", &[json!(7)]).unwrap(),
@@ -1135,7 +1527,10 @@ mod tests {
         // 3 & 4. blockSubscribe ("all" and mentionsAccountOrProgram) / blockUnsubscribe
         assert_eq!(
             parse_ws_method("blockSubscribe", &[json!("all")]).unwrap(),
-            ParsedWsMethod::BlockSubscribe { mentions: None }
+            ParsedWsMethod::BlockSubscribe {
+                mentions: None,
+                commitment: Commitment::Confirmed,
+            }
         );
         assert_eq!(
             parse_ws_method(
@@ -1147,7 +1542,8 @@ mod tests {
             )
             .unwrap(),
             ParsedWsMethod::BlockSubscribe {
-                mentions: Some(pk_a)
+                mentions: Some(pk_a),
+                commitment: Commitment::Confirmed,
             }
         );
         assert_eq!(
@@ -1163,7 +1559,8 @@ mod tests {
             )
             .unwrap(),
             ParsedWsMethod::SignatureSubscribe {
-                signature: sig_bytes
+                signature: sig_bytes,
+                commitment: Commitment::Finalized,
             }
         );
         assert_eq!(
@@ -1177,6 +1574,7 @@ mod tests {
             ParsedWsMethod::AccountSubscribe {
                 pubkey: pk_a,
                 encoding: AccountEncoding::Base64,
+                commitment: Commitment::Confirmed,
             }
         );
         assert_eq!(
@@ -1188,6 +1586,7 @@ mod tests {
             ParsedWsMethod::AccountSubscribe {
                 pubkey: pk_a,
                 encoding: AccountEncoding::Base64Zstd,
+                commitment: Commitment::Processed,
             }
         );
         assert_eq!(
@@ -1199,6 +1598,7 @@ mod tests {
             ParsedWsMethod::AccountSubscribe {
                 pubkey: pk_a,
                 encoding: AccountEncoding::JsonParsed,
+                commitment: Commitment::Confirmed,
             }
         );
         assert_eq!(
@@ -1210,17 +1610,19 @@ mod tests {
         assert_eq!(
             parse_ws_method("logsSubscribe", &[json!("all")]).unwrap(),
             ParsedWsMethod::LogsSubscribe {
-                filter: LogsFilter::All
+                filter: LogsFilter::All,
+                commitment: Commitment::Confirmed,
             }
         );
         assert_eq!(
             parse_ws_method(
                 "logsSubscribe",
-                &[json!("allWithVotes"), json!({ "commitment": "confirmed" })]
+                &[json!("allWithVotes"), json!({ "commitment": "processed" })]
             )
             .unwrap(),
             ParsedWsMethod::LogsSubscribe {
-                filter: LogsFilter::AllWithVotes
+                filter: LogsFilter::AllWithVotes,
+                commitment: Commitment::Processed,
             }
         );
         assert_eq!(
@@ -1230,7 +1632,8 @@ mod tests {
             )
             .unwrap(),
             ParsedWsMethod::LogsSubscribe {
-                filter: LogsFilter::Mentions(pk_a)
+                filter: LogsFilter::Mentions(pk_a),
+                commitment: Commitment::Confirmed,
             }
         );
         assert_eq!(
@@ -1279,11 +1682,22 @@ mod tests {
                         },
                     ],
                 },
+                commitment: Commitment::Confirmed,
             }
         );
         assert_eq!(
             parse_ws_method("programUnsubscribe", &[json!(5)]).unwrap(),
             ParsedWsMethod::ProgramUnsubscribe(5)
+        );
+
+        // 13 & 14. bloodStateSubscribe / bloodStateUnsubscribe
+        assert_eq!(
+            parse_ws_method("bloodStateSubscribe", &[]).unwrap(),
+            ParsedWsMethod::BloodStateSubscribe
+        );
+        assert_eq!(
+            parse_ws_method("bloodStateUnsubscribe", &[json!(42)]).unwrap(),
+            ParsedWsMethod::BloodStateUnsubscribe(42)
         );
     }
 
@@ -1510,12 +1924,20 @@ mod tests {
         )
         .unwrap();
 
+        let rpc = make_test_rpc(&db, &hub);
         let hub_for_route = Arc::clone(&hub);
         let db_for_route = Arc::clone(&db);
+        let rpc_for_route = Arc::clone(&rpc);
         let app = Router::new().route(
             "/ws",
             get(move |ws: WebSocketUpgrade| {
-                handle_ws_upgrade(ws, Arc::clone(&hub_for_route), Arc::clone(&db_for_route))
+                handle_ws_upgrade(
+                    ws,
+                    Arc::clone(&hub_for_route),
+                    Arc::clone(&db_for_route),
+                    Arc::clone(&rpc_for_route),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                )
             }),
         );
 
@@ -1672,12 +2094,20 @@ mod tests {
         let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
         let hub = Arc::new(SubscriptionHub::new());
 
+        let rpc = make_test_rpc(&db, &hub);
         let hub_for_route = Arc::clone(&hub);
         let db_for_route = Arc::clone(&db);
+        let rpc_for_route = Arc::clone(&rpc);
         let app = Router::new().route(
             "/ws",
             get(move |ws: WebSocketUpgrade| {
-                handle_ws_upgrade(ws, Arc::clone(&hub_for_route), Arc::clone(&db_for_route))
+                handle_ws_upgrade(
+                    ws,
+                    Arc::clone(&hub_for_route),
+                    Arc::clone(&db_for_route),
+                    Arc::clone(&rpc_for_route),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                )
             }),
         );
 
@@ -1835,6 +2265,202 @@ mod tests {
         .await
         .expect("oversized frame client must be unregistered");
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_multiplexed_unary_rpc_blood_state_subscribe_and_processed_commitment() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let rpc = make_test_rpc(&db, &hub);
+
+        // Seed an account in StateDb + 0-hop FeeOracle samples + initial bloodState snapshot.
+        let wallet = [0x88u8; 32];
+        db.put_accounts_batch(&[(
+            wallet,
+            StoredAccount {
+                slot: 600_000_000,
+                lamports: 9_876_543_210,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: Vec::new(),
+            },
+        )])
+        .unwrap();
+        db.set_snapshot_ready(600_000_000).unwrap();
+
+        hub.fee_oracle()
+            .record_block(600_000_001, &[(25_000, vec![wallet]), (75_000, vec![wallet])]);
+        hub.publish_blood_state(Arc::new(
+            json!({ "slot": 600_000_001u64, "blockhash": "initial-bh" }).to_string(),
+        ));
+
+        let hub_for_route = Arc::clone(&hub);
+        let db_for_route = Arc::clone(&db);
+        let rpc_for_route = Arc::clone(&rpc);
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                handle_ws_upgrade(
+                    ws,
+                    Arc::clone(&hub_for_route),
+                    Arc::clone(&db_for_route),
+                    Arc::clone(&rpc_for_route),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                )
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut client = RawWsClient::connect(addr, "/ws").await;
+
+        // 1. bloodStateSubscribe immediately returns sub_id AND immediately pushes latest snapshot!
+        client
+            .send_text(
+                &json!({ "jsonrpc": "2.0", "id": "bs-1", "method": "bloodStateSubscribe" })
+                    .to_string(),
+            )
+            .await;
+        let bs_reply = client.recv_json().await;
+        assert_eq!(bs_reply["id"], "bs-1");
+        let bs_sub_id = bs_reply["result"].as_u64().expect("numeric bloodState sub id");
+
+        let bs_initial = client.recv_json().await;
+        assert_eq!(bs_initial["method"], "bloodStateNotification");
+        assert_eq!(bs_initial["params"]["subscription"], bs_sub_id);
+        assert_eq!(bs_initial["params"]["result"]["slot"], 600_000_001u64);
+        assert_eq!(bs_initial["params"]["result"]["blockhash"], "initial-bh");
+
+        // Publish a live delta -> forwarded immediately as `bloodStateNotification`.
+        hub.publish_blood_state(Arc::new(
+            json!({ "slot": 600_000_002u64, "blockhash": "next-bh" }).to_string(),
+        ));
+        let bs_delta = client.recv_json().await;
+        assert_eq!(bs_delta["method"], "bloodStateNotification");
+        assert_eq!(bs_delta["params"]["result"]["slot"], 600_000_002u64);
+        assert_eq!(bs_delta["params"]["result"]["blockhash"], "next-bh");
+
+        // Unsubscribe bloodStateSubscribe -> returns true, second time returns false.
+        client
+            .send_text(
+                &json!({ "jsonrpc": "2.0", "id": "bs-unsub", "method": "bloodStateUnsubscribe", "params": [bs_sub_id] })
+                    .to_string(),
+            )
+            .await;
+        assert_eq!(client.recv_json().await["result"], true);
+
+        // 2. Multiplexed full-duplex unary JSON-RPC over native WS:
+        //    - Array params (`getBalance`)
+        //    - Object params (`getPriorityFeeEstimate` via 0-hop FeeOracle!)
+        //    - No params (`getHealth`)
+        client
+            .send_text(
+                &json!({ "jsonrpc": "2.0", "id": "u-health", "method": "getHealth" }).to_string(),
+            )
+            .await;
+        client
+            .send_text(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "u-bal",
+                    "method": "getBalance",
+                    "params": [encode_pubkey(&wallet)]
+                })
+                .to_string(),
+            )
+            .await;
+        client
+            .send_text(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "u-fee",
+                    "method": "getPriorityFeeEstimate",
+                    "params": { "accountKeys": [encode_pubkey(&wallet)], "priorityLevel": "high" }
+                })
+                .to_string(),
+            )
+            .await;
+
+        let mut unary_replies = std::collections::HashMap::new();
+        for _ in 0..3 {
+            let msg = client.recv_json().await;
+            let id = msg["id"].as_str().unwrap().to_string();
+            unary_replies.insert(id, msg);
+        }
+        assert_eq!(unary_replies["u-health"]["result"], "ok");
+        assert_eq!(
+            unary_replies["u-bal"]["result"]["value"],
+            9_876_543_210u64
+        );
+        assert_eq!(
+            unary_replies["u-fee"]["result"]["slot"],
+            600_000_001u64
+        );
+        assert_eq!(unary_replies["u-fee"]["result"]["source"], "blood-state");
+
+        // 3. Commitment::Processed persistence on slotSubscribe, signatureSubscribe, logsSubscribe:
+        //    Receives BTAP v2 shred-level `publish_early_slot` & `publish_early_batch` pushes!
+        let early_sig = [0x7Eu8; 64];
+        let early_sig_b58 = encode_signature(&early_sig);
+        let proc_batch = json!([
+            { "jsonrpc": "2.0", "id": 101, "method": "slotSubscribe", "params": [{ "commitment": "processed" }] },
+            { "jsonrpc": "2.0", "id": 102, "method": "signatureSubscribe", "params": [early_sig_b58, { "commitment": "processed" }] },
+            { "jsonrpc": "2.0", "id": 103, "method": "logsSubscribe", "params": [{ "mentions": [encode_pubkey(&wallet)] }, { "commitment": "processed" }] }
+        ]);
+        client.send_text(&proc_batch.to_string()).await;
+        let proc_resp = client.recv_json().await;
+        let p_ids: Vec<u64> = proc_resp
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["result"].as_u64().unwrap())
+            .collect();
+        assert!(hub.has_processed_subs());
+
+        hub.publish_early_slot(600_000_010, 600_000_009);
+        hub.publish_early_batch(
+            600_000_010,
+            &[EarlyTxEvent {
+                signature: early_sig_b58.clone(),
+                account_keys: vec![wallet],
+                program_ids: vec![SYSTEM_PROGRAM_ID],
+                logs: vec!["Program 11111111111111111111111111111111 invoke [1]".to_string()],
+            }],
+        );
+
+        let mut early_notifs = std::collections::HashMap::new();
+        for _ in 0..3 {
+            let n = client.recv_json().await;
+            early_notifs.insert(n["method"].as_str().unwrap().to_string(), n);
+        }
+        assert_eq!(early_notifs["slotNotification"]["params"]["subscription"], p_ids[0]);
+        assert_eq!(
+            early_notifs["slotNotification"]["params"]["result"]["slot"],
+            600_000_010
+        );
+        assert_eq!(
+            early_notifs["signatureNotification"]["params"]["subscription"],
+            p_ids[1]
+        );
+        assert_eq!(
+            early_notifs["logsNotification"]["params"]["subscription"],
+            p_ids[2]
+        );
+        assert_eq!(
+            early_notifs["logsNotification"]["params"]["result"]["value"]["signature"],
+            early_sig_b58
+        );
+
+        client.send_close().await;
         server.abort();
     }
 }

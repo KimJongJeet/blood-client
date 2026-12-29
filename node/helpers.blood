@@ -19,6 +19,8 @@ priv struct Helper {
     warm: bool
     trust: u64
     heard: u64
+    burst: u64
+    in_free: bool
     spoke_ns: u64
     knocks: u64
     knocked_ns: u64
@@ -61,8 +63,9 @@ priv const HELPERS_NEAR: u64 = 600
 priv const GRACE_MIN_NS: u64 = 20_000_000
 priv const GRACE_MAX_NS: u64 = 500_000_000
 
-/// Answers of one helper we look at between two ticks. More than that is no answer to us.
+/// Answers of one helper we look at between two ticks, and max re-enqueued requests per 50 ms tick.
 priv const HELPER_ANSWERS: u64 = 16
+priv const HELPER_BURST: u64 = 16
 
 /// Newcomers a tick, how long each has to open the door, and how often we knock.
 priv const HELPERS_NEW: u64 = 4
@@ -169,10 +172,15 @@ priv fn Helpers.on_ping(mut h: Helpers, me: Identity, i: u64, packet: [u8], now:
     h.all[i].warm = true
 }
 
-/// The answer of this node was a good one.
+/// The answer of this node was a good one. Re-enqueues it into `h.free` immediately up to `HELPER_BURST`
+/// per 50 ms tick so responsive helpers keep pulling large blocks without a 48 ms tick stall.
 pub fn Helpers.credit(mut h: Helpers, from: std.sys.SocketAddr) {
     let .Some(i) = h.find(from) else { return }
     h.all[i].trust = std.num.min(h.all[i].trust + TRUST / 8, TRUST)
+    if h.all[i].warm && !h.all[i].in_free && h.all[i].burst < HELPER_BURST && h.all[i].heard < HELPER_ANSWERS {
+        h.all[i].in_free = true
+        h.free.push(i)
+    }
 }
 
 /// Gives everybody a new turn, lets those go who do not answer, and fills their places.
@@ -195,6 +203,8 @@ pub fn Helpers.recruit(mut h: Helpers, me: Identity, roster: Roster, now: Now, m
             warm: false
             trust: TRUST
             heard: 0
+            burst: 0
+            in_free: false
             spoke_ns: now.ns
             knocks: 0
             knocked_ns: 0
@@ -206,6 +216,8 @@ pub fn Helpers.recruit(mut h: Helpers, me: Identity, roster: Roster, now: Now, m
     h.free.clear()
     for i in 0..h.all.len() {
         h.all[i].heard = 0
+        h.all[i].burst = 0
+        h.all[i].in_free = h.all[i].warm
         if h.all[i].warm { h.free.push(i) }
     }
     h.warm = h.free.len()
@@ -332,6 +344,8 @@ pub fn Helpers.ask(mut h: Helpers, me: Identity, wish: Wish, sure: bool, now: No
     let other = h.rng.below(h.free.len())
     if h.rng.below(8) > 0 && h.all[h.free[other]].trust > h.all[h.free[pick]].trust { pick = other }
     let i = h.free.swap_remove(pick) ?? return .None
+    h.all[i].in_free = false
+    h.all[i].burst += 1
     if sure {
         h.asked += 1
         h.all[i].trust -= h.all[i].trust / 8

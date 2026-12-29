@@ -7,18 +7,28 @@ namespace bloodclient
 
 /// Four-byte wire magic prefix for each tap block frame (`b"BTAP"`).
 pub const TAP_MAGIC: [u8; 4] = [0x42, 0x54, 0x41, 0x50]
-/// Current BTAP wire protocol version.
+/// Current BTAP wire protocol version / confirmed block frame type (`type = 1`).
 pub const TAP_VERSION: u8 = 1
+/// Opt-in BTAP v2 early slot announcement frame type (`type = 2`, emitted on shred 0).
+pub const TAP_TYPE_EARLY_SLOT: u8 = 2
+/// Opt-in BTAP v2 early FEC-batch transactions frame type (`type = 3`, emitted on closing FEC sets).
+pub const TAP_TYPE_EARLY_BATCH: u8 = 3
 /// Fixed byte length of the frame envelope (`magic[4] + frame_len[4]`).
 pub const TAP_HEADER_LEN: u64 = 8
 /// Fixed payload byte length before transactions (`version[1] + slot[8] + parent[8] + block_time[8] + blockhash[32] + tx_count[4]`).
 pub const TAP_FIXED_PAYLOAD_LEN: u64 = 61
+/// Exact payload byte length of an `EARLY_SLOT` frame (`type[1] + slot[8] + parent[8]`).
+pub const TAP_EARLY_SLOT_PAYLOAD_LEN: u64 = 17
+/// Fixed payload byte length of an `EARLY_BATCH` frame before transactions (`type[1] + slot[8] + parent[8] + set_idx[4] + tx_count[4]`).
+pub const TAP_EARLY_BATCH_FIXED_PAYLOAD_LEN: u64 = 25
 /// Maximum concurrent `/tap` readers supported simultaneously.
 pub const TAP_CLIENTS_MAX: u64 = 4
 /// Per-client bounded outbox limit (64 MB on bare metal). Clients exceeding this cap are dropped cleanly.
 pub const TAP_WAITING_MAX: u64 = 64_000_000
 /// Safety cap on un-drained confirmed frames held in `Tap.ready` between main-loop flushes.
 priv const TAP_READY_MAX: u64 = 64
+/// Safety cap on un-drained BTAP v2 early frames held in `Tap.early_ready` between main-loop flushes.
+priv const TAP_EARLY_READY_MAX: u64 = 512
 /// Immediate HTTP/1.1 streaming handshake sent upon promoting a `/tap` connection.
 pub const TAP_HANDSHAKE: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\n\r\n"
 
@@ -31,12 +41,14 @@ pub struct TapClient {
     sent: u64
     /// Whether `Writable` interest is currently armed on this socket in the poller.
     want_write: bool
-    /// Number of BTAP block frames enqueued for this client.
+    /// Number of BTAP frames enqueued for this client.
     told: u64
+    /// Whether this subscriber opted into BTAP v2 shred-level early frames (`GET /tap?early=1`).
+    early: bool
 }
 
-/// Creates a new tap reader with the HTTP 200 streaming handshake pre-queued.
-pub fn TapClient.new() -> TapClient {
+/// Creates a new tap reader with explicit `early` (BTAP v2 opt-in) mode and the HTTP 200 handshake pre-queued.
+pub fn TapClient.new(early: bool) -> TapClient {
     let hs = tap_handshake_response()
     let hs_len = hs.len()
     TapClient {
@@ -45,6 +57,7 @@ pub fn TapClient.new() -> TapClient {
         sent: 0
         want_write: false
         told: 0
+        early
     }
 }
 
@@ -62,39 +75,73 @@ pub fn TapClient.push(mut c: TapClient, move frame: std.bytes.Bytes) -> bool {
 }
 
 /// Block tap hub owned by `Ledger`. Produces one `BTAP` v1 frame for every canonical block
-/// that the network builds on (matching `Pipe`'s 1-block confirmation semantics), while
-/// remaining completely independent of whether `svm`'s primary `/pipe` is connected.
+/// that the network builds on (matching `Pipe`'s 1-block confirmation semantics), plus strictly
+/// opt-in `BTAP` v2 shred-level `EARLY_SLOT` / `EARLY_BATCH` frames for `GET /tap?early=1` readers,
+/// while remaining completely independent of whether `svm`'s primary `/pipe` is connected.
 pub struct Tap {
-    /// Active tap reader count, kept synchronized by `Desk`.
+    /// Active tap reader count (v1 + v2), kept synchronized by `Desk`.
     clients: u64
+    /// Active opt-in BTAP v2 (`?early=1`) reader count, kept synchronized by `Desk`.
+    early_clients: u64
     /// The last passed block and its slot; released once a subsequent block builds on it.
     held: Option<(u64, std.bytes.Bytes)>
     /// Confirmed `BTAP` v1 frames awaiting fan-out by `Desk.tell_tap`.
     ready: Vec<std.bytes.Bytes>
+    /// Opt-in `BTAP` v2 early frames (`EARLY_SLOT` / `EARLY_BATCH`) awaiting fan-out to `?early=1` readers only.
+    early_ready: Vec<std.bytes.Bytes>
     /// Confirmed blocks emitted to tap, orphaned blocks dropped before emission, and clients evicted.
     told: u64
     dropped: u64
     evicted: u64
+    /// Opt-in early slot and early batch frames emitted.
+    early_slots: u64
+    early_batches: u64
 }
 
 pub fn Tap.new() -> Tap {
     Tap {
         clients: 0
+        early_clients: 0
         held: .None
         ready: []
+        early_ready: []
         told: 0
         dropped: 0
         evicted: 0
+        early_slots: 0
+        early_batches: 0
     }
 }
 
-/// Synchronizes active reader count from `Desk` and releases buffered frames when no readers remain.
-pub fn Tap.sync_clients(mut t: Tap, count: u64) {
-    t.clients = count
-    if count == 0 {
+/// Synchronizes total and opt-in `?early=1` reader counts from `Desk`, dropping unneeded buffers immediately.
+pub fn Tap.sync_clients(mut t: Tap, total: u64, early: u64) {
+    t.clients = total
+    t.early_clients = early
+    if total == 0 {
         t.held = .None
         t.ready.clear()
     }
+    if early == 0 {
+        t.early_ready.clear()
+    }
+}
+
+/// Enqueues a BTAP v2 `EARLY_SLOT` (`type = 2`) frame when at least one `?early=1` reader is connected.
+/// Zero allocation when `t.early_clients == 0`.
+pub fn Tap.emit_early_slot(mut t: Tap, slot: u64, parent_slot: u64) {
+    if t.early_clients == 0 { return }
+    if t.early_ready.len() >= TAP_EARLY_READY_MAX { let _ = t.early_ready.try_remove(0) }
+    t.early_ready.push(tap_early_slot_frame(slot, parent_slot))
+    t.early_slots += 1
+}
+
+/// Enqueues a BTAP v2 `EARLY_BATCH` (`type = 3`) frame when at least one `?early=1` reader is connected
+/// and `txs` is non-empty. Zero allocation when `t.early_clients == 0`.
+pub fn Tap.emit_early_batch(mut t: Tap, slot: u64, parent_slot: u64, set_idx: u32, txs: Vec<Vec<u8>>) {
+    if t.early_clients == 0 || txs.is_empty() { return }
+    if t.early_ready.len() >= TAP_EARLY_READY_MAX { let _ = t.early_ready.try_remove(0) }
+    t.early_ready.push(tap_early_batch_frame(slot, parent_slot, set_idx, txs))
+    t.early_batches += 1
 }
 
 /// Takes in a block that just passed verification. When no tap readers are connected, exits
@@ -207,6 +254,42 @@ pub fn tap_block_frame(x: Reading, slot: u64, parent_slot: u64, block_time: i64)
     out
 }
 
+/// Encodes one `BTAP` v2 `EARLY_SLOT` (`type = 2`) binary wire frame (25 bytes total):
+///   magic ("BTAP", 4B) | frame_len (17u32 LE) |
+///   type (2u8) | slot (u64 LE) | parent_slot (u64 LE)
+pub fn tap_early_slot_frame(slot: u64, parent_slot: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(TAP_HEADER_LEN + TAP_EARLY_SLOT_PAYLOAD_LEN)
+    out.push_bytes(TAP_MAGIC)
+    out.push_u32_le(TAP_EARLY_SLOT_PAYLOAD_LEN.to_u32())
+    out.push_byte(TAP_TYPE_EARLY_SLOT)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent_slot)
+    out
+}
+
+/// Encodes one `BTAP` v2 `EARLY_BATCH` (`type = 3`) binary wire frame:
+///   magic ("BTAP", 4B) | frame_len (u32 LE, payload length excluding 8B header) |
+///   type (3u8) | slot (u64 LE) | parent_slot (u64 LE) | set_idx (u32 LE) | tx_count (u32 LE) |
+///   repeated tx_count times: [tx_len (u32 LE) | tx_bytes (raw Solana wire tx)]
+pub fn tap_early_batch_frame(slot: u64, parent_slot: u64, set_idx: u32, txs: Vec<Vec<u8>>) -> std.bytes.Bytes {
+    let tx_bytes_total: u64 = 0
+    for tx in txs { tx_bytes_total += 4 + tx.len() }
+    let payload_len = TAP_EARLY_BATCH_FIXED_PAYLOAD_LEN + tx_bytes_total
+    let out = std.bytes.Bytes.with_capacity(TAP_HEADER_LEN + payload_len)
+    out.push_bytes(TAP_MAGIC)
+    out.push_u32_le(payload_len.to_u32())
+    out.push_byte(TAP_TYPE_EARLY_BATCH)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent_slot)
+    out.push_u32_le(set_idx)
+    out.push_u32_le(txs.len().to_u32())
+    for tx in txs {
+        out.push_u32_le(tx.len().to_u32())
+        out.push_bytes(tx)
+    }
+    out
+}
+
 /// Returns the HTTP/1.1 200 octet-stream handshake response for `GET /tap`.
 pub fn tap_handshake_response() -> std.bytes.Bytes {
     std.bytes.Bytes.from_vec(std.bytes.of_str(TAP_HANDSHAKE))
@@ -219,6 +302,22 @@ pub fn is_tap_request(request: [u8]) -> bool {
     let space = std.bytes.find_byte(request, 4, line_end, ' ')
     let path_end = std.bytes.find_byte(request, 4, space, '?')
     request[4..path_end].eq(b"/tap")
+}
+
+/// Whether `request` is an opt-in BTAP v2 `GET /tap?...` stream containing query parameter `early=1`.
+pub fn is_tap_early_request(request: [u8]) -> bool {
+    if !is_tap_request(request) { return false }
+    let line_end = std.bytes.find(request, 0, request.len(), b"\r\n")
+    let space = std.bytes.find_byte(request, 4, line_end, ' ')
+    let q = std.bytes.find_byte(request, 4, space, '?')
+    if q >= space { return false }
+    let at = q + 1
+    while at < space {
+        let amp = std.bytes.find_byte(request, at, space, '&')
+        if request[at..amp].eq(b"early=1") { return true }
+        at = if amp < space { amp + 1 } else { space }
+    }
+    false
 }
 
 /// Whether a bound listener socket address is loopback (`127.0.0.0/8` or `::1`).

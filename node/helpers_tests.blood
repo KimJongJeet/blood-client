@@ -142,3 +142,36 @@ test "a helper gets one pong a second, and only with its own key" {
     assert !h.hears(c.me, address(3), repair_ping(3), after(900), mut outbox) && outbox.len() == 1
     assert !h.hears(c.me, address(3), repair_ping(3), after(1000), mut outbox) && outbox.len() == 2
 }
+
+test "responsive helpers re-enqueue into free on clean answer up to HELPER_BURST per tick" {
+    assert HELPER_BURST == 16
+    let c = client_in_a_crowd()
+    let h = warm_helpers(c)
+    let outbox: Vec<Letter> = []
+
+    // Drain all 60 helpers once (each now has burst == 1, free is empty).
+    assert ask_all(mut h, c, START).len() == 60
+    assert h.free.is_empty()
+
+    // Helper 0 answers cleanly -> credit immediately re-enqueues it into h.free without waiting 50ms!
+    let (at, tag) = (h.all[0].at, h.all[0].tag)
+    let extra_asks: u64 = 0
+    while extra_asks < 25 {
+        if !h.hears(c.me, at, answer_with(tag), START, mut outbox) { break }
+        h.credit(at)
+        // Calling credit twice without asking must NOT push duplicates into h.free.
+        h.credit(at)
+        assert h.free.len() <= 1
+        if h.ask(c.me, .Last { slot: 5 }, true, START, mut outbox) is .Some(_) {
+            extra_asks += 1
+        } else {
+            break
+        }
+    }
+    // Initial ask (1) + 15 re-enqueued asks = HELPER_BURST (16) total asks in one 50ms tick.
+    assert extra_asks == HELPER_BURST - 1 && h.all[0].burst == HELPER_BURST && h.free.is_empty()
+
+    // Next 50ms tick resets burst and restores all warm helpers cleanly.
+    h.recruit(c.me, c.roster, after(50), mut outbox)
+    assert h.free.len() == 60 && h.all[0].burst == 0
+}

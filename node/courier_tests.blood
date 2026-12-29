@@ -428,9 +428,9 @@ test "POST /send returns JSON signature state and leaders and GET /sent tracks a
     assert js2.field("state")?.as_str()? == "read" && js2.field("slot")?.as_u64()? == 5000 && js2.field("ms")?.as_u64()? == 2200 && js2.field("age_ms")?.as_u64()? == 3000
 }
 
-test "multi-leader fan-out spreads waiting errands to up to two warm recent leaders without spamming" {
+test "multi-leader fan-out spreads waiting errands to up to FANOUT_MAX warm recent leaders without spamming" {
     let (c, around, s) = (courier(), neighbours(), street())
-    // Keep courier awake and open warm QUIC lines to 4 distinct recent leaders: 1, 2, 3, 4.
+    // Keep courier awake and open warm QUIC lines to 5 distinct leaders: 1, 2, 3, 4, 6.
     c.wake(after(0))
     c.on_leader(600, identity(1).key)
     carry(mut c, around, mut s, 0, 150)
@@ -440,26 +440,29 @@ test "multi-leader fan-out spreads waiting errands to up to two warm recent lead
     carry(mut c, around, mut s, 300, 450)
     c.on_leader(603, identity(4).key)
     carry(mut c, around, mut s, 450, 600)
-    assert c.recent_leaders == [identity(1).key, identity(2).key, identity(3).key, identity(4).key]
-    assert c.visits.len() == 4
+    c.on_leader(604, identity(6).key)
+    carry(mut c, around, mut s, 600, 750)
+    assert c.recent_leaders == [identity(2).key, identity(3).key, identity(4).key, identity(6).key]
+    assert c.visits.len() == 5
 
-    // Hand in a transaction during leader 4's turn: it should go to active leader 4 plus
-    // the 2 most recent warm leaders (3 and 2), NOT leader 1, and only once per line in this turn.
+    // Hand in a transaction during leader 6's turn: it goes to active leader 6 plus
+    // FANOUT_MAX (3) most recent warm leaders (4, 3, 2), NOT leader 1, and only once per line in this turn.
     let tx = swap(99)
-    assert c.take(tx.clone(), after(600)) == .Taken
-    carry(mut c, around, mut s, 600, 800)
+    assert c.take(tx.clone(), after(750)) == .Taken
+    carry(mut c, around, mut s, 750, 950)
+    assert s.booths[6].parcels == [tx.clone()]
     assert s.booths[4].parcels == [tx.clone()]
     assert s.booths[3].parcels == [tx.clone()]
     assert s.booths[2].parcels == [tx.clone()]
     assert s.booths[1].parcels.is_empty()
-    assert c.errands[0].leaders.len() == 3
-    assert c.tale.rebroadcasts == 2 && c.tale.waiting == 1
+    assert c.errands[0].leaders.len() == 4
+    assert c.tale.rebroadcasts == 3 && c.tale.waiting == 1
 
     // Deduplicating recent_leaders moves leader 2 to the back and stays capped at 4.
-    c.on_leader(604, identity(2).key)
-    assert c.recent_leaders == [identity(1).key, identity(3).key, identity(4).key, identity(2).key]
-    c.on_leader(605, identity(6).key)
-    assert c.recent_leaders == [identity(3).key, identity(4).key, identity(2).key, identity(6).key]
+    c.on_leader(605, identity(2).key)
+    assert c.recent_leaders == [identity(3).key, identity(4).key, identity(6).key, identity(2).key]
+    c.on_leader(606, identity(7).key)
+    assert c.recent_leaders == [identity(4).key, identity(6).key, identity(2).key, identity(7).key]
 
     // Verify tale JSON renders waiting and rebroadcasts alongside all existing fields.
     let tale_json = std.bytes.Bytes.new()
@@ -468,11 +471,11 @@ test "multi-leader fan-out spreads waiting errands to up to two warm recent lead
     tale_json.push_byte('}')
     let root = std.json.Cursor.new(tale_json.view_of())
     let cf = root.field("courier")?
-    assert cf.field("waiting")?.as_u64()? == 1 && cf.field("rebroadcasts")?.as_u64()? == 2 && cf.field("taken")?.as_u64()? == 1
+    assert cf.field("waiting")?.as_u64()? == 1 && cf.field("rebroadcasts")?.as_u64()? == 3 && cf.field("taken")?.as_u64()? == 1
 }
 
 test "courier bare-metal ring capacities retain landed signatures up to LANDED_MAX" {
-    assert ERRANDS_MAX == 2048 && LANDED_MAX == 4096 && VISITS_MAX == 48 && RUSH == 80
+    assert ERRANDS_MAX == 2048 && LANDED_MAX == 4096 && VISITS_MAX == 64 && FANOUT_MAX == 3 && STEP_NS == 1_000_000 && RUSH == 80
     let c = courier()
     let first: [u8; 64] = [0; 64]
     let last: [u8; 64] = [0; 64]
@@ -517,8 +520,9 @@ priv fn posts_schedule(head: str, body: [u8]) -> Vec<u8> {
 test "sync_upcoming filters, sorts, deduplicates up to UPCOMING_MAX and wakes next_ns" {
     let c = courier()
     assert c.upcoming.is_empty() && c.next_ns() == std.u64.MAX
-    // Unsorted entries, past turn (< cur_turn), zero key, duplicate key, and more than UPCOMING_MAX turns.
+    // Unsorted entries, past turn (< cur_turn), zero key, duplicate key, and more than UPCOMING_MAX (6) turns.
     c.sync_upcoming(500, [
+        ScheduledTurn { turn: 507, key: identity(10).key, stake: 100 },
         ScheduledTurn { turn: 505, key: identity(7).key, stake: 70 },
         ScheduledTurn { turn: 499, key: identity(1).key, stake: 10 },
         ScheduledTurn { turn: 502, key: identity(4).key, stake: 40 },
@@ -527,9 +531,11 @@ test "sync_upcoming filters, sorts, deduplicates up to UPCOMING_MAX and wakes ne
         ScheduledTurn { turn: 500, key: identity(2).key, stake: 20 },
         ScheduledTurn { turn: 503, key: identity(3).key, stake: 30 },
         ScheduledTurn { turn: 504, key: identity(6).key, stake: 60 },
+        ScheduledTurn { turn: 506, key: identity(8).key, stake: 80 },
+        ScheduledTurn { turn: 508, key: identity(9).key, stake: 90 },
     ])
     assert c.upcoming_turn == 500
-    assert c.upcoming == [identity(2).key, identity(3).key, identity(4).key, identity(6).key]
+    assert c.upcoming == [identity(2).key, identity(3).key, identity(4).key, identity(6).key, identity(7).key, identity(8).key]
     assert c.next_ns() == 0
 
     // Re-syncing identical upcoming list and turn does not reset due_ns once ticked.
@@ -542,6 +548,8 @@ test "sync_upcoming filters, sorts, deduplicates up to UPCOMING_MAX and wakes ne
         ScheduledTurn { turn: 501, key: identity(3).key, stake: 30 },
         ScheduledTurn { turn: 502, key: identity(4).key, stake: 40 },
         ScheduledTurn { turn: 504, key: identity(6).key, stake: 60 },
+        ScheduledTurn { turn: 505, key: identity(7).key, stake: 70 },
+        ScheduledTurn { turn: 506, key: identity(8).key, stake: 80 },
     ])
     assert c.next_ns() == due_after_tick
 }
@@ -633,6 +641,8 @@ test "door_forward fallback pre-warms and sends when contact.door is absent and 
 test "active leader lock covers full 1600ms 4-slot turn, HANDED_MAX is 10_000, and take seals outbox immediately" {
     assert LEADS_NS == 2_000_000_000 && PACE_NS == 1_000_000 && HANDED_MAX == 10_000
     let (c, around, s) = (courier(), neighbours(), street())
+    // Give leader 2 a high peer stream allowance (10,000 streams) so HANDED_MAX stays the governing cap.
+    s.booths[2].allows = b"\x04\x04\x80\x10\x00\x00\x07\x02\x44\xd0\x09\x02\x67\x10".to_vec()
     c.wake(after(0))
     c.on_leader(900, identity(2).key)
     carry(mut c, around, mut s, 0, 150)
@@ -648,7 +658,7 @@ test "active leader lock covers full 1600ms 4-slot turn, HANDED_MAX is 10_000, a
     assert s.booths[2].parcels == [tx.clone()] && s.booths[2].whole == [true]
     assert s.calls == 1
 
-    // Warm QUIC line stays open past 100 parcels (legacy HANDED_MAX) without teardown/re-handshake churn.
+    // Warm QUIC line stays open past 100 parcels (legacy HANDED_MAX) when peer MAX_STREAMS permits it.
     for _ in 0..150 {
         let _ = c.visits[0].line.give(b"x")
         // Mark the dummy parcel already transmitted so it does not hit Booth's test stream cap.
@@ -660,10 +670,39 @@ test "active leader lock covers full 1600ms 4-slot turn, HANDED_MAX is 10_000, a
     assert c.visits.len() == 1 && c.visits[0].line.state == .Open && c.tale.called == 1
 }
 
-test "tpu_forwards_quic pre-warms and lands in parallel alongside primary tpu_quic without affecting Prophet 4/4" {
+test "Courier respects peer MAX_STREAMS allowance and recycles exhausted lines instead of blackholing" {
+    let (c, around, s) = (courier(), neighbours(), street())
+    // Restrict leader 2's QUIC booth to MAX_STREAMS = 2 (simulating Agave/Firedancer throttling).
+    s.booths[2].allows = b"\x04\x02\x67\x10\x07\x02\x44\xd0\x09\x01\x02".to_vec()
+    c.wake(after(0))
+    c.on_leader(920, identity(2).key)
+    c.sync_upcoming(920, [ScheduledTurn { turn: 920, key: identity(2).key, stake: 100 }])
+    carry(mut c, around, mut s, 0, 150)
+    assert s.calls == 1 && c.visits.len() == 1 && c.visits[0].line.allowance().0 == 2 && c.upcoming_warm() == 1
+
+    // First 2 transactions fill the peer's 2-stream allowance cleanly.
+    let tx1 = swap(451)
+    let tx2 = swap(452)
+    assert c.take(tx1.clone(), after(150)) == .Taken
+    assert c.take(tx2.clone(), after(155)) == .Taken
+    // Right after filling the 2-stream line, it is no longer reported as having room (0 warm lines with room).
+    assert c.visits[0].line.parcels.len() == 2 && c.upcoming_warm() == 0
+
+    // 3rd transaction arriving immediately must NOT be blackholed into the exhausted 2-stream line!
+    let tx3 = swap(453)
+    assert c.take(tx3.clone(), after(156)) == .Taken
+    assert c.visits[0].line.parcels.len() == 2
+
+    // Carry lets tx1 & tx2 finish ACK on line 1, hangs up exhausted line 1, opens line 2, and lands tx3!
+    carry(mut c, around, mut s, 150, 450)
+    assert s.calls == 2 && s.booths[2].parcels == [tx3.clone()] && s.booths[2].whole == [true]
+    assert c.errands[0].leaders == [identity(2).key] && c.errands[1].leaders == [identity(2).key] && c.errands[2].leaders == [identity(2).key]
+}
+
+test "tpu_forwards_quic pre-warms and lands in parallel alongside primary tpu_quic without affecting Prophet warm count" {
     let (c, around, s) = (Courier.new([7; 32], .Door, std.bytes.of_str(WORD)), neighbours(), street())
     // Give leader 1 both primary door (address 1) and distinct public door_forward (address 7),
-    // and pre-warm 4 upcoming leaders [1, 2, 3, 4] (Prophet 4/4 warm slots).
+    // and pre-warm 5 upcoming leaders [1, 2, 3, 4, 6].
     let i1 = around.roster.find(identity(1).key) ?? 99
     around.roster.nodes[i1].contact.door = .Some(address(1))
     around.roster.nodes[i1].contact.door_forward = .Some(address(7))
@@ -673,38 +712,40 @@ test "tpu_forwards_quic pre-warms and lands in parallel alongside primary tpu_qu
         ScheduledTurn { turn: 951, key: identity(2).key, stake: 100 },
         ScheduledTurn { turn: 952, key: identity(3).key, stake: 100 },
         ScheduledTurn { turn: 953, key: identity(4).key, stake: 100 },
+        ScheduledTurn { turn: 954, key: identity(6).key, stake: 100 },
     ])
     carry(mut c, around, mut s, 0, 150)
-    // 4 primary lines + 1 companion door_forward line = 5 calls, while upcoming_warm still reports 4/4 distinct leaders!
-    assert s.calls == 5 && c.visits.len() == 5 && c.upcoming_warm() == 4
+    // 5 primary lines + 1 companion door_forward line = 6 calls, while upcoming_warm reports 5 distinct leaders!
+    assert s.calls == 6 && c.visits.len() == 6 && c.upcoming_warm() == 5
 
     // Hand in a tx: immediately seals datagrams to BOTH primary door (1) and companion door_forward (7),
-    // plus forward fan-out to T+1 (2) and T+2 (3).
+    // plus FANOUT_MAX (3) forward fan-out to T+1 (2), T+2 (3), and T+3 (4), leaving T+4 (6) untouched.
     c.outbox.clear()
     let tx = swap(402)
     assert c.take(tx.clone(), after(150)) == .Taken
-    assert c.outbox.len() >= 4
+    assert c.outbox.len() >= 5
     carry(mut c, around, mut s, 150, 190)
     assert s.booths[1].parcels == [tx.clone()] && s.booths[1].whole == [true]
     assert s.booths[7].parcels == [tx.clone()] && s.booths[7].whole == [true]
-    assert s.booths[2].parcels == [tx.clone()] && s.booths[3].parcels == [tx.clone()]
-    assert s.booths[4].parcels.is_empty()
-    assert c.tale.prewarm_hits == 1 && c.tale.forward_fanouts == 2
+    assert s.booths[2].parcels == [tx.clone()] && s.booths[3].parcels == [tx.clone()] && s.booths[4].parcels == [tx.clone()]
+    assert s.booths[6].parcels.is_empty()
+    assert c.tale.prewarm_hits == 1 && c.tale.forward_fanouts == 3
 }
 
-test "prewarm_hits and forward fan-out send instantaneously to T, T+1, T+2 before recent_leaders fallback" {
+test "prewarm_hits and forward fan-out send instantaneously to T, T+1, T+2, T+3 before recent_leaders fallback" {
     let (c, around, s) = (courier(), neighbours(), street())
-    // Case 1: Schedule pre-warms [1, 2, 3, 4] BEFORE any on_leader() call (c.leader is all-zero).
+    // Case 1: Schedule pre-warms [1, 2, 3, 4, 6] BEFORE any on_leader() call (c.leader is all-zero).
     c.sync_upcoming(800, [
         ScheduledTurn { turn: 800, key: identity(1).key, stake: 100 },
         ScheduledTurn { turn: 801, key: identity(2).key, stake: 100 },
         ScheduledTurn { turn: 802, key: identity(3).key, stake: 100 },
         ScheduledTurn { turn: 803, key: identity(4).key, stake: 100 },
+        ScheduledTurn { turn: 804, key: identity(6).key, stake: 100 },
     ])
     carry(mut c, around, mut s, 0, 150)
-    assert c.upcoming_warm() == 4 && c.tale.prewarmed == 4
+    assert c.upcoming_warm() == 5 && c.tale.prewarmed == 5
 
-    // Swap arrives: instantaneously hits T (leader 1 via upcoming[0]) + forward fan-out to T+1 (2) and T+2 (3), not T+3 (4).
+    // Swap arrives: instantaneously hits T (leader 1 via upcoming[0]) + FANOUT_MAX (3) forward fan-out to T+1 (2), T+2 (3), T+3 (4), not T+4 (6).
     let tx1 = swap(301)
     assert c.take(tx1.clone(), after(150)) == .Taken
     // Delivered in a single one-way leg + processing ms (no QUIC handshake wait).
@@ -712,8 +753,9 @@ test "prewarm_hits and forward fan-out send instantaneously to T, T+1, T+2 befor
     assert s.booths[1].parcels == [tx1.clone()] && s.booths[1].whole == [true]
     assert s.booths[2].parcels == [tx1.clone()] && s.booths[2].whole == [true]
     assert s.booths[3].parcels == [tx1.clone()] && s.booths[3].whole == [true]
-    assert s.booths[4].parcels.is_empty()
-    assert c.tale.prewarm_hits == 1 && c.tale.forward_fanouts == 2 && c.tale.rebroadcasts == 2
+    assert s.booths[4].parcels == [tx1.clone()] && s.booths[4].whole == [true]
+    assert s.booths[6].parcels.is_empty()
+    assert c.tale.prewarm_hits == 1 && c.tale.forward_fanouts == 3 && c.tale.rebroadcasts == 3
 
     // Case 2: Observed c.leader == 1 plus backward recent leader 6 warm, while upcoming only has [1, 2] open.
     let (c2, around2, s2) = (courier(), neighbours(), street())
@@ -743,9 +785,9 @@ test "prewarm_hits and forward fan-out send instantaneously to T, T+1, T+2 befor
     tale_json.push_byte('}')
     let root = std.json.Cursor.new(tale_json.view_of())
     let cf = root.field("courier")?
-    assert cf.field("prewarmed")?.as_u64()? == 4
+    assert cf.field("prewarmed")?.as_u64()? == 5
     assert cf.field("prewarm_hits")?.as_u64()? == 1
-    assert cf.field("forward_fanouts")?.as_u64()? == 2
+    assert cf.field("forward_fanouts")?.as_u64()? == 3
 }
 
 test "POST /internal/schedule, GET /schedule, and /live prophet telemetry work end-to-end" {

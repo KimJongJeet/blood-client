@@ -34,6 +34,45 @@ pub fn Block.has(b: Block, index: u64) -> bool {
     (b.have[index / SET_SIZE] >> (index % SET_SIZE).to_u32()) & 1 == 1
 }
 
+/// Whether FEC set `set` holds all 32 leader-authenticated data shreds.
+pub fn Block.set_complete(b: Block, set: u64) -> bool {
+    set < b.have.len() && b.have[set] == 0xffff_ffffu32
+}
+
+/// Extracts raw Solana wire transactions from a contiguous, Merkle-chained, complete part spanning
+/// `from_set..=to_set` where `b.closes[to_set]` is true. Returns an empty vector for Header/Footer
+/// markers, tick-only entries, or unreadable/unlinked bytes without mutating `b`.
+pub fn Block.extract_part_txs(b: Block, from_set: u64, to_set: u64) -> Vec<Vec<u8>> {
+    if from_set > to_set || to_set >= b.have.len() || !b.closes[to_set] { return [] }
+    let total_bytes: u64 = 0
+    for set in from_set..=to_set {
+        if !b.set_complete(set) { return [] }
+        if set > 0 && b.links[set] != b.roots[set - 1] { return [] }
+        for i in 0..SET_SIZE { total_bytes += b.data[set * SET_SIZE + i].len() }
+    }
+    let body: Vec<u8> = Vec.with_capacity(total_bytes)
+    for set in from_set..=to_set {
+        for i in 0..SET_SIZE { body.push_bytes(b.data[set * SET_SIZE + i]) }
+    }
+    let r = std.bytes.Reader.new(body)
+    let .Some(count) = r.u64_le() else { return [] }
+    if count == 0 { return [] }
+    let out: Vec<Vec<u8>> = []
+    let signed: Vec<Signed> = []
+    for _ in 0..count {
+        let .Some(_) = r.u64_le() else { return [] }
+        let .Some(_) = read_key(mut r) else { return [] }
+        let .Some(load) = r.u64_le() else { return [] }
+        for _ in 0..load {
+            let start = r.pos()
+            let .Some(_) = read_transaction(mut r, mut signed) else { return [] }
+            let end = r.pos()
+            out.push(body[start..end].to_vec())
+        }
+    }
+    out
+}
+
 /// What became of a shred. A wrong one is not from this leader, or the leader contradicts itself.
 @derive(Copy, Eq, Show)
 pub enum Taken { New, Known, Wrong }

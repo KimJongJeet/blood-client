@@ -2,6 +2,12 @@
 
 import { useEffect } from "react";
 import {
+  type BloodStateSnapshot,
+  getBloodStateSnapshot,
+  isBloodSocketOpen,
+  subscribeBloodState,
+} from "./blood-socket.ts";
+import {
   clampPriorityFee,
   DEFAULT_COMPUTE_UNITS,
   DEFAULT_PRIORITY_FEE_UL,
@@ -46,10 +52,12 @@ export {
   sanitizePriorityTier,
 };
 
-// Shared singleton client store for Blood SVM's 0-RPC Priority Fee Oracle (`/api/fees`).
-// Polls every 4 seconds only while at least one consumer is mounted and the browser tab is visible.
+// Shared singleton client store for Blood SVM's 0-RPC Priority Fee Oracle.
+// Consumes live pushed fees from the singleton `BloodSocket` when connected (pausing redundant
+// 4s `/api/fees` HTTP polling while WS pushes are fresh) and falls back automatically to `/api/fees`.
 
 const POLL_INTERVAL_MS = 4_000;
+const WS_FEES_FRESH_MS = 10_000;
 const FETCH_TIMEOUT_MS = 8_000;
 
 export interface PriorityFeeState {
@@ -100,7 +108,31 @@ let readers = 0;
 let pollTimer: ReturnType<typeof setInterval> | undefined;
 let inFlight = false;
 let lastFetchedAt = 0;
+let lastWsFeesAt = 0;
 let listenersAttached = false;
+let unsubBloodSocket: (() => void) | null = null;
+
+/** Applies pushed fee oracle data from a `BloodSocket` snapshot into the shared store. */
+export function ingestBloodSocketPriorityFees(snap: BloodStateSnapshot): boolean {
+  if (!snap.fees) return false;
+  const candidate =
+    snap.slot !== null && snap.fees.slot === undefined
+      ? { ...snap.fees, slot: snap.slot }
+      : snap.fees;
+  const parsed = parsePriorityFeeOracle(candidate);
+  if (!parsed) return false;
+  const now = snap.feesUpdatedAt ?? snap.updatedAt ?? Date.now();
+  lastWsFeesAt = now;
+  lastFetchedAt = now;
+  const latest = feeStore.get();
+  feeStore.set(buildState(latest.tier, parsed, now, false));
+  return true;
+}
+
+/** True while `BloodSocket` is connected and has pushed fresh fees within the last 10 seconds. */
+export function isPriorityFeeWsFresh(now = Date.now()): boolean {
+  return isBloodSocketOpen() && lastWsFeesAt > 0 && now - lastWsFeesAt < WS_FEES_FRESH_MS;
+}
 
 function readStoredTier(): PriorityFeeTier {
   if (typeof window === "undefined") return DEFAULT_PRIORITY_TIER;
@@ -172,6 +204,7 @@ export async function refreshPriorityFees(): Promise<PriorityFeeOracle | null> {
 
 function handleVisibilityChange(): void {
   if (typeof document === "undefined" || document.hidden || readers <= 0) return;
+  if (isPriorityFeeWsFresh()) return;
   if (Date.now() - lastFetchedAt >= POLL_INTERVAL_MS || !feeStore.get().live) {
     void refreshPriorityFees();
   }
@@ -189,11 +222,22 @@ function startPolling(): void {
     window.addEventListener("storage", handleStorageEvent);
     listenersAttached = true;
   }
-  if (!document.hidden && (Date.now() - lastFetchedAt >= POLL_INTERVAL_MS || !feeStore.get().live)) {
+  if (!unsubBloodSocket) {
+    unsubBloodSocket = subscribeBloodState((snap) => {
+      ingestBloodSocketPriorityFees(snap);
+    });
+    ingestBloodSocketPriorityFees(getBloodStateSnapshot());
+  }
+  if (
+    !document.hidden &&
+    !isPriorityFeeWsFresh() &&
+    (Date.now() - lastFetchedAt >= POLL_INTERVAL_MS || !feeStore.get().live)
+  ) {
     void refreshPriorityFees();
   }
   pollTimer ??= setInterval(() => {
     if (typeof document !== "undefined" && document.hidden) return;
+    if (isPriorityFeeWsFresh()) return;
     void refreshPriorityFees();
   }, POLL_INTERVAL_MS);
 }
@@ -202,6 +246,10 @@ function stopPolling(): void {
   if (pollTimer !== undefined) {
     clearInterval(pollTimer);
     pollTimer = undefined;
+  }
+  if (unsubBloodSocket) {
+    unsubBloodSocket();
+    unsubBloodSocket = null;
   }
   if (listenersAttached && typeof window !== "undefined") {
     document.removeEventListener("visibilitychange", handleVisibilityChange);

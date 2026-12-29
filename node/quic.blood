@@ -106,9 +106,9 @@ priv const AT_LAST: u64 = 2
 /// No datagram of ours is longer. Every road carries this much, and the first ones have to be this long.
 priv const DATAGRAM: u64 = 1200
 /// How many datagrams wait for an answer at most, how many we remember, and how many leave at once.
-priv const FLYING_MAX: u64 = 10
-priv const FLIGHTS_MAX: u64 = 64
-priv const AT_ONCE: u64 = 16
+priv const FLYING_MAX: u64 = 64
+priv const FLIGHTS_MAX: u64 = 128
+priv const AT_ONCE: u64 = 32
 /// How much a server may say in its handshake, and in how many pieces it may arrive out of order.
 priv const TALK_MAX: u64 = 16384
 priv const SPANS_MAX: u64 = 32
@@ -120,8 +120,8 @@ priv const PROBES_MAX: u32 = 5
 /// After so long without a word both sides forget the line, or earlier if the other one says so.
 priv const FORGET_MS: u64 = 15_000
 /// How late an answer may be on top of the way: the server's work, and what it may hold one back for.
-priv const WORK_NS: u64 = 10_000_000
-priv const HOLD_NS: u64 = 25_000_000
+priv const WORK_NS: u64 = 3_000_000
+priv const HOLD_NS: u64 = 5_000_000
 /// A leader's Retry has to leave room for our first message.
 priv const TOKEN_MAX: u64 = 512
 /// The least that is left for frames in a packet: as long as an answer can get.

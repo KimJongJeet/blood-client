@@ -1,7 +1,7 @@
 import { BLOOD_RPC_CORS_HEADERS } from "@/lib/blood-rpc";
 import {
   normalizeSchedulePayload,
-  readNodeDirect,
+  readNode,
   readState,
 } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
@@ -58,8 +58,8 @@ export async function GET(request: Request) {
   }
 
   const [stateSettled, nodeSettled] = await Promise.allSettled([
-    readState("/state/schedule", 0, UPSTREAM_TIMEOUT_MS),
-    readNodeDirect("/schedule", UPSTREAM_TIMEOUT_MS),
+    readState("/state/schedule", 10, UPSTREAM_TIMEOUT_MS),
+    readNode("/schedule", 10),
   ]);
 
   const stateRaw =
@@ -75,7 +75,7 @@ export async function GET(request: Request) {
     headers: {
       ...BLOOD_RPC_CORS_HEADERS,
       "Cache-Control": payload.ok
-        ? "public, s-maxage=2, stale-while-revalidate=5"
+        ? "public, max-age=0, s-maxage=10, stale-while-revalidate=60"
         : "no-store",
       "X-Blood-Source": BLOOD_SOURCE_HEADER,
       "X-Blood-Rpc-Calls": "0",

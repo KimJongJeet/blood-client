@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -68,6 +69,8 @@ const TRANSACTIONS_BUNDLE_ONLY_PATH: &str = "/api/v1/transactions?bundleOnly=tru
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Tight write-path timeout so `sendBundle` / `sendTransaction` never stall for 10s.
+pub const WRITE_REQUEST_TIMEOUT: Duration = Duration::from_millis(1_800);
 const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(20);
 const DEFAULT_ERROR_COOLDOWN: Duration = Duration::from_secs(10);
 const MAX_RETRY_AFTER_COOLDOWN: Duration = Duration::from_secs(30);
@@ -84,8 +87,10 @@ pub struct JitoConfig {
     pub uuid: Option<String>,
     /// TCP + TLS connection timeout per Block Engine attempt.
     pub connect_timeout: Duration,
-    /// End-to-end HTTP request timeout per Block Engine attempt.
+    /// End-to-end HTTP request timeout for read/status Block Engine calls.
     pub request_timeout: Duration,
+    /// Tight per-attempt HTTP timeout for write calls (`sendBundle`, `sendTransaction`).
+    pub write_timeout: Duration,
     /// Per-region cooldown applied on HTTP 429 or JSON-RPC `-32097` rate limit responses.
     pub rate_limit_cooldown: Duration,
     /// Per-region cooldown applied on HTTP 5xx, timeout, or transport failures.
@@ -99,6 +104,7 @@ impl fmt::Debug for JitoConfig {
             .field("uuid", &self.uuid.as_ref().map(|_| "[REDACTED]"))
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
+            .field("write_timeout", &self.write_timeout)
             .field("rate_limit_cooldown", &self.rate_limit_cooldown)
             .field("error_cooldown", &self.error_cooldown)
             .finish()
@@ -112,6 +118,7 @@ impl Default for JitoConfig {
             uuid: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            write_timeout: WRITE_REQUEST_TIMEOUT,
             rate_limit_cooldown: DEFAULT_RATE_LIMIT_COOLDOWN,
             error_cooldown: DEFAULT_ERROR_COOLDOWN,
         }
@@ -122,7 +129,8 @@ impl JitoConfig {
     /// Builds [`JitoConfig`] from environment variables:
     /// - `JITO_UUID`: optional Block Engine auth UUID (`x-jito-auth`)
     /// - `JITO_REGIONS`: optional comma/whitespace-separated region base URLs
-    /// - `JITO_TIMEOUT_MS`: optional per-attempt request timeout in milliseconds
+    /// - `JITO_TIMEOUT_MS`: optional per-attempt read request timeout in milliseconds
+    /// - `JITO_WRITE_TIMEOUT_MS`: optional per-attempt write timeout in milliseconds
     /// - `JITO_COOLDOWN_MS`: optional rate-limit cooldown duration in milliseconds
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
@@ -152,6 +160,14 @@ impl JitoConfig {
             .filter(|&ms| (250..=60_000).contains(&ms))
         {
             cfg.request_timeout = Duration::from_millis(ms);
+        }
+
+        if let Some(ms) = std::env::var("JITO_WRITE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| (100..=30_000).contains(&ms))
+        {
+            cfg.write_timeout = Duration::from_millis(ms);
         }
 
         if let Some(ms) = std::env::var("JITO_COOLDOWN_MS")
@@ -312,14 +328,35 @@ impl RegionSlot {
 /// Lock-free latency-priority multi-region Jito Block Engine JSON-RPC relay.
 pub struct JitoRelay {
     client: Client,
-    regions: Vec<RegionSlot>,
+    regions: Vec<Arc<RegionSlot>>,
     auth_header: Option<HeaderValue>,
     next_tip: AtomicUsize,
     next_rpc_id: AtomicU64,
     epoch: Instant,
+    request_timeout: Duration,
+    write_timeout: Duration,
     rate_limit_cooldown: Duration,
     error_cooldown: Duration,
+    /// Monotonic deadline (ms since `epoch`) until which dual-region racing degrades
+    /// to single-region dispatch after observing any HTTP 429 / `-32097` rate limit.
+    last_rate_limit_until_ms: Arc<AtomicU64>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+struct AttemptContext {
+    client: Client,
+    auth_header: Option<HeaderValue>,
+    epoch: Instant,
+    timeout: Duration,
+    rate_limit_cooldown: Duration,
+    error_cooldown: Duration,
+    last_rate_limit_until_ms: Arc<AtomicU64>,
+}
+
+enum AttemptError {
+    Retryable(String),
+    Terminal(JitoRpcError),
 }
 
 impl Drop for JitoRelay {
@@ -336,6 +373,8 @@ impl fmt::Debug for JitoRelay {
         f.debug_struct("JitoRelay")
             .field("regions", &urls)
             .field("auth_configured", &self.auth_header.is_some())
+            .field("request_timeout", &self.request_timeout)
+            .field("write_timeout", &self.write_timeout)
             .field("rate_limit_cooldown", &self.rate_limit_cooldown)
             .field("error_cooldown", &self.error_cooldown)
             .finish()
@@ -361,7 +400,7 @@ impl JitoRelay {
                 bail!("invalid Jito region URL (expected http:// or https://): {trimmed}");
             }
             if seen.insert(trimmed.clone()) {
-                regions.push(RegionSlot::new(trimmed));
+                regions.push(Arc::new(RegionSlot::new(trimmed)));
             }
         }
         if regions.is_empty() {
@@ -377,9 +416,12 @@ impl JitoRelay {
             _ => None,
         };
 
+        let request_timeout = config.request_timeout;
+        let write_timeout = config.write_timeout.min(config.request_timeout);
+
         let client = Client::builder()
             .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
+            .timeout(request_timeout)
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
             .http2_adaptive_window(true)
@@ -405,6 +447,7 @@ impl JitoRelay {
         info!(
             regions = regions.len(),
             primary = %regions[0].base_url,
+            write_timeout_ms = write_timeout.as_millis() as u64,
             auth_configured = auth_header.is_some(),
             keepalive_active = keepalive_task.is_some(),
             "initialized Amsterdam-first proximity-pinned JitoRelay"
@@ -417,8 +460,11 @@ impl JitoRelay {
             next_tip: AtomicUsize::new(0),
             next_rpc_id: AtomicU64::new(1),
             epoch: Instant::now(),
+            request_timeout,
+            write_timeout,
             rate_limit_cooldown: config.rate_limit_cooldown,
             error_cooldown: config.error_cooldown,
+            last_rate_limit_until_ms: Arc::new(AtomicU64::new(0)),
             keepalive_task,
         })
     }
@@ -437,6 +483,26 @@ impl JitoRelay {
     /// Returns `true` when `JITO_UUID` is configured for `x-jito-auth`.
     pub fn has_auth(&self) -> bool {
         self.auth_header.is_some()
+    }
+
+    /// Returns the configured tight write timeout (`WRITE_REQUEST_TIMEOUT` = 1800 ms default).
+    pub fn write_timeout(&self) -> Duration {
+        self.write_timeout
+    }
+
+    /// Returns `true` when the adaptive rate-limit guard is active (either global UUID auth
+    /// is configured or a recent HTTP 429 / `-32097` cooldown has not yet expired), causing
+    /// `send_parallel_dual` to automatically degrade to 1-region dispatch.
+    pub fn is_rate_limit_guard_active(&self) -> bool {
+        if self.has_auth() {
+            return true;
+        }
+        self.last_rate_limit_until_ms.load(Ordering::Acquire) > self.now_ms()
+    }
+
+    /// Returns `true` when parallel dual-region write racing is currently enabled.
+    pub fn dual_region_active(&self) -> bool {
+        !self.is_rate_limit_guard_active() && self.healthy_region_count() >= 2
     }
 
     /// Returns the number of configured Block Engine regions.
@@ -498,60 +564,86 @@ impl JitoRelay {
     /// Submits an atomic bundle of 1..=5 signed transactions via Jito `sendBundle`.
     ///
     /// Pass `encoding: Some("base64")` or `Some("base58")`, or `None` to rely on
-    /// Jito's default (`base58`).
+    /// Jito's default (`base58`). Uses tight [`WRITE_REQUEST_TIMEOUT`] (1800 ms).
     pub async fn send_bundle(
         &self,
         transactions: &[String],
         encoding: Option<&str>,
     ) -> Result<JitoCallResult<String>> {
-        if transactions.is_empty() {
-            bail!("sendBundle requires at least 1 signed transaction");
-        }
-        if transactions.len() > JITO_MAX_BUNDLE_TXS {
-            bail!(
-                "sendBundle accepts at most {JITO_MAX_BUNDLE_TXS} transactions (got {})",
-                transactions.len()
-            );
-        }
-        if transactions.iter().any(|tx| tx.trim().is_empty()) {
-            bail!("sendBundle contains an empty transaction string");
-        }
+        let params = build_send_bundle_params(transactions, encoding)?;
+        self.call_typed_with_timeout(BUNDLES_PATH, "sendBundle", params, self.write_timeout, None)
+            .await
+    }
 
-        let params = match validate_encoding(encoding)? {
-            Some(enc) => json!([transactions, { "encoding": enc }]),
-            None => json!([transactions]),
-        };
-
-        self.call_typed(BUNDLES_PATH, "sendBundle", params).await
+    /// Submits an atomic bundle of 1..=5 signed transactions by racing the top 2 healthy
+    /// proximity regions (or `preferred_region` + nearest neighbor) in parallel via
+    /// [`Self::send_parallel_dual`], with adaptive 1-region rate-limit guard.
+    pub async fn send_bundle_parallel_dual(
+        &self,
+        transactions: &[String],
+        encoding: Option<&str>,
+        preferred_region: Option<&str>,
+    ) -> Result<JitoCallResult<String>> {
+        let params = build_send_bundle_params(transactions, encoding)?;
+        let raw = self
+            .send_parallel_dual(BUNDLES_PATH, "sendBundle", params, preferred_region)
+            .await?;
+        let typed: String = serde_json::from_value(raw.result).with_context(|| {
+            format!("failed to decode Jito sendBundle result from {}", raw.region)
+        })?;
+        Ok(JitoCallResult {
+            result: typed,
+            region: raw.region,
+            latency_ms: raw.latency_ms,
+            attempts: raw.attempts,
+            bundle_id: raw.bundle_id,
+        })
     }
 
     /// Submits a single signed transaction via Jito `sendTransaction`.
     ///
     /// When `bundle_only` is `true`, posts to `/api/v1/transactions?bundleOnly=true` so
     /// Jito wraps the transaction into a single-tx bundle with revert protection (and
-    /// exposes the bundle ID via [`JitoCallResult::bundle_id`]).
+    /// exposes the bundle ID via [`JitoCallResult::bundle_id`]). Uses tight
+    /// [`WRITE_REQUEST_TIMEOUT`] (1800 ms).
     pub async fn send_transaction(
         &self,
         encoded_tx: &str,
         encoding: Option<&str>,
         bundle_only: bool,
     ) -> Result<JitoCallResult<String>> {
-        if encoded_tx.trim().is_empty() {
-            bail!("sendTransaction requires a non-empty encoded transaction");
-        }
+        let (path, params) = build_send_transaction_params(encoded_tx, encoding, bundle_only)?;
+        self.call_typed_with_timeout(path, "sendTransaction", params, self.write_timeout, None)
+            .await
+    }
 
-        let path = if bundle_only {
-            TRANSACTIONS_BUNDLE_ONLY_PATH
-        } else {
-            TRANSACTIONS_PATH
-        };
-
-        let params = match validate_encoding(encoding)? {
-            Some(enc) => json!([encoded_tx, { "encoding": enc }]),
-            None => json!([encoded_tx]),
-        };
-
-        self.call_typed(path, "sendTransaction", params).await
+    /// Submits a single signed transaction via Jito `sendTransaction` using Prophet geo-pinned
+    /// parallel dual-region racing ([`Self::send_parallel_dual`]), returning on the first 200 OK
+    /// while letting the second region complete detached in the background.
+    pub async fn send_transaction_parallel_dual(
+        &self,
+        encoded_tx: &str,
+        encoding: Option<&str>,
+        bundle_only: bool,
+        preferred_region: Option<&str>,
+    ) -> Result<JitoCallResult<String>> {
+        let (path, params) = build_send_transaction_params(encoded_tx, encoding, bundle_only)?;
+        let raw = self
+            .send_parallel_dual(path, "sendTransaction", params, preferred_region)
+            .await?;
+        let typed: String = serde_json::from_value(raw.result).with_context(|| {
+            format!(
+                "failed to decode Jito sendTransaction result from {}",
+                raw.region
+            )
+        })?;
+        Ok(JitoCallResult {
+            result: typed,
+            region: raw.region,
+            latency_ms: raw.latency_ms,
+            attempts: raw.attempts,
+            bundle_id: raw.bundle_id,
+        })
     }
 
     /// Queries landed/confirmed bundle statuses via Jito `getBundleStatuses` (1..=5 IDs).
@@ -584,6 +676,150 @@ impl JitoRelay {
             .await
     }
 
+    /// Races a Jito write JSON-RPC call across the top 2 healthy proximity regions
+    /// (e.g. Amsterdam `~3.6 ms` + Frankfurt `~8 ms`, or a Prophet leader-preferred region
+    /// paired with the nearest healthy neighbor) via `tokio::select!`, returning immediately
+    /// on the first 200 OK while letting the second region complete detached in the background.
+    ///
+    /// Adaptive rate-limit guard: automatically degrades to 1-region sequential failover
+    /// whenever global `JITO_UUID` auth is configured (`has_auth()`), a recent HTTP 429 /
+    /// `-32097` cooldown is active, or fewer than 2 healthy regions are available.
+    pub async fn send_parallel_dual(
+        &self,
+        path: &str,
+        method: &str,
+        params: Value,
+        preferred_region: Option<&str>,
+    ) -> Result<JitoCallResult<Value>> {
+        let attempt_order = self.select_attempt_order_with_preference(preferred_region);
+        let healthy_count = self.healthy_region_count();
+        let can_dual_race = !self.is_rate_limit_guard_active()
+            && healthy_count >= 2
+            && attempt_order.len() >= 2;
+
+        if !can_dual_race {
+            return self
+                .call_raw_ordered(path, method, params, self.write_timeout, attempt_order)
+                .await;
+        }
+
+        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+        let payload = Arc::new(json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": method,
+            "params": params,
+        }));
+        let ctx = self.attempt_context(self.write_timeout);
+
+        let primary_idx = attempt_order[0];
+        let secondary_idx = attempt_order[1];
+        let primary_slot = Arc::clone(&self.regions[primary_idx]);
+        let secondary_slot = Arc::clone(&self.regions[secondary_idx]);
+
+        let p_ctx = ctx.clone();
+        let p_path = path.to_string();
+        let p_method = method.to_string();
+        let p_payload = Arc::clone(&payload);
+        let mut h1 = tokio::spawn(async move {
+            execute_single_region_attempt(&p_ctx, &primary_slot, &p_path, &p_method, &p_payload, 1)
+                .await
+        });
+
+        let s_ctx = ctx.clone();
+        let s_path = path.to_string();
+        let s_method = method.to_string();
+        let s_payload = Arc::clone(&payload);
+        let mut h2 = tokio::spawn(async move {
+            execute_single_region_attempt(
+                &s_ctx,
+                &secondary_slot,
+                &s_path,
+                &s_method,
+                &s_payload,
+                1,
+            )
+            .await
+        });
+
+        let (first_err, second_res) = tokio::select! {
+            r1 = &mut h1 => {
+                match r1 {
+                    Ok(Ok(call_res)) => {
+                        // First 200 OK won; dropping `h2` leaves the 2nd region task detached.
+                        return Ok(call_res);
+                    }
+                    Ok(Err(err1)) => (err1, h2.await),
+                    Err(join_err) => (
+                        AttemptError::Retryable(format!("primary dual-region task error: {join_err}")),
+                        h2.await,
+                    ),
+                }
+            }
+            r2 = &mut h2 => {
+                match r2 {
+                    Ok(Ok(call_res)) => {
+                        // Secondary region returned 200 OK first; dropping `h1` lets primary finish detached.
+                        return Ok(call_res);
+                    }
+                    Ok(Err(err2)) => (err2, h1.await),
+                    Err(join_err) => (
+                        AttemptError::Retryable(format!("secondary dual-region task error: {join_err}")),
+                        h1.await,
+                    ),
+                }
+            }
+        };
+
+        let second_err = match second_res {
+            Ok(Ok(mut call_res)) => {
+                call_res.attempts = 2;
+                return Ok(call_res);
+            }
+            Ok(Err(err2)) => err2,
+            Err(join_err) => {
+                AttemptError::Retryable(format!("peer dual-region task error: {join_err}"))
+            }
+        };
+
+        // If either healthy region rejected the payload with a terminal RPC error (e.g. -32602),
+        // surface it immediately rather than burning remaining fallback regions.
+        if let AttemptError::Terminal(rpc_err) = first_err {
+            return Err(anyhow::Error::new(rpc_err));
+        }
+        if let AttemptError::Terminal(rpc_err) = second_err {
+            return Err(anyhow::Error::new(rpc_err));
+        }
+
+        let mut last_err = match (first_err, second_err) {
+            (AttemptError::Retryable(e1), AttemptError::Retryable(e2)) => {
+                format!("{e1}; {e2}")
+            }
+            _ => unreachable!(),
+        };
+
+        // Both raced regions failed transiently; continue sequential failover across remaining regions.
+        for (offset, region_idx) in attempt_order.into_iter().skip(2).enumerate() {
+            let slot = Arc::clone(&self.regions[region_idx]);
+            match execute_single_region_attempt(&ctx, &slot, path, method, &payload, offset + 3)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(AttemptError::Terminal(rpc_err)) => {
+                    return Err(anyhow::Error::new(rpc_err));
+                }
+                Err(AttemptError::Retryable(err_msg)) => {
+                    last_err = err_msg;
+                }
+            }
+        }
+
+        Err(anyhow!(
+            "all {} Jito Block Engine regions failed for {method}: {last_err}",
+            self.regions.len()
+        ))
+    }
+
     /// Executes an arbitrary Jito Block Engine JSON-RPC call with latency-priority
     /// proximity selection, per-region atomic cooldown, and automatic failover across regions.
     pub async fn call_raw(
@@ -592,201 +828,54 @@ impl JitoRelay {
         method: &str,
         params: Value,
     ) -> Result<JitoCallResult<Value>> {
+        let timeout = if is_write_method(method) {
+            self.write_timeout
+        } else {
+            self.request_timeout
+        };
         let attempt_order = self.select_attempt_order();
+        self.call_raw_ordered(path, method, params, timeout, attempt_order)
+            .await
+    }
+
+    async fn call_raw_ordered(
+        &self,
+        path: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        attempt_order: Vec<usize>,
+    ) -> Result<JitoCallResult<Value>> {
         let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
-        let payload = json!({
+        let payload = Arc::new(json!({
             "jsonrpc": "2.0",
             "id": rpc_id,
             "method": method,
             "params": params,
-        });
-
+        }));
+        let ctx = self.attempt_context(timeout);
         let mut last_err: Option<String> = None;
 
         for (attempt_idx, region_idx) in attempt_order.into_iter().enumerate() {
-            let slot = &self.regions[region_idx];
-            let url = format!("{}{}", slot.base_url, path);
-            let started = Instant::now();
-
-            let mut req = self
-                .client
-                .post(&url)
-                .header(CONTENT_TYPE, "application/json")
-                .json(&payload);
-
-            if let Some(ref auth) = self.auth_header {
-                req = req.header(JITO_AUTH_HEADER, auth.clone());
-            }
-
-            let resp = match req.send().await {
-                Ok(r) => r,
-                Err(err) => {
-                    slot.requests_err.fetch_add(1, Ordering::Relaxed);
-                    self.mark_cooldown(slot, self.error_cooldown);
-                    warn!(
-                        region = %slot.base_url,
-                        method,
-                        attempt = attempt_idx + 1,
-                        error = %err,
-                        "Jito Block Engine transport error; failing over"
-                    );
-                    last_err = Some(format!("{} transport error: {err}", slot.base_url));
-                    continue;
-                }
-            };
-
-            let status = resp.status();
-            let retry_after = parse_retry_after(resp.headers().get(RETRY_AFTER));
-            let bundle_id = resp
-                .headers()
-                .get(JITO_BUNDLE_ID_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-
-            let body_bytes = match resp.bytes().await {
-                Ok(b) => b,
-                Err(err) => {
-                    slot.requests_err.fetch_add(1, Ordering::Relaxed);
-                    self.mark_cooldown(slot, self.error_cooldown);
-                    warn!(
-                        region = %slot.base_url,
-                        method,
-                        attempt = attempt_idx + 1,
-                        error = %err,
-                        "failed to read Jito Block Engine response body; failing over"
-                    );
-                    last_err = Some(format!("{} read error: {err}", slot.base_url));
-                    continue;
-                }
-            };
-
-            let latency_ms = started.elapsed().as_millis() as u64;
-
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                slot.rate_limits.fetch_add(1, Ordering::Relaxed);
-                slot.requests_err.fetch_add(1, Ordering::Relaxed);
-                let cd = effective_rate_limit_cooldown(self.rate_limit_cooldown, retry_after);
-                self.mark_cooldown(slot, cd);
-                warn!(
-                    region = %slot.base_url,
-                    method,
-                    cooldown_ms = cd.as_millis() as u64,
-                    "Jito Block Engine HTTP 429; cooling down region and failing over"
-                );
-                last_err = Some(format!("{} returned HTTP 429 Too Many Requests", slot.base_url));
-                continue;
-            }
-
-            if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
-                slot.requests_err.fetch_add(1, Ordering::Relaxed);
-                self.mark_cooldown(slot, self.error_cooldown);
-                warn!(
-                    region = %slot.base_url,
-                    method,
-                    http_status = status.as_u16(),
-                    "Jito Block Engine transient HTTP error; cooling down region and failing over"
-                );
-                last_err = Some(format!("{} returned HTTP {}", slot.base_url, status.as_u16()));
-                continue;
-            }
-
-            // Try to decode JSON-RPC envelope even on 4xx so Jito rate-limit or client errors are surfaced cleanly.
-            let parsed = serde_json::from_slice::<JsonRpcEnvelope>(&body_bytes);
-
-            if !status.is_success() {
-                if let Ok(env) = parsed {
-                    if let Some(rpc_err) = env.error {
-                        if is_retryable_rpc_error(&rpc_err) {
-                            slot.rate_limits.fetch_add(1, Ordering::Relaxed);
-                            slot.requests_err.fetch_add(1, Ordering::Relaxed);
-                            let cd =
-                                effective_rate_limit_cooldown(self.rate_limit_cooldown, retry_after);
-                            self.mark_cooldown(slot, cd);
-                            warn!(
-                                region = %slot.base_url,
-                                method,
-                                code = rpc_err.code,
-                                "Jito Block Engine retryable RPC error on HTTP {}; failing over",
-                                status.as_u16()
-                            );
-                            last_err = Some(format!("{} ({rpc_err})", slot.base_url));
-                            continue;
-                        }
-                        // Terminal client error (do not cooldown healthy region).
-                        return Err(anyhow::Error::new(rpc_err));
-                    }
-                }
-                let snippet = body_snippet(&body_bytes);
-                return Err(anyhow!(
-                    "Jito Block Engine {} rejected {method} with HTTP {}: {snippet}",
-                    slot.base_url,
-                    status.as_u16()
-                ));
-            }
-
-            let envelope = match parsed {
-                Ok(env) => env,
-                Err(err) => {
-                    slot.requests_err.fetch_add(1, Ordering::Relaxed);
-                    self.mark_cooldown(slot, self.error_cooldown);
-                    warn!(
-                        region = %slot.base_url,
-                        method,
-                        error = %err,
-                        "invalid JSON-RPC response from Jito Block Engine; failing over"
-                    );
-                    last_err = Some(format!("{} invalid JSON: {err}", slot.base_url));
-                    continue;
-                }
-            };
-
-            if let Some(rpc_err) = envelope.error {
-                if is_retryable_rpc_error(&rpc_err) {
-                    slot.rate_limits.fetch_add(1, Ordering::Relaxed);
-                    slot.requests_err.fetch_add(1, Ordering::Relaxed);
-                    let cd = effective_rate_limit_cooldown(self.rate_limit_cooldown, retry_after);
-                    self.mark_cooldown(slot, cd);
-                    warn!(
-                        region = %slot.base_url,
-                        method,
-                        code = rpc_err.code,
-                        "Jito Block Engine rate-limit/congestion RPC error; failing over"
-                    );
-                    last_err = Some(format!("{} ({rpc_err})", slot.base_url));
-                    continue;
-                }
-                // Healthy Block Engine rejected invalid params / tx simulation; surface immediately.
-                slot.requests_ok.fetch_add(1, Ordering::Relaxed);
-                return Err(anyhow::Error::new(rpc_err));
-            }
-
-            let Some(result) = envelope.result else {
-                slot.requests_err.fetch_add(1, Ordering::Relaxed);
-                self.mark_cooldown(slot, self.error_cooldown);
-                last_err = Some(format!(
-                    "{} JSON-RPC response missing both result and error",
-                    slot.base_url
-                ));
-                continue;
-            };
-
-            slot.requests_ok.fetch_add(1, Ordering::Relaxed);
-            debug!(
-                region = %slot.base_url,
+            let slot = Arc::clone(&self.regions[region_idx]);
+            match execute_single_region_attempt(
+                &ctx,
+                &slot,
+                path,
                 method,
-                latency_ms,
-                attempts = attempt_idx + 1,
-                "Jito Block Engine call succeeded"
-            );
-
-            return Ok(JitoCallResult {
-                result,
-                region: slot.base_url.clone(),
-                latency_ms,
-                attempts: attempt_idx + 1,
-                bundle_id,
-            });
+                &payload,
+                attempt_idx + 1,
+            )
+            .await
+            {
+                Ok(res) => return Ok(res),
+                Err(AttemptError::Terminal(rpc_err)) => {
+                    return Err(anyhow::Error::new(rpc_err));
+                }
+                Err(AttemptError::Retryable(err_msg)) => {
+                    last_err = Some(err_msg);
+                }
+            }
         }
 
         Err(anyhow!(
@@ -802,7 +891,22 @@ impl JitoRelay {
         method: &str,
         params: Value,
     ) -> Result<JitoCallResult<T>> {
-        let raw = self.call_raw(path, method, params).await?;
+        self.call_typed_with_timeout(path, method, params, self.request_timeout, None)
+            .await
+    }
+
+    async fn call_typed_with_timeout<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        preferred_region: Option<&str>,
+    ) -> Result<JitoCallResult<T>> {
+        let attempt_order = self.select_attempt_order_with_preference(preferred_region);
+        let raw = self
+            .call_raw_ordered(path, method, params, timeout, attempt_order)
+            .await?;
         let typed: T = serde_json::from_value(raw.result)
             .with_context(|| format!("failed to decode Jito {method} result from {}", raw.region))?;
         Ok(JitoCallResult {
@@ -814,6 +918,19 @@ impl JitoRelay {
         })
     }
 
+    #[inline]
+    fn attempt_context(&self, timeout: Duration) -> AttemptContext {
+        AttemptContext {
+            client: self.client.clone(),
+            auth_header: self.auth_header.clone(),
+            epoch: self.epoch,
+            timeout,
+            rate_limit_cooldown: self.rate_limit_cooldown,
+            error_cooldown: self.error_cooldown,
+            last_rate_limit_until_ms: Arc::clone(&self.last_rate_limit_until_ms),
+        }
+    }
+
     /// Returns monotonic milliseconds since relay initialization (always `>= 1`,
     /// so `0` unambiguously represents "no active cooldown").
     #[inline]
@@ -821,6 +938,7 @@ impl JitoRelay {
         (self.epoch.elapsed().as_millis() as u64).saturating_add(1)
     }
 
+    #[cfg(test)]
     fn mark_cooldown(&self, slot: &RegionSlot, cooldown: Duration) {
         let now = self.now_ms();
         slot.record_failure_at(now);
@@ -836,6 +954,13 @@ impl JitoRelay {
     /// 1. All healthy (non-cooled-down) regions in strict proximity order (Amsterdam -> Frankfurt -> London -> NY -> Tokyo).
     /// 2. Any cooled-down regions sorted by least-recently-failed (then soonest cooldown expiry, then proximity) as last-resort fallback.
     fn select_attempt_order(&self) -> Vec<usize> {
+        self.select_attempt_order_with_preference(None)
+    }
+
+    /// Same as [`Self::select_attempt_order`], optionally promoting a healthy leader-preferred
+    /// region matching `preferred_region` (e.g. `"frankfurt"`, `"london"`, `"ny"`, `"tokyo"`)
+    /// to position 0 while preserving strict proximity order for all remaining regions.
+    fn select_attempt_order_with_preference(&self, preferred_region: Option<&str>) -> Vec<usize> {
         let len = self.regions.len();
         let now = self.now_ms();
 
@@ -852,6 +977,24 @@ impl JitoRelay {
             }
         }
 
+        if let Some(hint) = preferred_region
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let hint_lower = hint.to_ascii_lowercase();
+            if let Some(pos) = healthy.iter().position(|&idx| {
+                self.regions[idx]
+                    .base_url
+                    .to_ascii_lowercase()
+                    .contains(&hint_lower)
+            }) {
+                if pos > 0 {
+                    let chosen = healthy.remove(pos);
+                    healthy.insert(0, chosen);
+                }
+            }
+        }
+
         if !cooling.is_empty() {
             cooling.sort_unstable_by_key(|&(last_failed, until, idx)| (last_failed, until, idx));
             healthy.extend(cooling.into_iter().map(|(_, _, idx)| idx));
@@ -859,6 +1002,281 @@ impl JitoRelay {
 
         healthy
     }
+}
+
+#[inline]
+#[allow(dead_code)]
+fn is_write_method(method: &str) -> bool {
+    matches!(method, "sendBundle" | "sendTransaction")
+}
+
+fn build_send_bundle_params(transactions: &[String], encoding: Option<&str>) -> Result<Value> {
+    if transactions.is_empty() {
+        bail!("sendBundle requires at least 1 signed transaction");
+    }
+    if transactions.len() > JITO_MAX_BUNDLE_TXS {
+        bail!(
+            "sendBundle accepts at most {JITO_MAX_BUNDLE_TXS} transactions (got {})",
+            transactions.len()
+        );
+    }
+    if transactions.iter().any(|tx| tx.trim().is_empty()) {
+        bail!("sendBundle contains an empty transaction string");
+    }
+
+    Ok(match validate_encoding(encoding)? {
+        Some(enc) => json!([transactions, { "encoding": enc }]),
+        None => json!([transactions]),
+    })
+}
+
+fn build_send_transaction_params(
+    encoded_tx: &str,
+    encoding: Option<&str>,
+    bundle_only: bool,
+) -> Result<(&'static str, Value)> {
+    if encoded_tx.trim().is_empty() {
+        bail!("sendTransaction requires a non-empty encoded transaction");
+    }
+
+    let path = if bundle_only {
+        TRANSACTIONS_BUNDLE_ONLY_PATH
+    } else {
+        TRANSACTIONS_PATH
+    };
+
+    let params = match validate_encoding(encoding)? {
+        Some(enc) => json!([encoded_tx, { "encoding": enc }]),
+        None => json!([encoded_tx]),
+    };
+    Ok((path, params))
+}
+
+#[inline]
+fn ctx_now_ms(ctx: &AttemptContext) -> u64 {
+    (ctx.epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+fn mark_slot_cooldown(ctx: &AttemptContext, slot: &RegionSlot, cooldown: Duration, is_rate_limit: bool) {
+    let now = ctx_now_ms(ctx);
+    slot.record_failure_at(now);
+    let add_ms = cooldown.as_millis() as u64;
+    if add_ms == 0 {
+        return;
+    }
+    let until = now.saturating_add(add_ms);
+    slot.apply_cooldown(until);
+    if is_rate_limit {
+        ctx.last_rate_limit_until_ms.fetch_max(until, Ordering::AcqRel);
+    }
+}
+
+async fn execute_single_region_attempt(
+    ctx: &AttemptContext,
+    slot: &RegionSlot,
+    path: &str,
+    method: &str,
+    payload: &Value,
+    attempt_num: usize,
+) -> std::result::Result<JitoCallResult<Value>, AttemptError> {
+    let url = format!("{}{}", slot.base_url, path);
+    let started = Instant::now();
+
+    let mut req = ctx
+        .client
+        .post(&url)
+        .timeout(ctx.timeout)
+        .header(CONTENT_TYPE, "application/json")
+        .json(payload);
+
+    if let Some(ref auth) = ctx.auth_header {
+        req = req.header(JITO_AUTH_HEADER, auth.clone());
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            slot.requests_err.fetch_add(1, Ordering::Relaxed);
+            mark_slot_cooldown(ctx, slot, ctx.error_cooldown, false);
+            warn!(
+                region = %slot.base_url,
+                method,
+                attempt = attempt_num,
+                error = %err,
+                "Jito Block Engine transport error; failing over"
+            );
+            return Err(AttemptError::Retryable(format!(
+                "{} transport error: {err}",
+                slot.base_url
+            )));
+        }
+    };
+
+    let status = resp.status();
+    let retry_after = parse_retry_after(resp.headers().get(RETRY_AFTER));
+    let bundle_id = resp
+        .headers()
+        .get(JITO_BUNDLE_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let body_bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(err) => {
+            slot.requests_err.fetch_add(1, Ordering::Relaxed);
+            mark_slot_cooldown(ctx, slot, ctx.error_cooldown, false);
+            warn!(
+                region = %slot.base_url,
+                method,
+                attempt = attempt_num,
+                error = %err,
+                "failed to read Jito Block Engine response body; failing over"
+            );
+            return Err(AttemptError::Retryable(format!(
+                "{} read error: {err}",
+                slot.base_url
+            )));
+        }
+    };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        slot.rate_limits.fetch_add(1, Ordering::Relaxed);
+        slot.requests_err.fetch_add(1, Ordering::Relaxed);
+        let cd = effective_rate_limit_cooldown(ctx.rate_limit_cooldown, retry_after);
+        mark_slot_cooldown(ctx, slot, cd, true);
+        warn!(
+            region = %slot.base_url,
+            method,
+            cooldown_ms = cd.as_millis() as u64,
+            "Jito Block Engine HTTP 429; cooling down region and failing over"
+        );
+        return Err(AttemptError::Retryable(format!(
+            "{} returned HTTP 429 Too Many Requests",
+            slot.base_url
+        )));
+    }
+
+    if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+        slot.requests_err.fetch_add(1, Ordering::Relaxed);
+        mark_slot_cooldown(ctx, slot, ctx.error_cooldown, false);
+        warn!(
+            region = %slot.base_url,
+            method,
+            http_status = status.as_u16(),
+            "Jito Block Engine transient HTTP error; cooling down region and failing over"
+        );
+        return Err(AttemptError::Retryable(format!(
+            "{} returned HTTP {}",
+            slot.base_url,
+            status.as_u16()
+        )));
+    }
+
+    // Try to decode JSON-RPC envelope even on 4xx so Jito rate-limit or client errors are surfaced cleanly.
+    let parsed = serde_json::from_slice::<JsonRpcEnvelope>(&body_bytes);
+
+    if !status.is_success() {
+        if let Ok(env) = parsed {
+            if let Some(rpc_err) = env.error {
+                if is_retryable_rpc_error(&rpc_err) {
+                    slot.rate_limits.fetch_add(1, Ordering::Relaxed);
+                    slot.requests_err.fetch_add(1, Ordering::Relaxed);
+                    let cd = effective_rate_limit_cooldown(ctx.rate_limit_cooldown, retry_after);
+                    mark_slot_cooldown(ctx, slot, cd, true);
+                    warn!(
+                        region = %slot.base_url,
+                        method,
+                        code = rpc_err.code,
+                        "Jito Block Engine retryable RPC error on HTTP {}; failing over",
+                        status.as_u16()
+                    );
+                    return Err(AttemptError::Retryable(format!(
+                        "{} ({rpc_err})",
+                        slot.base_url
+                    )));
+                }
+                return Err(AttemptError::Terminal(rpc_err));
+            }
+        }
+        let snippet = body_snippet(&body_bytes);
+        return Err(AttemptError::Terminal(JitoRpcError {
+            code: -32000,
+            message: format!(
+                "Jito Block Engine {} rejected {method} with HTTP {}: {snippet}",
+                slot.base_url,
+                status.as_u16()
+            ),
+            data: None,
+        }));
+    }
+
+    let envelope = match parsed {
+        Ok(env) => env,
+        Err(err) => {
+            slot.requests_err.fetch_add(1, Ordering::Relaxed);
+            mark_slot_cooldown(ctx, slot, ctx.error_cooldown, false);
+            warn!(
+                region = %slot.base_url,
+                method,
+                error = %err,
+                "invalid JSON-RPC response from Jito Block Engine; failing over"
+            );
+            return Err(AttemptError::Retryable(format!(
+                "{} invalid JSON: {err}",
+                slot.base_url
+            )));
+        }
+    };
+
+    if let Some(rpc_err) = envelope.error {
+        if is_retryable_rpc_error(&rpc_err) {
+            slot.rate_limits.fetch_add(1, Ordering::Relaxed);
+            slot.requests_err.fetch_add(1, Ordering::Relaxed);
+            let cd = effective_rate_limit_cooldown(ctx.rate_limit_cooldown, retry_after);
+            mark_slot_cooldown(ctx, slot, cd, true);
+            warn!(
+                region = %slot.base_url,
+                method,
+                code = rpc_err.code,
+                "Jito Block Engine rate-limit/congestion RPC error; failing over"
+            );
+            return Err(AttemptError::Retryable(format!(
+                "{} ({rpc_err})",
+                slot.base_url
+            )));
+        }
+        slot.requests_ok.fetch_add(1, Ordering::Relaxed);
+        return Err(AttemptError::Terminal(rpc_err));
+    }
+
+    let Some(result) = envelope.result else {
+        slot.requests_err.fetch_add(1, Ordering::Relaxed);
+        mark_slot_cooldown(ctx, slot, ctx.error_cooldown, false);
+        return Err(AttemptError::Retryable(format!(
+            "{} JSON-RPC response missing both result and error",
+            slot.base_url
+        )));
+    };
+
+    slot.requests_ok.fetch_add(1, Ordering::Relaxed);
+    debug!(
+        region = %slot.base_url,
+        method,
+        latency_ms,
+        attempts = attempt_num,
+        "Jito Block Engine call succeeded"
+    );
+
+    Ok(JitoCallResult {
+        result,
+        region: slot.base_url.clone(),
+        latency_ms,
+        attempts: attempt_num,
+        bundle_id,
+    })
 }
 
 /// Spawns a lightweight background keep-alive warm-up task that keeps TLS + HTTP/2
@@ -1462,5 +1880,225 @@ mod tests {
             .await
             .is_err());
         assert!(relay.get_inflight_bundle_statuses(&[]).await.is_err());
+    }
+
+    async fn spawn_delayed_mock_jito(
+        status: AxumStatusCode,
+        response: Value,
+        delay: Duration,
+    ) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let resp_bundles = response.clone();
+        let router = Router::new()
+            .route(
+                BUNDLES_PATH,
+                post(move || {
+                    let h = Arc::clone(&hits_clone);
+                    let resp = resp_bundles.clone();
+                    async move {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        h.fetch_add(1, Ordering::SeqCst);
+                        (status, Json(resp))
+                    }
+                }),
+            )
+            .route(
+                TRANSACTIONS_PATH,
+                post({
+                    let h = Arc::clone(&hits);
+                    let resp = response.clone();
+                    move || {
+                        let h = Arc::clone(&h);
+                        let resp = resp.clone();
+                        async move {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            h.fetch_add(1, Ordering::SeqCst);
+                            (status, Json(resp))
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    #[test]
+    fn write_timeout_defaults_to_1800ms_and_preferred_region_promotes_healthy_match() {
+        let cfg = JitoConfig::default();
+        assert_eq!(cfg.write_timeout, Duration::from_millis(1_800));
+        let relay = JitoRelay::new(cfg).expect("relay init");
+        assert_eq!(relay.write_timeout(), WRITE_REQUEST_TIMEOUT);
+        assert!(relay.dual_region_active());
+
+        // Prophet leader-preferred hint promotes matching healthy region to index 0, keeping Amsterdam next.
+        assert_eq!(
+            relay.select_attempt_order_with_preference(Some("frankfurt")),
+            vec![1, 0, 2, 3, 4]
+        );
+        assert_eq!(
+            relay.select_attempt_order_with_preference(Some("ny")),
+            vec![3, 0, 1, 2, 4]
+        );
+        assert_eq!(
+            relay.select_attempt_order_with_preference(Some("unknown-city")),
+            vec![0, 1, 2, 3, 4]
+        );
+    }
+
+    #[tokio::test]
+    async fn send_parallel_dual_wins_first_ok_detaches_slower_and_enforces_rate_limit_guard() {
+        // 1. Primary is slow (220 ms), secondary is fast (0 ms) -> secondary wins immediately and primary finishes detached.
+        let (slow_url, slow_hits) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"slow-bundle","id":1}),
+            Duration::from_millis(220),
+        )
+        .await;
+        let (fast_url, fast_hits) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"fast-bundle","id":1}),
+            Duration::ZERO,
+        )
+        .await;
+
+        let relay = JitoRelay::new(JitoConfig {
+            regions: vec![slow_url.clone(), fast_url.clone()],
+            ..JitoConfig::default()
+        })
+        .unwrap();
+        assert!(relay.dual_region_active());
+
+        let t0 = Instant::now();
+        let res = relay
+            .send_bundle_parallel_dual(&["AQID".to_string()], Some("base64"), None)
+            .await
+            .expect("parallel dual should succeed via fast secondary");
+        let elapsed = t0.elapsed();
+        assert_eq!(res.result, "fast-bundle");
+        assert_eq!(res.region, fast_url);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "parallel dual must return on first 200 OK without waiting 220ms; took {:?}",
+            elapsed
+        );
+
+        // Wait for detached slower region to complete cleanly in the background.
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Adaptive guard with global UUID auth (`has_auth() == true`): degrades to 1-region only.
+        let (auth_r1, auth_r1_hits) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"auth-primary","id":1}),
+            Duration::ZERO,
+        )
+        .await;
+        let (auth_r2, auth_r2_hits) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"auth-secondary","id":1}),
+            Duration::ZERO,
+        )
+        .await;
+        let auth_relay = JitoRelay::new(JitoConfig {
+            regions: vec![auth_r1.clone(), auth_r2],
+            uuid: Some("global-uuid-token".to_string()),
+            ..JitoConfig::default()
+        })
+        .unwrap();
+        assert!(auth_relay.is_rate_limit_guard_active());
+        assert!(!auth_relay.dual_region_active());
+
+        let auth_res = auth_relay
+            .send_transaction_parallel_dual("AQID", Some("base64"), false, None)
+            .await
+            .expect("single-region auth call should succeed");
+        assert_eq!(auth_res.result, "auth-primary");
+        assert_eq!(auth_res.region, auth_r1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(auth_r1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(auth_r2_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Adaptive guard on HTTP 429: first dual call fails over to healthy peer and activates
+        //    rate-limit guard so subsequent call degrades to 1-region until cooldown expires.
+        let (rl_url, _) = spawn_delayed_mock_jito(
+            AxumStatusCode::TOO_MANY_REQUESTS,
+            json!({"jsonrpc":"2.0","error":{"code":-32097,"message":"Rate limit exceeded"},"id":1}),
+            Duration::ZERO,
+        )
+        .await;
+        let (ok2_url, ok2_hits) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"ok-region-2","id":1}),
+            Duration::ZERO,
+        )
+        .await;
+        let (ok3_url, ok3_hits) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"ok-region-3","id":1}),
+            Duration::ZERO,
+        )
+        .await;
+
+        let rl_relay = JitoRelay::new(JitoConfig {
+            regions: vec![rl_url, ok2_url.clone(), ok3_url],
+            rate_limit_cooldown: Duration::from_secs(5),
+            ..JitoConfig::default()
+        })
+        .unwrap();
+
+        let r_first = rl_relay
+            .send_bundle_parallel_dual(&["AQID".to_string()], Some("base64"), None)
+            .await
+            .expect("healthy region 2 should win while region 1 returns 429");
+        assert_eq!(r_first.region, ok2_url);
+        // Wait briefly for region 1's 429 task if it was racing concurrently.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(rl_relay.is_rate_limit_guard_active());
+        assert!(!rl_relay.dual_region_active());
+
+        // Next call must degrade to 1-region (hits only ok2, NOT ok3 even though ok3 is healthy!).
+        let r_second = rl_relay
+            .send_bundle_parallel_dual(&["AQID".to_string()], Some("base64"), None)
+            .await
+            .expect("degraded 1-region call should hit ok2");
+        assert_eq!(r_second.region, ok2_url);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(ok2_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(ok3_hits.load(Ordering::SeqCst), 0);
+
+        // 4. Write timeout enforcement: write call times out quickly using `write_timeout` (not 10s).
+        let (hang_url, _) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"too-late","id":1}),
+            Duration::from_millis(600),
+        )
+        .await;
+        let fast_to_relay = JitoRelay::new(JitoConfig {
+            regions: vec![hang_url],
+            request_timeout: Duration::from_secs(10),
+            write_timeout: Duration::from_millis(120),
+            ..JitoConfig::default()
+        })
+        .unwrap();
+        let t_to = Instant::now();
+        let err = fast_to_relay
+            .send_bundle_parallel_dual(&["AQID".to_string()], Some("base64"), None)
+            .await;
+        assert!(err.is_err());
+        assert!(
+            t_to.elapsed() < Duration::from_millis(400),
+            "write timeout should cut off promptly, took {:?}",
+            t_to.elapsed()
+        );
     }
 }

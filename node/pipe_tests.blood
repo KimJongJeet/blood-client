@@ -486,7 +486,8 @@ test "Desk accepts POST /market/rpc/simulate-bundle and ?inner=1 into pipe frame
     }
 }
 
-test "Desk supports non-blocking HTTP/1.1 keep-alive with 5s idle timeout, 100-req cap, and framing guards" {
+test "Desk supports non-blocking HTTP/1.1 keep-alive with 120s idle timeout, 100k-req cap, and framing guards" {
+    assert KEEP_ALIVE_IDLE_NS == 120_000_000_000 && KEEP_ALIVE_MAX_REQS == 100_000
     provide { std.sys.Host } {
         let (listener, addr) = test_listener()?
         defer std.sys.Net.close_quiet(move listener)
@@ -522,7 +523,7 @@ test "Desk supports non-blocking HTTP/1.1 keep-alive with 5s idle timeout, 100-r
         std.sys.Net.send(ka_peer, b"GET /live HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n")?
         desk.serve(mut poll, ka_token, pages, mut l, after(110))
         let r1 = recv_available(ka_peer).into_str()?
-        assert r1.starts_with("HTTP/1.1 200 OK\r\n") && r1.contains("Connection: keep-alive\r\n") && r1.contains("Keep-Alive: timeout=5, max=100\r\n")
+        assert r1.starts_with("HTTP/1.1 200 OK\r\n") && r1.contains("Connection: keep-alive\r\n") && r1.contains("Keep-Alive: timeout=120, max=100000\r\n")
         assert desk.callers.contains(ka_fd)
 
         // Request 2 on SAME socket: POST /send -> keep-alive stays open.
@@ -557,10 +558,10 @@ test "Desk supports non-blocking HTTP/1.1 keep-alive with 5s idle timeout, 100-r
         let r45 = recv_available(ka_peer).into_str()?
         assert r45.contains("{\"ok\":true}") && r45.contains("{\"nodes\":[]}") && desk.callers.contains(ka_fd)
 
-        // 2. Idle timeout (5s): still alive at +4900ms, swept cleanly at +5001ms!
-        desk.sweep(mut poll, mut l.courier, after(5050))
+        // 2. Idle timeout (120s): still alive at +119900ms, swept cleanly at +120001ms!
+        desk.sweep(mut poll, mut l.courier, after(120_050))
         assert desk.callers.contains(ka_fd)
-        desk.sweep(mut poll, mut l.courier, after(5151))
+        desk.sweep(mut poll, mut l.courier, after(120_151))
         assert !desk.callers.contains(ka_fd)
 
         // 3. Explicit Connection: close and HTTP/1.0 close immediately.
@@ -572,31 +573,131 @@ test "Desk supports non-blocking HTTP/1.1 keep-alive with 5s idle timeout, 100-r
         ] {
             let p = std.sys.Net.connect(addr, .None)?
             defer std.sys.Net.close_quiet(move p)
-            desk.welcome(listener, mut poll, after(6000))
+            desk.welcome(listener, mut poll, after(130_000))
             let fd = pending_caller_fd(desk)
             std.sys.Net.send(p, raw_req)?
             std.sys.Net.set_nonblocking(p, true)?
-            desk.serve(mut poll, fd.to_u64() + FIRST_CALLER, pages, mut l, after(6010))
+            desk.serve(mut poll, fd.to_u64() + FIRST_CALLER, pages, mut l, after(130_010))
             let resp = recv_available(p).into_str()?
             assert resp.contains("Connection: close\r\n") && !desk.callers.contains(fd)
         }
 
-        // 4. Max 100 requests per keep-alive connection: 1..99 keep-alive, 100th closes cleanly.
+        // 4. Max 100,000 requests per keep-alive connection: (max-1)th stays open, max-th closes cleanly.
         let cap_peer = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move cap_peer)
-        desk.welcome(listener, mut poll, after(7000))
+        desk.welcome(listener, mut poll, after(140_000))
         let cap_fd = pending_caller_fd(desk)
         let cap_token = cap_fd.to_u64() + FIRST_CALLER
         std.sys.Net.set_nonblocking(cap_peer, true)?
-        for req_i in 1u64..=KEEP_ALIVE_MAX_REQS {
+        for req_i in 1u64..=3 {
             std.sys.Net.send(cap_peer, b"GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
-            desk.serve(mut poll, cap_token, pages, mut l, after(7000 + req_i))
+            desk.serve(mut poll, cap_token, pages, mut l, after(140_000 + req_i))
             let resp = recv_available(cap_peer).into_str()?
-            if req_i < KEEP_ALIVE_MAX_REQS {
-                assert resp.contains("Connection: keep-alive\r\n") && desk.callers.contains(cap_fd)
-            } else {
-                assert resp.contains("Connection: close\r\n") && !desk.callers.contains(cap_fd)
-            }
+            assert resp.contains("Connection: keep-alive\r\n") && desk.callers.contains(cap_fd)
         }
+        if desk.callers.remove(cap_fd) is .Some(caller) {
+            caller.requests = KEEP_ALIVE_MAX_REQS - 2
+            desk.callers.insert(cap_fd, move caller)
+        }
+        std.sys.Net.send(cap_peer, b"GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        desk.serve(mut poll, cap_token, pages, mut l, after(140_010))
+        let resp_penult = recv_available(cap_peer).into_str()?
+        assert resp_penult.contains("Connection: keep-alive\r\n") && desk.callers.contains(cap_fd)
+
+        std.sys.Net.send(cap_peer, b"GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        desk.serve(mut poll, cap_token, pages, mut l, after(140_011))
+        let resp_last = recv_available(cap_peer).into_str()?
+        assert resp_last.contains("Connection: close\r\n") && !desk.callers.contains(cap_fd)
     }
+}
+
+test "Pipe.confirm_from_lane releases held block immediately on authenticated child shred 0 and rejects orphans" {
+    let me = identity(1)
+    let start = genesis(1000)
+    let b1 = make(me, 1002, start, 1_766_732_001_000, 2)
+    let b2 = make(me, 1003, b1, 1_766_732_002_000, 1)
+    let b3_orphan = make(me, 1004, b1, 1_766_732_003_000, 1)
+
+    let l = Ledger.new(7, 50093, no_courier())
+    // Closed pipe does nothing.
+    l.pipe.confirm_from_lane(l.lane, l.past)
+    assert l.pipe.queue.is_empty() && l.pipe.told == 0
+
+    // Open pipe (queue[0] is the HTTP 200 handshake).
+    l.pipe.start()
+    assert l.pipe.queue.len() == 1
+
+    // Block 1002 passes verification and is held pending child confirmation.
+    let r1 = read_made(b1, me, start)
+    l.pipe.read(r1, 1002, 1000, 4)
+    l.past.push(Past {
+        slot: 1002
+        parent: 1000
+        id: b1.id
+        leader: Badge { id: 1, name: base58(me.key), client: 5 }
+        shreds: 128
+        transactions: 2
+        signatures: 2
+        made_ms: r1.made_ms
+        late_ms: 4
+    })
+    assert l.pipe.queue.len() == 1 && l.pipe.told == 0 && l.pipe.held is .Some(_)
+
+    // Empty lane or unauthenticated child (leader == .None) does NOT release block 1002.
+    l.pipe.confirm_from_lane(l.lane, l.past)
+    assert l.pipe.queue.len() == 1 && l.pipe.told == 0
+    l.open(1003, after(100))
+    l.pipe.confirm_from_lane(l.lane, l.past)
+    assert l.pipe.queue.len() == 1 && l.pipe.told == 0
+
+    // Feed ONLY shred 0 of child slot 1003 (leader-signed Header referencing b1.id; block 1003 is still Filling).
+    l.lane[0].leader = .Some(Badge { id: 1, name: base58(me.key), client: 5 })
+    l.lane[0].block.maker = me.key
+    let .Some(s0) = read_shred(b2.shreds[0]) else { assert false; return }
+    assert l.lane[0].block.take(s0, b2.shreds[0]) == .New
+    assert !l.lane[0].block.is_whole() && l.lane[0].phase == .Filling
+
+    // Refused child never confirms even with matching shred 0.
+    l.lane[0].phase = .Refused
+    l.pipe.confirm_from_lane(l.lane, l.past)
+    assert l.pipe.queue.len() == 1 && l.pipe.told == 0
+    l.lane[0].phase = .Filling
+
+    // Authenticated Filling child shred 0 releases block 1002 immediately (0 ms wait for child completion).
+    l.pipe.confirm_from_lane(l.lane, l.past)
+    assert l.pipe.told == 1 && l.pipe.queue.len() == 2 && l.pipe.held is .None
+    let frame1 = l.pipe.queue[1].view_of()
+    assert frame1[4] == 1 && std.bytes.load_u64_le(frame1, 5) == 1002 && std.bytes.load_u64_le(frame1, 13) == 1000
+    assert piped(frame1).len() == 2
+
+    // When block 1003 later completes and calls Pipe.read, block 1002 is NOT duplicated.
+    let r2 = read_made(b2, me, b1)
+    l.pipe.read(r2, 1003, 1002, 5)
+    l.past.push(Past {
+        slot: 1003
+        parent: 1002
+        id: b2.id
+        leader: Badge { id: 1, name: base58(me.key), client: 5 }
+        shreds: 128
+        transactions: 1
+        signatures: 1
+        made_ms: r2.made_ms
+        late_ms: 5
+    })
+    assert l.pipe.told == 1 && l.pipe.queue.len() == 2 && l.pipe.dropped == 0 && l.pipe.held is .Some(_)
+
+    // Orphan safety: slot 1004 builds on 1002 (orphaning held slot 1003).
+    // Child shred 0 of 1004 must NOT confirm 1003, and Pipe.read(1004) drops 1003 cleanly.
+    l.lane.clear()
+    l.open(1004, after(200))
+    l.lane[0].leader = .Some(Badge { id: 1, name: base58(me.key), client: 5 })
+    l.lane[0].block.maker = me.key
+    let .Some(s0_orphan) = read_shred(b3_orphan.shreds[0]) else { assert false; return }
+    assert l.lane[0].block.take(s0_orphan, b3_orphan.shreds[0]) == .New
+    l.pipe.confirm_from_lane(l.lane, l.past)
+    assert l.pipe.told == 1 && l.pipe.queue.len() == 2 && l.pipe.held is .Some(_)
+
+    let r3 = read_made(b3_orphan, me, b1)
+    l.pipe.read(r3, 1004, 1002, 6)
+    assert l.pipe.told == 1 && l.pipe.queue.len() == 2 && l.pipe.dropped == 1
 }

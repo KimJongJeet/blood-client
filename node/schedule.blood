@@ -11,8 +11,8 @@ namespace bloodclient
 pub const SCHEDULE_MAX: u64 = 256
 /// Maximum HTTP request body size accepted for `POST /internal/schedule` (64 KiB).
 pub const SCHEDULE_POST_MAX: u64 = 65_536
-/// Default look-ahead window in leader turns (`T, T+1, T+2, T+3`, 16 slots total).
-pub const UPCOMING_MAX: u64 = 4
+/// Default look-ahead window in leader turns (`T..T+5`, 6 turns / 24 slots total).
+pub const UPCOMING_MAX: u64 = 6
 
 /// Wire format constants for the locked `BSCH` v1 binary frame contract.
 priv const BSCH_VERSION: u8 = 1

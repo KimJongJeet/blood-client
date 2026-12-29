@@ -173,7 +173,7 @@ test "Tap follows canonical 1-block confirmation and stays idle with zero client
     assert t.held is .None && t.ready.is_empty() && t.told == 0
 
     // With 1 active client, slot 1002 is held until slot 1003 builds on it.
-    t.sync_clients(1)
+    t.sync_clients(1, 0)
     t.read(read_made(one, me, start), 1002, 1000, 1_766_730_001)
     assert t.ready.is_empty() && t.told == 0
     t.read(read_made(two, me, one), 1003, 1002, 1_766_730_002)
@@ -186,13 +186,13 @@ test "Tap follows canonical 1-block confirmation and stays idle with zero client
     assert t.ready.len() == 1 && t.told == 1 && t.dropped == 1
 
     // Dropping the last client clears held and ready buffers immediately.
-    t.sync_clients(0)
+    t.sync_clients(0, 0)
     assert t.held is .None && t.ready.is_empty()
 }
 
 test "TapClient enforces bounded 64 MB outbox cap strictly" {
     assert TAP_CLIENTS_MAX == 4 && TAP_WAITING_MAX == 64_000_000
-    let c = TapClient.new()
+    let c = TapClient.new(false)
     assert !c.is_full() && c.waiting == TAP_HANDSHAKE.len() && c.queue.len() == 1
 
     // Push right up to TAP_WAITING_MAX succeeds; 1 byte past TAP_WAITING_MAX is rejected cleanly.
@@ -383,7 +383,7 @@ test "Ledger.pass feeds BTAP frames to Tap independently of whether Pipe is open
     let l = Ledger.new(7, 50093, no_courier())
     let w = crowd(chain(1020, []))
     // Primary Pipe remains closed, while 1 Tap reader is active.
-    l.tap.sync_clients(1)
+    l.tap.sync_clients(1, 0)
     assert !l.pipe.open && l.tap.clients == 1
 
     let t = play_landing(mut l, mut c, mut w, 0)
@@ -409,7 +409,7 @@ test "Tap.confirm_from_lane releases held block immediately on authenticated chi
     let b3_orphan = make(me, 1004, b1, 1_766_732_003_000, 1)
 
     let l = Ledger.new(7, 50093, no_courier())
-    l.tap.sync_clients(1)
+    l.tap.sync_clients(1, 0)
 
     // 1. Block 1002 passes verification and is held pending child confirmation.
     let r1 = read_made(b1, me, start)
@@ -483,5 +483,218 @@ test "Tap.confirm_from_lane releases held block immediately on authenticated chi
     let r3 = read_made(b3_orphan, me, b1)
     l.tap.read(r3, 1004, 1002, tap_block_time(r3.made_ms, 0))
     assert l.tap.told == 1 && l.tap.ready.len() == 1 && l.tap.dropped == 1
+}
+
+/// Decoded BTAP v2 `EARLY_BATCH` (`type = 3`) frame for strict wire verification.
+priv struct DecodedEarlyBatch {
+    slot: u64
+    parent_slot: u64
+    set_idx: u32
+    txs: Vec<Vec<u8>>
+}
+
+priv fn decode_early_slot_frame(frame: [u8]) -> (u64, u64) {
+    assert frame.len() == TAP_HEADER_LEN + TAP_EARLY_SLOT_PAYLOAD_LEN
+    assert frame[0..4].eq(b"BTAP")
+    assert std.bytes.load_u32_le(frame, 4).to_u64() == TAP_EARLY_SLOT_PAYLOAD_LEN
+    assert frame[8] == TAP_TYPE_EARLY_SLOT
+    (std.bytes.load_u64_le(frame, 9), std.bytes.load_u64_le(frame, 17))
+}
+
+priv fn decode_early_batch_frame(frame: [u8]) -> DecodedEarlyBatch {
+    assert frame.len() >= TAP_HEADER_LEN + TAP_EARLY_BATCH_FIXED_PAYLOAD_LEN
+    assert frame[0..4].eq(b"BTAP")
+    let frame_len = std.bytes.load_u32_le(frame, 4).to_u64()
+    assert frame_len == frame.len() - TAP_HEADER_LEN
+    let r = std.bytes.Reader.new(frame[TAP_HEADER_LEN..frame.len()])
+    assert r.u8() == .Some(TAP_TYPE_EARLY_BATCH)
+    let slot = r.u64_le() ?? 0
+    let parent_slot = r.u64_le() ?? 0
+    let set_idx = r.u32_le() ?? 0
+    let tx_count = r.u32_le() ?? 0
+    let txs: Vec<Vec<u8>> = []
+    for _ in 0..tx_count.to_u64() {
+        let tx_len = r.u32_le() ?? 0
+        let raw = r.take(tx_len.to_u64()) ?? b""
+        assert raw.len() == tx_len.to_u64()
+        txs.push(raw.to_vec())
+    }
+    assert r.remaining() == 0
+    DecodedEarlyBatch { slot, parent_slot, set_idx, txs: move txs }
+}
+
+test "BTAP v2 EARLY_SLOT and EARLY_BATCH exact framing, real mainnet extraction, and strict opt-in isolation" {
+    // 1. Strict query-parameter parsing for GET /tap?early=1.
+    assert is_tap_early_request(b"GET /tap?early=1 HTTP/1.1\r\n\r\n")
+    assert is_tap_early_request(b"GET /tap?client=state&early=1 HTTP/1.1\r\n\r\n")
+    assert is_tap_early_request(b"GET /tap?early=1&client=state HTTP/1.1\r\n\r\n")
+    assert !is_tap_early_request(b"GET /tap HTTP/1.1\r\n\r\n")
+    assert !is_tap_early_request(b"GET /tap?early=0 HTTP/1.1\r\n\r\n")
+    assert !is_tap_early_request(b"GET /tap?early=10 HTTP/1.1\r\n\r\n")
+    assert !is_tap_early_request(b"GET /tap?xearly=1 HTTP/1.1\r\n\r\n")
+    assert !is_tap_early_request(b"GET /tap?client=state HTTP/1.1\r\n\r\n")
+
+    // 2. Exact byte offsets of type=2 (EARLY_SLOT) and type=3 (EARLY_BATCH).
+    let slot_f = tap_early_slot_frame(300_000_005, 300_000_004)
+    assert slot_f.len() == 25
+    assert decode_early_slot_frame(slot_f.view_of()) == (300_000_005, 300_000_004)
+
+    let tx_a = payment(identity(1), identity(1), 11).view_of().to_vec()
+    let tx_b = payment(identity(1), identity(1), 22).view_of().to_vec()
+    let batch_f = tap_early_batch_frame(300_000_005, 300_000_004, 7, [tx_a.clone(), tx_b.clone()])
+    let dec_b = decode_early_batch_frame(batch_f.view_of())
+    assert dec_b.slot == 300_000_005 && dec_b.parent_slot == 300_000_004 && dec_b.set_idx == 7
+    assert dec_b.txs.len() == 2 && dec_b.txs[0] == tx_a && dec_b.txs[1] == tx_b
+
+    // 3. Shred-by-shred extraction on a real mainnet block emits EARLY_SLOT on shred 0 and ALL 247 raw txs via EARLY_BATCH before ends_block!
+    provide { std.sys.Host } {
+        let shreds = capture("block")?
+        let maker = from_hex(MAKER)?
+        let l = Ledger.new(7, 50093, no_courier())
+        l.tap.sync_clients(1, 1)
+        l.open(486108995, after(100))
+        l.lane[0].leader = .Some(Badge { id: 1, name: base58(maker), client: 5 })
+        l.lane[0].block.maker = maker
+
+        // Feed ONLY shred 0 -> EARLY_SLOT emitted immediately with 0 batches yet.
+        let .Some(s0) = read_shred(shreds[0]) else { assert false; return }
+        assert l.on_shred(address(10), s0, shreds[0], after(101))
+        assert l.tap.early_slots == 1 && l.tap.early_batches == 0 && l.tap.early_ready.len() == 1
+        assert decode_early_slot_frame(l.tap.early_ready[0].view_of()) == (486108995, 486108994)
+
+        // Feed shreds 1..414 (strictly BEFORE ends_block shred 415!): EARLY_BATCH frames stream out as FEC sets close!
+        for k in 1..(shreds.len() - 1) {
+            let .Some(sk) = read_shred(shreds[k]) else { assert false; return }
+            assert l.on_shred(address(10), sk, shreds[k], after(101 + k))
+        }
+        assert !l.lane[0].block.ended && l.tap.early_batches > 0
+
+        // Collect all transactions from emitted EARLY_BATCH frames and match against full Block.read().
+        let early_txs: Vec<Vec<u8>> = []
+        let prev_set: u32 = 0
+        for fi in 1..l.tap.early_ready.len() {
+            let db = decode_early_batch_frame(l.tap.early_ready[fi].view_of())
+            assert db.slot == 486108995 && db.parent_slot == 486108994 && db.set_idx > prev_set
+            prev_set = db.set_idx
+            for tx in db.txs { early_txs.push(tx.clone()) }
+        }
+        let full_x = real_block(1)?.read(.None)?
+        let full_v1 = decode_tap_frame(tap_block_frame(full_x, 486108995, 486108994, 0).view_of())
+        assert early_txs.len() == full_v1.txs.len() && early_txs.len() == 247
+        for ti in 0..early_txs.len() {
+            assert early_txs[ti] == full_v1.txs[ti]
+        }
+    }
+
+    // 4. Out-of-order FEC set arrival waits for set 1 before flushing sets 1 and 2 in contiguous order.
+    let me = identity(1)
+    let g = genesis(1000)
+    let m1 = make(me, 1002, g, 1_766_733_001_000, 2)
+    let m2 = make(me, 1003, m1, 1_766_733_002_000, 1)
+    let lo = Ledger.new(7, 50093, no_courier())
+    lo.tap.sync_clients(1, 1)
+    lo.open(1002, after(100))
+    lo.lane[0].leader = .Some(Badge { id: 1, name: base58(me.key), client: 5 })
+    lo.lane[0].block.maker = me.key
+    // Feed set 0 (header) and set 2 (2nd entry) BEFORE set 1 (1st entry).
+    for idx in 0..SET_SIZE {
+        let .Some(s) = read_shred(m1.shreds[idx]) else { assert false; return }
+        assert lo.on_shred(address(10), s, m1.shreds[idx], after(110))
+    }
+    for idx in (2 * SET_SIZE)..(3 * SET_SIZE) {
+        let .Some(s) = read_shred(m1.shreds[idx]) else { assert false; return }
+        assert lo.on_shred(address(10), s, m1.shreds[idx], after(111))
+    }
+    // Only EARLY_SLOT emitted so far; set 2 waits for set 1 to keep strict contiguous chain order.
+    assert lo.tap.early_slots == 1 && lo.tap.early_batches == 0
+    // Completing set 1 immediately flushes BOTH set 1 and set 2 in order!
+    for idx in SET_SIZE..(2 * SET_SIZE) {
+        let .Some(s) = read_shred(m1.shreds[idx]) else { assert false; return }
+        assert lo.on_shred(address(10), s, m1.shreds[idx], after(112))
+    }
+    assert lo.tap.early_batches == 2 && lo.tap.early_ready.len() == 3
+    let o1 = decode_early_batch_frame(lo.tap.early_ready[1].view_of())
+    let o2 = decode_early_batch_frame(lo.tap.early_ready[2].view_of())
+    assert o1.set_idx == 1 && o1.txs.len() == 1 && o1.txs[0].view_of().eq(payment(me, me, 100_200).view_of())
+    assert o2.set_idx == 2 && o2.txs.len() == 1 && o2.txs[0].view_of().eq(payment(me, me, 100_201).view_of())
+
+    // 5. End-to-end Desk socket test: GET /tap (v1) NEVER gets type 2/3, while GET /tap?early=1 gets type 2, 3, and 1!
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(7, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+        let right = "X-Send-Key: $WORD\r\n"
+
+        // Connect standard v1 tap client (`GET /tap`).
+        let v1_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move v1_peer)
+        desk.welcome(listener, mut poll, after(100))
+        let v1_fd = pending_caller_fd(desk)
+        std.sys.Net.send(v1_peer, std.bytes.of_str("GET /tap HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(v1_peer, true)?
+        desk.serve(mut poll, v1_fd.to_u64() + FIRST_CALLER, pages, mut l, after(105))
+        assert recv_available(v1_peer).view_of().eq(std.bytes.of_str(TAP_HANDSHAKE))
+        assert l.tap.clients == 1 && l.tap.early_clients == 0
+
+        // Connect opt-in v2 early tap client (`GET /tap?early=1`).
+        let v2_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move v2_peer)
+        desk.welcome(listener, mut poll, after(110))
+        let v2_fd = pending_caller_fd(desk)
+        std.sys.Net.send(v2_peer, std.bytes.of_str("GET /tap?early=1 HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(v2_peer, true)?
+        desk.serve(mut poll, v2_fd.to_u64() + FIRST_CALLER, pages, mut l, after(115))
+        assert recv_available(v2_peer).view_of().eq(std.bytes.of_str(TAP_HANDSHAKE))
+        assert l.tap.clients == 2 && l.tap.early_clients == 1
+
+        // Feed shreds of block 1002 through Ledger.on_shred and flush early frames.
+        l.open(1002, after(120))
+        l.lane[0].leader = .Some(Badge { id: 1, name: base58(me.key), client: 5 })
+        l.lane[0].block.maker = me.key
+        for shred in m1.shreds {
+            let .Some(s) = read_shred(shred) else { assert false; return }
+            assert l.on_shred(address(10), s, shred, after(125))
+        }
+        desk.tell_tap(mut l.tap, mut poll)
+
+        // v1 client receives NOTHING yet (strictly BTAP v1); v2 client receives EARLY_SLOT + 2 EARLY_BATCH frames!
+        assert recv_tap_available(v1_peer, 65_536).is_empty()
+        let v2_early = recv_tap_available(v2_peer, 65_536)
+        assert v2_early.len() > 25
+        let pos: u64 = 0
+        let seen_types: Vec<u8> = []
+        while pos < v2_early.len() {
+            assert v2_early[pos..pos + 4].eq(b"BTAP")
+            let flen = std.bytes.load_u32_le(v2_early, pos + 4).to_u64()
+            let ftype = v2_early[pos + 8]
+            seen_types.push(ftype)
+            if ftype == TAP_TYPE_EARLY_SLOT {
+                assert decode_early_slot_frame(v2_early[pos..pos + 8 + flen]) == (1002, 1000)
+            } else if ftype == TAP_TYPE_EARLY_BATCH {
+                let db = decode_early_batch_frame(v2_early[pos..pos + 8 + flen])
+                assert db.slot == 1002 && db.parent_slot == 1000 && db.txs.len() == 1
+            }
+            pos += 8 + flen
+        }
+        assert seen_types == [2u8, 3u8, 3u8]
+
+        // Now confirm block 1002 (type = 1): BOTH v1 and v2 receive the identical confirmed BTAP v1 block frame!
+        let r1 = read_made(m1, me, g)
+        let r2 = read_made(m2, me, m1)
+        l.tap.read(r1, 1002, 1000, tap_block_time(r1.made_ms, 0))
+        l.tap.read(r2, 1003, 1002, tap_block_time(r2.made_ms, 0))
+        desk.tell_tap(mut l.tap, mut poll)
+
+        let v1_block = recv_tap_available(v1_peer, 65_536)
+        let v2_block = recv_tap_available(v2_peer, 65_536)
+        assert v1_block == v2_block
+        let d_v1 = decode_tap_frame(v1_block.view_of())
+        assert d_v1.version == 1 && d_v1.slot == 1002 && d_v1.parent_slot == 1000 && d_v1.txs.len() == 2
+    }
 }
 

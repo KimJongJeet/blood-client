@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod appendvec;
 mod db;
 mod events;
@@ -130,8 +134,117 @@ async fn shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn build_tokio_runtime_with_workers(workers: Option<usize>) -> Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    if let Some(threads) = workers.filter(|&n| n > 0) {
+        builder.worker_threads(threads);
+    }
+    builder
+        .build()
+        .context("failed to construct blood-state tokio runtime")
+}
+
+fn build_tokio_runtime() -> Result<tokio::runtime::Runtime> {
+    let workers = std::env::var("TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    build_tokio_runtime_with_workers(workers)
+}
+
+#[cfg(unix)]
+fn bind_unix_listener(socket_path: &std::path::Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = socket_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create unix socket directory {}", parent.display())
+            })?;
+        }
+    }
+
+    match std::fs::remove_file(socket_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to remove stale unix socket {}",
+                    socket_path.display()
+                )
+            });
+        }
+    }
+
+    let listener = tokio::net::UnixListener::bind(socket_path)
+        .with_context(|| format!("failed to bind unix socket {}", socket_path.display()))?;
+
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666)).with_context(
+        || {
+            format!(
+                "failed to chmod 0666 on unix socket {}",
+                socket_path.display()
+            )
+        },
+    )?;
+
+    Ok(listener)
+}
+
+#[cfg(unix)]
+async fn serve_unix_listener(
+    listener: tokio::net::UnixListener,
+    router: axum::Router,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    use hyper::body::Incoming;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::service::TowerToHyperService;
+    use tower::ServiceExt as _;
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        warn!(error = %err, "unix socket accept error");
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        continue;
+                    }
+                };
+                let io = TokioIo::new(stream);
+                let svc = router
+                    .clone()
+                    .map_request(|req: hyper::Request<Incoming>| req.map(axum::body::Body::new));
+                let hyper_svc = TowerToHyperService::new(svc);
+                tokio::spawn(async move {
+                    if let Err(err) = Builder::new(TokioExecutor::new())
+                        .serve_connection_with_upgrades(io, hyper_svc)
+                        .await
+                    {
+                        tracing::debug!(error = %err, "unix socket connection closed");
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let rt = build_tokio_runtime()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("blood_state=info,warn"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -183,6 +296,7 @@ async fn main() -> Result<()> {
         node_url.clone(),
         send_key.clone(),
     ));
+    rpc.attach_hub(Arc::clone(&hub));
     let snapshot_progress = Arc::new(RwLock::new(initial_progress));
     let snapshot_active = Arc::new(AtomicBool::new(false));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -232,13 +346,51 @@ async fn main() -> Result<()> {
     let listener = bind_tcp_listener(&bind_addr)
         .with_context(|| format!("failed to bind blood-state HTTP listener on {bind_addr}"))?;
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut tcp_shutdown_rx = shutdown_rx.clone();
+
+    #[cfg(unix)]
+    let (unix_socket_path, unix_handle) = {
+        let sock_env = env_string("STATE_UNIX_SOCKET", "");
+        if !sock_env.is_empty() {
+            let sock_path = PathBuf::from(&sock_env);
+            let unix_listener = bind_unix_listener(&sock_path)?;
+            info!(socket = %sock_path.display(), "blood-state Unix domain socket listening");
+            let handle = tokio::spawn(serve_unix_listener(
+                unix_listener,
+                router.clone(),
+                shutdown_rx.clone(),
+            ));
+            (Some(sock_path), Some(handle))
+        } else {
+            (None, None)
+        }
+    };
+
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
     info!(addr = %bind_addr, "blood-state HTTP server listening");
 
     axum::serve(listener, router)
         .tcp_nodelay(true)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            let _ = tcp_shutdown_rx.wait_for(|&v| v).await;
+        })
         .await
         .context("blood-state HTTP server exited with error")?;
+
+    #[cfg(unix)]
+    {
+        if let Some(handle) = unix_handle {
+            let _ = handle.await;
+        }
+        if let Some(sock_path) = unix_socket_path {
+            let _ = std::fs::remove_file(&sock_path);
+        }
+    }
 
     // Cancel background tasks and drop remaining Arc<StateDb> handles so RocksDB flushes cleanly.
     shutdown_flag.store(true, Ordering::Release);
@@ -261,10 +413,59 @@ async fn main() -> Result<()> {
 mod main_tests {
     use super::*;
 
+    #[test]
+    fn build_tokio_runtime_accepts_explicit_and_default_worker_counts() {
+        let rt_explicit =
+            build_tokio_runtime_with_workers(Some(2)).expect("build 2-worker tokio runtime");
+        let val = rt_explicit.block_on(async { 42u32 });
+        assert_eq!(val, 42);
+
+        let rt_default =
+            build_tokio_runtime_with_workers(None).expect("build default tokio runtime");
+        let val2 = rt_default.block_on(async { 99u32 });
+        assert_eq!(val2, 99);
+    }
+
     #[tokio::test]
     async fn bind_tcp_listener_binds_with_nodelay_and_backlog() {
         let listener = bind_tcp_listener("127.0.0.1:0").expect("bind ephemeral loopback port");
         let addr = listener.local_addr().expect("read local addr");
         assert!(addr.port() > 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_domain_socket_cleans_stale_sets_0666_and_serves_http() {
+        use axum::routing::get;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("blood-state-test.sock");
+        // Write a stale file at the socket path to verify stale cleanup works.
+        std::fs::write(&sock_path, b"stale").unwrap();
+
+        let listener = bind_unix_listener(&sock_path).expect("bind unix socket");
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o666);
+
+        let router = axum::Router::new().route("/ping", get(|| async { "pong" }));
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let server_task = tokio::spawn(serve_unix_listener(listener, router, rx));
+
+        let mut client = tokio::net::UnixStream::connect(&sock_path)
+            .await
+            .expect("connect to unix socket");
+        client
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected response: {resp}");
+        assert!(resp.ends_with("pong"), "unexpected body: {resp}");
+
+        let _ = tx.send(true);
+        server_task.await.unwrap();
     }
 }

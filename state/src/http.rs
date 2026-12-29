@@ -4,7 +4,9 @@ use crate::jito::{
     BundleStatusesResult, InflightBundleStatusesResult, JitoRelay, JitoRpcError,
     JITO_TIP_ACCOUNTS,
 };
-use crate::rpc::{handle_rpc_get, handle_rpc_options, handle_rpc_post, RpcEngine};
+use crate::rpc::{
+    extract_client_ip, handle_rpc_get, handle_rpc_options, handle_rpc_post, RpcEngine, RpcGetQuery,
+};
 use crate::schedule::{ScheduleManager, ScheduleStatusResponse};
 use crate::snapshot::{run_snapshot_bootstrap, SnapshotConfig};
 use crate::types::{
@@ -138,9 +140,14 @@ pub fn spawn_snapshot_if_idle(state: &Arc<AppState>) -> bool {
 }
 
 /// Builds the Axum HTTP router serving all Level 3 Blood State endpoints under `/state/*`, `/ws`,
-/// direct single-hop Solana JSON-RPC 2.0 on `/`, `/rpc`, and `/state/rpc`, and WebSocket upgrade
-/// defense-in-depth on `GET /`.
+/// direct single-hop Solana JSON-RPC 2.0 on `/`, `/rpc`, and `/state/rpc` (including read-only
+/// `GET /rpc?m=...`), idempotent HTTP/3 0-RTT CDN-cacheable `GET /v1/*` routes, and WebSocket
+/// upgrade defense-in-depth on `GET /`.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    // Attach the shared SubscriptionHub so RpcEngine reads 0-hop FeeOracle snapshots
+    // and publishes `bloodStateSubscribe` deltas on live slot/blockhash/fee advances.
+    state.rpc.attach_hub(Arc::clone(&state.hub));
+
     let seed_route = post(handle_seed).layer(DefaultBodyLimit::max(SEED_BODY_LIMIT));
     let root_route = get(handle_root_get)
         .post(handle_rpc_post)
@@ -157,6 +164,52 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", root_route)
         .route("/rpc", rpc_route())
         .route("/state/rpc", rpc_route())
+        .route("/v1/slot", get(handle_v1_slot).options(handle_rpc_options))
+        .route(
+            "/v1/blockhash",
+            get(handle_v1_blockhash).options(handle_rpc_options),
+        )
+        .route("/v1/fees", get(handle_v1_fees).options(handle_rpc_options))
+        .route(
+            "/v1/schedule",
+            get(handle_v1_schedule).options(handle_rpc_options),
+        )
+        .route("/v1/live", get(handle_v1_live).options(handle_rpc_options))
+        .route(
+            "/v1/overview",
+            get(handle_v1_overview).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/tx/:sig",
+            get(handle_v1_tx).options(handle_rpc_options),
+        )
+        .route(
+            "/v1/block/:slot",
+            get(handle_v1_block).options(handle_rpc_options),
+        )
+        .route("/state/v1/slot", get(handle_v1_slot).options(handle_rpc_options))
+        .route(
+            "/state/v1/blockhash",
+            get(handle_v1_blockhash).options(handle_rpc_options),
+        )
+        .route("/state/v1/fees", get(handle_v1_fees).options(handle_rpc_options))
+        .route(
+            "/state/v1/schedule",
+            get(handle_v1_schedule).options(handle_rpc_options),
+        )
+        .route("/state/v1/live", get(handle_v1_live).options(handle_rpc_options))
+        .route(
+            "/state/v1/overview",
+            get(handle_v1_overview).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/tx/:sig",
+            get(handle_v1_tx).options(handle_rpc_options),
+        )
+        .route(
+            "/state/v1/block/:slot",
+            get(handle_v1_block).options(handle_rpc_options),
+        )
         .route("/state/health", get(handle_health))
         .route("/state/schedule", get(handle_get_schedule))
         .route("/state/schedule/refresh", post(handle_schedule_refresh))
@@ -801,19 +854,108 @@ fn decode_json_seed_batch(body: &[u8]) -> Result<(u64, Vec<([u8; 32], StoredAcco
 // HTTP Route Handlers
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Default, Deserialize)]
+struct V1FeesQuery {
+    account: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct V1TxQuery {
+    encoding: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V1BlockQuery {
+    transaction_details: Option<String>,
+}
+
 async fn handle_root_get(
     ws: Option<WebSocketUpgrade>,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    query: Query<RpcGetQuery>,
 ) -> Response {
     if let Some(ws) = ws {
-        return crate::ws::handle_ws_upgrade(ws, Arc::clone(&state.hub), Arc::clone(&state.db))
-            .await;
+        let client_ip = extract_client_ip(&headers);
+        return crate::ws::handle_ws_upgrade(
+            ws,
+            Arc::clone(&state.hub),
+            Arc::clone(&state.db),
+            Arc::clone(&state.rpc),
+            client_ip,
+        )
+        .await;
     }
-    handle_rpc_get(State(state)).await
+    handle_rpc_get(State(state), headers, query).await
 }
 
-async fn ws_endpoint(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
-    crate::ws::handle_ws_upgrade(ws, Arc::clone(&state.hub), Arc::clone(&state.db)).await
+async fn ws_endpoint(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let client_ip = extract_client_ip(&headers);
+    crate::ws::handle_ws_upgrade(
+        ws,
+        Arc::clone(&state.hub),
+        Arc::clone(&state.db),
+        Arc::clone(&state.rpc),
+        client_ip,
+    )
+    .await
+}
+
+async fn handle_v1_slot(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    state.rpc.handle_v1_slot(&headers).await
+}
+
+async fn handle_v1_blockhash(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    state.rpc.handle_v1_blockhash(&headers).await
+}
+
+async fn handle_v1_fees(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<V1FeesQuery>,
+) -> Response {
+    state.rpc.handle_v1_fees(&headers, q.account.as_deref()).await
+}
+
+async fn handle_v1_schedule(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    state.rpc.handle_v1_schedule(&headers).await
+}
+
+async fn handle_v1_live(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    state.rpc.handle_v1_live(&headers).await
+}
+
+async fn handle_v1_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    state.rpc.handle_v1_overview(&headers).await
+}
+
+async fn handle_v1_tx(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(sig): Path<String>,
+    Query(q): Query<V1TxQuery>,
+) -> Response {
+    state
+        .rpc
+        .handle_v1_tx(&headers, &sig, q.encoding.as_deref())
+        .await
+}
+
+async fn handle_v1_block(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(slot): Path<String>,
+    Query(q): Query<V1BlockQuery>,
+) -> Response {
+    state
+        .rpc
+        .handle_v1_block(&headers, &slot, q.transaction_details.as_deref())
+        .await
 }
 
 async fn handle_health(
@@ -2733,5 +2875,259 @@ mod tests {
             .await
             .expect("WS client must unregister cleanly after disconnect");
         }
+    }
+
+    #[tokio::test]
+    async fn v1_idempotent_routes_and_read_only_get_rpc_emit_cdn_cache_and_cors_headers() {
+        // Mock local Blood Node / SVM backing `/live`, `/blockhash`, `/market/explorer/overview`.
+        let mock_node_router = Router::new()
+            .route(
+                "/live",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "slot": 700_000_123u64,
+                        "blockHeight": 650_000_123u64
+                    }))
+                }),
+            )
+            .route(
+                "/blockhash",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "slot": 700_000_123u64,
+                        "blockhash": encode_pubkey(&[0x33u8; 32]),
+                        "left": 150u64,
+                        "valid_until_slot": 700_000_273u64
+                    }))
+                }),
+            )
+            .route(
+                "/market/rpc/epoch",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "slot": 700_000_123u64,
+                        "blockHeight": 650_000_123u64,
+                        "epoch": 810u64,
+                        "slotIndex": 1000u64,
+                        "slotsInEpoch": 432_000u64,
+                        "anchored": true
+                    }))
+                }),
+            )
+            .route(
+                "/market/explorer/overview",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "slot": 700_000_123u64,
+                        "svmReady": true,
+                        "svmCoins": 1234
+                    }))
+                }),
+            );
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_node_router).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            format!("http://{mock_addr}"),
+            String::new(),
+        ));
+        let state = Arc::new(AppState {
+            db: Arc::clone(&db),
+            hub: Arc::clone(&hub),
+            jito,
+            schedule,
+            rpc,
+            send_key: String::new(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig::default(),
+        });
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Seed 0-hop FeeOracle + 1 block & tx in RocksDB for `/v1/fees`, `/v1/tx/:sig`, `/v1/block/:slot`.
+        let signer = [0x44u8; 32];
+        let sig_bytes = [0x5Au8; 64];
+        let sig_b58 = encode_signature(&sig_bytes);
+        hub.fee_oracle()
+            .record_block(700_000_123, &[(15_000, vec![signer]), (65_000, vec![signer])]);
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 700_000_100,
+                blockhash: encode_pubkey(&[0x9Au8; 32]),
+                parent_slot: 700_000_099,
+                block_time: 1_760_000_100,
+                tx_count: 1,
+                signatures: vec![sig_b58.clone()],
+            },
+            &[StoredTx {
+                signature: sig_bytes,
+                slot: 700_000_100,
+                tx_index: 0,
+                block_time: 1_760_000_100,
+                fee: 5_000,
+                err: None,
+                signers: vec![signer],
+                writable: vec![signer],
+                programs: vec![SYSTEM_PROGRAM_ID],
+                raw: vec![],
+            }],
+        )
+        .unwrap();
+
+        // 1. GET /v1/slot -> Cache-Control: no-store + CORS + Vary: Accept-Encoding
+        let r_slot = client.get(format!("{base}/v1/slot")).send().await.unwrap();
+        assert_eq!(r_slot.status(), StatusCode::OK);
+        assert_eq!(r_slot.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(
+            r_slot.headers().get("access-control-allow-origin").unwrap(),
+            "*"
+        );
+        assert_eq!(r_slot.headers().get("vary").unwrap(), "Accept-Encoding");
+        let j_slot: Value = r_slot.json().await.unwrap();
+        assert_eq!(j_slot["slot"], 700_000_123u64);
+
+        // 2. GET /v1/blockhash -> CDN-Cache-Control: public, max-age=1, stale-while-revalidate=2
+        let r_bh = client.get(format!("{base}/v1/blockhash")).send().await.unwrap();
+        assert_eq!(r_bh.status(), StatusCode::OK);
+        assert_eq!(
+            r_bh.headers().get("cdn-cache-control").unwrap(),
+            "public, max-age=1, stale-while-revalidate=2"
+        );
+        assert_eq!(r_bh.headers().get("vary").unwrap(), "Accept-Encoding");
+        let j_bh: Value = r_bh.json().await.unwrap();
+        assert_eq!(j_bh["value"]["blockhash"], encode_pubkey(&[0x33u8; 32]));
+
+        // 3. GET /v1/fees -> CDN-Cache-Control: public, max-age=1, stale-while-revalidate=3 (served from 0-hop FeeOracle!)
+        let r_fees = client.get(format!("{base}/v1/fees")).send().await.unwrap();
+        assert_eq!(r_fees.status(), StatusCode::OK);
+        assert_eq!(
+            r_fees.headers().get("cdn-cache-control").unwrap(),
+            "public, max-age=1, stale-while-revalidate=3"
+        );
+        assert_eq!(r_fees.headers().get("x-blood-source").unwrap(), "blood-state");
+        let j_fees: Value = r_fees.json().await.unwrap();
+        assert_eq!(j_fees["slot"], 700_000_123u64);
+        assert_eq!(j_fees["samples"], 2u64);
+
+        // 4. GET /v1/schedule -> CDN-Cache-Control: public, max-age=5, stale-while-revalidate=30
+        let r_sched = client.get(format!("{base}/v1/schedule")).send().await.unwrap();
+        assert_eq!(r_sched.status(), StatusCode::OK);
+        assert_eq!(
+            r_sched.headers().get("cdn-cache-control").unwrap(),
+            "public, max-age=5, stale-while-revalidate=30"
+        );
+        assert_eq!(
+            r_sched.headers().get("access-control-allow-origin").unwrap(),
+            "*"
+        );
+
+        // 5. GET /v1/live & GET /v1/overview -> CDN-Cache-Control: public, max-age=1, stale-while-revalidate=3
+        let r_live = client.get(format!("{base}/v1/live")).send().await.unwrap();
+        assert_eq!(r_live.status(), StatusCode::OK);
+        assert_eq!(
+            r_live.headers().get("cdn-cache-control").unwrap(),
+            "public, max-age=1, stale-while-revalidate=3"
+        );
+        let j_live: Value = r_live.json().await.unwrap();
+        assert_eq!(j_live["slot"], 700_000_123u64);
+
+        let r_ov = client.get(format!("{base}/v1/overview")).send().await.unwrap();
+        assert_eq!(r_ov.status(), StatusCode::OK);
+        assert_eq!(
+            r_ov.headers().get("cdn-cache-control").unwrap(),
+            "public, max-age=1, stale-while-revalidate=3"
+        );
+        let j_ov: Value = r_ov.json().await.unwrap();
+        assert_eq!(j_ov["svmReady"], true);
+
+        // 6. GET /v1/tx/:sig & GET /v1/block/:slot -> immutable cache when found, 404 + no-store when missing
+        let r_tx = client
+            .get(format!("{base}/v1/tx/{sig_b58}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tx.status(), StatusCode::OK);
+        assert_eq!(
+            r_tx.headers().get("cache-control").unwrap(),
+            "public, max-age=60, s-maxage=86400, immutable"
+        );
+        assert_eq!(r_tx.headers().get("vary").unwrap(), "Accept-Encoding");
+        let j_tx: Value = r_tx.json().await.unwrap();
+        assert_eq!(j_tx["slot"], 700_000_100u64);
+
+        let r_tx_404 = client
+            .get(format!("{base}/v1/tx/{}", encode_signature(&[0xEEu8; 64])))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tx_404.status(), StatusCode::NOT_FOUND);
+        assert_eq!(r_tx_404.headers().get("cache-control").unwrap(), "no-store");
+
+        let r_blk = client
+            .get(format!("{base}/v1/block/700000100?transactionDetails=signatures"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_blk.status(), StatusCode::OK);
+        assert_eq!(
+            r_blk.headers().get("cache-control").unwrap(),
+            "public, max-age=60, s-maxage=86400, immutable"
+        );
+        let j_blk: Value = r_blk.json().await.unwrap();
+        assert_eq!(j_blk["signatures"][0], sig_b58);
+
+        let r_blk_404 = client
+            .get(format!("{base}/v1/block/999999999"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_blk_404.status(), StatusCode::NOT_FOUND);
+        assert_eq!(r_blk_404.headers().get("cache-control").unwrap(), "no-store");
+
+        // 7. GET /rpc?m=getSlot executes read-only JSON-RPC; GET /rpc?m=sendTransaction returns 405!
+        let r_get_rpc = client
+            .get(format!("{base}/rpc?m=getSlot&id=77"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_get_rpc.status(), StatusCode::OK);
+        let j_get_rpc: Value = r_get_rpc.json().await.unwrap();
+        assert_eq!(j_get_rpc["id"], 77);
+        assert_eq!(j_get_rpc["result"], 700_000_123u64);
+
+        let r_get_write = client
+            .get(format!("{base}/rpc?m=sendTransaction"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_get_write.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let r_get_bundle = client
+            .get(format!("{base}/rpc?m=sendBundle"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_get_bundle.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        srv.abort();
+        mock_srv.abort();
     }
 }
