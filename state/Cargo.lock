@@ -160,6 +160,8 @@ dependencies = [
  "bytes",
  "bzip2",
  "futures-util",
+ "rand 0.8.8",
+ "rand_chacha",
  "rayon",
  "reqwest",
  "rocksdb",

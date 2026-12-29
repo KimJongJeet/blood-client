@@ -1,6 +1,292 @@
 import "server-only";
+import type { Live as FeedLive } from "./feed-types";
 
 // The node's feed, read by this site's server so that browsers never talk to the node itself.
+
+export interface ProphetStats {
+  epoch: number;
+  turns: number;
+  strict: boolean;
+  updates: number;
+  hits: number;
+  misses: number;
+  strict_rejects: number;
+  fallback_hunts: number;
+  prewarmed: number;
+  prewarm_hits: number;
+  forward_fanouts: number;
+  upcoming_warm: number;
+  last_ms: number;
+}
+
+export type Live = FeedLive & {
+  prophet?: ProphetStats;
+};
+
+export interface BschHeader {
+  version: 1;
+  strict: boolean;
+  flags: number;
+  epoch: number;
+  count: number;
+}
+
+export interface ScheduleUpcomingTurn {
+  turn: number;
+  slot: number;
+  leader: string;
+  stake: number;
+}
+
+export interface NormalizedScheduleResponse {
+  ok: boolean;
+  source: "blood-state+blood-node" | "blood-state" | "blood-node" | "unavailable";
+  epoch: number;
+  strict: boolean;
+  accuracyBps: number | null;
+  verifiedTurns: number;
+  matchedTurns: number;
+  mismatchedTurns: number;
+  totalStakeSol: number;
+  activeValidators: number;
+  nodeTurns: number;
+  nodeHits: number;
+  nodeMisses: number;
+  strictRejects: number;
+  upcoming: ScheduleUpcomingTurn[];
+}
+
+export const BSCH_HEADER_LEN = 16;
+export const BSCH_RECORD_LEN = 48;
+export const BSCH_VERSION = 1;
+export const BSCH_SCHEDULE_MAX = 256;
+export const BSCH_POST_MAX = 65_536;
+
+const PROPHET_KEYS = [
+  "epoch",
+  "turns",
+  "strict",
+  "updates",
+  "hits",
+  "misses",
+  "strict_rejects",
+  "fallback_hunts",
+  "prewarmed",
+  "prewarm_hits",
+  "forward_fanouts",
+  "upcoming_warm",
+  "last_ms",
+] as const;
+
+function asPlainObject(raw: unknown): Record<string, unknown> | null {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
+}
+
+function nonNegInt(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.floor(value);
+  }
+  return 0;
+}
+
+function nonNegFloat(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  return null;
+}
+
+/**
+ * Validates and normalizes `blood-node` `/live` `prophet` telemetry.
+ * Returns `null` cleanly for older nodes without `prophet` or non-object payloads,
+ * while coercing malformed individual fields to safe finite non-negative integers and boolean `strict`.
+ */
+export function parseProphetStats(raw: unknown): ProphetStats | null {
+  const rec = asPlainObject(raw);
+  if (!rec) return null;
+  let hasKnownKey = false;
+  for (const key of PROPHET_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(rec, key)) {
+      hasKnownKey = true;
+      break;
+    }
+  }
+  if (!hasKnownKey) return null;
+  return {
+    epoch: nonNegInt(rec.epoch),
+    turns: nonNegInt(rec.turns),
+    strict: rec.strict === true,
+    updates: nonNegInt(rec.updates),
+    hits: nonNegInt(rec.hits),
+    misses: nonNegInt(rec.misses),
+    strict_rejects: nonNegInt(rec.strict_rejects),
+    fallback_hunts: nonNegInt(rec.fallback_hunts),
+    prewarmed: nonNegInt(rec.prewarmed),
+    prewarm_hits: nonNegInt(rec.prewarm_hits),
+    forward_fanouts: nonNegInt(rec.forward_fanouts),
+    upcoming_warm: nonNegInt(rec.upcoming_warm),
+    last_ms: nonNegInt(rec.last_ms),
+  };
+}
+
+/**
+ * Validates and parses a `BSCH` v1 binary schedule frame header (16B header + `count * 48B` body):
+ *   [0..4]   magic ("BSCH")
+ *   [4]      version (1u8)
+ *   [5]      flags (u8, bit 0 = strict)
+ *   [6..14]  epoch (u64 LE)
+ *   [14..16] count (u16 LE, 1..=256)
+ * Matches `node/schedule.blood` (`Schedule.apply_bsch`) and `state/src/schedule.rs` byte-for-byte.
+ */
+export function parseBschHeader(bytes: Uint8Array): BschHeader | null {
+  if (!(bytes instanceof Uint8Array)) return null;
+  if (bytes.byteLength < BSCH_HEADER_LEN || bytes.byteLength > BSCH_POST_MAX) return null;
+  if (
+    bytes[0] !== 0x42 ||
+    bytes[1] !== 0x53 ||
+    bytes[2] !== 0x43 ||
+    bytes[3] !== 0x48
+  ) {
+    return null;
+  }
+  if (bytes[4] !== BSCH_VERSION) return null;
+  const flags = bytes[5];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const epochBig = view.getBigUint64(6, true);
+  if (epochBig > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  const count = view.getUint16(14, true);
+  if (count === 0 || count > BSCH_SCHEDULE_MAX) return null;
+  if (bytes.byteLength !== BSCH_HEADER_LEN + count * BSCH_RECORD_LEN) return null;
+  return {
+    version: 1,
+    strict: (flags & 1) === 1,
+    flags,
+    epoch: Number(epochBig),
+    count,
+  };
+}
+
+function parseUpcomingList(raw: unknown): ScheduleUpcomingTurn[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ScheduleUpcomingTurn[] = [];
+  for (const item of raw) {
+    if (out.length >= 16) break;
+    const rec = asPlainObject(item);
+    if (!rec) continue;
+    const turn = nonNegInt(rec.turn);
+    const leaderRaw = rec.leader ?? rec.pubkey ?? rec.identity;
+    if (turn === 0 || typeof leaderRaw !== "string" || leaderRaw.trim().length === 0) continue;
+    const slot = nonNegInt(rec.slot) || turn * 4;
+    const stake = nonNegInt(rec.stake ?? rec.stakeLamports ?? rec.stake_lamports);
+    out.push({
+      turn,
+      slot,
+      leader: leaderRaw.trim(),
+      stake,
+    });
+  }
+  return out;
+}
+
+/** Merges `blood-state /state/schedule` and `blood-node /schedule` payloads into the public `/api/schedule` contract. */
+export function normalizeSchedulePayload(
+  stateRaw: unknown,
+  nodeRaw: unknown,
+): NormalizedScheduleResponse {
+  const stateObj = asPlainObject(stateRaw);
+  const nodeObj = asPlainObject(nodeRaw);
+  const hasState = stateObj !== null;
+  const hasNode = nodeObj !== null;
+
+  const source: NormalizedScheduleResponse["source"] =
+    hasState && hasNode
+      ? "blood-state+blood-node"
+      : hasState
+        ? "blood-state"
+        : hasNode
+          ? "blood-node"
+          : "unavailable";
+
+  const stateEpoch = stateObj ? nonNegInt(stateObj.epoch) : 0;
+  const nodeEpoch = nodeObj ? nonNegInt(nodeObj.epoch) : 0;
+  const epoch = stateEpoch > 0 ? stateEpoch : nodeEpoch;
+
+  const strict =
+    typeof nodeObj?.strict === "boolean"
+      ? nodeObj.strict
+      : typeof stateObj?.strict === "boolean"
+        ? stateObj.strict
+        : false;
+
+  const matchedTurns = stateObj
+    ? nonNegInt(stateObj.matchedTurns ?? stateObj.matched_turns)
+    : 0;
+  const mismatchedTurns = stateObj
+    ? nonNegInt(stateObj.mismatchedTurns ?? stateObj.mismatched_turns)
+    : 0;
+  const rawVerified = stateObj
+    ? nonNegInt(stateObj.verifiedTurns ?? stateObj.verified_turns)
+    : 0;
+  const verifiedTurns = rawVerified > 0 ? rawVerified : matchedTurns + mismatchedTurns;
+
+  const rawAccuracy = stateObj
+    ? nonNegFloat(stateObj.accuracyBps ?? stateObj.accuracy_bps)
+    : null;
+  const accuracyBps =
+    rawAccuracy !== null
+      ? Math.min(10_000, Math.round(rawAccuracy))
+      : verifiedTurns > 0
+        ? Math.min(10_000, Math.round((matchedTurns * 10_000) / verifiedTurns))
+        : null;
+
+  const rawStakeSol = stateObj
+    ? nonNegFloat(stateObj.totalStakeSol ?? stateObj.total_stake_sol)
+    : null;
+  const rawStakeLamports = stateObj
+    ? nonNegFloat(stateObj.totalStakeLamports ?? stateObj.total_stake_lamports)
+    : null;
+  const totalStakeSol =
+    rawStakeSol !== null
+      ? Math.round(rawStakeSol * 100) / 100
+      : rawStakeLamports !== null
+        ? Math.round((rawStakeLamports / 1e9) * 100) / 100
+        : 0;
+
+  const activeValidators = stateObj
+    ? nonNegInt(stateObj.activeValidators ?? stateObj.active_validators ?? stateObj.validators)
+    : 0;
+
+  const nodeTurns = nodeObj ? nonNegInt(nodeObj.turns) : 0;
+  const nodeHits = nodeObj ? nonNegInt(nodeObj.hits) : 0;
+  const nodeMisses = nodeObj ? nonNegInt(nodeObj.misses) : 0;
+  const strictRejects = nodeObj
+    ? nonNegInt(nodeObj.strict_rejects ?? nodeObj.strictRejects)
+    : 0;
+
+  const nodeUpcoming = nodeObj ? parseUpcomingList(nodeObj.upcoming) : [];
+  const stateUpcoming = stateObj ? parseUpcomingList(stateObj.upcoming) : [];
+  const upcoming = nodeUpcoming.length > 0 ? nodeUpcoming : stateUpcoming;
+
+  return {
+    ok: hasState || hasNode,
+    source,
+    epoch,
+    strict,
+    accuracyBps,
+    verifiedTurns,
+    matchedTurns,
+    mismatchedTurns,
+    totalStakeSol,
+    activeValidators,
+    nodeTurns,
+    nodeHits,
+    nodeMisses,
+    strictRejects,
+    upcoming,
+  };
+}
 
 const NODE_URL = (process.env.NODE_URL ?? "http://127.0.0.1:4790").trim().replace(/\/+$/, "");
 const STATE_URL = (process.env.STATE_URL ?? "").trim().replace(/\/+$/, "") || NODE_URL;
@@ -30,12 +316,29 @@ async function look(path: string): Promise<string | null> {
 }
 
 /** A page of the node, asked for at most once in `seconds`. */
-export function readNode(path: "/live" | "/nodes" | "/coins", seconds: number): Promise<string | null> {
+export function readNode(
+  path: "/live" | "/nodes" | "/coins" | "/schedule",
+  seconds: number,
+): Promise<string | null> {
   const before = asked.get(path);
   if (before && before.until > Date.now()) return before.answer;
   const answer = look(path);
   asked.set(path, { until: Date.now() + seconds * 1000, answer });
   return answer;
+}
+
+/** Reads an uncached page directly from `blood-node` with a bounded timeout; returns `null` if offline or restarting. */
+export async function readNodeDirect(path: string, timeoutMs = 2_500): Promise<string | null> {
+  try {
+    const response = await fetch(NODE_URL + path, {
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok ? await response.text() : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The page of a single coin: null if the node does not follow it, undefined if it cannot be reached. */

@@ -4,6 +4,7 @@ use crate::jito::{
     BundleStatusesResult, InflightBundleStatusesResult, JitoRelay, JitoRpcError,
     JITO_TIP_ACCOUNTS,
 };
+use crate::schedule::{ScheduleManager, ScheduleStatusResponse};
 use crate::snapshot::{run_snapshot_bootstrap, SnapshotConfig};
 use crate::types::{
     decode_pubkey, decode_signature, encode_pubkey, encode_signature, SnapshotProgress,
@@ -46,6 +47,7 @@ pub struct AppState {
     pub db: Arc<StateDb>,
     pub hub: Arc<SubscriptionHub>,
     pub jito: Arc<JitoRelay>,
+    pub schedule: Arc<ScheduleManager>,
     pub send_key: String,
     pub snapshot_progress: Arc<RwLock<SnapshotProgress>>,
     pub snapshot_active: Arc<AtomicBool>,
@@ -138,6 +140,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/state/health", get(handle_health))
+        .route("/state/schedule", get(handle_get_schedule))
         .route("/state/ws", get(ws_endpoint))
         .route("/ws", get(ws_endpoint))
         .route("/state/account/:pubkey", get(handle_get_account))
@@ -785,6 +788,10 @@ async fn handle_health(
         .await
         .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?;
     Ok(Json(HealthResponse::from_stats(stats, ws_stats)))
+}
+
+async fn handle_get_schedule(State(state): State<Arc<AppState>>) -> Json<ScheduleStatusResponse> {
+    Json(state.schedule.status())
 }
 
 async fn handle_get_account(
@@ -1469,6 +1476,7 @@ mod tests {
             db,
             hub: Arc::new(SubscriptionHub::new()),
             jito,
+            schedule: Arc::new(ScheduleManager::new()),
             send_key: send_key.to_string(),
             snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
             snapshot_active: Arc::new(AtomicBool::new(false)),
@@ -2265,5 +2273,71 @@ mod tests {
         assert_eq!(j_inflight["result"]["value"][0]["bundle_id"], "bundle-id-999");
         assert_eq!(j_inflight["result"]["value"][0]["status"], "Landed");
         assert_eq!(j_inflight["result"]["value"][0]["landed_slot"], 487411780);
+    }
+
+    #[tokio::test]
+    async fn schedule_endpoint_serves_camel_case_prophet_status() {
+        let (base, state, _dir) = spawn_test_server("sched-key").await;
+        let client = reqwest::Client::new();
+
+        // Warmup state before any schedule is loaded
+        let initial: Value = client
+            .get(format!("{base}/state/schedule"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(initial["ready"], false);
+        assert_eq!(initial["strict"], false);
+        assert_eq!(initial["source"], "warming");
+        assert!(initial["accuracyBps"].is_null());
+        assert_eq!(initial["verifiedTurns"], 0);
+        assert_eq!(initial["upcoming"].as_array().unwrap().len(), 0);
+
+        // Install a computed ChaCha20 schedule and audit 4 matching turns
+        let leader = [0x99u8; 32];
+        let epoch = 900u64;
+        let sched = crate::schedule::compute_epoch_leader_schedule(
+            epoch,
+            vec![(leader, 25_000_000_000)],
+            4_000,
+        )
+        .unwrap();
+        let first_slot = sched.first_slot;
+        state
+            .schedule
+            .set_active_schedule(sched, "chacha20-nvme", false);
+        state.schedule.audit_observed_blocks(&[
+            (first_slot, leader),
+            (first_slot + 4, leader),
+            (first_slot + 8, leader),
+            (first_slot + 12, leader),
+        ]);
+
+        let active: Value = client
+            .get(format!("{base}/state/schedule"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(active["ready"], true);
+        assert_eq!(active["epoch"], epoch);
+        assert_eq!(active["strict"], true);
+        assert_eq!(active["source"], "chacha20-nvme");
+        assert_eq!(active["accuracyBps"], 10_000);
+        assert_eq!(active["verifiedTurns"], 4);
+        assert_eq!(active["matchedTurns"], 4);
+        assert_eq!(active["mismatchedTurns"], 0);
+        assert_eq!(active["activeValidators"], 1);
+        assert_eq!(active["totalStakeSol"], 25.0);
+        assert!(!active["upcoming"].as_array().unwrap().is_empty());
+        assert_eq!(
+            active["upcoming"][0]["leader"].as_str(),
+            Some(encode_pubkey(&leader).as_str())
+        );
     }
 }

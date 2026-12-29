@@ -1,0 +1,232 @@
+/// Zero-dependency `BSCH` v1 leader schedule ring and Prophet telemetry.
+///
+/// Touches no socket and no clock directly. Stores the authoritative 4-slot turn schedule pushed
+/// from `state` (`POST /internal/schedule`), supports O(1) direct lookup on contiguous windows
+/// with O(log n) binary-search fallback on gapped schedules, exposes the look-ahead leader window
+/// for proactive QUIC pre-warming, and renders `/schedule`, `/internal/schedule`, and `/live`
+/// Prophet telemetry JSON.
+namespace bloodclient
+
+/// Maximum leader turns accepted in one `BSCH` v1 schedule push (256 turns = 1,024 slots).
+pub const SCHEDULE_MAX: u64 = 256
+/// Maximum HTTP request body size accepted for `POST /internal/schedule` (64 KiB).
+pub const SCHEDULE_POST_MAX: u64 = 65_536
+/// Default look-ahead window in leader turns (`T, T+1, T+2, T+3`, 16 slots total).
+pub const UPCOMING_MAX: u64 = 4
+
+/// Wire format constants for the locked `BSCH` v1 binary frame contract.
+priv const BSCH_VERSION: u8 = 1
+priv const BSCH_FLAG_STRICT: u8 = 1
+priv const BSCH_HEADER_LEN: u64 = 16
+priv const BSCH_RECORD_LEN: u64 = 48
+priv const BSCH_SLOTS_PER_TURN: u64 = 4
+
+/// One scheduled 4-slot leader turn (`turn = slot / 4`), with validator identity and active stake.
+@derive(Copy, Eq)
+pub struct ScheduledTurn {
+    turn: u64
+    key: [u8; 32]
+    stake: u64
+}
+
+/// Authoritative leader schedule ring and Prophet telemetry counters.
+pub struct Schedule {
+    epoch: u64
+    strict: bool
+    entries: Vec<ScheduledTurn>
+    updates: u64
+    hits: u64
+    misses: u64
+    strict_rejects: u64
+    fallback_hunts: u64
+    last_ms: u64
+}
+
+/// Creates an empty, non-strict schedule ring.
+pub fn Schedule.new() -> Schedule {
+    Schedule {
+        epoch: 0
+        strict: false
+        entries: []
+        updates: 0
+        hits: 0
+        misses: 0
+        strict_rejects: 0
+        fallback_hunts: 0
+        last_ms: 0
+    }
+}
+
+/// Stably sorts scheduled turns ascending by `turn` and deduplicates equal turns (last record wins).
+priv fn schedule_sort_dedup(mut items: Vec<ScheduledTurn>) -> Vec<ScheduledTurn> {
+    let i: u64 = 1
+    while i < items.len() {
+        let cur = items[i]
+        let j = i
+        while j > 0 && items[j - 1].turn > cur.turn {
+            items[j] = items[j - 1]
+            j -= 1
+        }
+        items[j] = cur
+        i += 1
+    }
+    let dedup: Vec<ScheduledTurn> = Vec.with_capacity(items.len())
+    for item in items {
+        let n = dedup.len()
+        if n > 0 && dedup[n - 1].turn == item.turn {
+            dedup[n - 1] = item
+        } else {
+            dedup.push(item)
+        }
+    }
+    dedup
+}
+
+/// Parses and atomically applies one `BSCH` v1 binary schedule frame:
+///   Header (16B): magic ("BSCH", 4B) | version (1u8) | flags (u8, bit 0 = strict) |
+///                 epoch (u64 LE) | count (u16 LE, 1..=SCHEDULE_MAX)
+///   Body (`count` x 48B): turn (u64 LE, > 0) | key ([u8; 32], non-zero) | stake (u64 LE)
+/// Returns `false` without mutating `s` if any envelope or record check fails.
+pub fn Schedule.apply_bsch(mut s: Schedule, body: [u8], now: Now) -> bool {
+    if body.len() < BSCH_HEADER_LEN || body.len() > SCHEDULE_POST_MAX { return false }
+    if !body[0..4].eq(b"BSCH") || body[4] != BSCH_VERSION { return false }
+    let flags = body[5]
+    let epoch = std.bytes.load_u64_le(body, 6)
+    let count = std.bytes.load_u16_le(body, 14).to_u64()
+    if count == 0 || count > SCHEDULE_MAX { return false }
+    if body.len() != BSCH_HEADER_LEN + count * BSCH_RECORD_LEN { return false }
+
+    let parsed: Vec<ScheduledTurn> = Vec.with_capacity(count)
+    let zero_key: [u8; 32] = [0; 32]
+    let strictly_sorted = true
+    let prev_turn: u64 = 0
+    for i in 0..count {
+        let off = BSCH_HEADER_LEN + i * BSCH_RECORD_LEN
+        let turn = std.bytes.load_u64_le(body, off)
+        if turn == 0 { return false }
+        let key = key_of(body[off + 8..off + 40])
+        if key == zero_key { return false }
+        let stake = std.bytes.load_u64_le(body, off + 40)
+        if turn <= prev_turn { strictly_sorted = false }
+        prev_turn = turn
+        parsed.push(ScheduledTurn { turn, key, stake })
+    }
+
+    let entries = if strictly_sorted { move parsed } else { schedule_sort_dedup(mut parsed) }
+    s.entries = move entries
+    s.epoch = epoch
+    s.strict = (flags & BSCH_FLAG_STRICT) == BSCH_FLAG_STRICT
+    s.updates += 1
+    s.last_ms = now.ms
+    true
+}
+
+/// Looks up the scheduled leader for `turn` (`slot / 4`).
+/// Uses O(1) direct indexing on contiguous rings and falls back to O(log n) binary search on gapped schedules.
+pub fn Schedule.leader_for_turn(s: Schedule, turn: u64) -> Option<ScheduledTurn> {
+    let n = s.entries.len()
+    if n == 0 || turn == 0 { return .None }
+    let first = s.entries[0].turn
+    if turn < first || turn > s.entries[n - 1].turn { return .None }
+    let offset = turn - first
+    if offset < n && s.entries[offset].turn == turn {
+        return .Some(s.entries[offset])
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mid_turn = s.entries[mid].turn
+        if mid_turn == turn { return .Some(s.entries[mid]) }
+        if mid_turn < turn { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// Returns up to `count` scheduled turns with `entry.turn >= cur_turn`, ordered ascending by `turn`.
+pub fn Schedule.upcoming(s: Schedule, cur_turn: u64, count: u64) -> Vec<ScheduledTurn> {
+    let n = s.entries.len()
+    if count == 0 || n == 0 { return [] }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.entries[mid].turn < cur_turn { lo = mid + 1 } else { hi = mid }
+    }
+    let take = std.num.min(count, n - lo)
+    let out: Vec<ScheduledTurn> = Vec.with_capacity(take)
+    for i in lo..(lo + take) {
+        out.push(s.entries[i])
+    }
+    out
+}
+
+priv fn push_schedule_bool(mut out: std.bytes.Bytes, name: str, value: bool) {
+    push_name(mut out, name)
+    out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn schedule_turn_slot(turn: u64) -> u64 {
+    if turn <= std.u64.MAX / BSCH_SLOTS_PER_TURN { turn * BSCH_SLOTS_PER_TURN } else { std.u64.MAX }
+}
+
+/// JSON response for `GET /schedule`.
+pub fn render_schedule(s: Schedule, cur_turn: u64) -> Vec<u8> {
+    let next = s.upcoming(cur_turn, UPCOMING_MAX)
+    let out = std.bytes.Bytes.with_capacity(256 + next.len() * 128)
+    out.push_str("{\"epoch\":")
+    out.push_u64(s.epoch)
+    push_schedule_bool(mut out, "strict", s.strict)
+    push_number(mut out, "turns", s.entries.len())
+    push_number(mut out, "updates", s.updates)
+    push_number(mut out, "hits", s.hits)
+    push_number(mut out, "misses", s.misses)
+    push_number(mut out, "strict_rejects", s.strict_rejects)
+    push_number(mut out, "fallback_hunts", s.fallback_hunts)
+    push_number(mut out, "last_ms", s.last_ms)
+    push_name(mut out, "upcoming")
+    out.push_byte('[')
+    for i in 0..next.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"turn\":")
+        out.push_u64(next[i].turn)
+        push_number(mut out, "slot", schedule_turn_slot(next[i].turn))
+        push_text(mut out, "leader", base58(next[i].key))
+        push_number(mut out, "stake", next[i].stake)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// JSON acknowledgment for `POST /internal/schedule`.
+pub fn render_schedule_ack(s: Schedule) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"ok\":true")
+    push_number(mut out, "epoch", s.epoch)
+    push_number(mut out, "turns", s.entries.len())
+    push_schedule_bool(mut out, "strict", s.strict)
+    push_number(mut out, "updates", s.updates)
+    out.push_byte('}')
+    out.into_vec()
+}
+
+/// Appends the `,"prophet":{...}` telemetry object to `/live` JSON output.
+pub fn push_prophet(mut out: std.bytes.Bytes, s: Schedule, prewarmed: u64, prewarm_hits: u64, forward_fanouts: u64, upcoming_warm: u64) {
+    push_name(mut out, "prophet")
+    out.push_str("{\"epoch\":")
+    out.push_u64(s.epoch)
+    push_number(mut out, "turns", s.entries.len())
+    push_schedule_bool(mut out, "strict", s.strict)
+    push_number(mut out, "updates", s.updates)
+    push_number(mut out, "hits", s.hits)
+    push_number(mut out, "misses", s.misses)
+    push_number(mut out, "strict_rejects", s.strict_rejects)
+    push_number(mut out, "fallback_hunts", s.fallback_hunts)
+    push_number(mut out, "prewarmed", prewarmed)
+    push_number(mut out, "prewarm_hits", prewarm_hits)
+    push_number(mut out, "forward_fanouts", forward_fanouts)
+    push_number(mut out, "upcoming_warm", upcoming_warm)
+    push_number(mut out, "last_ms", s.last_ms)
+    out.push_byte('}')
+}

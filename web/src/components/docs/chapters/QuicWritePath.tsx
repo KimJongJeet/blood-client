@@ -1,4 +1,5 @@
 import {
+  AGREE,
   AT_ONCE,
   AWAKE_NS,
   DATAGRAM,
@@ -17,12 +18,16 @@ import {
   PACKET_MAX,
   PROBES_MAX,
   RECENT_LEADERS_MAX,
+  SCHEDULE_MAX,
+  SCHEDULE_POST_MAX,
   seconds,
   SHUT_MAX,
   SHUT_NS,
   SOCKET_DOOR,
+  SOCKET_DOOR_FORWARD,
   TALK_MAX,
   TURN,
+  UPCOMING_MAX,
   VISITS_MAX,
 } from "@/lib/docs/facts";
 import { count } from "@/lib/format";
@@ -104,9 +109,12 @@ export function QuicWritePath() {
           rows={[
             [
               "Direct QUIC",
-              <>Single-hop QUIC v1 over UDP directly to validator <C>tpu_quic</C> (tag {SOCKET_DOOR})</>,
+              <>
+                Single-hop Prophet QUIC v1 over UDP directly to validator <C>tpu_quic</C> (tag {SOCKET_DOOR}) with{" "}
+                <C>tpu_forwards_quic</C> (tag {SOCKET_DOOR_FORWARD}) fallback
+              </>,
               "0 calls",
-              "Direct to active and recent leaders; no third-party RPC queue or vendor throttle.",
+              "Pre-warmed T..T+3 leader sockets with forward fan-out; no third-party RPC queue or vendor throttle.",
               "Standard swaps, transfers, and 0%-fee Blood RPC sends.",
             ],
             [
@@ -162,28 +170,39 @@ export function QuicWritePath() {
 
       <Part id="schedule">
         <P>
-          Because Blood Node verifies the chain from raw shreds without loading epoch stake accounts, it discovers slot leaders directly from the blocks
-          themselves. The instant three repair helpers agree on the first FEC set of a new {TURN}-slot turn, <C>Ledger.hunt_some</C> verifies the Ed25519 root
-          signature against the gossip roster and notifies the courier via <C>courier.on_leader(turn, key)</C>.
+          Under <strong>Prophet QUIC</strong>, Blood Client knows the exact epoch leader schedule ahead of time with zero external RPC calls. Inside{" "}
+          <C>state/src/schedule.rs</C>, Level 3 <C>blood-state</C> reads active Solana Stake and Vote accounts straight off its local RocksDB NVMe store,
+          computes stake-weighted validator distributions, and runs Solana&apos;s exact deterministic <C>ChaCha20</C> + <C>WeightedIndex</C> leader schedule
+          generator locally for the entire epoch.
         </P>
         <P>
-          Each validator&apos;s TPU QUIC endpoint is extracted from its signed gossip <C>ContactInfo</C> record under socket tag <C>SOCKET_DOOR</C> (
-          {SOCKET_DOOR}) in <C>node/contact.blood</C> and validated through <C>is_public()</C> so private, loopback, or privileged ports below 1024 are never
-          dialed. Whenever a caller fetches a fresh blockhash from <C>GET /blockhash</C> with a valid <C>x-send-key</C>, <C>courier.wake</C> keeps the courier
-          warm for {seconds(AWAKE_NS)} seconds—proactively opening 1-RTT QUIC connections to every active turn leader so a handshake is already complete before{" "}
-          <C>POST /send</C> arrives.
+          Every lookahead window is synced over loopback to <C>blood-node</C> via <C>POST /internal/schedule</C> using the compact binary <C>BSCH</C> v1 frame
+          format (bounded at {count(SCHEDULE_POST_MAX)} bytes and up to {count(SCHEDULE_MAX)} upcoming {TURN}-slot turns per frame). Each sync starts in live
+          audit mode until incoming verified blocks confirm the epoch schedule against on-chain leader signatures, then flips the <C>strict</C> flag on so{" "}
+          <C>node/ledger.blood</C> resolves the active leader in <C>0.00 ms</C> via an O(1) schedule lookup—eliminating the legacy <C>AGREE</C> ({AGREE})
+          helper claim wait and <C>hunt_some()</C> Ed25519 brute-force search across the gossip roster. If a frame is absent or stale during restart,{" "}
+          <C>ledger.blood</C> degrades gracefully back to live gossip signature discovery so block ingestion never stalls.
         </P>
         <P>
-          On <C>Courier.take</C>, the node parses the transaction, verifies every Ed25519 signature locally in <C>read_errand</C>, and immediately dispatches
-          the bytes onto the current leader&apos;s warm QUIC line (<C>send_warm_leader</C>). To survive turn boundaries ({ms(LEADS_NS)} ms window) and missed
-          slots, <C>fan_out_errand</C> replicates waiting transactions across up to {FANOUT_MAX} additional open warm connections drawn from a ring of the{" "}
-          {RECENT_LEADERS_MAX} most recent leaders, and rebroadcasts once per new leader turn until confirmation or blockhash expiry ({HASH_BLOCKS} blocks).
+          Each scheduled validator&apos;s primary TPU QUIC endpoint is extracted from its signed gossip <C>ContactInfo</C> record under socket tag{" "}
+          <C>SOCKET_DOOR</C> ({SOCKET_DOOR}) in <C>node/contact.blood</C>, with automatic fallback to <C>SOCKET_TPU_FORWARDS_QUIC</C> (
+          <C>SOCKET_DOOR_FORWARD</C>, tag {SOCKET_DOOR_FORWARD}) when direct TPU is absent or unreachable. Every target passes <C>is_public()</C> validation so
+          private, loopback, or privileged ports below 1024 are never dialed. Whenever the courier is awake ({seconds(AWAKE_NS)} seconds after any authenticated{" "}
+          <C>GET /blockhash</C> or <C>POST /send</C>), <C>node/courier.blood</C> proactively pre-warms 1-RTT QUIC handshakes to the next {UPCOMING_MAX}{" "}
+          scheduled turns (<C>T</C>, <C>T+1</C>, <C>T+2</C>, <C>T+3</C>) before their slots even open.
         </P>
         <P>
-          Every verified block passing out of <C>ledger.blood</C> flows straight into <C>Courier.read</C>, which matches 64-byte transaction signatures against
-          waiting errands, marks landed transactions with exact slot and millisecond latency (<C>Fate.Read</C>), caches up to {count(LANDED_MAX)} landed
-          signatures for instant <C>signatureSubscribe</C> WebSocket delivery, and exposes per-signature delivery state over <C>GET /sent/&lt;signature&gt;</C>{" "}
-          and aggregate counters in <C>/live</C>. If a block is later orphaned on a fork, <C>Courier.forget</C> cleanly re-queues any affected errand.
+          On <C>Courier.take</C>, the node verifies every Ed25519 signature on the wire transaction locally in <C>read_errand</C> and dispatches immediately
+          onto the current turn leader&apos;s already-open QUIC stream (<C>send_warm_leader</C>). Across {ms(LEADS_NS)} ms turn boundaries and missed slots,{" "}
+          <C>fan_out_errand</C> fans waiting transactions forward onto pre-warmed upcoming leaders (<C>T+1</C>, <C>T+2</C>) alongside up to {FANOUT_MAX}{" "}
+          additional warm lines from the {RECENT_LEADERS_MAX}-leader ring, rebroadcasting across turn rolls until confirmation or blockhash expiry (
+          {HASH_BLOCKS} blocks).
+        </P>
+        <P>
+          Every verified block leaving <C>ledger.blood</C> feeds straight into <C>Courier.read</C>, which matches 64-byte transaction signatures against waiting
+          errands, records exact landing slot and millisecond latency (<C>Fate.Read</C>), caches up to {count(LANDED_MAX)} landed signatures for instant{" "}
+          <C>signatureSubscribe</C> WebSocket delivery, and serves per-signature status at <C>GET /sent/&lt;signature&gt;</C>. If a block is later orphaned on
+          a fork, <C>Courier.forget</C> cleanly re-queues any affected errand.
         </P>
       </Part>
 
@@ -228,21 +247,25 @@ export function QuicWritePath() {
       <Part id="telemetry">
         <Figures
           items={[
-            ["64+", "live leader QUIC lines"],
+            ["0.00 ms", "Prophet leader lookup"],
+            [`${UPCOMING_MAX} turns`, "T..T+3 pre-warmed lines"],
             [`${count(PACKET_MAX)} B`, "max wire transaction"],
             ["0", "external RPC calls"],
-            ["0%", "DEX protocol fee"],
           ]}
         />
         <P>
-          Each standalone Blood Node process maintains up to {VISITS_MAX} concurrent warm validator QUIC lines while multi-node and active-turn pools sustain
-          64+ live leader sessions across mainnet. Every accepted transaction stays within Solana&apos;s {count(PACKET_MAX)}-byte wire limit, traverses zero
-          external RPC endpoints, and settles on Blood&apos;s swap interface with 0% protocol fee.
+          Each standalone Blood Node process maintains up to {VISITS_MAX} concurrent warm validator QUIC lines while Prophet QUIC keeps the next{" "}
+          {UPCOMING_MAX} scheduled leader turns (<C>T..T+3</C>) pre-warmed ahead of block production. Live telemetry streams out of <C>blood-node</C> via the{" "}
+          <C>prophet</C> block in <C>/live</C> (<C>epoch</C>, <C>turns</C>, <C>strict</C>, <C>hits</C>, <C>misses</C>, <C>strict_rejects</C>,{" "}
+          <C>fallback_hunts</C>, <C>prewarmed</C>, <C>prewarm_hits</C>, <C>forward_fanouts</C>, <C>upcoming_warm</C>) and <C>GET /schedule</C>, while{" "}
+          <C>blood-state</C> publishes stake totals and live block-verification accuracy at <C>GET /state/schedule</C>. The web tier merges both feeds at{" "}
+          <C>GET /api/schedule</C> with <C>X-Blood-Rpc-Calls: 0</C>.
         </P>
         <Callout look="rule" title="Write-path invariants that never bend">
           The node never transmits an invalid transaction: <C>read_errand</C> checks wire framing and every Ed25519 signature before queuing. It never dials a
-          private IP or port below 1024, never allocates unbounded TLS or retransmit state, and never falls back to public QUIC or public RPC when{" "}
-          <C>jito: true</C> MEV Shield protection is requested.
+          private IP or port below 1024, never allocates unbounded TLS or retransmit state, enforces Prophet <C>strict</C> schedule rejection only after live
+          on-chain verification matches the epoch schedule, and never falls back to public QUIC or public RPC when <C>jito: true</C> MEV Shield protection is
+          requested.
         </Callout>
         <P>
           Explore the full Blood RPC 2.0 surface on <A href="/rpc">RPC</A>, read how private bundle-only execution routes through Amsterdam in{" "}

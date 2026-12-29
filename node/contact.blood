@@ -11,6 +11,9 @@ pub const SOCKET_GOSSIP: u8 = 0
 /// The socket tag for repair: a node answers there when somebody misses a piece of a block.
 pub const SOCKET_REPAIR: u8 = 4
 
+/// The socket tag for forwarded transactions over QUIC (`SOCKET_TPU_FORWARDS_QUIC`).
+pub const SOCKET_DOOR_FORWARD: u8 = 7
+
 /// The socket tag for transactions over QUIC: a leader takes them in there.
 pub const SOCKET_DOOR: u8 = 8
 
@@ -44,6 +47,7 @@ pub struct Contact {
     gossip: Option<std.sys.SocketAddr>
     repair: Option<std.sys.SocketAddr>
     door: Option<std.sys.SocketAddr>
+    door_forward: Option<std.sys.SocketAddr>
     sockets: u16
 }
 
@@ -80,6 +84,7 @@ pub fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> {
     let gossip: Option<std.sys.SocketAddr> = .None
     let repair: Option<std.sys.SocketAddr> = .None
     let door: Option<std.sys.SocketAddr> = .None
+    let door_forward: Option<std.sys.SocketAddr> = .None
     let sockets: u16 = 0
     let port: u64 = 0
     for _ in 0..read_varint(mut r, 16)? {
@@ -92,13 +97,14 @@ pub fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> {
         if tag == SOCKET_GOSSIP { gossip = .Some(addr) }
         if tag == SOCKET_REPAIR { repair = .Some(addr) }
         if tag == SOCKET_DOOR { door = .Some(addr) }
+        if tag == SOCKET_DOOR_FORWARD { door_forward = .Some(addr) }
     }
     for _ in 0..read_varint(mut r, 16)? {
         r.skip(1)?
         let size = read_varint(mut r, 16)?
         r.skip(size)?
     }
-    .Some(Contact { key, wallclock, outset, shred_version, version, gossip, repair, door, sockets })
+    .Some(Contact { key, wallclock, outset, shred_version, version, gossip, repair, door, door_forward, sockets })
 }
 
 /// Writes a contact record that lists the gossip socket, or no socket at all when `gossip` is

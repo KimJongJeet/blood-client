@@ -3,6 +3,7 @@ mod db;
 mod events;
 mod http;
 mod jito;
+mod schedule;
 mod snapshot;
 mod solana;
 mod tap;
@@ -11,12 +12,13 @@ mod ws;
 
 use crate::db::StateDb;
 use crate::http::{build_router, spawn_snapshot_if_idle, AppState};
+use crate::schedule::{run_prophet_loop, ScheduleManager};
 use crate::snapshot::SnapshotConfig;
 use crate::tap::run_tap_loop;
 use crate::types::SnapshotProgress;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
@@ -130,13 +132,16 @@ async fn main() -> Result<()> {
         jito::JitoRelay::new(jito::JitoConfig::from_env())
             .context("failed to initialize JitoRelay")?,
     );
+    let schedule = Arc::new(ScheduleManager::new());
     let snapshot_progress = Arc::new(RwLock::new(initial_progress));
     let snapshot_active = Arc::new(AtomicBool::new(false));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
 
     let app_state = Arc::new(AppState {
         db: Arc::clone(&db),
         hub: Arc::clone(&hub),
         jito: Arc::clone(&jito),
+        schedule: Arc::clone(&schedule),
         send_key: send_key.clone(),
         snapshot_progress: Arc::clone(&snapshot_progress),
         snapshot_active: Arc::clone(&snapshot_active),
@@ -146,10 +151,20 @@ async fn main() -> Result<()> {
     // Live BTAP v1 block stream indexer + Blood SVM stale-account hydrator + WebSocket event fanout.
     let tap_handle = tokio::spawn(run_tap_loop(
         Arc::clone(&db),
+        node_url.clone(),
+        send_key.clone(),
+        Arc::clone(&snapshot_active),
+        Arc::clone(&hub),
+    ));
+
+    // Zero-RPC Prophet ChaCha20 epoch leader schedule engine + live self-auditor + BSCH v1 pusher.
+    let prophet_handle = tokio::spawn(run_prophet_loop(
+        Arc::clone(&db),
+        Arc::clone(&schedule),
         node_url,
         send_key,
         Arc::clone(&snapshot_active),
-        Arc::clone(&hub),
+        Arc::clone(&shutdown_flag),
     ));
 
     // Optional automatic snapshot bootstrap on startup when RocksDB has not yet loaded a full snapshot.
@@ -171,10 +186,14 @@ async fn main() -> Result<()> {
         .await
         .context("blood-state HTTP server exited with error")?;
 
-    // Cancel background stream task and drop remaining Arc<StateDb> handles so RocksDB flushes cleanly.
+    // Cancel background tasks and drop remaining Arc<StateDb> handles so RocksDB flushes cleanly.
+    shutdown_flag.store(true, Ordering::Release);
     tap_handle.abort();
+    prophet_handle.abort();
     let _ = tap_handle.await;
+    let _ = prophet_handle.await;
     drop(app_state);
+    drop(schedule);
     drop(jito);
     drop(hub);
     drop(db);

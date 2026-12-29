@@ -1,8 +1,9 @@
 /// Takes signed transactions to whoever leads right now, and looks for them in the blocks.
 ///
-/// Like the client and the ledger it touches no socket and no clock. We cannot know who leads next, because that
-/// takes the stakes. The ledger tells us who leads as soon as the first set of their turn is in, and shows us
-/// every block that passed. Nothing leaves before all of its signatures are checked.
+/// Like the client and the ledger it touches no socket and no clock. When an authoritative leader
+/// schedule is available, it proactively pre-warms QUIC lines to `T, T+1, T+2, T+3` ahead of each
+/// leader's turn and fans out transactions forward to upcoming leaders. Otherwise it falls back to
+/// the observed turn leader and recent leaders. Nothing leaves before all of its signatures are checked.
 namespace bloodclient
 
 /// What became of a transaction.
@@ -47,6 +48,7 @@ priv struct Visit {
     handed: Vec<Handed>
     turn: u64
     counted: bool
+    keep_upcoming: bool
 }
 
 /// How the lines and the errands went so far. A stranger is somebody who answered at the leader's address with
@@ -61,6 +63,9 @@ pub struct Tale {
     over: u64
     waiting: u64
     rebroadcasts: u64
+    prewarmed: u64
+    prewarm_hits: u64
+    forward_fanouts: u64
 }
 
 /// `word` is what somebody has to know to hand in a transaction. Without one nobody can. `hashes` are the last
@@ -73,6 +78,8 @@ pub struct Courier {
     errands: Vec<Errand>
     tale: Tale
     recent_leaders: Vec<[u8; 32]>
+    upcoming: Vec<[u8; 32]>
+    upcoming_turn: u64
     landed_sigs: Vec<(u64, [u8; 64])>
     watch_seals: Vec<[u8; 64]>
     matched_sigs: Vec<(u64, [u8; 64])>
@@ -89,6 +96,8 @@ pub struct Courier {
     priv turn_end_ns: u64
     priv fresh: bool
     priv called_in: u64
+    priv prewarm_skip: Vec<[u8; 32]>
+    priv prewarm_skip_turn: u64
     priv shut: Vec<([u8; 32], u64)>
     priv next: u64
     priv awake_until: u64
@@ -151,8 +160,10 @@ pub fn Courier.new(secret: [u8; 32], trust: Trust, word: [u8]) -> Courier {
         outbox: []
         word: word.to_vec()
         errands: []
-        tale: Tale { called: 0, opened: 0, strangers: 0, silent: 0, taken: 0, read: 0, over: 0, waiting: 0, rebroadcasts: 0 }
+        tale: Tale { called: 0, opened: 0, strangers: 0, silent: 0, taken: 0, read: 0, over: 0, waiting: 0, rebroadcasts: 0, prewarmed: 0, prewarm_hits: 0, forward_fanouts: 0 }
         recent_leaders: []
+        upcoming: []
+        upcoming_turn: 0
         landed_sigs: []
         watch_seals: []
         matched_sigs: []
@@ -168,6 +179,8 @@ pub fn Courier.new(secret: [u8; 32], trust: Trust, word: [u8]) -> Courier {
         turn_end_ns: 0
         fresh: false
         called_in: 0
+        prewarm_skip: []
+        prewarm_skip_turn: 0
         shut: []
         next: 1
         awake_until: 0
@@ -396,8 +409,55 @@ pub fn Courier.on_leader(mut c: Courier, turn: u64, key: [u8; 32]) {
     c.recent_leaders.push(key)
 }
 
+/// Updates the proactive `T, T+1, T+2, T+3` look-ahead leader list from the authoritative schedule.
+pub fn Courier.sync_upcoming(mut c: Courier, cur_turn: u64, entries: Vec<ScheduledTurn>) {
+    let zero: [u8; 32] = [0; 32]
+    let ordered: Vec<(u64, [u8; 32])> = Vec.with_capacity(entries.len())
+    for e in entries {
+        if e.turn < cur_turn || e.key == zero { continue }
+        ordered.push((e.turn, e.key))
+    }
+    ordered.sort_by { a, b => a.0.cmp(b.0) }
+    let next: Vec<[u8; 32]> = Vec.with_capacity(UPCOMING_MAX)
+    for (_, key) in ordered {
+        if next.len() >= UPCOMING_MAX { break }
+        if !next.contains(key) { next.push(key) }
+    }
+    let prev_turn = c.upcoming_turn
+    let changed = next != c.upcoming
+    c.upcoming.clear()
+    for key in next { c.upcoming.push(key) }
+    c.upcoming_turn = cur_turn
+    if cur_turn != prev_turn {
+        c.prewarm_skip.clear()
+        c.prewarm_skip_turn = cur_turn
+    }
+    if changed || (cur_turn != prev_turn && !c.upcoming.is_empty()) { c.due_ns = 0 }
+}
+
+/// Counts how many distinct keys in `c.upcoming` currently have an open warm line with room.
+pub fn Courier.upcoming_warm(c: Courier) -> u64 {
+    let warm: u64 = 0
+    for i in 0..c.upcoming.len() {
+        let key = c.upcoming[i]
+        let dup = for j in 0..i {
+            if c.upcoming[j] == key { break true }
+        } else { false }
+        if dup { continue }
+        for v in c.visits {
+            if v.key == key && v.line.state == .Open && v.line.parcels.len() < HANDED_MAX {
+                warm += 1
+                break
+            }
+        }
+    }
+    warm
+}
+
 /// When the lines have to be looked after again.
-pub fn Courier.next_ns(c: Courier) -> u64 { if c.visits.is_empty() { std.u64.MAX } else { c.due_ns } }
+pub fn Courier.next_ns(c: Courier) -> u64 {
+    if !c.visits.is_empty() || !c.upcoming.is_empty() { c.due_ns } else { std.u64.MAX }
+}
 
 /// Takes in what a leader said.
 pub fn Courier.on_packet(mut c: Courier, me: Identity, from: std.sys.SocketAddr, datagram: [u8], now: Now) {
@@ -408,7 +468,8 @@ pub fn Courier.on_packet(mut c: Courier, me: Identity, from: std.sys.SocketAddr,
     c.due_ns = 0
 }
 
-/// Calls the leader, hands over what is waiting, and looks after the lines. The loop calls this in every round.
+/// Calls the leader, proactively pre-warms upcoming leaders, hands over what is waiting, and looks
+/// after the lines. The loop calls this in every round.
 pub fn Courier.tick(mut c: Courier, roster: Roster, now: Now) {
     if now.ns < c.due_ns { return }
     c.due_ns = now.ns + STEP_NS
@@ -418,6 +479,8 @@ pub fn Courier.tick(mut c: Courier, roster: Roster, now: Now) {
         if c.errands[i].fate == .Waiting && now.ns > c.errands[i].came_ns + LIFE_NS { c.give_up(i) }
     }
     if !c.errands.is_empty() && c.errands[0].fate != .Waiting && now.ns > c.errands[0].came_ns + REMEMBER_NS { let _ = c.errands.try_remove(0) }
+    for v in mut c.visits { v.keep_upcoming = false }
+    if !c.upcoming.is_empty() { c.prewarm_upcoming(roster, now) }
     let awake = c.is_awake(now)
     let leader_vi: Option<u64> = if awake && now.ns < c.turn_end_ns { c.visit_leader(roster, now) } else { .None }
     if awake {
@@ -445,11 +508,13 @@ priv fn Courier.look_after(mut c: Courier, mut v: Visit, awake: bool, now: Now) 
         v.counted = true
         c.tale.opened += 1
     }
-    if awake { v.line.keep(now.ns) } else { v.line.hang_up() }
+    let keep_line = awake || v.keep_upcoming || c.is_upcoming(v.key)
+    if keep_line { v.line.keep(now.ns) } else { v.line.hang_up() }
     v.line.tick(now.ns)
     v.line.speak(now.ns, mut c.outbox)
     let .Over { how } = v.line.state else { return }
     if how == .Silent { c.tale.silent += 1 }
+    if how != .Done { c.note_prewarm_skip(v.key) }
     if how == (.Refused { why: .OtherKey }) {
         c.tale.strangers += 1
         c.shut.retain { one => one.1 > now.ns }
@@ -457,16 +522,25 @@ priv fn Courier.look_after(mut c: Courier, mut v: Visit, awake: bool, now: Now) 
     }
 }
 
-/// Immediately sends a newly accepted errand over an already-open warm line to the current leader.
+/// Immediately sends a newly accepted errand over an already-open warm line to the current leader
+/// (or `c.upcoming[0]` when `c.leader` is not yet observed).
 priv fn Courier.send_warm_leader(mut c: Courier, e: u64, now: Now) -> Option<u64> {
-    if c.turn == 0 || now.ns >= c.turn_end_ns { return .None }
+    let zero: [u8; 32] = [0; 32]
+    let (target, use_turn): ([u8; 32], u64) = if c.leader != zero && c.turn > 0 && now.ns < c.turn_end_ns {
+        (c.leader, c.turn)
+    } else if !c.upcoming.is_empty() {
+        (c.upcoming[0], c.upcoming_turn)
+    } else {
+        return .None
+    }
     for i in 0..c.visits.len() {
-        if c.visits[i].key != c.leader || c.visits[i].line.state != .Open { continue }
+        if c.visits[i].key != target || c.visits[i].line.state != .Open { continue }
         if c.visits[i].line.parcels.len() >= HANDED_MAX { continue }
-        c.visits[i].turn = c.turn
-        c.errands[e].turn = c.turn
+        c.visits[i].turn = later(c.visits[i].turn, use_turn)
+        if c.leader != zero && target == c.leader && use_turn > 0 { c.errands[e].turn = use_turn }
         let place = c.visits[i].line.give(c.errands[e].body)
-        c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
+        c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: target })
+        c.tale.prewarm_hits += 1
         return .Some(i)
     }
     .None
@@ -485,23 +559,49 @@ priv fn Courier.find_open_visit(c: Courier, key: [u8; 32], skip_visit: Option<u6
     .None
 }
 
-/// Fans out a waiting errand to up to `FANOUT_MAX` other open warm lines from `recent_leaders`.
+/// Whether `number` is currently in flight to `key` on any active visit.
+priv fn Courier.has_handed(c: Courier, number: u64, key: [u8; 32]) -> bool {
+    for v in c.visits {
+        for h in v.handed {
+            if h.number == number && h.leader == key { return true }
+        }
+    }
+    false
+}
+
+/// Fans out a waiting errand to up to `FANOUT_MAX` other open warm lines:
+/// first proactively forward to upcoming leaders (`T, T+1, T+2, T+3`), then falling back to
+/// backward `recent_leaders` only if upcoming lines cannot fill all slots.
 priv fn Courier.fan_out_errand(mut c: Courier, e: u64, skip_visit: Option<u64>) {
-    if c.errands[e].fate != .Waiting || c.visits.is_empty() || c.recent_leaders.is_empty() { return }
-    if c.errands[e].tried_turn != c.turn {
+    if c.errands[e].fate != .Waiting || c.visits.is_empty() || (c.upcoming.is_empty() && c.recent_leaders.is_empty()) { return }
+    let fanout_turn = later(c.turn, c.upcoming_turn)
+    if c.errands[e].tried_turn != fanout_turn {
         c.errands[e].tried.clear()
-        c.errands[e].tried_turn = c.turn
+        c.errands[e].tried_turn = fanout_turn
     }
     let sent_extra = c.errands[e].tried.len()
     if sent_extra >= FANOUT_MAX { return }
+    let number = c.errands[e].number
+    for u in 0..c.upcoming.len() {
+        if sent_extra >= FANOUT_MAX { break }
+        let key = c.upcoming[u]
+        if key == c.leader || c.errands[e].leaders.contains(key) || c.errands[e].tried.contains(key) || c.has_handed(number, key) { continue }
+        let .Some(i) = c.find_open_visit(key, skip_visit) else { continue }
+        let place = c.visits[i].line.give(c.errands[e].body)
+        c.visits[i].handed.push(Handed { number, place, leader: key })
+        c.errands[e].tried.push(key)
+        c.tale.forward_fanouts += 1
+        c.tale.rebroadcasts += 1
+        sent_extra += 1
+    }
     let r = c.recent_leaders.len()
     while r > 0 && sent_extra < FANOUT_MAX {
         r -= 1
         let key = c.recent_leaders[r]
-        if key == c.leader || c.errands[e].leaders.contains(key) || c.errands[e].tried.contains(key) { continue }
+        if key == c.leader || c.errands[e].leaders.contains(key) || c.errands[e].tried.contains(key) || c.has_handed(number, key) { continue }
         let .Some(i) = c.find_open_visit(key, skip_visit) else { continue }
         let place = c.visits[i].line.give(c.errands[e].body)
-        c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: key })
+        c.visits[i].handed.push(Handed { number, place, leader: key })
         c.errands[e].tried.push(key)
         c.tale.rebroadcasts += 1
         sent_extra += 1
@@ -510,7 +610,7 @@ priv fn Courier.fan_out_errand(mut c: Courier, e: u64, skip_visit: Option<u64>) 
 
 /// Puts everything that waits on a line to the leader, once in every turn.
 priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) -> Option<u64> {
-    let .Some(i) = c.line_to_leader(roster, now) else { return .None }
+    let .Some(i) = c.ensure_line(c.leader, c.turn, roster, now, false) else { return .None }
     c.visits[i].turn = c.turn
     for e in 0..c.errands.len() {
         if c.errands[e].fate != .Waiting || c.errands[e].turn == c.turn { continue }
@@ -521,44 +621,109 @@ priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) -> Option
     .Some(i)
 }
 
-/// The place of the line to the leader. If there is none, the leader is called, but only once in a turn.
-priv fn Courier.line_to_leader(mut c: Courier, roster: Roster, now: Now) -> Option<u64> {
-    let node = roster.find(c.leader)?
-    let door = roster.nodes[node].contact.door?
+/// Proactively dials and keeps warm QUIC lines for the `T, T+1, T+2, T+3` upcoming leader window.
+priv fn Courier.prewarm_upcoming(mut c: Courier, roster: Roster, now: Now) {
+    for idx in 0..c.upcoming.len() {
+        let key = c.upcoming[idx]
+        let target_turn = c.upcoming_turn + idx
+        if c.ensure_line(key, target_turn, roster, now, true) is .Some(vi) {
+            c.visits[vi].keep_upcoming = true
+            c.visits[vi].turn = later(c.visits[vi].turn, target_turn)
+        }
+    }
+}
+
+/// Resolves a node's QUIC transaction address: prefers `contact.door` (`SOCKET_DOOR`),
+/// falling back to `contact.door_forward` (`SOCKET_DOOR_FORWARD`).
+priv fn Courier.door_of(roster: Roster, key: [u8; 32]) -> Option<(std.sys.SocketAddr, u64)> {
+    let node = roster.find(key)?
+    let addr = match roster.nodes[node].contact.door {
+        .Some(a) => a,
+        .None => roster.nodes[node].contact.door_forward?,
+    }
+    .Some((addr, roster.nodes[node].rtt_us))
+}
+
+/// Returns an existing non-over line to `key`'s door with capacity, or dials a new QUIC line.
+priv fn Courier.ensure_line(mut c: Courier, key: [u8; 32], target_turn: u64, roster: Roster, now: Now, prewarm: bool) -> Option<u64> {
+    let (door, rtt_us) = Courier.door_of(roster, key)?
     for i in 0..c.visits.len() {
         if c.visits[i].line.is_over() || c.visits[i].line.to != door { continue }
-        if c.trust == .Itself && c.visits[i].key != c.leader { continue }
-        if c.visits[i].line.parcels.len() < HANDED_MAX { return .Some(i) }
+        if c.trust == .Itself && c.visits[i].key != key { continue }
+        if c.visits[i].line.parcels.len() < HANDED_MAX {
+            if c.trust == .Door && c.visits[i].key != key {
+                if !prewarm || (c.visits[i].key != c.leader && !c.is_upcoming(c.visits[i].key)) {
+                    c.visits[i].key = key
+                }
+            }
+            return .Some(i)
+        }
         c.visits[i].line.hang_up()
     }
-    if c.called_in == c.turn || !is_public(door) || c.is_shut(now) { return .None }
-    c.called_in = c.turn
+    if !is_public(door) || c.is_shut_key(key, now) { return .None }
+    if prewarm {
+        if c.is_prewarm_skipped(key) { return .None }
+    } else {
+        if c.called_in == c.turn { return .None }
+        c.called_in = c.turn
+    }
     if c.visits.len() >= VISITS_MAX { c.hang_up_oldest() }
     let count = std.bytes.Bytes.new()
     count.push_u64_le(c.next)
     c.next += 1
-    let trip = roster.nodes[node].rtt_us * 1000
-    let line = Line.call(door, c.leader, c.trust, next_secret(c.secret, "line", count), if trip == 0 { TRIP_NS } else { trip }, now.ns)
-    c.visits.push(Visit { key: c.leader, line: move line, handed: [], turn: c.turn, counted: false })
+    let trip = rtt_us * 1000
+    let line = Line.call(door, key, c.trust, next_secret(c.secret, "line", count), if trip == 0 { TRIP_NS } else { trip }, now.ns)
+    c.visits.push(Visit { key, line: move line, handed: [], turn: target_turn, counted: false, keep_upcoming: prewarm })
     c.tale.called += 1
+    if prewarm { c.tale.prewarmed += 1 }
     .Some(c.visits.len() - 1)
 }
 
-/// Whether a stranger answered lately where the leader should be.
-priv fn Courier.is_shut(c: Courier, now: Now) -> bool {
-    for (key, until) in c.shut {
-        if key == c.leader && until > now.ns { return true }
+/// Whether `key` is currently in the proactive `T..T+3` upcoming leader window.
+priv fn Courier.is_upcoming(c: Courier, key: [u8; 32]) -> bool { c.upcoming.contains(key) }
+
+/// Notes that `key` ended abnormally in `c.upcoming_turn` so pre-warming will not redial it until the next turn.
+priv fn Courier.note_prewarm_skip(mut c: Courier, key: [u8; 32]) {
+    if c.prewarm_skip_turn != c.upcoming_turn {
+        c.prewarm_skip.clear()
+        c.prewarm_skip_turn = c.upcoming_turn
+    }
+    if !c.prewarm_skip.contains(key) { c.prewarm_skip.push(key) }
+}
+
+/// Whether pre-warming should skip `key` for the rest of `c.upcoming_turn`.
+priv fn Courier.is_prewarm_skipped(c: Courier, key: [u8; 32]) -> bool {
+    c.prewarm_skip_turn == c.upcoming_turn && c.prewarm_skip.contains(key)
+}
+
+/// Whether a stranger answered lately where `key` should be.
+priv fn Courier.is_shut_key(c: Courier, key: [u8; 32], now: Now) -> bool {
+    for (shut_key, until) in c.shut {
+        if shut_key == key && until > now.ns { return true }
     }
     false
 }
 
-/// Hangs up where we have not been for the longest time.
+/// Hangs up the oldest non-upcoming line we have not used recently.
 priv fn Courier.hang_up_oldest(mut c: Courier) {
-    let oldest: u64 = 0
-    for i in 1..c.visits.len() {
-        if c.visits[i].turn < c.visits[oldest].turn { oldest = i }
+    let oldest: Option<u64> = .None
+    for i in 0..c.visits.len() {
+        if c.visits[i].line.is_over() || c.visits[i].keep_upcoming || c.is_upcoming(c.visits[i].key) { continue }
+        match oldest {
+            .None => oldest = .Some(i),
+            .Some(best) => if c.visits[i].turn < c.visits[best].turn { oldest = .Some(i) },
+        }
     }
-    c.visits[oldest].line.hang_up()
+    if oldest is .Some(i) {
+        c.visits[i].line.hang_up()
+        return
+    }
+    if c.visits.is_empty() { return }
+    let any: u64 = 0
+    for i in 1..c.visits.len() {
+        if c.visits[i].turn < c.visits[any].turn { any = i }
+    }
+    c.visits[any].line.hang_up()
 }
 
 // Pages
@@ -576,6 +741,9 @@ pub fn push_tale(mut out: std.bytes.Bytes, t: Tale) {
     push_number(mut out, "over", t.over)
     push_number(mut out, "waiting", t.waiting)
     push_number(mut out, "rebroadcasts", t.rebroadcasts)
+    push_number(mut out, "prewarmed", t.prewarmed)
+    push_number(mut out, "prewarm_hits", t.prewarm_hits)
+    push_number(mut out, "forward_fanouts", t.forward_fanouts)
     out.push_byte('}')
 }
 

@@ -487,3 +487,274 @@ test "courier bare-metal ring capacities retain landed signatures up to LANDED_M
     assert c.landed_slot(first) is .None
     assert c.landed_slot(last) == .Some(10_000 + LANDED_MAX + 9)
 }
+
+/// Encodes one `BSCH` v1 binary schedule frame for courier and web route tests.
+priv fn courier_bsch_frame(epoch: u64, strict: bool, turns: Vec<ScheduledTurn>) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + turns.len() * 48)
+    out.push_bytes(b"BSCH")
+    out.push_byte(1)
+    out.push_byte(if strict { 1 } else { 0 })
+    out.push_u64_le(epoch)
+    out.push_u16_le(turns.len().to_u16())
+    for st in turns {
+        out.push_u64_le(st.turn)
+        out.push_bytes(st.key)
+        out.push_u64_le(st.stake)
+    }
+    out.into_vec()
+}
+
+/// Builds a `POST /internal/schedule` HTTP/1.1 request with `head` headers and `body`.
+priv fn posts_schedule(head: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("POST /internal/schedule HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n${head}Content-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+test "sync_upcoming filters, sorts, deduplicates up to UPCOMING_MAX and wakes next_ns" {
+    let c = courier()
+    assert c.upcoming.is_empty() && c.next_ns() == std.u64.MAX
+    // Unsorted entries, past turn (< cur_turn), zero key, duplicate key, and more than UPCOMING_MAX turns.
+    c.sync_upcoming(500, [
+        ScheduledTurn { turn: 505, key: identity(7).key, stake: 70 },
+        ScheduledTurn { turn: 499, key: identity(1).key, stake: 10 },
+        ScheduledTurn { turn: 502, key: identity(4).key, stake: 40 },
+        ScheduledTurn { turn: 500, key: [0; 32], stake: 5 },
+        ScheduledTurn { turn: 501, key: identity(3).key, stake: 30 },
+        ScheduledTurn { turn: 500, key: identity(2).key, stake: 20 },
+        ScheduledTurn { turn: 503, key: identity(3).key, stake: 30 },
+        ScheduledTurn { turn: 504, key: identity(6).key, stake: 60 },
+    ])
+    assert c.upcoming_turn == 500
+    assert c.upcoming == [identity(2).key, identity(3).key, identity(4).key, identity(6).key]
+    assert c.next_ns() == 0
+
+    // Re-syncing identical upcoming list and turn does not reset due_ns once ticked.
+    let around = neighbours()
+    c.tick(around.roster, after(100))
+    let due_after_tick = c.next_ns()
+    assert due_after_tick > after(100).ns
+    c.sync_upcoming(500, [
+        ScheduledTurn { turn: 500, key: identity(2).key, stake: 20 },
+        ScheduledTurn { turn: 501, key: identity(3).key, stake: 30 },
+        ScheduledTurn { turn: 502, key: identity(4).key, stake: 40 },
+        ScheduledTurn { turn: 504, key: identity(6).key, stake: 60 },
+    ])
+    assert c.next_ns() == due_after_tick
+}
+
+test "proactive T..T+3 pre-warming dials ahead of any swap, keeps only upcoming alive, and avoids silent spam" {
+    let (c, around, s) = (courier(), neighbours(), street())
+    // Zero transactions and no wake() call: courier is not awake.
+    assert !c.is_awake(after(0)) && c.upcoming_warm() == 0
+    c.sync_upcoming(500, [
+        ScheduledTurn { turn: 500, key: identity(1).key, stake: 100 },
+        ScheduledTurn { turn: 501, key: identity(2).key, stake: 100 },
+        ScheduledTurn { turn: 502, key: identity(3).key, stake: 100 },
+        ScheduledTurn { turn: 503, key: identity(4).key, stake: 100 },
+    ])
+    carry(mut c, around, mut s, 0, 150)
+    assert !c.is_awake(after(150))
+    assert s.calls == 4 && c.tale.called == 4 && c.tale.prewarmed == 4 && c.tale.opened == 4
+    assert c.upcoming_warm() == 4 && c.visits.len() == 4
+    for n in 1u64..5 { assert s.booths[n].parcels.is_empty() && s.booths[n].bye is .None }
+
+    // Repeated ticks never re-dial already-open upcoming lines.
+    carry(mut c, around, mut s, 150, 400)
+    assert s.calls == 4 && c.tale.prewarmed == 4 && c.upcoming_warm() == 4
+
+    // Window slides to 501..504 ([2, 3, 4, 6]): idle leader 1 hangs up cleanly, 2/3/4 stay warm, 6 pre-warms.
+    c.sync_upcoming(501, [
+        ScheduledTurn { turn: 501, key: identity(2).key, stake: 100 },
+        ScheduledTurn { turn: 502, key: identity(3).key, stake: 100 },
+        ScheduledTurn { turn: 503, key: identity(4).key, stake: 100 },
+        ScheduledTurn { turn: 504, key: identity(6).key, stake: 100 },
+    ])
+    carry(mut c, around, mut s, 400, 600)
+    assert s.booths[1].bye == .Some(0)
+    assert s.booths[2].bye is .None && s.booths[3].bye is .None && s.booths[4].bye is .None && s.booths[6].bye is .None
+    assert s.calls == 5 && c.tale.prewarmed == 5 && c.tale.opened == 5
+    assert c.upcoming_warm() == 4 && c.visits.len() == 4
+
+    // A silent node in upcoming is NOT spam-redialed within the same upcoming_turn after going .Silent.
+    let (c2, around2, s2) = (courier(), neighbours(), street())
+    let idx7 = around2.roster.find(identity(7).key) ?? 99
+    // Point node 7 at an unreachable public address whose packets are never answered on street.
+    around2.roster.nodes[idx7].contact.door = .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([203, 0, 113, 99]), 8001))
+    c2.sync_upcoming(600, [ScheduledTurn { turn: 600, key: identity(7).key, stake: 50 }])
+    // Run past OPENING_NS (2000ms) + extra ticks in the same turn 600.
+    for t in 0u64..2500 {
+        c2.tick(around2.roster, after(t))
+        c2.outbox.clear()
+    }
+    assert c2.tale.prewarmed == 1 && c2.tale.called == 1 && c2.tale.silent == 1 && c2.visits.is_empty()
+    // Once upcoming_turn advances to 601, node 7 is eligible to be dialed once again.
+    c2.sync_upcoming(601, [ScheduledTurn { turn: 601, key: identity(7).key, stake: 50 }])
+    c2.tick(around2.roster, after(2505))
+    assert c2.tale.prewarmed == 2 && c2.tale.called == 2 && c2.visits.len() == 1
+    let _ = s2
+}
+
+test "door_forward fallback pre-warms and sends when contact.door is absent" {
+    let (c, around, s) = (courier(), neighbours(), street())
+    // Node 2 has only door_forward (SOCKET_TPU_FORWARDS_QUIC); node 3 has both door and door_forward.
+    let i2 = around.roster.find(identity(2).key) ?? 99
+    around.roster.nodes[i2].contact.door = .None
+    around.roster.nodes[i2].contact.door_forward = .Some(address(2))
+    let i3 = around.roster.find(identity(3).key) ?? 99
+    around.roster.nodes[i3].contact.door = .Some(address(3))
+    around.roster.nodes[i3].contact.door_forward = .Some(address(4))
+    // Node 6 has only a private door_forward address, which must still be refused.
+    let i6 = around.roster.find(identity(6).key) ?? 99
+    around.roster.nodes[i6].contact.door = .None
+    around.roster.nodes[i6].contact.door_forward = .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 6]), 8001))
+
+    c.sync_upcoming(700, [
+        ScheduledTurn { turn: 700, key: identity(2).key, stake: 100 },
+        ScheduledTurn { turn: 701, key: identity(3).key, stake: 100 },
+        ScheduledTurn { turn: 702, key: identity(6).key, stake: 100 },
+    ])
+    carry(mut c, around, mut s, 0, 150)
+    // Node 2 dialed via door_forward, node 3 preferred contact.door (address 3, not address 4), node 6 skipped (private).
+    assert s.calls == 2 && c.tale.prewarmed == 2 && c.upcoming_warm() == 2
+    assert c.visits.len() == 2 && s.booths[4].read.is_empty()
+
+    let tx = swap(201)
+    assert c.take(tx.clone(), after(150)) == .Taken
+    carry(mut c, around, mut s, 150, 220)
+    assert s.booths[2].parcels == [tx.clone()] && s.booths[3].parcels == [tx.clone()]
+    assert c.tale.prewarm_hits == 1 && c.tale.forward_fanouts == 1
+}
+
+test "prewarm_hits and forward fan-out send instantaneously to T, T+1, T+2 before recent_leaders fallback" {
+    let (c, around, s) = (courier(), neighbours(), street())
+    // Case 1: Schedule pre-warms [1, 2, 3, 4] BEFORE any on_leader() call (c.leader is all-zero).
+    c.sync_upcoming(800, [
+        ScheduledTurn { turn: 800, key: identity(1).key, stake: 100 },
+        ScheduledTurn { turn: 801, key: identity(2).key, stake: 100 },
+        ScheduledTurn { turn: 802, key: identity(3).key, stake: 100 },
+        ScheduledTurn { turn: 803, key: identity(4).key, stake: 100 },
+    ])
+    carry(mut c, around, mut s, 0, 150)
+    assert c.upcoming_warm() == 4 && c.tale.prewarmed == 4
+
+    // Swap arrives: instantaneously hits T (leader 1 via upcoming[0]) + forward fan-out to T+1 (2) and T+2 (3), not T+3 (4).
+    let tx1 = swap(301)
+    assert c.take(tx1.clone(), after(150)) == .Taken
+    // Delivered in a single one-way leg + processing ms (no QUIC handshake wait).
+    carry(mut c, around, mut s, 150, 175)
+    assert s.booths[1].parcels == [tx1.clone()] && s.booths[1].whole == [true]
+    assert s.booths[2].parcels == [tx1.clone()] && s.booths[2].whole == [true]
+    assert s.booths[3].parcels == [tx1.clone()] && s.booths[3].whole == [true]
+    assert s.booths[4].parcels.is_empty()
+    assert c.tale.prewarm_hits == 1 && c.tale.forward_fanouts == 2 && c.tale.rebroadcasts == 2
+
+    // Case 2: Observed c.leader == 1 plus backward recent leader 6 warm, while upcoming only has [1, 2] open.
+    let (c2, around2, s2) = (courier(), neighbours(), street())
+    c2.wake(after(0))
+    c2.on_leader(810, identity(6).key)
+    carry(mut c2, around2, mut s2, 0, 120)
+    c2.on_leader(811, identity(1).key)
+    c2.sync_upcoming(811, [
+        ScheduledTurn { turn: 811, key: identity(1).key, stake: 100 },
+        ScheduledTurn { turn: 812, key: identity(2).key, stake: 100 },
+    ])
+    carry(mut c2, around2, mut s2, 120, 260)
+    assert c2.upcoming_warm() == 2
+    let tx2 = swap(302)
+    assert c2.take(tx2.clone(), after(260)) == .Taken
+    carry(mut c2, around2, mut s2, 260, 320)
+    // Leader 1 gets primary warm hit, leader 2 gets 1 forward fan-out, and recent leader 6 fills the 2nd fan-out slot!
+    assert s2.booths[1].parcels == [tx2.clone()]
+    assert s2.booths[2].parcels == [tx2.clone()]
+    assert s2.booths[6].parcels == [tx2.clone()]
+    assert c2.tale.prewarm_hits == 1 && c2.tale.forward_fanouts == 1 && c2.tale.rebroadcasts == 2
+
+    // push_tale emits prewarmed, prewarm_hits, and forward_fanouts cleanly.
+    let tale_json = std.bytes.Bytes.new()
+    tale_json.push_str("{\"x\":0")
+    push_tale(mut tale_json, c.tale)
+    tale_json.push_byte('}')
+    let root = std.json.Cursor.new(tale_json.view_of())
+    let cf = root.field("courier")?
+    assert cf.field("prewarmed")?.as_u64()? == 4
+    assert cf.field("prewarm_hits")?.as_u64()? == 1
+    assert cf.field("forward_fanouts")?.as_u64()? == 2
+}
+
+test "POST /internal/schedule, GET /schedule, and /live prophet telemetry work end-to-end" {
+    let word = std.bytes.of_str(WORD)
+    let right = "X-Send-Key: $WORD\r\n"
+    let frame = courier_bsch_frame(912, true, [
+        ScheduledTurn { turn: 500, key: identity(1).key, stake: 1_000_000 },
+        ScheduledTurn { turn: 501, key: identity(2).key, stake: 2_000_000 },
+        ScheduledTurn { turn: 502, key: identity(3).key, stake: 3_000_000 },
+        ScheduledTurn { turn: 503, key: identity(4).key, stake: 4_000_000 },
+    ])
+
+    // request_size enforces SCHEDULE_POST_MAX + 1 when authorized or local empty word, and does not wait for body when unauthorized.
+    let req_ok = posts_schedule(right, frame.clone())
+    assert request_size(req_ok, word) == .Some(req_ok.len())
+    let unauth_head = "POST /internal/schedule HTTP/1.1\r\nX-Send-Key: wrong\r\nContent-Length: ${frame.len()}\r\n\r\n"
+    assert request_size(std.bytes.of_str(unauth_head), word) == .Some(unauth_head.len())
+    let req_local = posts_schedule("", frame.clone())
+    assert request_size(req_local, b"") == .Some(req_local.len())
+    let big_head = "POST /internal/schedule HTTP/1.1\r\n${right}Content-Length: 999999\r\n\r\n"
+    assert request_size(std.bytes.of_str(big_head), word) == .Some(big_head.len() + SCHEDULE_POST_MAX + 1)
+
+    let l = Ledger.new(1, 50093, courier())
+    let pages = Pages { live: [], nodes: [], coins: [] }
+
+    // Auth, Content-Length, oversized body, and invalid BSCH validation.
+    assert answer(posts_schedule("", frame.clone()), pages, mut l, after(100)).into_str()?.starts_with("HTTP/1.1 401 ")
+    assert answer(posts_schedule("X-Send-Key: wrong\r\n", frame.clone()), pages, mut l, after(100)).into_str()?.starts_with("HTTP/1.1 401 ")
+    assert answer(std.bytes.of_str("POST /internal/schedule HTTP/1.1\r\n${right}\r\n"), pages, mut l, after(100)).into_str()?.starts_with("HTTP/1.1 411 ")
+    assert answer(posts_schedule(right, Vec.filled(SCHEDULE_POST_MAX + 1, 0u8)), pages, mut l, after(100)).into_str()?.starts_with("HTTP/1.1 413 ")
+    assert answer(posts_schedule(right, b"NOT_BSCH".to_vec()), pages, mut l, after(100)).into_str()?.starts_with("HTTP/1.1 400 ")
+
+    // Valid BSCH push succeeds, returns ack JSON, and syncs courier.upcoming!
+    let ack_resp = answer(posts_schedule(right, frame.clone()), pages, mut l, after(200))
+    assert ack_resp.view_of().starts_with(b"HTTP/1.1 200 ")
+    let ack = std.json.Cursor.new(http_body(ack_resp.view_of()))
+    assert ack.field("ok")?.as_bool()? && ack.field("epoch")?.as_u64()? == 912 && ack.field("turns")?.as_u64()? == 4 && ack.field("strict")?.as_bool()? && ack.field("updates")?.as_u64()? == 1
+    assert l.courier.upcoming == [identity(1).key, identity(2).key, identity(3).key, identity(4).key]
+
+    // GET /schedule returns the schedule state and upcoming turns.
+    let sched_resp = answer(b"GET /schedule HTTP/1.1\r\n\r\n", pages, mut l, after(250))
+    assert sched_resp.view_of().starts_with(b"HTTP/1.1 200 ")
+    let sj = std.json.Cursor.new(http_body(sched_resp.view_of()))
+    assert sj.field("epoch")?.as_u64()? == 912 && sj.field("strict")?.as_bool()? && sj.field("turns")?.as_u64()? == 4 && sj.field("updates")?.as_u64()? == 1
+
+    // Pre-warm the 4 pushed leaders and verify render_live includes prophet telemetry.
+    let (around, s) = (neighbours(), street())
+    carry(mut l.courier, around, mut s, 250, 400)
+    let live_json = std.json.Cursor.new(render_live(mut around, l, after(400)))
+    let prophet = live_json.field("prophet")?
+    assert prophet.field("epoch")?.as_u64()? == 912
+    assert prophet.field("turns")?.as_u64()? == 4
+    assert prophet.field("strict")?.as_bool()?
+    assert prophet.field("updates")?.as_u64()? == 1
+    assert prophet.field("prewarmed")?.as_u64()? == 4
+    assert prophet.field("upcoming_warm")?.as_u64()? == 4
+    assert prophet.field("prewarm_hits")?.as_u64()? == 0
+    assert prophet.field("forward_fanouts")?.as_u64()? == 0
+
+    // Empty SEND_KEY local dev: direct loopback allowed, forwarded header rejected, non-loopback listener rejected.
+    let l_local = Ledger.new(1, 50093, no_courier())
+    assert answer(posts_schedule("X-Forwarded-For: 203.0.113.9\r\n", frame.clone()), pages, mut l_local, after(500)).into_str()?.starts_with("HTTP/1.1 401 ")
+    assert answer(posts_schedule("", frame.clone()), pages, mut l_local, after(500)).into_str()?.starts_with("HTTP/1.1 200 ")
+
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk_pub = Desk.new()
+        desk_pub.loopback_listener = false
+        let l_pub = Ledger.new(1, 50093, no_courier())
+        let r401 = rpc_roundtrip_immediate(addr, listener, mut desk_pub, mut poll, pages, mut l_pub, posts_schedule("", frame.clone()))?
+        assert r401.view_of().starts_with(b"HTTP/1.1 401 ") && l_pub.schedule.updates == 0
+    }
+}

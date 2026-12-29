@@ -15,6 +15,7 @@ priv fn contact(me: Identity, gossip: Option<std.sys.SocketAddr>) -> Contact {
         gossip
         repair: .None
         door: .None
+        door_forward: .None
         sockets: if gossip is .Some(_) { 1 } else { 0 }
     }
 }
@@ -137,4 +138,38 @@ test "a pull request fits one packet and ends in our signed contact" {
     assert r.u32_le() == .Some(6)
     let .Some(value) = read_value(mut r) else { assert false; return }
     assert value.is_signed(out) && r.is_empty()
+}
+
+test "a contact record parses SOCKET_DOOR_FORWARD alongside SOCKET_DOOR" {
+    let me = identity(9)
+    let ip = std.sys.IpAddr.parse("203.0.113.19")?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(me.key)
+    push_varint(mut out, 1766730000123)
+    out.push_u64_le(1766720000000000)
+    out.push_u16_le(50093)
+    push_varint(mut out, 2)
+    push_varint(mut out, 1)
+    push_varint(mut out, 0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    push_varint(mut out, CLIENT_ID.to_u64())
+    // One IP address, two sockets: SOCKET_DOOR_FORWARD (8003) and SOCKET_DOOR (8004).
+    push_varint(mut out, 1)
+    push_ip(mut out, ip)
+    push_varint(mut out, 2)
+    out.push_byte(SOCKET_DOOR_FORWARD)
+    out.push_byte(0)
+    push_varint(mut out, 8003)
+    out.push_byte(SOCKET_DOOR)
+    out.push_byte(0)
+    push_varint(mut out, 1)
+    push_varint(mut out, 0)
+
+    let r = std.bytes.Reader.new(out)
+    let .Some(got) = read_contact(mut r) else { assert false; return }
+    assert r.is_empty()
+    assert got.has(SOCKET_DOOR_FORWARD) && got.has(SOCKET_DOOR)
+    assert got.door_forward == .Some(std.sys.SocketAddr.from_ip(ip, 8003))
+    assert got.door == .Some(std.sys.SocketAddr.from_ip(ip, 8004))
 }

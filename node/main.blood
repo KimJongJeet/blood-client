@@ -147,6 +147,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         gossip: if gossip_port > 0 { .Some(std.sys.SocketAddr.from_ip(welcome.ip, gossip_port)) } else { .None }
         repair: .None
         door: .None
+        door_forward: .None
         sockets: 0
     }
     std.sys.Stdio.eprintln("bloodclient ${base58(me.key)}, shred version ${welcome.shred_version}, feed on http://$web_host:$web_port/live")

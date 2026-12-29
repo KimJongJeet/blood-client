@@ -43,6 +43,22 @@ interface CourierTale {
   over: number;
 }
 
+interface ProphetTelemetry {
+  epoch: number;
+  turns: number;
+  strict: boolean;
+  updates: number;
+  hits: number;
+  misses: number;
+  strict_rejects: number;
+  fallback_hunts: number;
+  prewarmed: number;
+  prewarm_hits: number;
+  forward_fanouts: number;
+  upcoming_warm: number;
+  last_ms: number;
+}
+
 interface LiveTelemetry {
   slot: number;
   nodes: number;
@@ -50,6 +66,7 @@ interface LiveTelemetry {
   missed: number;
   rtt: number;
   courier: CourierTale | null;
+  prophet: ProphetTelemetry | null;
 }
 
 interface FeeSlotPoint {
@@ -272,6 +289,33 @@ function makeTier(microLamportsPerCu: number, solPer200kCu?: number | null): Nor
   };
 }
 
+function parseProphetPayload(raw: unknown): ProphetTelemetry | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const hasKnownKey =
+    "epoch" in obj ||
+    "turns" in obj ||
+    "strict" in obj ||
+    "hits" in obj ||
+    "upcoming_warm" in obj;
+  if (!hasKnownKey) return null;
+  return {
+    epoch: intOrNull(obj.epoch) ?? 0,
+    turns: intOrNull(obj.turns) ?? 0,
+    strict: obj.strict === true,
+    updates: intOrNull(obj.updates) ?? 0,
+    hits: intOrNull(obj.hits) ?? 0,
+    misses: intOrNull(obj.misses) ?? 0,
+    strict_rejects: intOrNull(obj.strict_rejects) ?? 0,
+    fallback_hunts: intOrNull(obj.fallback_hunts) ?? 0,
+    prewarmed: intOrNull(obj.prewarmed) ?? 0,
+    prewarm_hits: intOrNull(obj.prewarm_hits) ?? 0,
+    forward_fanouts: intOrNull(obj.forward_fanouts) ?? 0,
+    upcoming_warm: intOrNull(obj.upcoming_warm) ?? 0,
+    last_ms: intOrNull(obj.last_ms) ?? 0,
+  };
+}
+
 function parseLivePayload(raw: unknown): LiveTelemetry | null {
   const obj = asRecord(raw);
   if (!obj) return null;
@@ -294,6 +338,7 @@ function parseLivePayload(raw: unknown): LiveTelemetry | null {
     missed: intOrNull(obj.missed) ?? 0,
     rtt: num(obj.rtt) ?? 0,
     courier,
+    prophet: parseProphetPayload(obj.prophet),
   };
 }
 
@@ -891,9 +936,18 @@ export function RpcWorkbench() {
   const kpiItems = useMemo(() => {
     const headSlot = Math.max(live?.slot ?? 0, overview?.slot ?? 0, fees?.slot ?? 0, stream.lastSlot);
     const courier = live?.courier ?? null;
+    const prophet = live?.prophet ?? null;
     const coins = overview?.svmCoins ?? null;
     const funders = overview?.svmFunders ?? null;
     const quicActive = courier !== null && courier.taken > 0;
+    const prophetActive = prophet !== null && prophet.turns > 0;
+    const quicSub = prophetActive
+      ? courier !== null && courier.opened > 0
+        ? `Prophet 0.00ms · ${prophet.upcoming_warm}/4 warm · ${count(courier.opened)} lines`
+        : `${prophet.strict ? "Strict " : ""}Epoch ${count(prophet.epoch)} · ${prophet.upcoming_warm}/4 T..T+3 warm`
+      : quicActive
+        ? `${count(courier.opened)} leader lines`
+        : "Direct TPU · 4-leader fan-out";
 
     return [
       {
@@ -905,9 +959,7 @@ export function RpcWorkbench() {
       {
         label: "QUIC Write Path",
         value: quicActive ? `${count(courier.read)} / ${count(courier.taken)}` : "Armed",
-        sub: quicActive
-          ? `${count(courier.opened)} leader lines`
-          : "Direct TPU · 4-leader fan-out",
+        sub: quicSub,
         tone: quicActive ? "text-bone" : "text-up",
       },
       {

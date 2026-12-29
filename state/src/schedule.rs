@@ -1,0 +1,2867 @@
+//! Zero-RPC ChaCha20 Epoch Leader Schedule Engine ("Prophet").
+//!
+//! Computes Solana epoch leader schedules locally from Level 3 RocksDB NVMe state
+//! (`CF_EPOCH_STAKES` mirror of Stake, Vote, and Sysvar accounts) using exact Agave
+//! `ChaChaRng` + `WeightedIndex<u64>` determinism, self-audits predictions against
+//! cryptographically verified blocks observed on local Blood Node `/live`, and pushes
+//! rolling 128-turn `BSCH` v1 binary schedule frames to `POST {node_url}/internal/schedule`.
+
+use crate::db::{
+    StateDb, STAKE_PROGRAM_ID, SYSVAR_EPOCH_SCHEDULE_ID, SYSVAR_STAKE_HISTORY_ID, VOTE_PROGRAM_ID,
+};
+use crate::types::{decode_pubkey, encode_pubkey, StoredAccount};
+use anyhow::{anyhow, bail, Context, Result};
+use rand::distributions::{Distribution, WeightedIndex};
+use rand::SeedableRng;
+use rand_chacha::ChaChaRng;
+use reqwest::Client;
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::{debug, info, warn};
+
+/// Number of consecutive slots assigned to each leader turn on Solana.
+pub const NUM_CONSECUTIVE_LEADER_SLOTS: u64 = 4;
+
+/// Standard mainnet-beta slots per normal epoch (108,000 leader turns).
+pub const DEFAULT_SLOTS_PER_EPOCH: u64 = 432_000;
+
+/// Legacy stake warmup/cooldown rate prior to SIMD-0093 (25% per epoch).
+pub const DEFAULT_WARMUP_COOLDOWN_RATE: f64 = 0.25;
+
+/// Post-SIMD-0093 stake warmup/cooldown rate (9% per epoch).
+pub const NEW_WARMUP_COOLDOWN_RATE: f64 = 0.09;
+
+/// Mainnet-beta activation epoch of SIMD-0093 (`reduce_stake_warmup_cooldown`,
+/// feature `GwtDQBghCTBgmX2cpEGNPxTEBUTQRaDMGTr5qychdGMj`, slot 244,080,000).
+pub const NEW_WARMUP_COOLDOWN_RATE_EPOCH: u64 = 565;
+
+/// Mainnet-beta activation epoch of SIMD-0180 (vote-account-address keyed leader schedule).
+pub const SIMD_0180_ACTIVATION_EPOCH: u64 = 841;
+
+/// Locked `BSCH` v1 binary schedule frame magic bytes.
+pub const BSCH_MAGIC: &[u8; 4] = b"BSCH";
+
+/// Locked `BSCH` v1 protocol version.
+pub const BSCH_VERSION: u8 = 1;
+
+/// `BSCH` v1 header flag bit 0: strict leader verification enabled.
+pub const BSCH_FLAG_STRICT: u8 = 1;
+
+/// `BSCH` v1 binary frame header length in bytes.
+pub const BSCH_HEADER_LEN: usize = 16;
+
+/// `BSCH` v1 per-turn record length in bytes (`turn[8] + leader_key[32] + stake[8]`).
+pub const BSCH_RECORD_LEN: usize = 48;
+
+/// Maximum leader turns permitted in one `BSCH` v1 binary frame (matching `node/schedule.blood`).
+pub const BSCH_MAX_RECORDS: usize = 256;
+
+/// Rolling lookahead window pushed to Blood Node (`cur_turn .. cur_turn + 128`).
+pub const BSCH_PUSH_LOOKAHEAD_TURNS: usize = 128;
+
+const MINIMUM_SLOTS_PER_EPOCH: u64 = 32;
+const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PUSH_INTERVAL: Duration = Duration::from_secs(12);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const FRESH_EPOCH_BOUNDARY_SLOTS: u64 = 200;
+const NEXT_EPOCH_PRELOAD_WINDOW_SLOTS: u64 = 10_000;
+const STRICT_MIN_MATCHED_TURNS: u64 = 4;
+const MIN_PUSH_ACCURACY_BPS: u64 = 9_000;
+const MAX_AUDITED_TURNS_CACHE: usize = 8_192;
+const MAX_OBSERVED_PROBE_SAMPLES: usize = 64;
+const STATUS_UPCOMING_COUNT: usize = 8;
+
+/// Parsed contents of `SysvarEpochSchedu1e111111111111111111111111`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SolanaEpochSchedule {
+    pub slots_per_epoch: u64,
+    pub leader_schedule_slot_offset: u64,
+    pub warmup: bool,
+    pub first_normal_epoch: u64,
+    pub first_normal_slot: u64,
+}
+
+impl Default for SolanaEpochSchedule {
+    /// Solana mainnet-beta `EpochSchedule` (`warmup = false`, `first_normal_epoch = 0`,
+    /// `first_normal_slot = 0`, `slots_per_epoch = 432_000`).
+    fn default() -> Self {
+        Self {
+            slots_per_epoch: DEFAULT_SLOTS_PER_EPOCH,
+            leader_schedule_slot_offset: DEFAULT_SLOTS_PER_EPOCH,
+            warmup: false,
+            first_normal_epoch: 0,
+            first_normal_slot: 0,
+        }
+    }
+}
+
+impl SolanaEpochSchedule {
+    /// Returns the epoch containing `slot`.
+    pub fn get_epoch(&self, slot: u64) -> u64 {
+        let slots_per_epoch = self.slots_per_epoch.max(NUM_CONSECUTIVE_LEADER_SLOTS);
+        if slot < self.first_normal_slot {
+            let scaled = (slot + MINIMUM_SLOTS_PER_EPOCH) / MINIMUM_SLOTS_PER_EPOCH;
+            let trailing = scaled.leading_zeros();
+            let epoch = (u64::BITS - 1 - trailing) as u64;
+            epoch.min(self.first_normal_epoch)
+        } else {
+            self.first_normal_epoch + (slot - self.first_normal_slot) / slots_per_epoch
+        }
+    }
+
+    /// Returns the first slot of `epoch`.
+    pub fn get_first_slot_in_epoch(&self, epoch: u64) -> u64 {
+        if epoch <= self.first_normal_epoch {
+            let shift = epoch.min(62);
+            ((1u64 << shift) - 1).saturating_mul(MINIMUM_SLOTS_PER_EPOCH)
+        } else {
+            self.first_normal_slot
+                .saturating_add((epoch - self.first_normal_epoch).saturating_mul(self.slots_per_epoch))
+        }
+    }
+
+    /// Returns the number of slots in `epoch`.
+    pub fn get_slots_in_epoch(&self, epoch: u64) -> u64 {
+        if epoch < self.first_normal_epoch {
+            MINIMUM_SLOTS_PER_EPOCH.saturating_mul(1u64 << epoch.min(58))
+        } else {
+            self.slots_per_epoch.max(NUM_CONSECUTIVE_LEADER_SLOTS)
+        }
+    }
+
+    /// Returns the zero-based offset of `slot` within its epoch.
+    pub fn get_slot_index_in_epoch(&self, slot: u64) -> u64 {
+        let epoch = self.get_epoch(slot);
+        slot.saturating_sub(self.get_first_slot_in_epoch(epoch))
+    }
+
+    /// Returns the leader-schedule epoch whose stakes are frozen at `slot`.
+    pub fn get_leader_schedule_epoch(&self, slot: u64) -> u64 {
+        if slot < self.first_normal_slot {
+            self.get_epoch(slot).saturating_add(1)
+        } else {
+            let slots_per_epoch = self.slots_per_epoch.max(NUM_CONSECUTIVE_LEADER_SLOTS);
+            self.first_normal_epoch
+                + (slot - self.first_normal_slot + self.leader_schedule_slot_offset)
+                    / slots_per_epoch
+        }
+    }
+}
+
+/// Computed Solana leader schedule for a single epoch (one entry per 4-slot turn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochSchedule {
+    pub epoch: u64,
+    pub first_slot: u64,
+    pub slots_per_epoch: u64,
+    /// Leader turns `(validator_identity_pubkey, active_stake_lamports)` indexed by `(slot - first_slot) / 4`.
+    pub turns: Vec<([u8; 32], u64)>,
+    pub total_stake: u64,
+    pub active_validators: usize,
+}
+
+impl EpochSchedule {
+    /// Returns the scheduled `(leader_pubkey, active_stake_lamports)` for `slot`, if `slot` falls in this epoch.
+    pub fn leader_for_slot(&self, slot: u64) -> Option<([u8; 32], u64)> {
+        if slot < self.first_slot {
+            return None;
+        }
+        let offset = slot - self.first_slot;
+        if offset >= self.slots_per_epoch {
+            return None;
+        }
+        let idx = (offset / NUM_CONSECUTIVE_LEADER_SLOTS) as usize;
+        self.turns.get(idx).copied()
+    }
+
+    /// Returns the scheduled `(leader_pubkey, active_stake_lamports)` for `turn` (`turn = slot / 4`).
+    pub fn leader_for_turn(&self, turn: u64) -> Option<([u8; 32], u64)> {
+        let slot = turn.checked_mul(NUM_CONSECUTIVE_LEADER_SLOTS)?;
+        self.leader_for_slot(slot)
+    }
+
+    /// Reconstructs an `EpochSchedule` from cached `turns` stored in RocksDB.
+    pub fn from_cached_turns(
+        epoch: u64,
+        first_slot: u64,
+        slots_per_epoch: u64,
+        turns: Vec<([u8; 32], u64)>,
+    ) -> Self {
+        let mut by_validator: HashMap<[u8; 32], u64> = HashMap::new();
+        for &(pk, stake) in &turns {
+            let entry = by_validator.entry(pk).or_insert(0);
+            if stake > *entry {
+                *entry = stake;
+            }
+        }
+        let total_stake = by_validator
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let active_validators = by_validator.len();
+        Self {
+            epoch,
+            first_slot,
+            slots_per_epoch,
+            turns,
+            total_stake,
+            active_validators,
+        }
+    }
+}
+
+/// Exact Agave `solana-leader-schedule::sort_stakes`:
+/// sorts descending by `stake` (`r_stake.cmp(l_stake)`), tie-breaking ascending by `pubkey` (`l_id.cmp(r_id)`).
+pub fn sort_stakes(stakes: &mut Vec<([u8; 32], u64)>) {
+    stakes.sort_by(|(l_id, l_stake), (r_id, r_stake)| {
+        r_stake.cmp(l_stake).then_with(|| l_id.cmp(r_id))
+    });
+}
+
+/// Exact Agave SIMD-0180 vote-keyed stake sort:
+/// sorts `(vote_pubkey, node_pubkey, stake)` descending by `stake`, tie-breaking ascending by `vote_pubkey`.
+pub fn sort_vote_stakes(stakes: &mut Vec<([u8; 32], [u8; 32], u64)>) {
+    stakes.sort_by(|(l_vote, _, l_stake), (r_vote, _, r_stake)| {
+        r_stake.cmp(l_stake).then_with(|| l_vote.cmp(r_vote))
+    });
+}
+
+/// Computes the deterministic Agave identity-keyed ChaCha20 leader schedule for `epoch`,
+/// defaulting `first_slot` to `epoch * slots_per_epoch`.
+#[allow(dead_code)]
+pub fn compute_epoch_leader_schedule(
+    epoch: u64,
+    node_stakes: Vec<([u8; 32], u64)>,
+    slots_per_epoch: u64,
+) -> Result<EpochSchedule> {
+    let first_slot = epoch.saturating_mul(slots_per_epoch);
+    compute_epoch_leader_schedule_with_first_slot(epoch, node_stakes, slots_per_epoch, first_slot)
+}
+
+/// Computes the deterministic Agave identity-keyed ChaCha20 leader schedule for `epoch`
+/// with an explicit `first_slot` from `SysvarEpochSchedule`.
+pub fn compute_epoch_leader_schedule_with_first_slot(
+    epoch: u64,
+    mut node_stakes: Vec<([u8; 32], u64)>,
+    slots_per_epoch: u64,
+    first_slot: u64,
+) -> Result<EpochSchedule> {
+    if slots_per_epoch < NUM_CONSECUTIVE_LEADER_SLOTS {
+        bail!("slots_per_epoch ({slots_per_epoch}) must be >= {NUM_CONSECUTIVE_LEADER_SLOTS}");
+    }
+    node_stakes.retain(|(id, stake)| *stake > 0 && *id != [0u8; 32]);
+    if node_stakes.is_empty() {
+        bail!("cannot compute leader schedule for epoch {epoch}: no positive validator stakes");
+    }
+
+    sort_stakes(&mut node_stakes);
+
+    let total_stake = node_stakes
+        .iter()
+        .map(|(_, s)| *s)
+        .fold(0u64, u64::saturating_add);
+    let active_validators = node_stakes.len();
+
+    let weights: Vec<u64> = node_stakes.iter().map(|(_, s)| *s).collect();
+    let weighted = WeightedIndex::new(&weights)
+        .map_err(|e| anyhow!("failed to build WeightedIndex for epoch {epoch}: {e}"))?;
+
+    let mut seed = [0u8; 32];
+    seed[0..8].copy_from_slice(&epoch.to_le_bytes());
+    let mut rng = ChaChaRng::from_seed(seed);
+
+    let num_turns = (slots_per_epoch / NUM_CONSECUTIVE_LEADER_SLOTS) as usize;
+    let mut turns = Vec::with_capacity(num_turns);
+    for _ in 0..num_turns {
+        let idx = weighted.sample(&mut rng);
+        turns.push(node_stakes[idx]);
+    }
+
+    Ok(EpochSchedule {
+        epoch,
+        first_slot,
+        slots_per_epoch,
+        turns,
+        total_stake,
+        active_validators,
+    })
+}
+
+/// Computes the deterministic Agave SIMD-0180 vote-account-address keyed ChaCha20 leader schedule.
+///
+/// Stakes are sorted descending by stake and tie-broken ascending by `vote_pubkey`, sampled using
+/// `ChaChaRng::from_seed(epoch_le_padded_32)` + `WeightedIndex<u64>`, and mapped to each vote
+/// account's validator identity (`node_pubkey`) for wire-level leader verification.
+pub fn compute_vote_keyed_leader_schedule(
+    epoch: u64,
+    mut vote_stakes: Vec<([u8; 32], [u8; 32], u64)>,
+    slots_per_epoch: u64,
+    first_slot: u64,
+) -> Result<EpochSchedule> {
+    if slots_per_epoch < NUM_CONSECUTIVE_LEADER_SLOTS {
+        bail!("slots_per_epoch ({slots_per_epoch}) must be >= {NUM_CONSECUTIVE_LEADER_SLOTS}");
+    }
+    vote_stakes.retain(|(vote_pk, node_pk, stake)| {
+        *stake > 0 && *vote_pk != [0u8; 32] && *node_pk != [0u8; 32]
+    });
+    if vote_stakes.is_empty() {
+        bail!(
+            "cannot compute vote-keyed leader schedule for epoch {epoch}: no positive vote stakes"
+        );
+    }
+
+    sort_vote_stakes(&mut vote_stakes);
+
+    let total_stake = vote_stakes
+        .iter()
+        .map(|(_, _, s)| *s)
+        .fold(0u64, u64::saturating_add);
+    let mut unique_nodes: HashSet<[u8; 32]> = HashSet::with_capacity(vote_stakes.len());
+    for &(_, node_pk, _) in &vote_stakes {
+        unique_nodes.insert(node_pk);
+    }
+    let active_validators = unique_nodes.len();
+
+    let weights: Vec<u64> = vote_stakes.iter().map(|(_, _, s)| *s).collect();
+    let weighted = WeightedIndex::new(&weights)
+        .map_err(|e| anyhow!("failed to build vote-keyed WeightedIndex for epoch {epoch}: {e}"))?;
+
+    let mut seed = [0u8; 32];
+    seed[0..8].copy_from_slice(&epoch.to_le_bytes());
+    let mut rng = ChaChaRng::from_seed(seed);
+
+    let num_turns = (slots_per_epoch / NUM_CONSECUTIVE_LEADER_SLOTS) as usize;
+    let mut turns = Vec::with_capacity(num_turns);
+    for _ in 0..num_turns {
+        let idx = weighted.sample(&mut rng);
+        let (_, node_pk, stake) = vote_stakes[idx];
+        turns.push((node_pk, stake));
+    }
+
+    Ok(EpochSchedule {
+        epoch,
+        first_slot,
+        slots_per_epoch,
+        turns,
+        total_stake,
+        active_validators,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust Solana Stake, Vote, and Sysvar Account Parsers
+// ---------------------------------------------------------------------------
+
+/// Parsed `Delegation` fields from a `StakeStateV2::Stake` account.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StakeDelegation {
+    pub voter_pubkey: [u8; 32],
+    pub stake: u64,
+    pub activation_epoch: u64,
+    pub deactivation_epoch: u64,
+    pub warmup_cooldown_rate: f64,
+}
+
+/// One epoch entry from `SysvarStakeHistory1111111111111111111111111`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StakeHistoryEntry {
+    pub epoch: u64,
+    pub effective: u64,
+    pub activating: u64,
+    pub deactivating: u64,
+}
+
+/// Result of Agave's `Delegation::stake_activating_and_deactivating` calculation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StakeActivationStatus {
+    pub effective: u64,
+    pub activating: u64,
+    pub deactivating: u64,
+}
+
+/// Parses validator identity `node_pubkey` from any `VoteStateVersions` bincode account (`V0_23_5`,
+/// `V1_14_11`, `V3`, `V4`). Across all Agave vote state versions, `node_pubkey` occupies `[4..36]`.
+pub fn parse_vote_node_pubkey(data: &[u8]) -> Option<[u8; 32]> {
+    if data.len() < 36 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    if tag > 4 {
+        return None;
+    }
+    let mut node_pubkey = [0u8; 32];
+    node_pubkey.copy_from_slice(&data[4..36]);
+    if node_pubkey == [0u8; 32] {
+        return None;
+    }
+    Some(node_pubkey)
+}
+
+/// Parses `StakeStateV2::Stake` (`tag == 2`) delegation metadata from raw Stake account bytes.
+///
+/// Layout: `tag(4) | Meta(120) | voter_pubkey(32) | stake(8) | activation_epoch(8) |
+///          deactivation_epoch(8) | warmup_cooldown_rate(8)`.
+pub fn parse_stake_delegation(data: &[u8]) -> Option<StakeDelegation> {
+    if data.len() < 188 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    if tag != 2 {
+        return None;
+    }
+
+    let mut voter_pubkey = [0u8; 32];
+    voter_pubkey.copy_from_slice(&data[124..156]);
+    if voter_pubkey == [0u8; 32] {
+        return None;
+    }
+
+    let stake = u64::from_le_bytes(data[156..164].try_into().ok()?);
+    if stake == 0 {
+        return None;
+    }
+    let activation_epoch = u64::from_le_bytes(data[164..172].try_into().ok()?);
+    let deactivation_epoch = u64::from_le_bytes(data[172..180].try_into().ok()?);
+    let warmup_cooldown_rate = f64::from_le_bytes(data[180..188].try_into().ok()?);
+
+    Some(StakeDelegation {
+        voter_pubkey,
+        stake,
+        activation_epoch,
+        deactivation_epoch,
+        warmup_cooldown_rate,
+    })
+}
+
+/// Parses `SysvarStakeHistory` (`bincode` `Vec<(Epoch, StakeHistoryEntry)>`, max 512 entries).
+pub fn parse_stake_history(data: &[u8]) -> Vec<StakeHistoryEntry> {
+    if data.len() < 8 {
+        return Vec::new();
+    }
+    let count = u64::from_le_bytes(data[0..8].try_into().unwrap()) as usize;
+    let max_fit = (data.len() - 8) / 32;
+    let len = count.min(max_fit).min(512);
+    let mut out = Vec::with_capacity(len);
+    let mut pos = 8usize;
+    for _ in 0..len {
+        let epoch = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+        let effective = u64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+        let activating = u64::from_le_bytes(data[pos + 16..pos + 24].try_into().unwrap());
+        let deactivating = u64::from_le_bytes(data[pos + 24..pos + 32].try_into().unwrap());
+        pos += 32;
+        out.push(StakeHistoryEntry {
+            epoch,
+            effective,
+            activating,
+            deactivating,
+        });
+    }
+    out
+}
+
+/// Parses `SysvarEpochSchedule` (33-byte bincode struct).
+pub fn parse_epoch_schedule_sysvar(data: &[u8]) -> Option<SolanaEpochSchedule> {
+    if data.len() < 33 {
+        return None;
+    }
+    let slots_per_epoch = u64::from_le_bytes(data[0..8].try_into().ok()?);
+    let leader_schedule_slot_offset = u64::from_le_bytes(data[8..16].try_into().ok()?);
+    let warmup_byte = data[16];
+    if warmup_byte > 1 || slots_per_epoch < NUM_CONSECUTIVE_LEADER_SLOTS {
+        return None;
+    }
+    let first_normal_epoch = u64::from_le_bytes(data[17..25].try_into().ok()?);
+    let first_normal_slot = u64::from_le_bytes(data[25..33].try_into().ok()?);
+    Some(SolanaEpochSchedule {
+        slots_per_epoch,
+        leader_schedule_slot_offset,
+        warmup: warmup_byte == 1,
+        first_normal_epoch,
+        first_normal_slot,
+    })
+}
+
+/// Fast O(1) lookup wrapper over `StakeHistory` entries used during full-mainnet stake aggregation.
+struct StakeHistoryLookup {
+    by_epoch: HashMap<u64, StakeHistoryEntry>,
+}
+
+impl StakeHistoryLookup {
+    fn from_slice(entries: &[StakeHistoryEntry]) -> Self {
+        let mut by_epoch = HashMap::with_capacity(entries.len());
+        for &e in entries {
+            by_epoch.insert(e.epoch, e);
+        }
+        Self { by_epoch }
+    }
+
+    #[inline]
+    fn get(&self, epoch: u64) -> Option<StakeHistoryEntry> {
+        self.by_epoch.get(&epoch).copied()
+    }
+}
+
+#[inline]
+fn warmup_cooldown_rate_for_epoch(
+    current_epoch: u64,
+    new_rate_activation_epoch: Option<u64>,
+) -> f64 {
+    match new_rate_activation_epoch {
+        Some(activation_epoch) if current_epoch >= activation_epoch => NEW_WARMUP_COOLDOWN_RATE,
+        _ => DEFAULT_WARMUP_COOLDOWN_RATE,
+    }
+}
+
+fn stake_and_activating_lookup(
+    delegation: &StakeDelegation,
+    target_epoch: u64,
+    history: &StakeHistoryLookup,
+    new_rate_activation_epoch: Option<u64>,
+) -> (u64, u64) {
+    let delegated_stake = delegation.stake;
+    if delegation.activation_epoch == u64::MAX {
+        // Bootstrap stake is effective immediately from genesis.
+        return (delegated_stake, 0);
+    }
+    if delegation.activation_epoch == delegation.deactivation_epoch {
+        // Activated and deactivated in the same epoch: never becomes effective.
+        return (0, 0);
+    }
+    if target_epoch == delegation.activation_epoch {
+        return (0, delegated_stake);
+    }
+    if target_epoch < delegation.activation_epoch {
+        return (0, 0);
+    }
+
+    let Some(mut prev_cluster_stake) = history.get(delegation.activation_epoch) else {
+        // Activation epoch predates the 512-epoch StakeHistory window: fully effective.
+        return (delegated_stake, 0);
+    };
+
+    let mut current_epoch = delegation.activation_epoch;
+    let mut current_effective_stake = 0u64;
+    let stop_epoch = target_epoch.min(delegation.deactivation_epoch);
+
+    loop {
+        current_epoch += 1;
+        if prev_cluster_stake.activating == 0 {
+            break;
+        }
+        let remaining_activating = delegated_stake.saturating_sub(current_effective_stake);
+        let weight = remaining_activating as f64 / prev_cluster_stake.activating as f64;
+        let rate = warmup_cooldown_rate_for_epoch(current_epoch, new_rate_activation_epoch);
+        let newly_effective_cluster = prev_cluster_stake.effective as f64 * rate;
+        let newly_effective = ((weight * newly_effective_cluster) as u64).max(1);
+
+        current_effective_stake = current_effective_stake
+            .saturating_add(newly_effective)
+            .min(delegated_stake);
+
+        if current_effective_stake >= delegated_stake {
+            current_effective_stake = delegated_stake;
+            break;
+        }
+        if current_epoch >= stop_epoch {
+            break;
+        }
+        match history.get(current_epoch) {
+            Some(next_cluster_stake) => prev_cluster_stake = next_cluster_stake,
+            None => break,
+        }
+    }
+
+    (
+        current_effective_stake,
+        delegated_stake.saturating_sub(current_effective_stake),
+    )
+}
+
+fn stake_activating_and_deactivating_lookup(
+    delegation: &StakeDelegation,
+    target_epoch: u64,
+    history: &StakeHistoryLookup,
+    new_rate_activation_epoch: Option<u64>,
+) -> StakeActivationStatus {
+    let (effective_stake, activating_stake) =
+        stake_and_activating_lookup(delegation, target_epoch, history, new_rate_activation_epoch);
+
+    if target_epoch < delegation.deactivation_epoch {
+        return StakeActivationStatus {
+            effective: effective_stake,
+            activating: activating_stake,
+            deactivating: 0,
+        };
+    }
+    if target_epoch == delegation.deactivation_epoch {
+        return StakeActivationStatus {
+            effective: effective_stake,
+            activating: 0,
+            deactivating: effective_stake,
+        };
+    }
+
+    let Some(mut prev_cluster_stake) = history.get(delegation.deactivation_epoch) else {
+        // Deactivation epoch predates the 512-epoch StakeHistory window: fully cooled down.
+        return StakeActivationStatus {
+            effective: 0,
+            activating: 0,
+            deactivating: 0,
+        };
+    };
+
+    let mut current_epoch = delegation.deactivation_epoch;
+    let mut current_effective_stake = effective_stake;
+
+    loop {
+        current_epoch += 1;
+        if prev_cluster_stake.deactivating == 0 || current_effective_stake == 0 {
+            break;
+        }
+        let weight = current_effective_stake as f64 / prev_cluster_stake.deactivating as f64;
+        let rate = warmup_cooldown_rate_for_epoch(current_epoch, new_rate_activation_epoch);
+        let newly_not_effective_cluster = prev_cluster_stake.effective as f64 * rate;
+        let newly_not_effective = ((weight * newly_not_effective_cluster) as u64).max(1);
+
+        current_effective_stake = current_effective_stake.saturating_sub(newly_not_effective);
+        if current_effective_stake == 0 {
+            break;
+        }
+        if current_epoch >= target_epoch {
+            break;
+        }
+        match history.get(current_epoch) {
+            Some(next_cluster_stake) => prev_cluster_stake = next_cluster_stake,
+            None => break,
+        }
+    }
+
+    StakeActivationStatus {
+        effective: current_effective_stake,
+        activating: 0,
+        deactivating: current_effective_stake,
+    }
+}
+
+/// Exact Agave `Delegation::stake_activating_and_deactivating` computation with explicit SIMD-0093 activation epoch.
+#[allow(dead_code)]
+pub fn stake_activating_and_deactivating(
+    delegation: &StakeDelegation,
+    target_epoch: u64,
+    history: &[StakeHistoryEntry],
+    new_rate_activation_epoch: Option<u64>,
+) -> StakeActivationStatus {
+    let lookup = StakeHistoryLookup::from_slice(history);
+    stake_activating_and_deactivating_lookup(
+        delegation,
+        target_epoch,
+        &lookup,
+        new_rate_activation_epoch,
+    )
+}
+
+/// Returns effective delegated stake lamports for `target_epoch` using the mainnet SIMD-0093 rate boundary.
+#[allow(dead_code)]
+pub fn effective_stake_for_epoch(
+    delegation: &StakeDelegation,
+    target_epoch: u64,
+    history: &[StakeHistoryEntry],
+) -> u64 {
+    effective_stake_for_epoch_with_rate(
+        delegation,
+        target_epoch,
+        history,
+        Some(NEW_WARMUP_COOLDOWN_RATE_EPOCH),
+    )
+}
+
+/// Returns effective delegated stake lamports for `target_epoch` with a configurable SIMD-0093 activation epoch.
+#[allow(dead_code)]
+pub fn effective_stake_for_epoch_with_rate(
+    delegation: &StakeDelegation,
+    target_epoch: u64,
+    history: &[StakeHistoryEntry],
+    new_rate_activation_epoch: Option<u64>,
+) -> u64 {
+    stake_activating_and_deactivating(delegation, target_epoch, history, new_rate_activation_epoch)
+        .effective
+}
+
+/// Sums effective delegated stake per `voter_pubkey`, joins each `voter_pubkey` to its validator
+/// identity `node_pubkey` via mirrored Vote accounts, and returns sorted SIMD-0180 entries
+/// `(vote_pubkey, node_pubkey, effective_stake)`.
+pub fn aggregate_vote_stakes(
+    epoch: u64,
+    stakes: &[([u8; 32], StoredAccount)],
+    votes: &[([u8; 32], StoredAccount)],
+    history: &[StakeHistoryEntry],
+) -> Vec<([u8; 32], [u8; 32], u64)> {
+    let mut vote_to_node: HashMap<[u8; 32], [u8; 32]> = HashMap::with_capacity(votes.len());
+    for (vote_pk, acct) in votes {
+        if acct.lamports == 0 || acct.owner != VOTE_PROGRAM_ID {
+            continue;
+        }
+        if let Some(node_pk) = parse_vote_node_pubkey(&acct.data) {
+            vote_to_node.insert(*vote_pk, node_pk);
+        }
+    }
+
+    let lookup = StakeHistoryLookup::from_slice(history);
+    let mut by_voter: HashMap<[u8; 32], u64> = HashMap::with_capacity(vote_to_node.len());
+
+    for (_stake_pk, acct) in stakes {
+        if acct.lamports == 0 || acct.owner != STAKE_PROGRAM_ID {
+            continue;
+        }
+        let Some(deleg) = parse_stake_delegation(&acct.data) else {
+            continue;
+        };
+        if !vote_to_node.contains_key(&deleg.voter_pubkey) {
+            continue;
+        }
+        let eff = stake_activating_and_deactivating_lookup(
+            &deleg,
+            epoch,
+            &lookup,
+            Some(NEW_WARMUP_COOLDOWN_RATE_EPOCH),
+        )
+        .effective;
+        if eff > 0 {
+            let entry = by_voter.entry(deleg.voter_pubkey).or_insert(0);
+            *entry = entry.saturating_add(eff);
+        }
+    }
+
+    let mut out: Vec<([u8; 32], [u8; 32], u64)> = by_voter
+        .into_iter()
+        .filter_map(|(vote_pk, stake)| {
+            if stake == 0 {
+                return None;
+            }
+            let &node_pk = vote_to_node.get(&vote_pk)?;
+            Some((vote_pk, node_pk, stake))
+        })
+        .collect();
+
+    sort_vote_stakes(&mut out);
+    out
+}
+
+/// Sums effective delegated stake per validator identity `node_pubkey` and returns sorted
+/// `(node_pubkey, effective_stake)` pairs matching Agave `sort_stakes`.
+pub fn aggregate_node_stakes(
+    epoch: u64,
+    stakes: &[([u8; 32], StoredAccount)],
+    votes: &[([u8; 32], StoredAccount)],
+    history: &[StakeHistoryEntry],
+) -> Vec<([u8; 32], u64)> {
+    let vote_stakes = aggregate_vote_stakes(epoch, stakes, votes, history);
+    let mut by_node: HashMap<[u8; 32], u64> = HashMap::with_capacity(vote_stakes.len());
+    for (_, node_pk, stake) in vote_stakes {
+        let entry = by_node.entry(node_pk).or_insert(0);
+        *entry = entry.saturating_add(stake);
+    }
+    let mut out: Vec<([u8; 32], u64)> = by_node
+        .into_iter()
+        .filter(|(_, stake)| *stake > 0)
+        .collect();
+    sort_stakes(&mut out);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Locked `BSCH` v1 Binary Frame Encoder
+// ---------------------------------------------------------------------------
+
+/// Encodes a locked `BSCH` v1 binary schedule frame for `POST {node_url}/internal/schedule`.
+///
+/// Wire layout (little-endian):
+/// - `[0..4]`   magic `b"BSCH"`
+/// - `[4]`      version `1u8`
+/// - `[5]`      flags (`bit 0` = `strict`)
+/// - `[6..14]`  `epoch: u64`
+/// - `[14..16]` `count: u16` (`1..=256`)
+/// - Followed by `count` records of 48 bytes: `turn(u64 LE) | leader_key([u8; 32]) | stake(u64 LE)`.
+pub fn encode_bsch_frame(
+    epoch: u64,
+    strict: bool,
+    records: &[(u64, [u8; 32], u64)],
+) -> Result<Vec<u8>> {
+    if records.is_empty() {
+        bail!("BSCH v1 frame requires at least 1 record");
+    }
+    if records.len() > BSCH_MAX_RECORDS {
+        bail!(
+            "BSCH v1 record count {} exceeds max {BSCH_MAX_RECORDS}",
+            records.len()
+        );
+    }
+
+    let mut out = Vec::with_capacity(BSCH_HEADER_LEN + records.len() * BSCH_RECORD_LEN);
+    out.extend_from_slice(BSCH_MAGIC);
+    out.push(BSCH_VERSION);
+    out.push(if strict { BSCH_FLAG_STRICT } else { 0u8 });
+    out.extend_from_slice(&epoch.to_le_bytes());
+    out.extend_from_slice(&(records.len() as u16).to_le_bytes());
+
+    for &(turn, leader_key, stake_lamports) in records {
+        if turn == 0 {
+            bail!("BSCH v1 turn must be non-zero");
+        }
+        if leader_key == [0u8; 32] {
+            bail!("BSCH v1 leader_key must be non-zero");
+        }
+        out.extend_from_slice(&turn.to_le_bytes());
+        out.extend_from_slice(&leader_key);
+        out.extend_from_slice(&stake_lamports.to_le_bytes());
+    }
+
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Local Blood Node `/live` Parser (Zero External RPC)
+// ---------------------------------------------------------------------------
+
+/// Verified block observations parsed from local Blood Node `GET /live`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveObservation {
+    pub slot: u64,
+    pub blocks: Vec<(u64, [u8; 32])>,
+}
+
+fn extract_leader_pubkey_from_badge(val: &Value) -> Option<[u8; 32]> {
+    if let Some(arr) = val.as_array() {
+        // Blood Node `Badge`: `[id, base58_pubkey, client_id]`
+        let name = arr.get(1)?.as_str()?;
+        return decode_pubkey(name);
+    }
+    if let Some(obj) = val.as_object() {
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("pubkey"))
+            .or_else(|| obj.get("leader"))
+            .and_then(Value::as_str)?;
+        return decode_pubkey(name);
+    }
+    val.as_str().and_then(decode_pubkey)
+}
+
+/// Parses `slot` and cryptographically verified passed blocks (`(slot, leader_pubkey)`) from
+/// Blood Node `GET /live` JSON (`node/feed.blood` + `node/feed_blocks.blood`).
+pub fn parse_live_observation(body: &[u8]) -> Result<LiveObservation> {
+    let root: Value =
+        serde_json::from_slice(body).context("failed to parse Blood Node /live JSON")?;
+    let slot = root.get("slot").and_then(Value::as_u64).unwrap_or(0);
+    let mut blocks = Vec::new();
+
+    // Primary Blood Node format (`node/feed_blocks.blood`):
+    // `"blocks": [[slot, blockhash, [leader_id, leader_b58, client_id], shreds, txs, sigs, made, late, parent], ...]`
+    if let Some(arr) = root.get("blocks").and_then(Value::as_array) {
+        for entry in arr {
+            if let Some(tuple) = entry.as_array() {
+                let Some(blk_slot) = tuple.first().and_then(Value::as_u64) else {
+                    continue;
+                };
+                if blk_slot == 0 {
+                    continue;
+                }
+                let Some(leader_val) = tuple.get(2) else {
+                    continue;
+                };
+                if let Some(leader_pk) = extract_leader_pubkey_from_badge(leader_val) {
+                    blocks.push((blk_slot, leader_pk));
+                }
+            } else if let Some(obj) = entry.as_object() {
+                let Some(blk_slot) = obj.get("slot").and_then(Value::as_u64) else {
+                    continue;
+                };
+                if blk_slot == 0 {
+                    continue;
+                }
+                if let Some(leader_val) = obj.get("leader") {
+                    if let Some(leader_pk) = extract_leader_pubkey_from_badge(leader_val) {
+                        blocks.push((blk_slot, leader_pk));
+                    }
+                }
+            }
+        }
+    }
+
+    // Secondary compatibility for `"past": [{ slot, leader }]` payloads.
+    if blocks.is_empty() {
+        if let Some(arr) = root.get("past").and_then(Value::as_array) {
+            for entry in arr {
+                if let Some(obj) = entry.as_object() {
+                    let Some(blk_slot) = obj.get("slot").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    if blk_slot == 0 {
+                        continue;
+                    }
+                    if let Some(leader_val) = obj.get("leader") {
+                        if let Some(leader_pk) = extract_leader_pubkey_from_badge(leader_val) {
+                            blocks.push((blk_slot, leader_pk));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also inspect the current block on the table when its phase is `"passed"`.
+    if let Some(blk) = root.get("block").and_then(Value::as_object) {
+        let passed = blk.get("phase").and_then(Value::as_str) == Some("passed");
+        let blk_slot = blk.get("slot").and_then(Value::as_u64).unwrap_or(0);
+        if passed && blk_slot > 0 {
+            if let Some(leader_val) = blk.get("leader") {
+                if let Some(leader_pk) = extract_leader_pubkey_from_badge(leader_val) {
+                    if !blocks.iter().any(|(s, _)| *s == blk_slot) {
+                        blocks.push((blk_slot, leader_pk));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(LiveObservation { slot, blocks })
+}
+
+// ---------------------------------------------------------------------------
+// ScheduleManager & HTTP Status DTOs (`GET /state/schedule`)
+// ---------------------------------------------------------------------------
+
+/// One upcoming 4-slot leader turn exposed via `GET /state/schedule`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpcomingTurnResponse {
+    pub turn: u64,
+    pub slot: u64,
+    pub leader: String,
+    pub stake: u64,
+}
+
+/// CamelCase JSON status response served by `GET /state/schedule`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleStatusResponse {
+    pub ready: bool,
+    pub epoch: u64,
+    pub next_epoch_ready: bool,
+    pub source: String,
+    pub strict: bool,
+    pub accuracy_bps: Option<u64>,
+    pub verified_turns: u64,
+    pub matched_turns: u64,
+    pub mismatched_turns: u64,
+    pub last_audited_slot: u64,
+    pub total_stake_lamports: u64,
+    pub total_stake_sol: f64,
+    pub active_validators: usize,
+    pub turns_count: usize,
+    pub current_slot: u64,
+    pub current_turn: u64,
+    pub last_push_ms: u64,
+    pub push_ok_count: u64,
+    pub push_err_count: u64,
+    pub last_error: Option<String>,
+    pub mirror_backfill_running: bool,
+    pub mirror_backfill_done: bool,
+    pub upcoming: Vec<UpcomingTurnResponse>,
+}
+
+/// Outcome of auditing a batch of newly observed blocks against the active schedule.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AuditDelta {
+    pub newly_audited: u64,
+    pub strict_flipped_up: bool,
+    pub strict_flipped_down: bool,
+}
+
+struct ScheduleRuntime {
+    epoch_schedule: SolanaEpochSchedule,
+    active_schedule: Option<EpochSchedule>,
+    next_schedule: Option<EpochSchedule>,
+    source: String,
+    strict: bool,
+    verified_turns: u64,
+    matched_turns: u64,
+    mismatched_turns: u64,
+    last_audited_slot: u64,
+    current_slot: u64,
+    audited_turns: HashSet<u64>,
+    observed_samples: Vec<(u64, [u8; 32])>,
+    fallback_probed_for_epoch: bool,
+    persisted_active_epoch: Option<u64>,
+    frozen_next_epoch: Option<u64>,
+    last_push_ms: u64,
+    push_ok_count: u64,
+    push_err_count: u64,
+    last_error: Option<String>,
+    mirror_backfill_running: bool,
+    mirror_backfill_done: bool,
+}
+
+impl Default for ScheduleRuntime {
+    fn default() -> Self {
+        Self {
+            epoch_schedule: SolanaEpochSchedule::default(),
+            active_schedule: None,
+            next_schedule: None,
+            source: "warming".to_string(),
+            strict: false,
+            verified_turns: 0,
+            matched_turns: 0,
+            mismatched_turns: 0,
+            last_audited_slot: 0,
+            current_slot: 0,
+            audited_turns: HashSet::new(),
+            observed_samples: Vec::new(),
+            fallback_probed_for_epoch: false,
+            persisted_active_epoch: None,
+            frozen_next_epoch: None,
+            last_push_ms: 0,
+            push_ok_count: 0,
+            push_err_count: 0,
+            last_error: None,
+            mirror_backfill_running: false,
+            mirror_backfill_done: false,
+        }
+    }
+}
+
+/// Thread-safe Prophet leader schedule state shared between `run_prophet_loop` and `GET /state/schedule`.
+pub struct ScheduleManager {
+    inner: RwLock<ScheduleRuntime>,
+}
+
+impl Default for ScheduleManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScheduleManager {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(ScheduleRuntime::default()),
+        }
+    }
+
+    /// Returns a lock-free JSON status snapshot for `GET /state/schedule`.
+    pub fn status(&self) -> ScheduleStatusResponse {
+        let rt = self.inner.read().expect("schedule rwlock poisoned");
+        let accuracy_bps = if rt.verified_turns > 0 {
+            Some(((rt.matched_turns.saturating_mul(10_000)) / rt.verified_turns).min(10_000))
+        } else {
+            None
+        };
+        let current_turn = rt.current_slot / NUM_CONSECUTIVE_LEADER_SLOTS;
+        let upcoming = collect_upcoming_views(&rt, current_turn, STATUS_UPCOMING_COUNT);
+
+        let (ready, epoch, total_stake_lamports, active_validators, turns_count) =
+            match &rt.active_schedule {
+                Some(sched) => (
+                    true,
+                    sched.epoch,
+                    sched.total_stake,
+                    sched.active_validators,
+                    sched.turns.len(),
+                ),
+                None => (false, 0, 0, 0, 0),
+            };
+        let total_stake_sol =
+            ((total_stake_lamports as f64 / 1_000_000_000.0) * 100.0).round() / 100.0;
+
+        ScheduleStatusResponse {
+            ready,
+            epoch,
+            next_epoch_ready: rt.next_schedule.is_some(),
+            source: rt.source.clone(),
+            strict: rt.strict,
+            accuracy_bps,
+            verified_turns: rt.verified_turns,
+            matched_turns: rt.matched_turns,
+            mismatched_turns: rt.mismatched_turns,
+            last_audited_slot: rt.last_audited_slot,
+            total_stake_lamports,
+            total_stake_sol,
+            active_validators,
+            turns_count,
+            current_slot: rt.current_slot,
+            current_turn,
+            last_push_ms: rt.last_push_ms,
+            push_ok_count: rt.push_ok_count,
+            push_err_count: rt.push_err_count,
+            last_error: rt.last_error.clone(),
+            mirror_backfill_running: rt.mirror_backfill_running,
+            mirror_backfill_done: rt.mirror_backfill_done,
+            upcoming,
+        }
+    }
+
+    /// Installs a new active epoch schedule and resets live self-audit counters so strict mode
+    /// always re-proves itself against live blocks (`matched_turns >= 4 && mismatched_turns == 0`).
+    pub fn set_active_schedule(
+        &self,
+        schedule: EpochSchedule,
+        source: impl Into<String>,
+        already_persisted: bool,
+    ) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        let epoch = schedule.epoch;
+        rt.active_schedule = Some(schedule);
+        rt.source = source.into();
+        rt.strict = false;
+        rt.verified_turns = 0;
+        rt.matched_turns = 0;
+        rt.mismatched_turns = 0;
+        rt.last_audited_slot = 0;
+        rt.audited_turns.clear();
+        rt.observed_samples.clear();
+        rt.fallback_probed_for_epoch = false;
+        rt.persisted_active_epoch = if already_persisted { Some(epoch) } else { None };
+    }
+
+    /// Installs a pre-computed next-epoch schedule (`epoch + 1`) for seamless boundary rollover.
+    pub fn set_next_schedule(&self, schedule: EpochSchedule) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.next_schedule = Some(schedule);
+    }
+
+    /// Promotes `next_schedule` to `active_schedule` when `current_epoch` matches `next_schedule.epoch`.
+    fn try_promote_next_epoch(&self, current_epoch: u64) -> bool {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        let matches = rt
+            .next_schedule
+            .as_ref()
+            .map(|s| s.epoch == current_epoch)
+            .unwrap_or(false);
+        if !matches {
+            return false;
+        }
+        let next = rt.next_schedule.take().unwrap();
+        rt.active_schedule = Some(next);
+        rt.source = "chacha20-nvme".to_string();
+        rt.strict = false;
+        rt.verified_turns = 0;
+        rt.matched_turns = 0;
+        rt.mismatched_turns = 0;
+        rt.last_audited_slot = 0;
+        rt.audited_turns.clear();
+        rt.observed_samples.clear();
+        rt.fallback_probed_for_epoch = false;
+        rt.persisted_active_epoch = Some(current_epoch);
+        true
+    }
+
+    /// Audits newly observed `(slot, leader_pubkey)` blocks from local Blood Node `/live` against
+    /// the active schedule, enforcing the safety invariant `strict = matched >= 4 && mismatched == 0`.
+    pub fn audit_observed_blocks(&self, blocks: &[(u64, [u8; 32])]) -> AuditDelta {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        if rt.active_schedule.is_none() {
+            return AuditDelta::default();
+        }
+
+        let prev_strict = rt.strict;
+        let mut newly_audited = 0u64;
+
+        for &(blk_slot, observed_leader) in blocks {
+            if blk_slot == 0 || observed_leader == [0u8; 32] {
+                continue;
+            }
+            let Some((expected_leader, _)) = rt
+                .active_schedule
+                .as_ref()
+                .and_then(|s| s.leader_for_slot(blk_slot))
+            else {
+                continue;
+            };
+            let turn = blk_slot / NUM_CONSECUTIVE_LEADER_SLOTS;
+            if turn == 0 || rt.audited_turns.contains(&turn) {
+                continue;
+            }
+            if rt.audited_turns.len() >= MAX_AUDITED_TURNS_CACHE {
+                rt.audited_turns.clear();
+            }
+            rt.audited_turns.insert(turn);
+
+            if rt.observed_samples.len() < MAX_OBSERVED_PROBE_SAMPLES {
+                rt.observed_samples.push((blk_slot, observed_leader));
+            }
+
+            rt.verified_turns += 1;
+            newly_audited += 1;
+            if expected_leader == observed_leader {
+                rt.matched_turns += 1;
+            } else {
+                rt.mismatched_turns += 1;
+            }
+            if blk_slot > rt.last_audited_slot {
+                rt.last_audited_slot = blk_slot;
+            }
+        }
+
+        let new_strict = rt.matched_turns >= STRICT_MIN_MATCHED_TURNS && rt.mismatched_turns == 0;
+        rt.strict = new_strict;
+
+        AuditDelta {
+            newly_audited,
+            strict_flipped_up: !prev_strict && new_strict,
+            strict_flipped_down: prev_strict && !new_strict,
+        }
+    }
+
+    /// Collects rolling `BSCH` v1 push parameters `(epoch, strict, should_push, records)` for `cur_turn`.
+    pub fn prepare_push_payload(
+        &self,
+        cur_turn: u64,
+        force_downgrade: bool,
+    ) -> Option<(u64, bool, Vec<(u64, [u8; 32], u64)>)> {
+        let rt = self.inner.read().expect("schedule rwlock poisoned");
+        let active = rt.active_schedule.as_ref()?;
+        let accuracy_bps = if rt.verified_turns > 0 {
+            (rt.matched_turns.saturating_mul(10_000)) / rt.verified_turns
+        } else {
+            10_000
+        };
+        let allowed = force_downgrade
+            || accuracy_bps >= MIN_PUSH_ACCURACY_BPS
+            || rt.verified_turns < STRICT_MIN_MATCHED_TURNS;
+        if !allowed {
+            return None;
+        }
+
+        let start_turn = cur_turn.max(1);
+        let mut records = Vec::with_capacity(BSCH_PUSH_LOOKAHEAD_TURNS);
+        for offset in 0..BSCH_PUSH_LOOKAHEAD_TURNS as u64 {
+            let turn = start_turn.saturating_add(offset);
+            let found = active.leader_for_turn(turn).or_else(|| {
+                rt.next_schedule
+                    .as_ref()
+                    .and_then(|next| next.leader_for_turn(turn))
+            });
+            if let Some((leader_key, stake)) = found {
+                if leader_key != [0u8; 32] {
+                    records.push((turn, leader_key, stake));
+                }
+            }
+        }
+        if records.is_empty() {
+            return None;
+        }
+        Some((active.epoch, rt.strict, records))
+    }
+
+    fn set_current_slot(&self, slot: u64) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        if slot > rt.current_slot {
+            rt.current_slot = slot;
+        }
+    }
+
+    fn set_epoch_schedule(&self, sched: SolanaEpochSchedule) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.epoch_schedule = sched;
+    }
+
+    fn epoch_schedule(&self) -> SolanaEpochSchedule {
+        self.inner
+            .read()
+            .expect("schedule rwlock poisoned")
+            .epoch_schedule
+    }
+
+    fn active_epoch(&self) -> Option<u64> {
+        self.inner
+            .read()
+            .expect("schedule rwlock poisoned")
+            .active_schedule
+            .as_ref()
+            .map(|s| s.epoch)
+    }
+
+    fn next_epoch(&self) -> Option<u64> {
+        self.inner
+            .read()
+            .expect("schedule rwlock poisoned")
+            .next_schedule
+            .as_ref()
+            .map(|s| s.epoch)
+    }
+
+    fn set_backfill_state(&self, running: bool, done: bool) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.mirror_backfill_running = running;
+        rt.mirror_backfill_done = done;
+    }
+
+    fn try_start_backfill(&self) -> bool {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        if rt.mirror_backfill_running || rt.mirror_backfill_done {
+            return false;
+        }
+        rt.mirror_backfill_running = true;
+        true
+    }
+
+    fn record_push_ok(&self) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.push_ok_count += 1;
+        rt.last_push_ms = now_unix_ms();
+        rt.last_error = None;
+    }
+
+    fn record_push_err(&self, err: String) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.push_err_count += 1;
+        rt.last_error = Some(err);
+    }
+
+    fn set_last_error(&self, err: String) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.last_error = Some(err);
+    }
+
+    fn take_verified_schedule_to_persist(&self) -> Option<(u64, String, Vec<([u8; 32], u64)>)> {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        if !rt.strict {
+            return None;
+        }
+        let (epoch, turns) = {
+            let active = rt.active_schedule.as_ref()?;
+            if rt.persisted_active_epoch == Some(active.epoch) {
+                return None;
+            }
+            (active.epoch, active.turns.clone())
+        };
+        rt.persisted_active_epoch = Some(epoch);
+        Some((epoch, rt.source.clone(), turns))
+    }
+
+    fn maybe_claim_fallback_probe(&self) -> Option<(u64, Vec<(u64, [u8; 32])>)> {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        let active_epoch = rt.active_schedule.as_ref()?.epoch;
+        if rt.fallback_probed_for_epoch
+            || rt.mismatched_turns == 0
+            || rt.observed_samples.len() < STRICT_MIN_MATCHED_TURNS as usize
+        {
+            return None;
+        }
+        rt.fallback_probed_for_epoch = true;
+        Some((active_epoch, rt.observed_samples.clone()))
+    }
+
+    fn adopt_verified_fallback(
+        &self,
+        schedule: EpochSchedule,
+        source: String,
+        matched_count: u64,
+        last_slot: u64,
+    ) -> bool {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        let same_epoch = rt
+            .active_schedule
+            .as_ref()
+            .map(|s| s.epoch == schedule.epoch)
+            .unwrap_or(false);
+        if !same_epoch {
+            return false;
+        }
+        rt.active_schedule = Some(schedule);
+        rt.source = source;
+        rt.verified_turns = matched_count;
+        rt.matched_turns = matched_count;
+        rt.mismatched_turns = 0;
+        rt.last_audited_slot = rt.last_audited_slot.max(last_slot);
+        rt.strict = matched_count >= STRICT_MIN_MATCHED_TURNS;
+        rt.persisted_active_epoch = None;
+        true
+    }
+
+    fn has_frozen_next_epoch(&self, next_epoch: u64) -> bool {
+        self.inner
+            .read()
+            .expect("schedule rwlock poisoned")
+            .frozen_next_epoch
+            == Some(next_epoch)
+    }
+
+    fn mark_frozen_next_epoch(&self, next_epoch: u64) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        rt.frozen_next_epoch = Some(next_epoch);
+    }
+}
+
+fn collect_upcoming_views(
+    rt: &ScheduleRuntime,
+    cur_turn: u64,
+    limit: usize,
+) -> Vec<UpcomingTurnResponse> {
+    let Some(active) = rt.active_schedule.as_ref() else {
+        return Vec::new();
+    };
+    let start_turn = if cur_turn > 0 {
+        cur_turn
+    } else {
+        (active.first_slot / NUM_CONSECUTIVE_LEADER_SLOTS).max(1)
+    };
+    let mut out = Vec::with_capacity(limit);
+    for offset in 0..limit as u64 {
+        let turn = start_turn.saturating_add(offset);
+        let found = active.leader_for_turn(turn).or_else(|| {
+            rt.next_schedule
+                .as_ref()
+                .and_then(|next| next.leader_for_turn(turn))
+        });
+        if let Some((leader_key, stake)) = found {
+            out.push(UpcomingTurnResponse {
+                turn,
+                slot: turn.saturating_mul(NUM_CONSECUTIVE_LEADER_SLOTS),
+                leader: encode_pubkey(&leader_key),
+                stake,
+            });
+        }
+    }
+    out
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// NVMe Loading & Frozen-Boundary Computation Helpers
+// ---------------------------------------------------------------------------
+
+struct LoadedEpochSchedule {
+    schedule: EpochSchedule,
+    source: String,
+    already_persisted: bool,
+    epoch_schedule_sysvar: Option<SolanaEpochSchedule>,
+}
+
+fn load_epoch_schedule_sysvar_from_db(db: &StateDb) -> Option<SolanaEpochSchedule> {
+    db.get_account(&SYSVAR_EPOCH_SCHEDULE_ID)
+        .ok()
+        .flatten()
+        .and_then(|acct| parse_epoch_schedule_sysvar(&acct.data))
+}
+
+fn load_or_compute_epoch_schedule(
+    db: &StateDb,
+    epoch: u64,
+    fallback_epoch_sched: SolanaEpochSchedule,
+    allow_live_mirror_scan: bool,
+) -> Result<Option<LoadedEpochSchedule>> {
+    let sysvar_sched = load_epoch_schedule_sysvar_from_db(db);
+    let es = sysvar_sched.unwrap_or(fallback_epoch_sched);
+    let first_slot = es.get_first_slot_in_epoch(epoch);
+    let slots_in_epoch = es.get_slots_in_epoch(epoch);
+
+    // 1. Instant hit: previously verified/frozen schedule cached in `CF_EPOCH_STAKES`.
+    if let Some((cached_source, turns)) = db.get_epoch_schedule(epoch)? {
+        if !turns.is_empty() {
+            let mut sched =
+                EpochSchedule::from_cached_turns(epoch, first_slot, slots_in_epoch, turns);
+            // Hydrate exact validator count & total stake when frozen stakes are also cached.
+            if let Ok(Some(stakes)) = db.get_epoch_stakes(epoch) {
+                if !stakes.is_empty() {
+                    sched.active_validators = stakes.len();
+                    sched.total_stake = stakes
+                        .iter()
+                        .map(|(_, s)| *s)
+                        .fold(0u64, u64::saturating_add);
+                }
+            }
+            let source = if cached_source.is_empty() {
+                "chacha20-cached".to_string()
+            } else {
+                "chacha20-cached".to_string()
+            };
+            return Ok(Some(LoadedEpochSchedule {
+                schedule: sched,
+                source,
+                already_persisted: true,
+                epoch_schedule_sysvar: sysvar_sched,
+            }));
+        }
+    }
+
+    // 2. Fast path (< 40 ms): compute directly from frozen boundary epoch stakes in `CF_EPOCH_STAKES`.
+    if epoch >= SIMD_0180_ACTIVATION_EPOCH {
+        if let Some(vote_stakes) = db.get_epoch_vote_stakes(epoch)? {
+            if !vote_stakes.is_empty() {
+                let sched = compute_vote_keyed_leader_schedule(
+                    epoch,
+                    vote_stakes,
+                    slots_in_epoch,
+                    first_slot,
+                )?;
+                let _ = db.put_epoch_schedule(epoch, "chacha20-nvme", &sched.turns);
+                return Ok(Some(LoadedEpochSchedule {
+                    schedule: sched,
+                    source: "chacha20-nvme".to_string(),
+                    already_persisted: true,
+                    epoch_schedule_sysvar: sysvar_sched,
+                }));
+            }
+        }
+    }
+
+    if let Some(node_stakes) = db.get_epoch_stakes(epoch)? {
+        if !node_stakes.is_empty() {
+            let sched = compute_epoch_leader_schedule_with_first_slot(
+                epoch,
+                node_stakes,
+                slots_in_epoch,
+                first_slot,
+            )?;
+            let _ = db.put_epoch_schedule(epoch, "chacha20-nvme", &sched.turns);
+            return Ok(Some(LoadedEpochSchedule {
+                schedule: sched,
+                source: "chacha20-nvme".to_string(),
+                already_persisted: true,
+                epoch_schedule_sysvar: sysvar_sched,
+            }));
+        }
+    }
+
+    if !allow_live_mirror_scan {
+        return Ok(None);
+    }
+
+    // 3. Pure NVMe scan of mirrored Stake + Vote + Sysvar accounts (< 80 ms).
+    let (stakes, votes, sysvars) = db.scan_mirrored_stake_vote()?;
+    if stakes.is_empty() || votes.is_empty() {
+        return Ok(None);
+    }
+
+    let eff_es = sysvars
+        .get(&SYSVAR_EPOCH_SCHEDULE_ID)
+        .and_then(|a| parse_epoch_schedule_sysvar(&a.data))
+        .or(sysvar_sched)
+        .unwrap_or(fallback_epoch_sched);
+    let eff_first_slot = eff_es.get_first_slot_in_epoch(epoch);
+    let eff_slots = eff_es.get_slots_in_epoch(epoch);
+
+    let history = sysvars
+        .get(&SYSVAR_STAKE_HISTORY_ID)
+        .map(|a| parse_stake_history(&a.data))
+        .or_else(|| {
+            db.get_account(&SYSVAR_STAKE_HISTORY_ID)
+                .ok()
+                .flatten()
+                .map(|a| parse_stake_history(&a.data))
+        })
+        .unwrap_or_default();
+
+    // Solana freezes epoch E's leader schedule from epoch (E - 1)'s effective stakes.
+    let stake_epoch = epoch.saturating_sub(1);
+    let sched = if epoch >= SIMD_0180_ACTIVATION_EPOCH {
+        let vote_stakes = aggregate_vote_stakes(stake_epoch, &stakes, &votes, &history);
+        if vote_stakes.is_empty() {
+            return Ok(None);
+        }
+        compute_vote_keyed_leader_schedule(epoch, vote_stakes, eff_slots, eff_first_slot)?
+    } else {
+        let node_stakes = aggregate_node_stakes(stake_epoch, &stakes, &votes, &history);
+        if node_stakes.is_empty() {
+            return Ok(None);
+        }
+        compute_epoch_leader_schedule_with_first_slot(
+            epoch,
+            node_stakes,
+            eff_slots,
+            eff_first_slot,
+        )?
+    };
+
+    // Wait for live self-audit confirmation before caching mid-epoch estimates permanently to disk.
+    Ok(Some(LoadedEpochSchedule {
+        schedule: sched,
+        source: "chacha20-nvme".to_string(),
+        already_persisted: false,
+        epoch_schedule_sysvar: Some(eff_es),
+    }))
+}
+
+/// Freezes `current_epoch`'s effective stakes into `db` under key `current_epoch + 1` at an epoch
+/// boundary (`slot_in_epoch < 200`) and pre-computes `next_schedule` for 100.000% bit-exact rollover.
+fn snapshot_and_precompute_next_epoch(
+    db: &StateDb,
+    current_epoch: u64,
+    fallback_epoch_sched: SolanaEpochSchedule,
+) -> Result<Option<EpochSchedule>> {
+    let next_epoch = current_epoch.saturating_add(1);
+    if let Some(loaded) = load_or_compute_epoch_schedule(db, next_epoch, fallback_epoch_sched, false)?
+    {
+        return Ok(Some(loaded.schedule));
+    }
+
+    let (stakes, votes, sysvars) = db.scan_mirrored_stake_vote()?;
+    if stakes.is_empty() || votes.is_empty() {
+        return Ok(None);
+    }
+
+    let es = sysvars
+        .get(&SYSVAR_EPOCH_SCHEDULE_ID)
+        .and_then(|a| parse_epoch_schedule_sysvar(&a.data))
+        .unwrap_or(fallback_epoch_sched);
+    let history = sysvars
+        .get(&SYSVAR_STAKE_HISTORY_ID)
+        .map(|a| parse_stake_history(&a.data))
+        .or_else(|| {
+            db.get_account(&SYSVAR_STAKE_HISTORY_ID)
+                .ok()
+                .flatten()
+                .map(|a| parse_stake_history(&a.data))
+        })
+        .unwrap_or_default();
+
+    let vote_stakes = aggregate_vote_stakes(current_epoch, &stakes, &votes, &history);
+    let node_stakes = aggregate_node_stakes(current_epoch, &stakes, &votes, &history);
+    if vote_stakes.is_empty() || node_stakes.is_empty() {
+        return Ok(None);
+    }
+
+    db.put_epoch_vote_stakes(next_epoch, &vote_stakes)?;
+    db.put_epoch_stakes(next_epoch, &node_stakes)?;
+
+    let next_first_slot = es.get_first_slot_in_epoch(next_epoch);
+    let next_slots = es.get_slots_in_epoch(next_epoch);
+    let next_sched = if next_epoch >= SIMD_0180_ACTIVATION_EPOCH {
+        compute_vote_keyed_leader_schedule(next_epoch, vote_stakes, next_slots, next_first_slot)?
+    } else {
+        compute_epoch_leader_schedule_with_first_slot(
+            next_epoch,
+            node_stakes,
+            next_slots,
+            next_first_slot,
+        )?
+    };
+    db.put_epoch_schedule(next_epoch, "chacha20-nvme", &next_sched.turns)?;
+    Ok(Some(next_sched))
+}
+
+/// Tests alternate pure-NVMe derivations (vote-keyed vs identity-keyed, `epoch` vs `epoch - 1`)
+/// against live verified blocks when a cold mid-epoch startup sees mismatches. Only returns a
+/// candidate if it achieves 100% agreement across all observed turns (`>= 4` matches, `0` mismatches).
+fn probe_alternate_nvme_schedules(
+    db: &StateDb,
+    epoch: u64,
+    es: SolanaEpochSchedule,
+    samples: &[(u64, [u8; 32])],
+) -> Result<Option<(EpochSchedule, String)>> {
+    if samples.len() < STRICT_MIN_MATCHED_TURNS as usize {
+        return Ok(None);
+    }
+    let (stakes, votes, sysvars) = db.scan_mirrored_stake_vote()?;
+    if stakes.is_empty() || votes.is_empty() {
+        return Ok(None);
+    }
+    let history = sysvars
+        .get(&SYSVAR_STAKE_HISTORY_ID)
+        .map(|a| parse_stake_history(&a.data))
+        .or_else(|| {
+            db.get_account(&SYSVAR_STAKE_HISTORY_ID)
+                .ok()
+                .flatten()
+                .map(|a| parse_stake_history(&a.data))
+        })
+        .unwrap_or_default();
+
+    let first_slot = es.get_first_slot_in_epoch(epoch);
+    let slots_in_epoch = es.get_slots_in_epoch(epoch);
+
+    let candidates: [(bool, u64); 3] = if epoch >= SIMD_0180_ACTIVATION_EPOCH {
+        [
+            (true, epoch),
+            (false, epoch.saturating_sub(1)),
+            (false, epoch),
+        ]
+    } else {
+        [
+            (false, epoch),
+            (true, epoch.saturating_sub(1)),
+            (true, epoch),
+        ]
+    };
+
+    for (vote_keyed, stake_epoch) in candidates {
+        let sched = if vote_keyed {
+            let vs = aggregate_vote_stakes(stake_epoch, &stakes, &votes, &history);
+            if vs.is_empty() {
+                continue;
+            }
+            match compute_vote_keyed_leader_schedule(epoch, vs, slots_in_epoch, first_slot) {
+                Ok(s) => s,
+                Err(_) => continue,
+            }
+        } else {
+            let ns = aggregate_node_stakes(stake_epoch, &stakes, &votes, &history);
+            if ns.is_empty() {
+                continue;
+            }
+            match compute_epoch_leader_schedule_with_first_slot(
+                epoch,
+                ns,
+                slots_in_epoch,
+                first_slot,
+            ) {
+                Ok(s) => s,
+                Err(_) => continue,
+            }
+        };
+
+        let all_match = samples
+            .iter()
+            .all(|&(blk_slot, leader_pk)| sched.leader_for_slot(blk_slot).map(|(k, _)| k) == Some(leader_pk));
+        if all_match {
+            return Ok(Some((sched, "chacha20-nvme".to_string())));
+        }
+    }
+
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-RPC Prophet Background Loop
+// ---------------------------------------------------------------------------
+
+async fn push_bsch_frame(
+    client: &Client,
+    push_url: &str,
+    send_key: &str,
+    epoch: u64,
+    strict: bool,
+    records: &[(u64, [u8; 32], u64)],
+) -> Result<()> {
+    let payload = encode_bsch_frame(epoch, strict, records)?;
+    let mut req = client
+        .post(push_url)
+        .header("content-type", "application/octet-stream")
+        .body(payload);
+    if !send_key.is_empty() {
+        req = req.header("x-send-key", send_key);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to POST BSCH frame to {push_url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        bail!("POST {push_url} returned HTTP {status}: {body}");
+    }
+    Ok(())
+}
+
+/// Zero-RPC Prophet loop:
+/// 1. Polls local Blood Node `GET {node_url}/live` every 2s for current slot + verified passed blocks.
+/// 2. Ensures `CF_EPOCH_STAKES` Stake/Vote/Sysvar mirror is populated (running one-time non-blocking
+///    background backfill on pre-existing NVMe DBs).
+/// 3. Loads or computes the ChaCha20 epoch leader schedule purely from RocksDB NVMe, snapshots
+///    frozen epoch boundaries at `slot_in_epoch < 200`, and pre-computes `epoch + 1`.
+/// 4. Continuously self-audits predictions against verified blocks on `/live` (`strict = matched >= 4 && mismatched == 0`).
+/// 5. Pushes rolling 128-turn `BSCH` v1 binary frames to `POST {node_url}/internal/schedule` every 12s
+///    (and immediately on epoch rollover or `strict` transitions).
+pub async fn run_prophet_loop(
+    db: Arc<StateDb>,
+    manager: Arc<ScheduleManager>,
+    node_url: String,
+    send_key: String,
+    snapshot_active: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let base = node_url.trim().trim_end_matches('/').to_string();
+    let live_url = format!("{base}/live");
+    let push_url = format!("{base}/internal/schedule");
+
+    let client = match Client::builder()
+        .connect_timeout(HTTP_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .user_agent("blood-state-prophet/0.1")
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(error = %err, "failed to construct Prophet HTTP client");
+            manager.set_last_error(format!("http client init failed: {err}"));
+            return;
+        }
+    };
+
+    if db.is_stake_vote_mirrored() {
+        manager.set_backfill_state(false, true);
+    }
+
+    let mut last_push_at: Option<Instant> = None;
+    let mut last_compute_attempt_at: Option<Instant> = None;
+
+    info!(live_url = %live_url, push_url = %push_url, "Prophet 0-RPC ChaCha20 leader schedule loop started");
+
+    while !shutdown.load(Ordering::Acquire) {
+        // 1. Trigger one-time background Stake/Vote mirror backfill on already-bootstrapped NVMe DBs.
+        if db.is_snapshot_ready()
+            && !snapshot_active.load(Ordering::Acquire)
+            && !db.is_stake_vote_mirrored()
+            && manager.try_start_backfill()
+        {
+            let db_clone = Arc::clone(&db);
+            let mgr_clone = Arc::clone(&manager);
+            let cancel_clone = Arc::clone(&shutdown);
+            info!("starting one-time background CF_EPOCH_STAKES Stake/Vote mirror backfill");
+            tokio::task::spawn_blocking(move || {
+                match db_clone.backfill_stake_vote_mirror_from_accounts(&cancel_clone) {
+                    Ok((stakes, votes)) => {
+                        let done = db_clone.is_stake_vote_mirrored();
+                        mgr_clone.set_backfill_state(false, done);
+                        info!(
+                            stakes,
+                            votes,
+                            done,
+                            "finished CF_EPOCH_STAKES Stake/Vote mirror backfill"
+                        );
+                    }
+                    Err(err) => {
+                        mgr_clone.set_backfill_state(false, false);
+                        mgr_clone.set_last_error(format!("mirror backfill failed: {err}"));
+                        warn!(error = %err, "CF_EPOCH_STAKES mirror backfill failed");
+                    }
+                }
+            });
+        } else if db.is_stake_vote_mirrored() {
+            manager.set_backfill_state(false, true);
+        }
+
+        // 2. Poll local Blood Node `/live` (zero external RPC).
+        let obs = match client.get(&live_url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(bytes) => match parse_live_observation(&bytes) {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        debug!(error = %err, "failed to parse Blood Node /live payload");
+                        LiveObservation::default()
+                    }
+                },
+                Err(err) => {
+                    debug!(error = %err, "failed to read Blood Node /live body");
+                    LiveObservation::default()
+                }
+            },
+            Ok(resp) => {
+                debug!(status = %resp.status(), "Blood Node /live returned non-2xx");
+                LiveObservation::default()
+            }
+            Err(err) => {
+                debug!(error = %err, "Blood Node /live poll failed");
+                LiveObservation::default()
+            }
+        };
+
+        let slot = if obs.slot > 0 {
+            obs.slot
+        } else {
+            db.indexed_slot().max(db.snapshot_slot())
+        };
+
+        if slot == 0 {
+            sleep_interruptible(LIVE_POLL_INTERVAL, &shutdown).await;
+            continue;
+        }
+        manager.set_current_slot(slot);
+
+        let cur_es = manager.epoch_schedule();
+        let current_epoch = cur_es.get_epoch(slot);
+        let slot_in_epoch = cur_es.get_slot_index_in_epoch(slot);
+        let slots_in_epoch = cur_es.get_slots_in_epoch(current_epoch);
+        let mut force_push = false;
+        let mut force_downgrade_push = false;
+
+        // 3. Load or compute active schedule for `current_epoch`.
+        let need_active = manager.active_epoch() != Some(current_epoch);
+        if need_active {
+            if manager.try_promote_next_epoch(current_epoch) {
+                info!(epoch = current_epoch, "promoted pre-computed next epoch schedule");
+                force_push = true;
+            } else {
+                let retry_due = last_compute_attempt_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(10))
+                    .unwrap_or(true);
+                if retry_due {
+                    last_compute_attempt_at = Some(Instant::now());
+                    let db_clone = Arc::clone(&db);
+                    // Wait until the full Stake/Vote mirror backfill finishes on pre-existing NVMe DBs
+                    // so we never compute a partial schedule from an in-progress mirror scan.
+                    let allow_scan = !snapshot_active.load(Ordering::Acquire)
+                        && (!db.is_snapshot_ready() || db.is_stake_vote_mirrored());
+                    let res = tokio::task::spawn_blocking(move || {
+                        load_or_compute_epoch_schedule(&db_clone, current_epoch, cur_es, allow_scan)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(Some(loaded))) => {
+                            if let Some(sysvar_es) = loaded.epoch_schedule_sysvar {
+                                manager.set_epoch_schedule(sysvar_es);
+                            }
+                            info!(
+                                epoch = loaded.schedule.epoch,
+                                source = %loaded.source,
+                                validators = loaded.schedule.active_validators,
+                                turns = loaded.schedule.turns.len(),
+                                "loaded active ChaCha20 epoch leader schedule"
+                            );
+                            manager.set_active_schedule(
+                                loaded.schedule,
+                                loaded.source,
+                                loaded.already_persisted,
+                            );
+                            force_push = true;
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(err)) => {
+                            warn!(epoch = current_epoch, error = %err, "failed to compute epoch schedule");
+                            manager.set_last_error(format!("schedule compute error: {err}"));
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "schedule compute task panicked");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Frozen boundary snapshotting (`slot_in_epoch < 200`) and late-epoch preload for `epoch + 1`.
+        let next_epoch = cur_es
+            .get_leader_schedule_epoch(slot)
+            .max(current_epoch.saturating_add(1));
+        let at_fresh_boundary = slot_in_epoch < FRESH_EPOCH_BOUNDARY_SLOTS
+            && !manager.has_frozen_next_epoch(next_epoch);
+        let near_epoch_end = slots_in_epoch.saturating_sub(slot_in_epoch)
+            < NEXT_EPOCH_PRELOAD_WINDOW_SLOTS
+            && manager.next_epoch() != Some(next_epoch);
+
+        if (at_fresh_boundary || near_epoch_end) && !snapshot_active.load(Ordering::Acquire) {
+            let db_clone = Arc::clone(&db);
+            let es_copy = manager.epoch_schedule();
+            let res = tokio::task::spawn_blocking(move || {
+                if at_fresh_boundary {
+                    snapshot_and_precompute_next_epoch(&db_clone, current_epoch, es_copy)
+                } else {
+                    load_or_compute_epoch_schedule(&db_clone, next_epoch, es_copy, false)
+                        .map(|opt| opt.map(|l| l.schedule))
+                }
+            })
+            .await;
+
+            match res {
+                Ok(Ok(Some(next_sched))) => {
+                    info!(
+                        next_epoch = next_sched.epoch,
+                        validators = next_sched.active_validators,
+                        at_fresh_boundary,
+                        "pre-computed next epoch ChaCha20 leader schedule"
+                    );
+                    manager.set_next_schedule(next_sched);
+                    if at_fresh_boundary {
+                        manager.mark_frozen_next_epoch(next_epoch);
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    debug!(next_epoch, error = %err, "next-epoch precompute deferred");
+                }
+                Err(err) => {
+                    warn!(error = %err, "next-epoch precompute task panicked");
+                }
+            }
+        }
+
+        // 5. Live self-audit against verified blocks observed on local Blood Node `/live`.
+        if !obs.blocks.is_empty() {
+            let delta = manager.audit_observed_blocks(&obs.blocks);
+            if delta.strict_flipped_up {
+                info!(
+                    epoch = current_epoch,
+                    "Prophet live self-audit verified >= 4 consecutive turns with 0 mismatches; enabling strict mode"
+                );
+                force_push = true;
+                if let Some((ep, src, turns)) = manager.take_verified_schedule_to_persist() {
+                    let db_clone = Arc::clone(&db);
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(err) = db_clone.put_epoch_schedule(ep, &src, &turns) {
+                            warn!(epoch = ep, error = %err, "failed to persist verified epoch schedule");
+                        }
+                    });
+                }
+            } else if delta.strict_flipped_down {
+                warn!(
+                    epoch = current_epoch,
+                    "Prophet live self-audit observed mismatch; immediately dropping strict mode"
+                );
+                force_push = true;
+                force_downgrade_push = true;
+            }
+        }
+
+        // 6. Mid-epoch cold-start fallback probe (pure NVMe, zero external RPC).
+        if let Some((probe_epoch, samples)) = manager.maybe_claim_fallback_probe() {
+            if !snapshot_active.load(Ordering::Acquire) {
+                let db_clone = Arc::clone(&db);
+                let es_copy = manager.epoch_schedule();
+                let sample_count = samples.len() as u64;
+                let max_sample_slot = samples.iter().map(|(s, _)| *s).max().unwrap_or(0);
+                let res = tokio::task::spawn_blocking(move || {
+                    probe_alternate_nvme_schedules(&db_clone, probe_epoch, es_copy, &samples)
+                })
+                .await;
+                if let Ok(Ok(Some((sched, src)))) = res {
+                    info!(
+                        epoch = probe_epoch,
+                        matched_samples = sample_count,
+                        "Prophet alternate pure-NVMe schedule matched 100% of live observed turns"
+                    );
+                    if manager.adopt_verified_fallback(sched, src, sample_count, max_sample_slot) {
+                        force_push = true;
+                        if let Some((ep, psrc, turns)) = manager.take_verified_schedule_to_persist() {
+                            let db_clone = Arc::clone(&db);
+                            tokio::task::spawn_blocking(move || {
+                                let _ = db_clone.put_epoch_schedule(ep, &psrc, &turns);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Rolling 128-turn `BSCH` v1 push to `POST {node_url}/internal/schedule`.
+        let push_due = force_push
+            || last_push_at
+                .map(|t| t.elapsed() >= PUSH_INTERVAL)
+                .unwrap_or(true);
+        if push_due {
+            let cur_turn = (slot / NUM_CONSECUTIVE_LEADER_SLOTS).max(1);
+            if let Some((epoch, strict, records)) =
+                manager.prepare_push_payload(cur_turn, force_downgrade_push)
+            {
+                match push_bsch_frame(&client, &push_url, &send_key, epoch, strict, &records).await
+                {
+                    Ok(()) => {
+                        manager.record_push_ok();
+                        last_push_at = Some(Instant::now());
+                        debug!(
+                            epoch,
+                            strict,
+                            cur_turn,
+                            count = records.len(),
+                            "pushed BSCH v1 leader schedule frame to Blood Node"
+                        );
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        manager.record_push_err(msg.clone());
+                        last_push_at = Some(Instant::now());
+                        warn!(epoch, strict, error = %msg, "failed to push BSCH v1 frame to Blood Node");
+                    }
+                }
+            }
+        }
+
+        sleep_interruptible(LIVE_POLL_INTERVAL, &shutdown).await;
+    }
+
+    info!("Prophet 0-RPC ChaCha20 leader schedule loop stopped");
+}
+
+async fn sleep_interruptible(dur: Duration, shutdown: &AtomicBool) {
+    let step = Duration::from_millis(200);
+    let mut remaining = dur;
+    while !remaining.is_zero() {
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let chunk = remaining.min(step);
+        tokio::time::sleep(chunk).await;
+        remaining = remaining.saturating_sub(chunk);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        SYSVAR_CLOCK_ID, SYSVAR_EPOCH_SCHEDULE_ID, SYSVAR_STAKE_HISTORY_ID,
+    };
+    use crate::types::SYSTEM_PROGRAM_ID;
+    use axum::body::Bytes;
+    use axum::extract::State as AxumState;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+    use axum::Router;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    fn make_vote_account_data(tag: u32, node_pubkey: [u8; 32]) -> Vec<u8> {
+        let mut data = vec![0u8; 128];
+        data[0..4].copy_from_slice(&tag.to_le_bytes());
+        data[4..36].copy_from_slice(&node_pubkey);
+        data
+    }
+
+    fn make_stake_account_data(
+        tag: u32,
+        voter_pubkey: [u8; 32],
+        stake: u64,
+        activation_epoch: u64,
+        deactivation_epoch: u64,
+        rate: f64,
+    ) -> Vec<u8> {
+        let mut data = vec![0u8; 200];
+        data[0..4].copy_from_slice(&tag.to_le_bytes());
+        data[124..156].copy_from_slice(&voter_pubkey);
+        data[156..164].copy_from_slice(&stake.to_le_bytes());
+        data[164..172].copy_from_slice(&activation_epoch.to_le_bytes());
+        data[172..180].copy_from_slice(&deactivation_epoch.to_le_bytes());
+        data[180..188].copy_from_slice(&rate.to_le_bytes());
+        data
+    }
+
+    fn encode_stake_history(entries: &[StakeHistoryEntry]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(8 + entries.len() * 32);
+        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for e in entries {
+            buf.extend_from_slice(&e.epoch.to_le_bytes());
+            buf.extend_from_slice(&e.effective.to_le_bytes());
+            buf.extend_from_slice(&e.activating.to_le_bytes());
+            buf.extend_from_slice(&e.deactivating.to_le_bytes());
+        }
+        buf
+    }
+
+    fn encode_epoch_schedule(es: &SolanaEpochSchedule) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(33);
+        buf.extend_from_slice(&es.slots_per_epoch.to_le_bytes());
+        buf.extend_from_slice(&es.leader_schedule_slot_offset.to_le_bytes());
+        buf.push(u8::from(es.warmup));
+        buf.extend_from_slice(&es.first_normal_epoch.to_le_bytes());
+        buf.extend_from_slice(&es.first_normal_slot.to_le_bytes());
+        buf
+    }
+
+    fn stored(slot: u64, lamports: u64, owner: [u8; 32], data: Vec<u8>) -> StoredAccount {
+        StoredAccount {
+            slot,
+            lamports,
+            owner,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data,
+        }
+    }
+
+    #[test]
+    fn sort_stakes_orders_descending_stake_then_ascending_pubkey() {
+        let pk_low = [0x01u8; 32];
+        let pk_mid = [0x02u8; 32];
+        let pk_high = [0x03u8; 32];
+
+        let mut stakes = vec![
+            (pk_high, 500),
+            (pk_low, 500),
+            (pk_mid, 1_000),
+            (pk_mid, 500),
+        ];
+        sort_stakes(&mut stakes);
+        assert_eq!(
+            stakes,
+            vec![(pk_mid, 1_000), (pk_low, 500), (pk_mid, 500), (pk_high, 500)]
+        );
+
+        let mut vote_stakes = vec![
+            (pk_high, pk_low, 700),
+            (pk_low, pk_high, 700),
+            (pk_mid, pk_mid, 900),
+        ];
+        sort_vote_stakes(&mut vote_stakes);
+        assert_eq!(
+            vote_stakes,
+            vec![
+                (pk_mid, pk_mid, 900),
+                (pk_low, pk_high, 700),
+                (pk_high, pk_low, 700),
+            ]
+        );
+    }
+
+    #[test]
+    fn chacha20_leader_schedule_is_deterministic_and_matches_exact_seed_vector() {
+        let id_a = [0x10u8; 32];
+        let id_b = [0x20u8; 32];
+        let id_c = [0x30u8; 32];
+
+        let input_1 = vec![(id_c, 100), (id_a, 300), (id_b, 300), ([0x40; 32], 0)];
+        let input_2 = vec![(id_b, 300), (id_c, 100), (id_a, 300)];
+
+        let s1 = compute_epoch_leader_schedule(900, input_1, 400).unwrap();
+        let s2 = compute_epoch_leader_schedule(900, input_2, 400).unwrap();
+        assert_eq!(s1, s2);
+        assert_eq!(s1.turns.len(), 100);
+        assert_eq!(s1.total_stake, 700);
+        assert_eq!(s1.active_validators, 3);
+        assert_eq!(s1.first_slot, 900 * 400);
+
+        // Verify exact ChaChaRng::from_seed + WeightedIndex<u64> sampling vector directly.
+        let ordered = vec![(id_a, 300u64), (id_b, 300u64), (id_c, 100u64)];
+        let weights = vec![300u64, 300u64, 100u64];
+        let dist = WeightedIndex::new(&weights).unwrap();
+        let mut seed = [0u8; 32];
+        seed[0..8].copy_from_slice(&900u64.to_le_bytes());
+        let mut rng = ChaChaRng::from_seed(seed);
+        for turn_idx in 0..100 {
+            let expected = ordered[dist.sample(&mut rng)];
+            assert_eq!(s1.turns[turn_idx], expected);
+            // All 4 consecutive slots in the turn map to the exact same leader.
+            let base_slot = s1.first_slot + (turn_idx as u64) * 4;
+            for sub in 0..4 {
+                assert_eq!(s1.leader_for_slot(base_slot + sub), Some(expected));
+            }
+        }
+
+        // Different epoch seed produces a distinct schedule.
+        let s_other =
+            compute_epoch_leader_schedule(901, vec![(id_a, 300), (id_b, 300), (id_c, 100)], 400)
+                .unwrap();
+        assert_ne!(s1.turns, s_other.turns);
+
+        // SIMD-0180 vote-keyed schedule breaks ties on vote_pubkey while emitting node_pubkey.
+        let vote_1 = [0x01u8; 32];
+        let vote_2 = [0x02u8; 32];
+        let vk = compute_vote_keyed_leader_schedule(
+            900,
+            vec![(vote_2, id_a, 500), (vote_1, id_b, 500)],
+            40,
+            900 * 40,
+        )
+        .unwrap();
+        assert_eq!(vk.turns.len(), 10);
+        assert_eq!(vk.active_validators, 2);
+        assert_eq!(vk.total_stake, 1_000);
+        assert!(vk.turns.iter().all(|(pk, _)| *pk == id_a || *pk == id_b));
+    }
+
+    #[test]
+    fn parse_vote_node_pubkey_handles_all_versions_and_rejects_invalid() {
+        let node = [0xABu8; 32];
+        for tag in 0u32..=4u32 {
+            let buf = make_vote_account_data(tag, node);
+            assert_eq!(parse_vote_node_pubkey(&buf), Some(node));
+        }
+
+        // Tag > 4 rejected
+        let bad_tag = make_vote_account_data(5, node);
+        assert_eq!(parse_vote_node_pubkey(&bad_tag), None);
+
+        // Short buffer rejected
+        assert_eq!(parse_vote_node_pubkey(&[0u8; 35]), None);
+
+        // Zero node pubkey rejected
+        let zero_node = make_vote_account_data(2, [0u8; 32]);
+        assert_eq!(parse_vote_node_pubkey(&zero_node), None);
+    }
+
+    #[test]
+    fn parse_stake_delegation_and_effective_stake_warmup_cooldown_simd0093() {
+        let voter = [0xCDu8; 32];
+        let raw = make_stake_account_data(2, voter, 1_000_000, 600, u64::MAX, 0.25);
+        let parsed = parse_stake_delegation(&raw).expect("valid StakeStateV2::Stake");
+        assert_eq!(parsed.voter_pubkey, voter);
+        assert_eq!(parsed.stake, 1_000_000);
+        assert_eq!(parsed.activation_epoch, 600);
+        assert_eq!(parsed.deactivation_epoch, u64::MAX);
+        assert!((parsed.warmup_cooldown_rate - 0.25).abs() < 1e-12);
+
+        // Non-Stake enum variant (1 = Initialized) or short buffer rejected.
+        let init_only = make_stake_account_data(1, voter, 1_000_000, 600, u64::MAX, 0.25);
+        assert_eq!(parse_stake_delegation(&init_only), None);
+        assert_eq!(parse_stake_delegation(&raw[..187]), None);
+
+        // Bootstrap stake is immediately fully active.
+        let bootstrap = StakeDelegation {
+            voter_pubkey: voter,
+            stake: 500_000,
+            activation_epoch: u64::MAX,
+            deactivation_epoch: u64::MAX,
+            warmup_cooldown_rate: 0.25,
+        };
+        assert_eq!(effective_stake_for_epoch(&bootstrap, 10, &[]), 500_000);
+
+        // Same-epoch activation and deactivation -> 0 effective.
+        let cancelled = StakeDelegation {
+            voter_pubkey: voter,
+            stake: 500_000,
+            activation_epoch: 600,
+            deactivation_epoch: 600,
+            warmup_cooldown_rate: 0.25,
+        };
+        assert_eq!(effective_stake_for_epoch(&cancelled, 601, &[]), 0);
+
+        // Pre-SIMD-0093 warmup (epoch 500 < 565 -> 25% rate):
+        // Cluster effective = 10_000, activating = 5_000; our stake = 5_000 (weight = 1.0).
+        // At epoch 501, newly effective = 10_000 * 0.25 = 2_500 -> effective = 2_500.
+        let pre_history = vec![
+            StakeHistoryEntry {
+                epoch: 500,
+                effective: 10_000,
+                activating: 5_000,
+                deactivating: 0,
+            },
+            StakeHistoryEntry {
+                epoch: 501,
+                effective: 12_500,
+                activating: 2_500,
+                deactivating: 0,
+            },
+        ];
+        let pre_deleg = StakeDelegation {
+            voter_pubkey: voter,
+            stake: 5_000,
+            activation_epoch: 500,
+            deactivation_epoch: u64::MAX,
+            warmup_cooldown_rate: 0.25,
+        };
+        assert_eq!(effective_stake_for_epoch(&pre_deleg, 500, &pre_history), 0);
+        assert_eq!(
+            effective_stake_for_epoch(&pre_deleg, 501, &pre_history),
+            2_500
+        );
+        assert_eq!(
+            effective_stake_for_epoch(&pre_deleg, 502, &pre_history),
+            5_000
+        );
+
+        // Post-SIMD-0093 warmup + cooldown (epoch 700 >= 565 -> 9% rate):
+        // Cluster effective = 10_000, activating = 2_000; our stake = 2_000 (weight = 1.0).
+        // At epoch 701, newly effective = 10_000 * 0.09 = 900.
+        // At epoch 702, cluster effective = 10_900, activating = 1_100 -> newly effective = 981 -> total 1_881.
+        // Deactivating at epoch 705 (fully active = 2_000): at epoch 705 still effective = 2_000;
+        // at epoch 706, cluster effective = 10_000, deactivating = 2_000 -> cooled down = 900 -> remaining 1_100.
+        let post_history = vec![
+            StakeHistoryEntry {
+                epoch: 700,
+                effective: 10_000,
+                activating: 2_000,
+                deactivating: 0,
+            },
+            StakeHistoryEntry {
+                epoch: 701,
+                effective: 10_900,
+                activating: 1_100,
+                deactivating: 0,
+            },
+            StakeHistoryEntry {
+                epoch: 702,
+                effective: 11_881,
+                activating: 119,
+                deactivating: 0,
+            },
+            StakeHistoryEntry {
+                epoch: 705,
+                effective: 10_000,
+                activating: 0,
+                deactivating: 2_000,
+            },
+        ];
+        let post_raw = encode_stake_history(&post_history);
+        let reparsed_history = parse_stake_history(&post_raw);
+        assert_eq!(reparsed_history, post_history);
+
+        let post_deleg = StakeDelegation {
+            voter_pubkey: voter,
+            stake: 2_000,
+            activation_epoch: 700,
+            deactivation_epoch: 705,
+            warmup_cooldown_rate: 0.25,
+        };
+        assert_eq!(
+            effective_stake_for_epoch(&post_deleg, 701, &reparsed_history),
+            900
+        );
+        assert_eq!(
+            effective_stake_for_epoch(&post_deleg, 702, &reparsed_history),
+            1_881
+        );
+        // On deactivation epoch 705 itself, stake is still effective while cooling down.
+        let status_705 = stake_activating_and_deactivating(
+            &post_deleg,
+            705,
+            &reparsed_history,
+            Some(NEW_WARMUP_COOLDOWN_RATE_EPOCH),
+        );
+        assert_eq!(status_705.effective, 2_000);
+        assert_eq!(status_705.deactivating, 2_000);
+        // One epoch after deactivation (706), 9% of 10_000 = 900 cooled down -> 1_100 effective.
+        assert_eq!(
+            effective_stake_for_epoch(&post_deleg, 706, &reparsed_history),
+            1_100
+        );
+
+        // EpochSchedule sysvar round-trip.
+        let es = SolanaEpochSchedule::default();
+        let es_raw = encode_epoch_schedule(&es);
+        assert_eq!(parse_epoch_schedule_sysvar(&es_raw), Some(es));
+        assert_eq!(es.get_epoch(432_000 * 900 + 17), 900);
+        assert_eq!(es.get_first_slot_in_epoch(900), 432_000 * 900);
+        assert_eq!(es.get_slot_index_in_epoch(432_000 * 900 + 17), 17);
+        assert_eq!(es.get_leader_schedule_epoch(432_000 * 900), 901);
+    }
+
+    #[test]
+    fn encode_bsch_frame_matches_locked_wire_contract() {
+        let key_a = [0x11u8; 32];
+        let key_b = [0x22u8; 32];
+        let records = vec![(100_000u64, key_a, 5_000_000_000u64), (100_001u64, key_b, 9_000_000_000u64)];
+
+        let frame = encode_bsch_frame(888, true, &records).unwrap();
+        assert_eq!(frame.len(), 16 + 2 * 48);
+        assert_eq!(&frame[0..4], b"BSCH");
+        assert_eq!(frame[4], 1);
+        assert_eq!(frame[5], 1);
+        assert_eq!(u64::from_le_bytes(frame[6..14].try_into().unwrap()), 888);
+        assert_eq!(u16::from_le_bytes(frame[14..16].try_into().unwrap()), 2);
+
+        // Record 0
+        assert_eq!(
+            u64::from_le_bytes(frame[16..24].try_into().unwrap()),
+            100_000
+        );
+        assert_eq!(&frame[24..56], &key_a);
+        assert_eq!(
+            u64::from_le_bytes(frame[56..64].try_into().unwrap()),
+            5_000_000_000
+        );
+
+        // Record 1
+        assert_eq!(
+            u64::from_le_bytes(frame[64..72].try_into().unwrap()),
+            100_001
+        );
+        assert_eq!(&frame[72..104], &key_b);
+        assert_eq!(
+            u64::from_le_bytes(frame[104..112].try_into().unwrap()),
+            9_000_000_000
+        );
+
+        // Non-strict flag
+        let warmup = encode_bsch_frame(888, false, &records).unwrap();
+        assert_eq!(warmup[5], 0);
+
+        // Validation rejections
+        assert!(encode_bsch_frame(888, false, &[]).is_err());
+        assert!(encode_bsch_frame(888, false, &[(0, key_a, 1)]).is_err());
+        assert!(encode_bsch_frame(888, false, &[(1, [0u8; 32], 1)]).is_err());
+        let too_many: Vec<(u64, [u8; 32], u64)> = (1..=257).map(|t| (t, key_a, 10)).collect();
+        assert!(encode_bsch_frame(888, false, &too_many).is_err());
+    }
+
+    #[test]
+    fn parse_live_observation_and_strict_audit_invariant() {
+        let leader_a = [0x31u8; 32];
+        let leader_b = [0x32u8; 32];
+        let epoch = 900u64;
+        let first_slot = epoch * DEFAULT_SLOTS_PER_EPOCH;
+
+        let sched = compute_epoch_leader_schedule_with_first_slot(
+            epoch,
+            vec![(leader_a, 500), (leader_b, 500)],
+            DEFAULT_SLOTS_PER_EPOCH,
+            first_slot,
+        )
+        .unwrap();
+
+        let mgr = ScheduleManager::new();
+        mgr.set_active_schedule(sched.clone(), "chacha20-nvme", false);
+
+        // Build exact Blood Node `/live` JSON with 3 matching blocks -> strict must stay false.
+        let mut live_blocks = Vec::new();
+        for t in 0..3u64 {
+            let s = first_slot + t * 4;
+            let (pk, _) = sched.leader_for_slot(s).unwrap();
+            live_blocks.push(serde_json::json!([
+                s,
+                encode_pubkey(&[0xAA; 32]),
+                [t + 1, encode_pubkey(&pk), 5],
+                64,
+                100,
+                120,
+                1_750_000_000_000u64,
+                80,
+                s - 1
+            ]));
+        }
+        let body = serde_json::to_vec(&serde_json::json!({
+            "slot": first_slot + 12,
+            "blocks": live_blocks
+        }))
+        .unwrap();
+        let obs = parse_live_observation(&body).unwrap();
+        assert_eq!(obs.slot, first_slot + 12);
+        assert_eq!(obs.blocks.len(), 3);
+
+        let d1 = mgr.audit_observed_blocks(&obs.blocks);
+        assert_eq!(d1.newly_audited, 3);
+        assert!(!d1.strict_flipped_up);
+        assert!(!mgr.status().strict);
+
+        // 4th matching turn -> strict flips UP to true!
+        let s4 = first_slot + 12;
+        let (pk4, _) = sched.leader_for_slot(s4).unwrap();
+        let d2 = mgr.audit_observed_blocks(&[(s4, pk4)]);
+        assert_eq!(d2.newly_audited, 1);
+        assert!(d2.strict_flipped_up);
+        assert!(mgr.status().strict);
+        assert_eq!(mgr.status().accuracy_bps, Some(10_000));
+
+        // Duplicate turn is ignored (idempotent audit).
+        let d_dup = mgr.audit_observed_blocks(&[(s4 + 1, pk4)]);
+        assert_eq!(d_dup.newly_audited, 0);
+        assert!(mgr.status().strict);
+
+        // Single mismatch on turn 5 -> strict IMMEDIATELY drops to false!
+        let s5 = first_slot + 16;
+        let (pk5, _) = sched.leader_for_slot(s5).unwrap();
+        let wrong_pk = if pk5 == leader_a { leader_b } else { leader_a };
+        let d3 = mgr.audit_observed_blocks(&[(s5, wrong_pk)]);
+        assert_eq!(d3.newly_audited, 1);
+        assert!(d3.strict_flipped_down);
+        assert!(!mgr.status().strict);
+        assert_eq!(mgr.status().mismatched_turns, 1);
+        assert_eq!(mgr.status().accuracy_bps, Some(8_000));
+    }
+
+    #[test]
+    fn state_db_epoch_stakes_cf_roundtrip_mirroring_and_backfill() {
+        let dir = tempdir().unwrap();
+
+        let vote_1 = [0xA1u8; 32];
+        let vote_2 = [0xA2u8; 32];
+        let node_1 = [0xB1u8; 32];
+        let node_2 = [0xB2u8; 32];
+        let stake_1 = [0xC1u8; 32];
+        let stake_2 = [0xC2u8; 32];
+        let regular_acct = [0xD1u8; 32];
+
+        // Verify StoredAccount bincode header offsets used by `CF_EPOCH_STAKES` fast mirror/backfill.
+        let probe_acct = stored(12345, 999_999, STAKE_PROGRAM_ID, vec![1, 2, 3, 4, 5]);
+        let probe_bin = bincode::serialize(&probe_acct).unwrap();
+        assert_eq!(u64::from_le_bytes(probe_bin[0..8].try_into().unwrap()), 12345);
+        assert_eq!(u64::from_le_bytes(probe_bin[8..16].try_into().unwrap()), 999_999);
+        assert_eq!(&probe_bin[16..48], STAKE_PROGRAM_ID.as_slice());
+        assert_eq!(u64::from_le_bytes(probe_bin[59..67].try_into().unwrap()), 5);
+
+        // Verify all 5 program/sysvar constants match canonical Base58 strings.
+        assert_eq!(
+            encode_pubkey(&STAKE_PROGRAM_ID),
+            "Stake11111111111111111111111111111111111111"
+        );
+        assert_eq!(
+            encode_pubkey(&VOTE_PROGRAM_ID),
+            "Vote111111111111111111111111111111111111111"
+        );
+        assert_eq!(
+            encode_pubkey(&SYSVAR_CLOCK_ID),
+            "SysvarC1ock11111111111111111111111111111111"
+        );
+        assert_eq!(
+            encode_pubkey(&SYSVAR_EPOCH_SCHEDULE_ID),
+            "SysvarEpochSchedu1e111111111111111111111111"
+        );
+        assert_eq!(
+            encode_pubkey(&SYSVAR_STAKE_HISTORY_ID),
+            "SysvarStakeHistory1111111111111111111111111"
+        );
+
+        let epoch_turns: Vec<([u8; 32], u64)> = (0..1_000)
+            .map(|i| if i % 2 == 0 { (node_1, 300) } else { (node_2, 700) })
+            .collect();
+
+        {
+            let db = StateDb::open(dir.path(), 64).unwrap();
+
+            // 1. Epoch stakes + vote stakes + epoch schedule round-trip.
+            let node_stakes = vec![(node_2, 700), (node_1, 300)];
+            let vote_stakes = vec![(vote_2, node_2, 700), (vote_1, node_1, 300)];
+            db.put_epoch_stakes(900, &node_stakes).unwrap();
+            db.put_epoch_vote_stakes(900, &vote_stakes).unwrap();
+            db.put_epoch_schedule(900, "chacha20-nvme", &epoch_turns)
+                .unwrap();
+
+            assert_eq!(db.get_epoch_stakes(900).unwrap(), Some(node_stakes));
+            assert_eq!(db.get_epoch_vote_stakes(900).unwrap(), Some(vote_stakes));
+            assert_eq!(
+                db.get_epoch_schedule(900).unwrap(),
+                Some(("chacha20-nvme".to_string(), epoch_turns.clone()))
+            );
+            assert_eq!(db.get_epoch_stakes(901).unwrap(), None);
+
+            // 2. Automatic mirroring on BOTH `bulk_put_snapshot_batch` and `put_accounts_batch`.
+            let vote_1_acct = stored(100, 1_000_000, VOTE_PROGRAM_ID, make_vote_account_data(2, node_1));
+            let stake_1_acct = stored(
+                100,
+                5_000_000_000,
+                STAKE_PROGRAM_ID,
+                make_stake_account_data(2, vote_1, 5_000_000_000, 10, u64::MAX, 0.25),
+            );
+            let sysvar_es_acct = stored(
+                100,
+                1_000_000,
+                SYSTEM_PROGRAM_ID,
+                encode_epoch_schedule(&SolanaEpochSchedule::default()),
+            );
+            let regular = stored(100, 50_000, SYSTEM_PROGRAM_ID, vec![7, 8, 9]);
+
+            db.bulk_put_snapshot_batch(&[
+                (vote_1, vote_1_acct),
+                (stake_1, stake_1_acct),
+                (SYSVAR_EPOCH_SCHEDULE_ID, sysvar_es_acct),
+                (regular_acct, regular),
+            ])
+            .unwrap();
+
+            let vote_2_acct = stored(101, 1_000_000, VOTE_PROGRAM_ID, make_vote_account_data(3, node_2));
+            let stake_2_acct = stored(
+                101,
+                9_000_000_000,
+                STAKE_PROGRAM_ID,
+                make_stake_account_data(2, vote_2, 9_000_000_000, 10, u64::MAX, 0.25),
+            );
+            db.put_accounts_batch(&[(vote_2, vote_2_acct), (stake_2, stake_2_acct)])
+                .unwrap();
+
+            let (stakes, votes, sysvars) = db.scan_mirrored_stake_vote().unwrap();
+            assert_eq!(stakes.len(), 2);
+            assert_eq!(votes.len(), 2);
+            assert!(sysvars.contains_key(&SYSVAR_EPOCH_SCHEDULE_ID));
+
+            // Aggregation produces sorted node stakes matching both vote delegations.
+            let agg = aggregate_node_stakes(900, &stakes, &votes, &[]);
+            assert_eq!(agg, vec![(node_2, 9_000_000_000), (node_1, 5_000_000_000)]);
+
+            // Closing stake_2 (lamports = 0, owner reset to System Program) removes its mirror cleanly.
+            let closed = stored(102, 0, SYSTEM_PROGRAM_ID, Vec::new());
+            db.put_account(&stake_2, &closed).unwrap();
+            let (stakes_after_close, _, _) = db.scan_mirrored_stake_vote().unwrap();
+            assert_eq!(stakes_after_close.len(), 1);
+            assert_eq!(stakes_after_close[0].0, stake_1);
+
+            // Backfill scan marks `stake_vote_mirrored = true` and counts live stake/vote accounts.
+            assert!(!db.is_stake_vote_mirrored());
+            let cancel = AtomicBool::new(false);
+            let (s_cnt, v_cnt) = db.backfill_stake_vote_mirror_from_accounts(&cancel).unwrap();
+            assert_eq!((s_cnt, v_cnt), (1, 2));
+            assert!(db.is_stake_vote_mirrored());
+        }
+
+        // Reopen from disk and verify persistence across restarts.
+        let db2 = StateDb::open(dir.path(), 64).unwrap();
+        assert!(db2.is_stake_vote_mirrored());
+        assert_eq!(
+            db2.get_epoch_schedule(900).unwrap(),
+            Some(("chacha20-nvme".to_string(), epoch_turns))
+        );
+    }
+
+    #[tokio::test]
+    async fn prophet_loop_computes_audits_and_pushes_strict_bsch_frame_to_mock_node() {
+        #[derive(Clone)]
+        struct MockNode {
+            live_payload: Arc<Value>,
+            expected_key: String,
+            received: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        async fn mock_live(AxumState(state): AxumState<MockNode>) -> axum::Json<Value> {
+            axum::Json((*state.live_payload).clone())
+        }
+
+        async fn mock_internal_schedule(
+            AxumState(state): AxumState<MockNode>,
+            headers: HeaderMap,
+            body: Bytes,
+        ) -> (StatusCode, axum::Json<Value>) {
+            let provided = headers
+                .get("x-send-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if provided != state.expected_key {
+                return (
+                    StatusCode::FORBIDDEN,
+                    axum::Json(serde_json::json!({ "ok": false })),
+                );
+            }
+            state.received.lock().unwrap().push(body.to_vec());
+            (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true })))
+        }
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+
+        let vote_a = [0x41u8; 32];
+        let vote_b = [0x42u8; 32];
+        let node_a = [0x51u8; 32];
+        let node_b = [0x52u8; 32];
+        let stake_a = [0x61u8; 32];
+        let stake_b = [0x62u8; 32];
+
+        let epoch = 900u64;
+        let first_slot = epoch * DEFAULT_SLOTS_PER_EPOCH;
+        let cur_slot = first_slot + 600;
+
+        db.put_accounts_batch(&[
+            (
+                vote_a,
+                stored(cur_slot, 1_000_000, VOTE_PROGRAM_ID, make_vote_account_data(2, node_a)),
+            ),
+            (
+                vote_b,
+                stored(cur_slot, 1_000_000, VOTE_PROGRAM_ID, make_vote_account_data(2, node_b)),
+            ),
+            (
+                stake_a,
+                stored(
+                    cur_slot,
+                    8_000_000_000,
+                    STAKE_PROGRAM_ID,
+                    make_stake_account_data(2, vote_a, 8_000_000_000, 10, u64::MAX, 0.25),
+                ),
+            ),
+            (
+                stake_b,
+                stored(
+                    cur_slot,
+                    4_000_000_000,
+                    STAKE_PROGRAM_ID,
+                    make_stake_account_data(2, vote_b, 4_000_000_000, 10, u64::MAX, 0.25),
+                ),
+            ),
+            (
+                SYSVAR_EPOCH_SCHEDULE_ID,
+                stored(
+                    cur_slot,
+                    1_000_000,
+                    SYSTEM_PROGRAM_ID,
+                    encode_epoch_schedule(&SolanaEpochSchedule::default()),
+                ),
+            ),
+        ])
+        .unwrap();
+
+        // Compute the expected SIMD-0180 vote-keyed schedule to build 5 real matching blocks on /live.
+        let expected_sched = compute_vote_keyed_leader_schedule(
+            epoch,
+            vec![(vote_a, node_a, 8_000_000_000), (vote_b, node_b, 4_000_000_000)],
+            DEFAULT_SLOTS_PER_EPOCH,
+            first_slot,
+        )
+        .unwrap();
+
+        let mut blocks_json = Vec::new();
+        for t in 10..15u64 {
+            let s = first_slot + t * 4;
+            let (pk, _) = expected_sched.leader_for_slot(s).unwrap();
+            blocks_json.push(serde_json::json!([
+                s,
+                encode_pubkey(&[0xEE; 32]),
+                [t, encode_pubkey(&pk), 5],
+                64,
+                50,
+                60,
+                1_750_000_000_000u64,
+                40,
+                s - 1
+            ]));
+        }
+
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let mock = MockNode {
+            live_payload: Arc::new(serde_json::json!({
+                "slot": cur_slot,
+                "blocks": blocks_json
+            })),
+            expected_key: "prophet-secret".to_string(),
+            received: Arc::clone(&received),
+        };
+
+        let router = Router::new()
+            .route("/live", get(mock_live))
+            .route("/internal/schedule", post(mock_internal_schedule))
+            .with_state(mock);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let manager = Arc::new(ScheduleManager::new());
+        let snapshot_active = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let loop_handle = tokio::spawn(run_prophet_loop(
+            Arc::clone(&db),
+            Arc::clone(&manager),
+            format!("http://{addr}"),
+            "prophet-secret".to_string(),
+            Arc::clone(&snapshot_active),
+            Arc::clone(&shutdown),
+        ));
+
+        // Wait up to 4 seconds for first cycle to compute, audit 5 turns, flip strict, and push BSCH.
+        for _ in 0..40 {
+            let st = manager.status();
+            if st.strict && st.push_ok_count >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        shutdown.store(true, Ordering::Release);
+        let _ = loop_handle.await;
+        srv.abort();
+
+        let status = manager.status();
+        assert!(status.ready);
+        assert_eq!(status.epoch, epoch);
+        assert!(status.strict);
+        assert_eq!(status.matched_turns, 5);
+        assert_eq!(status.mismatched_turns, 0);
+        assert_eq!(status.accuracy_bps, Some(10_000));
+        assert!(status.push_ok_count >= 1);
+        assert_eq!(status.push_err_count, 0);
+        assert_eq!(status.active_validators, 2);
+
+        let frames = received.lock().unwrap();
+        assert!(!frames.is_empty());
+        let frame = frames.last().unwrap();
+        assert_eq!(&frame[0..4], b"BSCH");
+        assert_eq!(frame[4], 1);
+        assert_eq!(frame[5], 1); // strict = true!
+        assert_eq!(u64::from_le_bytes(frame[6..14].try_into().unwrap()), epoch);
+        let count = u16::from_le_bytes(frame[14..16].try_into().unwrap()) as usize;
+        assert_eq!(count, BSCH_PUSH_LOOKAHEAD_TURNS);
+        assert_eq!(frame.len(), BSCH_HEADER_LEN + count * BSCH_RECORD_LEN);
+        assert_eq!(
+            u64::from_le_bytes(frame[16..24].try_into().unwrap()),
+            cur_slot / 4
+        );
+    }
+}

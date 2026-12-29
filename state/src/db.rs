@@ -1,8 +1,9 @@
 use crate::types::{
-    parse_token_account_meta, AddrSigEntry, OwnerTokenEntry, SnapshotProgress, StateStats,
-    StoredAccount, StoredBlock, StoredTx,
+    decode_base58_32, parse_token_account_meta, AddrSigEntry, OwnerTokenEntry, SnapshotProgress,
+    StateStats, StoredAccount, StoredBlock, StoredTx,
 };
-use anyhow::{anyhow, Context, Result};
+pub use crate::types::VOTE_PROGRAM_ID;
+use anyhow::{anyhow, bail, Context, Result};
 use rocksdb::{
     BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DBCompressionType,
     Direction, IteratorMode, Options, ReadOptions, SliceTransform, WriteBatch, WriteOptions, DB,
@@ -12,6 +13,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub const STAKE_PROGRAM_ID: [u8; 32] =
+    decode_base58_32("Stake11111111111111111111111111111111111111");
+pub const SYSVAR_CLOCK_ID: [u8; 32] =
+    decode_base58_32("SysvarC1ock11111111111111111111111111111111");
+pub const SYSVAR_EPOCH_SCHEDULE_ID: [u8; 32] =
+    decode_base58_32("SysvarEpochSchedu1e111111111111111111111111");
+pub const SYSVAR_STAKE_HISTORY_ID: [u8; 32] =
+    decode_base58_32("SysvarStakeHistory1111111111111111111111111");
+
 const CF_ACCOUNTS: &str = "accounts";
 const CF_OWNER_TOKENS: &str = "owner_tokens";
 const CF_OWNER_BY_TOKEN: &str = "owner_by_token";
@@ -20,8 +30,9 @@ const CF_TXS: &str = "txs";
 const CF_ADDR_SIGS: &str = "addr_sigs";
 const CF_DIRTY_SLOTS: &str = "dirty_slots";
 const CF_META: &str = "meta";
+const CF_EPOCH_STAKES: &str = "epoch_stakes";
 
-const ALL_CFS: [&str; 8] = [
+const ALL_CFS: [&str; 9] = [
     CF_ACCOUNTS,
     CF_OWNER_TOKENS,
     CF_OWNER_BY_TOKEN,
@@ -30,7 +41,18 @@ const ALL_CFS: [&str; 8] = [
     CF_ADDR_SIGS,
     CF_DIRTY_SLOTS,
     CF_META,
+    CF_EPOCH_STAKES,
 ];
+
+const MIRROR_PREFIX_STAKE: u8 = 0x01;
+const MIRROR_PREFIX_VOTE: u8 = 0x02;
+const MIRROR_PREFIX_SYSVAR: u8 = 0x03;
+const MIRROR_PREFIX_END: u8 = 0x04;
+
+const EPOCH_STAKES_KEY_PREFIX: &[u8; 4] = b"estk";
+const EPOCH_VOTE_STAKES_KEY_PREFIX: &[u8; 4] = b"evsk";
+const EPOCH_SCHEDULE_KEY_PREFIX: &[u8; 4] = b"esch";
+const EPOCH_STORAGE_VERSION: u8 = 1;
 
 const META_SNAPSHOT_READY: &[u8] = b"snapshot_ready";
 const META_SNAPSHOT_SLOT: &[u8] = b"snapshot_slot";
@@ -40,6 +62,7 @@ const META_OWNER_TOKENS_COUNT: &[u8] = b"owner_tokens_count";
 const META_BLOCKS_COUNT: &[u8] = b"blocks_count";
 const META_TXS_COUNT: &[u8] = b"txs_count";
 const META_SIGS_COUNT: &[u8] = b"sigs_count";
+const META_STAKE_VOTE_MIRRORED: &[u8] = b"stake_vote_mirrored";
 
 /// Thread-safe RocksDB NVMe state and archive engine backing Level 3 Blood RPC.
 pub struct StateDb {
@@ -48,6 +71,7 @@ pub struct StateDb {
     write_lock: Mutex<()>,
     dirty_seq: AtomicU64,
     snapshot_ready: AtomicBool,
+    stake_vote_mirrored: AtomicBool,
     snapshot_slot: AtomicU64,
     indexed_slot: AtomicU64,
     accounts_count: AtomicU64,
@@ -136,6 +160,7 @@ impl StateDb {
             ColumnFamilyDescriptor::new(CF_ADDR_SIGS, make_cf_opts(secondary_wb, true, true)),
             ColumnFamilyDescriptor::new(CF_DIRTY_SLOTS, make_cf_opts(small_wb, false, false)),
             ColumnFamilyDescriptor::new(CF_META, make_cf_opts(small_wb, false, false)),
+            ColumnFamilyDescriptor::new(CF_EPOCH_STAKES, make_cf_opts(small_wb, true, false)),
         ];
 
         let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)
@@ -143,6 +168,7 @@ impl StateDb {
 
         let (
             snapshot_ready,
+            stake_vote_mirrored,
             snapshot_slot,
             indexed_slot,
             accounts_count,
@@ -172,6 +198,7 @@ impl StateDb {
 
             (
                 read_bool(META_SNAPSHOT_READY)?,
+                read_bool(META_STAKE_VOTE_MIRRORED)?,
                 read_u64(META_SNAPSHOT_SLOT)?,
                 read_u64(META_INDEXED_SLOT)?,
                 read_u64(META_ACCOUNTS_COUNT)?,
@@ -188,6 +215,7 @@ impl StateDb {
             write_lock: Mutex::new(()),
             dirty_seq: AtomicU64::new(0),
             snapshot_ready: AtomicBool::new(snapshot_ready),
+            stake_vote_mirrored: AtomicBool::new(stake_vote_mirrored),
             snapshot_slot: AtomicU64::new(snapshot_slot),
             indexed_slot: AtomicU64::new(indexed_slot),
             accounts_count: AtomicU64::new(accounts_count),
@@ -345,6 +373,7 @@ impl StateDb {
         let cf_accounts = self.cf(CF_ACCOUNTS)?;
         let cf_owner_tokens = self.cf(CF_OWNER_TOKENS)?;
         let cf_owner_by_token = self.cf(CF_OWNER_BY_TOKEN)?;
+        let cf_epoch_stakes = self.cf(CF_EPOCH_STAKES)?;
         let cf_meta = self.cf(CF_META)?;
 
         let _guard = self
@@ -384,6 +413,28 @@ impl StateDb {
 
             batch.put_cf(&cf_accounts, item.key, &item.encoded_acct);
             accounts_written += 1;
+
+            // Mirror Stake, Vote, and Epoch/Stake Sysvar accounts into `CF_EPOCH_STAKES` so
+            // epoch leader schedule recomputation scans ~0.1% of accounts in < 80 ms.
+            let prev_mirror_prefix = existing_acc_bytes
+                .as_deref()
+                .and_then(|raw| mirror_prefix_from_raw(&item.key, raw));
+            let next_mirror_prefix = mirror_prefix_for_account(&item.key, item.acct);
+            let alive = item.acct.lamports > 0 && !item.acct.data.is_empty();
+
+            if let Some(old_prefix) = prev_mirror_prefix {
+                if Some(old_prefix) != next_mirror_prefix || !alive {
+                    batch.delete_cf(&cf_epoch_stakes, mirror_account_key(old_prefix, &item.key));
+                }
+            }
+            if let Some(prefix) = next_mirror_prefix {
+                let mkey = mirror_account_key(prefix, &item.key);
+                if alive {
+                    batch.put_cf(&cf_epoch_stakes, mkey, &item.encoded_acct);
+                } else {
+                    batch.delete_cf(&cf_epoch_stakes, mkey);
+                }
+            }
 
             let prev_owner: Option<[u8; 32]> = match existing_owner_res? {
                 Some(raw) if raw.len() == 32 => {
@@ -923,7 +974,13 @@ impl StateDb {
             .map_err(|_| anyhow!("state db write lock poisoned"))?;
 
         // Flush bulk-ingested column families (written with disable_wal = true) to durable SSTs.
-        for cf_name in [CF_ACCOUNTS, CF_OWNER_TOKENS, CF_OWNER_BY_TOKEN, CF_META] {
+        for cf_name in [
+            CF_ACCOUNTS,
+            CF_OWNER_TOKENS,
+            CF_OWNER_BY_TOKEN,
+            CF_EPOCH_STAKES,
+            CF_META,
+        ] {
             let cf = self.cf(cf_name)?;
             self.db.flush_cf(&cf)?;
         }
@@ -931,6 +988,7 @@ impl StateDb {
         let cf_meta = self.cf(CF_META)?;
         let mut batch = WriteBatch::default();
         batch.put_cf(&cf_meta, META_SNAPSHOT_READY, [1u8]);
+        batch.put_cf(&cf_meta, META_STAKE_VOTE_MIRRORED, [1u8]);
         batch.put_cf(&cf_meta, META_SNAPSHOT_SLOT, snap_slot.to_le_bytes());
         batch.put_cf(
             &cf_meta,
@@ -971,9 +1029,434 @@ impl StateDb {
 
         self.snapshot_slot.store(snap_slot, Ordering::Release);
         self.snapshot_ready.store(true, Ordering::Release);
+        self.stake_vote_mirrored.store(true, Ordering::Release);
 
         let _ = ALL_CFS; // keep constant referenced
         Ok(())
+    }
+
+    /// Persists frozen validator identity stakes `(node_pubkey, active_stake_lamports)` for `epoch`.
+    pub fn put_epoch_stakes(&self, epoch: u64, stakes: &[([u8; 32], u64)]) -> Result<()> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let key = epoch_tagged_key(EPOCH_STAKES_KEY_PREFIX, epoch);
+        let mut buf = Vec::with_capacity(5 + stakes.len() * 40);
+        buf.push(EPOCH_STORAGE_VERSION);
+        buf.extend_from_slice(&(stakes.len() as u32).to_le_bytes());
+        for (pk, stake) in stakes {
+            buf.extend_from_slice(pk);
+            buf.extend_from_slice(&stake.to_le_bytes());
+        }
+        self.db.put_cf(&cf, key, buf)?;
+        Ok(())
+    }
+
+    /// Reads frozen validator identity stakes for `epoch`, if present.
+    pub fn get_epoch_stakes(&self, epoch: u64) -> Result<Option<Vec<([u8; 32], u64)>>> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let key = epoch_tagged_key(EPOCH_STAKES_KEY_PREFIX, epoch);
+        let Some(raw) = self.db.get_cf(&cf, key)? else {
+            return Ok(None);
+        };
+        if raw.len() < 5 || raw[0] != EPOCH_STORAGE_VERSION {
+            bail!("invalid epoch stakes record header for epoch {epoch}");
+        }
+        let count = u32::from_le_bytes(raw[1..5].try_into().unwrap()) as usize;
+        let expected_len = 5usize
+            .checked_add(count.checked_mul(40).ok_or_else(|| anyhow!("epoch stakes count overflow"))?)
+            .ok_or_else(|| anyhow!("epoch stakes length overflow"))?;
+        if raw.len() != expected_len {
+            bail!(
+                "corrupted epoch stakes record for epoch {epoch}: expected {expected_len} bytes, got {}",
+                raw.len()
+            );
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut pos = 5usize;
+        for _ in 0..count {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(&raw[pos..pos + 32]);
+            let stake = u64::from_le_bytes(raw[pos + 32..pos + 40].try_into().unwrap());
+            pos += 40;
+            out.push((pk, stake));
+        }
+        Ok(Some(out))
+    }
+
+    /// Persists frozen SIMD-0180 vote-keyed stakes `(vote_pubkey, node_pubkey, active_stake_lamports)` for `epoch`.
+    pub fn put_epoch_vote_stakes(
+        &self,
+        epoch: u64,
+        stakes: &[([u8; 32], [u8; 32], u64)],
+    ) -> Result<()> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let key = epoch_tagged_key(EPOCH_VOTE_STAKES_KEY_PREFIX, epoch);
+        let mut buf = Vec::with_capacity(5 + stakes.len() * 72);
+        buf.push(EPOCH_STORAGE_VERSION);
+        buf.extend_from_slice(&(stakes.len() as u32).to_le_bytes());
+        for (vote_pk, node_pk, stake) in stakes {
+            buf.extend_from_slice(vote_pk);
+            buf.extend_from_slice(node_pk);
+            buf.extend_from_slice(&stake.to_le_bytes());
+        }
+        self.db.put_cf(&cf, key, buf)?;
+        Ok(())
+    }
+
+    /// Reads frozen SIMD-0180 vote-keyed stakes for `epoch`, if present.
+    pub fn get_epoch_vote_stakes(
+        &self,
+        epoch: u64,
+    ) -> Result<Option<Vec<([u8; 32], [u8; 32], u64)>>> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let key = epoch_tagged_key(EPOCH_VOTE_STAKES_KEY_PREFIX, epoch);
+        let Some(raw) = self.db.get_cf(&cf, key)? else {
+            return Ok(None);
+        };
+        if raw.len() < 5 || raw[0] != EPOCH_STORAGE_VERSION {
+            bail!("invalid epoch vote stakes record header for epoch {epoch}");
+        }
+        let count = u32::from_le_bytes(raw[1..5].try_into().unwrap()) as usize;
+        let expected_len = 5usize
+            .checked_add(count.checked_mul(72).ok_or_else(|| anyhow!("epoch vote stakes count overflow"))?)
+            .ok_or_else(|| anyhow!("epoch vote stakes length overflow"))?;
+        if raw.len() != expected_len {
+            bail!(
+                "corrupted epoch vote stakes record for epoch {epoch}: expected {expected_len} bytes, got {}",
+                raw.len()
+            );
+        }
+        let mut out = Vec::with_capacity(count);
+        let mut pos = 5usize;
+        for _ in 0..count {
+            let mut vote_pk = [0u8; 32];
+            vote_pk.copy_from_slice(&raw[pos..pos + 32]);
+            let mut node_pk = [0u8; 32];
+            node_pk.copy_from_slice(&raw[pos + 32..pos + 64]);
+            let stake = u64::from_le_bytes(raw[pos + 64..pos + 72].try_into().unwrap());
+            pos += 72;
+            out.push((vote_pk, node_pk, stake));
+        }
+        Ok(Some(out))
+    }
+
+    /// Persists the computed 4-slot leader turns for `epoch` using compact dictionary encoding.
+    ///
+    /// Layout: `version(1B) | source_len(u16 LE) | source_utf8 | dict_len(u32 LE) |
+    ///          dict_len * (key[32] + stake u64 LE) | turns_len(u32 LE) | turns_len * idx(u32 LE)`.
+    pub fn put_epoch_schedule(
+        &self,
+        epoch: u64,
+        source: &str,
+        turns: &[([u8; 32], u64)],
+    ) -> Result<()> {
+        let source_bytes = source.as_bytes();
+        if source_bytes.len() > u16::MAX as usize {
+            bail!("epoch schedule source string too long");
+        }
+
+        let mut dict: Vec<([u8; 32], u64)> = Vec::new();
+        let mut dict_idx: HashMap<([u8; 32], u64), u32> = HashMap::new();
+        let mut turn_indices: Vec<u32> = Vec::with_capacity(turns.len());
+
+        for &entry in turns {
+            let idx = if let Some(&existing) = dict_idx.get(&entry) {
+                existing
+            } else {
+                let next = dict.len() as u32;
+                dict.push(entry);
+                dict_idx.insert(entry, next);
+                next
+            };
+            turn_indices.push(idx);
+        }
+
+        let total_size = 1 + 2 + source_bytes.len() + 4 + dict.len() * 40 + 4 + turn_indices.len() * 4;
+        let mut buf = Vec::with_capacity(total_size);
+        buf.push(EPOCH_STORAGE_VERSION);
+        buf.extend_from_slice(&(source_bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(source_bytes);
+        buf.extend_from_slice(&(dict.len() as u32).to_le_bytes());
+        for (pk, stake) in &dict {
+            buf.extend_from_slice(pk);
+            buf.extend_from_slice(&stake.to_le_bytes());
+        }
+        buf.extend_from_slice(&(turn_indices.len() as u32).to_le_bytes());
+        for idx in &turn_indices {
+            buf.extend_from_slice(&idx.to_le_bytes());
+        }
+
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let key = epoch_tagged_key(EPOCH_SCHEDULE_KEY_PREFIX, epoch);
+        self.db.put_cf(&cf, key, buf)?;
+        Ok(())
+    }
+
+    /// Reads the cached epoch leader schedule `(source, turns)` for `epoch`, if present.
+    pub fn get_epoch_schedule(
+        &self,
+        epoch: u64,
+    ) -> Result<Option<(String, Vec<([u8; 32], u64)>)>> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let key = epoch_tagged_key(EPOCH_SCHEDULE_KEY_PREFIX, epoch);
+        let Some(raw) = self.db.get_cf(&cf, key)? else {
+            return Ok(None);
+        };
+        if raw.len() < 3 || raw[0] != EPOCH_STORAGE_VERSION {
+            bail!("invalid epoch schedule record header for epoch {epoch}");
+        }
+        let source_len = u16::from_le_bytes(raw[1..3].try_into().unwrap()) as usize;
+        let mut pos = 3usize;
+        if pos + source_len + 4 > raw.len() {
+            bail!("truncated epoch schedule source for epoch {epoch}");
+        }
+        let source = std::str::from_utf8(&raw[pos..pos + source_len])
+            .context("invalid UTF-8 in epoch schedule source")?
+            .to_string();
+        pos += source_len;
+
+        let dict_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let dict_bytes = dict_len
+            .checked_mul(40)
+            .ok_or_else(|| anyhow!("epoch schedule dict length overflow"))?;
+        if pos + dict_bytes + 4 > raw.len() {
+            bail!("truncated epoch schedule dictionary for epoch {epoch}");
+        }
+
+        let mut dict = Vec::with_capacity(dict_len);
+        for _ in 0..dict_len {
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(&raw[pos..pos + 32]);
+            let stake = u64::from_le_bytes(raw[pos + 32..pos + 40].try_into().unwrap());
+            pos += 40;
+            dict.push((pk, stake));
+        }
+
+        let turns_len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        let turns_bytes = turns_len
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("epoch schedule turns length overflow"))?;
+        if pos + turns_bytes != raw.len() {
+            bail!(
+                "corrupted epoch schedule turns payload for epoch {epoch}: expected {} bytes, got {}",
+                pos + turns_bytes,
+                raw.len()
+            );
+        }
+
+        let mut turns = Vec::with_capacity(turns_len);
+        for _ in 0..turns_len {
+            let idx = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            let entry = *dict
+                .get(idx)
+                .ok_or_else(|| anyhow!("epoch schedule dict index {idx} out of bounds"))?;
+            turns.push(entry);
+        }
+
+        Ok(Some((source, turns)))
+    }
+
+    /// Scans mirrored Stake (`0x01`), Vote (`0x02`), and Sysvar (`0x03`) accounts from `CF_EPOCH_STAKES`.
+    pub fn scan_mirrored_stake_vote(
+        &self,
+    ) -> Result<(
+        Vec<([u8; 32], StoredAccount)>,
+        Vec<([u8; 32], StoredAccount)>,
+        HashMap<[u8; 32], StoredAccount>,
+    )> {
+        let cf = self.cf(CF_EPOCH_STAKES)?;
+        let mut ropts = ReadOptions::default();
+        ropts.set_iterate_lower_bound(vec![MIRROR_PREFIX_STAKE]);
+        ropts.set_iterate_upper_bound(vec![MIRROR_PREFIX_END]);
+
+        let iter = self.db.iterator_cf_opt(
+            &cf,
+            ropts,
+            IteratorMode::From(&[MIRROR_PREFIX_STAKE], Direction::Forward),
+        );
+
+        let mut stakes = Vec::new();
+        let mut votes = Vec::new();
+        let mut sysvars = HashMap::new();
+
+        for item in iter {
+            let (k, v) = item?;
+            if k.len() != 33 {
+                continue;
+            }
+            let prefix = k[0];
+            if prefix >= MIRROR_PREFIX_END {
+                break;
+            }
+            let mut pubkey = [0u8; 32];
+            pubkey.copy_from_slice(&k[1..33]);
+            let acct: StoredAccount =
+                bincode::deserialize(&v).context("failed to decode mirrored StoredAccount")?;
+            if acct.lamports == 0 || acct.data.is_empty() {
+                continue;
+            }
+            match prefix {
+                MIRROR_PREFIX_STAKE => stakes.push((pubkey, acct)),
+                MIRROR_PREFIX_VOTE => votes.push((pubkey, acct)),
+                MIRROR_PREFIX_SYSVAR => {
+                    sysvars.insert(pubkey, acct);
+                }
+                _ => {}
+            }
+        }
+
+        Ok((stakes, votes, sysvars))
+    }
+
+    /// One-time parallel streaming background scan of `CF_ACCOUNTS` across 16 key-prefix shards
+    /// that populates `0x01`/`0x02`/`0x03` mirror entries in `CF_EPOCH_STAKES` on already-bootstrapped
+    /// NVMe databases without blocking live HTTP/WS/tap traffic. Sets `meta["stake_vote_mirrored"] = 1`
+    /// upon full completion and returns `(stake_accounts_mirrored, vote_accounts_mirrored)`.
+    pub fn backfill_stake_vote_mirror_from_accounts(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<(u64, u64)> {
+        use rayon::prelude::*;
+
+        let cf_meta = self.cf(CF_META)?;
+        const CHUNK_SIZE: usize = 2_048;
+
+        let total_stakes = AtomicU64::new(0);
+        let total_votes = AtomicU64::new(0);
+
+        let shard_results: Vec<Result<()>> = (0u8..16u8)
+            .into_par_iter()
+            .map(|shard| {
+                let cf_accounts = self.cf(CF_ACCOUNTS)?;
+                let cf_epoch_stakes = self.cf(CF_EPOCH_STAKES)?;
+
+                let start_byte = shard << 4;
+                let mut lower = [0u8; 32];
+                lower[0] = start_byte;
+
+                let mut ropts = ReadOptions::default();
+                ropts.fill_cache(false);
+                ropts.set_readahead_size(2 * 1024 * 1024);
+                ropts.set_iterate_lower_bound(lower.to_vec());
+                if shard < 15 {
+                    let mut upper = [0u8; 32];
+                    upper[0] = (shard + 1) << 4;
+                    ropts.set_iterate_upper_bound(upper.to_vec());
+                }
+
+                let iter = self.db.iterator_cf_opt(
+                    &cf_accounts,
+                    ropts,
+                    IteratorMode::From(&lower, Direction::Forward),
+                );
+
+                let mut pending: Vec<([u8; 33], u64, Vec<u8>)> = Vec::with_capacity(CHUNK_SIZE);
+                let mut scanned: u64 = 0;
+
+                let flush_chunk = |pending: &mut Vec<([u8; 33], u64, Vec<u8>)>| -> Result<()> {
+                    if pending.is_empty() {
+                        return Ok(());
+                    }
+                    let _guard = self
+                        .write_lock
+                        .lock()
+                        .map_err(|_| anyhow!("state db write lock poisoned"))?;
+
+                    let existing = self.db.multi_get_cf(
+                        pending
+                            .iter()
+                            .map(|(k, _, _)| (&cf_epoch_stakes, k.as_slice())),
+                    );
+
+                    let mut batch = WriteBatch::default();
+                    let mut writes = 0usize;
+                    for ((mkey, slot, raw), cur) in pending.drain(..).zip(existing.into_iter()) {
+                        if let Some(prev) = cur? {
+                            if prev.len() >= 8 {
+                                let prev_slot =
+                                    u64::from_le_bytes(prev[0..8].try_into().unwrap());
+                                if prev_slot >= slot {
+                                    continue;
+                                }
+                            }
+                        }
+                        batch.put_cf(&cf_epoch_stakes, mkey, raw);
+                        writes += 1;
+                    }
+                    if writes > 0 {
+                        self.db.write(batch)?;
+                    }
+                    Ok(())
+                };
+
+                for item in iter {
+                    scanned += 1;
+                    if scanned & 0x3fff == 0 && cancel.load(Ordering::Acquire) {
+                        flush_chunk(&mut pending)?;
+                        return Ok(());
+                    }
+
+                    let (k, v) = item?;
+                    if k.len() != 32 || v.len() < 67 {
+                        continue;
+                    }
+                    let mut pubkey = [0u8; 32];
+                    pubkey.copy_from_slice(&k);
+
+                    let Some(prefix) = mirror_prefix_from_raw(&pubkey, &v) else {
+                        continue;
+                    };
+                    let lamports = u64::from_le_bytes(v[8..16].try_into().unwrap());
+                    let data_len = u64::from_le_bytes(v[59..67].try_into().unwrap());
+                    if lamports == 0 || data_len == 0 {
+                        continue;
+                    }
+                    let slot = u64::from_le_bytes(v[0..8].try_into().unwrap());
+
+                    match prefix {
+                        MIRROR_PREFIX_STAKE => {
+                            total_stakes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        MIRROR_PREFIX_VOTE => {
+                            total_votes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+
+                    pending.push((mirror_account_key(prefix, &pubkey), slot, v.to_vec()));
+                    if pending.len() >= CHUNK_SIZE {
+                        flush_chunk(&mut pending)?;
+                    }
+                }
+
+                flush_chunk(&mut pending)?;
+                Ok(())
+            })
+            .collect();
+
+        for res in shard_results {
+            res?;
+        }
+
+        let stake_count = total_stakes.load(Ordering::Relaxed);
+        let vote_count = total_votes.load(Ordering::Relaxed);
+
+        if !cancel.load(Ordering::Acquire) {
+            let _guard = self
+                .write_lock
+                .lock()
+                .map_err(|_| anyhow!("state db write lock poisoned"))?;
+            self.db.put_cf(&cf_meta, META_STAKE_VOTE_MIRRORED, [1u8])?;
+            self.stake_vote_mirrored.store(true, Ordering::Release);
+        }
+
+        Ok((stake_count, vote_count))
+    }
+
+    pub fn is_stake_vote_mirrored(&self) -> bool {
+        self.stake_vote_mirrored.load(Ordering::Acquire)
     }
 
     pub fn is_snapshot_ready(&self) -> bool {
@@ -1007,6 +1490,62 @@ impl StateDb {
             snapshot: progress,
         }
     }
+}
+
+#[inline]
+fn is_tracked_sysvar(key: &[u8; 32]) -> bool {
+    *key == SYSVAR_CLOCK_ID
+        || *key == SYSVAR_EPOCH_SCHEDULE_ID
+        || *key == SYSVAR_STAKE_HISTORY_ID
+}
+
+#[inline]
+fn mirror_prefix_for_account(key: &[u8; 32], acct: &StoredAccount) -> Option<u8> {
+    if is_tracked_sysvar(key) {
+        Some(MIRROR_PREFIX_SYSVAR)
+    } else if acct.owner == STAKE_PROGRAM_ID {
+        Some(MIRROR_PREFIX_STAKE)
+    } else if acct.owner == VOTE_PROGRAM_ID {
+        Some(MIRROR_PREFIX_VOTE)
+    } else {
+        None
+    }
+}
+
+/// Inspects raw bincode-encoded `StoredAccount` bytes (`slot: 0..8, lamports: 8..16, owner: 16..48`)
+/// to determine the `CF_EPOCH_STAKES` mirror prefix without deserializing.
+#[inline]
+fn mirror_prefix_from_raw(key: &[u8; 32], raw: &[u8]) -> Option<u8> {
+    if is_tracked_sysvar(key) {
+        return Some(MIRROR_PREFIX_SYSVAR);
+    }
+    if raw.len() < 48 {
+        return None;
+    }
+    let owner = &raw[16..48];
+    if owner == STAKE_PROGRAM_ID.as_slice() {
+        Some(MIRROR_PREFIX_STAKE)
+    } else if owner == VOTE_PROGRAM_ID.as_slice() {
+        Some(MIRROR_PREFIX_VOTE)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn mirror_account_key(prefix: u8, pubkey: &[u8; 32]) -> [u8; 33] {
+    let mut key = [0u8; 33];
+    key[0] = prefix;
+    key[1..33].copy_from_slice(pubkey);
+    key
+}
+
+#[inline]
+fn epoch_tagged_key(prefix: &[u8; 4], epoch: u64) -> [u8; 12] {
+    let mut key = [0u8; 12];
+    key[0..4].copy_from_slice(prefix);
+    key[4..12].copy_from_slice(&epoch.to_be_bytes());
+    key
 }
 
 #[inline]

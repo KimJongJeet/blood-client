@@ -6,6 +6,7 @@ export const PACKET_MAX = 1232;
 export const CLIENT_ID = 0xb10d;
 export const ENTRYPOINT_PORT = 8001;
 export const SOCKET_DOOR = 8;
+export const SOCKET_DOOR_FORWARD = 7;
 
 // filter
 export const PARTS = 64;
@@ -48,6 +49,7 @@ export const WINDOW = 1024;
 export const QUESTIONS = 32;
 export const CHECKS = 32;
 export const PAST_MAX = 32;
+export const SCHEDULE_MAX = 256;
 
 // shred
 export const SHRED_SIZE = 1203;
@@ -71,6 +73,7 @@ export const LEADS_NS = 900_000_000;
 export const AWAKE_NS = 60_000_000_000;
 export const ERRANDS_MAX = 2048;
 export const RECENT_LEADERS_MAX = 4;
+export const UPCOMING_MAX = 4;
 export const FANOUT_MAX = 2;
 export const LANDED_MAX = 4096;
 export const VISITS_MAX = 48;
@@ -82,6 +85,7 @@ export const HASH_BLOCKS = 150;
 // web
 export const HEADER_MAX = 16_384;
 export const RPC_POST_MAX = 262_144;
+export const SCHEDULE_POST_MAX = 65_536;
 export const RPC_SEED_MAX = 4_194_304;
 export const REQUEST_MAX = HEADER_MAX + RPC_SEED_MAX + 16;
 export const CALLERS_MAX = 2048;

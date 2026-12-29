@@ -1,0 +1,348 @@
+namespace bloodclient
+
+/// Builds a deterministic non-zero 32-byte validator identity key for schedule unit tests.
+priv fn schedule_test_key(tag: u64) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    key[0] = ((tag & 0xff) | 1).to_u8()
+    key[1] = ((tag >> 8) & 0xff).to_u8()
+    key[2] = ((tag >> 16) & 0xff).to_u8()
+    key[31] = ((tag % 251) + 1).to_u8()
+    key
+}
+
+/// Encodes a `BSCH` binary schedule frame with explicit header overrides for positive and negative tests.
+priv fn build_bsch_frame(magic: [u8; 4], version: u8, flags: u8, epoch: u64, declared_count: u16, entries: [ScheduledTurn]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + entries.len() * 48)
+    out.push_bytes(magic)
+    out.push_byte(version)
+    out.push_byte(flags)
+    out.push_u64_le(epoch)
+    out.push_u16_le(declared_count)
+    for e in entries {
+        out.push_u64_le(e.turn)
+        out.push_bytes(e.key)
+        out.push_u64_le(e.stake)
+    }
+    out.into_vec()
+}
+
+/// Encodes a well-formed `BSCH` v1 frame whose declared count matches `entries.len()`.
+priv fn valid_bsch_frame(flags: u8, epoch: u64, entries: [ScheduledTurn]) -> Vec<u8> {
+    build_bsch_frame([0x42, 0x53, 0x43, 0x48], 1, flags, epoch, entries.len().to_u16(), entries)
+}
+
+test "Schedule.new starts empty with locked capacity constants" {
+    assert SCHEDULE_MAX == 256
+    assert SCHEDULE_POST_MAX == 65_536
+    assert UPCOMING_MAX == 4
+
+    let s = Schedule.new()
+    assert s.epoch == 0 && !s.strict && s.entries.is_empty()
+    assert s.updates == 0 && s.hits == 0 && s.misses == 0
+    assert s.strict_rejects == 0 && s.fallback_hunts == 0 && s.last_ms == 0
+    assert s.leader_for_turn(0) is .None
+    assert s.leader_for_turn(1) is .None
+    assert s.leader_for_turn(100_000) is .None
+    assert s.upcoming(0, UPCOMING_MAX).is_empty()
+    assert s.upcoming(100_000, UPCOMING_MAX).is_empty()
+}
+
+test "Schedule.apply_bsch parses valid BSCH v1 frames, strict flags, and max 256-turn rings" {
+    let s = Schedule.new()
+
+    // Single-record non-strict frame at epoch 0 with zero stake.
+    let one = ScheduledTurn { turn: 42, key: schedule_test_key(1), stake: 0 }
+    let frame_one = valid_bsch_frame(0x00, 0, [one])
+    assert frame_one.len() == 64
+    assert s.apply_bsch(frame_one, after(100))
+    assert s.epoch == 0 && !s.strict && s.updates == 1 && s.last_ms == after(100).ms
+    assert s.entries.len() == 1 && s.leader_for_turn(42) == .Some(one)
+    assert s.leader_for_turn(41) is .None && s.leader_for_turn(43) is .None
+
+    // Strict bit (bit 0) controls strict mode independently of upper reserved flag bits.
+    let frame_strict = valid_bsch_frame(0x01, 750, [one])
+    assert s.apply_bsch(frame_strict, after(200))
+    assert s.strict && s.epoch == 750 && s.updates == 2 && s.last_ms == after(200).ms
+
+    let frame_upper_clear = valid_bsch_frame(0xfe, 751, [one])
+    assert s.apply_bsch(frame_upper_clear, after(300))
+    assert !s.strict && s.epoch == 751 && s.updates == 3
+
+    let frame_upper_set = valid_bsch_frame(0xff, 752, [one])
+    assert s.apply_bsch(frame_upper_set, after(400))
+    assert s.strict && s.epoch == 752 && s.updates == 4
+
+    // Full contiguous SCHEDULE_MAX (256) ring exercises O(1) direct-index lookup.
+    let full: Vec<ScheduledTurn> = Vec.with_capacity(SCHEDULE_MAX)
+    let base_turn: u64 = 90_000_000
+    for i in 0..SCHEDULE_MAX {
+        full.push(ScheduledTurn {
+            turn: base_turn + i
+            key: schedule_test_key(i + 1)
+            stake: 1_000_000_000 + i * 50_000_000
+        })
+    }
+    let full_frame = valid_bsch_frame(0x01, 825, full)
+    assert full_frame.len() == 16 + SCHEDULE_MAX * 48
+    assert s.apply_bsch(full_frame, after(500))
+    assert s.epoch == 825 && s.strict && s.entries.len() == SCHEDULE_MAX && s.updates == 5
+    assert s.leader_for_turn(0) is .None
+    assert s.leader_for_turn(base_turn - 1) is .None
+    assert s.leader_for_turn(base_turn + SCHEDULE_MAX) is .None
+    for i in 0..SCHEDULE_MAX {
+        assert s.leader_for_turn(base_turn + i) == .Some(full[i])
+    }
+}
+
+test "Schedule.apply_bsch rejects malformed BSCH frames atomically without mutating prior state" {
+    let s = Schedule.new()
+    let baseline = ScheduledTurn { turn: 500, key: schedule_test_key(7), stake: 9_000_000_000 }
+    assert s.apply_bsch(valid_bsch_frame(0x01, 700, [baseline]), after(1000))
+
+    let valid_entry = ScheduledTurn { turn: 600, key: schedule_test_key(8), stake: 500 }
+
+    // Empty and short headers (< 16 bytes).
+    assert !s.apply_bsch(b"", after(2000))
+    assert !s.apply_bsch(b"BSCH\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01", after(2000))
+
+    // Oversized body (> SCHEDULE_POST_MAX).
+    let oversized = Vec.filled(SCHEDULE_POST_MAX + 1, 0u8)
+    assert !s.apply_bsch(oversized, after(2000))
+
+    // Wrong magic bytes.
+    assert !s.apply_bsch(build_bsch_frame([0x42, 0x54, 0x41, 0x50], 1, 0, 701, 1, [valid_entry]), after(2000))
+    assert !s.apply_bsch(build_bsch_frame([0x62, 0x73, 0x63, 0x68], 1, 0, 701, 1, [valid_entry]), after(2000))
+
+    // Unsupported wire version (0 and 2).
+    assert !s.apply_bsch(build_bsch_frame([0x42, 0x53, 0x43, 0x48], 0, 0, 701, 1, [valid_entry]), after(2000))
+    assert !s.apply_bsch(build_bsch_frame([0x42, 0x53, 0x43, 0x48], 2, 0, 701, 1, [valid_entry]), after(2000))
+
+    // Count == 0 or count > SCHEDULE_MAX (257).
+    assert !s.apply_bsch(build_bsch_frame([0x42, 0x53, 0x43, 0x48], 1, 0, 701, 0, []), after(2000))
+    let too_many: Vec<ScheduledTurn> = Vec.with_capacity(SCHEDULE_MAX + 1)
+    for i in 0..(SCHEDULE_MAX + 1) {
+        too_many.push(ScheduledTurn { turn: 1000 + i, key: schedule_test_key(i + 1), stake: 1 })
+    }
+    assert !s.apply_bsch(build_bsch_frame([0x42, 0x53, 0x43, 0x48], 1, 0, 701, (SCHEDULE_MAX + 1).to_u16(), too_many), after(2000))
+
+    // Exact frame length mismatches (truncated, extra trailing byte, wrong count header).
+    let raw_one = valid_bsch_frame(0, 701, [valid_entry])
+    assert !s.apply_bsch(raw_one[0..raw_one.len() - 1], after(2000))
+    let extra = raw_one.clone()
+    extra.push(0u8)
+    assert !s.apply_bsch(extra, after(2000))
+    assert !s.apply_bsch(build_bsch_frame([0x42, 0x53, 0x43, 0x48], 1, 0, 701, 2, [valid_entry]), after(2000))
+    assert !s.apply_bsch(build_bsch_frame([0x42, 0x53, 0x43, 0x48], 1, 0, 701, 1, [valid_entry, ScheduledTurn { turn: 601, key: schedule_test_key(9), stake: 1 }]), after(2000))
+
+    // Record with turn == 0 (solo and after a valid entry).
+    let zero_turn = ScheduledTurn { turn: 0, key: schedule_test_key(9), stake: 10 }
+    assert !s.apply_bsch(valid_bsch_frame(0, 701, [zero_turn]), after(2000))
+    assert !s.apply_bsch(valid_bsch_frame(0, 701, [valid_entry, zero_turn]), after(2000))
+
+    // Record with all-zero validator pubkey (solo and after a valid entry).
+    let zero_key = ScheduledTurn { turn: 602, key: [0u8; 32], stake: 10 }
+    assert !s.apply_bsch(valid_bsch_frame(0, 701, [zero_key]), after(2000))
+    assert !s.apply_bsch(valid_bsch_frame(0, 701, [valid_entry, zero_key]), after(2000))
+
+    // Prior valid state must be completely untouched after all rejections.
+    assert s.epoch == 700 && s.strict && s.updates == 1 && s.last_ms == after(1000).ms
+    assert s.entries == [baseline]
+    assert s.leader_for_turn(500) == .Some(baseline)
+    assert s.leader_for_turn(600) is .None
+}
+
+test "Schedule.apply_bsch sorts unsorted records and deduplicates duplicate turns keeping last entry" {
+    let s = Schedule.new()
+    let t1_old = ScheduledTurn { turn: 501, key: schedule_test_key(10), stake: 100 }
+    let t1_new = ScheduledTurn { turn: 501, key: schedule_test_key(11), stake: 250 }
+    let t2 = ScheduledTurn { turn: 502, key: schedule_test_key(12), stake: 300 }
+    let t3_old = ScheduledTurn { turn: 505, key: schedule_test_key(13), stake: 400 }
+    let t3_new = ScheduledTurn { turn: 505, key: schedule_test_key(14), stake: 550 }
+    let t4 = ScheduledTurn { turn: 503, key: schedule_test_key(15), stake: 600 }
+
+    let frame = valid_bsch_frame(0x01, 800, [t3_old, t1_old, t4, t2, t1_new, t3_new])
+    assert s.apply_bsch(frame, after(300))
+
+    // Resulting entries must be strictly ascending and unique by turn, with last-writer-wins on duplicates.
+    assert s.entries == [t1_new, t2, t4, t3_new]
+    assert s.leader_for_turn(501) == .Some(t1_new)
+    assert s.leader_for_turn(502) == .Some(t2)
+    assert s.leader_for_turn(503) == .Some(t4)
+    assert s.leader_for_turn(504) is .None
+    assert s.leader_for_turn(505) == .Some(t3_new)
+}
+
+test "Schedule.leader_for_turn binary search handles gapped schedules accurately" {
+    let s = Schedule.new()
+    let entries: Vec<ScheduledTurn> = [
+        ScheduledTurn { turn: 1000, key: schedule_test_key(1), stake: 10 },
+        ScheduledTurn { turn: 1001, key: schedule_test_key(2), stake: 20 },
+        ScheduledTurn { turn: 1005, key: schedule_test_key(3), stake: 30 },
+        ScheduledTurn { turn: 1010, key: schedule_test_key(4), stake: 40 },
+        ScheduledTurn { turn: 1050, key: schedule_test_key(5), stake: 50 },
+        ScheduledTurn { turn: 2000, key: schedule_test_key(6), stake: 60 },
+    ]
+    assert s.apply_bsch(valid_bsch_frame(0x00, 810, entries), after(400))
+
+    for e in entries {
+        assert s.leader_for_turn(e.turn) == .Some(e)
+    }
+    for missing in [0u64, 999, 1002, 1003, 1004, 1006, 1009, 1011, 1049, 1051, 1999, 2001] {
+        assert s.leader_for_turn(missing) is .None
+    }
+}
+
+test "Schedule.upcoming returns T, T+1, T+2, T+3 in ascending order across gaps and bounds" {
+    let s = Schedule.new()
+    let entries: Vec<ScheduledTurn> = [
+        ScheduledTurn { turn: 200, key: schedule_test_key(1), stake: 100 },
+        ScheduledTurn { turn: 201, key: schedule_test_key(2), stake: 200 },
+        ScheduledTurn { turn: 202, key: schedule_test_key(3), stake: 300 },
+        ScheduledTurn { turn: 203, key: schedule_test_key(4), stake: 400 },
+        ScheduledTurn { turn: 204, key: schedule_test_key(5), stake: 500 },
+        ScheduledTurn { turn: 210, key: schedule_test_key(6), stake: 600 },
+    ]
+    assert s.apply_bsch(valid_bsch_frame(0x01, 812, entries), after(500))
+
+    // Exact hit at turn 200 returns [200, 201, 202, 203].
+    let w0 = s.upcoming(200, UPCOMING_MAX)
+    assert w0 == [entries[0], entries[1], entries[2], entries[3]]
+
+    // Exact hit at turn 202 returns [202, 203, 204, 210].
+    let w1 = s.upcoming(202, UPCOMING_MAX)
+    assert w1 == [entries[2], entries[3], entries[4], entries[5]]
+
+    // cur_turn before start (including 0) starts at the earliest entry.
+    assert s.upcoming(0, 2) == [entries[0], entries[1]]
+    assert s.upcoming(150, 3) == [entries[0], entries[1], entries[2]]
+
+    // cur_turn inside a gap skips ahead to first entry >= cur_turn.
+    assert s.upcoming(205, UPCOMING_MAX) == [entries[5]]
+
+    // Near tail clamps cleanly; past end or count == 0 returns empty.
+    assert s.upcoming(204, UPCOMING_MAX) == [entries[4], entries[5]]
+    assert s.upcoming(211, UPCOMING_MAX).is_empty()
+    assert s.upcoming(200, 0).is_empty()
+    assert s.upcoming(200, 1) == [entries[0]]
+    assert s.upcoming(200, 100) == entries
+}
+
+test "Schedule rollover replaces old epoch turns while preserving cumulative telemetry counters" {
+    let s = Schedule.new()
+    let e1: Vec<ScheduledTurn> = [
+        ScheduledTurn { turn: 1000, key: schedule_test_key(1), stake: 1_000 },
+        ScheduledTurn { turn: 1001, key: schedule_test_key(2), stake: 2_000 },
+    ]
+    assert s.apply_bsch(valid_bsch_frame(0x00, 820, e1), after(1000))
+    s.hits = 42
+    s.misses = 3
+    s.strict_rejects = 1
+    s.fallback_hunts = 2
+
+    let e2: Vec<ScheduledTurn> = [
+        ScheduledTurn { turn: 2000, key: schedule_test_key(3), stake: 3_000 },
+        ScheduledTurn { turn: 2001, key: schedule_test_key(4), stake: 4_000 },
+        ScheduledTurn { turn: 2002, key: schedule_test_key(5), stake: 5_000 },
+    ]
+    assert s.apply_bsch(valid_bsch_frame(0x01, 821, e2), after(5000))
+    assert s.epoch == 821 && s.strict && s.updates == 2 && s.last_ms == after(5000).ms
+    assert s.entries.len() == 3
+    assert s.leader_for_turn(1000) is .None && s.leader_for_turn(1001) is .None
+    assert s.leader_for_turn(2000) == .Some(e2[0]) && s.leader_for_turn(2002) == .Some(e2[2])
+    // Cumulative counters remain intact across schedule refreshes and epoch boundaries.
+    assert s.hits == 42 && s.misses == 3 && s.strict_rejects == 1 && s.fallback_hunts == 2
+}
+
+test "render_schedule, render_schedule_ack, and push_prophet emit exact valid JSON contracts" {
+    // Empty schedule renders cleanly.
+    let empty = Schedule.new()
+    let ej = std.json.Cursor.new(render_schedule(empty, 0))
+    assert ej.field("epoch")?.as_u64()? == 0
+    assert !ej.field("strict")?.as_bool()?
+    assert ej.field("turns")?.as_u64()? == 0
+    assert ej.field("updates")?.as_u64()? == 0
+    assert ej.field("hits")?.as_u64()? == 0
+    assert ej.field("misses")?.as_u64()? == 0
+    assert ej.field("strict_rejects")?.as_u64()? == 0
+    assert ej.field("fallback_hunts")?.as_u64()? == 0
+    assert ej.field("last_ms")?.as_u64()? == 0
+    let e_up = ej.field("upcoming")?
+    assert e_up.next_elem()? is .None
+
+    // Populated schedule with 5 turns (render_schedule caps upcoming at UPCOMING_MAX = 4).
+    let s = Schedule.new()
+    let entries: Vec<ScheduledTurn> = [
+        ScheduledTurn { turn: 500, key: schedule_test_key(21), stake: 11_000_000 },
+        ScheduledTurn { turn: 501, key: schedule_test_key(22), stake: 22_000_000 },
+        ScheduledTurn { turn: 502, key: schedule_test_key(23), stake: 33_000_000 },
+        ScheduledTurn { turn: 503, key: schedule_test_key(24), stake: 44_000_000 },
+        ScheduledTurn { turn: 504, key: schedule_test_key(25), stake: 55_000_000 },
+    ]
+    assert s.apply_bsch(valid_bsch_frame(0x01, 830, entries), after(7777))
+    s.hits = 120
+    s.misses = 4
+    s.strict_rejects = 2
+    s.fallback_hunts = 3
+
+    // Verify GET /schedule JSON.
+    let sj = std.json.Cursor.new(render_schedule(s, 500))
+    assert sj.field("epoch")?.as_u64()? == 830
+    assert sj.field("strict")?.as_bool()?
+    assert sj.field("turns")?.as_u64()? == 5
+    assert sj.field("updates")?.as_u64()? == 1
+    assert sj.field("hits")?.as_u64()? == 120
+    assert sj.field("misses")?.as_u64()? == 4
+    assert sj.field("strict_rejects")?.as_u64()? == 2
+    assert sj.field("fallback_hunts")?.as_u64()? == 3
+    assert sj.field("last_ms")?.as_u64()? == after(7777).ms
+
+    let up = sj.field("upcoming")?
+    let seen: u64 = 0
+    while up.next_elem()? is .Some(item) {
+        let want = entries[seen]
+        assert item.field("turn")?.as_u64()? == want.turn
+        assert item.field("slot")?.as_u64()? == want.turn * 4
+        assert item.field("leader")?.as_str()? == base58(want.key)
+        assert item.field("stake")?.as_u64()? == want.stake
+        seen += 1
+    }
+    assert seen == UPCOMING_MAX
+
+    // Verify POST /internal/schedule ack JSON for both strict=true and strict=false.
+    let ack = std.json.Cursor.new(render_schedule_ack(s))
+    assert ack.field("ok")?.as_bool()?
+    assert ack.field("epoch")?.as_u64()? == 830
+    assert ack.field("turns")?.as_u64()? == 5
+    assert ack.field("strict")?.as_bool()?
+    assert ack.field("updates")?.as_u64()? == 1
+
+    // Verify push_prophet comma-prefixed JSON object inside /live envelope.
+    let live = std.bytes.Bytes.new()
+    live.push_str("{\"slot\":2000")
+    push_prophet(mut live, s, 19, 17, 6, 3)
+    live.push_byte('}')
+    let lj = std.json.Cursor.new(live.view_of())
+    let p = lj.field("prophet")?
+    assert p.field("epoch")?.as_u64()? == 830
+    assert p.field("turns")?.as_u64()? == 5
+    assert p.field("strict")?.as_bool()?
+    assert p.field("updates")?.as_u64()? == 1
+    assert p.field("hits")?.as_u64()? == 120
+    assert p.field("misses")?.as_u64()? == 4
+    assert p.field("strict_rejects")?.as_u64()? == 2
+    assert p.field("fallback_hunts")?.as_u64()? == 3
+    assert p.field("prewarmed")?.as_u64()? == 19
+    assert p.field("prewarm_hits")?.as_u64()? == 17
+    assert p.field("forward_fanouts")?.as_u64()? == 6
+    assert p.field("upcoming_warm")?.as_u64()? == 3
+    assert p.field("last_ms")?.as_u64()? == after(7777).ms
+
+    // Non-strict update flips "strict" to false across ack and prophet JSON, and saturates huge turn*4 safely.
+    let huge = ScheduledTurn { turn: std.u64.MAX, key: schedule_test_key(99), stake: 1 }
+    assert s.apply_bsch(valid_bsch_frame(0x00, 831, [huge]), after(9000))
+    let ack2 = std.json.Cursor.new(render_schedule_ack(s))
+    assert ack2.field("ok")?.as_bool()? && !ack2.field("strict")?.as_bool()? && ack2.field("updates")?.as_u64()? == 2
+    let huge_j = std.json.Cursor.new(render_schedule(s, std.u64.MAX))
+    assert !huge_j.field("strict")?.as_bool()?
+    assert huge_j.field("upcoming")?.index(0)?.field("slot")?.as_u64()? == std.u64.MAX
+}
