@@ -10,6 +10,7 @@ import { isTooMuch } from "@/lib/pace";
 import { refuse } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 /** What the two accounts of a new pool have to hold to stay. Computed locally at 0 RPC. */
 function readRent() {

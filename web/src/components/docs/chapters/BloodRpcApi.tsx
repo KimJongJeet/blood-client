@@ -106,9 +106,10 @@ const WS_PROGRAM_SUB_NOTIF = `{
 
 const QUICKSTART_TS = `import { Connection, PublicKey } from "@solana/web3.js";
 
-const connection = new Connection("https://bloodclient.app/api/rpc", {
+// Direct single-hop Amsterdam Rust JSON-RPC 2.0 (state/src/rpc.rs) behind Caddy HTTP/3 + HTTP/2 TLS
+const connection = new Connection("https://rpc.bloodclient.app", {
   commitment: "confirmed",
-  wsEndpoint: "wss://node.bloodclient.app/ws",
+  wsEndpoint: "wss://rpc.bloodclient.app",
 });
 
 // Zero-RPC chain head, blockhash, and cold-account balance reads
@@ -121,7 +122,7 @@ const [slot, latestBlockhash, lamports] = await Promise.all([
 
 console.log({ slot, blockhash: latestBlockhash.blockhash, lamports });
 
-// Native Geyser WebSocket stream on wss://node.bloodclient.app/ws
+// Native Geyser WebSocket stream on wss://rpc.bloodclient.app
 const subId = connection.onAccountChange(
   wallet,
   (accountInfo, ctx) => {
@@ -133,8 +134,8 @@ const subId = connection.onAccountChange(
 // Clean teardown sends accountUnsubscribe
 await connection.removeAccountChangeListener(subId);`;
 
-const QUICKSTART_CURL = `# JSON-RPC 2.0 batch (up to 10 calls) with response header verification
-curl -i -sS -X POST https://bloodclient.app/api/rpc \\
+const QUICKSTART_CURL = `# Direct single-hop JSON-RPC 2.0 batch (up to 10 calls) to Amsterdam bare metal
+curl -i -sS -X POST https://rpc.bloodclient.app \\
   -H "Content-Type: application/json" \\
   -d '[
     {
@@ -160,7 +161,7 @@ curl -i -sS -X POST https://bloodclient.app/api/rpc \\
 # Inspect the returned proof headers:
 #   X-Blood-Source: mixed          (blood-node + blood-svm)
 #   X-Blood-Rpc-Calls: 0           (zero third-party upstream calls)
-#   X-Blood-Latency-Ms: 4`;
+#   X-Blood-Latency-Ms: 0          (sub-millisecond Amsterdam Rust dispatch)`;
 
 export async function BloodRpcApi() {
   return (
@@ -177,36 +178,55 @@ export async function BloodRpcApi() {
 
         <P>
           Blood RPC exposes a drop-in Solana JSON-RPC 2.0, Metaplex/Helius DAS, Priority Fee Oracle, QUIC write-path,
-          and Jito Block Engine surface backed directly by Blood Node, Blood SVM, and Level 3 Blood State NVMe.
-          Every call executes local-first across those tiers and reports the exact execution tier and upstream RPC
-          counter in HTTP response headers.
+          and Jito Block Engine surface served directly from Amsterdam bare metal at{" "}
+          <C>https://rpc.bloodclient.app</C> and <C>wss://rpc.bloodclient.app</C>. Both endpoints terminate behind
+          Caddy HTTP/3 + HTTP/2 TLS and dispatch natively inside <C>blood-state</C> (<C>state/src/rpc.rs</C> and{" "}
+          <C>state/src/ws.rs</C>), eliminating the Vercel serverless proxy hop for sub-millisecond server-side RocksDB
+          NVMe and localhost Blood Node/SVM execution. Every response reports the exact serving tier and external RPC
+          counter in <C>X-Blood-Source</C>, <C>X-Blood-Rpc-Calls</C>, and <C>X-Blood-Latency-Ms</C>;{" "}
+          <C>https://bloodclient.app/api/rpc</C> (EU-pinned <C>fra1</C>) remains live as a backward-compatible alias.
         </P>
 
         <Table
           label="Public Blood RPC, WebSocket, and SSE endpoints"
           head={["Transport", "Endpoint", "Protocol & surface"]}
           named={[1, 2]}
-          widths="136px 235px minmax(0,1fr)"
+          widths="148px 245px minmax(0,1fr)"
           dense
           rows={[
             [
-              "HTTP JSON-RPC 2.0",
+              "Direct JSON-RPC 2.0",
+              <>
+                <span className="mr-1.5 text-[14px] text-white/60">POST</span>
+                <span className="text-[14px]"><C>https://rpc.bloodclient.app</C></span>
+              </>,
+              <>
+                Primary single-hop Rust JSON-RPC 2.0 endpoint inside <C>blood-state</C> (<C>state/src/rpc.rs</C>)
+                behind Caddy HTTP/3 + HTTP/2 TLS on Amsterdam bare metal. Eliminates the Vercel serverless proxy hop
+                for sub-millisecond RocksDB NVMe and localhost Blood Node/SVM dispatch across all 30 JSON-RPC 2.0, DAS,
+                Jito, and <C>blood_*</C> methods (single or batch 1..10), <C>GET /</C> capability manifest (
+                <C>blood-client-0.0.23</C>), and browser CORS.
+              </>,
+            ],
+            [
+              "Native Geyser WS",
+              <span className="text-[14px]"><C>wss://rpc.bloodclient.app</C></span>,
+              <>
+                Direct RFC 6455 WebSocket stream from <C>blood-state</C> (<C>state/src/ws.rs</C>) behind Amsterdam
+                Caddy TLS supporting all 6 Solana subscribe streams and their 6 unsubscribe counterparts (up to 16
+                calls per WS batch frame). Legacy <C>wss://node.bloodclient.app/ws</C> remains supported as an alias.
+              </>,
+            ],
+            [
+              "Compat HTTP Alias",
               <>
                 <span className="mr-1.5 text-[14px] text-white/60">POST</span>
                 <span className="text-[14px]"><C>https://bloodclient.app/api/rpc</C></span>
               </>,
               <>
-                All 30 JSON-RPC 2.0, DAS, Jito, and <C>blood_*</C> methods (single or batch 1..10).{" "}
-                <C>GET /api/rpc</C> returns the live capability manifest (<C>blood-client-0.0.23</C>). CORS enabled for
-                browser callers.
-              </>,
-            ],
-            [
-              "Native Geyser WS",
-              <span className="text-[14px]"><C>wss://node.bloodclient.app/ws</C></span>,
-              <>
-                Direct RFC 6455 WebSocket stream from <C>blood-state</C> supporting all 6 Solana subscribe streams and
-                their 6 unsubscribe counterparts (up to 16 calls per WS batch frame).
+                Backward-compatible apex-domain alias pinned to EU (<C>fra1</C>, <C>cdg1</C>, <C>lhr1</C>) serving the
+                same 30-method surface, <C>GET /api/rpc</C> capability manifest, and proof headers for existing
+                integrations.
               </>,
             ],
             [
@@ -247,7 +267,7 @@ export async function BloodRpcApi() {
             [
               <span className="text-[15px]"><C>X-Blood-Latency-Ms</C></span>,
               <>Non-negative integer (ms)</>,
-              "Server-side handler execution time in milliseconds measured from request entry to JSON response emission.",
+              "Server-side handler execution time in milliseconds measured from request entry to JSON response emission — sub-millisecond on direct Amsterdam state/src/rpc.rs RocksDB NVMe and localhost Blood Node/SVM hits with zero serverless proxy overhead.",
             ],
             [
               <span className="text-[15px]"><C>X-Blood-Jupiter-Calls</C></span>,
@@ -272,10 +292,10 @@ export async function BloodRpcApi() {
 
         <div className="card grid grid-cols-1 divide-y divide-white/10 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
           {[
-            ["Tier 1 · Blood Node", "RAM head, blockhash, QUIC"],
-            ["Tier 2 · Blood SVM", "sBPF sim, fees, ancestry"],
-            ["Tier 3 · Blood State", "1.25B accts, 771M SPL, WS"],
-            ["Proof Header", "X-Blood-Rpc-Calls: 0"],
+            ["Direct Edge · state/src/rpc.rs", "Amsterdam HTTP/3 + HTTP/2, 0 proxy hop"],
+            ["Tier 1–2 · Node & SVM", "Localhost head, blockhash, QUIC, sBPF"],
+            ["Tier 3 · Blood State NVMe", "1.25B accts, 771M SPL, Geyser WS"],
+            ["Proof Headers", "X-Blood-Rpc-Calls: 0 · X-Blood-Latency-Ms"],
           ].map(([tier, detail], i) => (
             <div key={tier} className="min-w-0 px-4 py-3.5">
               <p className={`font-mono text-[12px] font-semibold ${i === 3 ? "text-up" : "text-accent"}`}>{tier}</p>
@@ -301,11 +321,14 @@ export async function BloodRpcApi() {
 
       <Part id="methods">
         <P>
-          All 30 methods in <C>BLOOD_RPC_METHODS</C> are implemented in <C>web/src/lib/blood-rpc.ts</C> and dispatched
-          through a three-tier local hierarchy: Blood Node P2P + Blood SVM RAM first, Level 3 Blood State RocksDB NVMe
-          second, and a bounded 2,000-entry (10 s TTL) hybrid LRU cache third. Upstream RPC fallback is reached only
-          when a cold key, deep historical range, or upstream-only encoding cannot be satisfied locally, and cold
-          account reads dual-seed back into Blood SVM and Blood State NVMe automatically.
+          All 30 methods in <C>BLOOD_RPC_METHODS</C> are served natively in Rust by <C>blood-state</C> (
+          <C>state/src/rpc.rs</C>) on <C>https://rpc.bloodclient.app</C>, with full parity in{" "}
+          <C>web/src/lib/blood-rpc.ts</C> for the EU-pinned (<C>fra1</C>) <C>https://bloodclient.app/api/rpc</C>{" "}
+          backward-compatible alias. Each call dispatches local-first through a three-tier hierarchy: Blood Node P2P +
+          Blood SVM RAM over localhost first, in-process Level 3 Blood State RocksDB NVMe second, and a bounded
+          2,000-entry (10 s TTL) hybrid LRU cache third. Upstream RPC fallback is reached only when a cold key, deep
+          historical range, or upstream-only encoding cannot be satisfied locally, and cold account reads dual-seed
+          back into Blood SVM and Blood State NVMe automatically.
         </P>
 
         <GroupHeading>Chain &amp; Blockhash (7 methods)</GroupHeading>
@@ -672,24 +695,26 @@ export async function BloodRpcApi() {
         <P>
           The same oracle powers <C>getPriorityFeeEstimate</C>, <C>getRecentPrioritizationFees</C>,{" "}
           <C>blood_getPriorityFees</C>, and the REST companion endpoint{" "}
-          <C>GET https://bloodclient.app/api/fees[?account=&lt;pubkey&gt;]</C> (120 req/min).
+          <C>GET https://bloodclient.app/api/fees[?account=&lt;pubkey&gt;]</C> (EU-pinned <C>fra1</C>, 120 req/min).
         </P>
 
-        <Code code={FEE_ESTIMATE_REQ} file="POST https://bloodclient.app/api/rpc (request)" lang="json" />
-        <Code code={FEE_ESTIMATE_RES} file="200 OK · X-Blood-Source: blood-svm · X-Blood-Rpc-Calls: 0" lang="json" />
+        <Code code={FEE_ESTIMATE_REQ} file="POST https://rpc.bloodclient.app (request)" lang="json" />
+        <Code code={FEE_ESTIMATE_RES} file="200 OK · X-Blood-Source: blood-svm · X-Blood-Rpc-Calls: 0 · X-Blood-Latency-Ms: 0" lang="json" />
       </Part>
 
       <Part id="websocket">
         <P>
-          <C>wss://node.bloodclient.app/ws</C> is a native Rust WebSocket server in <C>state/src/ws.rs</C> backed by an
-          O(1)-indexed <C>SubscriptionHub</C> (<C>state/src/events.rs</C>) and the local RocksDB <C>StateDb</C>. Every
-          block indexed off the verified P2P shred stream fans out notifications directly in memory without polling
-          RPC. Clients can send single JSON-RPC 2.0 text frames or batch arrays of up to <C>16</C> requests per frame
-          (max frame size <C>64 KiB</C>; binary frames are rejected with <C>-32600</C>).
+          <C>wss://rpc.bloodclient.app</C> is a native Rust WebSocket server in <C>state/src/ws.rs</C> inside{" "}
+          <C>blood-state</C>, served behind Caddy TLS on Amsterdam bare metal alongside <C>state/src/rpc.rs</C> (legacy{" "}
+          <C>wss://node.bloodclient.app/ws</C> remains active as an alias). It is backed by an O(1)-indexed{" "}
+          <C>SubscriptionHub</C> (<C>state/src/events.rs</C>) and the local RocksDB <C>StateDb</C>. Every block indexed
+          off the verified P2P shred stream fans out notifications directly in memory without polling RPC. Clients can
+          send single JSON-RPC 2.0 text frames or batch arrays of up to <C>16</C> requests per frame (max frame size{" "}
+          <C>64 KiB</C>; binary frames are rejected with <C>-32600</C>).
         </P>
 
         <Table
-          label="Native Geyser WebSocket subscriptions on wss://node.bloodclient.app/ws"
+          label="Native Geyser WebSocket subscriptions on wss://rpc.bloodclient.app"
           head={["Subscribe / Unsubscribe", "Notification", "Filters & params", "Encoding & behavior"]}
           named={[1, 2, 3]}
           widths="180px 180px minmax(0,1.1fr) minmax(0,1.25fr)"
@@ -779,8 +804,8 @@ export async function BloodRpcApi() {
           ]}
         />
 
-        <Code code={WS_PROGRAM_SUB_REQ} file="wss://node.bloodclient.app/ws (subscribe)" lang="json" />
-        <Code code={WS_PROGRAM_SUB_NOTIF} file="wss://node.bloodclient.app/ws (programNotification)" lang="json" />
+        <Code code={WS_PROGRAM_SUB_REQ} file="wss://rpc.bloodclient.app (subscribe)" lang="json" />
+        <Code code={WS_PROGRAM_SUB_NOTIF} file="wss://rpc.bloodclient.app (programNotification)" lang="json" />
 
         <Callout look="rule" title="Heartbeat keepalive, capacity caps, and non-blocking backpressure">
           <C>state/src/ws.rs</C> sends an RFC 6455 <C>Ping</C> frame (<C>blood-ws</C>) every <C>20</C> seconds. Any
@@ -797,9 +822,10 @@ export async function BloodRpcApi() {
 
       <Part id="quickstart">
         <P>
-          Point any existing <C>@solana/web3.js</C> client at <C>https://bloodclient.app/api/rpc</C> with{" "}
-          <C>wsEndpoint: &quot;wss://node.bloodclient.app/ws&quot;</C> for a zero-code-change migration across both
-          HTTP reads and Geyser WebSocket streams.
+          Point any existing <C>@solana/web3.js</C> client at <C>https://rpc.bloodclient.app</C> with{" "}
+          <C>wsEndpoint: &quot;wss://rpc.bloodclient.app&quot;</C> for a zero-code-change migration to single-hop
+          Amsterdam HTTP/3 + HTTP/2 direct reads and native Geyser WebSocket streams (
+          <C>https://bloodclient.app/api/rpc</C> remains live as an EU-pinned <C>fra1</C> backward-compatible alias).
         </P>
 
         <Code code={QUICKSTART_TS} file="blood-connection.ts" lang="typescript" />

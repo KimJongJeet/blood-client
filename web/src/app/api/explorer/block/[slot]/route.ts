@@ -9,6 +9,7 @@ import { isTooMuch } from "@/lib/pace";
 import { refuse, rpc, shared } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const SLOT_RE = /^\d{1,12}$/;
 const MOST_REQUESTS = 120;

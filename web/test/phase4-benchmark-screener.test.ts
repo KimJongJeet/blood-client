@@ -425,7 +425,7 @@ test("runRpcBenchmark runs all 6 cases, parses Blood headers, and handles compet
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const body = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string };
 
-    if (url === "/api/rpc") {
+    if (url === "https://rpc.bloodclient.app" || url === "/api/rpc") {
       const resultByMethod: Record<string, unknown> = {
         getSlot: 350_000_000,
         getLatestBlockhash: { value: { blockhash: "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N" } },

@@ -4,6 +4,7 @@ import { readNode } from "@/lib/node";
 import { refuse, shared } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 /** Of all the coins the node hands out everybody gets this many: the newest, and of the older ones those with the most
  *  transactions lately and ever. */

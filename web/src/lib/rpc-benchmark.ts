@@ -112,7 +112,12 @@ export const BENCHMARK_CASES: readonly BenchmarkCase[] = [
   },
 ];
 
-const DEFAULT_BLOOD_ENDPOINT = "/api/rpc";
+export const DIRECT_BLOOD_RPC_ENDPOINT =
+  (typeof process !== "undefined" && process.env.NEXT_PUBLIC_RPC_URL?.trim()) ||
+  "https://rpc.bloodclient.app";
+export const FALLBACK_BLOOD_RPC_ENDPOINT = "/api/rpc";
+
+const DEFAULT_BLOOD_ENDPOINT = DIRECT_BLOOD_RPC_ENDPOINT;
 const CALL_TIMEOUT_MS = 8_000;
 const MAX_CUSTOM_URL_LEN = 260;
 const MAX_RPC_ERROR_LEN = 110;
@@ -324,7 +329,7 @@ export function formatBenchmarkProof(
   const safeCompetitor = sanitizeCompetitorLabel(competitorLabel);
   const summary = computeBenchmarkSummary(rows);
   const lines: string[] = [
-    `Blood RPC vs ${safeCompetitor} (Solana Mainnet)`,
+    `Blood RPC (rpc.bloodclient.app) vs ${safeCompetitor} (Solana Mainnet)`,
   ];
 
   if (rows.length === 0) {
@@ -369,7 +374,7 @@ export function formatBenchmarkProof(
     lines.push(`Summary: ${bloodSummary} vs ${compSummary}${speedupPart}`);
   }
 
-  lines.push("https://bloodclient.app/rpc");
+  lines.push("Endpoint: https://rpc.bloodclient.app | Live test: https://bloodclient.app/rpc");
   return lines.join("\n");
 }
 
@@ -785,7 +790,13 @@ export async function runRpcBenchmark(opts: {
   signal?: AbortSignal;
   onRow?: (row: BenchmarkRowResult, index: number, total: number) => void;
 }): Promise<BenchmarkRowResult[]> {
-  const bloodEndpoint = opts.bloodEndpoint ?? DEFAULT_BLOOD_ENDPOINT;
+  const customBloodEndpoint =
+    typeof opts.bloodEndpoint === "string" && opts.bloodEndpoint.trim().length > 0
+      ? opts.bloodEndpoint.trim()
+      : null;
+  let activeBloodEndpoint = customBloodEndpoint ?? DEFAULT_BLOOD_ENDPOINT;
+  const allowFallback =
+    customBloodEndpoint === null && activeBloodEndpoint !== FALLBACK_BLOOD_RPC_ENDPOINT;
   const total = BENCHMARK_CASES.length;
   const results: BenchmarkRowResult[] = [];
 
@@ -796,9 +807,9 @@ export async function runRpcBenchmark(opts: {
     const compMethod = item.competitorMethod ?? item.method;
     const compParams = item.competitorParams ?? item.bloodParams;
 
-    const [blood, competitor] = await Promise.all([
+    let [blood, competitor] = await Promise.all([
       executeRpcCall({
-        url: bloodEndpoint,
+        url: activeBloodEndpoint,
         method: item.method,
         params: item.bloodParams,
         requestId: i * 2 + 1,
@@ -816,6 +827,26 @@ export async function runRpcBenchmark(opts: {
     ]);
 
     if (opts.signal?.aborted) break;
+
+    if (
+      allowFallback &&
+      i === 0 &&
+      !blood.ok &&
+      blood.httpStatus === null &&
+      blood.error !== "Aborted" &&
+      !opts.signal?.aborted
+    ) {
+      activeBloodEndpoint = FALLBACK_BLOOD_RPC_ENDPOINT;
+      blood = await executeRpcCall({
+        url: activeBloodEndpoint,
+        method: item.method,
+        params: item.bloodParams,
+        requestId: i * 2 + 1,
+        isBlood: true,
+        outerSignal: opts.signal,
+      });
+      if (opts.signal?.aborted) break;
+    }
 
     const speedup =
       blood.ok && competitor.ok && blood.ms > 0

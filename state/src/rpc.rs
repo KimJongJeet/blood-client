@@ -1,0 +1,7150 @@
+//! Native single-hop Solana JSON-RPC 2.0 + DAS + Priority Fee + QUIC/Jito server.
+//!
+//! Runs directly inside `blood-state` on Amsterdam bare metal, eliminating the
+//! transatlantic double-hop so browsers and trading bots read local NVMe RocksDB
+//! state, in-process `ScheduleManager` / `JitoRelay`, and localhost Blood Node /
+//! Blood SVM with zero external RPC calls (`X-Blood-Rpc-Calls: 0`).
+
+use crate::db::StateDb;
+use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
+use crate::schedule::ScheduleManager;
+use crate::solana::parse_transaction;
+use crate::types::{
+    decode_pubkey, decode_signature, encode_pubkey, encode_signature, parse_token_account_meta,
+    StoredAccount, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022,
+    TOKEN_PROGRAM_TAG_SPL,
+};
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::Response;
+use base64::Engine as _;
+use futures_util::future::join_all;
+use reqwest::redirect::Policy;
+use reqwest::Client;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+use tracing::{debug, warn};
+
+const RPC_API_VERSION: &str = "2.2.0";
+const BLOOD_SOLANA_CORE_VERSION: &str = "blood-client-0.0.23";
+const RPC_PUBLIC_ENDPOINT: &str = "https://rpc.bloodclient.app";
+const WS_PUBLIC_ENDPOINT: &str = "wss://rpc.bloodclient.app";
+
+const MAX_BATCH_SIZE: usize = 10;
+const MAX_RPC_BODY_BYTES: usize = 262_144;
+const MAX_TX_BYTES: usize = 1_232;
+const MAX_ACCOUNTS_BATCH: usize = 100;
+const MAX_STATUSES_BATCH: usize = 256;
+const MAX_SIGS_LIMIT: usize = 1_000;
+const MAX_TOKENS_LIMIT: usize = 500;
+const MAX_BUNDLE_TXS: usize = 5;
+const MAX_BUNDLE_STATUS_IDS: usize = 5;
+const MAX_FEE_ACCOUNTS: usize = 128;
+const MAX_BASE58_ACCOUNT_LEN: usize = 128;
+const MAX_TRACKED_BUNDLES: usize = 1_000;
+const SPL_TOKEN_ACCOUNT_RENT_LAMPORTS: u64 = 2_039_280;
+const SPL_TOKEN_ACCOUNT_SPACE: usize = 165;
+
+const NODE_HTTP_TIMEOUT: Duration = Duration::from_millis(2_500);
+const NODE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
+const LIVE_CACHE_TTL: Duration = Duration::from_millis(250);
+const BLOCKHASH_CACHE_TTL: Duration = Duration::from_millis(250);
+const FEES_CACHE_TTL: Duration = Duration::from_millis(350);
+const EPOCH_CACHE_TTL: Duration = Duration::from_millis(500);
+
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const RATE_LIMIT_GENERAL_PER_MIN: usize = 600;
+const RATE_LIMIT_WRITE_PER_MIN: usize = 60;
+const RATE_LIMIT_MAX_ENTRIES: usize = 4_096;
+
+const ERR_PARSE_ERROR: i64 = -32700;
+const ERR_INVALID_REQUEST: i64 = -32600;
+const ERR_METHOD_NOT_FOUND: i64 = -32601;
+const ERR_INVALID_PARAMS: i64 = -32602;
+const ERR_INTERNAL_ERROR: i64 = -32603;
+const ERR_SERVER_ERROR: i64 = -32000;
+const ERR_SEND_ERROR: i64 = -32002;
+const ERR_RATE_LIMITED: i64 = -32005;
+
+const SUPPORTED_METHODS: &[&str] = &[
+    "getHealth",
+    "getVersion",
+    "getSlot",
+    "getBlockHeight",
+    "getEpochInfo",
+    "getLatestBlockhash",
+    "isBlockhashValid",
+    "getBalance",
+    "getAccountInfo",
+    "getMultipleAccounts",
+    "getTokenAccountsByOwner",
+    "getTokenAccountBalance",
+    "getTokenSupply",
+    "getSignaturesForAddress",
+    "getSignatureStatuses",
+    "getTransaction",
+    "getBlock",
+    "getPriorityFeeEstimate",
+    "getRecentPrioritizationFees",
+    "sendTransaction",
+    "simulateTransaction",
+    "sendBundle",
+    "sendJitoTransaction",
+    "simulateBundle",
+    "getBundleStatuses",
+    "getInflightBundleStatuses",
+    "getTipAccounts",
+    "getAsset",
+    "getAssetsByOwner",
+    "blood_getPriorityFees",
+    "blood_getSchedule",
+    "blood_getExplorerOverview",
+    "blood_getFundingAncestry",
+    "blood_getTerminalSpoofs",
+];
+
+const WS_SUBSCRIPTIONS: &[&str] = &[
+    "slotSubscribe",
+    "blockSubscribe",
+    "signatureSubscribe",
+    "accountSubscribe",
+    "logsSubscribe",
+    "programSubscribe",
+];
+
+// ---------------------------------------------------------------------------
+// Internal Cache, Rate Limiter, and Bundle Tracker
+// ---------------------------------------------------------------------------
+
+struct CachedJson {
+    value: Arc<Value>,
+    expires_at: Instant,
+}
+
+struct IpRateBucket {
+    general: VecDeque<Instant>,
+    write: VecDeque<Instant>,
+    last_seen: Instant,
+}
+
+struct RateLimiter {
+    entries: HashMap<String, IpRateBucket>,
+    window: Duration,
+    general_limit: usize,
+    write_limit: usize,
+    max_entries: usize,
+}
+
+impl RateLimiter {
+    fn new(general_limit: usize, write_limit: usize) -> Self {
+        Self {
+            entries: HashMap::with_capacity(256),
+            window: RATE_LIMIT_WINDOW,
+            general_limit,
+            write_limit,
+            max_entries: RATE_LIMIT_MAX_ENTRIES,
+        }
+    }
+
+    fn evict_if_full(&mut self, now: Instant) {
+        if self.entries.len() < self.max_entries {
+            return;
+        }
+        let window = self.window;
+        self.entries
+            .retain(|_, b| now.saturating_duration_since(b.last_seen) < window);
+
+        if self.entries.len() < self.max_entries {
+            return;
+        }
+
+        // Still at capacity with active IPs: evict the oldest 64 entries so memory stays strictly bounded.
+        let mut by_age: Vec<(Instant, String)> = self
+            .entries
+            .iter()
+            .map(|(k, v)| (v.last_seen, k.clone()))
+            .collect();
+        by_age.sort_unstable_by_key(|(ts, _)| *ts);
+        let to_remove = by_age.len().min(64.max(self.entries.len() - self.max_entries + 1));
+        for (_, key) in by_age.into_iter().take(to_remove) {
+            self.entries.remove(&key);
+        }
+    }
+
+    fn check_general(&mut self, ip: &str, now: Instant) -> bool {
+        if !self.entries.contains_key(ip) {
+            self.evict_if_full(now);
+        }
+        let window = self.window;
+        let bucket = self
+            .entries
+            .entry(ip.to_string())
+            .or_insert_with(|| IpRateBucket {
+                general: VecDeque::new(),
+                write: VecDeque::new(),
+                last_seen: now,
+            });
+        bucket.last_seen = now;
+        while let Some(&front) = bucket.general.front() {
+            if now.saturating_duration_since(front) >= window {
+                bucket.general.pop_front();
+            } else {
+                break;
+            }
+        }
+        if bucket.general.len() >= self.general_limit {
+            return false;
+        }
+        bucket.general.push_back(now);
+        true
+    }
+
+    fn check_write(&mut self, ip: &str, now: Instant) -> bool {
+        if !self.entries.contains_key(ip) {
+            self.evict_if_full(now);
+        }
+        let window = self.window;
+        let bucket = self
+            .entries
+            .entry(ip.to_string())
+            .or_insert_with(|| IpRateBucket {
+                general: VecDeque::new(),
+                write: VecDeque::new(),
+                last_seen: now,
+            });
+        bucket.last_seen = now;
+        while let Some(&front) = bucket.write.front() {
+            if now.saturating_duration_since(front) >= window {
+                bucket.write.pop_front();
+            } else {
+                break;
+            }
+        }
+        if bucket.write.len() >= self.write_limit {
+            return false;
+        }
+        bucket.write.push_back(now);
+        true
+    }
+}
+
+struct BundleTracker {
+    order: VecDeque<String>,
+    by_id: HashMap<String, Vec<String>>,
+}
+
+impl BundleTracker {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            by_id: HashMap::new(),
+        }
+    }
+
+    fn track(&mut self, bundle_id: &str, signatures: Vec<String>) {
+        if signatures.is_empty() {
+            return;
+        }
+        let key = bundle_id.to_ascii_lowercase();
+        if !self.by_id.contains_key(&key) {
+            while self.by_id.len() >= MAX_TRACKED_BUNDLES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.by_id.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.by_id.insert(key, signatures);
+    }
+
+    fn get(&self, bundle_id: &str) -> Option<Vec<String>> {
+        self.by_id.get(&bundle_id.to_ascii_lowercase()).cloned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public RpcEngine & Locked Axum Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Native single-hop JSON-RPC 2.0 execution engine backed by RocksDB NVMe,
+/// in-process `ScheduleManager` and `JitoRelay`, and localhost Blood Node / SVM.
+pub struct RpcEngine {
+    db: Arc<StateDb>,
+    jito: Arc<JitoRelay>,
+    schedule: Arc<ScheduleManager>,
+    node_url: String,
+    send_key: String,
+    client: Client,
+    live_cache: RwLock<Option<CachedJson>>,
+    blockhash_cache: RwLock<Option<CachedJson>>,
+    fees_cache: RwLock<Option<CachedJson>>,
+    epoch_cache: RwLock<Option<CachedJson>>,
+    rate_limiter: Mutex<RateLimiter>,
+    tracked_bundles: Mutex<BundleTracker>,
+}
+
+impl RpcEngine {
+    /// Creates a new `RpcEngine` wired to local NVMe `StateDb`, in-process `JitoRelay`,
+    /// in-process `ScheduleManager`, and localhost `node_url` (Blood Node + Blood SVM).
+    pub fn new(
+        db: Arc<StateDb>,
+        jito: Arc<JitoRelay>,
+        schedule: Arc<ScheduleManager>,
+        node_url: String,
+        send_key: String,
+    ) -> Self {
+        let client = Client::builder()
+            .connect_timeout(NODE_CONNECT_TIMEOUT)
+            .timeout(NODE_HTTP_TIMEOUT)
+            .redirect(Policy::none())
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(32)
+            .user_agent("blood-rpc-native/0.1")
+            .build()
+            .unwrap_or_else(|err| {
+                warn!(error = %err, "failed to configure pooled RpcEngine reqwest client; falling back to default");
+                Client::new()
+            });
+
+        Self {
+            db,
+            jito,
+            schedule,
+            node_url: node_url.trim().trim_end_matches('/').to_string(),
+            send_key: send_key.trim().to_string(),
+            client,
+            live_cache: RwLock::new(None),
+            blockhash_cache: RwLock::new(None),
+            fees_cache: RwLock::new(None),
+            epoch_cache: RwLock::new(None),
+            rate_limiter: Mutex::new(RateLimiter::new(
+                RATE_LIMIT_GENERAL_PER_MIN,
+                RATE_LIMIT_WRITE_PER_MIN,
+            )),
+            tracked_bundles: Mutex::new(BundleTracker::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_rate_limits(mut self, general_limit: usize, write_limit: usize) -> Self {
+        self.rate_limiter = Mutex::new(RateLimiter::new(general_limit, write_limit));
+        self
+    }
+
+    /// Serves the `GET` capability summary for `/`, `/rpc`, and `/state/rpc`.
+    pub async fn handle_get(&self) -> Response {
+        let started = Instant::now();
+        let body = json!({
+            "ok": true,
+            "service": "blood-rpc",
+            "endpoint": RPC_PUBLIC_ENDPOINT,
+            "websocket": WS_PUBLIC_ENDPOINT,
+            "zeroRpc": true,
+            "protocol": "JSON-RPC 2.0",
+            "version": BLOOD_SOLANA_CORE_VERSION,
+            "maxBatchSize": MAX_BATCH_SIZE,
+            "methods": SUPPORTED_METHODS,
+            "wsSubscriptions": WS_SUBSCRIPTIONS,
+        });
+        build_json_response(
+            StatusCode::OK,
+            &body,
+            "blood-state",
+            started,
+            "public, max-age=60",
+        )
+    }
+
+    /// Serves a single or batched JSON-RPC 2.0 `POST` request with per-IP rate limiting,
+    /// full CORS headers, and zero external RPC calls (`X-Blood-Rpc-Calls: 0`).
+    pub async fn handle_post(&self, headers: &HeaderMap, body: Bytes) -> Response {
+        let started = Instant::now();
+        let client_ip = extract_client_ip(headers);
+
+        let general_allowed = {
+            let mut rl = self
+                .rate_limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rl.check_general(&client_ip, started)
+        };
+        if !general_allowed {
+            return build_json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &make_rpc_error(
+                    Value::Null,
+                    ERR_RATE_LIMITED,
+                    "Rate limit exceeded. Slow down and retry.",
+                    None,
+                ),
+                "blood-state",
+                started,
+                "no-store",
+            );
+        }
+
+        if body.len() > MAX_RPC_BODY_BYTES {
+            return build_json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &make_rpc_error(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "Request body exceeds maximum allowed size",
+                    None,
+                ),
+                "blood-state",
+                started,
+                "no-store",
+            );
+        }
+
+        let parsed_json: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => {
+                return build_json_response(
+                    StatusCode::OK,
+                    &make_rpc_error(Value::Null, ERR_PARSE_ERROR, "Parse error", None),
+                    "blood-state",
+                    started,
+                    "no-store",
+                );
+            }
+        };
+
+        let envelope = match parse_rpc_envelope(parsed_json) {
+            Ok(env) => env,
+            Err(err_resp) => {
+                return build_json_response(
+                    StatusCode::OK,
+                    &err_resp,
+                    "blood-state",
+                    started,
+                    "no-store",
+                );
+            }
+        };
+
+        let has_tx_write = envelope.contains_method("sendTransaction");
+        let has_bundle_write = envelope.contains_method("sendBundle")
+            || envelope.contains_method("sendJitoTransaction");
+
+        if has_tx_write || has_bundle_write {
+            let write_allowed = {
+                let mut rl = self
+                    .rate_limiter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                rl.check_write(&client_ip, Instant::now())
+            };
+            if !write_allowed {
+                let (msg, src) = if has_bundle_write && !has_tx_write {
+                    ("Bundle submission rate limit exceeded.", "blood-jito")
+                } else {
+                    ("Transaction submission rate limit exceeded.", "blood-quic")
+                };
+                return build_json_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &make_rpc_error(Value::Null, ERR_RATE_LIMITED, msg, None),
+                    src,
+                    started,
+                    "no-store",
+                );
+            }
+        }
+
+        if envelope.batch {
+            let outcomes = join_all(envelope.items.into_iter().map(|item| self.dispatch_item(item)))
+                .await;
+            let sources: Vec<&'static str> = outcomes.iter().map(|o| o.source).collect();
+            let merged_source = merge_sources(&sources);
+            let responses: Vec<Value> = outcomes.into_iter().map(|o| o.response).collect();
+            build_json_response(
+                StatusCode::OK,
+                &Value::Array(responses),
+                merged_source,
+                started,
+                "no-store",
+            )
+        } else {
+            let item = envelope.items.into_iter().next().unwrap_or_else(|| {
+                ParsedItem::Invalid(make_rpc_error(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "Invalid Request",
+                    None,
+                ))
+            });
+            let outcome = self.dispatch_item(item).await;
+            build_json_response(
+                StatusCode::OK,
+                &outcome.response,
+                outcome.source,
+                started,
+                "no-store",
+            )
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Localhost Cached & Uncached Node / SVM Fetchers (Zero External RPC)
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    fn head_slot_local(&self) -> u64 {
+        self.db.indexed_slot().max(self.db.snapshot_slot())
+    }
+
+    async fn get_cached_json(
+        &self,
+        cache: &RwLock<Option<CachedJson>>,
+        path: &str,
+        ttl: Duration,
+        with_send_key: bool,
+    ) -> Option<Arc<Value>> {
+        let now = Instant::now();
+        {
+            let guard = cache.read().await;
+            if let Some(entry) = guard.as_ref() {
+                if entry.expires_at > now {
+                    return Some(Arc::clone(&entry.value));
+                }
+            }
+        }
+
+        let fetched = self.fetch_node_json(path, with_send_key).await?;
+        let arc = Arc::new(fetched);
+        {
+            let mut guard = cache.write().await;
+            *guard = Some(CachedJson {
+                value: Arc::clone(&arc),
+                expires_at: Instant::now() + ttl,
+            });
+        }
+        Some(arc)
+    }
+
+    async fn fetch_node_json(&self, path: &str, with_send_key: bool) -> Option<Value> {
+        if self.node_url.is_empty() {
+            return None;
+        }
+        let url = format!("{}{}", self.node_url, path);
+        let mut req = self.client.get(&url);
+        if with_send_key && !self.send_key.is_empty() {
+            req = req.header("x-send-key", self.send_key.as_str());
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                debug!(path, error = %err, "localhost node GET failed");
+                return None;
+            }
+        };
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    }
+
+    async fn post_node_json(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        with_send_key: bool,
+    ) -> Option<Value> {
+        if self.node_url.is_empty() {
+            return None;
+        }
+        let url = format!("{}{}", self.node_url, path);
+        let mut req = self
+            .client
+            .post(&url)
+            .header("content-type", content_type)
+            .body(body);
+        if with_send_key && !self.send_key.is_empty() {
+            req = req.header("x-send-key", self.send_key.as_str());
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                debug!(path, error = %err, "localhost node POST failed");
+                return None;
+            }
+        };
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    }
+
+    async fn post_node_ok(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        with_send_key: bool,
+    ) -> bool {
+        if self.node_url.is_empty() {
+            return false;
+        }
+        let url = format!("{}{}", self.node_url, path);
+        let mut req = self
+            .client
+            .post(&url)
+            .header("content-type", content_type)
+            .body(body);
+        if with_send_key && !self.send_key.is_empty() {
+            req = req.header("x-send-key", self.send_key.as_str());
+        }
+        match req.send().await {
+            Ok(resp) => resp.status().is_success(),
+            Err(err) => {
+                debug!(path, error = %err, "localhost node POST ok-check failed");
+                false
+            }
+        }
+    }
+
+    async fn cached_live(&self) -> Option<Arc<Value>> {
+        self.get_cached_json(&self.live_cache, "/live", LIVE_CACHE_TTL, false)
+            .await
+    }
+
+    async fn cached_blockhash(&self) -> Option<Arc<Value>> {
+        self.get_cached_json(
+            &self.blockhash_cache,
+            "/blockhash",
+            BLOCKHASH_CACHE_TTL,
+            true,
+        )
+        .await
+    }
+
+    async fn cached_fees(&self) -> Option<Arc<Value>> {
+        self.get_cached_json(&self.fees_cache, "/market/rpc/fees", FEES_CACHE_TTL, false)
+            .await
+    }
+
+    async fn cached_epoch(&self) -> Option<Arc<Value>> {
+        self.get_cached_json(
+            &self.epoch_cache,
+            "/market/rpc/epoch",
+            EPOCH_CACHE_TTL,
+            false,
+        )
+        .await
+    }
+
+    async fn current_slot(&self) -> u64 {
+        let local = self.head_slot_local();
+        if let Some(live) = self.cached_live().await {
+            if let Some(slot) = parse_live_slot(&live) {
+                return slot.max(local);
+            }
+        }
+        local
+    }
+
+    /// Hydrates missing/stale accounts from in-process RocksDB NVMe directly into localhost Blood SVM
+    /// via binary `POST /market/rpc/seed` (0 external RPC). Returns `true` if all requested keys
+    /// were resolved and seeded successfully.
+    async fn hydrate_svm_from_nvme(&self, needed_keys: &[String], hint_slot: u64) -> bool {
+        if needed_keys.is_empty() || needed_keys.len() > MAX_ACCOUNTS_BATCH {
+            return false;
+        }
+        let mut decoded_keys = Vec::with_capacity(needed_keys.len());
+        for k in needed_keys {
+            let Some(pk) = decode_pubkey(k) else {
+                return false;
+            };
+            decoded_keys.push(pk);
+        }
+
+        let db = Arc::clone(&self.db);
+        let batch_res = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            let snap_ready = db.is_snapshot_ready();
+            let accounts = db.get_accounts_batch(&decoded_keys)?;
+            Ok::<_, anyhow::Error>((head, snap_ready, decoded_keys, accounts))
+        })
+        .await;
+
+        let Ok(Ok((head, snap_ready, keys, accounts))) = batch_res else {
+            return false;
+        };
+
+        let mut seed_records: Vec<([u8; 32], Option<StoredAccount>)> =
+            Vec::with_capacity(keys.len());
+        let mut seed_slot = head.max(hint_slot);
+
+        for (pk, maybe_acct) in keys.into_iter().zip(accounts.into_iter()) {
+            match maybe_acct {
+                Some(acct) if acct.sure && !acct.stale => {
+                    seed_slot = seed_slot.max(acct.slot);
+                    if acct.lamports == 0 {
+                        seed_records.push((pk, None));
+                    } else {
+                        seed_records.push((pk, Some(acct)));
+                    }
+                }
+                None if snap_ready => {
+                    seed_records.push((pk, None));
+                }
+                _ => {
+                    return false;
+                }
+            }
+        }
+
+        if seed_slot == 0 {
+            seed_slot = self.current_slot().await;
+        }
+        let payload = encode_binary_seed_batch(seed_slot, &seed_records);
+        if payload.len() <= 10 {
+            return false;
+        }
+        self.post_node_ok(
+            "/market/rpc/seed",
+            "application/octet-stream",
+            payload,
+            true,
+        )
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // Core JSON-RPC 2.0 Method Dispatch
+    // -----------------------------------------------------------------------
+
+    async fn dispatch_item(&self, item: ParsedItem) -> DispatchOutcome {
+        match item {
+            ParsedItem::Invalid(err_resp) => DispatchOutcome {
+                response: err_resp,
+                source: "blood-state",
+            },
+            ParsedItem::Valid(req) => self.dispatch_single(req).await,
+        }
+    }
+
+    async fn dispatch_single(&self, req: RpcRequest) -> DispatchOutcome {
+        let RpcRequest { id, method, params } = req;
+        match method.as_str() {
+            "getHealth" => DispatchOutcome {
+                response: make_rpc_result(id, json!("ok")),
+                source: "blood-node",
+            },
+            "getVersion" => DispatchOutcome {
+                response: make_rpc_result(
+                    id,
+                    json!({
+                        "solana-core": BLOOD_SOLANA_CORE_VERSION,
+                        "feature-set": 0,
+                        "blood-svm": true,
+                    }),
+                ),
+                source: "blood-node",
+            },
+            "getSlot" => self.rpc_get_slot(id, &params).await,
+            "getBlockHeight" => self.rpc_get_block_height(id, &params).await,
+            "getEpochInfo" => self.rpc_get_epoch_info(id, &params).await,
+            "getLatestBlockhash" => self.rpc_get_latest_blockhash(id, &params).await,
+            "isBlockhashValid" => self.rpc_is_blockhash_valid(id, &params).await,
+            "getBalance" => self.rpc_get_balance(id, &params).await,
+            "getAccountInfo" => self.rpc_get_account_info(id, &params).await,
+            "getMultipleAccounts" => self.rpc_get_multiple_accounts(id, &params).await,
+            "getTokenAccountsByOwner" => self.rpc_get_token_accounts_by_owner(id, &params).await,
+            "getTokenAccountBalance" => self.rpc_get_token_account_balance(id, &params).await,
+            "getTokenSupply" => self.rpc_get_token_supply(id, &params).await,
+            "getSignaturesForAddress" => self.rpc_get_signatures_for_address(id, &params).await,
+            "getSignatureStatuses" => self.rpc_get_signature_statuses(id, &params).await,
+            "getTransaction" => self.rpc_get_transaction(id, &params).await,
+            "getBlock" => self.rpc_get_block(id, &params).await,
+            "getPriorityFeeEstimate" => self.rpc_get_priority_fee_estimate(id, &params).await,
+            "getRecentPrioritizationFees" => {
+                self.rpc_get_recent_prioritization_fees(id, &params).await
+            }
+            "blood_getPriorityFees" => self.rpc_blood_get_priority_fees(id, &params).await,
+            "sendTransaction" => self.rpc_send_transaction(id, &params).await,
+            "simulateTransaction" => self.rpc_simulate_transaction(id, &params).await,
+            "sendBundle" => self.rpc_send_bundle(id, &params).await,
+            "sendJitoTransaction" => self.rpc_send_jito_transaction(id, &params).await,
+            "simulateBundle" => self.rpc_simulate_bundle(id, &params).await,
+            "getBundleStatuses" => self.rpc_get_bundle_statuses(id, &params).await,
+            "getInflightBundleStatuses" => {
+                self.rpc_get_inflight_bundle_statuses(id, &params).await
+            }
+            "getTipAccounts" => {
+                if let Some(arr) = params.as_array() {
+                    if !arr.is_empty() {
+                        return DispatchOutcome {
+                            response: make_rpc_error(
+                                id,
+                                ERR_INVALID_PARAMS,
+                                "getTipAccounts does not accept parameters",
+                                None,
+                            ),
+                            source: "blood-jito",
+                        };
+                    }
+                } else if !params.is_null() {
+                    return DispatchOutcome {
+                        response: make_rpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "getTipAccounts does not accept parameters",
+                            None,
+                        ),
+                        source: "blood-jito",
+                    };
+                }
+                DispatchOutcome {
+                    response: make_rpc_result(id, json!(JITO_TIP_ACCOUNTS)),
+                    source: "blood-jito",
+                }
+            }
+            "getAsset" => self.rpc_get_asset(id, &params).await,
+            "getAssetsByOwner" => self.rpc_get_assets_by_owner(id, &params).await,
+            "blood_getSchedule" => match serde_json::to_value(self.schedule.status()) {
+                Ok(val) => DispatchOutcome {
+                    response: make_rpc_result(id, val),
+                    source: "blood-state",
+                },
+                Err(err) => DispatchOutcome {
+                    response: make_rpc_error(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("failed to serialize schedule status: {err}"),
+                        None,
+                    ),
+                    source: "blood-state",
+                },
+            },
+            "blood_getExplorerOverview" => {
+                self.rpc_blood_get_explorer_overview(id).await
+            }
+            "blood_getFundingAncestry" => {
+                self.rpc_blood_get_funding_ancestry(id, &params).await
+            }
+            "blood_getTerminalSpoofs" => {
+                self.rpc_blood_get_terminal_spoofs(id, &params).await
+            }
+            _ => DispatchOutcome {
+                response: make_rpc_error(
+                    id,
+                    ERR_METHOD_NOT_FOUND,
+                    &format!("Method not found: {method}"),
+                    None,
+                ),
+                source: "blood-state",
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Hot-Path Cached Node & Epoch Methods
+    // -----------------------------------------------------------------------
+
+    async fn rpc_get_slot(&self, id: Value, params: &Value) -> DispatchOutcome {
+        if let Err(msg) = validate_optional_config_arg(params, 0) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-node");
+        }
+        if let Some(live) = self.cached_live().await {
+            if let Some(slot) = parse_live_slot(&live) {
+                return ok_outcome(id, json!(slot), "blood-node");
+            }
+        }
+        let local = self.head_slot_local();
+        if local > 0 {
+            return ok_outcome(id, json!(local), "blood-state");
+        }
+        err_outcome(id, ERR_SERVER_ERROR, "Live slot unavailable", "blood-node")
+    }
+
+    async fn rpc_get_block_height(&self, id: Value, params: &Value) -> DispatchOutcome {
+        if let Err(msg) = validate_optional_config_arg(params, 0) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-svm");
+        }
+        if let Some(epoch) = self.cached_epoch().await {
+            if epoch.get("anchored").and_then(Value::as_bool) == Some(true) {
+                if let Some(bh) = json_u64_any(&epoch, &["blockHeight", "block_height"]) {
+                    return ok_outcome(id, json!(bh), "blood-svm");
+                }
+            }
+        }
+        if let Some(live) = self.cached_live().await {
+            if let Some(bh) = parse_live_block_height(&live) {
+                return ok_outcome(id, json!(bh), "blood-node");
+            }
+        }
+        let local = self.head_slot_local();
+        if local > 0 {
+            return ok_outcome(id, json!(local), "blood-state");
+        }
+        err_outcome(
+            id,
+            ERR_SERVER_ERROR,
+            "Block height unavailable",
+            "blood-node",
+        )
+    }
+
+    async fn rpc_get_epoch_info(&self, id: Value, params: &Value) -> DispatchOutcome {
+        if let Err(msg) = validate_optional_config_arg(params, 0) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-svm");
+        }
+        if let Some(epoch) = self.cached_epoch().await {
+            if epoch.get("anchored").and_then(Value::as_bool) == Some(true) {
+                if let (Some(slot), Some(block_height), Some(ep), Some(slot_index)) = (
+                    json_u64_any(&epoch, &["slot", "absoluteSlot"]),
+                    json_u64_any(&epoch, &["blockHeight", "block_height"]),
+                    json_u64_any(&epoch, &["epoch"]),
+                    json_u64_any(&epoch, &["slotIndex", "slot_index"]),
+                ) {
+                    let slots_in_epoch =
+                        json_u64_any(&epoch, &["slotsInEpoch", "slots_in_epoch"])
+                            .filter(|&v| v > 0)
+                            .unwrap_or(432_000);
+                    let tx_count =
+                        json_u64_any(&epoch, &["transactionCount", "transaction_count"]);
+                    return ok_outcome(
+                        id,
+                        json!({
+                            "absoluteSlot": slot,
+                            "blockHeight": block_height,
+                            "epoch": ep,
+                            "slotIndex": slot_index,
+                            "slotsInEpoch": slots_in_epoch,
+                            "transactionCount": tx_count,
+                        }),
+                        "blood-svm",
+                    );
+                }
+            }
+        }
+
+        let (live_slot, live_height) = match self.cached_live().await {
+            Some(live) => (parse_live_slot(&live), parse_live_block_height(&live)),
+            None => (None, None),
+        };
+        let local = self.head_slot_local();
+        let (slot, source) = match live_slot {
+            Some(s) => (s, "blood-node"),
+            None if local > 0 => (local, "blood-state"),
+            None => {
+                return err_outcome(
+                    id,
+                    ERR_SERVER_ERROR,
+                    "Epoch info unavailable",
+                    "blood-node",
+                );
+            }
+        };
+        let es = self.schedule.epoch_schedule();
+        let ep = es.get_epoch(slot);
+        let slot_index = es.get_slot_index_in_epoch(slot);
+        let slots_in_epoch = es.get_slots_in_epoch(ep);
+        let block_height = live_height.unwrap_or(slot);
+
+        ok_outcome(
+            id,
+            json!({
+                "absoluteSlot": slot,
+                "blockHeight": block_height,
+                "epoch": ep,
+                "slotIndex": slot_index,
+                "slotsInEpoch": slots_in_epoch,
+                "transactionCount": Value::Null,
+            }),
+            source,
+        )
+    }
+
+    async fn rpc_get_latest_blockhash(&self, id: Value, params: &Value) -> DispatchOutcome {
+        if let Err(msg) = validate_optional_config_arg(params, 0) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-node");
+        }
+        let (bh_opt, epoch_opt) = tokio::join!(self.cached_blockhash(), self.cached_epoch());
+        let Some(bh) = bh_opt else {
+            return err_outcome(
+                id,
+                ERR_SERVER_ERROR,
+                "Latest blockhash unavailable",
+                "blood-node",
+            );
+        };
+        let Some(blockhash) = bh
+            .get("blockhash")
+            .and_then(Value::as_str)
+            .filter(|s| decode_pubkey(s).is_some())
+        else {
+            return err_outcome(
+                id,
+                ERR_SERVER_ERROR,
+                "Invalid blockhash payload from local node",
+                "blood-node",
+            );
+        };
+        let slot = json_u64_any(&bh, &["slot"]).unwrap_or_else(|| self.head_slot_local());
+        let left = json_u64_any(&bh, &["left"]).unwrap_or(150);
+        let fallback_last_valid = json_u64_any(
+            &bh,
+            &["valid_until_slot", "validUntilSlot", "lastValidBlockHeight"],
+        )
+        .unwrap_or_else(|| slot.saturating_add(left));
+
+        let last_valid_block_height = epoch_opt
+            .as_deref()
+            .filter(|ep| ep.get("anchored").and_then(Value::as_bool) == Some(true))
+            .and_then(|ep| json_u64_any(ep, &["blockHeight", "block_height"]))
+            .map(|h| h.saturating_add(left))
+            .unwrap_or(fallback_last_valid);
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": slot,
+                },
+                "value": {
+                    "blockhash": blockhash,
+                    "lastValidBlockHeight": last_valid_block_height,
+                }
+            }),
+            "blood-node",
+        )
+    }
+
+    async fn rpc_is_blockhash_valid(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(hash) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid blockhash parameter", "blood-node");
+        };
+        if decode_pubkey(hash).is_none() {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid blockhash parameter", "blood-node");
+        }
+        if let Err(msg) = validate_optional_config_arg(params, 1) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-node");
+        }
+
+        let Some(raw) = self
+            .fetch_node_json(&format!("/blockhash/{hash}"), true)
+            .await
+        else {
+            return err_outcome(
+                id,
+                ERR_SERVER_ERROR,
+                "Blockhash validity check unavailable",
+                "blood-node",
+            );
+        };
+        let Some(valid) = raw.get("valid").and_then(Value::as_bool) else {
+            return err_outcome(
+                id,
+                ERR_SERVER_ERROR,
+                "Invalid blockhash validity response from local node",
+                "blood-node",
+            );
+        };
+        let slot = match json_u64_any(&raw, &["slot"]).filter(|&s| s > 0) {
+            Some(s) => s,
+            None => self.current_slot().await,
+        };
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": slot,
+                },
+                "value": valid,
+            }),
+            "blood-node",
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Direct In-Process RocksDB NVMe Account, Token, Block & Tx Methods
+    // -----------------------------------------------------------------------
+
+    async fn rpc_get_balance(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(pubkey_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
+        };
+        let Some(key) = decode_pubkey(pubkey_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
+        };
+        if let Err(msg) = validate_optional_config_arg(params, 1) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+        }
+
+        let db = Arc::clone(&self.db);
+        let lookup = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            let snap_ready = db.is_snapshot_ready();
+            let acct = db.get_account(&key)?;
+            Ok::<_, anyhow::Error>((head, snap_ready, acct))
+        })
+        .await;
+
+        let (head, snap_ready, stored) = match lookup {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        };
+
+        if let Some(ref acct) = stored {
+            if acct.sure && !acct.stale {
+                return ok_outcome(
+                    id,
+                    json!({
+                        "context": {
+                            "apiVersion": RPC_API_VERSION,
+                            "slot": head.max(acct.slot),
+                        },
+                        "value": acct.lamports,
+                    }),
+                    "blood-state",
+                );
+            }
+        } else if snap_ready {
+            return ok_outcome(
+                id,
+                json!({
+                    "context": {
+                        "apiVersion": RPC_API_VERSION,
+                        "slot": head,
+                    },
+                    "value": 0,
+                }),
+                "blood-state",
+            );
+        }
+
+        // Snapshot not ready or account marked stale: check localhost Blood SVM RAM.
+        if let Some(svm) = self
+            .fetch_node_json(&format!("/market/rpc/balance/{pubkey_str}"), false)
+            .await
+        {
+            if svm.get("known").and_then(Value::as_bool) == Some(true)
+                && svm.get("sure").and_then(Value::as_bool) == Some(true)
+                && svm.get("stale").and_then(Value::as_bool) != Some(true)
+            {
+                let slot = json_u64_any(&svm, &["slot"]).unwrap_or(head);
+                let lamports = json_u64_any(&svm, &["lamports"]).unwrap_or(0);
+                return ok_outcome(
+                    id,
+                    json!({
+                        "context": {
+                            "apiVersion": RPC_API_VERSION,
+                            "slot": slot.max(head),
+                        },
+                        "value": lamports,
+                    }),
+                    "blood-svm",
+                );
+            }
+        }
+
+        let (slot, lamports) = match stored {
+            Some(acct) => (head.max(acct.slot), acct.lamports),
+            None => (self.current_slot().await, 0),
+        };
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": slot,
+                },
+                "value": lamports,
+            }),
+            "blood-state",
+        )
+    }
+
+    async fn rpc_get_account_info(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(pubkey_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
+        };
+        let Some(key) = decode_pubkey(pubkey_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
+        };
+        let (encoding, data_slice) = match parse_account_config(param_arr_get(params, 1)) {
+            Ok(cfg) => cfg,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+
+        let db = Arc::clone(&self.db);
+        let lookup = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            let snap_ready = db.is_snapshot_ready();
+            let acct = db.get_account(&key)?;
+            let mut mint_decimals = HashMap::new();
+            if encoding == AccountEncoding::JsonParsed {
+                if let Some(ref a) = acct {
+                    if a.lamports > 0 {
+                        if let Some((mint_pk, _, _, _)) =
+                            parse_token_account_meta(&a.owner, &a.data)
+                        {
+                            if let Some(mint_acct) = db.get_account(&mint_pk)? {
+                                if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
+                                    mint_decimals.insert(mint_pk, dec);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>((head, snap_ready, acct, mint_decimals))
+        })
+        .await;
+
+        let (head, snap_ready, mut stored, mut mint_decimals) = match lookup {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        };
+
+        let mut source = "blood-state";
+        let mut eff_slot = head;
+
+        let needs_svm = match &stored {
+            Some(a) => !a.sure || a.stale,
+            None => !snap_ready,
+        };
+
+        if needs_svm {
+            if let Some(svm) = self
+                .fetch_node_json(&format!("/market/rpc/account/{pubkey_str}"), false)
+                .await
+            {
+                if let Some((svm_slot, svm_acct)) = parse_svm_account_response(&svm, head) {
+                    eff_slot = eff_slot.max(svm_slot);
+                    source = "blood-svm";
+                    if encoding == AccountEncoding::JsonParsed {
+                        if let Some(ref a) = svm_acct {
+                            if let Some((mint_pk, _, _, _)) =
+                                parse_token_account_meta(&a.owner, &a.data)
+                            {
+                                if !mint_decimals.contains_key(&mint_pk) {
+                                    let db_m = Arc::clone(&self.db);
+                                    if let Ok(Ok(Some(mint_acct))) =
+                                        tokio::task::spawn_blocking(move || db_m.get_account(&mint_pk))
+                                            .await
+                                    {
+                                        if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
+                                            mint_decimals.insert(mint_pk, dec);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    stored = svm_acct;
+                }
+            }
+        }
+
+        let value = match stored {
+            Some(acct) if acct.lamports > 0 => {
+                eff_slot = eff_slot.max(acct.slot);
+                match encode_account_value(&acct, encoding, data_slice, &mint_decimals) {
+                    Ok(v) => v,
+                    Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, source),
+                }
+            }
+            Some(acct) => {
+                eff_slot = eff_slot.max(acct.slot);
+                Value::Null
+            }
+            None => Value::Null,
+        };
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": eff_slot,
+                },
+                "value": value,
+            }),
+            source,
+        )
+    }
+
+    async fn rpc_get_multiple_accounts(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(raw_keys) = param_arr_get(params, 0).and_then(Value::as_array) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "params[0] must be an array of up to 100 Solana addresses",
+                "blood-state",
+            );
+        };
+        if raw_keys.len() > MAX_ACCOUNTS_BATCH {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "params[0] must contain at most 100 Solana addresses",
+                "blood-state",
+            );
+        }
+        let mut keys = Vec::with_capacity(raw_keys.len());
+        let mut key_strs = Vec::with_capacity(raw_keys.len());
+        for item in raw_keys {
+            let Some(s) = item.as_str() else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid Solana address in list",
+                    "blood-state",
+                );
+            };
+            let Some(pk) = decode_pubkey(s) else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid Solana address in list",
+                    "blood-state",
+                );
+            };
+            keys.push(pk);
+            key_strs.push(s.to_string());
+        }
+        let (encoding, data_slice) = match parse_account_config(param_arr_get(params, 1)) {
+            Ok(cfg) => cfg,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+
+        if keys.is_empty() {
+            let slot = self.current_slot().await;
+            return ok_outcome(
+                id,
+                json!({
+                    "context": {
+                        "apiVersion": RPC_API_VERSION,
+                        "slot": slot,
+                    },
+                    "value": [],
+                }),
+                "blood-state",
+            );
+        }
+
+        let db = Arc::clone(&self.db);
+        let batch_res = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            let snap_ready = db.is_snapshot_ready();
+            let accounts = db.get_accounts_batch(&keys)?;
+
+            let mut mint_decimals = HashMap::new();
+            if encoding == AccountEncoding::JsonParsed {
+                let mut unique_mints = Vec::new();
+                let mut seen = HashSet::new();
+                for acct in accounts.iter().flatten() {
+                    if acct.lamports > 0 {
+                        if let Some((mint_pk, _, _, _)) =
+                            parse_token_account_meta(&acct.owner, &acct.data)
+                        {
+                            if seen.insert(mint_pk) {
+                                unique_mints.push(mint_pk);
+                            }
+                        }
+                    }
+                }
+                if !unique_mints.is_empty() {
+                    let mint_accts = db.get_accounts_batch(&unique_mints)?;
+                    for (mint_pk, maybe_mint) in
+                        unique_mints.into_iter().zip(mint_accts.into_iter())
+                    {
+                        if let Some(m) = maybe_mint {
+                            if let Some(dec) = parse_spl_mint_decimals(&m) {
+                                mint_decimals.insert(mint_pk, dec);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>((head, snap_ready, accounts, mint_decimals))
+        })
+        .await;
+
+        let (head, snap_ready, mut accounts, mint_decimals) = match batch_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        };
+
+        let mut max_slot = head;
+        let mut svm_needed_indices = Vec::new();
+        for (idx, maybe_acct) in accounts.iter().enumerate() {
+            match maybe_acct {
+                Some(a) if a.sure && !a.stale => {
+                    max_slot = max_slot.max(a.slot);
+                }
+                None if snap_ready => {}
+                _ => svm_needed_indices.push(idx),
+            }
+        }
+
+        let mut used_svm = false;
+        if !svm_needed_indices.is_empty() {
+            let body_lines: String = svm_needed_indices
+                .iter()
+                .map(|&i| key_strs[i].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(raw) = self
+                .post_node_json(
+                    "/market/rpc/accounts",
+                    "text/plain; charset=utf-8",
+                    body_lines.into_bytes(),
+                    true,
+                )
+                .await
+            {
+                let batch_slot = json_u64_any(&raw, &["slot"]).unwrap_or(0);
+                if let Some(arr) = raw.get("accounts").and_then(Value::as_array) {
+                    if arr.len() == svm_needed_indices.len() {
+                        for (&orig_idx, item) in svm_needed_indices.iter().zip(arr.iter()) {
+                            if let Some((slot, svm_acct)) =
+                                parse_svm_account_response(item, batch_slot)
+                            {
+                                max_slot = max_slot.max(slot);
+                                accounts[orig_idx] = svm_acct;
+                                used_svm = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut values = Vec::with_capacity(accounts.len());
+        for maybe_acct in accounts {
+            match maybe_acct {
+                Some(acct) if acct.lamports > 0 => {
+                    max_slot = max_slot.max(acct.slot);
+                    match encode_account_value(&acct, encoding, data_slice, &mint_decimals) {
+                        Ok(v) => values.push(v),
+                        Err(msg) => {
+                            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+                        }
+                    }
+                }
+                Some(acct) => {
+                    max_slot = max_slot.max(acct.slot);
+                    values.push(Value::Null);
+                }
+                None => values.push(Value::Null),
+            }
+        }
+
+        let source = if used_svm && svm_needed_indices.len() == values.len() {
+            "blood-svm"
+        } else if used_svm {
+            "mixed"
+        } else {
+            "blood-state"
+        };
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": max_slot,
+                },
+                "value": values,
+            }),
+            source,
+        )
+    }
+
+    async fn rpc_get_token_accounts_by_owner(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(owner_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected [ownerAddress, { mint } | { programId }, config?]",
+                "blood-state",
+            );
+        };
+        let Some(owner_key) = decode_pubkey(owner_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid owner address", "blood-state");
+        };
+        let Some(filter_obj) = param_arr_get(params, 1).and_then(Value::as_object) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected [ownerAddress, { mint } | { programId }, config?]",
+                "blood-state",
+            );
+        };
+
+        let raw_mint = filter_obj.get("mint").filter(|v| !v.is_null());
+        let raw_program = filter_obj.get("programId").filter(|v| !v.is_null());
+        if (raw_mint.is_none() && raw_program.is_none())
+            || (raw_mint.is_some() && raw_program.is_some())
+        {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Filter must specify exactly one of mint or programId",
+                "blood-state",
+            );
+        }
+
+        let mint_filter = match raw_mint {
+            Some(v) => {
+                let Some(s) = v.as_str().and_then(decode_pubkey) else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid mint filter address",
+                        "blood-state",
+                    );
+                };
+                Some(s)
+            }
+            None => None,
+        };
+
+        let mut unsupported_program = false;
+        let program_filter: Option<u8> = match raw_program {
+            Some(v) => {
+                let Some(pk) = v.as_str().and_then(decode_pubkey) else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid programId filter address",
+                        "blood-state",
+                    );
+                };
+                if pk == SPL_TOKEN_PROGRAM_ID {
+                    Some(TOKEN_PROGRAM_TAG_SPL)
+                } else if pk == TOKEN_2022_PROGRAM_ID {
+                    Some(TOKEN_PROGRAM_TAG_2022)
+                } else {
+                    unsupported_program = true;
+                    None
+                }
+            }
+            None => None,
+        };
+
+        let (encoding, data_slice) = match parse_account_config(param_arr_get(params, 2)) {
+            Ok(cfg) => cfg,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+
+        if unsupported_program {
+            let slot = self.current_slot().await;
+            return ok_outcome(
+                id,
+                json!({
+                    "context": {
+                        "apiVersion": RPC_API_VERSION,
+                        "slot": slot,
+                    },
+                    "value": [],
+                }),
+                "blood-state",
+            );
+        }
+
+        let db = Arc::clone(&self.db);
+        let query_res = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            let snap_ready = db.is_snapshot_ready();
+            let entries = db.get_owner_tokens(
+                &owner_key,
+                mint_filter.as_ref(),
+                program_filter,
+                MAX_TOKENS_LIMIT,
+            )?;
+            if entries.is_empty() {
+                return Ok::<_, anyhow::Error>((head, snap_ready, Vec::new(), HashMap::new()));
+            }
+
+            let token_keys: Vec<[u8; 32]> = entries.iter().map(|e| e.token_account).collect();
+            let token_accts = db.get_accounts_batch(&token_keys)?;
+
+            let mut mint_decimals = HashMap::new();
+            if encoding == AccountEncoding::JsonParsed {
+                let mut unique_mints = Vec::new();
+                let mut seen = HashSet::new();
+                for e in &entries {
+                    if seen.insert(e.mint) {
+                        unique_mints.push(e.mint);
+                    }
+                }
+                let mint_accts = db.get_accounts_batch(&unique_mints)?;
+                for (mint_pk, maybe_acct) in unique_mints.into_iter().zip(mint_accts.into_iter()) {
+                    if let Some(m) = maybe_acct {
+                        if let Some(dec) = parse_spl_mint_decimals(&m) {
+                            mint_decimals.insert(mint_pk, dec);
+                        }
+                    }
+                }
+            }
+
+            let mut paired = Vec::with_capacity(entries.len());
+            for (entry, maybe_acct) in entries.into_iter().zip(token_accts.into_iter()) {
+                if let Some(acct) = maybe_acct {
+                    if acct.lamports > 0 {
+                        paired.push((entry, acct));
+                    }
+                }
+            }
+
+            Ok((head, snap_ready, paired, mint_decimals))
+        })
+        .await;
+
+        let (head, snap_ready, paired, mint_decimals) = match query_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        };
+
+        if !paired.is_empty() || snap_ready {
+            let mut max_slot = head;
+            let mut items = Vec::with_capacity(paired.len());
+            for (entry, acct) in paired {
+                max_slot = max_slot.max(acct.slot).max(entry.slot);
+                let encoded_acct =
+                    match encode_account_value(&acct, encoding, data_slice, &mint_decimals) {
+                        Ok(v) => v,
+                        Err(msg) => {
+                            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+                        }
+                    };
+                items.push(json!({
+                    "pubkey": encode_pubkey(&entry.token_account),
+                    "account": encoded_acct,
+                }));
+            }
+            return ok_outcome(
+                id,
+                json!({
+                    "context": {
+                        "apiVersion": RPC_API_VERSION,
+                        "slot": max_slot,
+                    },
+                    "value": items,
+                }),
+                "blood-state",
+            );
+        }
+
+        // Snapshot not ready and owner_tokens empty in RocksDB: fallback to localhost Blood SVM RAM tokens.
+        if let Some(raw) = self
+            .fetch_node_json(&format!("/market/rpc/tokens/{owner_str}"), false)
+            .await
+        {
+            if let Some(formatted) = format_svm_tokens_fallback(
+                &raw,
+                owner_str,
+                mint_filter.as_ref().map(encode_pubkey).as_deref(),
+                program_filter,
+                encoding,
+                data_slice,
+                head,
+            ) {
+                return ok_outcome(id, formatted, "blood-svm");
+            }
+        }
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": head,
+                },
+                "value": [],
+            }),
+            "blood-state",
+        )
+    }
+
+    async fn rpc_get_token_account_balance(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(pubkey_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid token account address",
+                "blood-state",
+            );
+        };
+        let Some(token_key) = decode_pubkey(pubkey_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid token account address",
+                "blood-state",
+            );
+        };
+        if let Err(msg) = validate_optional_config_arg(params, 1) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+        }
+
+        let db = Arc::clone(&self.db);
+        let res = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            let Some(acct) = db.get_account(&token_key)? else {
+                return Ok::<_, anyhow::Error>(Err("Invalid param: could not find account"));
+            };
+            if acct.lamports == 0 {
+                return Ok(Err("Invalid param: could not find account"));
+            }
+            let Some((mint_pk, _, amount, _)) = parse_token_account_meta(&acct.owner, &acct.data)
+            else {
+                return Ok(Err("Invalid param: not a Token account"));
+            };
+            let decimals = db
+                .get_account(&mint_pk)?
+                .as_ref()
+                .and_then(parse_spl_mint_decimals)
+                .unwrap_or(0);
+            Ok(Ok((head.max(acct.slot), amount, decimals)))
+        })
+        .await;
+
+        match res {
+            Ok(Ok(Ok((slot, amount, decimals)))) => ok_outcome(
+                id,
+                json!({
+                    "context": {
+                        "apiVersion": RPC_API_VERSION,
+                        "slot": slot,
+                    },
+                    "value": token_amount_json(amount, decimals),
+                }),
+                "blood-state",
+            ),
+            Ok(Ok(Err(msg))) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+            Ok(Err(err)) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("state db error: {err}"),
+                "blood-state",
+            ),
+            Err(err) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("blocking task error: {err}"),
+                "blood-state",
+            ),
+        }
+    }
+
+    async fn rpc_get_token_supply(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(mint_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid token mint address",
+                "blood-state",
+            );
+        };
+        let Some(mint_key) = decode_pubkey(mint_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid token mint address",
+                "blood-state",
+            );
+        };
+        if let Err(msg) = validate_optional_config_arg(params, 1) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+        }
+
+        let db = Arc::clone(&self.db);
+        let res = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            let Some(acct) = db.get_account(&mint_key)? else {
+                return Ok::<_, anyhow::Error>(Err("Invalid param: could not find account"));
+            };
+            if acct.lamports == 0 {
+                return Ok(Err("Invalid param: could not find account"));
+            }
+            let Some(mint) = parse_spl_mint_account(&acct.owner, &acct.data) else {
+                return Ok(Err("Invalid param: not a Token mint"));
+            };
+            Ok(Ok((head.max(acct.slot), mint.supply, mint.decimals)))
+        })
+        .await;
+
+        match res {
+            Ok(Ok(Ok((slot, supply, decimals)))) => ok_outcome(
+                id,
+                json!({
+                    "context": {
+                        "apiVersion": RPC_API_VERSION,
+                        "slot": slot,
+                    },
+                    "value": token_amount_json(supply, decimals),
+                }),
+                "blood-state",
+            ),
+            Ok(Ok(Err(msg))) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+            Ok(Err(err)) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("state db error: {err}"),
+                "blood-state",
+            ),
+            Err(err) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("blocking task error: {err}"),
+                "blood-state",
+            ),
+        }
+    }
+
+    async fn rpc_get_signatures_for_address(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(addr_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
+        };
+        let Some(addr) = decode_pubkey(addr_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
+        };
+
+        let mut limit = MAX_SIGS_LIMIT;
+        let mut before: Option<[u8; 64]> = None;
+        let mut until: Option<[u8; 64]> = None;
+
+        if let Some(cfg_val) = param_arr_get(params, 1).filter(|v| !v.is_null()) {
+            let Some(cfg) = cfg_val.as_object() else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Optional config parameter must be an object",
+                    "blood-state",
+                );
+            };
+            if let Some(lim_val) = cfg.get("limit").filter(|v| !v.is_null()) {
+                let Some(lim) = lim_val.as_u64() else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "limit must be a positive integer <= 1000",
+                        "blood-state",
+                    );
+                };
+                if lim == 0 || lim > MAX_SIGS_LIMIT as u64 {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "limit must be a positive integer <= 1000",
+                        "blood-state",
+                    );
+                }
+                limit = lim as usize;
+            }
+            if let Some(b_val) = cfg.get("before").filter(|v| !v.is_null()) {
+                let Some(sig) = b_val.as_str().and_then(decode_signature) else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid before signature",
+                        "blood-state",
+                    );
+                };
+                before = Some(sig);
+            }
+            if let Some(u_val) = cfg.get("until").filter(|v| !v.is_null()) {
+                let Some(sig) = u_val.as_str().and_then(decode_signature) else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid until signature",
+                        "blood-state",
+                    );
+                };
+                until = Some(sig);
+            }
+        }
+
+        let db = Arc::clone(&self.db);
+        let res = tokio::task::spawn_blocking(move || {
+            db.get_signatures_for_address(&addr, limit, before.as_ref(), until.as_ref())
+        })
+        .await;
+
+        match res {
+            Ok(Ok(rows)) => {
+                let items: Vec<Value> = rows
+                    .into_iter()
+                    .map(|r| {
+                        let block_time = if r.block_time > 0 {
+                            json!(r.block_time)
+                        } else {
+                            Value::Null
+                        };
+                        json!({
+                            "signature": encode_signature(&r.signature),
+                            "slot": r.slot,
+                            "err": err_option_to_json(r.err),
+                            "memo": Value::Null,
+                            "blockTime": block_time,
+                            "confirmationStatus": "confirmed",
+                        })
+                    })
+                    .collect();
+                ok_outcome(id, Value::Array(items), "blood-state")
+            }
+            Ok(Err(err)) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("state db error: {err}"),
+                "blood-state",
+            ),
+            Err(err) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("blocking task error: {err}"),
+                "blood-state",
+            ),
+        }
+    }
+
+    async fn rpc_get_signature_statuses(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(raw_sigs) = param_arr_get(params, 0).and_then(Value::as_array) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "params[0] must be an array of 1 to 256 transaction signatures",
+                "blood-state",
+            );
+        };
+        if raw_sigs.is_empty() || raw_sigs.len() > MAX_STATUSES_BATCH {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "params[0] must be an array of 1 to 256 transaction signatures",
+                "blood-state",
+            );
+        }
+        if let Err(msg) = validate_optional_config_arg(params, 1) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+        }
+
+        let mut sig_strs = Vec::with_capacity(raw_sigs.len());
+        let mut decoded_sigs = Vec::with_capacity(raw_sigs.len());
+        for item in raw_sigs {
+            let Some(s) = item.as_str() else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid transaction signature",
+                    "blood-state",
+                );
+            };
+            let Some(sig) = decode_signature(s) else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid transaction signature",
+                    "blood-state",
+                );
+            };
+            sig_strs.push(s.to_string());
+            decoded_sigs.push(sig);
+        }
+
+        let db = Arc::clone(&self.db);
+        let db_res = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            let statuses = db.get_txs_status_batch(&decoded_sigs)?;
+            Ok::<_, anyhow::Error>((head, statuses))
+        })
+        .await;
+
+        let (head, db_statuses) = match db_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        };
+
+        let mut results: Vec<Value> = vec![Value::Null; sig_strs.len()];
+        let mut unresolved = Vec::new();
+        let mut sources: Vec<&'static str> = Vec::new();
+        let mut max_slot = head;
+
+        for (idx, maybe_st) in db_statuses.into_iter().enumerate() {
+            if let Some((slot, err_opt)) = maybe_st {
+                max_slot = max_slot.max(slot);
+                let err_val = err_option_to_json(err_opt);
+                let status_val = if err_val.is_null() {
+                    json!({ "Ok": Value::Null })
+                } else {
+                    json!({ "Err": &err_val })
+                };
+                results[idx] = json!({
+                    "slot": slot,
+                    "confirmations": Value::Null,
+                    "err": err_val,
+                    "confirmationStatus": "confirmed",
+                    "status": status_val,
+                });
+                sources.push("blood-state");
+            } else {
+                unresolved.push(idx);
+            }
+        }
+
+        // Tier 2: Localhost Blood SVM batch POST /market/rpc/statuses for unresolved signatures.
+        let mut still_unresolved = Vec::new();
+        if !unresolved.is_empty() {
+            let body: String = unresolved
+                .iter()
+                .map(|&i| sig_strs[i].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(raw) = self
+                .post_node_json(
+                    "/market/rpc/statuses",
+                    "text/plain; charset=utf-8",
+                    body.into_bytes(),
+                    true,
+                )
+                .await
+            {
+                if let Some(batch_slot) = json_u64_any(&raw, &["slot"]) {
+                    max_slot = max_slot.max(batch_slot);
+                }
+                if let Some(arr) = raw.get("statuses").and_then(Value::as_array) {
+                    if arr.len() == unresolved.len() {
+                        for (&orig_idx, item) in unresolved.iter().zip(arr.iter()) {
+                            let found = item.get("found").and_then(Value::as_bool) == Some(true);
+                            let item_slot = json_u64_any(item, &["slot"]);
+                            if found {
+                                if let Some(slot) = item_slot {
+                                    max_slot = max_slot.max(slot);
+                                    let ok = item
+                                        .get("ok")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(true);
+                                    let err_val = if ok {
+                                        Value::Null
+                                    } else {
+                                        item.get("err")
+                                            .cloned()
+                                            .filter(|v| !v.is_null())
+                                            .unwrap_or_else(|| json!({ "Custom": 0 }))
+                                    };
+                                    let status_val = if err_val.is_null() {
+                                        json!({ "Ok": Value::Null })
+                                    } else {
+                                        json!({ "Err": &err_val })
+                                    };
+                                    results[orig_idx] = json!({
+                                        "slot": slot,
+                                        "confirmations": Value::Null,
+                                        "err": err_val,
+                                        "confirmationStatus": "confirmed",
+                                        "status": status_val,
+                                    });
+                                    sources.push("blood-svm");
+                                    continue;
+                                }
+                            }
+                            still_unresolved.push(orig_idx);
+                        }
+                    } else {
+                        still_unresolved = unresolved;
+                    }
+                } else {
+                    still_unresolved = unresolved;
+                }
+            } else {
+                still_unresolved = unresolved;
+            }
+        }
+
+        // Tier 3: Localhost Blood Node /sent/<sig> for small unresolved batches (<= 8).
+        if !still_unresolved.is_empty() && still_unresolved.len() <= 8 {
+            let checks = join_all(still_unresolved.iter().map(|&idx| {
+                let path = format!("/sent/{}", sig_strs[idx]);
+                async move { (idx, self.fetch_node_json(&path, true).await) }
+            }))
+            .await;
+
+            for (idx, maybe_sent) in checks {
+                if let Some(sent) = maybe_sent {
+                    if let Some(slot) = json_u64_any(&sent, &["slot"]).filter(|&s| s > 0) {
+                        max_slot = max_slot.max(slot);
+                        results[idx] = json!({
+                            "slot": slot,
+                            "confirmations": Value::Null,
+                            "err": Value::Null,
+                            "confirmationStatus": "confirmed",
+                            "status": { "Ok": Value::Null },
+                        });
+                        sources.push("blood-node");
+                    }
+                }
+            }
+        }
+
+        if max_slot == 0 {
+            max_slot = self.current_slot().await;
+        }
+        let source = if sources.is_empty() {
+            "blood-state"
+        } else {
+            merge_sources(&sources)
+        };
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": max_slot,
+                },
+                "value": results,
+            }),
+            source,
+        )
+    }
+
+    async fn rpc_get_transaction(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(sig_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid transaction signature",
+                "blood-state",
+            );
+        };
+        let Some(sig_bytes) = decode_signature(sig_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid transaction signature",
+                "blood-state",
+            );
+        };
+
+        let mut encoding = "json";
+        if let Some(cfg_val) = param_arr_get(params, 1).filter(|v| !v.is_null()) {
+            if let Some(enc_str) = cfg_val.as_str() {
+                encoding = enc_str;
+            } else if let Some(cfg) = cfg_val.as_object() {
+                if let Some(enc_val) = cfg.get("encoding").filter(|v| !v.is_null()) {
+                    let Some(s) = enc_val.as_str() else {
+                        return err_outcome(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "encoding must be a string",
+                            "blood-state",
+                        );
+                    };
+                    encoding = s;
+                }
+            } else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Optional config parameter must be an object or encoding string",
+                    "blood-state",
+                );
+            }
+        }
+        if !matches!(
+            encoding,
+            "json" | "jsonParsed" | "base64" | "base58" | "base64+zstd"
+        ) {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Unsupported transaction encoding",
+                "blood-state",
+            );
+        }
+
+        let db = Arc::clone(&self.db);
+        let sig_owned = sig_str.to_string();
+        let enc_owned = encoding.to_string();
+        let db_res = tokio::task::spawn_blocking(move || {
+            let Some(tx) = db.get_tx(&sig_bytes)? else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let formatted = format_stored_tx_as_rpc(&sig_owned, &tx, &enc_owned, &db);
+            Ok(Some(formatted))
+        })
+        .await;
+
+        match db_res {
+            Ok(Ok(Some(val))) => return ok_outcome(id, val, "blood-state"),
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        }
+
+        // Localhost Blood SVM explorer fallback (0 external RPC).
+        if let Some(svm_tx) = self
+            .fetch_node_json(&format!("/market/explorer/tx/{sig_str}"), false)
+            .await
+        {
+            if let Some(formatted) = format_svm_tx_as_rpc(sig_str, &svm_tx) {
+                return ok_outcome(id, formatted, "blood-svm");
+            }
+        }
+
+        ok_outcome(id, Value::Null, "blood-state")
+    }
+
+    async fn rpc_get_block(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(slot) = param_arr_get(params, 0).and_then(Value::as_u64) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "slot must be a non-negative integer",
+                "blood-state",
+            );
+        };
+
+        let mut tx_details = "full";
+        if let Some(cfg_val) = param_arr_get(params, 1).filter(|v| !v.is_null()) {
+            let Some(cfg) = cfg_val.as_object() else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Optional config parameter must be an object",
+                    "blood-state",
+                );
+            };
+            if let Some(td_val) = cfg.get("transactionDetails").filter(|v| !v.is_null()) {
+                let Some(s) = td_val.as_str() else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "transactionDetails must be a string",
+                        "blood-state",
+                    );
+                };
+                if !matches!(s, "full" | "signatures" | "accounts" | "none") {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Unsupported transactionDetails option",
+                        "blood-state",
+                    );
+                }
+                tx_details = s;
+            }
+        }
+
+        let db = Arc::clone(&self.db);
+        let db_res = tokio::task::spawn_blocking(move || db.get_block(slot)).await;
+
+        match db_res {
+            Ok(Ok(Some(blk))) => {
+                let block_time = if blk.block_time > 0 {
+                    json!(blk.block_time)
+                } else {
+                    Value::Null
+                };
+                let mut obj = Map::new();
+                obj.insert("blockHeight".to_string(), json!(blk.slot));
+                obj.insert("blockTime".to_string(), block_time);
+                obj.insert("blockhash".to_string(), json!(blk.blockhash));
+                obj.insert("parentSlot".to_string(), json!(blk.parent_slot));
+                obj.insert("previousBlockhash".to_string(), json!(""));
+                match tx_details {
+                    "none" => {}
+                    "signatures" => {
+                        obj.insert("signatures".to_string(), json!(blk.signatures));
+                    }
+                    _ => {
+                        let txs: Vec<Value> = blk
+                            .signatures
+                            .into_iter()
+                            .map(|sig| {
+                                json!({
+                                    "meta": { "err": Value::Null, "fee": 5_000 },
+                                    "transaction": {
+                                        "signatures": [sig],
+                                        "message": { "accountKeys": [] },
+                                    }
+                                })
+                            })
+                            .collect();
+                        obj.insert("transactions".to_string(), Value::Array(txs));
+                    }
+                }
+                return ok_outcome(id, Value::Object(obj), "blood-state");
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        }
+
+        // Localhost Blood SVM explorer fallback (0 external RPC).
+        if let Some(svm_blk) = self
+            .fetch_node_json(&format!("/market/explorer/block/{slot}"), false)
+            .await
+        {
+            if let Some(formatted) = format_svm_block_as_rpc(slot, &svm_blk, tx_details) {
+                return ok_outcome(id, formatted, "blood-svm");
+            }
+        }
+
+        ok_outcome(id, Value::Null, "blood-state")
+    }
+
+    // -----------------------------------------------------------------------
+    // Priority Fee Oracle (`getPriorityFeeEstimate`, `getRecentPrioritizationFees`, `blood_getPriorityFees`)
+    // -----------------------------------------------------------------------
+
+    async fn fetch_normalized_fees(&self, account: Option<&str>) -> Option<NormalizedSvmFees> {
+        match account {
+            None => {
+                let raw = self.cached_fees().await?;
+                parse_svm_fees(&raw)
+            }
+            Some(addr) => {
+                let raw = self
+                    .fetch_node_json(&format!("/market/rpc/fees/{addr}"), false)
+                    .await?;
+                parse_svm_fees(&raw)
+            }
+        }
+    }
+
+    async fn rpc_get_priority_fee_estimate(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let cfg_obj = if let Some(arr) = params.as_array() {
+            match arr.first() {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(m)) => Some(m),
+                Some(_) => {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "params[0] must be an options object",
+                        "blood-svm",
+                    );
+                }
+            }
+        } else if let Some(m) = params.as_object() {
+            Some(m)
+        } else if params.is_null() {
+            None
+        } else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "params must be an array or object",
+                "blood-svm",
+            );
+        };
+
+        let mut priority_level: Option<String> = None;
+        let mut account: Option<String> = None;
+
+        if let Some(cfg) = cfg_obj {
+            if let Some(lvl) = cfg.get("priorityLevel").and_then(Value::as_str) {
+                priority_level = Some(lvl.to_string());
+            } else if let Some(opts) = cfg.get("options").and_then(Value::as_object) {
+                if let Some(lvl) = opts.get("priorityLevel").and_then(Value::as_str) {
+                    priority_level = Some(lvl.to_string());
+                }
+            }
+
+            if let Some(keys_val) = cfg.get("accountKeys").filter(|v| !v.is_null()) {
+                let Some(keys) = keys_val.as_array() else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "accountKeys must be an array of Solana addresses",
+                        "blood-svm",
+                    );
+                };
+                if keys.len() > MAX_FEE_ACCOUNTS {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "accountKeys exceeds maximum of 128 addresses",
+                        "blood-svm",
+                    );
+                }
+                for key in keys {
+                    let Some(s) = key.as_str() else {
+                        return err_outcome(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "Invalid address in accountKeys",
+                            "blood-svm",
+                        );
+                    };
+                    if decode_pubkey(s).is_none() {
+                        return err_outcome(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "Invalid address in accountKeys",
+                            "blood-svm",
+                        );
+                    }
+                }
+                if let Some(first) = keys.first().and_then(Value::as_str) {
+                    account = Some(first.to_string());
+                }
+            } else if let Some(acct_val) = cfg.get("account").filter(|v| !v.is_null()) {
+                let Some(s) = acct_val.as_str().filter(|s| decode_pubkey(s).is_some()) else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid account address",
+                        "blood-svm",
+                    );
+                };
+                account = Some(s.to_string());
+            }
+        }
+
+        let Some(fees) = self.fetch_normalized_fees(account.as_deref()).await else {
+            return err_outcome(
+                id,
+                ERR_SERVER_ERROR,
+                "Blood SVM priority fee oracle unavailable",
+                "blood-svm",
+            );
+        };
+
+        ok_outcome(
+            id,
+            format_priority_fee_estimate(&fees, priority_level.as_deref()),
+            "blood-svm",
+        )
+    }
+
+    async fn rpc_get_recent_prioritization_fees(
+        &self,
+        id: Value,
+        params: &Value,
+    ) -> DispatchOutcome {
+        let mut account: Option<String> = None;
+        if let Some(first) = param_arr_get(params, 0).filter(|v| !v.is_null()) {
+            let Some(keys) = first.as_array() else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "params[0] must be an array of up to 128 Solana addresses",
+                    "blood-svm",
+                );
+            };
+            if keys.len() > MAX_FEE_ACCOUNTS {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "params[0] must be an array of up to 128 Solana addresses",
+                    "blood-svm",
+                );
+            }
+            for key in keys {
+                let Some(s) = key.as_str().filter(|s| decode_pubkey(s).is_some()) else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid address in account list",
+                        "blood-svm",
+                    );
+                };
+                if account.is_none() {
+                    account = Some(s.to_string());
+                }
+            }
+        }
+
+        let Some(fees) = self.fetch_normalized_fees(account.as_deref()).await else {
+            return err_outcome(
+                id,
+                ERR_SERVER_ERROR,
+                "Blood SVM priority fee oracle unavailable",
+                "blood-svm",
+            );
+        };
+
+        let rows: Vec<Value> = fees
+            .recent
+            .iter()
+            .map(|r| {
+                json!({
+                    "slot": r.slot,
+                    "prioritizationFee": r.p50,
+                })
+            })
+            .collect();
+        ok_outcome(id, Value::Array(rows), "blood-svm")
+    }
+
+    async fn rpc_blood_get_priority_fees(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let had_param = match params {
+            Value::Array(arr) => arr.first().is_some_and(|v| !v.is_null()),
+            Value::Object(map) => {
+                map.get("account").is_some_and(|v| !v.is_null())
+                    || map.get("address").is_some_and(|v| !v.is_null())
+            }
+            _ => false,
+        };
+        let maybe_account = extract_address_param(params, &["account", "address"]);
+        if had_param && maybe_account.is_none() {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid account address",
+                "blood-svm",
+            );
+        }
+
+        let Some(fees) = self.fetch_normalized_fees(maybe_account.as_deref()).await else {
+            return err_outcome(
+                id,
+                ERR_SERVER_ERROR,
+                "Blood SVM priority fee oracle unavailable",
+                "blood-svm",
+            );
+        };
+
+        ok_outcome(id, format_fees_oracle(&fees), "blood-svm")
+    }
+
+    // -----------------------------------------------------------------------
+    // Direct QUIC & Jito Write Path & Local Simulation
+    // -----------------------------------------------------------------------
+
+    async fn rpc_send_transaction(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(encoded_raw) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Transaction must be a non-empty encoded string",
+                "blood-quic",
+            );
+        };
+        let encoded = encoded_raw.trim();
+        if encoded.is_empty() {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Transaction must be a non-empty encoded string",
+                "blood-quic",
+            );
+        }
+
+        let cfg = match param_arr_get(params, 1) {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => Some(m),
+            Some(_) => {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Optional config parameter must be an object",
+                    "blood-quic",
+                );
+            }
+        };
+
+        let encoding = match cfg
+            .and_then(|c| c.get("encoding"))
+            .filter(|v| !v.is_null())
+        {
+            None => "base64",
+            Some(v) => match v.as_str() {
+                Some("base64") => "base64",
+                Some("base58") => "base58",
+                _ => {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Unsupported encoding: use \"base64\" or \"base58\"",
+                        "blood-quic",
+                    );
+                }
+            },
+        };
+
+        let wire = match decode_tx_wire(encoded, Some(encoding)) {
+            Ok(bytes) => bytes,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-quic"),
+        };
+
+        let first_sig = match extract_first_tx_signature(&wire) {
+            Ok(sig) => sig,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-quic"),
+        };
+        let sig_b58 = encode_signature(&first_sig);
+
+        let bundle_only = cfg
+            .and_then(|c| c.get("bundleOnly"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let use_jito = cfg.and_then(|c| c.get("jito")).and_then(Value::as_bool) == Some(true);
+        let skip_preflight = cfg
+            .and_then(|c| c.get("skipPreflight"))
+            .and_then(Value::as_bool);
+
+        // MEV-protected bundle-only path: route exclusively through Jito, never leak to QUIC.
+        if bundle_only {
+            return match self
+                .jito
+                .send_transaction(encoded, Some(encoding), true)
+                .await
+            {
+                Ok(res) => {
+                    if let Some(bid) = res.bundle_id.as_deref() {
+                        if is_valid_jito_bundle_id(bid) {
+                            let mut tracker = self
+                                .tracked_bundles
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            tracker.track(bid, vec![sig_b58.clone()]);
+                        }
+                    }
+                    let returned_sig = if decode_signature(&res.result).is_some() {
+                        res.result
+                    } else {
+                        sig_b58
+                    };
+                    ok_outcome(id, json!(returned_sig), "blood-jito")
+                }
+                Err(err) => {
+                    let (code, message) = map_jito_error(&err);
+                    err_outcome(id, code, &sanitize_error_message(&message), "blood-jito")
+                }
+            };
+        }
+
+        // Optional local preflight simulation when caller explicitly sets `skipPreflight: false`.
+        if skip_preflight == Some(false) {
+            if let Some(sim) = self
+                .post_node_json(
+                    "/market/rpc/simulate",
+                    "application/octet-stream",
+                    wire.clone(),
+                    true,
+                )
+                .await
+            {
+                let sure = sim.get("sure").and_then(Value::as_bool) == Some(true);
+                let sim_err = sim.get("err").filter(|v| !v.is_null());
+                if sure {
+                    if let Some(err_val) = sim_err {
+                        let logs = sim
+                            .get("logs")
+                            .cloned()
+                            .unwrap_or_else(|| Value::Array(Vec::new()));
+                        return DispatchOutcome {
+                            response: make_rpc_error(
+                                id,
+                                ERR_SEND_ERROR,
+                                "Transaction simulation failed",
+                                Some(json!({
+                                    "err": err_val,
+                                    "logs": logs,
+                                })),
+                            ),
+                            source: "blood-svm",
+                        };
+                    }
+                }
+            }
+        }
+
+        // Dual-rail Jito + Blood QUIC race when `jito: true`.
+        if use_jito {
+            let (quic_ok, jito_res) = tokio::join!(
+                self.post_node_ok("/send", "application/octet-stream", wire.clone(), true),
+                self.jito.send_transaction(encoded, Some(encoding), false)
+            );
+            if let Ok(res) = jito_res {
+                let returned_sig = if decode_signature(&res.result).is_some() {
+                    res.result
+                } else {
+                    sig_b58
+                };
+                return ok_outcome(id, json!(returned_sig), "blood-jito");
+            }
+            if quic_ok {
+                return ok_outcome(id, json!(sig_b58), "blood-quic");
+            }
+            return err_outcome(
+                id,
+                ERR_SEND_ERROR,
+                "Transaction rejected by both Blood QUIC courier and Jito relay",
+                "blood-quic",
+            );
+        }
+
+        // Direct single-hop localhost Blood Node QUIC courier (`POST /send`).
+        if self
+            .post_node_ok("/send", "application/octet-stream", wire, true)
+            .await
+        {
+            ok_outcome(id, json!(sig_b58), "blood-quic")
+        } else {
+            err_outcome(
+                id,
+                ERR_SEND_ERROR,
+                "Blood Node QUIC courier did not accept the transaction",
+                "blood-quic",
+            )
+        }
+    }
+
+    async fn rpc_simulate_transaction(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(encoded_raw) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Transaction must be a non-empty encoded string",
+                "blood-svm",
+            );
+        };
+        let encoded = encoded_raw.trim();
+        if encoded.is_empty() {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Transaction must be a non-empty encoded string",
+                "blood-svm",
+            );
+        }
+
+        let cfg = match param_arr_get(params, 1) {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => Some(m),
+            Some(_) => {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Optional config parameter must be an object",
+                    "blood-svm",
+                );
+            }
+        };
+
+        let explicit_encoding = match cfg
+            .and_then(|c| c.get("encoding"))
+            .filter(|v| !v.is_null())
+        {
+            None => None,
+            Some(v) => match v.as_str() {
+                Some("base64") => Some("base64"),
+                Some("base58") => Some("base58"),
+                _ => {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Unsupported encoding: use \"base64\" or \"base58\"",
+                        "blood-svm",
+                    );
+                }
+            },
+        };
+
+        let wire = match decode_tx_wire(encoded, explicit_encoding) {
+            Ok(bytes) => bytes,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-svm"),
+        };
+
+        let want_inner = cfg
+            .and_then(|c| c.get("innerInstructions"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let sim_path = if want_inner {
+            "/market/rpc/simulate?inner=1"
+        } else {
+            "/market/rpc/simulate"
+        };
+
+        let mut sim = match self
+            .post_node_json(sim_path, "application/octet-stream", wire.clone(), true)
+            .await
+        {
+            Some(v) => v,
+            None => {
+                return err_outcome(
+                    id,
+                    ERR_SERVER_ERROR,
+                    "Blood SVM simulator unavailable",
+                    "blood-svm",
+                );
+            }
+        };
+
+        let mut hydrated_from_state = false;
+        if sim.get("sure").and_then(Value::as_bool) == Some(false) {
+            let needed = collect_missing_and_stale_keys(&sim);
+            if !needed.is_empty() && needed.len() <= MAX_ACCOUNTS_BATCH {
+                let hint_slot = json_u64_any(&sim, &["slot"]).unwrap_or(0);
+                if self.hydrate_svm_from_nvme(&needed, hint_slot).await {
+                    if let Some(retried) = self
+                        .post_node_json(sim_path, "application/octet-stream", wire, true)
+                        .await
+                    {
+                        sim = retried;
+                        hydrated_from_state = true;
+                    }
+                }
+            }
+        }
+
+        if sim.get("sure").and_then(Value::as_bool) != Some(true) {
+            return err_outcome(
+                id,
+                ERR_SERVER_ERROR,
+                "Simulation could not resolve all required account state locally",
+                "blood-svm",
+            );
+        }
+
+        let slot = json_u64_any(&sim, &["slot"]).unwrap_or_else(|| self.head_slot_local());
+        let err_val = sim.get("err").cloned().unwrap_or(Value::Null);
+        let logs = sim
+            .get("logs")
+            .cloned()
+            .filter(Value::is_array)
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let units_consumed = json_u64_any(&sim, &["unitsConsumed", "units_consumed"]).unwrap_or(0);
+        let loaded_size =
+            json_u64_any(&sim, &["loadedAccountsDataSize", "loaded_accounts_data_size"])
+                .unwrap_or(0);
+        let return_data = sim
+            .get("returnData")
+            .or_else(|| sim.get("return_data"))
+            .cloned()
+            .unwrap_or(Value::Null);
+
+        let mut val_obj = Map::new();
+        val_obj.insert("err".to_string(), err_val);
+        val_obj.insert("logs".to_string(), logs);
+        val_obj.insert("accounts".to_string(), Value::Null);
+        val_obj.insert("unitsConsumed".to_string(), json!(units_consumed));
+        val_obj.insert("returnData".to_string(), return_data);
+        val_obj.insert("loadedAccountsDataSize".to_string(), json!(loaded_size));
+        if want_inner {
+            let inner = sim
+                .get("innerInstructions")
+                .or_else(|| sim.get("inner_instructions"))
+                .cloned()
+                .filter(Value::is_array)
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            val_obj.insert("innerInstructions".to_string(), inner);
+        }
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": RPC_API_VERSION,
+                    "slot": slot,
+                },
+                "value": Value::Object(val_obj),
+            }),
+            if hydrated_from_state {
+                "blood-state"
+            } else {
+                "blood-svm"
+            },
+        )
+    }
+
+    async fn rpc_send_bundle(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(raw_txs) = param_arr_get(params, 0).and_then(Value::as_array) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "params[0] must be an array of 1 to 5 signed transactions",
+                "blood-jito",
+            );
+        };
+        if raw_txs.is_empty() || raw_txs.len() > MAX_BUNDLE_TXS {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "params[0] must be an array of 1 to 5 signed transactions",
+                "blood-jito",
+            );
+        }
+
+        let cfg = match param_arr_get(params, 1) {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => Some(m),
+            Some(_) => {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Optional config parameter must be an object",
+                    "blood-jito",
+                );
+            }
+        };
+
+        let encoding = match cfg
+            .and_then(|c| c.get("encoding"))
+            .filter(|v| !v.is_null())
+        {
+            None => "base58",
+            Some(v) => match v.as_str() {
+                Some("base58") => "base58",
+                Some("base64") => "base64",
+                _ => {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Unsupported encoding: use \"base58\" or \"base64\"",
+                        "blood-jito",
+                    );
+                }
+            },
+        };
+
+        let mut encoded_txs = Vec::with_capacity(raw_txs.len());
+        let mut signatures = Vec::with_capacity(raw_txs.len());
+        for (i, item) in raw_txs.iter().enumerate() {
+            let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    &format!("Bundle transaction[{i}] must be a non-empty encoded string"),
+                    "blood-jito",
+                );
+            };
+            let wire = match decode_tx_wire(raw, Some(encoding)) {
+                Ok(b) => b,
+                Err(msg) => {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        &format!("Bundle transaction[{i}]: {msg}"),
+                        "blood-jito",
+                    );
+                }
+            };
+            let sig = match extract_first_tx_signature(&wire) {
+                Ok(s) => encode_signature(&s),
+                Err(msg) => {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        &format!("Bundle transaction[{i}]: {msg}"),
+                        "blood-jito",
+                    );
+                }
+            };
+            encoded_txs.push(raw.to_string());
+            signatures.push(sig);
+        }
+
+        match self.jito.send_bundle(&encoded_txs, Some(encoding)).await {
+            Ok(res) => {
+                if is_valid_jito_bundle_id(&res.result) {
+                    let mut tracker = self
+                        .tracked_bundles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    tracker.track(&res.result, signatures);
+                }
+                ok_outcome(id, json!(res.result), "blood-jito")
+            }
+            Err(err) => {
+                let (code, message) = map_jito_error(&err);
+                err_outcome(id, code, &sanitize_error_message(&message), "blood-jito")
+            }
+        }
+    }
+
+    async fn rpc_send_jito_transaction(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(encoded_raw) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Transaction must be a non-empty encoded string",
+                "blood-jito",
+            );
+        };
+        let encoded = encoded_raw.trim();
+        if encoded.is_empty() {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Transaction must be a non-empty encoded string",
+                "blood-jito",
+            );
+        }
+
+        let cfg = match param_arr_get(params, 1) {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(m)) => Some(m),
+            Some(_) => {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Optional config parameter must be an object",
+                    "blood-jito",
+                );
+            }
+        };
+
+        let encoding = match cfg
+            .and_then(|c| c.get("encoding"))
+            .filter(|v| !v.is_null())
+        {
+            None => "base64",
+            Some(v) => match v.as_str() {
+                Some("base64") => "base64",
+                Some("base58") => "base58",
+                _ => {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Unsupported encoding: use \"base64\" or \"base58\"",
+                        "blood-jito",
+                    );
+                }
+            },
+        };
+        let bundle_only = cfg
+            .and_then(|c| c.get("bundleOnly"))
+            .and_then(Value::as_bool)
+            == Some(true);
+
+        let wire = match decode_tx_wire(encoded, Some(encoding)) {
+            Ok(b) => b,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-jito"),
+        };
+        let sig_b58 = match extract_first_tx_signature(&wire) {
+            Ok(s) => encode_signature(&s),
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-jito"),
+        };
+
+        match self
+            .jito
+            .send_transaction(encoded, Some(encoding), bundle_only)
+            .await
+        {
+            Ok(res) => {
+                if let Some(bid) = res.bundle_id.as_deref() {
+                    if is_valid_jito_bundle_id(bid) {
+                        let mut tracker = self
+                            .tracked_bundles
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tracker.track(bid, vec![sig_b58.clone()]);
+                    }
+                }
+                let returned_sig = if decode_signature(&res.result).is_some() {
+                    res.result
+                } else {
+                    sig_b58
+                };
+                ok_outcome(id, json!(returned_sig), "blood-jito")
+            }
+            Err(err) => {
+                let (code, message) = map_jito_error(&err);
+                err_outcome(id, code, &sanitize_error_message(&message), "blood-jito")
+            }
+        }
+    }
+
+    async fn rpc_simulate_bundle(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let (raw_txs, cfg_map): (&Vec<Value>, Map<String, Value>) = match params {
+            Value::Array(arr) => {
+                let second_cfg = match arr.get(1) {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Object(m)) => Some(m),
+                    Some(_) => {
+                        return err_outcome(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "Optional config parameter must be an object",
+                            "blood-svm",
+                        );
+                    }
+                };
+                match arr.first() {
+                    Some(Value::Object(first)) => {
+                        let Some(txs) = first
+                            .get("encodedTransactions")
+                            .and_then(Value::as_array)
+                        else {
+                            return err_outcome(
+                                id,
+                                ERR_INVALID_PARAMS,
+                                "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                                "blood-svm",
+                            );
+                        };
+                        let mut merged = first.clone();
+                        if let Some(sec) = second_cfg {
+                            for (k, v) in sec {
+                                merged.insert(k.clone(), v.clone());
+                            }
+                        }
+                        (txs, merged)
+                    }
+                    Some(Value::Array(txs)) => (txs, second_cfg.cloned().unwrap_or_default()),
+                    _ => {
+                        return err_outcome(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                            "blood-svm",
+                        );
+                    }
+                }
+            }
+            Value::Object(obj) => {
+                let Some(txs) = obj
+                    .get("encodedTransactions")
+                    .and_then(Value::as_array)
+                else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                        "blood-svm",
+                    );
+                };
+                (txs, obj.clone())
+            }
+            _ => {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+                    "blood-svm",
+                );
+            }
+        };
+
+        if raw_txs.is_empty() || raw_txs.len() > MAX_BUNDLE_TXS {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Bundle must contain between 1 and 5 transactions",
+                "blood-svm",
+            );
+        }
+
+        let explicit_encoding = match cfg_map.get("encoding").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => match v.as_str() {
+                Some("base64") => Some("base64"),
+                Some("base58") => Some("base58"),
+                _ => {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Unsupported encoding: use \"base64\" or \"base58\"",
+                        "blood-svm",
+                    );
+                }
+            },
+        };
+        let want_inner = cfg_map
+            .get("innerInstructions")
+            .and_then(Value::as_bool)
+            == Some(true);
+
+        let mut wire_txs = Vec::with_capacity(raw_txs.len());
+        let mut tx_sigs: Vec<Option<String>> = Vec::with_capacity(raw_txs.len());
+        for (i, item) in raw_txs.iter().enumerate() {
+            let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    &format!("Bundle transaction[{i}] must be a non-empty encoded string"),
+                    "blood-svm",
+                );
+            };
+            let wire = match decode_tx_wire(raw, explicit_encoding) {
+                Ok(b) => b,
+                Err(msg) => {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        &format!("Bundle transaction[{i}]: {msg}"),
+                        "blood-svm",
+                    );
+                }
+            };
+            tx_sigs.push(extract_first_tx_signature(&wire).ok().map(|s| encode_signature(&s)));
+            wire_txs.push(wire);
+        }
+
+        let sim_path = if want_inner {
+            "/market/rpc/simulate-bundle?inner=1"
+        } else {
+            "/market/rpc/simulate-bundle"
+        };
+        let payload = encode_simulate_bundle_payload(&wire_txs);
+
+        let mut hydrated_from_state = false;
+        if let Some(mut sim) = self
+            .post_node_json(sim_path, "application/octet-stream", payload.clone(), true)
+            .await
+        {
+            if sim.get("sure").and_then(Value::as_bool) == Some(false) {
+                let needed = collect_missing_and_stale_keys(&sim);
+                if !needed.is_empty() && needed.len() <= MAX_ACCOUNTS_BATCH {
+                    let hint_slot = json_u64_any(&sim, &["slot"]).unwrap_or(0);
+                    if self.hydrate_svm_from_nvme(&needed, hint_slot).await {
+                        if let Some(retried) = self
+                            .post_node_json(sim_path, "application/octet-stream", payload, true)
+                            .await
+                        {
+                            sim = retried;
+                            hydrated_from_state = true;
+                        }
+                    }
+                }
+            }
+
+            if sim.get("sure").and_then(Value::as_bool) == Some(true) {
+                if let Some(formatted) = format_svm_simulate_bundle(&sim, &tx_sigs, want_inner) {
+                    return ok_outcome(
+                        id,
+                        formatted,
+                        if hydrated_from_state {
+                            "blood-state"
+                        } else {
+                            "blood-svm"
+                        },
+                    );
+                }
+            } else {
+                return err_outcome(
+                    id,
+                    ERR_SERVER_ERROR,
+                    "Bundle simulation could not resolve all required account state locally",
+                    "blood-svm",
+                );
+            }
+        }
+
+        // Fallback: run sequential local `/market/rpc/simulate` for each tx when `/simulate-bundle` is unavailable.
+        let single_path = if want_inner {
+            "/market/rpc/simulate?inner=1"
+        } else {
+            "/market/rpc/simulate"
+        };
+        let mut results = Vec::with_capacity(wire_txs.len());
+        let mut total_cu: u64 = 0;
+        let mut max_slot: u64 = 0;
+        let mut failed_index: Option<usize> = None;
+
+        for (idx, wire) in wire_txs.into_iter().enumerate() {
+            let Some(sim) = self
+                .post_node_json(single_path, "application/octet-stream", wire, true)
+                .await
+            else {
+                return err_outcome(
+                    id,
+                    ERR_SERVER_ERROR,
+                    "Blood SVM bundle simulator unavailable",
+                    "blood-svm",
+                );
+            };
+            if sim.get("sure").and_then(Value::as_bool) != Some(true) {
+                return err_outcome(
+                    id,
+                    ERR_SERVER_ERROR,
+                    "Bundle simulation could not resolve all required account state locally",
+                    "blood-svm",
+                );
+            }
+            max_slot = max_slot.max(json_u64_any(&sim, &["slot"]).unwrap_or(0));
+            let err_val = sim.get("err").cloned().unwrap_or(Value::Null);
+            let cu = json_u64_any(&sim, &["unitsConsumed", "units_consumed"]).unwrap_or(0);
+            total_cu = total_cu.saturating_add(cu);
+            let logs = sim
+                .get("logs")
+                .cloned()
+                .filter(Value::is_array)
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            let return_data = sim
+                .get("returnData")
+                .or_else(|| sim.get("return_data"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let inner = if want_inner {
+                sim.get("innerInstructions")
+                    .or_else(|| sim.get("inner_instructions"))
+                    .cloned()
+                    .filter(Value::is_array)
+                    .unwrap_or_else(|| Value::Array(Vec::new()))
+            } else {
+                Value::Null
+            };
+
+            let failed_here = !err_val.is_null();
+            results.push(json!({
+                "err": err_val,
+                "logs": logs,
+                "unitsConsumed": cu,
+                "returnData": return_data,
+                "innerInstructions": inner,
+            }));
+            if failed_here && failed_index.is_none() {
+                failed_index = Some(idx);
+                break;
+            }
+        }
+
+        let summary = match failed_index {
+            None => json!("succeeded"),
+            Some(fi) => {
+                let tx_err = results
+                    .get(fi)
+                    .and_then(|r| r.get("err"))
+                    .cloned()
+                    .unwrap_or_else(|| json!("failed"));
+                let tx_sig = tx_sigs.get(fi).and_then(|s| s.clone());
+                json!({
+                    "failed": {
+                        "error": {
+                            "TransactionFailure": [fi, tx_err],
+                        },
+                        "txSignature": tx_sig,
+                    }
+                })
+            }
+        };
+
+        ok_outcome(
+            id,
+            json!({
+                "context": {
+                    "apiVersion": "blood-svm",
+                    "slot": max_slot,
+                },
+                "value": {
+                    "summary": summary,
+                    "transactionResults": results,
+                    "totalUnitsConsumed": total_cu,
+                }
+            }),
+            "blood-svm",
+        )
+    }
+
+    async fn rpc_get_bundle_statuses(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let bundle_ids = match parse_bundle_id_list(params) {
+            Ok(ids) => ids,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-jito"),
+        };
+
+        let res = match self.jito.get_bundle_statuses(&bundle_ids).await {
+            Ok(r) => r,
+            Err(err) => {
+                let (code, message) = map_jito_error(&err);
+                return err_outcome(id, code, &sanitize_error_message(&message), "blood-jito");
+            }
+        };
+
+        let mut context_slot = res.result.context.slot;
+        let mut merged_values: Vec<Value> = Vec::new();
+        let mut found_ids: HashSet<String> = HashSet::new();
+
+        for item in res.result.value.into_iter().flatten() {
+            found_ids.insert(item.bundle_id.to_ascii_lowercase());
+            if let Ok(v) = serde_json::to_value(item) {
+                merged_values.push(v);
+            }
+        }
+
+        // Cross-verify any missing tracked bundles against local RocksDB NVMe (0 external RPC).
+        let missing_tracked: Vec<(String, Vec<String>)> = {
+            let tracker = self
+                .tracked_bundles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            for bid in &bundle_ids {
+                let norm = bid.to_ascii_lowercase();
+                if found_ids.contains(&norm) || !seen.insert(norm) {
+                    continue;
+                }
+                if let Some(sigs) = tracker.get(bid) {
+                    out.push((bid.clone(), sigs));
+                }
+            }
+            out
+        };
+
+        let mut synthesized = false;
+        if !missing_tracked.is_empty() {
+            let mut unique_sigs = Vec::new();
+            let mut seen_sig = HashSet::new();
+            for (_, sigs) in &missing_tracked {
+                for s in sigs {
+                    if let Some(bytes) = decode_signature(s) {
+                        if seen_sig.insert(bytes) {
+                            unique_sigs.push(bytes);
+                        }
+                    }
+                }
+            }
+            if !unique_sigs.is_empty() {
+                let db = Arc::clone(&self.db);
+                let query_sigs = unique_sigs.clone();
+                if let Ok(Ok(statuses)) =
+                    tokio::task::spawn_blocking(move || db.get_txs_status_batch(&query_sigs)).await
+                {
+                    let mut by_sig: HashMap<[u8; 64], (u64, Option<String>)> = HashMap::new();
+                    for (sig_b, maybe_st) in unique_sigs.into_iter().zip(statuses.into_iter()) {
+                        if let Some(st) = maybe_st {
+                            context_slot = context_slot.max(st.0);
+                            by_sig.insert(sig_b, st);
+                        }
+                    }
+                    for (bid, sigs) in missing_tracked {
+                        let mut all_landed = true;
+                        let mut max_bundle_slot = 0u64;
+                        let mut first_err: Option<Value> = None;
+                        for s in &sigs {
+                            let Some(sig_b) = decode_signature(s) else {
+                                all_landed = false;
+                                break;
+                            };
+                            let Some((slot, err_opt)) = by_sig.get(&sig_b) else {
+                                all_landed = false;
+                                break;
+                            };
+                            max_bundle_slot = max_bundle_slot.max(*slot);
+                            if first_err.is_none() && err_opt.is_some() {
+                                first_err = Some(err_option_to_json(err_opt.clone()));
+                            }
+                        }
+                        if all_landed {
+                            context_slot = context_slot.max(max_bundle_slot);
+                            let err_field = match first_err {
+                                None => json!({ "Ok": Value::Null }),
+                                Some(e) => json!({ "Err": e }),
+                            };
+                            merged_values.push(json!({
+                                "bundle_id": bid,
+                                "transactions": sigs,
+                                "slot": max_bundle_slot,
+                                "confirmation_status": "confirmed",
+                                "err": err_field,
+                            }));
+                            synthesized = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let source = if synthesized && found_ids.is_empty() {
+            "blood-state"
+        } else if synthesized {
+            "mixed"
+        } else {
+            "blood-jito"
+        };
+
+        ok_outcome(
+            id,
+            json!({
+                "context": { "slot": context_slot },
+                "value": merged_values,
+            }),
+            source,
+        )
+    }
+
+    async fn rpc_get_inflight_bundle_statuses(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let bundle_ids = match parse_bundle_id_list(params) {
+            Ok(ids) => ids,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-jito"),
+        };
+
+        match self.jito.get_inflight_bundle_statuses(&bundle_ids).await {
+            Ok(res) => match serde_json::to_value(res.result) {
+                Ok(val) => ok_outcome(id, val, "blood-jito"),
+                Err(err) => err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("failed to encode Jito inflight status: {err}"),
+                    "blood-jito",
+                ),
+            },
+            Err(err) => {
+                let (code, message) = map_jito_error(&err);
+                err_outcome(id, code, &sanitize_error_message(&message), "blood-jito")
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // DAS & Blood-Native Methods
+    // -----------------------------------------------------------------------
+
+    async fn rpc_get_asset(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(mint_str) = extract_address_param(params, &["id", "mint", "address"]) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected { id: <mint> } or [<mint>]",
+                "blood-svm",
+            );
+        };
+        let Some(mint_key) = decode_pubkey(&mint_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected { id: <mint> } or [<mint>]",
+                "blood-svm",
+            );
+        };
+
+        let db = Arc::clone(&self.db);
+        let db_fut = tokio::task::spawn_blocking(move || {
+            let head = db.indexed_slot().max(db.snapshot_slot());
+            let acct = db.get_account(&mint_key)?;
+            Ok::<_, anyhow::Error>((head, acct))
+        });
+
+        let das_path = format!("/market/das/asset/{mint_str}");
+        let rpc_path = format!("/market/rpc/asset/{mint_str}");
+        let svm_fut = async {
+            if let Some(v) = self.fetch_node_json(&das_path, false).await {
+                if v.get("found").and_then(Value::as_bool) != Some(false) {
+                    return Some(v);
+                }
+            }
+            self.fetch_node_json(&rpc_path, false).await
+        };
+
+        let (db_res, svm_opt) = tokio::join!(db_fut, svm_fut);
+        let db_mint = db_res
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|(_, maybe_acct)| {
+                maybe_acct.and_then(|a| {
+                    if a.lamports > 0 {
+                        parse_spl_mint_account(&a.owner, &a.data)
+                    } else {
+                        None
+                    }
+                })
+            });
+
+        let svm_found = svm_opt
+            .as_ref()
+            .filter(|v| v.get("found").and_then(Value::as_bool) != Some(false));
+
+        if svm_found.is_none() && db_mint.is_none() {
+            return err_outcome(id, ERR_SERVER_ERROR, "Asset not found", "blood-state");
+        }
+
+        let source = if svm_found.is_some() {
+            "blood-svm"
+        } else {
+            "blood-state"
+        };
+        let asset_json = format_das_asset_json(&mint_str, svm_found, db_mint.as_ref());
+        ok_outcome(id, asset_json, source)
+    }
+
+    async fn rpc_get_assets_by_owner(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(owner_str) =
+            extract_address_param(params, &["ownerAddress", "owner", "address"])
+        else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected { ownerAddress: <wallet>, page?, limit? } or [<wallet>]",
+                "blood-svm",
+            );
+        };
+        let Some(owner_key) = decode_pubkey(&owner_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid ownerAddress",
+                "blood-svm",
+            );
+        };
+
+        let opt_obj = match params {
+            Value::Object(m) => Some(m),
+            Value::Array(arr) => arr
+                .first()
+                .and_then(Value::as_object)
+                .or_else(|| arr.get(1).and_then(Value::as_object)),
+            _ => None,
+        };
+        let page = opt_obj
+            .and_then(|o| o.get("page"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 1_000) as usize;
+        let limit = opt_obj
+            .and_then(|o| o.get("limit"))
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(1, 1_000) as usize;
+
+        let db = Arc::clone(&self.db);
+        let db_fut = tokio::task::spawn_blocking(move || {
+            let entries = db.get_owner_tokens(&owner_key, None, None, MAX_TOKENS_LIMIT)?;
+            let mut unique_mints = Vec::new();
+            let mut seen = HashSet::new();
+            for e in &entries {
+                if seen.insert(e.mint) {
+                    unique_mints.push(e.mint);
+                }
+            }
+            let mut mint_decimals = HashMap::new();
+            if !unique_mints.is_empty() {
+                let mint_accts = db.get_accounts_batch(&unique_mints)?;
+                for (mint_pk, maybe_acct) in unique_mints.into_iter().zip(mint_accts.into_iter()) {
+                    if let Some(m) = maybe_acct {
+                        if let Some(dec) = parse_spl_mint_decimals(&m) {
+                            mint_decimals.insert(mint_pk, dec);
+                        }
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>((entries, mint_decimals))
+        });
+
+        let das_path = format!("/market/das/owner/{owner_str}");
+        let rpc_path = format!("/market/rpc/tokens/{owner_str}");
+        let svm_fut = async {
+            if let Some(v) = self.fetch_node_json(&das_path, false).await {
+                return Some(v);
+            }
+            self.fetch_node_json(&rpc_path, false).await
+        };
+
+        let (db_res, svm_opt) = tokio::join!(db_fut, svm_fut);
+        let (db_entries, mint_decimals) = db_res
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| (Vec::new(), HashMap::new()));
+
+        let has_svm = svm_opt.is_some();
+        let result = format_das_assets_by_owner_json(
+            &owner_str,
+            svm_opt.as_ref(),
+            &db_entries,
+            &mint_decimals,
+            page,
+            limit,
+        );
+        let source = if has_svm && !db_entries.is_empty() {
+            "mixed"
+        } else if has_svm {
+            "blood-svm"
+        } else {
+            "blood-state"
+        };
+        ok_outcome(id, result, source)
+    }
+
+    async fn rpc_blood_get_explorer_overview(&self, id: Value) -> DispatchOutcome {
+        let (overview_opt, live_opt) = tokio::join!(
+            self.fetch_node_json("/market/explorer/overview", false),
+            self.cached_live()
+        );
+        if let Some(overview) = overview_opt {
+            return ok_outcome(id, overview, "blood-svm");
+        }
+        if let Some(live) = live_opt {
+            return ok_outcome(id, (*live).clone(), "blood-node");
+        }
+        err_outcome(
+            id,
+            ERR_SERVER_ERROR,
+            "Blood Explorer overview unavailable",
+            "blood-svm",
+        )
+    }
+
+    async fn rpc_blood_get_funding_ancestry(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(wallet) = extract_address_param(params, &["address", "wallet"]) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected [<wallet>] or { address: <wallet> }",
+                "blood-svm",
+            );
+        };
+        let Some(raw) = self
+            .fetch_node_json(&format!("/market/explorer/address/{wallet}"), false)
+            .await
+        else {
+            return err_outcome(
+                id,
+                ERR_SERVER_ERROR,
+                "Blood SVM funding ancestry unavailable",
+                "blood-svm",
+            );
+        };
+
+        let funding_chain = raw
+            .get("fundingChain")
+            .or_else(|| raw.get("funding_chain"))
+            .or_else(|| raw.get("funders"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let funded_children = raw
+            .get("fundedChildren")
+            .or_else(|| raw.get("funded_children"))
+            .or_else(|| raw.get("funded"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let root_funder = funding_chain.last().cloned().unwrap_or(Value::Null);
+        let label = raw.get("label").cloned().unwrap_or(Value::Null);
+        let label_kind = raw
+            .get("labelKind")
+            .or_else(|| raw.get("label_kind"))
+            .cloned()
+            .unwrap_or(Value::Null);
+
+        let hops = funding_chain.len();
+        ok_outcome(
+            id,
+            json!({
+                "address": wallet,
+                "label": label,
+                "labelKind": label_kind,
+                "hops": hops,
+                "fundingChain": funding_chain,
+                "fundedChildren": funded_children,
+                "rootFunder": root_funder,
+                "source": "blood-svm",
+            }),
+            "blood-svm",
+        )
+    }
+
+    async fn rpc_blood_get_terminal_spoofs(&self, id: Value, params: &Value) -> DispatchOutcome {
+        let Some(addr) = extract_address_param(params, &["address", "wallet", "mint"]) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected [<wallet>] or { address: <wallet> }",
+                "blood-svm",
+            );
+        };
+        let raw = match self
+            .fetch_node_json(&format!("/market/explorer/address/{addr}"), false)
+            .await
+        {
+            Some(v) => v,
+            None => match self
+                .fetch_node_json(&format!("/market/explorer/coin/{addr}"), false)
+                .await
+            {
+                Some(v) => v,
+                None => {
+                    return err_outcome(
+                        id,
+                        ERR_SERVER_ERROR,
+                        "Blood SVM terminal telemetry unavailable",
+                        "blood-svm",
+                    );
+                }
+            },
+        };
+
+        let terminals = raw
+            .get("terminals")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let spoofs = raw
+            .get("spoofs")
+            .or_else(|| raw.get("maskEvents"))
+            .or_else(|| raw.get("mask_events"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let total_masked: u64 = spoofs
+            .iter()
+            .map(|s| json_u64_any(s, &["count"]).unwrap_or(1))
+            .sum();
+        let primary_terminal = terminals.first().cloned().unwrap_or(Value::Null);
+        let caught_spoofing = !spoofs.is_empty();
+
+        ok_outcome(
+            id,
+            json!({
+                "address": addr,
+                "primaryTerminal": primary_terminal,
+                "terminals": terminals,
+                "spoofs": spoofs,
+                "totalMaskedTrades": total_masked,
+                "caughtSpoofing": caught_spoofing,
+                "source": "blood-svm",
+            }),
+            "blood-svm",
+        )
+    }
+}
+
+/// CORS preflight handler for cross-origin Solana JSON-RPC 2.0 callers.
+pub async fn handle_rpc_options() -> Response {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, GET, OPTIONS")
+        .header(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Content-Type, solana-client",
+        )
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms",
+        )
+        .header(header::ACCESS_CONTROL_MAX_AGE, "86400")
+        .header(HeaderName::from_static("x-blood-source"), "blood-state")
+        .header(HeaderName::from_static("x-blood-rpc-calls"), "0")
+        .header(HeaderName::from_static("x-blood-latency-ms"), "0")
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// JSON-RPC capability summary handler (`GET /`, `GET /rpc`, `GET /state/rpc`).
+pub async fn handle_rpc_get(State(state): State<Arc<crate::http::AppState>>) -> Response {
+    state.rpc.handle_get().await
+}
+
+/// Native single-hop JSON-RPC 2.0 POST handler (`POST /`, `POST /rpc`, `POST /state/rpc`).
+pub async fn handle_rpc_post(
+    State(state): State<Arc<crate::http::AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    state.rpc.handle_post(&headers, body).await
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 Envelope Parsing, Validation & Response Builders
+// ---------------------------------------------------------------------------
+
+struct RpcRequest {
+    id: Value,
+    method: String,
+    params: Value,
+}
+
+enum ParsedItem {
+    Valid(RpcRequest),
+    Invalid(Value),
+}
+
+struct ParsedEnvelope {
+    batch: bool,
+    items: Vec<ParsedItem>,
+}
+
+impl ParsedEnvelope {
+    fn contains_method(&self, target: &str) -> bool {
+        self.items.iter().any(|item| match item {
+            ParsedItem::Valid(req) => req.method == target,
+            ParsedItem::Invalid(_) => false,
+        })
+    }
+}
+
+struct DispatchOutcome {
+    response: Value,
+    source: &'static str,
+}
+
+fn ok_outcome(id: Value, result: Value, source: &'static str) -> DispatchOutcome {
+    DispatchOutcome {
+        response: make_rpc_result(id, result),
+        source,
+    }
+}
+
+fn err_outcome(id: Value, code: i64, message: &str, source: &'static str) -> DispatchOutcome {
+    DispatchOutcome {
+        response: make_rpc_error(id, code, message, None),
+        source,
+    }
+}
+
+fn make_rpc_result(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn make_rpc_error(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
+    let mut err_obj = Map::new();
+    err_obj.insert("code".to_string(), json!(code));
+    err_obj.insert("message".to_string(), json!(message));
+    if let Some(d) = data {
+        err_obj.insert("data".to_string(), d);
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": Value::Object(err_obj),
+    })
+}
+
+fn validate_rpc_item(raw: Value) -> ParsedItem {
+    let Value::Object(mut obj) = raw else {
+        return ParsedItem::Invalid(make_rpc_error(
+            Value::Null,
+            ERR_INVALID_REQUEST,
+            "Invalid Request",
+            None,
+        ));
+    };
+
+    let id = match obj.remove("id") {
+        None | Some(Value::Null) => Value::Null,
+        Some(v @ Value::String(_)) | Some(v @ Value::Number(_)) => v,
+        Some(_) => {
+            return ParsedItem::Invalid(make_rpc_error(
+                Value::Null,
+                ERR_INVALID_REQUEST,
+                "Invalid JSON-RPC id",
+                None,
+            ));
+        }
+    };
+
+    let version_ok = obj
+        .get("jsonrpc")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v == "2.0");
+    if !version_ok {
+        return ParsedItem::Invalid(make_rpc_error(
+            id,
+            ERR_INVALID_REQUEST,
+            "jsonrpc must be \"2.0\"",
+            None,
+        ));
+    }
+
+    let method = match obj.remove("method") {
+        Some(Value::String(s)) if !s.is_empty() && s.len() <= 64 => s,
+        _ => {
+            return ParsedItem::Invalid(make_rpc_error(
+                id,
+                ERR_INVALID_REQUEST,
+                "method must be a non-empty string",
+                None,
+            ));
+        }
+    };
+
+    let params = match obj.remove("params") {
+        None | Some(Value::Null) => Value::Array(Vec::new()),
+        Some(v @ Value::Array(_)) | Some(v @ Value::Object(_)) => v,
+        Some(_) => {
+            return ParsedItem::Invalid(make_rpc_error(
+                id,
+                ERR_INVALID_PARAMS,
+                "params must be an array or object",
+                None,
+            ));
+        }
+    };
+
+    ParsedItem::Valid(RpcRequest { id, method, params })
+}
+
+fn parse_rpc_envelope(raw: Value) -> Result<ParsedEnvelope, Value> {
+    match raw {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Err(make_rpc_error(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    "Empty JSON-RPC batch",
+                    None,
+                ));
+            }
+            if items.len() > MAX_BATCH_SIZE {
+                return Err(make_rpc_error(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    &format!("Batch size exceeds limit of {MAX_BATCH_SIZE} requests"),
+                    None,
+                ));
+            }
+            Ok(ParsedEnvelope {
+                batch: true,
+                items: items.into_iter().map(validate_rpc_item).collect(),
+            })
+        }
+        Value::Object(_) => Ok(ParsedEnvelope {
+            batch: false,
+            items: vec![validate_rpc_item(raw)],
+        }),
+        _ => Err(make_rpc_error(
+            Value::Null,
+            ERR_INVALID_REQUEST,
+            "Invalid Request",
+            None,
+        )),
+    }
+}
+
+fn merge_sources(sources: &[&'static str]) -> &'static str {
+    let Some(&first) = sources.first() else {
+        return "blood-state";
+    };
+    if sources.iter().all(|&s| s == first) {
+        first
+    } else {
+        "mixed"
+    }
+}
+
+fn build_json_response(
+    status: StatusCode,
+    body: &Value,
+    source: &'static str,
+    started: Instant,
+    cache_control: &'static str,
+) -> Response {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let latency_str = format!("{latency_ms:.2}");
+
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, cache_control)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, GET, OPTIONS")
+        .header(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Content-Type, solana-client",
+        )
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms",
+        )
+        .header(HeaderName::from_static("x-blood-source"), source)
+        .header(HeaderName::from_static("x-blood-rpc-calls"), "0")
+        .header(
+            HeaderName::from_static("x-blood-latency-ms"),
+            HeaderValue::from_str(&latency_str).unwrap_or_else(|_| HeaderValue::from_static("0")),
+        )
+        .body(Body::from(payload))
+        .unwrap_or_else(|_| Response::new(Body::from("{}")))
+}
+
+fn parse_ip_token(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(sa.ip());
+    }
+    None
+}
+
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff.split(',') {
+            if let Some(ip) = parse_ip_token(part) {
+                return ip.to_string();
+            }
+        }
+    }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        if let Some(ip) = parse_ip_token(xri) {
+            return ip.to_string();
+        }
+    }
+    "local".to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Parameter, Encoding, SPL Mint & Token Helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountEncoding {
+    Base64,
+    Base64Zstd,
+    Base58,
+    JsonParsed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DataSlice {
+    offset: usize,
+    length: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSplMint {
+    mint_authority: Option<[u8; 32]>,
+    supply: u64,
+    decimals: u8,
+    is_initialized: bool,
+    freeze_authority: Option<[u8; 32]>,
+    token_program: [u8; 32],
+}
+
+fn param_arr_get(params: &Value, index: usize) -> Option<&Value> {
+    params.as_array().and_then(|a| a.get(index))
+}
+
+fn validate_optional_config_arg(params: &Value, index: usize) -> Result<(), &'static str> {
+    match param_arr_get(params, index) {
+        None | Some(Value::Null) | Some(Value::Object(_)) => Ok(()),
+        Some(_) => Err("Optional config parameter must be an object"),
+    }
+}
+
+fn parse_account_config(
+    raw: Option<&Value>,
+) -> Result<(AccountEncoding, Option<DataSlice>), &'static str> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok((AccountEncoding::Base64, None));
+    };
+    let Some(cfg) = val.as_object() else {
+        return Err("Optional config parameter must be an object");
+    };
+
+    let encoding = match cfg.get("encoding").filter(|v| !v.is_null()) {
+        None => AccountEncoding::Base64,
+        Some(v) => match v.as_str() {
+            Some("base64") => AccountEncoding::Base64,
+            Some("base64+zstd") => AccountEncoding::Base64Zstd,
+            Some("base58") => AccountEncoding::Base58,
+            Some("jsonParsed") => AccountEncoding::JsonParsed,
+            _ => return Err("Unsupported encoding: use base64, base64+zstd, base58, or jsonParsed"),
+        },
+    };
+
+    let data_slice = match cfg.get("dataSlice").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let Some(ds) = v.as_object() else {
+                return Err("dataSlice must be an object with offset and length");
+            };
+            let Some(offset) = ds.get("offset").and_then(Value::as_u64) else {
+                return Err("dataSlice.offset must be a non-negative integer");
+            };
+            let Some(length) = ds.get("length").and_then(Value::as_u64) else {
+                return Err("dataSlice.length must be a non-negative integer");
+            };
+            Some(DataSlice {
+                offset: offset.min(usize::MAX as u64) as usize,
+                length: length.min(usize::MAX as u64) as usize,
+            })
+        }
+    };
+
+    Ok((encoding, data_slice))
+}
+
+fn parse_spl_mint_account(owner: &[u8; 32], data: &[u8]) -> Option<ParsedSplMint> {
+    if *owner != SPL_TOKEN_PROGRAM_ID && *owner != TOKEN_2022_PROGRAM_ID {
+        return None;
+    }
+    // Classic SPL Mint is strictly 82 bytes; Token-2022 Mint is 82 bytes or >165 bytes with AccountType::Mint (1) at byte 165.
+    let valid_len = if *owner == SPL_TOKEN_PROGRAM_ID {
+        data.len() == 82
+    } else {
+        data.len() == 82 || (data.len() > 165 && data[165] == 1)
+    };
+    if !valid_len {
+        return None;
+    }
+    let mint_auth_opt = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    let freeze_auth_opt = u32::from_le_bytes(data[46..50].try_into().ok()?);
+    let is_init_byte = data[45];
+    if mint_auth_opt > 1 || freeze_auth_opt > 1 || is_init_byte > 1 {
+        return None;
+    }
+    let mint_authority = if mint_auth_opt == 1 {
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&data[4..36]);
+        Some(k)
+    } else {
+        None
+    };
+    let supply = u64::from_le_bytes(data[36..44].try_into().ok()?);
+    let decimals = data[44];
+    let freeze_authority = if freeze_auth_opt == 1 {
+        let mut k = [0u8; 32];
+        k.copy_from_slice(&data[50..82]);
+        Some(k)
+    } else {
+        None
+    };
+    Some(ParsedSplMint {
+        mint_authority,
+        supply,
+        decimals,
+        is_initialized: is_init_byte == 1,
+        freeze_authority,
+        token_program: *owner,
+    })
+}
+
+fn parse_spl_mint_decimals(acct: &StoredAccount) -> Option<u8> {
+    if acct.lamports == 0 {
+        return None;
+    }
+    let mint = parse_spl_mint_account(&acct.owner, &acct.data)?;
+    if !mint.is_initialized {
+        return None;
+    }
+    Some(mint.decimals)
+}
+
+fn format_ui_amount_string(amount: u64, decimals: u8) -> String {
+    let dec = decimals as usize;
+    if dec == 0 || amount == 0 {
+        return amount.to_string();
+    }
+    let s = amount.to_string();
+    if s.len() <= dec {
+        let zeros = dec - s.len();
+        let frac = format!("{}{}", "0".repeat(zeros), s);
+        let trimmed = frac.trim_end_matches('0');
+        if trimmed.is_empty() {
+            "0".to_string()
+        } else {
+            format!("0.{trimmed}")
+        }
+    } else {
+        let split = s.len() - dec;
+        let whole = &s[..split];
+        let frac = s[split..].trim_end_matches('0');
+        if frac.is_empty() {
+            whole.to_string()
+        } else {
+            format!("{whole}.{frac}")
+        }
+    }
+}
+
+fn token_amount_json(amount: u64, decimals: u8) -> Value {
+    let ui_amount_string = format_ui_amount_string(amount, decimals);
+    let ui_amount = if amount == 0 {
+        json!(0)
+    } else {
+        ui_amount_string
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| json!(0))
+    };
+    json!({
+        "amount": amount.to_string(),
+        "decimals": decimals,
+        "uiAmount": ui_amount,
+        "uiAmountString": ui_amount_string,
+    })
+}
+
+fn slice_bytes(data: &[u8], data_slice: Option<DataSlice>) -> &[u8] {
+    match data_slice {
+        None => data,
+        Some(ds) => {
+            let start = ds.offset.min(data.len());
+            let end = start.saturating_add(ds.length).min(data.len());
+            &data[start..end]
+        }
+    }
+}
+
+fn encode_account_value(
+    acct: &StoredAccount,
+    encoding: AccountEncoding,
+    data_slice: Option<DataSlice>,
+    mint_decimals: &HashMap<[u8; 32], u8>,
+) -> Result<Value, &'static str> {
+    let space = acct.data.len();
+    let encoded_data = match encoding {
+        AccountEncoding::Base64 => {
+            let slice = slice_bytes(&acct.data, data_slice);
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(slice),
+                "base64"
+            ])
+        }
+        AccountEncoding::Base64Zstd => {
+            let slice = slice_bytes(&acct.data, data_slice);
+            let compressed = zstd::encode_all(slice, 3)
+                .map_err(|_| "failed to compress account data with zstd")?;
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(&compressed),
+                "base64+zstd"
+            ])
+        }
+        AccountEncoding::Base58 => {
+            let slice = slice_bytes(&acct.data, data_slice);
+            if slice.len() > MAX_BASE58_ACCOUNT_LEN {
+                return Err(
+                    "Encoded binary (base 58) data should be less than 128 bytes, please use Base64 encoding.",
+                );
+            }
+            json!([bs58::encode(slice).into_string(), "base58"])
+        }
+        AccountEncoding::JsonParsed => {
+            encode_json_parsed_account_data(acct, mint_decimals)
+        }
+    };
+
+    Ok(json!({
+        "data": encoded_data,
+        "executable": acct.executable,
+        "lamports": acct.lamports,
+        "owner": encode_pubkey(&acct.owner),
+        "rentEpoch": acct.rent_epoch,
+        "space": space,
+    }))
+}
+
+fn encode_json_parsed_account_data(
+    acct: &StoredAccount,
+    mint_decimals: &HashMap<[u8; 32], u8>,
+) -> Value {
+    let program_name = if acct.owner == TOKEN_2022_PROGRAM_ID {
+        "spl-token-2022"
+    } else if acct.owner == SPL_TOKEN_PROGRAM_ID {
+        "spl-token"
+    } else {
+        return json!([
+            base64::engine::general_purpose::STANDARD.encode(&acct.data),
+            "base64"
+        ]);
+    };
+
+    if let Some((mint_pk, owner_pk, amount, _tag)) =
+        parse_token_account_meta(&acct.owner, &acct.data)
+    {
+        let decimals = mint_decimals.get(&mint_pk).copied().unwrap_or(0);
+        let state = match acct.data[108] {
+            0 => "uninitialized",
+            2 => "frozen",
+            _ => "initialized",
+        };
+        let is_native = u32::from_le_bytes(acct.data[109..113].try_into().unwrap()) == 1;
+
+        let mut info = Map::new();
+        info.insert("isNative".to_string(), json!(is_native));
+        info.insert("mint".to_string(), json!(encode_pubkey(&mint_pk)));
+        info.insert("owner".to_string(), json!(encode_pubkey(&owner_pk)));
+        info.insert("state".to_string(), json!(state));
+        info.insert(
+            "tokenAmount".to_string(),
+            token_amount_json(amount, decimals),
+        );
+
+        if is_native {
+            let reserve = u64::from_le_bytes(acct.data[113..121].try_into().unwrap());
+            info.insert(
+                "rentExemptReserve".to_string(),
+                token_amount_json(reserve, decimals),
+            );
+        }
+
+        if u32::from_le_bytes(acct.data[72..76].try_into().unwrap()) == 1 {
+            let mut del_pk = [0u8; 32];
+            del_pk.copy_from_slice(&acct.data[76..108]);
+            let del_amt = u64::from_le_bytes(acct.data[121..129].try_into().unwrap());
+            info.insert("delegate".to_string(), json!(encode_pubkey(&del_pk)));
+            info.insert(
+                "delegatedAmount".to_string(),
+                token_amount_json(del_amt, decimals),
+            );
+        }
+
+        if u32::from_le_bytes(acct.data[129..133].try_into().unwrap()) == 1 {
+            let mut close_pk = [0u8; 32];
+            close_pk.copy_from_slice(&acct.data[133..165]);
+            info.insert(
+                "closeAuthority".to_string(),
+                json!(encode_pubkey(&close_pk)),
+            );
+        }
+
+        return json!({
+            "parsed": {
+                "info": Value::Object(info),
+                "type": "account",
+            },
+            "program": program_name,
+            "space": acct.data.len(),
+        });
+    }
+
+    if let Some(mint) = parse_spl_mint_account(&acct.owner, &acct.data) {
+        return json!({
+            "parsed": {
+                "info": {
+                    "decimals": mint.decimals,
+                    "freezeAuthority": mint.freeze_authority.as_ref().map(encode_pubkey),
+                    "isInitialized": mint.is_initialized,
+                    "mintAuthority": mint.mint_authority.as_ref().map(encode_pubkey),
+                    "supply": mint.supply.to_string(),
+                },
+                "type": "mint",
+            },
+            "program": program_name,
+            "space": acct.data.len(),
+        });
+    }
+
+    json!([
+        base64::engine::general_purpose::STANDARD.encode(&acct.data),
+        "base64"
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Localhost Blood SVM / Node Payload Parsers & Formatters
+// ---------------------------------------------------------------------------
+
+fn json_u64_any(obj: &Value, keys: &[&str]) -> Option<u64> {
+    let map = obj.as_object()?;
+    for key in keys {
+        if let Some(v) = map.get(*key) {
+            if let Some(n) = v.as_u64() {
+                return Some(n);
+            }
+            if let Some(f) = v.as_f64() {
+                if f.is_finite() && f >= 0.0 && f <= (u64::MAX as f64) {
+                    return Some(f as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn json_f64_any(obj: &Value, keys: &[&str]) -> Option<f64> {
+    let map = obj.as_object()?;
+    for key in keys {
+        if let Some(v) = map.get(*key) {
+            if let Some(f) = v.as_f64() {
+                if f.is_finite() && f >= 0.0 {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_live_slot(raw: &Value) -> Option<u64> {
+    let mut slot = json_u64_any(raw, &["slot"]).unwrap_or(0);
+    if let Some(blk_slot) = raw.get("block").and_then(|b| json_u64_any(b, &["slot"])) {
+        slot = slot.max(blk_slot);
+    }
+    if slot > 0 {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+fn parse_live_block_height(raw: &Value) -> Option<u64> {
+    json_u64_any(raw, &["blockHeight", "block_height"])
+        .filter(|&v| v > 0)
+        .or_else(|| parse_live_slot(raw))
+}
+
+fn parse_svm_account_response(
+    raw: &Value,
+    fallback_slot: u64,
+) -> Option<(u64, Option<StoredAccount>)> {
+    let obj = raw.as_object()?;
+    let known = obj.get("known").and_then(Value::as_bool)?;
+    let sure = obj.get("sure").and_then(Value::as_bool)?;
+    let stale = obj.get("stale").and_then(Value::as_bool).unwrap_or(false);
+    if !known || !sure || stale {
+        return None;
+    }
+    if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let slot = json_u64_any(raw, &["slot"]).unwrap_or(fallback_slot);
+    let Some(acct_val) = obj.get("account") else {
+        return Some((slot, None));
+    };
+    if acct_val.is_null() {
+        return Some((slot, None));
+    }
+    let acct_obj = acct_val.as_object()?;
+    if acct_obj.get("truncated").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let lamports = json_u64_any(acct_val, &["lamports"])?;
+    let owner = acct_obj
+        .get("owner")
+        .and_then(Value::as_str)
+        .and_then(decode_pubkey)?;
+    let executable = acct_obj
+        .get("executable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let data = match acct_obj.get("dataBase64") {
+        Some(Value::Null) => return None,
+        Some(Value::String(b64)) if !b64.is_empty() => base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .ok()?,
+        _ => Vec::new(),
+    };
+    Some((
+        slot,
+        Some(StoredAccount {
+            slot,
+            lamports,
+            owner,
+            executable,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data,
+        }),
+    ))
+}
+
+fn format_svm_tokens_fallback(
+    raw: &Value,
+    expected_owner: &str,
+    mint_filter: Option<&str>,
+    program_filter: Option<u8>,
+    encoding: AccountEncoding,
+    data_slice: Option<DataSlice>,
+    fallback_slot: u64,
+) -> Option<Value> {
+    let list = raw.get("tokens")?.as_array()?;
+    let slot = json_u64_any(raw, &["slot"]).unwrap_or(fallback_slot);
+    let spl_str = encode_pubkey(&SPL_TOKEN_PROGRAM_ID);
+    let t22_str = encode_pubkey(&TOKEN_2022_PROGRAM_ID);
+    let mut items = Vec::new();
+
+    for entry in list {
+        let Some(mint_str) = entry.get("mint").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(mint_pk) = decode_pubkey(mint_str) else {
+            continue;
+        };
+        let Some(owner_pk) = decode_pubkey(expected_owner) else {
+            continue;
+        };
+        if let Some(mf) = mint_filter {
+            if mint_str != mf {
+                continue;
+            }
+        }
+        let prog_str = entry
+            .get("tokenProgram")
+            .or_else(|| entry.get("token_program"))
+            .and_then(Value::as_str)
+            .unwrap_or(spl_str.as_str());
+        let prog_tag = if prog_str == t22_str {
+            TOKEN_PROGRAM_TAG_2022
+        } else {
+            TOKEN_PROGRAM_TAG_SPL
+        };
+        if let Some(pf) = program_filter {
+            if prog_tag != pf {
+                continue;
+            }
+        }
+        let Some(pubkey_str) = entry.get("pubkey").and_then(Value::as_str) else {
+            continue;
+        };
+        let amount: u64 = entry
+            .get("amountRaw")
+            .or_else(|| entry.get("amount"))
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .or_else(|| v.as_u64())
+            })
+            .unwrap_or(0);
+        let decimals = json_u64_any(entry, &["decimals"]).unwrap_or(6).min(18) as u8;
+
+        let mut buf = vec![0u8; SPL_TOKEN_ACCOUNT_SPACE];
+        buf[0..32].copy_from_slice(&mint_pk);
+        buf[32..64].copy_from_slice(&owner_pk);
+        buf[64..72].copy_from_slice(&amount.to_le_bytes());
+        buf[108] = 1;
+
+        let prog_pk = if prog_tag == TOKEN_PROGRAM_TAG_2022 {
+            TOKEN_2022_PROGRAM_ID
+        } else {
+            SPL_TOKEN_PROGRAM_ID
+        };
+        let synthetic = StoredAccount {
+            slot,
+            lamports: SPL_TOKEN_ACCOUNT_RENT_LAMPORTS,
+            owner: prog_pk,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: buf,
+        };
+        let mut mint_dec = HashMap::new();
+        mint_dec.insert(mint_pk, decimals);
+        let Ok(encoded) = encode_account_value(&synthetic, encoding, data_slice, &mint_dec) else {
+            continue;
+        };
+        items.push(json!({
+            "pubkey": pubkey_str,
+            "account": encoded,
+        }));
+    }
+
+    Some(json!({
+        "context": {
+            "apiVersion": RPC_API_VERSION,
+            "slot": slot,
+        },
+        "value": items,
+    }))
+}
+
+fn err_option_to_json(err: Option<String>) -> Value {
+    match err {
+        None => Value::Null,
+        Some(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s)),
+    }
+}
+
+fn format_stored_tx_as_rpc(
+    sig: &str,
+    tx: &crate::types::StoredTx,
+    encoding: &str,
+    db: &StateDb,
+) -> Value {
+    let block_time = if tx.block_time > 0 {
+        json!(tx.block_time)
+    } else {
+        Value::Null
+    };
+    let meta = json!({
+        "err": err_option_to_json(tx.err.clone()),
+        "fee": tx.fee,
+        "preBalances": [],
+        "postBalances": [],
+        "preTokenBalances": [],
+        "postTokenBalances": [],
+        "logMessages": [],
+    });
+
+    if encoding == "base64" && !tx.raw.is_empty() {
+        return json!({
+            "slot": tx.slot,
+            "blockTime": block_time,
+            "meta": meta,
+            "transaction": [
+                base64::engine::general_purpose::STANDARD.encode(&tx.raw),
+                "base64"
+            ],
+        });
+    }
+
+    if encoding == "base64+zstd" && !tx.raw.is_empty() {
+        if let Ok(compressed) = zstd::encode_all(tx.raw.as_slice(), 3) {
+            return json!({
+                "slot": tx.slot,
+                "blockTime": block_time,
+                "meta": meta,
+                "transaction": [
+                    base64::engine::general_purpose::STANDARD.encode(&compressed),
+                    "base64+zstd"
+                ],
+            });
+        }
+    }
+
+    if encoding == "base58" && !tx.raw.is_empty() {
+        return json!({
+            "slot": tx.slot,
+            "blockTime": block_time,
+            "meta": meta,
+            "transaction": [bs58::encode(&tx.raw).into_string(), "base58"],
+        });
+    }
+
+    if !tx.raw.is_empty() {
+        if let Some(parsed) = parse_transaction(&tx.raw, db) {
+            let version = if parsed.versioned {
+                json!(0)
+            } else {
+                json!("legacy")
+            };
+            let signatures: Vec<String> = parsed.signatures.iter().map(encode_signature).collect();
+            let account_keys: Vec<String> = parsed.all_keys.iter().map(encode_pubkey).collect();
+            let instructions: Vec<Value> = parsed
+                .instructions
+                .iter()
+                .map(|ix| {
+                    json!({
+                        "programIdIndex": ix.program_id_index,
+                        "accounts": ix.accounts,
+                        "data": bs58::encode(&ix.data).into_string(),
+                    })
+                })
+                .collect();
+            return json!({
+                "slot": tx.slot,
+                "blockTime": block_time,
+                "version": version,
+                "meta": meta,
+                "transaction": {
+                    "signatures": signatures,
+                    "message": {
+                        "accountKeys": account_keys,
+                        "recentBlockhash": encode_pubkey(&parsed.recent_blockhash),
+                        "instructions": instructions,
+                    }
+                }
+            });
+        }
+    }
+
+    let mut account_keys: Vec<String> = Vec::with_capacity(tx.signers.len() + tx.programs.len());
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    for k in tx.signers.iter().chain(tx.programs.iter()) {
+        if seen.insert(*k) {
+            account_keys.push(encode_pubkey(k));
+        }
+    }
+
+    json!({
+        "slot": tx.slot,
+        "blockTime": block_time,
+        "meta": meta,
+        "transaction": {
+            "signatures": [sig],
+            "message": {
+                "accountKeys": account_keys,
+            }
+        }
+    })
+}
+
+fn format_svm_tx_as_rpc(sig: &str, raw: &Value) -> Option<Value> {
+    let obj = raw.as_object()?;
+    let slot = json_u64_any(raw, &["slot"])?;
+    let at_ms = json_u64_any(raw, &["at"]);
+    let block_time = at_ms.map(|v| if v > 1_000_000_000_000 { v / 1000 } else { v });
+    let ok = obj.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    let err_val = if ok {
+        Value::Null
+    } else {
+        obj.get("err")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| json!({ "Custom": 0 }))
+    };
+    let fee = json_u64_any(raw, &["fee"]).unwrap_or(5_000);
+    let logs = obj
+        .get("logs")
+        .cloned()
+        .filter(Value::is_array)
+        .unwrap_or_else(|| Value::Array(Vec::new()));
+
+    let mut account_keys = Vec::new();
+    for k in ["signer", "mint", "program"] {
+        if let Some(s) = obj.get(k).and_then(Value::as_str) {
+            if decode_pubkey(s).is_some() {
+                account_keys.push(s.to_string());
+            }
+        }
+    }
+
+    Some(json!({
+        "slot": slot,
+        "blockTime": block_time,
+        "meta": {
+            "err": err_val,
+            "fee": fee,
+            "preBalances": [],
+            "postBalances": [],
+            "preTokenBalances": [],
+            "postTokenBalances": [],
+            "logMessages": logs,
+        },
+        "transaction": {
+            "signatures": [sig],
+            "message": {
+                "accountKeys": account_keys,
+            }
+        }
+    }))
+}
+
+fn format_svm_block_as_rpc(slot: u64, raw: &Value, tx_details: &str) -> Option<Value> {
+    let blk = raw.get("block").unwrap_or(raw);
+    if !blk.is_object() {
+        return None;
+    }
+    let blk_slot = json_u64_any(blk, &["slot"]).unwrap_or(slot);
+    let blockhash = blk
+        .get("hash")
+        .or_else(|| blk.get("blockhash"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if blockhash.is_empty() && blk.get("slot").is_none() {
+        return None;
+    }
+    let parent_slot = json_u64_any(blk, &["parent", "parentSlot", "parent_slot"])
+        .unwrap_or_else(|| blk_slot.saturating_sub(1));
+    let at_ms = json_u64_any(blk, &["at", "blockTime", "block_time"]);
+    let block_time = at_ms.map(|v| if v > 1_000_000_000_000 { v / 1000 } else { v });
+
+    let mut out = Map::new();
+    out.insert("blockHeight".to_string(), json!(blk_slot));
+    out.insert("blockTime".to_string(), json!(block_time));
+    out.insert("blockhash".to_string(), json!(blockhash));
+    out.insert("parentSlot".to_string(), json!(parent_slot));
+    out.insert("previousBlockhash".to_string(), json!(""));
+
+    let raw_txs = raw
+        .get("txs")
+        .or_else(|| raw.get("transactions"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    match tx_details {
+        "none" => {}
+        "signatures" => {
+            let sigs: Vec<String> = raw_txs
+                .iter()
+                .filter_map(|t| {
+                    t.get("sig")
+                        .or_else(|| t.get("signature"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect();
+            out.insert("signatures".to_string(), json!(sigs));
+        }
+        _ => {
+            let txs: Vec<Value> = raw_txs
+                .iter()
+                .filter_map(|t| {
+                    let sig = t
+                        .get("sig")
+                        .or_else(|| t.get("signature"))
+                        .and_then(Value::as_str)?;
+                    let ok = t.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                    let fee = json_u64_any(t, &["fee"]).unwrap_or(5_000);
+                    Some(json!({
+                        "meta": {
+                            "err": if ok { Value::Null } else { json!({ "Custom": 0 }) },
+                            "fee": fee,
+                        },
+                        "transaction": {
+                            "signatures": [sig],
+                            "message": { "accountKeys": [] },
+                        }
+                    }))
+                })
+                .collect();
+            out.insert("transactions".to_string(), Value::Array(txs));
+        }
+    }
+
+    Some(Value::Object(out))
+}
+
+// ---------------------------------------------------------------------------
+// Priority Fee Oracle Normalization (Matching `web/src/lib/blood-rpc.ts`)
+// ---------------------------------------------------------------------------
+
+struct SvmFeeSlot {
+    slot: u64,
+    at: Option<u64>,
+    txs: u64,
+    paid: u64,
+    min: u64,
+    p50: u64,
+    p75: u64,
+    p90: u64,
+    p99: u64,
+    max: u64,
+}
+
+struct SvmFeeTiers {
+    min: u64,
+    economy: u64,
+    standard: u64,
+    fast: u64,
+    turbo: u64,
+    ultra: u64,
+    max: u64,
+}
+
+struct NormalizedSvmFees {
+    at: Option<u64>,
+    slot: u64,
+    account: Option<String>,
+    window: u64,
+    samples: u64,
+    tiers: SvmFeeTiers,
+    recent: Vec<SvmFeeSlot>,
+}
+
+fn percentile_sorted(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p)
+        .floor()
+        .clamp(0.0, (sorted.len() - 1) as f64) as usize;
+    sorted[idx]
+}
+
+fn to_unix_ms(val: Option<u64>) -> Option<u64> {
+    val.filter(|&v| v > 0)
+        .map(|v| if v > 1_000_000_000_000 { v } else { v.saturating_mul(1000) })
+}
+
+fn parse_svm_fees(raw: &Value) -> Option<NormalizedSvmFees> {
+    let obj = raw.as_object()?;
+    let mut recent = Vec::new();
+    if let Some(arr) = obj.get("recent").and_then(Value::as_array) {
+        for item in arr {
+            let Some(slot) = json_u64_any(item, &["slot"]).filter(|&s| s > 0) else {
+                continue;
+            };
+            let p50 = json_u64_any(item, &["p50", "prioritizationFee"]).unwrap_or(0);
+            let min = json_u64_any(item, &["min"]).unwrap_or(p50);
+            let p75 = json_u64_any(item, &["p75"]).unwrap_or(p50);
+            let p90 = json_u64_any(item, &["p90"]).unwrap_or(p75);
+            let p99 = json_u64_any(item, &["p99"]).unwrap_or(p90);
+            let max = json_u64_any(item, &["max"]).unwrap_or(p99);
+            recent.push(SvmFeeSlot {
+                slot,
+                at: to_unix_ms(json_u64_any(item, &["at"])),
+                txs: json_u64_any(item, &["txs"]).unwrap_or(0),
+                paid: json_u64_any(item, &["paid"]).unwrap_or(0),
+                min,
+                p50,
+                p75,
+                p90,
+                p99,
+                max,
+            });
+        }
+    }
+
+    let slot = json_u64_any(raw, &["slot"])
+        .filter(|&s| s > 0)
+        .or_else(|| recent.last().map(|r| r.slot))
+        .or_else(|| recent.first().map(|r| r.slot))
+        .unwrap_or(0);
+    let raw_tiers = obj.get("tiers").filter(|v| v.is_object());
+    if raw_tiers.is_none() && recent.is_empty() && slot == 0 {
+        return None;
+    }
+
+    let mut p50s: Vec<u64> = recent.iter().map(|r| r.p50).collect();
+    p50s.sort_unstable();
+
+    let tier = |name: &str, p: f64| -> u64 {
+        raw_tiers
+            .and_then(|t| json_u64_any(t, &[name]))
+            .unwrap_or_else(|| percentile_sorted(&p50s, p))
+    };
+
+    let tiers = SvmFeeTiers {
+        min: tier("min", 0.0),
+        economy: tier("economy", 0.25),
+        standard: tier("standard", 0.5),
+        fast: tier("fast", 0.75),
+        turbo: tier("turbo", 0.9),
+        ultra: tier("ultra", 0.99),
+        max: tier("max", 1.0),
+    };
+
+    let account = obj
+        .get("account")
+        .and_then(Value::as_str)
+        .filter(|s| decode_pubkey(s).is_some())
+        .map(ToString::to_string);
+    let window = json_u64_any(raw, &["window"]).unwrap_or(recent.len() as u64);
+    let samples = json_u64_any(raw, &["samples"])
+        .unwrap_or_else(|| recent.iter().map(|r| r.paid).sum());
+
+    Some(NormalizedSvmFees {
+        at: to_unix_ms(json_u64_any(raw, &["at"])),
+        slot,
+        account,
+        window,
+        samples,
+        tiers,
+        recent,
+    })
+}
+
+fn format_priority_fee_estimate(fees: &NormalizedSvmFees, priority_level: Option<&str>) -> Value {
+    let min = fees.tiers.min;
+    let low = fees.tiers.economy;
+    let medium = fees.tiers.standard;
+    let high = fees.tiers.fast;
+    let very_high = fees.tiers.turbo;
+    let unsafe_max = fees.tiers.ultra.max(fees.tiers.max);
+
+    let level = priority_level
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let estimate = match level.as_str() {
+        "min" => min,
+        "low" | "economy" => low,
+        "high" | "fast" => high,
+        "veryhigh" | "very_high" | "turbo" => very_high,
+        "unsafemax" | "unsafe_max" | "ultra" | "max" => unsafe_max,
+        _ => medium,
+    };
+
+    json!({
+        "priorityFeeEstimate": estimate,
+        "priorityFeeLevels": {
+            "min": min,
+            "low": low,
+            "medium": medium,
+            "high": high,
+            "veryHigh": very_high,
+            "unsafeMax": unsafe_max,
+        },
+        "slot": fees.slot,
+        "samples": fees.samples,
+        "source": "blood-svm",
+    })
+}
+
+fn fee_tier_quote_json(micro_lamports_per_cu: u64) -> Value {
+    let sol_per_200k = ((micro_lamports_per_cu as f64) * 200.0).round() / 1e12;
+    json!({
+        "microLamportsPerCu": micro_lamports_per_cu,
+        "solPer200kCu": sol_per_200k,
+    })
+}
+
+fn format_fees_oracle(fees: &NormalizedSvmFees) -> Value {
+    let recent: Vec<Value> = fees
+        .recent
+        .iter()
+        .map(|r| {
+            json!({
+                "slot": r.slot,
+                "at": r.at,
+                "txs": r.txs,
+                "paid": r.paid,
+                "min": r.min,
+                "p50": r.p50,
+                "p75": r.p75,
+                "p90": r.p90,
+                "p99": r.p99,
+                "max": r.max,
+            })
+        })
+        .collect();
+
+    json!({
+        "at": fees.at,
+        "slot": fees.slot,
+        "account": &fees.account,
+        "window": fees.window,
+        "samples": fees.samples,
+        "source": "blood-svm",
+        "tiers": {
+            "min": fee_tier_quote_json(fees.tiers.min),
+            "economy": fee_tier_quote_json(fees.tiers.economy),
+            "standard": fee_tier_quote_json(fees.tiers.standard),
+            "fast": fee_tier_quote_json(fees.tiers.fast),
+            "turbo": fee_tier_quote_json(fees.tiers.turbo),
+            "ultra": fee_tier_quote_json(fees.tiers.ultra),
+            "max": fee_tier_quote_json(fees.tiers.max),
+        },
+        "recent": recent,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Transaction Wire Decoders, Seed & Bundle Binary Encoders
+// ---------------------------------------------------------------------------
+
+fn decode_tx_wire(
+    encoded: &str,
+    explicit_encoding: Option<&str>,
+) -> Result<Vec<u8>, &'static str> {
+    let try_b64 = |s: &str| -> Result<Vec<u8>, &'static str> {
+        if s.is_empty() || s.len() > 1_700 {
+            return Err("Invalid base64 transaction payload");
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .map_err(|_| "Invalid base64 transaction payload")?;
+        if bytes.is_empty() || bytes.len() > MAX_TX_BYTES {
+            return Err("Transaction size must be between 1 and 1232 bytes");
+        }
+        Ok(bytes)
+    };
+
+    let try_b58 = |s: &str| -> Result<Vec<u8>, &'static str> {
+        if s.is_empty() || s.len() > 1_750 {
+            return Err("Invalid base58 transaction payload");
+        }
+        let bytes = bs58::decode(s)
+            .into_vec()
+            .map_err(|_| "Invalid base58 transaction payload")?;
+        if bytes.is_empty() || bytes.len() > MAX_TX_BYTES {
+            return Err("Transaction size must be between 1 and 1232 bytes");
+        }
+        Ok(bytes)
+    };
+
+    match explicit_encoding {
+        Some("base64") => try_b64(encoded),
+        Some("base58") => try_b58(encoded),
+        None => {
+            if let Ok(b) = try_b64(encoded) {
+                if validate_tx_header(&b) {
+                    return Ok(b);
+                }
+            }
+            if let Ok(b) = try_b58(encoded) {
+                if validate_tx_header(&b) {
+                    return Ok(b);
+                }
+            }
+            Err("Unable to decode Solana transaction (base64 or base58)")
+        }
+        _ => Err("Unsupported encoding: use \"base64\" or \"base58\""),
+    }
+}
+
+fn read_compact_u16(buf: &[u8]) -> Option<(usize, usize)> {
+    let first = *buf.first()? as usize;
+    if first < 0x80 {
+        return Some((first, 1));
+    }
+    let second = *buf.get(1)? as usize;
+    if second == 0 {
+        return None;
+    }
+    if second < 0x80 {
+        return Some(((first & 0x7f) | (second << 7), 2));
+    }
+    let third = *buf.get(2)? as usize;
+    if third == 0 || third > 0x03 {
+        return None;
+    }
+    Some(((first & 0x7f) | ((second & 0x7f) << 7) | (third << 14), 3))
+}
+
+fn validate_tx_header(wire: &[u8]) -> bool {
+    let Some((sig_count, off)) = read_compact_u16(wire) else {
+        return false;
+    };
+    if sig_count == 0 || sig_count > 127 {
+        return false;
+    }
+    let Some(min_len) = sig_count.checked_mul(64).and_then(|n| n.checked_add(off + 4)) else {
+        return false;
+    };
+    wire.len() >= min_len
+}
+
+fn extract_first_tx_signature(wire: &[u8]) -> Result<[u8; 64], &'static str> {
+    let Some((sig_count, off)) = read_compact_u16(wire) else {
+        return Err("Malformed Solana transaction signature count");
+    };
+    if sig_count == 0 || sig_count > 127 {
+        return Err("Transaction contains no signatures");
+    }
+    let Some(min_len) = sig_count.checked_mul(64).and_then(|n| n.checked_add(off + 4)) else {
+        return Err("Malformed Solana transaction layout");
+    };
+    if wire.len() < min_len {
+        return Err("Truncated Solana transaction payload");
+    }
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(&wire[off..off + 64]);
+    if !sig.iter().any(|&b| b != 0) {
+        return Err("Transaction must have a non-zero first signature");
+    }
+    Ok(sig)
+}
+
+fn encode_binary_seed_batch(slot: u64, records: &[([u8; 32], Option<StoredAccount>)]) -> Vec<u8> {
+    let count = records.len().min(MAX_ACCOUNTS_BATCH);
+    let mut out = Vec::with_capacity(10 + count * 128);
+    out.extend_from_slice(&slot.to_le_bytes());
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    for (key, maybe_acct) in records.iter().take(count) {
+        out.extend_from_slice(key);
+        match maybe_acct {
+            None => out.push(0),
+            Some(acct) if acct.lamports == 0 => out.push(0),
+            Some(acct) => {
+                out.push(1);
+                out.extend_from_slice(&acct.owner);
+                out.extend_from_slice(&acct.lamports.to_le_bytes());
+                out.push(u8::from(acct.executable));
+                out.extend_from_slice(&(acct.data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&acct.data);
+            }
+        }
+    }
+    out
+}
+
+fn encode_simulate_bundle_payload(wire_txs: &[Vec<u8>]) -> Vec<u8> {
+    let count = wire_txs.len().min(255);
+    let total: usize = 1 + wire_txs.iter().take(count).map(|t| 4 + t.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.push(count as u8);
+    for tx in wire_txs.iter().take(count) {
+        out.extend_from_slice(&(tx.len() as u32).to_le_bytes());
+        out.extend_from_slice(tx);
+    }
+    out
+}
+
+fn collect_missing_and_stale_keys(sim: &Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut seen = HashSet::new();
+    for field in ["missing", "stale"] {
+        if let Some(arr) = sim.get(field).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if decode_pubkey(s).is_some() && seen.insert(s.to_string()) {
+                        keys.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn format_svm_simulate_bundle(
+    sim: &Value,
+    tx_sigs: &[Option<String>],
+    want_inner: bool,
+) -> Option<Value> {
+    let raw_results = sim.get("results")?.as_array()?;
+    let slot = json_u64_any(sim, &["slot"]).unwrap_or(0);
+    let mut results = Vec::with_capacity(raw_results.len());
+    let mut computed_cu: u64 = 0;
+    let mut first_err_idx: Option<usize> = None;
+
+    for (idx, item) in raw_results.iter().enumerate() {
+        let err_val = item.get("err").cloned().unwrap_or(Value::Null);
+        if !err_val.is_null() && first_err_idx.is_none() {
+            first_err_idx = Some(idx);
+        }
+        let logs = item
+            .get("logs")
+            .cloned()
+            .filter(Value::is_array)
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let cu = json_u64_any(item, &["unitsConsumed", "units_consumed"]).unwrap_or(0);
+        computed_cu = computed_cu.saturating_add(cu);
+        let return_data = item
+            .get("returnData")
+            .or_else(|| item.get("return_data"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let inner = if want_inner {
+            item.get("innerInstructions")
+                .or_else(|| item.get("inner_instructions"))
+                .cloned()
+                .filter(Value::is_array)
+                .unwrap_or_else(|| Value::Array(Vec::new()))
+        } else {
+            Value::Null
+        };
+
+        results.push(json!({
+            "err": err_val,
+            "logs": logs,
+            "unitsConsumed": cu,
+            "returnData": return_data,
+            "innerInstructions": inner,
+        }));
+    }
+
+    let failed_index = match sim.get("failedIndex").or_else(|| sim.get("failed_index")) {
+        Some(Value::Null) => None,
+        Some(v) => v.as_u64().map(|n| n as usize),
+        None => first_err_idx,
+    };
+    let total_cu =
+        json_u64_any(sim, &["totalUnitsConsumed", "total_units_consumed"]).unwrap_or(computed_cu);
+
+    let summary = match failed_index {
+        None => json!("succeeded"),
+        Some(fi) => {
+            let tx_err = results
+                .get(fi)
+                .and_then(|r| r.get("err"))
+                .cloned()
+                .unwrap_or_else(|| json!("failed"));
+            let tx_sig = tx_sigs.get(fi).and_then(|s| s.clone());
+            json!({
+                "failed": {
+                    "error": {
+                        "TransactionFailure": [fi, tx_err],
+                    },
+                    "txSignature": tx_sig,
+                }
+            })
+        }
+    };
+
+    Some(json!({
+        "context": {
+            "apiVersion": "blood-svm",
+            "slot": slot,
+        },
+        "value": {
+            "summary": summary,
+            "transactionResults": results,
+            "totalUnitsConsumed": total_cu,
+        }
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Jito Validation & Error Mapping
+// ---------------------------------------------------------------------------
+
+fn is_valid_jito_bundle_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_bundle_id_list(params: &Value) -> Result<Vec<String>, &'static str> {
+    let Some(arr) = param_arr_get(params, 0).and_then(Value::as_array) else {
+        return Err("params[0] must be an array of 1 to 5 Jito bundle IDs");
+    };
+    if arr.is_empty() || arr.len() > MAX_BUNDLE_STATUS_IDS {
+        return Err("params[0] must be an array of 1 to 5 Jito bundle IDs");
+    }
+    let mut ids = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err("Invalid Jito bundle ID");
+        };
+        if !is_valid_jito_bundle_id(s) {
+            return Err("Invalid Jito bundle ID");
+        }
+        ids.push(s.to_string());
+    }
+    Ok(ids)
+}
+
+fn map_jito_error(err: &anyhow::Error) -> (i64, String) {
+    if let Some(rpc_err) = err.downcast_ref::<JitoRpcError>() {
+        return (rpc_err.code, rpc_err.message.clone());
+    }
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    let code = if lower.contains("requires at least")
+        || lower.contains("requires a non-empty")
+        || lower.contains("accepts at most")
+        || lower.contains("unsupported jito transaction encoding")
+    {
+        ERR_INVALID_PARAMS
+    } else if lower.contains("-32097")
+        || lower.contains("http 429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+    {
+        -32097
+    } else {
+        ERR_SEND_ERROR
+    };
+    (code, msg)
+}
+
+fn sanitize_error_message(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "RPC request failed".to_string()
+    } else {
+        trimmed.chars().take(240).collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DAS Asset & Owner Helpers
+// ---------------------------------------------------------------------------
+
+fn extract_address_param(params: &Value, keys: &[&str]) -> Option<String> {
+    if let Some(arr) = params.as_array() {
+        let first = arr.first()?;
+        if let Some(s) = first.as_str() {
+            return decode_pubkey(s).map(|_| s.to_string());
+        }
+        if let Some(obj) = first.as_object() {
+            for key in keys {
+                if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                    if decode_pubkey(s).is_some() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(obj) = params.as_object() {
+        for key in keys {
+            if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+                if decode_pubkey(s).is_some() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn short_addr(addr: &str) -> String {
+    if addr.len() <= 8 {
+        addr.to_string()
+    } else {
+        format!("{}...{}", &addr[..4], &addr[addr.len() - 4..])
+    }
+}
+
+fn format_das_asset_json(
+    mint_str: &str,
+    svm: Option<&Value>,
+    db_mint: Option<&ParsedSplMint>,
+) -> Value {
+    let decimals = db_mint
+        .map(|m| m.decimals)
+        .or_else(|| svm.and_then(|v| json_u64_any(v, &["decimals"])).map(|d| d.min(18) as u8))
+        .unwrap_or(6);
+
+    let token_program = db_mint
+        .map(|m| encode_pubkey(&m.token_program))
+        .or_else(|| {
+            svm.and_then(|v| {
+                v.get("tokenProgram")
+                    .or_else(|| v.get("token_program"))
+                    .and_then(Value::as_str)
+                    .filter(|s| decode_pubkey(s).is_some())
+                    .map(ToString::to_string)
+            })
+        })
+        .unwrap_or_else(|| encode_pubkey(&SPL_TOKEN_PROGRAM_ID));
+
+    let mint_authority = db_mint
+        .and_then(|m| m.mint_authority.as_ref().map(encode_pubkey))
+        .or_else(|| {
+            svm.and_then(|v| {
+                v.get("mintAuthority")
+                    .or_else(|| v.get("mint_authority"))
+                    .and_then(Value::as_str)
+                    .filter(|s| decode_pubkey(s).is_some())
+                    .map(ToString::to_string)
+            })
+        });
+
+    let freeze_authority = db_mint
+        .and_then(|m| m.freeze_authority.as_ref().map(encode_pubkey))
+        .or_else(|| {
+            svm.and_then(|v| {
+                v.get("freezeAuthority")
+                    .or_else(|| v.get("freeze_authority"))
+                    .and_then(Value::as_str)
+                    .filter(|s| decode_pubkey(s).is_some())
+                    .map(ToString::to_string)
+            })
+        });
+
+    let supply_f64 = db_mint
+        .map(|m| (m.supply as f64) / 10f64.powi(i32::from(m.decimals)))
+        .or_else(|| svm.and_then(|v| json_f64_any(v, &["supply"])));
+
+    let symbol = svm
+        .and_then(|v| v.get("symbol").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| short_addr(mint_str));
+
+    let name = svm
+        .and_then(|v| v.get("name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| symbol.clone());
+
+    let uri = svm
+        .and_then(|v| v.get("uri").and_then(Value::as_str))
+        .unwrap_or("");
+    let creator = svm
+        .and_then(|v| v.get("creator").and_then(Value::as_str))
+        .filter(|s| decode_pubkey(s).is_some())
+        .map(ToString::to_string);
+    let price_usd = svm.and_then(|v| json_f64_any(v, &["priceUsd", "price_usd"]));
+    let mcap_usd = svm.and_then(|v| json_f64_any(v, &["marketCapUsd", "market_cap_usd"]));
+    let holders = svm.and_then(|v| json_u64_any(v, &["holders"]));
+
+    let mut authorities = Vec::new();
+    if let Some(ref ma) = mint_authority {
+        authorities.push(json!({ "address": ma, "scopes": ["full"] }));
+    } else if let Some(ref cr) = creator {
+        authorities.push(json!({ "address": cr, "scopes": ["metadata"] }));
+    }
+
+    let creators = match creator {
+        Some(ref cr) => vec![json!({ "address": cr, "share": 100, "verified": true })],
+        None => Vec::new(),
+    };
+
+    let mut token_info = Map::new();
+    token_info.insert("symbol".to_string(), json!(&symbol));
+    if let Some(sup) = supply_f64 {
+        token_info.insert("supply".to_string(), json!(sup));
+    }
+    token_info.insert("decimals".to_string(), json!(decimals));
+    token_info.insert("token_program".to_string(), json!(token_program));
+    if let Some(ref ma) = mint_authority {
+        token_info.insert("mint_authority".to_string(), json!(ma));
+    }
+    if let Some(ref fa) = freeze_authority {
+        token_info.insert("freeze_authority".to_string(), json!(fa));
+    }
+    if let Some(price) = price_usd {
+        token_info.insert(
+            "price_info".to_string(),
+            json!({
+                "price_per_token": price,
+                "currency": "USDC",
+            }),
+        );
+    }
+
+    let is_mutable = mint_authority.is_some();
+
+    json!({
+        "interface": "FungibleToken",
+        "id": mint_str,
+        "content": {
+            "$schema": "https://schema.metaplex.com/nft1.0.json",
+            "json_uri": uri,
+            "files": [],
+            "metadata": {
+                "name": name,
+                "symbol": symbol,
+                "description": "",
+                "token_standard": "Fungible",
+            },
+            "links": {},
+        },
+        "authorities": authorities,
+        "compression": {
+            "eligible": false,
+            "compressed": false,
+            "data_hash": "",
+            "creator_hash": "",
+            "asset_hash": "",
+            "tree": "",
+            "seq": 0,
+            "leaf_id": 0,
+        },
+        "grouping": [],
+        "royalty": {
+            "royalty_model": "creators",
+            "target": Value::Null,
+            "percent": 0,
+            "basis_points": 0,
+            "primary_sale_happened": false,
+            "locked": false,
+        },
+        "creators": creators,
+        "ownership": {
+            "frozen": false,
+            "delegated": false,
+            "delegate": Value::Null,
+            "ownership_model": "token",
+            "owner": "",
+        },
+        "supply": Value::Null,
+        "mutable": is_mutable,
+        "burnt": false,
+        "token_info": Value::Object(token_info),
+        "blood_forensics": {
+            "market_cap_usd": mcap_usd,
+            "holders": holders,
+            "creator": creator,
+            "mint_authority": mint_authority,
+            "freeze_authority": freeze_authority,
+        }
+    })
+}
+
+fn format_das_assets_by_owner_json(
+    owner_str: &str,
+    svm: Option<&Value>,
+    db_entries: &[crate::types::OwnerTokenEntry],
+    mint_decimals: &HashMap<[u8; 32], u8>,
+    page: usize,
+    limit: usize,
+) -> Value {
+    struct MergedHolding {
+        mint: String,
+        name: String,
+        symbol: String,
+        amount: u64,
+        decimals: u8,
+        token_program: String,
+        ata: String,
+        price_usd: Option<f64>,
+        value_usd: Option<f64>,
+    }
+
+    let spl_str = encode_pubkey(&SPL_TOKEN_PROGRAM_ID);
+    let t22_str = encode_pubkey(&TOKEN_2022_PROGRAM_ID);
+
+    // Index SVM metadata/prices by mint so RocksDB holdings inherit live symbol/name/price.
+    let mut svm_meta: HashMap<String, (String, String, Option<f64>, Option<f64>, Option<u8>)> =
+        HashMap::new();
+    let mut svm_only: Vec<MergedHolding> = Vec::new();
+
+    if let Some(raw) = svm {
+        if let Some(list) = raw
+            .get("tokens")
+            .or_else(|| raw.get("items"))
+            .and_then(Value::as_array)
+        {
+            for item in list {
+                let Some(mint) = item
+                    .get("mint")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| decode_pubkey(s).is_some())
+                else {
+                    continue;
+                };
+                let symbol = item
+                    .get("symbol")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| short_addr(mint));
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| symbol.clone());
+                let price_usd = json_f64_any(item, &["priceUsd", "price_usd"]);
+                let value_usd = json_f64_any(item, &["valueUsd", "value_usd"]);
+                let dec = json_u64_any(item, &["decimals"]).map(|d| d.min(18) as u8);
+                svm_meta.insert(
+                    mint.to_string(),
+                    (name.clone(), symbol.clone(), price_usd, value_usd, dec),
+                );
+
+                let amount: u64 = item
+                    .get("amountRaw")
+                    .or_else(|| item.get("amount"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .or_else(|| v.as_u64())
+                    })
+                    .unwrap_or(0);
+                let token_program = item
+                    .get("tokenProgram")
+                    .or_else(|| item.get("token_program"))
+                    .and_then(Value::as_str)
+                    .filter(|s| *s == t22_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| spl_str.clone());
+                let ata = item
+                    .get("pubkey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                svm_only.push(MergedHolding {
+                    mint: mint.to_string(),
+                    name,
+                    symbol,
+                    amount,
+                    decimals: dec.unwrap_or(6),
+                    token_program,
+                    ata,
+                    price_usd,
+                    value_usd,
+                });
+            }
+        }
+    }
+
+    let mut holdings: Vec<MergedHolding> = Vec::new();
+    let mut seen_mints: HashSet<String> = HashSet::new();
+
+    for entry in db_entries {
+        if entry.amount == 0 {
+            continue;
+        }
+        let mint_str = encode_pubkey(&entry.mint);
+        seen_mints.insert(mint_str.clone());
+        let (name, symbol, price_usd, value_usd, svm_dec) = svm_meta
+            .get(&mint_str)
+            .cloned()
+            .unwrap_or_else(|| (short_addr(&mint_str), short_addr(&mint_str), None, None, None));
+        let decimals = mint_decimals
+            .get(&entry.mint)
+            .copied()
+            .or(svm_dec)
+            .unwrap_or(0);
+        let token_program = if entry.program == TOKEN_PROGRAM_TAG_2022 {
+            t22_str.clone()
+        } else {
+            spl_str.clone()
+        };
+        holdings.push(MergedHolding {
+            mint: mint_str,
+            name,
+            symbol,
+            amount: entry.amount,
+            decimals,
+            token_program,
+            ata: encode_pubkey(&entry.token_account),
+            price_usd,
+            value_usd,
+        });
+    }
+
+    for extra in svm_only {
+        if extra.amount > 0 && seen_mints.insert(extra.mint.clone()) {
+            holdings.push(extra);
+        }
+    }
+
+    let total = holdings.len();
+    let start = page.saturating_sub(1).saturating_mul(limit);
+    let items: Vec<Value> = holdings
+        .into_iter()
+        .skip(start)
+        .take(limit)
+        .map(|h| {
+            let mut token_info = Map::new();
+            token_info.insert("symbol".to_string(), json!(&h.symbol));
+            token_info.insert("balance".to_string(), json!(h.amount));
+            token_info.insert("decimals".to_string(), json!(h.decimals));
+            token_info.insert("token_program".to_string(), json!(h.token_program));
+            if !h.ata.is_empty() {
+                token_info.insert("associated_token_address".to_string(), json!(h.ata));
+            }
+            if let Some(price) = h.price_usd {
+                let mut pi = Map::new();
+                pi.insert("price_per_token".to_string(), json!(price));
+                if let Some(val) = h.value_usd {
+                    pi.insert("total_price".to_string(), json!(val));
+                }
+                pi.insert("currency".to_string(), json!("USDC"));
+                token_info.insert("price_info".to_string(), Value::Object(pi));
+            }
+
+            json!({
+                "interface": "FungibleToken",
+                "id": h.mint,
+                "content": {
+                    "$schema": "https://schema.metaplex.com/nft1.0.json",
+                    "json_uri": "",
+                    "files": [],
+                    "metadata": {
+                        "name": h.name,
+                        "symbol": h.symbol,
+                        "description": "",
+                        "token_standard": "Fungible",
+                    },
+                    "links": {},
+                },
+                "authorities": [],
+                "compression": {
+                    "eligible": false,
+                    "compressed": false,
+                    "data_hash": "",
+                    "creator_hash": "",
+                    "asset_hash": "",
+                    "tree": "",
+                    "seq": 0,
+                    "leaf_id": 0,
+                },
+                "grouping": [],
+                "royalty": {
+                    "royalty_model": "creators",
+                    "target": Value::Null,
+                    "percent": 0,
+                    "basis_points": 0,
+                    "primary_sale_happened": false,
+                    "locked": false,
+                },
+                "creators": [],
+                "ownership": {
+                    "frozen": false,
+                    "delegated": false,
+                    "delegate": Value::Null,
+                    "ownership_model": "token",
+                    "owner": owner_str,
+                },
+                "supply": Value::Null,
+                "mutable": false,
+                "burnt": false,
+                "token_info": Value::Object(token_info),
+            })
+        })
+        .collect();
+
+    json!({
+        "total": total,
+        "limit": limit,
+        "page": page,
+        "items": items,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jito::JitoConfig;
+    use crate::types::{StoredBlock, StoredTx, SYSTEM_PROGRAM_ID};
+    use axum::extract::Path;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    struct MockNodeCounters {
+        live_hits: AtomicUsize,
+        blockhash_hits: AtomicUsize,
+        send_hits: AtomicUsize,
+        sim_fail_next: Mutex<bool>,
+        last_send_key: Mutex<Option<String>>,
+        last_sent_wire: Mutex<Vec<u8>>,
+    }
+
+    impl MockNodeCounters {
+        fn new() -> Self {
+            Self {
+                live_hits: AtomicUsize::new(0),
+                blockhash_hits: AtomicUsize::new(0),
+                send_hits: AtomicUsize::new(0),
+                sim_fail_next: Mutex::new(false),
+                last_send_key: Mutex::new(None),
+                last_sent_wire: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    async fn spawn_mock_node(
+        expected_send_key: &str,
+        sent_sig_hit: String,
+        svm_sig_hit: String,
+    ) -> (String, Arc<MockNodeCounters>) {
+        let counters = Arc::new(MockNodeCounters::new());
+        let expected_key = expected_send_key.to_string();
+
+        let c_live = Arc::clone(&counters);
+        let c_bh = Arc::clone(&counters);
+        let c_send = Arc::clone(&counters);
+        let c_sim = Arc::clone(&counters);
+        let key_bh = expected_key.clone();
+        let key_send = expected_key.clone();
+
+        let router = Router::new()
+            .route(
+                "/live",
+                get(move || {
+                    let c = Arc::clone(&c_live);
+                    async move {
+                        c.live_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "slot": 320_000_500u64,
+                            "blockHeight": 298_000_123u64,
+                            "passed": 1200,
+                            "missed": 4,
+                            "nodes": 1450
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/blockhash",
+                get(move |headers: HeaderMap| {
+                    let c = Arc::clone(&c_bh);
+                    let expected = key_bh.clone();
+                    async move {
+                        c.blockhash_hits.fetch_add(1, Ordering::SeqCst);
+                        let provided = headers
+                            .get("x-send-key")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if !expected.is_empty() && provided != expected {
+                            return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" })));
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "slot": 320_000_500u64,
+                                "blockhash": encode_pubkey(&[0x55u8; 32]),
+                                "left": 142u64,
+                                "valid_until_slot": 320_000_642u64
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/blockhash/:hash",
+                get(move |Path(hash): Path<String>| async move {
+                    let valid = hash == encode_pubkey(&[0x55u8; 32]);
+                    Json(json!({
+                        "valid": valid,
+                        "slot": 320_000_501u64,
+                        "left": if valid { 140 } else { 0 }
+                    }))
+                }),
+            )
+            .route(
+                "/send",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let c = Arc::clone(&c_send);
+                    let expected = key_send.clone();
+                    async move {
+                        c.send_hits.fetch_add(1, Ordering::SeqCst);
+                        let provided = headers
+                            .get("x-send-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        *c.last_send_key.lock().unwrap() = provided.clone();
+                        if !expected.is_empty() && provided.as_deref() != Some(expected.as_str()) {
+                            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false })));
+                        }
+                        *c.last_sent_wire.lock().unwrap() = body.to_vec();
+                        (StatusCode::OK, Json(json!({ "ok": true })))
+                    }
+                }),
+            )
+            .route(
+                "/sent/:sig",
+                get(move |Path(sig): Path<String>| {
+                    let hit = sent_sig_hit.clone();
+                    async move {
+                        if sig == hit {
+                            (StatusCode::OK, Json(json!({ "slot": 320_000_510u64 })))
+                        } else {
+                            (StatusCode::NOT_FOUND, Json(json!({ "found": false })))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/epoch",
+                get(|| async {
+                    Json(json!({
+                        "slot": 320_000_500u64,
+                        "blockHeight": 298_000_123u64,
+                        "epoch": 740u64,
+                        "slotIndex": 320_500u64,
+                        "slotsInEpoch": 432_000u64,
+                        "transactionCount": 98_765_432_100u64,
+                        "anchored": true
+                    }))
+                }),
+            )
+            .route(
+                "/market/rpc/fees",
+                get(|| async {
+                    Json(json!({
+                        "at": 1_750_000_000_000u64,
+                        "slot": 320_000_500u64,
+                        "window": 2,
+                        "samples": 48,
+                        "tiers": {
+                            "min": 1000,
+                            "economy": 5000,
+                            "standard": 25000,
+                            "fast": 80000,
+                            "turbo": 200000,
+                            "ultra": 500000,
+                            "max": 900000
+                        },
+                        "recent": [
+                            { "slot": 320_000_499u64, "at": 1_750_000_000u64, "txs": 100, "paid": 24, "min": 1000, "p50": 20000, "p75": 70000, "p90": 180000, "p99": 450000, "max": 800000 },
+                            { "slot": 320_000_500u64, "at": 1_750_000_001u64, "txs": 110, "paid": 24, "min": 2000, "p50": 30000, "p75": 90000, "p90": 220000, "p99": 550000, "max": 900000 }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/market/rpc/fees/:pk",
+                get(|Path(pk): Path<String>| async move {
+                    Json(json!({
+                        "slot": 320_000_500u64,
+                        "account": pk,
+                        "window": 1,
+                        "samples": 12,
+                        "tiers": {
+                            "min": 5000,
+                            "economy": 10000,
+                            "standard": 50000,
+                            "fast": 120000,
+                            "turbo": 350000,
+                            "ultra": 750000,
+                            "max": 1000000
+                        },
+                        "recent": [
+                            { "slot": 320_000_500u64, "txs": 40, "paid": 12, "min": 5000, "p50": 50000, "p75": 120000, "p90": 350000, "p99": 750000, "max": 1000000 }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/market/rpc/balance/:pk",
+                get(|Path(_pk): Path<String>| async move {
+                    Json(json!({
+                        "slot": 320_000_505u64,
+                        "known": true,
+                        "sure": true,
+                        "stale": false,
+                        "lamports": 4_200_000_000u64
+                    }))
+                }),
+            )
+            .route(
+                "/market/rpc/statuses",
+                post(move |body: Bytes| {
+                    let hit = svm_sig_hit.clone();
+                    async move {
+                        let text = std::str::from_utf8(&body).unwrap_or("");
+                        let statuses: Vec<Value> = text
+                            .lines()
+                            .map(|line| {
+                                if line == hit {
+                                    json!({ "found": true, "slot": 320_000_508u64, "ok": true })
+                                } else {
+                                    json!({ "found": false })
+                                }
+                            })
+                            .collect();
+                        Json(json!({
+                            "slot": 320_000_508u64,
+                            "statuses": statuses
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/simulate",
+                post(move |_body: Bytes| {
+                    let c = Arc::clone(&c_sim);
+                    async move {
+                        let fail = *c.sim_fail_next.lock().unwrap();
+                        if fail {
+                            Json(json!({
+                                "slot": 320_000_500u64,
+                                "sure": true,
+                                "err": { "InstructionError": [0, "InsufficientFunds"] },
+                                "logs": ["Program 11111111111111111111111111111111 invoke [1]", "Program failed"],
+                                "unitsConsumed": 1500,
+                                "loadedAccountsDataSize": 1024,
+                                "returnData": null,
+                                "innerInstructions": []
+                            }))
+                        } else {
+                            Json(json!({
+                                "slot": 320_000_500u64,
+                                "sure": true,
+                                "err": null,
+                                "logs": ["Program 11111111111111111111111111111111 success"],
+                                "unitsConsumed": 450,
+                                "loadedAccountsDataSize": 512,
+                                "returnData": null,
+                                "innerInstructions": []
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/simulate-bundle",
+                post(|body: Bytes| async move {
+                    let count = body.first().copied().unwrap_or(0) as usize;
+                    let results: Vec<Value> = (0..count)
+                        .map(|_| {
+                            json!({
+                                "err": null,
+                                "logs": ["ok"],
+                                "unitsConsumed": 500,
+                                "loadedAccountsDataSize": 256,
+                                "returnData": null,
+                                "innerInstructions": []
+                            })
+                        })
+                        .collect();
+                    Json(json!({
+                        "slot": 320_000_500u64,
+                        "sure": true,
+                        "totalUnitsConsumed": (count as u64) * 500,
+                        "failedIndex": null,
+                        "results": results
+                    }))
+                }),
+            )
+            .route(
+                "/market/das/asset/:id",
+                get(|Path(id): Path<String>| async move {
+                    Json(json!({
+                        "found": true,
+                        "id": id,
+                        "name": "Blood Token",
+                        "symbol": "BLOOD",
+                        "uri": "https://example.invalid/blood.json",
+                        "decimals": 6,
+                        "priceUsd": 0.042,
+                        "marketCapUsd": 42_000_000.0,
+                        "holders": 12345
+                    }))
+                }),
+            )
+            .route(
+                "/market/das/owner/:owner",
+                get(|Path(owner): Path<String>| async move {
+                    Json(json!({
+                        "slot": 320_000_500u64,
+                        "owner": owner,
+                        "tokens": []
+                    }))
+                }),
+            )
+            .route(
+                "/market/explorer/overview",
+                get(|| async {
+                    Json(json!({
+                        "slot": 320_000_500u64,
+                        "svmReady": true,
+                        "svmCoins": 50000
+                    }))
+                }),
+            )
+            .route(
+                "/market/explorer/address/:addr",
+                get(|Path(addr): Path<String>| async move {
+                    Json(json!({
+                        "address": &addr,
+                        "label": "Whale",
+                        "labelKind": "exchange",
+                        "fundingChain": [{ "wallet": &addr, "funder": encode_pubkey(&[0x77u8; 32]), "sol": 10.5 }],
+                        "fundedChildren": [],
+                        "terminals": [{ "code": 1, "count": 15, "maskedCount": 2 }],
+                        "maskEvents": [{ "real": 1, "decoy": 2, "maskKind": 1, "count": 2 }]
+                    }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        (format!("http://{addr}"), counters)
+    }
+
+    async fn read_response_json(resp: Response) -> (StatusCode, HeaderMap, Value) {
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let val: Value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, headers, val)
+    }
+
+    fn build_minimal_signed_tx(sig_byte: u8) -> (Vec<u8>, String) {
+        let mut wire = Vec::new();
+        wire.push(1); // 1 signature
+        let sig = [sig_byte; 64];
+        wire.extend_from_slice(&sig);
+        // Legacy message header: 1 req sig, 0 ro signed, 1 ro unsigned
+        wire.push(1);
+        wire.push(0);
+        wire.push(1);
+        // 2 static account keys: payer + SystemProgram
+        wire.push(2);
+        wire.extend_from_slice(&[0x99u8; 32]);
+        wire.extend_from_slice(&SYSTEM_PROGRAM_ID);
+        // Recent blockhash
+        wire.extend_from_slice(&[0x55u8; 32]);
+        // 0 instructions
+        wire.push(0);
+        (wire, encode_signature(&sig))
+    }
+
+    fn make_mint_data(decimals: u8, supply: u64, mint_auth: Option<[u8; 32]>) -> Vec<u8> {
+        let mut data = vec![0u8; 82];
+        if let Some(auth) = mint_auth {
+            data[0..4].copy_from_slice(&1u32.to_le_bytes());
+            data[4..36].copy_from_slice(&auth);
+        }
+        data[36..44].copy_from_slice(&supply.to_le_bytes());
+        data[44] = decimals;
+        data[45] = 1; // is_initialized
+        data
+    }
+
+    fn make_token_account_data(mint: [u8; 32], owner: [u8; 32], amount: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 165];
+        data[0..32].copy_from_slice(&mint);
+        data[32..64].copy_from_slice(&owner);
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = 1; // Initialized
+        data
+    }
+
+    fn build_engine(
+        node_url: String,
+        send_key: &str,
+    ) -> (RpcEngine, Arc<StateDb>, tempfile::TempDir) {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let engine = RpcEngine::new(
+            Arc::clone(&db),
+            jito,
+            schedule,
+            node_url,
+            send_key.to_string(),
+        );
+        (engine, db, dir)
+    }
+
+    #[tokio::test]
+    async fn options_and_get_capability_headers_and_body() {
+        let (engine, _db, _dir) = build_engine(String::new(), "");
+
+        let opt_resp = handle_rpc_options().await;
+        assert_eq!(opt_resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            opt_resp.headers().get("access-control-allow-origin").unwrap(),
+            "*"
+        );
+        assert_eq!(
+            opt_resp.headers().get("access-control-max-age").unwrap(),
+            "86400"
+        );
+        assert_eq!(opt_resp.headers().get("x-blood-rpc-calls").unwrap(), "0");
+
+        let get_resp = engine.handle_get().await;
+        let (status, headers, body) = read_response_json(get_resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("cache-control").unwrap(), "public, max-age=60");
+        assert_eq!(headers.get("x-blood-rpc-calls").unwrap(), "0");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["service"], "blood-rpc");
+        assert_eq!(body["endpoint"], "https://rpc.bloodclient.app");
+        assert_eq!(body["websocket"], "wss://rpc.bloodclient.app");
+        assert_eq!(body["zeroRpc"], true);
+        assert!(body["methods"].as_array().unwrap().len() >= 30);
+        assert_eq!(body["wsSubscriptions"].as_array().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn health_version_slot_epoch_and_blockhash_cached() {
+        let (mock_url, counters) = spawn_mock_node("secret-key", String::new(), String::new()).await;
+        let (engine, _db, _dir) = build_engine(mock_url, "secret-key");
+        let headers = HeaderMap::new();
+
+        // Batch of 5 hot methods
+        let payload = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "getHealth" },
+            { "jsonrpc": "2.0", "id": 2, "method": "getVersion" },
+            { "jsonrpc": "2.0", "id": 3, "method": "getSlot" },
+            { "jsonrpc": "2.0", "id": 4, "method": "getEpochInfo" },
+            { "jsonrpc": "2.0", "id": 5, "method": "getLatestBlockhash" }
+        ]))
+        .unwrap();
+
+        let (status, resp_headers, body) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(payload)).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp_headers.get("x-blood-rpc-calls").unwrap(), "0");
+        assert_eq!(resp_headers.get("cache-control").unwrap(), "no-store");
+
+        let arr = body.as_array().unwrap();
+        assert_eq!(arr.len(), 5);
+        assert_eq!(arr[0]["result"], "ok");
+        assert_eq!(arr[1]["result"]["blood-svm"], true);
+        assert_eq!(arr[2]["result"], 320_000_500u64);
+        assert_eq!(arr[3]["result"]["epoch"], 740u64);
+        assert_eq!(arr[3]["result"]["blockHeight"], 298_000_123u64);
+        assert_eq!(
+            arr[4]["result"]["value"]["blockhash"],
+            encode_pubkey(&[0x55u8; 32])
+        );
+        // Anchored epoch blockHeight (298_000_123) + left (142) = 298_000_265
+        assert_eq!(
+            arr[4]["result"]["value"]["lastValidBlockHeight"],
+            298_000_265u64
+        );
+
+        // Second call within 250ms TTL must hit in-memory cache (no extra /live or /blockhash fetches).
+        let live_before = counters.live_hits.load(Ordering::SeqCst);
+        let bh_before = counters.blockhash_hits.load(Ordering::SeqCst);
+
+        let second = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 6, "method": "getSlot" },
+            { "jsonrpc": "2.0", "id": 7, "method": "getLatestBlockhash" }
+        ]))
+        .unwrap();
+        let (_, _, body2) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(second)).await).await;
+        assert_eq!(body2[0]["result"], 320_000_500u64);
+        assert_eq!(
+            body2[1]["result"]["value"]["blockhash"],
+            encode_pubkey(&[0x55u8; 32])
+        );
+        assert_eq!(counters.live_hits.load(Ordering::SeqCst), live_before);
+        assert_eq!(counters.blockhash_hits.load(Ordering::SeqCst), bh_before);
+
+        // isBlockhashValid
+        let valid_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "isBlockhashValid",
+            "params": [encode_pubkey(&[0x55u8; 32])]
+        }))
+        .unwrap();
+        let (_, _, valid_res) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(valid_req)).await).await;
+        assert_eq!(valid_res["result"]["value"], true);
+    }
+
+    #[tokio::test]
+    async fn rocksdb_balance_and_account_info_encodings_and_slice() {
+        let (engine, db, _dir) = build_engine(String::new(), "");
+        let headers = HeaderMap::new();
+
+        let wallet = [0x11u8; 32];
+        let absent = [0x12u8; 32];
+        let mint = [0x21u8; 32];
+        let mint_auth = [0x22u8; 32];
+        let tok_acct = [0x31u8; 32];
+
+        let mint_data = make_mint_data(6, 1_000_000_000_000, Some(mint_auth));
+        let tok_data = make_token_account_data(mint, wallet, 12_345_678);
+
+        db.put_accounts_batch(&[
+            (
+                wallet,
+                StoredAccount {
+                    slot: 310_000_000,
+                    lamports: 5_500_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                },
+            ),
+            (
+                mint,
+                StoredAccount {
+                    slot: 310_000_001,
+                    lamports: 1_461_600,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: mint_data,
+                },
+            ),
+            (
+                tok_acct,
+                StoredAccount {
+                    slot: 310_000_002,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: tok_data.clone(),
+                },
+            ),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(310_000_005).unwrap();
+
+        // getBalance existing & absent (snapshot ready => 0)
+        let req = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [encode_pubkey(&wallet)] },
+            { "jsonrpc": "2.0", "id": 2, "method": "getBalance", "params": [encode_pubkey(&absent)] }
+        ]))
+        .unwrap();
+        let (_, resp_headers, body) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req)).await).await;
+        assert_eq!(resp_headers.get("x-blood-source").unwrap(), "blood-state");
+        assert_eq!(body[0]["result"]["value"], 5_500_000_000u64);
+        assert_eq!(body[0]["result"]["context"]["apiVersion"], "2.2.0");
+        assert_eq!(body[1]["result"]["value"], 0u64);
+
+        // getAccountInfo: base64 + dataSlice
+        let req_slice = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "getAccountInfo",
+            "params": [encode_pubkey(&wallet), { "encoding": "base64", "dataSlice": { "offset": 2, "length": 4 } }]
+        }))
+        .unwrap();
+        let (_, _, res_slice) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_slice)).await).await;
+        assert_eq!(res_slice["result"]["value"]["space"], 8);
+        assert_eq!(
+            res_slice["result"]["value"]["data"][0],
+            base64::engine::general_purpose::STANDARD.encode([3u8, 4, 5, 6])
+        );
+        assert_eq!(res_slice["result"]["value"]["data"][1], "base64");
+
+        // getAccountInfo: base64+zstd roundtrip
+        let req_zstd = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "getAccountInfo",
+            "params": [encode_pubkey(&tok_acct), { "encoding": "base64+zstd" }]
+        }))
+        .unwrap();
+        let (_, _, res_zstd) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_zstd)).await).await;
+        assert_eq!(res_zstd["result"]["value"]["data"][1], "base64+zstd");
+        let comp = base64::engine::general_purpose::STANDARD
+            .decode(res_zstd["result"]["value"]["data"][0].as_str().unwrap())
+            .unwrap();
+        let decomp = zstd::decode_all(comp.as_slice()).unwrap();
+        assert_eq!(decomp, tok_data);
+
+        // getAccountInfo: base58 succeeds for <= 128B and rejects > 128B with -32602
+        let req_b58_ok = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "getAccountInfo",
+            "params": [encode_pubkey(&wallet), { "encoding": "base58" }]
+        }))
+        .unwrap();
+        let (_, _, res_b58_ok) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_b58_ok)).await).await;
+        assert_eq!(res_b58_ok["result"]["value"]["data"][1], "base58");
+        assert_eq!(
+            bs58::decode(res_b58_ok["result"]["value"]["data"][0].as_str().unwrap())
+                .into_vec()
+                .unwrap(),
+            vec![1u8, 2, 3, 4, 5, 6, 7, 8]
+        );
+
+        let req_b58_err = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "getAccountInfo",
+            "params": [encode_pubkey(&tok_acct), { "encoding": "base58" }]
+        }))
+        .unwrap();
+        let (_, _, res_b58_err) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_b58_err)).await).await;
+        assert_eq!(res_b58_err["error"]["code"], ERR_INVALID_PARAMS);
+
+        // getAccountInfo: jsonParsed for SPL Mint and SPL Token Account (with mint decimals = 6)
+        let req_jp = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 7, "method": "getAccountInfo", "params": [encode_pubkey(&mint), { "encoding": "jsonParsed" }] },
+            { "jsonrpc": "2.0", "id": 8, "method": "getAccountInfo", "params": [encode_pubkey(&tok_acct), { "encoding": "jsonParsed" }] }
+        ]))
+        .unwrap();
+        let (_, _, res_jp) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_jp)).await).await;
+        assert_eq!(res_jp[0]["result"]["value"]["data"]["parsed"]["type"], "mint");
+        assert_eq!(res_jp[0]["result"]["value"]["data"]["parsed"]["info"]["decimals"], 6);
+        assert_eq!(
+            res_jp[0]["result"]["value"]["data"]["parsed"]["info"]["supply"],
+            "1000000000000"
+        );
+        assert_eq!(res_jp[1]["result"]["value"]["data"]["parsed"]["type"], "account");
+        assert_eq!(
+            res_jp[1]["result"]["value"]["data"]["parsed"]["info"]["tokenAmount"]["amount"],
+            "12345678"
+        );
+        assert_eq!(
+            res_jp[1]["result"]["value"]["data"]["parsed"]["info"]["tokenAmount"]["decimals"],
+            6
+        );
+        assert_eq!(
+            res_jp[1]["result"]["value"]["data"]["parsed"]["info"]["tokenAmount"]["uiAmountString"],
+            "12.345678"
+        );
+    }
+
+    #[tokio::test]
+    async fn rocksdb_multiple_accounts_tokens_by_owner_balance_and_supply() {
+        let (engine, db, _dir) = build_engine(String::new(), "");
+        let headers = HeaderMap::new();
+
+        let owner = [0x41u8; 32];
+        let mint_spl = [0x42u8; 32];
+        let mint_t22 = [0x43u8; 32];
+        let tok_spl = [0x44u8; 32];
+        let tok_t22 = [0x45u8; 32];
+
+        db.put_accounts_batch(&[
+            (
+                mint_spl,
+                StoredAccount {
+                    slot: 315_000_000,
+                    lamports: 1_461_600,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_mint_data(6, 500_000_000, None),
+                },
+            ),
+            (
+                mint_t22,
+                StoredAccount {
+                    slot: 315_000_000,
+                    lamports: 1_461_600,
+                    owner: TOKEN_2022_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_mint_data(9, 2_500_000_000_000, None),
+                },
+            ),
+            (
+                tok_spl,
+                StoredAccount {
+                    slot: 315_000_001,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_token_account_data(mint_spl, owner, 25_000_000),
+                },
+            ),
+            (
+                tok_t22,
+                StoredAccount {
+                    slot: 315_000_002,
+                    lamports: 2_039_280,
+                    owner: TOKEN_2022_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_token_account_data(mint_t22, owner, 1_500_000_000),
+                },
+            ),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(315_000_005).unwrap();
+
+        // getMultipleAccounts
+        let req_multi = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getMultipleAccounts",
+            "params": [[encode_pubkey(&tok_spl), encode_pubkey(&[0x98u8; 32]), encode_pubkey(&tok_t22)], { "encoding": "jsonParsed" }]
+        }))
+        .unwrap();
+        let (_, _, res_multi) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_multi)).await).await;
+        let vals = res_multi["result"]["value"].as_array().unwrap();
+        assert_eq!(vals.len(), 3);
+        assert_eq!(vals[0]["data"]["parsed"]["info"]["tokenAmount"]["uiAmountString"], "25");
+        assert!(vals[1].is_null());
+        assert_eq!(vals[2]["data"]["parsed"]["info"]["tokenAmount"]["uiAmountString"], "1.5");
+
+        // getTokenAccountsByOwner filtered by SPL Token program (jsonParsed with real mint decimals)
+        let req_tokens = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "getTokenAccountsByOwner",
+            "params": [
+                encode_pubkey(&owner),
+                { "programId": encode_pubkey(&SPL_TOKEN_PROGRAM_ID) },
+                { "encoding": "jsonParsed" }
+            ]
+        }))
+        .unwrap();
+        let (_, _, res_tokens) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_tokens)).await).await;
+        let t_list = res_tokens["result"]["value"].as_array().unwrap();
+        assert_eq!(t_list.len(), 1);
+        assert_eq!(t_list[0]["pubkey"], encode_pubkey(&tok_spl));
+        assert_eq!(
+            t_list[0]["account"]["data"]["parsed"]["info"]["tokenAmount"]["decimals"],
+            6
+        );
+        assert_eq!(
+            t_list[0]["account"]["data"]["parsed"]["info"]["tokenAmount"]["uiAmountString"],
+            "25"
+        );
+
+        // getTokenAccountBalance & getTokenSupply
+        let req_bal_sup = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 3, "method": "getTokenAccountBalance", "params": [encode_pubkey(&tok_t22)] },
+            { "jsonrpc": "2.0", "id": 4, "method": "getTokenSupply", "params": [encode_pubkey(&mint_t22)] }
+        ]))
+        .unwrap();
+        let (_, _, res_bs) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_bal_sup)).await).await;
+        assert_eq!(res_bs[0]["result"]["value"]["amount"], "1500000000");
+        assert_eq!(res_bs[0]["result"]["value"]["decimals"], 9);
+        assert_eq!(res_bs[0]["result"]["value"]["uiAmountString"], "1.5");
+        assert_eq!(res_bs[1]["result"]["value"]["amount"], "2500000000000");
+        assert_eq!(res_bs[1]["result"]["value"]["decimals"], 9);
+        assert_eq!(res_bs[1]["result"]["value"]["uiAmountString"], "2500");
+    }
+
+    #[tokio::test]
+    async fn rocksdb_signatures_statuses_tx_and_block() {
+        let sig_node = [0xAAu8; 64];
+        let sig_svm = [0xBBu8; 64];
+        let (mock_url, _) =
+            spawn_mock_node("", encode_signature(&sig_node), encode_signature(&sig_svm)).await;
+        let (engine, db, _dir) = build_engine(mock_url, "");
+        let headers = HeaderMap::new();
+
+        let signer = [0x61u8; 32];
+        let (raw_tx1, sig1_b58) = build_minimal_signed_tx(0x11);
+        let (raw_tx2, sig2_b58) = build_minimal_signed_tx(0x22);
+        let sig1 = decode_signature(&sig1_b58).unwrap();
+        let sig2 = decode_signature(&sig2_b58).unwrap();
+
+        let blk = StoredBlock {
+            slot: 318_000_000,
+            blockhash: encode_pubkey(&[0x66u8; 32]),
+            parent_slot: 317_999_999,
+            block_time: 1_750_000_123,
+            tx_count: 2,
+            signatures: vec![sig1_b58.clone(), sig2_b58.clone()],
+        };
+        let txs = vec![
+            StoredTx {
+                signature: sig1,
+                slot: 318_000_000,
+                tx_index: 0,
+                block_time: 1_750_000_123,
+                fee: 5_000,
+                err: None,
+                signers: vec![signer],
+                writable: vec![signer],
+                programs: vec![SYSTEM_PROGRAM_ID],
+                raw: raw_tx1,
+            },
+            StoredTx {
+                signature: sig2,
+                slot: 318_000_000,
+                tx_index: 1,
+                block_time: 1_750_000_123,
+                fee: 5_000,
+                err: Some("{\"Custom\":7}".to_string()),
+                signers: vec![signer],
+                writable: vec![signer],
+                programs: vec![SYSTEM_PROGRAM_ID],
+                raw: raw_tx2,
+            },
+        ];
+        db.put_block_and_txs(&blk, &txs).unwrap();
+
+        // getSignaturesForAddress
+        let req_sigs = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getSignaturesForAddress",
+            "params": [encode_pubkey(&signer), { "limit": 10 }]
+        }))
+        .unwrap();
+        let (_, _, res_sigs) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_sigs)).await).await;
+        let rows = res_sigs["result"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["signature"], sig2_b58);
+        assert_eq!(rows[0]["err"]["Custom"], 7);
+        assert_eq!(rows[1]["signature"], sig1_b58);
+        assert!(rows[1]["err"].is_null());
+
+        // getSignatureStatuses spanning RocksDB + Blood SVM + Blood Node /sent + unknown null
+        let sig_missing = encode_signature(&[0xCCu8; 64]);
+        let req_st = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "getSignatureStatuses",
+            "params": [[sig1_b58.clone(), encode_signature(&sig_svm), encode_signature(&sig_node), sig_missing]]
+        }))
+        .unwrap();
+        let (_, _, res_st) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_st)).await).await;
+        let st_vals = res_st["result"]["value"].as_array().unwrap();
+        assert_eq!(st_vals[0]["slot"], 318_000_000u64);
+        assert_eq!(st_vals[1]["slot"], 320_000_508u64);
+        assert_eq!(st_vals[2]["slot"], 320_000_510u64);
+        assert!(st_vals[3].is_null());
+
+        // getTransaction & getBlock
+        let req_tx_blk = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 3, "method": "getTransaction", "params": [sig1_b58, { "encoding": "json" }] },
+            { "jsonrpc": "2.0", "id": 4, "method": "getBlock", "params": [318_000_000u64, { "transactionDetails": "signatures" }] }
+        ]))
+        .unwrap();
+        let (_, _, res_tb) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_tx_blk)).await).await;
+        assert_eq!(res_tb[0]["result"]["slot"], 318_000_000u64);
+        assert_eq!(res_tb[0]["result"]["version"], "legacy");
+        assert_eq!(res_tb[1]["result"]["blockhash"], encode_pubkey(&[0x66u8; 32]));
+        assert_eq!(res_tb[1]["result"]["signatures"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn priority_fee_oracle_methods_work() {
+        let (mock_url, _) = spawn_mock_node("", String::new(), String::new()).await;
+        let (engine, _db, _dir) = build_engine(mock_url, "");
+        let headers = HeaderMap::new();
+
+        let acct = encode_pubkey(&[0x77u8; 32]);
+        let payload = serde_json::to_vec(&json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getPriorityFeeEstimate",
+                "params": [{ "options": { "includeAllPriorityFeeLevels": true, "priorityLevel": "high" } }]
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "getPriorityFeeEstimate",
+                "params": [{ "accountKeys": [acct] }]
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "getRecentPrioritizationFees",
+                "params": []
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "blood_getPriorityFees",
+                "params": []
+            }
+        ]))
+        .unwrap();
+
+        let (_, resp_headers, body) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(payload)).await).await;
+        assert_eq!(resp_headers.get("x-blood-source").unwrap(), "blood-svm");
+        assert_eq!(body[0]["result"]["priorityFeeEstimate"], 80_000u64);
+        assert_eq!(body[0]["result"]["priorityFeeLevels"]["medium"], 25_000u64);
+        assert_eq!(body[0]["result"]["source"], "blood-svm");
+        assert_eq!(body[1]["result"]["priorityFeeEstimate"], 50_000u64);
+        assert_eq!(body[2]["result"].as_array().unwrap().len(), 2);
+        assert_eq!(body[2]["result"][0]["prioritizationFee"], 20_000u64);
+        assert_eq!(body[3]["result"]["tiers"]["fast"]["microLamportsPerCu"], 80_000u64);
+    }
+
+    #[tokio::test]
+    async fn send_transaction_and_simulate_against_mock_node() {
+        let (mock_url, counters) = spawn_mock_node("send-secret", String::new(), String::new()).await;
+        let (engine, _db, _dir) = build_engine(mock_url, "send-secret");
+        let headers = HeaderMap::new();
+
+        let (wire, expected_sig) = build_minimal_signed_tx(0x42);
+        let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&wire);
+        let tx_b58 = bs58::encode(&wire).into_string();
+
+        // Base64 sendTransaction succeeds and forwards x-send-key
+        let req_send = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sendTransaction",
+            "params": [&tx_b64, { "encoding": "base64", "skipPreflight": true }]
+        }))
+        .unwrap();
+        let (_, resp_headers, res_send) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_send)).await).await;
+        assert_eq!(resp_headers.get("x-blood-source").unwrap(), "blood-quic");
+        assert_eq!(res_send["result"], expected_sig);
+        assert_eq!(counters.send_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            counters.last_send_key.lock().unwrap().as_deref(),
+            Some("send-secret")
+        );
+        assert_eq!(*counters.last_sent_wire.lock().unwrap(), wire);
+
+        // Base58 sendTransaction also succeeds
+        let req_b58 = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "sendTransaction",
+            "params": [&tx_b58, { "encoding": "base58" }]
+        }))
+        .unwrap();
+        let (_, _, res_b58) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_b58)).await).await;
+        assert_eq!(res_b58["result"], expected_sig);
+        assert_eq!(counters.send_hits.load(Ordering::SeqCst), 2);
+
+        // skipPreflight: false rejects with -32002 when local simulator reports error
+        *counters.sim_fail_next.lock().unwrap() = true;
+        let req_preflight = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "sendTransaction",
+            "params": [&tx_b64, { "skipPreflight": false }]
+        }))
+        .unwrap();
+        let (_, _, res_pre) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_preflight)).await)
+                .await;
+        assert_eq!(res_pre["error"]["code"], ERR_SEND_ERROR);
+
+        // simulateTransaction and simulateBundle
+        *counters.sim_fail_next.lock().unwrap() = false;
+        let req_sims = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 4, "method": "simulateTransaction", "params": [&tx_b64] },
+            { "jsonrpc": "2.0", "id": 5, "method": "simulateBundle", "params": [{ "encodedTransactions": [&tx_b64] }] }
+        ]))
+        .unwrap();
+        let (_, _, res_sims) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_sims)).await).await;
+        assert!(res_sims[0]["result"]["value"]["err"].is_null());
+        assert_eq!(res_sims[0]["result"]["value"]["unitsConsumed"], 450u64);
+        assert_eq!(res_sims[1]["result"]["value"]["summary"], "succeeded");
+        assert_eq!(res_sims[1]["result"]["value"]["totalUnitsConsumed"], 500u64);
+
+        // Oversized (> 1232B) and all-zero signature rejected with -32602
+        let oversized = base64::engine::general_purpose::STANDARD.encode(vec![1u8; 1_300]);
+        let (zero_wire, _) = build_minimal_signed_tx(0x00);
+        let zero_b64 = base64::engine::general_purpose::STANDARD.encode(&zero_wire);
+        let req_bad = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 6, "method": "sendTransaction", "params": [oversized] },
+            { "jsonrpc": "2.0", "id": 7, "method": "sendTransaction", "params": [zero_b64] }
+        ]))
+        .unwrap();
+        let (_, _, res_bad) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_bad)).await).await;
+        assert_eq!(res_bad[0]["error"]["code"], ERR_INVALID_PARAMS);
+        assert_eq!(res_bad[1]["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn jito_tips_schedule_das_and_blood_native_methods() {
+        let (mock_url, _) = spawn_mock_node("", String::new(), String::new()).await;
+        let (engine, db, _dir) = build_engine(mock_url, "");
+        let headers = HeaderMap::new();
+
+        let mint = [0x81u8; 32];
+        let owner = [0x82u8; 32];
+        let tok = [0x83u8; 32];
+        db.put_accounts_batch(&[
+            (
+                mint,
+                StoredAccount {
+                    slot: 320_000_100,
+                    lamports: 1_461_600,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_mint_data(6, 1_000_000_000_000_000, None),
+                },
+            ),
+            (
+                tok,
+                StoredAccount {
+                    slot: 320_000_100,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_token_account_data(mint, owner, 9_000_000),
+                },
+            ),
+        ])
+        .unwrap();
+
+        let payload = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "getTipAccounts" },
+            { "jsonrpc": "2.0", "id": 2, "method": "blood_getSchedule" },
+            { "jsonrpc": "2.0", "id": 3, "method": "getAsset", "params": { "id": encode_pubkey(&mint) } },
+            { "jsonrpc": "2.0", "id": 4, "method": "getAssetsByOwner", "params": { "ownerAddress": encode_pubkey(&owner), "limit": 10, "page": 1 } },
+            { "jsonrpc": "2.0", "id": 5, "method": "blood_getExplorerOverview" },
+            { "jsonrpc": "2.0", "id": 6, "method": "blood_getFundingAncestry", "params": [encode_pubkey(&owner)] },
+            { "jsonrpc": "2.0", "id": 7, "method": "blood_getTerminalSpoofs", "params": [encode_pubkey(&owner)] }
+        ]))
+        .unwrap();
+
+        let (_, _, body) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(payload)).await).await;
+        assert_eq!(body[0]["result"].as_array().unwrap().len(), 8);
+        assert_eq!(body[0]["result"][0], JITO_TIP_ACCOUNTS[0]);
+        assert!(body[1]["result"]["source"].is_string());
+        assert_eq!(body[2]["result"]["interface"], "FungibleToken");
+        assert_eq!(body[2]["result"]["content"]["metadata"]["symbol"], "BLOOD");
+        assert_eq!(body[2]["result"]["token_info"]["decimals"], 6);
+        assert_eq!(body[3]["result"]["total"], 1);
+        assert_eq!(body[3]["result"]["items"][0]["id"], encode_pubkey(&mint));
+        assert_eq!(body[4]["result"]["svmReady"], true);
+        assert_eq!(body[5]["result"]["hops"], 1);
+        assert_eq!(body[6]["result"]["caughtSpoofing"], true);
+        assert_eq!(body[6]["result"]["totalMaskedTrades"], 2);
+    }
+
+    #[tokio::test]
+    async fn error_codes_batch_limits_and_rate_limiting() {
+        let (engine, _db, _dir) = build_engine(String::new(), "");
+        let engine = engine.with_rate_limits(20, 2);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("203.0.113.10, 10.0.0.1"),
+        );
+
+        // Parse error (-32700)
+        let (st_parse, _, body_parse) =
+            read_response_json(engine.handle_post(&headers, Bytes::from_static(b"{not-json")).await)
+                .await;
+        assert_eq!(st_parse, StatusCode::OK);
+        assert_eq!(body_parse["error"]["code"], ERR_PARSE_ERROR);
+
+        // Empty batch (-32600) and >10 batch (-32600)
+        let (_, _, body_empty) =
+            read_response_json(engine.handle_post(&headers, Bytes::from_static(b"[]")).await).await;
+        assert_eq!(body_empty["error"]["code"], ERR_INVALID_REQUEST);
+
+        let too_many: Vec<Value> = (0..11)
+            .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "getHealth" }))
+            .collect();
+        let (_, _, body_many) = read_response_json(
+            engine
+                .handle_post(&headers, Bytes::from(serde_json::to_vec(&too_many).unwrap()))
+                .await,
+        )
+        .await;
+        assert_eq!(body_many["error"]["code"], ERR_INVALID_REQUEST);
+
+        // Unknown method (-32601) and invalid params (-32602)
+        let bad_calls = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "doesNotExist" },
+            { "jsonrpc": "2.0", "id": 2, "method": "getBalance", "params": ["not-a-pubkey"] }
+        ]))
+        .unwrap();
+        let (_, _, body_bad) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(bad_calls)).await).await;
+        assert_eq!(body_bad[0]["error"]["code"], ERR_METHOD_NOT_FOUND);
+        assert_eq!(body_bad[1]["error"]["code"], ERR_INVALID_PARAMS);
+
+        // Write rate limit (configured to 2/min): 3rd sendTransaction returns HTTP 429 & -32005
+        let send_req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "sendTransaction",
+            "params": ["invalid"]
+        }))
+        .unwrap();
+        let (s1, _, _) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(send_req.clone())).await)
+                .await;
+        let (s2, _, _) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(send_req.clone())).await)
+                .await;
+        let (s3, _, b3) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(send_req)).await).await;
+        assert_eq!(s1, StatusCode::OK);
+        assert_eq!(s2, StatusCode::OK);
+        assert_eq!(s3, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(b3["error"]["code"], ERR_RATE_LIMITED);
+
+        // General rate limit on a fresh IP
+        let mut h2 = HeaderMap::new();
+        h2.insert(
+            HeaderName::from_static("x-real-ip"),
+            HeaderValue::from_static("198.51.100.42"),
+        );
+        let health_req = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"getHealth"}"#);
+        for _ in 0..20 {
+            let (st, _, _) =
+                read_response_json(engine.handle_post(&h2, health_req.clone()).await).await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        let (st_lim, _, b_lim) =
+            read_response_json(engine.handle_post(&h2, health_req).await).await;
+        assert_eq!(st_lim, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(b_lim["error"]["code"], ERR_RATE_LIMITED);
+    }
+}

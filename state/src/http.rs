@@ -4,6 +4,7 @@ use crate::jito::{
     BundleStatusesResult, InflightBundleStatusesResult, JitoRelay, JitoRpcError,
     JITO_TIP_ACCOUNTS,
 };
+use crate::rpc::{handle_rpc_get, handle_rpc_options, handle_rpc_post, RpcEngine};
 use crate::schedule::{ScheduleManager, ScheduleStatusResponse};
 use crate::snapshot::{run_snapshot_bootstrap, SnapshotConfig};
 use crate::types::{
@@ -33,6 +34,7 @@ const MAX_STATUSES_BATCH: usize = 256;
 const MAX_SEED_BATCH: usize = 100;
 const MAX_SEED_ACCOUNT_DATA: usize = 10 * 1024 * 1024;
 const SEED_BODY_LIMIT: usize = 8 * 1024 * 1024;
+const RPC_BODY_LIMIT: usize = 262_144;
 const DEFAULT_TOKENS_LIMIT: usize = 200;
 const MAX_TOKENS_LIMIT: usize = 500;
 const DEFAULT_SIGS_LIMIT: usize = 50;
@@ -48,6 +50,7 @@ pub struct AppState {
     pub hub: Arc<SubscriptionHub>,
     pub jito: Arc<JitoRelay>,
     pub schedule: Arc<ScheduleManager>,
+    pub rpc: Arc<RpcEngine>,
     pub send_key: String,
     pub snapshot_progress: Arc<RwLock<SnapshotProgress>>,
     pub snapshot_active: Arc<AtomicBool>,
@@ -134,11 +137,21 @@ pub fn spawn_snapshot_if_idle(state: &Arc<AppState>) -> bool {
     true
 }
 
-/// Builds the Axum HTTP router serving all Level 3 Blood State endpoints under `/state/*` and `/ws`.
+/// Builds the Axum HTTP router serving all Level 3 Blood State endpoints under `/state/*`, `/ws`,
+/// and direct single-hop Solana JSON-RPC 2.0 on `/`, `/rpc`, and `/state/rpc`.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let seed_route = post(handle_seed).layer(DefaultBodyLimit::max(SEED_BODY_LIMIT));
+    let rpc_route = || {
+        get(handle_rpc_get)
+            .post(handle_rpc_post)
+            .options(handle_rpc_options)
+            .layer(DefaultBodyLimit::max(RPC_BODY_LIMIT))
+    };
 
     Router::new()
+        .route("/", rpc_route())
+        .route("/rpc", rpc_route())
+        .route("/state/rpc", rpc_route())
         .route("/state/health", get(handle_health))
         .route("/state/schedule", get(handle_get_schedule))
         .route("/state/schedule/refresh", post(handle_schedule_refresh))
@@ -1530,11 +1543,20 @@ mod tests {
     ) -> (String, Arc<AppState>, tempfile::TempDir) {
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            "http://127.0.0.1:1".to_string(),
+            send_key.to_string(),
+        ));
         let state = Arc::new(AppState {
             db,
             hub: Arc::new(SubscriptionHub::new()),
             jito,
-            schedule: Arc::new(ScheduleManager::new()),
+            schedule,
+            rpc,
             send_key: send_key.to_string(),
             snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
             snapshot_active: Arc::new(AtomicBool::new(false)),
@@ -2419,11 +2441,20 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
         let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            Arc::clone(&jito),
+            Arc::clone(&schedule),
+            "http://127.0.0.1:1".to_string(),
+            "refresh-secret".to_string(),
+        ));
         let state = Arc::new(AppState {
             db,
             hub: Arc::new(SubscriptionHub::new()),
             jito,
-            schedule: Arc::new(ScheduleManager::new()),
+            schedule,
+            rpc,
             send_key: "refresh-secret".to_string(),
             snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
             snapshot_active: Arc::new(AtomicBool::new(false)),
@@ -2473,5 +2504,145 @@ mod tests {
 
         srv.abort();
         mock_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_rpc_routes_serve_get_options_and_jsonrpc_post_with_cors() {
+        let (base, state, _dir) = spawn_test_server("rpc-test-key").await;
+        let client = reqwest::Client::new();
+
+        // 1. OPTIONS / -> 204 No Content with wildcard CORS header
+        let opt_resp = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt_resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            opt_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        // 2. GET /, GET /rpc, and GET /state/rpc -> 200 JSON with ok: true, zeroRpc: true, x-blood-rpc-calls: 0
+        for path in ["/", "/rpc", "/state/rpc"] {
+            let get_resp = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(get_resp.status(), StatusCode::OK, "GET {path} failed");
+            assert_eq!(
+                get_resp
+                    .headers()
+                    .get("x-blood-rpc-calls")
+                    .and_then(|v| v.to_str().ok()),
+                Some("0"),
+                "GET {path} expected x-blood-rpc-calls: 0"
+            );
+            assert_eq!(
+                get_resp
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("*"),
+                "GET {path} expected wildcard CORS"
+            );
+            let body: Value = get_resp.json().await.unwrap();
+            assert_eq!(body["ok"], true, "GET {path} expected ok: true");
+            assert_eq!(body["zeroRpc"], true, "GET {path} expected zeroRpc: true");
+        }
+
+        // 3. POST / with getHealth + getTipAccounts batch -> 200 JSON-RPC 2.0 array at 0 RPC
+        let batch_resp = client
+            .post(format!("{base}/"))
+            .json(&serde_json::json!([
+                { "jsonrpc": "2.0", "id": 1, "method": "getHealth" },
+                { "jsonrpc": "2.0", "id": 2, "method": "getTipAccounts" }
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+        assert_eq!(
+            batch_resp
+                .headers()
+                .get("x-blood-rpc-calls")
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert_eq!(
+            batch_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let batch_json: Value = batch_resp.json().await.unwrap();
+        let items = batch_json
+            .as_array()
+            .expect("batch response must be a JSON array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["jsonrpc"], "2.0");
+        assert_eq!(items[0]["id"], 1);
+        assert_eq!(items[0]["result"], "ok");
+        assert_eq!(items[1]["jsonrpc"], "2.0");
+        assert_eq!(items[1]["id"], 2);
+        let tips = items[1]["result"]
+            .as_array()
+            .expect("getTipAccounts result must be a JSON array");
+        assert_eq!(tips.len(), JITO_TIP_ACCOUNTS.len());
+        assert_eq!(tips[0].as_str(), Some(JITO_TIP_ACCOUNTS[0]));
+
+        // 4. POST /rpc with getBalance on a seeded RocksDB account -> exact lamports at 0 RPC
+        let funded_key = [0x77u8; 32];
+        let expected_lamports = 42_123_456_789u64;
+        state
+            .db
+            .put_accounts_batch(&[(
+                funded_key,
+                StoredAccount {
+                    slot: 9_876,
+                    lamports: expected_lamports,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            )])
+            .unwrap();
+        state.db.set_snapshot_ready(9_876).unwrap();
+
+        let bal_resp = client
+            .post(format!("{base}/rpc"))
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "bal-1",
+                "method": "getBalance",
+                "params": [encode_pubkey(&funded_key)]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bal_resp.status(), StatusCode::OK);
+        assert_eq!(
+            bal_resp
+                .headers()
+                .get("x-blood-rpc-calls")
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert_eq!(
+            bal_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        let bal_json: Value = bal_resp.json().await.unwrap();
+        assert_eq!(bal_json["jsonrpc"], "2.0");
+        assert_eq!(bal_json["id"], "bal-1");
+        assert_eq!(bal_json["result"]["value"], expected_lamports);
+        assert_eq!(bal_json["result"]["context"]["slot"], 9_876);
     }
 }

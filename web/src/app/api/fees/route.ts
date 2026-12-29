@@ -3,6 +3,7 @@ import { resolvePriorityFeeOracle } from "@/lib/blood-rpc-server";
 import { isTooMuch } from "@/lib/pace";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const FEES_RATE_LIMIT = 120;
 

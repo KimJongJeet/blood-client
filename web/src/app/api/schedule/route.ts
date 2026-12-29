@@ -7,6 +7,7 @@ import {
 import { isTooMuch } from "@/lib/pace";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const SCHEDULE_RATE_LIMIT = 120;
 const UPSTREAM_TIMEOUT_MS = 2_500;

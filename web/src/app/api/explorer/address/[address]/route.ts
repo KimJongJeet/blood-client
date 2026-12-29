@@ -12,6 +12,7 @@ import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse, rpc, shared } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const MOST_REQUESTS = 120;
 const RPC_TIMEOUT_MS = 4_000;

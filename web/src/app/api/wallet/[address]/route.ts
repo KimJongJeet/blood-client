@@ -20,6 +20,8 @@ import {
   type RpcProgramTokenAccounts,
 } from "@/lib/wallet-hybrid";
 
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
+
 const PROGRAMS = [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID] as const;
 
 /** What a wallet holds: its SOL in lamports, and its tokens, the most valuable first. */

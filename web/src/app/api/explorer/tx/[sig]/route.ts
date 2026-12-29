@@ -10,6 +10,7 @@ import { isTooMuch } from "@/lib/pace";
 import { refuse, rpc, shared } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const TX_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{80,90}$/;
 const MOST_REQUESTS = 120;

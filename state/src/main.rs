@@ -4,6 +4,7 @@ mod events;
 mod http;
 mod jito;
 mod manifest;
+mod rpc;
 mod schedule;
 mod snapshot;
 mod solana;
@@ -13,6 +14,7 @@ mod ws;
 
 use crate::db::StateDb;
 use crate::http::{build_router, spawn_snapshot_if_idle, AppState};
+use crate::rpc::RpcEngine;
 use crate::schedule::{run_prophet_loop, ScheduleManager};
 use crate::snapshot::SnapshotConfig;
 use crate::tap::run_tap_loop;
@@ -134,6 +136,13 @@ async fn main() -> Result<()> {
             .context("failed to initialize JitoRelay")?,
     );
     let schedule = Arc::new(ScheduleManager::new());
+    let rpc = Arc::new(RpcEngine::new(
+        Arc::clone(&db),
+        Arc::clone(&jito),
+        Arc::clone(&schedule),
+        node_url.clone(),
+        send_key.clone(),
+    ));
     let snapshot_progress = Arc::new(RwLock::new(initial_progress));
     let snapshot_active = Arc::new(AtomicBool::new(false));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -145,6 +154,7 @@ async fn main() -> Result<()> {
         hub: Arc::clone(&hub),
         jito: Arc::clone(&jito),
         schedule: Arc::clone(&schedule),
+        rpc: Arc::clone(&rpc),
         send_key: send_key.clone(),
         snapshot_progress: Arc::clone(&snapshot_progress),
         snapshot_active: Arc::clone(&snapshot_active),
@@ -197,6 +207,7 @@ async fn main() -> Result<()> {
     let _ = tap_handle.await;
     let _ = prophet_handle.await;
     drop(app_state);
+    drop(rpc);
     drop(schedule);
     drop(jito);
     drop(hub);

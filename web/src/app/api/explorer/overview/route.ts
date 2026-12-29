@@ -4,6 +4,7 @@ import { isTooMuch } from "@/lib/pace";
 import { refuse, shared } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const MOST_REQUESTS = 180;
 

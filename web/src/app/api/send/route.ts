@@ -17,6 +17,8 @@ import { refuse, rpc, RpcError } from "@/lib/rpc";
 import { isAllowedSendPrograms } from "@/lib/send-policy";
 import { why } from "@/lib/why";
 
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
+
 /** The most bytes a transaction may have. */
 const MOST = 1_232;
 /** What one visitor may send in a minute through our node, and in all. Our node tries nothing out, so junk would take places. */

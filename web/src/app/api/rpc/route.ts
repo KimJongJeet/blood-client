@@ -12,6 +12,7 @@ import { dispatchBloodRpcEnvelope } from "@/lib/blood-rpc-server";
 import { isTooMuch } from "@/lib/pace";
 
 export const dynamic = "force-dynamic";
+export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const GENERAL_RATE_LIMIT = 600;
 const SEND_RATE_LIMIT = 60;

@@ -11,6 +11,7 @@ import {
   COMPETITOR_PRESETS,
   type CompetitorPreset,
   computeBenchmarkSummary,
+  DIRECT_BLOOD_RPC_ENDPOINT,
   formatBenchmarkProof,
   runRpcBenchmark,
   validateCustomRpcUrl,
@@ -30,6 +31,8 @@ function safeHostname(rawUrl: string): string | null {
     return null;
   }
 }
+
+const BLOOD_DIRECT_HOST = safeHostname(DIRECT_BLOOD_RPC_ENDPOINT) ?? "rpc.bloodclient.app";
 
 function getCompetitorMeta(
   preset: CompetitorPreset,
@@ -114,8 +117,8 @@ function renderDelta(
 }
 
 /**
- * Interactive browser-measured head-to-head benchmark comparing Blood RPC (`/api/rpc`)
- * against PublicNode, Solana Mainnet, or any user-supplied HTTPS RPC endpoint.
+ * Interactive browser-measured head-to-head benchmark comparing direct Blood RPC
+ * (`https://rpc.bloodclient.app`) against PublicNode, Solana Mainnet, or any user-supplied HTTPS RPC endpoint.
  */
 export function RpcBenchmark() {
   const [preset, setPreset] = useState<CompetitorPreset>("publicnode");
@@ -300,7 +303,7 @@ export function RpcBenchmark() {
     if (!hasRows) {
       return (
         <span className="font-mono text-[12px] tabular-nums text-white/65">
-          {totalCases} live calls · browser-measured
+          Direct · {BLOOD_DIRECT_HOST} · {totalCases} live calls
         </span>
       );
     }
@@ -454,7 +457,7 @@ export function RpcBenchmark() {
             />
             <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[11.5px]">
               <p className="text-white/55">
-                Runs directly from your browser — key never touches Blood servers
+                Direct · {BLOOD_DIRECT_HOST} (Amsterdam) vs your browser-direct RPC — key never touches Blood servers
               </p>
               {showCustomError && !customValidation.ok && (
                 <p role="alert" className="font-mono text-[11.5px] text-down">
@@ -465,7 +468,8 @@ export function RpcBenchmark() {
           </div>
         ) : (
           <p className="mt-2.5 break-words font-mono text-[11px] text-white/55">
-            POST /api/rpc vs {safeHostname(selectedMeta.displayTarget) ?? selectedMeta.displayTarget}
+            Direct · {BLOOD_DIRECT_HOST} (Amsterdam) vs{" "}
+            {safeHostname(selectedMeta.displayTarget) ?? selectedMeta.displayTarget}
           </p>
         )}
       </div>
@@ -478,7 +482,9 @@ export function RpcBenchmark() {
         >
           {/* Blood RPC Avg */}
           <div className="min-w-0 bg-panel px-4 py-3">
-            <dt className="truncate text-[11.5px] font-medium text-white/60">Blood RPC Avg</dt>
+            <dt className="truncate text-[11.5px] font-medium text-white/60">
+              Blood RPC Avg · Direct
+            </dt>
             <dd
               className={`mt-1 truncate font-mono text-[18px] font-bold leading-tight tabular-nums sm:text-[20px] ${
                 summary.bloodAvgMs !== null
@@ -568,7 +574,9 @@ export function RpcBenchmark() {
           {/* Desktop Table Header */}
           <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/60 sm:grid sm:grid-cols-[minmax(0,1.3fr)_minmax(0,1.05fr)_minmax(0,0.95fr)_86px] sm:items-center sm:gap-3">
             <span>Method</span>
-            <span>Blood RPC</span>
+            <span className="truncate">
+              Direct · <span className="font-mono text-white/75">{BLOOD_DIRECT_HOST}</span>
+            </span>
             <span className="truncate">{activeLabel}</span>
             <span className="text-right">Delta</span>
           </div>
@@ -820,7 +828,9 @@ export function RpcBenchmark() {
 
       {/* Honest Methodology Footer */}
       <div className="border-t border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] leading-relaxed text-white/55">
-        Each method fires simultaneously from your browser to Blood RPC and the selected target.{" "}
+        Each method fires simultaneously from your browser to{" "}
+        <span className="font-mono text-white/75">{BLOOD_DIRECT_HOST}</span> (direct single-hop
+        Amsterdam bare metal) and the selected target.{" "}
         <span className="font-mono text-white/75">X-Blood-Source</span> and{" "}
         <span className="font-mono text-white/75">X-Blood-Rpc-Calls</span> are read live from
         response headers.

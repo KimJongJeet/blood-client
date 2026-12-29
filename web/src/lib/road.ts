@@ -72,7 +72,7 @@ export const STEPS: RoadStep[] = [
   },
   {
     name: "RPC + Geyser",
-    says: "30 JSON-RPC 2.0 + DAS methods, 6 native WebSocket streams, and live fee oracle.",
+    says: "Direct https://rpc.bloodclient.app Rust JSON-RPC 2.0 (30 methods), wss://rpc.bloodclient.app (6 WS streams), and fee oracle.",
     done: true,
   },
   {
@@ -102,7 +102,7 @@ export const ROADMAP_METRICS: readonly RoadmapMetric[] = [
   {
     label: "Blood RPC Surface",
     value: "30 HTTP · 6 WS",
-    sub: "JSON-RPC 2.0, DAS & Geyser push",
+    sub: "Direct Rust JSON-RPC 2.0, DAS & Geyser WS",
     tone: "accent",
   },
   {
@@ -233,12 +233,17 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "blood-rpc-geyser",
-        title: "Blood RPC 2.0, Token DAS & 6 Geyser WebSocket Streams",
+        title: "Direct Blood RPC 2.0, Token DAS & 6 Geyser WebSocket Streams",
         status: "shipped",
         summary:
-          "30 JSON-RPC 2.0 and Token DAS methods, Helius-compatible live priority fee oracle, and 6 native WebSocket push streams (slot, block, signature, account, logs, program with memcmp and dataSize filters).",
-        specs: ["30 HTTP + DAS methods", "6 native WS push streams", "memcmp + dataSize filters", "Live priority fee oracle"],
-        subsystems: ["web/src/lib/blood-rpc.ts", "state/src/ws.rs"],
+          "Direct single-hop https://rpc.bloodclient.app Rust JSON-RPC 2.0 (state/src/rpc.rs) and wss://rpc.bloodclient.app served from Amsterdam bare metal behind Caddy HTTP/3 + HTTP/2 TLS with zero double-hop, covering 30 JSON-RPC 2.0 and Token DAS methods, live priority fee oracle, and 6 native WebSocket push streams (slot, block, signature, account, logs, program with memcmp and dataSize filters).",
+        specs: [
+          "https://rpc.bloodclient.app direct Rust RPC",
+          "wss://rpc.bloodclient.app (6 WS streams)",
+          "Zero-double-hop Amsterdam bare metal",
+          "30 HTTP + DAS methods & fee oracle",
+        ],
+        subsystems: ["state/src/rpc.rs", "state/src/ws.rs", "web/src/lib/blood-rpc.ts"],
         links: [
           { label: "Docs: RPC API", href: "/docs/rpc-api", kind: "docs" },
           { label: "Live Blood RPC", href: "/rpc", kind: "live" },
@@ -295,12 +300,21 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "wallet-xray-benchmark",
-        title: "0-RPC Wallet X-Ray, Live Tracker Dock & Speed-Test Benchmark",
+        title: "0-RPC Wallet X-Ray, Live Tracker Dock & Direct RPC Benchmark",
         status: "shipped",
         summary:
-          "Instant portfolio inspection and realized PnL breakdown, Geyser-backed live wallet alert dock, and reproducible browser-to-node RPC latency benchmark across competing endpoints.",
-        specs: ["0-RPC wallet X-Ray", "Geyser WS tracker dock", "Live RPC speed benchmark"],
-        subsystems: ["web/src/components/WalletXRayDrawer.tsx", "web/src/components/rpc/RpcBenchmark.tsx"],
+          "Instant portfolio inspection and realized PnL breakdown, wss://rpc.bloodclient.app Geyser-backed live wallet alert dock, and reproducible browser-to-bare-metal RPC latency benchmark hitting https://rpc.bloodclient.app direct Rust JSON-RPC 2.0 (state/src/rpc.rs) on Amsterdam bare metal with zero double-hop.",
+        specs: [
+          "0-RPC wallet X-Ray",
+          "wss://rpc.bloodclient.app tracker dock",
+          "Direct https://rpc.bloodclient.app benchmark",
+          "Zero-double-hop Amsterdam serving",
+        ],
+        subsystems: [
+          "state/src/rpc.rs",
+          "web/src/components/WalletXRayDrawer.tsx",
+          "web/src/components/rpc/RpcBenchmark.tsx",
+        ],
         links: [
           { label: "Live Benchmark", href: "/rpc", kind: "live" },
           { label: "Explorer", href: "/explorer", kind: "live" },

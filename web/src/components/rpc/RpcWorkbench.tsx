@@ -18,10 +18,20 @@ import {
   useBloodStream,
 } from "@/lib/use-blood-stream";
 
-const RPC_ENDPOINT = "https://bloodclient.app/api/rpc";
+const RPC_ENDPOINT =
+  (typeof process !== "undefined" && process.env.NEXT_PUBLIC_RPC_URL?.trim()) ||
+  "https://rpc.bloodclient.app";
+const FALLBACK_RPC_ENDPOINT = "/api/rpc";
+const RPC_ENDPOINT_HOST = (() => {
+  try {
+    return new URL(RPC_ENDPOINT).host || "rpc.bloodclient.app";
+  } catch {
+    return "rpc.bloodclient.app";
+  }
+})();
 const WS_ENDPOINT =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_WS_URL?.trim()) ||
-  "wss://node.bloodclient.app/ws";
+  "wss://rpc.bloodclient.app";
 const SSE_PATH = "/api/stream";
 const DEFAULT_BLOOD_MINT = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
 const DEFAULT_BLOOD_WALLET = "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE";
@@ -840,10 +850,9 @@ export function RpcWorkbench() {
       return;
     }
 
-    setSending(true);
-    const started = performance.now();
-    try {
-      const res = await fetch("/api/rpc", {
+    const postJsonRpc = async (url: string) => {
+      const started = performance.now();
+      const res = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: trimmed,
@@ -852,6 +861,21 @@ export function RpcWorkbench() {
       });
       const elapsed = Math.max(1, Math.round(performance.now() - started));
       const rawText = await res.text();
+      return { res, elapsed, rawText };
+    };
+
+    setSending(true);
+    const outerStart = performance.now();
+    try {
+      let outcome: { res: Response; elapsed: number; rawText: string };
+      try {
+        outcome = await postJsonRpc(RPC_ENDPOINT);
+      } catch (directErr) {
+        if (RPC_ENDPOINT === FALLBACK_RPC_ENDPOINT) throw directErr;
+        outcome = await postJsonRpc(FALLBACK_RPC_ENDPOINT);
+      }
+
+      const { res, elapsed, rawText } = outcome;
       let formatted = rawText;
       try {
         formatted = JSON.stringify(JSON.parse(rawText), null, 2);
@@ -869,7 +893,7 @@ export function RpcWorkbench() {
         error: null,
       });
     } catch (err) {
-      const elapsed = Math.max(1, Math.round(performance.now() - started));
+      const elapsed = Math.max(1, Math.round(performance.now() - outerStart));
       setResponse({
         status: null,
         statusText: "Network error",
@@ -878,7 +902,7 @@ export function RpcWorkbench() {
         source: null,
         rpcCalls: null,
         body: "",
-        error: err instanceof Error ? err.message : "Failed to reach /api/rpc.",
+        error: err instanceof Error ? err.message : `Failed to reach ${RPC_ENDPOINT}.`,
       });
     } finally {
       setSending(false);
@@ -1205,7 +1229,7 @@ console.log(await res.json());`,
         <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
           <div className="flex min-w-0 items-center justify-between gap-2 text-[12px]">
             <span className="truncate font-medium text-white/65">HTTP JSON-RPC 2.0</span>
-            <span className="shrink-0 font-mono text-[11.5px] text-up">0-RPC reads · QUIC · Jito</span>
+            <span className="shrink-0 font-mono text-[11.5px] text-up">Direct · 0-RPC · QUIC · Jito</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
             <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[14px]">
@@ -1413,7 +1437,7 @@ console.log(await res.json());`,
         {/* Left: Interactive JSON-RPC 2.0 & DAS Playground */}
         <ExplorerSection
           title="JSON-RPC 2.0 & DAS Playground"
-          right={<span className="font-mono text-[12px] text-white/65">POST /api/rpc</span>}
+          right={<span className="font-mono text-[12px] text-white/65">POST {RPC_ENDPOINT_HOST}</span>}
           className="flex min-w-0 flex-col"
           bodyClassName="flex flex-1 flex-col"
         >
@@ -1526,7 +1550,7 @@ console.log(await res.json());`,
                   <span className="text-bone">
                     {response.latencyMs !== null
                       ? response.serverLatencyMs
-                        ? `${response.latencyMs} ms (${response.serverLatencyMs} srv)`
+                        ? `${response.latencyMs} ms (${/ms$/i.test(response.serverLatencyMs) ? response.serverLatencyMs : `${response.serverLatencyMs}ms`} srv)`
                         : `${response.latencyMs} ms`
                       : "—"}
                   </span>
@@ -1565,7 +1589,7 @@ console.log(await res.json());`,
                 </pre>
               ) : (
                 <p className="font-mono text-[12.5px] text-white/55">
-                  {sending ? "Calling /api/rpc…" : "Response JSON will appear here."}
+                  {sending ? `Calling ${RPC_ENDPOINT_HOST}…` : "Response JSON will appear here."}
                 </p>
               )}
             </div>
