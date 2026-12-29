@@ -1,6 +1,8 @@
 import type { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { ask, Said } from "./ask.ts";
+import { JITO_TIP_ACCOUNTS } from "./jito.ts";
 import { follow, type Given, type Journey, type Look, PATIENCE_MS } from "./journey.ts";
+import { pickJitoTipAccount } from "./mev-shield.ts";
 import { clampPriorityFee, DEFAULT_PRIORITY_FEE_UL } from "./priority-fee-read.ts";
 import type { Quote } from "./quote.ts";
 import { buildWsSubscribe, DEFAULT_WS_URL, LOCAL_WS_URL, parseWsNotification } from "./stream-read.ts";
@@ -23,6 +25,12 @@ type Signer = "active" | "external" | "instant";
 export interface SwapOptions {
   /** Priority fee in microLamports per compute unit (clamped 1_000..15_000_000). */
   priorityFeeMicroLamports?: number;
+  /** Route transaction privately through Jito MEV Shield (`bundleOnly: true`) with an embedded tip instruction. */
+  mevShield?: boolean;
+  /** Jito tip amount in lamports (used when `mevShield` is true). */
+  jitoTipLamports?: number;
+  /** Run 0-RPC local sBPF dry-run before broadcasting so doomed swaps do not burn gas or Jito tips. */
+  dryRun?: boolean;
 }
 
 /** Room for the checks that a wallet puts in front of a transaction, what nearly every swap may use together with that, and
@@ -39,6 +47,8 @@ const DUMMY_BLOCKHASH = "11111111111111111111111111111111";
 /** SPL Memo v2 program used for zero-fee Blood Client on-chain attribution when swap packet size permits. */
 const MEMO_V2_ID = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 const BLOOD_MEMO_BYTES = new TextEncoder().encode("blood");
+const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
+const JITO_TIP_SET = new Set<string>(JITO_TIP_ACCOUNTS);
 /** Conservative compute estimates for non-venue legs when sizing combined 2-hop transactions. */
 const [POOL_WORK, PUMP_WORK, CURVE_WORK] = [100_000, 180_000, 120_000];
 
@@ -69,6 +79,55 @@ export function measureOrder(
   );
   const message = made.compileMessage();
   return 1 + message.header.numRequiredSignatures * 64 + message.serialize().length;
+}
+
+function hasJitoTipInstruction(order: Order): boolean {
+  return order.instructions.some(
+    (ix) =>
+      ix.programId.toBase58() === SYSTEM_PROGRAM_ID &&
+      ix.keys.length >= 2 &&
+      JITO_TIP_SET.has(ix.keys[1].pubkey.toBase58()),
+  );
+}
+
+function resolveJitoTipLamports(options?: SwapOptions): number {
+  if (options?.mevShield !== true) return 0;
+  const raw = options.jitoTipLamports;
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+}
+
+/**
+ * Appends a Jito Block Engine tip transfer instruction to `order` when `tipLamports > 0`.
+ * If adding the tip exceeds Solana's 1,232-byte packet limit and the first instruction is our
+ * optional 5-byte Blood attribution memo, drops the memo so the Jito tip fits safely.
+ */
+export function attachJitoTip(
+  web3: typeof import("@solana/web3.js"),
+  user: PublicKey,
+  order: Order,
+  tipLamports: number,
+  priorityFeeMicroLamports?: number,
+): Order {
+  const lamports = Number.isFinite(tipLamports) ? Math.floor(tipLamports) : 0;
+  if (lamports <= 0 || hasJitoTipInstruction(order)) return order;
+
+  const tipIx = web3.SystemProgram.transfer({
+    fromPubkey: user,
+    toPubkey: new web3.PublicKey(pickJitoTipAccount()),
+    lamports,
+  });
+
+  const withTip: Order = { ...order, instructions: [...order.instructions, tipIx] };
+  if (measureOrder(web3, user, withTip, priorityFeeMicroLamports) <= MAX_TX_BYTES) {
+    return withTip;
+  }
+
+  const first = order.instructions[0];
+  if (first && first.programId.toBase58() === MEMO_V2_ID) {
+    return { ...order, instructions: [...order.instructions.slice(1), tipIx] };
+  }
+
+  return withTip;
 }
 
 function resolveSignatureWsUrl(): string {
@@ -186,12 +245,15 @@ async function through(
   step: number,
   steps: number,
   signer: Signer = "active",
-  priorityFeeMicroLamports?: number,
+  options?: SwapOptions,
 ): Promise<Journey> {
+  const mevShield = options?.mevShield === true;
+  const dryRun = options?.dryRun === true;
+  const tipLamports = resolveJitoTipLamports(options);
   const [web3, walletMod, microLamports] = await Promise.all([
     import("@solana/web3.js"),
     import("./wallet"),
-    resolveEffectivePriorityFee(priorityFeeMicroLamports),
+    resolveEffectivePriorityFee(options?.priorityFeeMicroLamports),
   ]);
   const sign =
     signer === "external"
@@ -202,10 +264,12 @@ async function through(
   const { blockhash, open } = order.elsewhere ? { ...(await ask<{ blockhash: string }>("/api/blockhash", { cache: "no-store" })), open: true } : await chain();
   // Said before the wallet opens: it would only warn of a transaction that cannot work.
   if (!open) throw new Said(CLOSED);
-  const made = new web3.Transaction({ feePayer: new web3.PublicKey(user), recentBlockhash: blockhash } as never).add(
-    web3.ComputeBudgetProgram.setComputeUnitLimit({ units: Math.min(Math.max(UNITS, ROOM + (order.work ?? 0)), MOST_UNITS) }),
+  const feePayer = new web3.PublicKey(user);
+  const finalOrder = tipLamports > 0 ? attachJitoTip(web3, feePayer, order, tipLamports, microLamports) : order;
+  const made = new web3.Transaction({ feePayer, recentBlockhash: blockhash } as never).add(
+    web3.ComputeBudgetProgram.setComputeUnitLimit({ units: Math.min(Math.max(UNITS, ROOM + (finalOrder.work ?? 0)), MOST_UNITS) }),
     web3.ComputeBudgetProgram.setComputeUnitPrice({ microLamports }),
-    ...order.instructions,
+    ...finalOrder.instructions,
   );
   tell({ at: "signing", step, steps });
   const signed = await sign(made).catch((error: unknown) => {
@@ -216,10 +280,20 @@ async function through(
     throw new Said(/reject|cancel|denied|declin|refus/i.test(text) || !text ? "You said no in your wallet." : `Your wallet said: ${text.slice(0, 140)}`);
   });
   // The wallet signs first, because it may add checks of its own; the fresh keys sign what it hands back.
-  if (order.keys?.length) signed.partialSign(...order.keys);
+  if (finalOrder.keys?.length) signed.partialSign(...finalOrder.keys);
   const transaction = Buffer.from(signed.serialize()).toString("base64");
   return follow({
-    give: (again) => ask<Given>("/api/send", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ transaction, again }) }),
+    give: (again) =>
+      ask<Given>("/api/send", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          transaction,
+          again,
+          ...(mevShield ? { jito: true } : {}),
+          ...(dryRun ? { dryRun: true } : {}),
+        }),
+      }),
     look: (signature) => ask<Look>(`/api/tx/${signature}`, { cache: "no-store" }),
     tell: (journey) => tell({ at: "sending", step, steps, journey }),
     watch: watchSignatureViaWs,
@@ -241,7 +315,7 @@ async function run(
   try {
     const list = await orders();
     for (const order of list) {
-      went.push(await through(order, user, tell, went.length, list.length, signer, options?.priorityFeeMicroLamports));
+      went.push(await through(order, user, tell, went.length, list.length, signer, options));
     }
     tell({ at: "done", journey: went[went.length - 1] });
     return { went: went.length, all: true };
@@ -344,7 +418,7 @@ async function buildSingleOrder(t: Tools, me: PublicKey, leg: Quote): Promise<Or
  * Builds a 2-hop swap as a single atomic transaction when it fits within Solana's 1,232-byte limit and 1,400,000 CU
  * ceiling, falling back to two sequential standalone orders otherwise.
  */
-async function buildHopOrders(t: Tools, me: PublicKey, quote: Quote): Promise<Order[]> {
+async function buildHopOrders(t: Tools, me: PublicKey, quote: Quote, options?: SwapOptions): Promise<Order[]> {
   const { bridge, first, second } = quote.hop!;
   const [leg1, leg2] = await Promise.all([buildLegCore(t, me, first), buildLegCore(t, me, second)]);
   const work = leg1.work + leg2.work;
@@ -382,8 +456,13 @@ async function buildHopOrders(t: Tools, me: PublicKey, quote: Quote): Promise<Or
 
   const elsewhere = first.pool === null && second.pool === null ? (true as const) : undefined;
   const atomic: Order = { instructions, ...(elsewhere ? { elsewhere } : {}), work };
+  const tipLamports = resolveJitoTipLamports(options);
+  const sizedAtomic =
+    tipLamports > 0
+      ? attachJitoTip(t.web3, me, atomic, tipLamports, options?.priorityFeeMicroLamports)
+      : atomic;
 
-  if (ROOM + work <= MOST_UNITS && measureOrder(t.web3, me, atomic) <= MAX_TX_BYTES) {
+  if (ROOM + work <= MOST_UNITS && measureOrder(t.web3, me, sizedAtomic, options?.priorityFeeMicroLamports) <= MAX_TX_BYTES) {
     return [atomic];
   }
 
@@ -403,15 +482,19 @@ function tagBloodSwap(t: Tools, me: PublicKey, order: Order): Order {
 }
 
 /** Builds the transaction order(s) for any quote: single atomic order when possible, two sequential orders on overflow. */
-export async function buildSwapOrders(user: string, quote: Quote): Promise<Order[]> {
+export async function buildSwapOrders(user: string, quote: Quote, options?: SwapOptions): Promise<Order[]> {
   const t = await tools();
   const me = t.key(user);
-  const raw = quote.hop ? await buildHopOrders(t, me, quote) : [await buildSingleOrder(t, me, quote)];
-  return raw.map((order) => tagBloodSwap(t, me, order));
+  const raw = quote.hop ? await buildHopOrders(t, me, quote, options) : [await buildSingleOrder(t, me, quote)];
+  const tipLamports = resolveJitoTipLamports(options);
+  return raw.map((order) => {
+    const tagged = tagBloodSwap(t, me, order);
+    return tipLamports > 0 ? attachJitoTip(t.web3, me, tagged, tipLamports, options?.priorityFeeMicroLamports) : tagged;
+  });
 }
 
 export const doSwap = (user: string, quote: Quote, tell: Tell, options?: SwapOptions) =>
-  run(user, tell, () => buildSwapOrders(user, quote), "active", options);
+  run(user, tell, () => buildSwapOrders(user, quote, options), "active", options);
 
 /** The two sides of a pool that lies on the chain, as the program's client wants them. */
 interface Place {

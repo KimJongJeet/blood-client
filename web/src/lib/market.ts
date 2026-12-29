@@ -14,7 +14,6 @@ import { polled } from "./polled";
 
 export const FRAMES = ["5m", "1h", "6h", "24h"] as const;
 export type Frame = (typeof FRAMES)[number];
-const FRAME_MS: Record<Frame, number> = { "5m": 300_000, "1h": 3_600_000, "6h": 21_600_000, "24h": 86_400_000 };
 
 /** What happened in a stretch of time. Volumes are dollars, changes percent, null where nothing is known. */
 export type Stats = { change: number | null; buys: number; sells: number; bought: number; sold: number; traders: number; holders: number | null; liquidity: number | null };
@@ -202,7 +201,8 @@ function drainAbout() {
   }
   while (aboutFlying < ABOUT_CONCURRENCY && aboutQueue.length) {
     const mint = aboutQueue.shift()!;
-    if (!oursByMint.get(mint)?.whole) {
+    const ours = oursByMint.get(mint);
+    if (!ours || (!ours.whole && known.get(mint)?.icon)) {
       aboutAsked.delete(mint);
       continue;
     }
@@ -214,13 +214,16 @@ function drainAbout() {
   }
 }
 
-function hydrateAbout(mints: Iterable<string>) {
+function hydrateAbout(mints: Iterable<string>, includeAdopted = false) {
   if (Date.now() < aboutQuietUntil) return;
   let added = false;
   for (const mint of mints) {
     if (aboutQueue.length >= ABOUT_QUEUE_MAX) break;
     if (mint === SOL || aboutAsked.has(mint) || aboutByMint.has(mint)) continue;
-    if (!oursByMint.get(mint)?.whole) continue;
+    const ours = oursByMint.get(mint);
+    if (!ours) continue;
+    if (!includeAdopted && !ours.whole) continue;
+    if (!ours.whole && known.get(mint)?.icon) continue;
     aboutAsked.add(mint);
     aboutQueue.push(mint);
     added = true;
@@ -355,6 +358,31 @@ function view(mints: string[]) {
   };
 }
 
+/** Passive reader of `known` that reacts to icon and price updates without scheduling polling lanes. */
+function passiveView(mints: string[]) {
+  let [all, shown] = [known, known];
+  return {
+    watch: (watcher: () => void) => {
+      watchers.add(watcher);
+      return () => {
+        watchers.delete(watcher);
+      };
+    },
+    get: () => {
+      if (all !== known) {
+        all = known;
+        if (mints.some((mint) => shown.get(mint) !== known.get(mint))) shown = known;
+      }
+      return shown;
+    },
+  };
+}
+
+function useKnown(mintsKey: string): ReadonlyMap<string, Market> {
+  const { watch, get } = useMemo(() => passiveView(mintsKey ? mintsKey.split(",") : []), [mintsKey]);
+  return useSyncExternalStore(watch, get, () => NOTHING);
+}
+
 /** The market of these coins, the ones that matter most first. Asked for again as long as the page is looked at: the first
  *  hundred every four seconds, up to four hundred more in turn. */
 export function useMarket(mints: string[]): ReadonlyMap<string, Market> {
@@ -367,9 +395,8 @@ const trends = polled<Market[] | null>(30_000, null, async (frame) => {
   const span = frame as Frame;
   const ours = await ourCoins(`top/${span}`);
   if (ours) learnOurs(ours);
-  const fullSpan = ours !== null && ours.at - ours.since >= FRAME_MS[span] && ours.coins.length >= 10;
-  if (fullSpan) {
-    hydrateAbout(ours.coins.map((one) => one.market.mint));
+  if (ours !== null && ours.coins.length >= 10) {
+    hydrateAbout(ours.coins.map((one) => one.market.mint), true);
     const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
     return (had) => (list.length ? list : had);
   }
@@ -380,6 +407,7 @@ const trends = polled<Market[] | null>(30_000, null, async (frame) => {
     return (had) => (list.length ? list : had);
   }
   if (ours?.coins.length) {
+    hydrateAbout(ours.coins.map((one) => one.market.mint), true);
     const list = ours.coins.map(({ market }) => known.get(market.mint) ?? market);
     return (had) => (list.length ? list : had);
   }
@@ -387,7 +415,24 @@ const trends = polled<Market[] | null>(30_000, null, async (frame) => {
 });
 
 /** Solana's coins that are traded most right now, whoever launched them. Null until they are here. */
-export const useTrending = (frame: Frame): Market[] | null => trends.use(frame);
+export function useTrending(frame: Frame): Market[] | null {
+  const list = trends.use(frame);
+  const mintsKey = useMemo(() => (list ? list.map((coin) => coin.mint).join(",") : ""), [list]);
+  const live = useKnown(mintsKey);
+  return useMemo(() => {
+    if (!list) return null;
+    let changed = false;
+    const next = list.map((coin) => {
+      const current = live.get(coin.mint);
+      if (current && current !== coin) {
+        changed = true;
+        return current;
+      }
+      return coin;
+    });
+    return changed ? next : list;
+  }, [list, live]);
+}
 
 const watchSol = (watcher: () => void) => watch({ mints: [SOL], slow: true }, watcher);
 const priceOfSol = () => ourSol ?? known.get(SOL)?.price ?? null;
@@ -402,22 +447,45 @@ const TRIES = 4;
 
 async function search(wanted: string): Promise<Market[]> {
   const old = heard.get(wanted);
-  if (old && Date.now() - old.at < 60_000) return old.found;
-  const safe = wanted.replace(/,/g, " ");
-  const [ours, theirs] = await Promise.all([
-    ourCoins(`find/${encodeURIComponent(safe)}`).catch(() => null),
-    coins("search", safe).catch(() => null),
-  ]);
+  if (old && Date.now() - old.at < 60_000) {
+    return old.found.map((coin) => known.get(coin.mint) ?? coin);
+  }
+  const addressQuery = isAddress(wanted);
+  const cleaned = wanted.replace(/[,/?#\\]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
+  const safe = !addressQuery && cleaned.startsWith("$") && cleaned.length > 1 ? cleaned.slice(1).trim() : cleaned;
+  const canQueryNode = safe.length > 0 && safe !== "." && safe !== "..";
+
+  // Query Blood SVM `/api/market/find/<q>` FIRST so Screener searches cost zero Jupiter calls.
+  const ours = canQueryNode ? await ourCoins(`find/${encodeURIComponent(safe)}`).catch(() => null) : null;
+  if (ours && ours.coins.length > 0) {
+    const matchedOurs = addressQuery
+      ? ours.coins.filter((one) => one.market.mint === wanted)
+      : ours.coins;
+    if (matchedOurs.length > 0) {
+      learnOurs(ours);
+      hydrateAbout(matchedOurs.map((one) => one.market.mint), true);
+      const byMint = new Map<string, Market>();
+      for (const one of matchedOurs) {
+        const mint = one.market.mint;
+        byMint.set(mint, known.get(mint) ?? one.market);
+      }
+      const found = [...byMint.values()];
+      heard.set(wanted, { at: Date.now(), found });
+      for (const word of [...heard.keys()].slice(0, Math.max(heard.size - 50, 0))) heard.delete(word);
+      return found;
+    }
+  }
+
+  // Fallback to Jupiter strictly when Blood SVM returned 0 matching coins or was unavailable.
+  const jupQuery = wanted.replace(/,/g, " ");
+  const theirs = await coins("search", jupQuery).catch(() => null);
   if (!ours && !theirs) throw new Error("Search unavailable");
   if (ours) learnOurs(ours);
   if (theirs) learn(theirs);
+
   const byMint = new Map<string, Market>();
-  for (const one of ours?.coins ?? []) {
-    const mint = one.market.mint;
-    if (!isAddress(wanted) || mint === wanted) byMint.set(mint, known.get(mint) ?? one.market);
-  }
   for (const one of theirs ? readAll(theirs.coins, theirs.full) : []) {
-    if (!isAddress(wanted) || one.mint === wanted) byMint.set(one.mint, known.get(one.mint) ?? one);
+    if (!addressQuery || one.mint === wanted) byMint.set(one.mint, known.get(one.mint) ?? one);
   }
   const found = [...byMint.values()];
   heard.set(wanted, { at: Date.now(), found });
@@ -445,11 +513,14 @@ export function useFound(text: string): Found {
       clearTimeout(timer);
     };
   }, [wanted]);
+  const mintsKey = useMemo(() => answer.found.map((coin) => coin.mint).join(","), [answer.found]);
+  const live = useKnown(mintsKey);
   return useMemo(() => {
     if (wanted.length < 2) return NONE;
-    if (answer.wanted === wanted) return { found: answer.found, busy: false };
+    const hydrated = answer.found.map((coin) => live.get(coin.mint) ?? coin);
+    if (answer.wanted === wanted) return { found: hydrated, busy: false };
     // While it looks, only what still fits stands there: nobody should open the coin of an older question.
     const word = wanted.toLowerCase();
-    return { found: answer.found.filter(({ mint, name, symbol }) => mint === wanted || `${symbol} ${name}`.toLowerCase().includes(word)), busy: true };
-  }, [wanted, answer]);
+    return { found: hydrated.filter(({ mint, name, symbol }) => mint === wanted || `${symbol} ${name}`.toLowerCase().includes(word)), busy: true };
+  }, [wanted, answer, live]);
 }

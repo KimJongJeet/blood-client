@@ -1,15 +1,17 @@
 "use client";
 
-import { ArrowsDownUp, ArrowsLeftRight, CaretDown, CaretRight, Lightning, SlidersHorizontal } from "@phosphor-icons/react";
+import { ArrowsDownUp, ArrowsLeftRight, CaretDown, CaretRight, Lightning, Shield, ShieldCheck, SlidersHorizontal } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { doSwap, type Stage } from "@/lib/carry";
 import { useCoin } from "@/lib/coin";
 import { amountOf, useHoldings } from "@/lib/holdings";
+import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
 import { usePools } from "@/lib/pools";
 import { priceIn, pumpCoin, type Quote, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
+import { useMevShield } from "@/lib/use-mev-shield";
 import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
 import { Glass } from "../Glass";
 import { Way } from "../Way";
@@ -47,6 +49,7 @@ async function payerOf(mint: string): Promise<Token> {
 /** `receive` is the coin it starts with on that coin's own page, with the price it has there. */
 export function SwapCard({ receive: goal }: { receive?: Token }) {
   const { address, instant, instantAddress, externalAddress } = wallet.use();
+  const mev = useMevShield();
   const coin = useCoin();
   const common = useCommon();
   const holdings = useHoldings();
@@ -54,7 +57,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
   const [[from, to], setPair] = useState<[Token, Token | null]>(goal ? [goal.mint === SOL_MINT ? USDC_TOKEN : SOL_TOKEN, goal] : [SOL_TOKEN, null]);
   const [text, setText] = useState("");
   const [slippage, setSlippage] = useState(SLIPPAGES[0]);
-  const [choosing, setChoosing] = useState(false);
+  const [openPanel, setOpenPanel] = useState<"slippage" | "mev" | null>(null);
   const [turned, setTurned] = useState(false);
   const [stage, setStage] = useState<Stage | null>(null);
   const [asked, setAsked] = useState<Asked>({ key: "", quote: null, why: null });
@@ -160,6 +163,10 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
 
   const isInstant = Boolean(address && instant);
   const instantLowSol = isInstant && from.mint === SOL_MINT && balance !== null && balance < 5_000_000n;
+  const tipReserve = mev.config.enabled && mev.tipLamports > 0 ? BigInt(mev.tipLamports) : 0n;
+  const keepSol = KEEP + tipReserve;
+  const choosing = openPanel === "slippage";
+  const mevOpen = openPanel === "mev";
 
   const act = async () => {
     const user = address ?? (await connectWallet());
@@ -174,20 +181,192 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
     }
     if (!to) return setStage({ at: "failed", why: "Choose what you want to receive." });
     if (balance !== null && balance < units) return setStage({ at: "failed", why: `You have ${nice(toNumber(balance, from.decimals))} ${from.symbol} in this wallet.` });
+    if (from.mint === SOL_MINT && balance !== null && tipReserve > 0n && balance < units + tipReserve) {
+      return setStage({ at: "failed", why: `Leave at least ${formatTipSol(mev.config.tipSol)} SOL for the Jito tip.` });
+    }
     if (!best) return setStage(answer?.why ? { at: "failed", why: answer.why } : null);
     setGot(`You got about ${nice(receive)} ${to.symbol}`);
-    await doSwap(user, best, setStage);
+    await doSwap(user, best, setStage, {
+      mevShield: mev.config.enabled,
+      jitoTipLamports: mev.config.enabled ? mev.tipLamports : 0,
+      dryRun: mev.config.dryRun,
+    });
     setRound((n) => n + 1);
   };
 
   return (
     <div className="relative self-start rounded-[22px] bg-panel p-3.5 pt-4 shadow-[0_18px_50px_rgba(0,0,0,0.55)] sm:p-[22px]">
-      <div className="flex items-center justify-between gap-4 px-1">
+      <div className="flex items-center justify-between gap-2 px-1 sm:gap-3">
         <h2 className="font-display text-[29px] leading-[1.13]">Swap</h2>
-        <button type="button" onClick={() => setChoosing(!choosing)} aria-expanded={choosing} className="flex h-9 items-center gap-2 whitespace-nowrap rounded-full border border-white/15 px-3 text-[14px] font-semibold text-white/80 transition-colors hover:border-accent/60 hover:text-white">
-          <SlidersHorizontal size={16} weight="bold" /> {percent(slippage / 10_000)} slippage
-        </button>
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            type="button"
+            onClick={() => setOpenPanel((cur) => (cur === "mev" ? null : "mev"))}
+            aria-pressed={mev.config.enabled}
+            aria-expanded={mevOpen}
+            title={
+              mev.config.enabled
+                ? `MEV Shield (Jito) active · Tip ${formatTipSol(mev.config.tipSol)} SOL${mev.config.dryRun ? " · 0-RPC dry-run on" : ""}`
+                : "Configure MEV Shield (Jito) and 0-RPC dry-run"
+            }
+            className={`flex h-9 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[14px] font-semibold transition-colors sm:px-3 ${
+              mev.config.enabled
+                ? "border-up/60 bg-up/12 text-up hover:border-up/80 hover:bg-up/18"
+                : mevOpen
+                  ? "border-accent/60 bg-[#2a0b0f] text-white"
+                  : "border-white/12 text-white/55 hover:border-white/30 hover:text-white/85"
+            }`}
+          >
+            {mev.config.enabled ? (
+              <ShieldCheck size={16} weight="fill" aria-hidden className="shrink-0 text-up" />
+            ) : (
+              <Shield size={16} weight="regular" aria-hidden className="shrink-0 text-white/45" />
+            )}
+            <span className="sm:hidden">MEV</span>
+            <span className="max-sm:hidden">MEV Shield</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setOpenPanel((cur) => (cur === "slippage" ? null : "slippage"))}
+            aria-expanded={choosing}
+            className={`flex h-9 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[14px] font-semibold tabular-nums transition-colors sm:gap-2 sm:px-3 ${
+              choosing
+                ? "border-accent/60 bg-[#2a0b0f] text-white"
+                : "border-white/15 text-white/80 hover:border-accent/60 hover:text-white"
+            }`}
+          >
+            <SlidersHorizontal size={16} weight="bold" aria-hidden className="shrink-0" />
+            <span>
+              {percent(slippage / 10_000)}
+              <span className="max-sm:hidden"> slippage</span>
+            </span>
+          </button>
+        </div>
       </div>
+      <AnimatePresence initial={false}>
+        {mevOpen && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="overflow-hidden"
+          >
+            <div className="mt-3 rounded-[14px] border border-white/10 bg-well/85 p-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[14px] font-semibold text-white">
+                    <ShieldCheck
+                      size={15}
+                      weight={mev.config.enabled ? "fill" : "bold"}
+                      aria-hidden
+                      className={mev.config.enabled ? "shrink-0 text-up" : "shrink-0 text-white/60"}
+                    />
+                    <span>MEV Shield (Jito)</span>
+                  </div>
+                  <p className="mt-0.5 text-[12px] leading-snug text-white/55">
+                    Private bundle-only landing via 3.62 ms Amsterdam Jito Relay
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={mev.config.enabled}
+                  aria-label="Toggle MEV Shield (Jito)"
+                  onClick={() => mev.toggleEnabled()}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+                    mev.config.enabled
+                      ? "border-up/70 bg-up/25"
+                      : "border-white/15 bg-ink/80 hover:border-white/30"
+                  }`}
+                >
+                  <span
+                    aria-hidden
+                    className={`inline-block size-4 rounded-full transition-transform ${
+                      mev.config.enabled
+                        ? "translate-x-[22px] bg-up"
+                        : "translate-x-[3px] bg-white/60"
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <AnimatePresence initial={false}>
+                {mev.config.enabled && (
+                  <motion.div
+                    initial={{ height: 0, opacity: 0 }}
+                    animate={{ height: "auto", opacity: 1 }}
+                    exit={{ height: 0, opacity: 0 }}
+                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                    className="overflow-hidden"
+                  >
+                    <div className="mt-2.5 border-t border-white/[0.08] pt-2.5">
+                      <div className="flex items-baseline justify-between gap-2 text-[12px]">
+                        <span className="font-semibold text-white/75">Jito Tip</span>
+                        <span className="tabular-nums text-white/60">
+                          {formatTipSol(mev.config.tipSol)} SOL
+                        </span>
+                      </div>
+                      <div role="group" aria-label="Jito tip amount" className="mt-1.5 grid grid-cols-4 gap-1.5">
+                        {JITO_TIP_PRESETS.map((preset) => {
+                          const active = Math.abs(mev.config.tipSol - preset) < 1e-9;
+                          const label = formatTipSol(preset);
+                          return (
+                            <button
+                              key={preset}
+                              type="button"
+                              aria-pressed={active}
+                              title={`${label} SOL Jito tip`}
+                              onClick={() => mev.setTipSol(preset)}
+                              className={`h-9 rounded-[10px] border px-1 text-[13px] font-semibold tabular-nums transition-colors ${
+                                active
+                                  ? "border-up/60 bg-up/15 text-up"
+                                  : "border-white/15 bg-panel/70 text-white/75 hover:border-white/30 hover:text-white"
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              <div className="mt-2.5 flex items-center justify-between gap-3 border-t border-white/[0.08] pt-2.5">
+                <div className="min-w-0">
+                  <div className="text-[14px] font-semibold text-white">0-RPC Dry-Run</div>
+                  <p className="mt-0.5 text-[12px] leading-snug text-white/55">
+                    Simulate locally before broadcast to avoid failed gas/tips
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={mev.config.dryRun}
+                  aria-label="Toggle 0-RPC Dry-Run"
+                  onClick={() => mev.setDryRun(!mev.config.dryRun)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+                    mev.config.dryRun
+                      ? "border-up/70 bg-up/25"
+                      : "border-white/15 bg-ink/80 hover:border-white/30"
+                  }`}
+                >
+                  <span
+                    aria-hidden
+                    className={`inline-block size-4 rounded-full transition-transform ${
+                      mev.config.dryRun
+                        ? "translate-x-[22px] bg-up"
+                        : "translate-x-[3px] bg-white/60"
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
       <AnimatePresence initial={false}>
         {choosing && (
           <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }} className="overflow-hidden">
@@ -196,7 +375,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
         )}
       </AnimatePresence>
 
-      <AmountGlass name="You pay" field={field} token={from} text={text} onType={type} onPick={choose(0)} balance={balance} most={usable(from, balance ?? 0n, KEEP)} price={payPrice} level={upper} seconds={flowing ? 2.4 : 0.7} className="mt-4">
+      <AmountGlass name="You pay" field={field} token={from} text={text} onType={type} onPick={choose(0)} balance={balance} most={usable(from, balance ?? 0n, keepSol)} price={payPrice} level={upper} seconds={flowing ? 2.4 : 0.7} className="mt-4">
         <button type="button" onClick={flip} aria-label="Turn the pair around" className="group absolute left-1/2 top-full z-10 mt-1 grid size-[46px] -translate-x-1/2 -translate-y-1/2 place-items-center rounded-[14px] border-4 border-panel bg-[#3d0910] text-accent transition-colors hover:bg-blood hover:text-white">
           <ArrowsDownUp size={21} weight="bold" className="transition-transform duration-300 group-hover:rotate-180" />
         </button>
@@ -227,6 +406,8 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
           <Line name="Moves the price by">{best ? percent(best.impact) : "…"}</Line>
           <Line name="Swap fee">{best ? percent(best.fee) : "…"}</Line>
           <Line name="Network fee">0.00005 SOL</Line>
+          {mev.config.enabled && <Line name="MEV Shield">Jito bundle · {formatTipSol(mev.config.tipSol)} SOL tip</Line>}
+          {mev.config.dryRun && <Line name="Pre-flight">0-RPC dry-run</Line>}
           <Line name="New accounts, once">Up to 0.0015 SOL</Line>
         </dl>
       </details>

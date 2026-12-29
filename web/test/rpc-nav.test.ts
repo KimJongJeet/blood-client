@@ -127,7 +127,7 @@ test("RpcNavButton.tsx uses Blood-native pixel primitives, font-sans, desktop/mo
   assert.match(code, /\baria-current\s*=/, "RpcNavButton.tsx must set aria-current");
 });
 
-test("Header.tsx imports and renders RpcNavButton for /rpc and places RPC directly before Pulse in MAIN", () => {
+test("Header.tsx imports and renders RpcNavButton for /rpc in streamlined MAIN and moves Pulse, Verify, Nodes into MORE", () => {
   const source = readFileSync(new URL("../src/components/Header.tsx", import.meta.url), "utf8");
   const code = stripComments(source);
 
@@ -150,13 +150,16 @@ test("Header.tsx imports and renders RpcNavButton for /rpc and places RPC direct
     ([, href, label]) => [href, label] as const,
   );
   const rpcIndex = entries.findIndex(([href, label]) => href === "/rpc" && label === "RPC");
-  const pulseIndex = entries.findIndex(([href, label]) => href === "/pulse" && label === "Pulse");
-
   assert.notEqual(rpcIndex, -1, 'MAIN must include ["/rpc", "RPC"]');
-  assert.notEqual(pulseIndex, -1, 'MAIN must include ["/pulse", "Pulse"]');
   assert.equal(
-    rpcIndex + 1,
-    pulseIndex,
-    `MAIN must place ["/rpc", "RPC"] directly before ["/pulse", "Pulse"] (got indices ${rpcIndex} and ${pulseIndex})`,
+    entries.some(([href]) => href === "/pulse" || href === "/verify" || href === "/nodes"),
+    false,
+    "MAIN must keep /pulse, /verify, and /nodes inside MORE",
   );
+
+  const moreMatch = /const\s+MORE(?:\s*:\s*\[string,\s*Entry\[\]\][\s\S]*?)?=\s*\[([\s\S]*?)\];/.exec(code);
+  assert.ok(moreMatch, "Header.tsx must define MORE navigation entries");
+  assert.match(moreMatch[1], /["']\/pulse["']/, 'MORE must include "/pulse"');
+  assert.match(moreMatch[1], /["']\/verify["']/, 'MORE must include "/verify"');
+  assert.match(moreMatch[1], /["']\/nodes["']/, 'MORE must include "/nodes"');
 });

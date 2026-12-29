@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpRight, CheckCircle, CircleNotch, PaperPlaneTilt, WarningCircle } from "@phosphor-icons/react";
+import { ArrowUpRight, CheckCircle, CircleNotch, PaperPlaneTilt, ShieldCheck, WarningCircle } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { elsewhere } from "@/lib/block";
 import type { Stage } from "@/lib/carry";
@@ -57,9 +57,14 @@ export function Act({
         <AnimatePresence initial={false}>
           {stage && stage.at !== "signing" && (
             <motion.div key={stage.at === "failed" ? "failed" : "way"} initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }} className="overflow-hidden">
-              <div className={`mt-3 flex items-start gap-2.5 rounded-[14px] border px-4 py-3 text-[17px] leading-snug ${stage.at === "done" ? "border-blood/60 bg-blood/15" : "border-white/20 bg-well"}`}>
+              <div className={`mt-3 flex items-start gap-2.5 rounded-[14px] border px-4 py-3 text-[17px] leading-snug ${stage.at === "done" ? "border-blood/60 bg-blood/15" : stage.at === "sending" && stage.journey.jito ? "border-up/40 bg-well" : "border-white/20 bg-well"}`}>
                 {stage.at === "done" && <CheckCircle size={23} weight="fill" className="mt-px shrink-0 text-accent" />}
-                {stage.at === "sending" && <PaperPlaneTilt size={23} weight="fill" className="mt-px shrink-0 text-white/80" />}
+                {stage.at === "sending" &&
+                  (stage.journey.jito ? (
+                    <ShieldCheck size={23} weight="fill" className="mt-px shrink-0 text-up" />
+                  ) : (
+                    <PaperPlaneTilt size={23} weight="fill" className="mt-px shrink-0 text-white/80" />
+                  ))}
                 {stage.at === "failed" && <WarningCircle size={23} weight="fill" className="mt-px shrink-0 text-white/80" />}
                 {stage.at === "failed" ? (
                   <span className="[overflow-wrap:anywhere]">{stage.why}</span>
@@ -72,6 +77,28 @@ export function Act({
                       </span>
                     )}
                     <span className="text-white/85">{inWords(stage.journey)}</span>
+                    {(stage.journey.jito || stage.journey.dryRunPassed) && (
+                      <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[max(11px,0.78em)] font-medium leading-tight">
+                        {stage.journey.jito && (
+                          <span
+                            title={stage.journey.bundleId ? `Jito bundle ${stage.journey.bundleId}` : "Private Jito bundle landing"}
+                            className="inline-flex items-center gap-1 text-up"
+                          >
+                            <ShieldCheck size={14} weight="fill" aria-hidden className="shrink-0" />
+                            <span>
+                              {stage.at === "done" ? "Private Jito bundle landed" : "Private Jito bundle"}
+                              {stage.journey.bundleId ? ` · ${stage.journey.bundleId.slice(0, 8)}` : ""}
+                            </span>
+                          </span>
+                        )}
+                        {stage.journey.jito && stage.journey.dryRunPassed && (
+                          <span aria-hidden className="text-white/30">·</span>
+                        )}
+                        {stage.journey.dryRunPassed && (
+                          <span className="text-white/60">0-RPC dry-run passed</span>
+                        )}
+                      </span>
+                    )}
                   </span>
                 )}
               </div>

@@ -24,13 +24,21 @@ const MAIN: Entry[] = [
   ["/pools", "Pools"],
   ["/explorer", "Explorer"],
   ["/rpc", "RPC"],
-  ["/pulse", "Pulse"],
-  ["/verify", "Verify"],
-  ["/nodes", "Nodes"],
   ["/docs", "Docs"],
 ];
 const MORE: [string, Entry[]][] = [
-  ["Look closer", [["/bank", "Blood bank"], ["/clients", "Blood count"], ["/reach", "Reach"], ["/record", "Signed record"]]],
+  [
+    "Look closer",
+    [
+      ["/pulse", "Pulse"],
+      ["/verify", "Verify"],
+      ["/nodes", "Nodes"],
+      ["/bank", "Blood bank"],
+      ["/clients", "Blood count"],
+      ["/reach", "Reach"],
+      ["/record", "Signed record"],
+    ],
+  ],
   ["Build", [["/roadmap", "Roadmap"], ["/source", "Source"], ["/api/live", "Live feed"], [OURS, "GitHub"], [BLOOD, "Blood language"]]],
 ];
 /** The square buttons beside the wallet. */

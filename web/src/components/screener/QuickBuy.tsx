@@ -1,15 +1,17 @@
 "use client";
 
-import { ArrowUpRight, CaretDown, Check, Lightning, SpinnerGap, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowUpRight, CaretDown, Check, Lightning, ShieldCheck, SpinnerGap, WarningCircle, X } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { elsewhere } from "@/lib/block";
 import { doSwap, type Stage } from "@/lib/carry";
 import { readHoldings } from "@/lib/holdings";
+import { formatTipSol, JITO_TIP_PRESETS, loadMevShieldConfig, solToTipLamports } from "@/lib/mev-shield";
 import { readPools } from "@/lib/pools";
 import { quote } from "@/lib/quote";
 import { createStore } from "@/lib/store";
 import { nice, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN } from "@/lib/tokens";
+import { useMevShield } from "@/lib/use-mev-shield";
 import { connectWallet, openWalletDialog, setWalletMode, wallet } from "@/lib/wallet";
 import { SolMark } from "../icons/BrandIcons";
 import { Way } from "../Way";
@@ -272,6 +274,8 @@ async function executeQuickBuy(line: Line) {
       readLiveFees(QUICK_BUY_FEE_TIMEOUT_MS),
     ]);
     const priorityFeeMicroLamports = resolveQuickBuyFeeMicroLamports(priorityTier, liveFees?.tiers);
+    const mev = loadMevShieldConfig();
+    const jitoTipLamports = mev.enabled ? solToTipLamports(mev.tipSol) : 0;
     const best = await quote(pools, SOL_TOKEN, target, units, slippageBps, AbortSignal.timeout(12_000));
     const estOut = nice(toNumber(best.out, best.to.decimals));
 
@@ -298,19 +302,26 @@ async function executeQuickBuy(line: Line) {
             line.mint,
             label,
             "sending",
-            leaders > 0
-              ? `Sent to ${leaders} leader${leaders === 1 ? "" : "s"} via QUIC…`
-              : `Sending to leader (${best.way.join(" -> ")})…`,
+            mev.enabled
+              ? `Sending private Jito bundle (${best.way.join(" -> ")})…`
+              : leaders > 0
+                ? `Sent to ${leaders} leader${leaders === 1 ? "" : "s"} via QUIC…`
+                : `Sending to leader (${best.way.join(" -> ")})…`,
             stage.journey.signature,
             undefined,
-            leaders > 0 ? `${best.way.join(" -> ")} · 0% fee` : undefined,
+            mev.enabled
+              ? `MEV Shield · ${formatTipSol(mev.tipSol)} SOL tip · 0% fee`
+              : leaders > 0
+                ? `${best.way.join(" -> ")} · 0% fee`
+                : undefined,
           );
         } else if (stage.at === "done") {
           setRowStatus(line.mint, "done", 3_000);
           const { leaders, ms, helped } = stage.journey;
           const secs = ms && ms > 0 ? (ms / 1000).toFixed(1) : null;
-          const landingDetail =
-            secs && leaders > 0
+          const landingDetail = mev.enabled
+            ? `${secs ? `Landed in ${secs}s via ` : "Landed via "}Jito MEV Shield · 0% fee`
+            : secs && leaders > 0
               ? `Landed in ${secs}s via ${leaders} leader${leaders === 1 ? "" : "s"} · 0% fee`
               : secs
                 ? `Landed in ${secs}s · 0% fee`
@@ -321,7 +332,7 @@ async function executeQuickBuy(line: Line) {
             line.mint,
             label,
             "done",
-            `Bought ~${estOut} ${label}${secs ? ` in ${secs}s` : ""}${leaders > 0 ? ` · ${leaders}L QUIC` : ""}`,
+            `Bought ~${estOut} ${label}${secs ? ` in ${secs}s` : ""}${mev.enabled ? " · Jito" : leaders > 0 ? ` · ${leaders}L QUIC` : ""}`,
             stage.journey.signature,
             undefined,
             landingDetail,
@@ -332,7 +343,12 @@ async function executeQuickBuy(line: Line) {
           showNotice(line.mint, label, "error", stage.why, undefined, action);
         }
       },
-      { priorityFeeMicroLamports },
+      {
+        priorityFeeMicroLamports,
+        mevShield: mev.enabled,
+        jitoTipLamports,
+        dryRun: mev.dryRun,
+      },
     );
 
     if ((finalStage as Stage | null)?.at === "done") {
@@ -350,6 +366,7 @@ export function QuickBuyControl() {
   const { address, instant, instantAddress } = wallet.use();
   const isInstant = Boolean(address && instant);
   const config = useQuickBuyConfig();
+  const mev = useMevShield();
   const [text, setText] = useState(() => formatQuickSol(config.solAmount));
   const [open, setOpen] = useState(false);
   const [liveFees, setLiveFees] = useState<CachedLiveFees | null>(() => cachedLiveFees);
@@ -436,6 +453,14 @@ export function QuickBuyControl() {
           aria-hidden
           className={`shrink-0 transition-colors ${isInstant ? "text-up" : "text-accent"}`}
         />
+        {mev.config.enabled && (
+          <span
+            title={`MEV Shield (Jito) active · ${formatTipSol(mev.config.tipSol)} SOL tip`}
+            className="ml-1 inline-flex shrink-0 items-center text-up"
+          >
+            <ShieldCheck size={14} weight="fill" aria-hidden />
+          </span>
+        )}
         <label htmlFor="screener-quick-buy-sol" className="ml-1.5 whitespace-nowrap text-[13px] font-medium text-white/65 max-sm:sr-only">
           Buy
         </label>
@@ -463,11 +488,11 @@ export function QuickBuyControl() {
           type="button"
           onClick={() => setOpen((now) => !now)}
           aria-expanded={open}
-          aria-label="Quick buy presets, slippage, and priority fee"
+          aria-label="Quick buy presets, slippage, priority fee, and MEV Shield"
           title={
             isInstant
-              ? `Quick buy settings · Instant 1-click (${config.slippageBps / 100}% slippage · ${FEE_TIER_LABELS[config.priorityTier]} fee)`
-              : `Quick buy settings (${config.slippageBps / 100}% slippage · ${FEE_TIER_LABELS[config.priorityTier]} fee)`
+              ? `Quick buy settings · Instant 1-click (${config.slippageBps / 100}% slippage · ${FEE_TIER_LABELS[config.priorityTier]} fee${mev.config.enabled ? ` · MEV Shield ${formatTipSol(mev.config.tipSol)} SOL` : ""})`
+              : `Quick buy settings (${config.slippageBps / 100}% slippage · ${FEE_TIER_LABELS[config.priorityTier]} fee${mev.config.enabled ? ` · MEV Shield ${formatTipSol(mev.config.tipSol)} SOL` : ""})`
           }
           className="grid size-8 place-items-center rounded-[8px] text-white/60 transition-colors hover:bg-white/10 hover:text-white"
         >
@@ -483,7 +508,7 @@ export function QuickBuyControl() {
         <div
           role="dialog"
           aria-label="Quick buy settings"
-          className="absolute top-[calc(100%+8px)] z-50 w-[288px] max-w-[calc(100vw-1.5rem)] rounded-[14px] border border-white/18 bg-panel p-3.5 shadow-[0_24px_60px_rgba(0,0,0,0.82)] max-sm:left-0 sm:right-0"
+          className="absolute top-[calc(100%+8px)] z-50 max-h-[calc(100dvh-7rem)] w-[288px] max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-[14px] border border-white/18 bg-panel p-3.5 shadow-[0_24px_60px_rgba(0,0,0,0.82)] [scrollbar-width:thin] max-sm:left-0 sm:right-0"
         >
           <div className="flex items-center justify-between text-[12px] text-white/55">
             <span className="font-semibold text-white">Quick buy amount</span>
@@ -589,6 +614,99 @@ export function QuickBuyControl() {
 
           <div className="mt-3.5 border-t border-white/10 pt-3">
             <div className="flex items-center justify-between text-[12px] text-white/55">
+              <span className="font-semibold text-white">MEV Shield (Jito)</span>
+              <span className={mev.config.enabled ? "text-up" : "text-white/50"}>
+                {mev.config.enabled ? "Private Jito bundle" : "Direct QUIC"}
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={mev.config.enabled}
+              onClick={() => mev.toggleEnabled()}
+              className={`mt-2 flex h-8 w-full items-center justify-between gap-2 rounded-[8px] border px-2.5 text-[12.5px] font-semibold transition-colors ${
+                mev.config.enabled
+                  ? "border-up/60 bg-[#0f1d16] text-up hover:border-up"
+                  : "border-white/12 bg-well text-white/80 hover:border-white/30 hover:text-white"
+              }`}
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <ShieldCheck
+                  size={14}
+                  weight={mev.config.enabled ? "fill" : "bold"}
+                  aria-hidden
+                  className={`shrink-0 ${mev.config.enabled ? "text-up" : "text-white/50"}`}
+                />
+                <span className="truncate">MEV Shield</span>
+              </span>
+              <span
+                className={`shrink-0 text-[11px] uppercase tracking-wide ${
+                  mev.config.enabled ? "text-up" : "text-white/45"
+                }`}
+              >
+                {mev.config.enabled ? "On" : "Off"}
+              </span>
+            </button>
+
+            {mev.config.enabled && (
+              <div className="mt-2">
+                <div className="mb-1 flex items-center justify-between text-[11px] text-white/55">
+                  <span>Jito tip</span>
+                  <span className="tabular-nums text-white/75">{formatTipSol(mev.config.tipSol)} SOL</span>
+                </div>
+                <div role="group" aria-label="Jito tip amount" className="grid grid-cols-4 gap-1">
+                  {JITO_TIP_PRESETS.map((preset) => {
+                    const active = Math.abs(mev.config.tipSol - preset) < 1e-9;
+                    const label = formatTipSol(preset);
+                    return (
+                      <button
+                        key={preset}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => mev.setTipSol(preset)}
+                        title={`Set Jito tip to ${label} SOL`}
+                        className={`inline-flex h-7 min-w-0 items-center justify-center gap-0.5 rounded-[7px] border px-1 text-[11px] font-semibold tabular-nums transition-colors ${
+                          active
+                            ? "border-up/60 bg-[#0f1d16] text-up"
+                            : "border-white/12 bg-well text-white/75 hover:border-white/30 hover:text-white"
+                        }`}
+                      >
+                        <SolMark size={9} monochrome className={`shrink-0 ${active ? "text-up" : "text-white/55"}`} />
+                        <span className="truncate">{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              role="switch"
+              aria-checked={mev.config.dryRun}
+              onClick={() => mev.setDryRun(!mev.config.dryRun)}
+              className={`mt-2 flex h-8 w-full items-center justify-between gap-2 rounded-[8px] border px-2.5 text-[12px] transition-colors ${
+                mev.config.dryRun
+                  ? "border-accent/55 bg-[#2a0b0f] text-white hover:border-accent"
+                  : "border-white/12 bg-well text-white/75 hover:border-white/30 hover:text-white"
+              }`}
+            >
+              <span className="min-w-0 truncate text-left">
+                <span className="font-semibold text-white">0-RPC Dry-Run</span>
+                <span className="ml-1.5 text-[11px] text-white/55">Local sBPF check</span>
+              </span>
+              <span
+                className={`shrink-0 text-[11px] font-semibold uppercase tracking-wide ${
+                  mev.config.dryRun ? "text-accent" : "text-white/45"
+                }`}
+              >
+                {mev.config.dryRun ? "On" : "Off"}
+              </span>
+            </button>
+          </div>
+
+          <div className="mt-3.5 border-t border-white/10 pt-3">
+            <div className="flex items-center justify-between text-[12px] text-white/55">
               <span className="font-semibold text-white">Signing</span>
               {isInstant ? (
                 <span className="inline-flex items-center gap-1 font-medium text-up">
@@ -627,7 +745,9 @@ export function QuickBuyControl() {
           </div>
 
           <p className="mt-3 border-t border-white/10 pt-2.5 text-[11.5px] leading-snug text-white/60">
-            0% Blood fee · routed straight to the leader via Blood Courier.
+            {mev.config.enabled
+              ? `0% Blood fee · private Jito bundle (${formatTipSol(mev.config.tipSol)} SOL tip).`
+              : "0% Blood fee · routed straight to the leader via Blood Courier."}
           </p>
         </div>
       )}

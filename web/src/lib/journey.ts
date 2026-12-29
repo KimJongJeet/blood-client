@@ -27,8 +27,10 @@ export interface Look {
 /** Who sent it, and what the RPC server has against it, if it would not. */
 export interface Given {
   signature: string;
-  by: "node" | "rpc";
+  by: "node" | "rpc" | "jito";
   doubt?: string;
+  bundleId?: string;
+  dryRunPassed?: boolean;
 }
 
 /** How far it is. `helped` means that an RPC server sent it, alone or as well. */
@@ -38,6 +40,12 @@ export interface Journey extends Omit<Sent, "over"> {
   doubt?: string;
   /** True when block landing was detected in real time via Blood Node WebSocket `signatureSubscribe`. */
   viaWs?: boolean;
+  /** True when routed privately through Jito MEV Shield without public mempool exposure. */
+  jito?: boolean;
+  /** Jito Block Engine bundle identifier when available. */
+  bundleId?: string;
+  /** True when the 0-RPC local pre-flight dry-run simulation passed before submission. */
+  dryRunPassed?: boolean;
 }
 
 /** Our node reads it within a second if the leader took it. After this long the RPC server is asked to send it, too. */
@@ -71,9 +79,17 @@ export interface Hands {
  * as it still might: whoever tries again too early would pay twice.
  */
 export async function follow({ give, look, tell, watch }: Hands): Promise<Journey> {
-  const { signature, by, doubt } = await give(false);
+  const { signature, by, doubt, bundleId, dryRunPassed } = await give(false);
   const start = Date.now();
-  let journey: Journey = { signature, helped: by === "rpc", leaders: 0, doubt };
+  let journey: Journey = {
+    signature,
+    helped: by === "rpc",
+    leaders: 0,
+    doubt,
+    jito: by === "jito",
+    bundleId,
+    dryRunPassed,
+  };
   let asked = journey.helped;
   const live: {
     finished: boolean;
@@ -146,7 +162,15 @@ export async function follow({ give, look, tell, watch }: Hands): Promise<Journe
       const help = await give(true).catch(() => null);
       if (!help) continue;
       asked = true;
-      journey = { ...journey, helped: help.by === "rpc", doubt: help.doubt };
+      const isJito = journey.jito === true || help.by === "jito";
+      journey = {
+        ...journey,
+        helped: isJito ? false : help.by === "rpc",
+        jito: isJito,
+        bundleId: help.bundleId ?? journey.bundleId,
+        dryRunPassed: help.dryRunPassed ?? journey.dryRunPassed,
+        doubt: help.doubt,
+      };
       tell(journey);
     }
   } finally {
@@ -163,7 +187,7 @@ export async function follow({ give, look, tell, watch }: Hands): Promise<Journe
 }
 
 /** How far a transaction is, in plain words. Our node gets no credit for what an RPC server sent. */
-export function inWords({ helped, leaders, slot, ms, doubt, viaWs }: Journey): string {
+export function inWords({ helped, leaders, slot, ms, doubt, viaWs, jito }: Journey): string {
   if (slot === undefined && doubt) return `It may not go through. ${doubt.replace(/ Try again.*$/, "")}`;
   const timing = ms === undefined ? "" : `, ${(ms / 1_000).toFixed(1)} s after it was sent`;
   const where =
@@ -172,6 +196,10 @@ export function inWords({ helped, leaders, slot, ms, doubt, viaWs }: Journey): s
       : viaWs
         ? `Confirmed directly in block ${slot.toLocaleString("en-US")}${timing}.`
         : `In block ${slot.toLocaleString("en-US")}${timing}.`;
+  if (jito) {
+    if (slot !== undefined) return `Landed privately via Jito MEV Shield. ${where}`;
+    return "Submitted privately via Jito MEV Shield (3.62 ms relay), waiting for bundle inclusion.";
+  }
   if (helped) return `${leaders ? "Our node and an RPC server both sent it." : "An RPC server sent it this time."} ${where}`.trim();
   if (leaders) return `Our node sent it straight to ${leaders === 1 ? "the leader" : `${leaders} leaders`}. ${where}`.trim();
   return where || "Our node has it and waits for the next leader.";

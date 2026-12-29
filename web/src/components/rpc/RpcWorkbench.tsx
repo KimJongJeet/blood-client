@@ -7,6 +7,7 @@ import {
   CopyHashButton,
   ExplorerSection,
 } from "@/components/explorer/ExplorerParts";
+import { RpcBenchmark } from "@/components/rpc/RpcBenchmark";
 import { toClipboard } from "@/lib/clipboard";
 import type { ExplorerOverviewData } from "@/lib/explorer-read";
 import { count } from "@/lib/format";
@@ -28,6 +29,7 @@ const POLL_MS = 3000;
 const MAX_STREAM_ROWS = 14;
 const MOBILE_STREAM_ROWS = 7;
 const MOBILE_MATRIX_ROWS = 8;
+const DESKTOP_MATRIX_ROWS = 12;
 const FEE_BAR_SLOTS = 30;
 const CU_SAMPLE = 200_000;
 
@@ -1454,7 +1456,7 @@ console.log(await res.json());`,
               {response.body && <CopyHashButton value={response.body} size={13} className="shrink-0" />}
             </div>
 
-            <div className="min-h-[210px] max-h-[300px] flex-1 overflow-auto px-4 py-3">
+            <div className="min-h-[210px] max-h-[300px] flex-1 overflow-auto px-4 pt-3 pb-4">
               {response.error ? (
                 <p className="font-mono text-[12.5px] leading-relaxed text-down">{response.error}</p>
               ) : response.body ? (
@@ -1610,7 +1612,10 @@ console.log(await res.json());`,
         </ExplorerSection>
       </div>
 
-      {/* 5. Bottom 2-Column Band: Method Coverage Matrix + Drop-In Quickstart Tabs */}
+      {/* 5. Live Blood RPC vs Public RPC Speed-Test Benchmark */}
+      <RpcBenchmark />
+
+      {/* 6. Bottom 2-Column Band: Method Coverage Matrix + Drop-In Quickstart Tabs */}
       <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1.12fr)_minmax(0,0.88fr)] [&>*]:min-w-0">
         {/* Left: Method Support Matrix */}
         <ExplorerSection
@@ -1633,12 +1638,19 @@ console.log(await res.json());`,
                     ? "text-[#60a5fa]"
                     : "text-[#fbbf24]";
 
+              const hiddenDesktop = !showAllMatrix && idx >= DESKTOP_MATRIX_ROWS;
+              const hiddenMobileOnly = !showAllMatrix && idx >= MOBILE_MATRIX_ROWS && !hiddenDesktop;
+
               return (
                 <li
                   key={row.method}
-                  className={`px-4 py-2.5 transition-colors hover:bg-blood/[0.08] sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_96px] sm:items-center sm:gap-3 sm:py-2 ${
-                    !showAllMatrix && idx >= MOBILE_MATRIX_ROWS ? "hidden sm:grid" : ""
-                  }`}
+                  className={
+                    hiddenDesktop
+                      ? "hidden"
+                      : `px-4 py-2.5 transition-colors hover:bg-blood/[0.08] sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_96px] sm:items-center sm:gap-3 sm:py-2 ${
+                          hiddenMobileOnly ? "hidden" : ""
+                        }`
+                  }
                 >
                   <div className="flex min-w-0 items-center justify-between gap-2 sm:block">
                     <div className="flex min-w-0 items-baseline gap-2">
@@ -1683,7 +1695,7 @@ console.log(await res.json());`,
           <button
             type="button"
             onClick={() => setShowAllMatrix((prev) => !prev)}
-            className="block w-full border-t border-white/10 py-2.5 text-center font-mono text-[12px] font-medium text-accent transition-colors hover:bg-white/[0.03] sm:hidden"
+            className="block w-full border-t border-white/10 py-2.5 text-center font-mono text-[12px] font-medium text-accent transition-colors hover:bg-white/[0.03]"
           >
             {showAllMatrix ? "Show fewer methods" : `Show all ${METHOD_MATRIX.length} methods`}
           </button>

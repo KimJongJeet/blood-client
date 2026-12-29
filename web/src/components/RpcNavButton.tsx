@@ -83,7 +83,6 @@ export function RpcNavButton({ active, variant = "desktop" }: { active: boolean;
           <span className="leading-none [text-shadow:0_1px_0_rgba(52,10,20,0.65)]">RPC</span>
         </span>
       </Way>
-      {active && <span aria-hidden className="pointer-events-none absolute inset-x-0 bottom-2 h-[3px] bg-accent" />}
     </div>
   );
 }

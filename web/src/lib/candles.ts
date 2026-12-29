@@ -1,9 +1,9 @@
-import { ask } from "./ask";
-import { page as jupiter } from "./jupiter";
-import { readTrades } from "./market-read";
-import { ourCandles, ourTrader } from "./ours";
+import { ask } from "./ask.ts";
+import { page as jupiter } from "./jupiter.ts";
+import { readTrades } from "./market-read.ts";
+import { type OurTrades, readOurTrades } from "./ours-read.ts";
 
-// A coin's candles: from our own Blood node first for coins it has seen from the start, with external fallbacks for older ones.
+// A coin's candles: Blood SVM first for every tracked coin, with external fallbacks only for pre-Blood history or untracked coins.
 
 /** How long a candle can last and what the two call it. GeckoTerminal sells its seconds: it gives minutes in their place. */
 const CUTS = {
@@ -31,26 +31,100 @@ export type Spare = { pool: string | null; supply: number | null; sol: number | 
 const SOL = "So11111111111111111111111111111111111111112";
 const GECKO = "https://api.geckoterminal.com/api/v2/networks/solana";
 const DAY = 86_400_000;
+const OURS_TIMEOUT_MS = 6_000;
 
 /** Older iPhones cannot join two signals. They do without the time limit. */
-const within = (signal: AbortSignal) => ({ signal: AbortSignal.any?.([signal, AbortSignal.timeout(9_000)]) ?? signal });
+const within = (signal: AbortSignal, ms = 9_000) => ({ signal: AbortSignal.any?.([signal, AbortSignal.timeout(ms)]) ?? signal });
 const good = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
+
+/** Lazy import for `"use client"` Blood helpers so pure candle utilities stay safe in server routes and Node tests. */
+async function loadOurs(): Promise<typeof import("./ours") | null> {
+  try {
+    return await import("./ours");
+  } catch {
+    return null;
+  }
+}
+
+function normalizeCandle(raw: unknown): Candle | null {
+  const { time, open, high, low, close, volume } = Array.isArray(raw)
+    ? { time: raw[0], open: raw[1], high: raw[2], low: raw[3], close: raw[4], volume: raw[5] }
+    : ((raw as Record<string, unknown> | null) ?? {});
+  if (!good(time) || !good(open) || !good(close)) return null;
+  const reached = [open, close, high, low].filter(good);
+  return {
+    time,
+    open,
+    high: Math.max(...reached),
+    low: Math.min(...reached),
+    close,
+    volume: good(volume) ? volume : 0,
+  };
+}
 
 /** Candles a chart can draw: in order, none twice, and never a high below the open, as some of them come. */
 export function clean(raw: unknown): Candle[] {
   const known = new Map<number, Candle>();
   for (const one of Array.isArray(raw) ? raw : []) {
-    const { time, open, high, low, close, volume } = Array.isArray(one) ? { time: one[0], open: one[1], high: one[2], low: one[3], close: one[4], volume: one[5] } : (one ?? {});
-    if (!good(time) || !good(open) || !good(close)) continue;
-    const reached = [open, close, high, low].filter(good);
-    known.set(time, { time, open, close, high: Math.max(...reached), low: Math.min(...reached), volume: good(volume) ? volume : 0 });
+    const normalized = normalizeCandle(one);
+    if (normalized) known.set(normalized.time, normalized);
   }
   return [...known.values()].sort((a, b) => a.time - b.time);
 }
 
-/** Candles computed directly by our Blood node, or null if the coin is older than the node or unavailable. */
+/**
+ * Pure merge of `older` historical backfill candles with `newer` Blood SVM live candles.
+ * Sorts strictly ascending by `time`, deduplicates by `time` with `newer` winning on overlap,
+ * and enforces valid OHLC invariants without mutating either input array.
+ */
+export function mergeCandleSeries(older: readonly Candle[], newer: readonly Candle[]): Candle[] {
+  const byTime = new Map<number, Candle>();
+  for (const one of older) {
+    const normalized = normalizeCandle(one);
+    if (normalized) byTime.set(normalized.time, normalized);
+  }
+  for (const one of newer) {
+    const normalized = normalizeCandle(one);
+    if (normalized) byTime.set(normalized.time, normalized);
+  }
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
+}
+
+/** Candles computed directly by our Blood SVM engine via `/api/candles/[mint]`, with seamless fallback to `/api/market/candles`. */
 export async function fromOurs(cut: Cut, count: number, before: number | null, signal: AbortSignal): Promise<{ whole: boolean; candles: Candle[] } | null> {
-  const res = await ourCandles(cut, count, before, signal);
+  if (signal.aborted) return null;
+  const clamped = Math.min(Math.max(Math.round(count), 1), 1000);
+  const params = new URLSearchParams({
+    step: cut.step,
+    count: String(clamped),
+    what: cut.what,
+    unit: cut.unit,
+  });
+  let beforeSec: number | null = null;
+  if (before !== null) {
+    beforeSec = Math.floor(before);
+    if (!Number.isFinite(beforeSec) || beforeSec <= 0) return null;
+    params.set("before", String(beforeSec));
+  }
+
+  try {
+    const response = await fetch(`/api/candles/${encodeURIComponent(cut.mint)}?${params.toString()}`, within(signal, OURS_TIMEOUT_MS));
+    if (response.ok) {
+      const body = (await response.json()) as { whole?: unknown; candles?: unknown } | null;
+      if (body && Array.isArray(body.candles)) {
+        return { whole: body.whole === true, candles: clean(body.candles) };
+      }
+    } else if (response.status === 404 || response.status === 400) {
+      return null;
+    }
+  } catch {
+    if (signal.aborted) return null;
+  }
+
+  if (signal.aborted) return null;
+  const oursModule = await loadOurs();
+  if (!oursModule) return null;
+  const res = await oursModule.ourCandles(cut, clamped, beforeSec, signal);
   return res ? { whole: res.whole, candles: clean(res.candles) } : null;
 }
 
@@ -135,21 +209,38 @@ export function bounds(candles: Candle[], from: number, to: number, wild: number
 /** A trade of the coin's creator, in milliseconds and dollars. */
 export type Own = { id: string; at: number; buy: boolean; usd: number };
 
-/** Jupiter hands out thirty trades at a time, and nobody looks at more than so many pages of arrows. */
-const PAGES = 4;
+async function readOwnTrader(mint: string, maker: string): Promise<OurTrades | null> {
+  const oursModule = await loadOurs();
+  if (oursModule) return oursModule.ourTrader(mint, maker);
+  try {
+    const response = await fetch(`/api/market/trader/${encodeURIComponent(mint)}/${encodeURIComponent(maker)}`, {
+      signal: AbortSignal.timeout(OURS_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    return readOurTrades(await response.json());
+  } catch {
+    return null;
+  }
+}
 
 /** What the creator bought and sold of it, together with what was known before. The list of all trades only holds the last ones. */
 export async function ownTrades(mint: string, maker: string, known: Own[]): Promise<Own[]> {
   const all = new Map(known.map((one) => [one.id, one]));
-  const ours = await ourTrader(mint, maker);
+  const ours = await readOwnTrader(mint, maker);
+  if (ours && ours.trades.length > 0) {
+    for (const { id, at, buy, usd, trader } of ours.trades) {
+      if (trader === maker) all.set(id, { id, at, buy, usd });
+    }
+  }
   if (ours?.whole) {
-    for (const { id, at, buy, usd, trader } of ours.trades) if (trader === maker) all.set(id, { id, at, buy, usd });
     return all.size === known.length ? known : [...all.values()];
   }
   // External `traderAddress` queries reject cursor pagination on some windows; fetch the latest page safely.
   try {
     const came = readTrades(await jupiter(`txs/${mint}?traderAddress=${maker}`));
-    for (const { id, at, buy, usd, trader } of came.trades) if (trader === maker) all.set(id, { id, at, buy, usd });
+    for (const { id, at, buy, usd, trader } of came.trades) {
+      if (trader === maker && !all.has(id)) all.set(id, { id, at, buy, usd });
+    }
   } catch {
     // Keep already collected creator trades when external history rejects or times out.
   }

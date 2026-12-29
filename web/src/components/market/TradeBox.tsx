@@ -1,16 +1,18 @@
 "use client";
 
-import { ArrowUpRight, CaretDown, CaretRight, Check, Lightning, PencilSimple, SlidersHorizontal, Warning } from "@phosphor-icons/react";
+import { ArrowUpRight, CaretDown, CaretRight, Check, Lightning, PencilSimple, Shield, ShieldCheck, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { doSwap, type Stage } from "@/lib/carry";
 import { amountOf, readHoldings, useHoldings } from "@/lib/holdings";
 import type { Market } from "@/lib/market";
+import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
 import { usePools } from "@/lib/pools";
 import type { WalletPosition } from "@/lib/position";
 import { pumpCoin, type Quote, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits, USDC_MINT } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
+import { useMevShield } from "@/lib/use-mev-shield";
 import { connectWallet, openWalletDialog, setWalletMode, useWalletOptions, wallet } from "@/lib/wallet";
 import { Glass } from "../Glass";
 import { SolMark, UsdcMark, VenueMark } from "../icons/BrandIcons";
@@ -212,12 +214,13 @@ export function TradeBox({
   const common = useCommon();
   const holdings = useHoldings();
   const pools = usePools() ?? [];
+  const mev = useMevShield();
 
   const [side, setSide] = useState<"buy" | "sell">("buy");
   const [payer, setPayer] = useState<Token>(() => (token.mint === SOL_MINT ? USDC_TOKEN : SOL_TOKEN));
   const [text, setText] = useState("");
   const [slippage, setSlippage] = useState(SLIPPAGES[1]);
-  const [openPanel, setOpenPanel] = useState<null | "fee" | "slippage" | "route">(null);
+  const [openPanel, setOpenPanel] = useState<"slippage" | "fee" | "mev" | "route" | null>(null);
   const [feeTier, setFeeTier] = useState<PriorityFeeTier>("auto");
   const [feeOracle, setFeeOracle] = useState<FeeOracle>(EMPTY_FEE_ORACLE);
   const [buyPresets, setBuyPresets] = useState<number[]>(DEFAULT_BUY_PRESETS);
@@ -354,7 +357,8 @@ export function TradeBox({
   const payerBalance = address ? amountOf(holdings, payer) : null;
   const tokenBalance = address ? amountOf(holdings, token) : null;
   const balance = side === "buy" ? payerBalance : tokenBalance;
-  const maxUsable = usable(from, balance ?? 0n, KEEP);
+  const solReserve = mev.config.enabled ? KEEP + BigInt(mev.tipLamports) : KEEP;
+  const maxUsable = usable(from, balance ?? 0n, solReserve);
 
   const applyQuickOrder = (order: QuickOrder, curTokenBal: bigint | null, curPayerBal: bigint | null): boolean => {
     setSide(order.side);
@@ -373,7 +377,7 @@ export function TradeBox({
       }
       if (order.pct != null && order.pct > 0) {
         if (curPayerBal === null) return false;
-        const most = usable(payer, curPayerBal, KEEP);
+        const most = usable(payer, curPayerBal, solReserve);
         const amount = unitsForPercent(most, order.pct);
         immediateQuote.current = true;
         setText(amount > 0n ? fromUnits(amount, payer.decimals) : "");
@@ -556,6 +560,7 @@ export function TradeBox({
 
   const feeOpen = openPanel === "fee";
   const slippageOpen = openPanel === "slippage";
+  const mevOpen = openPanel === "mev";
   const routeOpen = openPanel === "route";
   const priorityFeeMicroLamports = computePriorityFee(feeTier, feeOracle);
 
@@ -599,7 +604,12 @@ export function TradeBox({
     }
     const outNum = toNumber(ready.out, ready.to.decimals);
     setGot(`${side === "buy" ? "Bought" : "Received"} ~${nice(outNum)} ${to.symbol}`);
-    await doSwap(user, ready, setStage, { priorityFeeMicroLamports });
+    await doSwap(user, ready, setStage, {
+      priorityFeeMicroLamports,
+      mevShield: mev.config.enabled,
+      jitoTipLamports: mev.config.enabled ? mev.tipLamports : 0,
+      dryRun: mev.config.dryRun,
+    });
     await readHoldings();
     setRound((n) => n + 1);
   };
@@ -884,40 +894,60 @@ export function TradeBox({
           </div>
         )}
 
-        {/* Compact quote & execution meta row (24px) */}
-        <div className="mt-1.5 flex items-center justify-between gap-1.5 text-[11.5px]">
-          <div className="min-w-0 flex-1">
-            {say ? (
-              <span title={say} className="flex min-w-0 items-center gap-1 tabular-nums text-accent">
-                <Warning size={12} weight="fill" className="shrink-0" />
-                <span className="truncate">
-                  {best
-                    ? `Receive ~${short(receive)} ${to.symbol} · ${cappedCurve ? "Curve cap" : `${percent(best.impact)} impact`}`
-                    : say}
+        {/* Two crisp execution meta rows — zero truncated route copy on desktop or 390px mobile */}
+        <div className="mt-1.5 space-y-1.5 text-[11.5px]">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              {say ? (
+                <span title={say} className="flex min-w-0 items-center gap-1 tabular-nums text-accent">
+                  <Warning size={12} weight="fill" className="shrink-0" />
+                  <span className="truncate">
+                    {best
+                      ? `Receive ~${short(receive)} ${to.symbol} · ${cappedCurve ? "Curve cap" : `${percent(best.impact)} impact`}`
+                      : say}
+                  </span>
                 </span>
-              </span>
-            ) : best ? (
-              <span
-                title={getPrice ? `Receive ~${nice(receive)} ${to.symbol} (${dollars(receive * getPrice)})` : `Receive ~${nice(receive)} ${to.symbol}`}
-                className="block truncate tabular-nums text-white/55"
-              >
-                Receive <span className="font-semibold text-white">~{short(receive)} {to.symbol}</span>
-                {getPrice ? <span className="ml-1 text-white/45">{dollars(receive * getPrice)}</span> : null}
-              </span>
-            ) : quoting ? (
-              <span className="block truncate text-white/45">Quoting {to.symbol}…</span>
-            ) : (
-              <span className="block truncate text-white/50">0% fee · Direct to leader</span>
-            )}
+              ) : best ? (
+                <span
+                  title={getPrice ? `Receive ~${nice(receive)} ${to.symbol} (${dollars(receive * getPrice)})` : `Receive ~${nice(receive)} ${to.symbol}`}
+                  className="block truncate tabular-nums text-white/55"
+                >
+                  Receive <span className="font-semibold text-white">~{short(receive)} {to.symbol}</span>
+                  {getPrice ? <span className="ml-1 text-white/45">{dollars(receive * getPrice)}</span> : null}
+                </span>
+              ) : quoting ? (
+                <span className="block truncate text-white/45">Quoting {to.symbol}…</span>
+              ) : (
+                <span className="block truncate text-white/55">
+                  {mev.config.enabled ? "0% fee · Jito private" : "0% fee · Direct QUIC"}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setOpenPanel((cur) => (cur === "route" ? null : "route"))}
+              aria-expanded={routeOpen}
+              title="Route & execution details"
+              className={`flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] border px-1.5 font-semibold transition-colors ${
+                routeOpen
+                  ? "border-accent/60 bg-[#2a0b0f] text-white"
+                  : "border-transparent text-white/70 hover:border-white/20 hover:text-white"
+              }`}
+            >
+              {best?.way[0] && <VenueMark venue={best.way[0]} size={12} className="shrink-0" />}
+              Route
+              <CaretDown size={11} weight="bold" className={`transition-transform duration-200 ${routeOpen ? "rotate-180" : ""}`} />
+            </button>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => setOpenPanel((cur) => (cur === "slippage" ? null : "slippage"))}
               aria-expanded={slippageOpen}
               title="Slippage tolerance"
-              className={`flex h-6 items-center gap-1 rounded-[6px] border px-1.5 font-semibold tabular-nums transition-colors ${
+              className={`flex h-6 items-center gap-1 whitespace-nowrap rounded-[6px] border px-1.5 font-semibold tabular-nums transition-colors ${
                 slippageOpen
                   ? "border-accent/60 bg-[#2a0b0f] text-white"
                   : "border-white/12 text-white/75 hover:border-white/30 hover:text-white"
@@ -931,7 +961,7 @@ export function TradeBox({
               onClick={() => setOpenPanel((cur) => (cur === "fee" ? null : "fee"))}
               aria-expanded={feeOpen}
               title={`Blood 0-RPC priority fee: ${PRIORITY_FEE_LABELS[feeTier]} (${priorityFeeMicroLamports.toLocaleString("en-US")} µL/CU · ${formatFeeSol(priorityFeeMicroLamports)} / 200k CU) · Click to change speed`}
-              className={`flex h-6 items-center gap-1 rounded-[6px] border px-1.5 font-semibold tabular-nums transition-colors ${
+              className={`flex h-6 items-center gap-1 whitespace-nowrap rounded-[6px] border px-1.5 font-semibold tabular-nums transition-colors ${
                 feeOpen
                   ? "border-accent/60 bg-[#2a0b0f] text-white"
                   : "border-white/12 text-white/80 hover:border-white/30 hover:text-white"
@@ -943,28 +973,151 @@ export function TradeBox({
                 aria-hidden
                 className={feeOpen ? "text-accent" : "text-white/55"}
               />
-              <span className="max-2xl:hidden">{PRIORITY_FEE_LABELS[feeTier]}</span>
+              <span>{PRIORITY_FEE_LABELS[feeTier]}</span>
               <span className={feeOpen ? "text-white/90" : "text-white/65"}>
                 {formatCompactFee(priorityFeeMicroLamports)}
               </span>
             </button>
             <button
               type="button"
-              onClick={() => setOpenPanel((cur) => (cur === "route" ? null : "route"))}
-              aria-expanded={routeOpen}
-              title="Route & execution details"
-              className={`flex h-6 items-center gap-1 rounded-[6px] border px-1.5 font-semibold transition-colors ${
-                routeOpen
-                  ? "border-accent/60 bg-[#2a0b0f] text-white"
-                  : "border-transparent text-white/70 hover:border-white/20 hover:text-white"
+              onClick={() => setOpenPanel((cur) => (cur === "mev" ? null : "mev"))}
+              aria-expanded={mevOpen}
+              aria-pressed={mev.config.enabled}
+              title={
+                mev.config.enabled
+                  ? `MEV Shield (Jito) active · ${formatTipSol(mev.config.tipSol)} SOL tip${mev.config.dryRun ? " · 0-RPC dry-run on" : ""} · Click to configure`
+                  : `MEV Shield (Jito) off${mev.config.dryRun ? " · 0-RPC dry-run on" : ""} · Click to configure`
+              }
+              className={`ml-auto flex h-6 items-center gap-1 whitespace-nowrap rounded-[6px] border px-1.5 font-semibold transition-colors ${
+                mev.config.enabled
+                  ? mevOpen
+                    ? "border-up bg-[#0f1d16] text-up"
+                    : "border-up/60 bg-[#0f1d16] text-up hover:border-up hover:text-white"
+                  : mevOpen
+                    ? "border-accent/60 bg-[#2a0b0f] text-white"
+                    : "border-white/10 text-white/55 hover:border-white/30 hover:text-white/85"
               }`}
             >
-              {best?.way[0] && <VenueMark venue={best.way[0]} size={12} className="shrink-0" />}
-              Route
-              <CaretDown size={11} weight="bold" className={`transition-transform duration-200 ${routeOpen ? "rotate-180" : ""}`} />
+              {mev.config.enabled ? (
+                <ShieldCheck size={11} weight="fill" aria-hidden className="text-up" />
+              ) : (
+                <Shield size={11} weight="regular" aria-hidden className={mevOpen ? "text-accent" : "text-white/45"} />
+              )}
+              <span>{mev.config.enabled ? "MEV On" : "MEV Off"}</span>
             </button>
           </div>
         </div>
+
+        {/* Collapsible MEV Shield (Jito) & 0-RPC pre-flight dry-run panel */}
+        <AnimatePresence initial={false}>
+          {mevOpen && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+              className="overflow-hidden"
+            >
+              <div className="mt-1.5 space-y-1.5 border-t border-white/[0.08] pt-1.5">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={mev.config.enabled}
+                  onClick={() => mev.toggleEnabled()}
+                  className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
+                    mev.config.enabled
+                      ? "border-up/60 bg-[#0f1d16] text-white hover:border-up"
+                      : "border-white/12 bg-well text-white/80 hover:border-white/30 hover:text-white"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <ShieldCheck
+                      size={14}
+                      weight={mev.config.enabled ? "fill" : "bold"}
+                      aria-hidden
+                      className={`shrink-0 ${mev.config.enabled ? "text-up" : "text-white/50"}`}
+                    />
+                    <span className="min-w-0">
+                      <span className="block truncate text-[12px] font-semibold leading-tight text-white">
+                        MEV Shield (Jito)
+                      </span>
+                      <span className="block truncate text-[10.5px] leading-tight text-white/55">
+                        Private bundle · 0% fee
+                      </span>
+                    </span>
+                  </span>
+                  <span
+                    className={`shrink-0 text-[11px] font-semibold uppercase tracking-wide ${
+                      mev.config.enabled ? "text-up" : "text-white/45"
+                    }`}
+                  >
+                    {mev.config.enabled ? "On" : "Off"}
+                  </span>
+                </button>
+
+                {mev.config.enabled && (
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px] text-white/55">
+                      <span>Jito tip</span>
+                      <span className="tabular-nums text-white/75">{formatTipSol(mev.config.tipSol)} SOL</span>
+                    </div>
+                    <div role="group" aria-label="Jito tip amount" className="grid grid-cols-4 gap-1">
+                      {JITO_TIP_PRESETS.map((preset) => {
+                        const active = Math.abs(mev.config.tipSol - preset) < 1e-9;
+                        const label = formatTipSol(preset);
+                        return (
+                          <button
+                            key={preset}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => mev.setTipSol(preset)}
+                            title={`Set Jito bundle tip to ${label} SOL`}
+                            className={`inline-flex h-7 min-w-0 items-center justify-center gap-0.5 rounded-[6px] border px-1 text-[11px] font-semibold tabular-nums transition-colors ${
+                              active
+                                ? "border-up/60 bg-[#0f1d16] text-up"
+                                : "border-white/12 bg-well text-white/80 hover:border-white/30 hover:text-white"
+                            }`}
+                          >
+                            <SolMark size={9} monochrome className={`shrink-0 ${active ? "text-up" : "text-white/55"}`} />
+                            <span className="truncate">{label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={mev.config.dryRun}
+                  onClick={() => mev.setDryRun(!mev.config.dryRun)}
+                  className={`flex w-full items-center justify-between gap-2 rounded-[6px] border px-2 py-1.5 text-left transition-colors ${
+                    mev.config.dryRun
+                      ? "border-accent/55 bg-[#2a0b0f] text-white hover:border-accent"
+                      : "border-white/12 bg-well text-white/80 hover:border-white/30 hover:text-white"
+                  }`}
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate text-[12px] font-semibold leading-tight text-white">
+                      0-RPC Pre-Flight Dry-Run
+                    </span>
+                    <span className="block truncate text-[10.5px] leading-tight text-white/55">
+                      Local sBPF check before send
+                    </span>
+                  </span>
+                  <span
+                    className={`shrink-0 text-[11px] font-semibold uppercase tracking-wide ${
+                      mev.config.dryRun ? "text-accent" : "text-white/45"
+                    }`}
+                  >
+                    {mev.config.dryRun ? "On" : "Off"}
+                  </span>
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* Collapsible 0-RPC priority fee tier selector */}
         <AnimatePresence initial={false}>
@@ -1089,6 +1242,11 @@ export function TradeBox({
                 </DetailLine>
                 <DetailLine name="Priority fee">
                   {PRIORITY_FEE_LABELS[feeTier]} · {formatCompactFee(priorityFeeMicroLamports)} µL/CU
+                </DetailLine>
+                <DetailLine name="MEV Shield">
+                  <span className={mev.config.enabled ? "text-up" : "text-white/60"}>
+                    {mev.config.enabled ? `Jito · ${formatTipSol(mev.config.tipSol)} SOL` : "Off · Direct QUIC"}
+                  </span>
                 </DetailLine>
                 <DetailLine name="Venue fee">{best ? percent(best.fee) : "-"}</DetailLine>
               </dl>

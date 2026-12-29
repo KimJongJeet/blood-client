@@ -61,7 +61,7 @@ export const findToken = async (mint: string): Promise<Token | null> => {
 
 const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
-/** What Jupiter finds for a name, a symbol or an address. Asked from the browser, once the visitor stops typing. */
+/** Searches Blood SVM and Blood State NVMe via `/api/tokens/search`, once the visitor stops typing. */
 export function useSearch(text: string): { found: Token[]; busy: boolean } {
   const query = text.trim();
   const [answer, setAnswer] = useState<{ query: string; found: Token[] }>({ query: "", found: [] });
@@ -69,13 +69,13 @@ export function useSearch(text: string): { found: Token[]; busy: boolean } {
     if (!query) return;
     const stop = new AbortController();
     const timer = setTimeout(async () => {
+      const local = ADDRESS.test(query) ? common.get().tokens.find((one) => one.mint === query) : undefined;
       let found: Token[] = [];
-      if (ADDRESS.test(query)) {
-        const token = await findToken(query);
-        found = token ? [token] : [];
+      if (local) {
+        found = [plain(local)];
       } else {
-        const listed = await ask<Listed[]>(`https://lite-api.jup.ag/tokens/v2/search?query=${encodeURIComponent(query)}`, { signal: stop.signal }).catch(() => []);
-        found = listed.slice(0, 20).map((one) => plain({ mint: one.id, symbol: one.symbol.slice(0, 14), name: one.name.slice(0, 40), image: one.icon?.startsWith("https://") ? one.icon : null, decimals: one.decimals, newer: one.tokenProgram.startsWith("Tokenz"), price: one.usdPrice ?? null }));
+        const res = await ask<{ tokens?: Token[] }>(`/api/tokens/search?q=${encodeURIComponent(query)}`, { signal: stop.signal }).catch(() => null);
+        found = Array.isArray(res?.tokens) ? res.tokens.slice(0, 20).map(plain) : [];
       }
       if (!stop.signal.aborted) setAnswer({ query, found });
     }, 280);
@@ -85,14 +85,4 @@ export function useSearch(text: string): { found: Token[]; busy: boolean } {
     };
   }, [query]);
   return query && answer.query === query ? { found: answer.found, busy: false } : { found: [], busy: query !== "" };
-}
-
-interface Listed {
-  id: string;
-  name: string;
-  symbol: string;
-  icon?: string | null;
-  decimals: number;
-  tokenProgram: string;
-  usdPrice?: number | null;
 }
