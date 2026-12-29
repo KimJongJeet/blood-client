@@ -1,7 +1,8 @@
 import "server-only";
 import { COIN, HEART, LOCKS } from "./addresses";
 import type { Bank } from "./bank-types";
-import { type Account, bytesOf, rpc } from "./rpc";
+import { bloodGetMultipleAccounts } from "./blood-chain";
+import { bytesOf } from "./rpc";
 import { base58 } from "./base58";
 
 // The heart is the service that collects the coin's creator fees and buys the coin back with them. Its feed is read by
@@ -18,7 +19,7 @@ let locked: Bank["locked"];
 async function readLock() {
   if (!LOCKS) return;
   try {
-    const { value } = await rpc<{ value: (Account | null)[] }>("getMultipleAccounts", [COIN, ...LOCKS.accounts], { encoding: "base64" });
+    const { value } = await bloodGetMultipleAccounts([COIN, ...LOCKS.accounts]);
     const [mint, ...accounts] = value;
     if (!mint) return;
     const held = accounts.map((account) => account && bytesOf(account)).filter((data) => data && data.length >= 72 && base58(data.subarray(0, 32)) === COIN);

@@ -1,40 +1,69 @@
 import { PROGRAM } from "@/lib/amm";
+import {
+  bloodGetAccountInfo,
+  bloodGetLatestBlockhash,
+  bloodGetMinRentExemption,
+} from "@/lib/blood-chain";
+import { type BloodSource, mergeBloodSources } from "@/lib/blood-rpc";
 import { hashFromNode } from "@/lib/courier";
 import { isTooMuch } from "@/lib/pace";
-import { fresh, refuse, rpc } from "@/lib/rpc";
+import { refuse } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
 
-/** What the two accounts of a new pool have to hold to stay. It does not change, so it is asked for once. */
-let rent: Promise<{ pool: number; mint: number }> | null = null;
-
-async function readRent() {
-  const [pool, mint] = await Promise.all([216, 82].map((size) => rpc<number>("getMinimumBalanceForRentExemption", size)));
-  return { pool, mint };
+/** What the two accounts of a new pool have to hold to stay. Computed locally at 0 RPC. */
+function readRent() {
+  return {
+    pool: bloodGetMinRentExemption(216),
+    mint: bloodGetMinRentExemption(82),
+  };
 }
 
 /** Once the program is there it stays. Until then it is looked for this often. */
 const LOOK_MS = 15_000;
 let program: { at: number; there: Promise<boolean> } | null = null;
 
-async function programIsThere() {
-  if (!program || (Date.now() - program.at > LOOK_MS && !(await program.there))) {
-    const there = rpc<{ value: { executable: boolean } | null }>("getAccountInfo", PROGRAM.toBase58(), { encoding: "base64", dataSlice: { offset: 0, length: 0 }, commitment: "confirmed" });
-    program = { at: Date.now(), there: there.then(({ value }) => value?.executable === true) };
-    program.there.catch(() => (program = null));
+interface ProgramCheckResult {
+  open: boolean;
+  source: BloodSource;
+  rpcCalls: number;
+}
+
+async function programIsThere(): Promise<ProgramCheckResult> {
+  const current = program;
+  if (current) {
+    if (Date.now() - current.at <= LOOK_MS) {
+      return { open: await current.there, source: "blood-hybrid-cache", rpcCalls: 0 };
+    }
+    const alreadyOpen = await current.there.catch(() => false);
+    if (alreadyOpen) {
+      return { open: true, source: "blood-hybrid-cache", rpcCalls: 0 };
+    }
   }
-  return program.there;
+  const lookup = bloodGetAccountInfo(PROGRAM.toBase58(), { dataSlice: { offset: 0, length: 0 } });
+  const there = lookup.then(({ value }) => value?.executable === true);
+  const entry = { at: Date.now(), there };
+  program = entry;
+  there.catch(() => {
+    if (program === entry) program = null;
+  });
+  const res = await lookup;
+  return { open: res.value?.executable === true, source: res.source, rpcCalls: res.rpcCalls };
 }
 
 async function forPools() {
-  rent ??= readRent();
-  rent.catch(() => (rent = null));
-  const [held, open] = await Promise.all([rent, programIsThere()]);
-  return { rent: held, open };
+  const rent = readRent();
+  const check = await programIsThere();
+  return { rent, open: check.open, source: check.source, rpcCalls: check.rpcCalls };
 }
 
-/** The RPC server's own, for when our node does not follow the chain. */
-const hashFromRpc = async () => (await rpc<{ value: { blockhash: string } }>("getLatestBlockhash", { commitment: "confirmed" })).value.blockhash;
+async function readBlockhash(): Promise<{ blockhash: string; source: BloodSource; rpcCalls: number }> {
+  const nodeHash = await hashFromNode();
+  if (nodeHash) {
+    return { blockhash: nodeHash, source: "blood-node", rpcCalls: 0 };
+  }
+  return bloodGetLatestBlockhash();
+}
 
 /**
  * A blockhash for the next transaction, out of a block that our node read. It is good for half a minute only, so nobody
@@ -44,8 +73,23 @@ export async function GET(request: Request) {
   if (isTooMuch(request, "blockhash", 120)) return refuse("Too much at once. Wait a minute.", 429);
   const pools = new URL(request.url).searchParams.has("pools");
   try {
-    const [blockhash, more] = await Promise.all([hashFromNode().then((hash) => hash ?? hashFromRpc()), pools ? forPools() : null]);
-    return fresh({ blockhash, ...more });
+    const [hashRes, poolInfo] = await Promise.all([readBlockhash(), pools ? forPools() : null]);
+    const sources: BloodSource[] = [hashRes.source];
+    let rpcCalls = hashRes.rpcCalls;
+    if (poolInfo) {
+      if (poolInfo.source !== "blood-hybrid-cache") sources.push(poolInfo.source);
+      rpcCalls += poolInfo.rpcCalls;
+    }
+    const body = poolInfo
+      ? { blockhash: hashRes.blockhash, rent: poolInfo.rent, open: poolInfo.open }
+      : { blockhash: hashRes.blockhash };
+    return Response.json(body, {
+      headers: {
+        "cache-control": "no-store",
+        "X-Blood-Source": mergeBloodSources(sources),
+        "X-Blood-Rpc-Calls": String(rpcCalls),
+      },
+    });
   } catch {
     return refuse("The chain does not answer right now.", 502);
   }

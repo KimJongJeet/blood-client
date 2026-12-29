@@ -3,7 +3,7 @@ import { base58 } from "@/lib/base58";
 import { giveToNode } from "@/lib/courier";
 import type { Given } from "@/lib/journey";
 import { isTooMuch } from "@/lib/pace";
-import { fresh, refuse, rpc, RpcError } from "@/lib/rpc";
+import { refuse, rpc, RpcError } from "@/lib/rpc";
 import { isAllowedSendPrograms } from "@/lib/send-policy";
 import { why } from "@/lib/why";
 
@@ -13,7 +13,27 @@ const MOST = 1_232;
 const NODE_MOST = 10;
 const ALL_MOST = 60;
 
-const given = (answer: Given) => fresh(answer);
+const given = (answer: Given, source: "blood-quic" | "rpc-fallback", rpcCalls: 0 | 1) =>
+  Response.json(answer, {
+    headers: {
+      "cache-control": "no-store",
+      "X-Blood-Source": source,
+      "X-Blood-Rpc-Calls": String(rpcCalls),
+    },
+  });
+
+const refuseFallback = (error: string, status: number) =>
+  Response.json(
+    { error },
+    {
+      status,
+      headers: {
+        "cache-control": "no-store",
+        "X-Blood-Source": "rpc-fallback",
+        "X-Blood-Rpc-Calls": "1",
+      },
+    },
+  );
 
 /**
  * Sends a signed transaction: through our own node, or through the RPC server if the node does not take it. A browser
@@ -38,17 +58,21 @@ export async function POST(request: Request) {
   }
   if (!isAllowedSendPrograms(programs)) return refuse("This transaction is not allowed.", 400);
 
-  if (!again && !isTooMuch(request, "node", NODE_MOST) && (await giveToNode(bytes))) return given({ signature, by: "node" });
+  if (!again && !isTooMuch(request, "node", NODE_MOST) && (await giveToNode(bytes))) {
+    return given({ signature, by: "node" }, "blood-quic", 0);
+  }
   try {
     await rpc<string>("sendTransaction", text, { encoding: "base64", preflightCommitment: "confirmed", maxRetries: 5 });
-    return given({ signature, by: "rpc" });
+    return given({ signature, by: "rpc" }, "rpc-fallback", 1);
   } catch (error) {
-    if (!(error instanceof RpcError)) return refuse("The chain does not answer right now.", 502);
+    if (!(error instanceof RpcError)) return refuseFallback("The chain does not answer right now.", 502);
     const data = error.data ?? { message: error.message };
     // It is in a block already. Nobody but our node had it, so our node brought it there.
-    if (/AlreadyProcessed|already been processed/i.test(JSON.stringify([data, error.message]))) return given({ signature, by: "node" });
+    if (/AlreadyProcessed|already been processed/i.test(JSON.stringify([data, error.message]))) {
+      return given({ signature, by: "node" }, "rpc-fallback", 1);
+    }
     const doubt = why(data, programs);
     // Our node still has it, so it may land yet: this is no refusal.
-    return again ? given({ signature, by: "node", doubt }) : refuse(doubt, 422);
+    return again ? given({ signature, by: "node", doubt }, "rpc-fallback", 1) : refuseFallback(doubt, 422);
   }
 }

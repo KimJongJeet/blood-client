@@ -1,6 +1,7 @@
 // Pure Blood Explorer query classifier, program registry, and zero-RPC / RPC data parsers.
 // Kept free of `server-only` and `@solana/web3.js` so Node unit tests import it directly.
 
+import { base58 } from "./base58.ts";
 import { clientName } from "./clients.ts";
 import { KNOWN_FUNDERS, type FunderKind, type NodeSafety } from "./forensics-read.ts";
 import { plain, short } from "./format.ts";
@@ -206,6 +207,8 @@ export interface ExplorerBlockDetailData {
   txs: ExplorerTxSummary[];
 }
 
+export type ExplorerBlockData = ExplorerBlockDetailData;
+
 export interface ExplorerBalanceDelta {
   account: string;
   before: number;
@@ -254,7 +257,11 @@ export interface ExplorerTxDetailData {
   tokenChanges: ExplorerBalanceDelta[];
   instructions: ExplorerInstructionSummary[];
   logs: string[];
+  signers?: string[];
+  programs?: string[];
 }
+
+export type ExplorerTxData = ExplorerTxDetailData;
 
 export interface ExplorerAddressPosition {
   mint: string;
@@ -1556,9 +1563,32 @@ export function parseSvmTx(svmJson: unknown): ExplorerTxDetailData | null {
   };
 }
 
+function mergeUniqueAddresses(a?: readonly string[], b?: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const list of [a, b]) {
+    if (!list) continue;
+    for (const addr of list) {
+      if (isAddress(addr) && !seen.has(addr)) {
+        seen.add(addr);
+        out.push(addr);
+      }
+    }
+  }
+  return out;
+}
+
+function isProgramStubOnly(instructions: readonly ExplorerInstructionSummary[]): boolean {
+  return (
+    instructions.length > 0 &&
+    instructions.every((ix) => ix.accounts.length === 0 && ix.type === null)
+  );
+}
+
 /**
- * Combines Blood SVM's zero-RPC terminal/masking/trade verdict with RPC's full balance deltas,
- * instruction breakdown, and program logs.
+ * Combines Blood SVM's zero-RPC terminal/masking/trade verdict with Level 3 Blood State NVMe
+ * or RPC on-chain transaction details (balance deltas, instruction breakdown, and program logs).
+ * Preserves `source: "blood"` when both sides come from Blood tiers (0 RPC).
  */
 export function mergeTxDetail(
   blood: ExplorerTxDetailData | null,
@@ -1577,6 +1607,20 @@ export function mergeTxDetail(
     b.funderLabel ?? r.funderLabel ?? (funder ? (KNOWN_FUNDERS.get(funder)?.label ?? null) : null);
   const err = r.err ?? b.err;
   const ok = err ? false : b.ok && r.ok;
+  const source: ExplorerTxDetailData["source"] =
+    b.source === "blood" && r.source === "blood"
+      ? "blood"
+      : b.source === "rpc" && r.source === "rpc"
+        ? "rpc"
+        : "blood+rpc";
+
+  const instructions =
+    r.instructions.length > 0 && !(b.instructions.length > 0 && isProgramStubOnly(r.instructions))
+      ? r.instructions
+      : b.instructions;
+
+  const hasSigners = b.signers !== undefined || r.signers !== undefined;
+  const hasPrograms = b.programs !== undefined || r.programs !== undefined;
 
   return {
     sig: b.sig || r.sig,
@@ -1584,7 +1628,7 @@ export function mergeTxDetail(
     at: b.at ?? r.at,
     ok,
     err,
-    source: "blood+rpc",
+    source,
     kind: b.kind !== "other" ? b.kind : r.kind,
     signer: b.signer ?? r.signer,
     mint: b.mint ?? r.mint,
@@ -1607,8 +1651,10 @@ export function mergeTxDetail(
     funderLabel,
     solChanges: r.solChanges.length > 0 ? r.solChanges : b.solChanges,
     tokenChanges: r.tokenChanges.length > 0 ? r.tokenChanges : b.tokenChanges,
-    instructions: r.instructions.length > 0 ? r.instructions : b.instructions,
+    instructions,
     logs: r.logs.length > 0 ? r.logs : b.logs,
+    ...(hasSigners ? { signers: mergeUniqueAddresses(b.signers, r.signers) } : {}),
+    ...(hasPrograms ? { programs: mergeUniqueAddresses(b.programs, r.programs) } : {}),
   };
 }
 
@@ -2263,5 +2309,650 @@ export function parseStateAddressSignatures(raw: unknown): ParsedStateAddressSig
     complete,
     indexedSince,
     signatures,
+  };
+}
+
+const STATE_BLOCK_TX_LIMIT = 160;
+const BASE64_DECODE = new Int8Array(128).fill(-1);
+{
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < alphabet.length; i++) BASE64_DECODE[alphabet.charCodeAt(i)] = i;
+}
+
+function decodeBase64Bytes(input: string): Uint8Array | null {
+  const clean = input.replace(/\s+/g, "");
+  if (clean.length === 0 || clean.length % 4 !== 0) return null;
+  const pad = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  const outLen = (clean.length * 3) / 4 - pad;
+  if (outLen <= 0 || outLen > 65_536) return null;
+  const out = new Uint8Array(outLen);
+  let outPos = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    const c2 = clean.charCodeAt(i + 2);
+    const c3 = clean.charCodeAt(i + 3);
+    const v0 = c0 < 128 ? BASE64_DECODE[c0] : -1;
+    const v1 = c1 < 128 ? BASE64_DECODE[c1] : -1;
+    const isPad2 = c2 === 61 && i + 4 === clean.length && c3 === 61;
+    const isPad3 = c3 === 61 && i + 4 === clean.length;
+    const v2 = isPad2 ? 0 : c2 < 128 ? BASE64_DECODE[c2] : -1;
+    const v3 = isPad3 ? 0 : c3 < 128 ? BASE64_DECODE[c3] : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null;
+    const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    out[outPos++] = (triple >> 16) & 0xff;
+    if (!isPad2 && outPos < outLen) out[outPos++] = (triple >> 8) & 0xff;
+    if (!isPad3 && outPos < outLen) out[outPos++] = triple & 0xff;
+  }
+  return out;
+}
+
+function readCompactU16(bytes: Uint8Array, cursor: { pos: number }): number | null {
+  if (cursor.pos >= bytes.length) return null;
+  const first = bytes[cursor.pos++];
+  if (first < 0x80) return first;
+  if (cursor.pos >= bytes.length) return null;
+  const second = bytes[cursor.pos++];
+  if (second === 0) return null;
+  if (second < 0x80) return (first & 0x7f) | (second << 7);
+  if (cursor.pos >= bytes.length) return null;
+  const third = bytes[cursor.pos++];
+  if (third === 0 || third > 0x03) return null;
+  return (first & 0x7f) | ((second & 0x7f) << 7) | (third << 14);
+}
+
+function readU32LE(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset] |
+      (bytes[offset + 1] << 8) |
+      (bytes[offset + 2] << 16) |
+      (bytes[offset + 3] << 24)) >>>
+    0
+  );
+}
+
+function readU64LE(bytes: Uint8Array, offset: number): number | null {
+  const lo = readU32LE(bytes, offset);
+  const hi = readU32LE(bytes, offset + 4);
+  const value = hi * 4_294_967_296 + lo;
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+function decodeWireInstructionType(program: string, data: Uint8Array): string | null {
+  if (program === SYSTEM_PROGRAM && data.length >= 4) {
+    switch (readU32LE(data, 0)) {
+      case 0:
+        return "createAccount";
+      case 1:
+        return "assign";
+      case 2:
+        return "transfer";
+      case 3:
+        return "createAccountWithSeed";
+      case 4:
+        return "advanceNonceAccount";
+      case 5:
+        return "withdrawNonceAccount";
+      case 6:
+        return "initializeNonceAccount";
+      case 8:
+        return "allocate";
+      case 11:
+        return "transferWithSeed";
+      default:
+        return null;
+    }
+  }
+  if ((program === TOKEN_PROGRAM || program === TOKEN_2022_PROGRAM) && data.length >= 1) {
+    switch (data[0]) {
+      case 0:
+        return "initializeMint";
+      case 1:
+        return "initializeAccount";
+      case 3:
+        return "transfer";
+      case 4:
+        return "approve";
+      case 5:
+        return "revoke";
+      case 6:
+        return "setAuthority";
+      case 7:
+        return "mintTo";
+      case 8:
+        return "burn";
+      case 9:
+        return "closeAccount";
+      case 10:
+        return "freezeAccount";
+      case 11:
+        return "thawAccount";
+      case 12:
+        return "transferChecked";
+      case 13:
+        return "approveChecked";
+      case 14:
+        return "mintToChecked";
+      case 15:
+        return "burnChecked";
+      case 16:
+        return "initializeAccount2";
+      case 17:
+        return "syncNative";
+      case 18:
+        return "initializeAccount3";
+      case 20:
+        return "initializeMint2";
+      default:
+        return null;
+    }
+  }
+  if (program === COMPUTE_BUDGET_PROGRAM && data.length >= 1) {
+    switch (data[0]) {
+      case 1:
+        return "requestHeapFrame";
+      case 2:
+        return "setComputeUnitLimit";
+      case 3:
+        return "setComputeUnitPrice";
+      case 4:
+        return "setLoadedAccountsDataSizeLimit";
+      default:
+        return null;
+    }
+  }
+  if (program === ATA_PROGRAM) {
+    if (data.length === 0 || data[0] === 0) return "create";
+    if (data[0] === 1) return "createIdempotent";
+    return null;
+  }
+  if (program === MEMO_V1_PROGRAM || program === MEMO_V2_PROGRAM) {
+    return "memo";
+  }
+  return null;
+}
+
+interface DecodedRawSolanaTx {
+  signers: string[];
+  programs: string[];
+  accountCount: number;
+  ixCount: number;
+  instructions: ExplorerInstructionSummary[];
+  hasMintInit: boolean;
+  initMintAddress: string | null;
+  hasTokenTransfer: boolean;
+  tokenTransferMint: string | null;
+  tokenTransferAmount: number | null;
+  systemTransferLamports: number;
+  systemTransferFrom: string | null;
+  systemTransferTo: string | null;
+}
+
+/**
+ * Pure zero-dependency decoder for raw Solana wire transactions (Legacy and Versioned v0).
+ * Extracts signers, invoked programs, top-level instructions, and simple transfer metadata
+ * without requiring `@solana/web3.js` or Node-only globals. Never throws on malformed bytes.
+ */
+function decodeRawSolanaTx(rawBase64: string): DecodedRawSolanaTx | null {
+  if (!rawBase64) return null;
+  const bytes = decodeBase64Bytes(rawBase64);
+  if (!bytes || bytes.length < 68) return null;
+
+  const cursor = { pos: 0 };
+  const sigCount = readCompactU16(bytes, cursor);
+  if (sigCount === null || sigCount === 0 || sigCount > 127) return null;
+  const sigBytesLen = sigCount * 64;
+  if (cursor.pos + sigBytesLen >= bytes.length) return null;
+  cursor.pos += sigBytesLen;
+
+  const firstMsgByte = bytes[cursor.pos++];
+  let versioned = false;
+  let numRequiredSignatures: number;
+  if ((firstMsgByte & 0x80) !== 0) {
+    const version = firstMsgByte & 0x7f;
+    if (version !== 0 || cursor.pos >= bytes.length) return null;
+    versioned = true;
+    numRequiredSignatures = bytes[cursor.pos++];
+  } else {
+    numRequiredSignatures = firstMsgByte;
+  }
+
+  if (cursor.pos + 2 > bytes.length) return null;
+  const numReadonlySigned = bytes[cursor.pos++];
+  const numReadonlyUnsigned = bytes[cursor.pos++];
+  if (
+    numRequiredSignatures === 0 ||
+    numRequiredSignatures !== sigCount ||
+    numReadonlySigned >= numRequiredSignatures
+  ) {
+    return null;
+  }
+
+  const staticKeyCount = readCompactU16(bytes, cursor);
+  if (
+    staticKeyCount === null ||
+    staticKeyCount === 0 ||
+    staticKeyCount > 256 ||
+    numRequiredSignatures + numReadonlyUnsigned > staticKeyCount
+  ) {
+    return null;
+  }
+  if (cursor.pos + staticKeyCount * 32 + 32 > bytes.length) return null;
+
+  const staticKeys: string[] = [];
+  for (let i = 0; i < staticKeyCount; i++) {
+    staticKeys.push(base58(bytes.subarray(cursor.pos, cursor.pos + 32)));
+    cursor.pos += 32;
+  }
+
+  // Skip 32-byte recentBlockhash.
+  cursor.pos += 32;
+
+  const ixCount = readCompactU16(bytes, cursor);
+  if (ixCount === null || ixCount > 256) return null;
+
+  const programs: string[] = [];
+  const seenPrograms = new Set<string>();
+  const instructions: ExplorerInstructionSummary[] = [];
+  let hasMintInit = false;
+  let initMintAddress: string | null = null;
+  let hasTokenTransfer = false;
+  let tokenTransferMint: string | null = null;
+  let tokenTransferAmount: number | null = null;
+  let systemTransferLamports = 0;
+  let systemTransferFrom: string | null = null;
+  let systemTransferTo: string | null = null;
+
+  for (let i = 0; i < ixCount; i++) {
+    if (cursor.pos >= bytes.length) return null;
+    const programIdIndex = bytes[cursor.pos++];
+    const acctLen = readCompactU16(bytes, cursor);
+    if (acctLen === null || cursor.pos + acctLen > bytes.length) return null;
+    const acctIndices = bytes.subarray(cursor.pos, cursor.pos + acctLen);
+    cursor.pos += acctLen;
+
+    const dataLen = readCompactU16(bytes, cursor);
+    if (dataLen === null || cursor.pos + dataLen > bytes.length) return null;
+    const ixData = bytes.subarray(cursor.pos, cursor.pos + dataLen);
+    cursor.pos += dataLen;
+
+    if (programIdIndex >= staticKeys.length) continue;
+    const program = staticKeys[programIdIndex];
+    if (!isAddress(program)) continue;
+
+    if (!seenPrograms.has(program)) {
+      seenPrograms.add(program);
+      programs.push(program);
+    }
+
+    const type = decodeWireInstructionType(program, ixData);
+    const rawAccounts: string[] = [];
+    for (let a = 0; a < acctIndices.length; a++) {
+      const idx = acctIndices[a];
+      if (idx < staticKeys.length && isAddress(staticKeys[idx])) {
+        rawAccounts.push(staticKeys[idx]);
+      }
+    }
+
+    // Align source -> destination ordering for transferChecked and transferWithSeed.
+    let orderedAccounts = rawAccounts;
+    if (type === "transferChecked" && acctIndices.length >= 3) {
+      const src = acctIndices[0] < staticKeys.length ? staticKeys[acctIndices[0]] : null;
+      const mint = acctIndices[1] < staticKeys.length ? staticKeys[acctIndices[1]] : null;
+      const dst = acctIndices[2] < staticKeys.length ? staticKeys[acctIndices[2]] : null;
+      const rest = rawAccounts.filter((k) => k !== src && k !== dst && k !== mint);
+      orderedAccounts = [src, dst, ...rest, mint].filter((k): k is string => k !== null);
+    } else if (type === "transferWithSeed" && acctIndices.length >= 3) {
+      const src = acctIndices[0] < staticKeys.length ? staticKeys[acctIndices[0]] : null;
+      const base = acctIndices[1] < staticKeys.length ? staticKeys[acctIndices[1]] : null;
+      const dst = acctIndices[2] < staticKeys.length ? staticKeys[acctIndices[2]] : null;
+      const rest = rawAccounts.filter((k) => k !== src && k !== dst && k !== base);
+      orderedAccounts = [src, dst, base, ...rest].filter((k): k is string => k !== null);
+    }
+
+    const accounts: string[] = [];
+    const seenAccounts = new Set<string>();
+    for (const acc of orderedAccounts) {
+      if (!seenAccounts.has(acc)) {
+        seenAccounts.add(acc);
+        accounts.push(acc);
+      }
+    }
+
+    instructions.push({
+      program,
+      programName: programLabel(program),
+      type,
+      accounts,
+    });
+
+    if (type === "initializeMint" || type === "initializeMint2") {
+      hasMintInit = true;
+      if (!initMintAddress && acctIndices.length > 0 && acctIndices[0] < staticKeys.length) {
+        const candidate = staticKeys[acctIndices[0]];
+        if (isNonSystemAddress(candidate)) initMintAddress = candidate;
+      }
+    } else if (
+      program === SYSTEM_PROGRAM &&
+      (type === "transfer" || type === "createAccount" || type === "transferWithSeed") &&
+      ixData.length >= 12
+    ) {
+      const lamports = readU64LE(ixData, 4);
+      const srcIdx = acctIndices.length > 0 ? acctIndices[0] : 255;
+      const dstIdx = type === "transferWithSeed" ? (acctIndices.length > 2 ? acctIndices[2] : 255) : (acctIndices.length > 1 ? acctIndices[1] : 255);
+      const src = srcIdx < staticKeys.length ? staticKeys[srcIdx] : null;
+      const dst = dstIdx < staticKeys.length ? staticKeys[dstIdx] : null;
+      if (lamports !== null && lamports > systemTransferLamports && src && dst && src !== dst) {
+        systemTransferLamports = lamports;
+        systemTransferFrom = src;
+        systemTransferTo = dst;
+      }
+    } else if (
+      (program === TOKEN_PROGRAM || program === TOKEN_2022_PROGRAM) &&
+      (type === "transfer" || type === "transferChecked")
+    ) {
+      hasTokenTransfer = true;
+      if (type === "transferChecked" && ixData.length >= 10 && acctIndices.length >= 3) {
+        const mintIdx = acctIndices[1];
+        const candidateMint = mintIdx < staticKeys.length ? staticKeys[mintIdx] : null;
+        const rawAmt = readU64LE(ixData, 1);
+        const decimals = ixData[9];
+        if (
+          candidateMint &&
+          isNonSystemAddress(candidateMint) &&
+          candidateMint !== WSOL_MINT &&
+          rawAmt !== null &&
+          decimals <= 18
+        ) {
+          const ui = round9(rawAmt / 10 ** decimals);
+          if (ui > 0 && (tokenTransferAmount === null || ui > tokenTransferAmount)) {
+            tokenTransferMint = candidateMint;
+            tokenTransferAmount = ui;
+          }
+        }
+      }
+    }
+  }
+
+  let altAccountCount = 0;
+  if (versioned && cursor.pos < bytes.length) {
+    const lookupCount = readCompactU16(bytes, cursor);
+    if (lookupCount === null || lookupCount > 64) return null;
+    for (let i = 0; i < lookupCount; i++) {
+      if (cursor.pos + 32 > bytes.length) return null;
+      cursor.pos += 32;
+      const wLen = readCompactU16(bytes, cursor);
+      if (wLen === null || cursor.pos + wLen > bytes.length) return null;
+      cursor.pos += wLen;
+      const rLen = readCompactU16(bytes, cursor);
+      if (rLen === null || cursor.pos + rLen > bytes.length) return null;
+      cursor.pos += rLen;
+      altAccountCount += wLen + rLen;
+    }
+  }
+
+  return {
+    signers: staticKeys.slice(0, numRequiredSignatures),
+    programs,
+    accountCount: staticKeys.length + altAccountCount,
+    ixCount,
+    instructions,
+    hasMintInit,
+    initMintAddress,
+    hasTokenTransfer,
+    tokenTransferMint,
+    tokenTransferAmount,
+    systemTransferLamports,
+    systemTransferFrom,
+    systemTransferTo,
+  };
+}
+
+/**
+ * Parses Level 3 Blood State NVMe `GET /state/block/<slot>` JSON into `ExplorerBlockDetailData`
+ * at 0 RPC, enriching leader/shred metadata from `/live` when available.
+ * Returns `null` when `stateJson` is null, malformed, or does not represent a valid block for `slot`.
+ */
+export function parseStateBlockDetail(
+  slot: number,
+  stateJson: unknown,
+  liveJson?: unknown,
+): ExplorerBlockDetailData | null {
+  if (!Number.isSafeInteger(slot) || slot <= 0) return null;
+  if (!stateJson || typeof stateJson !== "object" || Array.isArray(stateJson)) return null;
+
+  const obj = record(stateJson);
+  if (obj.found !== true) return null;
+
+  const parsedSlot = positiveInt(obj.slot);
+  if (parsedSlot === null || parsedSlot !== slot) return null;
+
+  const liveMeta = liveJson ? parseLiveBlocksMap(liveJson).get(slot) : undefined;
+
+  let hash = cleanText(obj.blockhash ?? obj.hash, 64);
+  if (hash === SYSTEM_PROGRAM) hash = null;
+  hash = hash ?? liveMeta?.hash ?? null;
+
+  const parent = positiveInt(obj.parentSlot ?? obj.parent_slot ?? obj.parent) ?? liveMeta?.parent ?? null;
+  const at = toUnixMs(obj.blockTime ?? obj.block_time ?? obj.at) ?? liveMeta?.at ?? null;
+
+  const txs: ExplorerTxSummary[] = [];
+  const seen = new Set<string>();
+  let totalValidSigs = 0;
+
+  for (const entry of list(obj.signatures)) {
+    let sig: string | null = null;
+    let ok = true;
+    let signer: string | null = null;
+    let fee: number | null = null;
+    let itemAt = at;
+
+    if (typeof entry === "string") {
+      sig = isSig(entry) ? entry : null;
+    } else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+      const item = record(entry);
+      const rawSig = item.signature ?? item.sig;
+      sig = isSig(rawSig) ? rawSig : null;
+      ok = item.ok !== false && item.ok !== 0 && (item.err === null || item.err === undefined);
+      signer = isNonSystemAddress(item.signer) ? item.signer : null;
+      fee = nonNegIntOrNull(item.fee);
+      itemAt = toUnixMs(item.blockTime ?? item.block_time ?? item.at) ?? at;
+    }
+
+    if (!sig || seen.has(sig)) continue;
+    seen.add(sig);
+    totalValidSigs += 1;
+
+    if (txs.length < STATE_BLOCK_TX_LIMIT) {
+      txs.push({
+        sig,
+        slot,
+        at: itemAt,
+        ok,
+        kind: "other",
+        signer,
+        mint: null,
+        symbol: null,
+        sol: null,
+        usd: null,
+        origin: ORIGIN.NONE,
+        masked: ORIGIN.NONE,
+        maskKind: MASK_KIND.NONE,
+        units: null,
+        fee,
+      });
+    }
+  }
+
+  const txCount = nonNegIntOrNull(obj.txCount ?? obj.tx_count) ?? liveMeta?.txCount ?? totalValidSigs;
+  const signatures = liveMeta?.signatures ?? (totalValidSigs > 0 ? totalValidSigs : null);
+
+  return {
+    block: {
+      slot,
+      parent,
+      at,
+      lateMs: liveMeta?.lateMs ?? null,
+      txCount,
+      ran: null,
+      passed: null,
+      execUs: null,
+      births: 0,
+      swaps: 0,
+      fundings: 0,
+      maskedCount: 0,
+      hash,
+      leader: liveMeta?.leader ?? null,
+      leaderName: liveMeta?.leaderName ?? null,
+      shreds: liveMeta?.shreds ?? null,
+      signatures,
+      source: "blood",
+    },
+    txs,
+  };
+}
+
+/**
+ * Parses Level 3 Blood State NVMe `GET /state/tx/<sig>` JSON into `ExplorerTxDetailData`
+ * at 0 RPC, decoding wire-level signers, programs, and top-level instructions from `rawBase64`
+ * when available and falling back cleanly to indexed metadata otherwise.
+ */
+export function parseStateTxDetail(sig: string, stateJson: unknown): ExplorerTxDetailData | null {
+  if (!isSig(sig)) return null;
+  if (!stateJson || typeof stateJson !== "object" || Array.isArray(stateJson)) return null;
+
+  const obj = record(stateJson);
+  if (obj.found !== true) return null;
+
+  const slot = positiveInt(obj.slot);
+  if (slot === null) return null;
+
+  const hasErr = obj.err !== null && obj.err !== undefined;
+  const ok = !hasErr && obj.ok !== false && obj.ok !== 0;
+  const err = hasErr ? formatStateErr(obj.err) : null;
+  const at = toUnixMs(obj.blockTime ?? obj.block_time ?? obj.at);
+  const fee = nonNegIntOrNull(obj.fee);
+  const units = nonNegIntOrNull(obj.units ?? obj.unitsConsumed ?? obj.units_consumed ?? obj.cu);
+  const logs = list(obj.logs).filter((line): line is string => typeof line === "string");
+
+  const rawBase64 =
+    typeof obj.rawBase64 === "string"
+      ? obj.rawBase64
+      : typeof obj.raw_base64 === "string"
+        ? obj.raw_base64
+        : "";
+  const decoded = decodeRawSolanaTx(rawBase64);
+
+  const jsonSigners = list(obj.signers).filter(isAddress);
+  const jsonPrograms = list(obj.programs).filter(isAddress);
+  const signers = mergeUniqueAddresses(jsonSigners, decoded?.signers);
+  const programs = mergeUniqueAddresses(jsonPrograms, decoded?.programs);
+  const signer = signers.find(isNonSystemAddress) ?? null;
+
+  const instructions: ExplorerInstructionSummary[] =
+    decoded && decoded.instructions.length > 0
+      ? decoded.instructions
+      : programs.map((program) => ({
+          program,
+          programName: programLabel(program),
+          type: null,
+          accounts: [],
+        }));
+
+  // Choose primary program: DEX/router > non-boilerplate app program > System Program > first.
+  let primaryProgram: string | null = null;
+  for (const prog of programs) {
+    if (DEX_AND_ROUTER_PROGRAMS.has(prog)) {
+      primaryProgram = prog;
+      break;
+    }
+  }
+  if (!primaryProgram) {
+    for (const prog of programs) {
+      if (!BOILERPLATE_PROGRAMS.has(prog) && prog !== SYSTEM_PROGRAM) {
+        primaryProgram = prog;
+        break;
+      }
+    }
+  }
+  if (!primaryProgram) {
+    for (const prog of programs) {
+      if (!BOILERPLATE_PROGRAMS.has(prog)) {
+        primaryProgram = prog;
+        break;
+      }
+    }
+  }
+  if (!primaryProgram && programs.length > 0) {
+    primaryProgram = programs[0];
+  }
+
+  const hasDexProgram = programs.some((p) => DEX_AND_ROUTER_PROGRAMS.has(p));
+  const onlySystemAndBoilerplate =
+    programs.length > 0 && programs.every((p) => p === SYSTEM_PROGRAM || BOILERPLATE_PROGRAMS.has(p));
+
+  let kind: ExplorerTxSummary["kind"] = "other";
+  let mint: string | null = null;
+  let tokens: number | null = null;
+  let sol: number | null = null;
+  let funder: string | null = null;
+  let funderLabel: string | null = null;
+
+  if (decoded?.hasMintInit) {
+    kind = "create";
+    mint = decoded.initMintAddress;
+  } else if (decoded && decoded.systemTransferLamports > 0 && onlySystemAndBoilerplate) {
+    const transferredSol = round6(decoded.systemTransferLamports / LAMPORTS_PER_SOL);
+    sol = transferredSol;
+    funder = decoded.systemTransferFrom;
+    funderLabel = funder ? (KNOWN_FUNDERS.get(funder)?.label ?? null) : null;
+    kind = transferredSol >= FUNDING_MIN_SOL ? "funding" : "transfer";
+  } else if (decoded?.hasTokenTransfer && !hasDexProgram) {
+    kind = "transfer";
+    mint = decoded.tokenTransferMint;
+    tokens = decoded.tokenTransferAmount;
+  } else if (decoded && decoded.systemTransferLamports > 0 && !hasDexProgram) {
+    sol = round6(decoded.systemTransferLamports / LAMPORTS_PER_SOL);
+    funder = decoded.systemTransferFrom;
+    funderLabel = funder ? (KNOWN_FUNDERS.get(funder)?.label ?? null) : null;
+    kind = "transfer";
+  }
+
+  const accountCount = nonNegIntOrNull(obj.accountCount ?? obj.account_count) ?? decoded?.accountCount ?? null;
+  const ixCount = nonNegIntOrNull(obj.ixCount ?? obj.ix_count) ?? decoded?.ixCount ?? null;
+
+  return {
+    sig,
+    slot,
+    at,
+    ok,
+    err,
+    source: "blood",
+    kind,
+    signer,
+    mint,
+    symbol: null,
+    name: null,
+    sol,
+    usd: null,
+    tokens,
+    priceUsd: null,
+    origin: ORIGIN.NONE,
+    masked: ORIGIN.NONE,
+    maskKind: MASK_KIND.NONE,
+    program: primaryProgram,
+    programName: primaryProgram ? programLabel(primaryProgram) : null,
+    fee,
+    units,
+    accountCount,
+    ixCount,
+    funder,
+    funderLabel,
+    solChanges: [],
+    tokenChanges: [],
+    instructions,
+    logs,
+    signers,
+    programs,
   };
 }

@@ -2,9 +2,10 @@ import "server-only";
 import { lookup } from "node:dns/promises";
 import { PublicKey } from "@solana/web3.js";
 import { type ChainMeta, type CoinAbout, isPublicIp, metadataFetchCandidates, readMetadataJson, readMetaplexMeta, readToken2022Meta, safeMetadataUrl } from "./about-read";
+import { bloodGetMultipleAccounts } from "./blood-chain";
 import { readMarket } from "./node";
 import { readAboutCoin } from "./ours-read";
-import { type Account, bytesOf, rpc } from "./rpc";
+import { bytesOf } from "./rpc";
 
 // Server-side SSRF-hardened token metadata resolver backed by our Blood node and on-chain Token-2022 / Metaplex accounts.
 // Shared by `/api/about/[mint]`, `/api/coin`, and `token-facts.ts` so every Blood-node token gets its real logo and links.
@@ -40,7 +41,7 @@ async function readFromNode(mint: string): Promise<ChainMeta | null> {
 async function readFromChain(mint: string, mintKey: PublicKey): Promise<{ meta: ChainMeta | null; failed: boolean }> {
   const [metaplexPda] = PublicKey.findProgramAddressSync([Buffer.from("metadata"), METAPLEX_ID.toBuffer(), mintKey.toBuffer()], METAPLEX_ID);
   try {
-    const { value } = await rpc<{ value: (Account | null)[] }>("getMultipleAccounts", [mint, metaplexPda.toBase58()], { encoding: "base64", commitment: "confirmed" });
+    const { value } = await bloodGetMultipleAccounts([mint, metaplexPda.toBase58()]);
     const [mintAccount, pdaAccount] = value;
     if (mintAccount?.owner === TOKEN_2022) {
       const embedded = readToken2022Meta(bytesOf(mintAccount));

@@ -1,20 +1,26 @@
-import { parseSvmTokens } from "@/lib/blood-rpc";
+import { bloodGetBalance, bloodGetTokenAccountsByOwner } from "@/lib/blood-chain";
+import {
+  type BloodSource,
+  mergeBloodSources,
+  parseSvmTokens,
+  TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
+} from "@/lib/blood-rpc";
 import { readMarket } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
 import { allPools } from "@/lib/pool-list";
-import { ADDRESS, refuse, rpc } from "@/lib/rpc";
+import { ADDRESS, refuse } from "@/lib/rpc";
 import type { Token } from "@/lib/token";
 import { facts } from "@/lib/token-facts";
 import {
   assembleHeldTokens,
-  determineWalletHeaders,
   mergeWalletTokens,
   parseJsonSafe,
-  resolveHybridBalance,
   type RpcParsedTokenAccount,
+  type RpcProgramTokenAccounts,
 } from "@/lib/wallet-hybrid";
 
-const PROGRAMS = ["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"];
+const PROGRAMS = [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID] as const;
 
 /** What a wallet holds: its SOL in lamports, and its tokens, the most valuable first. */
 export async function GET(request: Request, { params }: RouteContext<"/api/wallet/[address]">) {
@@ -22,40 +28,37 @@ export async function GET(request: Request, { params }: RouteContext<"/api/walle
   const { address } = await params;
   if (!ADDRESS.test(address)) return refuse("This is no address.", 400);
   try {
-    // Query Blood SVM first in parallel (also nudges Blood SVM's background clerk to hydrate this wallet into RAM).
-    const [svmBalanceText, svmTokensText] = await Promise.all([
-      readMarket(`/market/rpc/balance/${address}`, 1),
+    // Query 3-tier Blood Chain (Blood SVM -> Level 3 Blood State NVMe -> RPC fallback) in parallel with
+    // Blood SVM live tracked holdings so brand-new memecoin swaps overlay cleanly and degrade gracefully.
+    const [balance, svmTokensText, pools, ...tokenResults] = await Promise.all([
+      bloodGetBalance(address).catch(() => null),
       readMarket(`/market/rpc/tokens/${address}`, 1),
-    ]);
-    const svmBalanceRaw = parseJsonSafe(svmBalanceText);
-    const svmTokens = parseSvmTokens(parseJsonSafe(svmTokensText), address);
-
-    // Warm/sure Blood SVM balance skips upstream RPC `getBalance` (0 RPC).
-    // Token accounts are queried with graceful degradation so Blood SVM live holdings still return 200 OK if RPC fails.
-    const [balance, pools, ...rpcPrograms] = await Promise.all([
-      resolveHybridBalance(svmBalanceRaw, () =>
-        rpc<{ value: number }>("getBalance", address, { commitment: "confirmed" }),
-      ),
       allPools().catch(() => []),
       ...PROGRAMS.map((programId) =>
-        rpc<{ value: RpcParsedTokenAccount[] }>(
-          "getTokenAccountsByOwner",
-          address,
-          { programId },
-          { encoding: "jsonParsed", commitment: "confirmed" },
-        )
-          .then((res) => ({ programId, accounts: Array.isArray(res?.value) ? res.value : [] }))
+        bloodGetTokenAccountsByOwner(address, { programId }, { encoding: "jsonParsed" })
+          .then((res) => ({
+            programId,
+            accounts: Array.isArray(res.value) ? (res.value as RpcParsedTokenAccount[]) : [],
+            source: res.source,
+            rpcCalls: res.rpcCalls,
+          }))
           .catch(() => null),
       ),
     ]);
 
-    if (!balance) return refuse("The wallet cannot be read right now.", 502);
-
-    const rpcTokenProgramsSucceeded = rpcPrograms.filter((entry) => entry !== null).length;
-    if (rpcTokenProgramsSucceeded === 0 && svmTokens === null) {
+    if (!balance || typeof balance.value !== "number" || !Number.isSafeInteger(balance.value) || balance.value < 0) {
       return refuse("The wallet cannot be read right now.", 502);
     }
 
+    const svmTokens = parseSvmTokens(parseJsonSafe(svmTokensText), address);
+    const tokenProgramsSucceeded = tokenResults.filter((entry) => entry !== null).length;
+    if (tokenProgramsSucceeded === 0 && svmTokens === null) {
+      return refuse("The wallet cannot be read right now.", 502);
+    }
+
+    const rpcPrograms: (RpcProgramTokenAccounts | null)[] = tokenResults.map((entry) =>
+      entry ? { programId: entry.programId, accounts: entry.accounts } : null,
+    );
     const merged = mergeWalletTokens(rpcPrograms, svmTokens);
     const shareMints = new Set(pools.map((pool) => pool.sharesMint));
     const needFacts = merged.mintsNeedingFacts.filter((mint) => !shareMints.has(mint)).slice(0, 100);
@@ -64,20 +67,23 @@ export async function GET(request: Request, { params }: RouteContext<"/api/walle
       : new Map<string, Token>();
     const tokens = assembleHeldTokens(merged.holdings, pools, known);
 
-    const { source, rpcCalls } = determineWalletHeaders({
-      balanceSource: balance.source,
-      balanceRpcCalls: balance.rpcCalls,
-      rpcTokenProgramsSucceeded,
-      svmTokensAvailable: svmTokens !== null,
-      svmContributed: merged.svmContributed,
-    });
+    const sources: BloodSource[] = [balance.source];
+    let rpcCalls = balance.rpcCalls;
+    for (const entry of tokenResults) {
+      if (!entry) continue;
+      sources.push(entry.source);
+      rpcCalls += entry.rpcCalls;
+    }
+    if (merged.svmContributed || (tokenProgramsSucceeded === 0 && svmTokens !== null)) {
+      sources.push("blood-svm");
+    }
 
     return Response.json(
-      { sol: String(balance.lamports), tokens },
+      { sol: String(balance.value), tokens },
       {
         headers: {
           "cache-control": "no-store",
-          "X-Blood-Source": source,
+          "X-Blood-Source": mergeBloodSources(sources),
           "X-Blood-Rpc-Calls": String(rpcCalls),
         },
       },

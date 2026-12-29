@@ -1,4 +1,5 @@
 import "server-only";
+import { type ExplorerFundingEdge, parseSvmAddress } from "./explorer-read";
 import {
   analyzeForensics,
   type BirthBundlersResult,
@@ -6,6 +7,7 @@ import {
   extractSolFunder,
   type ForensicsHolderInput,
   type ForensicsReport,
+  KNOWN_FUNDERS,
   type NodeForensics,
   parseNodeForensics,
   type SolFunderInfo,
@@ -14,14 +16,19 @@ import { readMarket } from "./node";
 import { ADDRESS, isPrimaryRpcBlocked, markPrimaryRpcBlocked } from "./rpc";
 import { isBurnAddress, isLockAccount, MARKET_AUTHORITIES } from "./safety-read";
 
-// Server-side on-chain forensics orchestrator combining Blood node's live holder/transfer index
-// with bounded parallel Helius `getTransactionsForAddress` funding and birth-slot queries.
+// Server-side on-chain forensics orchestrator prioritizing Blood SVM's zero-RPC holder/transfer/funder
+// indexes (`/market/forensics/<mint>` + `/market/explorer/address/<wallet>` 800k-funder ring),
+// falling back to bounded parallel Helius `getTransactionsForAddress` queries ONLY for wallets
+// still missing funding ancestry when RPC fallback is allowed.
 
 const FUNDING_CACHE_MAX = 4_000;
 const FUNDING_TTL_MS = 10 * 60_000;
 const FUNDING_EMPTY_TTL_MS = 60_000;
+const SVM_FUNDING_EMPTY_TTL_MS = 30_000;
 const FUNDING_TIMEOUT_MS = 2_400;
 const FUNDING_CONCURRENCY = 10;
+const SVM_FUNDING_CONCURRENCY = 10;
+const SVM_UNREACHABLE_THRESHOLD = 3;
 const MAX_FUNDING_LOOKUPS = 28;
 const MAX_GRANDPARENT_LOOKUPS = 12;
 const MAX_TOP_HOLDERS = 48;
@@ -36,9 +43,12 @@ const CACHE_TTL_MS = 30_000;
 type TxPage = { data?: unknown[] };
 type FundingCacheEntry = { until: number; pending: Promise<SolFunderInfo | null> };
 type ReportCacheEntry = { until: number; pending: Promise<ForensicsReport | null> };
+type SvmReachabilityState = { reachableCount: number; unreachableCount: number };
 
+const svmFundingCache = new Map<string, FundingCacheEntry>();
 const fundingCache = new Map<string, FundingCacheEntry>();
 const reportCache = new Map<string, ReportCacheEntry>();
+let heliusTxMethodUnsupported = false;
 
 function rpcEndpoint(): string | null {
   const explicit = process.env.RPC_URL;
@@ -47,9 +57,13 @@ function rpcEndpoint(): string | null {
   return key ? `https://mainnet.helius-rpc.com/?api-key=${key}` : null;
 }
 
+function canCallHelius(skipRpc?: boolean): boolean {
+  return !skipRpc && !isPrimaryRpcBlocked() && !heliusTxMethodUnsupported && rpcEndpoint() !== null;
+}
+
 async function rpcWithTimeout<T>(method: string, params: unknown[], timeoutMs: number): Promise<T | null> {
   const endpoint = rpcEndpoint();
-  if (!endpoint || isPrimaryRpcBlocked()) return null;
+  if (!endpoint || isPrimaryRpcBlocked() || heliusTxMethodUnsupported) return null;
   try {
     const response = await fetch(endpoint, {
       method: "POST",
@@ -74,10 +88,11 @@ async function rpcWithTimeout<T>(method: string, params: unknown[], timeoutMs: n
       if (
         code === -32401 ||
         code === -32403 ||
-        code === -32601 ||
         /api.?key|credit|forbidden|unauthorized|disabled/i.test(msg)
       ) {
         markPrimaryRpcBlocked();
+      } else if (code === -32601) {
+        heliusTxMethodUnsupported = true;
       }
       return null;
     }
@@ -100,13 +115,153 @@ function pruneCache<T extends { until: number }>(cache: Map<string, T>, max: num
 }
 
 async function readNodeForensics(mint: string): Promise<NodeForensics | null> {
-  const raw = await readMarket(`/market/forensics/${mint}`, 5);
-  if (typeof raw !== "string") return null;
   try {
+    const raw = await readMarket(`/market/forensics/${mint}`, 5);
+    if (typeof raw !== "string") return null;
     return parseNodeForensics(JSON.parse(raw));
   } catch {
     return null;
   }
+}
+
+function edgeToSolFunderInfo(edge: ExplorerFundingEdge): SolFunderInfo {
+  const known = KNOWN_FUNDERS.get(edge.funder);
+  const fundedAt =
+    edge.at !== null && Number.isFinite(edge.at) && edge.at > 0
+      ? edge.at > 1e12
+        ? Math.floor(edge.at / 1000)
+        : Math.floor(edge.at)
+      : null;
+  return {
+    funder: edge.funder,
+    fundedAt,
+    fundedSol: Math.round(edge.sol * 1e6) / 1e6,
+    funderLabel: edge.funderLabel ?? known?.label ?? null,
+    funderKind: edge.funderKind ?? known?.kind ?? "wallet",
+  };
+}
+
+function seedSvmFundingCacheHit(wallet: string, info: SolFunderInfo): void {
+  const now = Date.now();
+  pruneCache(svmFundingCache, FUNDING_CACHE_MAX, now);
+  svmFundingCache.delete(wallet);
+  svmFundingCache.set(wallet, {
+    until: now + FUNDING_TTL_MS,
+    pending: Promise.resolve(info),
+  });
+}
+
+async function fetchSvmWalletFundingFresh(
+  wallet: string,
+  svmChainFunders: Map<string, SolFunderInfo>,
+  svmState: SvmReachabilityState,
+): Promise<{ info: SolFunderInfo | null; unreachable: boolean }> {
+  try {
+    const raw = await readMarket(`/market/explorer/address/${wallet}`, 5);
+    if (raw === undefined) {
+      svmState.unreachableCount += 1;
+      return { info: null, unreachable: true };
+    }
+    svmState.reachableCount += 1;
+    if (raw === null) {
+      return { info: null, unreachable: false };
+    }
+
+    const parsed = parseSvmAddress(wallet, JSON.parse(raw));
+    if (!parsed || parsed.fundingChain.length === 0) {
+      return { info: null, unreachable: false };
+    }
+
+    let direct: SolFunderInfo | null = null;
+    for (const edge of parsed.fundingChain) {
+      if (!ADDRESS.test(edge.wallet) || !ADDRESS.test(edge.funder) || edge.wallet === edge.funder) continue;
+      const info = edgeToSolFunderInfo(edge);
+      if (!svmChainFunders.has(edge.wallet)) {
+        svmChainFunders.set(edge.wallet, info);
+      }
+      if (edge.wallet === wallet) {
+        if (!direct) direct = info;
+      } else {
+        // Pre-seed ancestor hops (Hop-2 grandparent, Hop-3) in the zero-RPC SVM cache as well.
+        seedSvmFundingCacheHit(edge.wallet, info);
+      }
+    }
+
+    return { info: direct, unreachable: false };
+  } catch {
+    return { info: null, unreachable: false };
+  }
+}
+
+function fetchSvmWalletFundingCached(
+  wallet: string,
+  svmChainFunders: Map<string, SolFunderInfo>,
+  svmState: SvmReachabilityState,
+): Promise<SolFunderInfo | null> {
+  const fromChain = svmChainFunders.get(wallet);
+  if (fromChain) return Promise.resolve(fromChain);
+
+  const now = Date.now();
+  const cached = svmFundingCache.get(wallet);
+  if (cached && cached.until > now) return cached.pending;
+
+  if (svmState.unreachableCount >= SVM_UNREACHABLE_THRESHOLD && svmState.reachableCount === 0) {
+    return Promise.resolve(null);
+  }
+
+  pruneCache(svmFundingCache, FUNDING_CACHE_MAX, now);
+
+  let entry!: FundingCacheEntry;
+  const pending = fetchSvmWalletFundingFresh(wallet, svmChainFunders, svmState).then(
+    ({ info, unreachable }) => {
+      if (svmFundingCache.get(wallet) !== entry) return info;
+      if (unreachable) {
+        svmFundingCache.delete(wallet);
+      } else {
+        entry.until = Date.now() + (info ? FUNDING_TTL_MS : SVM_FUNDING_EMPTY_TTL_MS);
+      }
+      return info;
+    },
+    () => {
+      if (svmFundingCache.get(wallet) === entry) svmFundingCache.delete(wallet);
+      return null;
+    },
+  );
+
+  entry = { until: now + FUNDING_TTL_MS, pending };
+  svmFundingCache.delete(wallet);
+  svmFundingCache.set(wallet, entry);
+  return pending;
+}
+
+/**
+ * Checks Blood SVM `/market/explorer/address/<wallet>` (`fundingChain`, 0 RPC) for any wallets
+ * missing funding edges from `nodeData.funders`, populating `targetMap` and seeding any multi-hop
+ * ancestors into `svmChainFunders`. Returns only the wallets still unresolved after Blood SVM.
+ */
+async function resolveFundersFromSvmExplorer(
+  wallets: readonly string[],
+  targetMap: Map<string, SolFunderInfo>,
+  svmChainFunders: Map<string, SolFunderInfo>,
+  svmState: SvmReachabilityState,
+): Promise<string[]> {
+  if (wallets.length === 0) return [];
+
+  const results = await mapConcurrent(wallets, SVM_FUNDING_CONCURRENCY, (wallet) =>
+    fetchSvmWalletFundingCached(wallet, svmChainFunders, svmState),
+  );
+
+  const unresolved: string[] = [];
+  for (let i = 0; i < wallets.length; i++) {
+    const wallet = wallets[i];
+    const info = results[i] ?? svmChainFunders.get(wallet) ?? null;
+    if (info) {
+      targetMap.set(wallet, info);
+    } else {
+      unresolved.push(wallet);
+    }
+  }
+  return unresolved;
 }
 
 async function fetchWalletFunderFresh(wallet: string): Promise<{ info: SolFunderInfo | null; failed: boolean }> {
@@ -304,7 +459,8 @@ async function resolveFresh(params: {
 
   if (holders.length === 0) return null;
 
-  const needBirthRpc = !params.skipRpc && (!nodeData || !nodeData.whole || nodeData.birthSlot === null);
+  const heliusAllowed = canCallHelius(params.skipRpc);
+  const needBirthRpc = heliusAllowed && (!nodeData || !nodeData.whole || nodeData.birthSlot === null);
   const fundingTargets = holders.slice(0, MAX_FUNDING_LOOKUPS).map((h) => h.address);
   const fundingTargetSet = new Set(fundingTargets);
 
@@ -314,30 +470,52 @@ async function resolveFresh(params: {
     fundingTargetSet.add(creator);
   }
 
-  // Seed Hop-1 funders FIRST from Blood SVM's zero-RPC live block funder index.
+  // 3-tier funding waterfall for Hop-1:
+  //   1. Blood SVM `nodeData.funders` from `/market/forensics/<mint>` (0 RPC, already in memory)
+  //   2. Blood SVM `/market/explorer/address/<wallet>` 800k-funder ring (`fundingChain`, 0 RPC)
+  //   3. Helius `getTransactionsForAddress` fallback ONLY for wallets still missing when RPC is allowed
   const nodeFunders = nodeData?.funders;
   const funders = new Map<string, SolFunderInfo>();
-  const rpcFundingTargets: string[] = [];
-  for (const wallet of fundingTargets) {
-    const fromNode = nodeFunders?.get(wallet);
-    if (fromNode) {
-      funders.set(wallet, fromNode);
-    } else if (!params.skipRpc && !isPrimaryRpcBlocked()) {
-      rpcFundingTargets.push(wallet);
+  const svmChainFunders = new Map<string, SolFunderInfo>();
+  const svmState: SvmReachabilityState = { reachableCount: 0, unreachableCount: 0 };
+
+  const resolveHop1Funders = async (): Promise<void> => {
+    const missingFromNode: string[] = [];
+    for (const wallet of fundingTargets) {
+      const fromNode = nodeFunders?.get(wallet);
+      if (fromNode) {
+        funders.set(wallet, fromNode);
+      } else {
+        missingFromNode.push(wallet);
+      }
     }
-  }
 
-  const [birthResult, fundingResults] = await Promise.all([
+    if (missingFromNode.length === 0) return;
+
+    const rpcFundingTargets = await resolveFundersFromSvmExplorer(
+      missingFromNode,
+      funders,
+      svmChainFunders,
+      svmState,
+    );
+
+    if (rpcFundingTargets.length > 0 && canCallHelius(params.skipRpc)) {
+      const fundingResults = await mapConcurrent(
+        rpcFundingTargets,
+        FUNDING_CONCURRENCY,
+        (wallet) => fetchWalletFunderCached(wallet),
+      );
+      for (let i = 0; i < rpcFundingTargets.length; i++) {
+        const info = fundingResults[i];
+        if (info) funders.set(rpcFundingTargets[i], info);
+      }
+    }
+  };
+
+  const [birthResult] = await Promise.all([
     needBirthRpc ? fetchBirthBundlers(params.mint) : Promise.resolve(null),
-    rpcFundingTargets.length > 0
-      ? mapConcurrent(rpcFundingTargets, FUNDING_CONCURRENCY, (wallet) => fetchWalletFunderCached(wallet))
-      : Promise.resolve([]),
+    resolveHop1Funders(),
   ]);
-
-  for (let i = 0; i < rpcFundingTargets.length; i++) {
-    const info = fundingResults[i];
-    if (info) funders.set(rpcFundingTargets[i], info);
-  }
 
   const creatorFunder: SolFunderInfo | null = creator ? (funders.get(creator) ?? null) : null;
 
@@ -417,17 +595,31 @@ async function resolveFresh(params: {
     .map(([addr]) => addr);
 
   if (grandparentTargets.length > 0) {
-    // Seed Hop-2 grandparents FIRST from Blood SVM's zero-RPC live block funder index.
-    const rpcGrandparents: string[] = [];
+    // 3-tier funding waterfall for Hop-2 grandparents:
+    //   1. Blood SVM `nodeData.funders` or ancestor edges already captured from Hop-1 `fundingChain` (0 RPC)
+    //   2. Blood SVM `/market/explorer/address/<parent>` 800k-funder ring (0 RPC)
+    //   3. Helius `getTransactionsForAddress` fallback ONLY for parents still unresolved when RPC is allowed
+    const missingGrandparents: string[] = [];
     for (const parent of grandparentTargets) {
-      const fromNode = nodeFunders?.get(parent);
-      if (fromNode) {
-        grandparents.set(parent, fromNode);
-      } else if (!params.skipRpc && !isPrimaryRpcBlocked()) {
-        rpcGrandparents.push(parent);
+      const fromSvm = nodeFunders?.get(parent) ?? svmChainFunders.get(parent);
+      if (fromSvm) {
+        grandparents.set(parent, fromSvm);
+      } else {
+        missingGrandparents.push(parent);
       }
     }
-    if (rpcGrandparents.length > 0) {
+
+    const rpcGrandparents =
+      missingGrandparents.length > 0
+        ? await resolveFundersFromSvmExplorer(
+            missingGrandparents,
+            grandparents,
+            svmChainFunders,
+            svmState,
+          )
+        : [];
+
+    if (rpcGrandparents.length > 0 && canCallHelius(params.skipRpc)) {
       const grandparentResults = await mapConcurrent(
         rpcGrandparents,
         FUNDING_CONCURRENCY,

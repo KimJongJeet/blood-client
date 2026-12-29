@@ -1,4 +1,5 @@
 import {
+  type BloodSource,
   isPlainObject,
   isValidAddress,
   parseSvmAsset,
@@ -15,8 +16,8 @@ import { type Held, type PoolView, SOL_MINT, type Token, worthOf } from "./token
 // Pure hybrid local account-state, zero-RPC swap confirmation, and zero-RPC Token DAS helpers.
 // Kept free of `server-only` so Node unit tests import it directly.
 
-export type WalletHybridSource = "blood-svm" | "blood-hybrid" | "rpc-fallback";
-export type TxHybridSource = "blood-svm" | "blood-node" | "rpc-fallback";
+export type WalletHybridSource = BloodSource | "blood-hybrid";
+export type TxHybridSource = BloodSource;
 
 export interface RpcParsedTokenAccount {
   account: {
@@ -93,10 +94,22 @@ export interface SvmTxStatus {
   err: unknown;
 }
 
+export interface StateTxStatusInput {
+  err: unknown;
+  confirmationStatus: string | null;
+  slot: number;
+}
+
+export interface ChainTxStatusResult {
+  look: Omit<Look, "node">;
+  source: TxHybridSource;
+  rpcCalls: number;
+}
+
 export interface HybridTxResult {
   look: Look;
   source: TxHybridSource;
-  rpcCalls: 0 | 1;
+  rpcCalls: number;
 }
 
 export interface SvmDasToken {
@@ -493,15 +506,19 @@ export function parseSvmTxStatus(raw: unknown, expectedSignature?: string): SvmT
 /**
  * Resolves transaction confirmation with Blood SVM FIRST at 0 RPC:
  * - If Blood SVM executed & confirmed (`ok === true && slot > 0`), returns `status: "done"` immediately at 0 RPC.
- * - If Blood SVM observed failure (`ok === false && slot > 0`), falls through to RPC so `why(...)` produces
- *   the exact human-readable failure reason (falling back to Blood SVM's failed status if RPC is down).
- * - Otherwise falls back cleanly to upstream RPC `getSignatureStatuses`.
+ * - If `stateStatus` is supplied (from Level 3 Blood State NVMe), resolves confirmed/failed transactions at 0 RPC.
+ * - If `fetchChainStatus` is supplied (3-tier Blood Chain `bloodGetSignatureStatuses`), resolves through Blood SVM ->
+ *   Blood Node -> Blood State NVMe -> upstream RPC fallback with accurate source and `rpcCalls` reporting.
+ * - Otherwise falls back cleanly to `fetchRpcStatus` (upstream RPC `getSignatureStatuses`), degrading to Blood SVM
+ *   failure or Blood Node pending telemetry if upstream fails.
  */
 export async function resolveHybridTxStatus(input: {
   signature: string;
   node: Sent | null;
   svmTxRaw: unknown;
-  fetchRpcStatus: () => Promise<Omit<Look, "node">>;
+  stateStatus?: StateTxStatusInput | null;
+  fetchChainStatus?: () => Promise<ChainTxStatusResult | null>;
+  fetchRpcStatus?: () => Promise<Omit<Look, "node">>;
   explainError: (data: unknown) => string;
 }): Promise<HybridTxResult | null> {
   const svmTx = parseSvmTxStatus(input.svmTxRaw, input.signature);
@@ -514,13 +531,49 @@ export async function resolveHybridTxStatus(input: {
     };
   }
 
-  const said = await input.fetchRpcStatus().catch(() => null);
-  if (said) {
-    return {
-      look: { ...said, node: input.node },
-      source: "rpc-fallback",
-      rpcCalls: 1,
-    };
+  if (input.stateStatus) {
+    if (input.stateStatus.err) {
+      return {
+        look: {
+          status: "failed",
+          error: input.explainError({ err: input.stateStatus.err }),
+          slot: input.stateStatus.slot,
+          node: input.node,
+        },
+        source: "blood-state",
+        rpcCalls: 0,
+      };
+    }
+    if (
+      input.stateStatus.confirmationStatus === "confirmed" ||
+      input.stateStatus.confirmationStatus === "finalized"
+    ) {
+      return {
+        look: { status: "done", slot: input.stateStatus.slot, node: input.node },
+        source: "blood-state",
+        rpcCalls: 0,
+      };
+    }
+  }
+
+  if (input.fetchChainStatus) {
+    const chain = await input.fetchChainStatus().catch(() => null);
+    if (chain) {
+      return {
+        look: { ...chain.look, node: input.node },
+        source: chain.source,
+        rpcCalls: chain.rpcCalls,
+      };
+    }
+  } else if (input.fetchRpcStatus) {
+    const said = await input.fetchRpcStatus().catch(() => null);
+    if (said) {
+      return {
+        look: { ...said, node: input.node },
+        source: "rpc-fallback",
+        rpcCalls: 1,
+      };
+    }
   }
 
   if (svmTx && !svmTx.ok && svmTx.slot > 0) {

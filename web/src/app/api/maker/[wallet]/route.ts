@@ -1,5 +1,6 @@
 import { PublicKey } from "@solana/web3.js";
 import { aboutOf } from "@/lib/about-server";
+import { bloodGetMultipleAccounts } from "@/lib/blood-chain";
 import {
   type ChainMakerCounts,
   countChainCurves,
@@ -13,7 +14,7 @@ import type { Market } from "@/lib/market";
 import type { Maker } from "@/lib/more-read";
 import { readMarket } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
-import { type Account, ADDRESS, bytesOf, refuse, rpc } from "@/lib/rpc";
+import { ADDRESS, bytesOf, refuse, rpc } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
 
@@ -130,9 +131,7 @@ async function readChainMaker(wallet: string, walletKey: PublicKey): Promise<{ c
   const responses = await Promise.all(
     batches.map((batch) =>
       withTimeout(
-        rpc<{ value: (Account | null)[] }>("getMultipleAccounts", batch, {
-          encoding: "base64",
-          commitment: "confirmed",
+        bloodGetMultipleAccounts(batch, {
           dataSlice: { offset: 0, length: 81 },
         }),
         gmaRemaining,

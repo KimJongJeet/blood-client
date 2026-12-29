@@ -1,5 +1,7 @@
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from "@solana/web3.js";
 import { accountOf, TOKEN, TOKEN_2022, WSOL } from "@/lib/amm";
+import { bloodGetMultipleAccounts, bloodGetTokenSupply } from "@/lib/blood-chain";
+import { type BloodSource, mergeBloodSources } from "@/lib/blood-rpc";
 import { parseNodeForensics } from "@/lib/forensics-read";
 import { analyzeCoinForensics } from "@/lib/forensics-server";
 import { readMarket } from "@/lib/node";
@@ -43,7 +45,7 @@ const CACHE_DEGRADED = "public, max-age=0, s-maxage=10, stale-while-revalidate=3
 const CACHE_NOT_FOUND = "public, max-age=0, s-maxage=30";
 
 type SafetyOutcome =
-  | { status: 200; report: SafetyReport; degraded?: boolean }
+  | { status: 200; report: SafetyReport; source: BloodSource; rpcCalls: number; degraded?: boolean }
   | { status: 404; cacheable: boolean }
   | { status: 502 };
 
@@ -57,47 +59,53 @@ type TokenAmountEntry = {
   amount: string;
 };
 
-type TokenSupplyResult = {
-  value: { amount: string };
-};
-
 type TokenLargestResult = {
   value: TokenAmountEntry[];
 };
 
+type BloodTracker = {
+  sources: BloodSource[];
+  rpcCalls: number;
+};
+
+function recordBlood(tracker: BloodTracker, source: BloodSource, rpcCalls: number): void {
+  tracker.sources.push(source);
+  tracker.rpcCalls += rpcCalls;
+}
+
 /** Bounded single-flight in-memory cache so concurrent safety queries coalesce cleanly. */
 const inflight = new Map<string, CacheEntry>();
 
-async function fetchAccounts(addresses: string[]): Promise<(Account | null)[]> {
+async function fetchAccounts(addresses: string[], tracker: BloodTracker): Promise<(Account | null)[]> {
   if (addresses.length === 0) return [];
-  const { value } = await rpc<{ value: (Account | null)[] }>("getMultipleAccounts", addresses, {
-    encoding: "base64",
-    commitment: "confirmed",
-  });
-  return value;
+  const res = await bloodGetMultipleAccounts(addresses);
+  recordBlood(tracker, res.source, res.rpcCalls);
+  return res.value;
 }
 
-async function fetchAccountsSafe(addresses: string[]): Promise<(Account | null)[] | null> {
+async function fetchAccountsSafe(addresses: string[], tracker: BloodTracker): Promise<(Account | null)[] | null> {
   if (addresses.length === 0) return [];
   try {
-    return await fetchAccounts(addresses);
+    return await fetchAccounts(addresses, tracker);
   } catch {
     return null;
   }
 }
 
-async function fetchTokenSupplySafe(mint: string): Promise<bigint | null> {
+async function fetchTokenSupplySafe(mint: string, tracker: BloodTracker): Promise<bigint | null> {
   try {
-    const res = await rpc<TokenSupplyResult>("getTokenSupply", mint, { commitment: "confirmed" });
+    const res = await bloodGetTokenSupply(mint);
+    recordBlood(tracker, res.source, res.rpcCalls);
     return BigInt(res.value.amount);
   } catch {
     return null;
   }
 }
 
-async function fetchLargestAccountsSafe(mint: string): Promise<TokenAmountEntry[] | null> {
+async function fetchLargestAccountsSafe(mint: string, tracker: BloodTracker): Promise<TokenAmountEntry[] | null> {
   try {
     const res = await rpc<TokenLargestResult>("getTokenLargestAccounts", mint, { commitment: "confirmed" });
+    recordBlood(tracker, "rpc-fallback", 1);
     return Array.isArray(res.value) ? res.value.slice(0, TOP_ACCOUNTS_LIMIT) : null;
   } catch {
     return null;
@@ -161,6 +169,7 @@ function extractNodeHolders(
 }
 
 async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOutcome> {
+  const tracker: BloodTracker = { sources: [], rpcCalls: 0 };
   const [metaplexPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("metadata"), METAPLEX_ID.toBuffer(), mintKey.toBuffer()],
     METAPLEX_ID,
@@ -261,17 +270,20 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       lpMint: lockKind === "curve" ? null : nodeSafety.lpMint,
       forensics,
     });
-    return { status: 200, report };
+    return { status: 200, report, source: "blood-svm", rpcCalls: 0 };
   }
 
   // Fallback path for older coins predating Blood SVM tracking (or mints not yet cached in SVM RAM).
-  const coreAccounts = await fetchAccounts([
-    mint,
-    metaplexPda.toBase58(),
-    pumpCurveAddr,
-    pumpSwapPoolAddr,
-    SYSVAR_CLOCK_PUBKEY.toBase58(),
-  ]).catch(() => null);
+  const coreAccounts = await fetchAccounts(
+    [
+      mint,
+      metaplexPda.toBase58(),
+      pumpCurveAddr,
+      pumpSwapPoolAddr,
+      SYSVAR_CLOCK_PUBKEY.toBase58(),
+    ],
+    tracker,
+  ).catch(() => null);
 
   if (!coreAccounts) {
     // Even if every upstream RPC fails simultaneously, serve Blood SVM's own zero-RPC
@@ -338,7 +350,13 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       lpMint: lockKind === "curve" ? null : (nodeSafety?.lpMint ?? null),
       forensics,
     });
-    return { status: 200, report, degraded: true };
+    return {
+      status: 200,
+      report,
+      source: hasNodeWholeHolders || nodeSafety ? "blood-svm" : "blood-node",
+      rpcCalls: tracker.rpcCalls,
+      degraded: true,
+    };
   }
 
   const [mintAcc, metaplexAcc, pumpCurveAcc, pumpSwapPoolAcc, clockAcc] = coreAccounts;
@@ -390,12 +408,11 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     (extraPoolAddrs.length === 0 || orderedPoolAddrs[0] === pumpSwapPoolAddr);
 
   // Wave 2: inspect extra pools, fetch top 20 token holders whenever Blood node lacks a full holder list,
-  // and speculatively fetch PumpSwap LP supply/largest accounts when PumpSwap is the primary pool.
-  const [extraPoolAccs, largestMintAccounts, specLpSupply, specLpLargest] = await Promise.all([
-    !onBondingCurve && extraPoolAddrs.length > 0 ? fetchAccountsSafe(extraPoolAddrs) : Promise.resolve(null),
-    needLargestMintAccounts ? fetchLargestAccountsSafe(mint) : Promise.resolve(null),
-    speculativePumpSwap ? fetchTokenSupplySafe(pumpSwapState.lpMint) : Promise.resolve(null),
-    speculativePumpSwap ? fetchLargestAccountsSafe(pumpSwapState.lpMint) : Promise.resolve(null),
+  // and speculatively fetch PumpSwap LP supply (0 RPC via Blood State NVMe) when PumpSwap is the primary pool.
+  const [extraPoolAccs, largestMintAccounts, specLpSupply] = await Promise.all([
+    !onBondingCurve && extraPoolAddrs.length > 0 ? fetchAccountsSafe(extraPoolAddrs, tracker) : Promise.resolve(null),
+    needLargestMintAccounts ? fetchLargestAccountsSafe(mint, tracker) : Promise.resolve(null),
+    speculativePumpSwap ? fetchTokenSupplySafe(pumpSwapState.lpMint, tracker) : Promise.resolve(null),
   ]);
 
   const poolStatesByAddr = new Map<string, PoolLpState>();
@@ -421,18 +438,17 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     }
   }
 
-  // Wave 3 (only when primary pool came from extraPoolAddrs rather than speculative PumpSwap):
+  // Wave 3: resolve primary pool LP supply (0 RPC via Blood State NVMe), and only query
+  // `getTokenLargestAccounts` for LP holders when circulating LP supply is non-zero (not burned).
   let lpMintSupply: bigint | null = null;
   let largestLpAccounts: TokenAmountEntry[] | null = null;
   if (!onBondingCurve && primaryPool) {
-    if (speculativePumpSwap && primaryPoolAddr === pumpSwapPoolAddr) {
-      lpMintSupply = specLpSupply;
-      largestLpAccounts = specLpLargest;
-    } else {
-      [lpMintSupply, largestLpAccounts] = await Promise.all([
-        fetchTokenSupplySafe(primaryPool.lpMint),
-        fetchLargestAccountsSafe(primaryPool.lpMint),
-      ]);
+    lpMintSupply =
+      speculativePumpSwap && primaryPoolAddr === pumpSwapPoolAddr
+        ? specLpSupply
+        : await fetchTokenSupplySafe(primaryPool.lpMint, tracker);
+    if (lpMintSupply !== null && lpMintSupply > 0n) {
+      largestLpAccounts = await fetchLargestAccountsSafe(primaryPool.lpMint, tracker);
     }
   }
 
@@ -478,7 +494,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     enqueue(primaryPool.vaults[1]);
   }
 
-  const resolvedTokenAccounts = await fetchAccountsSafe(batchAddresses);
+  const resolvedTokenAccounts = await fetchAccountsSafe(batchAddresses, tracker);
   const getTokenAccount = (addr: string) => {
     if (!resolvedTokenAccounts) return null;
     const idx = batchIndex.get(addr);
@@ -506,7 +522,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   }
 
   const uniqueOwners = [...ownerSet];
-  const ownerAccounts = await fetchAccountsSafe(uniqueOwners);
+  const ownerAccounts = await fetchAccountsSafe(uniqueOwners, tracker);
   const ownerProgramMap = new Map<string, string | null>();
   if (ownerAccounts) {
     uniqueOwners.forEach((addr, idx) => {
@@ -710,7 +726,10 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       }
     }
     if (extraWallets.length > 0) {
-      const extraAccs = await fetchAccountsSafe(extraWallets.map((w) => w.ata));
+      const extraAccs = await fetchAccountsSafe(
+        extraWallets.map((w) => w.ata),
+        tracker,
+      );
       if (extraAccs) {
         for (let i = 0; i < extraWallets.length; i++) {
           const acc = extraAccs[i];
@@ -764,7 +783,12 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     forensics,
   });
 
-  return { status: 200, report };
+  return {
+    status: 200,
+    report,
+    source: mergeBloodSources(tracker.sources),
+    rpcCalls: tracker.rpcCalls,
+  };
 }
 
 function resolveCached(mint: string, mintKey: PublicKey): Promise<SafetyOutcome> {
@@ -834,6 +858,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ mint
   }
 
   return Response.json(outcome.report, {
-    headers: { "cache-control": outcome.degraded ? CACHE_DEGRADED : CACHE_OK },
+    headers: {
+      "cache-control": outcome.degraded ? CACHE_DEGRADED : CACHE_OK,
+      "X-Blood-Source": outcome.source,
+      "X-Blood-Rpc-Calls": String(outcome.rpcCalls),
+    },
   });
 }

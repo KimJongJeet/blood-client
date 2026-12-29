@@ -1,7 +1,7 @@
 import "server-only";
-import { aboutOf } from "./about-server";
 import {
   type BatchDispatchOutcome,
+  type BloodSource,
   createBloodRpcDispatcher,
   type FeesOracleResponse,
   HYBRID_CACHE_MAX,
@@ -10,6 +10,7 @@ import {
   normalizeRpcPriorityFees,
   type ParsedRpcEnvelope,
   parseNodeLiveInfo,
+  parseRpcEnvelope,
   parseSvmFees,
   toFeesOracleResponse,
 } from "./blood-rpc";
@@ -21,7 +22,7 @@ import {
   jitoSendTransaction,
 } from "./jito";
 import { postMarket, postState, readMarket, readNode, readState } from "./node";
-import { rpc } from "./rpc";
+import { rpc, RpcError } from "./rpc";
 
 // Server-only Blood RPC runtime wiring Blood Node HTTP + QUIC courier, Blood SVM zero-RPC endpoints,
 // bounded hybrid account-state LRU cache, and failover Solana RPC. Never exposes internal URLs or keys.
@@ -113,7 +114,10 @@ const dispatcher = createBloodRpcDispatcher({
   async postStateJson(path: string, body: string | Uint8Array, timeoutMs?: number) {
     return parseJsonSafe(await postState(path, body, timeoutMs));
   },
-  readAbout: aboutOf,
+  async readAbout(mint, opts) {
+    const { aboutOf } = await import("./about-server");
+    return aboutOf(mint, opts);
+  },
   rpcCall: rpc,
   cache: hybridAccountCache,
   jitoSendBundle(encodedTxs, encoding) {
@@ -138,6 +142,27 @@ export function dispatchBloodRpcEnvelope(
   envelope: ParsedRpcEnvelope,
 ): Promise<BatchDispatchOutcome> {
   return dispatcher.dispatchEnvelope(envelope);
+}
+
+/** Executes a single internal Solana JSON-RPC 2.0 call through Blood RPC's 3-tier dispatcher. */
+export async function callBloodRpc<T>(
+  method: string,
+  params: unknown[] = [],
+): Promise<{ value: T; source: BloodSource; rpcCalls: number }> {
+  const envelope = parseRpcEnvelope({ jsonrpc: "2.0", id: 1, method, params });
+  const outcome = await dispatcher.dispatchEnvelope(envelope);
+  const res = Array.isArray(outcome.body) ? outcome.body[0] : outcome.body;
+  if (!res) {
+    throw new RpcError(`Empty Blood RPC response for ${method}`);
+  }
+  if ("error" in res) {
+    throw new RpcError(res.error.message, res.error.data);
+  }
+  return {
+    value: res.result as T,
+    source: outcome.source,
+    rpcCalls: outcome.rpcCalls,
+  };
 }
 
 export type FeeOracleOutcome =

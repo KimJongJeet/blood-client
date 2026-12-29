@@ -1,25 +1,36 @@
+import { bloodGetSignatureStatuses } from "@/lib/blood-chain";
 import { seenByNode } from "@/lib/courier";
 import type { Look } from "@/lib/journey";
 import { readMarket } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
-import { refuse, rpc } from "@/lib/rpc";
-import { parseJsonSafe, resolveHybridTxStatus } from "@/lib/wallet-hybrid";
+import { refuse } from "@/lib/rpc";
+import { type ChainTxStatusResult, parseJsonSafe, resolveHybridTxStatus } from "@/lib/wallet-hybrid";
 import { why } from "@/lib/why";
 
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{64,88}$/;
 
-async function status(signature: string): Promise<Omit<Look, "node">> {
-  const { value } = await rpc<{ value: ({ err: unknown; confirmationStatus: string; slot: number } | null)[] }>("getSignatureStatuses", [signature]);
+async function chainStatus(signature: string): Promise<ChainTxStatusResult> {
+  const { value, source, rpcCalls } = await bloodGetSignatureStatuses([signature]);
   const seen = value[0];
-  if (!seen) return { status: "pending" };
-  if (seen.err) return { status: "failed", error: why({ err: seen.err }), slot: seen.slot };
-  return { status: seen.confirmationStatus === "confirmed" || seen.confirmationStatus === "finalized" ? "done" : "pending", slot: seen.slot };
+  let look: Omit<Look, "node">;
+  if (!seen) {
+    look = { status: "pending" };
+  } else if (seen.err) {
+    look = { status: "failed", error: why({ err: seen.err }), slot: seen.slot };
+  } else {
+    look = {
+      status: seen.confirmationStatus === "confirmed" || seen.confirmationStatus === "finalized" ? "done" : "pending",
+      slot: seen.slot,
+    };
+  }
+  return { look, source, rpcCalls };
 }
 
 /**
  * Where a transaction stands: "pending", "done", or "failed" and why. Checks Blood Node `/sent` and Blood SVM
- * `/market/explorer/tx/<sig>` first so executed swaps confirm at 0 RPC, falling back to upstream RPC when pending
- * or failed (so `why(...)` delivers the exact human-readable refusal reason).
+ * `/market/explorer/tx/<sig>` first so executed swaps confirm at 0 RPC, then resolves through 3-tier Blood Chain
+ * `bloodGetSignatureStatuses` (Blood SVM -> Blood Node -> Level 3 Blood State NVMe `POST /state/statuses` at 0 RPC ->
+ * upstream RPC fallback only if missing across all 3 Blood tiers).
  */
 export async function GET(request: Request, { params }: RouteContext<"/api/tx/[signature]">) {
   if (isTooMuch(request, "tx", 180)) return refuse("Too much at once. Wait a minute.", 429);
@@ -35,7 +46,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/tx/[s
     signature,
     node,
     svmTxRaw: parseJsonSafe(svmBody),
-    fetchRpcStatus: () => status(signature),
+    fetchChainStatus: () => chainStatus(signature),
     explainError: why,
   });
 

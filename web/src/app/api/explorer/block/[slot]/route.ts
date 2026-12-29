@@ -1,5 +1,10 @@
-import { parseRpcBlock, parseSvmBlock } from "@/lib/explorer-read";
-import { readMarket, readNode } from "@/lib/node";
+import {
+  type ExplorerBlockDetailData,
+  parseRpcBlock,
+  parseStateBlockDetail,
+  parseSvmBlock,
+} from "@/lib/explorer-read";
+import { readMarket, readNode, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
 import { refuse, rpc, shared } from "@/lib/rpc";
 
@@ -8,6 +13,8 @@ export const dynamic = "force-dynamic";
 const SLOT_RE = /^\d{1,12}$/;
 const MOST_REQUESTS = 120;
 const NOT_FOUND_RE = /skipped|not available|not found|missing|pruned|cleaned up|slot .* was skipped/i;
+
+type BlockBloodSource = "blood-svm" | "blood-state" | "blood-node" | "rpc-fallback";
 
 function parseJson(raw: string | null | undefined): unknown {
   if (!raw) return null;
@@ -18,9 +25,22 @@ function parseJson(raw: string | null | undefined): unknown {
   }
 }
 
+function respondWithHeaders(
+  body: ExplorerBlockDetailData,
+  seconds: number,
+  bloodSource: BlockBloodSource,
+  rpcCalls: number,
+): Response {
+  const response = shared(body, seconds);
+  response.headers.set("X-Blood-Source", bloodSource);
+  response.headers.set("X-Blood-Rpc-Calls", String(rpcCalls));
+  return response;
+}
+
 /**
- * Block detail endpoint. Answers recent slots directly from Blood node / Blood SVM with zero RPC calls,
- * falling back to Solana RPC `getBlock` only for older historical slots outside the live ring.
+ * Block detail endpoint. Answers blocks at 0 RPC from Blood SVM, Level 3 Blood State NVMe,
+ * and Blood Node `/live`, falling back to upstream Solana RPC `getBlock` only when all local
+ * Blood tiers miss.
  */
 export async function GET(
   request: Request,
@@ -39,18 +59,36 @@ export async function GET(
     return refuse("Invalid slot number.", 400);
   }
 
-  // 1. Check Blood SVM and Blood node `/live` first (0 RPC calls when present).
-  const [svmText, liveText] = await Promise.all([
+  // 1. Query Blood SVM, Blood Node `/live`, and Level 3 Blood State NVMe in parallel (0 RPC).
+  const [svmText, liveText, stateText] = await Promise.all([
     readMarket(`/market/explorer/block/${slotNum}`, 5),
     readNode("/live", 1),
+    readState(`/state/block/${slotNum}`, 10),
   ]);
 
-  const blood = parseSvmBlock(slotNum, parseJson(svmText), parseJson(liveText));
-  if (blood) {
-    return shared(blood, 5);
+  const svmJson = parseJson(svmText);
+  const liveJson = parseJson(liveText);
+  const stateJson = parseJson(stateText);
+
+  // 2. Prefer Blood SVM when it has the slot (includes sBPF execution & swap/spoof telemetry).
+  if (parseSvmBlock(slotNum, svmJson, null)) {
+    const blood = parseSvmBlock(slotNum, svmJson, liveJson)!;
+    return respondWithHeaders(blood, 5, "blood-svm", 0);
   }
 
-  // 2. Historical slot fallback via failover RPC.
+  // 3. Otherwise serve directly from Level 3 Blood State NVMe (enriched with `/live` leader metadata).
+  const stateBlock = parseStateBlockDetail(slotNum, stateJson, liveJson);
+  if (stateBlock) {
+    return respondWithHeaders(stateBlock, 10, "blood-state", 0);
+  }
+
+  // 4. Preserve 0-RPC for brand-new slots already present in Blood Node `/live`.
+  const liveBlock = parseSvmBlock(slotNum, null, liveJson);
+  if (liveBlock) {
+    return respondWithHeaders(liveBlock, 5, "blood-node", 0);
+  }
+
+  // 5. Historical slot fallback via upstream failover RPC.
   try {
     const rpcBlock = await rpc<unknown>("getBlock", slotNum, {
       encoding: "jsonParsed",
@@ -65,7 +103,7 @@ export async function GET(
     if (!parsed) {
       return refuse("Block not found.", 404);
     }
-    return shared(parsed, 60);
+    return respondWithHeaders(parsed, 60, "rpc-fallback", 1);
   } catch (err) {
     const message = err instanceof Error ? err.message : "";
     if (NOT_FOUND_RE.test(message)) {

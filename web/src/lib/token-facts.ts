@@ -1,10 +1,11 @@
 import "server-only";
 import { aboutOf } from "./about-server";
+import { bloodGetMultipleAccounts } from "./blood-chain";
 import { plain } from "./format";
 import type { Market } from "./market";
 import { readMarket } from "./node";
 import { readCoins } from "./ours-read";
-import { type Account, bytesOf, rpc } from "./rpc";
+import { bytesOf } from "./rpc";
 import { SOL_MINT, type Token, USDC_MINT } from "./token";
 import { hydrateMintsViaSvmDas, parseJsonSafe, type SvmDasToken } from "./wallet-hybrid";
 
@@ -69,7 +70,7 @@ function written(bytes: Buffer): { name: string; symbol: string } | null {
 }
 
 async function fromChain(mints: string[]): Promise<Token[]> {
-  const { value } = await rpc<{ value: (Account | null)[] }>("getMultipleAccounts", mints, { encoding: "base64" });
+  const { value } = await bloodGetMultipleAccounts(mints);
   return value.flatMap((account, i) => {
     if (!account || !PROGRAMS.includes(account.owner)) return [];
     const bytes = bytesOf(account);
