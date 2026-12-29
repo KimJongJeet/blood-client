@@ -309,7 +309,7 @@ test("buildRpcCapabilitySummary, CORS headers, source merging, and error sanitiz
   assert.equal(summary.wsEndpoint, BLOOD_WS_ENDPOINT);
   assert.equal(
     BLOOD_WS_ENDPOINT,
-    process.env.NEXT_PUBLIC_WS_URL?.trim() || "wss://rpc.bloodclient.app",
+    process.env.NEXT_PUBLIC_WS_URL?.trim() || "wss://rpc.bloodclient.app/ws",
   );
   assert.doesNotMatch(BLOOD_WS_ENDPOINT, /fly\.dev/i);
   assert.deepEqual(summary.wsSubscriptions, [

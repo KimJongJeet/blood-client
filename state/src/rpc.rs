@@ -10,9 +10,9 @@ use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
 use crate::schedule::ScheduleManager;
 use crate::solana::parse_transaction;
 use crate::types::{
-    decode_pubkey, decode_signature, encode_pubkey, encode_signature, parse_token_account_meta,
-    StoredAccount, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022,
-    TOKEN_PROGRAM_TAG_SPL,
+    decode_base58_32, decode_pubkey, decode_signature, encode_pubkey, encode_signature,
+    parse_token_account_meta, StoredAccount, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
+    TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -24,7 +24,9 @@ use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Cursor, Write as _};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -56,6 +58,23 @@ const LIVE_CACHE_TTL: Duration = Duration::from_millis(250);
 const BLOCKHASH_CACHE_TTL: Duration = Duration::from_millis(250);
 const FEES_CACHE_TTL: Duration = Duration::from_millis(350);
 const EPOCH_CACHE_TTL: Duration = Duration::from_millis(500);
+const WARM_REFRESH_INTERVAL: Duration = Duration::from_millis(150);
+const WARM_REFRESH_TIMEOUT: Duration = Duration::from_millis(1_000);
+const SWR_STALE_WINDOW: Duration = Duration::from_secs(4);
+const SWR_CRITICAL_STALE_WINDOW: Duration = Duration::from_secs(5);
+
+/// Compile-time decoded 32-byte pubkeys for all 8 official mainnet Jito tip accounts
+/// used by zero-allocation auto-tip detection in `sendTransaction`.
+const JITO_TIP_PUBKEYS: [[u8; 32]; 8] = [
+    decode_base58_32(JITO_TIP_ACCOUNTS[0]),
+    decode_base58_32(JITO_TIP_ACCOUNTS[1]),
+    decode_base58_32(JITO_TIP_ACCOUNTS[2]),
+    decode_base58_32(JITO_TIP_ACCOUNTS[3]),
+    decode_base58_32(JITO_TIP_ACCOUNTS[4]),
+    decode_base58_32(JITO_TIP_ACCOUNTS[5]),
+    decode_base58_32(JITO_TIP_ACCOUNTS[6]),
+    decode_base58_32(JITO_TIP_ACCOUNTS[7]),
+];
 
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_GENERAL_PER_MIN: usize = 600;
@@ -123,7 +142,42 @@ const WS_SUBSCRIPTIONS: &[&str] = &[
 
 struct CachedJson {
     value: Arc<Value>,
+    fetched_at: Instant,
     expires_at: Instant,
+}
+
+struct SwrCacheSlot {
+    entry: RwLock<Option<CachedJson>>,
+    revalidating: AtomicBool,
+}
+
+impl SwrCacheSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entry: RwLock::new(None),
+            revalidating: AtomicBool::new(false),
+        })
+    }
+
+    async fn store(&self, value: Value, ttl: Duration) -> Arc<Value> {
+        let arc = Arc::new(value);
+        let now = Instant::now();
+        let mut guard = self.entry.write().await;
+        *guard = Some(CachedJson {
+            value: Arc::clone(&arc),
+            fetched_at: now,
+            expires_at: now + ttl,
+        });
+        arc
+    }
+}
+
+struct RevalidateGuard(Arc<SwrCacheSlot>);
+
+impl Drop for RevalidateGuard {
+    fn drop(&mut self) {
+        self.0.revalidating.store(false, Ordering::Release);
+    }
 }
 
 struct IpRateBucket {
@@ -282,12 +336,21 @@ pub struct RpcEngine {
     node_url: String,
     send_key: String,
     client: Client,
-    live_cache: RwLock<Option<CachedJson>>,
-    blockhash_cache: RwLock<Option<CachedJson>>,
-    fees_cache: RwLock<Option<CachedJson>>,
-    epoch_cache: RwLock<Option<CachedJson>>,
+    live_cache: Arc<SwrCacheSlot>,
+    blockhash_cache: Arc<SwrCacheSlot>,
+    fees_cache: Arc<SwrCacheSlot>,
+    epoch_cache: Arc<SwrCacheSlot>,
+    warm_refresher: Option<tokio::task::JoinHandle<()>>,
     rate_limiter: Mutex<RateLimiter>,
     tracked_bundles: Mutex<BundleTracker>,
+}
+
+impl Drop for RpcEngine {
+    fn drop(&mut self) {
+        if let Some(handle) = self.warm_refresher.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl RpcEngine {
@@ -301,6 +364,8 @@ impl RpcEngine {
         send_key: String,
     ) -> Self {
         let client = Client::builder()
+            .http1_only()
+            .no_proxy()
             .connect_timeout(NODE_CONNECT_TIMEOUT)
             .timeout(NODE_HTTP_TIMEOUT)
             .redirect(Policy::none())
@@ -315,17 +380,107 @@ impl RpcEngine {
                 Client::new()
             });
 
+        let normalized_node_url = node_url.trim().trim_end_matches('/').to_string();
+        let normalized_send_key = send_key.trim().to_string();
+        let live_cache = SwrCacheSlot::new();
+        let blockhash_cache = SwrCacheSlot::new();
+        let fees_cache = SwrCacheSlot::new();
+        let epoch_cache = SwrCacheSlot::new();
+
+        // Proactive 150 ms background warm refresher so hot-path RPC calls
+        // (`getLatestBlockhash`, `getEpochInfo`, `getSlot`, `getPriorityFeeEstimate`)
+        // read straight from RAM without stalling on mid-block SVM replay.
+        // Guarded via `Handle::try_current()` so synchronous unit tests never panic.
+        let warm_refresher = if !normalized_node_url.is_empty() {
+            tokio::runtime::Handle::try_current().ok().map(|handle| {
+                let bg_client = client.clone();
+                let bg_node_url = normalized_node_url.clone();
+                let bg_send_key = normalized_send_key.clone();
+                let bg_live = Arc::clone(&live_cache);
+                let bg_bh = Arc::clone(&blockhash_cache);
+                let bg_fees = Arc::clone(&fees_cache);
+                let bg_epoch = Arc::clone(&epoch_cache);
+                handle.spawn(async move {
+                    let mut interval = tokio::time::interval(WARM_REFRESH_INTERVAL);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    // Consume immediate tick 0 so construction never races short unit tests;
+                    // first proactive refresh runs at 150 ms and every 150 ms thereafter.
+                    interval.tick().await;
+                    loop {
+                        interval.tick().await;
+                        let (live_res, bh_res, epoch_res, fees_res) = tokio::join!(
+                            tokio::time::timeout(
+                                WARM_REFRESH_TIMEOUT,
+                                fetch_node_json_with(
+                                    &bg_client,
+                                    &bg_node_url,
+                                    &bg_send_key,
+                                    "/live",
+                                    false
+                                )
+                            ),
+                            tokio::time::timeout(
+                                WARM_REFRESH_TIMEOUT,
+                                fetch_node_json_with(
+                                    &bg_client,
+                                    &bg_node_url,
+                                    &bg_send_key,
+                                    "/blockhash",
+                                    true
+                                )
+                            ),
+                            tokio::time::timeout(
+                                WARM_REFRESH_TIMEOUT,
+                                fetch_node_json_with(
+                                    &bg_client,
+                                    &bg_node_url,
+                                    &bg_send_key,
+                                    "/market/rpc/epoch",
+                                    false
+                                )
+                            ),
+                            tokio::time::timeout(
+                                WARM_REFRESH_TIMEOUT,
+                                fetch_node_json_with(
+                                    &bg_client,
+                                    &bg_node_url,
+                                    &bg_send_key,
+                                    "/market/rpc/fees",
+                                    false
+                                )
+                            ),
+                        );
+                        if let Ok(Some(val)) = live_res {
+                            bg_live.store(val, LIVE_CACHE_TTL).await;
+                        }
+                        if let Ok(Some(val)) = bh_res {
+                            bg_bh.store(val, BLOCKHASH_CACHE_TTL).await;
+                        }
+                        if let Ok(Some(val)) = epoch_res {
+                            bg_epoch.store(val, EPOCH_CACHE_TTL).await;
+                        }
+                        if let Ok(Some(val)) = fees_res {
+                            bg_fees.store(val, FEES_CACHE_TTL).await;
+                        }
+                    }
+                })
+            })
+        } else {
+            None
+        };
+
         Self {
             db,
             jito,
             schedule,
-            node_url: node_url.trim().trim_end_matches('/').to_string(),
-            send_key: send_key.trim().to_string(),
+            node_url: normalized_node_url,
+            send_key: normalized_send_key,
             client,
-            live_cache: RwLock::new(None),
-            blockhash_cache: RwLock::new(None),
-            fees_cache: RwLock::new(None),
-            epoch_cache: RwLock::new(None),
+            live_cache,
+            blockhash_cache,
+            fees_cache,
+            epoch_cache,
+            warm_refresher,
             rate_limiter: Mutex::new(RateLimiter::new(
                 RATE_LIMIT_GENERAL_PER_MIN,
                 RATE_LIMIT_WRITE_PER_MIN,
@@ -505,53 +660,77 @@ impl RpcEngine {
 
     async fn get_cached_json(
         &self,
-        cache: &RwLock<Option<CachedJson>>,
-        path: &str,
+        slot: &Arc<SwrCacheSlot>,
+        path: &'static str,
         ttl: Duration,
         with_send_key: bool,
     ) -> Option<Arc<Value>> {
         let now = Instant::now();
+        let mut swr_value: Option<Arc<Value>> = None;
+
         {
-            let guard = cache.read().await;
+            let guard = slot.entry.read().await;
             if let Some(entry) = guard.as_ref() {
                 if entry.expires_at > now {
                     return Some(Arc::clone(&entry.value));
                 }
+                let age = now.saturating_duration_since(entry.fetched_at);
+                if age <= SWR_STALE_WINDOW {
+                    // Within primary 4 s SWR window: return immediately in <0.05 ms.
+                    swr_value = Some(Arc::clone(&entry.value));
+                } else if age <= SWR_CRITICAL_STALE_WINDOW {
+                    // Grace band (4 s..=5 s): still serve immediately while revalidating.
+                    debug!(
+                        path,
+                        age_ms = age.as_millis() as u64,
+                        "serving cached snapshot in late SWR window while revalidating"
+                    );
+                    swr_value = Some(Arc::clone(&entry.value));
+                }
             }
         }
 
-        let fetched = self.fetch_node_json(path, with_send_key).await?;
-        let arc = Arc::new(fetched);
-        {
-            let mut guard = cache.write().await;
-            *guard = Some(CachedJson {
-                value: Arc::clone(&arc),
-                expires_at: Instant::now() + ttl,
-            });
+        if let Some(val) = swr_value {
+            if !self.node_url.is_empty()
+                && slot
+                    .revalidating
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let bg_client = self.client.clone();
+                    let bg_node_url = self.node_url.clone();
+                    let bg_send_key = self.send_key.clone();
+                    let bg_slot = Arc::clone(slot);
+                    handle.spawn(async move {
+                        let _guard = RevalidateGuard(Arc::clone(&bg_slot));
+                        if let Some(fetched) = fetch_node_json_with(
+                            &bg_client,
+                            &bg_node_url,
+                            &bg_send_key,
+                            path,
+                            with_send_key,
+                        )
+                        .await
+                        {
+                            bg_slot.store(fetched, ttl).await;
+                        }
+                    });
+                } else {
+                    slot.revalidating.store(false, Ordering::Release);
+                }
+            }
+            return Some(val);
         }
-        Some(arc)
+
+        // Cold start or critically stale (>5 s): await synchronous refresh.
+        let fetched = self.fetch_node_json(path, with_send_key).await?;
+        Some(slot.store(fetched, ttl).await)
     }
 
     async fn fetch_node_json(&self, path: &str, with_send_key: bool) -> Option<Value> {
-        if self.node_url.is_empty() {
-            return None;
-        }
-        let url = format!("{}{}", self.node_url, path);
-        let mut req = self.client.get(&url);
-        if with_send_key && !self.send_key.is_empty() {
-            req = req.header("x-send-key", self.send_key.as_str());
-        }
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(err) => {
-                debug!(path, error = %err, "localhost node GET failed");
-                return None;
-            }
-        };
-        if !resp.status().is_success() {
-            return None;
-        }
-        resp.json::<Value>().await.ok()
+        fetch_node_json_with(&self.client, &self.node_url, &self.send_key, path, with_send_key)
+            .await
     }
 
     async fn post_node_json(
@@ -593,25 +772,16 @@ impl RpcEngine {
         body: Vec<u8>,
         with_send_key: bool,
     ) -> bool {
-        if self.node_url.is_empty() {
-            return false;
-        }
-        let url = format!("{}{}", self.node_url, path);
-        let mut req = self
-            .client
-            .post(&url)
-            .header("content-type", content_type)
-            .body(body);
-        if with_send_key && !self.send_key.is_empty() {
-            req = req.header("x-send-key", self.send_key.as_str());
-        }
-        match req.send().await {
-            Ok(resp) => resp.status().is_success(),
-            Err(err) => {
-                debug!(path, error = %err, "localhost node POST ok-check failed");
-                false
-            }
-        }
+        post_node_ok_with(
+            &self.client,
+            &self.node_url,
+            &self.send_key,
+            path,
+            content_type,
+            body,
+            with_send_key,
+        )
+        .await
     }
 
     async fn cached_live(&self) -> Option<Arc<Value>> {
@@ -629,7 +799,7 @@ impl RpcEngine {
         .await
     }
 
-    async fn cached_fees(&self) -> Option<Arc<Value>> {
+    async fn cached_priority_fee(&self) -> Option<Arc<Value>> {
         self.get_cached_json(&self.fees_cache, "/market/rpc/fees", FEES_CACHE_TTL, false)
             .await
     }
@@ -644,14 +814,29 @@ impl RpcEngine {
         .await
     }
 
-    async fn current_slot(&self) -> u64 {
+    /// Returns the highest known slot by taking `max(cached_node_slot, db_head_slot)`
+    /// so `getSlot` serves in `<0.05 ms` while immediately reflecting live BTAP tip advances.
+    async fn cached_slot(&self) -> Option<(u64, &'static str)> {
         let local = self.head_slot_local();
         if let Some(live) = self.cached_live().await {
-            if let Some(slot) = parse_live_slot(&live) {
-                return slot.max(local);
+            if let Some(node_slot) = parse_live_slot(&live) {
+                let best = node_slot.max(local);
+                let source = if local > node_slot {
+                    "blood-state"
+                } else {
+                    "blood-node"
+                };
+                return Some((best, source));
             }
         }
-        local
+        if local > 0 {
+            return Some((local, "blood-state"));
+        }
+        None
+    }
+
+    async fn current_slot(&self) -> u64 {
+        self.cached_slot().await.map(|(slot, _)| slot).unwrap_or(0)
     }
 
     /// Hydrates missing/stale accounts from in-process RocksDB NVMe directly into localhost Blood SVM
@@ -857,14 +1042,8 @@ impl RpcEngine {
         if let Err(msg) = validate_optional_config_arg(params, 0) {
             return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-node");
         }
-        if let Some(live) = self.cached_live().await {
-            if let Some(slot) = parse_live_slot(&live) {
-                return ok_outcome(id, json!(slot), "blood-node");
-            }
-        }
-        let local = self.head_slot_local();
-        if local > 0 {
-            return ok_outcome(id, json!(local), "blood-state");
+        if let Some((slot, source)) = self.cached_slot().await {
+            return ok_outcome(id, json!(slot), source);
         }
         err_outcome(id, ERR_SERVER_ERROR, "Live slot unavailable", "blood-node")
     }
@@ -1087,32 +1266,43 @@ impl RpcEngine {
             return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
         }
 
-        let db = Arc::clone(&self.db);
-        let lookup = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let snap_ready = db.is_snapshot_ready();
-            let acct = db.get_account(&key)?;
-            Ok::<_, anyhow::Error>((head, snap_ready, acct))
-        })
-        .await;
+        // Zero-spawn_blocking hot RAM fast-path before touching the blocking threadpool.
+        let (head, snap_ready, stored) = if let Some(cached_acct) =
+            self.db.get_account_hot_cached(&key)
+        {
+            (
+                self.head_slot_local(),
+                self.db.is_snapshot_ready(),
+                cached_acct,
+            )
+        } else {
+            let db = Arc::clone(&self.db);
+            let lookup = tokio::task::spawn_blocking(move || {
+                let head = db.indexed_slot().max(db.snapshot_slot());
+                let snap_ready = db.is_snapshot_ready();
+                let acct = db.get_account(&key)?;
+                Ok::<_, anyhow::Error>((head, snap_ready, acct))
+            })
+            .await;
 
-        let (head, snap_ready, stored) = match lookup {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
+            match lookup {
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) => {
+                    return err_outcome(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("state db error: {err}"),
+                        "blood-state",
+                    );
+                }
+                Err(err) => {
+                    return err_outcome(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("blocking task error: {err}"),
+                        "blood-state",
+                    );
+                }
             }
         };
 
@@ -1198,50 +1388,81 @@ impl RpcEngine {
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
 
-        let db = Arc::clone(&self.db);
-        let lookup = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let snap_ready = db.is_snapshot_ready();
-            let acct = db.get_account(&key)?;
-            let mut mint_decimals = HashMap::new();
-            if encoding == AccountEncoding::JsonParsed {
-                if let Some(ref a) = acct {
-                    if a.lamports > 0 {
-                        if let Some((mint_pk, _, _, _)) =
-                            parse_token_account_meta(&a.owner, &a.data)
-                        {
-                            if let Some(mint_acct) = db.get_account(&mint_pk)? {
-                                if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
-                                    mint_decimals.insert(mint_pk, dec);
+        // Zero-spawn_blocking hot RAM fast-path before touching the blocking threadpool.
+        let (head, snap_ready, mut stored, mut mint_decimals) =
+            if let Some(cached_acct) = self.db.get_account_hot_cached(&key) {
+                let head = self.head_slot_local();
+                let snap_ready = self.db.is_snapshot_ready();
+                let mut mint_decimals = HashMap::new();
+                if encoding == AccountEncoding::JsonParsed {
+                    if let Some(ref a) = cached_acct {
+                        if a.lamports > 0 {
+                            if let Some((mint_pk, _, _, _)) =
+                                parse_token_account_meta(&a.owner, &a.data)
+                            {
+                                if let Some(Some(mint_acct)) =
+                                    self.db.get_account_hot_cached(&mint_pk)
+                                {
+                                    if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
+                                        mint_decimals.insert(mint_pk, dec);
+                                    }
+                                } else {
+                                    let db_m = Arc::clone(&self.db);
+                                    if let Ok(Ok(map)) = tokio::task::spawn_blocking(move || {
+                                        db_m.get_mint_decimals_batch(&[mint_pk])
+                                    })
+                                    .await
+                                    {
+                                        mint_decimals = map;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            Ok::<_, anyhow::Error>((head, snap_ready, acct, mint_decimals))
-        })
-        .await;
+                (head, snap_ready, cached_acct, mint_decimals)
+            } else {
+                let db = Arc::clone(&self.db);
+                let lookup = tokio::task::spawn_blocking(move || {
+                    let head = db.indexed_slot().max(db.snapshot_slot());
+                    let snap_ready = db.is_snapshot_ready();
+                    let acct = db.get_account(&key)?;
+                    let mut mint_decimals = HashMap::new();
+                    if encoding == AccountEncoding::JsonParsed {
+                        if let Some(ref a) = acct {
+                            if a.lamports > 0 {
+                                if let Some((mint_pk, _, _, _)) =
+                                    parse_token_account_meta(&a.owner, &a.data)
+                                {
+                                    mint_decimals = db.get_mint_decimals_batch(&[mint_pk])?;
+                                }
+                            }
+                        }
+                    }
+                    Ok::<_, anyhow::Error>((head, snap_ready, acct, mint_decimals))
+                })
+                .await;
 
-        let (head, snap_ready, mut stored, mut mint_decimals) = match lookup {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
-        };
+                match lookup {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(err)) => {
+                        return err_outcome(
+                            id,
+                            ERR_INTERNAL_ERROR,
+                            &format!("state db error: {err}"),
+                            "blood-state",
+                        );
+                    }
+                    Err(err) => {
+                        return err_outcome(
+                            id,
+                            ERR_INTERNAL_ERROR,
+                            &format!("blocking task error: {err}"),
+                            "blood-state",
+                        );
+                    }
+                }
+            };
 
         let mut source = "blood-state";
         let mut eff_slot = head;
@@ -1265,13 +1486,20 @@ impl RpcEngine {
                                 parse_token_account_meta(&a.owner, &a.data)
                             {
                                 if !mint_decimals.contains_key(&mint_pk) {
-                                    let db_m = Arc::clone(&self.db);
-                                    if let Ok(Ok(Some(mint_acct))) =
-                                        tokio::task::spawn_blocking(move || db_m.get_account(&mint_pk))
-                                            .await
+                                    if let Some(Some(mint_acct)) =
+                                        self.db.get_account_hot_cached(&mint_pk)
                                     {
                                         if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
                                             mint_decimals.insert(mint_pk, dec);
+                                        }
+                                    } else {
+                                        let db_m = Arc::clone(&self.db);
+                                        if let Ok(Ok(map)) = tokio::task::spawn_blocking(move || {
+                                            db_m.get_mint_decimals_batch(&[mint_pk])
+                                        })
+                                        .await
+                                        {
+                                            mint_decimals.extend(map);
                                         }
                                     }
                                 }
@@ -1392,16 +1620,7 @@ impl RpcEngine {
                     }
                 }
                 if !unique_mints.is_empty() {
-                    let mint_accts = db.get_accounts_batch(&unique_mints)?;
-                    for (mint_pk, maybe_mint) in
-                        unique_mints.into_iter().zip(mint_accts.into_iter())
-                    {
-                        if let Some(m) = maybe_mint {
-                            if let Some(dec) = parse_spl_mint_decimals(&m) {
-                                mint_decimals.insert(mint_pk, dec);
-                            }
-                        }
-                    }
+                    mint_decimals = db.get_mint_decimals_batch(&unique_mints)?;
                 }
             }
             Ok::<_, anyhow::Error>((head, snap_ready, accounts, mint_decimals))
@@ -1623,8 +1842,7 @@ impl RpcEngine {
             let token_keys: Vec<[u8; 32]> = entries.iter().map(|e| e.token_account).collect();
             let token_accts = db.get_accounts_batch(&token_keys)?;
 
-            let mut mint_decimals = HashMap::new();
-            if encoding == AccountEncoding::JsonParsed {
+            let mint_decimals = if encoding == AccountEncoding::JsonParsed {
                 let mut unique_mints = Vec::new();
                 let mut seen = HashSet::new();
                 for e in &entries {
@@ -1632,15 +1850,10 @@ impl RpcEngine {
                         unique_mints.push(e.mint);
                     }
                 }
-                let mint_accts = db.get_accounts_batch(&unique_mints)?;
-                for (mint_pk, maybe_acct) in unique_mints.into_iter().zip(mint_accts.into_iter()) {
-                    if let Some(m) = maybe_acct {
-                        if let Some(dec) = parse_spl_mint_decimals(&m) {
-                            mint_decimals.insert(mint_pk, dec);
-                        }
-                    }
-                }
-            }
+                db.get_mint_decimals_batch(&unique_mints)?
+            } else {
+                HashMap::new()
+            };
 
             let mut paired = Vec::with_capacity(entries.len());
             for (entry, maybe_acct) in entries.into_iter().zip(token_accts.into_iter()) {
@@ -2415,7 +2628,7 @@ impl RpcEngine {
     async fn fetch_normalized_fees(&self, account: Option<&str>) -> Option<NormalizedSvmFees> {
         match account {
             None => {
-                let raw = self.cached_fees().await?;
+                let raw = self.cached_priority_fee().await?;
                 parse_svm_fees(&raw)
             }
             Some(addr) => {
@@ -2766,29 +2979,78 @@ impl RpcEngine {
             }
         }
 
-        // Dual-rail Jito + Blood QUIC race when `jito: true`.
-        if use_jito {
-            let (quic_ok, jito_res) = tokio::join!(
-                self.post_node_ok("/send", "application/octet-stream", wire.clone(), true),
-                self.jito.send_transaction(encoded, Some(encoding), false)
-            );
-            if let Ok(res) = jito_res {
-                let returned_sig = if decode_signature(&res.result).is_some() {
-                    res.result
-                } else {
-                    sig_b58
-                };
-                return ok_outcome(id, json!(returned_sig), "blood-jito");
+        // Dual-rail Blood Turbo race (`jito: true` OR auto-detected Jito tip account in static keys):
+        // Launch BOTH Blood Prophet QUIC (`blood-node`) and Jito Block Engine in parallel, returning on
+        // the FIRST rail ACK while letting the slower rail finish detached in the background.
+        let auto_jito_tip = tx_contains_jito_tip(&wire);
+        if use_jito || auto_jito_tip {
+            let quic_client = self.client.clone();
+            let quic_node_url = self.node_url.clone();
+            let quic_send_key = self.send_key.clone();
+            let quic_wire = wire.clone();
+            let mut quic_handle = tokio::spawn(async move {
+                post_node_ok_with(
+                    &quic_client,
+                    &quic_node_url,
+                    &quic_send_key,
+                    "/send",
+                    "application/octet-stream",
+                    quic_wire,
+                    true,
+                )
+                .await
+            });
+
+            let jito = Arc::clone(&self.jito);
+            let jito_encoded = encoded.to_string();
+            let jito_encoding: &'static str = encoding;
+            let mut jito_handle = tokio::spawn(async move {
+                jito.send_transaction(&jito_encoded, Some(jito_encoding), false)
+                    .await
+            });
+
+            tokio::select! {
+                quic_res = &mut quic_handle => {
+                    if matches!(quic_res, Ok(true)) {
+                        // First ACK from Blood QUIC; `jito_handle` stays detached in the background.
+                        return ok_outcome(id, json!(sig_b58), "blood-quic");
+                    }
+                    if let Ok(Ok(res)) = jito_handle.await {
+                        let returned_sig = if decode_signature(&res.result).is_some() {
+                            res.result
+                        } else {
+                            sig_b58
+                        };
+                        return ok_outcome(id, json!(returned_sig), "blood-jito");
+                    }
+                    return err_outcome(
+                        id,
+                        ERR_SEND_ERROR,
+                        "Transaction rejected by both Blood QUIC courier and Jito relay",
+                        "blood-quic",
+                    );
+                }
+                jito_res = &mut jito_handle => {
+                    if let Ok(Ok(res)) = jito_res {
+                        // First ACK from Jito; `quic_handle` stays detached in the background.
+                        let returned_sig = if decode_signature(&res.result).is_some() {
+                            res.result
+                        } else {
+                            sig_b58
+                        };
+                        return ok_outcome(id, json!(returned_sig), "blood-jito");
+                    }
+                    if matches!(quic_handle.await, Ok(true)) {
+                        return ok_outcome(id, json!(sig_b58), "blood-quic");
+                    }
+                    return err_outcome(
+                        id,
+                        ERR_SEND_ERROR,
+                        "Transaction rejected by both Blood QUIC courier and Jito relay",
+                        "blood-quic",
+                    );
+                }
             }
-            if quic_ok {
-                return ok_outcome(id, json!(sig_b58), "blood-quic");
-            }
-            return err_outcome(
-                id,
-                ERR_SEND_ERROR,
-                "Transaction rejected by both Blood QUIC courier and Jito relay",
-                "blood-quic",
-            );
         }
 
         // Direct single-hop localhost Blood Node QUIC courier (`POST /send`).
@@ -3715,17 +3977,11 @@ impl RpcEngine {
                     unique_mints.push(e.mint);
                 }
             }
-            let mut mint_decimals = HashMap::new();
-            if !unique_mints.is_empty() {
-                let mint_accts = db.get_accounts_batch(&unique_mints)?;
-                for (mint_pk, maybe_acct) in unique_mints.into_iter().zip(mint_accts.into_iter()) {
-                    if let Some(m) = maybe_acct {
-                        if let Some(dec) = parse_spl_mint_decimals(&m) {
-                            mint_decimals.insert(mint_pk, dec);
-                        }
-                    }
-                }
-            }
+            let mint_decimals = if !unique_mints.is_empty() {
+                db.get_mint_decimals_batch(&unique_mints)?
+            } else {
+                HashMap::new()
+            };
             Ok::<_, anyhow::Error>((entries, mint_decimals))
         });
 
@@ -3904,6 +4160,63 @@ impl RpcEngine {
             }),
             "blood-svm",
         )
+    }
+}
+
+async fn fetch_node_json_with(
+    client: &Client,
+    node_url: &str,
+    send_key: &str,
+    path: &str,
+    with_send_key: bool,
+) -> Option<Value> {
+    if node_url.is_empty() {
+        return None;
+    }
+    let url = format!("{node_url}{path}");
+    let mut req = client.get(&url);
+    if with_send_key && !send_key.is_empty() {
+        req = req.header("x-send-key", send_key);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            debug!(path, error = %err, "localhost node GET failed");
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+async fn post_node_ok_with(
+    client: &Client,
+    node_url: &str,
+    send_key: &str,
+    path: &str,
+    content_type: &str,
+    body: Vec<u8>,
+    with_send_key: bool,
+) -> bool {
+    if node_url.is_empty() {
+        return false;
+    }
+    let url = format!("{node_url}{path}");
+    let mut req = client
+        .post(&url)
+        .header("content-type", content_type)
+        .body(body);
+    if with_send_key && !send_key.is_empty() {
+        req = req.header("x-send-key", send_key);
+    }
+    match req.send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(err) => {
+            debug!(path, error = %err, "localhost node POST ok-check failed");
+            false
+        }
     }
 }
 
@@ -4132,32 +4445,65 @@ fn build_json_response(
     started: Instant,
     cache_control: &'static str,
 ) -> Response {
-    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
-    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let latency_str = format!("{latency_ms:.2}");
+    let mut payload = Vec::with_capacity(256);
+    if serde_json::to_writer(&mut payload, body).is_err() {
+        payload.clear();
+        payload.extend_from_slice(b"{}");
+    }
 
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CACHE_CONTROL, cache_control)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, GET, OPTIONS")
-        .header(
-            header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "Content-Type, solana-client",
-        )
-        .header(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            "X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms",
-        )
-        .header(HeaderName::from_static("x-blood-source"), source)
-        .header(HeaderName::from_static("x-blood-rpc-calls"), "0")
-        .header(
-            HeaderName::from_static("x-blood-latency-ms"),
-            HeaderValue::from_str(&latency_str).unwrap_or_else(|_| HeaderValue::from_static("0")),
-        )
-        .body(Body::from(payload))
-        .unwrap_or_else(|_| Response::new(Body::from("{}")))
+    // Format latency header into a 24-byte stack buffer to avoid heap `format!` allocation.
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut lat_buf = [0u8; 24];
+    let lat_len = {
+        let mut cursor = Cursor::new(&mut lat_buf[..]);
+        if write!(cursor, "{latency_ms:.2}").is_ok() {
+            cursor.position() as usize
+        } else {
+            0
+        }
+    };
+    let latency_hv = if lat_len > 0 {
+        HeaderValue::from_bytes(&lat_buf[..lat_len]).unwrap_or_else(|_| HeaderValue::from_static("0"))
+    } else {
+        HeaderValue::from_static("0")
+    };
+
+    let mut headers = HeaderMap::with_capacity(12);
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("POST, GET, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, solana-client"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-blood-source"),
+        HeaderValue::from_static(source),
+    );
+    headers.insert(
+        HeaderName::from_static("x-blood-rpc-calls"),
+        HeaderValue::from_static("0"),
+    );
+    headers.insert(HeaderName::from_static("x-blood-latency-ms"), latency_hv);
+
+    let mut resp = Response::new(Body::from(payload));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    resp
 }
 
 fn parse_ip_token(raw: &str) -> Option<IpAddr> {
@@ -5307,6 +5653,89 @@ fn extract_first_tx_signature(wire: &[u8]) -> Result<[u8; 64], &'static str> {
         return Err("Transaction must have a non-zero first signature");
     }
     Ok(sig)
+}
+
+/// Fast, zero-allocation scanner that parses a raw Solana wire transaction (Legacy or
+/// Versioned v0) and returns `true` if any static account key matches one of the 8
+/// official Jito mainnet tip accounts. Fully bounds-checked and panic-free on arbitrary input.
+fn tx_contains_jito_tip(tx_bytes: &[u8]) -> bool {
+    let Some((sig_count, sig_off)) = read_compact_u16(tx_bytes) else {
+        return false;
+    };
+    if sig_count == 0 || sig_count > 127 {
+        return false;
+    }
+    let Some(mut pos) = sig_count
+        .checked_mul(64)
+        .and_then(|n| sig_off.checked_add(n))
+    else {
+        return false;
+    };
+    let Some(&first_msg_byte) = tx_bytes.get(pos) else {
+        return false;
+    };
+    if (first_msg_byte & 0x80) != 0 {
+        // Versioned message prefix: only v0 (`0x80`) is defined in Solana.
+        if (first_msg_byte & 0x7f) != 0 {
+            return false;
+        }
+        pos = match pos.checked_add(1) {
+            Some(p) => p,
+            None => return false,
+        };
+    }
+
+    let Some(header_end) = pos.checked_add(3) else {
+        return false;
+    };
+    let Some(header) = tx_bytes.get(pos..header_end) else {
+        return false;
+    };
+    let num_req_sigs = header[0] as usize;
+    let num_ro_signed = header[1] as usize;
+    let num_ro_unsigned = header[2] as usize;
+    if num_req_sigs == 0 || num_req_sigs != sig_count || num_ro_signed >= num_req_sigs {
+        return false;
+    }
+    pos = header_end;
+
+    let Some(rest) = tx_bytes.get(pos..) else {
+        return false;
+    };
+    let Some((key_count, kc_len)) = read_compact_u16(rest) else {
+        return false;
+    };
+    if key_count == 0 {
+        return false;
+    }
+    if num_req_sigs
+        .checked_add(num_ro_unsigned)
+        .map_or(true, |min_keys| min_keys > key_count)
+    {
+        return false;
+    }
+    let Some(keys_start) = pos.checked_add(kc_len) else {
+        return false;
+    };
+    let Some(keys_end) = key_count
+        .checked_mul(32)
+        .and_then(|bytes| keys_start.checked_add(bytes))
+    else {
+        return false;
+    };
+    // Require at least the 32-byte recent blockhash following static account keys.
+    if keys_end.checked_add(32).map_or(true, |e| e > tx_bytes.len()) {
+        return false;
+    }
+    let Some(keys_slice) = tx_bytes.get(keys_start..keys_end) else {
+        return false;
+    };
+    for key in keys_slice.chunks_exact(32) {
+        if JITO_TIP_PUBKEYS.iter().any(|tip| tip.as_slice() == key) {
+            return true;
+        }
+    }
+    false
 }
 
 fn encode_binary_seed_batch(slot: u64, records: &[([u8; 32], Option<StoredAccount>)]) -> Vec<u8> {
@@ -7146,5 +7575,395 @@ mod tests {
             read_response_json(engine.handle_post(&h2, health_req).await).await;
         assert_eq!(st_lim, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(b_lim["error"]["code"], ERR_RATE_LIMITED);
+    }
+
+    fn build_tx_with_keys(versioned_v0: bool, sig_byte: u8, keys: &[[u8; 32]]) -> (Vec<u8>, String) {
+        let mut wire = Vec::new();
+        wire.push(1); // 1 signature
+        let sig = [sig_byte; 64];
+        wire.extend_from_slice(&sig);
+        if versioned_v0 {
+            wire.push(0x80); // v0 message prefix
+        }
+        // Header: 1 req sig, 0 ro signed, 1 ro unsigned
+        wire.push(1);
+        wire.push(0);
+        wire.push(1);
+        // Static account keys (compact-u16 for < 128 keys is 1 byte)
+        wire.push(keys.len() as u8);
+        for k in keys {
+            wire.extend_from_slice(k);
+        }
+        // Recent blockhash
+        wire.extend_from_slice(&[0x55u8; 32]);
+        // 0 instructions
+        wire.push(0);
+        if versioned_v0 {
+            // 0 address table lookups
+            wire.push(0);
+        }
+        (wire, encode_signature(&sig))
+    }
+
+    #[test]
+    fn tx_contains_jito_tip_legacy_v0_and_malformed_inputs() {
+        let payer = [0x99u8; 32];
+        let other = [0x44u8; 32];
+
+        // Legacy without Jito tip -> false
+        let (legacy_no_tip, _) = build_tx_with_keys(false, 0x11, &[payer, other, SYSTEM_PROGRAM_ID]);
+        assert!(!tx_contains_jito_tip(&legacy_no_tip));
+
+        // Versioned v0 without Jito tip -> false
+        let (v0_no_tip, _) = build_tx_with_keys(true, 0x12, &[payer, other, SYSTEM_PROGRAM_ID]);
+        assert!(!tx_contains_jito_tip(&v0_no_tip));
+
+        // Legacy AND Versioned v0 containing each of the 8 official Jito tip accounts -> true
+        for (idx, tip_str) in JITO_TIP_ACCOUNTS.iter().enumerate() {
+            let tip_pk = decode_pubkey(tip_str).expect("valid tip pubkey");
+            let (legacy_tip, _) =
+                build_tx_with_keys(false, (idx as u8) + 1, &[payer, tip_pk, SYSTEM_PROGRAM_ID]);
+            assert!(
+                tx_contains_jito_tip(&legacy_tip),
+                "legacy tx with tip[{idx}] must be detected"
+            );
+
+            let (v0_tip, _) =
+                build_tx_with_keys(true, (idx as u8) + 1, &[payer, SYSTEM_PROGRAM_ID, tip_pk]);
+            assert!(
+                tx_contains_jito_tip(&v0_tip),
+                "v0 tx with tip[{idx}] must be detected"
+            );
+        }
+
+        // Unsupported version v1 (`0x81`) must return false without panicking
+        let mut v1_tx = build_tx_with_keys(true, 0x22, &[payer, JITO_TIP_PUBKEYS[0], SYSTEM_PROGRAM_ID]).0;
+        v1_tx[65] = 0x81;
+        assert!(!tx_contains_jito_tip(&v1_tx));
+
+        // Malformed / truncated / garbage inputs must return false without panicking
+        assert!(!tx_contains_jito_tip(&[]));
+        assert!(!tx_contains_jito_tip(&[0]));
+        assert!(!tx_contains_jito_tip(&[1]));
+        assert!(!tx_contains_jito_tip(&[0x80, 0x00]));
+        assert!(!tx_contains_jito_tip(&[0xff, 0xff, 0xff]));
+        let (valid_v0, _) = build_tx_with_keys(true, 0x33, &[payer, JITO_TIP_PUBKEYS[3], SYSTEM_PROGRAM_ID]);
+        // Every prefix shorter than keys + recent_blockhash must safely return false
+        for trunc in 0..valid_v0.len().saturating_sub(2) {
+            // Skip prefixes that still happen to include full keys + 32-byte blockhash
+            if trunc >= 1 + 64 + 1 + 3 + 1 + 3 * 32 + 32 {
+                continue;
+            }
+            assert!(
+                !tx_contains_jito_tip(&valid_v0[..trunc]),
+                "truncated slice len {trunc} must return false"
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_engine_constructs_safely_without_tokio_runtime() {
+        // Synchronous test (no Tokio runtime): RpcEngine::new must not panic when spawning warm refresher.
+        let (engine, _db, _dir) = build_engine("http://127.0.0.1:1".to_string(), "k");
+        assert!(engine.warm_refresher.is_none());
+    }
+
+    #[tokio::test]
+    async fn swr_cache_serves_stale_immediately_and_warm_refresher_populates() {
+        let bh_version = Arc::new(AtomicUsize::new(1));
+        let bh_delay_ms = Arc::new(AtomicUsize::new(0));
+        let live_hits = Arc::new(AtomicUsize::new(0));
+
+        let v_bh = Arc::clone(&bh_version);
+        let d_bh = Arc::clone(&bh_delay_ms);
+        let c_live = Arc::clone(&live_hits);
+
+        let router = Router::new()
+            .route(
+                "/live",
+                get(move || {
+                    let c = Arc::clone(&c_live);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "slot": 400_000_100u64, "blockHeight": 380_000_100u64 }))
+                    }
+                }),
+            )
+            .route(
+                "/blockhash",
+                get(move || {
+                    let v = Arc::clone(&v_bh);
+                    let d = Arc::clone(&d_bh);
+                    async move {
+                        let delay = d.load(Ordering::SeqCst) as u64;
+                        if delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                        }
+                        let ver = v.load(Ordering::SeqCst) as u8;
+                        Json(json!({
+                            "slot": 400_000_100u64 + ver as u64,
+                            "blockhash": encode_pubkey(&[ver; 32]),
+                            "left": 150u64,
+                            "valid_until_slot": 400_000_250u64
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/epoch",
+                get(|| async {
+                    Json(json!({
+                        "slot": 400_000_100u64,
+                        "blockHeight": 380_000_100u64,
+                        "epoch": 920u64,
+                        "slotIndex": 100u64,
+                        "slotsInEpoch": 432_000u64,
+                        "anchored": true
+                    }))
+                }),
+            )
+            .route(
+                "/market/rpc/fees",
+                get(|| async {
+                    Json(json!({
+                        "slot": 400_000_100u64,
+                        "window": 1,
+                        "samples": 5,
+                        "tiers": {
+                            "min": 1000,
+                            "economy": 2000,
+                            "standard": 10000,
+                            "fast": 25000,
+                            "turbo": 50000,
+                            "ultra": 100000,
+                            "max": 200000
+                        },
+                        "recent": []
+                    }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (engine, db, _dir) = build_engine(format!("http://{addr}"), "k");
+
+        // 1. Wait ~220 ms with zero incoming RPC requests: proactive 150 ms warm refresher must populate all 4 caches.
+        tokio::time::sleep(Duration::from_millis(230)).await;
+        assert!(live_hits.load(Ordering::SeqCst) >= 1);
+        assert!(engine.live_cache.entry.read().await.is_some());
+        assert!(engine.blockhash_cache.entry.read().await.is_some());
+        assert!(engine.epoch_cache.entry.read().await.is_some());
+        assert!(engine.fees_cache.entry.read().await.is_some());
+
+        // 2. getSlot must take max(cached_node_slot, db.indexed_slot()) to reflect live BTAP tip immediately.
+        let blk = StoredBlock {
+            slot: 400_000_999,
+            blockhash: encode_pubkey(&[0x77u8; 32]),
+            parent_slot: 400_000_998,
+            block_time: 1_750_000_000,
+            tx_count: 0,
+            signatures: Vec::new(),
+        };
+        db.put_block_and_txs(&blk, &[]).unwrap();
+        let headers = HeaderMap::new();
+        let slot_req = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#);
+        let (_, _, slot_res) =
+            read_response_json(engine.handle_post(&headers, slot_req).await).await;
+        assert_eq!(slot_res["result"], 400_000_999u64);
+
+        // 3. Inject an expired-but-within-SWR (1 s old) blockhash entry while node has 250 ms delay:
+        //    `cached_blockhash()` must return the SWR value IMMEDIATELY (< 50 ms) without blocking!
+        bh_version.store(2, Ordering::SeqCst);
+        bh_delay_ms.store(250, Ordering::SeqCst);
+        {
+            let past = Instant::now() - Duration::from_secs(1);
+            let mut guard = engine.blockhash_cache.entry.write().await;
+            *guard = Some(CachedJson {
+                value: Arc::new(json!({
+                    "slot": 400_000_101u64,
+                    "blockhash": encode_pubkey(&[1u8; 32]),
+                    "left": 150u64,
+                    "valid_until_slot": 400_000_251u64
+                })),
+                fetched_at: past,
+                expires_at: past,
+            });
+        }
+        let t0 = Instant::now();
+        let swr_bh = engine.cached_blockhash().await.expect("SWR hit");
+        let swr_elapsed = t0.elapsed();
+        assert_eq!(swr_bh["blockhash"], encode_pubkey(&[1u8; 32]));
+        assert!(
+            swr_elapsed < Duration::from_millis(80),
+            "SWR hit should return immediately, took {:?}",
+            swr_elapsed
+        );
+
+        // 4. Critically stale (> 5 s) entry must await synchronous refresh and return updated version 2!
+        bh_delay_ms.store(10, Ordering::SeqCst);
+        {
+            let critical_past = Instant::now() - Duration::from_secs(6);
+            let mut guard = engine.blockhash_cache.entry.write().await;
+            *guard = Some(CachedJson {
+                value: Arc::new(json!({
+                    "slot": 400_000_101u64,
+                    "blockhash": encode_pubkey(&[1u8; 32]),
+                    "left": 150u64,
+                    "valid_until_slot": 400_000_251u64
+                })),
+                fetched_at: critical_past,
+                expires_at: critical_past,
+            });
+        }
+        let fresh_bh = engine.cached_blockhash().await.expect("critical refresh");
+        assert_eq!(fresh_bh["blockhash"], encode_pubkey(&[2u8; 32]));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_transaction_auto_tip_triggers_dual_rail_first_ack_with_background_completion() {
+        let quic_hits = Arc::new(AtomicUsize::new(0));
+        let jito_hits = Arc::new(AtomicUsize::new(0));
+        let quic_status = Arc::new(Mutex::new(StatusCode::OK));
+        let jito_delay_ms = Arc::new(AtomicUsize::new(220));
+        let jito_status = Arc::new(Mutex::new(StatusCode::OK));
+
+        // Mock Blood Node `/send`
+        let q_hits = Arc::clone(&quic_hits);
+        let q_st = Arc::clone(&quic_status);
+        let node_router = Router::new().route(
+            "/send",
+            post(move || {
+                let hits = Arc::clone(&q_hits);
+                let st = Arc::clone(&q_st);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let code = *st.lock().unwrap();
+                    (code, Json(json!({ "ok": code.is_success() })))
+                }
+            }),
+        );
+        let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = node_listener.local_addr().unwrap();
+        let node_srv = tokio::spawn(async move {
+            let _ = axum::serve(node_listener, node_router).await;
+        });
+
+        // Mock Jito Block Engine `/api/v1/transactions`
+        let j_hits = Arc::clone(&jito_hits);
+        let j_delay = Arc::clone(&jito_delay_ms);
+        let j_st = Arc::clone(&jito_status);
+        let jito_router = Router::new().route(
+            "/api/v1/transactions",
+            post(move || {
+                let hits = Arc::clone(&j_hits);
+                let delay = Arc::clone(&j_delay);
+                let st = Arc::clone(&j_st);
+                async move {
+                    let ms = delay.load(Ordering::SeqCst) as u64;
+                    if ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let code = *st.lock().unwrap();
+                    if code.is_success() {
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "jsonrpc": "2.0", "result": "jito-ack", "id": 1 })),
+                        )
+                    } else {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "jsonrpc": "2.0", "error": { "code": -32000, "message": "boom" }, "id": 1 })),
+                        )
+                    }
+                }
+            }),
+        );
+        let jito_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jito_addr = jito_listener.local_addr().unwrap();
+        let jito_srv = tokio::spawn(async move {
+            let _ = axum::serve(jito_listener, jito_router).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let jito = Arc::new(
+            JitoRelay::new(JitoConfig {
+                regions: vec![format!("http://{jito_addr}")],
+                ..JitoConfig::default()
+            })
+            .unwrap(),
+        );
+        let schedule = Arc::new(ScheduleManager::new());
+        let engine = RpcEngine::new(
+            Arc::clone(&db),
+            jito,
+            schedule,
+            format!("http://{node_addr}"),
+            String::new(),
+        );
+        let headers = HeaderMap::new();
+
+        // Build a v0 tx with a Jito tip account — do NOT pass `jito: true`!
+        let payer = [0x55u8; 32];
+        let (wire, expected_sig) =
+            build_tx_with_keys(true, 0x7A, &[payer, JITO_TIP_PUBKEYS[0], SYSTEM_PROGRAM_ID]);
+        let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&wire);
+
+        // 1. Auto-tip triggers dual-rail; fast Blood QUIC wins first-ACK in < 120 ms while slow 220 ms Jito completes detached.
+        let req = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sendTransaction",
+            "params": [&tx_b64, { "encoding": "base64", "skipPreflight": true }]
+        }))
+        .unwrap();
+        let t0 = Instant::now();
+        let (status, resp_headers, body) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req.clone())).await).await;
+        let elapsed = t0.elapsed();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp_headers.get("x-blood-source").unwrap(), "blood-quic");
+        assert_eq!(body["result"], expected_sig);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "first-ACK should not wait for 220 ms slower rail; took {:?}",
+            elapsed
+        );
+        // Verify x-blood-latency-ms stack-buffer header parses as a valid f64.
+        let lat_hdr = resp_headers
+            .get("x-blood-latency-ms")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(lat_hdr.parse::<f64>().is_ok(), "invalid latency header: {lat_hdr}");
+
+        // Wait for detached Jito rail to finish in the background.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(quic_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(jito_hits.load(Ordering::SeqCst), 1);
+
+        // 2. When Blood QUIC fails and Jito succeeds -> succeeds via `blood-jito`.
+        *quic_status.lock().unwrap() = StatusCode::INTERNAL_SERVER_ERROR;
+        jito_delay_ms.store(0, Ordering::SeqCst);
+        let (_, hdr2, body2) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req.clone())).await).await;
+        assert_eq!(hdr2.get("x-blood-source").unwrap(), "blood-jito");
+        assert_eq!(body2["result"], expected_sig);
+
+        // 3. When BOTH rails fail -> returns ERR_SEND_ERROR (-32002).
+        *jito_status.lock().unwrap() = StatusCode::INTERNAL_SERVER_ERROR;
+        let (_, _, body3) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req)).await).await;
+        assert_eq!(body3["error"]["code"], ERR_SEND_ERROR);
+
+        node_srv.abort();
+        jito_srv.abort();
     }
 }

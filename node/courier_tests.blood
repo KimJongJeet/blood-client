@@ -191,22 +191,24 @@ test "only a whole and signed transaction is taken" {
 test "a crowd of transactions waits outside" {
     let c = courier()
     for n in 0..RUSH { assert c.take(swap(n), after(0)) == .Taken }
-    assert c.take(swap(90), after(0)) == .Busy && c.take(swap(90), after(99)) == .Busy && c.take(swap(90), after(100)) == .Taken
+    let almost_one_ms = Now { ns: START.ns + PACE_NS - 1, ms: START.ms }
+    assert c.take(swap(90), after(0)) == .Busy && c.take(swap(90), almost_one_ms) == .Busy && c.take(swap(90), after(1)) == .Taken
+    // Sustained 1,000 tx/s (1 tx per 1 ms PACE_NS) never throttles with .Busy.
     let n: u64 = 100
     while c.errands.len() < ERRANDS_MAX {
-        assert c.take(swap(n), after(n * 100)) == .Taken
+        assert c.take(swap(n), after(n)) == .Taken
         n += 1
     }
-    assert c.take(swap(n), after(n * 100)) == .Full
+    assert c.take(swap(n), after(n)) == .Full
     // Those that are done make room, the oldest of them first.
-    c.read(reading_of([swap(3), swap(4)]), 2000, after(n * 100))
-    assert c.take(swap(n), after(n * 100 + 100)) == .Taken && c.errands.len() == ERRANDS_MAX && c.errands[3].fate is .Read { .. }
-    assert c.take(swap(n + 1), after(n * 100 + 200)) == .Taken && c.take(swap(n + 2), after(n * 100 + 300)) == .Full
+    c.read(reading_of([swap(3), swap(4)]), 2000, after(n))
+    assert c.take(swap(n), after(n + 1)) == .Taken && c.errands.len() == ERRANDS_MAX && c.errands[3].fate is .Read { .. }
+    assert c.take(swap(n + 1), after(n + 2)) == .Taken && c.take(swap(n + 2), after(n + 3)) == .Full
     // So does one that two leaders had and nobody put into a block. One leader may have been the wrong one.
     let (tried, once) = (c.errands[20].name.clone(), c.errands[10].name.clone())
     c.errands[20].leaders = [identity(2).key, identity(3).key]
     c.errands[10].leaders = [identity(2).key]
-    assert c.take(swap(n + 2), after(n * 100 + 400)) == .Taken && c.take(swap(n + 3), after(n * 100 + 500)) == .Full
+    assert c.take(swap(n + 2), after(n + 4)) == .Taken && c.take(swap(n + 3), after(n + 5)) == .Full
     assert !c.errands.any({ one => one.name == tried }) && c.errands.any({ one => one.name == once })
 }
 
@@ -596,9 +598,9 @@ test "proactive T..T+3 pre-warming dials ahead of any swap, keeps only upcoming 
     let _ = s2
 }
 
-test "door_forward fallback pre-warms and sends when contact.door is absent" {
+test "door_forward fallback pre-warms and sends when contact.door is absent and isolates failing companion forward" {
     let (c, around, s) = (courier(), neighbours(), street())
-    // Node 2 has only door_forward (SOCKET_TPU_FORWARDS_QUIC); node 3 has both door and door_forward.
+    // Node 2 has only door_forward (SOCKET_TPU_FORWARDS_QUIC); node 3 has both door and a mismatched door_forward.
     let i2 = around.roster.find(identity(2).key) ?? 99
     around.roster.nodes[i2].contact.door = .None
     around.roster.nodes[i2].contact.door_forward = .Some(address(2))
@@ -616,15 +618,78 @@ test "door_forward fallback pre-warms and sends when contact.door is absent" {
         ScheduledTurn { turn: 702, key: identity(6).key, stake: 100 },
     ])
     carry(mut c, around, mut s, 0, 150)
-    // Node 2 dialed via door_forward, node 3 preferred contact.door (address 3, not address 4), node 6 skipped (private).
-    assert s.calls == 2 && c.tale.prewarmed == 2 && c.upcoming_warm() == 2
-    assert c.visits.len() == 2 && s.booths[4].read.is_empty()
+    // Node 2 dialed via door_forward fallback, node 3 opened primary door and tried companion forward once
+    // (rejected under .Itself trust without redialing or shutting node 3), node 6 skipped (private).
+    assert s.calls == 3 && c.tale.prewarmed == 3 && c.upcoming_warm() == 2
+    assert c.visits.len() == 2 && c.shut.is_empty()
 
     let tx = swap(201)
     assert c.take(tx.clone(), after(150)) == .Taken
     carry(mut c, around, mut s, 150, 220)
     assert s.booths[2].parcels == [tx.clone()] && s.booths[3].parcels == [tx.clone()]
     assert c.tale.prewarm_hits == 1 && c.tale.forward_fanouts == 1
+}
+
+test "active leader lock covers full 1600ms 4-slot turn, HANDED_MAX is 10_000, and take seals outbox immediately" {
+    assert LEADS_NS == 2_000_000_000 && PACE_NS == 1_000_000 && HANDED_MAX == 10_000
+    let (c, around, s) = (courier(), neighbours(), street())
+    c.wake(after(0))
+    c.on_leader(900, identity(2).key)
+    carry(mut c, around, mut s, 0, 150)
+    assert c.visits.len() == 1 && c.visits[0].line.state == .Open && s.calls == 1
+
+    // At 1500 ms into the 4-slot leader turn (past legacy 900 ms drop-off), active leader targeting is still locked.
+    c.outbox.clear()
+    let tx = swap(401)
+    assert c.take(tx.clone(), after(1500)) == .Taken
+    // Outbound QUIC datagram is sealed immediately inside take() before any tick() runs.
+    assert !c.outbox.is_empty() && c.tale.prewarm_hits == 1
+    carry(mut c, around, mut s, 1500, 1560)
+    assert s.booths[2].parcels == [tx.clone()] && s.booths[2].whole == [true]
+    assert s.calls == 1
+
+    // Warm QUIC line stays open past 100 parcels (legacy HANDED_MAX) without teardown/re-handshake churn.
+    for _ in 0..150 {
+        let _ = c.visits[0].line.give(b"x")
+        // Mark the dummy parcel already transmitted so it does not hit Booth's test stream cap.
+        let last = c.visits[0].line.parcels.len() - 1
+        c.visits[0].line.parcels[last].left = Spans.new()
+    }
+    assert c.visits[0].line.parcels.len() == 151
+    c.tick(around.roster, after(1600))
+    assert c.visits.len() == 1 && c.visits[0].line.state == .Open && c.tale.called == 1
+}
+
+test "tpu_forwards_quic pre-warms and lands in parallel alongside primary tpu_quic without affecting Prophet 4/4" {
+    let (c, around, s) = (Courier.new([7; 32], .Door, std.bytes.of_str(WORD)), neighbours(), street())
+    // Give leader 1 both primary door (address 1) and distinct public door_forward (address 7),
+    // and pre-warm 4 upcoming leaders [1, 2, 3, 4] (Prophet 4/4 warm slots).
+    let i1 = around.roster.find(identity(1).key) ?? 99
+    around.roster.nodes[i1].contact.door = .Some(address(1))
+    around.roster.nodes[i1].contact.door_forward = .Some(address(7))
+
+    c.sync_upcoming(950, [
+        ScheduledTurn { turn: 950, key: identity(1).key, stake: 100 },
+        ScheduledTurn { turn: 951, key: identity(2).key, stake: 100 },
+        ScheduledTurn { turn: 952, key: identity(3).key, stake: 100 },
+        ScheduledTurn { turn: 953, key: identity(4).key, stake: 100 },
+    ])
+    carry(mut c, around, mut s, 0, 150)
+    // 4 primary lines + 1 companion door_forward line = 5 calls, while upcoming_warm still reports 4/4 distinct leaders!
+    assert s.calls == 5 && c.visits.len() == 5 && c.upcoming_warm() == 4
+
+    // Hand in a tx: immediately seals datagrams to BOTH primary door (1) and companion door_forward (7),
+    // plus forward fan-out to T+1 (2) and T+2 (3).
+    c.outbox.clear()
+    let tx = swap(402)
+    assert c.take(tx.clone(), after(150)) == .Taken
+    assert c.outbox.len() >= 4
+    carry(mut c, around, mut s, 150, 190)
+    assert s.booths[1].parcels == [tx.clone()] && s.booths[1].whole == [true]
+    assert s.booths[7].parcels == [tx.clone()] && s.booths[7].whole == [true]
+    assert s.booths[2].parcels == [tx.clone()] && s.booths[3].parcels == [tx.clone()]
+    assert s.booths[4].parcels.is_empty()
+    assert c.tale.prewarm_hits == 1 && c.tale.forward_fanouts == 2
 }
 
 test "prewarm_hits and forward fan-out send instantaneously to T, T+1, T+2 before recent_leaders fallback" {

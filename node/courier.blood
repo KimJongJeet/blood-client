@@ -49,6 +49,7 @@ priv struct Visit {
     turn: u64
     counted: bool
     keep_upcoming: bool
+    is_forward: bool
 }
 
 /// How the lines and the errands went so far. A stranger is somebody who answered at the leader's address with
@@ -96,8 +97,11 @@ pub struct Courier {
     priv turn_end_ns: u64
     priv fresh: bool
     priv called_in: u64
+    priv called_fwd_in: u64
     priv prewarm_skip: Vec<[u8; 32]>
     priv prewarm_skip_turn: u64
+    priv forward_skip: Vec<[u8; 32]>
+    priv forward_skip_turn: u64
     priv shut: Vec<([u8; 32], u64)>
     priv next: u64
     priv awake_until: u64
@@ -108,8 +112,8 @@ pub struct Courier {
 /// How often we look after the lines when nothing happens.
 priv const STEP_NS: u64 = 5_000_000
 
-/// Four slots, and a bit: so long at most after we learned who leads, they still do.
-priv const LEADS_NS: u64 = 900_000_000
+/// Four slots (1,600 ms on Solana) plus clock skew: keeps active leader targeting locked through the full turn.
+priv const LEADS_NS: u64 = 2_000_000_000
 
 /// Somebody who asks for a blockhash is about to hand in a transaction. We keep lines open for so long.
 priv const AWAKE_NS: u64 = 60_000_000_000
@@ -118,8 +122,9 @@ priv const AWAKE_NS: u64 = 60_000_000_000
 priv const ERRANDS_MAX: u64 = 2048
 priv const REMEMBER_NS: u64 = 300_000_000_000
 
-/// One errand in a tenth of a second, and so many more at once.
-priv const PACE_NS: u64 = 100_000_000
+/// Sustained intake rate (1,000 tx/s) plus instantaneous burst allowance (`RUSH`), protecting Ed25519 verification
+/// without artificially throttling high-frequency transaction bursts. Per-turn dedup prevents duplicate spam.
+priv const PACE_NS: u64 = 1_000_000
 priv const RUSH: u64 = 80
 
 /// Recent slot leaders remembered for multi-leader fan-out, and how many extra open warm lines receive a waiting errand.
@@ -129,9 +134,9 @@ priv const FANOUT_MAX: u64 = 2
 /// Landed transaction signatures remembered for immediate signatureSubscribe resolution.
 priv const LANDED_MAX: u64 = 4096
 
-/// Lines at the same time, and errands on one of them. A line that had more is closed and called anew.
+/// Lines at the same time, and errands on one of them before recycling the warm QUIC connection.
 priv const VISITS_MAX: u64 = 48
-priv const HANDED_MAX: u64 = 100
+priv const HANDED_MAX: u64 = 10_000
 
 /// What we take for the way there and back as long as a node did not answer a ping.
 priv const TRIP_NS: u64 = 100_000_000
@@ -179,8 +184,11 @@ pub fn Courier.new(secret: [u8; 32], trust: Trust, word: [u8]) -> Courier {
         turn_end_ns: 0
         fresh: false
         called_in: 0
+        called_fwd_in: 0
         prewarm_skip: []
         prewarm_skip_turn: 0
+        forward_skip: []
+        forward_skip_turn: 0
         shut: []
         next: 1
         awake_until: 0
@@ -216,7 +224,7 @@ pub fn Courier.take(mut c: Courier, body: [u8], now: Now) -> Intake {
     c.due_ns = 0
     let idx = c.errands.len() - 1
     let leader_vi = c.send_warm_leader(idx, now)
-    c.fan_out_errand(idx, leader_vi)
+    c.fan_out_errand(idx, leader_vi, now)
     .Taken
 }
 
@@ -431,6 +439,8 @@ pub fn Courier.sync_upcoming(mut c: Courier, cur_turn: u64, entries: Vec<Schedul
     if cur_turn != prev_turn {
         c.prewarm_skip.clear()
         c.prewarm_skip_turn = cur_turn
+        c.forward_skip.clear()
+        c.forward_skip_turn = cur_turn
     }
     if changed || (cur_turn != prev_turn && !c.upcoming.is_empty()) { c.due_ns = 0 }
 }
@@ -456,7 +466,12 @@ pub fn Courier.upcoming_warm(c: Courier) -> u64 {
 
 /// When the lines have to be looked after again.
 pub fn Courier.next_ns(c: Courier) -> u64 {
-    if !c.visits.is_empty() || !c.upcoming.is_empty() { c.due_ns } else { std.u64.MAX }
+    if !c.visits.is_empty() || !c.upcoming.is_empty() || c.tale.waiting > 0 { c.due_ns } else { std.u64.MAX }
+}
+
+/// Whether outbound QUIC datagrams are queued or an immediate courier tick was requested.
+pub fn Courier.wants_flush(c: Courier) -> bool {
+    !c.outbox.is_empty() || (c.due_ns == 0 && (!c.visits.is_empty() || !c.upcoming.is_empty() || c.tale.waiting > 0))
 }
 
 /// Takes in what a leader said.
@@ -479,13 +494,21 @@ pub fn Courier.tick(mut c: Courier, roster: Roster, now: Now) {
         if c.errands[i].fate == .Waiting && now.ns > c.errands[i].came_ns + LIFE_NS { c.give_up(i) }
     }
     if !c.errands.is_empty() && c.errands[0].fate != .Waiting && now.ns > c.errands[0].came_ns + REMEMBER_NS { let _ = c.errands.try_remove(0) }
-    for v in mut c.visits { v.keep_upcoming = false }
+    // Reap visits that ended during `on_packet` first so skip/shut state is recorded before prewarm/dial runs.
+    for v in move std.mem.take(mut c.visits) {
+        if v.line.is_over() {
+            c.finish_visit(mut v, now)
+        } else {
+            v.keep_upcoming = false
+            c.visits.push(move v)
+        }
+    }
     if !c.upcoming.is_empty() { c.prewarm_upcoming(roster, now) }
     let awake = c.is_awake(now)
     let leader_vi: Option<u64> = if awake && now.ns < c.turn_end_ns { c.visit_leader(roster, now) } else { .None }
     if awake {
         for e in 0..c.errands.len() {
-            if c.errands[e].fate == .Waiting { c.fan_out_errand(e, leader_vi) }
+            if c.errands[e].fate == .Waiting { c.fan_out_errand(e, leader_vi, now) }
         }
     }
     for v in move std.mem.take(mut c.visits) {
@@ -512,8 +535,24 @@ priv fn Courier.look_after(mut c: Courier, mut v: Visit, awake: bool, now: Now) 
     if keep_line { v.line.keep(now.ns) } else { v.line.hang_up() }
     v.line.tick(now.ns)
     v.line.speak(now.ns, mut c.outbox)
+    if v.line.is_over() { c.record_over(v, now) }
+}
+
+/// Flushes a final farewell datagram and records skip/shut telemetry for a visit that is already `.Over`.
+priv fn Courier.finish_visit(mut c: Courier, mut v: Visit, now: Now) {
+    v.line.speak(now.ns, mut c.outbox)
+    c.record_over(v, now)
+}
+
+/// Records failure/stranger/skip telemetry for a visit whose QUIC line reached `.Over`.
+priv fn Courier.record_over(mut c: Courier, v: Visit, now: Now) {
     let .Over { how } = v.line.state else { return }
     if how == .Silent { c.tale.silent += 1 }
+    if v.is_forward {
+        if how != .Done { c.note_forward_skip(v.key, later(c.upcoming_turn, c.turn)) }
+        if how == (.Refused { why: .OtherKey }) { c.tale.strangers += 1 }
+        return
+    }
     if how != .Done { c.note_prewarm_skip(v.key) }
     if how == (.Refused { why: .OtherKey }) {
         c.tale.strangers += 1
@@ -522,41 +561,80 @@ priv fn Courier.look_after(mut c: Courier, mut v: Visit, awake: bool, now: Now) 
     }
 }
 
-/// Immediately sends a newly accepted errand over an already-open warm line to the current leader
-/// (or `c.upcoming[0]` when `c.leader` is not yet observed).
+/// Immediately sends a newly accepted errand over already-open warm lines to the current leader
+/// (or `c.upcoming[0]` when `c.leader` is not yet observed), dispatching to both primary `tpu_quic`
+/// and companion `tpu_forwards_quic` in parallel and sealing outbound UDP datagrams immediately.
 priv fn Courier.send_warm_leader(mut c: Courier, e: u64, now: Now) -> Option<u64> {
     let zero: [u8; 32] = [0; 32]
-    let (target, use_turn): ([u8; 32], u64) = if c.leader != zero && c.turn > 0 && now.ns < c.turn_end_ns {
+    let (target, use_turn): ([u8; 32], u64) = if c.leader != zero && c.turn > 0 && (c.fresh || now.ns < c.turn_end_ns) {
         (c.leader, c.turn)
     } else if !c.upcoming.is_empty() {
         (c.upcoming[0], c.upcoming_turn)
     } else {
         return .None
     }
+    let primary: Option<u64> = .None
     for i in 0..c.visits.len() {
         if c.visits[i].key != target || c.visits[i].line.state != .Open { continue }
         if c.visits[i].line.parcels.len() >= HANDED_MAX { continue }
-        c.visits[i].turn = later(c.visits[i].turn, use_turn)
-        if c.leader != zero && target == c.leader && use_turn > 0 { c.errands[e].turn = use_turn }
-        let place = c.visits[i].line.give(c.errands[e].body)
-        c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: target })
-        c.tale.prewarm_hits += 1
-        return .Some(i)
+        if !c.visits[i].is_forward {
+            primary = .Some(i)
+            break
+        }
+        if primary is .None { primary = .Some(i) }
     }
-    .None
+    let .Some(pi) = primary else { return .None }
+    c.visits[pi].turn = later(c.visits[pi].turn, use_turn)
+    if c.leader != zero && target == c.leader && use_turn > 0 { c.errands[e].turn = use_turn }
+    let place = c.visits[pi].line.give(c.errands[e].body)
+    c.visits[pi].handed.push(Handed { number: c.errands[e].number, place, leader: target })
+    c.visits[pi].line.speak(now.ns, mut c.outbox)
+    c.tale.prewarm_hits += 1
+    let primary_to = c.visits[pi].line.to
+    for j in 0..c.visits.len() {
+        if j == pi || c.visits[j].key != target || c.visits[j].line.state != .Open { continue }
+        if c.visits[j].line.to == primary_to || c.visits[j].line.parcels.len() >= HANDED_MAX { continue }
+        c.visits[j].turn = later(c.visits[j].turn, use_turn)
+        let fplace = c.visits[j].line.give(c.errands[e].body)
+        c.visits[j].handed.push(Handed { number: c.errands[e].number, place: fplace, leader: target })
+        c.visits[j].line.speak(now.ns, mut c.outbox)
+        break
+    }
+    .Some(pi)
 }
 
-/// Finds an open warm visit for `key`, excluding `skip_visit` and its destination address.
+/// Finds an open warm visit for `key`, preferring primary `door` over companion `door_forward`
+/// and excluding `skip_visit` and its destination address.
 priv fn Courier.find_open_visit(c: Courier, key: [u8; 32], skip_visit: Option<u64>) -> Option<u64> {
+    let fallback: Option<u64> = .None
     for i in 0..c.visits.len() {
         if skip_visit is .Some(sv) {
             if sv == i || c.visits[i].line.to == c.visits[sv].line.to { continue }
         }
         if c.visits[i].key != key || c.visits[i].line.state != .Open { continue }
         if c.visits[i].line.parcels.len() >= HANDED_MAX { continue }
-        return .Some(i)
+        if !c.visits[i].is_forward { return .Some(i) }
+        if fallback is .None { fallback = .Some(i) }
     }
-    .None
+    fallback
+}
+
+/// Sends a copy of errand `e` over an open companion line (e.g. `tpu_forwards_quic`) for `key`
+/// at a distinct address from `primary_vi` and `skip_visit`, sealing UDP datagrams immediately.
+priv fn Courier.send_companion_open(mut c: Courier, e: u64, key: [u8; 32], primary_vi: u64, skip_visit: Option<u64>, now: Now) {
+    let primary_to = c.visits[primary_vi].line.to
+    let number = c.errands[e].number
+    for j in 0..c.visits.len() {
+        if j == primary_vi || c.visits[j].key != key || c.visits[j].line.state != .Open { continue }
+        if c.visits[j].line.to == primary_to || c.visits[j].line.parcels.len() >= HANDED_MAX { continue }
+        if skip_visit is .Some(sv) {
+            if sv == j || c.visits[j].line.to == c.visits[sv].line.to { continue }
+        }
+        let place = c.visits[j].line.give(c.errands[e].body)
+        c.visits[j].handed.push(Handed { number, place, leader: key })
+        c.visits[j].line.speak(now.ns, mut c.outbox)
+        return
+    }
 }
 
 /// Whether `number` is currently in flight to `key` on any active visit.
@@ -572,7 +650,7 @@ priv fn Courier.has_handed(c: Courier, number: u64, key: [u8; 32]) -> bool {
 /// Fans out a waiting errand to up to `FANOUT_MAX` other open warm lines:
 /// first proactively forward to upcoming leaders (`T, T+1, T+2, T+3`), then falling back to
 /// backward `recent_leaders` only if upcoming lines cannot fill all slots.
-priv fn Courier.fan_out_errand(mut c: Courier, e: u64, skip_visit: Option<u64>) {
+priv fn Courier.fan_out_errand(mut c: Courier, e: u64, skip_visit: Option<u64>, now: Now) {
     if c.errands[e].fate != .Waiting || c.visits.is_empty() || (c.upcoming.is_empty() && c.recent_leaders.is_empty()) { return }
     let fanout_turn = later(c.turn, c.upcoming_turn)
     if c.errands[e].tried_turn != fanout_turn {
@@ -589,6 +667,8 @@ priv fn Courier.fan_out_errand(mut c: Courier, e: u64, skip_visit: Option<u64>) 
         let .Some(i) = c.find_open_visit(key, skip_visit) else { continue }
         let place = c.visits[i].line.give(c.errands[e].body)
         c.visits[i].handed.push(Handed { number, place, leader: key })
+        c.visits[i].line.speak(now.ns, mut c.outbox)
+        c.send_companion_open(e, key, i, skip_visit, now)
         c.errands[e].tried.push(key)
         c.tale.forward_fanouts += 1
         c.tale.rebroadcasts += 1
@@ -602,26 +682,54 @@ priv fn Courier.fan_out_errand(mut c: Courier, e: u64, skip_visit: Option<u64>) 
         let .Some(i) = c.find_open_visit(key, skip_visit) else { continue }
         let place = c.visits[i].line.give(c.errands[e].body)
         c.visits[i].handed.push(Handed { number, place, leader: key })
+        c.visits[i].line.speak(now.ns, mut c.outbox)
+        c.send_companion_open(e, key, i, skip_visit, now)
         c.errands[e].tried.push(key)
         c.tale.rebroadcasts += 1
         sent_extra += 1
     }
 }
 
-/// Puts everything that waits on a line to the leader, once in every turn.
+/// Puts everything that waits on lines to the active leader (primary `door` and companion `door_forward`), once in every turn.
 priv fn Courier.visit_leader(mut c: Courier, roster: Roster, now: Now) -> Option<u64> {
-    let .Some(i) = c.ensure_line(c.leader, c.turn, roster, now, false) else { return .None }
+    let primary = c.ensure_line(c.leader, c.turn, roster, now, false)
+    let forward = c.ensure_forward_line(c.leader, c.turn, roster, now, false)
+    let .Some(i) = primary else {
+        let .Some(fi) = forward else { return .None }
+        c.visits[fi].turn = c.turn
+        for e in 0..c.errands.len() {
+            if c.errands[e].fate != .Waiting || c.errands[e].turn == c.turn { continue }
+            c.errands[e].turn = c.turn
+            let place = c.visits[fi].line.give(c.errands[e].body)
+            c.visits[fi].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
+        }
+        return .Some(fi)
+    }
     c.visits[i].turn = c.turn
+    let fwd_idx: Option<u64> = match forward {
+        .Some(fi) => if fi != i && c.visits[fi].line.to != c.visits[i].line.to {
+            c.visits[fi].turn = c.turn
+            .Some(fi)
+        } else {
+            .None
+        },
+        .None => .None,
+    }
     for e in 0..c.errands.len() {
         if c.errands[e].fate != .Waiting || c.errands[e].turn == c.turn { continue }
         c.errands[e].turn = c.turn
         let place = c.visits[i].line.give(c.errands[e].body)
         c.visits[i].handed.push(Handed { number: c.errands[e].number, place, leader: c.leader })
+        if fwd_idx is .Some(fi) {
+            let fplace = c.visits[fi].line.give(c.errands[e].body)
+            c.visits[fi].handed.push(Handed { number: c.errands[e].number, place: fplace, leader: c.leader })
+        }
     }
     .Some(i)
 }
 
-/// Proactively dials and keeps warm QUIC lines for the `T, T+1, T+2, T+3` upcoming leader window.
+/// Proactively dials and keeps warm QUIC lines for the `T, T+1, T+2, T+3` upcoming leader window,
+/// including distinct companion `tpu_forwards_quic` endpoints when advertised alongside `tpu_quic`.
 priv fn Courier.prewarm_upcoming(mut c: Courier, roster: Roster, now: Now) {
     for idx in 0..c.upcoming.len() {
         let key = c.upcoming[idx]
@@ -630,10 +738,14 @@ priv fn Courier.prewarm_upcoming(mut c: Courier, roster: Roster, now: Now) {
             c.visits[vi].keep_upcoming = true
             c.visits[vi].turn = later(c.visits[vi].turn, target_turn)
         }
+        if c.ensure_forward_line(key, target_turn, roster, now, true) is .Some(fvi) {
+            c.visits[fvi].keep_upcoming = true
+            c.visits[fvi].turn = later(c.visits[fvi].turn, target_turn)
+        }
     }
 }
 
-/// Resolves a node's QUIC transaction address: prefers `contact.door` (`SOCKET_DOOR`),
+/// Resolves a node's primary QUIC transaction address: prefers `contact.door` (`SOCKET_DOOR`),
 /// falling back to `contact.door_forward` (`SOCKET_DOOR_FORWARD`).
 priv fn Courier.door_of(roster: Roster, key: [u8; 32]) -> Option<(std.sys.SocketAddr, u64)> {
     let node = roster.find(key)?
@@ -644,9 +756,30 @@ priv fn Courier.door_of(roster: Roster, key: [u8; 32]) -> Option<(std.sys.Socket
     .Some((addr, roster.nodes[node].rtt_us))
 }
 
-/// Returns an existing non-over line to `key`'s door with capacity, or dials a new QUIC line.
+/// Resolves a node's distinct companion `contact.door_forward` (`SOCKET_DOOR_FORWARD`) address
+/// for parallel landing when `contact.door` is also present at a different address.
+priv fn Courier.forward_door_of(roster: Roster, key: [u8; 32]) -> Option<(std.sys.SocketAddr, u64)> {
+    let node = roster.find(key)?
+    let primary = roster.nodes[node].contact.door?
+    let fwd = roster.nodes[node].contact.door_forward?
+    if fwd == primary { return .None }
+    .Some((fwd, roster.nodes[node].rtt_us))
+}
+
+/// Returns an existing non-over primary line to `key`'s door with capacity, or dials a new QUIC line.
 priv fn Courier.ensure_line(mut c: Courier, key: [u8; 32], target_turn: u64, roster: Roster, now: Now, prewarm: bool) -> Option<u64> {
     let (door, rtt_us) = Courier.door_of(roster, key)?
+    c.ensure_line_addr(key, door, rtt_us, target_turn, now, prewarm, false)
+}
+
+/// Returns an existing non-over companion `door_forward` line for `key` with capacity, or dials one.
+priv fn Courier.ensure_forward_line(mut c: Courier, key: [u8; 32], target_turn: u64, roster: Roster, now: Now, prewarm: bool) -> Option<u64> {
+    let (fwd_door, rtt_us) = Courier.forward_door_of(roster, key)?
+    c.ensure_line_addr(key, fwd_door, rtt_us, target_turn, now, prewarm, true)
+}
+
+/// Reuses or dials a QUIC line to `door` for `key`, respecting capacity, public-address checks, and skip state.
+priv fn Courier.ensure_line_addr(mut c: Courier, key: [u8; 32], door: std.sys.SocketAddr, rtt_us: u64, target_turn: u64, now: Now, prewarm: bool, is_forward: bool) -> Option<u64> {
     for i in 0..c.visits.len() {
         if c.visits[i].line.is_over() || c.visits[i].line.to != door { continue }
         if c.trust == .Itself && c.visits[i].key != key { continue }
@@ -661,7 +794,14 @@ priv fn Courier.ensure_line(mut c: Courier, key: [u8; 32], target_turn: u64, ros
         c.visits[i].line.hang_up()
     }
     if !is_public(door) || c.is_shut_key(key, now) { return .None }
-    if prewarm {
+    if is_forward {
+        let skip_turn = if prewarm { c.upcoming_turn } else { c.turn }
+        if c.is_forward_skipped(key, skip_turn) { return .None }
+        if !prewarm {
+            if c.called_fwd_in == c.turn { return .None }
+            c.called_fwd_in = c.turn
+        }
+    } else if prewarm {
         if c.is_prewarm_skipped(key) { return .None }
     } else {
         if c.called_in == c.turn { return .None }
@@ -673,7 +813,7 @@ priv fn Courier.ensure_line(mut c: Courier, key: [u8; 32], target_turn: u64, ros
     c.next += 1
     let trip = rtt_us * 1000
     let line = Line.call(door, key, c.trust, next_secret(c.secret, "line", count), if trip == 0 { TRIP_NS } else { trip }, now.ns)
-    c.visits.push(Visit { key, line: move line, handed: [], turn: target_turn, counted: false, keep_upcoming: prewarm })
+    c.visits.push(Visit { key, line: move line, handed: [], turn: target_turn, counted: false, keep_upcoming: prewarm, is_forward })
     c.tale.called += 1
     if prewarm { c.tale.prewarmed += 1 }
     .Some(c.visits.len() - 1)
@@ -694,6 +834,20 @@ priv fn Courier.note_prewarm_skip(mut c: Courier, key: [u8; 32]) {
 /// Whether pre-warming should skip `key` for the rest of `c.upcoming_turn`.
 priv fn Courier.is_prewarm_skipped(c: Courier, key: [u8; 32]) -> bool {
     c.prewarm_skip_turn == c.upcoming_turn && c.prewarm_skip.contains(key)
+}
+
+/// Notes that a companion `door_forward` line for `key` failed in `turn` without poisoning primary `door`.
+priv fn Courier.note_forward_skip(mut c: Courier, key: [u8; 32], turn: u64) {
+    if c.forward_skip_turn != turn {
+        c.forward_skip.clear()
+        c.forward_skip_turn = turn
+    }
+    if !c.forward_skip.contains(key) { c.forward_skip.push(key) }
+}
+
+/// Whether companion `door_forward` dialing should skip `key` for the rest of `turn`.
+priv fn Courier.is_forward_skipped(c: Courier, key: [u8; 32], turn: u64) -> bool {
+    c.forward_skip_turn == turn && c.forward_skip.contains(key)
 }
 
 /// Whether a stranger answered lately where `key` should be.

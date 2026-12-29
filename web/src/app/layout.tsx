@@ -20,6 +20,10 @@ export const viewport: Viewport = { themeColor: "#050505" };
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en" className={`${headline.variable} ${text.variable} ${bytes.variable}`}>
+      <head>
+        <link rel="preconnect" href="https://rpc.bloodclient.app" crossOrigin="anonymous" />
+        <link rel="dns-prefetch" href="https://rpc.bloodclient.app" />
+      </head>
       <body className="overflow-x-clip">
         <Header />
         {children}

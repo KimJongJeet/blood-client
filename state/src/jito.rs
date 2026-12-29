@@ -1,13 +1,16 @@
 //! Native Amsterdam-first Jito Block Engine JSON-RPC relay for Blood RPC.
 //!
 //! Designed to run directly on our Amsterdam state engine host, where persistent
-//! keep-alive connections reach Jito's Amsterdam Block Engine in ~3.6 ms and
-//! Frankfurt in ~9.4 ms. Provides:
+//! HTTP/2 keep-alive connections reach Jito's Amsterdam Block Engine in ~3.6 ms,
+//! Frankfurt in ~8 ms, and London in ~10 ms. Provides:
 //! - Verified mainnet Jito tip accounts (`JITO_TIP_ACCOUNTS`) and atomic tip rotation
-//! - Latency-ordered Block Engine regions (`JITO_REGIONS`: Amsterdam -> Frankfurt ->
-//!   Mainnet -> NY -> Tokyo)
-//! - Lock-free round-robin region selection with per-region atomic cooldowns on
-//!   HTTP 429 / JSON-RPC `-32097` rate limits, HTTP 5xx, and transport failures
+//! - Strict proximity-ordered Block Engine regions (`JITO_REGIONS`: Amsterdam ->
+//!   Frankfurt -> London -> NY -> Tokyo)
+//! - Lock-free latency-priority healthy region selection (always pinning to the
+//!   nearest healthy endpoint, failing over in proximity order with per-region
+//!   atomic cooldowns on HTTP 429 / JSON-RPC `-32097`, HTTP 5xx, and transport
+//!   failures, and falling back to least-recently-failed if all are cooling down)
+//! - Persistent HTTP/2 adaptive-window keep-alive pool + periodic background warm-up
 //! - Optional `JITO_UUID` authentication via the `x-jito-auth` header
 //! - Typed helpers for `sendBundle`, `sendTransaction`, `getBundleStatuses`,
 //!   `getInflightBundleStatuses`, and `getTipAccounts`
@@ -37,12 +40,12 @@ pub const JITO_TIP_ACCOUNTS: [&str; 8] = [
     "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
 ];
 
-/// Jito mainnet Block Engine endpoints ordered by proximity from Amsterdam:
-/// Amsterdam -> Frankfurt -> Mainnet (GeoDNS) -> New York -> Tokyo.
+/// Jito mainnet Block Engine endpoints ordered strictly by network proximity from Amsterdam:
+/// Amsterdam (~3.6 ms) -> Frankfurt (~8 ms) -> London (~10 ms) -> New York (~80 ms) -> Tokyo (~240 ms).
 pub const JITO_REGIONS: [&str; 5] = [
     "https://amsterdam.mainnet.block-engine.jito.wtf",
     "https://frankfurt.mainnet.block-engine.jito.wtf",
-    "https://mainnet.block-engine.jito.wtf",
+    "https://london.mainnet.block-engine.jito.wtf",
     "https://ny.mainnet.block-engine.jito.wtf",
     "https://tokyo.mainnet.block-engine.jito.wtf",
 ];
@@ -65,9 +68,11 @@ const TRANSACTIONS_BUNDLE_ONLY_PATH: &str = "/api/v1/transactions?bundleOnly=tru
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(2);
-const DEFAULT_ERROR_COOLDOWN: Duration = Duration::from_secs(5);
+const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(20);
+const DEFAULT_ERROR_COOLDOWN: Duration = Duration::from_secs(10);
 const MAX_RETRY_AFTER_COOLDOWN: Duration = Duration::from_secs(30);
+const KEEPALIVE_WARMUP_INTERVAL: Duration = Duration::from_secs(25);
+const KEEPALIVE_WARMUP_TIMEOUT: Duration = Duration::from_secs(3);
 const JITO_RATE_LIMIT_RPC_CODE: i64 = -32097;
 
 /// Configuration for [`JitoRelay`].
@@ -267,6 +272,7 @@ struct JsonRpcEnvelope {
 struct RegionSlot {
     base_url: String,
     cooldown_until_ms: AtomicU64,
+    last_failed_ms: AtomicU64,
     requests_ok: AtomicU64,
     requests_err: AtomicU64,
     rate_limits: AtomicU64,
@@ -277,6 +283,7 @@ impl RegionSlot {
         Self {
             base_url,
             cooldown_until_ms: AtomicU64::new(0),
+            last_failed_ms: AtomicU64::new(0),
             requests_ok: AtomicU64::new(0),
             requests_err: AtomicU64::new(0),
             rate_limits: AtomicU64::new(0),
@@ -288,22 +295,39 @@ impl RegionSlot {
         self.cooldown_until_ms.fetch_max(until_ms, Ordering::AcqRel);
     }
 
+    /// Records the monotonic timestamp of the latest failure for least-recently-failed fallback ordering.
+    fn record_failure_at(&self, now_ms: u64) {
+        self.last_failed_ms.fetch_max(now_ms, Ordering::AcqRel);
+    }
+
     fn cooldown_until(&self) -> u64 {
         self.cooldown_until_ms.load(Ordering::Acquire)
     }
+
+    fn last_failed(&self) -> u64 {
+        self.last_failed_ms.load(Ordering::Acquire)
+    }
 }
 
-/// Lock-free multi-region Jito Block Engine JSON-RPC relay.
+/// Lock-free latency-priority multi-region Jito Block Engine JSON-RPC relay.
 pub struct JitoRelay {
     client: Client,
     regions: Vec<RegionSlot>,
     auth_header: Option<HeaderValue>,
-    next_region: AtomicUsize,
     next_tip: AtomicUsize,
     next_rpc_id: AtomicU64,
     epoch: Instant,
     rate_limit_cooldown: Duration,
     error_cooldown: Duration,
+    keepalive_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for JitoRelay {
+    fn drop(&mut self) {
+        if let Some(handle) = self.keepalive_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl fmt::Debug for JitoRelay {
@@ -358,29 +382,44 @@ impl JitoRelay {
             .timeout(config.request_timeout)
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(8)
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .http2_keep_alive_while_idle(true)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(16)
             .user_agent("blood-rpc-state/0.1")
             .build()
             .context("failed to build reqwest client for JitoRelay")?;
+
+        let warmup_urls: Vec<String> = regions
+            .iter()
+            .take(2)
+            .map(|r| r.base_url.clone())
+            .collect();
+        let keepalive_task = spawn_jito_keepalive(
+            client.clone(),
+            warmup_urls,
+            auth_header.clone(),
+        );
 
         info!(
             regions = regions.len(),
             primary = %regions[0].base_url,
             auth_configured = auth_header.is_some(),
-            "initialized Amsterdam-first JitoRelay"
+            keepalive_active = keepalive_task.is_some(),
+            "initialized Amsterdam-first proximity-pinned JitoRelay"
         );
 
         Ok(Self {
             client,
             regions,
             auth_header,
-            next_region: AtomicUsize::new(0),
             next_tip: AtomicUsize::new(0),
             next_rpc_id: AtomicU64::new(1),
             epoch: Instant::now(),
             rate_limit_cooldown: config.rate_limit_cooldown,
             error_cooldown: config.error_cooldown,
+            keepalive_task,
         })
     }
 
@@ -545,8 +584,8 @@ impl JitoRelay {
             .await
     }
 
-    /// Executes an arbitrary Jito Block Engine JSON-RPC call with round-robin selection,
-    /// per-region atomic cooldown, and automatic failover across regions.
+    /// Executes an arbitrary Jito Block Engine JSON-RPC call with latency-priority
+    /// proximity selection, per-region atomic cooldown, and automatic failover across regions.
     pub async fn call_raw(
         &self,
         path: &str,
@@ -783,42 +822,97 @@ impl JitoRelay {
     }
 
     fn mark_cooldown(&self, slot: &RegionSlot, cooldown: Duration) {
+        let now = self.now_ms();
+        slot.record_failure_at(now);
         let add_ms = cooldown.as_millis() as u64;
         if add_ms == 0 {
             return;
         }
-        let until = self.now_ms().saturating_add(add_ms);
+        let until = now.saturating_add(add_ms);
         slot.apply_cooldown(until);
     }
 
-    /// Builds the region attempt order for one request:
-    /// 1. All healthy (non-cooled-down) regions in round-robin order starting from the atomic cursor.
-    /// 2. Any cooled-down regions sorted by soonest expiry as a last-resort fallback.
+    /// Builds the region attempt order for one request using strict latency-priority selection:
+    /// 1. All healthy (non-cooled-down) regions in strict proximity order (Amsterdam -> Frankfurt -> London -> NY -> Tokyo).
+    /// 2. Any cooled-down regions sorted by least-recently-failed (then soonest cooldown expiry, then proximity) as last-resort fallback.
     fn select_attempt_order(&self) -> Vec<usize> {
         let len = self.regions.len();
-        let start = self.next_region.fetch_add(1, Ordering::Relaxed) % len;
         let now = self.now_ms();
 
         let mut healthy = Vec::with_capacity(len);
-        let mut cooling: Vec<(u64, usize)> = Vec::new();
+        let mut cooling: Vec<(u64, u64, usize)> = Vec::new();
 
-        for offset in 0..len {
-            let idx = (start + offset) % len;
-            let until = self.regions[idx].cooldown_until();
+        for idx in 0..len {
+            let slot = &self.regions[idx];
+            let until = slot.cooldown_until();
             if until <= now {
                 healthy.push(idx);
             } else {
-                cooling.push((until, idx));
+                cooling.push((slot.last_failed(), until, idx));
             }
         }
 
         if !cooling.is_empty() {
-            cooling.sort_by_key(|&(until, _)| until);
-            healthy.extend(cooling.into_iter().map(|(_, idx)| idx));
+            cooling.sort_unstable_by_key(|&(last_failed, until, idx)| (last_failed, until, idx));
+            healthy.extend(cooling.into_iter().map(|(_, _, idx)| idx));
         }
 
         healthy
     }
+}
+
+/// Spawns a lightweight background keep-alive warm-up task that keeps TLS + HTTP/2
+/// connections warm to the top proximity regions (Amsterdam & Frankfurt) every 25 s.
+/// Guarded with `Handle::try_current()` so synchronous callers and unit tests never panic.
+fn spawn_jito_keepalive(
+    client: Client,
+    target_regions: Vec<String>,
+    auth_header: Option<HeaderValue>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if target_regions.is_empty() {
+        return None;
+    }
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    Some(handle.spawn(async move {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTipAccounts",
+            "params": [],
+        });
+        let mut interval = tokio::time::interval(KEEPALIVE_WARMUP_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        // In unit tests, consume the immediate first tick so short-lived mock-server
+        // tests do not observe unsolicited keep-alive probes or touch external hosts.
+        #[cfg(test)]
+        interval.tick().await;
+
+        loop {
+            interval.tick().await;
+            for base_url in &target_regions {
+                let url = format!("{base_url}{BUNDLES_PATH}");
+                let mut req = client
+                    .post(&url)
+                    .timeout(KEEPALIVE_WARMUP_TIMEOUT)
+                    .header(CONTENT_TYPE, "application/json")
+                    .json(&payload);
+                if let Some(ref auth) = auth_header {
+                    req = req.header(JITO_AUTH_HEADER, auth.clone());
+                }
+                match req.send().await {
+                    Ok(resp) => {
+                        // Drain body cleanly so hyper returns the HTTP/2 stream to the idle pool.
+                        let _ = resp.bytes().await;
+                        debug!(region = %base_url, "Jito HTTP/2 keep-alive warm-up ping complete");
+                    }
+                    Err(err) => {
+                        debug!(region = %base_url, error = %err, "Jito HTTP/2 keep-alive warm-up ping failed");
+                    }
+                }
+            }
+        }
+    }))
 }
 
 fn validate_encoding(encoding: Option<&str>) -> Result<Option<&str>> {
@@ -1030,7 +1124,10 @@ mod tests {
             JITO_REGIONS[1],
             "https://frankfurt.mainnet.block-engine.jito.wtf"
         );
-        assert_eq!(JITO_REGIONS[2], "https://mainnet.block-engine.jito.wtf");
+        assert_eq!(
+            JITO_REGIONS[2],
+            "https://london.mainnet.block-engine.jito.wtf"
+        );
         assert_eq!(JITO_REGIONS[3], "https://ny.mainnet.block-engine.jito.wtf");
         assert_eq!(JITO_REGIONS[4], "https://tokyo.mainnet.block-engine.jito.wtf");
     }
@@ -1059,23 +1156,92 @@ mod tests {
     }
 
     #[test]
-    fn round_robin_and_atomic_cooldown_skip_cooled_regions() {
+    fn proximity_selection_pins_amsterdam_fails_over_to_frankfurt_and_recovers() {
         let relay = JitoRelay::new(JitoConfig::default()).expect("valid relay");
 
-        // Initial round-robin advances cursor: 0, 1, 2...
+        // When all regions are healthy, every request pins to Amsterdam (0) -> Frankfurt (1) -> London (2) -> NY (3) -> Tokyo (4).
         assert_eq!(relay.select_attempt_order(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(relay.select_attempt_order(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(relay.select_attempt_order(), vec![0, 1, 2, 3, 4]);
+
+        // Put Amsterdam (0) into cooldown -> Frankfurt (1) becomes primary.
+        let now = relay.now_ms();
+        relay.regions[0].record_failure_at(now);
+        relay.regions[0].apply_cooldown(now + 20_000);
+        assert_eq!(relay.healthy_region_count(), 4);
+        assert!(relay.region_cooldown_remaining_ms(0) > 0);
+        assert_eq!(relay.select_attempt_order(), vec![1, 2, 3, 4, 0]);
         assert_eq!(relay.select_attempt_order(), vec![1, 2, 3, 4, 0]);
 
-        // Put regions 2 and 3 into cooldown (region 3 expiring sooner than region 2).
-        let now = relay.now_ms();
-        relay.regions[2].apply_cooldown(now + 10_000);
-        relay.regions[3].apply_cooldown(now + 2_000);
+        // Also cool down Frankfurt (1) later -> London (2) becomes primary; cooled regions keep least-recently-failed order [0, 1].
+        relay.regions[1].record_failure_at(now + 50);
+        relay.regions[1].apply_cooldown(now + 10_000);
         assert_eq!(relay.healthy_region_count(), 3);
-        assert!(relay.region_cooldown_remaining_ms(2) > 0);
-        assert!(relay.region_cooldown_remaining_ms(3) > 0);
+        assert_eq!(relay.select_attempt_order(), vec![2, 3, 4, 0, 1]);
 
-        // Cursor is at 2: healthy regions [4, 0, 1] come first, then cooling sorted by soonest expiry [3, 2].
-        assert_eq!(relay.select_attempt_order(), vec![4, 0, 1, 3, 2]);
+        // Cool down remaining regions: fallback must pick least-recently-failed first.
+        relay.regions[2].record_failure_at(now + 100);
+        relay.regions[2].apply_cooldown(now + 10_000);
+        relay.regions[3].record_failure_at(now + 150);
+        relay.regions[3].apply_cooldown(now + 10_000);
+        relay.regions[4].record_failure_at(now + 200);
+        relay.regions[4].apply_cooldown(now + 10_000);
+        assert_eq!(relay.healthy_region_count(), 0);
+        assert_eq!(relay.select_attempt_order(), vec![0, 1, 2, 3, 4]);
+
+        // Once Amsterdam's cooldown expires, Amsterdam (0) immediately recovers as primary.
+        relay.regions[0]
+            .cooldown_until_ms
+            .store(0, Ordering::Release);
+        assert_eq!(relay.healthy_region_count(), 1);
+        assert_eq!(relay.region_cooldown_remaining_ms(0), 0);
+        assert_eq!(relay.select_attempt_order()[0], 0);
+    }
+
+    #[tokio::test]
+    async fn proximity_recovery_after_short_cooldown_hits_amsterdam_again() {
+        let (ams_url, ams_reqs) = spawn_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"ams-bundle","id":1}),
+            None,
+        )
+        .await;
+        let (fra_url, fra_reqs) = spawn_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"fra-bundle","id":1}),
+            None,
+        )
+        .await;
+
+        let relay = JitoRelay::new(JitoConfig {
+            regions: vec![ams_url.clone(), fra_url.clone()],
+            rate_limit_cooldown: Duration::from_millis(60),
+            error_cooldown: Duration::from_millis(60),
+            ..JitoConfig::default()
+        })
+        .expect("relay init");
+
+        // 1. Healthy: pins to primary (Amsterdam) across repeated calls without rotating to Frankfurt.
+        let r1 = relay.send_bundle(&["AQID".to_string()], Some("base64")).await.unwrap();
+        let r2 = relay.send_bundle(&["AQID".to_string()], Some("base64")).await.unwrap();
+        assert_eq!(r1.region, ams_url);
+        assert_eq!(r2.region, ams_url);
+        assert_eq!(ams_reqs.lock().await.len(), 2);
+        assert_eq!(fra_reqs.lock().await.len(), 0);
+
+        // 2. Cooldown Amsterdam -> falls back to Frankfurt.
+        relay.mark_cooldown(&relay.regions[0], Duration::from_millis(60));
+        let r3 = relay.send_bundle(&["AQID".to_string()], Some("base64")).await.unwrap();
+        assert_eq!(r3.region, fra_url);
+        assert_eq!(r3.attempts, 1);
+        assert_eq!(fra_reqs.lock().await.len(), 1);
+
+        // 3. Wait past cooldown -> Amsterdam automatically recovers as primary!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let r4 = relay.send_bundle(&["AQID".to_string()], Some("base64")).await.unwrap();
+        assert_eq!(r4.region, ams_url);
+        assert_eq!(r4.attempts, 1);
+        assert_eq!(ams_reqs.lock().await.len(), 3);
     }
 
     #[tokio::test]

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   ALL_STREAM_CHANNELS,
   buildWsSubscribe,
@@ -14,6 +17,9 @@ import {
 } from "../src/lib/stream-read.ts";
 import { MASK_KIND, ORIGIN } from "../src/lib/trade-origin.ts";
 
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const WEB_ROOT = resolve(__dirname, "..");
+
 const SIG_A = "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW";
 const SIG_B = "4sGjMW1sUnHzSxGspuhpqLDx6wiyjNtZAMdL4VZHirAnRqrDCn4ZGs1oCAktWBgee5Z1z7Q2t7M6tE5wG4qT9n1a";
 const SIG_C = "3mX9pL2vQ8rN5tY7wB4cK6jH1fD8sA2gP9eU3zM5xC7vN2bR4kW6qT8yF1hJ3dG5sL9pV2mN4cX6zB8rK1wQ7eA2";
@@ -24,12 +30,13 @@ const MINT_A = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
 const LEADER_A = "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2";
 const BLOCK_HASH = "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N";
 
-test("DEFAULT_WS_URL defaults to wss://node.bloodclient.app/ws and honors NEXT_PUBLIC_WS_URL", () => {
+test("DEFAULT_WS_URL defaults to wss://rpc.bloodclient.app/ws and honors NEXT_PUBLIC_WS_URL", () => {
   assert.equal(
     DEFAULT_WS_URL,
-    process.env.NEXT_PUBLIC_WS_URL?.trim() || "wss://node.bloodclient.app/ws",
+    process.env.NEXT_PUBLIC_WS_URL?.trim() || "wss://rpc.bloodclient.app/ws",
   );
   assert.doesNotMatch(DEFAULT_WS_URL, /fly\.dev/i);
+  assert.doesNotMatch(DEFAULT_WS_URL, /node\.bloodclient\.app/i);
 });
 
 test("parseChannels defaults to all 5 channels when omitted or empty and ignores unknown tokens", () => {
@@ -259,18 +266,30 @@ test("extractStreamEvents bounds seenIds cleanly at 1000 entries and handles mal
   assert.deepEqual(extractStreamEvents([], seen, parseChannels(null)), []);
 });
 
-test("buildWsSubscribe constructs exact Solana JSON-RPC subscription payloads", () => {
+test("buildWsSubscribe constructs exact Solana JSON-RPC subscription payloads and use-blood-stream uses blockSubscribe", () => {
   assert.equal(
     buildWsSubscribe(1, "slotSubscribe"),
     '{"jsonrpc":"2.0","id":1,"method":"slotSubscribe"}',
   );
   assert.equal(
-    buildWsSubscribe(2, "blocksSubscribe", []),
-    '{"jsonrpc":"2.0","id":2,"method":"blocksSubscribe"}',
+    buildWsSubscribe(2, "blockSubscribe", ["all"]),
+    '{"jsonrpc":"2.0","id":2,"method":"blockSubscribe","params":["all"]}',
+  );
+  assert.equal(
+    buildWsSubscribe(2, "blockSubscribe", []),
+    '{"jsonrpc":"2.0","id":2,"method":"blockSubscribe"}',
   );
   assert.equal(
     buildWsSubscribe(3, "signatureSubscribe", [SIG_A]),
     `{"jsonrpc":"2.0","id":3,"method":"signatureSubscribe","params":["${SIG_A}"]}`,
+  );
+
+  // Guard against the historical `blocksSubscribe` plural typo in use-blood-stream.ts
+  const hookSrc = readFileSync(resolve(WEB_ROOT, "src/lib/use-blood-stream.ts"), "utf8");
+  assert.ok(!hookSrc.includes("blocksSubscribe"), "use-blood-stream.ts must not contain blocksSubscribe typo");
+  assert.ok(
+    hookSrc.includes('sendSubscribe(socket, "blockSubscribe", ["all"])'),
+    'use-blood-stream.ts must send blockSubscribe with ["all"] filter matching state/src/ws.rs',
   );
 });
 
@@ -304,7 +323,66 @@ test("parseWsNotification decodes slot, block, signature notifications, acks, er
   assert.equal(slotEv.payload.root, 487260268);
   assert.match(slotEv.summary, /Slot #487,260,300/);
 
-  // blockNotification
+  // blockNotification (Solana / state/src/events.rs nested result.context.slot + result.value.block format)
+  const nestedBlockEv = parseWsNotification(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      method: "blockNotification",
+      params: {
+        subscription: 43,
+        result: {
+          context: { slot: 487260309 },
+          value: {
+            slot: 487260309,
+            block: {
+              blockhash: BLOCK_HASH,
+              previousBlockhash: "",
+              parentSlot: 487260308,
+              blockTime: 1798519300,
+              blockHeight: null,
+              transactions: [
+                { transaction: { signatures: [SIG_A] }, meta: { err: null } },
+                { transaction: { signatures: [SIG_B] }, meta: { err: null } },
+              ],
+            },
+            err: null,
+          },
+        },
+      },
+    }),
+  );
+  assert.ok(nestedBlockEv && "channel" in nestedBlockEv);
+  assert.equal(nestedBlockEv.id, "ws-blk-487260309");
+  assert.equal(nestedBlockEv.channel, "blocks");
+  assert.equal(nestedBlockEv.source, "ws");
+  assert.equal(nestedBlockEv.slot, 487260309);
+  assert.equal(nestedBlockEv.payload.parent, 487260308);
+  assert.equal(nestedBlockEv.payload.hash, BLOCK_HASH);
+  assert.equal(nestedBlockEv.payload.txs, 2);
+  assert.equal(nestedBlockEv.payload.sigs, 2);
+  assert.equal(nestedBlockEv.at, 1798519300_000);
+  assert.match(nestedBlockEv.summary, /Block #487,260,309/);
+  assert.match(nestedBlockEv.summary, /2 txs/);
+
+  // blockNotification (minimal context.slot-only frame still parses without dropping)
+  const contextOnlyBlockEv = parseWsNotification(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      method: "blockNotification",
+      params: {
+        subscription: 43,
+        result: {
+          context: { slot: 487260310 },
+          value: { err: null },
+        },
+      },
+    }),
+  );
+  assert.ok(contextOnlyBlockEv && "channel" in contextOnlyBlockEv);
+  assert.equal(contextOnlyBlockEv.id, "ws-blk-487260310");
+  assert.equal(contextOnlyBlockEv.slot, 487260310);
+
+  // blockNotification (legacy flat result.slot format)
   const blockEv = parseWsNotification(
     JSON.stringify({
       jsonrpc: "2.0",

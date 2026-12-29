@@ -198,7 +198,14 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
                 desk.welcome(listener, mut poll, watch.now())
             } else {
                 desk.serve(mut poll, event.token.raw, pages, mut l, watch.now())
+                // Immediately flush sealed QUIC tx datagrams on POST /send without waiting for the rest of the loop.
+                if !l.courier.outbox.is_empty() { deliver(courier, mut l.courier.outbox) }
             }
+        }
+        // Flush any cold-dial or QUIC handshake/tx courier work before gossip draining and block verification.
+        if l.courier.wants_flush() {
+            l.courier.tick(c.roster, watch.now())
+            deliver(courier, mut l.courier.outbox)
         }
         now = watch.now()
         let until = now.ns + HELD_NS
@@ -236,6 +243,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         l.courier.tick(c.roster, watch.now())
         deliver(courier, mut l.courier.outbox)
         desk.tell(mut l.pipe, mut poll)
+        l.tap.confirm_from_lane(l.lane, l.past)
         desk.tell_tap(mut l.tap, mut poll)
         if !desk.ws_clients.is_empty() { desk.notify_blocks(mut l, mut poll) }
     }

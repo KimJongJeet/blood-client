@@ -10,6 +10,7 @@ import {
 } from "../src/lib/blood-rpc.ts";
 import {
   BENCHMARK_CASES,
+  BENCHMARK_WARMUP_METHOD,
   DIRECT_BLOOD_RPC_ENDPOINT,
   FALLBACK_BLOOD_RPC_ENDPOINT,
   runRpcBenchmark,
@@ -21,7 +22,7 @@ const WEB_ROOT = resolve(__dirname, "..");
 const EXPECTED_DIRECT_HTTP =
   process.env.NEXT_PUBLIC_RPC_URL?.trim() || "https://rpc.bloodclient.app";
 const EXPECTED_DIRECT_WS =
-  process.env.NEXT_PUBLIC_WS_URL?.trim() || "wss://rpc.bloodclient.app";
+  process.env.NEXT_PUBLIC_WS_URL?.trim() || "wss://rpc.bloodclient.app/ws";
 
 const EU_PINNED_ROUTES = [
   "src/app/api/rpc/route.ts",
@@ -85,7 +86,7 @@ function extractUrl(input: string | URL | Request): string {
 // 1. Direct RPC Benchmark Contract & Automatic Fallback Behavior
 // ---------------------------------------------------------------------------
 
-test("rpc-benchmark.ts and blood-rpc.ts export direct https://rpc.bloodclient.app and wss://rpc.bloodclient.app endpoints", () => {
+test("rpc-benchmark.ts and blood-rpc.ts export direct https://rpc.bloodclient.app and wss://rpc.bloodclient.app/ws endpoints", () => {
   assert.equal(DIRECT_BLOOD_RPC_ENDPOINT, EXPECTED_DIRECT_HTTP);
   assert.equal(FALLBACK_BLOOD_RPC_ENDPOINT, "/api/rpc");
   assert.equal(BLOOD_DIRECT_RPC_ENDPOINT, EXPECTED_DIRECT_HTTP);
@@ -97,9 +98,23 @@ test("rpc-benchmark.ts and blood-rpc.ts export direct https://rpc.bloodclient.ap
   assert.doesNotMatch(BLOOD_WS_ENDPOINT, /fly\.dev/i);
 });
 
-test("runRpcBenchmark hits DIRECT_BLOOD_RPC_ENDPOINT directly on success with zero /api/rpc fallback calls", async () => {
+test("layout.tsx preconnects and dns-prefetches https://rpc.bloodclient.app cleanly in <head>", () => {
+  const layoutSrc = readFileSync(resolve(WEB_ROOT, "src/app/layout.tsx"), "utf8");
+  assert.ok(
+    layoutSrc.includes('<link rel="preconnect" href="https://rpc.bloodclient.app" crossOrigin="anonymous" />'),
+    "layout.tsx must preconnect to https://rpc.bloodclient.app with crossOrigin=\"anonymous\"",
+  );
+  assert.ok(
+    layoutSrc.includes('<link rel="dns-prefetch" href="https://rpc.bloodclient.app" />'),
+    "layout.tsx must dns-prefetch https://rpc.bloodclient.app",
+  );
+});
+
+test("runRpcBenchmark hits DIRECT_BLOOD_RPC_ENDPOINT directly on success with symmetric warm-up and zero /api/rpc fallback calls", async () => {
   const originalFetch = globalThis.fetch;
   const bloodUrlsCalled: string[] = [];
+  const bloodMethodsCalled: string[] = [];
+  const peerMethodsCalled: string[] = [];
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = extractUrl(input);
@@ -107,6 +122,7 @@ test("runRpcBenchmark hits DIRECT_BLOOD_RPC_ENDPOINT directly on success with ze
 
     if (url === DIRECT_BLOOD_RPC_ENDPOINT || url === FALLBACK_BLOOD_RPC_ENDPOINT) {
       bloodUrlsCalled.push(url);
+      bloodMethodsCalled.push(body.method);
       return new Response(
         JSON.stringify({ jsonrpc: "2.0", id: body.id, result: mockBloodResultFor(body.method) }),
         {
@@ -115,12 +131,13 @@ test("runRpcBenchmark hits DIRECT_BLOOD_RPC_ENDPOINT directly on success with ze
             "content-type": "application/json",
             "x-blood-source": "blood-state",
             "x-blood-rpc-calls": "0",
-            "x-blood-latency-ms": "0",
+            "x-blood-latency-ms": "0.05",
           },
         },
       );
     }
 
+    peerMethodsCalled.push(body.method);
     return new Response(
       JSON.stringify({
         jsonrpc: "2.0",
@@ -137,7 +154,10 @@ test("runRpcBenchmark hits DIRECT_BLOOD_RPC_ENDPOINT directly on success with ze
     });
 
     assert.equal(rows.length, BENCHMARK_CASES.length);
-    assert.equal(bloodUrlsCalled.length, BENCHMARK_CASES.length);
+    assert.equal(bloodUrlsCalled.length, BENCHMARK_CASES.length + 1);
+    assert.equal(bloodMethodsCalled[0], BENCHMARK_WARMUP_METHOD);
+    assert.equal(peerMethodsCalled[0], BENCHMARK_WARMUP_METHOD);
+    assert.equal(peerMethodsCalled.length, BENCHMARK_CASES.length + 1);
     assert.ok(
       bloodUrlsCalled.every((u) => u === DIRECT_BLOOD_RPC_ENDPOINT),
       `Expected every Blood request to hit ${DIRECT_BLOOD_RPC_ENDPOINT}, saw: ${bloodUrlsCalled.join(", ")}`,
@@ -148,7 +168,7 @@ test("runRpcBenchmark hits DIRECT_BLOOD_RPC_ENDPOINT directly on success with ze
           r.blood.ok &&
           r.blood.bloodRpcCalls === 0 &&
           r.blood.bloodSource === "blood-state" &&
-          r.blood.serverLatencyMs === 0,
+          r.blood.serverLatencyMs === 0.05,
       ),
     );
   } finally {
@@ -204,8 +224,8 @@ test("runRpcBenchmark falls back automatically to /api/rpc on default network fa
     assert.equal(rows.length, BENCHMARK_CASES.length);
     assert.deepEqual(
       directAttempts,
-      [BENCHMARK_CASES[0].method],
-      "Direct endpoint should only be probed once before switching to /api/rpc fallback",
+      [BENCHMARK_WARMUP_METHOD],
+      "Direct endpoint should only be probed once during warm-up before switching to /api/rpc fallback",
     );
     assert.equal(
       fallbackAttempts.length,

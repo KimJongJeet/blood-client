@@ -9,7 +9,7 @@ import { describeTradeOrigin, maskProofShort, toMaskKindCode, toOriginCode } fro
 export type StreamChannel = "blocks" | "swaps" | "spoofs" | "fundings" | "fees";
 export type StreamEventChannel = StreamChannel | "slot";
 export type StreamSource = "sse" | "ws";
-export type WsSubscribeMethod = "slotSubscribe" | "blocksSubscribe" | "signatureSubscribe";
+export type WsSubscribeMethod = "slotSubscribe" | "blockSubscribe" | "signatureSubscribe";
 
 export const ALL_STREAM_CHANNELS: readonly StreamChannel[] = [
   "blocks",
@@ -21,7 +21,7 @@ export const ALL_STREAM_CHANNELS: readonly StreamChannel[] = [
 
 export const DEFAULT_WS_URL =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_WS_URL?.trim()) ||
-  "wss://node.bloodclient.app/ws";
+  "wss://rpc.bloodclient.app/ws";
 export const LOCAL_WS_URL = "ws://127.0.0.1:4790/ws";
 
 const CHANNEL_SET = new Set<string>(ALL_STREAM_CHANNELS);
@@ -821,17 +821,32 @@ export function parseWsNotification(raw: string): WsParsedMessage {
   }
 
   if (msg.method === "blockNotification") {
-    const slot = positiveInt(result.slot);
+    const context = record(result.context);
+    const value = record(result.value);
+    const block = record(value.block);
+    const slot = positiveInt(context.slot ?? value.slot ?? result.slot);
     if (slot === null) return null;
-    const parent = positiveInt(result.parent ?? result.parentSlot);
-    const leader = isAddress(result.leader) ? result.leader : cleanText(result.leader, 64);
-    const txs = nonNegIntOrNull(result.txs ?? result.txCount);
-    const shreds = nonNegIntOrNull(result.shreds);
-    const sigs = nonNegIntOrNull(result.sigs ?? result.signatures);
+    const parent = positiveInt(
+      result.parent ?? result.parentSlot ?? block.parentSlot ?? block.parent,
+    );
+    const leader = isAddress(result.leader)
+      ? result.leader
+      : cleanText(result.leader ?? block.leader, 64);
+    const blockTxs = Array.isArray(block.transactions) ? block.transactions : null;
+    const txs = nonNegIntOrNull(
+      result.txs ?? result.txCount ?? value.txCount ?? (blockTxs !== null ? blockTxs.length : null),
+    );
+    const shreds = nonNegIntOrNull(result.shreds ?? value.shreds);
+    const sigs = nonNegIntOrNull(
+      result.sigs ?? result.signatures ?? (blockTxs !== null ? blockTxs.length : null),
+    );
     const verifyMs = nonNegNum(result.verifyMs ?? result.verify_ms, 600_000);
-    const rawHash = cleanText(result.hash ?? result.blockhash, 64);
+    const rawHash = cleanText(
+      result.hash ?? result.blockhash ?? block.blockhash ?? block.hash,
+      64,
+    );
     const hash = rawHash === SYSTEM_PROGRAM ? null : rawHash;
-    const at = toUnixMs(result.at) ?? Date.now();
+    const at = toUnixMs(result.at ?? block.blockTime ?? value.blockTime) ?? Date.now();
 
     const parts: string[] = [`Block #${count(slot)}`];
     if (txs !== null) parts.push(`${count(txs)} txs`);

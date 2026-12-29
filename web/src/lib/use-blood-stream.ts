@@ -11,6 +11,7 @@ import {
   type StreamChannel,
   type StreamEvent,
   type StreamFees,
+  type WsSubscribeMethod,
 } from "./stream-read";
 
 export type { StreamChannel, StreamEvent, StreamFees };
@@ -75,7 +76,7 @@ function isStreamEvent(value: unknown): value is StreamEvent {
 
 /**
  * Live Blood Client push hook supporting both Server-Sent Events (`/api/stream`)
- * and direct native Blood Node WebSocket (`slotSubscribe` + `blocksSubscribe` + `signatureSubscribe`).
+ * and direct native Blood Node WebSocket (`slotSubscribe` + `blockSubscribe` + `signatureSubscribe`).
  */
 export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamResult {
   const mode: StreamMode = options?.mode ?? "sse";
@@ -248,11 +249,11 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
       };
     }
 
-    // Native Blood Node WebSocket mode (`slotSubscribe` + `blocksSubscribe` + `signatureSubscribe`).
+    // Native Blood Node WebSocket mode (`slotSubscribe` + `blockSubscribe` + `signatureSubscribe`).
     const targetWsUrl = resolveWsUrl(explicitWsUrl);
     let socket: WebSocket | null = null;
 
-    const sendSubscribe = (ws: WebSocket, method: "slotSubscribe" | "blocksSubscribe" | "signatureSubscribe", params?: unknown[]) => {
+    const sendSubscribe = (ws: WebSocket, method: WsSubscribeMethod, params?: unknown[]) => {
       const id = nextRpcIdRef.current++;
       if (method === "signatureSubscribe" && typeof params?.[0] === "string") {
         sigByRpcIdRef.current.set(id, params[0]);
@@ -284,7 +285,7 @@ export function useBloodStream(options?: UseBloodStreamOptions): UseBloodStreamR
         sigBySubIdRef.current.clear();
         setStatus("live");
         sendSubscribe(socket, "slotSubscribe");
-        sendSubscribe(socket, "blocksSubscribe");
+        sendSubscribe(socket, "blockSubscribe", ["all"]);
         for (const sig of pendingSigsRef.current) {
           sendSubscribe(socket, "signatureSubscribe", [sig]);
         }

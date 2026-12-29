@@ -6,10 +6,14 @@ import { fileURLToPath } from "node:url";
 import { type Candle, mergeCandleSeries } from "../src/lib/candles.ts";
 import {
   BENCHMARK_CASES,
+  BENCHMARK_WARMUP_METHOD,
+  type BenchmarkPartialRow,
   type BenchmarkRowResult,
+  type BenchmarkSide,
   COMPETITOR_PRESETS,
   computeBenchmarkSummary,
   formatBenchmarkProof,
+  parseHeaderFloat,
   runRpcBenchmark,
   validateCustomRpcUrl,
 } from "../src/lib/rpc-benchmark.ts";
@@ -304,13 +308,25 @@ test("computeBenchmarkSummary accurately aggregates latency, successes, RPC call
   assert.deepEqual(summary, {
     bloodAvgMs: 15,
     competitorAvgMs: 125,
+    peerAvgMs: 125,
+    bloodSharedAvgMs: 15,
+    peerSharedAvgMs: 125,
+    bloodAllAvgMs: 15,
+    peerAllAvgMs: 125,
     bloodSuccesses: 6,
     competitorSuccesses: 6,
+    bloodOkCount: 6,
+    peerOkCount: 6,
+    sharedCount: 6,
+    totalCount: 6,
     bloodTotalExternalRpcCalls: 0,
     avgSpeedup: 8.3,
+    speedupRatio: 8.33,
+    deltaMs: 110,
+    winner: "blood",
   });
 
-  // 2. Partial competitor 429 rate-limit failures: only successful competitor rows count in avg
+  // 2. Partial competitor 429 rate-limit failures: only shared rows count in fair comparison
   const partial429: BenchmarkRowResult[] = [
     makeRow({ id: "getSlot", bloodMs: 10, compOk: true, compMs: 100, bloodRpcCalls: 0 }),
     makeRow({ id: "getLatestBlockhash", bloodMs: 20, compOk: true, compMs: 200, bloodRpcCalls: 0 }),
@@ -322,8 +338,15 @@ test("computeBenchmarkSummary accurately aggregates latency, successes, RPC call
   assert.equal(partialSummary.competitorAvgMs, 150);
   assert.equal(partialSummary.bloodSuccesses, 4);
   assert.equal(partialSummary.competitorSuccesses, 2);
+  assert.equal(partialSummary.bloodOkCount, 4);
+  assert.equal(partialSummary.peerOkCount, 2);
+  assert.equal(partialSummary.sharedCount, 2);
+  assert.equal(partialSummary.totalCount, 4);
   assert.equal(partialSummary.bloodTotalExternalRpcCalls, 1);
   assert.equal(partialSummary.avgSpeedup, 10);
+  assert.equal(partialSummary.speedupRatio, 10);
+  assert.equal(partialSummary.deltaMs, 135);
+  assert.equal(partialSummary.winner, "blood");
 
   // 3. All competitor calls fail with 429 (0 successes) -> no NaN or divide-by-zero
   const allComp429: BenchmarkRowResult[] = [
@@ -332,31 +355,126 @@ test("computeBenchmarkSummary accurately aggregates latency, successes, RPC call
   ];
   const compDown = computeBenchmarkSummary(allComp429);
   assert.equal(compDown.bloodAvgMs, 12);
+  assert.equal(compDown.bloodSharedAvgMs, null);
   assert.equal(compDown.competitorAvgMs, null);
   assert.equal(compDown.bloodSuccesses, 2);
   assert.equal(compDown.competitorSuccesses, 0);
+  assert.equal(compDown.sharedCount, 0);
   assert.equal(compDown.bloodTotalExternalRpcCalls, 0);
   assert.equal(compDown.avgSpeedup, null);
+  assert.equal(compDown.speedupRatio, null);
+  assert.equal(compDown.deltaMs, null);
+  assert.equal(compDown.winner, null);
 
   // 4. All Blood calls fail, zero-ms Blood edge case, and empty rows -> never NaN/Infinity
   const bloodZero = computeBenchmarkSummary([makeRow({ bloodMs: 0, compMs: 80 })]);
   assert.equal(bloodZero.bloodAvgMs, 0);
   assert.equal(bloodZero.avgSpeedup, null);
+  assert.equal(bloodZero.speedupRatio, null);
+  assert.equal(bloodZero.winner, null);
 
   const bloodDown = computeBenchmarkSummary([makeRow({ bloodOk: false, bloodMs: 50, compOk: true, compMs: 80 })]);
   assert.equal(bloodDown.bloodAvgMs, null);
   assert.equal(bloodDown.bloodSuccesses, 0);
+  assert.equal(bloodDown.sharedCount, 0);
   assert.equal(bloodDown.avgSpeedup, null);
+  assert.equal(bloodDown.winner, null);
 
   const emptySummary = computeBenchmarkSummary([]);
   assert.deepEqual(emptySummary, {
     bloodAvgMs: null,
     competitorAvgMs: null,
+    peerAvgMs: null,
+    bloodSharedAvgMs: null,
+    peerSharedAvgMs: null,
+    bloodAllAvgMs: null,
+    peerAllAvgMs: null,
     bloodSuccesses: 0,
     competitorSuccesses: 0,
+    bloodOkCount: 0,
+    peerOkCount: 0,
+    sharedCount: 0,
+    totalCount: 0,
     bloodTotalExternalRpcCalls: 0,
     avgSpeedup: null,
+    speedupRatio: null,
+    deltaMs: null,
+    winner: null,
   });
+});
+
+test("computeBenchmarkSummary regression: strictly compares shared rows when peer fails heavy whale call (Blood 6/6 vs Peer 5/6)", () => {
+  // Blood succeeds on all 6 calls (5 light calls avg 62ms + 1 heavy 500-acct whale call at 150ms => all-6 avg 77ms).
+  // Peer succeeds on only the 5 light calls (avg 78ms) and returns 403 Blocked after 3,067ms on the whale call.
+  // Unfair disjoint averaging would compare Blood 77ms (6 rows) vs Peer 78ms (5 rows).
+  // Fair shared-row averaging MUST compare strictly on the 5 shared rows (62ms vs 78ms => 1.26x faster).
+  const rows: BenchmarkRowResult[] = [
+    makeRow({ id: "getSlot", bloodMs: 60, compMs: 75, bloodRpcCalls: 0 }),
+    makeRow({ id: "getLatestBlockhash", bloodMs: 62, compMs: 78, bloodRpcCalls: 0 }),
+    makeRow({ id: "getBalance", bloodMs: 64, compMs: 80, bloodRpcCalls: 0 }),
+    makeRow({
+      id: "getTokenAccountsByOwner",
+      bloodOk: true,
+      bloodMs: 150,
+      compOk: false,
+      compMs: 3067,
+      compStatus: 403,
+      compError: "403 Blocked / Key Required",
+      bloodRpcCalls: 0,
+    }),
+    makeRow({ id: "getPriorityFeeEstimate", bloodMs: 60, compMs: 75, bloodRpcCalls: 0 }),
+    makeRow({ id: "getAccountInfo", bloodMs: 64, compMs: 82, bloodRpcCalls: 0 }),
+  ];
+
+  const summary = computeBenchmarkSummary(rows);
+  assert.equal(summary.totalCount, 6);
+  assert.equal(summary.bloodOkCount, 6);
+  assert.equal(summary.peerOkCount, 5);
+  assert.equal(summary.sharedCount, 5);
+  assert.equal(summary.bloodSharedAvgMs, 62);
+  assert.equal(summary.peerSharedAvgMs, 78);
+  assert.equal(summary.bloodAvgMs, 62);
+  assert.equal(summary.competitorAvgMs, 78);
+  assert.equal(summary.peerAvgMs, 78);
+  assert.equal(summary.bloodAllAvgMs, 77);
+  assert.equal(summary.peerAllAvgMs, 78);
+  assert.equal(summary.deltaMs, 16);
+  assert.equal(summary.speedupRatio, 1.26);
+  assert.equal(summary.avgSpeedup, 1.3);
+  assert.equal(summary.winner, "blood");
+
+  // Completely disjoint successes (0 shared rows) must NEVER produce a bogus speedup ratio or winner.
+  const disjointRows: BenchmarkRowResult[] = [
+    makeRow({ id: "getSlot", bloodOk: true, bloodMs: 50, compOk: false, compMs: 500, compStatus: 403 }),
+    makeRow({ id: "getBalance", bloodOk: false, bloodMs: 500, compOk: true, compMs: 90 }),
+  ];
+  const disjoint = computeBenchmarkSummary(disjointRows);
+  assert.equal(disjoint.sharedCount, 0);
+  assert.equal(disjoint.bloodSharedAvgMs, null);
+  assert.equal(disjoint.peerSharedAvgMs, null);
+  assert.equal(disjoint.speedupRatio, null);
+  assert.equal(disjoint.avgSpeedup, null);
+  assert.equal(disjoint.deltaMs, null);
+  assert.equal(disjoint.winner, null);
+});
+
+test("parseHeaderFloat preserves sub-millisecond x-blood-latency-ms precision without truncating <0.5 to 0", () => {
+  const h = (val: string) => new Headers({ "x-blood-latency-ms": val });
+
+  assert.equal(parseHeaderFloat(h("0.05"), "x-blood-latency-ms"), 0.05);
+  assert.equal(parseHeaderFloat(h("0.31"), "x-blood-latency-ms"), 0.31);
+  assert.equal(parseHeaderFloat(h("0.316"), "x-blood-latency-ms"), 0.32);
+  assert.equal(parseHeaderFloat(h("11.8"), "x-blood-latency-ms"), 11.8);
+  assert.equal(parseHeaderFloat(h("2"), "x-blood-latency-ms"), 2);
+  assert.equal(parseHeaderFloat(h("0"), "x-blood-latency-ms"), 0);
+  assert.equal(parseHeaderFloat(h("  0.05  "), "x-blood-latency-ms"), 0.05);
+
+  assert.equal(parseHeaderFloat(h("-1.5"), "x-blood-latency-ms"), null);
+  assert.equal(parseHeaderFloat(h("NaN"), "x-blood-latency-ms"), null);
+  assert.equal(parseHeaderFloat(h("Infinity"), "x-blood-latency-ms"), null);
+  assert.equal(parseHeaderFloat(h(""), "x-blood-latency-ms"), null);
+  assert.equal(parseHeaderFloat(new Headers(), "x-blood-latency-ms"), null);
+  assert.equal(parseHeaderFloat(undefined, "x-blood-latency-ms"), null);
 });
 
 test("formatBenchmarkProof formats methods, 0 RPC, speedup, bloodclient.app/rpc, zero emojis, and strips secrets", () => {
@@ -417,16 +535,22 @@ test("formatBenchmarkProof formats methods, 0 RPC, speedup, bloodclient.app/rpc,
   assert.doesNotMatch(emptyProof, /\p{Extended_Pictographic}/u);
 });
 
-test("runRpcBenchmark runs all 6 cases, parses Blood headers, and handles competitor 429 cleanly", async () => {
+test("runRpcBenchmark runs symmetric warm-up, streams onSide progressively before slow peer resolves, parses sub-ms latency, and handles competitor 429 cleanly", async () => {
   const originalFetch = globalThis.fetch;
   const seenRows: number[] = [];
+  const phases: string[] = [];
+  const bloodMethods: string[] = [];
+  const peerMethods: string[] = [];
+  const timeline: Array<{ event: string; method: string; side?: BenchmarkSide; peerDone?: boolean }> = [];
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const body = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string };
 
     if (url === "https://rpc.bloodclient.app" || url === "/api/rpc") {
+      bloodMethods.push(body.method);
       const resultByMethod: Record<string, unknown> = {
+        getHealth: "ok",
         getSlot: 350_000_000,
         getLatestBlockhash: { value: { blockhash: "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N" } },
         getBalance: { value: 2_500_000_000 },
@@ -442,13 +566,16 @@ test("runRpcBenchmark runs all 6 cases, parses Blood headers, and handles compet
             "content-type": "application/json",
             "x-blood-source": "blood-state",
             "x-blood-rpc-calls": "0",
-            "x-blood-latency-ms": "2",
+            "x-blood-latency-ms": body.method === "getSlot" ? "0.05" : "11.8",
           },
         },
       );
     }
 
+    peerMethods.push(body.method);
     if (body.method === "getTokenAccountsByOwner") {
+      // Simulate slow 403/429 peer response so Blood must stream its side well before peer finishes
+      await new Promise((r) => setTimeout(r, 60));
       return new Response("Too Many Requests", { status: 429 });
     }
 
@@ -456,7 +583,7 @@ test("runRpcBenchmark runs all 6 cases, parses Blood headers, and handles compet
       JSON.stringify({
         jsonrpc: "2.0",
         id: body.id,
-        result: body.method === "getSlot" ? 350_000_000 : { value: 100 },
+        result: body.method === "getHealth" ? "ok" : body.method === "getSlot" ? 350_000_000 : { value: 100 },
       }),
       { status: 200, headers: { "content-type": "application/json" } },
     );
@@ -465,14 +592,47 @@ test("runRpcBenchmark runs all 6 cases, parses Blood headers, and handles compet
   try {
     const rows = await runRpcBenchmark({
       competitorUrl: "https://rpc.example.com/v1",
-      onRow: (_row, index) => seenRows.push(index),
+      onPhase: (phase) => phases.push(phase),
+      onSide: (side, _result, partialRow: BenchmarkPartialRow) => {
+        if (partialRow.method === "getTokenAccountsByOwner") {
+          timeline.push({
+            event: "onSide",
+            method: partialRow.method,
+            side,
+            peerDone: partialRow.competitor !== null,
+          });
+        }
+      },
+      onRow: (row, index) => {
+        seenRows.push(index);
+        if (row.method === "getTokenAccountsByOwner") {
+          timeline.push({ event: "onRow", method: row.method });
+        }
+      },
     });
+
+    assert.deepEqual(phases, ["warmup", "racing"]);
+    assert.equal(bloodMethods[0], BENCHMARK_WARMUP_METHOD, "Blood must receive 1 symmetric warm-up ping first");
+    assert.equal(peerMethods[0], BENCHMARK_WARMUP_METHOD, "Peer must receive 1 symmetric warm-up ping first");
+    assert.equal(bloodMethods.length, 7);
+    assert.equal(peerMethods.length, 7);
+
+    // Blood MUST emit onSide BEFORE slow peer resolves on getTokenAccountsByOwner
+    assert.deepEqual(timeline, [
+      { event: "onSide", method: "getTokenAccountsByOwner", side: "blood", peerDone: false },
+      { event: "onSide", method: "getTokenAccountsByOwner", side: "competitor", peerDone: true },
+      { event: "onRow", method: "getTokenAccountsByOwner" },
+    ]);
 
     assert.equal(rows.length, 6);
     assert.deepEqual(seenRows, [0, 1, 2, 3, 4, 5]);
     assert.ok(rows.every((r) => r.blood.ok && r.blood.bloodRpcCalls === 0 && r.blood.bloodSource === "blood-state"));
 
+    // Verify sub-ms x-blood-latency-ms precision is preserved
+    const slotRow = rows.find((r) => r.method === "getSlot")!;
+    assert.equal(slotRow.blood.serverLatencyMs, 0.05);
     const tokenRow = rows.find((r) => r.method === "getTokenAccountsByOwner")!;
+    assert.equal(tokenRow.blood.serverLatencyMs, 11.8);
     assert.equal(tokenRow.competitor.ok, false);
     assert.equal(tokenRow.competitor.httpStatus, 429);
     assert.equal(tokenRow.speedup, null);
@@ -480,6 +640,7 @@ test("runRpcBenchmark runs all 6 cases, parses Blood headers, and handles compet
     const summary = computeBenchmarkSummary(rows);
     assert.equal(summary.bloodSuccesses, 6);
     assert.equal(summary.competitorSuccesses, 5);
+    assert.equal(summary.sharedCount, 5);
     assert.equal(summary.bloodTotalExternalRpcCalls, 0);
   } finally {
     globalThis.fetch = originalFetch;

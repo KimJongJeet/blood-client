@@ -191,25 +191,34 @@ priv fn rpc_post_request(path: str, extra_head: str, body: [u8]) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Returns the file descriptor of the newly accepted caller that has not yet sent a pipe question.
+/// Returns the file descriptor of the newly accepted caller that has not yet served a request or sent a pipe question.
 priv fn pending_caller_fd(desk: Desk) -> i32 {
     for fd in desk.callers.keys() {
-        if desk.callers.get_view(fd) is .Some(c) && c.question == 0 { return fd }
+        if desk.callers.get_view(fd) is .Some(c) && c.question == 0 && c.requests == 0 && !c.idle { return fd }
     }
     -1
 }
 
 /// Sends one HTTP request to `addr`, serves it on `desk`, and returns the raw HTTP response.
+/// Simulates kernel EOF cleanup when the test peer closes so keep-alive sockets do not linger across test steps.
 priv fn rpc_roundtrip_immediate(addr: std.sys.SocketAddr, listener: std.os.Fd, mut desk: Desk, mut poll: std.sys.Poller, pages: Pages, mut l: Ledger, req: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let peer = std.sys.Net.connect(addr, .None)?
-    defer std.sys.Net.close_quiet(move peer)
-    desk.welcome(listener, mut poll, after(100))
-    let fd = pending_caller_fd(desk)
-    let token = fd.to_u64() + FIRST_CALLER
-    std.sys.Net.send(peer, req)?
-    std.sys.Net.set_nonblocking(peer, true)?
-    desk.serve(mut poll, token, pages, mut l, after(110))
-    recv_available(peer)
+    let fd: i32 = -1
+    let resp: Vec<u8> = []
+    {
+        let peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        desk.welcome(listener, mut poll, after(100))
+        fd = pending_caller_fd(desk)
+        let token = fd.to_u64() + FIRST_CALLER
+        std.sys.Net.send(peer, req)?
+        std.sys.Net.set_nonblocking(peer, true)?
+        desk.serve(mut poll, token, pages, mut l, after(110))
+        resp = recv_available(peer)
+    }
+    if fd >= 0 && desk.callers.contains(fd) {
+        desk.serve(mut poll, fd.to_u64() + FIRST_CALLER, pages, mut l, after(115))
+    }
+    resp
 }
 
 test "Desk forwards POST /market/rpc/* over pipe frame type 3 and enforces auth and limits" {
@@ -232,7 +241,7 @@ test "Desk forwards POST /market/rpc/* over pipe frame type 3 and enforces auth 
         let pipe_peer = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move pipe_peer)
         desk.welcome(listener, mut poll, after(200))
-        let pipe_fd = desk.callers.keys()[0]
+        let pipe_fd = pending_caller_fd(desk)
         let pipe_token = pipe_fd.to_u64() + FIRST_CALLER
         std.sys.Net.send(pipe_peer, std.bytes.of_str("GET /pipe HTTP/1.1\r\n${right}\r\n"))?
         std.sys.Net.set_nonblocking(pipe_peer, true)?
@@ -266,7 +275,7 @@ test "Desk forwards POST /market/rpc/* over pipe frame type 3 and enforces auth 
         let client = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move client)
         desk.welcome(listener, mut poll, after(300))
-        let client_fd = desk.callers.keys()[0]
+        let client_fd = pending_caller_fd(desk)
         let client_token = client_fd.to_u64() + FIRST_CALLER
         let req = rpc_post_request("/market/rpc/simulate?inner=1", "", big_body)
         std.sys.Net.send(client, req)?
@@ -299,7 +308,7 @@ test "Desk forwards POST /market/rpc/* over pipe frame type 3 and enforces auth 
         let seed_client = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move seed_client)
         desk.welcome(listener, mut poll, after(400))
-        let seed_fd = desk.callers.keys()[0]
+        let seed_fd = pending_caller_fd(desk)
         std.sys.Net.send(seed_client, rpc_post_request("/market/rpc/seed", right, b"\xde\xad\xbe\xef"))?
         desk.serve(mut poll, seed_fd.to_u64() + FIRST_CALLER, pages, mut l, after(410))
         desk.tell(mut l.pipe, mut poll)
@@ -473,6 +482,121 @@ test "Desk accepts POST /market/rpc/simulate-bundle and ?inner=1 into pipe frame
             let http_resp = recv_available(client)
             assert http_resp.view_of().starts_with(b"HTTP/1.1 200 OK\r\n")
             assert http_body(http_resp.view_of()).eq(reply_json)
+        }
+    }
+}
+
+test "Desk supports non-blocking HTTP/1.1 keep-alive with 5s idle timeout, 100-req cap, and framing guards" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(1, 50093, courier())
+        let pages = Pages { live: b"{\"ok\":true}".to_vec(), nodes: b"{\"nodes\":[]}".to_vec(), coins: b"[]".to_vec() }
+        let right = "X-Send-Key: $WORD\r\n"
+
+        // Connect the pipe peer so we can test keep-alive across both direct and async /pipe RPC calls.
+        let pipe_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move pipe_peer)
+        desk.welcome(listener, mut poll, after(0))
+        let pipe_fd = pending_caller_fd(desk)
+        let pipe_token = pipe_fd.to_u64() + FIRST_CALLER
+        std.sys.Net.send(pipe_peer, std.bytes.of_str("GET /pipe HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(pipe_peer, true)?
+        desk.serve(mut poll, pipe_token, pages, mut l, after(5))
+        desk.tell(mut l.pipe, mut poll)
+        let _ = recv_available(pipe_peer)
+
+        // 1. Single TCP socket reuses connection across GET /live, POST /send, async POST /market/rpc/simulate, and pipelined GETs.
+        let ka_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move ka_peer)
+        desk.welcome(listener, mut poll, after(100))
+        let ka_fd = pending_caller_fd(desk)
+        let ka_token = ka_fd.to_u64() + FIRST_CALLER
+        std.sys.Net.set_nonblocking(ka_peer, true)?
+
+        // Request 1: GET /live -> keep-alive stays open in desk.callers.
+        std.sys.Net.send(ka_peer, b"GET /live HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n")?
+        desk.serve(mut poll, ka_token, pages, mut l, after(110))
+        let r1 = recv_available(ka_peer).into_str()?
+        assert r1.starts_with("HTTP/1.1 200 OK\r\n") && r1.contains("Connection: keep-alive\r\n") && r1.contains("Keep-Alive: timeout=5, max=100\r\n")
+        assert desk.callers.contains(ka_fd)
+
+        // Request 2 on SAME socket: POST /send -> keep-alive stays open.
+        let tx = swap(701)
+        std.sys.Net.send(ka_peer, hands_in(right, tx))?
+        desk.serve(mut poll, ka_token, pages, mut l, after(120))
+        let r2 = recv_available(ka_peer).into_str()?
+        assert r2.starts_with("HTTP/1.1 200 OK\r\n") && r2.contains("Connection: keep-alive\r\n") && r2.contains("\"state\":\"taken\"")
+        assert desk.callers.contains(ka_fd)
+
+        // Request 3 on SAME socket: async POST /market/rpc/simulate forwarded over /pipe -> stays open after Said reply!
+        std.sys.Net.send(ka_peer, rpc_post_request("/market/rpc/simulate", "", b"payload"))?
+        desk.serve(mut poll, ka_token, pages, mut l, after(130))
+        assert desk.callers.contains(ka_fd) && l.pipe.asked == 1
+        desk.tell(mut l.pipe, mut poll)
+        let _ = recv_available(pipe_peer)
+        let reply = std.bytes.Bytes.new()
+        let json = b"{\"units\":999}"
+        reply.push_u32_le((9 + json.len()).to_u32())
+        reply.push_u64_le(1)
+        reply.push_byte(1)
+        reply.push_bytes(json)
+        std.sys.Net.send(pipe_peer, reply)?
+        desk.serve(mut poll, pipe_token, pages, mut l, after(140))
+        let r3 = recv_available(ka_peer).into_str()?
+        assert r3.starts_with("HTTP/1.1 200 OK\r\n") && r3.contains("Connection: keep-alive\r\n") && r3.ends_with("{\"units\":999}")
+        assert desk.callers.contains(ka_fd)
+
+        // Request 4 & 5 pipelined in one TCP send on SAME socket -> both answered cleanly!
+        std.sys.Net.send(ka_peer, b"GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /nodes HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        desk.serve(mut poll, ka_token, pages, mut l, after(150))
+        let r45 = recv_available(ka_peer).into_str()?
+        assert r45.contains("{\"ok\":true}") && r45.contains("{\"nodes\":[]}") && desk.callers.contains(ka_fd)
+
+        // 2. Idle timeout (5s): still alive at +4900ms, swept cleanly at +5001ms!
+        desk.sweep(mut poll, mut l.courier, after(5050))
+        assert desk.callers.contains(ka_fd)
+        desk.sweep(mut poll, mut l.courier, after(5151))
+        assert !desk.callers.contains(ka_fd)
+
+        // 3. Explicit Connection: close and HTTP/1.0 close immediately.
+        for raw_req in [
+            b"GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".to_vec(),
+            b"GET /live HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".to_vec(),
+            b"GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
+            b"GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n".to_vec(),
+        ] {
+            let p = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move p)
+            desk.welcome(listener, mut poll, after(6000))
+            let fd = pending_caller_fd(desk)
+            std.sys.Net.send(p, raw_req)?
+            std.sys.Net.set_nonblocking(p, true)?
+            desk.serve(mut poll, fd.to_u64() + FIRST_CALLER, pages, mut l, after(6010))
+            let resp = recv_available(p).into_str()?
+            assert resp.contains("Connection: close\r\n") && !desk.callers.contains(fd)
+        }
+
+        // 4. Max 100 requests per keep-alive connection: 1..99 keep-alive, 100th closes cleanly.
+        let cap_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move cap_peer)
+        desk.welcome(listener, mut poll, after(7000))
+        let cap_fd = pending_caller_fd(desk)
+        let cap_token = cap_fd.to_u64() + FIRST_CALLER
+        std.sys.Net.set_nonblocking(cap_peer, true)?
+        for req_i in 1u64..=KEEP_ALIVE_MAX_REQS {
+            std.sys.Net.send(cap_peer, b"GET /live HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+            desk.serve(mut poll, cap_token, pages, mut l, after(7000 + req_i))
+            let resp = recv_available(cap_peer).into_str()?
+            if req_i < KEEP_ALIVE_MAX_REQS {
+                assert resp.contains("Connection: keep-alive\r\n") && desk.callers.contains(cap_fd)
+            } else {
+                assert resp.contains("Connection: close\r\n") && !desk.callers.contains(cap_fd)
+            }
         }
     }
 }

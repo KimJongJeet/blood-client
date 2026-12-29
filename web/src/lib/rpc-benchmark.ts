@@ -3,6 +3,9 @@
 // and Node unit tests (`node --test`) import it directly.
 
 export type CompetitorPreset = "publicnode" | "solana" | "custom";
+export type BenchmarkSide = "blood" | "competitor";
+export type BenchmarkPhase = "warmup" | "racing";
+export type BenchmarkWinner = "blood" | "peer" | "tie" | null;
 
 export interface BenchmarkCase {
   id: string;
@@ -35,13 +38,46 @@ export interface BenchmarkRowResult {
   speedup: number | null;
 }
 
+export interface BenchmarkPartialRow {
+  id: string;
+  label: string;
+  method: string;
+  detail: string;
+  blood: BenchmarkSideResult | null;
+  competitor: BenchmarkSideResult | null;
+  speedup: number | null;
+}
+
 export interface BenchmarkSummary {
+  /** Fair Blood average RTT (ms) over shared rows where both endpoints succeeded (falls back to overall Blood avg only when sharedCount === 0). */
   bloodAvgMs: number | null;
+  /** Fair competitor average RTT (ms) over shared rows where both endpoints succeeded (falls back to overall peer avg only when sharedCount === 0). */
   competitorAvgMs: number | null;
+  /** Alias for competitorAvgMs (strictly shared rows when sharedCount > 0). */
+  peerAvgMs: number | null;
+  /** Blood average RTT (ms) strictly across shared rows (null when sharedCount === 0). */
+  bloodSharedAvgMs: number | null;
+  /** Peer average RTT (ms) strictly across shared rows (null when sharedCount === 0). */
+  peerSharedAvgMs: number | null;
+  /** Blood overall average RTT (ms) across all successful Blood rows. */
+  bloodAllAvgMs: number | null;
+  /** Peer overall average RTT (ms) across all successful peer rows. */
+  peerAllAvgMs: number | null;
   bloodSuccesses: number;
   competitorSuccesses: number;
+  bloodOkCount: number;
+  peerOkCount: number;
+  sharedCount: number;
+  totalCount: number;
   bloodTotalExternalRpcCalls: number;
+  /** Shared-row speedup ratio (peer / blood) rounded to 1 decimal place. */
   avgSpeedup: number | null;
+  /** Shared-row speedup ratio (peer / blood) rounded to 2 decimal places (e.g. 1.25). */
+  speedupRatio: number | null;
+  /** Shared-row average latency delta in ms (peerSharedAvgMs - bloodSharedAvgMs; positive = Blood faster). */
+  deltaMs: number | null;
+  /** Fair speed winner strictly over shared rows ("blood" | "peer" | "tie" | null). */
+  winner: BenchmarkWinner;
 }
 
 export const COMPETITOR_PRESETS = {
@@ -116,9 +152,11 @@ export const DIRECT_BLOOD_RPC_ENDPOINT =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_RPC_URL?.trim()) ||
   "https://rpc.bloodclient.app";
 export const FALLBACK_BLOOD_RPC_ENDPOINT = "/api/rpc";
+export const BENCHMARK_WARMUP_METHOD = "getHealth";
 
 const DEFAULT_BLOOD_ENDPOINT = DIRECT_BLOOD_RPC_ENDPOINT;
 const CALL_TIMEOUT_MS = 8_000;
+const WARMUP_TIMEOUT_MS = 4_000;
 const MAX_CUSTOM_URL_LEN = 260;
 const MAX_RPC_ERROR_LEN = 110;
 const LAMPORTS_PER_SOL = 1_000_000_000;
@@ -280,10 +318,13 @@ export function validateCustomRpcUrl(
 export function computeBenchmarkSummary(
   rows: readonly BenchmarkRowResult[],
 ): BenchmarkSummary {
-  let bloodMsSum = 0;
-  let bloodSuccesses = 0;
-  let competitorMsSum = 0;
-  let competitorSuccesses = 0;
+  let bloodAllMsSum = 0;
+  let bloodOkCount = 0;
+  let peerAllMsSum = 0;
+  let peerOkCount = 0;
+  let sharedBloodMsSum = 0;
+  let sharedPeerMsSum = 0;
+  let sharedCount = 0;
   let bloodTotalExternalRpcCalls = 0;
 
   for (const row of rows) {
@@ -292,33 +333,87 @@ export function computeBenchmarkSummary(
       bloodTotalExternalRpcCalls += rpcCalls;
     }
 
-    if (row.blood.ok && Number.isFinite(row.blood.ms) && row.blood.ms >= 0) {
-      bloodMsSum += row.blood.ms;
-      bloodSuccesses += 1;
+    const bloodValid =
+      row.blood.ok && Number.isFinite(row.blood.ms) && row.blood.ms >= 0;
+    const peerValid =
+      row.competitor.ok && Number.isFinite(row.competitor.ms) && row.competitor.ms >= 0;
+
+    if (bloodValid) {
+      bloodAllMsSum += row.blood.ms;
+      bloodOkCount += 1;
     }
 
-    if (row.competitor.ok && Number.isFinite(row.competitor.ms) && row.competitor.ms >= 0) {
-      competitorMsSum += row.competitor.ms;
-      competitorSuccesses += 1;
+    if (peerValid) {
+      peerAllMsSum += row.competitor.ms;
+      peerOkCount += 1;
+    }
+
+    if (bloodValid && peerValid) {
+      sharedBloodMsSum += row.blood.ms;
+      sharedPeerMsSum += row.competitor.ms;
+      sharedCount += 1;
     }
   }
 
-  const bloodAvgMs = bloodSuccesses > 0 ? Math.round(bloodMsSum / bloodSuccesses) : null;
-  const competitorAvgMs =
-    competitorSuccesses > 0 ? Math.round(competitorMsSum / competitorSuccesses) : null;
+  const totalCount = rows.length;
+  const bloodAllAvgMs =
+    bloodOkCount > 0 ? Math.round(bloodAllMsSum / bloodOkCount) : null;
+  const peerAllAvgMs =
+    peerOkCount > 0 ? Math.round(peerAllMsSum / peerOkCount) : null;
 
-  const avgSpeedup =
-    bloodAvgMs !== null && competitorAvgMs !== null && bloodAvgMs > 0 && competitorAvgMs > 0
-      ? Math.round((competitorAvgMs / bloodAvgMs) * 10) / 10
+  const bloodSharedAvgMs =
+    sharedCount > 0 ? Math.round(sharedBloodMsSum / sharedCount) : null;
+  const peerSharedAvgMs =
+    sharedCount > 0 ? Math.round(sharedPeerMsSum / sharedCount) : null;
+
+  const bloodAvgMs = sharedCount > 0 ? bloodSharedAvgMs : bloodAllAvgMs;
+  const competitorAvgMs = sharedCount > 0 ? peerSharedAvgMs : peerAllAvgMs;
+
+  const rawSharedRatio =
+    sharedCount > 0 && sharedBloodMsSum > 0 && sharedPeerMsSum > 0
+      ? sharedPeerMsSum / sharedBloodMsSum
       : null;
+
+  const speedupRatio =
+    rawSharedRatio !== null ? Math.round(rawSharedRatio * 100) / 100 : null;
+  const avgSpeedup =
+    rawSharedRatio !== null ? Math.round(rawSharedRatio * 10) / 10 : null;
+
+  const deltaMs =
+    bloodSharedAvgMs !== null && peerSharedAvgMs !== null
+      ? peerSharedAvgMs - bloodSharedAvgMs
+      : null;
+
+  let winner: BenchmarkWinner = null;
+  if (speedupRatio !== null) {
+    if (speedupRatio >= 1.05) {
+      winner = "blood";
+    } else if (speedupRatio < 0.95) {
+      winner = "peer";
+    } else {
+      winner = "tie";
+    }
+  }
 
   return {
     bloodAvgMs,
     competitorAvgMs,
-    bloodSuccesses,
-    competitorSuccesses,
+    peerAvgMs: competitorAvgMs,
+    bloodSharedAvgMs,
+    peerSharedAvgMs,
+    bloodAllAvgMs,
+    peerAllAvgMs,
+    bloodSuccesses: bloodOkCount,
+    competitorSuccesses: peerOkCount,
+    bloodOkCount,
+    peerOkCount,
+    sharedCount,
+    totalCount,
     bloodTotalExternalRpcCalls,
     avgSpeedup,
+    speedupRatio,
+    deltaMs,
+    winner,
   };
 }
 
@@ -358,20 +453,24 @@ export function formatBenchmarkProof(
     }
 
     const total = rows.length;
+    const sharedTag =
+      summary.sharedCount > 0 && summary.sharedCount < total
+        ? ` (${summary.sharedCount} shared)`
+        : "";
     const bloodSummary =
       summary.bloodAvgMs !== null
-        ? `Blood avg ${summary.bloodAvgMs}ms (${summary.bloodSuccesses}/${total} ok, ${summary.bloodTotalExternalRpcCalls} RPC)`
-        : `Blood ${summary.bloodSuccesses}/${total} ok (${summary.bloodTotalExternalRpcCalls} RPC)`;
+        ? `Blood avg ${summary.bloodAvgMs}ms (${summary.bloodOkCount}/${total} ok, ${summary.bloodTotalExternalRpcCalls} RPC)`
+        : `Blood ${summary.bloodOkCount}/${total} ok (${summary.bloodTotalExternalRpcCalls} RPC)`;
 
     const compSummary =
       summary.competitorAvgMs !== null
-        ? `${safeCompetitor} avg ${summary.competitorAvgMs}ms (${summary.competitorSuccesses}/${total} ok)`
-        : `${safeCompetitor} ${summary.competitorSuccesses}/${total} ok`;
+        ? `${safeCompetitor} avg ${summary.competitorAvgMs}ms (${summary.peerOkCount}/${total} ok)`
+        : `${safeCompetitor} ${summary.peerOkCount}/${total} ok`;
 
     const speedupPart =
-      summary.avgSpeedup !== null ? ` | Avg speedup: ${summary.avgSpeedup}x` : "";
+      summary.speedupRatio !== null ? ` | Avg speedup: ${summary.speedupRatio}x` : "";
 
-    lines.push(`Summary: ${bloodSummary} vs ${compSummary}${speedupPart}`);
+    lines.push(`Summary${sharedTag}: ${bloodSummary} vs ${compSummary}${speedupPart}`);
   }
 
   lines.push("Endpoint: https://rpc.bloodclient.app | Live test: https://bloodclient.app/rpc");
@@ -517,6 +616,14 @@ function parseHeaderInt(headers: Headers | undefined, name: string): number | nu
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
 }
 
+export function parseHeaderFloat(headers: Headers | undefined, name: string): number | null {
+  const raw = parseHeaderString(headers, name);
+  if (raw === null) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n * 100) / 100;
+}
+
 function formatJsonRpcError(rawError: unknown): string {
   if (typeof rawError === "string") {
     return sanitizeText(rawError) || "RPC error";
@@ -614,9 +721,10 @@ async function executeRpcCall(opts: {
   requestId: number;
   isBlood: boolean;
   outerSignal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<BenchmarkSideResult> {
   const startedAt = performance.now();
-  const merged = createMergedAbortController(CALL_TIMEOUT_MS, opts.outerSignal);
+  const merged = createMergedAbortController(opts.timeoutMs ?? CALL_TIMEOUT_MS, opts.outerSignal);
 
   const bloodDefaults = opts.isBlood
     ? { bloodSource: null, bloodRpcCalls: null, serverLatencyMs: null }
@@ -642,7 +750,7 @@ async function executeRpcCall(opts: {
       ? {
           bloodSource: parseHeaderString(res.headers, "x-blood-source"),
           bloodRpcCalls: parseHeaderInt(res.headers, "x-blood-rpc-calls"),
-          serverLatencyMs: parseHeaderInt(res.headers, "x-blood-latency-ms"),
+          serverLatencyMs: parseHeaderFloat(res.headers, "x-blood-latency-ms"),
         }
       : {};
 
@@ -788,6 +896,14 @@ export async function runRpcBenchmark(opts: {
   competitorUrl: string;
   bloodEndpoint?: string;
   signal?: AbortSignal;
+  onPhase?: (phase: BenchmarkPhase) => void;
+  onSide?: (
+    side: BenchmarkSide,
+    result: BenchmarkSideResult,
+    partialRow: BenchmarkPartialRow,
+    index: number,
+    total: number,
+  ) => void;
   onRow?: (row: BenchmarkRowResult, index: number, total: number) => void;
 }): Promise<BenchmarkRowResult[]> {
   const customBloodEndpoint =
@@ -800,6 +916,49 @@ export async function runRpcBenchmark(opts: {
   const total = BENCHMARK_CASES.length;
   const results: BenchmarkRowResult[] = [];
 
+  if (opts.signal?.aborted) {
+    return results;
+  }
+
+  // Symmetric 1-ping keep-alive warm-up so both endpoints are measured equally on warm sockets.
+  opts.onPhase?.("warmup");
+  const [bloodWarmup] = await Promise.all([
+    executeRpcCall({
+      url: activeBloodEndpoint,
+      method: BENCHMARK_WARMUP_METHOD,
+      params: [],
+      requestId: 0,
+      isBlood: true,
+      outerSignal: opts.signal,
+      timeoutMs: WARMUP_TIMEOUT_MS,
+    }),
+    executeRpcCall({
+      url: opts.competitorUrl,
+      method: BENCHMARK_WARMUP_METHOD,
+      params: [],
+      requestId: 0,
+      isBlood: false,
+      outerSignal: opts.signal,
+      timeoutMs: WARMUP_TIMEOUT_MS,
+    }),
+  ]);
+
+  if (opts.signal?.aborted) {
+    return results;
+  }
+
+  if (
+    allowFallback &&
+    !bloodWarmup.ok &&
+    bloodWarmup.httpStatus === null &&
+    bloodWarmup.error !== "Aborted" &&
+    !opts.signal?.aborted
+  ) {
+    activeBloodEndpoint = FALLBACK_BLOOD_RPC_ENDPOINT;
+  }
+
+  opts.onPhase?.("racing");
+
   for (let i = 0; i < total; i++) {
     if (opts.signal?.aborted) break;
 
@@ -807,37 +966,28 @@ export async function runRpcBenchmark(opts: {
     const compMethod = item.competitorMethod ?? item.method;
     const compParams = item.competitorParams ?? item.bloodParams;
 
-    let [blood, competitor] = await Promise.all([
-      executeRpcCall({
-        url: activeBloodEndpoint,
-        method: item.method,
-        params: item.bloodParams,
-        requestId: i * 2 + 1,
-        isBlood: true,
-        outerSignal: opts.signal,
-      }),
-      executeRpcCall({
-        url: opts.competitorUrl,
-        method: compMethod,
-        params: compParams,
-        requestId: i * 2 + 2,
-        isBlood: false,
-        outerSignal: opts.signal,
-      }),
-    ]);
+    let bloodResult: BenchmarkSideResult | null = null;
+    let competitorResult: BenchmarkSideResult | null = null;
 
-    if (opts.signal?.aborted) break;
+    const buildPartialRow = (): BenchmarkPartialRow => ({
+      id: item.id,
+      label: item.label,
+      method: item.method,
+      detail: item.detail,
+      blood: bloodResult,
+      competitor: competitorResult,
+      speedup:
+        bloodResult &&
+        competitorResult &&
+        bloodResult.ok &&
+        competitorResult.ok &&
+        bloodResult.ms > 0
+          ? Math.round((competitorResult.ms / bloodResult.ms) * 10) / 10
+          : null,
+    });
 
-    if (
-      allowFallback &&
-      i === 0 &&
-      !blood.ok &&
-      blood.httpStatus === null &&
-      blood.error !== "Aborted" &&
-      !opts.signal?.aborted
-    ) {
-      activeBloodEndpoint = FALLBACK_BLOOD_RPC_ENDPOINT;
-      blood = await executeRpcCall({
+    const bloodTask = (async (): Promise<BenchmarkSideResult> => {
+      let res = await executeRpcCall({
         url: activeBloodEndpoint,
         method: item.method,
         params: item.bloodParams,
@@ -845,8 +995,54 @@ export async function runRpcBenchmark(opts: {
         isBlood: true,
         outerSignal: opts.signal,
       });
-      if (opts.signal?.aborted) break;
-    }
+
+      if (
+        allowFallback &&
+        activeBloodEndpoint !== FALLBACK_BLOOD_RPC_ENDPOINT &&
+        i === 0 &&
+        !res.ok &&
+        res.httpStatus === null &&
+        res.error !== "Aborted" &&
+        !opts.signal?.aborted
+      ) {
+        activeBloodEndpoint = FALLBACK_BLOOD_RPC_ENDPOINT;
+        res = await executeRpcCall({
+          url: activeBloodEndpoint,
+          method: item.method,
+          params: item.bloodParams,
+          requestId: i * 2 + 1,
+          isBlood: true,
+          outerSignal: opts.signal,
+        });
+      }
+
+      if (!opts.signal?.aborted) {
+        bloodResult = res;
+        opts.onSide?.("blood", res, buildPartialRow(), i, total);
+      }
+      return res;
+    })();
+
+    const competitorTask = (async (): Promise<BenchmarkSideResult> => {
+      const res = await executeRpcCall({
+        url: opts.competitorUrl,
+        method: compMethod,
+        params: compParams,
+        requestId: i * 2 + 2,
+        isBlood: false,
+        outerSignal: opts.signal,
+      });
+
+      if (!opts.signal?.aborted) {
+        competitorResult = res;
+        opts.onSide?.("competitor", res, buildPartialRow(), i, total);
+      }
+      return res;
+    })();
+
+    const [blood, competitor] = await Promise.all([bloodTask, competitorTask]);
+
+    if (opts.signal?.aborted) break;
 
     const speedup =
       blood.ok && competitor.ok && blood.ms > 0

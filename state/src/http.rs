@@ -138,9 +138,14 @@ pub fn spawn_snapshot_if_idle(state: &Arc<AppState>) -> bool {
 }
 
 /// Builds the Axum HTTP router serving all Level 3 Blood State endpoints under `/state/*`, `/ws`,
-/// and direct single-hop Solana JSON-RPC 2.0 on `/`, `/rpc`, and `/state/rpc`.
+/// direct single-hop Solana JSON-RPC 2.0 on `/`, `/rpc`, and `/state/rpc`, and WebSocket upgrade
+/// defense-in-depth on `GET /`.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let seed_route = post(handle_seed).layer(DefaultBodyLimit::max(SEED_BODY_LIMIT));
+    let root_route = get(handle_root_get)
+        .post(handle_rpc_post)
+        .options(handle_rpc_options)
+        .layer(DefaultBodyLimit::max(RPC_BODY_LIMIT));
     let rpc_route = || {
         get(handle_rpc_get)
             .post(handle_rpc_post)
@@ -149,7 +154,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     };
 
     Router::new()
-        .route("/", rpc_route())
+        .route("/", root_route)
         .route("/rpc", rpc_route())
         .route("/state/rpc", rpc_route())
         .route("/state/health", get(handle_health))
@@ -795,6 +800,17 @@ fn decode_json_seed_batch(body: &[u8]) -> Result<(u64, Vec<([u8; 32], StoredAcco
 // ---------------------------------------------------------------------------
 // HTTP Route Handlers
 // ---------------------------------------------------------------------------
+
+async fn handle_root_get(
+    ws: Option<WebSocketUpgrade>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    if let Some(ws) = ws {
+        return crate::ws::handle_ws_upgrade(ws, Arc::clone(&state.hub), Arc::clone(&state.db))
+            .await;
+    }
+    handle_rpc_get(State(state)).await
+}
 
 async fn ws_endpoint(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     crate::ws::handle_ws_upgrade(ws, Arc::clone(&state.hub), Arc::clone(&state.db)).await
@@ -2644,5 +2660,78 @@ mod tests {
         assert_eq!(bal_json["id"], "bal-1");
         assert_eq!(bal_json["result"]["value"], expected_lamports);
         assert_eq!(bal_json["result"]["context"]["slot"], 9_876);
+    }
+
+    #[tokio::test]
+    async fn root_get_upgrades_websocket_and_preserves_http_and_ws_routes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let (base, state, _dir) = spawn_test_server("ws-root-key").await;
+        let host_port = base.trim_start_matches("http://");
+
+        // 1. Standard HTTP GET / still serves JSON-RPC capability summary (200 OK).
+        let client = reqwest::Client::new();
+        let http_resp = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(http_resp.status(), StatusCode::OK);
+        let http_json: Value = http_resp.json().await.unwrap();
+        assert_eq!(http_json["ok"], true);
+        assert_eq!(http_json["service"], "blood-rpc");
+
+        // 2. WebSocket upgrade on GET /, GET /ws, and GET /state/ws all return 101 Switching Protocols
+        //    with the canonical RFC 6455 accept digest and register in SubscriptionHub.
+        for path in ["/", "/ws", "/state/ws"] {
+            let mut stream = TcpStream::connect(host_port).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\n\
+                 Host: {host_port}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+
+            let mut buf = Vec::with_capacity(512);
+            let mut tmp = [0u8; 256];
+            loop {
+                let n = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    stream.read(&mut tmp),
+                )
+                .await
+                .expect("WS upgrade handshake timed out")
+                .unwrap();
+                assert!(n > 0, "unexpected EOF waiting for 101 response on {path}");
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf);
+            assert!(
+                head.starts_with("HTTP/1.1 101"),
+                "expected HTTP 101 upgrade on {path}, got: {head}"
+            );
+            let lower = head.to_ascii_lowercase();
+            assert!(
+                lower.contains("sec-websocket-accept: s3pplmbitaq9kygzzhzrbk+xoo=")
+                    || head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+                "expected RFC 6455 Sec-WebSocket-Accept header on {path}, got: {head}"
+            );
+
+            // Drop the socket and confirm hub unregisters cleanly.
+            drop(stream);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if state.hub.stats().clients == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("WS client must unregister cleanly after disconnect");
+        }
     }
 }

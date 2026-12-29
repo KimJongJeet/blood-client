@@ -46,7 +46,7 @@ export const BLOOD_DIRECT_RPC_ENDPOINT =
   "https://rpc.bloodclient.app";
 export const BLOOD_WS_ENDPOINT =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_WS_URL?.trim()) ||
-  "wss://rpc.bloodclient.app";
+  "wss://rpc.bloodclient.app/ws";
 export const BLOOD_WS_SUBSCRIPTIONS: readonly string[] = [
   "slotSubscribe",
   "blockSubscribe",

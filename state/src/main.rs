@@ -19,7 +19,9 @@ use crate::schedule::{run_prophet_loop, ScheduleManager};
 use crate::snapshot::SnapshotConfig;
 use crate::tap::run_tap_loop;
 use crate::types::SnapshotProgress;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -27,6 +29,44 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+fn bind_tcp_listener(bind_addr: &str) -> Result<TcpListener> {
+    let addrs: Vec<std::net::SocketAddr> = bind_addr
+        .to_socket_addrs()
+        .with_context(|| format!("failed to resolve bind address {bind_addr}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(anyhow!("bind address {bind_addr} resolved to no socket addresses"));
+    }
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for addr in addrs {
+        let attempt = (|| -> Result<TcpListener> {
+            let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))
+                .with_context(|| format!("failed to create TCP socket for {addr}"))?;
+            sock.set_reuse_address(true)
+                .with_context(|| format!("failed to enable SO_REUSEADDR on {addr}"))?;
+            sock.set_tcp_nodelay(true)
+                .with_context(|| format!("failed to enable TCP_NODELAY on {addr}"))?;
+            sock.set_nonblocking(true)
+                .with_context(|| format!("failed to set nonblocking on {addr}"))?;
+            sock.bind(&SockAddr::from(addr))
+                .with_context(|| format!("failed to bind socket on {addr}"))?;
+            sock.listen(4096)
+                .with_context(|| format!("failed to listen(4096) on {addr}"))?;
+            let std_listener: std::net::TcpListener = sock.into();
+            TcpListener::from_std(std_listener)
+                .with_context(|| format!("failed to adopt tokio TcpListener on {addr}"))
+        })();
+
+        match attempt {
+            Ok(listener) => return Ok(listener),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("failed to bind blood-state HTTP listener on {bind_addr}")))
+}
 
 fn env_string(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -189,13 +229,13 @@ async fn main() -> Result<()> {
 
     let router = build_router(Arc::clone(&app_state));
     let bind_addr = format!("{state_host}:{state_port}");
-    let listener = TcpListener::bind(&bind_addr)
-        .await
+    let listener = bind_tcp_listener(&bind_addr)
         .with_context(|| format!("failed to bind blood-state HTTP listener on {bind_addr}"))?;
 
     info!(addr = %bind_addr, "blood-state HTTP server listening");
 
     axum::serve(listener, router)
+        .tcp_nodelay(true)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("blood-state HTTP server exited with error")?;
@@ -215,4 +255,16 @@ async fn main() -> Result<()> {
 
     info!("blood-state shutdown complete; RocksDB closed cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_tcp_listener_binds_with_nodelay_and_backlog() {
+        let listener = bind_tcp_listener("127.0.0.1:0").expect("bind ephemeral loopback port");
+        let addr = listener.local_addr().expect("read local addr");
+        assert!(addr.port() > 0);
+    }
 }

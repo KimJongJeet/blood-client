@@ -99,6 +99,13 @@ pub fn Tap.sync_clients(mut t: Tap, count: u64) {
 
 /// Takes in a block that just passed verification. When no tap readers are connected, exits
 /// immediately with zero allocation. Otherwise emits the previously held block once `parent_slot >= was`.
+///
+/// Safety invariant: `BTAP` v1 has no rollback/forget frame and downstream `blood-state` applies
+/// blocks irreversibly into RocksDB (`CF_BLOCKS`, `CF_TXS`, `CF_ACCOUNTS`). Holding the tip block
+/// until a subsequent authenticated child block builds on it prevents 1-slot orphaned micro-forks
+/// from corrupting state. To eliminate the full-slot wait without weakening this invariant,
+/// `Tap.confirm_from_lane` releases `held` immediately once any later slot in `Ledger.lane` receives
+/// a leader-signed shred 0 header matching `held`'s exact `(slot, block_id)`.
 pub fn Tap.read(mut t: Tap, x: Reading, slot: u64, parent_slot: u64, block_time: i64) {
     if t.clients == 0 { return }
     match t.held.take() {
@@ -110,6 +117,40 @@ pub fn Tap.read(mut t: Tap, x: Reading, slot: u64, parent_slot: u64, block_time:
         .None => {},
     }
     t.held = .Some((slot, tap_block_frame(x, slot, parent_slot, block_time)))
+}
+
+/// Immediately promotes `t.held` into `t.ready` once any subsequent slot in `lane` already carries
+/// an authenticated leader-signed shred 0 header (`Block.parent_id`) building directly on `t.held`.
+/// Preserves the 1-block canonical confirmation invariant while avoiding the +218..400 ms wait for
+/// the child slot's remaining shreds and Ed25519 signature checks to finish.
+pub fn Tap.confirm_from_lane(mut t: Tap, lane: Vec<Work>, past: Vec<Past>) {
+    if t.clients == 0 { return }
+    let .Some((was, block)) = t.held.take() else { return }
+    let was_id: Option<[u8; 32]> = .None
+    let p = past.len()
+    while p > 0 {
+        p -= 1
+        if past[p].slot == was {
+            was_id = .Some(past[p].id)
+            break
+        }
+    }
+    let confirmed = if was_id is .Some(expected_id) {
+        for w in lane {
+            if w.block.slot <= was || w.phase == .Refused || w.leader is .None { continue }
+            if w.block.parent != was { continue }
+            if w.block.parent_id() == .Some(expected_id) { break true }
+        } else { false }
+    } else {
+        false
+    }
+    if confirmed {
+        t.told += 1
+        if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
+        t.ready.push(move block)
+    } else {
+        t.held = .Some((was, move block))
+    }
 }
 
 /// Resolves `block_time` in Unix seconds: prefers the block footer timestamp (`made_ms`),

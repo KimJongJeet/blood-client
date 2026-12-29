@@ -1,5 +1,5 @@
-/// The smallest HTTP/1.1 server that can hand out a few JSON pages and take in a transaction. Every connection
-/// gets one answer and is closed.
+/// Non-blocking HTTP/1.1 server for JSON feeds, transaction intake, WebSocket upgrades, `/pipe`, and `/tap`.
+/// Supports safe HTTP/1.1 keep-alive (5s idle timeout, max 100 requests per connection) without blocking the event loop.
 namespace bloodclient
 
 /// The pages as they were last rendered. The one of a single coin is made when somebody asks for it.
@@ -16,6 +16,10 @@ pub struct Caller {
     sent: u64
     since_ns: u64
     question: u64
+    requests: u64
+    keep_alive: bool
+    idle: bool
+    want_write: bool
 }
 
 /// The open connections by descriptor. Descriptors come from the kernel, not from strangers.
@@ -69,6 +73,12 @@ priv const RPC_SEED_MAX: u64 = 4_194_304
 priv const REQUEST_MAX: u64 = HEADER_MAX + RPC_SEED_MAX + 16
 priv const CALLERS_MAX: u64 = 2048
 priv const CALLER_NS: u64 = 30_000_000_000
+/// Idle timeout for a keep-alive HTTP/1.1 connection between requests (5 seconds).
+priv const KEEP_ALIVE_IDLE_NS: u64 = 5_000_000_000
+/// Maximum requests served over one keep-alive HTTP/1.1 connection before closing cleanly.
+priv const KEEP_ALIVE_MAX_REQS: u64 = 100
+/// Maximum pipelined requests processed on one connection in a single event-loop turn.
+priv const PIPELINE_SLICE_MAX: u64 = 8
 /// How much of what the program at the other end of the pipe says is read in one go, and how often in a row.
 priv const HEAR_SIZE: u64 = 524_288
 priv const HEAR_MOST: u64 = 32
@@ -77,56 +87,67 @@ priv const TAP_FLUSH_SLICE: u64 = 4_194_304
 
 /// The whole answer to `request`, headers included.
 pub fn answer(request: [u8], pages: Pages, mut l: Ledger, now: Now) -> std.bytes.Bytes {
-    if request.starts_with(b"POST /send ") { return hand_in(request, mut l.courier, now) }
-    if request.starts_with(b"POST /internal/schedule ") { return hand_in_schedule(request, mut l, true, now) }
-    if !request.starts_with(b"GET ") { return page("405 Method Not Allowed", b"{}") }
+    let (out, _) = answer_conn(request, pages, mut l, now, false)
+    out
+}
+
+/// Answers `request`, enabling HTTP/1.1 `Connection: keep-alive` only when `keep_alive` is requested
+/// and the response represents a cleanly framed non-error exchange.
+priv fn answer_conn(request: [u8], pages: Pages, mut l: Ledger, now: Now, keep_alive: bool) -> (std.bytes.Bytes, bool) {
+    if request.starts_with(b"POST /send ") { return hand_in_conn(request, mut l.courier, now, keep_alive) }
+    if request.starts_with(b"POST /internal/schedule ") { return hand_in_schedule_conn(request, mut l, true, now, keep_alive) }
+    if !request.starts_with(b"GET ") { return (page_with_conn("405 Method Not Allowed", b"{}", false), false) }
     let end = std.bytes.find_byte(request, 4, request.len(), ' ')
     let path = request[4..std.bytes.find_byte(request, 4, end, '?')]
-    if path.eq(b"/live") { return page("200 OK", pages.live) }
-    if path.eq(b"/nodes") { return page("200 OK", pages.nodes) }
-    if path.eq(b"/coins") { return page("200 OK", pages.coins) }
-    if path.eq(b"/schedule") { return page("200 OK", render_schedule(l.schedule, l.current_turn())) }
+    if path.eq(b"/live") { return (page_with_conn("200 OK", pages.live, keep_alive), keep_alive) }
+    if path.eq(b"/nodes") { return (page_with_conn("200 OK", pages.nodes, keep_alive), keep_alive) }
+    if path.eq(b"/coins") { return (page_with_conn("200 OK", pages.coins, keep_alive), keep_alive) }
+    if path.eq(b"/schedule") { return (page_with_conn("200 OK", render_schedule(l.schedule, l.current_turn()), keep_alive), keep_alive) }
     if path.starts_with(b"/coin/") {
-        if render_coin(l.coins, path[6..path.len()], now) is .Some(body) { return page("200 OK", body) }
+        if render_coin(l.coins, path[6..path.len()], now) is .Some(body) { return (page_with_conn("200 OK", body, keep_alive), keep_alive) }
     }
     if path.starts_with(b"/sent/") {
-        if render_errand(l.courier, path[6..path.len()], now) is .Some(body) { return page("200 OK", body) }
+        if render_errand(l.courier, path[6..path.len()], now) is .Some(body) { return (page_with_conn("200 OK", body, keep_alive), keep_alive) }
     }
     if path.eq(b"/blockhash") {
         if knows_word(request, l.courier.word) { l.courier.wake(now) }
-        return if render_blockhash(l.courier, now) is .Some(body) { page("200 OK", body) } else { page("503 Service Unavailable", b"{}") }
+        return if render_blockhash(l.courier, now) is .Some(body) {
+            (page_with_conn("200 OK", body, keep_alive), keep_alive)
+        } else {
+            (page_with_conn("503 Service Unavailable", b"{}", keep_alive), keep_alive)
+        }
     }
     if path.starts_with(b"/blockhash/") && path.len() > 11 {
-        return page("200 OK", render_blockhash_valid(l.courier, path[11..path.len()]))
+        return (page_with_conn("200 OK", render_blockhash_valid(l.courier, path[11..path.len()]), keep_alive), keep_alive)
     }
     if path.eq(b"/ws") {
         if parse_ws_upgrade(request) is .Some((k_from, k_to, _)) {
-            return ws_handshake_response(request[k_from..k_to])
+            return (ws_handshake_response(request[k_from..k_to]), false)
         }
-        return page("426 Upgrade Required", b"{\"error\":\"websocket upgrade required\"}")
+        return (page_with_conn("426 Upgrade Required", b"{\"error\":\"websocket upgrade required\"}", false), false)
     }
     if path.eq(b"/tap") {
         if tap_authorized(request, l.courier.word, true) {
-            return tap_handshake_response()
+            return (tap_handshake_response(), false)
         }
-        return page("403 Forbidden", b"{\"error\":\"forbidden\"}")
+        return (page_with_conn("403 Forbidden", b"{\"error\":\"forbidden\"}", false), false)
     }
-    page("404 Not Found", b"{}")
+    (page_with_conn("404 Not Found", b"{}", keep_alive), keep_alive)
 }
 
 /// Takes in the transaction that follows the head of the request, from somebody who knows the word.
-priv fn hand_in(request: [u8], mut c: Courier, now: Now) -> std.bytes.Bytes {
-    if c.word.is_empty() { return page("404 Not Found", b"{}") }
-    if !knows_word(request, c.word) { return page("401 Unauthorized", b"{}") }
+priv fn hand_in_conn(request: [u8], mut c: Courier, now: Now, keep_alive: bool) -> (std.bytes.Bytes, bool) {
+    if c.word.is_empty() { return (page_with_conn("404 Not Found", b"{}", false), false) }
+    if !knows_word(request, c.word) { return (page_with_conn("401 Unauthorized", b"{}", false), false) }
     let head = std.num.min(std.bytes.find(request, 0, request.len(), b"\r\n\r\n") + 4, request.len())
-    if header(request[0..head], b"content-length") is .None { return page("411 Length Required", b"{}") }
-    if request.len() - head > PACKET_MAX { return page("413 Content Too Large", b"{}") }
+    if header(request[0..head], b"content-length") is .None { return (page_with_conn("411 Length Required", b"{}", false), false) }
+    if request.len() - head > PACKET_MAX { return (page_with_conn("413 Content Too Large", b"{}", false), false) }
     match c.take(request[head..request.len()], now) {
-        .Taken => page("200 OK", render_intake("taken", c.last_sig, c.last_leaders)),
-        .Known => page("200 OK", render_intake("known", c.last_sig, c.last_leaders)),
-        .Wrong => page("400 Bad Request", b"{}"),
-        .Busy => page("429 Too Many Requests", b"{}"),
-        .Full => page("503 Service Unavailable", b"{}"),
+        .Taken => (page_with_conn("200 OK", render_intake("taken", c.last_sig, c.last_leaders), keep_alive), keep_alive),
+        .Known => (page_with_conn("200 OK", render_intake("known", c.last_sig, c.last_leaders), keep_alive), keep_alive),
+        .Wrong => (page_with_conn("400 Bad Request", b"{}", false), false),
+        .Busy => (page_with_conn("429 Too Many Requests", b"{}", keep_alive), keep_alive),
+        .Full => (page_with_conn("503 Service Unavailable", b"{}", keep_alive), keep_alive),
     }
 }
 
@@ -141,16 +162,16 @@ priv fn schedule_authorized(request: [u8], word: [u8], loopback_listener: bool) 
 }
 
 /// Takes in a `BSCH` v1 leader schedule update and refreshes `Ledger` and `Courier`.
-priv fn hand_in_schedule(request: [u8], mut l: Ledger, loopback_listener: bool, now: Now) -> std.bytes.Bytes {
-    if !schedule_authorized(request, l.courier.word, loopback_listener) { return page("401 Unauthorized", b"{}") }
+priv fn hand_in_schedule_conn(request: [u8], mut l: Ledger, loopback_listener: bool, now: Now, keep_alive: bool) -> (std.bytes.Bytes, bool) {
+    if !schedule_authorized(request, l.courier.word, loopback_listener) { return (page_with_conn("401 Unauthorized", b"{}", false), false) }
     let head = std.num.min(std.bytes.find(request, 0, request.len(), b"\r\n\r\n") + 4, request.len())
-    if header(request[0..head], b"content-length") is .None { return page("411 Length Required", b"{}") }
-    if request.len() - head > SCHEDULE_POST_MAX { return page("413 Content Too Large", b"{}") }
+    if header(request[0..head], b"content-length") is .None { return (page_with_conn("411 Length Required", b"{}", false), false) }
+    if request.len() - head > SCHEDULE_POST_MAX { return (page_with_conn("413 Content Too Large", b"{}", false), false) }
     if l.schedule.apply_bsch(request[head..request.len()], now) {
         l.sync_schedule()
-        page("200 OK", render_schedule_ack(l.schedule))
+        (page_with_conn("200 OK", render_schedule_ack(l.schedule), keep_alive), keep_alive)
     } else {
-        page("400 Bad Request", b"{}")
+        (page_with_conn("400 Bad Request", b"{}", false), false)
     }
 }
 
@@ -211,8 +232,8 @@ priv fn request_size(got: [u8], word: [u8]) -> Option<u64> {
         let (route, _, _) = rpc_post_route(got)
         match route {
             .Open => RPC_POST_MAX + 1,
-            .Seed => if knows_word(got, word) { RPC_SEED_MAX + 1 } else { return .Some(got.len()) },
-            .None => return .Some(got.len()),
+            .Seed => if knows_word(got, word) { RPC_SEED_MAX + 1 } else { return .Some(end + 4) },
+            .None => return .Some(end + 4),
         }
     }
     let (from, to) = header(got[0..end], b"content-length") ?? (0, 0)
@@ -220,12 +241,115 @@ priv fn request_size(got: [u8], word: [u8]) -> Option<u64> {
     .Some(end + 4 + std.num.min(size, limit))
 }
 
-priv fn page(status: str, body: [u8]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+/// Whether the HTTP request line declares HTTP/1.1.
+priv fn is_http_1_1(head: [u8]) -> bool {
+    let line_end = std.bytes.find(head, 0, head.len(), b"\r\n")
+    head[0..line_end].ends_with(b" HTTP/1.1")
+}
+
+/// Case-insensitive check for the `"close"` token inside comma-separated `Connection` header values.
+priv fn connection_wants_close(head: [u8]) -> bool {
+    let .Some((from, to)) = header(head, b"connection") else { return false }
+    let at = from
+    while at < to {
+        let comma = std.bytes.find_byte(head, at, to, ',')
+        let a = at
+        let b = comma
+        while a < b && (head[a] == ' ' || head[a] == '\t') { a += 1 }
+        while b > a && (head[b - 1] == ' ' || head[b - 1] == '\t') { b -= 1 }
+        if b - a == 5 {
+            let match_close = true
+            let want = b"close"
+            for i in 0..5 { match_close = match_close && (head[a + i] | 0x20) == want[i] }
+            if match_close { return true }
+        }
+        at = if comma < to { comma + 1 } else { to }
+    }
+    false
+}
+
+/// Counts occurrences of `content-length` in `head` to reject ambiguous duplicate framing on keep-alive.
+priv fn has_duplicate_content_length(head: [u8]) -> bool {
+    let count: u64 = 0
+    let name = b"content-length"
+    let at = std.bytes.find(head, 0, head.len(), b"\r\n")
+    while at + 2 < head.len() {
+        let line = at + 2
+        let to = std.bytes.find(head, line, head.len(), b"\r\n")
+        at = to
+        let colon = std.bytes.find_byte(head, line, to, ':')
+        if colon == to || colon - line != name.len() { continue }
+        let same = true
+        for i in 0..name.len() { same = same && (head[line + i] | 0x20) == name[i] }
+        if same {
+            count += 1
+            if count > 1 { return true }
+        }
+    }
+    false
+}
+
+/// Parses a strictly decimal non-negative `u64` with no trailing bytes.
+priv fn parse_strict_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.is_empty() { return .None }
+    let pos: u64 = 0
+    let val: Option<u64> = try { .Some(std.bytes.parse_u64(bytes, 10, mut pos)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(n) = val else { return .None }
+    if pos != bytes.len() { return .None }
+    .Some(n)
+}
+
+/// Whether this completed request may safely reuse the TCP connection for subsequent HTTP/1.1 requests.
+/// Enforces exact body framing (preventing request smuggling), honors `Connection: close`, rejects
+/// `Transfer-Encoding` or duplicate `Content-Length`, and caps each socket at `KEEP_ALIVE_MAX_REQS`.
+priv fn can_keep_alive(request: [u8], size: u64, requests_done: u64, body_consumed: bool) -> bool {
+    if requests_done + 1 >= KEEP_ALIVE_MAX_REQS { return false }
+    let end = std.bytes.find(request, 0, request.len(), b"\r\n\r\n")
+    if end >= request.len() { return false }
+    let head = request[0..end]
+    if !is_http_1_1(head) || connection_wants_close(head) { return false }
+    if header(head, b"transfer-encoding") is .Some(_) || has_duplicate_content_length(head) { return false }
+    if header(head, b"content-length") is .Some((cl_from, cl_to)) {
+        let .Some(cl) = parse_strict_u64(head[cl_from..cl_to]) else { return false }
+        if !body_consumed && cl > 0 { return false }
+        return size == end + 4 + cl
+    }
+    size == end + 4
+}
+
+priv fn page(status: str, body: [u8]) -> std.bytes.Bytes { page_with_conn(status, body, false) }
+
+priv fn page_with_conn(status: str, body: [u8], keep_alive: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(288 + body.len())
     out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
-    out.push_str("Cache-Control: public, max-age=1\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+    if keep_alive {
+        out.push_str("Cache-Control: public, max-age=1\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=100\r\n\r\n")
+    } else {
+        out.push_str("Cache-Control: public, max-age=1\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+    }
     out.push_bytes(body)
     out
+}
+
+/// Evicts the oldest idle keep-alive connection when `callers` is full so idle sockets never starve new peers.
+priv fn Desk.evict_oldest_idle(mut d: Desk, mut poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let victim: Option<(i32, u64)> = .None
+    for fd in d.callers.keys() {
+        let .Some(caller) = d.callers.get_view(fd) else { continue }
+        if !caller.idle || caller.question > 0 || !caller.outbox.is_empty() { continue }
+        match victim {
+            .None => victim = .Some((fd, caller.since_ns)),
+            .Some((_, oldest_ns)) => if caller.since_ns < oldest_ns { victim = .Some((fd, caller.since_ns)) },
+        }
+    }
+    let .Some((vfd, _)) = victim else { return false }
+    let _ = d.callers.remove(vfd)
+    std.sys.Poll.deregister(mut poll, vfd) ?? ()
+    close_raw(vfd)
+    true
 }
 
 /// Accepts whoever is waiting.
@@ -239,14 +363,25 @@ pub fn Desk.welcome(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, 
             .Some(client) => {
                 let fd = std.os.into_raw(move client)
                 let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
-                let watched = d.callers.len() < CALLERS_MAX && try {
+                let has_room = d.callers.len() < CALLERS_MAX || d.evict_oldest_idle(mut poll)
+                let watched = has_room && try {
                     std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable))?
                     true
                 } catch {
                     std.sys.IoError { .. } => false,
                 }
                 if watched {
-                    d.callers.insert(fd, Caller { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), sent: 0, since_ns: now.ns, question: 0 })
+                    d.callers.insert(fd, Caller {
+                        inbox: std.bytes.Bytes.new()
+                        outbox: std.bytes.Bytes.new()
+                        sent: 0
+                        since_ns: now.ns
+                        question: 0
+                        requests: 0
+                        keep_alive: false
+                        idle: false
+                        want_write: false
+                    })
                 } else {
                     close_raw(fd)
                 }
@@ -255,35 +390,37 @@ pub fn Desk.welcome(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, 
     }
 }
 
-/// Reads or writes as far as the socket allows, and hangs up when the answer is out.
+/// Reads or writes as far as the socket allows, keeping healthy HTTP/1.1 connections warm for reuse.
 pub fn Desk.serve(mut d: Desk, mut poll: std.sys.Poller, token: u64, pages: Pages, mut l: Ledger, now: Now) needs { std.sys.Net, std.sys.Poll } {
     let fd = (token - FIRST_CALLER).to_i32()
-    if fd == d.pipe { d.hear(mut poll, mut l.pipe); return }
+    if fd == d.pipe { d.hear(mut poll, mut l.pipe, now); return }
     if d.ws_clients.contains(fd) { d.serve_ws(fd, mut poll, mut l.courier, now); return }
     if d.tap_clients.contains(fd) { d.serve_tap(fd, mut poll, mut l.tap); return }
     let .Some(caller) = d.callers.remove(fd) else { return }
     let ws_full = d.ws_clients.len() >= WS_MAX
     let tap_full = d.tap_clients.len() >= TAP_CLIENTS_MAX
-    let way: Way = if caller.outbox.is_empty() {
-        take_in(fd, mut caller, pages, mut l, ws_full, tap_full, d.loopback_listener, now)
-    } else {
-        .Stay
+    let way: Way = .Stay
+    for _ in 0..PIPELINE_SLICE_MAX {
+        if caller.outbox.is_empty() {
+            way = take_in(fd, mut caller, pages, mut l, ws_full, tap_full, d.loopback_listener, now)
+        }
+        if way == .Pipe {
+            d.hang_up(mut poll, mut l.pipe)
+            d.pipe = fd
+            l.pipe.start()
+            return
+        }
+        if way == .Ws {
+            d.upgrade_ws(fd, move caller, mut poll, mut l.courier, now)
+            return
+        }
+        if way == .Tap {
+            d.start_tap(fd, mut poll, mut l.tap)
+            return
+        }
+        if way == .Stay && !caller.outbox.is_empty() { way = send_out(fd, mut caller, mut poll, now) }
+        if way != .Stay || !caller.outbox.is_empty() || caller.question > 0 || caller.inbox.is_empty() { break }
     }
-    if way == .Pipe {
-        d.hang_up(mut poll, mut l.pipe)
-        d.pipe = fd
-        l.pipe.start()
-        return
-    }
-    if way == .Ws {
-        d.upgrade_ws(fd, move caller, mut poll, mut l.courier, now)
-        return
-    }
-    if way == .Tap {
-        d.start_tap(fd, mut poll, mut l.tap)
-        return
-    }
-    if way == .Stay && !caller.outbox.is_empty() { way = send_out(fd, mut caller, mut poll) }
     d.settle(fd, move caller, way, mut poll)
 }
 
@@ -310,6 +447,10 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
             if caller.inbox.len() >= cap { break }
             let got = std.sys.Net.recv_upto(f, mut caller.inbox, cap - caller.inbox.len())?
             if got == 0 { fail std.sys.io(.Invalid, "eof") }
+            if caller.idle {
+                caller.idle = false
+                caller.since_ns = now.ns
+            }
             size = request_size(caller.inbox, l.courier.word) ?? std.u64.MAX
             if caller.inbox.len() >= size { break }
         }
@@ -322,60 +463,112 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
     if caller.question == 0 && caller.inbox.len() >= size {
         let request = caller.inbox.view_range(0, size)
         if request.starts_with(b"GET /pipe ") && knows_word(request, l.courier.word) {
-            .Pipe
-        } else if is_tap_request(request) {
+            return .Pipe
+        }
+        if is_tap_request(request) {
             if !tap_authorized(request, l.courier.word, loopback_listener) {
-                caller.outbox = page("403 Forbidden", b"{\"error\":\"forbidden\"}")
-                .Stay
-            } else if tap_full {
-                caller.outbox = page("503 Service Unavailable", b"{\"error\":\"too many tap clients\"}")
-                .Stay
-            } else {
-                .Tap
+                caller.outbox = page_with_conn("403 Forbidden", b"{\"error\":\"forbidden\"}", false)
+                caller.keep_alive = false
+                caller.requests += 1
+                caller.inbox.consume(size)
+                return .Stay
             }
-        } else if parse_ws_upgrade(request) is .Some(_) {
+            if tap_full {
+                caller.outbox = page_with_conn("503 Service Unavailable", b"{\"error\":\"too many tap clients\"}", false)
+                caller.keep_alive = false
+                caller.requests += 1
+                caller.inbox.consume(size)
+                return .Stay
+            }
+            return .Tap
+        }
+        if parse_ws_upgrade(request) is .Some(_) {
             if ws_full {
-                caller.outbox = page("503 Service Unavailable", b"{}")
-                .Stay
-            } else {
-                .Ws
+                caller.outbox = page_with_conn("503 Service Unavailable", b"{}", false)
+                caller.keep_alive = false
+                caller.requests += 1
+                caller.inbox.consume(size)
+                return .Stay
             }
-        } else if request.starts_with(b"GET /market") {
+            return .Ws
+        }
+        if request.starts_with(b"GET /market") {
+            let req_ka = can_keep_alive(request, size, caller.requests, false)
             match l.pipe.ask(request[4..std.bytes.find_byte(request, 4, request.len(), ' ')]) {
-                .Some(number) => caller.question = number,
-                .None => caller.outbox = page("503 Service Unavailable", b"{}"),
+                .Some(number) => {
+                    caller.question = number
+                    caller.keep_alive = req_ka
+                },
+                .None => {
+                    caller.outbox = page_with_conn("503 Service Unavailable", b"{}", false)
+                    caller.keep_alive = false
+                },
             }
-            .Stay
-        } else if request.starts_with(b"POST /market/rpc/") {
+            caller.requests += 1
+            caller.inbox.consume(size)
+            return .Stay
+        }
+        if request.starts_with(b"POST /market/rpc/") {
             let (route, path_from, path_to) = rpc_post_route(request)
             if route == .None {
-                caller.outbox = page("404 Not Found", b"{}")
+                caller.outbox = page_with_conn("404 Not Found", b"{}", false)
+                caller.keep_alive = false
             } else if route == .Seed && l.courier.word.is_empty() {
-                caller.outbox = page("404 Not Found", b"{}")
+                caller.outbox = page_with_conn("404 Not Found", b"{}", false)
+                caller.keep_alive = false
             } else if route == .Seed && !knows_word(request, l.courier.word) {
-                caller.outbox = page("401 Unauthorized", b"{}")
+                caller.outbox = page_with_conn("401 Unauthorized", b"{}", false)
+                caller.keep_alive = false
             } else {
                 let head = std.num.min(std.bytes.find(request, 0, request.len(), b"\r\n\r\n") + 4, request.len())
                 let body_limit = if route == .Seed { RPC_SEED_MAX } else { RPC_POST_MAX }
                 if header(request[0..head], b"content-length") is .None {
-                    caller.outbox = page("411 Length Required", b"{}")
+                    caller.outbox = page_with_conn("411 Length Required", b"{}", false)
+                    caller.keep_alive = false
                 } else if request.len() - head > body_limit {
-                    caller.outbox = page("413 Content Too Large", b"{}")
+                    caller.outbox = page_with_conn("413 Content Too Large", b"{}", false)
+                    caller.keep_alive = false
                 } else {
+                    let req_ka = can_keep_alive(request, size, caller.requests, true)
                     match l.pipe.post(request[path_from..path_to], request[head..request.len()]) {
-                        .Some(number) => caller.question = number,
-                        .None => caller.outbox = page("503 Service Unavailable", b"{}"),
+                        .Some(number) => {
+                            caller.question = number
+                            caller.keep_alive = req_ka
+                        },
+                        .None => {
+                            caller.outbox = page_with_conn("503 Service Unavailable", b"{}", false)
+                            caller.keep_alive = false
+                        },
                     }
                 }
             }
-            .Stay
-        } else if request.starts_with(b"POST /internal/schedule ") {
-            caller.outbox = hand_in_schedule(request, mut l, loopback_listener, now)
-            .Stay
+            caller.requests += 1
+            caller.inbox.consume(size)
+            return .Stay
+        }
+        if request.starts_with(b"POST /internal/schedule ") {
+            let body_ok = knows_word(request, l.courier.word) || l.courier.word.is_empty()
+            let req_ka = can_keep_alive(request, size, caller.requests, body_ok)
+            let (out, ka) = hand_in_schedule_conn(request, mut l, loopback_listener, now, req_ka)
+            caller.outbox = move out
+            caller.keep_alive = ka
+            caller.requests += 1
+            caller.inbox.consume(size)
+            return .Stay
+        }
+        let body_ok = request.starts_with(b"POST /send ") && knows_word(request, l.courier.word)
+        let req_ka = can_keep_alive(request, size, caller.requests, body_ok)
+        if req_ka {
+            let (out, ka) = answer_conn(request, pages, mut l, now, true)
+            caller.outbox = move out
+            caller.keep_alive = ka
         } else {
             caller.outbox = answer(request, pages, mut l, now)
-            .Stay
+            caller.keep_alive = false
         }
+        caller.requests += 1
+        caller.inbox.consume(size)
+        return .Stay
     } else if !read_ok || head_over || caller.inbox.len() >= REQUEST_MAX {
         .Over
     } else {
@@ -383,30 +576,63 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
     }
 }
 
+/// Outcome of one non-blocking outbound write attempt.
+@derive(Copy, Eq)
+priv enum SendState { Done, Blocked, Failed }
+
 /// Sends as much of an answer as the socket takes.
-priv fn send_out(fd: i32, mut caller: Caller, mut poll: std.sys.Poller) -> Way needs { std.sys.Net, std.sys.Poll } {
+/// On a keep-alive HTTP/1.1 connection, resets per-request buffers and restores `.Readable` interest
+/// once the full response is written instead of closing the socket.
+priv fn send_out(fd: i32, mut caller: Caller, mut poll: std.sys.Poller, now: Now) -> Way needs { std.sys.Net, std.sys.Poll } {
     let f = std.os.from_raw(fd)
-    let more = try {
+    let state: SendState = try {
         while caller.sent < caller.outbox.len() {
-            caller.sent += std.sys.Net.send_from(f, caller.outbox, caller.sent)?
+            let n = std.sys.Net.send_from(f, caller.outbox, caller.sent)?
+            if n == 0 { fail std.sys.io(.Invalid, "zero write") }
+            caller.sent += n
         }
-        false
+        .Done
     } catch {
-        std.sys.IoError { kind, .. } => kind == .WouldBlock,
+        std.sys.IoError { kind, .. } => if kind == .WouldBlock { .Blocked } else { .Failed },
     }
     let _ = std.os.into_raw(move f)
-    if !more { return .Over }
-    let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
-    try {
-        std.sys.Poll.modify(mut poll, fd, token, std.sys.Interest.of(.Writable))?
-        .Stay
-    } catch {
-        std.sys.IoError { .. } => .Over,
+    if state == .Failed { return .Over }
+    if state == .Done {
+        if !caller.keep_alive { return .Over }
+        caller.outbox.clear()
+        caller.sent = 0
+        caller.keep_alive = false
+        caller.idle = true
+        caller.since_ns = now.ns
+        if caller.want_write {
+            let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
+            let ok = try {
+                std.sys.Poll.modify(mut poll, fd, token, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !ok { return .Over }
+            caller.want_write = false
+        }
+        return .Stay
     }
+    if !caller.want_write {
+        let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
+        let ok = try {
+            std.sys.Poll.modify(mut poll, fd, token, std.sys.Interest.of(.Writable))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok { return .Over }
+        caller.want_write = true
+    }
+    .Stay
 }
 
 /// Reads what the program at the other end of the pipe says, and passes it on to those who asked.
-priv fn Desk.hear(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe) needs { std.sys.Net, std.sys.Poll } {
+priv fn Desk.hear(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe, now: Now) needs { std.sys.Net, std.sys.Poll } {
     let f = std.os.from_raw(d.pipe)
     let fine = try {
         for _ in 0..HEAR_MOST {
@@ -422,7 +648,7 @@ priv fn Desk.hear(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe) needs { st
     while fine {
         let said = read_said(heard, at) catch { Garbled { .. } => { fine = false; break } }
         let .Some(one) = said else { break }
-        d.pass_on(one, heard.view_range(one.from, one.to), mut poll)
+        d.pass_on(one, heard.view_range(one.from, one.to), mut poll, now)
         at = one.to
     }
     heard.consume(at)
@@ -431,13 +657,14 @@ priv fn Desk.hear(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe) needs { st
 }
 
 /// Gives a page to the caller who asked for it, if it is still there.
-priv fn Desk.pass_on(mut d: Desk, said: Said, body: [u8], mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+priv fn Desk.pass_on(mut d: Desk, said: Said, body: [u8], mut poll: std.sys.Poller, now: Now) needs { std.sys.Net, std.sys.Poll } {
     let .Some(fd) = d.asked.remove(said.number) else { return }
     let .Some(caller) = d.callers.remove(fd) else { return }
     if caller.question != said.number { d.callers.insert(fd, move caller); return }
     caller.question = 0
-    caller.outbox = page(if said.found { "200 OK" } else { "404 Not Found" }, body)
-    let way = send_out(fd, mut caller, mut poll)
+    let ka = caller.keep_alive
+    caller.outbox = page_with_conn(if said.found { "200 OK" } else { "404 Not Found" }, body, ka)
+    let way = send_out(fd, mut caller, mut poll, now)
     d.settle(fd, move caller, way, mut poll)
 }
 
@@ -795,11 +1022,12 @@ pub fn Desk.notify_blocks(mut d: Desk, mut l: Ledger, mut poll: std.sys.Poller) 
     if sig_changed { d.sync_watch_seals(mut l.courier) }
 }
 
-/// Hangs up on callers that take too long, pings active WebSocket clients, and drops idle ones.
+/// Hangs up on callers that take too long (5s idle for keep-alive, 30s active), pings active WebSocket clients, and drops idle ones.
 pub fn Desk.sweep(mut d: Desk, mut poll: std.sys.Poller, mut courier: Courier, now: Now) needs { std.sys.Net, std.sys.Poll } {
     for fd in d.callers.keys() {
         let .Some(caller) = d.callers.get_view(fd) else { continue }
-        if now.ns - caller.since_ns < CALLER_NS { continue }
+        let limit = if caller.idle && caller.question == 0 && caller.outbox.is_empty() { KEEP_ALIVE_IDLE_NS } else { CALLER_NS }
+        if now.ns < caller.since_ns || now.ns - caller.since_ns < limit { continue }
         if caller.question > 0 { let _ = d.asked.remove(caller.question) }
         let _ = d.callers.remove(fd)
         std.sys.Poll.deregister(mut poll, fd) ?? ()
