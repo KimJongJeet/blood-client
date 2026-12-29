@@ -15,6 +15,7 @@ import { DrawRail } from "./chart/DrawRail";
 import { follow, type State } from "./chart/follow";
 import { Foot } from "./chart/Foot";
 import { Legend } from "./chart/Legend";
+import { MarkerBadgeIcon } from "./chart/MarkerBadgeIcon";
 import type { HoveredBubbleMark } from "./chart/markers-primitive";
 import { Overlays, useOverlayPrefs } from "./chart/Overlays";
 
@@ -241,17 +242,22 @@ function HoverBubbleTooltip({
   const maxW = boxEl?.clientWidth ?? 600;
   const maxH = boxEl?.clientHeight ?? 400;
 
-  const tooltipW = 196;
-  const tooltipH = 74;
-  const clampedLeft = Math.min(Math.max(x - tooltipW / 2, 8), Math.max(8, maxW - tooltipW - 8));
-  const preferAbove = y - tooltipH - 14 >= 8;
+  // Keep tooltip strictly inside the candle plot area so it never crashes into the right Y-axis price column.
+  const priceAxisReserve = maxW < 520 ? 72 : 88;
+  const plotRight = Math.max(204, maxW - priceAxisReserve);
+  const tooltipW = 192;
+  const tooltipH = extraCount > 0 ? 76 : 56;
+  const clampedLeft = Math.min(Math.max(x - tooltipW / 2, 10), Math.max(10, plotRight - tooltipW - 10));
+  const preferAbove = y - tooltipH - 18 >= 10;
   const clampedTop = preferAbove
-    ? y - tooltipH - 14
-    : Math.min(y + 16, Math.max(8, maxH - tooltipH - 8));
+    ? y - tooltipH - 18
+    : Math.min(y + 20, Math.max(10, maxH - tooltipH - 10));
+  const caretLeft = Math.min(Math.max(x - clampedLeft, 14), tooltipW - 14);
 
   const roleName = ROLE_LABELS[mark.role];
   const sideLabel = mark.buy ? "Buy" : "Sell";
   const sideTone = mark.buy ? "text-up" : "text-down";
+  const accentBar = mark.buy ? "border-l-up" : "border-l-down";
   const nowSec = Date.now() / 1000;
   const markTimeSec = mark.at > 1e12 ? mark.at / 1000 : mark.at;
   const ageText = age(Math.max(0, nowSec - markTimeSec));
@@ -259,27 +265,39 @@ function HoverBubbleTooltip({
   return (
     <div
       style={{ left: clampedLeft, top: clampedTop, width: tooltipW }}
-      className="pointer-events-none absolute z-20 rounded-[8px] border border-white/15 bg-[#121215]/95 px-2.5 py-1.5 text-[11.5px] leading-4 tabular-nums shadow-[0_12px_28px_rgba(0,0,0,0.72)] backdrop-blur-sm"
+      className={`pointer-events-none absolute z-20 rounded-[8px] border border-white/14 border-l-2 ${accentBar} bg-[#101013]/96 px-2.5 py-1.5 text-[11.5px] leading-4 tabular-nums shadow-[0_12px_28px_rgba(0,0,0,0.78)] backdrop-blur-sm`}
     >
-      <div className="flex items-center justify-between gap-2">
-        <span className="font-semibold text-bone">
-          {roleName} <span className={sideTone}>{sideLabel}</span>
-          {mark.count > 1 && <span className="ml-1 text-white/50">×{mark.count}</span>}
-        </span>
-        <span className={`font-semibold ${sideTone}`}>{dollars(mark.usd)}</span>
+      <div className="flex items-center justify-between gap-2.5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <MarkerBadgeIcon role={mark.role} buy={mark.buy} size={18} className="shrink-0" />
+          <span className="truncate font-semibold text-bone">
+            {roleName} <span className={sideTone}>{sideLabel}</span>
+            {mark.count > 1 && (
+              <span className="ml-1 font-mono text-[10.5px] font-normal text-white/55">×{mark.count}</span>
+            )}
+          </span>
+        </div>
+        <span className={`shrink-0 whitespace-nowrap font-semibold ${sideTone}`}>{dollars(mark.usd)}</span>
       </div>
-      <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-white/55">
-        <span>
+      <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-white/50">
+        <span className="truncate">
           {cut?.what === "price" ? "Price" : "MC"}{" "}
-          <span className="text-white/80">{formatCutLevel(mark.close, cut)}</span>
+          <span className="font-medium text-white/85">{formatCutLevel(mark.close, cut)}</span>
         </span>
-        <span>{ageText} ago</span>
+        <span className="shrink-0 whitespace-nowrap">{ageText} ago</span>
       </div>
       {extraCount > 0 && (
-        <div className="mt-0.5 text-[10.5px] text-white/45">
+        <div className="mt-1 border-t border-white/10 pt-1 text-[10px] leading-3.5 text-white/50">
           +{extraCount} more {extraCount === 1 ? "marker" : "markers"} on candle
         </div>
       )}
+      <span
+        aria-hidden
+        style={{ left: caretLeft }}
+        className={`absolute size-2 -translate-x-1/2 rotate-45 border-white/14 bg-[#101013] ${
+          preferAbove ? "-bottom-[5px] border-b border-r" : "-top-[5px] border-l border-t"
+        }`}
+      />
     </div>
   );
 }

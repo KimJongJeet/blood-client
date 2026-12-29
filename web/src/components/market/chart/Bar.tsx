@@ -29,6 +29,7 @@ import {
   INDICATOR_META,
   type IndicatorId,
 } from "./indicators";
+import { MarkerBadgeIcon } from "./MarkerBadgeIcon";
 import {
   type OverlayLines,
   type OverlayPrefs,
@@ -67,12 +68,12 @@ const STYLE_OPTIONS: { id: ChartStyle; label: string; icon: Icon }[] = [
 
 const INDICATOR_IDS: IndicatorId[] = ["ema9", "ema20", "ema50", "vwap", "bb"];
 
-const MARK_ROWS: { role: MarkRole; label: string; keyText: string; up: string; down: string }[] = [
-  { role: "dev", label: "Dev", keyText: "DB / DS", up: "#16a34a", down: "#dc2626" },
-  { role: "mine", label: "Mine", keyText: "B / S", up: "#f7f4f3", down: "#ff6f68" },
-  { role: "sniper", label: "Snipers", keyText: "SB / SS", up: "#d97706", down: "#92400e" },
-  { role: "bundler", label: "Bundlers", keyText: "BND", up: "#fb923c", down: "#b91c1c" },
-  { role: "whale", label: "Whales", keyText: "W · $1K+", up: "#0d9488", down: "#be123c" },
+const MARK_ROWS: { role: MarkRole; label: string; hint?: string }[] = [
+  { role: "dev", label: "Dev" },
+  { role: "mine", label: "Mine" },
+  { role: "sniper", label: "Snipers" },
+  { role: "bundler", label: "Bundlers" },
+  { role: "whale", label: "Whales", hint: "$1K+" },
 ];
 
 const LINE_ROWS: { kind: keyof OverlayLines; label: string; style: "dashed" | "dotted"; color: string }[] = [
@@ -406,10 +407,10 @@ export function Bar({
               <div
                 role="menu"
                 aria-label="Chart display options"
-                className={`${MENU} -left-10 w-[238px] @min-[640px]:left-0`}
+                className={`${MENU} -left-10 max-h-[min(390px,calc(100vh-160px))] w-[238px] overflow-y-auto @min-[640px]:left-0`}
               >
                 {/* Trade Markers */}
-                <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-white/45">
+                <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-white/45">
                   <span>Trade markers</span>
                   <button
                     type="button"
@@ -419,8 +420,8 @@ export function Bar({
                     {anyMarks ? "Hide all" : "Show default"}
                   </button>
                 </div>
-                <div className="flex flex-col gap-0.5">
-                  {MARK_ROWS.map(({ role, label, keyText, up, down }) => {
+                <div className="mt-0.5 flex flex-col gap-0.5">
+                  {MARK_ROWS.map(({ role, label, hint }) => {
                     const active = overlays.marks[role];
                     return (
                       <button
@@ -429,27 +430,34 @@ export function Bar({
                         role="menuitemcheckbox"
                         aria-checked={active}
                         onClick={() => toggleMarkRole(role)}
-                        className={`flex h-7 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] transition-colors ${
+                        className={`flex h-[25px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] transition-colors ${
                           active
                             ? "text-white hover:bg-white/[0.08]"
                             : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"
                         }`}
                       >
-                        <span aria-hidden className="flex w-3.5 shrink-0 items-center justify-center gap-0.5">
-                          <span className="size-[6px] rounded-[2px]" style={{ backgroundColor: up }} />
-                          <span className="size-[6px] rounded-[2px]" style={{ backgroundColor: down }} />
+                        <span
+                          aria-hidden
+                          className={`inline-flex shrink-0 items-center gap-1 transition-opacity ${
+                            active ? "opacity-100" : "opacity-50"
+                          }`}
+                        >
+                          <MarkerBadgeIcon role={role} buy={true} size={16} />
+                          <MarkerBadgeIcon role={role} buy={false} size={16} />
                         </span>
-                        <span className="font-medium">{label}</span>
-                        <span className="ml-auto font-mono text-[10.5px] text-white/40">{keyText}</span>
-                        <span className="grid w-4 place-items-center text-white">
-                          {active && <Check size={13} weight="bold" aria-hidden />}
+                        <span className="inline-flex items-baseline gap-1.5 font-medium">
+                          <span>{label}</span>
+                          {hint && <span className="font-mono text-[10px] font-normal text-white/40">{hint}</span>}
+                        </span>
+                        <span className="ml-auto grid w-4 place-items-center text-white">
+                          {active && <Check size={12} weight="bold" aria-hidden />}
                         </span>
                       </button>
                     );
                   })}
                 </div>
 
-                <div className="my-1.5 h-px bg-white/10" />
+                <div className="my-1 h-px bg-white/10" />
 
                 {/* Price Lines */}
                 <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-medium text-white/45">
@@ -472,7 +480,7 @@ export function Bar({
                         role="menuitemcheckbox"
                         aria-checked={active}
                         onClick={() => toggleLineKind(kind)}
-                        className={`flex h-7 w-full items-center gap-2 rounded-[7px] px-2 text-left text-[12.5px] transition-colors ${
+                        className={`flex h-[25px] w-full items-center gap-2 rounded-[6px] px-2 text-left text-[12px] transition-colors ${
                           active
                             ? "text-white hover:bg-white/[0.08]"
                             : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"
@@ -485,18 +493,18 @@ export function Bar({
                         />
                         <span className="font-medium">{label}</span>
                         <span className="ml-auto grid w-4 place-items-center text-white">
-                          {active && <Check size={13} weight="bold" aria-hidden />}
+                          {active && <Check size={12} weight="bold" aria-hidden />}
                         </span>
                       </button>
                     );
                   })}
                 </div>
 
-                <div className="my-1.5 h-px bg-white/10" />
+                <div className="my-1 h-px bg-white/10" />
 
-                {/* Canvas layers */}
+                {/* Canvas layers — compact 3-column toggle row so menu never clips below chart pane */}
                 <div className="px-2 py-0.5 text-[11px] font-medium text-white/45">Canvas</div>
-                <div className="mt-0.5 flex flex-col gap-0.5">
+                <div className="mt-0.5 grid grid-cols-3 gap-1 px-0.5">
                   <CanvasToggle
                     label="Volume"
                     checked={showVolume}
@@ -508,7 +516,8 @@ export function Bar({
                     onToggle={() => choose({ showGrid: !showGrid })}
                   />
                   <CanvasToggle
-                    label="Watermark"
+                    label="Mark"
+                    title="Token watermark"
                     checked={showWatermark}
                     onToggle={() => choose({ showWatermark: !showWatermark })}
                   />
@@ -717,10 +726,12 @@ function InlinePair<T extends string>({
 
 function CanvasToggle({
   label,
+  title,
   checked,
   onToggle,
 }: {
   label: string;
+  title?: string;
   checked: boolean;
   onToggle: () => void;
 }) {
@@ -729,17 +740,15 @@ function CanvasToggle({
       type="button"
       role="menuitemcheckbox"
       aria-checked={checked}
+      title={title}
       onClick={onToggle}
-      className={`flex h-7 w-full items-center justify-between rounded-[7px] px-2 text-left text-[12.5px] transition-colors ${
+      className={`flex h-[26px] items-center justify-center gap-1 rounded-[6px] px-1.5 text-[11.5px] font-medium transition-colors ${
         checked
-          ? "text-white hover:bg-white/[0.08]"
+          ? "bg-white/[0.1] text-white hover:bg-white/[0.14]"
           : "text-white/50 hover:bg-white/[0.06] hover:text-white/80"
       }`}
     >
-      <span className="font-medium">{label}</span>
-      <span className="grid w-4 place-items-center text-white">
-        {checked && <Check size={13} weight="bold" aria-hidden />}
-      </span>
+      <span>{label}</span>
     </button>
   );
 }

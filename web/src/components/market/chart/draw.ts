@@ -110,6 +110,7 @@ const MAX_WHALE_MARKERS = 25;
 /** Maximum undo/redo drawing history snapshots kept in memory. */
 const MAX_HISTORY = 50;
 
+/** Matches `ROLE_PRIORITY` in `markers-primitive.ts` so candle-side stacking is deterministic. */
 const ROLE_ORDER: Record<MarkRole, number> = {
   mine: 0,
   dev: 1,
@@ -125,15 +126,15 @@ function clamp(value: number, min: number, max: number): number {
 function badgeLabel(role: MarkRole, buy: boolean): string {
   switch (role) {
     case "dev":
-      return buy ? "DB" : "DS";
+      return buy ? "Dev Buy" : "Dev Sell";
     case "mine":
-      return buy ? "B" : "S";
+      return buy ? "My Buy" : "My Sell";
     case "sniper":
-      return buy ? "SB" : "SS";
+      return buy ? "Sniper Buy" : "Sniper Sell";
     case "bundler":
-      return "BND";
+      return buy ? "Bundler Buy" : "Bundler Sell";
     case "whale":
-      return "W";
+      return buy ? "Whale Buy" : "Whale Sell";
   }
 }
 
@@ -291,6 +292,7 @@ export class Drawing {
   private priceLines: IPriceLine[] = [];
   private desiredLines: ChartLine[] = [];
   private renderedLines: ChartLine[] = [];
+  private lastNarrowLines: boolean | null = null;
   private pointed: number | null = null;
   private hoveredMark: HoveredBubbleMark | null = null;
   /** How far two marks of the axis are apart, where the usual digits do not show it. */
@@ -362,7 +364,7 @@ export class Drawing {
       crosshair: { mode: CrosshairMode.Normal, vertLine: cross, horzLine: cross },
       rightPriceScale: {
         borderColor: "rgba(255, 255, 255, 0.1)",
-        scaleMargins: { top: 0.10, bottom: 0.18 },
+        scaleMargins: { top: 0.14, bottom: 0.20 },
         entireTextOnly: true,
       },
       timeScale: {
@@ -1000,16 +1002,23 @@ export class Drawing {
     }
   }
 
-  /** Keeps the candles and ATH line clear of the two-line OHLC legend above them. */
+  /** Keeps candles, ATH line, and 20px trade marker medallions clear of the top legend and bottom axis/volume bars. */
   private fit() {
     const [wide, tall] = [this.box.clientWidth, this.box.clientHeight];
     if (!wide || !tall) return;
-    const top = Math.min((wide < 520 ? 74 : 44) / tall, 0.30);
-    const bottom = this.showVolume ? 0.20 : 0.08;
+    const top = Math.min(Math.max(0.14, (wide < 520 ? 84 : 68) / tall), 0.30);
+    const bottom = this.showVolume
+      ? Math.min(Math.max(0.20, 64 / tall), 0.26)
+      : Math.min(Math.max(0.14, 48 / tall), 0.22);
     this.chart.priceScale("right").applyOptions({
       scaleMargins: { top, bottom },
       minimumWidth: wide < 520 ? 66 : 74,
     });
+    const narrow = wide < 500;
+    if (this.lastNarrowLines !== narrow) {
+      this.lastNarrowLines = narrow;
+      this.syncPriceLines(true);
+    }
   }
 
   private applyChartStyleOptions() {
@@ -1176,9 +1185,13 @@ export class Drawing {
     if (!force && sameLines(this.renderedLines, this.desiredLines)) return;
     this.clearPriceLines();
     const narrow = this.box.clientWidth > 0 && this.box.clientWidth < 500;
+    this.lastNarrowLines = narrow;
+    const latestClose = this.candles[this.candles.length - 1]?.close ?? 0;
     for (const line of this.desiredLines) {
       if (!Number.isFinite(line.price) || line.price <= 0) continue;
       const pill = axisPillForLine(line.id);
+      const nearLivePrice = latestClose > 0 && Math.abs(line.price - latestClose) / latestClose < 0.08;
+      const showAxisLabel = !narrow && pill.visible && !nearLivePrice;
       this.priceLines.push(
         this.bodies.createPriceLine({
           id: line.id,
@@ -1188,9 +1201,9 @@ export class Drawing {
           lineWidth: 1,
           lineStyle: this.resolveLineStyle(line.style),
           lineVisible: true,
-          axisLabelVisible: pill.visible,
-          ...(pill.bg ? { axisLabelColor: pill.bg } : {}),
-          ...(pill.text ? { axisLabelTextColor: pill.text } : {}),
+          axisLabelVisible: showAxisLabel,
+          ...(showAxisLabel && pill.bg ? { axisLabelColor: pill.bg } : {}),
+          ...(showAxisLabel && pill.text ? { axisLabelTextColor: pill.text } : {}),
         }),
       );
     }

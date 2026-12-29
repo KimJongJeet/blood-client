@@ -115,6 +115,15 @@ export function useOverlayPrefs(): OverlayPrefs {
   return prefs;
 }
 
+/** Case-insensitive lookup for live feed trader marks (`dev`, `bundler`, `sniper`, etc.). */
+function hasMark(marks: readonly string[] | undefined, target: string): boolean {
+  if (!marks?.length) return false;
+  for (const mark of marks) {
+    if (mark.toLowerCase() === target) return true;
+  }
+  return false;
+}
+
 /** Converts a USD-per-token price into the active chart cut's Y-axis unit. */
 function toChartUnit(usdPrice: number | null | undefined, cut: Cut, supply: number | null, sol: number | null): number | null {
   if (usdPrice == null || !Number.isFinite(usdPrice) || usdPrice <= 0) return null;
@@ -173,9 +182,27 @@ export function Overlays({
     () => null,
   );
 
+  const creatorWallets = useMemo(() => {
+    const set = new Set<string>();
+    if (maker) set.add(maker);
+    const nodes = safety?.forensics?.nodes;
+    if (nodes) {
+      for (const node of nodes) {
+        if (node.roles.includes("creator")) set.add(node.address);
+      }
+    }
+    return set;
+  }, [maker, safety?.forensics?.nodes]);
+
+  const primaryMaker = useMemo(() => {
+    if (maker) return maker;
+    const creatorNode = safety?.forensics?.nodes.find((node) => node.roles.includes("creator"));
+    return creatorNode?.address ?? null;
+  }, [maker, safety?.forensics?.nodes]);
+
   // Poll historical creator trades when Dev markers are enabled.
   useEffect(() => {
-    if (!maker || !prefs.marks.dev) {
+    if (!primaryMaker || !prefs.marks.dev) {
       setKnownDev([]);
       return;
     }
@@ -183,7 +210,7 @@ export function Overlays({
     let timer: ReturnType<typeof setTimeout>;
     let had: Own[] = [];
     const round = async () => {
-      if (!document.hidden) had = await ownTrades(mint, maker, had).catch(() => had);
+      if (!document.hidden) had = await ownTrades(mint, primaryMaker, had).catch(() => had);
       if (gone) return;
       setKnownDev(had);
       timer = setTimeout(round, CREATOR_POLL_MS);
@@ -193,16 +220,35 @@ export function Overlays({
       gone = true;
       clearTimeout(timer);
     };
-  }, [mint, maker, prefs.marks.dev]);
+  }, [mint, primaryMaker, prefs.marks.dev]);
 
   const bundlerWallets = useMemo(() => {
     const set = new Set<string>();
     const forensics = safety?.forensics;
     if (!forensics) return set;
-    for (const addr of forensics.block0Bundlers.wallets) set.add(addr);
-    for (const addr of forensics.delayedBundlers.wallets) set.add(addr);
+    const addBundler = (addr: string) => {
+      if (!creatorWallets.has(addr)) set.add(addr);
+    };
+    for (const addr of forensics.block0Bundlers.wallets) addBundler(addr);
+    for (const addr of forensics.delayedBundlers.wallets) addBundler(addr);
+    for (const addr of forensics.syncWaves?.wallets ?? []) addBundler(addr);
+    for (const node of forensics.nodes) {
+      if (node.isHub) continue;
+      if (
+        node.roles.includes("bundler") ||
+        node.roles.includes("delayed") ||
+        node.roles.includes("sync")
+      ) {
+        addBundler(node.address);
+      }
+    }
+    for (const cluster of forensics.clusters) {
+      if (cluster.kind === "bundle" || cluster.kind === "sync") {
+        for (const addr of cluster.wallets) addBundler(addr);
+      }
+    }
     return set;
-  }, [safety?.forensics]);
+  }, [safety?.forensics, creatorWallets]);
 
   const sniperWallets = useMemo(() => {
     const set = new Set<string>();
@@ -210,31 +256,29 @@ export function Overlays({
     if (!nodes) return set;
     for (const node of nodes) {
       if (node.isHub) continue;
-      if (node.slotDelta !== null && node.slotDelta <= SNIPER_MAX_SLOT_DELTA) {
+      if (creatorWallets.has(node.address) || bundlerWallets.has(node.address)) continue;
+      if (node.slotDelta !== null && node.slotDelta >= 0 && node.slotDelta <= SNIPER_MAX_SLOT_DELTA) {
         set.add(node.address);
       }
     }
     return set;
-  }, [safety?.forensics?.nodes]);
+  }, [safety?.forensics?.nodes, creatorWallets, bundlerWallets]);
 
   const events = useMemo<ChartMarkEvent[]>(() => {
     const out: ChartMarkEvent[] = [];
     const live = trades ?? [];
     const tagged = new Set<string>();
 
-    if (prefs.marks.dev && maker) {
-      const devMap = new Map<string, Own>(knownDev.map((one) => [one.id, one]));
-      for (const trade of live) {
-        if (trade.trader === maker) {
-          devMap.set(trade.id, { id: trade.id, at: trade.at, buy: trade.buy, usd: trade.usd });
-        }
-      }
-      for (const item of devMap.values()) {
-        tagged.add(item.id);
-        out.push({ id: item.id, at: item.at, buy: item.buy, usd: item.usd, role: "dev" });
-      }
-    }
+    const isMine = (trader: string): boolean => Boolean(address && trader === address);
+    const isDev = (trader: string, marks?: readonly string[]): boolean =>
+      creatorWallets.has(trader) || hasMark(marks, "dev") || hasMark(marks, "creator");
+    const isBundler = (trader: string, marks?: readonly string[]): boolean =>
+      bundlerWallets.has(trader) || hasMark(marks, "bundler") || hasMark(marks, "bundle");
+    const isSniper = (trader: string, marks?: readonly string[]): boolean =>
+      sniperWallets.has(trader) || hasMark(marks, "sniper");
 
+    // Priority order: mine > dev > bundler > sniper > whale.
+    // Deduplicate by trade ID across all roles so a single trade never spawns overlapping icons.
     if (prefs.marks.mine && address) {
       const myMap = new Map<string, Own>();
       for (const trade of myHistory ?? []) {
@@ -246,15 +290,31 @@ export function Overlays({
         }
       }
       for (const item of myMap.values()) {
+        if (tagged.has(item.id)) continue;
         tagged.add(item.id);
         out.push({ id: item.id, at: item.at, buy: item.buy, usd: item.usd, role: "mine" });
       }
     }
 
-    if (prefs.marks.bundler && bundlerWallets.size > 0) {
+    if (prefs.marks.dev) {
+      const devMap = new Map<string, Own>(knownDev.map((one) => [one.id, one]));
       for (const trade of live) {
-        if (!bundlerWallets.has(trade.trader)) continue;
+        if (isDev(trade.trader, trade.marks)) {
+          devMap.set(trade.id, { id: trade.id, at: trade.at, buy: trade.buy, usd: trade.usd });
+        }
+      }
+      for (const item of devMap.values()) {
+        if (tagged.has(item.id)) continue;
+        tagged.add(item.id);
+        out.push({ id: item.id, at: item.at, buy: item.buy, usd: item.usd, role: "dev" });
+      }
+    }
+
+    if (prefs.marks.bundler) {
+      for (const trade of live) {
+        if (!isBundler(trade.trader, trade.marks)) continue;
         if (tagged.has(trade.id)) continue;
+        if (isMine(trade.trader) || isDev(trade.trader, trade.marks)) continue;
         tagged.add(trade.id);
         out.push({ id: trade.id, at: trade.at, buy: trade.buy, usd: trade.usd, role: "bundler" });
       }
@@ -262,13 +322,12 @@ export function Overlays({
 
     if (prefs.marks.sniper) {
       for (const trade of live) {
-        const isSniper = sniperWallets.has(trade.trader) || trade.marks?.includes("sniper") === true;
-        if (!isSniper) continue;
-        // Never duplicate a trade already covered by dev, mine, or bundler roles.
+        if (!isSniper(trade.trader, trade.marks)) continue;
         if (tagged.has(trade.id)) continue;
-        if (maker && trade.trader === maker) continue;
-        if (address && trade.trader === address) continue;
-        if (bundlerWallets.has(trade.trader)) continue;
+        // Never duplicate or reclassify a trade covered by mine, dev, or bundler roles.
+        if (isMine(trade.trader) || isDev(trade.trader, trade.marks) || isBundler(trade.trader, trade.marks)) {
+          continue;
+        }
         tagged.add(trade.id);
         out.push({ id: trade.id, at: trade.at, buy: trade.buy, usd: trade.usd, role: "sniper" });
       }
@@ -279,16 +338,17 @@ export function Overlays({
         if (trade.usd < WHALE_MIN_USD) continue;
         // Avoid stacking a redundant whale mark on trades already tagged by a specific active role.
         if (tagged.has(trade.id)) continue;
-        if (prefs.marks.dev && maker && trade.trader === maker) continue;
-        if (prefs.marks.mine && address && trade.trader === address) continue;
-        if (prefs.marks.bundler && bundlerWallets.has(trade.trader)) continue;
-        if (prefs.marks.sniper && (sniperWallets.has(trade.trader) || trade.marks?.includes("sniper"))) continue;
+        if (prefs.marks.mine && isMine(trade.trader)) continue;
+        if (prefs.marks.dev && isDev(trade.trader, trade.marks)) continue;
+        if (prefs.marks.bundler && isBundler(trade.trader, trade.marks)) continue;
+        if (prefs.marks.sniper && isSniper(trade.trader, trade.marks)) continue;
+        tagged.add(trade.id);
         out.push({ id: trade.id, at: trade.at, buy: trade.buy, usd: trade.usd, role: "whale" });
       }
     }
 
     return out;
-  }, [trades, knownDev, myHistory, maker, address, bundlerWallets, sniperWallets, prefs.marks]);
+  }, [trades, knownDev, myHistory, address, creatorWallets, bundlerWallets, sniperWallets, prefs.marks]);
 
   useEffect(() => {
     drawing.setEvents(events);

@@ -9,6 +9,8 @@ import { amount, dollars, percent, price } from "@/lib/money";
 import { SolMark, VenueMark } from "../../icons/BrandIcons";
 import { type Drawing, ends, type RoleFlow } from "./draw";
 import { INDICATOR_META, type IndicatorValues } from "./indicators";
+import type { BubbleMarkRole } from "./marker-glyphs";
+import { MarkerBadgeIcon } from "./MarkerBadgeIcon";
 
 function formatCutValue(value: number | null | undefined, cut: Cut): string {
   if (value == null || !Number.isFinite(value)) return "-";
@@ -98,11 +100,11 @@ export function Legend({
           <span className={`font-medium ${tone}`}>{percent(pctMove)}</span>
         </span>
 
-        <span className="hidden flex-wrap items-center gap-x-2 @min-[540px]:inline-flex">
-          <FlowReadout label="Dev" flow={flow.dev} buyTone="text-up" sellTone="text-down" />
-          <FlowReadout label="You" flow={flow.mine} buyTone="text-bone" sellTone="text-accent" />
-          <FlowReadout label="Snipers" flow={flow.sniper} buyTone="text-[#fde68a]" sellTone="text-[#f59e0b]" />
-          <FlowReadout label="Bundlers" flow={flow.bundler} buyTone="text-[#fb923c]" sellTone="text-down" />
+        <span className="hidden flex-wrap items-center gap-x-2.5 @min-[540px]:inline-flex">
+          <FlowReadout role="dev" label="Dev" flow={flow.dev} />
+          <FlowReadout role="mine" label="You" flow={flow.mine} />
+          <FlowReadout role="sniper" label="Snipers" flow={flow.sniper} />
+          <FlowReadout role="bundler" label="Bundlers" flow={flow.bundler} />
         </span>
       </div>
 
@@ -235,23 +237,22 @@ function IndicatorReadouts({
 }
 
 function FlowReadout({
+  role,
   label,
   flow,
-  buyTone,
-  sellTone,
 }: {
+  role: BubbleMarkRole;
   label: string;
   flow: RoleFlow | undefined;
-  buyTone: string;
-  sellTone: string;
 }) {
   if (!flow || (flow.bought <= 0 && flow.sold <= 0)) return null;
   return (
-    <span>
-      {label}{" "}
-      {flow.bought > 0 && <span className={`font-medium ${buyTone}`}>bought {dollars(flow.bought)}</span>}
-      {flow.bought > 0 && flow.sold > 0 && <span className="mx-1 text-white/30">·</span>}
-      {flow.sold > 0 && <span className={`font-medium ${sellTone}`}>sold {dollars(flow.sold)}</span>}
+    <span className="inline-flex items-center gap-1">
+      <MarkerBadgeIcon role={role} buy={flow.bought >= flow.sold} size={13} />
+      <span>{label}</span>
+      {flow.bought > 0 && <span className="font-medium text-up">bought {dollars(flow.bought)}</span>}
+      {flow.bought > 0 && flow.sold > 0 && <span className="text-white/30">·</span>}
+      {flow.sold > 0 && <span className="font-medium text-down">sold {dollars(flow.sold)}</span>}
     </span>
   );
 }

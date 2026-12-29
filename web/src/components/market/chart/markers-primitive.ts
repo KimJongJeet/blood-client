@@ -9,7 +9,14 @@ import type {
   UTCTimestamp,
 } from "lightweight-charts";
 
-export type BubbleMarkRole = "dev" | "mine" | "sniper" | "bundler" | "whale";
+import {
+  drawMarkerGlyph,
+  getMarkerStyle,
+  MARKER_DASH_STEM,
+  type BubbleMarkRole,
+} from "./marker-glyphs.ts";
+
+export type { BubbleMarkRole } from "./marker-glyphs.ts";
 
 export type BubbleMark = {
   /** Candle timestamp in unix seconds (unshifted). */
@@ -38,17 +45,7 @@ export type HoveredBubbleMark = {
   extraCount: number;
 };
 
-type BubbleVisualStyle = {
-  fill: string;
-  hoverFill: string;
-  ring: string;
-  hoverRing: string;
-  ringWidth: number;
-  text: string;
-  fallbackLabel: string;
-};
-
-type CandleSideGroup = {
+export type CandleSideGroup = {
   time: number;
   shiftedTime: UTCTimestamp;
   buy: boolean;
@@ -83,15 +80,15 @@ type DeferredHover = {
 };
 
 const TWO_PI = Math.PI * 2;
-/** Maximum visible circular badges stacked per candle-side before showing a +N chip. */
-const MAX_STACK_PER_SIDE = 3;
-/** Adaptive bubble radius bounds in CSS pixels. */
-const RADIUS_ROOMY = 8.5;
-const RADIUS_TIGHT = 6.8;
+/** Maximum visible circular medallions stacked per candle-side before showing a +N chip. */
+export const MAX_STACK_PER_SIDE = 3;
+/** Adaptive bubble radius bounds in CSS pixels tuned for crisp vector icons. */
+const RADIUS_ROOMY = 10;
+const RADIUS_TIGHT = 7.8;
 const BAR_SPACING_ROOMY = 8;
 const BAR_SPACING_TIGHT = 2.5;
-/** Vertical viewport clamp bounds so badges never clip at the pane edges. */
-const EDGE_TOP_MARGIN = 16;
+/** Vertical viewport clamp bounds so medallions never clip at the pane edges. */
+const EDGE_TOP_MARGIN = 18;
 const EDGE_BOTTOM_MARGIN = 18;
 /** Skip bubbles for candles panned far outside the vertical viewport. */
 const VERTICAL_CULL_PAD = 44;
@@ -101,127 +98,21 @@ const HIT_PADDING = 4;
 const CHIP_HEIGHT = 12;
 const CHIP_FONT_SIZE = 8;
 
-/** Outer obsidian separation ring and wick-to-bubble hairline stem colors. */
+/** Outer obsidian separation ring and overflow micro-chip styling. */
 const HALO_COLOR = "rgba(13, 13, 14, 0.94)";
 const HALO_WIDTH = 2.4;
-const STEM_COLOR = "rgba(255, 255, 255, 0.22)";
-const STEM_HOVER_COLOR = "rgba(255, 255, 255, 0.44)";
 const CHIP_BG = "#18181b";
 const CHIP_BORDER = "rgba(247, 244, 243, 0.28)";
 const CHIP_TEXT = "#f7f4f3";
 const DEFAULT_FONT_FAMILY = "Inter, ui-sans-serif, system-ui, -apple-system, sans-serif";
 
 /** Stack priority per candle-side: mine > dev > sniper > bundler > whale. */
-const ROLE_PRIORITY: Record<BubbleMarkRole, number> = {
+export const ROLE_PRIORITY: Record<BubbleMarkRole, number> = {
   mine: 0,
   dev: 1,
   sniper: 2,
   bundler: 3,
   whale: 4,
-};
-
-/** Blood obsidian-tuned high-contrast badge palette (restrained tinted rims + dark obsidian cutout halo). */
-const ROLE_STYLE: Record<BubbleMarkRole, { buy: BubbleVisualStyle; sell: BubbleVisualStyle }> = {
-  dev: {
-    buy: {
-      fill: "#15803d",
-      hoverFill: "#16a34a",
-      ring: "rgba(187, 247, 208, 0.48)",
-      hoverRing: "#bbf7d0",
-      ringWidth: 1,
-      text: "#ffffff",
-      fallbackLabel: "DB",
-    },
-    sell: {
-      fill: "#b91c1c",
-      hoverFill: "#dc2626",
-      ring: "rgba(254, 202, 202, 0.48)",
-      hoverRing: "#fecaca",
-      ringWidth: 1,
-      text: "#ffffff",
-      fallbackLabel: "DS",
-    },
-  },
-  mine: {
-    buy: {
-      fill: "#f7f4f3",
-      hoverFill: "#ffffff",
-      ring: "#22c55e",
-      hoverRing: "#4ade80",
-      ringWidth: 1.5,
-      text: "#09090b",
-      fallbackLabel: "B",
-    },
-    sell: {
-      fill: "#2a080c",
-      hoverFill: "#3d0c12",
-      ring: "#ef4444",
-      hoverRing: "#f87171",
-      ringWidth: 1.5,
-      text: "#ff6f68",
-      fallbackLabel: "S",
-    },
-  },
-  sniper: {
-    buy: {
-      fill: "#b45309",
-      hoverFill: "#d97706",
-      ring: "rgba(253, 230, 138, 0.48)",
-      hoverRing: "#fde68a",
-      ringWidth: 1,
-      text: "#ffffff",
-      fallbackLabel: "SB",
-    },
-    sell: {
-      fill: "#92400e",
-      hoverFill: "#b45309",
-      ring: "rgba(253, 230, 138, 0.48)",
-      hoverRing: "#fde68a",
-      ringWidth: 1,
-      text: "#ffffff",
-      fallbackLabel: "SS",
-    },
-  },
-  bundler: {
-    buy: {
-      fill: "#9a3412",
-      hoverFill: "#c2410c",
-      ring: "rgba(251, 146, 60, 0.52)",
-      hoverRing: "#fdba74",
-      ringWidth: 1,
-      text: "#ffffff",
-      fallbackLabel: "BND",
-    },
-    sell: {
-      fill: "#991b1b",
-      hoverFill: "#b91c1c",
-      ring: "rgba(248, 113, 113, 0.52)",
-      hoverRing: "#fca5a5",
-      ringWidth: 1,
-      text: "#ffffff",
-      fallbackLabel: "BND",
-    },
-  },
-  whale: {
-    buy: {
-      fill: "#0f766e",
-      hoverFill: "#0d9488",
-      ring: "rgba(153, 246, 228, 0.48)",
-      hoverRing: "#99f6e4",
-      ringWidth: 1,
-      text: "#ffffff",
-      fallbackLabel: "W",
-    },
-    sell: {
-      fill: "#9f1239",
-      hoverFill: "#be123c",
-      ring: "rgba(253, 164, 175, 0.48)",
-      hoverRing: "#fda4af",
-      ringWidth: 1,
-      text: "#ffffff",
-      fallbackLabel: "W",
-    },
-  },
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -251,7 +142,7 @@ function resolveAnchorPrice(mark: BubbleMark): number {
   return Number.isFinite(mark.close) && mark.close > 0 ? mark.close : 0;
 }
 
-function groupMarks(marks: BubbleMark[], shiftSec: number): CandleSideGroup[] {
+export function groupMarks(marks: BubbleMark[], shiftSec: number): CandleSideGroup[] {
   if (!marks.length) return [];
 
   const byKey = new Map<string, BubbleMark[]>();
@@ -391,11 +282,6 @@ function layoutStackY(
   return { centers, chipY };
 }
 
-function badgeFontSize(labelLength: number, radius: number): number {
-  const scale = labelLength <= 1 ? 1.12 : labelLength === 2 ? 0.88 : 0.68;
-  return Math.max(5.5, Math.round(radius * scale * 2) / 2);
-}
-
 function opticalVerticalOffset(ctx: CanvasRenderingContext2D, text: string): number {
   const metrics = ctx.measureText(text);
   if (
@@ -413,53 +299,52 @@ function drawBubble(
   cy: number,
   radius: number,
   mark: BubbleMark,
-  fontFamily: string,
   hovered: boolean,
 ): void {
-  const palette = mark.buy ? ROLE_STYLE[mark.role].buy : ROLE_STYLE[mark.role].sell;
-  const label = (mark.label.trim() || palette.fallbackLabel).toUpperCase();
+  const palette = getMarkerStyle(mark.role, mark.buy);
   const drawR = hovered ? radius + 1.5 : radius;
-  const ringWidth = hovered ? palette.ringWidth + 0.4 : palette.ringWidth;
+  const ringWidth = hovered ? palette.ringWidth + 0.35 : palette.ringWidth;
+  const outerAccentWidth = palette.outerAccentRing ? 1.25 : 0;
 
-  // 1. Subtle focused rim when hovered (clean, restrained, zero blurry neon shadow).
+  // 1. Crisp white outer focus halo when hovered (clean, matte, zero glossy blur).
   if (hovered) {
     ctx.beginPath();
-    ctx.arc(cx, cy, drawR + HALO_WIDTH + 1.25, 0, TWO_PI);
-    ctx.save();
-    ctx.globalAlpha = 0.28;
-    ctx.fillStyle = palette.hoverRing;
-    ctx.fill();
-    ctx.restore();
+    ctx.arc(cx, cy, drawR + outerAccentWidth + HALO_WIDTH + 1.15, 0, TWO_PI);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = "#f7f4f3";
+    ctx.stroke();
   }
 
-  // 2. Crisp obsidian outer halo so overlapping bubbles cleanly separate from each other and candles.
+  // 2. Crisp obsidian separation halo so medallions cleanly separate from candles and each other.
   ctx.beginPath();
-  ctx.arc(cx, cy, drawR + HALO_WIDTH, 0, TWO_PI);
+  ctx.arc(cx, cy, drawR + outerAccentWidth + HALO_WIDTH, 0, TWO_PI);
   ctx.fillStyle = HALO_COLOR;
   ctx.fill();
 
-  // 3. Solid high-contrast badge fill.
+  // 3. Optional crisp bone-white outer distinction ring (for `mine`: hugs the medallion edge inside the halo).
+  if (palette.outerAccentRing) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, drawR + outerAccentWidth * 0.42, 0, TWO_PI);
+    ctx.lineWidth = outerAccentWidth + 0.2;
+    ctx.strokeStyle = palette.outerAccentRing;
+    ctx.stroke();
+  }
+
+  // 4. Matte high-contrast emerald green (Buy) or Blood crimson (Sell) medallion fill.
   ctx.beginPath();
   ctx.arc(cx, cy, drawR, 0, TWO_PI);
   ctx.fillStyle = hovered ? palette.hoverFill : palette.fill;
   ctx.fill();
 
-  // 4. Razor-sharp inset ring.
+  // 5. Razor-sharp outer semantic ring.
   ctx.beginPath();
   ctx.arc(cx, cy, Math.max(1, drawR - ringWidth * 0.5), 0, TWO_PI);
   ctx.lineWidth = ringWidth;
   ctx.strokeStyle = hovered ? palette.hoverRing : palette.ring;
   ctx.stroke();
 
-  // 5. Crisp optically centered bold label.
-  const fontSize = badgeFontSize(label.length, drawR);
-  ctx.font = `800 ${fontSize}px ${fontFamily}`;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = palette.text;
-  const maxTextWidth = Math.max(6, (drawR - ringWidth - 0.8) * 1.92);
-  const yOffset = opticalVerticalOffset(ctx, label);
-  ctx.fillText(label, cx, cy + yOffset, maxTextWidth);
+  // 6. Crisp HiDPI vector icon glyph centered inside the medallion (zero text labels).
+  drawMarkerGlyph(ctx, mark.role, cx, cy, drawR * 1.44, mark.buy);
 }
 
 function drawOverflowChip(
@@ -502,9 +387,10 @@ function drawOverflowChip(
 }
 
 /**
- * Axiom / TradingView-grade circular trade badge bubble canvas primitive for lightweight-charts 5.4+.
- * Renders role-coded circular badges with obsidian separation halos, hairline wick stems,
- * non-chaotic stacking capped at 3 per candle-side (+N overflow chip), and instant hit-testing.
+ * Axiom / TradingView-grade circular trade medallion canvas primitive for lightweight-charts 5.4+.
+ * Renders universal Buy-emerald / Sell-crimson circular medallions with crisp vector role glyphs,
+ * obsidian separation halos, directional polarity-tinted wick stems, non-chaotic stacking capped
+ * at 3 per candle-side (+N overflow chip), and instant hit-testing.
  */
 export class MarkersPrimitive implements ISeriesPrimitive<Time> {
   private attachedParam: SeriesAttachedParameter<Time> | null = null;
@@ -682,13 +568,21 @@ export class MarkersPrimitive implements ISeriesPrimitive<Time> {
     const { chart, series } = this.attachedParam;
     const timeScale = chart.timeScale();
     const barSpacing = timeScale.options().barSpacing;
-    const radius = width < 460 ? Math.min(adaptiveRadius(barSpacing), 7.4) : adaptiveRadius(barSpacing);
-    const minY = width < 460 ? 52 : EDGE_TOP_MARGIN;
+    const compact = width < 520;
+    const radius = compact
+      ? clamp(Math.min(adaptiveRadius(barSpacing), barSpacing * 0.85, 7.2), 6.2, 7.2)
+      : adaptiveRadius(barSpacing);
+    const minY = compact ? 50 : EDGE_TOP_MARGIN;
     const maxY = Math.max(minY, height - EDGE_BOTTOM_MARGIN);
     const horizontalPad = radius + 14;
-    const minSep = radius * 2.15;
+    const minSep = radius * 2.08;
+    const mobileClusterDist = radius * 2.25;
+    const maxStackForViewport = compact ? 2 : MAX_STACK_PER_SIDE;
+    const dimOthers = this.hovered !== null;
     const placedBuy: { x: number; y: number }[] = [];
     const placedSell: { x: number; y: number }[] = [];
+    const keptMobileBuyX: number[] = [];
+    const keptMobileSellX: number[] = [];
 
     // Narrow scan window to the visible time range when numeric timestamps are available.
     let startIdx = 0;
@@ -715,24 +609,40 @@ export class MarkersPrimitive implements ISeriesPrimitive<Time> {
       if (wickCoord === null || !Number.isFinite(wickCoord)) continue;
       if (wickCoord < -VERTICAL_CULL_PAD || wickCoord > height + VERTICAL_CULL_PAD) continue;
 
+      // On narrow mobile screens, cluster colliding adjacent same-side candles horizontally so medallions never overlap.
+      if (compact) {
+        const keptXs = group.buy ? keptMobileBuyX : keptMobileSellX;
+        const collidesHorizontally = keptXs.some((prevX) => Math.abs(xCoord - prevX) < mobileClusterDist);
+        if (collidesHorizontally) continue;
+        keptXs.push(xCoord);
+      }
+
+      const visibleSlice = group.visible.slice(0, maxStackForViewport);
+      const extraCount = group.extraCount + (group.visible.length - visibleSlice.length);
+
       const { centers, chipY } = layoutStackY(
         wickCoord,
         group.buy,
-        group.visible.length,
-        group.extraCount,
+        visibleSlice.length,
+        extraCount,
         radius,
         minY,
         maxY,
       );
 
-      // Avoid horizontal pileups across adjacent candles by staggering colliding bubbles cleanly.
+      // Avoid horizontal pileups across adjacent candles with bounded 1-step stagger so markers stay near execution price.
       const occupied = group.buy ? placedBuy : placedSell;
       const stepDir = group.buy ? 1 : -1;
+      const minClearanceY = group.buy ? wickCoord + radius + 6 : wickCoord - radius - 6;
       for (let i = 0; i < centers.length; i++) {
         let cy = centers[i];
-        for (let pass = 0; pass < 4; pass++) {
+        // Enforce minimum clearance from the candle extreme so medallions never bury live candle bodies.
+        if (group.buy && cy < minClearanceY && minClearanceY <= maxY) cy = minClearanceY;
+        if (!group.buy && cy > minClearanceY && minClearanceY >= minY) cy = minClearanceY;
+
+        for (let pass = 0; pass < 1; pass++) {
           let collided = false;
-          for (let j = occupied.length - 1; j >= 0 && j >= occupied.length - 12; j--) {
+          for (let j = occupied.length - 1; j >= 0 && j >= occupied.length - 10; j--) {
             const prev = occupied[j];
             if (Math.abs(xCoord - prev.x) < minSep && Math.abs(cy - prev.y) < minSep) {
               cy = clamp(cy + stepDir * minSep, minY, maxY);
@@ -748,56 +658,80 @@ export class MarkersPrimitive implements ISeriesPrimitive<Time> {
 
       let groupHovered = false;
       if (this.hovered) {
-        for (let i = 0; i < group.visible.length; i++) {
-          if (sameMark(this.hovered, group.visible[i])) {
+        for (let i = 0; i < visibleSlice.length; i++) {
+          if (sameMark(this.hovered, visibleSlice[i])) {
             groupHovered = true;
             break;
           }
         }
       }
 
-      // Draw crisp 1px connecting hairline stem from candle wick toward the stack.
+      const groupAlpha = dimOthers && !groupHovered ? 0.34 : 1;
+      const primaryStyle = getMarkerStyle(visibleSlice[0].role, group.buy);
+
+      // Draw neutral dotted/dashed connector + crisp semantic execution anchor dot so stems never mimic red/green wicks.
       const firstCy = centers[0];
       const outerCy = chipY ?? centers[centers.length - 1];
       const stemX = Math.round(xCoord) + 0.5;
+      const dashColor = groupHovered ? MARKER_DASH_STEM.hover : MARKER_DASH_STEM.idle;
+      ctx.save();
+      ctx.globalAlpha = groupAlpha;
       if (group.buy) {
-        const stemStart = clamp(wickCoord + 2, 0, height);
-        if (firstCy - radius > stemStart + 1) {
+        const anchorY = clamp(wickCoord + 3, 2, height - 2);
+        if (firstCy - radius > anchorY + 1) {
           ctx.beginPath();
-          ctx.moveTo(stemX, stemStart);
+          ctx.setLineDash([2, 2.5]);
+          ctx.moveTo(stemX, anchorY);
           ctx.lineTo(stemX, outerCy);
           ctx.lineWidth = 1;
-          ctx.strokeStyle = groupHovered ? STEM_HOVER_COLOR : STEM_COLOR;
+          ctx.strokeStyle = dashColor;
           ctx.stroke();
+          ctx.setLineDash([]);
         }
+        ctx.beginPath();
+        ctx.arc(xCoord, anchorY, 2.3, 0, TWO_PI);
+        ctx.fillStyle = primaryStyle.ring;
+        ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = HALO_COLOR;
+        ctx.stroke();
       } else {
-        const stemStart = clamp(wickCoord - 2, 0, height);
-        if (firstCy + radius < stemStart - 1) {
+        const anchorY = clamp(wickCoord - 3, 2, height - 2);
+        if (firstCy + radius < anchorY - 1) {
           ctx.beginPath();
-          ctx.moveTo(stemX, stemStart);
+          ctx.setLineDash([2, 2.5]);
+          ctx.moveTo(stemX, anchorY);
           ctx.lineTo(stemX, outerCy);
           ctx.lineWidth = 1;
-          ctx.strokeStyle = groupHovered ? STEM_HOVER_COLOR : STEM_COLOR;
+          ctx.strokeStyle = dashColor;
           ctx.stroke();
+          ctx.setLineDash([]);
         }
+        ctx.beginPath();
+        ctx.arc(xCoord, anchorY, 2.3, 0, TWO_PI);
+        ctx.fillStyle = primaryStyle.ring;
+        ctx.fill();
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = HALO_COLOR;
+        ctx.stroke();
       }
 
       // Draw overflow +N micro-chip at the outer tip before bubbles so bubbles remain cleanly layered.
-      if (group.extraCount > 0 && chipY !== null) {
-        const { halfW, halfH } = drawOverflowChip(ctx, xCoord, chipY, group.extraCount, this.fontFamily);
+      if (extraCount > 0 && chipY !== null) {
+        const { halfW, halfH } = drawOverflowChip(ctx, xCoord, chipY, extraCount, this.fontFamily);
         this.renderedChips.push({
-          mark: group.visible[group.visible.length - 1],
+          mark: visibleSlice[visibleSlice.length - 1],
           cx: xCoord,
           cy: chipY,
           halfW,
           halfH,
-          extraCount: group.extraCount,
+          extraCount,
         });
       }
 
       // Paint outermost to innermost so higher-priority roles (mine > dev > sniper > bundler > whale) stay on top.
-      for (let i = group.visible.length - 1; i >= 0; i--) {
-        const mark = group.visible[i];
+      for (let i = visibleSlice.length - 1; i >= 0; i--) {
+        const mark = visibleSlice[i];
         const cy = centers[i];
         if (sameMark(this.hovered, mark)) {
           deferredHover = {
@@ -805,19 +739,20 @@ export class MarkersPrimitive implements ISeriesPrimitive<Time> {
             cx: xCoord,
             cy,
             r: radius,
-            extraCount: group.extraCount,
+            extraCount,
           };
           continue;
         }
-        drawBubble(ctx, xCoord, cy, radius, mark, this.fontFamily, false);
+        drawBubble(ctx, xCoord, cy, radius, mark, false);
         this.rendered.push({
           mark,
           cx: xCoord,
           cy,
           r: radius,
-          extraCount: group.extraCount,
+          extraCount,
         });
       }
+      ctx.restore();
     }
 
     // Paint the hovered bubble last so its enlarged ring & halo sit above all adjacent candles.
@@ -828,7 +763,6 @@ export class MarkersPrimitive implements ISeriesPrimitive<Time> {
         deferredHover.cy,
         deferredHover.r,
         deferredHover.mark,
-        this.fontFamily,
         true,
       );
       this.rendered.push({
