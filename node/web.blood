@@ -54,13 +54,18 @@ pub const REPAIR: u64 = 3
 pub const COURIER: u64 = 4
 priv const FIRST_CALLER: u64 = 16
 
-priv const REQUEST_MAX: u64 = 65_536
-priv const RPC_POST_MAX: u64 = 61_440
-priv const CALLERS_MAX: u64 = 512
-priv const CALLER_NS: u64 = 10_000_000_000
+/// Maximum HTTP header block size before `\r\n\r\n`, including reverse-proxy headers (`X-Forwarded-*`).
+priv const HEADER_MAX: u64 = 16_384
+/// Maximum body size for open `POST /market/rpc/{accounts,statuses,simulate}` requests (256 KiB).
+priv const RPC_POST_MAX: u64 = 262_144
+/// Maximum body size for authenticated `POST /market/rpc/seed` requests (4 MiB, safely under `svm` `LINE_MOST`).
+priv const RPC_SEED_MAX: u64 = 4_194_304
+priv const REQUEST_MAX: u64 = HEADER_MAX + RPC_SEED_MAX + 16
+priv const CALLERS_MAX: u64 = 2048
+priv const CALLER_NS: u64 = 30_000_000_000
 /// How much of what the program at the other end of the pipe says is read in one go, and how often in a row.
-priv const HEAR_SIZE: u64 = 262_144
-priv const HEAR_MOST: u64 = 16
+priv const HEAR_SIZE: u64 = 524_288
+priv const HEAR_MOST: u64 = 32
 
 /// The whole answer to `request`, headers included.
 pub fn answer(request: [u8], pages: Pages, mut l: Ledger, now: Now) -> std.bytes.Bytes {
@@ -164,7 +169,7 @@ priv fn request_size(got: [u8], word: [u8]) -> Option<u64> {
         let (route, _, _) = rpc_post_route(got)
         match route {
             .Open => RPC_POST_MAX + 1,
-            .Seed => if knows_word(got, word) { RPC_POST_MAX + 1 } else { return .Some(got.len()) },
+            .Seed => if knows_word(got, word) { RPC_SEED_MAX + 1 } else { return .Some(got.len()) },
             .None => return .Some(got.len()),
         }
     }
@@ -245,11 +250,13 @@ priv fn Desk.settle(mut d: Desk, fd: i32, move caller: Caller, way: Way, mut pol
 /// Reads what a caller wants, and answers or passes it on once it is all there.
 priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_full: bool, now: Now) -> Way needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
-    let size = std.u64.MAX
+    let size = request_size(caller.inbox, l.courier.word) ?? std.u64.MAX
     let read_ok = try {
-        for _ in 0..8 {
-            if caller.inbox.len() >= REQUEST_MAX { break }
-            let got = std.sys.Net.recv_upto(f, mut caller.inbox, REQUEST_MAX - caller.inbox.len())?
+        for _ in 0..32 {
+            if caller.inbox.len() >= size { break }
+            let cap = if size == std.u64.MAX { HEADER_MAX } else { std.num.min(REQUEST_MAX, size) }
+            if caller.inbox.len() >= cap { break }
+            let got = std.sys.Net.recv_upto(f, mut caller.inbox, cap - caller.inbox.len())?
             if got == 0 { fail std.sys.io(.Invalid, "eof") }
             size = request_size(caller.inbox, l.courier.word) ?? std.u64.MAX
             if caller.inbox.len() >= size { break }
@@ -259,6 +266,7 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
         std.sys.IoError { kind, .. } => kind == .WouldBlock,
     }
     let _ = std.os.into_raw(move f)
+    let head_over = size == std.u64.MAX && caller.inbox.len() >= HEADER_MAX
     if caller.question == 0 && caller.inbox.len() >= size {
         let request = caller.inbox.view_range(0, size)
         if request.starts_with(b"GET /pipe ") && knows_word(request, l.courier.word) {
@@ -286,9 +294,10 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
                 caller.outbox = page("401 Unauthorized", b"{}")
             } else {
                 let head = std.num.min(std.bytes.find(request, 0, request.len(), b"\r\n\r\n") + 4, request.len())
+                let body_limit = if route == .Seed { RPC_SEED_MAX } else { RPC_POST_MAX }
                 if header(request[0..head], b"content-length") is .None {
                     caller.outbox = page("411 Length Required", b"{}")
-                } else if request.len() - head > RPC_POST_MAX {
+                } else if request.len() - head > body_limit {
                     caller.outbox = page("413 Content Too Large", b"{}")
                 } else {
                     match l.pipe.post(request[path_from..path_to], request[head..request.len()]) {
@@ -302,7 +311,7 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
             caller.outbox = answer(request, pages, mut l, now)
             .Stay
         }
-    } else if !read_ok || caller.inbox.len() >= REQUEST_MAX {
+    } else if !read_ok || head_over || caller.inbox.len() >= REQUEST_MAX {
         .Over
     } else {
         .Stay

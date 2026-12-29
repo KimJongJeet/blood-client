@@ -30,7 +30,9 @@ export const HYBRID_CACHE_MAX = 2_000;
 export const HYBRID_CACHE_TTL_MS = 10_000;
 
 export const BLOOD_SOLANA_CORE_VERSION = "blood-client-0.0.23";
-export const BLOOD_WS_ENDPOINT = "wss://plasmaclient-node.fly.dev/ws";
+export const BLOOD_WS_ENDPOINT =
+  (typeof process !== "undefined" && process.env.NEXT_PUBLIC_WS_URL?.trim()) ||
+  "wss://node.bloodclient.app/ws";
 export const BLOOD_SSE_ENDPOINT = "/api/stream";
 
 export const TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -2129,7 +2131,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
     if (!deps.postMarketJson || items.length === 0) return;
     const payload = encodeSeedBatch(slot, items);
     if (payload.byteLength <= 10) return;
-    void deps.postMarketJson("/market/rpc/seed", payload, 1_500).catch(() => {});
+    void deps.postMarketJson("/market/rpc/seed", payload, 2_000).catch(() => {});
   }
 
   function stripConfigKey(args: readonly unknown[], cfgIdx: number, keyToStrip: string): unknown[] {
@@ -2595,7 +2597,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           if (decoded.ok) {
             const path = wantInner ? "/market/rpc/simulate?inner=1" : "/market/rpc/simulate";
             const svmSim = parseSvmSimulate(
-              await deps.postMarketJson!(path, decoded.wireBytes, 2_500).catch(() => null),
+              await deps.postMarketJson!(path, decoded.wireBytes, 3_500).catch(() => null),
             );
             if (svmSim && svmSim.sure) {
               return {
@@ -2663,7 +2665,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
 
         if (typeof deps.postMarketJson === "function") {
           const batchRaw = await deps
-            .postMarketJson("/market/rpc/statuses", (sigs as string[]).join("\n"), 1_500)
+            .postMarketJson("/market/rpc/statuses", (sigs as string[]).join("\n"), 2_000)
             .catch(() => null);
           const parsedBatch = parseSvmStatusesBatch(batchRaw, sigs.length);
           if (parsedBatch && parsedBatch.slot > maxSlot) maxSlot = parsedBatch.slot;
@@ -3054,7 +3056,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
 
         if (typeof deps.postMarketJson === "function") {
           const batchRaw = await deps
-            .postMarketJson("/market/rpc/accounts", (keys as string[]).join("\n"), 2_000)
+            .postMarketJson("/market/rpc/accounts", (keys as string[]).join("\n"), 2_500)
             .catch(() => null);
           const validBatch =
             isPlainObject(batchRaw) &&

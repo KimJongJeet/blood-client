@@ -95,7 +95,7 @@ export function Nodes({ full = false }: { full?: boolean }) {
         </Belt>
       </div>
       <div className="mt-4 flex flex-wrap items-center justify-between gap-4 text-[16px] text-white/60">
-        <p className="tabular-nums">{found ? `${count(Math.min(rows.length, found.length))} of ${count(found.length)} nodes` : "Round trips are measured from Frankfurt, once a minute for every node."}</p>
+        <p className="tabular-nums">{found ? `${count(Math.min(rows.length, found.length))} of ${count(found.length)} nodes` : "Round trips are measured from Amsterdam, once a minute for every node."}</p>
         {full && found && found.length > rows.length && <Button look="quiet" onClick={() => setRoom(room + 40)}>Show more</Button>}
       </div>
     </section>

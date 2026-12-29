@@ -6,13 +6,13 @@
 namespace bloodclient
 
 /// Hard bounds keeping WebSocket traffic strictly isolated from gossip and repair.
-pub const WS_MAX: u64 = 64
-pub const WS_OUTBOX_MAX: u64 = 65_536
-pub const WS_SUBS_MAX: u64 = 16
+pub const WS_MAX: u64 = 512
+pub const WS_OUTBOX_MAX: u64 = 262_144
+pub const WS_SUBS_MAX: u64 = 64
 pub const WS_IDLE_NS: u64 = 120_000_000_000
 pub const WS_PING_NS: u64 = 30_000_000_000
 pub const WS_FRAME_MAX: u64 = 4096
-pub const WS_INBOX_MAX: u64 = 8192
+pub const WS_INBOX_MAX: u64 = 16_384
 
 /// RFC 6455 opcodes.
 pub const WS_OP_CONT: u8 = 0x0

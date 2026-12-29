@@ -59,10 +59,15 @@ pub struct Funders {
     ring: Vec<FunderEntry>
     index: std.SecureMap<Key, u32>
     cursor: u64
+    cap: u64 = FUNDERS_FULL
 }
 
 pub fn Funders.new(secret: std.crypto.SipKey) -> Funders {
-    Funders { ring: [], index: std.SecureMap.with_key(secret), cursor: 0 }
+    Funders { ring: [], index: std.SecureMap.with_key(secret), cursor: 0, cap: FUNDERS_FULL }
+}
+
+pub fn Funders.apply_scale(mut f: Funders, scale: Scale) {
+    f.cap = scale.funders_max
 }
 
 pub fn Funders.len(f: Funders) -> u64 { f.ring.len() }
@@ -76,20 +81,20 @@ pub fn Funders.get(f: Funders, wallet: Key) -> Option<FunderEntry> {
 pub fn Funders.record(mut f: Funders, wallet: Key, funder: Key, lamports: u64, at: u32, slot: u64) {
     if f.index.contains(wallet) { return }
     let entry = FunderEntry { wallet, funder, lamports, at, slot }
-    if f.ring.len() < FUNDERS_FULL {
+    if f.ring.len() < f.cap {
         let place = f.ring.len().to_u32()
         f.ring.push(entry)
         f.index.insert(wallet, place)
         return
     }
-    let slot_idx = f.cursor % FUNDERS_FULL
+    let slot_idx = f.cursor % f.cap
     let old = f.ring[slot_idx]
     if f.index.get_cloned(old.wallet) is .Some(existing) {
         if existing.to_u64() == slot_idx { let _ = f.index.remove(old.wallet) }
     }
     f.ring[slot_idx] = entry
     f.index.insert(wallet, slot_idx.to_u32())
-    f.cursor = (slot_idx + 1) % FUNDERS_FULL
+    f.cursor = (slot_idx + 1) % f.cap
 }
 
 /// Returns true when `to` is a known tip sink, fee collector, program, or non-system account in `store`.

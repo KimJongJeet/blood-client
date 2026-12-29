@@ -47,11 +47,14 @@ pub struct Store {
     sysvars: Vec<(Key, Vec<u8>)>
     /// The slot that is being run.
     slot: u64
-    /// How many accounts it holds before it forgets some.
+    /// How many accounts it holds before it forgets some, and per-block headroom above `full`.
     full: u64
+    margin: u64 = STORE_MARGIN
     /// How many bytes of data came in since the seed, and how many it takes before it forgets some.
     weight: u64
     heavy: u64
+    /// Maximum account data bytes served inline by RPC account endpoints before emitting `truncated: true`.
+    rpc_data_max: u64 = RPC_ACCOUNT_DATA_MAX
 }
 
 /// The programs that need no machine, with the names that Solana gives them.
@@ -63,13 +66,24 @@ priv const NATIVES: [(Key, str); 9] = [
 
 /// A store that knows nothing but the programs that need no machine.
 pub fn Store.new(secret: std.crypto.SipKey) -> Store {
-    let s = Store { places: std.SecureMap.with_key(secret), kept: [], free: [], programs: [], spare: [], sysvars: [], slot: 0, full: STORE_FULL, weight: 0, heavy: STORE_HEAVY }
+    let s = Store {
+        places: std.SecureMap.with_key(secret), kept: [], free: [], programs: [], spare: [], sysvars: [],
+        slot: 0, full: STORE_FULL, margin: STORE_MARGIN, weight: 0, heavy: STORE_HEAVY, rpc_data_max: RPC_ACCOUNT_DATA_MAX,
+    }
     for i in 0..NATIVES.len() {
         let data: Vec<u8> = []
         data.push_str(NATIVES[i].1)
         s.put(NATIVES[i].0, Account { owner: NATIVE_LOADER, lamports: 1, data: move data, executable: true })
     }
     s
+}
+
+/// Applies runtime store capacity and RPC inline data limits from `scale` without pre-allocating memory.
+pub fn Store.apply_scale(mut s: Store, scale: Scale) {
+    s.full = scale.store_full
+    s.margin = scale.store_margin
+    s.heavy = scale.store_heavy
+    s.rpc_data_max = scale.rpc_account_data_max
 }
 
 /// How many accounts there are.
@@ -114,7 +128,7 @@ pub fn Store.spoil(mut s: Store, key: Key) {
 }
 
 /// The account is as it stands here.
-pub fn Store.fresh(mut s: Store, key: Key) {
+fn Store.fresh(mut s: Store, key: Key) {
     let place = s.place(key)
     if place != NO_PLACE {
         s.kept[place].stale = false
@@ -164,7 +178,7 @@ priv fn Store.unread(mut s: Store, place: u64) {
 pub fn Store.weigh(mut s: Store, was: u64, now: u64) { s.weight = s.weight + now - less(s.weight + now, was) }
 
 /// Whether nothing more gets in before the next block.
-pub fn Store.stuffed(s: Store) -> bool { s.places.len() >= s.full + STORE_MARGIN || s.weight >= s.heavy + s.heavy / 4 }
+pub fn Store.stuffed(s: Store) -> bool { s.places.len() >= s.full + s.margin || s.weight >= s.heavy + s.heavy / 4 }
 
 /// Takes in an account, in place of the one that stood there.
 pub fn Store.put(mut s: Store, key: Key, move account: Account) {
@@ -172,8 +186,7 @@ pub fn Store.put(mut s: Store, key: Key, move account: Account) {
     if place != NO_PLACE {
         s.weigh(s.kept[place].account.data.len(), account.data.len())
         s.kept[place].account = move account
-        s.kept[place].stale = false
-        s.kept[place].guessed = false
+        s.fresh(key)
         s.unread(place)
         return
     }
@@ -263,7 +276,11 @@ pub fn Store.code(mut s: Store, place: u64) -> Code {
 }
 
 pub fn Store.load(mut s: Store, place: u64, from: u64, home: Key, size: u64) -> Code {
-    let read: Option<Program> = try { .Some(read_program(s.kept[place].account.data.view_of()[from..])?) } catch { _ => .None }
+    let read: Option<Program> = try { .Some(read_program(s.kept[place].account.data.view_of()[from..])?) } catch {
+        BadProgram.Unreadable => .None,
+        BadProgram.Version => .None,
+        BadProgram.Text { .. } => .None,
+    }
     match move read {
         .Some(program) => {
             let loaded = Loaded { program: move program, home, size }

@@ -2,8 +2,8 @@ import "server-only";
 
 // The node's feed, read by this site's server so that browsers never talk to the node itself.
 
-const NODE_URL = process.env.NODE_URL ?? "http://127.0.0.1:4790";
-const SEND_KEY = process.env.SEND_KEY ?? "";
+const NODE_URL = (process.env.NODE_URL ?? "http://127.0.0.1:4790").trim().replace(/\/+$/, "");
+const SEND_KEY = (process.env.SEND_KEY ?? "").trim();
 
 /** The last good answer of each page, served while the node restarts. */
 const last = new Map<string, string>();
@@ -11,9 +11,10 @@ const last = new Map<string, string>();
  *  CDN, but no further than this. */
 const asked = new Map<string, { until: number; answer: Promise<string | null> }>();
 const marketAsked = new Map<string, { until: number; answer: Promise<string | null | undefined> }>();
-const MARKET_CACHE_MOST = 500;
+const MARKET_CACHE_MOST = 1_000;
 
-const ask = (path: string) => fetch(NODE_URL + path, { cache: "no-store", signal: AbortSignal.timeout(3000) });
+const ask = (path: string) =>
+  fetch(NODE_URL + path, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3_000) });
 
 async function look(path: string): Promise<string | null> {
   try {
@@ -64,6 +65,11 @@ export function readMarket(path: string, seconds: number): Promise<string | null
     }
   })();
   marketAsked.set(path, { until: now + seconds * 1000, answer });
+  answer.then((value) => {
+    if (value === undefined && marketAsked.get(path)?.answer === answer) {
+      marketAsked.delete(path);
+    }
+  });
   return answer;
 }
 
@@ -72,7 +78,7 @@ export function readMarket(path: string, seconds: number): Promise<string | null
 export async function postMarket(
   path: string,
   body: string | Uint8Array,
-  timeoutMs = 2_000,
+  timeoutMs = 3_000,
 ): Promise<string | null> {
   try {
     const headers: Record<string, string> = {

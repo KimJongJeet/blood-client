@@ -7,11 +7,11 @@
 namespace bloodclient
 
 /// So many bytes may wait for the program. If it falls behind further, it is cut off and begins anew.
-priv const WAITING_MAX: u64 = 100_000_000
+priv const WAITING_MAX: u64 = 512_000_000
 
 /// The shortest and the longest thing it may say.
 priv const SAID_MIN: u64 = 9
-priv const SAID_MAX: u64 = 16_000_000
+priv const SAID_MAX: u64 = 64_000_000
 
 pub struct Pipe {
     /// Whether somebody is at the other end.

@@ -11,11 +11,14 @@ priv const TICK_NS: u64 = 50_000_000
 
 /// Packets taken from one socket before the other gets its turn. An answer costs a few microseconds, so
 /// a full burst of them is over within one millisecond or two.
-priv const BURST: u64 = 256
+priv const BURST: u64 = 512
 
 /// Gossip packets that may wait here, and how long we work on them before we look at the sockets again.
-priv const HELD_MAX: u64 = 4096
+priv const HELD_MAX: u64 = 8192
 priv const HELD_NS: u64 = 500_000
+
+/// TCP accept queue depth for the HTTP/WebSocket/pipe listener behind a reverse proxy.
+priv const LISTEN_BACKLOG: i32 = 1024
 
 /// Nobody guesses a SEND_KEY of this many letters.
 priv const WORD_MIN: u64 = 32
@@ -127,7 +130,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     let courier = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
     defer std.sys.Net.close_quiet(move courier)
     std.sys.Net.set_nonblocking(courier, true)?
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(web_host, web_port)?, std.sys.ListenOptions {})?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(web_host, web_port)?, std.sys.ListenOptions { backlog: LISTEN_BACKLOG })?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
 

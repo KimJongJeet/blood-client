@@ -62,6 +62,7 @@ pub struct Venues {
     pools: Vec<VenuePool>
     by_pool: std.SecureMap<Key, u64>
     by_mint: std.SecureMap<Key, u64>
+    cap: u64 = VENUES_FULL
 }
 
 /// Rolling 24h summary for a single venue pool.
@@ -93,7 +94,12 @@ pub fn Venues.new(secret: std.crypto.SipKey) -> Venues {
         pools: [],
         by_pool: std.SecureMap.with_key(secret),
         by_mint: std.SecureMap.with_key(secret),
+        cap: VENUES_FULL,
     }
+}
+
+pub fn Venues.apply_scale(mut v: Venues, scale: Scale) {
+    v.cap = scale.venues_max
 }
 
 pub fn Venues.find_pool(v: Venues, pool: Key) -> Option<u64> { v.by_pool.get_cloned(pool) }
@@ -123,7 +129,7 @@ priv fn Venues.unlink_mint(mut v: Venues, mint: Key, place: u64) {
     }
     let cur = head
     let steps: u64 = 0
-    while cur != NO_PLACE && steps < VENUES_FULL {
+    while cur != NO_PLACE && steps < v.cap {
         let nxt = v.pools[cur].next
         if nxt == place {
             v.pools[cur].next = after
@@ -180,7 +186,7 @@ pub fn Venues.upsert(
         made, heard: now, price, liq_usd, base_reserve, quote_reserve, hours: [], next: NO_PLACE,
     }
     let place = v.pools.len()
-    if place < VENUES_FULL {
+    if place < v.cap {
         let prev = v.by_mint.get_cloned(base) ?? NO_PLACE
         fresh.next = prev
         v.pools.push(move fresh)
@@ -537,7 +543,7 @@ pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
 
 /// Inspects any Raydium v4, Raydium CPMM, or Meteora DAMM v2 pools touched by a passing transaction,
 /// updating pool liquidity/price/24h stats and recording live coin trades & candles.
-pub fn Market.hear_venues(mut m: Market, store: Store, keys: [Key], holdings: [Holding], seal: [u8; 64]) {
+fn Market.hear_venues(mut m: Market, store: Store, keys: [Key], holdings: [Holding], seal: [u8; 64]) {
     m.hear_venues_origin(store, keys, holdings, seal, ORIGIN_EMPTY)
 }
 

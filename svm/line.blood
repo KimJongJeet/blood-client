@@ -76,9 +76,11 @@ pub struct Live {
     epoch_anchor_slot: u64 = 0
     epoch_asking: bool = false
     epoch_ask_slot: u64 = 0
-    /// Contiguous 16-slot replay ring of recent non-vote transactions (`<= REPLAY_RING_MAX_BYTES`).
+    /// Contiguous replay ring of recent non-vote transactions (`<= scale.replay_slots`, `<= scale.replay_max_bytes`).
     replay: Vec<ReplaySlot> = []
     replay_bytes: u64 = 0
+    /// Runtime scaling profile (container defaults; expanded when `SVM_BARE_METAL=1`).
+    scale: Scale = Scale.standard()
 }
 
 pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed } {
@@ -90,16 +92,30 @@ pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed 
         bank: Bank.new(move store, move watched), market: Market.new(secret),
         count: LineCount { blocks: 0, seen: 0, ran: 0, passed: 0, doubted: 0, dark: 0, last_ns: 0, all_ns: 0, late_ms: 0 }, before: SYSTEM, doubts: Doubts.new(secret),
         block_height: 0, tx_total: 0, epoch_anchored: false, epoch_anchor_slot: 0, epoch_asking: false, epoch_ask_slot: 0,
-        replay: [], replay_bytes: 0,
+        replay: [], replay_bytes: 0, scale: Scale.standard(),
     }
     if !sown { l.begin(read_list(world)?) }
     l
 }
 
-/// Restores market state from a binary snapshot and marks recently active coins for audit.
+/// Propagates `scale` caps cleanly across Bank/Store, Market/Explorer/Funders/Venues/Fees, Doubts, and replay ring.
+pub fn Live.apply_scale(mut l: Live, move scale: Scale) {
+    l.bank.apply_scale(scale)
+    l.market.apply_scale(scale)
+    l.doubts.apply_scale(scale)
+    l.scale = move scale
+}
+
+/// Restores market state from a binary snapshot under `l.scale` and marks recently active coins for audit.
 pub fn Live.load_market(mut l: Live, bytes: [u8]) -> bool {
-    let .Some(market) = Market.restore(bytes, l.market.secret) else { return false }
+    let restored = if l.scale.bare_metal {
+        Market.restore_with(bytes, l.market.secret, l.scale)
+    } else {
+        Market.restore(bytes, l.market.secret)
+    }
+    let .Some(market) = move restored else { return false }
     market.fees = FeeOracle.new(l.market.secret)
+    market.apply_scale(l.scale)
     l.market = move market
     l.epoch_anchored = false
     l.gap()
@@ -238,7 +254,7 @@ priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes
 priv fn Live.state(l: Live) -> Vec<u8> {
     let c: view LineCount = l.count
     let d: view Doubts = l.doubts
-    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${l.block_height},\"epochAnchored\":${l.epoch_anchored}}"
+    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${l.block_height},\"epochAnchored\":${l.epoch_anchored},\"bareMetal\":${l.scale.bare_metal},\"storeMax\":${l.bank.store.full},\"replaySlots\":${l.replay.len()},\"replayMax\":${l.scale.replay_slots},\"expBlocks\":${l.market.explorer.blocks.len()},\"expTxs\":${l.market.explorer.txs.len()},\"expSigs\":${l.market.explorer.sigs.len()}}"
     std.bytes.of_str(text)
 }
 
@@ -251,7 +267,7 @@ pub fn Live.apply_epoch_anchor(mut l: Live, info_slot: u64, info_height: u64, in
     if info_slot < l.market.slot {
         let b_len = l.market.explorer.blocks.len()
         if b_len > 0 {
-            let idx = exp_ring_newest(b_len, l.market.explorer.block_cursor, EXP_BLOCKS_FULL)
+            let idx = exp_ring_newest(b_len, l.market.explorer.block_cursor, l.market.explorer.blocks_max)
             let expect = l.market.slot
             for _ in 0..b_len {
                 let blk = l.market.explorer.blocks[idx]
@@ -272,11 +288,11 @@ pub fn Live.apply_epoch_anchor(mut l: Live, info_slot: u64, info_height: u64, in
     l.epoch_anchored = true
 }
 
-/// Commits one block's non-vote transactions into the 16-slot replay ring, enforcing both slot and 12 MB byte caps.
+/// Commits one block's non-vote transactions into the replay ring, enforcing both `scale.replay_slots` and `scale.replay_max_bytes`.
 priv fn Live.push_replay_slot(mut l: Live, move ring_slot: ReplaySlot) {
     l.replay_bytes += ring_slot.bytes
     l.replay.push(move ring_slot)
-    while l.replay.len() > REPLAY_RING_SLOTS || (l.replay.len() > 1 && l.replay_bytes > REPLAY_RING_MAX_BYTES) {
+    while l.replay.len() > l.scale.replay_slots || (l.replay.len() > 1 && l.replay_bytes > l.scale.replay_max_bytes) {
         l.replay_bytes -= less(l.replay_bytes, l.replay[0].bytes)
         Vec.drop_front(mut l.replay, 1)
     }
@@ -363,7 +379,7 @@ pub fn Live.replay_recent(mut l: Live, since_slot: u64, keys: [Key]) {
         let tx_len = l.replay[si].txs.len()
         for ti in 0..tx_len {
             let now_ns = std.perf.now_ns()
-            if now_ns >= start_ns && now_ns - start_ns >= REPLAY_PATIENCE_NS {
+            if now_ns >= start_ns && now_ns - start_ns >= l.scale.replay_patience_ns {
                 timed_out = true
                 break
             }
@@ -575,7 +591,7 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
         }
     }
     if blind { l.count.dark += 1 }
-    if !is_vote_only(t, keys) && ring_slot.bytes + raw.len() <= REPLAY_RING_MAX_BYTES {
+    if !is_vote_only(t, keys) && ring_slot.bytes + raw.len() <= l.scale.replay_max_bytes {
         ring_slot.bytes += raw.len()
         ring_slot.txs.push(raw.to_vec())
     }
@@ -594,9 +610,20 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
             if want_coin && want_venue { break }
         }
     }
-    let run_it = want_coin || (want_venue && !blind && l.bank.spent < VENUE_PATIENCE)
+    let run_it = want_coin || (want_venue && !blind && l.bank.spent < l.scale.venue_patience_ns)
     if !run_it {
-        if !try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
+        if try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
+            if exp_read_seal(raw, t.signers) is .Some(fp_seal) {
+                let sig_addrs: Vec<Key> = []
+                for i in 0..keys.len() {
+                    if sig_addrs.len() >= 5 { break }
+                    if (i == 0 || writes[i]) && !keys[i].reserved() && keys[i] != SYSTEM {
+                        sig_addrs.push(keys[i])
+                    }
+                }
+                l.market.explorer.record_sig(fp_seal, l.market.slot, l.market.now.to_u32(), true, sig_addrs)
+            }
+        } else {
             for i in 0..keys.len() {
                 if writes[i] && !keys[i].reserved() { l.bank.store.spoil(keys[i]) }
             }
@@ -623,8 +650,14 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
     let trades_before = l.market.trades
     l.market.births(l.bank.store, o.events)
     l.market.hold(o.holdings)
-    l.market.hear_origin(l.bank.store, o.events, seal, o.origin)
-    if want_venue { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
+    let plain_origin = o.origin.real == ORIGIN_NONE && o.origin.masked == ORIGIN_NONE && o.origin.kind == MASK_NONE
+    if plain_origin {
+        l.market.hear(l.bank.store, o.events, seal)
+        if want_venue { l.market.hear_venues(l.bank.store, keys, o.holdings, seal) }
+    } else {
+        l.market.hear_origin(l.bank.store, o.events, seal, o.origin)
+        if want_venue { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
+    }
     l.market.exp_record_step_tx(t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
 }
 
@@ -657,14 +690,39 @@ priv fn Live.see_clerk(mut l: Live, clerk: Clerk) {
 }
 
 /// Follows the node for good. If the line breaks, it knocks again a second later: what it knows, it keeps.
-pub fn follow(world: [u8], address: str, word: str, clerk: Clerk, state_path: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Threads } fails { BadSeed, std.Malformed, std.os.Errno } {
+pub fn follow(
+    world: [u8],
+    address: str,
+    word: str,
+    clerk: Clerk,
+    state_path: str,
+    store_path: str,
+    move scale: Scale,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs, std.sys.Threads } fails { BadSeed, std.Malformed, std.os.Errno } {
     let secret: [u8; 16] = [0; 16]
     let dice = std.sys.Random.bytes(16)?
     for i in 0..16 { secret[i] = dice[i] }
     let l = Live.new(world, std.crypto.SipKey.from_bytes(secret))?
+    l.apply_scale(move scale)
+    std.sys.Stdio.eprintln(
+        "svm scale: bare_metal=${l.scale.bare_metal} store=${l.scale.store_full}/${l.scale.store_heavy / 1_048_576}MiB replay=${l.scale.replay_slots}/${l.scale.replay_max_bytes / 1_048_576}MiB exp=${l.scale.exp_blocks_max}/${l.scale.exp_txs_max} coins=${l.scale.coins_max} funders=${l.scale.funders_max} rpc_lacks=${l.scale.rpc_lacks_most}/${l.scale.rpc_lacks_once}",
+    )
     let at = std.sys.SocketAddr.parse(address)?
+    if store_path != "" {
+        match (try std.sys.Fs.read_regular_bounded(store_path, l.scale.store_save_max_bytes)) {
+            .Ok(bytes) => {
+                let warmed = l.bank.store.load_warm(bytes)
+                if warmed > 0 {
+                    std.sys.Stdio.eprintln("warmed $warmed infrastructure accounts from $store_path")
+                } else {
+                    std.sys.Stdio.eprintln("ignoring invalid warm store snapshot at $store_path")
+                }
+            },
+            .Err(why) => { std.sys.Stdio.eprintln("starting store fresh ($store_path: $why)") },
+        }
+    }
     if state_path != "" {
-        match (try std.sys.Fs.read_regular_bounded(state_path, SAVE_READ_MAX)) {
+        match (try std.sys.Fs.read_regular_bounded(state_path, l.scale.save_read_max)) {
             .Ok(bytes) => {
                 if l.load_market(bytes) {
                     std.sys.Stdio.eprintln("loaded ${l.market.coins.len()} coins from $state_path")
@@ -682,9 +740,17 @@ pub fn follow(world: [u8], address: str, word: str, clerk: Clerk, state_path: st
         }
     } else { .None }
     defer { if move saver is .Some(s) { s.dismiss() } }
+    let store_saver: Option<Saver> = if store_path != "" {
+        match (try Saver.start(store_path)) {
+            .Ok(s) => .Some(move s),
+            .Err(why) => { std.sys.Stdio.eprintln("store saver disabled: $why"); .None },
+        }
+    } else { .None }
+    defer { if move store_saver is .Some(s) { s.dismiss() } }
     let last_save = std.perf.now_ns()
+    let last_store_save = last_save
     while true {
-        match (try l.talk(at, word, clerk, saver, mut last_save)) {
+        match (try l.talk(at, word, clerk, saver, mut last_save, store_saver, mut last_store_save)) {
             .Ok(_) => {},
             .Err(why) => { std.sys.Stdio.eprintln("the line broke: $why") },
         }
@@ -692,17 +758,35 @@ pub fn follow(world: [u8], address: str, word: str, clerk: Clerk, state_path: st
     }
 }
 
-priv fn Live.maybe_save(l: Live, saver: Option<Saver>, mut last_save: u64) {
-    if !l.doubts.ready || (l.market.coins.len() == 0 && l.market.venues.pools.len() == 0) { return }
-    let .Some(s) = saver else { return }
+priv fn Live.maybe_save(l: Live, saver: Option<Saver>, mut last_save: u64, store_saver: Option<Saver>, mut last_store_save: u64) {
+    if !l.doubts.ready { return }
     let now_ns = std.perf.now_ns()
-    if now_ns < last_save || now_ns - last_save < SAVE_EVERY_NS { return }
-    last_save = now_ns
-    let _ = s.save(l.market.snapshot())
+    if (l.market.coins.len() > 0 || l.market.venues.pools.len() > 0) && saver is .Some(s) {
+        if now_ns >= last_save && now_ns - last_save >= l.scale.save_every_ns {
+            last_save = now_ns
+            let _ = s.save(l.market.snapshot())
+        }
+    }
+    if store_saver is .Some(ss) {
+        if now_ns >= last_store_save && now_ns - last_store_save >= l.scale.store_save_every_ns {
+            last_store_save = now_ns
+            let warm = l.bank.store.snapshot_warm(l.scale.store_save_max_bytes)
+            if warm.len() > 16 { let _ = ss.save(move warm) }
+        }
+    }
 }
 
 /// One conversation with the node, until it hangs up.
-priv fn Live.talk(mut l: Live, at: std.sys.SocketAddr, word: str, clerk: Clerk, saver: Option<Saver>, mut last_save: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn Live.talk(
+    mut l: Live,
+    at: std.sys.SocketAddr,
+    word: str,
+    clerk: Clerk,
+    saver: Option<Saver>,
+    mut last_save: u64,
+    store_saver: Option<Saver>,
+    mut last_store_save: u64,
+) needs { std.sys.Net } fails { std.sys.IoError } {
     let line = std.sys.Net.connect(at, .None)?
     defer std.sys.Net.close_quiet(move line)
     std.sys.Net.send(line, std.bytes.of_str("GET /pipe HTTP/1.1\r\nx-send-key: $word\r\n\r\n"))?
@@ -730,6 +814,6 @@ priv fn Live.talk(mut l: Live, at: std.sys.SocketAddr, word: str, clerk: Clerk, 
             l.see_clerk(clerk)
         }
         heard.consume(from)
-        l.maybe_save(saver, mut last_save)
+        l.maybe_save(saver, mut last_save, store_saver, mut last_store_save)
     }
 }

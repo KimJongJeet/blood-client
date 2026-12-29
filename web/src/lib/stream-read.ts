@@ -19,7 +19,9 @@ export const ALL_STREAM_CHANNELS: readonly StreamChannel[] = [
   "fees",
 ] as const;
 
-export const DEFAULT_WS_URL = "wss://plasmaclient-node.fly.dev/ws";
+export const DEFAULT_WS_URL =
+  (typeof process !== "undefined" && process.env.NEXT_PUBLIC_WS_URL?.trim()) ||
+  "wss://node.bloodclient.app/ws";
 export const LOCAL_WS_URL = "ws://127.0.0.1:4790/ws";
 
 const CHANNEL_SET = new Set<string>(ALL_STREAM_CHANNELS);

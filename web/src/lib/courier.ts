@@ -5,8 +5,8 @@ import { ADDRESS } from "./rpc";
 // Our node as the way to the leaders. It takes transactions only from somebody who knows SEND_KEY, so a browser never
 // talks to it. Whenever it does not answer, the caller has another way: nothing here throws.
 
-const NODE_URL = process.env.NODE_URL ?? "http://127.0.0.1:4790";
-const KEY = process.env.SEND_KEY ?? "";
+const NODE_URL = (process.env.NODE_URL ?? "http://127.0.0.1:4790").trim().replace(/\/+$/, "");
+const KEY = (process.env.SEND_KEY ?? "").trim();
 /** It answers within milliseconds. If it takes this long, something is wrong and the other way is faster. */
 const PATIENCE_MS = 1_000;
 /** Somebody asks again and again how far a transaction is. A silent node must not hold up what the RPC server says. */

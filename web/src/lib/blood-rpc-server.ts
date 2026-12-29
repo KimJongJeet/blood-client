@@ -20,11 +20,11 @@ import { rpc } from "./rpc";
 // Server-only Blood RPC runtime wiring Blood Node HTTP + QUIC courier, Blood SVM zero-RPC endpoints,
 // bounded hybrid account-state LRU cache, and failover Solana RPC. Never exposes internal URLs or keys.
 
-const NODE_URL = process.env.NODE_URL ?? "http://127.0.0.1:4790";
-const SEND_KEY = process.env.SEND_KEY ?? "";
+const NODE_URL = (process.env.NODE_URL ?? "http://127.0.0.1:4790").trim().replace(/\/+$/, "");
+const SEND_KEY = (process.env.SEND_KEY ?? "").trim();
 const NODE_BLOCKHASH_TTL_MS = 400;
-const NODE_TIMEOUT_MS = 1_000;
-const NODE_CHECK_TIMEOUT_MS = 800;
+const NODE_TIMEOUT_MS = 1_500;
+const NODE_CHECK_TIMEOUT_MS = 1_200;
 
 const hybridAccountCache = new HybridStateCache(HYBRID_CACHE_MAX, HYBRID_CACHE_TTL_MS);
 

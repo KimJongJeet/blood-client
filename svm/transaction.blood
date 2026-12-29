@@ -232,7 +232,10 @@ pub fn Transaction.settle_terms(t: Transaction, raw: [u8]) -> Result<Terms, Refu
 
 /// The tip: so many millionths of a lamport for each unit, rounded up. More than 64 bits become the highest number.
 priv fn tip_for(price: u64, units: u64) -> u64 {
-    let (share, rest): (u64, u64) = try { std.u64.div_rem_wide(std.u64.mul_wide(price, units), 1_000_000)? } catch { _ => (std.u64.MAX, 0) }
+    let (share, rest): (u64, u64) = try { std.u64.div_rem_wide(std.u64.mul_wide(price, units), 1_000_000)? } catch {
+        std.DivByZero { .. } => (std.u64.MAX, 0),
+        std.Overflow { .. } => (std.u64.MAX, 0),
+    }
     if rest > 0 && share < std.u64.MAX { share + 1 } else { share }
 }
 

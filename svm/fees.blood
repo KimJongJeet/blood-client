@@ -67,6 +67,9 @@ pub struct FeeOracle {
     account_index: std.SecureMap<Key, u32>
     account_cursor: u64
     block_seq: u64
+    slots_max: u64 = FEES_SLOTS
+    accounts_max: u64 = FEE_ACCOUNTS_MAX
+    block_tips_max: u64 = FEE_BLOCK_TIPS_MAX
 }
 
 pub fn FeeOracle.new(secret: std.crypto.SipKey) -> FeeOracle {
@@ -80,7 +83,16 @@ pub fn FeeOracle.new(secret: std.crypto.SipKey) -> FeeOracle {
         account_index: std.SecureMap.with_key(secret),
         account_cursor: 0,
         block_seq: 1,
+        slots_max: FEES_SLOTS,
+        accounts_max: FEE_ACCOUNTS_MAX,
+        block_tips_max: FEE_BLOCK_TIPS_MAX,
     }
+}
+
+pub fn FeeOracle.apply_scale(mut f: FeeOracle, scale: Scale) {
+    f.slots_max = scale.fees_slots_max
+    f.accounts_max = scale.fees_accounts_max
+    f.block_tips_max = scale.fees_block_tips_max
 }
 
 /// Default empty oracle used when restoring a `BLOODMK1` snapshot without modifying `save.blood`.
@@ -131,7 +143,7 @@ priv fn FeeOracle.record_account_tip(mut f: FeeOracle, account: Key, tip: u64) {
     }
     fresh.tips[0] = tip
 
-    if f.accounts.len() < FEE_ACCOUNTS_MAX {
+    if f.accounts.len() < f.accounts_max {
         let place = f.accounts.len().to_u32()
         f.accounts.push(fresh)
         f.account_index.insert(account, place)
@@ -139,9 +151,9 @@ priv fn FeeOracle.record_account_tip(mut f: FeeOracle, account: Key, tip: u64) {
     }
 
     // Evict the coldest candidate among a small 4-slot probe window so hot pools/mints stay resident.
-    let victim = f.account_cursor % FEE_ACCOUNTS_MAX
+    let victim = f.account_cursor % f.accounts_max
     for step in 1..FEE_EVICT_PROBES {
-        let cand = (f.account_cursor + step) % FEE_ACCOUNTS_MAX
+        let cand = (f.account_cursor + step) % f.accounts_max
         if f.accounts[cand].last_seq < f.accounts[victim].last_seq
             || (f.accounts[cand].last_seq == f.accounts[victim].last_seq && f.accounts[cand].total_paid < f.accounts[victim].total_paid)
         {
@@ -154,7 +166,7 @@ priv fn FeeOracle.record_account_tip(mut f: FeeOracle, account: Key, tip: u64) {
     }
     f.accounts[victim] = fresh
     f.account_index.insert(account, victim.to_u32())
-    f.account_cursor = (victim + 1) % FEE_ACCOUNTS_MAX
+    f.account_cursor = (victim + 1) % f.accounts_max
 }
 
 /// Observes a single transaction in the current block before coin/venue filtering.
@@ -163,7 +175,7 @@ pub fn FeeOracle.hear_tx(mut f: FeeOracle, t: Transaction, raw: [u8], keys: [Key
     let tip = extract_priority_fee(t, raw, keys)
     if tip == 0 { return }
     if f.cur_paid_txs < std.u32.MAX { f.cur_paid_txs += 1 }
-    if f.cur_tips.len() < FEE_BLOCK_TIPS_MAX { f.cur_tips.push(tip) }
+    if f.cur_tips.len() < f.block_tips_max { f.cur_tips.push(tip) }
 
     let limit = less(keys.len(), writes.len())
     let recorded: u64 = 0
@@ -230,19 +242,19 @@ pub fn FeeOracle.finish_block(mut f: FeeOracle, slot: u64, at: u64) {
     let len = f.slots.len()
     let updated = false
     if len > 0 {
-        let newest = exp_ring_newest(len, f.slot_cursor, FEES_SLOTS)
+        let newest = exp_ring_newest(len, f.slot_cursor, f.slots_max)
         if f.slots[newest].slot == slot {
             f.slots[newest] = entry
             updated = true
         }
     }
     if !updated {
-        if len < FEES_SLOTS {
+        if len < f.slots_max {
             f.slots.push(entry)
         } else {
-            let idx = f.slot_cursor % FEES_SLOTS
+            let idx = f.slot_cursor % f.slots_max
             f.slots[idx] = entry
-            f.slot_cursor = (idx + 1) % FEES_SLOTS
+            f.slot_cursor = (idx + 1) % f.slots_max
         }
     }
 
@@ -268,7 +280,7 @@ pub fn FeeOracle.tiers(f: FeeOracle, window: u64) -> FeeTiers {
     let min_v: u64 = std.u64.MAX
     let max_v: u64 = 0
 
-    let idx = exp_ring_newest(len, f.slot_cursor, FEES_SLOTS)
+    let idx = exp_ring_newest(len, f.slot_cursor, f.slots_max)
     for _ in 0..take {
         let s = f.slots[idx]
         if s.paid_txs > 0 {

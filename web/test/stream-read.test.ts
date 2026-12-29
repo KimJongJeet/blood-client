@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   ALL_STREAM_CHANNELS,
   buildWsSubscribe,
+  DEFAULT_WS_URL,
   extractSnapshotSlot,
   extractStreamEvents,
   extractStreamFees,
@@ -22,6 +23,14 @@ const BINANCE_HOT = "5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9";
 const MINT_A = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
 const LEADER_A = "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2";
 const BLOCK_HASH = "EkSnNWid2cvwEVnVx9aBqawnmiCNiDgp3gUdkDPTKN1N";
+
+test("DEFAULT_WS_URL defaults to wss://node.bloodclient.app/ws and honors NEXT_PUBLIC_WS_URL", () => {
+  assert.equal(
+    DEFAULT_WS_URL,
+    process.env.NEXT_PUBLIC_WS_URL?.trim() || "wss://node.bloodclient.app/ws",
+  );
+  assert.doesNotMatch(DEFAULT_WS_URL, /fly\.dev/i);
+});
 
 test("parseChannels defaults to all 5 channels when omitted or empty and ignores unknown tokens", () => {
   assert.deepEqual([...parseChannels(null)], [...ALL_STREAM_CHANNELS]);

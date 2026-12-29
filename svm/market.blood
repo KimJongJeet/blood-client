@@ -142,6 +142,16 @@ pub struct Market {
     explorer: Explorer
     /// Pure runtime RAM live priority fee oracle.
     fees: FeeOracle = FeeOracle.empty()
+    /// Runtime capacity limits (standard container defaults; expanded when `SVM_BARE_METAL=1`).
+    coins_max: u64 = COINS_FULL
+    coin_wallets_max: u64 = COIN_WALLETS
+    coin_trades_max: u64 = COIN_TRADES
+    coin_transfers_max: u64 = COIN_TRANSFERS
+    coin_seconds_max: u64 = COIN_SECONDS
+    coin_minutes_max: u64 = COIN_MINUTES
+    coin_hours_max: u64 = COIN_HOURS
+    rpc_tokens_max: u64 = RPC_TOKENS_MAX
+    rpc_stream_scan_cap: u64 = RPC_STREAM_SCAN_CAP
 }
 
 pub fn Market.new(secret: std.crypto.SipKey) -> Market {
@@ -149,7 +159,27 @@ pub fn Market.new(secret: std.crypto.SipKey) -> Market {
         coins: [], index: std.SecureMap.with_key(secret), spots: std.SecureMap.with_key(secret), makers: std.SecureMap.with_key(secret), secret,
         slot: 0, now: 0, sol: 0.0, sol_at: 0, since: 0, made: 0, trades: 0, quotes: [], venues: Venues.new(secret), funders: Funders.new(secret),
         explorer: Explorer.new(secret), fees: FeeOracle.new(secret),
+        coins_max: COINS_FULL, coin_wallets_max: COIN_WALLETS, coin_trades_max: COIN_TRADES, coin_transfers_max: COIN_TRANSFERS,
+        coin_seconds_max: COIN_SECONDS, coin_minutes_max: COIN_MINUTES, coin_hours_max: COIN_HOURS,
+        rpc_tokens_max: RPC_TOKENS_MAX, rpc_stream_scan_cap: RPC_STREAM_SCAN_CAP,
     }
+}
+
+/// Applies runtime retention limits across Market, Venues, Funders, Explorer, and FeeOracle without pre-allocating.
+pub fn Market.apply_scale(mut m: Market, scale: Scale) {
+    m.coins_max = scale.coins_max
+    m.coin_wallets_max = scale.coin_wallets_max
+    m.coin_trades_max = scale.coin_trades_max
+    m.coin_transfers_max = scale.coin_transfers_max
+    m.coin_seconds_max = scale.coin_seconds_max
+    m.coin_minutes_max = scale.coin_minutes_max
+    m.coin_hours_max = scale.coin_hours_max
+    m.rpc_tokens_max = scale.rpc_tokens_max
+    m.rpc_stream_scan_cap = scale.rpc_stream_scan_cap
+    m.venues.apply_scale(scale)
+    m.funders.apply_scale(scale)
+    m.explorer.apply_scale(scale)
+    m.fees.apply_scale(scale)
 }
 
 pub fn Market.find(m: Market, mint: Key) -> Option<u64> { m.index.get_cloned(mint) }
@@ -173,7 +203,7 @@ pub fn Market.births(mut m: Market, store: Store, events: [Event]) {
 }
 
 /// Reads what the two programs told about trades in a transaction that went through, in the order in which they did.
-pub fn Market.hear(mut m: Market, store: Store, events: [Event], seal: [u8; 64]) {
+fn Market.hear(mut m: Market, store: Store, events: [Event], seal: [u8; 64]) {
     m.hear_origin(store, events, seal, ORIGIN_EMPTY)
 }
 
@@ -256,7 +286,7 @@ pub fn Market.add(mut m: Market, move c: Coin) {
     let (mint, curve, pool) = (c.mint, c.curve, c.pool)
     if c.quote != WRAPPED && c.quote != USDC && !m.index.contains(c.quote) && m.quotes.len() < 100 { m.quotes.push(c.quote) }
     let place = m.coins.len()
-    if place < COINS_FULL { m.coins.push(move c) } else {
+    if place < m.coins_max { m.coins.push(move c) } else {
         place = 0
         let quiet = std.u64.MAX
         for i in 0..m.coins.len() {
@@ -345,7 +375,7 @@ pub fn Market.note(mut m: Market, place: u64, deal: CoinDeal) {
     if deal.coins_inside == 0 || deal.coins == 0 { return }
     let rate = m.rate(m.coins[place].quote)
     m.trades += 1
-    m.coins[place].trade(deal, rate)
+    m.coins[place].trade(deal, rate, m.coin_seconds_max, m.coin_minutes_max, m.coin_hours_max, m.coin_wallets_max, m.coin_trades_max)
 }
 
 /// What a coin that others trade against costs in dollars, 0 if we do not know it.
@@ -362,7 +392,7 @@ pub fn Market.rate(m: Market, quote: Key) -> f64 {
 @derive(Copy)
 pub struct CoinDeal { at: u64, slot: u64, buy: bool, who: Option<Key>, money: u64, coins: u64, inside: u64, imagined: i64, coins_inside: u64, seal: [u8; 64], origin: TradeOrigin }
 
-priv fn Coin.trade(mut c: Coin, deal: CoinDeal, rate: f64) {
+priv fn Coin.trade(mut c: Coin, deal: CoinDeal, rate: f64, seconds_max: u64, minutes_max: u64, hours_max: u64, wallets_max: u64, trades_max: u64) {
     let (now, slot, buy, money, coins) = (deal.at, deal.slot, deal.buy, deal.money, deal.coins)
     let (inside, imagined, coins_inside) = (deal.inside, deal.imagined, deal.coins_inside)
     let (sum, amount) = (money.to_f64() / c.quote_small, coins.to_f64() / c.small)
@@ -376,12 +406,12 @@ priv fn Coin.trade(mut c: Coin, deal: CoinDeal, rate: f64) {
         sold: if buy { 0.0 } else { sum.to_f32() }, buys: if buy { 1 } else { 0 }, sells: if buy { 0 } else { 1 }, holders: c.holders.to_u32(),
         pool: c.inside.to_f32(), rate: rate.to_f32(),
     }
-    add_bar(mut c.seconds, bar, now, 1, COIN_SECONDS)
-    add_bar(mut c.minutes, bar, now, 60, COIN_MINUTES)
-    add_bar(mut c.hours, bar, now, 3600, COIN_HOURS)
+    add_bar(mut c.seconds, bar, now, 1, seconds_max)
+    add_bar(mut c.minutes, bar, now, 60, minutes_max)
+    add_bar(mut c.hours, bar, now, 3600, hours_max)
     let .Some(who) = deal.who else { return }
     c.traded += 1
-    let place = c.meet(who, now)
+    let place = c.meet(who, now, wallets_max)
     if place != NO_PLACE {
         let dollars = (sum * rate).to_f32()
         if c.wallets[place].first_slot == 0 && slot > 0 {
@@ -402,7 +432,7 @@ priv fn Coin.trade(mut c: Coin, deal: CoinDeal, rate: f64) {
             c.wallets[place].coins_sold += amount.to_f32()
         }
     }
-    if c.trades.len() >= COIN_TRADES { Vec.drop_front(mut c.trades, COIN_TRADES / 4) }
+    if c.trades.len() >= trades_max { Vec.drop_front(mut c.trades, std.num.max(trades_max / 4, 1)) }
     c.trades.push(CoinTrade {
         seal: deal.seal, at: now.to_u32(), buy, money: sum.to_f32(), coins: amount.to_f32(), price: c.price.to_f32(), rate: rate.to_f32(),
         who: if place == NO_PLACE { std.u32.MAX } else { place.to_u32() },
@@ -439,10 +469,10 @@ priv fn add_bar(mut list: Vec<CoinBar>, trade: CoinBar, now: u64, wide: u64, mos
 }
 
 /// The place of a wallet, a new one if the coin has not met it. `NO_PLACE` if it knows too many.
-priv fn Coin.meet(mut c: Coin, who: Key, now: u64) -> u64 {
+priv fn Coin.meet(mut c: Coin, who: Key, now: u64, wallets_max: u64) -> u64 {
     if c.who.get_cloned(who) is .Some(place) { return place.to_u64() }
     let place = c.wallets.len()
-    if place >= COIN_WALLETS { return NO_PLACE }
+    if place >= wallets_max { return NO_PLACE }
     c.who.insert(who, place.to_u32())
     c.wallets.push(CoinWallet {
         key: who, amount: 0, bought: 0.0, sold: 0.0, coins_bought: 0.0, coins_sold: 0.0, buys: 0, sells: 0, first: now.to_u32(), last: 0, early: false,
@@ -472,7 +502,7 @@ priv struct HoldMint {
 }
 
 /// Records or aggregates a direct non-market wallet-to-wallet SPL transfer edge.
-priv fn Coin.record_transfer(mut c: Coin, from: u32, to: u32, amount: u64, slot: u64) {
+priv fn Coin.record_transfer(mut c: Coin, from: u32, to: u32, amount: u64, slot: u64, transfers_max: u64) {
     if from == to || amount == 0 { return }
     for i in 0..c.transfers.len() {
         if c.transfers[i].from == from && c.transfers[i].to == to {
@@ -481,7 +511,7 @@ priv fn Coin.record_transfer(mut c: Coin, from: u32, to: u32, amount: u64, slot:
             return
         }
     }
-    if c.transfers.len() < COIN_TRANSFERS {
+    if c.transfers.len() < transfers_max {
         c.transfers.push(CoinTransfer { from, to, amount, slot })
     }
 }
@@ -513,7 +543,7 @@ pub fn Market.hold(mut m: Market, holdings: [Holding]) {
             }
             if is_mkt { touched[ti].has_market = true }
         }
-        let at = m.coins[place].meet(h.owner, now)
+        let at = m.coins[place].meet(h.owner, now, m.coin_wallets_max)
         if at == NO_PLACE { continue }
         let had = m.coins[place].wallets[at].amount
         let has = if h.after > h.before { add_sat_u64(had, h.after - h.before) } else { had - less(had, h.before - h.after) }
@@ -564,7 +594,7 @@ pub fn Market.hold(mut m: Market, holdings: [Holding]) {
             if moved > 0 && from_idx != to_idx {
                 let cur = m.coins[place].wallets[to_idx].received
                 m.coins[place].wallets[to_idx].received = add_sat_u64(cur, moved)
-                m.coins[place].record_transfer(from_idx.to_u32(), to_idx.to_u32(), moved, slot)
+                m.coins[place].record_transfer(from_idx.to_u32(), to_idx.to_u32(), moved, slot, m.coin_transfers_max)
             }
             senders[si] = (from_idx, send_left - moved)
             receivers[ri] = (to_idx, recv_left - moved)
@@ -682,7 +712,7 @@ pub fn Market.record_venue_trade(
         let best_liq: f64 = 0.0
         let vidx = m.venues.by_mint.get_cloned(mint) ?? NO_PLACE
         let steps: u64 = 0
-        while vidx != NO_PLACE && steps < VENUES_FULL {
+        while vidx != NO_PLACE && steps < m.venues.cap {
             let vp: view VenuePool = m.venues.pools[vidx]
             let vl = m.venue_liq_usd(vp)
             if vl > best_liq {
@@ -694,7 +724,10 @@ pub fn Market.record_venue_trade(
         }
     }
     m.trades += 1
-    m.coins[place].venue_trade(m.now, buy, who, sum_in_c, base_whole, price_in_c, best_inside, c_rate, seal, origin)
+    m.coins[place].venue_trade(
+        m.now, buy, who, sum_in_c, base_whole, price_in_c, best_inside, c_rate, seal, origin,
+        m.coin_seconds_max, m.coin_minutes_max, m.coin_hours_max, m.coin_wallets_max, m.coin_trades_max,
+    )
     if who != SYSTEM && m.slot > 0 {
         if m.coins[place].who.get_cloned(who) is .Some(widx) {
             let wi = widx.to_u64()
@@ -706,7 +739,24 @@ pub fn Market.record_venue_trade(
 }
 
 /// Applies one external-venue trade directly to `c`'s live price, bars, trader stats, and trade tape.
-pub fn Coin.venue_trade(mut c: Coin, now: u64, buy: bool, who: Key, sum: f64, amount: f64, price: f64, inside: f64, rate: f64, seal: [u8; 64], origin: TradeOrigin) {
+pub fn Coin.venue_trade(
+    mut c: Coin,
+    now: u64,
+    buy: bool,
+    who: Key,
+    sum: f64,
+    amount: f64,
+    price: f64,
+    inside: f64,
+    rate: f64,
+    seal: [u8; 64],
+    origin: TradeOrigin,
+    seconds_max: u64,
+    minutes_max: u64,
+    hours_max: u64,
+    wallets_max: u64,
+    trades_max: u64,
+) {
     let was = c.price
     c.price = price
     if c.curve == SYSTEM && inside.is_finite() && inside > 0.0 { c.inside = inside }
@@ -717,11 +767,11 @@ pub fn Coin.venue_trade(mut c: Coin, now: u64, buy: bool, who: Key, sum: f64, am
         buys: if buy { 1 } else { 0 }, sells: if buy { 0 } else { 1 }, holders: c.holders.to_u32(),
         pool: c.inside.to_f32(), rate: rate.to_f32(),
     }
-    add_bar(mut c.seconds, bar, now, 1, COIN_SECONDS)
-    add_bar(mut c.minutes, bar, now, 60, COIN_MINUTES)
-    add_bar(mut c.hours, bar, now, 3600, COIN_HOURS)
+    add_bar(mut c.seconds, bar, now, 1, seconds_max)
+    add_bar(mut c.minutes, bar, now, 60, minutes_max)
+    add_bar(mut c.hours, bar, now, 3600, hours_max)
     c.traded += 1
-    let place = if who != SYSTEM { c.meet(who, now) } else { NO_PLACE }
+    let place = if who != SYSTEM { c.meet(who, now, wallets_max) } else { NO_PLACE }
     if place != NO_PLACE {
         let dollars = (sum * rate).to_f32()
         if c.wallets[place].buys + c.wallets[place].sells == 0 {
@@ -738,7 +788,7 @@ pub fn Coin.venue_trade(mut c: Coin, now: u64, buy: bool, who: Key, sum: f64, am
             c.wallets[place].coins_sold += amount.to_f32()
         }
     }
-    if c.trades.len() >= COIN_TRADES { Vec.drop_front(mut c.trades, COIN_TRADES / 4) }
+    if c.trades.len() >= trades_max { Vec.drop_front(mut c.trades, std.num.max(trades_max / 4, 1)) }
     c.trades.push(CoinTrade {
         seal, at: now.to_u32(), buy, money: sum.to_f32(), coins: amount.to_f32(), price: c.price.to_f32(), rate: rate.to_f32(),
         who: if place == NO_PLACE { std.u32.MAX } else { place.to_u32() },

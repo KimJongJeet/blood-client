@@ -29,6 +29,8 @@ priv const WISH_NONE: u64 = 20_000
 priv const LACKS_MOST: u64 = 4_000
 priv const LACKS_ONCE: u64 = 30
 priv const LACK_OLD: u64 = 400
+/// Default venue-driven lacks cap so external AMM misses never crowd out core coin hydration.
+priv const VENUE_LACKS_MOST: u64 = 1_000
 /// High-priority queue of accounts requested by RPC misses, hydrated on the very next ask.
 priv const RPC_LACKS_MOST: u64 = 256
 priv const RPC_LACKS_ONCE: u64 = 40
@@ -106,13 +108,44 @@ pub struct Doubts {
     adopted: u64
     right: u64
     wrong: u64
+    /// Runtime hydration queue limits (standard container defaults; expanded when `SVM_BARE_METAL=1`).
+    unsure_most: u64 = UNSURE_MOST
+    wishes_most: u64 = WISHES_MOST
+    wish_none_most: u64 = WISH_NONE
+    lacks_most: u64 = LACKS_MOST
+    lacks_once: u64 = LACKS_ONCE
+    venue_lacks_most: u64 = VENUE_LACKS_MOST
+    rpc_lacks_most: u64 = RPC_LACKS_MOST
+    rpc_lacks_once: u64 = RPC_LACKS_ONCE
+    homes_most: u64 = HOMES_MOST
+    ask_apart: u64 = ASK_APART
+    clerk_line: u64 = CLERK_LINE
 }
 
 pub fn Doubts.new(secret: std.crypto.SipKey) -> Doubts {
     Doubts {
         unsure: [], wishes: [], none: std.SecureMap.with_key(secret), lacks: [], rpc_lacks: [], known: std.SecureMap.with_key(secret), homes: [], venue_homes: [], core: [], first: [], early: 0, ready: true, letters: [],
         slot: 0, number: 0, out: false, coins: [], read: 0, mended: 0, adopted: 0, right: 0, wrong: 0,
+        unsure_most: UNSURE_MOST, wishes_most: WISHES_MOST, wish_none_most: WISH_NONE,
+        lacks_most: LACKS_MOST, lacks_once: LACKS_ONCE, venue_lacks_most: VENUE_LACKS_MOST,
+        rpc_lacks_most: RPC_LACKS_MOST, rpc_lacks_once: RPC_LACKS_ONCE, homes_most: HOMES_MOST,
+        ask_apart: ASK_APART, clerk_line: CLERK_LINE,
     }
+}
+
+/// Applies runtime hydration queue capacities and ask pacing from `scale`.
+pub fn Doubts.apply_scale(mut d: Doubts, scale: Scale) {
+    d.unsure_most = scale.unsure_most
+    d.wishes_most = scale.wishes_most
+    d.wish_none_most = scale.wish_none_most
+    d.lacks_most = scale.lacks_most
+    d.lacks_once = scale.lacks_once
+    d.venue_lacks_most = scale.venue_lacks_most
+    d.rpc_lacks_most = scale.rpc_lacks_most
+    d.rpc_lacks_once = scale.rpc_lacks_once
+    d.homes_most = scale.homes_most
+    d.ask_apart = scale.ask_apart
+    d.clerk_line = scale.clerk_line
 }
 
 /// How pump.fun marks a curve and PumpSwap a pool.
@@ -200,7 +233,7 @@ pub fn Live.doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [
     for mint in mints {
         let at = l.find_unsure(mint)
         if at == NO_PLACE {
-            if l.doubts.unsure.len() >= UNSURE_MOST { continue }
+            if l.doubts.unsure.len() >= l.doubts.unsure_most { continue }
             l.doubts.unsure.push(Unsure { mint, doubts: [], asked: 0, turns: 0 })
             at = l.doubts.unsure.len() - 1
         }
@@ -230,7 +263,7 @@ priv fn Live.purse_in(l: Live, keys: [Key], signers: u64, mint: Key) -> Key {
 }
 
 /// Takes one out of a list, if there are so many.
-priv fn taken<T>(mut list: Vec<T>, i: u64) -> Option<T> { try { .Some(list.remove(i)?) } catch { _ => .None } }
+priv fn taken<T>(mut list: Vec<T>, i: u64) -> Option<T> { try { .Some(list.remove(i)?) } catch { std.NotFound { .. } => .None } }
 
 priv fn Live.find_unsure(l: Live, mint: Key) -> u64 {
     for i in 0..l.doubts.unsure.len() { if l.doubts.unsure[i].mint == mint { return i } }
@@ -244,12 +277,12 @@ pub fn Live.lack(mut l: Live, one: Key) {
         if place < l.doubts.lacks.len() { l.doubts.lacks[place].times += 1; l.doubts.lacks[place].slot = slot }
         return
     }
-    if l.doubts.lacks.len() >= LACKS_MOST {
+    if l.doubts.lacks.len() >= l.doubts.lacks_most {
         // Whatever only one of them needed a while ago has to go, and if that does not help, everything.
         let had = std.mem.take(mut l.doubts.lacks)
         for old in had { let _ = l.doubts.known.remove(old.key) }
         for old in had {
-            if old.times == 1 && old.slot + LACK_OLD < slot || l.doubts.lacks.len() >= LACKS_MOST / 2 { continue }
+            if old.times == 1 && old.slot + LACK_OLD < slot || l.doubts.lacks.len() >= l.doubts.lacks_most / 2 { continue }
             l.doubts.known.insert(old.key, l.doubts.lacks.len())
             l.doubts.lacks.push(old)
         }
@@ -264,7 +297,7 @@ pub fn Live.rpc_lack(mut l: Live, one: Key) {
     if l.doubts.known.get_cloned(one) is .Some(place) {
         if place == NO_PLACE { return }
     }
-    if !holds(l.doubts.rpc_lacks, one) && l.doubts.rpc_lacks.len() < RPC_LACKS_MOST {
+    if !holds(l.doubts.rpc_lacks, one) && l.doubts.rpc_lacks.len() < l.doubts.rpc_lacks_most {
         l.doubts.rpc_lacks.push(one)
     }
     l.lack(one)
@@ -329,7 +362,7 @@ pub fn Live.begin(mut l: Live, move first: Vec<Key>) {
 
 /// The next question before the first transaction, and `None` once everything is there. There may be several on the road.
 priv fn Live.ask_first(mut l: Live) -> Option<Ask> {
-    if l.doubts.early + 1 >= CLERK_LINE { return .None }
+    if l.doubts.early + 1 >= l.doubts.clerk_line { return .None }
     let keys: Vec<Key> = []
     while keys.len() < ASK_MOST { match l.doubts.first.try_pop() { .Some(one) => keys.push(one), .None => break } }
     if keys.len() == 0 { while keys.len() < HOMES_ONCE { match taken(mut l.doubts.core, 0) { .Some(one) => keys.push(one), .None => break } } }
@@ -356,14 +389,15 @@ priv fn Live.is_venue_home(l: Live, one: Key) -> bool {
 }
 
 /// Lightweight failure handler for venue-only transactions (Raydium v4, CPMM, Meteora DAMM v2).
-/// Never populates `unsure`, and caps venue-driven `lacks` at 1,000 entries (at most 2 accounts per failed tx).
+/// Never populates `unsure`, and bounds venue-driven `lacks` at `venue_lacks_most` (at most 2 accounts per failed tx).
 pub fn Live.venue_doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool]) {
     for i in 0..keys.len() { if writes[i] && !keys[i].reserved() { l.bank.store.spoil(keys[i]) } }
-    if l.doubts.lacks.len() >= 1_000 { return }
+    let vcap = l.doubts.venue_lacks_most
+    if l.doubts.lacks.len() >= vcap { return }
     let added: u64 = 0
     // First prioritize direct pool accounts from top-level Raydium/Meteora swap instructions.
     for order in t.orders {
-        if added >= 2 || l.doubts.lacks.len() >= 1_000 { return }
+        if added >= 2 || l.doubts.lacks.len() >= vcap { return }
         if order.program >= keys.len() { continue }
         let prog = keys[order.program]
         let pool_pos: u64 = if prog == RAYDIUM_V4 || prog == METEORA_DAMM {
@@ -384,7 +418,7 @@ pub fn Live.venue_doubt(mut l: Live, t: Transaction, raw: [u8], keys: [Key], wri
     }
     // Next enqueue missing writable non-signer accounts (covers CPI swaps via aggregators like Jupiter).
     for i in 1..keys.len() {
-        if added >= 2 || l.doubts.lacks.len() >= 1_000 { return }
+        if added >= 2 || l.doubts.lacks.len() >= vcap { return }
         let one = keys[i]
         if !writes[i] || i < t.signers || one == INSTRUCTIONS || one.native() || is_venue_program(one) { continue }
         if !l.bank.store.knows(one) || (l.market.venues.by_pool.contains(one) && !l.bank.store.sure(one)) {
@@ -410,7 +444,7 @@ priv fn Live.put_back(mut l: Live, keys: [Key]) {
 
 /// Somebody wants to see a coin. If we do not know it, it is looked for.
 pub fn Live.wish_for(mut l: Live, mint: Key) {
-    if mint == WRAPPED || mint == USDC || l.market.index.contains(mint) || l.doubts.wishes.len() >= WISHES_MOST { return }
+    if mint == WRAPPED || mint == USDC || l.market.index.contains(mint) || l.doubts.wishes.len() >= l.doubts.wishes_most { return }
     if l.doubts.none.get_cloned(mint) is .Some(when) { if when + WISH_AGAIN > l.market.slot { return } }
     for one in l.doubts.wishes { if one.mint == mint { return } }
     l.doubts.wishes.push(Wish { mint, keys: [], asked: 0, turns: 0 })
@@ -438,7 +472,8 @@ priv fn add_keys(mut ask: Vec<Key>, more: [Key]) -> bool {
 pub fn Live.ask(mut l: Live) -> Option<Ask> {
     if !l.doubts.ready { return l.ask_first() }
     let slot = l.market.slot
-    if l.doubts.out && slot < l.doubts.slot + ASK_LOST || slot < l.doubts.slot + ASK_APART { return .None }
+    let apart = if l.scale.bare_metal && l.doubts.rpc_lacks.len() > 0 { 1 } else { l.doubts.ask_apart }
+    if l.doubts.out && slot < l.doubts.slot + ASK_LOST || slot < l.doubts.slot + apart { return .None }
     // Nobody waits for a coin: then there is no hurry, and every question costs something.
     if !l.urgent() && slot < l.doubts.slot + ASK_QUIET { return .None }
     if l.doubts.out { l.ask_again(l.doubts.number) }
@@ -456,8 +491,8 @@ pub fn Live.ask(mut l: Live) -> Option<Ask> {
         while code.len() < HOMES_ONCE { match l.doubts.homes.try_pop() { .Some(home) => code.push(home), .None => break } }
         return .Some(l.sent(move code, move coins, 0))
     }
-    let keys = l.pick_rpc_lacks(RPC_LACKS_ONCE)
-    let room = if keys.len() < ASK_MOST { less(LACKS_ONCE, ASK_MOST - keys.len()) } else { 0 }
+    let keys = l.pick_rpc_lacks(l.doubts.rpc_lacks_once)
+    let room = if keys.len() < ASK_MOST { less(l.doubts.lacks_once, ASK_MOST - keys.len()) } else { 0 }
     for one in l.pick_lacks(room) { if !holds(keys, one) { keys.push(one) } }
     let once: u64 = 0
     for i in 0..l.doubts.wishes.len() {
@@ -644,7 +679,7 @@ priv fn Live.learn(mut l: Live, move letter: Letter) {
         let lacks = l.adopt(wish.mint, [], slot)
         if l.market.index.contains(wish.mint) { continue }
         if lacks.len() > 0 && wish.turns < 3 { l.doubts.wishes.push(Wish { mint: wish.mint, keys: move lacks, asked: 0, turns: wish.turns }); continue }
-        if l.doubts.none.len() >= WISH_NONE { l.doubts.none = std.SecureMap.with_key(l.market.secret) }
+        if l.doubts.none.len() >= l.doubts.wish_none_most { l.doubts.none = std.SecureMap.with_key(l.market.secret) }
         l.doubts.none.insert(wish.mint, l.market.slot)
     }
 }
@@ -715,7 +750,7 @@ priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
                         } else if is_venue_program(one) {
                             l.doubts.known.insert(home, NO_PLACE)
                             l.doubts.venue_homes.push(home)
-                        } else if l.doubts.homes.len() < HOMES_MOST {
+                        } else if l.doubts.homes.len() < l.doubts.homes_most {
                             l.doubts.known.insert(home, NO_PLACE)
                             l.doubts.homes.push(home)
                         }
@@ -726,7 +761,7 @@ priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
                     if deps.len() > 0 {
                         venue_pools.push(one)
                         for dep in deps {
-                            if l.doubts.lacks.len() >= 1_000 { break }
+                            if l.doubts.lacks.len() >= l.doubts.venue_lacks_most { break }
                             if dep != SYSTEM && !l.bank.store.knows(dep) { l.lack(dep) }
                         }
                     }

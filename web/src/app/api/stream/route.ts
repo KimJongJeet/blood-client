@@ -11,7 +11,7 @@ import {
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-const NODE_URL = process.env.NODE_URL ?? "http://127.0.0.1:4790";
+const NODE_URL = (process.env.NODE_URL ?? "http://127.0.0.1:4790").trim().replace(/\/+$/, "");
 const STREAM_RATE_LIMIT = 30;
 const POLL_INTERVAL_MS = 1_200;
 const FETCH_TIMEOUT_MS = 2_500;
@@ -29,6 +29,7 @@ async function fetchNodeJson(path: string, signal: AbortSignal): Promise<Record<
   try {
     const res = await fetch(NODE_URL + path, {
       cache: "no-store",
+      redirect: "error",
       signal: AbortSignal.any([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]),
     });
     if (!res.ok) return null;

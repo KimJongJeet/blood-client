@@ -65,6 +65,7 @@ pub struct Bank {
     /// How long the transactions of one block may take in all, in nanoseconds; 0 for as long as they like. Units are no measure of time, and
     /// strangers decide what is run. What does not fit in any more is not run, and the outcome says so with `Refusal.Unknown`.
     patience: u64
+    sim_patience: u64 = SIM_PATIENCE
     spent: u64
 }
 
@@ -76,7 +77,17 @@ priv const SIM_PATIENCE: u64 = 25_000_000
 priv const LONG_RUN: u64 = 5_000_000
 
 pub fn Bank.new(move store: Store, move watched: Vec<Key>) -> Bank {
-    Bank { store: move store, watched: move watched, logging: false, log_most: LOG_MOST, nonce: durable(SYSTEM), generous: true, patience: PATIENCE, spent: 0 }
+    Bank {
+        store: move store, watched: move watched, logging: false, log_most: LOG_MOST, nonce: durable(SYSTEM),
+        generous: true, patience: PATIENCE, sim_patience: SIM_PATIENCE, spent: 0,
+    }
+}
+
+/// Applies runtime execution patience budgets and store capacity limits from `scale`.
+pub fn Bank.apply_scale(mut b: Bank, scale: Scale) {
+    b.patience = scale.bank_patience_ns
+    b.sim_patience = scale.sim_patience_ns
+    b.store.apply_scale(scale)
 }
 
 /// Goes on to another block. `hash` is the hash of the block before it: from that nonce accounts get their new value.
@@ -138,7 +149,7 @@ pub fn Bank.simulate(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome {
     let was_patience = b.patience
     b.generous = false
     b.logging = true
-    b.patience = SIM_PATIENCE
+    b.patience = b.sim_patience
     b.spent = 0
     let out = b.simulate_inner(raw, want_inner)
     b.generous = was_generous

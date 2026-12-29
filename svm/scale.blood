@@ -1,0 +1,295 @@
+/// Runtime capacity, retention, hydration, and persistence profiles for Blood SVM.
+///
+/// Defaults to compact container-safe limits (`Scale.standard()`) so local dev machines and
+/// unit tests stay ultra-fast and low-RAM. Setting `SVM_BARE_METAL=1` unlocks Level 2 bare-metal
+/// limits sized for 128 GB DDR5 RAM and dedicated Enterprise U.2 NVMe `/data` storage, with
+/// zero eager pre-allocation (all vectors and maps grow lazily on demand).
+///
+/// Optional per-knob overrides on top of either profile:
+///   SVM_BARE_METAL=1           enables the full bare-metal capacity profile
+///   SVM_STORE_MAX_ACCOUNTS=N   overrides account store sweep threshold (`>= 1000`)
+///   SVM_STORE_MAX_BYTES=N      overrides account store data-weight sweep threshold (`>= 1_048_576`)
+///   SVM_REPLAY_SLOTS=N         overrides replay ring slot depth (`1..=512`)
+///   SVM_REPLAY_MAX_BYTES=N     overrides replay ring total byte cap (`>= 1_000_000`)
+///   SVM_SAVE_EVERY_SECS=N      overrides background market snapshot interval (`>= 10`)
+namespace svm
+
+/// Bare-metal Level 2 capacity constants (128 GB DDR5 + Enterprise U.2 NVMe `/data`).
+pub const BM_STORE_FULL: u64 = 4_000_000
+pub const BM_STORE_MARGIN: u64 = 250_000
+pub const BM_STORE_HEAVY: u64 = 16 * 1024 * 1024 * 1024
+
+pub const BM_REPLAY_RING_SLOTS: u64 = 128
+pub const BM_REPLAY_RING_MAX_BYTES: u64 = 128 * 1024 * 1024
+pub const BM_REPLAY_PATIENCE_NS: u64 = 60_000_000
+
+pub const BM_BANK_PATIENCE_NS: u64 = 150_000_000
+pub const BM_VENUE_PATIENCE_NS: u64 = 80_000_000
+pub const BM_SIM_PATIENCE_NS: u64 = 50_000_000
+
+pub const BM_EXP_BLOCKS_FULL: u64 = 4_096
+pub const BM_EXP_TXS_FULL: u64 = 400_000
+pub const BM_EXP_SIGS_FULL: u64 = 400_000
+pub const BM_EXP_ADDRS_FULL: u64 = 160_000
+pub const BM_EXP_ADDR_SIGS_FULL: u64 = 256
+pub const BM_EXP_BLOCK_TXS: u64 = 250
+pub const BM_EXP_ADDR_CHILDREN: u64 = 100
+pub const BM_EXP_ADDR_POSITIONS: u64 = 120
+pub const BM_EXP_ADDR_TRADES: u64 = 200
+
+pub const BM_COINS_FULL: u64 = 60_000
+pub const BM_COIN_WALLETS: u64 = 160_000
+pub const BM_COIN_TRADES: u64 = 10_000
+pub const BM_COIN_TRANSFERS: u64 = 2_048
+pub const BM_COIN_SECONDS: u64 = 7_200
+pub const BM_COIN_MINUTES: u64 = 10_080
+pub const BM_COIN_HOURS: u64 = 8_760
+pub const BM_VENUES_FULL: u64 = 40_000
+pub const BM_FUNDERS_FULL: u64 = 2_000_000
+
+pub const BM_FEES_SLOTS: u64 = 1_500
+pub const BM_FEE_ACCOUNTS_MAX: u64 = 4_096
+pub const BM_FEE_BLOCK_TIPS_MAX: u64 = 16_384
+
+pub const BM_UNSURE_MOST: u64 = 2_000
+pub const BM_WISHES_MOST: u64 = 256
+pub const BM_WISH_NONE: u64 = 100_000
+pub const BM_LACKS_MOST: u64 = 32_000
+pub const BM_LACKS_ONCE: u64 = 60
+pub const BM_VENUE_LACKS_MOST: u64 = 8_000
+pub const BM_RPC_LACKS_MOST: u64 = 2_048
+pub const BM_RPC_LACKS_ONCE: u64 = 100
+pub const BM_HOMES_MOST: u64 = 8_000
+pub const BM_ASK_APART: u64 = 2
+pub const BM_CLERK_LINE: u64 = 16
+
+pub const BM_RPC_ACCOUNT_DATA_MAX: u64 = 4 * 1024 * 1024
+pub const BM_RPC_TOKENS_MAX: u64 = 256
+pub const BM_RPC_STREAM_SCAN_CAP: u64 = 8_192
+
+pub const BM_SAVE_READ_MAX: u64 = 2 * 1024 * 1024 * 1024
+pub const BM_SAVE_EVERY_NS: u64 = 120_000_000_000
+pub const STORE_SAVE_MAX_STANDARD: u64 = 256 * 1024 * 1024
+pub const BM_STORE_SAVE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024
+pub const STORE_SAVE_EVERY_NS: u64 = 300_000_000_000
+
+/// Full runtime scaling profile propagated across Store, Bank, Market, Explorer, Doubts, Clerk, and Saver.
+pub struct Scale {
+    bare_metal: bool
+    store_full: u64
+    store_margin: u64
+    store_heavy: u64
+    replay_slots: u64
+    replay_max_bytes: u64
+    replay_patience_ns: u64
+    bank_patience_ns: u64
+    venue_patience_ns: u64
+    sim_patience_ns: u64
+    exp_blocks_max: u64
+    exp_txs_max: u64
+    exp_sigs_max: u64
+    exp_addrs_max: u64
+    exp_addr_sigs_max: u64
+    exp_block_txs_max: u64
+    exp_addr_children_max: u64
+    exp_addr_positions_max: u64
+    exp_addr_trades_max: u64
+    coins_max: u64
+    coin_wallets_max: u64
+    coin_trades_max: u64
+    coin_transfers_max: u64
+    coin_seconds_max: u64
+    coin_minutes_max: u64
+    coin_hours_max: u64
+    venues_max: u64
+    funders_max: u64
+    fees_slots_max: u64
+    fees_accounts_max: u64
+    fees_block_tips_max: u64
+    unsure_most: u64
+    wishes_most: u64
+    wish_none_most: u64
+    lacks_most: u64
+    lacks_once: u64
+    venue_lacks_most: u64
+    rpc_lacks_most: u64
+    rpc_lacks_once: u64
+    homes_most: u64
+    ask_apart: u64
+    clerk_line: u64
+    rpc_account_data_max: u64
+    rpc_tokens_max: u64
+    rpc_stream_scan_cap: u64
+    save_read_max: u64
+    save_every_ns: u64
+    store_save_max_bytes: u64
+    store_save_every_ns: u64
+}
+
+/// Default container-safe profile (matches prior 2 GB Fly limits and unit test expectations).
+pub fn Scale.standard() -> Scale {
+    Scale {
+        bare_metal: false,
+        store_full: STORE_FULL,
+        store_margin: STORE_MARGIN,
+        store_heavy: STORE_HEAVY,
+        replay_slots: REPLAY_RING_SLOTS,
+        replay_max_bytes: REPLAY_RING_MAX_BYTES,
+        replay_patience_ns: REPLAY_PATIENCE_NS,
+        bank_patience_ns: PATIENCE,
+        venue_patience_ns: VENUE_PATIENCE,
+        sim_patience_ns: SIM_PATIENCE,
+        exp_blocks_max: EXP_BLOCKS_FULL,
+        exp_txs_max: EXP_TXS_FULL,
+        exp_sigs_max: EXP_SIGS_FULL,
+        exp_addrs_max: EXP_ADDRS_FULL,
+        exp_addr_sigs_max: EXP_ADDR_SIGS_FULL,
+        exp_block_txs_max: EXP_BLOCK_TXS,
+        exp_addr_children_max: EXP_ADDR_CHILDREN,
+        exp_addr_positions_max: EXP_ADDR_POSITIONS,
+        exp_addr_trades_max: EXP_ADDR_TRADES,
+        coins_max: COINS_FULL,
+        coin_wallets_max: COIN_WALLETS,
+        coin_trades_max: COIN_TRADES,
+        coin_transfers_max: COIN_TRANSFERS,
+        coin_seconds_max: COIN_SECONDS,
+        coin_minutes_max: COIN_MINUTES,
+        coin_hours_max: COIN_HOURS,
+        venues_max: VENUES_FULL,
+        funders_max: FUNDERS_FULL,
+        fees_slots_max: FEES_SLOTS,
+        fees_accounts_max: FEE_ACCOUNTS_MAX,
+        fees_block_tips_max: FEE_BLOCK_TIPS_MAX,
+        unsure_most: UNSURE_MOST,
+        wishes_most: WISHES_MOST,
+        wish_none_most: WISH_NONE,
+        lacks_most: LACKS_MOST,
+        lacks_once: LACKS_ONCE,
+        venue_lacks_most: VENUE_LACKS_MOST,
+        rpc_lacks_most: RPC_LACKS_MOST,
+        rpc_lacks_once: RPC_LACKS_ONCE,
+        homes_most: HOMES_MOST,
+        ask_apart: ASK_APART,
+        clerk_line: CLERK_LINE,
+        rpc_account_data_max: RPC_ACCOUNT_DATA_MAX,
+        rpc_tokens_max: RPC_TOKENS_MAX,
+        rpc_stream_scan_cap: RPC_STREAM_SCAN_CAP,
+        save_read_max: SAVE_READ_MAX,
+        save_every_ns: SAVE_EVERY_NS,
+        store_save_max_bytes: STORE_SAVE_MAX_STANDARD,
+        store_save_every_ns: STORE_SAVE_EVERY_NS,
+    }
+}
+
+/// Level 2 bare-metal profile for 128 GB DDR5 + dedicated Enterprise U.2 NVMe `/data`.
+pub fn Scale.bare_metal() -> Scale {
+    Scale {
+        bare_metal: true,
+        store_full: BM_STORE_FULL,
+        store_margin: BM_STORE_MARGIN,
+        store_heavy: BM_STORE_HEAVY,
+        replay_slots: BM_REPLAY_RING_SLOTS,
+        replay_max_bytes: BM_REPLAY_RING_MAX_BYTES,
+        replay_patience_ns: BM_REPLAY_PATIENCE_NS,
+        bank_patience_ns: BM_BANK_PATIENCE_NS,
+        venue_patience_ns: BM_VENUE_PATIENCE_NS,
+        sim_patience_ns: BM_SIM_PATIENCE_NS,
+        exp_blocks_max: BM_EXP_BLOCKS_FULL,
+        exp_txs_max: BM_EXP_TXS_FULL,
+        exp_sigs_max: BM_EXP_SIGS_FULL,
+        exp_addrs_max: BM_EXP_ADDRS_FULL,
+        exp_addr_sigs_max: BM_EXP_ADDR_SIGS_FULL,
+        exp_block_txs_max: BM_EXP_BLOCK_TXS,
+        exp_addr_children_max: BM_EXP_ADDR_CHILDREN,
+        exp_addr_positions_max: BM_EXP_ADDR_POSITIONS,
+        exp_addr_trades_max: BM_EXP_ADDR_TRADES,
+        coins_max: BM_COINS_FULL,
+        coin_wallets_max: BM_COIN_WALLETS,
+        coin_trades_max: BM_COIN_TRADES,
+        coin_transfers_max: BM_COIN_TRANSFERS,
+        coin_seconds_max: BM_COIN_SECONDS,
+        coin_minutes_max: BM_COIN_MINUTES,
+        coin_hours_max: BM_COIN_HOURS,
+        venues_max: BM_VENUES_FULL,
+        funders_max: BM_FUNDERS_FULL,
+        fees_slots_max: BM_FEES_SLOTS,
+        fees_accounts_max: BM_FEE_ACCOUNTS_MAX,
+        fees_block_tips_max: BM_FEE_BLOCK_TIPS_MAX,
+        unsure_most: BM_UNSURE_MOST,
+        wishes_most: BM_WISHES_MOST,
+        wish_none_most: BM_WISH_NONE,
+        lacks_most: BM_LACKS_MOST,
+        lacks_once: BM_LACKS_ONCE,
+        venue_lacks_most: BM_VENUE_LACKS_MOST,
+        rpc_lacks_most: BM_RPC_LACKS_MOST,
+        rpc_lacks_once: BM_RPC_LACKS_ONCE,
+        homes_most: BM_HOMES_MOST,
+        ask_apart: BM_ASK_APART,
+        clerk_line: BM_CLERK_LINE,
+        rpc_account_data_max: BM_RPC_ACCOUNT_DATA_MAX,
+        rpc_tokens_max: BM_RPC_TOKENS_MAX,
+        rpc_stream_scan_cap: BM_RPC_STREAM_SCAN_CAP,
+        save_read_max: BM_SAVE_READ_MAX,
+        save_every_ns: BM_SAVE_EVERY_NS,
+        store_save_max_bytes: BM_STORE_SAVE_MAX_BYTES,
+        store_save_every_ns: STORE_SAVE_EVERY_NS,
+    }
+}
+
+/// Parses a boolean environment flag (`1`, `true`, `yes`, `on`, case-insensitive).
+fn scale_flag_on(text: str) -> bool {
+    text == "1" || text == "true" || text == "TRUE" || text == "True" || text == "yes" || text == "YES" || text == "on" || text == "ON"
+}
+
+/// Builds a `Scale` from explicit profile choice plus optional bounded numeric overrides.
+fn scale_with_overrides(
+    bare_metal: bool,
+    store_accounts: Option<u64>,
+    store_bytes: Option<u64>,
+    replay_slots: Option<u64>,
+    replay_bytes: Option<u64>,
+    save_secs: Option<u64>,
+) -> Scale {
+    let s = if bare_metal { Scale.bare_metal() } else { Scale.standard() }
+    if store_accounts is .Some(n) {
+        if n >= 1_000 { s.store_full = n }
+    }
+    if store_bytes is .Some(n) {
+        if n >= 1_048_576 { s.store_heavy = n }
+    }
+    if replay_slots is .Some(n) {
+        if n >= 1 { s.replay_slots = less(n, 512) }
+    }
+    if replay_bytes is .Some(n) {
+        if n >= 1_000_000 { s.replay_max_bytes = n }
+    }
+    if save_secs is .Some(secs) {
+        let clamped = std.num.max(secs, 10)
+        if clamped <= 86_400 { s.save_every_ns = clamped * 1_000_000_000 }
+    }
+    s
+}
+
+priv fn env_u64(name: str) -> Option<u64> needs { std.sys.Env } {
+    let text = std.sys.Env.var_non_empty(name)?
+    try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Overflow { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Resolves the active `Scale` profile from `SVM_BARE_METAL` and optional fine-tuning environment variables.
+pub fn Scale.from_env() -> Scale needs { std.sys.Env } {
+    let bare = match std.sys.Env.var_non_empty("SVM_BARE_METAL") {
+        .Some(v) => scale_flag_on(v),
+        .None => false,
+    }
+    scale_with_overrides(
+        bare,
+        env_u64("SVM_STORE_MAX_ACCOUNTS"),
+        env_u64("SVM_STORE_MAX_BYTES"),
+        env_u64("SVM_REPLAY_SLOTS"),
+        env_u64("SVM_REPLAY_MAX_BYTES"),
+        env_u64("SVM_SAVE_EVERY_SECS"),
+    )
+}

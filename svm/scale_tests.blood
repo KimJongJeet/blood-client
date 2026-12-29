@@ -1,0 +1,355 @@
+/// Unit and integration tests for Level 2 Bare-Metal scaling (`svm/scale.blood`),
+/// expanded Store/Replay/Explorer/Signature/Hydration capacities, and warm Store persistence.
+namespace svm
+
+@derive(std.Json)
+priv struct RpcSigItemJson {
+    signature: str
+    slot: u64
+    blockTime: u64
+    ok: bool
+}
+
+@derive(std.Json)
+priv struct RpcSigsRespJson {
+    slot: u64
+    address: str
+    signatures: Vec<RpcSigItemJson>
+}
+
+priv fn bare_metal_live() -> Live {
+    let l = calm_live()
+    l.apply_scale(Scale.bare_metal())
+    l
+}
+
+/// Builds a pipe POST frame (type 3) for end-to-end `Live.take` testing.
+priv fn scale_post_frame(number: u64, path: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + path.len() + body.len())
+    out.push_byte(3)
+    out.push_u64_le(number)
+    out.push_u16_le(path.len().to_u16())
+    out.push_str(path)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+test "Scale profiles and env override parsing keep standard low-RAM defaults and unlock full bare-metal caps" {
+    let std_s = Scale.standard()
+    let bm = Scale.bare_metal()
+
+    assert !std_s.bare_metal && bm.bare_metal
+    assert std_s.store_full == 500_000 && bm.store_full == 4_000_000
+    assert std_s.store_heavy == 256 * 1024 * 1024 && bm.store_heavy == 16 * 1024 * 1024 * 1024
+    assert std_s.replay_slots == 16 && bm.replay_slots == 128
+    assert std_s.replay_max_bytes == 12_000_000 && bm.replay_max_bytes == 128 * 1024 * 1024
+    assert std_s.exp_blocks_max == 256 && bm.exp_blocks_max == 4_096
+    assert std_s.exp_txs_max == 20_000 && bm.exp_txs_max == 400_000
+    assert std_s.exp_sigs_max == 20_000 && bm.exp_sigs_max == 400_000
+    assert std_s.exp_addrs_max == 8_000 && bm.exp_addrs_max == 160_000
+    assert std_s.exp_addr_sigs_max == 32 && bm.exp_addr_sigs_max == 256
+    assert std_s.coins_max == 12_000 && bm.coins_max == 60_000
+    assert std_s.funders_max == 400_000 && bm.funders_max == 2_000_000
+    assert std_s.venues_max == 8_000 && bm.venues_max == 40_000
+    assert std_s.fees_slots_max == 150 && bm.fees_slots_max == 1_500
+    assert std_s.fees_accounts_max == 256 && bm.fees_accounts_max == 4_096
+    assert std_s.rpc_lacks_most == 256 && bm.rpc_lacks_most == 2_048
+    assert std_s.rpc_lacks_once == 40 && bm.rpc_lacks_once == 100
+    assert std_s.rpc_account_data_max == 524_288 && bm.rpc_account_data_max == 4 * 1024 * 1024
+    assert std_s.save_read_max == 256_000_000 && bm.save_read_max == 2 * 1024 * 1024 * 1024
+
+    // Flag parsing.
+    assert scale_flag_on("1") && scale_flag_on("true") && scale_flag_on("TRUE") && scale_flag_on("yes") && scale_flag_on("on")
+    assert !scale_flag_on("0") && !scale_flag_on("false") && !scale_flag_on("") && !scale_flag_on("no")
+
+    // Fine-grained overrides & clamping.
+    let tuned = scale_with_overrides(true, .Some(5_000_000), .Some(32 * 1024 * 1024 * 1024), .Some(999), .Some(200_000_000), .Some(5))
+    assert tuned.bare_metal
+    assert tuned.store_full == 5_000_000
+    assert tuned.store_heavy == 32 * 1024 * 1024 * 1024
+    assert tuned.replay_slots == 512 // clamped to safe upper bound
+    assert tuned.replay_max_bytes == 200_000_000
+    assert tuned.save_every_ns == 10_000_000_000 // clamped >= 10s
+
+    // Applying bare-metal profile does ZERO eager pre-allocation!
+    let l = bare_metal_live()
+    assert l.bank.store.len() == 9
+    assert l.bank.store.full == 4_000_000 && l.bank.store.margin == 250_000 && l.bank.store.heavy == 16 * 1024 * 1024 * 1024
+    assert l.replay.is_empty() && l.market.coins.is_empty() && l.market.explorer.blocks.is_empty() && l.market.explorer.sigs.is_empty()
+
+    // /market/state exposes bareMetal telemetry cleanly.
+    let .Some(st_frame) = l.take(rpc_query_frame(1, "/market/state")) else { assert false; return }
+    let st_json = Vec.into_str(st_frame.view_range(13, st_frame.len()).to_vec()) ?? ""
+    assert st_json.contains("\"bareMetal\":true,\"storeMax\":4000000,\"replaySlots\":0,\"replayMax\":128")
+}
+
+test "bare-metal Store holds multi-MiB accounts inline for RPC while batch response stays below pipe frame limit" {
+    let l_std = calm_live()
+    let l_bm = bare_metal_live()
+    l_std.market.slot = 800_000
+    l_bm.market.slot = 800_000
+
+    let big = synth_key(1, 0xd1)
+    let payload_1m = Vec.filled<u8>(1_000_000, 0x5c)
+    l_std.bank.store.put_at(big, Account { owner: THIRD_LOADER, lamports: 50_000_000, data: payload_1m.clone(), executable: true }, 799_990)
+    l_bm.bank.store.put_at(big, Account { owner: THIRD_LOADER, lamports: 50_000_000, data: move payload_1m, executable: true }, 799_990)
+
+    // Standard mode truncates 1 MB (> 512 KiB); bare-metal serves full 1 MB inline (<= 4 MiB).
+    let std_resp = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(paged(l_std, "/market/rpc/account/${big.text()}")))?
+    assert std_resp.known && !std_resp.sure && std_resp.truncated && std_resp.account is .None
+
+    let bm_resp = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(paged(l_bm, "/market/rpc/account/${big.text()}")))?
+    assert bm_resp.known && bm_resp.sure && !bm_resp.truncated
+    let .Some(body) = bm_resp.account else { assert false; return }
+    assert body.space == 1_000_000 && body.executable
+
+    // Cumulative 12 MB batch pipe guard: 4 accounts of 3 MiB each (4 MiB base64 each) must NOT exceed 12 MB total!
+    let keys_req = std.bytes.Bytes.with_capacity(256)
+    for i in 0u64..4 {
+        let k = synth_key(10 + i, 0xd1)
+        l_bm.bank.store.put_at(k, Account { owner: THIRD_LOADER, lamports: 90_000_000, data: Vec.filled<u8>(3_000_000, (0x10 + i).to_u8()), executable: true }, 799_995)
+        keys_req.push_str(k.text())
+        keys_req.push_byte('\n')
+    }
+    let batch_bytes = page_rpc_accounts_batch(l_bm.bank.store, 800_000, keys_req.into_vec())
+    assert batch_bytes.len() < 12_500_000
+    let batch = std.json.decode_bytes<RpcAccountsBatchResp>(batch_bytes)?
+    assert batch.accounts.len() == 4
+    // First two (each ~4 MB base64 = ~8 MB) fit inside 12 MB; the 3rd/4th safely truncate instead of breaking pipe SAID_MAX!
+    assert batch.accounts[0].sure && !batch.accounts[0].truncated
+    assert batch.accounts[1].sure && !batch.accounts[1].truncated
+    assert !batch.accounts[3].sure && batch.accounts[3].truncated
+}
+
+test "bare-metal 128-slot replay ring catches up a seed 35 blocks behind tip and caps cleanly at 128 slots" {
+    let l = bare_metal_live()
+    let sender = synth_key(1, 0xd2)
+    let receiver = synth_key(2, 0xd2)
+    let blk_hash = synth_key(3, 0xd2)
+
+    // Pre-populate sender so replay fast-path has sure balances; receiver starts unknown until delayed seed!
+    l.bank.store.put_at(sender, Account { owner: SYSTEM, lamports: 100_000_000_000, data: [], executable: false }, 700_000)
+
+    // Stream 40 contiguous blocks (700_001..700_040), far deeper than standard 16-slot ring.
+    // Block 700_010 transfers 1 SOL sender -> receiver; block 700_035 transfers another 2 SOL sender -> receiver.
+    let base: u64 = 700_000
+    for step in 1u64..41 {
+        let sl = base + step
+        let txs: Vec<Vec<u8>> = []
+        if step == 10 {
+            let tx = build_system_tx([sender], [receiver], [(0, 1, sys_transfer_data(1_000_000_000))])
+            let seal = exp_test_seal(10, 0xd2)
+            for j in 0..64 { tx[1 + j] = seal[j] }
+            txs.push(move tx)
+        } else if step == 35 {
+            let tx = build_system_tx([sender], [receiver], [(0, 1, sys_transfer_data(2_000_000_000))])
+            let seal = exp_test_seal(35, 0xd2)
+            for j in 0..64 { tx[1 + j] = seal[j] }
+            txs.push(move tx)
+        }
+        let _ = l.take(exp_test_block_frame(sl, sl - 1, 1_801_000_000_000 + step * 400, 10, blk_hash, txs))
+    }
+
+    assert l.replay.len() == 40
+    assert l.replay_covers(700_005)
+    assert l.bank.store.is_stale(sender) // spoiled when receiver was unknown during live block
+
+    // Now seed both sender (100 SOL) and receiver (5 SOL) as of slot 700_005 (35 slots behind tip 700_040!).
+    let wire = std.bytes.Bytes.with_capacity(256)
+    wire.push_u64_le(700_005)
+    wire.push_u16_le(2)
+    test_seed_push_present(mut wire, sender, SYSTEM, 100_000_000_000, false, [])
+    test_seed_push_present(mut wire, receiver, SYSTEM, 5_000_000_000, false, [])
+
+    let .Some(seed_frame) = l.take(scale_post_frame(1, "/market/rpc/seed", wire.into_vec())) else { assert false; return }
+    assert seed_frame.byte(12) == 1
+    // Replay caught up across BOTH slot 700_010 (+1 SOL, 5000 fee) and slot 700_035 (+2 SOL, 5000 fee)!
+    assert l.bank.store.sure(sender) && l.bank.store.sure(receiver)
+    assert l.bank.store.balance(sender) == 100_000_000_000 - 3_000_010_000
+    assert l.bank.store.balance(receiver) == 8_000_000_000
+
+    // Push 95 more empty blocks (total 135 > 128) -> replay ring caps at exact 128 slots!
+    for step in 41u64..136 {
+        let sl = base + step
+        let _ = l.take(exp_test_block_frame(sl, sl - 1, 1_801_000_000_000 + step * 400, 5, blk_hash, []))
+    }
+    assert l.replay.len() == 128
+    assert l.replay[0].slot == base + 8
+    assert l.replay[127].slot == base + 135
+}
+
+test "bare-metal RPC hydration queues up to 2048 misses and drains 100 keys per ask at 1-slot cadence" {
+    let l = bare_metal_live()
+    l.market.slot = 850_000
+
+    // Enqueue 350 unique RPC misses (> standard RPC_LACKS_MOST = 256).
+    for i in 0u64..350 {
+        l.rpc_lack(synth_key(i, 0xd3))
+    }
+    assert l.doubts.rpc_lacks.len() == 350
+
+    // First ask hydrates 100 keys (Solana getMultipleAccounts max, 2.5x standard 40).
+    let .Some(ask1) = l.ask() else { assert false; return }
+    assert ask1.keys.len() == 100
+    assert l.doubts.rpc_lacks.len() == 250
+    l.answered(Answer { slot: 850_000, keys: ask1.keys, accounts: Vec.filled<Option<Account>>(100, .None) })
+
+    // Next slot (+1): bare-metal mode with pending rpc_lacks does NOT wait 4 slots!
+    l.market.slot = 850_001
+    let .Some(ask2) = l.ask() else { assert false; return }
+    assert ask2.keys.len() == 100
+    assert l.doubts.rpc_lacks.len() == 150
+    l.answered(Answer { slot: 850_001, keys: ask2.keys, accounts: Vec.filled<Option<Account>>(100, .None) })
+
+    l.market.slot = 850_002
+    let .Some(ask3) = l.ask() else { assert false; return }
+    assert ask3.keys.len() == 100
+    assert l.doubts.rpc_lacks.len() == 50
+    l.answered(Answer { slot: 850_002, keys: ask3.keys, accounts: Vec.filled<Option<Account>>(100, .None) })
+
+    l.market.slot = 850_003
+    let .Some(ask4) = l.ask() else { assert false; return }
+    assert ask4.keys.len() == 50
+    assert l.doubts.rpc_lacks.is_empty()
+}
+
+test "bare-metal Explorer retains >256 blocks, binary-searches deep block txs, and serves 0-RPC signatures per address" {
+    let l = bare_metal_live()
+    l.market.sol = 140.0
+    let signer = synth_key(1, 0xd4)
+    let recv = synth_key(2, 0xd4)
+    let blk_hash = synth_key(3, 0xd4)
+
+    // Record 320 blocks & 320 txs (> standard 256 block ring & > 256 binary-search threshold!).
+    for i in 1u64..321 {
+        let sl = 900_000 + i
+        l.market.slot = sl
+        l.market.now = 1_802_000_000 + i
+        l.market.explorer.record_tx(ExpTx {
+            seal: exp_test_seal(i, 0xd4),
+            slot: sl,
+            at: l.market.now.to_u32(),
+            ok: true,
+            kind: EXP_KIND_BUY,
+            signer,
+            mint: SYSTEM,
+            sol_lamports: 1_000_000_000,
+            usd: 140.0,
+            tokens: 100.0,
+            price_usd: 1.4,
+            origin: ORIGIN_BLOOD,
+            masked: ORIGIN_NONE,
+            mask_kind: MASK_NONE,
+            program: PUMP,
+            fee: 5_000,
+            units: 50_000,
+            accounts: 4,
+            ix_count: 1,
+            funder: SYSTEM,
+        })
+        l.market.explorer.record_block(ExpBlock {
+            slot: sl, parent: sl - 1, at: l.market.now, late_ms: 8,
+            tx_count: 10, ran: 1, passed: 1, exec_us: 90, births: 0, swaps: 1, fundings: 0, masked_count: 0,
+            hash: blk_hash,
+        })
+    }
+
+    // All 320 blocks retained (no eviction at 256!).
+    assert l.market.explorer.blocks.len() == 320
+    assert l.market.explorer.get_block(900_001) is .Some(_)
+    assert l.market.explorer.get_block(900_160) is .Some(_)
+    assert l.market.explorer.get_block(900_320) is .Some(_)
+
+    // Binary-search path in /market/explorer/block/<slot> finds exact tx for oldest, middle, and newest blocks.
+    assert paged(l, "/market/explorer/block/900001").contains(page_seal(exp_test_seal(1, 0xd4)))
+    assert paged(l, "/market/explorer/block/900160").contains(page_seal(exp_test_seal(160, 0xd4)))
+    assert paged(l, "/market/explorer/block/900320").contains(page_seal(exp_test_seal(320, 0xd4)))
+
+    // Per-address signature ring retains 256 newest signatures in bare-metal mode (vs 32 in standard mode!).
+    let sigs_all = std.json.decode_bytes<RpcSigsRespJson>(std.bytes.of_str(paged(l, "/market/rpc/signatures/${signer.text()}/256")))?
+    assert sigs_all.signatures.len() == 256
+    assert sigs_all.signatures[0].signature == page_seal(exp_test_seal(320, 0xd4)) && sigs_all.signatures[0].slot == 900_320 && sigs_all.signatures[0].ok
+    assert sigs_all.signatures[255].signature == page_seal(exp_test_seal(65, 0xd4)) && sigs_all.signatures[255].slot == 900_065
+
+    // Default limit (64) and custom limit (10) work cleanly.
+    let sigs_def = std.json.decode_bytes<RpcSigsRespJson>(std.bytes.of_str(paged(l, "/market/rpc/signatures/${signer.text()}")))?
+    assert sigs_def.signatures.len() == 64
+    let sigs_10 = std.json.decode_bytes<RpcSigsRespJson>(std.bytes.of_str(paged(l, "/market/rpc/signatures/${signer.text()}/10")))?
+    assert sigs_10.signatures.len() == 10
+
+    // Verified native fast-path SOL transfer through Live.step is indexed for BOTH statuses AND signatures!
+    l.bank.store.put_at(signer, Account { owner: SYSTEM, lamports: 10_000_000_000, data: [], executable: false }, 900_320)
+    l.bank.store.put_at(recv, Account { owner: SYSTEM, lamports: 1_000_000_000, data: [], executable: false }, 900_320)
+    let fp_tx = build_system_tx([signer], [recv], [(0, 1, sys_transfer_data(500_000))]) // < 0.001 SOL -> not a funding tx, pure fast-path!
+    let fp_seal = exp_test_seal(999, 0xd4)
+    for j in 0..64 { fp_tx[1 + j] = fp_seal[j] }
+    let _ = l.take(exp_test_block_frame(900_321, 900_320, 1_802_000_321_000, 6, blk_hash, [fp_tx]))
+
+    let st_resp = std.json.decode_bytes<RpcStatusesBatchResp>(page_rpc_statuses_batch(l.market, std.bytes.of_str(page_seal(fp_seal))))?
+    assert st_resp.statuses.len() == 1
+    let .Some(st0) = st_resp.statuses[0] else { assert false; return }
+    assert st0.found && st0.slot == 900_321 && st0.ok
+
+    let recv_sigs = std.json.decode_bytes<RpcSigsRespJson>(std.bytes.of_str(paged(l, "/market/rpc/signatures/${recv.text()}")))?
+    assert recv_sigs.signatures.len() == 1
+    assert recv_sigs.signatures[0].signature == page_seal(fp_seal) && recv_sigs.signatures[0].slot == 900_321 && recv_sigs.signatures[0].ok
+}
+
+test "bare-metal snapshot preserves >256 coin transfers and Store warm snapshot persists ELFs/ALTs/metadata safely as stale" {
+    let l = bare_metal_live()
+    l.market.slot = 910_000
+    let (mint, maker) = (synth_key(1, 0xd5), synth_key(2, 0xd5))
+    l.market.births(l.bank.store, [birth(mint, maker)])
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE
+
+    // Record 300 distinct transfer edges (> standard COIN_TRANSFERS = 256, <= bare-metal 2,048).
+    let bal: u64 = 1_000_000_000_000
+    l.market.hold([Holding { account: synth_key(3, 0xd5), mint, owner: maker, before: 0, after: bal }])
+    for i in 0u64..300 {
+        let amt: u64 = 1_000_000
+        l.market.hold([
+            Holding { account: synth_key(3, 0xd5), mint, owner: maker, before: bal, after: bal - amt },
+            Holding { account: synth_key(1000 + i, 0xd5), mint, owner: synth_key(2000 + i, 0xd5), before: 0, after: amt },
+        ])
+        bal -= amt
+    }
+    assert l.market.coins[place].transfers.len() == 300
+
+    let snap = l.market.snapshot()
+    // Standard restore rejects >256 transfers, bare-metal load_market restores all 300 cleanly!
+    assert Market.restore(snap, std.crypto.SipKey.from_bytes([1; 16])) is .None
+    let l2 = bare_metal_live()
+    assert l2.load_market(snap)
+    let p2 = l2.market.find(mint) ?? NO_PLACE
+    assert p2 != NO_PLACE && l2.market.coins[p2].transfers.len() == 300
+
+    // Warm Store persistence (BLOODST1): saves programs/ELFs, ALTs, Metaplex metadata; skips user wallets.
+    let s1 = Store.new(std.crypto.SipKey.from_bytes([4; 16]))
+    s1.apply_scale(Scale.bare_metal())
+    let prog = synth_key(10, 0xd5)
+    let alt = synth_key(11, 0xd5)
+    let meta = synth_key(12, 0xd5)
+    let wallet = synth_key(13, 0xd5)
+    s1.put_at(prog, Account { owner: THIRD_LOADER, lamports: 5_000_000, data: [2, 0, 0, 0, 1, 2, 3, 4], executable: true }, 910_000)
+    s1.put_at(alt, Account { owner: LOOKUP_TABLE, lamports: 2_000_000, data: Vec.filled<u8>(88, 0xaa), executable: false }, 910_000)
+    s1.put_at(meta, Account { owner: METAPLEX, lamports: 1_500_000, data: Vec.filled<u8>(120, 0xbb), executable: false }, 910_000)
+    s1.put_at(wallet, Account { owner: SYSTEM, lamports: 9_000_000_000, data: [], executable: false }, 910_000)
+
+    let warm_bytes = s1.snapshot_warm(BM_STORE_SAVE_MAX_BYTES)
+    let s2 = Store.new(std.crypto.SipKey.from_bytes([5; 16]))
+    s2.apply_scale(Scale.bare_metal())
+    let restored_count = s2.load_warm(warm_bytes)
+    assert restored_count == 3
+    assert s2.knows(prog) && s2.knows(alt) && s2.knows(meta) && !s2.knows(wallet)
+    // Restored warm accounts MUST be marked stale=true (sure=false, changed=0) so RPC never serves unverified cache as sure!
+    assert s2.is_stale(prog) && !s2.sure(prog) && s2.changed(prog) == 0
+    assert s2.is_stale(alt) && !s2.sure(alt) && s2.changed(alt) == 0
+    assert s2.is_stale(meta) && !s2.sure(meta) && s2.changed(meta) == 0
+
+    // Truncated/corrupted warm store snapshots are cleanly ignored without mutating store.
+    let s3 = Store.new(std.crypto.SipKey.from_bytes([6; 16]))
+    assert s3.load_warm(warm_bytes.view_of()[0..warm_bytes.len() - 1]) == 0
+    assert s3.load_warm(b"NOTASTOR") == 0
+    assert !s3.knows(prog)
+}

@@ -150,17 +150,17 @@ priv const PROBE_OLD_NS: u64 = 250_000_000
 priv const OLD_NS: u64 = 1_000_000_000
 
 /// Questions on the road at once. The next one leaves when an answer is here or overdue, so we never ask
-/// for more than the line carries: this many answers are 600 KB, a tenth of a second on a thin one.
-priv const WINDOW: u64 = 480
+/// for more than the line carries: about 1.2 MB in flight, bounded per tick by the warm helper pool.
+priv const WINDOW: u64 = 1024
 
 /// One slice of work, about a millisecond: so many questions, or so many signatures.
-priv const QUESTIONS: u64 = 16
-priv const CHECKS: u64 = 8
+priv const QUESTIONS: u64 = 32
+priv const CHECKS: u64 = 32
 
 /// What the feed remembers, and what we remember of the blocks behind the lane.
 priv const PAST_MAX: u64 = 32
-priv const ENDS_MAX: u64 = 32
-priv const TURNS_MAX: u64 = 16
+priv const ENDS_MAX: u64 = 64
+priv const TURNS_MAX: u64 = 32
 
 /// How long a block stays on the table, and how long a refused one does.
 priv const TABLE_NS: u64 = 2_500_000_000

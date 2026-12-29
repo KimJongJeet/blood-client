@@ -9,9 +9,12 @@
 ///   - `/market/explorer/address/<ADDRESS>`
 namespace svm
 
-/// Bounded capacities for live explorer rings (~6 MB total RAM).
+/// Default bounded capacities for live explorer rings (~6 MB total RAM; scaled up when `SVM_BARE_METAL=1`).
 pub const EXP_BLOCKS_FULL: u64 = 256
 pub const EXP_TXS_FULL: u64 = 20_000
+pub const EXP_SIGS_FULL: u64 = 20_000
+pub const EXP_ADDRS_FULL: u64 = 8_000
+pub const EXP_ADDR_SIGS_FULL: u64 = 32
 
 /// Transaction kind codes emitted by explorer endpoints.
 pub const EXP_KIND_OTHER: u8 = 0
@@ -29,6 +32,8 @@ priv const EXP_ADDR_HOPS: u64 = 3
 priv const EXP_ADDR_CHILDREN: u64 = 24
 priv const EXP_ADDR_POSITIONS: u64 = 40
 priv const EXP_ADDR_TRADES: u64 = 60
+/// Bounds reverse-funder linear scan latency on `/market/explorer/address/<ADDR>` when `funders` scales to 2M+.
+priv const EXP_FUNDER_SCAN_CAP: u64 = 400_000
 
 /// Summary of one Solana block processed by Blood SVM.
 @derive(Copy)
@@ -82,7 +87,30 @@ priv struct ExpBlockAcc {
     masked_count: u32
 }
 
-/// Pure runtime RAM circular index powering Blood Explorer.
+/// Verified transaction signature record powering 0-RPC `getSignatureStatuses` and `getSignaturesForAddress`.
+pub struct ExpSig {
+    seal: [u8; 64]
+    slot: u64
+    at: u32
+    ok: bool
+    seq: u64
+}
+
+/// Compact generation-checked pointer from a per-address signature ring into `Explorer.sigs`.
+@derive(Copy, Eq)
+priv struct AddrSigRef {
+    idx: u32
+    seq: u64
+}
+
+/// Bounded circular list of recent verified signature references for one Solana address.
+priv struct AddrSigEntry {
+    key: Key
+    refs: Vec<AddrSigRef>
+    cursor: u64
+}
+
+/// Pure runtime RAM circular index powering Blood Explorer and 0-RPC block/tx/signature history.
 pub struct Explorer {
     blocks: Vec<ExpBlock>
     block_index: std.SecureMap<u64, u32>
@@ -90,6 +118,22 @@ pub struct Explorer {
     txs: Vec<ExpTx>
     tx_index: std.SecureMap<Key, u32>
     tx_cursor: u64
+    sigs: Vec<ExpSig>
+    sig_index: std.SecureMap<Key, u32>
+    sig_cursor: u64
+    sig_seq: u64
+    addr_sigs: Vec<AddrSigEntry>
+    addr_sig_index: std.SecureMap<Key, u32>
+    addr_sig_cursor: u64
+    blocks_max: u64 = EXP_BLOCKS_FULL
+    txs_max: u64 = EXP_TXS_FULL
+    sigs_max: u64 = EXP_SIGS_FULL
+    addrs_max: u64 = EXP_ADDRS_FULL
+    addr_sigs_max: u64 = EXP_ADDR_SIGS_FULL
+    block_txs_max: u64 = EXP_BLOCK_TXS
+    addr_children_max: u64 = EXP_ADDR_CHILDREN
+    addr_positions_max: u64 = EXP_ADDR_POSITIONS
+    addr_trades_max: u64 = EXP_ADDR_TRADES
 }
 
 pub fn Explorer.new(secret: std.crypto.SipKey) -> Explorer {
@@ -100,7 +144,36 @@ pub fn Explorer.new(secret: std.crypto.SipKey) -> Explorer {
         txs: [],
         tx_index: std.SecureMap.with_key(secret),
         tx_cursor: 0,
+        sigs: [],
+        sig_index: std.SecureMap.with_key(secret),
+        sig_cursor: 0,
+        sig_seq: 0,
+        addr_sigs: [],
+        addr_sig_index: std.SecureMap.with_key(secret),
+        addr_sig_cursor: 0,
+        blocks_max: EXP_BLOCKS_FULL,
+        txs_max: EXP_TXS_FULL,
+        sigs_max: EXP_SIGS_FULL,
+        addrs_max: EXP_ADDRS_FULL,
+        addr_sigs_max: EXP_ADDR_SIGS_FULL,
+        block_txs_max: EXP_BLOCK_TXS,
+        addr_children_max: EXP_ADDR_CHILDREN,
+        addr_positions_max: EXP_ADDR_POSITIONS,
+        addr_trades_max: EXP_ADDR_TRADES,
     }
+}
+
+/// Applies runtime retention caps from `scale` without pre-allocating memory.
+pub fn Explorer.apply_scale(mut e: Explorer, scale: Scale) {
+    e.blocks_max = scale.exp_blocks_max
+    e.txs_max = scale.exp_txs_max
+    e.sigs_max = scale.exp_sigs_max
+    e.addrs_max = scale.exp_addrs_max
+    e.addr_sigs_max = scale.exp_addr_sigs_max
+    e.block_txs_max = scale.exp_block_txs_max
+    e.addr_children_max = scale.exp_addr_children_max
+    e.addr_positions_max = scale.exp_addr_positions_max
+    e.addr_trades_max = scale.exp_addr_trades_max
 }
 
 /// Derives a 32-byte map key from the first half of a 64-byte ed25519 transaction signature.
@@ -150,7 +223,7 @@ priv fn exp_ring_newest(len: u64, cursor: u64, cap: u64) -> u64 {
     if len < cap { len - 1 } else { (cursor + len - 1) % len }
 }
 
-/// Records one completed Solana block into the bounded `EXP_BLOCKS_FULL` ring.
+/// Records one completed Solana block into the bounded `e.blocks_max` ring.
 pub fn Explorer.record_block(mut e: Explorer, b: ExpBlock) {
     if e.block_index.get_cloned(b.slot) is .Some(existing) {
         let ei = existing.to_u64()
@@ -159,20 +232,20 @@ pub fn Explorer.record_block(mut e: Explorer, b: ExpBlock) {
             return
         }
     }
-    if e.blocks.len() < EXP_BLOCKS_FULL {
+    if e.blocks.len() < e.blocks_max {
         let place = e.blocks.len().to_u32()
         e.blocks.push(b)
         e.block_index.insert(b.slot, place)
         return
     }
-    let slot_idx = e.block_cursor % EXP_BLOCKS_FULL
+    let slot_idx = e.block_cursor % e.blocks_max
     let old = e.blocks[slot_idx]
     if e.block_index.get_cloned(old.slot) is .Some(existing) {
         if existing.to_u64() == slot_idx { let _ = e.block_index.remove(old.slot) }
     }
     e.blocks[slot_idx] = b
     e.block_index.insert(b.slot, slot_idx.to_u32())
-    e.block_cursor = (slot_idx + 1) % EXP_BLOCKS_FULL
+    e.block_cursor = (slot_idx + 1) % e.blocks_max
 }
 
 /// Looks up a recent block by slot number in O(1).
@@ -181,23 +254,140 @@ pub fn Explorer.get_block(e: Explorer, slot: u64) -> Option<ExpBlock> {
     if idx < e.blocks.len() && e.blocks[idx].slot == slot { .Some(e.blocks[idx]) } else { .None }
 }
 
-/// Records one transaction into the bounded `EXP_TXS_FULL` ring.
+/// Appends one generation-checked signature reference to each unique non-`SYSTEM` address ring.
+priv fn Explorer.index_addr_sigs(mut e: Explorer, addrs: [Key], sig_idx: u32, seq: u64) {
+    if e.addrs_max == 0 || e.addr_sigs_max == 0 { return }
+    let r = AddrSigRef { idx: sig_idx, seq }
+    for i in 0..addrs.len() {
+        let addr = addrs[i]
+        if addr == SYSTEM { continue }
+        let dup = for k in 0..i { if addrs[k] == addr { break true } } else { false }
+        if dup { continue }
+        if e.addr_sig_index.get_cloned(addr) is .Some(existing) {
+            let ai = existing.to_u64()
+            if ai < e.addr_sigs.len() && e.addr_sigs[ai].key == addr {
+                let rlen = e.addr_sigs[ai].refs.len()
+                if rlen > 0 {
+                    let newest = exp_ring_newest(rlen, e.addr_sigs[ai].cursor, e.addr_sigs_max)
+                    if e.addr_sigs[ai].refs[newest].seq == seq { continue }
+                }
+                if rlen < e.addr_sigs_max {
+                    e.addr_sigs[ai].refs.push(r)
+                } else {
+                    let pos = e.addr_sigs[ai].cursor % e.addr_sigs_max
+                    e.addr_sigs[ai].refs[pos] = r
+                    e.addr_sigs[ai].cursor = (pos + 1) % e.addr_sigs_max
+                }
+                continue
+            }
+        }
+        let entry = AddrSigEntry { key: addr, refs: [r], cursor: 0 }
+        if e.addr_sigs.len() < e.addrs_max {
+            let place = e.addr_sigs.len().to_u32()
+            e.addr_sigs.push(move entry)
+            e.addr_sig_index.insert(addr, place)
+        } else {
+            let slot_idx = e.addr_sig_cursor % e.addrs_max
+            let old_key = e.addr_sigs[slot_idx].key
+            if e.addr_sig_index.get_cloned(old_key) is .Some(existing) {
+                if existing.to_u64() == slot_idx { let _ = e.addr_sig_index.remove(old_key) }
+            }
+            e.addr_sigs[slot_idx] = move entry
+            e.addr_sig_index.insert(addr, slot_idx.to_u32())
+            e.addr_sig_cursor = (slot_idx + 1) % e.addrs_max
+        }
+    }
+}
+
+/// Records a verified transaction signature into `e.sigs` and indexes it for each participating address.
+pub fn Explorer.record_sig(mut e: Explorer, seal: [u8; 64], slot: u64, at: u32, ok: bool, addrs: [Key]) {
+    if e.sigs_max == 0 { return }
+    let k = exp_seal_key(seal)
+    if e.sig_index.get_cloned(k) is .Some(existing) {
+        let ei = existing.to_u64()
+        if ei < e.sigs.len() && std.bytes.eq(e.sigs[ei].seal, seal) {
+            e.sigs[ei].slot = slot
+            e.sigs[ei].at = at
+            e.sigs[ei].ok = ok
+            let seq = e.sigs[ei].seq
+            e.index_addr_sigs(addrs, ei.to_u32(), seq)
+            return
+        }
+    }
+    e.sig_seq += 1
+    let seq = e.sig_seq
+    let rec = ExpSig { seal, slot, at, ok, seq }
+    let placed: u64 = 0
+    if e.sigs.len() < e.sigs_max {
+        placed = e.sigs.len()
+        e.sigs.push(move rec)
+        e.sig_index.insert(k, placed.to_u32())
+    } else {
+        placed = e.sig_cursor % e.sigs_max
+        let old_key = exp_seal_key(e.sigs[placed].seal)
+        if e.sig_index.get_cloned(old_key) is .Some(existing) {
+            if existing.to_u64() == placed { let _ = e.sig_index.remove(old_key) }
+        }
+        e.sigs[placed] = move rec
+        e.sig_index.insert(k, placed.to_u32())
+        e.sig_cursor = (placed + 1) % e.sigs_max
+    }
+    e.index_addr_sigs(addrs, placed.to_u32(), seq)
+}
+
+/// Looks up a verified transaction signature in O(1) with full 64-byte equality check.
+pub fn Explorer.get_sig(e: Explorer, seal: [u8; 64]) -> Option<(u64, u32, bool)> {
+    let idx = e.sig_index.get_cloned(exp_seal_key(seal))?.to_u64()
+    if idx < e.sigs.len() && std.bytes.eq(e.sigs[idx].seal, seal) {
+        .Some((e.sigs[idx].slot, e.sigs[idx].at, e.sigs[idx].ok))
+    } else {
+        .None
+    }
+}
+
+/// Returns up to `limit` newest-first verified transaction signatures involving `addr`.
+pub fn Explorer.get_addr_sigs(e: Explorer, addr: Key, limit: u64) -> Vec<ExpSig> {
+    let out: Vec<ExpSig> = []
+    if limit == 0 { return out }
+    let .Some(ai_u32) = e.addr_sig_index.get_cloned(addr) else { return out }
+    let ai = ai_u32.to_u64()
+    if ai >= e.addr_sigs.len() || e.addr_sigs[ai].key != addr { return out }
+    let entry: view AddrSigEntry = e.addr_sigs[ai]
+    let rlen = entry.refs.len()
+    if rlen == 0 { return out }
+    let idx = exp_ring_newest(rlen, entry.cursor, e.addr_sigs_max)
+    for _ in 0..rlen {
+        let r = entry.refs[idx]
+        let si = r.idx.to_u64()
+        if si < e.sigs.len() && e.sigs[si].seq == r.seq {
+            let s: view ExpSig = e.sigs[si]
+            out.push(ExpSig { seal: s.seal, slot: s.slot, at: s.at, ok: s.ok, seq: s.seq })
+            if out.len() >= limit { break }
+        }
+        idx = if idx == 0 { rlen - 1 } else { idx - 1 }
+    }
+    out
+}
+
+/// Records one transaction into the bounded `e.txs_max` ring and indexes its verified signature.
 pub fn Explorer.record_tx(mut e: Explorer, tx: ExpTx) {
     let k = exp_seal_key(tx.seal)
     if e.tx_index.get_cloned(k) is .Some(existing) {
         let ei = existing.to_u64()
         if ei < e.txs.len() && std.bytes.eq(e.txs[ei].seal, tx.seal) {
             e.txs[ei] = tx
+            e.record_sig(tx.seal, tx.slot, tx.at, tx.ok, [tx.signer, tx.mint, tx.funder])
             return
         }
     }
-    if e.txs.len() < EXP_TXS_FULL {
+    if e.txs.len() < e.txs_max {
         let place = e.txs.len().to_u32()
         e.txs.push(tx)
         e.tx_index.insert(k, place)
+        e.record_sig(tx.seal, tx.slot, tx.at, tx.ok, [tx.signer, tx.mint, tx.funder])
         return
     }
-    let slot_idx = e.tx_cursor % EXP_TXS_FULL
+    let slot_idx = e.tx_cursor % e.txs_max
     let old = e.txs[slot_idx]
     let old_key = exp_seal_key(old.seal)
     if e.tx_index.get_cloned(old_key) is .Some(existing) {
@@ -205,7 +395,8 @@ pub fn Explorer.record_tx(mut e: Explorer, tx: ExpTx) {
     }
     e.txs[slot_idx] = tx
     e.tx_index.insert(k, slot_idx.to_u32())
-    e.tx_cursor = (slot_idx + 1) % EXP_TXS_FULL
+    e.tx_cursor = (slot_idx + 1) % e.txs_max
+    e.record_sig(tx.seal, tx.slot, tx.at, tx.ok, [tx.signer, tx.mint, tx.funder])
 }
 
 /// Looks up a recent transaction by its full 64-byte signature in O(1).
@@ -272,14 +463,15 @@ pub fn Market.exp_record_step_funding(
     let total_lamports: u64 = 0
     let first_funder = SYSTEM
 
-    if fund_len_before < FUNDERS_FULL {
+    let fcap = m.funders.cap
+    if fund_len_before < fcap {
         for idx in fund_len_before..fund_len_after {
             let e = m.funders.ring[idx]
             if added == 0 { first_funder = e.funder }
             total_lamports = add_sat_u64(total_lamports, e.lamports)
             added += 1
         }
-        if fund_len_after == FUNDERS_FULL && fund_cur_after > 0 {
+        if fund_len_after == fcap && fund_cur_after > 0 {
             for idx in 0..fund_cur_after {
                 let e = m.funders.ring[idx]
                 if added == 0 { first_funder = e.funder }
@@ -288,13 +480,13 @@ pub fn Market.exp_record_step_funding(
             }
         }
     } else {
-        let idx = fund_cur_before % FUNDERS_FULL
+        let idx = fund_cur_before % fcap
         while idx != fund_cur_after {
             let e = m.funders.ring[idx]
             if added == 0 { first_funder = e.funder }
             total_lamports = add_sat_u64(total_lamports, e.lamports)
             added += 1
-            idx = (idx + 1) % FUNDERS_FULL
+            idx = (idx + 1) % fcap
         }
     }
     if added == 0 { return }
@@ -689,7 +881,7 @@ priv fn Market.page_explorer_overview(m: Market) -> Vec<u8> {
     let b_len = m.explorer.blocks.len()
     if b_len > 0 {
         let count = less(b_len, EXP_OVERVIEW_BLOCKS)
-        let idx = exp_ring_newest(b_len, m.explorer.block_cursor, EXP_BLOCKS_FULL)
+        let idx = exp_ring_newest(b_len, m.explorer.block_cursor, m.explorer.blocks_max)
         for step in 0..count {
             if step > 0 { out.push_byte(',') }
             exp_push_block(mut out, m.explorer.blocks[idx])
@@ -701,7 +893,7 @@ priv fn Market.page_explorer_overview(m: Market) -> Vec<u8> {
     let t_len = m.explorer.txs.len()
     if t_len > 0 {
         let count = less(t_len, EXP_OVERVIEW_TXS)
-        let idx = exp_ring_newest(t_len, m.explorer.tx_cursor, EXP_TXS_FULL)
+        let idx = exp_ring_newest(t_len, m.explorer.tx_cursor, m.explorer.txs_max)
         for step in 0..count {
             if step > 0 { out.push_byte(',') }
             m.exp_push_tx_row(mut out, m.explorer.txs[idx])
@@ -713,7 +905,7 @@ priv fn Market.page_explorer_overview(m: Market) -> Vec<u8> {
     let f_len = m.funders.ring.len()
     if f_len > 0 {
         let count = less(f_len, EXP_OVERVIEW_FUNDINGS)
-        let idx = exp_ring_newest(f_len, m.funders.cursor, FUNDERS_FULL)
+        let idx = exp_ring_newest(f_len, m.funders.cursor, m.funders.cap)
         for step in 0..count {
             let fe = m.funders.ring[idx]
             if step > 0 { out.push_byte(',') }
@@ -733,7 +925,7 @@ priv fn Market.page_explorer_overview(m: Market) -> Vec<u8> {
     out.into_vec()
 }
 
-/// `/market/explorer/block/<SLOT>`: block summary plus up to 100 matching transactions newest-first.
+/// `/market/explorer/block/<SLOT>`: block summary plus matching transactions newest-first.
 priv fn Market.page_explorer_block(m: Market, slot: u64) -> Option<Vec<u8>> {
     let blk = m.explorer.get_block(slot)?
     let out = std.bytes.Bytes.with_capacity(8_192)
@@ -747,17 +939,43 @@ priv fn Market.page_explorer_block(m: Market, slot: u64) -> Option<Vec<u8>> {
 
     let t_len = m.explorer.txs.len()
     if t_len > 0 {
-        let idx = exp_ring_newest(t_len, m.explorer.tx_cursor, EXP_TXS_FULL)
-        let shown: u64 = 0
-        for _ in 0..t_len {
-            let tx = m.explorer.txs[idx]
-            if tx.slot == slot {
-                if shown > 0 { out.push_byte(',') }
-                m.exp_push_tx_row(mut out, tx)
-                shown += 1
-                if shown >= EXP_BLOCK_TXS { break }
+        let oldest = if t_len < m.explorer.txs_max { 0 } else { m.explorer.tx_cursor % t_len }
+        let newest = exp_ring_newest(t_len, m.explorer.tx_cursor, m.explorer.txs_max)
+        let start_logical = t_len - 1
+        let monotonic = t_len > 256 && m.explorer.txs[oldest].slot <= m.explorer.txs[newest].slot
+        if monotonic {
+            if slot < m.explorer.txs[oldest].slot {
+                start_logical = NO_PLACE
+            } else {
+                let lo: u64 = 0
+                let hi: u64 = t_len
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    let mid_idx = (oldest + mid) % t_len
+                    if m.explorer.txs[mid_idx].slot <= slot { lo = mid + 1 } else { hi = mid }
+                }
+                start_logical = if lo == 0 { NO_PLACE } else { lo - 1 }
             }
-            idx = if idx == 0 { t_len - 1 } else { idx - 1 }
+        }
+        if start_logical != NO_PLACE {
+            let idx = (oldest + start_logical) % t_len
+            let shown: u64 = 0
+            let old_streak: u64 = 0
+            let steps = start_logical + 1
+            for _ in 0..steps {
+                let tx = m.explorer.txs[idx]
+                if tx.slot == slot {
+                    old_streak = 0
+                    if shown > 0 { out.push_byte(',') }
+                    m.exp_push_tx_row(mut out, tx)
+                    shown += 1
+                    if shown >= m.explorer.block_txs_max { break }
+                } else if monotonic && tx.slot < slot {
+                    old_streak += 1
+                    if old_streak >= 64 { break }
+                }
+                idx = if idx == 0 { t_len - 1 } else { idx - 1 }
+            }
         }
     }
 
@@ -936,13 +1154,14 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
         hop += 1
     }
 
-    // Reverse funding lookup: newest up to 24 wallets funded by `addr`.
+    // Reverse funding lookup: newest wallets funded by `addr`, scan-bounded for bare-metal scale.
     out.push_str("],\"fundedChildren\":[")
     let f_len = m.funders.ring.len()
     if f_len > 0 {
-        let idx = exp_ring_newest(f_len, m.funders.cursor, FUNDERS_FULL)
+        let idx = exp_ring_newest(f_len, m.funders.cursor, m.funders.cap)
         let matched: u64 = 0
-        for _ in 0..f_len {
+        let scan_limit = less(f_len, EXP_FUNDER_SCAN_CAP)
+        for _ in 0..scan_limit {
             let e = m.funders.ring[idx]
             if e.funder == addr {
                 if matched > 0 { out.push_byte(',') }
@@ -953,7 +1172,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
                 page_count(mut out, e.slot)
                 out.push_byte(']')
                 matched += 1
-                if matched >= EXP_ADDR_CHILDREN { break }
+                if matched >= m.explorer.addr_children_max { break }
             }
             idx = if idx == 0 { f_len - 1 } else { idx - 1 }
         }
@@ -1032,8 +1251,10 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
     let early_count: u64 = 0
     let hidden_split_count: u64 = 0
 
-    let positions: Vec<ExpPos> = Vec.with_capacity(EXP_ADDR_POSITIONS)
-    let top_trades: Vec<ExpAddrTrade> = Vec.with_capacity(EXP_ADDR_TRADES)
+    let pos_max = m.explorer.addr_positions_max
+    let trades_max = m.explorer.addr_trades_max
+    let positions: Vec<ExpPos> = Vec.with_capacity(pos_max)
+    let top_trades: Vec<ExpAddrTrade> = Vec.with_capacity(trades_max)
     let term_counts: [u32; 20] = [0; 20]
     let term_masked: [u32; 20] = [0; 20]
     let mask_events: Vec<ExpMaskAgg> = []
@@ -1076,7 +1297,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
                 first_slot: w.first_slot,
                 received: received_whole,
             }
-            if positions.len() < EXP_ADDR_POSITIONS {
+            if positions.len() < pos_max {
                 positions.push(pos)
                 let j = positions.len() - 1
                 while j > 0 && exp_pos_better(positions[j], positions[j - 1]) {
@@ -1085,9 +1306,9 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
                     positions[j] = prev
                     j -= 1
                 }
-            } else if exp_pos_better(pos, positions[EXP_ADDR_POSITIONS - 1]) {
-                positions[EXP_ADDR_POSITIONS - 1] = pos
-                let j = EXP_ADDR_POSITIONS - 1
+            } else if exp_pos_better(pos, positions[pos_max - 1]) {
+                positions[pos_max - 1] = pos
+                let j = pos_max - 1
                 while j > 0 && exp_pos_better(positions[j], positions[j - 1]) {
                     let prev = positions[j - 1]
                     positions[j - 1] = positions[j]
@@ -1118,7 +1339,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
                     mask_events.push(ExpMaskAgg { real: tr.origin, decoy: tr.masked, mask_kind: tr.mask_kind, count: 1 })
                 }
             }
-            if top_trades.len() < EXP_ADDR_TRADES || tr.at > top_trades[EXP_ADDR_TRADES - 1].at {
+            if top_trades.len() < trades_max || tr.at > top_trades[trades_max - 1].at {
                 let tr_usd = tr.money.to_f64() * tr.rate.to_f64()
                 let tr_sol = if c.quote == WRAPPED {
                     tr.money.to_f64()
@@ -1140,7 +1361,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
                     masked: tr.masked,
                     mask_kind: tr.mask_kind,
                 }
-                if top_trades.len() < EXP_ADDR_TRADES {
+                if top_trades.len() < trades_max {
                     top_trades.push(entry)
                     let j = top_trades.len() - 1
                     while j > 0 && top_trades[j].at > top_trades[j - 1].at {
@@ -1150,8 +1371,8 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
                         j -= 1
                     }
                 } else {
-                    top_trades[EXP_ADDR_TRADES - 1] = entry
-                    let j = EXP_ADDR_TRADES - 1
+                    top_trades[trades_max - 1] = entry
+                    let j = trades_max - 1
                     while j > 0 && top_trades[j].at > top_trades[j - 1].at {
                         let prev = top_trades[j - 1]
                         top_trades[j - 1] = top_trades[j]

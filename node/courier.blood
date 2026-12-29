@@ -106,22 +106,22 @@ priv const LEADS_NS: u64 = 900_000_000
 priv const AWAKE_NS: u64 = 60_000_000_000
 
 /// Errands we remember, and for how long after they came if we need their room for nothing else.
-priv const ERRANDS_MAX: u64 = 256
+priv const ERRANDS_MAX: u64 = 2048
 priv const REMEMBER_NS: u64 = 300_000_000_000
 
 /// One errand in a tenth of a second, and so many more at once.
 priv const PACE_NS: u64 = 100_000_000
-priv const RUSH: u64 = 40
+priv const RUSH: u64 = 80
 
 /// Recent slot leaders remembered for multi-leader fan-out, and how many extra open warm lines receive a waiting errand.
 priv const RECENT_LEADERS_MAX: u64 = 4
 priv const FANOUT_MAX: u64 = 2
 
 /// Landed transaction signatures remembered for immediate signatureSubscribe resolution.
-priv const LANDED_MAX: u64 = 512
+priv const LANDED_MAX: u64 = 4096
 
 /// Lines at the same time, and errands on one of them. A line that had more is closed and called anew.
-priv const VISITS_MAX: u64 = 24
+priv const VISITS_MAX: u64 = 48
 priv const HANDED_MAX: u64 = 100
 
 /// What we take for the way there and back as long as a node did not answer a ping.
@@ -129,7 +129,7 @@ priv const TRIP_NS: u64 = 100_000_000
 
 /// For so long we do not call a node where a stranger answered, and so many of them we remember.
 priv const SHUT_NS: u64 = 600_000_000_000
-priv const SHUT_MAX: u64 = 1024
+priv const SHUT_MAX: u64 = 2048
 
 /// A blockhash is good for this many blocks after its own. We hand out one that is so many blocks old: every
 /// leader knows it, and hardly any time is lost.
@@ -264,7 +264,7 @@ fn Courier.is_awake(c: Courier, now: Now) -> bool {
 }
 
 /// Records a landed signature in the bounded ring.
-priv fn Courier.remember_landed(mut c: Courier, slot: u64, seal: [u8; 64]) {
+fn Courier.remember_landed(mut c: Courier, slot: u64, seal: [u8; 64]) {
     if c.landed_sigs.len() >= LANDED_MAX { c.landed_sigs.drop_front(1) }
     c.landed_sigs.push((slot, seal))
 }

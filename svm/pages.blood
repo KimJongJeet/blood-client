@@ -22,6 +22,7 @@
 ///   /market/rpc/balance/ADDRESS           local SVM SOL balance and tracked token position count
 ///   /market/rpc/tokens/OWNER              tracked non-zero token balances for an owner wallet
 ///   /market/rpc/asset/MINT                zero-RPC Token DAS metadata, supply, authorities, and extensions
+///   /market/rpc/signatures/ADDRESS[/LIM]  recent verified transaction signatures for an address (0-RPC)
 ///   /market/rpc/stream[/SINCE_SLOT]       compact delta feed of recent blocks, swaps, spoofs, and fundings
 ///   /market/rpc/epoch                     true chain blockHeight, transactionCount, and epoch anchor (served in line.blood)
 ///   POST /market/rpc/accounts             batch local SVM account state lookup (pipe frame 3 in line.blood)
@@ -640,7 +641,7 @@ priv fn Market.page_pools(m: Market, mint: Key) -> Option<Vec<u8>> {
     }
     let idx = m.venues.by_mint.get_cloned(mint) ?? NO_PLACE
     let steps: u64 = 0
-    while idx != NO_PLACE && steps < VENUES_FULL {
+    while idx != NO_PLACE && steps < m.venues.cap {
         let p: view VenuePool = m.venues.pools[idx]
         let liq = m.venue_liq_usd(p)
         let s = p.stats_24h(m.now)
@@ -800,7 +801,7 @@ priv fn Market.page_forensics(m: Market, store: Store, place: u64) -> Vec<u8> {
     }
     out.push_str("],\"transfers\":[")
     let t_first = true
-    let t_limit = less(c.transfers.len(), COIN_TRANSFERS)
+    let t_limit = less(c.transfers.len(), m.coin_transfers_max)
     for i in 0..t_limit {
         let tr = c.transfers[i]
         let from_i = tr.from.to_u64()

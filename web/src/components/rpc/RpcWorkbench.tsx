@@ -18,7 +18,9 @@ import {
 } from "@/lib/use-blood-stream";
 
 const RPC_ENDPOINT = "https://bloodclient.app/api/rpc";
-const WS_ENDPOINT = "wss://plasmaclient-node.fly.dev/ws";
+const WS_ENDPOINT =
+  (typeof process !== "undefined" && process.env.NEXT_PUBLIC_WS_URL?.trim()) ||
+  "wss://node.bloodclient.app/ws";
 const SSE_PATH = "/api/stream";
 const DEFAULT_BLOOD_MINT = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
 const DEFAULT_BLOOD_WALLET = "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE";
@@ -877,7 +879,7 @@ export function RpcWorkbench() {
       },
       {
         label: "Method Coverage",
-        value: "22 methods",
+        value: "25 methods",
         sub: "JSON-RPC · DAS · WS/SSE",
         tone: "text-accent",
       },
@@ -1498,7 +1500,7 @@ console.log(await res.json());`,
         {/* Left: Method Support Matrix */}
         <ExplorerSection
           title="Method Coverage Matrix"
-          right={<span className="font-mono text-[12px] text-white/60">18 core + 4 blood_*</span>}
+          right={<span className="font-mono text-[12px] text-white/60">21 core + 4 blood_*</span>}
           className="min-w-0"
         >
           <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/65 sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_96px] sm:items-center sm:gap-3">
@@ -1570,6 +1572,9 @@ console.log(await res.json());`,
 
           <div className="border-t border-white/10 bg-white/[0.02] px-4 py-2.5 text-[12px] leading-relaxed text-white/65">
             Also supported:{" "}
+            <span className="font-mono text-white/85">getEpochInfo</span>,{" "}
+            <span className="font-mono text-white/85">simulateTransaction</span>,{" "}
+            <span className="font-mono text-white/85">getSignaturesForAddress</span>,{" "}
             <span className="font-mono text-white/85">getMultipleAccounts</span>,{" "}
             <span className="font-mono text-white/85">blood_getPriorityFees</span>,{" "}
             <span className="font-mono text-white/85">blood_getExplorerOverview</span>,{" "}

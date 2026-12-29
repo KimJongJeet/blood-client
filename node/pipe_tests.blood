@@ -84,9 +84,9 @@ test "a question goes through the pipe, and what comes back finds its way" {
     let second = read_said(said, first.to)? ?? fail std.NotFound {}
     assert second.number == 1 && !second.found && second.to == said.len()
     assert read_said(said, second.to)? is .None
-    said.put_u32_le(0, 16_000_000)
+    said.put_u32_le(0, SAID_MAX.to_u32())
     assert read_said(said, 0)? is .None
-    for size in [0u32, 8, 16_000_001, 0xffff_ffff] {
+    for size in [0u32, 8, (SAID_MAX + 1).to_u32(), 0xffff_ffff] {
         said.put_u32_le(0, size)
         assert (try read_said(said, 0)) is .Err(_)
     }
@@ -147,7 +147,7 @@ test "request_size handles POST /market/rpc/ routes and seed authorization" {
         assert request_size(std.bytes.of_str(head_part)[0..head_part.len() - 1], word) is .None
         assert request_size(std.bytes.of_str(head_part), word) == .Some(head_part.len() + 500)
 
-        let head_max = "POST $path HTTP/1.1\r\nContent-Length: 61440\r\n\r\n"
+        let head_max = "POST $path HTTP/1.1\r\nContent-Length: $RPC_POST_MAX\r\n\r\n"
         assert request_size(std.bytes.of_str(head_max), word) == .Some(head_max.len() + RPC_POST_MAX)
 
         let head_over = "POST $path HTTP/1.1\r\nContent-Length: 999999\r\n\r\n"
@@ -157,7 +157,7 @@ test "request_size handles POST /market/rpc/ routes and seed authorization" {
         assert request_size(std.bytes.of_str(head_no_cl), word) == .Some(head_no_cl.len())
     }
 
-    // Seed route waits for body only when X-Send-Key matches, including with query strings.
+    // Seed route waits for body only when X-Send-Key matches (up to RPC_SEED_MAX + 1), including with query strings.
     for path in ["/market/rpc/seed", "/market/rpc/seed?slot=99"] {
         let no_auth = "POST $path HTTP/1.1\r\nContent-Length: 2048\r\n\r\n"
         assert request_size(std.bytes.of_str(no_auth), word) == .Some(no_auth.len())
@@ -169,8 +169,11 @@ test "request_size handles POST /market/rpc/ routes and seed authorization" {
         assert request_size(std.bytes.of_str(ok_auth), word) == .Some(ok_auth.len() + 2048)
         assert request_size(std.bytes.of_str(ok_auth), b"") == .Some(ok_auth.len())
 
-        let ok_over = "POST $path HTTP/1.1\r\n${right}Content-Length: 100000\r\n\r\n"
-        assert request_size(std.bytes.of_str(ok_over), word) == .Some(ok_over.len() + RPC_POST_MAX + 1)
+        let ok_seed_max = "POST $path HTTP/1.1\r\n${right}Content-Length: $RPC_SEED_MAX\r\n\r\n"
+        assert request_size(std.bytes.of_str(ok_seed_max), word) == .Some(ok_seed_max.len() + RPC_SEED_MAX)
+
+        let ok_over = "POST $path HTTP/1.1\r\n${right}Content-Length: 5000000\r\n\r\n"
+        assert request_size(std.bytes.of_str(ok_over), word) == .Some(ok_over.len() + RPC_SEED_MAX + 1)
     }
 
     // Unknown POST /market/rpc/* routes do not wait for body.
@@ -333,5 +336,66 @@ test "Desk forwards POST /market/rpc/* over pipe frame type 3 and enforces auth 
         let closed_desk = Desk.new()
         let r_closed = rpc_roundtrip_immediate(addr, listener, mut closed_desk, mut poll, pages, mut closed_l, rpc_post_request("/market/rpc/seed", right, b"seed"))?
         assert r_closed.view_of().starts_with(b"HTTP/1.1 404 ")
+    }
+}
+
+test "Desk enforces HEADER_MAX, accepts reverse-proxy headers, and streams multi-chunk Level 2 seed payloads" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(1, 50093, courier())
+        let pages = Pages { live: b"{\"ok\":true}".to_vec(), nodes: [], coins: [] }
+        let right = "X-Send-Key: $WORD\r\n"
+        let proxy_head = "X-Forwarded-For: 203.0.113.42\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: rpc.example.test\r\n"
+
+        // Reverse-proxied GET /live behind Caddy succeeds cleanly.
+        let r_live = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, std.bytes.of_str("GET /live HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n${proxy_head}\r\n"))?
+        assert r_live.view_of().starts_with(b"HTTP/1.1 200 OK\r\n") && http_body(r_live.view_of()).eq(b"{\"ok\":true}")
+
+        // Headerless flood reaching HEADER_MAX without `\r\n\r\n` is dropped immediately.
+        let flood_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move flood_peer)
+        desk.welcome(listener, mut poll, after(100))
+        let flood_fd = pending_caller_fd(desk)
+        std.sys.Net.send(flood_peer, Vec.filled(HEADER_MAX, 0x41u8))?
+        desk.serve(mut poll, flood_fd.to_u64() + FIRST_CALLER, pages, mut l, after(110))
+        assert !desk.callers.contains(flood_fd)
+
+        // Connect the pipe peer.
+        let pipe_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move pipe_peer)
+        desk.welcome(listener, mut poll, after(200))
+        let pipe_fd = pending_caller_fd(desk)
+        std.sys.Net.send(pipe_peer, std.bytes.of_str("GET /pipe HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(pipe_peer, true)?
+        desk.serve(mut poll, pipe_fd.to_u64() + FIRST_CALLER, pages, mut l, after(210))
+        desk.tell(mut l.pipe, mut poll)
+        let _ = recv_available(pipe_peer)
+
+        // Multi-chunk authenticated POST /market/rpc/seed exceeding RPC_POST_MAX (270 KiB > 256 KiB, <= 4 MiB)
+        // with Caddy X-Forwarded-* headers streams cleanly across multiple epoll wakeups.
+        let seed_len = RPC_POST_MAX + 8192
+        let seed_body = Vec.filled(seed_len, 0x5cu8)
+        let full_req = rpc_post_request("/market/rpc/seed", "${proxy_head}${right}", seed_body)
+        let seed_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move seed_peer)
+        desk.welcome(listener, mut poll, after(300))
+        let seed_fd = pending_caller_fd(desk)
+        let seed_token = seed_fd.to_u64() + FIRST_CALLER
+        let offset: u64 = 0
+        while offset < full_req.len() {
+            let next_off = std.num.min(offset + 32_768, full_req.len())
+            std.sys.Net.send(seed_peer, full_req[offset..next_off])?
+            desk.serve(mut poll, seed_token, pages, mut l, after(310))
+            offset = next_off
+        }
+        assert l.pipe.asked == 1 && desk.asked.contains(1)
+        let frame = l.pipe.queue[0].view_of()
+        assert frame[4] == 3 && std.bytes.load_u32_le(frame, 0) == (11 + 16 + seed_len).to_u32()
+        assert frame[15..31].eq(b"/market/rpc/seed") && frame[31..frame.len()].eq(seed_body)
     }
 }

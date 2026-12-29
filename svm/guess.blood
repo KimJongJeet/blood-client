@@ -105,7 +105,10 @@ priv fn read_curve(owner: Key, data: [u8]) -> Option<Curve> {
 
 /// What all coins would cost at the curve's price, in lamports.
 priv fn coins_worth(c: Curve) -> u64 {
-    let (worth, _): (u64, u64) = try { std.u64.div_rem_wide(std.u64.mul_wide(c.sol, c.all), c.coins)? } catch { _ => (std.u64.MAX, 0) }
+    let (worth, _): (u64, u64) = try { std.u64.div_rem_wide(std.u64.mul_wide(c.sol, c.all), c.coins)? } catch {
+        std.DivByZero { .. } => (std.u64.MAX, 0),
+        std.Overflow { .. } => (std.u64.MAX, 0),
+    }
     worth
 }
 
@@ -174,7 +177,10 @@ priv fn Run.move_curve(mut r: Run, i: u64, mint: Key, program: Key, tokens: u64)
     let .Some(c) = read_curve(r.held[i].owner, r.held[i].data) else { return }
     let .Some(stock) = read_holding(r.held[vault].owner, r.held[vault].data) else { return }
     if tokens >= c.real_coins || tokens >= stock.2 { return }
-    let (now, rest): (u64, u64) = try { std.u64.div_rem_wide(std.u64.mul_wide(c.coins, c.sol), c.coins - tokens)? } catch { _ => (0, 0) }
+    let (now, rest): (u64, u64) = try { std.u64.div_rem_wide(std.u64.mul_wide(c.coins, c.sol), c.coins - tokens)? } catch {
+        std.DivByZero { .. } => (0, 0),
+        std.Overflow { .. } => (0, 0),
+    }
     if now < c.sol || now >= 1 << 62 { return }
     let paid = now - c.sol + (if rest > 0 { 1u64 } else { 0u64 })
     let data = r.held[i].data.clone()

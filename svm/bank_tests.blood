@@ -325,7 +325,7 @@ test "a seed is taken in whole, or refused wherever it is cut" {
     assert s.len() == before + 2 && s.balance(who(1)) == 5 && s.balance(who(2)) == 6
     for to in 0..file.len() {
         let s = Store.new(std.crypto.SipKey.from_bytes([3; 16]))
-        assert (try { s.sow(file.view_of()[0..to])?; false } catch { _ => true })
+        assert (try { s.sow(file.view_of()[0..to])?; false } catch { BadSeed { .. } => true })
     }
 }
 

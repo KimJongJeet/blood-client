@@ -297,6 +297,11 @@ test("buildRpcCapabilitySummary, CORS headers, source merging, and error sanitiz
   assert.equal(summary.protocol, "JSON-RPC 2.0");
   assert.equal(summary.version, BLOOD_SOLANA_CORE_VERSION);
   assert.equal(summary.wsEndpoint, BLOOD_WS_ENDPOINT);
+  assert.equal(
+    BLOOD_WS_ENDPOINT,
+    process.env.NEXT_PUBLIC_WS_URL?.trim() || "wss://node.bloodclient.app/ws",
+  );
+  assert.doesNotMatch(BLOOD_WS_ENDPOINT, /fly\.dev/i);
   assert.equal(summary.sseEndpoint, BLOOD_SSE_ENDPOINT);
   assert.equal(summary.methods.length, 25);
   for (const required of [

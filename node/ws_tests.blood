@@ -86,8 +86,8 @@ test "RFC 6455 handshake computes exact Sec-WebSocket-Accept and upgrades GET /w
     let resp = answer(req, pages, mut l, after(0)).into_str()?
     assert resp == "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
 
-    // Query parameters on /ws still upgrade cleanly; plain GET /ws without Upgrade returns 426.
-    let req_q = b"GET /ws?client=wscat HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    // Query parameters and Caddy reverse-proxy headers on /ws upgrade cleanly; plain GET /ws returns 426.
+    let req_q = b"GET /ws?client=wscat HTTP/1.1\r\nHost: 127.0.0.1:4790\r\nX-Forwarded-For: 203.0.113.42\r\nX-Forwarded-Proto: https\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     assert parse_ws_upgrade(req_q) is .Some(_)
     let plain = answer(b"GET /ws HTTP/1.1\r\nHost: localhost\r\n\r\n", pages, mut l, after(0)).into_str()?
     assert plain.starts_with("HTTP/1.1 426 ")
@@ -338,7 +338,10 @@ test "slow WebSocket client hitting WS_OUTBOX_MAX and WS_SUBS_MAX caps is handle
     let client = WsClient.new(after(0))
     let next_sub: u64 = 1
 
-    // Cap at WS_SUBS_MAX (16) subscriptions per client.
+    // Bare-metal WebSocket capacity bounds.
+    assert WS_MAX == 512 && WS_SUBS_MAX == 64 && WS_OUTBOX_MAX == 262_144
+
+    // Cap at WS_SUBS_MAX (64) subscriptions per client.
     for i in 0..WS_SUBS_MAX {
         let req = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"blocksSubscribe\"}"
         client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(req)))
@@ -346,7 +349,7 @@ test "slow WebSocket client hitting WS_OUTBOX_MAX and WS_SUBS_MAX caps is handle
     let (ok, _) = client.process_inbox(mut next_sub, c, after(10))
     assert ok && client.subs.len() == WS_SUBS_MAX
 
-    // 17th subscription is rejected with -32005.
+    // Subscription past WS_SUBS_MAX is rejected with -32005.
     client.outbox.clear()
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"slotSubscribe\"}"))
     let (ok_over, _) = client.process_inbox(mut next_sub, c, after(20))
@@ -354,7 +357,7 @@ test "slow WebSocket client hitting WS_OUTBOX_MAX and WS_SUBS_MAX caps is handle
     let f_over = decode_server_frames(client.outbox.view_of())
     assert std.json.Cursor.new(f_over[0].1).field("error")?.field("code")?.as_i64()? == -32005
 
-    // Slow reader that never drains outbox fails once WS_OUTBOX_MAX (65,536 bytes) would be exceeded.
+    // Slow reader that never drains outbox fails once WS_OUTBOX_MAX (262,144 bytes) would be exceeded.
     client.outbox.clear()
     let dropped = false
     for slot in 1u64..100 {

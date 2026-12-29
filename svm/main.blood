@@ -13,18 +13,24 @@
 ///   svm without WORLD TRACE NUMBER             what comes of one transaction if the store does not know one of its accounts
 ///   svm bench WORLD TRACE [strict]             how fast it is
 ///   svm shake WORLD TRACE [ROUNDS] [SEED]      breaks something in every transaction, or in its accounts, and sees that nothing stops
+///   svm live LIST HOST:PORT                    runs the live price & zero-RPC engine behind `node/pipe.blood`.
+///                                              Env: SEND_KEY, RPC_URL, MARKET_STATE, SVM_STORE_STATE, SVM_BARE_METAL=1,
+///                                              SVM_STORE_MAX_ACCOUNTS, SVM_STORE_MAX_BYTES, SVM_REPLAY_SLOTS,
+///                                              SVM_REPLAY_MAX_BYTES, SVM_SAVE_EVERY_SECS
 namespace svm
 
-pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError, std.Malformed } {
+pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
     let server = std.sys.Env.var_non_empty("RPC_URL") ?? ""
     provide { std.sys.Host, http.DnsLookup } {
         let args = std.os.args()
         if args.len() == 3 && args[0] == "live" {
             let word = std.sys.Env.var_non_empty("SEND_KEY") ?? ""
             let state_path = std.sys.Env.var_non_empty("MARKET_STATE") ?? ""
+            let store_path = std.sys.Env.var_non_empty("SVM_STORE_STATE") ?? ""
+            let scale = Scale.from_env()
             let world = std.sys.Fs.read(args[1])?
-            let clerk = hire(server)?
-            follow(world, args[2], word, clerk, state_path) ?? std.sys.Stdio.eprintln("that is not a seed, or not an address")
+            let clerk = hire_with(server, scale.clerk_line)?
+            follow(world, args[2], word, clerk, state_path, store_path, move scale) ?? std.sys.Stdio.eprintln("that is not a seed, or not an address")
             clerk.dismiss()
             return
         }
