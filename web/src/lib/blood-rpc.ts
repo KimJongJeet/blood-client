@@ -57,12 +57,15 @@ export const BLOOD_RPC_METHODS = [
   "getVersion",
   "getSlot",
   "getBlockHeight",
+  "getEpochInfo",
   "getLatestBlockhash",
   "isBlockhashValid",
   "getRecentPrioritizationFees",
   "getPriorityFeeEstimate",
   "sendTransaction",
+  "simulateTransaction",
   "getSignatureStatuses",
+  "getSignaturesForAddress",
   "getBalance",
   "getAccountInfo",
   "getMultipleAccounts",
@@ -1864,6 +1867,69 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
+      // 4b. getEpochInfo (RPC-first for accurate finalized blockHeight; bloodOnly synthesizes from Blood Node /live at 0 RPC)
+      case "getEpochInfo": {
+        if (arr[0] !== undefined && !isPlainObject(arr[0])) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "Optional config parameter must be an object",
+            ),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+        const cfg = isPlainObject(arr[0]) ? arr[0] : undefined;
+        if (cfg?.bloodOnly === true) {
+          const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
+          if (live) {
+            const slotsInEpoch = 432_000;
+            return {
+              response: makeRpcResult(id, {
+                absoluteSlot: live.slot,
+                blockHeight: live.blockHeight,
+                epoch: Math.floor(live.slot / slotsInEpoch),
+                slotIndex: live.slot % slotsInEpoch,
+                slotsInEpoch,
+                transactionCount: null,
+              }),
+              source: "blood-node",
+              rpcCalls: 0,
+            };
+          }
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood Node live slot unavailable"),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+
+        let forwardArgs = arr;
+        if (cfg && "bloodOnly" in cfg) {
+          const cleaned: Raw = {};
+          for (const [k, v] of Object.entries(cfg)) {
+            if (k !== "bloodOnly") cleaned[k] = v;
+          }
+          forwardArgs =
+            Object.keys(cleaned).length > 0 || arr.length > 1
+              ? [cleaned, ...arr.slice(1)]
+              : [];
+        }
+
+        try {
+          const epochInfo = await deps.rpcCall<unknown>("getEpochInfo", ...forwardArgs);
+          return { response: makeRpcResult(id, epochInfo), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
       // 5. getLatestBlockhash (0 RPC via Blood Node /blockhash)
       case "getLatestBlockhash": {
         const bh = parseNodeBlockhash(await deps.fetchNodeBlockhash().catch(() => null));
@@ -2102,6 +2168,43 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
+      // 9b. simulateTransaction (validated passthrough to upstream RPC)
+      case "simulateTransaction": {
+        if (typeof arr[0] !== "string" || arr[0].trim().length === 0) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "Transaction must be a non-empty encoded string",
+            ),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+        if (arr[1] !== undefined && !isPlainObject(arr[1])) {
+          return {
+            response: makeRpcError(
+              id,
+              RPC_ERR.INVALID_PARAMS,
+              "Optional config parameter must be an object",
+            ),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+        try {
+          const sim = await deps.rpcCall<unknown>("simulateTransaction", ...arr);
+          return { response: makeRpcResult(id, sim), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
+      }
+
       // 10. getSignatureStatuses (Blood Node /sent + Blood SVM /market/explorer/tx FIRST -> 0 RPC)
       case "getSignatureStatuses": {
         const sigs = arr[0];
@@ -2205,6 +2308,57 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           source: mergeBloodSources(sources),
           rpcCalls,
         };
+      }
+
+      // 10b. getSignaturesForAddress (validated passthrough to upstream RPC)
+      case "getSignaturesForAddress": {
+        const address = arr[0];
+        if (!isValidAddress(address)) {
+          return {
+            response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid Solana address"),
+            source: "blood-node",
+            rpcCalls: 0,
+          };
+        }
+        if (arr[1] !== undefined) {
+          if (!isPlainObject(arr[1])) {
+            return {
+              response: makeRpcError(
+                id,
+                RPC_ERR.INVALID_PARAMS,
+                "Optional config parameter must be an object",
+              ),
+              source: "blood-node",
+              rpcCalls: 0,
+            };
+          }
+          const limit = arr[1].limit;
+          if (
+            limit !== undefined &&
+            (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 1_000)
+          ) {
+            return {
+              response: makeRpcError(
+                id,
+                RPC_ERR.INVALID_PARAMS,
+                "limit must be a positive integer <= 1000",
+              ),
+              source: "blood-node",
+              rpcCalls: 0,
+            };
+          }
+        }
+        try {
+          const sigs = await deps.rpcCall<unknown>("getSignaturesForAddress", ...arr);
+          return { response: makeRpcResult(id, sigs), source: "rpc-fallback", rpcCalls: 1 };
+        } catch (err) {
+          const info = extractRpcErrorDetails(err);
+          return {
+            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            source: "rpc-fallback",
+            rpcCalls: 1,
+          };
+        }
       }
 
       // 11. getBalance (Hybrid Local Account-State: Blood SVM -> LRU Cache -> RPC)
@@ -2371,13 +2525,23 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
 
         const config = isPlainObject(arr[1]) ? arr[1] : {};
+        const noCache = config.noCache === true;
         const encoding = config.encoding;
         const canUseBase64FastPath = encoding === undefined || encoding === "base64";
         const dataSlice = parseDataSlice(config);
 
+        const forwardConfig: Raw = {};
+        for (const [k, v] of Object.entries(config)) {
+          if (k !== "noCache") forwardConfig[k] = v;
+        }
+        const hasForwardConfig = Object.keys(forwardConfig).length > 0;
+
         if (!canUseBase64FastPath) {
           try {
-            const rpcRes = await deps.rpcCall<unknown>("getMultipleAccounts", ...arr);
+            const forwardArgs = hasForwardConfig
+              ? [keys, forwardConfig, ...arr.slice(2)]
+              : [keys, ...arr.slice(2)];
+            const rpcRes = await deps.rpcCall<unknown>("getMultipleAccounts", ...forwardArgs);
             return { response: makeRpcResult(id, rpcRes), source: "rpc-fallback", rpcCalls: 1 };
           } catch (err) {
             const info = extractRpcErrorDetails(err);
@@ -2394,38 +2558,44 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         const sources: BloodSource[] = [];
         let maxSlot = 0;
 
-        await Promise.all(
-          keys.map(async (addr, idx) => {
-            const address = addr as string;
-            const svmAcc = parseSvmAccount(
-              await deps.readMarketJson(`/market/rpc/account/${address}`, 1).catch(() => null),
-            );
-            if (svmAcc && svmAcc.known && svmAcc.sure && !svmAcc.stale) {
-              if (svmAcc.slot > maxSlot) maxSlot = svmAcc.slot;
-              const fullValue = svmAcc.account ? toRpcAccountValue(svmAcc.account) : null;
-              deps.cache.setAccount(address, svmAcc.slot, fullValue, now());
-              values[idx] = fullValue ? toRpcAccountValue(fullValue, dataSlice) : null;
-              sources.push("blood-svm");
-              return;
-            }
-
-            const cached = deps.cache.getAccount(address, now());
-            if (cached) {
-              if (cached.slot > maxSlot) maxSlot = cached.slot;
-              values[idx] = cached.value ? toRpcAccountValue(cached.value, dataSlice) : null;
-              sources.push("blood-hybrid-cache");
-              return;
-            }
-
+        if (noCache) {
+          for (let idx = 0; idx < keys.length; idx++) {
             missingIndices.push(idx);
-          }),
-        );
+          }
+        } else {
+          await Promise.all(
+            keys.map(async (addr, idx) => {
+              const address = addr as string;
+              const svmAcc = parseSvmAccount(
+                await deps.readMarketJson(`/market/rpc/account/${address}`, 1).catch(() => null),
+              );
+              if (svmAcc && svmAcc.known && svmAcc.sure && !svmAcc.stale) {
+                if (svmAcc.slot > maxSlot) maxSlot = svmAcc.slot;
+                const fullValue = svmAcc.account ? toRpcAccountValue(svmAcc.account) : null;
+                deps.cache.setAccount(address, svmAcc.slot, fullValue, now());
+                values[idx] = fullValue ? toRpcAccountValue(fullValue, dataSlice) : null;
+                sources.push("blood-svm");
+                return;
+              }
+
+              const cached = deps.cache.getAccount(address, now());
+              if (cached) {
+                if (cached.slot > maxSlot) maxSlot = cached.slot;
+                values[idx] = cached.value ? toRpcAccountValue(cached.value, dataSlice) : null;
+                sources.push("blood-hybrid-cache");
+                return;
+              }
+
+              missingIndices.push(idx);
+            }),
+          );
+        }
 
         let rpcCalls = 0;
         if (missingIndices.length > 0) {
           const missingKeys = missingIndices.map((idx) => keys[idx] as string);
           try {
-            const rpcCfg: Raw = { ...config, encoding: "base64" };
+            const rpcCfg: Raw = { ...forwardConfig, encoding: "base64" };
             const rpcRes = await deps.rpcCall<{
               context?: { slot?: number };
               value?: unknown[];
@@ -2637,6 +2807,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         const encoding = config.encoding;
         const wantsRawOrFullRpc =
           config.fullMeta === true ||
+          encoding === "jsonParsed" ||
           encoding === "base64" ||
           encoding === "base58" ||
           encoding === "base64+zstd";

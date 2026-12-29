@@ -13,7 +13,7 @@ import { isTooMuch } from "@/lib/pace";
 
 export const dynamic = "force-dynamic";
 
-const GENERAL_RATE_LIMIT = 120;
+const GENERAL_RATE_LIMIT = 240;
 const SEND_RATE_LIMIT = 20;
 
 function jsonRpcResponse(

@@ -293,18 +293,21 @@ test("buildRpcCapabilitySummary, CORS headers, source merging, and error sanitiz
   assert.equal(summary.version, BLOOD_SOLANA_CORE_VERSION);
   assert.equal(summary.wsEndpoint, BLOOD_WS_ENDPOINT);
   assert.equal(summary.sseEndpoint, BLOOD_SSE_ENDPOINT);
-  assert.ok(summary.methods.length >= 22);
+  assert.equal(summary.methods.length, 25);
   for (const required of [
     "getHealth",
     "getVersion",
     "getSlot",
     "getBlockHeight",
+    "getEpochInfo",
     "getLatestBlockhash",
     "isBlockhashValid",
     "getRecentPrioritizationFees",
     "getPriorityFeeEstimate",
     "sendTransaction",
+    "simulateTransaction",
     "getSignatureStatuses",
+    "getSignaturesForAddress",
     "getBalance",
     "getAccountInfo",
     "getMultipleAccounts",
@@ -678,7 +681,7 @@ test("SPL Token Account base64 encoder, SPL Mint decoder, and DAS formatters pro
 });
 
 // ---------------------------------------------------------------------------
-// 4. End-to-End Dispatcher Tests for ALL 22 Methods (Zero-RPC, Cache, Fallbacks, Batches)
+// 4. End-to-End Dispatcher Tests for ALL 25 Methods (Zero-RPC, Cache, Fallbacks, Batches)
 // ---------------------------------------------------------------------------
 
 test("dispatcher serves getHealth, getVersion, getSlot, getBlockHeight, getLatestBlockhash, and isBlockhashValid at 0 RPC", async () => {
@@ -1565,4 +1568,342 @@ test("stale Blood SVM balance falls through to RPC while known-null Blood SVM ac
     context: { slot: 350_000_950 },
     value: null,
   });
+});
+
+test("getSignaturesForAddress, simulateTransaction, and getEpochInfo enforce validation and route accurately", async () => {
+  let liveInfo: unknown = { slot: 350_000_120, blockHeight: 330_000_120, passed: 9_820, missed: 4, nodes: 1_120 };
+  const { deps, rpcLog } = createMockDeps({
+    async readNodeLive() {
+      return liveInfo;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getSignaturesForAddress") {
+        return [{ signature: SIG_A, slot: 350_000_119, err: null }] as T;
+      }
+      if (method === "simulateTransaction") {
+        return {
+          context: { slot: 350_000_120 },
+          value: { err: null, logs: ["Program log: ok"], unitsConsumed: 12_345 },
+        } as T;
+      }
+      if (method === "getEpochInfo") {
+        return {
+          absoluteSlot: 350_000_120,
+          blockHeight: 330_000_100,
+          epoch: 810,
+          slotIndex: 80_120,
+          slotsInEpoch: 432_000,
+          transactionCount: 123_456_789,
+        } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. Valid getSignaturesForAddress forwards to upstream RPC
+  const sigsRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getSignaturesForAddress",
+    params: [WALLET_A, { limit: 25, before: SIG_B }],
+  });
+  assert.equal(sigsRes.source, "rpc-fallback");
+  assert.equal(sigsRes.rpcCalls, 1);
+  assert.deepEqual(rpcLog[0], {
+    method: "getSignaturesForAddress",
+    params: [WALLET_A, { limit: 25, before: SIG_B }],
+  });
+  assert.ok("result" in sigsRes.response);
+  assert.equal((sigsRes.response.result as { signature: string }[])[0].signature, SIG_A);
+
+  // 2. Valid simulateTransaction forwards unsigned or signed payload to upstream RPC
+  const unsignedTx = buildUnsignedV0TxBase64();
+  const simRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "simulateTransaction",
+    params: [unsignedTx, { encoding: "base64", sigVerify: false }],
+  });
+  assert.equal(simRes.source, "rpc-fallback");
+  assert.equal(simRes.rpcCalls, 1);
+  assert.deepEqual(rpcLog[1], {
+    method: "simulateTransaction",
+    params: [unsignedTx, { encoding: "base64", sigVerify: false }],
+  });
+  assert.ok("result" in simRes.response);
+  assert.equal(
+    (simRes.response.result as { value: { unitsConsumed: number } }).value.unitsConsumed,
+    12_345,
+  );
+
+  // 3. getEpochInfo defaults to upstream RPC for finalized blockHeight accuracy
+  const epochRpc = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "getEpochInfo",
+    params: [{ commitment: "finalized" }],
+  });
+  assert.equal(epochRpc.source, "rpc-fallback");
+  assert.equal(epochRpc.rpcCalls, 1);
+  assert.deepEqual(rpcLog[2], {
+    method: "getEpochInfo",
+    params: [{ commitment: "finalized" }],
+  });
+  assert.ok("result" in epochRpc.response);
+  assert.equal((epochRpc.response.result as { blockHeight: number }).blockHeight, 330_000_100);
+
+  // 4. getEpochInfo with bloodOnly: true synthesizes from Blood Node /live at 0 RPC
+  const beforeBloodOnly = rpcLog.length;
+  const epochLocal = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "getEpochInfo",
+    params: [{ bloodOnly: true }],
+  });
+  assert.equal(epochLocal.source, "blood-node");
+  assert.equal(epochLocal.rpcCalls, 0);
+  assert.equal(rpcLog.length, beforeBloodOnly);
+  assert.deepEqual("result" in epochLocal.response && epochLocal.response.result, {
+    absoluteSlot: 350_000_120,
+    blockHeight: 330_000_120,
+    epoch: Math.floor(350_000_120 / 432_000),
+    slotIndex: 350_000_120 % 432_000,
+    slotsInEpoch: 432_000,
+    transactionCount: null,
+  });
+
+  // 5. getEpochInfo with bloodOnly: true returns -32000 at 0 RPC when Blood Node is unreachable
+  liveInfo = null;
+  const epochOffline = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "getEpochInfo",
+    params: [{ bloodOnly: true }],
+  });
+  assert.equal(epochOffline.source, "blood-node");
+  assert.equal(epochOffline.rpcCalls, 0);
+  assert.equal(rpcLog.length, beforeBloodOnly);
+  assert.ok("error" in epochOffline.response);
+  assert.equal(epochOffline.response.error.code, RPC_ERR.SERVER_ERROR);
+
+  // 6. Strict -32602 param validation burns 0 RPC calls
+  const invalidCases = [
+    { jsonrpc: "2.0" as const, id: 10, method: "getSignaturesForAddress", params: ["bad-addr"] },
+    { jsonrpc: "2.0" as const, id: 11, method: "getSignaturesForAddress", params: [WALLET_A, "not-obj"] },
+    { jsonrpc: "2.0" as const, id: 12, method: "getSignaturesForAddress", params: [WALLET_A, { limit: 0 }] },
+    { jsonrpc: "2.0" as const, id: 13, method: "getSignaturesForAddress", params: [WALLET_A, { limit: 1_001 }] },
+    { jsonrpc: "2.0" as const, id: 14, method: "getSignaturesForAddress", params: [WALLET_A, { limit: 12.5 }] },
+    { jsonrpc: "2.0" as const, id: 15, method: "simulateTransaction", params: ["   "] },
+    { jsonrpc: "2.0" as const, id: 16, method: "simulateTransaction", params: [123] },
+    { jsonrpc: "2.0" as const, id: 17, method: "simulateTransaction", params: [unsignedTx, "bad-cfg"] },
+    { jsonrpc: "2.0" as const, id: 18, method: "getEpochInfo", params: ["finalized"] },
+  ];
+  for (const req of invalidCases) {
+    const res = await dispatcher.dispatchSingle(req);
+    assert.equal(res.rpcCalls, 0);
+    assert.ok("error" in res.response);
+    assert.equal(res.response.error.code, RPC_ERR.INVALID_PARAMS);
+  }
+  assert.equal(rpcLog.length, beforeBloodOnly);
+});
+
+test("getTransaction forwards jsonParsed to upstream RPC for full innerInstructions/meta while json and default stay 0 RPC on Blood SVM", async () => {
+  const { deps, marketMap, rpcLog } = createMockDeps({
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getTransaction") {
+        return {
+          slot: 350_000_600,
+          meta: {
+            err: null,
+            fee: 5_000,
+            innerInstructions: [{ index: 0, instructions: [{ programId: TOKEN_PROGRAM_ID }] }],
+            preTokenBalances: [{ accountIndex: 1, mint: MINT_A }],
+            postTokenBalances: [{ accountIndex: 1, mint: MINT_A }],
+          },
+          transaction: { signatures: [SIG_A], message: { accountKeys: [] } },
+        } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  marketMap.set(`/market/explorer/tx/${SIG_A}`, {
+    sig: SIG_A,
+    slot: 350_000_600,
+    at: 1_750_000_000,
+    ok: true,
+    kind: 1,
+    signer: WALLET_A,
+    mint: MINT_A,
+    symbol: "SNKY",
+    sol: 1.2,
+    usd: 180,
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // Default (omitted encoding) -> Blood SVM, 0 RPC
+  const defRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTransaction",
+    params: [SIG_A],
+  });
+  assert.equal(defRes.source, "blood-svm");
+  assert.equal(defRes.rpcCalls, 0);
+
+  // Explicit encoding: "json" -> Blood SVM, 0 RPC
+  const jsonRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getTransaction",
+    params: [SIG_A, { encoding: "json", maxSupportedTransactionVersion: 0 }],
+  });
+  assert.equal(jsonRes.source, "blood-svm");
+  assert.equal(jsonRes.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+
+  // encoding: "jsonParsed" -> forwards to upstream RPC for full innerInstructions & token balances
+  const parsedRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "getTransaction",
+    params: [SIG_A, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }],
+  });
+  assert.equal(parsedRes.source, "rpc-fallback");
+  assert.equal(parsedRes.rpcCalls, 1);
+  assert.equal(rpcLog.length, 1);
+  assert.deepEqual(rpcLog[0], {
+    method: "getTransaction",
+    params: [SIG_A, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }],
+  });
+  assert.ok("result" in parsedRes.response);
+  const meta = (parsedRes.response.result as { meta: { innerInstructions: unknown[]; preTokenBalances: unknown[] } }).meta;
+  assert.equal(meta.innerInstructions.length, 1);
+  assert.equal(meta.preTokenBalances.length, 1);
+
+  // encoding: "jsonParsed" with bloodOnly: true -> stays on Blood SVM at 0 RPC
+  const bloodOnlyRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "getTransaction",
+    params: [SIG_A, { encoding: "jsonParsed", bloodOnly: true }],
+  });
+  assert.equal(bloodOnlyRes.source, "blood-svm");
+  assert.equal(bloodOnlyRes.rpcCalls, 0);
+  assert.equal(rpcLog.length, 1);
+});
+
+test("getMultipleAccounts with noCache: true bypasses Blood SVM and LRU cache atomically and strips noCache before upstream RPC", async () => {
+  let marketReads = 0;
+  const { deps, marketMap, cache, rpcLog } = createMockDeps({
+    async readMarketJson(path: string) {
+      marketReads++;
+      return marketMap.has(path) ? marketMap.get(path) : null;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getMultipleAccounts") {
+        const keys = params[0] as string[];
+        return {
+          context: { slot: 350_000_999 },
+          value: keys.map((_, i) => ({
+            data: [Buffer.from([10 + i, 20 + i]).toString("base64"), "base64"],
+            executable: false,
+            lamports: 5_000_000 + i,
+            owner: SYSTEM_PROGRAM_ID,
+            rentEpoch: 0,
+            space: 2,
+          })),
+        } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  // WALLET_A is hot in Blood SVM, WALLET_B is warm in Hybrid LRU Cache
+  marketMap.set(`/market/rpc/account/${WALLET_A}`, {
+    slot: 350_000_500,
+    known: true,
+    sure: true,
+    stale: false,
+    changedSlot: 350_000_490,
+    account: {
+      lamports: 111_000,
+      owner: SYSTEM_PROGRAM_ID,
+      executable: false,
+      space: 2,
+      dataBase64: Buffer.from([1, 1]).toString("base64"),
+    },
+  });
+  cache.setAccount(
+    WALLET_B,
+    350_000_501,
+    {
+      data: [Buffer.from([2, 2]).toString("base64"), "base64"],
+      executable: false,
+      lamports: 222_000,
+      owner: SYSTEM_PROGRAM_ID,
+      rentEpoch: 0,
+      space: 2,
+    },
+    1_750_000_000_000,
+  );
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // Baseline without noCache -> hits SVM + LRU cache at 0 RPC
+  const cachedRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getMultipleAccounts",
+    params: [[WALLET_A, WALLET_B], { encoding: "base64" }],
+  });
+  assert.equal(cachedRes.rpcCalls, 0);
+  assert.equal(cachedRes.source, "mixed");
+  assert.equal(rpcLog.length, 0);
+
+  // With noCache: true -> bypasses both SVM and LRU cache, fetches atomically in 1 RPC call, strips noCache
+  const readsBeforeNoCache = marketReads;
+  const freshRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getMultipleAccounts",
+    params: [[WALLET_A, WALLET_B], { encoding: "base64", commitment: "processed", noCache: true }],
+  });
+  assert.equal(marketReads, readsBeforeNoCache);
+  assert.equal(freshRes.source, "rpc-fallback");
+  assert.equal(freshRes.rpcCalls, 1);
+  assert.equal(rpcLog.length, 1);
+  assert.deepEqual(rpcLog[0].params[0], [WALLET_A, WALLET_B]);
+  const sentCfg = rpcLog[0].params[1] as Record<string, unknown>;
+  assert.equal("noCache" in sentCfg, false);
+  assert.equal(sentCfg.encoding, "base64");
+  assert.equal(sentCfg.commitment, "processed");
+  assert.ok("result" in freshRes.response);
+  const freshBody = freshRes.response.result as {
+    context: { slot: number };
+    value: { lamports: number }[];
+  };
+  assert.equal(freshBody.context.slot, 350_000_999);
+  assert.equal(freshBody.value[0].lamports, 5_000_000);
+  assert.equal(freshBody.value[1].lamports, 5_000_001);
+
+  // Non-base64 encoding with noCache: true also strips noCache before upstream RPC
+  const parsedFresh = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "getMultipleAccounts",
+    params: [[WALLET_A], { encoding: "jsonParsed", noCache: true }],
+  });
+  assert.equal(parsedFresh.source, "rpc-fallback");
+  assert.equal(parsedFresh.rpcCalls, 1);
+  assert.equal(rpcLog.length, 2);
+  const sentParsedCfg = rpcLog[1].params[1] as Record<string, unknown>;
+  assert.equal("noCache" in sentParsedCfg, false);
+  assert.equal(sentParsedCfg.encoding, "jsonParsed");
 });

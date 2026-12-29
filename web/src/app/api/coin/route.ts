@@ -12,9 +12,11 @@ export const dynamic = "force-dynamic";
 
 /** The page can be tried out with another coin. */
 const MINT = process.env.COIN ?? COIN;
-const HEART_URL = process.env.HEART_URL ?? "http://127.0.0.1:4780";
+const HEART_URL = process.env.HEART_URL ?? (process.env.NODE_ENV === "production" ? "https://plasmaclient-heart.fly.dev" : "http://127.0.0.1:4780");
 /** Milliseconds between two looks. Jupiter answers 30 requests a minute to those who bring no key. */
 const PACE = 2500;
+/** Ignore heart bank snapshots older than this so stale prices fall through to Blood Node. */
+const HEART_MAX_STALE_MS = 120_000;
 
 let last: Coin | null = null;
 let looked = 0;
@@ -39,8 +41,15 @@ type Token = { id: string; name: string; symbol: string; icon?: string; usdPrice
 /** Each answers the coin at MINT, or nothing. */
 const SOURCES: (() => Promise<Coin | undefined>)[] = [
   async () => {
-    const { coin } = await read<Bank>(`${HEART_URL}/bank`, 1500);
-    if (coin?.mint !== MINT) return;
+    const { coin, at } = await read<Bank>(`${HEART_URL}/bank`, 1500);
+    if (
+      coin?.mint !== MINT ||
+      typeof at !== "number" ||
+      !Number.isFinite(at) ||
+      Date.now() - at > HEART_MAX_STALE_MS
+    ) {
+      return;
+    }
     const { mint, name, symbol, stage } = coin;
     return { mint, name, symbol, stage, image: picture(coin.image), price: amount(coin.price), cap: amount(coin.cap), progress: Math.min(amount(coin.progress), 1) };
   },
