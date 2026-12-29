@@ -340,7 +340,8 @@ export function RpcBenchmark() {
   const showCustomError = preset === "custom" && customTouched && !customValidation.ok;
 
   return (
-    <ExplorerSection title="Live RPC Speed Test" right={headerRight} className="min-w-0">
+    <div id="speed-test" className="min-w-0 scroll-mt-24">
+      <ExplorerSection title="Live RPC Speed Test" right={headerRight} className="min-w-0">
       {/* Top Control Bar */}
       <div className="border-b border-white/10 bg-white/[0.015] px-4 py-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
@@ -824,6 +825,7 @@ export function RpcBenchmark() {
         <span className="font-mono text-white/75">X-Blood-Rpc-Calls</span> are read live from
         response headers.
       </div>
-    </ExplorerSection>
+      </ExplorerSection>
+    </div>
   );
 }

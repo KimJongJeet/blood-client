@@ -9,10 +9,10 @@
 use crate::db::{
     StateDb, STAKE_PROGRAM_ID, SYSVAR_EPOCH_SCHEDULE_ID, SYSVAR_STAKE_HISTORY_ID, VOTE_PROGRAM_ID,
 };
+use crate::snapshot::SnapshotConfig;
 use crate::types::{decode_pubkey, encode_pubkey, StoredAccount};
 use anyhow::{anyhow, bail, Context, Result};
-use rand::distributions::{Distribution, WeightedIndex};
-use rand::SeedableRng;
+use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaChaRng;
 use reqwest::Client;
 use serde::Serialize;
@@ -67,6 +67,8 @@ const MINIMUM_SLOTS_PER_EPOCH: u64 = 32;
 const LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const PUSH_INTERVAL: Duration = Duration::from_secs(12);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const MANIFEST_RETRY_COOLDOWN: Duration = Duration::from_secs(180);
+const SOURCE_MANIFEST: &str = "chacha20-manifest";
 const FRESH_EPOCH_BOUNDARY_SLOTS: u64 = 200;
 const NEXT_EPOCH_PRELOAD_WINDOW_SLOTS: u64 = 10_000;
 const STRICT_MIN_MATCHED_TURNS: u64 = 4;
@@ -214,19 +216,90 @@ impl EpochSchedule {
     }
 }
 
-/// Exact Agave `solana-leader-schedule::sort_stakes`:
-/// sorts descending by `stake` (`r_stake.cmp(l_stake)`), tie-breaking ascending by `pubkey` (`l_id.cmp(r_id)`).
-pub fn sort_stakes(stakes: &mut Vec<([u8; 32], u64)>) {
-    stakes.sort_by(|(l_id, l_stake), (r_id, r_stake)| {
-        r_stake.cmp(l_stake).then_with(|| l_id.cmp(r_id))
-    });
+/// Exact Agave `agave_random::range::UniformU64Sampler::new_like_instance_sample`.
+struct UniformU64Sampler {
+    range_end: u64,
+    zone: u64,
 }
 
-/// Exact Agave SIMD-0180 vote-keyed stake sort:
-/// sorts `(vote_pubkey, node_pubkey, stake)` descending by `stake`, tie-breaking ascending by `vote_pubkey`.
+impl UniformU64Sampler {
+    fn new(range_end: u64) -> Self {
+        let ints_to_reject = (u64::MAX - range_end + 1) % range_end;
+        let zone = u64::MAX - ints_to_reject;
+        Self { range_end, zone }
+    }
+
+    #[inline]
+    fn sample(&self, rng: &mut impl RngCore) -> u64 {
+        loop {
+            let tmp = (rng.next_u64() as u128) * (self.range_end as u128);
+            let hi = (tmp >> 64) as u64;
+            let lo = tmp as u64;
+            if lo <= self.zone {
+                return hi;
+            }
+        }
+    }
+}
+
+/// Exact Agave `agave_random::weighted::WeightedU64Index` (bit-identical to `rand <= 0.8.5`).
+struct WeightedU64Index {
+    cumulative_weights: Vec<u64>,
+    sampler: UniformU64Sampler,
+}
+
+impl WeightedU64Index {
+    fn new(mut weights: Vec<u64>) -> Result<Self> {
+        let mut total_weight = 0u64;
+        for weight in weights.iter_mut() {
+            total_weight = total_weight
+                .checked_add(*weight)
+                .ok_or_else(|| anyhow!("WeightedU64Index total weight overflow"))?;
+            *weight = total_weight;
+        }
+        if weights.pop().is_none() || total_weight == 0 {
+            bail!("WeightedU64Index requires non-empty positive weights");
+        }
+        Ok(Self {
+            cumulative_weights: weights,
+            sampler: UniformU64Sampler::new(total_weight),
+        })
+    }
+
+    #[inline]
+    fn sample(&self, rng: &mut impl RngCore) -> usize {
+        let chosen = self.sampler.sample(rng);
+        self.cumulative_weights.partition_point(|w| *w <= chosen)
+    }
+}
+
+/// Exact Agave `solana-leader-schedule::sort_stakes`:
+/// sorts descending by `stake` (`r_stake.cmp(l_stake)`), tie-breaking descending by `pubkey`
+/// (`r_id.cmp(l_id)`), and deduplicates identical `(pubkey, stake)` entries.
+pub fn sort_stakes(stakes: &mut Vec<([u8; 32], u64)>) {
+    stakes.sort_unstable_by(|(l_id, l_stake), (r_id, r_stake)| {
+        if r_stake == l_stake {
+            r_id.cmp(l_id)
+        } else {
+            r_stake.cmp(l_stake)
+        }
+    });
+    stakes.dedup_by(|(l_id, l_stake), (r_id, r_stake)| r_stake == l_stake && r_id == l_id);
+}
+
+/// Exact Agave SIMD-0180 vote-keyed stake sort (`leader-schedule/src/lib.rs::sort_stakes`):
+/// sorts `(vote_pubkey, node_pubkey, stake)` descending by `stake`, tie-breaking descending by
+/// `vote_pubkey` (`r_vote.cmp(l_vote)`), and deduplicates identical `(vote_pubkey, stake)` entries.
 pub fn sort_vote_stakes(stakes: &mut Vec<([u8; 32], [u8; 32], u64)>) {
-    stakes.sort_by(|(l_vote, _, l_stake), (r_vote, _, r_stake)| {
-        r_stake.cmp(l_stake).then_with(|| l_vote.cmp(r_vote))
+    stakes.sort_unstable_by(|(l_vote, _, l_stake), (r_vote, _, r_stake)| {
+        if r_stake == l_stake {
+            r_vote.cmp(l_vote)
+        } else {
+            r_stake.cmp(l_stake)
+        }
+    });
+    stakes.dedup_by(|(l_vote, _, l_stake), (r_vote, _, r_stake)| {
+        r_stake == l_stake && r_vote == l_vote
     });
 }
 
@@ -267,8 +340,8 @@ pub fn compute_epoch_leader_schedule_with_first_slot(
     let active_validators = node_stakes.len();
 
     let weights: Vec<u64> = node_stakes.iter().map(|(_, s)| *s).collect();
-    let weighted = WeightedIndex::new(&weights)
-        .map_err(|e| anyhow!("failed to build WeightedIndex for epoch {epoch}: {e}"))?;
+    let weighted = WeightedU64Index::new(weights)
+        .map_err(|e| anyhow!("failed to build WeightedU64Index for epoch {epoch}: {e}"))?;
 
     let mut seed = [0u8; 32];
     seed[0..8].copy_from_slice(&epoch.to_le_bytes());
@@ -327,8 +400,8 @@ pub fn compute_vote_keyed_leader_schedule(
     let active_validators = unique_nodes.len();
 
     let weights: Vec<u64> = vote_stakes.iter().map(|(_, _, s)| *s).collect();
-    let weighted = WeightedIndex::new(&weights)
-        .map_err(|e| anyhow!("failed to build vote-keyed WeightedIndex for epoch {epoch}: {e}"))?;
+    let weighted = WeightedU64Index::new(weights)
+        .map_err(|e| anyhow!("failed to build vote-keyed WeightedU64Index for epoch {epoch}: {e}"))?;
 
     let mut seed = [0u8; 32];
     seed[0..8].copy_from_slice(&epoch.to_le_bytes());
@@ -856,7 +929,7 @@ fn extract_leader_pubkey_from_badge(val: &Value) -> Option<[u8; 32]> {
 pub fn parse_live_observation(body: &[u8]) -> Result<LiveObservation> {
     let root: Value =
         serde_json::from_slice(body).context("failed to parse Blood Node /live JSON")?;
-    let slot = root.get("slot").and_then(Value::as_u64).unwrap_or(0);
+    let mut slot = root.get("slot").and_then(Value::as_u64).unwrap_or(0);
     let mut blocks = Vec::new();
 
     // Primary Blood Node format (`node/feed_blocks.blood`):
@@ -917,6 +990,9 @@ pub fn parse_live_observation(body: &[u8]) -> Result<LiveObservation> {
     if let Some(blk) = root.get("block").and_then(Value::as_object) {
         let passed = blk.get("phase").and_then(Value::as_str) == Some("passed");
         let blk_slot = blk.get("slot").and_then(Value::as_u64).unwrap_or(0);
+        if blk_slot > slot {
+            slot = blk_slot;
+        }
         if passed && blk_slot > 0 {
             if let Some(leader_val) = blk.get("leader") {
                 if let Some(leader_pk) = extract_leader_pubkey_from_badge(leader_val) {
@@ -925,6 +1001,13 @@ pub fn parse_live_observation(body: &[u8]) -> Result<LiveObservation> {
                     }
                 }
             }
+        }
+    }
+
+    // Keep live observation tip aligned with the highest verified block slot (not lagging gossip slot).
+    for &(blk_slot, _) in &blocks {
+        if blk_slot > slot {
+            slot = blk_slot;
         }
     }
 
@@ -986,6 +1069,7 @@ struct ScheduleRuntime {
     epoch_schedule: SolanaEpochSchedule,
     active_schedule: Option<EpochSchedule>,
     next_schedule: Option<EpochSchedule>,
+    next_source: String,
     source: String,
     strict: bool,
     verified_turns: u64,
@@ -998,6 +1082,7 @@ struct ScheduleRuntime {
     fallback_probed_for_epoch: bool,
     persisted_active_epoch: Option<u64>,
     frozen_next_epoch: Option<u64>,
+    pending_push: bool,
     last_push_ms: u64,
     push_ok_count: u64,
     push_err_count: u64,
@@ -1012,6 +1097,7 @@ impl Default for ScheduleRuntime {
             epoch_schedule: SolanaEpochSchedule::default(),
             active_schedule: None,
             next_schedule: None,
+            next_source: "chacha20-nvme".to_string(),
             source: "warming".to_string(),
             strict: false,
             verified_turns: 0,
@@ -1024,6 +1110,7 @@ impl Default for ScheduleRuntime {
             fallback_probed_for_epoch: false,
             persisted_active_epoch: None,
             frozen_next_epoch: None,
+            pending_push: false,
             last_push_ms: 0,
             push_ok_count: 0,
             push_err_count: 0,
@@ -1128,9 +1215,53 @@ impl ScheduleManager {
     }
 
     /// Installs a pre-computed next-epoch schedule (`epoch + 1`) for seamless boundary rollover.
+    #[allow(dead_code)]
     pub fn set_next_schedule(&self, schedule: EpochSchedule) {
+        self.set_next_schedule_with_source(schedule, "chacha20-nvme");
+    }
+
+    /// Installs a pre-computed next-epoch schedule (`epoch + 1`) with an explicit source tag.
+    pub fn set_next_schedule_with_source(
+        &self,
+        schedule: EpochSchedule,
+        source: impl Into<String>,
+    ) {
         let mut rt = self.inner.write().expect("schedule rwlock poisoned");
         rt.next_schedule = Some(schedule);
+        rt.next_source = source.into();
+    }
+
+    /// Installs a manifest-sourced active schedule, preserving an already-strict identical
+    /// `"chacha20-manifest"` schedule (e.g. during late-epoch `epoch + 1` preload) so strict mode
+    /// does not drop unnecessarily.
+    fn install_manifest_active_schedule(&self, schedule: EpochSchedule) {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        let unchanged_strict_manifest = rt.strict
+            && rt.mismatched_turns == 0
+            && rt.source == SOURCE_MANIFEST
+            && rt
+                .active_schedule
+                .as_ref()
+                .map(|cur| cur.epoch == schedule.epoch && cur.turns == schedule.turns)
+                .unwrap_or(false);
+        if unchanged_strict_manifest {
+            rt.last_error = None;
+            return;
+        }
+        let epoch = schedule.epoch;
+        rt.active_schedule = Some(schedule);
+        rt.source = SOURCE_MANIFEST.to_string();
+        rt.strict = false;
+        rt.verified_turns = 0;
+        rt.matched_turns = 0;
+        rt.mismatched_turns = 0;
+        rt.last_audited_slot = 0;
+        rt.audited_turns.clear();
+        rt.observed_samples.clear();
+        rt.fallback_probed_for_epoch = false;
+        rt.persisted_active_epoch = Some(epoch);
+        rt.last_error = None;
+        rt.pending_push = true;
     }
 
     /// Promotes `next_schedule` to `active_schedule` when `current_epoch` matches `next_schedule.epoch`.
@@ -1145,8 +1276,13 @@ impl ScheduleManager {
             return false;
         }
         let next = rt.next_schedule.take().unwrap();
+        let promoted_source = if rt.next_source.is_empty() {
+            "chacha20-nvme".to_string()
+        } else {
+            rt.next_source.clone()
+        };
         rt.active_schedule = Some(next);
-        rt.source = "chacha20-nvme".to_string();
+        rt.source = promoted_source;
         rt.strict = false;
         rt.verified_turns = 0;
         rt.matched_turns = 0;
@@ -1200,6 +1336,14 @@ impl ScheduleManager {
                 rt.matched_turns += 1;
             } else {
                 rt.mismatched_turns += 1;
+                warn!(
+                    slot = blk_slot,
+                    turn,
+                    expected = %encode_pubkey(&expected_leader),
+                    observed = %encode_pubkey(&observed_leader),
+                    source = %rt.source,
+                    "Prophet live audit mismatch"
+                );
             }
             if blk_slot > rt.last_audited_slot {
                 rt.last_audited_slot = blk_slot;
@@ -1269,11 +1413,27 @@ impl ScheduleManager {
         rt.epoch_schedule = sched;
     }
 
-    fn epoch_schedule(&self) -> SolanaEpochSchedule {
+    /// Returns the active `SolanaEpochSchedule` mapping slots to epochs.
+    pub fn epoch_schedule(&self) -> SolanaEpochSchedule {
         self.inner
             .read()
             .expect("schedule rwlock poisoned")
             .epoch_schedule
+    }
+
+    fn manifest_trigger_snapshot(&self) -> (Option<u64>, Option<u64>, String, u64) {
+        let rt = self.inner.read().expect("schedule rwlock poisoned");
+        (
+            rt.active_schedule.as_ref().map(|s| s.epoch),
+            rt.next_schedule.as_ref().map(|s| s.epoch),
+            rt.source.clone(),
+            rt.mismatched_turns,
+        )
+    }
+
+    fn take_pending_push(&self) -> bool {
+        let mut rt = self.inner.write().expect("schedule rwlock poisoned");
+        std::mem::take(&mut rt.pending_push)
     }
 
     fn active_epoch(&self) -> Option<u64> {
@@ -1484,7 +1644,7 @@ fn load_or_compute_epoch_schedule(
             let source = if cached_source.is_empty() {
                 "chacha20-cached".to_string()
             } else {
-                "chacha20-cached".to_string()
+                cached_source
             };
             return Ok(Some(LoadedEpochSchedule {
                 schedule: sched,
@@ -1599,11 +1759,11 @@ fn snapshot_and_precompute_next_epoch(
     db: &StateDb,
     current_epoch: u64,
     fallback_epoch_sched: SolanaEpochSchedule,
-) -> Result<Option<EpochSchedule>> {
+) -> Result<Option<(EpochSchedule, String)>> {
     let next_epoch = current_epoch.saturating_add(1);
     if let Some(loaded) = load_or_compute_epoch_schedule(db, next_epoch, fallback_epoch_sched, false)?
     {
-        return Ok(Some(loaded.schedule));
+        return Ok(Some((loaded.schedule, loaded.source)));
     }
 
     let (stakes, votes, sysvars) = db.scan_mirrored_stake_vote()?;
@@ -1648,7 +1808,7 @@ fn snapshot_and_precompute_next_epoch(
         )?
     };
     db.put_epoch_schedule(next_epoch, "chacha20-nvme", &next_sched.turns)?;
-    Ok(Some(next_sched))
+    Ok(Some((next_sched, "chacha20-nvme".to_string())))
 }
 
 /// Tests alternate pure-NVMe derivations (vote-keyed vs identity-keyed, `epoch` vs `epoch - 1`)
@@ -1733,6 +1893,184 @@ fn probe_alternate_nvme_schedules(
 }
 
 // ---------------------------------------------------------------------------
+// P2P Snapshot Manifest EpochStakes Sync (Zero External RPC)
+// ---------------------------------------------------------------------------
+
+type ManifestEpochEntry = (
+    u64,
+    u64,
+    Vec<([u8; 32], [u8; 32], u64)>,
+    Vec<([u8; 32], u64)>,
+);
+
+struct ManifestPersistOutcome {
+    persisted: usize,
+    target_epoch: u64,
+    sysvar_sched: Option<SolanaEpochSchedule>,
+    active_sched: Option<EpochSchedule>,
+    next_sched: Option<EpochSchedule>,
+}
+
+fn persist_manifest_epoch_entries(
+    db: &StateDb,
+    fallback_es: SolanaEpochSchedule,
+    snapshot_slot: u64,
+    current_epoch: u64,
+    entries: Vec<ManifestEpochEntry>,
+) -> Result<ManifestPersistOutcome> {
+    let sysvar_sched = load_epoch_schedule_sysvar_from_db(db);
+    let es = sysvar_sched.unwrap_or(fallback_es);
+    let target_epoch = if current_epoch > 0 {
+        current_epoch
+    } else if snapshot_slot > 0 {
+        es.get_epoch(snapshot_slot)
+    } else {
+        entries.iter().map(|(ep, _, _, _)| *ep).max().unwrap_or(0)
+    };
+    let next_epoch = target_epoch.saturating_add(1);
+
+    let mut persisted = 0usize;
+    let mut active_sched: Option<EpochSchedule> = None;
+    let mut next_sched: Option<EpochSchedule> = None;
+
+    for (epoch, total_stake, vote_stakes, node_stakes) in entries {
+        if vote_stakes.is_empty() && node_stakes.is_empty() {
+            debug!(
+                epoch,
+                total_stake,
+                "skipping empty P2P manifest EpochStakes entry"
+            );
+            continue;
+        }
+
+        if !vote_stakes.is_empty() {
+            db.put_epoch_vote_stakes(epoch, &vote_stakes)?;
+        }
+        if !node_stakes.is_empty() {
+            db.put_epoch_stakes(epoch, &node_stakes)?;
+        }
+
+        let first_slot = es.get_first_slot_in_epoch(epoch);
+        let slots_in_epoch = es.get_slots_in_epoch(epoch);
+        let sched = if epoch >= SIMD_0180_ACTIVATION_EPOCH {
+            if !vote_stakes.is_empty() {
+                compute_vote_keyed_leader_schedule(epoch, vote_stakes, slots_in_epoch, first_slot)?
+            } else {
+                compute_epoch_leader_schedule_with_first_slot(
+                    epoch,
+                    node_stakes,
+                    slots_in_epoch,
+                    first_slot,
+                )?
+            }
+        } else if !node_stakes.is_empty() {
+            compute_epoch_leader_schedule_with_first_slot(
+                epoch,
+                node_stakes,
+                slots_in_epoch,
+                first_slot,
+            )?
+        } else {
+            compute_vote_keyed_leader_schedule(epoch, vote_stakes, slots_in_epoch, first_slot)?
+        };
+
+        db.put_epoch_schedule(epoch, SOURCE_MANIFEST, &sched.turns)?;
+        debug!(
+            epoch,
+            total_stake,
+            computed_total_stake = sched.total_stake,
+            validators = sched.active_validators,
+            turns = sched.turns.len(),
+            "persisted manifest EpochStakes and ChaCha20 schedule"
+        );
+        persisted += 1;
+
+        if epoch == target_epoch {
+            active_sched = Some(sched);
+        } else if epoch == next_epoch {
+            next_sched = Some(sched);
+        }
+    }
+
+    if persisted == 0 {
+        bail!("P2P snapshot manifest contained no non-empty EpochStakes entries");
+    }
+
+    Ok(ManifestPersistOutcome {
+        persisted,
+        target_epoch,
+        sysvar_sched,
+        active_sched,
+        next_sched,
+    })
+}
+
+/// Fetches frozen `VersionedEpochStakes` from a P2P Solana snapshot manifest (zero external RPC),
+/// persists all extracted epochs and exact ChaCha20 schedules into `CF_EPOCH_STAKES`, and installs
+/// `active_schedule` (`current_epoch`) and `next_schedule` (`current_epoch + 1`) on `manager`.
+pub async fn sync_epoch_stakes_from_manifest(
+    db: &Arc<StateDb>,
+    manager: &Arc<ScheduleManager>,
+    cfg: &SnapshotConfig,
+    current_epoch: u64,
+) -> Result<usize> {
+    let expected_epoch = (current_epoch > 0).then_some(current_epoch);
+    let fetched = crate::snapshot::fetch_manifest_epoch_stakes_p2p(cfg, expected_epoch)
+        .await
+        .context("failed to fetch EpochStakes from P2P snapshot manifest")?;
+
+    if fetched.epochs.is_empty() {
+        bail!(
+            "P2P snapshot manifest from {} (slot {}) contained no EpochStakes entries",
+            fetched.peer_label,
+            fetched.snapshot_slot
+        );
+    }
+
+    let peer_label = fetched.peer_label;
+    let snapshot_slot = fetched.snapshot_slot;
+    let bytes_downloaded = fetched.bytes_downloaded;
+    let manifest_epoch_count = fetched.epochs.len();
+    let entries: Vec<ManifestEpochEntry> = fetched
+        .epochs
+        .into_iter()
+        .map(|ep| (ep.epoch, ep.total_stake, ep.vote_stakes, ep.node_stakes))
+        .collect();
+
+    let db_clone = Arc::clone(db);
+    let fallback_es = manager.epoch_schedule();
+    let outcome = tokio::task::spawn_blocking(move || {
+        persist_manifest_epoch_entries(&db_clone, fallback_es, snapshot_slot, current_epoch, entries)
+    })
+    .await
+    .context("P2P manifest EpochStakes persistence task panicked")??;
+
+    if let Some(sysvar_es) = outcome.sysvar_sched {
+        manager.set_epoch_schedule(sysvar_es);
+    }
+    if snapshot_slot > 0 {
+        manager.set_current_slot(snapshot_slot);
+    }
+    if let Some(active) = outcome.active_sched {
+        manager.install_manifest_active_schedule(active);
+    }
+    if let Some(next) = outcome.next_sched {
+        manager.set_next_schedule_with_source(next, SOURCE_MANIFEST);
+    }
+
+    info!(
+        peer = %peer_label,
+        snapshot_slot,
+        bytes_downloaded,
+        epochs = manifest_epoch_count,
+        current_epoch = outcome.target_epoch,
+        "synced frozen EpochStakes from P2P snapshot manifest"
+    );
+
+    Ok(outcome.persisted)
+}
+
+// ---------------------------------------------------------------------------
 // Zero-RPC Prophet Background Loop
 // ---------------------------------------------------------------------------
 
@@ -1771,14 +2109,17 @@ async fn push_bsch_frame(
 /// 3. Loads or computes the ChaCha20 epoch leader schedule purely from RocksDB NVMe, snapshots
 ///    frozen epoch boundaries at `slot_in_epoch < 200`, and pre-computes `epoch + 1`.
 /// 4. Continuously self-audits predictions against verified blocks on `/live` (`strict = matched >= 4 && mismatched == 0`).
-/// 5. Pushes rolling 128-turn `BSCH` v1 binary frames to `POST {node_url}/internal/schedule` every 12s
-///    (and immediately on epoch rollover or `strict` transitions).
+/// 5. Automatically bootstraps or self-heals frozen `VersionedEpochStakes` directly from P2P Solana
+///    snapshot manifests (cold start, live audit drift, or late-epoch `epoch + 1` preload).
+/// 6. Pushes rolling 128-turn `BSCH` v1 binary frames to `POST {node_url}/internal/schedule` every 12s
+///    (and immediately on manifest sync, epoch rollover, or `strict` transitions).
 pub async fn run_prophet_loop(
     db: Arc<StateDb>,
     manager: Arc<ScheduleManager>,
     node_url: String,
     send_key: String,
     snapshot_active: Arc<AtomicBool>,
+    snapshot_config: SnapshotConfig,
     shutdown: Arc<AtomicBool>,
 ) {
     let base = node_url.trim().trim_end_matches('/').to_string();
@@ -1805,6 +2146,7 @@ pub async fn run_prophet_loop(
 
     let mut last_push_at: Option<Instant> = None;
     let mut last_compute_attempt_at: Option<Instant> = None;
+    let mut last_manifest_attempt: Option<(u64, Instant)> = None;
 
     info!(live_url = %live_url, push_url = %push_url, "Prophet 0-RPC ChaCha20 leader schedule loop started");
 
@@ -1883,7 +2225,7 @@ pub async fn run_prophet_loop(
         let current_epoch = cur_es.get_epoch(slot);
         let slot_in_epoch = cur_es.get_slot_index_in_epoch(slot);
         let slots_in_epoch = cur_es.get_slots_in_epoch(current_epoch);
-        let mut force_push = false;
+        let mut force_push = manager.take_pending_push();
         let mut force_downgrade_push = false;
 
         // 3. Load or compute active schedule for `current_epoch`.
@@ -1957,20 +2299,21 @@ pub async fn run_prophet_loop(
                     snapshot_and_precompute_next_epoch(&db_clone, current_epoch, es_copy)
                 } else {
                     load_or_compute_epoch_schedule(&db_clone, next_epoch, es_copy, false)
-                        .map(|opt| opt.map(|l| l.schedule))
+                        .map(|opt| opt.map(|l| (l.schedule, l.source)))
                 }
             })
             .await;
 
             match res {
-                Ok(Ok(Some(next_sched))) => {
+                Ok(Ok(Some((next_sched, next_src)))) => {
                     info!(
                         next_epoch = next_sched.epoch,
+                        source = %next_src,
                         validators = next_sched.active_validators,
                         at_fresh_boundary,
                         "pre-computed next epoch ChaCha20 leader schedule"
                     );
-                    manager.set_next_schedule(next_sched);
+                    manager.set_next_schedule_with_source(next_sched, next_src);
                     if at_fresh_boundary {
                         manager.mark_frozen_next_epoch(next_epoch);
                     }
@@ -2037,6 +2380,99 @@ pub async fn run_prophet_loop(
                                 let _ = db_clone.put_epoch_schedule(ep, &psrc, &turns);
                             });
                         }
+                    }
+                }
+            }
+        }
+
+        // 6b. Automatic P2P snapshot manifest EpochStakes sync (zero external RPC).
+        // Triggers automatically when `!snapshot_active` and cooldown elapsed if:
+        //   (a) cold start (`active_epoch != Some(current_epoch)` and no cached vote stakes),
+        //   (b) live self-audit saw `mismatched_turns >= 2` on a non-manifest schedule, or
+        //   (c) within `NEXT_EPOCH_PRELOAD_WINDOW_SLOTS` of epoch end and `next_epoch` is missing.
+        let manifest_cooldown_elapsed = match last_manifest_attempt {
+            Some((attempted_epoch, at)) if attempted_epoch == current_epoch => {
+                at.elapsed() >= MANIFEST_RETRY_COOLDOWN
+            }
+            _ => true,
+        };
+        if !snapshot_active.load(Ordering::Acquire)
+            && !shutdown.load(Ordering::Acquire)
+            && manifest_cooldown_elapsed
+        {
+            let (active_ep, next_ep_loaded, active_src, mismatched_turns) =
+                manager.manifest_trigger_snapshot();
+
+            let need_cold_manifest = if active_ep != Some(current_epoch) {
+                let db_clone = Arc::clone(&db);
+                tokio::task::spawn_blocking(move || {
+                    db_clone
+                        .get_epoch_vote_stakes(current_epoch)
+                        .ok()
+                        .flatten()
+                        .map(|v| v.is_empty())
+                        .unwrap_or(true)
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+
+            let need_heal_manifest = active_ep == Some(current_epoch)
+                && mismatched_turns >= 2
+                && active_src != SOURCE_MANIFEST;
+
+            let need_next_epoch_manifest = slots_in_epoch.saturating_sub(slot_in_epoch)
+                < NEXT_EPOCH_PRELOAD_WINDOW_SLOTS
+                && next_ep_loaded != Some(next_epoch);
+
+            let trigger_reason = if need_cold_manifest {
+                Some("cold_start")
+            } else if need_heal_manifest {
+                Some("audit_mismatch_self_heal")
+            } else if need_next_epoch_manifest {
+                Some("next_epoch_preload")
+            } else {
+                None
+            };
+
+            if let Some(reason) = trigger_reason {
+                info!(
+                    epoch = current_epoch,
+                    reason,
+                    "triggering automatic P2P snapshot manifest EpochStakes sync"
+                );
+                match sync_epoch_stakes_from_manifest(
+                    &db,
+                    &manager,
+                    &snapshot_config,
+                    current_epoch,
+                )
+                .await
+                {
+                    Ok(epochs_synced) => {
+                        last_manifest_attempt = Some((current_epoch, Instant::now()));
+                        let _ = manager.take_pending_push();
+                        info!(
+                            epoch = current_epoch,
+                            reason,
+                            epochs_synced,
+                            "P2P snapshot manifest sync complete; pushing frame and auditing on next tick"
+                        );
+                        force_push = true;
+                    }
+                    Err(err) => {
+                        last_manifest_attempt = Some((current_epoch, Instant::now()));
+                        let msg = format!("P2P manifest sync failed ({reason}): {err:#}");
+                        manager.set_last_error(msg.clone());
+                        warn!(
+                            epoch = current_epoch,
+                            reason,
+                            error = %msg,
+                            cooldown_secs = MANIFEST_RETRY_COOLDOWN.as_secs(),
+                            "automatic P2P snapshot manifest sync failed; retrying after cooldown"
+                        );
                     }
                 }
             }
@@ -2171,7 +2607,7 @@ mod tests {
     }
 
     #[test]
-    fn sort_stakes_orders_descending_stake_then_ascending_pubkey() {
+    fn sort_stakes_orders_descending_stake_then_descending_pubkey() {
         let pk_low = [0x01u8; 32];
         let pk_mid = [0x02u8; 32];
         let pk_high = [0x03u8; 32];
@@ -2181,25 +2617,27 @@ mod tests {
             (pk_low, 500),
             (pk_mid, 1_000),
             (pk_mid, 500),
+            (pk_mid, 500), // duplicate must dedup
         ];
         sort_stakes(&mut stakes);
         assert_eq!(
             stakes,
-            vec![(pk_mid, 1_000), (pk_low, 500), (pk_mid, 500), (pk_high, 500)]
+            vec![(pk_mid, 1_000), (pk_high, 500), (pk_mid, 500), (pk_low, 500)]
         );
 
         let mut vote_stakes = vec![
             (pk_high, pk_low, 700),
             (pk_low, pk_high, 700),
             (pk_mid, pk_mid, 900),
+            (pk_low, pk_high, 700), // duplicate must dedup
         ];
         sort_vote_stakes(&mut vote_stakes);
         assert_eq!(
             vote_stakes,
             vec![
                 (pk_mid, pk_mid, 900),
-                (pk_low, pk_high, 700),
                 (pk_high, pk_low, 700),
+                (pk_low, pk_high, 700),
             ]
         );
     }
@@ -2221,10 +2659,11 @@ mod tests {
         assert_eq!(s1.active_validators, 3);
         assert_eq!(s1.first_slot, 900 * 400);
 
-        // Verify exact ChaChaRng::from_seed + WeightedIndex<u64> sampling vector directly.
-        let ordered = vec![(id_a, 300u64), (id_b, 300u64), (id_c, 100u64)];
+        // Verify exact Agave ChaChaRng::from_seed + WeightedU64Index sampling vector directly
+        // (tie-break descending by pubkey: id_b before id_a).
+        let ordered = vec![(id_b, 300u64), (id_a, 300u64), (id_c, 100u64)];
         let weights = vec![300u64, 300u64, 100u64];
-        let dist = WeightedIndex::new(&weights).unwrap();
+        let dist = WeightedU64Index::new(weights).unwrap();
         let mut seed = [0u8; 32];
         seed[0..8].copy_from_slice(&900u64.to_le_bytes());
         let mut rng = ChaChaRng::from_seed(seed);
@@ -2238,13 +2677,24 @@ mod tests {
             }
         }
 
+        // Verify exact official Agave `agave_random::weighted::WeightedU64Index` test vectors.
+        let mut rng_agave = ChaChaRng::from_seed([16u8; 32]);
+        let idx_100 = WeightedU64Index::new((0u64..100).map(|_| 1u64).collect()).unwrap();
+        let got_100: Vec<usize> = (0..10).map(|_| idx_100.sample(&mut rng_agave)).collect();
+        assert_eq!(got_100, vec![95, 2, 28, 92, 17, 64, 2, 78, 75, 42]);
+
+        let mut rng_agave2 = ChaChaRng::from_seed([16u8; 32]);
+        let idx_1k = WeightedU64Index::new((0u64..1_000).collect()).unwrap();
+        let got_1k: Vec<usize> = (0..10).map(|_| idx_1k.sample(&mut rng_agave2)).collect();
+        assert_eq!(got_1k, vec![975, 160, 534, 962, 420, 805, 172, 884, 871, 654]);
+
         // Different epoch seed produces a distinct schedule.
         let s_other =
             compute_epoch_leader_schedule(901, vec![(id_a, 300), (id_b, 300), (id_c, 100)], 400)
                 .unwrap();
         assert_ne!(s1.turns, s_other.turns);
 
-        // SIMD-0180 vote-keyed schedule breaks ties on vote_pubkey while emitting node_pubkey.
+        // SIMD-0180 vote-keyed schedule breaks ties descending on vote_pubkey while emitting node_pubkey.
         let vote_1 = [0x01u8; 32];
         let vote_2 = [0x02u8; 32];
         let vk = compute_vote_keyed_leader_schedule(
@@ -2822,6 +3272,7 @@ mod tests {
             format!("http://{addr}"),
             "prophet-secret".to_string(),
             Arc::clone(&snapshot_active),
+            SnapshotConfig::default(),
             Arc::clone(&shutdown),
         ));
 
@@ -2863,5 +3314,88 @@ mod tests {
             u64::from_le_bytes(frame[16..24].try_into().unwrap()),
             cur_slot / 4
         );
+    }
+
+    #[test]
+    fn manifest_persist_preserves_source_on_reload_strict_reapply_and_rollover() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+        let mgr = ScheduleManager::new();
+
+        let vote_a = [0x11u8; 32];
+        let vote_b = [0x22u8; 32];
+        let node_a = [0x33u8; 32];
+        let node_b = [0x44u8; 32];
+
+        let epoch = 1_128u64;
+        let next_epoch = epoch + 1;
+        let es = SolanaEpochSchedule::default();
+        let snap_slot = es.get_first_slot_in_epoch(epoch) + 500;
+
+        let entries: Vec<ManifestEpochEntry> = vec![
+            (
+                epoch,
+                15_000_000_000,
+                vec![(vote_a, node_a, 10_000_000_000), (vote_b, node_b, 5_000_000_000)],
+                vec![(node_a, 10_000_000_000), (node_b, 5_000_000_000)],
+            ),
+            (
+                next_epoch,
+                18_000_000_000,
+                vec![(vote_a, node_a, 12_000_000_000), (vote_b, node_b, 6_000_000_000)],
+                vec![(node_a, 12_000_000_000), (node_b, 6_000_000_000)],
+            ),
+        ];
+
+        let outcome =
+            persist_manifest_epoch_entries(&db, es, snap_slot, epoch, entries.clone()).unwrap();
+        assert_eq!(outcome.persisted, 2);
+        assert_eq!(outcome.target_epoch, epoch);
+        let active = outcome.active_sched.expect("active epoch installed");
+        let next = outcome.next_sched.expect("next epoch installed");
+
+        mgr.install_manifest_active_schedule(active.clone());
+        mgr.set_next_schedule_with_source(next, SOURCE_MANIFEST);
+
+        let st = mgr.status();
+        assert!(st.ready);
+        assert_eq!(st.epoch, epoch);
+        assert!(st.next_epoch_ready);
+        assert_eq!(st.source, "chacha20-manifest");
+        assert!(!st.strict);
+
+        // Persisted in RocksDB and reloads with exact "chacha20-manifest" source.
+        assert!(db.get_epoch_vote_stakes(epoch).unwrap().is_some());
+        assert!(db.get_epoch_stakes(epoch).unwrap().is_some());
+        assert!(db.get_epoch_vote_stakes(next_epoch).unwrap().is_some());
+        let reloaded = load_or_compute_epoch_schedule(&db, epoch, es, false)
+            .unwrap()
+            .expect("cached manifest schedule reloaded");
+        assert_eq!(reloaded.source, "chacha20-manifest");
+        assert_eq!(reloaded.schedule.turns, active.turns);
+
+        // Audit 4 matching turns -> flips strict = true at 10,000 bps.
+        let mut samples = Vec::new();
+        for t in 0..4u64 {
+            let s = active.first_slot + t * 4;
+            let (pk, _) = active.leader_for_slot(s).unwrap();
+            samples.push((s, pk));
+        }
+        let delta = mgr.audit_observed_blocks(&samples);
+        assert!(delta.strict_flipped_up);
+        assert!(mgr.status().strict);
+        assert_eq!(mgr.status().accuracy_bps, Some(10_000));
+
+        // Re-installing an identical manifest schedule (e.g. late-epoch preload) keeps strict = true.
+        mgr.install_manifest_active_schedule(active);
+        assert!(mgr.status().strict);
+        assert_eq!(mgr.status().matched_turns, 4);
+
+        // Epoch rollover promotes `next_schedule` while preserving "chacha20-manifest".
+        assert!(mgr.try_promote_next_epoch(next_epoch));
+        let promoted = mgr.status();
+        assert_eq!(promoted.epoch, next_epoch);
+        assert_eq!(promoted.source, "chacha20-manifest");
+        assert!(!promoted.strict);
     }
 }

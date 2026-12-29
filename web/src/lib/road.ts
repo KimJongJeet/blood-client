@@ -178,9 +178,21 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
         title: "Direct QUIC Leader Delivery",
         status: "shipped",
         summary:
-          "Zero-dependency TLS 1.3 and QUIC stream transport delivering signed transactions straight from Blood Client to upcoming slot leaders with four-leader fan-out and continuous connection telemetry.",
-        specs: ["Native TLS 1.3 + QUIC", "4-leader TPU fan-out", "0 intermediary hops"],
-        subsystems: ["node/quic.blood", "node/courier.blood", "node/handshake.blood"],
+          "Zero-dependency TLS 1.3 and QUIC stream transport backed by Prophet 0.00ms ChaCha20 schedule verification from P2P manifest EpochStakes, with T..T+3 QUIC pre-warming, strict leader gating, and four-leader TPU fan-out.",
+        specs: [
+          "Native TLS 1.3 + QUIC",
+          "Prophet 0.00ms ChaCha20 schedule",
+          "P2P manifest EpochStakes",
+          "T..T+3 QUIC pre-warming",
+        ],
+        subsystems: [
+          "node/quic.blood",
+          "node/courier.blood",
+          "node/handshake.blood",
+          "node/schedule.blood",
+          "state/src/schedule.rs",
+          "state/src/manifest.rs",
+        ],
         links: [
           { label: "Docs: Direct QUIC", href: "/docs/quic", kind: "docs" },
           { label: "Swap", href: "/", kind: "live" },

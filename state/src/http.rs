@@ -141,6 +141,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/state/health", get(handle_health))
         .route("/state/schedule", get(handle_get_schedule))
+        .route("/state/schedule/refresh", post(handle_schedule_refresh))
         .route("/state/ws", get(ws_endpoint))
         .route("/ws", get(ws_endpoint))
         .route("/state/account/:pubkey", get(handle_get_account))
@@ -389,6 +390,14 @@ struct SnapshotStartResponse {
     ok: bool,
     started: bool,
     status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleRefreshResponse {
+    ok: bool,
+    epochs_synced: usize,
+    schedule: ScheduleStatusResponse,
 }
 
 #[derive(Debug, Serialize)]
@@ -792,6 +801,55 @@ async fn handle_health(
 
 async fn handle_get_schedule(State(state): State<Arc<AppState>>) -> Json<ScheduleStatusResponse> {
     Json(state.schedule.status())
+}
+
+async fn handle_schedule_refresh(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<ScheduleRefreshResponse>, (StatusCode, Json<ErrorBody>)> {
+    verify_send_key(&headers, &state.send_key)?;
+
+    let status_slot = state.schedule.status().current_slot;
+    let slot = if status_slot > 0 {
+        status_slot
+    } else {
+        head_slot(state.db.as_ref())
+    };
+    let current_epoch = if slot > 0 {
+        state.schedule.epoch_schedule().get_epoch(slot)
+    } else {
+        0
+    };
+
+    info!(
+        slot,
+        current_epoch,
+        "P2P snapshot manifest EpochStakes refresh requested via POST /state/schedule/refresh"
+    );
+
+    let epochs_synced = crate::schedule::sync_epoch_stakes_from_manifest(
+        &state.db,
+        &state.schedule,
+        &state.snapshot_config,
+        current_epoch,
+    )
+    .await
+    .map_err(|err| {
+        let msg = format!("{err:#}");
+        warn!(
+            slot,
+            current_epoch,
+            error = %msg,
+            "POST /state/schedule/refresh failed"
+        );
+        error_response(StatusCode::BAD_GATEWAY, msg)
+    })?;
+
+    Ok(Json(ScheduleRefreshResponse {
+        ok: true,
+        epochs_synced,
+        schedule: state.schedule.status(),
+    }))
 }
 
 async fn handle_get_account(
@@ -2339,5 +2397,81 @@ mod tests {
             active["upcoming"][0]["leader"].as_str(),
             Some(encode_pubkey(&leader).as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn schedule_refresh_endpoint_enforces_send_key_and_returns_502_on_fetch_error() {
+        // Bind a local mock server returning 404 so the P2P fetch fails deterministically without
+        // touching any external network host.
+        async fn not_found() -> StatusCode {
+            StatusCode::NOT_FOUND
+        }
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                mock_listener,
+                Router::new().route("/full-snapshot-100-Hash.tar.zst", get(not_found)),
+            )
+            .await;
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let state = Arc::new(AppState {
+            db,
+            hub: Arc::new(SubscriptionHub::new()),
+            jito,
+            schedule: Arc::new(ScheduleManager::new()),
+            send_key: "refresh-secret".to_string(),
+            snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            snapshot_config: SnapshotConfig {
+                node_url: String::new(),
+                explicit_url: Some(format!(
+                    "http://{mock_addr}/full-snapshot-100-Hash.tar.zst"
+                )),
+                extra_peers: Vec::new(),
+                min_speed_mbps: 1.0,
+            },
+        });
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/state/schedule/refresh");
+
+        // Missing key -> 403 Forbidden
+        let r_unauth = client.post(&url).send().await.unwrap();
+        assert_eq!(r_unauth.status(), StatusCode::FORBIDDEN);
+
+        // Wrong key -> 403 Forbidden
+        let r_wrong = client
+            .post(&url)
+            .header("X-Send-Key", "wrong-key")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_wrong.status(), StatusCode::FORBIDDEN);
+
+        // Valid key + failing P2P peer -> 502 Bad Gateway with structured error body
+        let r_err = client
+            .post(&url)
+            .header("X-Send-Key", "refresh-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_err.status(), StatusCode::BAD_GATEWAY);
+        let body: Value = r_err.json().await.unwrap();
+        assert_eq!(body["ok"], false);
+        assert!(body["error"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+
+        srv.abort();
+        mock_srv.abort();
     }
 }

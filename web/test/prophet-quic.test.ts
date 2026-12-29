@@ -542,10 +542,114 @@ test("GET /api/schedule merges blood-state + blood-node with X-Blood-Rpc-Calls: 
 });
 
 // ---------------------------------------------------------------------------
+// 3b. `normalizeSchedulePayload` — P2P manifest `chacha20-manifest` strict mode
+// ---------------------------------------------------------------------------
+
+test("normalizeSchedulePayload normalizes chacha20-manifest strict payload with 10000 bps and 645 active validators", async () => {
+  const { normalizeSchedulePayload } = await loadNodeModule();
+
+  // Snake-case wire payload from blood-state `/state/schedule` + blood-node `/schedule`
+  const merged = normalizeSchedulePayload(
+    {
+      epoch: 963,
+      source: "chacha20-manifest",
+      strict: true,
+      accuracy_bps: 10_000,
+      verified_turns: 48,
+      matched_turns: 48,
+      mismatched_turns: 0,
+      total_stake_sol: 412_345_678.9,
+      active_validators: 645,
+      upcoming: [
+        {
+          turn: 104_004_000,
+          slot: 416_016_000,
+          leader: "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2",
+          stake: 5_250_000_000_000_000,
+        },
+      ],
+    },
+    {
+      epoch: 963,
+      strict: true,
+      turns: 128,
+      hits: 1_240,
+      misses: 0,
+      strict_rejects: 2,
+      upcoming: [
+        {
+          turn: 104_004_001,
+          slot: 416_016_004,
+          leader: "GdnSyH3YtwcxFvQrVVJMm1JhTS4QVX7MFsX56uJLUfiZ",
+          stake: 4_800_000_000_000_000,
+        },
+      ],
+    },
+  );
+
+  assert.equal(merged.ok, true);
+  assert.equal(merged.source, "blood-state+blood-node");
+  assert.equal(merged.epoch, 963);
+  assert.equal(merged.strict, true);
+  assert.equal(merged.accuracyBps, 10_000);
+  assert.equal(merged.verifiedTurns, 48);
+  assert.equal(merged.matchedTurns, 48);
+  assert.equal(merged.mismatchedTurns, 0);
+  assert.equal(merged.totalStakeSol, 412_345_678.9);
+  assert.equal(merged.activeValidators, 645);
+  assert.equal(merged.nodeTurns, 128);
+  assert.equal(merged.nodeHits, 1_240);
+  assert.equal(merged.nodeMisses, 0);
+  assert.equal(merged.strictRejects, 2);
+  assert.deepEqual(merged.upcoming, [
+    {
+      turn: 104_004_001,
+      slot: 416_016_004,
+      leader: "GdnSyH3YtwcxFvQrVVJMm1JhTS4QVX7MFsX56uJLUfiZ",
+      stake: 4_800_000_000_000_000,
+    },
+  ]);
+
+  // CamelCase state-only fallback (`blood-node` restarting) still preserves strict manifest telemetry
+  const stateOnly = normalizeSchedulePayload(
+    {
+      epoch: 963,
+      source: "chacha20-manifest",
+      strict: true,
+      accuracyBps: 10_000,
+      verifiedTurns: 64,
+      matchedTurns: 64,
+      mismatchedTurns: 0,
+      totalStakeSol: 412_345_678.9,
+      activeValidators: 645,
+      upcoming: [
+        {
+          turn: 104_004_002,
+          slot: 416_016_008,
+          leader: "7Np41oeYqPefeNQEHSv1UDhYrehxin3NStELsSKCT4K2",
+          stake: 5_250_000_000_000_000,
+        },
+      ],
+    },
+    null,
+  );
+
+  assert.equal(stateOnly.ok, true);
+  assert.equal(stateOnly.source, "blood-state");
+  assert.equal(stateOnly.epoch, 963);
+  assert.equal(stateOnly.strict, true);
+  assert.equal(stateOnly.accuracyBps, 10_000);
+  assert.equal(stateOnly.activeValidators, 645);
+  assert.equal(stateOnly.nodeTurns, 0);
+  assert.equal(stateOnly.upcoming.length, 1);
+  assert.equal(stateOnly.upcoming[0]?.turn, 104_004_002);
+});
+
+// ---------------------------------------------------------------------------
 // 4. Docs constants, Zero-RPC route guard, and security/UI hygiene audit
 // ---------------------------------------------------------------------------
 
-test("facts.ts and QuicWritePath.tsx lock Prophet QUIC constants and preserve all chapter Part IDs", () => {
+test("facts.ts, QuicWritePath.tsx, Limits.tsx, and road.ts lock Prophet QUIC manifest docs and preserve all Part IDs", () => {
   assert.equal(SCHEDULE_MAX, 256);
   assert.equal(SCHEDULE_POST_MAX, 65_536);
   assert.equal(UPCOMING_MAX, 4);
@@ -563,6 +667,18 @@ test("facts.ts and QuicWritePath.tsx lock Prophet QUIC constants and preserve al
   }
   for (const token of [
     "Prophet QUIC",
+    "VersionedEpochStakes",
+    "incremental-snapshot",
+    "state/src/manifest.rs",
+    "state/src/snapshot.rs",
+    "state/src/schedule.rs",
+    "sum(vote_stakes) == total_stake == sum(node_stakes)",
+    "SIMD-0180",
+    "108,000",
+    "chacha20-manifest",
+    "strict: true",
+    "strict_rejects",
+    "0.00 ms",
     "ChaCha20",
     "WeightedIndex",
     "BSCH",
@@ -573,6 +689,58 @@ test("facts.ts and QuicWritePath.tsx lock Prophet QUIC constants and preserve al
   ]) {
     assert.ok(chapterSrc.includes(token), `QuicWritePath.tsx must document ${token}`);
   }
+
+  const limitsSrc = readFileSync(
+    resolve(WEB_ROOT, "src/components/docs/chapters/Limits.tsx"),
+    "utf8",
+  );
+  for (const partId of ["tables", "attacks", "open", "budget", "cost"]) {
+    assert.ok(
+      limitsSrc.includes(`<Part id="${partId}">`),
+      `Limits.tsx must preserve <Part id="${partId}">`,
+    );
+  }
+  for (const token of [
+    'title="Three helpers that lie together"',
+    "strict: true",
+    "EpochStakes",
+    "strict_rejects",
+    "AGREE",
+  ]) {
+    assert.ok(limitsSrc.includes(token), `Limits.tsx must document ${token}`);
+  }
+
+  const roadSrc = readFileSync(resolve(WEB_ROOT, "src/lib/road.ts"), "utf8");
+  for (const token of [
+    "Prophet 0.00ms ChaCha20 schedule",
+    "P2P manifest EpochStakes",
+    "T..T+3 QUIC pre-warming",
+    "node/schedule.blood",
+    "state/src/schedule.rs",
+    "state/src/manifest.rs",
+  ]) {
+    assert.ok(roadSrc.includes(token), `road.ts must document ${token}`);
+  }
+});
+
+test('RpcBenchmark.tsx exposes id="speed-test" without promoting a top anchor in RpcWorkbench.tsx', () => {
+  const benchmarkSrc = readFileSync(
+    resolve(WEB_ROOT, "src/components/rpc/RpcBenchmark.tsx"),
+    "utf8",
+  );
+  assert.ok(
+    benchmarkSrc.includes('id="speed-test"'),
+    'RpcBenchmark.tsx must expose id="speed-test"',
+  );
+
+  const workbenchSrc = readFileSync(
+    resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
+    "utf8",
+  );
+  assert.ok(
+    !workbenchSrc.includes('href="#speed-test"'),
+    "RpcWorkbench.tsx must keep Live Speed Test below the playground rather than linking it at the top",
+  );
 });
 
 test("schedule route never touches external Solana/Helius RPC, and edited files contain zero leaked IPs, Fly URLs, emojis, or decorative pills", () => {
@@ -595,8 +763,11 @@ test("schedule route never touches external Solana/Helius RPC, and edited files 
     { rel: "src/lib/node.ts", allowLoopback: true },
     { rel: "src/app/api/schedule/route.ts" },
     { rel: "src/components/rpc/RpcWorkbench.tsx" },
+    { rel: "src/components/rpc/RpcBenchmark.tsx" },
     { rel: "src/lib/docs/facts.ts" },
     { rel: "src/components/docs/chapters/QuicWritePath.tsx" },
+    { rel: "src/components/docs/chapters/Limits.tsx" },
+    { rel: "src/lib/road.ts" },
   ];
 
   const emojiRe = /\p{Extended_Pictographic}/u;
@@ -622,13 +793,13 @@ test("schedule route never touches external Solana/Helius RPC, and edited files 
     );
   }
 
-  // Ensure RpcWorkbench QUIC KPI card and QuicWritePath use bare typography (no decorative pill badges)
+  // Ensure RpcWorkbench QUIC KPI card, QuicWritePath, and Limits use bare typography (no decorative pill badges)
   const workbenchSrc = readFileSync(
     resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
     "utf8",
   );
   assert.ok(workbenchSrc.includes("Prophet 0.00ms"), "RpcWorkbench must render Prophet 0.00ms sublabel");
-  const kpiBlockMatch = /const kpiItems = useMemo\(\(\) => \{[\s\S]*?\}, \[fees, live, overview, ramAccounts, stream\.lastSlot\]\);/.exec(
+  const kpiBlockMatch = /const kpiItems = useMemo\(\(\) => \{[\s\S]*?\}, \[[^\]]+\]\);/.exec(
     workbenchSrc,
   );
   assert.ok(kpiBlockMatch, "kpiItems memo must exist in RpcWorkbench.tsx");
@@ -638,13 +809,15 @@ test("schedule route never touches external Solana/Helius RPC, and edited files 
     "QUIC KPI strip must use bare typography with zero pill badges",
   );
 
-  const chapterSrc = readFileSync(
-    resolve(WEB_ROOT, "src/components/docs/chapters/QuicWritePath.tsx"),
-    "utf8",
-  );
-  assert.doesNotMatch(
-    chapterSrc,
-    /rounded-full|badge/i,
-    "QuicWritePath.tsx must not introduce decorative pill badges",
-  );
+  for (const rel of [
+    "src/components/docs/chapters/QuicWritePath.tsx",
+    "src/components/docs/chapters/Limits.tsx",
+  ]) {
+    const docSrc = readFileSync(resolve(WEB_ROOT, rel), "utf8");
+    assert.doesNotMatch(
+      docSrc,
+      /rounded-full|badge/i,
+      `${rel} must not introduce decorative pill badges`,
+    );
+  }
 });

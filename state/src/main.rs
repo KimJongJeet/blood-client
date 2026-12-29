@@ -3,6 +3,7 @@ mod db;
 mod events;
 mod http;
 mod jito;
+mod manifest;
 mod schedule;
 mod snapshot;
 mod solana;
@@ -137,6 +138,8 @@ async fn main() -> Result<()> {
     let snapshot_active = Arc::new(AtomicBool::new(false));
     let shutdown_flag = Arc::new(AtomicBool::new(false));
 
+    let prophet_snapshot_config = snapshot_config.clone();
+
     let app_state = Arc::new(AppState {
         db: Arc::clone(&db),
         hub: Arc::clone(&hub),
@@ -164,6 +167,7 @@ async fn main() -> Result<()> {
         node_url,
         send_key,
         Arc::clone(&snapshot_active),
+        prophet_snapshot_config,
         Arc::clone(&shutdown_flag),
     ));
 

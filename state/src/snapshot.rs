@@ -18,6 +18,10 @@ use crate::appendvec::{
     extract_snapshot_slot_from_filename, parse_appendvec_path_slot, parse_appendvec_reader,
 };
 use crate::db::StateDb;
+use crate::manifest::{
+    extract_manifest_bytes_from_tar, parse_manifest_epoch_stakes, ManifestEpochStakes,
+    MAX_MANIFEST_BYTES,
+};
 use crate::types::{SnapshotProgress, StoredAccount};
 use anyhow::{anyhow, bail, Context, Result};
 use bzip2::bufread::MultiBzDecoder;
@@ -74,6 +78,22 @@ const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Slot freshness window when comparing candidate peers (within 25,000 slots of best discovered).
 const FRESH_SLOT_WINDOW: u64 = 25_000;
+
+/// Maximum number of P2P gossip peers probed concurrently for manifest streaming.
+const MAX_MANIFEST_PROBE_PEERS: usize = 12;
+
+/// Maximum ranked P2P peers attempted sequentially when streaming a snapshot manifest.
+const MAX_MANIFEST_FETCH_ATTEMPTS: usize = 4;
+
+/// Total per-peer time cap for streaming and parsing a snapshot manifest over P2P.
+const MANIFEST_STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Bounded chunk channel capacity for manifest-only streaming (kept small so aborting
+/// immediately after `snapshots/<slot>/<slot>` minimizes wasted wire bytes).
+const MANIFEST_STREAM_CHANNEL_CAPACITY: usize = 32;
+
+/// Buffered reader capacity feeding the decompressor during manifest-only streaming (256 KiB).
+const MANIFEST_DECOMPRESS_BUF_CAPACITY: usize = 256 * 1024;
 
 /// Fallback public Solana cluster discovery endpoints used ONLY when local `/nodes`
 /// omits IP addresses (privacy policy) and `SNAPSHOT_PEERS` / `SNAPSHOT_URL` are unset.
@@ -159,6 +179,25 @@ struct SnapshotCandidate {
     total_bytes: u64,
     rtt_ms: f64,
     speed_mbps: f64,
+    compression_hint: Option<CompressionKind>,
+}
+
+/// Result of streaming only the `snapshots/<slot>/<slot>` BankFields manifest from a P2P gossip peer.
+#[derive(Debug, Clone)]
+pub struct ManifestFetchResult {
+    pub peer_label: String,
+    pub snapshot_slot: u64,
+    pub bytes_downloaded: u64,
+    pub epochs: Vec<ManifestEpochStakes>,
+}
+
+#[derive(Debug, Clone)]
+struct ManifestPeerCandidate {
+    peer_label: String,
+    final_url: String,
+    snapshot_slot: u64,
+    is_incremental: bool,
+    rtt_ms: f64,
     compression_hint: Option<CompressionKind>,
 }
 
@@ -881,32 +920,57 @@ async fn probe_peer_head(client: &Client, peer: &RawPeer) -> Option<SnapshotCand
     best
 }
 
+enum HeadProbeOutcome {
+    Found {
+        final_url: String,
+        snapshot_slot: u64,
+        total_bytes: u64,
+        compression_hint: Option<CompressionKind>,
+    },
+    NotFound,
+    TransportError,
+}
+
 /// Sends `HEAD` to `url` with a 3s timeout, following at most 1 redirect to read the final
-/// filename (`full-snapshot-<SLOT>-<HASH>.tar.zst` / `.tar.bz2`) and `Content-Length`.
-async fn head_with_single_redirect(
-    client: &Client,
-    url: &str,
-) -> Option<(String, u64, u64, Option<CompressionKind>)> {
-    let resp = client.head(url).timeout(HEAD_PROBE_TIMEOUT).send().await.ok()?;
+/// filename (`full-snapshot-<SLOT>-<HASH>.tar.zst` / `incremental-snapshot-<BASE>-<SLOT>-<HASH>.tar.zst`)
+/// and `Content-Length`, distinguishing HTTP non-2xx responses from transport errors.
+async fn head_with_single_redirect_outcome(client: &Client, url: &str) -> HeadProbeOutcome {
+    let resp = match client.head(url).timeout(HEAD_PROBE_TIMEOUT).send().await {
+        Ok(r) => r,
+        Err(_) => return HeadProbeOutcome::TransportError,
+    };
     let status = resp.status();
 
     if status.is_redirection() {
-        let location = resp.headers().get(reqwest::header::LOCATION)?.to_str().ok()?;
-        let base = Url::parse(url).ok()?;
-        let resolved = base.join(location).ok()?;
-        let resolved_str = resolved.to_string();
+        let Some(location) = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|h| h.to_str().ok())
+        else {
+            return HeadProbeOutcome::NotFound;
+        };
+        let Some(resolved_str) = Url::parse(url)
+            .ok()
+            .and_then(|base| base.join(location).ok())
+            .map(|u| u.to_string())
+        else {
+            return HeadProbeOutcome::NotFound;
+        };
 
         let mut slot = extract_snapshot_slot_from_filename(&resolved_str).unwrap_or(0);
         let mut comp = detect_compression_from_name(&resolved_str);
 
-        let resp2 = client
+        let resp2 = match client
             .head(&resolved_str)
             .timeout(HEAD_PROBE_TIMEOUT)
             .send()
             .await
-            .ok()?;
+        {
+            Ok(r) => r,
+            Err(_) => return HeadProbeOutcome::TransportError,
+        };
         if !resp2.status().is_success() {
-            return None;
+            return HeadProbeOutcome::NotFound;
         }
         if slot == 0 {
             if let Some(cd_name) = content_disposition_filename(resp2.headers()) {
@@ -917,7 +981,12 @@ async fn head_with_single_redirect(
             }
         }
         let len = parse_content_length(resp2.headers()).unwrap_or(0);
-        return Some((resolved_str, slot, len, comp));
+        return HeadProbeOutcome::Found {
+            final_url: resolved_str,
+            snapshot_slot: slot,
+            total_bytes: len,
+            compression_hint: comp,
+        };
     }
 
     if status == StatusCode::OK {
@@ -932,10 +1001,32 @@ async fn head_with_single_redirect(
             }
         }
         let len = parse_content_length(resp.headers()).unwrap_or(0);
-        return Some((url.to_string(), slot, len, comp));
+        return HeadProbeOutcome::Found {
+            final_url: url.to_string(),
+            snapshot_slot: slot,
+            total_bytes: len,
+            compression_hint: comp,
+        };
     }
 
-    None
+    HeadProbeOutcome::NotFound
+}
+
+/// Sends `HEAD` to `url` with a 3s timeout, following at most 1 redirect to read the final
+/// filename (`full-snapshot-<SLOT>-<HASH>.tar.zst` / `.tar.bz2`) and `Content-Length`.
+async fn head_with_single_redirect(
+    client: &Client,
+    url: &str,
+) -> Option<(String, u64, u64, Option<CompressionKind>)> {
+    match head_with_single_redirect_outcome(client, url).await {
+        HeadProbeOutcome::Found {
+            final_url,
+            snapshot_slot,
+            total_bytes,
+            compression_hint,
+        } => Some((final_url, snapshot_slot, total_bytes, compression_hint)),
+        HeadProbeOutcome::NotFound | HeadProbeOutcome::TransportError => None,
+    }
 }
 
 /// Benchmarks download throughput on `url` for up to 1 second and returns MiB/s.
@@ -1069,6 +1160,14 @@ fn detect_compression_from_name(name: &str) -> Option<CompressionKind> {
     } else {
         None
     }
+}
+
+fn is_incremental_snapshot_url(url: &str) -> bool {
+    let no_query = url.split('?').next().unwrap_or(url);
+    let filename = no_query.rsplit('/').next().unwrap_or(no_query);
+    filename
+        .to_ascii_lowercase()
+        .starts_with("incremental-snapshot")
 }
 
 // ============================================================================
@@ -1355,6 +1454,81 @@ fn ingest_tar_stream<R: Read>(
 
             if let Some(mslot) = parse_manifest_path_slot(&path_str) {
                 manifest_slot = Some(manifest_slot.map_or(mslot, |prev| prev.max(mslot)));
+                let max_bytes_u64 = MAX_MANIFEST_BYTES as u64;
+                let entry_size = entry.header().size().unwrap_or(0);
+                if entry_size > 0 && entry_size <= max_bytes_u64 {
+                    let mut manifest_buf = Vec::with_capacity(entry_size as usize);
+                    (&mut entry)
+                        .take(max_bytes_u64)
+                        .read_to_end(&mut manifest_buf)
+                        .with_context(|| format!("failed reading snapshot manifest {path_str}"))?;
+
+                    let manifest_len = manifest_buf.len();
+                    let parsed = parse_manifest_epoch_stakes(&manifest_buf, None);
+                    drop(manifest_buf);
+
+                    match parsed {
+                        Ok(epochs) => {
+                            let mut persisted_epochs = Vec::with_capacity(epochs.len());
+                            for ep in &epochs {
+                                let mut saved = false;
+                                if !ep.vote_stakes.is_empty() {
+                                    if let Err(err) =
+                                        db.put_epoch_vote_stakes(ep.epoch, &ep.vote_stakes)
+                                    {
+                                        warn!(
+                                            epoch = ep.epoch,
+                                            manifest_slot = mslot,
+                                            error = %err,
+                                            "failed persisting manifest vote stakes to RocksDB"
+                                        );
+                                    } else {
+                                        saved = true;
+                                    }
+                                }
+                                if !ep.node_stakes.is_empty() {
+                                    if let Err(err) = db.put_epoch_stakes(ep.epoch, &ep.node_stakes)
+                                    {
+                                        warn!(
+                                            epoch = ep.epoch,
+                                            manifest_slot = mslot,
+                                            error = %err,
+                                            "failed persisting manifest node stakes to RocksDB"
+                                        );
+                                    } else {
+                                        saved = true;
+                                    }
+                                }
+                                if saved {
+                                    persisted_epochs.push(ep.epoch);
+                                }
+                            }
+                            if !persisted_epochs.is_empty() {
+                                info!(
+                                    manifest_slot = mslot,
+                                    manifest_bytes = manifest_len,
+                                    epochs = ?persisted_epochs,
+                                    "persisted frozen EpochStakes from snapshot manifest"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            warn!(
+                                manifest_slot = mslot,
+                                manifest_bytes = manifest_len,
+                                error = %err,
+                                "non-fatal: failed parsing EpochStakes from snapshot manifest; continuing ingest"
+                            );
+                        }
+                    }
+                } else if entry_size > max_bytes_u64 {
+                    warn!(
+                        manifest_slot = mslot,
+                        entry_size,
+                        max_manifest_bytes = MAX_MANIFEST_BYTES,
+                        "snapshot manifest exceeds MAX_MANIFEST_BYTES; skipping EpochStakes extraction"
+                    );
+                }
                 continue;
             }
 
@@ -1450,6 +1624,503 @@ fn parse_manifest_path_slot(path: &str) -> Option<u64> {
         return None;
     }
     dir_slot.parse::<u64>().ok()
+}
+
+// ============================================================================
+// Step 3: Zero-RPC P2P Snapshot Manifest `EpochStakes` Fetcher
+// ============================================================================
+
+/// Aborts a spawned producer task immediately when dropped (on timeout or early consumer exit)
+/// so the underlying HTTP connection closes and `tx` drops without leaking background tasks.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn abort_and_wait(mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Fetches and parses frozen `VersionedEpochStakes` directly from a P2P gossip validator's
+/// `incremental-snapshot` (falling back to `snapshot`) tar stream with 0 temp disk and 0 external RPC.
+/// Stops downloading immediately once `snapshots/<slot>/<slot>` is read (~25–35 MB compressed, ~2–5s).
+pub async fn fetch_manifest_epoch_stakes_p2p(
+    cfg: &SnapshotConfig,
+    expected_epoch: Option<u64>,
+) -> Result<ManifestFetchResult> {
+    let probe_client = Client::builder()
+        .redirect(Policy::none())
+        .connect_timeout(HEAD_PROBE_TIMEOUT)
+        .timeout(HEAD_PROBE_TIMEOUT)
+        .user_agent("blood-state/0.1")
+        .build()
+        .context("failed to construct manifest probe HTTP client")?;
+
+    let stream_client = Client::builder()
+        .redirect(Policy::limited(5))
+        .connect_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Some(Duration::from_secs(15)))
+        .user_agent("blood-state/0.1")
+        .build()
+        .context("failed to construct manifest stream HTTP client")?;
+
+    let candidates = discover_manifest_candidates(&probe_client, &stream_client, cfg).await?;
+    if candidates.is_empty() {
+        bail!("no reachable P2P snapshot peers found for manifest EpochStakes fetch");
+    }
+
+    let attempts = candidates.len().min(MAX_MANIFEST_FETCH_ATTEMPTS);
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for (idx, candidate) in candidates.iter().take(attempts).enumerate() {
+        info!(
+            attempt = idx + 1,
+            max_attempts = attempts,
+            peer = %candidate.peer_label,
+            url = %candidate.final_url,
+            snapshot_slot = candidate.snapshot_slot,
+            incremental = candidate.is_incremental,
+            rtt_ms = format_args!("{:.1}", candidate.rtt_ms),
+            expected_epoch = ?expected_epoch,
+            "streaming P2P snapshot manifest for EpochStakes"
+        );
+
+        let attempt_res = tokio::time::timeout(
+            MANIFEST_STREAM_TOTAL_TIMEOUT,
+            stream_and_extract_manifest(&stream_client, candidate, expected_epoch),
+        )
+        .await;
+
+        match attempt_res {
+            Ok(Ok(result)) => {
+                let epoch_ids: Vec<u64> = result.epochs.iter().map(|e| e.epoch).collect();
+                info!(
+                    peer = %result.peer_label,
+                    snapshot_slot = result.snapshot_slot,
+                    bytes_downloaded = result.bytes_downloaded,
+                    epochs_extracted = result.epochs.len(),
+                    epochs = ?epoch_ids,
+                    "fetched frozen EpochStakes from P2P snapshot manifest"
+                );
+                return Ok(result);
+            }
+            Ok(Err(err)) => {
+                warn!(
+                    attempt = idx + 1,
+                    max_attempts = attempts,
+                    peer = %candidate.peer_label,
+                    error = %err,
+                    "P2P snapshot manifest fetch attempt failed"
+                );
+                last_err = Some(err);
+            }
+            Err(_) => {
+                let err = anyhow!(
+                    "P2P snapshot manifest stream from {} exceeded {}s timeout",
+                    candidate.peer_label,
+                    MANIFEST_STREAM_TOTAL_TIMEOUT.as_secs()
+                );
+                warn!(
+                    attempt = idx + 1,
+                    max_attempts = attempts,
+                    peer = %candidate.peer_label,
+                    timeout_secs = MANIFEST_STREAM_TOTAL_TIMEOUT.as_secs(),
+                    "P2P snapshot manifest fetch attempt timed out"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("all P2P snapshot manifest fetch attempts failed")))
+}
+
+/// Discovers and ranks P2P snapshot peers strictly from local/configured sources
+/// (`cfg.extra_peers`, local Blood Node `{cfg.node_url}/nodes`, and `cfg.explicit_url`),
+/// never calling external Solana RPC endpoints.
+async fn discover_manifest_candidates(
+    probe_client: &Client,
+    stream_client: &Client,
+    cfg: &SnapshotConfig,
+) -> Result<Vec<ManifestPeerCandidate>> {
+    let mut raw_peers: Vec<RawPeer> = Vec::new();
+    let mut direct_explicit_url: Option<String> = None;
+
+    // 1. Configured P2P gossip peers (`SNAPSHOT_PEERS`).
+    for peer in &cfg.extra_peers {
+        if let Some(base_url) = normalize_peer_base_url(peer) {
+            raw_peers.push(RawPeer {
+                base_url,
+                rtt_ms: 0.0,
+                is_explicit: true,
+            });
+        }
+    }
+
+    // 2. Local Blood Node gossip roster (`GET {node_url}/nodes`).
+    if !cfg.node_url.trim().is_empty() {
+        match fetch_blood_node_peers(stream_client, &cfg.node_url).await {
+            Ok(peers) => {
+                debug!(
+                    count = peers.len(),
+                    node_url = %cfg.node_url,
+                    "parsed P2P gossip peers from Blood Node /nodes for manifest fetch"
+                );
+                raw_peers.extend(peers);
+            }
+            Err(err) => {
+                debug!(
+                    error = %err,
+                    node_url = %cfg.node_url,
+                    "could not read Blood Node /nodes for manifest fetch"
+                );
+            }
+        }
+    }
+
+    // 3. Explicit snapshot URL (`SNAPSHOT_URL`), if configured.
+    if let Some(explicit) = cfg
+        .explicit_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match normalize_explicit_url(explicit) {
+            Ok(normalized) => {
+                let is_base_only = Url::parse(&normalized)
+                    .map(|u| u.path().is_empty() || u.path() == "/")
+                    .unwrap_or(false);
+                if is_base_only {
+                    if let Some(base_url) = normalize_peer_base_url(&normalized) {
+                        raw_peers.push(RawPeer {
+                            base_url,
+                            rtt_ms: 0.0,
+                            is_explicit: true,
+                        });
+                    }
+                } else {
+                    direct_explicit_url = Some(normalized);
+                }
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "ignoring invalid explicit SNAPSHOT_URL for manifest fetch"
+                );
+            }
+        }
+    }
+
+    let top_peers: Vec<RawPeer> = dedupe_and_sort_peers(raw_peers)
+        .into_iter()
+        .take(MAX_MANIFEST_PROBE_PEERS)
+        .collect();
+
+    let mut candidates: Vec<ManifestPeerCandidate> = if top_peers.is_empty() {
+        Vec::new()
+    } else {
+        debug!(
+            peers = top_peers.len(),
+            "probing top P2P gossip peers with HEAD for incremental/full snapshot manifest"
+        );
+        stream::iter(top_peers)
+            .map(|peer| {
+                let client = probe_client.clone();
+                async move { probe_manifest_peer_head(&client, &peer).await }
+            })
+            .buffer_unordered(MAX_MANIFEST_PROBE_PEERS)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    };
+
+    if let Some(explicit_url) = direct_explicit_url {
+        let explicit_cand = probe_explicit_manifest_url(probe_client, &explicit_url).await;
+        candidates.push(explicit_cand);
+    }
+
+    let mut by_url: HashMap<String, ManifestPeerCandidate> =
+        HashMap::with_capacity(candidates.len());
+    for cand in candidates {
+        match by_url.get_mut(&cand.final_url) {
+            Some(existing) => {
+                if cand.is_incremental && !existing.is_incremental {
+                    existing.is_incremental = true;
+                }
+                if cand.snapshot_slot > existing.snapshot_slot {
+                    existing.snapshot_slot = cand.snapshot_slot;
+                }
+                if cand.rtt_ms < existing.rtt_ms {
+                    existing.rtt_ms = cand.rtt_ms;
+                }
+            }
+            None => {
+                by_url.insert(cand.final_url.clone(), cand);
+            }
+        }
+    }
+
+    let mut ranked: Vec<ManifestPeerCandidate> = by_url.into_values().collect();
+    rank_manifest_candidates(&mut ranked);
+    Ok(ranked)
+}
+
+/// Probes a P2P peer with `HEAD` (3s timeout, `Policy::none()` redirect resolution):
+/// tries `/incremental-snapshot.tar.bz2` first, falling back to `/snapshot.tar.bz2`
+/// (and `/snapshot.tar.zst`) only when the peer responds with a non-2xx HTTP status.
+async fn probe_manifest_peer_head(
+    client: &Client,
+    peer: &RawPeer,
+) -> Option<ManifestPeerCandidate> {
+    let endpoints: [(&str, bool); 3] = [
+        ("/incremental-snapshot.tar.bz2", true),
+        ("/snapshot.tar.bz2", false),
+        ("/snapshot.tar.zst", false),
+    ];
+
+    for (path, probed_incremental) in endpoints {
+        let probe_url = format!("{}{path}", peer.base_url);
+        let probe_start = Instant::now();
+        match head_with_single_redirect_outcome(client, &probe_url).await {
+            HeadProbeOutcome::Found {
+                final_url,
+                snapshot_slot,
+                total_bytes: _,
+                compression_hint,
+            } => {
+                let rtt_ms = probe_start.elapsed().as_secs_f64() * 1_000.0;
+                let is_incremental =
+                    probed_incremental || is_incremental_snapshot_url(&final_url);
+                return Some(ManifestPeerCandidate {
+                    peer_label: peer_label_from_url(&peer.base_url),
+                    final_url,
+                    snapshot_slot,
+                    is_incremental,
+                    rtt_ms,
+                    compression_hint,
+                });
+            }
+            HeadProbeOutcome::NotFound => continue,
+            HeadProbeOutcome::TransportError => return None,
+        }
+    }
+
+    None
+}
+
+async fn probe_explicit_manifest_url(probe_client: &Client, url: &str) -> ManifestPeerCandidate {
+    let start = Instant::now();
+    let label = peer_label_from_url(url);
+    let mut final_url = url.to_string();
+    let mut snapshot_slot = extract_snapshot_slot_from_filename(url).unwrap_or(0);
+    let mut compression_hint = detect_compression_from_name(url);
+    let mut rtt_ms = 10_000.0;
+
+    if let HeadProbeOutcome::Found {
+        final_url: resolved,
+        snapshot_slot: slot,
+        total_bytes: _,
+        compression_hint: comp,
+    } = head_with_single_redirect_outcome(probe_client, url).await
+    {
+        rtt_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        final_url = resolved;
+        if slot > 0 {
+            snapshot_slot = slot;
+        }
+        if comp.is_some() {
+            compression_hint = comp;
+        }
+    }
+
+    let is_incremental =
+        is_incremental_snapshot_url(&final_url) || is_incremental_snapshot_url(url);
+
+    ManifestPeerCandidate {
+        peer_label: label,
+        final_url,
+        snapshot_slot,
+        is_incremental,
+        rtt_ms,
+        compression_hint,
+    }
+}
+
+/// Ranks reachable manifest peers by `(is_incremental DESC, snapshot_slot DESC, rtt_ms ASC)`.
+fn rank_manifest_candidates(candidates: &mut [ManifestPeerCandidate]) {
+    candidates.sort_by(|a, b| {
+        b.is_incremental
+            .cmp(&a.is_incremental)
+            .then_with(|| b.snapshot_slot.cmp(&a.snapshot_slot))
+            .then_with(|| a.rtt_ms.total_cmp(&b.rtt_ms))
+    });
+}
+
+async fn stream_and_extract_manifest(
+    client: &Client,
+    candidate: &ManifestPeerCandidate,
+    expected_epoch: Option<u64>,
+) -> Result<ManifestFetchResult> {
+    let resp = client
+        .get(&candidate.final_url)
+        .send()
+        .await
+        .with_context(|| format!("GET {} failed", candidate.final_url))?;
+
+    if !resp.status().is_success() {
+        bail!(
+            "GET {} returned HTTP {}",
+            candidate.final_url,
+            resp.status()
+        );
+    }
+
+    let resolved_url = resp.url().to_string();
+    let url_slot = extract_snapshot_slot_from_filename(&resolved_url)
+        .or_else(|| {
+            content_disposition_filename(resp.headers())
+                .and_then(|n| extract_snapshot_slot_from_filename(&n))
+        })
+        .unwrap_or(candidate.snapshot_slot);
+    let compression_hint =
+        detect_compression_from_name(&resolved_url).or(candidate.compression_hint);
+
+    let bytes_downloaded = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(MANIFEST_STREAM_CHANNEL_CAPACITY);
+
+    // Async HTTP producer: streams compressed chunks into the bounded channel and aborts
+    // the moment the blocking consumer drops `rx` after extracting `snapshots/<slot>/<slot>`.
+    let bytes_dl_prod = Arc::clone(&bytes_downloaded);
+    let producer_guard = AbortOnDrop::new(tokio::spawn(async move {
+        let mut body = resp.bytes_stream();
+        let mut downloaded: u64 = 0;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = tx.closed() => {
+                    break;
+                }
+                next = body.next() => {
+                    match next {
+                        Some(Ok(chunk)) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            downloaded = downloaded.saturating_add(chunk.len() as u64);
+                            bytes_dl_prod.store(downloaded, Ordering::Relaxed);
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            let msg = format!(
+                                "HTTP manifest stream read error after {downloaded} bytes: {err}"
+                            );
+                            let _ = tx.send(Err(io::Error::other(msg))).await;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }));
+
+    // Blocking consumer: decompress -> extract ONLY `snapshots/<slot>/<slot>` -> drop reader
+    // immediately so the HTTP stream aborts -> parse `VersionedEpochStakes`.
+    let consumer = tokio::task::spawn_blocking(
+        move || -> Result<(u64, Vec<ManifestEpochStakes>)> {
+            let (manifest_slot, raw_bytes) = {
+                let channel_reader = ChannelReader::new(rx);
+                let mut buf_reader =
+                    BufReader::with_capacity(MANIFEST_DECOMPRESS_BUF_CAPACITY, channel_reader);
+                let compression = detect_compression_magic(&mut buf_reader, compression_hint)?;
+                debug!(compression = ?compression, "detected manifest compression format");
+
+                match compression {
+                    CompressionKind::Zstd => {
+                        let decoder = zstd::stream::read::Decoder::with_buffer(buf_reader)
+                            .context("failed to initialize zstd streaming decoder")?;
+                        extract_manifest_bytes_from_tar(decoder, MAX_MANIFEST_BYTES)
+                            .context("failed extracting manifest from zstd tar stream")?
+                    }
+                    CompressionKind::Bzip2 => {
+                        let decoder = MultiBzDecoder::new(buf_reader);
+                        extract_manifest_bytes_from_tar(decoder, MAX_MANIFEST_BYTES)
+                            .context("failed extracting manifest from bzip2 tar stream")?
+                    }
+                    CompressionKind::UncompressedTar => {
+                        extract_manifest_bytes_from_tar(buf_reader, MAX_MANIFEST_BYTES)
+                            .context("failed extracting manifest from uncompressed tar stream")?
+                    }
+                }
+            };
+            // `decoder`, `buf_reader`, `channel_reader`, and `rx` are dropped here before
+            // parsing starts, closing the HTTP stream immediately with zero wasted bandwidth.
+
+            let epochs = parse_manifest_epoch_stakes(&raw_bytes, expected_epoch)
+                .context("failed parsing VersionedEpochStakes from snapshot manifest")?;
+            drop(raw_bytes);
+            Ok((manifest_slot, epochs))
+        },
+    );
+
+    let consumer_res = consumer
+        .await
+        .context("manifest consumer task panicked")?;
+    producer_guard.abort_and_wait().await;
+
+    let (manifest_slot, epochs) = consumer_res?;
+    let snapshot_slot = if manifest_slot > 0 {
+        manifest_slot
+    } else {
+        url_slot
+    };
+    let downloaded = bytes_downloaded.load(Ordering::Relaxed);
+
+    if epochs.is_empty() {
+        bail!(
+            "manifest at slot {} from {} contained zero EpochStakes entries",
+            snapshot_slot,
+            candidate.peer_label
+        );
+    }
+    if let Some(exp) = expected_epoch {
+        if !epochs.iter().any(|x| x.epoch == exp) {
+            let found: Vec<u64> = epochs.iter().map(|x| x.epoch).collect();
+            bail!(
+                "manifest at slot {} from {} missing expected epoch {} (found {:?})",
+                snapshot_slot,
+                candidate.peer_label,
+                exp,
+                found
+            );
+        }
+    }
+
+    Ok(ManifestFetchResult {
+        peer_label: candidate.peer_label.clone(),
+        snapshot_slot,
+        bytes_downloaded: downloaded,
+        epochs,
+    })
 }
 
 #[cfg(test)]
@@ -1858,6 +2529,539 @@ mod tests {
         let acc = db.get_account(&pk).unwrap().unwrap();
         assert_eq!(acc.lamports, 12_345_678);
         assert_eq!(acc.data, b"hello-bz2");
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn manifest_peer_ranking_and_incremental_detection() {
+        assert!(is_incremental_snapshot_url(
+            "http://198.51.100.1:8899/incremental-snapshot-300000000-300005000-Hash.tar.zst"
+        ));
+        assert!(is_incremental_snapshot_url(
+            "http://198.51.100.1:8899/incremental-snapshot.tar.bz2?token=abc"
+        ));
+        assert!(!is_incremental_snapshot_url(
+            "http://198.51.100.1:8899/full-snapshot-300005000-Hash.tar.zst"
+        ));
+        assert!(!is_incremental_snapshot_url(
+            "http://198.51.100.1:8899/snapshot.tar.bz2"
+        ));
+
+        let mut cands = vec![
+            ManifestPeerCandidate {
+                peer_label: "full-high".to_string(),
+                final_url: "http://a/full-snapshot-400000000-H.tar.zst".to_string(),
+                snapshot_slot: 400_000_000,
+                is_incremental: false,
+                rtt_ms: 1.0,
+                compression_hint: Some(CompressionKind::Zstd),
+            },
+            ManifestPeerCandidate {
+                peer_label: "inc-slow-same-slot".to_string(),
+                final_url: "http://b/incremental-snapshot-399900000-399990000-H.tar.zst".to_string(),
+                snapshot_slot: 399_990_000,
+                is_incremental: true,
+                rtt_ms: 25.0,
+                compression_hint: Some(CompressionKind::Zstd),
+            },
+            ManifestPeerCandidate {
+                peer_label: "inc-fast-same-slot".to_string(),
+                final_url: "http://c/incremental-snapshot-399900000-399990000-H.tar.zst".to_string(),
+                snapshot_slot: 399_990_000,
+                is_incremental: true,
+                rtt_ms: 4.0,
+                compression_hint: Some(CompressionKind::Zstd),
+            },
+            ManifestPeerCandidate {
+                peer_label: "inc-newest-slot".to_string(),
+                final_url: "http://d/incremental-snapshot-399900000-399995000-H.tar.zst".to_string(),
+                snapshot_slot: 399_995_000,
+                is_incremental: true,
+                rtt_ms: 18.0,
+                compression_hint: Some(CompressionKind::Zstd),
+            },
+        ];
+
+        rank_manifest_candidates(&mut cands);
+        let labels: Vec<&str> = cands.iter().map(|c| c.peer_label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "inc-newest-slot",
+                "inc-fast-same-slot",
+                "inc-slow-same-slot",
+                "full-high",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn manifest_head_probe_prefers_incremental_and_falls_back_to_full() {
+        async fn redirect_inc() -> impl IntoResponse {
+            Redirect::temporary("/incremental-snapshot-300000000-300005000-IncHash.tar.zst")
+        }
+        async fn redirect_full() -> impl IntoResponse {
+            Redirect::temporary("/full-snapshot-300010000-FullHash.tar.zst")
+        }
+        async fn ok_head() -> Response {
+            (AxumStatus::OK, [(header::CONTENT_LENGTH, "1024")]).into_response()
+        }
+
+        let app_inc = Router::new()
+            .route(
+                "/incremental-snapshot.tar.bz2",
+                get(redirect_inc).head(redirect_inc),
+            )
+            .route(
+                "/incremental-snapshot-300000000-300005000-IncHash.tar.zst",
+                get(ok_head).head(ok_head),
+            );
+
+        let app_full = Router::new()
+            .route("/snapshot.tar.bz2", get(redirect_full).head(redirect_full))
+            .route(
+                "/full-snapshot-300010000-FullHash.tar.zst",
+                get(ok_head).head(ok_head),
+            );
+
+        let l_inc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_inc = l_inc.local_addr().unwrap();
+        let t_inc = tokio::spawn(async move {
+            let _ = axum::serve(l_inc, app_inc).await;
+        });
+
+        let l_full = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a_full = l_full.local_addr().unwrap();
+        let t_full = tokio::spawn(async move {
+            let _ = axum::serve(l_full, app_full).await;
+        });
+
+        let probe_client = Client::builder()
+            .redirect(Policy::none())
+            .connect_timeout(HEAD_PROBE_TIMEOUT)
+            .timeout(HEAD_PROBE_TIMEOUT)
+            .build()
+            .unwrap();
+        let stream_client = Client::builder()
+            .redirect(Policy::limited(5))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let cfg = SnapshotConfig {
+            node_url: String::new(),
+            explicit_url: None,
+            extra_peers: vec![
+                format!("127.0.0.1:{}", a_full.port()),
+                format!("127.0.0.1:{}", a_inc.port()),
+            ],
+            min_speed_mbps: 1.0,
+        };
+
+        let ranked = discover_manifest_candidates(&probe_client, &stream_client, &cfg)
+            .await
+            .unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert!(ranked[0].is_incremental);
+        assert_eq!(ranked[0].snapshot_slot, 300_005_000);
+        assert!(!ranked[1].is_incremental);
+        assert_eq!(ranked[1].snapshot_slot, 300_010_000);
+
+        t_inc.abort();
+        t_full.abort();
+    }
+
+    #[tokio::test]
+    async fn manifest_p2p_fetch_fails_fast_without_external_rpc_when_unconfigured() {
+        let cfg = SnapshotConfig {
+            node_url: String::new(),
+            explicit_url: None,
+            extra_peers: Vec::new(),
+            min_speed_mbps: 1.0,
+        };
+        let started = Instant::now();
+        let res = fetch_manifest_epoch_stakes_p2p(&cfg, Some(900)).await;
+        assert!(res.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected immediate zero-RPC failure when no local peers configured"
+        );
+    }
+
+    /// Builds a valid bincode `VersionedEpochStakes` BankFields manifest payload for tests.
+    fn build_synthetic_bank_manifest_bytes(
+        epochs: &[(u64, &[([u8; 32], [u8; 32], u64)])],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        // Prefix bytes mimicking earlier BankFields fields before `versioned_epoch_stakes`.
+        buf.extend_from_slice(&[0x5Au8; 64]);
+
+        // HashMap<Epoch, VersionedEpochStakes>
+        buf.extend_from_slice(&(epochs.len() as u64).to_le_bytes());
+        for &(epoch, entries) in epochs {
+            buf.extend_from_slice(&epoch.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // VersionedEpochStakes::Current
+
+            // vote_accounts: HashMap<Pubkey, (u64, AccountSharedData)>
+            buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            let mut total_stake: u64 = 0;
+            let mut by_node: HashMap<[u8; 32], (Vec<[u8; 32]>, u64)> = HashMap::new();
+
+            for &(vote_pk, node_pk, stake) in entries {
+                total_stake = total_stake.saturating_add(stake);
+                let node_entry = by_node.entry(node_pk).or_insert_with(|| (Vec::new(), 0));
+                node_entry.0.push(vote_pk);
+                node_entry.1 = node_entry.1.saturating_add(stake);
+
+                buf.extend_from_slice(&vote_pk);
+                buf.extend_from_slice(&stake.to_le_bytes());
+                // AccountSharedData
+                buf.extend_from_slice(&1_000_000u64.to_le_bytes()); // lamports
+                let mut vote_data = vec![0xBBu8; 40];
+                vote_data[0..4].copy_from_slice(&2u32.to_le_bytes()); // VoteStateVersions::Current
+                vote_data[4..36].copy_from_slice(&node_pk);
+                buf.extend_from_slice(&(vote_data.len() as u64).to_le_bytes());
+                buf.extend_from_slice(&vote_data);
+                buf.extend_from_slice(&crate::db::VOTE_PROGRAM_ID); // owner
+                buf.push(0u8); // executable
+                buf.extend_from_slice(&0u64.to_le_bytes()); // rent_epoch
+            }
+
+            // stake_delegations (empty), unused, stakes_epoch, stake_history (empty)
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&epoch.saturating_sub(1).to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+
+            // total_stake (Checksum #1)
+            buf.extend_from_slice(&total_stake.to_le_bytes());
+
+            // node_id_to_vote_accounts: HashMap<Pubkey, NodeVoteAccounts>
+            buf.extend_from_slice(&(by_node.len() as u64).to_le_bytes());
+            for (node_pk, (vote_pks, node_stake)) in &by_node {
+                buf.extend_from_slice(node_pk);
+                buf.extend_from_slice(&(vote_pks.len() as u64).to_le_bytes());
+                for vpk in vote_pks {
+                    buf.extend_from_slice(vpk);
+                }
+                buf.extend_from_slice(&node_stake.to_le_bytes()); // Checksum #2
+            }
+
+            // epoch_authorized_voters (empty)
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        }
+
+        // Trailing bytes mimicking AccountsLtHash.
+        buf.extend_from_slice(&[0xC3u8; 64]);
+        buf
+    }
+
+    fn build_tar_with_manifest(
+        snapshot_slot: u64,
+        manifest_bytes: &[u8],
+        accounts_files: &[(&str, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+
+            let version = b"1.2.0";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(version.len() as u64);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, "version", &version[..]).unwrap();
+
+            let mut mhdr = tar::Header::new_gnu();
+            mhdr.set_size(manifest_bytes.len() as u64);
+            mhdr.set_cksum();
+            builder
+                .append_data(
+                    &mut mhdr,
+                    format!("snapshots/{snapshot_slot}/{snapshot_slot}"),
+                    manifest_bytes,
+                )
+                .unwrap();
+
+            for (path, data) in accounts_files {
+                let mut ahdr = tar::Header::new_gnu();
+                ahdr.set_size(data.len() as u64);
+                ahdr.set_cksum();
+                builder
+                    .append_data(&mut ahdr, *path, data.as_slice())
+                    .unwrap();
+            }
+
+            builder.finish().unwrap();
+        }
+        tar_buf
+    }
+
+    fn deterministic_incompressible_bytes(len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for chunk in out.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let bytes = state.to_le_bytes();
+            let n = chunk.len();
+            chunk.copy_from_slice(&bytes[..n]);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn p2p_manifest_fetch_aborts_stream_early_and_fails_over_on_missing_epoch() {
+        let vote_a = [0xA1u8; 32];
+        let node_a = [0xB1u8; 32];
+        let vote_b = [0xA2u8; 32];
+        let node_b = [0xB2u8; 32];
+
+        // Peer 1 (higher slot incremental) only has epoch 899 -> must be rejected for expected_epoch=901.
+        let stale_manifest =
+            build_synthetic_bank_manifest_bytes(&[(899, &[(vote_a, node_a, 5_000_000)])]);
+        let stale_tar = build_tar_with_manifest(300_009_000, &stale_manifest, &[]);
+        let stale_zst = Arc::new(zstd::stream::encode_all(stale_tar.as_slice(), 1).unwrap());
+
+        // Peer 2 (next ranked incremental) has epochs 900 & 901 followed by 4 MiB of incompressible AppendVec payload.
+        let fresh_manifest = build_synthetic_bank_manifest_bytes(&[
+            (900, &[(vote_a, node_a, 10_000_000)]),
+            (
+                901,
+                &[(vote_a, node_a, 12_000_000), (vote_b, node_b, 8_000_000)],
+            ),
+        ]);
+        let big_appendvec = deterministic_incompressible_bytes(4 * 1024 * 1024);
+        let fresh_tar = build_tar_with_manifest(
+            300_005_000,
+            &fresh_manifest,
+            &[("accounts/300005000.0", big_appendvec)],
+        );
+        // Compress tar prefix (manifest) and tail (4 MiB AppendVec) into multi-frame zstd so the
+        // manifest completes in the first tiny frame and the huge tail must never be downloaded.
+        let split_at = fresh_manifest.len() + 2048;
+        let mut fresh_zst_vec = zstd::stream::encode_all(&fresh_tar[..split_at], 1).unwrap();
+        let tail_zst = zstd::stream::encode_all(&fresh_tar[split_at..], 1).unwrap();
+        fresh_zst_vec.extend_from_slice(&tail_zst);
+        let total_fresh_zst_len = fresh_zst_vec.len() as u64;
+        let fresh_zst = Arc::new(fresh_zst_vec);
+        let server_sent = Arc::new(AtomicU64::new(0));
+
+        #[derive(Clone)]
+        struct StaleSrv {
+            payload: Arc<Vec<u8>>,
+        }
+
+        async fn stale_redir() -> impl IntoResponse {
+            Redirect::temporary("/incremental-snapshot-300000000-300009000-Stale.tar.zst")
+        }
+        async fn stale_get(State(s): State<StaleSrv>) -> Response {
+            (
+                AxumStatus::OK,
+                [(header::CONTENT_LENGTH, s.payload.len().to_string())],
+                (*s.payload).clone(),
+            )
+                .into_response()
+        }
+
+        #[derive(Clone)]
+        struct FreshSrv {
+            payload: Arc<Vec<u8>>,
+            sent: Arc<AtomicU64>,
+        }
+
+        async fn fresh_redir() -> impl IntoResponse {
+            Redirect::temporary("/incremental-snapshot-300000000-300005000-Fresh.tar.zst")
+        }
+        async fn fresh_head(State(s): State<FreshSrv>) -> Response {
+            (
+                AxumStatus::OK,
+                [(header::CONTENT_LENGTH, s.payload.len().to_string())],
+            )
+                .into_response()
+        }
+        async fn fresh_get(State(s): State<FreshSrv>) -> Response {
+            let payload = Arc::clone(&s.payload);
+            let sent = Arc::clone(&s.sent);
+            let len = payload.len();
+            let chunk_stream = stream::unfold(0usize, move |offset| {
+                let payload = Arc::clone(&payload);
+                let sent = Arc::clone(&sent);
+                async move {
+                    if offset >= payload.len() {
+                        return None;
+                    }
+                    let end = (offset + 32 * 1024).min(payload.len());
+                    if offset > 0 {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                    let bytes = Bytes::copy_from_slice(&payload[offset..end]);
+                    sent.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    Some((Ok::<Bytes, io::Error>(bytes), end))
+                }
+            });
+            Response::builder()
+                .status(AxumStatus::OK)
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .body(axum::body::Body::from_stream(chunk_stream))
+                .unwrap()
+        }
+
+        let app1 = Router::new()
+            .route(
+                "/incremental-snapshot.tar.bz2",
+                get(stale_redir).head(stale_redir),
+            )
+            .route(
+                "/incremental-snapshot-300000000-300009000-Stale.tar.zst",
+                get(stale_get).head(stale_get),
+            )
+            .with_state(StaleSrv { payload: stale_zst });
+
+        let app2 = Router::new()
+            .route(
+                "/incremental-snapshot.tar.bz2",
+                get(fresh_redir).head(fresh_redir),
+            )
+            .route(
+                "/incremental-snapshot-300000000-300005000-Fresh.tar.zst",
+                get(fresh_get).head(fresh_head),
+            )
+            .with_state(FreshSrv {
+                payload: fresh_zst,
+                sent: Arc::clone(&server_sent),
+            });
+
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let t1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app1).await;
+        });
+
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let t2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app2).await;
+        });
+
+        let cfg = SnapshotConfig {
+            node_url: String::new(),
+            explicit_url: None,
+            extra_peers: vec![
+                format!("127.0.0.1:{}", a1.port()),
+                format!("127.0.0.1:{}", a2.port()),
+            ],
+            min_speed_mbps: 0.01,
+        };
+
+        let result = fetch_manifest_epoch_stakes_p2p(&cfg, Some(901))
+            .await
+            .unwrap();
+        assert_eq!(result.snapshot_slot, 300_005_000);
+        assert_eq!(result.epochs.len(), 2);
+        let ep901 = result.epochs.iter().find(|e| e.epoch == 901).unwrap();
+        assert_eq!(ep901.total_stake, 20_000_000);
+        assert_eq!(ep901.vote_stakes.len(), 2);
+        assert_eq!(ep901.node_stakes.len(), 2);
+
+        // Verify the HTTP stream aborted immediately after reading snapshots/<slot>/<slot>.
+        assert!(
+            result.bytes_downloaded < total_fresh_zst_len / 4,
+            "expected early HTTP stream abort: downloaded {} of {} compressed bytes",
+            result.bytes_downloaded,
+            total_fresh_zst_len
+        );
+        assert!(
+            server_sent.load(Ordering::Relaxed) < total_fresh_zst_len / 2,
+            "expected server stream to terminate early after client drop"
+        );
+
+        t1.abort();
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn full_snapshot_ingest_persists_manifest_epoch_stakes_into_db() {
+        let snap_slot: u64 = 300_012_000;
+        let vote_pk = [0xD1u8; 32];
+        let node_pk = [0xE1u8; 32];
+        let acct_pk = [0xF1u8; 32];
+
+        let manifest =
+            build_synthetic_bank_manifest_bytes(&[(902, &[(vote_pk, node_pk, 77_000_000)])]);
+        let av = encode_appendvec_record(
+            1,
+            &acct_pk,
+            5_555_555,
+            0,
+            &SYSTEM_PROGRAM_ID,
+            false,
+            &[0u8; 32],
+            b"ok",
+        );
+        let tar_bytes = build_tar_with_manifest(
+            snap_slot,
+            &manifest,
+            &[(&format!("accounts/{snap_slot}.0"), av)],
+        );
+        let zst_payload = Arc::new(compress_zstd_multiframe(&tar_bytes));
+
+        async fn serve_full(State(payload): State<Arc<Vec<u8>>>) -> Response {
+            (
+                AxumStatus::OK,
+                [(header::CONTENT_LENGTH, payload.len().to_string())],
+                (*payload).clone(),
+            )
+                .into_response()
+        }
+
+        let app = Router::new()
+            .route(
+                "/full-snapshot-300012000-ManifestHash.tar.zst",
+                get(serve_full).head(serve_full),
+            )
+            .with_state(zst_payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+        let progress = Arc::new(RwLock::new(SnapshotProgress::default()));
+        let active = Arc::new(AtomicBool::new(false));
+        let cfg = SnapshotConfig {
+            node_url: String::new(),
+            explicit_url: Some(format!(
+                "http://127.0.0.1:{}/full-snapshot-300012000-ManifestHash.tar.zst",
+                addr.port()
+            )),
+            extra_peers: Vec::new(),
+            min_speed_mbps: 0.01,
+        };
+
+        run_snapshot_bootstrap_inner(
+            Arc::clone(&db),
+            cfg,
+            Arc::clone(&progress),
+            Arc::clone(&active),
+            false,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+
+        assert!(db.is_snapshot_ready());
+        let stored_acct = db.get_account(&acct_pk).unwrap().unwrap();
+        assert_eq!(stored_acct.lamports, 5_555_555);
+
+        let vote_stakes = db.get_epoch_vote_stakes(902).unwrap().unwrap();
+        assert_eq!(vote_stakes, vec![(vote_pk, node_pk, 77_000_000)]);
+        let node_stakes = db.get_epoch_stakes(902).unwrap().unwrap();
+        assert_eq!(node_stakes, vec![(node_pk, 77_000_000)]);
 
         server_task.abort();
     }

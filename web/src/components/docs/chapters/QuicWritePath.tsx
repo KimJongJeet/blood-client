@@ -170,26 +170,33 @@ export function QuicWritePath() {
 
       <Part id="schedule">
         <P>
-          Under <strong>Prophet QUIC</strong>, Blood Client knows the exact epoch leader schedule ahead of time with zero external RPC calls. Inside{" "}
-          <C>state/src/schedule.rs</C>, Level 3 <C>blood-state</C> reads active Solana Stake and Vote accounts straight off its local RocksDB NVMe store,
-          computes stake-weighted validator distributions, and runs Solana&apos;s exact deterministic <C>ChaCha20</C> + <C>WeightedIndex</C> leader schedule
-          generator locally for the entire epoch.
+          Under <strong>Prophet QUIC</strong>, Blood Client derives the exact epoch leader schedule locally with zero external RPC calls. Rather than guessing
+          epoch-boundary stakes from live mutable accounts, <C>blood-state</C> (<C>state/src/snapshot.rs</C> + <C>state/src/manifest.rs</C>) streams a P2P
+          gossip peer&apos;s <C>incremental-snapshot</C> archive in memory (~25–35 MB compressed stream, zero temp disk, zero external RPC), reads the{" "}
+          <C>BankFields</C> manifest at <C>snapshots/&lt;slot&gt;/&lt;slot&gt;</C>, and extracts frozen <C>VersionedEpochStakes</C> directly. Before accepting
+          the stake table, <C>manifest.rs</C> verifies dual 0-lamport checksums (<C>sum(vote_stakes) == total_stake == sum(node_stakes)</C>) so a partial or
+          corrupted stream is rejected outright.
         </P>
         <P>
-          Every lookahead window is synced over loopback to <C>blood-node</C> via <C>POST /internal/schedule</C> using the compact binary <C>BSCH</C> v1 frame
-          format (bounded at {count(SCHEDULE_POST_MAX)} bytes and up to {count(SCHEDULE_MAX)} upcoming {TURN}-slot turns per frame). Each sync starts in live
-          audit mode until incoming verified blocks confirm the epoch schedule against on-chain leader signatures, then flips the <C>strict</C> flag on so{" "}
-          <C>node/ledger.blood</C> resolves the active leader in <C>0.00 ms</C> via an O(1) schedule lookup—eliminating the legacy <C>AGREE</C> ({AGREE})
-          helper claim wait and <C>hunt_some()</C> Ed25519 brute-force search across the gossip roster. If a frame is absent or stale during restart,{" "}
-          <C>ledger.blood</C> degrades gracefully back to live gossip signature discovery so block ingestion never stalls.
+          Inside <C>state/src/schedule.rs</C>, those verified frozen stakes feed Solana&apos;s deterministic SIMD-0180 vote-keyed <C>ChaCha20</C> +{" "}
+          <C>WeightedIndex</C> generator to produce all <C>108,000</C> four-slot turns for the epoch (<C>chacha20-manifest</C>). Every lookahead window is
+          synced over loopback to <C>blood-node</C> via <C>POST /internal/schedule</C> using the compact binary <C>BSCH</C> v1 frame format (bounded at{" "}
+          {count(SCHEDULE_POST_MAX)} bytes and up to {count(SCHEDULE_MAX)} upcoming {TURN}-slot turns per frame).
+        </P>
+        <P>
+          Each schedule starts in live self-audit mode against cryptographically verified blocks from <C>/live</C> until observed on-chain leader signatures
+          match the computed epoch turns, then flips <C>strict: true</C>. In strict mode, <C>node/ledger.blood</C> resolves the active leader in{" "}
+          <C>0.00 ms</C> via an O(1) schedule lookup and drops shreds signed by any non-scheduled key immediately at the gate (<C>strict_rejects</C>)—eliminating
+          the legacy <C>AGREE</C> ({AGREE}) helper claim wait and <C>hunt_some()</C> Ed25519 brute-force search across the gossip roster. If a frame is absent
+          or stale during cold boot, <C>ledger.blood</C> degrades gracefully back to live gossip signature discovery so block ingestion never stalls.
         </P>
         <P>
           Each scheduled validator&apos;s primary TPU QUIC endpoint is extracted from its signed gossip <C>ContactInfo</C> record under socket tag{" "}
           <C>SOCKET_DOOR</C> ({SOCKET_DOOR}) in <C>node/contact.blood</C>, with automatic fallback to <C>SOCKET_TPU_FORWARDS_QUIC</C> (
           <C>SOCKET_DOOR_FORWARD</C>, tag {SOCKET_DOOR_FORWARD}) when direct TPU is absent or unreachable. Every target passes <C>is_public()</C> validation so
           private, loopback, or privileged ports below 1024 are never dialed. Whenever the courier is awake ({seconds(AWAKE_NS)} seconds after any authenticated{" "}
-          <C>GET /blockhash</C> or <C>POST /send</C>), <C>node/courier.blood</C> proactively pre-warms 1-RTT QUIC handshakes to the next {UPCOMING_MAX}{" "}
-          scheduled turns (<C>T</C>, <C>T+1</C>, <C>T+2</C>, <C>T+3</C>) before their slots even open.
+          <C>GET /blockhash</C> or <C>POST /send</C>), <C>node/courier.blood</C> proactively pre-warms {UPCOMING_MAX}/{UPCOMING_MAX} 1-RTT QUIC lines to the
+          next {UPCOMING_MAX} scheduled turns (<C>T</C>, <C>T+1</C>, <C>T+2</C>, <C>T+3</C>) before their slots open.
         </P>
         <P>
           On <C>Courier.take</C>, the node verifies every Ed25519 signature on the wire transaction locally in <C>read_errand</C> and dispatches immediately
@@ -248,24 +255,25 @@ export function QuicWritePath() {
         <Figures
           items={[
             ["0.00 ms", "Prophet leader lookup"],
-            [`${UPCOMING_MAX} turns`, "T..T+3 pre-warmed lines"],
-            [`${count(PACKET_MAX)} B`, "max wire transaction"],
+            [`${UPCOMING_MAX}/${UPCOMING_MAX} warm`, "T..T+3 pre-warmed QUIC lines"],
+            ["108,000", "SIMD-0180 turns / epoch"],
             ["0", "external RPC calls"],
           ]}
         />
         <P>
-          Each standalone Blood Node process maintains up to {VISITS_MAX} concurrent warm validator QUIC lines while Prophet QUIC keeps the next{" "}
-          {UPCOMING_MAX} scheduled leader turns (<C>T..T+3</C>) pre-warmed ahead of block production. Live telemetry streams out of <C>blood-node</C> via the{" "}
-          <C>prophet</C> block in <C>/live</C> (<C>epoch</C>, <C>turns</C>, <C>strict</C>, <C>hits</C>, <C>misses</C>, <C>strict_rejects</C>,{" "}
-          <C>fallback_hunts</C>, <C>prewarmed</C>, <C>prewarm_hits</C>, <C>forward_fanouts</C>, <C>upcoming_warm</C>) and <C>GET /schedule</C>, while{" "}
-          <C>blood-state</C> publishes stake totals and live block-verification accuracy at <C>GET /state/schedule</C>. The web tier merges both feeds at{" "}
-          <C>GET /api/schedule</C> with <C>X-Blood-Rpc-Calls: 0</C>.
+          Each standalone Blood Node process maintains up to {VISITS_MAX} concurrent warm validator QUIC lines while Prophet QUIC keeps{" "}
+          {UPCOMING_MAX}/{UPCOMING_MAX} scheduled leader turns (<C>T..T+3</C>) pre-warmed ahead of block production. Live telemetry streams out of{" "}
+          <C>blood-node</C> via the <C>prophet</C> block in <C>/live</C> (<C>epoch</C>, <C>turns</C>, <C>strict</C>, <C>hits</C>, <C>misses</C>,{" "}
+          <C>strict_rejects</C>, <C>fallback_hunts</C>, <C>prewarmed</C>, <C>prewarm_hits</C>, <C>forward_fanouts</C>, <C>upcoming_warm</C>) and{" "}
+          <C>GET /schedule</C>. Simultaneously, <C>blood-state</C> publishes its active schedule source (<C>chacha20-manifest</C> from P2P frozen{" "}
+          <C>VersionedEpochStakes</C>), dual-checksummed stake totals, validator counts, and live <C>/live</C> self-audit accuracy (<C>accuracy_bps</C>) at{" "}
+          <C>GET /state/schedule</C>. The web tier merges both feeds at <C>GET /api/schedule</C> with <C>X-Blood-Rpc-Calls: 0</C>.
         </P>
         <Callout look="rule" title="Write-path invariants that never bend">
           The node never transmits an invalid transaction: <C>read_errand</C> checks wire framing and every Ed25519 signature before queuing. It never dials a
-          private IP or port below 1024, never allocates unbounded TLS or retransmit state, enforces Prophet <C>strict</C> schedule rejection only after live
-          on-chain verification matches the epoch schedule, and never falls back to public QUIC or public RPC when <C>jito: true</C> MEV Shield protection is
-          requested.
+          private IP or port below 1024, never allocates unbounded TLS or retransmit state, rejects any manifest failing dual 0-lamport stake checksums (
+          <C>sum(vote_stakes) == total_stake == sum(node_stakes)</C>), flips Prophet <C>strict: true</C> only after live <C>/live</C> block self-audit confirms
+          the SIMD-0180 epoch schedule, and never falls back to public QUIC or public RPC when <C>jito: true</C> MEV Shield protection is requested.
         </Callout>
         <P>
           Explore the full Blood RPC 2.0 surface on <A href="/rpc">RPC</A>, read how private bundle-only execution routes through Amsterdam in{" "}

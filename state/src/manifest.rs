@@ -1,0 +1,1251 @@
+//! Zero-RPC Solana snapshot BankFields manifest (`snapshots/<slot>/<slot>`) parser.
+//!
+//! Extracts frozen per-epoch `VersionedEpochStakes` distributions directly from the
+//! bincode-serialized `BankFields` manifest inside a Solana snapshot tar stream without
+//! reading any AppendVec account files or querying external RPC nodes.
+//!
+//! Verified mainnet bincode layout for `versioned_epoch_stakes: HashMap<Epoch, VersionedEpochStakes>`
+//! (located near the tail of `snapshots/<slot>/<slot>`, immediately preceding `AccountsLtHash`):
+//!
+//! ```text
+//! map_len: u64 LE (1..=16, typically 5 for [E-3 ..= E+1])
+//! Repeated map_len times:
+//!   epoch: u64 LE
+//!   variant: u32 LE (0 = VersionedEpochStakes::Current)
+//!   Stakes<Stake>:
+//!     vote_accounts_len: u64 LE (1..=20_000)
+//!     Repeated vote_accounts_len times:
+//!       vote_pubkey: [u8; 32]
+//!       stake: u64 LE
+//!       AccountSharedData:
+//!         lamports: u64 LE
+//!         data_len: u64 LE (<= 1_048_576)
+//!         data: [u8; data_len] (VoteStateVersions: u32 tag <= 4, node_pubkey at data[4..36])
+//!         owner: [u8; 32]
+//!         executable: u8 (0 or 1)
+//!         rent_epoch: u64 LE
+//!     stake_delegations_len: u64 LE (typically 0 in VersionedEpochStakes)
+//!     unused: u64 LE
+//!     stakes_epoch: u64 LE
+//!     stake_history_len: u64 LE (each entry = 32 bytes)
+//!   total_stake: u64 LE                        // Checksum #1 == sum(vote_accounts.stake)
+//!   node_id_to_vote_accounts: HashMap<Pubkey, NodeVoteAccounts>:
+//!     nodes_len: u64 LE (1..=20_000)
+//!     Repeated nodes_len times:
+//!       node_pubkey: [u8; 32]
+//!       vote_vec_len: u64 LE (1..=256)
+//!       vote_pubkeys: [[u8; 32]; vote_vec_len]
+//!       node_total_stake: u64 LE               // Checksum #2: sum(node_total_stake) == total_stake
+//!   epoch_authorized_voters: HashMap<Pubkey, Pubkey>:
+//!     auth_len: u64 LE (0..=20_000)
+//!     entries: [(vote_pubkey: [u8; 32], authorized_voter: [u8; 32]); auth_len]
+//! ```
+
+use crate::schedule::{sort_stakes, sort_vote_stakes};
+use anyhow::{bail, Context, Result};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use tar::Archive;
+
+/// Maximum uncompressed `snapshots/<slot>/<slot>` manifest size read into memory (512 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 512 * 1024 * 1024;
+
+/// Tail window scanned first for `VersionedEpochStakes` (typically resides in the final 15-20 MiB).
+const TAIL_SCAN_WINDOW_BYTES: usize = 48 * 1024 * 1024;
+
+/// Minimum plausible serialized size of a 1-epoch, 1-vote-account, 1-node `VersionedEpochStakes` map.
+const MIN_MAP_BYTES: usize = 261;
+
+/// Minimum serialized size of one `(Pubkey, (u64, AccountSharedData))` entry with empty data.
+const MIN_VOTE_ACCOUNT_RECORD_BYTES: usize = 97;
+
+/// Minimum serialized size of one `(Pubkey, NodeVoteAccounts)` entry with one vote pubkey.
+const MIN_NODE_RECORD_BYTES: usize = 80;
+
+const MAX_EPOCH_MAP_LEN: usize = 16;
+const DEFAULT_MIN_EPOCH: u64 = 100;
+const MAX_EPOCH: u64 = 1_000_000;
+const MAX_VOTE_ACCOUNTS: usize = 20_000;
+const MAX_VOTE_ACCOUNT_DATA_LEN: usize = 1_048_576;
+const MAX_VOTE_STATE_VERSION_TAG: u32 = 4;
+const MAX_STAKE_DELEGATIONS: u64 = 5_000_000;
+const MAX_STAKE_HISTORY_ENTRIES: usize = 4_096;
+const STAKE_HISTORY_ENTRY_BYTES: usize = 32;
+const MAX_NODE_ACCOUNTS: usize = 20_000;
+const MAX_VOTES_PER_NODE: usize = 256;
+const MAX_AUTHORIZED_VOTERS: usize = 20_000;
+const AUTHORIZED_VOTER_ENTRY_BYTES: usize = 64;
+const FALLBACK_CANDIDATE_BATCH_CAP: usize = 4_096;
+
+/// Candidate byte strides for optional non-empty `stake_delegations: HashMap<Pubkey, Stake>`:
+/// - `105`: `pubkey(32) + Delegation(64) + credits_observed(8) + StakeFlags(1)`
+/// - `104`: `pubkey(32) + Delegation(64) + credits_observed(8)`
+/// - `96`:  `pubkey(32) + Delegation(64)`
+const STAKE_DELEGATION_ENTRY_STRIDES: [usize; 3] = [105, 104, 96];
+
+/// Frozen per-epoch stake distribution extracted from a Solana snapshot BankFields manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestEpochStakes {
+    pub epoch: u64,
+    pub total_stake: u64,
+    /// SIMD-0180 entries `(vote_pubkey, node_pubkey, stake_lamports)`, sorted via `sort_vote_stakes`.
+    pub vote_stakes: Vec<([u8; 32], [u8; 32], u64)>,
+    /// Validator identity entries `(node_pubkey, stake_lamports)`, sorted via `sort_stakes`.
+    pub node_stakes: Vec<([u8; 32], u64)>,
+}
+
+/// Bounds-checked little-endian binary reader for unaligned bincode buffers.
+#[derive(Clone, Copy)]
+struct Cursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    #[inline]
+    fn new(buf: &'a [u8], pos: usize) -> Self {
+        Self { buf, pos }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    fn read_u8(&mut self) -> Option<u8> {
+        let byte = *self.buf.get(self.pos)?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    #[inline]
+    fn read_u32_le(&mut self) -> Option<u32> {
+        let end = self.pos.checked_add(4)?;
+        let bytes = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    #[inline]
+    fn read_u64_le(&mut self) -> Option<u64> {
+        let end = self.pos.checked_add(8)?;
+        let bytes = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    #[inline]
+    fn read_array32(&mut self) -> Option<[u8; 32]> {
+        let end = self.pos.checked_add(32)?;
+        let bytes = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(bytes);
+        Some(out)
+    }
+
+    #[inline]
+    fn read_slice(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let bytes = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        Some(bytes)
+    }
+
+    #[inline]
+    fn skip(&mut self, len: usize) -> Option<()> {
+        let end = self.pos.checked_add(len)?;
+        if end > self.buf.len() {
+            return None;
+        }
+        self.pos = end;
+        Some(())
+    }
+}
+
+struct ParsedEpochMap {
+    epochs: Vec<ManifestEpochStakes>,
+    end_offset: usize,
+}
+
+impl ParsedEpochMap {
+    fn contains_epoch(&self, epoch: u64) -> bool {
+        self.epochs.iter().any(|entry| entry.epoch == epoch)
+    }
+
+    fn rank_key(&self, expected_epoch: Option<u64>) -> (bool, bool, usize, u64, usize) {
+        let contains_expected = expected_epoch.is_some_and(|e| self.contains_epoch(e));
+        let has_near_expected = expected_epoch.is_some_and(|e| {
+            let lo = e.saturating_sub(10);
+            let hi = e.saturating_add(2);
+            self.epochs
+                .iter()
+                .any(|entry| entry.epoch >= lo && entry.epoch <= hi)
+        });
+        let max_epoch = self.epochs.last().map_or(0, |entry| entry.epoch);
+        (
+            contains_expected,
+            has_near_expected,
+            self.epochs.len(),
+            max_epoch,
+            self.end_offset,
+        )
+    }
+}
+
+/// Parses all frozen `VersionedEpochStakes` entries from raw `snapshots/<slot>/<slot>` bytes.
+/// Self-validates every epoch with dual exact 0-lamport checksums
+/// (`sum(vote_stakes) == total_stake == sum(node_stakes)`).
+pub fn parse_manifest_epoch_stakes(
+    buf: &[u8],
+    expected_epoch: Option<u64>,
+) -> Result<Vec<ManifestEpochStakes>> {
+    if buf.len() < MIN_MAP_BYTES {
+        bail!(
+            "snapshot manifest buffer too small ({} bytes; minimum valid map is {} bytes)",
+            buf.len(),
+            MIN_MAP_BYTES
+        );
+    }
+
+    let max_start = buf.len() - MIN_MAP_BYTES;
+    let tail_start = buf.len().saturating_sub(TAIL_SCAN_WINDOW_BYTES).min(max_start);
+
+    // Fast path: scan the final 48 MiB window first where VersionedEpochStakes resides on mainnet.
+    let mut best = scan_range(buf, tail_start, max_start, expected_epoch);
+
+    let satisfied_in_tail = match (&best, expected_epoch) {
+        (Some(_), None) => true,
+        (Some(found), Some(target)) => found.contains_epoch(target),
+        (None, _) => false,
+    };
+
+    // Fallback: scan the earlier prefix if the tail did not yield the requested epoch map.
+    if !satisfied_in_tail && tail_start > 0 {
+        let prefix_end = (tail_start - 1).min(max_start);
+        if let Some(prefix_best) = scan_range(buf, 0, prefix_end, expected_epoch) {
+            let take_prefix = match &best {
+                None => true,
+                Some(current) => {
+                    prefix_best.rank_key(expected_epoch) > current.rank_key(expected_epoch)
+                }
+            };
+            if take_prefix {
+                best = Some(prefix_best);
+            }
+        }
+    }
+
+    match best {
+        Some(found) => Ok(found.epochs),
+        None => bail!(
+            "failed to locate valid VersionedEpochStakes map in {} byte snapshot manifest (expected_epoch={:?})",
+            buf.len(),
+            expected_epoch
+        ),
+    }
+}
+
+/// Streams a decompressed tar archive until the `snapshots/<slot>/<slot>` BankFields file is read,
+/// returning `(manifest_slot, raw_bytes)` immediately without reading any AppendVecs.
+pub fn extract_manifest_bytes_from_tar<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<(u64, Vec<u8>)> {
+    if max_bytes == 0 {
+        bail!("max_bytes must be greater than zero");
+    }
+
+    let mut archive = Archive::new(reader);
+    let entries = archive
+        .entries()
+        .context("failed to read entries from snapshot tar stream")?;
+
+    for entry_res in entries {
+        let mut entry = entry_res.context("failed reading tar entry header")?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+
+        let path_str = entry
+            .path()
+            .context("invalid path in snapshot tar entry")?
+            .to_string_lossy()
+            .into_owned();
+
+        let Some(manifest_slot) = parse_manifest_tar_path(&path_str) else {
+            continue;
+        };
+
+        let declared_size = entry
+            .header()
+            .size()
+            .with_context(|| format!("failed reading tar size for {path_str}"))?;
+        if declared_size == 0 {
+            bail!("snapshot manifest {path_str} is empty (0 bytes)");
+        }
+        if declared_size > max_bytes as u64 {
+            bail!(
+                "snapshot manifest {path_str} size ({declared_size} bytes) exceeds max_bytes limit ({max_bytes} bytes)"
+            );
+        }
+
+        let initial_cap = (declared_size as usize)
+            .min(max_bytes)
+            .min(256 * 1024 * 1024);
+        let mut raw_bytes = Vec::with_capacity(initial_cap);
+        let read_limit = (max_bytes as u64).saturating_add(1);
+        (&mut entry)
+            .take(read_limit)
+            .read_to_end(&mut raw_bytes)
+            .with_context(|| format!("failed reading snapshot manifest {path_str}"))?;
+
+        if raw_bytes.len() > max_bytes {
+            bail!(
+                "snapshot manifest {path_str} exceeded max_bytes limit ({max_bytes} bytes)"
+            );
+        }
+        if raw_bytes.len() as u64 != declared_size {
+            bail!(
+                "truncated snapshot manifest {path_str}: read {} of {declared_size} bytes",
+                raw_bytes.len()
+            );
+        }
+
+        // Return immediately before touching any trailing accounts/<slot>.<id> AppendVecs.
+        return Ok((manifest_slot, raw_bytes));
+    }
+
+    bail!("snapshot tar archive did not contain a snapshots/<slot>/<slot> manifest entry")
+}
+
+/// Returns `Some(slot)` if a tar entry path matches `snapshots/<slot>/<slot>`.
+pub fn parse_manifest_tar_path(path: &str) -> Option<u64> {
+    let normalized = path.replace('\\', "/");
+    let mut trimmed = normalized.as_str();
+    loop {
+        if let Some(rest) = trimmed.strip_prefix("./") {
+            trimmed = rest;
+        } else if let Some(rest) = trimmed.strip_prefix('/') {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+
+    let rest = trimmed.strip_prefix("snapshots/")?;
+    let (dir_slot, file_name) = rest.split_once('/')?;
+    if dir_slot.is_empty()
+        || file_name.contains('/')
+        || dir_slot != file_name
+        || !dir_slot.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    dir_slot.parse::<u64>().ok()
+}
+
+/// Scans unaligned candidate offsets `pos in start_pos..=end_pos` for a valid
+/// `HashMap<Epoch, VersionedEpochStakes>` starting at `pos`.
+///
+/// Every valid header has `first_epoch <= 1_000_000` (bytes `pos+11..pos+16 == [0; 5]`)
+/// immediately followed by `variant == 0u32` (bytes `pos+16..pos+20 == [0; 4]`), forming
+/// a 9-byte zero run `pos+11..pos+20`. For every byte offset `pos >= 0`, the unique 4-byte
+/// aligned offset `w = (pos + 14) & !3` lies strictly inside `pos+11..pos+20` with
+/// `w - pos` in `11..=14`. Stepping `w` by 4 bytes covers every unaligned byte offset
+/// exactly once while skipping non-zero data and all-zero padding at multi-GB/s speed.
+fn scan_range(
+    buf: &[u8],
+    start_pos: usize,
+    end_pos: usize,
+    expected_epoch: Option<u64>,
+) -> Option<ParsedEpochMap> {
+    if start_pos > end_pos || end_pos + MIN_MAP_BYTES > buf.len() {
+        return None;
+    }
+
+    let min_epoch = expected_epoch.map_or(DEFAULT_MIN_EPOCH, |e| {
+        e.saturating_sub(10).min(DEFAULT_MIN_EPOCH)
+    });
+    let priority_bounds = expected_epoch.map(|e| (e.saturating_sub(10), e.saturating_add(2)));
+
+    let w_start = (start_pos + 14) & !3;
+    let w_end = (end_pos + 14) & !3;
+
+    let mut best: Option<ParsedEpochMap> = None;
+    let mut fallback_candidates: Vec<usize> = Vec::new();
+
+    let mut w = w_start;
+    while w <= w_end {
+        // Every valid header has buf[w..w+4] == [0, 0, 0, 0] inside the 9-byte zero run.
+        if buf[w..w + 4] == [0u8; 4] {
+            // Fast skip for all-zero padding regions: if all 4 candidate map_len low bytes are 0,
+            // none of pos in (w-14..=w-11) can have map_len in 1..=16.
+            let skip_zero_prefix = w >= 14 && buf[w - 14..w - 10] == [0u8; 4];
+            if !skip_zero_prefix {
+                for shift in (11usize..=14).rev() {
+                    if w < shift {
+                        continue;
+                    }
+                    let pos = w - shift;
+                    if pos < start_pos || pos > end_pos {
+                        continue;
+                    }
+
+                    let Some(first_epoch) = quick_header_check(buf, pos, min_epoch) else {
+                        continue;
+                    };
+
+                    let is_priority = priority_bounds
+                        .map_or(true, |(lo, hi)| first_epoch >= lo && first_epoch <= hi);
+
+                    if is_priority {
+                        if let Some(parsed) = try_parse_epoch_stakes_map(buf, pos, min_epoch) {
+                            update_best(&mut best, parsed, expected_epoch);
+                        }
+                    } else if !has_exact_expected(&best, expected_epoch) {
+                        fallback_candidates.push(pos);
+                        if fallback_candidates.len() >= FALLBACK_CANDIDATE_BATCH_CAP {
+                            for &cand in &fallback_candidates {
+                                if let Some(parsed) =
+                                    try_parse_epoch_stakes_map(buf, cand, min_epoch)
+                                {
+                                    update_best(&mut best, parsed, expected_epoch);
+                                }
+                            }
+                            fallback_candidates.clear();
+                        }
+                    }
+                }
+            }
+        }
+        w += 4;
+    }
+
+    if !has_exact_expected(&best, expected_epoch) {
+        for cand in fallback_candidates {
+            if let Some(parsed) = try_parse_epoch_stakes_map(buf, cand, min_epoch) {
+                update_best(&mut best, parsed, expected_epoch);
+            }
+        }
+    }
+
+    best
+}
+
+#[inline]
+fn has_exact_expected(best: &Option<ParsedEpochMap>, expected_epoch: Option<u64>) -> bool {
+    match (best, expected_epoch) {
+        (Some(found), Some(target)) => found.contains_epoch(target),
+        _ => false,
+    }
+}
+
+#[inline]
+fn update_best(
+    best: &mut Option<ParsedEpochMap>,
+    candidate: ParsedEpochMap,
+    expected_epoch: Option<u64>,
+) {
+    let replace = match best {
+        None => true,
+        Some(current) => candidate.rank_key(expected_epoch) > current.rank_key(expected_epoch),
+    };
+    if replace {
+        *best = Some(candidate);
+    }
+}
+
+/// Performs a zero-allocation O(1) header + first-vote-account sanity check at `pos`,
+/// returning `Some(first_epoch)` on match.
+#[inline]
+fn quick_header_check(buf: &[u8], pos: usize, min_epoch: u64) -> Option<u64> {
+    let map_len = buf[pos];
+    if map_len == 0 || map_len as usize > MAX_EPOCH_MAP_LEN {
+        return None;
+    }
+    if buf[pos + 1..pos + 8] != [0u8; 7] {
+        return None;
+    }
+    if buf[pos + 16..pos + 20] != [0u8; 4] {
+        return None;
+    }
+    if buf[pos + 22..pos + 28] != [0u8; 6] {
+        return None;
+    }
+
+    let first_epoch = u64::from_le_bytes([
+        buf[pos + 8],
+        buf[pos + 9],
+        buf[pos + 10],
+        buf[pos + 11],
+        buf[pos + 12],
+        buf[pos + 13],
+        buf[pos + 14],
+        buf[pos + 15],
+    ]);
+    if first_epoch < min_epoch || first_epoch > MAX_EPOCH {
+        return None;
+    }
+
+    let vote_accounts_len = u64::from_le_bytes([
+        buf[pos + 20],
+        buf[pos + 21],
+        buf[pos + 22],
+        buf[pos + 23],
+        buf[pos + 24],
+        buf[pos + 25],
+        buf[pos + 26],
+        buf[pos + 27],
+    ]);
+    if vote_accounts_len == 0 || vote_accounts_len as usize > MAX_VOTE_ACCOUNTS {
+        return None;
+    }
+
+    // Zero-allocation sanity check on vote account #0 before allocating any Vec/HashSet:
+    // layout at pos+28: vote_pubkey(32) + stake(8) + lamports(8) + data_len(8) + data(data_len)
+    //                   + owner(32) + executable(1) + rent_epoch(8).
+    let remaining = buf.len() - (pos + 28);
+    let min_needed = (vote_accounts_len as usize).checked_mul(MIN_VOTE_ACCOUNT_RECORD_BYTES)?;
+    if remaining < min_needed {
+        return None;
+    }
+
+    let data_len_u64 = u64::from_le_bytes([
+        buf[pos + 76],
+        buf[pos + 77],
+        buf[pos + 78],
+        buf[pos + 79],
+        buf[pos + 80],
+        buf[pos + 81],
+        buf[pos + 82],
+        buf[pos + 83],
+    ]);
+    if data_len_u64 > MAX_VOTE_ACCOUNT_DATA_LEN as u64 {
+        return None;
+    }
+    let data_len = data_len_u64 as usize;
+    let data_start = pos + 84;
+    let exec_offset = data_start.checked_add(data_len)?.checked_add(32)?;
+    let entry_end = exec_offset.checked_add(9)?;
+    if entry_end > buf.len() {
+        return None;
+    }
+    if buf[exec_offset] > 1 {
+        return None;
+    }
+    if data_len >= 36 {
+        let tag = u32::from_le_bytes([
+            buf[data_start],
+            buf[data_start + 1],
+            buf[data_start + 2],
+            buf[data_start + 3],
+        ]);
+        if tag > MAX_VOTE_STATE_VERSION_TAG {
+            return None;
+        }
+    }
+
+    Some(first_epoch)
+}
+
+/// Strictly parses an entire `HashMap<Epoch, VersionedEpochStakes>` starting at `start`.
+fn try_parse_epoch_stakes_map(
+    buf: &[u8],
+    start: usize,
+    min_epoch: u64,
+) -> Option<ParsedEpochMap> {
+    let mut cur = Cursor::new(buf, start);
+
+    let map_len_u64 = cur.read_u64_le()?;
+    if map_len_u64 == 0 || map_len_u64 as usize > MAX_EPOCH_MAP_LEN {
+        return None;
+    }
+    let map_len = map_len_u64 as usize;
+
+    let mut epochs = Vec::with_capacity(map_len);
+    let mut seen_epochs = HashSet::with_capacity(map_len);
+
+    for _ in 0..map_len {
+        let epoch = cur.read_u64_le()?;
+        if epoch < min_epoch || epoch > MAX_EPOCH || !seen_epochs.insert(epoch) {
+            return None;
+        }
+
+        let variant = cur.read_u32_le()?;
+        if variant != 0 {
+            return None;
+        }
+
+        let vote_accounts_len_u64 = cur.read_u64_le()?;
+        if vote_accounts_len_u64 == 0 || vote_accounts_len_u64 as usize > MAX_VOTE_ACCOUNTS {
+            return None;
+        }
+        let vote_accounts_len = vote_accounts_len_u64 as usize;
+        if cur.remaining() < vote_accounts_len.checked_mul(MIN_VOTE_ACCOUNT_RECORD_BYTES)? {
+            return None;
+        }
+
+        let mut raw_votes: Vec<([u8; 32], u64, Option<[u8; 32]>)> =
+            Vec::with_capacity(vote_accounts_len);
+        let mut seen_vote_keys: HashSet<[u8; 32]> = HashSet::with_capacity(vote_accounts_len);
+        let mut vote_stake_sum: u64 = 0;
+
+        for _ in 0..vote_accounts_len {
+            let vote_pubkey = cur.read_array32()?;
+            if !seen_vote_keys.insert(vote_pubkey) {
+                return None;
+            }
+            let stake = cur.read_u64_le()?;
+            vote_stake_sum = vote_stake_sum.checked_add(stake)?;
+
+            // AccountSharedData
+            let _lamports = cur.read_u64_le()?;
+            let data_len_u64 = cur.read_u64_le()?;
+            if data_len_u64 as usize > MAX_VOTE_ACCOUNT_DATA_LEN {
+                return None;
+            }
+            let data = cur.read_slice(data_len_u64 as usize)?;
+            let data_node_pubkey = extract_vote_state_node_pubkey(data)?;
+
+            let _owner = cur.read_array32()?;
+            let executable = cur.read_u8()?;
+            if executable > 1 {
+                return None;
+            }
+            let _rent_epoch = cur.read_u64_le()?;
+
+            raw_votes.push((vote_pubkey, stake, data_node_pubkey));
+        }
+
+        if vote_stake_sum == 0 {
+            return None;
+        }
+
+        let stake_delegations_len = cur.read_u64_le()?;
+        if stake_delegations_len > MAX_STAKE_DELEGATIONS {
+            return None;
+        }
+
+        let parsed_epoch = if stake_delegations_len == 0 {
+            parse_epoch_stakes_tail(&mut cur, epoch, vote_stake_sum, &raw_votes)?
+        } else {
+            let mut matched = None;
+            for stride in STAKE_DELEGATION_ENTRY_STRIDES {
+                let Some(skip_bytes) = (stake_delegations_len as usize).checked_mul(stride) else {
+                    continue;
+                };
+                let mut probe = cur;
+                if probe.skip(skip_bytes).is_none() {
+                    continue;
+                }
+                if let Some(ep) =
+                    parse_epoch_stakes_tail(&mut probe, epoch, vote_stake_sum, &raw_votes)
+                {
+                    cur = probe;
+                    matched = Some(ep);
+                    break;
+                }
+            }
+            matched?
+        };
+
+        epochs.push(parsed_epoch);
+    }
+
+    epochs.sort_by_key(|entry| entry.epoch);
+
+    Some(ParsedEpochMap {
+        epochs,
+        end_offset: cur.pos,
+    })
+}
+
+/// Validates and extracts `node_pubkey` at `data[4..36]` from `VoteStateVersions` bytes.
+/// Returns `None` if `data` has a corrupt `VoteStateVersions` tag (`> 4`).
+#[inline]
+fn extract_vote_state_node_pubkey(data: &[u8]) -> Option<Option<[u8; 32]>> {
+    if data.len() < 36 {
+        return Some(None);
+    }
+    let tag = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    if tag > MAX_VOTE_STATE_VERSION_TAG {
+        return None;
+    }
+    let mut node_pubkey = [0u8; 32];
+    node_pubkey.copy_from_slice(&data[4..36]);
+    Some((node_pubkey != [0u8; 32]).then_some(node_pubkey))
+}
+
+/// Parses the post-`stake_delegations` tail of one `VersionedEpochStakes::Current` entry
+/// and enforces both exact 0-lamport stake checksums.
+fn parse_epoch_stakes_tail(
+    cur: &mut Cursor<'_>,
+    epoch: u64,
+    vote_stake_sum: u64,
+    raw_votes: &[([u8; 32], u64, Option<[u8; 32]>)],
+) -> Option<ManifestEpochStakes> {
+    let _unused = cur.read_u64_le()?;
+    let stakes_epoch = cur.read_u64_le()?;
+    if stakes_epoch > MAX_EPOCH {
+        return None;
+    }
+
+    let stake_history_len_u64 = cur.read_u64_le()?;
+    if stake_history_len_u64 as usize > MAX_STAKE_HISTORY_ENTRIES {
+        return None;
+    }
+    let history_bytes = (stake_history_len_u64 as usize).checked_mul(STAKE_HISTORY_ENTRY_BYTES)?;
+    cur.skip(history_bytes)?;
+
+    // STRICT CHECKSUM #1: exact 0-lamport match against sum(vote_accounts.stake).
+    let total_stake = cur.read_u64_le()?;
+    if total_stake != vote_stake_sum {
+        return None;
+    }
+
+    // node_id_to_vote_accounts: HashMap<Pubkey, NodeVoteAccounts>
+    let nodes_len_u64 = cur.read_u64_le()?;
+    if nodes_len_u64 == 0 || nodes_len_u64 as usize > MAX_NODE_ACCOUNTS {
+        return None;
+    }
+    let nodes_len = nodes_len_u64 as usize;
+    if cur.remaining() < nodes_len.checked_mul(MIN_NODE_RECORD_BYTES)? {
+        return None;
+    }
+
+    let mut node_stakes: Vec<([u8; 32], u64)> = Vec::with_capacity(nodes_len);
+    let mut seen_nodes: HashSet<[u8; 32]> = HashSet::with_capacity(nodes_len);
+    let mut vote_to_node: HashMap<[u8; 32], [u8; 32]> = HashMap::with_capacity(raw_votes.len());
+    let mut node_stake_sum: u64 = 0;
+
+    for _ in 0..nodes_len {
+        let node_pubkey = cur.read_array32()?;
+        if !seen_nodes.insert(node_pubkey) {
+            return None;
+        }
+
+        let vote_vec_len_u64 = cur.read_u64_le()?;
+        if vote_vec_len_u64 == 0 || vote_vec_len_u64 as usize > MAX_VOTES_PER_NODE {
+            return None;
+        }
+        let vote_vec_len = vote_vec_len_u64 as usize;
+        if cur.remaining() < vote_vec_len.checked_mul(32)?.checked_add(8)? {
+            return None;
+        }
+
+        for _ in 0..vote_vec_len {
+            let vote_pk = cur.read_array32()?;
+            vote_to_node.insert(vote_pk, node_pubkey);
+        }
+
+        let node_total_stake = cur.read_u64_le()?;
+        node_stake_sum = node_stake_sum.checked_add(node_total_stake)?;
+        if node_total_stake > 0 {
+            if node_pubkey == [0u8; 32] {
+                return None;
+            }
+            node_stakes.push((node_pubkey, node_total_stake));
+        }
+    }
+
+    // STRICT CHECKSUM #2: exact 0-lamport match against sum(node_total_stake).
+    if node_stake_sum != total_stake {
+        return None;
+    }
+
+    // epoch_authorized_voters: HashMap<Pubkey, Pubkey>
+    let auth_len_u64 = cur.read_u64_le()?;
+    if auth_len_u64 as usize > MAX_AUTHORIZED_VOTERS {
+        return None;
+    }
+    let auth_bytes = (auth_len_u64 as usize).checked_mul(AUTHORIZED_VOTER_ENTRY_BYTES)?;
+    cur.skip(auth_bytes)?;
+
+    // Build sorted SIMD-0180 vote_stakes and identity-keyed node_stakes, filtering out stake == 0.
+    let mut vote_stakes: Vec<([u8; 32], [u8; 32], u64)> = Vec::with_capacity(raw_votes.len());
+    let mut active_vote_sum: u64 = 0;
+
+    for &(vote_pubkey, stake, data_node_pubkey) in raw_votes {
+        if stake == 0 {
+            continue;
+        }
+        if vote_pubkey == [0u8; 32] {
+            return None;
+        }
+        let node_pubkey = vote_to_node
+            .get(&vote_pubkey)
+            .copied()
+            .filter(|pk| *pk != [0u8; 32])
+            .or(data_node_pubkey)?;
+        active_vote_sum = active_vote_sum.checked_add(stake)?;
+        vote_stakes.push((vote_pubkey, node_pubkey, stake));
+    }
+
+    if active_vote_sum != total_stake || vote_stakes.is_empty() || node_stakes.is_empty() {
+        return None;
+    }
+
+    sort_vote_stakes(&mut vote_stakes);
+    sort_stakes(&mut node_stakes);
+
+    Some(ManifestEpochStakes {
+        epoch,
+        total_stake,
+        vote_stakes,
+        node_stakes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Cursor as IoCursor};
+
+    /// Vote program ID bytes (`Vote111111111111111111111111111111111111111`).
+    const TEST_VOTE_PROGRAM_ID: [u8; 32] = [
+        7, 97, 72, 29, 53, 116, 116, 187, 124, 77, 118, 36, 235, 211, 189, 179, 216, 53, 94, 115,
+        209, 16, 67, 252, 13, 163, 83, 128, 0, 0, 0, 0,
+    ];
+
+    struct SyntheticVoteEntry {
+        vote_pubkey: [u8; 32],
+        node_pubkey: [u8; 32],
+        stake: u64,
+        vote_state_tag: u32,
+        data_len: usize,
+    }
+
+    struct SyntheticEpochSpec {
+        epoch: u64,
+        stakes_epoch: u64,
+        votes: Vec<SyntheticVoteEntry>,
+        stake_history_entries: usize,
+        stake_delegations_count: usize,
+        total_stake_delta: i64,
+        node_stake_delta: i64,
+    }
+
+    fn pk(tag: u8, id: u8) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[0] = tag;
+        out[1] = id;
+        out[31] = tag ^ id ^ 0x5A;
+        out
+    }
+
+    fn make_vote_state_bytes(tag: u32, node_pubkey: [u8; 32], len: usize) -> Vec<u8> {
+        let actual_len = len.max(36);
+        let mut data = vec![0xAAu8; actual_len];
+        data[0..4].copy_from_slice(&tag.to_le_bytes());
+        data[4..36].copy_from_slice(&node_pubkey);
+        data
+    }
+
+    fn encode_epoch_stakes_map(specs: &[SyntheticEpochSpec]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+
+        for spec in specs {
+            out.extend_from_slice(&spec.epoch.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes()); // VersionedEpochStakes::Current
+
+            // Stakes<Stake>::vote_accounts
+            out.extend_from_slice(&(spec.votes.len() as u64).to_le_bytes());
+            let mut sum_stake: u64 = 0;
+            let mut by_node: Vec<([u8; 32], Vec<[u8; 32]>, u64)> = Vec::new();
+
+            for entry in &spec.votes {
+                sum_stake += entry.stake;
+                out.extend_from_slice(&entry.vote_pubkey);
+                out.extend_from_slice(&entry.stake.to_le_bytes());
+
+                // AccountSharedData
+                let lamports = 27_074_400u64;
+                let data =
+                    make_vote_state_bytes(entry.vote_state_tag, entry.node_pubkey, entry.data_len);
+                out.extend_from_slice(&lamports.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                out.extend_from_slice(&data);
+                out.extend_from_slice(&TEST_VOTE_PROGRAM_ID);
+                out.push(0u8); // executable = false
+                out.extend_from_slice(&u64::MAX.to_le_bytes()); // rent_epoch
+
+                if let Some((_, vote_list, node_stake)) =
+                    by_node.iter_mut().find(|(n, _, _)| *n == entry.node_pubkey)
+                {
+                    vote_list.push(entry.vote_pubkey);
+                    *node_stake += entry.stake;
+                } else {
+                    by_node.push((entry.node_pubkey, vec![entry.vote_pubkey], entry.stake));
+                }
+            }
+
+            // stake_delegations (0 normally, or 105-byte Stake records when testing non-zero)
+            out.extend_from_slice(&(spec.stake_delegations_count as u64).to_le_bytes());
+            for i in 0..spec.stake_delegations_count {
+                out.extend_from_slice(&[0x33u8 ^ (i as u8); 105]);
+            }
+
+            // unused + stakes_epoch
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&spec.stakes_epoch.to_le_bytes());
+
+            // stake_history (32 bytes per entry)
+            out.extend_from_slice(&(spec.stake_history_entries as u64).to_le_bytes());
+            for i in 0..spec.stake_history_entries {
+                let hist_epoch = spec.stakes_epoch.saturating_sub(i as u64);
+                out.extend_from_slice(&hist_epoch.to_le_bytes());
+                out.extend_from_slice(&sum_stake.to_le_bytes());
+                out.extend_from_slice(&1_000_000u64.to_le_bytes());
+                out.extend_from_slice(&500_000u64.to_le_bytes());
+            }
+
+            // total_stake (Checksum #1)
+            let encoded_total_stake = (sum_stake as i128 + spec.total_stake_delta as i128) as u64;
+            out.extend_from_slice(&encoded_total_stake.to_le_bytes());
+
+            // node_id_to_vote_accounts (Checksum #2)
+            out.extend_from_slice(&(by_node.len() as u64).to_le_bytes());
+            for (idx, (node_pk, vote_pks, node_stake)) in by_node.iter().enumerate() {
+                out.extend_from_slice(node_pk);
+                out.extend_from_slice(&(vote_pks.len() as u64).to_le_bytes());
+                for vpk in vote_pks {
+                    out.extend_from_slice(vpk);
+                }
+                let adjusted_stake = if idx == 0 {
+                    (*node_stake as i128 + spec.node_stake_delta as i128) as u64
+                } else {
+                    *node_stake
+                };
+                out.extend_from_slice(&adjusted_stake.to_le_bytes());
+            }
+
+            // epoch_authorized_voters
+            out.extend_from_slice(&(spec.votes.len() as u64).to_le_bytes());
+            for entry in &spec.votes {
+                out.extend_from_slice(&entry.vote_pubkey);
+                out.extend_from_slice(&entry.node_pubkey);
+            }
+        }
+
+        out
+    }
+
+    fn make_deterministic_noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            out.push((state >> 56) as u8);
+        }
+        out
+    }
+
+    fn build_five_epoch_specs() -> Vec<SyntheticEpochSpec> {
+        // Deliberately serialize in scrambled HashMap order (1128, 1125, 1129, 1126, 1127).
+        let epochs = [1128u64, 1125, 1129, 1126, 1127];
+        epochs
+            .into_iter()
+            .map(|ep| {
+                let delta = (ep - 1125) * 1_000_000_000;
+                let node_multi = pk(0x20, 1);
+                let node_tie_a = pk(0x30, 1);
+                let node_tie_b = pk(0x30, 2);
+                let node_zero = pk(0x40, 9);
+
+                SyntheticEpochSpec {
+                    epoch: ep,
+                    stakes_epoch: ep - 2,
+                    votes: vec![
+                        // Multi-vote-account validator (two vote accounts -> combined node stake)
+                        SyntheticVoteEntry {
+                            vote_pubkey: pk(0xA1, 2),
+                            node_pubkey: node_multi,
+                            stake: 50_000_000_000 + delta,
+                            vote_state_tag: 3,
+                            data_len: 3762,
+                        },
+                        SyntheticVoteEntry {
+                            vote_pubkey: pk(0xA1, 1),
+                            node_pubkey: node_multi,
+                            stake: 30_000_000_000,
+                            vote_state_tag: 2,
+                            data_len: 3762,
+                        },
+                        // Equal-stake tie-break pair (pk(0xB1, 1) must sort before pk(0xB1, 2))
+                        SyntheticVoteEntry {
+                            vote_pubkey: pk(0xB1, 2),
+                            node_pubkey: node_tie_b,
+                            stake: 40_000_000_000,
+                            vote_state_tag: 4,
+                            data_len: 3762,
+                        },
+                        SyntheticVoteEntry {
+                            vote_pubkey: pk(0xB1, 1),
+                            node_pubkey: node_tie_a,
+                            stake: 40_000_000_000,
+                            vote_state_tag: 1,
+                            data_len: 3762,
+                        },
+                        // Zero-stake vote account (must be filtered out of vote_stakes & node_stakes)
+                        SyntheticVoteEntry {
+                            vote_pubkey: pk(0xC0, 9),
+                            node_pubkey: node_zero,
+                            stake: 0,
+                            vote_state_tag: 2,
+                            data_len: 512,
+                        },
+                    ],
+                    stake_history_entries: 64,
+                    stake_delegations_count: 0,
+                    total_stake_delta: 0,
+                    node_stake_delta: 0,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parses_five_unaligned_epochs_with_multi_vote_validator_and_lthash_tail() {
+        let specs = build_five_epoch_specs();
+        let encoded_map = encode_epoch_stakes_map(&specs);
+
+        // Unaligned random prefix noise (65,539 bytes -> offset % 8 == 3) + 2,082-byte AccountsLtHash tail.
+        let mut manifest = make_deterministic_noise(65_539, 0xDEAD_BEEF_CAFE_1234);
+        // Inject an all-zero padding block before the map to exercise zero-run skipping.
+        manifest.extend_from_slice(&vec![0u8; 4_096]);
+        manifest.extend_from_slice(&encoded_map);
+        manifest.extend_from_slice(&make_deterministic_noise(2_082, 0x7777_8888_9999_AAAA));
+
+        let parsed = parse_manifest_epoch_stakes(&manifest, Some(1129))
+            .expect("must parse all 5 VersionedEpochStakes epochs");
+
+        assert_eq!(parsed.len(), 5);
+        let parsed_epochs: Vec<u64> = parsed.iter().map(|e| e.epoch).collect();
+        assert_eq!(parsed_epochs, vec![1125, 1126, 1127, 1128, 1129]);
+
+        for entry in &parsed {
+            let delta = (entry.epoch - 1125) * 1_000_000_000;
+            let expected_total = (50_000_000_000 + delta) + 30_000_000_000 + 40_000_000_000 * 2;
+            assert_eq!(entry.total_stake, expected_total);
+
+            let vote_sum: u64 = entry.vote_stakes.iter().map(|(_, _, s)| *s).sum();
+            let node_sum: u64 = entry.node_stakes.iter().map(|(_, s)| *s).sum();
+            assert_eq!(vote_sum, expected_total);
+            assert_eq!(node_sum, expected_total);
+
+            // Zero-stake entries must be excluded.
+            assert_eq!(entry.vote_stakes.len(), 4);
+            assert_eq!(entry.node_stakes.len(), 3);
+
+            // Exact Agave SIMD-0180 sort: descending stake, tie-breaking descending by vote_pubkey.
+            assert_eq!(
+                entry.vote_stakes,
+                vec![
+                    (pk(0xA1, 2), pk(0x20, 1), 50_000_000_000 + delta),
+                    (pk(0xB1, 2), pk(0x30, 2), 40_000_000_000),
+                    (pk(0xB1, 1), pk(0x30, 1), 40_000_000_000),
+                    (pk(0xA1, 1), pk(0x20, 1), 30_000_000_000),
+                ]
+            );
+
+            // Exact identity sort: multi-vote validator combines 50B+delta+30B = 80B+delta.
+            assert_eq!(
+                entry.node_stakes,
+                vec![
+                    (pk(0x20, 1), 80_000_000_000 + delta),
+                    (pk(0x30, 2), 40_000_000_000),
+                    (pk(0x30, 1), 40_000_000_000),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn parses_every_byte_alignment_offset_0_through_7() {
+        let mut specs = build_five_epoch_specs();
+        specs.truncate(1);
+        specs[0].epoch = 1129;
+        let encoded_map = encode_epoch_stakes_map(&specs);
+
+        for prefix_len in [0usize, 1, 2, 3, 4, 5, 6, 7, 13, 29] {
+            let mut buf = make_deterministic_noise(prefix_len, 0x100 + prefix_len as u64);
+            buf.extend_from_slice(&encoded_map);
+            buf.extend_from_slice(&make_deterministic_noise(128, 0x999));
+
+            let parsed = parse_manifest_epoch_stakes(&buf, Some(1129))
+                .unwrap_or_else(|err| panic!("failed at prefix_len={prefix_len}: {err}"));
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].epoch, 1129);
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_total_stake_and_corrupt_node_stake_off_by_one_lamport() {
+        // Off-by-1 lamport in total_stake -> fails Checksum #1.
+        let mut corrupt_total = build_five_epoch_specs();
+        corrupt_total[2].total_stake_delta = 1;
+        let mut buf1 = make_deterministic_noise(4_099, 0x1234);
+        buf1.extend_from_slice(&encode_epoch_stakes_map(&corrupt_total));
+        buf1.extend_from_slice(&make_deterministic_noise(2_082, 0x5678));
+        assert!(parse_manifest_epoch_stakes(&buf1, Some(1129)).is_err());
+
+        // Off-by-1 lamport in node_total_stake -> passes Checksum #1, fails Checksum #2.
+        let mut corrupt_node = build_five_epoch_specs();
+        corrupt_node[2].node_stake_delta = -1;
+        let mut buf2 = make_deterministic_noise(4_101, 0x4321);
+        buf2.extend_from_slice(&encode_epoch_stakes_map(&corrupt_node));
+        buf2.extend_from_slice(&make_deterministic_noise(2_082, 0x8765));
+        assert!(parse_manifest_epoch_stakes(&buf2, Some(1129)).is_err());
+    }
+
+    #[test]
+    fn skips_nonzero_stake_delegations_cleanly() {
+        let mut specs = build_five_epoch_specs();
+        specs.truncate(1);
+        specs[0].epoch = 1129;
+        specs[0].stake_delegations_count = 3;
+
+        let mut buf = make_deterministic_noise(77, 0x55AA);
+        buf.extend_from_slice(&encode_epoch_stakes_map(&specs));
+        buf.extend_from_slice(&make_deterministic_noise(2_082, 0xAA55));
+
+        let parsed = parse_manifest_epoch_stakes(&buf, Some(1129))
+            .expect("must skip non-zero stake_delegations entries cleanly");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].epoch, 1129);
+    }
+
+    struct TrackingReader<R> {
+        inner: R,
+        bytes_read: usize,
+        forbidden_offset: usize,
+    }
+
+    impl<R: Read> Read for TrackingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.bytes_read >= self.forbidden_offset {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "reader advanced into trailing accounts/ entry",
+                ));
+            }
+            let max_allowed = self.forbidden_offset - self.bytes_read;
+            let capped = buf.len().min(max_allowed);
+            let n = self.inner.read(&mut buf[..capped])?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    fn build_test_snapshot_tar(manifest_slot: u64, manifest_payload: &[u8], accounts_len: usize) -> (Vec<u8>, usize) {
+        let mut tar_buf = Vec::new();
+        let manifest_end_offset;
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+
+            let version = b"1.2.0";
+            let mut vhdr = tar::Header::new_gnu();
+            vhdr.set_size(version.len() as u64);
+            vhdr.set_cksum();
+            builder.append_data(&mut vhdr, "version", &version[..]).unwrap();
+
+            let mut mhdr = tar::Header::new_gnu();
+            mhdr.set_size(manifest_payload.len() as u64);
+            mhdr.set_cksum();
+            builder
+                .append_data(
+                    &mut mhdr,
+                    format!("snapshots/{manifest_slot}/{manifest_slot}"),
+                    manifest_payload,
+                )
+                .unwrap();
+
+            // Record exact byte offset before the trailing AppendVec entry is appended.
+            manifest_end_offset = builder.get_ref().len();
+
+            let huge_appendvec = vec![0xEEu8; accounts_len];
+            let mut ahdr = tar::Header::new_gnu();
+            ahdr.set_size(huge_appendvec.len() as u64);
+            ahdr.set_cksum();
+            builder
+                .append_data(
+                    &mut ahdr,
+                    format!("accounts/{manifest_slot}.1"),
+                    huge_appendvec.as_slice(),
+                )
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+        (tar_buf, manifest_end_offset)
+    }
+
+    #[test]
+    fn extract_manifest_bytes_from_tar_exits_early_and_enforces_max_bytes() {
+        let slot = 487_474_982u64;
+        let payload = b"synthetic-bank-fields-manifest-payload-0123456789".to_vec();
+        let accounts_len = 512 * 1024;
+        let (tar_bytes, manifest_end_offset) = build_test_snapshot_tar(slot, &payload, accounts_len);
+
+        // Wrap in TrackingReader that errors if we ever read past the manifest entry's tar block.
+        let mut tracker = TrackingReader {
+            inner: IoCursor::new(tar_bytes.as_slice()),
+            bytes_read: 0,
+            forbidden_offset: manifest_end_offset,
+        };
+
+        let (found_slot, extracted) =
+            extract_manifest_bytes_from_tar(&mut tracker, MAX_MANIFEST_BYTES)
+                .expect("must extract manifest without reading accounts/");
+        assert_eq!(found_slot, slot);
+        assert_eq!(extracted, payload);
+        assert!(
+            tracker.bytes_read <= manifest_end_offset,
+            "must stop before reading trailing accounts/ entry (read {} vs boundary {})",
+            tracker.bytes_read,
+            manifest_end_offset
+        );
+
+        // Enforce max_bytes rejection when manifest exceeds limit.
+        let err = extract_manifest_bytes_from_tar(
+            IoCursor::new(tar_bytes.as_slice()),
+            payload.len() - 1,
+        )
+        .expect_err("must reject manifest larger than max_bytes");
+        assert!(err.to_string().contains("exceeds max_bytes limit"));
+    }
+
+    #[test]
+    fn parse_manifest_tar_path_handles_edge_cases() {
+        assert_eq!(
+            parse_manifest_tar_path("./snapshots/487474982/487474982"),
+            Some(487_474_982)
+        );
+        assert_eq!(parse_manifest_tar_path("snapshots/123/123"), Some(123));
+        assert_eq!(parse_manifest_tar_path("/snapshots/999/999"), Some(999));
+        assert_eq!(
+            parse_manifest_tar_path("././snapshots/42/42"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_manifest_tar_path(r"snapshots\777\777"),
+            Some(777)
+        );
+
+        assert_eq!(parse_manifest_tar_path("snapshots/123/456"), None);
+        assert_eq!(parse_manifest_tar_path("accounts/123.1"), None);
+        assert_eq!(parse_manifest_tar_path("snapshots/123/status_cache"), None);
+        assert_eq!(parse_manifest_tar_path("snapshots/123/123/extra"), None);
+        assert_eq!(parse_manifest_tar_path("snapshots/+123/+123"), None);
+        assert_eq!(parse_manifest_tar_path("snapshots//"), None);
+        assert_eq!(parse_manifest_tar_path("version"), None);
+    }
+}

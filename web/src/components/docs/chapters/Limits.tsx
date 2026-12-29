@@ -1,4 +1,4 @@
-import { BURST, CALLER_NS, CALLERS_MAX, ERRANDS_MAX, FILL_NS, HANDED_MAX, HEADER_MAX, HELPERS, LANE_MAX, PACKET_MAX, PAST_MAX, PULL_EVERY, QUIET_MS, REQUEST_MAX, ROSTER_MAX, RPC_POST_MAX, RPC_SEED_MAX, seconds, SHREDS_MAX, TICKS, VISITS_MAX, WINDOW } from "@/lib/docs/facts";
+import { AGREE, BURST, CALLER_NS, CALLERS_MAX, ERRANDS_MAX, FILL_NS, HANDED_MAX, HEADER_MAX, HELPERS, LANE_MAX, PACKET_MAX, PAST_MAX, PULL_EVERY, QUIET_MS, REQUEST_MAX, ROSTER_MAX, RPC_POST_MAX, RPC_SEED_MAX, seconds, SHREDS_MAX, TICKS, VISITS_MAX, WINDOW } from "@/lib/docs/facts";
 import { count } from "@/lib/format";
 import { Chapter, partsOf } from "../Chapter";
 import { Source } from "../Code";
@@ -68,8 +68,9 @@ export function Limits() {
 
       <Part id="open">
         <Callout look="open" title="Three helpers that lie together">
-          Three of the {HELPERS} helpers that agree, with a signing key of their own in the roster, could show us a block they made themselves. It would pass, because
-          nobody verifies yet whose turn it was. With the leader schedule, after replay, this is over.
+          Once Prophet QUIC locks <C>strict: true</C> from P2P frozen <C>EpochStakes</C> and live self-audit, shreds signed by any non-scheduled key are dropped
+          immediately at the gate (<C>strict_rejects</C>), closing this spoof vector. The {AGREE}-helper quorum (<C>AGREE</C>, out of {HELPERS}) remains solely
+          as an unscheduled cold-boot fallback before the epoch schedule loads.
         </Callout>
         <Callout look="open" title="A roster full of strangers">
           Keys cost nothing. Somebody can make thousands of nodes that answer pings and take a place in the roster. Until ten minutes after they fall silent, they count

@@ -26,6 +26,7 @@ const SSE_PATH = "/api/stream";
 const DEFAULT_BLOOD_MINT = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
 const DEFAULT_BLOOD_WALLET = "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE";
 const POLL_MS = 3000;
+const SCHEDULE_POLL_MS = 15_000;
 const MAX_STREAM_ROWS = 14;
 const MOBILE_STREAM_ROWS = 7;
 const MOBILE_MATRIX_ROWS = 8;
@@ -57,6 +58,16 @@ interface ProphetTelemetry {
   forward_fanouts: number;
   upcoming_warm: number;
   last_ms: number;
+}
+
+interface ScheduleTelemetry {
+  ok: boolean;
+  epoch: number;
+  strict: boolean;
+  accuracyBps: number | null;
+  activeValidators: number;
+  nodeTurns: number;
+  nodeHits: number;
 }
 
 interface LiveTelemetry {
@@ -313,6 +324,27 @@ function parseProphetPayload(raw: unknown): ProphetTelemetry | null {
     forward_fanouts: intOrNull(obj.forward_fanouts) ?? 0,
     upcoming_warm: intOrNull(obj.upcoming_warm) ?? 0,
     last_ms: intOrNull(obj.last_ms) ?? 0,
+  };
+}
+
+function parseSchedulePayload(raw: unknown): ScheduleTelemetry | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const hasKnownKey =
+    "ok" in obj ||
+    "epoch" in obj ||
+    "strict" in obj ||
+    "activeValidators" in obj ||
+    "nodeTurns" in obj;
+  if (!hasKnownKey) return null;
+  return {
+    ok: obj.ok === true,
+    epoch: intOrNull(obj.epoch) ?? 0,
+    strict: obj.strict === true,
+    accuracyBps: intOrNull(obj.accuracyBps),
+    activeValidators: intOrNull(obj.activeValidators) ?? 0,
+    nodeTurns: intOrNull(obj.nodeTurns) ?? 0,
+    nodeHits: intOrNull(obj.nodeHits) ?? 0,
   };
 }
 
@@ -584,18 +616,20 @@ function JsonSyntaxView({ text }: { text: string }) {
   );
 }
 
-/** Polls `/api/fees`, `/api/live`, and `/api/explorer/overview` every 3s while tab is visible. */
+/** Polls `/api/fees`, `/api/live`, and `/api/explorer/overview` every 3s (and `/api/schedule` every 15s) while tab is visible. */
 function useRpcTelemetry(intervalMs = POLL_MS) {
   const [state, setState] = useState<{
     fees: NormalizedFees | null;
     live: LiveTelemetry | null;
     overview: ExplorerOverviewData | null;
+    schedule: ScheduleTelemetry | null;
     ramAccounts: number | null;
     offline: boolean;
   }>({
     fees: null,
     live: null,
     overview: null,
+    schedule: null,
     ramAccounts: null,
     offline: false,
   });
@@ -603,9 +637,10 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
   useEffect(() => {
     let stopped = false;
     let inFlight = false;
+    let lastScheduleAt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const schedule = () => {
+    const schedulePoll = () => {
       clearTimeout(timer);
       if (!stopped && !document.hidden) timer = setTimeout(poll, intervalMs);
     };
@@ -614,8 +649,8 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
       try {
         const res = await fetch(url, {
           cache: "no-store",
-          signal: AbortSignal.timeout(4500),
           ...init,
+          signal: init?.signal ?? AbortSignal.timeout(4500),
         });
         if (!res.ok) return null;
         return await res.json();
@@ -628,10 +663,18 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
       if (stopped || inFlight || document.hidden) return;
       inFlight = true;
       try {
-        const [feesRaw, liveRaw, overviewRaw] = await Promise.all([
+        const now = Date.now();
+        const shouldPollSchedule =
+          lastScheduleAt === 0 || now - lastScheduleAt >= SCHEDULE_POLL_MS;
+        if (shouldPollSchedule) lastScheduleAt = now;
+
+        const [feesRaw, liveRaw, overviewRaw, scheduleRaw] = await Promise.all([
           fetchJson("/api/fees"),
           fetchJson("/api/live"),
           fetchJson("/api/explorer/overview"),
+          shouldPollSchedule
+            ? fetchJson("/api/schedule", { signal: AbortSignal.timeout(4000) })
+            : Promise.resolve(null),
         ]);
 
         let fees = parseFeesPayload(feesRaw);
@@ -653,6 +696,7 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
         }
 
         const live = parseLivePayload(liveRaw);
+        const scheduleData = scheduleRaw !== null ? parseSchedulePayload(scheduleRaw) : null;
         const overview =
           overviewRaw && typeof overviewRaw === "object" && !Array.isArray(overviewRaw)
             ? (overviewRaw as ExplorerOverviewData)
@@ -669,13 +713,14 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
             fees: fees ?? prev.fees,
             live: live ?? prev.live,
             overview: overview ?? prev.overview,
+            schedule: scheduleData ?? prev.schedule,
             ramAccounts: ramAccounts ?? prev.ramAccounts,
             offline: !anyOk,
           }));
         }
       } finally {
         inFlight = false;
-        schedule();
+        schedulePoll();
       }
     };
 
@@ -699,7 +744,7 @@ function useRpcTelemetry(intervalMs = POLL_MS) {
 
 /** Interactive Blood RPC & Live Infrastructure Workbench (`/rpc`). */
 export function RpcWorkbench() {
-  const { fees, live, overview, ramAccounts, offline } = useRpcTelemetry(POLL_MS);
+  const { fees, live, overview, schedule, ramAccounts, offline } = useRpcTelemetry(POLL_MS);
 
   // Live mainnet addresses sourced from Blood Explorer overview with `$BLOOD` fallbacks.
   const liveContext = useMemo(() => {
@@ -940,14 +985,17 @@ export function RpcWorkbench() {
     const coins = overview?.svmCoins ?? null;
     const funders = overview?.svmFunders ?? null;
     const quicActive = courier !== null && courier.taken > 0;
-    const prophetActive = prophet !== null && prophet.turns > 0;
-    const quicSub = prophetActive
-      ? courier !== null && courier.opened > 0
-        ? `Prophet 0.00ms · ${prophet.upcoming_warm}/4 warm · ${count(courier.opened)} lines`
-        : `${prophet.strict ? "Strict " : ""}Epoch ${count(prophet.epoch)} · ${prophet.upcoming_warm}/4 T..T+3 warm`
-      : quicActive
-        ? `${count(courier.opened)} leader lines`
-        : "Direct TPU · 4-leader fan-out";
+    const prophetEpoch = prophet && prophet.epoch > 0 ? prophet.epoch : (schedule?.epoch ?? 0);
+    const quicSub =
+      prophet && prophet.turns > 0
+        ? prophet.strict || schedule?.strict
+          ? `Prophet 0.00ms · ${prophet.upcoming_warm}/4 warm · 100% strict`
+          : `Prophet 0.00ms · ${prophet.upcoming_warm}/4 warm · Epoch ${count(prophetEpoch)}`
+        : schedule?.ok && schedule.activeValidators > 0
+          ? `${schedule.strict ? "Prophet strict" : "Prophet audit"} · Epoch ${count(schedule.epoch)} · ${count(schedule.activeValidators)} vals`
+          : quicActive
+            ? `${count(courier.opened)} leader lines`
+            : "Direct TPU · 4-leader fan-out";
 
     return [
       {
@@ -980,7 +1028,7 @@ export function RpcWorkbench() {
         tone: "text-accent",
       },
     ];
-  }, [fees, live, overview, ramAccounts, stream.lastSlot]);
+  }, [fees, live, overview, ramAccounts, schedule, stream.lastSlot]);
 
   // 30-slot chart bounds & active slot bar readout.
   const feeHistory = fees?.history ?? [];
@@ -1149,15 +1197,15 @@ console.log(await res.json());`,
 
   return (
     <div className="min-w-0 space-y-5">
-      {/* 1. 2-Column Endpoint Strip + Jump to Playground */}
+      {/* 1. 2-Column Endpoint Strip */}
       <section
         aria-label="Blood RPC endpoints"
         className="grid grid-cols-1 gap-px overflow-hidden rounded-[12px] border border-white/10 bg-white/10 md:grid-cols-2"
       >
         <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
-          <div className="flex items-center justify-between gap-2 text-[12px]">
-            <span className="font-medium text-white/65">HTTP JSON-RPC 2.0</span>
-            <span className="font-mono text-[11.5px] text-up">0-RPC reads · QUIC · Jito</span>
+          <div className="flex min-w-0 items-center justify-between gap-2 text-[12px]">
+            <span className="truncate font-medium text-white/65">HTTP JSON-RPC 2.0</span>
+            <span className="shrink-0 font-mono text-[11.5px] text-up">0-RPC reads · QUIC · Jito</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
             <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[14px]">
