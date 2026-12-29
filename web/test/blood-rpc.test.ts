@@ -28,7 +28,11 @@ import {
   envelopeContainsMethod,
   formatDasAsset,
   formatDasAssetsByOwner,
+  formatStateBlockAsRpc,
+  formatStateTokenAccountsByOwner,
+  formatStateTxAsRpc,
   formatTokenAccountsByOwner,
+  formatTokenUiAmountString,
   HybridStateCache,
   makeFeeTierQuote,
   MAX_BATCH_SIZE,
@@ -39,6 +43,11 @@ import {
   parseNodeBlockhashValid,
   parseNodeLiveInfo,
   parseRpcEnvelope,
+  parseStateBlock,
+  parseStateSignatures,
+  parseStateStatusesBatch,
+  parseStateTokens,
+  parseStateTx,
   parseSvmAccount,
   parseSvmAsset,
   parseSvmBalance,
@@ -2606,4 +2615,887 @@ test("parseSvmAsset parses numeric-string supply & string curve, getAsset passes
   assert.equal(mintHit.source, "blood-svm");
   assert.equal(mintHit.rpcCalls, 0);
   assert.equal(rpcLog.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 6. Level 3 Blood State NVMe Tests (3-Tier Waterfall, Zero-RPC Tokens, Cold Simulate, Dual Seed, Offline Degradation)
+// ---------------------------------------------------------------------------
+
+test("Level 3 NVMe resolves cold/stale getBalance, getAccountInfo, and getMultipleAccounts at 0 RPC via POST /state/accounts", async () => {
+  const statePostLog: { path: string; body: string | Uint8Array }[] = [];
+  const { deps, marketMap, rpcLog } = createMockDeps({
+    async postMarketJson(path, body) {
+      if (path === "/market/rpc/accounts") {
+        const reqKeys = (body as string).split("\n");
+        return {
+          slot: 360_000_100,
+          accounts: reqKeys.map((k) =>
+            k === WALLET_A
+              ? {
+                  known: true,
+                  sure: true,
+                  stale: false,
+                  changedSlot: 360_000_090,
+                  account: {
+                    lamports: 1_111_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    space: 0,
+                    dataBase64: "",
+                  },
+                }
+              : {
+                  known: false,
+                  sure: false,
+                  stale: false,
+                  changedSlot: null,
+                  account: null,
+                },
+          ),
+        };
+      }
+      return null;
+    },
+    async postStateJson(path, body) {
+      statePostLog.push({ path, body });
+      if (path === "/state/accounts") {
+        const reqKeys = (body as string).split("\n");
+        return {
+          slot: 360_000_105,
+          accounts: reqKeys.map((k) => {
+            if (k === WALLET_B) {
+              return {
+                slot: 360_000_105,
+                known: true,
+                sure: true,
+                stale: false,
+                changedSlot: 359_990_000,
+                account: {
+                  lamports: 7_777_000,
+                  owner: TOKEN_PROGRAM_ID,
+                  executable: false,
+                  space: 4,
+                  dataBase64: Buffer.from([11, 22, 33, 44]).toString("base64"),
+                },
+              };
+            }
+            if (k === WALLET_C) {
+              // Known empty (lamports == 0 / nonexistent in full snapshot) -> sure: true, account: null
+              return {
+                slot: 360_000_105,
+                known: true,
+                sure: true,
+                stale: false,
+                changedSlot: null,
+                account: null,
+              };
+            }
+            return {
+              slot: 360_000_105,
+              known: false,
+              sure: false,
+              stale: false,
+              changedSlot: null,
+              account: null,
+            };
+          }),
+        };
+      }
+      return null;
+    },
+  });
+
+  // WALLET_B is stale in Blood SVM RAM -> should fall through to Blood State NVMe at 0 RPC!
+  marketMap.set(`/market/rpc/balance/${WALLET_B}`, {
+    slot: 359_000_000,
+    known: true,
+    sure: true,
+    stale: true,
+    lamports: 1,
+    changedSlot: 358_000_000,
+    trackedTokens: 0,
+  });
+  marketMap.set(`/market/rpc/account/${WALLET_B}`, {
+    slot: 359_000_000,
+    known: false,
+    sure: false,
+    stale: true,
+    changedSlot: null,
+    account: null,
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. Stale SVM balance -> Blood State NVMe resolves at 0 RPC!
+  const balRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getBalance",
+    params: [WALLET_B],
+  });
+  assert.equal(balRes.source, "blood-state");
+  assert.equal(balRes.rpcCalls, 0);
+  assert.deepEqual("result" in balRes.response && balRes.response.result, {
+    context: { slot: 360_000_105 },
+    value: 7_777_000,
+  });
+
+  // 2. Cold getAccountInfo with dataSlice -> Blood State NVMe resolves & slices accurately at 0 RPC!
+  const accRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getAccountInfo",
+    params: [WALLET_B, { encoding: "base64", dataSlice: { offset: 1, length: 2 } }],
+  });
+  assert.equal(accRes.source, "blood-state");
+  assert.equal(accRes.rpcCalls, 0);
+  assert.ok("result" in accRes.response);
+  const accVal = (accRes.response.result as { value: { data: [string, string]; lamports: number } }).value;
+  assert.equal(accVal.lamports, 7_777_000);
+  assert.deepEqual([...Buffer.from(accVal.data[0], "base64")], [22, 33]);
+
+  // 3. getMultipleAccounts mixing Blood SVM (WALLET_A) + Blood State NVMe (WALLET_B & known-empty WALLET_C) -> 0 RPC!
+  const multiRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "getMultipleAccounts",
+    params: [[WALLET_A, WALLET_B, WALLET_C], { encoding: "base64", noCache: true }],
+  });
+  assert.equal(multiRes.source, "mixed");
+  assert.equal(multiRes.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  assert.ok("result" in multiRes.response);
+  const vals = (multiRes.response.result as { context: { slot: number }; value: ({ lamports: number } | null)[] }).value;
+  assert.equal(vals[0]?.lamports, 1_111_000);
+  assert.equal(vals[1]?.lamports, 7_777_000);
+  assert.equal(vals[2], null);
+
+  // Confirm only the 2 SVM-missing keys (WALLET_B, WALLET_C) were sent to POST /state/accounts!
+  const lastStatePost = statePostLog[statePostLog.length - 1];
+  assert.equal(lastStatePost.path, "/state/accounts");
+  assert.equal(lastStatePost.body, `${WALLET_B}\n${WALLET_C}`);
+});
+
+test("Level 3 NVMe serves getTokenAccountsByOwner at 0 RPC when complete:true (base64 & jsonParsed) and falls through when complete:false", async () => {
+  const realTokenBytes = Buffer.from(encodeSplTokenAccountBase64(MINT_A, WALLET_A, "125000000"), "base64");
+  const realT22Bytes = Buffer.concat([
+    Buffer.from(encodeSplTokenAccountBase64(MINT_B, WALLET_A, "4200000000"), "base64"),
+    Buffer.from([2, 7, 0, 0, 0]), // Token-2022 AccountType=2 + ImmutableOwner TLV
+  ]);
+  const mintBMintB64 = buildSplMintBase64({
+    mintAuthority: null,
+    supply: 1_000_000_000_000n,
+    decimals: 9,
+    freezeAuthority: null,
+  });
+
+  let stateComplete = true;
+  const stateGetPaths: string[] = [];
+
+  const { deps, rpcLog } = createMockDeps({
+    async readStateJson(path) {
+      stateGetPaths.push(path);
+      if (path.startsWith(`/state/tokens/${WALLET_A}`)) {
+        return {
+          slot: 360_100_000,
+          complete: stateComplete,
+          tokens: [
+            {
+              pubkey: POOL_A,
+              mint: MINT_A,
+              owner: WALLET_A,
+              amount: "125000000",
+              program: TOKEN_PROGRAM_ID,
+              slot: 360_099_990,
+              lamports: 2_039_280,
+              dataBase64: realTokenBytes.toString("base64"),
+              decimals: 6,
+            },
+            {
+              pubkey: WALLET_C,
+              mint: MINT_B,
+              owner: WALLET_A,
+              amount: "4200000000",
+              program: TOKEN_2022_PROGRAM_ID,
+              slot: 360_099_995,
+              lamports: 2_157_600,
+              dataBase64: realT22Bytes.toString("base64"),
+              // Omit decimals to test 0-RPC mint lookup via POST /state/accounts!
+            },
+          ],
+        };
+      }
+      return null;
+    },
+    async postStateJson(path, body) {
+      if (path === "/state/accounts") {
+        const reqKeys = (body as string).split("\n");
+        return {
+          slot: 360_100_000,
+          accounts: reqKeys.map((k) =>
+            k === MINT_B
+              ? {
+                  slot: 360_100_000,
+                  known: true,
+                  sure: true,
+                  stale: false,
+                  changedSlot: 350_000_000,
+                  account: {
+                    lamports: 1_461_600,
+                    owner: TOKEN_2022_PROGRAM_ID,
+                    executable: false,
+                    space: 82,
+                    dataBase64: mintBMintB64,
+                  },
+                }
+              : { known: false, sure: false, stale: false, changedSlot: null, account: null },
+          ),
+        };
+      }
+      return null;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getTokenAccountsByOwner") {
+        return { context: { slot: 360_100_010 }, value: [{ pubkey: POOL_A, account: { owner: TOKEN_PROGRAM_ID } }] } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  assert.equal(formatTokenUiAmountString("125000000", 6), "125");
+  assert.equal(formatTokenUiAmountString("4200000000", 9), "4.2");
+  assert.equal(formatTokenUiAmountString("500", 6), "0.0005");
+  assert.equal(parseStateTokens({ slot: 1, complete: true, tokens: [] })?.complete, true);
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. complete: true + { programId: TOKEN_2022_PROGRAM_ID } + base64 -> real T22 bytes (170B) & real lamports at 0 RPC!
+  const t22Base64 = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTokenAccountsByOwner",
+    params: [WALLET_A, { programId: TOKEN_2022_PROGRAM_ID }, { encoding: "base64" }],
+  });
+  assert.equal(t22Base64.source, "blood-state");
+  assert.equal(t22Base64.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  assert.ok("result" in t22Base64.response);
+  const t22Val = (
+    t22Base64.response.result as {
+      context: { slot: number };
+      value: { pubkey: string; account: { lamports: number; space: number; owner: string; data: [string, string] } }[];
+    }
+  ).value;
+  assert.equal(t22Val.length, 1);
+  assert.equal(t22Val[0].pubkey, WALLET_C);
+  assert.equal(t22Val[0].account.lamports, 2_157_600);
+  assert.equal(t22Val[0].account.space, 170);
+  assert.equal(t22Val[0].account.data[0], realT22Bytes.toString("base64"));
+
+  // 2. complete: true + { mint: MINT_B } + jsonParsed -> resolves decimals=9 from NVMe mint account at 0 RPC!
+  const mintParsed = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getTokenAccountsByOwner",
+    params: [WALLET_A, { mint: MINT_B }, { encoding: "jsonParsed" }],
+  });
+  assert.equal(mintParsed.source, "blood-state");
+  assert.equal(mintParsed.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  assert.ok("result" in mintParsed.response);
+  const parsedItem = (
+    mintParsed.response.result as {
+      value: {
+        pubkey: string;
+        account: {
+          data: {
+            program: string;
+            parsed: { info: { tokenAmount: { amount: string; decimals: number; uiAmount: number; uiAmountString: string } } };
+          };
+        };
+      }[];
+    }
+  ).value[0];
+  assert.equal(parsedItem.account.data.program, "spl-token-2022");
+  assert.deepEqual(parsedItem.account.data.parsed.info.tokenAmount, {
+    amount: "4200000000",
+    decimals: 9,
+    uiAmount: 4.2,
+    uiAmountString: "4.2",
+  });
+
+  // 3. complete: false -> gracefully falls through to upstream RPC so partial snapshots never drop untracked tokens!
+  stateComplete = false;
+  const incompleteRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "getTokenAccountsByOwner",
+    params: [WALLET_A, { programId: TOKEN_PROGRAM_ID }, { encoding: "base64" }],
+  });
+  assert.equal(incompleteRes.source, "rpc-fallback");
+  assert.equal(incompleteRes.rpcCalls, 1);
+  assert.equal(rpcLog.length, 1);
+
+  // Pure helper direct verification
+  const parsedDirect = parseStateTokens({
+    slot: 10,
+    complete: true,
+    tokens: [
+      {
+        pubkey: POOL_A,
+        mint: MINT_A,
+        owner: WALLET_A,
+        amount: "1000000",
+        program: TOKEN_PROGRAM_ID,
+        slot: 9,
+        lamports: 2_039_280,
+        dataBase64: realTokenBytes.toString("base64"),
+        decimals: 6,
+      },
+    ],
+  });
+  assert.ok(parsedDirect);
+  assert.equal(formatStateTokenAccountsByOwner(parsedDirect, { mint: MINT_A }, "base64").value.length, 1);
+});
+
+test("Level 3 NVMe resolves getSignatureStatuses via POST /state/statuses across all 3 local tiers before touching RPC", async () => {
+  const statePosts: { path: string; body: string | Uint8Array }[] = [];
+  const { deps, rpcLog } = createMockDeps({
+    async postMarketJson(path, body) {
+      if (path === "/market/rpc/statuses") {
+        const list = (body as string).split("\n");
+        return {
+          slot: 360_200_050,
+          statuses: list.map((s) => (s === SIG_A ? { found: true, slot: 360_200_045, ok: true } : null)),
+        };
+      }
+      return null;
+    },
+    async seenByNode(sig) {
+      if (sig === SIG_B) return { leaders: 3, slot: 360_200_048, ms: 280, over: false };
+      return null;
+    },
+    async postStateJson(path, body) {
+      statePosts.push({ path, body });
+      if (path === "/state/statuses") {
+        const list = (body as string).split("\n");
+        return {
+          slot: 360_200_050,
+          statuses: list.map((s) =>
+            s === SIG_C
+              ? {
+                  signature: SIG_C,
+                  found: true,
+                  slot: 355_000_000,
+                  err: { InstructionError: [0, { Custom: 42 }] },
+                  confirmationStatus: "confirmed",
+                }
+              : { signature: s, found: false, slot: 0, err: null, confirmationStatus: "confirmed" },
+          ),
+        };
+      }
+      return null;
+    },
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+  const res = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getSignatureStatuses",
+    params: [[SIG_A, SIG_B, SIG_C]],
+  });
+
+  assert.equal(res.rpcCalls, 0);
+  assert.equal(res.source, "mixed");
+  assert.equal(rpcLog.length, 0);
+  assert.equal(statePosts.length, 1);
+  assert.equal(statePosts[0].path, "/state/statuses");
+  // Only SIG_C missed both Blood SVM and Blood Node /sent!
+  assert.equal(statePosts[0].body, SIG_C);
+  assert.ok("result" in res.response);
+  const vals = (
+    res.response.result as {
+      value: { slot: number; err: unknown; status: unknown; confirmationStatus: string }[];
+    }
+  ).value;
+  assert.equal(vals[0].slot, 360_200_045);
+  assert.equal(vals[1].slot, 360_200_048);
+  assert.equal(vals[2].slot, 355_000_000);
+  assert.deepEqual(vals[2].err, { InstructionError: [0, { Custom: 42 }] });
+  assert.deepEqual(vals[2].status, { Err: { InstructionError: [0, { Custom: 42 }] } });
+
+  // Pure parser edge check
+  assert.equal(parseStateStatusesBatch({ slot: 1, statuses: [] }, 2), null);
+});
+
+test("Level 3 NVMe getSignaturesForAddress serves contiguous tip at 0 RPC and falls back honestly on partial history or before cursor", async () => {
+  let stateResp: unknown = null;
+  const { deps, rpcLog } = createMockDeps({
+    async readStateJson(path) {
+      if (path.startsWith(`/state/signatures/${WALLET_A}`)) return stateResp;
+      return null;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getSignaturesForAddress") {
+        return [{ signature: SIG_C, slot: 340_000_000, err: null, memo: null, blockTime: 1_740_000_000 }] as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. before unset + 2 contiguous recent sigs >= limit(2) -> 0 RPC from blood-state!
+  stateResp = {
+    slot: 360_300_000,
+    complete: false,
+    indexedSince: 359_000_000,
+    signatures: [
+      { signature: SIG_A, slot: 360_299_999, err: null, memo: null, blockTime: 1_750_000_100, confirmationStatus: "confirmed" },
+      { signature: SIG_B, slot: 360_299_990, err: null, memo: null, blockTime: 1_750_000_090, confirmationStatus: "confirmed" },
+    ],
+  };
+  assert.equal(parseStateSignatures(stateResp)?.signatures.length, 2);
+  const fullTipHit = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getSignaturesForAddress",
+    params: [WALLET_A, { limit: 2 }],
+  });
+  assert.equal(fullTipHit.source, "blood-state");
+  assert.equal(fullTipHit.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  assert.equal("result" in fullTipHit.response && (fullTipHit.response.result as unknown[]).length, 2);
+
+  // 2. Partial history (only 2 sigs < limit 10, complete: false) -> honestly falls back to upstream RPC!
+  const partialFallback = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getSignaturesForAddress",
+    params: [WALLET_A, { limit: 10 }],
+  });
+  assert.equal(partialFallback.source, "rpc-fallback");
+  assert.equal(partialFallback.rpcCalls, 1);
+  assert.equal(rpcLog.length, 1);
+
+  // 3. Paginated cursor (`before` set) when complete: false -> honestly falls back to upstream RPC!
+  const beforeFallback = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "getSignaturesForAddress",
+    params: [WALLET_A, { limit: 2, before: SIG_A }],
+  });
+  assert.equal(beforeFallback.source, "rpc-fallback");
+  assert.equal(beforeFallback.rpcCalls, 1);
+  assert.equal(rpcLog.length, 2);
+
+  // 4. complete: true -> serves even when count < limit at 0 RPC!
+  stateResp = {
+    slot: 360_300_000,
+    complete: true,
+    indexedSince: 1,
+    signatures: [
+      { signature: SIG_A, slot: 360_299_999, err: null, memo: null, blockTime: 1_750_000_100, confirmationStatus: "confirmed" },
+    ],
+  };
+  const completeHit = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "getSignaturesForAddress",
+    params: [WALLET_A, { limit: 50 }],
+  });
+  assert.equal(completeHit.source, "blood-state");
+  assert.equal(completeHit.rpcCalls, 0);
+  assert.equal(rpcLog.length, 2);
+});
+
+test("Level 3 NVMe serves getTransaction and getBlock on Blood SVM miss while keeping jsonParsed getTransaction passthrough intact", async () => {
+  const signedLegacy = buildSignedLegacyTx();
+  const { deps, rpcLog } = createMockDeps({
+    async readStateJson(path) {
+      if (path === `/state/tx/${signedLegacy.signature}`) {
+        return {
+          found: true,
+          slot: 358_123_456,
+          blockTime: 1_749_500_000,
+          fee: 10_000,
+          err: null,
+          rawBase64: signedLegacy.base64,
+          signers: [WALLET_A],
+          programs: [MEMO_V2.toBase58()],
+        };
+      }
+      if (path === "/state/block/358123456") {
+        return {
+          found: true,
+          slot: 358_123_456,
+          blockhash: BLOCKHASH_A,
+          parentSlot: 358_123_455,
+          blockTime: 1_749_500_000,
+          txCount: 2,
+          signatures: [signedLegacy.signature, SIG_B],
+        };
+      }
+      return null;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "getTransaction") {
+        return { slot: 358_123_456, meta: { err: null, innerInstructions: [{ index: 0, instructions: [] }] } } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  const parsedTx = parseStateTx({
+    found: true,
+    slot: 1,
+    blockTime: 100,
+    fee: 5_000,
+    err: null,
+    rawBase64: signedLegacy.base64,
+    signers: [WALLET_A],
+    programs: [MEMO_V2.toBase58()],
+  });
+  assert.ok(parsedTx);
+  const formattedB64 = formatStateTxAsRpc(signedLegacy.signature, parsedTx, "base64");
+  assert.ok(Array.isArray(formattedB64.transaction));
+  assert.equal(formattedB64.transaction[1], "base64");
+  const parsedBlk = parseStateBlock({
+    found: true,
+    slot: 10,
+    blockhash: BLOCKHASH_A,
+    parentSlot: 9,
+    blockTime: 100,
+    txCount: 1,
+    signatures: [SIG_A],
+  });
+  assert.ok(parsedBlk);
+  const formattedBlk = formatStateBlockAsRpc(parsedBlk, "signatures");
+  assert.ok("signatures" in formattedBlk);
+  assert.deepEqual(formattedBlk.signatures, [SIG_A]);
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. Default JSON getTransaction -> Blood State NVMe at 0 RPC!
+  const txJson = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTransaction",
+    params: [signedLegacy.signature],
+  });
+  assert.equal(txJson.source, "blood-state");
+  assert.equal(txJson.rpcCalls, 0);
+  assert.ok("result" in txJson.response);
+  assert.equal((txJson.response.result as { slot: number }).slot, 358_123_456);
+
+  // 2. base64 getTransaction -> Blood State NVMe raw wire bytes at 0 RPC!
+  const txB64 = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getTransaction",
+    params: [signedLegacy.signature, { encoding: "base64" }],
+  });
+  assert.equal(txB64.source, "blood-state");
+  assert.equal(txB64.rpcCalls, 0);
+  assert.deepEqual("result" in txB64.response && (txB64.response.result as { transaction: unknown }).transaction, [
+    signedLegacy.base64,
+    "base64",
+  ]);
+
+  // 3. jsonParsed getTransaction STILL passes through to upstream RPC for full innerInstructions!
+  const txParsed = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "getTransaction",
+    params: [signedLegacy.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }],
+  });
+  assert.equal(txParsed.source, "rpc-fallback");
+  assert.equal(txParsed.rpcCalls, 1);
+  assert.equal(rpcLog.length, 1);
+
+  // 4. Historical getBlock -> Blood State NVMe at 0 RPC!
+  const blk = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "getBlock",
+    params: [358_123_456, { transactionDetails: "signatures" }],
+  });
+  assert.equal(blk.source, "blood-state");
+  assert.equal(blk.rpcCalls, 0);
+  assert.equal(rpcLog.length, 1);
+  assert.deepEqual("result" in blk.response && (blk.response.result as { signatures: string[] }).signatures, [
+    signedLegacy.signature,
+    SIG_B,
+  ]);
+});
+
+test("Level 3 NVMe hydrates cold simulateTransaction accounts via POST /state/accounts -> /market/rpc/seed -> 1 retry at 0 external RPC", async () => {
+  const unsignedV0 = buildUnsignedV0TxBase64();
+  let simCalls = 0;
+  let seededToSvm = false;
+  let nvmeHasAll = true;
+  const seedPayloads: Uint8Array[] = [];
+
+  const { deps, rpcLog } = createMockDeps({
+    async postMarketJson(path, body) {
+      if (path === "/market/rpc/simulate") {
+        simCalls++;
+        if (!seededToSvm) {
+          return {
+            slot: 360_400_000,
+            sure: false,
+            err: null,
+            logs: [],
+            unitsConsumed: 0,
+            loadedAccountsDataSize: 0,
+            returnData: null,
+            innerInstructions: [],
+            missing: [WALLET_A],
+            stale: [WALLET_B],
+          };
+        }
+        return {
+          slot: 360_400_001,
+          sure: true,
+          err: null,
+          logs: ["Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr invoke [1]", "Program log: hydrated-from-nvme"],
+          unitsConsumed: 11_111,
+          loadedAccountsDataSize: 1_024,
+          returnData: null,
+          innerInstructions: [],
+          missing: [],
+          stale: [],
+        };
+      }
+      if (path === "/market/rpc/seed" && body instanceof Uint8Array) {
+        seedPayloads.push(body);
+        seededToSvm = true;
+        return { ok: true, seeded: 2, slot: 360_400_000 };
+      }
+      return null;
+    },
+    async postStateJson(path, body) {
+      if (path === "/state/accounts") {
+        const keys = (body as string).split("\n");
+        return {
+          slot: 360_400_000,
+          accounts: keys.map((k) => {
+            if (k === WALLET_A) {
+              return {
+                slot: 360_400_000,
+                known: true,
+                sure: true,
+                stale: false,
+                changedSlot: 359_500_000,
+                account: {
+                  lamports: 3_000_000_000,
+                  owner: SYSTEM_PROGRAM_ID,
+                  executable: false,
+                  space: 0,
+                  dataBase64: "",
+                },
+              };
+            }
+            if (k === WALLET_B && nvmeHasAll) {
+              return {
+                slot: 360_400_000,
+                known: true,
+                sure: true,
+                stale: false,
+                changedSlot: 359_600_000,
+                account: null,
+              };
+            }
+            return { slot: 360_400_000, known: false, sure: false, stale: false, changedSlot: null, account: null };
+          }),
+        };
+      }
+      return null;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      if (method === "simulateTransaction") {
+        return { context: { slot: 360_400_005 }, value: { err: null, logs: ["Program log: rpc-fallback"] } } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  // 1. Cold wallet simulation hydrated from Blood State NVMe -> 0 external RPC!
+  const coldSim = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "simulateTransaction",
+    params: [unsignedV0, { encoding: "base64", sigVerify: false }],
+  });
+  assert.equal(coldSim.source, "blood-svm");
+  assert.equal(coldSim.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  assert.equal(simCalls, 2);
+  assert.equal(seedPayloads.length, 1);
+  // Verify binary seed batch sent to Blood SVM has 2 accounts (WALLET_A present=1, WALLET_B present=0)
+  const sv = new DataView(seedPayloads[0].buffer, seedPayloads[0].byteOffset, seedPayloads[0].byteLength);
+  assert.equal(sv.getUint16(8, true), 2);
+  assert.ok("result" in coldSim.response);
+  assert.equal((coldSim.response.result as { value: { unitsConsumed: number } }).value.unitsConsumed, 11_111);
+
+  // 2. When NVMe is missing one required account -> skips retry and falls back cleanly to upstream RPC!
+  seededToSvm = false;
+  nvmeHasAll = false;
+  const missSim = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "simulateTransaction",
+    params: [unsignedV0, { encoding: "base64", sigVerify: false }],
+  });
+  assert.equal(missSim.source, "rpc-fallback");
+  assert.equal(missSim.rpcCalls, 1);
+  assert.equal(rpcLog.length, 1);
+  assert.equal(seedPayloads.length, 1);
+});
+
+test("Level 3 dual write-through fires identical binary seed batch to BOTH /market/rpc/seed AND /state/seed", async () => {
+  const svmSeeds: Uint8Array[] = [];
+  const stateSeeds: Uint8Array[] = [];
+
+  const { deps } = createMockDeps({
+    async postMarketJson(path, body) {
+      if (path === "/market/rpc/seed" && body instanceof Uint8Array) {
+        svmSeeds.push(body);
+        return { ok: true, seeded: 1, slot: 360_500_000 };
+      }
+      if (path === "/market/rpc/accounts") {
+        const count = (body as string).split("\n").length;
+        return {
+          slot: 360_499_999,
+          accounts: Array.from({ length: count }, () => ({
+            known: false,
+            sure: false,
+            stale: false,
+            changedSlot: null,
+            account: null,
+          })),
+        };
+      }
+      return null;
+    },
+    async postStateJson(path, body) {
+      if (path === "/state/seed" && body instanceof Uint8Array) {
+        stateSeeds.push(body);
+        return { ok: true, seeded: 1, slot: 360_500_000 };
+      }
+      if (path === "/state/accounts") {
+        const count = (body as string).split("\n").length;
+        return {
+          slot: 360_499_999,
+          accounts: Array.from({ length: count }, () => ({
+            known: false,
+            sure: false,
+            stale: false,
+            changedSlot: null,
+            account: null,
+          })),
+        };
+      }
+      return null;
+    },
+    async rpcCall<T>(method: string): Promise<T> {
+      if (method === "getAccountInfo") {
+        return {
+          context: { slot: 360_500_001 },
+          value: {
+            data: [Buffer.from([0xca, 0xfe, 0xba, 0xbe]).toString("base64"), "base64"],
+            executable: false,
+            lamports: 4_444_000,
+            owner: TOKEN_PROGRAM_ID,
+            rentEpoch: 0,
+            space: 4,
+          },
+        } as T;
+      }
+      throw new Error(`Unexpected ${method}`);
+    },
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+  const res = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getAccountInfo",
+    params: [WALLET_A, { encoding: "base64" }],
+  });
+  assert.equal(res.source, "rpc-fallback");
+  assert.equal(res.rpcCalls, 1);
+  assert.equal(svmSeeds.length, 1);
+  assert.equal(stateSeeds.length, 1);
+  assert.deepEqual([...svmSeeds[0]], [...stateSeeds[0]]);
+});
+
+test("Level 3 degrades gracefully without errors when /state/* returns null or throws (blood-state restarting)", async () => {
+  const { deps, rpcLog } = createMockDeps({
+    async readStateJson() {
+      throw new Error("503 Service Unavailable");
+    },
+    async postStateJson() {
+      return null;
+    },
+    async postMarketJson(path) {
+      if (path === "/market/rpc/accounts") return null;
+      if (path === "/market/rpc/statuses") return null;
+      if (path === "/market/rpc/simulate") return null;
+      return null;
+    },
+    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+      rpcLog.push({ method, params });
+      switch (method) {
+        case "getBalance":
+          return { context: { slot: 360_600_000 }, value: 123_000 } as T;
+        case "getAccountInfo":
+          return { context: { slot: 360_600_000 }, value: null } as T;
+        case "getMultipleAccounts":
+          return { context: { slot: 360_600_000 }, value: [null] } as T;
+        case "getTokenAccountsByOwner":
+          return { context: { slot: 360_600_000 }, value: [] } as T;
+        case "getSignatureStatuses":
+          return { context: { slot: 360_600_000 }, value: [null] } as T;
+        case "getSignaturesForAddress":
+          return [] as T;
+        case "getBlock":
+          return { parentSlot: 360_599_999, blockhash: BLOCKHASH_A, transactions: [] } as T;
+        case "getTransaction":
+          return { slot: 360_599_999, meta: { err: null, fee: 5_000 } } as T;
+        case "simulateTransaction":
+          return { context: { slot: 360_600_000 }, value: { err: null, logs: [] } } as T;
+        default:
+          throw new Error(`Unexpected ${method}`);
+      }
+    },
+  });
+
+  const dispatcher = createBloodRpcDispatcher(deps);
+  const env = parseRpcEnvelope([
+    { jsonrpc: "2.0", id: 1, method: "getBalance", params: [WALLET_A] },
+    { jsonrpc: "2.0", id: 2, method: "getAccountInfo", params: [WALLET_B] },
+    { jsonrpc: "2.0", id: 3, method: "getMultipleAccounts", params: [[WALLET_C]] },
+    { jsonrpc: "2.0", id: 4, method: "getTokenAccountsByOwner", params: [WALLET_A, { programId: TOKEN_PROGRAM_ID }] },
+    { jsonrpc: "2.0", id: 5, method: "getSignatureStatuses", params: [[SIG_A]] },
+    { jsonrpc: "2.0", id: 6, method: "getSignaturesForAddress", params: [WALLET_A, { limit: 5 }] },
+    { jsonrpc: "2.0", id: 7, method: "getBlock", params: [360_600_000] },
+    { jsonrpc: "2.0", id: 8, method: "getTransaction", params: [SIG_A] },
+    { jsonrpc: "2.0", id: 9, method: "simulateTransaction", params: [buildUnsignedV0TxBase64()] },
+  ]);
+
+  const out = await dispatcher.dispatchEnvelope(env);
+  assert.equal(out.source, "rpc-fallback");
+  assert.equal(out.rpcCalls, 9);
+  assert.equal(rpcLog.length, 9);
+  for (const item of out.body as ({ result: unknown } | { error: unknown })[]) {
+    assert.ok("result" in item);
+  }
 });

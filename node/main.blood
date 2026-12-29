@@ -130,7 +130,8 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     let courier = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
     defer std.sys.Net.close_quiet(move courier)
     std.sys.Net.set_nonblocking(courier, true)?
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(web_host, web_port)?, std.sys.ListenOptions { backlog: LISTEN_BACKLOG })?
+    let web_addr = std.sys.SocketAddr.parse_ip(web_host, web_port)?
+    let listener = std.sys.Net.listen(web_addr, std.sys.ListenOptions { backlog: LISTEN_BACKLOG })?
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
 
@@ -160,6 +161,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
     std.sys.Poll.register_fd(mut poll, courier.borrow(), std.sys.Token { raw: COURIER }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let desk = Desk.new()
+    desk.loopback_listener = is_loopback_addr(web_addr)
     let pages = Pages { live: render_live(mut c, l, start), nodes: render_nodes(c, start), coins: render_coins(l.coins, start) }
     let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let inbox = std.bytes.Bytes.with_capacity(2048)
@@ -233,6 +235,7 @@ priv fn run() needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std
         l.courier.tick(c.roster, watch.now())
         deliver(courier, mut l.courier.outbox)
         desk.tell(mut l.pipe, mut poll)
+        desk.tell_tap(mut l.tap, mut poll)
         if !desk.ws_clients.is_empty() { desk.notify_blocks(mut l, mut poll) }
     }
 }

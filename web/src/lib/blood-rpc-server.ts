@@ -14,7 +14,7 @@ import {
   toFeesOracleResponse,
 } from "./blood-rpc";
 import { giveToNode, seenByNode } from "./courier";
-import { postMarket, readMarket, readNode } from "./node";
+import { postMarket, postState, readMarket, readNode, readState } from "./node";
 import { rpc } from "./rpc";
 
 // Server-only Blood RPC runtime wiring Blood Node HTTP + QUIC courier, Blood SVM zero-RPC endpoints,
@@ -83,6 +83,12 @@ const dispatcher = createBloodRpcDispatcher({
   },
   async postMarketJson(path: string, body: string | Uint8Array, timeoutMs?: number) {
     return parseJsonSafe(await postMarket(path, body, timeoutMs));
+  },
+  async readStateJson(path: string, seconds = 0, timeoutMs?: number) {
+    return parseJsonSafe(await readState(path, seconds, timeoutMs));
+  },
+  async postStateJson(path: string, body: string | Uint8Array, timeoutMs?: number) {
+    return parseJsonSafe(await postState(path, body, timeoutMs));
   },
   readAbout: aboutOf,
   rpcCall: rpc,

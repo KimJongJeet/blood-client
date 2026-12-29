@@ -1,0 +1,403 @@
+namespace bloodclient
+
+/// Decoded `BTAP` v1 frame for strict wire-format verification.
+priv struct DecodedTapFrame {
+    version: u8
+    slot: u64
+    parent_slot: u64
+    block_time: i64
+    blockhash: [u8; 32]
+    txs: Vec<Vec<u8>>
+}
+
+/// Decodes one `BTAP` v1 binary frame from `frame` and checks every envelope bound.
+priv fn decode_tap_frame(frame: [u8]) -> DecodedTapFrame {
+    assert frame.len() >= TAP_HEADER_LEN + TAP_FIXED_PAYLOAD_LEN
+    assert frame[0..4].eq(b"BTAP")
+    let frame_len = std.bytes.load_u32_le(frame, 4).to_u64()
+    assert frame_len == frame.len() - TAP_HEADER_LEN
+    let r = std.bytes.Reader.new(frame[TAP_HEADER_LEN..frame.len()])
+    let version = r.u8() ?? 0
+    let slot = r.u64_le() ?? 0
+    let parent_slot = r.u64_le() ?? 0
+    let block_time = r.i64_le() ?? 0
+    let hash_slice = r.take(32) ?? b""
+    let blockhash: [u8; 32] = [0; 32]
+    for i in 0..32 { blockhash[i] = hash_slice[i] }
+    let tx_count = r.u32_le() ?? 0
+    let txs: Vec<Vec<u8>> = []
+    for _ in 0..tx_count.to_u64() {
+        let tx_len = r.u32_le() ?? 0
+        let raw = r.take(tx_len.to_u64()) ?? b""
+        assert raw.len() == tx_len.to_u64()
+        txs.push(raw.to_vec())
+    }
+    assert r.remaining() == 0
+    DecodedTapFrame { version, slot, parent_slot, block_time, blockhash, txs: move txs }
+}
+
+/// Drains all currently readable bytes from a non-blocking test socket (up to `max_bytes`).
+priv fn recv_tap_available(fd: std.os.Fd, max_bytes: u64) -> Vec<u8> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let _ = try {
+        while buf.len() < max_bytes {
+            let chunk = std.num.min(65_536, max_bytes - buf.len())
+            let n = std.sys.Net.recv_upto(fd, mut buf, chunk)?
+            if n == 0 { break }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    buf.into_vec()
+}
+
+test "GET /tap enforces X-Send-Key auth when SEND_KEY is set and loopback-only when empty" {
+    let word = std.bytes.of_str(WORD)
+    let right = "X-Send-Key: $WORD\r\n"
+
+    // Route matching.
+    assert is_tap_request(b"GET /tap HTTP/1.1\r\n\r\n")
+    assert is_tap_request(b"GET /tap?client=state HTTP/1.1\r\n\r\n")
+    assert !is_tap_request(b"GET /tap2 HTTP/1.1\r\n\r\n")
+    assert !is_tap_request(b"GET /tap/extra HTTP/1.1\r\n\r\n")
+    assert !is_tap_request(b"POST /tap HTTP/1.1\r\n\r\n")
+
+    // Loopback address classification.
+    assert is_loopback_addr(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), 4790))
+    assert is_loopback_addr(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 1, 2, 3]), 4790))
+    assert is_loopback_addr(std.sys.SocketAddr.localhost_v6(4790))
+    assert !is_loopback_addr(std.sys.SocketAddr.unspecified(4790))
+    assert !is_loopback_addr(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([10, 0, 0, 1]), 4790))
+
+    // When SEND_KEY is configured, missing or mismatched X-Send-Key is rejected even on loopback.
+    assert !tap_authorized(b"GET /tap HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n", word, true)
+    assert !tap_authorized(b"GET /tap HTTP/1.1\r\nX-Send-Key: \r\n\r\n", word, true)
+    assert !tap_authorized(std.bytes.of_str("GET /tap HTTP/1.1\r\nX-Send-Key: ${WORD}x\r\n\r\n"), word, true)
+    assert !tap_authorized(std.bytes.of_str("GET /tap HTTP/1.1\r\nX-Send-Key: wrong\r\n\r\n"), word, true)
+    assert tap_authorized(std.bytes.of_str("GET /tap HTTP/1.1\r\n${right}\r\n"), word, true)
+    assert tap_authorized(std.bytes.of_str("GET /tap HTTP/1.1\r\nx-send-key:   $WORD  \r\n\r\n"), word, false)
+
+    // When SEND_KEY is empty (local dev), allow direct loopback without forwarding headers.
+    assert tap_authorized(b"GET /tap HTTP/1.1\r\n\r\n", b"", true)
+    assert tap_authorized(b"GET /tap HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n", b"", true)
+    assert tap_authorized(b"GET /tap HTTP/1.1\r\nHost: localhost:4790\r\n\r\n", b"", true)
+    assert tap_authorized(b"GET /tap HTTP/1.1\r\nHost: [::1]:4790\r\n\r\n", b"", true)
+    assert !tap_authorized(b"GET /tap HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n", b"", false)
+    assert !tap_authorized(b"GET /tap HTTP/1.1\r\nHost: 127.0.0.1:4790\r\nX-Forwarded-For: 203.0.113.9\r\n\r\n", b"", true)
+    assert !tap_authorized(b"GET /tap HTTP/1.1\r\nHost: 127.0.0.1:4790\r\nForwarded: for=203.0.113.9\r\n\r\n", b"", true)
+    assert !tap_authorized(b"GET /tap HTTP/1.1\r\nHost: evil.example:4790\r\n\r\n", b"", true)
+    assert !tap_authorized(b"GET /tap HTTP/1.1\r\nHost: localhost.evil.example\r\n\r\n", b"", true)
+
+    // Direct answer() returns 403 on unauthorized GET /tap, 200 handshake on authorized, and 405 on POST /tap.
+    let pages = Pages { live: [], nodes: [], coins: [] }
+    let l = Ledger.new(1, 50093, courier())
+    assert answer(b"GET /tap HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", pages, mut l, after(0)).into_str()?.starts_with("HTTP/1.1 403 ")
+    assert answer(b"GET /tap HTTP/1.1\r\nX-Send-Key: nope\r\n\r\n", pages, mut l, after(0)).into_str()?.starts_with("HTTP/1.1 403 ")
+    assert answer(std.bytes.of_str("GET /tap HTTP/1.1\r\n${right}\r\n"), pages, mut l, after(0)).into_str()? == TAP_HANDSHAKE
+    assert answer(b"POST /tap HTTP/1.1\r\n\r\n", pages, mut l, after(0)).into_str()?.starts_with("HTTP/1.1 405 ")
+}
+
+test "BTAP v1 binary frame encodes exact header, metadata, block_time, blockhash, and raw txs" {
+    let me = identity(1)
+    let start = genesis(1000)
+    let made_ms: u64 = 1_766_730_123_456
+    let one = make(me, 1002, start, made_ms, 2)
+    let x = read_made(one, me, start)
+
+    // Block time helper prefers block footer made_ms and falls back to node clock when unavailable.
+    assert tap_block_time(made_ms, 1_700_000_000_000) == 1_766_730_123
+    assert tap_block_time(0, 1_766_730_999_500) == 1_766_730_999
+    assert tap_block_time(0, 0) == 0
+
+    let frame = tap_block_frame(x, 1002, 1000, tap_block_time(x.made_ms, 0))
+    let raw = frame.view_of()
+    // Verify exact byte offsets of the BTAP v1 envelope and payload.
+    assert raw[0] == 0x42 && raw[1] == 0x54 && raw[2] == 0x41 && raw[3] == 0x50
+    assert std.bytes.load_u32_le(raw, 4).to_u64() == raw.len() - 8
+    assert raw[8] == 1
+    assert std.bytes.load_u64_le(raw, 9) == 1002
+    assert std.bytes.load_u64_le(raw, 17) == 1000
+    assert std.bytes.load_i64_le(raw, 25) == 1_766_730_123
+    assert raw[33..65].eq(one.last)
+    assert std.bytes.load_u32_le(raw, 65) == 2
+
+    let dec = decode_tap_frame(raw)
+    assert dec.version == TAP_VERSION
+    assert dec.slot == 1002 && dec.parent_slot == 1000 && dec.block_time == 1_766_730_123
+    assert dec.blockhash == one.last
+    assert dec.txs.len() == 2
+    for n in 0..2 {
+        assert dec.txs[n].view_of().eq(payment(me, me, 100_200 + n).view_of())
+    }
+
+    // Empty reading emits 0 transactions, 32 zero blockhash bytes, parent_slot=0, and exact signed block_time.
+    for bt in [0i64, -1i64, -123_456_789i64, std.i64.MIN, std.i64.MAX] {
+        let empty = tap_block_frame(Reading.empty(), 42, 0, bt)
+        assert empty.len() == TAP_HEADER_LEN + TAP_FIXED_PAYLOAD_LEN
+        let ed = decode_tap_frame(empty.view_of())
+        assert ed.version == 1 && ed.slot == 42 && ed.parent_slot == 0 && ed.block_time == bt
+        assert ed.blockhash == [0u8; 32] && ed.txs.is_empty()
+    }
+}
+
+test "every transaction of a real mainnet block encodes cleanly in BTAP v1" {
+    provide { std.sys.Host } {
+        let x = real_block(1)?.read(.None)?
+        let frame = tap_block_frame(x, 300_000_001, 300_000_000, 1_766_730_500)
+        let dec = decode_tap_frame(frame.view_of())
+        assert dec.version == 1 && dec.slot == 300_000_001 && dec.parent_slot == 300_000_000 && dec.block_time == 1_766_730_500
+        assert dec.blockhash == x.last
+        assert dec.txs.len() == x.transactions && dec.txs.len() == 247
+        for raw in dec.txs {
+            let r = std.bytes.Reader.new(raw)
+            let signed: Vec<Signed> = []
+            assert read_transaction(mut r, mut signed) is .Some(_) && r.remaining() == 0
+            for s in signed {
+                assert is_signed_by(key_of(raw[s.key..s.key + 32]), raw[s.from..s.to], raw[s.seal..s.seal + SIGNATURE])
+            }
+        }
+    }
+}
+
+test "Tap follows canonical 1-block confirmation and stays idle with zero clients" {
+    let me = identity(1)
+    let start = genesis(1000)
+    let one = make(me, 1002, start, 1_766_730_001_000, 2)
+    let two = make(me, 1003, one, 1_766_730_002_000, 1)
+    let beside = make(me, 1004, one, 1_766_730_003_000, 1)
+
+    let t = Tap.new()
+    // Zero clients -> no work, nothing held or queued.
+    t.read(read_made(one, me, start), 1002, 1000, 1_766_730_001)
+    assert t.held is .None && t.ready.is_empty() && t.told == 0
+
+    // With 1 active client, slot 1002 is held until slot 1003 builds on it.
+    t.sync_clients(1)
+    t.read(read_made(one, me, start), 1002, 1000, 1_766_730_001)
+    assert t.ready.is_empty() && t.told == 0
+    t.read(read_made(two, me, one), 1003, 1002, 1_766_730_002)
+    assert t.ready.len() == 1 && t.told == 1 && t.dropped == 0
+    let d1 = decode_tap_frame(t.ready[0].view_of())
+    assert d1.slot == 1002 && d1.parent_slot == 1000 && d1.block_time == 1_766_730_001 && d1.txs.len() == 2
+
+    // Slot 1004 builds on 1002 (orphaning 1003) -> 1003 is dropped, not emitted.
+    t.read(read_made(beside, me, one), 1004, 1002, 1_766_730_003)
+    assert t.ready.len() == 1 && t.told == 1 && t.dropped == 1
+
+    // Dropping the last client clears held and ready buffers immediately.
+    t.sync_clients(0)
+    assert t.held is .None && t.ready.is_empty()
+}
+
+test "TapClient enforces bounded 64 MB outbox cap strictly" {
+    assert TAP_CLIENTS_MAX == 4 && TAP_WAITING_MAX == 64_000_000
+    let c = TapClient.new()
+    assert !c.is_full() && c.waiting == TAP_HANDSHAKE.len() && c.queue.len() == 1
+
+    // Push right up to TAP_WAITING_MAX succeeds; 1 byte past TAP_WAITING_MAX is rejected cleanly.
+    c.waiting = TAP_WAITING_MAX - 10
+    assert c.push(std.bytes.Bytes.from_vec(Vec.filled(10, 0x11u8)))
+    assert c.waiting == TAP_WAITING_MAX && !c.is_full() && c.told == 1
+    assert !c.push(std.bytes.Bytes.from_vec(Vec.filled(1, 0x22u8)))
+    assert c.waiting == TAP_WAITING_MAX && c.told == 1
+}
+
+test "Desk serves GET /tap with auth, streams BTAP frames alongside Pipe, and isolates slow or closed tap clients" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(1, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+        let right = "X-Send-Key: $WORD\r\n"
+
+        // Unauthorized GET /tap (missing or wrong key) returns 403 Forbidden and adds 0 tap clients.
+        let r403_missing = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, b"GET /tap HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r403_missing.view_of().starts_with(b"HTTP/1.1 403 ") && desk.tap_clients.is_empty() && l.tap.clients == 0
+        let r403_wrong = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, b"GET /tap HTTP/1.1\r\nX-Send-Key: invalid\r\n\r\n")?
+        assert r403_wrong.view_of().starts_with(b"HTTP/1.1 403 ") && desk.tap_clients.is_empty() && l.tap.clients == 0
+
+        // Connect primary /pipe peer (svm).
+        let pipe_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move pipe_peer)
+        desk.welcome(listener, mut poll, after(100))
+        let pipe_fd = pending_caller_fd(desk)
+        std.sys.Net.send(pipe_peer, std.bytes.of_str("GET /pipe HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(pipe_peer, true)?
+        desk.serve(mut poll, pipe_fd.to_u64() + FIRST_CALLER, pages, mut l, after(110))
+        assert desk.pipe == pipe_fd && l.pipe.open
+        desk.tell(mut l.pipe, mut poll)
+        assert recv_available(pipe_peer).view_of().eq(b"HTTP/1.1 200 OK\r\n\r\n")
+
+        // Connect two authorized /tap readers (tap1 = healthy, tap2 = will overflow).
+        let tap1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move tap1)
+        desk.welcome(listener, mut poll, after(120))
+        let tap1_fd = pending_caller_fd(desk)
+        std.sys.Net.send(tap1, std.bytes.of_str("GET /tap HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(tap1, true)?
+        desk.serve(mut poll, tap1_fd.to_u64() + FIRST_CALLER, pages, mut l, after(130))
+        assert desk.tap_clients.len() == 1 && l.tap.clients == 1
+        assert recv_available(tap1).view_of().eq(std.bytes.of_str(TAP_HANDSHAKE))
+
+        let tap2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move tap2)
+        desk.welcome(listener, mut poll, after(140))
+        let tap2_fd = pending_caller_fd(desk)
+        std.sys.Net.send(tap2, std.bytes.of_str("GET /tap?reader=slow HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(tap2, true)?
+        desk.serve(mut poll, tap2_fd.to_u64() + FIRST_CALLER, pages, mut l, after(150))
+        assert desk.tap_clients.len() == 2 && l.tap.clients == 2
+        assert recv_available(tap2).view_of().eq(std.bytes.of_str(TAP_HANDSHAKE))
+
+        // Connect tap3 and tap4 up to TAP_CLIENTS_MAX (4), then verify a 5th tap reader gets 503.
+        let tap3 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move tap3)
+        desk.welcome(listener, mut poll, after(160))
+        let tap3_fd = pending_caller_fd(desk)
+        std.sys.Net.send(tap3, std.bytes.of_str("GET /tap HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(tap3, true)?
+        desk.serve(mut poll, tap3_fd.to_u64() + FIRST_CALLER, pages, mut l, after(165))
+        let _ = recv_available(tap3)
+
+        let tap4 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move tap4)
+        desk.welcome(listener, mut poll, after(170))
+        let tap4_fd = pending_caller_fd(desk)
+        std.sys.Net.send(tap4, std.bytes.of_str("GET /tap HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(tap4, true)?
+        desk.serve(mut poll, tap4_fd.to_u64() + FIRST_CALLER, pages, mut l, after(175))
+        let _ = recv_available(tap4)
+        assert desk.tap_clients.len() == TAP_CLIENTS_MAX && l.tap.clients == TAP_CLIENTS_MAX
+
+        let r503_tap = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, std.bytes.of_str("GET /tap HTTP/1.1\r\n${right}\r\n"))?
+        assert r503_tap.view_of().starts_with(b"HTTP/1.1 503 ")
+
+        // /live remains backward-compatible and reports tap_clients.
+        let c = client()
+        let live_json = std.json.Cursor.new(render_live(mut c, l, after(180)))
+        assert live_json.field("tap_clients")?.as_u64()? == 4 && live_json.field("nodes")?.as_u64()? == 0
+
+        // Close tap3 and tap4 cleanly from peer side -> Desk.serve removes them via EOF without affecting pipe or tap1/tap2.
+        std.sys.Net.shutdown_write(tap3)?
+        desk.serve(mut poll, tap3_fd.to_u64() + FIRST_CALLER, pages, mut l, after(185))
+        std.sys.Net.shutdown_write(tap4)?
+        desk.serve(mut poll, tap4_fd.to_u64() + FIRST_CALLER, pages, mut l, after(186))
+        assert desk.tap_clients.len() == 2 && l.tap.clients == 2 && l.tap.evicted == 0
+
+        // Emit two blocks (slot 1002, then 1003 building on 1002 -> 1002 confirmed on both Pipe and Tap).
+        let me = identity(1)
+        let start = genesis(1000)
+        let b1 = make(me, 1002, start, 1_766_731_000_000, 2)
+        let b2 = make(me, 1003, b1, 1_766_731_001_000, 1)
+        let b3 = make(me, 1004, b2, 1_766_731_002_000, 1)
+
+        let r1 = read_made(b1, me, start)
+        let r2 = read_made(b2, me, b1)
+        let r3 = read_made(b3, me, b2)
+
+        l.pipe.read(r1, 1002, 1000, 5)
+        l.tap.read(r1, 1002, 1000, tap_block_time(r1.made_ms, 0))
+        l.pipe.read(r2, 1003, 1002, 6)
+        l.tap.read(r2, 1003, 1002, tap_block_time(r2.made_ms, 0))
+        desk.tell(mut l.pipe, mut poll)
+        desk.tell_tap(mut l.tap, mut poll)
+
+        // Both Pipe and both Tap clients receive slot 1002 intact!
+        let pipe_bytes = recv_tap_available(pipe_peer, 65_536)
+        assert pipe_bytes.len() > 69 && pipe_bytes[4] == 1 && std.bytes.load_u64_le(pipe_bytes, 5) == 1002
+        for raw_tap in [recv_tap_available(tap1, 65_536), recv_tap_available(tap2, 65_536)] {
+            let dec = decode_tap_frame(raw_tap.view_of())
+            assert dec.version == 1 && dec.slot == 1002 && dec.parent_slot == 1000 && dec.block_time == 1_766_731_000
+            assert dec.blockhash == b1.last && dec.txs.len() == 2
+            for n in 0..2 { assert dec.txs[n].view_of().eq(payment(me, me, 100_200 + n).view_of()) }
+        }
+
+        // Simulate backpressure overflow on tap2 ONLY (set its waiting counter at TAP_WAITING_MAX).
+        if desk.tap_clients.remove(tap2_fd) is .Some(slow) {
+            slow.waiting = TAP_WAITING_MAX
+            desk.tap_clients.insert(tap2_fd, move slow)
+        }
+
+        // Emit block 1004 (confirming 1003): tap2 overflows and is evicted, while tap1 AND primary Pipe stay completely healthy!
+        l.pipe.read(r3, 1004, 1003, 7)
+        l.tap.read(r3, 1004, 1003, tap_block_time(r3.made_ms, 0))
+        desk.tell(mut l.pipe, mut poll)
+        desk.tell_tap(mut l.tap, mut poll)
+
+        assert l.tap.evicted == 1 && !desk.tap_clients.contains(tap2_fd)
+        assert desk.tap_clients.contains(tap1_fd) && desk.tap_clients.len() == 1 && l.tap.clients == 1
+        assert desk.pipe == pipe_fd && l.pipe.open && l.pipe.told == 2
+
+        let pipe_bytes2 = recv_tap_available(pipe_peer, 65_536)
+        assert pipe_bytes2.len() > 69 && pipe_bytes2[4] == 1 && std.bytes.load_u64_le(pipe_bytes2, 5) == 1003
+        let tap1_bytes2 = recv_tap_available(tap1, 65_536)
+        let dec2 = decode_tap_frame(tap1_bytes2.view_of())
+        assert dec2.slot == 1003 && dec2.parent_slot == 1002 && dec2.block_time == 1_766_731_001 && dec2.blockhash == b2.last && dec2.txs.len() == 1
+
+        // Primary Pipe RPC query still works cleanly after tap eviction.
+        assert l.pipe.ask(b"/market/state") == .Some(1)
+        desk.tell(mut l.pipe, mut poll)
+        let ask_frame = recv_available(pipe_peer)
+        assert ask_frame[4] == 2 && ask_frame[13..ask_frame.len()].eq(b"/market/state")
+    }
+}
+
+test "Desk allows local dev GET /tap when SEND_KEY is empty on loopback and blocks non-loopback listener" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let pages = Pages { live: [], nodes: [], coins: [] }
+
+        // Local dev loopback listener with empty SEND_KEY allows direct loopback GET /tap.
+        let desk_local = Desk.new()
+        let l_local = Ledger.new(1, 50093, no_courier())
+        let peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        desk_local.welcome(listener, mut poll, after(100))
+        let fd = pending_caller_fd(desk_local)
+        std.sys.Net.send(peer, b"GET /tap HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n")?
+        std.sys.Net.set_nonblocking(peer, true)?
+        desk_local.serve(mut poll, fd.to_u64() + FIRST_CALLER, pages, mut l_local, after(110))
+        assert desk_local.tap_clients.len() == 1 && l_local.tap.clients == 1
+        assert recv_available(peer).view_of().eq(std.bytes.of_str(TAP_HANDSHAKE))
+
+        // Non-loopback listener with empty SEND_KEY rejects GET /tap with 403 Forbidden.
+        let desk_pub = Desk.new()
+        desk_pub.loopback_listener = false
+        let l_pub = Ledger.new(1, 50093, no_courier())
+        let r403 = rpc_roundtrip_immediate(addr, listener, mut desk_pub, mut poll, pages, mut l_pub, b"GET /tap HTTP/1.1\r\nHost: 127.0.0.1:4790\r\n\r\n")?
+        assert r403.view_of().starts_with(b"HTTP/1.1 403 ") && desk_pub.tap_clients.is_empty() && l_pub.tap.clients == 0
+    }
+}
+
+test "Ledger.pass feeds BTAP frames to Tap independently of whether Pipe is open" {
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    let w = crowd(chain(1020, []))
+    // Primary Pipe remains closed, while 1 Tap reader is active.
+    l.tap.sync_clients(1)
+    assert !l.pipe.open && l.tap.clients == 1
+
+    let t = play_landing(mut l, mut c, mut w, 0)
+    play(mut l, mut c, mut w, t, 4500)
+
+    // Pipe received nothing (closed), while Tap received every confirmed block from Ledger.pass.
+    assert l.pipe.queue.is_empty() && l.pipe.told == 0
+    assert l.passed >= 2 && l.tap.told == l.passed - 1 && l.tap.ready.len() == l.tap.told
+    for i in 0..l.tap.ready.len() {
+        let dec = decode_tap_frame(l.tap.ready[i].view_of())
+        let past = l.past[i]
+        assert dec.version == 1 && dec.slot == past.slot && dec.parent_slot == past.parent
+        assert dec.block_time == (past.made_ms / 1000).to_i64()
+        assert dec.txs.len() == past.transactions
+    }
+}
+

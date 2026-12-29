@@ -30,6 +30,10 @@ pub struct Desk {
     ws_clients: Map<i32, WsClient>
     ws_next_sub: u64
     ws_seen_blocks: u64
+    /// Connected read-only raw block `/tap` readers by descriptor.
+    tap_clients: Map<i32, TapClient>
+    /// Whether the HTTP listener is bound to a loopback address (used for empty-key local dev `/tap`).
+    loopback_listener: bool
 }
 
 pub fn Desk.new() -> Desk {
@@ -41,12 +45,14 @@ pub fn Desk.new() -> Desk {
         ws_clients: Map.new()
         ws_next_sub: 1
         ws_seen_blocks: 0
+        tap_clients: Map.new()
+        loopback_listener: true
     }
 }
 
-/// How a connection goes on: it stays, it is over, it becomes the pipe, or it upgrades to WebSocket.
+/// How a connection goes on: it stays, it is over, it becomes the pipe, it upgrades to WebSocket, or it becomes a raw block tap.
 @derive(Copy, Eq)
-priv enum Way { Stay, Over, Pipe, Ws }
+priv enum Way { Stay, Over, Pipe, Ws, Tap }
 
 pub const LISTENER: u64 = 1
 pub const GOSSIP: u64 = 2
@@ -66,6 +72,8 @@ priv const CALLER_NS: u64 = 30_000_000_000
 /// How much of what the program at the other end of the pipe says is read in one go, and how often in a row.
 priv const HEAR_SIZE: u64 = 524_288
 priv const HEAR_MOST: u64 = 32
+/// Maximum bytes flushed to one `/tap` reader per event-loop turn so gossip/repair/pipe never stall.
+priv const TAP_FLUSH_SLICE: u64 = 4_194_304
 
 /// The whole answer to `request`, headers included.
 pub fn answer(request: [u8], pages: Pages, mut l: Ledger, now: Now) -> std.bytes.Bytes {
@@ -95,6 +103,12 @@ pub fn answer(request: [u8], pages: Pages, mut l: Ledger, now: Now) -> std.bytes
         }
         return page("426 Upgrade Required", b"{\"error\":\"websocket upgrade required\"}")
     }
+    if path.eq(b"/tap") {
+        if tap_authorized(request, l.courier.word, true) {
+            return tap_handshake_response()
+        }
+        return page("403 Forbidden", b"{\"error\":\"forbidden\"}")
+    }
     page("404 Not Found", b"{}")
 }
 
@@ -115,7 +129,7 @@ priv fn hand_in(request: [u8], mut c: Courier, now: Now) -> std.bytes.Bytes {
 }
 
 /// Whether a request comes from somebody who knows the word. If there is none, nobody does.
-priv fn knows_word(request: [u8], word: [u8]) -> bool {
+fn knows_word(request: [u8], word: [u8]) -> bool {
     let (from, to) = header(request[0..std.bytes.find(request, 0, request.len(), b"\r\n\r\n")], b"x-send-key") ?? (0, 0)
     !word.is_empty() && std.crypto.ct_eq(request[from..to], word)
 }
@@ -218,9 +232,15 @@ pub fn Desk.serve(mut d: Desk, mut poll: std.sys.Poller, token: u64, pages: Page
     let fd = (token - FIRST_CALLER).to_i32()
     if fd == d.pipe { d.hear(mut poll, mut l.pipe); return }
     if d.ws_clients.contains(fd) { d.serve_ws(fd, mut poll, mut l.courier, now); return }
+    if d.tap_clients.contains(fd) { d.serve_tap(fd, mut poll, mut l.tap); return }
     let .Some(caller) = d.callers.remove(fd) else { return }
     let ws_full = d.ws_clients.len() >= WS_MAX
-    let way: Way = if caller.outbox.is_empty() { take_in(fd, mut caller, pages, mut l, ws_full, now) } else { .Stay }
+    let tap_full = d.tap_clients.len() >= TAP_CLIENTS_MAX
+    let way: Way = if caller.outbox.is_empty() {
+        take_in(fd, mut caller, pages, mut l, ws_full, tap_full, d.loopback_listener, now)
+    } else {
+        .Stay
+    }
     if way == .Pipe {
         d.hang_up(mut poll, mut l.pipe)
         d.pipe = fd
@@ -229,6 +249,10 @@ pub fn Desk.serve(mut d: Desk, mut poll: std.sys.Poller, token: u64, pages: Page
     }
     if way == .Ws {
         d.upgrade_ws(fd, move caller, mut poll, mut l.courier, now)
+        return
+    }
+    if way == .Tap {
+        d.start_tap(fd, mut poll, mut l.tap)
         return
     }
     if way == .Stay && !caller.outbox.is_empty() { way = send_out(fd, mut caller, mut poll) }
@@ -248,7 +272,7 @@ priv fn Desk.settle(mut d: Desk, fd: i32, move caller: Caller, way: Way, mut pol
 }
 
 /// Reads what a caller wants, and answers or passes it on once it is all there.
-priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_full: bool, now: Now) -> Way needs { std.sys.Net } {
+priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_full: bool, tap_full: bool, loopback_listener: bool, now: Now) -> Way needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     let size = request_size(caller.inbox, l.courier.word) ?? std.u64.MAX
     let read_ok = try {
@@ -271,6 +295,16 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
         let request = caller.inbox.view_range(0, size)
         if request.starts_with(b"GET /pipe ") && knows_word(request, l.courier.word) {
             .Pipe
+        } else if is_tap_request(request) {
+            if !tap_authorized(request, l.courier.word, loopback_listener) {
+                caller.outbox = page("403 Forbidden", b"{\"error\":\"forbidden\"}")
+                .Stay
+            } else if tap_full {
+                caller.outbox = page("503 Service Unavailable", b"{\"error\":\"too many tap clients\"}")
+                .Stay
+            } else {
+                .Tap
+            }
         } else if parse_ws_upgrade(request) is .Some(_) {
             if ws_full {
                 caller.outbox = page("503 Service Unavailable", b"{}")
@@ -403,6 +437,145 @@ priv fn Desk.hang_up(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe) needs {
     d.pipe = -1
     d.heard.clear()
     n.stop()
+}
+
+/// Promotes an authorized `GET /tap` connection into a non-blocking read-only raw block tap reader.
+priv fn Desk.start_tap(mut d: Desk, fd: i32, mut poll: std.sys.Poller, mut tap: Tap) needs { std.sys.Net, std.sys.Poll } {
+    let client = TapClient.new()
+    if !flush_tap(fd, mut client, mut poll) {
+        tap.evicted += 1
+        close_tap_fd(fd, mut poll)
+        tap.sync_clients(d.tap_clients.len())
+        return
+    }
+    d.tap_clients.insert(fd, move client)
+    tap.sync_clients(d.tap_clients.len())
+}
+
+/// Handles poll events on a connected `/tap` reader: detects peer close/errors and drains queued frames.
+priv fn Desk.serve_tap(mut d: Desk, fd: i32, mut poll: std.sys.Poller, mut tap: Tap) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(client) = d.tap_clients.remove(fd) else { return }
+    let f = std.os.from_raw(fd)
+    let discard = std.bytes.Bytes.new()
+    let alive = try {
+        for _ in 0..4 {
+            discard.clear()
+            let got = std.sys.Net.recv_upto(f, mut discard, 4096)?
+            if got == 0 { fail std.sys.io(.Invalid, "tap eof") }
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind == .WouldBlock,
+    }
+    let _ = std.os.into_raw(move f)
+    if !alive {
+        close_tap_fd(fd, mut poll)
+        tap.sync_clients(d.tap_clients.len())
+        return
+    }
+    let write_ok = flush_tap(fd, mut client, mut poll)
+    if !write_ok || client.is_full() {
+        tap.evicted += 1
+        close_tap_fd(fd, mut poll)
+        tap.sync_clients(d.tap_clients.len())
+        return
+    }
+    d.tap_clients.insert(fd, move client)
+    tap.sync_clients(d.tap_clients.len())
+}
+
+/// Fans out confirmed `BTAP` frames to all connected `/tap` readers and flushes them non-blockingly.
+/// Any reader whose bounded 64 MB outbox overflows or whose socket errors is cleanly disconnected
+/// without affecting `bloodclient` or `svm`'s primary `/pipe`.
+pub fn Desk.tell_tap(mut d: Desk, mut tap: Tap, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let frames = std.mem.take(mut tap.ready)
+    if d.tap_clients.is_empty() {
+        tap.sync_clients(0)
+        return
+    }
+    let fds = d.tap_clients.keys()
+    if fds.len() == 1 {
+        let fd = fds[0]
+        if d.tap_clients.remove(fd) is .Some(client) {
+            let ok = for frame in move frames {
+                if !client.push(move frame) { break false }
+            } else { true }
+            if ok { ok = flush_tap(fd, mut client, mut poll) }
+            if ok && !client.is_full() {
+                d.tap_clients.insert(fd, move client)
+            } else {
+                tap.evicted += 1
+                close_tap_fd(fd, mut poll)
+            }
+        }
+    } else {
+        for fd in fds {
+            let .Some(client) = d.tap_clients.remove(fd) else { continue }
+            let ok = for frame in frames {
+                if !client.push(std.bytes.Bytes.from_vec(frame.view_of().to_vec())) { break false }
+            } else { true }
+            if ok { ok = flush_tap(fd, mut client, mut poll) }
+            if ok && !client.is_full() {
+                d.tap_clients.insert(fd, move client)
+            } else {
+                tap.evicted += 1
+                close_tap_fd(fd, mut poll)
+            }
+        }
+    }
+    tap.sync_clients(d.tap_clients.len())
+}
+
+/// Flushes queued tap frames non-blockingly (up to `TAP_FLUSH_SLICE` bytes per turn)
+/// and keeps poll `Writable` interest synchronized.
+priv fn flush_tap(fd: i32, mut client: TapClient, mut poll: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !client.queue.is_empty() {
+        let f = std.os.from_raw(fd)
+        let budget = TAP_FLUSH_SLICE
+        let ok = try {
+            while !client.queue.is_empty() && budget > 0 {
+                while client.sent < client.queue[0].len() && budget > 0 {
+                    let n = std.sys.Net.send_from(f, client.queue[0], client.sent)?
+                    if n == 0 { fail std.sys.io(.Invalid, "tap zero write") }
+                    client.sent += n
+                    client.waiting -= std.num.min(client.waiting, n)
+                    budget -= std.num.min(budget, n)
+                }
+                if client.sent >= client.queue[0].len() {
+                    client.sent = 0
+                    let _ = client.queue.try_remove(0)
+                }
+            }
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => kind == .WouldBlock,
+        }
+        let _ = std.os.into_raw(move f)
+        if !ok { return false }
+    }
+    let need_write = !client.queue.is_empty()
+    if need_write != client.want_write {
+        let token = std.sys.Token { raw: fd.to_u64() + FIRST_CALLER }
+        let interest = if need_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let modified = try {
+            std.sys.Poll.modify(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !modified { return false }
+        client.want_write = need_write
+    }
+    true
+}
+
+priv fn close_tap_fd(fd: i32, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_raw(fd)
 }
 
 /// Upgrades an HTTP caller to an RFC 6455 WebSocket client.

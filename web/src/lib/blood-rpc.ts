@@ -87,6 +87,7 @@ export type BloodRpcMethod = (typeof BLOOD_RPC_METHODS)[number];
 export type BloodSource =
   | "blood-node"
   | "blood-svm"
+  | "blood-state"
   | "blood-quic"
   | "blood-hybrid-cache"
   | "rpc-fallback"
@@ -333,6 +334,69 @@ export interface SvmStatusBatchItem {
   slot: number;
   ok: boolean;
   err?: unknown;
+}
+
+export interface StateTokenEntry {
+  pubkey: string;
+  mint: string;
+  owner: string;
+  amount: string;
+  program: string;
+  slot: number;
+  lamports: number;
+  dataBase64: string;
+  decimals: number | null;
+}
+
+export interface StateTokensResponse {
+  slot: number;
+  complete: boolean;
+  tokens: StateTokenEntry[];
+}
+
+export interface StateStatusBatchItem {
+  signature: string;
+  found: true;
+  slot: number;
+  err: unknown;
+  confirmationStatus: "processed" | "confirmed" | "finalized";
+}
+
+export interface StateSignatureEntry {
+  signature: string;
+  slot: number;
+  err: unknown;
+  memo: string | null;
+  blockTime: number | null;
+  confirmationStatus: "processed" | "confirmed" | "finalized";
+}
+
+export interface StateSignaturesResponse {
+  slot: number;
+  complete: boolean;
+  indexedSince: number | null;
+  signatures: StateSignatureEntry[];
+}
+
+export interface StateTxResponse {
+  found: true;
+  slot: number;
+  blockTime: number | null;
+  fee: number;
+  err: unknown;
+  rawBase64: string;
+  signers: string[];
+  programs: string[];
+}
+
+export interface StateBlockResponse {
+  found: true;
+  slot: number;
+  blockhash: string;
+  parentSlot: number;
+  blockTime: number | null;
+  txCount: number;
+  signatures: string[];
 }
 
 export interface SeedAccountItem {
@@ -992,6 +1056,340 @@ export function parseSvmStatusesBatch(
     };
   });
   return { slot, statuses };
+}
+
+function normalizeConfirmationStatus(value: unknown): "processed" | "confirmed" | "finalized" {
+  if (value === "processed" || value === "finalized" || value === "confirmed") return value;
+  return "confirmed";
+}
+
+function asNullableInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  const n = Math.trunc(value);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+export function parseStateStatusesBatch(
+  raw: unknown,
+  expectedLength: number,
+): { slot: number; statuses: (StateStatusBatchItem | null)[] } | null {
+  if (!isPlainObject(raw) || !Array.isArray(raw.statuses) || raw.statuses.length !== expectedLength) {
+    return null;
+  }
+  const slot = asNonNegInt(raw.slot) ?? 0;
+  const statuses: (StateStatusBatchItem | null)[] = raw.statuses.map((item) => {
+    if (!isPlainObject(item) || item.found !== true) return null;
+    const itemSlot = asNonNegInt(item.slot);
+    if (itemSlot === null) return null;
+    const signature = isValidSignature(item.signature) ? item.signature : "";
+    return {
+      signature,
+      found: true,
+      slot: itemSlot,
+      err: item.err === undefined ? null : item.err,
+      confirmationStatus: normalizeConfirmationStatus(
+        item.confirmationStatus ?? item.confirmation_status,
+      ),
+    };
+  });
+  return { slot, statuses };
+}
+
+export function parseStateTokens(raw: unknown, expectedOwner?: string): StateTokensResponse | null {
+  if (!isPlainObject(raw) || typeof raw.complete !== "boolean" || !Array.isArray(raw.tokens)) {
+    return null;
+  }
+  const slot = asNonNegInt(raw.slot) ?? 0;
+  const tokens: StateTokenEntry[] = [];
+  for (const item of raw.tokens) {
+    if (!isPlainObject(item)) continue;
+    const pubkey = isValidAddress(item.pubkey) ? item.pubkey : null;
+    const mint = isValidAddress(item.mint) ? item.mint : null;
+    const owner = isValidAddress(item.owner) ? item.owner : expectedOwner ?? null;
+    if (!pubkey || !mint || !owner) continue;
+    const amount =
+      typeof item.amount === "string" && /^\d+$/.test(item.amount)
+        ? item.amount
+        : typeof item.amount === "number" && Number.isFinite(item.amount) && item.amount >= 0
+          ? Math.floor(item.amount).toString()
+          : "0";
+    const program = isValidAddress(item.program) ? item.program : TOKEN_PROGRAM_ID;
+    const itemSlot = asNonNegInt(item.slot) ?? slot;
+    const lamports = asNonNegInt(item.lamports) ?? SPL_TOKEN_ACCOUNT_RENT_LAMPORTS;
+    const dataBase64 = typeof item.dataBase64 === "string" ? item.dataBase64 : "";
+    const rawDecimals = asNonNegInt(item.decimals);
+    const decimals = rawDecimals !== null && rawDecimals <= 18 ? rawDecimals : null;
+    tokens.push({
+      pubkey,
+      mint,
+      owner,
+      amount,
+      program,
+      slot: itemSlot,
+      lamports,
+      dataBase64,
+      decimals,
+    });
+  }
+  return { slot, complete: raw.complete, tokens };
+}
+
+export function formatTokenUiAmountString(amountRaw: string, decimals: number): string {
+  const safeDecimals = Math.max(0, Math.min(18, Math.floor(decimals)));
+  if (!/^\d+$/.test(amountRaw)) return "0";
+  const normalized = amountRaw.replace(/^0+(?=\d)/, "");
+  if (safeDecimals === 0) return normalized;
+  if (normalized === "0") return "0";
+  const padded = normalized.padStart(safeDecimals + 1, "0");
+  const whole = padded.slice(0, padded.length - safeDecimals);
+  const frac = padded.slice(padded.length - safeDecimals).replace(/0+$/, "");
+  return frac.length > 0 ? `${whole}.${frac}` : whole;
+}
+
+export function formatStateTokenAccountsByOwner(
+  data: StateTokensResponse,
+  filter: { mint?: string; programId?: string },
+  encoding: "base64" | "jsonParsed" = "base64",
+  dataSlice?: { offset: number; length: number } | null,
+  mintDecimals?: ReadonlyMap<string, number>,
+) {
+  const filtered = data.tokens.filter((token) => {
+    if (filter.mint && token.mint !== filter.mint) return false;
+    if (filter.programId && token.program !== filter.programId) return false;
+    return true;
+  });
+
+  const value = filtered.map((token) => {
+    const rawBase64 = token.dataBase64 || encodeSplTokenAccountBase64(token.mint, token.owner, token.amount);
+    const rawBuf = Buffer.from(rawBase64, "base64");
+    const space = rawBuf.length || SPL_TOKEN_ACCOUNT_SPACE;
+    const lamports = token.lamports > 0 ? token.lamports : SPL_TOKEN_ACCOUNT_RENT_LAMPORTS;
+
+    if (encoding === "jsonParsed") {
+      const decimals = token.decimals ?? mintDecimals?.get(token.mint) ?? 0;
+      const uiAmountString = formatTokenUiAmountString(token.amount, decimals);
+      const uiAmount = Number(uiAmountString);
+
+      let state: "uninitialized" | "initialized" | "frozen" = "initialized";
+      let isNative = false;
+      let delegate: string | undefined;
+      let delegatedAmount: { amount: string; decimals: number; uiAmount: number; uiAmountString: string } | undefined;
+      let closeAuthority: string | undefined;
+
+      if (rawBuf.length >= SPL_TOKEN_ACCOUNT_SPACE) {
+        if (rawBuf[108] === 0) state = "uninitialized";
+        else if (rawBuf[108] === 2) state = "frozen";
+        if (rawBuf.readUInt32LE(109) === 1) isNative = true;
+        if (rawBuf.readUInt32LE(72) === 1) {
+          delegate = base58(rawBuf.subarray(76, 108));
+          const delRaw = rawBuf.readBigUInt64LE(121).toString();
+          const delUiStr = formatTokenUiAmountString(delRaw, decimals);
+          delegatedAmount = {
+            amount: delRaw,
+            decimals,
+            uiAmount: Number(delUiStr),
+            uiAmountString: delUiStr,
+          };
+        }
+        if (rawBuf.readUInt32LE(129) === 1) {
+          closeAuthority = base58(rawBuf.subarray(133, 165));
+        }
+      }
+
+      return {
+        pubkey: token.pubkey,
+        account: {
+          data: {
+            parsed: {
+              info: {
+                isNative,
+                mint: token.mint,
+                owner: token.owner,
+                state,
+                ...(delegate ? { delegate } : {}),
+                ...(delegatedAmount ? { delegatedAmount } : {}),
+                ...(closeAuthority ? { closeAuthority } : {}),
+                tokenAmount: {
+                  amount: token.amount,
+                  decimals,
+                  uiAmount: Number.isFinite(uiAmount) ? uiAmount : 0,
+                  uiAmountString,
+                },
+              },
+              type: "account",
+            },
+            program: token.program === TOKEN_2022_PROGRAM_ID ? "spl-token-2022" : "spl-token",
+            space,
+          },
+          executable: false,
+          lamports,
+          owner: token.program,
+          rentEpoch: 0,
+          space,
+        },
+      };
+    }
+
+    const finalBase64 = dataSlice
+      ? sliceAccountBase64(rawBase64, dataSlice.offset, dataSlice.length)
+      : rawBase64;
+    return {
+      pubkey: token.pubkey,
+      account: {
+        data: [finalBase64, "base64"] as [string, "base64"],
+        executable: false,
+        lamports,
+        owner: token.program,
+        rentEpoch: 0,
+        space,
+      },
+    };
+  });
+
+  return {
+    context: { slot: data.slot },
+    value,
+  };
+}
+
+export function parseStateSignatures(raw: unknown): StateSignaturesResponse | null {
+  if (!isPlainObject(raw) || !Array.isArray(raw.signatures)) return null;
+  const slot = asNonNegInt(raw.slot) ?? 0;
+  const complete = raw.complete === true;
+  const indexedSince = asNonNegInt(raw.indexedSince ?? raw.indexed_since);
+  const signatures: StateSignatureEntry[] = [];
+  for (const item of raw.signatures) {
+    if (!isPlainObject(item) || !isValidSignature(item.signature)) continue;
+    const itemSlot = asNonNegInt(item.slot);
+    if (itemSlot === null) continue;
+    signatures.push({
+      signature: item.signature,
+      slot: itemSlot,
+      err: item.err === undefined ? null : item.err,
+      memo: typeof item.memo === "string" ? item.memo : null,
+      blockTime: asNullableInt(item.blockTime ?? item.block_time),
+      confirmationStatus: normalizeConfirmationStatus(
+        item.confirmationStatus ?? item.confirmation_status,
+      ),
+    });
+  }
+  return { slot, complete, indexedSince, signatures };
+}
+
+export function parseStateTx(raw: unknown): StateTxResponse | null {
+  if (!isPlainObject(raw) || raw.found !== true) return null;
+  const slot = asNonNegInt(raw.slot);
+  if (slot === null) return null;
+  const blockTime = asNullableInt(raw.blockTime ?? raw.block_time);
+  const fee = asNonNegInt(raw.fee) ?? 5_000;
+  const err = raw.err === undefined ? null : raw.err;
+  const rawBase64 = typeof raw.rawBase64 === "string" ? raw.rawBase64 : "";
+  const signers = Array.isArray(raw.signers) ? raw.signers.filter(isValidAddress) : [];
+  const programs = Array.isArray(raw.programs) ? raw.programs.filter(isValidAddress) : [];
+  return { found: true, slot, blockTime, fee, err, rawBase64, signers, programs };
+}
+
+export function formatStateTxAsRpc(
+  sig: string,
+  tx: StateTxResponse,
+  encoding: "json" | "base64" | "base58" = "json",
+) {
+  const meta = {
+    err: tx.err,
+    fee: tx.fee,
+    preBalances: [] as number[],
+    postBalances: [] as number[],
+    preTokenBalances: [] as unknown[],
+    postTokenBalances: [] as unknown[],
+    logMessages: [] as string[],
+  };
+
+  if (encoding === "base64" && tx.rawBase64) {
+    return {
+      slot: tx.slot,
+      blockTime: tx.blockTime,
+      meta,
+      transaction: [tx.rawBase64, "base64"] as [string, "base64"],
+    };
+  }
+
+  if (encoding === "base58" && tx.rawBase64) {
+    const b58 = base58(Buffer.from(tx.rawBase64, "base64"));
+    return {
+      slot: tx.slot,
+      blockTime: tx.blockTime,
+      meta,
+      transaction: [b58, "base58"] as [string, "base58"],
+    };
+  }
+
+  let accountKeys: string[] = Array.from(new Set([...tx.signers, ...tx.programs]));
+  let recentBlockhash: string | undefined;
+  let version: "legacy" | number | undefined;
+  if (tx.rawBase64) {
+    try {
+      const parsed = VersionedTransaction.deserialize(Buffer.from(tx.rawBase64, "base64"));
+      version = parsed.version;
+      recentBlockhash = parsed.message.recentBlockhash;
+      const staticKeys = parsed.message.staticAccountKeys.map((k) => k.toBase58());
+      if (staticKeys.length > 0) accountKeys = staticKeys;
+    } catch {
+      // Keep signers + programs fallback when raw bytes are absent or unparseable.
+    }
+  }
+
+  return {
+    slot: tx.slot,
+    blockTime: tx.blockTime,
+    ...(version !== undefined ? { version } : {}),
+    meta,
+    transaction: {
+      signatures: [sig],
+      message: {
+        accountKeys,
+        ...(recentBlockhash ? { recentBlockhash } : {}),
+      },
+    },
+  };
+}
+
+export function parseStateBlock(raw: unknown): StateBlockResponse | null {
+  if (!isPlainObject(raw) || raw.found !== true) return null;
+  const slot = asNonNegInt(raw.slot);
+  if (slot === null) return null;
+  const blockhash = typeof raw.blockhash === "string" ? raw.blockhash : "";
+  const parentSlot = asNonNegInt(raw.parentSlot ?? raw.parent_slot) ?? Math.max(0, slot - 1);
+  const blockTime = asNullableInt(raw.blockTime ?? raw.block_time);
+  const signatures = Array.isArray(raw.signatures) ? raw.signatures.filter(isValidSignature) : [];
+  const txCount = asNonNegInt(raw.txCount ?? raw.tx_count) ?? signatures.length;
+  return { found: true, slot, blockhash, parentSlot, blockTime, txCount, signatures };
+}
+
+export function formatStateBlockAsRpc(
+  block: StateBlockResponse,
+  transactionDetails: "full" | "signatures" | "accounts" | "none" = "full",
+) {
+  const base = {
+    blockHeight: block.slot,
+    blockTime: block.blockTime,
+    blockhash: block.blockhash,
+    parentSlot: block.parentSlot,
+    previousBlockhash: "",
+  };
+  if (transactionDetails === "none") return base;
+  if (transactionDetails === "signatures") {
+    return { ...base, signatures: block.signatures };
+  }
+  return {
+    ...base,
+    transactions: block.signatures.map((sig) => ({
+      meta: { err: null, fee: 5_000 },
+      transaction: {
+        signatures: [sig],
+        message: { accountKeys: [] as string[] },
+      },
+    })),
+  };
 }
 
 export function parseSvmAccount(raw: unknown, fallbackSlot = 0): SvmAccountResponse | null {
@@ -2054,6 +2452,8 @@ export interface BloodRpcDeps {
   seenByNode(signature: string): Promise<Sent | null>;
   readMarketJson(path: string, seconds: number): Promise<unknown>;
   postMarketJson?: (path: string, body: string | Uint8Array, timeoutMs?: number) => Promise<unknown>;
+  readStateJson?: (path: string, seconds?: number, timeoutMs?: number) => Promise<unknown>;
+  postStateJson?: (path: string, body: string | Uint8Array, timeoutMs?: number) => Promise<unknown>;
   readAbout(mint: string, options?: { skipChainRpc?: boolean }): Promise<CoinAbout | null>;
   rpcCall<T>(method: string, ...params: unknown[]): Promise<T>;
   cache: HybridStateCache;
@@ -2128,10 +2528,46 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
   }
 
   function seedColdAccounts(slot: number, items: readonly SeedAccountItem[]): void {
-    if (!deps.postMarketJson || items.length === 0) return;
+    if (items.length === 0) return;
+    if (!deps.postMarketJson && !deps.postStateJson) return;
     const payload = encodeSeedBatch(slot, items);
     if (payload.byteLength <= 10) return;
-    void deps.postMarketJson("/market/rpc/seed", payload, 2_000).catch(() => {});
+    if (deps.postMarketJson) {
+      void deps.postMarketJson("/market/rpc/seed", payload, 2_000).catch(() => {});
+    }
+    if (deps.postStateJson) {
+      void deps.postStateJson("/state/seed", payload, 2_000).catch(() => {});
+    }
+  }
+
+  async function fetchStateAccountsBatch(
+    addresses: readonly string[],
+  ): Promise<{ slot: number; accounts: (SvmAccountResponse | null)[] } | null> {
+    if (addresses.length === 0) return { slot: 0, accounts: [] };
+    if (typeof deps.postStateJson === "function") {
+      const raw = await deps
+        .postStateJson("/state/accounts", addresses.join("\n"), 2_000)
+        .catch(() => null);
+      if (!isPlainObject(raw) || !Array.isArray(raw.accounts) || raw.accounts.length !== addresses.length) {
+        return null;
+      }
+      const batchSlot = asNonNegInt(raw.slot) ?? 0;
+      const accounts = (raw.accounts as unknown[]).map((item) => parseSvmAccount(item, batchSlot));
+      return { slot: batchSlot, accounts };
+    }
+    if (typeof deps.readStateJson === "function" && addresses.length <= 8) {
+      const accounts = await Promise.all(
+        addresses.map(async (addr) =>
+          parseSvmAccount(await deps.readStateJson!(`/state/account/${addr}`, 0, 2_000).catch(() => null)),
+        ),
+      );
+      let maxSlot = 0;
+      for (const acc of accounts) {
+        if (acc && acc.slot > maxSlot) maxSlot = acc.slot;
+      }
+      return { slot: maxSlot, accounts };
+    }
+    return null;
   }
 
   function stripConfigKey(args: readonly unknown[], cfgIdx: number, keyToStrip: string): unknown[] {
@@ -2559,7 +2995,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 9b. simulateTransaction (Blood SVM POST /market/rpc/simulate FIRST -> 0 RPC when sure, clean fallback to RPC)
+      // 9b. simulateTransaction (Blood SVM POST /market/rpc/simulate FIRST -> NVMe hydrate & 1 retry -> 0 RPC when sure, clean fallback to RPC)
       case "simulateTransaction": {
         if (typeof arr[0] !== "string" || arr[0].trim().length === 0) {
           return {
@@ -2596,9 +3032,58 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           const decoded = decodeTransactionBytes(arr[0], config);
           if (decoded.ok) {
             const path = wantInner ? "/market/rpc/simulate?inner=1" : "/market/rpc/simulate";
-            const svmSim = parseSvmSimulate(
+            let svmSim = parseSvmSimulate(
               await deps.postMarketJson!(path, decoded.wireBytes, 3_500).catch(() => null),
             );
+
+            // Level 3 NVMe cold-wallet hydration: if Blood SVM missed accounts, fetch them from Blood State NVMe
+            // (0 external RPC), seed them into Blood SVM via binary batch, and retry simulation ONCE.
+            if (
+              svmSim &&
+              !svmSim.sure &&
+              (typeof deps.postStateJson === "function" || typeof deps.readStateJson === "function")
+            ) {
+              const neededKeys = Array.from(new Set([...svmSim.missing, ...svmSim.stale]));
+              if (neededKeys.length > 0 && neededKeys.length <= 100) {
+                const stateBatch = await fetchStateAccountsBatch(neededKeys);
+                if (stateBatch && stateBatch.accounts.length === neededKeys.length) {
+                  const seedItems: SeedAccountItem[] = [];
+                  let allSure = true;
+                  for (let i = 0; i < neededKeys.length; i++) {
+                    const acc = stateBatch.accounts[i];
+                    if (!acc || !acc.known || !acc.sure || acc.stale) {
+                      allSure = false;
+                      break;
+                    }
+                    seedItems.push({
+                      address: neededKeys[i],
+                      account: acc.account ? toRpcAccountValue(acc.account) : null,
+                    });
+                  }
+                  if (allSure && seedItems.length === neededKeys.length) {
+                    const seedSlot =
+                      stateBatch.slot > 0
+                        ? stateBatch.slot
+                        : svmSim.slot > 0
+                          ? svmSim.slot
+                          : await currentLiveSlot();
+                    const seedPayload = encodeSeedBatch(seedSlot, seedItems);
+                    if (seedPayload.byteLength > 10) {
+                      const seedRes = await deps
+                        .postMarketJson!("/market/rpc/seed", seedPayload, 2_000)
+                        .catch(() => null);
+                      if (seedRes !== null && (!isPlainObject(seedRes) || seedRes.ok !== false)) {
+                        const retried = parseSvmSimulate(
+                          await deps.postMarketJson!(path, decoded.wireBytes, 3_500).catch(() => null),
+                        );
+                        if (retried) svmSim = retried;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
             if (svmSim && svmSim.sure) {
               return {
                 response: makeRpcResult(id, {
@@ -2633,7 +3118,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 10. getSignatureStatuses (Single batch POST /market/rpc/statuses FIRST -> 0 RPC, bounded courier check, single RPC fill)
+      // 10. getSignatureStatuses (Blood SVM POST /market/rpc/statuses -> Blood Node /sent -> Blood State NVMe POST /state/statuses -> single RPC fill)
       case "getSignatureStatuses": {
         const sigs = arr[0];
         if (!Array.isArray(sigs) || sigs.length === 0 || sigs.length > 256) {
@@ -2659,7 +3144,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         const config = isPlainObject(arr[1]) ? arr[1] : undefined;
 
         const results: unknown[] = new Array(sigs.length).fill(null);
-        const missingIndices: number[] = [];
+        let unresolvedAfterHot: number[] = [];
         const sources: BloodSource[] = [];
         let maxSlot = 0;
 
@@ -2705,11 +3190,11 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
                   sources.push("blood-node");
                   return;
                 }
-                missingIndices.push(idx);
+                unresolvedAfterHot.push(idx);
               }),
             );
           } else {
-            for (const idx of unresolvedIndices) missingIndices.push(idx);
+            unresolvedAfterHot = unresolvedIndices;
           }
         } else {
           await Promise.all(
@@ -2747,9 +3232,43 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
                 return;
               }
 
-              missingIndices.push(idx);
+              unresolvedAfterHot.push(idx);
             }),
           );
+        }
+
+        // Preserve deterministic ordering after parallel seenByNode checks.
+        unresolvedAfterHot.sort((a, b) => a - b);
+
+        // Tier 3: Blood State NVMe batch POST /state/statuses for any sigs not found in Blood SVM / Blood Node.
+        const missingIndices: number[] = [];
+        if (unresolvedAfterHot.length > 0 && typeof deps.postStateJson === "function") {
+          const checkSigs = unresolvedAfterHot.map((idx) => sigs[idx] as string);
+          const stateRaw = await deps
+            .postStateJson("/state/statuses", checkSigs.join("\n"), 2_000)
+            .catch(() => null);
+          const parsedState = parseStateStatusesBatch(stateRaw, unresolvedAfterHot.length);
+          if (parsedState && parsedState.slot > maxSlot) maxSlot = parsedState.slot;
+
+          for (let i = 0; i < unresolvedAfterHot.length; i++) {
+            const idx = unresolvedAfterHot[i];
+            const entry = parsedState?.statuses[i] ?? null;
+            if (entry) {
+              if (entry.slot > maxSlot) maxSlot = entry.slot;
+              results[idx] = {
+                slot: entry.slot,
+                confirmations: null,
+                err: entry.err,
+                status: entry.err === null ? { Ok: null } : { Err: entry.err },
+                confirmationStatus: entry.confirmationStatus,
+              };
+              sources.push("blood-state");
+            } else {
+              missingIndices.push(idx);
+            }
+          }
+        } else {
+          for (const idx of unresolvedAfterHot) missingIndices.push(idx);
         }
 
         let rpcCalls = 0;
@@ -2788,7 +3307,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         };
       }
 
-      // 10b. getSignaturesForAddress (validated passthrough to upstream RPC)
+      // 10b. getSignaturesForAddress (Blood State NVMe GET /state/signatures/:address when complete or contiguous tip satisfies limit, else RPC)
       case "getSignaturesForAddress": {
         const address = arr[0];
         if (!isValidAddress(address)) {
@@ -2826,8 +3345,47 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
             };
           }
         }
+
+        const cfg = isPlainObject(arr[1]) ? arr[1] : {};
+        const requestedLimit = typeof cfg.limit === "number" ? cfg.limit : 1_000;
+        const hasBefore = cfg.before !== undefined && cfg.before !== null;
+        const hasUntil = cfg.until !== undefined && cfg.until !== null;
+        const beforeSig = typeof cfg.before === "string" && isValidSignature(cfg.before) ? cfg.before : undefined;
+        const untilSig = typeof cfg.until === "string" && isValidSignature(cfg.until) ? cfg.until : undefined;
+        const bloodOnly = cfg.bloodOnly === true;
+        const wantsFinalized = cfg.commitment === "finalized";
+
+        const canQueryState =
+          typeof deps.readStateJson === "function" &&
+          (!wantsFinalized || bloodOnly) &&
+          (!hasBefore || beforeSig !== undefined) &&
+          (!hasUntil || untilSig !== undefined);
+
+        if (canQueryState) {
+          const qs = new URLSearchParams({ limit: String(requestedLimit) });
+          if (beforeSig) qs.set("before", beforeSig);
+          if (untilSig) qs.set("until", untilSig);
+          const stateSigs = parseStateSignatures(
+            await deps
+              .readStateJson!(`/state/signatures/${address}?${qs.toString()}`, 1, 2_000)
+              .catch(() => null),
+          );
+          if (stateSigs) {
+            const hasFullContiguousTip =
+              !hasBefore && stateSigs.signatures.length >= requestedLimit;
+            if (stateSigs.complete || hasFullContiguousTip || bloodOnly) {
+              return {
+                response: makeRpcResult(id, stateSigs.signatures.slice(0, requestedLimit)),
+                source: "blood-state",
+                rpcCalls: 0,
+              };
+            }
+          }
+        }
+
+        const forwardArgs = stripConfigKey(arr, 1, "bloodOnly");
         try {
-          const sigs = await deps.rpcCall<unknown>("getSignaturesForAddress", ...arr);
+          const sigs = await deps.rpcCall<unknown>("getSignaturesForAddress", ...forwardArgs);
           return { response: makeRpcResult(id, sigs), source: "rpc-fallback", rpcCalls: 1 };
         } catch (err) {
           const info = extractRpcErrorDetails(err);
@@ -2839,7 +3397,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 11. getBalance (Hybrid Local Account-State: Blood SVM -> LRU Cache -> RPC)
+      // 11. getBalance (3-Tier Level 3: Blood SVM RAM -> Blood State NVMe -> LRU Cache -> RPC + dual write-through seed)
       case "getBalance": {
         const address = arr[0];
         if (!isValidAddress(address)) {
@@ -2861,6 +3419,22 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               value: svmBal.lamports,
             }),
             source: "blood-svm",
+            rpcCalls: 0,
+          };
+        }
+
+        const stateBatch = await fetchStateAccountsBatch([address]);
+        const stateAcc = stateBatch?.accounts[0] ?? null;
+        if (stateAcc && stateAcc.known && stateAcc.sure && !stateAcc.stale) {
+          const fullValue = stateAcc.account ? toRpcAccountValue(stateAcc.account) : null;
+          const lamports = fullValue?.lamports ?? 0;
+          deps.cache.setAccount(address, stateAcc.slot, fullValue, now());
+          return {
+            response: makeRpcResult(id, {
+              context: { slot: stateAcc.slot },
+              value: lamports,
+            }),
+            source: "blood-state",
             rpcCalls: 0,
           };
         }
@@ -2917,7 +3491,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 12a. getAccountInfo (Hybrid Local Account-State + write-through seed)
+      // 12a. getAccountInfo (3-Tier Level 3: Blood SVM RAM -> Blood State NVMe -> LRU Cache -> RPC + dual write-through seed)
       case "getAccountInfo": {
         const address = arr[0];
         if (!isValidAddress(address)) {
@@ -2945,6 +3519,21 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
                 value: fullValue ? toRpcAccountValue(fullValue, dataSlice) : null,
               }),
               source: "blood-svm",
+              rpcCalls: 0,
+            };
+          }
+
+          const stateBatch = await fetchStateAccountsBatch([address]);
+          const stateAcc = stateBatch?.accounts[0] ?? null;
+          if (stateAcc && stateAcc.known && stateAcc.sure && !stateAcc.stale) {
+            const fullValue = stateAcc.account ? toRpcAccountValue(stateAcc.account) : null;
+            deps.cache.setAccount(address, stateAcc.slot, fullValue, now());
+            return {
+              response: makeRpcResult(id, {
+                context: { slot: stateAcc.slot },
+                value: fullValue ? toRpcAccountValue(fullValue, dataSlice) : null,
+              }),
+              source: "blood-state",
               rpcCalls: 0,
             };
           }
@@ -2987,7 +3576,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 12b. getMultipleAccounts (Atomic POST /market/rpc/accounts + LRU cache + single batched RPC fill + write-through seed)
+      // 12b. getMultipleAccounts (3-Tier Level 3: Blood SVM RAM -> Blood State NVMe batch POST /state/accounts -> LRU -> RPC + dual seed)
       case "getMultipleAccounts": {
         const keys = arr[0];
         if (!Array.isArray(keys) || keys.length > 100) {
@@ -3050,7 +3639,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
 
         const values: (RpcAccountValue | null)[] = new Array(keys.length).fill(null);
-        const missingIndices: number[] = [];
+        const svmMissingIndices: number[] = [];
         const sources: BloodSource[] = [];
         let maxSlot = 0;
 
@@ -3077,18 +3666,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               sources.push("blood-svm");
               continue;
             }
-
-            if (!noCache) {
-              const cached = deps.cache.getAccount(address, now());
-              if (cached) {
-                if (cached.slot > maxSlot) maxSlot = cached.slot;
-                values[idx] = cached.value ? toRpcAccountValue(cached.value, dataSlice) : null;
-                sources.push("blood-hybrid-cache");
-                continue;
-              }
-            }
-
-            missingIndices.push(idx);
+            svmMissingIndices.push(idx);
           }
         } else {
           await Promise.all(
@@ -3105,20 +3683,54 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
                 sources.push("blood-svm");
                 return;
               }
-
-              if (!noCache) {
-                const cached = deps.cache.getAccount(address, now());
-                if (cached) {
-                  if (cached.slot > maxSlot) maxSlot = cached.slot;
-                  values[idx] = cached.value ? toRpcAccountValue(cached.value, dataSlice) : null;
-                  sources.push("blood-hybrid-cache");
-                  return;
-                }
-              }
-
-              missingIndices.push(idx);
+              svmMissingIndices.push(idx);
             }),
           );
+          svmMissingIndices.sort((a, b) => a - b);
+        }
+
+        // Tier 2: Batch-check Blood State NVMe (POST /state/accounts) for all keys missing/unsure/stale in Blood SVM.
+        let afterStateMissingIndices: number[] = svmMissingIndices;
+        if (
+          svmMissingIndices.length > 0 &&
+          (typeof deps.postStateJson === "function" || typeof deps.readStateJson === "function")
+        ) {
+          const stateKeys = svmMissingIndices.map((idx) => keys[idx] as string);
+          const stateBatch = await fetchStateAccountsBatch(stateKeys);
+          if (stateBatch && stateBatch.accounts.length === svmMissingIndices.length) {
+            if (stateBatch.slot > maxSlot) maxSlot = stateBatch.slot;
+            afterStateMissingIndices = [];
+            for (let i = 0; i < svmMissingIndices.length; i++) {
+              const idx = svmMissingIndices[i];
+              const address = keys[idx] as string;
+              const stateAcc = stateBatch.accounts[i];
+              if (stateAcc && stateAcc.known && stateAcc.sure && !stateAcc.stale) {
+                if (stateAcc.slot > maxSlot) maxSlot = stateAcc.slot;
+                const fullValue = stateAcc.account ? toRpcAccountValue(stateAcc.account) : null;
+                deps.cache.setAccount(address, stateAcc.slot, fullValue, now());
+                values[idx] = fullValue ? toRpcAccountValue(fullValue, dataSlice) : null;
+                sources.push("blood-state");
+                continue;
+              }
+              afterStateMissingIndices.push(idx);
+            }
+          }
+        }
+
+        // Tier 3: Bounded Hybrid LRU cache for keys still missing after both Blood SVM & Blood State NVMe.
+        const missingIndices: number[] = [];
+        for (const idx of afterStateMissingIndices) {
+          const address = keys[idx] as string;
+          if (!noCache) {
+            const cached = deps.cache.getAccount(address, now());
+            if (cached) {
+              if (cached.slot > maxSlot) maxSlot = cached.slot;
+              values[idx] = cached.value ? toRpcAccountValue(cached.value, dataSlice) : null;
+              sources.push("blood-hybrid-cache");
+              continue;
+            }
+          }
+          missingIndices.push(idx);
         }
 
         let rpcCalls = 0;
@@ -3170,7 +3782,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         };
       }
 
-      // 13. getTokenAccountsByOwner (Blood SVM /market/rpc/tokens/<owner> + RPC fallback)
+      // 13. getTokenAccountsByOwner (Blood State NVMe GET /state/tokens/:owner when complete -> Blood SVM -> RPC fallback)
       case "getTokenAccountsByOwner": {
         const owner = arr[0];
         const filterRaw = arr[1];
@@ -3216,12 +3828,73 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
 
         const config = isPlainObject(arr[2]) ? arr[2] : {};
         const bloodOnly = config.bloodOnly === true;
+        const dataSlice = parseDataSlice(config);
         const encoding =
           config.encoding === "jsonParsed"
             ? "jsonParsed"
             : config.encoding === undefined || config.encoding === "base64"
               ? "base64"
               : null;
+
+        // Level 3 NVMe full owner_tokens index: when snapshot is loaded & live-updated (`complete: true`),
+        // serve ALL SPL & Token-2022 accounts directly at 0 RPC!
+        if (encoding !== null && typeof deps.readStateJson === "function") {
+          const qs = new URLSearchParams({ limit: "500" });
+          if (mintFilter !== undefined) qs.set("mint", mintFilter as string);
+          if (programFilter !== undefined) qs.set("program", programFilter as string);
+          const stateTokens = parseStateTokens(
+            await deps
+              .readStateJson(`/state/tokens/${owner}?${qs.toString()}`, 1, 2_500)
+              .catch(() => null),
+            owner,
+          );
+          if (stateTokens && stateTokens.complete) {
+            let mintDecimals: Map<string, number> | undefined;
+            if (encoding === "jsonParsed") {
+              const missingMintDecimals = Array.from(
+                new Set(
+                  stateTokens.tokens
+                    .filter((t) => t.decimals === null)
+                    .map((t) => t.mint),
+                ),
+              ).slice(0, 100);
+              if (missingMintDecimals.length > 0) {
+                const mintBatch = await fetchStateAccountsBatch(missingMintDecimals);
+                if (mintBatch) {
+                  mintDecimals = new Map<string, number>();
+                  for (let i = 0; i < missingMintDecimals.length; i++) {
+                    const acc = mintBatch.accounts[i];
+                    if (acc?.known && acc.sure && !acc.stale && acc.account?.dataBase64) {
+                      const decodedMint = decodeSplMintAccount(
+                        Buffer.from(acc.account.dataBase64, "base64"),
+                        acc.account.owner,
+                      );
+                      if (decodedMint) mintDecimals.set(missingMintDecimals[i], decodedMint.decimals);
+                    }
+                  }
+                }
+              }
+            }
+
+            return {
+              response: makeRpcResult(
+                id,
+                formatStateTokenAccountsByOwner(
+                  stateTokens,
+                  {
+                    mint: mintFilter as string | undefined,
+                    programId: programFilter as string | undefined,
+                  },
+                  encoding,
+                  dataSlice,
+                  mintDecimals,
+                ),
+              ),
+              source: "blood-state",
+              rpcCalls: 0,
+            };
+          }
+        }
 
         const svmTokens =
           encoding !== null
@@ -3282,7 +3955,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 14. getBlock (Blood SVM /market/explorer/block/<slot> FIRST -> 0 RPC)
+      // 14. getBlock (Blood SVM /market/explorer/block/<slot> -> Blood State NVMe /state/block/<slot> -> RPC)
       case "getBlock": {
         const slot = asNonNegInt(arr[0]);
         if (slot === null) {
@@ -3318,6 +3991,19 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               rpcCalls: 0,
             };
           }
+
+          if (typeof deps.readStateJson === "function") {
+            const stateBlock = parseStateBlock(
+              await deps.readStateJson(`/state/block/${slot}`, 10, 2_000).catch(() => null),
+            );
+            if (stateBlock) {
+              return {
+                response: makeRpcResult(id, formatStateBlockAsRpc(stateBlock, txDetails)),
+                source: "blood-state",
+                rpcCalls: 0,
+              };
+            }
+          }
         }
 
         try {
@@ -3333,7 +4019,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
       }
 
-      // 15. getTransaction (Blood SVM /market/explorer/tx/<sig> FIRST -> 0 RPC)
+      // 15. getTransaction (Blood SVM /market/explorer/tx/<sig> -> Blood State NVMe /state/tx/<sig> -> RPC; preserves jsonParsed passthrough)
       case "getTransaction": {
         const sig = arr[0];
         if (!isValidSignature(sig)) {
@@ -3361,6 +4047,41 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               source: "blood-svm",
               rpcCalls: 0,
             };
+          }
+        }
+
+        const stateCanServeEncoding =
+          config.bloodOnly === true ||
+          (config.fullMeta !== true &&
+            encoding !== "jsonParsed" &&
+            encoding !== "base64+zstd");
+
+        if (stateCanServeEncoding && typeof deps.readStateJson === "function") {
+          const stateTx = parseStateTx(
+            await deps.readStateJson(`/state/tx/${sig}`, 10, 2_000).catch(() => null),
+          );
+          if (stateTx) {
+            if (encoding === "base64" && stateTx.rawBase64) {
+              return {
+                response: makeRpcResult(id, formatStateTxAsRpc(sig, stateTx, "base64")),
+                source: "blood-state",
+                rpcCalls: 0,
+              };
+            }
+            if (encoding === "base58" && stateTx.rawBase64) {
+              return {
+                response: makeRpcResult(id, formatStateTxAsRpc(sig, stateTx, "base58")),
+                source: "blood-state",
+                rpcCalls: 0,
+              };
+            }
+            if (encoding !== "base64" && encoding !== "base58") {
+              return {
+                response: makeRpcResult(id, formatStateTxAsRpc(sig, stateTx, "json")),
+                source: "blood-state",
+                rpcCalls: 0,
+              };
+            }
           }
         }
 

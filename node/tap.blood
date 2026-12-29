@@ -1,0 +1,242 @@
+/// Read-only raw block tap (`GET /tap`) for downstream Level 3 state and archive engines.
+///
+/// Touches no socket and no clock directly. Encodes every confirmed block into a bounded,
+/// length-prefixed `BTAP` v1 binary frame with strict per-subscriber outbox limits so slow or
+/// disconnected tap readers can never stall gossip, repair, or the primary `/pipe` to `svm`.
+namespace bloodclient
+
+/// Four-byte wire magic prefix for each tap block frame (`b"BTAP"`).
+pub const TAP_MAGIC: [u8; 4] = [0x42, 0x54, 0x41, 0x50]
+/// Current BTAP wire protocol version.
+pub const TAP_VERSION: u8 = 1
+/// Fixed byte length of the frame envelope (`magic[4] + frame_len[4]`).
+pub const TAP_HEADER_LEN: u64 = 8
+/// Fixed payload byte length before transactions (`version[1] + slot[8] + parent[8] + block_time[8] + blockhash[32] + tx_count[4]`).
+pub const TAP_FIXED_PAYLOAD_LEN: u64 = 61
+/// Maximum concurrent `/tap` readers supported simultaneously.
+pub const TAP_CLIENTS_MAX: u64 = 4
+/// Per-client bounded outbox limit (64 MB on bare metal). Clients exceeding this cap are dropped cleanly.
+pub const TAP_WAITING_MAX: u64 = 64_000_000
+/// Safety cap on un-drained confirmed frames held in `Tap.ready` between main-loop flushes.
+priv const TAP_READY_MAX: u64 = 64
+/// Immediate HTTP/1.1 streaming handshake sent upon promoting a `/tap` connection.
+pub const TAP_HANDSHAKE: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\n\r\n"
+
+/// Bounded outbound queue for one connected `/tap` reader.
+pub struct TapClient {
+    queue: Vec<std.bytes.Bytes>
+    /// Exact unsent bytes remaining across `queue` (accounting for `sent` into `queue[0]`).
+    waiting: u64
+    /// Bytes already written to the socket from `queue[0]`.
+    sent: u64
+    /// Whether `Writable` interest is currently armed on this socket in the poller.
+    want_write: bool
+    /// Number of BTAP block frames enqueued for this client.
+    told: u64
+}
+
+/// Creates a new tap reader with the HTTP 200 streaming handshake pre-queued.
+pub fn TapClient.new() -> TapClient {
+    let hs = tap_handshake_response()
+    let hs_len = hs.len()
+    TapClient {
+        queue: [move hs]
+        waiting: hs_len
+        sent: 0
+        want_write: false
+        told: 0
+    }
+}
+
+/// Whether this tap reader has exceeded its bounded outbox limit.
+pub fn TapClient.is_full(c: TapClient) -> bool { c.waiting > TAP_WAITING_MAX }
+
+/// Enqueues one `BTAP` frame for this tap reader.
+/// Returns `false` without mutating the queue if the frame would exceed `TAP_WAITING_MAX`.
+pub fn TapClient.push(mut c: TapClient, move frame: std.bytes.Bytes) -> bool {
+    if c.waiting > TAP_WAITING_MAX || frame.len() > TAP_WAITING_MAX - c.waiting { return false }
+    c.waiting += frame.len()
+    c.queue.push(move frame)
+    c.told += 1
+    true
+}
+
+/// Block tap hub owned by `Ledger`. Produces one `BTAP` v1 frame for every canonical block
+/// that the network builds on (matching `Pipe`'s 1-block confirmation semantics), while
+/// remaining completely independent of whether `svm`'s primary `/pipe` is connected.
+pub struct Tap {
+    /// Active tap reader count, kept synchronized by `Desk`.
+    clients: u64
+    /// The last passed block and its slot; released once a subsequent block builds on it.
+    held: Option<(u64, std.bytes.Bytes)>
+    /// Confirmed `BTAP` v1 frames awaiting fan-out by `Desk.tell_tap`.
+    ready: Vec<std.bytes.Bytes>
+    /// Confirmed blocks emitted to tap, orphaned blocks dropped before emission, and clients evicted.
+    told: u64
+    dropped: u64
+    evicted: u64
+}
+
+pub fn Tap.new() -> Tap {
+    Tap {
+        clients: 0
+        held: .None
+        ready: []
+        told: 0
+        dropped: 0
+        evicted: 0
+    }
+}
+
+/// Synchronizes active reader count from `Desk` and releases buffered frames when no readers remain.
+pub fn Tap.sync_clients(mut t: Tap, count: u64) {
+    t.clients = count
+    if count == 0 {
+        t.held = .None
+        t.ready.clear()
+    }
+}
+
+/// Takes in a block that just passed verification. When no tap readers are connected, exits
+/// immediately with zero allocation. Otherwise emits the previously held block once `parent_slot >= was`.
+pub fn Tap.read(mut t: Tap, x: Reading, slot: u64, parent_slot: u64, block_time: i64) {
+    if t.clients == 0 { return }
+    match t.held.take() {
+        .Some((was, block)) => if parent_slot >= was {
+            t.told += 1
+            if t.ready.len() >= TAP_READY_MAX { let _ = t.ready.try_remove(0) }
+            t.ready.push(move block)
+        } else { t.dropped += 1 },
+        .None => {},
+    }
+    t.held = .Some((slot, tap_block_frame(x, slot, parent_slot, block_time)))
+}
+
+/// Resolves `block_time` in Unix seconds: prefers the block footer timestamp (`made_ms`),
+/// falling back to the node's NTP-adjusted wall clock (`now_ms`) when unavailable.
+pub fn tap_block_time(made_ms: u64, now_ms: u64) -> i64 {
+    let ms = if made_ms >= 1000 { made_ms } else { now_ms }
+    (ms / 1000).to_i64()
+}
+
+/// Appends a signed 64-bit integer in two's complement little-endian byte order.
+priv fn push_i64_le(mut out: std.bytes.Bytes, v: i64) {
+    let bits: u64 = if v >= 0 {
+        v.to_u64()
+    } else if v == std.i64.MIN {
+        0x8000_0000_0000_0000u64
+    } else {
+        std.u64.wrapping_neg((-v).to_u64())
+    }
+    out.push_u64_le(bits)
+}
+
+/// Encodes one assembled block into the exact `BTAP` v1 binary wire frame:
+///   magic ("BTAP", 4B) | frame_len (u32 LE, payload length excluding 8B header) |
+///   version (1u8) | slot (u64 LE) | parent_slot (u64 LE) | block_time (i64 LE) |
+///   blockhash (32B, `x.last` or 32 zero bytes) | tx_count (u32 LE) |
+///   repeated tx_count times: [tx_len (u32 LE) | tx_bytes (raw Solana wire tx)]
+pub fn tap_block_frame(x: Reading, slot: u64, parent_slot: u64, block_time: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(x.body.len() + 128)
+    out.push_bytes(TAP_MAGIC)
+    out.push_u32_le(0)
+    out.push_byte(TAP_VERSION)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent_slot)
+    push_i64_le(mut out, block_time)
+    out.push_bytes(x.last)
+    out.push_u32_le(0)
+    let tx_count: u32 = 0
+    let i: u64 = 0
+    while i < x.signed.len() {
+        // A transaction with multiple signatures appears once per signature in `x.signed`.
+        let last = i
+        while last + 1 < x.signed.len() && x.signed[last + 1].from == x.signed[i].from { last += 1 }
+        let s = x.signed[i]
+        // Older Solana formats begin with a 1-byte signature count; v1 (0x81) places signatures after the message.
+        let (from, to) = if s.seal < s.from { (s.seal - 1, s.to) } else { (s.from, x.signed[last].seal + SIGNATURE) }
+        out.push_u32_le((to - from).to_u32())
+        out.push_bytes(x.body.view_range(from, to))
+        tx_count += 1
+        i = last + 1
+    }
+    out.put_u32_le(TAP_HEADER_LEN + TAP_FIXED_PAYLOAD_LEN - 4, tx_count)
+    let payload_len = (out.len() - TAP_HEADER_LEN).to_u32()
+    out.put_u32_le(4, payload_len)
+    out
+}
+
+/// Returns the HTTP/1.1 200 octet-stream handshake response for `GET /tap`.
+pub fn tap_handshake_response() -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(std.bytes.of_str(TAP_HANDSHAKE))
+}
+
+/// Whether `request` targets `GET /tap` (ignoring any query string).
+pub fn is_tap_request(request: [u8]) -> bool {
+    if !request.starts_with(b"GET ") { return false }
+    let line_end = std.bytes.find(request, 0, request.len(), b"\r\n")
+    let space = std.bytes.find_byte(request, 4, line_end, ' ')
+    let path_end = std.bytes.find_byte(request, 4, space, '?')
+    request[4..path_end].eq(b"/tap")
+}
+
+/// Whether a bound listener socket address is loopback (`127.0.0.0/8` or `::1`).
+pub fn is_loopback_addr(addr: std.sys.SocketAddr) -> bool {
+    match addr.ip() {
+        .V4(ip) => ip.octets()[0] == 127,
+        .V6(ip) => ip == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+priv fn is_ascii_digits(bytes: [u8]) -> bool {
+    if bytes.is_empty() { return false }
+    for b in bytes {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn eq_ascii_lower_tap(bytes: [u8], lower: [u8]) -> bool {
+    if bytes.len() != lower.len() { return false }
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let folded = if c >= 'A' && c <= 'Z' { c | 0x20 } else { c }
+        if folded != lower[i] { return false }
+    }
+    true
+}
+
+/// Whether an HTTP `Host` header value refers to a loopback address (`localhost`, `127.0.0.0/8`, or `[::1]`).
+priv fn is_loopback_host(host: [u8]) -> bool {
+    if host.is_empty() { return false }
+    if host.starts_with(b"[") {
+        let close = std.bytes.find_byte(host, 1, host.len(), ']')
+        if close >= host.len() { return false }
+        if !host[1..close].eq(b"::1") { return false }
+        if close + 1 == host.len() { return true }
+        return host[close + 1] == ':' && is_ascii_digits(host[close + 2..host.len()])
+    }
+    if host.eq(b"::1") { return true }
+    let colon = std.bytes.find_byte(host, 0, host.len(), ':')
+    if colon < host.len() && !is_ascii_digits(host[colon + 1..host.len()]) { return false }
+    let name = host[0..colon]
+    if eq_ascii_lower_tap(name, b"localhost") { return true }
+    match (try std.sys.Ipv4Addr.parse_bytes(name)) {
+        .Ok(ip) => ip.octets()[0] == 127,
+        .Err(_) => false,
+    }
+}
+
+/// Authorizes a `GET /tap` request.
+/// When `SEND_KEY` (`word`) is configured, strictly requires constant-time `X-Send-Key` equality.
+/// When `SEND_KEY` is empty on local dev, allows only direct loopback connections without forwarding headers.
+pub fn tap_authorized(request: [u8], word: [u8], loopback_listener: bool) -> bool {
+    if !word.is_empty() { return knows_word(request, word) }
+    if !loopback_listener { return false }
+    let head = request[0..std.bytes.find(request, 0, request.len(), b"\r\n\r\n")]
+    if header(head, b"x-forwarded-for") is .Some(_) || header(head, b"forwarded") is .Some(_) { return false }
+    if header(head, b"host") is .Some((h_from, h_to)) {
+        return is_loopback_host(head[h_from..h_to])
+    }
+    true
+}

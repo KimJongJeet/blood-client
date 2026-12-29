@@ -1,0 +1,171 @@
+mod appendvec;
+mod db;
+mod http;
+mod snapshot;
+mod solana;
+mod tap;
+mod types;
+
+use crate::db::StateDb;
+use crate::http::{build_router, spawn_snapshot_if_idle, AppState};
+use crate::snapshot::SnapshotConfig;
+use crate::tap::run_tap_loop;
+use crate::types::SnapshotProgress;
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+fn env_string(key: &str, default: &str) -> String {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn env_usize(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+}
+
+fn env_u16(key: &str, default: u16) -> u16 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(default)
+}
+
+fn env_bool(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            warn!(error = %err, "failed to install Ctrl+C handler");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            info!("received SIGINT; shutting down blood-state gracefully");
+        }
+        _ = terminate => {
+            info!("received SIGTERM; shutting down blood-state gracefully");
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("blood_state=info,warn"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let state_host = env_string("STATE_HOST", "127.0.0.1");
+    let state_port = env_u16("STATE_PORT", 8090);
+    let state_dir = PathBuf::from(env_string("STATE_DIR", "/data/level3/rocksdb"));
+    let state_cache_mb = env_usize("STATE_CACHE_MB", 4096);
+    let node_url = env_string("NODE_URL", "http://127.0.0.1:8080");
+    let send_key = std::env::var("SEND_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let snapshot_auto = env_bool("SNAPSHOT_AUTO");
+    let snapshot_config = SnapshotConfig::from_env(node_url.clone());
+
+    info!(
+        host = %state_host,
+        port = state_port,
+        dir = %state_dir.display(),
+        cache_mb = state_cache_mb,
+        node_url = %node_url,
+        snapshot_auto,
+        send_key_configured = !send_key.is_empty(),
+        "starting blood-state Level 3 NVMe engine"
+    );
+
+    let db = Arc::new(
+        StateDb::open(&state_dir, state_cache_mb)
+            .with_context(|| format!("failed to open StateDb at {}", state_dir.display()))?,
+    );
+
+    let mut initial_progress = SnapshotProgress::default();
+    if db.is_snapshot_ready() {
+        initial_progress.status = "ready".to_string();
+        initial_progress.snapshot_slot = db.snapshot_slot();
+    }
+
+    let snapshot_progress = Arc::new(RwLock::new(initial_progress));
+    let snapshot_active = Arc::new(AtomicBool::new(false));
+
+    let app_state = Arc::new(AppState {
+        db: Arc::clone(&db),
+        send_key: send_key.clone(),
+        snapshot_progress: Arc::clone(&snapshot_progress),
+        snapshot_active: Arc::clone(&snapshot_active),
+        snapshot_config,
+    });
+
+    // Live BTAP v1 block stream indexer + Blood SVM stale-account hydrator.
+    let tap_handle = tokio::spawn(run_tap_loop(
+        Arc::clone(&db),
+        node_url,
+        send_key,
+        Arc::clone(&snapshot_active),
+    ));
+
+    // Optional automatic snapshot bootstrap on startup when RocksDB has not yet loaded a full snapshot.
+    if snapshot_auto && !db.is_snapshot_ready() {
+        info!("SNAPSHOT_AUTO enabled and snapshot not ready; starting background snapshot bootstrap");
+        spawn_snapshot_if_idle(&app_state);
+    }
+
+    let router = build_router(Arc::clone(&app_state));
+    let bind_addr = format!("{state_host}:{state_port}");
+    let listener = TcpListener::bind(&bind_addr)
+        .await
+        .with_context(|| format!("failed to bind blood-state HTTP listener on {bind_addr}"))?;
+
+    info!(addr = %bind_addr, "blood-state HTTP server listening");
+
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("blood-state HTTP server exited with error")?;
+
+    // Cancel background stream task and drop remaining Arc<StateDb> handles so RocksDB flushes cleanly.
+    tap_handle.abort();
+    let _ = tap_handle.await;
+    drop(app_state);
+    drop(db);
+
+    info!("blood-state shutdown complete; RocksDB closed cleanly");
+    Ok(())
+}

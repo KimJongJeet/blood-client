@@ -3,6 +3,7 @@ import "server-only";
 // The node's feed, read by this site's server so that browsers never talk to the node itself.
 
 const NODE_URL = (process.env.NODE_URL ?? "http://127.0.0.1:4790").trim().replace(/\/+$/, "");
+const STATE_URL = (process.env.STATE_URL ?? "").trim().replace(/\/+$/, "") || NODE_URL;
 const SEND_KEY = (process.env.SEND_KEY ?? "").trim();
 
 /** The last good answer of each page, served while the node restarts. */
@@ -11,7 +12,9 @@ const last = new Map<string, string>();
  *  CDN, but no further than this. */
 const asked = new Map<string, { until: number; answer: Promise<string | null> }>();
 const marketAsked = new Map<string, { until: number; answer: Promise<string | null | undefined> }>();
+const stateAsked = new Map<string, { until: number; answer: Promise<string | null> }>();
 const MARKET_CACHE_MOST = 1_000;
+const STATE_CACHE_MOST = 1_000;
 
 const ask = (path: string) =>
   fetch(NODE_URL + path, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3_000) });
@@ -87,6 +90,73 @@ export async function postMarket(
     if (SEND_KEY) headers["x-send-key"] = SEND_KEY;
     const payload: BodyInit = typeof body === "string" ? body : new Uint8Array(body);
     const response = await fetch(NODE_URL + path, {
+      method: "POST",
+      headers,
+      body: payload,
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok ? await response.text() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Reads a Level 3 Blood State NVMe endpoint (`/state/...`), deduplicated across callers for `seconds` when > 0.
+ *  Silently returns `null` when `blood-state` is offline or restarting so `/api/rpc` never fails. */
+export function readState(path: string, seconds = 0, timeoutMs = 2_500): Promise<string | null> {
+  const fetchOnce = async (): Promise<string | null> => {
+    try {
+      const response = await fetch(STATE_URL + path, {
+        cache: "no-store",
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      return response.ok ? await response.text() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  if (seconds <= 0) return fetchOnce();
+
+  const now = Date.now();
+  const before = stateAsked.get(path);
+  if (before && before.until > now) return before.answer;
+  if (stateAsked.size >= STATE_CACHE_MOST) {
+    for (const [key, value] of stateAsked) {
+      if (value.until <= now || stateAsked.size >= STATE_CACHE_MOST) stateAsked.delete(key);
+    }
+  }
+  const answer = fetchOnce();
+  stateAsked.set(path, { until: now + seconds * 1000, answer });
+  answer.then((value) => {
+    if (value === null && stateAsked.get(path)?.answer === answer) {
+      stateAsked.delete(path);
+    }
+  });
+  return answer;
+}
+
+/** Direct uncached POST to Level 3 Blood State NVMe (`/state/accounts`, `/state/statuses`, `/state/seed`).
+ *  Attaches `x-send-key` when `SEND_KEY` is configured and returns `null` silently on any error or restart. */
+export async function postState(
+  path: string,
+  body: string | Uint8Array,
+  timeoutMs = 2_500,
+): Promise<string | null> {
+  try {
+    const contentType =
+      typeof body === "string"
+        ? body.trimStart().startsWith("{")
+          ? "application/json; charset=utf-8"
+          : "text/plain; charset=utf-8"
+        : "application/octet-stream";
+    const headers: Record<string, string> = { "content-type": contentType };
+    if (SEND_KEY) headers["x-send-key"] = SEND_KEY;
+    const payload: BodyInit = typeof body === "string" ? body : new Uint8Array(body);
+    const response = await fetch(STATE_URL + path, {
       method: "POST",
       headers,
       body: payload,

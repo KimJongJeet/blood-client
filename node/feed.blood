@@ -112,6 +112,7 @@ pub fn render_live(mut c: Client, l: Ledger, now: Now) -> Vec<u8> {
     push_lane(mut out, l.lane)
     push_past(mut out, l)
     push_tale(mut out, l.courier.tale)
+    push_number(mut out, "tap_clients", l.tap.clients)
     out.push_byte('}')
     out.into_vec()
 }

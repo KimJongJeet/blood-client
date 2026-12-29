@@ -1,0 +1,1381 @@
+use crate::types::{
+    parse_token_account_meta, AddrSigEntry, OwnerTokenEntry, SnapshotProgress, StateStats,
+    StoredAccount, StoredBlock, StoredTx,
+};
+use anyhow::{anyhow, Context, Result};
+use rocksdb::{
+    BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DBCompressionType,
+    Direction, IteratorMode, Options, ReadOptions, SliceTransform, WriteBatch, WriteOptions, DB,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const CF_ACCOUNTS: &str = "accounts";
+const CF_OWNER_TOKENS: &str = "owner_tokens";
+const CF_OWNER_BY_TOKEN: &str = "owner_by_token";
+const CF_BLOCKS: &str = "blocks";
+const CF_TXS: &str = "txs";
+const CF_ADDR_SIGS: &str = "addr_sigs";
+const CF_DIRTY_SLOTS: &str = "dirty_slots";
+const CF_META: &str = "meta";
+
+const ALL_CFS: [&str; 8] = [
+    CF_ACCOUNTS,
+    CF_OWNER_TOKENS,
+    CF_OWNER_BY_TOKEN,
+    CF_BLOCKS,
+    CF_TXS,
+    CF_ADDR_SIGS,
+    CF_DIRTY_SLOTS,
+    CF_META,
+];
+
+const META_SNAPSHOT_READY: &[u8] = b"snapshot_ready";
+const META_SNAPSHOT_SLOT: &[u8] = b"snapshot_slot";
+const META_INDEXED_SLOT: &[u8] = b"indexed_slot";
+const META_ACCOUNTS_COUNT: &[u8] = b"accounts_count";
+const META_OWNER_TOKENS_COUNT: &[u8] = b"owner_tokens_count";
+const META_BLOCKS_COUNT: &[u8] = b"blocks_count";
+const META_TXS_COUNT: &[u8] = b"txs_count";
+const META_SIGS_COUNT: &[u8] = b"sigs_count";
+
+/// Thread-safe RocksDB NVMe state and archive engine backing Level 3 Blood RPC.
+pub struct StateDb {
+    db: Arc<DB>,
+    path: PathBuf,
+    write_lock: Mutex<()>,
+    dirty_seq: AtomicU64,
+    snapshot_ready: AtomicBool,
+    snapshot_slot: AtomicU64,
+    indexed_slot: AtomicU64,
+    accounts_count: AtomicU64,
+    owner_tokens_count: AtomicU64,
+    blocks_count: AtomicU64,
+    txs_count: AtomicU64,
+    sigs_count: AtomicU64,
+}
+
+impl StateDb {
+    /// Opens or creates the RocksDB state store at `path` with an LRU block cache sized to `cache_mb` MiB.
+    pub fn open(path: &Path, cache_mb: usize) -> Result<Self> {
+        std::fs::create_dir_all(path)
+            .with_context(|| format!("failed to create state db dir {}", path.display()))?;
+
+        let is_prod = cache_mb >= 256;
+        let cache_bytes = cache_mb.max(8) * 1024 * 1024;
+        let block_cache = Cache::new_lru_cache(cache_bytes);
+
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as i32)
+            .unwrap_or(8);
+
+        let mut db_opts = Options::default();
+        db_opts.create_if_missing(true);
+        db_opts.create_missing_column_families(true);
+        db_opts.increase_parallelism(cpus);
+        db_opts.set_max_background_jobs(8);
+        db_opts.set_max_open_files(if is_prod { 4096 } else { 512 });
+        db_opts.set_allow_concurrent_memtable_write(true);
+        db_opts.set_enable_write_thread_adaptive_yield(true);
+
+        let primary_wb = if is_prod {
+            256 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        };
+        let secondary_wb = if is_prod {
+            64 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
+        let small_wb = if is_prod {
+            16 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        };
+
+        let make_cf_opts = |wb_size: usize, bloom: bool, prefix32: bool| -> Options {
+            let mut opts = Options::default();
+            opts.set_write_buffer_size(wb_size);
+            opts.set_max_write_buffer_number(if is_prod { 4 } else { 2 });
+            opts.set_compression_type(DBCompressionType::Lz4);
+            opts.set_bottommost_compression_type(DBCompressionType::Zstd);
+
+            let mut block_opts = BlockBasedOptions::default();
+            block_opts.set_block_cache(&block_cache);
+            block_opts.set_cache_index_and_filter_blocks(true);
+            block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+            if bloom {
+                block_opts.set_bloom_filter(10.0, false);
+            }
+            if prefix32 {
+                opts.set_prefix_extractor(SliceTransform::create_fixed_prefix(32));
+                opts.set_memtable_prefix_bloom_ratio(0.1);
+                block_opts.set_whole_key_filtering(false);
+            }
+            opts.set_block_based_table_factory(&block_opts);
+            opts
+        };
+
+        let cf_descriptors = vec![
+            ColumnFamilyDescriptor::new(CF_ACCOUNTS, make_cf_opts(primary_wb, true, false)),
+            ColumnFamilyDescriptor::new(CF_OWNER_TOKENS, make_cf_opts(secondary_wb, true, true)),
+            ColumnFamilyDescriptor::new(CF_OWNER_BY_TOKEN, make_cf_opts(secondary_wb, true, false)),
+            ColumnFamilyDescriptor::new(CF_BLOCKS, make_cf_opts(secondary_wb, false, false)),
+            ColumnFamilyDescriptor::new(CF_TXS, make_cf_opts(primary_wb, true, false)),
+            ColumnFamilyDescriptor::new(CF_ADDR_SIGS, make_cf_opts(secondary_wb, true, true)),
+            ColumnFamilyDescriptor::new(CF_DIRTY_SLOTS, make_cf_opts(small_wb, false, false)),
+            ColumnFamilyDescriptor::new(CF_META, make_cf_opts(small_wb, false, false)),
+        ];
+
+        let db = DB::open_cf_descriptors(&db_opts, path, cf_descriptors)
+            .with_context(|| format!("failed to open rocksdb at {}", path.display()))?;
+
+        let (
+            snapshot_ready,
+            snapshot_slot,
+            indexed_slot,
+            accounts_count,
+            owner_tokens_count,
+            blocks_count,
+            txs_count,
+            sigs_count,
+        ) = {
+            let cf_meta = db
+                .cf_handle(CF_META)
+                .ok_or_else(|| anyhow!("missing meta column family"))?;
+
+            let read_u64 = |key: &[u8]| -> Result<u64> {
+                match db.get_cf(&cf_meta, key)? {
+                    Some(v) if v.len() == 8 => {
+                        Ok(u64::from_le_bytes(v.as_slice().try_into().unwrap()))
+                    }
+                    _ => Ok(0),
+                }
+            };
+            let read_bool = |key: &[u8]| -> Result<bool> {
+                match db.get_cf(&cf_meta, key)? {
+                    Some(v) if !v.is_empty() => Ok(v[0] != 0),
+                    _ => Ok(false),
+                }
+            };
+
+            (
+                read_bool(META_SNAPSHOT_READY)?,
+                read_u64(META_SNAPSHOT_SLOT)?,
+                read_u64(META_INDEXED_SLOT)?,
+                read_u64(META_ACCOUNTS_COUNT)?,
+                read_u64(META_OWNER_TOKENS_COUNT)?,
+                read_u64(META_BLOCKS_COUNT)?,
+                read_u64(META_TXS_COUNT)?,
+                read_u64(META_SIGS_COUNT)?,
+            )
+        };
+
+        Ok(Self {
+            db: Arc::new(db),
+            path: path.to_path_buf(),
+            write_lock: Mutex::new(()),
+            dirty_seq: AtomicU64::new(0),
+            snapshot_ready: AtomicBool::new(snapshot_ready),
+            snapshot_slot: AtomicU64::new(snapshot_slot),
+            indexed_slot: AtomicU64::new(indexed_slot),
+            accounts_count: AtomicU64::new(accounts_count),
+            owner_tokens_count: AtomicU64::new(owner_tokens_count),
+            blocks_count: AtomicU64::new(blocks_count),
+            txs_count: AtomicU64::new(txs_count),
+            sigs_count: AtomicU64::new(sigs_count),
+        })
+    }
+
+    #[inline]
+    fn cf(&self, name: &str) -> Result<Arc<BoundColumnFamily<'_>>> {
+        self.db
+            .cf_handle(name)
+            .ok_or_else(|| anyhow!("missing column family: {name}"))
+    }
+
+    /// Reads a single account by 32-byte pubkey.
+    pub fn get_account(&self, key: &[u8; 32]) -> Result<Option<StoredAccount>> {
+        let cf = self.cf(CF_ACCOUNTS)?;
+        match self.db.get_cf(&cf, key)? {
+            Some(raw) => {
+                let acct: StoredAccount =
+                    bincode::deserialize(&raw).context("failed to decode StoredAccount")?;
+                Ok(Some(acct))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Batch-reads accounts using RocksDB `multi_get_cf`.
+    pub fn get_accounts_batch(&self, keys: &[[u8; 32]]) -> Result<Vec<Option<StoredAccount>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cf = self.cf(CF_ACCOUNTS)?;
+        let results = self
+            .db
+            .multi_get_cf(keys.iter().map(|k| (&cf, k.as_slice())));
+        let mut out = Vec::with_capacity(keys.len());
+        for res in results {
+            match res? {
+                Some(raw) => {
+                    let acct: StoredAccount =
+                        bincode::deserialize(&raw).context("failed to decode StoredAccount")?;
+                    out.push(Some(acct));
+                }
+                None => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes a single account and updates its `owner_tokens` secondary index atomically.
+    pub fn put_account(&self, key: &[u8; 32], acct: &StoredAccount) -> Result<()> {
+        self.write_accounts_internal(&[(*key, acct)], false, false)?;
+        Ok(())
+    }
+
+    /// Writes a batch of accounts atomically with WAL enabled, maintaining ghost-free `owner_tokens`
+    /// and `owner_by_token` secondary indexes.
+    pub fn put_accounts_batch(&self, items: &[([u8; 32], StoredAccount)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<([u8; 32], &StoredAccount)> =
+            items.iter().map(|(k, a)| (*k, a)).collect();
+        self.write_accounts_internal(&refs, false, false)?;
+        Ok(())
+    }
+
+    /// High-throughput snapshot ingestion batch write with `disable_wal = true`.
+    ///
+    /// Enforces slot monotonicity against existing stored accounts so out-of-order AppendVecs
+    /// never overwrite newer state, maintains ghost-free `owner_tokens` / `owner_by_token`
+    /// indexes, and returns `(accounts_written, owner_tokens_written)`.
+    pub fn bulk_put_snapshot_batch(
+        &self,
+        items: &[([u8; 32], StoredAccount)],
+    ) -> Result<(u64, u64)> {
+        if items.is_empty() {
+            return Ok((0, 0));
+        }
+        let refs: Vec<([u8; 32], &StoredAccount)> =
+            items.iter().map(|(k, a)| (*k, a)).collect();
+        self.write_accounts_internal(&refs, true, true)
+    }
+
+    fn write_accounts_internal(
+        &self,
+        items: &[([u8; 32], &StoredAccount)],
+        disable_wal: bool,
+        enforce_slot_monotonic: bool,
+    ) -> Result<(u64, u64)> {
+        // Deduplicate within the incoming batch (keeping the newest slot if monotonic, or last write otherwise).
+        let mut dedup_idx: HashMap<[u8; 32], usize> = HashMap::with_capacity(items.len());
+        let mut ordered_indices: Vec<usize> = Vec::with_capacity(items.len());
+        for (i, (key, acct)) in items.iter().enumerate() {
+            if let Some(&prev_pos) = dedup_idx.get(key) {
+                let prev_i = ordered_indices[prev_pos];
+                if !enforce_slot_monotonic || acct.slot >= items[prev_i].1.slot {
+                    ordered_indices[prev_pos] = i;
+                }
+            } else {
+                let pos = ordered_indices.len();
+                dedup_idx.insert(*key, pos);
+                ordered_indices.push(i);
+            }
+        }
+
+        // Pre-serialize accounts and parse token metadata OUTSIDE the write lock so parallel callers scale across cores.
+        struct Prepared<'a> {
+            key: [u8; 32],
+            acct: &'a StoredAccount,
+            encoded_acct: Vec<u8>,
+            token_meta: Option<([u8; 32], [u8; 32], u64, u8)>,
+            encoded_token: Option<Vec<u8>>,
+        }
+
+        let mut prepared = Vec::with_capacity(ordered_indices.len());
+        for idx in ordered_indices {
+            let (key, acct) = items[idx];
+            let encoded_acct =
+                bincode::serialize(acct).context("failed to encode StoredAccount")?;
+            let token_meta = if acct.lamports > 0 {
+                parse_token_account_meta(&acct.owner, &acct.data)
+            } else {
+                None
+            };
+            let encoded_token = match token_meta {
+                Some((mint, _tok_owner, amount, program)) => {
+                    let entry = OwnerTokenEntry {
+                        token_account: key,
+                        mint,
+                        amount,
+                        program,
+                        slot: acct.slot,
+                    };
+                    Some(
+                        bincode::serialize(&entry)
+                            .context("failed to encode OwnerTokenEntry")?,
+                    )
+                }
+                None => None,
+            };
+            prepared.push(Prepared {
+                key,
+                acct,
+                encoded_acct,
+                token_meta,
+                encoded_token,
+            });
+        }
+
+        let cf_accounts = self.cf(CF_ACCOUNTS)?;
+        let cf_owner_tokens = self.cf(CF_OWNER_TOKENS)?;
+        let cf_owner_by_token = self.cf(CF_OWNER_BY_TOKEN)?;
+        let cf_meta = self.cf(CF_META)?;
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+
+        let existing_accounts = self
+            .db
+            .multi_get_cf(prepared.iter().map(|p| (&cf_accounts, p.key.as_slice())));
+        let existing_owners = self
+            .db
+            .multi_get_cf(prepared.iter().map(|p| (&cf_owner_by_token, p.key.as_slice())));
+
+        let mut batch = WriteBatch::default();
+        let mut accounts_written: u64 = 0;
+        let mut owner_tokens_written: u64 = 0;
+        let mut new_accounts_delta: u64 = 0;
+        let mut owner_tokens_delta: i64 = 0;
+
+        for ((item, existing_acc_res), existing_owner_res) in prepared
+            .iter()
+            .zip(existing_accounts.into_iter())
+            .zip(existing_owners.into_iter())
+        {
+            let existing_acc_bytes = existing_acc_res?;
+            if let Some(ref raw) = existing_acc_bytes {
+                if enforce_slot_monotonic && raw.len() >= 8 {
+                    let stored_slot = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    if stored_slot > item.acct.slot {
+                        continue;
+                    }
+                }
+            } else {
+                new_accounts_delta += 1;
+            }
+
+            batch.put_cf(&cf_accounts, item.key, &item.encoded_acct);
+            accounts_written += 1;
+
+            let prev_owner: Option<[u8; 32]> = match existing_owner_res? {
+                Some(raw) if raw.len() == 32 => {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&raw);
+                    Some(arr)
+                }
+                _ => None,
+            };
+
+            match (item.token_meta, item.encoded_token.as_ref()) {
+                (Some((_mint, new_owner, _amount, _program)), Some(enc_tok)) => {
+                    if let Some(old_owner) = prev_owner {
+                        if old_owner != new_owner {
+                            batch.delete_cf(
+                                &cf_owner_tokens,
+                                owner_token_key(&old_owner, &item.key),
+                            );
+                        }
+                    } else {
+                        owner_tokens_delta += 1;
+                    }
+                    batch.put_cf(
+                        &cf_owner_tokens,
+                        owner_token_key(&new_owner, &item.key),
+                        enc_tok,
+                    );
+                    batch.put_cf(&cf_owner_by_token, item.key, new_owner);
+                    owner_tokens_written += 1;
+                }
+                _ => {
+                    if let Some(old_owner) = prev_owner {
+                        batch.delete_cf(&cf_owner_tokens, owner_token_key(&old_owner, &item.key));
+                        batch.delete_cf(&cf_owner_by_token, item.key);
+                        owner_tokens_delta -= 1;
+                    }
+                }
+            }
+        }
+
+        if accounts_written == 0 {
+            return Ok((0, 0));
+        }
+
+        let new_accts = self
+            .accounts_count
+            .load(Ordering::Relaxed)
+            .saturating_add(new_accounts_delta);
+        let cur_ot = self.owner_tokens_count.load(Ordering::Relaxed);
+        let new_ot = if owner_tokens_delta >= 0 {
+            cur_ot.saturating_add(owner_tokens_delta as u64)
+        } else {
+            cur_ot.saturating_sub(owner_tokens_delta.unsigned_abs())
+        };
+
+        batch.put_cf(&cf_meta, META_ACCOUNTS_COUNT, new_accts.to_le_bytes());
+        batch.put_cf(&cf_meta, META_OWNER_TOKENS_COUNT, new_ot.to_le_bytes());
+
+        if disable_wal {
+            let mut wopts = WriteOptions::default();
+            wopts.disable_wal(true);
+            wopts.set_sync(false);
+            self.db.write_opt(batch, &wopts)?;
+        } else {
+            self.db.write(batch)?;
+        }
+
+        self.accounts_count.store(new_accts, Ordering::Release);
+        self.owner_tokens_count.store(new_ot, Ordering::Release);
+
+        Ok((accounts_written, owner_tokens_written))
+    }
+
+    /// Marks an existing account as `stale = true` if its stored `slot` is strictly older than `slot`.
+    pub fn mark_stale_if_older(&self, key: &[u8; 32], slot: u64) -> Result<()> {
+        self.mark_stale_batch_if_older(&[*key], slot)?;
+        Ok(())
+    }
+
+    /// Batch version of `mark_stale_if_older` for marking all exotic writable accounts of a block in one WriteBatch.
+    pub fn mark_stale_batch_if_older(&self, keys: &[[u8; 32]], slot: u64) -> Result<u64> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let cf_accounts = self.cf(CF_ACCOUNTS)?;
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+
+        let mut unique = Vec::with_capacity(keys.len());
+        let mut seen = HashSet::with_capacity(keys.len());
+        for k in keys {
+            if seen.insert(*k) {
+                unique.push(*k);
+            }
+        }
+
+        let results = self
+            .db
+            .multi_get_cf(unique.iter().map(|k| (&cf_accounts, k.as_slice())));
+
+        let mut batch = WriteBatch::default();
+        let mut marked: u64 = 0;
+
+        for (key, res) in unique.iter().zip(results.into_iter()) {
+            if let Some(raw) = res? {
+                if raw.len() >= 8 {
+                    let stored_slot = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    if stored_slot >= slot {
+                        continue;
+                    }
+                }
+                let mut acct: StoredAccount =
+                    bincode::deserialize(&raw).context("failed to decode StoredAccount")?;
+                if acct.slot < slot && !acct.stale {
+                    acct.stale = true;
+                    let enc = bincode::serialize(&acct)?;
+                    batch.put_cf(&cf_accounts, key, enc);
+                    marked += 1;
+                }
+            }
+        }
+
+        if marked > 0 {
+            self.db.write(batch)?;
+        }
+        Ok(marked)
+    }
+
+    /// Returns token accounts owned by `owner`, optionally filtered by `mint` and/or `program` (`0` = SPL, `1` = Token-2022).
+    pub fn get_owner_tokens(
+        &self,
+        owner: &[u8; 32],
+        mint_filter: Option<&[u8; 32]>,
+        program_filter: Option<u8>,
+        limit: usize,
+    ) -> Result<Vec<OwnerTokenEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let cf = self.cf(CF_OWNER_TOKENS)?;
+        let mut ropts = ReadOptions::default();
+        ropts.set_prefix_same_as_start(true);
+        ropts.set_iterate_lower_bound(owner.to_vec());
+        if let Some(upper) = next_prefix_32(owner) {
+            ropts.set_iterate_upper_bound(upper.to_vec());
+        }
+
+        let iter = self
+            .db
+            .iterator_cf_opt(&cf, ropts, IteratorMode::From(owner, Direction::Forward));
+
+        let mut out = Vec::with_capacity(limit.min(64));
+        for item in iter {
+            let (k, v) = item?;
+            if k.len() != 64 || &k[0..32] != owner {
+                break;
+            }
+            let entry: OwnerTokenEntry =
+                bincode::deserialize(&v).context("failed to decode OwnerTokenEntry")?;
+            if let Some(mint) = mint_filter {
+                if entry.mint != *mint {
+                    continue;
+                }
+            }
+            if let Some(prog) = program_filter {
+                if entry.program != prog {
+                    continue;
+                }
+            }
+            out.push(entry);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically persists a block, all its non-vote transactions, and newest-first `addr_sigs` index entries
+    /// for every unique signer and writable account in each transaction.
+    pub fn put_block_and_txs(&self, block: &StoredBlock, txs: &[StoredTx]) -> Result<()> {
+        let encoded_block = bincode::serialize(block).context("failed to encode StoredBlock")?;
+
+        struct PreparedTx {
+            sig: [u8; 64],
+            encoded_tx: Vec<u8>,
+            encoded_addr_sig: Vec<u8>,
+            addr_keys: Vec<[u8; 44]>,
+        }
+
+        let mut prepared = Vec::with_capacity(txs.len());
+        let mut total_sigs: u64 = 0;
+
+        for tx in txs {
+            let encoded_tx = bincode::serialize(tx).context("failed to encode StoredTx")?;
+            let sig_entry = AddrSigEntry {
+                signature: tx.signature,
+                slot: tx.slot,
+                tx_index: tx.tx_index,
+                block_time: tx.block_time,
+                err: tx.err.clone(),
+            };
+            let encoded_addr_sig =
+                bincode::serialize(&sig_entry).context("failed to encode AddrSigEntry")?;
+
+            let mut unique_addrs: HashSet<[u8; 32]> =
+                HashSet::with_capacity(tx.signers.len() + tx.writable.len());
+            let mut addr_keys = Vec::with_capacity(tx.signers.len() + tx.writable.len());
+            for addr in tx.signers.iter().chain(tx.writable.iter()) {
+                if unique_addrs.insert(*addr) {
+                    addr_keys.push(addr_sig_key(addr, tx.slot, tx.tx_index));
+                }
+            }
+            total_sigs += addr_keys.len() as u64;
+            prepared.push(PreparedTx {
+                sig: tx.signature,
+                encoded_tx,
+                encoded_addr_sig,
+                addr_keys,
+            });
+        }
+
+        let cf_blocks = self.cf(CF_BLOCKS)?;
+        let cf_txs = self.cf(CF_TXS)?;
+        let cf_addr_sigs = self.cf(CF_ADDR_SIGS)?;
+        let cf_meta = self.cf(CF_META)?;
+
+        let slot_key = block.slot.to_be_bytes();
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+
+        let block_existed = self.db.get_cf(&cf_blocks, slot_key)?.is_some();
+
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&cf_blocks, slot_key, &encoded_block);
+
+        for p in &prepared {
+            batch.put_cf(&cf_txs, p.sig, &p.encoded_tx);
+            for key in &p.addr_keys {
+                batch.put_cf(&cf_addr_sigs, key, &p.encoded_addr_sig);
+            }
+        }
+
+        let prev_indexed = self.indexed_slot.load(Ordering::Relaxed);
+        let new_indexed = prev_indexed.max(block.slot);
+        let new_blocks = if block_existed {
+            self.blocks_count.load(Ordering::Relaxed)
+        } else {
+            self.blocks_count.load(Ordering::Relaxed).saturating_add(1)
+        };
+        let new_txs = if block_existed {
+            self.txs_count.load(Ordering::Relaxed)
+        } else {
+            self.txs_count
+                .load(Ordering::Relaxed)
+                .saturating_add(prepared.len() as u64)
+        };
+        let new_sigs = if block_existed {
+            self.sigs_count.load(Ordering::Relaxed)
+        } else {
+            self.sigs_count
+                .load(Ordering::Relaxed)
+                .saturating_add(total_sigs)
+        };
+
+        batch.put_cf(&cf_meta, META_INDEXED_SLOT, new_indexed.to_le_bytes());
+        batch.put_cf(&cf_meta, META_BLOCKS_COUNT, new_blocks.to_le_bytes());
+        batch.put_cf(&cf_meta, META_TXS_COUNT, new_txs.to_le_bytes());
+        batch.put_cf(&cf_meta, META_SIGS_COUNT, new_sigs.to_le_bytes());
+
+        self.db.write(batch)?;
+
+        self.indexed_slot.store(new_indexed, Ordering::Release);
+        self.blocks_count.store(new_blocks, Ordering::Release);
+        self.txs_count.store(new_txs, Ordering::Release);
+        self.sigs_count.store(new_sigs, Ordering::Release);
+
+        Ok(())
+    }
+
+    /// Reads a stored block by slot.
+    pub fn get_block(&self, slot: u64) -> Result<Option<StoredBlock>> {
+        let cf = self.cf(CF_BLOCKS)?;
+        match self.db.get_cf(&cf, slot.to_be_bytes())? {
+            Some(raw) => {
+                let blk: StoredBlock =
+                    bincode::deserialize(&raw).context("failed to decode StoredBlock")?;
+                Ok(Some(blk))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Reads a stored transaction by 64-byte signature.
+    pub fn get_tx(&self, sig: &[u8; 64]) -> Result<Option<StoredTx>> {
+        let cf = self.cf(CF_TXS)?;
+        match self.db.get_cf(&cf, sig)? {
+            Some(raw) => {
+                let tx: StoredTx =
+                    bincode::deserialize(&raw).context("failed to decode StoredTx")?;
+                Ok(Some(tx))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Batch-reads transaction statuses (`(slot, err)`) using RocksDB `multi_get_cf`.
+    pub fn get_txs_status_batch(
+        &self,
+        sigs: &[[u8; 64]],
+    ) -> Result<Vec<Option<(u64, Option<String>)>>> {
+        if sigs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cf = self.cf(CF_TXS)?;
+        let results = self
+            .db
+            .multi_get_cf(sigs.iter().map(|s| (&cf, s.as_slice())));
+        let mut out = Vec::with_capacity(sigs.len());
+        for res in results {
+            match res? {
+                Some(raw) => {
+                    let tx: StoredTx =
+                        bincode::deserialize(&raw).context("failed to decode StoredTx")?;
+                    out.push(Some((tx.slot, tx.err)));
+                }
+                None => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns newest-first transaction signatures touching `addr`, supporting Solana `before` and `until` cursors.
+    pub fn get_signatures_for_address(
+        &self,
+        addr: &[u8; 32],
+        limit: usize,
+        before: Option<&[u8; 64]>,
+        until: Option<&[u8; 64]>,
+    ) -> Result<Vec<AddrSigEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let cf = self.cf(CF_ADDR_SIGS)?;
+
+        // If `before` is known in `txs`, jump directly to its inverted (slot, tx_index) key in O(log N).
+        let (seek_key, need_scan_before): (Vec<u8>, bool) = if let Some(before_sig) = before {
+            if let Some(before_tx) = self.get_tx(before_sig)? {
+                (
+                    addr_sig_key(addr, before_tx.slot, before_tx.tx_index).to_vec(),
+                    false,
+                )
+            } else {
+                (addr.to_vec(), true)
+            }
+        } else {
+            (addr.to_vec(), false)
+        };
+
+        // Optional slot/tx_index stop bound when `until` exists in `txs`.
+        let until_pos: Option<(u64, u32)> = match until {
+            Some(until_sig) => self.get_tx(until_sig)?.map(|tx| (tx.slot, tx.tx_index)),
+            None => None,
+        };
+
+        let mut ropts = ReadOptions::default();
+        ropts.set_prefix_same_as_start(true);
+        ropts.set_iterate_lower_bound(addr.to_vec());
+        if let Some(upper) = next_prefix_32(addr) {
+            ropts.set_iterate_upper_bound(upper.to_vec());
+        }
+
+        let iter = self.db.iterator_cf_opt(
+            &cf,
+            ropts,
+            IteratorMode::From(&seek_key, Direction::Forward),
+        );
+
+        let mut out = Vec::with_capacity(limit.min(128));
+        let mut passed_before = !need_scan_before;
+
+        for item in iter {
+            let (k, v) = item?;
+            if k.len() != 44 || &k[0..32] != addr {
+                break;
+            }
+            let entry: AddrSigEntry =
+                bincode::deserialize(&v).context("failed to decode AddrSigEntry")?;
+
+            if let Some(before_sig) = before {
+                if !passed_before {
+                    if entry.signature == *before_sig {
+                        passed_before = true;
+                    }
+                    continue;
+                }
+                // Skip the exact cursor key itself when we jumped directly via `txs`.
+                if entry.signature == *before_sig || k.as_ref() == seek_key.as_slice() {
+                    continue;
+                }
+            }
+
+            if let Some(until_sig) = until {
+                if entry.signature == *until_sig {
+                    break;
+                }
+                if let Some((u_slot, u_idx)) = until_pos {
+                    if (entry.slot, entry.tx_index) <= (u_slot, u_idx) {
+                        break;
+                    }
+                }
+            }
+
+            out.push(entry);
+            if out.len() >= limit {
+                break;
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Records all writable keys modified in `slot` while a snapshot is loading so they can be reconciled later.
+    pub fn record_dirty_slot(&self, slot: u64, writable_keys: &[[u8; 32]]) -> Result<()> {
+        if writable_keys.is_empty() {
+            return Ok(());
+        }
+        let cf = self.cf(CF_DIRTY_SLOTS)?;
+
+        let mut unique = HashSet::with_capacity(writable_keys.len());
+        let mut payload = Vec::with_capacity(writable_keys.len() * 32);
+        for k in writable_keys {
+            if unique.insert(*k) {
+                payload.extend_from_slice(k);
+            }
+        }
+
+        let seq = self.dirty_seq.fetch_add(1, Ordering::Relaxed);
+        let mut key = [0u8; 16];
+        key[0..8].copy_from_slice(&slot.to_be_bytes());
+        key[8..16].copy_from_slice(&seq.to_be_bytes());
+
+        self.db.put_cf(&cf, key, payload)?;
+        Ok(())
+    }
+
+    /// Scans `dirty_slots` for every `slot > snap_slot`, marks any account whose stored `slot <= snap_slot`
+    /// as `stale = true`, deletes processed `dirty_slots` entries `<= snap_slot`, and returns the number
+    /// of accounts reconciled.
+    pub fn reconcile_dirty_since(&self, snap_slot: u64) -> Result<u64> {
+        let cf_dirty = self.cf(CF_DIRTY_SLOTS)?;
+        let cf_accounts = self.cf(CF_ACCOUNTS)?;
+
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+
+        let mut old_dirty_keys: Vec<Vec<u8>> = Vec::new();
+        let mut dirty_pubkeys: HashSet<[u8; 32]> = HashSet::new();
+
+        for item in self.db.iterator_cf(&cf_dirty, IteratorMode::Start) {
+            let (k, v) = item?;
+            if k.len() < 8 {
+                old_dirty_keys.push(k.to_vec());
+                continue;
+            }
+            let slot = u64::from_be_bytes(k[0..8].try_into().unwrap());
+            if slot <= snap_slot {
+                old_dirty_keys.push(k.to_vec());
+            } else {
+                for chunk in v.chunks_exact(32) {
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(chunk);
+                    dirty_pubkeys.insert(pk);
+                }
+            }
+        }
+
+        let all_dirty: Vec<[u8; 32]> = dirty_pubkeys.into_iter().collect();
+        let mut reconciled: u64 = 0;
+
+        for chunk in all_dirty.chunks(4096) {
+            let results = self
+                .db
+                .multi_get_cf(chunk.iter().map(|pk| (&cf_accounts, pk.as_slice())));
+            let mut batch = WriteBatch::default();
+            let mut batch_updates = 0usize;
+
+            for (pk, res) in chunk.iter().zip(results.into_iter()) {
+                if let Some(raw) = res? {
+                    if raw.len() >= 8 {
+                        let stored_slot = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                        if stored_slot > snap_slot {
+                            continue;
+                        }
+                    }
+                    let mut acct: StoredAccount =
+                        bincode::deserialize(&raw).context("failed to decode StoredAccount")?;
+                    if acct.slot <= snap_slot && !acct.stale {
+                        acct.stale = true;
+                        let enc = bincode::serialize(&acct)?;
+                        batch.put_cf(&cf_accounts, pk, enc);
+                        reconciled += 1;
+                        batch_updates += 1;
+                    }
+                }
+            }
+
+            if batch_updates > 0 {
+                self.db.write(batch)?;
+            }
+        }
+
+        if !old_dirty_keys.is_empty() {
+            let mut del_batch = WriteBatch::default();
+            for dk in &old_dirty_keys {
+                del_batch.delete_cf(&cf_dirty, dk);
+            }
+            self.db.write(del_batch)?;
+        }
+
+        Ok(reconciled)
+    }
+
+    /// Marks the full snapshot as ready at `snap_slot`, flushing bulk-loaded memtables to disk
+    /// and persisting durable metadata counters in `meta`.
+    pub fn set_snapshot_ready(&self, snap_slot: u64) -> Result<()> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db write lock poisoned"))?;
+
+        // Flush bulk-ingested column families (written with disable_wal = true) to durable SSTs.
+        for cf_name in [CF_ACCOUNTS, CF_OWNER_TOKENS, CF_OWNER_BY_TOKEN, CF_META] {
+            let cf = self.cf(cf_name)?;
+            self.db.flush_cf(&cf)?;
+        }
+
+        let cf_meta = self.cf(CF_META)?;
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&cf_meta, META_SNAPSHOT_READY, [1u8]);
+        batch.put_cf(&cf_meta, META_SNAPSHOT_SLOT, snap_slot.to_le_bytes());
+        batch.put_cf(
+            &cf_meta,
+            META_INDEXED_SLOT,
+            self.indexed_slot.load(Ordering::Acquire).to_le_bytes(),
+        );
+        batch.put_cf(
+            &cf_meta,
+            META_ACCOUNTS_COUNT,
+            self.accounts_count.load(Ordering::Acquire).to_le_bytes(),
+        );
+        batch.put_cf(
+            &cf_meta,
+            META_OWNER_TOKENS_COUNT,
+            self.owner_tokens_count
+                .load(Ordering::Acquire)
+                .to_le_bytes(),
+        );
+        batch.put_cf(
+            &cf_meta,
+            META_BLOCKS_COUNT,
+            self.blocks_count.load(Ordering::Acquire).to_le_bytes(),
+        );
+        batch.put_cf(
+            &cf_meta,
+            META_TXS_COUNT,
+            self.txs_count.load(Ordering::Acquire).to_le_bytes(),
+        );
+        batch.put_cf(
+            &cf_meta,
+            META_SIGS_COUNT,
+            self.sigs_count.load(Ordering::Acquire).to_le_bytes(),
+        );
+
+        let mut wopts = WriteOptions::default();
+        wopts.set_sync(true);
+        self.db.write_opt(batch, &wopts)?;
+
+        self.snapshot_slot.store(snap_slot, Ordering::Release);
+        self.snapshot_ready.store(true, Ordering::Release);
+
+        let _ = ALL_CFS; // keep constant referenced
+        Ok(())
+    }
+
+    pub fn is_snapshot_ready(&self) -> bool {
+        self.snapshot_ready.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot_slot(&self) -> u64 {
+        self.snapshot_slot.load(Ordering::Acquire)
+    }
+
+    pub fn indexed_slot(&self) -> u64 {
+        self.indexed_slot.load(Ordering::Acquire)
+    }
+
+    /// Computes live storage and indexing telemetry combined with current `SnapshotProgress`.
+    pub fn stats(&self, progress: SnapshotProgress) -> StateStats {
+        let snapshot_ready = self.is_snapshot_ready();
+        let snapshot_slot = self.snapshot_slot();
+        let indexed_slot = self.indexed_slot();
+        StateStats {
+            ready: snapshot_ready || indexed_slot > 0,
+            snapshot_ready,
+            snapshot_slot,
+            indexed_slot,
+            accounts_count: self.accounts_count.load(Ordering::Relaxed),
+            owner_tokens_count: self.owner_tokens_count.load(Ordering::Relaxed),
+            blocks_count: self.blocks_count.load(Ordering::Relaxed),
+            txs_count: self.txs_count.load(Ordering::Relaxed),
+            sigs_count: self.sigs_count.load(Ordering::Relaxed),
+            disk_bytes: dir_size_bytes(&self.path),
+            snapshot: progress,
+        }
+    }
+}
+
+#[inline]
+fn owner_token_key(owner: &[u8; 32], token_account: &[u8; 32]) -> [u8; 64] {
+    let mut key = [0u8; 64];
+    key[0..32].copy_from_slice(owner);
+    key[32..64].copy_from_slice(token_account);
+    key
+}
+
+#[inline]
+fn addr_sig_key(addr: &[u8; 32], slot: u64, tx_index: u32) -> [u8; 44] {
+    let mut key = [0u8; 44];
+    key[0..32].copy_from_slice(addr);
+    key[32..40].copy_from_slice(&(!slot).to_be_bytes());
+    key[40..44].copy_from_slice(&(!tx_index).to_be_bytes());
+    key
+}
+
+/// Computes the lexicographically smallest 32-byte key strictly greater than `prefix`,
+/// or `None` if `prefix` is all `0xff`.
+fn next_prefix_32(prefix: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut upper = *prefix;
+    for b in upper.iter_mut().rev() {
+        if *b < 0xff {
+            *b += 1;
+            return Some(upper);
+        }
+        *b = 0;
+    }
+    None
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID};
+    use tempfile::tempdir;
+
+    fn make_token_account(
+        program: [u8; 32],
+        mint: [u8; 32],
+        owner: [u8; 32],
+        amount: u64,
+        slot: u64,
+    ) -> StoredAccount {
+        let mut data = vec![0u8; 165];
+        data[0..32].copy_from_slice(&mint);
+        data[32..64].copy_from_slice(&owner);
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = 1; // Initialized
+        StoredAccount {
+            slot,
+            lamports: 2_039_280,
+            owner: program,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data,
+        }
+    }
+
+    #[test]
+    fn accounts_and_owner_tokens_prevent_ghosts_on_reassign_and_close() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let owner_a = [0x0Au8; 32];
+        let owner_b = [0x0Bu8; 32];
+        let mint_1 = [0x11u8; 32];
+        let mint_2 = [0x22u8; 32];
+        let tok_1 = [0xA1u8; 32];
+        let tok_2 = [0xA2u8; 32];
+
+        let acct1 = make_token_account(SPL_TOKEN_PROGRAM_ID, mint_1, owner_a, 500, 100);
+        let acct2 = make_token_account(TOKEN_2022_PROGRAM_ID, mint_2, owner_a, 900, 100);
+        db.put_accounts_batch(&[(tok_1, acct1.clone()), (tok_2, acct2.clone())])
+            .unwrap();
+
+        let batch = db.get_accounts_batch(&[tok_1, tok_2, [0x99; 32]]).unwrap();
+        assert_eq!(batch[0].as_ref(), Some(&acct1));
+        assert_eq!(batch[1].as_ref(), Some(&acct2));
+        assert!(batch[2].is_none());
+
+        // Filter tests for owner_a
+        assert_eq!(db.get_owner_tokens(&owner_a, None, None, 10).unwrap().len(), 2);
+        assert_eq!(
+            db.get_owner_tokens(&owner_a, Some(&mint_1), None, 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            db.get_owner_tokens(&owner_a, None, Some(1), 10).unwrap().len(),
+            1
+        );
+        assert_eq!(db.get_owner_tokens(&owner_a, None, None, 1).unwrap().len(), 1);
+
+        // Reassign tok_1 from owner_a -> owner_b: owner_a must NOT keep a ghost entry!
+        let acct1_reassigned = make_token_account(SPL_TOKEN_PROGRAM_ID, mint_1, owner_b, 500, 101);
+        db.put_account(&tok_1, &acct1_reassigned).unwrap();
+
+        let a_tokens = db.get_owner_tokens(&owner_a, None, None, 10).unwrap();
+        assert_eq!(a_tokens.len(), 1);
+        assert_eq!(a_tokens[0].token_account, tok_2);
+
+        let b_tokens = db.get_owner_tokens(&owner_b, None, None, 10).unwrap();
+        assert_eq!(b_tokens.len(), 1);
+        assert_eq!(b_tokens[0].token_account, tok_1);
+
+        // Close tok_1 (lamports = 0): must vanish from owner_b!
+        let closed = StoredAccount {
+            slot: 102,
+            lamports: 0,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+        db.put_account(&tok_1, &closed).unwrap();
+        assert!(db.get_owner_tokens(&owner_b, None, None, 10).unwrap().is_empty());
+
+        let stats = db.stats(SnapshotProgress::default());
+        assert_eq!(stats.accounts_count, 2);
+        assert_eq!(stats.owner_tokens_count, 1);
+    }
+
+    #[test]
+    fn bulk_snapshot_enforces_monotonic_slot_and_persists_across_reopen() {
+        let dir = tempdir().unwrap();
+        let wallet = [0x33u8; 32];
+        let mint = [0x44u8; 32];
+        let tok = [0x55u8; 32];
+
+        {
+            let db = StateDb::open(dir.path(), 64).unwrap();
+            let newer = make_token_account(SPL_TOKEN_PROGRAM_ID, mint, wallet, 1_000, 200);
+            let (a1, t1) = db.bulk_put_snapshot_batch(&[(tok, newer)]).unwrap();
+            assert_eq!((a1, t1), (1, 1));
+
+            // Older slot in another AppendVec must NOT overwrite slot 200!
+            let older = make_token_account(SPL_TOKEN_PROGRAM_ID, mint, wallet, 50, 150);
+            let (a2, t2) = db.bulk_put_snapshot_batch(&[(tok, older)]).unwrap();
+            assert_eq!((a2, t2), (0, 0));
+
+            let loaded = db.get_account(&tok).unwrap().unwrap();
+            assert_eq!(loaded.slot, 200);
+            assert_eq!(u64::from_le_bytes(loaded.data[64..72].try_into().unwrap()), 1_000);
+
+            db.set_snapshot_ready(200).unwrap();
+            assert!(db.is_snapshot_ready());
+            assert_eq!(db.snapshot_slot(), 200);
+        }
+
+        // Reopen from disk and verify counters and snapshot metadata hydrated accurately.
+        let db2 = StateDb::open(dir.path(), 64).unwrap();
+        assert!(db2.is_snapshot_ready());
+        assert_eq!(db2.snapshot_slot(), 200);
+        let stats = db2.stats(SnapshotProgress::default());
+        assert!(stats.ready);
+        assert_eq!(stats.accounts_count, 1);
+        assert_eq!(stats.owner_tokens_count, 1);
+        assert!(stats.disk_bytes > 0);
+    }
+
+    #[test]
+    fn dirty_slots_reconciliation_and_mark_stale() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let k_old = [1u8; 32];
+        let k_fresh = [2u8; 32];
+        let k_untouched = [3u8; 32];
+
+        let mk = |slot: u64| StoredAccount {
+            slot,
+            lamports: 1_000_000,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+
+        db.put_accounts_batch(&[
+            (k_old, mk(100)),
+            (k_fresh, mk(105)),
+            (k_untouched, mk(100)),
+        ])
+        .unwrap();
+
+        // Dirty at <= snap_slot (should be purged without marking stale)
+        db.record_dirty_slot(99, &[k_untouched]).unwrap();
+        db.record_dirty_slot(100, &[k_untouched]).unwrap();
+        // Dirty at > snap_slot
+        db.record_dirty_slot(102, &[k_old, k_fresh]).unwrap();
+
+        let reconciled = db.reconcile_dirty_since(100).unwrap();
+        assert_eq!(reconciled, 1);
+        assert!(db.get_account(&k_old).unwrap().unwrap().stale);
+        assert!(!db.get_account(&k_fresh).unwrap().unwrap().stale);
+        assert!(!db.get_account(&k_untouched).unwrap().unwrap().stale);
+
+        // mark_stale_if_older must only mark strictly older slots
+        db.mark_stale_if_older(&k_fresh, 105).unwrap();
+        assert!(!db.get_account(&k_fresh).unwrap().unwrap().stale);
+        db.mark_stale_if_older(&k_fresh, 106).unwrap();
+        assert!(db.get_account(&k_fresh).unwrap().unwrap().stale);
+    }
+
+    #[test]
+    fn blocks_txs_and_addr_sigs_ordering_and_pagination() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let addr = [0x77u8; 32];
+        let other = [0x88u8; 32];
+
+        let mk_sig = |n: u8| -> [u8; 64] {
+            let mut s = [0u8; 64];
+            s[0] = n;
+            s[63] = n;
+            s
+        };
+
+        for (slot, idxs) in [(10u64, vec![(0u32, 1u8), (2u32, 2u8)]), (11u64, vec![(1u32, 3u8)])] {
+            let txs: Vec<StoredTx> = idxs
+                .iter()
+                .map(|&(tx_index, tag)| StoredTx {
+                    signature: mk_sig(tag),
+                    slot,
+                    tx_index,
+                    block_time: 1_700_000_000 + slot as i64,
+                    fee: 5_000,
+                    err: if tag == 2 {
+                        Some("InsufficientFunds".to_string())
+                    } else {
+                        None
+                    },
+                    signers: vec![addr],
+                    writable: vec![addr, other],
+                    programs: vec![SYSTEM_PROGRAM_ID],
+                    raw: vec![tag],
+                })
+                .collect();
+
+            let blk = StoredBlock {
+                slot,
+                blockhash: format!("hash-{slot}"),
+                parent_slot: slot - 1,
+                block_time: 1_700_000_000 + slot as i64,
+                tx_count: 5,
+                signatures: txs
+                    .iter()
+                    .map(|t| crate::types::encode_signature(&t.signature))
+                    .collect(),
+            };
+            db.put_block_and_txs(&blk, &txs).unwrap();
+        }
+
+        assert_eq!(db.indexed_slot(), 11);
+        assert_eq!(db.get_block(10).unwrap().unwrap().tx_count, 5);
+        assert!(db.get_tx(&mk_sig(2)).unwrap().unwrap().err.is_some());
+
+        let statuses = db
+            .get_txs_status_batch(&[mk_sig(1), mk_sig(2), mk_sig(99)])
+            .unwrap();
+        assert_eq!(statuses[0], Some((10, None)));
+        assert_eq!(statuses[1], Some((10, Some("InsufficientFunds".to_string()))));
+        assert_eq!(statuses[2], None);
+
+        // Full newest-first order: (slot 11, idx 1) -> (slot 10, idx 2) -> (slot 10, idx 0)
+        let all = db.get_signatures_for_address(&addr, 10, None, None).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].signature, mk_sig(3));
+        assert_eq!(all[1].signature, mk_sig(2));
+        assert_eq!(all[2].signature, mk_sig(1));
+
+        // Pagination with `before` and `until`
+        let page_before = db
+            .get_signatures_for_address(&addr, 10, Some(&mk_sig(3)), None)
+            .unwrap();
+        assert_eq!(page_before.len(), 2);
+        assert_eq!(page_before[0].signature, mk_sig(2));
+        assert_eq!(page_before[1].signature, mk_sig(1));
+
+        let page_between = db
+            .get_signatures_for_address(&addr, 10, Some(&mk_sig(3)), Some(&mk_sig(1)))
+            .unwrap();
+        assert_eq!(page_between.len(), 1);
+        assert_eq!(page_between[0].signature, mk_sig(2));
+
+        // Edge cases: limit == 0, unknown `before` cursor, and 0xff..ff prefix upper bound
+        assert!(db
+            .get_signatures_for_address(&addr, 0, None, None)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_signatures_for_address(&addr, 10, Some(&mk_sig(200)), None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(next_prefix_32(&[0xffu8; 32]), None);
+
+        let max_addr = [0xffu8; 32];
+        let max_tx = StoredTx {
+            signature: mk_sig(77),
+            slot: 12,
+            tx_index: 0,
+            block_time: 1_700_000_012,
+            fee: 5_000,
+            err: None,
+            signers: vec![max_addr],
+            writable: vec![max_addr],
+            programs: vec![SYSTEM_PROGRAM_ID],
+            raw: vec![77],
+        };
+        let max_blk = StoredBlock {
+            slot: 12,
+            blockhash: "hash-12".to_string(),
+            parent_slot: 11,
+            block_time: 1_700_000_012,
+            tx_count: 1,
+            signatures: vec![crate::types::encode_signature(&max_tx.signature)],
+        };
+        db.put_block_and_txs(&max_blk, &[max_tx]).unwrap();
+        let max_sigs = db
+            .get_signatures_for_address(&max_addr, 10, None, None)
+            .unwrap();
+        assert_eq!(max_sigs.len(), 1);
+        assert_eq!(max_sigs[0].signature, mk_sig(77));
+    }
+
+    #[test]
+    fn duplicate_keys_in_single_batch_dedup_cleanly() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let owner_a = [0x11u8; 32];
+        let owner_b = [0x22u8; 32];
+        let mint = [0x33u8; 32];
+        let tok = [0x44u8; 32];
+
+        // Single bulk batch containing an older slot AFTER a newer slot for the same pubkey:
+        // monotonic dedup must preserve slot 250 (owner_a) over slot 120 (owner_b).
+        let (a, t) = db
+            .bulk_put_snapshot_batch(&[
+                (tok, make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner_a, 777, 250)),
+                (tok, make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner_b, 111, 120)),
+            ])
+            .unwrap();
+        assert_eq!((a, t), (1, 1));
+        assert_eq!(db.get_account(&tok).unwrap().unwrap().slot, 250);
+        assert_eq!(db.get_owner_tokens(&owner_a, None, None, 10).unwrap().len(), 1);
+        assert!(db.get_owner_tokens(&owner_b, None, None, 10).unwrap().is_empty());
+
+        let stats = db.stats(SnapshotProgress::default());
+        assert_eq!(stats.accounts_count, 1);
+        assert_eq!(stats.owner_tokens_count, 1);
+    }
+}
