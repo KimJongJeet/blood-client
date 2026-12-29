@@ -1,6 +1,13 @@
 "use client";
 
-import { ArrowClockwise, Check, Copy, Play, Stop } from "@phosphor-icons/react";
+import {
+  ArrowClockwise,
+  Check,
+  Copy,
+  DownloadSimple,
+  Play,
+  Stop,
+} from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExplorerSection } from "@/components/explorer/ExplorerParts";
 import { toClipboard } from "@/lib/clipboard";
@@ -35,6 +42,595 @@ function safeHostname(rawUrl: string): string | null {
 }
 
 const BLOOD_DIRECT_HOST = safeHostname(DIRECT_BLOOD_RPC_ENDPOINT) ?? "rpc.bloodclient.app";
+const PROOF_CARD_WIDTH = 1200;
+const PROOF_CARD_HEIGHT = 675;
+const PROOF_CARD_SCALE = 2;
+const PROOF_PNG_FILENAME = "blood-rpc-benchmark.png";
+
+const PROOF_PALETTE = {
+  bg: "#050505",
+  panel: "#0d0d0e",
+  crimson: "#d3202b",
+  accent: "#ff6f68",
+  bone: "#f7f4f3",
+  up: "#46c988",
+  warn: "#fbbf24",
+  down: "#f0454f",
+  border: "rgba(255, 255, 255, 0.10)",
+  divider: "rgba(255, 255, 255, 0.07)",
+  track: "rgba(255, 255, 255, 0.07)",
+  peerBar: "rgba(247, 244, 243, 0.34)",
+  muted: "rgba(247, 244, 243, 0.56)",
+  subtle: "rgba(247, 244, 243, 0.46)",
+} as const;
+
+function redactCompetitorHost(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "Custom RPC";
+
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      return new URL(trimmed).hostname || "Custom RPC";
+    } catch {
+      return "Custom RPC";
+    }
+  }
+
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?[/?#]/i.test(trimmed)) {
+    try {
+      return new URL(`https://${trimmed}`).hostname || "Custom RPC";
+    } catch {
+      return "Custom RPC";
+    }
+  }
+
+  const cleaned = trimmed
+    .replace(/https?:\/\/[^\s"'<>)]+/gi, (match) => {
+      try {
+        return new URL(match).hostname;
+      } catch {
+        return "Custom RPC";
+      }
+    })
+    .replace(/(api[-_]?key|auth|token|secret|key|password)\s*[:=]\s*[^\s&"'<>)]+/gi, "")
+    .replace(/\?[^\s"'<>)]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return cleaned || "Custom RPC";
+}
+
+function computeMedianMs(values: readonly number[]): number | null {
+  const valid = values
+    .filter((v) => Number.isFinite(v) && v >= 0)
+    .sort((a, b) => a - b);
+  if (valid.length === 0) return null;
+  const mid = Math.floor(valid.length / 2);
+  const raw =
+    valid.length % 2 === 1 ? valid[mid] : (valid[mid - 1] + valid[mid]) / 2;
+  return Math.round(raw * 10) / 10;
+}
+
+function formatMsReadout(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  const rounded = Math.round(ms * 10) / 10;
+  return Number.isInteger(rounded) ? `${rounded} ms` : `${rounded.toFixed(1)} ms`;
+}
+
+function truncateCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+): string {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  const ellipsis = "…";
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (ctx.measureText(text.slice(0, mid) + ellipsis).width <= maxWidth) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return low > 0 ? `${text.slice(0, low).trimEnd()}${ellipsis}` : ellipsis;
+}
+
+function resolveProofFonts(): { display: string; sans: string; mono: string } {
+  const fallbackDisplay = '"Bricolage Grotesque", system-ui, -apple-system, sans-serif';
+  const fallbackSans = '"Instrument Sans", system-ui, -apple-system, sans-serif';
+  const fallbackMono = '"Red Hat Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return { display: fallbackDisplay, sans: fallbackSans, mono: fallbackMono };
+  }
+
+  const rootStyle = window.getComputedStyle(document.documentElement);
+  const displayVar = rootStyle.getPropertyValue("--font-headline").trim();
+  const sansVar = rootStyle.getPropertyValue("--font-text").trim();
+  const monoVar = rootStyle.getPropertyValue("--font-bytes").trim();
+
+  return {
+    display: displayVar ? `${displayVar}, ${fallbackDisplay}` : fallbackDisplay,
+    sans: sansVar ? `${sansVar}, ${fallbackSans}` : fallbackSans,
+    mono: monoVar ? `${monoVar}, ${fallbackMono}` : fallbackMono,
+  };
+}
+
+function formatUtcTimestamp(date: Date): string {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(date.getUTCDate()).padStart(2, "0");
+  const hh = String(date.getUTCHours()).padStart(2, "0");
+  const mm = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${y}-${m}-${d} ${hh}:${mm} UTC`;
+}
+
+function drawBloodDropGlyph(ctx: CanvasRenderingContext2D, x: number, y: number, px = 2): void {
+  const rows = [
+    "..1..",
+    "..1..",
+    ".121.",
+    ".121.",
+    "12111",
+    "11111",
+    ".111.",
+  ];
+  for (let r = 0; r < rows.length; r++) {
+    for (let c = 0; c < rows[r].length; c++) {
+      const ch = rows[r][c];
+      if (ch === ".") continue;
+      ctx.fillStyle = ch === "2" ? PROOF_PALETTE.accent : PROOF_PALETTE.crimson;
+      ctx.fillRect(x + c * px, y + r * px, px, px);
+    }
+  }
+}
+
+function renderBenchmarkProofCanvas(opts: {
+  rows: readonly BenchmarkRowResult[];
+  competitorLabel: string;
+  edgeColo: string | null;
+  competitorFailureHeadline: string | null;
+}): HTMLCanvasElement | null {
+  if (typeof document === "undefined" || opts.rows.length === 0) return null;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = PROOF_CARD_WIDTH * PROOF_CARD_SCALE;
+  canvas.height = PROOF_CARD_HEIGHT * PROOF_CARD_SCALE;
+
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  ctx.scale(PROOF_CARD_SCALE, PROOF_CARD_SCALE);
+  ctx.textBaseline = "alphabetic";
+
+  const fonts = resolveProofFonts();
+  const safeCompetitor = redactCompetitorHost(opts.competitorLabel);
+  const rows = opts.rows;
+  const summary = computeBenchmarkSummary(rows);
+
+  const sharedRows = rows.filter((r) => r.blood.ok && r.competitor.ok);
+  const bloodMedianSource =
+    sharedRows.length > 0
+      ? sharedRows.map((r) => r.blood.ms)
+      : rows.filter((r) => r.blood.ok).map((r) => r.blood.ms);
+  const peerMedianSource =
+    sharedRows.length > 0
+      ? sharedRows.map((r) => r.competitor.ms)
+      : rows.filter((r) => r.competitor.ok).map((r) => r.competitor.ms);
+
+  const bloodMedianMs = computeMedianMs(bloodMedianSource);
+  const peerMedianMs = computeMedianMs(peerMedianSource);
+  const serverLatencies = rows
+    .map((r) => r.blood.serverLatencyMs)
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0);
+  const bloodMedianSrvMs = computeMedianMs(serverLatencies);
+
+  let chartMaxMs = 50;
+  for (const row of rows) {
+    if (row.blood.ok && row.blood.ms > chartMaxMs) chartMaxMs = row.blood.ms;
+    if (row.competitor.ok && row.competitor.ms > chartMaxMs) chartMaxMs = row.competitor.ms;
+  }
+
+  // 1. Obsidian ground + restrained top-left crimson wash + top crimson rule
+  ctx.fillStyle = PROOF_PALETTE.bg;
+  ctx.fillRect(0, 0, PROOF_CARD_WIDTH, PROOF_CARD_HEIGHT);
+
+  const wash = ctx.createRadialGradient(0, 0, 0, 0, 0, 520);
+  wash.addColorStop(0, "rgba(211, 32, 43, 0.14)");
+  wash.addColorStop(0.55, "rgba(211, 32, 43, 0.04)");
+  wash.addColorStop(1, "rgba(5, 5, 5, 0)");
+  ctx.fillStyle = wash;
+  ctx.fillRect(0, 0, PROOF_CARD_WIDTH, 320);
+
+  ctx.fillStyle = PROOF_PALETTE.crimson;
+  ctx.fillRect(0, 0, PROOF_CARD_WIDTH, 4);
+
+  const padX = 48;
+  const contentW = PROOF_CARD_WIDTH - padX * 2;
+  const rightEdge = PROOF_CARD_WIDTH - padX;
+
+  // 2. Header band
+  drawBloodDropGlyph(ctx, padX, 34, 2);
+
+  ctx.textAlign = "left";
+  ctx.font = `700 12px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.accent;
+  ctx.fillText("BLOOD CLIENT", padX + 18, 46);
+  const brandW = ctx.measureText("BLOOD CLIENT").width;
+
+  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.muted;
+  ctx.fillText("  ·  LIVE BROWSER-MEASURED RPC BENCHMARK", padX + 18 + brandW, 46);
+
+  ctx.font = `700 30px ${fonts.display}`;
+  ctx.fillStyle = PROOF_PALETTE.bone;
+  const headline = truncateCanvasText(ctx, `Blood RPC vs ${safeCompetitor}`, 720);
+  ctx.fillText(headline, padX, 88);
+
+  ctx.textAlign = "right";
+  ctx.font = `600 12.5px ${fonts.mono}`;
+  ctx.fillStyle = "rgba(247, 244, 243, 0.80)";
+  const routeLine = opts.edgeColo
+    ? `Direct · ${BLOOD_DIRECT_HOST} · ${opts.edgeColo} Edge`
+    : `Direct · ${BLOOD_DIRECT_HOST}`;
+  ctx.fillText(truncateCanvasText(ctx, routeLine, 370), rightEdge, 50);
+
+  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.subtle;
+  ctx.fillText(
+    `${formatUtcTimestamp(new Date())} · ${rows.length} live ${rows.length === 1 ? "call" : "calls"}`,
+    rightEdge,
+    74,
+  );
+
+  // 3. Three-column hairline KPI strip
+  const kpiY = 114;
+  const kpiH = 104;
+  const colW = contentW / 3;
+
+  ctx.fillStyle = PROOF_PALETTE.panel;
+  ctx.fillRect(padX, kpiY, contentW, kpiH);
+  ctx.strokeStyle = PROOF_PALETTE.border;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(padX + 0.5, kpiY + 0.5, contentW - 1, kpiH - 1);
+
+  // Crimson top rule over Blood RPC cell
+  ctx.fillStyle = PROOF_PALETTE.crimson;
+  ctx.fillRect(padX, kpiY, colW, 2);
+
+  // Vertical column dividers
+  ctx.fillStyle = PROOF_PALETTE.border;
+  ctx.fillRect(padX + colW, kpiY, 1, kpiH);
+  ctx.fillRect(padX + colW * 2, kpiY, 1, kpiH);
+
+  // KPI 1: Blood RPC Median
+  const col1X = padX + 20;
+  ctx.textAlign = "left";
+  ctx.font = `600 11px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.muted;
+  ctx.fillText("BLOOD RPC MEDIAN", col1X, kpiY + 26);
+
+  ctx.textAlign = "right";
+  ctx.font = `700 11px ${fonts.mono}`;
+  ctx.fillStyle =
+    summary.bloodTotalExternalRpcCalls === 0 ? PROOF_PALETTE.up : PROOF_PALETTE.warn;
+  ctx.fillText(
+    `${summary.bloodTotalExternalRpcCalls} EXTERNAL RPC`,
+    padX + colW - 20,
+    kpiY + 26,
+  );
+
+  ctx.textAlign = "left";
+  ctx.font = `700 32px ${fonts.mono}`;
+  ctx.fillStyle = bloodMedianMs !== null ? PROOF_PALETTE.bone : PROOF_PALETTE.down;
+  ctx.fillText(
+    bloodMedianMs !== null ? formatMsReadout(bloodMedianMs) : "Failed",
+    col1X,
+    kpiY + 68,
+  );
+
+  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.muted;
+  const bloodSub = [
+    bloodMedianSrvMs !== null ? `srv ${formatServerMs(bloodMedianSrvMs)} ms` : null,
+    summary.bloodAvgMs !== null ? `avg ${summary.bloodAvgMs} ms` : null,
+    `${summary.bloodOkCount}/${rows.length} ok`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  ctx.fillText(truncateCanvasText(ctx, bloodSub, colW - 40), col1X, kpiY + 91);
+
+  // KPI 2: Competitor Median
+  const col2X = padX + colW + 20;
+  ctx.textAlign = "left";
+  ctx.font = `600 11px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.muted;
+  ctx.fillText(
+    truncateCanvasText(ctx, `${safeCompetitor.toUpperCase()} MEDIAN`, colW - 40),
+    col2X,
+    kpiY + 26,
+  );
+
+  const peerHeadline =
+    peerMedianMs !== null
+      ? formatMsReadout(peerMedianMs)
+      : (opts.competitorFailureHeadline ?? "Failed");
+  ctx.font = peerMedianMs !== null ? `700 32px ${fonts.mono}` : `700 22px ${fonts.mono}`;
+  ctx.fillStyle =
+    peerMedianMs !== null
+      ? "rgba(247, 244, 243, 0.88)"
+      : peerHeadline.includes("429")
+        ? PROOF_PALETTE.warn
+        : PROOF_PALETTE.down;
+  ctx.fillText(truncateCanvasText(ctx, peerHeadline, colW - 40), col2X, kpiY + 68);
+
+  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.muted;
+  const peerSub =
+    peerMedianMs !== null
+      ? [
+          summary.peerAvgMs !== null ? `avg ${summary.peerAvgMs} ms` : null,
+          `${summary.peerOkCount}/${rows.length} ok`,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : `${summary.peerOkCount}/${rows.length} ok · ${rows.length - summary.peerOkCount} failed`;
+  ctx.fillText(truncateCanvasText(ctx, peerSub, colW - 40), col2X, kpiY + 91);
+
+  // KPI 3: Win Multiplier / Result
+  const col3X = padX + colW * 2 + 20;
+  let winHeadline = "—";
+  let winColor: string = PROOF_PALETTE.muted;
+  let winSub = `Blood ${summary.bloodOkCount}/${rows.length} vs ${safeCompetitor} ${summary.peerOkCount}/${rows.length}`;
+
+  if (
+    sharedRows.length > 0 &&
+    bloodMedianMs !== null &&
+    peerMedianMs !== null &&
+    bloodMedianMs > 0
+  ) {
+    const medianRatio = peerMedianMs / bloodMedianMs;
+    const medianDiff = peerMedianMs - bloodMedianMs;
+    if (medianRatio >= 1.05) {
+      winHeadline = `${formatRatio(medianRatio)}x faster`;
+      winColor = PROOF_PALETTE.up;
+    } else if (medianRatio >= 0.95) {
+      winHeadline = "Parity (1.00x)";
+      winColor = PROOF_PALETTE.bone;
+    } else {
+      winHeadline = `${formatRatio(1 / medianRatio)}x slower`;
+      winColor = PROOF_PALETTE.warn;
+    }
+    const callsWord = sharedRows.length === 1 ? "call" : "calls";
+    winSub = `${sharedRows.length} shared ${callsWord} · ${medianDiff >= 0 ? "-" : "+"}${formatMsReadout(Math.abs(medianDiff))} median`;
+  } else if (summary.bloodOkCount > 0 && summary.peerOkCount === 0) {
+    winColor = PROOF_PALETTE.up;
+    if (rows.some((r) => r.competitor.httpStatus === 429)) {
+      winHeadline = "Survived 429";
+    } else if (
+      rows.some((r) => r.competitor.httpStatus === 401 || r.competitor.httpStatus === 403)
+    ) {
+      winHeadline = "Zero auth needed";
+    } else {
+      winHeadline = `Blood ${summary.bloodOkCount}/${rows.length} ok`;
+    }
+  }
+
+  ctx.textAlign = "left";
+  ctx.font = `600 11px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.muted;
+  ctx.fillText(
+    sharedRows.length > 0 ? "WIN MULTIPLIER" : "BENCHMARK RESULT",
+    col3X,
+    kpiY + 26,
+  );
+
+  ctx.font = `700 30px ${fonts.mono}`;
+  ctx.fillStyle = winColor;
+  ctx.fillText(truncateCanvasText(ctx, winHeadline, colW - 40), col3X, kpiY + 68);
+
+  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.muted;
+  ctx.fillText(truncateCanvasText(ctx, winSub, colW - 40), col3X, kpiY + 91);
+
+  // 4. Method Breakdown Table
+  const tableY = 236;
+  const headerH = 34;
+  const rowH = 55;
+  const visibleRows = rows.slice(0, 6);
+  const tableH = headerH + Math.max(visibleRows.length, 1) * rowH;
+
+  ctx.fillStyle = PROOF_PALETTE.panel;
+  ctx.fillRect(padX, tableY, contentW, tableH);
+  ctx.strokeStyle = PROOF_PALETTE.border;
+  ctx.lineWidth = 1;
+  ctx.strokeRect(padX + 0.5, tableY + 0.5, contentW - 1, tableH - 1);
+
+  // Table header band
+  ctx.fillStyle = "rgba(255, 255, 255, 0.025)";
+  ctx.fillRect(padX + 1, tableY + 1, contentW - 2, headerH - 1);
+  ctx.fillStyle = PROOF_PALETTE.border;
+  ctx.fillRect(padX, tableY + headerH, contentW, 1);
+
+  const methodX = padX + 20;
+  const methodW = 256;
+  const bloodX = padX + 296;
+  const barW = 330;
+  const peerX = bloodX + barW + 28;
+  const deltaRightX = rightEdge - 20;
+
+  ctx.textAlign = "left";
+  ctx.font = `600 11px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.muted;
+  ctx.fillText("METHOD", methodX, tableY + 21);
+  ctx.fillText("BLOOD RPC (RTT · SRV)", bloodX, tableY + 21);
+  ctx.fillText(
+    truncateCanvasText(ctx, `${safeCompetitor.toUpperCase()} (RTT)`, barW),
+    peerX,
+    tableY + 21,
+  );
+  ctx.textAlign = "right";
+  ctx.fillText("DELTA", deltaRightX, tableY + 21);
+
+  visibleRows.forEach((row, idx) => {
+    const rowTop = tableY + headerH + idx * rowH;
+
+    if (idx % 2 === 1) {
+      ctx.fillStyle = "rgba(255, 255, 255, 0.012)";
+      ctx.fillRect(padX + 1, rowTop, contentW - 2, rowH);
+    }
+    if (idx > 0) {
+      ctx.fillStyle = PROOF_PALETTE.divider;
+      ctx.fillRect(padX + 1, rowTop, contentW - 2, 1);
+    }
+
+    // Col 1: Method + detail
+    ctx.textAlign = "left";
+    ctx.font = `600 13.5px ${fonts.mono}`;
+    ctx.fillStyle = PROOF_PALETTE.bone;
+    ctx.fillText(truncateCanvasText(ctx, row.method, methodW), methodX, rowTop + 23);
+
+    ctx.font = `400 11px ${fonts.sans}`;
+    ctx.fillStyle = PROOF_PALETTE.subtle;
+    ctx.fillText(truncateCanvasText(ctx, row.detail, methodW), methodX, rowTop + 41);
+
+    // Col 2: Blood RTT, server ms, source / RPC calls, crimson bar
+    if (row.blood.ok) {
+      ctx.textAlign = "left";
+      ctx.font = `700 13px ${fonts.mono}`;
+      ctx.fillStyle = PROOF_PALETTE.bone;
+      const msText = `${row.blood.ms} ms`;
+      ctx.fillText(msText, bloodX, rowTop + 23);
+      const msW = ctx.measureText(msText).width;
+
+      if (
+        row.blood.serverLatencyMs !== null &&
+        row.blood.serverLatencyMs !== undefined &&
+        Number.isFinite(row.blood.serverLatencyMs)
+      ) {
+        ctx.font = `500 11px ${fonts.mono}`;
+        ctx.fillStyle = PROOF_PALETTE.muted;
+        ctx.fillText(` · ${formatServerMs(row.blood.serverLatencyMs)} ms srv`, bloodX + msW, rowTop + 23);
+      }
+
+      const rpcCalls =
+        typeof row.blood.bloodRpcCalls === "number" && Number.isFinite(row.blood.bloodRpcCalls)
+          ? row.blood.bloodRpcCalls
+          : null;
+      ctx.textAlign = "right";
+      ctx.font = `600 10.5px ${fonts.mono}`;
+      if (rpcCalls !== null) {
+        const rpcLabel = `${rpcCalls} RPC`;
+        ctx.fillStyle = rpcCalls === 0 ? PROOF_PALETTE.up : PROOF_PALETTE.warn;
+        ctx.fillText(rpcLabel, bloodX + barW, rowTop + 23);
+        const rpcW = ctx.measureText(rpcLabel).width;
+        const srcText = `${row.blood.bloodSource ?? "blood-rpc"} · `;
+        ctx.font = `500 10.5px ${fonts.mono}`;
+        ctx.fillStyle = PROOF_PALETTE.subtle;
+        ctx.fillText(
+          truncateCanvasText(ctx, srcText, 130),
+          bloodX + barW - rpcW,
+          rowTop + 23,
+        );
+      } else {
+        ctx.font = `500 10.5px ${fonts.mono}`;
+        ctx.fillStyle = PROOF_PALETTE.subtle;
+        ctx.fillText(
+          truncateCanvasText(ctx, row.blood.bloodSource ?? "blood-rpc", 140),
+          bloodX + barW,
+          rowTop + 23,
+        );
+      }
+
+      // Proportional tabular bar (identical scale to competitor column)
+      ctx.fillStyle = PROOF_PALETTE.track;
+      ctx.fillRect(bloodX, rowTop + 34, barW, 7);
+      const fillW = Math.max(8, Math.min(barW, Math.round((row.blood.ms / chartMaxMs) * barW)));
+      ctx.fillStyle = PROOF_PALETTE.crimson;
+      ctx.fillRect(bloodX, rowTop + 34, fillW, 7);
+    } else {
+      ctx.textAlign = "left";
+      ctx.font = `600 12.5px ${fonts.mono}`;
+      ctx.fillStyle = PROOF_PALETTE.down;
+      ctx.fillText(
+        truncateCanvasText(ctx, row.blood.error ?? "Failed", barW),
+        bloodX,
+        rowTop + 23,
+      );
+      ctx.font = `500 11px ${fonts.mono}`;
+      ctx.fillStyle = PROOF_PALETTE.subtle;
+      ctx.fillText(`${row.blood.ms} ms`, bloodX, rowTop + 41);
+    }
+
+    // Col 3: Competitor RTT + bar (or honest HTTP error)
+    if (row.competitor.ok) {
+      ctx.textAlign = "left";
+      ctx.font = `600 13px ${fonts.mono}`;
+      ctx.fillStyle = "rgba(247, 244, 243, 0.85)";
+      ctx.fillText(`${row.competitor.ms} ms`, peerX, rowTop + 23);
+
+      ctx.fillStyle = PROOF_PALETTE.track;
+      ctx.fillRect(peerX, rowTop + 34, barW, 7);
+      const fillW = Math.max(
+        8,
+        Math.min(barW, Math.round((row.competitor.ms / chartMaxMs) * barW)),
+      );
+      ctx.fillStyle = PROOF_PALETTE.peerBar;
+      ctx.fillRect(peerX, rowTop + 34, fillW, 7);
+    } else {
+      const compErr = formatCompetitorError(row.competitor);
+      ctx.textAlign = "left";
+      ctx.font = `600 12.5px ${fonts.mono}`;
+      ctx.fillStyle = compErr.tone.includes("fbbf24") ? PROOF_PALETTE.warn : PROOF_PALETTE.down;
+      ctx.fillText(truncateCanvasText(ctx, compErr.text, barW), peerX, rowTop + 23);
+
+      ctx.font = `500 11px ${fonts.mono}`;
+      ctx.fillStyle = PROOF_PALETTE.subtle;
+      const errMeta = row.competitor.httpStatus
+        ? `HTTP ${row.competitor.httpStatus} · ${row.competitor.ms} ms`
+        : `${row.competitor.ms} ms`;
+      ctx.fillText(errMeta, peerX, rowTop + 41);
+    }
+
+    // Col 4: Delta
+    const delta = renderDelta(row, false);
+    ctx.textAlign = "right";
+    ctx.font = `700 13px ${fonts.mono}`;
+    ctx.fillStyle = delta.tone.includes("text-up")
+      ? PROOF_PALETTE.up
+      : delta.tone.includes("fbbf24")
+        ? PROOF_PALETTE.warn
+        : delta.tone.includes("text-down")
+          ? PROOF_PALETTE.down
+          : "rgba(247, 244, 243, 0.72)";
+    ctx.fillText(delta.text, deltaRightX, rowTop + 32);
+  });
+
+  // 5. Footer bar
+  const footerY = 642;
+  ctx.textAlign = "left";
+  ctx.font = `500 11.5px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.subtle;
+  ctx.fillText(
+    `Equal 1-ping getHealth keep-alive warm-up · Live browser RTT · ${summary.bloodTotalExternalRpcCalls} external RPC`,
+    padX,
+    footerY,
+  );
+
+  const footerBrand = "bloodclient.app/rpc";
+  ctx.textAlign = "right";
+  ctx.font = `700 14px ${fonts.mono}`;
+  ctx.fillStyle = PROOF_PALETTE.bone;
+  ctx.fillText(footerBrand, rightEdge, footerY);
+  const footerBrandW = ctx.measureText(footerBrand).width;
+
+  ctx.fillStyle = PROOF_PALETTE.crimson;
+  ctx.fillRect(rightEdge - footerBrandW - 18, footerY - 10, 8, 8);
+
+  return canvas;
+}
 
 function getCompetitorMeta(
   preset: CompetitorPreset,
@@ -146,16 +742,19 @@ export function RpcBenchmark() {
   );
   const [runShortLabel, setRunShortLabel] = useState<string>("PublicNode");
   const [copiedProof, setCopiedProof] = useState(false);
+  const [exportedPng, setExportedPng] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const customInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
       clearTimeout(copyTimerRef.current);
+      clearTimeout(exportTimerRef.current);
     };
   }, []);
 
@@ -225,6 +824,7 @@ export function RpcBenchmark() {
     setPreset(next);
     setPartialRows({});
     setCopiedProof(false);
+    setExportedPng(false);
     if (next !== "custom") {
       setCustomTouched(false);
     }
@@ -260,6 +860,7 @@ export function RpcBenchmark() {
 
     setPartialRows({});
     setCopiedProof(false);
+    setExportedPng(false);
     setRunCompetitorLabel(targetFullLabel);
     setRunShortLabel(targetShortLabel);
     setPhase("warmup");
@@ -325,6 +926,45 @@ export function RpcBenchmark() {
     }
     return "Blocked / Failed";
   }, [rows, summary.competitorSuccesses]);
+
+  const handleExportPng = useCallback(() => {
+    if (running || rows.length === 0) return;
+    const canvas = renderBenchmarkProofCanvas({
+      rows,
+      competitorLabel: activeFullLabel,
+      edgeColo: detectedEdgeColo,
+      competitorFailureHeadline,
+    });
+    if (!canvas) return;
+
+    const triggerDownload = (href: string, revoke: boolean) => {
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = PROOF_PNG_FILENAME;
+      link.rel = "noopener";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      if (revoke) {
+        setTimeout(() => URL.revokeObjectURL(href), 1500);
+      }
+      setExportedPng(true);
+      clearTimeout(exportTimerRef.current);
+      exportTimerRef.current = setTimeout(() => setExportedPng(false), 1500);
+    };
+
+    if (typeof canvas.toBlob === "function") {
+      canvas.toBlob((blob) => {
+        if (blob) {
+          triggerDownload(URL.createObjectURL(blob), true);
+        } else {
+          triggerDownload(canvas.toDataURL("image/png"), false);
+        }
+      }, "image/png");
+    } else {
+      triggerDownload(canvas.toDataURL("image/png"), false);
+    }
+  }, [activeFullLabel, competitorFailureHeadline, detectedEdgeColo, rows, running]);
 
   // Honest shared-row speed delta headline for the 3rd summary cell.
   const speedDeltaDisplay = useMemo(() => {
@@ -509,6 +1149,23 @@ export function RpcBenchmark() {
                   <Copy size={13} weight="bold" aria-hidden />
                 )}
                 <span>{copiedProof ? "Copied Proof" : "Copy Proof"}</span>
+              </button>
+            )}
+
+            {!running && hasRows && (
+              <button
+                type="button"
+                onClick={handleExportPng}
+                className={`inline-flex h-9 items-center gap-1.5 rounded-[8px] border border-white/12 bg-white/[0.02] px-3 text-[12.5px] font-medium transition-colors hover:border-white/25 ${
+                  exportedPng ? "border-up/40 text-up" : "text-white/80 hover:text-white"
+                }`}
+              >
+                {exportedPng ? (
+                  <Check size={13} weight="bold" aria-hidden />
+                ) : (
+                  <DownloadSimple size={13} weight="bold" aria-hidden />
+                )}
+                <span>{exportedPng ? "Exported PNG" : "Export PNG"}</span>
               </button>
             )}
           </div>

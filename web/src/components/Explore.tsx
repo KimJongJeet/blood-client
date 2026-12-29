@@ -3,14 +3,14 @@ import Link from "next/link";
 import { type Picture, PICTURES } from "@/lib/art";
 import { Pixels } from "./Pixels";
 
-const CARDS: [picture: Picture, name: string, says: string][] = [
-  ["bank", "Blood bank", "What comes in as fees, what it buys back and what it pays for."],
-  ["pulse", "Pulse", "One heartbeat a second, as tall as the packets that came in."],
-  ["clients", "Blood count", "Which client the network runs, one tube for each of them."],
-  ["reach", "Reach", "Every node, placed by how long its answer takes to come back."],
+const CARDS: [href: string, picture: Picture, name: string, says: string][] = [
+  ["/rpc", "reach", "Blood RPC", "0.01ms NVMe JSON-RPC 2.0, Prophet direct QUIC writes, Token DAS, and native WebSocket."],
+  ["/screener", "screener", "Live Screener", "Node-indexed launches, live pairs, OHLCV charts, and one-click Quick Buy at 0% swap fee."],
+  ["/explorer", "verify", "Block Explorer", "Blocks, transactions, wallet X-rays, terminal attribution, and live SOL funding trails."],
+  ["/bank", "bank", "Blood Bank", "On-chain fee ledger tracking creator fee inflows, automated coin buybacks, and node spend."],
 ];
 
-/** The way to four other pages. */
+/** The way to four flagship pages. */
 export function Explore() {
   return (
     <section className="mt-14">
@@ -21,9 +21,9 @@ export function Explore() {
         </Link>
       </div>
       <ul className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        {CARDS.map(([picture, name, says]) => (
-          <li key={picture}>
-            <Link href={`/${picture}`} className="card group relative flex h-full flex-col overflow-hidden rounded-[16px] p-6 transition-colors hover:border-blood focus-visible:border-blood">
+        {CARDS.map(([href, picture, name, says]) => (
+          <li key={href}>
+            <Link href={href} className="card group relative flex h-full flex-col overflow-hidden rounded-[16px] p-6 transition-colors hover:border-blood focus-visible:border-blood">
               <span aria-hidden className="runs absolute inset-x-0 top-0 -translate-y-full transition-transform duration-300 ease-out group-hover:translate-y-0 group-focus-visible:translate-y-0" />
               <Pixels art={PICTURES[picture]} className="h-[66px] w-[72px]" />
               <h3 className="mt-6 flex items-center justify-between gap-3 font-display text-[23px] leading-tight">

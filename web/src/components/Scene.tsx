@@ -55,11 +55,17 @@ export function Scene() {
             <Pixels art={DROPS} className="h-[18px] w-7" /> Solana client written in Blood
           </p>
           <h1 ref={title} className="mt-3 whitespace-nowrap font-display text-[clamp(1.85rem,8.7vw,3.9rem)] leading-[1.1] tracking-[-0.041em] lg:text-[clamp(2.7rem,calc((100vw-560px)/9),3.9rem)]">Every block. No RPC.</h1>
-          <p className="mt-3 max-w-[31rem] text-[clamp(1.05rem,1.4vw,1.19rem)] leading-[1.5] text-white/90">It pulls every block of Solana over UDP, shred by shred, and verifies every Ed25519 signature.</p>
+          <p className="mt-3 max-w-[34rem] text-[clamp(1.05rem,1.4vw,1.19rem)] leading-[1.5] text-white/90">Bare-metal Solana client, 0.01ms NVMe RPC, Prophet direct QUIC writes, and 0%-fee swaps — zero external RPC.</p>
           <div className="pair mt-5 sm:w-fit">
-            <ButtonLink href="/docs" look="bone" after={ArrowRight}>Read the docs</ButtonLink>
-            <ButtonLink href="/nodes" look="quiet" after={ArrowRight}>Explore nodes</ButtonLink>
+            <ButtonLink href="/rpc" look="bone" after={ArrowRight}>Open Blood RPC</ButtonLink>
+            <ButtonLink href="/screener" look="quiet" after={ArrowRight}>Live Screener</ButtonLink>
           </div>
+          <p className="mt-3.5 font-mono text-[12px] leading-[1.6] text-white/60 tabular-nums">
+            <span className="whitespace-nowrap">0.01 ms hot RPC</span> ·{" "}
+            <span className="whitespace-nowrap">0.37 ms 500-token whale</span> ·{" "}
+            <span className="whitespace-nowrap">1.25B NVMe accounts</span> ·{" "}
+            <span className="whitespace-nowrap">0% swap fee</span>
+          </p>
           <div ref={gap} className="h-[190px] sm:h-[270px] lg:h-auto lg:min-h-[180px] lg:flex-1" />
         </div>
         <SwapCard />

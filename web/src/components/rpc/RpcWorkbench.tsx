@@ -235,6 +235,7 @@ const PRESET_LIST: { key: PresetKey; label: string }[] = [
 ];
 
 function compactCount(value: number): string {
+  if (value >= 1_000_000_000) return `${(value / 1_000_000_000).toFixed(2)}B`;
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${Math.round(value / 1_000)}k`;
   return String(Math.round(value));
@@ -1146,13 +1147,22 @@ export function RpcWorkbench() {
       },
       {
         label: "SVM Local State",
-        value: coins !== null ? `${count(coins)} coins` : "…",
+        value:
+          ramAccounts !== null
+            ? `${compactCount(ramAccounts)} accts`
+            : coins !== null
+              ? `${count(coins)} coins`
+              : "1.25B NVMe",
         sub:
-          funders !== null
-            ? ramAccounts !== null
-              ? `${compactCount(funders)} funders · ${compactCount(ramAccounts)} accts`
-              : `${compactCount(funders)} funders · ${compactCount(overview?.svmTrades ?? 0)} trades`
-            : "In-RAM account state",
+          ramAccounts !== null
+            ? coins !== null
+              ? `${count(coins)} coins · ${funders !== null ? `${compactCount(funders)} funders` : "0.01ms hot cache"}`
+              : "NVMe state · 0.01ms hot cache"
+            : coins !== null
+              ? funders !== null
+                ? `1.25B NVMe · ${compactCount(funders)} funders`
+                : `1.25B NVMe · ${compactCount(overview?.svmTrades ?? 0)} trades`
+              : "Full mainnet NVMe · 0.01ms cache",
         tone: "text-bone",
       },
       {

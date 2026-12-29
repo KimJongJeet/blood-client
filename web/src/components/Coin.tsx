@@ -26,20 +26,17 @@ export function CoinChip() {
   const coin = useCoin();
   if (!coin) return null;
   return (
-    <motion.a
-      href={buyAt(coin.mint)}
-      target="_blank"
-      rel="noreferrer"
-      aria-label={`${ticker(coin)} on pump.fun`}
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      transition={{ duration: 0.5 }}
-      className="flex h-11 min-w-0 items-center gap-2 whitespace-nowrap rounded-[10px] border border-white/20 bg-panel px-2.5 text-[16px] font-semibold max-[374px]:px-2 xl:px-3 transition-colors hover:border-accent/60 hover:bg-blood/20"
-    >
-      <Picture src={coin.image} className="size-7 rounded-full max-[410px]:hidden" />
-      <span className="truncate">{ticker(coin)}</span>
-      {coin.cap > 0 && <span className="tabular-nums text-accent max-md:hidden xl:max-[85rem]:hidden"><NumberFlow value={coin.cap} locales="en-US" format={BRIEF} /></span>}
-    </motion.a>
+    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.5 }} className="min-w-0">
+      <Way
+        href={`/screener/${coin.mint}`}
+        aria-label={`Trade ${ticker(coin)} on Blood Screener`}
+        className="flex h-11 min-w-0 items-center gap-2 whitespace-nowrap rounded-[10px] border border-white/20 bg-panel px-2.5 text-[16px] font-semibold max-[374px]:px-2 xl:px-3 transition-colors hover:border-accent/60 hover:bg-blood/20"
+      >
+        <Picture src={coin.image} className="size-7 rounded-full max-[410px]:hidden" />
+        <span className="truncate">{ticker(coin)}</span>
+        {coin.cap > 0 && <span className="tabular-nums text-accent max-md:hidden xl:max-[85rem]:hidden"><NumberFlow value={coin.cap} locales="en-US" format={BRIEF} /></span>}
+      </Way>
+    </motion.div>
   );
 }
 
@@ -67,10 +64,19 @@ export function CoinBand() {
               See the blood bank <ArrowRight size={18} weight="bold" className="transition-transform group-hover:translate-x-1" />
             </Way>
           </p>
-          <ButtonLink href={buyAt(coin.mint)} after={ArrowUpRight} className="col-span-2 sm:w-fit lg:col-span-1 lg:col-start-4 lg:row-span-2 lg:row-start-1">Buy on pump.fun</ButtonLink>
+          <ButtonLink href={`/screener/${coin.mint}`} after={ArrowRight} className="col-span-2 sm:w-fit lg:col-span-1 lg:col-start-4 lg:row-span-2 lg:row-start-1">Trade at 0% fee</ButtonLink>
         </div>
-        <div className="border-t border-white/10 bg-white/[0.045] px-5 sm:px-10">
-          <Address mint={coin.mint} whole className="w-full py-2" />
+        <div className="flex flex-wrap items-center justify-between gap-x-4 border-t border-white/10 bg-white/[0.045] px-5 sm:px-10">
+          <Address mint={coin.mint} whole className="py-2" />
+          <a
+            href={buyAt(coin.mint)}
+            target="_blank"
+            rel="noreferrer"
+            aria-label={`${ticker(coin)} on pump.fun`}
+            className="inline-flex min-h-11 shrink-0 items-center gap-1 py-2 text-[14px] font-medium text-white/55 transition-colors hover:text-white"
+          >
+            pump.fun <ArrowUpRight size={14} weight="bold" aria-hidden />
+          </a>
         </div>
       </div>
     </motion.section>

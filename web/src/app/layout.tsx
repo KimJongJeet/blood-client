@@ -11,8 +11,16 @@ const text = Instrument_Sans({ subsets: ["latin"], variable: "--font-text" });
 const bytes = Red_Hat_Mono({ subsets: ["latin"], variable: "--font-bytes" });
 
 export const metadata: Metadata = {
+  metadataBase: new URL("https://bloodclient.app"),
   title: "Blood Client",
   description: "A Solana client written in Blood. It reads every block live, without an RPC.",
+  openGraph: {
+    siteName: "Blood Client",
+    type: "website",
+  },
+  twitter: {
+    card: "summary_large_image",
+  },
 };
 
 export const viewport: Viewport = { themeColor: "#050505" };

@@ -95,9 +95,9 @@ export function Strip({ launches }: { launches: Launches | null }) {
     night.current!.paint(field, seconds);
   });
 
-  const figures = [
+  const figures: [string, string, string?][] = [
     [launches && launches.minute > 0 ? String(launches.minute) : "-", "new in a minute"],
-    [launches && launches.late > 0 ? `${(launches.late / 1000).toFixed(1)} s` : "-", "behind the block"],
+    ["0%", "swap fee", "0% Blood platform swap fee · On-chain pool and Solana network fees only"],
     [launches ? launches.coins.length.toLocaleString("en-US") : "-", "followed"],
     [sol === null ? "-" : `$${sol.toFixed(2)}`, "SOL"],
   ];
@@ -118,8 +118,8 @@ export function Strip({ launches }: { launches: Launches | null }) {
           <h1 className="font-display text-[30px] leading-none">Screener</h1>
         </div>
         <dl ref={words} className="flex items-center gap-x-4 max-sm:grid max-sm:w-full max-sm:grid-cols-2 max-sm:gap-x-6 max-sm:gap-y-2.5 sm:max-lg:w-full sm:max-lg:justify-between sm:max-lg:gap-x-4 lg:rounded-[10px] lg:bg-black/65 lg:px-3 lg:py-1.5 lg:backdrop-blur-[2px] xl:gap-x-7 xl:px-3.5 min-[90rem]:gap-x-8">
-          {figures.map(([figure, what]) => (
-            <div key={what} className={`flex flex-col-reverse whitespace-nowrap ${what === "followed" ? "max-sm:hidden lg:max-[84rem]:hidden" : ""}`}>
+          {figures.map(([figure, what, tip]) => (
+            <div key={what} title={tip} className={`flex flex-col-reverse whitespace-nowrap ${what === "followed" ? "max-sm:hidden lg:max-[84rem]:hidden" : ""}`}>
               <dt className="mt-1 text-[12px] leading-[1.2] tracking-[-0.01em] text-white/65 sm:text-[13px]">{what === "followed" && <span className="max-sm:hidden">coins </span>}{what}</dt>
               <dd className="figures text-[17px] sm:min-w-[3.25em] sm:text-[23px] lg:text-[21px] xl:text-[23px]">{figure}</dd>
             </div>
