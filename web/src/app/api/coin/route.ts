@@ -12,7 +12,7 @@ export const dynamic = "force-dynamic";
 
 /** The page can be tried out with another coin. */
 const MINT = process.env.COIN ?? COIN;
-const HEART_URL = process.env.HEART_URL ?? (process.env.NODE_ENV === "production" ? "https://plasmaclient-heart.fly.dev" : "http://127.0.0.1:4780");
+const HEART_URL = process.env.HEART_URL ?? "http://127.0.0.1:4780";
 /** Milliseconds between two looks. Jupiter answers 30 requests a minute to those who bring no key. */
 const PACE = 2500;
 /** Ignore heart bank snapshots older than this so stale prices fall through to Blood Node. */
