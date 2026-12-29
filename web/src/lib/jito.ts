@@ -1,5 +1,6 @@
-// Native Jito Block Engine JSON-RPC client with multi-region round-robin load spreading,
-// 429/5xx/network cooldown failover, x-jito-auth support, and sanitized error reporting.
+// Native Jito Block Engine JSON-RPC client with optional Amsterdam relay-first routing,
+// multi-region round-robin load spreading, 429/5xx/network cooldown failover, x-jito-auth
+// support, and sanitized error reporting.
 // Kept free of `server-only` so Node unit tests import it directly under `node --test`.
 
 /** Official Solana mainnet Jito Block Engine tip accounts (verified live via getTipAccounts). */
@@ -25,11 +26,18 @@ export const JITO_BLOCK_ENGINE_REGIONS: readonly string[] = Object.freeze([
 
 export type JitoEncoding = "base58" | "base64";
 
+export type JitoRelayFn = (
+  path: string,
+  body: string,
+  timeoutMs?: number,
+) => Promise<unknown>;
+
 export interface JitoCallOptions {
   uuid?: string;
   regions?: readonly string[];
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  relay?: JitoRelayFn;
 }
 
 export type JitoSendBundleResult =
@@ -37,7 +45,7 @@ export type JitoSendBundleResult =
   | { ok: false; code: number; message: string };
 
 export type JitoSendTxResult =
-  | { ok: true; signature: string; region: string }
+  | { ok: true; signature: string; bundleId?: string; region: string }
   | { ok: false; code: number; message: string };
 
 export type JitoRpcResult<T = unknown> =
@@ -354,6 +362,79 @@ function isValidEncoding(encoding: unknown): encoding is JitoEncoding {
   return encoding === "base58" || encoding === "base64";
 }
 
+function parseRelayError(
+  raw: Record<string, unknown>,
+  fallbackMessage: string,
+  secretUuid?: string,
+): { ok: false; code: number; message: string } | null {
+  if (raw.ok !== false) return null;
+  const code =
+    typeof raw.code === "number" && Number.isFinite(raw.code)
+      ? Math.trunc(raw.code)
+      : JITO_ERR_SERVER;
+  const message = sanitizeJitoErrorMessage(raw.message, fallbackMessage, secretUuid);
+  return { ok: false, code, message };
+}
+
+/** Parses a structured Amsterdam `/state/jito/bundles` relay response (`null` when offline/unparseable). */
+export function parseRelayBundleResponse(
+  raw: unknown,
+  secretUuid?: string,
+): JitoSendBundleResult | null {
+  if (!isPlainObject(raw) || typeof raw.ok !== "boolean") return null;
+  if (!raw.ok) {
+    return parseRelayError(raw, "Jito Block Engine bundle error", secretUuid);
+  }
+  const bundleId = typeof raw.bundleId === "string" ? raw.bundleId.trim() : "";
+  if (!bundleId) return null;
+  const region =
+    typeof raw.region === "string" && raw.region.trim().length > 0
+      ? raw.region.trim()
+      : "amsterdam-relay";
+  return { ok: true, bundleId, region };
+}
+
+/** Parses a structured Amsterdam `/state/jito/transactions` relay response (`null` when offline/unparseable). */
+export function parseRelayTxResponse(
+  raw: unknown,
+  secretUuid?: string,
+): JitoSendTxResult | null {
+  if (!isPlainObject(raw) || typeof raw.ok !== "boolean") return null;
+  if (!raw.ok) {
+    return parseRelayError(raw, "Jito Block Engine transaction error", secretUuid);
+  }
+  const signature = typeof raw.signature === "string" ? raw.signature.trim() : "";
+  if (!signature) return null;
+  const region =
+    typeof raw.region === "string" && raw.region.trim().length > 0
+      ? raw.region.trim()
+      : "amsterdam-relay";
+  const bundleId =
+    typeof raw.bundleId === "string" && raw.bundleId.trim().length > 0
+      ? raw.bundleId.trim()
+      : undefined;
+  return bundleId
+    ? { ok: true, signature, bundleId, region }
+    : { ok: true, signature, region };
+}
+
+/** Parses a structured Amsterdam `/state/jito/statuses` or `/state/jito/inflight` relay response (`null` when offline/unparseable). */
+export function parseRelayRpcResponse<T = unknown>(
+  raw: unknown,
+  secretUuid?: string,
+): JitoRpcResult<T> | null {
+  if (!isPlainObject(raw) || typeof raw.ok !== "boolean") return null;
+  if (!raw.ok) {
+    return parseRelayError(raw, "Jito Block Engine RPC error", secretUuid);
+  }
+  if (!("result" in raw)) return null;
+  const region =
+    typeof raw.region === "string" && raw.region.trim().length > 0
+      ? raw.region.trim()
+      : "amsterdam-relay";
+  return { ok: true, result: raw.result as T, region };
+}
+
 /** Submits an atomic bundle of 1-5 signed Solana transactions to Jito Block Engine. */
 export async function jitoSendBundle(
   encodedTxs: readonly string[],
@@ -390,6 +471,19 @@ export async function jitoSendBundle(
   }
 
   const txs = Array.from(encodedTxs);
+
+  if (typeof opts?.relay === "function") {
+    const relayRaw = await opts
+      .relay(
+        "/state/jito/bundles",
+        JSON.stringify({ transactions: txs, encoding }),
+        resolveTimeoutMs(opts.timeoutMs),
+      )
+      .catch(() => null);
+    const parsed = parseRelayBundleResponse(relayRaw, opts.uuid?.trim() || undefined);
+    if (parsed) return parsed;
+  }
+
   const params: unknown[] = encoding === "base64" ? [txs, { encoding: "base64" }] : [txs];
   const res = await callJitoJsonRpc<unknown>("/api/v1/bundles", "sendBundle", params, opts);
   if (!res.ok) return res;
@@ -424,6 +518,22 @@ export async function jitoSendTransaction(
       code: JITO_ERR_INVALID_PARAMS,
       message: 'encoding must be "base58" or "base64"',
     };
+  }
+
+  if (typeof opts?.relay === "function") {
+    const relayRaw = await opts
+      .relay(
+        "/state/jito/transactions",
+        JSON.stringify({
+          transaction: encodedTx,
+          encoding,
+          bundleOnly: opts.bundleOnly === true,
+        }),
+        resolveTimeoutMs(opts.timeoutMs),
+      )
+      .catch(() => null);
+    const parsed = parseRelayTxResponse(relayRaw, opts.uuid?.trim() || undefined);
+    if (parsed) return parsed;
   }
 
   const path =
@@ -474,10 +584,24 @@ export async function jitoGetBundleStatuses(
     };
   }
 
+  const ids = Array.from(bundleIds);
+
+  if (typeof opts?.relay === "function") {
+    const relayRaw = await opts
+      .relay(
+        "/state/jito/statuses",
+        JSON.stringify({ bundleIds: ids }),
+        resolveTimeoutMs(opts.timeoutMs),
+      )
+      .catch(() => null);
+    const parsed = parseRelayRpcResponse(relayRaw, opts.uuid?.trim() || undefined);
+    if (parsed) return parsed;
+  }
+
   return callJitoJsonRpc(
     "/api/v1/getBundleStatuses",
     "getBundleStatuses",
-    [Array.from(bundleIds)],
+    [ids],
     opts,
   );
 }
@@ -509,10 +633,24 @@ export async function jitoGetInflightBundleStatuses(
     };
   }
 
+  const ids = Array.from(bundleIds);
+
+  if (typeof opts?.relay === "function") {
+    const relayRaw = await opts
+      .relay(
+        "/state/jito/inflight",
+        JSON.stringify({ bundleIds: ids }),
+        resolveTimeoutMs(opts.timeoutMs),
+      )
+      .catch(() => null);
+    const parsed = parseRelayRpcResponse(relayRaw, opts.uuid?.trim() || undefined);
+    if (parsed) return parsed;
+  }
+
   return callJitoJsonRpc(
     "/api/v1/getInflightBundleStatuses",
     "getInflightBundleStatuses",
-    [Array.from(bundleIds)],
+    [ids],
     opts,
   );
 }

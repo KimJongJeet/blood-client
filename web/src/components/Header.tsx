@@ -1,12 +1,15 @@
 "use client";
 
-import { ArrowUpRight, CaretDown, GithubLogo, List, X, XLogo } from "@phosphor-icons/react";
+import { ArrowUpRight, Broadcast, CaretDown, GithubLogo, List, X, XLogo } from "@phosphor-icons/react";
 import { AnimatePresence, motion } from "motion/react";
 import { usePathname, useSelectedLayoutSegment } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import { HEART } from "@/lib/art";
 import { useCoin } from "@/lib/coin";
+import { count } from "@/lib/format";
 import { BLOOD, CODE, type Entry, leaves, NODE, ON_X, OURS, TRADE } from "@/lib/pages";
+import { useWalletTracker } from "@/lib/use-wallet-tracker";
+import { toggleWalletTracker } from "@/lib/wallet-tracker";
 import { CoinChip } from "./Coin";
 import { Mark } from "./Mark";
 import { OnX } from "./OnX";
@@ -41,6 +44,7 @@ export function Header() {
   const inMore = MORE.some(([, entries]) => entries.some(([href]) => href === here));
   const [open, setOpen] = useState<"more" | "all" | null>(null);
   const bar = useRef<HTMLElement>(null);
+  const { wallets: trackedWallets, unreadCount, connected: trackerConnected } = useWalletTracker();
 
   useEffect(() => setOpen(null), [path]);
   useEffect(() => {
@@ -109,6 +113,36 @@ export function Header() {
         {/* The coin takes the place of the words beside the GitHub mark, and some room from the others. */}
         <div className="ml-auto flex min-w-0 items-center gap-2">
           {coin && <CoinChip />}
+          <button
+            type="button"
+            data-tracker-trigger="true"
+            onClick={toggleWalletTracker}
+            title="Live Wallet Tracker (Blood Geyser WS)"
+            aria-label={
+              unreadCount > 0
+                ? `Wallet Tracker, ${unreadCount} unread alerts`
+                : `Wallet Tracker, ${trackedWallets.length} tracked`
+            }
+            className={`${TOOL} min-w-9 grid-flow-col gap-1.5 px-2.5 text-[13px] font-semibold ${
+              unreadCount > 0 ? "" : "max-sm:hidden"
+            }`}
+          >
+            <Broadcast
+              size={16}
+              weight={trackerConnected && trackedWallets.length > 0 ? "fill" : "bold"}
+              className={trackerConnected && trackedWallets.length > 0 ? "text-accent" : "text-white/75"}
+              aria-hidden
+            />
+            <span className={coin ? "max-2xl:sr-only" : "max-md:sr-only"}>Tracker</span>
+            {trackedWallets.length > 0 && (
+              <span className="font-mono text-[11.5px] font-medium tabular-nums text-white/60">
+                {count(trackedWallets.length)}
+              </span>
+            )}
+            {unreadCount > 0 && (
+              <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-accent" />
+            )}
+          </button>
           <a href={OURS} target="_blank" rel="noreferrer" className={`${TOOL} min-w-9 grid-flow-col gap-2 px-2.5 text-[14px] font-semibold max-sm:hidden`}>
             <GithubLogo size={19} weight="fill" /> <span className={coin ? "sr-only" : "max-[86rem]:sr-only"}>Blood Client on GitHub</span>
           </a>
@@ -127,8 +161,32 @@ export function Header() {
         {open === "all" && (
           <motion.nav aria-label="All pages" initial={{ height: 0 }} animate={{ height: "auto" }} exit={{ height: 0 }} transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }} className={`overflow-hidden border-t border-white/10 ${coin ? "xl:hidden" : "lg:hidden"}`}>
             <ul className="mx-auto grid w-full max-w-[1600px] grid-cols-2 gap-x-6 px-3.5 py-4 sm:px-5">
-              <li className="col-span-2 mb-2">
-                <RpcNavButton active={here === "/rpc"} variant="mobile" />
+              <li className="col-span-2 mb-2 flex items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  <RpcNavButton active={here === "/rpc"} variant="mobile" />
+                </div>
+                <button
+                  type="button"
+                  data-tracker-trigger="true"
+                  onClick={() => {
+                    setOpen(null);
+                    toggleWalletTracker();
+                  }}
+                  className="inline-flex h-11 shrink-0 items-center gap-2 rounded-[10px] border border-white/15 bg-white/[0.03] px-3.5 text-[14px] font-semibold text-bone transition-colors hover:border-accent/60 hover:bg-[#2b070c]"
+                >
+                  <Broadcast
+                    size={16}
+                    weight={trackerConnected && trackedWallets.length > 0 ? "fill" : "bold"}
+                    className={trackerConnected && trackedWallets.length > 0 ? "text-accent" : "text-white/75"}
+                    aria-hidden
+                  />
+                  <span>Tracker</span>
+                  {trackedWallets.length > 0 && (
+                    <span className="font-mono text-[12px] font-medium tabular-nums text-white/60">
+                      {count(trackedWallets.length)}
+                    </span>
+                  )}
+                </button>
               </li>
               {[...TRADE, ...NODE, ...CODE]
                 .filter(([href]) => href !== "/rpc")

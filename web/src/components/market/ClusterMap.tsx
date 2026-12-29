@@ -18,6 +18,7 @@ import {
   MagnifyingGlass,
   MagnifyingGlassMinus,
   MagnifyingGlassPlus,
+  Scan,
   X,
 } from "@phosphor-icons/react";
 import { type ReactNode, useCallback, useEffect, useId, useMemo, useState } from "react";
@@ -31,6 +32,7 @@ import type {
 } from "@/lib/forensics-read";
 import { short } from "@/lib/format";
 import { age } from "@/lib/money";
+import { openWalletXRay } from "@/lib/wallet-tracker";
 import {
   ClusterMapGraph,
   computeGraphLayout,
@@ -1629,6 +1631,15 @@ function CreatorProvenanceStrip({
             {copied ? <Check size={12} weight="bold" /> : <Copy size={12} weight="bold" />}
             <span className="max-sm:hidden">{copied ? "Copied" : short(address, 3)}</span>
           </button>
+          <button
+            type="button"
+            onClick={() => openWalletXRay(address)}
+            aria-label={`X-Ray dev funder ${address}`}
+            title="X-Ray wallet (0-RPC holdings & track)"
+            className="grid size-6 place-items-center rounded text-white/55 transition-colors hover:bg-white/10 hover:text-accent"
+          >
+            <Scan size={12} weight="bold" aria-hidden />
+          </button>
           <a
             href={elsewhere("address", address)}
             target="_blank"
@@ -1847,16 +1858,30 @@ function WalletDossier({
           )}
         </div>
 
-        {onPick && (
+        <div className="mt-2.5 flex items-center gap-1.5">
+          {onPick && (
+            <button
+              type="button"
+              onClick={() => onPick(node.address)}
+              className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-[7px] bg-blood px-3 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#b51a24]"
+            >
+              <Funnel size={13} weight="bold" />
+              Filter trades
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => onPick(node.address)}
-            className="mt-2.5 flex h-8 w-full items-center justify-center gap-1.5 rounded-[7px] bg-blood px-3 text-[12.5px] font-semibold text-white transition-colors hover:bg-[#b51a24]"
+            onClick={() => openWalletXRay(node.address)}
+            aria-label={`X-Ray wallet ${node.address}`}
+            title="X-Ray wallet (0-RPC holdings & track)"
+            className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-[7px] border border-white/15 bg-white/[0.04] px-2.5 text-[12.5px] font-semibold text-bone transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white ${
+              onPick ? "shrink-0" : "w-full"
+            }`}
           >
-            <Funnel size={13} weight="bold" />
-            Filter trades
+            <Scan size={13} weight="bold" aria-hidden />
+            <span>X-Ray</span>
           </button>
-        )}
+        </div>
       </div>
 
       {/* Telemetry 2x2 Hairline Grid */}
@@ -2030,13 +2055,13 @@ function WalletDossier({
               const peerExt = asExtNode(peer);
               const peerIsHub = isHubNode(peer);
               return (
-                <li key={address}>
+                <li key={address} className="flex items-center gap-1 transition-colors hover:bg-white/[0.04]">
                   <button
                     type="button"
                     onPointerEnter={() => onHoverAddress(address)}
                     onPointerLeave={() => onHoverAddress(null)}
                     onClick={() => onInspectAddress(address)}
-                    className="flex w-full items-center justify-between gap-2 py-1.5 text-left transition-colors hover:bg-white/[0.04]"
+                    className="flex min-w-0 flex-1 items-center justify-between gap-2 py-1.5 text-left"
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 text-[12px]">
@@ -2057,6 +2082,15 @@ function WalletDossier({
                     <span className="shrink-0 font-mono text-[12px] font-semibold tabular-nums text-white/85">
                       {peerIsHub && peer.pct === 0 ? "Hub" : formatShare(peer.pct)}
                     </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openWalletXRay(address)}
+                    aria-label={`X-Ray wallet ${address}`}
+                    title="X-Ray wallet (0-RPC holdings & track)"
+                    className="grid size-6 shrink-0 place-items-center rounded text-white/40 transition-colors hover:bg-white/10 hover:text-accent"
+                  >
+                    <Scan size={11} weight="bold" aria-hidden />
                   </button>
                 </li>
               );
@@ -2170,6 +2204,15 @@ function TrailAddressLine({
             }`}
           >
             {copied ? <Check size={11} weight="bold" /> : <Copy size={11} weight="bold" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => openWalletXRay(address)}
+            aria-label={`X-Ray wallet ${address}`}
+            title="X-Ray wallet (0-RPC holdings & track)"
+            className="grid size-5 place-items-center rounded text-white/45 transition-colors hover:bg-white/10 hover:text-accent"
+          >
+            <Scan size={11} weight="bold" aria-hidden />
           </button>
           <a
             href={elsewhere("address", address)}
@@ -2367,10 +2410,19 @@ function ConspiracyListPane({
                                 )}
                               </button>
 
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <span className="font-mono font-semibold tabular-nums text-white/80">
+                              <div className="flex shrink-0 items-center gap-1">
+                                <span className="mr-0.5 font-mono font-semibold tabular-nums text-white/80">
                                   {member ? formatShare(member.pct) : "-"}
                                 </span>
+                                <button
+                                  type="button"
+                                  onClick={() => openWalletXRay(wallet)}
+                                  aria-label={`X-Ray wallet ${wallet}`}
+                                  title="X-Ray wallet (0-RPC holdings & track)"
+                                  className="grid size-6 place-items-center rounded text-white/45 transition-colors hover:bg-white/10 hover:text-accent"
+                                >
+                                  <Scan size={11} weight="bold" aria-hidden />
+                                </button>
                                 {onPick && (
                                   <button
                                     type="button"
@@ -2442,13 +2494,13 @@ function ConspiracyListPane({
               }
 
               return (
-                <li key={wallet.address}>
+                <li key={wallet.address} className="flex items-center gap-1 pr-2 transition-colors hover:bg-white/[0.04]">
                   <button
                     type="button"
                     onPointerEnter={() => onHoverWallet(wallet.address)}
                     onPointerLeave={() => onHoverWallet(null)}
                     onClick={() => onSelectWallet(wallet.address)}
-                    className="block w-full px-3.5 py-2 text-left transition-colors hover:bg-white/[0.04]"
+                    className="block min-w-0 flex-1 py-2 pl-3.5 pr-1 text-left"
                   >
                     <div className="flex items-baseline justify-between gap-2 text-[12px]">
                       <div className="flex min-w-0 items-center gap-1.5">
@@ -2469,6 +2521,15 @@ function ConspiracyListPane({
                         {intelParts.join(" · ")}
                       </div>
                     )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openWalletXRay(wallet.address)}
+                    aria-label={`X-Ray wallet ${wallet.address}`}
+                    title="X-Ray wallet (0-RPC holdings & track)"
+                    className="grid size-6 shrink-0 place-items-center rounded text-white/40 transition-colors hover:bg-white/10 hover:text-accent"
+                  >
+                    <Scan size={11} weight="bold" aria-hidden />
                   </button>
                 </li>
               );

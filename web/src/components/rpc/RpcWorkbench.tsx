@@ -125,6 +125,13 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
     cost: "0 RPC",
   },
   {
+    method: "simulateBundle",
+    note: "Jito",
+    engine: "Blood sBPF + NVMe · 1–5 txs",
+    detail: "Sequential 1–5 tx bundle dry-run in local sBPF VM + NVMe state",
+    cost: "0 RPC",
+  },
+  {
     method: "getBundleStatuses",
     note: "Jito",
     engine: "Jito + Blood NVMe",
@@ -189,11 +196,6 @@ function logBarPct(value: number, peak: number): number {
   const safePeak = Math.max(peak, 1000);
   const ratio = Math.log10(safeVal) / Math.log10(safePeak);
   return Math.max(10, Math.min(100, ratio * 100));
-}
-
-function compactSlotTail(slot: number): string {
-  const full = count(slot);
-  return full.length > 7 ? `…${full.slice(-7)}` : full;
 }
 
 function compactStreamSummary(event: StreamEvent): string {
@@ -919,8 +921,8 @@ export function RpcWorkbench() {
       },
       {
         label: "Method Coverage",
-        value: "29 methods",
-        sub: "JSON-RPC · Jito · DAS · WS/SSE",
+        value: "30 RPC · 6 WS",
+        sub: "21 core + 5 Jito bundle + 4 blood_*",
         tone: "text-accent",
       },
     ];
@@ -961,26 +963,32 @@ const [bh, slot] = await Promise.all([
 ]);
 
 const bal = await connection.getBalance(
-  new PublicKey("${liveContext.wallet}")
+  new PublicKey(
+    "${liveContext.wallet}"
+  )
 );
-console.log({ slot, blockhash: bh.blockhash, bal });`,
+console.log({ slot, bh: bh.blockhash, bal });`,
 
-      jito: `// One endpoint for Solana RPC + Jito atomic bundles
+      jito: `// 1. Dry-run 1-5 txs sequentially (0 RPC)
 const RPC = "${RPC_ENDPOINT}";
+const txs = [signedTxBase64, signedTipTxBase64];
 
-// 1. Fetch mainnet Jito tip accounts (0 RPC)
-const { result: tips } = await fetch(RPC, {
+const { result: sim } = await fetch(RPC, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({
     jsonrpc: "2.0",
     id: 1,
-    method: "getTipAccounts",
-    params: [],
+    method: "simulateBundle",
+    params: [{ encodedTransactions: txs }],
   }),
 }).then((r) => r.json());
 
-// 2. Submit 1-5 signed txs atomically (tip tips[0])
+if (sim?.value?.summary !== "succeeded") {
+  throw new Error("Bundle dry-run failed");
+}
+
+// 2. Submit atomically via Jito Block Engine
 const { result: bundleId } = await fetch(RPC, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
@@ -988,14 +996,14 @@ const { result: bundleId } = await fetch(RPC, {
     jsonrpc: "2.0",
     id: 2,
     method: "sendBundle",
-    params: [
-      [signedTxBase64, signedTipTxBase64],
-      { encoding: "base64" },
-    ],
+    params: [txs, { encoding: "base64" }],
   }),
 }).then((r) => r.json());
 
-console.log({ tipAccount: tips[0], bundleId });`,
+console.log({
+  cu: sim.value.totalUnitsConsumed,
+  bundleId,
+});`,
 
       curl: `# 0-RPC live priority fee estimate
 curl -sS -X POST ${RPC_ENDPOINT} \\
@@ -1009,23 +1017,41 @@ curl -sS -X POST ${RPC_ENDPOINT} \\
     }]
   }' | jq .`,
 
-      ws: `const ws = new WebSocket(
+      ws: `const PUMP =
+  "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+const ws = new WebSocket(
   "${WS_ENDPOINT}"
 );
-
-ws.addEventListener("open", () => {
+const sub = (id, method, params) =>
   ws.send(JSON.stringify({
-    jsonrpc: "2.0", id: 1, method: "slotSubscribe"
+    jsonrpc: "2.0", id, method, params,
   }));
-  ws.send(JSON.stringify({
-    jsonrpc: "2.0", id: 2, method: "blocksSubscribe"
-  }));
-});
 
-ws.addEventListener("message", (event) => {
-  const msg = JSON.parse(event.data);
-  console.log(msg.method, msg.params?.result);
-});`,
+ws.onopen = () => {
+  // 1. Pump.fun logs via mentions filter
+  sub(1, "logsSubscribe", [
+    { mentions: [PUMP] },
+    { commitment: "confirmed" },
+  ]);
+  // 2. Real-time account state updates
+  sub(2, "accountSubscribe", [
+    "${liveContext.wallet}",
+    { encoding: "base64" },
+  ]);
+  // 3. Program stream (dataSize + memcmp)
+  sub(3, "programSubscribe", [PUMP, {
+    encoding: "base64",
+    filters: [
+      { dataSize: 150 },
+      { memcmp: { offset: 0, bytes: "4y6pru6YvC7" } },
+    ],
+  }]);
+};
+
+ws.onmessage = (e) => {
+  const { method, params } = JSON.parse(e.data);
+  if (method) console.log(method, params?.result);
+};`,
 
       das: `const res = await fetch("${RPC_ENDPOINT}", {
   method: "POST",
@@ -1080,16 +1106,16 @@ console.log(await res.json());`,
             <span className="font-mono text-[11.5px] text-up">0-RPC reads · QUIC · Jito</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
-            <code className="min-w-0 flex-1 break-all font-mono text-[12.5px] font-semibold text-bone sm:truncate sm:text-[14px]">
+            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[14px]">
               {RPC_ENDPOINT}
             </code>
-            <CopyHashButton value={RPC_ENDPOINT} label="Copy" className="shrink-0" />
+            <CopyHashButton value={RPC_ENDPOINT} label="Copy" compactMobile className="shrink-0" />
           </div>
         </div>
 
         <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
           <div className="flex items-center justify-between gap-2 text-[12px]">
-            <span className="font-medium text-white/65">Native WebSocket</span>
+            <span className="font-medium text-white/65">Native WebSocket · 6 streams</span>
             <a
               href={SSE_PATH}
               target="_blank"
@@ -1101,10 +1127,10 @@ console.log(await res.json());`,
             </a>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
-            <code className="min-w-0 flex-1 break-all font-mono text-[12.5px] font-semibold text-bone sm:truncate sm:text-[14px]">
+            <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[14px]">
               {WS_ENDPOINT}
             </code>
-            <CopyHashButton value={WS_ENDPOINT} label="Copy" className="shrink-0" />
+            <CopyHashButton value={WS_ENDPOINT} label="Copy" compactMobile className="shrink-0" />
           </div>
         </div>
       </section>
@@ -1180,6 +1206,9 @@ console.log(await res.json());`,
         <div className="px-4 py-3.5">
           <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-[12px]">
             <span className="text-white/65">Per-slot priority fee (last 30 SVM blocks · log scale)</span>
+            <span className="font-mono text-[11px] tabular-nums text-white/55 sm:hidden">
+              Peak {formatMicroLamports(chartMax)} µL/CU
+            </span>
             <span className="font-mono text-[11.5px] tabular-nums text-white/85">
               {activeFeeBar
                 ? `Slot #${count(activeFeeBar.slot)} · p50 ${formatMicroLamports(activeFeeBar.p50)} µL/CU${
@@ -1263,10 +1292,12 @@ console.log(await res.json());`,
             </div>
           )}
 
-          <div className="mt-2 flex items-center justify-between font-mono text-[11px] tabular-nums text-white/60">
-            <span>{feeHistory[0] ? `#${count(feeHistory[0].slot)}` : "Oldest slot"}</span>
-            <span>Peak {formatMicroLamports(chartMax)} µL/CU (log)</span>
-            <span>{feeHistory.length > 0 ? `#${count(feeHistory[feeHistory.length - 1].slot)}` : "Latest slot"}</span>
+          <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-white/60">
+            <span className="truncate">{feeHistory[0] ? `#${count(feeHistory[0].slot)}` : "Oldest slot"}</span>
+            <span className="hidden shrink-0 sm:inline">Peak {formatMicroLamports(chartMax)} µL/CU (log)</span>
+            <span className="truncate text-right">
+              {feeHistory.length > 0 ? `#${count(feeHistory[feeHistory.length - 1].slot)}` : "Latest slot"}
+            </span>
           </div>
         </div>
       </ExplorerSection>
@@ -1516,7 +1547,7 @@ console.log(await res.json());`,
           </div>
 
           {/* Stream column header */}
-          <div className="hidden border-b border-white/10 bg-white/[0.015] px-3.5 py-1.5 text-[11px] font-medium text-white/60 sm:grid sm:grid-cols-[52px_minmax(0,1fr)_64px_28px] sm:items-center sm:gap-2">
+          <div className="hidden border-b border-white/10 bg-white/[0.015] px-3.5 py-1.5 text-[11px] font-medium text-white/60 sm:grid sm:grid-cols-[52px_minmax(0,1fr)_96px_30px] sm:items-center sm:gap-2">
             <span>Kind</span>
             <span>Event</span>
             <span className="text-right">Slot</span>
@@ -1560,10 +1591,22 @@ console.log(await res.json());`,
               <p className="mt-1.5 max-w-[34ch] text-[12.5px] leading-relaxed text-white/60">
                 {transport === "sse"
                   ? "Verified blocks, swaps, terminal spoofs, SOL fundings, and priority-fee ticks stream here via /api/stream."
-                  : "Subscribed directly to Blood Node native WebSocket slot and block notifications."}
+                  : "Live Blood Node WebSocket streams for slot, block, signature, account, logs, and program updates."}
               </p>
             </div>
           )}
+
+          {/* Bare-typography WebSocket subscription capability line */}
+          <div className="mt-auto border-t border-white/10 bg-white/[0.02] px-3.5 py-2 text-[11.5px] leading-relaxed text-white/60">
+            <span className="font-medium text-white/75">WS streams:</span>{" "}
+            <span className="font-mono text-white/85">slot</span> ·{" "}
+            <span className="font-mono text-white/85">block</span> ·{" "}
+            <span className="font-mono text-white/85">signature</span> ·{" "}
+            <span className="font-mono text-white/85">account</span> ·{" "}
+            <span className="font-mono text-white/85">logs</span> ·{" "}
+            <span className="font-mono text-white/85">program</span>{" "}
+            <span className="font-mono text-white/55">(memcmp / dataSize)</span>
+          </div>
         </ExplorerSection>
       </div>
 
@@ -1572,7 +1615,7 @@ console.log(await res.json());`,
         {/* Left: Method Support Matrix */}
         <ExplorerSection
           title="Method Coverage Matrix"
-          right={<span className="font-mono text-[12px] text-white/60">21 core + 4 Jito bundle + 4 blood_*</span>}
+          right={<span className="font-mono text-[12px] text-white/60">30 HTTP · 6 WS streams</span>}
           className="min-w-0"
         >
           <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/65 sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_96px] sm:items-center sm:gap-3">
@@ -1646,14 +1689,26 @@ console.log(await res.json());`,
           </button>
 
           <div className="border-t border-white/10 bg-white/[0.02] px-4 py-2.5 text-[12px] leading-relaxed text-white/65">
-            Also supported:{" "}
-            <span className="font-mono text-white/85">getEpochInfo</span>,{" "}
-            <span className="font-mono text-white/85">simulateTransaction</span>,{" "}
-            <span className="font-mono text-white/85">getSignaturesForAddress</span>,{" "}
-            <span className="font-mono text-white/85">getMultipleAccounts</span>,{" "}
-            <span className="font-mono text-white/85">blood_getPriorityFees</span>,{" "}
-            <span className="font-mono text-white/85">blood_getExplorerOverview</span>,{" "}
-            <span className="font-mono text-white/85">blood_getTerminalSpoofs</span>
+            <p>
+              Also supported:{" "}
+              <span className="font-mono text-white/85">getEpochInfo</span>,{" "}
+              <span className="font-mono text-white/85">simulateTransaction</span>,{" "}
+              <span className="font-mono text-white/85">getSignaturesForAddress</span>,{" "}
+              <span className="font-mono text-white/85">getMultipleAccounts</span>,{" "}
+              <span className="font-mono text-white/85">blood_getPriorityFees</span>,{" "}
+              <span className="font-mono text-white/85">blood_getExplorerOverview</span>,{" "}
+              <span className="font-mono text-white/85">blood_getTerminalSpoofs</span>
+            </p>
+            <p className="mt-1">
+              Live WS streams:{" "}
+              <span className="font-mono text-white/85">slotSubscribe</span>,{" "}
+              <span className="font-mono text-white/85">blockSubscribe</span>,{" "}
+              <span className="font-mono text-white/85">signatureSubscribe</span>,{" "}
+              <span className="font-mono text-white/85">accountSubscribe</span>,{" "}
+              <span className="font-mono text-white/85">logsSubscribe</span>,{" "}
+              <span className="font-mono text-white/85">programSubscribe</span>{" "}
+              <span className="font-mono text-white/55">(memcmp / dataSize)</span>
+            </p>
           </div>
         </ExplorerSection>
 
@@ -1690,8 +1745,8 @@ console.log(await res.json());`,
               })}
             </div>
 
-            <div className="max-w-full overflow-x-auto bg-[#080809] p-4">
-              <pre className="w-max min-w-full font-mono text-[12px] leading-[1.6] text-white/90">
+            <div className="max-w-full overflow-x-auto bg-[#080809] p-3 sm:p-4">
+              <pre className="w-max min-w-full font-mono text-[11px] leading-[1.55] text-white/90 sm:text-[12px] sm:leading-[1.6]">
                 <code>{snippets[snippetTab]}</code>
               </pre>
             </div>
@@ -1699,22 +1754,22 @@ console.log(await res.json());`,
 
           <ExplorerSection title="Response Verification Headers" className="min-w-0">
             <dl className="divide-y divide-white/[0.07] text-[12.5px]">
-              <div className="grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.3fr)] gap-3 px-4 py-2.5">
-                <dt className="truncate font-mono font-semibold text-accent">X-Blood-Source</dt>
+              <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">
+                <dt className="whitespace-nowrap font-mono font-semibold text-accent">X-Blood-Source</dt>
                 <dd className="text-white/80">
                   Serving engine (<span className="font-mono text-bone">blood-node</span>,{" "}
                   <span className="font-mono text-bone">blood-svm</span>,{" "}
                   <span className="font-mono text-bone">blood-quic</span>, or cache).
                 </dd>
               </div>
-              <div className="grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.3fr)] gap-3 px-4 py-2.5">
-                <dt className="truncate font-mono font-semibold text-up">X-Blood-Rpc-Calls</dt>
+              <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">
+                <dt className="whitespace-nowrap font-mono font-semibold text-up">X-Blood-Rpc-Calls</dt>
                 <dd className="text-white/80">
                   Upstream third-party RPC calls made for this request (<span className="font-mono text-bone">0</span> on local hits).
                 </dd>
               </div>
-              <div className="grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.3fr)] gap-3 px-4 py-2.5">
-                <dt className="truncate font-mono font-semibold text-bone">X-Blood-Latency-Ms</dt>
+              <div className="flex flex-col gap-1 px-4 py-2.5 sm:grid sm:grid-cols-[184px_minmax(0,1fr)] sm:items-baseline sm:gap-4">
+                <dt className="whitespace-nowrap font-mono font-semibold text-bone">X-Blood-Latency-Ms</dt>
                 <dd className="text-white/80">
                   Server-side execution duration in milliseconds across single or batch JSON-RPC calls.
                 </dd>
@@ -1776,7 +1831,7 @@ function StreamRow({
 
   return (
     <li
-      className={`px-3.5 py-2 sm:grid sm:grid-cols-[52px_minmax(0,1fr)_64px_28px] sm:items-center sm:gap-2 ${
+      className={`px-3.5 py-2 sm:grid sm:grid-cols-[52px_minmax(0,1fr)_96px_30px] sm:items-center sm:gap-2 ${
         isSpoof ? "border-l-2 border-l-[#fbbf24] bg-[#fbbf24]/[0.045] pl-3" : ""
       } ${hiddenOnMobile ? "hidden sm:grid" : ""}`}
     >
@@ -1794,15 +1849,15 @@ function StreamRow({
         {compactText}
       </p>
 
-      {/* Desktop Slot (abbreviated tail with full slot tooltip) */}
+      {/* Desktop Slot (full unclipped slot number) */}
       <div className="hidden text-right sm:block">
         {event.slot > 0 ? (
           <Link
             href={`/explorer/block/${event.slot}`}
             title={`Slot #${count(event.slot)}`}
-            className="font-mono text-[11.5px] tabular-nums text-white/65 transition-colors hover:text-white"
+            className="whitespace-nowrap font-mono text-[11.5px] tabular-nums text-white/65 transition-colors hover:text-white"
           >
-            {compactSlotTail(event.slot)}
+            #{count(event.slot)}
           </Link>
         ) : (
           <span className="font-mono text-[11.5px] text-white/40">—</span>

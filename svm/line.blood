@@ -211,7 +211,7 @@ priv fn Live.hydrate_rpc_batch(mut l: Live, body: [u8]) {
 
 /// Whether a simulate path query string requests inner instructions (`inner=1` or `inner=true`).
 priv fn path_has_inner(path: [u8]) -> bool {
-    if path.eq(b"/market/rpc/simulate?inner=1") { return true }
+    if path.eq(b"/market/rpc/simulate?inner=1") || path.eq(b"/market/rpc/simulate-bundle?inner=1") { return true }
     let q: u64 = NO_PLACE
     for i in 0..path.len() {
         if path[i] == '?' { q = i + 1; break }
@@ -238,6 +238,9 @@ priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes
     } else if path.eq(b"/market/rpc/simulate") || path.starts_with(b"/market/rpc/simulate?") {
         let want_inner = path_has_inner(path)
         .Some(page_rpc_simulate(mut l.bank, l.market.slot, body, want_inner))
+    } else if path.eq(b"/market/rpc/simulate-bundle") || path.starts_with(b"/market/rpc/simulate-bundle?") {
+        let want_inner = path_has_inner(path)
+        .Some(page_rpc_simulate_bundle(mut l.bank, l.market.slot, body, want_inner))
     } else if path.eq(b"/market/rpc/seed") {
         let (seed_slot, keys, json) = apply_rpc_seed(mut l.bank.store, body)
         if keys.len() > 0 && seed_slot > 0 && seed_slot < l.market.slot {

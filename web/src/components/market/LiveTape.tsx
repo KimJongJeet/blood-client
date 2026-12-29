@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUp, CaretDown, Funnel, X } from "@phosphor-icons/react";
+import { ArrowUp, CaretDown, Funnel, Scan, X } from "@phosphor-icons/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ForensicsCluster, ForensicsNode } from "@/lib/forensics-read";
 import { short } from "@/lib/format";
@@ -10,6 +10,7 @@ import type { SafetyReport } from "@/lib/more";
 import { summarizeWalletTerminals } from "@/lib/trade-origin";
 import { type Trade, type Trades as TradesPage, useTradesOf } from "@/lib/trades";
 import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
+import { openWalletXRay } from "@/lib/wallet-tracker";
 import { SolMark } from "../icons/BrandIcons";
 import { SpoofMaskMark, TerminalOriginMark } from "../icons/TerminalIcons";
 import { WalletRoleIcons } from "../icons/WalletRoleIcons";
@@ -616,7 +617,16 @@ export function LiveTape({
               )}
             </span>
           </div>
-          <span className="flex shrink-0 [&_a]:size-6 [&_a]:rounded-[5px] [&_svg]:size-3">
+          <span className="flex shrink-0 items-center gap-0.5 [&_a]:size-6 [&_a]:rounded-[5px] [&_svg]:size-3">
+            <button
+              type="button"
+              onClick={() => openWalletXRay(activeWho)}
+              aria-label={`X-Ray wallet ${activeWho}`}
+              title="X-Ray wallet (0-RPC holdings & track)"
+              className="grid size-6 shrink-0 place-items-center rounded-[5px] text-white/60 transition-colors hover:bg-white/10 hover:text-accent"
+            >
+              <Scan size={12} weight="bold" aria-hidden />
+            </button>
             <Look at={activeWho} />
           </span>
         </div>
@@ -784,7 +794,7 @@ const TapeRow = memo(function TapeRow({
         style={{ width: `${wide}%` }}
       />
       <div
-        className={`${COLUMNS} relative h-[29px] text-[12.5px] tabular-nums transition-colors ${
+        className={`group/row ${COLUMNS} relative h-[29px] text-[12.5px] tabular-nums transition-colors ${
           isMaskedRow ? "hover:bg-[#fbbf24]/[0.07]" : "hover:bg-white/[0.06]"
         }`}
       >
@@ -802,7 +812,7 @@ const TapeRow = memo(function TapeRow({
           tradeOrigin={origin}
           tradeMasked={masked}
           tradeMaskKind={maskKind}
-          className="flex min-w-0 items-center gap-1 overflow-hidden pl-2"
+          className="relative flex min-w-0 items-center gap-1 overflow-hidden pl-2"
         >
           <TerminalOriginMark
             origin={origin}
@@ -825,6 +835,18 @@ const TapeRow = memo(function TapeRow({
             {short(trader, 3)}
           </button>
           {roles.length > 0 && <WalletRoleIcons roles={roles} max={2} size={13} />}
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              openWalletXRay(trader);
+            }}
+            aria-label={`X-Ray wallet ${trader}`}
+            title="X-Ray wallet (0-RPC holdings & track)"
+            className="pointer-events-none absolute right-0 top-1/2 grid size-[20px] -translate-y-1/2 place-items-center rounded-[4px] border border-white/15 bg-[#16161a]/95 text-white/75 opacity-0 shadow-[0_2px_6px_rgba(0,0,0,0.65)] transition-opacity hover:border-accent/60 hover:bg-[#2b070c] hover:text-white focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/row:pointer-events-auto group-hover/row:opacity-100"
+          >
+            <Scan size={11} weight="bold" aria-hidden />
+          </button>
         </WalletTrigger>
         <span
           title={new Date(at).toLocaleString("en-US")}

@@ -2,6 +2,8 @@ import type { Metadata, Viewport } from "next";
 import { Bricolage_Grotesque, Instrument_Sans, Red_Hat_Mono } from "next/font/google";
 import { Footer } from "@/components/Footer";
 import { Header } from "@/components/Header";
+import { WalletTrackerDock } from "@/components/WalletTrackerDock";
+import { WalletXRayDrawer } from "@/components/WalletXRayDrawer";
 import "./globals.css";
 
 const headline = Bricolage_Grotesque({ subsets: ["latin"], axes: ["opsz"], variable: "--font-headline" });
@@ -22,6 +24,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
         <Header />
         {children}
         <Footer />
+        <WalletXRayDrawer />
+        <WalletTrackerDock />
       </body>
     </html>
   );

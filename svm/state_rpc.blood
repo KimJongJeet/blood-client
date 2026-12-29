@@ -14,6 +14,7 @@
 ///   - `POST /market/rpc/accounts`
 ///   - `POST /market/rpc/statuses`
 ///   - `POST /market/rpc/simulate`
+///   - `POST /market/rpc/simulate-bundle`
 ///   - `POST /market/rpc/seed`
 namespace svm
 
@@ -23,6 +24,8 @@ priv const RPC_BATCH_RESPONSE_MAX: u64 = 12_000_000
 priv const RPC_ACCOUNTS_BATCH_MAX: u64 = 100
 priv const RPC_STATUSES_BATCH_MAX: u64 = 256
 priv const RPC_SEED_BATCH_MAX: u64 = 100
+priv const RPC_BUNDLE_TX_MAX: u64 = 5
+priv const RPC_BUNDLE_TX_BYTES_MAX: u64 = 4_096
 priv const RPC_SLOTS_PER_EPOCH: u64 = 432_000
 priv const RPC_TOKENS_MAX: u64 = 60
 priv const RPC_SIGS_DEFAULT: u64 = 64
@@ -1421,14 +1424,10 @@ priv fn rpc_push_sim_inner(mut out: std.bytes.Bytes, inner: [SimInner]) {
     out.push_byte(']')
 }
 
-/// Formats a `SimOutcome` at `slot` into the Level 1 Blood RPC simulation JSON payload.
-priv fn rpc_format_sim_outcome(slot: u64, sim: SimOutcome) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(2_048)
-    out.push_str("{\"slot\":")
-    out.push_u64(slot)
-    out.push_str(",\"sure\":")
-    exp_push_bool(mut out, sim.sure)
-    out.push_str(",\"err\":")
+/// Emits the per-transaction simulation fields (`err`, `logs`, `unitsConsumed`, `loadedAccountsDataSize`,
+/// `returnData`, `innerInstructions`) without surrounding braces.
+priv fn rpc_push_sim_item_fields(mut out: std.bytes.Bytes, sim: SimOutcome) {
+    out.push_str("\"err\":")
     match sim.refusal {
         .Some(r) => rpc_push_refusal(mut out, r),
         .None => out.push_str("null"),
@@ -1455,6 +1454,17 @@ priv fn rpc_format_sim_outcome(slot: u64, sim: SimOutcome) -> Vec<u8> {
     }
     out.push_str(",\"innerInstructions\":")
     rpc_push_sim_inner(mut out, sim.inner)
+}
+
+/// Formats a `SimOutcome` at `slot` into the Level 1 Blood RPC simulation JSON payload.
+priv fn rpc_format_sim_outcome(slot: u64, sim: SimOutcome) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2_048)
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"sure\":")
+    exp_push_bool(mut out, sim.sure)
+    out.push_byte(',')
+    rpc_push_sim_item_fields(mut out, sim)
     out.push_str(",\"missing\":[")
     for i in 0..sim.missing.len() {
         if i > 0 { out.push_byte(',') }
@@ -1467,6 +1477,78 @@ priv fn rpc_format_sim_outcome(slot: u64, sim: SimOutcome) -> Vec<u8> {
     }
     out.push_str("]}")
     out.into_vec()
+}
+
+/// Formats a `BundleSimOutcome` at `slot` into the sequential simulate-bundle JSON response.
+priv fn rpc_format_bundle_outcome(slot: u64, bundle: BundleSimOutcome) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4_096)
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"sure\":")
+    exp_push_bool(mut out, bundle.sure)
+    out.push_str(",\"totalUnitsConsumed\":")
+    out.push_u64(bundle.total_units)
+    out.push_str(",\"failedIndex\":")
+    match bundle.failed_index {
+        .Some(idx) => out.push_u64(idx),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"results\":[")
+    for i in 0..bundle.results.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('{')
+        rpc_push_sim_item_fields(mut out, bundle.results[i])
+        out.push_byte('}')
+    }
+    out.push_str("],\"missing\":[")
+    for i in 0..bundle.missing.len() {
+        if i > 0 { out.push_byte(',') }
+        page_quoted(mut out, bundle.missing[i].text())
+    }
+    out.push_str("],\"stale\":[")
+    for i in 0..bundle.stale.len() {
+        if i > 0 { out.push_byte(',') }
+        page_quoted(mut out, bundle.stale[i].text())
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// Formats an HTTP-friendly JSON error when a `/market/rpc/simulate-bundle` binary body is malformed.
+priv fn rpc_format_bundle_error(slot: u64, msg: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"slot\":")
+    out.push_u64(slot)
+    out.push_str(",\"sure\":true,\"totalUnitsConsumed\":0,\"failedIndex\":null,\"error\":")
+    page_quoted(mut out, msg)
+    out.push_str(",\"results\":[],\"missing\":[],\"stale\":[]}")
+    out.into_vec()
+}
+
+/// Decodes the binary simulate-bundle wire body: `count: u8 (1..=5)` followed by `count` entries of
+/// `tx_len: u32 LE (1..=4096)` + `tx_bytes: [u8; tx_len]`.
+priv fn rpc_parse_simulate_bundle_body(body: [u8]) -> Result<Vec<Vec<u8>>, str> {
+    if body.len() == 0 { return .Err("empty simulate-bundle payload") }
+    let r = std.bytes.Reader.new(body)
+    let .Some(count_b) = r.u8() else { return .Err("malformed simulate-bundle payload") }
+    let count = count_b.to_u64()
+    if count == 0 || count > RPC_BUNDLE_TX_MAX {
+        return .Err("bundle must contain 1 to 5 transactions")
+    }
+    let txs: Vec<Vec<u8>> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let .Some(len_u32) = r.u32_le() else { return .Err("truncated transaction length in bundle") }
+        let tx_len = len_u32.to_u64()
+        if tx_len == 0 || tx_len > RPC_BUNDLE_TX_BYTES_MAX {
+            return .Err("transaction length must be between 1 and 4096 bytes")
+        }
+        let .Some(slice) = r.take(tx_len) else { return .Err("truncated transaction bytes in bundle") }
+        txs.push(slice.to_vec())
+    }
+    if r.remaining() != 0 {
+        return .Err("trailing bytes in simulate-bundle payload")
+    }
+    .Ok(move txs)
 }
 
 /// `POST /market/rpc/accounts`: atomic single-slot batch lookup for up to 100 base58 pubkeys
@@ -1541,6 +1623,16 @@ pub fn page_rpc_statuses_batch(m: Market, body: [u8]) -> Vec<u8> {
 pub fn page_rpc_simulate(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> Vec<u8> {
     let sim = b.simulate(body, want_inner)
     rpc_format_sim_outcome(slot, sim)
+}
+
+/// `POST /market/rpc/simulate-bundle`: pure, sequential, non-mutating simulation of 1 to 5 serialized Solana transactions.
+pub fn page_rpc_simulate_bundle(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> Vec<u8> {
+    let txs = match rpc_parse_simulate_bundle_body(body) {
+        .Ok(list) => move list,
+        .Err(msg) => return rpc_format_bundle_error(slot, msg),
+    }
+    let bundle = b.simulate_bundle(txs, want_inner)
+    rpc_format_bundle_outcome(slot, bundle)
 }
 
 /// Pre-validates a binary `/market/rpc/seed` payload before mutating `Store`.

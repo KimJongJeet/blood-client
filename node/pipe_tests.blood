@@ -142,7 +142,7 @@ test "request_size handles POST /market/rpc/ routes and seed authorization" {
     let right = "X-Send-Key: $WORD\r\n"
 
     // Open RPC routes wait for Content-Length up to RPC_POST_MAX + 1 without auth.
-    for path in ["/market/rpc/accounts", "/market/rpc/statuses", "/market/rpc/simulate", "/market/rpc/simulate?inner=1"] {
+    for path in ["/market/rpc/accounts", "/market/rpc/statuses", "/market/rpc/simulate", "/market/rpc/simulate?inner=1", "/market/rpc/simulate-bundle", "/market/rpc/simulate-bundle?inner=1"] {
         let head_part = "POST $path HTTP/1.1\r\nHost: node\r\nContent-Length: 500\r\n\r\n"
         assert request_size(std.bytes.of_str(head_part)[0..head_part.len() - 1], word) is .None
         assert request_size(std.bytes.of_str(head_part), word) == .Some(head_part.len() + 500)
@@ -177,7 +177,7 @@ test "request_size handles POST /market/rpc/ routes and seed authorization" {
     }
 
     // Unknown POST /market/rpc/* routes do not wait for body.
-    for path in ["/market/rpc/unknown", "/market/rpc/accounts/extra", "/market/rpc/simulate2", "/market/rpc/"] {
+    for path in ["/market/rpc/unknown", "/market/rpc/accounts/extra", "/market/rpc/simulate2", "/market/rpc/simulate-bundle2", "/market/rpc/simulate-bundle/extra", "/market/rpc/"] {
         let head = "POST $path HTTP/1.1\r\n${right}Content-Length: 2048\r\n\r\n"
         assert request_size(std.bytes.of_str(head), word) == .Some(head.len())
     }
@@ -397,5 +397,82 @@ test "Desk enforces HEADER_MAX, accepts reverse-proxy headers, and streams multi
         let frame = l.pipe.queue[0].view_of()
         assert frame[4] == 3 && std.bytes.load_u32_le(frame, 0) == (11 + 16 + seed_len).to_u32()
         assert frame[15..31].eq(b"/market/rpc/seed") && frame[31..frame.len()].eq(seed_body)
+    }
+}
+
+test "Desk accepts POST /market/rpc/simulate-bundle and ?inner=1 into pipe frame type 3" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(1, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+        let right = "X-Send-Key: $WORD\r\n"
+
+        // Before pipe connects, simulate-bundle returns 503.
+        let r503 = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, rpc_post_request("/market/rpc/simulate-bundle", "", b"[]"))?
+        assert r503.view_of().starts_with(b"HTTP/1.1 503 ")
+
+        // Connect the pipe peer via GET /pipe.
+        let pipe_peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move pipe_peer)
+        desk.welcome(listener, mut poll, after(100))
+        let pipe_fd = pending_caller_fd(desk)
+        let pipe_token = pipe_fd.to_u64() + FIRST_CALLER
+        std.sys.Net.send(pipe_peer, std.bytes.of_str("GET /pipe HTTP/1.1\r\n${right}\r\n"))?
+        std.sys.Net.set_nonblocking(pipe_peer, true)?
+        desk.serve(mut poll, pipe_token, pages, mut l, after(110))
+        assert desk.pipe == pipe_fd && l.pipe.open
+        desk.tell(mut l.pipe, mut poll)
+        assert recv_available(pipe_peer).view_of().eq(b"HTTP/1.1 200 OK\r\n\r\n")
+
+        // Enforces Content-Length (411) and RPC_POST_MAX cap (413) on simulate-bundle.
+        let r411 = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, b"POST /market/rpc/simulate-bundle HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r411.view_of().starts_with(b"HTTP/1.1 411 ") && l.pipe.queue.is_empty()
+
+        let over_body = Vec.filled(RPC_POST_MAX + 1, 0x33u8)
+        let r413 = rpc_roundtrip_immediate(addr, listener, mut desk, mut poll, pages, mut l, rpc_post_request("/market/rpc/simulate-bundle?inner=1", "", over_body))?
+        assert r413.view_of().starts_with(b"HTTP/1.1 413 ") && l.pipe.queue.is_empty()
+
+        // Both bare and `?inner=1` routes are accepted without auth, packed into frame type 3, and answered via Said.
+        let cases = [
+            (1u64, "/market/rpc/simulate-bundle", b"[\"txA\",\"txB\"]".to_vec(), b"{\"ok\":true,\"results\":[{\"units\":1200},{\"units\":800}]}".to_vec()),
+            (2u64, "/market/rpc/simulate-bundle?inner=1", b"\x02\x00\x01\xfe\xff".to_vec(), b"{\"ok\":true,\"results\":[{\"units\":1200,\"inner\":[]}]}".to_vec()),
+        ]
+        for (qnum, path, payload, reply_json) in cases {
+            let client = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            desk.welcome(listener, mut poll, after(200 + qnum * 20))
+            let client_fd = pending_caller_fd(desk)
+            let client_token = client_fd.to_u64() + FIRST_CALLER
+            std.sys.Net.send(client, rpc_post_request(path, "", payload))?
+            std.sys.Net.set_nonblocking(client, true)?
+            desk.serve(mut poll, client_token, pages, mut l, after(205 + qnum * 20))
+            assert l.pipe.asked == qnum && desk.asked.contains(qnum)
+
+            desk.tell(mut l.pipe, mut poll)
+            let frame = recv_available(pipe_peer)
+            let expect_path = std.bytes.of_str(path)
+            assert std.bytes.load_u32_le(frame, 0) == (11 + expect_path.len() + payload.len()).to_u32()
+            assert frame[4] == 3
+            assert std.bytes.load_u64_le(frame, 5) == qnum
+            assert std.bytes.load_u16_le(frame, 13) == expect_path.len().to_u16()
+            assert frame[15..15 + expect_path.len()].eq(expect_path)
+            assert frame[15 + expect_path.len()..frame.len()].eq(payload)
+
+            let reply = std.bytes.Bytes.new()
+            reply.push_u32_le((9 + reply_json.len()).to_u32())
+            reply.push_u64_le(qnum)
+            reply.push_byte(1)
+            reply.push_bytes(reply_json)
+            std.sys.Net.send(pipe_peer, reply)?
+            desk.serve(mut poll, pipe_token, pages, mut l, after(210 + qnum * 20))
+            let http_resp = recv_available(client)
+            assert http_resp.view_of().starts_with(b"HTTP/1.1 200 OK\r\n")
+            assert http_body(http_resp.view_of()).eq(reply_json)
+        }
     }
 }

@@ -1,8 +1,10 @@
 use crate::db::StateDb;
+use crate::events::{LiveAccountChange, LiveBlockEvent, LiveTxEvent, SubscriptionHub};
 use crate::solana::{parse_transaction, try_compute_fast_path_with_overlay, ParsedTx};
 use crate::types::{
     decode_pubkey, encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx,
-    SYSTEM_PROGRAM_ID,
+    MEMO_V1_PROGRAM_ID, MEMO_V2_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID, VOTE_PROGRAM_ID,
 };
 use anyhow::{anyhow, bail, Result};
 use base64::Engine as _;
@@ -118,18 +120,152 @@ fn decode_btap_payload(payload: &[u8]) -> Result<BtapBlock> {
     })
 }
 
-/// Processes one received `BTAP` block:
-/// 1. Parses transactions in parallel via `rayon` with ALT resolution from `StateDb`.
-/// 2. Persists `StoredBlock`, non-vote `StoredTx`s, and `addr_sigs` atomically.
-/// 3. Records dirty writable slots during snapshot ingestion, or runs exact native/SPL fast-path
-///    deltas and marks exotic writable accounts stale once live.
-pub fn process_block(
+struct PendingPublish {
+    live_block: LiveBlockEvent,
+    live_txs: Vec<LiveTxEvent>,
+    live_accounts: Vec<LiveAccountChange>,
+    watched_need_svm: Vec<[u8; 32]>,
+    watched_fallbacks: HashMap<[u8; 32], StoredAccount>,
+}
+
+struct PreparedBlockPublish {
+    report: BlockProcessReport,
+    publish: Option<PendingPublish>,
+}
+
+#[inline]
+fn stored_account_to_live(pubkey: [u8; 32], acct: &StoredAccount) -> LiveAccountChange {
+    LiveAccountChange {
+        pubkey,
+        slot: acct.slot,
+        lamports: acct.lamports,
+        owner: acct.owner,
+        executable: acct.executable,
+        rent_epoch: acct.rent_epoch,
+        data: acct.data.clone(),
+    }
+}
+
+/// Builds the deduplicated union of `signers`, `writable`, `all_keys` (static + ALT), and `programs`.
+fn build_tx_mentions(parsed: &ParsedTx) -> Vec<[u8; 32]> {
+    let cap = parsed.all_keys.len() + parsed.programs.len();
+    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(cap);
+    let mut out: Vec<[u8; 32]> = Vec::with_capacity(cap);
+    for key in parsed
+        .signers
+        .iter()
+        .chain(parsed.writable.iter())
+        .chain(parsed.all_keys.iter())
+        .chain(parsed.programs.iter())
+    {
+        if seen.insert(*key) {
+            out.push(*key);
+        }
+    }
+    out
+}
+
+/// Generates clean Solana-format program logs for every top-level instruction in a parsed transaction.
+fn build_tx_logs(parsed: &ParsedTx, err: Option<&str>) -> Vec<String> {
+    let mut logs = Vec::with_capacity(parsed.instructions.len() * 3);
+    let last_idx = parsed.instructions.len().saturating_sub(1);
+
+    for (idx, ix) in parsed.instructions.iter().enumerate() {
+        let pidx = ix.program_id_index as usize;
+        if pidx >= parsed.all_keys.len() {
+            continue;
+        }
+        let pid = parsed.all_keys[pidx];
+        let pid_b58 = encode_pubkey(&pid);
+        logs.push(format!("Program {pid_b58} invoke [1]"));
+
+        if pid == SYSTEM_PROGRAM_ID && ix.data.len() >= 4 {
+            let opcode = u32::from_le_bytes(ix.data[0..4].try_into().unwrap());
+            match opcode {
+                0 if ix.data.len() >= 20 => {
+                    let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
+                    let space = u64::from_le_bytes(ix.data[12..20].try_into().unwrap());
+                    logs.push(format!(
+                        "Program log: Instruction: CreateAccount ({lamports} lamports, {space} bytes)"
+                    ));
+                }
+                1 => logs.push("Program log: Instruction: Assign".to_string()),
+                2 if ix.data.len() >= 12 => {
+                    let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
+                    logs.push(format!("Program log: Transfer: {lamports} lamports"));
+                }
+                3 => logs.push("Program log: Instruction: CreateAccountWithSeed".to_string()),
+                4 => logs.push("Program log: Instruction: AdvanceNonceAccount".to_string()),
+                5 => logs.push("Program log: Instruction: WithdrawNonceAccount".to_string()),
+                6 => logs.push("Program log: Instruction: InitializeNonceAccount".to_string()),
+                8 => logs.push("Program log: Instruction: Allocate".to_string()),
+                11 if ix.data.len() >= 12 => {
+                    let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
+                    logs.push(format!("Program log: TransferWithSeed: {lamports} lamports"));
+                }
+                _ => {}
+            }
+        } else if (pid == SPL_TOKEN_PROGRAM_ID || pid == TOKEN_2022_PROGRAM_ID)
+            && !ix.data.is_empty()
+        {
+            match ix.data[0] {
+                0 => logs.push("Program log: Instruction: InitializeMint".to_string()),
+                1 => logs.push("Program log: Instruction: InitializeAccount".to_string()),
+                3 if ix.data.len() >= 9 => {
+                    let amount = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
+                    logs.push(format!("Program log: Instruction: Transfer ({amount})"));
+                }
+                4 => logs.push("Program log: Instruction: Approve".to_string()),
+                5 => logs.push("Program log: Instruction: Revoke".to_string()),
+                6 => logs.push("Program log: Instruction: SetAuthority".to_string()),
+                7 => logs.push("Program log: Instruction: MintTo".to_string()),
+                8 => logs.push("Program log: Instruction: Burn".to_string()),
+                9 => logs.push("Program log: Instruction: CloseAccount".to_string()),
+                10 => logs.push("Program log: Instruction: FreezeAccount".to_string()),
+                11 => logs.push("Program log: Instruction: ThawAccount".to_string()),
+                12 if ix.data.len() >= 10 => {
+                    let amount = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
+                    let decimals = ix.data[9];
+                    logs.push(format!(
+                        "Program log: Instruction: TransferChecked ({amount}, decimals {decimals})"
+                    ));
+                }
+                13 => logs.push("Program log: Instruction: ApproveChecked".to_string()),
+                14 => logs.push("Program log: Instruction: MintToChecked".to_string()),
+                15 => logs.push("Program log: Instruction: BurnChecked".to_string()),
+                16 => logs.push("Program log: Instruction: InitializeAccount2".to_string()),
+                17 => logs.push("Program log: Instruction: SyncNative".to_string()),
+                18 => logs.push("Program log: Instruction: InitializeAccount3".to_string()),
+                20 => logs.push("Program log: Instruction: InitializeMint2".to_string()),
+                _ => {}
+            }
+        } else if pid == MEMO_V1_PROGRAM_ID || pid == MEMO_V2_PROGRAM_ID {
+            if let Ok(memo) = std::str::from_utf8(&ix.data) {
+                logs.push(format!("Program log: Memo (len {}): {:?}", ix.data.len(), memo));
+            }
+        }
+
+        if let Some(err_str) = err {
+            if idx == last_idx {
+                logs.push(format!("Program {pid_b58} failed: {err_str}"));
+                break;
+            }
+        }
+        logs.push(format!("Program {pid_b58} success"));
+    }
+
+    logs
+}
+
+fn prepare_and_persist_block(
     db: &Arc<StateDb>,
     block: BtapBlock,
     snapshot_active: bool,
-) -> Result<BlockProcessReport> {
+    hub: Option<&SubscriptionHub>,
+) -> Result<PreparedBlockPublish> {
     let slot = block.slot;
     let block_time = block.block_time;
+    let has_subs = hub.map_or(false, |h| h.stats().subscriptions > 0);
 
     // 1. Parse all raw transactions in parallel while preserving block `tx_index` order.
     let parsed_all: Vec<(u32, Option<ParsedTx>, Vec<u8>)> = block
@@ -146,6 +282,11 @@ pub fn process_block(
     let mut signatures: Vec<String> = Vec::with_capacity(parsed_all.len() / 3 + 1);
     let mut non_vote_parsed: Vec<ParsedTx> = Vec::new();
     let mut vote_writable: Vec<[u8; 32]> = Vec::new();
+    let mut live_txs: Vec<LiveTxEvent> = if has_subs {
+        Vec::with_capacity(parsed_all.len())
+    } else {
+        Vec::new()
+    };
 
     for (tx_index, maybe_parsed, raw) in parsed_all {
         let Some(parsed) = maybe_parsed else {
@@ -153,6 +294,16 @@ pub fn process_block(
         };
         if parsed.is_vote_only() {
             vote_writable.extend_from_slice(&parsed.writable);
+            if has_subs {
+                live_txs.push(LiveTxEvent {
+                    signature: parsed.signatures[0],
+                    slot,
+                    err: None,
+                    mentions: build_tx_mentions(&parsed),
+                    logs: build_tx_logs(&parsed, None),
+                    is_vote: true,
+                });
+            }
             continue;
         }
         let sig = parsed.signatures[0];
@@ -169,6 +320,16 @@ pub fn process_block(
             programs: parsed.programs.clone(),
             raw,
         });
+        if has_subs {
+            live_txs.push(LiveTxEvent {
+                signature: sig,
+                slot,
+                err: None,
+                mentions: build_tx_mentions(&parsed),
+                logs: build_tx_logs(&parsed, None),
+                is_vote: false,
+            });
+        }
         non_vote_parsed.push(parsed);
     }
 
@@ -192,6 +353,8 @@ pub fn process_block(
         stale_marked: 0,
         hot_stale_keys: Vec::new(),
     };
+
+    let mut fast_path_updates: Vec<([u8; 32], StoredAccount)> = Vec::new();
 
     // 3. Account state maintenance: dirty-slot log while snapshot loads, live fast-path + stale once ready.
     if snapshot_active {
@@ -246,6 +409,9 @@ pub fn process_block(
             let updates: Vec<([u8; 32], StoredAccount)> = overlay.into_iter().collect();
             report.fast_path_accounts = updates.len();
             db.put_accounts_batch(&updates)?;
+            if has_subs {
+                fast_path_updates = updates;
+            }
         }
 
         let mut all_stale = Vec::with_capacity(hot_stale.len() + vote_writable.len());
@@ -257,7 +423,162 @@ pub fn process_block(
         report.hot_stale_keys = hot_stale;
     }
 
-    Ok(report)
+    // 4. Assemble live WebSocket event payload ONLY when at least one subscriber is active.
+    let publish = if has_subs {
+        if let Some(hub_ref) = hub {
+            let live_block = LiveBlockEvent {
+                slot: stored_block.slot,
+                parent_slot: stored_block.parent_slot,
+                blockhash: stored_block.blockhash,
+                block_time: stored_block.block_time,
+                tx_count: stored_block.tx_count,
+                signatures: stored_block.signatures,
+            };
+
+            let watched_accounts = hub_ref.watched_accounts();
+            let has_program_subs = hub_ref.has_program_subs();
+            let mut live_accounts: Vec<LiveAccountChange> = Vec::new();
+            let mut watched_need_svm: Vec<[u8; 32]> = Vec::new();
+            let mut watched_fallbacks: HashMap<[u8; 32], StoredAccount> = HashMap::new();
+
+            if !watched_accounts.is_empty() || has_program_subs {
+                let watched_account_set: HashSet<[u8; 32]> =
+                    watched_accounts.into_iter().collect();
+                let watched_program_set: HashSet<[u8; 32]> = if has_program_subs {
+                    hub_ref.watched_programs().into_iter().collect()
+                } else {
+                    HashSet::new()
+                };
+
+                let mut fast_path_keys: HashSet<[u8; 32]> =
+                    HashSet::with_capacity(fast_path_updates.len());
+                for (key, acct) in &fast_path_updates {
+                    fast_path_keys.insert(*key);
+                    if watched_account_set.contains(key)
+                        || watched_program_set.contains(&acct.owner)
+                    {
+                        live_accounts.push(stored_account_to_live(*key, acct));
+                    }
+                }
+
+                let mut need_svm_seen: HashSet<[u8; 32]> = HashSet::new();
+                let mut prog_candidates: Vec<[u8; 32]> = Vec::new();
+                let mut prog_seen: HashSet<[u8; 32]> = HashSet::new();
+
+                for parsed in &non_vote_parsed {
+                    for &k in &parsed.writable {
+                        if fast_path_keys.contains(&k) {
+                            continue;
+                        }
+                        if watched_account_set.contains(&k) {
+                            if watched_need_svm.len() < SVM_ACCOUNTS_BATCH_MAX
+                                && need_svm_seen.insert(k)
+                            {
+                                watched_need_svm.push(k);
+                            }
+                        } else if has_program_subs && prog_seen.insert(k) {
+                            prog_candidates.push(k);
+                        }
+                    }
+                }
+
+                let watch_vote_program = watched_program_set.contains(&VOTE_PROGRAM_ID);
+                for &k in &vote_writable {
+                    if fast_path_keys.contains(&k) {
+                        continue;
+                    }
+                    if watched_account_set.contains(&k) {
+                        if watched_need_svm.len() < SVM_ACCOUNTS_BATCH_MAX
+                            && need_svm_seen.insert(k)
+                        {
+                            watched_need_svm.push(k);
+                        }
+                    } else if watch_vote_program && prog_seen.insert(k) {
+                        prog_candidates.push(k);
+                    }
+                }
+
+                // Read StateDb fallback snapshots for directly watched accountSubscribe keys.
+                if !watched_need_svm.is_empty() {
+                    if let Ok(existing) = db.get_accounts_batch(&watched_need_svm) {
+                        for (&k, maybe_acct) in watched_need_svm.iter().zip(existing.into_iter()) {
+                            if let Some(acct) = maybe_acct {
+                                watched_fallbacks.insert(k, acct);
+                            }
+                        }
+                    }
+                }
+
+                // Check remaining writable keys against watched program owners in StateDb.
+                if has_program_subs
+                    && !prog_candidates.is_empty()
+                    && watched_need_svm.len() < SVM_ACCOUNTS_BATCH_MAX
+                {
+                    if let Ok(existing) = db.get_accounts_batch(&prog_candidates) {
+                        for (k, maybe_acct) in
+                            prog_candidates.into_iter().zip(existing.into_iter())
+                        {
+                            if watched_need_svm.len() >= SVM_ACCOUNTS_BATCH_MAX {
+                                break;
+                            }
+                            if let Some(acct) = maybe_acct {
+                                if watched_program_set.contains(&acct.owner)
+                                    && need_svm_seen.insert(k)
+                                {
+                                    watched_need_svm.push(k);
+                                    watched_fallbacks.insert(k, acct);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Some(PendingPublish {
+                live_block,
+                live_txs,
+                live_accounts,
+                watched_need_svm,
+                watched_fallbacks,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(PreparedBlockPublish { report, publish })
+}
+
+/// Processes one received `BTAP` block:
+/// 1. Parses transactions in parallel via `rayon` with ALT resolution from `StateDb`.
+/// 2. Persists `StoredBlock`, non-vote `StoredTx`s, and `addr_sigs` atomically.
+/// 3. Records dirty writable slots during snapshot ingestion, or runs exact native/SPL fast-path
+///    deltas and marks exotic writable accounts stale once live.
+/// 4. Fans out live block, transaction, and account events to `hub` (when present and subscribed).
+pub fn process_block(
+    db: &Arc<StateDb>,
+    block: BtapBlock,
+    snapshot_active: bool,
+    hub: Option<Arc<SubscriptionHub>>,
+) -> Result<BlockProcessReport> {
+    let prepared = prepare_and_persist_block(db, block, snapshot_active, hub.as_deref())?;
+
+    if let (Some(hub_arc), Some(mut pending)) = (hub, prepared.publish) {
+        for key in &pending.watched_need_svm {
+            if let Some(acct) = pending.watched_fallbacks.remove(key) {
+                pending.live_accounts.push(stored_account_to_live(*key, &acct));
+            }
+        }
+        hub_arc.publish_block(
+            &pending.live_block,
+            &pending.live_txs,
+            &pending.live_accounts,
+        );
+    }
+
+    Ok(prepared.report)
 }
 
 #[derive(Default)]
@@ -327,19 +648,20 @@ struct SvmAccountBody {
     data_base64: String,
 }
 
-/// Decodes a Blood SVM `/market/rpc/accounts` JSON response and applies all fresh (`known && sure && !stale && !truncated`)
-/// accounts into `StateDb` without overwriting newer non-stale state.
-pub fn apply_svm_accounts_response(
+/// Decodes a Blood SVM `/market/rpc/accounts` JSON response, applies all fresh
+/// (`known && sure && !stale && !truncated`) accounts into `StateDb` without overwriting newer
+/// non-stale state, and returns the applied `(pubkey, StoredAccount)` pairs.
+fn apply_svm_accounts_response_with_updates(
     db: &StateDb,
     requested_keys: &[[u8; 32]],
     body: &[u8],
-) -> Result<usize> {
+) -> Result<Vec<([u8; 32], StoredAccount)>> {
     let resp: SvmAccountsResponse =
         serde_json::from_slice(body).map_err(|e| anyhow!("invalid SVM accounts JSON: {e}"))?;
 
     let count = requested_keys.len().min(resp.accounts.len());
     if count == 0 {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let existing = db.get_accounts_batch(&requested_keys[..count])?;
@@ -394,11 +716,89 @@ pub fn apply_svm_accounts_response(
         updates.push((key, acct));
     }
 
-    let updated = updates.len();
-    if updated > 0 {
+    if !updates.is_empty() {
         db.put_accounts_batch(&updates)?;
     }
-    Ok(updated)
+    Ok(updates)
+}
+
+/// Decodes a Blood SVM `/market/rpc/accounts` JSON response and applies all fresh (`known && sure && !stale && !truncated`)
+/// accounts into `StateDb` without overwriting newer non-stale state.
+pub fn apply_svm_accounts_response(
+    db: &StateDb,
+    requested_keys: &[[u8; 32]],
+    body: &[u8],
+) -> Result<usize> {
+    Ok(apply_svm_accounts_response_with_updates(db, requested_keys, body)?.len())
+}
+
+async fn fetch_and_apply_svm_accounts(
+    client: &reqwest::Client,
+    accounts_url: &str,
+    send_key: &str,
+    db: &Arc<StateDb>,
+    keys: &[[u8; 32]],
+) -> Vec<([u8; 32], StoredAccount)> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let batch_len = keys.len().min(SVM_ACCOUNTS_BATCH_MAX);
+    let batch = &keys[..batch_len];
+
+    let mut body_text = String::with_capacity(batch.len() * 45);
+    for (i, k) in batch.iter().enumerate() {
+        if i > 0 {
+            body_text.push('\n');
+        }
+        body_text.push_str(&encode_pubkey(k));
+    }
+
+    let mut req = client
+        .post(accounts_url)
+        .header("Content-Type", "text/plain")
+        .body(body_text);
+    if !send_key.is_empty() {
+        req = req.header("X-Send-Key", send_key);
+    }
+
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => {
+                let db_clone = Arc::clone(db);
+                let req_keys = batch.to_vec();
+                match tokio::task::spawn_blocking(move || {
+                    apply_svm_accounts_response_with_updates(db_clone.as_ref(), &req_keys, &bytes)
+                })
+                .await
+                {
+                    Ok(Ok(updates)) => updates,
+                    Ok(Err(e)) => {
+                        debug!("failed to apply watched SVM accounts response: {e}");
+                        Vec::new()
+                    }
+                    Err(e) => {
+                        warn!("watched SVM accounts apply task panicked: {e}");
+                        Vec::new()
+                    }
+                }
+            }
+            Err(e) => {
+                debug!("failed reading watched SVM accounts response body: {e}");
+                Vec::new()
+            }
+        },
+        Ok(resp) => {
+            debug!(
+                "local Blood SVM /market/rpc/accounts returned {} for watched batch",
+                resp.status()
+            );
+            Vec::new()
+        }
+        Err(e) => {
+            debug!("local Blood SVM watched accounts request failed: {e}");
+            Vec::new()
+        }
+    }
 }
 
 async fn run_svm_hydration_loop(
@@ -495,12 +895,14 @@ async fn run_svm_hydration_loop(
 }
 
 /// Persistently consumes the live `BTAP` v1 block stream from `{node_url}/tap` with auto-reconnect/backoff,
-/// indexing blocks/txs/addr_sigs into `StateDb` and hydrating hot stale accounts from local Blood SVM.
+/// indexing blocks/txs/addr_sigs into `StateDb`, hydrating hot stale accounts from local Blood SVM,
+/// and fanning out real-time Yellowstone/Geyser-style WebSocket notifications via `SubscriptionHub`.
 pub async fn run_tap_loop(
     db: Arc<StateDb>,
     node_url: String,
     send_key: String,
     snapshot_active: Arc<AtomicBool>,
+    hub: Arc<SubscriptionHub>,
 ) {
     let base = node_url.trim_end_matches('/');
     let tap_url = format!("{base}/tap");
@@ -512,11 +914,23 @@ pub async fn run_tap_loop(
     // Background task draining hot stale accounts from local Blood SVM at 0 external RPC.
     tokio::spawn(run_svm_hydration_loop(
         Arc::clone(&db),
-        accounts_url,
+        accounts_url.clone(),
         send_key.clone(),
         Arc::clone(&hydration_queue),
         Arc::clone(&hydration_notify),
     ));
+
+    let watched_svm_client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(500))
+        .timeout(Duration::from_millis(1_500))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("failed to construct watched SVM HTTP client: {e}");
+            return;
+        }
+    };
 
     let stream_client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -559,17 +973,83 @@ pub async fn run_tap_loop(
                                         backoff_ms = 500;
                                         let snap_busy = snapshot_active.load(Ordering::Acquire);
                                         let db_clone = Arc::clone(&db);
+                                        let hub_clone = Arc::clone(&hub);
                                         match tokio::task::spawn_blocking(move || {
-                                            process_block(&db_clone, block, snap_busy)
+                                            prepare_and_persist_block(
+                                                &db_clone,
+                                                block,
+                                                snap_busy,
+                                                Some(hub_clone.as_ref()),
+                                            )
                                         })
                                         .await
                                         {
-                                            Ok(Ok(report)) => {
+                                            Ok(Ok(prepared)) => {
+                                                let report = prepared.report;
+                                                let mut hydrated_keys: HashSet<[u8; 32]> =
+                                                    HashSet::new();
+
+                                                if let Some(mut pending) = prepared.publish {
+                                                    if !pending.watched_need_svm.is_empty() {
+                                                        let fresh = fetch_and_apply_svm_accounts(
+                                                            &watched_svm_client,
+                                                            &accounts_url,
+                                                            &send_key,
+                                                            &db,
+                                                            &pending.watched_need_svm,
+                                                        )
+                                                        .await;
+
+                                                        for (key, acct) in fresh {
+                                                            hydrated_keys.insert(key);
+                                                            pending.live_accounts.push(
+                                                                stored_account_to_live(key, &acct),
+                                                            );
+                                                        }
+
+                                                        for key in &pending.watched_need_svm {
+                                                            if !hydrated_keys.contains(key) {
+                                                                if let Some(acct) =
+                                                                    pending.watched_fallbacks.remove(key)
+                                                                {
+                                                                    pending.live_accounts.push(
+                                                                        stored_account_to_live(
+                                                                            *key, &acct,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+
+                                                    hub.publish_block(
+                                                        &pending.live_block,
+                                                        &pending.live_txs,
+                                                        &pending.live_accounts,
+                                                    );
+                                                }
+
                                                 if !report.hot_stale_keys.is_empty() {
-                                                    if let Ok(mut q) = hydration_queue.lock() {
-                                                        q.push_many(&report.hot_stale_keys);
-                                                        if q.queue.len() >= SVM_ACCOUNTS_BATCH_MAX {
-                                                            hydration_notify.notify_one();
+                                                    let remaining: Vec<[u8; 32]> =
+                                                        if hydrated_keys.is_empty() {
+                                                            report.hot_stale_keys
+                                                        } else {
+                                                            report
+                                                                .hot_stale_keys
+                                                                .into_iter()
+                                                                .filter(|k| {
+                                                                    !hydrated_keys.contains(k)
+                                                                })
+                                                                .collect()
+                                                        };
+                                                    if !remaining.is_empty() {
+                                                        if let Ok(mut q) = hydration_queue.lock() {
+                                                            q.push_many(&remaining);
+                                                            if q.queue.len()
+                                                                >= SVM_ACCOUNTS_BATCH_MAX
+                                                            {
+                                                                hydration_notify.notify_one();
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -626,7 +1106,6 @@ pub async fn run_tap_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{SYSTEM_PROGRAM_ID, VOTE_PROGRAM_ID};
     use tempfile::tempdir;
 
     fn encode_btap_frame(
@@ -771,7 +1250,7 @@ mod tests {
             raw_txs: vec![tx_vote, tx_ab, tx_ba, tx_dex],
         };
 
-        let report = process_block(&db, block, false).unwrap();
+        let report = process_block(&db, block, false, None).unwrap();
         assert_eq!(report.total_txs, 4);
         assert_eq!(report.stored_txs, 3); // vote skipped
         assert_eq!(report.fast_path_accounts, 2); // alice & bob updated live
@@ -838,7 +1317,7 @@ mod tests {
             tx_count: 1,
             raw_txs: vec![tx],
         };
-        process_block(&db, blk, true).unwrap();
+        process_block(&db, blk, true, None).unwrap();
 
         // Snapshot at slot 600 finishes loading accounts.
         let mk_sol = |lamports: u64| StoredAccount {
@@ -864,5 +1343,221 @@ mod tests {
         assert!(db.get_account(&alice).unwrap().unwrap().stale);
         assert!(db.get_account(&bob).unwrap().unwrap().stale);
         assert!(!db.get_account(&untouched).unwrap().unwrap().stale);
+    }
+
+    #[test]
+    fn process_block_publishes_live_block_tx_and_account_events_to_hub() {
+        use crate::events::{AccountEncoding, LogsFilter, ProgramSubFilter};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+
+        let alice = [0x11u8; 32];
+        let bob = [0x22u8; 32];
+        let charlie = [0x33u8; 32];
+        let dex_pool = [0x44u8; 32];
+        let dex_prog = [0x99u8; 32];
+
+        let mk_sol = |lamports: u64| StoredAccount {
+            slot: 700,
+            lamports,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+        let dex_pool_acct = StoredAccount {
+            slot: 700,
+            lamports: 2_500_000,
+            owner: dex_prog,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: vec![0xAA, 0xBB, 0xCC, 0xDD],
+        };
+
+        db.bulk_put_snapshot_batch(&[
+            (alice, mk_sol(10_000_000)),
+            (bob, mk_sol(5_000_000)),
+            (charlie, mk_sol(3_000_000)),
+            (dex_pool, dex_pool_acct),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(700).unwrap();
+
+        // Register a client and subscribe across every stream category.
+        let (client_id, mut rx) = hub.register_client().unwrap();
+        let slot_sub = hub.subscribe_slot(client_id).unwrap();
+        let block_sub = hub.subscribe_block(client_id, None).unwrap();
+        let logs_alice_sub = hub
+            .subscribe_logs(client_id, LogsFilter::Mentions(alice))
+            .unwrap();
+        let logs_votes_sub = hub
+            .subscribe_logs(client_id, LogsFilter::AllWithVotes)
+            .unwrap();
+        let sig_ab = [0xA1u8; 64];
+        let sig_sub = hub.subscribe_signature(client_id, sig_ab).unwrap();
+        let acct_alice_sub = hub
+            .subscribe_account(client_id, alice, AccountEncoding::Base64)
+            .unwrap();
+        let acct_charlie_sub = hub
+            .subscribe_account(client_id, charlie, AccountEncoding::Base64)
+            .unwrap();
+        let prog_dex_sub = hub
+            .subscribe_program(
+                client_id,
+                dex_prog,
+                ProgramSubFilter {
+                    encoding: AccountEncoding::Base64,
+                    data_size: Some(4),
+                    memcmp: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        let mut xfer = Vec::new();
+        xfer.extend_from_slice(&2u32.to_le_bytes());
+        xfer.extend_from_slice(&1_000_000u64.to_le_bytes());
+
+        let tx_vote = build_simple_legacy_tx(
+            0xA0,
+            [0xF1; 32],
+            [0xF2; 32],
+            VOTE_PROGRAM_ID,
+            &[0, 0, 0, 0],
+        );
+        let tx_ab = build_simple_legacy_tx(0xA1, alice, bob, SYSTEM_PROGRAM_ID, &xfer);
+        let tx_dex = build_simple_legacy_tx(0xA2, charlie, dex_pool, dex_prog, &[7, 8, 9]);
+
+        let block = BtapBlock {
+            slot: 701,
+            parent_slot: 700,
+            block_time: 1_750_000_701,
+            blockhash: [0xEE; 32],
+            tx_count: 3,
+            raw_txs: vec![tx_vote, tx_ab, tx_dex],
+        };
+
+        let report = process_block(&db, block, false, Some(Arc::clone(&hub))).unwrap();
+        assert_eq!(report.slot, 701);
+        assert_eq!(report.stored_txs, 2);
+
+        let mut messages: Vec<serde_json::Value> = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            messages.push(serde_json::from_str(&raw).unwrap());
+        }
+
+        // 1. slotNotification
+        let slot_msg = messages
+            .iter()
+            .find(|m| m["method"] == "slotNotification" && m["params"]["subscription"] == slot_sub)
+            .expect("missing slotNotification");
+        assert_eq!(slot_msg["params"]["result"]["slot"], 701);
+        assert_eq!(slot_msg["params"]["result"]["parent"], 700);
+
+        // 2. blockNotification
+        let block_msg = messages
+            .iter()
+            .find(|m| {
+                m["method"] == "blockNotification" && m["params"]["subscription"] == block_sub
+            })
+            .expect("missing blockNotification");
+        assert_eq!(block_msg["params"]["result"]["value"]["slot"], 701);
+        assert_eq!(
+            block_msg["params"]["result"]["value"]["block"]["blockhash"],
+            encode_pubkey(&[0xEE; 32])
+        );
+
+        // 3. logsNotification for alice (with accurate Solana-format transfer logs)
+        let alice_log = messages
+            .iter()
+            .find(|m| {
+                m["method"] == "logsNotification" && m["params"]["subscription"] == logs_alice_sub
+            })
+            .expect("missing alice logsNotification");
+        assert_eq!(
+            alice_log["params"]["result"]["value"]["signature"],
+            encode_signature(&sig_ab)
+        );
+        let logs_arr = alice_log["params"]["result"]["value"]["logs"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            logs_arr[0],
+            format!("Program {} invoke [1]", encode_pubkey(&SYSTEM_PROGRAM_ID))
+        );
+        assert_eq!(logs_arr[1], "Program log: Transfer: 1000000 lamports");
+        assert_eq!(
+            logs_arr[2],
+            format!("Program {} success", encode_pubkey(&SYSTEM_PROGRAM_ID))
+        );
+
+        // 4. logsNotification AllWithVotes receives all 3 txs (including vote tx)
+        let all_votes_logs: Vec<_> = messages
+            .iter()
+            .filter(|m| {
+                m["method"] == "logsNotification" && m["params"]["subscription"] == logs_votes_sub
+            })
+            .collect();
+        assert_eq!(all_votes_logs.len(), 3);
+
+        // 5. One-shot signatureNotification fired for tx_ab
+        let sig_msg = messages
+            .iter()
+            .find(|m| {
+                m["method"] == "signatureNotification" && m["params"]["subscription"] == sig_sub
+            })
+            .expect("missing signatureNotification");
+        assert_eq!(sig_msg["params"]["result"]["context"]["slot"], 701);
+        assert!(sig_msg["params"]["result"]["value"]["err"].is_null());
+
+        // 6. accountNotification for fast-path mutated alice (10_000_000 - 5_000 - 1_000_000)
+        let alice_acct_msg = messages
+            .iter()
+            .find(|m| {
+                m["method"] == "accountNotification"
+                    && m["params"]["subscription"] == acct_alice_sub
+            })
+            .expect("missing alice accountNotification");
+        assert_eq!(alice_acct_msg["params"]["result"]["context"]["slot"], 701);
+        assert_eq!(
+            alice_acct_msg["params"]["result"]["value"]["lamports"],
+            8_995_000
+        );
+
+        // 7. accountNotification for watched non-fast-path charlie (StateDb fallback)
+        let charlie_acct_msg = messages
+            .iter()
+            .find(|m| {
+                m["method"] == "accountNotification"
+                    && m["params"]["subscription"] == acct_charlie_sub
+            })
+            .expect("missing charlie accountNotification");
+        assert_eq!(
+            charlie_acct_msg["params"]["result"]["value"]["lamports"],
+            3_000_000
+        );
+
+        // 8. programNotification for dex_pool owned by watched dex_prog
+        let dex_prog_msg = messages
+            .iter()
+            .find(|m| {
+                m["method"] == "programNotification" && m["params"]["subscription"] == prog_dex_sub
+            })
+            .expect("missing dex programNotification");
+        assert_eq!(
+            dex_prog_msg["params"]["result"]["value"]["pubkey"],
+            encode_pubkey(&dex_pool)
+        );
+        assert_eq!(
+            dex_prog_msg["params"]["result"]["value"]["account"]["lamports"],
+            2_500_000
+        );
+
+        assert!(hub.stats().notifications_sent >= 10);
     }
 }

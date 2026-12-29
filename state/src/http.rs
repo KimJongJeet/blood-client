@@ -1,4 +1,9 @@
 use crate::db::StateDb;
+use crate::events::{SubscriptionHub, WsStats};
+use crate::jito::{
+    BundleStatusesResult, InflightBundleStatusesResult, JitoRelay, JitoRpcError,
+    JITO_TIP_ACCOUNTS,
+};
 use crate::snapshot::{run_snapshot_bootstrap, SnapshotConfig};
 use crate::types::{
     decode_pubkey, decode_signature, encode_pubkey, encode_signature, SnapshotProgress,
@@ -6,8 +11,10 @@ use crate::types::{
     TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
 };
 use axum::body::Bytes;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -30,10 +37,15 @@ const MAX_TOKENS_LIMIT: usize = 500;
 const DEFAULT_SIGS_LIMIT: usize = 50;
 const MAX_SIGS_LIMIT: usize = 1_000;
 const BS01_MAGIC: &[u8; 4] = b"BS01";
+const JITO_ERR_INVALID_PARAMS: i64 = -32602;
+const JITO_ERR_RATE_LIMITED: i64 = -32097;
+const JITO_ERR_SERVER: i64 = -32000;
 
 /// Shared application state for the Level 3 Blood State HTTP server.
 pub struct AppState {
     pub db: Arc<StateDb>,
+    pub hub: Arc<SubscriptionHub>,
+    pub jito: Arc<JitoRelay>,
     pub send_key: String,
     pub snapshot_progress: Arc<RwLock<SnapshotProgress>>,
     pub snapshot_active: Arc<AtomicBool>,
@@ -120,12 +132,14 @@ pub fn spawn_snapshot_if_idle(state: &Arc<AppState>) -> bool {
     true
 }
 
-/// Builds the Axum HTTP router serving all Level 3 Blood State endpoints under `/state/*`.
+/// Builds the Axum HTTP router serving all Level 3 Blood State endpoints under `/state/*` and `/ws`.
 pub fn build_router(state: Arc<AppState>) -> Router {
     let seed_route = post(handle_seed).layer(DefaultBodyLimit::max(SEED_BODY_LIMIT));
 
     Router::new()
         .route("/state/health", get(handle_health))
+        .route("/state/ws", get(ws_endpoint))
+        .route("/ws", get(ws_endpoint))
         .route("/state/account/:pubkey", get(handle_get_account))
         .route("/state/accounts", post(handle_post_accounts))
         .route("/state/tokens/:owner", get(handle_get_tokens))
@@ -135,6 +149,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/state/block/:slot", get(handle_get_block))
         .route("/state/seed", seed_route)
         .route("/state/snapshot/start", post(handle_snapshot_start))
+        .route("/state/jito/tips", get(handle_jito_tips))
+        .route("/state/jito/bundles", post(handle_jito_bundles))
+        .route("/state/jito/transactions", post(handle_jito_transactions))
+        .route("/state/jito/statuses", post(handle_jito_statuses))
+        .route("/state/jito/inflight", post(handle_jito_inflight))
         .with_state(state)
 }
 
@@ -184,10 +203,11 @@ struct HealthResponse {
     sigs_count: u64,
     disk_bytes: u64,
     snapshot: SnapshotProgressResponse,
+    ws: WsStats,
 }
 
-impl From<StateStats> for HealthResponse {
-    fn from(s: StateStats) -> Self {
+impl HealthResponse {
+    fn from_stats(s: StateStats, ws: WsStats) -> Self {
         Self {
             ready: s.ready,
             snapshot_ready: s.snapshot_ready,
@@ -200,6 +220,7 @@ impl From<StateStats> for HealthResponse {
             sigs_count: s.sigs_count,
             disk_bytes: s.disk_bytes,
             snapshot: SnapshotProgressResponse::from(s.snapshot),
+            ws,
         }
     }
 }
@@ -365,6 +386,84 @@ struct SnapshotStartResponse {
     ok: bool,
     started: bool,
     status: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JitoTipsResponse {
+    tip_accounts: &'static [&'static str; 8],
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JitoBundlesRequest {
+    transactions: Vec<String>,
+    #[serde(default)]
+    encoding: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JitoTransactionRequest {
+    transaction: String,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default)]
+    bundle_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JitoBundleIdsRequest {
+    bundle_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum JitoBundlesResponse {
+    Ok {
+        ok: bool,
+        #[serde(rename = "bundleId")]
+        bundle_id: String,
+        region: String,
+    },
+    Err {
+        ok: bool,
+        code: i64,
+        message: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum JitoTransactionResponse {
+    Ok {
+        ok: bool,
+        signature: String,
+        #[serde(rename = "bundleId")]
+        bundle_id: Option<String>,
+        region: String,
+    },
+    Err {
+        ok: bool,
+        code: i64,
+        message: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum JitoRpcResultResponse<T: Serialize> {
+    Ok {
+        ok: bool,
+        result: T,
+        region: String,
+    },
+    Err {
+        ok: bool,
+        code: i64,
+        message: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -672,15 +771,20 @@ fn decode_json_seed_batch(body: &[u8]) -> Result<(u64, Vec<([u8; 32], StoredAcco
 // HTTP Route Handlers
 // ---------------------------------------------------------------------------
 
+async fn ws_endpoint(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
+    crate::ws::handle_ws_upgrade(ws, Arc::clone(&state.hub), Arc::clone(&state.db)).await
+}
+
 async fn handle_health(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<HealthResponse>, (StatusCode, Json<ErrorBody>)> {
     let progress = state.snapshot_progress.read().await.clone();
+    let ws_stats = state.hub.stats();
     let db = Arc::clone(&state.db);
     let stats = tokio::task::spawn_blocking(move || db.stats(progress))
         .await
         .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?;
-    Ok(Json(HealthResponse::from(stats)))
+    Ok(Json(HealthResponse::from_stats(stats, ws_stats)))
 }
 
 async fn handle_get_account(
@@ -1195,20 +1299,176 @@ async fn handle_snapshot_start(
     }
 }
 
+fn map_jito_error(err: &anyhow::Error) -> (i64, String) {
+    if let Some(rpc_err) = err.downcast_ref::<JitoRpcError>() {
+        return (rpc_err.code, rpc_err.message.clone());
+    }
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    let code = if lower.contains("requires at least")
+        || lower.contains("requires a non-empty")
+        || lower.contains("accepts at most")
+        || lower.contains("contains an empty")
+        || lower.contains("unsupported jito transaction encoding")
+    {
+        JITO_ERR_INVALID_PARAMS
+    } else if lower.contains("-32097")
+        || lower.contains("http 429")
+        || lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("too many requests")
+        || lower.contains("congested")
+    {
+        JITO_ERR_RATE_LIMITED
+    } else {
+        JITO_ERR_SERVER
+    };
+    (code, msg)
+}
+
+async fn handle_jito_tips() -> Json<JitoTipsResponse> {
+    Json(JitoTipsResponse {
+        tip_accounts: &JITO_TIP_ACCOUNTS,
+    })
+}
+
+async fn handle_jito_bundles(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<JitoBundlesResponse>, (StatusCode, Json<ErrorBody>)> {
+    verify_send_key(&headers, &state.send_key)?;
+
+    let req: JitoBundlesRequest = serde_json::from_slice(&body)
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?;
+
+    match state
+        .jito
+        .send_bundle(&req.transactions, req.encoding.as_deref())
+        .await
+    {
+        Ok(res) => Ok(Json(JitoBundlesResponse::Ok {
+            ok: true,
+            bundle_id: res.result,
+            region: res.region,
+        })),
+        Err(err) => {
+            let (code, message) = map_jito_error(&err);
+            Ok(Json(JitoBundlesResponse::Err {
+                ok: false,
+                code,
+                message,
+            }))
+        }
+    }
+}
+
+async fn handle_jito_transactions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<JitoTransactionResponse>, (StatusCode, Json<ErrorBody>)> {
+    verify_send_key(&headers, &state.send_key)?;
+
+    let req: JitoTransactionRequest = serde_json::from_slice(&body)
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?;
+
+    match state
+        .jito
+        .send_transaction(&req.transaction, req.encoding.as_deref(), req.bundle_only)
+        .await
+    {
+        Ok(res) => Ok(Json(JitoTransactionResponse::Ok {
+            ok: true,
+            signature: res.result,
+            bundle_id: res.bundle_id,
+            region: res.region,
+        })),
+        Err(err) => {
+            let (code, message) = map_jito_error(&err);
+            Ok(Json(JitoTransactionResponse::Err {
+                ok: false,
+                code,
+                message,
+            }))
+        }
+    }
+}
+
+async fn handle_jito_statuses(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<JitoRpcResultResponse<BundleStatusesResult>>, (StatusCode, Json<ErrorBody>)> {
+    verify_send_key(&headers, &state.send_key)?;
+
+    let req: JitoBundleIdsRequest = serde_json::from_slice(&body)
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?;
+
+    match state.jito.get_bundle_statuses(&req.bundle_ids).await {
+        Ok(res) => Ok(Json(JitoRpcResultResponse::Ok {
+            ok: true,
+            result: res.result,
+            region: res.region,
+        })),
+        Err(err) => {
+            let (code, message) = map_jito_error(&err);
+            Ok(Json(JitoRpcResultResponse::Err {
+                ok: false,
+                code,
+                message,
+            }))
+        }
+    }
+}
+
+async fn handle_jito_inflight(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<JitoRpcResultResponse<InflightBundleStatusesResult>>, (StatusCode, Json<ErrorBody>)>
+{
+    verify_send_key(&headers, &state.send_key)?;
+
+    let req: JitoBundleIdsRequest = serde_json::from_slice(&body)
+        .map_err(|e| error_response(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?;
+
+    match state.jito.get_inflight_bundle_statuses(&req.bundle_ids).await {
+        Ok(res) => Ok(Json(JitoRpcResultResponse::Ok {
+            ok: true,
+            result: res.result,
+            region: res.region,
+        })),
+        Err(err) => {
+            let (code, message) = map_jito_error(&err);
+            Ok(Json(JitoRpcResultResponse::Err {
+                ok: false,
+                code,
+                message,
+            }))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jito::{JitoConfig, JITO_BUNDLE_ID_HEADER};
     use crate::types::{StoredBlock, StoredTx};
+    use axum::http::header::{HeaderName, HeaderValue};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
 
-    async fn spawn_test_server(
+    async fn spawn_test_server_with_jito(
         send_key: &str,
+        jito: Arc<JitoRelay>,
     ) -> (String, Arc<AppState>, tempfile::TempDir) {
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
         let state = Arc::new(AppState {
             db,
+            hub: Arc::new(SubscriptionHub::new()),
+            jito,
             send_key: send_key.to_string(),
             snapshot_progress: Arc::new(RwLock::new(SnapshotProgress::default())),
             snapshot_active: Arc::new(AtomicBool::new(false)),
@@ -1221,6 +1481,13 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
         (format!("http://{addr}"), state, dir)
+    }
+
+    async fn spawn_test_server(
+        send_key: &str,
+    ) -> (String, Arc<AppState>, tempfile::TempDir) {
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        spawn_test_server_with_jito(send_key, jito).await
     }
 
     fn encode_web_seed_batch(
@@ -1414,6 +1681,15 @@ mod tests {
         assert_eq!(health["blocksCount"], 1);
         assert_eq!(health["txsCount"], 2);
         assert!(health["snapshot"]["snapshotSlot"].is_u64());
+        assert_eq!(health["ws"]["clients"], 0);
+        assert_eq!(health["ws"]["subscriptions"], 0);
+        assert_eq!(health["ws"]["notificationsSent"], 0);
+
+        // Verify both /state/ws and /ws routes are mounted (plain GET returns non-404 upgrade error).
+        let ws_plain = client.get(format!("{base}/ws")).send().await.unwrap();
+        assert_ne!(ws_plain.status(), StatusCode::NOT_FOUND);
+        let state_ws_plain = client.get(format!("{base}/state/ws")).send().await.unwrap();
+        assert_ne!(state_ws_plain.status(), StatusCode::NOT_FOUND);
 
         // 2. Absent account before snapshot ready -> known: false
         let absent_before: Value = client
@@ -1698,5 +1974,296 @@ mod tests {
         let snap_body: Value = snap_busy.json().await.unwrap();
         assert_eq!(snap_body["started"], false);
         assert_eq!(snap_body["status"], "already_running");
+    }
+
+    #[tokio::test]
+    async fn jito_tips_and_send_key_auth_enforcement() {
+        let (base, _state, _dir) = spawn_test_server("jito-secret-key").await;
+        let client = reqwest::Client::new();
+
+        // Read-only GET /state/jito/tips requires no X-Send-Key and returns all 8 tip accounts.
+        let tips_resp = client
+            .get(format!("{base}/state/jito/tips"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tips_resp.status(), StatusCode::OK);
+        let tips_json: Value = tips_resp.json().await.unwrap();
+        let tips = tips_json["tipAccounts"].as_array().unwrap();
+        assert_eq!(tips.len(), 8);
+        for (idx, expected) in JITO_TIP_ACCOUNTS.iter().enumerate() {
+            assert_eq!(tips[idx].as_str(), Some(*expected));
+        }
+
+        // Missing or wrong X-Send-Key on POST /state/jito/bundles -> 403 Forbidden.
+        let bundle_body = serde_json::json!({
+            "transactions": ["AQIDBA=="],
+            "encoding": "base64"
+        });
+        let r_missing = client
+            .post(format!("{base}/state/jito/bundles"))
+            .json(&bundle_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_missing.status(), StatusCode::FORBIDDEN);
+
+        let r_empty_unauth = client
+            .post(format!("{base}/state/jito/bundles"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_empty_unauth.status(), StatusCode::FORBIDDEN);
+
+        let r_wrong = client
+            .post(format!("{base}/state/jito/bundles"))
+            .header("X-Send-Key", "wrong-key")
+            .json(&bundle_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_wrong.status(), StatusCode::FORBIDDEN);
+
+        // Other authenticated Jito POST routes also enforce X-Send-Key -> 403 Forbidden.
+        for path in [
+            "/state/jito/transactions",
+            "/state/jito/statuses",
+            "/state/jito/inflight",
+        ] {
+            let r = client
+                .post(format!("{base}{path}"))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected 403 on {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn jito_endpoints_round_trip_with_mock_block_engine() {
+        async fn mock_bundles(Json(body): Json<Value>) -> Json<Value> {
+            let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "sendBundle" => {
+                    let first_tx = body["params"][0][0].as_str().unwrap_or("");
+                    if first_tx == "trigger-rpc-error" {
+                        Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "error": {
+                                "code": -32602,
+                                "message": "Invalid bundle tx"
+                            },
+                            "id": 1
+                        }))
+                    } else {
+                        assert_eq!(body["params"][1]["encoding"], "base64");
+                        Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "result": "bundle-id-999",
+                            "id": 1
+                        }))
+                    }
+                }
+                "getBundleStatuses" => Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "context": { "slot": 487411788 },
+                        "value": [{
+                            "bundle_id": "bundle-id-999",
+                            "transactions": ["sig1"],
+                            "slot": 487411780,
+                            "confirmation_status": "confirmed",
+                            "err": { "Ok": null }
+                        }]
+                    },
+                    "id": 1
+                })),
+                "getInflightBundleStatuses" => Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "context": { "slot": 487411783 },
+                        "value": [{
+                            "bundle_id": "bundle-id-999",
+                            "status": "Landed",
+                            "landed_slot": 487411780
+                        }]
+                    },
+                    "id": 1
+                })),
+                other => panic!("unexpected mock Jito bundles method: {other}"),
+            }
+        }
+
+        async fn mock_transactions(
+            Query(query): Query<HashMap<String, String>>,
+            Json(body): Json<Value>,
+        ) -> (StatusCode, HeaderMap, Json<Value>) {
+            assert_eq!(body["method"], "sendTransaction");
+            let mut resp_headers = HeaderMap::new();
+            if query.get("bundleOnly").map(String::as_str) == Some("true") {
+                resp_headers.insert(
+                    HeaderName::from_static(JITO_BUNDLE_ID_HEADER),
+                    HeaderValue::from_static("hdr-bundle-42"),
+                );
+            }
+            (
+                StatusCode::OK,
+                resp_headers,
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "result": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+                    "id": 1
+                })),
+            )
+        }
+
+        let mock_router = Router::new()
+            .route("/api/v1/bundles", post(mock_bundles))
+            .route("/api/v1/transactions", post(mock_transactions));
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_router).await;
+        });
+        let mock_url = format!("http://{mock_addr}");
+
+        let relay = Arc::new(
+            JitoRelay::new(JitoConfig {
+                regions: vec![mock_url.clone()],
+                ..JitoConfig::default()
+            })
+            .unwrap(),
+        );
+        let (base, _state, _dir) = spawn_test_server_with_jito("jito-secret-key", relay).await;
+        let client = reqwest::Client::new();
+
+        // 1. POST /state/jito/bundles -> 200 ok: true
+        let r_bundle = client
+            .post(format!("{base}/state/jito/bundles"))
+            .header("X-Send-Key", "jito-secret-key")
+            .json(&serde_json::json!({
+                "transactions": ["AQIDBA=="],
+                "encoding": "base64"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bundle.status(), StatusCode::OK);
+        let j_bundle: Value = r_bundle.json().await.unwrap();
+        assert_eq!(j_bundle["ok"], true);
+        assert_eq!(j_bundle["bundleId"], "bundle-id-999");
+        assert_eq!(j_bundle["region"], mock_url);
+
+        // 2. POST /state/jito/bundles RPC error -> 200 structured { ok: false, code, message }
+        let r_bundle_err = client
+            .post(format!("{base}/state/jito/bundles"))
+            .header("X-Send-Key", "jito-secret-key")
+            .json(&serde_json::json!({
+                "transactions": ["trigger-rpc-error"],
+                "encoding": "base58"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bundle_err.status(), StatusCode::OK);
+        let j_bundle_err: Value = r_bundle_err.json().await.unwrap();
+        assert_eq!(j_bundle_err["ok"], false);
+        assert_eq!(j_bundle_err["code"], -32602);
+        assert_eq!(j_bundle_err["message"], "Invalid bundle tx");
+
+        // 3. POST /state/jito/bundles invalid empty params -> 200 structured { ok: false, code: -32602 }
+        let r_bundle_empty = client
+            .post(format!("{base}/state/jito/bundles"))
+            .header("X-Send-Key", "jito-secret-key")
+            .json(&serde_json::json!({
+                "transactions": [],
+                "encoding": "base64"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bundle_empty.status(), StatusCode::OK);
+        let j_bundle_empty: Value = r_bundle_empty.json().await.unwrap();
+        assert_eq!(j_bundle_empty["ok"], false);
+        assert_eq!(j_bundle_empty["code"], -32602);
+
+        // 4. POST /state/jito/transactions (bundleOnly: true -> returns bundleId from x-bundle-id)
+        let r_tx_bo = client
+            .post(format!("{base}/state/jito/transactions"))
+            .header("X-Send-Key", "jito-secret-key")
+            .json(&serde_json::json!({
+                "transaction": "AQID",
+                "encoding": "base64",
+                "bundleOnly": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tx_bo.status(), StatusCode::OK);
+        let j_tx_bo: Value = r_tx_bo.json().await.unwrap();
+        assert_eq!(j_tx_bo["ok"], true);
+        assert_eq!(j_tx_bo["signature"], "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
+        assert_eq!(j_tx_bo["bundleId"], "hdr-bundle-42");
+        assert_eq!(j_tx_bo["region"], mock_url);
+
+        // 5. POST /state/jito/transactions (bundleOnly: false -> bundleId is null)
+        let r_tx_plain = client
+            .post(format!("{base}/state/jito/transactions"))
+            .header("X-Send-Key", "jito-secret-key")
+            .json(&serde_json::json!({
+                "transaction": "AQID",
+                "encoding": "base58",
+                "bundleOnly": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tx_plain.status(), StatusCode::OK);
+        let j_tx_plain: Value = r_tx_plain.json().await.unwrap();
+        assert_eq!(j_tx_plain["ok"], true);
+        assert_eq!(j_tx_plain["signature"], "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp");
+        assert!(j_tx_plain["bundleId"].is_null());
+        assert_eq!(j_tx_plain["region"], mock_url);
+
+        // 6. POST /state/jito/statuses -> 200 ok: true with Jito result object
+        let r_statuses = client
+            .post(format!("{base}/state/jito/statuses"))
+            .header("X-Send-Key", "jito-secret-key")
+            .json(&serde_json::json!({
+                "bundleIds": ["bundle-id-999"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_statuses.status(), StatusCode::OK);
+        let j_statuses: Value = r_statuses.json().await.unwrap();
+        assert_eq!(j_statuses["ok"], true);
+        assert_eq!(j_statuses["region"], mock_url);
+        assert_eq!(j_statuses["result"]["context"]["slot"], 487411788);
+        assert_eq!(j_statuses["result"]["value"][0]["bundle_id"], "bundle-id-999");
+        assert_eq!(
+            j_statuses["result"]["value"][0]["confirmation_status"],
+            "confirmed"
+        );
+
+        // 7. POST /state/jito/inflight -> 200 ok: true with Jito inflight result object
+        let r_inflight = client
+            .post(format!("{base}/state/jito/inflight"))
+            .header("X-Send-Key", "jito-secret-key")
+            .json(&serde_json::json!({
+                "bundleIds": ["bundle-id-999"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_inflight.status(), StatusCode::OK);
+        let j_inflight: Value = r_inflight.json().await.unwrap();
+        assert_eq!(j_inflight["ok"], true);
+        assert_eq!(j_inflight["region"], mock_url);
+        assert_eq!(j_inflight["result"]["context"]["slot"], 487411783);
+        assert_eq!(j_inflight["result"]["value"][0]["bundle_id"], "bundle-id-999");
+        assert_eq!(j_inflight["result"]["value"][0]["status"], "Landed");
+        assert_eq!(j_inflight["result"]["value"][0]["landed_slot"], 487411780);
     }
 }

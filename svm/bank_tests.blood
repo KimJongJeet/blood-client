@@ -533,3 +533,167 @@ test "Store provenance tracks guessed state, write-through put_at/put_empty_at, 
     let sim_fixed = b.simulate(draft(who(5), [sending(who(5), who(2), SOL)], who(99)), false)
     assert sim_fixed.sure && sim_fixed.refusal is .None && sim_fixed.stale.is_empty()
 }
+
+test "Bank.simulate_bundle runs chained 2-tx, 3-tx, and 5-tx sequential bundles and rolls back Store and Bank 100%" {
+    let b = small_bank()
+    let wallet_a = who(1)
+    let wallet_b = who(90)
+    let wallet_c = who(91)
+    let wallet_d = who(92)
+    let wallet_e = who(93)
+    let wallet_f = who(94)
+
+    // Pin wallet_a with a known changed slot and custom Bank settings so we verify zero metadata leaks.
+    b.store.put_at(wallet_a, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false }, 77)
+    b.store.pin(wallet_a)
+    b.logging = false
+    b.generous = true
+    b.spent = 54_321
+    let len_before = b.store.len()
+    let weight_before = b.store.weight
+    let nonce_before = b.nonce
+    let clock_before = match b.store.sysvar(CLOCK) {
+        .Some(d) => d.to_vec(),
+        .None => [],
+    }
+    assert !b.store.knows(wallet_b) && !b.store.knows(wallet_c)
+
+    // 1. Chained 2-tx bundle: Tx 1 transfers A -> empty B (3 SOL); Tx 2 transfers B -> empty C (1 SOL).
+    // Tx 2 is impossible unless Tx 1's post-state persisted into b.store for Tx 2!
+    let tx1 = draft(wallet_a, [sending(wallet_a, wallet_b, 3 * SOL)], who(99))
+    let tx2 = draft(wallet_b, [sending(wallet_b, wallet_c, 1 * SOL)], who(99))
+    let out2 = b.simulate_bundle([tx1.clone(), tx2.clone()], false)
+    assert out2.sure && out2.failed_index is .None
+    assert out2.total_units == 300
+    assert out2.results.len() == 2
+    assert out2.results[0].refusal is .None && out2.results[0].units == 150 && out2.results[0].logs.len() >= 2
+    assert out2.results[1].refusal is .None && out2.results[1].units == 150 && out2.results[1].logs.len() >= 2
+    assert out2.missing.is_empty() && out2.stale.is_empty()
+
+    // Exact 100% rollback of accounts, metadata, and Bank counters!
+    assert b.store.balance(wallet_a) == 10 * SOL && b.store.changed(wallet_a) == 77
+    assert b.store.sure(wallet_a) && !b.store.is_stale(wallet_a) && !b.store.is_guessed(wallet_a)
+    let pa = b.store.place(wallet_a)
+    assert pa != NO_PLACE && b.store.kept[pa].used == FOREVER
+    assert !b.store.knows(wallet_b) && b.store.balance(wallet_b) == 0
+    assert !b.store.knows(wallet_c) && b.store.balance(wallet_c) == 0
+    assert b.store.len() == len_before && b.store.weight == weight_before
+    assert b.generous && !b.logging && b.spent == 54_321 && b.patience == PATIENCE && b.nonce == nonce_before
+    if b.store.sysvar(CLOCK) is .Some(clock_after) { assert std.bytes.eq(clock_after, clock_before) }
+
+    // 2. Chained 3-tx bundle: A -> B (5 SOL), B -> C (3 SOL), C -> D (1 SOL).
+    let tx3_1 = draft(wallet_a, [sending(wallet_a, wallet_b, 5 * SOL)], who(99))
+    let tx3_2 = draft(wallet_b, [sending(wallet_b, wallet_c, 3 * SOL)], who(99))
+    let tx3_3 = draft(wallet_c, [sending(wallet_c, wallet_d, 1 * SOL)], who(99))
+    let out3 = b.simulate_bundle([tx3_1, tx3_2, tx3_3], false)
+    assert out3.sure && out3.failed_index is .None && out3.total_units == 450 && out3.results.len() == 3
+    for i in 0..3 { assert out3.results[i].refusal is .None && out3.results[i].units == 150 }
+    assert b.store.balance(wallet_a) == 10 * SOL
+    assert !b.store.knows(wallet_b) && !b.store.knows(wallet_c) && !b.store.knows(wallet_d)
+    assert b.store.len() == len_before && b.store.weight == weight_before
+
+    // 3. Full 5-tx chained bundle: A -> B -> C -> D -> E -> F.
+    let chain5: Vec<Vec<u8>> = [
+        draft(wallet_a, [sending(wallet_a, wallet_b, 5 * SOL)], who(99)),
+        draft(wallet_b, [sending(wallet_b, wallet_c, 4 * SOL)], who(99)),
+        draft(wallet_c, [sending(wallet_c, wallet_d, 3 * SOL)], who(99)),
+        draft(wallet_d, [sending(wallet_d, wallet_e, 2 * SOL)], who(99)),
+        draft(wallet_e, [sending(wallet_e, wallet_f, 1 * SOL)], who(99)),
+    ]
+    let out5 = b.simulate_bundle(chain5, false)
+    assert out5.sure && out5.failed_index is .None && out5.total_units == 750 && out5.results.len() == 5
+    assert b.store.balance(wallet_a) == 10 * SOL
+    assert !b.store.knows(wallet_b) && !b.store.knows(wallet_c) && !b.store.knows(wallet_d)
+    assert !b.store.knows(wallet_e) && !b.store.knows(wallet_f)
+    assert b.store.len() == len_before && b.store.weight == weight_before
+}
+
+test "Bank.simulate_bundle stops atomically on mid-bundle failure, rolls back Tx 1, and preserves nonces" {
+    let b = small_bank()
+    let wallet_a = who(1)
+    let wallet_b = who(95)
+    let wallet_c = who(96)
+    let len_before = b.store.len()
+
+    // Tx 0 succeeds (A -> B 2 SOL); Tx 1 fails (B tries to send 5 SOL > 2 SOL to known who(2)); Tx 2 must NOT run.
+    let tx0 = draft(wallet_a, [sending(wallet_a, wallet_b, 2 * SOL)], who(99))
+    let tx1_fail = draft(wallet_b, [sending(wallet_b, who(2), 5 * SOL)], who(99))
+    let tx2_skip = draft(wallet_a, [sending(wallet_a, who(2), 1 * SOL)], who(99))
+    let out = b.simulate_bundle([tx0, tx1_fail, tx2_skip], false)
+    assert out.sure && out.failed_index == .Some(1)
+    assert out.results.len() == 2
+    assert out.results[0].refusal is .None && out.results[0].units == 150
+    assert out.results[1].refusal is .Some(.Instruction { index: 0, .. })
+    assert out.results[1].logs.len() >= 2
+    assert out.missing.is_empty() && out.stale.is_empty()
+
+    // Tx 0's transfer to wallet_b MUST be completely rolled back!
+    assert b.store.balance(wallet_a) == 10 * SOL && b.store.balance(who(2)) == 10 * SOL
+    assert !b.store.knows(wallet_b) && !b.store.knows(wallet_c)
+    assert b.store.len() == len_before
+
+    // Durable nonce advanced in Tx 0 prevents double-use in Tx 1, then rolls back completely after bundle.
+    let nonce_key = who(8)
+    assert went(b.run(draft(wallet_a, nonce_steps(nonce_key), who(99))))
+    let bal_before = b.store.balance(wallet_a)
+    b.enter(101, 1_700_000_000, who(201))
+    let n_tx0 = draft(wallet_a, [advancing(nonce_key), sending(wallet_a, wallet_b, 1 * SOL)], durable(who(200)))
+    let n_tx1 = draft(wallet_a, [advancing(nonce_key), sending(wallet_a, who(2), 1 * SOL)], durable(who(200)))
+    let n_out = b.simulate_bundle([n_tx0, n_tx1], false)
+    assert n_out.sure && n_out.failed_index == .Some(1) && n_out.results.len() == 2
+    assert n_out.results[0].refusal is .None && n_out.results[1].refusal is .Some(.Instruction { index: 0, .. })
+    let .Some(after_nonce) = b.store.account(nonce_key) else { assert false; return }
+    assert key_at(after_nonce.data, 40) == durable(who(200))
+    assert b.store.balance(wallet_a) == bal_before && !b.store.knows(wallet_b) && !b.store.knows(wallet_c)
+}
+
+test "Bank.simulate_bundle reports missing and stale accounts cleanly with full rollback, and runs chained sBPF CPI bundles" {
+    let b = small_bank()
+    let wallet_a = who(1)
+    let wallet_b = who(97)
+    let unknown_payer = who(98)
+    let stale_target = who(2)
+
+    // 1. Missing account on Tx 1 after Tx 0 succeeds -> sure == false, exact missing key, Tx 0 rolled back!
+    let tx0 = draft(wallet_a, [sending(wallet_a, wallet_b, 2 * SOL)], who(99))
+    let tx1_missing = draft(unknown_payer, [sending(unknown_payer, wallet_b, 1 * SOL)], who(99))
+    let out_miss = b.simulate_bundle([tx0.clone(), tx1_missing], false)
+    assert !out_miss.sure && out_miss.failed_index == .Some(1) && out_miss.results.len() == 2
+    assert holds(out_miss.missing, unknown_payer) && out_miss.stale.is_empty()
+    assert b.store.balance(wallet_a) == 10 * SOL && !b.store.knows(wallet_b) && !b.store.knows(unknown_payer)
+
+    // 2. Stale account on Tx 1 after Tx 0 succeeds -> sure == false, exact stale key, Tx 0 rolled back!
+    b.store.spoil(stale_target)
+    let tx1_stale = draft(wallet_b, [sending(wallet_b, stale_target, 1 * SOL)], who(99))
+    let out_stale = b.simulate_bundle([tx0, tx1_stale], false)
+    assert !out_stale.sure && out_stale.failed_index is .None && out_stale.results.len() == 2
+    assert out_stale.missing.is_empty() && holds(out_stale.stale, stale_target)
+    assert b.store.balance(wallet_a) == 10 * SOL && !b.store.knows(wallet_b) && b.store.is_stale(stale_target)
+    b.store.fresh(stale_target)
+
+    // 3. Real sBPF CPI chained bundle: Tx 0 creates & wraps WSOL ATA via ATokenGPv+Token; Tx 1 closes that ATA!
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        b.store.put(PURSES, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[2].clone(), executable: true })
+        b.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    }
+    let mint = Vec.zeroed_u8(82)
+    mint[44] = 9
+    mint[45] = 1
+    b.store.put(WRAPPED, Account { owner: TOKEN, lamports: SOL, data: move mint, executable: false })
+
+    let (purse, wrap_steps) = wrapping(wallet_a, 2 * SOL)
+    let wrap_tx = draft(wallet_a, wrap_steps, who(99))
+    let close_step = Step { program: TOKEN, accounts: [(purse, false, true), (wallet_a, false, true), (wallet_a, true, false)], data: [9] }
+    let close_tx = draft(wallet_a, [close_step], who(99))
+
+    let sbf_out = b.simulate_bundle([wrap_tx, close_tx], true)
+    assert sbf_out.sure && sbf_out.failed_index is .None && sbf_out.results.len() == 2
+    assert sbf_out.results[0].refusal is .None && sbf_out.results[0].inner.len() > 0 && sbf_out.results[0].units > 0
+    assert sbf_out.results[1].refusal is .None && sbf_out.results[1].units > 0
+    assert sbf_out.total_units == sbf_out.results[0].units + sbf_out.results[1].units
+    assert b.store.balance(wallet_a) == 10 * SOL && !b.store.knows(purse)
+}

@@ -1,6 +1,13 @@
-import { type ExplorerAddressData, parseSvmAddress, programLabel } from "@/lib/explorer-read";
+import {
+  type ExplorerAddressData,
+  parseStateAddressAccount,
+  parseStateAddressSignatures,
+  parseStateAddressTokens,
+  parseSvmAddress,
+  programLabel,
+} from "@/lib/explorer-read";
 import { KNOWN_FUNDERS } from "@/lib/forensics-read";
-import { readMarket } from "@/lib/node";
+import { readMarket, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse, rpc, shared } from "@/lib/rpc";
 
@@ -69,11 +76,24 @@ function buildRpcAccount(value: RpcAccountValue): NonNullable<ExplorerAddressDat
   };
 }
 
+function respondWithHeaders(
+  body: ExplorerAddressData,
+  seconds: number,
+  bloodSource: "blood-svm" | "blood-state" | "mixed" | "rpc-fallback",
+  rpcCalls: number,
+): Response {
+  const response = shared(body, seconds);
+  response.headers.set("X-Blood-Source", bloodSource);
+  response.headers.set("X-Blood-Rpc-Calls", String(rpcCalls));
+  return response;
+}
+
 /**
- * Address inspection endpoint (wallet, mint, pool, or program).
- * Reads Blood SVM first for zero-RPC funding graphs, positions, trade history, terminal anti-masking,
- * and cached account state; only calls failover RPC `getAccountInfo` when Blood SVM's account store
- * lacks a fresh non-stale entry for this address.
+ * 0-RPC Full Wallet X-Ray address inspection endpoint (wallet, mint, pool, or program).
+ * Queries Blood SVM (funding graphs, positions, trade history, terminal anti-masking) and
+ * Blood State NVMe (1.25B accounts, 771M SPL & Token-2022 holdings, 58M recent signatures) in parallel.
+ * Uses Blood SVM account if fresh (`!stale`), else Blood State NVMe account if `known && sure && !stale`,
+ * and only falls back to upstream RPC `getAccountInfo` when BOTH tiers lack a fresh sure entry.
  */
 export async function GET(
   request: Request,
@@ -88,8 +108,14 @@ export async function GET(
     return refuse("Invalid Solana address.", 400);
   }
 
-  // 1. Always ask Blood SVM first.
-  const svmText = await readMarket(`/market/explorer/address/${address}`, 5);
+  // 1. Query Blood SVM + Blood State NVMe tiers in parallel (resilient if any tier returns null).
+  const [svmText, stateAccountText, stateTokensText, stateSigsText] = await Promise.all([
+    readMarket(`/market/explorer/address/${address}`, 5),
+    readState(`/state/account/${address}`, 2),
+    readState(`/state/tokens/${address}?limit=200`, 5),
+    readState(`/state/signatures/${address}?limit=50`, 5),
+  ]);
+
   const svmJson = parseJson(svmText);
   const blood = parseSvmAddress(address, svmJson);
   const svmAccountStale =
@@ -100,80 +126,162 @@ export async function GET(
     (svmJson as { account?: { stale?: unknown } }).account !== null &&
     (svmJson as { account?: { stale?: unknown } }).account?.stale === true;
 
-  // If Blood SVM already holds a fresh non-stale account in store, serve with 0 RPC calls.
-  if (blood && blood.account !== null && !svmAccountStale) {
-    return shared(blood, 5);
-  }
-
-  // 2. Opportunistically enrich live SOL balance & owner via failover RPC without ever failing Blood SVM's answer.
-  const rpcResult = await withTimeout(
-    rpc<{ value: RpcAccountValue | null }>("getAccountInfo", address, {
-      encoding: "base64",
-      commitment: "confirmed",
-    }),
-    RPC_TIMEOUT_MS,
+  const stateAccount = parseStateAddressAccount(parseJson(stateAccountText));
+  const stateTokens = parseStateAddressTokens(
+    parseJson(stateTokensText),
+    blood?.positions ?? [],
+    blood?.solPrice ?? null,
   );
+  const stateSigs = parseStateAddressSignatures(parseJson(stateSigsText));
 
-  if (blood) {
-    if (rpcResult && rpcResult.value) {
-      const account = buildRpcAccount(rpcResult.value);
-      if (account) {
-        const enriched: ExplorerAddressData = {
-          ...blood,
-          source: "blood+rpc",
-          account,
-          solBalance: Math.round((account.lamports / LAMPORTS_PER_SOL) * 1e9) / 1e9,
-          kind: account.executable ? "program" : blood.kind,
-        };
-        return shared(enriched, 5);
-      }
-    } else if (rpcResult && rpcResult.value === null && blood.solBalance === null) {
-      return shared({ ...blood, source: "blood+rpc", solBalance: 0 }, 5);
-    }
-    return shared(blood, 5);
+  const svmHasFreshAccount = blood !== null && blood.account !== null && !svmAccountStale;
+  const stateHasFreshAccount =
+    stateAccount !== null && stateAccount.known && stateAccount.sure && !stateAccount.stale;
+
+  const svmHasIntel =
+    blood !== null &&
+    (svmHasFreshAccount ||
+      blood.fundingChain.length > 0 ||
+      blood.fundedChildren.length > 0 ||
+      blood.mintInfo !== null ||
+      blood.maker !== null ||
+      blood.positions.length > 0 ||
+      blood.trades.length > 0 ||
+      blood.terminals.length > 0 ||
+      blood.maskEvents.length > 0);
+
+  const hasStateData = stateHasFreshAccount || stateTokens !== null || stateSigs !== null;
+
+  // 2. 0-RPC account waterfall: only touch upstream RPC when BOTH Blood SVM and Blood State NVMe
+  //    lack a fresh sure entry for this address.
+  let rpcCalls = 0;
+  let rpcResult: { value: RpcAccountValue | null } | null = null;
+  if (!svmHasFreshAccount && !stateHasFreshAccount) {
+    rpcCalls = 1;
+    rpcResult = await withTimeout(
+      rpc<{ value: RpcAccountValue | null }>("getAccountInfo", address, {
+        encoding: "base64",
+        commitment: "confirmed",
+      }),
+      RPC_TIMEOUT_MS,
+    );
   }
 
-  // 3. Blood SVM temporarily unreachable; degrade cleanly to RPC if it answered.
-  if (!rpcResult) {
+  // If every tier failed to return usable address data, surface a clean 502.
+  if (!blood && !hasStateData && !rpcResult) {
     return refuse("Address data is unavailable right now.", 502);
   }
 
-  const account = rpcResult.value ? buildRpcAccount(rpcResult.value) : null;
+  let finalAccount: ExplorerAddressData["account"] = blood?.account ?? null;
+  let finalSolBalance: number | null = blood?.solBalance ?? null;
+  let rpcContributed = false;
+
+  if (svmHasFreshAccount) {
+    finalAccount = blood.account;
+    finalSolBalance = blood.solBalance;
+  } else if (stateHasFreshAccount) {
+    finalAccount = stateAccount.account;
+    finalSolBalance = stateAccount.solBalance;
+  } else if (rpcResult) {
+    if (rpcResult.value) {
+      const rpcAccount = buildRpcAccount(rpcResult.value);
+      if (rpcAccount) {
+        finalAccount = rpcAccount;
+        finalSolBalance = Math.round((rpcAccount.lamports / LAMPORTS_PER_SOL) * 1e9) / 1e9;
+        rpcContributed = true;
+      }
+    } else if (rpcResult.value === null) {
+      if (!blood || blood.solBalance === null || svmAccountStale) {
+        finalAccount = null;
+        finalSolBalance = 0;
+      }
+      rpcContributed = true;
+    }
+  }
+
+  let source: ExplorerAddressData["source"];
+  let dataSource: ExplorerAddressData["dataSource"];
+  let headerSource: "blood-svm" | "blood-state" | "mixed" | "rpc-fallback";
+
+  if (rpcContributed) {
+    if (blood || hasStateData) {
+      source = "blood+rpc";
+      dataSource = "mixed";
+      headerSource = "mixed";
+    } else {
+      source = "rpc";
+      dataSource = undefined;
+      headerSource = "rpc-fallback";
+    }
+  } else if (svmHasIntel && hasStateData) {
+    source = "blood";
+    dataSource = "mixed";
+    headerSource = "mixed";
+  } else if (hasStateData) {
+    source = "blood";
+    dataSource = "blood-state";
+    headerSource = "blood-state";
+  } else {
+    source = "blood";
+    dataSource = "blood-svm";
+    headerSource = "blood-svm";
+  }
+
   const knownFunder = KNOWN_FUNDERS.get(address);
   const knownProgram = programLabel(address);
-  const kind: ExplorerAddressData["kind"] = account?.executable || knownProgram ? "program" : "wallet";
 
-  const fallback: ExplorerAddressData = {
-    address,
-    kind,
-    source: "rpc",
-    label: knownFunder?.label ?? knownProgram ?? null,
-    labelKind: knownFunder?.kind ?? null,
-    solPrice: null,
-    solBalance: account ? Math.round((account.lamports / LAMPORTS_PER_SOL) * 1e9) / 1e9 : 0,
-    account,
-    fundingChain: [],
-    fundedChildren: [],
-    mintInfo: null,
-    maker: null,
-    stats: {
-      coinsTraded: 0,
-      holdingsCount: 0,
-      buys: 0,
-      sells: 0,
-      boughtUsd: 0,
-      soldUsd: 0,
-      holdingsUsd: 0,
-      pnlUsd: 0,
-      earlyCount: 0,
-      hiddenSplitCount: 0,
-    },
-    terminals: [],
-    maskEvents: [],
-    positions: [],
-    trades: [],
-    rpcTokens: [],
+  const base: ExplorerAddressData = blood
+    ? {
+        ...blood,
+        kind: finalAccount?.executable ? "program" : blood.kind,
+        source,
+        solBalance: finalSolBalance,
+        account: finalAccount,
+      }
+    : {
+        address,
+        kind: finalAccount?.executable || knownProgram ? "program" : "wallet",
+        source,
+        label: knownFunder?.label ?? knownProgram ?? null,
+        labelKind: knownFunder?.kind ?? null,
+        solPrice: null,
+        solBalance: finalSolBalance,
+        account: finalAccount,
+        fundingChain: [],
+        fundedChildren: [],
+        mintInfo: null,
+        maker: null,
+        stats: {
+          coinsTraded: 0,
+          holdingsCount: 0,
+          buys: 0,
+          sells: 0,
+          boughtUsd: 0,
+          soldUsd: 0,
+          holdingsUsd: 0,
+          pnlUsd: 0,
+          earlyCount: 0,
+          hiddenSplitCount: 0,
+        },
+        terminals: [],
+        maskEvents: [],
+        positions: [],
+        trades: [],
+        rpcTokens: [],
+      };
+
+  const payload: ExplorerAddressData = {
+    ...base,
+    ...(stateTokens !== null
+      ? {
+          nvmeTokens: stateTokens.tokens,
+          nvmeTokensComplete: stateTokens.complete,
+        }
+      : {}),
+    ...(stateSigs !== null ? { nvmeSignatures: stateSigs.signatures } : {}),
+    ...(dataSource !== undefined ? { dataSource } : {}),
+    rpcCalls,
   };
 
-  return shared(fallback, 5);
+  return respondWithHeaders(payload, 5, headerSource, rpcCalls);
 }

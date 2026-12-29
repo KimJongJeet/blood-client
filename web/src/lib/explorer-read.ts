@@ -287,6 +287,53 @@ export interface ExplorerAddressTrade {
   maskKind: number;
 }
 
+export interface ExplorerNvmeToken {
+  pubkey: string;
+  mint: string;
+  amountRaw: string;
+  decimals: number;
+  uiAmount: number;
+  uiAmountString: string;
+  program: "spl-token" | "token-2022";
+  symbol: string | null;
+  name: string | null;
+  priceUsd: number | null;
+  valueUsd: number | null;
+}
+
+export interface ExplorerNvmeSignature {
+  signature: string;
+  slot: number;
+  /** Unix timestamp in seconds (null if unavailable). */
+  blockTime: number | null;
+  ok: boolean;
+  err: string | null;
+}
+
+export interface ParsedStateAddressAccount {
+  slot: number;
+  known: boolean;
+  sure: boolean;
+  stale: boolean;
+  changedSlot: number | null;
+  account: NonNullable<ExplorerAddressData["account"]> | null;
+  solBalance: number | null;
+}
+
+export interface ParsedStateAddressTokens {
+  slot: number;
+  complete: boolean;
+  tokens: ExplorerNvmeToken[];
+  emptyCount: number;
+}
+
+export interface ParsedStateAddressSignatures {
+  slot: number;
+  complete: boolean;
+  indexedSince: number | null;
+  signatures: ExplorerNvmeSignature[];
+}
+
 export interface ExplorerAddressData {
   address: string;
   kind: "wallet" | "mint" | "pool" | "program";
@@ -338,6 +385,11 @@ export interface ExplorerAddressData {
   positions: ExplorerAddressPosition[];
   trades: ExplorerAddressTrade[];
   rpcTokens: { mint: string; amount: number }[];
+  nvmeTokens?: ExplorerNvmeToken[];
+  nvmeTokensComplete?: boolean;
+  nvmeSignatures?: ExplorerNvmeSignature[];
+  dataSource?: "blood-svm" | "blood-state" | "mixed";
+  rpcCalls?: number;
 }
 
 type Raw = Record<string, unknown>;
@@ -1912,5 +1964,304 @@ export function parseSvmAddress(address: string, svmJson: unknown): ExplorerAddr
     positions,
     trades,
     rpcTokens,
+  };
+}
+
+const KNOWN_NVME_MINTS: ReadonlyMap<string, { symbol: string; name: string; decimals: number }> = new Map([
+  [WSOL_MINT, { symbol: "WSOL", name: "Wrapped SOL", decimals: 9 }],
+  ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", { symbol: "USDC", name: "USD Coin", decimals: 6 }],
+  ["Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", { symbol: "USDT", name: "Tether USD", decimals: 6 }],
+  ["J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn", { symbol: "JitoSOL", name: "Jito Staked SOL", decimals: 9 }],
+  ["mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So", { symbol: "mSOL", name: "Marinade Staked SOL", decimals: 9 }],
+]);
+
+function base64ByteLength(b64: string): number {
+  const clean = b64.replace(/\s+/g, "");
+  if (clean.length === 0) return 0;
+  const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+/** Normalizes Unix timestamps in seconds (or milliseconds) to Unix seconds; 0 or invalid returns null. */
+function toUnixSec(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const sec = value > 1e12 ? Math.floor(value / 1000) : Math.floor(value);
+  return sec > 0 && Number.isSafeInteger(sec) ? sec : null;
+}
+
+function formatNvmeUiAmountString(amountRaw: string, decimals: number): string {
+  const safeDecimals = Math.max(0, Math.min(18, Math.floor(decimals)));
+  const normalized = amountRaw.replace(/^0+(?=\d)/, "");
+  if (!/^\d+$/.test(normalized) || normalized === "0") return "0";
+  if (safeDecimals === 0) return normalized;
+  const padded = normalized.padStart(safeDecimals + 1, "0");
+  const whole = padded.slice(0, padded.length - safeDecimals);
+  const frac = padded.slice(padded.length - safeDecimals).replace(/0+$/, "");
+  return frac.length > 0 ? `${whole}.${frac}` : whole;
+}
+
+function normalizeNvmeTokenProgram(value: unknown): "spl-token" | "token-2022" {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === TOKEN_2022_PROGRAM) return "token-2022";
+    const lower = trimmed.toLowerCase();
+    if (lower === "token-2022" || lower === "spl-token-2022" || lower === "token2022") {
+      return "token-2022";
+    }
+  }
+  return "spl-token";
+}
+
+function parseRawUintString(value: unknown): string | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    return trimmed.replace(/^0+(?=\d)/, "");
+  }
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.floor(value).toString();
+  }
+  return null;
+}
+
+function formatStateErr(value: unknown): string {
+  if (typeof value === "string") {
+    return cleanText(value, 240) ?? "Transaction failed";
+  }
+  try {
+    return cleanText(JSON.stringify(value), 240) ?? "Transaction failed";
+  } catch {
+    return "Transaction failed";
+  }
+}
+
+/**
+ * Parses Blood State NVMe `GET /state/account/<address>` JSON into normalized account metadata,
+ * preserving `known`, `sure`, and `stale` flags so callers can satisfy the 0-RPC waterfall safely.
+ */
+export function parseStateAddressAccount(raw: unknown): ParsedStateAddressAccount | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = record(raw);
+  if (typeof obj.known !== "boolean" || typeof obj.sure !== "boolean") return null;
+
+  const slot = nonNegInt(obj.slot);
+  const known = obj.known;
+  const stale = obj.stale === true;
+  const changedSlot = positiveInt(obj.changedSlot ?? obj.changed_slot);
+
+  const rawAcc = obj.account;
+  const truncated =
+    obj.truncated === true ||
+    (rawAcc !== null && typeof rawAcc === "object" && !Array.isArray(rawAcc) && record(rawAcc).truncated === true);
+  if (truncated) {
+    return { slot, known, sure: false, stale, changedSlot, account: null, solBalance: null };
+  }
+
+  if (rawAcc !== null && rawAcc !== undefined) {
+    if (typeof rawAcc !== "object" || Array.isArray(rawAcc)) {
+      return { slot, known, sure: false, stale, changedSlot, account: null, solBalance: null };
+    }
+    const acc = record(rawAcc);
+    const lamports = nonNegIntOrNull(acc.lamports);
+    const owner = isAddress(acc.owner) ? acc.owner : null;
+    if (lamports === null || !owner) {
+      return { slot, known, sure: false, stale, changedSlot, account: null, solBalance: null };
+    }
+    const rawB64 =
+      typeof acc.dataBase64 === "string"
+        ? acc.dataBase64
+        : typeof acc.data_base64 === "string"
+          ? acc.data_base64
+          : "";
+    const dataLen = nonNegIntOrNull(acc.space ?? acc.dataLen ?? acc.data_len) ?? base64ByteLength(rawB64);
+    const account: NonNullable<ExplorerAddressData["account"]> = {
+      lamports,
+      owner,
+      ownerName: programLabel(owner),
+      executable: acc.executable === true || acc.executable === 1,
+      dataLen,
+    };
+    return {
+      slot,
+      known,
+      sure: obj.sure,
+      stale,
+      changedSlot,
+      account,
+      solBalance: round9(lamports / LAMPORTS_PER_SOL),
+    };
+  }
+
+  // Provably absent account in a complete NVMe snapshot corresponds to 0 SOL at 0 RPC.
+  const solBalance = known && obj.sure && !stale ? 0 : null;
+  return {
+    slot,
+    known,
+    sure: obj.sure,
+    stale,
+    changedSlot,
+    account: null,
+    solBalance,
+  };
+}
+
+/**
+ * Parses Blood State NVMe `GET /state/tokens/<address>?limit=200` JSON into sorted non-zero
+ * `ExplorerNvmeToken` entries enriched with Blood SVM `positions` metadata and valuation.
+ * Zero-balance empty ATAs are filtered out of `tokens` and counted in `emptyCount`.
+ */
+export function parseStateAddressTokens(
+  raw: unknown,
+  positions: readonly ExplorerAddressPosition[] = [],
+  solPrice: number | null = null,
+): ParsedStateAddressTokens | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = record(raw);
+  if (!Array.isArray(obj.tokens)) return null;
+
+  const slot = nonNegInt(obj.slot);
+  const complete = obj.complete === true;
+
+  const positionByMint = new Map<string, ExplorerAddressPosition>();
+  for (const pos of positions) {
+    if (!pos || !isAddress(pos.mint)) continue;
+    const existing = positionByMint.get(pos.mint);
+    if (!existing || (existing.worthUsd <= 0 && pos.worthUsd > 0)) {
+      positionByMint.set(pos.mint, pos);
+    }
+  }
+
+  const validSolPrice =
+    typeof solPrice === "number" && Number.isFinite(solPrice) && solPrice > 0 && solPrice <= MAX_USD
+      ? solPrice
+      : null;
+
+  const tokens: ExplorerNvmeToken[] = [];
+  const seenPubkeys = new Set<string>();
+  let emptyCount = 0;
+
+  for (const entry of obj.tokens) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const item = record(entry);
+    const pubkey = isAddress(item.pubkey) ? item.pubkey : null;
+    const mint = isAddress(item.mint) ? item.mint : null;
+    const amountRaw = parseRawUintString(item.amount);
+    if (!pubkey || !mint || amountRaw === null) continue;
+    if (seenPubkeys.has(pubkey)) continue;
+    seenPubkeys.add(pubkey);
+
+    if (amountRaw === "0") {
+      emptyCount += 1;
+      continue;
+    }
+
+    const knownMint = KNOWN_NVME_MINTS.get(mint);
+    const rawDecimals = item.decimals;
+    const decimals =
+      typeof rawDecimals === "number" && Number.isInteger(rawDecimals) && rawDecimals >= 0 && rawDecimals <= 18
+        ? rawDecimals
+        : (knownMint?.decimals ?? 0);
+
+    const uiAmountString = formatNvmeUiAmountString(amountRaw, decimals);
+    const parsedUi = Number(uiAmountString);
+    const uiAmount = Number.isFinite(parsedUi) && parsedUi >= 0 ? parsedUi : 0;
+
+    const pos = positionByMint.get(mint);
+    const symbol = (pos ? cleanText(pos.symbol, 20) : null) ?? knownMint?.symbol ?? null;
+    const name = (pos ? cleanText(pos.name, 60) : null) ?? knownMint?.name ?? null;
+
+    let priceUsd: number | null = null;
+    if (pos && pos.amount > 0 && pos.worthUsd > 0) {
+      const derived = pos.worthUsd / pos.amount;
+      if (Number.isFinite(derived) && derived > 0 && derived <= MAX_USD) {
+        priceUsd = derived;
+      }
+    } else if (mint === WSOL_MINT && validSolPrice !== null) {
+      priceUsd = validSolPrice;
+    }
+
+    let valueUsd: number | null = null;
+    if (priceUsd !== null && uiAmount > 0) {
+      const computed = uiAmount * priceUsd;
+      if (Number.isFinite(computed) && computed > 0 && computed <= MAX_USD) {
+        valueUsd = computed >= 1e-4 ? round6(computed) : computed;
+      }
+    }
+
+    tokens.push({
+      pubkey,
+      mint,
+      amountRaw,
+      decimals,
+      uiAmount,
+      uiAmountString,
+      program: normalizeNvmeTokenProgram(item.program),
+      symbol,
+      name,
+      priceUsd,
+      valueUsd,
+    });
+  }
+
+  tokens.sort((a, b) => {
+    if (a.valueUsd !== null && b.valueUsd !== null) {
+      if (b.valueUsd !== a.valueUsd) return b.valueUsd - a.valueUsd;
+    } else if (a.valueUsd !== null) {
+      return -1;
+    } else if (b.valueUsd !== null) {
+      return 1;
+    }
+    if (b.uiAmount !== a.uiAmount) return b.uiAmount - a.uiAmount;
+    return a.mint.localeCompare(b.mint) || a.pubkey.localeCompare(b.pubkey);
+  });
+
+  return {
+    slot,
+    complete,
+    tokens,
+    emptyCount,
+  };
+}
+
+/**
+ * Parses Blood State NVMe `GET /state/signatures/<address>?limit=50` JSON into deduplicated
+ * `ExplorerNvmeSignature` rows preserving newest-first slot order.
+ */
+export function parseStateAddressSignatures(raw: unknown): ParsedStateAddressSignatures | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = record(raw);
+  if (!Array.isArray(obj.signatures)) return null;
+
+  const slot = nonNegInt(obj.slot);
+  const complete = obj.complete === true;
+  const indexedSince = positiveInt(obj.indexedSince ?? obj.indexed_since);
+
+  const signatures: ExplorerNvmeSignature[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of obj.signatures) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const item = record(entry);
+    const rawSig = item.signature ?? item.sig;
+    if (!isSig(rawSig) || seen.has(rawSig)) continue;
+    const itemSlot = nonNegIntOrNull(item.slot);
+    if (itemSlot === null) continue;
+    seen.add(rawSig);
+
+    const hasErr = item.err !== null && item.err !== undefined;
+    signatures.push({
+      signature: rawSig,
+      slot: itemSlot,
+      blockTime: toUnixSec(item.blockTime ?? item.block_time),
+      ok: !hasErr,
+      err: hasErr ? formatStateErr(item.err) : null,
+    });
+  }
+
+  return {
+    slot,
+    complete,
+    indexedSince,
+    signatures,
   };
 }

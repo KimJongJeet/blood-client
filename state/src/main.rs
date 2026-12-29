@@ -1,10 +1,13 @@
 mod appendvec;
 mod db;
+mod events;
 mod http;
+mod jito;
 mod snapshot;
 mod solana;
 mod tap;
 mod types;
+mod ws;
 
 use crate::db::StateDb;
 use crate::http::{build_router, spawn_snapshot_if_idle, AppState};
@@ -122,23 +125,31 @@ async fn main() -> Result<()> {
         initial_progress.snapshot_slot = db.snapshot_slot();
     }
 
+    let hub = Arc::new(events::SubscriptionHub::new());
+    let jito = Arc::new(
+        jito::JitoRelay::new(jito::JitoConfig::from_env())
+            .context("failed to initialize JitoRelay")?,
+    );
     let snapshot_progress = Arc::new(RwLock::new(initial_progress));
     let snapshot_active = Arc::new(AtomicBool::new(false));
 
     let app_state = Arc::new(AppState {
         db: Arc::clone(&db),
+        hub: Arc::clone(&hub),
+        jito: Arc::clone(&jito),
         send_key: send_key.clone(),
         snapshot_progress: Arc::clone(&snapshot_progress),
         snapshot_active: Arc::clone(&snapshot_active),
         snapshot_config,
     });
 
-    // Live BTAP v1 block stream indexer + Blood SVM stale-account hydrator.
+    // Live BTAP v1 block stream indexer + Blood SVM stale-account hydrator + WebSocket event fanout.
     let tap_handle = tokio::spawn(run_tap_loop(
         Arc::clone(&db),
         node_url,
         send_key,
         Arc::clone(&snapshot_active),
+        Arc::clone(&hub),
     ));
 
     // Optional automatic snapshot bootstrap on startup when RocksDB has not yet loaded a full snapshot.
@@ -164,6 +175,8 @@ async fn main() -> Result<()> {
     tap_handle.abort();
     let _ = tap_handle.await;
     drop(app_state);
+    drop(jito);
+    drop(hub);
     drop(db);
 
     info!("blood-state shutdown complete; RocksDB closed cleanly");

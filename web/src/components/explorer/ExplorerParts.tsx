@@ -97,11 +97,13 @@ export function CopyHashButton({
   label,
   size = 14,
   className = "",
+  compactMobile = false,
 }: {
   value: string;
   label?: string;
   size?: number;
   className?: string;
+  compactMobile?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -123,12 +125,12 @@ export function CopyHashButton({
         onClick={handleCopy}
         aria-label={copied ? `Copied ${label}` : `Copy ${label}`}
         title={copied ? "Copied" : `Copy ${value}`}
-        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-white/12 bg-white/[0.02] px-2.5 text-[12px] font-medium transition-colors hover:border-white/25 hover:bg-white/[0.06] ${
-          copied ? "border-up/40 text-up" : "text-white/65 hover:text-white"
-        } ${className}`}
+        className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-white/12 bg-white/[0.02] text-[12px] font-medium transition-colors hover:border-white/25 hover:bg-white/[0.06] ${
+          compactMobile ? "px-2 sm:px-2.5" : "px-2.5"
+        } ${copied ? "border-up/40 text-up" : "text-white/65 hover:text-white"} ${className}`}
       >
         {copied ? <Check size={size} weight="bold" aria-hidden /> : <Copy size={size} weight="bold" aria-hidden />}
-        <span>{copied ? "Copied" : label}</span>
+        <span className={compactMobile ? "hidden sm:inline" : undefined}>{copied ? "Copied" : label}</span>
       </button>
     );
   }

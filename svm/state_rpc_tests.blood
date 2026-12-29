@@ -96,6 +96,27 @@ priv struct RpcSimResp {
 }
 
 @derive(std.Json)
+priv struct RpcBundleItemJson {
+    logs: Vec<str>
+    unitsConsumed: u64
+    loadedAccountsDataSize: u64
+    returnData: Option<RpcSimReturnDataJson> = .None
+    innerInstructions: Vec<RpcSimInnerGroupJson>
+}
+
+@derive(std.Json)
+priv struct RpcBundleResp {
+    slot: u64
+    sure: bool
+    totalUnitsConsumed: u64
+    failedIndex: Option<u64> = .None
+    error: Option<str> = .None
+    results: Vec<RpcBundleItemJson>
+    missing: Vec<str>
+    stale: Vec<str>
+}
+
+@derive(std.Json)
 priv struct RpcBalanceResp {
     slot: u64
     known: bool
@@ -1199,4 +1220,150 @@ test "page_rpc_simulate executes locally without mutating Store and formats Sola
     assert (std.bytes.Bytes.into_str(move e_rent) ?? "") == "{\"InsufficientFundsForRent\":{\"account_index\":3}}"
     let e_unk = std.bytes.Bytes.with_capacity(64); rpc_push_refusal(mut e_unk, .Unknown)
     assert (std.bytes.Bytes.into_str(move e_unk) ?? "") == "\"Unknown\""
+}
+
+/// Encodes `[count: u8] + count * ([tx_len: u32 LE] + tx_bytes)` for `POST /market/rpc/simulate-bundle`.
+priv fn test_encode_bundle_body(txs: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte(txs.len().to_u8())
+    for i in 0..txs.len() {
+        out.push_u32_le(txs[i].len().to_u32())
+        out.push_bytes(txs[i])
+    }
+    out.into_vec()
+}
+
+/// Builds a pipe POST frame (type 3) for end-to-end `Live.take` testing.
+priv fn rpc_post_frame(number: u64, path: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16 + path.len() + body.len())
+    out.push_byte(3)
+    out.push_u64_le(number)
+    out.push_u16_le(path.len().to_u16())
+    out.push_str(path)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+test "page_rpc_simulate_bundle parses binary wire payloads, emits exact JSON contract, and routes via Live.take frame type 3" {
+    let l = calm_live()
+    l.market.slot = 487_427_000
+    l.bank.store.slot = 487_427_000
+
+    let alice = synth_key(1, 0xc1)
+    let bob = synth_key(2, 0xc1)
+    let charlie = synth_key(3, 0xc1)
+    let stranger = synth_key(4, 0xc1)
+    l.bank.store.put_at(alice, Account { owner: SYSTEM, lamports: 5_000_000_000, data: [], executable: false }, 487_426_900)
+
+    // 1. Chained 2-tx sequential bundle via page_rpc_simulate_bundle: alice -> empty bob (2 SOL), bob -> empty charlie (1 SOL).
+    let tx1 = build_system_tx([alice], [bob], [(0, 1, sys_transfer_data(2_000_000_000))])
+    let tx2 = build_system_tx([bob], [charlie], [(0, 1, sys_transfer_data(1_000_000_000))])
+    let wire_ok = test_encode_bundle_body([tx1.clone(), tx2.clone()])
+    let ok_bytes = page_rpc_simulate_bundle(mut l.bank, 487_427_000, wire_ok.clone(), false)
+    let ok_str = Vec.into_str(ok_bytes.clone()) ?? ""
+    let ok_resp = std.json.decode_bytes<RpcBundleResp>(ok_bytes)?
+    assert ok_resp.slot == 487_427_000 && ok_resp.sure && ok_resp.totalUnitsConsumed == 300
+    assert ok_resp.failedIndex is .None && ok_resp.error is .None
+    assert ok_resp.results.len() == 2 && ok_resp.missing.is_empty() && ok_resp.stale.is_empty()
+    assert ok_resp.results[0].unitsConsumed == 150 && ok_resp.results[0].loadedAccountsDataSize > 0 && ok_resp.results[0].logs.len() >= 2
+    assert ok_resp.results[1].unitsConsumed == 150 && ok_resp.results[1].loadedAccountsDataSize > 0 && ok_resp.results[1].logs.len() >= 2
+    assert ok_str.contains("\"failedIndex\":null,") && ok_str.contains("\"err\":null,")
+    assert ok_str.contains("Program 11111111111111111111111111111111 success")
+    // Full rollback verified!
+    assert l.bank.store.balance(alice) == 5_000_000_000 && !l.bank.store.knows(bob) && !l.bank.store.knows(charlie)
+
+    // 2. Mid-bundle failure: Tx 0 succeeds, Tx 1 overspends (fails to known alice), Tx 2 skipped -> failedIndex: 1, results.len() == 2.
+    let tx2_fail = build_system_tx([bob], [alice], [(0, 1, sys_transfer_data(9_000_000_000))])
+    let tx3_skip = build_system_tx([alice], [charlie], [(0, 1, sys_transfer_data(500_000_000))])
+    let fail_bytes = page_rpc_simulate_bundle(mut l.bank, 487_427_001, test_encode_bundle_body([tx1.clone(), tx2_fail, tx3_skip]), false)
+    let fail_str = Vec.into_str(fail_bytes.clone()) ?? ""
+    let fail_resp = std.json.decode_bytes<RpcBundleResp>(fail_bytes)?
+    assert fail_resp.slot == 487_427_001 && fail_resp.sure && fail_resp.failedIndex == .Some(1)
+    assert fail_resp.results.len() == 2 && fail_resp.missing.is_empty() && fail_resp.stale.is_empty()
+    assert fail_str.contains("\"err\":{\"InstructionError\":[0,{\"Custom\":1}]}")
+    assert l.bank.store.balance(alice) == 5_000_000_000 && !l.bank.store.knows(bob) && !l.bank.store.knows(charlie)
+
+    // 3. Missing account in Tx 1 -> sure: false + missing pubkey + clean rollback.
+    let tx2_miss = build_system_tx([stranger], [bob], [(0, 1, sys_transfer_data(500_000_000))])
+    let miss_resp = std.json.decode_bytes<RpcBundleResp>(page_rpc_simulate_bundle(mut l.bank, 487_427_002, test_encode_bundle_body([tx1.clone(), tx2_miss]), false))?
+    assert !miss_resp.sure && miss_resp.failedIndex == .Some(1) && miss_resp.results.len() == 2
+    assert miss_resp.missing.len() == 1 && miss_resp.missing[0] == stranger.text()
+    assert l.bank.store.balance(alice) == 5_000_000_000 && !l.bank.store.knows(bob)
+
+    // 4. Malformed binary bodies: empty, count=0, count=6, truncated len, tx_len=0, tx_len=4097, truncated bytes, trailing bytes.
+    let count6: Vec<Vec<u8>> = [tx1.clone(), tx1.clone(), tx1.clone(), tx1.clone(), tx1.clone(), tx1.clone()]
+    let bad_zero_len = std.bytes.Bytes.with_capacity(8); bad_zero_len.push_byte(1); bad_zero_len.push_u32_le(0)
+    let bad_huge_len = std.bytes.Bytes.with_capacity(8); bad_huge_len.push_byte(1); bad_huge_len.push_u32_le(4097)
+    let bad_trunc_bytes = std.bytes.Bytes.with_capacity(16); bad_trunc_bytes.push_byte(1); bad_trunc_bytes.push_u32_le(20); bad_trunc_bytes.push_bytes([1, 2, 3])
+    let bad_trailing = wire_ok.clone(); bad_trailing.push(0x99)
+
+    let bad_empty: Vec<u8> = []
+    let bad_count0: Vec<u8> = [0u8]
+    let bad_trunc_len: Vec<u8> = [1u8, 2, 3]
+    let bad_bodies: Vec<Vec<u8>> = [
+        bad_empty,
+        bad_count0,
+        test_encode_bundle_body(count6),
+        bad_trunc_len,
+        bad_zero_len.into_vec(),
+        bad_huge_len.into_vec(),
+        bad_trunc_bytes.into_vec(),
+        bad_trailing,
+    ]
+    for bad_body in bad_bodies {
+        let err_resp = std.json.decode_bytes<RpcBundleResp>(page_rpc_simulate_bundle(mut l.bank, 487_427_003, bad_body, false))?
+        assert err_resp.slot == 487_427_003 && err_resp.sure && err_resp.failedIndex is .None
+        assert err_resp.error is .Some(_) && err_resp.results.is_empty()
+    }
+
+    // 5. End-to-end Pipe Frame Type 3 dispatch in Live.take across plain, ?inner=1, and ?inner=true paths.
+    for path in ["/market/rpc/simulate-bundle", "/market/rpc/simulate-bundle?inner=1", "/market/rpc/simulate-bundle?inner=true"] {
+        let .Some(framed) = l.take(rpc_post_frame(42, path, wire_ok)) else { assert false; return }
+        assert std.bytes.load_u32_le(framed, 0).to_u64() == framed.len() - 4
+        assert std.bytes.load_u64_le(framed, 4) == 42
+        assert framed.byte(12) == 1
+        let json_bytes = framed.view_of()[13..].to_vec()
+        let parsed = std.json.decode_bytes<RpcBundleResp>(json_bytes)?
+        assert parsed.slot == 487_427_000 && parsed.sure && parsed.totalUnitsConsumed == 300
+        assert parsed.failedIndex is .None && parsed.results.len() == 2
+    }
+    assert l.bank.store.balance(alice) == 5_000_000_000 && !l.bank.store.knows(bob) && !l.bank.store.knows(charlie)
+
+    // 6. Verify ?inner=1 and ?inner=true toggle real sBPF CPI innerInstructions end-to-end via Live.take!
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        l.bank.store.put(PURSES, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[2].clone(), executable: true })
+        l.bank.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    }
+    let wsol_mint = Vec.zeroed_u8(82)
+    wsol_mint[44] = 9
+    wsol_mint[45] = 1
+    l.bank.store.put(WRAPPED, Account { owner: TOKEN, lamports: SOL, data: move wsol_mint, executable: false })
+    let rent_sys: Vec<u8> = []
+    rent_sys.push_u64_le(2575)
+    rent_sys.push_u64_le(0x3ff0_0000_0000_0000)
+    rent_sys.push(50)
+    l.bank.store.put(RENT, Account { owner: SYSVAR, lamports: SOL, data: move rent_sys, executable: false })
+    l.bank.store.read_sysvars()
+
+    let (purse, wrap_steps) = wrapping(alice, 1 * SOL)
+    let wrap_tx = draft(alice, wrap_steps, who(99))
+    let close_tx = draft(alice, [Step { program: TOKEN, accounts: [(purse, false, true), (alice, false, true), (alice, true, false)], data: [9] }], who(99))
+    let cpi_wire = test_encode_bundle_body([wrap_tx, close_tx])
+
+    let .Some(plain_f) = l.take(rpc_post_frame(50, "/market/rpc/simulate-bundle", cpi_wire)) else { assert false; return }
+    let plain_resp = std.json.decode_bytes<RpcBundleResp>(plain_f.view_of()[13..].to_vec())?
+    assert plain_resp.sure && plain_resp.failedIndex is .None && plain_resp.results.len() == 2
+    assert plain_resp.results[0].innerInstructions.is_empty()
+
+    for inner_path in ["/market/rpc/simulate-bundle?inner=1", "/market/rpc/simulate-bundle?inner=true"] {
+        let .Some(inner_f) = l.take(rpc_post_frame(51, inner_path, cpi_wire)) else { assert false; return }
+        let inner_resp = std.json.decode_bytes<RpcBundleResp>(inner_f.view_of()[13..].to_vec())?
+        assert inner_resp.sure && inner_resp.failedIndex is .None && inner_resp.results.len() == 2
+        assert inner_resp.results[0].innerInstructions.len() > 0 && inner_resp.results[0].innerInstructions[0].index == 0
+    }
+    assert l.bank.store.balance(alice) == 5_000_000_000 && !l.bank.store.knows(purse)
 }

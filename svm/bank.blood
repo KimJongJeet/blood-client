@@ -49,6 +49,37 @@ pub struct SimOutcome {
     stale: Vec<Key>
 }
 
+/// Result of a pure, sequential, non-mutating multi-transaction bundle simulation via `Bank.simulate_bundle`.
+pub struct BundleSimOutcome {
+    sure: bool
+    total_units: u64
+    failed_index: Option<u64>
+    results: Vec<SimOutcome>
+    missing: Vec<Key>
+    stale: Vec<Key>
+}
+
+/// Pre-bundle snapshot of one `Store` key recorded once before the first transaction mutates it.
+priv struct BundleOrig {
+    key: Key
+    account: Option<Account>
+    used: u64
+    changed: u64
+    stale: bool
+    guessed: bool
+    dirty: bool
+}
+
+/// Decoded, validated transaction ready to load and execute inside `Bank.simulate` or `Bank.simulate_bundle`.
+priv struct SimPrepared {
+    t: Transaction
+    terms: Terms
+    fee: u64
+    was_unknown: Vec<bool>
+    missing: Vec<Key>
+    stale: Vec<Key>
+}
+
 /// The accounts, and the block that is being run.
 pub struct Bank {
     store: Store
@@ -210,8 +241,8 @@ priv fn collect_sim_inner(r: Run) -> Vec<SimInner> {
     out
 }
 
-priv fn Bank.simulate_inner(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome {
-    let .Some(t) = read_transaction(raw) else { return sim_empty(true, .Some(MALFORMED), [], []) }
+priv fn Bank.sim_prepare(b: Bank, raw: [u8]) -> Result<SimPrepared, SimOutcome> {
+    let .Some(t) = read_transaction(raw) else { return .Err(sim_empty(true, .Some(MALFORMED), [], [])) }
     let missing: Vec<Key> = []
     let stale: Vec<Key> = []
     let writable: Vec<Key> = []
@@ -254,17 +285,17 @@ priv fn Bank.simulate_inner(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutc
             else if !b.store.knows(k) && (i == 0 || is_invoked_program(t, i)) { push_unique_key(mut missing, k) }
         }
         let sure = missing.is_empty() && stale.is_empty() && why != .Unknown && why != TABLE_INDEX
-        return sim_empty(sure, .Some(why), move missing, move stale)
+        return .Err(sim_empty(sure, .Some(why), move missing, move stale))
     }
 
     t.lend(writable, readable)
     if t.check(raw) is .Some(refusal) {
-        return sim_empty(missing.is_empty() && stale.is_empty(), .Some(refusal), move missing, move stale)
+        return .Err(sim_empty(missing.is_empty() && stale.is_empty(), .Some(refusal), move missing, move stale))
     }
     t.demote()
     let terms = match t.settle_terms(raw) {
         .Ok(terms) => terms,
-        .Err(refusal) => { return sim_empty(missing.is_empty() && stale.is_empty(), .Some(refusal), move missing, move stale) },
+        .Err(refusal) => { return .Err(sim_empty(missing.is_empty() && stale.is_empty(), .Some(refusal), move missing, move stale)) },
     }
     let fee = t.fee(raw, terms)
 
@@ -294,6 +325,26 @@ priv fn Bank.simulate_inner(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutc
         }
     }
 
+    .Ok(SimPrepared {
+        t: move t,
+        terms,
+        fee,
+        was_unknown: move was_unknown,
+        missing: move missing,
+        stale: move stale,
+    })
+}
+
+/// Executes a prepared transaction and returns `(SimOutcome, Run)` while `r.held` still owns borrowed buffers.
+/// Caller MUST either call `r.commit_sim(...)` or `r.restore(mut b.store)` immediately after.
+priv fn Bank.sim_execute(mut b: Bank, raw: [u8], move prep: SimPrepared, want_inner: bool) -> (SimOutcome, Run) {
+    let t = move prep.t
+    let terms = prep.terms
+    let fee = prep.fee
+    let was_unknown = move prep.was_unknown
+    let missing = move prep.missing
+    let stale = move prep.stale
+
     let g = Guesses { rich: false, looked: false, purses: [], units: terms.units, sums: [], prices: [] }
     let r = Run {
         held: Vec.with_capacity<Held>(t.keys.len()), left: terms.units, heap: terms.heap, stack: [], trace: [], surplus: (0, 0),
@@ -301,7 +352,7 @@ priv fn Bank.simulate_inner(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutc
         generous: false, lack: .Nothing, logging: true, log: [], log_most: b.log_most, logged: 0, full: false,
     }
     let size = r.load(mut b.store, t, raw, g)
-    // From here on `b.store` is missing borrowed data buffers of `r.held`; `r.restore` puts every buffer back untouched.
+    // From here on `b.store` is missing borrowed data buffers of `r.held`; caller restores or commits via `r`.
     let refusal = r.charge_payer(b.store, fee)
     let charged = refusal is .None
     if charged && size > terms.loaded { refusal = .Some(LOADED_TOO_MUCH) }
@@ -327,10 +378,211 @@ priv fn Bank.simulate_inner(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutc
     let inner = if want_inner { collect_sim_inner(r) } else { [] }
     let return_data: Option<(Key, Vec<u8>)> = if r.answer.len() > 0 { .Some((r.answerer, std.mem.take(mut r.answer))) } else { .None }
     let sure = missing.is_empty() && stale.is_empty() && !r.doubt
-    r.restore(mut b.store)
-    SimOutcome {
+    let out = SimOutcome {
         sure, refusal, units, loaded_size: size, logs: move logs, return_data: move return_data,
         inner: move inner, missing: move missing, stale: move stale,
+    }
+    (move out, move r)
+}
+
+priv fn Bank.simulate_inner(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome {
+    let prep = match b.sim_prepare(raw) {
+        .Ok(p) => move p,
+        .Err(out) => return out,
+    }
+    let (out, r) = b.sim_execute(raw, move prep, want_inner)
+    r.restore(mut b.store)
+    out
+}
+
+/// Records `key`'s exact pre-bundle state into `orig` once before any transaction in the bundle touches it.
+priv fn snapshot_bundle_key(
+    store: Store,
+    mut orig: Vec<BundleOrig>,
+    mut seen: std.SecureMap<Key, u64>,
+    key: Key,
+) {
+    if key == INSTRUCTIONS || seen.contains(key) { return }
+    let idx = orig.len()
+    let place = store.place(key)
+    if place == NO_PLACE {
+        orig.push(BundleOrig {
+            key,
+            account: .None,
+            used: 0,
+            changed: 0,
+            stale: false,
+            guessed: false,
+            dirty: false,
+        })
+    } else {
+        let entry: view Kept = store.kept[place]
+        orig.push(BundleOrig {
+            key,
+            account: .Some(entry.account.clone()),
+            used: entry.used,
+            changed: entry.changed,
+            stale: entry.stale,
+            guessed: entry.guessed,
+            dirty: false,
+        })
+    }
+    seen.insert(key, idx)
+}
+
+/// Restores every account mutated during `Bank.simulate_bundle` back to its exact pre-bundle state.
+/// Deletes newly created accounts first so `Store` capacity cannot block restoring pre-existing accounts.
+priv fn restore_bundle_orig(mut store: Store, move orig: Vec<BundleOrig>) {
+    let existing: Vec<BundleOrig> = []
+    for entry in move orig {
+        if !entry.dirty { continue }
+        if entry.account is .None {
+            store.remove(entry.key)
+        } else {
+            existing.push(move entry)
+        }
+    }
+    for entry in move existing {
+        let key = entry.key
+        let used = entry.used
+        let changed = entry.changed
+        let stale = entry.stale
+        let guessed = entry.guessed
+        if move entry.account is .Some(acc) {
+            store.put_at(key, move acc, changed)
+            let p = store.place(key)
+            if p != NO_PLACE {
+                store.kept[p].used = used
+                store.kept[p].changed = changed
+                store.kept[p].stale = stale
+                store.kept[p].guessed = guessed
+            }
+        }
+    }
+}
+
+/// Simulates a sequential bundle of Solana transactions (`raws[0..n]`) with atomic rollback semantics.
+/// Each succeeding transaction's post-state writes are temporarily committed into `b.store` with
+/// `stale: false, guessed: false` so subsequent transactions observe exact intermediate balances,
+/// newly created accounts, and updated token/pool state. Stops immediately on any failure or `!sure`
+/// step, and ALWAYS restores `b.store`, `b.spent`, `b.nonce`, `CLOCK`, and all bank settings cleanly.
+pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> BundleSimOutcome {
+    if raws.len() == 0 {
+        return BundleSimOutcome { sure: true, total_units: 0, failed_index: .None, results: [], missing: [], stale: [] }
+    }
+
+    let was_generous = b.generous
+    let was_logging = b.logging
+    let was_spent = b.spent
+    let was_patience = b.patience
+    let was_nonce = b.nonce
+    let was_slot = b.store.slot
+    let was_weight = b.store.weight
+    let was_margin = b.store.margin
+    let was_heavy = b.store.heavy
+    let was_clock: Option<Vec<u8>> = match b.store.sysvar(CLOCK) {
+        .Some(data) => .Some(data.to_vec()),
+        .None => .None,
+    }
+
+    b.generous = false
+    b.logging = true
+    b.patience = b.sim_patience
+    b.spent = 0
+    if b.store.full <= std.u64.MAX - 1024 && b.store.margin <= std.u64.MAX - b.store.full - 1024 {
+        b.store.margin += 1024
+    }
+    let extra_heavy: u64 = 64 * 1024 * 1024
+    if b.store.heavy <= std.u64.MAX / 2 - extra_heavy {
+        b.store.heavy += extra_heavy
+    }
+
+    let start_ns = std.perf.now_ns()
+    let seed: [u8; 16] = [0; 16]
+    for k in 0..16 { seed[k] = b.nonce.bytes[k] ^ ((start_ns >> ((k % 8) * 8)) & 0xff).to_u8() }
+    let orig: Vec<BundleOrig> = []
+    let seen: std.SecureMap<Key, u64> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes(seed))
+
+    let results: Vec<SimOutcome> = Vec.with_capacity(raws.len())
+    let missing: Vec<Key> = []
+    let stale: Vec<Key> = []
+    let total_units: u64 = 0
+    let failed_index: Option<u64> = .None
+    let sure = true
+    let budget = b.sim_patience
+
+    for i in 0..raws.len() {
+        if i > 0 && budget > 0 {
+            let now_ns = std.perf.now_ns()
+            if now_ns >= start_ns && now_ns - start_ns >= budget {
+                sure = false
+                failed_index = .Some(i)
+                results.push(sim_empty(false, .Some(.Unknown), [], []))
+                break
+            }
+        }
+        let raw: [u8] = raws[i]
+        let prep = match b.sim_prepare(raw) {
+            .Ok(p) => move p,
+            .Err(sim) => {
+                if sim.refusal is .Some(_) { failed_index = .Some(i) }
+                if !sim.sure {
+                    sure = false
+                    for k in sim.missing { push_unique_key(mut missing, k) }
+                    for k in sim.stale { push_unique_key(mut stale, k) }
+                }
+                results.push(move sim)
+                break
+            },
+        }
+        let will_commit = i + 1 < raws.len()
+        if will_commit {
+            for k_i in 0..prep.t.keys.len() {
+                if prep.t.writable[k_i] {
+                    snapshot_bundle_key(b.store, mut orig, mut seen, prep.t.keys[k_i])
+                }
+            }
+        }
+        let (sim, r) = b.sim_execute(raw, move prep, want_inner)
+        let ok = sim.refusal is .None && sim.sure
+        if ok && will_commit {
+            r.commit_sim(mut b.store, mut orig, seen)
+        } else {
+            r.restore(mut b.store)
+        }
+        total_units += sim.units
+        if !ok {
+            if sim.refusal is .Some(_) { failed_index = .Some(i) }
+            if !sim.sure {
+                sure = false
+                for k in sim.missing { push_unique_key(mut missing, k) }
+                for k in sim.stale { push_unique_key(mut stale, k) }
+            }
+            results.push(move sim)
+            break
+        }
+        results.push(move sim)
+    }
+
+    restore_bundle_orig(mut b.store, move orig)
+    b.store.slot = was_slot
+    b.store.weight = was_weight
+    b.store.margin = was_margin
+    b.store.heavy = was_heavy
+    if was_clock is .Some(clock_bytes) { b.store.set_sysvar(CLOCK, clock_bytes) }
+    b.generous = was_generous
+    b.logging = was_logging
+    b.spent = was_spent
+    b.patience = was_patience
+    b.nonce = was_nonce
+
+    BundleSimOutcome {
+        sure,
+        total_units,
+        failed_index,
+        results: move results,
+        missing: move missing,
+        stale: move stale,
     }
 }
 
@@ -612,6 +864,49 @@ priv fn Run.restore(mut r: Run, mut store: Store) {
             .None => move held.data,
         }
         store.kept[held.place].account.data = move original
+    }
+}
+
+/// Commits a succeeding simulated transaction's writable post-state into `store` with authoritative provenance
+/// (`stale: false, guessed: false`) so subsequent transactions in a bundle observe its exact effects.
+/// Read-only accounts have their borrowed data buffers returned untouched.
+priv fn Run.commit_sim(
+    mut r: Run,
+    mut store: Store,
+    mut orig: Vec<BundleOrig>,
+    seen: std.SecureMap<Key, u64>,
+) {
+    for held in move std.mem.take(mut r.held) {
+        if held.key == INSTRUCTIONS { continue }
+        if !held.writable {
+            if held.place != NO_PLACE {
+                let original = match move held.was {
+                    .Some(was) => move was,
+                    .None => move held.data,
+                }
+                store.kept[held.place].account.data = move original
+            }
+            continue
+        }
+        if held.place != NO_PLACE {
+            if held.lamports == 0 {
+                store.put_empty_at(held.key, store.slot)
+            } else {
+                store.put_at(
+                    held.key,
+                    Account { owner: held.owner, lamports: held.lamports, data: move held.data, executable: held.executable },
+                    store.slot,
+                )
+            }
+            if seen.get_cloned(held.key) is .Some(oi) { orig[oi].dirty = true }
+        } else if held.lamports > 0 {
+            store.put_at(
+                held.key,
+                Account { owner: held.owner, lamports: held.lamports, data: move held.data, executable: held.executable },
+                store.slot,
+            )
+            if seen.get_cloned(held.key) is .Some(oi) { orig[oi].dirty = true }
+        }
     }
 }
 

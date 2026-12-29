@@ -79,6 +79,14 @@ impl StateDb {
         db_opts.set_max_open_files(if is_prod { 4096 } else { 512 });
         db_opts.set_allow_concurrent_memtable_write(true);
         db_opts.set_enable_write_thread_adaptive_yield(true);
+        // Cap total WAL footprint so low-volume column families flush cleanly
+        // and never accumulate unbounded WAL files across multi-week uptimes.
+        let max_wal_bytes: u64 = if cache_mb >= 512 {
+            2 * 1024 * 1024 * 1024
+        } else {
+            64 * 1024 * 1024
+        };
+        db_opts.set_max_total_wal_size(max_wal_bytes);
 
         let primary_wb = if is_prod {
             256 * 1024 * 1024

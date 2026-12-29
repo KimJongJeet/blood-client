@@ -5,6 +5,8 @@ import {
   ArrowsDownUp,
   ArrowUp,
   ArrowUpRight,
+  Bell,
+  BellRinging,
   ChartPieSlice,
   Check,
   Clock,
@@ -13,6 +15,7 @@ import {
   Funnel,
   GitBranch,
   Graph,
+  Scan,
   ShieldCheck,
   TrendDown,
   TrendUp,
@@ -39,6 +42,7 @@ import type { SafetyReport } from "@/lib/more";
 import { useTraders } from "@/lib/traders";
 import { summarizeWalletTerminals, type WalletTerminalSummary } from "@/lib/trade-origin";
 import { type Trade, useTradesOf } from "@/lib/trades";
+import { useWalletTracker } from "@/lib/use-wallet-tracker";
 import {
   computeWalletHoverStats,
   resolveWalletRoles,
@@ -46,6 +50,7 @@ import {
   type WalletRoleId,
   type WalletStatsSnapshot,
 } from "@/lib/wallet-roles";
+import { openWalletXRay, WALLET_XRAY_OPEN_EVENT } from "@/lib/wallet-tracker";
 import { SolMark } from "../icons/BrandIcons";
 import {
   SpoofedTerminalMark,
@@ -384,10 +389,12 @@ export function WalletInspectorProvider({
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onResize);
+    window.addEventListener(WALLET_XRAY_OPEN_EVENT, closeNow);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener(WALLET_XRAY_OPEN_EVENT, closeNow);
     };
   }, [active, closeNow]);
 
@@ -801,6 +808,9 @@ function ActiveWalletCardBody({
   const { address } = active;
   const now = useNow();
   const [copied, copyAddress] = useCopy(address);
+  const { isTracked, track, untrack } = useWalletTracker();
+  const [trackNotice, setTrackNotice] = useState<string | null>(null);
+  const tracked = isTracked(address);
 
   const supply = market?.supply && market.supply > 0 ? market.supply : null;
   const walletTrades = useTradesOf(mint, address);
@@ -933,6 +943,24 @@ function ActiveWalletCardBody({
   const handleOpenClusters = () => {
     onOpenClusters();
     onClose();
+  };
+
+  const handleOpenXRay = () => {
+    openWalletXRay(address);
+    onClose();
+  };
+
+  const handleToggleTrack = () => {
+    setTrackNotice(null);
+    if (tracked) {
+      untrack(address);
+      return;
+    }
+    const suggestedLabel = holderRow?.name ?? traderRow?.name ?? undefined;
+    const result = track(address, suggestedLabel);
+    if (!result.ok && result.reason) {
+      setTrackNotice(result.reason);
+    }
   };
 
   return (
@@ -1078,8 +1106,41 @@ function ActiveWalletCardBody({
       </div>
 
       {/* Section 5: Compact Action Footer */}
+      {trackNotice && (
+        <div className="border-t border-white/10 bg-[#2b070c]/85 px-3 py-1 text-[11px] text-accent">
+          {trackNotice}
+        </div>
+      )}
       <div className="flex items-center justify-between gap-2 border-t border-white/10 bg-[#131316] px-2.5 py-1.5">
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={handleOpenXRay}
+            title="X-Ray wallet (0-RPC holdings & signatures)"
+            aria-label={`X-Ray wallet ${address}`}
+            className="inline-flex h-7 items-center gap-1 rounded-[6px] border border-white/14 bg-white/[0.04] px-2 text-[11px] font-semibold text-bone transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white"
+          >
+            <Scan size={13} weight="bold" aria-hidden />
+            <span>X-Ray</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleTrack}
+            aria-pressed={tracked}
+            title={tracked ? "Tracking live activity (click to untrack)" : "Track wallet live"}
+            aria-label={tracked ? `Untrack wallet ${address}` : `Track wallet ${address}`}
+            className={`grid size-7 place-items-center rounded-[6px] border transition-colors ${
+              tracked
+                ? "border-accent/60 bg-[#2b070c] text-accent hover:border-accent hover:text-white"
+                : "border-white/10 bg-white/[0.03] text-white/75 hover:border-accent/50 hover:bg-[#2b070c] hover:text-white"
+            }`}
+          >
+            {tracked ? (
+              <BellRinging size={14} weight="fill" aria-hidden />
+            ) : (
+              <Bell size={14} weight="bold" aria-hidden />
+            )}
+          </button>
           <button
             type="button"
             onClick={handleFilterWallet}
@@ -1111,12 +1172,12 @@ function ActiveWalletCardBody({
         </div>
 
         {stats.solBalance !== null ? (
-          <span className="inline-flex items-center gap-1 text-[11px] tabular-nums text-white/60">
-            <SolMark size={10} monochrome className="text-white/55" />
-            <span>{compactSolInline(stats.solBalance)} SOL bal</span>
+          <span className="truncate inline-flex items-center gap-1 text-[11px] tabular-nums text-white/60">
+            <SolMark size={10} monochrome className="shrink-0 text-white/55" />
+            <span className="truncate">{compactSolInline(stats.solBalance)} SOL</span>
           </span>
         ) : (
-          <span className="text-[10.5px] text-white/55">Click wallet to filter</span>
+          <span className="truncate text-[10.5px] text-white/55">Click to filter</span>
         )}
       </div>
     </>

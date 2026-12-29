@@ -1,0 +1,1662 @@
+//! Real-time Yellowstone/Geyser-style WebSocket subscription hub for `blood-state`.
+//!
+//! Manages connected WebSocket clients and O(1)-indexed Solana JSON-RPC 2.0
+//! subscriptions (`slotSubscribe`, `blockSubscribe`, `signatureSubscribe`,
+//! `accountSubscribe`, `logsSubscribe`, `programSubscribe`) with strict
+//! non-blocking backpressure (`try_send` only; slow clients never stall fast ones).
+
+use crate::types::{
+    encode_pubkey, encode_signature, parse_token_account_meta, TOKEN_PROGRAM_TAG_2022,
+};
+use base64::Engine as _;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
+use tokio::sync::mpsc;
+
+/// Maximum simultaneous WebSocket clients allowed in the hub.
+#[allow(dead_code)]
+pub const MAX_WS_CLIENTS: usize = 4_096;
+
+/// Maximum simultaneous active subscriptions allowed per WebSocket client.
+#[allow(dead_code)]
+pub const MAX_SUBS_PER_CLIENT: usize = 128;
+
+/// Bounded per-client outbound notification channel capacity.
+#[allow(dead_code)]
+pub const CLIENT_CHANNEL_CAPACITY: usize = 512;
+
+#[derive(Debug, Clone)]
+pub struct LiveAccountChange {
+    pub pubkey: [u8; 32],
+    pub slot: u64,
+    pub lamports: u64,
+    pub owner: [u8; 32],
+    pub executable: bool,
+    pub rent_epoch: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveTxEvent {
+    pub signature: [u8; 64],
+    pub slot: u64,
+    pub err: Option<String>,
+    pub mentions: Vec<[u8; 32]>,
+    pub logs: Vec<String>,
+    pub is_vote: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveBlockEvent {
+    pub slot: u64,
+    pub parent_slot: u64,
+    pub blockhash: String,
+    pub block_time: i64,
+    pub tx_count: u32,
+    pub signatures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountEncoding {
+    Base64,
+    Base64Zstd,
+    JsonParsed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogsFilter {
+    All,
+    AllWithVotes,
+    Mentions([u8; 32]),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemcmpFilter {
+    pub offset: usize,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramSubFilter {
+    pub encoding: AccountEncoding,
+    pub data_size: Option<usize>,
+    pub memcmp: Vec<MemcmpFilter>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsStats {
+    pub clients: u64,
+    pub subscriptions: u64,
+    pub notifications_sent: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SubKind {
+    Slot,
+    BlockAll,
+    BlockMention([u8; 32]),
+    Signature([u8; 64]),
+    Account([u8; 32]),
+    LogsAll,
+    LogsMention([u8; 32]),
+    Program([u8; 32]),
+}
+
+#[derive(Debug)]
+struct ClientEntry {
+    sender: mpsc::Sender<String>,
+    subs: HashMap<u64, SubKind>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AccountSub {
+    sub_id: u64,
+    client_id: u64,
+    encoding: AccountEncoding,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LogsAllSub {
+    sub_id: u64,
+    client_id: u64,
+    include_votes: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ProgramSub {
+    sub_id: u64,
+    client_id: u64,
+    filter: ProgramSubFilter,
+}
+
+#[derive(Debug, Default)]
+struct HubInner {
+    clients: HashMap<u64, ClientEntry>,
+    total_subscriptions: usize,
+    slot_subs: Vec<(u64, u64)>,
+    block_all_subs: Vec<(u64, u64)>,
+    block_mention_subs: HashMap<[u8; 32], Vec<(u64, u64)>>,
+    signature_subs: HashMap<[u8; 64], Vec<(u64, u64)>>,
+    account_subs: HashMap<[u8; 32], Vec<AccountSub>>,
+    logs_all_subs: Vec<LogsAllSub>,
+    logs_mention_subs: HashMap<[u8; 32], Vec<(u64, u64)>>,
+    program_subs: HashMap<[u8; 32], Vec<ProgramSub>>,
+}
+
+/// Thread-safe (`Send + Sync`) real-time WebSocket subscription hub.
+pub struct SubscriptionHub {
+    inner: RwLock<HubInner>,
+    next_client_id: AtomicU64,
+    next_sub_id: AtomicU64,
+    notifications_sent: AtomicU64,
+}
+
+impl Default for SubscriptionHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Formats a live account change into a Solana JSON-RPC 2.0 account object.
+///
+/// Produces `lamports`, `owner` (Base58), `executable`, `rentEpoch`, `space`, and `data`:
+/// - `Base64` -> `["<b64>", "base64"]`
+/// - `Base64Zstd` -> `["<b64-zstd>", "base64+zstd"]`
+/// - `JsonParsed` -> parsed SPL Token / Token-2022 account JSON, falling back to `["<b64>", "base64"]`
+///   for non-token accounts.
+pub fn format_account_value(acct: &LiveAccountChange, encoding: AccountEncoding) -> Value {
+    let data = match encoding {
+        AccountEncoding::Base64 => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&acct.data);
+            json!([b64, "base64"])
+        }
+        AccountEncoding::Base64Zstd => match zstd::stream::encode_all(acct.data.as_slice(), 1) {
+            Ok(compressed) => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
+                json!([b64, "base64+zstd"])
+            }
+            Err(_) => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&acct.data);
+                json!([b64, "base64"])
+            }
+        },
+        AccountEncoding::JsonParsed => {
+            if let Some((mint, token_owner, amount, program_tag)) =
+                parse_token_account_meta(&acct.owner, &acct.data)
+            {
+                let program = if program_tag == TOKEN_PROGRAM_TAG_2022 {
+                    "spl-token-2022"
+                } else {
+                    "spl-token"
+                };
+                let state = if acct.data.get(108).copied() == Some(2) {
+                    "frozen"
+                } else {
+                    "initialized"
+                };
+                let amount_str = amount.to_string();
+                json!({
+                    "program": program,
+                    "parsed": {
+                        "type": "account",
+                        "info": {
+                            "mint": encode_pubkey(&mint),
+                            "owner": encode_pubkey(&token_owner),
+                            "state": state,
+                            "tokenAmount": {
+                                "amount": amount_str,
+                                "decimals": 0,
+                                "uiAmount": Value::Null,
+                                "uiAmountString": amount_str,
+                            }
+                        }
+                    },
+                    "space": acct.data.len(),
+                })
+            } else {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&acct.data);
+                json!([b64, "base64"])
+            }
+        }
+    };
+
+    json!({
+        "lamports": acct.lamports,
+        "owner": encode_pubkey(&acct.owner),
+        "executable": acct.executable,
+        "rentEpoch": acct.rent_epoch,
+        "space": acct.data.len(),
+        "data": data,
+    })
+}
+
+impl SubscriptionHub {
+    #[allow(dead_code)]
+    pub const MAX_WS_CLIENTS: usize = 4_096;
+    #[allow(dead_code)]
+    pub const MAX_SUBS_PER_CLIENT: usize = 128;
+
+    /// Creates a new empty `SubscriptionHub`.
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(HubInner::default()),
+            next_client_id: AtomicU64::new(1),
+            next_sub_id: AtomicU64::new(1),
+            notifications_sent: AtomicU64::new(0),
+        }
+    }
+
+    /// Associated alias for [`format_account_value`].
+    #[allow(dead_code)]
+    pub fn format_account_value(acct: &LiveAccountChange, encoding: AccountEncoding) -> Value {
+        self::format_account_value(acct, encoding)
+    }
+
+    /// Registers a new WebSocket client and returns its `(client_id, receiver)`.
+    ///
+    /// Returns `None` if the hub is already at [`MAX_WS_CLIENTS`].
+    pub fn register_client(&self) -> Option<(u64, mpsc::Receiver<String>)> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if inner.clients.len() >= MAX_WS_CLIENTS {
+            return None;
+        }
+        let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(CLIENT_CHANNEL_CAPACITY);
+        inner.clients.insert(
+            client_id,
+            ClientEntry {
+                sender: tx,
+                subs: HashMap::new(),
+            },
+        );
+        Some((client_id, rx))
+    }
+
+    /// Removes a client and cleanly tears down every subscription owned by `client_id`
+    /// across all index maps.
+    pub fn unregister_client(&self, client_id: u64) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(client) = inner.clients.remove(&client_id) else {
+            return;
+        };
+        for (sub_id, kind) in client.subs {
+            remove_sub_from_index(&mut inner, sub_id, kind);
+            inner.total_subscriptions = inner.total_subscriptions.saturating_sub(1);
+        }
+    }
+
+    fn alloc_sub(&self, inner: &mut HubInner, client_id: u64, kind: SubKind) -> Option<u64> {
+        let client = inner.clients.get_mut(&client_id)?;
+        if client.subs.len() >= MAX_SUBS_PER_CLIENT {
+            return None;
+        }
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        client.subs.insert(sub_id, kind);
+        inner.total_subscriptions += 1;
+        Some(sub_id)
+    }
+
+    /// Registers a `slotSubscribe` subscription for `client_id`.
+    pub fn subscribe_slot(&self, client_id: u64) -> Option<u64> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Slot)?;
+        inner.slot_subs.push((sub_id, client_id));
+        Some(sub_id)
+    }
+
+    /// Registers a `blockSubscribe` subscription for `client_id`, optionally filtered to
+    /// blocks containing at least one transaction mentioning `mentions`.
+    pub fn subscribe_block(&self, client_id: u64, mentions: Option<[u8; 32]>) -> Option<u64> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match mentions {
+            None => {
+                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::BlockAll)?;
+                inner.block_all_subs.push((sub_id, client_id));
+                Some(sub_id)
+            }
+            Some(addr) => {
+                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::BlockMention(addr))?;
+                inner
+                    .block_mention_subs
+                    .entry(addr)
+                    .or_default()
+                    .push((sub_id, client_id));
+                Some(sub_id)
+            }
+        }
+    }
+
+    /// Registers a one-shot `signatureSubscribe` subscription for `client_id`.
+    pub fn subscribe_signature(&self, client_id: u64, sig: [u8; 64]) -> Option<u64> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Signature(sig))?;
+        inner
+            .signature_subs
+            .entry(sig)
+            .or_default()
+            .push((sub_id, client_id));
+        Some(sub_id)
+    }
+
+    /// Registers an `accountSubscribe` subscription for `client_id`.
+    pub fn subscribe_account(
+        &self,
+        client_id: u64,
+        pubkey: [u8; 32],
+        encoding: AccountEncoding,
+    ) -> Option<u64> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Account(pubkey))?;
+        inner
+            .account_subs
+            .entry(pubkey)
+            .or_default()
+            .push(AccountSub {
+                sub_id,
+                client_id,
+                encoding,
+            });
+        Some(sub_id)
+    }
+
+    /// Registers a `logsSubscribe` subscription for `client_id`.
+    pub fn subscribe_logs(&self, client_id: u64, filter: LogsFilter) -> Option<u64> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match filter {
+            LogsFilter::All => {
+                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::LogsAll)?;
+                inner.logs_all_subs.push(LogsAllSub {
+                    sub_id,
+                    client_id,
+                    include_votes: false,
+                });
+                Some(sub_id)
+            }
+            LogsFilter::AllWithVotes => {
+                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::LogsAll)?;
+                inner.logs_all_subs.push(LogsAllSub {
+                    sub_id,
+                    client_id,
+                    include_votes: true,
+                });
+                Some(sub_id)
+            }
+            LogsFilter::Mentions(pubkey) => {
+                let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::LogsMention(pubkey))?;
+                inner
+                    .logs_mention_subs
+                    .entry(pubkey)
+                    .or_default()
+                    .push((sub_id, client_id));
+                Some(sub_id)
+            }
+        }
+    }
+
+    /// Registers a `programSubscribe` subscription for `client_id`.
+    pub fn subscribe_program(
+        &self,
+        client_id: u64,
+        program_id: [u8; 32],
+        filter: ProgramSubFilter,
+    ) -> Option<u64> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Program(program_id))?;
+        inner
+            .program_subs
+            .entry(program_id)
+            .or_default()
+            .push(ProgramSub {
+                sub_id,
+                client_id,
+                filter,
+            });
+        Some(sub_id)
+    }
+
+    /// Cancels `sub_id` if and only if it belongs to `client_id`.
+    pub fn unsubscribe(&self, client_id: u64, sub_id: u64) -> bool {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let Some(client) = inner.clients.get_mut(&client_id) else {
+            return false;
+        };
+        let Some(kind) = client.subs.remove(&sub_id) else {
+            return false;
+        };
+        remove_sub_from_index(&mut inner, sub_id, kind);
+        inner.total_subscriptions = inner.total_subscriptions.saturating_sub(1);
+        true
+    }
+
+    /// Returns all account pubkeys currently watched by at least one `accountSubscribe`.
+    pub fn watched_accounts(&self) -> Vec<[u8; 32]> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.account_subs.keys().copied().collect()
+    }
+
+    /// Returns `true` if at least one `programSubscribe` subscription is active.
+    pub fn has_program_subs(&self) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        !inner.program_subs.is_empty()
+    }
+
+    /// Returns all program IDs currently watched by at least one `programSubscribe`.
+    pub fn watched_programs(&self) -> Vec<[u8; 32]> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.program_subs.keys().copied().collect()
+    }
+
+    /// Fans out Solana JSON-RPC 2.0 notifications for a newly indexed block to all matching
+    /// subscribers without blocking or awaiting while holding any lock.
+    pub fn publish_block(
+        &self,
+        block: &LiveBlockEvent,
+        txs: &[LiveTxEvent],
+        accounts: &[LiveAccountChange],
+    ) {
+        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        let mut matched_sig_tx_indices: Vec<usize> = Vec::new();
+
+        {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if inner.clients.is_empty() || inner.total_subscriptions == 0 {
+                return;
+            }
+
+            // 1. slotNotification
+            if !inner.slot_subs.is_empty() {
+                let result_str = json!({
+                    "parent": block.parent_slot,
+                    "root": block.slot.saturating_sub(32),
+                    "slot": block.slot,
+                })
+                .to_string();
+
+                for &(sub_id, client_id) in &inner.slot_subs {
+                    if let Some(client) = inner.clients.get(&client_id) {
+                        deliveries.push((
+                            client.sender.clone(),
+                            build_notification("slotNotification", &result_str, sub_id),
+                        ));
+                    }
+                }
+            }
+
+            // 2. blockNotification (unfiltered + mentions-filtered)
+            if !inner.block_all_subs.is_empty() {
+                let txs_json: Vec<Value> = if !txs.is_empty() {
+                    txs.iter().map(format_block_tx).collect()
+                } else {
+                    block
+                        .signatures
+                        .iter()
+                        .map(|sig| {
+                            json!({
+                                "transaction": { "signatures": [sig] },
+                                "meta": { "err": Value::Null }
+                            })
+                        })
+                        .collect()
+                };
+                let result_str = format_block_result(block, txs_json);
+                for &(sub_id, client_id) in &inner.block_all_subs {
+                    if let Some(client) = inner.clients.get(&client_id) {
+                        deliveries.push((
+                            client.sender.clone(),
+                            build_notification("blockNotification", &result_str, sub_id),
+                        ));
+                    }
+                }
+            }
+
+            if !inner.block_mention_subs.is_empty() && !txs.is_empty() {
+                let mut matched_by_addr: HashMap<[u8; 32], Vec<usize>> = HashMap::new();
+                for (tx_idx, tx) in txs.iter().enumerate() {
+                    for mention in &tx.mentions {
+                        if inner.block_mention_subs.contains_key(mention) {
+                            let list = matched_by_addr.entry(*mention).or_default();
+                            if list.last() != Some(&tx_idx) {
+                                list.push(tx_idx);
+                            }
+                        }
+                    }
+                }
+
+                for (addr, tx_indices) in matched_by_addr {
+                    if let Some(subs) = inner.block_mention_subs.get(&addr) {
+                        let txs_json: Vec<Value> = tx_indices
+                            .iter()
+                            .map(|&idx| format_block_tx(&txs[idx]))
+                            .collect();
+                        let result_str = format_block_result(block, txs_json);
+                        for &(sub_id, client_id) in subs {
+                            if let Some(client) = inner.clients.get(&client_id) {
+                                deliveries.push((
+                                    client.sender.clone(),
+                                    build_notification("blockNotification", &result_str, sub_id),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Detect signatureSubscribe hits (removed atomically under brief write lock below)
+            if !inner.signature_subs.is_empty() {
+                for (tx_idx, tx) in txs.iter().enumerate() {
+                    if inner.signature_subs.contains_key(&tx.signature) {
+                        matched_sig_tx_indices.push(tx_idx);
+                    }
+                }
+            }
+
+            // 4 & 6. accountNotification + programNotification (O(1) map lookups + shared encoding cache)
+            if !inner.account_subs.is_empty() || !inner.program_subs.is_empty() {
+                for acct in accounts {
+                    let acct_subs = inner.account_subs.get(&acct.pubkey);
+                    let prog_subs = inner.program_subs.get(&acct.owner);
+                    if acct_subs.is_none() && prog_subs.is_none() {
+                        continue;
+                    }
+
+                    let mut cached_acct_val: [Option<Value>; 3] = [None, None, None];
+
+                    if let Some(subs) = acct_subs {
+                        let mut cached_acct_result: [Option<String>; 3] = [None, None, None];
+                        for sub in subs {
+                            let Some(client) = inner.clients.get(&sub.client_id) else {
+                                continue;
+                            };
+                            let idx = encoding_idx(sub.encoding);
+                            let result_str = cached_acct_result[idx].get_or_insert_with(|| {
+                                let val = cached_acct_val[idx]
+                                    .get_or_insert_with(|| format_account_value(acct, sub.encoding));
+                                json!({
+                                    "context": { "slot": acct.slot },
+                                    "value": val,
+                                })
+                                .to_string()
+                            });
+                            deliveries.push((
+                                client.sender.clone(),
+                                build_notification("accountNotification", result_str, sub.sub_id),
+                            ));
+                        }
+                    }
+
+                    if let Some(subs) = prog_subs {
+                        let mut pubkey_b58: Option<String> = None;
+                        let mut cached_prog_result: [Option<String>; 3] = [None, None, None];
+                        for sub in subs {
+                            if !matches_program_filter(&acct.data, &sub.filter) {
+                                continue;
+                            }
+                            let Some(client) = inner.clients.get(&sub.client_id) else {
+                                continue;
+                            };
+                            let idx = encoding_idx(sub.filter.encoding);
+                            let result_str = cached_prog_result[idx].get_or_insert_with(|| {
+                                let pk_str =
+                                    pubkey_b58.get_or_insert_with(|| encode_pubkey(&acct.pubkey));
+                                let val = cached_acct_val[idx].get_or_insert_with(|| {
+                                    format_account_value(acct, sub.filter.encoding)
+                                });
+                                json!({
+                                    "context": { "slot": acct.slot },
+                                    "value": {
+                                        "pubkey": pk_str,
+                                        "account": val,
+                                    }
+                                })
+                                .to_string()
+                            });
+                            deliveries.push((
+                                client.sender.clone(),
+                                build_notification("programNotification", result_str, sub.sub_id),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // 5. logsNotification (O(1) mentions lookup with per-tx sub_id deduplication + all/allWithVotes)
+            if !inner.logs_all_subs.is_empty() || !inner.logs_mention_subs.is_empty() {
+                let mut matched: Vec<(u64, u64)> = Vec::new();
+                let mut seen_subs: HashSet<u64> = HashSet::new();
+
+                for tx in txs {
+                    matched.clear();
+                    seen_subs.clear();
+
+                    for sub in &inner.logs_all_subs {
+                        if (!tx.is_vote || sub.include_votes) && seen_subs.insert(sub.sub_id) {
+                            matched.push((sub.sub_id, sub.client_id));
+                        }
+                    }
+
+                    if !inner.logs_mention_subs.is_empty() {
+                        for mention in &tx.mentions {
+                            if let Some(subs) = inner.logs_mention_subs.get(mention) {
+                                for &(sub_id, client_id) in subs {
+                                    if seen_subs.insert(sub_id) {
+                                        matched.push((sub_id, client_id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if matched.is_empty() {
+                        continue;
+                    }
+
+                    let result_str = json!({
+                        "context": { "slot": tx.slot },
+                        "value": {
+                            "signature": encode_signature(&tx.signature),
+                            "err": err_to_json(tx.err.as_deref()),
+                            "logs": &tx.logs,
+                        }
+                    })
+                    .to_string();
+
+                    for &(sub_id, client_id) in &matched {
+                        if let Some(client) = inner.clients.get(&client_id) {
+                            deliveries.push((
+                                client.sender.clone(),
+                                build_notification("logsNotification", &result_str, sub_id),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3b. One-shot signatureNotification removal under a brief write lock.
+        if !matched_sig_tx_indices.is_empty() {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            for tx_idx in matched_sig_tx_indices {
+                let tx = &txs[tx_idx];
+                let Some(subs) = inner.signature_subs.remove(&tx.signature) else {
+                    continue;
+                };
+                let result_str = json!({
+                    "context": { "slot": tx.slot },
+                    "value": {
+                        "err": err_to_json(tx.err.as_deref()),
+                    }
+                })
+                .to_string();
+
+                for (sub_id, client_id) in subs {
+                    let removed_sender = inner.clients.get_mut(&client_id).and_then(|client| {
+                        client.subs.remove(&sub_id).map(|_| client.sender.clone())
+                    });
+                    if let Some(sender) = removed_sender {
+                        inner.total_subscriptions = inner.total_subscriptions.saturating_sub(1);
+                        deliveries.push((
+                            sender,
+                            build_notification("signatureNotification", &result_str, sub_id),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 7. Non-blocking fanout with zero locks held; full/closed client channels are skipped.
+        let mut sent = 0u64;
+        for (sender, msg) in deliveries {
+            if sender.try_send(msg).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            self.notifications_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns a point-in-time snapshot of hub client, subscription, and notification metrics.
+    pub fn stats(&self) -> WsStats {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        WsStats {
+            clients: inner.clients.len() as u64,
+            subscriptions: inner.total_subscriptions as u64,
+            notifications_sent: self.notifications_sent.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[inline]
+fn encoding_idx(encoding: AccountEncoding) -> usize {
+    match encoding {
+        AccountEncoding::Base64 => 0,
+        AccountEncoding::Base64Zstd => 1,
+        AccountEncoding::JsonParsed => 2,
+    }
+}
+
+fn err_to_json(err: Option<&str>) -> Value {
+    match err {
+        None => Value::Null,
+        Some(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.to_string())),
+    }
+}
+
+#[inline]
+fn build_notification(method: &str, result_json: &str, sub_id: u64) -> String {
+    let mut out = String::with_capacity(result_json.len() + method.len() + 64);
+    out.push_str(r#"{"jsonrpc":"2.0","method":""#);
+    out.push_str(method);
+    out.push_str(r#"","params":{"result":"#);
+    out.push_str(result_json);
+    out.push_str(r#","subscription":"#);
+    out.push_str(&sub_id.to_string());
+    out.push_str("}}");
+    out
+}
+
+fn format_block_tx(tx: &LiveTxEvent) -> Value {
+    json!({
+        "transaction": {
+            "signatures": [encode_signature(&tx.signature)],
+        },
+        "meta": {
+            "err": err_to_json(tx.err.as_deref()),
+            "logMessages": &tx.logs,
+        }
+    })
+}
+
+fn format_block_result(block: &LiveBlockEvent, transactions: Vec<Value>) -> String {
+    json!({
+        "context": { "slot": block.slot },
+        "value": {
+            "slot": block.slot,
+            "block": {
+                "blockhash": &block.blockhash,
+                "previousBlockhash": "",
+                "parentSlot": block.parent_slot,
+                "blockTime": block.block_time,
+                "blockHeight": Value::Null,
+                "transactions": transactions,
+            },
+            "err": Value::Null,
+        }
+    })
+    .to_string()
+}
+
+fn matches_program_filter(data: &[u8], filter: &ProgramSubFilter) -> bool {
+    if let Some(sz) = filter.data_size {
+        if data.len() != sz {
+            return false;
+        }
+    }
+    for m in &filter.memcmp {
+        let Some(end) = m.offset.checked_add(m.bytes.len()) else {
+            return false;
+        };
+        if end > data.len() || &data[m.offset..end] != m.bytes.as_slice() {
+            return false;
+        }
+    }
+    true
+}
+
+fn remove_sub_from_index(inner: &mut HubInner, sub_id: u64, kind: SubKind) {
+    match kind {
+        SubKind::Slot => {
+            inner.slot_subs.retain(|&(id, _)| id != sub_id);
+        }
+        SubKind::BlockAll => {
+            inner.block_all_subs.retain(|&(id, _)| id != sub_id);
+        }
+        SubKind::BlockMention(addr) => {
+            if let Some(bucket) = inner.block_mention_subs.get_mut(&addr) {
+                bucket.retain(|&(id, _)| id != sub_id);
+                if bucket.is_empty() {
+                    inner.block_mention_subs.remove(&addr);
+                }
+            }
+        }
+        SubKind::Signature(sig) => {
+            if let Some(bucket) = inner.signature_subs.get_mut(&sig) {
+                bucket.retain(|&(id, _)| id != sub_id);
+                if bucket.is_empty() {
+                    inner.signature_subs.remove(&sig);
+                }
+            }
+        }
+        SubKind::Account(pubkey) => {
+            if let Some(bucket) = inner.account_subs.get_mut(&pubkey) {
+                bucket.retain(|s| s.sub_id != sub_id);
+                if bucket.is_empty() {
+                    inner.account_subs.remove(&pubkey);
+                }
+            }
+        }
+        SubKind::LogsAll => {
+            inner.logs_all_subs.retain(|s| s.sub_id != sub_id);
+        }
+        SubKind::LogsMention(pubkey) => {
+            if let Some(bucket) = inner.logs_mention_subs.get_mut(&pubkey) {
+                bucket.retain(|&(id, _)| id != sub_id);
+                if bucket.is_empty() {
+                    inner.logs_mention_subs.remove(&pubkey);
+                }
+            }
+        }
+        SubKind::Program(program_id) => {
+            if let Some(bucket) = inner.program_subs.get_mut(&program_id) {
+                bucket.retain(|s| s.sub_id != sub_id);
+                if bucket.is_empty() {
+                    inner.program_subs.remove(&program_id);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID};
+
+    fn make_block(slot: u64) -> LiveBlockEvent {
+        LiveBlockEvent {
+            slot,
+            parent_slot: slot.saturating_sub(1),
+            blockhash: "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi".to_string(),
+            block_time: 1_750_000_000,
+            tx_count: 1,
+            signatures: vec!["5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW".to_string()],
+        }
+    }
+
+    fn make_spl_token_data(mint: [u8; 32], owner: [u8; 32], amount: u64, state: u8) -> Vec<u8> {
+        let mut data = vec![0u8; 165];
+        data[0..32].copy_from_slice(&mint);
+        data[32..64].copy_from_slice(&owner);
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = state;
+        data
+    }
+
+    fn parse_frame(rx: &mut mpsc::Receiver<String>) -> Value {
+        let raw = rx.try_recv().expect("expected notification frame");
+        serde_json::from_str(&raw).expect("valid JSON-RPC 2.0 notification")
+    }
+
+    #[test]
+    fn hub_is_send_and_sync_and_default_stats_are_zero() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SubscriptionHub>();
+
+        let hub = SubscriptionHub::default();
+        assert_eq!(
+            hub.stats(),
+            WsStats {
+                clients: 0,
+                subscriptions: 0,
+                notifications_sent: 0,
+            }
+        );
+        let serialized = serde_json::to_value(hub.stats()).unwrap();
+        assert_eq!(
+            serialized,
+            json!({
+                "clients": 0,
+                "subscriptions": 0,
+                "notificationsSent": 0,
+            })
+        );
+    }
+
+    #[test]
+    fn slot_notification_format_and_root_saturation() {
+        let hub = SubscriptionHub::new();
+        let (c1, mut rx1) = hub.register_client().unwrap();
+        let sub_id = hub.subscribe_slot(c1).unwrap();
+
+        hub.publish_block(&make_block(500), &[], &[]);
+        let msg = parse_frame(&mut rx1);
+        assert_eq!(msg["jsonrpc"], "2.0");
+        assert_eq!(msg["method"], "slotNotification");
+        assert_eq!(msg["params"]["subscription"], sub_id);
+        assert_eq!(
+            msg["params"]["result"],
+            json!({
+                "parent": 499,
+                "root": 468,
+                "slot": 500,
+            })
+        );
+
+        // Slot < 32 saturates root to 0 without underflow.
+        hub.publish_block(&make_block(10), &[], &[]);
+        let low = parse_frame(&mut rx1);
+        assert_eq!(low["params"]["result"]["parent"], 9);
+        assert_eq!(low["params"]["result"]["root"], 0);
+        assert_eq!(low["params"]["result"]["slot"], 10);
+        assert_eq!(hub.stats().notifications_sent, 2);
+    }
+
+    #[test]
+    fn block_notification_all_and_mentions_filter() {
+        let hub = SubscriptionHub::new();
+        let (c_all, mut rx_all) = hub.register_client().unwrap();
+        let (c_mention, mut rx_mention) = hub.register_client().unwrap();
+
+        let watched = [0xAAu8; 32];
+        let other = [0xBBu8; 32];
+        let sub_all = hub.subscribe_block(c_all, None).unwrap();
+        let sub_mention = hub.subscribe_block(c_mention, Some(watched)).unwrap();
+
+        let block = make_block(1_000);
+
+        // Block with tx mentioning only `other`: unfiltered fires, mention-filtered stays silent.
+        let tx_other = LiveTxEvent {
+            signature: [1u8; 64],
+            slot: 1_000,
+            err: None,
+            mentions: vec![other],
+            logs: vec!["Program log: unrelated".to_string()],
+            is_vote: false,
+        };
+        hub.publish_block(&block, &[tx_other], &[]);
+
+        let msg_all = parse_frame(&mut rx_all);
+        assert_eq!(msg_all["jsonrpc"], "2.0");
+        assert_eq!(msg_all["method"], "blockNotification");
+        assert_eq!(msg_all["params"]["subscription"], sub_all);
+        assert_eq!(msg_all["params"]["result"]["context"]["slot"], 1_000);
+        assert_eq!(msg_all["params"]["result"]["value"]["slot"], 1_000);
+        assert_eq!(msg_all["params"]["result"]["value"]["err"], Value::Null);
+        assert_eq!(
+            msg_all["params"]["result"]["value"]["block"]["blockhash"],
+            block.blockhash
+        );
+        assert_eq!(
+            msg_all["params"]["result"]["value"]["block"]["previousBlockhash"],
+            ""
+        );
+        assert_eq!(
+            msg_all["params"]["result"]["value"]["block"]["parentSlot"],
+            999
+        );
+        assert_eq!(
+            msg_all["params"]["result"]["value"]["block"]["blockTime"],
+            1_750_000_000
+        );
+        assert_eq!(
+            msg_all["params"]["result"]["value"]["block"]["blockHeight"],
+            Value::Null
+        );
+        assert_eq!(
+            msg_all["params"]["result"]["value"]["block"]["transactions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(rx_mention.try_recv().is_err());
+
+        // Block where one tx mentions `watched` twice: mention-filtered fires ONCE with 1 tx.
+        let tx_match = LiveTxEvent {
+            signature: [2u8; 64],
+            slot: 1_001,
+            err: None,
+            mentions: vec![watched, other, watched],
+            logs: vec!["Program log: matched".to_string()],
+            is_vote: false,
+        };
+        hub.publish_block(&make_block(1_001), &[tx_match], &[]);
+
+        let _ = parse_frame(&mut rx_all);
+        let msg_m = parse_frame(&mut rx_mention);
+        assert_eq!(msg_m["method"], "blockNotification");
+        assert_eq!(msg_m["params"]["subscription"], sub_mention);
+        let txs_arr = msg_m["params"]["result"]["value"]["block"]["transactions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(txs_arr.len(), 1);
+        assert_eq!(
+            txs_arr[0]["transaction"]["signatures"][0],
+            encode_signature(&[2u8; 64])
+        );
+        assert!(rx_mention.try_recv().is_err());
+    }
+
+    #[test]
+    fn signature_notification_is_one_shot_and_auto_cleans_up() {
+        let hub = SubscriptionHub::new();
+        let (c1, mut rx1) = hub.register_client().unwrap();
+        let (c2, mut rx2) = hub.register_client().unwrap();
+
+        let sig_ok = [0x11u8; 64];
+        let sig_err = [0x22u8; 64];
+
+        let sub1 = hub.subscribe_signature(c1, sig_ok).unwrap();
+        let sub2 = hub.subscribe_signature(c2, sig_ok).unwrap();
+        let sub3 = hub.subscribe_signature(c1, sig_err).unwrap();
+        assert_eq!(hub.stats().subscriptions, 3);
+
+        let tx_ok = LiveTxEvent {
+            signature: sig_ok,
+            slot: 2_000,
+            err: None,
+            mentions: vec![],
+            logs: vec![],
+            is_vote: false,
+        };
+        hub.publish_block(&make_block(2_000), &[tx_ok.clone()], &[]);
+
+        let m1 = parse_frame(&mut rx1);
+        let m2 = parse_frame(&mut rx2);
+        assert_eq!(m1["jsonrpc"], "2.0");
+        assert_eq!(m1["method"], "signatureNotification");
+        assert_eq!(m1["params"]["subscription"], sub1);
+        assert_eq!(m1["params"]["result"]["context"]["slot"], 2_000);
+        assert_eq!(m1["params"]["result"]["value"]["err"], Value::Null);
+        assert_eq!(m2["params"]["subscription"], sub2);
+        assert_eq!(m2["params"]["result"]["value"]["err"], Value::Null);
+
+        // One-shot cleanup removed sub1 and sub2, leaving only sub3.
+        assert_eq!(hub.stats().subscriptions, 1);
+        assert!(!hub.unsubscribe(c1, sub1));
+        assert!(!hub.unsubscribe(c2, sub2));
+
+        // Re-publishing the same signature must NOT fire again.
+        hub.publish_block(&make_block(2_001), &[tx_ok], &[]);
+        assert!(rx1.try_recv().is_err());
+        assert!(rx2.try_recv().is_err());
+
+        // Now deliver sig_err with structured JSON error payload.
+        let tx_err = LiveTxEvent {
+            signature: sig_err,
+            slot: 2_002,
+            err: Some(r#"{"InstructionError":[0,{"Custom":42}]}"#.to_string()),
+            mentions: vec![],
+            logs: vec![],
+            is_vote: false,
+        };
+        hub.publish_block(&make_block(2_002), &[tx_err], &[]);
+        let m3 = parse_frame(&mut rx1);
+        assert_eq!(m3["params"]["subscription"], sub3);
+        assert_eq!(m3["params"]["result"]["context"]["slot"], 2_002);
+        assert_eq!(
+            m3["params"]["result"]["value"]["err"],
+            json!({"InstructionError": [0, {"Custom": 42}]})
+        );
+        assert_eq!(hub.stats().subscriptions, 0);
+    }
+
+    #[test]
+    fn account_notification_formats_base64_zstd_and_json_parsed() {
+        let hub = SubscriptionHub::new();
+        let (c1, mut rx1) = hub.register_client().unwrap();
+        let (c2, mut rx2) = hub.register_client().unwrap();
+        let (c3, mut rx3) = hub.register_client().unwrap();
+
+        let mint = [0x33u8; 32];
+        let wallet = [0x44u8; 32];
+        let token_pk = [0x55u8; 32];
+        let t22_pk = [0x66u8; 32];
+        let sys_pk = [0x77u8; 32];
+
+        let sub_b64 = hub
+            .subscribe_account(c1, token_pk, AccountEncoding::Base64)
+            .unwrap();
+        let sub_zstd = hub
+            .subscribe_account(c2, token_pk, AccountEncoding::Base64Zstd)
+            .unwrap();
+        let sub_parsed_spl = hub
+            .subscribe_account(c3, token_pk, AccountEncoding::JsonParsed)
+            .unwrap();
+        let sub_parsed_t22 = hub
+            .subscribe_account(c3, t22_pk, AccountEncoding::JsonParsed)
+            .unwrap();
+        let sub_parsed_fallback = hub
+            .subscribe_account(c3, sys_pk, AccountEncoding::JsonParsed)
+            .unwrap();
+
+        let mut watched = hub.watched_accounts();
+        watched.sort();
+        assert_eq!(watched, vec![token_pk, t22_pk, sys_pk]);
+
+        let spl_data = make_spl_token_data(mint, wallet, 9_876_543, 1);
+        let mut t22_data = make_spl_token_data(mint, wallet, 555, 2);
+        t22_data.extend_from_slice(&[2, 0, 0, 0, 0]); // Token-2022 AccountType::Account TLV tail
+        let sys_data = b"hello-solana".to_vec();
+
+        let accounts = vec![
+            LiveAccountChange {
+                pubkey: token_pk,
+                slot: 3_000,
+                lamports: 2_039_280,
+                owner: SPL_TOKEN_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 361,
+                data: spl_data.clone(),
+            },
+            LiveAccountChange {
+                pubkey: t22_pk,
+                slot: 3_000,
+                lamports: 2_100_000,
+                owner: TOKEN_2022_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 361,
+                data: t22_data.clone(),
+            },
+            LiveAccountChange {
+                pubkey: sys_pk,
+                slot: 3_000,
+                lamports: 1_000_000_000,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                data: sys_data.clone(),
+            },
+        ];
+
+        hub.publish_block(&make_block(3_000), &[], &accounts);
+
+        // 1. Base64
+        let m_b64 = parse_frame(&mut rx1);
+        assert_eq!(m_b64["method"], "accountNotification");
+        assert_eq!(m_b64["params"]["subscription"], sub_b64);
+        assert_eq!(m_b64["params"]["result"]["context"]["slot"], 3_000);
+        let val_b64 = &m_b64["params"]["result"]["value"];
+        assert_eq!(val_b64["lamports"], 2_039_280);
+        assert_eq!(val_b64["owner"], encode_pubkey(&SPL_TOKEN_PROGRAM_ID));
+        assert_eq!(val_b64["executable"], false);
+        assert_eq!(val_b64["rentEpoch"], 361);
+        assert_eq!(val_b64["space"], 165);
+        assert_eq!(
+            val_b64["data"],
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(&spl_data),
+                "base64"
+            ])
+        );
+
+        // 2. Base64Zstd roundtrip
+        let m_zstd = parse_frame(&mut rx2);
+        assert_eq!(m_zstd["params"]["subscription"], sub_zstd);
+        let z_arr = m_zstd["params"]["result"]["value"]["data"]
+            .as_array()
+            .unwrap();
+        assert_eq!(z_arr[1], "base64+zstd");
+        let compressed = base64::engine::general_purpose::STANDARD
+            .decode(z_arr[0].as_str().unwrap())
+            .unwrap();
+        let decompressed = zstd::stream::decode_all(compressed.as_slice()).unwrap();
+        assert_eq!(decompressed, spl_data);
+
+        // 3. JsonParsed SPL Token
+        let m_spl = parse_frame(&mut rx3);
+        assert_eq!(m_spl["params"]["subscription"], sub_parsed_spl);
+        assert_eq!(
+            m_spl["params"]["result"]["value"]["data"],
+            json!({
+                "program": "spl-token",
+                "parsed": {
+                    "type": "account",
+                    "info": {
+                        "mint": encode_pubkey(&mint),
+                        "owner": encode_pubkey(&wallet),
+                        "state": "initialized",
+                        "tokenAmount": {
+                            "amount": "9876543",
+                            "decimals": 0,
+                            "uiAmount": Value::Null,
+                            "uiAmountString": "9876543",
+                        }
+                    }
+                },
+                "space": 165,
+            })
+        );
+
+        // 4. JsonParsed Token-2022 (frozen state)
+        let m_t22 = parse_frame(&mut rx3);
+        assert_eq!(m_t22["params"]["subscription"], sub_parsed_t22);
+        assert_eq!(
+            m_t22["params"]["result"]["value"]["data"]["program"],
+            "spl-token-2022"
+        );
+        assert_eq!(
+            m_t22["params"]["result"]["value"]["data"]["parsed"]["info"]["state"],
+            "frozen"
+        );
+        assert_eq!(
+            m_t22["params"]["result"]["value"]["data"]["parsed"]["info"]["tokenAmount"]["amount"],
+            "555"
+        );
+        assert_eq!(
+            m_t22["params"]["result"]["value"]["data"]["space"],
+            t22_data.len()
+        );
+
+        // 5. JsonParsed fallback for non-token account
+        let m_fb = parse_frame(&mut rx3);
+        assert_eq!(m_fb["params"]["subscription"], sub_parsed_fallback);
+        assert_eq!(
+            m_fb["params"]["result"]["value"]["data"],
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(&sys_data),
+                "base64"
+            ])
+        );
+
+        // Verify associated alias matches free function identically.
+        assert_eq!(
+            SubscriptionHub::format_account_value(&accounts[0], AccountEncoding::JsonParsed),
+            format_account_value(&accounts[0], AccountEncoding::JsonParsed)
+        );
+    }
+
+    #[test]
+    fn logs_notification_all_vs_all_with_votes_vs_mentions_dedup() {
+        let hub = SubscriptionHub::new();
+        let (c_all, mut rx_all) = hub.register_client().unwrap();
+        let (c_votes, mut rx_votes) = hub.register_client().unwrap();
+        let (c_mention, mut rx_mention) = hub.register_client().unwrap();
+
+        let target = [0x99u8; 32];
+        let sub_all = hub.subscribe_logs(c_all, LogsFilter::All).unwrap();
+        let sub_votes = hub
+            .subscribe_logs(c_votes, LogsFilter::AllWithVotes)
+            .unwrap();
+        let sub_mention = hub
+            .subscribe_logs(c_mention, LogsFilter::Mentions(target))
+            .unwrap();
+
+        let vote_tx = LiveTxEvent {
+            signature: [0xA1u8; 64],
+            slot: 4_000,
+            err: None,
+            mentions: vec![[0x01u8; 32]],
+            logs: vec!["Program Vote111111111111111111111111111111111111111 invoke [1]".to_string()],
+            is_vote: true,
+        };
+        let dup_mention_tx = LiveTxEvent {
+            signature: [0xB2u8; 64],
+            slot: 4_000,
+            err: Some("InsufficientFunds".to_string()),
+            mentions: vec![target, [0x02u8; 32], target, target],
+            logs: vec!["Program log: swap".to_string()],
+            is_vote: false,
+        };
+
+        hub.publish_block(&make_block(4_000), &[vote_tx, dup_mention_tx], &[]);
+
+        // LogsFilter::All skips vote_tx, receives only dup_mention_tx.
+        let m_all = parse_frame(&mut rx_all);
+        assert_eq!(m_all["method"], "logsNotification");
+        assert_eq!(m_all["params"]["subscription"], sub_all);
+        assert_eq!(m_all["params"]["result"]["context"]["slot"], 4_000);
+        assert_eq!(
+            m_all["params"]["result"]["value"]["signature"],
+            encode_signature(&[0xB2u8; 64])
+        );
+        assert_eq!(
+            m_all["params"]["result"]["value"]["err"],
+            "InsufficientFunds"
+        );
+        assert_eq!(
+            m_all["params"]["result"]["value"]["logs"],
+            json!(["Program log: swap"])
+        );
+        assert!(rx_all.try_recv().is_err());
+
+        // LogsFilter::AllWithVotes receives BOTH vote_tx and dup_mention_tx.
+        let m_v1 = parse_frame(&mut rx_votes);
+        let m_v2 = parse_frame(&mut rx_votes);
+        assert_eq!(m_v1["params"]["subscription"], sub_votes);
+        assert_eq!(
+            m_v1["params"]["result"]["value"]["signature"],
+            encode_signature(&[0xA1u8; 64])
+        );
+        assert_eq!(
+            m_v2["params"]["result"]["value"]["signature"],
+            encode_signature(&[0xB2u8; 64])
+        );
+        assert!(rx_votes.try_recv().is_err());
+
+        // LogsFilter::Mentions receives dup_mention_tx EXACTLY ONCE despite 3 duplicate mentions.
+        let m_m = parse_frame(&mut rx_mention);
+        assert_eq!(m_m["params"]["subscription"], sub_mention);
+        assert_eq!(
+            m_m["params"]["result"]["value"]["signature"],
+            encode_signature(&[0xB2u8; 64])
+        );
+        assert!(rx_mention.try_recv().is_err());
+    }
+
+    #[test]
+    fn program_notification_filters_datasize_memcmp_and_overflow() {
+        let hub = SubscriptionHub::new();
+        let (c1, mut rx1) = hub.register_client().unwrap();
+        let (c2, mut rx2) = hub.register_client().unwrap();
+
+        assert!(!hub.has_program_subs());
+        assert!(hub.watched_programs().is_empty());
+
+        let prog = [0xDEu8; 32];
+        let sub_filtered = hub
+            .subscribe_program(
+                c1,
+                prog,
+                ProgramSubFilter {
+                    encoding: AccountEncoding::Base64,
+                    data_size: Some(16),
+                    memcmp: vec![
+                        MemcmpFilter {
+                            offset: 0,
+                            bytes: vec![0xAA, 0xBB],
+                        },
+                        MemcmpFilter {
+                            offset: 8,
+                            bytes: vec![0xCC, 0xDD],
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+
+        // Overflowing memcmp offset must never panic and must never match.
+        let _sub_overflow = hub
+            .subscribe_program(
+                c2,
+                prog,
+                ProgramSubFilter {
+                    encoding: AccountEncoding::Base64,
+                    data_size: None,
+                    memcmp: vec![MemcmpFilter {
+                        offset: usize::MAX,
+                        bytes: vec![1, 2, 3, 4],
+                    }],
+                },
+            )
+            .unwrap();
+
+        assert!(hub.has_program_subs());
+        assert_eq!(hub.watched_programs(), vec![prog]);
+
+        let mut good_data = vec![0u8; 16];
+        good_data[0..2].copy_from_slice(&[0xAA, 0xBB]);
+        good_data[8..10].copy_from_slice(&[0xCC, 0xDD]);
+
+        let mut wrong_size = good_data.clone();
+        wrong_size.push(0);
+
+        let mut wrong_second_memcmp = good_data.clone();
+        wrong_second_memcmp[9] = 0xEE;
+
+        let good_pk = [0x01u8; 32];
+        let accounts = vec![
+            // Wrong program owner
+            LiveAccountChange {
+                pubkey: [0x02u8; 32],
+                slot: 5_000,
+                lamports: 100,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                data: good_data.clone(),
+            },
+            // Wrong data_size (17 != 16)
+            LiveAccountChange {
+                pubkey: [0x03u8; 32],
+                slot: 5_000,
+                lamports: 100,
+                owner: prog,
+                executable: false,
+                rent_epoch: 0,
+                data: wrong_size,
+            },
+            // Second memcmp mismatch
+            LiveAccountChange {
+                pubkey: [0x04u8; 32],
+                slot: 5_000,
+                lamports: 100,
+                owner: prog,
+                executable: false,
+                rent_epoch: 0,
+                data: wrong_second_memcmp,
+            },
+            // Exact match
+            LiveAccountChange {
+                pubkey: good_pk,
+                slot: 5_000,
+                lamports: 777,
+                owner: prog,
+                executable: false,
+                rent_epoch: 12,
+                data: good_data.clone(),
+            },
+        ];
+
+        hub.publish_block(&make_block(5_000), &[], &accounts);
+
+        let msg = parse_frame(&mut rx1);
+        assert_eq!(msg["jsonrpc"], "2.0");
+        assert_eq!(msg["method"], "programNotification");
+        assert_eq!(msg["params"]["subscription"], sub_filtered);
+        assert_eq!(msg["params"]["result"]["context"]["slot"], 5_000);
+        assert_eq!(msg["params"]["result"]["value"]["pubkey"], encode_pubkey(&good_pk));
+        assert_eq!(msg["params"]["result"]["value"]["account"]["lamports"], 777);
+        assert_eq!(
+            msg["params"]["result"]["value"]["account"]["owner"],
+            encode_pubkey(&prog)
+        );
+        assert_eq!(msg["params"]["result"]["value"]["account"]["space"], 16);
+        assert_eq!(
+            msg["params"]["result"]["value"]["account"]["data"],
+            json!([
+                base64::engine::general_purpose::STANDARD.encode(&good_data),
+                "base64"
+            ])
+        );
+        assert!(rx1.try_recv().is_err());
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn unregister_client_and_unsubscribe_clean_all_maps() {
+        let hub = SubscriptionHub::new();
+        let (c1, mut rx1) = hub.register_client().unwrap();
+        let (c2, mut rx2) = hub.register_client().unwrap();
+
+        let acct1 = [0x10u8; 32];
+        let acct2 = [0x20u8; 32];
+        let prog1 = [0x30u8; 32];
+        let prog2 = [0x40u8; 32];
+        let sig1 = [0x50u8; 64];
+
+        let s_slot = hub.subscribe_slot(c1).unwrap();
+        let _s_blk_all = hub.subscribe_block(c1, None).unwrap();
+        let _s_blk_m = hub.subscribe_block(c1, Some(acct1)).unwrap();
+        let _s_sig = hub.subscribe_signature(c1, sig1).unwrap();
+        let _s_acct = hub
+            .subscribe_account(c1, acct1, AccountEncoding::Base64)
+            .unwrap();
+        let _s_logs_all = hub.subscribe_logs(c1, LogsFilter::All).unwrap();
+        let _s_logs_m = hub.subscribe_logs(c1, LogsFilter::Mentions(acct1)).unwrap();
+        let _s_prog = hub
+            .subscribe_program(
+                c1,
+                prog1,
+                ProgramSubFilter {
+                    encoding: AccountEncoding::Base64,
+                    data_size: None,
+                    memcmp: vec![],
+                },
+            )
+            .unwrap();
+
+        let c2_acct = hub
+            .subscribe_account(c2, acct2, AccountEncoding::Base64)
+            .unwrap();
+        let c2_prog = hub
+            .subscribe_program(
+                c2,
+                prog2,
+                ProgramSubFilter {
+                    encoding: AccountEncoding::Base64,
+                    data_size: None,
+                    memcmp: vec![],
+                },
+            )
+            .unwrap();
+
+        assert_eq!(hub.stats().clients, 2);
+        assert_eq!(hub.stats().subscriptions, 10);
+
+        // Cross-client unsubscribe must be rejected.
+        assert!(!hub.unsubscribe(c2, s_slot));
+        assert!(hub.unsubscribe(c1, s_slot));
+        assert!(!hub.unsubscribe(c1, s_slot));
+        assert_eq!(hub.stats().subscriptions, 9);
+
+        // Full unregister of c1 removes all remaining 7 subscriptions cleanly across all maps.
+        hub.unregister_client(c1);
+        assert_eq!(hub.stats().clients, 1);
+        assert_eq!(hub.stats().subscriptions, 2);
+        assert_eq!(hub.watched_accounts(), vec![acct2]);
+        assert_eq!(hub.watched_programs(), vec![prog2]);
+        assert!(hub.has_program_subs());
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        // Verify internal buckets for c1 are empty and c2 still receives updates.
+        {
+            let inner = hub.inner.read().unwrap();
+            assert!(inner.slot_subs.is_empty());
+            assert!(inner.block_all_subs.is_empty());
+            assert!(inner.block_mention_subs.is_empty());
+            assert!(inner.signature_subs.is_empty());
+            assert!(inner.logs_all_subs.is_empty());
+            assert!(inner.logs_mention_subs.is_empty());
+            assert!(!inner.account_subs.contains_key(&acct1));
+            assert!(!inner.program_subs.contains_key(&prog1));
+        }
+
+        hub.publish_block(
+            &make_block(6_000),
+            &[],
+            &[LiveAccountChange {
+                pubkey: acct2,
+                slot: 6_000,
+                lamports: 42,
+                owner: prog2,
+                executable: false,
+                rent_epoch: 0,
+                data: vec![1, 2, 3],
+            }],
+        );
+        let m1 = parse_frame(&mut rx2);
+        let m2 = parse_frame(&mut rx2);
+        let sub_ids: HashSet<u64> = [
+            m1["params"]["subscription"].as_u64().unwrap(),
+            m2["params"]["subscription"].as_u64().unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(sub_ids.contains(&c2_acct));
+        assert!(sub_ids.contains(&c2_prog));
+
+        // Unregister c2 -> completely empty hub.
+        hub.unregister_client(c2);
+        assert_eq!(hub.stats().clients, 0);
+        assert_eq!(hub.stats().subscriptions, 0);
+        assert!(hub.watched_accounts().is_empty());
+        assert!(hub.watched_programs().is_empty());
+        assert!(!hub.has_program_subs());
+    }
+
+    #[test]
+    fn max_subs_per_client_and_max_ws_clients_enforced() {
+        let hub = SubscriptionHub::new();
+
+        // Unknown client cannot subscribe.
+        assert!(hub.subscribe_slot(999_999).is_none());
+
+        let (c1, _rx1) = hub.register_client().unwrap();
+        let mut subs = Vec::with_capacity(MAX_SUBS_PER_CLIENT);
+        for i in 0..MAX_SUBS_PER_CLIENT {
+            let mut pk = [0u8; 32];
+            pk[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let id = hub
+                .subscribe_account(c1, pk, AccountEncoding::Base64)
+                .expect("within MAX_SUBS_PER_CLIENT");
+            subs.push(id);
+        }
+
+        // 129th subscription is rejected across all subscribe methods.
+        assert!(hub.subscribe_slot(c1).is_none());
+        assert!(hub.subscribe_block(c1, None).is_none());
+        assert!(hub.subscribe_logs(c1, LogsFilter::All).is_none());
+        assert_eq!(hub.stats().subscriptions, MAX_SUBS_PER_CLIENT as u64);
+
+        // Unsubscribing one frees a slot.
+        assert!(hub.unsubscribe(c1, subs[0]));
+        assert!(hub.subscribe_slot(c1).is_some());
+        assert!(hub.subscribe_slot(c1).is_none());
+        hub.unregister_client(c1);
+
+        // Enforce MAX_WS_CLIENTS cap.
+        let mut clients = Vec::with_capacity(MAX_WS_CLIENTS);
+        for _ in 0..MAX_WS_CLIENTS {
+            clients.push(hub.register_client().expect("within MAX_WS_CLIENTS"));
+        }
+        assert!(hub.register_client().is_none());
+        assert_eq!(hub.stats().clients, MAX_WS_CLIENTS as u64);
+
+        // Freeing one client allows a new client to register.
+        let (freed_id, _rx) = clients.pop().unwrap();
+        hub.unregister_client(freed_id);
+        assert!(hub.register_client().is_some());
+    }
+
+    #[test]
+    fn full_channel_slow_client_never_blocks_or_drops_fast_client() {
+        let hub = SubscriptionHub::new();
+        let (slow_id, mut rx_slow) = hub.register_client().unwrap();
+        let (fast_id, mut rx_fast) = hub.register_client().unwrap();
+
+        let _slow_sub = hub.subscribe_slot(slow_id).unwrap();
+        let _fast_sub = hub.subscribe_slot(fast_id).unwrap();
+
+        let total_blocks = CLIENT_CHANNEL_CAPACITY + 75;
+        let mut fast_received = 0usize;
+
+        for i in 0..total_blocks {
+            // Must never block even after slow client's bounded channel fills completely.
+            hub.publish_block(&make_block(10_000 + i as u64), &[], &[]);
+            while rx_fast.try_recv().is_ok() {
+                fast_received += 1;
+            }
+        }
+
+        assert_eq!(fast_received, total_blocks);
+
+        // Slow client retains exactly CLIENT_CHANNEL_CAPACITY frames; excess frames were cleanly dropped.
+        let mut slow_received = 0usize;
+        while rx_slow.try_recv().is_ok() {
+            slow_received += 1;
+        }
+        assert_eq!(slow_received, CLIENT_CHANNEL_CAPACITY);
+        assert_eq!(
+            hub.stats().notifications_sent,
+            (total_blocks + CLIENT_CHANNEL_CAPACITY) as u64
+        );
+    }
+}

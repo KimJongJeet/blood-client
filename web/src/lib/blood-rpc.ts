@@ -44,6 +44,14 @@ export const BLOOD_SOLANA_CORE_VERSION = "blood-client-0.0.23";
 export const BLOOD_WS_ENDPOINT =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_WS_URL?.trim()) ||
   "wss://node.bloodclient.app/ws";
+export const BLOOD_WS_SUBSCRIPTIONS: readonly string[] = [
+  "slotSubscribe",
+  "blockSubscribe",
+  "signatureSubscribe",
+  "accountSubscribe",
+  "logsSubscribe",
+  "programSubscribe",
+];
 export const BLOOD_SSE_ENDPOINT = "/api/stream";
 
 export const TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -89,6 +97,7 @@ export const BLOOD_RPC_METHODS = [
   "getAsset",
   "getAssetsByOwner",
   "sendBundle",
+  "simulateBundle",
   "getBundleStatuses",
   "getInflightBundleStatuses",
   "getTipAccounts",
@@ -342,6 +351,25 @@ export interface SvmSimulateResponse {
   loadedAccountsDataSize: number;
   returnData: SvmSimulateReturnData | null;
   innerInstructions: unknown[];
+  missing: string[];
+  stale: string[];
+}
+
+export interface SvmSimulateBundleTxResult {
+  err: unknown;
+  logs: string[];
+  unitsConsumed: number;
+  loadedAccountsDataSize: number;
+  returnData: SvmSimulateReturnData | null;
+  innerInstructions: unknown[];
+}
+
+export interface SvmSimulateBundleResponse {
+  slot: number;
+  sure: boolean;
+  totalUnitsConsumed: number;
+  failedIndex: number | null;
+  results: SvmSimulateBundleTxResult[];
   missing: string[];
   stale: string[];
 }
@@ -721,6 +749,7 @@ export function buildRpcCapabilitySummary() {
     endpoint: "/api/rpc",
     feesEndpoint: "/api/fees",
     wsEndpoint: BLOOD_WS_ENDPOINT,
+    wsSubscriptions: BLOOD_WS_SUBSCRIPTIONS,
     sseEndpoint: BLOOD_SSE_ENDPOINT,
     maxBatchSize: MAX_BATCH_SIZE,
     methods: [...BLOOD_RPC_METHODS],
@@ -1050,6 +1079,114 @@ export function parseSvmSimulate(raw: unknown): SvmSimulateResponse | null {
     loadedAccountsDataSize,
     returnData,
     innerInstructions,
+    missing,
+    stale,
+  };
+}
+
+/**
+ * Encodes 1..255 raw Solana wire transactions into Blood SVM's compact binary
+ * `/market/rpc/simulate-bundle` wire format:
+ * `[count: u8]` followed by `count` records of `[tx_len: u32 LE][tx_bytes]`.
+ */
+export function encodeSimulateBundle(wireTxs: readonly Uint8Array[]): Uint8Array {
+  const count = Math.min(wireTxs.length, 255);
+  let totalBytes = 1;
+  for (let i = 0; i < count; i++) {
+    totalBytes += 4 + wireTxs[i].byteLength;
+  }
+
+  const out = new Uint8Array(totalBytes);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  out[0] = count;
+
+  let offset = 1;
+  for (let i = 0; i < count; i++) {
+    const tx = wireTxs[i];
+    view.setUint32(offset, tx.byteLength, true);
+    offset += 4;
+    if (tx.byteLength > 0) {
+      out.set(tx, offset);
+      offset += tx.byteLength;
+    }
+  }
+
+  return out;
+}
+
+export function parseSvmSimulateBundle(raw: unknown): SvmSimulateBundleResponse | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.sure !== "boolean") return null;
+  if (raw.sure && !Array.isArray(raw.results)) return null;
+  if (raw.results !== undefined && !Array.isArray(raw.results)) return null;
+
+  const slot = asNonNegInt(raw.slot) ?? 0;
+  const results: SvmSimulateBundleTxResult[] = [];
+  if (Array.isArray(raw.results)) {
+    for (const item of raw.results) {
+      if (!isPlainObject(item)) return null;
+      const logs = Array.isArray(item.logs)
+        ? item.logs.filter((line): line is string => typeof line === "string")
+        : [];
+      const unitsConsumed = asNonNegInt(item.unitsConsumed ?? item.units_consumed) ?? 0;
+      const loadedAccountsDataSize =
+        asNonNegInt(item.loadedAccountsDataSize ?? item.loaded_accounts_data_size) ?? 0;
+
+      let returnData: SvmSimulateReturnData | null = null;
+      const rawReturn = item.returnData ?? item.return_data;
+      if (isPlainObject(rawReturn)) {
+        const progId = rawReturn.programId ?? rawReturn.program_id;
+        if (
+          isValidAddress(progId) &&
+          Array.isArray(rawReturn.data) &&
+          typeof rawReturn.data[0] === "string"
+        ) {
+          returnData = {
+            programId: progId,
+            data: [rawReturn.data[0], "base64"],
+          };
+        }
+      }
+
+      const rawInner = item.innerInstructions ?? item.inner_instructions;
+      const innerInstructions = Array.isArray(rawInner) ? rawInner : [];
+
+      results.push({
+        err: item.err === undefined ? null : item.err,
+        logs,
+        unitsConsumed,
+        loadedAccountsDataSize,
+        returnData,
+        innerInstructions,
+      });
+    }
+  }
+
+  const rawFailedIndex =
+    raw.failedIndex !== undefined ? raw.failedIndex : raw.failed_index;
+  let failedIndex: number | null = null;
+  if (rawFailedIndex !== null && rawFailedIndex !== undefined) {
+    const parsedIdx = asNonNegInt(rawFailedIndex);
+    if (parsedIdx === null) return null;
+    failedIndex = parsedIdx;
+  } else if (rawFailedIndex === undefined) {
+    const firstErrIdx = results.findIndex((r) => r.err !== null);
+    failedIndex = firstErrIdx >= 0 ? firstErrIdx : null;
+  }
+
+  const computedTotalCu = results.reduce((sum, r) => sum + r.unitsConsumed, 0);
+  const totalUnitsConsumed =
+    asNonNegInt(raw.totalUnitsConsumed ?? raw.total_units_consumed) ?? computedTotalCu;
+
+  const missing = Array.isArray(raw.missing) ? raw.missing.filter(isValidAddress) : [];
+  const stale = Array.isArray(raw.stale) ? raw.stale.filter(isValidAddress) : [];
+
+  return {
+    slot,
+    sure: raw.sure,
+    totalUnitsConsumed,
+    failedIndex,
+    results,
     missing,
     stale,
   };
@@ -1787,6 +1924,20 @@ export function decodeTransactionBytes(
   }
 
   return { ok: false, message: "Unable to deserialize Solana transaction (legacy or v0)" };
+}
+
+function extractTxSignature(wireBytes: Uint8Array): string | null {
+  try {
+    const parsed = VersionedTransaction.deserialize(wireBytes);
+    const firstSig = parsed.signatures?.[0];
+    if (firstSig && firstSig.length === 64 && firstSig.some((byte) => byte !== 0)) {
+      const sig = base58(firstSig);
+      return RPC_SIGNATURE_RE.test(sig) ? sig : null;
+    }
+  } catch {
+    // Unsigned or malformed wire bytes yield null.
+  }
+  return null;
 }
 
 export function decodeSignedTransaction(
@@ -2598,11 +2749,12 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
 
   async function fetchStateAccountsBatch(
     addresses: readonly string[],
+    timeoutMs = 2_000,
   ): Promise<{ slot: number; accounts: (SvmAccountResponse | null)[] } | null> {
     if (addresses.length === 0) return { slot: 0, accounts: [] };
     if (typeof deps.postStateJson === "function") {
       const raw = await deps
-        .postStateJson("/state/accounts", addresses.join("\n"), 2_000)
+        .postStateJson("/state/accounts", addresses.join("\n"), timeoutMs)
         .catch(() => null);
       if (!isPlainObject(raw) || !Array.isArray(raw.accounts) || raw.accounts.length !== addresses.length) {
         return null;
@@ -2614,7 +2766,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
     if (typeof deps.readStateJson === "function" && addresses.length <= 8) {
       const accounts = await Promise.all(
         addresses.map(async (addr) =>
-          parseSvmAccount(await deps.readStateJson!(`/state/account/${addr}`, 0, 2_000).catch(() => null)),
+          parseSvmAccount(await deps.readStateJson!(`/state/account/${addr}`, 0, timeoutMs).catch(() => null)),
         ),
       );
       let maxSlot = 0;
@@ -2624,6 +2776,300 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
       return { slot: maxSlot, accounts };
     }
     return null;
+  }
+
+  async function handleSimulateBundle(
+    id: JsonRpcId,
+    params: unknown,
+  ): Promise<DispatchOutcome> {
+    let rawTxs: unknown;
+    let config: Raw = {};
+
+    if (Array.isArray(params)) {
+      const first = params[0];
+      if (params[1] !== undefined && !isPlainObject(params[1])) {
+        return {
+          response: makeRpcError(
+            id,
+            RPC_ERR.INVALID_PARAMS,
+            "Optional config parameter must be an object",
+          ),
+          source: "blood-svm",
+          rpcCalls: 0,
+        };
+      }
+      const secondCfg = isPlainObject(params[1]) ? params[1] : undefined;
+
+      if (isPlainObject(first) && "encodedTransactions" in first) {
+        rawTxs = first.encodedTransactions;
+        config = secondCfg ? { ...first, ...secondCfg } : { ...first };
+      } else if (Array.isArray(first)) {
+        rawTxs = first;
+        config = secondCfg ?? {};
+      } else {
+        return {
+          response: makeRpcError(
+            id,
+            RPC_ERR.INVALID_PARAMS,
+            "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+          ),
+          source: "blood-svm",
+          rpcCalls: 0,
+        };
+      }
+    } else if (isPlainObject(params) && "encodedTransactions" in params) {
+      rawTxs = params.encodedTransactions;
+      config = params;
+    } else {
+      return {
+        response: makeRpcError(
+          id,
+          RPC_ERR.INVALID_PARAMS,
+          "Expected [{ encodedTransactions: string[] }, config?] or [string[], config?]",
+        ),
+        source: "blood-svm",
+        rpcCalls: 0,
+      };
+    }
+
+    if (!Array.isArray(rawTxs) || rawTxs.length === 0 || rawTxs.length > MAX_BUNDLE_TXS) {
+      return {
+        response: makeRpcError(
+          id,
+          RPC_ERR.INVALID_PARAMS,
+          `Bundle must contain between 1 and ${MAX_BUNDLE_TXS} transactions`,
+        ),
+        source: "blood-svm",
+        rpcCalls: 0,
+      };
+    }
+
+    const explicitEncoding = config.encoding;
+    if (
+      explicitEncoding !== undefined &&
+      explicitEncoding !== "base64" &&
+      explicitEncoding !== "base58"
+    ) {
+      return {
+        response: makeRpcError(
+          id,
+          RPC_ERR.INVALID_PARAMS,
+          'Unsupported encoding: use "base64" or "base58"',
+        ),
+        source: "blood-svm",
+        rpcCalls: 0,
+      };
+    }
+
+    const wireTxs: Uint8Array<ArrayBuffer>[] = [];
+    const txSignatures: (string | null)[] = [];
+    for (let i = 0; i < rawTxs.length; i++) {
+      const raw = rawTxs[i];
+      if (typeof raw !== "string" || raw.trim().length === 0) {
+        return {
+          response: makeRpcError(
+            id,
+            RPC_ERR.INVALID_PARAMS,
+            `Bundle transaction[${i}] must be a non-empty encoded string`,
+          ),
+          source: "blood-svm",
+          rpcCalls: 0,
+        };
+      }
+      const decoded = decodeTransactionBytes(raw, config);
+      if (!decoded.ok) {
+        return {
+          response: makeRpcError(
+            id,
+            RPC_ERR.INVALID_PARAMS,
+            `Bundle transaction[${i}]: ${decoded.message}`,
+          ),
+          source: "blood-svm",
+          rpcCalls: 0,
+        };
+      }
+      wireTxs.push(decoded.wireBytes);
+      txSignatures.push(extractTxSignature(decoded.wireBytes));
+    }
+
+    if (typeof deps.postMarketJson !== "function") {
+      return {
+        response: makeRpcError(
+          id,
+          RPC_ERR.NOT_CONFIGURED,
+          "Blood SVM bundle simulator not configured",
+        ),
+        source: "blood-svm",
+        rpcCalls: 0,
+      };
+    }
+
+    const wantInner = config.innerInstructions === true;
+    const simPath = wantInner
+      ? "/market/rpc/simulate-bundle?inner=1"
+      : "/market/rpc/simulate-bundle";
+    const bundlePayload = encodeSimulateBundle(wireTxs);
+
+    let sim = parseSvmSimulateBundle(
+      await deps.postMarketJson(simPath, bundlePayload, 5_000).catch(() => null),
+    );
+    let rpcCalls = 0;
+    let hydratedFromState = false;
+    let hydratedFromRpc = false;
+
+    // 0-RPC 1.25B NVMe cold-account hydration loop (1 retry) with minimal upstream fill
+    // only for keys still missing or stale on NVMe.
+    if (sim && !sim.sure) {
+      const neededKeys = Array.from(new Set([...sim.missing, ...sim.stale]));
+      if (neededKeys.length > 0 && neededKeys.length <= 100) {
+        const svmSeedItems: SeedAccountItem[] = [];
+        const upstreamSeedItems: SeedAccountItem[] = [];
+        let remainingKeys: string[] = neededKeys;
+        let seedSlot = sim.slot;
+
+        if (
+          typeof deps.postStateJson === "function" ||
+          typeof deps.readStateJson === "function"
+        ) {
+          const stateBatch = await fetchStateAccountsBatch(neededKeys, 2_500);
+          if (stateBatch && stateBatch.accounts.length === neededKeys.length) {
+            if (stateBatch.slot > seedSlot) seedSlot = stateBatch.slot;
+            remainingKeys = [];
+            for (let i = 0; i < neededKeys.length; i++) {
+              const acc = stateBatch.accounts[i];
+              if (acc && acc.known && acc.sure && !acc.stale) {
+                if (acc.slot > seedSlot) seedSlot = acc.slot;
+                const fullValue = acc.account ? toRpcAccountValue(acc.account) : null;
+                svmSeedItems.push({ address: neededKeys[i], account: fullValue });
+                deps.cache.setAccount(neededKeys[i], acc.slot || seedSlot, fullValue, now());
+                hydratedFromState = true;
+              } else {
+                remainingKeys.push(neededKeys[i]);
+              }
+            }
+          }
+        }
+
+        if (remainingKeys.length > 0) {
+          rpcCalls += 1;
+          try {
+            const rpcRes = await deps.rpcCall<{
+              context?: { slot?: number };
+              value?: unknown[];
+            }>("getMultipleAccounts", remainingKeys, {
+              encoding: "base64",
+              commitment: "confirmed",
+            });
+            hydratedFromRpc = true;
+            const rpcSlot = asNonNegInt(rpcRes?.context?.slot) ?? 0;
+            if (rpcSlot > seedSlot) seedSlot = rpcSlot;
+            const rpcVals = Array.isArray(rpcRes?.value) ? rpcRes.value : [];
+            for (let i = 0; i < remainingKeys.length; i++) {
+              const address = remainingKeys[i];
+              const rawVal = rpcVals[i] ?? null;
+              const normalized = rawVal === null ? null : normalizeUpstreamAccountValue(rawVal);
+              if (rawVal === null || normalized !== null) {
+                svmSeedItems.push({ address, account: normalized });
+                upstreamSeedItems.push({ address, account: normalized });
+                deps.cache.setAccount(address, rpcSlot || seedSlot, normalized, now());
+              }
+            }
+          } catch {
+            // Upstream fill unavailable; proceed with whatever accounts were resolved.
+          }
+        }
+
+        if (svmSeedItems.length > 0) {
+          const finalSeedSlot = seedSlot > 0 ? seedSlot : await currentLiveSlot();
+          if (upstreamSeedItems.length > 0 && typeof deps.postStateJson === "function") {
+            const stateSeedPayload = encodeSeedBatch(finalSeedSlot, upstreamSeedItems);
+            if (stateSeedPayload.byteLength > 10) {
+              void deps.postStateJson("/state/seed", stateSeedPayload, 2_000).catch(() => {});
+            }
+          }
+
+          const svmSeedPayload = encodeSeedBatch(finalSeedSlot, svmSeedItems);
+          if (svmSeedPayload.byteLength > 10) {
+            const seedRes = await deps
+              .postMarketJson("/market/rpc/seed", svmSeedPayload, 2_000)
+              .catch(() => null);
+            if (
+              seedRes !== null &&
+              (!isPlainObject(seedRes) || seedRes.ok !== false) &&
+              svmSeedItems.length === neededKeys.length
+            ) {
+              const retried = parseSvmSimulateBundle(
+                await deps.postMarketJson(simPath, bundlePayload, 5_000).catch(() => null),
+              );
+              if (retried) sim = retried;
+            }
+          }
+        }
+      }
+    }
+
+    const source: BloodSource =
+      rpcCalls > 0 || hydratedFromRpc
+        ? "mixed"
+        : hydratedFromState
+          ? "blood-state"
+          : "blood-svm";
+
+    if (!sim) {
+      return {
+        response: makeRpcError(
+          id,
+          RPC_ERR.SERVER_ERROR,
+          "Blood SVM bundle simulator unavailable",
+        ),
+        source,
+        rpcCalls,
+      };
+    }
+
+    if (!sim.sure) {
+      return {
+        response: makeRpcError(
+          id,
+          RPC_ERR.SERVER_ERROR,
+          "Bundle simulation could not resolve all required account state",
+        ),
+        source,
+        rpcCalls,
+      };
+    }
+
+    return {
+      response: makeRpcResult(id, {
+        context: { apiVersion: "blood-svm", slot: sim.slot },
+        value: {
+          summary:
+            sim.failedIndex === null
+              ? "succeeded"
+              : {
+                  failed: {
+                    error: {
+                      TransactionFailure: [
+                        sim.failedIndex,
+                        sim.results[sim.failedIndex]?.err ?? "failed",
+                      ],
+                    },
+                    txSignature: txSignatures[sim.failedIndex] ?? null,
+                  },
+                },
+          transactionResults: sim.results.map((r) => ({
+            err: r.err,
+            logs: r.logs,
+            unitsConsumed: r.unitsConsumed,
+            returnData: r.returnData ?? null,
+            innerInstructions: wantInner ? (r.innerInstructions ?? []) : null,
+          })),
+          totalUnitsConsumed: sim.totalUnitsConsumed,
+        },
+      }),
+      source,
+      rpcCalls,
+    };
   }
 
   function stripConfigKey(args: readonly unknown[], cfgIdx: number, keyToStrip: string): unknown[] {
@@ -3023,6 +3469,9 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           try {
             const jitoRes = await deps.jitoSendTransaction(rawEncoded, tx.encoding, true);
             if (jitoRes.ok) {
+              if (jitoRes.bundleId && isValidJitoBundleId(jitoRes.bundleId)) {
+                trackBundleSignatures(jitoRes.bundleId, [tx.signature]);
+              }
               return {
                 response: makeRpcResult(
                   id,
@@ -4584,6 +5033,10 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           };
         }
       }
+
+      // 17b-2. simulateBundle (0-RPC sequential 1-5 tx Blood SVM bundle simulation with 1.25B NVMe hydration)
+      case "simulateBundle":
+        return handleSimulateBundle(id, params);
 
       // 17c. getBundleStatuses (Jito Block Engine + Blood NVMe / SVM 0-RPC cross-verification)
       case "getBundleStatuses": {

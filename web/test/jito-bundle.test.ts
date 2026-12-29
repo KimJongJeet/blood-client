@@ -15,9 +15,12 @@ import {
   type BloodRpcDeps,
   buildRpcCapabilitySummary,
   createBloodRpcDispatcher,
+  encodeSimulateBundle,
   HybridStateCache,
   parseRpcEnvelope,
+  parseSvmSimulateBundle,
   RPC_ERR,
+  SYSTEM_PROGRAM_ID,
 } from "../src/lib/blood-rpc.ts";
 import {
   getJitoTipAccounts,
@@ -28,6 +31,9 @@ import {
   jitoGetInflightBundleStatuses,
   jitoSendBundle,
   jitoSendTransaction,
+  parseRelayBundleResponse,
+  parseRelayRpcResponse,
+  parseRelayTxResponse,
   resetJitoCooldownsForTest,
 } from "../src/lib/jito.ts";
 
@@ -1227,13 +1233,711 @@ test("Jito methods return NOT_CONFIGURED (-32004) at 0 RPC when Jito relay deps 
 });
 
 // ---------------------------------------------------------------------------
-// 6. buildRpcCapabilitySummary & Batch Integration
+// 6. simulateBundle: Binary Wire Codec, Validation, Execution & 0-RPC NVMe Hydration
 // ---------------------------------------------------------------------------
 
-test("buildRpcCapabilitySummary advertises sendBundle, getBundleStatuses, getInflightBundleStatuses, and getTipAccounts", () => {
+test("encodeSimulateBundle encodes [count: u8] + [len: u32 LE + bytes]... accurately", () => {
+  // Empty bundle -> 1 byte count = 0
+  const empty = encodeSimulateBundle([]);
+  assert.equal(empty.byteLength, 1);
+  assert.equal(empty[0], 0);
+
+  // Single synthetic payload
+  const sample = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01]);
+  const single = encodeSimulateBundle([sample]);
+  assert.equal(single.byteLength, 1 + 4 + sample.byteLength);
+  assert.equal(single[0], 1);
+  const singleView = new DataView(single.buffer, single.byteOffset, single.byteLength);
+  assert.equal(singleView.getUint32(1, true), 5);
+  assert.deepEqual([...single.subarray(5)], [...sample]);
+
+  // 3 real Solana transactions (legacy + v0 + legacy)
+  const tx1 = buildSignedLegacyTx("wire-1");
+  const tx2 = buildSignedV0Tx(12_345);
+  const tx3 = buildSignedLegacyTx("wire-3");
+  const txs = [tx1.bytes, tx2.bytes, tx3.bytes];
+  const encoded = encodeSimulateBundle(txs);
+
+  const expectedLen = 1 + txs.reduce((sum, tx) => sum + 4 + tx.byteLength, 0);
+  assert.equal(encoded.byteLength, expectedLen);
+  assert.equal(encoded[0], 3);
+
+  const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
+  let offset = 1;
+  for (let i = 0; i < txs.length; i++) {
+    const recordLen = view.getUint32(offset, true);
+    assert.equal(recordLen, txs[i].byteLength, `tx[${i}] length header mismatch`);
+    offset += 4;
+    const recordBytes = encoded.subarray(offset, offset + recordLen);
+    assert.deepEqual([...recordBytes], [...txs[i]], `tx[${i}] raw wire bytes mismatch`);
+    offset += recordLen;
+  }
+  assert.equal(offset, encoded.byteLength);
+});
+
+test("simulateBundle rejects 0 txs, >5 txs, and invalid params with -32602 at 0 RPC without calling Blood SVM", async () => {
+  const validTxs = Array.from({ length: 6 }, (_, i) => buildSignedLegacyTx(`sim-val-${i}`));
+  let svmCalls = 0;
+
+  const { deps, rpcLog } = createMockDeps({
+    async postMarketJson() {
+      svmCalls++;
+      return { slot: 360_500_200, sure: true, totalUnitsConsumed: 0, failedIndex: null, results: [] };
+    },
+  });
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  const invalidCases: { label: string; params: unknown }[] = [
+    { label: "missing params", params: undefined },
+    { label: "empty array params", params: [] },
+    { label: "0 txs (array format)", params: [[]] },
+    { label: "0 txs (object-in-array format)", params: [{ encodedTransactions: [] }] },
+    { label: "0 txs (direct object format)", params: { encodedTransactions: [] } },
+    { label: ">5 txs (array format)", params: [validTxs.map((t) => t.base64)] },
+    {
+      label: ">5 txs (object-in-array format)",
+      params: [{ encodedTransactions: validTxs.map((t) => t.base64) }],
+    },
+    { label: "invalid params[0] string", params: [validTxs[0].base64] },
+    { label: "object missing encodedTransactions", params: [{ transactions: [validTxs[0].base64] }] },
+    { label: "non-object config params[1]", params: [[validTxs[0].base64], "base64"] },
+    { label: "unsupported encoding hex", params: [[validTxs[0].base64], { encoding: "hex" }] },
+    { label: "non-string tx entry", params: [[12345]] },
+    { label: "empty string tx entry", params: [[""]] },
+    {
+      label: "corrupt tx bytes",
+      params: [{ encodedTransactions: [Buffer.from("not-a-solana-tx").toString("base64")] }],
+    },
+    {
+      label: "base64 tx with explicit base58 encoding",
+      params: [[validTxs[0].base64], { encoding: "base58" }],
+    },
+  ];
+
+  for (let i = 0; i < invalidCases.length; i++) {
+    const tc = invalidCases[i];
+    const outcome = await dispatcher.dispatchSingle({
+      jsonrpc: "2.0",
+      id: `sim-invalid-${i}`,
+      method: "simulateBundle",
+      ...(tc.params !== undefined ? { params: tc.params } : {}),
+    });
+    assert.equal(outcome.rpcCalls, 0, `${tc.label}: rpcCalls must be 0`);
+    assert.equal(outcome.source, "blood-svm", `${tc.label}: source should be blood-svm`);
+    assert.ok("error" in outcome.response, `${tc.label}: expected JSON-RPC error`);
+    assert.equal(
+      outcome.response.error.code,
+      RPC_ERR.INVALID_PARAMS,
+      `${tc.label}: expected -32602`,
+    );
+  }
+
+  assert.equal(svmCalls, 0, "postMarketJson must never be called on invalid simulateBundle params");
+  assert.equal(rpcLog.length, 0, "upstream RPC must never be called on invalid simulateBundle params");
+
+  // Omitted postMarketJson returns NOT_CONFIGURED (-32004) at 0 RPC
+  const { deps: unconfiguredDeps } = createMockDeps();
+  const unconfiguredDispatcher = createBloodRpcDispatcher(unconfiguredDeps);
+  const notCfgRes = await unconfiguredDispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: "sim-not-cfg",
+    method: "simulateBundle",
+    params: [{ encodedTransactions: [validTxs[0].base64] }],
+  });
+  assert.equal(notCfgRes.rpcCalls, 0);
+  assert.ok("error" in notCfgRes.response);
+  assert.equal(notCfgRes.response.error.code, RPC_ERR.NOT_CONFIGURED);
+});
+
+test("simulateBundle accepts both { encodedTransactions: [...] } object format and [tx1, tx2] array format at 0 RPC (source: blood-svm)", async () => {
+  const tx1 = buildSignedLegacyTx("sim-ok-1");
+  const tx2 = buildSignedV0Tx(7_500);
+  const observedPosts: { path: string; body: Uint8Array }[] = [];
+
+  const { deps, rpcLog } = createMockDeps({
+    async postMarketJson(path, body) {
+      assert.ok(body instanceof Uint8Array, "simulate-bundle body must be binary Uint8Array");
+      observedPosts.push({ path, body });
+      return {
+        slot: 360_500_310,
+        sure: true,
+        totalUnitsConsumed: 18_450,
+        failedIndex: null,
+        results: [
+          {
+            err: null,
+            logs: ["Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr invoke [1]", "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr success"],
+            unitsConsumed: 6_200,
+            loadedAccountsDataSize: 512,
+            returnData: null,
+            innerInstructions: [],
+          },
+          {
+            err: null,
+            logs: ["Program 11111111111111111111111111111111 invoke [1]", "Program 11111111111111111111111111111111 success"],
+            unitsConsumed: 12_250,
+            loadedAccountsDataSize: 1024,
+            returnData: { programId: SYSTEM_PROGRAM_ID, data: ["AQID", "base64"] },
+            innerInstructions: [{ index: 0, instructions: [] }],
+          },
+        ],
+        missing: [],
+        stale: [],
+      };
+    },
+  });
+  const dispatcher = createBloodRpcDispatcher(deps);
+  const expectedWire = encodeSimulateBundle([tx1.bytes, tx2.bytes]);
+
+  // 1. Standard Jito object-in-array format: [{ encodedTransactions: [...] }]
+  const objInArr = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "simulateBundle",
+    params: [{ encodedTransactions: [tx1.base64, tx2.base64] }],
+  });
+  assert.equal(objInArr.source, "blood-svm");
+  assert.equal(objInArr.rpcCalls, 0);
+  assert.ok("result" in objInArr.response);
+  assert.deepEqual(objInArr.response.result, {
+    context: { apiVersion: "blood-svm", slot: 360_500_310 },
+    value: {
+      summary: "succeeded",
+      transactionResults: [
+        {
+          err: null,
+          logs: [
+            "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr invoke [1]",
+            "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr success",
+          ],
+          unitsConsumed: 6_200,
+          returnData: null,
+          innerInstructions: null,
+        },
+        {
+          err: null,
+          logs: [
+            "Program 11111111111111111111111111111111 invoke [1]",
+            "Program 11111111111111111111111111111111 success",
+          ],
+          unitsConsumed: 12_250,
+          returnData: { programId: SYSTEM_PROGRAM_ID, data: ["AQID", "base64"] },
+          innerInstructions: null,
+        },
+      ],
+      totalUnitsConsumed: 18_450,
+    },
+  });
+
+  // 2. Direct object params format: { encodedTransactions: [...] }
+  const directObj = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "simulateBundle",
+    params: { encodedTransactions: [tx1.base64, tx2.base64] },
+  });
+  assert.equal(directObj.source, "blood-svm");
+  assert.equal(directObj.rpcCalls, 0);
+  assert.ok("result" in directObj.response);
+  assert.equal((directObj.response.result as { value: { summary: unknown } }).value.summary, "succeeded");
+
+  // 3. Array shorthand format: [[tx1, tx2], { encoding: "base58", innerInstructions: true }]
+  const arrFmt = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "simulateBundle",
+    params: [[tx1.base58, tx2.base58], { encoding: "base58", innerInstructions: true }],
+  });
+  assert.equal(arrFmt.source, "blood-svm");
+  assert.equal(arrFmt.rpcCalls, 0);
+  assert.ok("result" in arrFmt.response);
+  const arrVal = (arrFmt.response.result as {
+    value: {
+      summary: unknown;
+      totalUnitsConsumed: number;
+      transactionResults: { innerInstructions: unknown }[];
+    };
+  }).value;
+  assert.equal(arrVal.summary, "succeeded");
+  assert.equal(arrVal.totalUnitsConsumed, 18_450);
+  assert.deepEqual(arrVal.transactionResults[1].innerInstructions, [{ index: 0, instructions: [] }]);
+
+  assert.equal(observedPosts.length, 3);
+  assert.equal(observedPosts[0].path, "/market/rpc/simulate-bundle");
+  assert.deepEqual([...observedPosts[0].body], [...expectedWire]);
+  assert.equal(observedPosts[1].path, "/market/rpc/simulate-bundle");
+  assert.deepEqual([...observedPosts[1].body], [...expectedWire]);
+  assert.equal(observedPosts[2].path, "/market/rpc/simulate-bundle?inner=1");
+  assert.deepEqual([...observedPosts[2].body], [...expectedWire]);
+  assert.equal(rpcLog.length, 0);
+});
+
+test("simulateBundle formats mid-bundle failure with summary.failed.error.TransactionFailure, exact failedIndex, txSignature, and partial results", async () => {
+  const tx1 = buildSignedLegacyTx("fail-step-0-ok");
+  const tx2 = buildSignedV0Tx(999_999);
+  const tx3 = buildSignedLegacyTx("fail-step-2-skipped");
+  const tx2Err = { InstructionError: [0, { Custom: 6001 }] };
+
+  const { deps, rpcLog } = createMockDeps({
+    async postMarketJson(path) {
+      assert.equal(path, "/market/rpc/simulate-bundle");
+      return {
+        slot: 360_500_400,
+        sure: true,
+        total_units_consumed: 21_100,
+        failed_index: 1,
+        results: [
+          {
+            err: null,
+            logs: ["Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr success"],
+            units_consumed: 5_100,
+          },
+          {
+            err: tx2Err,
+            logs: ["Program log: SlippageToleranceExceeded", "Program failed: custom program error: 0x1771"],
+            units_consumed: 16_000,
+          },
+        ],
+        missing: [],
+        stale: [],
+      };
+    },
+  });
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  const outcome = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: "mid-fail",
+    method: "simulateBundle",
+    params: [{ encodedTransactions: [tx1.base64, tx2.base64, tx3.base64] }],
+  });
+
+  assert.equal(outcome.source, "blood-svm");
+  assert.equal(outcome.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  assert.ok("result" in outcome.response);
+  assert.deepEqual(outcome.response.result, {
+    context: { apiVersion: "blood-svm", slot: 360_500_400 },
+    value: {
+      summary: {
+        failed: {
+          error: {
+            TransactionFailure: [1, tx2Err],
+          },
+          txSignature: tx2.signature,
+        },
+      },
+      transactionResults: [
+        {
+          err: null,
+          logs: ["Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr success"],
+          unitsConsumed: 5_100,
+          returnData: null,
+          innerInstructions: null,
+        },
+        {
+          err: tx2Err,
+          logs: [
+            "Program log: SlippageToleranceExceeded",
+            "Program failed: custom program error: 0x1771",
+          ],
+          unitsConsumed: 16_000,
+          returnData: null,
+          innerInstructions: null,
+        },
+      ],
+      totalUnitsConsumed: 21_100,
+    },
+  });
+
+  // Also check parseSvmSimulateBundle infers failedIndex when omitted
+  const inferred = parseSvmSimulateBundle({
+    slot: 100,
+    sure: true,
+    results: [
+      { err: null, logs: [], unitsConsumed: 1000 },
+      { err: { Custom: 42 }, logs: ["boom"], unitsConsumed: 2500 },
+    ],
+  });
+  assert.ok(inferred);
+  assert.equal(inferred.failedIndex, 1);
+  assert.equal(inferred.totalUnitsConsumed, 3500);
+});
+
+test("simulateBundle hydrates cold accounts from Blood State NVMe (POST /state/accounts -> /market/rpc/seed -> retry) at 0 RPC", async () => {
+  const tx1 = buildSignedLegacyTx("nvme-cold-1");
+  const tx2 = buildSignedV0Tx(3_000);
+  const k1 = Keypair.generate().publicKey.toBase58();
+  const k2 = Keypair.generate().publicKey.toBase58();
+
+  const callOrder: string[] = [];
+  let simAttempts = 0;
+  const observedSeedPayloads: Uint8Array[] = [];
+  let observedStateBody = "";
+
+  const { deps, rpcLog, cache } = createMockDeps({
+    async postMarketJson(path, body) {
+      callOrder.push(`market:${path}`);
+      if (path === "/market/rpc/simulate-bundle") {
+        simAttempts++;
+        if (simAttempts === 1) {
+          return {
+            slot: 360_500_500,
+            sure: false,
+            totalUnitsConsumed: 0,
+            failedIndex: null,
+            results: [],
+            missing: [k1, k2],
+            stale: [],
+          };
+        }
+        return {
+          slot: 360_500_502,
+          sure: true,
+          totalUnitsConsumed: 9_400,
+          failedIndex: null,
+          results: [
+            { err: null, logs: ["tx1 ok"], unitsConsumed: 4_200 },
+            { err: null, logs: ["tx2 ok"], unitsConsumed: 5_200 },
+          ],
+          missing: [],
+          stale: [],
+        };
+      }
+      if (path === "/market/rpc/seed") {
+        assert.ok(body instanceof Uint8Array, "seed payload must be binary Uint8Array");
+        observedSeedPayloads.push(body);
+        return { ok: true, seeded: 2 };
+      }
+      return null;
+    },
+    async postStateJson(path, body) {
+      callOrder.push(`state:${path}`);
+      if (path === "/state/accounts" && typeof body === "string") {
+        observedStateBody = body;
+        return {
+          slot: 360_500_501,
+          accounts: [
+            {
+              slot: 360_500_501,
+              known: true,
+              sure: true,
+              stale: false,
+              account: {
+                lamports: 1_500_000_000,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                space: 0,
+                dataBase64: "",
+              },
+            },
+            {
+              slot: 360_500_501,
+              known: true,
+              sure: true,
+              stale: false,
+              account: null,
+            },
+          ],
+        };
+      }
+      return null;
+    },
+  });
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  const outcome = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: "nvme-hydrate",
+    method: "simulateBundle",
+    params: [{ encodedTransactions: [tx1.base64, tx2.base64] }],
+  });
+
+  assert.equal(outcome.rpcCalls, 0, "NVMe cold-account hydration must consume 0 upstream RPC calls");
+  assert.equal(rpcLog.length, 0, "upstream RPC must never be invoked when NVMe resolves all missing keys");
+  assert.equal(outcome.source, "blood-state");
+  assert.equal(simAttempts, 2);
+  assert.equal(observedStateBody, `${k1}\n${k2}`);
+  assert.equal(observedSeedPayloads.length, 1);
+  assert.ok(observedSeedPayloads[0].byteLength > 10);
+  assert.deepEqual(callOrder, [
+    "market:/market/rpc/simulate-bundle",
+    "state:/state/accounts",
+    "market:/market/rpc/seed",
+    "market:/market/rpc/simulate-bundle",
+  ]);
+  assert.ok("result" in outcome.response);
+  assert.deepEqual(outcome.response.result, {
+    context: { apiVersion: "blood-svm", slot: 360_500_502 },
+    value: {
+      summary: "succeeded",
+      transactionResults: [
+        { err: null, logs: ["tx1 ok"], unitsConsumed: 4_200, returnData: null, innerInstructions: null },
+        { err: null, logs: ["tx2 ok"], unitsConsumed: 5_200, returnData: null, innerInstructions: null },
+      ],
+      totalUnitsConsumed: 9_400,
+    },
+  });
+
+  // Hydrated accounts should also be warm in the hybrid LRU cache
+  assert.equal(cache.getAccount(k1, 1_750_000_000_000)?.value?.lamports, 1_500_000_000);
+  assert.deepEqual(cache.getAccount(k2, 1_750_000_000_000), { slot: 360_500_501, value: null });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Amsterdam 3.62 ms Jito Relay Routing & Transparent Failover
+// ---------------------------------------------------------------------------
+
+test("Amsterdam Jito Relay routes bundles, txs, statuses, and inflight queries relay-first and transparently fails over to direct Jito regions when offline", async () => {
+  resetJitoCooldownsForTest();
+  const tx1 = buildSignedLegacyTx("ams-relay-1");
+  const tx2 = buildSignedV0Tx(4_200);
+  const relayCalls: { path: string; body: Record<string, unknown> }[] = [];
+  const directCalls: string[] = [];
+
+  const mockDirectFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const parsed = new URL(String(input));
+    const body = JSON.parse(String(init?.body)) as { method: string };
+    directCalls.push(`${parsed.origin}${parsed.pathname}:${body.method}`);
+    if (body.method === "sendBundle") {
+      return jsonResponse({ jsonrpc: "2.0", id: 1, result: BUNDLE_ID_D });
+    }
+    if (body.method === "sendTransaction") {
+      return jsonResponse({ jsonrpc: "2.0", id: 1, result: tx2.signature });
+    }
+    return jsonResponse({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { context: { slot: 360_500_600 }, value: [] },
+    });
+  }) as typeof fetch;
+
+  // 1. Relay healthy: returns Amsterdam result directly without touching direct Jito regions
+  const healthyRelay = async (path: string, body: string) => {
+    relayCalls.push({ path, body: JSON.parse(body) as Record<string, unknown> });
+    if (path === "/state/jito/bundles") {
+      return { ok: true, bundleId: BUNDLE_ID_A, region: "amsterdam-relay" };
+    }
+    if (path === "/state/jito/transactions") {
+      return { ok: true, signature: tx2.signature, bundleId: BUNDLE_ID_B, region: "amsterdam-relay" };
+    }
+    if (path === "/state/jito/statuses" || path === "/state/jito/inflight") {
+      return {
+        ok: true,
+        region: "amsterdam-relay",
+        result: { context: { slot: 360_500_601 }, value: [{ bundle_id: BUNDLE_ID_A, status: "Landed" }] },
+      };
+    }
+    return null;
+  };
+
+  const bRes = await jitoSendBundle([tx1.base64], "base64", {
+    relay: healthyRelay,
+    regions: TEST_REGIONS,
+    fetchImpl: mockDirectFetch,
+  });
+  assert.deepEqual(bRes, { ok: true, bundleId: BUNDLE_ID_A, region: "amsterdam-relay" });
+
+  const tRes = await jitoSendTransaction(tx2.base64, "base64", {
+    relay: healthyRelay,
+    bundleOnly: true,
+    regions: TEST_REGIONS,
+    fetchImpl: mockDirectFetch,
+  });
+  assert.deepEqual(tRes, {
+    ok: true,
+    signature: tx2.signature,
+    bundleId: BUNDLE_ID_B,
+    region: "amsterdam-relay",
+  });
+
+  const sRes = await jitoGetBundleStatuses([BUNDLE_ID_A], {
+    relay: healthyRelay,
+    regions: TEST_REGIONS,
+    fetchImpl: mockDirectFetch,
+  });
+  assert.equal(sRes.ok, true);
+  if (sRes.ok) assert.equal(sRes.region, "amsterdam-relay");
+
+  const iRes = await jitoGetInflightBundleStatuses([BUNDLE_ID_A], {
+    relay: healthyRelay,
+    regions: TEST_REGIONS,
+    fetchImpl: mockDirectFetch,
+  });
+  assert.equal(iRes.ok, true);
+  if (iRes.ok) assert.equal(iRes.region, "amsterdam-relay");
+
+  assert.equal(directCalls.length, 0, "Direct Jito regions must not be called when Amsterdam relay succeeds");
+  assert.deepEqual(relayCalls, [
+    { path: "/state/jito/bundles", body: { transactions: [tx1.base64], encoding: "base64" } },
+    {
+      path: "/state/jito/transactions",
+      body: { transaction: tx2.base64, encoding: "base64", bundleOnly: true },
+    },
+    { path: "/state/jito/statuses", body: { bundleIds: [BUNDLE_ID_A] } },
+    { path: "/state/jito/inflight", body: { bundleIds: [BUNDLE_ID_A] } },
+  ]);
+
+  // 2. Relay returns structured Jito application error -> returned directly (no duplicate direct call)
+  const appErrRelay = async () => ({
+    ok: false,
+    code: -32602,
+    message: "Bundle simulation rejected at https://amsterdam.mainnet.block-engine.jito.wtf/api/v1/bundles",
+  });
+  const appErrRes = await jitoSendBundle([tx1.base64], "base64", {
+    relay: appErrRelay,
+    regions: TEST_REGIONS,
+    fetchImpl: mockDirectFetch,
+  });
+  assert.equal(appErrRes.ok, false);
+  if (!appErrRes.ok) {
+    assert.equal(appErrRes.code, -32602);
+    assert.equal(appErrRes.message.includes("block-engine.jito.wtf"), false);
+  }
+  assert.equal(directCalls.length, 0);
+
+  // 3. Relay offline (returns null or throws) -> transparently fails over to direct multi-region Jito
+  const offlineRelay = async () => null;
+  const throwingRelay = async () => {
+    throw new Error("ECONNREFUSED 127.0.0.1:4792");
+  };
+
+  const bFailover = await jitoSendBundle([tx1.base58], "base58", {
+    relay: offlineRelay,
+    regions: TEST_REGIONS,
+    fetchImpl: mockDirectFetch,
+  });
+  assert.equal(bFailover.ok, true);
+  if (bFailover.ok) {
+    assert.equal(bFailover.bundleId, BUNDLE_ID_D);
+    assert.equal(bFailover.region, TEST_REGIONS[0]);
+  }
+
+  const tFailover = await jitoSendTransaction(tx2.base64, "base64", {
+    relay: throwingRelay,
+    bundleOnly: true,
+    regions: TEST_REGIONS,
+    fetchImpl: mockDirectFetch,
+  });
+  assert.equal(tFailover.ok, true);
+  if (tFailover.ok) {
+    assert.equal(tFailover.signature, tx2.signature);
+    assert.equal(tFailover.region, TEST_REGIONS[1]);
+  }
+
+  const sFailover = await jitoGetBundleStatuses([BUNDLE_ID_A], {
+    relay: offlineRelay,
+    regions: TEST_REGIONS,
+    fetchImpl: mockDirectFetch,
+  });
+  assert.equal(sFailover.ok, true);
+
+  const iFailover = await jitoGetInflightBundleStatuses([BUNDLE_ID_A], {
+    relay: throwingRelay,
+    regions: TEST_REGIONS,
+    fetchImpl: mockDirectFetch,
+  });
+  assert.equal(iFailover.ok, true);
+  assert.equal(directCalls.length, 4);
+
+  // 4. Relay parsers reject malformed responses cleanly and sanitize secret UUIDs
+  const secretUuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  assert.equal(parseRelayBundleResponse(null), null);
+  assert.equal(parseRelayBundleResponse({ ok: true, bundleId: "" }), null);
+  assert.equal(parseRelayTxResponse({ ok: true, signature: "" }), null);
+  assert.equal(parseRelayRpcResponse({ ok: true }), null);
+  const redacted = parseRelayBundleResponse(
+    { ok: false, code: -32097, message: `Rate limited for uuid=${secretUuid}` },
+    secretUuid,
+  );
+  assert.ok(redacted && !redacted.ok);
+  assert.equal(redacted.message.includes(secretUuid), false);
+});
+
+test("sendTransaction with { bundleOnly: true } tracks relay-returned bundleId for 0-RPC NVMe getBundleStatuses cross-verification", async () => {
+  const tx = buildSignedV0Tx(8_000);
+  const { deps, rpcLog } = createMockDeps({
+    async jitoSendTransaction(_encodedTx, _encoding, bundleOnly) {
+      assert.equal(bundleOnly, true);
+      return {
+        ok: true,
+        signature: tx.signature,
+        bundleId: BUNDLE_ID_E,
+        region: "amsterdam-relay",
+      };
+    },
+    async jitoGetBundleStatuses() {
+      return {
+        ok: true,
+        region: "amsterdam-relay",
+        result: { context: { slot: 360_500_700 }, value: [] },
+      };
+    },
+    async postStateJson(path, body) {
+      if (path === "/state/statuses" && body === tx.signature) {
+        return {
+          slot: 360_500_710,
+          statuses: [
+            {
+              signature: tx.signature,
+              found: true,
+              slot: 360_500_708,
+              err: null,
+              confirmationStatus: "confirmed",
+            },
+          ],
+        };
+      }
+      return null;
+    },
+  });
+  const dispatcher = createBloodRpcDispatcher(deps);
+
+  const sendRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "sendTransaction",
+    params: [tx.base64, { encoding: "base64", bundleOnly: true }],
+  });
+  assert.equal(sendRes.source, "blood-jito");
+  assert.equal(sendRes.rpcCalls, 0);
+  assert.equal("result" in sendRes.response && sendRes.response.result, tx.signature);
+
+  const statusRes = await dispatcher.dispatchSingle({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "getBundleStatuses",
+    params: [[BUNDLE_ID_E]],
+  });
+  assert.equal(statusRes.source, "blood-state");
+  assert.equal(statusRes.rpcCalls, 0);
+  assert.equal(rpcLog.length, 0);
+  assert.ok("result" in statusRes.response);
+  assert.deepEqual(statusRes.response.result, {
+    context: { slot: 360_500_710 },
+    value: [
+      {
+        bundle_id: BUNDLE_ID_E,
+        transactions: [tx.signature],
+        slot: 360_500_708,
+        confirmation_status: "confirmed",
+        err: { Ok: null },
+      },
+    ],
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. buildRpcCapabilitySummary & Batch Integration
+// ---------------------------------------------------------------------------
+
+test("buildRpcCapabilitySummary advertises all 30 methods including simulateBundle and Jito bundle suite", () => {
   const summary = buildRpcCapabilitySummary();
+  assert.equal(summary.methods.length, 30);
+  assert.equal(BLOOD_RPC_METHODS.length, 30);
   for (const method of [
     "sendBundle",
+    "simulateBundle",
     "getBundleStatuses",
     "getInflightBundleStatuses",
     "getTipAccounts",

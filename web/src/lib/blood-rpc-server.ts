@@ -29,7 +29,7 @@ import { rpc } from "./rpc";
 const NODE_URL = (process.env.NODE_URL ?? "http://127.0.0.1:4790").trim().replace(/\/+$/, "");
 const SEND_KEY = (process.env.SEND_KEY ?? "").trim();
 const JITO_UUID = (process.env.JITO_UUID ?? "").trim();
-const JITO_CALL_OPTS = { uuid: JITO_UUID || undefined };
+const JITO_RELAY_TIMEOUT_MS = 4_000;
 const NODE_BLOCKHASH_TTL_MS = 400;
 const NODE_TIMEOUT_MS = 1_500;
 const NODE_CHECK_TIMEOUT_MS = 1_200;
@@ -46,6 +46,21 @@ function parseJsonSafe(raw: string | null | undefined): unknown {
     return null;
   }
 }
+
+/** Routes Jito JSON-RPC calls through Amsterdam Blood State first (x-send-key attached by postState). */
+async function relayStateJito(
+  path: string,
+  body: string,
+  timeoutMs = JITO_RELAY_TIMEOUT_MS,
+): Promise<unknown> {
+  return parseJsonSafe(await postState(path, body, timeoutMs));
+}
+
+const JITO_CALL_OPTS = {
+  uuid: JITO_UUID || undefined,
+  relay: relayStateJito,
+  timeoutMs: JITO_RELAY_TIMEOUT_MS,
+};
 
 async function fetchNodeJson(path: string, timeoutMs: number): Promise<unknown> {
   try {

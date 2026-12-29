@@ -16,6 +16,7 @@ import {
   BLOOD_SOLANA_CORE_VERSION,
   BLOOD_SSE_ENDPOINT,
   BLOOD_WS_ENDPOINT,
+  BLOOD_WS_SUBSCRIPTIONS,
   type BloodRpcDeps,
   buildRpcCapabilitySummary,
   createBloodRpcDispatcher,
@@ -311,8 +312,28 @@ test("buildRpcCapabilitySummary, CORS headers, source merging, and error sanitiz
     process.env.NEXT_PUBLIC_WS_URL?.trim() || "wss://node.bloodclient.app/ws",
   );
   assert.doesNotMatch(BLOOD_WS_ENDPOINT, /fly\.dev/i);
+  assert.deepEqual(summary.wsSubscriptions, [
+    "slotSubscribe",
+    "blockSubscribe",
+    "signatureSubscribe",
+    "accountSubscribe",
+    "logsSubscribe",
+    "programSubscribe",
+  ]);
+  assert.equal(summary.wsSubscriptions.length, 6);
+  for (const sub of [
+    "slotSubscribe",
+    "blockSubscribe",
+    "signatureSubscribe",
+    "accountSubscribe",
+    "logsSubscribe",
+    "programSubscribe",
+  ]) {
+    assert.ok(summary.wsSubscriptions.includes(sub));
+    assert.ok(BLOOD_WS_SUBSCRIPTIONS.includes(sub));
+  }
   assert.equal(summary.sseEndpoint, BLOOD_SSE_ENDPOINT);
-  assert.equal(summary.methods.length, 29);
+  assert.equal(summary.methods.length, 30);
   for (const required of [
     "getHealth",
     "getVersion",
@@ -335,6 +356,11 @@ test("buildRpcCapabilitySummary, CORS headers, source merging, and error sanitiz
     "getTransaction",
     "getAsset",
     "getAssetsByOwner",
+    "sendBundle",
+    "simulateBundle",
+    "getBundleStatuses",
+    "getInflightBundleStatuses",
+    "getTipAccounts",
     "blood_getPriorityFees",
     "blood_getExplorerOverview",
     "blood_getFundingAncestry",

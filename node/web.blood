@@ -62,7 +62,7 @@ priv const FIRST_CALLER: u64 = 16
 
 /// Maximum HTTP header block size before `\r\n\r\n`, including reverse-proxy headers (`X-Forwarded-*`).
 priv const HEADER_MAX: u64 = 16_384
-/// Maximum body size for open `POST /market/rpc/{accounts,statuses,simulate}` requests (256 KiB).
+/// Maximum body size for open `POST /market/rpc/{accounts,statuses,simulate,simulate-bundle}` requests (256 KiB).
 priv const RPC_POST_MAX: u64 = 262_144
 /// Maximum body size for authenticated `POST /market/rpc/seed` requests (4 MiB, safely under `svm` `LINE_MOST`).
 priv const RPC_SEED_MAX: u64 = 4_194_304
@@ -167,7 +167,7 @@ priv fn rpc_post_route(request: [u8]) -> (RpcRoute, u64, u64) {
     let path = request[5..space]
     let route = path[0..std.bytes.find_byte(path, 0, path.len(), '?')]
     if route.eq(b"/market/rpc/seed") { return (.Seed, 5, space) }
-    if route.eq(b"/market/rpc/accounts") || route.eq(b"/market/rpc/statuses") || route.eq(b"/market/rpc/simulate") {
+    if route.eq(b"/market/rpc/accounts") || route.eq(b"/market/rpc/statuses") || route.eq(b"/market/rpc/simulate") || route.eq(b"/market/rpc/simulate-bundle") {
         return (.Open, 5, space)
     }
     (.None, 5, space)

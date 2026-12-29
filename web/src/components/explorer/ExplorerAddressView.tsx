@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, ArrowUpRight, GitBranch } from "@phosphor-icons/react";
+import { ArrowRight, ArrowUpRight, Broadcast, GitBranch } from "@phosphor-icons/react";
 import Link from "next/link";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -12,11 +12,14 @@ import {
   type ExplorerAddressPosition,
   type ExplorerAddressTrade,
   type ExplorerFundingEdge,
+  type ExplorerNvmeSignature,
+  type ExplorerNvmeToken,
   programLabel,
 } from "@/lib/explorer-read";
 import { count, short, size } from "@/lib/format";
 import { age, amount, dollars } from "@/lib/money";
 import { describeTradeOrigin, maskProofShort, ORIGIN, terminalMeta } from "@/lib/trade-origin";
+import { useWalletTracker } from "@/lib/use-wallet-tracker";
 import {
   CopyHashButton,
   ExplorerEmpty,
@@ -29,7 +32,7 @@ import {
   ExternalSolanaLink,
 } from "./ExplorerParts";
 
-type AddressTab = "trades" | "positions" | "funded" | "account";
+type AddressTab = "trades" | "tokens" | "positions" | "signatures" | "funded" | "account";
 
 const KIND_TITLES: Record<ExplorerAddressData["kind"], string> = {
   wallet: "Wallet",
@@ -39,6 +42,26 @@ const KIND_TITLES: Record<ExplorerAddressData["kind"], string> = {
 };
 
 const HOP_LABELS = ["Direct Funder", "Grandparent", "Ancestor"];
+
+function trimCompactFixed(value: number, maxDecimals: number): string {
+  return Number(value.toFixed(maxDecimals)).toLocaleString("en-US", {
+    maximumFractionDigits: maxDecimals,
+  });
+}
+
+function formatCompactTokenBalance(uiAmount: number, uiAmountString: string): string {
+  if (!Number.isFinite(uiAmount) || uiAmount <= 0) {
+    return uiAmountString && uiAmountString !== "0" ? uiAmountString : "0";
+  }
+  if (uiAmount >= 999.995e12) return `${trimCompactFixed(uiAmount / 1e15, 2)}Q`;
+  if (uiAmount >= 999.995e9) return `${trimCompactFixed(uiAmount / 1e12, 2)}T`;
+  if (uiAmount >= 999.995e6) return `${trimCompactFixed(uiAmount / 1e9, 2)}B`;
+  if (uiAmount >= 999.995e3) return `${trimCompactFixed(uiAmount / 1e6, 2)}M`;
+  if (uiAmount >= 1_000) return trimCompactFixed(uiAmount, 2);
+  if (uiAmount >= 1) return trimCompactFixed(uiAmount, 4);
+  if (uiAmount < 0.000001) return "<0.000001";
+  return Number(uiAmount.toFixed(6)).toString();
+}
 
 function formatSol(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value)) return "-";
@@ -105,15 +128,22 @@ function entityKindLabel(kind: ExplorerAddressData["labelKind"]): string | null 
   }
 }
 
-function sourceLabel(source: ExplorerAddressData["source"]): string {
-  if (source === "blood") return "Zero-RPC Blood SVM";
-  if (source === "blood+rpc") return "Blood SVM + RPC";
+function sourceLabel(data: ExplorerAddressData): string {
+  if (data.rpcCalls === 0) {
+    if (data.dataSource === "mixed") return "0-RPC · Blood SVM + State NVMe";
+    if (data.dataSource === "blood-state") return "0-RPC · Blood State NVMe";
+    return "0-RPC · Blood SVM";
+  }
+  if (data.source === "blood") return "Zero-RPC Blood SVM";
+  if (data.source === "blood+rpc") return "Blood SVM + RPC";
   return "RPC Fallback";
 }
 
 function pickInitialTab(data: ExplorerAddressData): AddressTab {
   if (data.trades.length > 0) return "trades";
+  if ((data.nvmeTokens?.length ?? 0) > 0) return "tokens";
   if (data.positions.length > 0) return "positions";
+  if ((data.nvmeSignatures?.length ?? 0) > 0) return "signatures";
   if (data.fundedChildren.length > 0) return "funded";
   if (data.kind === "program" || data.account || data.rpcTokens.length > 0) return "account";
   return "trades";
@@ -127,6 +157,13 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
   const tabLockedRef = useRef(false);
   const [now, setNow] = useState<number | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const { isTracked, track, untrack } = useWalletTracker();
+  const [trackNotice, setTrackNotice] = useState<string | null>(null);
+  const tracked = isTracked(address);
+
+  useEffect(() => {
+    setTrackNotice(null);
+  }, [address]);
 
   useEffect(() => {
     setNow(Date.now());
@@ -180,6 +217,19 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
   const handleRetry = useCallback(() => {
     setReloadNonce((n) => n + 1);
   }, []);
+
+  const handleToggleTrack = useCallback(() => {
+    setTrackNotice(null);
+    if (tracked) {
+      untrack(address);
+      return;
+    }
+    const suggestedLabel = data?.label ?? data?.mintInfo?.symbol ?? undefined;
+    const result = track(address, suggestedLabel);
+    if (!result.ok && result.reason) {
+      setTrackNotice(result.reason);
+    }
+  }, [tracked, untrack, track, address, data?.label, data?.mintInfo?.symbol]);
 
   const mintMetrics = useMemo<ExplorerMetricItem[]>(() => {
     if (!data?.mintInfo) return [];
@@ -297,19 +347,62 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
       solBalance != null && solPrice != null && solPrice > 0 ? dollars(solBalance * solPrice) : null;
 
     const madeCount = maker?.made ?? 0;
-    const forensicFlags = stats.earlyCount + stats.hiddenSplitCount;
     const launchHeadline =
       madeCount > 0
         ? `${count(madeCount)} launched`
-        : forensicFlags > 0
+        : stats.earlyCount > 0
           ? `${count(stats.earlyCount)} early`
-          : "Clean";
+          : stats.hiddenSplitCount > 0
+            ? `${count(stats.hiddenSplitCount)} split`
+            : "Clean";
     const launchTone =
       stats.hiddenSplitCount > 0
         ? "text-[#fbbf24]"
         : madeCount > 0 || stats.earlyCount > 0
           ? "text-bone"
           : "text-white/55";
+
+    const hasNvmeTokens = Array.isArray(data.nvmeTokens);
+    const nvmeTokenCount = data.nvmeTokens?.length ?? 0;
+    const nvmeValuedUsd = hasNvmeTokens
+      ? data.nvmeTokens!.reduce(
+          (sum, tok) =>
+            tok.valueUsd != null && Number.isFinite(tok.valueUsd) && tok.valueUsd > 0
+              ? sum + tok.valueUsd
+              : sum,
+          0,
+        )
+      : 0;
+    const nvmePartialSuffix = data.nvmeTokensComplete === false ? "+" : "";
+
+    const holdingsMetric: ExplorerMetricItem = hasNvmeTokens
+      ? {
+          label: "NVMe Tokens",
+          value:
+            nvmeValuedUsd > 0
+              ? dollars(nvmeValuedUsd)
+              : `${count(nvmeTokenCount)}${nvmePartialSuffix}`,
+          tone: nvmeTokenCount > 0 || stats.holdingsCount > 0 ? "text-bone" : "text-white/50",
+          sub:
+            nvmeValuedUsd > 0
+              ? `${count(nvmeTokenCount)}${nvmePartialSuffix} ${nvmeTokenCount === 1 ? "token" : "tokens"} · SPL & T22`
+              : stats.holdingsUsd > 0
+                ? `Tracked ${dollars(stats.holdingsUsd)} · SPL & T22`
+                : nvmeTokenCount > 0
+                  ? "SPL & Token-2022 · NVMe index"
+                  : "0 SPL / T22 balances · NVMe",
+        }
+      : {
+          label: "Tracked Holdings",
+          value:
+            stats.holdingsUsd > 0
+              ? dollars(stats.holdingsUsd)
+              : stats.holdingsCount > 0
+                ? "<$0.01"
+                : "$0",
+          tone: stats.holdingsCount > 0 ? "text-bone" : "text-white/50",
+          sub: `${count(stats.holdingsCount)} ${stats.holdingsCount === 1 ? "coin" : "coins"}`,
+        };
 
     return [
       {
@@ -342,12 +435,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
             "Buy $0 / Sell $0"
           ),
       },
-      {
-        label: "Tracked Holdings",
-        value: stats.holdingsUsd > 0 ? dollars(stats.holdingsUsd) : stats.holdingsCount > 0 ? "<$0.01" : "$0",
-        tone: stats.holdingsCount > 0 ? "text-bone" : "text-white/50",
-        sub: `${count(stats.holdingsCount)} ${stats.holdingsCount === 1 ? "coin" : "coins"}`,
-      },
+      holdingsMetric,
       {
         label: "Trades",
         value: count(totalTrades),
@@ -428,11 +516,28 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
     data.terminals.length === 0 &&
     data.maskEvents.length === 0;
 
+  const nvmeTokens = data.nvmeTokens ?? [];
+  const nvmeSignatures = data.nvmeSignatures ?? [];
+  const hasNvmeTokensField = Array.isArray(data.nvmeTokens);
+  const hasNvmeSigsField = Array.isArray(data.nvmeSignatures);
+
   const tabs: { id: AddressTab; label: string; shortLabel?: string; countValue: number | null }[] = isPureMint
-    ? [{ id: "account", label: "Account", countValue: data.rpcTokens.length > 0 ? data.rpcTokens.length : null }]
+    ? [
+        ...(hasNvmeSigsField
+          ? [{ id: "signatures" as const, label: "Signatures", shortLabel: "Sigs", countValue: nvmeSignatures.length }]
+          : []),
+        { id: "account", label: "Account", countValue: data.rpcTokens.length > 0 ? data.rpcTokens.length : null },
+      ]
     : [
         { id: "trades", label: "Trades", countValue: data.trades.length },
+        { id: "tokens", label: "Tokens", countValue: hasNvmeTokensField ? nvmeTokens.length : null },
         { id: "positions", label: "Positions", countValue: data.positions.length },
+        {
+          id: "signatures",
+          label: "Signatures",
+          shortLabel: "Sigs",
+          countValue: hasNvmeSigsField ? nvmeSignatures.length : null,
+        },
         { id: "funded", label: "Funded Wallets", shortLabel: "Funded", countValue: data.fundedChildren.length },
         { id: "account", label: "Account", countValue: data.rpcTokens.length > 0 ? data.rpcTokens.length : null },
       ];
@@ -468,7 +573,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                   </>
                 )}
                 <span className="ml-auto hidden font-mono text-[11.5px] text-white/40 sm:inline">
-                  {sourceLabel(data.source)}
+                  {sourceLabel(data)}
                 </span>
               </div>
 
@@ -484,18 +589,52 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
               )}
 
               <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5">
-                <span
-                  title={address}
-                  className="min-w-0 font-mono text-[13.5px] font-medium text-bone sm:text-[15px]"
-                >
-                  <span className="sm:hidden">{short(address, 10)}</span>
-                  <span className="hidden break-all sm:inline">{address}</span>
-                </span>
+                {data.mintInfo ? (
+                  <span
+                    title={address}
+                    className="min-w-0 font-mono text-[13.5px] font-medium text-bone sm:text-[15px]"
+                  >
+                    <span className="sm:hidden">{short(address, 10)}</span>
+                    <span className="hidden break-all sm:inline">{address}</span>
+                  </span>
+                ) : (
+                  <h1
+                    title={address}
+                    className="min-w-0 font-mono text-[15px] font-semibold tracking-[-0.015em] text-bone sm:text-[17px]"
+                  >
+                    <span className="sm:hidden">{short(address, 10)}</span>
+                    <span className="hidden break-all sm:inline">{address}</span>
+                  </h1>
+                )}
                 <CopyHashButton value={address} />
+                <button
+                  type="button"
+                  onClick={handleToggleTrack}
+                  aria-pressed={tracked}
+                  title={
+                    tracked
+                      ? "Tracking live activity via Blood Geyser WS (click to untrack)"
+                      : "Track live on-chain activity via Blood Geyser WS"
+                  }
+                  className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border px-2.5 text-[12px] font-semibold transition-colors ${
+                    tracked
+                      ? "border-accent/60 bg-[#2b070c] text-accent hover:border-accent hover:text-white"
+                      : "border-white/15 bg-white/[0.03] text-bone hover:border-accent/60 hover:bg-[#2b070c] hover:text-white"
+                  }`}
+                >
+                  <Broadcast size={13} weight="bold" aria-hidden />
+                  <span>{tracked ? "Tracking" : "Track Wallet"}</span>
+                </button>
                 <ExternalSolanaLink kind="address" value={address} className="ml-0.5" />
               </div>
 
-              <p className="mt-1.5 font-mono text-[11px] text-white/40 sm:hidden">{sourceLabel(data.source)}</p>
+              {trackNotice && (
+                <p role="status" className="mt-1.5 text-[12px] text-accent">
+                  {trackNotice}
+                </p>
+              )}
+
+              <p className="mt-1.5 font-mono text-[11px] text-white/40 sm:hidden">{sourceLabel(data)}</p>
             </div>
 
             {showScreenerAction && (
@@ -553,14 +692,39 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
         {!isPureMint && <ExplorerMetricStrip items={telemetryMetrics} />}
 
         {/* SOL Funding Provenance & Terminal Attribution Row (hidden on pure Token Mint pages) */}
-        {!isPureMint && (
-          <div className="grid items-start gap-4 lg:grid-cols-2">
-          {/* Left Card: SOL Funding Ancestry */}
-          <ExplorerSection
-            title="SOL Funding Ancestry"
-            right={<span className="font-mono text-[11.5px] text-white/45">Zero-RPC Blood SVM</span>}
-            bodyClassName="flex flex-col justify-between"
-          >
+        {!isPureMint &&
+          (data.fundingChain.length === 0 &&
+          data.fundedChildren.length === 0 &&
+          data.terminals.length === 0 &&
+          data.maskEvents.length === 0 ? (
+            <section
+              aria-label="Funding and terminal forensics summary"
+              className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1.5 rounded-[12px] border border-white/10 bg-panel px-4 py-2.5 text-[12.5px] text-white/55"
+            >
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span className="inline-flex items-center gap-1.5">
+                  <GitBranch size={13} weight="bold" className="shrink-0 text-white/35" aria-hidden />
+                  <span className="font-medium text-white/75">Funding:</span>
+                  <span>No live SOL funding edge indexed</span>
+                </span>
+                <span aria-hidden className="hidden text-white/25 sm:inline">
+                  ·
+                </span>
+                <span>
+                  <span className="font-medium text-white/75">Terminals:</span> No router fingerprints recorded
+                </span>
+              </div>
+              <span className="font-mono text-[11px] text-white/40">0-RPC Blood SVM</span>
+            </section>
+          ) : (
+            <div className="grid items-stretch gap-4 lg:grid-cols-2">
+              {/* Left Card: SOL Funding Ancestry */}
+              <ExplorerSection
+                title="SOL Funding Ancestry"
+                right={<span className="font-mono text-[11.5px] text-white/45">Zero-RPC Blood SVM</span>}
+                className="flex h-full flex-col"
+                bodyClassName="flex flex-1 flex-col justify-between"
+              >
             <div className="p-4">
               {data.fundingChain.length > 0 ? (
                 <ol className="space-y-0">
@@ -660,6 +824,8 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
           {/* Right Card: Trading Terminals & Anti-Masking Verdict */}
           <ExplorerSection
             title="Trading Terminals & Anti-Masking"
+            className="flex h-full flex-col"
+            bodyClassName="flex-1"
             right={
               totalMaskedTrades > 0 ? (
                 <span className="inline-flex items-center gap-1.5 font-mono text-[12px] font-semibold tabular-nums text-[#fbbf24]">
@@ -780,54 +946,75 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
             </div>
           </ExplorerSection>
         </div>
-        )}
+          ))}
 
         {/* Interactive Tabbed Detail Workbench */}
         <section className="overflow-hidden rounded-[14px] border border-white/10 bg-panel">
-          <div
-            role="tablist"
-            aria-label="Address details"
-            className="flex items-center gap-0.5 overflow-x-auto border-b border-white/10 bg-white/[0.025] px-2.5 pt-1.5 [scrollbar-width:none] sm:gap-1 sm:px-3"
-          >
-            {tabs.map((item) => {
-              const active = effectiveTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => handleSelectTab(item.id)}
-                  className={`relative flex h-9 shrink-0 items-center gap-1 whitespace-nowrap px-2.5 text-[12.5px] font-semibold transition-colors sm:gap-1.5 sm:px-3 sm:text-[13px] ${
-                    active ? "text-bone" : "text-white/60 hover:text-white/90"
-                  }`}
-                >
-                  {item.shortLabel ? (
-                    <>
-                      <span className="sm:hidden">{item.shortLabel}</span>
-                      <span className="hidden sm:inline">{item.label}</span>
-                    </>
-                  ) : (
-                    <span>{item.label}</span>
-                  )}
-                  {item.countValue !== null && (
-                    <span
-                      className={`font-mono text-[11px] font-medium tabular-nums sm:text-[11.5px] ${
-                        active ? "text-accent" : "text-white/50"
-                      }`}
-                    >
-                      {count(item.countValue)}
-                    </span>
-                  )}
-                  {active && <span aria-hidden className="absolute inset-x-2 bottom-0 h-[2px] bg-blood" />}
-                </button>
-              );
-            })}
+          <div className="relative border-b border-white/10 bg-white/[0.025]">
+            <div
+              role="tablist"
+              aria-label="Address details"
+              className="flex items-center gap-0.5 overflow-x-auto px-2.5 pr-9 pt-1.5 [scrollbar-width:none] sm:gap-1 sm:px-3 sm:pr-3"
+            >
+              {tabs.map((item) => {
+                const active = effectiveTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => handleSelectTab(item.id)}
+                    className={`relative flex h-9 shrink-0 items-center gap-1 whitespace-nowrap px-2.5 text-[12.5px] font-semibold transition-colors sm:gap-1.5 sm:px-3 sm:text-[13px] ${
+                      active ? "text-bone" : "text-white/60 hover:text-white/90"
+                    }`}
+                  >
+                    {item.shortLabel ? (
+                      <>
+                        <span className="sm:hidden">{item.shortLabel}</span>
+                        <span className="hidden sm:inline">{item.label}</span>
+                      </>
+                    ) : (
+                      <span>{item.label}</span>
+                    )}
+                    {item.countValue !== null && (
+                      <span
+                        className={`font-mono text-[11px] font-medium tabular-nums sm:text-[11.5px] ${
+                          active ? "text-accent" : "text-white/50"
+                        }`}
+                      >
+                        {count(item.countValue)}
+                      </span>
+                    )}
+                    {active && <span aria-hidden className="absolute inset-x-2 bottom-0 h-[2px] bg-blood" />}
+                  </button>
+                );
+              })}
+            </div>
+            <div
+              aria-hidden
+              className="pointer-events-none absolute inset-y-0 right-0 w-9 bg-gradient-to-l from-panel via-panel/80 to-transparent sm:hidden"
+            />
           </div>
 
           <div role="tabpanel" className="min-w-0">
             {effectiveTab === "trades" && <AddressTradesTable trades={data.trades} now={now} />}
+            {effectiveTab === "tokens" && (
+              <AddressNvmeTokensTable
+                key={address}
+                tokens={nvmeTokens}
+                complete={data.nvmeTokensComplete}
+                loaded={hasNvmeTokensField}
+              />
+            )}
             {effectiveTab === "positions" && <AddressPositionsTable positions={data.positions} />}
+            {effectiveTab === "signatures" && (
+              <AddressNvmeSignaturesTable
+                signatures={nvmeSignatures}
+                loaded={hasNvmeSigsField}
+                now={now}
+              />
+            )}
             {effectiveTab === "funded" && <AddressFundedTable edges={data.fundedChildren} now={now} />}
             {effectiveTab === "account" && <AddressAccountPanel data={data} />}
           </div>
@@ -1236,6 +1423,366 @@ function AddressAccountPanel({ data }: { data: ExplorerAddressData }): React.JSX
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+const NVME_TOKENS_PAGE_SIZE = 25;
+
+function AddressNvmeTokensTable({
+  tokens,
+  complete,
+  loaded,
+}: {
+  tokens: ExplorerNvmeToken[];
+  complete?: boolean;
+  loaded: boolean;
+}): React.JSX.Element {
+  const [query, setQuery] = useState("");
+  const [visibleCount, setVisibleCount] = useState(NVME_TOKENS_PAGE_SIZE);
+  const trimmed = query.trim().toLowerCase();
+
+  const visibleTokens = useMemo(() => {
+    if (!trimmed) return tokens;
+    return tokens.filter(
+      (tok) =>
+        tok.mint.toLowerCase().includes(trimmed) ||
+        (tok.symbol?.toLowerCase().includes(trimmed) ?? false) ||
+        (tok.name?.toLowerCase().includes(trimmed) ?? false),
+    );
+  }, [tokens, trimmed]);
+
+  const renderedTokens = useMemo(
+    () => visibleTokens.slice(0, visibleCount),
+    [visibleTokens, visibleCount],
+  );
+  const remainingCount = Math.max(0, visibleTokens.length - renderedTokens.length);
+
+  if (tokens.length === 0) {
+    return (
+      <ExplorerEmpty
+        title={loaded ? "No SPL or Token-2022 balances" : "NVMe token index unavailable"}
+        detail={
+          !loaded
+            ? "Blood State's NVMe token index did not return balances for this address."
+            : complete === false
+              ? "The NVMe token index is still syncing additional token accounts for this address."
+              : "No non-zero SPL or Token-2022 token accounts are currently held by this address in Blood State's NVMe index."
+        }
+      />
+    );
+  }
+
+  return (
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-white/[0.015] px-4 py-2 text-[12px] text-white/55">
+        <span className="tabular-nums">
+          {trimmed
+            ? `${count(visibleTokens.length)} of ${count(tokens.length)} tokens`
+            : remainingCount > 0
+              ? `Showing ${count(renderedTokens.length)} of ${count(tokens.length)}${complete === false ? "+" : ""} tokens`
+              : `${count(tokens.length)}${complete === false ? "+" : ""} ${tokens.length === 1 ? "token" : "tokens"}`}
+          <span aria-hidden className="mx-1.5 text-white/25">
+            ·
+          </span>
+          <span className="text-white/45">
+            0-RPC Blood State NVMe{complete === false ? " (partial snapshot)" : ""}
+          </span>
+        </span>
+        {tokens.length > 8 && (
+          <input
+            type="search"
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setVisibleCount(NVME_TOKENS_PAGE_SIZE);
+            }}
+            placeholder="Filter symbol or mint…"
+            aria-label="Filter token holdings by symbol or mint"
+            className="h-7 w-full rounded-[6px] border border-white/12 bg-ink/80 px-2.5 text-[12px] text-bone placeholder:text-white/35 focus:border-accent/60 focus:outline-none sm:w-[210px]"
+          />
+        )}
+      </div>
+
+      {visibleTokens.length === 0 ? (
+        <ExplorerEmpty
+          title="No matching tokens"
+          detail={`No SPL or Token-2022 holdings matched "${query.trim()}".`}
+        />
+      ) : (
+        <>
+          {/* Mobile compact stacked rows (zero clipped columns at 390px) */}
+          <ul className="divide-y divide-white/[0.06] sm:hidden">
+            {renderedTokens.map((tok) => {
+              const isT22 = tok.program === "token-2022";
+              const hasUsd = tok.valueUsd != null && Number.isFinite(tok.valueUsd) && tok.valueUsd > 0;
+              const compactBalance = formatCompactTokenBalance(tok.uiAmount, tok.uiAmountString);
+
+              return (
+                <li key={tok.pubkey} className="px-4 py-2.5 transition-colors hover:bg-white/[0.03]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Link
+                        href={`/screener/${tok.mint}`}
+                        title={tok.symbol ? `${tok.symbol} (${tok.mint})` : tok.mint}
+                        className={`truncate transition-colors hover:text-accent hover:underline ${
+                          tok.symbol
+                            ? "text-[13px] font-semibold text-bone"
+                            : "font-mono text-[12.5px] font-medium text-bone"
+                        }`}
+                      >
+                        {tok.symbol ?? short(tok.mint, 6)}
+                      </Link>
+                      <CopyHashButton value={tok.mint} size={12} />
+                      <span
+                        className={`shrink-0 font-mono text-[10.5px] font-semibold ${
+                          isT22 ? "text-[#fbbf24]" : "text-white/45"
+                        }`}
+                      >
+                        {isT22 ? "T22" : "SPL"}
+                      </span>
+                    </div>
+                    <Link
+                      href={`/screener/${tok.mint}`}
+                      className="inline-flex shrink-0 items-center gap-1 text-[12px] font-medium text-accent transition-colors hover:text-white"
+                    >
+                      <span>Chart</span>
+                      <ArrowUpRight size={12} weight="bold" aria-hidden />
+                    </Link>
+                  </div>
+                  <div className="mt-1 flex items-baseline justify-between gap-3 font-mono text-[12px] tabular-nums">
+                    <span
+                      title={`${tok.uiAmountString} (${tok.decimals} decimals)`}
+                      className="truncate text-bone"
+                    >
+                      {compactBalance}
+                    </span>
+                    <span className={hasUsd ? "shrink-0 font-medium text-bone" : "shrink-0 text-white/35"}>
+                      {hasUsd ? dollars(tok.valueUsd!) : "-"}
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+
+          {/* Desktop structured hairline table */}
+          <div className="hidden overflow-x-auto sm:block">
+            <table className="w-full min-w-[640px] border-collapse text-left text-[13px] tabular-nums">
+              <thead>
+                <tr className="border-b border-white/10 bg-white/[0.015] text-[11.5px] font-medium text-white/50">
+                  <th className="px-4 py-2.5 font-medium">Token</th>
+                  <th className="px-3 py-2.5 text-right font-medium">Balance</th>
+                  <th className="px-3 py-2.5 text-right font-medium">Value</th>
+                  <th className="px-3 py-2.5 text-right font-medium">Program</th>
+                  <th className="px-4 py-2.5 text-right font-medium">Screener</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.06]">
+                {renderedTokens.map((tok) => {
+                  const isT22 = tok.program === "token-2022";
+                  const hasUsd = tok.valueUsd != null && Number.isFinite(tok.valueUsd) && tok.valueUsd > 0;
+                  const priceTip =
+                    tok.priceUsd != null && Number.isFinite(tok.priceUsd) && tok.priceUsd > 0
+                      ? `Unit price ${dollars(tok.priceUsd)}`
+                      : undefined;
+                  const compactBalance = formatCompactTokenBalance(tok.uiAmount, tok.uiAmountString);
+
+                  return (
+                    <tr key={tok.pubkey} className="transition-colors hover:bg-white/[0.03]">
+                      <td className="max-w-[260px] px-4 py-2.5">
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          <Link
+                            href={`/screener/${tok.mint}`}
+                            title={tok.symbol ? `${tok.symbol} (${tok.mint})` : tok.mint}
+                            className={`truncate transition-colors hover:text-accent hover:underline ${
+                              tok.symbol
+                                ? "font-semibold text-bone"
+                                : "font-mono text-[12.5px] font-medium text-bone"
+                            }`}
+                          >
+                            {tok.symbol ?? short(tok.mint, 6)}
+                          </Link>
+                          <CopyHashButton value={tok.mint} size={12} />
+                        </div>
+                        {tok.symbol && (
+                          <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] text-white/45">
+                            {tok.name && tok.name !== tok.symbol && (
+                              <span className="truncate">{tok.name}</span>
+                            )}
+                            {tok.name && tok.name !== tok.symbol && (
+                              <span aria-hidden className="text-white/25">
+                                ·
+                              </span>
+                            )}
+                            <Link
+                              href={`/explorer/address/${tok.mint}`}
+                              title={tok.mint}
+                              className="shrink-0 font-mono text-[11px] text-white/45 transition-colors hover:text-white/80 hover:underline"
+                            >
+                              {short(tok.mint, 5)}
+                            </Link>
+                          </div>
+                        )}
+                      </td>
+                      <td
+                        title={`${tok.uiAmountString} (${tok.decimals} decimals)`}
+                        className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12.5px] text-bone"
+                      >
+                        {compactBalance}
+                      </td>
+                      <td
+                        title={priceTip}
+                        className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12.5px]"
+                      >
+                        {hasUsd ? (
+                          <span className="font-medium text-bone">{dollars(tok.valueUsd!)}</span>
+                        ) : (
+                          <span className="text-white/35">-</span>
+                        )}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[11.5px] font-semibold">
+                        <span
+                          title={isT22 ? "Token-2022 Program" : "SPL Token Program"}
+                          className={isT22 ? "text-[#fbbf24]" : "text-white/55"}
+                        >
+                          {isT22 ? "T22" : "SPL"}
+                        </span>
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-2.5 text-right">
+                        <Link
+                          href={`/screener/${tok.mint}`}
+                          className="inline-flex items-center gap-1 text-[12px] font-medium text-accent transition-colors hover:text-white"
+                        >
+                          <span>Chart</span>
+                          <ArrowUpRight size={12} weight="bold" aria-hidden />
+                        </Link>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {remainingCount > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-white/[0.015] px-4 py-2.5 text-[12px]">
+              <button
+                type="button"
+                onClick={() => setVisibleCount((prev) => prev + NVME_TOKENS_PAGE_SIZE)}
+                className="font-mono font-semibold text-accent transition-colors hover:text-white"
+              >
+                Show {Math.min(NVME_TOKENS_PAGE_SIZE, remainingCount)} more ({count(remainingCount)} remaining)
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibleCount(visibleTokens.length)}
+                className="font-mono text-white/55 transition-colors hover:text-white"
+              >
+                Show all {count(visibleTokens.length)}
+              </button>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+function AddressNvmeSignaturesTable({
+  signatures,
+  loaded,
+  now,
+}: {
+  signatures: ExplorerNvmeSignature[];
+  loaded: boolean;
+  now: number | null;
+}): React.JSX.Element {
+  if (signatures.length === 0) {
+    return (
+      <ExplorerEmpty
+        title={loaded ? "No on-chain signatures indexed" : "NVMe signature index unavailable"}
+        detail={
+          loaded
+            ? "Recent transactions involving this address in Blood State's NVMe signature index will appear here."
+            : "Blood State's NVMe signature index did not return transaction history for this address."
+        }
+      />
+    );
+  }
+
+  return (
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-white/[0.015] px-4 py-2 text-[12px] text-white/55">
+        <span className="tabular-nums">
+          {count(signatures.length)} {signatures.length === 1 ? "signature" : "signatures"}
+          <span aria-hidden className="mx-1.5 text-white/25">
+            ·
+          </span>
+          <span className="text-white/45">0-RPC Blood State NVMe</span>
+        </span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[560px] border-collapse text-left text-[13px] tabular-nums">
+          <thead>
+            <tr className="border-b border-white/10 bg-white/[0.015] text-[11.5px] font-medium text-white/50">
+              <th className="px-4 py-2.5 font-medium">Signature</th>
+              <th className="px-3 py-2.5 text-right font-medium">Slot</th>
+              <th className="px-3 py-2.5 text-right font-medium">Age</th>
+              <th className="px-4 py-2.5 text-right font-medium">Status</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-white/[0.06]">
+            {signatures.map((sig) => {
+              const ms = sig.blockTime != null ? sig.blockTime * 1000 : null;
+              return (
+                <tr key={sig.signature} className="transition-colors hover:bg-white/[0.03]">
+                  <td className="px-4 py-2.5">
+                    <div className="flex items-center gap-1.5">
+                      <Link
+                        href={`/explorer/tx/${sig.signature}`}
+                        title={sig.signature}
+                        className="font-mono text-[12.5px] text-bone transition-colors hover:text-accent hover:underline"
+                      >
+                        <span className="sm:hidden">{short(sig.signature, 6)}</span>
+                        <span className="hidden sm:inline">{short(sig.signature, 10)}</span>
+                      </Link>
+                      <CopyHashButton value={sig.signature} size={12} />
+                    </div>
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12px]">
+                    {sig.slot > 0 ? (
+                      <Link
+                        href={`/explorer/block/${sig.slot}`}
+                        className="text-white/70 transition-colors hover:text-white hover:underline"
+                      >
+                        {count(sig.slot)}
+                      </Link>
+                    ) : (
+                      <span className="text-white/35">-</span>
+                    )}
+                  </td>
+                  <td
+                    title={formatUtcTimestamp(ms)}
+                    className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12px] text-white/55"
+                  >
+                    {formatRelativeAge(ms, now)}
+                  </td>
+                  <td className="whitespace-nowrap px-4 py-2.5 text-right font-mono text-[12px] font-semibold">
+                    {sig.ok ? (
+                      <span className="text-up">OK</span>
+                    ) : (
+                      <span title={sig.err ?? "Transaction failed"} className="text-down">
+                        Error
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
