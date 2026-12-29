@@ -22,14 +22,13 @@ export function usePixels(size: number | ((width: number) => number), pace: numb
     let painted = -Infinity;
     let field: Field | null = null;
     let image: ImageData;
-    const loop = (now: number) => {
-      frame = requestAnimationFrame(loop);
-      if (now - painted < (calm.matches ? 1000 : 1000 / pace - 4)) return;
-      painted = now;
+    const render = (now: number, force = false) => {
+      if (!force && now - painted < (calm.matches ? 1000 : 1000 / pace - 4)) return;
       const { size, paint } = latest.current;
       const pixel = typeof size === "number" ? size : size(around.clientWidth);
       const [width, height] = [Math.ceil(around.clientWidth / pixel), Math.ceil(around.clientHeight / pixel)];
       if (!width || !height) return;
+      painted = now;
       if (field?.width !== width || field.height !== height) {
         field = new Field(width, height);
         element.width = width;
@@ -42,12 +41,37 @@ export function usePixels(size: number | ((width: number) => number), pace: numb
       paint(field, now / 1000, pixel);
       field.show(context, image);
     };
+    const loop = (now: number) => {
+      frame = requestAnimationFrame(loop);
+      render(now);
+    };
+    // Paint an immediate first frame so canvases mounted inside expanding drawers/modals never appear blank.
+    render(performance.now(), true);
     const sight = new IntersectionObserver(([entry]) => {
       cancelAnimationFrame(frame);
       if (entry.isIntersecting) frame = requestAnimationFrame(loop);
     });
     sight.observe(around);
+    const resize =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => {
+            render(performance.now(), true);
+          })
+        : null;
+    resize?.observe(around);
+    // Re-kick animation if an ancestor height-clip transition finishes after initial intersection check.
+    const settle = setTimeout(() => {
+      if (frame === 0 && around.clientWidth > 0 && around.clientHeight > 0) {
+        const rect = around.getBoundingClientRect();
+        if (rect.bottom > 0 && rect.top < window.innerHeight) {
+          render(performance.now(), true);
+          frame = requestAnimationFrame(loop);
+        }
+      }
+    }, 280);
     return () => {
+      clearTimeout(settle);
+      resize?.disconnect();
       sight.disconnect();
       cancelAnimationFrame(frame);
     };

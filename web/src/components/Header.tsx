@@ -11,6 +11,7 @@ import { CoinChip } from "./Coin";
 import { Mark } from "./Mark";
 import { OnX } from "./OnX";
 import { Pixels } from "./Pixels";
+import { RpcNavButton } from "./RpcNavButton";
 import { WalletButton } from "./wallet/WalletButton";
 import { Way } from "./Way";
 
@@ -63,25 +64,10 @@ export function Header() {
           <span className={`whitespace-nowrap font-display text-[20px] leading-none sm:text-[21px] ${coin ? "max-sm:text-[17px] max-[21.4rem]:hidden" : "max-[22.9rem]:text-[18px] max-[21rem]:hidden"}`}>Blood Client</span>
         </Way>
 
-        <nav aria-label="Main" className={`flex h-full items-center whitespace-nowrap font-[550] ${coin ? "gap-3 text-[15px] max-xl:hidden xl:gap-3.5 2xl:gap-5 2xl:text-base" : "gap-3 text-[15px] max-lg:hidden xl:gap-4 2xl:gap-5 xl:text-base"}`}>
+        <nav aria-label="Main" className={`flex h-full items-center whitespace-nowrap font-[550] ${coin ? "gap-2.5 text-[15px] max-xl:hidden xl:gap-3 min-[90rem]:gap-4 2xl:gap-5 2xl:text-base" : "gap-2.5 text-[15px] max-lg:hidden xl:gap-4 2xl:gap-5 xl:text-base"}`}>
           {MAIN.map(([href, name]) => {
             const active = here === href;
-            if (href === "/rpc") {
-              return (
-                <Way
-                  key={href}
-                  href={href}
-                  aria-current={active ? "page" : undefined}
-                  className={`inline-flex h-[32px] shrink-0 items-center rounded-[8px] border px-2.5 font-mono text-[13.5px] font-bold tracking-[0.02em] transition-all ${
-                    active
-                      ? "border-[#ffb3b7] bg-blood text-white shadow-[0_0_0_1px_rgba(255,179,183,0.5),0_0_18px_rgba(255,59,71,0.55)]"
-                      : "border-[#ff4d57] bg-[#d3202b]/22 text-white shadow-[0_0_0_1px_rgba(255,77,87,0.35),0_0_14px_rgba(255,59,71,0.32)] hover:border-[#ff8a90] hover:bg-[#d3202b]/38 hover:text-white hover:shadow-[0_0_0_1px_rgba(255,138,144,0.55),0_0_20px_rgba(255,59,71,0.5)]"
-                  }`}
-                >
-                  {name}
-                </Way>
-              );
-            }
+            if (href === "/rpc") return <RpcNavButton key={href} active={active} variant="desktop" />;
             return (
               <Way
                 key={href}
@@ -141,7 +127,16 @@ export function Header() {
         {open === "all" && (
           <motion.nav aria-label="All pages" initial={{ height: 0 }} animate={{ height: "auto" }} exit={{ height: 0 }} transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }} className={`overflow-hidden border-t border-white/10 ${coin ? "xl:hidden" : "lg:hidden"}`}>
             <ul className="mx-auto grid w-full max-w-[1600px] grid-cols-2 gap-x-6 px-3.5 py-4 sm:px-5">
-              {[...TRADE, ...NODE, ...CODE].map((entry) => <li key={entry[0]}><Line entry={entry} here={here} /></li>)}
+              <li className="col-span-2 mb-2">
+                <RpcNavButton active={here === "/rpc"} variant="mobile" />
+              </li>
+              {[...TRADE, ...NODE, ...CODE]
+                .filter(([href]) => href !== "/rpc")
+                .map((entry) => (
+                  <li key={entry[0]}>
+                    <Line entry={entry} here={here} />
+                  </li>
+                ))}
               {ON_X && <li><OnX /></li>}
             </ul>
           </motion.nav>
@@ -155,5 +150,10 @@ export function Header() {
 function Line({ entry: [href, name], here }: { entry: Entry; here: string }) {
   const look = `flex min-h-11 items-center gap-1.5 text-[17px] transition-colors ${here === href ? "text-accent" : "text-white/85 hover:text-white"}`;
   if (leaves(href)) return <a href={href} target="_blank" rel="noreferrer" className={look}>{name} <ArrowUpRight size={16} /></a>;
-  return <Way href={href} className={look}>{name}</Way>;
+  return (
+    <Way href={href} className={look}>
+      {href === "/pulse" && <Pixels art={HEART} className="h-[15px] w-4 animate-throb motion-reduce:animate-none" />}
+      {name}
+    </Way>
+  );
 }
