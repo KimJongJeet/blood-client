@@ -19,6 +19,7 @@ const MAIN: Entry[] = [
   ["/screener", "Screener"],
   ["/pools", "Pools"],
   ["/explorer", "Explorer"],
+  ["/rpc", "RPC"],
   ["/pulse", "Pulse"],
   ["/verify", "Verify"],
   ["/nodes", "Nodes"],
@@ -26,7 +27,7 @@ const MAIN: Entry[] = [
 ];
 const MORE: [string, Entry[]][] = [
   ["Look closer", [["/bank", "Blood bank"], ["/clients", "Blood count"], ["/reach", "Reach"], ["/record", "Signed record"]]],
-  ["Build", [["/rpc", "RPC & API"], ["/roadmap", "Roadmap"], ["/source", "Source"], ["/api/live", "Live feed"], [OURS, "GitHub"], [BLOOD, "Blood language"]]],
+  ["Build", [["/roadmap", "Roadmap"], ["/source", "Source"], ["/api/live", "Live feed"], [OURS, "GitHub"], [BLOOD, "Blood language"]]],
 ];
 /** The square buttons beside the wallet. */
 const TOOL = "grid h-9 shrink-0 place-items-center rounded-[10px] border border-white/15 text-white/85 transition-colors hover:border-accent/60 hover:bg-[#2b070c] hover:text-white";
@@ -62,9 +63,25 @@ export function Header() {
           <span className={`whitespace-nowrap font-display text-[20px] leading-none sm:text-[21px] ${coin ? "max-sm:text-[17px] max-[21.4rem]:hidden" : "max-[22.9rem]:text-[18px] max-[21rem]:hidden"}`}>Blood Client</span>
         </Way>
 
-        <nav aria-label="Main" className={`flex h-full items-center whitespace-nowrap font-[550] ${coin ? "gap-3.5 text-base max-xl:hidden xl:gap-5" : "gap-3 text-[15px] max-lg:hidden xl:gap-5 xl:text-base"}`}>
+        <nav aria-label="Main" className={`flex h-full items-center whitespace-nowrap font-[550] ${coin ? "gap-3 text-[15px] max-xl:hidden xl:gap-3.5 2xl:gap-5 2xl:text-base" : "gap-3 text-[15px] max-lg:hidden xl:gap-4 2xl:gap-5 xl:text-base"}`}>
           {MAIN.map(([href, name]) => {
             const active = here === href;
+            if (href === "/rpc") {
+              return (
+                <Way
+                  key={href}
+                  href={href}
+                  aria-current={active ? "page" : undefined}
+                  className={`inline-flex h-[32px] shrink-0 items-center rounded-[8px] border px-2.5 font-mono text-[13.5px] font-bold tracking-[0.02em] transition-all ${
+                    active
+                      ? "border-[#ffb3b7] bg-blood text-white shadow-[0_0_0_1px_rgba(255,179,183,0.5),0_0_18px_rgba(255,59,71,0.55)]"
+                      : "border-[#ff4d57] bg-[#d3202b]/22 text-white shadow-[0_0_0_1px_rgba(255,77,87,0.35),0_0_14px_rgba(255,59,71,0.32)] hover:border-[#ff8a90] hover:bg-[#d3202b]/38 hover:text-white hover:shadow-[0_0_0_1px_rgba(255,138,144,0.55),0_0_20px_rgba(255,59,71,0.5)]"
+                  }`}
+                >
+                  {name}
+                </Way>
+              );
+            }
             return (
               <Way
                 key={href}
