@@ -694,8 +694,8 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
                             <SpoofMaskMark size={18} animate />
-                            <span className="font-mono text-[11.5px] font-bold uppercase tracking-[0.06em] text-[#fbbf24]">
-                              MASKING CAUGHT
+                            <span className="text-[12.5px] font-semibold tracking-normal text-[#fbbf24]">
+                              Masking caught
                             </span>
                           </div>
                           <span className="shrink-0 font-mono text-[11.5px] font-semibold tabular-nums text-[#fde68a]">

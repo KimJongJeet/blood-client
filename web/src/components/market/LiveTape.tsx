@@ -378,29 +378,31 @@ export function LiveTape({
       data-inspector-rail="left"
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-panel"
     >
-      {/* Compact top filter bar + side/size funnel + SOL/USD amount toggle (36px exact height to align with Chart toolbar) */}
+      {/* Compact top filter bar + masked toggle + side/size funnel + SOL/USD amount toggle (36px exact height to align with Chart toolbar) */}
       <div className="flex h-[36px] shrink-0 items-center justify-between gap-1 border-b border-white/10 px-1.5">
         <div
           role="group"
           aria-label="Filter live trades"
-          className="flex min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
+          className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]"
         >
           {FILTERS.map(([id, label]) => {
             const disabled = id === "mine" && !myWallet;
-            const active = !activeWho && activeFilter === id;
+            const active = !activeWho && !maskedOnly && activeFilter === id;
+            const scopedWhileMasked = !activeWho && maskedOnly && activeFilter === id && id !== "all";
             return (
               <button
                 key={id}
                 type="button"
                 disabled={disabled}
-                aria-pressed={active}
+                aria-pressed={active || scopedWhileMasked}
                 title={disabled ? "Connect wallet to view your trades" : undefined}
                 onClick={() => {
                   setFilter(id);
                   if (activeWho) onWho?.(null);
+                  if (id === "all" && maskedOnly) setMaskedOnly(false);
                 }}
-                className={`relative h-[24px] shrink-0 rounded-[5px] px-1 text-[10.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
-                  active
+                className={`relative h-[24px] shrink-0 whitespace-nowrap rounded-[4px] px-[3px] text-[10.5px] font-semibold tracking-[-0.015em] transition-colors focus-visible:-outline-offset-2 ${
+                  active || scopedWhileMasked
                     ? "bg-white/[0.09] text-white"
                     : disabled
                       ? "cursor-not-allowed text-white/40"
@@ -408,42 +410,44 @@ export function LiveTape({
                 }`}
               >
                 {label}
-                {active && (
-                  <span aria-hidden className="absolute inset-x-1 bottom-0 h-[2px] rounded-full bg-blood" />
+                {(active || scopedWhileMasked) && (
+                  <span aria-hidden className="absolute inset-x-0.5 bottom-0 h-[2px] rounded-full bg-blood" />
                 )}
               </button>
             );
           })}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-[3px]">
           <button
             type="button"
             onClick={() => setMaskedOnly((only) => !only)}
             aria-pressed={maskedOnly}
             aria-label={maskFilterLabel}
             title={maskFilterLabel}
-            className={`group inline-flex h-6 shrink-0 items-center justify-center rounded-[5px] border transition-colors focus-visible:-outline-offset-2 ${
-              maskedCount > 0 ? "gap-1 px-1.5" : "w-6"
+            className={`group inline-flex h-[22px] shrink-0 items-center justify-center rounded-[5px] border transition-colors focus-visible:-outline-offset-2 ${
+              maskedCount > 0 ? "gap-1 px-1" : "w-[22px]"
             } ${
               maskedOnly
-                ? "border-[#fbbf24]/70 bg-[#fbbf24]/15 text-[#fbbf24]"
-                : maskedCount > 0
-                  ? "border-[#fbbf24]/40 bg-[#fbbf24]/[0.07] text-[#fbbf24] hover:border-[#fbbf24]/70"
-                  : "border-white/10 text-white/55 hover:border-white/25 hover:text-white"
+                ? "border-[#fbbf24] bg-[#fbbf24] text-[#09090b]"
+                : "border-white/12 bg-transparent text-white/65 hover:border-[#fbbf24]/45 hover:bg-[#fbbf24]/[0.08] hover:text-[#fde68a]"
             }`}
           >
             <SpoofMaskMark
-              size={14}
+              size={13}
               animate={maskedCount > 0 && !maskedOnly}
               className={
                 maskedCount === 0 && !maskedOnly
-                  ? "opacity-70 transition-opacity group-hover:opacity-100"
+                  ? "opacity-65 transition-opacity group-hover:opacity-100"
                   : undefined
               }
             />
             {maskedCount > 0 && (
-              <span className="text-[11px] font-semibold tabular-nums leading-none text-[#fbbf24]">
+              <span
+                className={`text-[10.5px] font-semibold tabular-nums leading-none ${
+                  maskedOnly ? "text-[#09090b]" : "text-[#fbbf24]"
+                }`}
+              >
                 {maskedCount}
               </span>
             )}
@@ -459,13 +463,13 @@ export function LiveTape({
                 : "Toggle side and size filters"
             }
             title="Filter by side and minimum trade size"
-            className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] border transition-colors focus-visible:-outline-offset-2 ${
+            className={`inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] border transition-colors focus-visible:-outline-offset-2 ${
               hasKindFilter || filterOpen
                 ? "border-accent/60 bg-[#2b070c] text-accent hover:border-accent"
-                : "border-white/15 bg-white/[0.04] text-white/70 hover:border-white/30 hover:text-white"
+                : "border-white/12 bg-white/[0.03] text-white/70 hover:border-white/30 hover:text-white"
             }`}
           >
-            <Funnel size={12} weight="bold" aria-hidden />
+            <Funnel size={11} weight="bold" aria-hidden />
           </button>
 
           <button
@@ -473,12 +477,31 @@ export function LiveTape({
             onClick={() => setUnit((current) => (current === "sol" ? "usd" : "sol"))}
             aria-label={`Showing amounts in ${unit.toUpperCase()}. Switch to ${unit === "sol" ? "USD" : "SOL"}`}
             title={unit === "sol" ? "Showing SOL (click for USD)" : "Showing USD (click for SOL)"}
-            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[5px] border border-white/15 bg-white/[0.04] text-[11px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white focus-visible:-outline-offset-2"
+            className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-[5px] border border-white/12 bg-white/[0.03] text-[10.5px] font-semibold tabular-nums text-white/80 transition-colors hover:border-accent/60 hover:text-white focus-visible:-outline-offset-2"
           >
-            {unit === "sol" ? <SolMark size={12} /> : "$"}
+            {unit === "sol" ? <SolMark size={11} /> : "$"}
           </button>
         </div>
       </div>
+
+      {/* Active masked-only indicator strip so filtered tape never looks mysteriously sparse */}
+      {maskedOnly && !activeWho && (
+        <div className="flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-[#fbbf24]/25 bg-[#fbbf24]/[0.07] px-2 text-[11px]">
+          <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-[#fde68a] tabular-nums">
+            <SpoofMaskMark size={13} />
+            <span className="truncate">
+              Showing {rows?.length ?? 0} masked {(rows?.length ?? 0) === 1 ? "trade" : "trades"}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setMaskedOnly(false)}
+            className="shrink-0 font-semibold text-[#fbbf24] transition-colors hover:text-white"
+          >
+            Clear
+          </button>
+        </div>
+      )}
 
       {/* Compact inline side & minimum size filter drawer */}
       {filterOpen && (

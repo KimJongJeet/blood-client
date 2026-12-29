@@ -370,8 +370,8 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
               <div className="inline-flex items-center gap-2">
                 <SpoofMaskMark size={20} animate />
-                <span className="font-mono text-[12.5px] font-bold uppercase tracking-[0.07em] text-[#fbbf24]">
-                  MASKING CAUGHT
+                <span className="text-[13px] font-semibold tracking-normal text-[#fbbf24]">
+                  Masking caught
                 </span>
               </div>
 

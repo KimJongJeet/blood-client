@@ -609,7 +609,7 @@ export function MaskCaughtGlyph({
   return <SpoofMaskMark size={size} animate={animate} className={className} />;
 }
 
-/** Renders the spoofed decoy terminal's logo dimmed underneath a crisp amber diagonal slash with dark knockout. */
+/** Renders the spoofed decoy terminal's logo cleanly dimmed (never obliterated by a center slash) so traders immediately recognize which terminal was faked. */
 export function SpoofedTerminalMark({
   decoyCode,
   size = 15,
@@ -621,24 +621,11 @@ export function SpoofedTerminalMark({
 }): React.JSX.Element {
   return (
     <span
-      className={`relative inline-flex shrink-0 items-center justify-center ${className}`}
+      className={`relative inline-flex shrink-0 items-center justify-center opacity-75 saturate-75 ${className}`}
       style={{ width: size, height: size }}
       aria-hidden="true"
     >
-      <span className="inline-flex opacity-65">
-        <TerminalGlyph code={decoyCode} size={size} />
-      </span>
-      <svg
-        width={size}
-        height={size}
-        viewBox="0 0 24 24"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        className="pointer-events-none absolute inset-0"
-      >
-        <path d="M3.2 20.8L20.8 3.2" stroke="#09090b" strokeWidth="5.2" strokeLinecap="round" />
-        <path d="M3.2 20.8L20.8 3.2" stroke="#fbbf24" strokeWidth="2.8" strokeLinecap="round" />
-      </svg>
+      <TerminalGlyph code={decoyCode} size={size} />
     </span>
   );
 }
@@ -702,8 +689,8 @@ function OriginPortalTooltip({
         <>
           <div className="flex items-center gap-1.5">
             <SpoofMaskMark size={18} animate />
-            <span className="text-[11px] font-bold tracking-[0.04em] text-[#fbbf24]">
-              MASKING CAUGHT
+            <span className="text-[12px] font-semibold tracking-normal text-[#fbbf24]">
+              Masking caught
             </span>
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] leading-tight">
@@ -720,7 +707,7 @@ function OriginPortalTooltip({
                   →
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <SpoofedTerminalMark decoyCode={desc.masked.code} size={15} />
+                  <TerminalGlyph code={desc.masked.code} size={15} className="opacity-90" />
                   <span className="text-white/55">Faking:</span>
                   <span className="font-semibold text-[#fbbf24]">{desc.masked.name}</span>
                 </span>

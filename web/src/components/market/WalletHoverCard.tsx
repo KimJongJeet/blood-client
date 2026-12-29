@@ -924,7 +924,6 @@ function ActiveWalletCardBody({
 
   const totalTrades = stats.buys + stats.sells;
   const recentTrades = mergedTrades.slice(0, 4);
-  const anyRecentHasOrigin = recentTrades.some((trade) => Boolean(trade.origin || trade.masked));
 
   const handleFilterWallet = () => {
     onPickWallet(address);
@@ -1033,25 +1032,23 @@ function ActiveWalletCardBody({
                       trade.buy ? "bg-up" : "bg-down"
                     }`}
                   />
-                  <span className={`inline-flex min-w-0 items-center gap-1 truncate font-semibold ${tone}`}>
+                  <span className={`inline-flex min-w-0 items-center gap-1.5 truncate font-semibold ${tone}`}>
                     <span className="sr-only">{trade.buy ? "Buy" : "Sell"} </span>
-                    {anyRecentHasOrigin && (
-                      <span className="inline-flex w-[34px] shrink-0 items-center">
-                        <TerminalOriginMark
-                          origin={trade.origin}
-                          masked={trade.masked}
-                          maskKind={trade.maskKind}
-                          size={13}
-                          showSpoofGlyph={Boolean(trade.masked)}
-                          disableTooltip
-                        />
-                      </span>
+                    {Boolean(trade.origin || trade.masked) && (
+                      <TerminalOriginMark
+                        origin={trade.origin}
+                        masked={trade.masked}
+                        maskKind={trade.maskKind}
+                        size={13}
+                        showSpoofGlyph={Boolean(trade.masked)}
+                        disableTooltip
+                      />
                     )}
                     {unit === "sol" && tradeSol !== null ? (
-                      <>
+                      <span className="inline-flex items-center gap-0.5">
                         <SolMark size={9.5} monochrome className="opacity-60" />
                         <SolAmount value={tradeSol} />
-                      </>
+                      </span>
                     ) : (
                       dollars(trade.usd)
                     )}
@@ -1082,13 +1079,13 @@ function ActiveWalletCardBody({
 
       {/* Section 5: Compact Action Footer */}
       <div className="flex items-center justify-between gap-2 border-t border-white/10 bg-[#131316] px-2.5 py-1.5">
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={handleFilterWallet}
             title="Filter trades by this wallet"
             aria-label="Filter trades by this wallet"
-            className="grid size-7 place-items-center rounded-[6px] text-white/60 transition-colors hover:bg-[#2b070c] hover:text-white"
+            className="grid size-7 place-items-center rounded-[6px] border border-white/10 bg-white/[0.03] text-white/75 transition-colors hover:border-accent/50 hover:bg-[#2b070c] hover:text-white"
           >
             <Funnel size={14} weight="bold" />
           </button>
@@ -1097,7 +1094,7 @@ function ActiveWalletCardBody({
             onClick={handleOpenClusters}
             title="Inspect in Cluster Map"
             aria-label="Inspect in Cluster Map"
-            className="grid size-7 place-items-center rounded-[6px] text-white/60 transition-colors hover:bg-[#2b070c] hover:text-white"
+            className="grid size-7 place-items-center rounded-[6px] border border-white/10 bg-white/[0.03] text-white/75 transition-colors hover:border-accent/50 hover:bg-[#2b070c] hover:text-white"
           >
             <Graph size={14} weight="bold" />
           </button>
@@ -1107,7 +1104,7 @@ function ActiveWalletCardBody({
             rel="noreferrer nofollow"
             title="Open in Blood Explorer"
             aria-label="Open in Blood Explorer"
-            className="grid size-7 place-items-center rounded-[6px] text-white/60 transition-colors hover:bg-[#2b070c] hover:text-white"
+            className="grid size-7 place-items-center rounded-[6px] border border-white/10 bg-white/[0.03] text-white/75 transition-colors hover:border-accent/50 hover:bg-[#2b070c] hover:text-white"
           >
             <Compass size={14} weight="bold" />
           </a>
@@ -1216,8 +1213,8 @@ function ForensicsDossier({
           >
             <div className="flex items-center gap-1.5">
               <SpoofMaskMark size={17} animate />
-              <span className="text-[11px] font-bold tracking-[0.04em] text-[#fbbf24]">
-                MASKING CAUGHT
+              <span className="text-[11.5px] font-semibold tracking-normal text-[#fbbf24]">
+                Masking caught
               </span>
               {evt.count > 1 && (
                 <span className="ml-auto shrink-0 tabular-nums text-[10.5px] font-semibold text-[#fbbf24]/85">
@@ -1244,9 +1241,9 @@ function ForensicsDossier({
           </div>
         ))}
 
-      {/* Verified Executing Trading Terminal(s) — crisp scannable execution strip */}
+      {/* Verified Executing Trading Terminal(s) — slim single-line execution strip */}
       {hasTerminals && !hasMasking && (
-        <div className="flex items-center justify-between gap-2 rounded-[7px] border border-white/10 bg-white/[0.03] px-2.5 py-1.5">
+        <div className="flex items-center justify-between gap-2 rounded-[6px] border border-white/[0.08] bg-white/[0.025] px-2 py-1">
           <span className="shrink-0 text-[10.5px] font-medium text-white/55">Terminal</span>
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-1">
             {terminalSummary.terminals.slice(0, 3).map(({ terminal, count }) => (

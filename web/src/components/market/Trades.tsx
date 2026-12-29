@@ -112,15 +112,17 @@ export function Kinds({
         }
         className={`inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-[6px] border px-2 text-[11.5px] font-semibold transition-colors focus-visible:-outline-offset-2 ${
           maskedActive
-            ? "border-[#fbbf24]/70 bg-[#fbbf24]/15 text-[#fbbf24]"
-            : hasMaskedHits
-              ? "border-[#fbbf24]/40 bg-[#fbbf24]/[0.07] text-[#fbbf24] hover:border-[#fbbf24]/70"
-              : "border-white/10 bg-white/[0.04] text-white/65 hover:border-white/25 hover:text-white"
+            ? "border-[#fbbf24] bg-[#fbbf24] text-[#09090b]"
+            : "border-white/12 bg-transparent text-white/65 hover:border-[#fbbf24]/45 hover:bg-[#fbbf24]/[0.08] hover:text-[#fde68a]"
         }`}
       >
         <SpoofMaskMark size={14} animate={hasMaskedHits && !maskedActive} />
         <span>Masked</span>
-        {hasMaskedHits && <span className="tabular-nums text-[#fbbf24]">{maskedCount}</span>}
+        {hasMaskedHits && (
+          <span className={`tabular-nums ${maskedActive ? "text-[#09090b]" : "text-[#fbbf24]"}`}>
+            {maskedCount}
+          </span>
+        )}
       </button>
     </div>
   );

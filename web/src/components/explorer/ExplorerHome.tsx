@@ -285,16 +285,17 @@ export function ExplorerHome() {
                 }`}
               >
                 <span>Swaps &amp; Spoofs</span>
-                {spoofCount > 0 ? (
-                  <span className="ml-1.5 inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#fbbf24] tabular-nums">
-                    <SpoofMaskMark size={13} />
-                    <span>{spoofCount}</span>
-                  </span>
-                ) : swapTxs.length > 0 ? (
+                {swapTxs.length > 0 && (
                   <span className="ml-1.5 font-mono text-[11px] text-white/55 tabular-nums">
                     {swapTxs.length}
                   </span>
-                ) : null}
+                )}
+                {spoofCount > 0 && (
+                  <span className="ml-1.5 inline-flex items-center gap-0.5 font-mono text-[11px] font-semibold text-[#fbbf24] tabular-nums">
+                    <SpoofMaskMark size={12} />
+                    <span>{spoofCount}</span>
+                  </span>
+                )}
               </button>
               <button
                 type="button"
