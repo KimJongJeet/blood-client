@@ -57,5 +57,9 @@ export function turns(past: Past[]): Turn[] {
   return found;
 }
 
-/** Where anybody can look a block, a node or a transaction up without us. */
-export const elsewhere = (kind: "block" | "address" | "tx", name: string | number) => `https://explorer.solana.com/${kind}/${name}`;
+/** Link to Blood Client's own zero-RPC-first explorer for a block, address, or transaction. */
+export const elsewhere = (kind: "block" | "address" | "tx", name: string | number) => `/explorer/${kind}/${name}`;
+
+/** External Solana Foundation explorer fallback URL for cross-checking inside Blood Explorer. */
+export const externalExplorer = (kind: "block" | "address" | "tx", name: string | number) =>
+  `https://explorer.solana.com/${kind}/${name}`;

@@ -1,6 +1,7 @@
 "use client";
 
 import { ArrowUpRight, CaretRight, CheckCircle, WarningCircle } from "@phosphor-icons/react";
+import { elsewhere } from "@/lib/block";
 import type {
   ClusterKind,
   CreatorFunderSummary,
@@ -689,9 +690,10 @@ export function Safety({
             </button>
           )}
           <a
-            href={`https://explorer.solana.com/address/${mint}`}
+            href={elsewhere("address", mint)}
             target="_blank"
             rel="noreferrer nofollow"
+            title="Open in Blood Explorer"
             className="flex h-8 items-center gap-1 whitespace-nowrap rounded-[8px] px-2 text-[12.5px] text-white/65 transition-colors hover:bg-white/10 hover:text-white"
           >
             On-chain <ArrowUpRight size={14} weight="bold" />

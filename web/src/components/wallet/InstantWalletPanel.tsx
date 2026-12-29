@@ -676,6 +676,8 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
               href={elsewhere("address", instantAddress)}
               target="_blank"
               rel="noreferrer"
+              title="Open in Blood Explorer"
+              aria-label="Open instant wallet in Blood Explorer"
               className="inline-flex items-center gap-1 text-[13px] font-medium text-white/65 transition-colors hover:text-white"
             >
               Explorer <ArrowUpRight size={14} weight="bold" />
@@ -870,6 +872,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                       href={elsewhere("tx", depositStage.journey.signature)}
                       target="_blank"
                       rel="noreferrer"
+                      title="Open transaction in Blood Explorer"
                       className="inline-flex items-center gap-1 text-white/80 transition-colors hover:text-white"
                     >
                       See tx <ArrowUpRight size={14} weight="bold" />
@@ -1078,6 +1081,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                     href={elsewhere("tx", withdrawStage.journey.signature)}
                     target="_blank"
                     rel="noreferrer"
+                    title="Open transaction in Blood Explorer"
                     className="inline-flex items-center gap-1 text-white/80 transition-colors hover:text-white"
                   >
                     See tx <ArrowUpRight size={14} weight="bold" />

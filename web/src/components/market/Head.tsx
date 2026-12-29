@@ -345,7 +345,7 @@ export function Head({
                   icon={MagnifyingGlass}
                   label="Search CA on X"
                 />
-                <SocialLink href={elsewhere("address", mint)} icon={Compass} label="Solana Explorer" />
+                <SocialLink href={elsewhere("address", mint)} icon={Compass} label="Blood Explorer" />
               </div>
             </div>
           </div>

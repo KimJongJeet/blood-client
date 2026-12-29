@@ -128,9 +128,13 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     if l.market.since == 0 { l.market.since = l.market.now }
     if gap { l.gap() }
     l.bank.enter(slot, made_ms / 1000, l.before)
-    for _ in 0..r.u32_le()? {
+    let tx_count = r.u32_le()?
+    let ran_before = l.count.ran
+    let passed_before = l.count.passed
+    let acc = ExpBlockAcc { births: 0, swaps: 0, fundings: 0, masked_count: 0 }
+    for _ in 0..tx_count.to_u64() {
         let size = r.u16_le()?.to_u64()
-        l.step(r.take(size)?)
+        l.step(r.take(size)?, mut acc)
     }
     l.before = last
     l.open_letters(slot)
@@ -138,6 +142,21 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     l.count.blocks += 1
     l.count.last_ns = std.perf.now_ns() - start
     l.count.all_ns += l.count.last_ns
+    l.market.explorer.record_block(ExpBlock {
+        slot,
+        parent,
+        at: l.market.now,
+        late_ms: l.count.late_ms,
+        tx_count,
+        ran: (l.count.ran - ran_before).to_u32(),
+        passed: (l.count.passed - passed_before).to_u32(),
+        exec_us: (l.count.last_ns / 1000).to_u32(),
+        births: acc.births,
+        swaps: acc.swaps,
+        fundings: acc.fundings,
+        masked_count: acc.masked_count,
+        hash: last,
+    })
     .Some(())
 }
 
@@ -178,7 +197,7 @@ priv fn Live.cares_venue(l: Live, one: Key) -> bool {
 }
 
 /// A transaction. Most have nothing to do with coins.
-priv fn Live.step(mut l: Live, raw: [u8]) {
+priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc) {
     l.count.seen += 1
     let .Some(t) = read_transaction(raw) else { return }
     if t.keys.len() == 0 { return }
@@ -198,7 +217,10 @@ priv fn Live.step(mut l: Live, raw: [u8]) {
     }
     if blind { l.count.dark += 1 }
     let key_cap = if blind { t.own } else { keys.len() }
+    let fund_len_before = l.market.funders.ring.len()
+    let fund_cur_before = l.market.funders.cursor
     l.market.hear_funders(l.bank.store, t, raw, keys, writes, key_cap)
+    l.market.exp_record_step_funding(t, raw, keys, fund_len_before, fund_cur_before, mut acc)
     let want_coin = false
     let want_venue = false
     if l.doubts.ready {
@@ -229,10 +251,13 @@ priv fn Live.step(mut l: Live, raw: [u8]) {
     }
     l.count.passed += 1
     if o.doubt { l.count.doubted += 1 }
+    let made_before = l.market.made
+    let trades_before = l.market.trades
     l.market.births(l.bank.store, o.events)
     l.market.hold(o.holdings)
     l.market.hear_origin(l.bank.store, o.events, seal, o.origin)
     if want_venue { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
+    l.market.exp_record_step_tx(t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
 }
 
 /// Hands the clerk the next question, and takes what he brings.

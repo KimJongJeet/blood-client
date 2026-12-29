@@ -148,6 +148,7 @@ pub fn Market.restore(bytes: [u8], secret: std.crypto.SipKey) -> Option<Market> 
     .Some(Market {
         coins: move coins, index: move index, spots: move spots, makers: move makers, secret,
         slot, now, sol, sol_at, since, made, trades, quotes: move quotes, venues: move venues, funders: move funders,
+        explorer: Explorer.new(secret),
     })
 }
 

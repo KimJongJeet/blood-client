@@ -12,6 +12,7 @@
 <p align="center">
   <a href="https://bloodclient.app">Site</a> &nbsp;&nbsp;
   <a href="https://screener.bloodclient.app">Screener</a> &nbsp;&nbsp;
+  <a href="https://bloodclient.app/explorer">Explorer</a> &nbsp;&nbsp;
   <a href="https://bloodclient.app/replay">Replay</a> &nbsp;&nbsp;
   <a href="https://bloodclient.app/docs">Docs</a> &nbsp;&nbsp;
   <a href="https://bloodclient.app/roadmap">Roadmap</a>
@@ -65,8 +66,8 @@ If the network goes on without a block, the node takes it back. [How the node wo
 |---|---|
 | [`node/`](node) | The client: gossip, repair, block verification, leader courier and pipe, written in Blood with no dependencies |
 | [`svm/`](svm) | The sBPF virtual machine, Solana transaction runtime and live price engine, written in Blood |
-| [`amm/`](amm) | A swap program for Solana, 693 lines of Blood, on mainnet at [`PLafnwrJ…ioFqm`](https://explorer.solana.com/address/PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm) |
-| [`web/`](web) | The site and the screener, Next.js |
+| [`amm/`](amm) | A swap program for Solana, 693 lines of Blood, on mainnet at [`PLafnwrJ…ioFqm`](https://bloodclient.app/explorer/address/PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm) |
+| [`web/`](web) | The site, the screener, and Blood Explorer, Next.js |
 
 GitHub cannot count Blood yet, so its language bar only shows the site and the scripts.
 
@@ -119,10 +120,10 @@ Blood cannot build programs for Solana. So [`amm/build.mjs`](amm/build.mjs) take
 
 ## What it can't do yet
 
-- It runs pump.fun, PumpSwap, Raydium (AMM v4, CPMM) and Meteora (DAMM v2) transactions in Blood (`svm/`, piped from the node) for live prices, volume, trades, holders, pools, creator stats and candles, plus Pyth SOL/USD prices from the blocks, and persists tracked coins and pools atomically across restarts when `MARKET_STATE` is set (`svm/save.blood`, live at [bloodclient.app/replay](https://bloodclient.app/replay)). It does not replay the whole chain yet, so it cannot verify the leader schedule, vote certificates or bank hash.
+- It runs pump.fun, PumpSwap, Raydium (AMM v4, CPMM) and Meteora (DAMM v2) transactions in Blood (`svm/`, piped from the node) for live prices, volume, trades, holders, pools, creator stats, candles, and zero-RPC-first [Blood Explorer](https://bloodclient.app/explorer) views (`svm/explorer.blood` — recent blocks, transactions, 3-hop SOL funding trails, Mother Wallet downstream funded children, terminal attribution & anti-masking spoofs, and wallet/mint lookups), plus Pyth SOL/USD prices from the blocks, and persists tracked coins and pools atomically across restarts when `MARKET_STATE` is set (`svm/save.blood`, live at [bloodclient.app/replay](https://bloodclient.app/replay)). It does not replay the whole chain yet, so it cannot verify the leader schedule, vote certificates or bank hash.
 - Accounts that predate the node's startup (programs, lookup tables, older coins and pools) are fetched from an RPC by `svm/clerk.blood`.
 - Token names, descriptions, images and social links resolve from our Blood node and on-chain Token-2022/Metaplex metadata via `/api/about/[mint]` (using allow-listed public IPFS/Arweave gateways), token safety and holder forensics (Block-0 and delayed bundlers, hidden transfer splits, live 1-hop/2-hop SOL funding ancestry from Blood SVM's 400k block funder ring, shared-funder clusters, bridge/CEX/mixer funding tags, SPL/Token-2022 mint/freeze authorities and extensions, holder concentration and curve/LP burn) run zero-RPC-first from Blood SVM via `/api/safety/[mint]` with an interactive `Clusters` map on every coin page, and multi-DEX pools and creator history check our Blood node first. Older coins predating tracked history or pools not yet replayed in `svm/` still fall back to RPC / public market data where needed.
-- The site still asks an RPC for wallet balances, for swap pool/curve quotes, for older untracked coins' safety/creator history fallbacks, and for whether a swap went through. The RPC also sends a swap itself if our node does not answer, or has not read it in a block after four seconds.
+- The site still asks an RPC for wallet balances, for swap pool/curve quotes, for older explorer slots/accounts and parsed tx instruction/log enrichment outside Blood SVM RAM, for older untracked coins' safety/creator history fallbacks, and for whether a swap went through. The RPC also sends a swap itself if our node does not answer, or has not read it in a block after four seconds.
 - A swap goes to whoever gives the most: a pool of this AMM, pump.fun (curve and PumpSwap), Raydium (AMM v4, CPMM, CLMM and LaunchLab curves) or Meteora (DAMM v2, DLMM and DBC curves), routing directly or in two hops through SOL or USDC (atomic in one transaction when it fits within 1,232 bytes and 1.4M compute units, or two sequential swaps otherwise). It does not split a single swap across multiple pools in parallel yet.
 - Nobody outside has audited the AMM, and its deploy key can still change it. Blood itself is pre-alpha.
 

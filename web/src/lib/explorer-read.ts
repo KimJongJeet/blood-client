@@ -1,0 +1,1916 @@
+// Pure Blood Explorer query classifier, program registry, and zero-RPC / RPC data parsers.
+// Kept free of `server-only` and `@solana/web3.js` so Node unit tests import it directly.
+
+import { clientName } from "./clients.ts";
+import { KNOWN_FUNDERS, type FunderKind, type NodeSafety } from "./forensics-read.ts";
+import { plain, short } from "./format.ts";
+import { MASK_KIND, ORIGIN, toMaskKindCode, toOriginCode } from "./trade-origin.ts";
+
+export type { FunderKind, NodeSafety };
+
+export type ExplorerQueryKind = "slot" | "tx" | "address" | "search";
+
+const SLOT_RE = /^\d{1,12}$/;
+const TX_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{80,90}$/;
+const ADDRESS_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const SYSTEM_PROGRAM = "11111111111111111111111111111111";
+const WSOL_MINT = "So11111111111111111111111111111111111111112";
+const COMPUTE_BUDGET_PROGRAM = "ComputeBudget111111111111111111111111111111";
+const ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const MEMO_V1_PROGRAM = "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo";
+const MEMO_V2_PROGRAM = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+const TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
+const LAMPORTS_PER_SOL = 1_000_000_000;
+const FUNDING_MIN_SOL = 0.001;
+const MAX_AMOUNT = 1e24;
+const MAX_USD = 1e15;
+
+const PROGRAM_LABELS: ReadonlyMap<string, string> = new Map<string, string>([
+  // Native & core Solana programs
+  [SYSTEM_PROGRAM, "System Program"],
+  [TOKEN_PROGRAM, "SPL Token"],
+  [TOKEN_2022_PROGRAM, "Token-2022"],
+  [ATA_PROGRAM, "Associated Token"],
+  [COMPUTE_BUDGET_PROGRAM, "Compute Budget"],
+  [MEMO_V1_PROGRAM, "Memo v1"],
+  [MEMO_V2_PROGRAM, "Memo v2"],
+  ["metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s", "Metaplex Metadata"],
+  ["AddressLookupTab1e1111111111111111111111111", "Address Lookup Table"],
+  ["Vote111111111111111111111111111111111111111", "Vote Program"],
+  ["Stake11111111111111111111111111111111111111", "Stake Program"],
+  ["Ed25519SigVerify111111111111111111111111111", "Ed25519"],
+  ["KeccakSecp256k11111111111111111111111111111", "Secp256k1"],
+  ["Secp256r1SigVerify1111111111111111111111111", "Secp256r1"],
+  ["BPFLoaderUpgradeab1e11111111111111111111111", "BPF Upgradeable Loader"],
+  ["BPFLoader2111111111111111111111111111111111", "BPF Loader v2"],
+  ["BPFLoader1111111111111111111111111111111111", "BPF Loader v1"],
+  ["LoaderV411111111111111111111111111111111111", "Loader v4"],
+  ["NativeLoader1111111111111111111111111111111", "Native Loader"],
+  ["Config1111111111111111111111111111111111111", "Config Program"],
+
+  // Launchpads, AMMs, and DEX venues
+  [PUMP_PROGRAM, "pump.fun"],
+  ["pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA", "PumpSwap"],
+  ["pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ", "pump.fun Fees"],
+  ["MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e", "pump.fun Mayhem"],
+  ["PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm", "Blood AMM"],
+  ["675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8", "Raydium AMM v4"],
+  ["5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h", "Raydium Stable"],
+  ["CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", "Raydium CPMM"],
+  ["CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK", "Raydium CLMM"],
+  ["routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS", "Raydium Route"],
+  ["LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj", "Raydium LaunchLab"],
+  ["cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG", "Meteora DAMM v2"],
+  ["LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo", "Meteora DLMM"],
+  ["Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB", "Meteora Pools"],
+  ["dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN", "Meteora DBC"],
+  ["whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc", "Orca Whirlpool"],
+  ["PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY", "Phoenix"],
+  ["opnb2LAfJYbRMAHHvqjCwQxanZn7ReEHp1k81EohpZb", "OpenBook v2"],
+  ["MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG", "Moonshot"],
+  ["boop8hVGQGqehUK2iVEMEnMrL5RbjywRzHKBmBE7ry4", "Boop"],
+
+  // Trading terminals, routers, aggregators, and guards
+  ["FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9", "Axiom"],
+  ["VAULTkV5rgY9WqZtvaMHvctrKMwQw8bCfSJF4nga2D4", "Axiom Vault"],
+  ["BSfD6SHZigAfDWSjzD5Q41jw8LmKwtmjskPH9XW1mrRW", "Photon"],
+  ["b1oomGGqPKGD6errbyfbVMBuzSC8WtAAYo8MwNafWW1", "Bloom"],
+  ["term9YPb9mzAsABaqN71A4xdbxHmpBNZavpBiQKZzN3", "Padre"],
+  ["9Fox6i7oT8p4qHn76Qj3dks8RRMGsXQyfMSBScA5yVyX", "Padre"],
+  ["MaestroAAe9ge5HTc64VbBQZ6fP77pwvrhM8i1XWSAx", "Maestro"],
+  ["NoVA1TmDUqksaj2hB1nayFkPysjJbFiU76dT4qPw2wm", "Nova"],
+  ["BANANAjs7FJiPQqJTGFzkZJndT9o7UmKiYYGaJz6frGu", "Banana Gun"],
+  ["6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma", "OKX DEX"],
+  ["HV1KXxWFaSeriyFvXyx48FqG9BoFbfinB8njCJonqP7K", "OKX Router"],
+  ["DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH", "DFlow"],
+  ["L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95", "Lighthouse"],
+  ["JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4", "Aggregator v6"],
+  ["JUP4Fb2cqiRUcaTHdrPC8h2gNsA2ETXiPDD33WcGuJB", "Aggregator v4"],
+  ["DCA265Vj8a9CEuX1eb1LWRnDT7uK6q1xMipnNyatn23M", "DCA Program"],
+  ["jupoNjAxXgZ4rjzxzPMP4oxduvQsQtZzyknqvzYNrNu", "Limit Order v1"],
+  ["j1o2qRpjcyUwEvwtcfhEQefh773ZgjxcVRry7LDqg5X", "Limit Order v2"],
+]);
+
+const DEX_AND_ROUTER_PROGRAMS = new Set<string>([
+  PUMP_PROGRAM,
+  "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm",
+  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+  "5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h",
+  "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
+  "routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS",
+  "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj",
+  "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG",
+  "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+  "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB",
+  "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN",
+  "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+  "PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY",
+  "opnb2LAfJYbRMAHHvqjCwQxanZn7ReEHp1k81EohpZb",
+  "MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG",
+  "boop8hVGQGqehUK2iVEMEnMrL5RbjywRzHKBmBE7ry4",
+  "FLASHX8DrLbgeR8FcfNV1F5krxYcYMUdBkrP1EPBtxB9",
+  "BSfD6SHZigAfDWSjzD5Q41jw8LmKwtmjskPH9XW1mrRW",
+  "b1oomGGqPKGD6errbyfbVMBuzSC8WtAAYo8MwNafWW1",
+  "term9YPb9mzAsABaqN71A4xdbxHmpBNZavpBiQKZzN3",
+  "9Fox6i7oT8p4qHn76Qj3dks8RRMGsXQyfMSBScA5yVyX",
+  "MaestroAAe9ge5HTc64VbBQZ6fP77pwvrhM8i1XWSAx",
+  "NoVA1TmDUqksaj2hB1nayFkPysjJbFiU76dT4qPw2wm",
+  "BANANAjs7FJiPQqJTGFzkZJndT9o7UmKiYYGaJz6frGu",
+  "6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma",
+  "HV1KXxWFaSeriyFvXyx48FqG9BoFbfinB8njCJonqP7K",
+  "DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH",
+  "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+  "JUP4Fb2cqiRUcaTHdrPC8h2gNsA2ETXiPDD33WcGuJB",
+]);
+
+const BOILERPLATE_PROGRAMS = new Set<string>([
+  COMPUTE_BUDGET_PROGRAM,
+  ATA_PROGRAM,
+  MEMO_V1_PROGRAM,
+  MEMO_V2_PROGRAM,
+  "L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95",
+]);
+
+export interface ExplorerBlockRow {
+  slot: number;
+  parent: number | null;
+  at: number | null;
+  lateMs: number | null;
+  txCount: number | null;
+  ran: number | null;
+  passed: number | null;
+  execUs: number | null;
+  births: number;
+  swaps: number;
+  fundings: number;
+  maskedCount: number;
+  hash: string | null;
+  leader: string | null;
+  leaderName: string | null;
+  shreds: number | null;
+  signatures: number | null;
+  source: "blood" | "rpc";
+}
+
+export interface ExplorerTxSummary {
+  sig: string;
+  slot: number | null;
+  at: number | null;
+  ok: boolean;
+  kind: "buy" | "sell" | "create" | "funding" | "transfer" | "other";
+  signer: string | null;
+  mint: string | null;
+  symbol: string | null;
+  sol: number | null;
+  usd: number | null;
+  origin: number;
+  masked: number;
+  maskKind: number;
+  units: number | null;
+  fee: number | null;
+}
+
+export interface ExplorerFundingEdge {
+  wallet: string;
+  funder: string;
+  funderLabel: string | null;
+  funderKind: FunderKind | null;
+  sol: number;
+  at: number | null;
+  slot: number | null;
+}
+
+export interface ExplorerOverviewData {
+  at: number;
+  solPrice: number | null;
+  slot: number;
+  passedBlocks: number;
+  missedBlocks: number;
+  nodes: number;
+  svmReady: boolean;
+  svmCoins: number;
+  svmTrades: number;
+  svmFunders: number;
+  svmMeanUs: number;
+  blocks: ExplorerBlockRow[];
+  txs: ExplorerTxSummary[];
+  fundings: ExplorerFundingEdge[];
+}
+
+export interface ExplorerBlockDetailData {
+  block: ExplorerBlockRow;
+  txs: ExplorerTxSummary[];
+}
+
+export interface ExplorerBalanceDelta {
+  account: string;
+  before: number;
+  after: number;
+  delta: number;
+  mint?: string;
+  symbol?: string | null;
+  owner?: string | null;
+}
+
+export interface ExplorerInstructionSummary {
+  program: string;
+  programName: string | null;
+  type: string | null;
+  accounts: string[];
+}
+
+export interface ExplorerTxDetailData {
+  sig: string;
+  slot: number | null;
+  at: number | null;
+  ok: boolean;
+  err: string | null;
+  source: "blood" | "blood+rpc" | "rpc";
+  kind: ExplorerTxSummary["kind"];
+  signer: string | null;
+  mint: string | null;
+  symbol: string | null;
+  name: string | null;
+  sol: number | null;
+  usd: number | null;
+  tokens: number | null;
+  priceUsd: number | null;
+  origin: number;
+  masked: number;
+  maskKind: number;
+  program: string | null;
+  programName: string | null;
+  fee: number | null;
+  units: number | null;
+  accountCount: number | null;
+  ixCount: number | null;
+  funder: string | null;
+  funderLabel: string | null;
+  solChanges: ExplorerBalanceDelta[];
+  tokenChanges: ExplorerBalanceDelta[];
+  instructions: ExplorerInstructionSummary[];
+  logs: string[];
+}
+
+export interface ExplorerAddressPosition {
+  mint: string;
+  symbol: string;
+  name: string;
+  amount: number;
+  worthUsd: number;
+  boughtUsd: number;
+  soldUsd: number;
+  pnlUsd: number;
+  buys: number;
+  sells: number;
+  early: boolean;
+  firstSlot: number | null;
+  received: number;
+}
+
+export interface ExplorerAddressTrade {
+  sig: string;
+  mint: string;
+  symbol: string;
+  at: number;
+  buy: boolean;
+  sol: number;
+  usd: number;
+  tokens: number;
+  priceUsd: number;
+  origin: number;
+  masked: number;
+  maskKind: number;
+}
+
+export interface ExplorerAddressData {
+  address: string;
+  kind: "wallet" | "mint" | "pool" | "program";
+  source: "blood" | "blood+rpc" | "rpc";
+  label: string | null;
+  labelKind: FunderKind | null;
+  solPrice: number | null;
+  solBalance: number | null;
+  account: {
+    lamports: number;
+    owner: string;
+    ownerName: string | null;
+    executable: boolean;
+    dataLen: number;
+  } | null;
+  fundingChain: ExplorerFundingEdge[];
+  fundedChildren: ExplorerFundingEdge[];
+  mintInfo: {
+    mint: string;
+    name: string;
+    symbol: string;
+    maker: string | null;
+    made: number | null;
+    slot: number | null;
+    priceUsd: number | null;
+    supply: number | null;
+    mcapUsd: number | null;
+    holders: number | null;
+    whole: boolean;
+    bonded: number | null;
+    pool: string | null;
+    safety: NodeSafety | null;
+  } | null;
+  maker: { made: number; bonded: number } | null;
+  stats: {
+    coinsTraded: number;
+    holdingsCount: number;
+    buys: number;
+    sells: number;
+    boughtUsd: number;
+    soldUsd: number;
+    holdingsUsd: number;
+    pnlUsd: number;
+    earlyCount: number;
+    hiddenSplitCount: number;
+  };
+  terminals: { code: number; count: number; maskedCount: number }[];
+  maskEvents: { real: number; decoy: number; maskKind: number; count: number }[];
+  positions: ExplorerAddressPosition[];
+  trades: ExplorerAddressTrade[];
+  rpcTokens: { mint: string; amount: number }[];
+}
+
+type Raw = Record<string, unknown>;
+
+const VALID_TX_KINDS = new Set<ExplorerTxSummary["kind"]>([
+  "buy",
+  "sell",
+  "create",
+  "funding",
+  "transfer",
+  "other",
+]);
+
+const VALID_FUNDER_KINDS = new Set<FunderKind>(["cex", "bridge", "mixer", "bot", "wallet"]);
+const VALID_ADDRESS_KINDS = new Set<ExplorerAddressData["kind"]>(["wallet", "mint", "pool", "program"]);
+
+function record(value: unknown): Raw {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Raw) : {};
+}
+
+function list(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function isAddress(value: unknown): value is string {
+  return typeof value === "string" && ADDRESS_RE.test(value);
+}
+
+function isSig(value: unknown): value is string {
+  return typeof value === "string" && TX_SIG_RE.test(value);
+}
+
+function isNonSystemAddress(value: unknown): value is string {
+  return isAddress(value) && value !== SYSTEM_PROGRAM;
+}
+
+function finiteNumber(value: unknown, min = -MAX_AMOUNT, max = MAX_AMOUNT): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return value >= min && value <= max ? value : null;
+}
+
+function finiteNonNeg(value: unknown, max = MAX_AMOUNT): number | null {
+  return finiteNumber(value, 0, max);
+}
+
+function positiveNum(value: unknown, max = MAX_AMOUNT): number | null {
+  const n = finiteNumber(value, 0, max);
+  return n !== null && n > 0 ? n : null;
+}
+
+function positiveInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  const n = Math.floor(value);
+  return n > 0 && Number.isSafeInteger(n) ? n : null;
+}
+
+function nonNegIntOrNull(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+  const n = Math.floor(value);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function nonNegInt(value: unknown): number {
+  return nonNegIntOrNull(value) ?? 0;
+}
+
+function cleanText(value: unknown, max: number): string | null {
+  if (typeof value !== "string") return null;
+  const cleaned = plain(value, max);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/** Normalizes Unix timestamps in seconds or milliseconds to milliseconds; 0 or invalid returns null. */
+function toUnixMs(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return value > 1e12 ? Math.round(value) : Math.round(value * 1000);
+}
+
+function round9(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 1e9) / 1e9;
+}
+
+function round6(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.round(value * 1e6) / 1e6;
+}
+
+function parseLamports(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
+}
+
+function coerceFunderKind(value: unknown): FunderKind | null {
+  return typeof value === "string" && VALID_FUNDER_KINDS.has(value as FunderKind) ? (value as FunderKind) : null;
+}
+
+function coerceTxKind(value: unknown): ExplorerTxSummary["kind"] {
+  if (typeof value === "number") return explorerKindName(value);
+  if (typeof value === "string") {
+    const low = value.trim().toLowerCase();
+    if (low === "birth" || low === "launch") return "create";
+    if (low === "fund") return "funding";
+    if (VALID_TX_KINDS.has(low as ExplorerTxSummary["kind"])) return low as ExplorerTxSummary["kind"];
+  }
+  return "other";
+}
+
+function parseNodeSafetyObject(raw: unknown): NodeSafety | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const s = record(raw);
+  if (typeof s.mintable !== "boolean" || typeof s.freezable !== "boolean") return null;
+  const lockKind: "curve" | "burned" | null =
+    s.lockKind === "curve" || s.lockKind === "burned" ? s.lockKind : null;
+  const rawLocked = finiteNonNeg(s.locked, 100);
+  return {
+    mintable: s.mintable,
+    freezable: s.freezable,
+    mutable: typeof s.mutable === "boolean" ? s.mutable : null,
+    transferFeePct: finiteNonNeg(s.transferFeePct, 100),
+    permanentDelegate: s.permanentDelegate === true,
+    transferHook: s.transferHook === true,
+    defaultFrozen: s.defaultFrozen === true,
+    closeAuthority: s.closeAuthority === true,
+    lockKind,
+    locked: lockKind !== null ? (rawLocked ?? 100) : null,
+    lpMint: isAddress(s.lpMint) ? s.lpMint : null,
+  };
+}
+
+/** Classifies a Blood Explorer search bar input into slot, tx signature, address, or token search. */
+export function classifyExplorerQuery(input: string): { kind: ExplorerQueryKind; value: string } | null {
+  if (typeof input !== "string") return null;
+  const value = input.trim();
+  if (value.length === 0) return null;
+  if (SLOT_RE.test(value) && Number(value) > 0) return { kind: "slot", value };
+  if (TX_SIG_RE.test(value)) return { kind: "tx", value };
+  if (ADDRESS_RE.test(value)) return { kind: "address", value };
+  if (value.length >= 1 && value.length <= 64) return { kind: "search", value };
+  return null;
+}
+
+/** Maps well-known Solana native, DEX, launchpad, and terminal router program IDs to clean labels. */
+export function programLabel(address: string): string | null {
+  if (typeof address !== "string") return null;
+  return PROGRAM_LABELS.get(address) ?? null;
+}
+
+/** Converts Blood SVM explorer transaction kind codes into canonical ExplorerTxSummary kind names. */
+export function explorerKindName(code: number): ExplorerTxSummary["kind"] {
+  switch (code) {
+    case 1:
+      return "buy";
+    case 2:
+      return "sell";
+    case 3:
+      return "create";
+    case 4:
+      return "funding";
+    case 5:
+      return "transfer";
+    default:
+      return "other";
+  }
+}
+
+interface LiveBlockMeta {
+  slot: number;
+  parent: number | null;
+  at: number | null;
+  lateMs: number | null;
+  txCount: number | null;
+  hash: string | null;
+  leader: string | null;
+  leaderName: string | null;
+  shreds: number | null;
+  signatures: number | null;
+}
+
+function parseBadge(badge: unknown): { leader: string | null; leaderName: string | null } {
+  if (!Array.isArray(badge)) return { leader: null, leaderName: null };
+  const leader = isAddress(badge[1]) ? badge[1] : cleanText(badge[1], 64);
+  const clientCode = typeof badge[2] === "number" && Number.isFinite(badge[2]) ? badge[2] : null;
+  const leaderName = clientCode !== null ? clientName(clientCode) : null;
+  return { leader, leaderName };
+}
+
+function parseLiveBlocksMap(liveJson: unknown): Map<number, LiveBlockMeta> {
+  const out = new Map<number, LiveBlockMeta>();
+  const live = record(liveJson);
+
+  // `/live` emits `blocks` (Past[]); also accept `past` alias if provided by a caller.
+  const pastList = Array.isArray(live.blocks) ? live.blocks : Array.isArray(live.past) ? live.past : [];
+  for (const entry of pastList) {
+    if (!Array.isArray(entry)) continue;
+    const slot = positiveInt(entry[0]);
+    if (slot === null) continue;
+    const hash = cleanText(entry[1], 64);
+    const { leader, leaderName } = parseBadge(entry[2]);
+    out.set(slot, {
+      slot,
+      parent: positiveInt(entry[8]),
+      at: toUnixMs(entry[6]),
+      lateMs: nonNegIntOrNull(entry[7]),
+      txCount: nonNegIntOrNull(entry[4]),
+      hash,
+      leader,
+      leaderName,
+      shreds: nonNegIntOrNull(entry[3]),
+      signatures: nonNegIntOrNull(entry[5]),
+    });
+  }
+
+  // Include the active passed table block if present and not already listed.
+  const table = record(live.block);
+  const tableSlot = positiveInt(table.slot);
+  if (tableSlot !== null && table.phase === "passed" && !out.has(tableSlot)) {
+    const { leader, leaderName } = parseBadge(table.leader);
+    out.set(tableSlot, {
+      slot: tableSlot,
+      parent: positiveInt(table.parent),
+      at: toUnixMs(table.made),
+      lateMs: nonNegIntOrNull(table.late),
+      txCount: nonNegIntOrNull(table.transactions),
+      hash: cleanText(table.id, 64),
+      leader,
+      leaderName,
+      shreds: null,
+      signatures: nonNegIntOrNull(table.signatures),
+    });
+  }
+
+  return out;
+}
+
+function liveMetaToBlockRow(meta: LiveBlockMeta): ExplorerBlockRow {
+  return {
+    slot: meta.slot,
+    parent: meta.parent,
+    at: meta.at,
+    lateMs: meta.lateMs,
+    txCount: meta.txCount,
+    ran: null,
+    passed: null,
+    execUs: null,
+    births: 0,
+    swaps: 0,
+    fundings: 0,
+    maskedCount: 0,
+    hash: meta.hash,
+    leader: meta.leader,
+    leaderName: meta.leaderName,
+    shreds: meta.shreds,
+    signatures: meta.signatures,
+    source: "blood",
+  };
+}
+
+function parseSvmBlockRow(entry: unknown, liveMeta?: LiveBlockMeta): ExplorerBlockRow | null {
+  let slot: number | null = null;
+  let parent: number | null = null;
+  let at: number | null = null;
+  let lateMs: number | null = null;
+  let txCount: number | null = null;
+  let ran: number | null = null;
+  let passed: number | null = null;
+  let execUs: number | null = null;
+  let births = 0;
+  let swaps = 0;
+  let fundings = 0;
+  let maskedCount = 0;
+  let hash: string | null = null;
+  let leader: string | null = null;
+  let leaderName: string | null = null;
+  let shreds: number | null = null;
+  let signatures: number | null = null;
+
+  if (Array.isArray(entry)) {
+    // Compact SVM tuple: [slot, parent, at, lateMs, txCount, ran, passed, execUs, births, swaps, fundings, maskedCount, hash?]
+    slot = positiveInt(entry[0]);
+    parent = positiveInt(entry[1]);
+    at = toUnixMs(entry[2]);
+    lateMs = nonNegIntOrNull(entry[3]);
+    txCount = nonNegIntOrNull(entry[4]);
+    ran = nonNegIntOrNull(entry[5]);
+    passed = nonNegIntOrNull(entry[6]);
+    execUs = nonNegIntOrNull(entry[7]);
+    births = nonNegInt(entry[8]);
+    swaps = nonNegInt(entry[9]);
+    fundings = nonNegInt(entry[10]);
+    maskedCount = nonNegInt(entry[11]);
+    hash = cleanText(entry[12], 64);
+    if (hash === SYSTEM_PROGRAM) hash = null;
+  } else if (entry && typeof entry === "object") {
+    const obj = record(entry);
+    slot = positiveInt(obj.slot);
+    parent = positiveInt(obj.parent ?? obj.parentSlot);
+    at = toUnixMs(obj.at ?? obj.made ?? obj.blockTime);
+    lateMs = nonNegIntOrNull(obj.lateMs ?? obj.late_ms ?? obj.late);
+    txCount = nonNegIntOrNull(obj.txCount ?? obj.tx_count ?? obj.txsCount ?? obj.transactions ?? obj.seen);
+    ran = nonNegIntOrNull(obj.ran);
+    passed = nonNegIntOrNull(obj.passed);
+    execUs = nonNegIntOrNull(obj.execUs ?? obj.exec_us);
+    births = nonNegInt(obj.births);
+    swaps = nonNegInt(obj.swaps);
+    fundings = nonNegInt(obj.fundings);
+    maskedCount = nonNegInt(obj.maskedCount ?? obj.masked_count ?? obj.masked);
+    hash = cleanText(obj.hash ?? obj.blockhash ?? obj.id, 64);
+    if (hash === SYSTEM_PROGRAM) hash = null;
+    leader = isAddress(obj.leader) ? obj.leader : cleanText(obj.leader, 64);
+    leaderName = cleanText(obj.leaderName ?? obj.leader_name, 40);
+    shreds = nonNegIntOrNull(obj.shreds);
+    signatures = nonNegIntOrNull(obj.signatures);
+  }
+
+  if (slot === null) return null;
+
+  return {
+    slot,
+    parent: parent ?? liveMeta?.parent ?? null,
+    at: at ?? liveMeta?.at ?? null,
+    lateMs: lateMs ?? liveMeta?.lateMs ?? null,
+    txCount: txCount ?? liveMeta?.txCount ?? null,
+    ran,
+    passed,
+    execUs,
+    births,
+    swaps,
+    fundings,
+    maskedCount,
+    hash: hash ?? liveMeta?.hash ?? null,
+    leader: leader ?? liveMeta?.leader ?? null,
+    leaderName: leaderName ?? liveMeta?.leaderName ?? null,
+    shreds: shreds ?? liveMeta?.shreds ?? null,
+    signatures: signatures ?? liveMeta?.signatures ?? null,
+    source: "blood",
+  };
+}
+
+function parseSvmTxSummary(entry: unknown, defaultSlot: number | null = null, defaultAt: number | null = null): ExplorerTxSummary | null {
+  let sig: string | null = null;
+  let slot: number | null = defaultSlot;
+  let at: number | null = defaultAt;
+  let ok = true;
+  let kind: ExplorerTxSummary["kind"] = "other";
+  let signer: string | null = null;
+  let mint: string | null = null;
+  let symbol: string | null = null;
+  let sol: number | null = null;
+  let usd: number | null = null;
+  let origin = 0;
+  let masked = 0;
+  let maskKind = 0;
+  let units: number | null = null;
+  let fee: number | null = null;
+
+  if (Array.isArray(entry)) {
+    // Compact SVM tuple: [sig, slot, at, ok, kind, signer, mint, symbol, sol, usd, origin, masked, maskKind, units?, fee?]
+    sig = isSig(entry[0]) ? entry[0] : null;
+    slot = positiveInt(entry[1]) ?? defaultSlot;
+    at = toUnixMs(entry[2]) ?? defaultAt;
+    ok = entry[3] !== 0 && entry[3] !== false;
+    kind = coerceTxKind(entry[4]);
+    signer = isNonSystemAddress(entry[5]) ? entry[5] : null;
+    mint = isNonSystemAddress(entry[6]) ? entry[6] : null;
+    symbol = cleanText(entry[7], 20);
+    sol = finiteNonNeg(entry[8], 1e9);
+    usd = finiteNonNeg(entry[9], MAX_USD);
+    origin = toOriginCode(entry[10]);
+    masked = toOriginCode(entry[11]);
+    maskKind = toMaskKindCode(entry[12]);
+    units = nonNegIntOrNull(entry[13]);
+    fee = nonNegIntOrNull(entry[14]);
+  } else if (entry && typeof entry === "object") {
+    const obj = record(entry);
+    const rawSig = obj.sig ?? obj.signature ?? obj.tx;
+    sig = isSig(rawSig) ? rawSig : null;
+    slot = positiveInt(obj.slot) ?? defaultSlot;
+    at = toUnixMs(obj.at ?? obj.blockTime) ?? defaultAt;
+    ok = obj.ok !== false && obj.ok !== 0 && !obj.err;
+    kind = coerceTxKind(obj.kind);
+    signer = isNonSystemAddress(obj.signer ?? obj.trader ?? obj.wallet)
+      ? ((obj.signer ?? obj.trader ?? obj.wallet) as string)
+      : null;
+    mint = isNonSystemAddress(obj.mint) ? obj.mint : null;
+    symbol = cleanText(obj.symbol, 20);
+    sol = finiteNonNeg(obj.sol, 1e9);
+    usd = finiteNonNeg(obj.usd, MAX_USD);
+    origin = toOriginCode(obj.origin);
+    masked = toOriginCode(obj.masked);
+    maskKind = toMaskKindCode(obj.maskKind ?? obj.mask_kind);
+    units = nonNegIntOrNull(obj.units ?? obj.cu);
+    fee = nonNegIntOrNull(obj.fee);
+  }
+
+  if (!sig) return null;
+  return {
+    sig,
+    slot,
+    at,
+    ok,
+    kind,
+    signer,
+    mint,
+    symbol,
+    sol,
+    usd,
+    origin,
+    masked,
+    maskKind,
+    units,
+    fee,
+  };
+}
+
+function parseFundingEdge(entry: unknown, defaultFunder?: string): ExplorerFundingEdge | null {
+  let wallet: unknown;
+  let funder: unknown;
+  let sol: number | null = null;
+  let at: number | null = null;
+  let slot: number | null = null;
+  let rawLabel: string | null = null;
+  let rawKind: FunderKind | null = null;
+
+  if (Array.isArray(entry)) {
+    if (typeof entry[1] === "number" && defaultFunder) {
+      // Compact SVM fundedChildren tuple: [wallet, sol, at, slot]
+      wallet = entry[0];
+      funder = defaultFunder;
+      sol = finiteNonNeg(entry[1], 1e9);
+      at = toUnixMs(entry[2]);
+      slot = positiveInt(entry[3]);
+    } else {
+      // Compact SVM funding tuple: [wallet, funder, sol, at, slot?]
+      wallet = entry[0];
+      funder = entry[1];
+      sol = finiteNonNeg(entry[2], 1e9);
+      at = toUnixMs(entry[3]);
+      slot = positiveInt(entry[4]);
+    }
+  } else if (entry && typeof entry === "object") {
+    const obj = record(entry);
+    wallet = obj.wallet ?? obj.to;
+    funder = obj.funder ?? obj.from ?? defaultFunder;
+    sol = finiteNonNeg(obj.sol ?? obj.fundedSol, 1e9);
+    if (sol === null && typeof obj.lamports === "number" && Number.isFinite(obj.lamports) && obj.lamports >= 0) {
+      sol = round9(obj.lamports / LAMPORTS_PER_SOL);
+    }
+    at = toUnixMs(obj.at ?? obj.fundedAt);
+    slot = positiveInt(obj.slot);
+    rawLabel = cleanText(obj.funderLabel ?? obj.label, 40);
+    rawKind = coerceFunderKind(obj.funderKind ?? obj.kind);
+  }
+
+  if (!isAddress(wallet) || !isNonSystemAddress(funder) || wallet === funder) return null;
+  const known = KNOWN_FUNDERS.get(funder);
+  return {
+    wallet,
+    funder,
+    funderLabel: rawLabel ?? known?.label ?? null,
+    funderKind: rawKind ?? known?.kind ?? "wallet",
+    sol: sol ?? 0,
+    at,
+    slot,
+  };
+}
+
+/**
+ * Parses and merges Blood SVM `/market/explorer/overview`, `/live`, and `/market/state` into
+ * the Explorer overview snapshot with zero RPC calls.
+ */
+export function parseSvmOverview(svmJson: unknown, liveJson: unknown, stateJson: unknown): ExplorerOverviewData {
+  const svm = record(svmJson);
+  const live = record(liveJson);
+  const state = record(stateJson);
+
+  const liveBySlot = parseLiveBlocksMap(liveJson);
+  const blockMap = new Map<number, ExplorerBlockRow>();
+
+  for (const rawBlock of list(svm.blocks)) {
+    const rawSlot = Array.isArray(rawBlock) ? positiveInt(rawBlock[0]) : positiveInt(record(rawBlock).slot);
+    const parsed = parseSvmBlockRow(rawBlock, rawSlot !== null ? liveBySlot.get(rawSlot) : undefined);
+    if (parsed) blockMap.set(parsed.slot, parsed);
+  }
+
+  // Merge any recent passed blocks from `/live` not yet present in SVM's overview ring (e.g., right after boot).
+  for (const [slot, liveMeta] of liveBySlot) {
+    if (!blockMap.has(slot)) {
+      blockMap.set(slot, liveMetaToBlockRow(liveMeta));
+    }
+  }
+
+  const blocks = [...blockMap.values()].sort((a, b) => b.slot - a.slot).slice(0, 64);
+
+  const txs: ExplorerTxSummary[] = [];
+  const seenSigs = new Set<string>();
+  for (const rawTx of list(svm.txs)) {
+    const parsed = parseSvmTxSummary(rawTx);
+    if (!parsed || seenSigs.has(parsed.sig)) continue;
+    seenSigs.add(parsed.sig);
+    txs.push(parsed);
+  }
+
+  const fundings: ExplorerFundingEdge[] = [];
+  const seenFunding = new Set<string>();
+  for (const rawEdge of list(svm.fundings)) {
+    const parsed = parseFundingEdge(rawEdge);
+    if (!parsed) continue;
+    const key = `${parsed.wallet}:${parsed.funder}:${parsed.slot ?? 0}`;
+    if (seenFunding.has(key)) continue;
+    seenFunding.add(key);
+    fundings.push(parsed);
+  }
+
+  const solPrice = positiveNum(svm.solPrice ?? svm.sol, 1e6) ?? positiveNum(state.sol, 1e6) ?? null;
+
+  const at =
+    Math.max(
+      toUnixMs(live.at) ?? 0,
+      toUnixMs(svm.at) ?? 0,
+      toUnixMs(state.at) ?? 0,
+      blocks[0]?.at ?? 0,
+    ) || 0;
+
+  const slot = Math.max(
+    positiveInt(live.slot) ?? 0,
+    positiveInt(svm.slot) ?? 0,
+    positiveInt(state.slot) ?? 0,
+    blocks[0]?.slot ?? 0,
+  );
+
+  const svmReady =
+    state.ready === true ||
+    state.ready === 1 ||
+    svm.svmReady === true ||
+    svm.ready === true ||
+    svm.ready === 1;
+
+  return {
+    at,
+    solPrice,
+    slot,
+    passedBlocks: nonNegInt(live.passed ?? state.blocks ?? blocks.length),
+    missedBlocks: nonNegInt(live.missed),
+    nodes: nonNegInt(live.nodes),
+    svmReady,
+    svmCoins: nonNegInt(state.coins ?? svm.coins ?? svm.svmCoins),
+    svmTrades: nonNegInt(state.trades ?? svm.trades ?? svm.svmTrades),
+    svmFunders: nonNegInt(state.funders ?? svm.funders ?? svm.svmFunders),
+    svmMeanUs: nonNegInt(state.mean_us ?? state.meanUs ?? svm.mean_us ?? svm.meanUs ?? svm.svmMeanUs),
+    blocks,
+    txs,
+    fundings,
+  };
+}
+
+/**
+ * Parses a Blood SVM `/market/explorer/block/<slot>` payload and enriches it with `/live` metadata,
+ * or falls back cleanly to `/live` alone when the slot is in the live passed ring.
+ */
+export function parseSvmBlock(slot: number, svmJson: unknown, liveJson: unknown): ExplorerBlockDetailData | null {
+  if (!Number.isSafeInteger(slot) || slot <= 0) return null;
+
+  const liveBySlot = parseLiveBlocksMap(liveJson);
+  const liveMeta = liveBySlot.get(slot);
+
+  if (svmJson && typeof svmJson === "object" && !Array.isArray(svmJson)) {
+    const page = record(svmJson);
+    const blockSource = page.block && typeof page.block === "object" ? page.block : page;
+    const rawBlockObj = Array.isArray(blockSource) ? blockSource : { ...record(blockSource), slot: positiveInt(record(blockSource).slot) ?? slot };
+    const hasBlockSignal =
+      Array.isArray(blockSource) ||
+      positiveInt(record(blockSource).slot) !== null ||
+      Array.isArray(page.txs) ||
+      nonNegIntOrNull(record(blockSource).txCount ?? record(blockSource).tx_count) !== null;
+
+    if (hasBlockSignal) {
+      const block = parseSvmBlockRow(rawBlockObj, liveMeta);
+      if (block && block.slot === slot) {
+        const txs: ExplorerTxSummary[] = [];
+        const seen = new Set<string>();
+        for (const rawTx of list(page.txs)) {
+          const parsed = parseSvmTxSummary(rawTx, slot, block.at);
+          if (!parsed || seen.has(parsed.sig)) continue;
+          seen.add(parsed.sig);
+          txs.push(parsed);
+        }
+        return { block, txs };
+      }
+    }
+  }
+
+  if (liveMeta) {
+    return {
+      block: liveMetaToBlockRow(liveMeta),
+      txs: [],
+    };
+  }
+
+  return null;
+}
+
+function extractRpcAccountKeys(tx: Raw): { keys: string[]; signers: Set<string> } {
+  const message = record(record(tx.transaction).message);
+  const meta = record(tx.meta);
+  const keys: string[] = [];
+  const signers = new Set<string>();
+
+  for (const entry of list(message.accountKeys)) {
+    if (typeof entry === "string") {
+      keys.push(entry);
+    } else if (entry && typeof entry === "object") {
+      const obj = record(entry);
+      const pubkey = typeof obj.pubkey === "string" ? obj.pubkey : "";
+      keys.push(pubkey);
+      if (obj.signer === true && isAddress(pubkey)) signers.add(pubkey);
+    }
+  }
+
+  const loaded = record(meta.loadedAddresses);
+  for (const addr of list(loaded.writable)) {
+    if (typeof addr === "string") keys.push(addr);
+  }
+  for (const addr of list(loaded.readonly)) {
+    if (typeof addr === "string") keys.push(addr);
+  }
+
+  if (signers.size === 0 && keys.length > 0 && isAddress(keys[0])) {
+    signers.add(keys[0]);
+  }
+
+  return { keys, signers };
+}
+
+function extractInstructionAccounts(ix: Raw, keys: string[]): string[] {
+  const accounts: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: unknown) => {
+    let addr: string | null = null;
+    if (isAddress(candidate)) {
+      addr = candidate;
+    } else if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 0 && candidate < keys.length) {
+      if (isAddress(keys[candidate])) addr = keys[candidate];
+    }
+    if (addr && !seen.has(addr)) {
+      seen.add(addr);
+      accounts.push(addr);
+    }
+  };
+
+  if (Array.isArray(ix.accounts)) {
+    for (const acc of ix.accounts) add(acc);
+  }
+
+  if (accounts.length === 0) {
+    const info = record(record(ix.parsed).info);
+    // Preserve semantic source -> destination order (RPC jsonParsed keys arrive alphabetically).
+    const orderedKeys = [
+      "source",
+      "from",
+      "payer",
+      "fundingAccount",
+      "authority",
+      "owner",
+      "destination",
+      "to",
+      "newAccount",
+      "recipient",
+      "mint",
+      "account",
+    ];
+    for (const k of orderedKeys) {
+      if (isAddress(info[k])) add(info[k]);
+    }
+    for (const val of Object.values(info)) {
+      if (isAddress(val)) add(val);
+    }
+  }
+
+  return accounts;
+}
+
+function parseRpcInstruction(ix: Raw, keys: string[]): ExplorerInstructionSummary | null {
+  let program: string | null = null;
+  if (isAddress(ix.programId)) {
+    program = ix.programId;
+  } else if (
+    typeof ix.programIdIndex === "number" &&
+    Number.isInteger(ix.programIdIndex) &&
+    ix.programIdIndex >= 0 &&
+    ix.programIdIndex < keys.length &&
+    isAddress(keys[ix.programIdIndex])
+  ) {
+    program = keys[ix.programIdIndex];
+  }
+  if (!program) return null;
+
+  const parsed = record(ix.parsed);
+  const type = cleanText(parsed.type, 48);
+  const rawProgramName = cleanText(ix.program, 40);
+  const programName = programLabel(program) ?? rawProgramName;
+  const accounts = extractInstructionAccounts(ix, keys);
+
+  return { program, programName, type, accounts };
+}
+
+function parseTokenUiAmount(rawBalance: Raw): number | null {
+  const ui = record(rawBalance.uiTokenAmount);
+  if (typeof ui.uiAmount === "number" && Number.isFinite(ui.uiAmount)) return ui.uiAmount;
+  if (typeof ui.uiAmountString === "string" && ui.uiAmountString.length > 0) {
+    const parsed = Number(ui.uiAmountString);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (typeof ui.amount === "string" && /^\d+$/.test(ui.amount) && typeof ui.decimals === "number" && Number.isInteger(ui.decimals)) {
+    const parsed = Number(ui.amount) / 10 ** Math.min(Math.max(ui.decimals, 0), 18);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Parses a Solana JSON-RPC `getTransaction` (`jsonParsed`) response into `ExplorerTxDetailData`.
+ */
+export function parseRpcTx(sig: string, rpcTx: unknown): ExplorerTxDetailData | null {
+  if (!isSig(sig) || !rpcTx || typeof rpcTx !== "object" || Array.isArray(rpcTx)) return null;
+  const raw = record(rpcTx);
+  if (!raw.transaction && !raw.meta && positiveInt(raw.slot) === null) return null;
+
+  const meta = record(raw.meta);
+  const message = record(record(raw.transaction).message);
+  const slot = positiveInt(raw.slot);
+  const at = toUnixMs(raw.blockTime);
+  const ok = meta.err === null || meta.err === undefined;
+  let err: string | null = null;
+  if (!ok) {
+    err = typeof meta.err === "string" ? cleanText(meta.err, 240) : cleanText(JSON.stringify(meta.err), 240);
+  }
+
+  const { keys, signers } = extractRpcAccountKeys(raw);
+  const signer = isNonSystemAddress(keys[0]) ? keys[0] : ([...signers].find(isNonSystemAddress) ?? null);
+  const fee = nonNegIntOrNull(meta.fee);
+  const units = nonNegIntOrNull(meta.computeUnitsConsumed);
+
+  // SOL balance deltas
+  const preBalances = list(meta.preBalances);
+  const postBalances = list(meta.postBalances);
+  const solChanges: ExplorerBalanceDelta[] = [];
+  const balLen = Math.min(keys.length, preBalances.length, postBalances.length);
+  for (let i = 0; i < balLen; i++) {
+    const account = keys[i];
+    const pre = preBalances[i];
+    const post = postBalances[i];
+    if (!isAddress(account) || typeof pre !== "number" || typeof post !== "number") continue;
+    if (pre === post) continue;
+    const before = round9(pre / LAMPORTS_PER_SOL);
+    const after = round9(post / LAMPORTS_PER_SOL);
+    const delta = round9((post - pre) / LAMPORTS_PER_SOL);
+    if (delta === 0) continue;
+    solChanges.push({ account, before, after, delta });
+  }
+
+  // SPL / Token-2022 balance deltas
+  const tokenMap = new Map<
+    string,
+    { account: string; mint: string; owner: string | null; before: number; after: number }
+  >();
+  const ingestTokenBalance = (entry: unknown, isPost: boolean) => {
+    const b = record(entry);
+    const idx = typeof b.accountIndex === "number" && Number.isInteger(b.accountIndex) ? b.accountIndex : -1;
+    const account = idx >= 0 && idx < keys.length && isAddress(keys[idx]) ? keys[idx] : "";
+    const mint = isAddress(b.mint) ? b.mint : "";
+    if (!account || !mint) return;
+    const amount = parseTokenUiAmount(b);
+    if (amount === null) return;
+    const owner = isAddress(b.owner) ? b.owner : null;
+    const key = `${account}:${mint}`;
+    const existing = tokenMap.get(key) ?? { account, mint, owner, before: 0, after: 0 };
+    if (owner && !existing.owner) existing.owner = owner;
+    if (isPost) existing.after = amount;
+    else existing.before = amount;
+    tokenMap.set(key, existing);
+  };
+
+  for (const b of list(meta.preTokenBalances)) ingestTokenBalance(b, false);
+  for (const b of list(meta.postTokenBalances)) ingestTokenBalance(b, true);
+
+  const tokenChanges: ExplorerBalanceDelta[] = [];
+  for (const item of tokenMap.values()) {
+    const delta = round9(item.after - item.before);
+    if (delta === 0) continue;
+    tokenChanges.push({
+      account: item.account,
+      before: round9(item.before),
+      after: round9(item.after),
+      delta,
+      mint: item.mint,
+      symbol: item.mint === WSOL_MINT ? "WSOL" : null,
+      owner: item.owner,
+    });
+  }
+
+  // Instructions (top-level for display + inner for classification)
+  const rawTopIxs = list(message.instructions).map(record);
+  const rawInnerIxs = list(meta.innerInstructions).flatMap((group) => list(record(group).instructions).map(record));
+
+  const instructions: ExplorerInstructionSummary[] = [];
+  for (const ix of rawTopIxs) {
+    const parsedIx = parseRpcInstruction(ix, keys);
+    if (parsedIx) instructions.push(parsedIx);
+  }
+
+  const allParsedIxs: ExplorerInstructionSummary[] = [...instructions];
+  for (const ix of rawInnerIxs) {
+    const parsedIx = parseRpcInstruction(ix, keys);
+    if (parsedIx) allParsedIxs.push(parsedIx);
+  }
+
+  const logs = list(meta.logMessages).filter((line): line is string => typeof line === "string");
+
+  // Pick primary program (prefer DEX/router > non-boilerplate/non-system > first instruction)
+  let primaryProgram: string | null = null;
+  for (const ix of allParsedIxs) {
+    if (DEX_AND_ROUTER_PROGRAMS.has(ix.program)) {
+      primaryProgram = ix.program;
+      break;
+    }
+  }
+  if (!primaryProgram) {
+    for (const ix of instructions) {
+      if (!BOILERPLATE_PROGRAMS.has(ix.program) && ix.program !== SYSTEM_PROGRAM) {
+        primaryProgram = ix.program;
+        break;
+      }
+    }
+  }
+  if (!primaryProgram && instructions.length > 0) {
+    primaryProgram = instructions[0].program;
+  }
+
+  // Detect transaction kind and core amounts
+  const hasDexProgram = allParsedIxs.some((ix) => DEX_AND_ROUTER_PROGRAMS.has(ix.program));
+  const hasMintInit =
+    allParsedIxs.some((ix) => ix.type === "initializeMint" || ix.type === "initializeMint2") ||
+    (allParsedIxs.some((ix) => ix.program === PUMP_PROGRAM) &&
+      logs.some((line) => /Instruction:\s*Create(?:V2)?\b/i.test(line)));
+
+  // Summarize SOL transfers from SystemProgram instructions
+  let systemTransferLamports = 0;
+  let systemTransferFrom: string | null = null;
+  let systemTransferTo: string | null = null;
+  for (const ix of [...rawTopIxs, ...rawInnerIxs]) {
+    const isSystem = ix.program === "system" || ix.programId === SYSTEM_PROGRAM;
+    if (!isSystem) continue;
+    const parsed = record(ix.parsed);
+    const type = typeof parsed.type === "string" ? parsed.type : "";
+    if (type !== "transfer" && type !== "createAccount" && type !== "transferWithSeed" && type !== "createAccountWithSeed") {
+      continue;
+    }
+    const info = record(parsed.info);
+    const lamports = parseLamports(info.lamports);
+    const src = isAddress(info.source) ? info.source : null;
+    const dst = isAddress(type.startsWith("createAccount") ? info.newAccount : info.destination)
+      ? ((type.startsWith("createAccount") ? info.newAccount : info.destination) as string)
+      : null;
+    if (lamports > systemTransferLamports && src && dst && src !== dst) {
+      systemTransferLamports = lamports;
+      systemTransferFrom = src;
+      systemTransferTo = dst;
+    }
+  }
+
+  // Primary non-WSOL token change (prefer signer's own balance change)
+  const nonWsolChanges = tokenChanges.filter((c) => c.mint && c.mint !== WSOL_MINT);
+  const signerTokenChange = signer
+    ? nonWsolChanges.find((c) => c.owner === signer || c.account === signer) ?? null
+    : null;
+  const primaryTokenChange =
+    signerTokenChange ??
+    nonWsolChanges.reduce<ExplorerBalanceDelta | null>(
+      (best, cur) => (!best || Math.abs(cur.delta) > Math.abs(best.delta) ? cur : best),
+      null,
+    );
+
+  // Compute signer's net SOL + WSOL delta (excluding tx fee for swap leg accuracy)
+  let signerSolDelta = 0;
+  if (signer) {
+    const native = solChanges.find((c) => c.account === signer);
+    if (native) {
+      const feeSol = fee !== null ? fee / LAMPORTS_PER_SOL : 0;
+      signerSolDelta += native.delta + feeSol;
+    }
+    for (const c of tokenChanges) {
+      if (c.mint === WSOL_MINT && (c.owner === signer || c.account === signer)) {
+        signerSolDelta += c.delta;
+      }
+    }
+    signerSolDelta = round9(signerSolDelta);
+  }
+
+  let kind: ExplorerTxSummary["kind"] = "other";
+  let mint: string | null = primaryTokenChange?.mint ?? null;
+  let tokens: number | null = primaryTokenChange ? Math.abs(primaryTokenChange.delta) : null;
+  let sol: number | null = null;
+  let funder: string | null = null;
+  let funderLabel: string | null = null;
+
+  if (hasMintInit) {
+    kind = "create";
+    if (!mint) {
+      const initIx = allParsedIxs.find((ix) => ix.type === "initializeMint" || ix.type === "initializeMint2");
+      if (initIx && initIx.accounts.length > 0) mint = initIx.accounts[0];
+    }
+    if (Math.abs(signerSolDelta) > 0) sol = round6(Math.abs(signerSolDelta));
+  } else if (primaryTokenChange && (hasDexProgram || (signerTokenChange && Math.abs(signerSolDelta) > 0.0001))) {
+    const tokenDelta = signerTokenChange ? signerTokenChange.delta : primaryTokenChange.delta;
+    kind = tokenDelta > 0 ? "buy" : "sell";
+    tokens = Math.abs(tokenDelta);
+    if (Math.abs(signerSolDelta) > 0) {
+      sol = round6(Math.abs(signerSolDelta));
+    } else {
+      const wsolLeg = tokenChanges.find((c) => c.mint === WSOL_MINT);
+      if (wsolLeg) sol = round6(Math.abs(wsolLeg.delta));
+    }
+  } else if (nonWsolChanges.length > 0) {
+    kind = "transfer";
+    tokens = primaryTokenChange ? Math.abs(primaryTokenChange.delta) : null;
+  } else if (systemTransferLamports > 0) {
+    const transferredSol = round6(systemTransferLamports / LAMPORTS_PER_SOL);
+    sol = transferredSol;
+    const onlySystemAndBoilerplate = allParsedIxs.every(
+      (ix) => ix.program === SYSTEM_PROGRAM || BOILERPLATE_PROGRAMS.has(ix.program),
+    );
+    if (onlySystemAndBoilerplate && transferredSol >= FUNDING_MIN_SOL) {
+      kind = "funding";
+      funder = systemTransferFrom;
+      if (funder) funderLabel = KNOWN_FUNDERS.get(funder)?.label ?? null;
+    } else {
+      kind = "transfer";
+      if (systemTransferFrom && systemTransferTo && !funder) {
+        funder = systemTransferFrom;
+        funderLabel = KNOWN_FUNDERS.get(funder)?.label ?? null;
+      }
+    }
+  }
+
+  return {
+    sig,
+    slot,
+    at,
+    ok,
+    err,
+    source: "rpc",
+    kind,
+    signer,
+    mint,
+    symbol: null,
+    name: null,
+    sol,
+    usd: null,
+    tokens,
+    priceUsd: null,
+    origin: ORIGIN.NONE,
+    masked: ORIGIN.NONE,
+    maskKind: MASK_KIND.NONE,
+    program: primaryProgram,
+    programName: primaryProgram ? programLabel(primaryProgram) : null,
+    fee,
+    units,
+    accountCount: keys.length > 0 ? keys.length : null,
+    ixCount: instructions.length,
+    funder,
+    funderLabel,
+    solChanges,
+    tokenChanges,
+    instructions,
+    logs,
+  };
+}
+
+/**
+ * Parses a Solana JSON-RPC `getBlock` (`jsonParsed`, `transactionDetails: "full"`) response into
+ * `ExplorerBlockDetailData`.
+ */
+export function parseRpcBlock(slot: number, rpcBlock: unknown): ExplorerBlockDetailData | null {
+  if (!Number.isSafeInteger(slot) || slot <= 0) return null;
+  if (!rpcBlock || typeof rpcBlock !== "object" || Array.isArray(rpcBlock)) return null;
+
+  const raw = record(rpcBlock);
+  const hash = cleanText(raw.blockhash, 64);
+  const rawTxs = list(raw.transactions);
+  if (!hash && rawTxs.length === 0 && positiveInt(raw.parentSlot) === null) return null;
+
+  const parent = positiveInt(raw.parentSlot);
+  const at = toUnixMs(raw.blockTime);
+
+  let passed = 0;
+  let births = 0;
+  let swaps = 0;
+  let fundings = 0;
+  let signatures = 0;
+
+  const interesting: ExplorerTxSummary[] = [];
+  const other: ExplorerTxSummary[] = [];
+  const VOTE_PROGRAM = "Vote111111111111111111111111111111111111111";
+
+  for (const item of rawTxs) {
+    const txObj = record(item);
+    const sigs = list(record(txObj.transaction).signatures).filter((s): s is string => typeof s === "string");
+    signatures += sigs.length;
+    const sig = sigs[0];
+    if (!isSig(sig)) continue;
+
+    const detail = parseRpcTx(sig, { ...txObj, slot, blockTime: raw.blockTime });
+    if (!detail) continue;
+
+    if (detail.ok) passed += 1;
+    if (detail.kind === "create") births += 1;
+    else if (detail.kind === "buy" || detail.kind === "sell") swaps += 1;
+    else if (detail.kind === "funding") fundings += 1;
+
+    const summary: ExplorerTxSummary = {
+      sig: detail.sig,
+      slot,
+      at,
+      ok: detail.ok,
+      kind: detail.kind,
+      signer: detail.signer,
+      mint: detail.mint,
+      symbol: detail.symbol,
+      sol: detail.sol,
+      usd: detail.usd,
+      origin: detail.origin,
+      masked: detail.masked,
+      maskKind: detail.maskKind,
+      units: detail.units,
+      fee: detail.fee,
+    };
+
+    const isVoteOnly = detail.instructions.length > 0 && detail.instructions.every((ix) => ix.program === VOTE_PROGRAM);
+    if (!isVoteOnly && interesting.length < 160) {
+      interesting.push(summary);
+    } else if (other.length < 40) {
+      other.push(summary);
+    }
+  }
+
+  const txs = interesting.length >= 160 ? interesting : [...interesting, ...other].slice(0, 160);
+
+  return {
+    block: {
+      slot,
+      parent,
+      at,
+      lateMs: null,
+      txCount: rawTxs.length,
+      ran: null,
+      passed,
+      execUs: null,
+      births,
+      swaps,
+      fundings,
+      maskedCount: 0,
+      hash,
+      leader: null,
+      leaderName: null,
+      shreds: null,
+      signatures: signatures > 0 ? signatures : null,
+      source: "rpc",
+    },
+    txs,
+  };
+}
+
+function parseBalanceDeltaList(rawList: unknown): ExplorerBalanceDelta[] {
+  const out: ExplorerBalanceDelta[] = [];
+  for (const item of list(rawList)) {
+    const obj = record(item);
+    const account = isAddress(obj.account) ? obj.account : null;
+    const before = finiteNumber(obj.before);
+    const after = finiteNumber(obj.after);
+    const delta = finiteNumber(obj.delta) ?? (before !== null && after !== null ? round9(after - before) : null);
+    if (!account || before === null || after === null || delta === null) continue;
+    const entry: ExplorerBalanceDelta = { account, before, after, delta };
+    if (isAddress(obj.mint)) entry.mint = obj.mint;
+    if (obj.symbol !== undefined) entry.symbol = cleanText(obj.symbol, 20);
+    if (obj.owner !== undefined) entry.owner = isAddress(obj.owner) ? obj.owner : null;
+    out.push(entry);
+  }
+  return out;
+}
+
+function parseInstructionSummaryList(rawList: unknown): ExplorerInstructionSummary[] {
+  const out: ExplorerInstructionSummary[] = [];
+  for (const item of list(rawList)) {
+    const obj = record(item);
+    const program = isAddress(obj.program) ? obj.program : null;
+    if (!program) continue;
+    out.push({
+      program,
+      programName: cleanText(obj.programName, 48) ?? programLabel(program),
+      type: cleanText(obj.type, 48),
+      accounts: list(obj.accounts).filter(isAddress),
+    });
+  }
+  return out;
+}
+
+/**
+ * Parses Blood SVM `/market/explorer/tx/<sig>` JSON into `ExplorerTxDetailData`.
+ */
+export function parseSvmTx(svmJson: unknown): ExplorerTxDetailData | null {
+  if (!svmJson || typeof svmJson !== "object" || Array.isArray(svmJson)) return null;
+  const page = record(svmJson);
+  const raw = page.tx && typeof page.tx === "object" && !Array.isArray(page.tx) ? record(page.tx) : page;
+
+  const rawSig = raw.sig ?? raw.signature ?? page.sig;
+  if (!isSig(rawSig)) return null;
+
+  const err = cleanText(raw.err, 240);
+  const ok = raw.ok !== false && raw.ok !== 0 && !err;
+  const program = isAddress(raw.program) ? raw.program : null;
+  const programName = cleanText(raw.programName ?? raw.program_name, 48) ?? (program ? programLabel(program) : null);
+  const funder = isNonSystemAddress(raw.funder) ? raw.funder : null;
+  const funderLabel =
+    cleanText(raw.funderLabel ?? raw.funder_label, 40) ?? (funder ? (KNOWN_FUNDERS.get(funder)?.label ?? null) : null);
+
+  return {
+    sig: rawSig,
+    slot: positiveInt(raw.slot ?? page.slot),
+    at: toUnixMs(raw.at ?? page.at),
+    ok,
+    err,
+    source: "blood",
+    kind: coerceTxKind(raw.kind),
+    signer: isNonSystemAddress(raw.signer ?? raw.trader ?? raw.wallet)
+      ? ((raw.signer ?? raw.trader ?? raw.wallet) as string)
+      : null,
+    mint: isNonSystemAddress(raw.mint) ? raw.mint : null,
+    symbol: cleanText(raw.symbol, 20),
+    name: cleanText(raw.name, 60),
+    sol: finiteNonNeg(raw.sol, 1e9),
+    usd: finiteNonNeg(raw.usd, MAX_USD),
+    tokens: finiteNonNeg(raw.tokens ?? raw.amount, MAX_AMOUNT),
+    priceUsd: finiteNonNeg(raw.priceUsd ?? raw.price_usd ?? raw.price, MAX_USD),
+    origin: toOriginCode(raw.origin),
+    masked: toOriginCode(raw.masked),
+    maskKind: toMaskKindCode(raw.maskKind ?? raw.mask_kind),
+    program,
+    programName,
+    fee: nonNegIntOrNull(raw.fee),
+    units: nonNegIntOrNull(raw.units ?? raw.cu),
+    accountCount: nonNegIntOrNull(raw.accountCount ?? raw.account_count ?? raw.accounts),
+    ixCount: nonNegIntOrNull(raw.ixCount ?? raw.ix_count ?? raw.instructions_count),
+    funder,
+    funderLabel,
+    solChanges: parseBalanceDeltaList(raw.solChanges ?? raw.sol_changes),
+    tokenChanges: parseBalanceDeltaList(raw.tokenChanges ?? raw.token_changes),
+    instructions: parseInstructionSummaryList(raw.instructions),
+    logs: list(raw.logs).filter((line): line is string => typeof line === "string"),
+  };
+}
+
+/**
+ * Combines Blood SVM's zero-RPC terminal/masking/trade verdict with RPC's full balance deltas,
+ * instruction breakdown, and program logs.
+ */
+export function mergeTxDetail(
+  blood: ExplorerTxDetailData | null,
+  rpc: ExplorerTxDetailData | null,
+): ExplorerTxDetailData | null {
+  if (!blood && !rpc) return null;
+  if (blood && !rpc) return blood;
+  if (!blood && rpc) return rpc;
+
+  const b = blood!;
+  const r = rpc!;
+  const program = b.program ?? r.program;
+  const programName = b.programName ?? r.programName ?? (program ? programLabel(program) : null);
+  const funder = b.funder ?? r.funder;
+  const funderLabel =
+    b.funderLabel ?? r.funderLabel ?? (funder ? (KNOWN_FUNDERS.get(funder)?.label ?? null) : null);
+  const err = r.err ?? b.err;
+  const ok = err ? false : b.ok && r.ok;
+
+  return {
+    sig: b.sig || r.sig,
+    slot: b.slot ?? r.slot,
+    at: b.at ?? r.at,
+    ok,
+    err,
+    source: "blood+rpc",
+    kind: b.kind !== "other" ? b.kind : r.kind,
+    signer: b.signer ?? r.signer,
+    mint: b.mint ?? r.mint,
+    symbol: b.symbol ?? r.symbol,
+    name: b.name ?? r.name,
+    sol: b.sol !== null && b.sol > 0 ? b.sol : (r.sol ?? b.sol),
+    usd: b.usd !== null && b.usd > 0 ? b.usd : (r.usd ?? b.usd),
+    tokens: b.tokens !== null && b.tokens > 0 ? b.tokens : (r.tokens ?? b.tokens),
+    priceUsd: b.priceUsd !== null && b.priceUsd > 0 ? b.priceUsd : (r.priceUsd ?? b.priceUsd),
+    origin: b.origin !== ORIGIN.NONE ? b.origin : r.origin,
+    masked: b.masked !== ORIGIN.NONE ? b.masked : r.masked,
+    maskKind: b.maskKind !== MASK_KIND.NONE ? b.maskKind : r.maskKind,
+    program,
+    programName,
+    fee: r.fee !== null && r.fee > 0 ? r.fee : (b.fee ?? r.fee),
+    units: r.units !== null && r.units > 0 ? r.units : b.units !== null && b.units > 0 ? b.units : (r.units ?? b.units),
+    accountCount: r.accountCount ?? b.accountCount,
+    ixCount: r.ixCount ?? b.ixCount,
+    funder,
+    funderLabel,
+    solChanges: r.solChanges.length > 0 ? r.solChanges : b.solChanges,
+    tokenChanges: r.tokenChanges.length > 0 ? r.tokenChanges : b.tokenChanges,
+    instructions: r.instructions.length > 0 ? r.instructions : b.instructions,
+    logs: r.logs.length > 0 ? r.logs : b.logs,
+  };
+}
+
+function parseAddressPosition(entry: unknown): ExplorerAddressPosition | null {
+  if (Array.isArray(entry)) {
+    const mint = isAddress(entry[0]) ? entry[0] : null;
+    if (!mint) return null;
+    const symbol = cleanText(entry[1], 20) ?? short(mint, 4);
+    const name = cleanText(entry[2], 60) ?? symbol;
+    const amount = finiteNonNeg(entry[3]) ?? 0;
+    const worthUsd = finiteNonNeg(entry[4], MAX_USD) ?? 0;
+    const boughtUsd = finiteNonNeg(entry[5], MAX_USD) ?? 0;
+    const soldUsd = finiteNonNeg(entry[6], MAX_USD) ?? 0;
+    if (entry.length >= 13) {
+      // Extended 13-element tuple with explicit pnlUsd at index 7
+      const pnlUsd = finiteNumber(entry[7], -MAX_USD, MAX_USD) ?? soldUsd + worthUsd - boughtUsd;
+      return {
+        mint,
+        symbol,
+        name,
+        amount,
+        worthUsd,
+        boughtUsd,
+        soldUsd,
+        pnlUsd,
+        buys: nonNegInt(entry[8]),
+        sells: nonNegInt(entry[9]),
+        early: entry[10] === 1 || entry[10] === true,
+        firstSlot: positiveInt(entry[11]),
+        received: finiteNonNeg(entry[12]) ?? 0,
+      };
+    }
+    // Canonical 12-element Blood SVM tuple (`svm/explorer.blood`):
+    // ["mint","symbol","name",amount,worthUsd,boughtUsd,soldUsd,buys,sells,early_01,firstSlot,received]
+    return {
+      mint,
+      symbol,
+      name,
+      amount,
+      worthUsd,
+      boughtUsd,
+      soldUsd,
+      pnlUsd: soldUsd + worthUsd - boughtUsd,
+      buys: nonNegInt(entry[7]),
+      sells: nonNegInt(entry[8]),
+      early: entry[9] === 1 || entry[9] === true,
+      firstSlot: positiveInt(entry[10]),
+      received: finiteNonNeg(entry[11]) ?? 0,
+    };
+  }
+  if (!entry || typeof entry !== "object") return null;
+  const obj = record(entry);
+  const mint = isAddress(obj.mint) ? obj.mint : null;
+  if (!mint) return null;
+  const symbol = cleanText(obj.symbol, 20) ?? short(mint, 4);
+  const name = cleanText(obj.name, 60) ?? symbol;
+  const amount = finiteNonNeg(obj.amount) ?? 0;
+  const worthUsd = finiteNonNeg(obj.worthUsd ?? obj.worth_usd ?? obj.worth, MAX_USD) ?? 0;
+  const boughtUsd = finiteNonNeg(obj.boughtUsd ?? obj.bought_usd ?? obj.bought, MAX_USD) ?? 0;
+  const soldUsd = finiteNonNeg(obj.soldUsd ?? obj.sold_usd ?? obj.sold, MAX_USD) ?? 0;
+  const pnlUsd = finiteNumber(obj.pnlUsd ?? obj.pnl_usd ?? obj.pnl, -MAX_USD, MAX_USD) ?? soldUsd + worthUsd - boughtUsd;
+  return {
+    mint,
+    symbol,
+    name,
+    amount,
+    worthUsd,
+    boughtUsd,
+    soldUsd,
+    pnlUsd,
+    buys: nonNegInt(obj.buys),
+    sells: nonNegInt(obj.sells),
+    early: obj.early === 1 || obj.early === true,
+    firstSlot: positiveInt(obj.firstSlot ?? obj.first_slot),
+    received: finiteNonNeg(obj.received) ?? 0,
+  };
+}
+
+function parseAddressTrade(entry: unknown): ExplorerAddressTrade | null {
+  if (Array.isArray(entry)) {
+    // Compact SVM tuple: [sig, mint, symbol, at, buy, sol, usd, tokens, priceUsd, origin, masked, maskKind]
+    const sig = isSig(entry[0]) ? entry[0] : null;
+    const mint = isAddress(entry[1]) ? entry[1] : null;
+    const at = toUnixMs(entry[3]);
+    if (!sig || !mint || at === null) return null;
+    return {
+      sig,
+      mint,
+      symbol: cleanText(entry[2], 20) ?? short(mint, 4),
+      at,
+      buy: entry[4] === 1 || entry[4] === true,
+      sol: finiteNonNeg(entry[5], 1e9) ?? 0,
+      usd: finiteNonNeg(entry[6], MAX_USD) ?? 0,
+      tokens: finiteNonNeg(entry[7], MAX_AMOUNT) ?? 0,
+      priceUsd: finiteNonNeg(entry[8], MAX_USD) ?? 0,
+      origin: toOriginCode(entry[9]),
+      masked: toOriginCode(entry[10]),
+      maskKind: toMaskKindCode(entry[11]),
+    };
+  }
+  if (!entry || typeof entry !== "object") return null;
+  const obj = record(entry);
+  const rawSig = obj.sig ?? obj.signature ?? obj.tx;
+  const sig = isSig(rawSig) ? rawSig : null;
+  const mint = isAddress(obj.mint) ? obj.mint : null;
+  const at = toUnixMs(obj.at ?? obj.blockTime);
+  if (!sig || !mint || at === null) return null;
+  return {
+    sig,
+    mint,
+    symbol: cleanText(obj.symbol, 20) ?? short(mint, 4),
+    at,
+    buy: obj.buy === true || obj.buy === 1 || obj.side === "buy",
+    sol: finiteNonNeg(obj.sol, 1e9) ?? 0,
+    usd: finiteNonNeg(obj.usd, MAX_USD) ?? 0,
+    tokens: finiteNonNeg(obj.tokens ?? obj.amount, MAX_AMOUNT) ?? 0,
+    priceUsd: finiteNonNeg(obj.priceUsd ?? obj.price_usd ?? obj.price, MAX_USD) ?? 0,
+    origin: toOriginCode(obj.origin),
+    masked: toOriginCode(obj.masked),
+    maskKind: toMaskKindCode(obj.maskKind ?? obj.mask_kind),
+  };
+}
+
+/**
+ * Parses Blood SVM `/market/explorer/address/<address>` JSON into `ExplorerAddressData`.
+ */
+export function parseSvmAddress(address: string, svmJson: unknown): ExplorerAddressData | null {
+  if (!isAddress(address) || !svmJson || typeof svmJson !== "object" || Array.isArray(svmJson)) return null;
+  const page = record(svmJson);
+  if (typeof page.address === "string" && page.address !== address && !isAddress(page.address)) return null;
+
+  const solPrice = positiveNum(page.solPrice ?? page.sol, 1e6);
+
+  // Account state from Blood SVM store
+  let account: ExplorerAddressData["account"] = null;
+  if (page.account && typeof page.account === "object" && !Array.isArray(page.account)) {
+    const acc = record(page.account);
+    const lamports = nonNegIntOrNull(acc.lamports);
+    const owner = isAddress(acc.owner) ? acc.owner : null;
+    if (lamports !== null && owner) {
+      account = {
+        lamports,
+        owner,
+        ownerName: cleanText(acc.ownerName ?? acc.owner_name, 48) ?? programLabel(owner),
+        executable: acc.executable === true || acc.executable === 1,
+        dataLen: nonNegInt(acc.dataLen ?? acc.data_len ?? acc.space),
+      };
+    }
+  }
+
+  const solBalance =
+    finiteNonNeg(page.solBalance ?? page.sol_balance, 1e9) ??
+    (account ? round9(account.lamports / LAMPORTS_PER_SOL) : null);
+
+  // Funding ancestry & funded children
+  const fundingChain = list(page.fundingChain ?? page.funding_chain ?? page.funders)
+    .map((entry) => parseFundingEdge(entry))
+    .filter((edge): edge is ExplorerFundingEdge => edge !== null);
+
+  const fundedChildren = list(page.fundedChildren ?? page.funded_children ?? page.funded)
+    .map((entry) => parseFundingEdge(entry, address))
+    .filter((edge): edge is ExplorerFundingEdge => edge !== null);
+
+  // Mint info (if this address is a Blood-tracked token mint)
+  let mintInfo: ExplorerAddressData["mintInfo"] = null;
+  const rawMint = page.mintInfo ?? page.mint_info ?? page.coin;
+  if (rawMint && typeof rawMint === "object" && !Array.isArray(rawMint)) {
+    const m = record(rawMint);
+    const mintAddr = isAddress(m.mint) ? m.mint : address;
+    const symbol = cleanText(m.symbol, 20) ?? short(mintAddr, 4);
+    const name = cleanText(m.name, 60) ?? symbol;
+    const priceUsd = positiveNum(m.priceUsd ?? m.price_usd ?? m.price, MAX_USD);
+    const supply = positiveNum(m.supply, MAX_AMOUNT);
+    const mcapUsd =
+      positiveNum(m.mcapUsd ?? m.mcap_usd ?? m.mcap ?? m.cap, MAX_USD) ??
+      (priceUsd !== null && supply !== null ? priceUsd * supply : null);
+    mintInfo = {
+      mint: mintAddr,
+      name,
+      symbol,
+      maker: isNonSystemAddress(m.maker) ? m.maker : null,
+      made: toUnixMs(m.made),
+      slot: positiveInt(m.slot ?? m.birthSlot ?? m.birth_slot),
+      priceUsd,
+      supply,
+      mcapUsd,
+      holders: nonNegIntOrNull(m.holders),
+      whole: m.whole === true || m.whole === 1,
+      bonded: toUnixMs(m.bonded),
+      pool: isNonSystemAddress(m.pool) ? m.pool : null,
+      safety: parseNodeSafetyObject(m.safety),
+    };
+  }
+
+  // Maker stats
+  let maker: ExplorerAddressData["maker"] = null;
+  if (page.maker && typeof page.maker === "object" && !Array.isArray(page.maker)) {
+    const mk = record(page.maker);
+    const made = nonNegInt(mk.made);
+    const bonded = Math.min(nonNegInt(mk.bonded), made);
+    if (made > 0 || bonded > 0) maker = { made, bonded };
+  }
+
+  // Positions and trades
+  const positions = list(page.positions)
+    .map(parseAddressPosition)
+    .filter((p): p is ExplorerAddressPosition => p !== null);
+
+  const trades = list(page.trades)
+    .map(parseAddressTrade)
+    .filter((t): t is ExplorerAddressTrade => t !== null);
+
+  // Portfolio stats (use explicit SVM stats if provided, else derive from positions)
+  const rawStats = page.stats && typeof page.stats === "object" && !Array.isArray(page.stats) ? record(page.stats) : null;
+  const derivedHoldingsCount = positions.filter((p) => p.amount > 0).length;
+  const derivedBuys = positions.reduce((sum, p) => sum + p.buys, 0);
+  const derivedSells = positions.reduce((sum, p) => sum + p.sells, 0);
+  const derivedBoughtUsd = positions.reduce((sum, p) => sum + p.boughtUsd, 0);
+  const derivedSoldUsd = positions.reduce((sum, p) => sum + p.soldUsd, 0);
+  const derivedHoldingsUsd = positions.reduce((sum, p) => sum + p.worthUsd, 0);
+  const derivedPnlUsd = positions.reduce((sum, p) => sum + p.pnlUsd, 0);
+  const derivedEarlyCount = positions.filter((p) => p.early).length;
+  const derivedHiddenSplitCount = positions.filter((p) => p.received > 0 && p.buys === 0).length;
+
+  const stats: ExplorerAddressData["stats"] = {
+    coinsTraded: nonNegInt(rawStats?.coinsTraded ?? rawStats?.coins_traded ?? positions.length),
+    holdingsCount: nonNegInt(rawStats?.holdingsCount ?? rawStats?.holdings_count ?? derivedHoldingsCount),
+    buys: nonNegInt(rawStats?.buys ?? derivedBuys),
+    sells: nonNegInt(rawStats?.sells ?? derivedSells),
+    boughtUsd: finiteNonNeg(rawStats?.boughtUsd ?? rawStats?.bought_usd, MAX_USD) ?? derivedBoughtUsd,
+    soldUsd: finiteNonNeg(rawStats?.soldUsd ?? rawStats?.sold_usd, MAX_USD) ?? derivedSoldUsd,
+    holdingsUsd: finiteNonNeg(rawStats?.holdingsUsd ?? rawStats?.holdings_usd, MAX_USD) ?? derivedHoldingsUsd,
+    pnlUsd: finiteNumber(rawStats?.pnlUsd ?? rawStats?.pnl_usd, -MAX_USD, MAX_USD) ?? derivedPnlUsd,
+    earlyCount: nonNegInt(rawStats?.earlyCount ?? rawStats?.early_count ?? derivedEarlyCount),
+    hiddenSplitCount: nonNegInt(rawStats?.hiddenSplitCount ?? rawStats?.hidden_split_count ?? derivedHiddenSplitCount),
+  };
+
+  // Terminal usage breakdown (parse explicit array or derive from trades)
+  const terminals: ExplorerAddressData["terminals"] = [];
+  if (Array.isArray(page.terminals)) {
+    for (const item of page.terminals) {
+      let code: number;
+      let count: number;
+      let maskedCount: number;
+      if (Array.isArray(item)) {
+        code = toOriginCode(item[0]);
+        count = nonNegInt(item[1]);
+        maskedCount = nonNegInt(item[2]);
+      } else {
+        const obj = record(item);
+        code = toOriginCode(obj.code ?? obj.origin);
+        count = nonNegInt(obj.count);
+        maskedCount = nonNegInt(obj.maskedCount ?? obj.masked_count ?? obj.masked);
+      }
+      if (code !== ORIGIN.NONE && count > 0) {
+        terminals.push({ code, count, maskedCount });
+      }
+    }
+  } else if (trades.length > 0) {
+    const byTerm = new Map<number, { count: number; maskedCount: number }>();
+    for (const t of trades) {
+      if (t.origin === ORIGIN.NONE) continue;
+      const cur = byTerm.get(t.origin) ?? { count: 0, maskedCount: 0 };
+      cur.count += 1;
+      if (t.masked !== ORIGIN.NONE && t.masked !== t.origin) cur.maskedCount += 1;
+      byTerm.set(t.origin, cur);
+    }
+    for (const [code, counts] of [...byTerm.entries()].sort((a, b) => b[1].count - a[1].count || a[0] - b[0])) {
+      terminals.push({ code, count: counts.count, maskedCount: counts.maskedCount });
+    }
+  }
+
+  // Mask events breakdown (parse explicit array or derive from trades)
+  const maskEvents: ExplorerAddressData["maskEvents"] = [];
+  const rawMaskEvents = page.maskEvents ?? page.mask_events;
+  if (Array.isArray(rawMaskEvents)) {
+    for (const item of rawMaskEvents) {
+      let real: number;
+      let decoy: number;
+      let maskKind: number;
+      let count: number;
+      if (Array.isArray(item)) {
+        real = toOriginCode(item[0]);
+        decoy = toOriginCode(item[1]);
+        maskKind = toMaskKindCode(item[2]);
+        count = nonNegInt(item[3]);
+      } else {
+        const obj = record(item);
+        real = toOriginCode(obj.real ?? obj.origin);
+        decoy = toOriginCode(obj.decoy ?? obj.masked);
+        maskKind = toMaskKindCode(obj.maskKind ?? obj.mask_kind);
+        count = nonNegInt(obj.count);
+      }
+      if (decoy !== ORIGIN.NONE && count > 0) {
+        maskEvents.push({ real, decoy, maskKind, count });
+      }
+    }
+  } else if (trades.length > 0) {
+    const byMask = new Map<string, { real: number; decoy: number; maskKind: number; count: number }>();
+    for (const t of trades) {
+      if (t.masked === ORIGIN.NONE || t.masked === t.origin) continue;
+      const key = `${t.origin}:${t.masked}:${t.maskKind}`;
+      const cur = byMask.get(key) ?? { real: t.origin, decoy: t.masked, maskKind: t.maskKind, count: 0 };
+      cur.count += 1;
+      byMask.set(key, cur);
+    }
+    maskEvents.push(...[...byMask.values()].sort((a, b) => b.count - a.count));
+  }
+
+  // Kind classification
+  let kind: ExplorerAddressData["kind"] = "wallet";
+  if (typeof page.kind === "string" && VALID_ADDRESS_KINDS.has(page.kind as ExplorerAddressData["kind"])) {
+    kind = page.kind as ExplorerAddressData["kind"];
+  } else if (account?.executable || programLabel(address)) {
+    kind = "program";
+  } else if (mintInfo) {
+    kind = "mint";
+  } else if (page.isPool === true || page.pool === true) {
+    kind = "pool";
+  }
+
+  const knownFunder = KNOWN_FUNDERS.get(address);
+  const label = cleanText(page.label, 48) ?? knownFunder?.label ?? programLabel(address) ?? null;
+  const labelKind = coerceFunderKind(page.labelKind ?? page.label_kind) ?? knownFunder?.kind ?? null;
+
+  const rpcTokens: ExplorerAddressData["rpcTokens"] = [];
+  for (const item of list(page.rpcTokens ?? page.rpc_tokens)) {
+    const obj = record(item);
+    const mint = isAddress(obj.mint) ? obj.mint : null;
+    const amount = finiteNonNeg(obj.amount);
+    if (mint && amount !== null && amount > 0) rpcTokens.push({ mint, amount });
+  }
+
+  const source: ExplorerAddressData["source"] =
+    page.source === "blood+rpc" || page.source === "rpc" ? page.source : "blood";
+
+  return {
+    address,
+    kind,
+    source,
+    label,
+    labelKind,
+    solPrice,
+    solBalance,
+    account,
+    fundingChain,
+    fundedChildren,
+    mintInfo,
+    maker,
+    stats,
+    terminals,
+    maskEvents,
+    positions,
+    trades,
+    rpcTokens,
+  };
+}

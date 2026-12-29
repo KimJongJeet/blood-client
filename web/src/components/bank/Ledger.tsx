@@ -3,6 +3,7 @@
 import { ArrowUpRight } from "@phosphor-icons/react";
 import { type RefObject, useState } from "react";
 import type { Bank } from "@/lib/bank-types";
+import { elsewhere } from "@/lib/block";
 import { short, span } from "@/lib/format";
 import { Belt } from "../Belt";
 import { Button } from "../Button";
@@ -34,7 +35,7 @@ export function Ledger({ bank, tab, onTab, place }: { bank: Bank; tab: Tab; onTa
             </button>
           ))}
         </div>
-        {bank.wallet && <a href={`https://solscan.io/account/${bank.wallet}`} target="_blank" rel="noreferrer" className="group flex items-center gap-2 whitespace-nowrap text-[17px] font-semibold text-accent transition-colors hover:text-white">
+        {bank.wallet && <a href={elsewhere("address", bank.wallet)} target="_blank" rel="noreferrer" className="group flex items-center gap-2 whitespace-nowrap text-[17px] font-semibold text-accent transition-colors hover:text-white">
           <span className="max-sm:hidden">The bank's wallet</span><span className="sm:hidden">Wallet</span> <ArrowUpRight size={18} weight="bold" className="transition-transform group-hover:-translate-y-0.5 group-hover:translate-x-0.5" />
         </a>}
       </div>
@@ -50,7 +51,7 @@ export function Ledger({ bank, tab, onTab, place }: { bank: Bank; tab: Tab; onTa
             const [size, price] = buys ? [second ?? 0, (first * bank.usd) / (second || 1)] : [first, 0];
             return (
               <li key={signature} className="border-t border-white/10 first:border-t-0" style={{ height: ROW }}>
-                <a href={`https://solscan.io/tx/${signature}`} target="_blank" rel="noreferrer" className={`${columns} group h-full text-[17px] tabular-nums transition-colors hover:bg-blood/12`}>
+                <a href={elsewhere("tx", signature)} target="_blank" rel="noreferrer" className={`${columns} group h-full text-[17px] tabular-nums transition-colors hover:bg-blood/12`}>
                   <span className="min-w-0">
                     <span className="block truncate text-[18px] font-semibold">{buys ? `${coins(size)} ${ticker(bank)}` : `${listed(size)}${unit(bank)}`}</span>
                     <span className="mt-0.5 block text-[15px] text-white/60 lg:hidden">{span((bank.at - at) / 1000)} ago</span>

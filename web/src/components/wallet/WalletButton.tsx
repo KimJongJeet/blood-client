@@ -485,6 +485,8 @@ function ExternalAccount({
           href={elsewhere("address", address)}
           target="_blank"
           rel="noreferrer"
+          title="Open in Blood Explorer"
+          aria-label="Open wallet in Blood Explorer"
           className="flex h-[50px] items-center justify-center gap-2 rounded-[13px] border border-white/15 transition-colors hover:border-white/40"
         >
           Explorer <ArrowUpRight size={18} weight="bold" />

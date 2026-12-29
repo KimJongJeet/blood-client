@@ -1,0 +1,1284 @@
+/// Zero-RPC live Solana Explorer runtime index and JSON API inside Blood SVM.
+///
+/// Maintains bounded circular buffers in RAM (~6 MB total) of the last 256 executed blocks
+/// and 20,000 recent coin, external-venue, and SOL funding transactions, without modifying the
+/// `BLOODMK1` binary snapshot format. Serves 4 live JSON endpoints under `/market/explorer/...`:
+///   - `/market/explorer/overview`
+///   - `/market/explorer/block/<SLOT>`
+///   - `/market/explorer/tx/<SIG>`
+///   - `/market/explorer/address/<ADDRESS>`
+namespace svm
+
+/// Bounded capacities for live explorer rings (~6 MB total RAM).
+pub const EXP_BLOCKS_FULL: u64 = 256
+pub const EXP_TXS_FULL: u64 = 20_000
+
+/// Transaction kind codes emitted by explorer endpoints.
+pub const EXP_KIND_OTHER: u8 = 0
+pub const EXP_KIND_BUY: u8 = 1
+pub const EXP_KIND_SELL: u8 = 2
+pub const EXP_KIND_CREATE: u8 = 3
+pub const EXP_KIND_FUNDING: u8 = 4
+pub const EXP_KIND_TRANSFER: u8 = 5
+
+priv const EXP_OVERVIEW_BLOCKS: u64 = 40
+priv const EXP_OVERVIEW_TXS: u64 = 40
+priv const EXP_OVERVIEW_FUNDINGS: u64 = 30
+priv const EXP_BLOCK_TXS: u64 = 100
+priv const EXP_ADDR_HOPS: u64 = 3
+priv const EXP_ADDR_CHILDREN: u64 = 24
+priv const EXP_ADDR_POSITIONS: u64 = 40
+priv const EXP_ADDR_TRADES: u64 = 60
+
+/// Summary of one Solana block processed by Blood SVM.
+@derive(Copy)
+pub struct ExpBlock {
+    slot: u64
+    parent: u64
+    at: u64
+    late_ms: u64
+    tx_count: u32
+    ran: u32
+    passed: u32
+    exec_us: u32
+    births: u32
+    swaps: u32
+    fundings: u32
+    masked_count: u32
+    hash: Key
+}
+
+/// Summary of one recent coin, external-venue, or SOL funding transaction.
+@derive(Copy)
+pub struct ExpTx {
+    seal: [u8; 64]
+    slot: u64
+    at: u32
+    ok: bool
+    kind: u8
+    signer: Key
+    mint: Key
+    sol_lamports: u64
+    usd: f32
+    tokens: f32
+    price_usd: f32
+    origin: u8
+    masked: u8
+    mask_kind: u8
+    program: Key
+    fee: u64
+    units: u64
+    accounts: u16
+    ix_count: u8
+    funder: Key
+}
+
+/// Per-block activity counters accumulated while stepping through a block's transactions.
+@derive(Copy)
+priv struct ExpBlockAcc {
+    births: u32
+    swaps: u32
+    fundings: u32
+    masked_count: u32
+}
+
+/// Pure runtime RAM circular index powering Blood Explorer.
+pub struct Explorer {
+    blocks: Vec<ExpBlock>
+    block_index: std.SecureMap<u64, u32>
+    block_cursor: u64
+    txs: Vec<ExpTx>
+    tx_index: std.SecureMap<Key, u32>
+    tx_cursor: u64
+}
+
+pub fn Explorer.new(secret: std.crypto.SipKey) -> Explorer {
+    Explorer {
+        blocks: [],
+        block_index: std.SecureMap.with_key(secret),
+        block_cursor: 0,
+        txs: [],
+        tx_index: std.SecureMap.with_key(secret),
+        tx_cursor: 0,
+    }
+}
+
+/// Derives a 32-byte map key from the first half of a 64-byte ed25519 transaction signature.
+/// Callers MUST verify full 64-byte equality on lookup.
+pub fn exp_seal_key(seal: [u8; 64]) -> Key {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = seal[i] }
+    Key { bytes: out }
+}
+
+/// Maps one ASCII base58 character to its 0..57 digit value.
+priv fn exp_b58_digit(c: u8) -> Option<u64> {
+    for k in 0..58 {
+        if LETTERS.byte(k) == c { return .Some(k) }
+    }
+    .None
+}
+
+/// Decodes a canonical 64-byte base58 Solana transaction signature (80..90 base58 characters).
+/// Returns `.None` on invalid length, invalid characters, 64-byte overflow, or non-canonical leading `'1'`s.
+pub fn exp_parse_seal(text: [u8]) -> Option<[u8; 64]> {
+    if text.len() < 80 || text.len() > 90 { return .None }
+    let leading_ones: u64 = 0
+    while leading_ones < text.len() && text[leading_ones] == '1' { leading_ones += 1 }
+    if leading_ones >= 64 { return .None }
+
+    let out: [u8; 64] = [0; 64]
+    for i in 0..text.len() {
+        let carry = exp_b58_digit(text[i])?
+        for k in 0..64 {
+            let at = 63 - k
+            let sum = out[at].to_u64() * 58 + carry
+            out[at] = (sum & 0xff).to_u8()
+            carry = sum >> 8
+        }
+        if carry != 0 { return .None }
+    }
+
+    let leading_zeros: u64 = 0
+    while leading_zeros < 64 && out[leading_zeros] == 0 { leading_zeros += 1 }
+    if leading_zeros != leading_ones { return .None }
+    .Some(out)
+}
+
+/// Index of the most recently inserted entry in a circular ring buffer `(len > 0)`.
+priv fn exp_ring_newest(len: u64, cursor: u64, cap: u64) -> u64 {
+    if len < cap { len - 1 } else { (cursor + len - 1) % len }
+}
+
+/// Records one completed Solana block into the bounded `EXP_BLOCKS_FULL` ring.
+pub fn Explorer.record_block(mut e: Explorer, b: ExpBlock) {
+    if e.block_index.get_cloned(b.slot) is .Some(existing) {
+        let ei = existing.to_u64()
+        if ei < e.blocks.len() && e.blocks[ei].slot == b.slot {
+            e.blocks[ei] = b
+            return
+        }
+    }
+    if e.blocks.len() < EXP_BLOCKS_FULL {
+        let place = e.blocks.len().to_u32()
+        e.blocks.push(b)
+        e.block_index.insert(b.slot, place)
+        return
+    }
+    let slot_idx = e.block_cursor % EXP_BLOCKS_FULL
+    let old = e.blocks[slot_idx]
+    if e.block_index.get_cloned(old.slot) is .Some(existing) {
+        if existing.to_u64() == slot_idx { let _ = e.block_index.remove(old.slot) }
+    }
+    e.blocks[slot_idx] = b
+    e.block_index.insert(b.slot, slot_idx.to_u32())
+    e.block_cursor = (slot_idx + 1) % EXP_BLOCKS_FULL
+}
+
+/// Looks up a recent block by slot number in O(1).
+pub fn Explorer.get_block(e: Explorer, slot: u64) -> Option<ExpBlock> {
+    let idx = e.block_index.get_cloned(slot)?.to_u64()
+    if idx < e.blocks.len() && e.blocks[idx].slot == slot { .Some(e.blocks[idx]) } else { .None }
+}
+
+/// Records one transaction into the bounded `EXP_TXS_FULL` ring.
+pub fn Explorer.record_tx(mut e: Explorer, tx: ExpTx) {
+    let k = exp_seal_key(tx.seal)
+    if e.tx_index.get_cloned(k) is .Some(existing) {
+        let ei = existing.to_u64()
+        if ei < e.txs.len() && std.bytes.eq(e.txs[ei].seal, tx.seal) {
+            e.txs[ei] = tx
+            return
+        }
+    }
+    if e.txs.len() < EXP_TXS_FULL {
+        let place = e.txs.len().to_u32()
+        e.txs.push(tx)
+        e.tx_index.insert(k, place)
+        return
+    }
+    let slot_idx = e.tx_cursor % EXP_TXS_FULL
+    let old = e.txs[slot_idx]
+    let old_key = exp_seal_key(old.seal)
+    if e.tx_index.get_cloned(old_key) is .Some(existing) {
+        if existing.to_u64() == slot_idx { let _ = e.tx_index.remove(old_key) }
+    }
+    e.txs[slot_idx] = tx
+    e.tx_index.insert(k, slot_idx.to_u32())
+    e.tx_cursor = (slot_idx + 1) % EXP_TXS_FULL
+}
+
+/// Looks up a recent transaction by its full 64-byte signature in O(1).
+pub fn Explorer.get_tx(e: Explorer, seal: [u8; 64]) -> Option<ExpTx> {
+    let idx = e.tx_index.get_cloned(exp_seal_key(seal))?.to_u64()
+    if idx < e.txs.len() && std.bytes.eq(e.txs[idx].seal, seal) { .Some(e.txs[idx]) } else { .None }
+}
+
+/// Extracts the first 64-byte ed25519 signature safely from a serialized Solana transaction.
+priv fn exp_read_seal(raw: [u8], signers: u64) -> Option<[u8; 64]> {
+    if raw.len() < 65 || signers == 0 { return .None }
+    let from: u64 = if raw[0] == 0x81 {
+        let sig_bytes = signers * 64
+        if raw.len() < sig_bytes { return .None }
+        raw.len() - sig_bytes
+    } else {
+        1
+    }
+    if from + 64 > raw.len() { return .None }
+    let seal: [u8; 64] = [0; 64]
+    for i in 0..64 { seal[i] = raw[from + i] }
+    .Some(seal)
+}
+
+/// Parses the newly minted token pubkey out of a pump.fun `COIN_CREATED` event payload.
+priv fn exp_extract_created_mint(data: [u8]) -> Option<Key> {
+    if data.len() < 48 { return .None }
+    let r = std.bytes.Reader.new(data[16..])
+    let _ = coin_text(mut r, 64)?
+    let _ = coin_text(mut r, 24)?
+    let _ = coin_text(mut r, 300)?
+    .Some(key_at(r.take(32)?, 0))
+}
+
+/// Picks the primary invoked program key from a transaction's top-level instructions, skipping compute/system/memo utility programs.
+priv fn exp_primary_program(t: Transaction, keys: [Key], fallback: Key) -> Key {
+    for i in 0..t.orders.len() {
+        let pi = t.orders[i].program
+        if pi >= keys.len() { continue }
+        let p = keys[pi]
+        if p == COMPUTE_BUDGET || p == SYSTEM || p == ORIGIN_MEMO_V2 || p == ORIGIN_MEMO_V1 || p == ORIGIN_ATA { continue }
+        return p
+    }
+    if fallback != SYSTEM { return fallback }
+    if t.orders.len() > 0 && t.orders[0].program < keys.len() { return keys[t.orders[0].program] }
+    SYSTEM
+}
+
+/// Records newly observed SOL funding edges produced by `Market.hear_funders` during `Live.step`.
+pub fn Market.exp_record_step_funding(
+    mut m: Market,
+    t: Transaction,
+    raw: [u8],
+    keys: [Key],
+    fund_len_before: u64,
+    fund_cur_before: u64,
+    mut acc: ExpBlockAcc,
+) {
+    let fund_len_after = m.funders.ring.len()
+    let fund_cur_after = m.funders.cursor
+    if fund_len_after == fund_len_before && fund_cur_after == fund_cur_before { return }
+
+    let added: u64 = 0
+    let total_lamports: u64 = 0
+    let first_funder = SYSTEM
+
+    if fund_len_before < FUNDERS_FULL {
+        for idx in fund_len_before..fund_len_after {
+            let e = m.funders.ring[idx]
+            if added == 0 { first_funder = e.funder }
+            total_lamports = add_sat_u64(total_lamports, e.lamports)
+            added += 1
+        }
+        if fund_len_after == FUNDERS_FULL && fund_cur_after > 0 {
+            for idx in 0..fund_cur_after {
+                let e = m.funders.ring[idx]
+                if added == 0 { first_funder = e.funder }
+                total_lamports = add_sat_u64(total_lamports, e.lamports)
+                added += 1
+            }
+        }
+    } else {
+        let idx = fund_cur_before % FUNDERS_FULL
+        while idx != fund_cur_after {
+            let e = m.funders.ring[idx]
+            if added == 0 { first_funder = e.funder }
+            total_lamports = add_sat_u64(total_lamports, e.lamports)
+            added += 1
+            idx = (idx + 1) % FUNDERS_FULL
+        }
+    }
+    if added == 0 { return }
+    acc.fundings += added.to_u32()
+
+    let .Some(seal) = exp_read_seal(raw, t.signers) else { return }
+    let signer = if keys.len() > 0 { keys[0] } else { first_funder }
+    let sol_amt = total_lamports.to_f64() / 1_000_000_000.0
+    let usd = if m.sol > 0.0 && sol_amt.is_finite() { (sol_amt * m.sol).to_f32() } else { 0.0f32 }
+    let funder = match m.funders.get(signer) {
+        .Some(fe) => fe.funder,
+        .None => first_funder,
+    }
+    m.explorer.record_tx(ExpTx {
+        seal,
+        slot: m.slot,
+        at: m.now.to_u32(),
+        ok: true,
+        kind: EXP_KIND_FUNDING,
+        signer,
+        mint: SYSTEM,
+        sol_lamports: total_lamports,
+        usd,
+        tokens: 0.0,
+        price_usd: 0.0,
+        origin: ORIGIN_NONE,
+        masked: ORIGIN_NONE,
+        mask_kind: MASK_NONE,
+        program: SYSTEM,
+        fee: SIGNATURE_FEE * t.signers,
+        units: 0,
+        accounts: less(keys.len(), 65_535).to_u16(),
+        ix_count: less(t.orders.len(), 255).to_u8(),
+        funder,
+    })
+}
+
+/// Records a passing coin or external-venue transaction into `m.explorer` and updates per-block counters.
+pub fn Market.exp_record_step_tx(
+    mut m: Market,
+    t: Transaction,
+    keys: [Key],
+    seal: [u8; 64],
+    o: Outcome,
+    want_venue: bool,
+    made_before: u64,
+    trades_before: u64,
+    mut acc: ExpBlockAcc,
+) {
+    let new_births = m.made - made_before
+    let new_trades = m.trades - trades_before
+    acc.births += new_births.to_u32()
+    if new_trades > 0 { acc.swaps += new_trades.to_u32() }
+    if o.origin.masked != ORIGIN_NONE { acc.masked_count += 1 }
+
+    let kind = EXP_KIND_OTHER
+    let mint = SYSTEM
+    let sol_lamports: u64 = 0
+    let usd: f32 = 0.0
+    let tokens: f32 = 0.0
+    let price_usd: f32 = 0.0
+    let fallback_prog = SYSTEM
+
+    let created_mint = SYSTEM
+    let trade_mint = SYSTEM
+    let trade_buy = false
+    let trade_found = false
+    let trade_money_raw: u64 = 0
+    let trade_is_sol = false
+
+    for i in 0..o.events.len() {
+        let ev: view Event = o.events[i]
+        let data: [u8] = ev.data
+        if data.len() < 16 || !std.bytes.eq(data[0..8], COIN_TOLD) { continue }
+        let tag = std.bytes.load_u64_le(data, 8)
+        if ev.program == PUMP {
+            if tag == COIN_CREATED && created_mint == SYSTEM {
+                if exp_extract_created_mint(data) is .Some(cm) {
+                    created_mint = cm
+                    if fallback_prog == SYSTEM { fallback_prog = PUMP }
+                }
+            } else if tag == COIN_TRADED && data.len() >= 270 && !trade_found {
+                trade_mint = key_at(data, 16)
+                trade_buy = data[64] == 1
+                trade_found = true
+                trade_money_raw = std.bytes.load_u64_le(data, 48)
+                trade_is_sol = true
+                let tail = 270 + std.bytes.load_u32_le(data, 266).to_u64()
+                if data.len() >= tail + 37 {
+                    let at = tail + 37 + less(std.bytes.load_u32_le(data, tail + 33).to_u64(), 1_000) * 34
+                    if data.len() >= at + 56 && coin_quote(key_at(data, at)) != WRAPPED {
+                        trade_is_sol = false
+                    }
+                }
+                if fallback_prog == SYSTEM { fallback_prog = PUMP }
+            } else if tag == COIN_MOVED && data.len() >= 176 && mint == SYSTEM {
+                mint = key_at(data, 48)
+                if fallback_prog == SYSTEM { fallback_prog = PUMP }
+            }
+        } else if ev.program == POOLS && (tag == COIN_BOUGHT || tag == COIN_SOLD) && data.len() >= 368 && !trade_found {
+            if m.spots.get_cloned(key_at(data, 128)) is .Some(place) {
+                if place < m.coins.len() {
+                    trade_mint = m.coins[place].mint
+                    trade_buy = tag == COIN_BOUGHT
+                    trade_found = true
+                    trade_money_raw = std.bytes.load_u64_le(data, 72)
+                    trade_is_sol = m.coins[place].quote == WRAPPED
+                    if fallback_prog == SYSTEM { fallback_prog = POOLS }
+                }
+            }
+        }
+    }
+
+    if !trade_found && want_venue && new_trades > 0 {
+        for k in keys {
+            let .Some(vidx) = m.venues.find_pool(k) else { continue }
+            let vp: view VenuePool = m.venues.pools[vidx]
+            let .Some(place) = m.find(vp.base) else { continue }
+            let c: view Coin = m.coins[place]
+            if c.trades.len() == 0 { continue }
+            let last = c.trades[c.trades.len() - 1]
+            if !std.bytes.eq(last.seal, seal) { continue }
+            trade_mint = vp.base
+            trade_buy = last.buy
+            trade_found = true
+            trade_is_sol = c.quote == WRAPPED
+            if trade_is_sol {
+                let lam = last.money.to_f64() * 1_000_000_000.0
+                if lam.is_finite() && lam > 0.0 { trade_money_raw = lam.to_u64() }
+            }
+            if fallback_prog == SYSTEM {
+                fallback_prog = if vp.kind == VENUE_RAYDIUM_V4 {
+                    RAYDIUM_V4
+                } else if vp.kind == VENUE_RAYDIUM_CPMM {
+                    RAYDIUM_CPMM
+                } else if vp.kind == VENUE_METEORA_DAMM {
+                    METEORA_DAMM
+                } else {
+                    SYSTEM
+                }
+            }
+            break
+        }
+    }
+
+    if created_mint != SYSTEM {
+        kind = EXP_KIND_CREATE
+        mint = created_mint
+    } else if trade_found {
+        kind = if trade_buy { EXP_KIND_BUY } else { EXP_KIND_SELL }
+        mint = trade_mint
+    }
+
+    if trade_found {
+        if m.find(trade_mint) is .Some(place) {
+            let c: view Coin = m.coins[place]
+            let match_idx: u64 = NO_PLACE
+            let ti = c.trades.len()
+            let checked: u64 = 0
+            while ti > 0 && checked < 8 {
+                ti -= 1
+                checked += 1
+                if std.bytes.eq(c.trades[ti].seal, seal) {
+                    if c.trades[ti].buy == trade_buy { match_idx = ti; break }
+                    if match_idx == NO_PLACE { match_idx = ti }
+                }
+            }
+            if match_idx != NO_PLACE {
+                let tr = c.trades[match_idx]
+                let money_f = tr.money.to_f64()
+                let rate_f = tr.rate.to_f64()
+                let usd_f = money_f * rate_f
+                usd = if usd_f.is_finite() { usd_f.to_f32() } else { 0.0f32 }
+                tokens = tr.coins
+                let p_f = tr.price.to_f64() * rate_f
+                price_usd = if p_f.is_finite() { p_f.to_f32() } else { 0.0f32 }
+                if trade_is_sol && trade_money_raw > 0 {
+                    sol_lamports = trade_money_raw
+                } else if c.quote == WRAPPED && money_f.is_finite() && money_f > 0.0 {
+                    sol_lamports = (money_f * 1_000_000_000.0).to_u64()
+                } else if m.sol > 0.0 && usd_f.is_finite() && usd_f > 0.0 {
+                    sol_lamports = (usd_f / m.sol * 1_000_000_000.0).to_u64()
+                }
+            }
+        }
+    } else if kind == EXP_KIND_CREATE {
+        if m.find(created_mint) is .Some(place) {
+            let c: view Coin = m.coins[place]
+            let p_f = c.price * m.rate(c.quote)
+            if p_f.is_finite() && p_f > 0.0 { price_usd = p_f.to_f32() }
+        }
+    } else if o.holdings.len() > 0 {
+        let picked_idx: u64 = NO_PLACE
+        for i in 0..o.holdings.len() {
+            let h = o.holdings[i]
+            if h.after == h.before { continue }
+            if m.find(h.mint) is .Some(_) { picked_idx = i; break }
+            if picked_idx == NO_PLACE { picked_idx = i }
+        }
+        if picked_idx != NO_PLACE {
+            let h = o.holdings[picked_idx]
+            kind = EXP_KIND_TRANSFER
+            mint = h.mint
+            let delta = if h.after > h.before { h.after - h.before } else { h.before - h.after }
+            if m.find(h.mint) is .Some(place) {
+                let c: view Coin = m.coins[place]
+                let amt = delta.to_f64() / c.small
+                tokens = amt.to_f32()
+                let p_f = c.price * m.rate(c.quote)
+                if p_f.is_finite() && p_f > 0.0 {
+                    price_usd = p_f.to_f32()
+                    usd = (amt * p_f).to_f32()
+                }
+            } else if h.mint == WRAPPED {
+                sol_lamports = delta
+                let amt = delta.to_f64() / 1_000_000_000.0
+                tokens = amt.to_f32()
+                if m.sol > 0.0 {
+                    price_usd = m.sol.to_f32()
+                    usd = (amt * m.sol).to_f32()
+                }
+            }
+            if fallback_prog == SYSTEM { fallback_prog = TOKEN }
+        }
+    }
+
+    if kind == EXP_KIND_OTHER && o.events.len() == 0 { return }
+
+    let signer = if keys.len() > 0 { keys[0] } else { SYSTEM }
+    let funder = match m.funders.get(signer) { .Some(fe) => fe.funder, .None => SYSTEM }
+    let program = exp_primary_program(t, keys, fallback_prog)
+
+    m.explorer.record_tx(ExpTx {
+        seal,
+        slot: m.slot,
+        at: m.now.to_u32(),
+        ok: true,
+        kind,
+        signer,
+        mint,
+        sol_lamports,
+        usd,
+        tokens,
+        price_usd,
+        origin: o.origin.real,
+        masked: o.origin.masked,
+        mask_kind: o.origin.kind,
+        program,
+        fee: SIGNATURE_FEE * t.signers,
+        units: o.units,
+        accounts: less(keys.len(), 65_535).to_u16(),
+        ix_count: less(t.orders.len(), 255).to_u8(),
+        funder,
+    })
+}
+
+/// Parses an unsigned decimal integer up to 19 digits (for Solana slot paths).
+priv fn exp_parse_u64(text: [u8]) -> Option<u64> {
+    if text.len() == 0 || text.len() > 19 { return .None }
+    let out: u64 = 0
+    for b in text {
+        if b < '0' || b > '9' { return .None }
+        out = out * 10 + (b - '0').to_u64()
+    }
+    .Some(out)
+}
+
+/// Resolves a human-readable symbol for a mint if known, or `.None`.
+priv fn Market.exp_mint_symbol(m: Market, mint: Key) -> Option<str> {
+    if mint == SYSTEM { return .None }
+    if mint == WRAPPED { return .Some("SOL") }
+    if mint == USDC { return .Some("USDC") }
+    if mint == PUMP_TOKEN { return .Some("PUMP") }
+    if m.find(mint) is .Some(place) {
+        if m.coins[place].symbol.len() > 0 { return .Some(m.coins[place].symbol.clone()) }
+    }
+    .None
+}
+
+/// Resolves a human-readable name for a mint if known, or `.None`.
+priv fn Market.exp_mint_name(m: Market, mint: Key) -> Option<str> {
+    if mint == SYSTEM { return .None }
+    if mint == WRAPPED { return .Some("Wrapped SOL") }
+    if mint == USDC { return .Some("USD Coin") }
+    if mint == PUMP_TOKEN { return .Some("Pump") }
+    if m.find(mint) is .Some(place) {
+        if m.coins[place].name.len() > 0 { return .Some(m.coins[place].name.clone()) }
+    }
+    .None
+}
+
+priv fn exp_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+priv fn exp_page_head(m: Market) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16_384)
+    out.push_str("{\"at\":")
+    out.push_u64(m.now)
+    out.push_str(",\"since\":")
+    out.push_u64(m.since)
+    out.push_str(",\"sol\":")
+    page_figure(mut out, m.sol)
+    out
+}
+
+priv fn exp_coin_supply(c: Coin, store: Store) -> u64 {
+    let place = store.place(c.mint)
+    if place != NO_PLACE && store.kept[place].account.data.len() >= 44 {
+        return std.bytes.load_u64_le(store.kept[place].account.data, 36)
+    }
+    c.supply
+}
+
+/// Emits one 13-element block tuple:
+/// `[slot, parent, at, late_ms, tx_count, ran, passed, exec_us, births, swaps, fundings, masked_count, "hash"]`
+priv fn exp_push_block(mut out: std.bytes.Bytes, b: ExpBlock) {
+    out.push_byte('[')
+    out.push_u64(b.slot)
+    page_count(mut out, b.parent)
+    page_count(mut out, b.at)
+    page_count(mut out, b.late_ms)
+    page_count(mut out, b.tx_count.to_u64())
+    page_count(mut out, b.ran.to_u64())
+    page_count(mut out, b.passed.to_u64())
+    page_count(mut out, b.exec_us.to_u64())
+    page_count(mut out, b.births.to_u64())
+    page_count(mut out, b.swaps.to_u64())
+    page_count(mut out, b.fundings.to_u64())
+    page_count(mut out, b.masked_count.to_u64())
+    out.push_byte(',')
+    page_quoted(mut out, b.hash.text())
+    out.push_byte(']')
+}
+
+/// Emits one 15-element transaction tuple:
+/// `["sig", slot, at, ok_01, kind, "signer", "mint_or_null", "symbol_or_null", sol, usd, origin, masked, mask_kind, units, fee]`
+priv fn Market.exp_push_tx_row(m: Market, mut out: std.bytes.Bytes, tx: ExpTx) {
+    out.push_byte('[')
+    page_quoted(mut out, page_seal(tx.seal))
+    page_count(mut out, tx.slot)
+    page_count(mut out, tx.at.to_u64())
+    page_count(mut out, if tx.ok { 1 } else { 0 })
+    page_count(mut out, tx.kind.to_u64())
+    out.push_byte(',')
+    page_quoted(mut out, tx.signer.text())
+    out.push_byte(',')
+    if tx.mint == SYSTEM { out.push_str("null") } else { page_quoted(mut out, tx.mint.text()) }
+    out.push_byte(',')
+    match m.exp_mint_symbol(tx.mint) {
+        .Some(sym) => page_quoted(mut out, sym),
+        .None => out.push_str("null"),
+    }
+    page_next(mut out, tx.sol_lamports.to_f64() / 1_000_000_000.0)
+    page_next(mut out, tx.usd.to_f64())
+    page_count(mut out, tx.origin.to_u64())
+    page_count(mut out, tx.masked.to_u64())
+    page_count(mut out, tx.mask_kind.to_u64())
+    page_count(mut out, tx.units)
+    page_count(mut out, tx.fee)
+    out.push_byte(']')
+}
+
+/// Routes `/market/explorer/...` endpoints.
+pub fn Market.page_explorer(m: Market, store: Store, parts: [Vec<u8>]) -> Option<Vec<u8>> {
+    if parts.len() < 3 { return .None }
+    let sub: [u8] = parts[2]
+    if sub.eq(b"overview") { return .Some(m.page_explorer_overview()) }
+    if parts.len() < 4 { return .None }
+    if sub.eq(b"block") {
+        let slot = exp_parse_u64(parts[3])?
+        return m.page_explorer_block(slot)
+    }
+    if sub.eq(b"tx") {
+        let seal = exp_parse_seal(parts[3])?
+        return m.page_explorer_tx(seal)
+    }
+    if sub.eq(b"address") {
+        let addr = page_key(parts[3])?
+        return .Some(m.page_explorer_address(store, addr))
+    }
+    .None
+}
+
+/// `/market/explorer/overview`: latest up to 40 blocks, 40 txs, and 30 pure SOL fundings newest-first.
+priv fn Market.page_explorer_overview(m: Market) -> Vec<u8> {
+    let out = exp_page_head(m)
+    out.push_str(",\"slot\":")
+    out.push_u64(m.slot)
+
+    out.push_str(",\"blocks\":[")
+    let b_len = m.explorer.blocks.len()
+    if b_len > 0 {
+        let count = less(b_len, EXP_OVERVIEW_BLOCKS)
+        let idx = exp_ring_newest(b_len, m.explorer.block_cursor, EXP_BLOCKS_FULL)
+        for step in 0..count {
+            if step > 0 { out.push_byte(',') }
+            exp_push_block(mut out, m.explorer.blocks[idx])
+            idx = if idx == 0 { b_len - 1 } else { idx - 1 }
+        }
+    }
+
+    out.push_str("],\"txs\":[")
+    let t_len = m.explorer.txs.len()
+    if t_len > 0 {
+        let count = less(t_len, EXP_OVERVIEW_TXS)
+        let idx = exp_ring_newest(t_len, m.explorer.tx_cursor, EXP_TXS_FULL)
+        for step in 0..count {
+            if step > 0 { out.push_byte(',') }
+            m.exp_push_tx_row(mut out, m.explorer.txs[idx])
+            idx = if idx == 0 { t_len - 1 } else { idx - 1 }
+        }
+    }
+
+    out.push_str("],\"fundings\":[")
+    let f_len = m.funders.ring.len()
+    if f_len > 0 {
+        let count = less(f_len, EXP_OVERVIEW_FUNDINGS)
+        let idx = exp_ring_newest(f_len, m.funders.cursor, FUNDERS_FULL)
+        for step in 0..count {
+            let fe = m.funders.ring[idx]
+            if step > 0 { out.push_byte(',') }
+            out.push_byte('[')
+            page_quoted(mut out, fe.wallet.text())
+            out.push_byte(',')
+            page_quoted(mut out, fe.funder.text())
+            page_next(mut out, fe.lamports.to_f64() / 1_000_000_000.0)
+            page_count(mut out, fe.at.to_u64())
+            page_count(mut out, fe.slot)
+            out.push_byte(']')
+            idx = if idx == 0 { f_len - 1 } else { idx - 1 }
+        }
+    }
+
+    out.push_str("]}")
+    out.into_vec()
+}
+
+/// `/market/explorer/block/<SLOT>`: block summary plus up to 100 matching transactions newest-first.
+priv fn Market.page_explorer_block(m: Market, slot: u64) -> Option<Vec<u8>> {
+    let blk = m.explorer.get_block(slot)?
+    let out = std.bytes.Bytes.with_capacity(8_192)
+    out.push_str("{\"at\":")
+    out.push_u64(m.now)
+    out.push_str(",\"sol\":")
+    page_figure(mut out, m.sol)
+    out.push_str(",\"block\":")
+    exp_push_block(mut out, blk)
+    out.push_str(",\"txs\":[")
+
+    let t_len = m.explorer.txs.len()
+    if t_len > 0 {
+        let idx = exp_ring_newest(t_len, m.explorer.tx_cursor, EXP_TXS_FULL)
+        let shown: u64 = 0
+        for _ in 0..t_len {
+            let tx = m.explorer.txs[idx]
+            if tx.slot == slot {
+                if shown > 0 { out.push_byte(',') }
+                m.exp_push_tx_row(mut out, tx)
+                shown += 1
+                if shown >= EXP_BLOCK_TXS { break }
+            }
+            idx = if idx == 0 { t_len - 1 } else { idx - 1 }
+        }
+    }
+
+    out.push_str("]}")
+    .Some(out.into_vec())
+}
+
+/// `/market/explorer/tx/<SIG>`: O(1) lookup in the 20,000-tx ring, returning `.None` if absent.
+priv fn Market.page_explorer_tx(m: Market, seal: [u8; 64]) -> Option<Vec<u8>> {
+    let tx = m.explorer.get_tx(seal)?
+    let out = std.bytes.Bytes.with_capacity(1_024)
+    out.push_str("{\"at\":")
+    out.push_u64(m.now)
+    out.push_str(",\"sol\":")
+    page_figure(mut out, m.sol)
+    out.push_str(",\"tx\":{\"sig\":")
+    page_quoted(mut out, page_seal(tx.seal))
+    out.push_str(",\"slot\":")
+    out.push_u64(tx.slot)
+    out.push_str(",\"at\":")
+    out.push_u64(tx.at.to_u64())
+    out.push_str(",\"ok\":")
+    exp_push_bool(mut out, tx.ok)
+    out.push_str(",\"kind\":")
+    out.push_u64(tx.kind.to_u64())
+    out.push_str(",\"signer\":")
+    page_quoted(mut out, tx.signer.text())
+    out.push_str(",\"mint\":")
+    if tx.mint == SYSTEM { out.push_str("null") } else { page_quoted(mut out, tx.mint.text()) }
+    out.push_str(",\"symbol\":")
+    match m.exp_mint_symbol(tx.mint) {
+        .Some(sym) => page_quoted(mut out, sym),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"name\":")
+    match m.exp_mint_name(tx.mint) {
+        .Some(nm) => page_quoted(mut out, nm),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"sol\":")
+    page_figure(mut out, tx.sol_lamports.to_f64() / 1_000_000_000.0)
+    out.push_str(",\"usd\":")
+    page_figure(mut out, tx.usd.to_f64())
+    out.push_str(",\"tokens\":")
+    page_figure(mut out, tx.tokens.to_f64())
+    out.push_str(",\"priceUsd\":")
+    page_figure(mut out, tx.price_usd.to_f64())
+    out.push_str(",\"origin\":")
+    out.push_u64(tx.origin.to_u64())
+    out.push_str(",\"masked\":")
+    out.push_u64(tx.masked.to_u64())
+    out.push_str(",\"maskKind\":")
+    out.push_u64(tx.mask_kind.to_u64())
+    out.push_str(",\"program\":")
+    page_quoted(mut out, tx.program.text())
+    out.push_str(",\"fee\":")
+    out.push_u64(tx.fee)
+    out.push_str(",\"units\":")
+    out.push_u64(tx.units)
+    out.push_str(",\"accounts\":")
+    out.push_u64(tx.accounts.to_u64())
+    out.push_str(",\"ixCount\":")
+    out.push_u64(tx.ix_count.to_u64())
+    out.push_str(",\"funder\":")
+    let funder_key = match m.funders.get(tx.signer) {
+        .Some(fe) => fe.funder,
+        .None => if tx.funder != SYSTEM && tx.funder != tx.signer { tx.funder } else { SYSTEM },
+    }
+    if funder_key == SYSTEM { out.push_str("null") } else { page_quoted(mut out, funder_key.text()) }
+    out.push_str("}}")
+    .Some(out.into_vec())
+}
+
+@derive(Copy)
+priv struct ExpPos {
+    coin_idx: u64
+    amount: f64
+    worth_usd: f64
+    bought_usd: f64
+    sold_usd: f64
+    buys: u32
+    sells: u32
+    early: bool
+    first_slot: u64
+    received: f64
+}
+
+@derive(Copy)
+priv struct ExpAddrTrade {
+    coin_idx: u64
+    seal: [u8; 64]
+    at: u32
+    buy: bool
+    sol: f64
+    usd: f64
+    tokens: f64
+    price_usd: f64
+    origin: u8
+    masked: u8
+    mask_kind: u8
+}
+
+@derive(Copy)
+priv struct ExpMaskAgg {
+    real: u8
+    decoy: u8
+    mask_kind: u8
+    count: u32
+}
+
+priv fn exp_pos_better(a: ExpPos, b: ExpPos) -> bool {
+    if a.worth_usd > b.worth_usd { return true }
+    if a.worth_usd < b.worth_usd { return false }
+    (a.bought_usd + a.sold_usd) > (b.bought_usd + b.sold_usd)
+}
+
+/// `/market/explorer/address/<ADDRESS>`: unified zero-RPC intelligence page for any valid Solana pubkey.
+priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<u8> {
+    let mint_place = m.find(addr)
+    let acc_place = store.place(addr)
+    let is_exec = acc_place != NO_PLACE && store.kept[acc_place].account.executable
+    let kind_str = if mint_place is .Some(_) {
+        "mint"
+    } else if m.spots.contains(addr) || m.venues.by_pool.contains(addr) {
+        "pool"
+    } else if is_exec || is_known_program(addr) {
+        "program"
+    } else {
+        "wallet"
+    }
+
+    let out = exp_page_head(m)
+    out.push_str(",\"address\":")
+    page_quoted(mut out, addr.text())
+    out.push_str(",\"kind\":")
+    page_quoted(mut out, kind_str)
+
+    // Account state from Blood SVM live store.
+    out.push_str(",\"account\":")
+    if acc_place != NO_PLACE {
+        let k: view Kept = store.kept[acc_place]
+        out.push_str("{\"lamports\":")
+        out.push_u64(k.account.lamports)
+        out.push_str(",\"owner\":")
+        page_quoted(mut out, k.account.owner.text())
+        out.push_str(",\"executable\":")
+        exp_push_bool(mut out, k.account.executable)
+        out.push_str(",\"dataLen\":")
+        out.push_u64(k.account.data.len())
+        out.push_str(",\"stale\":")
+        exp_push_bool(mut out, k.stale)
+        out.push_byte('}')
+    } else {
+        out.push_str("null")
+    }
+
+    // Funding ancestry (up to 3 hops, cycle-safe).
+    out.push_str(",\"fundingChain\":[")
+    let chain_seen: Vec<Key> = [addr]
+    let cur = addr
+    let hop: u64 = 0
+    while hop < EXP_ADDR_HOPS {
+        let .Some(fe) = m.funders.get(cur) else { break }
+        if hop > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        page_quoted(mut out, fe.wallet.text())
+        out.push_byte(',')
+        page_quoted(mut out, fe.funder.text())
+        page_next(mut out, fe.lamports.to_f64() / 1_000_000_000.0)
+        page_count(mut out, fe.at.to_u64())
+        page_count(mut out, fe.slot)
+        out.push_byte(']')
+        if holds(chain_seen, fe.funder) { break }
+        chain_seen.push(fe.funder)
+        cur = fe.funder
+        hop += 1
+    }
+
+    // Reverse funding lookup: newest up to 24 wallets funded by `addr`.
+    out.push_str("],\"fundedChildren\":[")
+    let f_len = m.funders.ring.len()
+    if f_len > 0 {
+        let idx = exp_ring_newest(f_len, m.funders.cursor, FUNDERS_FULL)
+        let matched: u64 = 0
+        for _ in 0..f_len {
+            let e = m.funders.ring[idx]
+            if e.funder == addr {
+                if matched > 0 { out.push_byte(',') }
+                out.push_byte('[')
+                page_quoted(mut out, e.wallet.text())
+                page_next(mut out, e.lamports.to_f64() / 1_000_000_000.0)
+                page_count(mut out, e.at.to_u64())
+                page_count(mut out, e.slot)
+                out.push_byte(']')
+                matched += 1
+                if matched >= EXP_ADDR_CHILDREN { break }
+            }
+            idx = if idx == 0 { f_len - 1 } else { idx - 1 }
+        }
+    }
+
+    // Mint summary + zero-RPC on-chain safety if `addr` is a tracked coin mint.
+    out.push_str("],\"mintInfo\":")
+    match mint_place {
+        .Some(place) => {
+            let c: view Coin = m.coins[place]
+            let rate = m.rate(c.quote)
+            let price_usd = if rate > 0.0 && c.price > 0.0 { c.price * rate } else { 0.0 }
+            let supply_whole = exp_coin_supply(c, store).to_f64() / c.small
+            let mcap_usd = price_usd * supply_whole
+            out.push_str("{\"mint\":")
+            page_quoted(mut out, c.mint.text())
+            out.push_str(",\"name\":")
+            page_quoted(mut out, c.name)
+            out.push_str(",\"symbol\":")
+            page_quoted(mut out, c.symbol)
+            out.push_str(",\"maker\":")
+            if c.maker == SYSTEM { out.push_str("null") } else { page_quoted(mut out, c.maker.text()) }
+            out.push_str(",\"made\":")
+            out.push_u64(c.made)
+            out.push_str(",\"slot\":")
+            out.push_u64(c.slot)
+            out.push_str(",\"priceUsd\":")
+            page_figure(mut out, price_usd)
+            out.push_str(",\"supply\":")
+            page_figure(mut out, supply_whole)
+            out.push_str(",\"mcapUsd\":")
+            page_figure(mut out, mcap_usd)
+            out.push_str(",\"holders\":")
+            out.push_u64(c.holders)
+            out.push_str(",\"whole\":")
+            out.push_u64(if c.whole { 1 } else { 0 })
+            out.push_str(",\"bonded\":")
+            out.push_u64(c.bonded)
+            out.push_str(",\"pool\":")
+            match c.pool {
+                .Some(pool) => page_quoted(mut out, pool.text()),
+                .None => out.push_str("null"),
+            }
+            match read_coin_safety(store, c, m.slot) {
+                .Some(safety) => push_coin_safety(mut out, safety),
+                .None => out.push_str(",\"safety\":null"),
+            }
+            out.push_byte('}')
+        },
+        .None => out.push_str("null"),
+    }
+
+    // Maker launch statistics if `addr` has created coins.
+    out.push_str(",\"maker\":")
+    let has_maker = false
+    if m.makers.get_cloned(addr) is .Some(mk) {
+        if mk.0 > 0 {
+            has_maker = true
+            out.push_str("{\"made\":")
+            out.push_u64(mk.0.to_u64())
+            out.push_str(",\"bonded\":")
+            out.push_u64(mk.1.to_u64())
+            out.push_byte('}')
+        }
+    }
+    if !has_maker { out.push_str("null") }
+
+    // Single pass over `m.coins` using O(1) `c.who.get_cloned(addr)` lookup.
+    let coins_traded: u64 = 0
+    let holdings_count: u64 = 0
+    let total_buys: u64 = 0
+    let total_sells: u64 = 0
+    let total_bought_usd: f64 = 0.0
+    let total_sold_usd: f64 = 0.0
+    let total_holdings_usd: f64 = 0.0
+    let early_count: u64 = 0
+    let hidden_split_count: u64 = 0
+
+    let positions: Vec<ExpPos> = Vec.with_capacity(EXP_ADDR_POSITIONS)
+    let top_trades: Vec<ExpAddrTrade> = Vec.with_capacity(EXP_ADDR_TRADES)
+    let term_counts: [u32; 20] = [0; 20]
+    let term_masked: [u32; 20] = [0; 20]
+    let mask_events: Vec<ExpMaskAgg> = []
+
+    for ci in 0..m.coins.len() {
+        let c: view Coin = m.coins[ci]
+        let .Some(wid) = c.who.get_cloned(addr) else { continue }
+        let wi = wid.to_u64()
+        if wi >= c.wallets.len() { continue }
+        let w: view CoinWallet = c.wallets[wi]
+
+        let rate = m.rate(c.quote)
+        let price_usd = if rate > 0.0 && c.price > 0.0 { c.price * rate } else { 0.0 }
+        let amount_whole = w.amount.to_f64() / c.small
+        let worth_usd = amount_whole * price_usd
+        let bought_usd = w.bought.to_f64()
+        let sold_usd = w.sold.to_f64()
+        let received_whole = w.received.to_f64() / c.small
+
+        if w.buys + w.sells > 0 { coins_traded += 1 }
+        if w.amount > 0 { holdings_count += 1 }
+        total_buys += w.buys.to_u64()
+        total_sells += w.sells.to_u64()
+        if bought_usd.is_finite() { total_bought_usd += bought_usd }
+        if sold_usd.is_finite() { total_sold_usd += sold_usd }
+        if worth_usd.is_finite() { total_holdings_usd += worth_usd }
+        if w.early { early_count += 1 }
+        if w.buys == 0 && w.received > 0 { hidden_split_count += 1 }
+
+        if w.amount > 0 || w.buys + w.sells > 0 || w.received > 0 {
+            let pos = ExpPos {
+                coin_idx: ci,
+                amount: amount_whole,
+                worth_usd,
+                bought_usd,
+                sold_usd,
+                buys: w.buys,
+                sells: w.sells,
+                early: w.early,
+                first_slot: w.first_slot,
+                received: received_whole,
+            }
+            if positions.len() < EXP_ADDR_POSITIONS {
+                positions.push(pos)
+                let j = positions.len() - 1
+                while j > 0 && exp_pos_better(positions[j], positions[j - 1]) {
+                    let prev = positions[j - 1]
+                    positions[j - 1] = positions[j]
+                    positions[j] = prev
+                    j -= 1
+                }
+            } else if exp_pos_better(pos, positions[EXP_ADDR_POSITIONS - 1]) {
+                positions[EXP_ADDR_POSITIONS - 1] = pos
+                let j = EXP_ADDR_POSITIONS - 1
+                while j > 0 && exp_pos_better(positions[j], positions[j - 1]) {
+                    let prev = positions[j - 1]
+                    positions[j - 1] = positions[j]
+                    positions[j] = prev
+                    j -= 1
+                }
+            }
+        }
+
+        // Scan this coin's trades backwards to aggregate terminals, mask events, and newest trades for `addr`.
+        let ti = c.trades.len()
+        while ti > 0 {
+            ti -= 1
+            let tr = c.trades[ti]
+            if tr.who != wid { continue }
+            if tr.origin > 0 && tr.origin.to_u64() < ORIGIN_COUNT {
+                term_counts[tr.origin.to_u64()] += 1
+                if tr.masked > 0 { term_masked[tr.origin.to_u64()] += 1 }
+            }
+            if tr.masked > 0 {
+                let found_mask = for mi in 0..mask_events.len() {
+                    if mask_events[mi].real == tr.origin && mask_events[mi].decoy == tr.masked && mask_events[mi].mask_kind == tr.mask_kind {
+                        mask_events[mi].count += 1
+                        break true
+                    }
+                } else { false }
+                if !found_mask {
+                    mask_events.push(ExpMaskAgg { real: tr.origin, decoy: tr.masked, mask_kind: tr.mask_kind, count: 1 })
+                }
+            }
+            if top_trades.len() < EXP_ADDR_TRADES || tr.at > top_trades[EXP_ADDR_TRADES - 1].at {
+                let tr_usd = tr.money.to_f64() * tr.rate.to_f64()
+                let tr_sol = if c.quote == WRAPPED {
+                    tr.money.to_f64()
+                } else if m.sol > 0.0 && tr.rate > 0.0 {
+                    tr_usd / m.sol
+                } else {
+                    0.0
+                }
+                let entry = ExpAddrTrade {
+                    coin_idx: ci,
+                    seal: tr.seal,
+                    at: tr.at,
+                    buy: tr.buy,
+                    sol: tr_sol,
+                    usd: tr_usd,
+                    tokens: tr.coins.to_f64(),
+                    price_usd: tr.price.to_f64() * tr.rate.to_f64(),
+                    origin: tr.origin,
+                    masked: tr.masked,
+                    mask_kind: tr.mask_kind,
+                }
+                if top_trades.len() < EXP_ADDR_TRADES {
+                    top_trades.push(entry)
+                    let j = top_trades.len() - 1
+                    while j > 0 && top_trades[j].at > top_trades[j - 1].at {
+                        let prev = top_trades[j - 1]
+                        top_trades[j - 1] = top_trades[j]
+                        top_trades[j] = prev
+                        j -= 1
+                    }
+                } else {
+                    top_trades[EXP_ADDR_TRADES - 1] = entry
+                    let j = EXP_ADDR_TRADES - 1
+                    while j > 0 && top_trades[j].at > top_trades[j - 1].at {
+                        let prev = top_trades[j - 1]
+                        top_trades[j - 1] = top_trades[j]
+                        top_trades[j] = prev
+                        j -= 1
+                    }
+                }
+            }
+        }
+    }
+
+    let pnl_usd = total_sold_usd + total_holdings_usd - total_bought_usd
+    out.push_str(",\"stats\":{\"coinsTraded\":")
+    out.push_u64(coins_traded)
+    out.push_str(",\"holdingsCount\":")
+    out.push_u64(holdings_count)
+    out.push_str(",\"buys\":")
+    out.push_u64(total_buys)
+    out.push_str(",\"sells\":")
+    out.push_u64(total_sells)
+    out.push_str(",\"boughtUsd\":")
+    page_figure(mut out, total_bought_usd)
+    out.push_str(",\"soldUsd\":")
+    page_figure(mut out, total_sold_usd)
+    out.push_str(",\"holdingsUsd\":")
+    page_figure(mut out, total_holdings_usd)
+    out.push_str(",\"pnlUsd\":")
+    page_figure(mut out, pnl_usd)
+    out.push_str(",\"earlyCount\":")
+    out.push_u64(early_count)
+    out.push_str(",\"hiddenSplitCount\":")
+    out.push_u64(hidden_split_count)
+
+    // Positions array: ["mint","symbol","name",amount,worthUsd,boughtUsd,soldUsd,buys,sells,early_01,firstSlot,received]
+    out.push_str("},\"positions\":[")
+    for i in 0..positions.len() {
+        let p = positions[i]
+        let c: view Coin = m.coins[p.coin_idx]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        page_quoted(mut out, c.mint.text())
+        out.push_byte(',')
+        page_quoted(mut out, c.symbol)
+        out.push_byte(',')
+        page_quoted(mut out, c.name)
+        page_next(mut out, p.amount)
+        page_next(mut out, p.worth_usd)
+        page_next(mut out, p.bought_usd)
+        page_next(mut out, p.sold_usd)
+        page_count(mut out, p.buys.to_u64())
+        page_count(mut out, p.sells.to_u64())
+        page_count(mut out, if p.early { 1 } else { 0 })
+        page_count(mut out, p.first_slot)
+        page_next(mut out, p.received)
+        out.push_byte(']')
+    }
+
+    // Terminals array sorted by count desc: [origin, count, maskedCount]
+    let term_order: Vec<u64> = []
+    for o_id in 1..ORIGIN_COUNT {
+        if term_counts[o_id] == 0 { continue }
+        term_order.push(o_id)
+        let j = term_order.len() - 1
+        while j > 0 && term_counts[term_order[j]] > term_counts[term_order[j - 1]] {
+            let prev = term_order[j - 1]
+            term_order[j - 1] = term_order[j]
+            term_order[j] = prev
+            j -= 1
+        }
+    }
+    out.push_str("],\"terminals\":[")
+    for i in 0..term_order.len() {
+        let o_id = term_order[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        out.push_u64(o_id)
+        page_count(mut out, term_counts[o_id].to_u64())
+        page_count(mut out, term_masked[o_id].to_u64())
+        out.push_byte(']')
+    }
+
+    // Mask events sorted by count desc: [real, decoy, maskKind, count]
+    for i in 1..mask_events.len() {
+        let j = i
+        while j > 0 && mask_events[j].count > mask_events[j - 1].count {
+            let prev = mask_events[j - 1]
+            mask_events[j - 1] = mask_events[j]
+            mask_events[j] = prev
+            j -= 1
+        }
+    }
+    out.push_str("],\"maskEvents\":[")
+    for i in 0..mask_events.len() {
+        let me = mask_events[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        out.push_u64(me.real.to_u64())
+        page_count(mut out, me.decoy.to_u64())
+        page_count(mut out, me.mask_kind.to_u64())
+        page_count(mut out, me.count.to_u64())
+        out.push_byte(']')
+    }
+
+    // Top 60 newest trades: ["sig","mint","symbol",at,buy_01,sol,usd,tokens,priceUsd,origin,masked,maskKind]
+    out.push_str("],\"trades\":[")
+    for i in 0..top_trades.len() {
+        let tr = top_trades[i]
+        let c: view Coin = m.coins[tr.coin_idx]
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('[')
+        page_quoted(mut out, page_seal(tr.seal))
+        out.push_byte(',')
+        page_quoted(mut out, c.mint.text())
+        out.push_byte(',')
+        page_quoted(mut out, c.symbol)
+        page_count(mut out, tr.at.to_u64())
+        page_count(mut out, if tr.buy { 1 } else { 0 })
+        page_next(mut out, tr.sol)
+        page_next(mut out, tr.usd)
+        page_next(mut out, tr.tokens)
+        page_next(mut out, tr.price_usd)
+        page_count(mut out, tr.origin.to_u64())
+        page_count(mut out, tr.masked.to_u64())
+        page_count(mut out, tr.mask_kind.to_u64())
+        out.push_byte(']')
+    }
+
+    out.push_str("]}")
+    out.into_vec()
+}

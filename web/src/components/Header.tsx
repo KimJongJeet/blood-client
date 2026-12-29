@@ -14,7 +14,16 @@ import { Pixels } from "./Pixels";
 import { WalletButton } from "./wallet/WalletButton";
 import { Way } from "./Way";
 
-const MAIN: Entry[] = [["/", "Swap"], ["/screener", "Screener"], ["/pools", "Pools"], ["/pulse", "Pulse"], ["/verify", "Verify"], ["/nodes", "Nodes"], ["/docs", "Docs"]];
+const MAIN: Entry[] = [
+  ["/", "Swap"],
+  ["/screener", "Screener"],
+  ["/pools", "Pools"],
+  ["/explorer", "Explorer"],
+  ["/pulse", "Pulse"],
+  ["/verify", "Verify"],
+  ["/nodes", "Nodes"],
+  ["/docs", "Docs"],
+];
 const MORE: [string, Entry[]][] = [
   ["Look closer", [["/bank", "Blood bank"], ["/clients", "Blood count"], ["/reach", "Reach"], ["/record", "Signed record"]]],
   ["Build", [["/roadmap", "Roadmap"], ["/source", "Source"], ["/api/live", "Live feed"], [OURS, "GitHub"], [BLOOD, "Blood language"]]],
@@ -46,13 +55,13 @@ export function Header() {
 
   return (
     <header ref={bar} className="sticky top-0 z-30 border-b border-white/12 bg-panel">
-      <div className="mx-auto flex h-[60px] w-full max-w-[1600px] items-center gap-3 px-3.5 sm:gap-5 sm:px-5 xl:gap-8">
+      <div className="mx-auto flex h-[60px] w-full max-w-[1600px] items-center gap-3 px-3.5 sm:gap-5 sm:px-5 xl:gap-6 2xl:gap-8">
         <Way href="/" aria-label="Blood Client" className="flex shrink-0 items-center gap-2.5">
           <Mark className="h-[40px] sm:h-[44px]" />
           <span className={`whitespace-nowrap font-display text-[20px] leading-none sm:text-[21px] ${coin ? "max-sm:text-[17px] max-[21.4rem]:hidden" : "max-[22.9rem]:text-[18px] max-[21rem]:hidden"}`}>Blood Client</span>
         </Way>
 
-        <nav aria-label="Main" className={`flex h-full items-center whitespace-nowrap text-base font-[550] ${coin ? "gap-4 max-xl:hidden" : "gap-4 max-lg:hidden xl:gap-6"}`}>
+        <nav aria-label="Main" className={`flex h-full items-center whitespace-nowrap font-[550] ${coin ? "gap-3.5 text-base max-xl:hidden xl:gap-5" : "gap-3 text-[15px] max-lg:hidden xl:gap-5 xl:text-base"}`}>
           {MAIN.map(([href, name]) => {
             const active = here === href;
             return (
@@ -97,7 +106,7 @@ export function Header() {
         <div className="ml-auto flex min-w-0 items-center gap-2">
           {coin && <CoinChip />}
           <a href={OURS} target="_blank" rel="noreferrer" className={`${TOOL} min-w-9 grid-flow-col gap-2 px-2.5 text-[14px] font-semibold max-sm:hidden`}>
-            <GithubLogo size={19} weight="fill" /> <span className={coin ? "sr-only" : "max-[78rem]:sr-only"}>Blood Client on GitHub</span>
+            <GithubLogo size={19} weight="fill" /> <span className={coin ? "sr-only" : "max-[86rem]:sr-only"}>Blood Client on GitHub</span>
           </a>
           {ON_X && (
             <a href={ON_X} target="_blank" rel="noreferrer" aria-label="Blood Client on X" className={`${TOOL} w-9 ${coin ? "max-[82.5rem]:hidden" : "max-[72rem]:hidden"}`}>

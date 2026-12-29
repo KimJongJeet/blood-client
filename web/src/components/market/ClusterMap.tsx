@@ -1633,8 +1633,8 @@ function CreatorProvenanceStrip({
             href={elsewhere("address", address)}
             target="_blank"
             rel="noreferrer nofollow"
-            aria-label={`Open dev funder ${address} on explorer`}
-            title="View dev funder on explorer"
+            aria-label={`Open dev funder ${address} in Blood Explorer`}
+            title="View dev funder in Blood Explorer"
             className="grid size-6 place-items-center rounded text-white/55 transition-colors hover:bg-white/10 hover:text-white"
           >
             <ArrowUpRight size={13} weight="bold" />
@@ -2175,8 +2175,8 @@ function TrailAddressLine({
             href={elsewhere("address", address)}
             target="_blank"
             rel="noreferrer nofollow"
-            aria-label={`View ${address} on explorer`}
-            title="View on explorer"
+            aria-label={`View ${address} in Blood Explorer`}
+            title="View in Blood Explorer"
             className="grid size-5 place-items-center rounded text-white/45 transition-colors hover:bg-white/10 hover:text-white"
           >
             <ArrowUpRight size={11} weight="bold" />

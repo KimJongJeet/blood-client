@@ -1097,8 +1097,8 @@ function ActiveWalletCardBody({
             href={elsewhere("address", address)}
             target="_blank"
             rel="noreferrer nofollow"
-            title="Open on Solana Explorer"
-            aria-label="Open on Solana Explorer"
+            title="Open in Blood Explorer"
+            aria-label="Open in Blood Explorer"
             className="grid size-7 place-items-center rounded-[6px] text-white/60 transition-colors hover:bg-[#2b070c] hover:text-white"
           >
             <Compass size={14} weight="bold" />

@@ -1,0 +1,470 @@
+/// Unit and integration tests for Blood Explorer (`svm/explorer.blood`), block/tx recording hooks
+/// (`svm/line.blood`), and `/market/explorer/...` JSON pages (`svm/pages.blood`).
+namespace svm
+
+@derive(std.Json)
+priv struct ExpJsonEnvelope { at: u64 }
+
+priv fn exp_assert_valid_json(text: str) {
+    let ok = match (try std.json.decode_bytes<ExpJsonEnvelope>(std.bytes.of_str(text))) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    assert ok
+}
+
+/// Builds a deterministic unique 64-byte signature from an index and tag byte.
+priv fn exp_test_seal(n: u64, tag: u8) -> [u8; 64] {
+    let out: [u8; 64] = [0; 64]
+    out[0] = if tag == 0 { 1 } else { tag }
+    out[1] = 0x5a
+    for i in 0..8 {
+        out[2 + i] = ((n >> (i * 8)) & 0xff).to_u8()
+        out[32 + i] = (((n ^ 0xa5a5_5a5a_1234_5678) >> (i * 8)) & 0xff).to_u8()
+    }
+    for i in 10..32 { out[i] = ((i * 17 + tag.to_u64()) & 0xff).to_u8() }
+    for i in 40..64 { out[i] = ((i * 29 + tag.to_u64()) & 0xff).to_u8() }
+    out
+}
+
+/// Builds a pipe frame (type 1 = block) containing `txs` for end-to-end `Live.take` testing.
+priv fn exp_test_block_frame(slot: u64, parent: u64, made_ms: u64, late_ms: u64, hash: Key, txs: [Vec<u8>]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte(1)
+    out.push_u64_le(slot)
+    out.push_u64_le(parent)
+    out.push_u64_le(made_ms)
+    out.push_u64_le(late_ms)
+    out.push_bytes(hash.bytes)
+    out.push_u32_le(txs.len().to_u32())
+    for i in 0..txs.len() {
+        out.push_u16_le(txs[i].len().to_u16())
+        out.push_bytes(txs[i])
+    }
+    out.into_vec()
+}
+
+test "exp_parse_seal roundtrips with page_seal and rejects invalid signatures" {
+    let samples: [[u8; 64]; 4] = [
+        [1; 64],
+        [0xff; 64],
+        exp_test_seal(42_424_242, 0x7c),
+        exp_test_seal(999_999, 0x01),
+    ]
+    for s in samples {
+        let encoded = page_seal(s)
+        let bytes = std.bytes.of_str(encoded)
+        assert bytes.len() >= 80 && bytes.len() <= 90
+        let .Some(decoded) = exp_parse_seal(bytes) else { assert false; return }
+        assert std.bytes.eq(decoded, s)
+    }
+
+    // Signature with leading zero bytes must also roundtrip canonically.
+    let leading = exp_test_seal(7, 0x33)
+    leading[0] = 0
+    leading[1] = 0
+    leading[2] = 0
+    let leading_str = page_seal(leading)
+    let .Some(leading_dec) = exp_parse_seal(std.bytes.of_str(leading_str)) else { assert false; return }
+    assert std.bytes.eq(leading_dec, leading)
+
+    // Reject too short (pubkey length, zero seal 64 chars, 79 chars) and too long (91 chars).
+    assert exp_parse_seal(std.bytes.of_str(PUMP.text())) is .None
+    assert exp_parse_seal(std.bytes.of_str(page_seal([0; 64]))) is .None
+    let short79 = Vec.filled<u8>(79, '2')
+    assert exp_parse_seal(short79) is .None
+    let long91 = Vec.filled<u8>(91, '2')
+    assert exp_parse_seal(long91) is .None
+
+    // Reject invalid base58 characters ('0', 'O', 'I', 'l').
+    let bad_chars = std.bytes.of_str(page_seal([1; 64]))
+    bad_chars[10] = '0'
+    assert exp_parse_seal(bad_chars) is .None
+    bad_chars[10] = 'O'
+    assert exp_parse_seal(bad_chars) is .None
+    bad_chars[10] = 'I'
+    assert exp_parse_seal(bad_chars) is .None
+    bad_chars[10] = 'l'
+    assert exp_parse_seal(bad_chars) is .None
+
+    // Reject 64-byte numeric overflow (88 'z's > 2^512 - 1).
+    let overflow88 = Vec.filled<u8>(88, 'z')
+    assert exp_parse_seal(overflow88) is .None
+
+    // Reject 65-byte leading-'1' overflow ('1' + max 64-byte signature).
+    let over_lead = std.bytes.Bytes.with_capacity(90)
+    over_lead.push_byte('1')
+    over_lead.push_str(page_seal([0xff; 64]))
+    assert exp_parse_seal(over_lead.into_vec()) is .None
+
+    // Reject all-'1' 85-char non-canonical string.
+    let all_ones = Vec.filled<u8>(85, '1')
+    assert exp_parse_seal(all_ones) is .None
+}
+
+test "Live.block and Live.step record blocks and funding txs end-to-end" {
+    let l = calm_live()
+    l.market.sol = 150.0
+
+    let mother = synth_key(1, 0xe1)
+    let child = synth_key(2, 0xe1)
+    let blk_hash = synth_key(3, 0xe1)
+
+    // Craft a funding tx with a custom signature byte pattern.
+    let raw_tx = build_system_tx([mother], [child], [(0, 1, sys_transfer_data(2_500_000_000))])
+    let expected_seal = exp_test_seal(101, 0x44)
+    for i in 0..64 { raw_tx[1 + i] = expected_seal[i] }
+
+    let frame = exp_test_block_frame(520_000_001, 520_000_000, 1_800_500_000_000, 42, blk_hash, [raw_tx])
+    let _ = l.take(frame)
+
+    let .Some(blk) = l.market.explorer.get_block(520_000_001) else { assert false; return }
+    assert blk.slot == 520_000_001 && blk.parent == 520_000_000 && blk.at == 1_800_500_000
+    assert blk.late_ms == 42 && blk.tx_count == 1 && blk.fundings == 1 && blk.hash == blk_hash
+
+    let .Some(tx) = l.market.explorer.get_tx(expected_seal) else { assert false; return }
+    assert tx.kind == EXP_KIND_FUNDING && tx.slot == 520_000_001 && tx.signer == mother
+    assert tx.mint == SYSTEM && tx.sol_lamports == 2_500_000_000 && tx.fee == 5_000 && tx.program == SYSTEM
+    assert tx.ok && tx.accounts == 3 && tx.ix_count == 1
+    assert near(tx.usd.to_f64(), 375.0)
+
+    // Verify block and tx JSON pages expose the live recorded entries.
+    let blk_json = paged(l, "/market/explorer/block/520000001")
+    exp_assert_valid_json(blk_json)
+    assert blk_json.contains("\"block\":[520000001,520000000,1800500000,42,1,0,0,")
+    assert blk_json.contains(blk_hash.text())
+    assert blk_json.contains(page_seal(expected_seal))
+
+    let tx_json = paged(l, "/market/explorer/tx/${page_seal(expected_seal)}")
+    exp_assert_valid_json(tx_json)
+    assert tx_json.contains("\"kind\":4")
+    assert tx_json.contains("\"signer\":\"${mother.text()}\"")
+    assert tx_json.contains("\"mint\":null,\"symbol\":null,\"name\":null")
+    assert tx_json.contains("\"sol\":2.5,\"usd\":375.0")
+    assert tx_json.contains("\"fee\":5000")
+    assert tx_json.contains("\"funder\":null")
+}
+
+test "explorer overview, block, tx, and step-tx hooks emit exact JSON for births, masked swaps, and transfers" {
+    let l = calm_live()
+    l.market.slot = 521_000_010
+    l.market.now = 1_800_600_000
+    l.market.since = 1_800_590_000
+    l.market.sol = 100.0
+
+    let mint = synth_key(10, 0xe2)
+    let maker = synth_key(11, 0xe2)
+    let trader = synth_key(12, 0xe2)
+    let trader_funder = synth_key(13, 0xe2)
+    let curve = curve_of(mint)
+
+    l.market.funders.record(trader, trader_funder, 5_000_000_000, 1_800_599_000, 520_999_000)
+
+    // 1. Simulate a coin birth tx through exp_record_step_tx.
+    let birth_ev = birth_named(mint, maker, "Explorer Coin", "EXPC", "https://example.com/expc.json", false)
+    let birth_seal = exp_test_seal(1, 0x61)
+    let acc = ExpBlockAcc { births: 0, swaps: 0, fundings: 0, masked_count: 0 }
+    let made_before = l.market.made
+    let trades_before = l.market.trades
+    l.market.births(l.bank.store, [birth_ev])
+    let birth_tx = Transaction {
+        kind: 0, signers: 2, keys: [maker, mint, PUMP], writable: [true, true, false], own: 3,
+        orders: [Order { program: 2, accounts: 0, count: 0, data: 0, length: 0 }], lendings: [], hash: SYSTEM,
+        terms: Terms { units: 200_000, heap: 32_768, loaded: 0, tip: 0 },
+    }
+    let birth_outcome = Outcome {
+        refusal: .None, units: 95_000, events: [birth_named(mint, maker, "Explorer Coin", "EXPC", "https://example.com/expc.json", false)],
+        holdings: [], doubt: false, origin: ORIGIN_EMPTY, log: [],
+    }
+    l.market.exp_record_step_tx(birth_tx, birth_tx.keys, birth_seal, birth_outcome, false, made_before, trades_before, mut acc)
+    assert acc.births == 1 && acc.swaps == 0 && acc.masked_count == 0
+
+    // 2. Simulate a masked buy swap (custom bot spoofing Photon with dust fee).
+    let swap_seal = exp_test_seal(2, 0x62)
+    let spoof_origin = TradeOrigin { real: ORIGIN_CUSTOM_BOT, masked: ORIGIN_PHOTON, kind: MASK_DUST_FEE }
+    let made_before2 = l.market.made
+    let trades_before2 = l.market.trades
+    let swap_holdings: Vec<Holding> = [
+        Holding { account: synth_key(14, 0xe2), mint, owner: curve, before: 793_100_000_000_000, after: 780_000_000_000_000 },
+        Holding { account: synth_key(15, 0xe2), mint, owner: trader, before: 0, after: 13_100_000_000_000 },
+    ]
+    l.market.hold(swap_holdings)
+    let swap_ev = deal_told(mint, trader, true, 2_000_000_000, 13_100_000_000_000, 32_000_000_000, 1_060_000_000_000_000, 0, SYSTEM, (0, 0))
+    l.market.hear_origin(l.bank.store, [swap_ev], swap_seal, spoof_origin)
+    let swap_tx = Transaction {
+        kind: 0, signers: 1, keys: [trader, mint, COMPUTE_BUDGET, PUMP], writable: [true, false, false, false], own: 4,
+        orders: [
+            Order { program: 2, accounts: 0, count: 0, data: 0, length: 0 },
+            Order { program: 3, accounts: 0, count: 0, data: 0, length: 0 },
+        ],
+        lendings: [], hash: SYSTEM, terms: Terms { units: 200_000, heap: 32_768, loaded: 0, tip: 0 },
+    }
+    let swap_outcome = Outcome {
+        refusal: .None, units: 142_300,
+        events: [deal_told(mint, trader, true, 2_000_000_000, 13_100_000_000_000, 32_000_000_000, 1_060_000_000_000_000, 0, SYSTEM, (0, 0))],
+        holdings: move swap_holdings, doubt: false, origin: spoof_origin, log: [],
+    }
+    l.market.exp_record_step_tx(swap_tx, swap_tx.keys, swap_seal, swap_outcome, false, made_before2, trades_before2, mut acc)
+    assert acc.births == 1 && acc.swaps == 1 && acc.masked_count == 1
+
+    // 3. Simulate a direct token transfer (no events, only holdings delta).
+    let xfer_seal = exp_test_seal(3, 0x63)
+    let recv_wallet = synth_key(16, 0xe2)
+    let xfer_holdings: Vec<Holding> = [
+        Holding { account: synth_key(15, 0xe2), mint, owner: trader, before: 13_100_000_000_000, after: 10_000_000_000_000 },
+        Holding { account: synth_key(17, 0xe2), mint, owner: recv_wallet, before: 0, after: 3_100_000_000_000 },
+    ]
+    l.market.hold(xfer_holdings)
+    let xfer_tx = Transaction {
+        kind: 0, signers: 1, keys: [trader, TOKEN], writable: [true, false], own: 2,
+        orders: [Order { program: 1, accounts: 0, count: 0, data: 0, length: 0 }], lendings: [], hash: SYSTEM,
+        terms: Terms { units: 50_000, heap: 32_768, loaded: 0, tip: 0 },
+    }
+    let xfer_outcome = Outcome {
+        refusal: .None, units: 6_400, events: [], holdings: move xfer_holdings, doubt: false, origin: ORIGIN_EMPTY, log: [],
+    }
+    l.market.exp_record_step_tx(xfer_tx, xfer_tx.keys, xfer_seal, xfer_outcome, false, l.market.made, l.market.trades, mut acc)
+
+    // Record the block with accumulated counters.
+    let hash10 = synth_key(18, 0xe2)
+    l.market.explorer.record_block(ExpBlock {
+        slot: 521_000_010, parent: 521_000_009, at: 1_800_600_000, late_ms: 19,
+        tx_count: 120, ran: 15, passed: 12, exec_us: 840,
+        births: acc.births, swaps: acc.swaps, fundings: acc.fundings, masked_count: acc.masked_count, hash: hash10,
+    })
+
+    // Check /market/explorer/overview.
+    let ov = paged(l, "/market/explorer/overview")
+    exp_assert_valid_json(ov)
+    assert ov.contains("\"at\":1800600000,\"since\":1800590000,\"sol\":100.0,\"slot\":521000010")
+    assert ov.contains("\"blocks\":[[521000010,521000009,1800600000,19,120,15,12,840,1,1,0,1,\"${hash10.text()}\"]]")
+    assert ov.contains("\"fundings\":[[\"${trader.text()}\",\"${trader_funder.text()}\",5.0,1800599000,520999000]]")
+    // Newest-first tx ordering: xfer_seal -> swap_seal -> birth_seal.
+    assert ov.contains("\"txs\":[[\"${page_seal(xfer_seal)}\",521000010,1800600000,1,5,")
+    assert ov.contains("[\"${page_seal(swap_seal)}\",521000010,1800600000,1,1,\"${trader.text()}\",\"${mint.text()}\",\"EXPC\",2.0,200.0,19,3,1,142300,5000]")
+    assert ov.contains("[\"${page_seal(birth_seal)}\",521000010,1800600000,1,3,\"${maker.text()}\",\"${mint.text()}\",\"EXPC\",")
+
+    // Check /market/explorer/tx/<sig> for the masked swap.
+    let tx_json = paged(l, "/market/explorer/tx/${page_seal(swap_seal)}")
+    exp_assert_valid_json(tx_json)
+    assert tx_json.contains("\"sig\":\"${page_seal(swap_seal)}\"")
+    assert tx_json.contains("\"ok\":true,\"kind\":1")
+    assert tx_json.contains("\"mint\":\"${mint.text()}\",\"symbol\":\"EXPC\",\"name\":\"Explorer Coin\"")
+    assert tx_json.contains("\"sol\":2.0,\"usd\":200.0")
+    assert tx_json.contains("\"origin\":19,\"masked\":3,\"maskKind\":1")
+    assert tx_json.contains("\"program\":\"${PUMP.text()}\"")
+    assert tx_json.contains("\"fee\":5000,\"units\":142300,\"accounts\":4,\"ixCount\":2")
+    assert tx_json.contains("\"funder\":\"${trader_funder.text()}\"")
+
+    // Unknown valid signature returns .None ("none" in paged helper), and unknown block returns .None.
+    assert paged(l, "/market/explorer/tx/${page_seal(exp_test_seal(999, 0x77))}") == "none"
+    assert paged(l, "/market/explorer/tx/not-a-valid-sig") == "none"
+    assert paged(l, "/market/explorer/block/999999999") == "none"
+    assert paged(l, "/market/explorer/block/notanumber") == "none"
+}
+
+test "explorer address page serves 3-hop fundingChain, fundedChildren, mintInfo+safety, positions, trades, terminals, maskEvents, and all kinds" {
+    let l = calm_live()
+    l.market.slot = 522_000_000
+    l.market.now = 1_800_700_000
+    l.market.since = 1_800_690_000
+    l.market.sol = 100.0
+
+    let root_mother = synth_key(1, 0xe3)
+    let hop2 = synth_key(2, 0xe3)
+    let hop1 = synth_key(3, 0xe3)
+    let trader = synth_key(4, 0xe3)
+    let sibling = synth_key(5, 0xe3)
+    let split_wallet = synth_key(6, 0xe3)
+
+    // 3-hop chain: trader <- hop1 <- hop2 <- root_mother, plus root_mother also funded sibling.
+    l.market.funders.record(hop2, root_mother, 20_000_000_000, 1_800_691_000, 521_990_000)
+    l.market.funders.record(sibling, root_mother, 8_000_000_000, 1_800_692_000, 521_991_000)
+    l.market.funders.record(hop1, hop2, 10_000_000_000, 1_800_693_000, 521_992_000)
+    l.market.funders.record(trader, hop1, 4_000_000_000, 1_800_694_000, 521_993_000)
+
+    // Put a Token-2022 mint with TransferFeeConfig (150 bps = 1.5%) in store so read_coin_safety succeeds.
+    let mint = synth_key(20, 0xe3)
+    let curve = curve_of(mint)
+    let mint_data = Vec.zeroed_u8(166 + 4 + 108)
+    mint_data.put_u64_le(36, 1_000_000_000_000_000)
+    mint_data[44] = 6
+    mint_data[45] = 1
+    mint_data[165] = 1
+    mint_data.put_u16_le(166, 1)
+    mint_data.put_u16_le(168, 108)
+    mint_data.put_u16_le(170 + 106, 150)
+    l.bank.store.put(mint, Account { owner: TOKEN_2022, lamports: 2_000_000, data: move mint_data, executable: false })
+
+    // Put trader account in store so `account` field is populated.
+    l.bank.store.put(trader, Account { owner: SYSTEM, lamports: 3_500_000_000, data: [], executable: false })
+
+    // Create two coins: trader is maker of mint, buys mint early twice (one masked, one honest Axiom), then sells part,
+    // and sends hidden split tokens to split_wallet.
+    l.market.births(l.bank.store, [birth_named(mint, trader, "Blood Token", "BLD", "https://example.com/bld.json", false)])
+    l.market.hold([
+        Holding { account: synth_key(30, 0xe3), mint, owner: curve, before: 793_100_000_000_000, after: 773_100_000_000_000 },
+        Holding { account: synth_key(31, 0xe3), mint, owner: trader, before: 0, after: 20_000_000_000_000 },
+    ])
+    let s1 = exp_test_seal(10, 0xe3)
+    let s2 = exp_test_seal(11, 0xe3)
+    let s3 = exp_test_seal(12, 0xe3)
+    l.market.now = 1_800_700_010
+    l.market.hear_origin(
+        l.bank.store,
+        [deal_told(mint, trader, true, 1_000_000_000, 10_000_000_000_000, 31_000_000_000, 1_063_000_000_000_000, 0, SYSTEM, (0, 0))],
+        s1,
+        TradeOrigin { real: ORIGIN_AXIOM, masked: ORIGIN_NONE, kind: MASK_NONE },
+    )
+    l.market.now = 1_800_700_020
+    l.market.hear_origin(
+        l.bank.store,
+        [deal_told(mint, trader, true, 1_000_000_000, 10_000_000_000_000, 32_000_000_000, 1_053_000_000_000_000, 0, SYSTEM, (0, 0))],
+        s2,
+        TradeOrigin { real: ORIGIN_CUSTOM_BOT, masked: ORIGIN_AXIOM, kind: MASK_DUST_FEE },
+    )
+    l.market.now = 1_800_700_030
+    l.market.hold([
+        Holding { account: synth_key(31, 0xe3), mint, owner: trader, before: 20_000_000_000_000, after: 15_000_000_000_000 },
+        Holding { account: synth_key(30, 0xe3), mint, owner: curve, before: 773_100_000_000_000, after: 778_100_000_000_000 },
+    ])
+    l.market.hear_origin(
+        l.bank.store,
+        [deal_told(mint, trader, false, 500_000_000, 5_000_000_000_000, 31_500_000_000, 1_058_000_000_000_000, 0, SYSTEM, (0, 0))],
+        s3,
+        TradeOrigin { real: ORIGIN_CUSTOM_BOT, masked: ORIGIN_AXIOM, kind: MASK_DUST_FEE },
+    )
+    // Direct wallet-to-wallet split transfer: trader -> split_wallet (hidden split: buys == 0 && received > 0).
+    l.market.hold([
+        Holding { account: synth_key(31, 0xe3), mint, owner: trader, before: 15_000_000_000_000, after: 10_000_000_000_000 },
+        Holding { account: synth_key(32, 0xe3), mint, owner: split_wallet, before: 0, after: 5_000_000_000_000 },
+    ])
+
+    // 1. Trader address page: wallet kind, account, 3-hop fundingChain, maker, stats, positions, terminals, maskEvents, trades.
+    let w_json = paged(l, "/market/explorer/address/${trader.text()}")
+    exp_assert_valid_json(w_json)
+    assert w_json.contains("\"address\":\"${trader.text()}\",\"kind\":\"wallet\"")
+    assert w_json.contains("\"account\":{\"lamports\":3500000000,\"owner\":\"${SYSTEM.text()}\",\"executable\":false,\"dataLen\":0,\"stale\":false}")
+    assert w_json.contains("\"fundingChain\":[[\"${trader.text()}\",\"${hop1.text()}\",4.0,1800694000,521993000],[\"${hop1.text()}\",\"${hop2.text()}\",10.0,1800693000,521992000],[\"${hop2.text()}\",\"${root_mother.text()}\",20.0,1800691000,521990000]]")
+    assert w_json.contains("\"mintInfo\":null")
+    assert w_json.contains("\"maker\":{\"made\":1,\"bonded\":0}")
+    assert w_json.contains("\"coinsTraded\":1,\"holdingsCount\":1,\"buys\":2,\"sells\":1,\"boughtUsd\":200.0,\"soldUsd\":50.0,")
+    assert w_json.contains("\"earlyCount\":1,\"hiddenSplitCount\":0")
+    assert w_json.contains("\"positions\":[[\"${mint.text()}\",\"BLD\",\"Blood Token\",10000000.0,")
+    // Terminals: ORIGIN_CUSTOM_BOT (19) has count=2, maskedCount=2; ORIGIN_AXIOM (2) has count=1, maskedCount=0.
+    assert w_json.contains("\"terminals\":[[19,2,2],[2,1,0]]")
+    // Mask events: [real=19, decoy=2, maskKind=1, count=2].
+    assert w_json.contains("\"maskEvents\":[[19,2,1,2]]")
+    // Trades newest-first: s3 (1800700030) before s2 (1800700020) before s1 (1800700010).
+    assert w_json.contains("\"trades\":[[\"${page_seal(s3)}\",\"${mint.text()}\",\"BLD\",1800700030,0,0.5,50.0,")
+
+    // 2. Hidden split wallet page: hiddenSplitCount == 1, received == 5_000_000.0.
+    let sp_json = paged(l, "/market/explorer/address/${split_wallet.text()}")
+    exp_assert_valid_json(sp_json)
+    assert sp_json.contains("\"coinsTraded\":0,\"holdingsCount\":1,\"buys\":0,\"sells\":0,")
+    assert sp_json.contains("\"hiddenSplitCount\":1")
+
+    // 3. Mother Wallet reverse-lookup: fundedChildren newest-first (sibling then hop2).
+    let mother_json = paged(l, "/market/explorer/address/${root_mother.text()}")
+    exp_assert_valid_json(mother_json)
+    assert mother_json.contains("\"fundedChildren\":[[\"${sibling.text()}\",8.0,1800692000,521991000],[\"${hop2.text()}\",20.0,1800691000,521990000]]")
+
+    // 4. Mint address page: kind == "mint", mintInfo with Token-2022 safety.
+    let m_json = paged(l, "/market/explorer/address/${mint.text()}")
+    exp_assert_valid_json(m_json)
+    assert m_json.contains("\"kind\":\"mint\"")
+    assert m_json.contains("\"mintInfo\":{\"mint\":\"${mint.text()}\",\"name\":\"Blood Token\",\"symbol\":\"BLD\",\"maker\":\"${trader.text()}\"")
+    assert m_json.contains("\"transferFeePct\":1.5")
+    assert m_json.contains("\"lockKind\":\"curve\",\"locked\":100")
+
+    // 5. Pool, program, unknown valid wallet, and invalid address.
+    assert paged(l, "/market/explorer/address/${curve.text()}").contains("\"kind\":\"pool\"")
+    assert paged(l, "/market/explorer/address/${PUMP.text()}").contains("\"kind\":\"program\"")
+    let stranger = synth_key(99, 0xe3)
+    let st_json = paged(l, "/market/explorer/address/${stranger.text()}")
+    exp_assert_valid_json(st_json)
+    assert st_json.contains("\"address\":\"${stranger.text()}\",\"kind\":\"wallet\",\"account\":null,\"fundingChain\":[],\"fundedChildren\":[],\"mintInfo\":null,\"maker\":null")
+    assert paged(l, "/market/explorer/address/not-a-valid-pubkey") == "none"
+
+    // 6. Funding cycle safety: cyc_a <-> cyc_b must terminate cleanly without looping.
+    let cyc_a = synth_key(70, 0xe3)
+    let cyc_b = synth_key(71, 0xe3)
+    l.market.funders.record(cyc_a, cyc_b, 1_000_000_000, 1_800_695_000, 521_995_000)
+    l.market.funders.record(cyc_b, cyc_a, 1_000_000_000, 1_800_696_000, 521_996_000)
+    let cyc_json = paged(l, "/market/explorer/address/${cyc_a.text()}")
+    assert cyc_json.contains("\"fundingChain\":[[\"${cyc_a.text()}\",\"${cyc_b.text()}\",1.0,1800695000,521995000],[\"${cyc_b.text()}\",\"${cyc_a.text()}\",1.0,1800696000,521996000]]")
+}
+
+test "explorer rings wrap and evict cleanly at EXP_BLOCKS_FULL and EXP_TXS_FULL, and snapshot v5 stays untouched" {
+    let l = calm_live()
+    l.market.sol = 120.0
+    let signer = synth_key(1, 0xe4)
+
+    // Fill and wrap the 256-slot block ring (271 total blocks -> slots 1..15 evicted, 16..271 retained).
+    let total_blocks = EXP_BLOCKS_FULL + 15
+    for i in 1..total_blocks + 1 {
+        l.market.explorer.record_block(ExpBlock {
+            slot: 600_000 + i, parent: 600_000 + i - 1, at: 1_800_800_000 + i, late_ms: 5,
+            tx_count: 10, ran: 2, passed: 2, exec_us: 100, births: 0, swaps: 1, fundings: 0, masked_count: 0,
+            hash: synth_key((i % 250) + 1, 0xe4),
+        })
+    }
+    assert l.market.explorer.blocks.len() == EXP_BLOCKS_FULL
+    assert l.market.explorer.get_block(600_001) is .None
+    assert l.market.explorer.get_block(600_015) is .None
+    assert l.market.explorer.get_block(600_016) is .Some(_)
+    assert l.market.explorer.get_block(600_000 + total_blocks) is .Some(_)
+
+    // Fill and wrap the 20,000-tx ring (20,025 total txs -> 0..24 evicted, 25..20,024 retained).
+    let total_txs = EXP_TXS_FULL + 25
+    for i in 0..total_txs {
+        l.market.explorer.record_tx(ExpTx {
+            seal: exp_test_seal(i, 0x88),
+            slot: 600_000 + total_blocks,
+            at: (1_800_800_000 + i).to_u32(),
+            ok: true,
+            kind: EXP_KIND_BUY,
+            signer,
+            mint: SYSTEM,
+            sol_lamports: 1_000_000_000,
+            usd: 120.0,
+            tokens: 100.0,
+            price_usd: 1.2,
+            origin: ORIGIN_BLOOD,
+            masked: ORIGIN_NONE,
+            mask_kind: MASK_NONE,
+            program: PUMP,
+            fee: 5_000,
+            units: 50_000,
+            accounts: 5,
+            ix_count: 1,
+            funder: SYSTEM,
+        })
+    }
+    assert l.market.explorer.txs.len() == EXP_TXS_FULL
+    assert l.market.explorer.get_tx(exp_test_seal(0, 0x88)) is .None
+    assert l.market.explorer.get_tx(exp_test_seal(24, 0x88)) is .None
+    assert l.market.explorer.get_tx(exp_test_seal(25, 0x88)) is .Some(_)
+    assert l.market.explorer.get_tx(exp_test_seal(total_txs - 1, 0x88)) is .Some(_)
+
+    // 64-byte signature verification rejects a forged seal sharing only the first 32 bytes.
+    let real_latest = exp_test_seal(total_txs - 1, 0x88)
+    let half_match = real_latest
+    half_match[63] = half_match[63] ^ 0xff
+    assert exp_seal_key(half_match) == exp_seal_key(real_latest)
+    assert l.market.explorer.get_tx(half_match) is .None
+
+    // Verify newest-first order after ring wrap in /market/explorer/overview.
+    let ov = paged(l, "/market/explorer/overview")
+    exp_assert_valid_json(ov)
+    let newest_slot = 600_000 + total_blocks
+    let second_slot = newest_slot - 1
+    assert ov.contains("\"blocks\":[[${newest_slot},${second_slot},")
+    assert ov.contains("\"txs\":[[\"${page_seal(real_latest)}\",")
+
+    // Verify BLOODMK1 v5 binary snapshot format is completely unchanged and restores with a fresh Explorer.
+    let snap = l.market.snapshot()
+    assert std.bytes.load_u32_le(snap, 8) == 5
+    let .Some(restored) = Market.restore(snap, std.crypto.SipKey.from_bytes([55; 16])) else { assert false; return }
+    assert restored.explorer.blocks.len() == 0 && restored.explorer.txs.len() == 0
+}

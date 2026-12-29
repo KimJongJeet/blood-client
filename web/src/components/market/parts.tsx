@@ -110,10 +110,17 @@ export function AddressRow({ name, address }: { name: string; address: string | 
   );
 }
 
-/** The way to the explorer. */
+/** The way to Blood Explorer. */
 export function Look({ at, kind = "address" }: { at: string; kind?: "address" | "tx" }) {
   return (
-    <a href={elsewhere(kind, at)} target="_blank" rel="noreferrer nofollow" aria-label={kind === "tx" ? "The transaction on the explorer" : `${at} on the explorer`} className={TOOL}>
+    <a
+      href={elsewhere(kind, at)}
+      target="_blank"
+      rel="noreferrer nofollow"
+      title={kind === "tx" ? "Open transaction in Blood Explorer" : "Open in Blood Explorer"}
+      aria-label={kind === "tx" ? "Open transaction in Blood Explorer" : `Open ${at} in Blood Explorer`}
+      className={TOOL}
+    >
       <ArrowUpRight size={16} weight="bold" />
     </a>
   );
