@@ -1,0 +1,184 @@
+/// Tries the machine from the outside. Not part of the package.
+namespace svm
+
+fn tool_load(elf: [u8]) -> str {
+    let t0 = std.perf.now_ns()
+    try {
+        let p = read_program(elf)?
+        let t = (std.perf.now_ns() - t0) / 1000
+        "ok v${p.version} words=${p.text.len() - 1} entry=${p.entry} data=${p.data.len()} us=$t"
+    } catch {
+        e => "BAD $e",
+    }
+}
+
+/// Runs every case of a tape many times and measures only the runs.
+fn tool_bench(mut t: Tape, programs: Vec<Program>, only: u64) -> str {
+    let count = t.number(4)
+    let ns: u64 = 0
+    let used: u64 = 0
+    let runs: u64 = 0
+    let setup: u64 = 0
+    let calls: u64 = 0
+    for _ in 0..count {
+        let which = t.number(4)
+        let p = programs[which]
+        let _ = t.blob()
+        let units = t.number(8)
+        let clock = t.blob()
+        let data_at = t.number(8)
+        let stretches: Vec<Stretch> = []
+        for _ in 0..t.number(4) {
+            stretches.push(Stretch { length: t.number(8), room: t.number(8), writable: t.number(1) == 1 })
+            let _ = t.number(1)
+        }
+        let input = t.blob()
+        let _ = t.number(1)
+        for _ in 0..t.number(4) { let _ = t.blob() }
+        for _ in 0..t.number(4) { let _ = t.number(1); let _ = t.blob() }
+        if only != 999 && which != only { continue }
+        for _ in 0..5 {
+            let t0 = std.perf.now_ns()
+            let m = Machine.new(p, input.clone(), stretches, data_at, 32768, units)
+            let desk = Desk { log: [], clock: clock.clone(), returned: false }
+            let t1 = std.perf.now_ns()
+            while true {
+                match m.run(p) {
+                    .Call { name } => match desk.serve(mut m, p, name) {
+                        .Some(.Ok(x)) => m.answer(x),
+                        _ => break,
+                    },
+                    _ => break,
+                }
+            }
+            ns += std.perf.now_ns() - t1
+            setup += t1 - t0
+            used += units - m.left()
+            calls += m.spent
+            runs += 1
+        }
+    }
+    "runs $runs, units $used, of them system calls $calls, ${ns / 1000} us, ${(used - calls) * 1000 / std.num.max(ns, 1)} million instructions a second (all: ${used * 1000 / std.num.max(ns, 1)}), ${ns / std.num.max(runs, 1)} ns a run, setup ${setup / std.num.max(runs, 1)} ns each"
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args[0] == "load" {
+            let i: u64 = 1
+            while i < args.len() {
+                let elf: std.bytes.Bytes = std.bytes.Bytes.new()
+                std.sys.Fs.read_into(args[i], mut elf)?
+                let said = tool_load(elf)
+                std.sys.Stdio.write_out("$said ${args[i]}\n")?
+                i += 1
+            }
+        }
+        if args[0] == "steps" {
+            // steps FILE CASE: every instruction of one case of a tape for `compare`.
+            let t = Tape { bytes: std.sys.Fs.read(args[1])?, at: 0 }
+            let count = t.number(4)
+            let wanted = std.num.parse_u64(args[2]) ?? 0
+            for i in 0..count {
+                let elf = t.blob()
+                if t.number(1) == 0 { let _ = t.blob(); continue }
+                let _ = t.blob()
+                let units = t.number(8)
+                let data_at = t.number(8)
+                let stretches: Vec<Stretch> = []
+                for _ in 0..t.number(4) {
+                    stretches.push(Stretch { length: t.number(8), room: t.number(8), writable: t.number(1) == 1 })
+                    let _ = t.number(1)
+                }
+                let input = t.blob()
+                let _ = t.number(1)
+                for _ in 0..t.number(4) { let line = t.text(); if i == wanted { std.sys.Stdio.write_out("$line\n")? } }
+                for _ in 0..t.number(4) { let _ = t.number(1); let _ = t.blob() }
+                if i != wanted { continue }
+                let p = try { read_program(elf)? } catch { _ => return }
+                let m = Machine.new(p, input, stretches, data_at, 32768, units)
+                for n in 0..400 {
+                    let w = p.text[m.place]
+                    let line = "$n: ${m.place} op ${hex_of(w & 255)} d${(w >> 8) & 15} s${(w >> 12) & 15} off ${((w << 32).to_i64() >> 48)} imm ${hex_of(w >> 32)} |"
+                    for k in 0..11 { line.push(" ${hex_of(m.r[k])}") }
+                    std.sys.Stdio.write_out("$line\n")?
+                    m.set_left(1)
+                    match m.run(p) {
+                        .Fault { why, .. } => if why != Fault.OutOfUnits { std.sys.Stdio.write_out("${m.why(p, why)}\n")?; return },
+                        .Done { result } => { std.sys.Stdio.write_out("done $result\n")?; return },
+                        _ => return,
+                    }
+                }
+            }
+            return
+        }
+        if args[0] == "trace" {
+            let t = Tape { bytes: std.sys.Fs.read(args[1])?, at: 0 }
+            let programs: Vec<Program> = []
+            for _ in 0..t.number(4) {
+                let elf = t.blob()
+                programs.push(try { read_program(elf)? } catch { _ => return })
+            }
+            let count = t.number(4)
+            let wanted: u64 = 0
+            for i in 0..args[2].len() { wanted = wanted * 10 + args[2].byte(i).to_u64() - 48 }
+            for i in 0..count {
+                let which = t.number(4)
+                let _ = t.blob()
+                let units = t.number(8)
+                let clock = t.blob()
+                let data_at = t.number(8)
+                let stretches: Vec<Stretch> = []
+                for _ in 0..t.number(4) {
+                    stretches.push(Stretch { length: t.number(8), room: t.number(8), writable: t.number(1) == 1 })
+                    let _ = t.number(1)
+                }
+                let input = t.blob()
+                let _ = t.number(1)
+                for _ in 0..t.number(4) { let line = t.text(); if i == wanted { std.sys.Stdio.write_out("$line\n")? } }
+                for _ in 0..t.number(4) { let _ = t.number(1); let _ = t.blob() }
+                if i != wanted { continue }
+                let at = INPUT_AT
+                for s in stretches { std.sys.Stdio.write_out("stretch ${hex_of(at)} length ${s.length} room ${s.room} ${s.writable}\n")?; at += s.room }
+                let m = Machine.new(programs[which], input, stretches, data_at, 32768, units)
+                for _ in 0..60 {
+                    let w = programs[which].text[m.place]
+                    let line = "${m.place} ${hex_of(w)}"
+                    for k in 0..11 { line.push(" ${hex_of(m.r[k])}") }
+                    std.sys.Stdio.write_out("$line\n")?
+                    m.set_left(1)
+                    match m.run(programs[which]) {
+                        .Fault { why, .. } => if why != Fault.OutOfUnits { std.sys.Stdio.write_out("${m.why(programs[which], why)}\n")?; return },
+                        _ => return,
+                    }
+                }
+            }
+        }
+        if args[0] == "compare" || args[0] == "real" || args[0] == "bench" {
+            let t = Tape { bytes: std.sys.Fs.read(args[1])?, at: 0 }
+            let programs: Vec<Program> = []
+            if args[0] != "compare" {
+                for _ in 0..t.number(4) {
+                    let elf = t.blob()
+                    programs.push(try { read_program(elf)? } catch { _ => { std.sys.Stdio.write_out("a program is refused\n")?; return } })
+                }
+            }
+            if args[0] == "bench" {
+                let only = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 999 } else { 999 }
+                let said = tool_bench(mut t, programs, only)
+                std.sys.Stdio.write_out("$said\n")?
+                return
+            }
+            let count = t.number(4)
+            let same: u64 = 0
+            let shown: u64 = 0
+            for i in 0..count {
+                let said = if args[0] == "real" { let which = t.number(4); t.follow(programs[which], true) } else { t.compare() }
+                if said == "" { same += 1; continue }
+                shown += 1
+                if shown <= 12 { std.sys.Stdio.write_out("case $i: $said\n")? }
+            }
+            std.sys.Stdio.write_out("$same of $count the same\n")?
+        }
+    }
+}

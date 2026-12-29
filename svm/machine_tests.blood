@@ -379,9 +379,14 @@ test "a call to an address finds its way or ends" {
         let p = assemble(version, [w, LEAVE, word(0xb7, 0, 0, 0, 9), LEAVE])?
         for (to, end) in [
             (TEXT_AT + 16, Stop.Done { result: 9 })
+            (TEXT_AT + 17, .Done { result: 9 })
+            (TEXT_AT + 20, .Done { result: 9 })
             (TEXT_AT + 23, .Done { result: 9 })
+            (TEXT_AT + 31, .Done { result: 0 })
             (TEXT_AT + 32, .Fault { why: .CallOutside, inside: false })
             (TEXT_AT - 1, .Fault { why: .CallOutside, inside: false })
+            (TEXT_AT - 7, .Fault { why: .CallOutside, inside: false })
+            (0, .Fault { why: .CallOutside, inside: false })
             (0xffffffffffffffff, .Fault { why: .CallOutside, inside: false })
         ] {
             let m = machine(p, 100)
@@ -389,6 +394,28 @@ test "a call to an address finds its way or ends" {
             assert m.run(p) == end
         }
     }
+    // CALLX targeting an LDDW 2nd word (aligned or unaligned) faults with Unsupported after CALLX + 0x00 (LiteSVM 1.6.5).
+    for (version, w) in [(0u64, word(0x8d, 0, 0, 0, 3)), (3, word(0x8d, 3, 0, 0, 0))] {
+        let p = assemble(version, [w, LEAVE, word(0x18, 1, 0, 0, 0x11111111), 0x22222222_00000000, LEAVE])?
+        for target in [TEXT_AT + 24, TEXT_AT + 27] {
+            let m = machine(p, 100)
+            m.r[3] = target
+            assert m.run(p) == Stop.Fault { why: .Unsupported, inside: false } && m.left() == 98
+        }
+    }
+    // CALLX at max call depth checks TooDeep before CallOutside (even when r[3] == 0).
+    let deep = assemble(3, [
+        word(0x07, 1, 0, 0, 1)
+        word(0x15, 1, 0, 2, 64)
+        word(0x85, 0, 1, 0, -3)
+        LEAVE
+        word(0xb7, 3, 0, 0, 0)
+        word(0x8d, 3, 0, 0, 0)
+        LEAVE
+    ])?
+    let m_deep = machine(deep, 1000)
+    m_deep.r[1] = 0
+    assert m_deep.run(deep) == Stop.Fault { why: .TooDeep, inside: false }
 }
 
 test "a program that runs out of units or of text" {

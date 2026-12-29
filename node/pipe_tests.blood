@@ -634,6 +634,7 @@ test "Pipe.confirm_from_lane releases held block immediately on authenticated ch
         slot: 1002
         parent: 1000
         id: b1.id
+        bank_hash: r1.bank_hash
         leader: Badge { id: 1, name: base58(me.key), client: 5 }
         shreds: 128
         transactions: 2
@@ -677,6 +678,7 @@ test "Pipe.confirm_from_lane releases held block immediately on authenticated ch
         slot: 1003
         parent: 1002
         id: b2.id
+        bank_hash: r2.bank_hash
         leader: Badge { id: 1, name: base58(me.key), client: 5 }
         shreds: 128
         transactions: 1

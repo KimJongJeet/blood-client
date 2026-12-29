@@ -451,6 +451,7 @@ test "Desk upgrades live TCP WebSocket client, pushes block and signature events
             slot: 7001
             parent: 7000
             id: hash_of(7001)
+            bank_hash: [0; 32]
             leader: Badge { id: 1, name: base58(identity(2).key), client: 5 }
             shreds: 64
             transactions: 1

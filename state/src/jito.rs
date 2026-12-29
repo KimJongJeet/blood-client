@@ -490,13 +490,10 @@ impl JitoRelay {
         self.write_timeout
     }
 
-    /// Returns `true` when the adaptive rate-limit guard is active (either global UUID auth
-    /// is configured or a recent HTTP 429 / `-32097` cooldown has not yet expired), causing
-    /// `send_parallel_dual` to automatically degrade to 1-region dispatch.
+    /// Returns `true` when the adaptive rate-limit guard is active due to a recent observed
+    /// HTTP 429 / `-32097` cooldown that has not yet expired, causing `send_parallel_dual`
+    /// to automatically degrade to 1-region dispatch until the cooldown clears.
     pub fn is_rate_limit_guard_active(&self) -> bool {
-        if self.has_auth() {
-            return true;
-        }
         self.last_rate_limit_until_ms.load(Ordering::Acquire) > self.now_ms()
     }
 
@@ -681,9 +678,9 @@ impl JitoRelay {
     /// paired with the nearest healthy neighbor) via `tokio::select!`, returning immediately
     /// on the first 200 OK while letting the second region complete detached in the background.
     ///
-    /// Adaptive rate-limit guard: automatically degrades to 1-region sequential failover
-    /// whenever global `JITO_UUID` auth is configured (`has_auth()`), a recent HTTP 429 /
-    /// `-32097` cooldown is active, or fewer than 2 healthy regions are available.
+    /// Adaptive rate-limit guard: keeps dual-region racing active even when `JITO_UUID` auth
+    /// is configured, and automatically degrades to 1-region sequential failover whenever a
+    /// recent HTTP 429 / `-32097` cooldown is active or fewer than 2 healthy regions are available.
     pub async fn send_parallel_dual(
         &self,
         path: &str,
@@ -2000,11 +1997,12 @@ mod tests {
         assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
         assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
 
-        // 2. Adaptive guard with global UUID auth (`has_auth() == true`): degrades to 1-region only.
+        // 2. Authenticated relay (`has_auth() == true`): keeps dual-region racing ACTIVE when
+        //    no rate-limit cooldown has been observed (both healthy regions are raced in parallel).
         let (auth_r1, auth_r1_hits) = spawn_delayed_mock_jito(
             AxumStatusCode::OK,
             json!({"jsonrpc":"2.0","result":"auth-primary","id":1}),
-            Duration::ZERO,
+            Duration::from_millis(180),
         )
         .await;
         let (auth_r2, auth_r2_hits) = spawn_delayed_mock_jito(
@@ -2014,26 +2012,39 @@ mod tests {
         )
         .await;
         let auth_relay = JitoRelay::new(JitoConfig {
-            regions: vec![auth_r1.clone(), auth_r2],
+            regions: vec![auth_r1.clone(), auth_r2.clone()],
             uuid: Some("global-uuid-token".to_string()),
             ..JitoConfig::default()
         })
         .unwrap();
-        assert!(auth_relay.is_rate_limit_guard_active());
-        assert!(!auth_relay.dual_region_active());
+        assert!(auth_relay.has_auth());
+        assert!(!auth_relay.is_rate_limit_guard_active());
+        assert!(auth_relay.dual_region_active());
 
+        let auth_t0 = Instant::now();
         let auth_res = auth_relay
             .send_transaction_parallel_dual("AQID", Some("base64"), false, None)
             .await
-            .expect("single-region auth call should succeed");
-        assert_eq!(auth_res.result, "auth-primary");
-        assert_eq!(auth_res.region, auth_r1);
-        tokio::time::sleep(Duration::from_millis(40)).await;
+            .expect("authenticated dual-region race should succeed via fast secondary");
+        assert_eq!(auth_res.result, "auth-secondary");
+        assert_eq!(auth_res.region, auth_r2);
+        assert!(
+            auth_t0.elapsed() < Duration::from_millis(140),
+            "authenticated dual-region race must not wait for 180ms primary"
+        );
+        tokio::time::sleep(Duration::from_millis(240)).await;
         assert_eq!(auth_r1_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(auth_r2_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(auth_r2_hits.load(Ordering::SeqCst), 1);
 
-        // 3. Adaptive guard on HTTP 429: first dual call fails over to healthy peer and activates
-        //    rate-limit guard so subsequent call degrades to 1-region until cooldown expires.
+        // When one region of an authenticated 2-region relay enters cooldown, dual-region pauses cleanly.
+        auth_relay.mark_cooldown(&auth_relay.regions[0], Duration::from_millis(100));
+        assert!(!auth_relay.dual_region_active());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(auth_relay.dual_region_active());
+
+        // 3. Adaptive guard on HTTP 429 (including authenticated relays): first dual call fails
+        //    over to healthy peer and activates rate-limit guard so subsequent call degrades to
+        //    1-region until cooldown expires.
         let (rl_url, _) = spawn_delayed_mock_jito(
             AxumStatusCode::TOO_MANY_REQUESTS,
             json!({"jsonrpc":"2.0","error":{"code":-32097,"message":"Rate limit exceeded"},"id":1}),
@@ -2055,10 +2066,13 @@ mod tests {
 
         let rl_relay = JitoRelay::new(JitoConfig {
             regions: vec![rl_url, ok2_url.clone(), ok3_url],
+            uuid: Some("prod-auth-uuid".to_string()),
             rate_limit_cooldown: Duration::from_secs(5),
             ..JitoConfig::default()
         })
         .unwrap();
+        assert!(rl_relay.has_auth());
+        assert!(rl_relay.dual_region_active());
 
         let r_first = rl_relay
             .send_bundle_parallel_dual(&["AQID".to_string()], Some("base64"), None)
@@ -2104,5 +2118,66 @@ mod tests {
             "write timeout should cut off promptly, took {:?}",
             t_to.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn authenticated_jito_relay_keeps_dual_region_active_and_recovers_after_429() {
+        let (rl_url, rl_hits) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","error":{"code":-32097,"message":"Globally rate limited"},"id":1}),
+            Duration::ZERO,
+        )
+        .await;
+        let (ok1_url, ok1_hits) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"bundle-ok-1","id":1}),
+            Duration::ZERO,
+        )
+        .await;
+        let (ok2_url, ok2_hits) = spawn_delayed_mock_jito(
+            AxumStatusCode::OK,
+            json!({"jsonrpc":"2.0","result":"bundle-ok-2","id":1}),
+            Duration::ZERO,
+        )
+        .await;
+
+        let relay = JitoRelay::new(JitoConfig {
+            regions: vec![rl_url, ok1_url.clone(), ok2_url],
+            uuid: Some("prod-jito-uuid-key".to_string()),
+            rate_limit_cooldown: Duration::from_millis(90),
+            ..JitoConfig::default()
+        })
+        .expect("authenticated relay init");
+
+        // Authenticated relay MUST keep dual-region racing active initially.
+        assert!(relay.has_auth());
+        assert!(!relay.is_rate_limit_guard_active());
+        assert!(relay.dual_region_active());
+
+        // First call races region 0 (-32097) + region 1 (200 OK): region 1 wins and guard engages.
+        let r1 = relay
+            .send_bundle_parallel_dual(&["AQID".to_string()], Some("base64"), None)
+            .await
+            .expect("ok1 wins race");
+        assert_eq!(r1.region, ok1_url);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(rl_hits.load(Ordering::SeqCst), 1);
+        assert!(relay.is_rate_limit_guard_active());
+        assert!(!relay.dual_region_active());
+
+        // While rate-limit cooldown is active, next call degrades cleanly to 1-region (ok1 only).
+        let r2 = relay
+            .send_bundle_parallel_dual(&["AQID".to_string()], Some("base64"), None)
+            .await
+            .expect("degraded 1-region call succeeds");
+        assert_eq!(r2.region, ok1_url);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(ok1_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(ok2_hits.load(Ordering::SeqCst), 0);
+
+        // Once the short cooldown expires, dual-region racing automatically recovers!
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!relay.is_rate_limit_guard_active());
+        assert!(relay.dual_region_active());
     }
 }

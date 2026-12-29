@@ -628,7 +628,10 @@ priv fn elf_jumps(op: u8) -> bool {
 }
 
 /// Where a call leads: into the text, to a system call, or nowhere, which is the program's end if it ever
-/// gets there.
+/// gets there. Note: matching Agave's `solana_sbpf` `RequisiteVerifier` (`ebpf::CALL_IMM => {}`), v3
+/// internal calls (`s == 1`) are not rejected at load time if `place` points at an `LDDW` continuation word
+/// (`text[8 * place] == 0`); if reached at runtime, the continuation word's `0x00` opcode faults with
+/// `Fault.Unsupported` after 1 CU for `CALL` + 1 CU for the continuation word (verified against LiteSVM 1.6.5).
 priv fn elf_call(i: u64, count: u64, s: u64, number: u32, version: u64, known: [u64]) -> u64 {
     if version < 3 || s == 0 {
         let own = pure_number(number)

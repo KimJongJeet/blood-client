@@ -245,7 +245,7 @@ pub fn Courier.take(mut c: Courier, body: [u8], now: Now) -> Intake {
 
 /// Reads a transaction whose signatures are all good.
 priv fn read_errand(body: [u8]) -> Option<Errand> {
-    if body.len() > PACKET_MAX { return .None }
+    if body.is_empty() || body.len() > tx_max_size(body) { return .None }
     let r = std.bytes.Reader.new(body)
     let signed: Vec<Signed> = []
     read_transaction(mut r, mut signed)?

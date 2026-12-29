@@ -83,6 +83,22 @@ const FALLBACK_CANDIDATE_BATCH_CAP: usize = 4_096;
 /// - `96`:  `pubkey(32) + Delegation(64)`
 const STAKE_DELEGATION_ENTRY_STRIDES: [usize; 3] = [105, 104, 96];
 
+/// Number of `u16` lanes in a SIMD-0215 `AccountsLtHash` (`1,024 * 2 = 2,048` bytes).
+pub const ACCOUNTS_LTHASH_ELEMENTS: usize = 1_024;
+
+/// Serialized byte length of a raw SIMD-0215 `AccountsLtHash`.
+pub const ACCOUNTS_LTHASH_BYTES: usize = ACCOUNTS_LTHASH_ELEMENTS * 2;
+
+/// Parsed validator vote-account stake entry from `VersionedEpochStakes`, carrying optional
+/// Alpenglow SIMD-0185 / SIMD-0387 compressed BLS12-381 public key extracted from `VoteStateV4`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoteAccountStake {
+    pub vote_pubkey: [u8; 32],
+    pub node_pubkey: [u8; 32],
+    pub stake: u64,
+    pub bls_pubkey: Option<[u8; 48]>,
+}
+
 /// Frozen per-epoch stake distribution extracted from a Solana snapshot BankFields manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestEpochStakes {
@@ -92,6 +108,11 @@ pub struct ManifestEpochStakes {
     pub vote_stakes: Vec<([u8; 32], [u8; 32], u64)>,
     /// Validator identity entries `(node_pubkey, stake_lamports)`, sorted via `sort_stakes`.
     pub node_stakes: Vec<([u8; 32], u64)>,
+    /// Rich SIMD-0180 vote-account stake entries carrying optional `VoteStateV4.bls_pubkey_compressed`.
+    pub vote_account_stakes: Vec<VoteAccountStake>,
+    /// Optional SIMD-0215 `AccountsLtHash` (`1,024 * u16 = 2,048` bytes) extracted from the manifest
+    /// tail following `VersionedEpochStakes`, when present.
+    pub accounts_lthash: Option<[u16; 1024]>,
 }
 
 /// Bounds-checked little-endian binary reader for unaligned bincode buffers.
@@ -590,7 +611,7 @@ fn try_parse_epoch_stakes_map(
             return None;
         }
 
-        let mut raw_votes: Vec<([u8; 32], u64, Option<[u8; 32]>)> =
+        let mut raw_votes: Vec<([u8; 32], u64, Option<[u8; 32]>, Option<[u8; 48]>)> =
             Vec::with_capacity(vote_accounts_len);
         let mut seen_vote_keys: HashSet<[u8; 32]> = HashSet::with_capacity(vote_accounts_len);
         let mut vote_stake_sum: u64 = 0;
@@ -611,6 +632,7 @@ fn try_parse_epoch_stakes_map(
             }
             let data = cur.read_slice(data_len_u64 as usize)?;
             let data_node_pubkey = extract_vote_state_node_pubkey(data)?;
+            let bls_pubkey = extract_vote_state_v4_bls_pubkey(data);
 
             let _owner = cur.read_array32()?;
             let executable = cur.read_u8()?;
@@ -619,7 +641,7 @@ fn try_parse_epoch_stakes_map(
             }
             let _rent_epoch = cur.read_u64_le()?;
 
-            raw_votes.push((vote_pubkey, stake, data_node_pubkey));
+            raw_votes.push((vote_pubkey, stake, data_node_pubkey, bls_pubkey));
         }
 
         if vote_stake_sum == 0 {
@@ -659,10 +681,188 @@ fn try_parse_epoch_stakes_map(
 
     epochs.sort_by_key(|entry| entry.epoch);
 
+    let accounts_lthash = parse_accounts_lthash_tail(&buf[cur.pos..]);
+    if let Some(lt) = accounts_lthash {
+        for entry in &mut epochs {
+            entry.accounts_lthash = Some(lt);
+        }
+    }
+
     Some(ParsedEpochMap {
         epochs,
         end_offset: cur.pos,
     })
+}
+
+/// Extracts `VoteStateV4.bls_pubkey_compressed` (`Option<[u8; 48]>`) at exact SIMD-0185 / SIMD-0387
+/// offset `144..193` (`data[144]` = bincode Option tag, `data[145..193]` = 48-byte G1 key).
+///
+/// Always non-fatal: returns `None` for older VoteState versions (`tag != 3`), `Option::None`,
+/// shorter buffers, or all-zero keys so legacy/synthetic vote accounts never fail parsing.
+#[inline]
+pub fn extract_vote_state_v4_bls_pubkey(data: &[u8]) -> Option<[u8; 48]> {
+    if data.len() < 193 {
+        return None;
+    }
+    let tag = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    if tag != 3 {
+        return None;
+    }
+    if data[144] != 1 {
+        return None;
+    }
+    let mut bls = [0u8; 48];
+    bls.copy_from_slice(&data[145..193]);
+    (bls != [0u8; 48]).then_some(bls)
+}
+
+/// Parses a 2,048-byte SIMD-0215 `AccountsLtHash` (`[u16; 1024]` LE) from the manifest tail
+/// following `VersionedEpochStakes`.
+///
+/// Supports:
+/// - Exact raw 2,048-byte `AccountsLtHash` slice (`buf.len() == 2048`),
+/// - Agave bincode `Option::Some(SerdeAccountsLtHash)` (`buf[0] == 1` followed by 2,048 bytes and
+///   optional trailing extra fields),
+/// - Preceding `Option::None` followed by `Option::Some(SerdeAccountsLtHash)` (`buf[0..2] == [0, 1]`).
+///
+/// Non-fatal: returns `None` when absent, truncated, or untagged.
+pub fn parse_accounts_lthash_tail(buf: &[u8]) -> Option<[u16; 1024]> {
+    let payload = if buf.len() == ACCOUNTS_LTHASH_BYTES {
+        buf
+    } else if buf.len() >= 1 + ACCOUNTS_LTHASH_BYTES && buf[0] == 1 {
+        &buf[1..1 + ACCOUNTS_LTHASH_BYTES]
+    } else if buf.len() >= 2 + ACCOUNTS_LTHASH_BYTES && buf[0] == 0 && buf[1] == 1 {
+        &buf[2..2 + ACCOUNTS_LTHASH_BYTES]
+    } else {
+        return None;
+    };
+
+    let mut out = [0u16; ACCOUNTS_LTHASH_ELEMENTS];
+    for (dst, chunk) in out.iter_mut().zip(payload.chunks_exact(2)) {
+        *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+    }
+    Some(out)
+}
+
+/// Computes the exact SIMD-0215 `LtHash::checksum` (BLAKE3-256 over the 2,048 little-endian bytes
+/// of `lt`) in pure Rust with zero external crate dependencies.
+pub fn lthash_checksum(lt: &[u16; 1024]) -> [u8; 32] {
+    const IV: [u32; 8] = [
+        0x6A09_E667,
+        0xBB67_AE85,
+        0x3C6E_F372,
+        0xA54F_F53A,
+        0x510E_527F,
+        0x9B05_688C,
+        0x1F83_D9AB,
+        0x5BE0_CD19,
+    ];
+    const MSG_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    const CHUNK_START: u32 = 1 << 0;
+    const CHUNK_END: u32 = 1 << 1;
+    const PARENT: u32 = 1 << 2;
+    const ROOT: u32 = 1 << 3;
+
+    #[inline]
+    fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
+        s[d] = (s[d] ^ s[a]).rotate_right(16);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(12);
+        s[a] = s[a].wrapping_add(s[b]).wrapping_add(my);
+        s[d] = (s[d] ^ s[a]).rotate_right(8);
+        s[c] = s[c].wrapping_add(s[d]);
+        s[b] = (s[b] ^ s[c]).rotate_right(7);
+    }
+
+    #[inline]
+    fn round(s: &mut [u32; 16], m: &[u32; 16]) {
+        g(s, 0, 4, 8, 12, m[0], m[1]);
+        g(s, 1, 5, 9, 13, m[2], m[3]);
+        g(s, 2, 6, 10, 14, m[4], m[5]);
+        g(s, 3, 7, 11, 15, m[6], m[7]);
+        g(s, 0, 5, 10, 15, m[8], m[9]);
+        g(s, 1, 6, 11, 12, m[10], m[11]);
+        g(s, 2, 7, 8, 13, m[12], m[13]);
+        g(s, 3, 4, 9, 14, m[14], m[15]);
+    }
+
+    fn compress(
+        cv: &[u32; 8],
+        block_words: &[u32; 16],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    ) -> [u32; 8] {
+        let mut s = [
+            cv[0],
+            cv[1],
+            cv[2],
+            cv[3],
+            cv[4],
+            cv[5],
+            cv[6],
+            cv[7],
+            IV[0],
+            IV[1],
+            IV[2],
+            IV[3],
+            counter as u32,
+            (counter >> 32) as u32,
+            block_len,
+            flags,
+        ];
+        let mut m = *block_words;
+        for r in 0..7 {
+            round(&mut s, &m);
+            if r < 6 {
+                let prev = m;
+                for i in 0..16 {
+                    m[i] = prev[MSG_PERM[i]];
+                }
+            }
+        }
+        let mut out = [0u32; 8];
+        for i in 0..8 {
+            out[i] = s[i] ^ s[i + 8];
+        }
+        out
+    }
+
+    // 2,048 bytes = exactly 2 BLAKE3 chunks of 1,024 bytes (16 blocks of 64 bytes = 32 u16 lanes each).
+    let chunk_cv = |chunk_idx: usize| -> [u32; 8] {
+        let mut cv = IV;
+        let base_lane = chunk_idx * 512;
+        for block_idx in 0..16 {
+            let lane_off = base_lane + block_idx * 32;
+            let mut words = [0u32; 16];
+            for w in 0..16 {
+                let lo = lt[lane_off + w * 2] as u32;
+                let hi = lt[lane_off + w * 2 + 1] as u32;
+                words[w] = lo | (hi << 16);
+            }
+            let flags = match block_idx {
+                0 => CHUNK_START,
+                15 => CHUNK_END,
+                _ => 0,
+            };
+            cv = compress(&cv, &words, chunk_idx as u64, 64, flags);
+        }
+        cv
+    };
+
+    let cv0 = chunk_cv(0);
+    let cv1 = chunk_cv(1);
+    let mut parent_block = [0u32; 16];
+    parent_block[0..8].copy_from_slice(&cv0);
+    parent_block[8..16].copy_from_slice(&cv1);
+    let root = compress(&IV, &parent_block, 0, 64, PARENT | ROOT);
+
+    let mut digest = [0u8; 32];
+    for (i, word) in root.iter().enumerate() {
+        digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    digest
 }
 
 /// Validates and extracts `node_pubkey` at `data[4..36]` from `VoteStateVersions` bytes.
@@ -687,7 +887,7 @@ fn parse_epoch_stakes_tail(
     cur: &mut Cursor<'_>,
     epoch: u64,
     vote_stake_sum: u64,
-    raw_votes: &[([u8; 32], u64, Option<[u8; 32]>)],
+    raw_votes: &[([u8; 32], u64, Option<[u8; 32]>, Option<[u8; 48]>)],
 ) -> Option<ManifestEpochStakes> {
     let _unused = cur.read_u64_le()?;
     let stakes_epoch = cur.read_u64_le()?;
@@ -768,9 +968,10 @@ fn parse_epoch_stakes_tail(
 
     // Build sorted SIMD-0180 vote_stakes and identity-keyed node_stakes, filtering out stake == 0.
     let mut vote_stakes: Vec<([u8; 32], [u8; 32], u64)> = Vec::with_capacity(raw_votes.len());
+    let mut vote_bls: HashMap<[u8; 32], [u8; 48]> = HashMap::new();
     let mut active_vote_sum: u64 = 0;
 
-    for &(vote_pubkey, stake, data_node_pubkey) in raw_votes {
+    for &(vote_pubkey, stake, data_node_pubkey, bls_pubkey) in raw_votes {
         if stake == 0 {
             continue;
         }
@@ -783,6 +984,9 @@ fn parse_epoch_stakes_tail(
             .filter(|pk| *pk != [0u8; 32])
             .or(data_node_pubkey)?;
         active_vote_sum = active_vote_sum.checked_add(stake)?;
+        if let Some(bls) = bls_pubkey {
+            vote_bls.insert(vote_pubkey, bls);
+        }
         vote_stakes.push((vote_pubkey, node_pubkey, stake));
     }
 
@@ -793,11 +997,23 @@ fn parse_epoch_stakes_tail(
     sort_vote_stakes(&mut vote_stakes);
     sort_stakes(&mut node_stakes);
 
+    let vote_account_stakes: Vec<VoteAccountStake> = vote_stakes
+        .iter()
+        .map(|&(vote_pubkey, node_pubkey, stake)| VoteAccountStake {
+            vote_pubkey,
+            node_pubkey,
+            stake,
+            bls_pubkey: vote_bls.get(&vote_pubkey).copied(),
+        })
+        .collect();
+
     Some(ManifestEpochStakes {
         epoch,
         total_stake,
         vote_stakes,
         node_stakes,
+        vote_account_stakes,
+        accounts_lthash: None,
     })
 }
 
@@ -1247,5 +1463,132 @@ mod tests {
         assert_eq!(parse_manifest_tar_path("snapshots/+123/+123"), None);
         assert_eq!(parse_manifest_tar_path("snapshots//"), None);
         assert_eq!(parse_manifest_tar_path("version"), None);
+    }
+
+    #[test]
+    fn extracts_vote_state_v4_bls_pubkey_and_accounts_lthash_tail() {
+        // 1. Direct VoteStateV4 BLS extraction unit checks (tag == 3 at offset 144..193).
+        let expected_bls: [u8; 48] = std::array::from_fn(|i| 0xA0u8.wrapping_add(i as u8));
+        let mut v4_some = vec![0u8; 256];
+        v4_some[0..4].copy_from_slice(&3u32.to_le_bytes());
+        v4_some[4..36].copy_from_slice(&pk(0x10, 1));
+        v4_some[144] = 1; // Option::Some
+        v4_some[145..193].copy_from_slice(&expected_bls);
+        assert_eq!(extract_vote_state_v4_bls_pubkey(&v4_some), Some(expected_bls));
+
+        // Option::None on V4 -> None.
+        let mut v4_none = v4_some.clone();
+        v4_none[144] = 0;
+        assert_eq!(extract_vote_state_v4_bls_pubkey(&v4_none), None);
+
+        // Truncated V4 (< 193 bytes) -> None without panicking.
+        assert_eq!(extract_vote_state_v4_bls_pubkey(&v4_some[..192]), None);
+
+        // Older V3 (tag == 2) with identical bytes at 144..193 -> None.
+        let mut v3_bytes = v4_some.clone();
+        v3_bytes[0..4].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(extract_vote_state_v4_bls_pubkey(&v3_bytes), None);
+
+        // 2. End-to-end manifest parsing with VoteStateV4 BLS pubkey + 2,048B AccountsLtHash tail.
+        let mut specs = build_five_epoch_specs();
+        specs.truncate(1);
+        specs[0].epoch = 1129;
+        let mut encoded_map = encode_epoch_stakes_map(&specs);
+
+        // Patch VoteStateV4 entry (vote_pubkey = pk(0xA1, 2), tag = 3) with Option::Some(expected_bls)
+        // at offset 144..193 inside its AccountSharedData.data slice.
+        let needle = pk(0xA1, 2);
+        let vote_pos = encoded_map
+            .windows(32)
+            .position(|w| w == needle.as_slice())
+            .expect("locate V4 vote entry in encoded map");
+        // Layout: vote_pubkey(32) + stake(8) + lamports(8) + data_len(8) = 56 bytes before data[0].
+        let data_start = vote_pos + 56;
+        assert_eq!(
+            u32::from_le_bytes(encoded_map[data_start..data_start + 4].try_into().unwrap()),
+            3
+        );
+        encoded_map[data_start + 144] = 1;
+        encoded_map[data_start + 145..data_start + 193].copy_from_slice(&expected_bls);
+
+        // Build deterministic SIMD-0215 AccountsLtHash (2,048 bytes LE) matching official BLAKE3 vector:
+        // byte[i] = (i % 251) as u8 -> little-endian u16 lanes.
+        let mut raw_lt_bytes = [0u8; ACCOUNTS_LTHASH_BYTES];
+        for (i, b) in raw_lt_bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let expected_lt = parse_accounts_lthash_tail(&raw_lt_bytes)
+            .expect("raw 2048B AccountsLtHash must parse");
+
+        // Append Agave Option::Some(AccountsLtHash) + 33 bytes of trailing ExtraFields (2,082B total).
+        let mut manifest = make_deterministic_noise(127, 0xCAFE_BABE);
+        manifest.extend_from_slice(&encoded_map);
+        manifest.push(1u8); // Option::Some
+        manifest.extend_from_slice(&raw_lt_bytes);
+        manifest.extend_from_slice(&[0u8; 33]);
+
+        let parsed = parse_manifest_epoch_stakes(&manifest, Some(1129))
+            .expect("manifest with V4 BLS and AccountsLtHash must parse");
+        assert_eq!(parsed.len(), 1);
+        let ep = &parsed[0];
+        assert_eq!(ep.accounts_lthash, Some(expected_lt));
+
+        let v4_entry = ep
+            .vote_account_stakes
+            .iter()
+            .find(|v| v.vote_pubkey == pk(0xA1, 2))
+            .expect("V4 vote entry present");
+        assert_eq!(v4_entry.bls_pubkey, Some(expected_bls));
+
+        // Older V3 vote account in the same epoch must have bls_pubkey == None.
+        let v3_entry = ep
+            .vote_account_stakes
+            .iter()
+            .find(|v| v.vote_pubkey == pk(0xA1, 1))
+            .expect("V3 vote entry present");
+        assert_eq!(v3_entry.bls_pubkey, None);
+
+        // Official BLAKE3-256 test vector for 2,048-byte input `bytes[i] = i % 251`:
+        // e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a
+        let expected_pat_checksum: [u8; 32] = [
+            0xe7, 0x76, 0xb6, 0x02, 0x8c, 0x7c, 0xd2, 0x2a, 0x4d, 0x0b, 0xa1, 0x82, 0xa8, 0xbf,
+            0x62, 0x20, 0x5d, 0x2e, 0xf5, 0x76, 0x46, 0x7e, 0x83, 0x8e, 0xd6, 0xf2, 0x52, 0x9b,
+            0x85, 0xfb, 0xa2, 0x4a,
+        ];
+        let csum = lthash_checksum(&expected_lt);
+        assert_eq!(csum, expected_pat_checksum);
+        assert_eq!(csum, lthash_checksum(&ep.accounts_lthash.unwrap()));
+
+        // Check sensitivity to a single flipped bit.
+        let mut mutated_lt = expected_lt;
+        mutated_lt[1023] ^= 1;
+        assert_ne!(csum, lthash_checksum(&mutated_lt));
+
+        // Non-fatal fallback: short/missing tail leaves accounts_lthash == None.
+        assert_eq!(parse_accounts_lthash_tail(&[]), None);
+        assert_eq!(parse_accounts_lthash_tail(&[0u8; 2_049]), None);
+        assert_eq!(parse_accounts_lthash_tail(&[1u8; 1_000]), None);
+    }
+
+    #[test]
+    fn accounts_lthash_identity_checksum_matches_official_blake3_and_none_prefix_tail() {
+        // Official BLAKE3-256 of 2,048 zero bytes (SIMD-0215 LtHash::identity().checksum()):
+        // be2a8de3dcf46c94ce85cdc8e07ac308f4d8a95490d956c38d780fd610db0813
+        let expected_zero_checksum: [u8; 32] = [
+            0xbe, 0x2a, 0x8d, 0xe3, 0xdc, 0xf4, 0x6c, 0x94, 0xce, 0x85, 0xcd, 0xc8, 0xe0, 0x7a,
+            0xc3, 0x08, 0xf4, 0xd8, 0xa9, 0x54, 0x90, 0xd9, 0x56, 0xc3, 0x8d, 0x78, 0x0f, 0xd6,
+            0x10, 0xdb, 0x08, 0x13,
+        ];
+        let identity = [0u16; ACCOUNTS_LTHASH_ELEMENTS];
+        assert_eq!(lthash_checksum(&identity), expected_zero_checksum);
+
+        // Preceding Option::None + Option::Some(AccountsLtHash) tail parses cleanly.
+        let mut tagged = vec![0u8, 1u8];
+        for i in 0u16..1024 {
+            tagged.extend_from_slice(&i.to_le_bytes());
+        }
+        let parsed = parse_accounts_lthash_tail(&tagged).expect("must parse [0, 1] + 2048B tail");
+        assert_eq!(parsed[0], 0);
+        assert_eq!(parsed[1023], 1023);
     }
 }

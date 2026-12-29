@@ -102,3 +102,25 @@ test "a number of 64 bits is put together from its two places" {
         assert m.run(p) == Stop.Done { result: 0x1122334455667788 } && m.left() == 0
     }
 }
+
+test "v3 internal calls targeting an LDDW continuation word match LiteSVM load and runtime faults" {
+    let wide = word(0x18, 1, 0, 0, 1)
+    // Backward jump into LDDW 2nd word is rejected at verification time.
+    assert why_refused(3, [wide, 0x00000002_00000000, word(0x05, 0, 0, -2, 0), LEAVE]) == .Some(BadProgram.Text { at: 2 })
+    // Unreachable v3 internal CALL into LDDW 2nd word loads and succeeds (LiteSVM 1.6.5: 1 CU, success).
+    let p_ok = assemble(3, [LEAVE, word(0x85, 0, 1, 0, 1), wide, 0x00000002_00000000, LEAVE])?
+    let m_ok = machine(p_ok, 10)
+    assert m_ok.run(p_ok) == Stop.Done { result: 0 } && m_ok.left() == 9
+    // Executed v3 internal CALL into LDDW 2nd word consumes 1 CU for CALL + 1 CU for 0x00 -> Fault.Unsupported.
+    let p_fwd = assemble(3, [word(0x85, 0, 1, 0, 1), wide, 0x00000002_00000000, LEAVE])?
+    let m_fwd = machine(p_fwd, 10)
+    assert m_fwd.run(p_fwd) == Stop.Fault { why: .Unsupported, inside: false } && m_fwd.left() == 8
+    // Backward v3 internal CALL after LDDW consumes 1 (LDDW) + 1 (CALL) + 1 (0x00) = 3 CUs -> Fault.Unsupported.
+    let p_back = assemble(3, [wide, 0x00000002_00000000, word(0x85, 0, 1, 0, -2), LEAVE])?
+    let m_back = machine(p_back, 10)
+    assert m_back.run(p_back) == Stop.Fault { why: .Unsupported, inside: false } && m_back.left() == 7
+    // v3 CALL with s == 2 is neither syscall (s == 0) nor internal call (s == 1) -> Fault.Unsupported in 1 CU.
+    let p_s2 = assemble(3, [word(0x85, 0, 2, 0, 0), LEAVE])?
+    let m_s2 = machine(p_s2, 10)
+    assert m_s2.run(p_s2) == Stop.Fault { why: .Unsupported, inside: false } && m_s2.left() == 9
+}

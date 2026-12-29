@@ -1,0 +1,164 @@
+namespace svm
+
+priv fn seq_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i < n {
+        out.push((i % 251).to_u8())
+        i += 1
+    }
+    out
+}
+
+test "blake3 matches official test vectors across empty, short, block, chunk, and multi-chunk boundaries" {
+    assert std.enc.hex_str(blake3_hash(b"")) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert std.enc.hex_str(blake3_hash(b"abc")) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    assert std.enc.hex_str(blake3_hash(seq_bytes(64))) == "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+    assert std.enc.hex_str(blake3_hash(seq_bytes(1024))) == "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+    assert std.enc.hex_str(blake3_hash(seq_bytes(1025))) == "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+    assert std.enc.hex_str(blake3_hash(seq_bytes(2048))) == "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+    assert std.enc.hex_str(blake3_hash(seq_bytes(2049))) == "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+    assert std.enc.hex_str(blake3_hash(seq_bytes(3072))) == "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"
+
+    // Streaming update in arbitrary slice sizes produces the exact same digest as one-shot.
+    let src = seq_bytes(2049)
+    let h = Blake3.new()
+    h.update(src.view_range(0, 7))
+    h.update(src.view_range(7, 64))
+    h.update(src.view_range(64, 1024))
+    h.update(src.view_range(1024, 1025))
+    h.update(src.view_range(1025, 2049))
+    assert std.enc.hex_str(h.finalize()) == "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+}
+
+test "blake3 XOF matches official 131-byte multi-chunk vectors and 2048-byte extended output" {
+    // Official BLAKE3-team/BLAKE3 test_vectors.json 131-byte XOF outputs for input_len = 2048 and 2049.
+    let x2048 = blake3_xof(seq_bytes(2048), 131)
+    assert std.enc.hex_str(x2048) == "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a9a60bf80001410ec9eea6698cd537939fad4749edd484cb541aced55cd9bf54764d063f23f6f1e32e12958ba5cfeb1bf618ad094266d4fc3c968c2088f677454c288c67ba0dba337b9d91c7e1ba586dc9a5bc2d5e90c14f53a8863ac75655461cea8f9"
+
+    let x2049 = blake3_xof(seq_bytes(2049), 131)
+    assert std.enc.hex_str(x2049) == "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b687952256303096de31d71d74103403822a2e0bc1eb193e7aecc9643a76b7bbc0c9f9c52e8783aae98764ca468962b5c2ec92f0c74eb5448d519713e09413719431c802f948dd5d90425a4ecdadece9eb178d80f26efccae630734dff63340285adec2aed3b51073ad3"
+
+    // Full 2,048-byte XOF outputs (32 output blocks) for empty and "abc".
+    let empty_xof = blake3_xof(b"", LTHASH_BYTES)
+    assert empty_xof.len() == 2048
+    assert std.enc.hex_str(empty_xof.view_range(0, 32)) == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    assert std.enc.hex_str(empty_xof.view_range(2016, 2048)) == "87f51bcde3ffd3ce8550cef2d13cd69ca613355acf00534264a76d1ccbfd8cec"
+
+    let abc_xof = blake3_xof(b"abc", LTHASH_BYTES)
+    assert std.enc.hex_str(abc_xof.view_range(0, 32)) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    assert std.enc.hex_str(abc_xof.view_range(2016, 2048)) == "33b04a7de1f449847611f46e89d6a6d77c8c5d051536c5467b52202a9706d250"
+}
+
+test "LtHash identity, 0-lamport rule, exact SIMD-0215 hashing, and checksum" {
+    let id = LtHash.identity()
+    assert std.enc.hex_str(id.checksum()) == "be2a8de3dcf46c94ce85cdc8e07ac308f4d8a95490d956c38d780fd610db0813"
+
+    let pk = Key { bytes: [1u8; 32] }
+    let owner = Key { bytes: [2u8; 32] }
+
+    // Zero-lamport account MUST always hash to identity regardless of data or executable bit.
+    let zero_acc = LtHash.hash_account(pk, owner, 0, true, b"dead-account-data")
+    assert zero_acc == id
+    assert std.enc.hex_str(zero_acc.checksum()) == "be2a8de3dcf46c94ce85cdc8e07ac308f4d8a95490d956c38d780fd610db0813"
+
+    // Exact SIMD-0215 preimage order: lamports(8B LE) || data || executable(1B) || owner(32B) || pubkey(32B).
+    let acc = LtHash.hash_account(pk, owner, 1000000000, false, b"blood-lthash-test")
+    assert acc.limbs[0] == 54980 && acc.limbs[1] == 16046 && acc.limbs[2] == 19166 && acc.limbs[3] == 37091
+    assert acc.limbs[1020] == 63509 && acc.limbs[1021] == 53513 && acc.limbs[1022] == 26260 && acc.limbs[1023] == 18556
+    assert std.enc.hex_str(acc.checksum()) == "addd3b7e60d9917a05cdbaa091df6c703a48df93d35493680df494ae09e5aa99"
+
+    // Changing executable flag, owner, pubkey, lamports, or data changes the hash.
+    let acc_exec = LtHash.hash_account(pk, owner, 1000000000, true, b"blood-lthash-test")
+    assert acc_exec != acc
+    assert std.enc.hex_str(acc_exec.checksum()) != std.enc.hex_str(acc.checksum())
+}
+
+test "LtHash is commutative, associative, and invertible modulo 65536" {
+    let a = LtHash.hash_account(Key { bytes: [1u8; 32] }, SYSTEM, 5000, false, b"account-a")
+    let b = LtHash.hash_account(Key { bytes: [2u8; 32] }, TOKEN, 999999, true, seq_bytes(1500))
+    let c = LtHash.hash_account(Key { bytes: [3u8; 32] }, TOKEN_2022, 42, false, b"")
+
+    // Commutativity: A + B == B + A
+    let ab = LtHash.identity()
+    ab.mix_in(a)
+    ab.mix_in(b)
+
+    let ba = LtHash.identity()
+    ba.mix_in(b)
+    ba.mix_in(a)
+    assert ab == ba && std.enc.hex_str(ab.checksum()) == std.enc.hex_str(ba.checksum())
+
+    // Invertibility: (A + B) - A == B and ((A + B + C) - B - A) == C
+    ab.mix_out(a)
+    assert ab == b
+
+    let all = LtHash.identity()
+    all.mix_in(a)
+    all.mix_in(b)
+    all.mix_in(c)
+    all.mix_out(b)
+    all.mix_out(a)
+    assert all == c
+    all.mix_out(c)
+    assert all == LtHash.identity()
+
+    // Explicit u16 wraparound test at 65535 + 1 == 0 and 0 - 1 == 65535.
+    let edge = LtHash { limbs: [65535u16; 1024] }
+    let one = LtHash { limbs: [1u16; 1024] }
+    edge.mix_in(one)
+    assert edge == LtHash.identity()
+    edge.mix_out(one)
+    assert edge.limbs[0] == 65535 && edge.limbs[1023] == 65535
+}
+
+test "bank_hash_simd0223 matches SHA-256(SHA-256(parent || sig_count_le || last_blockhash) || lthash.checksum())" {
+    let parent: [u8; 32] = [0x11u8; 32]
+    let last_bh: [u8; 32] = [0x22u8; 32]
+    let acc = LtHash.hash_account(Key { bytes: [1u8; 32] }, Key { bytes: [2u8; 32] }, 1000000000, false, b"blood-lthash-test")
+    let bh = bank_hash_simd0223(parent, 42, last_bh, acc)
+    assert std.enc.hex_str(bh) == "0a90bc0dbb182c2c5bf301102fcbbebc79f042a14e20ead775588dcf2cc1e072"
+
+    // Mutating sig_count or lthash deterministically changes bank_hash.
+    let bh2 = bank_hash_simd0223(parent, 43, last_bh, acc)
+    assert std.enc.hex_str(bh2) != std.enc.hex_str(bh)
+    let bh3 = bank_hash_simd0223(parent, 42, last_bh, LtHash.identity())
+    assert std.enc.hex_str(bh3) != std.enc.hex_str(bh)
+}
+
+priv fn push_seed_account(mut out: Vec<u8>, pk: Key, owner: Key, lamports: u64, executable: bool, data: [u8]) {
+    out.push_bytes(pk.bytes)
+    out.push_bytes(owner.bytes)
+    out.push_u64_le(lamports)
+    out.push(if executable { 1u8 } else { 0u8 })
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+}
+
+test "lthash_seed folds BLOODSVM seeds with incremental delta mix_out/mix_in and closed accounts" {
+    let pk1 = Key { bytes: [1u8; 32] }
+    let pk2 = Key { bytes: [2u8; 32] }
+    let owner = Key { bytes: [2u8; 32] }
+    let seed: Vec<u8> = []
+    seed.push_bytes(b"BLOODSVM")
+    seed.push_u32_le(1)
+    seed.push_u32_le(4)
+    // pk1 initial -> pk2 live -> pk1 updated -> pk2 closed (0 lamports)
+    push_seed_account(mut seed, pk1, owner, 500, false, b"old-data")
+    push_seed_account(mut seed, pk2, SYSTEM, 9000, false, b"temp")
+    push_seed_account(mut seed, pk1, owner, 1000000000, false, b"blood-lthash-test")
+    push_seed_account(mut seed, pk2, SYSTEM, 0, false, b"temp")
+
+    let .Some((folded, count)) = lthash_seed(seed) else { assert false; return }
+    assert count == 4
+    // Final state has only pk1 with 1_000_000_000 lamports and "blood-lthash-test".
+    assert std.enc.hex_str(folded.checksum()) == "addd3b7e60d9917a05cdbaa091df6c703a48df93d35493680df494ae09e5aa99"
+
+    let parent_hex = "1111111111111111111111111111111111111111111111111111111111111111"
+    let bh_hex = "2222222222222222222222222222222222222222222222222222222222222222"
+    let .Some(rep) = lthash_report(seed, parent_hex, 42, bh_hex) else { assert false; return }
+    assert rep.contains("lthash_checksum=addd3b7e60d9917a05cdbaa091df6c703a48df93d35493680df494ae09e5aa99")
+    assert rep.contains("bank_hash=0a90bc0dbb182c2c5bf301102fcbbebc79f042a14e20ead775588dcf2cc1e072")
+    assert blake3_report(b"abc", 32) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85\n"
+    assert blake3_report(b"abc", 0) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85\n"
+}

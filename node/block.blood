@@ -147,6 +147,7 @@ pub fn Block.id(b: Block) -> Option<[u8; 32]> {
 pub struct Reading {
     body: Vec<u8>
     parent_id: [u8; 32]
+    bank_hash: [u8; 32]
     made_ms: u64
     loads: Vec<u8>
     transactions: u64
@@ -155,7 +156,7 @@ pub struct Reading {
     sure: bool
 }
 
-pub fn Reading.empty() -> Reading { Reading { body: [], parent_id: [0; 32], made_ms: 0, loads: [], transactions: 0, signed: [], last: [0; 32], sure: false } }
+pub fn Reading.empty() -> Reading { Reading { body: [], parent_id: [0; 32], bank_hash: [0; 32], made_ms: 0, loads: [], transactions: 0, signed: [], last: [0; 32], sure: false } }
 
 /// Gives the bytes back and keeps the figures.
 pub fn Reading.let_go(mut x: Reading) {
@@ -186,6 +187,7 @@ pub fn Block.read(b: Block, start: Option<[u8; 32]>) -> Reading fails { Flaw } r
     let out = Reading {
         body: Vec.with_capacity(b.data.len() * (SHRED_SIZE - DATA_AT))
         parent_id: [0; 32]
+        bank_hash: [0; 32]
         made_ms: 0
         loads: []
         transactions: 0
@@ -221,8 +223,9 @@ priv fn Reading.read_part(mut out: Reading, b: Block, from: u64, turn: Next, fin
                 out.parent_id = id
                 .Entries
             },
-            .Footer { made_ms } => {
+            .Footer { bank_hash, made_ms } => {
                 if turn != .Entries { fail Flaw.Unordered }
+                out.bank_hash = bank_hash
                 out.made_ms = made_ms
                 .Tick
             },
@@ -250,7 +253,7 @@ priv fn Reading.read_part(mut out: Reading, b: Block, from: u64, turn: Next, fin
 @derive(Copy)
 priv enum Marker {
     Header { parent: u64, id: [u8; 32] }
-    Footer { made_ms: u64 }
+    Footer { bank_hash: [u8; 32], made_ms: u64 }
 }
 
 priv fn read_marker(mut r: std.bytes.Reader) -> Option<Marker> {
@@ -261,8 +264,8 @@ priv fn read_marker(mut r: std.bytes.Reader) -> Option<Marker> {
     if inside.u8()? != 1 { return .None }
     if kind == 1 { return .Some(.Header { parent: inside.u64_le()?, id: read_key(mut inside)? }) }
     if kind != 0 { return .None }
-    inside.skip(32)?
-    .Some(.Footer { made_ms: inside.u64_le()? / 1_000_000 })
+    let bank_hash = read_key(mut inside)?
+    .Some(.Footer { bank_hash, made_ms: inside.u64_le()? / 1_000_000 })
 }
 
 /// The hash an entry must carry after one that carries `before`. A tick hashes nothing else. An entry

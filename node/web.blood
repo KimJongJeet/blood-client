@@ -141,8 +141,9 @@ priv fn hand_in_conn(request: [u8], mut c: Courier, now: Now, keep_alive: bool) 
     if !knows_word(request, c.word) { return (page_with_conn("401 Unauthorized", b"{}", false), false) }
     let head = std.num.min(std.bytes.find(request, 0, request.len(), b"\r\n\r\n") + 4, request.len())
     if header(request[0..head], b"content-length") is .None { return (page_with_conn("411 Length Required", b"{}", false), false) }
-    if request.len() - head > PACKET_MAX { return (page_with_conn("413 Content Too Large", b"{}", false), false) }
-    match c.take(request[head..request.len()], now) {
+    let body = request[head..request.len()]
+    if body.len() > tx_max_size(body) { return (page_with_conn("413 Content Too Large", b"{}", false), false) }
+    match c.take(body, now) {
         .Taken => (page_with_conn("200 OK", render_intake("taken", c.last_sig, c.last_leaders), keep_alive), keep_alive),
         .Known => (page_with_conn("200 OK", render_intake("known", c.last_sig, c.last_leaders), keep_alive), keep_alive),
         .Wrong => (page_with_conn("400 Bad Request", b"{}", false), false),
@@ -225,7 +226,7 @@ priv fn request_size(got: [u8], word: [u8]) -> Option<u64> {
     let end = std.bytes.find(got, 0, got.len(), b"\r\n\r\n")
     if end >= got.len() { return .None }
     let limit: u64 = if got.starts_with(b"POST /send ") && knows_word(got, word) {
-        PACKET_MAX + 1
+        PACKET_V1_MAX + 1
     } else if got.starts_with(b"POST /internal/schedule ") && (knows_word(got, word) || word.is_empty()) {
         SCHEDULE_POST_MAX + 1
     } else {

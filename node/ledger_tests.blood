@@ -85,6 +85,11 @@ priv fn make(me: Identity, slot: u64, before: Made, made_ms: u64, entries: u64) 
 
 /// The same with payments that `signer` signed, whoever pays.
 priv fn make_with(me: Identity, signer: Identity, slot: u64, before: Made, made_ms: u64, entries: u64) -> Made {
+    make_with_bank_hash(me, signer, slot, before, made_ms, entries, [6u8; 32])
+}
+
+/// The same with an explicit `BlockFooterV1.bank_hash`.
+priv fn make_with_bank_hash(me: Identity, signer: Identity, slot: u64, before: Made, made_ms: u64, entries: u64, bank_hash: [u8; 32]) -> Made {
     let m = Made { slot, parent: before.slot, made_ms, id: [0; 32], last: before.last, roots: [], shreds: [] }
     let head = std.bytes.Bytes.new()
     head.push_u64_le(0)
@@ -115,7 +120,7 @@ priv fn make_with(me: Identity, signer: Identity, slot: u64, before: Made, made_
     foot.push_byte(0)
     foot.push_u16_le(42)
     foot.push_byte(1)
-    foot.push_bytes([6u8; 32])
+    foot.push_bytes(bank_hash)
     foot.push_u64_le(made_ms * 1_000_000)
     foot.push_byte(0)
     push_set(mut m, me, m.roots[m.roots.len() - 1], foot, 0x40)
@@ -733,4 +738,54 @@ test "active leader stays locked on turn T across slots 4k+1, 4k+2, 4k+3 and swi
     assert l.courier.turn == turn_next && l.courier.leader == leader_next.key
     assert l.courier.upcoming == [leader_next.key, leader_after.key]
     assert l.courier.due_ns == 0
+}
+
+test "BlockFooterV1 bank_hash is extracted byte-for-byte into Reading, Past, and /live JSON" {
+    assert Reading.empty().bank_hash == [0; 32]
+    let me = identity(1)
+    let before = genesis(1000)
+    let want_hash: [u8; 32] = [0; 32]
+    for i in 0u64..32 { want_hash[i] = (0x10 + i).to_u8() }
+    let m = make_with_bank_hash(me, me, 1002, before, DAWN, 1, want_hash)
+    let b = Block.new(1002, me.key)
+    for shred in m.shreds { assert offer(mut b, shred) == .New }
+    let x = b.read(.Some(before.last))?
+    assert x.bank_hash == want_hash && x.made_ms == DAWN
+
+    // Pass block through Ledger and verify Past.bank_hash + /live JSON (both top-level and block.bankHash).
+    let c = client_in_a_crowd()
+    let l = Ledger.new(7, 50093, no_courier())
+    let empty_live = render_live(mut c, l, moment(0))
+    assert !(empty_live.into_str()?.contains("\"bankHash\""))
+
+    l.ends.push(End { slot: before.slot, id: .Some(before.id), last: before.last })
+    let frame = ledger_bsch_frame(true, 880, [
+        ScheduledTurn { turn: 1002 / TURN, key: me.key, stake: 1_000_000 },
+    ])
+    assert l.schedule.apply_bsch(frame, moment(0))
+    l.open(1002, moment(10))
+    l.resolve_scheduled_badges(c.roster)
+    for shred in m.shreds {
+        let .Some(s) = read_shred(shred) else { assert false; return }
+        assert l.on_shred(address(10), s, shred, moment(20))
+    }
+    while l.work(c.me, mut c.roster, moment(30)) {}
+    assert l.past.len() == 1 && l.past[0].slot == 1002 && l.past[0].bank_hash == want_hash
+    assert l.table.block.slot == 1002 && l.table.reading.bank_hash == want_hash
+
+    let want_b58 = base58(want_hash)
+    let live = render_live(mut c, l, moment(40))
+    let page = std.json.Cursor.new(live)
+    assert page.field("bankHash")?.as_str()? == want_b58
+    assert page.field("block")?.field("bankHash")?.as_str()? == want_b58
+
+    // Also verify byte-for-byte extraction on the real captured mainnet block fixture.
+    provide { std.sys.Host } {
+        let real = real_block(1)?
+        let rx = real.read(real_start()?)?
+        let footer_bytes = real.data[real.size() - 2 * SET_SIZE]
+        assert footer_bytes.len() >= 46 && footer_bytes[10] == 0 && footer_bytes[13] == 1
+        let expected_real = key_of(footer_bytes[14..46])
+        assert expected_real != [0; 32] && rx.bank_hash == expected_real
+    }
 }

@@ -5,11 +5,12 @@
 //! accelerates `getBalance` / `getAccountInfo` via the dynamic account mirror, enforces
 //! post-write read-your-own-writes consistency, and races write transactions regionally.
 
+use crate::relay::SendTxOptions;
 use crate::state::{now_ms, EdgeState, HotPushSnapshot, RPC_API_VERSION};
 use crate::upstream::{forward_to_origin_get, forward_to_origin_rpc, OriginReply};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::Response;
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -220,6 +221,50 @@ fn extract_mirror_target<'a>(method: &str, params: Option<&'a Value>) -> Option<
     }
 
     Some((is_balance, pubkey))
+}
+
+fn resolve_local_mirror_entry(
+    state: &EdgeState,
+    is_balance: bool,
+    pubkey: &str,
+) -> Option<Arc<String>> {
+    let entry = state.fresh_account(pubkey)?;
+    let cached_json = if is_balance {
+        entry.balance_result_json.load_full()
+    } else {
+        entry.account_value_json.load_full()
+    };
+    if cached_json.is_empty() {
+        None
+    } else {
+        Some(cached_json)
+    }
+}
+
+fn resolve_local_mirror_result(
+    state: &EdgeState,
+    method: &str,
+    params: Option<&Value>,
+) -> Option<Arc<String>> {
+    let (is_balance, pubkey) = extract_mirror_target(method, params)?;
+    resolve_local_mirror_entry(state, is_balance, pubkey)
+}
+
+fn query_flag_true(query: Option<&str>, key: &str) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    for pair in q.split('&') {
+        let mut parts = pair.splitn(2, '=');
+        let k = parts.next().unwrap_or("").trim();
+        if k.eq_ignore_ascii_case(key) {
+            let v = parts.next().unwrap_or("true").trim();
+            if v.is_empty() || v == "1" || v.eq_ignore_ascii_case("true") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn has_post_write_bypass(headers: &HeaderMap, now: u64, window_ms: u64) -> bool {
@@ -557,6 +602,7 @@ fn seed_account_mirror_from_origin(
 async fn dispatch_rpc_payload(
     state: &EdgeState,
     headers: &HeaderMap,
+    query: Option<&str>,
     body: Bytes,
     started: Instant,
 ) -> Response {
@@ -594,7 +640,16 @@ async fn dispatch_rpc_payload(
             handle_batch_rpc(state, items, body, bypass_write, accept_encoding, started).await
         }
         Value::Object(obj) => {
-            handle_single_rpc(state, obj, body, bypass_write, accept_encoding, started).await
+            handle_single_rpc(
+                state,
+                obj,
+                query,
+                body,
+                bypass_write,
+                accept_encoding,
+                started,
+            )
+            .await
         }
         _ => {
             let edge_ms = started.elapsed().as_secs_f64() * 1_000.0;
@@ -621,6 +676,7 @@ async fn dispatch_rpc_payload(
 async fn handle_single_rpc(
     state: &EdgeState,
     obj: serde_json::Map<String, Value>,
+    query: Option<&str>,
     raw_body: Bytes,
     bypass_write: bool,
     accept_encoding: Option<&str>,
@@ -658,9 +714,21 @@ async fn handle_single_rpc(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let outcome = if method == "sendTransaction" {
+            let mut send_opts = SendTxOptions::from_params(params);
+            if query_flag_true(query, "bundleOnly") || query_flag_true(query, "bundle_only") {
+                send_opts.bundle_only = true;
+            }
+            if query_flag_true(query, "jitoOnly") || query_flag_true(query, "jito_only") {
+                send_opts.jito_only = true;
+            }
             state
                 .relay
-                .race_send_transaction(raw_body, &state.config.origin_http_url, send_key)
+                .race_send_transaction_with_options(
+                    raw_body,
+                    &state.config.origin_http_url,
+                    send_key,
+                    send_opts,
+                )
                 .await
         } else {
             state
@@ -745,34 +813,26 @@ async fn handle_single_rpc(
 
     // 4. Dynamic Account Mirror (`getBalance`, `getAccountInfo` with base64/default encoding).
     if let Some((is_balance, pubkey)) = extract_mirror_target(method, params) {
-        if let Some(entry) = state.fresh_account(pubkey) {
-            let cached_json = if is_balance {
-                entry.balance_result_json.load_full()
-            } else {
-                entry.account_value_json.load_full()
-            };
-            if !cached_json.is_empty() {
-                entry.touch(now_ms());
-                state.metrics.mirror_hits.fetch_add(1, Ordering::Relaxed);
-                let payload = splice_jsonrpc_result(&id_raw, &cached_json);
-                let edge_ms = started.elapsed().as_secs_f64() * 1_000.0;
-                return build_json_response(
-                    payload,
-                    ResponseMeta {
-                        status: StatusCode::OK,
-                        colo: &state.config.colo,
-                        cache_status: "PUSH-MIRROR-HIT",
-                        edge_ms,
-                        origin_ms: 0.0,
-                        latency_ms_override: None,
-                        content_encoding: None,
-                        cache_control: "no-store",
-                        write_ts: None,
-                        relay_winner: None,
-                        allow_header: None,
-                    },
-                );
-            }
+        if let Some(cached_json) = resolve_local_mirror_entry(state, is_balance, pubkey) {
+            state.metrics.mirror_hits.fetch_add(1, Ordering::Relaxed);
+            let payload = splice_jsonrpc_result(&id_raw, &cached_json);
+            let edge_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            return build_json_response(
+                payload,
+                ResponseMeta {
+                    status: StatusCode::OK,
+                    colo: &state.config.colo,
+                    cache_status: "PUSH-MIRROR-HIT",
+                    edge_ms,
+                    origin_ms: 0.0,
+                    latency_ms_override: None,
+                    content_encoding: None,
+                    cache_control: "no-store",
+                    write_ts: None,
+                    relay_winner: None,
+                    allow_header: None,
+                },
+            );
         }
 
         // Mirror miss: forward uncompressed so we can parse and seed the account mirror immediately.
@@ -833,6 +893,8 @@ async fn handle_batch_rpc(
     if !bypass_write {
         if let Some(snap) = state.fresh_hot() {
             let mut local_responses: Vec<Bytes> = Vec::with_capacity(items.len());
+            let mut hot_count: u64 = 0;
+            let mut mirror_count: u64 = 0;
             let mut all_local = true;
 
             for item in &items {
@@ -844,13 +906,20 @@ async fn handle_batch_rpc(
                     all_local = false;
                     break;
                 };
-                let Some(result_json) = resolve_local_hot_result(&snap, method, obj.get("params"))
-                else {
+                let params = obj.get("params");
+                let id_raw = id_value_to_raw(obj.get("id"));
+
+                if let Some(result_json) = resolve_local_hot_result(&snap, method, params) {
+                    local_responses.push(splice_jsonrpc_result(&id_raw, result_json));
+                    hot_count += 1;
+                } else if let Some(cached_json) = resolve_local_mirror_result(state, method, params)
+                {
+                    local_responses.push(splice_jsonrpc_result(&id_raw, &cached_json));
+                    mirror_count += 1;
+                } else {
                     all_local = false;
                     break;
-                };
-                let id_raw = id_value_to_raw(obj.get("id"));
-                local_responses.push(splice_jsonrpc_result(&id_raw, result_json));
+                }
             }
 
             if all_local {
@@ -866,17 +935,30 @@ async fn handle_batch_rpc(
                 }
                 out.push(b']');
 
-                state
-                    .metrics
-                    .push_hits
-                    .fetch_add(local_responses.len() as u64, Ordering::Relaxed);
+                if hot_count > 0 {
+                    state
+                        .metrics
+                        .push_hits
+                        .fetch_add(hot_count, Ordering::Relaxed);
+                }
+                if mirror_count > 0 {
+                    state
+                        .metrics
+                        .mirror_hits
+                        .fetch_add(mirror_count, Ordering::Relaxed);
+                }
+                let cache_status = if mirror_count > 0 {
+                    "PUSH-MIRROR-HIT"
+                } else {
+                    "PUSH-HIT"
+                };
                 let edge_ms = started.elapsed().as_secs_f64() * 1_000.0;
                 return build_json_response(
                     Bytes::from(out),
                     ResponseMeta {
                         status: StatusCode::OK,
                         colo: &state.config.colo,
-                        cache_status: "PUSH-HIT",
+                        cache_status,
                         edge_ms,
                         origin_ms: 0.0,
                         latency_ms_override: None,
@@ -919,6 +1001,7 @@ async fn handle_batch_rpc(
 /// Accepts both `application/json` and `text/plain` to avoid browser CORS preflight overhead.
 pub async fn handle_rpc_post(
     State(state): State<Arc<EdgeState>>,
+    uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -947,7 +1030,7 @@ pub async fn handle_rpc_post(
         );
     }
 
-    dispatch_rpc_payload(&state, &headers, body, started).await
+    dispatch_rpc_payload(&state, &headers, uri.query(), body, started).await
 }
 
 /// Read-only `GET /rpc?m=<method>&p=<json_params>&id=<id>` handler.
@@ -1036,7 +1119,7 @@ pub async fn handle_rpc_get(
         "params": parsed_params,
     });
     let body = Bytes::from(synthetic.to_string());
-    dispatch_rpc_payload(&state, &headers, body, started).await
+    dispatch_rpc_payload(&state, &headers, None, body, started).await
 }
 
 fn parse_get_rpc_id(raw: Option<&str>) -> Value {
@@ -1442,5 +1525,15 @@ mod tests {
         assert!(!is_global_priority_fee_request(Some(
             &json!([{"accountKeys": ["11111111111111111111111111111111"]}])
         )));
+    }
+
+    #[test]
+    fn query_flag_true_parses_bundle_only_flags() {
+        assert!(query_flag_true(Some("bundleOnly=true"), "bundleOnly"));
+        assert!(query_flag_true(Some("foo=1&bundleOnly=1"), "bundleOnly"));
+        assert!(query_flag_true(Some("bundleOnly"), "bundleOnly"));
+        assert!(!query_flag_true(Some("bundleOnly=false"), "bundleOnly"));
+        assert!(!query_flag_true(Some("bundleOnly=0"), "bundleOnly"));
+        assert!(!query_flag_true(None, "bundleOnly"));
     }
 }

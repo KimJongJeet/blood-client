@@ -13,6 +13,8 @@
 ///   svm without WORLD TRACE NUMBER             what comes of one transaction if the store does not know one of its accounts
 ///   svm bench WORLD TRACE [strict]             how fast it is
 ///   svm shake WORLD TRACE [ROUNDS] [SEED]      breaks something in every transaction, or in its accounts, and sees that nothing stops
+///   svm lthash WORLD [PARENT SIGS BLOCKHASH]   computes the SIMD-0215 AccountsLtHash checksum (and SIMD-0223 bank_hash) of a seed
+///   svm blake3 FILE [BYTES]                    hashes a file with pure-Blood BLAKE3 (32B default or arbitrary XOF length)
 ///   svm live LIST HOST:PORT                    runs the live price & zero-RPC engine behind `node/pipe.blood`.
 ///                                              Env: SEND_KEY, RPC_URL, MARKET_STATE, SVM_STORE_STATE, SVM_BARE_METAL=1,
 ///                                              SVM_STORE_MAX_ACCOUNTS, SVM_STORE_MAX_BYTES, SVM_REPLAY_SLOTS,
@@ -34,7 +36,21 @@ pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
             clerk.dismiss()
             return
         }
-        if args.len() < 3 { std.sys.Stdio.write_out("svm compare | price | without | bench | shake WORLD TRACE\n")?; return }
+        if args.len() >= 2 && args[0] == "blake3" {
+            let file = std.sys.Fs.read(args[1])?
+            let xof_len = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 32 } else { 32 }
+            std.sys.Stdio.write_out(blake3_report(file, xof_len))?
+            return
+        }
+        if args.len() >= 2 && args[0] == "lthash" {
+            let world = std.sys.Fs.read(args[1])?
+            let parent_hex = if args.len() >= 5 { args[2] } else { "" }
+            let sig_count = if args.len() >= 5 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
+            let blockhash_hex = if args.len() >= 5 { args[4] } else { "" }
+            std.sys.Stdio.write_out(lthash_report(world, parent_hex, sig_count, blockhash_hex) ?? "not a seed\n")?
+            return
+        }
+        if args.len() < 3 { std.sys.Stdio.write_out("svm compare | price | without | bench | shake WORLD TRACE | lthash WORLD | blake3 FILE\n")?; return }
         let world = std.sys.Fs.read(args[1])?
         let trace = std.sys.Fs.read(args[2])?
         let text = if args[0] == "compare" {

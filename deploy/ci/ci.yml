@@ -1,0 +1,166 @@
+# Blood Client Continuous Integration
+#
+# Runs automated checks for the Rust NVMe state engine (`state/`), Rust Push-Edge
+# and write-relay (`blood-edge/`), Cloudflare edge worker (`edge/`), Next.js web
+# frontend and docs consistency checker (`web/`), and Docker / CLI smoke checks.
+#
+# Note on Blood 0.0.23 packages (`node/`, `svm/`, `amm/`):
+# Blood 0.0.23 is pre-alpha and is not distributed via Ubuntu apt repositories.
+# Those suites are verified with the Blood 0.0.23 toolchain via:
+#   bash node/blood.sh test
+#   bash svm/blood.sh test
+#   bash amm/amm.sh test
+
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - every-block
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CXXFLAGS: "-include cstdint"
+
+jobs:
+  rust-state:
+    name: Rust State Engine (state/)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native RocksDB and io_uring build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential \
+            clang \
+            cmake \
+            libclang-dev \
+            liburing-dev \
+            pkg-config
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: state
+
+      - name: Check blood-state (default features)
+        run: cargo check --manifest-path state/Cargo.toml
+
+      - name: Check blood-state (io-uring feature)
+        run: cargo check --manifest-path state/Cargo.toml --features io-uring
+
+      - name: Test blood-state
+        run: cargo test --manifest-path state/Cargo.toml
+
+  rust-blood-edge:
+    name: Rust Push-Edge & Write-Relay (blood-edge/)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: blood-edge
+
+      - name: Test blood-edge
+        run: cargo test --manifest-path blood-edge/Cargo.toml
+
+      - name: Check blood-edge release profile
+        run: cargo check --release --manifest-path blood-edge/Cargo.toml
+
+  edge-worker:
+    name: Edge Worker Tests (edge/)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run edge worker test suite
+        run: npm --prefix edge test
+
+  web-checks:
+    name: Web Typecheck, Docs Sync & Tests (web/)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: npm --prefix web ci --no-audit --no-fund
+
+      - name: Verify docs quotes and constants match source
+        run: node web/src/lib/docs/check.mjs
+
+      - name: Generate Next.js route types
+        working-directory: web
+        run: npx next typegen
+
+      - name: TypeScript check (web/)
+        working-directory: web
+        run: npx tsc --noEmit
+
+      - name: Run web unit and integration tests
+        run: npm --prefix web test
+
+  docker-smoke:
+    name: CLI Syntax & Docker Smoke Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate CLI script syntax
+        run: |
+          bash -n scripts/bloodclient-cli.sh
+          if [ -f scripts/release.mjs ]; then
+            node --check scripts/release.mjs
+          fi
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Lint multi-stage Dockerfile across all stages
+        run: docker buildx build --check .
+
+      - name: Build runtime-base stage and verify bloodclient CLI entrypoint
+        run: |
+          docker buildx build --target runtime-base --load -t bloodclient:smoke .
+          docker run --rm bloodclient:smoke --help

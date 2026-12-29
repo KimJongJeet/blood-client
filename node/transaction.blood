@@ -1,6 +1,18 @@
 /// Transactions as they lie in a block. Only their shape is read here: who signed which bytes.
 namespace bloodclient
 
+/// Maximum serialized size of a SIMD-0385 Transaction v1 (`0x81`) in bytes.
+pub const PACKET_V1_MAX: u64 = 4_096
+
+/// Maximum static account keys / account locks allowed in a SIMD-0385 Transaction v1 (`0x81`).
+pub const TX_V1_KEYS_MAX: u64 = 64
+
+/// Maximum serialized wire size allowed for a transaction based on its leading byte.
+/// SIMD-0385 v1 (`0x81`) transactions allow up to `PACKET_V1_MAX` (4,096 bytes); legacy and v0 remain capped at `PACKET_MAX` (1,232 bytes).
+pub fn tx_max_size(body: [u8]) -> u64 {
+    if !body.is_empty() && body[0] == 0x81 { PACKET_V1_MAX } else { PACKET_MAX }
+}
+
 /// One signature in a block: where its key, its own bytes and the message it covers are.
 @derive(Copy)
 pub struct Signed {
@@ -68,10 +80,11 @@ priv fn read_old(mut r: std.bytes.Reader, start: u64, count: u64, mut out: Vec<S
     .Some(())
 }
 
-/// The kind Solana added last: the message first, its lists cut in columns, and the signatures
-/// behind it.
+/// The kind Solana added last (SIMD-0385 Transaction v1, `0x81`): the message first, its lists cut in
+/// columns, and the signatures behind it. Enforces `signers >= 1`, `keys <= 64`, and total size `<= 4,096B`.
 priv fn read_new(mut r: std.bytes.Reader, from: u64, mut out: Vec<Signed>) -> Option<()> {
     let head = r.u8()?
+    if head == 0 { return .None }
     let (signers, readonly) = read_signers(mut r, head)?
     let settings = r.u32_le()?
     // Five settings exist, and the first two make one number.
@@ -79,7 +92,7 @@ priv fn read_new(mut r: std.bytes.Reader, from: u64, mut out: Vec<Signed>) -> Op
     r.skip(32)?
     let instructions = r.u8()?.to_u64()
     let keys = r.u8()?.to_u64()
-    if signers + readonly > keys { return .None }
+    if keys > TX_V1_KEYS_MAX || signers + readonly > keys { return .None }
     let key = r.pos()
     r.skip(keys * 32)?
     for bit in 0u32..5 {
@@ -96,6 +109,7 @@ priv fn read_new(mut r: std.bytes.Reader, from: u64, mut out: Vec<Signed>) -> Op
     }
     let to = r.pos()
     r.skip(signers * SIGNATURE)?
+    if r.pos() - from > PACKET_V1_MAX { return .None }
     for i in 0..signers { out.push(Signed { key: key + i * 32, seal: to + i * SIGNATURE, from, to }) }
     .Some(())
 }

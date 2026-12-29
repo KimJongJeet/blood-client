@@ -7,6 +7,9 @@ use crate::types::{
 use std::collections::{HashMap, HashSet};
 
 const SIGNATURE_FEE: u64 = 5_000;
+pub const MAX_LEGACY_TX_BYTES: usize = 1_232;
+pub const MAX_V1_TX_BYTES: usize = 4_096;
+pub const TX_V1_PREFIX: u8 = 0x81;
 const MAX_ACCOUNT_LOCKS: usize = 64;
 const MAX_COMPUTE_UNITS: u64 = 1_400_000;
 const MIN_HEAP_FRAME: u64 = 32 * 1024;
@@ -103,6 +106,8 @@ pub struct AddressTableLookup {
 #[derive(Debug, Clone)]
 pub struct ParsedTx {
     pub versioned: bool,
+    /// Transaction message version (`None` = legacy, `Some(0)` = v0, `Some(1)` = SIMD-0385 v1).
+    pub tx_version: Option<u8>,
     pub signatures: Vec<[u8; 64]>,
     pub num_required_signatures: usize,
     pub static_key_count: usize,
@@ -116,6 +121,14 @@ pub struct ParsedTx {
     pub lookups: Vec<AddressTableLookup>,
     pub alt_resolved: bool,
     pub fee: u64,
+    /// Direct priority fee lamports (SIMD-0385 v1 `config_mask` bits 0+1, or derived from ComputeBudget).
+    pub priority_fee_lamports: u64,
+    /// Optional SIMD-0385 v1 compute unit limit (`config_mask` bit 2).
+    pub compute_unit_limit: Option<u32>,
+    /// Optional SIMD-0385 v1 loaded accounts data size limit (`config_mask` bit 3).
+    pub loaded_accounts_data_size_limit: Option<u32>,
+    /// Optional SIMD-0385 v1 heap frame size (`config_mask` bit 4).
+    pub heap_size: Option<u32>,
 }
 
 impl ParsedTx {
@@ -176,6 +189,18 @@ impl<'a> Cursor<'a> {
         Some(out)
     }
 
+    fn read_u32_le(&mut self) -> Option<u32> {
+        let s = self.read_bytes(4)?;
+        Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64_le(&mut self) -> Option<u64> {
+        let s = self.read_bytes(8)?;
+        Some(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
     /// Reads canonical Solana `compact-u16` length encoding (1 to 3 bytes).
     fn read_compact_u16(&mut self) -> Option<usize> {
         let first = self.read_u8()? as usize;
@@ -197,8 +222,190 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Decodes a raw Solana wire transaction (Legacy or Versioned v0) and resolves any Address Lookup Tables
-/// from `db`. Never panics on malformed input.
+/// Decodes a raw SIMD-0385 Solana Transaction v1 (`0x81` prefix, `<= 4,096` bytes).
+///
+/// Exact mainnet wire layout (matching `svm/transaction.blood`):
+/// ```text
+/// [0]       0x81 (version 1 prefix)
+/// [1]       num_required_signatures: u8 (>= 1)
+/// [2]       num_readonly_signed: u8 (< num_required_signatures)
+/// [3]       num_readonly_unsigned: u8
+/// [4..8]    config_mask: u32 LE (<= 0x1f; bits 0 and 1 must match)
+/// [8..40]   recent_blockhash: [u8; 32]
+/// [40]      instruction_count: u8
+/// [41]      static_key_count: u8 (<= 64, >= num_req_sigs + num_ro_unsigned)
+/// [..]      static_keys: [[u8; 32]; static_key_count]
+/// [..]      config values (in bit order):
+///             bits 0+1: priority_fee_lamports: u64 LE
+///             bit  2:   compute_unit_limit: u32 LE
+///             bit  3:   loaded_accounts_data_size_limit: u32 LE
+///             bit  4:   heap_size: u32 LE
+/// [..]      instruction_headers: [(program_id_index: u8, acct_len: u8, data_len: u16 LE); ix_count]
+/// [..]      contiguous instruction payloads: [(accounts[acct_len], data[data_len]); ix_count]
+/// [..]      trailing signatures: [[u8; 64]; num_required_signatures] (zero trailing bytes)
+/// ```
+pub fn parse_v1_transaction(raw: &[u8]) -> Option<ParsedTx> {
+    if raw.first() != Some(&TX_V1_PREFIX) || raw.len() > MAX_V1_TX_BYTES {
+        return None;
+    }
+
+    let mut cur = Cursor::new(raw);
+    let _prefix = cur.read_u8()?;
+    let num_req_sigs = cur.read_u8()? as usize;
+    let num_readonly_signed = cur.read_u8()? as usize;
+    let num_readonly_unsigned = cur.read_u8()? as usize;
+
+    let config_mask = cur.read_u32_le()?;
+    if config_mask > 0x1f || (config_mask & 1) != ((config_mask >> 1) & 1) {
+        return None;
+    }
+
+    let recent_blockhash = cur.read_key32()?;
+    let ix_count = cur.read_u8()? as usize;
+    let static_count = cur.read_u8()? as usize;
+
+    if num_req_sigs == 0
+        || static_count > MAX_ACCOUNT_LOCKS
+        || num_readonly_signed >= num_req_sigs
+        || num_req_sigs.checked_add(num_readonly_unsigned)? > static_count
+    {
+        return None;
+    }
+
+    let mut all_keys = Vec::with_capacity(static_count);
+    for _ in 0..static_count {
+        all_keys.push(cur.read_key32()?);
+    }
+
+    let priority_fee_lamports = if (config_mask & 1) != 0 {
+        cur.read_u64_le()?
+    } else {
+        0
+    };
+    let compute_unit_limit = if ((config_mask >> 2) & 1) != 0 {
+        Some(cur.read_u32_le()?)
+    } else {
+        None
+    };
+    let loaded_accounts_data_size_limit = if ((config_mask >> 3) & 1) != 0 {
+        Some(cur.read_u32_le()?)
+    } else {
+        None
+    };
+    let heap_size = if ((config_mask >> 4) & 1) != 0 {
+        Some(cur.read_u32_le()?)
+    } else {
+        None
+    };
+
+    let ix_headers = cur.read_bytes(ix_count.checked_mul(4)?)?;
+    let mut instructions = Vec::with_capacity(ix_count);
+    for i in 0..ix_count {
+        let off = i * 4;
+        let program_id_index = ix_headers[off];
+        let acct_len = ix_headers[off + 1] as usize;
+        let data_len = u16::from_le_bytes([ix_headers[off + 2], ix_headers[off + 3]]) as usize;
+        let accounts = cur.read_bytes(acct_len)?.to_vec();
+        let data = cur.read_bytes(data_len)?.to_vec();
+        instructions.push(CompiledInstruction {
+            program_id_index,
+            accounts,
+            data,
+        });
+    }
+
+    let mut signatures = Vec::with_capacity(num_req_sigs);
+    for _ in 0..num_req_sigs {
+        signatures.push(cur.read_sig64()?);
+    }
+
+    // Strict zero-trailing-bytes check.
+    if cur.pos != raw.len() {
+        return None;
+    }
+
+    let mut raw_writable = Vec::with_capacity(static_count);
+    for i in 0..static_count {
+        let w = if i < num_req_sigs {
+            i < (num_req_sigs - num_readonly_signed)
+        } else {
+            i < (static_count - num_readonly_unsigned)
+        };
+        raw_writable.push(w);
+    }
+
+    let mut programs = Vec::new();
+    let mut invoked_indices: HashSet<usize> = HashSet::new();
+    for ix in &instructions {
+        let pidx = ix.program_id_index as usize;
+        if pidx < static_count {
+            invoked_indices.insert(pidx);
+            let prog = all_keys[pidx];
+            if !programs.contains(&prog) {
+                programs.push(prog);
+            }
+        }
+    }
+
+    let has_upgradeable_loader = all_keys.iter().any(|k| *k == BPF_LOADER_UPGRADEABLE);
+    let mut effective_writable = Vec::with_capacity(static_count);
+    for (i, key) in all_keys.iter().enumerate() {
+        let mut w = raw_writable[i] && !is_reserved_key(key);
+        if w && !has_upgradeable_loader && invoked_indices.contains(&i) {
+            w = false;
+        }
+        effective_writable.push(w);
+    }
+
+    let signers = all_keys[0..num_req_sigs].to_vec();
+    let mut writable = Vec::new();
+    for (i, &w) in effective_writable.iter().enumerate() {
+        if w && !writable.contains(&all_keys[i]) {
+            writable.push(all_keys[i]);
+        }
+    }
+
+    let mut total_sigs = num_req_sigs as u64;
+    for ix in &instructions {
+        let pidx = ix.program_id_index as usize;
+        if pidx < static_count {
+            let prog = &all_keys[pidx];
+            if (*prog == ED25519_PROGRAM || *prog == SECP256K1_PROGRAM || *prog == SECP256R1_PROGRAM)
+                && !ix.data.is_empty()
+            {
+                total_sigs = total_sigs.saturating_add(ix.data[0] as u64);
+            }
+        }
+    }
+    let fee = total_sigs
+        .saturating_mul(SIGNATURE_FEE)
+        .saturating_add(priority_fee_lamports);
+
+    Some(ParsedTx {
+        versioned: true,
+        tx_version: Some(1),
+        signatures,
+        num_required_signatures: num_req_sigs,
+        static_key_count: static_count,
+        all_keys,
+        effective_writable,
+        signers,
+        writable,
+        programs,
+        recent_blockhash,
+        instructions,
+        lookups: Vec::new(),
+        alt_resolved: true,
+        fee,
+        priority_fee_lamports,
+        compute_unit_limit,
+        loaded_accounts_data_size_limit,
+        heap_size,
+    })
+}
+
+/// Decodes a raw Solana wire transaction (Legacy, Versioned v0, or SIMD-0385 Versioned v1)
+/// and resolves any Address Lookup Tables from `db`. Never panics on malformed input.
 pub fn parse_transaction(raw: &[u8], db: &StateDb) -> Option<ParsedTx> {
     parse_transaction_with_lookup(raw, |key| db.get_account(key).ok().flatten())
 }
@@ -208,6 +415,10 @@ pub fn parse_transaction_with_lookup<F>(raw: &[u8], lookup: F) -> Option<ParsedT
 where
     F: Fn(&[u8; 32]) -> Option<StoredAccount>,
 {
+    if raw.first() == Some(&TX_V1_PREFIX) {
+        return parse_v1_transaction(raw);
+    }
+
     let mut cur = Cursor::new(raw);
 
     let sig_count = cur.read_compact_u16()?;
@@ -392,10 +603,12 @@ where
         }
     }
 
-    let fee = compute_transaction_fee(num_req_sigs as u64, &all_keys, static_count, &instructions);
+    let (fee, priority_fee_lamports) =
+        compute_transaction_fee_parts(num_req_sigs as u64, &all_keys, static_count, &instructions);
 
     Some(ParsedTx {
         versioned,
+        tx_version: if versioned { Some(0) } else { None },
         signatures,
         num_required_signatures: num_req_sigs,
         static_key_count: static_count,
@@ -409,16 +622,20 @@ where
         lookups,
         alt_resolved,
         fee,
+        priority_fee_lamports,
+        compute_unit_limit: None,
+        loaded_accounts_data_size_limit: None,
+        heap_size: None,
     })
 }
 
 /// Computes exact Solana transaction fee = base signature fee + ComputeBudget priority fee.
-fn compute_transaction_fee(
+fn compute_transaction_fee_parts(
     num_signers: u64,
     all_keys: &[[u8; 32]],
     static_count: usize,
     instructions: &[CompiledInstruction],
-) -> u64 {
+) -> (u64, u64) {
     let mut sigs = num_signers;
     let mut cu_limit_override: Option<u64> = None;
     let mut cu_price: u64 = 0;
@@ -461,7 +678,7 @@ fn compute_transaction_fee(
         .unwrap_or_else(|| default_cu.min(MAX_COMPUTE_UNITS))
         .min(MAX_COMPUTE_UNITS);
     let priority_fee = priority_fee_lamports(cu_price, effective_limit);
-    base_fee.saturating_add(priority_fee)
+    (base_fee.saturating_add(priority_fee), priority_fee)
 }
 
 #[inline]
@@ -1557,6 +1774,288 @@ mod tests {
         .unwrap();
         let fp_blocked = try_compute_fast_path(&parsed, &db, 12);
         assert!(fp_blocked.needs_stale_mark);
+    }
+
+    fn build_v1_tx(
+        sigs: &[[u8; 64]],
+        num_ro_signed: u8,
+        num_ro_unsigned: u8,
+        config_mask: u32,
+        keys: &[[u8; 32]],
+        tip: Option<u64>,
+        units: Option<u32>,
+        loaded: Option<u32>,
+        heap: Option<u32>,
+        ixs: &[(u8, &[u8], &[u8])],
+    ) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.push(TX_V1_PREFIX);
+        raw.push(sigs.len() as u8);
+        raw.push(num_ro_signed);
+        raw.push(num_ro_unsigned);
+        raw.extend_from_slice(&config_mask.to_le_bytes());
+        raw.extend_from_slice(&[0xDDu8; 32]); // recent blockhash
+        raw.push(ixs.len() as u8);
+        raw.push(keys.len() as u8);
+        for k in keys {
+            raw.extend_from_slice(k);
+        }
+        if (config_mask & 1) != 0 {
+            raw.extend_from_slice(&tip.unwrap_or(0).to_le_bytes());
+        }
+        if ((config_mask >> 2) & 1) != 0 {
+            raw.extend_from_slice(&units.unwrap_or(0).to_le_bytes());
+        }
+        if ((config_mask >> 3) & 1) != 0 {
+            raw.extend_from_slice(&loaded.unwrap_or(0).to_le_bytes());
+        }
+        if ((config_mask >> 4) & 1) != 0 {
+            raw.extend_from_slice(&heap.unwrap_or(0).to_le_bytes());
+        }
+        for (pid, accts, data) in ixs {
+            raw.push(*pid);
+            raw.push(accts.len() as u8);
+            raw.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        }
+        for (_pid, accts, data) in ixs {
+            raw.extend_from_slice(accts);
+            raw.extend_from_slice(data);
+        }
+        for s in sigs {
+            raw.extend_from_slice(s);
+        }
+        raw
+    }
+
+    #[test]
+    fn simd_0385_v1_tx_parses_priority_fee_large_payload_and_fast_path() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let alice = [0x31u8; 32];
+        let bob = [0x32u8; 32];
+        db.put_accounts_batch(&[
+            (
+                alice,
+                StoredAccount {
+                    slot: 100,
+                    lamports: 20_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                bob,
+                StoredAccount {
+                    slot: 100,
+                    lamports: 1_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+        ])
+        .unwrap();
+
+        let sig = [0x66u8; 64];
+        let xfer = sys_transfer_data(2_500_000);
+        // config_mask = 0x1f: bits 0+1 (priority fee), bit 2 (CU limit), bit 3 (loaded size), bit 4 (heap)
+        let raw = build_v1_tx(
+            &[sig],
+            0,
+            1,
+            0x1f,
+            &[alice, bob, SYSTEM_PROGRAM_ID],
+            Some(125_000),
+            Some(200_000),
+            Some(1_048_576),
+            Some(65_536),
+            &[(2, &[0, 1], &xfer)],
+        );
+
+        let parsed = parse_transaction(&raw, &db).expect("valid SIMD-0385 v1 tx");
+        assert!(parsed.versioned);
+        assert_eq!(parsed.tx_version, Some(1));
+        assert!(parsed.alt_resolved);
+        assert_eq!(parsed.signatures, vec![sig]);
+        assert_eq!(parsed.signers, vec![alice]);
+        assert_eq!(parsed.writable, vec![alice, bob]);
+        assert_eq!(parsed.programs, vec![SYSTEM_PROGRAM_ID]);
+        assert_eq!(parsed.recent_blockhash, [0xDDu8; 32]);
+        assert_eq!(parsed.priority_fee_lamports, 125_000);
+        assert_eq!(parsed.compute_unit_limit, Some(200_000));
+        assert_eq!(parsed.loaded_accounts_data_size_limit, Some(1_048_576));
+        assert_eq!(parsed.heap_size, Some(65_536));
+        assert_eq!(parsed.fee, 5_000 + 125_000);
+
+        let fp = try_compute_fast_path(&parsed, &db, 101);
+        assert!(!fp.needs_stale_mark);
+        let map: HashMap<[u8; 32], StoredAccount> = fp.updates.into_iter().collect();
+        assert_eq!(map[&alice].lamports, 20_000_000 - 130_000 - 2_500_000);
+        assert_eq!(map[&bob].lamports, 1_000_000 + 2_500_000);
+
+        // Large v1 transaction strictly > 1,232B and <= 4,096B (exact 4,096B boundary!) must parse cleanly.
+        let base_overhead = 1 + 3 + 4 + 32 + 2 + 2 * 32 + 4 + 1 + 64; // 175 bytes
+        let max_memo_len = MAX_V1_TX_BYTES - base_overhead;
+        let large_memo = vec![b'A'; max_memo_len];
+        let large_raw = build_v1_tx(
+            &[[0x77u8; 64]],
+            0,
+            1,
+            0x00,
+            &[alice, MEMO_V2_PROGRAM_ID],
+            None,
+            None,
+            None,
+            None,
+            &[(1, &[0], &large_memo)],
+        );
+        assert_eq!(large_raw.len(), MAX_V1_TX_BYTES);
+        let parsed_large = parse_transaction(&large_raw, &db).expect("exact 4096B v1 tx");
+        assert_eq!(parsed_large.tx_version, Some(1));
+        assert_eq!(parsed_large.instructions[0].data.len(), max_memo_len);
+        assert_eq!(parsed_large.fee, 5_000);
+    }
+
+    #[test]
+    fn simd_0385_v1_rejects_oversized_trailing_or_malformed_payloads() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        let alice = [0x41u8; 32];
+        let sig = [0x88u8; 64];
+
+        // 1. > 4,096 bytes rejected
+        let too_big_memo = vec![b'B'; 4_000];
+        let over_raw = build_v1_tx(
+            &[sig],
+            0,
+            1,
+            0x00,
+            &[alice, MEMO_V2_PROGRAM_ID],
+            None,
+            None,
+            None,
+            None,
+            &[(1, &[0], &too_big_memo)],
+        );
+        assert!(over_raw.len() > MAX_V1_TX_BYTES);
+        assert!(parse_v1_transaction(&over_raw).is_none());
+
+        // 2. Trailing extra byte rejected (must have zero trailing bytes)
+        let mut with_trailing = build_v1_tx(
+            &[sig],
+            0,
+            1,
+            0x00,
+            &[alice, MEMO_V2_PROGRAM_ID],
+            None,
+            None,
+            None,
+            None,
+            &[(1, &[0], b"hi")],
+        );
+        assert!(parse_v1_transaction(&with_trailing).is_some());
+        with_trailing.push(0x00);
+        assert!(parse_v1_transaction(&with_trailing).is_none());
+
+        // 3. Truncated signature tail rejected
+        let truncated = &with_trailing[..with_trailing.len() - 2];
+        assert!(parse_v1_transaction(truncated).is_none());
+
+        // 4. Invalid config_mask bits (bit0 != bit1, or > 0x1f) rejected
+        for bad_mask in [0x01u32, 0x02u32, 0x20u32, 0xffff_ffffu32] {
+            let mut bad = build_v1_tx(
+                &[sig],
+                0,
+                1,
+                0x00,
+                &[alice, MEMO_V2_PROGRAM_ID],
+                None,
+                None,
+                None,
+                None,
+                &[(1, &[0], b"x")],
+            );
+            bad[4..8].copy_from_slice(&bad_mask.to_le_bytes());
+            assert!(
+                parse_transaction(&bad, &db).is_none(),
+                "config_mask {bad_mask:#x} must be rejected"
+            );
+        }
+
+        // 5. Zero signers or > 64 keys rejected
+        let mut zero_sig = build_v1_tx(
+            &[sig],
+            0,
+            1,
+            0x00,
+            &[alice, MEMO_V2_PROGRAM_ID],
+            None,
+            None,
+            None,
+            None,
+            &[],
+        );
+        zero_sig[1] = 0;
+        assert!(parse_v1_transaction(&zero_sig).is_none());
+
+        let too_many_keys: Vec<[u8; 32]> = (0u8..65).map(|i| [i; 32]).collect();
+        let over_keys = build_v1_tx(
+            &[sig],
+            0,
+            0,
+            0x00,
+            &too_many_keys,
+            None,
+            None,
+            None,
+            None,
+            &[],
+        );
+        assert!(parse_v1_transaction(&over_keys).is_none());
+    }
+
+    #[test]
+    fn simd_0385_v1_multi_signer_writability_demotion_and_precompile_fee() {
+        let payer = [0x51u8; 32];
+        let ro_signer = [0x52u8; 32];
+        let rw_other = [0x53u8; 32];
+        let custom_prog = [0x54u8; 32];
+
+        // 2 signers (1 readonly signed -> ro_signer), 1 readonly unsigned (ED25519_PROGRAM).
+        // custom_prog is marked writable in header (before ro_unsigned) but invoked -> must be demoted!
+        let keys = [payer, ro_signer, rw_other, custom_prog, ED25519_PROGRAM];
+        let ed25519_ix = [2u8, 0u8]; // 2 precompile signatures
+        let raw = build_v1_tx(
+            &[[0x11u8; 64], [0x22u8; 64]],
+            1,
+            1,
+            0x03, // priority_fee_lamports only (bits 0 + 1)
+            &keys,
+            Some(7_500),
+            None,
+            None,
+            None,
+            &[(3, &[0, 2], &[9, 8, 7]), (4, &[], &ed25519_ix)],
+        );
+
+        let parsed = parse_v1_transaction(&raw).expect("valid multi-signer v1 tx");
+        assert_eq!(parsed.num_required_signatures, 2);
+        assert_eq!(parsed.signatures.len(), 2);
+        assert_eq!(parsed.signers, vec![payer, ro_signer]);
+        // Only payer and rw_other remain writable; ro_signer is ro-signed, custom_prog is demoted, ED25519 is reserved.
+        assert_eq!(parsed.writable, vec![payer, rw_other]);
+        // Base fee: (2 tx sigs + 2 ed25519 sigs) * 5_000 = 20_000 + 7_500 priority = 27_500.
+        assert_eq!(parsed.fee, 27_500);
+        assert_eq!(parsed.priority_fee_lamports, 7_500);
+        assert_eq!(parsed.compute_unit_limit, None);
     }
 
     #[test]

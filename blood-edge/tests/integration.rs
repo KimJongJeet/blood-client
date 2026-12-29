@@ -16,11 +16,14 @@
 
 use axum::extract::ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use blood_edge::config::EdgeConfig;
+use blood_edge::relay::{
+    JITO_AMSTERDAM, JITO_FRANKFURT, JITO_LONDON, JITO_SINGAPORE, JITO_TOKYO,
+};
 use blood_edge::state::EdgeState;
 use blood_edge::{build_app, upstream};
 use futures_util::{SinkExt, StreamExt};
@@ -30,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Mutex};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message as ClientWsMessage;
 
@@ -348,6 +351,7 @@ struct MockJitoState {
     calls: AtomicUsize,
     delay_ms: AtomicU64,
     return_429: AtomicBool,
+    uris: Mutex<Vec<String>>,
 }
 
 impl MockJitoState {
@@ -356,6 +360,7 @@ impl MockJitoState {
             calls: AtomicUsize::new(0),
             delay_ms: AtomicU64::new(delay_ms),
             return_429: AtomicBool::new(false),
+            uris: Mutex::new(Vec::new()),
         })
     }
 }
@@ -389,8 +394,13 @@ async fn spawn_mock_jito(delay_ms: u64) -> MockJito {
     }
 }
 
-async fn mock_jito_handler(State(state): State<Arc<MockJitoState>>, body: String) -> Response {
+async fn mock_jito_handler(
+    State(state): State<Arc<MockJitoState>>,
+    uri: Uri,
+    body: String,
+) -> Response {
     state.calls.fetch_add(1, Ordering::SeqCst);
+    state.uris.lock().await.push(uri.to_string());
 
     let req: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
     let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -1279,4 +1289,369 @@ async fn downstream_ws_serves_local_blood_state_and_multiplexed_get_slot() {
         0,
         "local /ws bloodStateSubscribe and multiplexed getSlot must incur 0 origin HTTP calls"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: `bundleOnly: true` / `jitoOnly: true` MEV protection never leaks to origin
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn send_transaction_bundle_only_hits_jito_bundle_only_and_never_origin() {
+    let origin = spawn_mock_origin().await;
+    // Make mock origin instantaneous (0ms) and mock Jito slower (35ms): if origin were
+    // mistakenly raced, origin would win and increment `origin.state.http_calls()`.
+    origin.state.set_delay_ms(0);
+    let jito = spawn_mock_jito(35).await;
+
+    let cfg = base_edge_config(&origin, Some(jito.base_url.clone())).await;
+    let edge = spawn_edge(cfg).await;
+    wait_for_push_ready(&edge, PUSHED_SLOT).await;
+    assert_eq!(origin.state.http_calls(), 0);
+
+    // 1. `params[1].bundleOnly = true`
+    let reply = send_json_request(
+        edge.client
+            .post(format!("{}/", edge.base_url))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "mev-1",
+                    "method": "sendTransaction",
+                    "params": [SAMPLE_TX_BASE64, { "encoding": "base64", "bundleOnly": true }]
+                })
+                .to_string(),
+            ),
+    )
+    .await;
+
+    assert_eq!(reply.status, reqwest::StatusCode::OK);
+    assert_eq!(reply.header("x-blood-edge-cache"), "RELAY-WRITE");
+    assert!(
+        reply.header("x-blood-relay-winner").starts_with("local-jito:"),
+        "expected local-jito winner for bundleOnly, got '{}'",
+        reply.header("x-blood-relay-winner")
+    );
+    assert_eq!(reply.json["id"], "mev-1");
+    assert_eq!(reply.json["result"], JITO_TX_SIG);
+
+    // 2. `params[1].jitoOnly = true` combined with `skipPreflight = false` still prioritizes MEV safety.
+    let reply_jito_only = send_json_request(
+        edge.client
+            .post(format!("{}/", edge.base_url))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "mev-2",
+                    "method": "sendTransaction",
+                    "params": [SAMPLE_TX_BASE64, { "encoding": "base64", "jitoOnly": true, "skipPreflight": false }]
+                })
+                .to_string(),
+            ),
+    )
+    .await;
+    assert_eq!(reply_jito_only.status, reqwest::StatusCode::OK);
+    assert!(reply_jito_only
+        .header("x-blood-relay-winner")
+        .starts_with("local-jito:"));
+    assert_eq!(reply_jito_only.json["result"], JITO_TX_SIG);
+
+    // 3. URL query flag `?bundleOnly=true` also enforces Jito bundleOnly without origin leak.
+    let reply_query = send_json_request(
+        edge.client
+            .post(format!("{}/rpc?bundleOnly=true", edge.base_url))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "mev-3",
+                    "method": "sendTransaction",
+                    "params": [SAMPLE_TX_BASE64, { "encoding": "base64" }]
+                })
+                .to_string(),
+            ),
+    )
+    .await;
+    assert_eq!(reply_query.status, reqwest::StatusCode::OK);
+    assert!(reply_query
+        .header("x-blood-relay-winner")
+        .starts_with("local-jito:"));
+    assert_eq!(reply_query.json["result"], JITO_TX_SIG);
+
+    // Assert every Jito hit carried `?bundleOnly=true` and ZERO calls hit origin TPU.
+    let uris = jito.state.uris.lock().await;
+    assert_eq!(uris.len(), 3);
+    for uri in uris.iter() {
+        assert_eq!(uri, "/api/v1/transactions?bundleOnly=true");
+    }
+    assert_eq!(
+        origin.state.http_calls(),
+        0,
+        "bundleOnly/jitoOnly transactions must make 0 calls to origin public TPU"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: `skipPreflight: false` routes strictly to origin with 0 Jito calls
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn send_transaction_skip_preflight_false_routes_strictly_to_origin() {
+    let origin = spawn_mock_origin().await;
+    // Make origin slower (40ms) and mock Jito instantaneous (0ms): if Jito were mistakenly
+    // raced, Jito would win and `jito.state.calls` would be > 0.
+    origin.state.set_delay_ms(40);
+    let jito = spawn_mock_jito(0).await;
+
+    let cfg = base_edge_config(&origin, Some(jito.base_url.clone())).await;
+    let edge = spawn_edge(cfg).await;
+    wait_for_push_ready(&edge, PUSHED_SLOT).await;
+
+    let reply = send_json_request(
+        edge.client
+            .post(format!("{}/", edge.base_url))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "preflight-1",
+                    "method": "sendTransaction",
+                    "params": [SAMPLE_TX_BASE64, { "encoding": "base64", "skipPreflight": false }]
+                })
+                .to_string(),
+            ),
+    )
+    .await;
+
+    assert_eq!(reply.status, reqwest::StatusCode::OK);
+    assert_eq!(reply.header("x-blood-edge-cache"), "RELAY-WRITE");
+    assert_eq!(reply.header("x-blood-relay-winner"), "origin-preflight");
+    assert_eq!(reply.json["id"], "preflight-1");
+    assert_eq!(reply.json["result"], ORIGIN_TX_SIG);
+    assert_eq!(origin.state.http_calls(), 1);
+    assert_eq!(
+        jito.state.calls.load(Ordering::SeqCst),
+        0,
+        "skipPreflight: false must never hit Jito directly"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: Regional Jito routing maps SIN -> Singapore and aligns EU AMS/LON/FRA/IST
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn regional_colo_jito_endpoint_mapping_is_proximity_optimal() {
+    let check = |colo: &str, expected_primary: &str, expected_secondary: &str| {
+        let mut cfg = EdgeConfig::default();
+        cfg.colo = colo.to_string();
+        cfg.relay_jito_url = None;
+        cfg.relay_jito_secondary_url = None;
+        let (state, _rx) = EdgeState::new(cfg).expect("EdgeState::new");
+        assert_eq!(
+            state.relay.primary_jito_url(),
+            expected_primary,
+            "unexpected primary Jito URL for colo {colo}"
+        );
+        assert_eq!(
+            state.relay.secondary_jito_url(),
+            Some(expected_secondary),
+            "unexpected secondary Jito URL for colo {colo}"
+        );
+    };
+
+    check("SIN", JITO_SINGAPORE, JITO_TOKYO);
+    check("SGP", JITO_SINGAPORE, JITO_TOKYO);
+    check("TYO", JITO_TOKYO, JITO_SINGAPORE);
+    check("AMS", JITO_AMSTERDAM, JITO_LONDON);
+    check("LON", JITO_LONDON, JITO_AMSTERDAM);
+    check("FRA", JITO_FRANKFURT, JITO_AMSTERDAM);
+    check("IST", JITO_FRANKFURT, JITO_AMSTERDAM);
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: Batch RPC resolves hot + mirrored accounts 100% locally with 0 origin calls
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn batch_rpc_resolves_hot_and_mirrored_accounts_locally_with_zero_origin_calls() {
+    let origin = spawn_mock_origin().await;
+    let cfg = base_edge_config(&origin, None).await;
+    let edge = spawn_edge(cfg).await;
+
+    wait_for_push_ready(&edge, PUSHED_SLOT).await;
+
+    // 1. Seed the account mirror via a cold `getBalance` miss and wait for upstream push.
+    let cold = send_json_request(
+        edge.client
+            .post(format!("{}/", edge.base_url))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": "seed-1",
+                    "method": "getBalance",
+                    "params": [SAMPLE_PUBKEY]
+                })
+                .to_string(),
+            ),
+    )
+    .await;
+    assert_eq!(cold.header("x-blood-edge-cache"), "ORIGIN-FALLBACK");
+    assert_eq!(origin.state.http_calls(), 1);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let ready = edge.state.accounts.get(SAMPLE_PUBKEY).is_some_and(|entry| {
+            entry.subscribed.load(Ordering::Acquire)
+                && entry.lamports.load(Ordering::Acquire) == ACCOUNT_PUSH_LAMPORTS
+        });
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for account mirror subscription"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2. Send a mixed batch: `[getSlot, getBalance(mirrored), getAccountInfo(mirrored), getLatestBlockhash]`.
+    let batch_reply = send_json_request(
+        edge.client
+            .post(format!("{}/", edge.base_url))
+            .header("content-type", "text/plain")
+            .body(
+                json!([
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "getSlot",
+                        "params": []
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "bal-1",
+                        "method": "getBalance",
+                        "params": [SAMPLE_PUBKEY]
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "acct-1",
+                        "method": "getAccountInfo",
+                        "params": [SAMPLE_PUBKEY, { "encoding": "base64" }]
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "getLatestBlockhash",
+                        "params": []
+                    }
+                ])
+                .to_string(),
+            ),
+    )
+    .await;
+
+    assert_eq!(batch_reply.status, reqwest::StatusCode::OK);
+    assert_eq!(batch_reply.header("x-blood-edge-cache"), "PUSH-MIRROR-HIT");
+    assert_eq!(batch_reply.header("x-blood-origin-ms"), "0.00");
+    assert_eq!(
+        origin.state.http_calls(),
+        1,
+        "mixed hot + mirrored batch must incur 0 additional origin HTTP calls"
+    );
+
+    let items = batch_reply
+        .json
+        .as_array()
+        .expect("expected JSON array batch response");
+    assert_eq!(items.len(), 4);
+
+    assert_eq!(items[0]["id"], json!(1));
+    assert_eq!(items[0]["result"], json!(PUSHED_SLOT));
+
+    assert_eq!(items[1]["id"], json!("bal-1"));
+    assert_eq!(items[1]["result"]["context"]["slot"], json!(ACCOUNT_PUSH_SLOT));
+    assert_eq!(items[1]["result"]["value"], json!(ACCOUNT_PUSH_LAMPORTS));
+
+    assert_eq!(items[2]["id"], json!("acct-1"));
+    assert_eq!(items[2]["result"]["context"]["slot"], json!(ACCOUNT_PUSH_SLOT));
+    assert_eq!(
+        items[2]["result"]["value"]["lamports"],
+        json!(ACCOUNT_PUSH_LAMPORTS)
+    );
+
+    assert_eq!(items[3]["id"], json!(4));
+    assert_eq!(items[3]["result"]["value"]["blockhash"], PUSHED_BLOCKHASH);
+
+    // Verify metrics recorded both hot hits (2) and mirror hits (2).
+    assert_eq!(edge.state.metrics.push_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(edge.state.metrics.mirror_hits.load(Ordering::Relaxed), 2);
+
+    // 3. Pure mirror-only batch `[getBalance(mirrored), getAccountInfo(mirrored)]` also resolves in RAM.
+    let mirror_only = send_json_request(
+        edge.client
+            .post(format!("{}/", edge.base_url))
+            .header("content-type", "application/json")
+            .body(
+                json!([
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "m-1",
+                        "method": "getBalance",
+                        "params": [SAMPLE_PUBKEY]
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "m-2",
+                        "method": "getAccountInfo",
+                        "params": [SAMPLE_PUBKEY]
+                    }
+                ])
+                .to_string(),
+            ),
+    )
+    .await;
+    assert_eq!(mirror_only.status, reqwest::StatusCode::OK);
+    assert_eq!(mirror_only.header("x-blood-edge-cache"), "PUSH-MIRROR-HIT");
+    assert_eq!(mirror_only.header("x-blood-origin-ms"), "0.00");
+    assert_eq!(origin.state.http_calls(), 1);
+    let m_items = mirror_only.json.as_array().expect("mirror-only array");
+    assert_eq!(m_items.len(), 2);
+    assert_eq!(m_items[0]["result"]["value"], json!(ACCOUNT_PUSH_LAMPORTS));
+    assert_eq!(
+        m_items[1]["result"]["value"]["lamports"],
+        json!(ACCOUNT_PUSH_LAMPORTS)
+    );
+
+    // 4. Pure hot batch `[getSlot, getBlockHeight]` stays `PUSH-HIT` with 0 origin calls.
+    let hot_only = send_json_request(
+        edge.client
+            .post(format!("{}/", edge.base_url))
+            .header("content-type", "application/json")
+            .body(
+                json!([
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "h-1",
+                        "method": "getSlot",
+                        "params": []
+                    },
+                    {
+                        "jsonrpc": "2.0",
+                        "id": "h-2",
+                        "method": "getBlockHeight",
+                        "params": []
+                    }
+                ])
+                .to_string(),
+            ),
+    )
+    .await;
+    assert_eq!(hot_only.status, reqwest::StatusCode::OK);
+    assert_eq!(hot_only.header("x-blood-edge-cache"), "PUSH-HIT");
+    assert_eq!(hot_only.header("x-blood-origin-ms"), "0.00");
+    assert_eq!(origin.state.http_calls(), 1);
 }

@@ -69,6 +69,8 @@ priv fn push_table(mut out: std.bytes.Bytes, w: Work) {
     push_number(mut out, "made", w.reading.made_ms)
     push_number(mut out, "late", w.late_ms)
     push_text(mut out, "id", base58(w.id))
+    let zero: [u8; 32] = [0; 32]
+    if w.reading.bank_hash != zero { push_text(mut out, "bankHash", base58(w.reading.bank_hash)) }
     push_name(mut out, "leader")
     push_badge(mut out, w.leader)
     if w.heir is .Some(slot) { push_number(mut out, "heir", slot) }

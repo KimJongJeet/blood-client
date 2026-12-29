@@ -49,3 +49,88 @@ test "transactions a validator would refuse are refused" {
         }
     }
 }
+
+/// Builds a signed SIMD-0385 Transaction v1 (`0x81`) with `signers`, `keys_count` static accounts,
+/// and one instruction carrying `data_len` bytes of payload.
+priv fn build_v1_tx(payer: Identity, signers: u8, keys_count: u8, data_len: u16) -> Vec<u8> {
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(0x81)
+    msg.push_byte(signers)
+    msg.push_byte(0)
+    msg.push_byte(1)
+    msg.push_u32_le(0)
+    msg.push_bytes([8u8; 32])
+    msg.push_byte(1)
+    msg.push_byte(keys_count)
+    for k in 0..keys_count.to_u64() {
+        if k == 0 {
+            msg.push_bytes(payer.key)
+        } else {
+            msg.push_bytes([(0x20 + k % 200).to_u8(); 32])
+        }
+    }
+    // Instruction header: program index 1, 1 account index, u16_le data length.
+    msg.push_byte(1)
+    msg.push_byte(1)
+    msg.push_u16_le(data_len)
+    // Instruction body: account index 0 followed by `data_len` bytes.
+    msg.push_byte(0)
+    for i in 0..data_len.to_u64() { msg.push_byte((i % 251).to_u8()) }
+    let out = std.bytes.Bytes.with_capacity(msg.len() + signers.to_u64() * SIGNATURE)
+    out.push_bytes(msg)
+    for _ in 0..signers.to_u64() { out.push_bytes(payer.sign(msg)) }
+    out.into_vec()
+}
+
+/// Builds a signed legacy or v0 (`versioned = true`) transaction with `data_len` instruction bytes.
+priv fn build_old_tx(payer: Identity, versioned: bool, data_len: u64) -> Vec<u8> {
+    let msg = std.bytes.Bytes.new()
+    if versioned { msg.push_byte(0x80) }
+    msg.push_bytes([1u8, 0, 1, 2])
+    msg.push_bytes(payer.key)
+    msg.push_bytes([9u8; 32])
+    msg.push_bytes([8u8; 32])
+    msg.push_bytes([1u8, 1, 1, 0])
+    push_varint(mut msg, data_len)
+    for i in 0..data_len { msg.push_byte((i % 251).to_u8()) }
+    if versioned { msg.push_byte(0) }
+    let out = std.bytes.Bytes.with_capacity(1 + SIGNATURE + msg.len())
+    out.push_byte(1)
+    out.push_bytes(payer.sign(msg))
+    out.push_bytes(msg)
+    out.into_vec()
+}
+
+test "SIMD-0385 v1 (0x81) accepts up to 4096B and 64 keys while rejecting >4096B, 0 signers, >64 keys, and >1232B legacy/v0" {
+    assert PACKET_MAX == 1232 && PACKET_V1_MAX == 4_096 && TX_V1_KEYS_MAX == 64
+    let payer = identity(41)
+
+    // 1. Valid 2,048B and exact 4,096B v1 (0x81) transactions are accepted.
+    let v1_2048 = build_v1_tx(payer, 1, 2, 2048u16 - 175)
+    assert v1_2048.len() == 2048 && reads(v1_2048)
+
+    let v1_4096 = build_v1_tx(payer, 1, 2, (PACKET_V1_MAX - 175).to_u16())
+    assert v1_4096.len() == PACKET_V1_MAX && reads(v1_4096)
+
+    // 2. Oversized 4,097B v1 (0x81) transaction is rejected.
+    let v1_4097 = build_v1_tx(payer, 1, 2, (PACKET_V1_MAX + 1 - 175).to_u16())
+    assert v1_4097.len() == PACKET_V1_MAX + 1 && !reads(v1_4097)
+
+    // 3. Exact 64-key ceiling is accepted; 65 keys (> 64) is rejected even under 4,096B.
+    let v1_64keys = build_v1_tx(payer, 1, 64, 8)
+    assert v1_64keys.len() <= PACKET_V1_MAX && reads(v1_64keys)
+
+    let v1_65keys = build_v1_tx(payer, 1, 65, 8)
+    assert v1_65keys.len() <= PACKET_V1_MAX && !reads(v1_65keys)
+
+    // 4. Zero signers on v1 (0x81) is rejected.
+    let v1_zero_sig = build_v1_tx(payer, 0, 2, 8)
+    assert v1_zero_sig[0] == 0x81 && v1_zero_sig[1] == 0 && !reads(v1_zero_sig)
+
+    // 5. 1,300B legacy and 1,300B v0 transactions are still strictly rejected (> PACKET_MAX = 1232).
+    let legacy_1300 = build_old_tx(payer, false, 1300 - 171)
+    assert legacy_1300.len() == 1300 && !reads(legacy_1300)
+
+    let v0_1300 = build_old_tx(payer, true, 1300 - 173)
+    assert v0_1300.len() == 1300 && !reads(v0_1300)
+}

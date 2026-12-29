@@ -58,6 +58,7 @@ case "${1:-test}" in
   test) blood test; build; tests; node --test "amm/test/${2:-*}.test.ts" ;;
   types) tests; npx tsc -p amm ;;
   figures) build; tests; node amm/test/figures.ts "$here/../web/src/lib/docs/amm.json" ;;
+  bench) [ -f "$BUILD/plasmamm.so" ] || build; tests; node amm/test/bench-compare.ts "${@:2}" ;;
   verify)
     tools
     build

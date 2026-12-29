@@ -175,15 +175,15 @@ test "only a whole and signed transaction is taken" {
             assert c.take(wrong, after(t)) == .Wrong
         }
         assert c.errands.is_empty() && c.take(one, after(t)) == .Taken && c.errands[0].hash == [8; 32]
-        // Those of the network, of every kind.
+        // Those of the network, of every kind (including SIMD-0385 v1 `0x81` launches > 1,232B).
         let count: u64 = 1
         for real in real_launches()? {
             t += 200
-            let fits = real.len() <= PACKET_MAX
+            let fits = real.len() <= tx_max_size(real)
             assert c.take(real, after(t)) == if fits { .Taken } else { .Wrong }
             if fits { count += 1 }
         }
-        assert c.errands.len() == count && count > 4
+        assert c.errands.len() == count && count == 8
         for e in c.errands { assert e.hash != [0; 32] && e.name.len() > 80 }
     }
 }
@@ -336,7 +336,7 @@ test "a request is read when all of it is there" {
         ("", 0u64),
         ("content-length: 5\r\n", 5),
         ("Content-Length: 999999999999999999999999\r\n", 0),
-        ("Content-Length: 18446744073709551615\r\n", PACKET_MAX + 1),
+        ("Content-Length: 18446744073709551615\r\n", PACKET_V1_MAX + 1),
         ("Content-Length: -1\r\n", 0),
         ("Content-Length:\r\n", 0),
     ] {
@@ -978,4 +978,65 @@ test "intra-turn sub-slot re-broadcast fires at 0/80/200/600/1000/1400ms on door
     assert c2.errands[0].fate == .Read { slot: 9900, ms: 110 }
     carry(mut c2, around2, mut s2, 210, 1900)
     assert s2.booths[2].parcels.len() == 2 && c2.errands[0].sends_this_turn == 2
+}
+
+test "SIMD-0385 v1 (0x81) up to 4096B is accepted across Courier, QUIC, and POST /send while rejecting >4096B, 0 signers, >64 keys, and 1300B legacy/v0" {
+    let payer = identity(42)
+    let v1_2048 = build_v1_tx(payer, 1, 2, 2048u16 - 175)
+    let v1_4096 = build_v1_tx(payer, 1, 2, (PACKET_V1_MAX - 175).to_u16())
+    let v1_4097 = build_v1_tx(payer, 1, 2, (PACKET_V1_MAX + 1 - 175).to_u16())
+    let v1_65keys = build_v1_tx(payer, 1, 65, 8)
+    let v1_zero_sig = build_v1_tx(payer, 0, 2, 8)
+    let legacy_1300 = build_old_tx(payer, false, 1300 - 171)
+    let v0_1300 = build_old_tx(payer, true, 1300 - 173)
+
+    assert v1_2048.len() == 2048 && v1_4096.len() == 4096 && v1_4097.len() == 4097
+    assert legacy_1300.len() == 1300 && v0_1300.len() == 1300
+
+    // 1. Courier intake & multi-frame QUIC delivery of a 2,048B v1 (0x81) transaction.
+    let (c, around, s) = (courier(), neighbours(), street())
+    // Leader 2 advertises 4,096B per-stream allowance (initial_max_stream_data_uni = 0x1000).
+    s.booths[2].allows = b"\x04\x04\x80\x10\x00\x00\x07\x02\x50\x00\x09\x02\x40\x10".to_vec()
+    c.wake(after(0))
+    c.on_leader(950, identity(2).key)
+    carry(mut c, around, mut s, 0, 120)
+
+    assert c.take(v1_2048.clone(), after(120)) == .Taken
+    assert c.errands[0].hash == [8; 32]
+    assert c.take(v1_4096.clone(), after(125)) == .Taken
+    assert c.take(v1_4097.clone(), after(130)) == .Wrong
+    assert c.take(v1_65keys.clone(), after(135)) == .Wrong
+    assert c.take(v1_zero_sig.clone(), after(140)) == .Wrong
+    assert c.take(legacy_1300.clone(), after(145)) == .Wrong
+    assert c.take(v0_1300.clone(), after(150)) == .Wrong
+    assert c.errands.len() == 2
+
+    carry(mut c, around, mut s, 120, 190)
+    assert s.booths[2].parcels.len() == 2
+    assert s.booths[2].parcels[0] == v1_2048 && s.booths[2].whole[0]
+    assert s.booths[2].parcels[1] == v1_4096 && s.booths[2].whole[1]
+
+    // 2. Web POST /send & request_size framing.
+    let l = Ledger.new(1, 50093, courier())
+    let pages = Pages { live: [], nodes: [], coins: [] }
+    let word = std.bytes.of_str(WORD)
+    let right = "X-Send-Key: $WORD\r\n"
+
+    let req_2048 = hands_in(right, v1_2048.clone())
+    assert request_size(req_2048, word) == .Some(req_2048.len())
+    let resp_2048 = answer(req_2048, pages, mut l, after(200))
+    assert resp_2048.view_of().starts_with(b"HTTP/1.1 200 ")
+    assert std.json.Cursor.new(http_body(resp_2048.view_of())).field("state")?.as_str()? == "taken"
+
+    let req_4096 = hands_in(right, v1_4096.clone())
+    assert request_size(req_4096, word) == .Some(req_4096.len())
+    let resp_4096 = answer(req_4096, pages, mut l, after(210))
+    assert resp_4096.view_of().starts_with(b"HTTP/1.1 200 ")
+
+    assert answer(hands_in(right, v1_4097), pages, mut l, after(220)).into_str()?.starts_with("HTTP/1.1 413 ")
+    assert answer(hands_in(right, v1_65keys), pages, mut l, after(230)).into_str()?.starts_with("HTTP/1.1 400 ")
+    assert answer(hands_in(right, v1_zero_sig), pages, mut l, after(240)).into_str()?.starts_with("HTTP/1.1 400 ")
+    assert answer(hands_in(right, legacy_1300), pages, mut l, after(250)).into_str()?.starts_with("HTTP/1.1 413 ")
+    assert answer(hands_in(right, v0_1300), pages, mut l, after(260)).into_str()?.starts_with("HTTP/1.1 413 ")
+    assert l.courier.errands.len() == 2
 }

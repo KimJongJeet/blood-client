@@ -114,6 +114,13 @@ pub fn render_live(mut c: Client, l: Ledger, now: Now) -> Vec<u8> {
     push_tale(mut out, l.courier.tale)
     push_prophet(mut out, l.schedule, l.courier.tale.prewarmed, l.courier.tale.prewarm_hits, l.courier.tale.forward_fanouts, l.courier.upcoming_warm())
     push_number(mut out, "tap_clients", l.tap.clients)
+    let zero: [u8; 32] = [0; 32]
+    if !l.past.is_empty() {
+        let latest = l.past[l.past.len() - 1].bank_hash
+        if latest != zero { push_text(mut out, "bankHash", base58(latest)) }
+    } else if l.table.block.slot > 0 && l.table.phase == .Passed && l.table.reading.bank_hash != zero {
+        push_text(mut out, "bankHash", base58(l.table.reading.bank_hash))
+    }
     out.push_byte('}')
     out.into_vec()
 }

@@ -1,0 +1,463 @@
+/// Pure-Blood BLAKE3 + BLAKE3 XOF (2,048-byte) and Solana SIMD-0215 `AccountsLtHash` + SIMD-0223 `bank_hash`.
+/// Zero external dependencies: only Blood's standard library (`std.crypto.Sha256`, `std.bytes`, `std.u32`, `std.u16`).
+namespace svm
+
+priv const B3_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+]
+
+priv const B3_MSG_PERM: [u64; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+
+priv const B3_CHUNK_START: u32 = 1
+priv const B3_CHUNK_END: u32 = 2
+priv const B3_PARENT: u32 = 4
+priv const B3_ROOT: u32 = 8
+
+priv const B3_BLOCK_LEN: u64 = 64
+priv const B3_CHUNK_LEN: u64 = 1024
+
+/// Number of `u16` elements in a Solana SIMD-0215 `AccountsLtHash` (2,048 bytes).
+pub const LTHASH_LIMBS: u64 = 1024
+pub const LTHASH_BYTES: u64 = 2048
+
+/// Quarter-round mixing function `G` of BLAKE3.
+@inline(always) @overflow(wrap)
+priv fn b3_g(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64, mx: u32, my: u32) {
+    s[a] = s[a] + s[b] + mx
+    s[d] = (s[d] ^ s[a]).rotate_right(16)
+    s[c] = s[c] + s[d]
+    s[b] = (s[b] ^ s[c]).rotate_right(12)
+    s[a] = s[a] + s[b] + my
+    s[d] = (s[d] ^ s[a]).rotate_right(8)
+    s[c] = s[c] + s[d]
+    s[b] = (s[b] ^ s[c]).rotate_right(7)
+}
+
+/// One full BLAKE3 round (4 column mixes + 4 diagonal mixes).
+@inline(always)
+priv fn b3_round(mut s: [u32; 16], m: [u32; 16]) {
+    b3_g(mut s, 0, 4, 8, 12, m[0], m[1])
+    b3_g(mut s, 1, 5, 9, 13, m[2], m[3])
+    b3_g(mut s, 2, 6, 10, 14, m[4], m[5])
+    b3_g(mut s, 3, 7, 11, 15, m[6], m[7])
+    b3_g(mut s, 0, 5, 10, 15, m[8], m[9])
+    b3_g(mut s, 1, 6, 11, 12, m[10], m[11])
+    b3_g(mut s, 2, 7, 8, 13, m[12], m[13])
+    b3_g(mut s, 3, 4, 9, 14, m[14], m[15])
+}
+
+/// Applies the BLAKE3 message schedule permutation.
+@inline(always)
+priv fn b3_permute(m: [u32; 16]) -> [u32; 16] {
+    let out: [u32; 16] = [0u32; 16]
+    let i: u64 = 0
+    while i < 16 {
+        out[i] = m[B3_MSG_PERM[i]]
+        i += 1
+    }
+    out
+}
+
+/// BLAKE3 compression function returning all 16 output words.
+@overflow(wrap)
+priv fn b3_compress(cv: [u32; 8], block_words: [u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 16] {
+    let state: [u32; 16] = [
+        cv[0], cv[1], cv[2], cv[3],
+        cv[4], cv[5], cv[6], cv[7],
+        B3_IV[0], B3_IV[1], B3_IV[2], B3_IV[3],
+        counter.to_u32(), (counter >> 32).to_u32(), block_len, flags,
+    ]
+    let m = block_words
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+    m = b3_permute(m)
+    b3_round(mut state, m)
+
+    let i: u64 = 0
+    while i < 8 {
+        state[i] = state[i] ^ state[i + 8]
+        state[i + 8] = state[i + 8] ^ cv[i]
+        i += 1
+    }
+    state
+}
+
+priv fn b3_first_eight(words: [u32; 16]) -> [u32; 8] {
+    [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]]
+}
+
+priv fn b3_words_from_le(block: [u8; 64]) -> [u32; 16] {
+    let out: [u32; 16] = [0u32; 16]
+    let i: u64 = 0
+    while i < 16 {
+        out[i] = std.bytes.load_u32_le(block, 4 * i)
+        i += 1
+    }
+    out
+}
+
+/// Deferred root or parent output node of a BLAKE3 tree, ready for either chaining or XOF extraction.
+priv struct B3Output {
+    input_cv: [u32; 8]
+    block_words: [u32; 16]
+    counter: u64
+    block_len: u32
+    flags: u32
+}
+
+priv fn b3_output_cv(o: B3Output) -> [u32; 8] {
+    b3_first_eight(b3_compress(o.input_cv, o.block_words, o.counter, o.block_len, o.flags))
+}
+
+priv fn b3_output_xof_into(o: B3Output, mut out: [u8]) {
+    let block_counter: u64 = 0
+    let offset: u64 = 0
+    let total = out.len()
+    let raw: [u8; 64] = [0u8; 64]
+    while offset < total {
+        let words = b3_compress(o.input_cv, o.block_words, block_counter, o.block_len, o.flags | B3_ROOT)
+        let w: u64 = 0
+        while w < 16 {
+            std.bytes.store_u32_le_slice(mut raw, 4 * w, words[w])
+            w += 1
+        }
+        let take = std.num.min(B3_BLOCK_LEN, total - offset)
+        let k: u64 = 0
+        while k < take {
+            out[offset + k] = raw[k]
+            k += 1
+        }
+        offset += take
+        block_counter += 1
+    }
+}
+
+priv fn b3_output_limbs(o: B3Output) -> [u16; 1024] {
+    let limbs: [u16; 1024] = [0u16; 1024]
+    let block_counter: u64 = 0
+    while block_counter < 32 {
+        let words = b3_compress(o.input_cv, o.block_words, block_counter, o.block_len, o.flags | B3_ROOT)
+        let base = block_counter * 32
+        let w: u64 = 0
+        while w < 16 {
+            let word = words[w]
+            limbs[base + 2 * w] = (word & 0xffff).to_u16()
+            limbs[base + 2 * w + 1] = (word >> 16).to_u16()
+            w += 1
+        }
+        block_counter += 1
+    }
+    limbs
+}
+
+priv fn b3_parent_output(left: [u32; 8], right: [u32; 8]) -> B3Output {
+    let words: [u32; 16] = [
+        left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7],
+        right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7],
+    ]
+    B3Output { input_cv: B3_IV, block_words: words, counter: 0, block_len: B3_BLOCK_LEN.to_u32(), flags: B3_PARENT }
+}
+
+/// Active 1,024-byte leaf chunk state.
+priv struct B3Chunk {
+    cv: [u32; 8]
+    chunk_counter: u64
+    block: [u8; 64]
+    block_len: u64
+    blocks_compressed: u64
+}
+
+priv fn b3_chunk_new(chunk_counter: u64) -> B3Chunk {
+    B3Chunk {
+        cv: B3_IV
+        chunk_counter
+        block: [0u8; 64]
+        block_len: 0
+        blocks_compressed: 0
+    }
+}
+
+priv fn b3_chunk_len(c: B3Chunk) -> u64 { B3_BLOCK_LEN * c.blocks_compressed + c.block_len }
+
+priv fn b3_chunk_start_flag(c: B3Chunk) -> u32 { if c.blocks_compressed == 0 { B3_CHUNK_START } else { 0 } }
+
+priv fn b3_chunk_update(mut c: B3Chunk, data: [u8]) {
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        if c.block_len == B3_BLOCK_LEN {
+            let bw = b3_words_from_le(c.block)
+            c.cv = b3_first_eight(b3_compress(c.cv, bw, c.chunk_counter, B3_BLOCK_LEN.to_u32(), b3_chunk_start_flag(c)))
+            c.blocks_compressed += 1
+            c.block = [0u8; 64]
+            c.block_len = 0
+        }
+        let want = B3_BLOCK_LEN - c.block_len
+        let take = std.num.min(want, n - pos)
+        let k: u64 = 0
+        while k < take {
+            c.block[c.block_len + k] = data[pos + k]
+            k += 1
+        }
+        c.block_len += take
+        pos += take
+    }
+}
+
+priv fn b3_chunk_output(c: B3Chunk) -> B3Output {
+    B3Output {
+        input_cv: c.cv
+        block_words: b3_words_from_le(c.block)
+        counter: c.chunk_counter
+        block_len: c.block_len.to_u32()
+        flags: b3_chunk_start_flag(c) | B3_CHUNK_END
+    }
+}
+
+/// Streaming BLAKE3 hasher with arbitrary-length XOF output and zero heap allocations.
+pub struct Blake3 {
+    chunk: B3Chunk
+    cv_stack: [[u32; 8]; 54]
+    cv_stack_len: u64
+}
+
+pub fn Blake3.new() -> Blake3 {
+    Blake3 {
+        chunk: b3_chunk_new(0)
+        cv_stack: [[0u32; 8]; 54]
+        cv_stack_len: 0
+    }
+}
+
+priv fn b3_add_chunk_cv(mut h: Blake3, new_cv: [u32; 8], total_chunks: u64) {
+    let cv = new_cv
+    let total = total_chunks
+    while (total & 1) == 0 {
+        h.cv_stack_len -= 1
+        cv = b3_output_cv(b3_parent_output(h.cv_stack[h.cv_stack_len], cv))
+        total = total >> 1
+    }
+    h.cv_stack[h.cv_stack_len] = cv
+    h.cv_stack_len += 1
+}
+
+pub fn Blake3.update(mut h: Blake3, data: [u8]) {
+    let pos: u64 = 0
+    let n = data.len()
+    while pos < n {
+        if b3_chunk_len(h.chunk) == B3_CHUNK_LEN {
+            let chunk_cv = b3_output_cv(b3_chunk_output(h.chunk))
+            let total_chunks = h.chunk.chunk_counter + 1
+            b3_add_chunk_cv(mut h, chunk_cv, total_chunks)
+            h.chunk = b3_chunk_new(total_chunks)
+        }
+        let want = B3_CHUNK_LEN - b3_chunk_len(h.chunk)
+        let take = std.num.min(want, n - pos)
+        b3_chunk_update(mut h.chunk, data[pos..pos + take])
+        pos += take
+    }
+}
+
+priv fn b3_finalize_output(h: Blake3) -> B3Output {
+    let out = b3_chunk_output(h.chunk)
+    let i = h.cv_stack_len
+    while i > 0 {
+        i -= 1
+        out = b3_parent_output(h.cv_stack[i], b3_output_cv(out))
+    }
+    out
+}
+
+/// Finalizes the standard 32-byte BLAKE3 digest.
+pub fn Blake3.finalize(h: Blake3) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    b3_output_xof_into(b3_finalize_output(h), mut out)
+    out
+}
+
+/// Finalizes arbitrary-length BLAKE3 XOF output into `out`.
+pub fn Blake3.finalize_xof_into(h: Blake3, mut out: [u8]) {
+    b3_output_xof_into(b3_finalize_output(h), mut out)
+}
+
+/// One-shot 32-byte BLAKE3 hash.
+pub fn blake3_hash(data: [u8]) -> [u8; 32] {
+    let h = Blake3.new()
+    h.update(data)
+    h.finalize()
+}
+
+/// One-shot BLAKE3 XOF producing `length` output bytes.
+pub fn blake3_xof(data: [u8], length: u64) -> Vec<u8> {
+    let h = Blake3.new()
+    h.update(data)
+    let out = Vec.filled<u8>(length, 0)
+    b3_output_xof_into(b3_finalize_output(h), mut out.slice_mut(0, length))
+    out
+}
+
+/// Solana SIMD-0215 `AccountsLtHash`: homomorphic lattice hash of 1,024 `u16` elements (2,048 bytes)
+/// under element-wise addition/subtraction modulo 65,536.
+@derive(Eq)
+pub struct LtHash {
+    limbs: [u16; 1024]
+}
+
+/// Additive identity element (all zero limbs).
+pub fn LtHash.identity() -> LtHash {
+    LtHash { limbs: [0u16; 1024] }
+}
+
+/// Computes the SIMD-0215 lattice hash of a single Solana account.
+/// Zero-lamport accounts hash to the identity element; live accounts hash
+/// `BLAKE3_XOF_2048(lamports_u64_le || data || executable_u8 || owner_32B || pubkey_32B)`
+/// interpreted as `1024 x u16` little-endian limbs.
+pub fn LtHash.hash_account(pubkey: Key, owner: Key, lamports: u64, executable: bool, data: [u8]) -> LtHash {
+    if lamports == 0 { return LtHash.identity() }
+    let h = Blake3.new()
+    let lam: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut lam, 0, lamports)
+    h.update(lam)
+    h.update(data)
+    let exec: [u8; 1] = [if executable { 1u8 } else { 0u8 }]
+    h.update(exec)
+    h.update(owner.bytes)
+    h.update(pubkey.bytes)
+    LtHash { limbs: b3_output_limbs(b3_finalize_output(h)) }
+}
+
+/// Mixes `other` into `h` via element-wise wrapping addition modulo 65,536.
+@overflow(wrap)
+pub fn LtHash.mix_in(mut h: LtHash, other: LtHash) {
+    let i: u64 = 0
+    while i < LTHASH_LIMBS {
+        h.limbs[i] = h.limbs[i].wrapping_add(other.limbs[i])
+        i += 1
+    }
+}
+
+/// Removes `other` from `h` via element-wise wrapping subtraction modulo 65,536.
+@overflow(wrap)
+pub fn LtHash.mix_out(mut h: LtHash, other: LtHash) {
+    let i: u64 = 0
+    while i < LTHASH_LIMBS {
+        h.limbs[i] = h.limbs[i].wrapping_sub(other.limbs[i])
+        i += 1
+    }
+}
+
+/// Computes the 32-byte BLAKE3 checksum of the 2,048 little-endian limb bytes.
+pub fn LtHash.checksum(h: LtHash) -> [u8; 32] {
+    let hasher = Blake3.new()
+    let chunk: [u8; 64] = [0u8; 64]
+    let base: u64 = 0
+    while base < LTHASH_LIMBS {
+        let j: u64 = 0
+        while j < 32 {
+            std.bytes.store_u16_le_slice(mut chunk, 2 * j, h.limbs[base + j])
+            j += 1
+        }
+        hasher.update(chunk)
+        base += 32
+    }
+    hasher.finalize()
+}
+
+/// Computes the SIMD-0223 bank hash (post-Accounts-Delta-Hash removal):
+/// `SHA-256(SHA-256(parent_bank_hash || sig_count_u64_le || last_blockhash) || lthash.checksum())`.
+pub fn bank_hash_simd0223(parent_bank_hash: [u8; 32], sig_count: u64, last_blockhash: [u8; 32], lthash: LtHash) -> [u8; 32] {
+    let sig_bytes: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut sig_bytes, 0, sig_count)
+
+    let inner = std.crypto.Sha256.new()
+    inner.update(parent_bank_hash)
+    inner.update(sig_bytes)
+    inner.update(last_blockhash)
+    let base_hash = inner.finish()
+
+    let outer = std.crypto.Sha256.new()
+    outer.update(base_hash)
+    outer.update(lthash.checksum())
+    outer.finish()
+}
+
+/// Computes the SIMD-0215 `AccountsLtHash` over a `BLOODSVM` v1 seed file, returning `(lthash, account_count)`.
+/// If the same account key appears again later in the stream (delta update), its previous hash is mixed out
+/// before mixing in the updated state.
+pub fn lthash_seed(file: [u8]) -> Option<(LtHash, u64)> {
+    let r = std.bytes.Reader.new(file)
+    if !std.bytes.eq(r.take(8)?, b"BLOODSVM") { return .None }
+    if r.u32_le()? != 1 { return .None }
+    let count = r.u32_le()?.to_u64()
+    let total = LtHash.identity()
+    let seen: Map<Key, LtHash> = Map.new()
+    let i: u64 = 0
+    while i < count {
+        let (pk, acc) = read_account(mut r)?
+        let next = LtHash.hash_account(pk, acc.owner, acc.lamports, acc.executable, acc.data)
+        total.mix_in(next)
+        if seen.replace(pk, move next) is .Some(prev) {
+            total.mix_out(prev)
+        }
+        i += 1
+    }
+    .Some((move total, count))
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn parse_hex_32(s: str) -> Option<[u8; 32]> {
+    if s.len() != 64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0
+    while i < 32 {
+        let hi = parse_hex_nibble(s.byte(2 * i))?
+        let lo = parse_hex_nibble(s.byte(2 * i + 1))?
+        out[i] = (hi << 4) | lo
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Formats the SIMD-0215 `AccountsLtHash` checksum (and optional SIMD-0223 `bank_hash`) for a seed file.
+pub fn lthash_report(world: [u8], parent_hex: str, sig_count: u64, blockhash_hex: str) -> Option<str> {
+    let (acc_hash, count) = lthash_seed(world)?
+    let sum = std.enc.hex_str(acc_hash.checksum())
+    if parent_hex == "" {
+        return .Some("accounts=$count lthash_checksum=$sum\n")
+    }
+    let parent = parse_hex_32(parent_hex)?
+    let last_bh = parse_hex_32(blockhash_hex)?
+    let bh = std.enc.hex_str(bank_hash_simd0223(parent, sig_count, last_bh, acc_hash))
+    .Some("accounts=$count lthash_checksum=$sum bank_hash=$bh\n")
+}
+
+/// Formats a BLAKE3 32-byte digest or arbitrary-length XOF hex output for `bytes`.
+pub fn blake3_report(bytes: [u8], xof_len: u64) -> str {
+    if xof_len == 32 {
+        return "${std.enc.hex_str(blake3_hash(bytes))}\n"
+    }
+    if xof_len == 0 {
+        let h = Blake3.new()
+        h.update(bytes)
+        let out: [u8; 32] = [0u8; 32]
+        h.finalize_xof_into(mut out)
+        return "${std.enc.hex_str(out)}\n"
+    }
+    "${std.enc.hex_str(blake3_xof(bytes, xof_len))}\n"
+}

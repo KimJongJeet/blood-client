@@ -22,8 +22,10 @@ fn pure_number(name: u32) -> u64 {
     }
 }
 
-/// The name of a call about a point of BLS12-381, or 0. Mainnet knows that curve as well, and we do not. What
-/// becomes of a program that needs it is for the runtime to say.
+/// The name of a call about a point of BLS12-381, or 0. Mainnet knows that curve for `sol_curve_validate_point`
+/// (9) and `sol_curve_group_op` (10), and we do not — what becomes of a program that needs them is for the
+/// runtime to say. `sol_curve_multiscalar_mul` (11) supports only Curve25519 (0, 1) on mainnet / LiteSVM 1.6.5
+/// and fails with `InvalidAttribute` for BLS12-381 curve IDs, so it intentionally stays handled in `Machine.pure`.
 fn pure_foreign(which: u64, curve: u64) -> u32 {
     if curve != 5 && curve != 6 && curve != 0x85 && curve != 0x86 { return 0 }
     match which {

@@ -10,10 +10,12 @@
 //!   stay permanently hot.
 //! - Enforces an adaptive per-endpoint 15-second cooldown on HTTP 429, HTTP 503,
 //!   or Jito JSON-RPC rate-limit errors (`-32097` / `"rate limit"`).
-//! - Races `sendTransaction` (up to 2 rails: local/secondary Jito vs Amsterdam origin)
-//!   and `sendBundle` (up to 3 rails: primary Jito vs secondary Jito vs Amsterdam origin)
-//!   concurrently via `FuturesUnordered`, returning on the first valid HTTP 200 JSON-RPC
-//!   `"result"` response without `"error"`.
+//! - Races `sendTransaction` across MEV-safe (`?bundleOnly=true` Jito-only),
+//!   preflight-enforced (`skipPreflight: false` origin-only), or dual-rail turbo
+//!   (local/secondary Jito vs Amsterdam origin) modes, and `sendBundle` (up to 3 rails:
+//!   primary Jito vs secondary Jito vs Amsterdam origin) concurrently via
+//!   `FuturesUnordered`, returning on the first valid HTTP 200 JSON-RPC `"result"`
+//!   response without `"error"`.
 
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
@@ -32,12 +34,14 @@ use tracing::{debug, info, warn};
 /// Official Jito Block Engine endpoint base URLs by region.
 pub const JITO_FRANKFURT: &str = "https://frankfurt.mainnet.block-engine.jito.wtf";
 pub const JITO_AMSTERDAM: &str = "https://amsterdam.mainnet.block-engine.jito.wtf";
+pub const JITO_LONDON: &str = "https://london.mainnet.block-engine.jito.wtf";
 pub const JITO_NEW_YORK: &str = "https://ny.mainnet.block-engine.jito.wtf";
 pub const JITO_SALT_LAKE: &str = "https://slc.mainnet.block-engine.jito.wtf";
 pub const JITO_TOKYO: &str = "https://tokyo.mainnet.block-engine.jito.wtf";
 pub const JITO_SINGAPORE: &str = "https://singapore.mainnet.block-engine.jito.wtf";
 
 const JITO_TRANSACTIONS_PATH: &str = "/api/v1/transactions";
+const JITO_TRANSACTIONS_BUNDLE_ONLY_PATH: &str = "/api/v1/transactions?bundleOnly=true";
 const JITO_BUNDLES_PATH: &str = "/api/v1/bundles";
 const JITO_AUTH_HEADER: &str = "x-jito-auth";
 const BLOOD_SEND_KEY_HEADER: &str = "X-Blood-Send-Key";
@@ -56,7 +60,71 @@ const KEEPALIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const WARMUP_GET_TIP_ACCOUNTS_BODY: &[u8] =
     br#"{"jsonrpc":"2.0","id":1,"method":"getTipAccounts","params":[]}"#;
 
-/// Result returned by [`RegionalRelay::race_send_transaction`] and
+/// Routing options parsed from `sendTransaction` `params[1]` (and optional URL query flags).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SendTxOptions {
+    pub bundle_only: bool,
+    pub skip_preflight: Option<bool>,
+    pub jito_only: bool,
+}
+
+impl SendTxOptions {
+    /// Parses `sendTransaction` routing flags from JSON-RPC `params` (`params[1]`).
+    pub fn from_params(params: Option<&Value>) -> Self {
+        let Some(opts) = params
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.get(1))
+            .and_then(Value::as_object)
+        else {
+            return Self::default();
+        };
+
+        let bundle_only = opts
+            .get("bundleOnly")
+            .or_else(|| opts.get("bundle_only"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let jito_only = opts
+            .get("jitoOnly")
+            .or_else(|| opts.get("jito_only"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let skip_preflight = opts
+            .get("skipPreflight")
+            .or_else(|| opts.get("skip_preflight"))
+            .and_then(Value::as_bool);
+
+        Self {
+            bundle_only,
+            skip_preflight,
+            jito_only,
+        }
+    }
+
+    /// Parses `sendTransaction` routing flags directly from a raw JSON-RPC request body.
+    pub fn from_request_body(body: &[u8]) -> Self {
+        let Ok(val) = serde_json::from_slice::<Value>(body) else {
+            return Self::default();
+        };
+        Self::from_params(val.get("params"))
+    }
+
+    /// Returns `true` when MEV-protected Jito-only (`?bundleOnly=true`) routing is required.
+    #[inline]
+    pub fn requires_jito_bundle_only(&self) -> bool {
+        self.bundle_only || self.jito_only
+    }
+
+    /// Returns `true` when the caller explicitly requested local simulation preflight
+    /// (`skipPreflight: false`) without requesting Jito-only MEV protection.
+    #[inline]
+    pub fn requires_origin_preflight(&self) -> bool {
+        !self.requires_jito_bundle_only() && self.skip_preflight == Some(false)
+    }
+}
+
+/// Result returned by [`RegionalRelay::race_send_transaction`],
+/// [`RegionalRelay::race_send_transaction_with_options`], and
 /// [`RegionalRelay::race_send_bundle`].
 #[derive(Clone, Debug)]
 pub struct RelayOutcome {
@@ -70,12 +138,13 @@ pub struct RelayOutcome {
 /// Jito Block Engine base URLs ordered by network proximity.
 pub fn default_jito_endpoints_for_colo(colo: &str) -> (&'static str, &'static str) {
     match colo.trim().to_ascii_uppercase().as_str() {
-        "IST" | "FRA" | "AMS" | "LON" | "WAW" | "MAD" | "CDG" | "MXP" => {
-            (JITO_FRANKFURT, JITO_AMSTERDAM)
-        }
+        "AMS" => (JITO_AMSTERDAM, JITO_LONDON),
+        "LON" | "LHR" => (JITO_LONDON, JITO_AMSTERDAM),
+        "FRA" | "IST" | "WAW" | "MAD" | "CDG" | "MXP" => (JITO_FRANKFURT, JITO_AMSTERDAM),
         "EWR" | "NYC" | "IAD" | "ORD" | "MIA" | "BOS" | "YYZ" => (JITO_NEW_YORK, JITO_SALT_LAKE),
         "SLC" | "LAX" | "SJC" | "SEA" | "DFW" => (JITO_SALT_LAKE, JITO_NEW_YORK),
-        "SIN" | "TYO" | "NRT" | "HKG" | "ICN" | "SYD" => (JITO_TOKYO, JITO_SINGAPORE),
+        "SIN" | "SGP" => (JITO_SINGAPORE, JITO_TOKYO),
+        "TYO" | "NRT" | "ICN" | "HKG" | "SYD" => (JITO_TOKYO, JITO_SINGAPORE),
         _ => (JITO_AMSTERDAM, JITO_FRANKFURT),
     }
 }
@@ -399,20 +468,84 @@ impl RegionalRelay {
         })
     }
 
-    /// Races a `sendTransaction` JSON-RPC request across up to 2 rails concurrently:
-    /// - Rail A: primary local Jito `{primary}/api/v1/transactions` (or secondary if
-    ///   primary is currently in cooldown; omitted if all Jito endpoints are in cooldown)
-    /// - Rail B: Amsterdam Blood origin (`origin_url`, Prophet QUIC + Amsterdam Jito)
-    ///
-    /// Returns immediately upon receiving the first HTTP 200 JSON-RPC response containing
-    /// `"result"` and no `"error"`. If all rails fail, returns the most informative error
-    /// (preferring origin's Solana simulation/preflight JSON-RPC error when available).
+    /// Races a `sendTransaction` JSON-RPC request according to options parsed from `body`:
+    /// - `bundleOnly: true` or `jitoOnly: true`: races ONLY Jito
+    ///   `{jito}/api/v1/transactions?bundleOnly=true` rails (primary + secondary if configured),
+    ///   never leaking to public TPU on origin.
+    /// - `skipPreflight: false`: routes exclusively to `origin_url` so local simulation preflight
+    ///   executes before any submission.
+    /// - Default turbo (`skipPreflight: true` or omitted): races primary/secondary Jito against
+    ///   Amsterdam Blood origin (`origin_url`, Prophet QUIC + Amsterdam Jito).
     pub async fn race_send_transaction(
         &self,
         body: Bytes,
         origin_url: &str,
         send_key: Option<&str>,
     ) -> RelayOutcome {
+        let options = SendTxOptions::from_request_body(&body);
+        self.race_send_transaction_with_options(body, origin_url, send_key, options)
+            .await
+    }
+
+    /// Races a `sendTransaction` JSON-RPC request using caller-parsed [`SendTxOptions`].
+    ///
+    /// Returns immediately upon receiving the first HTTP 200 JSON-RPC response containing
+    /// `"result"` and no `"error"`. If all rails fail, returns the most informative error
+    /// (preferring origin's Solana simulation/preflight JSON-RPC error when available).
+    pub async fn race_send_transaction_with_options(
+        &self,
+        body: Bytes,
+        origin_url: &str,
+        send_key: Option<&str>,
+        options: SendTxOptions,
+    ) -> RelayOutcome {
+        // 1. Strict MEV protection (`bundleOnly: true` or `jitoOnly: true`):
+        //    ONLY hit Jito `/api/v1/transactions?bundleOnly=true` rails, NEVER public TPU.
+        if options.requires_jito_bundle_only() {
+            let mut rails = Vec::with_capacity(self.endpoints.len());
+
+            if !self.is_endpoint_in_cooldown(0) {
+                let primary = &self.endpoints[0];
+                rails.push(RailTarget {
+                    kind: RailKind::PrimaryJito,
+                    url: format!("{}{}", primary.base_url, JITO_TRANSACTIONS_BUNDLE_ONLY_PATH),
+                    winner_label: format!("local-jito:{}", primary.label),
+                });
+            }
+
+            if let Some(secondary) = self.endpoints.get(1) {
+                if !self.is_endpoint_in_cooldown(1) {
+                    rails.push(RailTarget {
+                        kind: RailKind::SecondaryJito,
+                        url: format!(
+                            "{}{}",
+                            secondary.base_url, JITO_TRANSACTIONS_BUNDLE_ONLY_PATH
+                        ),
+                        winner_label: format!("secondary-jito:{}", secondary.label),
+                    });
+                }
+            }
+
+            return self.race_rails(rails, body, send_key).await;
+        }
+
+        // 2. Explicit preflight enforcement (`skipPreflight: false`):
+        //    Route exclusively to origin so `blood-state` / `blood-svm` runs preflight first.
+        if options.requires_origin_preflight() {
+            let mut rails = Vec::with_capacity(1);
+            let trimmed_origin = origin_url.trim();
+            if !trimmed_origin.is_empty() {
+                rails.push(RailTarget {
+                    kind: RailKind::Origin,
+                    url: trimmed_origin.to_string(),
+                    winner_label: "origin-preflight".to_string(),
+                });
+            }
+            return self.race_rails(rails, body, send_key).await;
+        }
+
+        // 3. Default turbo non-bundleOnly (`skipPreflight: true` or omitted):
+        //    Race local Jito (or secondary when primary is in cooldown) + origin-prophet.
         let mut rails = Vec::with_capacity(2);
 
         if !self.is_endpoint_in_cooldown(0) {
@@ -918,7 +1051,7 @@ fn synthesize_error_body(request_body: &[u8], message: &str) -> Bytes {
 mod tests {
     use super::*;
     use crate::config::EdgeConfig;
-    use axum::http::HeaderMap;
+    use axum::http::{HeaderMap, Uri};
     use axum::routing::post;
     use axum::Router;
     use tokio::net::TcpListener;
@@ -932,7 +1065,22 @@ mod tests {
 
     #[test]
     fn geo_proximity_default_jito_endpoints_for_all_regions() {
-        for colo in ["IST", "ist", " fra ", "AMS", "LON", "WAW", "MAD", "CDG", "MXP"] {
+        assert_eq!(
+            default_jito_endpoints_for_colo("AMS"),
+            (JITO_AMSTERDAM, JITO_LONDON)
+        );
+        assert_eq!(
+            default_jito_endpoints_for_colo(" ams "),
+            (JITO_AMSTERDAM, JITO_LONDON)
+        );
+        for colo in ["LON", "lon", "LHR"] {
+            assert_eq!(
+                default_jito_endpoints_for_colo(colo),
+                (JITO_LONDON, JITO_AMSTERDAM),
+                "unexpected endpoints for London colo {colo}"
+            );
+        }
+        for colo in ["IST", "ist", " fra ", "WAW", "MAD", "CDG", "MXP"] {
             assert_eq!(
                 default_jito_endpoints_for_colo(colo),
                 (JITO_FRANKFURT, JITO_AMSTERDAM),
@@ -953,7 +1101,14 @@ mod tests {
                 "unexpected endpoints for US-West colo {colo}"
             );
         }
-        for colo in ["SIN", "TYO", "NRT", "HKG", "ICN", "SYD"] {
+        for colo in ["SIN", "sin", "SGP"] {
+            assert_eq!(
+                default_jito_endpoints_for_colo(colo),
+                (JITO_SINGAPORE, JITO_TOKYO),
+                "unexpected endpoints for Singapore colo {colo}"
+            );
+        }
+        for colo in ["TYO", "NRT", "HKG", "ICN", "SYD"] {
             assert_eq!(
                 default_jito_endpoints_for_colo(colo),
                 (JITO_TOKYO, JITO_SINGAPORE),
@@ -967,6 +1122,49 @@ mod tests {
                 "unexpected fallback endpoints for colo {colo}"
             );
         }
+    }
+
+    #[test]
+    fn send_tx_options_parses_bundle_only_jito_only_and_skip_preflight() {
+        assert_eq!(SendTxOptions::from_params(None), SendTxOptions::default());
+        assert_eq!(
+            SendTxOptions::from_params(Some(&json!(["AAAA"]))),
+            SendTxOptions::default()
+        );
+
+        let bundle = SendTxOptions::from_params(Some(&json!([
+            "AAAA",
+            {"encoding": "base64", "bundleOnly": true}
+        ])));
+        assert!(bundle.bundle_only);
+        assert!(!bundle.jito_only);
+        assert_eq!(bundle.skip_preflight, None);
+        assert!(bundle.requires_jito_bundle_only());
+        assert!(!bundle.requires_origin_preflight());
+
+        let jito_only = SendTxOptions::from_params(Some(&json!([
+            "AAAA",
+            {"encoding": "base64", "jitoOnly": true, "skipPreflight": false}
+        ])));
+        assert!(!jito_only.bundle_only);
+        assert!(jito_only.jito_only);
+        assert_eq!(jito_only.skip_preflight, Some(false));
+        assert!(jito_only.requires_jito_bundle_only());
+        assert!(!jito_only.requires_origin_preflight());
+
+        let preflight = SendTxOptions::from_params(Some(&json!([
+            "AAAA",
+            {"encoding": "base64", "skipPreflight": false}
+        ])));
+        assert!(!preflight.requires_jito_bundle_only());
+        assert!(preflight.requires_origin_preflight());
+
+        let turbo = SendTxOptions::from_params(Some(&json!([
+            "AAAA",
+            {"encoding": "base64", "skipPreflight": true}
+        ])));
+        assert!(!turbo.requires_jito_bundle_only());
+        assert!(!turbo.requires_origin_preflight());
     }
 
     #[test]
@@ -1061,6 +1259,7 @@ mod tests {
     fn endpoint_label_extracts_jito_region_and_custom_hosts() {
         assert_eq!(endpoint_label(JITO_FRANKFURT), "frankfurt");
         assert_eq!(endpoint_label(JITO_AMSTERDAM), "amsterdam");
+        assert_eq!(endpoint_label(JITO_LONDON), "london");
         assert_eq!(endpoint_label(JITO_NEW_YORK), "ny");
         assert_eq!(endpoint_label(JITO_SALT_LAKE), "slc");
         assert_eq!(endpoint_label(JITO_TOKYO), "tokyo");
@@ -1093,14 +1292,14 @@ mod tests {
         status: StatusCode,
         response_body: &'static str,
         delay: Duration,
-    ) -> (String, Arc<Mutex<Vec<HeaderMap>>>) {
-        let seen_headers: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
-        let capture = Arc::clone(&seen_headers);
+    ) -> (String, Arc<Mutex<Vec<(String, HeaderMap)>>>) {
+        let seen_requests: Arc<Mutex<Vec<(String, HeaderMap)>>> = Arc::new(Mutex::new(Vec::new()));
+        let capture = Arc::clone(&seen_requests);
 
-        let handler = move |headers: HeaderMap, _body: Bytes| {
+        let handler = move |uri: Uri, headers: HeaderMap, _body: Bytes| {
             let capture = Arc::clone(&capture);
             async move {
-                capture.lock().await.push(headers);
+                capture.lock().await.push((uri.to_string(), headers));
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
@@ -1123,18 +1322,18 @@ mod tests {
             let _ = axum::serve(listener, router).await;
         });
 
-        (format!("http://{addr}"), seen_headers)
+        (format!("http://{addr}"), seen_requests)
     }
 
     #[tokio::test]
     async fn race_send_transaction_jito_429_triggers_cooldown_and_origin_wins() {
-        let (jito_url, jito_headers) = spawn_mock_http_server(
+        let (jito_url, jito_requests) = spawn_mock_http_server(
             StatusCode::TOO_MANY_REQUESTS,
             r#"{"jsonrpc":"2.0","error":{"code":-32097,"message":"Rate limit exceeded"},"id":1}"#,
             Duration::from_millis(5),
         )
         .await;
-        let (origin_url, origin_headers) = spawn_mock_http_server(
+        let (origin_url, origin_requests) = spawn_mock_http_server(
             StatusCode::OK,
             r#"{"jsonrpc":"2.0","result":"OriginProphetSig111","id":1}"#,
             Duration::from_millis(35),
@@ -1164,18 +1363,19 @@ mod tests {
         assert!(relay.is_endpoint_in_cooldown(0));
 
         // Verify auth headers forwarded to Jito and Origin rails.
-        let jh = jito_headers.lock().await;
+        let jh = jito_requests.lock().await;
         assert_eq!(jh.len(), 1);
+        assert_eq!(jh[0].0, JITO_TRANSACTIONS_PATH);
         assert_eq!(
-            jh[0].get(JITO_AUTH_HEADER).and_then(|v| v.to_str().ok()),
+            jh[0].1.get(JITO_AUTH_HEADER).and_then(|v| v.to_str().ok()),
             Some("test-jito-uuid")
         );
         drop(jh);
 
-        let oh = origin_headers.lock().await;
+        let oh = origin_requests.lock().await;
         assert_eq!(oh.len(), 1);
         assert_eq!(
-            oh[0].get("x-blood-send-key").and_then(|v| v.to_str().ok()),
+            oh[0].1.get("x-blood-send-key").and_then(|v| v.to_str().ok()),
             Some("send-key-1")
         );
         drop(oh);
@@ -1308,5 +1508,165 @@ mod tests {
         assert!(relay.is_endpoint_in_cooldown(0));
         assert!(!relay.is_endpoint_in_cooldown(1));
         assert_eq!(relay.status_json()["secondary_wins"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn race_send_transaction_bundle_only_uses_query_param_and_never_hits_origin() {
+        let (primary_url, primary_reqs) = spawn_mock_http_server(
+            StatusCode::OK,
+            r#"{"jsonrpc":"2.0","result":"JitoBundleOnlySig","id":11}"#,
+            Duration::from_millis(25),
+        )
+        .await;
+        let (origin_url, origin_reqs) = spawn_mock_http_server(
+            StatusCode::OK,
+            r#"{"jsonrpc":"2.0","result":"OriginShouldNotBeCalled","id":11}"#,
+            Duration::from_millis(1),
+        )
+        .await;
+
+        let relay = RegionalRelay::from_parts(
+            "SIN",
+            Some(&primary_url),
+            None,
+            None,
+            1_500,
+            Client::new(),
+        )
+        .expect("relay");
+
+        let req_body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":11,"method":"sendTransaction","params":["AAAA",{"encoding":"base64","bundleOnly":true}]}"#,
+        );
+        let outcome = relay.race_send_transaction(req_body, &origin_url, None).await;
+
+        assert_eq!(outcome.status, StatusCode::OK);
+        assert!(outcome.winner.starts_with("local-jito:"));
+        assert!(String::from_utf8_lossy(&outcome.body).contains("JitoBundleOnlySig"));
+
+        let pr = primary_reqs.lock().await;
+        assert_eq!(pr.len(), 1);
+        assert_eq!(pr[0].0, JITO_TRANSACTIONS_BUNDLE_ONLY_PATH);
+        drop(pr);
+
+        assert_eq!(
+            origin_reqs.lock().await.len(),
+            0,
+            "bundleOnly transaction must NEVER be sent to origin public TPU"
+        );
+    }
+
+    #[tokio::test]
+    async fn race_send_transaction_bundle_only_fails_over_to_secondary_jito_and_fails_closed_on_cooldown(
+    ) {
+        let (primary_url, primary_reqs) = spawn_mock_http_server(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"jsonrpc":"2.0","error":{"code":-32097,"message":"Rate limit"},"id":13}"#,
+            Duration::from_millis(5),
+        )
+        .await;
+        let (secondary_url, secondary_reqs) = spawn_mock_http_server(
+            StatusCode::OK,
+            r#"{"jsonrpc":"2.0","result":"SecondaryJitoBundleOnlySig","id":13}"#,
+            Duration::from_millis(20),
+        )
+        .await;
+        let (origin_url, origin_reqs) = spawn_mock_http_server(
+            StatusCode::OK,
+            r#"{"jsonrpc":"2.0","result":"OriginMustNotBeCalled","id":13}"#,
+            Duration::from_millis(1),
+        )
+        .await;
+
+        let relay = RegionalRelay::from_parts(
+            "SIN",
+            Some(&primary_url),
+            Some(&secondary_url),
+            None,
+            1_500,
+            Client::new(),
+        )
+        .expect("relay");
+
+        let req_body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":13,"method":"sendTransaction","params":["AAAA",{"encoding":"base64","bundleOnly":true}]}"#,
+        );
+        let outcome = relay
+            .race_send_transaction(req_body.clone(), &origin_url, None)
+            .await;
+
+        assert_eq!(outcome.status, StatusCode::OK);
+        assert!(outcome.winner.starts_with("secondary-jito:"));
+        assert!(String::from_utf8_lossy(&outcome.body).contains("SecondaryJitoBundleOnlySig"));
+        assert!(relay.is_endpoint_in_cooldown(0));
+        assert!(!relay.is_endpoint_in_cooldown(1));
+        assert_eq!(
+            primary_reqs.lock().await[0].0,
+            JITO_TRANSACTIONS_BUNDLE_ONLY_PATH
+        );
+        assert_eq!(
+            secondary_reqs.lock().await[0].0,
+            JITO_TRANSACTIONS_BUNDLE_ONLY_PATH
+        );
+        assert_eq!(
+            origin_reqs.lock().await.len(),
+            0,
+            "bundleOnly failover must never leak to origin public TPU"
+        );
+
+        // If secondary is also cooled down, bundleOnly MUST fail closed (503) rather than leak to origin.
+        relay.trigger_cooldown(1, 15_000);
+        let fail_closed = relay
+            .race_send_transaction(req_body, &origin_url, None)
+            .await;
+        assert_eq!(fail_closed.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(fail_closed.winner, "error");
+        assert_eq!(
+            origin_reqs.lock().await.len(),
+            0,
+            "bundleOnly must fail closed when all Jito endpoints are in cooldown"
+        );
+    }
+
+    #[tokio::test]
+    async fn race_send_transaction_skip_preflight_false_routes_exclusively_to_origin() {
+        let (jito_url, jito_reqs) = spawn_mock_http_server(
+            StatusCode::OK,
+            r#"{"jsonrpc":"2.0","result":"JitoShouldNotBeCalled","id":12}"#,
+            Duration::from_millis(1),
+        )
+        .await;
+        let (origin_url, origin_reqs) = spawn_mock_http_server(
+            StatusCode::OK,
+            r#"{"jsonrpc":"2.0","result":"OriginPreflightSig","id":12}"#,
+            Duration::from_millis(25),
+        )
+        .await;
+
+        let relay = RegionalRelay::from_parts(
+            "AMS",
+            Some(&jito_url),
+            None,
+            None,
+            1_500,
+            Client::new(),
+        )
+        .expect("relay");
+
+        let req_body = Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":12,"method":"sendTransaction","params":["AAAA",{"encoding":"base64","skipPreflight":false}]}"#,
+        );
+        let outcome = relay.race_send_transaction(req_body, &origin_url, None).await;
+
+        assert_eq!(outcome.status, StatusCode::OK);
+        assert_eq!(outcome.winner, "origin-preflight");
+        assert!(String::from_utf8_lossy(&outcome.body).contains("OriginPreflightSig"));
+
+        assert_eq!(
+            jito_reqs.lock().await.len(),
+            0,
+            "skipPreflight: false must NOT bypass origin simulation via Jito"
+        );
+        assert_eq!(origin_reqs.lock().await.len(), 1);
     }
 }

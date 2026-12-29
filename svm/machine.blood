@@ -741,7 +741,10 @@ pub fn Machine.run(mut m: Machine, program: Program) -> Stop {
                 pc = w >> 32
             }
             CALLX => {
-                // The address stands in the register; the frame is taken before it is looked at.
+                // The address stands in the register; the frame is taken before it is looked at (`TooDeep` beats
+                // `CallOutside`). Matching `solana_sbpf` / LiteSVM 1.6.5, `(to - text_at) / 8` truncates the low
+                // 3 bits rather than rejecting unaligned targets, and landing on an `LDDW` continuation word
+                // executes its `0x00` (`NOTHING`) opcode on the next step for `Fault.Unsupported`.
                 let to = r[s]
                 m.callers.push(Caller { r6: r[6], r7: r[7], r8: r[8], r9: r[9], frame: r[10], place: pc })
                 if m.callers.len() == FRAMES { why = .TooDeep; break }

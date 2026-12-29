@@ -73,6 +73,7 @@ pub struct Past {
     slot: u64
     parent: u64
     id: [u8; 32]
+    bank_hash: [u8; 32]
     leader: Badge
     shreds: u64
     transactions: u64
@@ -812,6 +813,7 @@ priv fn Ledger.pass(mut l: Ledger, work: Work, now: Now) {
         slot: work.block.slot
         parent: work.block.parent
         id: work.id
+        bank_hash: work.reading.bank_hash
         leader: leader.clone()
         shreds: work.block.size()
         transactions: work.reading.transactions
