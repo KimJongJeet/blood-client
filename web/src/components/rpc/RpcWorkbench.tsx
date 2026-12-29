@@ -252,6 +252,9 @@ function compactStreamSummary(event: StreamEvent): string {
   if (event.channel === "blocks") {
     return s.replace(/^Block\s+#[\d,]+\s*·\s*/i, "");
   }
+  if (event.channel === "slot") {
+    return s.replace(/^Slot\s+#[\d,]+\s*·\s*/i, "");
+  }
   if (event.channel === "fundings") {
     return s
       .replace(/\s+funded\s+/i, " → ")
@@ -667,7 +670,24 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
     let lastWsFeesAt = 0;
     let lastWsLiveAt = 0;
     let lastWsScheduleAt = 0;
+    let hasFeeHistory = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const mergeFees = (
+      incoming: NormalizedFees | null,
+      prev: NormalizedFees | null,
+    ): NormalizedFees | null => {
+      if (!incoming) return prev;
+      if (incoming.history.length > 0) {
+        hasFeeHistory = true;
+        return incoming;
+      }
+      if (prev && prev.history.length > 0) {
+        hasFeeHistory = true;
+        return { ...incoming, history: prev.history };
+      }
+      return incoming;
+    };
 
     const applySocketSnapshot = (snap: BloodStateSnapshot) => {
       if (stopped) return;
@@ -675,13 +695,16 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
       const pushedFees = snap.fees ? parseFeesPayload(snap.fees) : null;
       const pushedLive = snap.live ? parseLivePayload(snap.live) : null;
       const pushedSchedule = snap.schedule ? parseSchedulePayload(snap.schedule) : null;
-      if (pushedFees) lastWsFeesAt = snap.feesUpdatedAt ?? snap.updatedAt ?? now;
+      if (pushedFees) {
+        lastWsFeesAt = snap.feesUpdatedAt ?? snap.updatedAt ?? now;
+        if (pushedFees.history.length > 0) hasFeeHistory = true;
+      }
       if (pushedLive) lastWsLiveAt = snap.liveUpdatedAt ?? snap.updatedAt ?? now;
       if (pushedSchedule) lastWsScheduleAt = snap.updatedAt ?? now;
 
       if (!pushedFees && !pushedLive && !pushedSchedule && snap.slot === null) return;
       setState((prev) => ({
-        fees: pushedFees ?? prev.fees,
+        fees: mergeFees(pushedFees, prev.fees),
         live: pushedLive ?? prev.live,
         overview: prev.overview,
         schedule: pushedSchedule ?? prev.schedule,
@@ -736,7 +759,8 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
       try {
         const now = Date.now();
         const wsOpen = isBloodSocketOpen();
-        const needFees = !(wsOpen && lastWsFeesAt > 0 && now - lastWsFeesAt < WS_PUSH_FRESH_MS);
+        const needFees =
+          !hasFeeHistory || !(wsOpen && lastWsFeesAt > 0 && now - lastWsFeesAt < WS_PUSH_FRESH_MS);
         const needLive = !(wsOpen && lastWsLiveAt > 0 && now - lastWsLiveAt < WS_PUSH_FRESH_MS);
         const needSchedule =
           !(wsOpen && lastWsScheduleAt > 0 && now - lastWsScheduleAt < SCHEDULE_POLL_MS) &&
@@ -793,7 +817,7 @@ function useRpcTelemetry(intervalMs = FALLBACK_POLL_MS) {
         if (!stopped) {
           const anyOk = Boolean(fees || live || overview || wsOpen);
           setState((prev) => ({
-            fees: fees ?? prev.fees,
+            fees: mergeFees(fees, prev.fees),
             live: live ?? prev.live,
             overview: overview ?? prev.overview,
             schedule: scheduleData ?? prev.schedule,
@@ -1105,7 +1129,7 @@ export function RpcWorkbench() {
           ? `${schedule.strict ? "Prophet strict" : "Prophet audit"} · Epoch ${count(schedule.epoch)} · ${count(schedule.activeValidators)} vals`
           : quicActive
             ? `${count(courier.opened)} leader lines`
-            : "Direct TPU · 4-leader fan-out";
+            : "Direct TPU · 6-leader fan-out";
 
     return [
       {
@@ -1133,8 +1157,8 @@ export function RpcWorkbench() {
       },
       {
         label: "Method Coverage",
-        value: "30 RPC · 6 WS",
-        sub: "21 core + 5 Jito bundle + 4 blood_*",
+        value: "35 RPC · 7 WS",
+        sub: "26 core · 5 Jito · 4 blood_*",
         tone: "text-accent",
       },
     ];
@@ -1314,8 +1338,8 @@ console.log(await res.json());`,
       >
         <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
           <div className="flex min-w-0 items-center justify-between gap-2 text-[12px]">
-            <span className="truncate font-medium text-white/65">HTTP JSON-RPC 2.0</span>
-            <span className="shrink-0 font-mono text-[11.5px] text-up">Direct · 0-RPC · QUIC · Jito</span>
+            <span className="shrink-0 font-medium text-white/65">JSON-RPC 2.0</span>
+            <span className="truncate font-mono text-[11.5px] text-up">Direct · 0-RPC · QUIC · Jito</span>
           </div>
           <div className="flex min-w-0 items-center justify-between gap-2.5">
             <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[12px] font-semibold text-bone [scrollbar-width:none] sm:truncate sm:text-[14px]">
@@ -1327,7 +1351,7 @@ console.log(await res.json());`,
 
         <div className="flex min-w-0 flex-col justify-between gap-2 bg-panel px-4 py-3.5">
           <div className="flex items-center justify-between gap-2 text-[12px]">
-            <span className="font-medium text-white/65">Native WebSocket · 6 streams</span>
+            <span className="font-medium text-white/65">Native WebSocket · 7 streams</span>
             <a
               href={SSE_PATH}
               target="_blank"
@@ -1811,6 +1835,7 @@ console.log(await res.json());`,
           {/* Bare-typography WebSocket subscription capability line */}
           <div className="mt-auto border-t border-white/10 bg-white/[0.02] px-3.5 py-2 text-[11.5px] leading-relaxed text-white/60">
             <span className="font-medium text-white/75">WS streams:</span>{" "}
+            <span className="font-mono text-white/85">bloodState</span> ·{" "}
             <span className="font-mono text-white/85">slot</span> ·{" "}
             <span className="font-mono text-white/85">block</span> ·{" "}
             <span className="font-mono text-white/85">signature</span> ·{" "}
@@ -1830,7 +1855,7 @@ console.log(await res.json());`,
         {/* Left: Method Support Matrix */}
         <ExplorerSection
           title="Method Coverage Matrix"
-          right={<span className="font-mono text-[12px] text-white/60">30 HTTP · 6 WS streams</span>}
+          right={<span className="font-mono text-[12px] text-white/60">35 HTTP · 7 WS streams</span>}
           className="min-w-0"
         >
           <div className="hidden border-b border-white/10 bg-white/[0.02] px-4 py-2 text-[11.5px] font-medium text-white/65 sm:grid sm:grid-cols-[minmax(0,1.25fr)_minmax(0,0.95fr)_96px] sm:items-center sm:gap-3">
@@ -1907,7 +1932,7 @@ console.log(await res.json());`,
             onClick={() => setShowAllMatrix((prev) => !prev)}
             className="block w-full border-t border-white/10 py-2.5 text-center font-mono text-[12px] font-medium text-accent transition-colors hover:bg-white/[0.03]"
           >
-            {showAllMatrix ? "Show fewer methods" : `Show all ${METHOD_MATRIX.length} methods`}
+            {showAllMatrix ? "Show fewer methods" : `Show all ${METHOD_MATRIX.length} featured methods`}
           </button>
 
           <div className="border-t border-white/10 bg-white/[0.02] px-4 py-2.5 text-[12px] leading-relaxed text-white/65">

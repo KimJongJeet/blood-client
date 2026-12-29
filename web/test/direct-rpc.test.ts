@@ -9,6 +9,11 @@ import {
   buildRpcCapabilitySummary,
 } from "../src/lib/blood-rpc.ts";
 import {
+  BLOOD_DIRECT_RPC_URL,
+  BLOOD_SOCKET_WS_URL,
+  BloodSocketClient,
+} from "../src/lib/blood-socket.ts";
+import {
   BENCHMARK_CASES,
   BENCHMARK_WARMUP_METHOD,
   DIRECT_BLOOD_RPC_ENDPOINT,
@@ -556,8 +561,177 @@ test("BloodRpcApi.tsx preserves all Part IDs and documents direct Amsterdam Rust
 
   const releaseSrc = readFileSync(resolve(WEB_ROOT, "..", "scripts/release.mjs"), "utf8");
   assert.ok(releaseSrc.includes('copy(join(ROOT, "edge"), "edge")'), "release.mjs must mirror edge/");
+  assert.ok(
+    releaseSrc.includes('copy(join(ROOT, "blood-edge"), "blood-edge")'),
+    "release.mjs must mirror blood-edge/",
+  );
+  assert.ok(
+    releaseSrc.includes('copy(join(ROOT, "deploy", "edge"), join("deploy", "edge"))'),
+    "release.mjs must mirror deploy/edge/ templates",
+  );
   assert.ok(releaseSrc.includes("\\.wrangler"), "release.mjs must exclude .wrangler");
   assert.ok(releaseSrc.includes("\\.dev\\.vars"), "release.mjs must exclude .dev.vars");
+});
+
+// ---------------------------------------------------------------------------
+// 4b. Wave A + Wave B Zero-Preflight `text/plain`, `/v1/*`, & `blood-socket`
+// ---------------------------------------------------------------------------
+
+test("BloodSocket uses zero-preflight Content-Type: text/plain on HTTP fallback and multiplexes bloodStateSubscribe + unary WS RPC", async () => {
+  assert.equal(BLOOD_DIRECT_RPC_URL, EXPECTED_DIRECT_HTTP);
+  assert.equal(BLOOD_SOCKET_WS_URL, EXPECTED_DIRECT_WS);
+
+  const seenHttp: { url: string; contentType: string | null; method: string }[] = [];
+  const sentFrames: string[] = [];
+
+  const mockWs: {
+    readyState: number;
+    send: (data: string) => void;
+    close: () => void;
+    onopen: (() => void) | null;
+    onmessage: ((ev: { data: string }) => void) | null;
+    onerror: (() => void) | null;
+    onclose: (() => void) | null;
+  } = {
+    readyState: 0,
+    send(data: string) {
+      sentFrames.push(data);
+    },
+    close() {
+      this.readyState = 3;
+    },
+    onopen: null,
+    onmessage: null,
+    onerror: null,
+    onclose: null,
+  };
+
+  const client = new BloodSocketClient({
+    wsUrl: EXPECTED_DIRECT_WS,
+    rpcUrl: EXPECTED_DIRECT_HTTP,
+    fallbackRpcUrl: "/api/rpc",
+    fetcher: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = extractUrl(input);
+      const headers = new Headers(init?.headers);
+      const parsed = JSON.parse(String(init?.body ?? "{}")) as { id: number; method: string };
+      seenHttp.push({ url, contentType: headers.get("content-type"), method: parsed.method });
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: 490_500_000 }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-blood-source": "blood-state",
+          "x-blood-rpc-calls": "0",
+          "x-blood-latency-ms": "0.02",
+        },
+      });
+    }) as typeof fetch,
+    webSocketFactory: () => mockWs as unknown as WebSocket,
+  });
+
+  // Closed WS -> zero-preflight POST text/plain directly to https://rpc.bloodclient.app
+  const httpRes = await client.callRpc<number>("getSlot", [{ commitment: "confirmed" }]);
+  assert.equal(httpRes.transport, "http");
+  assert.equal(httpRes.result, 490_500_000);
+  assert.equal(httpRes.rpcCalls, "0");
+  assert.equal(seenHttp.length, 1);
+  assert.equal(seenHttp[0].url, EXPECTED_DIRECT_HTTP);
+  assert.equal(seenHttp[0].contentType, "text/plain");
+
+  // Open WS -> auto-subscribes bloodStateSubscribe and serves multiplexed unary RPC with zero HTTP calls
+  const unsub = client.subscribeState(() => {});
+  mockWs.readyState = 1;
+  mockWs.onopen?.();
+  assert.equal(JSON.parse(sentFrames[0]).method, "bloodStateSubscribe");
+
+  const rpcPromise = client.callRpc<number>("getSlot", [{ commitment: "confirmed" }], 2_000);
+  const req = JSON.parse(sentFrames[1]) as { id: number; method: string };
+  assert.equal(req.method, "getSlot");
+  mockWs.onmessage?.({
+    data: JSON.stringify({ jsonrpc: "2.0", id: req.id, result: 490_500_001 }),
+  });
+
+  const wsRes = await rpcPromise;
+  assert.equal(wsRes.transport, "ws");
+  assert.equal(wsRes.result, 490_500_001);
+  assert.equal(seenHttp.length, 1);
+
+  unsub();
+  client.reset();
+});
+
+test("state/src/http.rs, RpcWorkbench.tsx, carry.ts, docs, and road.ts wire /v1/* GET routes, text/plain, and Wave A + Wave B surfaces", () => {
+  const httpRs = readFileSync(resolve(WEB_ROOT, "..", "state/src/http.rs"), "utf8");
+  for (const route of [
+    '"/v1/slot"',
+    '"/v1/blockhash"',
+    '"/v1/fees"',
+    '"/v1/schedule"',
+    '"/v1/live"',
+    '"/v1/overview"',
+    '"/v1/tx/:sig"',
+    '"/v1/block/:slot"',
+    "handle_rpc_get",
+  ]) {
+    assert.ok(httpRs.includes(route), `state/src/http.rs must expose ${route}`);
+  }
+
+  const workbenchSrc = readFileSync(
+    resolve(WEB_ROOT, "src/components/rpc/RpcWorkbench.tsx"),
+    "utf8",
+  );
+  assert.match(
+    workbenchSrc,
+    /"content-type":\s*"text\/plain"/,
+    'RpcWorkbench.tsx must send zero-preflight "content-type": "text/plain"',
+  );
+  for (const token of ['"/v1/fees"', '"/v1/live"', '"/v1/schedule"', "subscribeBloodState"]) {
+    assert.ok(workbenchSrc.includes(token), `RpcWorkbench.tsx must reference ${token}`);
+  }
+
+  const carrySrc = readFileSync(resolve(WEB_ROOT, "src/lib/carry.ts"), "utf8");
+  assert.ok(carrySrc.includes("/v1/blockhash"), "carry.ts must wire /v1/blockhash fallback");
+
+  const docSrc = readFileSync(
+    resolve(WEB_ROOT, "src/components/docs/chapters/BloodRpcApi.tsx"),
+    "utf8",
+  );
+  for (const token of [
+    "7950X",
+    "60 GiB",
+    "48 GiB",
+    "OwnerTokenIndex",
+    "zstd",
+    "0.37 ms",
+    "FeeOracle",
+    "BTAP v2",
+    "?early=1",
+    "bloodStateSubscribe",
+    "/v1/slot",
+    "text/plain",
+    "blood-edge/",
+    "0.005 ms",
+    "2.5 s",
+    "accountSubscribe",
+    "Prophet QUIC",
+  ]) {
+    assert.ok(docSrc.includes(token), `BloodRpcApi.tsx must document Wave A/B feature ${token}`);
+  }
+
+  const roadSrc = readFileSync(resolve(WEB_ROOT, "src/lib/road.ts"), "utf8");
+  for (const token of [
+    "60 GiB",
+    "OwnerTokenIndex",
+    "zstd",
+    "0.37 ms",
+    "BTAP v2",
+    "bloodStateSubscribe",
+    "blood-edge/",
+    "deploy/edge/",
+    "0.005 ms",
+    "Prophet QUIC",
+  ]) {
+    assert.ok(roadSrc.includes(token), `road.ts must document Wave A/B feature ${token}`);
+  }
 });
 
 // ---------------------------------------------------------------------------

@@ -670,7 +670,7 @@ test("normalizeSchedulePayload normalizes chacha20-manifest strict payload with 
 test("facts.ts, QuicWritePath.tsx, Limits.tsx, and road.ts lock Prophet QUIC manifest docs and preserve all Part IDs", () => {
   assert.equal(SCHEDULE_MAX, 256);
   assert.equal(SCHEDULE_POST_MAX, 65_536);
-  assert.equal(UPCOMING_MAX, 4);
+  assert.equal(UPCOMING_MAX, 6);
   assert.equal(SOCKET_DOOR_FORWARD, 7);
 
   const chapterSrc = readFileSync(

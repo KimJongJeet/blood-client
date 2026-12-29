@@ -67,12 +67,12 @@ export const STEPS: RoadStep[] = [
   },
   {
     name: "L3 NVMe State",
-    says: "Blood sBPF runtime + Rust/RocksDB HyperClockCache full-chain index (1.25B accounts, 771M tokens).",
+    says: "Blood sBPF runtime + Dual-CCD Ryzen 9 7950X 60 GiB DDR5 NVMe index (48 GiB HyperClockCache, 6 GiB HotAccountCache, 1M MintDecimals, OwnerTokenIndex).",
     done: true,
   },
   {
     name: "RPC + Geyser",
-    says: "Direct https://rpc.bloodclient.app Rust JSON-RPC 2.0 (0.01–0.04 ms hot reads), wss://rpc.bloodclient.app/ws (6 WS streams), and optional Anycast Edge.",
+    says: "Wave A live at https://rpc.bloodclient.app (0.01–0.04 ms hot, 0.37 ms 500-token whale, zstd, GET /v1/*, text/plain, BTAP v2 early WS, multiplexed bloodStateSubscribe) + Wave B blood-edge/ Push-Edge.",
     done: true,
   },
   {
@@ -101,26 +101,26 @@ export const ROADMAP_METRICS: readonly RoadmapMetric[] = [
   },
   {
     label: "Blood RPC Surface",
-    value: "30 HTTP · 6 WS",
-    sub: "0.01–0.04 ms hot reads, HTTP/3 & Anycast Edge",
+    value: "35 Rust · 7 WS",
+    sub: "0.01–0.04 ms AMS · 0.005 ms blood-edge POP",
     tone: "accent",
   },
   {
-    label: "Indexed Mainnet Accounts",
-    value: "1.25B+",
-    sub: "771M SPL tokens on HyperClockCache NVMe",
+    label: "DDR5 + NVMe State",
+    value: "60 GiB · 1.25B+",
+    sub: "48 GiB HyperClockCache + 6 GiB HotAccountCache",
     tone: "bone",
   },
   {
-    label: "Internal Read & Dry-Run Path",
-    value: "0 RPC",
-    sub: "Zero third-party RPC or Jupiter hops",
+    label: "500-Token Whale Warm",
+    value: "0.37 ms",
+    sub: "Zero-DOM streaming JSON + in-Rust zstd · 0 RPC",
     tone: "up",
   },
   {
     label: "Amsterdam Jito Relay Hop",
     value: "3.62 ms",
-    sub: "AMS→FRA H2 keep-alive & Blood Turbo dual-rail",
+    sub: "AMS→FRA H2 & regional blood-edge QUIC/Jito race",
     tone: "bone",
   },
 ];
@@ -221,11 +221,16 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "l3-nvme-state",
-        title: "Level 3 Full-Chain RocksDB NVMe Engine",
+        title: "Level 3 Full-Chain RocksDB NVMe & 60 GiB DDR5 Cache",
         status: "shipped",
         summary:
-          "Full-chain snapshot AppendVec ingestion paired with live verified-block mutation indexing 1.25B mainnet accounts, 771M SPL tokens, and 58M+ signatures under a bounded 2 GiB WAL cap, accelerated by RocksDB HyperClockCache and Rayon QD=16 batched_multi_get_cf_opt.",
-        specs: ["1.25B accounts", "771M SPL tokens", "HyperClockCache + Rayon QD=16", "2 GiB WAL cap"],
+          "Full-chain snapshot AppendVec ingestion paired with live verified-block mutation indexing 1.25B mainnet accounts, 771M SPL tokens, and 58M+ signatures on dual-CCD Ryzen 9 7950X isolation under a bounded 2 GiB WAL cap, accelerated by 60 GiB DDR5 RAM (48 GiB RocksDB HyperClockCache + 6 GiB 64-shard HotAccountCache + 1M MintDecimalsCache + OwnerTokenIndex), Rayon QD=16 batched_multi_get_cf_opt, and zero-DOM streaming JSON + in-Rust zstd (500-token whale warm in 0.37 ms).",
+        specs: [
+          "1.25B accounts · 771M SPL tokens",
+          "60 GiB DDR5 (48 GiB HyperClockCache + 6 GiB HotAccountCache)",
+          "1M MintDecimals + OwnerTokenIndex",
+          "Zero-DOM JSON + zstd (0.37 ms whale)",
+        ],
         subsystems: ["state/src/db.rs", "state/src/appendvec.rs", "state/src/snapshot.rs"],
         links: [
           { label: "Docs: SVM & State", href: "/docs/svm-state", kind: "docs" },
@@ -234,17 +239,17 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "blood-rpc-geyser",
-        title: "Ultra-Low-Latency Blood RPC 2.0, Geyser WS & Anycast Edge",
+        title: "Wave A Blood RPC 2.0, Multiplexed WS & BTAP v2 (Shipped)",
         status: "shipped",
         summary:
-          "Direct https://rpc.bloodclient.app Rust JSON-RPC 2.0 (state/src/rpc.rs) and wss://rpc.bloodclient.app/ws served from Amsterdam bare metal behind Caddy HTTP/3 QUIC (alpn=h3,h2, BBR + fq + initcwnd 32) with zero-spawn_blocking 64-shard HotAccountCache + MintDecimalsCache and 150 ms proactive SWR achieving 0.01–0.04 ms hot server compute, paired with an optional Cloudflare Anycast Edge Worker (edge/: L1 300 ms SWR + Singleflight, L2 immutable cache, 2.5 s post-write bypass, WS passthrough) for sub-20 ms global reads.",
+          "Live on Amsterdam bare-metal NVMe at https://rpc.bloodclient.app (state/src/rpc.rs) and wss://rpc.bloodclient.app/ws (state/src/ws.rs) behind Caddy HTTP/3 QUIC (alpn=h3,h2, BBR + fq + initcwnd 32): zero-hop in-process FeeOracle, shred-level BTAP v2 (?early=1 -> processed WS commitment), full-duplex multiplexed JSON-RPC + bloodStateSubscribe over one WebSocket (web/src/lib/blood-socket.ts), idempotent GET /v1/{slot,blockhash,fees,schedule,live,overview,tx/:sig,block/:slot} + GET /rpc?m=..., zero-preflight Content-Type: text/plain browser RPC, and optional edge/ Cloudflare Anycast Worker.",
         specs: [
-          "https://rpc.bloodclient.app HTTP/3 QUIC",
-          "0.01–0.04 ms 64-shard RAM + 150 ms SWR",
-          "edge/ Anycast Worker (<20 ms global reads)",
-          "wss://rpc.bloodclient.app/ws (6 WS streams)",
+          "0.01–0.04 ms hot · 0.37 ms 500-token whale",
+          "Zero-hop FeeOracle & BTAP v2 (?early=1)",
+          "Multiplexed WS RPC + bloodStateSubscribe",
+          "GET /v1/*, GET /rpc?m=... & text/plain",
         ],
-        subsystems: ["state/src/rpc.rs", "state/src/ws.rs", "edge/", "web/src/lib/blood-rpc.ts"],
+        subsystems: ["state/src/rpc.rs", "state/src/ws.rs", "web/src/lib/blood-socket.ts", "edge/"],
         links: [
           { label: "Docs: RPC API", href: "/docs/rpc-api", kind: "docs" },
           { label: "Live Blood RPC", href: "/rpc", kind: "live" },
@@ -368,13 +373,21 @@ export const ROADMAP_PHASES: readonly RoadmapPhase[] = [
       },
       {
         id: "multi-region-nvme-rpc",
-        title: "Multi-Region NVMe Origin Replicas & Self-Serve Developer RPC",
-        status: "next",
+        title: "Wave B Push-Edge, Regional Write-Relay & Multi-Region POPs",
+        status: "active",
         summary:
-          "Deploy US-East and Tokyo Level 3 NVMe origin replicas behind the edge/ Anycast Worker alongside Amsterdam, with scoped API keys, custom Geyser webhooks, full cold-slot archival history, and complete Metaplex/Token-2022 NFT DAS.",
-        specs: ["AMS · US-East · Tokyo NVMe origins", "Scoped keys & Geyser webhooks", "Cold archival + full NFT DAS"],
-        subsystems: ["state/ + edge/ + web/api/rpc"],
-        links: [{ label: "Current Blood RPC", href: "/rpc", kind: "live" }],
+          "Standalone Rust blood-edge/ Push-Edge and Regional Write-Relay (deploy/edge/ templates ready for multi-region POP deployment across US-East, Tokyo, Frankfurt, and Singapore): subscribes to Amsterdam's persistent bloodStateSubscribe + dynamic accountSubscribe stream for 0.005 ms local compute with zero single-user cache misses, enforces 2.5 s post-write read-your-writes consistency bypass, and races regional Jito Block Engines against Amsterdam Blood Prophet QUIC alongside optional edge/ Anycast routing and future multi-region NVMe replicas.",
+        specs: [
+          "blood-edge/ 0.005 ms regional compute",
+          "bloodStateSubscribe + dynamic accountSubscribe",
+          "2.5 s post-write read-your-writes bypass",
+          "Regional Jito vs AMS Blood Prophet QUIC race",
+        ],
+        subsystems: ["blood-edge/", "deploy/edge/", "state/src/ws.rs", "edge/"],
+        links: [
+          { label: "Docs: RPC API", href: "/docs/rpc-api", kind: "docs" },
+          { label: "Current Blood RPC", href: "/rpc", kind: "live" },
+        ],
       },
       {
         id: "autonomous-terminal-execution",

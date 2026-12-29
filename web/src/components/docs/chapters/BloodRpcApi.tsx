@@ -134,9 +134,10 @@ const subId = connection.onAccountChange(
 // Clean teardown sends accountUnsubscribe
 await connection.removeAccountChangeListener(subId);`;
 
-const QUICKSTART_CURL = `# Direct JSON-RPC 2.0 batch (up to 10 calls) to Amsterdam bare metal (or via optional Anycast Edge)
-curl -i -sS -X POST https://rpc.bloodclient.app \\
-  -H "Content-Type: application/json" \\
+const QUICKSTART_CURL = `# Zero-preflight browser-safe POST (Content-Type: text/plain) + in-Rust zstd batch to Amsterdam bare metal
+curl -i -sS --compressed -X POST https://rpc.bloodclient.app \\
+  -H "Content-Type: text/plain" \\
+  -H "Accept-Encoding: zstd, gzip" \\
   -d '[
     {
       "jsonrpc": "2.0",
@@ -158,11 +159,16 @@ curl -i -sS -X POST https://rpc.bloodclient.app \\
     }
   ]'
 
+# Idempotent HTTP/3 0-RTT GET reads (no preflight, cacheable):
+curl -sS https://rpc.bloodclient.app/v1/slot
+curl -sS https://rpc.bloodclient.app/v1/blockhash
+curl -sS "https://rpc.bloodclient.app/rpc?m=getSlot"
+
 # Inspect the returned proof headers:
-#   X-Blood-Source: mixed          (blood-node + blood-svm)
+#   X-Blood-Source: mixed          (blood-node + blood-svm + blood-state)
 #   X-Blood-Rpc-Calls: 0           (zero third-party upstream calls)
-#   X-Blood-Latency-Ms: 0.02       (0.01-0.04 ms hot server compute via 150 ms SWR + 64-shard RAM)
-#   X-Blood-Edge-Colo: FRA         (present when served via optional edge/ Cloudflare Anycast Worker)`;
+#   X-Blood-Latency-Ms: 0.02       (0.01-0.04 ms AMS hot compute; 0.37 ms 500-token whale; 0.005 ms on blood-edge/)
+#   X-Blood-Edge-Colo: FRA         (present when served via regional blood-edge/ POP or optional edge/ Worker)`;
 
 export async function BloodRpcApi() {
   return (
@@ -170,33 +176,40 @@ export async function BloodRpcApi() {
       <Part id="endpoints">
         <Figures
           items={[
-            ["30", "JSON-RPC 2.0 methods"],
-            ["6", "native Geyser WS streams"],
-            ["0.01–0.04 ms", "hot read server compute"],
-            ["0 RPC", "on local Blood hits"],
+            ["35", "native Rust RPC methods"],
+            ["7", "WS streams + unary RPC"],
+            ["0.01–0.04 ms", "AMS hot (0.37 ms whale)"],
+            ["0.005 ms", "blood-edge POP compute"],
           ]}
         />
 
         <P>
           Blood RPC exposes a drop-in Solana JSON-RPC 2.0, Metaplex/Helius DAS, Priority Fee Oracle, QUIC write-path,
-          and Jito Block Engine surface served directly from Amsterdam bare metal at{" "}
+          and Jito Block Engine surface served live from Amsterdam bare-metal NVMe at{" "}
           <C>https://rpc.bloodclient.app</C> and <C>wss://rpc.bloodclient.app/ws</C>. Direct DNS <C>A</C> +{" "}
-          <C>HTTPS</C> (<C>alpn=h3,h2</C>) records advertise HTTP/3 QUIC and HTTP/2 directly into Caddy TLS over a
-          Linux <C>BBR</C> + <C>fq</C> pacing + <C>initcwnd 32</C> transport stack, dispatching natively inside{" "}
-          <C>blood-state</C> (<C>state/src/rpc.rs</C> and <C>state/src/ws.rs</C>) with zero-
-          <C>spawn_blocking</C> 64-shard <C>HotAccountCache</C> + <C>MintDecimalsCache</C>, RocksDB{" "}
-          <C>HyperClockCache</C> + Rayon <C>QD=16</C> <C>batched_multi_get_cf_opt</C>, and a 150 ms proactive SWR
-          refresher achieving <C>0.01–0.04 ms</C> server compute on hot reads. An optional Cloudflare Anycast Edge
-          Worker (<C>edge/</C>) fronts the Amsterdam origin for sub-20 ms global reads via L1 300 ms SWR +
-          Singleflight, L2 immutable cache, 2.5 s post-write consistency bypass, and transparent WebSocket passthrough.
-          Every response reports proof telemetry in <C>X-Blood-Source</C>, <C>X-Blood-Rpc-Calls</C>, and{" "}
-          <C>X-Blood-Latency-Ms</C> (plus <C>X-Blood-Edge-Cache</C>, <C>X-Blood-Edge-Colo</C>, and{" "}
-          <C>X-Blood-Origin-Ms</C> when routed via Anycast Edge); <C>https://bloodclient.app/api/rpc</C> (EU-pinned{" "}
-          <C>fra1</C>) remains live as a backward-compatible alias.
+          <C>HTTPS</C> (<C>alpn=h3,h2</C>) records advertise HTTP/3 QUIC and HTTP/2 into Caddy TLS over Linux{" "}
+          <C>BBR</C> + <C>fq</C> pacing + <C>initcwnd 32</C>, dispatching natively inside <C>blood-state</C> (
+          <C>state/src/rpc.rs</C> and <C>state/src/ws.rs</C>). <strong>Wave A (live in Amsterdam)</strong> pins
+          workloads across dual-CCD Ryzen 9 7950X isolation backed by a <C>60 GiB</C> DDR5 RAM hierarchy (
+          <C>48 GiB</C> RocksDB <C>HyperClockCache</C> + <C>6 GiB</C> 64-shard zero-<C>spawn_blocking</C>{" "}
+          <C>HotAccountCache</C> + <C>1M</C> <C>MintDecimalsCache</C> + <C>OwnerTokenIndex</C>), Rayon <C>QD=16</C>{" "}
+          <C>batched_multi_get_cf_opt</C>, zero-DOM streaming JSON with in-Rust <C>zstd</C> (serving a 500-token whale
+          warm in <C>0.37 ms</C>), a zero-hop in-process <C>FeeOracle</C>, shred-level <C>BTAP v2</C> (
+          <C>?early=1</C> &rarr; <C>processed</C> WS commitment), multiplexed full-duplex JSON-RPC +{" "}
+          <C>bloodStateSubscribe</C> over one WebSocket, idempotent <C>GET /v1/*</C> + <C>GET /rpc?m=...</C>, and
+          zero-preflight <C>Content-Type: text/plain</C> browser RPC. <strong>Wave B (<C>blood-edge/</C>)</strong> adds
+          a standalone Rust Push-Edge and Regional Write-Relay subscribing to Amsterdam&apos;s{" "}
+          <C>bloodStateSubscribe</C> + dynamic <C>accountSubscribe</C> stream for <C>0.005 ms</C> local compute with
+          zero single-user cache misses, a <C>2.5 s</C> post-write read-your-writes consistency bypass, and regional
+          Jito Block Engine vs Amsterdam Blood Prophet QUIC racing (complementing the optional <C>edge/</C> Cloudflare
+          Anycast Worker). Every response reports proof telemetry in <C>X-Blood-Source</C>, <C>X-Blood-Rpc-Calls</C>,
+          and <C>X-Blood-Latency-Ms</C> (plus <C>X-Blood-Edge-Cache</C>, <C>X-Blood-Edge-Colo</C>, and{" "}
+          <C>X-Blood-Origin-Ms</C> on edge POPs); <C>https://bloodclient.app/api/rpc</C> (EU-pinned <C>fra1</C>)
+          remains live as a backward-compatible alias.
         </P>
 
         <Table
-          label="Public Blood RPC, WebSocket, and SSE endpoints"
+          label="Public Blood RPC, REST, Push-Edge, WebSocket, and SSE endpoints"
           head={["Transport", "Endpoint", "Protocol & surface"]}
           named={[1, 2]}
           widths="148px 245px minmax(0,1fr)"
@@ -209,23 +222,49 @@ export async function BloodRpcApi() {
                 <span className="text-[14px]"><C>https://rpc.bloodclient.app</C></span>
               </>,
               <>
-                Primary single-hop Rust JSON-RPC 2.0 endpoint inside <C>blood-state</C> (<C>state/src/rpc.rs</C>)
-                behind Caddy TLS with direct <C>A</C> + <C>HTTPS</C> (<C>alpn=h3,h2</C>) HTTP/3 QUIC, <C>BBR</C> +{" "}
-                <C>fq</C> + <C>initcwnd 32</C>, zero-<C>spawn_blocking</C> 64-shard <C>HotAccountCache</C> +{" "}
-                <C>MintDecimalsCache</C>, RocksDB <C>HyperClockCache</C>, Rayon <C>QD=16</C>{" "}
-                <C>batched_multi_get_cf_opt</C>, and 150 ms proactive SWR (<C>0.01–0.04 ms</C> hot compute) across all
-                30 methods (single or batch 1..10), <C>GET /</C> manifest (<C>blood-client-0.0.23</C>), and browser
-                CORS.
+                Primary single-hop Rust JSON-RPC 2.0 endpoint inside <C>blood-state</C> (<C>state/src/rpc.rs</C>) on
+                dual-CCD Ryzen 9 7950X NVMe behind Caddy HTTP/3 QUIC (<C>alpn=h3,h2</C>, <C>BBR</C> + <C>fq</C> +{" "}
+                <C>initcwnd 32</C>). Runs <C>60 GiB</C> DDR5 cache (<C>48 GiB</C> <C>HyperClockCache</C> +{" "}
+                <C>6 GiB</C> 64-shard <C>HotAccountCache</C> + <C>1M</C> <C>MintDecimalsCache</C> +{" "}
+                <C>OwnerTokenIndex</C>), Rayon <C>QD=16</C> <C>batched_multi_get_cf_opt</C>, zero-DOM streaming JSON +
+                in-Rust <C>zstd</C> (<C>0.37 ms</C> 500-token whale warm; <C>0.01–0.04 ms</C> hot SWR), zero-preflight{" "}
+                <C>Content-Type: text/plain</C> browser POSTs, 35 native Rust methods (30 core parity, batch 1..10),
+                and <C>GET /</C> manifest (<C>blood-client-0.0.23</C>).
               </>,
             ],
             [
-              "Native Geyser WS",
+              "Idempotent HTTP GET",
+              <>
+                <span className="mr-1.5 text-[14px] text-white/60">GET</span>
+                <span className="text-[14px]"><C>/v1/*</C> &amp; <C>/rpc?m=...</C></span>
+              </>,
+              <>
+                Zero-preflight HTTP/3 0-RTT read endpoints on <C>https://rpc.bloodclient.app</C>:{" "}
+                <C>GET /v1/&#123;slot,blockhash,fees,schedule,live,overview,tx/:sig,block/:slot&#125;</C> plus
+                read-only <C>GET /rpc?m=&lt;method&gt;</C> (mutating writes return HTTP <C>405</C>). Eliminates
+                browser <C>OPTIONS</C> overhead and enables clean HTTP caching for immutable blocks and transactions.
+              </>,
+            ],
+            [
+              "Multiplexed Geyser WS",
               <span className="text-[14px]"><C>wss://rpc.bloodclient.app/ws</C></span>,
               <>
-                Direct RFC 6455 WebSocket stream from <C>blood-state</C> (<C>state/src/ws.rs</C>) behind Amsterdam
-                Caddy TLS (with zero-overhead upgrade passthrough when <C>edge/</C> Anycast Edge is active) supporting
-                all 6 Solana subscribe streams and their 6 unsubscribe counterparts (up to 16 calls per WS batch frame).
-                Legacy <C>wss://node.bloodclient.app/ws</C> remains supported as an alias.
+                Full-duplex RFC 6455 WebSocket in <C>state/src/ws.rs</C> multiplexing all 6 Solana Geyser streams,
+                unified <C>bloodStateSubscribe</C> pushes, shred-level <C>BTAP v2</C> (<C>?early=1</C> &rarr;{" "}
+                <C>processed</C> commitment), and concurrent unary JSON-RPC 2.0 requests (up to 16 in-flight calls and
+                16-item batch frames) over one persistent connection. Legacy <C>wss://node.bloodclient.app/ws</C>{" "}
+                remains supported as an alias.
+              </>,
+            ],
+            [
+              "Rust Push-Edge POP",
+              <span className="text-[14px]"><C>blood-edge/</C> (Wave B)</span>,
+              <>
+                Standalone Rust Push-Edge + Regional Write-Relay (<C>deploy/edge/</C> templates) subscribing to
+                Amsterdam&apos;s persistent <C>bloodStateSubscribe</C> + dynamic <C>accountSubscribe</C> stream to
+                serve regional reads in <C>0.005 ms</C> local compute with zero single-user cache misses, enforcing a{" "}
+                <C>2.5 s</C> post-write read-your-writes consistency bypass and racing regional Jito Block Engines
+                against Amsterdam Blood Prophet QUIC for global write landing.
               </>,
             ],
             [
@@ -246,7 +285,7 @@ export async function BloodRpcApi() {
               </>,
               <>
                 Backward-compatible apex-domain alias pinned to EU (<C>fra1</C>, <C>cdg1</C>, <C>lhr1</C>) serving the
-                same 30-method surface, <C>GET /api/rpc</C> capability manifest, and proof headers for existing
+                30-method core surface, <C>GET /api/rpc</C> capability manifest, and proof headers for existing
                 integrations.
               </>,
             ],
@@ -288,14 +327,14 @@ export async function BloodRpcApi() {
             [
               <span className="text-[15px]"><C>X-Blood-Latency-Ms</C></span>,
               <>Non-negative float (ms)</>,
-              "Server-side handler compute time in milliseconds measured inside Amsterdam state/src/rpc.rs — 0.01–0.04 ms on hot reads served from the 64-shard HotAccountCache / 150 ms SWR refresher and sub-millisecond on HyperClockCache + Rayon QD=16 NVMe lookups.",
+              "Server-side handler compute time in milliseconds — 0.01–0.04 ms on Amsterdam hot reads (64-shard HotAccountCache / 150 ms SWR), 0.37 ms on a 500-token whale warm query via OwnerTokenIndex + zero-DOM streaming JSON + zstd, and 0.005 ms on regional blood-edge/ push-cache hits.",
             ],
             [
               <span className="text-[15px]"><C>X-Blood-Edge-Cache</C></span>,
               <>
                 <C>HIT-L1</C>, <C>STALE-L1</C>, <C>HIT-L2</C>, <C>MISS</C>, <C>BYPASS</C>, <C>STALE-ON-ERROR</C>
               </>,
-              "Optional Anycast Edge (edge/) cache state. HIT-L1 and STALE-L1 serve from the 300 ms SWR + Singleflight RAM cache; HIT-L2 serves from city-local PoP cache; BYPASS triggers on writes, simulations, and during the 2.5 s post-write consistency window.",
+              "Regional edge cache state emitted by blood-edge/ Push-Edge or optional edge/ Worker. Push-Edge serves regional reads from live bloodStateSubscribe + dynamic accountSubscribe RAM with zero single-user misses; BYPASS triggers on writes, simulations, and during the 2.5 s post-write read-your-writes consistency window.",
             ],
             [
               <span className="text-[15px]"><C>X-Blood-Edge-Colo</C></span>,
@@ -331,9 +370,9 @@ export async function BloodRpcApi() {
 
         <div className="card grid grid-cols-1 divide-y divide-white/10 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
           {[
-            ["Transport · HTTP/3 + Edge", "A + HTTPS alpn=h3,h2, BBR/fq/initcwnd 32, optional edge/ Anycast"],
-            ["Hot Read · state/src/rpc.rs", "64-shard HotAccountCache + MintDecimalsCache, 150 ms SWR, 0.01–0.04 ms"],
-            ["NVMe & Write · L3 + Turbo", "HyperClockCache + Rayon QD=16, AMS→FRA Jito H2, Turbo select! QUIC"],
+            ["Wave A · 60 GiB DDR5", "Dual-CCD 7950X: 48 GiB HyperClockCache + 6 GiB HotAccountCache + 1M MintDecimals + OwnerTokenIndex"],
+            ["Wave A · Wire & Streams", "Zero-DOM JSON + zstd (0.37 ms whale), GET /v1/*, text/plain, BTAP v2 early WS, multiplexed RPC"],
+            ["Wave B · blood-edge/", "0.005 ms Push-Edge (bloodStateSubscribe + accountSubscribe), 2.5 s bypass, regional Jito vs AMS QUIC"],
             ["Proof Headers", "X-Blood-Rpc-Calls: 0 · X-Blood-Latency-Ms · X-Blood-Edge-Colo"],
           ].map(([tier, detail], i) => (
             <div key={tier} className="min-w-0 px-4 py-3.5">
@@ -360,16 +399,19 @@ export async function BloodRpcApi() {
 
       <Part id="methods">
         <P>
-          All 30 methods in <C>BLOOD_RPC_METHODS</C> are served natively in Rust by <C>blood-state</C> (
-          <C>state/src/rpc.rs</C>) on <C>https://rpc.bloodclient.app</C>, with full parity in{" "}
-          <C>web/src/lib/blood-rpc.ts</C> for the EU-pinned (<C>fra1</C>) <C>https://bloodclient.app/api/rpc</C>{" "}
-          backward-compatible alias. Hot read paths bypass Tokio <C>spawn_blocking</C> completely through a 64-shard{" "}
-          <C>HotAccountCache</C>, <C>MintDecimalsCache</C>, and 150 ms proactive SWR background refresher for chain
-          head, blockhash, and priority fee state (<C>0.01–0.04 ms</C> compute). Cold multi-account and token-index
-          reads fan out across Level 3 RocksDB NVMe backed by <C>HyperClockCache</C> and Rayon <C>QD=16</C>{" "}
-          <C>batched_multi_get_cf_opt</C>, before a bounded 2,000-entry (10 s TTL) hybrid LRU cache. Upstream RPC
-          fallback is reached only when a cold key, deep historical range, or upstream-only encoding cannot be
-          satisfied locally, and cold account reads dual-seed back into Blood SVM and Blood State NVMe automatically.
+          All 30 core methods in <C>BLOOD_RPC_METHODS</C> — plus 5 Wave A native Rust extensions (
+          <C>getTokenAccountBalance</C>, <C>getTokenSupply</C>, <C>sendJitoTransaction</C>, <C>blood_getSchedule</C>,{" "}
+          <C>blood_getLive</C>; 35 methods total) — are served natively in <C>blood-state</C> (<C>state/src/rpc.rs</C>)
+          on <C>https://rpc.bloodclient.app</C>, with core parity in <C>web/src/lib/blood-rpc.ts</C> for the EU-pinned (
+          <C>fra1</C>) <C>https://bloodclient.app/api/rpc</C> alias. Hot paths bypass Tokio <C>spawn_blocking</C>{" "}
+          through dual-CCD Ryzen 9 7950X isolation and <C>60 GiB</C> of DDR5 RAM (<C>48 GiB</C> RocksDB{" "}
+          <C>HyperClockCache</C>, <C>6 GiB</C> 64-shard <C>HotAccountCache</C>, <C>1M</C> <C>MintDecimalsCache</C>, and
+          in-RAM <C>OwnerTokenIndex</C>), streaming zero-DOM JSON with in-Rust <C>zstd</C> (<C>0.01–0.04 ms</C> hot
+          compute; <C>0.37 ms</C> for a 500-token whale warm lookup). Browser callers avoid CORS preflight via{" "}
+          <C>Content-Type: text/plain</C> POSTs, idempotent <C>GET /v1/*</C> / <C>GET /rpc?m=...</C>, or multiplexed
+          unary calls over <C>wss://rpc.bloodclient.app/ws</C>, while Wave B <C>blood-edge/</C> POPs serve regional
+          reads in <C>0.005 ms</C> from live push state. Cold reads fan out over Rayon <C>QD=16</C>{" "}
+          <C>batched_multi_get_cf_opt</C> before any upstream fallback, dual-seeding misses back into NVMe.
         </P>
 
         <GroupHeading>Chain &amp; Blockhash (7 methods)</GroupHeading>
@@ -453,9 +495,9 @@ export async function BloodRpcApi() {
             ],
             [
               <MethodName>getTokenAccountsByOwner</MethodName>,
-              "Blood State NVMe",
+              "OwnerTokenIndex → NVMe",
               "0 RPC (warm)",
-              <>Params: <C>[owner, &#123; mint &#125; | &#123; programId &#125;, config?]</C>. Full SPL + Token-2022 NVMe index (up to 500 accts) in <C>base64</C> or <C>jsonParsed</C>.</>,
+              <>Params: <C>[owner, &#123; mint &#125; | &#123; programId &#125;, config?]</C>. SPL + Token-2022 index (up to 500 accts) streamed via zero-DOM JSON + in-Rust <C>zstd</C> (500-token whale warm in <C>0.37 ms</C>).</>,
             ],
             [
               <MethodName>getSignaturesForAddress</MethodName>,
@@ -650,11 +692,13 @@ export async function BloodRpcApi() {
               and communicates over non-blocking HTTP/1.1 keep-alive. On the Jito rail, requests pin to Amsterdam
               &rarr; Frankfurt proximity endpoints over persistent HTTP/2 keep-alive. <strong>Blood Turbo</strong>{" "}
               automatically inspects wire transactions for Jito tip transfers and engages <C>tokio::select!</C>{" "}
-              first-ACK dual-rail racing across QUIC and Jito at <C>0 RPC</C>. Explicit Blood routing flags (all
-              stripped before any fallback): <C>bloodOnly: true</C> disables upstream failover; <C>jito: true</C>{" "}
-              forces QUIC + Jito dual-rail racing; <C>bundleOnly: true</C> routes strictly to Jito Block Engine and
-              never leaks wire bytes to QUIC or public RPC. When served via <C>edge/</C>, every write triggers a 2.5 s
-              post-write consistency bypass so subsequent reads observe fresh origin state immediately.
+              first-ACK dual-rail racing across QUIC and Jito at <C>0 RPC</C>. On Wave B <C>blood-edge/</C> POPs, the
+              regional Write-Relay races the nearest regional Jito Block Engine against Amsterdam Blood Prophet QUIC
+              and triggers a <C>2.5 s</C> post-write read-your-writes consistency bypass (matching <C>edge/</C>) so
+              subsequent reads observe fresh origin state immediately. Explicit Blood routing flags (all stripped
+              before any fallback): <C>bloodOnly: true</C> disables upstream failover; <C>jito: true</C> forces QUIC +
+              Jito dual-rail racing; <C>bundleOnly: true</C> routes strictly to Jito Block Engine and never leaks wire
+              bytes to QUIC or public RPC.
             </li>
             <li>
               <C>simulateTransaction</C>: Runs locally in Blood SVM&apos;s sBPF VM (with automatic 1-shot NVMe
@@ -740,9 +784,12 @@ export async function BloodRpcApi() {
         />
 
         <P>
-          The same oracle powers <C>getPriorityFeeEstimate</C>, <C>getRecentPrioritizationFees</C>,{" "}
-          <C>blood_getPriorityFees</C>, and the REST companion endpoint{" "}
-          <C>GET https://bloodclient.app/api/fees[?account=&lt;pubkey&gt;]</C> (EU-pinned <C>fra1</C>, 120 req/min).
+          Wave A also runs a zero-hop in-process <C>FeeOracle</C> directly inside <C>blood-state</C>, ingesting live
+          verified blocks alongside <C>svm/fees.blood</C> with zero localhost HTTP hops on hot reads. The oracle
+          powers <C>getPriorityFeeEstimate</C>, <C>getRecentPrioritizationFees</C>, <C>blood_getPriorityFees</C>,{" "}
+          <C>bloodStateSubscribe</C> WS pushes, idempotent <C>GET https://rpc.bloodclient.app/v1/fees</C>, and the
+          compat endpoint <C>GET https://bloodclient.app/api/fees[?account=&lt;pubkey&gt;]</C> (EU-pinned <C>fra1</C>,
+          120 req/min).
         </P>
 
         <Code code={FEE_ESTIMATE_REQ} file="POST https://rpc.bloodclient.app (request)" lang="json" />
@@ -751,18 +798,24 @@ export async function BloodRpcApi() {
 
       <Part id="websocket">
         <P>
-          <C>wss://rpc.bloodclient.app/ws</C> is a native Rust WebSocket server in <C>state/src/ws.rs</C> inside{" "}
-          <C>blood-state</C>, served behind Caddy TLS on Amsterdam bare metal alongside <C>state/src/rpc.rs</C> (with
-          zero-overhead WebSocket upgrade passthrough when <C>edge/</C> Anycast Edge is enabled; legacy{" "}
-          <C>wss://node.bloodclient.app/ws</C> remains active as an alias). It is backed by an O(1)-indexed{" "}
-          <C>SubscriptionHub</C> (<C>state/src/events.rs</C>) and the local RocksDB <C>StateDb</C>. Every block indexed
-          off the verified P2P shred stream fans out notifications directly in memory without polling RPC. Clients can
-          send single JSON-RPC 2.0 text frames or batch arrays of up to <C>16</C> requests per frame (max frame size{" "}
-          <C>64 KiB</C>; binary frames are rejected with <C>-32600</C>).
+          <C>wss://rpc.bloodclient.app/ws</C> is a full-duplex multiplexed Rust WebSocket server in{" "}
+          <C>state/src/ws.rs</C> inside <C>blood-state</C>, served behind Caddy TLS on Amsterdam bare metal (with
+          zero-overhead upgrade passthrough when <C>edge/</C> is active; legacy <C>wss://node.bloodclient.app/ws</C>{" "}
+          remains an alias). Backed by an O(1)-indexed <C>SubscriptionHub</C> (<C>state/src/events.rs</C>) and{" "}
+          <C>StateDb</C>, it combines all 6 standard Solana Geyser streams, Blood&apos;s unified{" "}
+          <C>bloodStateSubscribe</C> push stream, shred-level <C>BTAP v2</C> (<C>?early=1</C>) ingestion feeding{" "}
+          <C>processed</C> WS commitment before block completion, AND non-blocking unary JSON-RPC 2.0 dispatch for all
+          35 native methods (up to <C>16</C> concurrent in-flight calls per socket) over one persistent connection.
+          Browser clients share this socket via <C>web/src/lib/blood-socket.ts</C> (falling back cleanly to
+          zero-preflight <C>Content-Type: text/plain</C> POSTs when closed), while Wave B <C>blood-edge/</C> POPs hold
+          persistent <C>bloodStateSubscribe</C> + dynamic <C>accountSubscribe</C> streams to serve regional reads in{" "}
+          <C>0.005 ms</C> with zero single-user cache misses. Clients may send single JSON-RPC 2.0 text frames or batch
+          arrays of up to <C>16</C> requests per frame (max frame size <C>64 KiB</C>; binary frames return{" "}
+          <C>-32600</C>).
         </P>
 
         <Table
-          label="Native Geyser WebSocket subscriptions on wss://rpc.bloodclient.app/ws"
+          label="Native Geyser & Blood state WebSocket subscriptions on wss://rpc.bloodclient.app/ws"
           head={["Subscribe / Unsubscribe", "Notification", "Filters & params", "Encoding & behavior"]}
           named={[1, 2, 3]}
           widths="180px 180px minmax(0,1.1fr) minmax(0,1.25fr)"
@@ -849,6 +902,20 @@ export async function BloodRpcApi() {
                 <C>jsonParsed</C>. Emits <C>&#123; pubkey, account &#125;</C> when all filters match.
               </>,
             ],
+            [
+              <>
+                <MethodName>bloodStateSubscribe</MethodName>
+                <br />
+                <MethodName>bloodStateUnsubscribe</MethodName>
+              </>,
+              <MethodName>bloodStateNotification</MethodName>,
+              "Takes no parameters. Multiplexes cleanly with unary JSON-RPC on the same socket.",
+              <>
+                Pushes unified <C>slot</C>, <C>parent</C>, <C>blockhash</C>, <C>lastValidBlockHeight</C>, in-process{" "}
+                <C>FeeOracle</C> tiers, <C>live</C> node telemetry, and <C>schedule</C> snapshots directly into{" "}
+                <C>blood-socket.ts</C> RAM and regional <C>blood-edge/</C> POPs.
+              </>,
+            ],
           ]}
         />
 
@@ -872,9 +939,10 @@ export async function BloodRpcApi() {
         <P>
           Point any existing <C>@solana/web3.js</C> client at <C>https://rpc.bloodclient.app</C> with{" "}
           <C>wsEndpoint: &quot;wss://rpc.bloodclient.app/ws&quot;</C> for a zero-code-change migration to HTTP/3 QUIC
-          direct reads (with optional global Anycast Edge acceleration via <C>edge/</C>) and native Geyser WebSocket
-          streams (<C>https://bloodclient.app/api/rpc</C> remains live as an EU-pinned <C>fra1</C> backward-compatible
-          alias).
+          direct reads, zero-preflight <C>text/plain</C> browser POSTs, idempotent <C>GET /v1/*</C> endpoints, and
+          multiplexed Geyser + <C>bloodStateSubscribe</C> WebSocket streams (with Wave B <C>blood-edge/</C> regional
+          Push-Edge POPs and optional <C>edge/</C> Anycast acceleration; <C>https://bloodclient.app/api/rpc</C> stays
+          live as an EU-pinned <C>fra1</C> alias).
         </P>
 
         <Code code={QUICKSTART_TS} file="blood-connection.ts" lang="typescript" />
