@@ -12,6 +12,7 @@ import {
   BENCHMARK_CASES,
   BENCHMARK_WARMUP_METHOD,
   DIRECT_BLOOD_RPC_ENDPOINT,
+  executeRpcCall,
   FALLBACK_BLOOD_RPC_ENDPOINT,
   runRpcBenchmark,
 } from "../src/lib/rpc-benchmark.ts";
@@ -291,6 +292,142 @@ test("runRpcBenchmark does NOT silently fall back to /api/rpc for explicit custo
   }
 });
 
+test("executeRpcCall parses x-blood-edge-cache, x-blood-edge-colo, and x-blood-origin-ms when present and returns nulls when absent", async () => {
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // 1. Cloudflare Anycast Edge headers present (valid + fractional origin latency)
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 355_000_200 }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-blood-source": "blood-state",
+          "x-blood-rpc-calls": "0",
+          "x-blood-latency-ms": "0.02",
+          "x-blood-edge-cache": "HIT-L1",
+          "x-blood-edge-colo": "IST",
+          "x-blood-origin-ms": "14.376",
+        },
+      })) as typeof fetch;
+
+    const edgeHit = await executeRpcCall({
+      url: DIRECT_BLOOD_RPC_ENDPOINT,
+      method: "getSlot",
+      params: [{ commitment: "confirmed" }],
+      requestId: 1,
+      isBlood: true,
+    });
+
+    assert.equal(edgeHit.ok, true);
+    assert.equal(edgeHit.bloodSource, "blood-state");
+    assert.equal(edgeHit.bloodRpcCalls, 0);
+    assert.equal(edgeHit.serverLatencyMs, 0.02);
+    assert.equal(edgeHit.edgeCache, "HIT-L1");
+    assert.equal(edgeHit.edgeColo, "IST");
+    assert.equal(edgeHit.originLatencyMs, 14.38);
+
+    // 2. STALE-L1 / invalid negative origin ms gracefully normalizes originLatencyMs to null
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: 2, result: 355_000_201 }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-blood-source": "blood-node",
+          "x-blood-rpc-calls": "0",
+          "x-blood-latency-ms": "0.03",
+          "x-blood-edge-cache": "  STALE-L1  ",
+          "x-blood-edge-colo": " FRA ",
+          "x-blood-origin-ms": "-1.5",
+        },
+      })) as typeof fetch;
+
+    const edgeStale = await executeRpcCall({
+      url: DIRECT_BLOOD_RPC_ENDPOINT,
+      method: "getSlot",
+      params: [{ commitment: "confirmed" }],
+      requestId: 2,
+      isBlood: true,
+    });
+
+    assert.equal(edgeStale.ok, true);
+    assert.equal(edgeStale.edgeCache, "STALE-L1");
+    assert.equal(edgeStale.edgeColo, "FRA");
+    assert.equal(edgeStale.originLatencyMs, null);
+
+    // 3. Direct Amsterdam mode (edge headers absent)
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: 3, result: 355_000_202 }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-blood-source": "blood-state",
+          "x-blood-rpc-calls": "0",
+          "x-blood-latency-ms": "0.02",
+        },
+      })) as typeof fetch;
+
+    const directHit = await executeRpcCall({
+      url: DIRECT_BLOOD_RPC_ENDPOINT,
+      method: "getSlot",
+      params: [{ commitment: "confirmed" }],
+      requestId: 3,
+      isBlood: true,
+    });
+
+    assert.equal(directHit.ok, true);
+    assert.equal(directHit.serverLatencyMs, 0.02);
+    assert.equal(directHit.edgeCache, null);
+    assert.equal(directHit.edgeColo, null);
+    assert.equal(directHit.originLatencyMs, null);
+
+    // 4. Competitor call (isBlood: false) ignores Blood/Edge headers
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: 4, result: 355_000_203 }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-blood-edge-cache": "HIT-L1",
+          "x-blood-edge-colo": "EWR",
+          "x-blood-origin-ms": "9.5",
+        },
+      })) as typeof fetch;
+
+    const competitorHit = await executeRpcCall({
+      url: "https://rpc.example.com/v1",
+      method: "getSlot",
+      params: [{ commitment: "confirmed" }],
+      requestId: 4,
+      isBlood: false,
+    });
+
+    assert.equal(competitorHit.ok, true);
+    assert.equal(competitorHit.edgeCache, undefined);
+    assert.equal(competitorHit.edgeColo, undefined);
+    assert.equal(competitorHit.originLatencyMs, undefined);
+
+    // 5. Network failure on Blood returns null defaults for edge telemetry fields
+    globalThis.fetch = (async () => {
+      throw new TypeError("Failed to fetch");
+    }) as typeof fetch;
+
+    const failedBlood = await executeRpcCall({
+      url: DIRECT_BLOOD_RPC_ENDPOINT,
+      method: "getSlot",
+      params: [{ commitment: "confirmed" }],
+      requestId: 5,
+      isBlood: true,
+    });
+
+    assert.equal(failedBlood.ok, false);
+    assert.equal(failedBlood.edgeCache, null);
+    assert.equal(failedBlood.edgeColo, null);
+    assert.equal(failedBlood.originLatencyMs, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 2. RpcWorkbench & RpcBenchmark Direct Endpoint Wiring
 // ---------------------------------------------------------------------------
@@ -373,14 +510,26 @@ test("BloodRpcApi.tsx preserves all Part IDs and documents direct Amsterdam Rust
   for (const token of [
     "https://rpc.bloodclient.app",
     "wss://rpc.bloodclient.app",
+    "wss://rpc.bloodclient.app/ws",
     "state/src/rpc.rs",
     "state/src/ws.rs",
     "Caddy",
     "HTTP/3",
     "HTTP/2",
+    "alpn=h3,h2",
+    "HyperClockCache",
+    "HotAccountCache",
+    "MintDecimalsCache",
+    "batched_multi_get_cf_opt",
+    "tpu_forwards_quic",
+    "Tap.confirm_from_lane",
     "Amsterdam",
     "X-Blood-Rpc-Calls",
     "X-Blood-Latency-Ms",
+    "X-Blood-Edge-Cache",
+    "X-Blood-Edge-Colo",
+    "X-Blood-Origin-Ms",
+    "edge/",
     "https://bloodclient.app/api/rpc",
     "fra1",
   ]) {
@@ -398,9 +547,17 @@ test("BloodRpcApi.tsx preserves all Part IDs and documents direct Amsterdam Rust
     "T..T+3 QUIC pre-warming",
     "state/src/schedule.rs",
     "state/src/manifest.rs",
+    "HotAccountCache",
+    "HyperClockCache",
+    "edge/",
   ]) {
     assert.ok(roadSrc.includes(token), `road.ts must preserve/document ${token}`);
   }
+
+  const releaseSrc = readFileSync(resolve(WEB_ROOT, "..", "scripts/release.mjs"), "utf8");
+  assert.ok(releaseSrc.includes('copy(join(ROOT, "edge"), "edge")'), "release.mjs must mirror edge/");
+  assert.ok(releaseSrc.includes("\\.wrangler"), "release.mjs must exclude .wrangler");
+  assert.ok(releaseSrc.includes("\\.dev\\.vars"), "release.mjs must exclude .dev.vars");
 });
 
 // ---------------------------------------------------------------------------

@@ -4220,20 +4220,19 @@ async fn post_node_ok_with(
     }
 }
 
+const CORS_ALLOW_HEADERS: &str =
+    "Content-Type, Authorization, solana-client, x-blood-bypass-cache, x-blood-after-write";
+const CORS_EXPOSE_HEADERS: &str =
+    "X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms, X-Blood-Edge-Cache, X-Blood-Edge-Colo, X-Blood-Origin-Ms, X-Blood-Edge-Ms, X-Blood-Write-Ts";
+
 /// CORS preflight handler for cross-origin Solana JSON-RPC 2.0 callers.
 pub async fn handle_rpc_options() -> Response {
     Response::builder()
         .status(StatusCode::NO_CONTENT)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "POST, GET, OPTIONS")
-        .header(
-            header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "Content-Type, solana-client",
-        )
-        .header(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            "X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms",
-        )
+        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, CORS_ALLOW_HEADERS)
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, CORS_EXPOSE_HEADERS)
         .header(header::ACCESS_CONTROL_MAX_AGE, "86400")
         .header(HeaderName::from_static("x-blood-source"), "blood-state")
         .header(HeaderName::from_static("x-blood-rpc-calls"), "0")
@@ -4484,11 +4483,11 @@ fn build_json_response(
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("Content-Type, solana-client"),
+        HeaderValue::from_static(CORS_ALLOW_HEADERS),
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("X-Blood-Source, X-Blood-Rpc-Calls, X-Blood-Latency-Ms"),
+        HeaderValue::from_static(CORS_EXPOSE_HEADERS),
     );
     headers.insert(
         HeaderName::from_static("x-blood-source"),
@@ -6820,12 +6819,41 @@ mod tests {
             opt_resp.headers().get("access-control-max-age").unwrap(),
             "86400"
         );
+        let opt_allow_headers = opt_resp
+            .headers()
+            .get("access-control-allow-headers")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(opt_allow_headers.contains("x-blood-bypass-cache"));
+        assert!(opt_allow_headers.contains("x-blood-after-write"));
+        let opt_expose_headers = opt_resp
+            .headers()
+            .get("access-control-expose-headers")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(opt_expose_headers.contains("X-Blood-Edge-Cache"));
+        assert!(opt_expose_headers.contains("X-Blood-Write-Ts"));
         assert_eq!(opt_resp.headers().get("x-blood-rpc-calls").unwrap(), "0");
 
         let get_resp = engine.handle_get().await;
         let (status, headers, body) = read_response_json(get_resp).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers.get("cache-control").unwrap(), "public, max-age=60");
+        let get_allow_headers = headers
+            .get("access-control-allow-headers")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(get_allow_headers.contains("x-blood-bypass-cache"));
+        assert!(get_allow_headers.contains("x-blood-after-write"));
+        let get_expose_headers = headers
+            .get("access-control-expose-headers")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(get_expose_headers.contains("X-Blood-Edge-Colo"));
         assert_eq!(headers.get("x-blood-rpc-calls").unwrap(), "0");
         assert_eq!(body["ok"], true);
         assert_eq!(body["service"], "blood-rpc");

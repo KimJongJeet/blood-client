@@ -195,6 +195,14 @@ export function RpcBenchmark() {
     return peak;
   }, [partialRows]);
 
+  const detectedEdgeColo = useMemo(() => {
+    for (const partial of Object.values(partialRows)) {
+      const colo = partial.blood?.edgeColo?.trim();
+      if (colo) return colo;
+    }
+    return null;
+  }, [partialRows]);
+
   const totalCases = BENCHMARK_CASES.length;
   const hasRows = rows.length > 0;
   const hasAnyResult = Object.keys(partialRows).length > 0;
@@ -574,7 +582,9 @@ export function RpcBenchmark() {
             <dt className="truncate text-[11.5px] font-medium text-white/60">
               {summary.sharedCount > 0 && summary.sharedCount < summary.bloodOkCount
                 ? `Blood RPC Avg · ${summary.sharedCount} Shared`
-                : "Blood RPC Avg · Direct"}
+                : detectedEdgeColo
+                  ? `Blood RPC Avg · ${detectedEdgeColo} Edge`
+                  : "Blood RPC Avg · Direct"}
             </dt>
             <dd
               title={
@@ -714,6 +724,35 @@ export function RpcBenchmark() {
             bloodSide?.serverLatencyMs !== null && bloodSide?.serverLatencyMs !== undefined
               ? `${formatServerMs(bloodSide.serverLatencyMs)} ms srv`
               : null;
+          const bloodEdgeColo = bloodSide?.edgeColo?.trim() || null;
+          const bloodEdgeCache = bloodSide?.edgeCache?.trim() || null;
+          const bloodOriginText =
+            bloodSide?.originLatencyMs !== null && bloodSide?.originLatencyMs !== undefined
+              ? `${formatServerMs(bloodSide.originLatencyMs)} ms origin`
+              : null;
+          const bloodTitle = bloodSide
+            ? [
+                `Browser RTT: ${bloodSide.ms} ms`,
+                bloodEdgeColo
+                  ? bloodEdgeCache
+                    ? `Edge: ${bloodEdgeColo} (${bloodEdgeCache})`
+                    : `Edge: ${bloodEdgeColo}`
+                  : null,
+                bloodOriginText ? `Origin RTT: ${bloodOriginText}` : null,
+                bloodSrvText ? `Server execution: ${bloodSrvText}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : "";
+          const mobileBloodMeta = bloodSide
+            ? [
+                bloodEdgeColo ? `${bloodEdgeColo} edge` : null,
+                bloodSrvText,
+                bloodSide.bloodSource ?? "blood-rpc",
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : "";
           const compError =
             compSide && !compSide.ok ? formatCompetitorError(compSide) : null;
 
@@ -765,17 +804,18 @@ export function RpcBenchmark() {
                 ) : bloodSide.ok ? (
                   <div>
                     <div
-                      title={
-                        bloodSrvText
-                          ? `Browser RTT: ${bloodSide.ms} ms · Server execution: ${bloodSrvText}`
-                          : `Browser RTT: ${bloodSide.ms} ms`
-                      }
+                      title={bloodTitle}
                       className="flex min-w-0 items-baseline justify-between gap-2 font-mono tabular-nums"
                     >
                       <span className="flex min-w-0 items-baseline gap-1.5">
                         <span className="shrink-0 text-[12.5px] font-bold text-bone">
                           {bloodSide.ms} ms
                         </span>
+                        {bloodEdgeColo && (
+                          <span className="shrink-0 text-[10.5px] text-white/60">
+                            · {bloodEdgeColo} edge
+                          </span>
+                        )}
                         {bloodSrvText && (
                           <span className="shrink-0 text-[10.5px] text-white/50">
                             · {bloodSrvText}
@@ -906,11 +946,7 @@ export function RpcBenchmark() {
                           />
                         </div>
                         <div className="mt-1 flex items-baseline justify-between gap-1 font-mono text-[10.5px]">
-                          <span className="truncate text-white/50">
-                            {bloodSrvText
-                              ? `${bloodSrvText} · ${bloodSide.bloodSource ?? "blood-rpc"}`
-                              : (bloodSide.bloodSource ?? "blood-rpc")}
-                          </span>
+                          <span className="truncate text-white/50">{mobileBloodMeta}</span>
                           {bloodRpcCalls !== null && (
                             <span
                               className={`shrink-0 font-semibold ${
@@ -981,13 +1017,27 @@ export function RpcBenchmark() {
         Both endpoints receive one untimed{" "}
         <span className="font-mono text-white/75">getHealth</span> keep-alive warm-up ping, then
         each method fires simultaneously from your browser to{" "}
-        <span className="font-mono text-white/75">{BLOOD_DIRECT_HOST}</span> (direct single-hop
-        Amsterdam bare metal) and the selected target. Summary averages compare only shared calls
-        where both endpoints succeed;{" "}
+        <span className="font-mono text-white/75">{BLOOD_DIRECT_HOST}</span>
+        {detectedEdgeColo
+          ? ` (${detectedEdgeColo} Anycast Edge → Amsterdam origin)`
+          : " (direct single-hop Amsterdam bare metal)"}{" "}
+        and the selected target. Summary averages compare only shared calls where both endpoints
+        succeed;{" "}
         <span className="font-mono text-white/75">X-Blood-Source</span>,{" "}
-        <span className="font-mono text-white/75">X-Blood-Rpc-Calls</span>, and{" "}
-        <span className="font-mono text-white/75">X-Blood-Latency-Ms</span> are read live from
-        response headers.
+        <span className="font-mono text-white/75">X-Blood-Rpc-Calls</span>,
+        {detectedEdgeColo ? (
+          <>
+            {" "}
+            <span className="font-mono text-white/75">X-Blood-Latency-Ms</span>, and{" "}
+            <span className="font-mono text-white/75">X-Blood-Edge-Colo</span>
+          </>
+        ) : (
+          <>
+            {" "}
+            and <span className="font-mono text-white/75">X-Blood-Latency-Ms</span>
+          </>
+        )}{" "}
+        are read live from response headers.
       </div>
       </ExplorerSection>
     </div>

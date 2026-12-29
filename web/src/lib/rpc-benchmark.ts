@@ -25,6 +25,9 @@ export interface BenchmarkSideResult {
   bloodSource?: string | null;
   bloodRpcCalls?: number | null;
   serverLatencyMs?: number | null;
+  edgeCache?: string | null;
+  edgeColo?: string | null;
+  originLatencyMs?: number | null;
   summary?: string | null;
 }
 
@@ -436,8 +439,10 @@ export function formatBenchmarkProof(
           ? Math.max(0, Math.round(row.blood.bloodRpcCalls))
           : 0;
       const bloodSource = row.blood.bloodSource?.trim() || "blood-rpc";
+      const safeEdgeColo = row.blood.edgeColo ? sanitizeText(row.blood.edgeColo, 16) : "";
+      const edgePart = safeEdgeColo ? `, ${safeEdgeColo} edge` : "";
       const bloodText = row.blood.ok
-        ? `${Math.round(row.blood.ms)}ms (${bloodSource}, ${bloodRpcCount} RPC)`
+        ? `${Math.round(row.blood.ms)}ms (${bloodSource}${edgePart}, ${bloodRpcCount} RPC)`
         : `${sanitizeText(row.blood.error || "Failed", 60)} (${Math.round(row.blood.ms)}ms)`;
 
       const compText = row.competitor.ok
@@ -714,7 +719,7 @@ function createMergedAbortController(
   };
 }
 
-async function executeRpcCall(opts: {
+export async function executeRpcCall(opts: {
   url: string;
   method: string;
   params: unknown[];
@@ -727,7 +732,14 @@ async function executeRpcCall(opts: {
   const merged = createMergedAbortController(opts.timeoutMs ?? CALL_TIMEOUT_MS, opts.outerSignal);
 
   const bloodDefaults = opts.isBlood
-    ? { bloodSource: null, bloodRpcCalls: null, serverLatencyMs: null }
+    ? {
+        bloodSource: null,
+        bloodRpcCalls: null,
+        serverLatencyMs: null,
+        edgeCache: null,
+        edgeColo: null,
+        originLatencyMs: null,
+      }
     : {};
 
   try {
@@ -751,6 +763,9 @@ async function executeRpcCall(opts: {
           bloodSource: parseHeaderString(res.headers, "x-blood-source"),
           bloodRpcCalls: parseHeaderInt(res.headers, "x-blood-rpc-calls"),
           serverLatencyMs: parseHeaderFloat(res.headers, "x-blood-latency-ms"),
+          edgeCache: parseHeaderString(res.headers, "x-blood-edge-cache"),
+          edgeColo: parseHeaderString(res.headers, "x-blood-edge-colo"),
+          originLatencyMs: parseHeaderFloat(res.headers, "x-blood-origin-ms"),
         }
       : {};
 
