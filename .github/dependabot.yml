@@ -1,0 +1,30 @@
+# Small steps only: minor and patch updates of the two npm projects, one pull request a week for each.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    groups:
+      web:
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Security updates do not read `update-types`, only `versions`: without this one they jump from 1 to 3,
+      # a rewrite on top of @solana/kit that the site and the AMM have not been moved to.
+      - dependency-name: "@solana/web3.js"
+        versions: [">=2"]
+
+  - package-ecosystem: npm
+    directory: /amm
+    schedule:
+      interval: weekly
+    groups:
+      amm:
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@solana/web3.js"
+        versions: [">=2"]
