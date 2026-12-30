@@ -201,6 +201,9 @@ export interface ExplorerOverviewData {
   svmTrades: number | null;
   svmFunders: number | null;
   svmMeanUs: number | null;
+  /** Every account there is on Solana, and how many of them hold a token: our state server has them all. */
+  accounts: number | null;
+  tokenAccounts: number | null;
   blocks: ExplorerBlockRow[];
   txs: ExplorerTxSummary[];
   fundings: ExplorerFundingEdge[];
@@ -1273,7 +1276,7 @@ function parseFundingEdge(entry: unknown, defaultFunder?: string): ExplorerFundi
 }
 
 /**
- * Parses and merges Blood SVM `/market/explorer/overview`, `/live`, `/market/state`, and optional
+ * Parses and merges Blood SVM `/market/explorer/overview`, `/live`, `/market/state`, `/state/health`, and optional
  * Prophet schedule / `getSlotLeaders` sources into the Explorer overview snapshot at 0 external RPC.
  */
 export function parseSvmOverview(
@@ -1281,8 +1284,10 @@ export function parseSvmOverview(
   liveJson: unknown,
   stateJson: unknown,
   leaderSources?: ExplorerLeaderSources,
+  healthJson?: unknown,
 ): ExplorerOverviewData {
   const svm = record(svmJson);
+  const health = record(healthJson);
   const liveRoot = record(liveJson);
   const liveNested = record(liveRoot.live);
   const live = Object.keys(liveNested).length > 0 ? { ...liveNested, ...liveRoot } : liveRoot;
@@ -1370,6 +1375,9 @@ export function parseSvmOverview(
     svmTrades: nonNegIntOrNull(state.trades ?? svm.trades ?? svm.svmTrades),
     svmFunders: nonNegIntOrNull(state.funders ?? svm.funders ?? svm.svmFunders),
     svmMeanUs: nonNegIntOrNull(state.mean_us ?? state.meanUs ?? svm.mean_us ?? svm.meanUs ?? svm.svmMeanUs),
+    // Before the server has read its first snapshot it says 0, and that is not a number of accounts.
+    accounts: positiveInt(health.accountsCount),
+    tokenAccounts: positiveInt(health.ownerTokensCount),
     blocks,
     txs,
     fundings,

@@ -194,7 +194,7 @@ export function ExplorerMetricStrip({
             : count === 5
               ? "grid-cols-2 lg:grid-cols-5"
               : count === 6
-                ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6"
+                ? "grid-cols-2 sm:grid-cols-3 xl:grid-cols-6"
                 : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-4";
 
   const anySub = items.some((item) => item.sub !== undefined && item.sub !== null && item.sub !== "");

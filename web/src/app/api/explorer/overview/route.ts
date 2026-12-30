@@ -33,11 +33,12 @@ export async function GET(request: Request) {
     return refuse("Too much at once. Wait a minute.", 429);
   }
 
-  const [svmText, stateText, liveText, scheduleText] = await Promise.all([
+  const [svmText, stateText, liveText, scheduleText, healthText] = await Promise.all([
     readMarket("/market/explorer/overview", 2),
     readMarket("/market/state", 2),
     readNode("/live", 1),
     readState("/state/v1/schedule", 5),
+    readState("/state/health", 10),
   ]);
 
   // If the node's `/live` or the state server's schedule missed, the other one of the two has them as well.
@@ -55,9 +56,7 @@ export async function GET(request: Request) {
     return refuse("The newest blocks cannot be read right now.", 502);
   }
 
-  const payload = parseSvmOverview(svmJson, liveJson, stateJson, {
-    schedule: scheduleJson,
-  });
+  const payload = parseSvmOverview(svmJson, liveJson, stateJson, { schedule: scheduleJson }, parseJson(healthText));
 
   // Fill any remaining missing leaders (e.g. slots older than `/live`'s 32-slot ring) via local Prophet `getSlotLeaders`.
   const missingSlots = payload.blocks.filter((b) => !b.leader).map((b) => b.slot);

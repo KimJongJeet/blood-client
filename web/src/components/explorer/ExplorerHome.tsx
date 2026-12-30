@@ -129,7 +129,7 @@ function useExplorerOverview(intervalMs = POLL_MS): {
 }
 
 /**
- * Blood Explorer home dashboard: universal search, live 5-cell node/SVM telemetry strip,
+ * Blood Explorer home dashboard: universal search, live 6-cell node/SVM telemetry strip,
  * latest verified blocks feed, and tabbed live swaps/spoofs + SOL fundings stream.
  */
 export function ExplorerHome() {
@@ -151,6 +151,11 @@ export function ExplorerHome() {
         label: "Slot",
         value: data && data.slot > 0 ? count(data.slot) : "…",
         sub: solSub,
+      },
+      {
+        label: "Solana Accounts",
+        value: data ? known(data.accounts) : "…",
+        sub: data?.tokenAccounts ? `${count(data.tokenAccounts)} hold tokens` : "All of them, on our server",
       },
       {
         label: "Verified Blocks",

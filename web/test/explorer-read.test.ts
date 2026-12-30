@@ -227,6 +227,11 @@ test("parseSvmOverview merges Blood SVM overview, /live leader badges, and /mark
   assert.equal(out.fundings[2].funderKind, "mixer");
 
   // Clean boot fallback when SVM overview is temporarily null
+  assert.deepEqual([out.accounts, out.tokenAccounts], [null, null]);
+  const counted = parseSvmOverview(svmOverview, live, state, undefined, { accountsCount: 1_253_749_312, ownerTokensCount: 771_888_804 });
+  assert.deepEqual([counted.accounts, counted.tokenAccounts], [1_253_749_312, 771_888_804]);
+  assert.equal(parseSvmOverview(svmOverview, live, state, undefined, { accountsCount: 0 }).accounts, null);
+
   const liveOnly = parseSvmOverview(null, live, state);
   assert.equal(liveOnly.blocks.length, 3);
   assert.equal(liveOnly.slot, 330_000_011);
