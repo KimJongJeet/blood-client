@@ -94,12 +94,17 @@ test "bare-metal Store holds multi-MiB accounts inline for RPC while batch respo
     l_std.bank.store.put_at(big, Account { owner: THIRD_LOADER, lamports: 50_000_000, data: payload_1m.clone(), executable: true }, 799_990)
     l_bm.bank.store.put_at(big, Account { owner: THIRD_LOADER, lamports: 50_000_000, data: move payload_1m, executable: true }, 799_990)
 
+    l_std.bank.bank_hash_verified = true
+    l_std.bank.tracker.bank_hash_verified = true
+    l_bm.bank.bank_hash_verified = true
+    l_bm.bank.tracker.bank_hash_verified = true
+
     // Standard mode truncates 1 MB (> 512 KiB); bare-metal serves full 1 MB inline (<= 4 MiB).
     let std_resp = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(paged(l_std, "/market/rpc/account/${big.text()}")))?
     assert std_resp.known && !std_resp.sure && std_resp.truncated && std_resp.account is .None
 
     let bm_resp = std.json.decode_bytes<RpcAccountResp>(std.bytes.of_str(paged(l_bm, "/market/rpc/account/${big.text()}")))?
-    assert bm_resp.known && bm_resp.sure && !bm_resp.truncated
+    assert bm_resp.known && bm_resp.sure && bm_resp.bankHashVerified && !bm_resp.truncated
     let .Some(body) = bm_resp.account else { assert false; return }
     assert body.space == 1_000_000 && body.executable
 
@@ -111,10 +116,10 @@ test "bare-metal Store holds multi-MiB accounts inline for RPC while batch respo
         keys_req.push_str(k.text())
         keys_req.push_byte('\n')
     }
-    let batch_bytes = page_rpc_accounts_batch(l_bm.bank.store, 800_000, keys_req.into_vec())
+    let batch_bytes = page_rpc_accounts_batch_verified(l_bm.bank.store, 800_000, keys_req.into_vec(), true)
     assert batch_bytes.len() < 12_500_000
     let batch = std.json.decode_bytes<RpcAccountsBatchResp>(batch_bytes)?
-    assert batch.accounts.len() == 4
+    assert batch.bankHashVerified && batch.accounts.len() == 4
     // First two (each ~4 MB base64 = ~8 MB) fit inside 12 MB; the 3rd/4th safely truncate instead of breaking pipe SAID_MAX!
     assert batch.accounts[0].sure && !batch.accounts[0].truncated
     assert batch.accounts[1].sure && !batch.accounts[1].truncated

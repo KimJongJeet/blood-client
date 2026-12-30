@@ -512,10 +512,12 @@ test "Multi-slot BankHash chain matches independent SIMD-0223 derivation and tra
     }
 
     // Verify exact streak & mismatch counters across [match, match, mismatch, match]:
-    assert b.tracker.verified_slots == 4
+    // STRICT FAIL-CLOSED: verified_slots counts ONLY genuine byte-for-byte matches (3, NOT 4!).
+    assert b.tracker.verified_slots == 3
     assert b.tracker.mismatches == 1
     assert b.tracker.matched_streak == 1
     assert b.tracker.last_match
+    assert b.is_bank_hash_verified()
 
     // Verify SysvarSlotHistory accurately tracked skipped slots 1003 & 1004!
     let .Some(hist) = b.store.account(SLOT_HISTORY) else { assert false; return }
@@ -899,8 +901,9 @@ test "Live serves /market/bankhash with all 14 JSON fields across idle, matched 
     assert v2.field("parentSlot")?.as_u64()? == 5001
     assert v2.field("footerBankHash")?.as_str()? == (Key { bytes: bad_footer }).text()
     assert v2.field("match")?.as_bool()? == false
+    assert v2.field("bankHashVerified")?.as_bool()? == false
     assert v2.field("matchedStreak")?.as_u64()? == 0
-    assert v2.field("verifiedSlots")?.as_u64()? == 2
+    assert v2.field("verifiedSlots")?.as_u64()? == 1
     assert v2.field("mismatches")?.as_u64()? == 1
 
     // 4. Run parallel Sealevel replay on l.bank and confirm `/market/bankhash` reflects parallelWaves and mode!
@@ -1038,4 +1041,218 @@ test "SealevelSchedule enforces barrier on unresolved ALT and matches bit-for-bi
     assert_lthash_exact(mut b1)
     assert_lthash_exact(mut b2)
     assert_lthash_exact(mut b8)
+}
+
+test "TDD-6: clerk.blood has zero external RPC URLs, enforces local blood-state only, and decodes /state/accounts" {
+    provide { std.sys.Host } {
+        let src_bytes = std.sys.Fs.read("clerk.blood")?
+        let src = Vec.into_str(move src_bytes) ?? ""
+        assert !src.contains("api.mainnet-beta.solana.com")
+        assert !src.contains("solana-rpc.publicnode.com")
+        assert !src.contains("helius")
+    }
+
+    // Strictly local loopback URLs accepted; all external / HTTPS / spoofed URLs rejected.
+    assert clerk_is_local_url("http://127.0.0.1:8090")
+    assert clerk_is_local_url("http://127.0.0.1:8090/state/accounts")
+    assert clerk_is_local_url("http://localhost:8090")
+    assert clerk_is_local_url("http://[::1]:8090")
+    assert !clerk_is_local_url("")
+    assert !clerk_is_local_url("https://api.mainnet-beta.solana.com")
+    assert !clerk_is_local_url("https://solana-rpc.publicnode.com")
+    assert !clerk_is_local_url("https://mainnet.helius-rpc.com/?api-key=secret")
+    assert !clerk_is_local_url("http://api.mainnet-beta.solana.com")
+    assert !clerk_is_local_url("http://127.0.0.1:8090@evil.com/")
+    assert !clerk_is_local_url("http://127.0.0.1.evil.com:8090")
+    assert !clerk_is_local_url("http://8.8.8.8:8090")
+
+    // URL resolution prefers local STATE_URL, refuses external STATE_URL / RPC_URL, and returns None when unconfigured.
+    assert clerk_resolve_url("", .Some("http://127.0.0.1:8090")) == .Some("http://127.0.0.1:8090")
+    assert clerk_resolve_url("https://api.mainnet-beta.solana.com", .Some("http://127.0.0.1:8090")) == .Some("http://127.0.0.1:8090")
+    assert clerk_resolve_url("http://127.0.0.1:8090", .Some("https://mainnet.helius-rpc.com")) is .None
+    assert clerk_resolve_url("https://api.mainnet-beta.solana.com", .None) is .None
+    assert clerk_resolve_url("", .None) is .None
+    assert clerk_resolve_url("http://127.0.0.1:8090", .None) == .Some("http://127.0.0.1:8090")
+
+    // Local blood-state POST /state/accounts decoder: accepts authoritative present + empty accounts, rejects unknown/stale/unsure.
+    let k1 = bh_key(12, 1)
+    let k2 = bh_key(12, 2)
+    let ask = Ask { keys: [k1, k2], least: 500 }
+    let good_state = "{\"slot\":555,\"accounts\":[{\"slot\":555,\"known\":true,\"sure\":true,\"stale\":false,\"account\":{\"lamports\":42000,\"owner\":\"${TOKEN.text()}\",\"executable\":false,\"space\":3,\"dataBase64\":\"AQID\"}},{\"slot\":555,\"known\":true,\"sure\":true,\"stale\":false,\"account\":null}]}"
+    let .Some(ans) = read_state_accounts_reply(std.bytes.of_str(good_state), ask) else { assert false; return }
+    assert ans.slot == 555 && ans.accounts.len() == 2 && ans.accounts[1] is .None
+    let .Some(a0) = ans.accounts[0].clone() else { assert false; return }
+    assert a0.owner == TOKEN && a0.lamports == 42_000 && std.bytes.eq(a0.data, [1u8, 2, 3])
+
+    // Unknown, stale, unsure, or slot < least from local blood-state MUST return .None (unavailable, never false empty!).
+    let unk_state = "{\"slot\":555,\"accounts\":[{\"slot\":555,\"known\":false,\"sure\":false,\"stale\":false,\"account\":null},{\"slot\":555,\"known\":true,\"sure\":true,\"stale\":false,\"account\":null}]}"
+    let stale_state = "{\"slot\":555,\"accounts\":[{\"slot\":555,\"known\":true,\"sure\":false,\"stale\":true,\"account\":null},{\"slot\":555,\"known\":true,\"sure\":true,\"stale\":false,\"account\":null}]}"
+    let old_state = "{\"slot\":499,\"accounts\":[{\"slot\":499,\"known\":true,\"sure\":true,\"stale\":false,\"account\":null},{\"slot\":499,\"known\":true,\"sure\":true,\"stale\":false,\"account\":null}]}"
+    assert read_state_accounts_reply(std.bytes.of_str(unk_state), ask) is .None
+    assert read_state_accounts_reply(std.bytes.of_str(stale_state), ask) is .None
+    assert read_state_accounts_reply(std.bytes.of_str(old_state), ask) is .None
+
+    // Live Clerk hired with an external URL refuses to call out and immediately replies unavailable (slot 0 / None).
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let clerk = hire_with("https://api.mainnet-beta.solana.com", 2)?
+        assert clerk.epoch_info() is .None
+        assert clerk.asks.send(Ask { keys: [k1], least: 0 }) is .Ok(_)
+        let .Ok(reply) = (try clerk.answers.recv()) else { clerk.dismiss(); assert false; return }
+        assert reply.slot == 0 && reply.accounts.is_empty()
+        clerk.dismiss()
+    }
+}
+
+test "TDD-5: full-replay mode executes every non-coin tx via Sealevel parallel waves and strictly fails closed on bank_hash divergence or Unknown tx" {
+    let w: Vec<Key> = []
+    for i in 0u8..8 { w.push(bh_key(11, i)) }
+    let fresh_acc = bh_key(11, 50)
+    let leader = bh_key(11, 99)
+    let unknown_payer = bh_key(11, 100)
+    let missing_alt = bh_key(11, 101)
+
+    let init_slot: u64 = 7000
+    let init_ts: i64 = 1_800_000_000
+    let init_ms: u64 = 1_800_000_000_000
+    let pbh0 = bh_hash(110, init_slot).bytes
+    let poh0 = bh_hash(111, init_slot)
+
+    // Build an independent reference consensus_bank to compute the exact canonical mainnet BlockFooterV1.bank_hash!
+    let ref_b = consensus_bank(init_slot, init_ts, w, 20 * BH_SOL)
+    ref_b.store.put(leader, Account { owner: SYSTEM, lamports: 5 * BH_SOL, data: [], executable: false })
+    let base_lt = ref_b.store.recompute_lthash()
+
+    // Seed identical snapshot into Live and enable full-replay mode (no pump/DEX coins at all!).
+    let l = calm_live()
+    l.bank.store = Store.new(std.crypto.SipKey.from_bytes([0x42; 16]))
+    l.bank.store.put(RENT, Account { owner: SYSVAR, lamports: BH_SOL, data: encode_rent(RentSysvar.mainnet()), executable: false })
+    l.bank.store.put(SCHEDULE, Account { owner: SYSVAR, lamports: BH_SOL, data: encode_epoch_schedule(EpochSchedule.mainnet()), executable: false })
+    l.bank.store.put(CLOCK, Account { owner: SYSVAR, lamports: BH_SOL, data: encode_clock(ClockSysvar { slot: init_slot, epoch_start_timestamp: init_ts, epoch: EpochSchedule.mainnet().get_epoch(init_slot), leader_schedule_epoch: EpochSchedule.mainnet().get_leader_schedule_epoch(init_slot), unix_timestamp: init_ts }), executable: false })
+    let hashes_b: Vec<u8> = Vec.zeroed_u8(48)
+    hashes_b.put_u64_le(0, 1)
+    l.bank.store.put(BLOCKHASHES, Account { owner: SYSVAR, lamports: BH_SOL, data: move hashes_b, executable: false })
+    l.bank.store.put(SLOT_HASHES, Account { owner: SYSVAR, lamports: BH_SOL, data: Vec.zeroed_u8(8), executable: false })
+    let sh_b = slot_history_empty()
+    let _ = slot_history_add(mut sh_b, init_slot)
+    l.bank.store.put(SLOT_HISTORY, Account { owner: SYSVAR, lamports: 913_326_000, data: move sh_b, executable: false })
+    for k in [RENT, SCHEDULE, CLOCK, BLOCKHASHES, SLOT_HASHES, SLOT_HISTORY] { l.bank.store.pin(k) }
+    for wk in w { l.bank.store.put(wk, Account { owner: SYSTEM, lamports: 20 * BH_SOL, data: [], executable: false }) }
+    l.bank.store.put(leader, Account { owner: SYSTEM, lamports: 5 * BH_SOL, data: [], executable: false })
+    l.bank.store.slot = init_slot
+    l.bank.store.read_sysvars()
+    let live_lt = l.bank.store.recompute_lthash()
+    assert live_lt == base_lt
+
+    l.before = poh0
+    l.last_made_ns = init_ms * 1_000_000
+    l.enable_full_replay(init_slot, pbh0, live_lt, .Simd0096 { leader })
+    assert l.full_replay && !l.is_bank_hash_verified()
+
+    // Slot 7001: 5 completely non-coin transactions (disjoint transfers + ComputeBudget priority fee + creating fresh_acc +
+    // spending from newly created fresh_acc in wave 1 + 1 genuine failing-after-fee tx!).
+    let poh1 = bh_hash(111, 7001)
+    let block1_txs: Vec<Vec<u8>> = [
+        draft(w[0], [bh_cu_limit(2000), bh_cu_price(10_000_000), sending(w[0], w[1], 2 * BH_SOL)], poh0),
+        draft(w[2], [sending(w[2], fresh_acc, 3 * BH_SOL)], poh0),
+        draft(w[4], [sending(w[4], w[5], 1 * BH_SOL)], poh0),
+        draft(w[6], [sending(w[6], w[7], 500 * BH_SOL)], poh0), // genuine runtime failure (fee still burned & credited!)
+        draft(fresh_acc, [sending(fresh_acc, w[3], 1 * BH_SOL)], poh0), // depends on tx 1 (wave 1)!
+    ]
+
+    // Run identical slot 7001 on reference consensus_bank to derive true mainnet BlockFooterV1.bank_hash.
+    ref_b.anchor_bank_hash(init_slot, pbh0, base_lt)
+    ref_b.enter_block_slot(7001, init_slot, init_ms * 1_000_000, (init_ms + 400) * 1_000_000, poh0)
+    for tx in block1_txs { let _ = ref_b.run(tx) }
+    let ref_fr1 = ref_b.freeze_slot_bank_hash(poh1, .Simd0096 { leader }, .None)
+
+    // Feed slot 7001 with true BlockFooterV1.bank_hash into Live (threaded Sealevel execution!).
+    let blk1 = make_pipe_block_frame(7001, init_slot, init_ms + 400, poh1, block1_txs, .Some(ref_fr1.computed_bank_hash))
+    provide { std.sys.Threads.Live } {
+        assert l.take_threaded(blk1) is .None
+    }
+
+    // EVERY tx executed (none skipped!), parallel waves >= 2, bank_hash matched byte-for-byte, verifiedSlots == 1!
+    assert l.is_bank_hash_verified()
+    assert l.bank.store.balance(fresh_acc) == 2 * BH_SOL - 5_000
+    assert l.bank.store.balance(w[3]) == 21 * BH_SOL
+    assert l.bank.store.balance(leader) == ref_b.store.balance(leader)
+    assert l.bank.tracker.verified_slots == 1 && l.bank.tracker.matched_streak == 1 && l.bank.tracker.mismatches == 0
+    assert l.bank.tracker.last_block_executed_txs == 5 && l.bank.tracker.last_block_unknown_txs == 0 && l.bank.tracker.last_block_failed_txs == 1
+    assert l.bank.tracker.parallel_waves == 2
+    assert l.pending_divergence_logs.is_empty()
+
+    // Account RPC now honestly emits sure:true AND bankHashVerified:true!
+    let .Some(acc1_f) = l.take(make_pipe_get_frame(1, "/market/rpc/account/${w[3].text()}")) else { assert false; return }
+    let .Some(acc1_b) = unpack_said_bytes(acc1_f) else { assert false; return }
+    let acc1_v = std.json.Cursor.new(acc1_b)
+    assert acc1_v.field("sure")?.as_bool()? == true
+    assert acc1_v.field("bankHashVerified")?.as_bool()? == true
+
+    // Slot 7002: DIVERGENCE CASE A — mismatched BlockFooterV1.bank_hash!
+    // MUST immediately flip bank_hash_verified=false, NOT increment verifiedSlots, and emit actionable divergence log!
+    let poh2 = bh_hash(111, 7002)
+    let tx2 = draft(w[0], [sending(w[0], w[1], BH_SOL)], poh1)
+    let bad_footer: [u8; 32] = [0xeeu8; 32]
+    let blk2 = make_pipe_block_frame(7002, 7001, init_ms + 800, poh2, [tx2], .Some(bad_footer))
+    assert l.take(blk2) is .None
+
+    assert !l.is_bank_hash_verified()
+    assert l.bank.tracker.verified_slots == 1 // NOT incremented on mismatch!
+    assert l.bank.tracker.mismatches == 1
+    assert l.bank.tracker.matched_streak == 0
+    assert l.bank.tracker.first_divergence_slot == 7002
+    assert l.bank.tracker.last_divergence_slot == 7002
+    assert l.bank.tracker.last_divergence_reason == "hash_mismatch"
+    assert l.bank.tracker.last_divergence_log.contains("slot=7002")
+    assert l.bank.tracker.last_divergence_log.contains((Key { bytes: bad_footer }).text())
+    assert l.bank.tracker.last_divergence_log.contains("executed_txs=1 unknown_txs=0")
+    assert !l.bank.tracker.last_divergence_keys.is_empty()
+    assert l.pending_divergence_logs.len() == 1
+
+    // Account RPC immediately flipped back to sure:false AND bankHashVerified:false!
+    let .Some(acc2_f) = l.take(make_pipe_get_frame(2, "/market/rpc/account/${w[3].text()}")) else { assert false; return }
+    let .Some(acc2_b) = unpack_said_bytes(acc2_f) else { assert false; return }
+    let acc2_v = std.json.Cursor.new(acc2_b)
+    assert acc2_v.field("sure")?.as_bool()? == false
+    assert acc2_v.field("bankHashVerified")?.as_bool()? == false
+
+    // Slot 7003: DIVERGENCE CASE B — block contains Unknown txs (missing payer + missing ALT + unsupported builtin)!
+    // Even if someone supplies the computed hash as footer, unknown_txs > 0 MUST fail closed!
+    let poh3 = bh_hash(111, 7003)
+    let tx_unk_payer = draft(unknown_payer, [sending(unknown_payer, w[1], BH_SOL)], poh2)
+    let tx_unk_alt = bh_v0_alt_transfer(w[1], missing_alt, 0u8, BH_SOL, poh2)
+    let tx_unk_builtin = draft(w[1], [Step { program: SECOND_LOADER, accounts: [(w[1], true, true)], data: [0] }], poh2)
+    let blk3 = make_pipe_block_frame(7003, 7002, init_ms + 1200, poh3, [tx_unk_payer, tx_unk_alt, tx_unk_builtin], .None)
+    assert l.take(blk3) is .None
+    let computed3 = l.bank.tracker.last_computed_bank_hash
+    // Even passing computed3 as footer MUST return false and NOT increment verified_slots because unknown_txs == 3!
+    assert !l.record_footer_bank_hash(7003, computed3)
+    assert !l.is_bank_hash_verified()
+    assert l.bank.tracker.verified_slots == 1
+    assert l.bank.tracker.last_block_unknown_txs == 3
+    assert l.bank.tracker.last_divergence_slot == 7003
+    assert l.bank.tracker.last_divergence_log.contains("unknown_txs=3")
+    assert holds(l.bank.tracker.last_divergence_keys, unknown_payer)
+    assert holds(l.bank.tracker.last_divergence_keys, missing_alt)
+
+    // Verify /market/bankhash exposes all divergence diagnostics cleanly!
+    let .Some(bh_f) = l.take(make_pipe_get_frame(3, "/market/bankhash")) else { assert false; return }
+    let .Some(bh_b) = unpack_said_bytes(bh_f) else { assert false; return }
+    let bh_v = std.json.Cursor.new(bh_b)
+    assert bh_v.field("match")?.as_bool()? == false
+    assert bh_v.field("bankHashVerified")?.as_bool()? == false
+    assert bh_v.field("fullReplay")?.as_bool()? == true
+    assert bh_v.field("verifiedSlots")?.as_u64()? == 1
+    assert bh_v.field("unknownTxs")?.as_u64()? == 3
+    assert bh_v.field("firstDivergenceSlot")?.as_u64()? == 7002
+    assert bh_v.field("lastDivergenceSlot")?.as_u64()? == 7003
+    assert bh_v.field("lastDivergenceLog")?.as_str()?.contains("slot=7003")
+
+    // Slot 7005 with parent 7004 (GAP from 7003!) -> fails closed even with matching computed footer!
+    let blk_gap = make_pipe_block_frame(7005, 7004, init_ms + 2000, bh_hash(111, 7005), [], .None)
+    assert l.take(blk_gap) is .None
+    let computed_gap = l.bank.tracker.last_computed_bank_hash
+    assert !l.record_footer_bank_hash(7005, computed_gap)
+    assert !l.is_bank_hash_verified()
+    assert l.bank.tracker.verified_slots == 1
 }

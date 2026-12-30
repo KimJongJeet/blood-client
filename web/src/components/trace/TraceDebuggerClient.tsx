@@ -1032,6 +1032,16 @@ export function buildFallbackTraceFromExplorer(
   tx: ExplorerTxDetailData,
   reason: string,
 ): TraceData {
+  const isUnverified =
+    tx.execVerified === false || tx.status === "unknown" || tx.ok === null;
+  const originalStatusVerified = !isUnverified;
+  const originalStatus: OriginalOnChainStatus = isUnverified
+    ? "unverified"
+    : tx.status === "failed" || tx.ok === false
+      ? "failed"
+      : "succeeded";
+  const originalErr =
+    originalStatus === "failed" ? (tx.err ?? "On-chain transaction failed") : null;
   const frames: TraceCallFrameInput[] = [];
   const stack: TraceCallFrameInput[] = [];
   let frameSeq = 0;
@@ -1128,7 +1138,7 @@ export function buildFallbackTraceFromExplorer(
         cu: idx === ixList.length - 1 ? Math.max(0, totalUnits - perIx * idx) : perIx,
         startStep: idx,
         endStep: idx,
-        ok: tx.ok || idx < ixList.length - 1,
+        ok: originalStatus !== "failed" || idx < ixList.length - 1,
       });
     });
   }
@@ -1228,7 +1238,7 @@ export function buildFallbackTraceFromExplorer(
 
     const exitCost = Math.min(remainingCu, Math.max(0, frameCu - entryCost - midCost));
     remainingCu = Math.max(0, remainingCu - exitCost);
-    const isFaultFrame = !frame.ok || (!tx.ok && fIdx === frames.length - 1);
+    const isFaultFrame = !frame.ok || (originalStatus === "failed" && fIdx === frames.length - 1);
     const rExit = [...rMid];
     rExit[0] = formatHex64(isFaultFrame ? 1 : 0);
     rExit[5] = formatHex64(remainingCu);
@@ -1330,11 +1340,11 @@ export function buildFallbackTraceFromExplorer(
     sig,
     source: "explorer-fallback",
     fallbackReason: reason,
-    ok: tx.ok,
-    err: tx.err,
-    originalStatusVerified: true,
-    originalErr: tx.ok ? null : (tx.err ?? "On-chain transaction failed"),
-    originalStatus: tx.ok ? "succeeded" : "failed",
+    ok: originalStatus === "succeeded",
+    err: originalStatus === "failed" ? tx.err : null,
+    originalStatusVerified,
+    originalErr,
+    originalStatus,
     sbpfVersion: 2,
     totalCu,
     cuBudget: Math.max(detectedBudget, totalCu),
@@ -1873,7 +1883,7 @@ export function TraceDebuggerClient({
         if (!expRes.ok) {
           throw new Error(
             expRes.status === 404
-              ? "Transaction not found in Blood trace worker, Blood SVM, or Solana RPC."
+              ? "Transaction not found in Blood trace worker or Blood SVM."
               : `Unable to load transaction (${expRes.status}).`,
           );
         }
@@ -2244,15 +2254,6 @@ export function TraceDebuggerClient({
 
       {loading && <ExplorerLoading label={`Executing sBPF trace for ${short(activeSig ?? "", 8)}…`} />}
 
-      {!loading && !trace && !error && (
-        <ExplorerSection title="Ready to Inspect">
-          <ExplorerEmpty
-            title="Select a live mainnet transaction or paste any signature"
-            detail="Inspect physical shred arrival, deterministic CU flamegraphs, sBPF v0-v3 opcode & register states, client-side .so ELF symbols, and byte-level account diffs with zero login."
-          />
-        </ExplorerSection>
-      )}
-
       {!loading && trace && (
         <div className="space-y-5">
           {/* Active Signature Status Bar: Side-by-Side Original On-Chain Status vs SVM Replay Result */}
@@ -2345,7 +2346,7 @@ export function TraceDebuggerClient({
               <span className="font-mono text-[12px] text-white/50">
                 {trace.source === "svm-trace"
                   ? "Blood SVM Trace Worker"
-                  : "Blood Explorer Fallback"}
+                  : "Blood Explorer"}
               </span>
             </div>
 
@@ -2391,52 +2392,48 @@ export function TraceDebuggerClient({
               </div>
             }
           >
-            {/* Flamegraph Stacked Bars */}
+            {/* Flamegraph Stacked Bars (Hidden when no CU frames exist) */}
+            {flamegraph.rowsByDepth.length > 0 && (
             <div className="border-b border-white/10 bg-[#08080a] p-3.5">
-              {flamegraph.rowsByDepth.length > 0 ? (
-                <div className="space-y-1.5">
-                  {flamegraph.rowsByDepth.map((row, depth) => (
-                    <div key={depth} className="relative h-8 w-full bg-white/[0.03]">
-                      {row.map((node) => {
-                        const selected = selectedFrameId === node.id;
-                        const tone = !node.ok
-                          ? "border-down/70 bg-down/35 text-bone"
-                          : node.kind === "syscall"
-                            ? "border-[#fbbf24]/45 bg-[#fbbf24]/18 text-[#fbbf24]"
-                            : depth === 0
-                              ? "border-blood/70 bg-blood/30 text-bone"
-                              : "border-accent/45 bg-blood/18 text-bone";
+              <div className="space-y-1.5">
+                {flamegraph.rowsByDepth.map((row, depth) => (
+                  <div key={depth} className="relative h-8 w-full bg-white/[0.03]">
+                    {row.map((node) => {
+                      const selected = selectedFrameId === node.id;
+                      const tone = !node.ok
+                        ? "border-down/70 bg-down/35 text-bone"
+                        : node.kind === "syscall"
+                          ? "border-[#fbbf24]/45 bg-[#fbbf24]/18 text-[#fbbf24]"
+                          : depth === 0
+                            ? "border-blood/70 bg-blood/30 text-bone"
+                            : "border-accent/45 bg-blood/18 text-bone";
 
-                        return (
-                          <button
-                            key={node.id}
-                            type="button"
-                            onClick={() => handleSelectFrame(node.id)}
-                            title={`${node.label} · ${count(node.cu)} CU (${node.sharePct.toFixed(1)}%) · self ${count(node.selfCu)} CU`}
-                            style={{
-                              left: `${node.startPct}%`,
-                              width: `${Math.max(4, Math.min(100 - node.startPct, node.widthPct))}%`,
-                            }}
-                            className={`absolute top-0 flex h-8 items-center justify-between gap-2 overflow-hidden border px-2 text-left font-mono text-[12px] transition-colors hover:brightness-125 ${tone} ${
-                              selected ? "ring-1 ring-white" : ""
-                            }`}
-                          >
-                            <span className="truncate font-semibold">{node.label}</span>
-                            <span className="shrink-0 tabular-nums opacity-80">
-                              {count(node.cu)} CU ({node.sharePct.toFixed(1)}%)
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="py-4 text-center font-mono text-[12px] text-white/45">
-                  No compute unit frames captured for this transaction.
-                </p>
-              )}
+                      return (
+                        <button
+                          key={node.id}
+                          type="button"
+                          onClick={() => handleSelectFrame(node.id)}
+                          title={`${node.label} · ${count(node.cu)} CU (${node.sharePct.toFixed(1)}%) · self ${count(node.selfCu)} CU`}
+                          style={{
+                            left: `${node.startPct}%`,
+                            width: `${Math.max(4, Math.min(100 - node.startPct, node.widthPct))}%`,
+                          }}
+                          className={`absolute top-0 flex h-8 items-center justify-between gap-2 overflow-hidden border px-2 text-left font-mono text-[12px] transition-colors hover:brightness-125 ${tone} ${
+                            selected ? "ring-1 ring-white" : ""
+                          }`}
+                        >
+                          <span className="truncate font-semibold">{node.label}</span>
+                          <span className="shrink-0 tabular-nums opacity-80">
+                            {count(node.cu)} CU ({node.sharePct.toFixed(1)}%)
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
             </div>
+            )}
 
             {/* CPI Call Tree */}
             <div className="overflow-x-auto">
@@ -2816,7 +2813,8 @@ export function TraceDebuggerClient({
             </div>
           </ExplorerSection>
 
-          {/* PANEL 4: Byte-Level Account Diffs + 1-Click Export Trace PNG */}
+          {/* PANEL 4: Byte-Level Account Diffs (Hidden when no account diffs exist) */}
+          {trace.accountDiffs.length > 0 && (
           <ExplorerSection
             title="Byte-Level Account Diffs"
             right={
@@ -2835,13 +2833,7 @@ export function TraceDebuggerClient({
               </div>
             }
           >
-            {trace.accountDiffs.length === 0 ? (
-              <ExplorerEmpty
-                title="No account byte diffs recorded"
-                detail="Writable accounts with lamport or account-data mutations appear here."
-              />
-            ) : (
-              <div className="grid divide-y divide-white/10 lg:grid-cols-[320px_minmax(0,1fr)] lg:divide-x lg:divide-y-0">
+            <div className="grid divide-y divide-white/10 lg:grid-cols-[320px_minmax(0,1fr)] lg:divide-x lg:divide-y-0">
                 {/* Account List */}
                 <div className="max-h-[380px] divide-y divide-white/[0.06] overflow-auto [scrollbar-width:thin]">
                   {trace.accountDiffs.map((diff) => {
@@ -2993,8 +2985,8 @@ export function TraceDebuggerClient({
                   )}
                 </div>
               </div>
-            )}
           </ExplorerSection>
+          )}
         </div>
       )}
     </div>

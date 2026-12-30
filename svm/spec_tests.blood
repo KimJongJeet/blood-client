@@ -117,14 +117,14 @@ test "BTAP early frames and BSPEC v1 serialize and deserialize bit-for-bit" {
         flags: 0x01,
         fec_done_ns: 2_222,
         svm_done_ns: 3_333,
-        txs: [SpecTxOut { sig, ok: true, cu: 150, logs: b"Program 11111111111111111111111111111111 success".to_vec() }],
+        txs: [SpecTxOut { sig, status: BSPEC_TX_OK, cu: 150, logs: b"Program 11111111111111111111111111111111 success".to_vec() }],
         accts: [SpecAcctOut { key: who(1), owner: SYSTEM, lamports: 9 * SOL, executable: false, data: [1, 2, 3, 4] }],
     })
     assert std.bytes.eq(delta_bytes.view_of()[0..4], b"BSPC") && delta_bytes[4] == 1 && delta_bytes[5] == 1
     let .Some(d) = decode_bspec_v1(delta_bytes) else { assert false; return }
     assert d.kind == BSPEC_KIND_DELTA && d.slot == 420_000 && d.parent == 419_999 && d.set_idx == 2 && d.flags == 0x01
     assert d.fec_done_ns == 2_222 && d.svm_done_ns == 3_333
-    assert d.txs.len() == 1 && d.txs[0].ok && d.txs[0].cu == 150 && d.txs[0].sig[0] == 0x55
+    assert d.txs.len() == 1 && d.txs[0].status == BSPEC_TX_OK && d.txs[0].is_ok() && d.txs[0].cu == 150 && d.txs[0].sig[0] == 0x55
     assert d.accts.len() == 1 && d.accts[0].key == who(1) && d.accts[0].lamports == 9 * SOL && std.bytes.eq(d.accts[0].data, [1, 2, 3, 4])
 
     let rb_bytes = encode_bspec_v1(BspecFrame {
@@ -179,7 +179,7 @@ test "SpecSlot executes contiguous EARLY_ENTRIES, emits BSPEC delta, and rolls b
     let .Some(d0_bytes) = move d0_opt else { assert false; return }
     let .Some(d0) = decode_bspec_v1(d0_bytes) else { assert false; return }
     assert d0.kind == BSPEC_KIND_DELTA && d0.slot == 101 && d0.parent == 100 && d0.set_idx == 0 && d0.fec_done_ns == 50_000
-    assert d0.txs.len() == 1 && d0.txs[0].ok && d0.txs[0].cu == 150 && d0.txs[0].sig[0] == 0x11
+    assert d0.txs.len() == 1 && d0.txs[0].status == BSPEC_TX_OK && d0.txs[0].cu == 150 && d0.txs[0].sig[0] == 0x11
     assert d0.accts.len() == 2
     assert b.store.balance(w1) == 7 * SOL - 5_000 && b.store.balance(w_new) == 3 * SOL
 
@@ -197,7 +197,7 @@ test "SpecSlot executes contiguous EARLY_ENTRIES, emits BSPEC delta, and rolls b
     assert rb1 is .None
     let .Some(d1_bytes) = move d1_opt else { assert false; return }
     let .Some(d1) = decode_bspec_v1(d1_bytes) else { assert false; return }
-    assert d1.kind == BSPEC_KIND_DELTA && d1.set_idx == 2 && d1.txs.len() == 1 && d1.txs[0].ok
+    assert d1.kind == BSPEC_KIND_DELTA && d1.set_idx == 2 && d1.txs.len() == 1 && d1.txs[0].status == BSPEC_TX_OK
     assert b.store.balance(w_new) == 2 * SOL - 5_000 && b.store.balance(w2) == 11 * SOL
 
     // SLOT_ABORT -> atomic rollback restores Store & Bank 100% identically to pre-spec state!
@@ -317,7 +317,7 @@ test "SpecShmWriter and ShmReader stream BTAP early frames into BSPEC v1 frames 
         let .Some(sf0) = spec_reader.try_next() else { assert false; return }
         assert sf0.frame_type == BSPEC_KIND_DELTA.to_u32() && sf0.slot == 501
         let .Some(bs0) = decode_bspec_v1(sf0.bytes) else { assert false; return }
-        assert bs0.kind == BSPEC_KIND_DELTA && bs0.flags == 0x05 && bs0.txs.len() == 1 && bs0.txs[0].ok && bs0.accts.len() == 2
+        assert bs0.kind == BSPEC_KIND_DELTA && bs0.flags == 0x05 && bs0.txs.len() == 1 && bs0.txs[0].status == BSPEC_TX_OK && bs0.accts.len() == 2
 
         let .Some(sf1) = spec_reader.try_next() else { assert false; return }
         assert sf1.frame_type == BSPEC_KIND_ROLLBACK.to_u32() && sf1.slot == 501
@@ -402,7 +402,7 @@ test "Live SpecSlot emits non-zero SpecDelta on mainnet SIMD-0385 from_set=1, ha
             let .Some(sf) = spec_reader.try_next() else { assert false; return }
             assert sf.frame_type == BSPEC_KIND_DELTA.to_u32() && sf.slot == 2001
             let .Some(bs) = decode_bspec_v1(sf.bytes) else { assert false; return }
-            assert bs.kind == BSPEC_KIND_DELTA && bs.slot == 2001 && bs.set_idx == expect_set && bs.txs.len() == 1 && bs.txs[0].ok
+            assert bs.kind == BSPEC_KIND_DELTA && bs.slot == 2001 && bs.set_idx == expect_set && bs.txs.len() == 1 && bs.txs[0].status == BSPEC_TX_OK
         }
         assert spec_reader.try_next() is .None
 
@@ -419,7 +419,7 @@ test "Live SpecSlot emits non-zero SpecDelta on mainnet SIMD-0385 from_set=1, ha
         assert sf_2002.frame_type == BSPEC_KIND_DELTA.to_u32() && sf_2002.slot == 2002
         let .Some(bs_2002) = decode_bspec_v1(sf_2002.bytes) else { assert false; return }
         assert bs_2002.kind == BSPEC_KIND_DELTA && bs_2002.slot == 2002 && bs_2002.parent == 2001 && bs_2002.set_idx == 1
-        assert bs_2002.txs.len() == 1 && bs_2002.txs[0].ok && bs_2002.accts.len() == 2
+        assert bs_2002.txs.len() == 1 && bs_2002.txs[0].status == BSPEC_TX_OK && bs_2002.accts.len() == 2
         assert spec_reader.try_next() is .None
 
         // Confirmed block 2002 arrives over /pipe -> 0 rollbacks, exact single application of 1+2+3+4 = 10 SOL!
@@ -436,4 +436,102 @@ test "Live SpecSlot emits non-zero SpecDelta on mainnet SIMD-0385 from_set=1, ha
         assert l.handle_btap_early(encode_btap_early_slot(2004, 2002)).is_empty()
         assert l.spec_rollbacks == 0 && l.bank.spec_slot() == .Some((2004, 2002))
     }
+}
+
+priv fn spec_t_v0_alt_tx(payer: Key, alt_table: Key, idx: u8, lamports: u64, recent_hash: Key, sig_byte: u8) -> Vec<u8> {
+    let raw: Vec<u8> = [1u8]
+    raw.resize_u8(65, sig_byte)
+    raw.push_bytes([0x80, 1, 0, 1, 2])
+    raw.push_bytes(payer.bytes)
+    raw.push_bytes(SYSTEM.bytes)
+    raw.push_bytes(recent_hash.bytes)
+    raw.push_bytes([1, 1, 2, 0, 2, 12, 2, 0, 0, 0])
+    raw.push_u64_le(lamports)
+    raw.push(1)
+    raw.push_bytes(alt_table.bytes)
+    raw.push_bytes([1, idx, 0])
+    raw
+}
+
+priv fn spec_t_read_wire_tx_statuses(frame: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if frame.len() < 51 { return out }
+    let tx_count = std.bytes.load_u32_le(frame, 43).to_u64()
+    let pos: u64 = 47
+    for _ in 0..tx_count {
+        if pos + 77 > frame.len() { break }
+        out.push(frame[pos + 64])
+        let logs_len = std.bytes.load_u32_le(frame, pos + 73).to_u64()
+        pos += 77 + logs_len
+    }
+    out
+}
+
+test "TDD-4c: BSPEC v1 emits explicit 3-state status 0=UNKNOWN, 1=OK, 2=FAILED on wire" {
+    let b = small_bank()
+    let w1 = who(1)
+    let w2 = who(2)
+    let stale_payer = who(90)
+    let unknown_payer = who(91)
+    let missing_alt = who(92)
+    let unknown_prog = who(93)
+
+    b.store.put(stale_payer, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+    b.store.spoil(stale_payer)
+
+    // 0: missing ALT (sim_prepare fails -> could not run -> MUST be 0=BSPEC_TX_UNKNOWN)
+    let tx_missing_alt = spec_t_v0_alt_tx(w1, missing_alt, 0u8, SOL, who(99), 0xa1)
+    // 1: missing payer (incomplete account state -> MUST be 0=BSPEC_TX_UNKNOWN)
+    let tx_missing_payer = spec_t_tx_with_sig(unknown_payer, [sending(unknown_payer, w2, SOL)], who(99), 0xa2)
+    // 2: stale payer (incomplete/stale state -> MUST be 0=BSPEC_TX_UNKNOWN)
+    let tx_stale_payer = spec_t_tx_with_sig(stale_payer, [sending(stale_payer, w2, SOL)], who(99), 0xa3)
+    // 3: unsupported builtin program (SECOND_LOADER -> MUST be 0=BSPEC_TX_UNKNOWN)
+    let tx_unsupported = spec_t_tx_with_sig(w1, [Step { program: SECOND_LOADER, accounts: [(w1, true, true)], data: [0] }], who(99), 0xa4)
+    // 4: unloaded external program -> MUST be 0=BSPEC_TX_UNKNOWN
+    let tx_unloaded_prog = spec_t_tx_with_sig(w1, [Step { program: unknown_prog, accounts: [(w1, true, true)], data: [1, 2] }], who(99), 0xa5)
+    // 5: genuine runtime failure with complete state (w1 has 10 SOL, tries to send 500 SOL -> MUST be 2=BSPEC_TX_FAILED)
+    let tx_real_fail = spec_t_tx_with_sig(w1, [sending(w1, w2, 500 * SOL)], who(99), 0xa6)
+    // 6: real verified success (w1 sends 1 SOL -> MUST be 1=BSPEC_TX_OK)
+    let tx_ok = spec_t_tx_with_sig(w1, [sending(w1, w2, SOL)], who(99), 0xa7)
+
+    let entries = encode_solana_entries(4, who(220), [
+        tx_missing_alt,
+        tx_missing_payer,
+        tx_stale_payer,
+        tx_unsupported,
+        tx_unloaded_prog,
+        tx_real_fail,
+        tx_ok,
+    ])
+    let (_, d_opt) = b.spec_apply_entries(301, 300, 0, 0, 0, 100, entries, 1_800_000_001, who(219), SPEC_BATCH_BUDGET_NS)
+    let .Some(d_bytes) = move d_opt else { assert false; return }
+
+    // Verify exact raw wire bytes match 0/1/2 contract bit-for-bit.
+    let statuses = spec_t_read_wire_tx_statuses(d_bytes)
+    assert statuses.len() == 7
+    assert statuses[0] == BSPEC_TX_UNKNOWN && BSPEC_TX_UNKNOWN == 0
+    assert statuses[1] == BSPEC_TX_UNKNOWN
+    assert statuses[2] == BSPEC_TX_UNKNOWN
+    assert statuses[3] == BSPEC_TX_UNKNOWN
+    assert statuses[4] == BSPEC_TX_UNKNOWN
+    assert statuses[5] == BSPEC_TX_FAILED && BSPEC_TX_FAILED == 2
+    assert statuses[6] == BSPEC_TX_OK && BSPEC_TX_OK == 1
+
+    // Verify decode_bspec_v1 round-trip preserves all 3 states cleanly.
+    let .Some(decoded) = decode_bspec_v1(d_bytes) else { assert false; return }
+    assert decoded.txs.len() == 7
+    assert decoded.txs[0].is_unknown() && decoded.txs[1].is_unknown() && decoded.txs[2].is_unknown()
+    assert decoded.txs[3].is_unknown() && decoded.txs[4].is_unknown()
+    assert decoded.txs[5].is_failed() && decoded.txs[5].cu > 0
+    assert decoded.txs[6].is_ok() && decoded.txs[6].cu == 150
+    // Only the succeeding tx mutated balances (1 SOL transferred + 5000 fee).
+    assert b.store.balance(w1) == 9 * SOL - 5_000 && b.store.balance(w2) == 11 * SOL
+
+    // Verify decode_bspec_v1 rejects invalid status byte >= 3.
+    let bad_frame = d_bytes.clone()
+    bad_frame[47 + 64] = 3
+    assert decode_bspec_v1(bad_frame) is .None
+
+    let _ = b.spec_rollback(0)
+    assert b.store.balance(w1) == 10 * SOL && b.store.balance(w2) == 10 * SOL
 }

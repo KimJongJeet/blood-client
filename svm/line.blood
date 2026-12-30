@@ -1,7 +1,8 @@
 /// The program that says what coins are worth. It sits at the other end of the node's pipe (`node/pipe.blood`), gets every block that the network
-/// has built on, runs the transactions that have to do with coins, and answers what visitors ask about them.
+/// has built on, runs the transactions (full-block Sealevel parallel replay when anchored to a local snapshot, or coin-tracking mode otherwise),
+/// and answers what visitors ask about them.
 ///
-///   svm live LIST HOST:PORT    SEND_KEY in the environment is the word that opens the pipe, RPC_URL the server that the clerk asks
+///   svm live LIST HOST:PORT    SEND_KEY opens the pipe; STATE_URL points strictly to local `blood-state` (zero external RPC)
 ///
 /// LIST has the addresses of what must be there before the first transaction, one on each line (`seed.mjs --list`). It may also be a seed.
 namespace svm
@@ -251,6 +252,26 @@ pub struct Live {
     pending_early: Vec<PendingEarlyBatch> = []
     /// Nanosecond timestamp of the previous confirmed block (for Alpenglow SIMD-0326 clock clamping).
     last_made_ns: u64 = 0
+    /// Full-block deterministic replay mode: executes EVERY tx in block order via Sealevel Conflict-DAG waves.
+    full_replay: bool = false
+    full_replay_workers: u64 = 4
+    full_replay_collector: FeeCollector = .None
+    /// Queued human-readable bank_hash divergence diagnostics flushed to stderr by `Live.talk`.
+    pending_divergence_logs: Vec<str> = []
+}
+
+/// Per-block execution outcome counters and suspect/mutated keys collected for strict bank_hash verification.
+priv struct BlockExecStats {
+    executed: u64
+    unknown: u64
+    failed: u64
+    suspect_keys: Vec<Key>
+    mutated_keys: Vec<Key>
+}
+
+priv fn push_diag_key(mut list: Vec<Key>, key: Key) {
+    if list.len() >= 16 || key == INSTRUCTIONS { return }
+    if !holds(list, key) { list.push(key) }
 }
 
 pub fn Live.new(world: [u8], secret: std.crypto.SipKey) -> Live fails { BadSeed } {
@@ -288,8 +309,44 @@ pub fn Live.load_market(mut l: Live, bytes: [u8]) -> bool {
     market.apply_scale(l.scale)
     l.market = move market
     l.epoch_anchored = false
+    l.bank.invalidate_bank_hash()
     l.gap()
     true
+}
+
+/// True ONLY when the latest frozen block's computed `bank_hash` matched `BlockFooterV1.bank_hash`
+/// byte-for-byte with zero gaps and zero unknown/skipped transactions.
+pub fn Live.is_bank_hash_verified(l: Live) -> bool {
+    l.bank.is_bank_hash_verified()
+}
+
+/// Enables or disables full-block Sealevel parallel replay mode on `l`.
+pub fn Live.set_full_replay(mut l: Live, enabled: bool) {
+    l.full_replay = enabled
+    if enabled {
+        l.bank.generous = false
+        l.bank.patience = 0
+        l.bank.tracker.mode = "full-replay"
+        l.bank.invalidate_bank_hash()
+    }
+}
+
+/// Activates full-block deterministic replay anchored to a verified local snapshot at `parent_slot`.
+/// Keeps `bank_hash_verified = false` until the first replayed block genuinely matches `BlockFooterV1.bank_hash`.
+pub fn Live.enable_full_replay(
+    mut l: Live,
+    parent_slot: u64,
+    parent_bank_hash: [u8; 32],
+    base_lthash: LtHash,
+    collector: FeeCollector,
+) {
+    l.bank.anchor_bank_hash(parent_slot, parent_bank_hash, base_lthash)
+    l.market.slot = parent_slot
+    l.full_replay = true
+    l.full_replay_collector = collector
+    l.bank.generous = false
+    l.bank.patience = 0
+    l.bank.tracker.mode = "full-replay"
 }
 
 /// Addresses, one on each line.
@@ -335,6 +392,15 @@ pub fn Live.take(mut l: Live, frame: [u8]) -> Option<std.bytes.Bytes> {
     }
 }
 
+/// Threaded pipe frame handler used in `Live.talk` so full-replay blocks run on real OS Sealevel worker threads.
+pub fn Live.take_threaded(mut l: Live, frame: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Threads } {
+    let r = std.bytes.Reader.new(frame)
+    match r.u8()? {
+        1 => { let _ = l.block_threaded(mut r); .None },
+        _ => l.take(frame),
+    }
+}
+
 /// Packs a response into the standard pipe `Said` frame (`len[4 LE] + number[8 LE] + found[1] + json`).
 priv fn pack_said(number: u64, move page: Option<Vec<u8>>) -> std.bytes.Bytes {
     let body: Vec<u8> = []
@@ -348,17 +414,23 @@ priv fn pack_said(number: u64, move page: Option<Vec<u8>>) -> std.bytes.Bytes {
     out
 }
 
-priv fn Live.answer(l: Live, number: u64, path: [u8]) -> std.bytes.Bytes {
-    let page: Option<Vec<u8>> = if path.eq(b"/market/state") {
+/// Routes a GET page query with `l.is_bank_hash_verified()` enforced on all `/market/rpc/...` state endpoints.
+pub fn Live.page(l: Live, path: [u8]) -> Option<Vec<u8>> {
+    if path.eq(b"/market/state") {
         .Some(l.state())
     } else if path.eq(b"/market/bankhash") {
         .Some(l.bankhash_json())
     } else if path.eq(b"/market/rpc/epoch") {
         .Some(page_rpc_epoch(l.market.slot, l.block_height, l.tx_total, l.epoch_anchored))
+    } else if path.starts_with(b"/market/rpc/") {
+        l.market.page_rpc_verified(l.bank.store, path, l.is_bank_hash_verified())
     } else {
         l.market.page(l.bank.store, path)
     }
-    pack_said(number, move page)
+}
+
+priv fn Live.answer(l: Live, number: u64, path: [u8]) -> std.bytes.Bytes {
+    pack_said(number, l.page(path))
 }
 
 priv fn line_is_key_sep(b: u8) -> bool {
@@ -404,7 +476,7 @@ priv fn path_has_inner(path: [u8]) -> bool {
 priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes.Bytes {
     let page: Option<Vec<u8>> = if path.eq(b"/market/rpc/accounts") {
         if l.doubts.ready { l.hydrate_rpc_batch(body) }
-        .Some(page_rpc_accounts_batch(l.bank.store, l.market.slot, body))
+        .Some(page_rpc_accounts_batch_verified(l.bank.store, l.market.slot, body, l.is_bank_hash_verified()))
     } else if path.eq(b"/market/rpc/statuses") {
         .Some(page_rpc_statuses_batch(l.market, body))
     } else if path.eq(b"/market/rpc/simulate") || path.starts_with(b"/market/rpc/simulate?") {
@@ -434,7 +506,7 @@ priv fn Live.post(mut l: Live, number: u64, path: [u8], body: [u8]) -> std.bytes
 priv fn Live.state(l: Live) -> Vec<u8> {
     let c: view LineCount = l.count
     let d: view Doubts = l.doubts
-    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${l.block_height},\"epochAnchored\":${l.epoch_anchored},\"bareMetal\":${l.scale.bare_metal},\"storeMax\":${l.bank.store.full},\"replaySlots\":${l.replay.len()},\"replayMax\":${l.scale.replay_slots},\"expBlocks\":${l.market.explorer.blocks.len()},\"expTxs\":${l.market.explorer.txs.len()},\"expSigs\":${l.market.explorer.sigs.len()}}"
+    let text = "{\"slot\":${l.market.slot},\"at\":${l.market.now},\"since\":${l.market.since},\"sol\":${l.market.sol},\"blocks\":${c.blocks},\"seen\":${c.seen},\"ran\":${c.ran},\"passed\":${c.passed},\"doubted\":${c.doubted},\"dark\":${c.dark},\"coins\":${l.market.coins.len()},\"venues\":${l.market.venues.pools.len()},\"funders\":${l.market.funders.len()},\"made\":${l.market.made},\"trades\":${l.market.trades},\"accounts\":${l.bank.store.len()},\"weight\":${l.bank.store.weight},\"last_us\":${c.last_ns / 1000},\"mean_us\":${c.all_ns / 1000 / std.num.max(c.blocks, 1)},\"late_ms\":${c.late_ms},\"unsure\":${d.unsure.len()},\"wishes\":${d.wishes.len()},\"lacks\":${d.lacks.len()},\"code\":${d.homes.len() + d.venue_homes.len()},\"ready\":${d.ready},\"asked\":${d.number},\"read\":${d.read},\"right\":${d.right},\"wrong\":${d.wrong},\"mended\":${d.mended},\"adopted\":${d.adopted},\"blockHeight\":${l.block_height},\"epochAnchored\":${l.epoch_anchored},\"bareMetal\":${l.scale.bare_metal},\"storeMax\":${l.bank.store.full},\"replaySlots\":${l.replay.len()},\"replayMax\":${l.scale.replay_slots},\"expBlocks\":${l.market.explorer.blocks.len()},\"expTxs\":${l.market.explorer.txs.len()},\"expSigs\":${l.market.explorer.sigs.len()},\"bankHashVerified\":${l.is_bank_hash_verified()},\"fullReplay\":${l.full_replay}}"
     std.bytes.of_str(text)
 }
 
@@ -461,7 +533,7 @@ pub fn Live.bankhash_json(l: Live) -> Vec<u8> {
     let checksum_b58 = (Key { bytes: checksum_bytes }).text()
     let mode_str = if t.mode.len() > 0 { t.mode } else { "incremental" }
 
-    let out = std.bytes.Bytes.with_capacity(512)
+    let out = std.bytes.Bytes.with_capacity(1_024)
     out.push_str("{\"ok\":true,\"slot\":")
     out.push_u64(slot)
     out.push_str(",\"parentSlot\":")
@@ -474,6 +546,10 @@ pub fn Live.bankhash_json(l: Live) -> Vec<u8> {
     out.push_str(checksum_b58)
     out.push_str("\",\"match\":")
     out.push_str(if t.last_match { "true" } else { "false" })
+    out.push_str(",\"bankHashVerified\":")
+    out.push_str(if l.is_bank_hash_verified() { "true" } else { "false" })
+    out.push_str(",\"fullReplay\":")
+    out.push_str(if l.full_replay { "true" } else { "false" })
     out.push_str(",\"matchedStreak\":")
     out.push_u64(t.matched_streak)
     out.push_str(",\"verifiedSlots\":")
@@ -482,13 +558,32 @@ pub fn Live.bankhash_json(l: Live) -> Vec<u8> {
     out.push_u64(t.mismatches)
     out.push_str(",\"sigCount\":")
     out.push_u64(t.sig_count)
+    out.push_str(",\"executedTxs\":")
+    out.push_u64(t.last_block_executed_txs)
+    out.push_str(",\"unknownTxs\":")
+    out.push_u64(t.last_block_unknown_txs)
+    out.push_str(",\"failedTxs\":")
+    out.push_u64(t.last_block_failed_txs)
     out.push_str(",\"parallelWaves\":")
     out.push_u64(t.parallel_waves)
     out.push_str(",\"replayUs\":")
     out.push_u64(t.replay_us)
     out.push_str(",\"mode\":\"")
     out.push_str(mode_str)
-    out.push_str("\"}")
+    out.push_str("\",\"firstDivergenceSlot\":")
+    out.push_u64(t.first_divergence_slot)
+    out.push_str(",\"lastDivergenceSlot\":")
+    out.push_u64(t.last_divergence_slot)
+    out.push_str(",\"lastDivergenceReason\":")
+    page_quoted(mut out, t.last_divergence_reason)
+    out.push_str(",\"lastDivergenceKeys\":[")
+    for i in 0..t.last_divergence_keys.len() {
+        if i > 0 { out.push_byte(',') }
+        page_quoted(mut out, t.last_divergence_keys[i].text())
+    }
+    out.push_str("],\"lastDivergenceLog\":")
+    page_quoted(mut out, t.last_divergence_log)
+    out.push_byte('}')
     out.into_vec()
 }
 
@@ -497,7 +592,11 @@ pub fn Live.record_footer_bank_hash(mut l: Live, slot: u64, footer_bank_hash: [u
     if slot > 0 && l.bank.tracker.slot == 0 {
         l.bank.tracker.slot = slot
     }
-    l.bank.verify_footer_bank_hash(footer_bank_hash)
+    let ok = l.bank.verify_footer_bank_hash(footer_bank_hash)
+    if !ok && l.bank.tracker.last_divergence_log.len() > 0 {
+        l.pending_divergence_logs.push(l.bank.tracker.last_divergence_log.clone())
+    }
+    ok
 }
 
 /// Applies a confirmed `getEpochInfo` anchor `(info_slot, info_height, info_txs)` and rolls forward across
@@ -723,6 +822,280 @@ priv fn is_vote_only(t: Transaction, keys: [Key]) -> bool {
     true
 }
 
+/// Checks whether an `Outcome` represents an `Unknown` / incomplete / unsupported execution that invalidates bank_hash verification.
+priv fn outcome_is_unknown(o: Outcome) -> bool {
+    if o.doubt { return true }
+    match o.refusal {
+        .None => false,
+        .Some(.Unknown) => true,
+        .Some(.Instruction { index: _, why }) => why == UNSUPPORTED_PROGRAM || why == UNSUPPORTED_SYSVAR,
+        .Some(_) => false,
+    }
+}
+
+/// Collects stale accounts and resolved keys/writables for a raw transaction before full-replay execution.
+priv fn inspect_full_replay_tx(store: Store, raw: [u8]) -> (bool, Vec<Key>, Vec<bool>, Vec<Key>) {
+    let .Some(t) = read_transaction(raw) else { return (true, [], [], []) }
+    let (keys, writes) = (t.keys.clone(), t.writable.clone())
+    let stale_keys: Vec<Key> = []
+    let blind = false
+    for one in t.lendings {
+        let stands = store.place(one.table)
+        if stands == NO_PLACE {
+            blind = true
+            push_diag_key(mut stale_keys, one.table)
+            continue
+        }
+        if store.is_stale(one.table) { push_diag_key(mut stale_keys, one.table) }
+        let table: view Account = store.kept[stands].account
+        for i in 0..one.writables + one.readables {
+            let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
+            let at = 56 + raw[place].to_u64() * 32
+            if at + 32 <= table.data.len() {
+                keys.push(key_at(table.data, at))
+                writes.push(i < one.writables)
+            } else {
+                blind = true
+                push_diag_key(mut stale_keys, one.table)
+            }
+        }
+    }
+    for k in keys {
+        if k != INSTRUCTIONS && store.is_stale(k) {
+            push_diag_key(mut stale_keys, k)
+        }
+    }
+    (blind, move keys, move writes, move stale_keys)
+}
+
+/// Collects the primary suspect keys when a full-replay transaction ends in an `Unknown` state.
+priv fn collect_unknown_tx_keys(store: Store, raw: [u8], keys: [Key], writes: [bool], pre_stale: [Key], mut out: Vec<Key>) {
+    for sk in pre_stale { push_diag_key(mut out, sk) }
+    if read_transaction(raw) is .Some(t) {
+        for one in t.lendings {
+            if !store.knows(one.table) { push_diag_key(mut out, one.table) }
+        }
+        for order in t.orders {
+            if order.program < keys.len() {
+                let prog = keys[order.program]
+                if prog == VOTE || prog == FIRST_LOADER || prog == SECOND_LOADER || (!prog.native() && !store.knows(prog)) {
+                    push_diag_key(mut out, prog)
+                } else if prog != NATIVE_LOADER && !prog.native() {
+                    let p = store.place(prog)
+                    if p != NO_PLACE {
+                        let a: view Account = store.kept[p].account
+                        if a.owner == THIRD_LOADER && a.data.len() >= 36 && std.bytes.load_u32_le(a.data, 0) == 2 {
+                            let home = key_at(a.data, 4)
+                            if !store.knows(home) { push_diag_key(mut out, home) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if keys.len() > 0 && !store.knows(keys[0]) {
+        push_diag_key(mut out, keys[0])
+    }
+    for i in 0..keys.len() {
+        if keys[i] != INSTRUCTIONS && !keys[i].native() && !store.knows(keys[i]) {
+            push_diag_key(mut out, keys[i])
+        }
+    }
+    for i in 0..keys.len() {
+        if writes[i] && !keys[i].reserved() {
+            push_diag_key(mut out, keys[i])
+        }
+    }
+}
+
+/// Applies post-execution market, explorer, and strict bank_hash diagnostic accounting for one full-replay block.
+priv fn Live.finish_full_replay_txs(
+    mut l: Live,
+    block_raws: [Vec<u8>],
+    tx_meta: [(bool, Vec<Key>, Vec<bool>, Vec<Key>)],
+    exec_res: SealevelExecResult,
+    mut acc: ExpBlockAcc,
+    mut stats: BlockExecStats,
+) {
+    let n = block_raws.len()
+    for i in 0..n {
+        let raw: [u8] = block_raws[i]
+        let blind = tx_meta[i].0
+        let keys: [Key] = tx_meta[i].1
+        let writes: [bool] = tx_meta[i].2
+        let pre_stale: [Key] = tx_meta[i].3
+        let o: view Outcome = exec_res.outcomes[i]
+        l.count.ran += 1
+
+        let is_unk = blind || !pre_stale.is_empty() || outcome_is_unknown(o)
+        if is_unk {
+            stats.unknown += 1
+            if o.doubt { l.count.doubted += 1 }
+            collect_unknown_tx_keys(l.bank.store, raw, keys, writes, pre_stale, mut stats.suspect_keys)
+            continue
+        }
+
+        stats.executed += 1
+        for k_i in 0..keys.len() {
+            if k_i < writes.len() && writes[k_i] && !keys[k_i].reserved() {
+                push_diag_key(mut stats.mutated_keys, keys[k_i])
+            }
+        }
+
+        let .Some(t) = read_transaction(raw) else { continue }
+        let seal: [u8; 64] = [0; 64]
+        let from = if raw.len() > 0 && raw[0] == 0x81 { raw.len() - t.signers * 64 } else { 1 }
+        if from + 64 <= raw.len() {
+            for b in 0..64 { seal[b] = raw[from + b] }
+        }
+
+        if o.refusal is .Some(_) {
+            stats.failed += 1
+            if exp_read_seal(raw, t.signers) is .Some(fail_seal) {
+                let sig_addrs: Vec<Key> = []
+                for k_i in 0..keys.len() {
+                    if sig_addrs.len() >= 5 { break }
+                    if (k_i == 0 || (k_i < writes.len() && writes[k_i])) && !keys[k_i].reserved() && keys[k_i] != SYSTEM {
+                        sig_addrs.push(keys[k_i])
+                    }
+                }
+                l.market.explorer.record_sig(fail_seal, l.market.slot, l.market.now.to_u32(), false, sig_addrs)
+            }
+            continue
+        }
+
+        l.count.passed += 1
+        let want_coin = false
+        let want_venue = false
+        for one in keys {
+            if !want_coin && l.cares_coin(one) { want_coin = true }
+            if !want_venue && l.cares_venue(one) { want_venue = true }
+            if want_coin && want_venue { break }
+        }
+        if want_coin || want_venue || o.events.len() > 0 || o.holdings.len() > 0 {
+            let made_before = l.market.made
+            let trades_before = l.market.trades
+            l.market.births(l.bank.store, o.events)
+            l.market.hold(o.holdings)
+            let plain_origin = o.origin.real == ORIGIN_NONE && o.origin.masked == ORIGIN_NONE && o.origin.kind == MASK_NONE
+            if plain_origin {
+                l.market.hear(l.bank.store, o.events, seal)
+                if want_venue { l.market.hear_venues(l.bank.store, keys, o.holdings, seal) }
+            } else {
+                l.market.hear_origin(l.bank.store, o.events, seal, o.origin)
+                if want_venue { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
+            }
+            l.market.exp_record_step_tx(t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
+        } else if exp_read_seal(raw, t.signers) is .Some(ok_seal) {
+            let sig_addrs: Vec<Key> = []
+            for k_i in 0..keys.len() {
+                if sig_addrs.len() >= 5 { break }
+                if (k_i == 0 || (k_i < writes.len() && writes[k_i])) && !keys[k_i].reserved() && keys[k_i] != SYSTEM {
+                    sig_addrs.push(keys[k_i])
+                }
+            }
+            l.market.explorer.record_sig(ok_seal, l.market.slot, l.market.now.to_u32(), true, sig_addrs)
+        }
+    }
+}
+
+/// Runs lightweight per-tx observers (SOL price, replay ring, funders, fee oracle) before full-replay parallel execution.
+priv fn Live.observe_full_replay_txs(
+    mut l: Live,
+    block_raws: [Vec<u8>],
+    mut acc: ExpBlockAcc,
+    mut ring_slot: ReplaySlot,
+) -> Vec<(bool, Vec<Key>, Vec<bool>, Vec<Key>)> {
+    let meta: Vec<(bool, Vec<Key>, Vec<bool>, Vec<Key>)> = Vec.with_capacity(block_raws.len())
+    for i in 0..block_raws.len() {
+        let raw: [u8] = block_raws[i]
+        l.count.seen += 1
+        let (blind, keys, writes, pre_stale) = inspect_full_replay_tx(l.bank.store, raw)
+        if blind { l.count.dark += 1 }
+        if read_transaction(raw) is .Some(t) {
+            if t.keys.len() > 0 {
+                l.market.price_sol(t.keys[0], raw)
+                if !is_vote_only(t, keys) && ring_slot.bytes + raw.len() <= l.scale.replay_max_bytes {
+                    ring_slot.bytes += raw.len()
+                    ring_slot.txs.push(raw.to_vec())
+                }
+                let key_cap = if blind { t.own } else { keys.len() }
+                let fund_len_before = l.market.funders.ring.len()
+                let fund_cur_before = l.market.funders.cursor
+                l.market.hear_funders(l.bank.store, t, raw, keys, writes, key_cap)
+                l.market.exp_record_step_funding(t, raw, keys, fund_len_before, fund_cur_before, mut acc)
+                l.market.fees.hear_tx(t, raw, keys, writes)
+            }
+        }
+        meta.push((blind, move keys, move writes, move pre_stale))
+    }
+    meta
+}
+
+/// Finalizes a confirmed block: freezes SIMD-0223 `bank_hash`, compares against `BlockFooterV1.bank_hash`,
+/// enforces strict fail-closed divergence rules, records diagnostics, and advances market/explorer/spec state.
+priv fn Live.finish_block(
+    mut l: Live,
+    slot: u64,
+    parent: u64,
+    start: u64,
+    last: Key,
+    tx_count: u32,
+    ran_before: u64,
+    passed_before: u64,
+    gap: bool,
+    footer_bh: Option<[u8; 32]>,
+    collector: FeeCollector,
+    acc: ExpBlockAcc,
+    move ring_slot: ReplaySlot,
+    move stats: BlockExecStats,
+    parallel_waves: u64,
+    mode_override: Option<str>,
+) {
+    l.bank.tracker.last_block_had_gap = gap
+    l.bank.tracker.last_block_executed_txs = stats.executed
+    l.bank.tracker.last_block_unknown_txs = stats.unknown
+    l.bank.tracker.last_block_failed_txs = stats.failed
+    l.bank.tracker.last_divergence_keys = if !stats.suspect_keys.is_empty() {
+        move stats.suspect_keys
+    } else {
+        move stats.mutated_keys
+    }
+    let fr = l.bank.freeze_slot_bank_hash(last, collector, footer_bh)
+    if !fr.matched && l.bank.tracker.last_divergence_log.len() > 0 && (fr.footer_present || stats.unknown > 0 || gap) {
+        l.pending_divergence_logs.push(l.bank.tracker.last_divergence_log.clone())
+    }
+    l.before = last
+    l.push_replay_slot(move ring_slot)
+    l.open_letters(slot)
+    for quote in move std.mem.take(mut l.market.quotes) { l.wish_for(quote) }
+    l.count.blocks += 1
+    l.count.last_ns = std.perf.now_ns() - start
+    l.count.all_ns += l.count.last_ns
+    l.bank.tracker.slot = slot
+    l.bank.tracker.parent_slot = parent
+    l.bank.tracker.replay_us = l.count.last_ns / 1000
+    l.bank.tracker.parallel_waves = if parallel_waves > 0 { parallel_waves } else { 1 }
+    if mode_override is .Some(m) { l.bank.tracker.mode = m.clone() }
+    l.market.fees.finish_block(slot, l.market.now)
+    l.market.explorer.record_block(ExpBlock {
+        slot,
+        parent,
+        at: l.market.now,
+        late_ms: l.count.late_ms,
+        tx_count,
+        ran: (l.count.ran - ran_before).to_u32(),
+        passed: (l.count.passed - passed_before).to_u32(),
+        exec_us: (l.count.last_ns / 1000).to_u32(),
+        births: acc.births,
+        swaps: acc.swaps,
+        fundings: acc.fundings,
+        masked_count: acc.masked_count,
+        hash: last,
+    })
+    l.activate_pending_spec_for_parent(slot)
+}
+
 /// A block: its slot, the one it is built on, when it was made, how much later the node was done with it, its last hash, and its transactions.
 priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     let start = std.perf.now_ns()
@@ -745,6 +1118,7 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     l.market.now = made_ms / 1000
     if l.market.since == 0 { l.market.since = l.market.now }
     if gap {
+        l.bank.invalidate_bank_hash()
         l.gap()
         l.epoch_anchored = false
         l.replay = []
@@ -763,10 +1137,30 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     let passed_before = l.count.passed
     let acc = ExpBlockAcc { births: 0, swaps: 0, fundings: 0, masked_count: 0 }
     let ring_slot = ReplaySlot { slot, parent, time: made_ms / 1000, parent_hash, bytes: 0, txs: [] }
-    for _ in 0..tx_count.to_u64() {
-        let size = r.u16_le()?.to_u64()
-        l.step(r.take(size)?, mut acc, mut ring_slot)
+    let stats = BlockExecStats { executed: 0, unknown: 0, failed: 0, suspect_keys: [], mutated_keys: [] }
+    let parallel_waves: u64 = 1
+    let mode_override: Option<str> = .None
+    let collector = FeeCollector.None
+
+    if l.full_replay {
+        let block_raws: Vec<Vec<u8>> = Vec.with_capacity(tx_count.to_u64())
+        for _ in 0..tx_count.to_u64() {
+            let size = r.u16_le()?.to_u64()
+            block_raws.push(r.take(size)?.to_vec())
+        }
+        let tx_meta = l.observe_full_replay_txs(block_raws, mut acc, mut ring_slot)
+        let exec_res = execute_sealevel_parallel(mut l.bank, block_raws, l.full_replay_workers)
+        parallel_waves = exec_res.schedule.wave_count()
+        mode_override = .Some("full-replay-sealevel")
+        collector = l.full_replay_collector
+        l.finish_full_replay_txs(block_raws, tx_meta, exec_res, mut acc, mut stats)
+    } else {
+        for _ in 0..tx_count.to_u64() {
+            let size = r.u16_le()?.to_u64()
+            l.step(r.take(size)?, mut acc, mut ring_slot, mut stats)
+        }
     }
+
     let footer_bh: Option<[u8; 32]> = if r.remaining() >= 32 {
         let slice = r.take(32)?
         let arr: [u8; 32] = [0u8; 32]
@@ -775,35 +1169,80 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     } else {
         .None
     }
-    let _ = l.bank.freeze_slot_bank_hash(last, .None, footer_bh)
-    l.before = last
-    l.push_replay_slot(move ring_slot)
-    l.open_letters(slot)
-    for quote in move std.mem.take(mut l.market.quotes) { l.wish_for(quote) }
-    l.count.blocks += 1
-    l.count.last_ns = std.perf.now_ns() - start
-    l.count.all_ns += l.count.last_ns
-    l.bank.tracker.slot = slot
-    l.bank.tracker.parent_slot = parent
-    l.bank.tracker.replay_us = l.count.last_ns / 1000
-    if l.bank.tracker.parallel_waves == 0 { l.bank.tracker.parallel_waves = 1 }
-    l.market.fees.finish_block(slot, l.market.now)
-    l.market.explorer.record_block(ExpBlock {
-        slot,
-        parent,
-        at: l.market.now,
-        late_ms: l.count.late_ms,
-        tx_count,
-        ran: (l.count.ran - ran_before).to_u32(),
-        passed: (l.count.passed - passed_before).to_u32(),
-        exec_us: (l.count.last_ns / 1000).to_u32(),
-        births: acc.births,
-        swaps: acc.swaps,
-        fundings: acc.fundings,
-        masked_count: acc.masked_count,
-        hash: last,
-    })
-    l.activate_pending_spec_for_parent(slot)
+    l.finish_block(
+        slot, parent, start, last, tx_count, ran_before, passed_before, gap, footer_bh,
+        collector, acc, move ring_slot, move stats, parallel_waves, mode_override,
+    )
+    .Some(())
+}
+
+/// Multi-threaded variant of `Live.block` used in `Live.talk`: runs full-replay blocks via
+/// `execute_sealevel_parallel_threaded` on real OS threads while preserving bit-for-bit sequential parity.
+priv fn Live.block_threaded(mut l: Live, mut r: std.bytes.Reader) -> Option<()> needs { std.sys.Threads } {
+    if !l.full_replay { return l.block(mut r) }
+    let start = std.perf.now_ns()
+    let slot = r.u64_le()?
+    let parent = r.u64_le()?
+    let rb_slot = match l.bank.spec_slot() { .Some((ss, _)) => ss, .None => slot }
+    if l.bank.spec_reconcile_confirmed(slot, parent) is .Some(rb) {
+        l.spec_rollbacks += 1
+        l.pending_spec_rollbacks.push((rb_slot, move rb))
+    }
+    l.prune_pending_early(slot)
+    let made_ms = r.u64_le()?
+    l.count.late_ms = r.u64_le()?
+    let last = key_at(r.take(32)?, 0)
+    let gap = l.market.slot > 0 && parent != l.market.slot
+    l.open_letters(parent)
+    l.drop_letters(parent, slot)
+    l.market.slot = slot
+    l.market.now = made_ms / 1000
+    if l.market.since == 0 { l.market.since = l.market.now }
+    if gap {
+        l.bank.invalidate_bank_hash()
+        l.gap()
+        l.epoch_anchored = false
+        l.replay = []
+        l.replay_bytes = 0
+    }
+    let parent_hash = l.before
+    let proposed_ns = made_ms.saturating_mul(1_000_000)
+    l.bank.enter_block_slot(slot, parent, l.last_made_ns, proposed_ns, parent_hash)
+    l.last_made_ns = proposed_ns
+    let tx_count = r.u32_le()?
+    if l.epoch_anchored && !gap && slot > l.epoch_anchor_slot {
+        l.block_height += 1
+        l.tx_total += tx_count.to_u64()
+    }
+    let ran_before = l.count.ran
+    let passed_before = l.count.passed
+    let acc = ExpBlockAcc { births: 0, swaps: 0, fundings: 0, masked_count: 0 }
+    let ring_slot = ReplaySlot { slot, parent, time: made_ms / 1000, parent_hash, bytes: 0, txs: [] }
+    let stats = BlockExecStats { executed: 0, unknown: 0, failed: 0, suspect_keys: [], mutated_keys: [] }
+
+    let block_raws: Vec<Vec<u8>> = Vec.with_capacity(tx_count.to_u64())
+    for _ in 0..tx_count.to_u64() {
+        let size = r.u16_le()?.to_u64()
+        block_raws.push(r.take(size)?.to_vec())
+    }
+    let tx_meta = l.observe_full_replay_txs(block_raws, mut acc, mut ring_slot)
+    let exec_res = execute_sealevel_parallel_threaded(mut l.bank, block_raws, l.full_replay_workers)
+    let parallel_waves = exec_res.schedule.wave_count()
+    let mode_str = if exec_res.used_threads { "full-replay-sealevel-mt" } else { "full-replay-sealevel" }
+    l.finish_full_replay_txs(block_raws, tx_meta, exec_res, mut acc, mut stats)
+
+    let footer_bh: Option<[u8; 32]> = if r.remaining() >= 32 {
+        let slice = r.take(32)?
+        let arr: [u8; 32] = [0u8; 32]
+        for bi in 0..32 { arr[bi] = slice[bi] }
+        if !std.bytes.eq(arr, [0u8; 32]) { .Some(arr) } else { .None }
+    } else {
+        .None
+    }
+    l.finish_block(
+        slot, parent, start, last, tx_count, ran_before, passed_before, gap, footer_bh,
+        l.full_replay_collector, acc, move ring_slot, move stats, parallel_waves, .Some(mode_str),
+    )
     .Some(())
 }
 
@@ -844,23 +1283,29 @@ priv fn Live.cares_venue(l: Live, one: Key) -> bool {
     l.market.venues.by_pool.contains(one)
 }
 
-/// A transaction. Most have nothing to do with coins.
-priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: ReplaySlot) {
+/// A transaction in incremental coin-tracking mode. Records any skipped/unknown transactions in `stats`
+/// so `freeze_slot_bank_hash` fails closed whenever full-block coverage was incomplete.
+priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: ReplaySlot, mut stats: BlockExecStats) {
     l.count.seen += 1
-    let .Some(t) = read_transaction(raw) else { return }
-    if t.keys.len() == 0 { return }
+    let .Some(t) = read_transaction(raw) else { stats.unknown += 1; return }
+    if t.keys.len() == 0 { stats.unknown += 1; return }
     l.market.price_sol(t.keys[0], raw)
     // Its accounts, those out of lookup tables included, and whether it may write to them.
     let (keys, writes) = (t.keys.clone(), t.writable.clone())
     let blind = false
     for one in t.lendings {
         let stands = l.bank.store.place(one.table)
-        if stands == NO_PLACE { blind = true; if l.doubts.ready { l.lack(one.table) }; continue }
+        if stands == NO_PLACE {
+            blind = true
+            push_diag_key(mut stats.suspect_keys, one.table)
+            if l.doubts.ready { l.lack(one.table) }
+            continue
+        }
         let table: view Account = l.bank.store.kept[stands].account
         for i in 0..one.writables + one.readables {
             let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
             let at = 56 + raw[place].to_u64() * 32
-            if at + 32 <= table.data.len() { keys.push(key_at(table.data, at)); writes.push(i < one.writables) } else { blind = true }
+            if at + 32 <= table.data.len() { keys.push(key_at(table.data, at)); writes.push(i < one.writables) } else { blind = true; push_diag_key(mut stats.suspect_keys, one.table) }
         }
     }
     if blind { l.count.dark += 1 }
@@ -883,9 +1328,13 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
             if want_coin && want_venue { break }
         }
     }
-    let run_it = want_coin || (want_venue && !blind && l.bank.spent < l.scale.venue_patience_ns)
+    let run_it = l.full_replay || want_coin || (want_venue && !blind && l.bank.spent < l.scale.venue_patience_ns)
     if !run_it {
         if try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
+            stats.executed += 1
+            for i in 0..keys.len() {
+                if writes[i] && !keys[i].reserved() { push_diag_key(mut stats.mutated_keys, keys[i]) }
+            }
             l.bank.tracker.sig_count += t.signers
             l.bank.sync_tracker_lthash()
             if exp_read_seal(raw, t.signers) is .Some(fp_seal) {
@@ -899,8 +1348,12 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
                 l.market.explorer.record_sig(fp_seal, l.market.slot, l.market.now.to_u32(), true, sig_addrs)
             }
         } else {
+            stats.unknown += 1
             for i in 0..keys.len() {
-                if writes[i] && !keys[i].reserved() { l.bank.store.spoil(keys[i]) }
+                if writes[i] && !keys[i].reserved() {
+                    l.bank.store.spoil(keys[i])
+                    push_diag_key(mut stats.suspect_keys, keys[i])
+                }
             }
         }
         return
@@ -911,10 +1364,22 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
     for i in 0..64 { seal[i] = raw[from + i] }
     l.count.ran += 1
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
+    if blind || outcome_is_unknown(o) {
+        stats.unknown += 1
+        for i in 0..keys.len() {
+            if writes[i] && !keys[i].reserved() { push_diag_key(mut stats.suspect_keys, keys[i]) }
+        }
+    } else {
+        stats.executed += 1
+        for i in 0..keys.len() {
+            if writes[i] && !keys[i].reserved() { push_diag_key(mut stats.mutated_keys, keys[i]) }
+        }
+    }
     if o.refusal is .Some(_) {
+        if !blind && !outcome_is_unknown(o) { stats.failed += 1 }
         if want_coin {
             l.doubt(t, raw, keys, writes, seal, blind)
-        } else {
+        } else if want_venue {
             l.venue_doubt(t, raw, keys, writes)
         }
         return
@@ -1294,8 +1759,11 @@ pub fn follow(
     for i in 0..16 { secret[i] = dice[i] }
     let l = Live.new(world, std.crypto.SipKey.from_bytes(secret))?
     l.apply_scale(move scale)
+    if std.sys.Env.var_non_empty("SVM_FULL_REPLAY") is .Some(v) {
+        if scale_flag_on(v) { l.set_full_replay(true) }
+    }
     std.sys.Stdio.eprintln(
-        "svm scale: bare_metal=${l.scale.bare_metal} store=${l.scale.store_full}/${l.scale.store_heavy / 1_048_576}MiB replay=${l.scale.replay_slots}/${l.scale.replay_max_bytes / 1_048_576}MiB exp=${l.scale.exp_blocks_max}/${l.scale.exp_txs_max} coins=${l.scale.coins_max} funders=${l.scale.funders_max} rpc_lacks=${l.scale.rpc_lacks_most}/${l.scale.rpc_lacks_once}",
+        "svm scale: bare_metal=${l.scale.bare_metal} full_replay=${l.full_replay} store=${l.scale.store_full}/${l.scale.store_heavy / 1_048_576}MiB replay=${l.scale.replay_slots}/${l.scale.replay_max_bytes / 1_048_576}MiB exp=${l.scale.exp_blocks_max}/${l.scale.exp_txs_max} coins=${l.scale.coins_max} funders=${l.scale.funders_max} rpc_lacks=${l.scale.rpc_lacks_most}/${l.scale.rpc_lacks_once}",
     )
     let at = std.sys.SocketAddr.parse(address)?
     if store_path != "" {
@@ -1378,7 +1846,7 @@ priv fn Live.talk(
     mut last_save: u64,
     store_saver: Option<Saver>,
     mut last_store_save: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { std.sys.IoError } {
     let line = std.sys.Net.connect(at, .None)?
     defer std.sys.Net.close_quiet(move line)
     std.sys.Net.send(line, std.bytes.of_str("GET /pipe HTTP/1.1\r\nx-send-key: $word\r\n\r\n"))?
@@ -1456,8 +1924,12 @@ priv fn Live.talk(
             let size = std.bytes.load_u32_le(heard, from).to_u64()
             if size == 0 || size > LINE_MOST { fail std.sys.io(.Invalid, "the node says something odd") }
             if heard.len() < from + 4 + size { break }
-            let back = l.take(heard.view_range(from + 4, from + 4 + size))
+            let back = l.take_threaded(heard.view_range(from + 4, from + 4 + size))
             from += 4 + size
+            if !l.pending_divergence_logs.is_empty() {
+                let dlogs = std.mem.take(mut l.pending_divergence_logs)
+                for msg in move dlogs { std.sys.Stdio.eprintln(msg) }
+            }
             if back is .Some(text) { std.sys.Net.send(line, text)? }
             l.flush_spec_rollbacks(mut spec_shm)
             l.see_clerk(clerk)

@@ -100,6 +100,19 @@ pub struct BankHashTracker {
     last_match: bool = false
     anchored: bool = false
     mode: str = "incremental"
+    /// True ONLY when the latest frozen slot's computed `bank_hash` matched `BlockFooterV1.bank_hash`
+    /// byte-for-byte with zero slot gaps and zero unknown/skipped transactions.
+    bank_hash_verified: bool = false
+    last_block_had_gap: bool = false
+    last_block_executed_txs: u64 = 0
+    last_block_unknown_txs: u64 = 0
+    last_block_failed_txs: u64 = 0
+    first_divergence_slot: u64 = 0
+    first_divergence_log: str = ""
+    last_divergence_slot: u64 = 0
+    last_divergence_reason: str = ""
+    last_divergence_log: str = ""
+    last_divergence_keys: Vec<Key> = []
 }
 
 pub fn BankHashTracker.new(initial_lthash: LtHash) -> BankHashTracker {
@@ -123,6 +136,17 @@ pub fn BankHashTracker.new(initial_lthash: LtHash) -> BankHashTracker {
         last_match: false,
         anchored: false,
         mode: "incremental",
+        bank_hash_verified: false,
+        last_block_had_gap: false,
+        last_block_executed_txs: 0,
+        last_block_unknown_txs: 0,
+        last_block_failed_txs: 0,
+        first_divergence_slot: 0,
+        first_divergence_log: "",
+        last_divergence_slot: 0,
+        last_divergence_reason: "",
+        last_divergence_log: "",
+        last_divergence_keys: [],
     }
 }
 
@@ -196,6 +220,9 @@ pub struct Bank {
     spent: u64
     /// Active reversible mid-slot speculative overlay, if any.
     spec: Option<SpecSlot> = .None
+    /// True ONLY when the latest frozen slot's computed `bank_hash` matched `BlockFooterV1.bank_hash`
+    /// with zero slot gaps and zero unknown/skipped transactions.
+    bank_hash_verified: bool = false
     /// Incremental SIMD-0215 `AccountsLtHash` + SIMD-0223 `bank_hash` consensus state tracker.
     tracker: BankHashTracker
 }
@@ -224,8 +251,97 @@ pub fn Bank.new(move store: Store, move watched: Vec<Key>) -> Bank {
     Bank {
         store: move store, watched: move watched, logging: false, log_most: LOG_MOST, nonce: durable(SYSTEM),
         generous: true, patience: PATIENCE, sim_patience: SIM_PATIENCE, spent: 0,
+        bank_hash_verified: false,
         tracker: BankHashTracker.new(initial_lt),
     }
+}
+
+/// Returns true ONLY when the bank's latest computed `bank_hash` genuinely matched `BlockFooterV1.bank_hash`
+/// with zero gaps and zero unknown transactions.
+pub fn Bank.is_bank_hash_verified(b: Bank) -> bool {
+    b.bank_hash_verified && b.tracker.bank_hash_verified
+}
+
+/// Immediately revokes verified bank_hash status (fail-closed on any gap, unknown tx, or hash mismatch).
+pub fn Bank.invalidate_bank_hash(mut b: Bank) {
+    b.bank_hash_verified = false
+    b.tracker.bank_hash_verified = false
+    b.tracker.last_match = false
+    b.tracker.matched_streak = 0
+}
+
+/// Formats an actionable single-line bank_hash divergence diagnostic for stderr logging and `/market/bankhash`.
+pub fn format_bankhash_divergence(
+    slot: u64,
+    expected: [u8; 32],
+    computed: [u8; 32],
+    executed_txs: u64,
+    unknown_txs: u64,
+    failed_txs: u64,
+    reason: str,
+    keys: [Key],
+) -> str {
+    let zero: [u8; 32] = [0u8; 32]
+    let expected_s = if std.bytes.eq(expected, zero) { "none" } else { (Key { bytes: expected }).text() }
+    let computed_s = if std.bytes.eq(computed, zero) { "none" } else { (Key { bytes: computed }).text() }
+    let out = std.bytes.Bytes.with_capacity(256 + keys.len() * 48)
+    out.push_str("BANKHASH DIVERGENCE slot=")
+    out.push_u64(slot)
+    out.push_str(" reason=")
+    out.push_str(reason)
+    out.push_str(" expected=")
+    out.push_str(expected_s)
+    out.push_str(" computed=")
+    out.push_str(computed_s)
+    out.push_str(" executed_txs=")
+    out.push_u64(executed_txs)
+    out.push_str(" unknown_txs=")
+    out.push_u64(unknown_txs)
+    out.push_str(" failed_txs=")
+    out.push_u64(failed_txs)
+    out.push_str(" keys=[")
+    let cap = less(keys.len(), 16)
+    for i in 0..cap {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(keys[i].text())
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Latches fail-closed divergence state and diagnostics on `b` and `b.tracker`.
+pub fn Bank.record_divergence(
+    mut b: Bank,
+    slot: u64,
+    expected: [u8; 32],
+    computed: [u8; 32],
+    reason: str,
+    keys: [Key],
+) -> str {
+    b.invalidate_bank_hash()
+    let capped: Vec<Key> = []
+    for i in 0..less(keys.len(), 16) {
+        if !holds(capped, keys[i]) { capped.push(keys[i]) }
+    }
+    let msg = format_bankhash_divergence(
+        slot,
+        expected,
+        computed,
+        b.tracker.last_block_executed_txs,
+        b.tracker.last_block_unknown_txs,
+        b.tracker.last_block_failed_txs,
+        reason,
+        capped,
+    )
+    b.tracker.last_divergence_slot = slot
+    b.tracker.last_divergence_reason = reason.clone()
+    b.tracker.last_divergence_log = msg.clone()
+    b.tracker.last_divergence_keys = move capped
+    if b.tracker.first_divergence_slot == 0 {
+        b.tracker.first_divergence_slot = slot
+        b.tracker.first_divergence_log = msg.clone()
+    }
+    msg
 }
 
 /// Synchronizes `b.tracker.running_lthash` and `b.tracker.last_lthash_checksum` from `b.store.lthash`.
@@ -235,6 +351,7 @@ pub fn Bank.sync_tracker_lthash(mut b: Bank) {
 }
 
 /// Anchors `b` to a known parent slot's `(parent_bank_hash, base_lthash)` snapshot for live incremental verification.
+/// Keeps `bank_hash_verified = false` until an actual replayed block matches `BlockFooterV1.bank_hash`.
 pub fn Bank.anchor_bank_hash(mut b: Bank, parent_slot: u64, parent_bank_hash: [u8; 32], base_lthash: LtHash) {
     b.store.set_lthash_anchor(base_lthash)
     b.tracker.running_lthash = LtHash { limbs: base_lthash.limbs }
@@ -243,6 +360,19 @@ pub fn Bank.anchor_bank_hash(mut b: Bank, parent_slot: u64, parent_bank_hash: [u
     b.tracker.parent_slot = parent_slot
     b.tracker.slot = parent_slot
     b.tracker.anchored = true
+    b.bank_hash_verified = false
+    b.tracker.bank_hash_verified = false
+    b.tracker.last_match = false
+    b.tracker.last_block_had_gap = false
+    b.tracker.last_block_executed_txs = 0
+    b.tracker.last_block_unknown_txs = 0
+    b.tracker.last_block_failed_txs = 0
+    b.tracker.first_divergence_slot = 0
+    b.tracker.first_divergence_log = ""
+    b.tracker.last_divergence_slot = 0
+    b.tracker.last_divergence_reason = ""
+    b.tracker.last_divergence_log = ""
+    b.tracker.last_divergence_keys = []
 }
 
 /// Applies runtime execution patience budgets and store capacity limits from `scale`.
@@ -458,6 +588,10 @@ pub fn Bank.enter(mut b: Bank, slot: u64, time: u64, hash: Key) {
         b.tracker.sig_count = 0
         b.tracker.slot_base_fees = 0
         b.tracker.slot_priority_fees = 0
+        b.tracker.last_block_executed_txs = 0
+        b.tracker.last_block_unknown_txs = 0
+        b.tracker.last_block_failed_txs = 0
+        b.tracker.last_block_had_gap = false
         b.roll_slot_hashes(parent_slot, hash)
         b.roll_recent_blockhashes(hash)
         let _ = b.update_slot_history(parent_slot, slot)
@@ -487,6 +621,9 @@ pub fn Bank.enter_block_slot(
         b.tracker.sig_count = 0
         b.tracker.slot_base_fees = 0
         b.tracker.slot_priority_fees = 0
+        b.tracker.last_block_executed_txs = 0
+        b.tracker.last_block_unknown_txs = 0
+        b.tracker.last_block_failed_txs = 0
         b.roll_slot_hashes(parent_slot, parent_poh_hash)
         b.roll_recent_blockhashes(parent_poh_hash)
         let _ = b.update_slot_history(parent_slot, slot)
@@ -523,6 +660,10 @@ pub fn Bank.enter_consensus(
     b.tracker.sig_count = 0
     b.tracker.slot_base_fees = 0
     b.tracker.slot_priority_fees = 0
+    b.tracker.last_block_executed_txs = 0
+    b.tracker.last_block_unknown_txs = 0
+    b.tracker.last_block_failed_txs = 0
+    b.tracker.last_block_had_gap = false
     b.tracker.anchored = true
 
     b.update_clock_from_footer_ns(slot, parent_time_ns, proposed_time_ns, ns_per_slot)
@@ -558,6 +699,10 @@ pub fn Bank.enter_with_bank_hash(
     b.tracker.sig_count = 0
     b.tracker.slot_base_fees = 0
     b.tracker.slot_priority_fees = 0
+    b.tracker.last_block_executed_txs = 0
+    b.tracker.last_block_unknown_txs = 0
+    b.tracker.last_block_failed_txs = 0
+    b.tracker.last_block_had_gap = false
     b.tracker.anchored = true
 
     b.update_clock_simd0326(slot, time.to_i64(), slot_delta_secs)
@@ -675,6 +820,7 @@ pub fn Bank.freeze_slot_bank_hash(
     b.tracker.parent_bank_hash = computed
     b.tracker.anchored = true
 
+    let block_clean = !b.tracker.last_block_had_gap && b.tracker.last_block_unknown_txs == 0
     let zero: [u8; 32] = [0u8; 32]
     let footer_present = false
     let footer_bytes: [u8; 32] = zero
@@ -683,18 +829,42 @@ pub fn Bank.freeze_slot_bank_hash(
         footer_present = true
         footer_bytes = fbh
         b.tracker.last_footer_bank_hash = fbh
-        b.tracker.verified_slots += 1
-        matched = std.bytes.eq(computed, fbh)
+        let hash_eq = std.bytes.eq(computed, fbh)
+        matched = hash_eq && block_clean
         b.tracker.last_match = matched
+        b.tracker.bank_hash_verified = matched
+        b.bank_hash_verified = matched
         if matched {
+            b.tracker.verified_slots += 1
             b.tracker.matched_streak += 1
         } else {
             b.tracker.matched_streak = 0
             b.tracker.mismatches += 1
+            let reason = if !hash_eq && b.tracker.last_block_unknown_txs > 0 {
+                "hash_mismatch+unknown_tx"
+            } else if !hash_eq && b.tracker.last_block_had_gap {
+                "hash_mismatch+slot_gap"
+            } else if !hash_eq {
+                "hash_mismatch"
+            } else if b.tracker.last_block_had_gap {
+                "slot_gap"
+            } else {
+                "unknown_tx"
+            }
+            let diag_keys = b.tracker.last_divergence_keys.clone()
+            let _ = b.record_divergence(slot, fbh, computed, reason, diag_keys)
         }
     } else {
         b.tracker.last_footer_bank_hash = zero
         b.tracker.last_match = false
+        b.tracker.bank_hash_verified = false
+        b.bank_hash_verified = false
+        if !block_clean {
+            b.tracker.matched_streak = 0
+            let reason = if b.tracker.last_block_had_gap { "slot_gap" } else { "unknown_tx" }
+            let diag_keys = b.tracker.last_divergence_keys.clone()
+            let _ = b.record_divergence(slot, zero, computed, reason, diag_keys)
+        }
     }
 
     SlotFreezeResult {
@@ -714,20 +884,43 @@ pub fn Bank.freeze_slot_bank_hash(
 }
 
 /// Verifies an externally supplied `BlockFooterV1.bank_hash` against `b.tracker.last_computed_bank_hash`,
-/// updating `verified_slots`, `matched_streak`, `mismatches`, and `last_match`.
+/// incrementing `verified_slots` and setting `bank_hash_verified = true` ONLY on a genuine byte-for-byte match
+/// with zero gaps and zero unknown transactions (strict fail-closed).
 pub fn Bank.verify_footer_bank_hash(mut b: Bank, footer_bank_hash: [u8; 32]) -> bool {
     let zero: [u8; 32] = [0u8; 32]
-    if std.bytes.eq(footer_bank_hash, zero) { return false }
+    if std.bytes.eq(footer_bank_hash, zero) {
+        b.invalidate_bank_hash()
+        return false
+    }
     b.tracker.last_footer_bank_hash = footer_bank_hash
-    b.tracker.verified_slots += 1
-    let matched = !std.bytes.eq(b.tracker.last_computed_bank_hash, zero)
+    let block_clean = !b.tracker.last_block_had_gap && b.tracker.last_block_unknown_txs == 0
+    let hash_eq = !std.bytes.eq(b.tracker.last_computed_bank_hash, zero)
         && std.bytes.eq(b.tracker.last_computed_bank_hash, footer_bank_hash)
+    let matched = hash_eq && block_clean
     b.tracker.last_match = matched
+    b.tracker.bank_hash_verified = matched
+    b.bank_hash_verified = matched
     if matched {
+        b.tracker.verified_slots += 1
         b.tracker.matched_streak += 1
     } else {
         b.tracker.matched_streak = 0
         b.tracker.mismatches += 1
+        let reason = if !hash_eq && b.tracker.last_block_unknown_txs > 0 {
+            "hash_mismatch+unknown_tx"
+        } else if !hash_eq && b.tracker.last_block_had_gap {
+            "hash_mismatch+slot_gap"
+        } else if !hash_eq {
+            "hash_mismatch"
+        } else if b.tracker.last_block_had_gap {
+            "slot_gap"
+        } else {
+            "unknown_tx"
+        }
+        let diag_keys = b.tracker.last_divergence_keys.clone()
+        let computed = b.tracker.last_computed_bank_hash
+        let slot = b.tracker.slot
+        let _ = b.record_divergence(slot, footer_bank_hash, computed, reason, diag_keys)
     }
     matched
 }
@@ -1235,11 +1428,22 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
         // From here on the store misses the data of these accounts: every way out leads through `settle`.
         let refusal = r.charge_payer(b.store, fee)
         if refusal is .Some(why) {
+            if why == NO_PAYER && r.held[0].place == NO_PLACE { r.doubt = true }
             r.settle(mut b.store, false, false)
             return unrun(why, r.doubt)
         }
         if size > terms.loaded { refusal = .Some(LOADED_TOO_MUCH) }
-        if refusal is .None { refusal = r.check_programs(t) }
+        if refusal is .None {
+            refusal = r.check_programs(t)
+            if refusal == .Some(NOT_A_PROGRAM) {
+                for order in t.orders {
+                    if r.held[order.program].key != NATIVE_LOADER && r.held[order.program].place == NO_PLACE {
+                        r.doubt = true
+                        break
+                    }
+                }
+            }
+        }
         let ran = refusal is .None
         if ran { refusal = r.run_all(b.store, t, raw) }
         if refusal is .None { refusal = r.check_rent(b.store) }
@@ -1691,6 +1895,13 @@ pub const BSPEC_MAGIC: [u8; 4] = [0x42, 0x53, 0x50, 0x43]
 pub const BSPEC_VERSION: u8 = 1
 pub const BSPEC_KIND_DELTA: u8 = 1
 pub const BSPEC_KIND_ROLLBACK: u8 = 2
+/// Explicit 3-state per-transaction execution status byte in `BSPEC` v1 wire frames:
+///   - `0` (`BSPEC_TX_UNKNOWN`): could not execute / missing or stale account / unsupported program / unsure
+///   - `1` (`BSPEC_TX_OK`): executed cleanly with complete account state and succeeded
+///   - `2` (`BSPEC_TX_FAILED`): executed cleanly with complete account state to a real on-chain runtime failure
+pub const BSPEC_TX_UNKNOWN: u8 = 0
+pub const BSPEC_TX_OK: u8 = 1
+pub const BSPEC_TX_FAILED: u8 = 2
 /// Set in `BSPEC` delta `flags` when per-batch time budget cut off remaining transactions.
 pub const BSPEC_FLAG_BUDGET_HIT: u8 = 0x80
 /// Rollback reason emitted when a confirmed block arrives with mismatched `(slot, parent)`.
@@ -1720,11 +1931,35 @@ pub enum BtapEarlyFrame {
 }
 
 /// One speculatively executed transaction record serialized inside a `BSPEC` v1 `SpecDelta` frame.
+/// `status` uses the explicit 3-state contract: `BSPEC_TX_UNKNOWN (0)`, `BSPEC_TX_OK (1)`, `BSPEC_TX_FAILED (2)`.
 pub struct SpecTxOut {
     sig: [u8; 64]
-    ok: bool
+    status: u8
     cu: u64
     logs: Vec<u8>
+}
+
+pub fn SpecTxOut.is_ok(t: SpecTxOut) -> bool { t.status == BSPEC_TX_OK }
+pub fn SpecTxOut.is_unknown(t: SpecTxOut) -> bool { t.status == BSPEC_TX_UNKNOWN }
+pub fn SpecTxOut.is_failed(t: SpecTxOut) -> bool { t.status == BSPEC_TX_FAILED }
+
+/// Classifies a speculative `SimOutcome` into the explicit 3-state `BSPEC` v1 wire status byte.
+pub fn classify_spec_tx_status(sim: SimOutcome) -> u8 {
+    if !sim.sure || !sim.missing.is_empty() || !sim.stale.is_empty() {
+        return BSPEC_TX_UNKNOWN
+    }
+    match sim.refusal {
+        .None => BSPEC_TX_OK,
+        .Some(.Unknown) => BSPEC_TX_UNKNOWN,
+        .Some(.Instruction { index: _, why }) => {
+            if why == UNSUPPORTED_PROGRAM || why == UNSUPPORTED_SYSVAR {
+                BSPEC_TX_UNKNOWN
+            } else {
+                BSPEC_TX_FAILED
+            }
+        },
+        .Some(_) => BSPEC_TX_FAILED,
+    }
 }
 
 /// One speculatively mutated account record serialized inside a `BSPEC` v1 `SpecDelta` frame.
@@ -1971,7 +2206,7 @@ pub fn encode_solana_entries(num_hashes: u64, entry_hash: Key, txs: [Vec<u8>]) -
 ///   magic("BSPC", 4B) | version(1u8) | kind(1=SpecDelta|2=SpecRollback) |
 ///   slot(u64 LE) | parent(u64 LE) | set_idx(u32 LE) | flags(u8) |
 ///   fec_done_ns(u64 LE) | svm_done_ns(u64 LE) |
-///   tx_count(u32 LE) | txs[sig(64B), ok(1B), cu(u64 LE), logs_len(u32 LE), logs] |
+///   tx_count(u32 LE) | txs[sig(64B), status(1B: 0=UNKNOWN|1=OK|2=FAILED), cu(u64 LE), logs_len(u32 LE), logs] |
 ///   acct_count(u32 LE) | accts[key(32B), owner(32B), lamports(u64 LE), exec(1B), data_len(u32 LE), data]
 pub fn encode_bspec_v1(f: BspecFrame) -> Vec<u8> {
     let est: u64 = 51
@@ -1990,7 +2225,8 @@ pub fn encode_bspec_v1(f: BspecFrame) -> Vec<u8> {
     out.push_u32_le(f.txs.len().to_u32())
     for tx in f.txs {
         out.push_bytes(tx.sig)
-        out.push(if tx.ok { 1 } else { 0 })
+        let st = if tx.status <= BSPEC_TX_FAILED { tx.status } else { BSPEC_TX_UNKNOWN }
+        out.push(st)
         out.push_u64_le(tx.cu)
         out.push_u32_le(tx.logs.len().to_u32())
         out.push_bytes(tx.logs)
@@ -2028,12 +2264,12 @@ pub fn decode_bspec_v1(bytes: [u8]) -> Option<BspecFrame> {
         let sig_slice = r.take(64)?
         let sig: [u8; 64] = [0; 64]
         for i in 0..64 { sig[i] = sig_slice[i] }
-        let ok_b = r.u8()?
-        if ok_b > 1 { return .None }
+        let status = r.u8()?
+        if status > BSPEC_TX_FAILED { return .None }
         let cu = r.u64_le()?
         let logs_len = r.u32_le()?.to_u64()
         let logs = r.take(logs_len)?.to_vec()
-        txs.push(SpecTxOut { sig, ok: ok_b == 1, cu, logs: move logs })
+        txs.push(SpecTxOut { sig, status, cu, logs: move logs })
     }
     let acct_count = r.u32_le()?.to_u64()
     if acct_count > SPEC_ENTRIES_MAX { return .None }
@@ -2322,8 +2558,10 @@ pub fn Bank.spec_apply_entries(
 
         match b.sim_prepare(raw) {
             .Err(sim) => {
+                // Transaction could not prepare/execute (e.g. missing ALT, stale table, incomplete setup):
+                // NEVER falsely mark as on-chain failure; always emit explicit `BSPEC_TX_UNKNOWN (0)`.
                 spec.txs_executed += 1
-                tx_outs.push(SpecTxOut { sig, ok: false, cu: 0, logs: join_sim_logs_bytes(sim.logs) })
+                tx_outs.push(SpecTxOut { sig, status: BSPEC_TX_UNKNOWN, cu: 0, logs: join_sim_logs_bytes(sim.logs) })
             },
             .Ok(prep) => {
                 let wkeys: Vec<Key> = []
@@ -2335,8 +2573,8 @@ pub fn Bank.spec_apply_entries(
                     }
                 }
                 let (sim, r) = b.sim_execute(raw, move prep, false)
-                let ok = sim.refusal is .None && sim.sure
-                if ok {
+                let status = classify_spec_tx_status(sim)
+                if status == BSPEC_TX_OK {
                     r.commit_sim(mut b.store, mut spec.orig, spec.seen)
                     for wk in wkeys { push_unique_key(mut batch_dirty, wk) }
                     spec.txs_passed += 1
@@ -2344,7 +2582,8 @@ pub fn Bank.spec_apply_entries(
                     r.restore(mut b.store)
                 }
                 spec.txs_executed += 1
-                tx_outs.push(SpecTxOut { sig, ok, cu: sim.units, logs: join_sim_logs_bytes(sim.logs) })
+                let cu = if status == BSPEC_TX_UNKNOWN { 0 } else { sim.units }
+                tx_outs.push(SpecTxOut { sig, status, cu, logs: join_sim_logs_bytes(sim.logs) })
             },
         }
     }

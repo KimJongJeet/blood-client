@@ -71,7 +71,7 @@ priv fn near(a: f64, b: f64) -> bool { (a - b).abs() <= b.abs() * 0.000_001 }
 
 /// What a page says, as text.
 priv fn paged(l: Live, path: str) -> str {
-    let made = l.market.page(l.bank.store, std.bytes.of_str(path))
+    let made = l.page(std.bytes.of_str(path))
     match move made { .Some(text) => Vec.into_str(move text) ?? "", .None => "none" }
 }
 
