@@ -441,16 +441,21 @@ priv fn Bank.roll_slot_hashes_checked(mut b: Bank, parent_slot: u64, parent_bank
 
 /// Prepends `(parent_slot, parent_bank_hash)` to rolling `SysvarSlotHashes` (`u64 len` + up to 512 descending entries).
 /// Takes the hash that the parent block names in its footer. Programs draw lots from it, so with any other one they give another result than on the chain.
-/// Without one it uses checked `slot_hashes_roll_parent_bank_hash` whenever an active non-zero `parent_bank_hash` is tracked,
-/// and preserves legacy fixture compatibility via `slot_hashes_add` when unanchored (`parent_bank_hash == 0`).
+/// Where every transaction runs here, whatever sees them is in doubt as long as one is missing.
 priv fn Bank.roll_slot_hashes(mut b: Bank, parent_slot: u64, poh_hash: Key) {
+    let told = b.tracker.told_slot == parent_slot && Key { bytes: b.tracker.told_hash } != SYSTEM
+    if told {
+        let next = slot_hashes_add(b.store.sysvar(SLOT_HASHES) ?? b"", parent_slot, Key { bytes: b.tracker.told_hash })
+        b.write_sysvar(SLOT_HASHES, move next)
+    } else { b.roll_own_hash(parent_slot, poh_hash) }
+    if b.store.whole { b.store.hashed(parent_slot, told) }
+}
+
+/// Without that hash it uses checked `slot_hashes_roll_parent_bank_hash` whenever an active non-zero `parent_bank_hash` is tracked,
+/// and preserves legacy fixture compatibility via `slot_hashes_add` when unanchored (`parent_bank_hash == 0`).
+priv fn Bank.roll_own_hash(mut b: Bank, parent_slot: u64, poh_hash: Key) {
     let existing: [u8] = b.store.sysvar(SLOT_HASHES) ?? b""
     let zero: [u8; 32] = [0u8; 32]
-    if b.tracker.told_slot == parent_slot && !std.bytes.eq(b.tracker.told_hash, zero) {
-        let next = slot_hashes_add(existing, parent_slot, Key { bytes: b.tracker.told_hash })
-        b.write_sysvar(SLOT_HASHES, move next)
-        return
-    }
     if !std.bytes.eq(b.tracker.parent_bank_hash, zero) {
         let pbh = Key { bytes: b.tracker.parent_bank_hash }
         if pbh != poh_hash {
@@ -1260,10 +1265,10 @@ priv fn Bank.sim_execute(mut b: Bank, raw: [u8], move prep: SimPrepared, want_in
     let logs = split_sim_logs(r.log, r.ends)
     let inner = if want_inner { collect_sim_inner(r) } else { [] }
     let return_data: Option<(Key, Vec<u8>)> = if r.answer.len() > 0 { .Some((r.answerer, std.mem.take(mut r.answer))) } else { .None }
-    let sure = missing.is_empty() && stale.is_empty() && !r.doubt
+    let sure = missing.is_empty() && stale.is_empty() && !r.doubt && !r.dim
     let out = SimOutcome {
         sure, refusal, units, loaded_size: size, logs: move logs, return_data: move return_data,
-        inner: move inner, missing: move missing, stale: move stale, doubt: r.doubt || refusal == .Some(.Unknown), unknown: move unknown, after: move stand,
+        inner: move inner, missing: move missing, stale: move stale, doubt: r.doubt || r.dim || refusal == .Some(.Unknown), unknown: move unknown, after: move stand,
     }
     (move out, move r)
 }
@@ -1558,7 +1563,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
         let units = if ran { g.units - r.left } else { 0 }
         let traced = if b.logging { r.traced() } else { [] }
         let guessed = g.purses.len() > 0 || g.sums.len() > 0 || g.prices.len() > 0 || g.units != terms.units
-        let doubt = if done { guessed } else { r.doubt }
+        let doubt = r.dim || (if done { guessed } else { r.doubt })
         r.settle(mut b.store, true, doubt)
         b.tracker.sig_count += tx_sigs
         b.tracker.slot_base_fees = b.tracker.slot_base_fees.saturating_add(base_fee)

@@ -224,7 +224,7 @@ priv fn Run.tell(r: Run, store: Store, mut m: Machine, frame: Frame, key: Key, s
 }
 
 /// Tells a program a part of what one of them says: which one, where to, from where, how many bytes.
-priv fn Run.tell_part(r: Run, store: Store, mut m: Machine, program: Program, frame: Frame) -> u64 fails { Wrong, Broke, Words } {
+priv fn Run.tell_part(mut r: Run, store: Store, mut m: Machine, program: Program, frame: Frame) -> u64 fails { Wrong, Broke, Words } {
     let at = m.register(2)
     let offset = m.register(3)
     let length = m.register(4)
@@ -237,6 +237,7 @@ priv fn Run.tell_part(r: Run, store: Store, mut m: Machine, program: Program, fr
     let .Some(data) = store.sysvar(key) else { return 2 }
     if key == BLOCKHASHES || key == EPOCH_STAKES_TABLE { return 2 }
     if offset + length > data.len() { return 1 }
+    if key == SLOT_HASHES && store.is_stale(key) { r.dim = true }
     put(mut m, at, data[offset..offset + length])?
     0
 }

@@ -71,6 +71,8 @@ pub struct Store {
     swept: u64 = 0
     /// Everything was there for this slot when the first block ran.
     settled: u64 = 0
+    /// The last block whose bank hash nobody has told us, 0 if there is none among those that programs see.
+    unhashed: u64 = 0
 }
 
 /// How many accounts of which we have lost track are remembered.
@@ -228,6 +230,19 @@ pub fn Store.gone(s: Store, key: Key) -> bool {
 
 /// Blocks are missing: whatever somebody may write to can be another one by now. What is pinned stays, the programs and settings.
 pub fn Store.spoil_all(mut s: Store) { for i in 0..s.kept.len() { if s.kept[i].used != FOREVER { s.kept[i].stale = true } } }
+
+/// Programs see the bank hash of block `parent` from now on, and some draw lots from it. Without the right one nobody knows what they do, until it is no
+/// longer among the hashes that they see.
+fn Store.hashed(mut s: Store, parent: u64, right: bool) {
+    let place = s.place(SLOT_HASHES)
+    if place == NO_PLACE { return }
+    if !right { s.unhashed = parent; s.kept[place].stale = true; return }
+    if s.unhashed == 0 { return }
+    let many = slot_hashes_len(s.kept[place].account.data)
+    if many == 0 || std.bytes.load_u64_le(s.kept[place].account.data, 8 + (many - 1) * 40) <= s.unhashed { return }
+    s.unhashed = 0
+    s.kept[place].stale = false
+}
 
 /// The account is as it stands here.
 fn Store.fresh(mut s: Store, key: Key) {

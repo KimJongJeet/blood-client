@@ -89,6 +89,8 @@ pub struct Run {
     /// The value that a nonce account gets in this block.
     nonce: Key
     doubt: bool
+    /// Whether it has seen a bank hash that is another one on the chain.
+    dim: bool = false
     /// Whether what the store does not know is taken to be the way the transaction needs it.
     generous: bool
     /// What would have to be otherwise for it to go through, as far as its failure tells.

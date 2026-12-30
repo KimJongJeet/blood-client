@@ -1157,7 +1157,7 @@ priv fn Live.finish_block(
     mode_override: Option<str>,
 ) {
     l.bank.leave_block_slot(l.last_made_ns)
-    l.results.end(last)
+    l.results.end(last, l.unproven())
     l.bank.tracker.last_block_had_gap = gap
     l.bank.tracker.last_block_executed_txs = stats.executed
     l.bank.tracker.last_block_unknown_txs = stats.unknown

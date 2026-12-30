@@ -233,6 +233,7 @@ fn Live.start_over(mut l: Live, why: str) {
     l.fill.hole = .None
     l.fill.at = 0
     l.fill.base = 0
+    l.fill.run_base = 0
     l.fill.newest = 0
     l.fill.caught = false
     l.fill.begun = std.perf.now_ns()

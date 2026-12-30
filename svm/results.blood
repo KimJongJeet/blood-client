@@ -3,7 +3,8 @@
 /// it down unless somebody asks.
 ///
 /// Everything is little endian. In front of the block stand two slots (`u64`): up to the first one, a second run from a snapshot of the chain has come
-/// to the same accounts as we have; from the second one on, it has not (0: all is well). The block begins with `BRES`, the version (`u8`), its slot and
+/// to the same accounts as we have; from the second one on, it has not (0: all is well). That slot is there as well if the block ran after the engine had
+/// to begin anew, and before a second run from a younger snapshot has gone over it: then it is the first one that ran. The block begins with `BRES`, the version (`u8`), its slot and
 /// its parent (`u64`), its hash (32 bytes), its time in milliseconds (`u64`) and the number of transactions (`u32`). Of a transaction we only tell if
 /// everything that it names was certain before it ran:
 ///
@@ -38,7 +39,8 @@ priv const NO_SUM: u64 = 0xffff_ffff_ffff_ffff
 @derive(Copy)
 priv struct Stood { lamports: u64, purse: Option<(Key, Key, u64)>, newer: bool }
 
-priv struct Ran { slot: u64, told: Vec<u8> }
+/// `from`: the first block that ran since the engine had to begin anew, if nobody had confirmed anything of that yet.
+priv struct Ran { slot: u64, told: Vec<u8>, from: u64 = 0 }
 
 pub struct Results {
     /// When somebody has asked for the last time, in seconds of the chain. 0: nobody has.
@@ -183,13 +185,17 @@ fn Run.traced(r: Run) -> Vec<u8> {
     out
 }
 
+/// Which block was the first one to run here, as long as nobody has confirmed what has run since. Everything goes back to a snapshot that the state
+/// server has just put together, and only a second run from a younger one can tell whether that was right.
+fn Live.unproven(l: Live) -> u64 { if l.fill.on() && l.fill.run_base <= l.fill.base { l.fill.base + 1 } else { 0 } }
+
 /// The block has run, and this is its hash.
-fn Results.end(mut r: Results, hash: Key) {
+fn Results.end(mut r: Results, hash: Key, from: u64) {
     if !r.open() { return }
     for i in 0..32 { r.out[RESULTS_HASH_AT + i] = hash.bytes[i] }
     r.out.put_u32_le(RESULTS_COUNT_AT, r.count)
     r.kept += r.out.len()
-    r.done.push(Ran { slot: r.slot, told: std.mem.take(mut r.out) })
+    r.done.push(Ran { slot: r.slot, told: std.mem.take(mut r.out), from })
     while r.kept > RESULTS_KEPT && r.done.len() > 1 {
         let .Some(old) = taken(mut r.done, 0) else { return }
         r.kept -= old.told.len()
@@ -211,7 +217,8 @@ fn Results.page(r: Results, slot: [u8]) -> Option<Vec<u8>> {
         if one.slot <= after { continue }
         let out: Vec<u8> = Vec.with_capacity(16 + one.told.len())
         out.push_u64_le(r.checked)
-        out.push_u64_le(if r.slot < r.wrong_at + RESULTS_WARNED { r.wrong_from } else { 0 })
+        let wrong: u64 = if r.slot < r.wrong_at + RESULTS_WARNED { r.wrong_from } else { 0 }
+        out.push_u64_le(if one.from > 0 && (wrong == 0 || one.from < wrong) { one.from } else { wrong })
         out.push_bytes(one.told)
         return .Some(out)
     }

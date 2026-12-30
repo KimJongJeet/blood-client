@@ -105,7 +105,7 @@ test "token accounts, whom a program has called and what was logged are told as 
             assert t.keys.len() > 3 && holds(t.keys, theirs.program)
         }
     }
-    l.results.end(who(77))
+    l.results.end(who(77), 0)
     let .Some(b) = heard_after(mut l, 1_000) else { assert false; return }
     assert b.txs.len() == 2 && b.hash == who(77)
     for i in 0..2 {
