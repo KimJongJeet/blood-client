@@ -2615,6 +2615,7 @@ mod tests {
         );
         // Real SVM execution via publish_spec_delta delivers Processed logsNotification & signatureNotification.
         use crate::spec_shm::{SpecDeltaFrame, SpecTxDelta, SpecTxOutcome};
+        hub.publish_accounts(&[LiveAccountChange::at([0xAB; 32], 600_000_009, None)]);
         hub.publish_spec_delta(&SpecDeltaFrame {
             slot: 600_000_010,
             parent_slot: 600_000_009,

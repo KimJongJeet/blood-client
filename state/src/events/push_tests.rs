@@ -4,7 +4,7 @@
 use super::*;
 use crate::exact_tests::{layer, record};
 use crate::rpc::exact::tests::complete_snapshot;
-use crate::spec_shm::{SpecAccountDelta, SpecDeltaFrame, SpecRollbackFrame};
+use crate::spec_shm::{SpecAccountDelta, SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta};
 use tempfile::{tempdir, TempDir};
 
 type Key = [u8; 32];
@@ -211,6 +211,59 @@ fn early_values_go_out_only_shortly_after_the_engine_was_checked() {
     assert_eq!(bench.heard(), [(processed, 200 + EARLY_TRUST_SLOTS, 3)]);
     bench.early(A, 201 + EARLY_TRUST_SLOTS, 4);
     assert_eq!(bench.heard(), []);
+}
+
+/// An engine that is off says of a failed transaction that it went through.
+#[test]
+fn early_results_go_out_only_shortly_after_the_engine_was_checked() {
+    let mut bench = bench(&[(B, sol(2))]);
+    let (mut feed, mut streams) = (bench.hub.subscribe_spec(), bench.hub.subscribe_grpc());
+    let signature = [7; 64];
+    bench.hub.subscribe_signature_with_commitment(bench.client, signature, Commitment::Processed).unwrap();
+    bench.hub.subscribe_logs_with_commitment(bench.client, LogsFilter::All, Commitment::Processed).unwrap();
+    let frame = |slot| SpecDeltaFrame {
+        slot,
+        parent_slot: slot - 1,
+        set_idx: 0,
+        flags: 0,
+        fec_done_ns: 1,
+        svm_done_ns: 2,
+        txs: vec![SpecTxDelta {
+            signature,
+            outcome: SpecTxOutcome::Ok,
+            compute_units: 450,
+            mentions: vec![A],
+            logs: vec!["Program log: paid".to_string()],
+        }],
+        accounts: vec![SpecAccountDelta {
+            pubkey: A,
+            owner: SYSTEM_PROGRAM_ID,
+            lamports: 5,
+            executable: false,
+            data: Vec::new(),
+        }],
+    };
+    let mut told = || serde_json::to_value(&*feed.try_recv().unwrap()).unwrap();
+
+    bench.hub.publish_spec_delta(&frame(200));
+    assert_eq!(bench.messages(), Vec::<Value>::new());
+    assert!(streams.try_recv().is_err());
+    let delta = told();
+    let unknown = json!({
+        "signature": encode_signature(&signature), "status": "unknown", "execVerified": false, "logsCount": 1,
+    });
+    assert_eq!((&delta["txs"], &delta["accounts"]), (&json!([unknown]), &json!([])));
+
+    bench.engine(B, 200, 2);
+    streams.try_recv().unwrap();
+    bench.hub.publish_spec_delta(&frame(200 + EARLY_TRUST_SLOTS));
+    let methods: HashSet<_> = bench.messages().iter().map(|m| m["method"].as_str().unwrap().to_string()).collect();
+    assert_eq!(methods, ["signatureNotification", "logsNotification"].map(String::from).into());
+    let GrpcStreamEvent::SpecDelta { txs, .. } = &*streams.try_recv().unwrap() else { panic!("no delta") };
+    assert_eq!(txs.len(), 1);
+    let delta = told();
+    assert_eq!((&delta["txs"][0]["status"], &delta["txs"][0]["err"]), (&json!("ok"), &Value::Null));
+    assert_eq!(delta["accounts"][0]["lamports"], 5);
 }
 
 #[test]

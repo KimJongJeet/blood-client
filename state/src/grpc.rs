@@ -2080,6 +2080,7 @@ mod tests {
         let sig_unk = [0xA1u8; 64];
         let sig_ok = [0xA2u8; 64];
         let sig_fail = [0xA3u8; 64];
+        hub.publish_accounts(&[LiveAccountChange::at([0xAB; 32], 999_001, None)]);
         hub.publish_spec_delta(&crate::spec_shm::SpecDeltaFrame {
             slot: 999_002,
             parent_slot: 999_001,

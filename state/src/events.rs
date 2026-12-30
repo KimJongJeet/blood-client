@@ -7,7 +7,7 @@
 
 use crate::db::StateDb;
 use crate::solana::{count_bincode_entries_and_txs, parse_transaction_with_lookup};
-use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame, SpecTxOutcome};
+use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta, SpecTxOutcome};
 use crate::types::{
     encode_pubkey, encode_signature, StoredAccount, SYSTEM_PROGRAM_ID, VOTE_PROGRAM_ID,
 };
@@ -328,7 +328,8 @@ pub struct SpecTxSummary {
     pub signature: String,
     pub status: &'static str,
     pub exec_verified: bool,
-    pub compute_units: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute_units: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub err: Option<Value>,
     pub logs_count: usize,
@@ -1376,13 +1377,21 @@ impl SubscriptionHub {
             sp.last_svm_exec_us = svm_exec_us;
         }
 
+        // While its bank hash is not checked, all that the engine says can be wrong: the values, and also that
+        // a transaction went through.
+        let is_trusted = delta.slot <= self.told.lock().engine.saturating_add(EARLY_TRUST_SLOTS);
+        let outcome_of = |tx: &SpecTxDelta| {
+            if is_trusted { tx.outcome.clone() } else { SpecTxOutcome::Unknown }
+        };
+
         // 1. Zero-alloc `bloodSpecSubscribe` fanout only when at least one receiver exists.
         if self.spec_tx.receiver_count() > 0 {
             let txs_summary: Vec<SpecTxSummary> = delta
                 .txs
                 .iter()
                 .map(|t| {
-                    let err = match &t.outcome {
+                    let outcome = outcome_of(t);
+                    let err = match &outcome {
                         SpecTxOutcome::Unknown => None,
                         SpecTxOutcome::Ok => Some(Value::Null),
                         SpecTxOutcome::Failed(Some(real_err)) => Some(err_to_json(Some(real_err))),
@@ -1390,9 +1399,9 @@ impl SubscriptionHub {
                     };
                     SpecTxSummary {
                         signature: encode_signature(&t.signature),
-                        status: t.outcome.as_str(),
-                        exec_verified: t.outcome.is_verified(),
-                        compute_units: t.compute_units,
+                        status: outcome.as_str(),
+                        exec_verified: outcome.is_verified(),
+                        compute_units: outcome.is_verified().then_some(t.compute_units),
                         err,
                         logs_count: t.logs.len(),
                     }
@@ -1402,6 +1411,7 @@ impl SubscriptionHub {
             let accts_summary: Vec<SpecAccountSummary> = delta
                 .accounts
                 .iter()
+                .filter(|_| is_trusted)
                 .map(|a| SpecAccountSummary {
                     pubkey: encode_pubkey(&a.pubkey),
                     owner: encode_pubkey(&a.owner),
@@ -1431,8 +1441,6 @@ impl SubscriptionHub {
             return;
         }
 
-        // While its bank hash is not checked, the values of the engine can be wrong.
-        let is_trusted = delta.slot <= self.told.lock().engine.saturating_add(EARLY_TRUST_SLOTS);
         let live_accounts: Vec<LiveAccountChange> = delta
             .accounts
             .iter()
@@ -1475,10 +1483,10 @@ impl SubscriptionHub {
             .txs
             .iter()
             .filter_map(|t| {
-                let err = match &t.outcome {
+                let err = match outcome_of(t) {
                     SpecTxOutcome::Unknown => return None,
                     SpecTxOutcome::Ok => None,
-                    SpecTxOutcome::Failed(Some(real_err)) => Some(real_err.clone()),
+                    SpecTxOutcome::Failed(Some(real_err)) => Some(real_err),
                     SpecTxOutcome::Failed(None) => return None,
                 };
                 let mut mentions = t.mentions.clone();
@@ -4139,7 +4147,7 @@ mod tests {
 
         // 2b. Genuine speculative SVM execution via publish_spec_delta delivers to Processed ONLY
         //     and deduplicates against the subsequent confirmed block.
-        use crate::spec_shm::{SpecDeltaFrame, SpecTxDelta, SpecTxOutcome};
+        hub.publish_accounts(&[LiveAccountChange::at([0xAB; 32], 899, None)]);
         hub.publish_spec_delta(&SpecDeltaFrame {
             slot: 900,
             parent_slot: 899,
@@ -4556,6 +4564,7 @@ mod tests {
         let SpecFrame::Delta(delta_fail) = decode_spec_frame(&wire_fail).unwrap() else {
             panic!("expected SpecFrame::Delta");
         };
+        hub.publish_accounts(&[LiveAccountChange::at([0xAB; 32], 888_001, None)]);
         hub.publish_spec_delta(&delta_fail);
         let mut got_sig = false;
         let mut got_logs = false;
