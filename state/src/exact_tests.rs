@@ -1,7 +1,7 @@
 //! Tests of what `StateDb` calls exact, and at which slot. The rules stand at the top of `exact.rs`.
 
 use crate::db::lists::ListOf;
-use crate::db::{Fit, StateDb, VOTE_PROGRAM_ID};
+use crate::db::{Fit, StateDb, LOADER_V4_ID, VOTE_PROGRAM_ID};
 use crate::exact::tests::{account, file};
 use crate::exact::{Broken, ExactAccount, Key, Layer, Touches, EVERY_SLOT_SYSVARS};
 use crate::solana::{AddressTableLookup, CompiledInstruction, ParsedTx};
@@ -1119,6 +1119,40 @@ fn accounts_behind_address_tables_are_touched_and_unknown_tables_leave_the_block
     // Which one it is depends on whether each transaction went through: both count.
     assert!(t.complete() && t.keys.contains(&C) && t.keys.contains(&D) && !t.keys.contains(&A));
     assert!(!touches(202, &[tx(&[payer], vec![lookup(known, &[4], &[])], Vec::new())]).complete());
+}
+
+#[test]
+fn a_builtin_program_is_not_touched_by_a_transaction_that_names_it_as_writable() {
+    let (_dir, db) = with_full(&[(SYSTEM_PROGRAM_ID, 1), (A, 1)]);
+    let (table_key, unknown) = ([2u8; 32], [3u8; 32]);
+    db.apply_layer(layer(100, 200, &[(table_key, table(&[SYSTEM_PROGRAM_ID, B]))]), false).unwrap();
+    let lookup = |account_key: Key| AddressTableLookup {
+        account_key,
+        writable_indexes: vec![0, 1],
+        readonly_indexes: Vec::new(),
+    };
+    let touches = |slot: u64, tx: ParsedTx| db.touches_of(slot, slot - 1, &[3; 32], [Some(&tx)].into_iter());
+    let mut t = touches(201, tx(&[A, SYSTEM_PROGRAM_ID, LOADER_V4_ID], vec![lookup(table_key)], Vec::new()));
+    t.keys.sort_unstable();
+    // Loader v4 is not a program yet, so it can be paid like any other address.
+    let mut expected = [A, B, LOADER_V4_ID];
+    expected.sort_unstable();
+    assert_eq!(t.keys, expected);
+    // The same for a table that is only known later.
+    let t = touches(201, tx(&[A], vec![lookup(unknown)], Vec::new()));
+    assert!(!t.complete());
+    let block = StoredBlock {
+        slot: 201,
+        blockhash: "x".into(),
+        parent_slot: 200,
+        block_time: 1,
+        tx_count: 1,
+        signatures: Vec::new(),
+    };
+    db.put_block_with_touches(&block, &[], &[], Some(&t)).unwrap();
+    let next = layer(100, 300, &[(unknown, table(&[SYSTEM_PROGRAM_ID, C]))]);
+    db.name_open_accounts(Some(&next)).unwrap();
+    assert!(read(&db, C).touched && !read(&db, SYSTEM_PROGRAM_ID).touched);
 }
 
 #[test]

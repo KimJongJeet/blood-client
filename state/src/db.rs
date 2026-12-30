@@ -142,7 +142,7 @@ const BPF_LOADER_2_ID: [u8; 32] =
     decode_base58_32("BPFLoader2111111111111111111111111111111111");
 const BPF_LOADER_UPGRADEABLE_ID: [u8; 32] =
     decode_base58_32("BPFLoaderUpgradeab1e11111111111111111111111");
-const LOADER_V4_ID: [u8; 32] =
+pub(crate) const LOADER_V4_ID: [u8; 32] =
     decode_base58_32("LoaderV411111111111111111111111111111111111");
 
 /// Builtin programs and sysvars that Solana runtime always demotes to read-only (never stale).
@@ -196,6 +196,14 @@ pub(crate) fn is_bpf_loader_or_native_owner(owner: &[u8; 32]) -> bool {
 #[inline]
 pub(crate) fn is_non_mutable_reserved_key(key: &[u8; 32]) -> bool {
     NON_MUTABLE_RESERVED_KEYS.iter().any(|k| k == key)
+}
+
+/// Takes out the accounts that the runtime makes read only, even if a transaction names them as writable. That
+/// is not so for loader v4 yet. What the runtime writes into sysvars by itself is known without the blocks.
+fn drop_read_only(keys: &mut HashSet<[u8; 32]>) {
+    for key in NON_MUTABLE_RESERVED_KEYS.iter().filter(|key| **key != LOADER_V4_ID) {
+        keys.remove(key);
+    }
 }
 
 #[inline]
@@ -5292,6 +5300,7 @@ impl StateDb {
                 }
             }
         }
+        drop_read_only(&mut keys);
         out.keys = keys.into_iter().collect();
         out
     }
@@ -5350,6 +5359,7 @@ impl StateDb {
             touches.open.retain(|(table, indexes)| {
                 !self.touched_through_table(&view, newer, table, indexes, &mut keys)
             });
+            drop_read_only(&mut keys);
             touches.keys = keys.into_iter().collect();
             self.exact.touch.record(&touches);
             if touches.open.len() < before {
