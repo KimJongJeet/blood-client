@@ -1153,6 +1153,7 @@ priv fn Live.finish_block(
     parallel_waves: u64,
     mode_override: Option<str>,
 ) {
+    if l.fill.on() { l.pay_maker() }
     l.bank.leave_block_slot(l.last_made_ns)
     l.results.end(last, l.unproven())
     l.bank.tracker.last_block_had_gap = gap
@@ -1243,7 +1244,7 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     let proposed_ns = made_ms.saturating_mul(1_000_000)
     l.bank.enter_block_slot(slot, parent, if gap { 0 } else { l.last_made_ns }, proposed_ns, parent_hash)
     l.last_made_ns = proposed_ns
-    if l.fill.on() { l.begin_results(slot, parent, made_ms) }
+    if l.fill.on() { l.begin_results(slot, parent, made_ms); l.enter_epoch(slot, parent) }
     let tx_count = r.u32_le()?
     if l.epoch_anchored && !gap && slot > l.epoch_anchor_slot {
         l.block_height += 1

@@ -1731,7 +1731,7 @@ fn Run.check_programs(r: Run, t: Transaction) -> Option<Refusal> {
 }
 
 /// Runs the instructions one after the other, until one fails.
-priv fn Run.run_all(mut r: Run, store: Store, t: Transaction, raw: [u8]) -> Option<Refusal> {
+fn Run.run_all(mut r: Run, store: Store, t: Transaction, raw: [u8]) -> Option<Refusal> {
     r.run_all_inner(store, t, raw, true)
 }
 
@@ -1934,7 +1934,8 @@ priv fn Run.settle(mut r: Run, mut store: Store, keep: bool, doubt: bool) {
                 store.kept[held.place].account.lamports = held.lamports
                 store.kept[held.place].account.executable = held.executable
                 if held.lamports == 0 { store.empty(held.place) }
-                if held.guess || doubt { store.mark_guessed(held.key) }
+                // Where every transaction runs here, `Store.cast_doubt` says what is in doubt about whom.
+                if held.guess || doubt && !store.whole { store.mark_guessed(held.key) }
             }
             if code_changed { invalidate_loaded_code(mut store, held.key) }
             if bloated { store.remove(held.key) }

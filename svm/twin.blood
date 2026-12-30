@@ -19,6 +19,12 @@ priv const TWIN_LINE: u64 = 64
 priv const TWIN_WAIT_NS: u64 = 500_000
 /// So many accounts that were wrong are named in the log after each run.
 priv const TWIN_NAMES: u64 = 12
+/// A run that is in doubt about more than one in so many accounts that the live engine is sure of is not taken over.
+priv const TWIN_SOFT: u64 = 50
+/// If more than one in so many was wrong here, all accounts are compared with the snapshot, not only those that somebody has written to since they were
+/// compared the last time. The same goes for every so many runs. So nothing that is wrong stays for long, wherever it has come from.
+priv const TWIN_ODD: u64 = 200
+priv const TWIN_ALL: u64 = 10
 
 /// All accounts that the second run knows, as they are at the end of block `at`. It has begun with what the chain said at the end of `base`. `blind`: the
 /// last slot in which it could not make out what a transaction names.
@@ -163,7 +169,7 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     let gone: Vec<bool> = Vec.with_capacity(hand.store.kept.len())
     for _ in 0..hand.store.kept.len() { gone.push(false) }
     for place in hand.store.free { gone[place] = true }
-    // Just after it has begun again, the state server may call a snapshot whole that is not. A run on such a one is in doubt about most accounts, and what
+    // Just after it has begun again, the state server may call a snapshot whole that is not. A run on such a one is in doubt about many accounts, and what
     // it is sure of is no better: then the live engine keeps whatever it is sure of itself.
     let (firm, soft) = (0u64, 0u64)
     for i in 0..hand.store.kept.len() {
@@ -171,7 +177,8 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
         if no_doubt(hand.store.kept[i]) { firm += 1 } else { soft += 1 }
     }
     // One that could not read a lookup table has missed what that transaction has written. If the live engine could, it keeps what it has as well.
-    let ripe = firm >= soft && (hand.blind == 0 || l.fill.blind > hand.base)
+    let ripe = soft * TWIN_SOFT <= firm && (hand.blind == 0 || l.fill.blind > hand.base)
+    l.fill.run_doubt = soft
     let told: Vec<Key> = []
     let (right, wrong, cured, fresh) = (0u64, 0u64, 0u64, 0u64)
     for i in 0..hand.store.kept.len() {
@@ -218,20 +225,26 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     l.confirm_keys(told)
     if !ripe {
         l.fill.unripe += 1
+        l.fill.refused += 1
         l.fill.cured += cured
         if cured + fresh > 0 { l.fill.blind = std.num.max(l.fill.blind, hand.blind) }
         l.fill.notes.push("second run: from ${hand.base} to ${hand.at} in ${hand.took_ms} ms: it is in doubt about $soft of ${firm + soft} accounts that the live engine is sure of, so those stay as they are; $cured others no longer in doubt")
         return
     }
     // What nobody has written to since the snapshot is compared with that one itself.
+    let all = wrong * TWIN_ODD > right || l.fill.runs % TWIN_ALL == TWIN_ALL - 1
     l.fill.check = []
     for one in l.bank.store.kept {
-        if one.touched > one.proven && one.touched <= hand.base && !one.stale && !one.guessed && !one.vague { l.fill.check.push(one.key) }
+        if !all && one.touched <= one.proven || one.touched > hand.base || !no_doubt(one) || one.key.native() || one.key.reserved() { continue }
+        l.fill.check.push(one.key)
     }
     l.look_after_coins()
     // One from the same snapshot says nothing about what is in that.
     if hand.base > l.fill.base { l.results.judge(hand.base, hand.at, right, wrong) }
     l.fill.runs += 1
+    l.fill.refused = 0
+    l.fill.run_right = right
+    l.fill.run_wrong = wrong
     l.fill.run_base = hand.base
     l.fill.run_at = hand.at
     l.fill.run_ms = hand.took_ms
@@ -273,9 +286,10 @@ priv fn Store.doubt_like(mut s: Store, place: u64, other: view Kept) {
 /// Puts another account in the place of one that the store has.
 priv fn Store.replace(mut s: Store, place: u64, move account: Account, changed: u64) {
     s.weigh(s.kept[place].account.data.len(), account.data.len())
+    let was = s.kept[place].account.owner
     s.kept[place].account = move account
     s.kept[place].changed = changed
-    s.unread(place)
+    s.reread(place, was)
 }
 
 /// Somebody has more or less of a coin than the market thinks.

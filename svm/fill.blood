@@ -78,7 +78,7 @@ pub enum FillPhase {
 
 /// What a question is about.
 @derive(Copy, Eq)
-priv enum Aim { Look, Block, Start, Named, Side, Count, Purse, Owner, Void }
+priv enum Aim { Look, Block, Start, Named, Side, Count, Purse, Owner, Payees, Void }
 
 /// A block that has not been run. `read`: whether its lookup tables were asked for, and everything else that it names. It runs when question `wait` is
 /// answered. `dark`: some of its lookup tables were not there, or too short, when it was read.
@@ -186,9 +186,20 @@ pub struct Fill {
     /// Transactions that are in a block though nobody can pay for them, and what the log has heard of those and of others that make no sense.
     unpaid: u64 = 0
     odd: u64 = 0
+    /// Transactions that name somebody whose lamports are in doubt, and for how many of them that made a difference.
+    tried: u64 = 0
+    hung: u64 = 0
     fared: Vec<Fared> = []
     taints: Vec<Taint> = []
     told: u64 = 0
+    /// Who gets the fees of the blocks from `payees_from` on (`income.blood`), and from which slot on that was asked last. `earned`: what the block that
+    /// runs has brought.
+    payees: Vec<Payee> = []
+    /// Who gets rewards at the beginning of an epoch (`epoch.blood`).
+    collectors: Vec<Key> = []
+    payees_from: u64 = 0
+    payees_at: u64 = 0
+    earned: Earned = Earned { base: 0, tips: 0, open: false }
     /// The second run (`twin.blood`): nothing begins before the server has a snapshot that is younger than this slot.
     after: u64 = 0
     /// Accounts that nobody has written to since the last snapshot, but since they were compared with one.
@@ -198,8 +209,13 @@ pub struct Fill {
     /// had otherwise.
     runs: u64 = 0
     late: u64 = 0
-    /// How many second runs were in doubt about most of what the live engine was sure of.
+    /// How many second runs were in doubt about too much of what the live engine was sure of, and how many of them one after the other up to now. Of the
+    /// last run: about how many accounts it was in doubt, and if it was taken over, how many it had like the live engine and how many otherwise.
     unripe: u64 = 0
+    refused: u64 = 0
+    run_doubt: u64 = 0
+    run_right: u64 = 0
+    run_wrong: u64 = 0
     run_base: u64 = 0
     run_at: u64 = 0
     run_ms: u64 = 0
@@ -257,6 +273,7 @@ fn Live.start_over(mut l: Live, why: str) {
     l.fill.looked = 0
     l.fill.clear_at = 0
     l.fill.newest = 0
+    l.fill.payees_at = 0
     l.fill.caught = false
     l.fill.begun = std.perf.now_ns()
     l.fill.phase = .Look
@@ -298,7 +315,7 @@ pub fn Live.receive(mut l: Live, frame: [u8]) {
 }
 
 /// Puts a question in line. Gives its number.
-priv fn Live.errand(mut l: Live, aim: Aim, move keys: Vec<Key>, block: u64, until: u64) -> u64 {
+fn Live.errand(mut l: Live, aim: Aim, move keys: Vec<Key>, block: u64, until: u64) -> u64 {
     let number = l.fill.next
     l.fill.next += 1
     l.fill.out.push(Errand { number, aim, keys: move keys, block, until, coins: [] })
@@ -318,6 +335,7 @@ pub fn Live.fill_next(mut l: Live) -> Option<(u64, Ask)> {
     let errand = taken(mut l.fill.out, 0)?
     errand.clerk = who
     let ask = Ask { keys: errand.keys.clone(), least: 0, block: errand.block, number: errand.number }
+    if errand.aim == .Payees { ask.payees = ask.block; ask.block = 0 }
     if l.fill.road.len() == 0 { l.fill.spoke = std.perf.now_ns() }
     l.fill.road.push(move errand)
     .Some((who, move ask))
@@ -349,11 +367,11 @@ priv fn Live.put_off(mut l: Live, number: u64, later: u64) {
     for i in 0..l.fill.parcels.len() { if l.fill.parcels[i].wait >= number { l.fill.parcels[i].wait = std.num.max(l.fill.parcels[i].wait, later) } }
 }
 
-/// All questions up to which number are answered.
+/// All questions up to which number are answered. No block waits to hear who gets the fees of those that come much later.
 priv fn Fill.all_back(f: Fill) -> u64 {
     let first = f.next
-    for one in f.road { first = less(first, one.number) }
-    for one in f.out { first = less(first, one.number) }
+    for one in f.road { if one.aim != .Payees || f.phase != .Run { first = less(first, one.number) } }
+    for one in f.out { if one.aim != .Payees || f.phase != .Run { first = less(first, one.number) } }
     first - 1
 }
 
@@ -370,6 +388,7 @@ pub fn Live.fill_back(mut l: Live, move answer: Answer) {
         l.fill.back = l.fill.all_back()
         return
     }
+    if errand.aim == .Payees { l.take_payees(move answer, errand.block); l.fill.back = l.fill.all_back(); return }
     if answer.slot == 0 || answer.accounts.len() != errand.keys.len() {
         // The server is not there, or it was too much at once.
         l.fill.pause = std.perf.now_ns() + FILL_PAUSE_NS
@@ -490,9 +509,9 @@ priv fn Live.ask_hole(mut l: Live, move hole: Hole) {
 
 /// Whether there is a doubt about the account at `place` that the server can end: nobody has written to it since the server's newest snapshot. Then the block
 /// that names it waits for the server's word like for an account that nobody has named before, and an old doubt spreads no further.
-priv fn Live.curable(l: Live, place: u64) -> bool {
+fn Live.curable(l: Live, place: u64) -> bool {
     let k: view Kept = l.bank.store.kept[place]
-    if no_doubt(k) || l.fill.frozen || k.touched > l.fill.newest || l.fill.newest > l.fill.at || k.key.reserved() { return false }
+    if no_doubt(k) || l.fill.frozen || k.touched > l.fill.newest || l.fill.newest > l.fill.at || k.key.reserved() || k.account.owner == VOTE { return false }
     (l.fill.voters.get_cloned(k.key) ?? 0) <= l.fill.newest
 }
 
@@ -531,6 +550,7 @@ priv fn Live.ask_list(mut l: Live, aim: Aim, list: [Key], until: u64) {
 
 /// Asks for whatever the engine needs before it runs anything.
 priv fn Live.ask_start(mut l: Live) {
+    let _ = l.ask_payees(l.fill.at + 1)
     let list: Vec<Key> = []
     let start = std.mem.take(mut l.fill.start)
     for one in start { l.fill.first = std.num.max(l.fill.first, l.want(one, mut list)) }
@@ -691,6 +711,7 @@ priv fn Live.plan(mut l: Live, t: Transaction, raw: [u8], slot: u64) {
 priv fn Live.forget_written(mut l: Live, i: u64) -> bool {
     let frame = std.mem.take(mut l.fill.parcels[i].frame)
     defer { l.fill.parcels[i].frame = move frame }
+    if l.fill.payee(l.fill.parcels[i].slot) is .Some(payee) { l.bank.store.remove(payee.who) }
     let count = std.bytes.load_u32_le(frame, FRAME_HEAD - 4).to_u64()
     let at = FRAME_HEAD
     for _ in 0..count {
@@ -711,6 +732,8 @@ priv fn Live.read_parcel(mut l: Live, i: u64, mut list: Vec<Key>) {
     let read = l.fill.parcels[i].read
     let wait: u64 = 0
     let dark = false
+    // No transaction names whoever gets the fees of the block, and it writes to him all the same.
+    if read > 0 && l.fill.payee(l.fill.parcels[i].slot) is .Some(payee) { wait = l.want(payee.who, mut list) }
     let count = std.bytes.load_u32_le(frame, FRAME_HEAD - 4).to_u64()
     let at = FRAME_HEAD
     for _ in 0..count {
@@ -740,7 +763,8 @@ priv fn Live.read_parcel(mut l: Live, i: u64, mut list: Vec<Key>) {
 
 /// Reads the blocks in line, as far as the answers have come.
 priv fn Live.read_parcels(mut l: Live) {
-    if l.fill.base == 0 { return }
+    // First of all somebody has to say who gets the fees of the blocks.
+    if l.fill.base == 0 || l.fill.phase == .Read && l.fill.asks_payees() { return }
     let start = std.perf.now_ns()
     // What several blocks name goes into the same questions. `firsts`: the block that may have been the first to name each of them. That can be one which
     // still waits for its lookup tables.
@@ -779,6 +803,8 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         let _ = l.fill.asked.remove(one)
         let known = l.bank.store.knows(one)
         let grade = answer.grade(i)
+        // What the chain says about itself in every slot we write down ourselves, and the server's word about it is an old one.
+        if known && l.fill.phase == .Run && one.reserved() && !one.by_epoch() { continue }
         if known && l.bank.store.sure(one) {
             if side && grade == GRADE_EXACT { l.compare(one, std.mem.take(mut answer.accounts[i]), from) }
             continue
@@ -787,12 +813,17 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         if grade != GRADE_EXACT { l.fill.absent.insert(one, from) }
         if grade == GRADE_UNKNOWN { if known { l.bank.store.sick.push(one) }; continue }
         // No transaction may have written to it between `from` and now.
-        let right = grade == GRADE_EXACT && (l.fill.voters.get_cloned(one) ?? 0) <= from && if known {
+        let still = (l.fill.voters.get_cloned(one) ?? 0) <= from && if known {
             l.bank.store.touched(one) <= from && from <= l.fill.at
         } else {
             from < errand.until && (side || l.fill.at < errand.until) && from >= std.num.max(l.fill.base, l.bank.store.swept)
         }
-        if known && !right { l.bank.store.sick.push(one); continue }
+        // What a validator has voted changes its vote account, and not every vote is a transaction.
+        let votes = if answer.accounts[i] is .Some(a) { a.owner == VOTE } else { false }
+        // Nor is what the chain pays after the beginning of an epoch.
+        let paid = if answer.accounts[i] is .Some(a) { l.bank.store.paid_until(one, a.owner, l.fill.at) } else { 0 }
+        let right = grade == GRADE_EXACT && still && !votes && from >= paid
+        if known && !right && !(votes && still) { l.bank.store.sick.push(one); continue }
         let is = std.mem.take(mut answer.accounts[i]) ?? Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
         let after = read_holding(is.owner, is.data)
         let before = after
@@ -810,6 +841,7 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         if l.bank.store.home(l.bank.store.place(one)) is .Some(home) { homes.push(home) }
         if errand.aim == .Start { l.bank.store.pin(one) }
         if right { l.bank.store.prove(one, from) } else { l.bank.store.spoil(one) }
+        if paid > from { l.bank.store.pay_later(one, paid) }
         if before == after || l.fill.at < l.fill.heard { continue }
         // One at a time: nobody has sent anything to anybody.
         if before is .Some(h) { l.market.hold_in(l.bank.store, [], [Holding { account: one, mint: h.0, owner: h.1, before: h.2, after: 0 }]) }
@@ -828,7 +860,9 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         if l.bank.store.account(pool) is .Some(a) { for dep in venue_pool_deps(a.owner, a.data) { if dep != SYSTEM { l.later(dep) } } }
         l.market.sync_venue_pool(l.bank.store, pool)
     }
-    if l.fill.phase == .Run { l.confirm_keys(answer.keys) }
+    if l.fill.phase != .Run { return }
+    for one in answer.keys { if one.by_epoch() { l.bank.store.read_sysvars() } }
+    l.confirm_keys(answer.keys)
 }
 
 /// The account may be read when there is time.
@@ -943,6 +977,7 @@ priv fn Live.run_parcels(mut l: Live) {
         // The prices are still those from before. Now the store is there too.
         if l.fill.deaf && one.slot >= l.fill.heard { l.confirm_all() }
         l.fill.deaf = false
+        let _ = l.ask_payees(one.slot + 1)
         if l.gone_dim() || l.leaps() { return }
         if std.perf.now_ns() - start > FILL_RUN_NS { break }
     }
@@ -1080,7 +1115,8 @@ priv fn Live.side_lost(mut l: Live, errand: Errand) {
 
 /// Adds the accounts that got lost and that no transaction has written to since the server's newest snapshot.
 priv fn Live.pick_sick(mut l: Live, mut keys: Vec<Key>) {
-    if l.fill.newest > l.fill.healed && l.fill.heal.len() == 0 {
+    // As long as we are not where that snapshot is, nobody can tell whether a block in between writes to one of them.
+    if l.fill.newest > l.fill.healed && l.fill.newest <= l.fill.at && l.fill.heal.len() == 0 {
         l.fill.healed = l.fill.newest
         for one in move std.mem.take(mut l.bank.store.sick) {
             let place = l.bank.store.place(one)
@@ -1175,7 +1211,7 @@ priv fn Live.set_purses(mut l: Live, answer: Answer, errand: Errand) {
 }
 
 /// How many coins lie in a token account.
-priv fn Store.holds_coins(s: Store, one: Key) -> u64 {
+fn Store.holds_coins(s: Store, one: Key) -> u64 {
     let place = s.place(one)
     if place == NO_PLACE { return 0 }
     if read_holding(s.kept[place].account.owner, s.kept[place].account.data) is .Some(h) { h.2 } else { 0 }
@@ -1288,9 +1324,11 @@ fn Live.hold_off(mut l: Live, keys: [Key], writes: [bool]) {
 fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], blind: bool, mut acc: ExpBlockAcc, mut stats: BlockExecStats) {
     if is_vote_only(t, keys) {
         stats.unknown += 1
+        let fee = t.signers * SIGNATURE_FEE
+        l.earn(fee, 0, l.bank.store.balance(keys[0]) >= fee)
         for i in 0..keys.len() {
             if !writes[i] || keys[i].reserved() { continue }
-            if i == 0 { l.bank.store.pay(keys[0], t.signers * SIGNATURE_FEE); continue }
+            if i == 0 { l.bank.store.pay(keys[0], fee, l.fill.payee(l.market.slot) is .Some); continue }
             l.fill.voters.insert(keys[i], l.market.slot)
             l.bank.store.fade(keys[i])
         }
@@ -1316,8 +1354,9 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     if sure && !told && !want_coin && !want_venue && try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
         stats.executed += 1
         l.fill.fine += 1
+        l.earn_from(t, raw, true, true)
         l.bank.tracker.sig_count += t.signers
-        l.wrote(t, keys, writes, true, true)
+        l.wrote(t, raw, keys, writes, true, true)
         l.sign_off(seal, keys, writes, true, certain)
         if !l.fill.deaf { l.market.landed(t, raw, keys, seal, 0, plain_tips(t, raw, keys), false) }
         return
@@ -1327,17 +1366,32 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     // and nobody comes to put a wrong guess right.
     l.bank.generous = !sure && !l.fill.frozen
     if told { l.results.before(l.bank.store, keys) }
+    let pays = l.bank.store.sure(keys[0])
+    let (base, tips) = (l.bank.tracker.slot_base_fees, l.bank.tracker.slot_priority_fees)
+    // Of some accounts only the lamports are in doubt. What hangs on those shows if they are others (`tries.blood`).
+    let loose: Vec<(Key, u64)> = if sure && !l.fill.frozen { l.bank.store.loose(t, raw, keys) } else { [] }
+    let tried: Option<Tried> = if loose.len() > 0 { l.bank.tries_both(raw, loose) } else { .None }
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
+    base = l.bank.tracker.slot_base_fees - base
+    tips = l.bank.tracker.slot_priority_fees - tips
     l.bank.generous = true
     // Where nobody ever tells what has become of an account in doubt, what we have made of it is the best there is, and the doubt does not spread.
     let trust = sure || l.fill.frozen && !blind
     let known = trust && !outcome_is_unknown(o) && !o.never_ran()
     if sure && !known { l.told_odd(keys, seal, o) }
-    // The fees of a block go to whoever has made it, and we do not follow that yet: such a wallet has more than we know of. So where a transfer finds too
-    // little, nobody is told that it has failed for certain.
-    let short = o.short(t, keys)
+    if known && loose.len() > 0 {
+        l.fill.tried += 1
+        let hung: Vec<Key> = []
+        known = if tried is .Some(p) { p.like(o, l.bank.store, mut hung) } else { false }
+        if known { for one in hung { l.bank.store.blur(l.bank.store.place(one)) } } else { l.fill.hung += 1; sure = false }
+    }
+    // The fees of a block go to whoever has made it. As long as we do not know who that is, such a wallet has more than we know of. So where a transfer finds
+    // too little, nobody is told that it has failed for certain.
+    let short = l.fill.payee(l.market.slot) is .None && o.short(t, keys)
     if short { certain = false }
     if told && known && !short { l.results.after(l.bank.store, seal, keys, o) }
+    // What it costs is the same however it ends, but whoever has nothing pays nothing.
+    if base > 0 || known { l.earn(base, tips, known || pays) } else if !(pays && o.unpaid()) { l.earn_from(t, raw, false, pays && blind) }
     if trust && o.unpaid() && (l.fill.frozen || l.bank.store.sure(keys[0])) {
         // Whoever makes a block need not have looked whether there is somebody to pay for each transaction. One without does nothing, and costs nothing.
         l.fill.unpaid += 1
@@ -1347,7 +1401,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     l.fare(t, keys, o, known, sure)
     if known { stats.executed += 1 } else { stats.unknown += 1 }
     if known && o.refusal is .Some { stats.failed += 1 }
-    l.wrote(t, keys, writes, o.refusal is .None, known)
+    l.wrote(t, raw, keys, writes, o.refusal is .None, known)
     if l.fill.deaf { return }
     if !known && !l.fill.frozen { l.hold_off(keys, writes) }
     if o.refusal is .Some {
@@ -1413,12 +1467,14 @@ priv fn Outcome.never_ran(o: Outcome) -> bool {
 
 /// A transaction has come by that may have written to these accounts. `passed`: it went through here, and `known`: so it did on the chain, or failed
 /// there as it did here.
-priv fn Live.wrote(mut l: Live, t: Transaction, keys: [Key], writes: [bool], passed: bool, known: bool) {
+priv fn Live.wrote(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [bool], passed: bool, known: bool) {
+    // Whoever pays has a wallet before and after it. There are only fewer lamports in it, and nobody knows how many.
+    let first = if known || t.gives_wallet_away(raw, keys) { 0u64 } else { 1 }
     for i in 0..keys.len() {
         if !writes[i] || keys[i].reserved() { continue }
         l.bank.store.touch(keys[i])
         if known { continue }
-        l.bank.store.cast_doubt(keys[i], i < t.signers, keys, passed)
+        l.bank.store.cast_doubt(keys[i], i >= first && i < t.signers, keys, passed)
     }
 }
 
@@ -1478,7 +1534,7 @@ priv fn Live.fill_told(mut l: Live) {
 
 /// The kinds of transactions of which we know least, for the log.
 pub fn Fill.report(f: Fill) -> str {
-    let out = "fill: slot ${f.at}, base ${f.base}, newest ${f.newest}, line ${f.parcels.len()}, read ${f.read}, fine ${f.fine}, failed ${f.failed}, shaky ${f.shaky}, shaky failed ${f.shaky_failed}, unknown ${f.unknown}, unpaid ${f.unpaid}, mended ${f.mended}, same ${f.same}, extra ${f.extra.len()}, heal ${f.heal.len()}, coins ${f.coins.len()}, absent ${f.absent.len()};"
+    let out = "fill: slot ${f.at}, base ${f.base}, newest ${f.newest}, line ${f.parcels.len()}, read ${f.read}, fine ${f.fine}, failed ${f.failed}, shaky ${f.shaky}, shaky failed ${f.shaky_failed}, unknown ${f.unknown}, unpaid ${f.unpaid}, tried ${f.tried} and ${f.hung} of them hung on it, mended ${f.mended}, same ${f.same}, extra ${f.extra.len()}, heal ${f.heal.len()}, coins ${f.coins.len()}, absent ${f.absent.len()};"
     let list = f.fared.clone()
     list.sort_by(|a, b| std.Ord.cmp(b.times, a.times))
     for clean in [true, false] {
@@ -1498,5 +1554,5 @@ pub fn Fill.report(f: Fill) -> str {
 pub fn Fill.text(f: Fill, sick: u64) -> str {
     if !f.on() { return "" }
     let phase = match f.phase { .Off => "off", .Look => "look", .Fetch => "fetch", .Read => "read", .Run => "run" }
-    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"sick\":${sick + f.heal.len()},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()},\"secondRuns\":${f.runs},\"secondLate\":${f.late},\"secondUnripe\":${f.unripe},\"secondFrom\":${f.run_base},\"secondTo\":${f.run_at},\"secondMs\":${f.run_ms},\"secondStopUs\":${f.run_us},\"cured\":${f.cured},\"toCompare\":${f.check.len()}"
+    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"sick\":${sick + f.heal.len()},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()},\"secondRuns\":${f.runs},\"secondLate\":${f.late},\"secondUnripe\":${f.unripe},\"secondFrom\":${f.run_base},\"secondTo\":${f.run_at},\"secondMs\":${f.run_ms},\"secondStopUs\":${f.run_us},\"secondRight\":${f.run_right},\"secondWrong\":${f.run_wrong},\"secondDoubt\":${f.run_doubt},\"secondRefused\":${f.refused},\"cured\":${f.cured},\"toCompare\":${f.check.len()}"
 }

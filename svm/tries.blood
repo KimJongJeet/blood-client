@@ -1,0 +1,119 @@
+/// What hangs on lamports that nobody knows for certain.
+///
+/// Once in a while a block has a transaction that cannot be run here. Whatever it may have written to is in doubt then until the chain says how it stands.
+/// Of many accounts only the lamports are: of whoever has paid for it, and of everybody whose program was not there and who can only have been given
+/// something. The Jito tip accounts are among them, and every other transaction names one of those. If a doubt went on from an account like that to all that
+/// its next transactions write to, one tip would put every pool in doubt within seconds.
+///
+/// So a transaction that names one is tried before it runs, as if there were other lamports in those accounts: once with half of what we think they have,
+/// and if it fails like that, also with a lot more. If it ends the same way each time and leaves the same behind, then its end counts, and only whose
+/// lamports came out differently is in doubt about those as well.
+namespace svm
+
+/// An account that a transaction may write to, as it stood after a try.
+priv struct TriedStand { key: Key, owner: Key, lamports: u64, data: Vec<u8> }
+
+/// How a transaction ended that was only tried, and how the accounts stood then if it went through.
+struct Tried { refusal: Option<Refusal>, stands: Vec<TriedStand> }
+
+/// So much more than four times of what we think is there when it is tried with a lot.
+priv const TRY_MORE: u64 = 1_000_000_000_000
+
+/// Whether an order of the transaction only gives lamports of whoever has signed it to somebody else, or settles what it costs.
+priv fn only_gives(raw: [u8], keys: [Key], order: Order) -> bool {
+    keys[order.program] == COMPUTE_BUDGET || keys[order.program] == SYSTEM && order.length >= 4 && std.bytes.load_u32_le(raw, order.data) == 2
+}
+
+/// Whether whoever pays for the transaction may not have a plain wallet any more after it: he can hand it to a program or make room for data in it.
+fn Transaction.gives_wallet_away(t: Transaction, raw: [u8], keys: [Key]) -> bool {
+    for order in t.orders {
+        if order.program >= keys.len() || keys[order.program] != SYSTEM || order.length < 4 || order.count == 0 { continue }
+        let tag = std.bytes.load_u32_le(raw, order.data)
+        if (tag == 1 || tag == 8) && raw[order.accounts] == 0 { return true }
+    }
+    false
+}
+
+/// The accounts that the transaction names and of which only the lamports are in doubt, with what we think they have. Somebody who is only given something by
+/// a plain transfer is none of them: it ends the same way whatever he has.
+fn Store.loose(s: Store, t: Transaction, raw: [u8], keys: [Key]) -> Vec<(Key, u64)> {
+    let out: Vec<(Key, u64)> = []
+    for i in 0..keys.len() {
+        let place = s.place(keys[i])
+        if place == NO_PLACE || !s.kept[place].vague || keys[i].native() { continue }
+        let seen = i < t.signers || for order in t.orders {
+            if only_gives(raw, keys, order) { continue }
+            let named = for k in 0..order.count { if raw[order.accounts + k].to_u64() == i { break true } } else { false }
+            if named { break true }
+        } else { false }
+        if seen { out.push((keys[i], s.kept[place].account.lamports)) }
+    }
+    out
+}
+
+/// Tries a transaction with other lamports in the accounts of `other`, and leaves everything as it is. `None` if that says nothing.
+fn Bank.tries(mut b: Bank, raw: [u8], other: [(Key, u64)]) -> Option<Tried> {
+    let prep = match b.sim_prepare(raw) { .Ok(p) => move p, .Err(_) => return .None }
+    let start = std.perf.now_ns()
+    let g = Guesses { rich: false, looked: false, purses: [], units: prep.terms.units, sums: [], prices: [] }
+    let r = Run {
+        held: Vec.with_capacity<Held>(prep.t.keys.len()), left: prep.terms.units, heap: prep.terms.heap, stack: [], trace: [], surplus: (0, 0),
+        growth: 0, answer: [], answerer: SYSTEM, watched: [], events: [], nonce: b.nonce, doubt: false,
+        generous: false, lack: .Nothing, logging: false, log: [], log_most: b.log_most, logged: 0, full: false,
+    }
+    let size = r.load(mut b.store, prep.t, raw, g)
+    // From here on the store misses the data of these accounts, until `restore`.
+    for i in 0..r.held.len() {
+        for one in other {
+            if r.held[i].key != one.0 { continue }
+            r.held[i].lamports = one.1
+            r.held[i].was_lamports = one.1
+        }
+    }
+    let refusal = r.charge_payer(b.store, prep.fee)
+    if refusal is .None && size > prep.terms.loaded { refusal = .Some(LOADED_TOO_MUCH) }
+    if refusal is .None { refusal = r.check_programs(prep.t) }
+    if refusal is .None { refusal = r.run_all(b.store, prep.t, raw) }
+    if refusal is .None { refusal = r.check_rent(b.store) }
+    let stands: Vec<TriedStand> = []
+    if refusal is .None {
+        for h in r.held {
+            if h.writable && h.key != INSTRUCTIONS { stands.push(TriedStand { key: h.key, owner: h.owner, lamports: h.lamports, data: h.data.clone() }) }
+        }
+    }
+    let dark = r.doubt || r.dim || refusal == .Some(.Unknown)
+    r.restore(mut b.store)
+    b.spent += std.perf.now_ns() - start
+    if dark { .None } else { .Some(Tried { refusal, stands: move stands }) }
+}
+
+/// How the transaction ends if the accounts of `loose` have half of what we think. If it fails like that, it has to fail in the same way if they have a lot
+/// more: otherwise nobody knows how it ended.
+fn Bank.tries_both(mut b: Bank, raw: [u8], loose: [(Key, u64)]) -> Option<Tried> {
+    let (less_of, more_of): (Vec<(Key, u64)>, Vec<(Key, u64)>) = ([], [])
+    for one in loose {
+        less_of.push((one.0, one.1 / 2))
+        more_of.push((one.0, one.1.saturating_mul(4).saturating_add(TRY_MORE)))
+    }
+    let low = b.tries(raw, less_of)?
+    if low.refusal is .Some {
+        let high = b.tries(raw, more_of)?
+        if high.refusal != low.refusal { return .None }
+    }
+    .Some(move low)
+}
+
+/// Whether it ended like that when it really ran, and left the same behind. Whose lamports came out differently comes into `hung`.
+fn Tried.like(p: Tried, o: Outcome, store: Store, mut hung: Vec<Key>) -> bool {
+    if p.refusal != o.refusal { return false }
+    for one in p.stands {
+        let place = store.place(one.key)
+        if place == NO_PLACE { if one.lamports > 0 { return false }; continue }
+        let is: view Account = store.kept[place].account
+        if (is.lamports == 0) != (one.lamports == 0) { return false }
+        if is.lamports == 0 { continue }
+        if is.owner != one.owner || !is.data.view_of().eq(one.data) { return false }
+        if is.lamports != one.lamports { hung.push(one.key) }
+    }
+    true
+}

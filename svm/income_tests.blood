@@ -1,0 +1,311 @@
+/// What a block earns whoever has made it (`income.blood`), on the small chain of `twin_tests.blood`.
+namespace svm
+
+/// Four wallets, and a chain whose blocks from 100 on bring their fees to `payees`.
+priv fn earning(payees: [Payee]) -> (Fake, Live) fails { BadSeed } {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL), (who(9), 7 * SOL)])
+    f.payees = payees.to_vec()
+    (move f, fake_live()?)
+}
+
+/// The same one for so many blocks.
+priv fn all_for(one: Key, certain: bool, many: u64) -> Vec<Payee> {
+    let out: Vec<Payee> = []
+    for _ in 0..many { out.push(Payee { who: one, certain }) }
+    out
+}
+
+/// A vote of a validator, with the account `with`.
+priv fn Fake.votes(mut f: Fake, from: Key, with: Key, mark: u8) {
+    f.open.push(spec_t_tx_with_sig(from, [Step { program: VOTE, accounts: [(with, false, true), (from, true, true)], data: [12, 0, 0, 0] }], who(99), mark))
+    f.costs(from, 0)
+}
+
+/// Whether the engine has of a wallet what the chain has, and is sure of it.
+priv fn agrees(f: Fake, l: Live, one: Key) -> bool { l.bank.store.sure(one) && l.bank.store.balance(one) == f.has(l.fill.at, one) }
+
+priv fn vote_head(text: str) -> Account {
+    let data: Vec<u8> = []
+    for i in 0..text.len() / 2 { data.push((page_digit(text, i * 2) * 16 + page_digit(text, i * 2 + 1)).to_u8()) }
+    Account { owner: VOTE, lamports: 10 * SOL, data: move data, executable: false }
+}
+
+priv fn page_digit(text: str, i: u64) -> u64 {
+    let c = std.bytes.of_str(text)[i].to_u64()
+    if c >= 97 { c - 87 } else { c - 48 }
+}
+
+/// The beginnings of three vote accounts of mainnet: the fees go to the wallet that votes, into the account itself, and to another wallet.
+priv const TO_VOTER: str = "030000008fdd2129ec9d542f2c86c3a4e515c4170c60ef22520b4e3a70d67e137c82f10a506de35d28a6310e8ce4004670f8b7097a51bccfeafeb293e7cf6a28638f30e8ac8d857b8e1b3ce2fc58fd5b76529953ec3cddfa3b39ea764689497158bf56aa8fdd2129ec9d542f2c86c3a4e515c4170c60ef22520b4e3a70d67e137c82f10abc021027"
+priv const TO_ITSELF: str = "030000000479d87769284ea7646d3915ee1827a2df962f58751198d37aa60401ab05af4f661540ce979ec4dfccfd7eb6bea41ee0833d4582bc73f08d54161e77a36d9d8fac1f83fdb9ce550de95d558cdc795461ccf4374ac688ec13a98400220a78da06ac1f83fdb9ce550de95d558cdc795461ccf4374ac688ec13a98400220a78da06f4011027"
+priv const TO_ANOTHER: str = "03000000ea72eaf220808dac6e798d1657893053c0cc615d73e4492ec1d97be85826306bf3057733d36f7f80096fb06130c2726308297d6cd5e6495ef8a08dd4ebf2a27cd4d8d2796339f8648976841de37025f525555c2f457d61b06deee2729a26c005128766b0e852b90a753dd7a884b5bb0e363f61189aa79f6d0b69c84f230e62fcbc021027"
+
+test "a vote account says who gets the fees of a block" {
+    let (voter, itself, another) = (key("AgasPtDaFpC1b9Zuj2xG5CzppnnySEE6F59Yk9KszXzZ"), key("JUPiTERkf97eKN222JwY7bkpWuJnwqKtT44fsbJfhkr"), key("GnC339vkyXRm1jRX69dt9mapPPu2LbzXfSDoxc91qta6"))
+    let (voter_with, itself_with, another_with) = (key("CcaHc2L43ZWjwCHART3oZoJvHLAe9hzT2DJNUpBzoTN1"), key("CatzoSMUkTRidT5DwBxAC2pEtnwMBTpkCepHkFgZDiqb"), key("FKsC411dik9ktS6xPADxs4Fk2SCENvAiuccQHLAPndvk"))
+    assert read_payee(voter, voter_with, vote_head(TO_VOTER)) == Payee { who: voter, certain: true }
+    // What is in a vote account nobody follows here.
+    assert read_payee(itself, itself_with, vote_head(TO_ITSELF)) == Payee { who: SYSTEM, certain: true }
+    assert read_payee(another, another_with, vote_head(TO_ANOTHER)) == Payee { who: key("2FL6757bjpBe1datbq91eKDCp7Jqpce5HC8aZ6eTYpef"), certain: true }
+    // Somebody else has a share in the fees.
+    let shared = vote_head(TO_VOTER)
+    shared.data[134] = 0x0f
+    assert read_payee(voter, voter_with, shared) == Payee { who: voter, certain: false }
+    // The older kinds say nothing of it, and what comes after this one nobody knows yet.
+    let older = vote_head(TO_ANOTHER)
+    older.data[0] = 2
+    assert read_payee(another, another_with, older) == Payee { who: another, certain: true }
+    older.data[0] = 4
+    assert read_payee(another, another_with, older) == Payee { who: another, certain: false }
+    let foreign = vote_head(TO_ANOTHER)
+    foreign.owner = SYSTEM
+    assert read_payee(another, another_with, foreign) == Payee { who: another, certain: false }
+    let torn = vote_head(TO_ANOTHER)
+    torn.data.truncate(135)
+    assert read_payee(another, another_with, torn) == Payee { who: another, certain: false }
+    // Every slot has its own. One without a vote account, and one with two that say something else.
+    let accounts: Vec<Option<Account>> = [.Some(vote_head(TO_VOTER)), .Some(vote_head(TO_ANOTHER)), .None, .Some(vote_head(TO_VOTER)), .Some(vote_head(TO_ANOTHER))]
+    let voters: Vec<(Key, Key)> = [(voter, voter_with), (another, another_with), (itself, itself_with), (who(5), who(6)), (who(5), who(7))]
+    let all = payees_of([another, voter, voter, itself, who(8), who(5)], voters, accounts)
+    assert all.len() == 6 && all[0] == Payee { who: key("2FL6757bjpBe1datbq91eKDCp7Jqpce5HC8aZ6eTYpef"), certain: true } && all[1] == all[2] && all[1] == Payee { who: voter, certain: true }
+    assert all[3] == Payee { who: itself, certain: false } && all[4] == Payee { who: who(8), certain: false } && !all[5].certain
+}
+
+test "the server's words about who makes the blocks and who votes are read whole or not at all" {
+    let leaders = read_leaders_reply(b"{\"jsonrpc\":\"2.0\",\"result\":[\"AgasPtDaFpC1b9Zuj2xG5CzppnnySEE6F59Yk9KszXzZ\",\"JUPiTERkf97eKN222JwY7bkpWuJnwqKtT44fsbJfhkr\"],\"id\":1}")
+    assert leaders.len() == 2 && leaders[1] == key("JUPiTERkf97eKN222JwY7bkpWuJnwqKtT44fsbJfhkr")
+    // With one left out all that come after it would be wrong.
+    assert read_leaders_reply(b"{\"result\":[\"AgasPtDaFpC1b9Zuj2xG5CzppnnySEE6F59Yk9KszXzZ\",\"nobody\"]}").len() == 0
+    assert read_leaders_reply(b"{\"error\":{\"code\":-32602}}").len() == 0 && read_leaders_reply([]).len() == 0
+    let voters = read_voters_reply(b"{\"result\":{\"current\":[{\"activatedStake\":17,\"commission\":7,\"epochCredits\":[[1125,2,1]],\"nodePubkey\":\"AgasPtDaFpC1b9Zuj2xG5CzppnnySEE6F59Yk9KszXzZ\",\"votePubkey\":\"CcaHc2L43ZWjwCHART3oZoJvHLAe9hzT2DJNUpBzoTN1\"}],\"delinquent\":[{\"nodePubkey\":\"JUPiTERkf97eKN222JwY7bkpWuJnwqKtT44fsbJfhkr\",\"votePubkey\":\"CatzoSMUkTRidT5DwBxAC2pEtnwMBTpkCepHkFgZDiqb\"}]}}")
+    assert voters.len() == 2 && voters[0] == (key("AgasPtDaFpC1b9Zuj2xG5CzppnnySEE6F59Yk9KszXzZ"), key("CcaHc2L43ZWjwCHART3oZoJvHLAe9hzT2DJNUpBzoTN1"))
+    assert voters[1].0 == key("JUPiTERkf97eKN222JwY7bkpWuJnwqKtT44fsbJfhkr") && read_voters_reply(b"{}").len() == 0
+}
+
+test "when a block is over whoever has made it has half of what its signatures cost, and all its tips" {
+    let (f, l) = earning(all_for(who(9), true, 20))?
+    f.sends(who(1), who(2), SOL, 1, false)
+    f.tips(who(3), 700, 2)
+    f.sends(who(2), who(1), 90 * SOL, 3, true)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    // No transaction has named him, and he is known all the same.
+    assert l.fill.at == 101 && holds(f.asked, who(9)) && agrees(f, l, who(9))
+    assert l.bank.store.balance(who(9)) == 7 * SOL + 7_500 + 700 && l.bank.store.touched(who(9)) == 101
+    // He can spend it in the next block, to the last lamport, and gets the fee of that one as well.
+    f.sends(who(9), who(2), l.bank.store.balance(who(9)) - 5_000, 4, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.fine == 3 && l.fill.failed == 1 && l.fill.shaky + l.fill.shaky_failed + l.fill.unknown == 0
+    assert agrees(f, l, who(2)) && agrees(f, l, who(1)) && agrees(f, l, who(3))
+}
+
+test "what is too little for an account of its own nobody gets" {
+    let (f, l) = earning(all_for(who(8), true, 20))?
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    // Wallet 8 has never had anything, and 2,500 lamports are less than an account must have.
+    assert l.fill.at == 101 && l.bank.store.knows(who(8)) && l.bank.store.balance(who(8)) == 0
+}
+
+test "whoever has only a share in the fees of his blocks is in doubt, and nobody follows a vote account" {
+    let payees = all_for(who(9), false, 2)
+    payees.push(Payee { who: SYSTEM, certain: true })
+    payees.push(Payee { who: SYSTEM, certain: true })
+    let (f, l) = earning(payees)?
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.bank.store.balance(who(9)) == 7 * SOL + 2_500 && !l.bank.store.sure(who(9)) && l.bank.store.firm(who(9))
+    let had = l.bank.store.balance(SYSTEM)
+    f.sends(who(1), who(2), SOL, 2, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 102 && l.bank.store.balance(SYSTEM) == had && l.bank.store.sure(SYSTEM) && l.bank.store.balance(who(9)) == 7 * SOL + 2_500
+}
+
+test "if nobody knows what a block has brought its maker is in doubt" {
+    for unknown in [false, true] {
+        let (f, l) = earning(all_for(who(9), true, 20))?
+        f.moves(who(4), 3 * SOL, 0)
+        f.stands[0].push((who(4), 3 * SOL))
+        // The server cannot tell what wallet 4 has. So it may be that it could not pay.
+        if unknown { f.mute.push(who(4)) }
+        f.sends(who(4), who(2), SOL, 1, false)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 101 && l.bank.store.sure(who(9)) == !unknown && l.bank.store.balance(who(9)) == 7 * SOL + 2_500
+    }
+}
+
+test "a transaction that nobody here can run has paid its fee all the same" {
+    let (f, l) = earning(all_for(who(9), true, 20))?
+    f.hides(who(1), who(2), 1)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.unknown == 1 && agrees(f, l, who(9)) && l.bank.store.balance(who(9)) == 7 * SOL + 2_500
+}
+
+test "whoever names a lookup table that nobody can read has paid for it if there was something to pay with" {
+    for enough in [true, false] {
+        let (f, l) = earning(all_for(who(9), true, 20))?
+        let has = if enough { 5_000u64 } else { 4_999 }
+        f.stands[0].push((who(4), has))
+        f.open.push(bh_v0_alt_transfer(who(4), key("Tab1e11111111111111111111111111111111111111"), 0, SOL, who(99)))
+        f.mute.push(key("Tab1e11111111111111111111111111111111111111"))
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 101 && l.fill.blind == 101 && l.bank.store.balance(who(9)) == 7 * SOL + 2_500
+        assert no_doubt(l.bank.store.kept[l.bank.store.place(who(9))]) == enough
+    }
+}
+
+test "whoever has nothing pays nothing, and that is certain" {
+    let (f, l) = earning(all_for(who(9), true, 20))?
+    f.open.push(spec_t_tx_with_sig(who(8), [sending(who(8), who(2), SOL)], who(99), 1))
+    f.sends(who(1), who(2), SOL, 2, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.unpaid == 1 && agrees(f, l, who(9)) && l.bank.store.balance(who(9)) == 7 * SOL + 2_500
+}
+
+test "no block runs at the start before somebody has said who makes them" {
+    let (f, l) = earning(all_for(who(9), true, 20))?
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    let kept: Vec<Ask> = []
+    for _ in 0..50 {
+        l.fill_turn()
+        while l.fill_next() is .Some((_, ask)) { if ask.payees > 0 { kept.push(move ask) } else { l.fill_back(f.answers(move ask)) } }
+    }
+    assert kept.len() == 1 && l.fill.at == 100 && !l.bank.store.knows(who(9))
+    let .Some(ask) = kept.try_pop() else { assert false; return }
+    l.fill_back(f.answers(move ask))
+    f.serves(mut l, false)
+    assert l.fill.at == 101 && agrees(f, l, who(9))
+}
+
+test "a wallet that votes is not in doubt if somebody knows which blocks are its own" {
+    for known in [true, false] {
+        let (f, l) = earning(all_for(who(3), true, if known { 20 } else { 0 }))?
+        f.votes(who(9), who(70), 1)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 101 && l.bank.store.sure(who(9)) == known && l.bank.store.balance(who(9)) == f.has(101, who(9))
+        // And its votes bring something to whoever makes the block.
+        if known { assert agrees(f, l, who(3)) && l.bank.store.balance(who(3)) == 30 * SOL + 2_500 }
+    }
+}
+
+test "a transfer that finds too little has failed for certain if somebody knows which blocks are whose" {
+    let (f, l) = earning(all_for(who(3), true, 20))?
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    l.fill.run_base = l.fill.base + 1
+    // It is just enough with what the last block has brought.
+    f.sends(who(3), who(2), 30 * SOL + 2_500 - 5_000, 2, false)
+    f.sends(who(1), who(2), 500 * SOL, 4, true)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert endings(l, [2, 4]) == "[{\"found\":true,\"slot\":102,\"ok\":true,\"sure\":true},{\"found\":true,\"slot\":102,\"ok\":false,\"sure\":true}]}"
+}
+
+test "whom nobody could tell us about in time is not taken for certain with what he had before his block" {
+    let (f, l) = earning(all_for(who(9), true, 20))?
+    f.mute.push(who(9))
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 101 && !l.bank.store.knows(who(9))
+    // Now the server knows him, but as he was before that block.
+    f.mute = []
+    let _ = l.fill.absent.remove(who(9))
+    f.sends(who(1), who(9), SOL, 2, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 102 && !l.bank.store.sure(who(9))
+    // With the next snapshot it is right.
+    f.at = 102
+    for _ in 0..2 {
+        f.sends(who(1), who(2), SOL, 3, false)
+        l.receive(f.shut())
+        f.serves(mut l, true)
+    }
+    f.at = 104
+    l.fill.newest = 104
+    l.somebody_asks(who(9))
+    f.serves(mut l, true)
+    assert agrees(f, l, who(9))
+}
+
+test "a start that goes over to a younger snapshot asks once more what the makers of the blocks up to there have" {
+    let (f, l) = earning(all_for(who(9), true, 20))?
+    for i in 0u8..3 { f.sends(who(1), who(2), SOL, 1 + i, false); l.receive(f.shut()) }
+    for _ in 0..20 {
+        if l.bank.store.knows(who(9)) { break }
+        l.fill_turn()
+        while l.fill_next() is .Some((_, ask)) { l.fill_back(f.answers(move ask)) }
+    }
+    // He is known as he was before all of them, and nothing has run yet.
+    assert l.fill.phase == .Read && l.fill.base == 100 && l.bank.store.balance(who(9)) == 7 * SOL
+    f.at = 102
+    l.fill.first = l.errand(.Start, [who(3)], 0, NO_PLACE)
+    f.serves(mut l, false)
+    assert l.fill.base == 102 && l.fill.at == 103 && agrees(f, l, who(9)) && l.bank.store.balance(who(9)) == 7 * SOL + 7_500
+}
+
+test "it is asked in time who makes the next blocks, and no block waits for that" {
+    let (f, l) = earning(all_for(who(9), true, 40))?
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    // It knows of forty blocks. That is too little, but it has just asked.
+    assert l.fill.payees_at == 101 && l.ask_payees(350) == 0 && l.fill.payee(140) is .None && l.fill.payee(139) is .Some && l.fill.payee(100) is .None
+    let number = l.ask_payees(351)
+    assert number > 0 && l.ask_payees(700) == 0 && l.fill.payees_at == 351
+    let .Some((_, late)) = l.fill_next() else { assert false; return }
+    assert late.payees == 351 && late.block == 0
+    // This block names somebody whom nobody knows yet, and it does not wait for the other answer.
+    f.sends(who(3), who(6), SOL, 2, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 102 && agrees(f, l, who(6)) && l.fill.asks_payees()
+    // The server does not know. Then what we had stays.
+    l.fill_back(f.answers(move late))
+    assert !l.fill.asks_payees() && l.fill.payees_from == 101 && l.fill.payees.len() == 39
+    // A block that runs asks by itself when it is time for that.
+    l.fill.payees_at = 0
+    f.sends(who(1), who(2), SOL, 3, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 103 && l.fill.payees_at == 104 && l.fill.payees_from == 104
+    // As long as enough of them are left nobody asks.
+    let many = all_for(who(9), true, 5_000)
+    l.fill.payees = move many
+    l.fill.payees_from = 1_000
+    assert l.ask_payees(4_000) == 0 && l.ask_payees(4_001) > 0
+}
+
+test "nobody knows for certain what a vote account has, but it stands as the newest snapshot says" {
+    let (f, l) = earning(all_for(who(9), true, 20))?
+    f.others.put(who(70), vote_head(TO_VOTER))
+    f.sends(who(1), who(70), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 101 && l.bank.store.knows(who(70)) && !l.bank.store.sure(who(70)) && l.fill.shaky == 1
+    let voted = vote_head(TO_VOTER)
+    voted.lamports = 12 * SOL
+    f.others.put(who(70), move voted)
+    f.at = 101
+    for i in 2u8..4 {
+        f.sends(who(3), who(6 + i), SOL, i, false)
+        l.receive(f.shut())
+        f.serves(mut l, true)
+    }
+    assert l.bank.store.balance(who(70)) == 12 * SOL && !l.bank.store.sure(who(70)) && l.bank.store.sure(who(9))
+    // No block waits for a word that says nothing certain about it.
+    l.fill.newest = l.fill.at
+    assert !l.curable(l.bank.store.place(who(70)))
+}

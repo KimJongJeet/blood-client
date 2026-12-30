@@ -1,0 +1,54 @@
+/// What the chain does by itself where one epoch ends and the next one begins.
+///
+/// Before the first transaction of an epoch runs, the validators get their share of what their votes have earned, into their vote accounts or to whoever
+/// those name. Over the blocks after that the stake accounts get theirs, some thousands of them in each. As long as that goes on the stake program does
+/// nothing for anybody. It knows that from an account of the chain that says something else now than before, like the one with the history of all stakes.
+///
+/// No transaction says any of this. An engine that only runs transactions would go on with what all those accounts were, and call it certain. So they are
+/// in doubt from the first block of an epoch on, until the server has a snapshot from behind all of it.
+namespace svm
+
+/// So many slots after the beginning of an epoch everything has been paid. The last time it took 508 blocks.
+pub const EPOCH_PAYS: u64 = 1_000
+
+/// Whether the account says something else about the chain when an epoch begins, and hardly ever at any other time.
+fn Key.by_epoch(k: Key) -> bool { k == REWARDS || k == STAKE_HISTORY }
+
+/// The first slot of the epoch that `slot` belongs to.
+fn Store.epoch_start(s: Store, slot: u64) -> u64 {
+    let schedule = decode_epoch_schedule(s.sysvar(SCHEDULE) ?? []) ?? EpochSchedule.mainnet()
+    schedule.get_first_slot_in_epoch(schedule.get_epoch(slot))
+}
+
+/// Up to which slot the chain may write to such an account by itself, as things stand in slot `slot`. 0 for all others.
+fn Store.paid_until(s: Store, one: Key, owner: Key, slot: u64) -> u64 { if owner == STAKE || one.by_epoch() { s.epoch_start(slot) + EPOCH_PAYS } else { 0 } }
+
+/// The chain may write to the account up to slot `until`. No word of the server that is older counts.
+fn Store.pay_later(mut s: Store, one: Key, until: u64) {
+    let place = s.place(one)
+    if place != NO_PLACE { s.kept[place].touched = std.num.max(s.kept[place].touched, until) }
+}
+
+/// The block in `slot` is about to run. If it is the first one of an epoch, whatever the chain writes to by itself now is in doubt from here on.
+fn Live.enter_epoch(mut l: Live, slot: u64, parent: u64) {
+    let start = l.bank.store.epoch_start(slot)
+    if parent >= start { return }
+    let waits: u64 = 0
+    for place in 0..l.bank.store.kept.len() {
+        let one = l.bank.store.kept[place].key
+        let until = l.bank.store.paid_until(one, l.bank.store.kept[place].account.owner, slot)
+        if until == 0 || l.bank.store.place(one) != place { continue }
+        l.bank.store.spoil(one)
+        l.bank.store.pay_later(one, until)
+        waits += 1
+    }
+    for one in l.fill.collectors {
+        let place = l.bank.store.place(one)
+        // Nobody has told us yet what he has. What the server knew before is too old from now on, as if he had voted.
+        if place == NO_PLACE { l.fill.voters.insert(one, slot); continue }
+        l.bank.store.blur(place)
+        l.bank.store.wrote_to(place)
+        waits += 1
+    }
+    l.fill.notes.push("fill: an epoch begins with slot $slot: $waits accounts are in doubt until the server knows what the chain has paid them")
+}

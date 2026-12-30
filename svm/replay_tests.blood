@@ -560,21 +560,21 @@ test "in a replay a transaction that nobody knows spoils neither the coins that 
         let (l, mint, place) = one_coin()
         l.bank = small_bank()
         put_curve(mut l.bank.store, mint, 1_038_387_096_774_193, 31 * SOL, false)
-        for one in [who(31), who(32)] { l.bank.store.put(one, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false }) }
+        for one in [who(31), who(32), who(34)] { l.bank.store.put(one, Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false }) }
         l.bank.store.whole = true
         l.fill.phase = .Run
         l.fill.frozen = frozen
         l.doubts.ready = true
-        // Nobody has the program `who(70)`. The second one names a wallet that has signed the first.
-        let dark = draft(who(31), [Step { program: who(70), accounts: [(curve_of(mint), false, true), (PUMP, false, false)], data: [1] }], who(99))
+        // Nobody has the program `who(70)`. The second one names a wallet that has signed the first beside the one that paid for it.
+        let dark = draft(who(34), [Step { program: who(70), accounts: [(curve_of(mint), false, true), (who(31), true, true), (PUMP, false, false)], data: [1] }], who(99))
         let next = draft(who(32), [sending(who(31), who(33), SOL)], who(99))
         let _ = l.take(make_pipe_block_frame(1_001, 1_000, 1_800_000_001_000, who(9), [dark, next], .None))
         assert l.fill.unknown == 1 && l.bank.store.balance(who(33)) == SOL
         assert !l.bank.store.firm(who(31)) && !l.bank.store.firm(curve_of(mint))
         if frozen {
-            assert l.fill.fine == 1 && l.fill.shaky == 0 && l.bank.store.firm(who(32)) && l.market.coins[place].open_at == 0
+            assert l.fill.fine == 1 && l.fill.shaky == 0 && l.bank.store.sure(who(32)) && l.market.coins[place].open_at == 0
         } else {
-            assert l.fill.fine == 0 && l.fill.shaky == 1 && !l.bank.store.firm(who(32)) && l.market.coins[place].open_at == 1_800_000_001
+            assert l.fill.fine == 0 && l.fill.shaky == 1 && !l.bank.store.sure(who(32)) && l.market.coins[place].open_at == 1_800_000_001
         }
     }
 }

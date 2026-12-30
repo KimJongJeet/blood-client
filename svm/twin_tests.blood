@@ -4,10 +4,14 @@ namespace svm
 /// A chain on which wallets send SOL to each other, and the state server beside it. `at`: the slot of its newest snapshot. `stands`: what every wallet has
 /// at the end of each slot. `secret`: a program that no engine here can run, and that gives somebody ten lamports whenever it is called. `others`: accounts
 /// that never change. `lost`: a block that the server does not have, `fetched`: which ones it was asked for.
-priv struct Fake {
+struct Fake {
     at: u64, first: u64, blocks: Vec<Vec<u8>>, stands: Vec<Vec<(Key, u64)>>, now: Vec<(Key, u64)>, open: Vec<Vec<u8>>, asked: Vec<Key>, others: Store,
     /// The block that the server never gets, the ones that somebody has asked for, and accounts that it cannot tell anything about.
     lost: u64 = 0, fetched: Vec<u64> = [], mute: Vec<Key> = [],
+    /// Who gets the fees of each block, nobody if the server does not know, and what the open one has brought.
+    payees: Vec<Payee> = [], base: u64 = 0, tips: u64 = 0,
+    /// Who gets something when an epoch begins.
+    collectors: Vec<Key> = [],
 }
 
 priv const SECRET: Key = key("Secret1111111111111111111111111111111111111")
@@ -15,57 +19,70 @@ priv const SECRET: Key = key("Secret1111111111111111111111111111111111111")
 priv const TABLE: Key = key("Tab1e11111111111111111111111111111111111111")
 
 /// The bank hash that a block of that chain names at its end.
-priv fn told_by(slot: u64) -> Key { Key { bytes: [255 - slot.to_u8(); 32] } }
+priv fn told_by(slot: u64) -> Key { Key { bytes: [255 - (slot & 0xff).to_u8(); 32] } }
 
-priv fn Fake.new(first: u64, wallets: [(Key, u64)]) -> Fake {
-    let begin = spec_t_confirmed_block_frame(first, first - 1, 1_800_000_000_000 + first * 200, Key { bytes: [first.to_u8(); 32] }, [])
+fn Fake.new(first: u64, wallets: [(Key, u64)]) -> Fake {
+    let begin = spec_t_confirmed_block_frame(first, first - 1, 1_800_000_000_000 + first * 200, Key { bytes: [(first & 0xff).to_u8(); 32] }, [])
     begin.push_bytes(told_by(first).bytes)
     Fake { at: first, first, blocks: [move begin], stands: [wallets.to_vec()], now: wallets.to_vec(), open: [], asked: [], others: Store.new(std.crypto.SipKey.from_bytes([7; 16])) }
 }
 
-priv fn Fake.last(f: Fake) -> u64 { f.first + f.blocks.len() - 1 }
+fn Fake.last(f: Fake) -> u64 { f.first + f.blocks.len() - 1 }
 
-priv fn Fake.has(f: Fake, slot: u64, one: Key) -> u64 {
+fn Fake.has(f: Fake, slot: u64, one: Key) -> u64 {
     for w in f.stands[slot - f.first] { if w.0 == one { return w.1 } }
     0
 }
 
-priv fn Fake.moves(mut f: Fake, one: Key, more: u64, less_by: u64) {
+fn Fake.moves(mut f: Fake, one: Key, more: u64, less_by: u64) {
     for i in 0..f.now.len() { if f.now[i].0 == one { f.now[i].1 = f.now[i].1 + more - less_by; return } }
     f.now.push((one, more - less_by))
 }
 
 /// A transaction that everybody can run. `failing`: it wants more than there is, so it only costs the fee.
-priv fn Fake.sends(mut f: Fake, from: Key, to: Key, lamports: u64, mark: u8, failing: bool) {
+fn Fake.sends(mut f: Fake, from: Key, to: Key, lamports: u64, mark: u8, failing: bool) {
     f.open.push(spec_t_tx_with_sig(from, [sending(from, to, lamports)], who(99), mark))
-    f.moves(from, 0, 5_000)
+    f.costs(from, 0)
     if failing { return }
     f.moves(from, 0, lamports)
     f.moves(to, lamports, 0)
 }
 
 /// One that fails wherever it runs, because nobody can make out what it wants.
-priv fn Fake.spoils(mut f: Fake, from: Key, to: Key, mark: u8) {
+fn Fake.spoils(mut f: Fake, from: Key, to: Key, mark: u8) {
     f.open.push(spec_t_tx_with_sig(from, [Step { program: SYSTEM, accounts: [(from, true, true), (to, false, true)], data: [2, 0, 0, 0] }], who(99), mark))
-    f.moves(from, 0, 5_000)
+    f.costs(from, 0)
 }
 
 /// The same to wallet 5, that only the lookup table names.
 priv fn Fake.sends_by_table(mut f: Fake, from: Key, lamports: u64) {
     f.open.push(bh_v0_alt_transfer(from, TABLE, 0, lamports, who(99)))
-    f.moves(from, 0, lamports + 5_000)
+    f.costs(from, 0)
+    f.moves(from, 0, lamports)
     f.moves(who(5), lamports, 0)
 }
 
 /// A transaction that nobody here can run.
-priv fn Fake.hides(mut f: Fake, from: Key, to: Key, mark: u8) {
+fn Fake.hides(mut f: Fake, from: Key, to: Key, mark: u8) {
     f.open.push(spec_t_tx_with_sig(from, [Step { program: SECRET, accounts: [(from, true, true), (to, false, true)], data: [1] }], who(99), mark))
-    f.moves(from, 0, 5_010)
+    f.costs(from, 0)
+    f.moves(from, 0, 10)
     f.moves(to, 10, 0)
 }
 
+/// One like that which somebody else has signed as well. He may be anything after it, not only poorer.
+fn Fake.hides_with(mut f: Fake, from: Key, with: Key, mark: u8) {
+    let one = draft(from, [Step { program: SECRET, accounts: [(from, true, true), (with, true, true)], data: [1] }], who(99))
+    for i in 1..129 { one[i] = mark }
+    f.open.push(move one)
+    f.costs(from, 0)
+    f.costs(from, 0)
+    f.moves(with, 0, 10)
+    f.moves(from, 10, 0)
+}
+
 /// A transaction of the youngest kind that does nothing and pays a tip for it. On the chain there are a few of them in every block.
-priv fn Fake.tips(mut f: Fake, from: Key, tip: u64, mark: u8) {
+fn Fake.tips(mut f: Fake, from: Key, tip: u64, mark: u8) {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_bytes([0x81, 1, 0, 1])
     out.push_u32_le(15)
@@ -79,13 +96,23 @@ priv fn Fake.tips(mut f: Fake, from: Key, tip: u64, mark: u8) {
     out.push_u32_le(1024)
     for _ in 0..64 { out.push_byte(mark) }
     f.open.push(out.into_vec())
-    f.moves(from, 0, 5_000 + tip)
+    f.costs(from, tip)
 }
 
-priv fn Fake.shut(mut f: Fake) -> Vec<u8> {
+/// The payer has paid for one signature, and a tip.
+fn Fake.costs(mut f: Fake, from: Key, tip: u64) {
+    f.moves(from, 0, 5_000 + tip)
+    f.base += 5_000
+    f.tips += tip
+}
+
+fn Fake.shut(mut f: Fake) -> Vec<u8> {
     let slot = f.first + f.blocks.len()
     let txs = std.mem.take(mut f.open)
-    let frame = spec_t_confirmed_block_frame(slot, slot - 1, 1_800_000_000_000 + slot * 200, Key { bytes: [slot.to_u8(); 32] }, txs)
+    if slot - f.first < f.payees.len() { f.moves(f.payees[slot - f.first].who, f.base / 2 + f.tips, 0) }
+    f.base = 0
+    f.tips = 0
+    let frame = spec_t_confirmed_block_frame(slot, slot - 1, 1_800_000_000_000 + slot * 200, Key { bytes: [(slot & 0xff).to_u8(); 32] }, txs)
     frame.push_bytes(told_by(slot).bytes)
     f.blocks.push(frame.clone())
     f.stands.push(f.now.clone())
@@ -93,11 +120,16 @@ priv fn Fake.shut(mut f: Fake) -> Vec<u8> {
 }
 
 /// What the state server says: every account exactly as it was at the end of its newest snapshot.
-priv fn Fake.answers(mut f: Fake, move ask: Ask) -> Answer {
+fn Fake.answers(mut f: Fake, move ask: Ask) -> Answer {
     if ask.block > 0 {
         f.fetched.push(ask.block)
         let there = ask.block >= f.first && ask.block <= f.last() && ask.block != f.lost
         return Answer { slot: 0, keys: [], accounts: [], block: ask.block, frame: if there { f.blocks[ask.block - f.first].clone() } else { [] }, number: ask.number }
+    }
+    if ask.payees > 0 {
+        let payees: Vec<Payee> = []
+        for i in less(ask.payees - f.first, f.payees.len())..f.payees.len() { payees.push(f.payees[i]) }
+        return Answer { slot: 0, keys: [], accounts: [], number: ask.number, payees: move payees, collectors: f.collectors.clone() }
     }
     let accounts: Vec<Option<Account>> = []
     for one in ask.keys {
@@ -123,7 +155,7 @@ priv fn Fake.answers(mut f: Fake, move ask: Ask) -> Answer {
 }
 
 /// Lets an engine work until it has nothing to do and nothing to ask.
-priv fn Fake.serves(mut f: Fake, mut l: Live, aside: bool) {
+fn Fake.serves(mut f: Fake, mut l: Live, aside: bool) {
     for _ in 0..500 {
         l.fill_turn()
         let idle = true
@@ -133,7 +165,7 @@ priv fn Fake.serves(mut f: Fake, mut l: Live, aside: bool) {
     }
 }
 
-priv fn fake_live() -> Live fails { BadSeed } {
+fn fake_live() -> Live fails { BadSeed } {
     let l = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([9; 16]), 1)?
     // This one has a market, and it hears of everything.
     l.fill.heard = 0
@@ -164,7 +196,7 @@ test "an engine that starts from a snapshot knows every wallet that the blocks s
 }
 
 /// How often the log says so.
-priv fn noted(l: Live, words: str) -> u64 {
+fn noted(l: Live, words: str) -> u64 {
     let n: u64 = 0
     for one in l.fill.notes { if one.contains(words) { n += 1 } }
     n
@@ -440,6 +472,10 @@ test "what the server said before it went over to a younger snapshot is asked fo
         let .Some((_, ask)) = l.fill_next() else { assert false; return }
         l.fill_back(f.answers(move ask))
     }
+    // The first one is who gets the fees of the blocks, and that server does not know.
+    let .Some((_, makers)) = l.fill_next() else { assert false; return }
+    assert makers.payees == 101
+    l.fill_back(f.answers(move makers))
     let .Some((_, one)) = l.fill_next() else { assert false; return }
     let .Some((_, other)) = l.fill_next() else { assert false; return }
     assert holds(other.keys, who(2)) && !holds(one.keys, who(2))
@@ -581,7 +617,7 @@ test "a transaction without any instruction is no vote: it pays its tip, and its
 
 test "a wallet that signs in every block comes out of doubt with the second run, and never without it" {
     let (f, l) = begun()?
-    f.hides(who(1), who(2), 4)
+    f.hides_with(who(2), who(1), 4)
     l.receive(f.shut())
     for i in 0..6 {
         f.sends(who(1), who(3), SOL + i, 5 + i.to_u8(), false)
@@ -635,7 +671,7 @@ test "whoever is in doubt and never named again is asked for until the server kn
 test "a doubt from before the server's newest snapshot ends with the next block that names the account, and spreads no further" {
     let (f, l) = begun()?
     // Nobody can run this one. After that both wallets are quiet, and no clerk has time for them.
-    f.hides(who(3), who(2), 4)
+    f.hides_with(who(3), who(2), 4)
     l.receive(f.shut())
     f.sends(who(1), who(4), SOL, 5, false)
     l.receive(f.shut())
@@ -790,6 +826,119 @@ test "a second run that is in doubt about most of what the live engine is sure o
         assert l.bank.store.balance(who(2)) == f.has(105, who(2)) + (if ripe { 77 } else { 0 })
         assert l.doubts.wrong == (if ripe { 1 } else { 0 }) && l.fill.unripe == 1 && l.fill.runs == runs + (if ripe { 1 } else { 0 }) && (l.doubts.right > right) == ripe
     }
+}
+
+/// A chain on which wallet 1 has sent something to a hundred others, and then to all of them once more. The live engine has run all of that, and the server's
+/// snapshot is from between the two blocks.
+priv fn hundred() -> (Fake, Live) fails { BadSeed } {
+    let f = Fake.new(100, [(who(1), 900 * SOL)])
+    let l = fake_live()?
+    for i in 0u8..100 { f.sends(who(1), who(20 + i), SOL, 1 + i, false) }
+    l.receive(f.shut())
+    for i in 0u8..100 { f.sends(who(1), who(20 + i), SOL, 101 + i, false) }
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    f.at = 101
+    (move f, move l)
+}
+
+test "a second run that is in doubt about more than two accounts in a hundred is not taken over" {
+    for doubts in 2u8..=3 {
+        let (f, l) = hundred()?
+        let .Some(hand) = f.over_again()? else { assert false; return }
+        for i in 0u8..doubts { hand.store.spoil(who(20 + i)) }
+        // And it says something else about one of which it is sure.
+        let at = hand.store.place(who(60))
+        hand.store.kept[at].account.lamports += 77
+        l.take_over(mut hand)
+        let taken = doubts == 2
+        assert l.fill.runs == (if taken { 1 } else { 0 }) && l.fill.unripe == (if taken { 0 } else { 1 }) && l.fill.refused == l.fill.unripe
+        assert l.bank.store.balance(who(60)) == 2 * SOL + (if taken { 77 } else { 0 })
+        for i in 0u8..100 { assert l.bank.store.sure(who(20 + i)) }
+        // Somebody keeps an eye on that.
+        let page = l.fill.text(0)
+        assert page.contains("\"secondDoubt\":${doubts.to_u64()},") && page.contains("\"secondRefused\":${l.fill.unripe}")
+        assert page.contains(if taken { "\"secondRight\":99,\"secondWrong\":1," } else { "\"secondRight\":0,\"secondWrong\":0," })
+        if taken { continue }
+        let .Some(next) = f.over_again()? else { assert false; return }
+        l.take_over(mut next)
+        assert l.fill.runs == 1 && l.fill.unripe == 1 && l.fill.refused == 0 && l.fill.text(0).contains("\"secondRight\":102,\"secondWrong\":0,\"secondDoubt\":0,\"secondRefused\":0")
+    }
+}
+
+test "if a second run finds much that was wrong, or every so often, all accounts are compared with the snapshot" {
+    for why in 0..3 {
+        let (f, l) = hundred()?
+        for turn in 0u8..2 {
+            let .Some(hand) = f.over_again()? else { assert false; return }
+            l.take_over(mut hand)
+            f.serves(mut l, true)
+            assert l.fill.runs == turn.to_u64() + 1 && l.fill.check.len() == 0 && l.doubts.wrong == 0
+            f.at += 1
+            f.sends(who(1), who(2), SOL, 201 + turn, false)
+            l.receive(f.shut())
+            f.serves(mut l, true)
+        }
+        // Nobody has written to wallet 30 since it was compared with what the server says, and what we have of it is wrong all the same.
+        let at = l.bank.store.place(who(30))
+        assert l.bank.store.kept[at].touched <= l.bank.store.kept[at].proven
+        l.bank.store.kept[at].account.lamports += SOL
+        // Something is wrong with somebody whom the last block names, or it is the turn of all of them.
+        if why == 1 { let there = l.bank.store.place(who(2)); l.bank.store.kept[there].account.lamports += 1 }
+        if why == 2 { l.fill.runs = 9 }
+        let .Some(hand) = f.over_again()? else { assert false; return }
+        l.take_over(mut hand)
+        assert l.fill.run_wrong == (if why == 1 { 1 } else { 0 })
+        f.serves(mut l, true)
+        assert l.bank.store.sure(who(30)) && l.bank.store.balance(who(30)) == (if why == 0 { 3 } else { 2 }) * SOL
+        assert l.bank.store.balance(who(2)) == 2 * SOL && l.bank.store.sure(CLOCK) && l.fill.check.len() == 0
+    }
+}
+
+test "a state server that goes away in the middle of a second run and comes back with an older snapshot makes nothing wrong" {
+    let f = Fake.new(100, [(who(1), 900 * SOL)])
+    let l = fake_live()?
+    // Sixty wallets get something between the two snapshots, and spend some of it behind the younger one.
+    for slot in 101u64..=250 {
+        if slot > 190 { f.sends(who(1), who((slot - 171).to_u8()), 3 * SOL, (slot - 190).to_u8(), false) }
+        l.receive(f.shut())
+    }
+    for i in 0u8..60 { f.sends(who(20 + i), who(1), SOL, 61 + i, false); if i % 6 == 5 { l.receive(f.shut()) } }
+    f.serves(mut l, true)
+    assert l.fill.at == 260 && l.fill.shaky + l.fill.unknown == 0
+    let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?
+    for slot in 101u64..=260 { second.receive(f.blocks[slot - 100]) }
+    f.at = 250
+    let gone: u64 = 0
+    for _ in 0..500 {
+        second.fill.pause = 0
+        second.fill_turn()
+        let .Some((_, ask)) = second.fill_next() else { if second.fill_busy() { continue }; break }
+        // It is gone for a while as soon as the run has begun, and then it is back where it was a hundred and fifty slots before.
+        if second.fill.base == 250 && gone < 4 {
+            gone += 1
+            f.at = 100
+            second.fill_back(Answer { slot: 0, keys: ask.keys.clone(), accounts: [], number: ask.number })
+            continue
+        }
+        second.fill_back(f.answers(move ask))
+    }
+    assert gone == 4
+    let .Some(hand) = second.hand_over() else { assert false; return }
+    assert hand.base == 250 && hand.at == 260
+    let right = l.doubts.right
+    l.take_over(mut hand)
+    assert l.doubts.wrong == 0 && l.fill.runs == 0 && l.fill.refused == 1 && l.doubts.right == right
+    for i in 0u8..60 { assert l.bank.store.sure(who(20 + i)) && l.bank.store.balance(who(20 + i)) == f.has(260, who(20 + i)) }
+    // The one after it finds nothing wrong that was right before.
+    f.at = 255
+    second.run_again(250)
+    for slot in 256u64..=260 { second.receive(f.blocks[slot - 100]) }
+    f.serves(mut second, false)
+    let .Some(hand) = second.hand_over() else { assert false; return }
+    l.take_over(mut hand)
+    f.serves(mut l, true)
+    assert l.doubts.wrong == 0 && l.fill.runs == 1 && l.fill.refused == 0 && l.fill.run_doubt == 0
 }
 
 test "the next run waits for a younger snapshot" {
@@ -1045,7 +1194,7 @@ test "whoever asks hears which blocks ran after a new beginning, until a second 
 }
 
 /// What the page says about the transactions that bear these marks.
-priv fn endings(l: Live, marks: [u8]) -> str {
+fn endings(l: Live, marks: [u8]) -> str {
     let asked: Vec<u8> = []
     for one in marks { asked.push_str(page_seal([one; 64])); asked.push('\n') }
     let said = page_rpc_statuses_batch(l.market, asked)
@@ -1306,6 +1455,7 @@ test "whoever calls a program whose code may be another one by now is in doubt" 
     let code = Vec.zeroed_u8(45)
     code[0] = 3
     code.push_bytes(trace_build_v3_elf([word(0xb7, 0, 0, 0, 0), LEAVE]))
+    f.others.put(home, Account { owner: THIRD_LOADER, lamports: SOL, data: code.clone(), executable: false })
     l.bank.store.put(home, Account { owner: THIRD_LOADER, lamports: SOL, data: move code, executable: false })
     for i in 0u8..3 {
         // Nobody could say how the transaction ended that was to bring new code.
@@ -1320,6 +1470,41 @@ test "whoever calls a program whose code may be another one by now is in doubt" 
     }
 }
 
+test "a program that has run before runs the code that the chain says it has now" {
+    for way in 0..2 {
+        let (f, l) = begun()?
+        let (program, home) = (who(70), who(71))
+        let named: Vec<u8> = [2, 0, 0, 0]
+        named.push_bytes(home.bytes)
+        f.others.put(program, Account { owner: THIRD_LOADER, lamports: SOL, data: move named, executable: true })
+        for answer in 0u8..2 {
+            // Its code is another one from the second block on: it refuses.
+            let code = Vec.zeroed_u8(45)
+            code[0] = 3
+            code.push_bytes(trace_build_v3_elf([word(0xb7, 0, 0, 0, answer.to_i64()), LEAVE]))
+            f.others.put(home, Account { owner: THIRD_LOADER, lamports: SOL, data: move code, executable: false })
+            if answer == 1 {
+                f.at = 102
+                l.fill.newest = 102
+                // Either somebody may have written to it, or nobody here has noticed and a second run finds it out.
+                if way == 0 { l.bank.store.spoil(home); f.serves(mut l, true) } else {
+                    f.at = 101
+                    let .Some(hand) = f.over_again()? else { assert false; return }
+                    l.take_over(mut hand)
+                    assert l.fill.run_wrong == 3
+                }
+                assert l.bank.store.sure(home)
+            }
+            f.open.push(spec_t_tx_with_sig(who(1), [Step { program, accounts: [], data: [] }, sending(who(1), who(2), SOL)], who(99), 10 + answer))
+            f.costs(who(1), 0)
+            if answer == 0 { f.moves(who(1), 0, SOL); f.moves(who(2), SOL, 0) }
+            l.receive(f.shut())
+            f.serves(mut l, true)
+            assert l.fill.failed == answer.to_u64() && l.bank.store.sure(who(1))
+        }
+    }
+}
+
 test "if most transactions are in doubt for too long, everything begins once more" {
     // With a snapshot that is too old nothing would be won.
     for server in [10u64, 100] {
@@ -1329,7 +1514,7 @@ test "if most transactions are in doubt for too long, everything begins once mor
         l.fill.dim_old = 150
         for i in 0u64..230 {
             // Two of three are in doubt for good from the first one on.
-            if i == 0 { f.hides(who(1), who(2), 1) }
+            if i == 0 { f.hides_with(who(1), who(2), 1) }
             for n in 1u8..=2 { f.sends(who(n), who(3 - n), 1_000, (i % 100).to_u8() * 2 + n, false) }
             f.sends(who(3), who(4), 1_000, 250, false)
             l.receive(f.shut())

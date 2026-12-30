@@ -1,0 +1,125 @@
+/// What a block earns whoever has made it.
+///
+/// Every transaction of a block pays for its signatures, and most of them a tip on top. When the block is over, half of what the signatures cost and all the
+/// tips go to the validator that has made it. No transaction says so. Whoever only follows transactions thinks that a validator has less and less, until a
+/// transfer of his seems to fail that went through on the chain.
+///
+/// Our own state server knows who makes which block, and the vote account of a validator says where the fees of its blocks go: to the wallet that it votes
+/// with, to another one, or into the vote account itself. That is asked for some thousand slots in advance. While a block runs its fees are added up, and
+/// when it is over they are paid.
+namespace svm
+
+/// Who gets the fees of a block at its end. `certain`: he gets all of them. If not, somebody else has a share in them, or we know no more than who has made
+/// the block. `SYSTEM` for one that puts them into its vote account: what is in those nobody follows here.
+@derive(Copy, Eq)
+pub struct Payee { who: Key, certain: bool }
+
+/// What a block has brought so far: what its signatures cost, and its tips. `open`: nobody knows whether all of that was really paid.
+@derive(Copy)
+pub struct Earned { base: u64, tips: u64, open: bool }
+
+/// For so many slots the server says at once who makes the block.
+pub const PAYEES_REACH: u64 = 5_000
+/// If fewer than so many are left, it is asked for more. So we hear within minutes of a validator that has its fees sent to somebody else from now on.
+priv const PAYEES_LEAST: u64 = 2_000
+/// But only every so many slots, whatever it has said.
+priv const PAYEES_AGAIN: u64 = 250
+/// The youngest kind of a vote account: where in it stands who gets the fees of a block, and which part of them in ten thousandths.
+priv const VOTE_KIND: u32 = 3
+priv const VOTE_PAYEE: u64 = 100
+/// Where in it stands who gets what the votes have earned, at the end of an epoch.
+priv const VOTE_COLLECTOR: u64 = 68
+priv const VOTE_SHARE: u64 = 134
+
+pub fn Earned.nothing() -> Earned { Earned { base: 0, tips: 0, open: false } }
+
+/// Where the fees go when it is the turn of `leader`, as its vote account `vote` says.
+pub fn read_payee(leader: Key, vote: Key, account: Account) -> Payee {
+    let data: [u8] = account.data
+    if account.owner != VOTE || data.len() < VOTE_SHARE + 2 { return Payee { who: leader, certain: false } }
+    let kind = std.bytes.load_u32_le(data, 0)
+    // The older kinds have no such place. There it is the wallet that votes.
+    if kind < VOTE_KIND { return Payee { who: leader, certain: true } }
+    if kind > VOTE_KIND { return Payee { who: leader, certain: false } }
+    let who = key_at(data, VOTE_PAYEE)
+    Payee { who: if who == vote { SYSTEM } else { who }, certain: std.bytes.load_u16_le(data, VOTE_SHARE) == 10_000 }
+}
+
+/// Who gets the rewards of the validator that votes with the account `vote`, if it is somebody else than that account.
+pub fn read_collector(vote: Key, account: Account) -> Option<Key> {
+    let data: [u8] = account.data
+    if account.owner != VOTE || data.len() < VOTE_SHARE + 2 || std.bytes.load_u32_le(data, 0) != VOTE_KIND { return .None }
+    let who = key_at(data, VOTE_COLLECTOR)
+    if who == vote || who == SYSTEM { .None } else { .Some(who) }
+}
+
+/// Who gets the fees of the block in this slot, if we know.
+pub fn Fill.payee(f: Fill, slot: u64) -> Option<Payee> {
+    if slot < f.payees_from || slot - f.payees_from >= f.payees.len() { return .None }
+    .Some(f.payees[slot - f.payees_from])
+}
+
+/// Whether somebody is asking for that.
+fn Fill.asks_payees(f: Fill) -> bool {
+    for one in f.road { if one.aim == .Payees { return true } }
+    for one in f.out { if one.aim == .Payees { return true } }
+    false
+}
+
+/// Asks who gets the fees of the blocks from `from` on, if it is time for that. Gives the number of the question, 0 if there is none.
+fn Live.ask_payees(mut l: Live, from: u64) -> u64 {
+    let left = if l.fill.payee(from) is .Some { l.fill.payees_from + l.fill.payees.len() - from } else { 0 }
+    if left >= PAYEES_LEAST || l.fill.frozen || l.fill.payees_at > 0 && from < l.fill.payees_at + PAYEES_AGAIN || l.fill.asks_payees() { return 0 }
+    l.fill.payees_at = from
+    l.errand(.Payees, [], from, 0)
+}
+
+/// The answer to that.
+fn Live.take_payees(mut l: Live, move answer: Answer, from: u64) {
+    if answer.payees.len() == 0 { return }
+    l.fill.payees_from = from
+    l.fill.payees = std.mem.take(mut answer.payees)
+    l.fill.collectors = std.mem.take(mut answer.collectors)
+}
+
+/// A transaction has paid for its signatures, and this tip. `certain`: so it did on the chain.
+fn Live.earn(mut l: Live, base: u64, tip: u64, certain: bool) {
+    l.fill.earned.base = l.fill.earned.base.saturating_add(base)
+    l.fill.earned.tips = l.fill.earned.tips.saturating_add(tip)
+    if !certain { l.fill.earned.open = true }
+}
+
+/// The same out of what the transaction says itself. `charged`: its payer has paid here. If he has not, it is not certain that he could.
+fn Live.earn_from(mut l: Live, t: Transaction, raw: [u8], charged: bool, certain: bool) {
+    match t.settle_terms(raw) {
+        .Ok(terms) => {
+            let (_, base, tip) = tx_fee_parts(t, raw, terms)
+            l.earn(base, tip, certain && (charged || l.bank.store.balance(t.keys[0]) >= base.saturating_add(tip)))
+        },
+        .Err(_) => l.fill.earned.open = true,
+    }
+}
+
+/// The block is over: its fees go to whoever has made it.
+fn Live.pay_maker(mut l: Live) {
+    let earned = std.mem.replace(mut l.fill.earned, Earned.nothing())
+    let .Some(payee) = l.fill.payee(l.market.slot) else { return }
+    if payee.who == SYSTEM { return }
+    let place = l.bank.store.place(payee.who)
+    // Nobody has told us in time what he had. From now on the server's word about him is too old, as if he had voted.
+    if place == NO_PLACE { l.fill.voters.insert(payee.who, l.market.slot); return }
+    l.bank.store.take_fees(place, earned, payee.certain)
+}
+
+/// Puts the fees of a block into the account at `place`.
+priv fn Store.take_fees(mut s: Store, place: u64, earned: Earned, certain: bool) {
+    let mine = s.kept[place].account.owner == SYSTEM
+    if mine {
+        let is = settle_fees_simd0096(earned.base, earned.tips, s.kept[place].account.lamports, s.rent_sysvar().minimum_balance(0))
+        s.kept[place].account.lamports = is.new_collector_lamports
+        s.kept[place].changed = s.slot
+    }
+    s.wrote_to(place)
+    // A program's account gets nothing, or so it is said.
+    if !mine || !certain || earned.open { s.blur(place) }
+}

@@ -1,0 +1,217 @@
+/// Whose lamports are in doubt, and what hangs on them (`tries.blood`), on the small chain of `twin_tests.blood`.
+namespace svm
+
+/// Transaction 423 of block 487956789, as it stands on the chain. A bot lets a multisig take SOL out of a vote account and gives 100,000 lamports to one of
+/// the Jito tip accounts. Nobody could run it here, because the multisig calls the vote program, and all of its accounts were in doubt after it. In the next
+/// block 14 others named the tip account, and a quarter of an hour later 167,430 transactions were in doubt.
+priv const THE_ONE: str = "011385c0cd9a8220a155202583f540b96df56eaf3adc5b9eb8eeba9da0457ab60d617c3f4c217114737080ac0a2f2049500b28b970788d7804a5b73dfee218890d0100050b75aa1ede01f984c48b680b0324f97b442e84dd96ce151d9be6034224fbf8bb2018c34a5f8617a4f5e4e2de74d0606e7c956700d038e07f903229e31b542ebcc71acd79d2bec4e597206ef362e9f51a44cf873121b73b6f0d7ffaeb2dedaf284891beafe0302ecebf5ca8b3cf16ea42bbc632dfa893deda9a523f6aa5b550237108dc274536b3c4ae34373607d98e13fd02a138f7508e4578732cc5bda4575ff2bf971b59108b5b85a04fb093f1e21b4e3fd4c4c8f487dd09b95752769f0dd8c300000000000000000000000000000000000000000000000000000000000000006eca19678ce7230e6deedba126deef6b72e769fc96b9a353d0df2d8ba55d8eb70306466fe5211732ffecadba72c39be7bc8ce5bbc5f7126b2c439b3a40000000067e91ddce71c0c75f3fffba1ed62caf40046f1dd8c352883b10a87db73ad9300761481d357474bb7c4d7624ebd3bdb3d8355e73d11043fc0da35380000000001b4b8edd8294d9c144da240c56c8217855818fe2700aa27ed963dded6d3b87f9040800090311d600000000000008000502801a06000908030200070a04010111e7ad315beb184413050000000001020304060200050c02000000a086010000000000"
+priv const ITS_PAYER: Key = key("8vKA4FDStT4vp74b9m4y3qJg9c6iymhzfypR9mf2rV8b")
+priv const ITS_VAULT: Key = key("2ffW3GAGcGR1eYUHEoCatjv2fVR2XNwRsWfkdqTgsdYr")
+priv const ITS_MULTISIG: Key = key("2odKo5zMwY5CxqH5iYTgrx5P5zXkCnJBsTamEjeNyuN7")
+priv const ITS_PROPOSAL: Key = key("Aovm884hpUZPGWjbFrFQ3Std5pF41tqBeAUEFfsB3LAC")
+priv const ITS_VOTER: Key = key("bay3rQMjiLPy6Nvi7tfNeVK26inBCxf88hKYyeKy64H")
+priv const TIP_JAR: Key = key("DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL")
+priv const TIP_OWNER: Key = key("T1pyyaTNZsKv2WcRAB8oVnk93mLJw2XzjtVYqCsaHqt")
+priv const MULTISIG: Key = key("SMPLecH534NA9acpos4G6x7uf3LWbCAwZQE9e8ZekMu")
+
+priv fn of_program(owner: Key, lamports: u64, size: u64) -> Account {
+    Account { owner, lamports, data: Vec.zeroed_u8(size), executable: false }
+}
+
+/// A chain with the accounts of that transaction. In its first block somebody sends SOL, in the second one is that transaction. `true` for `ran`: the
+/// multisig's program can run here and the engine does what it asks for, but one of the accounts that it names is in doubt.
+priv fn after_the_one() -> (Fake, Live) fails { BadSeed, std.Malformed } {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL), (ITS_PAYER, 4 * SOL), (ITS_VAULT, 26 * SOL)])
+    // The engine cannot read this program. On the chain it goes through.
+    f.others.put(MULTISIG, Account { owner: FOURTH_LOADER, lamports: SOL, data: [1, 2, 3], executable: true })
+    f.others.put(ITS_MULTISIG, of_program(MULTISIG, SOL, 788))
+    f.others.put(ITS_PROPOSAL, of_program(MULTISIG, SOL, 292))
+    f.others.put(ITS_VOTER, of_program(VOTE, SOL, 3_762))
+    f.others.put(TIP_JAR, of_program(TIP_OWNER, SOL, 12))
+    let l = fake_live()?
+    l.bank.store.track_lthash = false
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    f.open.push(spec_t_hex(THE_ONE)?)
+    // It costs 26,921 lamports, and the tip.
+    f.costs(ITS_PAYER, 21_921)
+    f.moves(ITS_PAYER, 0, 100_000)
+    f.moves(ITS_VAULT, 2 * SOL, 0)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    (move f, move l)
+}
+
+/// Gives a tip into that jar and pays somebody.
+priv fn Fake.tipped(mut f: Fake, from: Key, to: Key, lamports: u64, mark: u8) {
+    f.open.push(spec_t_tx_with_sig(from, [sending(from, TIP_JAR, 10_000), sending(from, to, lamports)], who(99), mark))
+    f.costs(from, 0)
+    f.moves(from, 0, lamports + 10_000)
+    f.moves(to, lamports, 0)
+}
+
+test "one transaction that nobody here can run does not put everybody in doubt who tips the same account" {
+    let (f, l) = after_the_one()?
+    assert l.fill.at == 102 && l.fill.unknown == 1
+    // Of the tip account and the vault of the multisig only the lamports are in doubt, and of whoever has paid.
+    for one in [TIP_JAR, ITS_VAULT, ITS_PAYER] { assert !l.bank.store.sure(one) && l.bank.store.firm(one) && l.bank.store.vague(one) }
+    // What the program itself may have written to can be another one by now, and nobody follows a vote account.
+    for one in [ITS_MULTISIG, ITS_PROPOSAL, ITS_VOTER] { assert !l.bank.store.firm(one) }
+    // Whoever tips the same account is not in doubt, nor whoever deals with him.
+    f.tipped(who(1), who(2), SOL, 2)
+    f.tipped(who(3), who(1), 2 * SOL, 3)
+    f.sends(who(2), who(3), 3 * SOL, 4, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.shaky + l.fill.shaky_failed == 0 && l.fill.unknown == 1 && l.fill.fine == 4 && l.fill.tried == 0
+    for i in 1u8..4 { assert l.bank.store.sure(who(i)) && l.bank.store.balance(who(i)) == f.has(103, who(i)) }
+    assert l.bank.store.vague(TIP_JAR) && !l.bank.store.is_stale(TIP_JAR)
+}
+
+test "whoever has paid for it goes on trading, as long as he does not spend most of what he has" {
+    let (f, l) = after_the_one()?
+    f.sends(ITS_PAYER, who(2), SOL, 2, false)
+    f.sends(ITS_PAYER, who(3), 90 * SOL, 3, true)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    // Both were tried. The first one goes through with half of it, the other one would go through with a lot more, and so nobody knows how it ended.
+    assert l.fill.tried == 2 && l.fill.hung == 1 && l.fill.fine == 2 && l.fill.shaky_failed == 1
+    assert l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == f.has(103, who(2)) && !l.bank.store.sure(who(3))
+    assert l.bank.store.firm(ITS_PAYER) && l.bank.store.vague(ITS_PAYER)
+    // Three of his four SOL are more than half.
+    let (f, l) = after_the_one()?
+    f.sends(ITS_PAYER, who(2), 3 * SOL, 2, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.tried == 1 && l.fill.hung == 1 && l.fill.shaky == 1 && !l.bank.store.sure(who(2))
+}
+
+test "what else a transaction that nobody can run may have moved stays in doubt, and so does whoever deals with that" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL)])
+    f.others.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: [1, 2, 3], executable: true })
+    // Two token accounts of wallet 1, one of wallet 2 and two of wallet 3.
+    let purses = [(who(41), who(1)), (who(42), who(1)), (who(43), who(2)), (who(44), who(3)), (who(45), who(3))]
+    for one in purses { f.others.put(one.0, Account { owner: TOKEN, lamports: SOL, data: test_spl_token_data(who(40), one.1, 1_000, .None, .None), executable: false }) }
+    let l = fake_live()?
+    // Nobody can run this one, and it can have moved what is in the first two accounts, for it names the token program.
+    f.open.push(spec_t_tx_with_sig(who(1), [Step {
+        program: key("Secret1111111111111111111111111111111111111"),
+        accounts: [(who(1), true, true), (who(41), false, true), (who(42), false, true), (TOKEN, false, false)], data: [1],
+    }], who(99), 1))
+    f.costs(who(1), 0)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.unknown == 1 && l.bank.store.vague(who(1)) && l.bank.store.firm(who(1))
+    assert l.bank.store.knows(who(41)) && !l.bank.store.firm(who(41)) && l.bank.store.knows(who(42)) && !l.bank.store.firm(who(42))
+    // Whoever gets something out of one of them is in doubt as well. Everybody else goes on, also whoever has paid for it.
+    f.open.push(spec_t_tx_with_sig(who(1), [moving(who(42), who(43), who(1), 10)], who(99), 2))
+    f.costs(who(1), 0)
+    f.open.push(spec_t_tx_with_sig(who(3), [moving(who(44), who(45), who(3), 10)], who(99), 3))
+    f.costs(who(3), 0)
+    f.sends(who(1), who(2), SOL, 4, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.at == 102 && !l.bank.store.firm(who(43)) && l.bank.store.sure(who(44)) && l.bank.store.sure(who(45)) && l.bank.store.holds_coins(who(45)) == 1_010
+    assert l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == 21 * SOL && l.bank.store.vague(who(1)) && l.bank.store.firm(who(1))
+}
+
+/// Moves coins from one token account to another one.
+priv fn moving(from: Key, to: Key, owner: Key, amount: u64) -> Step {
+    let data: Vec<u8> = [3]
+    data.push_u64_le(amount)
+    Step { program: TOKEN, accounts: [(from, false, true), (to, false, true), (owner, true, false)], data: move data }
+}
+
+/// A chain on which program 70 does `code`. Wallet 20 belongs to it, and of that one only the lamports are in doubt: a transaction has named it that nobody
+/// can run. The same goes for wallet 2, which has 20 SOL.
+priv fn with_program(code: [u64]) -> (Fake, Live) fails { BadSeed } {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL), (who(4), SOL)])
+    f.others.put(who(70), Account { owner: SECOND_LOADER, lamports: SOL, data: trace_build_v3_elf(code), executable: true })
+    f.others.put(who(20), of_program(who(70), 10 * SOL, 0))
+    f.others.put(who(21), of_program(who(70), SOL, 8))
+    let l = fake_live()?
+    f.hides(who(1), who(2), 1)
+    f.hides(who(1), who(20), 2)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    (move f, move l)
+}
+
+/// Wallet 3 calls that program with these two accounts.
+priv fn Fake.calls(mut f: Fake, first: Key, second: Key, mark: u8) {
+    f.open.push(spec_t_tx_with_sig(who(3), [Step { program: who(70), accounts: [(first, false, true), (second, false, true)], data: [] }], who(99), mark))
+    f.costs(who(3), 0)
+}
+
+/// Goes through only if the first account has at least so many times 2^30 lamports, or if `below`, less than that.
+priv fn asks_for(many: i64, below: bool) -> Vec<u64> {
+    let jump: u64 = if below { 0xa5 } else { 0x35 }
+    [word(0x79, 6, 1, 80, 0), word(0x77, 6, 0, 0, 30), word(0xb7, 0, 0, 0, 0), word(jump, 6, 0, 1, many), word(0xb7, 0, 0, 0, 77), LEAVE]
+}
+
+test "a program that looks how much somebody has whose lamports are in doubt counts only if it says the same whatever he has" {
+    // Half of what he has, all of it, much more than that, and more than anybody could give him. The last one wants him to have no more than half.
+    let cases = [(5i64, false, true, true), (15, false, true, false), (500, false, false, false), (100_000, false, false, true), (15, true, false, false)]
+    for one in cases {
+        let (many, below, passes, counts) = one
+        let (f, l) = with_program(asks_for(many, below))?
+        assert l.bank.store.vague(who(2)) && l.bank.store.firm(who(2)) && l.fill.unknown == 2
+        f.calls(who(2), who(4), 3)
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.at == 102 && l.fill.tried == 1 && l.fill.hung == (if counts { 0 } else { 1 })
+        assert l.fill.fine == (if passes && counts { 1 } else { 0 }) && l.fill.failed == (if !passes && counts { 1 } else { 0 })
+        // The wallet that has paid is only in doubt if nobody knows how it ended. It has paid either way.
+        assert l.bank.store.sure(who(3)) == counts && l.bank.store.firm(who(3)) && l.bank.store.balance(who(3)) == f.has(102, who(3))
+    }
+}
+
+test "whoever gets a part of what is in doubt is in doubt about his lamports as well, and about more if his data say it" {
+    // It gives half of the lamports of the first account to the second one.
+    let (f, l) = with_program([
+        word(0x79, 6, 1, 80, 0), word(0xbf, 7, 6, 0, 0), word(0x77, 7, 0, 0, 1), word(0x1f, 6, 7, 0, 0), word(0x7b, 1, 6, 80, 0),
+        word(0x79, 8, 1, 10_416, 0), word(0x0f, 8, 7, 0, 0), word(0x7b, 1, 8, 10_416, 0), word(0xb7, 0, 0, 0, 0), LEAVE,
+    ])?
+    assert l.bank.store.vague(who(20)) && l.bank.store.firm(who(20))
+    f.calls(who(20), who(4), 3)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.tried == 1 && l.fill.hung == 0 && l.fill.fine == 1 && l.bank.store.balance(who(4)) == 6 * SOL
+    assert l.bank.store.vague(who(4)) && l.bank.store.firm(who(4)) && l.bank.store.sure(who(3))
+    // It writes down how much there is.
+    let (f, l) = with_program([word(0x79, 6, 1, 80, 0), word(0x7b, 1, 6, 10_432, 0), word(0xb7, 0, 0, 0, 0), LEAVE])?
+    f.calls(who(20), who(21), 3)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.tried == 1 && l.fill.hung == 1 && l.fill.shaky == 1 && !l.bank.store.firm(who(21))
+}
+
+test "a wallet that was given away is more than poorer" {
+    for away in [false, true] {
+        let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
+        let l = fake_live()?
+        let steps: Vec<Step> = [Step { program: key("Secret1111111111111111111111111111111111111"), accounts: [(who(1), true, true)], data: [1] }]
+        // It belongs to program 70 from now on.
+        let assign: Vec<u8> = [1, 0, 0, 0]
+        assign.push_bytes(who(70).bytes)
+        if away { steps.push(Step { program: SYSTEM, accounts: [(who(1), true, true)], data: move assign }) }
+        f.open.push(spec_t_tx_with_sig(who(1), steps, who(99), 1))
+        l.receive(f.shut())
+        f.serves(mut l, false)
+        assert l.fill.unknown == 1 && l.bank.store.firm(who(1)) == !away && !l.bank.store.sure(who(1))
+    }
+}
+
+test "an account that has another owner since a transaction in doubt may still have the old one" {
+    let (f, l) = after_the_one()?
+    // The proposal is in doubt, and whoever names it. This one hands wallet 2 to program 70.
+    let assign: Vec<u8> = [1, 0, 0, 0]
+    assign.push_bytes(who(70).bytes)
+    f.open.push(spec_t_tx_with_sig(who(1), [
+        sending(who(1), ITS_PROPOSAL, SOL), Step { program: SYSTEM, accounts: [(who(2), true, true)], data: move assign }, sending(who(1), ITS_VAULT, SOL),
+    ], who(99), 2))
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.shaky == 1 && l.bank.store.owner(who(2)) == .Some(who(70)) && !l.bank.store.firm(who(2)) && l.bank.store.firm(ITS_VAULT)
+}

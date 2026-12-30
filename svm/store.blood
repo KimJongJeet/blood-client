@@ -174,14 +174,15 @@ fn Store.sicken(mut s: Store, place: u64) {
     s.sick.push(s.kept[place].key)
 }
 
-/// A validator has paid the fee of a vote. It is the one that gets the fees of a block when it is its turn to make one, and we do not follow those.
-pub fn Store.pay(mut s: Store, key: Key, fee: u64) {
+/// A validator has paid the fee of a vote. It is the one that gets the fees of a block when it is its turn to make one. `followed`: we know when that is
+/// (`income.blood`).
+pub fn Store.pay(mut s: Store, key: Key, fee: u64, followed: bool) {
     let place = s.place(key)
     if place == NO_PLACE { return }
     s.kept[place].account.lamports -= less(fee, s.kept[place].account.lamports)
     s.kept[place].changed = s.slot
-    s.kept[place].touched = s.slot
-    s.blur(place)
+    s.wrote_to(place)
+    if !followed { s.blur(place) }
 }
 
 /// Whether it is all but the lamports that we know of the account.
@@ -191,13 +192,13 @@ pub fn Store.vague(s: Store, key: Key) -> bool {
 }
 
 /// The account may have a few lamports more or less than we think.
-priv fn Store.blur(mut s: Store, place: u64) {
+fn Store.blur(mut s: Store, place: u64) {
     s.sicken(place)
     s.kept[place].vague = true
 }
 
-/// A transaction may have written to the account, and nobody knows how it ended. `keys` is what it names, `signer` whether it has the account's word,
-/// and `passed` whether it went through here. Data changes only through the program that the account belongs to.
+/// A transaction may have written to the account, and nobody knows how it ended. `keys` is what it names, `signer` whether it has the account's word for
+/// more than to pay, and `passed` whether it went through here. Data changes only through the program that the account belongs to.
 pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passed: bool) {
     let place = s.place(key)
     if place == NO_PLACE { return }
@@ -206,7 +207,8 @@ pub fn Store.cast_doubt(mut s: Store, key: Key, signer: bool, keys: [Key], passe
     if key == WRAPPED { return }
     // A program, or the settings of one: whoever trades names them, and next to nobody can change them.
     if s.kept[place].used == FOREVER && size > 0 && owner != TOKEN && owner != TOKEN_2022 && s.kept[place].changed <= s.settled { return }
-    let open = if owner == SYSTEM && size == 0 { signer || lamports == 0 } else { holds(keys, owner) }
+    // If it has another owner or other data after it went through here, it may still be what it was on the chain.
+    let open = passed && s.kept[place].changed == s.slot || if owner == SYSTEM && size == 0 { signer || lamports == 0 } else { holds(keys, owner) }
     if !open { s.blur(place); return }
     s.sicken(place)
     if passed { s.kept[place].guessed = true } else { s.kept[place].stale = true }
@@ -217,14 +219,17 @@ pub fn Store.fade(mut s: Store, key: Key) {
     let place = s.place(key)
     if place == NO_PLACE { return }
     s.kept[place].stale = true
-    s.kept[place].touched = s.slot
+    s.wrote_to(place)
 }
 
 /// A transaction that may write to the account has come by in this slot.
 pub fn Store.touch(mut s: Store, key: Key) {
     let place = s.place(key)
-    if place != NO_PLACE { s.kept[place].touched = s.slot }
+    if place != NO_PLACE { s.wrote_to(place) }
 }
+
+/// Somebody may have written to the account at `place` in this slot. If the chain may do so for longer (`epoch.blood`), that counts.
+fn Store.wrote_to(mut s: Store, place: u64) { s.kept[place].touched = std.num.max(s.kept[place].touched, s.slot) }
 
 /// The slot of the last transaction that may have written to the account, 0 if there was none.
 pub fn Store.touched(s: Store, key: Key) -> u64 {
@@ -310,6 +315,13 @@ fn Store.unread(mut s: Store, place: u64) {
     s.kept[place].code = .Unread
 }
 
+/// Another account stands at `place` now, and `was` owned the one before. The younger loader keeps the code of a program in an account of its own: whoever
+/// has read it from there reads it again.
+fn Store.reread(mut s: Store, place: u64, was: Key) {
+    s.unread(place)
+    if was == THIRD_LOADER || s.kept[place].account.owner == THIRD_LOADER { invalidate_loaded_code(mut s, s.kept[place].key) }
+}
+
 /// Counts the bytes of an account that had `was` of them and has `now`.
 pub fn Store.weigh(mut s: Store, was: u64, now: u64) { s.weight = s.weight + now - less(s.weight + now, was) }
 
@@ -374,10 +386,11 @@ pub fn Store.put(mut s: Store, key: Key, move account: Account) {
         let old_h = if s.track_lthash { account_lthash(key, s.kept[place].account) } else { LtHash.identity() }
         let new_h = if s.track_lthash { account_lthash(key, account) } else { LtHash.identity() }
         s.weigh(s.kept[place].account.data.len(), account.data.len())
+        let was = s.kept[place].account.owner
         s.kept[place].account = move account
         s.mix_lthash_delta(old_h, new_h)
         s.fresh(key)
-        s.unread(place)
+        s.reread(place, was)
         return
     }
     if s.stuffed() { return }
@@ -400,6 +413,7 @@ pub fn Store.put_at(mut s: Store, key: Key, move account: Account, slot: u64) {
         let old_h = if s.track_lthash { account_lthash(key, s.kept[place].account) } else { LtHash.identity() }
         let new_h = if s.track_lthash { account_lthash(key, account) } else { LtHash.identity() }
         s.weigh(s.kept[place].account.data.len(), account.data.len())
+        let was = s.kept[place].account.owner
         s.kept[place].account = move account
         s.mix_lthash_delta(old_h, new_h)
         s.kept[place].stale = false
@@ -407,7 +421,7 @@ pub fn Store.put_at(mut s: Store, key: Key, move account: Account, slot: u64) {
         s.kept[place].vague = false
         s.kept[place].changed = slot
         if s.kept[place].used != FOREVER { s.kept[place].used = std.num.max(s.kept[place].used, slot) }
-        s.unread(place)
+        s.reread(place, was)
         return
     }
     if s.stuffed() { return }

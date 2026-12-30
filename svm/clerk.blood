@@ -8,9 +8,9 @@ namespace svm
 /// Default local `blood-state` loopback endpoint.
 pub const DEFAULT_LOCAL_STATE_URL: str = "http://127.0.0.1:8090"
 
-/// Accounts to read, and the slot that the local state server has to have come to; 0 for whichever it is in. With `block`, a whole block instead.
-/// The answer carries the same `number`.
-pub struct Ask { keys: Vec<Key>, least: u64, block: u64 = 0, number: u64 = 0 }
+/// Accounts to read, and the slot that the local state server has to have come to; 0 for whichever it is in. With `block`, a whole block instead, and with
+/// `payees` who gets the fees of the blocks from that slot on (`income.blood`). The answer carries the same `number`.
+pub struct Ask { keys: Vec<Key>, least: u64, block: u64 = 0, number: u64 = 0, payees: u64 = 0 }
 
 /// What an answer is worth for one account: the server does not know it, has it out of a snapshot that is not complete, or knows it exactly.
 pub const GRADE_UNKNOWN: u8 = 0
@@ -21,7 +21,12 @@ pub const GRADE_EXACT: u8 = 2
 ///
 /// `grades` says what each of them is worth; without any, all are exact. `from`: from that slot on each exact one was as it is at `slot` (0: the
 /// same as `slot`). `block`: the block that was asked for, and `frame` that block the way the node's pipe sends one, empty if the server has none.
-pub struct Answer { slot: u64, keys: Vec<Key>, accounts: Vec<Option<Account>>, grades: Vec<u8> = [], from: u64 = 0, block: u64 = 0, frame: Vec<u8> = [], number: u64 = 0 }
+/// `payees`: one for each slot, none if the server does not know. `collectors`: who gets the rewards of validators at the end of an epoch, besides their
+/// vote accounts.
+pub struct Answer {
+    slot: u64, keys: Vec<Key>, accounts: Vec<Option<Account>>, grades: Vec<u8> = [], from: u64 = 0, block: u64 = 0, frame: Vec<u8> = [], number: u64 = 0,
+    payees: Vec<Payee> = [], collectors: Vec<Key> = [],
+}
 
 /// What the answer is worth for its account number `i`.
 pub fn Answer.grade(a: Answer, i: u64) -> u8 { if a.grades.len() == 0 { GRADE_EXACT } else if i < a.grades.len() { a.grades[i] } else { GRADE_UNKNOWN } }
@@ -92,6 +97,10 @@ priv const CLERK_LINE: u64 = 8
 @derive(std.Json) priv struct RpcBlockTx { transaction: Vec<str> }
 @derive(std.Json) priv struct RpcBlock { blockhash: str, parentSlot: u64, blockTime: Option<u64> = .None, transactions: Vec<RpcBlockTx> }
 @derive(std.Json) priv struct RpcBlockReply { result: Option<RpcBlock> = .None }
+@derive(std.Json) priv struct RpcLeaders { result: Option<Vec<str>> = .None }
+@derive(std.Json) priv struct RpcVoter { votePubkey: str, nodePubkey: str }
+@derive(std.Json) priv struct RpcVoters { current: Vec<RpcVoter>, delinquent: Vec<RpcVoter> }
+@derive(std.Json) priv struct RpcVotersReply { result: Option<RpcVoters> = .None }
 /// The bank hash of a block. The state server cannot prove that one, so it names it apart from what it proves; it used to stand beside that.
 @derive(std.Json) priv struct BlockNotes { bankHash: Option<str> = .None }
 @derive(std.Json) priv struct BlockProof { bankHash: Option<str> = .None, unverified: Option<BlockNotes> = .None }
@@ -223,6 +232,12 @@ priv fn clerk_works(move desk: ClerkDesk) needs { std.sys.Net, std.sys.Clock, st
                         let _ = answers.send(Answer { slot: 0, keys: [], accounts: [], block: ask.block, frame: move frame, number: ask.number })
                         continue
                     }
+                    if ask.payees > 0 {
+                        let told = if local_ok { fetch_payees(url, ask.payees) } else { Answer { slot: 0, keys: [], accounts: [] } }
+                        told.number = ask.number
+                        let _ = answers.send(move told)
+                        continue
+                    }
                     if ask.keys.len() == 0 {
                         let info: Option<(u64, u64, u64)> = if local_ok {
                             fetch_epoch_info(url)
@@ -335,6 +350,79 @@ priv fn fetch_epoch_info(url: str) -> Option<(u64, u64, u64)> needs { http.Clien
         .Ok(reply) => if reply.status == 200 { read_epoch_reply(reply.body) } else { .None },
         .Err(_) => .None,
     }
+}
+
+/// Sends one question to the server as JSON. Gives what it says, or nothing.
+priv fn ask_rpc(url: str, body: str) -> Vec<u8> needs { http.Client } {
+    let request = http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout { total_ms: EPOCH_REPLY_MS }).with_max_response_bytes(PROOF_MOST)
+    match (try http.Client.execute(request)) {
+        .Ok(reply) => if reply.status == 200 { reply.body.clone() } else { [] },
+        .Err(_) => [],
+    }
+}
+
+/// Who gets the fees of the blocks from slot `from` on, and who the rewards of the validators. Empty if the server does not know who makes the blocks.
+priv fn fetch_payees(url: str, from: u64) -> Answer needs { http.Client } {
+    let nothing = Answer { slot: 0, keys: [], accounts: [] }
+    let leaders = read_leaders_reply(ask_rpc(url, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getSlotLeaders\",\"params\":[$from,$PAYEES_REACH]}"))
+    if leaders.len() == 0 { return move nothing }
+    let voters = read_voters_reply(ask_rpc(url, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getVoteAccounts\",\"params\":[]}"))
+    if voters.len() == 0 { return move nothing }
+    let accounts: Vec<Option<Account>> = []
+    while accounts.len() < voters.len() {
+        let keys: Vec<Key> = []
+        for i in accounts.len()..less(accounts.len() + ASK_MOST, voters.len()) { keys.push(voters[i].1) }
+        let many = keys.len()
+        let said = fetch_local_state_accounts(url, Ask { keys: move keys, least: 0 })
+        if said.accounts.len() != many { return move nothing }
+        for i in 0..many { accounts.push(std.mem.take(mut said.accounts[i])) }
+    }
+    let collectors: Vec<Key> = []
+    for i in 0..accounts.len() { if accounts[i] is .Some(a) && read_collector(voters[i].1, a) is .Some(one) && !holds(collectors, one) { collectors.push(one) } }
+    Answer { slot: 0, keys: [], accounts: [], payees: payees_of(leaders, voters, accounts), collectors: move collectors }
+}
+
+/// Puts together who makes the blocks and what the vote accounts of those say. `voters`: the wallet that votes, and its vote account.
+pub fn payees_of(leaders: [Key], voters: [(Key, Key)], accounts: [Option<Account>]) -> Vec<Payee> {
+    let known: std.SecureMap<Key, Payee> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([0x3a; 16]))
+    for i in 0..less(voters.len(), accounts.len()) {
+        let .Some(account) = accounts[i] else { continue }
+        let is = read_payee(voters[i].0, voters[i].1, account)
+        // If somebody votes with several accounts, nobody says here which one it is that makes the block.
+        if known.get_cloned(voters[i].0) is .Some(other) && other != is { is.certain = false }
+        known.insert(voters[i].0, is)
+    }
+    let out: Vec<Payee> = Vec.with_capacity(leaders.len())
+    for one in leaders { out.push(known.get_cloned(one) ?? Payee { who: one, certain: false }) }
+    out
+}
+
+/// Decodes the reply to a `getSlotLeaders`: one wallet for each slot, none at all if somebody cannot read one of them.
+pub fn read_leaders_reply(text: [u8]) -> Vec<Key> {
+    let reply: Option<RpcLeaders> = try { .Some(std.json.decode_bytes<RpcLeaders>(text)?) } catch { std.json.Bad { .. } => .None }
+    let out: Vec<Key> = []
+    if reply is .Some(said) && said.result is .Some(all) {
+        for one in all {
+            let .Some(leader) = page_key(std.bytes.of_str(one)) else { return [] }
+            out.push(leader)
+        }
+    }
+    out
+}
+
+/// Decodes the reply to a `getVoteAccounts`: the wallet of every validator, and its vote account.
+pub fn read_voters_reply(text: [u8]) -> Vec<(Key, Key)> {
+    let reply: Option<RpcVotersReply> = try { .Some(std.json.decode_bytes<RpcVotersReply>(text)?) } catch { std.json.Bad { .. } => .None }
+    let out: Vec<(Key, Key)> = []
+    if reply is .Some(said) && said.result is .Some(all) {
+        for i in 0..all.current.len() + all.delinquent.len() {
+            let one = if i < all.current.len() { all.current[i].clone() } else { all.delinquent[i - all.current.len()].clone() }
+            let .Some(leader) = page_key(std.bytes.of_str(one.nodePubkey)) else { continue }
+            let .Some(vote) = page_key(std.bytes.of_str(one.votePubkey)) else { continue }
+            out.push((leader, vote))
+        }
+    }
+    out
 }
 
 /// The bank hash that a block names at its end, as our own state server has recorded it. A `getBlock` leaves it out.

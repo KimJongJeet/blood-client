@@ -238,12 +238,16 @@ priv fn Run.tell(mut r: Run, store: Store, mut m: Machine, frame: Frame, key: Ke
     // The rewards have a number of 128 bits in them.
     reach_to_write(mut m, at, size, if key == REWARDS { 16 } else { 8 })?
     let .Some(data) = store.sysvar(key) else { r.doubt = true; fail UNSUPPORTED_SYSVAR }
+    if unclear(store, key) { r.dim = true }
     let out: Vec<u8> = Vec.zeroed_u8(size)
     // In memory a number starts at a multiple of its size, in the account right behind the last one.
     for i in 0..less(data.len(), size) { out[if key == SCHEDULE && i > 16 { i + 7 } else { i }] = data[i] }
     put(mut m, at, out)?
     0
 }
+
+/// Whether the chain may say something else there now than we do.
+priv fn unclear(store: Store, key: Key) -> bool { (key == SLOT_HASHES || key == REWARDS || key == STAKE_HISTORY) && store.is_stale(key) }
 
 /// Tells a program a part of what one of them says: which one, where to, from where, how many bytes.
 priv fn Run.tell_part(mut r: Run, store: Store, mut m: Machine, program: Program, frame: Frame) -> u64 fails { Wrong, Broke, Words } {
@@ -260,7 +264,7 @@ priv fn Run.tell_part(mut r: Run, store: Store, mut m: Machine, program: Program
     let .Some(data) = store.sysvar(key) else { return 2 }
     if key == BLOCKHASHES || key == EPOCH_STAKES_TABLE { return 2 }
     if offset + length > data.len() { return 1 }
-    if key == SLOT_HASHES && store.is_stale(key) { r.dim = true }
+    if unclear(store, key) { r.dim = true }
     put(mut m, at, data[offset..offset + length])?
     0
 }
