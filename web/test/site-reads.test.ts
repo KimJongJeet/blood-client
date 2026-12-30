@@ -145,6 +145,8 @@ test("a list that nobody can read is not an empty wallet, and without the SOL th
 // Our own pools
 // ---------------------------------------------------------------------------
 
+/** The one that a stranger opened before all others. */
+const oldest = "ETUo18KxnYkKD9anNfgvF7fP2SjydhmHYGu2yQVsf4Yg";
 const pool = Keypair.generate().publicKey.toBase58();
 /** The account of a pool of SOL and the coin. */
 function poolAccount(sol: bigint, coins: bigint): Has[string] {
@@ -160,13 +162,21 @@ const nothing: Page = () => ({ accounts: [], paginationKey: null });
 const filed = (snapshotReady: boolean): Page => () => ({ ok: true, snapshotReady });
 const pools = (pages: Record<string, Page>) => site({ "/market/rpc/accounts": engine(), ...pages });
 
-test("that there are no pools has to be certain", async () => {
-  const none = await pools({ "rpc getProgramAccountsV2": nothing, "/state/health": filed(true) }).get("pools", {});
-  assert.deepEqual([none.status, none.body], [200, { pools: [] }]);
-  for (const page of [{ "rpc getProgramAccountsV2": nothing, "/state/health": filed(false) }, { "rpc getProgramAccountsV2": nothing }, {}] as Record<string, Page>[]) {
-    const { status, body } = await pools(page).get("pools", {});
-    assert.deepEqual([status, body], [502, { error: "The pools cannot be read right now." }]);
+test("the pools that are known are listed, whether or not somebody can look for newer ones", async () => {
+  const layer = state({ ...chain, [oldest]: poolAccount(39n, 26_234n), [pool]: poolAccount(4_000_000_000n, 9_000_000n) });
+  const list = async (page: Record<string, Page>) => {
+    const { status, body } = await pools({ "/state/accounts": layer, ...page }).get("pools", {});
+    return [status, (body.pools as { address: string }[]).map(({ address }) => address)];
+  };
+  assert.deepEqual(await list({ "rpc getProgramAccountsV2": found }), [200, [oldest, pool]]);
+  for (const page of [{ "rpc getProgramAccountsV2": nothing, "/state/health": filed(true) }, { "rpc getProgramAccountsV2": nothing, "/state/health": filed(false) }, {}] as Record<string, Page>[]) {
+    assert.deepEqual(await list(page), [200, [oldest]]);
   }
+});
+
+test("pools that nobody can read are no empty list", async () => {
+  const { status, body } = await pools({ "rpc getProgramAccountsV2": nothing, "/state/health": filed(true) }).get("pools", {});
+  assert.deepEqual([status, body], [502, { error: "The pools cannot be read right now." }]);
 });
 
 test("a pool that was seen once stays on the list with what it had, and says that this is old", async () => {

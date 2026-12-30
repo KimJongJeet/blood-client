@@ -1,5 +1,6 @@
 import "server-only";
 import { PublicKey } from "@solana/web3.js";
+import { OLD_POOLS } from "./addresses";
 import { type Pool, POOL_LEN, PROGRAM, readPool } from "./amm";
 import { type BloodAccountInfo, bloodFindAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts } from "./blood-chain";
 import { bytesOf, RpcError } from "./rpc";
@@ -20,10 +21,11 @@ let list: { until: number; pools: Promise<PoolView[]> } | null = null;
 /** Every pool that was read here, as it was then. */
 const seen = new Map<string, PoolView>();
 
+/** The pools that nobody here has seen yet. While nobody can look for them, those that are known are shown. */
 function findPools(): Promise<string[]> {
   if (!found || found.until < Date.now()) {
     const addresses = bloodFindAccounts(PROGRAM_ID, POOL_LEN).then((all) => all.map(({ address }) => address));
-    const asked = { until: Date.now() + FIND_MS, addresses };
+    const asked = { until: Date.now() + FIND_MS, addresses: addresses.catch(() => []) };
     found = asked;
     addresses.catch(() => (asked.until = Date.now() + FAILED_MS));
   }
@@ -49,11 +51,7 @@ async function views(pools: { pool: Pool; old: boolean }[]): Promise<PoolView[]>
 }
 
 async function readAll(): Promise<PoolView[]> {
-  const known = await findPools().catch((error) => {
-    if (!seen.size) throw error;
-    return [];
-  });
-  const all = [...new Set([...known, ...seen.keys()])];
+  const all = [...new Set([...OLD_POOLS, ...(await findPools()), ...seen.keys()])];
   const { value, standings } = await bloodGetMultipleAccounts(all);
   const now = new Set<string>();
   for (const view of await views(all.flatMap((address, i) => {
@@ -67,11 +65,11 @@ async function readAll(): Promise<PoolView[]> {
     const view = seen.get(address);
     return view ? [now.has(address) ? view : { ...view, old: true }] : [];
   });
-  if (all.length && !shown.length) throw new RpcError("The pools cannot be read right now");
+  if (!shown.length) throw new RpcError("The pools cannot be read right now");
   return shown;
 }
 
-/** Every pool there is. Throws while nobody can tell which ones there are: that is not the same as none. */
+/** Every pool there is. Throws if none of them can be read right now: that is not the same as none. */
 export function allPools(): Promise<PoolView[]> {
   if (!list || list.until < Date.now()) {
     const asked = { until: Date.now() + READ_MS, pools: readAll() };
