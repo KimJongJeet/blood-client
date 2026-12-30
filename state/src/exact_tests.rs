@@ -265,6 +265,36 @@ fn the_lists_count_as_behind_from_the_moment_the_new_slot_is_visible() {
     assert_eq!((db.exact_epoch() % 2, db.index_epoch() % 2), (0, 0));
 }
 
+/// The rows are written after their old values have left the memory, so somebody may bring these back.
+#[test]
+fn what_is_read_while_rows_are_written_does_not_stay_in_memory() {
+    const MINT: Key = [0x81; 32];
+    const OWNER: Key = [0x91; 32];
+    fn read_all(db: &StateDb) {
+        db.multi_get_accounts_arc(&[A]).unwrap();
+        db.get_owner_tokens_cached(&OWNER, None, None, 9).unwrap();
+        db.get_mint_decimals_batch(&[MINT]).unwrap();
+    }
+    let (_dir, db) = with_full(&[(A, 1)]);
+    db.apply_layer(layer(100, 200, &[(B, sol(2))]), false).unwrap();
+    db.read_before_commit_for_tests(read_all);
+    db.apply_layer(layer(100, 300, &[(A, sol(3))]), false).unwrap();
+    assert_eq!(right(&db, A), Some((Some(3), 300)));
+
+    let (_dir, db) = open();
+    let mint = |decimals: u8| {
+        let mut data = vec![0u8; 82];
+        (data[44], data[45]) = (decimals, 1);
+        StoredAccount { slot: u64::from(decimals), owner: SPL_TOKEN_PROGRAM_ID, ..account(0, 1, &data) }
+    };
+    db.bulk_put_snapshot_batch(&[(MINT, mint(6))]).unwrap();
+    db.read_before_commit_for_tests(read_all);
+    db.bulk_put_snapshot_batch(&[(MINT, mint(9)), (A, token(MINT, OWNER, 5))]).unwrap();
+    assert_eq!(db.get_mint_decimals_batch(&[MINT]).unwrap()[&MINT], 9);
+    assert_eq!(db.get_owner_tokens_cached(&OWNER, None, None, 9).unwrap().len(), 1);
+    assert!(db.get_account(&A).unwrap().is_some());
+}
+
 #[test]
 fn a_touched_account_keeps_its_value_at_the_exact_slot_and_an_untouched_one_is_exact_at_the_tip() {
     let (_dir, db) = open();

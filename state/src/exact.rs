@@ -942,6 +942,8 @@ pub struct ExactState {
     pub unfinished: Mutex<Unfinished>,
     #[cfg(test)]
     pub broken: Mutex<Option<Broken>>,
+    #[cfg(test)]
+    pub before_commit: Mutex<Option<fn(&crate::db::StateDb)>>,
     pub seed: KeyState,
     pub status: RwLock<HealStatus>,
 }
@@ -971,6 +973,8 @@ impl ExactState {
             unfinished: Mutex::default(),
             #[cfg(test)]
             broken: Mutex::default(),
+            #[cfg(test)]
+            before_commit: Mutex::default(),
             seed: KeyState::default(),
             status: RwLock::default(),
         }

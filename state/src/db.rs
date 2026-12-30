@@ -561,13 +561,6 @@ impl HotAccountCache {
         guard.entries.insert(key, HotAccountEntry { value, gen });
         guard.fifo.push_back((key, gen));
     }
-
-    /// Advances the shard's write epoch after commit to fence any reader that raced during RocksDB write.
-    #[inline]
-    fn bump_epoch(&self, key: &[u8; 32]) {
-        let mut guard = self.shard(key).write();
-        guard.write_epoch = guard.write_epoch.wrapping_add(1);
-    }
 }
 
 struct MintDecimalsEntry {
@@ -677,12 +670,6 @@ impl MintDecimalsCache {
                 guard.prune_front_tombstones(2);
             }
         }
-    }
-
-    #[inline]
-    fn bump_epoch(&self, key: &[u8; 32]) {
-        let mut guard = self.shard(key).write();
-        guard.write_epoch = guard.write_epoch.wrapping_add(1);
     }
 }
 
@@ -985,12 +972,6 @@ impl OwnerTokenIndexCache {
                 guard.prune_front_tombstones(2);
             }
         }
-    }
-
-    #[inline]
-    fn bump_epoch(&self, owner: &[u8; 32]) {
-        let mut guard = self.shard(owner).write();
-        guard.write_epoch = guard.write_epoch.wrapping_add(1);
     }
 }
 
@@ -1524,12 +1505,6 @@ impl AltTableCache {
         guard.next_gen = guard.next_gen.wrapping_add(1);
         guard.entries.insert(key, AltTableCacheEntry { value, gen });
         guard.fifo.push_back((key, gen));
-    }
-
-    #[inline]
-    fn bump_epoch(&self, key: &[u8; 32]) {
-        let mut guard = self.shard(key).write();
-        guard.write_epoch = guard.write_epoch.wrapping_add(1);
     }
 }
 
@@ -2815,6 +2790,10 @@ impl StateDb {
         for owner in &membership_changed_owners {
             self.owner_tokens_cache.invalidate(owner);
         }
+        #[cfg(test)]
+        if let Some(read) = self.exact.before_commit.lock().take() {
+            read(self);
+        }
 
         if disable_wal {
             let mut wopts = WriteOptions::default();
@@ -2837,6 +2816,8 @@ impl StateDb {
         // Phase 2 (after commit): write-through into `HotAccountCache` for live block commits
         // (`!disable_wal && batch <= 8192`) or already-cached keys so active accounts stay 100%
         // RAM-hot across 400 ms block commits while advancing shard epochs to fence racing readers.
+        // Everything else is invalidated once more: a reader that came between phase 1 and the commit has
+        // put the old value back.
         let write_through_all = source == RowSource::Live
             && written_indices.len() <= HOT_ACCOUNT_WRITE_THROUGH_MAX_BATCH;
         for (&prep_idx, was_cached) in written_indices.iter().zip(was_cached_flags.into_iter()) {
@@ -2851,10 +2832,10 @@ impl StateDb {
                     self.hot_accounts
                         .put_write_through(item.key, acct_arc.clone());
                 } else {
-                    self.hot_accounts.bump_epoch(&item.key);
+                    self.hot_accounts.invalidate(&item.key);
                 }
             } else {
-                self.hot_accounts.bump_epoch(&item.key);
+                self.hot_accounts.invalidate(&item.key);
             }
             if !disable_wal && item.acct.owner == ALT_PROGRAM_ID {
                 let alt_entry = acct_arc.and_then(|arc| {
@@ -2866,12 +2847,12 @@ impl StateDb {
                 });
                 self.alt_cache.put_write_through(item.key, alt_entry);
             } else {
-                self.alt_cache.bump_epoch(&item.key);
+                self.alt_cache.invalidate(&item.key);
             }
-            self.mint_decimals.bump_epoch(&item.key);
+            self.mint_decimals.invalidate(&item.key);
         }
         for owner in &membership_changed_owners {
-            self.owner_tokens_cache.bump_epoch(owner);
+            self.owner_tokens_cache.invalidate(owner);
         }
 
         self.accounts_count.store(new_accts, Ordering::Release);
@@ -3095,10 +3076,10 @@ impl StateDb {
                 if write_through_all || was_cached {
                     self.hot_accounts.put_write_through(key, Some(updated_arc));
                 } else {
-                    self.hot_accounts.bump_epoch(&key);
+                    self.hot_accounts.invalidate(&key);
                 }
-                self.alt_cache.bump_epoch(&key);
-                self.mint_decimals.bump_epoch(&key);
+                self.alt_cache.invalidate(&key);
+                self.mint_decimals.invalidate(&key);
             }
             if new_accounts_delta > 0 {
                 self.accounts_count.store(new_accts, Ordering::Release);
@@ -4023,9 +4004,9 @@ impl StateDb {
                 }
                 self.db.write(batch)?;
                 for key in &updated_keys {
-                    self.hot_accounts.bump_epoch(key);
-                    self.alt_cache.bump_epoch(key);
-                    self.mint_decimals.bump_epoch(key);
+                    self.hot_accounts.invalidate(key);
+                    self.alt_cache.invalidate(key);
+                    self.mint_decimals.invalidate(key);
                 }
                 if new_accounts_delta > 0 {
                     self.accounts_count.store(new_accts, Ordering::Release);
@@ -5976,6 +5957,12 @@ impl StateDb {
         let rows: Vec<_> = layer.keys().map(|key| (*key, layer.row(key).unwrap())).collect();
         let rows: Vec<_> = rows.iter().map(|(key, row)| (*key, row)).collect();
         self.write_accounts_internal(&rows, source).unwrap();
+    }
+
+    /// `read` runs once, when the next rows are about to be written.
+    #[cfg(test)]
+    pub fn read_before_commit_for_tests(&self, read: fn(&StateDb)) {
+        *self.exact.before_commit.lock() = Some(read);
     }
 
     #[cfg(test)]
