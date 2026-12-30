@@ -1,7 +1,7 @@
 Five pieces of this repository come from other projects. Three of them are under the MIT license, whose text stands below:
 
 - `web/src/content/blood.tmLanguage.json`, the grammar that colours Blood code: https://github.com/anomalyco/blood, Copyright (c) 2026 Anomaly
-- `node/ed25519.blood`, the signature check of Blood's standard library 0.0.23 (`std/crypto/ed25519.blood`), with its two smallest steps written anew: https://github.com/anomalyco/blood, Copyright (c) 2026 Anomaly
+- `node/ed25519.blood`, the signature check of version 0.0.23 of Blood's standard library (`std/crypto/ed25519.blood`), with its two smallest steps written anew: https://github.com/anomalyco/blood, Copyright (c) 2026 Anomaly
 - The way from Blood to sBPF in `amm/build.mjs` and `amm/program.ld`: https://github.com/arihantbansal/blood-token, Copyright (c) 2026 arihantbansal
 
 Two are fonts under the SIL Open Font License 1.1, whose text is in [`web/src/assets/OFL.txt`](web/src/assets/OFL.txt):
