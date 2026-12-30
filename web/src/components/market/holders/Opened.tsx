@@ -54,7 +54,7 @@ export function Opened({ mint, row, facts, made, shown, onPick, onMap, onRow }: 
             {(listed || !late) && <Last {...{ trades, older, facts, hot }} first={row.did?.tx ?? null} onHot={setHot} onAll={() => onPick(row.address)} />}
           </>
         )}
-        <Ties {...{ mint, row, about, facts, onRow }} />
+        <Ties {...{ mint, row, about, facts, onRow }} isStranger={stranger !== null} />
       </div>
     </div>
   );
@@ -242,8 +242,9 @@ function Last({ trades, older, first, facts: { supply, now }, hot, onHot, onAll 
 
 const FEW = 4;
 
-/** How its first SOL came, and who belongs to it: the same groups as on the map, for the same reasons. */
-function Ties({ mint, row, about, facts: { now }, onRow }: { mint: string; row: Row; about: About | null; facts: Facts; onRow: (wallet: string) => void }) {
+/** How its first SOL came, and who belongs to it: the same groups as on the map, for the same reasons. Nobody asks that of a
+ *  program or an exchange, so it is only said there if it is known. */
+function Ties({ mint, row, about, facts: { now }, isStranger, onRow }: { mint: string; row: Row; about: About | null; facts: Facts; isStranger: boolean; onRow: (wallet: string) => void }) {
   const { picture } = usePicture(mint);
   const [all, setAll] = useState(false);
   const group = picture?.groups.find(({ wallets }) => wallets.includes(row.address)) ?? null;
@@ -255,7 +256,7 @@ function Ties({ mint, row, about, facts: { now }, onRow }: { mint: string; row: 
   const passed = reasons.length ? [] : (about?.passed ?? []);
   return (
     <section className="grid min-w-0 flex-[1.05_1_0] content-start gap-2.5">
-      <div className={about && !about.way.length && (group || passed.length) ? "hidden" : ""}>
+      <div className={!about?.way.length && (isStranger || (about && (group || passed.length))) ? "hidden" : ""}>
         <Title>Where its SOL came from</Title>
         {about === null ? (
           <Waiting />

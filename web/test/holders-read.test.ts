@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { MAYHEM_AGENT } from "../src/lib/forensics/known.ts";
 import { KNOWN_FUNDERS } from "../src/lib/forensics-read.ts";
-import { allOf, type Booked, caughtUp, countNow, type Did, found, fromMap, type Held, lockSays, matched, type One, type Owner, type Page, profitOf, readBurns, readFirst, readHeld, readLine, readOldPages, readPosition, readSnipers, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, timeOf, type View } from "../src/lib/holders-read.ts";
+import { allOf, type Booked, caughtUp, countNow, type Did, found, fromMap, type Held, lockSays, matched, type One, type Owner, type Page, priceOf, profitOf, readBurns, readFirst, readHeld, readLine, readOldPages, readPosition, readSnipers, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, timeOf, type View } from "../src/lib/holders-read.ts";
 import { site } from "./site.ts";
 
 const [A, B, C, POOL, FROM] = ["CkcJNUNHcoiayLHGD9436Lz9QSUwqDTvREtsANAHLj6Y", "EFAmoHKE5YekcoJHtLBenfGjcRQeG18T1ngBUxGwBsie", "6voV55NhP8eCq6Zbwrj1s6kXAic11aVYFy2dQ77DoRih", "HyMgQzmmG4TwUY59CXMPsdiPFsXbyeQHsrStH2bV5tx9", "FpwQQhQQoEaVu3WU2qZMfF1hx48YyfwsLoRgXG83E99Q"];
@@ -289,6 +289,8 @@ test("a profit is told only if the books and the chain agree, and of the coins t
   // Who got everything from others has bought nothing.
   assert.deepEqual([matched(did({ holds: 100, buys: 0, received: 100 }), 100, SUPPLY).entry, profitOf({ coins: 1, did: null }, price, SUPPLY)], [null, null]);
   assert.equal(profitOf(held, null, SUPPLY)?.all, null);
+  // Without a market cap there is no money behind the price, and nobody's coins are worth anything that could be told.
+  assert.deepEqual([{ price, cap: 300_000, supply: SUPPLY }, { price, cap: null, supply: SUPPLY }, { price, cap: null, supply: null }, null].map(priceOf), [price, null, price, null]);
 });
 
 test("the time of a slot is reckoned from the nearest one that is known", () => {

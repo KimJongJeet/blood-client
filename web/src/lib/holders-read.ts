@@ -2,6 +2,7 @@ import type { Picture } from "./forensics/judge.ts";
 import { MAYHEM_AGENT } from "./forensics/known.ts";
 import { isGone } from "./forensics/words.ts";
 import { type FunderKind, KNOWN_FUNDERS } from "./forensics-read.ts";
+import type { Market } from "./market.ts";
 import { isAddress, list, number, record, text, whole } from "./market-read.ts";
 
 // Who holds a coin, and what is known of each of them. How much it is comes from the state server alone: it adds up every account
@@ -517,6 +518,10 @@ export const soldAll = ({ coins, did }: Pick<Row, "coins" | "did">): boolean => 
 
 /** `realized` and `open` are null where only the sum of the two is known. */
 export type Profit = { realized: number | null; open: number | null; all: number | null; percent: number | null };
+
+/** What a coin costs. Where next to no money lies behind its price it has no market cap, and then nobody's coins are worth anything that
+ *  could be told. */
+export const priceOf = (market: Pick<Market, "price" | "cap" | "supply"> | null): number | null => (!market || (market.cap === null && market.supply !== null) ? null : market.price);
 
 /** In dollars what a wallet has made with the coins that it sold, and what those have gained by now that it bought and still
  *  has. Null if that is not known. */

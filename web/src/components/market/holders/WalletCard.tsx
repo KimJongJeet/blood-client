@@ -10,7 +10,7 @@ import { isGone, line, part, tell } from "@/lib/forensics/words";
 import type { ForensicsCluster, ForensicsNode } from "@/lib/forensics-read";
 import { short } from "@/lib/format";
 import { useHolder } from "@/lib/holders";
-import { dayOf, type Row, SERVES, soldAll, strangersOf } from "@/lib/holders-read";
+import { dayOf, priceOf, type Row, SERVES, soldAll, strangersOf } from "@/lib/holders-read";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars, percent } from "@/lib/money";
 import { summarizeWalletTerminals, type WalletTerminalSummary } from "@/lib/trade-origin";
@@ -90,7 +90,7 @@ export function WalletCard({ shown, mint, market, sol, trades, myWallet, node, c
       ) : (
         <Ties {...{ group, reason, roles, through, now }} from={fromOf(row, node)} isKnown={isDrawn} onMap={act(onMap)} />
       )}
-      <Numbers {...{ row, sol, now, inDollars, supply }} price={market?.price ?? null} trades={its} waits={one === undefined} since={one && !one.whole ? one.since : null} servesOthers={stranger !== null} />
+      <Numbers {...{ row, sol, now, inDollars, supply }} price={priceOf(market)} trades={its} waits={one === undefined} since={one && !one.whole ? one.since : null} servesOthers={stranger !== null} />
       {!stranger && <Last {...{ sol, now, inDollars, supply }} trades={its} waits={listed === null} />}
       <Doings address={address} name={name} sol={row?.sol ?? null} onXRay={act(openWalletXRay)} onPick={act(onPick)} onMap={isDrawn ? act(onMap) : null} />
     </>

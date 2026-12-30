@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, CaretDown } from "@phosphor-icons/react";
 import { memo, type RefObject, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { usePicture } from "@/lib/forensics/use";
 import { useHolderList } from "@/lib/holders";
-import { FIRST_VIEW, fromMap, type Row, type View, type Whom } from "@/lib/holders-read";
+import { FIRST_VIEW, fromMap, priceOf, type Row, type View, type Whom } from "@/lib/holders-read";
 import { inSight } from "@/lib/in-sight";
 import type { Market } from "@/lib/market";
 import { type Column, columnsFor, type Facts, GAP, PLACE, templateOf } from "./holders/columns";
@@ -48,7 +48,8 @@ export function Wallets({ who, mint, market, onPick, onMap, seek }: Shared & { w
   const old = !lost && (!fresh || view !== asked);
   /** Nobody has found an owner, and nobody can say that there is none. */
   const uncounted = page !== null && who === "holders" && !page.total && page.count === null && !view.only && !view.find;
-  const columns = useMemo(() => columnsFor(who, width - 24, page?.rows ?? null), [who, width, page]);
+  const known = page?.rows ?? (lost ? early : null);
+  const columns = useMemo(() => columnsFor(who, width - 24, known), [who, width, known]);
   const template = templateOf(columns);
   const supply = page?.supply ?? (early ? picture!.supply : 1);
   const most = Math.max(...(page?.rows ?? early ?? []).map(({ coins }) => (coins / supply) * 100), 0.0001);
@@ -70,12 +71,12 @@ export function Wallets({ who, mint, market, onPick, onMap, seek }: Shared & { w
     setView({ ...FIRST_VIEW[who], find: seek.wallet });
     setOpen(seek.wallet);
   }
-  const facts: Facts = { price: market?.price ?? null, supply, most, now: Math.floor(now / 15_000) * 15_000, since: page && !page.whole ? page.since : null };
+  const facts: Facts = { price: priceOf(market), supply, most, now: Math.floor(now / 15_000) * 15_000, since: page && !page.whole ? page.since : null };
   const all = { mint, columns, template, facts, open, onPick, onMap, onRow, made: market?.made ?? null, onOpen: toggle };
 
   return (
     <div ref={box} data-holders className="@container relative min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]">
-      {who === "holders" && <Head page={page} market={market} />}
+      {who === "holders" && <Head page={page} market={market} lost={lost} />}
       <div className="sticky top-0 z-10">
         <Sieve page={page} view={view} onView={change} />
         <div className="grid h-[24px] items-center border-b border-white/10 bg-[#161618] px-3 text-[13px] font-medium text-white/60" style={{ gridTemplateColumns: template, columnGap: GAP }}>

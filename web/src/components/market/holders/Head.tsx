@@ -4,7 +4,7 @@ import { Drop, Fire, Lock, Robot, Vault } from "@phosphor-icons/react";
 import { useState } from "react";
 import { part } from "@/lib/forensics/words";
 import { short } from "@/lib/format";
-import { APART, type Apart, lockSays, NAMELESS, type Page, PARTS, type Past, type Spread } from "@/lib/holders-read";
+import { APART, type Apart, lockSays, NAMELESS, type Page, PARTS, type Past, priceOf, type Spread } from "@/lib/holders-read";
 import type { Market } from "@/lib/market";
 import { dollars } from "@/lib/money";
 import { many } from "../parts";
@@ -38,8 +38,8 @@ function byName(apart: readonly Apart[], supply: number) {
   return [...sums.values()].filter(({ share }) => share >= 0.005).sort((a, b) => b.share - a.share).slice(0, 6);
 }
 
-/** How many hold the coin, how that has moved, and how the supply is spread over them. */
-export function Head({ page, market }: { page: Page | null; market: Market | null }) {
+/** How many hold the coin, how that has moved, and how the supply is spread over them. `lost`: nobody can tell that right now. */
+export function Head({ page, market, lost }: { page: Page | null; market: Market | null; lost: boolean }) {
   const [at, setAt] = useState<Name | null>(null);
   // The market has the number of the list, and until that has come nobody is not nobody yet.
   const count = page ? (market?.holders ?? page.count) : market?.holders || null;
@@ -47,6 +47,8 @@ export function Head({ page, market }: { page: Page | null; market: Market | nul
   const parts = page ? PARTS.filter((name) => page.spread[name]?.share >= 0.05) : [];
   const upTo = (n: number) => parts.slice(0, n).reduce((sum, name) => sum + page!.spread[name].share, 0);
   const atLeast = page?.count != null && !page.exact;
+  const gone = lost && !page;
+  if (gone && count === null) return null;
   return (
     <div className="flex h-[36px] items-center gap-x-4 px-3 max-md:h-auto max-md:flex-col max-md:items-stretch max-md:gap-y-1.5 max-md:py-2">
       {count !== null && (
@@ -57,7 +59,7 @@ export function Head({ page, market }: { page: Page | null; market: Market | nul
         </p>
       )}
       <div className="flex h-[24px] min-w-0 flex-1 gap-px max-md:flex-none" onPointerLeave={() => setAt(null)}>
-        {!page && <span className="flex-1 bg-white/[0.06]" />}
+        {!page && !gone && <span className="flex-1 bg-white/[0.06]" />}
         {page &&
           parts.map((name, i) => {
             const { share } = page.spread[name];
@@ -78,7 +80,7 @@ export function Head({ page, market }: { page: Page | null; market: Market | nul
                     <span className="hidden font-semibold text-white @min-[42px]:inline">{part(share)}</span>
                   </span>
                 </button>
-                {at === name && <Says name={name} page={page} price={market?.price ?? null} right={upTo(i) + share / 2 > upTo(parts.length) / 2} />}
+                {at === name && <Says name={name} page={page} price={priceOf(market)} right={upTo(i) + share / 2 > upTo(parts.length) / 2} />}
               </div>
             );
           })}

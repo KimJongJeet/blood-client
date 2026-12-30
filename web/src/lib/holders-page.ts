@@ -5,7 +5,7 @@ import { newOnes } from "./forensics/report";
 import { readPicture } from "./forensics/server";
 import { isProgram } from "./forensics/strangers-server";
 import { isGone } from "./forensics/words";
-import { type About, allOf, type Apart, type Came, countedAt, FIRST_VIEW, found, type Head, type Held, inFirstBlock, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type One, type Owner, type Page, type Part, readBurns, readFirst, readLine, readOldPages, readOldSteps, readPosition, readSnipers, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Stranger, strangersOf, type Tied, type View, WHALE } from "./holders-read";
+import { type About, allOf, type Apart, type Came, countedAt, FIRST_VIEW, found, type Head, type Held, inFirstBlock, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type One, type Owner, type Page, type Part, priceOf, readBurns, readFirst, readLine, readOldPages, readOldSteps, readPosition, readSnipers, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Stranger, strangersOf, type Tied, type View, WHALE } from "./holders-read";
 import { askHeld, readHeldBy, readNow, readOwners, readWhose } from "./holders-server";
 import { lastGood } from "./last-good";
 import type { Market } from "./market";
@@ -238,7 +238,7 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
     return one && now ? told(rowOf({ ...one, coins: now.coins }, row.place, facts), known, countedAt(held, now.slot), facts) : told(row, known, counted(row), facts);
   };
 
-  const price = firstKnown?.price ?? null;
+  const price = market && priceOf(market) === null ? null : (firstKnown?.price ?? null);
   // Everybody in such a list has his place by what it is about, whichever way it is looked at.
   const theirs = who === "holders" ? null : sorted(await withBooks(everybody.filter((row) => named.has(row.address) && !isStranger(row))), FIRST_VIEW[who], price, supply).map((row, i) => ({ ...row, place: i + 1 }));
 
