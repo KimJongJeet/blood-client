@@ -14,6 +14,8 @@ export type Inputs = { state: string; data: string };
 
 const BUSY = "Others are building. Try again.";
 const AWAY = "It cannot build right now.";
+/** What stops a step before the compiler has judged the program. */
+const STOPPED: Record<string, string> = { sandbox_timeout: "That took too long.", output_limit_exceeded: "That is too much to build here.", sandbox_io: AWAY, compiler_exec_failed: AWAY };
 
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
@@ -59,13 +61,13 @@ export function written(source: string, logs: string[]): [name: string, value: s
 /** Why there is no answer to work with, or null when there is one. */
 function trouble(status: number, data: Answer): string | null {
   if (status === 429) return BUSY;
-  if (data.code === "sandbox_timeout") return "That took too long.";
-  return status >= 500 ? AWAY : null;
+  if (status >= 500) return AWAY;
+  return STOPPED[text(data.code)] ?? null;
 }
 
 function refused(step: Step, source: string, data: Answer): Refusal {
   const [first] = (Array.isArray(data.diagnostics) ? data.diagnostics : []) as Answer[];
-  const message = text(first?.message) || text(data.error) || "The compiler refused it.";
+  const message = text(first?.message) || text(data.error) || "The compiler gave up on it.";
   return { step, line: number(first?.line) ?? lineOf(source, message), says: plainly(message), raw: text(first?.raw) || message };
 }
 

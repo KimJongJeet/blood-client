@@ -146,7 +146,9 @@ test("a busy or absent compiler is said in a few words, and nothing looks like a
     [429, { code: "rate_limited" }, "Others are building. Try again."],
     [503, { code: "compiler_away" }, "It cannot build right now."],
     [503, { code: "SANDBOX_UNAVAILABLE" }, "It cannot build right now."],
-    [200, { ok: false, code: "sandbox_timeout" }, "That took too long."],
+    [400, { ok: false, code: "sandbox_timeout", error: "A step of the build took longer than 20 seconds and was stopped." }, "That took too long."],
+    [400, { ok: false, code: "output_limit_exceeded" }, "That is too much to build here."],
+    [400, { ok: false, code: "sandbox_io" }, "It cannot build right now."],
   ] as const) {
     const { told, go } = studio({ check: { data: GOOD }, compile: { status, data } });
     assert.deepEqual(await go("x"), { logs: [], trouble: words });
