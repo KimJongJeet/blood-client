@@ -102,7 +102,11 @@ pub fn FeeOracle.empty() -> FeeOracle {
 
 /// Extracts a transaction's priority fee (`microLamports` per CU), or 0 if none was set.
 pub fn extract_priority_fee(t: Transaction, raw: [u8], keys: [Key]) -> u64 {
-    if t.kind == 2 { return t.terms.tip }
+    if t.kind == 2 {
+        // The youngest kind names its whole tip, in lamports, and the units that it is for.
+        let units = less(t.terms.units, UNITS_MOST)
+        return if units == 0 { 0 } else { t.terms.tip.saturating_mul(1_000_000) / units }
+    }
     for i in 0..t.orders.len() {
         let order = t.orders[i]
         if order.program >= keys.len() || keys[order.program] != COMPUTE_BUDGET { continue }

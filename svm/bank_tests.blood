@@ -197,6 +197,18 @@ priv fn lent(table: Key, place: u8) -> Vec<u8> {
     raw
 }
 
+test "an account that is not there counts for no bytes" {
+    let b = small_bank()
+    let raw = draft(who(1), [sending(who(1), who(77), SOL)], who(99))
+    let size = b.simulate(raw, false).loaded_size
+    assert size > 0
+    // The same if the store knows for certain that there is none.
+    b.store.put_at(who(77), Account { owner: SYSTEM, lamports: 0, data: [], executable: false }, 100)
+    assert b.simulate(raw, false).loaded_size == size
+    b.store.put(who(77), Account { owner: SYSTEM, lamports: 1, data: [], executable: false })
+    assert b.simulate(raw, false).loaded_size == size + 64
+}
+
 test "accounts from a lookup table" {
     let b = small_bank()
     let o = b.run(lent(who(30), 1))

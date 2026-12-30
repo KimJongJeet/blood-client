@@ -118,8 +118,8 @@ test "extract_priority_fee decodes legacy, v0, and v2 transactions and ignores m
     assert t_v0.kind == 1
     assert extract_priority_fee(t_v0, raw_v0, t_v0.keys) == 750_000
 
-    // 3. Youngest v2 tx with terms.tip = 1_250_000.
-    let raw_v2 = build_v2_fee_tx(payer, target, 1_250_000)
+    // 3. Youngest v2 tx: 250_000 lamports for 200_000 units.
+    let raw_v2 = build_v2_fee_tx(payer, target, 250_000)
     let .Some(t_v2) = read_transaction(raw_v2) else { assert false; return }
     assert t_v2.kind == 2
     assert extract_priority_fee(t_v2, raw_v2, t_v2.keys) == 1_250_000
