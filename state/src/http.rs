@@ -80,13 +80,15 @@ const PHYSICS_STALE_WINDOW: Duration = Duration::from_secs(5);
 const PHYSICS_SLOT_CACHE_TTL: Duration = Duration::from_secs(30);
 const PHYSICS_SLOT_CACHE_CAP: usize = 256;
 
-const TRACE_SYSVARS: [[u8; 32]; 6] = [
+const TRACE_SYSVARS: [[u8; 32]; 8] = [
     decode_base58_32("SysvarC1ock11111111111111111111111111111111"),
     decode_base58_32("SysvarRent111111111111111111111111111111111"),
     decode_base58_32("SysvarEpochSchedu1e111111111111111111111111"),
-    decode_base58_32("SysvarS1otHashes11111111111111111111111111"),
+    decode_base58_32("SysvarS1otHashes111111111111111111111111111"),
     decode_base58_32("SysvarRecentB1ockHashes11111111111111111111"),
     decode_base58_32("SysvarStakeHistory1111111111111111111111111"),
+    decode_base58_32("SysvarEpochRewards1111111111111111111111111"),
+    decode_base58_32("SysvarLastRestartS1ot1111111111111111111111"),
 ];
 
 #[derive(Clone)]
@@ -2657,6 +2659,9 @@ struct PreparedTraceInput {
     slot: u64,
     signature: String,
     state_mode: &'static str,
+    /// The slot at which all accounts of the run are right that the caller has not brought along. `None` if there is
+    /// no such slot.
+    accounts_slot: Option<u64>,
     accounts_loaded: usize,
     program_data_loaded: usize,
     alt_tables_loaded: usize,
@@ -2704,6 +2709,25 @@ impl TracePrepareError {
         }
         body.insert("error".to_string(), Value::String(self.error));
         cors_json_response(self.status, "no-store", None, Value::Object(body).to_string())
+    }
+}
+
+/// The accounts for a run, and the slot at which all of them are right. Without such a slot, as they are stored.
+fn accounts_for_trace(
+    db: &StateDb,
+    keys: &[[u8; 32]],
+) -> Result<(Option<u64>, Vec<Option<Arc<StoredAccount>>>), TracePrepareError> {
+    let failed = |why| {
+        let why = format!("StateDb multi_get error: {why}");
+        TracePrepareError::simple(StatusCode::INTERNAL_SERVER_ERROR, why)
+    };
+    match exact::read_accounts(db, keys, ReadAt::default()) {
+        Ok(read) => Ok((Some(read.slot), read.rows)),
+        Err(NotExact::Failed(why)) => Err(failed(why)),
+        Err(_) => {
+            let rows = db.multi_get_accounts_arc(keys).map_err(|e| failed(e.to_string()))?;
+            Ok((None, rows))
+        }
     }
 }
 
@@ -2798,14 +2822,13 @@ fn prepare_trace_from_db(
     } else {
         fallback_keys.extend_from_slice(&keys);
     }
+    // What the caller brings along himself need not be known here.
+    fallback_keys.retain(|key| !overrides.iter().any(|(own, _)| own == key));
 
+    let mut accounts_slot = None;
     if !fallback_keys.is_empty() {
-        let loaded_primary = db.multi_get_accounts_arc(&fallback_keys).map_err(|e| {
-            TracePrepareError::simple(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("StateDb multi_get error: {e}"),
-            )
-        })?;
+        let (slot, loaded_primary) = accounts_for_trace(db, &fallback_keys)?;
+        accounts_slot = slot;
         for (key, maybe_acct) in fallback_keys.iter().zip(loaded_primary.into_iter()) {
             if let Some(acct_arc) = maybe_acct {
                 if let Some(pd_key) = parse_upgradeable_programdata_address(&acct_arc) {
@@ -2817,6 +2840,12 @@ fn prepare_trace_from_db(
             }
         }
     }
+
+    for (_, own) in &overrides {
+        let of_own = parse_upgradeable_programdata_address(own);
+        programdata_keys.extend(of_own.filter(|key| !seen.contains(key) && programdata_seen.insert(*key)));
+    }
+    programdata_keys.retain(|key| !overrides.iter().any(|(own, _)| own == key));
 
     // 3. Batch-load BPFLoaderUpgradeable ProgramData ELF accounts straight from local RocksDB (0 RPC!),
     //    also checking pre-state undo ring first for historical traces.
@@ -2841,17 +2870,17 @@ fn prepare_trace_from_db(
             pd_fallback = programdata_keys;
         }
         if !pd_fallback.is_empty() {
-            let loaded_pd = db.multi_get_accounts_arc(&pd_fallback).map_err(|e| {
-                TracePrepareError::simple(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("StateDb ProgramData load error: {e}"),
-                )
-            })?;
-            for (pd_key, maybe_pd) in pd_fallback.into_iter().zip(loaded_pd.into_iter()) {
-                if let Some(pd_arc) = maybe_pd {
-                    program_data_loaded += 1;
-                    account_map.insert(pd_key, (*pd_arc).clone());
+            // The others once more, so that all of them belong to one slot.
+            let count = fallback_keys.len();
+            fallback_keys.extend(pd_fallback);
+            let (slot, rows) = accounts_for_trace(db, &fallback_keys)?;
+            accounts_slot = slot;
+            for (i, (key, row)) in fallback_keys.iter().zip(rows).enumerate() {
+                match row {
+                    Some(row) => _ = account_map.insert(*key, (*row).clone()),
+                    None => _ = account_map.remove(key),
                 }
+                program_data_loaded += usize::from(i >= count && account_map.contains_key(key));
             }
         }
     }
@@ -2914,7 +2943,10 @@ fn prepare_trace_from_db(
             }
             "pre_state"
         }
-        _ if !is_historical_from_db || has_overrides => "pre_state",
+        _ if has_overrides => "pre_state",
+        // Only if we know all accounts as they are now is that the state before this transaction.
+        _ if !is_historical_from_db && accounts_slot.is_some() => "pre_state",
+        _ if !is_historical_from_db => "tip_replay",
         _ => {
             if all_prestate_found {
                 "pre_state"
@@ -2975,6 +3007,7 @@ fn prepare_trace_from_db(
         slot,
         signature,
         state_mode,
+        accounts_slot: accounts_slot.filter(|_| restored_from_prestate.is_empty()),
         accounts_loaded,
         program_data_loaded,
         alt_tables_loaded,
@@ -3220,6 +3253,10 @@ async fn execute_svm_trace(
                 obj.insert(
                     "slotPhysics".to_string(),
                     slot_physics.unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "accountsSlot".to_string(),
+                    prepared.accounts_slot.map_or(Value::Null, Value::from),
                 );
                 obj.insert(
                     "accountsLoaded".to_string(),
@@ -6416,18 +6453,21 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             );
             assert!(sent_accts.iter().any(|a| a["pubkey"] == alt_res_b58));
 
-            // POST /v1/trace/replay with raw base64 tx -> stateMode: "pre_state"!
-            let r_replay = client
-                .post(format!("{base}/v1/trace/replay"))
-                .json(&serde_json::json!({
+            // POST /v1/trace/replay with a raw base64 tx: "pre_state" as soon as all of its accounts are known.
+            let replay = || async {
+                let sent = client.post(format!("{base}/v1/trace/replay")).json(&serde_json::json!({
                     "transaction": base64::engine::general_purpose::STANDARD.encode(&raw_tx),
                     "slot": 800_000_005u64
-                }))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(r_replay.status(), StatusCode::OK);
-            let j_replay: Value = r_replay.json().await.unwrap();
+                }));
+                let answer = sent.send().await.unwrap();
+                assert_eq!(answer.status(), StatusCode::OK);
+                answer.json::<Value>().await.unwrap()
+            };
+            let early = replay().await;
+            assert_eq!((&early["stateMode"], &early["accountsSlot"]), (&"tip_replay".into(), &Value::Null));
+            complete_snapshot(&db, 800_000_005);
+            let j_replay = replay().await;
+            assert_eq!(j_replay["accountsSlot"], 800_000_005u64);
             assert_eq!(j_replay["ok"], true);
             assert_eq!(j_replay["stateMode"], "pre_state");
             assert_eq!(j_replay["slotPhysics"]["slot"], 800_000_005u64);
@@ -7628,6 +7668,76 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         assert_eq!(payer_entry["lamports"], 9_000_000u64);
 
         srv.abort();
+    }
+
+    #[test]
+    fn a_replay_tells_at_which_slot_its_accounts_are_right() {
+        use crate::solana::BPF_LOADER_UPGRADEABLE;
+        use crate::types::ALT_PROGRAM_ID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 16).unwrap();
+        let (payer, program, program_data, table, paid) =
+            ([0x11u8; 32], [0x22u8; 32], [0x23u8; 32], [0x33u8; 32], [0x44u8; 32]);
+        let raw = build_test_v0_tx_with_alt_and_upgradeable([0x55; 64], payer, program, table);
+        let account = |lamports: u64, owner: [u8; 32], data: Vec<u8>| StoredAccount {
+            slot: 100,
+            lamports,
+            owner,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data,
+        };
+        let own = |key: [u8; 32], lamports: u64| (key, account(lamports, SYSTEM_PROGRAM_ID, Vec::new()));
+        let run = |mode: Option<&str>, overrides: Vec<([u8; 32], StoredAccount)>| {
+            prepare_trace_from_db(&db, raw.clone(), 105, 0, None, false, mode, None, overrides, None, None).unwrap()
+        };
+        let lamports = |run: &PreparedTraceInput, key: [u8; 32]| {
+            let sent: Value = serde_json::from_slice(&run.stdin_json).unwrap();
+            let sent = sent["accounts"].as_array().unwrap().iter().find(|a| a["pubkey"] == encode_pubkey(&key));
+            sent.and_then(|account| account["lamports"].as_u64())
+        };
+
+        // Nobody knows yet whether these are all accounts, and at which slot they are right.
+        let program_row = [&2u32.to_le_bytes()[..], &program_data].concat();
+        let table_row = [&[0u8; 56][..], &paid].concat();
+        let all = [
+            own(payer, 7),
+            own(paid, 8),
+            (program, account(1, BPF_LOADER_UPGRADEABLE, program_row)),
+            (program_data, account(1, BPF_LOADER_UPGRADEABLE, vec![3; 61])),
+            (table, account(1, ALT_PROGRAM_ID, table_row)),
+        ];
+        db.put_accounts_batch(&all).unwrap();
+        let early = run(None, Vec::new());
+        assert_eq!((early.state_mode, early.accounts_slot, early.program_data_loaded), ("tip_replay", None, 1));
+
+        complete_snapshot(&db, 100);
+        let now = run(None, Vec::new());
+        assert_eq!((now.state_mode, now.accounts_slot, now.program_data_loaded), ("pre_state", Some(100), 1));
+        // A run also takes the clock and the slot hashes, which every block writes. So all accounts are taken as they
+        // were at the exact slot, and the answer does not claim to be from the newest block.
+        block(&db, 101, 100, &[paid]);
+        let later = run(None, Vec::new());
+        assert_eq!((later.state_mode, later.accounts_slot, lamports(&later, paid)), ("pre_state", Some(100), Some(8)));
+        // What the caller brings along himself counts, whatever we know of it.
+        let brought = run(None, vec![own(paid, 9)]);
+        assert_eq!((brought.state_mode, lamports(&brought, paid)), ("pre_state", Some(9)));
+
+        // An answer from accounts that are far behind is not called the state before the transaction.
+        block(&db, 101 + exact::MAX_EXACT_LAG_SLOTS, 101, &[[9; 32]]);
+        let old = run(None, Vec::new());
+        assert_eq!((old.state_mode, old.accounts_slot, lamports(&old, payer)), ("tip_replay", None, Some(7)));
+        assert_eq!(run(Some("tip_replay"), Vec::new()).state_mode, "tip_replay");
+    }
+
+    #[test]
+    fn the_sysvars_of_a_replay_are_real_ones() {
+        for key in TRACE_SYSVARS {
+            assert!(encode_pubkey(&key).starts_with("Sysvar") && crate::db::is_non_mutable_reserved_key(&key));
+        }
     }
 
     #[tokio::test]
