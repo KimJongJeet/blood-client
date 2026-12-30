@@ -20,8 +20,9 @@ priv const TWIN_WAIT_NS: u64 = 500_000
 /// So many accounts that were wrong are named in the log after each run.
 priv const TWIN_NAMES: u64 = 12
 
-/// All accounts that the second run knows, as they are at the end of block `at`. It has begun with what the chain said at the end of `base`.
-pub struct Hand { store: Store, at: u64, base: u64, took_ms: u64 }
+/// All accounts that the second run knows, as they are at the end of block `at`. It has begun with what the chain said at the end of `base`. `blind`: the
+/// last slot in which it could not make out what a transaction names.
+pub struct Hand { store: Store, at: u64, base: u64, took_ms: u64, blind: u64 = 0 }
 
 priv enum TwinWord {
     /// A block, as it came through the pipe.
@@ -99,7 +100,7 @@ priv fn twin_works(move desk: TwinDesk) needs { std.sys.Stdio } {
             }
             match move word {
                 .Some(.Block { frame }) => l.receive(frame),
-                .Some(.Late { hand }) => { let Hand { store, at: _, base: _, took_ms: _ } = move hand; l.bank.store = move store; away = false },
+                .Some(.Late { hand }) => { let Hand { store, at: _, base: _, took_ms: _, blind: _ } = move hand; l.bank.store = move store; away = false },
                 .Some(.Done { hand }) => { l.run_again(hand.base); away = false },
                 .None => {},
             }
@@ -133,7 +134,7 @@ pub fn Live.run_again(mut l: Live, base: u64) {
 pub fn Live.hand_over(mut l: Live) -> Option<Hand> {
     if l.fill.phase != .Run || !l.fill.caught || l.fill.parcels.len() > 0 { return .None }
     let store = std.mem.replace(mut l.bank.store, Store.new(l.market.secret))
-    .Some(Hand { store: move store, at: l.fill.at, base: l.fill.base, took_ms: (std.perf.now_ns() - l.fill.begun) / 1_000_000 })
+    .Some(Hand { store: move store, at: l.fill.at, base: l.fill.base, took_ms: (std.perf.now_ns() - l.fill.begun) / 1_000_000, blind: l.fill.blind })
 }
 
 /// Sends the second run a block. If it has too many already, it fetches this one from the server.
@@ -169,7 +170,8 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
         if gone[i] || hand.store.kept[i].key.native() || !l.bank.store.sure(hand.store.kept[i].key) { continue }
         if no_doubt(hand.store.kept[i]) { firm += 1 } else { soft += 1 }
     }
-    let ripe = firm >= soft
+    // One that could not read a lookup table has missed what that transaction has written. If the live engine could, it keeps what it has as well.
+    let ripe = firm >= soft && (hand.blind == 0 || l.fill.blind > hand.base)
     let told: Vec<Key> = []
     let (right, wrong, cured, fresh) = (0u64, 0u64, 0u64, 0u64)
     for i in 0..hand.store.kept.len() {
@@ -217,6 +219,7 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     if !ripe {
         l.fill.unripe += 1
         l.fill.cured += cured
+        if cured + fresh > 0 { l.fill.blind = std.num.max(l.fill.blind, hand.blind) }
         l.fill.notes.push("second run: from ${hand.base} to ${hand.at} in ${hand.took_ms} ms: it is in doubt about $soft of ${firm + soft} accounts that the live engine is sure of, so those stay as they are; $cured others no longer in doubt")
         return
     }
@@ -243,7 +246,7 @@ fn Store.prove(mut s: Store, key: Key, slot: u64) {
 }
 
 /// Whether there is no doubt about it.
-priv fn no_doubt(k: view Kept) -> bool { !k.stale && !k.guessed && !k.vague }
+fn no_doubt(k: view Kept) -> bool { !k.stale && !k.guessed && !k.vague }
 
 priv fn nobody() -> Account { Account { owner: SYSTEM, lamports: 0, data: [], executable: false } }
 

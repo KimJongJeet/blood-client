@@ -33,8 +33,12 @@ priv const FILL_PATIENCE_NS: u64 = 60_000_000_000
 priv const FILL_FIRST: u64 = 3_000
 /// How many pools of other venues are read before the first block runs, besides those of coins that others are paid with.
 priv const FILL_POOLS: u64 = 3_000
-/// Every so many slots somebody looks whether a coin without a curve has a pool again that says what it costs.
+/// Every so many slots somebody looks whether a coin without a curve has a pool again that says what it costs, and whether most transactions are in doubt.
 pub const FILL_REJOIN: u64 = 64
+/// If most of them have been for so many slots, everything begins once more, provided that the server's snapshot is not older than this. That takes a minute,
+/// and with what we have in doubt no price moves.
+pub const FILL_DIM: u64 = 3_000
+priv const FILL_DIM_OLD: u64 = 600
 /// How often the log hears how things go.
 priv const FILL_TELL_NS: u64 = 60_000_000_000
 /// How often a block that is missing is asked for before everything begins once more.
@@ -164,6 +168,15 @@ pub struct Fill {
     shaky: u64 = 0
     shaky_failed: u64 = 0
     unknown: u64 = 0
+    /// When somebody last looked at those numbers, how many were certain by then and how many in doubt, and up to when most of them were certain.
+    looked: u64 = 0
+    were_clear: u64 = 0
+    were_dim: u64 = 0
+    clear_at: u64 = 0
+    dim_most: u64 = FILL_DIM
+    dim_old: u64 = FILL_DIM_OLD
+    /// The last slot with a transaction that names accounts by a lookup table which nobody here could read. Nobody knows what it has written to.
+    blind: u64 = 0
     /// Transactions that are in a block though nobody can pay for them, and what the log has heard of those and of others that make no sense.
     unpaid: u64 = 0
     odd: u64 = 0
@@ -234,6 +247,9 @@ fn Live.start_over(mut l: Live, why: str) {
     l.fill.at = 0
     l.fill.base = 0
     l.fill.run_base = 0
+    l.fill.blind = 0
+    l.fill.looked = 0
+    l.fill.clear_at = 0
     l.fill.newest = 0
     l.fill.caught = false
     l.fill.begun = std.perf.now_ns()
@@ -468,7 +484,18 @@ priv fn Live.ask_hole(mut l: Live, move hole: Hole) {
 /// Asks for the account in the next questions, unless the store has it or somebody is at it. Gives the number of the question that brings it, 0 if none
 /// does.
 priv fn Live.want(mut l: Live, one: Key, mut list: Vec<Key>) -> u64 {
-    if one == INSTRUCTIONS || one.native() || l.bank.store.knows(one) { return 0 }
+    if one == INSTRUCTIONS || one.native() { return 0 }
+    let place = l.bank.store.place(one)
+    if place != NO_PLACE {
+        // The code of a program stands in an account that nobody names. The server may not have known that one when the program itself came, and as long as
+        // it is missing, whoever calls the program is in doubt.
+        if l.bank.store.kept[place].code is .Ready { .. } { return 0 }
+        let .Some(home) = l.bank.store.home(place) else { return 0 }
+        if l.bank.store.knows(home) { return 0 }
+        // With every snapshot.
+        if (l.fill.absent.get_cloned(home) ?? NO_PLACE) < l.fill.newest { let _ = l.fill.absent.remove(home) }
+        return l.want(home, mut list)
+    }
     if l.fill.asked.get_cloned(one) is .Some(number) { if number != NO_PLACE { return number } }
     if l.fill.absent.get_cloned(one) is .Some(when) { if when + FILL_AGAIN > l.fill.newest { return 0 } }
     let number = l.fill.next + list.len() / ASK_MOST
@@ -761,9 +788,9 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
             // The market may know from before how much the wallet had.
             before = .Some((h.0, h.1, l.market.amount_of(h.0, h.1)))
         }
-        if is.executable && is.owner == THIRD_LOADER && is.data.len() >= 36 && std.bytes.load_u32_le(is.data, 0) == 2 { homes.push(key_at(is.data, 4)) }
         if venue_pool_deps(is.owner, is.data).len() > 0 { pools.push(one) }
         l.bank.store.put_at(one, move is, from)
+        if l.bank.store.home(l.bank.store.place(one)) is .Some(home) { homes.push(home) }
         if errand.aim == .Start { l.bank.store.pin(one) }
         if right { l.bank.store.prove(one, from) } else { l.bank.store.spoil(one) }
         if before == after || l.fill.at < l.fill.heard { continue }
@@ -898,6 +925,7 @@ priv fn Live.run_parcels(mut l: Live) {
         // The prices are still those from before. Now the store is there too.
         if l.fill.deaf && one.slot >= l.fill.heard { l.confirm_all() }
         l.fill.deaf = false
+        if l.gone_dim() { return }
         if std.perf.now_ns() - start > FILL_RUN_NS { break }
     }
     if !l.fill.caught && l.fill.parcels.len() <= 1 {
@@ -906,7 +934,23 @@ priv fn Live.run_parcels(mut l: Live) {
     }
     l.bank.store.current = l.fill.caught && l.fill.parcels.len() <= 4
     l.bank.store.unproven = l.unproven() > 0
+    l.bank.store.blind = l.fill.blind
     l.fill_told()
+}
+
+/// Begins once more if most transactions have been in doubt for too long. Whoever is in doubt is asked for again with every snapshot, and each second run
+/// ends all doubt from before its own beginning. So this is only for a reason that nobody has thought of: a new beginning has nothing in doubt.
+priv fn Live.gone_dim(mut l: Live) -> bool {
+    if l.fill.at < l.fill.looked + FILL_REJOIN { return false }
+    let (clear, dim) = (l.fill.fine + l.fill.failed, l.fill.shaky + l.fill.shaky_failed + l.fill.unknown)
+    let bright = clear - l.fill.were_clear >= dim - l.fill.were_dim
+    l.fill.looked = l.fill.at
+    l.fill.were_clear = clear
+    l.fill.were_dim = dim
+    if bright || l.fill.frozen || l.fill.clear_at < l.fill.base { l.fill.clear_at = l.fill.at; return false }
+    if l.fill.at < l.fill.clear_at + l.fill.dim_most || l.fill.newest + l.fill.dim_old < l.fill.at { return false }
+    l.start_over("most transactions have been in doubt since slot ${l.fill.clear_at}")
+    true
 }
 
 /// One turn: goes on with what the clerks have brought. Whoever calls hands them the next questions afterwards.
@@ -927,10 +971,17 @@ pub fn Live.fill_busy(l: Live) -> bool {
 /// coins that nobody has traded since we began.
 pub fn Live.side_next(mut l: Live) -> Option<Ask> {
     if l.fill.phase != .Run || l.fill.side.len() >= FILL_SIDE || std.perf.now_ns() < l.fill.side_pause { return .None }
-    for one in l.fill.parcels { if one.read < 2 || one.dark { return .None } }
     let until = 1 + if l.fill.parcels.len() > 0 { l.fill.parcels[l.fill.parcels.len() - 1].slot } else { l.fill.at }
     let keys: Vec<Key> = []
     let coins: Vec<Key> = []
+    let read = for one in l.fill.parcels { if one.read < 2 || one.dark { break false } } else { true }
+    if !read {
+        // Nobody knows yet what these blocks name. Of an account that we have we know who has written to it all the same, and on a machine that is late
+        // blocks always wait: one question at a time is about those that got lost, or their doubt would never end.
+        if l.fill.side.len() == 0 && l.fill.caught { l.pick_sick(mut keys) }
+        if keys.len() == 0 { return .None }
+        return .Some(l.aside(move keys, until, coins))
+    }
     while keys.len() < ASK_MOST { match taken(mut l.doubts.rpc_lacks, 0) { .Some(one) => if !l.bank.store.sure(one) && !holds(keys, one) { keys.push(one) }, .None => break } }
     for i in 0..l.doubts.wishes.len() {
         if l.doubts.wishes[i].asked > 0 { continue }
@@ -966,9 +1017,14 @@ pub fn Live.side_next(mut l: Live) -> Option<Ask> {
         return .Some(Ask { keys: move mints, least: 0 })
     }
     if keys.len() == 0 { return .None }
+    .Some(l.aside(move keys, until, move coins))
+}
+
+/// A question that no block waits for.
+priv fn Live.aside(mut l: Live, move keys: Vec<Key>, until: u64, move coins: Vec<Key>) -> Ask {
     for one in keys { if !l.fill.asked.contains(one) { l.fill.asked.insert(one, NO_PLACE) } }
     l.fill.side.push(Errand { number: 0, aim: .Side, keys: keys.clone(), block: 0, until, coins: move coins })
-    .Some(Ask { keys: move keys, least: 0 })
+    Ask { keys: move keys, least: 0 }
 }
 
 /// That clerk did not take the last question.
@@ -994,8 +1050,9 @@ priv fn Live.pick_sick(mut l: Live, mut keys: Vec<Key>) {
     if l.fill.newest > l.fill.healed && l.fill.heal.len() == 0 {
         l.fill.healed = l.fill.newest
         for one in move std.mem.take(mut l.bank.store.sick) {
-            if !l.bank.store.knows(one) || l.bank.store.sure(one) { continue }
-            if l.bank.store.touched(one) <= l.fill.newest { l.fill.heal.push(one) } else { l.bank.store.sick.push(one) }
+            let place = l.bank.store.place(one)
+            if place == NO_PLACE || no_doubt(l.bank.store.kept[place]) { continue }
+            if l.bank.store.kept[place].touched <= l.fill.newest { l.fill.heal.push(one) } else { l.bank.store.sick.push(one) }
         }
     }
     while keys.len() < ASK_MOST {
@@ -1195,13 +1252,15 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         return
     }
     let sure = !blind
+    if blind { l.fill.blind = l.market.slot }
     let (want_coin, want_venue) = (false, false)
     // The sums that it finds have to be right as well, or the state's server hears nothing of it.
     let certain = !blind
     for one in keys {
         if one == INSTRUCTIONS || one.native() { continue }
-        if certain && !l.bank.store.sure(one) { certain = false }
-        if sure && !certain && !l.bank.store.firm(one) { sure = false; l.fill.taint(one) }
+        let place = l.bank.store.place(one)
+        if certain && (place == NO_PLACE || !no_doubt(l.bank.store.kept[place])) { certain = false }
+        if sure && (!certain && !l.bank.store.firm(one) || l.bank.store.recoded(place)) { certain = false; sure = false; l.fill.taint(one) }
         if !want_coin && l.cares_coin(one) { want_coin = true }
         if !want_venue && l.cares_venue(one) { want_venue = true }
     }
@@ -1386,9 +1445,9 @@ pub fn Fill.report(f: Fill) -> str {
     out
 }
 
-/// For the state page.
-pub fn Fill.text(f: Fill) -> str {
+/// For the state page. `sick`: how many accounts wait for the next snapshot because of a doubt.
+pub fn Fill.text(f: Fill, sick: u64) -> str {
     if !f.on() { return "" }
     let phase = match f.phase { .Off => "off", .Look => "look", .Fetch => "fetch", .Read => "read", .Run => "run" }
-    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()},\"secondRuns\":${f.runs},\"secondLate\":${f.late},\"secondUnripe\":${f.unripe},\"secondFrom\":${f.run_base},\"secondTo\":${f.run_at},\"secondMs\":${f.run_ms},\"secondStopUs\":${f.run_us},\"cured\":${f.cured},\"toCompare\":${f.check.len()}"
+    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"sick\":${sick + f.heal.len()},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()},\"secondRuns\":${f.runs},\"secondLate\":${f.late},\"secondUnripe\":${f.unripe},\"secondFrom\":${f.run_base},\"secondTo\":${f.run_at},\"secondMs\":${f.run_ms},\"secondStopUs\":${f.run_us},\"cured\":${f.cured},\"toCompare\":${f.check.len()}"
 }

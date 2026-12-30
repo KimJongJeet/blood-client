@@ -69,6 +69,8 @@ pub struct Store {
     current: bool = false
     /// Whether nobody has confirmed yet what has run since the last beginning.
     unproven: bool = false
+    /// The last slot in which somebody may have written to any account at all.
+    blind: u64 = 0
     /// Accounts that nobody has used since this slot may have been forgotten.
     swept: u64 = 0
     /// Everything was there for this slot when the first block ran.
@@ -254,7 +256,7 @@ fn Store.hashed(mut s: Store, parent: u64, right: bool) {
 
 /// Whether what stands in the account is what the chain has said of it itself, or what every transaction since then has made of it, as far as somebody has
 /// confirmed how those ran.
-fn Store.vouches(s: Store, k: view Kept) -> bool { s.current && (!s.unproven || k.touched <= k.proven && k.changed <= k.proven) }
+fn Store.vouches(s: Store, k: view Kept) -> bool { s.current && (!s.unproven || k.touched <= k.proven && k.changed <= k.proven && s.blind <= k.proven) }
 
 /// The account is as it stands here.
 fn Store.fresh(mut s: Store, key: Key) {
@@ -452,6 +454,20 @@ pub fn Store.sweep(mut s: Store) {
     let line = oldest + (s.slot - oldest) / 2
     s.swept = std.num.max(s.swept, line)
     for i in 0..s.kept.len() { if s.kept[i].used <= line { s.remove(s.kept[i].key) } }
+}
+
+/// The account that the code of the program at `place` stands in, if that is another one. No transaction that calls the program names it.
+pub fn Store.home(s: Store, place: u64) -> Option<Key> {
+    if place == NO_PLACE || !s.kept[place].account.executable || s.kept[place].account.owner != THIRD_LOADER { return .None }
+    let data: [u8] = s.kept[place].account.data
+    if data.len() < 36 || std.bytes.load_u32_le(data, 0) != 2 { return .None }
+    .Some(key_at(data, 4))
+}
+
+/// Whether a transaction that nobody here could run may have changed the code of the program at `place`.
+pub fn Store.recoded(s: Store, place: u64) -> bool {
+    let .Some(home) = s.home(place) else { return false }
+    s.is_guessed(home)
 }
 
 /// The program in the account at `place`, read when it is called for the first time.

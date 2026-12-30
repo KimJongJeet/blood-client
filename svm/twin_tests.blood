@@ -677,7 +677,7 @@ test "whoever comes too late goes on with the accounts that he had" {
     second.receive(f.blocks[1])
     f.serves(mut second, false)
     let .Some(hand) = second.hand_over() else { assert false; return }
-    let Hand { store, at: _, base: _, took_ms: _ } = move hand
+    let Hand { store, at: _, base: _, took_ms: _, blind: _ } = move hand
     second.bank.store = move store
     f.sends(who(1), who(2), SOL, 8, false)
     second.receive(f.shut())
@@ -975,4 +975,179 @@ test "where a transfer finds too little nobody is told that it has failed for ce
     assert b.slot == 102 && b.txs.len() == 1 && b.txs[0].seal == [3; 64]
     // It is no reason to be in doubt about anybody.
     assert l.bank.store.sure(who(3)) && l.bank.store.sure(who(2)) && sure_of(l, who(3))
+}
+
+/// What a second run brings that goes from the server's newest snapshot over all blocks since then.
+priv fn Fake.over_again(mut f: Fake) -> Option<Hand> fails { BadSeed } {
+    let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?
+    for slot in f.at + 1..=f.last() { second.receive(f.blocks[slot - f.first]) }
+    f.serves(mut second, false)
+    second.hand_over()
+}
+
+test "whoever is in doubt is asked for even if there are always blocks that wait for a lookup table" {
+    let (f, l) = begun()?
+    // Nobody can run this one.
+    f.hides(who(1), who(2), 2)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert !l.bank.store.sure(who(1)) && !l.bank.store.sure(who(2))
+    f.at = 102
+    l.fill.newest = 102
+    f.sends_by_table(who(3), SOL)
+    l.receive(f.shut())
+    l.fill_turn()
+    assert l.fill.at == 102 && l.fill.parcels.len() == 1 && l.fill.parcels[0].read == 1
+    let .Some(ask) = l.side_next() else { assert false; return }
+    // One question at a time, so that the block comes first.
+    assert ask.keys.len() == 2 && holds(ask.keys, who(1)) && holds(ask.keys, who(2)) && l.side_next() is .None
+    l.side_back(f.answers(move ask))
+    assert l.fill.at == 102 && l.bank.store.sure(who(1)) && l.bank.store.sure(who(2)) && l.bank.store.balance(who(1)) == f.has(102, who(1))
+    assert l.side_next() is .None
+    f.serves(mut l, true)
+    assert l.fill.at == 103 && l.bank.store.balance(who(5)) == SOL && l.bank.store.sure(who(5))
+}
+
+test "nothing counts as certain behind a transaction whose lookup table nobody could read" {
+    let (f, l) = begun()?
+    l.fill.run_base = l.fill.base + 1
+    let _ = heard_after(mut l, 0)
+    f.sends(who(1), who(5), SOL, 2, false)
+    l.receive(f.shut())
+    // Nobody ever writes to wallet 3.
+    l.later(who(3))
+    f.serves(mut l, true)
+    assert l.unproven() == 0 && sure_of(l, who(5)) && sure_of(l, who(3))
+    // The server does not know the table by which the next one names wallet 5. So nobody here hears that the wallet has got something.
+    f.mute = [TABLE]
+    f.sends_by_table(who(1), SOL)
+    l.receive(f.shut())
+    f.sends(who(5), who(2), 3 * SOL / 2, 4, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.at == 104 && l.fill.failed == 1 && l.bank.store.sure(who(5)) && l.bank.store.balance(who(5)) != f.has(104, who(5))
+    // It looks certain, but nobody says so.
+    assert l.unproven() == 103 && !sure_of(l, who(5)) && !sure_of(l, who(2)) && !sure_of(l, who(3)) && endings(l, [4]) == "[null]}"
+    for slot in 101u64..104 {
+        let .Some(b) = heard_after(mut l, slot) else { assert false; return }
+        assert b.slot == slot + 1 && b.wrong_from == (if slot == 101 { 0 } else { 103 })
+    }
+    // A second run that has to do without the table as well takes the doubt away, but it makes nothing certain.
+    f.at = 102
+    let .Some(hand) = f.over_again()? else { assert false; return }
+    assert hand.base == 102 && hand.blind == 103
+    l.take_over(mut hand)
+    f.serves(mut l, true)
+    assert l.fill.runs == 1 && l.unproven() == 103 && !sure_of(l, who(5))
+    // One from a snapshot behind it does.
+    f.mute = []
+    f.at = 103
+    let .Some(hand) = f.over_again()? else { assert false; return }
+    assert hand.base == 103 && hand.blind == 0
+    l.take_over(mut hand)
+    f.serves(mut l, true)
+    f.sends(who(1), who(2), SOL, 5, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.unproven() == 0 && sure_of(l, who(5)) && sure_of(l, who(2)) && l.bank.store.balance(who(5)) == f.has(105, who(5)) && l.bank.store.balance(who(2)) == f.has(105, who(2))
+    assert endings(l, [5]).contains("\"ok\":true,\"sure\":true")
+    let .Some(b) = heard_after(mut l, 104) else { assert false; return }
+    // For a while everybody hears that what this run has found was not right here.
+    assert b.slot == 105 && b.checked == 102 && b.wrong_from == 103
+}
+
+test "a second run that could not read a lookup table leaves the live engine what it is sure of" {
+    let (f, l) = begun()?
+    l.fill.run_base = l.fill.base + 1
+    f.sends(who(1), who(5), SOL, 2, false)
+    l.receive(f.shut())
+    f.sends_by_table(who(1), SOL)
+    l.receive(f.shut())
+    f.sends(who(3), who(5), SOL, 4, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.blind == 0 && l.unproven() == 0 && l.bank.store.balance(who(5)) == 3 * SOL
+    f.at = 102
+    f.mute = [TABLE]
+    for doubt in [false, true] {
+        if doubt { l.bank.store.spoil(who(3)) }
+        let .Some(hand) = f.over_again()? else { assert false; return }
+        assert hand.blind == 103 && hand.store.sure(who(5)) && hand.store.balance(who(5)) == 2 * SOL
+        l.take_over(mut hand)
+        assert l.bank.store.sure(who(5)) && l.bank.store.balance(who(5)) == 3 * SOL && l.doubts.wrong == 0 && l.fill.runs == 0
+        // Whatever it takes from that one may be wrong.
+        assert l.bank.store.sure(who(3)) && l.unproven() == (if doubt { 103 } else { 0 })
+    }
+}
+
+test "the code of a program that the server did not know at first is asked for until it does" {
+    let (f, l) = begun()?
+    let (program, home) = (who(70), who(71))
+    let named: Vec<u8> = [2, 0, 0, 0]
+    named.push_bytes(home.bytes)
+    f.others.put(program, Account { owner: THIRD_LOADER, lamports: SOL, data: move named, executable: true })
+    let code = Vec.zeroed_u8(45)
+    code[0] = 3
+    code.push_bytes(trace_build_v3_elf([word(0xb7, 0, 0, 0, 0), LEAVE]))
+    f.others.put(home, Account { owner: THIRD_LOADER, lamports: SOL, data: move code, executable: false })
+    f.mute = [home]
+    for i in 0u8..4 {
+        if i == 2 { f.mute = [] }
+        if i == 3 { f.at = 104; l.fill.newest = 104; f.serves(mut l, true) }
+        f.asked = []
+        f.open.push(spec_t_tx_with_sig(who(1), [Step { program, accounts: [], data: [] }, sending(who(1), who(2), SOL)], who(99), 10 + i))
+        f.moves(who(1), 0, SOL + 5_000)
+        f.moves(who(2), SOL, 0)
+        l.receive(f.shut())
+        f.serves(mut l, true)
+        // Nothing else has become known before the server has a younger snapshot, so nobody asks before that.
+        assert holds(f.asked, home) == (i == 0 || i == 3) && l.bank.store.knows(home) == (i == 3) && l.bank.store.sure(who(1)) == (i == 3)
+    }
+    assert l.fill.at == 105 && l.fill.fine == 2 && l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == f.has(105, who(2))
+}
+
+test "whoever calls a program whose code may be another one by now is in doubt" {
+    let (f, l) = begun()?
+    let (program, home) = (who(70), who(71))
+    let named: Vec<u8> = [2, 0, 0, 0]
+    named.push_bytes(home.bytes)
+    l.bank.store.put(program, Account { owner: THIRD_LOADER, lamports: SOL, data: move named, executable: true })
+    let code = Vec.zeroed_u8(45)
+    code[0] = 3
+    code.push_bytes(trace_build_v3_elf([word(0xb7, 0, 0, 0, 0), LEAVE]))
+    l.bank.store.put(home, Account { owner: THIRD_LOADER, lamports: SOL, data: move code, executable: false })
+    for i in 0u8..3 {
+        // Nobody could say how the transaction ended that was to bring new code.
+        if i == 1 { l.bank.store.mark_guessed(home) }
+        if i == 2 { l.bank.store.prove(home, 102); f.at = 103; l.fill.newest = 103; f.serves(mut l, true) }
+        f.open.push(spec_t_tx_with_sig(who(1), [Step { program, accounts: [], data: [] }, sending(who(1), who(2), SOL)], who(99), 10 + i))
+        f.moves(who(1), 0, SOL + 5_000)
+        f.moves(who(2), SOL, 0)
+        l.receive(f.shut())
+        f.serves(mut l, true)
+        assert l.bank.store.sure(who(1)) == (i != 1) && l.fill.shaky == std.num.min(i, 1).to_u64() && l.bank.store.balance(who(2)) == f.has(102 + i.to_u64(), who(2))
+    }
+}
+
+test "if most transactions are in doubt for too long, everything begins once more" {
+    // With a snapshot that is too old nothing would be won.
+    for server in [10u64, 100] {
+        let f = Fake.new(1, [(who(1), 50 * SOL), (who(2), 20 * SOL), (who(3), 30 * SOL), (who(4), SOL)])
+        let l = fake_live()?
+        l.fill.dim_most = 100
+        l.fill.dim_old = 150
+        for i in 0u64..230 {
+            // Two of three are in doubt for good from the first one on.
+            if i == 0 { f.hides(who(1), who(2), 1) }
+            for n in 1u8..=2 { f.sends(who(n), who(3 - n), 1_000, (i % 100).to_u8() * 2 + n, false) }
+            f.sends(who(3), who(4), 1_000, 250, false)
+            l.receive(f.shut())
+            f.serves(mut l, false)
+            if i > server { l.fill.newest = std.num.max(l.fill.newest, 1 + server); f.at = 1 + server }
+        }
+        let times = noted(l, "most transactions have been in doubt since slot 64")
+        let again = server == 100
+        assert times == (if again { 1 } else { 0 }) && l.fill.base == (if again { 101 } else { 1 }) && l.fill.phase == .Run && l.fill.at == f.last()
+        for n in 1u8..=4 { assert l.bank.store.sure(who(n)) == (again || n > 2) && (l.bank.store.balance(who(n)) == f.has(f.last(), who(n))) == (again || n > 2) }
+    }
 }

@@ -187,7 +187,13 @@ fn Run.traced(r: Run) -> Vec<u8> {
 
 /// Which block was the first one to run here, as long as nobody has confirmed what has run since. Everything goes back to a snapshot that the state
 /// server has just put together, and only a second run from a younger one can tell whether that was right.
-fn Live.unproven(l: Live) -> u64 { if l.fill.on() && l.fill.run_base <= l.fill.base { l.fill.base + 1 } else { 0 } }
+///
+/// The same holds from a block on in which a transaction names accounts that nobody here could make out: whatever it has written to still looks certain.
+fn Live.unproven(l: Live) -> u64 {
+    if !l.fill.on() { return 0 }
+    if l.fill.run_base <= l.fill.base { return l.fill.base + 1 }
+    if l.fill.blind > l.fill.run_base { l.fill.blind } else { 0 }
+}
 
 /// The block has run, and this is its hash.
 fn Results.end(mut r: Results, hash: Key, from: u64) {
