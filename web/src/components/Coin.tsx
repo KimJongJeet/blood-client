@@ -34,11 +34,11 @@ export function CoinChip() {
       <Way
         href={`/screener/${coin.mint}`}
         aria-label={`Trade ${ticker(coin)} on Blood Screener`}
-        className="flex h-11 min-w-0 items-center gap-2 whitespace-nowrap rounded-[10px] border border-white/20 bg-panel px-2.5 text-[16px] font-semibold max-[374px]:px-2 xl:px-3 transition-colors hover:border-accent/60 hover:bg-blood/20"
+        className="pixel-box flex h-10 min-w-0 items-center gap-2 whitespace-nowrap px-2.5 font-pixel text-[23px] leading-none transition-colors max-[374px]:px-2 xl:px-3"
       >
         <Picture mint={coin.mint} className="size-7 rounded-full max-[410px]:hidden">{LABEL}</Picture>
         <span className="truncate">{ticker(coin)}</span>
-        {coin.cap > 0 && <span className="tabular-nums text-accent max-md:hidden xl:max-[85rem]:hidden"><NumberFlow value={coin.cap} locales="en-US" format={BRIEF} /></span>}
+        {coin.cap > 0 && <span className="tabular-nums text-accent max-md:hidden xl:max-[1535px]:hidden"><NumberFlow value={coin.cap} locales="en-US" format={BRIEF} /></span>}
       </Way>
     </motion.div>
   );

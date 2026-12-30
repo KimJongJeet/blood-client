@@ -16,6 +16,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ask } from "@/lib/ask";
 import { elsewhere } from "@/lib/block";
 import { short } from "@/lib/format";
+import { PURSE } from "@/lib/glyphs";
 import { useHoldings } from "@/lib/holdings";
 import { dollars, type Held, nice, SOL_MINT, toNumber } from "@/lib/token";
 import { useCommon } from "@/lib/tokens";
@@ -40,6 +41,7 @@ import {
 } from "@/lib/wallet";
 import { Button } from "../Button";
 import { SolMark } from "../icons/BrandIcons";
+import { Pixels } from "../Pixels";
 import { TokenFace } from "../trade/TokenPicker";
 import { TradeWalletVault, type VaultActivationKind } from "../trade/TradeWalletVault";
 import { Way } from "../Way";
@@ -111,10 +113,10 @@ export function WalletButton({ brief }: { brief: boolean }) {
           onClick={() => openWalletDialog()}
           aria-haspopup="dialog"
           aria-expanded={open}
-          className={`flex h-11 shrink-0 items-center gap-2.5 rounded-[11px] border px-3 text-base font-semibold tabular-nums transition-colors max-sm:px-2.5 ${
+          className={`pixel-box flex h-10 shrink-0 items-center gap-2.5 px-3 font-pixel text-[23px] leading-none tabular-nums transition-colors max-sm:px-2.5 ${
             instant
-              ? "border-up/40 bg-[#0d1712] text-bone hover:border-up/75 hover:bg-[#13241b]"
-              : "border-white/15 hover:border-accent/60 hover:bg-blood/20"
+              ? "text-bone [--edge:#1f7a4f] [--fill:#0d1712]"
+              : ""
           }`}
         >
           {instant ? (
@@ -137,8 +139,8 @@ export function WalletButton({ brief }: { brief: boolean }) {
           )}
         </button>
       ) : (
-        <Button onClick={() => openWalletDialog()} label="Connect wallet" className="!h-11 max-[479px]:px-3.5">
-          <Wallet size={19} weight="bold" className={brief ? "" : "max-[479px]:hidden"} />
+        <Button onClick={() => openWalletDialog()} label="Connect wallet" className="pixel-box !h-10 !rounded-none font-pixel !text-[23px] !font-normal [--edge:#ff6f68] [--fill:#bf1c2b] max-[479px]:px-3.5">
+          <Pixels art={PURSE} className={`h-[18px] w-[22px] shrink-0 ${brief ? "" : "max-[479px]:hidden"}`} />
           <span className={brief ? "max-[479px]:hidden" : ""}>
             Connect{!brief && <span className="max-[479px]:hidden"> wallet</span>}
           </span>

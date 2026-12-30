@@ -39,9 +39,13 @@ export function drawn(art: string): Field {
 }
 
 export class Field {
+  readonly width: number;
+  readonly height: number;
   readonly at: Uint8Array;
 
-  constructor(readonly width: number, readonly height: number, ink = CLEAR) {
+  constructor(width: number, height: number, ink = CLEAR) {
+    this.width = width;
+    this.height = height;
     this.at = new Uint8Array(width * height).fill(ink);
   }
 

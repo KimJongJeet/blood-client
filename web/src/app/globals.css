@@ -4,6 +4,7 @@
   --font-display: var(--font-headline);
   --font-sans: var(--font-text);
   --font-mono: var(--font-bytes);
+  --font-pixel: var(--font-eight);
   --color-ink: #050505;
   --color-panel: #0d0d0e;
   --color-well: #18181a;
@@ -14,6 +15,7 @@
   --color-down: #f0454f;
   --animate-wave: wave 6s linear infinite;
   --animate-throb: throb 1s ease-out infinite;
+  --animate-lift: lift 0.9s steps(6) 1;
   --animate-fresh: fresh 2.4s ease-out;
   --animate-mask-pupil: mask-pupil-pulse 2.2s ease-in-out infinite;
 }
@@ -26,6 +28,24 @@
 @keyframes fresh {
   from {
     background: rgb(211 32 43 / 0.45);
+  }
+}
+/* A rocket that has not been let go yet: it shakes, leaves the ground and falls back. */
+@keyframes lift {
+  12%, 28% {
+    transform: translateX(-2px);
+  }
+  20%, 36% {
+    transform: translateX(2px);
+  }
+  62% {
+    transform: translateY(-8px);
+  }
+  78% {
+    transform: translateY(0);
+  }
+  86% {
+    transform: translateY(-2px);
   }
 }
 @keyframes throb {
@@ -51,16 +71,6 @@
   }
   50% {
     opacity: 0.45;
-  }
-}
-@keyframes rpc-gleam {
-  0%,
-  14% {
-    transform: translateX(-130%);
-  }
-  36%,
-  100% {
-    transform: translateX(150%);
   }
 }
 
@@ -105,35 +115,33 @@
   background: var(--color-panel);
 }
 
+/* A frame in pixels, two CSS pixels to each, with a step at every corner. `--edge` is its line and `--fill` what is inside. */
+@utility pixel-box {
+  --edge: #4d0d1a;
+  --fill: #0c0507;
+  background:
+    linear-gradient(var(--edge) 0 0) 0 0 / 2px 2px no-repeat,
+    linear-gradient(var(--edge) 0 0) 100% 0 / 2px 2px no-repeat,
+    linear-gradient(var(--edge) 0 0) 0 100% / 2px 2px no-repeat,
+    linear-gradient(var(--edge) 0 0) 100% 100% / 2px 2px no-repeat,
+    var(--fill);
+  box-shadow:
+    4px 0 0 -2px var(--edge),
+    -4px 0 0 -2px var(--edge),
+    0 4px 0 -2px var(--edge),
+    0 -4px 0 -2px var(--edge);
+  &:is(a, button):hover {
+    --edge: #df2f34;
+    --fill: #20070d;
+  }
+}
+
 /* Drips of blood in a row, three CSS pixels to a pixel. They hang from what is blood itself. */
 @utility runs {
   height: 18px;
   background: var(--color-blood);
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='138' height='18' viewBox='0 0 46 6' shape-rendering='crispEdges'%3E%3Cpath d='M2 0h2v2h-2zM8 0h3v5h-1v1h-1v-1h-1zM16 0h2v3h-2zM22 0h2v1h-2zM27 0h3v4h-1v1h-1v-1h-1zM35 0h2v2h-2zM40 0h3v6h-3z'/%3E%3C/svg%3E")
     repeat-x;
-}
-
-/* Compact blood drips in a row, two CSS pixels to a pixel, sized to hang cleanly inside the header bar. */
-@utility runs-sm {
-  height: 10px;
-  background: var(--color-blood);
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='76' height='10' viewBox='0 0 38 5' shape-rendering='crispEdges'%3E%3Cpath d='M1 0h2v2h-2zM6 0h3v4h-1v1h-1v-1h-1zM12 0h2v3h-2zM17 0h2v1h-2zM21 0h3v3h-1v1h-1v-1h-1zM27 0h2v2h-2zM33 0h2v5h-2z'/%3E%3C/svg%3E")
-    repeat-x;
-}
-
-/* Restrained bone-coral specular sheen gliding diagonally across the featured RPC blood frame. */
-@utility rpc-frame-gleam {
-  background: linear-gradient(
-    115deg,
-    transparent 26%,
-    rgb(255 132 112 / 0.14) 41%,
-    rgb(255 244 236 / 0.34) 50%,
-    rgb(255 132 112 / 0.14) 59%,
-    transparent 74%
-  );
-  transform: translateX(-130%);
-  animation: rpc-gleam 5.5s ease-in-out infinite;
-  will-change: transform;
 }
 
 /* The foot of a glass tube, in steps of `--step`, four CSS pixels unless it is said otherwise. */
@@ -208,8 +216,5 @@
   ::before,
   ::after {
     animation: none !important;
-  }
-  .rpc-frame-gleam {
-    opacity: 0;
   }
 }
