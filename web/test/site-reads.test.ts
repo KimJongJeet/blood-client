@@ -468,6 +468,38 @@ test("a price of the engine stands as it is, and without the pool there is none"
   }
 });
 
+test("while the engine starts again the page of a coin stands as it was, and our coin has its price of now", async () => {
+  let away = false;
+  const said = (page: Page): Page => (body, headers) => (away ? down(body, headers) : page(body, headers));
+  const candles = `/market/candles/${STRANGER}/60/500`;
+  const { get, of } = asOf({
+    [`/market/of/${both}`]: said(rows(row(BLOOD, [9, 0.15, 9]), row(STRANGER, [0.25, 0.004, 9_000]))),
+    [`/market/trades/${STRANGER}`]: said(() => ({ at: 1, trades: [[1]] })),
+    [candles]: said(() => ({ whole: 1, supply: 1_000_000_000, sol: 60, candles: [[1_798_600_020, 1, 2, 1, 2, 5, 60]] })),
+  });
+  const look = async () => {
+    const [head, trades, chart] = [await of(), await get("market/[...path]", { path: ["trades", STRANGER] }), await get("candles/[mint]", { mint: STRANGER })];
+    return { ours: head[0][4]!, other: head[1].slice(4, 8), trades: trades.status, chart: [chart.status, (chart.body.candles as unknown[]).length], keep: [trades, chart].map(({ headers }) => headers.get("cache-control")!.includes("stale-if-error=600")) };
+  };
+  const running = await look();
+  assert.deepEqual(running, { ours: 9, other: [0.25, 0.004, 1_000_000_000, 9_000], trades: 200, chart: [200, 1], keep: [true, true] });
+  away = true;
+  const { now } = Date;
+  try {
+    Date.now = () => now() + 300_000;
+    const { ours, ...rest } = await look();
+    assert.deepEqual({ ...rest, ours: 9 }, running);
+    // Out of its pool, with a SOL at 62.50 dollars there.
+    assert.ok(ours > 0 && ours < 1, `${ours}`);
+    Date.now = () => now() + 700_000;
+    assert.deepEqual([(await get("market/[...path]", { path: ["of", both] })).status, (await get("candles/[mint]", { mint: STRANGER })).status], [503, 503]);
+    away = false;
+    assert.deepEqual(await look(), running);
+  } finally {
+    Date.now = now;
+  }
+});
+
 test("the coin of the site has its price even if the engine is away", async () => {
   const { get } = site({ "/state/accounts": state({ ...chain, ...solPool() }) });
   const { body } = await get("coin", {});

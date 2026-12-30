@@ -2,7 +2,7 @@ import "server-only";
 import { bloodFullestAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts, decodeMintSupplyBytes } from "./blood-chain";
 import { programLabel } from "./explorer-read";
 import { list, record } from "./market-read";
-import { readMarket } from "./node";
+import { readMarketPage } from "./node";
 import { KINDS } from "./ours-read";
 import { bytesOf } from "./rpc";
 import { isBurnAddress, isLockAccount, MARKET_PROGRAMS, METEORA_DAMM_PROGRAM, PUMP_PROGRAM, RAYDIUM_AMM_PROGRAM, RAYDIUM_CPMM_PROGRAM } from "./safety-read";
@@ -60,7 +60,7 @@ function withLocks(text: string, page: Record<string, unknown>): string {
 /** The largest holders of a coin, asked for at most once in `seconds`: the page of the engine if it knows them all, or one out of
  *  the accounts. Null if nobody knows the coin, undefined if nobody answers. */
 export async function readHolders(mint: string, seconds: number): Promise<string | null | undefined> {
-  const text = await readMarket(`/market/holders/${mint}`, seconds);
+  const { text } = await readMarketPage(`/market/holders/${mint}`, seconds);
   const page = record(parseJsonSafe(text));
   if (text && page.whole === 1) return withLocks(text, page);
   try {

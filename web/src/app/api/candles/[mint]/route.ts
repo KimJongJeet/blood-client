@@ -1,5 +1,5 @@
 import { type Candle, clean, mergeCandleSeries, type Step } from "@/lib/candles";
-import { readMarket } from "@/lib/node";
+import { readMarket, RESTART_SECONDS } from "@/lib/node";
 import { readOurCandles } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse } from "@/lib/rpc";
@@ -21,7 +21,7 @@ const CANDLES_RATE_LIMIT = 240;
 const DEFAULT_COUNT = 500;
 const MAX_COUNT = 1_000;
 const RING_CACHE_MAX = 400;
-const RING_CACHE_TTL_MS = 30_000;
+const RING_CACHE_TTL_MS = RESTART_SECONDS * 1_000;
 const RING_CANDLES_MAX = 1_000;
 const POSITIVE_INT = /^[1-9]\d{0,11}$/;
 const COUNT_INT = /^\d{1,4}$/;
@@ -30,7 +30,7 @@ const BLOOD_HEADERS = {
   "X-Blood-Source": "blood-svm",
   "X-Blood-Rpc-Calls": "0",
   "X-Blood-Jupiter-Calls": "0",
-  "cache-control": "public, max-age=0, s-maxage=2, stale-while-revalidate=10",
+  "cache-control": `public, max-age=0, s-maxage=2, stale-while-revalidate=10, stale-if-error=${RESTART_SECONDS}`,
 } as const;
 
 const NONE_HEADERS = {
@@ -116,7 +116,7 @@ function serveFromWarmCache(key: string, count: number, before: number | null, n
 /**
  * Zero-Jupiter, Zero-RPC Screener Candles API (`GET /api/candles/[mint]`).
  * Reads live OHLCV candles directly from our Blood SVM price engine (`/market/candles/...`)
- * and keeps a bounded 30s warm ring cache so brief restarts never drop live charts.
+ * and keeps a bounded warm ring cache so that a chart stands while the engine starts again.
  */
 export async function GET(request: Request, { params }: { params: Promise<{ mint: string }> }) {
   if (isTooMuch(request, "candles", CANDLES_RATE_LIMIT)) {
@@ -212,7 +212,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ mint
     }
   }
 
-  // Brief Blood SVM restart or transient unavailability: serve from 30s warm ring cache if present.
+  // Brief Blood SVM restart or transient unavailability: serve from the warm ring cache if present.
   const cached = serveFromWarmCache(cacheKey, count, before, now);
   if (cached) return cached;
 

@@ -1,5 +1,6 @@
 import "server-only";
 import type { Live as FeedLive } from "./feed-types";
+import { lastGood } from "./last-good";
 import { twice } from "./patience";
 
 // The node's feed, read by this site's server so that browsers never talk to the node itself.
@@ -372,6 +373,22 @@ export function readMarket(path: string, seconds: number): Promise<string | null
     }
   });
   return answer;
+}
+
+/** The engine starts again within this time, and until then its pages stand as they were. */
+export const RESTART_SECONDS = 600;
+const pages = lastGood<string | null>((text) => text !== null, RESTART_SECONDS * 1000);
+
+/** The same as `readMarket` for a page that people look at: while the engine is away its last good answer stands in, and `old` says so. */
+export async function readMarketPage(path: string, seconds: number): Promise<{ text: string | null | undefined; old: boolean }> {
+  let old = false;
+  const read = async () => {
+    const text = await readMarket(path, seconds);
+    old = text === undefined;
+    if (text === undefined) throw new Error("The engine is away");
+    return text;
+  };
+  return { text: await pages(path, read).catch(() => undefined), old };
 }
 
 /** Direct uncached POST to the node's `/market/...` RPC endpoints (batch accounts, statuses, simulate, seed).

@@ -8,9 +8,9 @@ const MOST = 1_000;
 
 /**
  * Remembers the last good answer to every question of a route. `good` says which ones are worth it: that there is nothing may
- * change any moment, so nobody should hear it again from here.
+ * change any moment, so nobody should hear it again from here. What no money hangs on may stand in for longer.
  */
-export function lastGood<T>(good: (answer: T) => boolean) {
+export function lastGood<T>(good: (answer: T) => boolean, stands = STANDS_MS) {
   const kept = new Map<string, { until: number; answer: T }>();
   return async (question: string, read: () => Promise<T>): Promise<T> => {
     try {
@@ -18,7 +18,7 @@ export function lastGood<T>(good: (answer: T) => boolean) {
       kept.delete(question);
       if (good(answer)) {
         if (kept.size >= MOST) kept.delete(kept.keys().next().value!);
-        kept.set(question, { until: Date.now() + STANDS_MS, answer });
+        kept.set(question, { until: Date.now() + stands, answer });
       }
       return answer;
     } catch (error) {

@@ -3,7 +3,7 @@ import { PublicKey } from "@solana/web3.js";
 import { COIN } from "./addresses";
 import { bloodReadQuoteAccounts } from "./blood-chain";
 import { book } from "./book";
-import { readMarket } from "./node";
+import { readMarket, readMarketPage } from "./node";
 import { inTime } from "./patience";
 import { priceReads } from "./price-read";
 import { priceOf } from "./pump";
@@ -61,15 +61,18 @@ export async function coinInDollars(sol: number | null): Promise<{ price: number
  *  when and which slot the price was true. A row without the last two is of an engine that cannot tell. */
 const [PRICE, OWN, INSIDE, TRUE_AT, TRUE_SLOT] = [4, 5, 7, 26, 27];
 
-/** A page of the engine with rows of coins, asked for at most once in `seconds`. If it has no price of now for our own coin, that comes from the pool. */
-export async function readRows(path: string, seconds: number): Promise<string | null | undefined> {
-  const text = await readMarket(path, seconds);
+/**
+ * A page of the engine with rows of coins, asked for at most once in `seconds`. If it has no price of now for our own coin, that
+ * comes from the pool. With `stands` the last good page stands in while the engine is away.
+ */
+export async function readRows(path: string, seconds: number, stands = false): Promise<string | null | undefined> {
+  const { text, old } = stands ? await readMarketPage(path, seconds) : { text: await readMarket(path, seconds), old: false };
   if (!text?.includes(OURS)) return text;
   try {
     const page = JSON.parse(text) as { sol?: unknown; rows?: unknown };
     const row = Array.isArray(page.rows) && (page.rows as unknown[]).find((one): one is unknown[] => Array.isArray(one) && one[0] === OURS);
-    if (!row || (row.length > TRUE_SLOT && row[PRICE] !== null)) return text;
-    const now = await coinInDollars(typeof page.sol === "number" ? page.sol : null);
+    if (!row || (!old && row.length > TRUE_SLOT && row[PRICE] !== null)) return text;
+    const now = await coinInDollars(!old && typeof page.sol === "number" ? page.sol : null);
     if (!now) return text;
     [row[PRICE], row[OWN], row[INSIDE]] = [now.price, now.own, now.inside];
     if (row.length > TRUE_SLOT) [row[TRUE_AT], row[TRUE_SLOT]] = [Math.floor(Date.now() / 1000), now.slot];

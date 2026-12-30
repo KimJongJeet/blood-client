@@ -1,4 +1,5 @@
 import { readHolders } from "@/lib/holders-server";
+import { RESTART_SECONDS } from "@/lib/node";
 import { readRows } from "@/lib/now-price";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse } from "@/lib/rpc";
@@ -54,7 +55,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/marke
   const spec = target(segments);
   if (!spec) return refuse("Unknown market page.", 400);
   const holders = segments[0] === "holders";
-  const body = holders ? await readHolders(segments[1], spec.seconds) : await readRows(spec.path, spec.seconds);
+  const body = holders ? await readHolders(segments[1], spec.seconds) : await readRows(spec.path, spec.seconds, true);
   // With a 503 the engine is away, and a browser leaves it alone for a while. The holders come from elsewhere, too.
   if (body === undefined) return refuse("This cannot be read right now.", holders ? 502 : 503);
   if (body === null) {
@@ -66,7 +67,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/marke
   return new Response(body, {
     headers: {
       "content-type": "application/json",
-      "cache-control": `public, max-age=0, s-maxage=${spec.seconds}, stale-while-revalidate=${spec.seconds * 5}`,
+      "cache-control": `public, max-age=0, s-maxage=${spec.seconds}, stale-while-revalidate=${spec.seconds * 5}, stale-if-error=${RESTART_SECONDS}`,
     },
   });
 }
