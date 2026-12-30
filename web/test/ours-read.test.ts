@@ -113,7 +113,8 @@ test("merges our live figures over external metadata and respects timeframe cove
   const merged = both(ours, theirs)!;
   // Our price, liquidity, and 5m stats win (node uptime 1000s >= 300s).
   assert.equal(merged.price, 0.0009);
-  assert.equal(merged.liquidity, 20_000);
+  // Both sides of the pool, as the list of the pools counts them.
+  assert.equal(merged.liquidity, 40_000);
   assert.equal(merged.stats["5m"].buys, 4);
   // 1h stats stay theirs because node uptime (1000s) < 3600s and coin is not whole.
   assert.equal(merged.stats["1h"].buys, 20);

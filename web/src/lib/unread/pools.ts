@@ -5,7 +5,7 @@ import type { UnreadPool } from "./merge.ts";
 
 // Three programs that the engine does not run yet. Their pools have the money in steps along the price, and most of an old and large
 // coin lies in them. So what it costs, and what is behind that, is read out of the pools themselves. Once the engine runs these
-// programs, this folder and /api/unread can go.
+// programs, this folder can go.
 
 /** Where a pool names its two coins and the accounts that they lie in, how long it is, and what one of the first coin costs in the
  *  second one, both in their smallest parts. */

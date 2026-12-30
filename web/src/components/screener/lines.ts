@@ -60,7 +60,8 @@ const round = (n: number | null | undefined, digits = 3) => (n == null || !Numbe
 export const web = (url: string | null | undefined) => (url && /^https?:\/\/[^\s"'<>]+$/i.test(url) ? url : null);
 
 function figures(market: Market | undefined, frame: Frame) {
-  const stats = market?.stats[frame];
+  // Nobody counts the trades of a coin that is traded elsewhere.
+  const stats = market?.elsewhere === undefined ? market?.stats[frame] : undefined;
   return {
     site: web(market?.links.site),
     x: web(market?.links.x),

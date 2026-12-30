@@ -163,11 +163,12 @@ const same = (a: unknown, b: unknown): boolean => {
 };
 
 /** What changes with every trade. If nobody knows it any more, the figure of a moment ago is not the one of now. */
-const MOVING = new Set(["price", "cap", "fdv", "liquidity", "holders", "top", "dev", "snipers", "minute"]);
+const MOVING = new Set(["price", "cap", "fdv", "liquidity", "holders", "top", "dev", "snipers", "minute", "elsewhere"]);
 
 /** The newer figures, and what only an earlier answer knew of the rest. The very same object if nothing changed, so that nothing is drawn anew. */
 export function merge(had: Market | undefined, next: Market): Market {
-  if (!had) return next;
+  // That nobody can tell right now takes no price back.
+  if (!had || (next.elsewhere === null && had.price !== null)) return had ?? next;
   const all: Raw = { ...next, links: { ...next.links } };
   for (const [key, value] of Object.entries(had)) if (!MOVING.has(key)) all[key] ??= value;
   for (const [key, value] of Object.entries(had.links)) (all.links as Raw)[key] ??= value;

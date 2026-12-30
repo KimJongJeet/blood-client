@@ -76,7 +76,7 @@ export function marketOf(page: unknown, pools: unknown, candles: unknown, unread
   const { bought, sold } = market.stats["1h"];
   const its = readOurPools(pools);
   const inPools = (its?.liquidity ?? 0) / 2;
-  const here = market.liquidity === null && !inPools ? null : Math.max(market.liquidity ?? 0, inPools);
+  const here = market.liquidity === null && !inPools ? null : Math.max((market.liquidity ?? 0) / 2, inPools);
   const others = unread?.filter(({ address }) => !its?.pools.some((one) => one.address === address)) ?? [];
   const elsewhere = unread && others.reduce((sum, { money }) => sum + money, 0);
   const seen = market.price !== null && !listed && elsewhere !== null && elsewhere <= (here ?? 0);

@@ -1,9 +1,13 @@
 import "server-only";
 import { PublicKey } from "@solana/web3.js";
+import { readFromChain } from "../about-server";
 import { bloodFullestAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts, bloodReadQuoteAccounts, decodeMintSupplyBytes } from "../blood-chain";
 import { programLabel } from "../explorer-read";
 import type { Picture } from "../forensics/judge";
+import { knownToken } from "../known-tokens";
+import { lastGood } from "../last-good";
 import { solNow } from "../now-price";
+import { inTime } from "../patience";
 import { bytesOf } from "../rpc";
 import { depth, type Unread, type UnreadPool } from "./merge";
 import { PROGRAMS, type Spot, spotOf, stockOf } from "./pools";
@@ -57,6 +61,43 @@ export const readUnread = kept(async (mint: string, among?: readonly string[]): 
   });
   return { supply: found.supply, pools: pools.sort((a, b) => depth(b) - depth(a)) };
 }, READ_MS);
+
+/** Until somebody can tell, a coin has no price for this long. After that the engine's own numbers have to do. */
+const PATIENCE_MS = 8_000;
+const waiting = new Map<string, number>();
+/** What was there a moment ago stands in for an answer that is late. */
+const last = lastGood<Unread | null>((unread) => unread !== null);
+
+/** These pools of several coins, for whoever waits `ms` at most. A coin without any is left out, and null stands for nobody can tell right now. */
+export async function unreadOf(mints: string[], ms: number): Promise<Record<string, Unread | null>> {
+  const said = await Promise.all(mints.map(async (mint): Promise<[string, Unread | null] | null> => {
+    const unread = await last(mint, async () => {
+      const now = await inTime(readUnread(mint), ms, undefined);
+      if (now === undefined) throw new Error("Nobody can tell in time");
+      return now;
+    }).catch(() => undefined);
+    if (unread !== undefined) {
+      waiting.delete(mint);
+      return unread && [mint, unread];
+    }
+    const since = waiting.get(mint) ?? Date.now();
+    if (waiting.size >= KEPT) waiting.clear();
+    waiting.set(mint, since);
+    return Date.now() - since < PATIENCE_MS ? [mint, null] : null;
+  }));
+  return Object.fromEntries(said.filter((one) => one !== null));
+}
+
+const named = kept(async (mint: string) => {
+  const { meta, failed } = await readFromChain(mint, new PublicKey(mint));
+  if (failed) throw new Error("Its name cannot be read right now");
+  return meta;
+}, FOUND_MS);
+/** A coin that the engine has never seen a trade of, as one of its rows. */
+export async function rowOf(mint: string, supply: number): Promise<unknown[]> {
+  const about = knownToken(mint) ?? (await named(mint).catch(() => null));
+  return [mint, about?.name, about?.symbol, 0, null, null, supply];
+}
 
 const NAMES = new Set(PROGRAMS.map(programLabel));
 /** These pools of a coin whose largest owners somebody has listed already. */

@@ -8,6 +8,7 @@ import { short } from "./format.ts";
 import type { Trader } from "./traders.ts";
 import { MASK_KIND, ORIGIN, toMaskKindCode, toOriginCode } from "./trade-origin.ts";
 import type { Trade } from "./trades.ts";
+import { rowsBeside, type Unread, withUnread } from "./unread/merge.ts";
 
 // What our own node says about coins. It runs the transactions of every block itself and writes these pages (`svm/pages.blood`), so a price in here
 // was reckoned from the chain and asked of nobody. Nothing here needs a browser, so the tests can run it.
@@ -64,10 +65,10 @@ export function priced(ours: Ours, latest: Latest | null | undefined): Ours {
 }
 
 function readRow(row: unknown[], at: number, since: number): Ours | null {
-  const [mint, called, ticker, made, price, own, coins, liquidity, holders, top, dev, early, curve, bonded, pool, , maker, makerCoins, makerBonded, mayhem] = row;
+  const [mint, called, ticker, made, price, own, coins, inside, holders, top, dev, early, curve, bonded, pool, , maker, makerCoins, makerBonded, mayhem] = row;
   if (!isAddress(mint)) return null;
   const [name, symbol] = [text(called, 60), text(ticker, 20)];
-  const [cost, supply, born] = [number(price) || null, number(coins, 0, MANY) || null, time(made)];
+  const [cost, supply, money, born] = [number(price) || null, number(coins, 0, MANY) || null, number(inside), time(made)];
   // Our node says so if next to no money lies behind the price: what all of the coin would be worth at it says nothing then.
   const worth = cost && supply && row[29] !== 1 ? cost * supply : null;
   const seen = born !== null;
@@ -88,7 +89,8 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
       price: cost,
       cap: worth,
       fdv: worth,
-      liquidity: number(liquidity),
+      // The engine counts the money on one side of the pools, and as much of the coin lies on the other.
+      liquidity: money && money * 2,
       holders: whole(holders),
       top: share(top),
       dev: share(dev),
@@ -114,12 +116,24 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
   };
 }
 
+/** What lies in the pools that the engine does not read, by coin, as our server puts it beside a page. */
+type Beside = Record<string, Unread | null | undefined>;
+
 /** A page with rows, or null if it is none. */
 export function readCoins(answer: unknown): OurCoins | null {
   const page = record(answer);
   const [at, since] = [time(page.at), time(page.since)];
   if (at === null || since === null || !Array.isArray(page.rows)) return null;
-  return { at, since, sol: number(page.sol) || null, coins: page.rows.map((row) => readRow(list(row), at, since)).filter((one) => one !== null) };
+  const beside = record(page.unread) as Beside;
+  const coins = page.rows.flatMap((row): Ours[] => {
+    const one = readRow(list(row), at, since);
+    const unread = one && beside[one.market.mint];
+    if (!one || unread === undefined) return one ? [one] : [];
+    const market = withUnread(one.market, unread);
+    // Its candles say what it costs in another pool.
+    return [market === one.market ? one : { ...one, market, latest: null }];
+  });
+  return { at, since, sol: number(page.sol) || null, coins };
 }
 
 /** What stands in both, ours first. What only somebody else knows, or what began before our node did, comes from there. */
@@ -267,7 +281,8 @@ export function readAboutCoin(answer: unknown): { name: string; symbol: string; 
 export function readOurPools(answer: unknown): Pools | null {
   const page = record(answer);
   if (!Array.isArray(page.pools)) return null;
-  const pools = page.pools
+  const unread = page.unread as Unread | null | undefined;
+  const own = page.pools
     .flatMap((row): Pool[] => {
       const [address, dex, against, liquidity, volume, trades, change, made] = list(row);
       if (!isAddress(address)) return [];
@@ -281,14 +296,15 @@ export function readOurPools(answer: unknown): Pools | null {
         change: number(change, -100, 1e12),
         made: time(made),
       }];
-    })
-    .sort(byDepth);
+    });
+  const pools = [...own, ...rowsBeside(own, unread)].sort(byDepth);
   if (!pools.length) return null;
   // A curve that the coin has left is empty.
   const open = pools.filter(({ liquidity }) => liquidity >= 1);
   return {
     pools: open.length ? open : pools,
-    liquidity: open.length ? open.reduce((sum, { liquidity }) => sum + liquidity, 0) : null,
+    // As long as nobody can tell about the others there is no sum.
+    liquidity: open.length && unread !== null ? open.reduce((sum, { liquidity }) => sum + liquidity, 0) : null,
     people: {},
   };
 }

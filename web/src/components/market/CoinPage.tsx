@@ -59,7 +59,6 @@ import { type Token, toNumber } from "@/lib/token";
 import { useTraders } from "@/lib/traders";
 import { type Trade, type Trades as TradesPage, useTrades, useTradesOf } from "@/lib/trades";
 import { hasChart } from "@/lib/unread/merge";
-import { useWithUnread } from "@/lib/unread/use";
 import { openWalletDialog, wallet } from "@/lib/wallet";
 import { ButtonLink } from "../Button";
 import { Pixels } from "../Pixels";
@@ -75,7 +74,7 @@ import { LiveTape } from "./LiveTape";
 import { many } from "./parts";
 import { Net } from "./Net";
 import { NoChart } from "./NoChart";
-import { usePlace } from "./pool";
+import { placeOf } from "./pool";
 import { Pools } from "./Pools";
 import { PositionsTab } from "./PositionsTab";
 import { Rounds } from "./Rounds";
@@ -109,11 +108,12 @@ function scrollIfStacked(ref: RefObject<HTMLElement | null>) {
 export function CoinPage({ mint }: { mint: string }) {
   const read = useMarket([mint]).get(mint) ?? null;
   const token = useToken(mint, read);
-  const { market: found, pools, main } = useWithUnread(mint, read, usePoolsOf(mint), token);
-  const market = useCounted(mint, found);
+  const market = useCounted(mint, read);
+  const pools = usePoolsOf(mint);
   const sol = useSol();
-  const its = usePlace(mint);
-  const place = useMemo(() => (main ? { pool: main.address, curve: false, dex: main.dex, symbol: main.against } : its), [main, its]);
+  const place = useMemo(() => placeOf(pools), [pools]);
+  // The candles and the trades are those of the pools that the engine reads, and the deepest one may be another.
+  const traded = pools?.pools.find(({ volume }) => volume !== null);
   const safety = useChecked(mint);
   const tradesPage = useTrades(hasChart(market) ? mint : "");
   const traders = useTraders(mint);
@@ -563,7 +563,7 @@ export function CoinPage({ mint }: { mint: string }) {
                 <Chart
                   mint={mint}
                   market={market}
-                  venue={its?.dex || market?.launchpad || null}
+                  venue={traded?.dex || market?.launchpad || null}
                   sol={sol}
                   safety={safety}
                   myAvgBuy={position.avgBuyPrice}
@@ -591,7 +591,7 @@ export function CoinPage({ mint }: { mint: string }) {
               <Tables
                 mint={mint}
                 symbol={symbol}
-                pair={its?.symbol || "SOL"}
+                pair={traded?.against || "SOL"}
                 market={market}
                 pools={pools}
                 tradesPage={tradesPage}

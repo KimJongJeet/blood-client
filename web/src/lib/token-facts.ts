@@ -3,8 +3,9 @@ import { aboutOf } from "./about-server";
 import { bloodGetMultipleAccounts } from "./blood-chain";
 import { plain } from "./format";
 import type { Market } from "./market";
+import { readPage } from "./market-page";
 import { readMarket } from "./node";
-import { coinInDollars, OURS, readRows, solNow } from "./now-price";
+import { coinInDollars, OURS, solNow } from "./now-price";
 import { readCoins } from "./ours-read";
 import { pictureOf } from "./picture";
 import { bytesOf, RpcError } from "./rpc";
@@ -121,7 +122,7 @@ async function fromChain(mints: string[]): Promise<{ tokens: Token[]; unread: st
 
 async function readOurCoins(path: string) {
   try {
-    const body = await readRows(path, 5);
+    const body = await readPage(path, 5);
     return body ? readCoins(JSON.parse(body)) : null;
   } catch {
     return null;
@@ -241,7 +242,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
         image: pictureOf(mint),
         decimals,
         newer: prior?.newer ?? das?.token.newer ?? onChain?.newer ?? false,
-        price: market.price,
+        price: market.elsewhere === null ? undefined : market.price,
       });
     }
 

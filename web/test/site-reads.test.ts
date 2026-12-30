@@ -484,7 +484,7 @@ test("our coin has its price from its pool while the engine has none, and every 
 });
 
 test("a price of the engine stands as it is, and without the pool there is none", async () => {
-  const running = asOf({ [`/market/of/${both}`]: rows(row(BLOOD, [0.3, 0.005, 20_000])) });
+  const running = asOf({ [`/market/of/${both}`]: rows(row(BLOOD, [0.3, 0.005, 20_000]), row(STRANGER, [0.2, 0.003, 9_000])) });
   assert.deepEqual((await running.of())[0].slice(4, 8), [0.3, 0.005, 1_000_000_000, 20_000]);
   assert.equal(running.asked.get("/state/accounts"), undefined);
   for (const page of [down, state(chain)]) {

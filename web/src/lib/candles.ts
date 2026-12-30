@@ -23,6 +23,22 @@ export type Cut = { mint: string; step: Step; what: "cap" | "price"; unit: "usd"
 /** `time` is the second it begins in. A stretch without a trade has no candle. */
 export type Candle = { time: number; open: number; high: number; low: number; close: number; volume: number };
 
+/** What the coin costs now, and what turns that into what a chart shows. */
+export type Now = { price: number; supply: number | null; sol: number | null };
+/** SOL moves all the time, and the price of a coin in dollars with it. Less than this is not worth a candle. */
+const MOVED = 0.001;
+/** Candles that end at what the coin costs now. If nobody has traded since the last one and it costs something else, there is one more. */
+export function untilNow(candles: Candle[], { step, what, unit }: Cut, now: Now | null, at = Date.now()): Candle[] {
+  const last = candles.at(-1);
+  const close = now ? (now.price * (what === "cap" ? (now.supply ?? 0) : 1)) / (unit === "sol" ? (now.sol ?? 0) : 1) : 0;
+  if (!last || !Number.isFinite(close) || close <= 0) return candles;
+  const time = Math.floor(at / 1000 / lasts(step)) * lasts(step);
+  if (last.time < time ? Math.abs(close / last.close - 1) < MOVED : last.close === close) return candles;
+  const { open, high, low, volume } = last.time < time ? { open: last.close, high: last.close, low: last.close, volume: 0 } : last;
+  const end = { time: Math.max(last.time, time), open, high: Math.max(high, close), low: Math.min(low, close), close, volume };
+  return [...(last.time < time ? candles : candles.slice(0, -1)), end];
+}
+
 const OURS_TIMEOUT_MS = 6_000;
 
 /** Older iPhones cannot join two signals. They do without the time limit. */

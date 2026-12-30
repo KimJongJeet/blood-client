@@ -15,7 +15,7 @@ import { inTime } from "./patience";
 import { pictureOf } from "./picture";
 import { INK } from "./pixels";
 import { moreSigns } from "./signs";
-import { hasChart, mayHave, withUnread } from "./unread/merge";
+import { hasChart, isUnpriced, withUnread } from "./unread/merge";
 import { readUnread } from "./unread/server";
 
 // The card of a coin as a file, drawn from what our own engine says at this moment.
@@ -90,7 +90,7 @@ async function draw(mint: string, home: string): Promise<Drawn> {
   const names = namesOf(coin.market);
   const isPlain = [...`${names.ticker ?? ""}${names.name ?? ""}`].every(letter);
   // Most of an old coin can lie in pools that the engine does not read. Then they say what it is worth, as on its page.
-  const isElsewhere = coin.market.cap === null && mayHave(coin.market, null);
+  const isElsewhere = isUnpriced(coin.market);
   const left = Math.max(ready - Date.now(), 100);
   const [face, unread, life, corner, more] = await Promise.all([
     inTime(faceOf(mint, home), left, undefined),
@@ -99,7 +99,7 @@ async function draw(mint: string, home: string): Promise<Drawn> {
     mark(),
     isPlain ? () => undefined : moreSigns(),
   ]);
-  const market = withUnread(coin.market, null, null, unread).market ?? coin.market;
+  const market = unread === null ? coin.market : withUnread(coin.market, unread ?? null);
   const card: Card = {
     ...names,
     cap: market.cap ? dollars(market.cap) : null,

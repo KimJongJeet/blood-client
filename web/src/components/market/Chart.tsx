@@ -2,12 +2,12 @@
 
 import { ArrowLineRight, BellRinging, X } from "@phosphor-icons/react";
 import { type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { Cut } from "@/lib/candles";
+import type { Cut, Now } from "@/lib/candles";
 import { plain } from "@/lib/format";
 import { type Market, marketNow } from "@/lib/market";
 import { age, amount, dollars, price } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
-import { hasChart, type Now } from "@/lib/unread/merge";
+import { hasChart } from "@/lib/unread/merge";
 import { Bar } from "./chart/Bar";
 import { useChoice } from "./chart/choice";
 import { Drawing, type MarkRole, type Track } from "./chart/draw";
@@ -81,7 +81,7 @@ function Board({
   // An answer that has just come may be later than what stands on the page.
   const now = useRef<() => Now | null>(() => null);
   now.current = () => {
-    const its = market?.elsewhere ? market : (marketNow(mint) ?? market);
+    const its = marketNow(mint) ?? market;
     return its?.price ? { price: its.price, supply: its.supply, sol } : null;
   };
   const move = useRef<() => void>(undefined);
