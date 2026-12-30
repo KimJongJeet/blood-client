@@ -249,7 +249,7 @@ pub fn Machine.charge(mut m: Machine, units: u64) -> Option<()> {
   });
 
   const withTip: Order = { ...order, instructions: [...order.instructions, tipIx] };
-  if (measureOrder(web3, user, withTip, priorityFeeMicroLamports) <= MAX_TX_BYTES) {
+  if (order.long || measureOrder(web3, user, withTip, priorityFeeMicroLamports) <= MAX_TX_BYTES) {
     return withTip;
   }
 
