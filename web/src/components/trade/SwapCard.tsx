@@ -252,7 +252,7 @@ export function SwapCard() {
 
   // One click for every swap: a wallet of this site signs it. Everything about that wallet is in its own window.
   const oneClick = vault.storageError
-    ? { art: CARE, word: "Not saved" }
+    ? { art: CARE, word: vault.unsaved ? "Not saved" : "Check it" }
     : vault.status === "legacy_unencrypted"
       ? { art: CARE, word: "Encrypt" }
       : vault.status === "locked"
@@ -307,7 +307,7 @@ export function SwapCard() {
             <Line name="Swap fee">{best ? percent(best.fee) : "…"}</Line>
             <Line name="Network fee">0.00005 SOL</Line>
             {mev.config.enabled && <Line name="Jito tip">{formatTipSol(mev.config.tipSol)} SOL</Line>}
-            <Line name="New accounts, once">Up to 0.0015 SOL</Line>
+            <Line name={<>New accounts<span className="max-sm:hidden">, once</span></>}>Up to 0.0015 SOL</Line>
           </dl>
           <Way href="/docs/amm-fees" className="w-fit text-[16px] font-semibold text-accent transition-colors hover:text-white">How fees work</Way>
         </Hatch>
@@ -324,8 +324,8 @@ export function SwapCard() {
         )}
         <div aria-live="polite">{told ? <Told stage={told} tell={setStage} done={got} /> : say && <Odd>{say}</Odd>}</div>
         {!told && !say && (
-          <p className={`${WORDS} flex h-[42px] items-center gap-5 truncate pb-2 text-[22px] tabular-nums text-white/65`}>
-            {best ? `${best.way.join(", ")}, ${percent(best.fee)} fee` : [{ ...from, price: payPrice }, to && { ...to, price: getPrice }].map((one) => one?.price && <span key={one.mint}>{one.symbol} {inDollars(one.price)}</span>)}
+          <p className={`${WORDS} -mt-1 flex h-[42px] items-center gap-5 truncate pb-2 text-[22px] tabular-nums text-white/65`}>
+            {best ? `${best.way.join(", ")}, ${percent(best.fee)} fee` : [{ ...from, price: payPrice }, to && { ...to, price: getPrice }].map((one) => (one?.price ? <span key={one.mint}>{one.symbol} {inDollars(one.price)}</span> : null))}
           </p>
         )}
       </div>
@@ -353,9 +353,9 @@ function Rate({ one, other, rate }: { one: Token; other: Token; rate: number }) 
   );
 }
 
-function Line({ name, children }: { name: string; children: React.ReactNode }) {
+function Line({ name, children }: { name: React.ReactNode; children: React.ReactNode }) {
   return (
-    <div className="flex items-baseline justify-between gap-6">
+    <div className="flex items-baseline justify-between gap-3 sm:gap-6">
       <dt className="shrink-0 text-white/70">{name}</dt>
       <dd className="text-right font-semibold tabular-nums [overflow-wrap:anywhere]">{children}</dd>
     </div>

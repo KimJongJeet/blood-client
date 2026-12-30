@@ -211,7 +211,7 @@ function Registers({ step, before, roomy, part }: { step: Step | undefined; befo
         <div className="mt-3 min-h-[92px] border-t border-white/10 px-5 pt-3 leading-[26px]">
           {step?.memory && (
             <>
-              <dt className="text-white/50">{step.memory.way === "read" ? "read" : "wrote"} {step.memory.size} bytes</dt>
+              <dt className="text-white/50">{step.memory.way === "read" ? "read" : "wrote"} {step.memory.size} {step.memory.size === 1 ? "byte" : "bytes"}</dt>
               <dd className="text-[#ffdac8]">at {step.memory.at}</dd>
               <dd className="text-[#ffdac8]">{step.memory.value}</dd>
             </>

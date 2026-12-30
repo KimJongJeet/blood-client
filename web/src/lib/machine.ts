@@ -63,9 +63,6 @@ export function startsOf(tree: unknown, functions: unknown): (Start | null)[] {
   });
 }
 
-/** Whether these are the first instructions of that call and not of some other place. */
-export const startsWith = (steps: readonly Step[], { n, before, program }: Start) => steps.length > 0 && steps[0].n === n && steps[0].left === before - 1 && steps[0].program === program;
-
 /** A run that one can look into: how many instructions it had, where each call began, and those that are read already.
  *  `kept` is whether the node still had the accounts as they were. */
 export type Run = { kept: boolean; units: number; total: number; starts: (Start | null)[]; steps: Step[] };

@@ -3,7 +3,7 @@
 
 import { type Drip, Drips } from "./drips";
 import type { Box } from "./panorama";
-import { drawn, Field, mix, noise } from "./pixels";
+import { CLEAR, drawn, Field, mix, noise } from "./pixels";
 
 /** Where things stand, in pixels of the picture. The title and the buttons beside it leave `gap` free for the drips. */
 export type Plan = { upper: Box; lower: Box; screen: Box; gap: [from: number, to: number] };
@@ -47,12 +47,15 @@ const CORNER = `
 
 /** Two arrows, one for each way. */
 const TURN = drawn(`
-.d...9.
-ddd..9.
-.d...9.
-.d...9.
-.d..999
-.d...9.`);
+..d...9..
+.ddd..9..
+ddddd.9..
+..d...9..
+..d...9..
+..d...9..
+..d.99999
+..d..999.
+..d...9..`);
 
 /** The four corners out of the one that is drawn: the light always comes from the upper left. */
 const corners = (() => {
@@ -141,7 +144,7 @@ export class Transfusion {
       this.drips.bleed(1);
       this.next = clock + 3.4;
     }
-    this.drips.paint(field, step);
+    this.drips.paint(field, calm ? 0 : step);
     frame(field, this.still);
   }
 
@@ -232,17 +235,22 @@ export class Transfusion {
     marks(field, { left, top, right, bottom }, Math.round(ground - deep));
   }
 
-  /** The wheel of the valve, with a sign in its hub that says what it does. */
+  /** The wheel of the valve, with a sign in its hub that says what it does. The sign turns with it, an eighth at a time. */
   private wheel(field: Field) {
     const { middle, y } = this.way();
     const knobs = Array.from({ length: 6 }, (_, k) => [Math.round(9.4 * Math.cos(this.turn + (k * Math.PI) / 3)), Math.round(9.4 * Math.sin(this.turn + (k * Math.PI) / 3))]);
     for (const [a, b] of knobs) field.rect(middle + a - 2, y + b - 2, 5, 5, 0);
+    const hub = (Math.round((this.turn * 4) / Math.PI) * Math.PI) / 4;
+    const [cos, sin] = [Math.cos(hub), Math.sin(hub)];
     for (let b = -10; b <= 10; b++) {
       for (let a = -10; a <= 10; a++) {
         const far = Math.hypot(a, b);
         if (far > 9.6) continue;
         const light = (-a - b) / Math.max(far, 1);
-        field.dot(middle + a, y + b, far > 8.7 ? 0 : far > 5.7 ? (light > 0.75 ? 10 : light > 0 ? 9 : light > -0.9 ? 8 : 6) : far > 5 ? 5 : 1);
+        field.dot(middle + a, y + b, far > 8.7 ? 0 : far > 6.1 ? (light > 0.75 ? 10 : light > 0 ? 9 : light > -0.9 ? 8 : 6) : far > 5.4 ? 5 : 1);
+        const [across, down] = [Math.round(a * cos + b * sin) + 4, Math.round(b * cos - a * sin) + 4];
+        const sign = across >= 0 && across < TURN.width && down >= 0 && down < TURN.height ? TURN.at[down * TURN.width + across] : CLEAR;
+        if (sign !== CLEAR) field.dot(middle + a, y + b, sign);
       }
     }
     for (const [a, b] of knobs) {
@@ -250,7 +258,6 @@ export class Transfusion {
       field.dot(middle + a - 1, y + b - 1, 13);
       field.rect(middle + a - 1, y + b + 1, 3, 1, 10);
     }
-    field.lay(TURN, middle - 3, y - 3);
   }
 }
 

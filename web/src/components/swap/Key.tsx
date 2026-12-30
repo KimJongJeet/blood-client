@@ -47,12 +47,12 @@ export function Choices({ name, bare = false, value, choices, say, onChange, oth
   return (
     <div role="group" aria-label={name} className="px-0.5">
       {!bare && <p className={`${WORDS} mb-2.5 text-[23px] text-white/85`}>{name}</p>}
-      <div className="flex gap-3">
+      <div className="grid grid-cols-4 gap-2 sm:flex sm:gap-3">
         {choices.map((one) => (
           <button key={one} type="button" aria-pressed={!text && one === value} onClick={() => (setText(""), onChange(one))} className={`${KEY} h-11 min-w-0 flex-1 text-[23px] tabular-nums ${!text && one === value ? LIT : "text-white/90 hover:text-white"}`}>{say(one)}</button>
         ))}
         {other && (
-          <label className={`${KEY} h-11 w-[86px] px-2 text-[23px] tabular-nums focus-within:[--edge:#ff8470] ${text ? LIT : ""}`}>
+          <label className={`${KEY} h-11 px-2 text-[23px] max-sm:col-span-4 sm:w-[86px] tabular-nums focus-within:[--edge:#ff8470] ${text ? LIT : ""}`}>
             <span className="sr-only">Another {name.toLowerCase()}, up to {say(other)}</span>
             <input value={text} onChange={(event) => type(event.target.value)} inputMode="decimal" autoComplete="off" placeholder="Other" className="w-full min-w-0 bg-transparent text-center outline-none placeholder:text-white/65" />
             {text && "%"}

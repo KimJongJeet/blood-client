@@ -1,12 +1,13 @@
 "use client";
 
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { CROSS } from "@/lib/glyphs";
 import { Pixels } from "../Pixels";
 import { WORDS } from "./Key";
 
 /** A hatch that comes down over the tanks, with what can be set behind it. Nothing else on the card moves for it. */
 export function Hatch({ name, open, onClose, children }: { name: string; open: boolean; onClose: () => void; children: React.ReactNode }) {
+  const calm = useReducedMotion();
   return (
     <AnimatePresence initial={false}>
       {open && (
@@ -16,7 +17,7 @@ export function Hatch({ name, open, onClose, children }: { name: string; open: b
           initial={{ clipPath: "inset(-4px -4px 100% -4px)" }}
           animate={{ clipPath: "inset(-4px -4px -4px -4px)" }}
           exit={{ clipPath: "inset(-4px -4px 100% -4px)" }}
-          transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+          transition={{ duration: calm ? 0 : 0.24, ease: [0.16, 1, 0.3, 1] }}
           onKeyDown={(event) => event.key === "Escape" && onClose()}
           className="pixel-box absolute inset-0 z-20 flex flex-col [--edge:#bf1c2b]"
         >
