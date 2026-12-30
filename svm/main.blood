@@ -25,6 +25,8 @@
 ///                                              (`replay.blood`). ACCOUNTS: where the accounts of one slot in the hole are served, BLOCKS: where
 ///                                              the blocks are, LAST: the last slot, otherwise all up to now, or `stay`: goes on until it is
 ///                                              asked to stop
+///   svm graft LIVE DONOR OUT FROM              puts into the market file LIVE what DONOR knows better of the time from second FROM on, and writes OUT
+///                                              (`graft.blood`)
 namespace svm
 
 pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
@@ -69,6 +71,7 @@ pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
             replay(args, stop)
             return
         }
+        if args.len() == 5 && args[0] == "graft" { graft(args); return }
         if args.len() >= 1 && args[0] == "trace" {
             let input: Vec<u8> = if args.len() >= 2 {
                 std.sys.Fs.read(args[1])?
@@ -94,7 +97,7 @@ pub fn main() needs { std.sys.Env, std.sys.Threads } fails { std.sys.IoError } {
             std.sys.Stdio.write_out(lthash_report(world, parent_hex, sig_count, blockhash_hex) ?? "not a seed\n")?
             return
         }
-        if args.len() < 3 { std.sys.Stdio.write_out("svm compare | price | without | bench | shake WORLD TRACE | lthash WORLD | blake3 FILE | trace [FILE] | replay IN OUT ACCOUNTS BLOCKS [LAST | stay]\n")?; return }
+        if args.len() < 3 { std.sys.Stdio.write_out("svm compare | price | without | bench | shake WORLD TRACE | lthash WORLD | blake3 FILE | trace [FILE] | replay IN OUT ACCOUNTS BLOCKS [LAST | stay] | graft LIVE DONOR OUT FROM\n")?; return }
         let world = std.sys.Fs.read(args[1])?
         let trace = std.sys.Fs.read(args[2])?
         let text = if args[0] == "compare" {
