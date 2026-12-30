@@ -2,8 +2,8 @@ import { ask, Said, Unsaid } from "./ask.ts";
 import { trade } from "./curve.ts";
 import { fillLaunchCurve, LAUNCH_CURVE_NAME, type LaunchCurve, launchCurveFee } from "./launch-curves.ts";
 import { buy, feeOf, type PumpCoin, sell } from "./pump.ts";
-import { type PoolSide, type PoolView, SOL_MINT, type Token, toNumber, USDC_MINT } from "./token.ts";
-import { EXCHANGE, fillAt, spotOf, takeOf, type Venue } from "./venue.ts";
+import { type PoolSide, type PoolView, percent, SOL_MINT, type Token, toNumber, USDC_MINT } from "./token.ts";
+import { EXCHANGE, fillAt, takeOf, type Venue } from "./venue.ts";
 
 // What a swap would bring: from the pools of this AMM, on pump.fun, where a coin has a curve first and a pool later, and
 // from the pools of Raydium and Meteora. The best one wins.
@@ -34,6 +34,15 @@ export interface Quote {
   launchCurve?: { curve: LaunchCurve; buys: boolean } | null;
   /** Set when a swap routes through an intermediate token (e.g. SOL -> USDC -> Token). */
   hop?: { bridge: Token; first: Quote; second: Quote } | null;
+}
+
+/**
+ * What a swap costs, in words. The site takes nothing of it, and beside that stands what the pools on the way take, as soon as
+ * it is known. A quarter of what a pool of our own AMM takes is ours: there only the pool's fee is said.
+ */
+export function feeWords({ fee, pool, hop }: { fee: number | null } & Partial<Pick<Quote, "pool" | "hop">>): string {
+  const theirs = fee === null ? [] : [`pool fee ${percent(fee)}`];
+  return (pool ?? hop?.first.pool ?? hop?.second.pool ? theirs : ["0% Blood fee", ...theirs]).join(" · ");
 }
 
 export const BRIDGE_SOL: Token = { mint: SOL_MINT, symbol: "SOL", name: "Solana", image: null, decimals: 9, newer: false, price: null };
@@ -284,22 +293,15 @@ async function nameOf(mint: string): Promise<string> {
 }
 
 /** Why there is no price, in a sentence. `sold` and `bought` are what pump.fun has on the two sides. */
-async function refusal(from: Token, to: Token, amount: bigint, sold: PumpCoin | null, bought: PumpCoin | null, { venues, against }: Elsewhere): Promise<string> {
+async function refusal(from: Token, to: Token, sold: PumpCoin | null, bought: PumpCoin | null, { venues, against }: Elsewhere): Promise<string> {
   const buys = bought !== null && (bought.quote.mint === from.mint || sold?.quote.mint !== to.mint);
   const [coin, token, other] = buys ? [bought, to, from] : [sold, from, to];
-  if (venues.length) {
-    const worth = Math.max(...venues.map((at) => Number(amount) * spotOf(at, at.a.mint === from.mint)));
-    return worth < 10 ? "The amount is too small." : `There is not enough ${to.symbol} here for that many ${from.symbol}.`;
-  }
+  const scarce = `There is not enough ${to.symbol} here for that many ${from.symbol}.`;
+  if (venues.length) return scarce;
   if (against && (!coin || coin.at === "away")) return MONEY.includes(from.mint) ? `${to.symbol} can only be bought with ${await nameOf(against)}.` : `${from.symbol} can only be sold for ${await nameOf(against)}.`;
   if (!coin || coin.at === "away") return `There is no pool for ${from.symbol} and ${to.symbol} here yet.`;
   if (coin.quote.mint !== other.mint) return `${token.symbol} can only be ${buys ? "bought with" : "sold for"} ${await nameOf(coin.quote.mint)}.`;
-  if (coin.at === "moving") return `The curve of ${token.symbol} is sold out, and its pool opens in a moment.`;
-  if (buys) return "The amount is too small.";
-  const { coins, quote, extra = "0" } = { extra: undefined, ...(coin.curve ?? coin.pool!) };
-  // A few units go to the fees alone. Whatever is worth more than that is refused because the money is not there.
-  const worth = (amount * (BigInt(quote) + BigInt(extra))) / (BigInt(coins) + amount);
-  return worth < 10n ? "The amount is too small." : `There is not enough ${other.symbol} here for that many ${token.symbol}.`;
+  return coin.at === "moving" ? `The curve of ${token.symbol} is sold out, and its pool opens in a moment.` : scarce;
 }
 
 /** Whoever has a price waits no longer than this for those who may have a better one. In a moment they are all asked again. */
@@ -334,6 +336,9 @@ const STANDS_MS = 60_000;
 export const afterMiss = (before: Asked, key: string, error: unknown): Asked =>
   before.quote && before.key === key && error instanceof Unsaid && Date.now() - before.at < STANDS_MS ? before : { key, quote: null, why: error instanceof Error ? error.message : null, at: Date.now() };
 
+/** So many times an amount is tried before it is anything but too small. A unit of a coin may be worth a billionth of a lamport. */
+const TIMES = [10n ** 3n, 10n ** 6n, 10n ** 9n, 10n ** 12n];
+
 /** Said when somebody who may have a price does not answer. The site's own routes say the same. */
 const SILENT = "There is no price right now. Try again.";
 
@@ -353,12 +358,14 @@ export async function quote(known: PoolView[] | null, from: Token, to: Token, am
     boughtCurve: null as LaunchCurve | null,
     venues: pairs.map((): Elsewhere | null => null),
   };
-  const best = (): Quote | null => {
+  const best = (units = amount): Quote | null => {
     const [direct, ...halves] = has.venues.map((one) => one?.venues);
-    const straight = quoteDirect({ ...has, pools, venues: direct }, from, to, amount, slippage);
-    const around = bridges.map((bridge, i) => quoteViaBridge({ ...has, pools, firstVenues: halves[2 * i], secondVenues: halves[2 * i + 1] }, from, bridge, to, amount, slippage));
+    const straight = quoteDirect({ ...has, pools, venues: direct }, from, to, units, slippage);
+    const around = bridges.map((bridge, i) => quoteViaBridge({ ...has, pools, firstVenues: halves[2 * i], secondVenues: halves[2 * i + 1] }, from, bridge, to, units, slippage));
     return around.reduce(better, straight);
   };
+  /** Nobody has a price for this amount, but there is one for more of the same. */
+  const isTooSmall = () => TIMES.some((times) => best(amount * times) !== null);
 
   const answers = await hear(
     [
@@ -366,7 +373,7 @@ export async function quote(known: PoolView[] | null, from: Token, to: Token, am
       pumpCoin(to.mint, signal).then((coin) => (has.bought = coin)),
       ...pairs.map(([one, other], i) => venuesOf(one.mint, other.mint, signal).then((some) => (has.venues[i] = some))),
     ],
-    () => best() !== null,
+    () => best() !== null || isTooSmall(),
   );
   signal.throwIfAborted();
   const price = best();
@@ -380,10 +387,12 @@ export async function quote(known: PoolView[] | null, from: Token, to: Token, am
   signal.throwIfAborted();
   const onCurve = has.soldCurve || has.boughtCurve ? best() : null;
   if (onCurve) return onCurve;
+  // Too small for one is too small for all of them, whoever did not answer.
+  if (isTooSmall()) throw new Said("The amount is too small.");
 
   // Whoever did not answer may well have had a price.
   for (const one of [...answers, ...curves]) if (one.status === "rejected") throw one.reason;
   const pair = [from.mint, to.mint];
   if (!known || pools.some(({ old, a, b }) => old && pair.includes(a.mint) && pair.includes(b.mint))) throw new Unsaid(SILENT);
-  throw new Said(await refusal(from, to, amount, has.sold, has.bought, has.venues[0]!));
+  throw new Said(await refusal(from, to, has.sold, has.bought, has.venues[0]!));
 }

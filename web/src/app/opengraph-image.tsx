@@ -239,7 +239,7 @@ export default function Image() {
                 color: "rgba(247, 244, 243, 0.76)",
               }}
             >
-              Bare-metal Solana client written in Blood · 0.01ms NVMe RPC · 0%-fee swaps
+              Bare-metal Solana client written in Blood · 0.01ms NVMe RPC · 0% Blood fee
             </div>
           </div>
 

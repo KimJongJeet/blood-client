@@ -8,7 +8,7 @@ import { readHoldings } from "@/lib/holdings";
 import { formatTipSol, JITO_TIP_PRESETS, loadMevShieldConfig, solToTipLamports } from "@/lib/mev-shield";
 import { pictureOf } from "@/lib/picture";
 import { readPools } from "@/lib/pools";
-import { quote } from "@/lib/quote";
+import { feeWords, quote } from "@/lib/quote";
 import { createStore } from "@/lib/store";
 import { nice, SOL_MINT, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN } from "@/lib/tokens";
@@ -327,24 +327,25 @@ async function executeQuickBuy(line: Line) {
             stage.journey.signature,
             undefined,
             mev.enabled
-              ? `MEV Shield · ${formatTipSol(mev.tipSol)} SOL tip · 0% fee`
+              ? `${feeWords(best)} · ${formatTipSol(mev.tipSol)} SOL tip`
               : leaders > 0
-                ? `${best.way.join(" -> ")} · 0% fee`
+                ? `${feeWords(best)} · ${best.way.join(" -> ")}`
                 : undefined,
           );
         } else if (stage.at === "done") {
           setRowStatus(line.mint, "done", 3_000);
           const { leaders, ms, helped } = stage.journey;
           const secs = ms && ms > 0 ? (ms / 1000).toFixed(1) : null;
-          const landingDetail = mev.enabled
-            ? `${secs ? `Landed in ${secs}s via ` : "Landed via "}Jito MEV Shield · 0% fee`
+          const landing = mev.enabled
+            ? `${secs ? `landed in ${secs}s via ` : "landed via "}Jito MEV Shield`
             : secs && leaders > 0
-              ? `Landed in ${secs}s via ${leaders} leader${leaders === 1 ? "" : "s"} · 0% fee`
+              ? `landed in ${secs}s via ${leaders} leader${leaders === 1 ? "" : "s"}`
               : secs
-                ? `Landed in ${secs}s · 0% fee`
+                ? `landed in ${secs}s`
                 : leaders > 0
-                  ? `Landed via ${leaders} leader${leaders === 1 ? "" : "s"} · 0% fee`
-                  : `${formatQuickSol(solAmount)} SOL · ${helped ? "RPC assist · " : ""}0% fee`;
+                  ? `landed via ${leaders} leader${leaders === 1 ? "" : "s"}`
+                  : `${formatQuickSol(solAmount)} SOL${helped ? " · RPC assist" : ""}`;
+          const landingDetail = `${feeWords(best)} · ${landing}`;
           showNotice(
             line.mint,
             label,

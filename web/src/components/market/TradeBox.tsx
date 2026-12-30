@@ -10,7 +10,8 @@ import type { Market } from "@/lib/market";
 import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
 import { usePools } from "@/lib/pools";
 import type { WalletPosition } from "@/lib/position";
-import { afterMiss, type Asked, pumpCoin, quote, venuesOf } from "@/lib/quote";
+import { feeOf } from "@/lib/pump";
+import { afterMiss, type Asked, feeWords, pumpCoin, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits, USDC_MINT } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import {
@@ -183,12 +184,13 @@ function unitsForPercent(balance: bigint, pct: number): bigint {
   return (balance * BigInt(Math.round(pct * 100))) / 10_000n;
 }
 
-/** Resolves the native quote asset for a coin: SOL by default, USDC for SOL itself, or non-SOL quote if paired elsewhere. */
-async function payerOf(mint: string): Promise<Token> {
-  if (mint === SOL_MINT) return USDC_TOKEN;
-  const coin = await pumpCoin(mint).catch(() => null);
-  const other = coin && coin.at !== "away" ? coin.quote.mint : (await venuesOf(mint, SOL_MINT).catch(() => null))?.against;
-  return (other && other !== SOL_MINT && (await findToken(other))) || SOL_TOKEN;
+/** Resolves the native quote asset for a coin: SOL by default, USDC for SOL itself, or non-SOL quote if paired elsewhere. With it
+ *  comes what a swap on pump.fun costs, if the coin is one of theirs. */
+async function payerOf(mint: string): Promise<{ payer: Token; fee: number | null }> {
+  if (mint === SOL_MINT) return { payer: USDC_TOKEN, fee: null };
+  const coin = await pumpCoin(mint).then((one) => (one?.at === "away" ? null : one), () => null);
+  const other = coin ? coin.quote.mint : (await venuesOf(mint, SOL_MINT).catch(() => null))?.against;
+  return { payer: (other && other !== SOL_MINT && (await findToken(other))) || SOL_TOKEN, fee: coin && feeOf(coin) };
 }
 
 /** Blood-native coin-page execution module: Buy/Sell modes, one-click presets, live routing, and embedded position strip. */
@@ -225,6 +227,7 @@ export function TradeBox({
 
   const [side, setSide] = useState<"buy" | "sell">("buy");
   const [payer, setPayer] = useState<Token>(() => (token.mint === SOL_MINT ? USDC_TOKEN : SOL_TOKEN));
+  const [poolFee, setPoolFee] = useState<number | null>(null);
   const [text, setText] = useState("");
   const [slippage, setSlippage] = useState(SLIPPAGES[1]);
   const [openPanel, setOpenPanel] = useState<"slippage" | "fee" | "mev" | "route" | null>(null);
@@ -340,6 +343,7 @@ export function TradeBox({
     let cancelled = false;
     const fallback = token.mint === SOL_MINT ? USDC_TOKEN : SOL_TOKEN;
     setPayer(fallback);
+    setPoolFee(null);
     if (prevMint.current !== token.mint) {
       prevMint.current = token.mint;
       pendingOrder.current = null;
@@ -351,7 +355,9 @@ export function TradeBox({
     }
     if (token.mint !== SOL_MINT) {
       void payerOf(token.mint).then((resolved) => {
-        if (!cancelled) setPayer(resolved);
+        if (cancelled) return;
+        setPayer(resolved.payer);
+        setPoolFee(resolved.fee);
       });
     }
     return () => {
@@ -981,7 +987,7 @@ export function TradeBox({
                 <span className="block truncate text-white/45">Quoting {to.symbol}…</span>
               ) : (
                 <span className="block truncate text-white/55">
-                  {mev.config.enabled ? "0% fee · Jito private" : "0% fee · Direct QUIC"}
+                  {feeWords(asked.quote ?? { fee: poolFee })} · {mev.config.enabled ? "Jito private" : "Direct QUIC"}
                 </span>
               )}
             </div>
@@ -1104,7 +1110,7 @@ export function TradeBox({
                         MEV Shield (Jito)
                       </span>
                       <span className="block truncate text-[12px] leading-tight text-white/55">
-                        Private bundle · 0% fee
+                        Private bundle · tip only
                       </span>
                     </span>
                   </span>

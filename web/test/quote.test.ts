@@ -15,6 +15,7 @@ import {
   bridgesFor,
   combineHop,
   type Elsewhere,
+  feeWords,
   fromPump,
   fromVenues,
   priceIn,
@@ -198,6 +199,39 @@ test("says why there is no price", async () => {
   const curve = named("a curve", "NEW");
   answers[curve.mint] = await coinOf(curve.mint);
   await assert.rejects(swap(curve, SOL, 10n ** 16n), { message: "There is not enough SOL here for that many NEW." });
+});
+
+test("an amount that is too small is called so, whoever does not answer", async () => {
+  const silent = "There is no price right now. Try again.";
+  const coin = await coinOf(BLOOD.mint);
+  answers[BLOOD.mint] = coin;
+  elsewhere = [502, silent];
+  const small = { message: "The amount is too small." };
+  for (const pools of [[], null, [{ ...pool(SOL, 10n ** 9n, BLOOD, 10n ** 12n), old: true }]]) {
+    await assert.rejects(swap(SOL, BLOOD, 1n, pools), small);
+    await assert.rejects(swap(BLOOD, SOL, 1n, pools), small);
+  }
+  // More than there is stays as unknown as it was: those who are silent may have it.
+  await assert.rejects(swap(BLOOD, SOL, 10n ** 30n), { message: silent });
+  // On the way over USDC as well. Nobody is told to pay with something else because of it.
+  elsewhere = { venues: [], against: USDC_MINT };
+  venuesByPair[pairKey(SOL, USDC)] = { venues: [realVenue("cpmm", SOL, 10n ** 13n, USDC, 10n ** 12n)], against: null };
+  venuesByPair[pairKey(USDC, TRUMP)] = { venues: [realVenue("damm", USDC, 10n ** 12n, TRUMP, 10n ** 11n)], against: null };
+  assert.ok((await swap(SOL, TRUMP, 10n ** 6n)).hop);
+  await assert.rejects(swap(SOL, TRUMP, 1n), small);
+});
+
+test("says what a swap costs: nothing to the site, and what the pools take beside it", async () => {
+  assert.equal(feeWords({ fee: null }), "0% Blood fee");
+  answers[BLOOD.mint] = await coinOf(BLOOD.mint);
+  assert.equal(feeWords(await swap(SOL, BLOOD, 10n ** 9n)), "0% Blood fee · pool fee 1.2%");
+  // A quarter of what a pool of our own AMM takes is ours, on the way over another token as well.
+  const own = await swap(SOL, STRANGE, 10n ** 6n, [pool(SOL, 10n ** 12n, STRANGE, 10n ** 12n)]);
+  assert.equal(feeWords(own), "pool fee 1%");
+  assert.equal(feeWords(combineHop(USDC, own, { ...own, pool: null })), "pool fee 1.99%");
+  // Nothing on the site promises a swap without any fee.
+  for (const file of ["components/Coin.tsx", "components/Scene.tsx", "components/market/TradeBox.tsx", "components/screener/QuickBuy.tsx", "app/opengraph-image.tsx"])
+    assert.doesNotMatch(readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"), /0%[ -](swap )?fee/, file);
 });
 
 test("a buy that is larger than the curve goes on in the pool behind it", async () => {

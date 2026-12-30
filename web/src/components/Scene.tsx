@@ -55,7 +55,7 @@ export function Scene() {
             <Pixels art={DROPS} className="h-[18px] w-7" /> Solana client written in Blood
           </p>
           <h1 ref={title} className="mt-3 whitespace-nowrap font-display text-[clamp(1.85rem,8.7vw,3.9rem)] leading-[1.1] tracking-[-0.041em] lg:text-[clamp(2.4rem,calc((100vw-665px)/9),3.9rem)]">Every block. Verified.</h1>
-          <p className="mt-3 max-w-[34rem] text-[clamp(1.05rem,1.4vw,1.19rem)] leading-[1.5] text-white/90">Bare-metal Blood node state: direct P2P block verification, 0.01 ms NVMe reads, Prophet QUIC writes, and 0%-fee swaps.</p>
+          <p className="mt-3 max-w-[34rem] text-[clamp(1.05rem,1.4vw,1.19rem)] leading-[1.5] text-white/90">Bare-metal Blood node state: direct P2P block verification, 0.01 ms NVMe reads, Prophet QUIC writes, and swaps at 0% Blood fee.</p>
           <div className="pair mt-5 sm:w-fit">
             <ButtonLink href="/rpc" look="bone" after={ArrowRight}>Open Blood RPC</ButtonLink>
             <ButtonLink href="/screener" look="quiet" after={ArrowRight}>Live Screener</ButtonLink>
@@ -64,7 +64,7 @@ export function Scene() {
             <span className="whitespace-nowrap">0.01 ms hot NVMe</span> ·{" "}
             <span className="whitespace-nowrap">Direct P2P verify (0 external RPC in node/)</span> ·{" "}
             <span className="whitespace-nowrap">Prophet QUIC writes</span> ·{" "}
-            <span className="whitespace-nowrap">0% swap fee</span>
+            <span className="whitespace-nowrap">0% Blood fee</span>
           </p>
           <div ref={gap} className="h-[190px] sm:h-[270px] lg:h-auto lg:min-h-[180px] lg:flex-1" />
         </div>

@@ -68,7 +68,7 @@ export function CoinBand() {
               See the blood bank <ArrowRight size={18} weight="bold" className="transition-transform group-hover:translate-x-1" />
             </Way>
           </p>
-          <ButtonLink href={`/screener/${coin.mint}`} after={ArrowRight} className="col-span-2 sm:w-fit lg:col-span-1 lg:col-start-4 lg:row-span-2 lg:row-start-1">Trade at 0% fee</ButtonLink>
+          <ButtonLink href={`/screener/${coin.mint}`} after={ArrowRight} className="col-span-2 sm:w-fit lg:col-span-1 lg:col-start-4 lg:row-span-2 lg:row-start-1">Trade at 0% Blood fee</ButtonLink>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-x-4 border-t border-white/10 bg-white/[0.045] px-5 sm:px-10">
           <Address mint={coin.mint} whole className="py-2" />
