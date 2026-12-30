@@ -5,6 +5,8 @@
 //! `accountSubscribe`, `logsSubscribe`, `programSubscribe`) with strict
 //! non-blocking backpressure (`try_send` only; slow clients never stall fast ones).
 
+mod lowest_fees;
+
 use crate::db::StateDb;
 use crate::solana::{count_bincode_entries_and_txs, parse_transaction_with_lookup};
 use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta, SpecTxOutcome};
@@ -13,6 +15,7 @@ use crate::types::{
 };
 use arc_swap::ArcSwapOption;
 use base64::Engine as _;
+use lowest_fees::LowestFees;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -521,6 +524,7 @@ impl FeeOracleInner {
 /// Serves lock-free global snapshots via `ArcSwapOption` alongside a 150-slot rolling window
 /// and a bounded 4,096-account per-key fee ring.
 pub struct FeeOracle {
+    pub lowest: LowestFees,
     global_snapshot: ArcSwapOption<FeeOracleSnapshot>,
     inner: parking_lot::RwLock<FeeOracleInner>,
 }
@@ -618,6 +622,7 @@ fn compute_snapshot_from_ring(slots: &VecDeque<OracleSlotRecord>) -> Option<FeeO
 impl FeeOracle {
     pub fn new() -> Self {
         Self {
+            lowest: LowestFees::default(),
             global_snapshot: ArcSwapOption::empty(),
             inner: parking_lot::RwLock::new(FeeOracleInner::default()),
         }
@@ -627,6 +632,7 @@ impl FeeOracle {
     /// updating both the 150-slot global ring (publishing a lock-free `ArcSwap` snapshot) and the
     /// bounded 4,096-account per-key ring.
     pub fn record_block(&self, slot: u64, fees: &[(u64, Vec<[u8; 32]>)]) {
+        self.lowest.record_block(slot, fees);
         let mut paid_global: Vec<u64> = Vec::with_capacity(fees.len());
         let mut per_account: HashMap<[u8; 32], Vec<u64>> = HashMap::new();
         let mut tx_seen_keys: HashSet<[u8; 32]> = HashSet::new();

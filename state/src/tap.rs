@@ -7,7 +7,7 @@ use crate::events::{
 use crate::jito::is_jito_tip_account;
 use crate::proof::{FecSetProof, StoredBlockProof};
 use crate::solana::{
-    parse_transaction_with_lookup, try_compute_fast_path_with_lookup, ParsedTx,
+    parse_transaction_with_lookup, try_compute_fast_path_with_lookup, ParsedTx, MAX_COMPUTE_UNITS,
 };
 use crate::types::{
     decode_pubkey, encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx,
@@ -492,8 +492,15 @@ fn is_fast_path_candidate_tx(parsed: &ParsedTx) -> bool {
 }
 
 /// Extracts the effective `ComputeBudget::SetComputeUnitPrice` (micro-lamports per CU) from `parsed`.
+///
+/// The newest kind of transaction (v1) says instead how many lamports it pays for all of its compute units.
 #[inline]
 fn extract_cu_price(parsed: &ParsedTx) -> u64 {
+    if parsed.tx_version == Some(1) {
+        let units = u128::from(parsed.compute_unit_limit.unwrap_or(0)).min(MAX_COMPUTE_UNITS.into());
+        let price = (u128::from(parsed.priority_fee_lamports) * 1_000_000).checked_div(units);
+        return price.unwrap_or(0).try_into().unwrap_or(u64::MAX);
+    }
     let mut cu_price: u64 = 0;
     for ix in &parsed.instructions {
         let pidx = ix.program_id_index as usize;
@@ -799,10 +806,7 @@ fn prepare_and_persist_block(
         let mut fee_samples: Vec<(u64, Vec<[u8; 32]>)> = Vec::with_capacity(non_vote_parsed.len());
         let mut tip_samples: Vec<u64> = Vec::new();
         for parsed in &non_vote_parsed {
-            let cu_price = extract_cu_price(parsed);
-            if cu_price > 0 {
-                fee_samples.push((cu_price, parsed.writable.clone()));
-            }
+            fee_samples.push((extract_cu_price(parsed), parsed.writable.clone()));
             // Extract on-chain Jito/BAM System Transfer tips (opcode 2u32 LE + lamports u64 LE).
             for ix in &parsed.instructions {
                 let pidx = ix.program_id_index as usize;
@@ -2508,6 +2512,49 @@ mod tests {
         assert_eq!(alice_snap.samples, 2);
         assert_eq!(alice_snap.p50, 25_000);
         assert_eq!(alice_snap.p99, 150_000);
+    }
+
+    /// A transaction of the newest kind (v1): `payer` sends lamports to `dest`, and pays `tip` lamports for up to
+    /// `units` compute units.
+    fn build_v1_tx(sig_byte: u8, payer: [u8; 32], dest: [u8; 32], tip: u64, units: u32) -> Vec<u8> {
+        let mut raw = vec![0x81, 1, 0, 1, 0b111, 0, 0, 0];
+        raw.extend([0xEE; 32]);
+        raw.extend([1, 3]);
+        [payer, dest, SYSTEM_PROGRAM_ID].iter().for_each(|key| raw.extend(key));
+        raw.extend(tip.to_le_bytes());
+        raw.extend(units.to_le_bytes());
+        raw.extend([2, 2, 12, 0, 0, 1]);
+        raw.extend(2u32.to_le_bytes());
+        raw.extend(100_000u64.to_le_bytes());
+        raw.extend([sig_byte; 64]);
+        raw
+    }
+
+    #[test]
+    fn the_newest_kind_of_transaction_counts_for_the_fee_oracle() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 8).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let (alice, bob) = ([0x11; 32], [0x22; 32]);
+        let raw_txs = vec![
+            build_v1_tx(1, alice, bob, 10_000, 200_000),
+            build_tx_with_cu_price(2, bob, alice, 90_000),
+            // More units than a transaction may use, and none at all.
+            build_v1_tx(3, alice, bob, 1_400, 5_000_000),
+            build_v1_tx(4, alice, bob, 5_000, 0),
+        ];
+        let block = BtapBlock {
+            slot: 888,
+            parent_slot: 887,
+            block_time: 1_750_000_888,
+            blockhash: [0xAB; 32],
+            tx_count: raw_txs.len() as u32,
+            raw_txs,
+        };
+        process_block(&db, block, false, Some(Arc::clone(&hub))).unwrap();
+        let snap = hub.fee_oracle().snapshot(None).unwrap();
+        assert_eq!((snap.samples, snap.p25, snap.p50, snap.p99), (3, 1_000, 50_000, 90_000));
+        assert_eq!(hub.fee_oracle().lowest.for_accounts(&[]), [(888, 0)]);
     }
 
     #[test]

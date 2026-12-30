@@ -7,6 +7,7 @@
 
 mod blocks;
 mod chain;
+mod fees;
 mod instructions;
 mod refusal;
 mod signatures;
@@ -2737,9 +2738,7 @@ impl RpcEngine {
             "getBlocks" => self.rpc_get_blocks(id, &params).await,
             "getFirstAvailableBlock" => self.rpc_get_first_available_block(id, &params),
             "getPriorityFeeEstimate" => self.rpc_get_priority_fee_estimate(id, &params).await,
-            "getRecentPrioritizationFees" => {
-                self.rpc_get_recent_prioritization_fees(id, &params).await
-            }
+            "getRecentPrioritizationFees" => self.rpc_get_recent_prioritization_fees(id, &params),
             "blood_getPriorityFees" => self.rpc_blood_get_priority_fees(id, &params).await,
             "sendTransaction" => self.rpc_send_transaction(id, &params).await,
             "simulateTransaction" => self.rpc_simulate_transaction(id, &params).await,
@@ -3738,78 +3737,6 @@ impl RpcEngine {
     // -----------------------------------------------------------------------
     // Additional Standard Solana JSON-RPC Methods (Full Ecosystem Compatibility)
     // -----------------------------------------------------------------------
-
-    async fn rpc_get_fee_for_message(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(msg_b64) = param_arr_get(params, 0).and_then(Value::as_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "params[0] must be a base64-encoded Solana message",
-                "blood-state",
-            );
-        };
-        if let Err(msg) = validate_optional_config_arg(params, 1) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 1)) {
-            Ok(c) => c,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-
-        let raw = match base64::engine::general_purpose::STANDARD.decode(msg_b64.trim()) {
-            Ok(b) if !b.is_empty() => b,
-            _ => {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Invalid base64 message payload",
-                    "blood-state",
-                );
-            }
-        };
-
-        let num_required_signatures = if (raw[0] & 0x80) != 0 {
-            if raw.len() < 4 {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Truncated versioned Solana message",
-                    "blood-state",
-                );
-            }
-            raw[1] as u64
-        } else {
-            if raw.len() < 3 {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Truncated legacy Solana message",
-                    "blood-state",
-                );
-            }
-            raw[0] as u64
-        };
-
-        let tip = self.current_slot().await.max(self.head_slot_local());
-        let ctx_slot = if commitment == CommitmentLevel::Finalized {
-            self.resolve_finalized_slot(tip).await
-        } else {
-            tip
-        };
-        let fee = num_required_signatures.saturating_mul(DEFAULT_LAMPORTS_PER_SIGNATURE);
-
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": ctx_slot,
-                },
-                "value": fee,
-            }),
-            "blood-state",
-        )
-    }
 
     fn rpc_get_epoch_schedule(&self, id: Value, params: &Value) -> DispatchOutcome {
         if let Some(arr) = params.as_array() {
@@ -5057,67 +4984,6 @@ impl RpcEngine {
             }
         }
         ok_outcome(id, formatted, source)
-    }
-
-    async fn rpc_get_recent_prioritization_fees(
-        &self,
-        id: Value,
-        params: &Value,
-    ) -> DispatchOutcome {
-        let mut account: Option<String> = None;
-        if let Some(first) = param_arr_get(params, 0).filter(|v| !v.is_null()) {
-            let Some(keys) = first.as_array() else {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "params[0] must be an array of up to 128 Solana addresses",
-                    "blood-svm",
-                );
-            };
-            if keys.len() > MAX_FEE_ACCOUNTS {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "params[0] must be an array of up to 128 Solana addresses",
-                    "blood-svm",
-                );
-            }
-            for key in keys {
-                let Some(s) = key.as_str().filter(|s| decode_pubkey(s).is_some()) else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Invalid address in account list",
-                        "blood-svm",
-                    );
-                };
-                if account.is_none() {
-                    account = Some(s.to_string());
-                }
-            }
-        }
-
-        let Some(fees) = self.fetch_normalized_fees(account.as_deref()).await else {
-            return err_outcome(
-                id,
-                ERR_SERVER_ERROR,
-                "Blood SVM priority fee oracle unavailable",
-                "blood-svm",
-            );
-        };
-
-        let source = fees.source;
-        let rows: Vec<Value> = fees
-            .recent
-            .iter()
-            .map(|r| {
-                json!({
-                    "slot": r.slot,
-                    "prioritizationFee": r.p50,
-                })
-            })
-            .collect();
-        ok_outcome(id, Value::Array(rows), source)
     }
 
     async fn rpc_blood_get_priority_fees(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -10901,12 +10767,6 @@ mod tests {
             {
                 "jsonrpc": "2.0",
                 "id": 3,
-                "method": "getRecentPrioritizationFees",
-                "params": []
-            },
-            {
-                "jsonrpc": "2.0",
-                "id": 4,
                 "method": "blood_getPriorityFees",
                 "params": []
             }
@@ -10920,9 +10780,7 @@ mod tests {
         assert_eq!(body[0]["result"]["priorityFeeLevels"]["medium"], 25_000u64);
         assert_eq!(body[0]["result"]["source"], "blood-svm");
         assert_eq!(body[1]["result"]["priorityFeeEstimate"], 50_000u64);
-        assert_eq!(body[2]["result"].as_array().unwrap().len(), 2);
-        assert_eq!(body[2]["result"][0]["prioritizationFee"], 20_000u64);
-        assert_eq!(body[3]["result"]["tiers"]["fast"]["microLamportsPerCu"], 80_000u64);
+        assert_eq!(body[2]["result"]["tiers"]["fast"]["microLamportsPerCu"], 80_000u64);
     }
 
     #[tokio::test]
@@ -13016,13 +12874,10 @@ mod tests {
         );
         let headers = HeaderMap::new();
 
-        // Minimal legacy message with 2 required signatures -> fee = 10_000 lamports.
-        let msg_b64 = base64::engine::general_purpose::STANDARD.encode([2u8, 0, 1, 0]);
         let stake_b58 = encode_pubkey(&stake_acct_pk);
 
         let batch = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 1, "method": "getTransactionCount" },
-            { "jsonrpc": "2.0", "id": 2, "method": "getFeeForMessage", "params": [msg_b64] },
             { "jsonrpc": "2.0", "id": 3, "method": "getEpochSchedule" },
             { "jsonrpc": "2.0", "id": 4, "method": "getInflationGovernor" },
             { "jsonrpc": "2.0", "id": 5, "method": "getInflationRate" },
@@ -13044,7 +12899,7 @@ mod tests {
         let (_, _, res) =
             read_response_json(engine.handle_post(&headers, Bytes::from(batch)).await).await;
 
-        for idx in 0..18 {
+        for idx in 0..17 {
             assert!(
                 res[idx].get("error").is_none(),
                 "method #{idx} returned error: {}",
@@ -13053,30 +12908,29 @@ mod tests {
         }
 
         assert_eq!(res[0]["result"], 9_000_040u64);
-        assert_eq!(res[1]["result"]["value"], 10_000u64);
-        assert_eq!(res[2]["result"]["slotsPerEpoch"], 432_000u64);
-        assert_eq!(res[3]["result"]["initial"], 0.08);
-        assert_eq!(res[4]["result"]["epoch"], epoch);
-        assert!(res[5]["result"]["value"]["total"].as_u64().unwrap() > 0);
-        assert_eq!(res[6]["result"]["value"], STAKE_MINIMUM_DELEGATION_LAMPORTS);
-        assert_eq!(res[7]["result"]["state"], "active");
-        assert_eq!(res[7]["result"]["active"], 50_000_000_000u64);
-        let nodes = res[8]["result"].as_array().unwrap();
+        assert_eq!(res[1]["result"]["slotsPerEpoch"], 432_000u64);
+        assert_eq!(res[2]["result"]["initial"], 0.08);
+        assert_eq!(res[3]["result"]["epoch"], epoch);
+        assert!(res[4]["result"]["value"]["total"].as_u64().unwrap() > 0);
+        assert_eq!(res[5]["result"]["value"], STAKE_MINIMUM_DELEGATION_LAMPORTS);
+        assert_eq!(res[6]["result"]["state"], "active");
+        assert_eq!(res[6]["result"]["active"], 50_000_000_000u64);
+        let nodes = res[7]["result"].as_array().unwrap();
         assert!(nodes.iter().any(|n| n["pubkey"] == peer_pk));
         assert!(nodes.iter().any(|n| n["pubkey"] == node_me));
         // The five blocks do not fill a whole minute.
-        assert_eq!(res[9]["result"], json!([]));
+        assert_eq!(res[8]["result"], json!([]));
+        assert_eq!(res[9]["result"], first_slot + 4);
         assert_eq!(res[10]["result"], first_slot + 4);
-        assert_eq!(res[11]["result"], first_slot + 4);
-        assert_eq!(res[12]["result"]["totalStake"], 100_000_000_000u64);
-        assert_eq!(res[13]["result"]["value"]["byIdentity"][&node_me], json!([5, 5]));
+        assert_eq!(res[11]["result"]["totalStake"], 100_000_000_000u64);
+        assert_eq!(res[12]["result"]["value"]["byIdentity"][&node_me], json!([5, 5]));
         assert_eq!(
-            res[14]["result"],
+            res[13]["result"],
             json!([first_slot, first_slot + 1, first_slot + 2])
         );
-        assert_eq!(res[15]["result"]["identity"], node_me);
-        assert_eq!(res[16]["result"], first_slot);
-        assert_eq!(res[17]["result"]["full"], first_slot + 4);
+        assert_eq!(res[14]["result"]["identity"], node_me);
+        assert_eq!(res[15]["result"], first_slot);
+        assert_eq!(res[16]["result"]["full"], first_slot + 4);
 
         srv.abort();
     }

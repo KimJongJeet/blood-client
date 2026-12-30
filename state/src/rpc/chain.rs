@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A transaction may land in so many blocks after the block of its blockhash.
-const BLOCKHASH_LIFE: u64 = 150;
+pub(super) const BLOCKHASH_LIFE: u64 = 150;
 
 /// A blockhash further behind than this is not handed out. Too little of its life would be left.
 const BLOCKHASH_MAX_LAG: u64 = 64;
@@ -121,6 +121,11 @@ pub(super) fn asks_for_newest(params_raw: Option<&str>) -> bool {
         Err(_) => return false,
     };
     matches!(commitment, None | Some("processed" | "confirmed"))
+}
+
+pub(super) fn blockhash_unknown() -> Refusal {
+    let message = "Blockhash validity is not known, some of the last blocks were not recorded";
+    Refusal::new(ERR_SERVER_ERROR, message)
 }
 
 fn min_context_slot(config: Option<&Value>) -> Result<Option<u64>, &'static str> {
@@ -293,7 +298,7 @@ impl RpcEngine {
         params: &Value,
     ) -> DispatchOutcome {
         let hash = param_arr_get(params, 0).and_then(Value::as_str);
-        let Some((text, hash)) = hash.and_then(|text| Some((text, decode_pubkey(text)?))) else {
+        let Some(hash) = hash.and_then(decode_pubkey) else {
             return err_outcome(
                 id,
                 ERR_INVALID_PARAMS,
@@ -305,28 +310,9 @@ impl RpcEngine {
             Ok(at) => at,
             Err(refusal) => return refusal.outcome(id),
         };
-        let age = match self.db.blockhash_age(&hash, at.slot, BLOCKHASH_LIFE) {
-            Ok(age) => age,
-            Err(err) => {
-                let message = format!("state db error: {err}");
-                return err_outcome(id, ERR_INTERNAL_ERROR, &message, "blood-state");
-            }
-        };
-        let (valid, source) = match age {
-            BlockhashAge::Blocks(_) => (Some(true), "blood-state"),
-            // The node may be a block ahead of the recorded ones, or know those that were missed.
-            _ => {
-                let raw = self
-                    .fetch_node_json(&format!("/blockhash/{text}"), true)
-                    .await;
-                let known = raw.and_then(|raw| raw.get("valid").and_then(Value::as_bool));
-                match (known, age) {
-                    (Some(true), _) => (Some(true), "blood-node"),
-                    (_, BlockhashAge::Older) => (Some(false), "blood-state"),
-                    // A wallet signs again when it hears that a blockhash ran out, so this is not guessed.
-                    _ => (None, "blood-node"),
-                }
-            }
+        let (valid, source) = match self.knows_blockhash(&hash, at.slot, BLOCKHASH_LIFE).await {
+            Ok(known) => known,
+            Err(refusal) => return refusal.outcome(id),
         };
         match valid {
             Some(valid) => ok_outcome(
@@ -340,13 +326,32 @@ impl RpcEngine {
                 }),
                 source,
             ),
-            None => err_outcome(
-                id,
-                ERR_SERVER_ERROR,
-                "Blockhash validity is not known, some of the last blocks were not recorded",
-                source,
-            ),
+            None => blockhash_unknown().outcome(id),
         }
+    }
+
+    /// Whether the blockhash is the one of the newest block at `slot` or of one of the `max` blocks before it, and
+    /// who says so.
+    pub(super) async fn knows_blockhash(
+        &self,
+        hash: &[u8; 32],
+        slot: u64,
+        max: u64,
+    ) -> Result<(Option<bool>, &'static str), Refusal> {
+        let age = self.db.blockhash_age(hash, slot, max)?;
+        if let BlockhashAge::Blocks(_) = age {
+            return Ok((Some(true), "blood-state"));
+        }
+        // The node may be a block ahead of the recorded ones, or know those that were missed.
+        let path = format!("/blockhash/{}", encode_pubkey(hash));
+        let known = self.fetch_node_json(&path, true).await;
+        let known = known.and_then(|known| known.get("valid").and_then(Value::as_bool));
+        Ok(match (known, age) {
+            (Some(true), _) => (Some(true), "blood-node"),
+            (_, BlockhashAge::Older) => (Some(false), "blood-state"),
+            // A wallet signs again when it hears that a blockhash ran out, so this is not guessed.
+            _ => (None, "blood-node"),
+        })
     }
 }
 

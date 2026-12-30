@@ -1,9 +1,10 @@
 //! Why a call is not answered, in the numbers and words of Solana, and how parameters are read.
 
+use super::exact::NotExact;
 use super::{
     err_outcome, err_outcome_with_data, ok_outcome, param_arr_get, parse_commitment_from_value,
-    validate_optional_config_arg, CommitmentLevel, DispatchOutcome, RpcEngine, ERR_INTERNAL_ERROR,
-    ERR_INVALID_PARAMS,
+    validate_optional_config_arg, CommitmentLevel, DispatchOutcome, RpcEngine, ERR_ACCOUNT_STALE,
+    ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS,
 };
 use crate::db::StateDb;
 use serde_json::{json, Value};
@@ -47,6 +48,15 @@ impl Refusal {
                 err_outcome_with_data(id, self.code, &self.message, data, "blood-state")
             }
             None => err_outcome(id, self.code, &self.message, "blood-state"),
+        }
+    }
+}
+
+impl From<NotExact> for Refusal {
+    fn from(why: NotExact) -> Self {
+        match why.data() {
+            Some(data) => Self::new(ERR_ACCOUNT_STALE, why.message()).with(data),
+            None => Self::new(ERR_INTERNAL_ERROR, why.message()),
         }
     }
 }
