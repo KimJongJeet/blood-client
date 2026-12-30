@@ -14,8 +14,9 @@ priv const SAID_MIN: u64 = 9
 priv const SAID_MAX: u64 = 64_000_000
 
 pub struct Pipe {
-    /// Whether somebody is at the other end.
+    /// Whether somebody is at the other end, and how many have been there so far.
     open: bool
+    line: u64
     /// What has not left yet, the oldest first. `sent` bytes of the first one have.
     queue: Vec<std.bytes.Bytes>
     waiting: u64
@@ -29,12 +30,13 @@ pub struct Pipe {
     dropped: u64
 }
 
-pub fn Pipe.new() -> Pipe { Pipe { open: false, queue: [], waiting: 0, sent: 0, held: .None, asked: 0, told: 0, dropped: 0 } }
+pub fn Pipe.new() -> Pipe { Pipe { open: false, line: 0, queue: [], waiting: 0, sent: 0, held: .None, asked: 0, told: 0, dropped: 0 } }
 
 /// Somebody new is at the other end.
 pub fn Pipe.start(mut n: Pipe) {
     n.stop()
     n.open = true
+    n.line += 1
     n.push(std.bytes.Bytes.from_vec(b"HTTP/1.1 200 OK\r\n\r\n".to_vec()))
 }
 
@@ -50,6 +52,9 @@ priv fn Pipe.push(mut n: Pipe, move what: std.bytes.Bytes) {
     n.waiting += what.len()
     n.queue.push(move what)
 }
+
+/// Whether the block of this slot still waits for the network to build on it.
+pub fn Pipe.holds(n: Pipe, slot: u64) -> bool { n.held is .Some((was, _)) && was == slot }
 
 /// Whether the program is too far behind.
 pub fn Pipe.is_full(n: Pipe) -> bool { n.waiting > WAITING_MAX }

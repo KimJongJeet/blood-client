@@ -1,0 +1,381 @@
+/// How the transactions ended that somebody waits for.
+///
+/// This node reads blocks and runs nothing. All it sees is that a transaction stands in one, and about every third of those has failed
+/// there. The program at the other end of the pipe runs them. So we ask it what it has written down of the block, and nobody hears a word
+/// before it has told us: silence means "not yet", but a wrong word is believed.
+///
+/// Its word does not always count. It begins with a snapshot of the chain, and of what it runs right behind that one a little goes wrong
+/// without anybody noticing. A second run of its own, from a newer snapshot, puts that right. So we follow what it says of itself, and take
+/// its word only for blocks that came after the first such run.
+///
+/// Like the courier it touches no socket and no clock.
+namespace bloodclient
+
+/// So many transactions in blocks we remember. When there is no room, the oldest eighth goes.
+priv const LANDED_MAX: u64 = 4096
+
+/// So long we try to find out how one ended. If we have not by then, nobody knows.
+priv const FIND_OUT_NS: u64 = 45_000_000_000
+
+/// The pause before we ask about the same block again: this at least, and later an eighth of the time that has gone by.
+priv const ONCE_MORE_NS: u64 = 20_000_000
+
+/// So often we look at what the program says of itself.
+priv const LOOK_NS: u64 = 10_000_000_000
+
+/// The program writes nothing down unless somebody asks, and stops ten minutes after the last question.
+priv const WAKE_NS: u64 = 300_000_000_000
+
+/// What we know of how a transaction ended. `err` is written the way Solana does it, as JSON: `null` if the transaction went through.
+pub enum Outcome {
+    Open,
+    /// The program has said it. Whether its word counts we hear next.
+    Heard { err: Vec<u8> },
+    Told { err: Vec<u8> },
+    /// Nobody knows, and nobody is going to.
+    Unknown,
+}
+
+/// A transaction that we have read in the block of this slot, with this hash. `asked_ns` is when somebody first wanted to know how it
+/// ended, 0 if nobody has.
+priv struct Landed { slot: u64, hash: [u8; 32], seal: [u8; 64], asked_ns: u64, outcome: Outcome }
+
+/// Something that somebody waits for.
+pub struct News { slot: u64, seal: [u8; 64], err: Vec<u8> }
+
+/// What we ask the program.
+@derive(Copy)
+priv enum Question {
+    /// How the transactions in the block of this slot ended. Somebody has wanted to know since then.
+    Block { slot: u64, since_ns: u64 },
+    /// How it is doing itself.
+    Itself,
+    /// Nothing: it only has to know that somebody is there.
+    Wake,
+}
+
+/// What the program says of itself: the snapshot it has begun with, how many second runs there were, and from which snapshot to which block
+/// the last one went.
+@derive(Copy)
+priv struct Footing { base: u64, runs: u64, from: u64, to: u64 }
+
+/// A transaction on the program's page: where its signature stands, whether it failed, and where it says why.
+@derive(Copy)
+priv struct Ran { seal: u64, failed: bool, from: u64, to: u64 }
+
+/// A block on the program's page. From the slot `wrong_from` on its second run came to something else, unless that is 0.
+priv struct Report { wrong_from: u64, slot: u64, hash: [u8; 32], ran: Vec<Ran> }
+
+pub struct Endings {
+    /// What became known and has not been passed on yet.
+    news: Vec<News>
+    /// How often we found out how one ended that somebody asked for, and how often we did not.
+    told: u64
+    unknown: u64
+    /// The first slot for whose block the program's word counts. 0: there is none yet.
+    firm: u64
+    priv landed: Vec<Landed>
+    /// The question that is on its way, its number, and when we put it. There is never more than one.
+    priv question: Option<Question>
+    priv number: u64
+    priv put_ns: u64
+    /// Whether an answer waits for what the program says of itself.
+    priv heard: bool
+    /// The line to the program, the snapshot it has begun with, and how many second runs there were when we first heard of that one.
+    priv line: u64
+    priv base: u64
+    priv runs: u64
+    priv next_ns: u64
+    priv look_ns: u64
+    priv wake_ns: u64
+}
+
+pub fn Endings.new() -> Endings {
+    Endings {
+        news: [], told: 0, unknown: 0, firm: 0, landed: [], question: .None, number: 0, put_ns: 0, heard: false
+        line: 0, base: 0, runs: 0, next_ns: std.u64.MAX, look_ns: 0, wake_ns: 0
+    }
+}
+
+/// We have read a transaction in the block of this slot. `asked_ns` is 0 unless somebody waits for it already.
+pub fn Endings.land(mut e: Endings, slot: u64, hash: [u8; 32], seal: [u8; 64], asked_ns: u64) {
+    if asked_ns > 0 { e.next_ns = 0 }
+    let i = e.landed.len()
+    while i > 0 && e.landed[i - 1].slot == slot {
+        i -= 1
+        if e.landed[i].seal != seal { continue }
+        if e.landed[i].asked_ns == 0 { e.landed[i].asked_ns = asked_ns }
+        return
+    }
+    if e.landed.len() >= LANDED_MAX { e.landed.drop_front(LANDED_MAX / 8) }
+    e.landed.push(Landed { slot, hash, seal, asked_ns, outcome: .Open })
+}
+
+/// The network went on without the block of this slot.
+pub fn Endings.forget(mut e: Endings, slot: u64) {
+    e.landed.retain { one => one.slot != slot }
+    e.news.retain { one => one.slot != slot }
+}
+
+/// Somebody wants to know how this one ended. Answers the slot of its block if we have read it in one, and how it ended if we know that.
+pub fn Endings.want(mut e: Endings, seal: [u8; 64], now: Now) -> Option<(u64, Option<Vec<u8>>)> {
+    let i = e.landed.len()
+    while i > 0 {
+        i -= 1
+        if e.landed[i].seal != seal { continue }
+        if e.landed[i].asked_ns == 0 {
+            e.landed[i].asked_ns = now.ns
+            e.next_ns = 0
+        }
+        let known: Option<Vec<u8>> = if e.landed[i].outcome is .Told { err } { .Some(err.clone()) } else { .None }
+        return .Some((e.landed[i].slot, move known))
+    }
+    .None
+}
+
+/// Puts the next question, if there is one and none is on its way. `keen`: a transaction may turn up soon that somebody waits for.
+pub fn Endings.ask(mut e: Endings, mut n: Pipe, keen: bool, now: Now) {
+    if n.line != e.line { e.begin_anew(n.line) }
+    if !n.open {
+        if now.ns >= e.next_ns { let _ = e.oldest(n, now) }
+        return
+    }
+    if e.question is .Some(_) && now.ns < e.put_ns + FIND_OUT_NS { return }
+    let next: Option<Question> = if e.heard || now.ns >= e.look_ns {
+        .Some(.Itself)
+    } else if keen && now.ns >= e.wake_ns {
+        .Some(.Wake)
+    } else if now.ns >= e.next_ns {
+        e.oldest(n, now)
+    } else {
+        .None
+    }
+    let .Some(what) = next else { return }
+    let path = match what {
+        .Block { slot, .. } => "/market/results/${std.num.max(slot, 1) - 1}",
+        .Itself => "/market/state",
+        // Nothing ever comes behind this slot.
+        .Wake => "/market/results/${std.u64.MAX}",
+    }
+    let .Some(number) = n.ask(std.bytes.of_str(path)) else { return }
+    e.question = .Some(what)
+    e.number = number
+    e.put_ns = now.ns
+    match what {
+        .Block { .. } => {},
+        .Itself => e.look_ns = now.ns + LOOK_NS,
+        .Wake => e.wake_ns = now.ns + WAKE_NS,
+    }
+}
+
+/// The program has said something. Answers whether it was for us.
+pub fn Endings.hear(mut e: Endings, said: Said, page: [u8], now: Now) -> bool {
+    let .Some(what) = e.question else { return false }
+    if said.number != e.number { return false }
+    e.question = .None
+    match what {
+        .Block { slot, since_ns } => e.hear_block(slot, since_ns, said.found, page, now),
+        .Itself => e.hear_itself(if said.found { read_footing(page) } else { .None }),
+        .Wake => {},
+    }
+    true
+}
+
+/// Somebody new is at the other end, or the same one once more. Whether its word counts has to show again.
+priv fn Endings.begin_anew(mut e: Endings, line: u64) {
+    e.line = line
+    e.question = .None
+    e.base = 0
+    e.firm = 0
+    e.next_ns = 0
+    e.look_ns = 0
+    e.wake_ns = 0
+    e.heard = false
+    for i in 0..e.landed.len() {
+        if e.landed[i].outcome is .Heard { .. } { e.give_up(i) }
+    }
+}
+
+/// The first block in which there is one that somebody waits for, if the program has that block. Whoever has waited too long gets no answer.
+priv fn Endings.oldest(mut e: Endings, n: Pipe, now: Now) -> Option<Question> {
+    let first: Option<(u64, u64)> = .None
+    let waits = false
+    for i in 0..e.landed.len() {
+        let since_ns = e.landed[i].asked_ns
+        if since_ns == 0 || !(e.landed[i].outcome is .Open) { continue }
+        if now.ns >= since_ns + FIND_OUT_NS { e.give_up(i); continue }
+        waits = true
+        let slot = e.landed[i].slot
+        if n.holds(slot) { continue }
+        if first is .Some((before, _)) && before <= slot { continue }
+        first = .Some((slot, since_ns))
+    }
+    e.next_ns = if waits { now.ns + ONCE_MORE_NS } else { std.u64.MAX }
+    let (slot, since_ns) = first?
+    .Some(.Block { slot, since_ns })
+}
+
+priv fn Endings.give_up(mut e: Endings, i: u64) {
+    e.landed[i].outcome = .Unknown
+    if e.landed[i].asked_ns > 0 { e.unknown += 1 }
+}
+
+/// The page about the first block that has run from this slot on. There is none as long as the program has not come so far.
+priv fn Endings.hear_block(mut e: Endings, slot: u64, since_ns: u64, found: bool, page: [u8], now: Now) {
+    if !found {
+        e.next_ns = now.ns + std.num.max(ONCE_MORE_NS, (std.num.max(now.ns, since_ns) - since_ns) / 8)
+        return
+    }
+    e.next_ns = 0
+    let report = read_report(page)
+    // If that is a later block, the program has written nothing down of those before it, and never will.
+    let last = if report is .Some(one) { one.slot } else { slot }
+    for i in 0..e.landed.len() {
+        if e.landed[i].slot < slot || e.landed[i].slot > last || !(e.landed[i].outcome is .Open) { continue }
+        let ending: Option<Vec<u8>> = if report is .Some(one) { ending_of(one, page, e.landed[i]) } else { .None }
+        match move ending {
+            .Some(err) => {
+                e.landed[i].outcome = .Heard { err: move err }
+                e.heard = true
+            },
+            .None => e.give_up(i),
+        }
+    }
+}
+
+/// Whether the program's word counts, and with that how those ended that we have heard of.
+priv fn Endings.hear_itself(mut e: Endings, footing: Option<Footing>) {
+    e.weigh(footing)
+    if !e.heard { return }
+    e.heard = false
+    for i in 0..e.landed.len() {
+        if !(e.landed[i].outcome is .Heard { .. }) { continue }
+        if e.firm == 0 || e.landed[i].slot < e.firm { e.give_up(i); continue }
+        let .Heard { err } = std.mem.replace(mut e.landed[i].outcome, .Unknown) else { continue }
+        if e.landed[i].asked_ns > 0 {
+            e.told += 1
+            e.news.push(News { slot: e.landed[i].slot, seal: e.landed[i].seal, err: err.clone() })
+        }
+        e.landed[i].outcome = .Told { err: move err }
+    }
+}
+
+/// We have to see that second run come in ourselves. The last one may be from before the program began anew.
+priv fn Endings.weigh(mut e: Endings, footing: Option<Footing>) {
+    let .Some(f) = footing else {
+        e.base = 0
+        e.firm = 0
+        return
+    }
+    if f.base != e.base {
+        e.base = f.base
+        e.runs = f.runs
+        e.firm = 0
+    } else if e.firm == 0 && f.runs > e.runs && f.from > f.base { e.firm = f.to + 1 }
+}
+
+/// Reads what the program says of itself. There is nothing to read while it does not follow the chain.
+priv fn read_footing(page: [u8]) -> Option<Footing> {
+    try {
+        let cur = std.json.Cursor.new(page)
+        if cur.field("fill")?.as_str()? != "run" { return .None }
+        let base = cur.field("base")?.as_u64()?
+        if base == 0 { return .None }
+        .Some(Footing { base, runs: cur.field("secondRuns")?.as_u64()?, from: cur.field("secondFrom")?.as_u64()?, to: cur.field("secondTo")?.as_u64()? })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Reads a page about a block, the way `svm/results.blood` writes it. It has to be right to its last byte.
+priv fn read_report(page: [u8]) -> Option<Report> {
+    let r = std.bytes.Reader.new(page)
+    r.skip(8)?
+    let wrong_from = r.u64_le()?
+    if !r.take(4)?.eq(b"BRES") { return .None }
+    // The second version has the accounts of a transaction in another order, and nothing else.
+    let version = r.u8()?
+    if version != 1 && version != 2 { return .None }
+    let slot = r.u64_le()?
+    r.skip(8)?
+    let hash = key_of(r.take(32)?)
+    r.skip(8)?
+    let ran: Vec<Ran> = []
+    for _ in 0..r.u32_le()? { ran.push(read_ran(mut r)?) }
+    if r.remaining() > 0 { return .None }
+    .Some(Report { wrong_from, slot, hash, ran: move ran })
+}
+
+/// Reads one transaction. All that we want of it stands at its beginning.
+priv fn read_ran(mut r: std.bytes.Reader) -> Option<Ran> {
+    let seal = r.pos()
+    r.skip(SIGNATURE)?
+    let how = r.u8()?
+    if how != 1 && how != 2 { return .None }
+    r.skip(1)?
+    let size = r.u16_le()?.to_u64()
+    let from = r.pos()
+    // Why it failed, its units and its fee.
+    r.skip(size + 16)?
+    // What its accounts had, what some of them have now, and the token accounts among them.
+    for each in [8u64, 9, 83] {
+        let many = r.u8()?.to_u64()
+        r.skip(many * each)?
+    }
+    // Whom its programs called, and with what.
+    for _ in 0..r.u16_le()? {
+        r.skip(3)?
+        let accounts = r.u8()?.to_u64()
+        r.skip(accounts)?
+        let data = r.u16_le()?.to_u64()
+        r.skip(data)?
+    }
+    // What the last program returned, behind its key.
+    let returned = r.u16_le()?.to_u64()
+    if returned > 0 { r.skip(32 + returned)? }
+    // Its log.
+    for _ in 0..r.u16_le()? {
+        let line = r.u16_le()?.to_u64()
+        r.skip(line)?
+    }
+    .Some(Ran { seal, failed: how == 2, from, to: from + size })
+}
+
+/// How a transaction ended, if the page says so. The program leaves out what it was not certain of.
+priv fn ending_of(r: Report, page: [u8], one: Landed) -> Option<Vec<u8>> {
+    if r.slot != one.slot || r.hash != one.hash || (r.wrong_from > 0 && r.slot >= r.wrong_from) { return .None }
+    for t in r.ran {
+        if !page[t.seal..t.seal + SIGNATURE].eq(one.seal) { continue }
+        let why = page[t.from..t.to]
+        if !t.failed { return if why.is_empty() { .Some(b"null".to_vec()) } else { .None } }
+        return if is_refusal(why) { .Some(why.to_vec()) } else { .None }
+    }
+    .None
+}
+
+/// Whether this is how Solana writes why a transaction failed: a name, or an object with more about it.
+priv fn is_refusal(text: [u8]) -> bool {
+    try {
+        let cur = std.json.Cursor.new(text)
+        let kind = cur.kind()?
+        (kind == .Str || kind == .Object) && cur.raw()?.len() == text.len()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// For the live page: how many were told, of how many nobody knows it, how many somebody waits for, and from which slot on the program's
+/// word counts.
+pub fn push_endings(mut out: std.bytes.Bytes, e: Endings) {
+    let waiting: u64 = 0
+    for one in e.landed {
+        if one.asked_ns > 0 && (one.outcome is .Open || one.outcome is .Heard { .. }) { waiting += 1 }
+    }
+    push_name(mut out, "endings")
+    out.push_str("{\"told\":")
+    out.push_u64(e.told)
+    push_number(mut out, "unknown", e.unknown)
+    push_number(mut out, "waiting", waiting)
+    push_number(mut out, "from", e.firm)
+    out.push_byte('}')
+}

@@ -304,7 +304,17 @@ The node can also hand a signed transaction to whoever makes the next blocks ([`
 5. **Hand over.** Every transaction gets a stream of its own. It goes to the leader again after 80 ms, after 200 ms and then every 400 ms, six times in a turn at most, and to every new leader until it turns up.
 6. **Look for it.** Every block that passed is searched for the signatures. It is over when 150 blocks came after its blockhash. If the network goes on without the block it was in, it waits again.
 
-A transaction in a block may have failed there. The node does not run it, so it cannot tell.
+A transaction in a block may have failed there: about every third does. The node does not run it, so it cannot tell.
+
+### How a transaction ended
+
+`signatureSubscribe` at `/ws` still answers that. The node asks the engine at the other end of the pipe, which runs every block ([`endings.blood`](../node/endings.blood)):
+
+- **The answer** goes out once the engine has run the block, with the error if there was one. That is a few tenths of a second after the next leader has built on it. Whatever `commitment` a request names, the answer means that and no more.
+- **As long as nobody knows, nothing goes out**, and the subscription stays open. That is so without an engine, for a transaction of which the engine itself was not certain, and for the first one to three minutes after a start of either program. The engine makes small mistakes right behind the snapshot that it begins with. A second run from a newer one puts them right, and until the node has seen one, it does not take the engine's word.
+- **`receivedSignature`** says only that the signature is in a block. It goes to those who ask for it with `enableReceivedNotification`.
+
+The engine takes its snapshots from the state server ([`state/`](../state)). Without one there is no second run, so there are no answers either.
 
 ### QUIC and TLS 1.3
 
@@ -340,7 +350,7 @@ Plain JSON over HTTP/1.1, `GET` for everything but `/send` ([`web.blood`](../nod
 | `/schedule` | when asked for | The leaders of the turns ahead |
 | `/physics`, `/physics/<slot>` | when asked for | How the last 64 slots came in, set by set |
 | `/alpenglow` | when asked for | How many validators' keys and how much stake it knows, and what [`rotor.blood`](../node/rotor.blood) reckons |
-| `/ws` | as it happens | A WebSocket with `slotSubscribe`, `blocksSubscribe` and `signatureSubscribe` |
+| `/ws` | as it happens | A WebSocket with `slotSubscribe`, `blocksSubscribe` and `signatureSubscribe`, which needs the engine ([how a transaction ended](#how-a-transaction-ended)) |
 | `/market/…` | when asked for | What the engine in [`svm/`](../svm) knows. The node hands the question on. 503 without an engine |
 | `POST /send` | | Takes the bytes of a signed transaction, with the header `x-send-key`. 200 when it is taken, 400 when it is none, 401 with another key, 404 when the node has no `SEND_KEY`, 429 or 503 when there are too many |
 | `/sent/<signature>` | when asked for | `state`: `waiting`, `read` or `over`. `leaders`: how many have all of it. Once it is read, `slot`, and `ms` from the moment it came in |
@@ -364,6 +374,7 @@ Times are milliseconds since 1970. What `/live` has:
 | `blocks` | The last 32 that passed, oldest first: `[slot, block id, [node id, key, client number] of the leader, shreds, transactions, signatures, made at, ms until it was checked, parent slot]` |
 | `block` | One checked block from inside. It stays for at least two and a half seconds, a refused one for a minute |
 | `courier` | Leaders `called`, lines `opened`, `strangers` with another key, `silent` ones, transactions `taken`, `read` in a block, `over` |
+| `endings` | For those who wait for a transaction at `/ws`: how often they were `told` how it ended, how often nobody knew (`unknown`), how many are `waiting`, and `from` which slot on the engine's word counts, 0 while it does not |
 | `prophet` | The list of leaders: its `epoch`, the `turns` it reaches ahead, `strict` if it follows from the stakes that the network froze, `overruled` while our helpers count for more, `hits`, the slots it named the leader of, and `strict_rejects` and `misses`, the shreds of another key that were thrown away while it was strict and while it was not |
 | `tvuShreds`, `codingShreds`, `fecRecovered` | Shreds that Turbine brought, coding shreds, and data shreds worked out from them |
 | `verifyWorkers`, `verifyParallel`, `verifyMidSlotHits` | Threads for signatures, signatures they checked, and how many of those were done before the block was whole |
@@ -416,6 +427,7 @@ A row on a tape:
 | [`feed_blocks.blood`](../node/feed_blocks.blood) | The part of `/live` about blocks |
 | [`web.blood`](../node/web.blood) | The HTTP server |
 | [`ws.blood`](../node/ws.blood) | The WebSocket |
+| [`endings.blood`](../node/endings.blood) | How the transactions ended that somebody waits for, as the engine tells it |
 | [`physics.blood`](../node/physics.blood) | How the last 64 slots came in |
 | [`pipe.blood`](../node/pipe.blood) | The way to the engine in `svm/` and back |
 | [`tap.blood`](../node/tap.blood), [`shm_ring.blood`](../node/shm_ring.blood) | Whole blocks for the state server, over HTTP or through shared memory |
@@ -448,6 +460,7 @@ The 277 tests run with `npm test`:
 | [`verify_pool_tests.blood`](../node/verify_pool_tests.blood) | The threads say the same as one alone |
 | [`coins_tests.blood`](../node/coins_tests.blood) | Seven real launches, the coins, their pages |
 | [`ws_tests.blood`](../node/ws_tests.blood), [`physics_tests.blood`](../node/physics_tests.blood) | The WebSocket, the page of the last slots |
+| [`endings_tests.blood`](../node/endings_tests.blood) | Transactions that failed or whose block was dropped, and an engine that is away, too slow or not sure |
 | [`pipe_tests.blood`](../node/pipe_tests.blood), [`tap_tests.blood`](../node/tap_tests.blood), [`shm_ring_tests.blood`](../node/shm_ring_tests.blood) | Blocks on their way to the engine and the state server |
 | [`dig_tests.blood`](../node/dig_tests.blood), [`dig_main_tests.blood`](../node/dig_main_tests.blood) | Asking for old blocks |
 | [`shelf_tests.blood`](../node/shelf_tests.blood) | Pictures and texts that come in whole, cut, slowly, too long or many at once, and which of them stay |
@@ -461,7 +474,7 @@ The 277 tests run with `npm test`:
 | [`certificate_tests.blood`](../node/certificate_tests.blood) | Certificates, whole and cut |
 | [`ed25519_tests.blood`](../node/ed25519_tests.blood) | Our copy of the check against the library's |
 
-[`fixtures/`](../node/fixtures) was captured from mainnet: `block.bin` has the 416 data shreds of slot 486108995, `neighbours.bin` two shreds of the block before and one of the block after, `launches.hex` seven transactions that make a coin. The other files have a gossip packet each, one for every kind of record.
+[`fixtures/`](../node/fixtures) was captured from mainnet: `block.bin` has the 416 data shreds of slot 486108995, `neighbours.bin` two shreds of the block before and one of the block after, `launches.hex` seven transactions that make a coin, `results.hex` what the engine wrote down of four transactions in slot 487898505. The other files have a gossip packet each, one for every kind of record.
 
 ## Rules that hold
 
@@ -521,7 +534,10 @@ The 277 tests run with `npm test`:
 | A transaction with a changed bit, or one that is cut | It is refused | [courier](../node/courier_tests.blood) |
 | No `SEND_KEY`, or one that is wrong by a letter | It is refused, and no leader is called | [courier](../node/courier_tests.blood) |
 | A private address in a leader's record | It is never called | [courier](../node/courier_tests.blood) |
-| A block that the network went on without | Its transactions go to the leaders again | [courier](../node/courier_tests.blood) |
+| A block that the network went on without | Its transactions go to the leaders again, and whoever waits for one hears of the block that it lands in afterwards | [courier](../node/courier_tests.blood), [endings](../node/endings_tests.blood) |
+| A transaction that failed in its block | Whoever waits for it hears why, and never `err: null` | [endings](../node/endings_tests.blood) |
+| An engine that is away, too slow, has just begun or was not certain | Nothing goes out | [endings](../node/endings_tests.blood) |
+| A page of the engine that is cut, longer, of another version or of another block | Nothing on it counts | [endings](../node/endings_tests.blood) |
 
 ### Helpers
 
@@ -549,7 +565,7 @@ The 277 tests run with `npm test`:
 - **The stakes behind the list of leaders.** The leader's signature proves who made a block, and the list says that it was this node's turn. The list follows from the stakes, and those we take from the snapshots of the validators. To work them out ourselves, every transaction would have to run here. Without the list, the node relies on three helpers that show the same first set.
 - **The validators' certificate** that says the network agreed on a block. The node sees agreement only in that the next block names this one as its parent. [`votor.blood`](../node/votor.blood) can check a certificate, but nothing brings it one yet.
 - **The bank hash** in the footer, the state of all accounts after the block. That takes replay: running every transaction of every block.
-- **What a transaction did.** The node knows no balances and no prices, and not whether a transaction went through. The keys that a transaction names through a lookup table stay hidden, too.
+- **What a transaction did.** The node knows no balances and no prices, and not whether a transaction went through. For one that somebody waits for it takes the engine's word. The keys that a transaction names through a lookup table stay hidden, too.
 
 ## Measured
 

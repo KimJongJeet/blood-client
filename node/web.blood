@@ -477,7 +477,7 @@ pub fn Desk.welcome(mut d: Desk, listener: std.os.Fd, mut poll: std.sys.Poller, 
 /// Reads or writes as far as the socket allows, keeping healthy HTTP/1.1 connections warm for reuse.
 pub fn Desk.serve(mut d: Desk, mut poll: std.sys.Poller, token: u64, pages: Pages, mut l: Ledger, now: Now) needs { std.sys.Net, std.sys.Poll } {
     let fd = (token - FIRST_CALLER).to_i32()
-    if fd == d.pipe { d.hear(mut poll, mut l.pipe, now); return }
+    if fd == d.pipe { d.hear(mut poll, mut l, now); return }
     if d.ws_clients.contains(fd) { d.serve_ws(fd, mut poll, mut l.courier, now); return }
     if d.tap_clients.contains(fd) { d.serve_tap(fd, mut poll, mut l.tap); return }
     let .Some(caller) = d.callers.remove(fd) else { return }
@@ -758,7 +758,7 @@ priv fn send_out(fd: i32, mut caller: Caller, mut poll: std.sys.Poller, now: Now
 }
 
 /// Reads what the program at the other end of the pipe says, and passes it on to those who asked.
-priv fn Desk.hear(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe, now: Now) needs { std.sys.Net, std.sys.Poll } {
+priv fn Desk.hear(mut d: Desk, mut poll: std.sys.Poller, mut l: Ledger, now: Now) needs { std.sys.Net, std.sys.Poll } {
     let f = std.os.from_raw(d.pipe)
     let fine = try {
         for _ in 0..HEAR_MOST {
@@ -774,12 +774,13 @@ priv fn Desk.hear(mut d: Desk, mut poll: std.sys.Poller, mut n: Pipe, now: Now) 
     while fine {
         let said = read_said(heard, at) catch { Garbled { .. } => { fine = false; break } }
         let .Some(one) = said else { break }
-        d.pass_on(one, heard.view_range(one.from, one.to), mut poll, now)
+        let page = heard.view_range(one.from, one.to)
+        if !l.courier.endings.hear(one, page, now) { d.pass_on(one, page, mut poll, now) }
         at = one.to
     }
     heard.consume(at)
     d.heard = move heard
-    if !fine { d.hang_up(mut poll, mut n) }
+    if !fine { d.hang_up(mut poll, mut l.pipe) }
 }
 
 /// Gives a page to the caller who asked for it, if it is still there.
@@ -1080,6 +1081,7 @@ priv fn Desk.upgrade_ws(mut d: Desk, fd: i32, move caller: Caller, mut poll: std
     if d.ws_clients.is_empty() {
         d.ws_seen_blocks = courier.blocks_seen
         courier.matched_sigs.clear()
+        courier.endings.news.clear()
     }
     let client = WsClient.new(now)
     client.outbox = ws_handshake_response(caller.inbox.view_range(k_from, k_to))
@@ -1087,7 +1089,7 @@ priv fn Desk.upgrade_ws(mut d: Desk, fd: i32, move caller: Caller, mut poll: std
         client.inbox.push_bytes(caller.inbox.view_range(head_end, caller.inbox.len()))
     }
     let (keep, sig_changed) = if !client.inbox.is_empty() {
-        client.process_inbox(mut d.ws_next_sub, courier, now)
+        client.process_inbox(mut d.ws_next_sub, mut courier, now)
     } else {
         (true, false)
     }
@@ -1126,7 +1128,7 @@ priv fn Desk.serve_ws(mut d: Desk, fd: i32, mut poll: std.sys.Poller, mut courie
         if had_sig { d.sync_watch_seals(mut courier) }
         return
     }
-    let (keep, sig_changed) = client.process_inbox(mut d.ws_next_sub, courier, now)
+    let (keep, sig_changed) = client.process_inbox(mut d.ws_next_sub, mut courier, now)
     if !keep {
         let had_sig = sig_changed || client.has_sig_sub()
         close_ws_fd(fd, mut poll)
@@ -1206,13 +1208,14 @@ priv fn Desk.sync_watch_seals(d: Desk, mut courier: Courier) {
     }
 }
 
-/// Pushes newly verified blocks and matched transaction signatures to connected WebSocket clients.
+/// Pushes newly verified blocks, and how the transactions ended that somebody waits for, to connected WebSocket clients.
 pub fn Desk.notify_blocks(mut d: Desk, mut l: Ledger, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
     if d.ws_clients.is_empty() { return }
-    if l.courier.blocks_seen == d.ws_seen_blocks && l.courier.matched_sigs.is_empty() { return }
+    if l.courier.blocks_seen == d.ws_seen_blocks && l.courier.matched_sigs.is_empty() && l.courier.endings.news.is_empty() { return }
     let delta = if l.courier.blocks_seen >= d.ws_seen_blocks { l.courier.blocks_seen - d.ws_seen_blocks } else { 0 }
     d.ws_seen_blocks = l.courier.blocks_seen
     let matched = std.mem.take(mut l.courier.matched_sigs)
+    let news = std.mem.take(mut l.courier.endings.news)
     let blocks: Vec<WsBlock> = []
     let count = std.num.min(delta, l.past.len())
     let oldest_root = if !l.past.is_empty() { l.past[0].slot } else { 0 }
@@ -1232,18 +1235,22 @@ pub fn Desk.notify_blocks(mut d: Desk, mut l: Ledger, mut poll: std.sys.Poller) 
             hash
         })
     }
-    if blocks.is_empty() && matched.is_empty() { return }
+    if blocks.is_empty() && matched.is_empty() && news.is_empty() { return }
     let sig_changed = false
     for fd in d.ws_clients.keys() {
         let .Some(client) = d.ws_clients.remove(fd) else { continue }
         let ok = for b in blocks {
             if !client.on_block(b) { break false }
         } else { true }
-        if ok && !matched.is_empty() && client.has_sig_sub() {
+        if ok && client.has_sig_sub() {
             for (slot, seal) in matched {
-                let (sent_ok, removed) = client.on_signature(slot, seal)
+                if !client.on_received(slot, seal) { ok = false; break }
+            }
+            for one in news {
+                if !ok { break }
+                let (sent_ok, removed) = client.on_signature(one.slot, one.seal, one.err)
                 if removed { sig_changed = true }
-                if !sent_ok { ok = false; break }
+                if !sent_ok { ok = false }
             }
         }
         if ok { ok = flush_ws(fd, mut client, mut poll) }

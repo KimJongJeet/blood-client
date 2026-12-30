@@ -146,7 +146,7 @@ test "WebSocket ping replies with pong, close responds cleanly, and unknown or b
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"programSubscribe\"}"))
     // Malformed JSON -> -32700
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{not json"))
-    let (keep, changed) = client.process_inbox(mut next_sub, c, after(500))
+    let (keep, changed) = client.process_inbox(mut next_sub, mut c, after(500))
     assert keep && !changed && client.last_seen_ns == after(500).ns
 
     let frames = decode_server_frames(client.outbox.view_of())
@@ -162,7 +162,7 @@ test "WebSocket ping replies with pong, close responds cleanly, and unknown or b
     // Close -> Close echo and closing flag set.
     client.outbox.clear()
     client.inbox.push_bytes(mask_frame(true, WS_OP_CLOSE, mask, b""))
-    let (keep2, _) = client.process_inbox(mut next_sub, c, after(600))
+    let (keep2, _) = client.process_inbox(mut next_sub, mut c, after(600))
     assert keep2 && client.closing
     let close_frames = decode_server_frames(client.outbox.view_of())
     assert close_frames.len() == 1 && close_frames[0].0 == WS_OP_CLOSE
@@ -175,7 +175,7 @@ test "slotSubscribe and slotUnsubscribe push slotNotification on verified blocks
     let next_sub: u64 = 1
 
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"slotSubscribe\"}"))
-    let (keep, _) = client.process_inbox(mut next_sub, c, after(10))
+    let (keep, _) = client.process_inbox(mut next_sub, mut c, after(10))
     assert keep && next_sub == 2 && client.subs.len() == 1
     let sub_frames = decode_server_frames(client.outbox.view_of())
     assert sub_frames.len() == 1
@@ -197,7 +197,7 @@ test "slotSubscribe and slotUnsubscribe push slotNotification on verified blocks
     client.outbox.clear()
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"slotUnsubscribe\",\"params\":[1]}"))
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"slotUnsubscribe\",\"params\":[1]}"))
-    let (keep2, _) = client.process_inbox(mut next_sub, c, after(20))
+    let (keep2, _) = client.process_inbox(mut next_sub, mut c, after(20))
     assert keep2 && client.subs.is_empty()
     let unsub_frames = decode_server_frames(client.outbox.view_of())
     assert unsub_frames.len() == 2
@@ -216,7 +216,7 @@ test "blocksSubscribe and blocksUnsubscribe push blockNotification with verified
     let next_sub: u64 = 10
 
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":\"b1\",\"method\":\"blocksSubscribe\",\"params\":[\"all\"]}"))
-    let (keep, _) = client.process_inbox(mut next_sub, c, after(10))
+    let (keep, _) = client.process_inbox(mut next_sub, mut c, after(10))
     assert keep && next_sub == 11
     let sub_frames = decode_server_frames(client.outbox.view_of())
     let j_sub = std.json.Cursor.new(sub_frames[0].1)
@@ -239,13 +239,13 @@ test "blocksSubscribe and blocksUnsubscribe push blockNotification with verified
 
     client.outbox.clear()
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":\"b2\",\"method\":\"blocksUnsubscribe\",\"params\":[10]}"))
-    let (keep2, _) = client.process_inbox(mut next_sub, c, after(20))
+    let (keep2, _) = client.process_inbox(mut next_sub, mut c, after(20))
     assert keep2 && client.subs.is_empty()
     let u = decode_server_frames(client.outbox.view_of())
     assert std.json.Cursor.new(u[0].1).field("result")?.as_bool()?
 }
 
-test "signatureSubscribe fires signatureNotification and auto-unsubscribes one-shot" {
+test "signatureSubscribe fires signatureNotification with how it ended and auto-unsubscribes one-shot" {
     let mask: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
     let c = courier()
     let tx_live = swap(501)
@@ -258,7 +258,7 @@ test "signatureSubscribe fires signatureNotification and auto-unsubscribes one-s
     let next_sub: u64 = 1
     let req_live = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"signatureSubscribe\",\"params\":[\"$sig_live\"]}"
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(req_live)))
-    let (keep, sig_changed) = client.process_inbox(mut next_sub, c, after(10))
+    let (keep, sig_changed) = client.process_inbox(mut next_sub, mut c, after(10))
     assert keep && sig_changed && client.has_sig_sub()
     let f1 = decode_server_frames(client.outbox.view_of())
     assert f1.len() == 1 && std.json.Cursor.new(f1[0].1).field("result")?.as_u64()? == 1
@@ -268,7 +268,10 @@ test "signatureSubscribe fires signatureNotification and auto-unsubscribes one-s
     c.watch_seals.push(seal_live)
     c.read(reading_of([swap(502), tx_live.clone()]), 3333, after(500))
     assert c.matched_sigs.len() == 1 && c.matched_sigs[0].0 == 3333 && c.matched_sigs[0].1 == seal_live
-    let (ok, removed) = client.on_signature(c.matched_sigs[0].0, c.matched_sigs[0].1)
+
+    // That it is in a block says nothing about how it ended. This client did not ask for half the news, so it hears nothing yet.
+    assert client.on_received(3333, seal_live) && client.outbox.is_empty() && client.has_sig_sub()
+    let (ok, removed) = client.on_signature(3333, seal_live, b"{\"InstructionError\":[2,{\"Custom\":6001}]}")
     assert ok && removed && !client.has_sig_sub() && client.subs.is_empty()
     let f_not = decode_server_frames(client.outbox.view_of())
     assert f_not.len() == 1
@@ -277,14 +280,16 @@ test "signatureSubscribe fires signatureNotification and auto-unsubscribes one-s
     let p = j.field("params")?
     assert p.field("subscription")?.as_u64()? == 1
     assert p.field("result")?.field("context")?.field("slot")?.as_u64()? == 3333
-    assert p.field("result")?.field("value")?.field("err")?.kind()? == .Null
+    let failed = p.field("result")?.field("value")?.field("err")?.field("InstructionError")?
+    assert failed.index(0)?.as_u64()? == 2 && failed.index(1)?.field("Custom")?.as_u64()? == 6001
 
     // One-shot guarantee: repeated matching does not push again.
     client.outbox.clear()
-    let (ok2, removed2) = client.on_signature(3334, seal_live)
+    let (ok2, removed2) = client.on_signature(3334, seal_live, b"null")
     assert ok2 && !removed2 && client.outbox.is_empty()
 
-    // Path 2: subscribe AFTER a transaction has already landed in Courier.errands.
+    // Path 2: subscribe AFTER a transaction has already landed in Courier.errands. Nobody knows how it ended, so the
+    // subscription stays and nothing else goes out. (With an answer: `endings_tests.blood`.)
     let tx_done = swap(503)
     let sig_done = base58(seal_of(tx_done[1..65]))
     assert c.take(tx_done.clone(), after(600)) == .Taken
@@ -293,15 +298,11 @@ test "signatureSubscribe fires signatureNotification and auto-unsubscribes one-s
     client.outbox.clear()
     let req_done = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"signatureSubscribe\",\"params\":[\"$sig_done\"]}"
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(req_done)))
-    let (keep_done, changed_done) = client.process_inbox(mut next_sub, c, after(750))
-    assert keep_done && !changed_done && client.subs.is_empty()
+    let (keep_done, changed_done) = client.process_inbox(mut next_sub, mut c, after(750))
+    assert keep_done && changed_done && client.has_sig_sub()
     let f_done = decode_server_frames(client.outbox.view_of())
-    assert f_done.len() == 2
-    assert std.json.Cursor.new(f_done[0].1).field("result")?.as_u64()? == 2
-    let j_done = std.json.Cursor.new(f_done[1].1)
-    assert j_done.field("method")?.as_str()? == "signatureNotification"
-    assert j_done.field("params")?.field("subscription")?.as_u64()? == 2
-    assert j_done.field("params")?.field("result")?.field("context")?.field("slot")?.as_u64()? == 4444
+    assert f_done.len() == 1 && std.json.Cursor.new(f_done[0].1).field("result")?.as_u64()? == 2
+    client.subs.clear()
 
     // Path 3: fragmented RFC 6455 text frame continuation for signatureSubscribe + signatureUnsubscribe.
     let tx_frag = swap(504)
@@ -312,14 +313,14 @@ test "signatureSubscribe fires signatureNotification and auto-unsubscribes one-s
     let frag_bytes = std.bytes.of_str(req_frag)
     client.inbox.push_bytes(mask_frame(false, WS_OP_TEXT, mask, frag_bytes[0..25]))
     client.inbox.push_bytes(mask_frame(true, WS_OP_CONT, mask, frag_bytes[25..frag_bytes.len()]))
-    let (keep_frag, changed_frag) = client.process_inbox(mut next_sub, c, after(800))
+    let (keep_frag, changed_frag) = client.process_inbox(mut next_sub, mut c, after(800))
     assert keep_frag && changed_frag && client.has_sig_sub()
     let f_frag = decode_server_frames(client.outbox.view_of())
     assert f_frag.len() == 1 && std.json.Cursor.new(f_frag[0].1).field("result")?.as_u64()? == 3
 
     client.outbox.clear()
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"signatureUnsubscribe\",\"params\":[3]}"))
-    let (keep_u, changed_u) = client.process_inbox(mut next_sub, c, after(850))
+    let (keep_u, changed_u) = client.process_inbox(mut next_sub, mut c, after(850))
     assert keep_u && changed_u && client.subs.is_empty()
     let f_u = decode_server_frames(client.outbox.view_of())
     assert std.json.Cursor.new(f_u[0].1).field("result")?.as_bool()?
@@ -327,7 +328,7 @@ test "signatureSubscribe fires signatureNotification and auto-unsubscribes one-s
     // Invalid signature returns -32602.
     client.outbox.clear()
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"signatureSubscribe\",\"params\":[\"bad!sig\"]}"))
-    let _ = client.process_inbox(mut next_sub, c, after(900))
+    let _ = client.process_inbox(mut next_sub, mut c, after(900))
     let f_bad = decode_server_frames(client.outbox.view_of())
     assert std.json.Cursor.new(f_bad[0].1).field("error")?.field("code")?.as_i64()? == -32602
 }
@@ -346,13 +347,13 @@ test "slow WebSocket client hitting WS_OUTBOX_MAX and WS_SUBS_MAX caps is handle
         let req = "{\"jsonrpc\":\"2.0\",\"id\":$i,\"method\":\"blocksSubscribe\"}"
         client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(req)))
     }
-    let (ok, _) = client.process_inbox(mut next_sub, c, after(10))
+    let (ok, _) = client.process_inbox(mut next_sub, mut c, after(10))
     assert ok && client.subs.len() == WS_SUBS_MAX
 
     // Subscription past WS_SUBS_MAX is rejected with -32005.
     client.outbox.clear()
     client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, b"{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"slotSubscribe\"}"))
-    let (ok_over, _) = client.process_inbox(mut next_sub, c, after(20))
+    let (ok_over, _) = client.process_inbox(mut next_sub, mut c, after(20))
     assert ok_over && client.subs.len() == WS_SUBS_MAX
     let f_over = decode_server_frames(client.outbox.view_of())
     assert std.json.Cursor.new(f_over[0].1).field("error")?.field("code")?.as_i64()? == -32005
@@ -460,16 +461,23 @@ test "Desk upgrades live TCP WebSocket client, pushes block and signature events
             late_ms: 10
         })
         desk.notify_blocks(mut l, mut poll)
-        // One-shot signatureSubscribe auto-unsubscribes and clears watch_seals!
-        assert l.courier.watch_seals.is_empty()
-
+        // The block goes out. How the transaction in it ended nobody knows yet, so nothing is said of that.
         let push_frames = decode_server_frames(recv_available(peer))
-        assert push_frames.len() == 3
+        assert push_frames.len() == 2 && l.courier.watch_seals.len() == 1
         assert std.json.Cursor.new(push_frames[0].1).field("method")?.as_str()? == "slotNotification"
         assert std.json.Cursor.new(push_frames[1].1).field("method")?.as_str()? == "blockNotification"
-        let j_sig = std.json.Cursor.new(push_frames[2].1)
+
+        // One-shot signatureSubscribe auto-unsubscribes and clears watch_seals!
+        l.courier.endings.news.push(News { slot: 7001, seal: l.courier.watch_seals[0], err: b"\"AccountNotFound\"".to_vec() })
+        desk.notify_blocks(mut l, mut poll)
+        assert l.courier.watch_seals.is_empty() && l.courier.endings.news.is_empty()
+        let sig_frames = decode_server_frames(recv_available(peer))
+        assert sig_frames.len() == 1
+        let j_sig = std.json.Cursor.new(sig_frames[0].1)
         assert j_sig.field("method")?.as_str()? == "signatureNotification"
-        assert j_sig.field("params")?.field("result")?.field("context")?.field("slot")?.as_u64()? == 7001
+        let j_result = j_sig.field("params")?.field("result")?
+        assert j_result.field("context")?.field("slot")?.as_u64()? == 7001
+        assert j_result.field("value")?.field("err")?.as_str()? == "AccountNotFound"
 
         // 30s sweep sends a server ping frame.
         desk.sweep(mut poll, mut l.courier, after(35_000))

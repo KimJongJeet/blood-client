@@ -556,6 +556,7 @@ priv fn run(stop: std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Poll, std.
         l.courier.tick(c.roster, watch.now())
         deliver(courier, mut l.courier.outbox)
         l.pipe.confirm_from_lane(l.lane, l.past)
+        l.courier.ask_endings(mut l.pipe, watch.now())
         desk.tell(mut l.pipe, mut poll)
         l.tap.confirm_from_lane(l.lane, l.past)
         flush_tap_and_shm(mut desk, mut l, mut shm_ring, mut poll, watch.now().ns)

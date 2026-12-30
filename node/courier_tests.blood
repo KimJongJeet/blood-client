@@ -474,23 +474,8 @@ test "multi-leader fan-out spreads waiting errands to up to FANOUT_MAX warm rece
     assert cf.field("waiting")?.as_u64()? == 1 && cf.field("rebroadcasts")?.as_u64()? == 3 && cf.field("taken")?.as_u64()? == 1
 }
 
-test "courier bare-metal ring capacities retain landed signatures up to LANDED_MAX" {
-    assert ERRANDS_MAX == 2048 && LANDED_MAX == 4096 && VISITS_MAX == 64 && FANOUT_MAX == 3 && STEP_NS == 1_000_000 && RUSH == 80
-    let c = courier()
-    let first: [u8; 64] = [0; 64]
-    let last: [u8; 64] = [0; 64]
-    for i in 0u64..(LANDED_MAX + 10) {
-        let seal: [u8; 64] = [0; 64]
-        seal[0] = (i & 0xff).to_u8()
-        seal[1] = ((i >> 8) & 0xff).to_u8()
-        seal[2] = ((i >> 16) & 0xff).to_u8()
-        if i == 0 { first = seal }
-        if i == LANDED_MAX + 9 { last = seal }
-        c.remember_landed(10_000 + i, seal)
-    }
-    assert c.landed_sigs.len() == LANDED_MAX
-    assert c.landed_slot(first) is .None
-    assert c.landed_slot(last) == .Some(10_000 + LANDED_MAX + 9)
+test "courier bare-metal capacities" {
+    assert ERRANDS_MAX == 2048 && VISITS_MAX == 64 && FANOUT_MAX == 3 && STEP_NS == 1_000_000 && RUSH == 80
 }
 
 /// Encodes one `BSCH` v1 binary schedule frame for courier and web route tests.

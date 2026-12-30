@@ -1,0 +1,705 @@
+namespace bloodclient
+
+/// Why a transaction fails, the way Solana writes it.
+priv const SLIPPED: str = "{\"InstructionError\":[2,{\"Custom\":6001}]}"
+
+/// The program at the other end of the pipe. `itself` is what it says of itself, and `blocks` are the pages that it has written, the oldest
+/// first. `heard` is whatever it was asked.
+priv struct Program { itself: Vec<u8>, blocks: Vec<Vec<u8>>, heard: Vec<str> }
+
+/// What it finds at this address: the first block behind a slot, how it is doing, or what only a visitor asks for.
+priv fn Program.page(p: Program, path: str) -> Option<Vec<u8>> {
+    if path == "/market/state" { return if p.itself.is_empty() { .None } else { .Some(p.itself.clone()) } }
+    if path == "/market/coins" { return .Some(b"[7]".to_vec()) }
+    assert path.starts_with("/market/results/")
+    let after = std.num.parse_u64(std.bytes.to_str(std.bytes.of_str(path)[16..]) ?? "") ?? 0
+    for page in p.blocks {
+        if std.bytes.load_u64_le(page, 21) > after { return .Some(page.clone()) }
+    }
+    .None
+}
+
+/// Answers whatever the courier asks, until it asks nothing more for now.
+priv fn Program.serve(mut p: Program, mut c: Courier, mut n: Pipe, now: Now) {
+    loop {
+        c.ask_endings(mut n, now)
+        let asked = questions(mut n)
+        if asked.is_empty() { return }
+        assert asked.len() == 1
+        for (number, path) in asked {
+            p.heard.push(path.clone())
+            match p.page(path) {
+                .Some(page) => { assert c.endings.hear(Said { number, found: true, from: 0, to: 0 }, page, now) },
+                .None => { assert c.endings.hear(Said { number, found: false, from: 0, to: 0 }, [], now) },
+            }
+        }
+    }
+}
+
+/// The questions that went into the pipe since the last time, with their numbers.
+priv fn questions(mut n: Pipe) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for frame in std.mem.take(mut n.queue) {
+        if frame.len() < 13 || frame.byte(4) != 2 { continue }
+        out.push((std.bytes.load_u64_le(frame, 5), std.bytes.to_str(frame.view_range(13, frame.len())) ?? "?"))
+    }
+    out
+}
+
+/// What it says of itself: it has begun with the snapshot of the block `base`, and the last of its second runs went from one block to another.
+priv fn itself(base: u64, runs: u64, from: u64, to: u64) -> Vec<u8> {
+    std.bytes.of_str("{\"slot\":9,\"sol\":58.84,\"ready\":true,\"fill\":\"run\",\"line\":0,\"base\":$base,\"newest\":$from,\"caughtUp\":true,\"secondRuns\":$runs,\"secondLate\":3,\"secondFrom\":$from,\"secondTo\":$to,\"toCompare\":0}")
+}
+
+/// The signature of the transaction with this note.
+priv fn seal_for(note: u64) -> [u8; 64] { seal_of(swap(note)[1..65]) }
+
+/// A block of this slot that has these transactions in it.
+priv fn block_with(slot: u64, notes: Vec<u64>) -> Reading {
+    let list: Vec<Vec<u8>> = []
+    for note in notes { list.push(swap(note)) }
+    let x = reading_of(list)
+    x.last = hash_of(slot)
+    x
+}
+
+/// A transaction on a page, with something in each of its parts. `err` is `null` if it went through.
+priv fn ran(seal: [u8; 64], err: str, said: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(seal)
+    out.push_byte(if err == "null" { 1 } else { 2 })
+    out.push_byte(3)
+    let why = if err == "null" { "" } else { err }
+    out.push_u16_le(why.len().to_u16())
+    out.push_str(why)
+    out.push_u64_le(4_500)
+    out.push_u64_le(5_000)
+    // Two accounts and what they had, what one of them has now, and one token account.
+    out.push_byte(2)
+    out.push_bytes(Vec.filled(16, 1u8))
+    out.push_byte(1)
+    out.push_bytes(Vec.filled(9, 2u8))
+    out.push_byte(1)
+    out.push_bytes(Vec.filled(83, 3u8))
+    // Two calls, one with two accounts and three bytes, one with nothing.
+    out.push_u16_le(2)
+    out.push_bytes([0u8, 2, 7, 2, 1, 1, 3, 0, 9, 9, 9])
+    out.push_bytes([0u8, 2, 7, 0, 0, 0])
+    // Four bytes came back from a program.
+    out.push_u16_le(4)
+    out.push_bytes(Vec.filled(36, 4u8))
+    // Two lines of its log.
+    out.push_u16_le(2)
+    out.push_u16_le(said.len().to_u16())
+    out.push_bytes(said)
+    out.push_u16_le(0)
+    out.into_vec()
+}
+
+/// A page about the block of this slot with these transactions.
+priv fn page_with(version: u8, wrong_from: u64, slot: u64, hash: [u8; 32], list: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(1)
+    out.push_u64_le(wrong_from)
+    out.push_bytes(b"BRES")
+    out.push_byte(version)
+    out.push_u64_le(slot)
+    out.push_u64_le(slot - 1)
+    out.push_bytes(hash)
+    out.push_u64_le(1_798_655_106_393)
+    out.push_u32_le(list.len().to_u32())
+    for one in list { out.push_bytes(one) }
+    out.into_vec()
+}
+
+/// The same, as it usually is. `list` has the notes of the transactions and how they ended.
+priv fn page_of(slot: u64, list: Vec<(u64, str)>) -> Vec<u8> {
+    let all: Vec<Vec<u8>> = []
+    for (note, err) in list { all.push(ran(seal_for(note), err, b"Program log: hello")) }
+    page_with(1, 0, slot, hash_of(slot), all)
+}
+
+/// How the transaction with this note ended, if this page is all that we hear of its block.
+priv fn ending(page: [u8], slot: u64, note: u64) -> Option<str> {
+    let one = Landed { slot, hash: hash_of(slot), seal: seal_for(note), asked_ns: 1, outcome: .Open }
+    let err = ending_of(read_report(page)?, page, one)?
+    .Some(std.bytes.to_str(err) ?? "?")
+}
+
+/// Somebody waits for these from now on.
+priv fn watch(mut c: Courier, notes: Vec<u64>) {
+    for note in notes { c.watch_seals.push(seal_for(note)) }
+}
+
+/// What became known since the last time: the slot, the note of the transaction among `notes`, and how it ended.
+priv fn news(mut c: Courier, notes: Vec<u64>) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    for one in std.mem.take(mut c.endings.news) {
+        for note in notes {
+            if one.seal == seal_for(note) { out.push((one.slot, note, std.bytes.to_str(one.err) ?? "?")) }
+        }
+    }
+    out
+}
+
+/// A program that has had its second run ten seconds after the start. Its word counts for the blocks from 1001 on.
+priv fn program(mut c: Courier, mut n: Pipe) -> Program {
+    n.start()
+    let p = Program { itself: itself(700, 4, 640, 690), blocks: [], heard: [] }
+    p.serve(mut c, mut n, after(0))
+    assert c.endings.firm == 0
+    p.itself = itself(700, 5, 940, 1000)
+    p.serve(mut c, mut n, after(10_000))
+    assert c.endings.firm == 1001
+    p.heard.clear()
+    p
+}
+
+test "a failed transaction is told with why it failed, and nothing is told before that" {
+    let (c, n) = (courier(), Pipe.new())
+    let p = program(mut c, mut n)
+    watch(mut c, [1, 2])
+    c.read(block_with(1010, [1, 2, 3]), 1010, after(11_000))
+    // The program has not come to that block yet, and in the end has not run it for 300 ms.
+    for t in 0u64..30 {
+        p.serve(mut c, mut n, after(11_000 + t * 10))
+        assert c.endings.news.is_empty() && c.endings.told == 0
+    }
+    p.blocks.push(page_of(1010, [(3, "null"), (1, SLIPPED), (2, "null")]))
+    p.serve(mut c, mut n, after(11_350))
+    assert news(mut c, [1, 2, 3]) == [(1010, 1, SLIPPED), (1010, 2, "null")]
+    assert c.endings.told == 2 && c.endings.unknown == 0
+    // Once is enough.
+    p.heard.clear()
+    p.serve(mut c, mut n, after(12_000))
+    assert p.heard.is_empty() && c.endings.news.is_empty()
+}
+
+test "a transaction whose block was dropped is told from the block that it lands in afterwards" {
+    let (c, n) = (courier(), Pipe.new())
+    let p = program(mut c, mut n)
+    watch(mut c, [1])
+    p.serve(mut c, mut n, after(10_900))
+    c.read(block_with(1010, [1]), 1010, after(11_000))
+    c.ask_endings(mut n, after(11_001))
+    let asked = questions(mut n)
+    assert asked.len() == 1 && asked[0].1 == "/market/results/1009"
+    // The network goes on without the block while the question is under way, although the program has run it.
+    c.forget(1010)
+    assert c.endings.hear(Said { number: asked[0].0, found: true, from: 0, to: 0 }, page_of(1010, [(1, "null")]), after(11_002))
+    p.serve(mut c, mut n, after(11_100))
+    assert c.endings.news.is_empty() && c.endings.told == 0
+    // It lands once more, and this time it fails.
+    c.read(block_with(1012, [2, 1]), 1012, after(12_000))
+    p.blocks = [page_of(1012, [(2, "null"), (1, SLIPPED)])]
+    p.serve(mut c, mut n, after(12_300))
+    assert news(mut c, [1]) == [(1012, 1, SLIPPED)]
+    // Known, but not passed on yet: then it goes with its block.
+    watch(mut c, [3])
+    c.read(block_with(1013, [3]), 1013, after(12_400))
+    p.blocks.push(page_of(1013, [(3, "null")]))
+    p.serve(mut c, mut n, after(12_700))
+    assert c.endings.news.len() == 1
+    c.forget(1013)
+    assert c.endings.news.is_empty() && c.endings.want(seal_for(3), after(12_701)) is .None
+}
+
+test "nobody hears a word while the program is away" {
+    let (c, n) = (courier(), Pipe.new())
+    // There has never been one.
+    watch(mut c, [1])
+    c.read(block_with(1010, [1]), 1010, after(0))
+    for t in 0u64..50 {
+        c.ask_endings(mut n, after(t * 1000))
+        assert questions(mut n).is_empty() && c.endings.news.is_empty()
+    }
+    assert c.endings.unknown == 1 && c.endings.told == 0
+    // Then one comes, and it has the block. We have given up on it, and what it says of blocks does not count yet anyway.
+    let p = program(mut c, mut n)
+    p.blocks.push(page_of(1010, [(1, "null")]))
+    p.serve(mut c, mut n, after(60_000))
+    assert c.endings.news.is_empty()
+    // It goes while a question is on its way. The answer never comes, and a new one with the next number is somebody else's.
+    watch(mut c, [2])
+    c.read(block_with(1011, [2]), 1011, after(61_000))
+    c.ask_endings(mut n, after(61_001))
+    assert questions(mut n).len() == 1
+    n.stop()
+    c.ask_endings(mut n, after(61_100))
+    assert questions(mut n).is_empty()
+    n.start()
+    p.itself = itself(1009, 0, 0, 0)
+    p.blocks = [page_of(1011, [(2, "null")])]
+    p.heard.clear()
+    p.serve(mut c, mut n, after(61_200))
+    assert p.heard.contains("/market/state") && p.heard.contains("/market/results/1010")
+    // It has just begun, so its word does not count, however certain it sounds.
+    assert c.endings.news.is_empty() && c.endings.told == 0 && c.endings.unknown == 2
+    // Whoever still waits hears of the next block that the transaction is in, once the word of the new one counts.
+    p.itself = itself(1009, 2, 1100, 1140)
+    p.serve(mut c, mut n, after(72_000))
+    c.forget(1011)
+    c.read(block_with(1141, [2]), 1141, after(73_000))
+    p.blocks.push(page_of(1141, [(2, SLIPPED)]))
+    p.serve(mut c, mut n, after(73_300))
+    assert news(mut c, [2]) == [(1141, 2, SLIPPED)]
+}
+
+test "a program that is too slow is asked less and less, and in the end not at all" {
+    let (c, n) = (courier(), Pipe.new())
+    let p = program(mut c, mut n)
+    watch(mut c, [1])
+    c.read(block_with(1010, [1]), 1010, after(20_000))
+    let when: Vec<u64> = []
+    for t in 0u64..50_000 {
+        let before = p.heard.len()
+        p.serve(mut c, mut n, after(20_000 + t))
+        for i in before..p.heard.len() {
+            if p.heard[i] == "/market/results/1009" { when.push(t) }
+        }
+    }
+    assert when[0..4].eq([0u64, 20, 40, 60]) && when.len() < 80 && when.len() > 40
+    for i in 1..when.len() {
+        let pause = when[i] - when[i - 1]
+        assert pause >= 20 && pause >= when[i - 1] / 8 && pause <= when[i - 1] / 8 + 21
+    }
+    assert when[when.len() - 1] < 45_000 && c.endings.unknown == 1 && c.endings.news.is_empty()
+}
+
+test "the program's word counts only behind a second run from a newer snapshot that we saw come in" {
+    let (c, n) = (courier(), Pipe.new())
+    n.start()
+    let p = Program { itself: [], blocks: [], heard: [] }
+    let now: u64 = 0
+    // What it says of itself, and from which slot on its word counts then.
+    for (page, firm) in [
+        (Vec<u8>.new(), 0u64),
+        // The run that it names may be from before it began with this snapshot.
+        (itself(700, 4, 900, 990), 0),
+        (itself(700, 4, 900, 990), 0),
+        // One from its own snapshot has made the same mistakes.
+        (itself(700, 5, 700, 1040), 0),
+        (itself(700, 6, 1000, 1080), 1081),
+        // From then on it holds, whatever later runs do.
+        (itself(700, 7, 1100, 1180), 1081),
+        // It has begun anew, and still names the last run from before.
+        (b"{\"slot\":9,\"fill\":\"look\",\"base\":0,\"secondRuns\":7,\"secondFrom\":1100,\"secondTo\":1180}".to_vec(), 0),
+        (itself(1050, 7, 1100, 1180), 0),
+        (itself(1050, 8, 1150, 1230), 1231),
+        // Another snapshot without anything in between.
+        (itself(1200, 8, 1150, 1230), 0),
+        (itself(1200, 9, 1300, 1380), 1381),
+        // Something else is at that address.
+        (b"{\"slot\":9}".to_vec(), 0),
+        (itself(1200, 9, 1300, 1380), 0),
+        (itself(1200, 10, 1400, 1480), 1481),
+        (b"no JSON".to_vec(), 0),
+    ] {
+        p.itself = page.clone()
+        p.heard.clear()
+        p.serve(mut c, mut n, after(now))
+        assert p.heard == ["/market/state"] && c.endings.firm == firm
+        now += 10_000
+    }
+    // A new line begins at nothing, even if everything looks as before.
+    p.itself = itself(1200, 10, 1400, 1480)
+    p.serve(mut c, mut n, after(now))
+    p.itself = itself(1200, 11, 1500, 1580)
+    p.serve(mut c, mut n, after(now + 10_000))
+    assert c.endings.firm == 1581
+    n.stop()
+    n.start()
+    p.serve(mut c, mut n, after(now + 10_001))
+    assert c.endings.firm == 0
+
+    // One block before that slot, and the one of that slot: both pages say that all went well.
+    let (c, n) = (courier(), Pipe.new())
+    let p = program(mut c, mut n)
+    watch(mut c, [1, 2])
+    c.read(block_with(1000, [1]), 1000, after(11_000))
+    c.read(block_with(1001, [2]), 1001, after(11_000))
+    p.blocks = [page_of(1000, [(1, "null")]), page_of(1001, [(2, "null")])]
+    p.serve(mut c, mut n, after(11_100))
+    assert news(mut c, [1, 2]) == [(1001, 2, "null")] && c.endings.unknown == 1
+
+    // It begins anew between its page about the block and the one about itself.
+    watch(mut c, [3])
+    c.read(block_with(1002, [3]), 1002, after(12_000))
+    p.blocks.push(page_of(1002, [(3, "null")]))
+    p.itself = itself(1001, 5, 940, 1000)
+    p.serve(mut c, mut n, after(12_100))
+    assert c.endings.news.is_empty() && c.endings.unknown == 2
+}
+
+test "one question at a time goes out, about the oldest block that the program has" {
+    let (c, n) = (courier(), Pipe.new())
+    let p = program(mut c, mut n)
+    // Nobody waits for anything: there is only the look at the program itself, every ten seconds.
+    c.read(block_with(1010, [1]), 1010, after(11_000))
+    for t in 11u64..61 { p.serve(mut c, mut n, after(t * 1000)) }
+    assert p.heard == ["/market/state", "/market/state", "/market/state", "/market/state", "/market/state"]
+    // Somebody waits: once in a while the program has to hear that, or it writes nothing down.
+    p.heard.clear()
+    watch(mut c, [2, 3, 4])
+    for t in 61u64..662 { p.serve(mut c, mut n, after(t * 1000)) }
+    let woken: u64 = 0
+    for path in p.heard { if path == "/market/results/18446744073709551615" { woken += 1 } }
+    assert woken == 3
+    // Three blocks, the last of which the network has not built on: it is still with us.
+    p.heard.clear()
+    for (slot, note) in [(1020u64, 2u64), (1021, 3), (1023, 4)] {
+        c.read(block_with(slot, [note]), slot, after(661_000))
+        n.read(block_with(slot, [note]), slot, slot - 1, 5)
+    }
+    assert n.holds(1023) && !n.holds(1021)
+    p.serve(mut c, mut n, after(661_001))
+    assert p.heard == ["/market/results/1019"]
+    // The answer to the first question takes its time. Until then there is no second one.
+    c.ask_endings(mut n, after(661_030))
+    let first = questions(mut n)
+    assert first.len() == 1 && first[0].1 == "/market/results/1019"
+    c.ask_endings(mut n, after(661_900))
+    assert questions(mut n).is_empty()
+    let page = page_of(1020, [(2, "null")])
+    // An answer with another number is not ours.
+    assert !c.endings.hear(Said { number: first[0].0 + 1, found: true, from: 0, to: 0 }, page, after(661_901))
+    assert c.endings.hear(Said { number: first[0].0, found: true, from: 0, to: 0 }, page, after(661_901))
+    p.heard.clear()
+    p.blocks = [page_of(1021, [(3, "null")])]
+    p.serve(mut c, mut n, after(661_902))
+    assert p.heard == ["/market/state", "/market/results/1020", "/market/state"]
+    assert news(mut c, [2, 3, 4]) == [(1020, 2, "null"), (1021, 3, "null")]
+    // The next block sends the last one on its way.
+    n.read(block_with(1024, []), 1024, 1023, 5)
+    let _ = questions(mut n)
+    p.heard.clear()
+    p.blocks = [page_of(1023, [(4, SLIPPED)])]
+    p.serve(mut c, mut n, after(662_000))
+    assert p.heard == ["/market/results/1022", "/market/state"] && news(mut c, [4]) == [(1023, 4, SLIPPED)]
+    // An answer that got lost blocks the way for a while, and not for good.
+    watch(mut c, [5])
+    c.read(block_with(1030, [5]), 1030, after(663_000))
+    c.ask_endings(mut n, after(663_001))
+    assert questions(mut n).len() == 1
+    c.ask_endings(mut n, after(700_000))
+    assert questions(mut n).is_empty()
+    c.ask_endings(mut n, after(708_002))
+    assert questions(mut n).len() == 1
+}
+
+test "a real page of the program is read to its last byte" {
+    provide { std.sys.Host } {
+        // The block 487898505 had 549 transactions, and these are four of them.
+        let page = hex(std.sys.Fs.read_text("fixtures/results.hex")?.trim())?
+        let .Some(report) = read_report(page) else { assert false; return }
+        assert page.len() == 4615 && report.slot == 487898505 && report.wrong_from == 0 && report.ran.len() == 4
+        assert base58(report.hash) == "73fvdsz6jV4HTfmFeSQBm478kzTnxbsgyyRN6WaGkj4G"
+        let said = [
+            ("45mGL8HAVR7tTs5HtLJW1LNxtSut1ijBN8ApBaQC93iSeUotQzqyZGqpqZtUjHx6adDG6KpNim8hxeMcPjzWHbkG", "null"),
+            ("5YY4Q6fBfSWaHU5rHc24N5uD6y37cxYE7bsQQtW3r53ENe8mzCN7ju6D7QXKSnLr6ZqgXkBGJki87DMSHxz5hZtP", "{\"InstructionError\":[2,{\"Custom\":1}]}"),
+            ("3Ao4uWGMZW3Dk4pdQM5C8cK4tRC8Q26Wz1ND7VnK9vKAxMFH53RURymz78SM5Hb1Fm4JtnZZr3t17XCDJwZxE7y3", "{\"InstructionError\":[0,\"ComputationalBudgetExceeded\"]}"),
+            ("3BDAxyXbToJdV5bsY1Mwkj2NtrZjmRzw5UG7ySwG5ojY25Q9z2yNKA7PHU81SsvgwvJXMWvEgWCYT3SyqfeqwFE7", "null"),
+        ]
+        for (name, err) in said {
+            let .Some(seal) = seal_from(std.bytes.of_str(name)) else { assert false; return }
+            let one = Landed { slot: 487898505, hash: report.hash, seal, asked_ns: 1, outcome: .Open }
+            assert ending_of(report, page, one) == .Some(std.bytes.of_str(err))
+        }
+        // Wherever it breaks off, nothing on it counts. The same if there is more behind it.
+        for size in 0..page.len() { assert read_report(page[0..size]) is .None }
+        page.push(0)
+        assert read_report(page) is .None
+    }
+}
+
+test "what a page does not say for certain nobody knows" {
+    let good = page_of(1010, [(1, "null"), (2, SLIPPED), (3, "\"InsufficientFundsForFee\"")])
+    assert ending(good, 1010, 1) == .Some("null") && ending(good, 1010, 2) == .Some(SLIPPED)
+    assert ending(good, 1010, 3) == .Some("\"InsufficientFundsForFee\"")
+    // The program was not certain of it, and left it out.
+    assert ending(good, 1010, 4) is .None
+    // The same slot, but another block, or the block of another slot.
+    let all: Vec<Vec<u8>> = [ran(seal_for(1), "null", b"")]
+    assert ending(page_with(1, 0, 1010, hash_of(7), all.clone()), 1010, 1) is .None && ending(good, 1011, 1) is .None
+    // The second run came to something else: from that slot on, or only later.
+    for (wrong_from, known) in [(1u64, false), (1010, false), (1011, true), (0, true)] {
+        assert (ending(page_with(1, wrong_from, 1010, hash_of(1010), all.clone()), 1010, 1) == .Some("null")) == known
+    }
+    // Of the versions we know two.
+    for (version, known) in [(0u8, false), (1, true), (2, true), (3, false)] {
+        assert (ending(page_with(version, 0, 1010, hash_of(1010), all.clone()), 1010, 1) == .Some("null")) == known
+    }
+    let other = good.clone()
+    other[16] = 'C'
+    assert read_report(other) is .None
+
+    // One that failed without a reason that we understand has not gone through.
+    for why in ["", "6001", "true", "{\"InstructionError\":[2", "\"AccountNotFound\" ", "\"A\",\"err\":null", "[]"] {
+        let page = page_with(1, 0, 1010, hash_of(1010), [ran(seal_for(1), why, b"")])
+        assert read_report(page) is .Some(_) && ending(page, 1010, 1) is .None
+    }
+    // Neither has one of which it says both, or something else.
+    for how in [0u8, 1, 3, 255] {
+        let page = page_with(1, 0, 1010, hash_of(1010), [ran(seal_for(1), SLIPPED, b"")])
+        page[85 + 64] = how
+        assert ending(page, 1010, 1) is .None
+    }
+
+    // A program may write into its log whatever it likes, also what looks like another transaction that went through.
+    let forged = ran(seal_for(2), "null", b"")
+    let page = page_with(1, 0, 1010, hash_of(1010), [ran(seal_for(1), "null", forged), ran(seal_for(2), SLIPPED, b"")])
+    assert ending(page, 1010, 1) == .Some("null") && ending(page, 1010, 2) == .Some(SLIPPED)
+    let page = page_with(1, 0, 1010, hash_of(1010), [ran(seal_for(1), "null", forged)])
+    assert ending(page, 1010, 1) == .Some("null") && ending(page, 1010, 2) is .None
+}
+
+test "whoever waits for one that the program does not know hears nothing" {
+    let (c, n) = (courier(), Pipe.new())
+    let p = program(mut c, mut n)
+    watch(mut c, [1, 2, 3, 4, 5])
+    for (slot, note) in [(1010u64, 1u64), (1011, 2), (1012, 3), (1013, 4), (1014, 5)] { c.read(block_with(slot, [note, 90 + note]), slot, after(11_000)) }
+    // It has written nothing down before 1012. In that one it was not certain, the next page is broken, and only the last is good.
+    let broken = page_of(1013, [(4, "null")])
+    broken.push(1)
+    p.blocks = [page_of(1012, [(93, "null")]), move broken, page_of(1014, [(5, "null")])]
+    p.serve(mut c, mut n, after(11_100))
+    assert news(mut c, [1, 2, 3, 4, 5]) == [(1014, 5, "null")] && c.endings.told == 1 && c.endings.unknown == 4
+    // One answer is enough for all the blocks that it has passed over.
+    assert p.heard == ["/market/results/18446744073709551615", "/market/results/1009", "/market/results/1012", "/market/results/1013", "/market/state"]
+    // Nobody asks for them again, although somebody wants to know once more.
+    p.heard.clear()
+    for note in 1u64..5 { assert c.endings.want(seal_for(note), after(11_200)) == .Some((1009 + note, .None)) }
+    p.serve(mut c, mut n, after(11_300))
+    assert p.heard.is_empty()
+}
+
+/// Somebody subscribes for the transaction with this note, with something behind its signature or not.
+priv fn says(note: u64, more: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"signatureSubscribe\",\"params\":[\"${base58(seal_for(note))}\"$more]}"
+}
+
+test "a subscription for a transaction that is in a block already" {
+    let mask: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+    let (c, n) = (courier(), Pipe.new())
+    let p = program(mut c, mut n)
+    for note in [1u64, 2, 3] { assert c.take(swap(note), after(10_500)) == .Taken }
+    p.serve(mut c, mut n, after(10_600))
+    c.read(block_with(1010, [1, 2, 3]), 1010, after(11_000))
+    p.blocks.push(page_of(1010, [(1, SLIPPED), (2, "null")]))
+    p.serve(mut c, mut n, after(11_300))
+    // The program knew that somebody may ask. Nobody has, so it was not asked for that block.
+    assert p.heard == ["/market/results/18446744073709551615"] && c.endings.news.is_empty()
+
+    let client = WsClient.new(after(11_300))
+    let next_sub: u64 = 1
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(says(1, ",{\"commitment\":\"processed\"}"))))
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(says(2, ",{\"enableReceivedNotification\":true}"))))
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(says(3, ",{\"enableReceivedNotification\":null}"))))
+    let (keep, changed) = client.process_inbox(mut next_sub, mut c, after(11_400))
+    assert keep && changed && client.subs.len() == 3
+    // Three numbers, and for the one that asked for it that the signature is in a block. That is a word, and no `err`.
+    let frames = decode_server_frames(client.outbox.view_of())
+    assert frames.len() == 4
+    let early = std.json.Cursor.new(frames[2].1).field("params")?
+    assert early.field("subscription")?.as_u64()? == 2 && early.field("result")?.field("context")?.field("slot")?.as_u64()? == 1010
+    assert early.field("result")?.field("value")?.as_str()? == "receivedSignature"
+    for i in [0u64, 1, 3] { assert std.json.Cursor.new(frames[i].1).field("result")?.as_u64()? == std.num.min(i, 2) + 1 }
+
+    // The program still has the page. It does not know the third one, so that one stays open.
+    client.outbox.clear()
+    p.serve(mut c, mut n, after(11_401))
+    for one in std.mem.take(mut c.endings.news) {
+        let (ok, removed) = client.on_signature(one.slot, one.seal, one.err)
+        assert ok && removed
+    }
+    let told = decode_server_frames(client.outbox.view_of())
+    assert told.len() == 2 && client.subs.len() == 1
+    let failed = std.json.Cursor.new(told[0].1).field("params")?
+    assert failed.field("subscription")?.as_u64()? == 1 && failed.field("result")?.field("context")?.field("slot")?.as_u64()? == 1010
+    assert failed.field("result")?.field("value")?.raw()?.eq(std.bytes.of_str("{\"err\":$SLIPPED}"))
+    assert std.json.Cursor.new(told[1].1).field("params")?.field("result")?.field("value")?.raw()?.eq(b"{\"err\":null}")
+
+    // Whoever comes later still gets the same answer at once, and nobody asks the program again.
+    client.outbox.clear()
+    p.heard.clear()
+    client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(says(1, ""))))
+    let (keep, changed) = client.process_inbox(mut next_sub, mut c, after(12_000))
+    let again = decode_server_frames(client.outbox.view_of())
+    assert keep && !changed && client.subs.len() == 1 && again.len() == 2
+    assert std.json.Cursor.new(again[1].1).field("params")?.field("result")?.field("value")?.raw()?.eq(std.bytes.of_str("{\"err\":$SLIPPED}"))
+    p.serve(mut c, mut n, after(12_001))
+    assert p.heard.is_empty()
+
+    // Neither these nor any other method answers for a transaction that is only in a block.
+    for (request, code) in [
+        (says(1, ",{\"enableReceivedNotification\":1}"), -32602i64),
+        (says(1, ",[true]"), -32602),
+        ("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"getSignatureStatuses\",\"params\":[[\"${base58(seal_for(1))}\"]]}", -32601),
+        ("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"logsSubscribe\",\"params\":[\"all\"]}", -32601),
+    ] {
+        client.outbox.clear()
+        client.inbox.push_bytes(mask_frame(true, WS_OP_TEXT, mask, std.bytes.of_str(request)))
+        let (keep, changed) = client.process_inbox(mut next_sub, mut c, after(12_100))
+        let refused = decode_server_frames(client.outbox.view_of())
+        assert keep && !changed && refused.len() == 1
+        assert std.json.Cursor.new(refused[0].1).field("error")?.field("code")?.as_i64()? == code
+    }
+}
+
+/// Any signature, another one for every number.
+priv fn seal_no(i: u64) -> [u8; 64] {
+    let seal: [u8; 64] = [0; 64]
+    seal[0] = (i & 0xff).to_u8()
+    seal[1] = ((i >> 8) & 0xff).to_u8()
+    seal
+}
+
+test "only so many are remembered, the newest ones, and each of them once" {
+    let e = Endings.new()
+    for i in 0u64..(LANDED_MAX + 1) { e.land(10_000 + i / 3, hash_of(1), seal_no(i), 0) }
+    assert LANDED_MAX == 4096 && e.landed.len() == LANDED_MAX - LANDED_MAX / 8 + 1
+    assert e.want(seal_no(LANDED_MAX / 8 - 1), after(5)) is .None
+    assert e.want(seal_no(LANDED_MAX / 8), after(5)) == .Some((10_000 + LANDED_MAX / 24, .None))
+    // The same one again: somebody handed it in, and somebody else waits for it.
+    let e = Endings.new()
+    e.land(1010, hash_of(1010), seal_for(1), 0)
+    e.land(1010, hash_of(1010), seal_for(2), 0)
+    e.land(1010, hash_of(1010), seal_for(1), 77)
+    assert e.landed.len() == 2 && e.landed[0].asked_ns == 77 && e.landed[1].asked_ns == 0
+    // Who asks first counts.
+    let _ = e.want(seal_for(1), after(9))
+    assert e.landed[0].asked_ns == 77
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"at\":1")
+    e.told = 3
+    e.unknown = 2
+    e.firm = 1001
+    push_endings(mut out, e)
+    out.push_byte('}')
+    assert out.view_of().eq(b"{\"at\":1,\"endings\":{\"told\":3,\"unknown\":2,\"waiting\":1,\"from\":1001}}")
+}
+
+/// Answers at the other end of a real line whatever has come there.
+priv fn Program.answer(mut p: Program, line: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let bytes = recv_available(line)
+    let at: u64 = if bytes.view_of().starts_with(b"HTTP/1.1 200 OK\r\n\r\n") { 19 } else { 0 }
+    while at < bytes.len() {
+        let end = at + 4 + std.bytes.load_u32_le(bytes, at).to_u64()
+        if bytes[at + 4] == 2 {
+            let path = std.bytes.to_str(bytes[at + 13..end]) ?? "?"
+            let page = p.page(path)
+            let size = if page is .Some(one) { one.len() } else { 0 }
+            let said = std.bytes.Bytes.new()
+            said.push_u32_le((9 + size).to_u32())
+            said.push_bytes(bytes[at + 5..at + 13])
+            said.push_byte(if page is .Some(_) { 1 } else { 0 })
+            if page is .Some(one) { said.push_bytes(one) }
+            std.sys.Net.send(line, said)?
+            p.heard.push(path)
+        }
+        at = end
+    }
+}
+
+/// What the node does in every round, once the callers are served.
+priv fn go_round(mut desk: Desk, mut poll: std.sys.Poller, mut l: Ledger, ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    l.courier.ask_endings(mut l.pipe, after(ms))
+    desk.tell(mut l.pipe, mut poll)
+    desk.notify_blocks(mut l, mut poll)
+}
+
+test "from the block over the pipe to the WebSocket: a failed transaction, a visitor's question, and a program that goes away" {
+    provide { std.sys.Host } {
+        let (listener, addr) = test_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let desk = Desk.new()
+        let l = Ledger.new(1, 50093, courier())
+        let pages = Pages { live: [], nodes: [], coins: [] }
+
+        // Somebody at a WebSocket waits for three transactions.
+        let peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        desk.welcome(listener, mut poll, after(0))
+        let ws = pending_caller_fd(desk).to_u64() + FIRST_CALLER
+        std.sys.Net.send(peer, b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+        std.sys.Net.set_nonblocking(peer, true)?
+        desk.serve(mut poll, ws, pages, mut l, after(1))
+        for note in [1u64, 2, 3] {
+            let request = "{\"jsonrpc\":\"2.0\",\"id\":$note,\"method\":\"signatureSubscribe\",\"params\":[\"${base58(seal_for(note))}\",{\"commitment\":\"processed\"}]}"
+            std.sys.Net.send(peer, mask_frame(true, WS_OP_TEXT, [1, 2, 3, 4], std.bytes.of_str(request)))?
+        }
+        desk.serve(mut poll, ws, pages, mut l, after(2))
+        assert l.courier.watch_seals.len() == 3
+        let _ = recv_available(peer)
+
+        let p = Program { itself: itself(700, 4, 640, 690), blocks: [], heard: [] }
+        let pipe: u64 = 0
+        {
+            let line = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move line)
+            desk.welcome(listener, mut poll, after(3))
+            pipe = pending_caller_fd(desk).to_u64() + FIRST_CALLER
+            std.sys.Net.send(line, std.bytes.of_str("GET /pipe HTTP/1.1\r\nX-Send-Key: $WORD\r\n\r\n"))?
+            std.sys.Net.set_nonblocking(line, true)?
+            desk.serve(mut poll, pipe, pages, mut l, after(4))
+            assert desk.pipe >= 0
+
+            // Its second run comes in, and the block with the first two of them behind that.
+            for ms in [10u64, 10_010, 20_010] {
+                if ms == 10_010 { p.itself = itself(700, 5, 940, 1000) }
+                if ms == 20_010 {
+                    l.courier.read(block_with(1010, [1, 2]), 1010, after(ms))
+                    l.pipe.read(block_with(1010, [1, 2]), 1010, 1009, 5)
+                    go_round(mut desk, mut poll, mut l, ms)
+                    // That it stands in a block is no answer. Only when the next one is there does the program get to see it.
+                    assert l.courier.matched_sigs.is_empty() && recv_available(peer).is_empty()
+                    l.pipe.read(block_with(1011, []), 1011, 1010, 5)
+                    p.blocks.push(page_of(1010, [(1, SLIPPED), (2, "null")]))
+                }
+                for _ in 0..4 {
+                    go_round(mut desk, mut poll, mut l, ms)
+                    p.answer(line)?
+                    desk.serve(mut poll, pipe, pages, mut l, after(ms))
+                    if ms < 20_010 { assert l.courier.endings.told == 0 && recv_available(peer).is_empty() }
+                }
+            }
+            go_round(mut desk, mut poll, mut l, 20_011)
+            assert p.heard.contains("/market/results/1009") && l.courier.endings.told == 2
+            let frames = decode_server_frames(recv_available(peer))
+            assert frames.len() == 2 && l.courier.watch_seals == [seal_for(3)]
+            assert std.json.Cursor.new(frames[0].1).field("params")?.field("result")?.field("value")?.raw()?.eq(std.bytes.of_str("{\"err\":$SLIPPED}"))
+            assert std.json.Cursor.new(frames[1].1).field("params")?.field("result")?.field("value")?.raw()?.eq(b"{\"err\":null}")
+
+            // What a visitor asks goes through the same pipe right before a question of ours, and each gets the answer to its own.
+            let visitor = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move visitor)
+            desk.welcome(listener, mut poll, after(30_005))
+            let him = pending_caller_fd(desk).to_u64() + FIRST_CALLER
+            std.sys.Net.send(visitor, b"GET /market/coins HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+            std.sys.Net.set_nonblocking(visitor, true)?
+            desk.serve(mut poll, him, pages, mut l, after(30_010))
+            l.courier.ask_endings(mut l.pipe, after(30_010))
+            desk.tell(mut l.pipe, mut poll)
+            p.heard.clear()
+            p.answer(line)?
+            assert p.heard == ["/market/coins", "/market/state"]
+            desk.serve(mut poll, pipe, pages, mut l, after(30_011))
+            let page = recv_available(visitor)
+            assert page.view_of().starts_with(b"HTTP/1.1 200 OK\r\n") && http_body(page.view_of()).eq(b"[7]")
+            assert l.courier.endings.question is .None && l.courier.endings.firm == 1001
+        }
+
+        // The program goes away, and then the third one turns up in a block. Nobody knows how it ended, and nobody says that it is well.
+        desk.serve(mut poll, pipe, pages, mut l, after(30_012))
+        assert desk.pipe < 0 && !l.pipe.open
+        l.courier.read(block_with(1012, [3]), 1012, after(30_013))
+        l.pipe.read(block_with(1012, [3]), 1012, 1011, 5)
+        for ms in [30_014u64, 31_000, 60_000, 80_000] { go_round(mut desk, mut poll, mut l, ms) }
+        assert recv_available(peer).is_empty() && l.courier.watch_seals == [seal_for(3)]
+        assert l.courier.endings.told == 2 && l.courier.endings.unknown == 1
+    }
+}

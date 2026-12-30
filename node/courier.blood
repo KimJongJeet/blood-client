@@ -10,8 +10,8 @@ namespace bloodclient
 @derive(Copy, Eq, Show)
 pub enum Fate {
     Waiting,
-    /// We read it in the block of this slot, so long after it came to us. It may have failed there: what a
-    /// transaction did takes replay to know.
+    /// We read it in the block of this slot, so long after it came to us. It may have failed there: how it ended
+    /// only somebody can say who runs it (`Endings`).
     Read { slot: u64, ms: u64 },
     /// Its blockhash ran out, and no leader takes it any more.
     Over,
@@ -85,7 +85,9 @@ pub struct Courier {
     recent_leaders: Vec<[u8; 32]>
     upcoming: Vec<[u8; 32]>
     upcoming_turn: u64
-    landed_sigs: Vec<(u64, [u8; 64])>
+    /// What became of the transactions that we read in blocks.
+    endings: Endings
+    /// Those that somebody at a WebSocket waits for, and the ones among them that just turned up in a block.
     watch_seals: Vec<[u8; 64]>
     matched_sigs: Vec<(u64, [u8; 64])>
     blocks_seen: u64
@@ -135,9 +137,6 @@ priv const RUSH: u64 = 80
 priv const RECENT_LEADERS_MAX: u64 = 4
 priv const FANOUT_MAX: u64 = 3
 
-/// Landed transaction signatures remembered for immediate signatureSubscribe resolution.
-priv const LANDED_MAX: u64 = 4096
-
 /// Lines at the same time, and errands on one of them before recycling the warm QUIC connection.
 priv const VISITS_MAX: u64 = 64
 priv const HANDED_MAX: u64 = 10_000
@@ -184,7 +183,7 @@ pub fn Courier.new(secret: [u8; 32], trust: Trust, word: [u8]) -> Courier {
         recent_leaders: []
         upcoming: []
         upcoming_turn: 0
-        landed_sigs: []
+        endings: Endings.new()
         watch_seals: []
         matched_sigs: []
         blocks_seen: 0
@@ -301,12 +300,6 @@ fn Courier.is_awake(c: Courier, now: Now) -> bool {
     false
 }
 
-/// Records a landed signature in the bounded ring.
-fn Courier.remember_landed(mut c: Courier, slot: u64, seal: [u8; 64]) {
-    if c.landed_sigs.len() >= LANDED_MAX { c.landed_sigs.drop_front(1) }
-    c.landed_sigs.push((slot, seal))
-}
-
 /// Looks for our errands in a block that passed just now.
 pub fn Courier.read(mut c: Courier, x: Reading, slot: u64, now: Now) {
     if c.hashes.len() >= HASHES_MAX { c.hashes.drop_front(1) }
@@ -323,7 +316,7 @@ pub fn Courier.read(mut c: Courier, x: Reading, slot: u64, now: Now) {
             if c.errands[i].fate == .Over { c.tale.over -= 1 }
             c.tale.read += 1
             c.errands[i].fate = .Read { slot, ms: (now.ns - c.errands[i].came_ns) / 1_000_000 }
-            c.remember_landed(slot, seal)
+            c.endings.land(slot, x.last, seal, 0)
             break
         }
         if c.errands[i].fate == .Waiting && c.age_of(c.errands[i].hash) is .Some(age) && age >= HASH_BLOCKS { c.give_up(i) }
@@ -335,24 +328,17 @@ pub fn Courier.read(mut c: Courier, x: Reading, slot: u64, now: Now) {
             for s in x.signed {
                 if std.bytes.load_u64_le(x.body, s.seal) != start || !x.body[s.seal..s.seal + SIGNATURE].eq(seal) { continue }
                 c.matched_sigs.push((slot, seal))
-                c.remember_landed(slot, seal)
+                c.endings.land(slot, x.last, seal, now.ns)
                 break
             }
         }
     }
 }
 
-/// Returns the slot where `seal` was already observed as landed, if known.
-pub fn Courier.landed_slot(c: Courier, seal: [u8; 64]) -> Option<u64> {
-    for e in c.errands {
-        if e.seal == seal && e.fate is .Read { slot, .. } { return .Some(slot) }
-    }
-    let i = c.landed_sigs.len()
-    while i > 0 {
-        i -= 1
-        if c.landed_sigs[i].1 == seal { return .Some(c.landed_sigs[i].0) }
-    }
-    .None
+/// Asks the program at the other end of the pipe how those ended that somebody waits for.
+pub fn Courier.ask_endings(mut c: Courier, mut n: Pipe, now: Now) {
+    let keen = !c.watch_seals.is_empty() || c.tale.waiting > 0
+    c.endings.ask(mut n, keen, now)
 }
 
 /// Returns the blockhash recorded for `slot`, if still in `hashes`.
@@ -395,7 +381,7 @@ priv fn Courier.give_up(mut c: Courier, i: u64) {
 /// Takes back what we read in a block that the network went on without.
 pub fn Courier.forget(mut c: Courier, slot: u64) {
     c.hashes.retain { one => one.0 != slot }
-    c.landed_sigs.retain { one => one.0 != slot }
+    c.endings.forget(slot)
     c.matched_sigs.retain { one => one.0 != slot }
     for i in 0..c.errands.len() {
         let .Read { slot: of, .. } = c.errands[i].fate else { continue }

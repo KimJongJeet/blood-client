@@ -112,6 +112,7 @@ pub fn render_live(mut c: Client, l: Ledger, now: Now) -> Vec<u8> {
     push_lane(mut out, l.lane)
     push_past(mut out, l)
     push_tale(mut out, l.courier.tale)
+    push_endings(mut out, l.courier.endings)
     push_prophet(mut out, l.schedule, l.courier.tale.prewarmed, l.courier.tale.prewarm_hits, l.courier.tale.forward_fanouts, l.courier.upcoming_warm())
     push_number(mut out, "tap_clients", l.tap.clients)
     push_number(mut out, "tvuShreds", l.tvu_shreds)

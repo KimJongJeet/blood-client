@@ -3,6 +3,9 @@
 /// Touches no socket and no clock directly. Supports `slotSubscribe`, `blocksSubscribe`, and
 /// `signatureSubscribe` (with one-shot auto-unsubscribe) under strict per-client memory, frame,
 /// and subscription caps so external subscribers can never starve gossip or repair.
+///
+/// A signature in a block is not a transaction that went through. `signatureNotification` goes out once
+/// `Endings` knows how it ended, and as long as nobody knows, nothing does.
 namespace bloodclient
 
 /// Hard bounds keeping WebSocket traffic strictly isolated from gossip and repair.
@@ -235,7 +238,8 @@ pub fn ws_push_frame(mut out: std.bytes.Bytes, opcode: u8, payload: [u8]) {
 pub enum WsSub {
     Slot { id: u64 }
     Blocks { id: u64 }
-    Signature { id: u64, seal: [u8; 64] }
+    /// `early`: it also wants to hear that we have read the signature, before anybody knows how it ended.
+    Signature { id: u64, seal: [u8; 64], early: bool }
 }
 
 /// Snapshot of a verified block for WebSocket notifications.
@@ -312,7 +316,7 @@ priv fn WsClient.queue_text(mut c: WsClient, payload: [u8]) -> bool {
 
 /// Processes all complete WebSocket frames currently in `c.inbox`.
 /// Returns `(keep_alive, sig_subs_changed)`.
-pub fn WsClient.process_inbox(mut c: WsClient, mut next_sub: u64, courier: Courier, now: Now) -> (bool, bool) {
+pub fn WsClient.process_inbox(mut c: WsClient, mut next_sub: u64, mut courier: Courier, now: Now) -> (bool, bool) {
     let at: u64 = 0
     let keep = true
     let sig_changed = false
@@ -335,7 +339,7 @@ pub fn WsClient.process_inbox(mut c: WsClient, mut next_sub: u64, courier: Couri
                 } else if opcode == WS_OP_TEXT {
                     if c.in_frag { keep = false; break }
                     if fin {
-                        let (ok, changed) = c.handle_rpc(payload, mut next_sub, courier)
+                        let (ok, changed) = c.handle_rpc(payload, mut next_sub, mut courier, now)
                         if changed { sig_changed = true }
                         if !ok { keep = false; break }
                     } else {
@@ -348,7 +352,7 @@ pub fn WsClient.process_inbox(mut c: WsClient, mut next_sub: u64, courier: Couri
                     if fin {
                         let whole = std.mem.take(mut c.frag)
                         c.in_frag = false
-                        let (ok, changed) = c.handle_rpc(whole, mut next_sub, courier)
+                        let (ok, changed) = c.handle_rpc(whole, mut next_sub, mut courier, now)
                         if changed { sig_changed = true }
                         if !ok { keep = false; break }
                     }
@@ -438,12 +442,28 @@ pub fn render_block_notification(sub_id: u64, b: WsBlock) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Renders a Solana `signatureNotification` JSON payload.
-pub fn render_signature_notification(sub_id: u64, slot: u64) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(160)
+/// Renders a Solana `signatureNotification` JSON payload. `err` is JSON: `null` only for a transaction that went through.
+pub fn render_signature_notification(sub_id: u64, slot: u64, err: [u8]) -> Vec<u8> {
+    let value = std.bytes.Bytes.with_capacity(16 + err.len())
+    value.push_str("{\"err\":")
+    value.push_bytes(err)
+    value.push_byte('}')
+    render_signature_value(sub_id, slot, value)
+}
+
+/// Renders the `signatureNotification` that says no more than that the signature is in a block. Only for whoever has asked
+/// for it (`enableReceivedNotification`): others might take it for success.
+pub fn render_signature_received(sub_id: u64, slot: u64) -> Vec<u8> {
+    render_signature_value(sub_id, slot, b"\"receivedSignature\"")
+}
+
+priv fn render_signature_value(sub_id: u64, slot: u64, value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(160 + value.len())
     out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"signatureNotification\",\"params\":{\"result\":{\"context\":{\"slot\":")
     out.push_u64(slot)
-    out.push_str("},\"value\":{\"err\":null}},\"subscription\":")
+    out.push_str("},\"value\":")
+    out.push_bytes(value)
+    out.push_str("},\"subscription\":")
     out.push_u64(sub_id)
     out.push_str("}}")
     out.into_vec()
@@ -486,8 +506,21 @@ priv fn extract_param_str(cur: std.json.Cursor) -> Option<str> {
     }
 }
 
+/// Extracts `enableReceivedNotification` from `params[1]` of `signatureSubscribe`, `false` if it is not there.
+/// `None` if it is anything but a boolean.
+priv fn extract_early(cur: std.json.Cursor) -> Option<bool> {
+    try {
+        let .Some(params) = cur.opt_field("params")? else { return .Some(false) }
+        let options = params.index(1) catch { std.json.Bad { .. } => return .Some(false) }
+        if options.kind()? == .Null { return .Some(false) }
+        .Some(options.opt_bool("enableReceivedNotification")? ?? false)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
 /// Handles one JSON-RPC 2.0 text frame. Returns `(outbox_ok, sig_subs_changed)`.
-priv fn WsClient.handle_rpc(mut c: WsClient, payload: [u8], mut next_sub: u64, courier: Courier) -> (bool, bool) {
+priv fn WsClient.handle_rpc(mut c: WsClient, payload: [u8], mut next_sub: u64, mut courier: Courier, now: Now) -> (bool, bool) {
     let cur = std.json.Cursor.new(payload)
     let kind: Option<std.json.Kind> = try {
         let k = cur.kind()?
@@ -553,17 +586,21 @@ priv fn WsClient.handle_rpc(mut c: WsClient, payload: [u8], mut next_sub: u64, c
         let .Some(seal) = seal_from(std.bytes.of_str(sig_str)) else {
             return (c.queue_text(json_rpc_error(id_raw, -32602, "Invalid signature")), false)
         }
+        let .Some(early) = extract_early(cur) else {
+            return (c.queue_text(json_rpc_error(id_raw, -32602, "Invalid params")), false)
+        }
         if c.subs.len() >= WS_SUBS_MAX {
             return (c.queue_text(json_rpc_error(id_raw, -32005, "Too many subscriptions")), false)
         }
         let sub_id = next_sub
         next_sub += 1
         if !c.queue_text(json_rpc_result_u64(id_raw, sub_id)) { return (false, false) }
-        // If already landed in a verified block, fire immediately and auto-remove (one-shot).
-        if courier.landed_slot(seal) is .Some(slot) {
-            return (c.queue_text(render_signature_notification(sub_id, slot)), false)
+        // Already landed in a verified block: if we know how it ended, fire immediately (one-shot). If not, we ask.
+        if courier.endings.want(seal, now) is .Some((slot, known)) {
+            if known is .Some(err) { return (c.queue_text(render_signature_notification(sub_id, slot, err)), false) }
+            if early && !c.queue_text(render_signature_received(sub_id, slot)) { return (false, false) }
         }
-        c.subs.push(.Signature { id: sub_id, seal })
+        c.subs.push(.Signature { id: sub_id, seal, early })
         return (true, true)
     }
 
@@ -607,17 +644,29 @@ pub fn WsClient.on_block(mut c: WsClient, b: WsBlock) -> bool {
     true
 }
 
-/// Pushes `signatureNotification` for any matching `signatureSubscribe` and auto-removes it.
+/// The signature has turned up in a block. Tells those who want to hear of that, and leaves the subscription: how
+/// the transaction ended is still to come. Returns `false` if the client's outbox exceeds `WS_OUTBOX_MAX`.
+pub fn WsClient.on_received(mut c: WsClient, slot: u64, seal: [u8; 64]) -> bool {
+    if c.closing { return true }
+    for sub in c.subs {
+        if sub is .Signature { id, seal: want, early } && early && want == seal {
+            if !c.queue_text(render_signature_received(id, slot)) { return false }
+        }
+    }
+    true
+}
+
+/// Pushes `signatureNotification` with `err` for any matching `signatureSubscribe` and auto-removes it.
 /// Returns `(outbox_ok, removed_any)`.
-pub fn WsClient.on_signature(mut c: WsClient, slot: u64, seal: [u8; 64]) -> (bool, bool) {
+pub fn WsClient.on_signature(mut c: WsClient, slot: u64, seal: [u8; 64], err: [u8]) -> (bool, bool) {
     if c.closing { return (true, false) }
     let removed = false
     let i: u64 = 0
     while i < c.subs.len() {
-        if c.subs[i] is .Signature { id, seal: want } && want == seal {
+        if c.subs[i] is .Signature { id, seal: want, .. } && want == seal {
             let _ = c.subs.try_remove(i)
             removed = true
-            if !c.queue_text(render_signature_notification(id, slot)) { return (false, true) }
+            if !c.queue_text(render_signature_notification(id, slot, err)) { return (false, true) }
         } else {
             i += 1
         }
