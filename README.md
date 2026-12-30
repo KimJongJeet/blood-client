@@ -60,7 +60,7 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 
 | | |
 | --- | --- |
-| **Live** | Reading and checking every block, over Turbine and repair<br>Accounts from the validators' snapshots, each with the slot at which it is exact<br>The trades of the coin programs, run by our own engine<br>JSON-RPC and WebSocket, Yellowstone gRPC, ShredStream<br>Signed transactions straight to the next leaders over QUIC<br>Proofs of blocks and transactions that your browser checks by itself<br>[Blood Studio](https://bloodclient.app/studio), which compiles Blood to a Solana program in a sandbox<br>The swap program, version 1, on mainnet |
+| **Live** | Reading and checking every block, over Turbine and repair<br>Accounts from the validators' snapshots, each with the slot at which it is exact<br>The trades of the coin programs, run by our own engine<br>Which wallets bought a coin together, each time with the transaction<br>JSON-RPC and WebSocket, Yellowstone gRPC, ShredStream<br>Signed transactions straight to the next leaders over QUIC<br>Proofs of blocks and transactions that your browser checks by itself<br>[Blood Studio](https://bloodclient.app/studio), which compiles Blood to a Solana program in a sandbox<br>The swap program, version 1, on mainnet |
 | **Built and tested, not live** | [A JIT](#the-jit) for Solana programs, written in Blood<br>Version 2 of the swap program, the Prop-AMM<br>Parallel execution of whole blocks, bank hash included<br>Checking the vote certificates of Alpenglow<br>The regional relay (`blood-edge/`) |
 | **Not yet** | Running every transaction of the chain, and with it a bank hash of our own that matches the chain's<br>Voting<br>Starting a coin at the [launchpad](https://bloodclient.app/launchpad), whose door is still shut |
 
@@ -134,7 +134,10 @@ RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
 <table>
   <tr>
     <td width="50%"><a href="https://screener.bloodclient.app"><img src="docs/images/screener.jpg" alt="The screener with its live list of coins"></a></td>
-    <td width="50%"><img src="docs/images/coin.jpg" alt="The page of a coin with chart, trades and swap"></td>
+    <td width="50%"><img src="docs/images/coin.jpg" alt="The page of a coin with chart, trades, holders and swap"></td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/images/map.jpg" alt="The bubble map of a coin: a bubble for every holder, and in one colour those who bought it together or sent it to each other. Beside it every group, with what it bought and what it still holds"></td>
   </tr>
   <tr>
     <td><a href="https://bloodclient.app/clients"><img src="docs/images/clients.jpg" alt="What Solana's nodes run: a blood tube for every client, as full as it has nodes"></a></td>

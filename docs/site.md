@@ -44,7 +44,7 @@ Without `STATE_URL` and `NODE_URL` the site asks our public RPC for balances and
 | `/shreds`, `/race`, `/physics` | Shreds as they come in, a race against another stream that you start yourself, and what a leader's blocks look like on the way | Node, state server |
 | `/verify-rpc` | Answers of the RPC with their proof, checked in your browser. Change one and see it refused | RPC |
 | `/nodes`, `/clients`, `/reach`, `/pulse`, `/record` | Every node, what it runs, how far away it is, the packets of every second, and the last signed record cut open byte by byte | Node |
-| `/screener`, `/screener/[mint]` | The live list of coins, and a page for each with its chart, trades, holders and a box to trade it | Engine, node, RPC |
+| `/screener`, `/screener/[mint]` | The live list of coins, and a page for each with its chart, trades and holders, a map of who belongs together, and a box to trade it | Engine, node, RPC |
 | `/swap`, `/pools`, `/pools/[address]` | Swaps, and the pools of our own program: open one, add and take out liquidity | RPC, engine |
 | `/launchpad` | The coins that were started here, each a vessel that fills with blood, and the form to start one. Its door is still shut | Engine |
 | `/alpenglow`, `/zk` | Solana's next way to agree on blocks, and its compressed accounts | Node, state server |
@@ -83,7 +83,9 @@ The pages ask the site's own server, and that asks the node, the engine and the 
 | `/api/stream` | Blocks, trades and fees as they come (server-sent events) | Never |
 | `/api/about/[mint]` | Name, picture, description and links of a coin. They are read from the mint's metadata; the file behind it lies where the coin's creator has put it, on IPFS or Arweave as a rule | 1 hour |
 | `/api/coin-image/[mint]` | The picture of a coin, fetched by our server from the address in its metadata | 1 day |
-| `/api/safety/[mint]`, `/api/maker/[wallet]` | Who holds a coin and how those wallets belong together, and what else its creator has launched | 30 s |
+| `/api/holders/[mint]` | Who holds a coin, a hundred at a time in the order you ask for, and what is known of one of them: what it paid, made and sold, and who sent it its first SOL | 2 s, 15 s |
+| `/api/forensics/[mint]` | Which wallets bought a coin together, which passed it on, and what they still hold | 8 s |
+| `/api/safety/[mint]`, `/api/maker/[wallet]` | What a coin's creator can still change, who holds its liquidity, and what else that wallet has launched | 30 s |
 | `/api/tokens`, `/api/tokens/[mint]`, `/api/tokens/search` | The tokens of the swap card | 15 to 20 s |
 | `/api/pools`, `/api/pools/[address]` | The pools of our own swap program | 5 s, 1 s |
 | `/api/curve/[mint]`, `/api/launch-curve/[mint]`, `/api/venues/[one]/[other]` | The curve or the pools behind a coin at pump.fun, Raydium and Meteora, with all that the browser needs to work out a swap to the last unit and to build it | 1 s |
@@ -137,6 +139,20 @@ The engine ([`svm/`](../svm)) does run them. It takes the accounts of a pool fro
 The engine also finds the new coins of two more launchpads, Meteora DBC and Raydium LaunchLab, and tells them in the same form as the node does those of pump.fun (`/market/pads`). `/api/coins` lays the two lists together.
 
 The list has a tab with the coins you gave a star. They stay in your browser. Its other tabs, sorting and filters stand in the address, so a link shows the same list.
+
+## Who belongs together
+
+![The bubble map of a coin. Every holder is a bubble: the ring is the most it ever had, what fills it is what it has now. Nine groups are outlined, and beside the map stands why each of them belongs together, what it bought and what it still holds](images/map.jpg)
+
+[`lib/forensics/judge.ts`](../web/src/lib/forensics/judge.ts) decides which wallets belong together, and how sure that is:
+
+- **A bundle** is a proof: they bought in one transaction, or in one bundle.
+- **Linked** are wallets of which one sent the other coins, whose money ends up in one place after they have sold, or that got their first SOL from the same purse.
+- **Nothing** follows from a purse that has started more than a hundred wallets, such as an exchange, a bridge or a bot, nor from buying in the same slot.
+
+Every line on the map says why it is there and links the transaction, so that you can look for yourself. Of a coin that is older than the engine's books the first trades are missing. Then the sums say that they are the least it can be, and the page does not claim that nobody bundled the launch.
+
+[`lib/forensics/lay.ts`](../web/src/lib/forensics/lay.ts) lays the bubbles out, [`paint.ts`](../web/src/lib/forensics/paint.ts) draws them. The trades, the early buyers and the risk read the same picture, so all of the page says the same.
 
 ## The screener's own address
 
