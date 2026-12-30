@@ -8,7 +8,7 @@ import { isGone } from "./forensics/words";
 import { type About, allOf, type Apart, type Came, countedAt, FIRST_VIEW, found, type Head, type Held, inFirstBlock, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type One, type Owner, type Page, type Part, readFirst, readLine, readMarks, readOldPages, readOldSteps, readPosition, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Stranger, strangersOf, type Tied, type View, WHALE } from "./holders-read";
 import { askHeld, readHeldBy, readNow, readOwners, readWhose } from "./holders-server";
 import { lastGood } from "./last-good";
-import { isAddress, list, record } from "./market-read";
+import { isAddress, list, record, whole } from "./market-read";
 import { readMarket, readMarketPage, RESTART_SECONDS } from "./node";
 import { isLockAccount } from "./safety-read";
 import { slotPace } from "./slot-pace";
@@ -23,7 +23,7 @@ const [ROWS, AMONG, ASKED] = [100, 1_000, 100];
 /** Whoever came within the first hour is early. The tape has a hundred trades on a page, and most of them bought in the first ones. */
 const [EARLY_MS, FIRST_TRADES] = [3_600_000, [100, 200, 300]];
 /** How long an answer counts as new. */
-const [DID_SECONDS, MARKS_SECONDS] = [10, 20];
+const [ABOUT_SECONDS, DID_SECONDS, MARKS_SECONDS] = [5, 10, 20];
 
 const inHundreds = <T>(all: readonly T[]) => Array.from({ length: Math.ceil(all.length / ASKED) }, (_, i) => all.slice(i * ASKED, (i + 1) * ASKED));
 
@@ -161,8 +161,9 @@ export async function readOne(mint: string, wallet: string): Promise<One | null>
 
 /** A page of a coin's list, in the order that somebody wants to see it. Null if nobody knows the coin, and it throws if nobody answers. */
 export async function readPage(mint: string, { who, sort, up, only, find }: View, from: number): Promise<Page | null> {
-  const [held, drawn, marks, past, best, tape] = await Promise.all([
+  const [held, about, drawn, marks, past, best, tape] = await Promise.all([
     readHeldBy(mint),
+    pageOf(`/market/of/${mint}`, ABOUT_SECONDS),
     drawnOf(mint),
     readMarket(`/market/marks/${mint}`, MARKS_SECONDS).then((text) => readMarks(parseJsonSafe(text))),
     readMarket(`/market/line/${mint}`, MARKS_SECONDS).then((text) => (text ? readLine(parseJsonSafe(text)) : NO_PAST)),
@@ -241,6 +242,7 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
     exact: held.exact,
     supply,
     count,
+    books: whole(list(list(record(about).rows)[0])[8]),
     past,
     spread: spreadOf(first.filter(({ address }) => !strange.has(address)), besides, supply, count === null ? null : count - strange.size),
     apart: besides.slice(0, 30),

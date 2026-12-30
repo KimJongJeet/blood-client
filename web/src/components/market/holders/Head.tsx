@@ -4,7 +4,7 @@ import { Drop, Fire, Lock, Robot, Vault } from "@phosphor-icons/react";
 import { useState } from "react";
 import { part } from "@/lib/forensics/words";
 import { short } from "@/lib/format";
-import { APART, type Apart, lockSays, NAMELESS, type Page, PARTS, type Spread } from "@/lib/holders-read";
+import { APART, type Apart, lockSays, NAMELESS, type Page, PARTS, type Past, type Spread } from "@/lib/holders-read";
 import type { Market } from "@/lib/market";
 import { dollars } from "@/lib/money";
 import { many } from "../parts";
@@ -41,8 +41,8 @@ function byName(apart: readonly Apart[], supply: number) {
 /** How many hold the coin, how that has moved, and how the supply is spread over them. */
 export function Head({ page, market }: { page: Page | null; market: Market | null }) {
   const [at, setAt] = useState<Name | null>(null);
-  // Until the list has come nobody is not nobody yet.
-  const count = page ? (page.count ?? market?.holders ?? null) : market?.holders || null;
+  // The market has the number of the list, and until that has come nobody is not nobody yet.
+  const count = page ? (market?.holders ?? page.count) : market?.holders || null;
   // An answer that the browser has kept may be older than one of them.
   const parts = page ? PARTS.filter((name) => page.spread[name]?.share >= 0.05) : [];
   const upTo = (n: number) => parts.slice(0, n).reduce((sum, name) => sum + page!.spread[name].share, 0);
@@ -53,7 +53,7 @@ export function Head({ page, market }: { page: Page | null; market: Market | nul
         <p className="flex shrink-0 items-baseline gap-1.5">
           <span className="text-[19px] font-semibold leading-none tabular-nums tracking-tight">{count.toLocaleString("en-US")}{atLeast ? "+" : ""}</span>
           <span className="text-[13px] text-white/60">{count === 1 && !atLeast ? "holder" : "holders"}</span>
-          <Moved page={page} count={count} />
+          {page && <Moved {...page.past} />}
         </p>
       )}
       <div className="flex h-[24px] min-w-0 flex-1 gap-px max-md:flex-none" onPointerLeave={() => setAt(null)}>
@@ -115,15 +115,12 @@ function Says({ name, page, price, right }: { name: Name; page: Page; price: num
 }
 
 /** How many more or fewer there are than an hour and a day ago, if somebody has counted them then. */
-function Moved({ page, count }: { page: Page | null; count: number | null }) {
-  if (!page || count === null) return null;
-  return ([["1h", page.past.hour], ["24h", page.past.day]] as const).map(([stretch, before]) => {
-    if (before === null) return null;
-    const more = count - before;
-    return (
+function Moved({ hour, day }: Past) {
+  return ([["1h", hour], ["24h", day]] as const).map(([stretch, more]) =>
+    more === null ? null : (
       <span key={stretch} className="ml-1 text-[13px]">
         <span className={`font-medium tabular-nums ${more === 0 ? "text-white/70" : more > 0 ? "text-up" : "text-down"}`}>{more > 0 ? "+" : ""}{many(more)}</span> <span className="text-white/45">{stretch}</span>
       </span>
-    );
-  });
+    ),
+  );
 }

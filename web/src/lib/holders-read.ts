@@ -88,7 +88,8 @@ export type Head = {
   exact: boolean;
   supply: number;
   count: number | null;
-  /** How many there were an hour and a day ago, and on the way here. */
+  /** How many the engine had at that time. It sees whoever comes and goes at once, but it has not counted everybody. */
+  books: number | null;
   past: Past;
   spread: Spread;
   apart: Apart[];
@@ -100,8 +101,9 @@ export type Head = {
   /** So many of the largest are put in order by anything else than their share. */
   among: number;
 };
-export type Past = { hour: number | null; day: number | null; points: [at: number, holders: number][] };
-export const NO_PAST: Past = { hour: null, day: null, points: [] };
+/** How many more there are than an hour and a day ago. */
+export type Past = { hour: number | null; day: number | null };
+export const NO_PAST: Past = { hour: null, day: null };
 
 /** `next` is where the following rows begin, `total` how many there are of this kind. */
 export type Page = Head & { rows: Row[]; total: number; next: number | null };
@@ -414,14 +416,23 @@ export function readMarks(answer: unknown): Record<"sniper" | "fresh", string[] 
   return { sniper: named(page.early), fresh: named(page.fresh) };
 }
 
-/** `/market/line/<mint>`: how many holders there were an hour and a day ago, and in between. */
+/** `/market/line/<mint>`: how many more there are than an hour and a day ago, by the engine alone. It counts them in every minute in which
+ *  the coin is traded, so it knows nothing of a longer silence. */
 export function readLine(answer: unknown): Past {
-  const page = record(answer);
-  const points = list(page.points).flatMap((point): Past["points"] => {
-    const [at, holders] = [time(list(point)[0]), whole(list(point)[1])];
-    return at === null || holders === null ? [] : [[at, holders]];
-  });
-  return { hour: whole(page.hour), day: whole(page.day), points };
+  const { at, holders, hour, day, points } = record(answer);
+  const [now, last, all] = [time(at), time(list(list(points).at(-1))[0]), whole(holders)];
+  const more = (before: unknown, hours: number) => {
+    const then = whole(before);
+    return now === null || last === null || now - last > hours * 3_600_000 || all === null || then === null ? null : all - then;
+  };
+  return { hour: more(hour, 1), day: more(day, 24) };
+}
+
+/** How many there are by now: as many as were counted, and those who have come since then by the engine. An answer that a browser has kept
+ *  may be from before the engine's number was in it. */
+export function countNow({ count, books }: Pick<Head, "count"> & Partial<Pick<Head, "books">>, engine: number | null): number | null {
+  if (count === null) return engine;
+  return Math.max(count + (engine === null || books == null ? 0 : engine - books), 0);
 }
 
 /** What serves many: an exchange or the like, or an address that belongs to a program. */

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { MAYHEM_AGENT } from "../src/lib/forensics/known.ts";
 import { KNOWN_FUNDERS } from "../src/lib/forensics-read.ts";
-import { allOf, type Booked, caughtUp, type Did, found, fromMap, type Held, lockSays, matched, type One, type Owner, type Page, profitOf, readFirst, readHeld, readLine, readMarks, readOldPages, readPosition, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, timeOf, type View } from "../src/lib/holders-read.ts";
+import { allOf, type Booked, caughtUp, countNow, type Did, found, fromMap, type Held, lockSays, matched, type One, type Owner, type Page, profitOf, readFirst, readHeld, readLine, readMarks, readOldPages, readPosition, readTape, readTransfers, readWallets, type Row, sorted, spreadOf, timeOf, type View } from "../src/lib/holders-read.ts";
 import { site } from "./site.ts";
 
 const [A, B, C, POOL, FROM] = ["CkcJNUNHcoiayLHGD9436Lz9QSUwqDTvREtsANAHLj6Y", "EFAmoHKE5YekcoJHtLBenfGjcRQeG18T1ngBUxGwBsie", "6voV55NhP8eCq6Zbwrj1s6kXAic11aVYFy2dQ77DoRih", "HyMgQzmmG4TwUY59CXMPsdiPFsXbyeQHsrStH2bV5tx9", "FpwQQhQQoEaVu3WU2qZMfF1hx48YyfwsLoRgXG83E99Q"];
@@ -369,7 +369,11 @@ test("marks, the line of the holders and coins that were passed on", () => {
   assert.deepEqual(readMarks({ early: { count: 2, wallets: [A, "x"] }, fresh: null }), { sniper: [A], fresh: null });
   // No number means that nobody knows, and not that there is nobody.
   assert.deepEqual(readMarks({ early: { count: null, wallets: [] }, fresh: { count: 0, wallets: [] } }), { sniper: null, fresh: [] });
-  assert.deepEqual(readLine({ holders: 5, hour: 3, day: null, points: [[1_798_600_000, 3], ["x", 4]] }), { hour: 3, day: null, points: [[1_798_600_000_000, 3]] });
+  // The engine has a point for every minute in which the coin was traded. Of a longer silence it knows nothing.
+  const line = { at: 1_798_604_000, holders: 5, hour: 3, day: 9, points: [[1_798_590_000, 3], [1_798_600_000, 4]] };
+  assert.deepEqual([readLine({ ...line, points: [...line.points, [1_798_603_980, 5]] }), readLine(line), readLine({ ...line, holders: null }), readLine({})], [{ hour: 2, day: -4 }, { hour: null, day: -4 }, { hour: null, day: null }, { hour: null, day: null }]);
+  // The list is counted now and then, and the engine goes on all the time.
+  assert.deepEqual([countNow({ count: 945, books: 990 }, 992), countNow({ count: 945, books: null }, 992), countNow({ count: 945, books: 990 }, null), countNow({ count: null, books: 990 }, 992), countNow({ count: 1, books: 9 }, 5), countNow({ count: 945 }, 992)], [947, 945, 945, 992, 0, 945]);
   assert.deepEqual(readTransfers({ known: 1_798_600_100, knownSlot: 487_000_010, transfers: [[A, B, 5, 487_000_000], [A, A, 5], { from: B, to: C, coins: 7, at: 1_798_600_000, signature: TX }] }, PACE), [
     { from: A, to: B, coins: 5, at: 1_798_600_098_000, tx: null },
     { from: B, to: C, coins: 7, at: 1_798_600_000_000, tx: TX },

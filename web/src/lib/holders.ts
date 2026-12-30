@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { type About, FIRST_VIEW, type One, type Page, type Row, type View } from "./holders-read";
+import { type About, countNow, FIRST_VIEW, type Head, type One, type Page, type Row, type View } from "./holders-read";
+import type { Market } from "./market";
 import { polled } from "./polled";
 
 /** A wallet that holds the coin. `share` is percent of the supply, `name` what is known about it: a pool, an exchange. */
@@ -57,6 +58,8 @@ const lists = polled<Loaded>(10_000, NOTHING, async (key, had) => {
   const others = had.pages.length - 1;
   const turn = others > 0 ? 1 + (had.turn % others) : 0;
   const [first, other] = await Promise.all([firstOf(key, had), turn ? ask<Page>(at(key, startsAt(had.pages, turn))) : null]);
+  counts.set(key.split(/[/?]/)[3], first);
+  tell();
   return ({ pages, busy }) => ({ pages: pages.length ? pages.map((page, i) => (i === 0 ? first : i === turn && other ? other : page)) : [first], turn, busy });
 });
 
@@ -86,6 +89,15 @@ export function useHolderList(mint: string, { who, sort, up, only, find }: View)
   return { pages, more: loaded.pages.at(-1)?.next ? more : null, busy: loaded.busy, lost: loaded.lost === true };
 }
 
+/** What the last list of a coin has counted, in whichever order. */
+const counts = new Map<string, Pick<Head, "count" | "books">>();
+/** The market of a coin with as many holders as the list says, so that there is one number on the page. Until somebody has counted them,
+ *  and where nobody can, it is that of the engine. */
+export function useCounted(mint: string, market: Market | null): Market | null {
+  const counted = useSyncExternalStore(onRead, () => counts.get(mint) ?? null, () => null);
+  return useMemo(() => (market && counted ? { ...market, holders: countNow(counted, market.holders) } : market), [market, counted]);
+}
+
 // ---- One of them alone
 
 /** Whoever only passes over a wallet does not want to know anything about it. */
@@ -95,18 +107,22 @@ const aloneAt = (mint: string, wallet: string) => `/api/holders/${mint}?one=${wa
 const alone = polled<One | null | undefined>(10_000, undefined, async (key, had) => {
   if (!key) return (now) => now;
   const one = await again<One>(key).catch(() => had ?? null);
-  queueMicrotask(() => {
-    reads++;
-    for (const tell of readers) tell();
-  });
+  tell();
   return () => one;
 });
-/** How often somebody was read alone, for the lists that he stands in. */
+/** How often something was read that others show as well. */
 let reads = 0;
 const readers = new Set<() => void>();
-function onRead(tell: () => void) {
-  readers.add(tell);
-  return () => void readers.delete(tell);
+function onRead(reader: () => void) {
+  readers.add(reader);
+  return () => void readers.delete(reader);
+}
+/** It is theirs as soon as it is where they look for it. */
+function tell() {
+  queueMicrotask(() => {
+    reads++;
+    for (const reader of readers) reader();
+  });
 }
 /** The row of a list with what was read of that wallet alone, as long as that is newer: the list and the card beside it never say two
  *  different things. */

@@ -13,6 +13,7 @@ import { type CSSProperties, type RefObject, useCallback, useEffect, useMemo, us
 import { DROP } from "@/lib/art";
 import { usePicture } from "@/lib/forensics/use";
 import { plain } from "@/lib/format";
+import { useCounted } from "@/lib/holders";
 import { amountOf, useHoldings } from "@/lib/holdings";
 import type { LaunchPage } from "@/lib/launch";
 import { type Market, useMarket, useSol } from "@/lib/market";
@@ -103,7 +104,8 @@ function scrollIfStacked(ref: RefObject<HTMLElement | null>) {
 
 /** Blood single-viewport 3-column coin trading terminal: header strip, candles + workbench, full-height live tape, and execution/intel rail. */
 export function CoinPage({ mint }: { mint: string }) {
-  const market = useMarket([mint]).get(mint) ?? null;
+  const read = useMarket([mint]).get(mint) ?? null;
+  const market = useCounted(mint, read);
   const token = useToken(mint, market);
   const sol = useSol();
   const place = usePlace(mint);
