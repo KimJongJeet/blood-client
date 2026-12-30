@@ -157,6 +157,12 @@ const traceHelpersPromise = loadPureSection<{
     steps: Array<{ pc: number; mem: { kind: string; size: number } | null }>;
     accountDiffs: Array<{ pubkey: string; changedBytes: number }>;
   } | null;
+  callTree: (nodes: unknown[]) => { id: string; depth: number; cu: number; selfCu: number; kind: string; label: string; ok: boolean }[];
+  readRun: (
+    base: string,
+    sig: string,
+    signal: AbortSignal,
+  ) => Promise<{ ok: boolean; err: string | null; originalStatus: string; accountsSlot: number | null; arrival: { rawStateMode: string }; steps: { regs: string[] }[] } | null>;
   buildFallbackTraceFromExplorer: (
     sig: string,
     tx: unknown,
@@ -584,6 +590,65 @@ test("normalizeTracePayload honors pre_state vs tip_replay, originalStatusVerifi
   assert.equal(unverified.originalStatus, "unverified");
 });
 
+test("a transaction whose accounts nobody has kept is run again with the accounts as they are now", async () => {
+  const { readRun } = await traceHelpersPromise;
+  const sig = "4".repeat(88);
+  const [base, signal, before] = ["https://node.example/state/v1/trace", new AbortController().signal, globalThis.fetch];
+  const gone = () => Response.json({ code: "PRESTATE_UNAVAILABLE", ok: false, stateMode: "unavailable" }, { status: 422 });
+  const now = () => Response.json({ slot: 5, stateMode: "tip_replay", accountsSlot: 9, ok: false, err: { InstructionError: [2, { Custom: 1 }] }, originalStatusVerified: true, originalErr: null, steps: [], flamegraph: [] });
+  const then = () => Response.json({ slot: 5, stateMode: "pre_state", ok: true, err: null, originalStatusVerified: true, originalErr: null, steps: [], flamegraph: [] });
+  const ask = async (first: () => Response, second: () => Response) => {
+    const asked: [url: string, method: string, body: unknown][] = [];
+    globalThis.fetch = (async (url: string, how: RequestInit) => {
+      asked.push([url, how.method ?? "GET", how.body ? JSON.parse(String(how.body)) : null]);
+      return (asked.length === 1 ? first : second)();
+    }) as typeof fetch;
+    try { return { run: await readRun(base, sig, signal), asked }; } finally { globalThis.fetch = before; }
+  };
+  const lost = () => { throw new TypeError("no connection"); };
+  const questions = [[`${base}/${sig}`, "GET", null], [`${base}/replay`, "POST", { signature: sig, stateMode: "tip_replay" }]];
+
+  for (const first of [gone, lost]) {
+    const { run, asked } = await ask(first, now);
+    assert.deepEqual(asked, questions);
+    // What came out this time and what came out on the chain are two things.
+    assert.deepEqual([run?.arrival.rawStateMode, run?.accountsSlot, run?.ok, run?.originalStatus], ["tip_replay", 9, false, "succeeded"]);
+    assert.ok(run?.err);
+  }
+  const kept = await ask(then, now);
+  assert.deepEqual(kept.asked, questions.slice(0, 1));
+  assert.deepEqual([kept.run?.arrival.rawStateMode, kept.run?.accountsSlot, kept.run?.ok], ["pre_state", null, true]);
+  assert.equal((await ask(gone, lost)).run, null);
+
+  // A register holds more than a number of this language can.
+  const deep = await ask(gone, () => new Response(`{"stateMode":"tip_replay","steps":[{"pc":7,"regs":[18446744073709551615,9007199254740993,5]}]}`));
+  assert.deepEqual(deep.run?.steps[0].regs.slice(0, 3), ["0xffffffffffffffff", "0x0020000000000001", "0x0000000000000005"]);
+});
+
+test("a real run is drawn with true widths, and its call tree holds the calls between programs alone", async () => {
+  const { aggregateFlamegraph, callTree, normalizeTracePayload } = await traceHelpersPromise;
+  const [amm, token, system] = ["PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm", "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "11111111111111111111111111111111"];
+  const frame = (id: number, parent_id: number | null, depth: number, kind: string, program: string, cu_total: number, label = kind) => ({ id, parent_id, depth, kind, program, cu_total, label });
+  const run = normalizeTracePayload({
+    slot: 5, stateMode: "tip_replay", ok: false, unitsConsumed: 1_000, total_steps: 16_634, steps: [{ pc: 1, program: token }],
+    flamegraph: [
+      frame(0, null, 0, "native", system, 10, system),
+      frame(1, null, 0, "entrypoint", amm, 990), frame(2, 1, 1, "fn", amm, 900, "fn@pc=9"), frame(3, 2, 2, "syscall", amm, 300, "sol_invoke_signed"),
+      frame(4, 3, 3, "entrypoint", token, 200), frame(5, 4, 4, "fn", token, 1, "fn@pc=2"),
+    ],
+    cpi_tree: [{ program: system, err: null, children: [], cu_before: 809_000 }, { program: amm, err: "custom program error: 0xbc4", children: [{ program: token, err: null, children: [] }] }],
+  }, "4".repeat(88)) as unknown as { frames: never[]; steps: never[]; totalCu: number; totalSteps: number; cuBudget: number; sbpfVersion: number | null };
+  // What the answer does not say is not made up, and what it says of the budget counts.
+  assert.deepEqual([run.cuBudget, run.sbpfVersion, run.totalSteps], [809_000, null, 16_634]);
+
+  const { nodes } = aggregateFlamegraph(run.frames, run.steps, run.totalCu);
+  assert.deepEqual(nodes.map(({ startPct, widthPct }) => [startPct, widthPct]), [[0, 1], [1, 99], [1, 90], [1, 30], [1, 20], [1, 0.1]]);
+  assert.deepEqual(callTree(nodes).map(({ id, depth, kind, cu, selfCu, ok }) => [id, depth, kind, cu, selfCu, ok]), [
+    ["0", 0, "program", 10, 10, true], ["1", 0, "program", 990, 790, false], ["4", 1, "cpi", 200, 200, true],
+  ]);
+  assert.ok(callTree(nodes).every(({ label }) => label !== "entrypoint"));
+});
+
 test("buildFallbackTraceFromExplorer reconstructs nested CPI tree and SPL/SOL byte diffs from Explorer metadata", async () => {
   const { buildFallbackTraceFromExplorer } = await traceHelpersPromise;
   const sig = "4".repeat(88);
@@ -660,7 +725,7 @@ test("buildFallbackTraceFromExplorer reconstructs nested CPI tree and SPL/SOL by
   assert.equal(fallback.frames[1]?.depth, 1);
   assert.equal(fallback.frames[1]?.parentId, fallback.frames[0]?.id);
   assert.equal(fallback.frames[1]?.cu, 4645);
-  assert.equal(fallback.steps.length, 6);
+  assert.deepEqual(fallback.steps, [], "No steps and no registers that nobody has seen");
   assert.equal(fallback.accountDiffs.length, 2);
   assert.equal(fallback.accountDiffs[1]?.chunks[0]?.offset, 0x40);
 });

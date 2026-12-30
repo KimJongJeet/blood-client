@@ -97,7 +97,6 @@ export interface TraceStep {
   disasm: string;
   program: string;
   programName: string;
-  sbpfVersion: number;
   cu: number;
   cuRemaining: number;
   regs: string[];
@@ -114,7 +113,8 @@ export interface TraceCallFrameInput {
   program: string;
   programName: string;
   label: string;
-  kind: "program" | "cpi" | "syscall";
+  /** A program that was called by the transaction, one that a program has called, a function within a program, or a call of the VM. */
+  kind: "program" | "cpi" | "fn" | "syscall";
   cu: number;
   selfCu?: number;
   startStep: number;
@@ -186,11 +186,15 @@ export interface TraceData {
   originalErr: string | null;
   /** Explicit original on-chain execution verdict, independent of tip-state replay outcome. */
   originalStatus: OriginalOnChainStatus;
-  sbpfVersion: number;
+  sbpfVersion: number | null;
   totalCu: number;
   cuBudget: number;
+  /** How many steps the run had. Of a long one only the last are here. */
+  totalSteps: number;
   feeLamports: number | null;
   arrival: TracePhysicalArrival;
+  /** The slot of the accounts that it was run with, if they are all known. */
+  accountsSlot: number | null;
   frames: TraceCallFrameInput[];
   steps: TraceStep[];
   faultStepIndex: number | null;
@@ -667,7 +671,7 @@ export function aggregateFlamegraph(
         : Math.max(0, Math.floor(inclusiveCu - childCuSum));
 
     const sharePct = Math.round(((inclusiveCu / totalCu) * 100) * 100) / 100;
-    const widthPct = Math.min(parentSpanPct, Math.max(1.2, (inclusiveCu / totalCu) * 100));
+    const widthPct = Math.min(parentSpanPct, (inclusiveCu / totalCu) * 100);
 
     nodes.push({
       ...frame,
@@ -682,7 +686,7 @@ export function aggregateFlamegraph(
     let childCursor = startPct;
     const childScale = childCuSum > inclusiveCu && childCuSum > 0 ? inclusiveCu / childCuSum : 1;
     for (const child of children) {
-      const childW = Math.max(0.8, ((Math.max(0, child.cu) * childScale) / totalCu) * 100);
+      const childW = ((Math.max(0, child.cu) * childScale) / totalCu) * 100;
       layoutSubtree(child, depth + 1, childCursor, Math.min(widthPct, childW));
       childCursor += childW;
     }
@@ -690,7 +694,7 @@ export function aggregateFlamegraph(
 
   let rootCursor = 0;
   for (const root of roots) {
-    const span = Math.max(1.2, (Math.max(0, root.cu) / totalCu) * 100);
+    const span = (Math.max(0, root.cu) / totalCu) * 100;
     layoutSubtree(root, 0, rootCursor, Math.min(100 - rootCursor, span));
     rootCursor = Math.min(100, rootCursor + span);
   }
@@ -717,6 +721,25 @@ export function aggregateFlamegraph(
     nodes,
     rowsByDepth,
   };
+}
+
+/** The calls between programs alone, out of all frames: each with what it used itself, its functions counted to it. */
+export function callTree(nodes: readonly FlamegraphNode[]): FlamegraphNode[] {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const calls = new Map(
+    nodes
+      .filter(({ kind }) => kind === "program" || kind === "cpi")
+      .map((node) => [node.id, { ...node, depth: 0, selfCu: node.cu }]),
+  );
+  for (const call of calls.values()) {
+    let up = call.parentId;
+    while (up !== null && !calls.has(up)) up = byId.get(up)?.parentId ?? null;
+    const caller = up === null ? undefined : calls.get(up);
+    if (!caller) continue;
+    caller.selfCu = Math.max(0, caller.selfCu - call.cu);
+    call.depth = caller.depth + 1;
+  }
+  return [...calls.values()];
 }
 
 export function normalizeStateMode(raw: unknown): {
@@ -796,8 +819,21 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
     return null;
   }
 
-  const sbpfVersion = Math.min(3, Math.max(0, Math.floor(toNum(obj.sbpfVersion ?? obj.sbpf_version, 2))));
-  const cuBudget = Math.max(1, Math.floor(toNum(obj.cuBudget ?? obj.cu_budget ?? obj.computeBudget, DEFAULT_CU_BUDGET)));
+  // The calls between programs in the order in which they ran.
+  const calls: AnyRecord[] = [];
+  const collect = (list: unknown) => {
+    for (const one of Array.isArray(list) ? list.map(toObj) : []) {
+      calls.push(one);
+      collect(one.children);
+    }
+  };
+  collect(obj.cpi_tree ?? obj.cpiTree);
+
+  const sbpfVersion = toOptInt(obj.sbpfVersion ?? obj.sbpf_version);
+  const cuBudget = Math.max(
+    1,
+    Math.floor(toNum(obj.cuBudget ?? obj.cu_budget ?? obj.computeBudget ?? calls[0]?.cu_before, DEFAULT_CU_BUDGET)),
+  );
   const totalCu = Math.max(
     0,
     Math.floor(toNum(obj.totalCu ?? obj.total_cu ?? obj.unitsConsumed ?? obj.units_consumed ?? obj.units, 0)),
@@ -809,7 +845,9 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
     const resolvedName = toStr(f.programName ?? f.program_name) ?? programLabel(prog) ?? short(prog, 4);
     const rawKind = (toStr(f.kind) ?? "").toLowerCase();
     const kind: TraceCallFrameInput["kind"] =
-      rawKind === "syscall" ? "syscall" : rawKind === "cpi" || toNum(f.depth, 0) > 0 ? "cpi" : "program";
+      rawKind === "syscall" || rawKind === "fn" ? rawKind : rawKind === "cpi" || toNum(f.depth, 0) > 0 ? "cpi" : "program";
+    // A program goes by its name, not by that of its first function.
+    const whole = rawKind === "entrypoint" || rawKind === "native";
 
     const rawId = f.id !== undefined && f.id !== null ? String(f.id) : `f-${idx}`;
     const rawParent = f.parentId ?? f.parent_id;
@@ -821,7 +859,7 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
       depth: Math.max(0, Math.floor(toNum(f.depth, 0))),
       program: prog,
       programName: resolvedName,
-      label: toStr(f.label ?? f.instruction ?? f.syscall ?? f.fn) ?? resolvedName,
+      label: whole ? resolvedName : (toStr(f.label ?? f.instruction ?? f.syscall ?? f.fn) ?? resolvedName),
       kind,
       cu: Math.max(0, Math.floor(toNum(f.cu ?? f.cu_total ?? f.units ?? f.computeUnits, 0))),
       selfCu:
@@ -833,6 +871,13 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
       ok: f.ok !== false && !f.err && !f.fault,
     };
   });
+
+  const programs = frames.filter(({ kind }) => kind === "program" || kind === "cpi");
+  if (programs.length === calls.length && programs.every(({ program }, i) => program === calls[i].program)) {
+    programs.forEach((one, i) => {
+      if (calls[i].err) one.ok = false;
+    });
+  }
 
   const faultObj = toObj(obj.fault);
   const faultStepFromTop = toOptInt(faultObj.step);
@@ -867,7 +912,6 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
       disasm: toStr(s.disasm ?? s.mnemonic ?? s.instruction) ?? "nop",
       program: prog,
       programName: progName,
-      sbpfVersion: Math.min(3, Math.max(0, Math.floor(toNum(s.sbpfVersion ?? s.sbpf_version, sbpfVersion)))),
       cu: Math.max(0, Math.floor(toNum(s.cu ?? s.cost, 1))),
       cuRemaining: Math.max(
         0,
@@ -876,7 +920,7 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
       regs: normalizeRegisters(s.regs ?? s.registers),
       mem,
       fault,
-      frameId: toStr(s.frameId ?? s.frame_id) ?? frames[0]?.id ?? "f-0",
+      frameId: toStr(s.frameId ?? s.frame_id) ?? "",
       syscall: toStr(s.syscall),
     };
   });
@@ -982,6 +1026,7 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
     sbpfVersion,
     totalCu: totalCu > 0 ? totalCu : steps.reduce((sum, st) => sum + st.cu, 0),
     cuBudget,
+    totalSteps: toOptInt(obj.totalSteps ?? obj.total_steps) ?? steps.length,
     feeLamports: toOptInt(obj.fee ?? obj.feeLamports ?? obj.fee_lamports),
     arrival: {
       slot,
@@ -1016,6 +1061,7 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
       stateMode,
       rawStateMode,
     },
+    accountsSlot: toOptInt(obj.accountsSlot ?? obj.accounts_slot),
     frames,
     steps,
     faultStepIndex,
@@ -1024,9 +1070,32 @@ export function normalizeTracePayload(raw: unknown, fallbackSig: string): TraceD
   };
 }
 
+/** Reads JSON with every whole number as it is written: those that a number of this language cannot hold stay as their digits. */
+const readWhole = (text: string): unknown =>
+  JSON.parse(text, (_key, value: unknown, at?: { source?: string }) =>
+    typeof value === "number" && !Number.isSafeInteger(value) && /^\d+$/.test(at?.source ?? "") ? at?.source : value,
+  );
+
 /**
- * Reconstructs an honest TraceData view from `/api/explorer/tx/<sig>` when the dedicated
- * `svm trace` worker is unavailable or warming up. Never fabricates FEC set or verify tile indices.
+ * The run of a transaction on our own VM: with the accounts as they were before it, and when nobody has kept those any more,
+ * with the accounts as they are now. Null if there is neither.
+ */
+export async function readRun(base: string, sig: string, signal: AbortSignal): Promise<TraceData | null> {
+  const ways: [path: string, how: RequestInit][] = [
+    [encodeURIComponent(sig), {}],
+    ["replay", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ signature: sig, stateMode: "tip_replay" }) }],
+  ];
+  for (const [path, how] of ways) {
+    const answer = await fetch(`${base}/${path}`, { ...how, signal, cache: "no-store" }).catch(() => null);
+    const run = answer?.ok ? normalizeTracePayload(await answer.text().then(readWhole).catch(() => null), sig) : null;
+    if (run || signal.aborted) return run;
+  }
+  return null;
+}
+
+/**
+ * Reconstructs an honest TraceData view from `/api/explorer/tx/<sig>` when the transaction cannot be run again: its calls and
+ * their compute units out of the logs, and its balances. There are no steps and no registers without a run.
  */
 export function buildFallbackTraceFromExplorer(
   sig: string,
@@ -1123,10 +1192,8 @@ export function buildFallbackTraceFromExplorer(
         : tx.program
           ? [{ program: tx.program, programName: tx.programName, type: tx.kind, accounts: [] }]
           : [];
-    const totalUnits = tx.units ?? 0;
-    const perIx = ixList.length > 0 ? Math.floor(totalUnits / ixList.length) : 0;
-
-    ixList.forEach((ix, idx) => {
+    // Without the logs nobody knows how several instructions have shared the units.
+    (ixList.length === 1 ? ixList : []).forEach((ix, idx) => {
       const name = ix.programName ?? programLabel(ix.program) ?? short(ix.program, 4);
       frames.push({
         id: `ix-${idx}`,
@@ -1136,10 +1203,10 @@ export function buildFallbackTraceFromExplorer(
         programName: name,
         label: ix.type ? `${name}::${ix.type}` : name,
         kind: "program",
-        cu: idx === ixList.length - 1 ? Math.max(0, totalUnits - perIx * idx) : perIx,
+        cu: tx.units ?? 0,
         startStep: idx,
         endStep: idx,
-        ok: originalStatus !== "failed" || idx < ixList.length - 1,
+        ok: originalStatus !== "failed",
       });
     });
   }
@@ -1149,124 +1216,6 @@ export function buildFallbackTraceFromExplorer(
     frames
       .filter((f) => f.depth === 0)
       .reduce((sum, f) => sum + Math.max(0, f.cu), 0);
-
-  const steps: TraceStep[] = [];
-  let remainingCu = Math.max(detectedBudget, totalCu);
-  let faultStepIndex: number | null = null;
-  let stepCounter = 0;
-
-  frames.forEach((frame, fIdx) => {
-    const frameCu = frame.cu || (frames.length > 0 ? Math.floor(totalCu / frames.length) : 0);
-    frame.cu = frameCu;
-    frame.startStep = stepCounter;
-
-    const entryPc = 0x10 + fIdx * 0x24;
-    const cpiPc = entryPc + 4;
-    const exitPc = entryPc + 8;
-
-    const stackPtr = 0x2_0000_1000n + BigInt(frame.depth) * 0x1000n;
-    const inputPtr = 0x4_0000_0000n + BigInt(fIdx) * 0x400n;
-    const heapPtr = 0x3_0000_0000n + BigInt(fIdx) * 0x80n;
-
-    const rEntry = [
-      formatHex64(0),
-      `0x${inputPtr.toString(16).padStart(16, "0")}`,
-      formatHex64(tx.accountCount ?? 0),
-      formatHex64(frame.depth),
-      `0x${heapPtr.toString(16).padStart(16, "0")}`,
-      formatHex64(frameCu),
-      formatHex64(tx.slot ?? 0),
-      formatHex64(0),
-      formatHex64(0),
-      formatHex64(0),
-      `0x${stackPtr.toString(16).padStart(16, "0")}`,
-    ];
-
-    const entryCost = Math.min(remainingCu, Math.floor(frameCu * 0.15));
-    remainingCu = Math.max(0, remainingCu - entryCost);
-
-    steps.push({
-      step: stepCounter++,
-      pc: entryPc,
-      opcode: "0x79",
-      disasm: `ldxdw r1, [r1+0x0]  ; enter ${frame.label}`,
-      program: frame.program,
-      programName: frame.programName,
-      sbpfVersion: 2,
-      cu: entryCost,
-      cuRemaining: remainingCu,
-      regs: rEntry,
-      mem: {
-        kind: "read",
-        addr: `0x${inputPtr.toString(16).padStart(16, "0")}`,
-        size: 8,
-        value: formatHex64(tx.accountCount ?? 0),
-      },
-      fault: null,
-      frameId: frame.id,
-      syscall: null,
-    });
-
-    const midCost = Math.min(remainingCu, Math.floor(frameCu * 0.7));
-    remainingCu = Math.max(0, remainingCu - midCost);
-    const rMid = [...rEntry];
-    rMid[0] = formatHex64(frame.depth > 0 ? 1 : 0);
-    rMid[2] = `0x${(heapPtr + 0x20n).toString(16).padStart(16, "0")}`;
-    rMid[5] = formatHex64(remainingCu);
-
-    const syscallName = frame.depth > 0 ? "sol_invoke_signed_c" : "sol_log_compute_units_";
-    steps.push({
-      step: stepCounter++,
-      pc: cpiPc,
-      opcode: "0x85",
-      disasm: `call ${syscallName}  ; ${frame.label}`,
-      program: frame.program,
-      programName: frame.programName,
-      sbpfVersion: 2,
-      cu: midCost,
-      cuRemaining: remainingCu,
-      regs: rMid,
-      mem: {
-        kind: "write",
-        addr: `0x${(stackPtr - 0x10n).toString(16).padStart(16, "0")}`,
-        size: 8,
-        value: rMid[2],
-      },
-      fault: null,
-      frameId: frame.id,
-      syscall: syscallName,
-    });
-
-    const exitCost = Math.min(remainingCu, Math.max(0, frameCu - entryCost - midCost));
-    remainingCu = Math.max(0, remainingCu - exitCost);
-    const isFaultFrame = !frame.ok || (originalStatus === "failed" && fIdx === frames.length - 1);
-    const rExit = [...rMid];
-    rExit[0] = formatHex64(isFaultFrame ? 1 : 0);
-    rExit[5] = formatHex64(remainingCu);
-
-    if (isFaultFrame && faultStepIndex === null) {
-      faultStepIndex = stepCounter;
-    }
-
-    steps.push({
-      step: stepCounter++,
-      pc: exitPc,
-      opcode: "0x95",
-      disasm: isFaultFrame ? `exit  ; fault: ${tx.err ?? "ProgramFailed"}` : `exit  ; ok`,
-      program: frame.program,
-      programName: frame.programName,
-      sbpfVersion: 2,
-      cu: exitCost,
-      cuRemaining: remainingCu,
-      regs: rExit,
-      mem: null,
-      fault: isFaultFrame ? (tx.err ?? "InstructionError") : null,
-      frameId: frame.id,
-      syscall: null,
-    });
-
-    frame.endStep = stepCounter - 1;
-  });
 
   const diffMap = new Map<string, TraceAccountDiff>();
   const LAMPORTS_PER_SOL = 1_000_000_000;
@@ -1346,9 +1295,10 @@ export function buildFallbackTraceFromExplorer(
     originalStatusVerified,
     originalErr,
     originalStatus,
-    sbpfVersion: 2,
+    sbpfVersion: null,
     totalCu,
     cuBudget: Math.max(detectedBudget, totalCu),
+    totalSteps: 0,
     feeLamports: tx.fee,
     arrival: {
       slot: tx.slot,
@@ -1363,9 +1313,10 @@ export function buildFallbackTraceFromExplorer(
       stateMode: "Tip-State Replay",
       rawStateMode: "tip_replay",
     },
+    accountsSlot: null,
     frames,
-    steps,
-    faultStepIndex,
+    steps: [],
+    faultStepIndex: null,
     accountDiffs: [...diffMap.values()],
     logs: tx.logs,
   };
@@ -1378,6 +1329,8 @@ const DIRECT_BASE =
   "https://rpc.bloodclient.app";
 const TRACE_API_BASE = `${DIRECT_BASE.replace(/\/+$/, "")}/v1/trace`;
 const SIGNATURE_RE = /^[1-9A-HJ-NP-Za-km-z]{64,90}$/;
+
+const vmOf = ({ sbpfVersion }: TraceData) => (sbpfVersion === null ? "sBPF" : `sBPF v${sbpfVersion}`);
 
 const EXPORT_CARD_WIDTH = 1200;
 const EXPORT_CARD_HEIGHT = 675;
@@ -1530,8 +1483,9 @@ function renderTraceProofCanvas(
       ? "ON-CHAIN: SUCCEEDED"
       : trace.originalStatus === "failed"
         ? "ON-CHAIN: FAILED"
-        : "ON-CHAIN: UNVERIFIED";
-  const replayLabel = trace.ok ? "REPLAY: SUCCEEDED" : "REPLAY: FAILED";
+        : null;
+  const ran = trace.source === "svm-trace";
+  const replayLabel = !ran ? null : trace.ok ? "REPLAY: SUCCEEDED" : "REPLAY: FAILED";
 
   ctx.textAlign = "right";
   ctx.font = `700 12px ${fMono}`;
@@ -1541,16 +1495,16 @@ function renderTraceProofCanvas(
       : trace.originalStatus === "failed"
         ? "#f0454f"
         : "rgba(247, 244, 243, 0.65)";
-  ctx.fillText(`${onChainLabel}  ·  ${replayLabel}`, rightX, 46);
+  ctx.fillText([onChainLabel, replayLabel].filter(Boolean).join("  ·  "), rightX, 46);
 
   ctx.font = `600 12px ${fMono}`;
   ctx.fillStyle = trace.arrival.rawStateMode === "pre_state" ? "#46c988" : "#fbbf24";
-  ctx.fillText(trace.arrival.stateMode.toUpperCase(), rightX, 68);
+  ctx.fillText(ran ? trace.arrival.stateMode.toUpperCase() : "FROM THE LOGS", rightX, 68);
 
   ctx.font = `500 12px ${fMono}`;
   ctx.fillStyle = "rgba(247, 244, 243, 0.5)";
   ctx.fillText(
-    `sBPF v${trace.sbpfVersion} · ${trace.steps.length} steps · ${count(trace.totalCu)} CU`,
+    ran ? `${vmOf(trace)} · ${count(trace.totalSteps)} steps · ${count(trace.totalCu)} CU` : `${count(trace.totalCu)} CU`,
     rightX,
     88,
   );
@@ -1827,7 +1781,7 @@ export function TraceDebuggerClient({
     return () => controller.abort();
   }, []);
 
-  // Load trace for activeSig: try https://rpc.bloodclient.app/v1/trace/<sig>, fallback to /api/explorer/tx/<sig>
+  // Load trace for activeSig: a run on our own VM, fallback to /api/explorer/tx/<sig>
   useEffect(() => {
     if (!activeSig) {
       setTrace(null);
@@ -1843,24 +1797,14 @@ export function TraceDebuggerClient({
     setStepIndex(0);
 
     async function loadTrace(sig: string) {
-      try {
-        const directRes = await fetch(atNode(`${TRACE_API_BASE}/${encodeURIComponent(sig)}`), {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        if (directRes.ok) {
-          const json = (await directRes.json()) as unknown;
-          const normalized = normalizeTracePayload(json, sig);
-          if (normalized) {
-            setTrace(normalized);
-            setSelectedDiffPubkey(normalized.accountDiffs[0]?.pubkey ?? null);
-            setStepIndex(normalized.faultStepIndex ?? 0);
-            setLoading(false);
-            return;
-          }
-        }
-      } catch {
-        if (controller.signal.aborted) return;
+      const run = await readRun(atNode(TRACE_API_BASE), sig, controller.signal);
+      if (controller.signal.aborted) return;
+      if (run) {
+        setTrace(run);
+        setSelectedDiffPubkey(run.accountDiffs[0]?.pubkey ?? null);
+        setStepIndex(run.faultStepIndex ?? 0);
+        setLoading(false);
+        return;
       }
 
       // Graceful fallback to /api/explorer/tx/<sig>?full=1
@@ -1905,6 +1849,8 @@ export function TraceDebuggerClient({
     return aggregateFlamegraph(trace.frames, trace.steps, trace.totalCu);
   }, [trace]);
 
+  const calls = useMemo(() => callTree(flamegraph.nodes), [flamegraph.nodes]);
+
   const filteredSteps = useMemo<TraceStep[]>(() => {
     if (!trace) return [];
     if (!selectedFrameId) return trace.steps;
@@ -1912,7 +1858,7 @@ export function TraceDebuggerClient({
     if (!node) return trace.steps;
     const byId = trace.steps.filter((s) => s.frameId === selectedFrameId);
     if (byId.length > 0) return byId;
-    return trace.steps.slice(node.startStep, node.endStep + 1);
+    return trace.steps.filter((s) => s.program === node.program);
   }, [trace, selectedFrameId, flamegraph.nodes]);
 
   const clampedStepIdx = useMemo(() => {
@@ -2104,13 +2050,22 @@ export function TraceDebuggerClient({
         sub:
           trace.arrival.verifyUs !== null
             ? `${trace.arrival.verifyUs} us Ed25519`
-            : `sBPF v${trace.sbpfVersion} · ${count(trace.totalCu)} CU`,
+            : trace.source === "svm-trace"
+              ? `${vmOf(trace)} · ${count(trace.totalCu)} CU`
+              : `${count(trace.totalCu)} CU`,
       },
       {
         label: "State Mode",
-        value: trace.arrival.stateMode,
+        value: trace.source === "svm-trace" ? trace.arrival.stateMode : "Logs only",
         tone: isExactPreState ? "text-up" : "text-[#fbbf24]",
-        sub: isExactPreState ? PRE_STATE_NOTICE : "On the current state",
+        sub:
+          trace.source !== "svm-trace"
+            ? "Put together without a run"
+            : isExactPreState
+              ? PRE_STATE_NOTICE
+              : trace.accountsSlot !== null
+                ? `Accounts of slot ${count(trace.accountsSlot)}`
+                : "On the current state",
       },
     ];
   }, [trace]);
@@ -2120,6 +2075,7 @@ export function TraceDebuggerClient({
     [selectedFrameId, flamegraph.nodes],
   );
 
+  const ran = trace?.source === "svm-trace";
   const isPreState = trace?.arrival.rawStateMode === "pre_state";
   const isTipReplayMismatch =
     Boolean(trace) &&
@@ -2253,7 +2209,7 @@ export function TraceDebuggerClient({
         <div className="space-y-5">
           {/* Active Signature Status Bar: Side-by-Side Original On-Chain Status vs SVM Replay Result */}
           <div className="space-y-3 rounded-[12px] border border-white/10 bg-panel p-4">
-            <div className="grid grid-cols-1 gap-px overflow-hidden border border-white/10 bg-white/10 md:grid-cols-2">
+            <div className={`grid grid-cols-1 gap-px overflow-hidden border border-white/10 bg-white/10 ${ran ? "md:grid-cols-2" : ""}`}>
               {/* Original On-Chain Status */}
               <div className="bg-[#09090b] px-4 py-3">
                 <p className="font-mono text-[12px] uppercase tracking-[0.06em] text-white/50">
@@ -2282,6 +2238,7 @@ export function TraceDebuggerClient({
               </div>
 
               {/* SVM Replay Result */}
+              {ran && (
               <div className="bg-[#09090b] px-4 py-3">
                 <p className="font-mono text-[12px] uppercase tracking-[0.06em] text-white/50">
                   SVM Replay Result ({trace.arrival.stateMode})
@@ -2311,14 +2268,15 @@ export function TraceDebuggerClient({
                     </span>
                   )}
                   <span className="font-mono text-[12px] font-normal tabular-nums text-white/60">
-                    sBPF v{trace.sbpfVersion} · {count(trace.totalCu)} / {count(trace.cuBudget)} CU
+                    {vmOf(trace)} · {count(trace.totalCu)} / {count(trace.cuBudget)} CU
                   </span>
                 </div>
               </div>
+              )}
             </div>
 
             {/* High-Visibility Factual State Mode Notice */}
-            {isPreState ? (
+            {!ran ? null : isPreState ? (
               <div className="flex items-start gap-2.5 border border-up/30 bg-up/[0.06] px-3.5 py-2.5 font-mono text-[12px] text-up">
                 <CheckCircle size={15} weight="bold" aria-hidden className="mt-0.5 shrink-0" />
                 <span>{PRE_STATE_NOTICE}.</span>
@@ -2352,7 +2310,7 @@ export function TraceDebuggerClient({
               </div>
             )}
 
-            {trace.err && (
+            {ran && trace.err && (
               <div
                 className={`rounded-[8px] border px-3 py-2 font-mono text-[12px] break-all ${
                   isTipReplayMismatch
@@ -2369,6 +2327,7 @@ export function TraceDebuggerClient({
           <ExplorerMetricStrip items={arrivalItems} />
 
           {/* PANEL 2: Interactive Deterministic CU Flamegraph & CPI Call Tree */}
+          {flamegraph.nodes.length > 0 && (
           <ExplorerSection
             title="Deterministic CU Flamegraph & CPI Call Tree"
             right={
@@ -2411,15 +2370,17 @@ export function TraceDebuggerClient({
                           title={`${node.label} · ${count(node.cu)} CU (${node.sharePct.toFixed(1)}%) · self ${count(node.selfCu)} CU`}
                           style={{
                             left: `${node.startPct}%`,
-                            width: `${Math.max(4, Math.min(100 - node.startPct, node.widthPct))}%`,
+                            width: `${Math.min(100 - node.startPct, node.widthPct)}%`,
                           }}
-                          className={`@container absolute top-0 flex h-8 items-center justify-between gap-2 overflow-hidden border px-2 text-left font-mono text-[12px] transition-colors hover:brightness-125 ${tone} ${
+                          className={`@container absolute top-0 h-8 min-w-[2px] overflow-hidden border text-left font-mono text-[12px] transition-colors hover:brightness-125 ${tone} ${
                             selected ? "ring-1 ring-white" : ""
                           }`}
                         >
-                          <span className="truncate font-semibold">{node.label}</span>
-                          <span className="hidden shrink-0 tabular-nums opacity-80 @[220px]:inline">
-                            {count(node.cu)} CU ({node.sharePct.toFixed(1)}%)
+                          <span className="hidden h-full items-center justify-between gap-2 px-2 @[56px]:flex">
+                            <span className="truncate font-semibold">{node.label}</span>
+                            <span className="hidden shrink-0 tabular-nums opacity-80 @[220px]:inline">
+                              {count(node.cu)} CU ({node.sharePct.toFixed(1)}%)
+                            </span>
                           </span>
                         </button>
                       );
@@ -2443,7 +2404,7 @@ export function TraceDebuggerClient({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/[0.06]">
-                  {flamegraph.nodes.map((node) => {
+                  {calls.map((node) => {
                     const selected = selectedFrameId === node.id;
                     return (
                       <tr
@@ -2504,8 +2465,10 @@ export function TraceDebuggerClient({
               </table>
             </div>
           </ExplorerSection>
+          )}
 
           {/* PANEL 3: Step-Through sBPF v0-v3 Register & Opcode Debugger + Local .so ELF Dropzone */}
+          {trace.steps.length > 0 && (
           <ExplorerSection
             title={
               <span className="flex items-baseline gap-2.5">
@@ -2514,6 +2477,8 @@ export function TraceDebuggerClient({
                   <span className="font-mono text-[12px] font-medium tabular-nums text-white/55">
                     Step {clampedStepIdx + 1} / {filteredSteps.length} · PC 0x
                     {activeStep.pc.toString(16).padStart(4, "0")}
+                    {trace.totalSteps > trace.steps.length &&
+                      ` · last ${count(trace.steps.length)} of ${count(trace.totalSteps)}`}
                   </span>
                 )}
               </span>
@@ -2723,7 +2688,7 @@ export function TraceDebuggerClient({
 
               {/* r0..r10 Register Table with Changed-Register Crimson Highlight */}
               <div className="min-w-0 bg-panel">
-                <div className="flex items-center justify-between border-b border-white/10 bg-[#09090b] px-4 py-2 font-mono text-[12px] text-white/50">
+                <div className="flex flex-wrap items-center justify-between gap-x-3 border-b border-white/10 bg-[#09090b] px-4 py-2 font-mono text-[12px] text-white/50">
                   <span>REGISTERS r0..r10 (64-BIT)</span>
                   <span className="text-accent">Crimson = mutated on step</span>
                 </div>
@@ -2807,6 +2772,7 @@ export function TraceDebuggerClient({
               </div>
             </div>
           </ExplorerSection>
+          )}
 
           {/* PANEL 4: Byte-Level Account Diffs (Hidden when no account diffs exist) */}
           {trace.accountDiffs.length > 0 && (
