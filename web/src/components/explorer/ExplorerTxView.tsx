@@ -1,13 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { type CSSProperties, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ButtonLink } from "@/components/Button";
 import { Figures } from "@/components/Figures";
 import { Panorama } from "@/components/Panorama";
 import { Face } from "@/components/Picture";
+import { Tower, useTowers } from "@/components/Towers";
 import type { ExplorerTxDetailData } from "@/lib/explorer-read";
-import { coinName, did, type End, ends, everyone, purpose, since, sol } from "@/lib/explorer-words";
+import { coinName, did, ends, everyone, purpose, since, sol } from "@/lib/explorer-words";
 import { Flight } from "@/lib/flight";
 import { count } from "@/lib/format";
 import { amount, dollars, price } from "@/lib/money";
@@ -24,18 +25,10 @@ export function ExplorerTxView({ sig }: { sig: string }) {
   // Something is always sent along when a program is used. That is not what it was for.
   const tx = useMemo(() => (data?.kind === "transfer" && purpose(data) ? { ...data, kind: "other" as const } : data), [data]);
   const [flight] = useState(() => new Flight());
-  const [spots, setSpots] = useState<{ frame: CSSProperties; stone: CSSProperties }[]>([]);
+  const spots = useTowers(flight);
   const pair = tx ? ends(tx) : [null, null];
   const [from, to] = pair;
 
-  useEffect(() => {
-    flight.built = () => {
-      const { width, height, frames, stones } = flight;
-      const lay = ({ left, top, wide, high }: (typeof frames)[number]): CSSProperties => ({ left: `${(left / width) * 100}%`, top: `${(top / height) * 100}%`, width: `${(wide / width) * 100}%`, height: `${(high / height) * 100}%` });
-      setSpots(frames.map((frame, i) => ({ frame: lay(frame), stone: lay(stones[i]) })));
-    };
-    flight.stale = true;
-  }, [flight]);
   useEffect(() => {
     if (tx) flight.send(tx.usd, tx.status === "failed", from?.kind ?? null, to?.kind ?? null);
     // The two ends only change with the transaction.
@@ -57,7 +50,10 @@ export function ExplorerTxView({ sig }: { sig: string }) {
         <Panorama title={title} lead={lead} show={flight} high="lg:min-h-[640px]" pace={30}>
           <ExplorerSearch />
         </Panorama>
-        {spots.map((spot, i) => pair[i] && <Tower key={i} end={pair[i]} word={i ? "To" : "From"} {...spot} />)}
+        {spots.map((spot, i) => {
+          const end = pair[i];
+          return end && <Tower key={i} spot={spot} href={end.href} word={i ? "To" : "From"} name={end.name}>{end.mint && <Face mint={end.mint} className="size-full" />}</Tower>;
+        })}
       </div>
 
       {!gone && <Figures items={large ?? ["worth", "SOL", "coins", "a coin"].map((label) => ["…", label])} />}
@@ -118,14 +114,3 @@ function figures(tx: ExplorerTxDetailData, coin: string | null, accounts: number
   ];
   return all.filter((one): one is [string, string] => one[0] !== null).slice(0, 4);
 }
-
-/** Who stands behind a tower: its picture in the frame, its name on the stone. */
-const Tower = ({ end, word, frame, stone }: { end: End; word: string; frame: CSSProperties; stone: CSSProperties }) => (
-  <Link href={end.href} prefetch={false} aria-label={`${word} ${end.name}`} className="group">
-    <span className="absolute" style={frame}>{end.mint && <Face mint={end.mint} className="size-full" />}</span>
-    <span className="absolute flex flex-col items-center justify-center text-[15px] leading-[1.25] sm:text-[17px]" style={stone}>
-      <span className="text-white/65">{word}</span>
-      <span className="max-w-full truncate px-1 font-semibold transition-colors group-hover:text-accent sm:text-[19px]">{end.name}</span>
-    </span>
-  </Link>
-);
