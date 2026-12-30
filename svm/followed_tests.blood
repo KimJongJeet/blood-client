@@ -346,6 +346,35 @@ test "a chart comes to the price of now within the bar that a coin came back in"
     assert last != told && last != then && paged(l, "/market/candles/${mint.text()}/3600/100").ends_with(",$last,2.0,100.0]]}")
 }
 
+test "a price that was wrong is put right in the chart as well, and nobody has traded for that" {
+    let (l, mint, place) = one_coin()
+    assert l.confirm(place) && l.market.coins[place].minutes.len() == 1
+    let before = l.market.coins[place].minutes[0]
+    l.market.now += 7
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    assert l.confirm(place) && near(l.market.coins[place].price, PRICE_NOW)
+    let c: view Coin = l.market.coins[place]
+    assert c.seconds[c.seconds.len() - 1].close == PRICE_NOW.to_f32() && c.hours[c.hours.len() - 1].close == PRICE_NOW.to_f32()
+    assert c.minutes[c.minutes.len() - 1].close == PRICE_NOW.to_f32()
+    let bar = c.minutes[c.minutes.len() - 1]
+    assert bar.buys == before.buys && bar.sells == before.sells && bar.bought == before.bought && bar.sold == before.sold
+    assert c.trades.len() == 1 && c.holes.len() == 0 && c.seconds.len() == 2 && c.seconds[1].open == before.close
+    // If nothing has changed, nothing is drawn.
+    l.market.now += 90
+    assert l.confirm(place) && l.market.coins[place].minutes.len() == 1
+}
+
+test "a coin has as many as its mint says, also when nobody trades it any more" {
+    let (l, mint, place) = one_coin()
+    assert l.market.coins[place].supply == 1_000_000_000_000_000
+    put_spl_mint(mut l.bank.store, mint, 952_688_505_000_000, 6)
+    assert l.confirm(place) && l.market.coins[place].supply == 952_688_505_000_000
+    // The next program has the coin out of the file, and nobody has named the mint yet.
+    let next = calm_live()
+    assert next.load_market(l.market.snapshot())
+    assert next.market.coins[next.market.find(mint) ?? 0].supply == 952_688_505_000_000
+}
+
 test "a coin that is paid with another one is reckoned in the units of that one" {
     let l = calm_live()
     l.market.sol = 100.0

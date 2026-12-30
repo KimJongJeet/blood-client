@@ -541,18 +541,35 @@ pub fn Market.confirm(mut m: Market, store: Store, place: u64) -> bool {
     }
     m.coins[place].open_at = 0
     m.coins[place].open_slot = 0
-    if m.coins[place].followed { m.coins[place].restate(is) } else { m.coins[place].come_back(is, m.now) }
+    // Somebody may have burnt some of them since we have heard of the coin.
+    if store.sure(m.coins[place].mint) && store.account(m.coins[place].mint) is .Some(a) { if a.is_coin() { m.coins[place].supply = std.bytes.load_u64_le(a.data, 36) } }
+    let was = m.coins[place].price
+    let gone = if m.coins[place].followed { m.coins[place].restate(is); false } else { m.coins[place].come_back(is, m.now) }
+    if !gone && was > 0.0 && !coin_same(was, m.coins[place].price) { m.redraw(place, was) }
     true
 }
 
-/// The coin stands like this, and from now on we follow it.
-priv fn Coin.come_back(mut c: Coin, is: Stand, now: u64) {
+/// The price was another one than we had reckoned: the chart ends at it from now on. We have not seen who traded, so there is no trade and no sum in it.
+priv fn Market.redraw(mut m: Market, place: u64, was: f64) {
+    let price = m.coins[place].price.to_f32()
+    let bar = CoinBar {
+        at: 0, open: was.to_f32(), high: price, low: price, close: price, bought: 0.0, sold: 0.0, buys: 0, sells: 0,
+        holders: m.coins[place].holders.to_u32(), pool: m.coins[place].inside.to_f32(), rate: m.rate(m.coins[place].quote).to_f32(),
+    }
+    add_bar(mut m.coins[place].seconds, bar, m.now, 1, m.coin_seconds_max)
+    add_bar(mut m.coins[place].minutes, bar, m.now, 60, m.coin_minutes_max)
+    add_bar(mut m.coins[place].hours, bar, m.now, 3600, m.coin_hours_max)
+}
+
+/// The coin stands like this, and from now on we follow it. Whether it was traded without us for so long that its chart has a hole there.
+priv fn Coin.come_back(mut c: Coin, is: Stand, now: u64) -> bool {
     let (price, inside) = (c.price, c.inside)
     c.restate(is)
     c.followed = true
     // Nobody has traded it, or a moment ago: then `Live.book` writes down what is missing.
-    if coin_same(price, c.price) && coin_same(inside, c.inside) || c.known_at + PRICE_FRESH > now { return }
+    if coin_same(price, c.price) && coin_same(inside, c.inside) || c.known_at + PRICE_FRESH > now { return false }
     c.gone_until(now)
+    true
 }
 
 /// Remembers that the coin was traded without us from when its price was last true until now.

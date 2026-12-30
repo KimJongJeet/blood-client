@@ -901,6 +901,9 @@ priv fn Live.pick_coins(mut l: Live, mut keys: Vec<Key>, mut coins: Vec<Key>) {
             let more: Vec<Key> = []
             for one in l.market.coins[place].parts { if !l.bank.store.knows(one) { more.push(one) } }
             for one in l.market.coins[place].sides { if !l.bank.store.knows(one) { more.push(one) } }
+            // How many there are of it stands in the coin itself, and nobody names that who does not trade it.
+            let mint = l.market.coins[place].mint
+            if !l.bank.store.knows(mint) && !l.fill.absent.contains(mint) { more.push(mint) }
             if more.len() > 0 {
                 if !add_keys(mut keys, more) { return }
                 coins.push(l.market.coins[place].mint)
