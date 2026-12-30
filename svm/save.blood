@@ -255,6 +255,7 @@ pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale)
     }
     if r.remaining() != 0 { return .None }
     m.apply_scale(scale)
+    for i in 0..m.coins.len() { m.count_holders(i) }
     .Some(move m)
 }
 

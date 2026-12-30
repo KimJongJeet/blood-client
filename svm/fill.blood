@@ -748,8 +748,8 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         if right { l.bank.store.prove(one, from) } else { l.bank.store.spoil(one) }
         if before == after || l.fill.at < l.fill.heard { continue }
         // One at a time: nobody has sent anything to anybody.
-        if before is .Some(h) { l.market.hold([Holding { account: one, mint: h.0, owner: h.1, before: h.2, after: 0 }]) }
-        if after is .Some(h) { l.market.hold([Holding { account: one, mint: h.0, owner: h.1, before: 0, after: h.2 }]) }
+        if before is .Some(h) { l.market.hold_in(l.bank.store, [], [Holding { account: one, mint: h.0, owner: h.1, before: h.2, after: 0 }]) }
+        if after is .Some(h) { l.market.hold_in(l.bank.store, [], [Holding { account: one, mint: h.0, owner: h.1, before: 0, after: h.2 }]) }
     }
     // The younger loader keeps the code of a program in an account of its own.
     for home in homes {
@@ -1221,7 +1221,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     if o.doubt { l.count.doubted += 1 }
     let (made_before, trades_before) = (l.market.made, l.market.trades)
     l.market.births(l.bank.store, o.events)
-    l.market.hold(o.holdings)
+    l.market.hold_in(l.bank.store, keys, o.holdings)
     for one in l.market.hear_pads(l.bank.store, keys, o.events, o.holdings, seal, o.origin) { l.later(one) }
     let plain = o.origin.real == ORIGIN_NONE && o.origin.masked == ORIGIN_NONE && o.origin.kind == MASK_NONE
     if plain { l.market.hear(l.bank.store, o.events, seal) } else { l.market.hear_origin(l.bank.store, o.events, seal, o.origin) }

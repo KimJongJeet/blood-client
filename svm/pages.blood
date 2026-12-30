@@ -262,8 +262,9 @@ priv fn Coin.shares(c: Coin, now: u64) -> PageShares {
     let top: [u64; 10] = [0; 10]
     for i in 0..c.wallets.len() {
         let w: view CoinWallet = c.wallets[i]
+        if w.spot > 0 { continue }
         if w.last > 0 { for f in 0..5 { if w.last.to_u64() + PAGE_FRAMES[f].1 > now { out.traders[f] += 1 } } }
-        if w.amount == 0 || c.is_market(w.key) { continue }
+        if w.amount == 0 { continue }
         if w.key == c.maker { out.maker = w.amount } else if w.early { out.early += w.amount }
         if w.amount <= top[9] { continue }
         let at: u64 = 9
@@ -601,8 +602,8 @@ priv fn Market.page_trades(m: Market, place: u64, before: u64, who: Option<Key>)
     out.into_vec()
 }
 
-/// The hundred wallets that hold the most, or that made the most: address, 1 for the curve and 2 for the pool, coins, dollars paid and got, coins bought
-/// and sold, purchases and sales, 1 for the maker and 2 for one of the first.
+/// The hundred wallets that hold the most, or that made the most: address, 1 for a curve, 2 for a pool and 3 for a lock, coins, dollars paid and got, coins
+/// bought and sold, purchases and sales, 1 for the maker and 2 for one of the first. Behind what is no holder, null and its name.
 priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) -> Vec<u8> {
     let c: view Coin = m.coins[place]
     let price = c.price * m.rate(c.quote)
@@ -610,7 +611,7 @@ priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) 
     for i in 0..c.wallets.len() {
         let w: view CoinWallet = c.wallets[i]
         if holders { scores.push((w.amount.to_f64(), i)); continue }
-        if w.buys + w.sells == 0 || c.is_market(w.key) { continue }
+        if w.buys + w.sells == 0 || w.spot > 0 { continue }
         // So that losses count, too: nobody has lost as much as this.
         scores.push((w.sold.to_f64() - w.bought.to_f64() + w.amount.to_f64() / c.small * price + 1_000_000_000_000.0, i))
     }
@@ -628,7 +629,7 @@ priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) 
         first = false
         out.push_byte('[')
         page_quoted(mut out, w.key.text())
-        page_count(mut out, c.spot(w.key))
+        page_count(mut out, w.spot.to_u64())
         page_next(mut out, w.amount.to_f64() / c.small)
         page_next(mut out, w.bought.to_f64())
         page_next(mut out, w.sold.to_f64())
@@ -637,10 +638,9 @@ priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) 
         page_count(mut out, w.buys.to_u64())
         page_count(mut out, w.sells.to_u64())
         page_count(mut out, if w.key == c.maker { 1 } else if w.early { 2 } else { 0 })
-        // What the site calls these by itself are the names on pump.fun.
-        if c.pad() > 0 && c.spot(w.key) > 0 {
+        if w.spot > 0 && m.nobody_name(store, place, w) is .Some(name) {
             out.push_str(",null,")
-            page_quoted(mut out, c.spot_name(store, c.spot(w.key) == 1))
+            page_quoted(mut out, name)
         }
         out.push_byte(']')
     }
@@ -915,7 +915,7 @@ priv fn Market.page_forensics(m: Market, store: Store, place: u64) -> Vec<u8> {
     let picked: Vec<(u64, u64, u64)> = Vec.with_capacity(PAGE_FORENSICS_WALLETS)
     for i in 0..c.wallets.len() {
         let w: view CoinWallet = c.wallets[i]
-        if c.is_market(w.key) { continue }
+        if w.spot > 0 { continue }
         let early_window = c.slot > 0 && w.first_slot > 0 && (w.first_slot <= c.slot || w.first_slot - c.slot <= FORENSICS_EARLY_SLOTS)
         if !(w.amount > 0 || w.received > 0 || early_window) { continue }
         let entry = (i, w.amount, w.received)
@@ -965,7 +965,7 @@ priv fn Market.page_forensics(m: Market, store: Store, place: u64) -> Vec<u8> {
         let tr = c.transfers[i]
         let from_i = tr.from.to_u64()
         let to_i = tr.to.to_u64()
-        if from_i >= c.wallets.len() || to_i >= c.wallets.len() { continue }
+        if from_i >= c.wallets.len() || to_i >= c.wallets.len() || c.wallets[from_i].spot > 0 || c.wallets[to_i].spot > 0 { continue }
         if !t_first { out.push_byte(',') }
         t_first = false
         out.push_byte('[')

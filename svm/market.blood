@@ -80,6 +80,8 @@ pub struct CoinWallet {
     early: bool
     first_slot: u64
     received: u64
+    /// Not 0 if this is no holder: the curve, a pool, or where nobody gets at what lies there (`holders.blood`).
+    spot: u8 = 0
 }
 
 pub struct Coin {
@@ -402,12 +404,14 @@ pub fn Market.bond(mut m: Market, store: Store, place: u64, pool: Key) {
     m.coins[place].pool = .Some(pool)
     // What lay in the curve goes there, and nothing that it only reckoned with.
     if m.coins[place].real >= 0.0 { m.coins[place].inside = m.coins[place].real }
-    m.coins[place].bonded = m.now
+    let opened = m.opened(store, pool)
+    m.coins[place].bonded = if opened > 0 { less(opened, m.now) } else { m.now }
     m.coins[place].unsold = 0
     m.coins[place].moved = m.slot
     let program = store.owner(m.coins[place].mint) ?? TOKEN_2022
     m.coins[place].find_parts(store, program)
     m.spots.insert(pool, place)
+    m.no_holder(place, pool, SPOT_POOL)
     // If it moved without us, its pool has yet to be read.
     for one in m.coins[place].parts.clone() { if !store.sure(one) { m.lose(place, m.slot, m.now); break } }
     let maker = m.coins[place].maker
@@ -714,7 +718,7 @@ priv fn add_bar(mut list: Vec<CoinBar>, trade: CoinBar, now: u64, wide: u64, mos
 }
 
 /// The place of a wallet, a new one if the coin has not met it. `NO_PLACE` if it knows too many.
-priv fn Coin.meet(mut c: Coin, who: Key, now: u64, wallets_max: u64) -> u64 {
+pub fn Coin.meet(mut c: Coin, who: Key, now: u64, wallets_max: u64) -> u64 {
     if c.who.get_cloned(who) is .Some(place) { return place.to_u64() }
     let place = c.wallets.len()
     if place >= wallets_max { return NO_PLACE }
@@ -761,9 +765,6 @@ priv fn Coin.record_transfer(mut c: Coin, from: u32, to: u32, amount: u64, slot:
     }
 }
 
-/// Whether it is the curve or the pool itself.
-pub fn Coin.is_market(c: Coin, who: Key) -> bool { c.spot(who) > 0 }
-
 /// Token accounts have other balances now.
 pub fn Market.hold(mut m: Market, holdings: [Holding]) {
     let now = m.now
@@ -773,7 +774,13 @@ pub fn Market.hold(mut m: Market, holdings: [Holding]) {
     for h in holdings {
         if h.after == h.before { continue }
         let .Some(place) = m.place_of(h.mint) else { continue }
-        let is_mkt = m.coins[place].is_market(h.owner) || m.venues.by_pool.contains(h.owner)
+        let at = m.coins[place].meet(h.owner, now, m.coin_wallets_max)
+        let spot = m.spot(place, h.owner)
+        if at != NO_PLACE {
+            // One that belongs to a program that we do not read has been marked before (`hold_in`).
+            if spot == 0 { spot = m.coins[place].wallets[at].spot } else if spot != m.coins[place].wallets[at].spot { m.coins[place].no_holder(at, spot) }
+        }
+        let is_mkt = spot > 0
         let ti: u64 = NO_PLACE
         if track {
             for k in 0..touched.len() {
@@ -785,7 +792,6 @@ pub fn Market.hold(mut m: Market, holdings: [Holding]) {
             }
             if is_mkt { touched[ti].has_market = true }
         }
-        let at = m.coins[place].meet(h.owner, now, m.coin_wallets_max)
         if at == NO_PLACE { continue }
         let had = m.coins[place].wallets[at].amount
         let has = if h.after > h.before { add_sat_u64(had, h.after - h.before) } else { had - less(had, h.before - h.after) }
@@ -793,9 +799,9 @@ pub fn Market.hold(mut m: Market, holdings: [Holding]) {
         if m.coins[place].wallets[at].first_slot == 0 && h.after > h.before && slot > 0 {
             m.coins[place].wallets[at].first_slot = slot
         }
-        if m.coins[place].is_market(h.owner) { continue }
+        if is_mkt { continue }
         if had == 0 && has > 0 { m.coins[place].holders += 1 } else if had > 0 && has == 0 { m.coins[place].holders -= less(1, m.coins[place].holders) }
-        if track && !is_mkt && ti != NO_PLACE {
+        if track && ti != NO_PLACE {
             let di: u64 = NO_PLACE
             for k in 0..touched[ti].deltas.len() {
                 if touched[ti].deltas[k].wallet == at { di = k; break }
@@ -986,9 +992,11 @@ priv fn Market.leader(m: Market, place: u64) -> u64 {
         // Its own pool is no other one: we may have known it before we knew where the coin comes from.
         if c.pool == .Some(p.address) { at = p.next; steps += 1; continue }
         let leads = p.address == c.lead
+        // A coin without a curve that has a price has had a leader. After a start or a gap nobody remembers which pool that was, and none has to begin anew.
+        let led = leads || c.curve == SYSTEM && c.lead == SYSTEM && c.price > 0.0
         let dollars = p.depth(m.now) * m.weight(p.quote)
         let counts = if leads { dollars * LEAD_MORE } else { dollars }
-        if dollars >= (if leads { LEAD_KEEP_USD } else { LEAD_USD }) && counts > most && m.exchange(p.quote, c.quote) > 0.0 && !m.is_old_venue(p) {
+        if dollars >= (if led { LEAD_KEEP_USD } else { LEAD_USD }) && counts > most && m.exchange(p.quote, c.quote) > 0.0 && !m.is_old_venue(p) {
             best = at
             most = counts
         }

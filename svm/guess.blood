@@ -70,7 +70,7 @@ pub fn Coin.take_back(mut c: Coin) -> Vec<Key> {
     let most = c.supply.to_f64() * 1.000_001
     for i in 0..c.wallets.len() {
         all += c.wallets[i].amount.to_f64()
-        if c.wallets[i].amount >= PLENTY / 2 && !c.is_market(c.wallets[i].key) && !c.earned(i) { odd.push(i) }
+        if c.wallets[i].amount >= PLENTY / 2 && c.wallets[i].spot == 0 && !c.earned(i) { odd.push(i) }
     }
     let out: Vec<Key> = []
     for i in odd {
@@ -101,6 +101,7 @@ fn Market.set_amount(mut m: Market, mint: Key, who: Key, amount: u64) {
     let at = found.to_u64()
     let had = m.coins[place].wallets[at].amount
     m.coins[place].wallets[at].amount = amount
+    if m.coins[place].wallets[at].spot > 0 { return }
     if had == 0 && amount > 0 { m.coins[place].holders += 1 } else if had > 0 && amount == 0 { m.coins[place].holders -= less(1, m.coins[place].holders) }
 }
 

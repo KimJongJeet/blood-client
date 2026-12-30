@@ -1079,7 +1079,7 @@ priv fn Live.finish_full_replay_txs(
             let made_before = l.market.made
             let trades_before = l.market.trades
             l.market.births(l.bank.store, o.events)
-            l.market.hold(o.holdings)
+            l.market.hold_in(l.bank.store, keys, o.holdings)
             for one in l.market.hear_pads(l.bank.store, keys, o.events, o.holdings, seal, o.origin) { l.later(one) }
             let plain_origin = o.origin.real == ORIGIN_NONE && o.origin.masked == ORIGIN_NONE && o.origin.kind == MASK_NONE
             if plain_origin {
@@ -1507,7 +1507,7 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
     let made_before = l.market.made
     let trades_before = l.market.trades
     l.market.births(l.bank.store, o.events)
-    l.market.hold(o.holdings)
+    l.market.hold_in(l.bank.store, keys, o.holdings)
     for one in l.market.hear_pads(l.bank.store, keys, o.events, o.holdings, seal, o.origin) { l.later(one) }
     let plain_origin = o.origin.real == ORIGIN_NONE && o.origin.masked == ORIGIN_NONE && o.origin.kind == MASK_NONE
     if plain_origin {

@@ -267,8 +267,8 @@ priv fn Live.rehold(mut l: Live, key: Key, place: u64, now: view Account) {
     let before = read_holding(l.bank.store.kept[place].account.owner, l.bank.store.kept[place].account.data)
     let after = read_holding(now.owner, now.data)
     if before == after || l.fill.at < l.fill.heard { return }
-    if before is .Some(h) { l.market.hold([Holding { account: key, mint: h.0, owner: h.1, before: h.2, after: 0 }]) }
-    if after is .Some(h) { l.market.hold([Holding { account: key, mint: h.0, owner: h.1, before: 0, after: h.2 }]) }
+    if before is .Some(h) { l.market.hold_in(l.bank.store, [], [Holding { account: key, mint: h.0, owner: h.1, before: h.2, after: 0 }]) }
+    if after is .Some(h) { l.market.hold_in(l.bank.store, [], [Holding { account: key, mint: h.0, owner: h.1, before: 0, after: h.2 }]) }
 }
 
 /// What the log says of an account that was wrong.

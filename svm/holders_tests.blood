@@ -1,0 +1,203 @@
+namespace svm
+
+// Who is a holder of a coin and who is not, who trades, and how a coin of the other launchpads goes on when it left its curve unseen.
+
+priv const RAYDIUM_KEEPER: Key = key("GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL")
+priv const CLMM: Key = key("CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK")
+
+/// Somebody trades in the pool of Meteora's that `put_side` builds at `who(n)`, and it holds `left` afterwards: coins and lamports.
+priv fn Live.pool_swap(mut l: Live, n: u8, mint: Key, root: f64, buy: bool, swapped: (u64, u64), left: (u64, u64)) {
+    put_side(mut l.bank.store, n, mint, root, left)
+    let was = if buy { (left.0 + swapped.0, left.1 - swapped.1) } else { (left.0 - swapped.0, left.1 + swapped.1) }
+    let some: Vec<Holding> = [
+        Holding { account: who(n + 1), mint, owner: who(n), before: was.0, after: left.0 },
+        Holding { account: who(n + 2), mint: WRAPPED, owner: who(n), before: was.1, after: left.1 },
+    ]
+    l.market.hear_venues(l.bank.store, [who(9), METEORA_DAMM, who(n), who(n + 1), who(n + 2)], some, [n; 64])
+}
+
+/// Many coins as the pages write them.
+priv fn as_told(coins: f32) -> str { "$coins" }
+
+/// Whether the first of two addresses is the smaller one.
+priv fn is_first(a: Key, b: Key) -> bool {
+    for i in 0..32 { if a.bytes[i] != b.bytes[i] { return a.bytes[i] < b.bytes[i] } }
+    false
+}
+
+test "what lies in a pool or a lock is no holder's, whatever the coin and whichever program the pool belongs to" {
+    let (l, mint, place) = one_coin()
+    let (fan, clmm, lock, other) = (who(3), who(90), who(91), who(92))
+    l.bank.store.put(clmm, Account { owner: CLMM, lamports: 1, data: Vec.zeroed_u8(8), executable: false })
+    assert l.market.coins[place].holders == 1
+    l.market.hold_in(l.bank.store, [], [
+        Holding { account: who(20), mint, owner: fan, before: 34_612_903_225_807, after: 24_612_903_225_807 },
+        Holding { account: who(93), mint, owner: RAYDIUM_KEEPER, before: 0, after: 4_000_000_000_000 },
+        Holding { account: who(94), mint, owner: clmm, before: 0, after: 3_000_000_000_000 },
+        Holding { account: lock, mint, owner: lock, before: 0, after: 2_000_000_000_000 },
+        Holding { account: who(95), mint, owner: key("1nc1nerator11111111111111111111111111111111"), before: 0, after: 1_000_000_000_000 },
+    ])
+    assert l.market.coins[place].holders == 1 && l.market.coins[place].transfers.len() == 0
+    // Somebody takes some out of a pool that we do not read. That is no gift.
+    l.market.hold_in(l.bank.store, [], [
+        Holding { account: who(94), mint, owner: clmm, before: 3_000_000_000_000, after: 2_000_000_000_000 },
+        Holding { account: who(96), mint, owner: other, before: 0, after: 1_000_000_000_000 },
+    ])
+    let c: view Coin = l.market.coins[place]
+    assert c.holders == 2 && c.transfers.len() == 0 && c.wallets[(c.who.get_cloned(other) ?? 0).to_u64()].received == 0
+    let page = paged(l, "/market/holders/${mint.text()}")
+    let (one, two, four) = (as_told(1_000_000.0), as_told(2_000_000.0), as_told(4_000_000.0))
+    assert page.contains("[\"${RAYDIUM_KEEPER.text()}\",2,$four,") && page.contains(",null,\"Raydium CPMM\"]")
+    assert page.contains("[\"${clmm.text()}\",2,$two,") && page.contains(",null,\"Raydium CLMM\"]")
+    assert page.contains("[\"${lock.text()}\",3,$two,") && page.contains(",null,\"Locked\"]") && page.contains(",null,\"Burned\"]")
+    assert page.contains("[\"${fan.text()}\",0,") && page.contains("[\"${other.text()}\",0,$one,")
+    // The ten largest are the two that hold some.
+    assert near(figure(cells(l, mint)[8]), 2.0) && near(figure(cells(l, mint)[9]), 2.561_290_4)
+    let deep = paged(l, "/market/forensics/${mint.text()}")
+    assert deep.contains(fan.text()) && deep.contains(other.text()) && !deep.contains(RAYDIUM_KEEPER.text()) && !deep.contains(clmm.text()) && !deep.contains(lock.text())
+}
+
+test "what our own exchange has belongs to an address that nothing but the pool names" {
+    let (l, mint, place) = one_coin()
+    let (pool, signs, vault) = (who(90), who(91), who(92))
+    let data = Vec.zeroed_u8(200)
+    Vec.copy_from_slice(mut data, 16, mint.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 80, vault.bytes, 0, 32)
+    l.bank.store.put(pool, Account { owner: BLOOD_AMM, lamports: 1, data: move data, executable: false })
+    let some: Vec<Holding> = [
+        Holding { account: who(20), mint, owner: who(3), before: 34_612_903_225_807, after: 24_612_903_225_807 },
+        Holding { account: vault, mint, owner: signs, before: 0, after: 10_000_000_000_000 },
+    ]
+    l.market.hold_in(l.bank.store, [who(3), BLOOD_AMM, pool, vault], some)
+    assert l.market.coins[place].holders == 1 && l.market.coins[place].transfers.len() == 0
+    assert paged(l, "/market/holders/${mint.text()}").contains("[\"${signs.text()}\",2,${as_told(10_000_000.0)},")
+}
+
+test "whoever takes coins from one pool to another one is the trader, and not the pool" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, root) = (who(50), root_of(0.004))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    l.pool_swap(60, mint, root, true, (1_000_000, 4_000), (1_000_000_000_000, 10 * SOL))
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE
+    put_side(mut l.bank.store, 60, mint, root, (999_000_000_000, 10 * SOL + 4_000_000))
+    let some: Vec<Holding> = [
+        Holding { account: who(61), mint, owner: who(60), before: 1_000_000_000_000, after: 999_000_000_000 },
+        Holding { account: who(62), mint: WRAPPED, owner: who(60), before: 10 * SOL, after: 10 * SOL + 4_000_000 },
+        Holding { account: who(95), mint, owner: RAYDIUM_KEEPER, before: 0, after: 1_000_000_000 },
+    ]
+    l.market.hear_venues(l.bank.store, [who(9), METEORA_DAMM, who(60), who(61), who(62)], some, [61; 64])
+    let c: view Coin = l.market.coins[place]
+    assert c.trades[c.trades.len() - 1].seal == [61; 64] && c.wallets[c.trades[c.trades.len() - 1].who.to_u64()].key == who(9)
+    assert c.who.get_cloned(RAYDIUM_KEEPER) is .None
+}
+
+test "the books of an older file are put right" {
+    let (then, mint, place) = one_coin()
+    let (fan, other) = (who(3), who(92))
+    then.market.hold([Holding { account: who(93), mint, owner: RAYDIUM_KEEPER, before: 0, after: 4_000_000_000_000 }])
+    then.market.hold([Holding { account: who(96), mint, owner: other, before: 0, after: 3_000_000_000_000 }])
+    assert then.market.coins[place].holders == 2
+    // To the engine that wrote it the pool was a wallet like others: it had been given some, and had given some away.
+    let (a, b, c) = (then.market.coins[place].who.get_cloned(fan) ?? 9, then.market.coins[place].who.get_cloned(RAYDIUM_KEEPER) ?? 9, then.market.coins[place].who.get_cloned(other) ?? 9)
+    then.market.coins[place].wallets[b.to_u64()].spot = 0
+    then.market.coins[place].wallets[b.to_u64()].received = 5_000_000_000_000
+    then.market.coins[place].wallets[c.to_u64()].received = 3_000_000_000_000
+    then.market.coins[place].holders = 3
+    then.market.coins[place].transfers = [
+        CoinTransfer { from: a, to: b, amount: 5_000_000_000_000, slot: 1000 }, CoinTransfer { from: b, to: c, amount: 1_000_000_000_000, slot: 1000 },
+        CoinTransfer { from: a, to: c, amount: 2_000_000_000_000, slot: 1000 },
+    ]
+    let l = calm_live()
+    assert l.load_market(then.market.snapshot())
+    let now = l.market.find(mint) ?? NO_PLACE
+    let is: view Coin = l.market.coins[now]
+    assert is.holders == 2 && is.wallets[b.to_u64()].spot == SPOT_POOL && is.wallets[c.to_u64()].received == 2_000_000_000_000
+    assert is.transfers.len() == 1 && is.transfers[0].from == a && is.transfers[0].to == c
+}
+
+test "a coin without a curve keeps its price over a start as long as the money in its pool would have kept it" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, root) = (who(50), root_of(0.004))
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    l.pool_swap(60, mint, root, true, (1_000_000, 4_000), (1_000_000_000_000, 10 * SOL))
+    l.pool_swap(60, mint, root, false, (1_000_000, 4_000), (1_000_000_000_000, 6 * SOL))
+    let saved = l.market.snapshot()
+    for money in [6 * SOL, 4 * SOL] {
+        let next = calm_live()
+        assert next.load_market(saved)
+        let _ = next.take(empty_block_frame(10_000, 9_999, 1_800_003_600_000, who(9)))
+        next.market.sol = 100.0
+        next.market.sol_at = next.market.now
+        let place = next.market.find(mint) ?? NO_PLACE
+        assert place != NO_PLACE && next.market.is_old(place)
+        put_spl_mint(mut next.bank.store, mint, 1_000_000_000_000_000, 6)
+        put_side(mut next.bank.store, 60, mint, root, (1_000_000_000_000, money))
+        next.market.meet_venues(next.bank.store)
+        assert next.market.is_old(place) == (money < 5 * SOL)
+        if money > 5 * SOL { assert near(next.market.coins[place].price, 0.004) && next.market.coins[place].lead == who(60) }
+    }
+}
+
+/// A coin on a curve of Meteora's that is paid with SOL and takes 85 of them: the curve is `who(n)`, its terms and the two accounts of what lies in it are the
+/// next ones. `root` is the square root of the price in the smallest units.
+priv fn put_dbc_curve(mut store: Store, n: u8, mint: Key, coins: u64, money: u64, root: f64, done: bool) {
+    let (d, t) = (Vec.zeroed_u8(424), Vec.zeroed_u8(1048))
+    d.put_u64_le(0, DBC_CURVE)
+    for one in [(72u64, who(n + 1)), (104, who(2)), (136, mint), (168, who(n + 2)), (200, who(n + 3))] { Vec.copy_from_slice(mut d, one.0, one.1.bytes, 0, 32) }
+    d.put_u64_le(232, coins)
+    d.put_u64_le(240, money)
+    d.put_u64_le(280, (root * 18_446_744_073_709_551_616.0).to_u64())
+    d[305] = if done { 1 } else { 0 }
+    d.put_u64_le(344, if done { 1_799_999_000 } else { 0 })
+    store.put(who(n), Account { owner: DBC, lamports: 1, data: move d, executable: false })
+    Vec.copy_from_slice(mut t, 8, WRAPPED.bytes, 0, 32)
+    t[233] = 1
+    t[235] = 6
+    t[243] = 6
+    t.put_u64_le(264, 85 * SOL)
+    t.put_u64_le(392, (root * 0.5 * 18_446_744_073_709_551_616.0).to_u64())
+    store.put(who(n + 1), Account { owner: DBC, lamports: 1, data: move t, executable: false })
+    put_spl_vault(mut store, who(n + 2), mint, KEEPERS[0].0, coins)
+    put_spl_vault(mut store, who(n + 3), WRAPPED, KEEPERS[0].0, money)
+}
+
+/// A pool of Meteora's at an address, with this price and so many lamports in it. It was opened at `opened`.
+priv fn put_damm_at(mut store: Store, pool: Key, n: u8, mint: Key, price: f64, money: u64, opened: u64) {
+    let root = root_of(price)
+    put_spl_vault(mut store, who(n), mint, KEEPERS[2].0, 200_000_000_000_000)
+    put_spl_vault(mut store, who(n + 1), WRAPPED, KEEPERS[2].0, money)
+    put_meteora_damm_pool(mut store, pool, 0, mint, WRAPPED, who(n), who(n + 1), 1_000_000, 0, (root * 18_446_744_073_709_551_616.0).to_u64(), 0, 0, 0, 1, opened)
+}
+
+test "a coin that left its curve on Meteora while nobody was looking goes on in its pool, whichever of the two we meet first" {
+    let mint = who(70)
+    for first in [true, false] {
+        let l = calm_live()
+        l.market.sol = 100.0
+        l.market.sol_at = l.market.now
+        put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+        put_dbc_curve(mut l.bank.store, 80, mint, 300_000_000_000_000, 40 * SOL, root_of(0.000_000_2), false)
+        let (low, high) = if is_first(mint, WRAPPED) { (mint, WRAPPED) } else { (WRAPPED, mint) }
+        let pool = spot_address("pool", [DAMM_TERMS[6], high, low], METEORA_DAMM)
+        if first {
+            l.market.take_pads(l.bank.store)
+            let place = l.market.find(mint) ?? NO_PLACE
+            assert place != NO_PLACE && l.market.coins[place].pool is .None && near(l.market.coins[place].price, 0.000_000_2) && l.market.coins[place].followed
+            // Anybody can make a pool for the coin. That is another one.
+            put_damm_at(mut l.bank.store, who(100), 101, mint, 0.000_000_3, 20 * SOL, 1_799_999_100)
+            l.market.sync_venue_pool(l.bank.store, who(100))
+            assert l.market.coins[place].pool is .None && l.market.venues.pools.len() == 1
+        }
+        put_damm_at(mut l.bank.store, pool, 110, mint, 0.000_000_425, 85 * SOL, 1_799_999_500)
+        if first { l.market.sync_venue_pool(l.bank.store, pool) } else { l.market.take_pads(l.bank.store) }
+        let place = l.market.find(mint) ?? NO_PLACE
+        assert place != NO_PLACE && l.market.coins[place].pool == .Some(pool) && l.market.coins[place].bonded == 1_799_999_500
+        assert l.market.coins[place].followed && near(l.market.coins[place].price, 0.000_000_425)
+        assert cells(l, mint)[14] == "\"${pool.text()}\"" && cells(l, mint)[30] == "1"
+    }
+}

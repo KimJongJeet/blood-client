@@ -319,6 +319,8 @@ priv fn Market.met_venue(mut m: Market, store: Store, place: u64) {
         if p.known_at == 0 && !p.followed { m.venues.pools[place].known_at = m.now }
         return
     }
+    // What was in there before we knew that this is a pool has been taken for the coins of a holder.
+    if !p.followed { if m.find(p.base) is .Some(of) { m.no_holder(of, p.address, SPOT_POOL) } }
     m.venues.pools[place].followed = true
     let coin = m.led_by(m.venues.pools[place].address)
     if coin == NO_PLACE { return }
@@ -585,18 +587,19 @@ priv fn find_vault_swap(holdings: [Holding], vault_base: Key, vault_quote: Key) 
     }
 }
 
-/// Identifies the trader wallet from non-vault token balance changes, falling back to the transaction fee payer.
-priv fn find_venue_trader(holdings: [Holding], base: Key, vault_base: Key, buy: bool, keys: [Key]) -> Key {
+/// Identifies the trader wallet from non-vault token balance changes, falling back to the transaction fee payer: also if what this pool gave went into
+/// another one.
+priv fn Market.find_venue_trader(m: Market, store: Store, holdings: [Holding], base: Key, vault_base: Key, buy: bool, keys: [Key]) -> Key {
     for h in holdings {
         if h.mint != base || h.account == vault_base { continue }
-        if buy && h.after > h.before || !buy && h.before > h.after { return h.owner }
+        if (buy && h.after > h.before || !buy && h.before > h.after) && !m.is_nobody(store, h.owner) { return h.owner }
     }
     if keys.len() > 0 { keys[0] } else { SYSTEM }
 }
 
 /// Refreshes a single venue pool's price and liquidity from `store` without recording a trade.
 pub fn Market.sync_venue_pool(mut m: Market, store: Store, pool_key: Key) {
-    if m.now == 0 || m.spots.contains(pool_key) { return }
+    if m.now == 0 || m.spots.contains(pool_key) || m.in_pad_pool(store, pool_key, [], [], [0; 64], ORIGIN_EMPTY) { return }
     let .Some(sample) = read_venue_pool(store, pool_key, m.slot, m.now) else { m.empty_venue(store, pool_key); return }
     let liq_usd = venue_usd(sample.base_reserve, sample.quote_reserve, sample.price, m.rate(sample.quote))
     let place = m.venues.upsert(
@@ -678,7 +681,7 @@ pub fn Market.hear_venues_origin(mut m: Market, store: Store, keys: [Key], holdi
         m.venues.pools[vplace].record_hour(m.now, was_price, sample.price, trade_usd)
         // Track SOL/USDC as a venue pool only; skip creating a meme-coin entry for wrapped SOL or USDC.
         if sample.base == WRAPPED || sample.base == USDC { continue }
-        let who = find_venue_trader(holdings, sample.base, sample.vault_base, buy, keys)
+        let who = m.find_venue_trader(store, holdings, sample.base, sample.vault_base, buy, keys)
         m.record_venue_trade(store, vplace, buy, who, base_whole, quote_whole, seal, origin)
     }
 }

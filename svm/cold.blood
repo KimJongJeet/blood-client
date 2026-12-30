@@ -309,6 +309,7 @@ priv fn Market.fetch(mut m: Market, at: u64, both: bool) -> Option<u64> {
     if c.curve != SYSTEM { m.spots.insert(c.curve, place) }
     if c.pool is .Some(pool) { m.spots.insert(pool, place) }
     m.coins.push(move c)
+    m.count_holders(place)
     m.recount(place)
     if both { m.warm_quote(quote) }
     // One without a curve has the price of its deepest pool, and those are never put away.
@@ -455,7 +456,7 @@ priv fn Market.put_away(mut m: Market, place: u64) {
     }
     m.cold.coins_wait.push_bytes(raw)
     let purses: Vec<u32> = Vec.with_capacity(c.wallets.len())
-    for i in 0..c.wallets.len() { if !c.is_market(c.wallets[i].key) { purses.push(cold_piece(c.wallets[i].key)) } }
+    for i in 0..c.wallets.len() { if c.wallets[i].spot == 0 { purses.push(cold_piece(c.wallets[i].key)) } }
     let (symbol, name) = (std.bytes.of_str(c.symbol), std.bytes.of_str(c.name))
     let (short, long) = (less(symbol.len(), 255), less(name.len(), 255))
     push_line(mut m.cold.lines_wait, line, cold_long_piece(c.maker), symbol.view_of()[0..short], name.view_of()[0..long], purses)

@@ -816,7 +816,7 @@ priv fn Live.take_in(mut l: Live, move answer: Answer, slot: u64) {
     if replay_keys.len() > 0 && slot < l.market.slot {
         l.replay_recent(slot, replay_keys)
     }
-    l.market.hold(holdings)
+    l.market.hold_in(l.bank.store, [], holdings)
     for pool in venue_pools { l.market.sync_venue_pool(l.bank.store, pool) }
 }
 
@@ -948,7 +948,7 @@ fn Live.adopt(mut l: Live, mint: Key, doubts: Vec<Doubt>, slot: u64) -> Vec<Key>
         if new { holdings.push(Holding { account: d.purse, mint, owner: h.1, before: 0, after: h.2 }) }
     }
     for one in parts { if l.bank.store.holding(one) is .Some(h) { if h.0 == mint { holdings.push(Holding { account: one, mint, owner: h.1, before: 0, after: h.2 }) } } }
-    l.market.hold(holdings)
+    l.market.hold_in(l.bank.store, [], holdings)
     if made == 0 { return [] }
     // It is as young as we saw it: all that was sold of it is what we have missed.
     let coins = is.coins + (COIN_FOR_SALE - less(is.left, COIN_FOR_SALE))
