@@ -494,7 +494,8 @@ pub fn Market.page_bundles(m: Market, store: Store, place: u64) -> Vec<u8> {
     m.push_wallets(store, place, seats, seats.list, old, mut out)
     let keys: Vec<Key> = []
     for one in seats.list { keys.push(c.wallets[one].key) }
-    if c.maker != SYSTEM { keys.push(c.maker) }
+    // Whoever has made it and traded it stands there already.
+    if c.maker != SYSTEM && !holds(keys, c.maker) { keys.push(c.maker) }
     m.push_funders(store, keys, mut out)
     m.push_transfers(store, place, seats, mut out)
     m.push_paid(store, place, seats, mut out)

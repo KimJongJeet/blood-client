@@ -487,6 +487,11 @@ test "the page about bundles names the proof, the wallets and where their SOL ca
     assert at(page, "funders.2.wallet")? == who(51).text() && at(page, "funders.2.funder")? == who(52).text() && at(page, "funders.3.wallet")? == who(4).text()
     assert long(page, "funded")? == 1 && at(page, "funded.0.funder")? == who(50).text() && near(many(page, "funded.0.sol")?, 1.004) && at(page, "funded.0.from")? == "1799999180" && at(page, "funded.0.to")? == "1799999300"
     for n in 0u64..3 { assert at(page, "funded.0.wallets.$n")? == who(3 + n.to_u8()).text() }
+    // Whoever has made the coin and bought it is one of them, not two.
+    let more = Market.restore(l.market.snapshot(), std.crypto.SipKey.from_bytes([5; 16]))
+    let .Some(m) = more else { assert false; return }
+    m.fund(who(2), who(50), 1_002_000_000, 1_799_999_100, 900)
+    assert at(door(m, l.bank.store, "/market/bundles/${mint.text()}"), "funded.0.wallets")? == "[\"${who(2).text()}\",\"${who(3).text()}\",\"${who(4).text()}\",\"${who(5).text()}\"]"
     assert long(page, "transfers")? == 1 && at(page, "transfers.0.from")? == who(3).text() && at(page, "transfers.0.to")? == who(31).text() && at(page, "transfers.0.times")? == "1" && at(page, "transfers.0.signature")? == page_seal(seal_at(1400, 5))
     assert long(page, "paidFor")? == 1 && at(page, "paidFor.0.payer")? == who(33).text() && at(page, "paidFor.0.wallet")? == LONA.text() && near(many(page, "paidFor.0.coins")?, 2.0) && at(page, "paidFor.0.hub")? == "0"
     assert long(page, "moves")? == 9 && at(page, "moves.0.0")? == "0" && at(page, "moves.7.0")? == "1" && near(many(page, "moves.7.2")?, -500_000.0) && near(many(page, "moves.7.3")?, 0.08) && at(page, "movesSince")? == "1800000000"
