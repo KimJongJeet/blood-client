@@ -28,7 +28,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bzip2::bufread::MultiBzDecoder;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
-use reqwest::{redirect::Policy, Client, StatusCode, Url};
+use reqwest::{redirect::Policy, Client, Url};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -612,8 +612,11 @@ impl Bootstrap {
                 Err(e) => failed.push(e.context(format!("{} was not loaded", path.display()))),
             }
         }
-        for e in failed.iter().filter(|_| first_try) {
-            warn!("{e:#}");
+        for e in &failed {
+            self.progress.write().await.last_error = Some(format!("{e:#}"));
+            if first_try {
+                warn!("{e:#}");
+            }
         }
         for note in fetch::notes(&self.files.dir) {
             if note.is_whole(&self.files.dir) && fits(&note.name, base).is_ok() {
@@ -1044,8 +1047,11 @@ async fn benchmark_and_rank(
         c.letdowns = letdowns.get(&c.peer_label).copied().unwrap_or(0);
     }
 
-    // Prefer fresh high-slot snapshots (within FRESH_SLOT_WINDOW of the highest slot seen).
-    let max_slot = valid.iter().map(|c| c.snapshot_slot).max().unwrap_or(0);
+    // Prefer fresh high-slot snapshots (within FRESH_SLOT_WINDOW of the highest slot seen). What a peer offers that
+    // has let us down must not hide the others.
+    let fewest = valid.iter().map(|c| c.letdowns).min().unwrap_or(0);
+    let reliable = valid.iter().filter(|c| c.letdowns == fewest);
+    let max_slot = reliable.map(|c| c.snapshot_slot).max().unwrap_or(0);
     valid.retain(|c| c.snapshot_slot >= max_slot.saturating_sub(FRESH_SLOT_WINDOW));
 
     // Pre-rank by lowest RTT before running 1-second speed probes.
@@ -3764,6 +3770,22 @@ mod tests {
         let offers = bootstrap.offers_to_load(0).await.unwrap();
         assert_eq!(offers.last().unwrap().peer, own.addr);
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_let_us_down_does_not_hide_older_archives() {
+        let newest = "snapshot-300100500-Hash.tar.zst";
+        let new = Peer::start(Archive::new(newest, small_archive(5))).await;
+        let old = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let bootstrap = Bench::with_peers(&[&new, &old]).bootstrap();
+        let peers = |offers: Vec<Offer>| -> Vec<String> {
+            offers.into_iter().map(|offer| offer.peer).collect()
+        };
+        let offers = bootstrap.offers_to_load(0).await.unwrap();
+        assert_eq!(peers(offers), [new.addr.clone()]);
+        bootstrap.letdowns.lock().unwrap().insert(new.addr.clone(), 1);
+        let offers = bootstrap.offers_to_load(0).await.unwrap();
+        assert_eq!(peers(offers), [old.addr.clone(), new.addr.clone()]);
     }
 
     /// Passes everything on to `to`, but cuts each connection after `limit` bytes.

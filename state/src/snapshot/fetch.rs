@@ -222,19 +222,19 @@ impl Read for GrowingFile {
     }
 }
 
+/// Tells the system what becomes of a part of the file. It is only a hint, so nobody asks whether it worked.
+fn advise(file: &File, at: u64, len: u64, advice: libc::c_int) {
+    // SAFETY: the call takes nothing but numbers.
+    unsafe {
+        libc::posix_fadvise(file.as_raw_fd(), at as libc::off_t, len as libc::off_t, advice);
+    }
+}
+
 /// Whether the file has `bytes` at this place.
 fn has_at(file: &File, bytes: &[u8], at: u64) -> io::Result<bool> {
     let mut here = vec![0u8; bytes.len()];
     // Where the disk has no read-ahead, the pages would come one by one.
-    // SAFETY: it only takes numbers, and it may fail.
-    unsafe {
-        libc::posix_fadvise(
-            file.as_raw_fd(),
-            at as libc::off_t,
-            bytes.len() as libc::off_t,
-            libc::POSIX_FADV_WILLNEED,
-        );
-    }
+    advise(file, at, bytes.len() as u64, libc::POSIX_FADV_WILLNEED);
     match file.read_exact_at(&mut here, at) {
         Ok(()) => Ok(here == bytes),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
@@ -396,7 +396,12 @@ impl PartFile {
         }
         if self.sync.is_none() && self.at - self.note.safe >= sync_every {
             let (file, at) = (Arc::clone(&self.file), self.at);
-            self.sync = Some(spawn_blocking(move || file.sync_data().map(|()| at)));
+            self.sync = Some(spawn_blocking(move || {
+                file.sync_data()?;
+                // The loader reads past the page cache, so the memory is better used for the store.
+                advise(&file, 0, at, libc::POSIX_FADV_DONTNEED);
+                Ok(at)
+            }));
         }
         Ok(())
     }
