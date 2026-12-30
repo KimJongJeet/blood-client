@@ -388,7 +388,7 @@ cmd_bench() {
 }
 
 cmd_amm_verify() {
-  local rpc="${RPC_URL:-}"
+  local rpc="${RPC_URL:-https://node.bloodclient.app/state/rpc}"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --rpc)
@@ -408,7 +408,6 @@ cmd_amm_verify() {
 
   [[ -n "${REPO_ROOT}" && -f "${REPO_ROOT}/amm/amm.sh" ]] \
     || die "amm/amm.sh not found; run from a Blood Client repository checkout"
-  [[ -n "${rpc}" ]] || die "set RPC_URL or pass --rpc <MAINNET_RPC_URL> to dump and sha256-verify mainnet bytecode"
 
   RPC_URL="${rpc}" exec bash "${REPO_ROOT}/amm/amm.sh" verify
 }

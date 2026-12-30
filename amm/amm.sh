@@ -3,9 +3,9 @@
 # Usage: amm/amm.sh build | test | verify | figures | chain | serve | types | check | lint
 #   build    turns the code into a Solana program
 #   test     Blood's own tests of the formulas, then the built program in a Solana in memory
-#   verify   whether mainnet holds exactly the program that this code builds. Wants an RPC of mainnet in RPC_URL
+#   verify   whether mainnet holds exactly the program that this code builds. Asks our own RPC, or the one in RPC_URL
 #   figures  measures the built program and writes the numbers that the docs show
-#   chain    puts the program on a chain of its own with mainnet's features, and uses it there. Wants RPC_URL as well
+#   chain    puts the program on a chain of its own with mainnet's features, and uses it there
 #   serve    the same chain with three pools on it, on port 18899, for as long as it is wanted
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +32,7 @@ tests() {
 tools() {
   bin="${SOLANA_BIN:-$(dirname "$(command -v solana || echo "$HOME/.local/share/solana/install/active_release/bin/solana")")}"
   [ -x "$bin/solana" ] || { echo "Solana's command line tools are not here. SOLANA_BIN can name their folder." >&2; exit 1; }
-  [ -n "${RPC_URL:-}" ] || { echo "Put the address of a mainnet RPC into RPC_URL." >&2; exit 1; }
+  RPC_URL="${RPC_URL:-https://node.bloodclient.app/state/rpc}"
 }
 
 start() {
