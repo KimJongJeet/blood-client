@@ -922,6 +922,8 @@ pub struct ExactAccount {
     /// account in doubt it is an older slot, the last one at which we know the value.
     pub slot: u64,
     pub known: bool,
+    /// The slot of the stored row, also of a closed account. The value has been the same since then.
+    pub changed_slot: Option<u64>,
     /// The value is right at `slot`.
     pub exact: bool,
     pub partial: bool,

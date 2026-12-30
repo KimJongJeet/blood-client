@@ -1,5 +1,6 @@
 use crate::db::StateDb;
 use crate::events::{SubscriptionHub, WsStats};
+use crate::exact::{ExactAccount, ExactBatch};
 use crate::jito::{
     BundleStatusesResult, InflightBundleStatusesResult, JitoRelay, JitoRpcError,
     JITO_TIP_ACCOUNTS,
@@ -980,10 +981,17 @@ struct AccountDataResponse {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountLookupResponse {
+    /// The slot of the value. With `exact` it is the newest one at which the value is known to be right.
     slot: u64,
+    /// Without it `account: null` says nothing.
     known: bool,
+    /// Exact at the newest recorded block.
     sure: bool,
+    /// A block after the exact slot could have written the account.
     stale: bool,
+    exact: bool,
+    /// From a full snapshot that is not in completely, so a newer version may still come.
+    partial: bool,
     changed_slot: Option<u64>,
     account: Option<AccountDataResponse>,
 }
@@ -991,7 +999,9 @@ struct AccountLookupResponse {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AccountsBatchResponse {
+    /// The newest recorded block.
     slot: u64,
+    exact_slot: u64,
     accounts: Vec<AccountLookupResponse>,
 }
 
@@ -1290,70 +1300,35 @@ fn tx_exec_err_json(exec_verified: bool, err: Option<String>) -> Option<Value> {
     }
 }
 
-fn build_account_lookup(
-    head: u64,
-    snapshot_ready: bool,
-    stored: Option<StoredAccount>,
-) -> AccountLookupResponse {
-    match stored {
-        Some(acct) => {
-            let eff_slot = head.max(acct.slot);
-            let account = if acct.lamports == 0 {
-                None
-            } else {
-                let space = acct.data.len();
-                let data_base64 = base64::engine::general_purpose::STANDARD.encode(&acct.data);
-                Some(AccountDataResponse {
-                    lamports: acct.lamports,
-                    owner: encode_pubkey(&acct.owner),
-                    executable: acct.executable,
-                    space,
-                    data_base64,
-                })
-            };
-            AccountLookupResponse {
-                slot: eff_slot,
-                known: true,
-                sure: acct.sure,
-                stale: acct.stale,
-                changed_slot: Some(acct.slot),
-                account,
-            }
-        }
-        None => {
-            if snapshot_ready {
-                // Full mainnet snapshot is loaded on NVMe: an absent key is provably empty (0 lamports).
-                AccountLookupResponse {
-                    slot: head,
-                    known: true,
-                    sure: true,
-                    stale: false,
-                    changed_slot: None,
-                    account: None,
-                }
-            } else {
-                AccountLookupResponse {
-                    slot: head,
-                    known: false,
-                    sure: false,
-                    stale: false,
-                    changed_slot: None,
-                    account: None,
-                }
-            }
-        }
+/// What we know about one account of `read`, see [`AccountLookupResponse`].
+fn account_lookup(read: &ExactBatch, account: ExactAccount) -> AccountLookupResponse {
+    let row = account.row.as_deref();
+    AccountLookupResponse {
+        slot: match row {
+            Some(row) if !account.exact => row.slot,
+            _ => account.slot,
+        },
+        known: account.known,
+        // Without all the blocks up to the newest one nobody knows what they have written.
+        sure: account.exact && !account.touched && read.contiguous >= read.tip,
+        stale: account.touched,
+        exact: account.exact,
+        partial: account.partial,
+        changed_slot: account.changed_slot,
+        account: row.map(|row| AccountDataResponse {
+            lamports: row.lamports,
+            owner: encode_pubkey(&row.owner),
+            executable: row.executable,
+            space: row.data.len(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&row.data),
+        }),
     }
 }
 
-fn unknown_account_lookup(head: u64) -> AccountLookupResponse {
-    AccountLookupResponse {
-        slot: head,
-        known: false,
-        sure: false,
-        stale: false,
-        changed_slot: None,
-        account: None,
-    }
+fn read_one_account(db: &StateDb, key: &[u8; 32]) -> anyhow::Result<AccountLookupResponse> {
+    let mut read = db.read_exact(std::slice::from_ref(key))?;
+    let account = read.accounts.remove(0);
+    Ok(account_lookup(&read, account))
 }
 
 fn split_tokens(body: &[u8]) -> Result<Vec<&str>, &'static str> {
@@ -3707,10 +3682,7 @@ async fn handle_get_account(
         .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid base58 pubkey"))?;
     let db = Arc::clone(&state.db);
     let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<AccountLookupResponse> {
-        let head = head_slot(db.as_ref());
-        let snap_ready = db.is_snapshot_ready();
-        let stored = db.get_account(&key)?;
-        Ok(build_account_lookup(head, snap_ready, stored))
+        read_one_account(&db, &key)
     })
     .await
     .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?
@@ -3738,9 +3710,6 @@ async fn handle_post_accounts(
 
     let db = Arc::clone(&state.db);
     let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<AccountsBatchResponse> {
-        let head = head_slot(db.as_ref());
-        let snap_ready = db.is_snapshot_ready();
-
         let mut valid_keys = Vec::with_capacity(tokens.len());
         let mut valid_positions = Vec::with_capacity(tokens.len());
         for (idx, tok) in tokens.iter().enumerate() {
@@ -3750,22 +3719,29 @@ async fn handle_post_accounts(
             }
         }
 
-        let fetched = db.get_accounts_batch(&valid_keys)?;
-        let mut out: Vec<AccountLookupResponse> = (0..tokens.len())
-            .map(|_| unknown_account_lookup(head))
+        let mut read = db.read_exact(&valid_keys)?;
+        let accounts = std::mem::take(&mut read.accounts);
+        // What is no address stays unknown.
+        let mut out: Vec<AccountLookupResponse> = tokens
+            .iter()
+            .map(|_| AccountLookupResponse {
+                slot: read.exact_slot,
+                known: false,
+                sure: false,
+                stale: false,
+                exact: false,
+                partial: false,
+                changed_slot: None,
+                account: None,
+            })
             .collect();
-
-        let mut max_slot = head;
-        for (pos, stored) in valid_positions.into_iter().zip(fetched.into_iter()) {
-            let item = build_account_lookup(head, snap_ready, stored);
-            if item.slot > max_slot {
-                max_slot = item.slot;
-            }
-            out[pos] = item;
+        for (pos, account) in valid_positions.into_iter().zip(accounts) {
+            out[pos] = account_lookup(&read, account);
         }
 
         Ok(AccountsBatchResponse {
-            slot: max_slot,
+            slot: read.tip.max(read.exact_slot),
+            exact_slot: read.exact_slot,
             accounts: out,
         })
     })
@@ -4046,10 +4022,8 @@ async fn handle_get_address(
     let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<AddressResponse> {
         let head = head_slot(db.as_ref());
         let snap = db.snapshot_slot();
-        let snap_ready = db.is_snapshot_ready();
         let indexed_since = if snap > 0 { Some(snap) } else { None };
-        let stored_acct = db.get_account(&addr)?;
-        let account = build_account_lookup(head, snap_ready, stored_acct);
+        let account = read_one_account(&db, &addr)?;
         let rows = db.get_signatures_for_address(&addr, limit, before.as_ref(), until.as_ref())?;
         let sig_keys: Vec<[u8; 64]> = rows.iter().map(|r| r.signature).collect();
         let verified_statuses = db.get_txs_status_batch_verified(&sig_keys)?;
@@ -4511,7 +4485,7 @@ async fn handle_jito_inflight(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rpc::exact::tests::complete_snapshot;
+    use crate::rpc::exact::tests::{block, complete_snapshot, snapshot};
     use crate::jito::{JitoConfig, JITO_BUNDLE_ID_HEADER};
     use crate::types::{StoredBlock, StoredTx};
     use axum::http::header::{HeaderName, HeaderValue};
@@ -6496,6 +6470,65 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         miss_srv.abort();
         srv.abort();
         mock_srv.abort();
+    }
+
+    /// The price engine and the site read these answers. An account is sure at the newest block only if every
+    /// block after the exact slot is there and none of them has touched it.
+    #[tokio::test]
+    async fn account_answers_say_at_which_slot_they_are_right() {
+        let (base, state, _dir) = spawn_test_server("").await;
+        let client = reqwest::Client::new();
+        let [touched, quiet, absent] = [[0xA1u8; 32], [0xB2; 32], [0xC3; 32]];
+        let account = |lamports| StoredAccount {
+            slot: 90,
+            lamports,
+            owner: SYSTEM_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+            sure: true,
+            stale: false,
+            data: Vec::new(),
+        };
+        snapshot(&state.db, 100, &[(touched, account(1)), (quiet, account(2))]);
+        block(&state.db, 101, 100, &[touched]);
+        block(&state.db, 102, 101, &[]);
+
+        let ask = || async {
+            let keys = [touched, quiet, absent].map(|key| encode_pubkey(&key)).join("\n");
+            let answer = client.post(format!("{base}/state/accounts")).body(keys + "\nnoaddress");
+            let batch: Value = answer.send().await.unwrap().json().await.unwrap();
+            for (i, key) in [touched, quiet, absent].iter().enumerate() {
+                let one = format!("{base}/state/account/{}", encode_pubkey(key));
+                let one: Value = client.get(one).send().await.unwrap().json().await.unwrap();
+                assert_eq!(one, batch["accounts"][i]);
+                let page = format!("{base}/state/address/{}", encode_pubkey(key));
+                let page: Value = client.get(page).send().await.unwrap().json().await.unwrap();
+                assert_eq!(page["account"], batch["accounts"][i]);
+            }
+            batch
+        };
+        let short = |a: &Value| {
+            let flags = ["known", "exact", "sure", "stale"].map(|flag| a[flag].as_bool().unwrap());
+            (a["slot"].as_u64().unwrap(), flags, a["account"]["lamports"].as_u64())
+        };
+
+        let all = ask().await;
+        assert_eq!((&all["slot"], &all["exactSlot"]), (&102.into(), &100.into()));
+        let accounts = &all["accounts"];
+        assert_eq!(short(&accounts[0]), (100, [true, true, false, true], Some(1)));
+        assert_eq!(short(&accounts[1]), (102, [true, true, true, false], Some(2)));
+        assert_eq!(short(&accounts[2]), (102, [true, true, true, false], None));
+        assert_eq!(short(&accounts[3]), (100, [false; 4], None));
+        assert_eq!(accounts[1]["changedSlot"], 90);
+
+        // Block 103 is missing, and it could have written any account.
+        block(&state.db, 104, 103, &[]);
+        let all = ask().await;
+        assert_eq!((&all["slot"], &all["exactSlot"]), (&104.into(), &100.into()));
+        let accounts = &all["accounts"];
+        assert_eq!(short(&accounts[0]), (100, [true, true, false, true], Some(1)));
+        assert_eq!(short(&accounts[1]), (102, [true, true, false, false], Some(2)));
+        assert_eq!(short(&accounts[2]), (102, [true, true, false, false], None));
     }
 
     #[tokio::test]

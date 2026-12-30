@@ -5253,10 +5253,15 @@ impl StateDb {
                 .zip(self.rows_in_view(view, keys)?)
                 .map(|(key, row)| {
                     let since = view.lost.get(key).copied();
-                    let exact = view.exact(key, row.as_deref());
+                    // A layer that was not finished may have put a newer value in place of the one at `since`.
+                    let was_right = since.is_some_and(|since| {
+                        since > 0 && row.as_deref().is_none_or(|row| row.slot <= since)
+                    });
+                    let exact = was_right || view.exact(key, row.as_deref());
                     let partial = view.partial(key, row.as_deref());
                     let touched =
                         since.is_some() || self.exact.touched(view, tip, key, row.as_deref());
+                    let changed_slot = row.as_deref().map(|row| row.slot);
                     let row = row.filter(|row| row.lamports > 0);
                     ExactAccount {
                         known: exact || row.is_some(),
@@ -5266,7 +5271,8 @@ impl StateDb {
                             None => contiguous,
                         },
                         row,
-                        exact: exact || since > Some(0),
+                        changed_slot,
+                        exact,
                         partial,
                         touched,
                     }
