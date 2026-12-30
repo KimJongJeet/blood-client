@@ -147,7 +147,7 @@ function vectorsFromOutside(ids) {
     const { id, entrypoint, fixture } = cases[i];
     const [error_kind, error] = actual.kind === "syscall" ? solanaError(actual) : [];
     const output = {
-      elf_loader: () => ({ ...actual, rodata_hash: xxh64(actual.rodata), text_off: 0n }),
+      elf_loader: () => actual,
       vm_validate: () => ({ result: actual.result, success: actual.success }),
       vm_interp: () => fixture.output,
       syscall: () => ({
@@ -221,8 +221,9 @@ describe("Blood SVM conformance runner (runner.mjs)", () => {
   });
 
   it("holds a vector from outside to everything that it says", () => {
-    const [program, call, refusal] = vectorsFromOutside([
+    const [program, noProgram, call, refusal] = vectorsFromOutside([
       "elf/v3-strict-rodata-entry-offset-ok",
+      "elf/reject-lenient-bad-reloc-type",
       "syscall/cpi-invoke-signed-c-pda-signer",
       "syscall/memcpy-overlap-fault",
     ]);
@@ -234,10 +235,15 @@ describe("Blood SVM conformance runner (runner.mjs)", () => {
       assert.equal(differences.length, 1, `${item.id}, ${name}: ${JSON.stringify(differences)}`);
       assert.ok(differences[0].startsWith(name), differences[0]);
     };
-    for (const item of [program, call, refusal]) assert.deepEqual(compareCase(item, item.actual), [], item.id);
+    for (const item of [program, noProgram, call, refusal]) assert.deepEqual(compareCase(item, item.actual), [], item.id);
 
-    for (const name of ["rodata_hash", "text_cnt", "text_off", "entry_pc"]) disagrees(program, name, (o) => (o[name] += 1n));
-    disagrees(program, "error", (o) => (o.err_code = 1));
+    for (const name of ["rodata_hash", "text_cnt", "text_off", "entry_pc", "calldests_hash"]) {
+      for (const item of [program, noProgram]) disagrees(item, name, (o) => (o[name] += 1n));
+    }
+    disagrees(program, "err_code", (o) => (o.err_code = 1));
+    disagrees(noProgram, "err_code", (o) => (o.err_code = 1));
+    disagrees(noProgram, "err_code", (o) => (o.err_code = 0));
+    disagrees(program, "field 7", (o) => o._present.add(7));
 
     for (const item of [call, refusal]) {
       for (const name of ["r0", "cu_avail", "depleted_units", "heap_hash", "stack_hash", "rodata_hash"]) {

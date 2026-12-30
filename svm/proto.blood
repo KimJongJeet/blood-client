@@ -1388,9 +1388,10 @@ priv fn proto_wrong_code(w: Wrong) -> i64 {
     if w.number == CUSTOM { 1000 + w.code.to_i64() } else { 100 + w.number.to_i64() }
 }
 
+/// What our own vectors say of a text that cannot run. The numbers of the loader are Solana's, see `BadProgram.number`.
 priv fn proto_bad_program_code(e: BadProgram) -> u32 {
     match e {
-        .Unreadable => 1,
+        .Unreadable { .. } => 1,
         .Version => 2,
         .Text { .. } => 3,
     }
@@ -1427,14 +1428,6 @@ priv fn proto_parse_whitelist(bits: [u8]) -> Vec<u64> {
     }
     std.slice.sort_u64(mut known)
     known
-}
-
-priv fn proto_strict_text_off(elf: [u8]) -> u64 {
-    if elf.len() < 120 { return 0 }
-    let first_flags = std.bytes.load_u32_le(elf, 64 + 4)
-    let head: u64 = if first_flags == 4 { 120 } else { 64 }
-    if head + 16 > elf.len() { return 0 }
-    std.bytes.load_u64_le(elf, head + 8)
 }
 
 priv fn proto_make_program(version: u64, text_bytes: [u8], entry_pc: u64, move rodata_bytes: Vec<u8>, known: [u64]) -> Result<Program, BadProgram> {
@@ -1485,24 +1478,27 @@ priv fn proto_run_blake3_syscall(mut m: Machine, program: Program) -> Result<u64
     } catch { e => .Err(e) }
 }
 
-/// Executes a decoded `ProtoElfLoaderCtx` against Blood SVM's real `read_program`.
+/// Loads the program of a decoded `ProtoElfLoaderCtx` with our real loader, `load_elf`, and says of it what Firedancer's
+/// harness says of a program that Solana's loader has taken. As there, nobody has looked at the text yet.
 pub fn exec_elf_loader(ctx: ProtoElfLoaderCtx) -> ProtoElfLoaderEffects {
-    let loaded: Result<Program, BadProgram> = try { .Ok(read_program(ctx.elf_data)?) } catch { e => .Err(e) }
+    let loaded: Result<LoadedElf, BadProgram> = try { .Ok(load_elf(ctx.elf_data, ctx.deploy_checks)?) } catch { e => .Err(e) }
     match move loaded {
-        .Ok(p) => {
-            let text_off = if p.version < 3 { p.text_at - TEXT_AT } else { proto_strict_text_off(ctx.elf_data) }
-            let text_cnt = if p.text.len() > 0 { p.text.len() - 1 } else { 0 }
+        .Ok(l) => {
+            let functions = l.functions()
+            let called: Vec<u8> = Vec.with_capacity<u8>(8 * functions.len())
+            for place in functions { called.push_u64_le(place) }
             ProtoElfLoaderEffects {
                 err_code: 0,
-                rodata_hash: xxh64_or_zero(p.data),
-                text_cnt,
-                text_off,
-                entry_pc: p.entry,
-                calldests_hash: 0,
+                rodata_hash: xxh64(l.data, 0),
+                text_cnt: (l.text.1 - l.text.0) / 8,
+                // In version 3 the text has an address of its own, and the harness writes 0 for its place in the file.
+                text_off: l.text_at - TEXT_AT,
+                entry_pc: l.entry,
+                calldests_hash: xxh64(called, 0),
             }
         }
         .Err(e) => ProtoElfLoaderEffects {
-            err_code: proto_bad_program_code(e),
+            err_code: e.number().to_u32(),
             rodata_hash: 0,
             text_cnt: 0,
             text_off: 0,
@@ -1837,7 +1833,7 @@ pub fn exec_syscall_execute(ctx: ProtoSyscallContext) -> ProtoSyscallEffects {
 // Wire-to-wire `sol_compat_*_v1` entrypoints (called by `svm/compat/compat_ffi.blood`)
 // ---------------------------------------------------------------------------
 
-/// Decodes protobuf `ELFLoaderCtx`, executes `read_program`, and encodes `ELFLoaderEffects`.
+/// Decodes protobuf `ELFLoaderCtx`, executes `load_elf`, and encodes `ELFLoaderEffects`.
 /// Returns `.None` only on malformed protobuf wire input.
 pub fn compat_elf_loader_v1(input: [u8]) -> Option<Vec<u8>> {
     let ctx = decode_elf_loader_ctx(input)?

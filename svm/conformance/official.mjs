@@ -149,9 +149,6 @@ async function main(wanted) {
   line("all", vectors.length - wrong.length, vectors.length);
   if (wrong.length) console.log("\nThese do not agree:");
   for (const [path, differences] of wrong) console.log(`${path}\n    ${differences.join("\n    ")}`);
-  if (vectors.some(([folder]) => folder === "elf_loader")) {
-    console.log("\nOf elf_loader two things are not compared yet: the number of the error, and the hash of the functions that are called.");
-  }
   console.log(`\n${vectors.length - wrong.length} of ${vectors.length} agree, after ${Math.round((Date.now() - began) / 1000)} s.`);
   return wrong.length === 0 ? 0 : 1;
 }

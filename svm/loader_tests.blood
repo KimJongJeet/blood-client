@@ -244,6 +244,25 @@ test "an old program goes on running, but none is deployed, put in its place or 
     }
 }
 
+test "an old program that asks for what nobody has any more goes on running, but gets no more room" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/lenient.bin")?
+        let old = file.view_range(4, 4 + std.bytes.load_u32_le(file, 0).to_u64()).to_vec()
+        // The name of the one system call that it asks for stands at byte 1668.
+        for (name, more) in [("sol_get_clock_sysvar", true), ("sol_get_clock_sysva_", false), ("sol_alloc_free_\0\0\0\0\0", false)] {
+            Vec.copy_from_slice(mut old, 1668, std.bytes.of_str(name), 0, 20)
+            let b = pc_test_bank()
+            let payer = pc_test_key(1, 1)
+            let prog = pc_test_key(8, 1)
+            let pd = lt_program(mut b, prog, payer, old, 28 * PC_TEST_SOL)
+            let called = b.run(pc_test_draft(payer, [lt_call(prog)], pc_test_key(9, 100)))
+            assert called.units > 0 && lt_why(called) != .Some(UNSUPPORTED_PROGRAM)
+            let extended = b.run(pc_test_draft(payer, [lt_extend(pd, prog, payer, true, 10_240)], pc_test_key(9, 100)))
+            assert lt_why(extended) == (if more { .None } else { .Some(INVALID_ACCOUNT) })
+        }
+    }
+}
+
 test "nobody can call a program in the transaction that has put another one in its place, or given it more room" {
     for (longer, again) in [(false, false), (false, true), (true, false), (true, true)] {
         let b = pc_test_bank()

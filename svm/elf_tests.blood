@@ -29,6 +29,65 @@ test "a real program with any bit turned over, or cut off anywhere, is taken or 
     }
 }
 
+test "what is wrong with a file has the number that Solana's own loader gives it" {
+    provide { std.sys.Host } {
+        // What the crate says (`solana-sbpf`, d7b943f6) of each bit turned over and of each length, first for a program that
+        // is on the chain, then for one that is being deployed: how many times in a row, in two bytes, and what. 0 is a
+        // program that runs, 255 one whose text does not pass the check.
+        let told = std.sys.Fs.read("fixtures/refused.bin")?
+        let at: u64 = 0
+        for name in ["strict", "lenient"] {
+            let file = std.sys.Fs.read("fixtures/$name.bin")?
+            let elf = file.view_range(4, 4 + std.bytes.load_u32_le(file, 0).to_u64()).to_vec()
+            let bits = 8 * elf.len()
+            for fresh in [false, true] {
+                let (what, times) = (0u64, 0u64)
+                for i in 0..bits + elf.len() {
+                    if times == 0 {
+                        times = std.bytes.load_u16_le(told, at).to_u64()
+                        what = told[at + 2].to_u64()
+                        at += 3
+                    }
+                    if i < bits {
+                        elf[i / 8] = elf[i / 8] ^ (1u8 << (i % 8).to_u8())
+                        assert why_unread(elf, fresh) == what
+                        elf[i / 8] = elf[i / 8] ^ (1u8 << (i % 8).to_u8())
+                    } else {
+                        assert why_unread(elf.view_range(0, i - bits), fresh) == what
+                    }
+                    times -= 1
+                }
+                assert times == 0
+            }
+        }
+        assert at == told.len()
+    }
+}
+
+priv fn why_unread(elf: [u8], fresh: bool) -> u64 {
+    try {
+        let _ = if fresh { read_new_program(elf)? } else { read_program(elf)? }
+        0
+    } catch { e => if e is .Text { .. } { 255 } else { e.number() } }
+}
+
+test "the functions of an old program are its entry and the places its calls lead to" {
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/lenient.bin")?
+        let elf = file.view_range(4, 4 + std.bytes.load_u32_le(file, 0).to_u64()).to_vec()
+        assert load_elf(elf, false)?.functions() == [0]
+        // Its text begins at byte 288. Two calls go to one place, one goes back, and one waits for a name that never comes.
+        for (place, far) in [(2u64, 60i64), (3, 59), (140, -100), (141, -1)] {
+            elf.put_u64_le(288 + 8 * place, word(0x85, 0, 0, 0, far))
+        }
+        let loaded = load_elf(elf, false)?
+        assert loaded.functions() == [0, 41, 63] && loaded.version == 0 && loaded.entry == 0 && loaded.text == (288, 1424)
+        // A call that leaves the text.
+        elf.put_u64_le(288 + 8 * 140, word(0x85, 0, 0, 0, 1))
+        assert why_unread(elf, false) == 7 && why_unread(elf, true) == 7
+    }
+}
+
 test "a system call goes by the hash of its name" {
     let own = [
         "sol_memcpy_", "sol_memmove_", "sol_memset_", "sol_memcmp_", "sol_sha256", "sol_keccak256"
@@ -87,7 +146,13 @@ test "a text that breaks a rule is refused, and the place is named" {
     // Good ones: the frame moved by 64 bytes, and a call that leads nowhere until somebody gets there.
     assert why_refused(1, [word(0x07, 10, 0, 0, -64), LEAVE]) is .None && why_refused(2, [word(0x07, 10, 0, 0, 128), LEAVE]) is .None
     assert why_refused(3, [word(0x85, 0, 1, 0, 99), LEAVE]) is .None && why_refused(0, [word(0x85, 0, 0, 0, 99), LEAVE]) is .None
-    assert why_refused(0, []) == .Some(BadProgram.Unreadable)
+    // A text without instructions is none, and one that does not end with a whole one neither.
+    assert why_refused(0, []) == .Some(BadProgram.Text { at: 0 })
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(LEAVE)
+    bytes.push(0x95)
+    let torn: Option<BadProgram> = try { elf_lower(bytes, 0, [])?; .None } catch { e => .Some(e) }
+    assert torn == .Some(BadProgram.Text { at: 1 })
 }
 
 priv fn why_refused(version: u64, words: [u64]) -> Option<BadProgram> {

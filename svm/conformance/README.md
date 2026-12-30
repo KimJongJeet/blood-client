@@ -15,7 +15,7 @@ It needs Linux, git, Node and Blood 0.0.23. On 31 December 2026 this came out, a
 | Folder | Agree | Of |
 | --- | ---: | ---: |
 | `stable/syscall` | 7,576 | 7,576 |
-| `stable/elf_loader` | 1,769 | 1,955 |
+| `stable/elf_loader` | 1,955 | 1,955 |
 
 The command prints that for each of the 35 folders of system calls, names every vector that does not agree and says what is different in it, and ends with 0 only if all agree.
 
@@ -29,23 +29,21 @@ For a system call, everything that its vector says:
 - the hash of the heap, of the stack and of the read-only data
 - if the call works, every region of the program's input, which is where it sees its accounts: the address, whether it can be written, and the hash of what stands in it
 
-For the loader: whether it takes the file, the hash of what the program can read of its own file, how long the text is, where it lies and where it begins. Two things are not compared yet, the number of the error and the hash of the functions that are called.
+For the loader, everything too:
+
+- the number of the error, if it refuses the file. 590 of the vectors are for a program that is being deployed, where Solana refuses more than it does when a program is only loaded
+- or else the hash of what the program can read of its own file, how long the text is, where it lies and where it begins, and the hash of the functions that its calls lead to
 
 The virtual machine has the features that mainnet has switched on. In vectors without `direct_account_pointers_in_program_input` the runner takes away the pointers that this feature puts behind the input.
 
-### The 186 that do not agree yet
-
-- In 97 of them Solana's loader takes a program that Solana's verifier then refuses. Ours does both in one step, so it refuses it at once. Neither runs it.
-- 89 expect a check that Solana makes only when a program is deployed: every system call in it has to be a known one. Our loader does not make it.
-
 ### What these vectors do not show
 
-- Each one is a single system call, in `cpi` with the program that it calls, or a single file. For programs from beginning to end, [`svm/sbpf-suite`](../sbpf-suite) puts our JIT through the suite of Solana's own virtual machine.
+- Each one is a single system call, in `cpi` with the program that it calls, or a single file. The loader's vectors end before the text of the program is checked: in 97 of them Solana's verifier refuses it afterwards, and so does ours. For programs from beginning to end, [`svm/sbpf-suite`](../sbpf-suite) puts our JIT through the suite of Solana's own virtual machine.
 - `stable/` has 72,488 vectors in nine folders, and these are 9,531 of them. Those for whole instructions (47,073), transactions (7,594), gossip (4,709), shreds (1,008), costs (1,003), serialization (1,000) and blocks (570) are not run here.
 
 ## Our own 62 vectors
 
-They are in `vectors.mjs`. Only their format, `protosol`, is Firedancer's. Each checks what it is about, not everything as the official ones do.
+They are in `vectors.mjs`. Only their format, `protosol`, is Firedancer's. Those for the loader expect what Solana's own crate says of the same file. The others check what they are about, not everything as the official ones do.
 
 ```bash
 node svm/conformance/runner.mjs
@@ -71,7 +69,7 @@ node svm/conformance/runner.mjs
 
 | Entrypoint | Protobuf Fixture Schema | Real Blood SVM Target |
 | --- | --- | --- |
-| `sol_compat_elf_loader_v1` | `ELFLoaderFixture` (`ELFLoaderCtx` -> `ELFLoaderEffects`) | `svm.read_program` (`svm/elf.blood`) |
+| `sol_compat_elf_loader_v1` | `ELFLoaderFixture` (`ELFLoaderCtx` -> `ELFLoaderEffects`) | `svm.load_elf` (`svm/elf.blood`) |
 | `sol_compat_vm_validate_v1` | `ValidateVmFixture` (`FullVmContext` -> `ValidateVmEffects`) | `svm.elf_lower` (`svm/elf.blood`) |
 | `sol_compat_vm_interp_v1` | `SyscallFixture` (`SyscallContext` -> `SyscallEffects`) | `svm.Machine.run` + `svm.Run.serve` (`svm/machine.blood`) |
 | `sol_compat_syscall_v1` / `sol_compat_vm_syscall_execute_v1` | `SyscallFixture` (`SyscallContext` -> `SyscallEffects`) | `svm.Machine.pure`, `svm.Blake3` (`svm/lthash.blood`), `svm.Run.serve` & `svm.Run.call` (`svm/calls.blood`) |

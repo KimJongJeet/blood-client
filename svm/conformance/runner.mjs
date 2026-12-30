@@ -4,7 +4,7 @@
  *
  * Compiles a cached native Blood conformance harness binary from the repository's
  * unmodified `svm/*.blood` sources into `$HOME/.cache/blood-svm/conformance/` and
- * executes all vectors against the real Blood ELF loader (`read_program`), sBPF v0-v3
+ * executes all vectors against the real Blood ELF loader (`load_elf`), sBPF v0-v3
  * bytecode verifier (`elf_lower`), interpreter (`Machine.run`), pure & runtime syscalls
  * (`Machine.pure`, `Blake3`, `Run.serve`), and CPI engine (`Run.call` / `Run.step`).
  *
@@ -155,41 +155,29 @@ priv fn parse_whitelist(bits: [u8]) -> Vec<u64> {
     known
 }
 
-priv fn strict_text_off(elf: [u8]) -> u64 {
-    if elf.len() < 120 { return 0 }
-    let first_flags = std.bytes.load_u32_le(elf, 64 + 4)
-    let head: u64 = if first_flags == 4 { 120 } else { 64 }
-    if head + 16 > elf.len() { return 0 }
-    std.bytes.load_u64_le(elf, head + 8)
-}
-
-priv fn run_elf_loader(elf: [u8], mut out: Vec<u8>) {
+/// Loads a program, and says whether its text passes the check too. Firedancer's harness does not ask for that.
+priv fn run_elf_loader(elf: [u8], fresh: bool, mut out: Vec<u8>) {
     out.push(1)
-    let loaded: Result<Program, BadProgram> = try { .Ok(read_program(elf)?) } catch { e => .Err(e) }
+    let loaded: Result<LoadedElf, BadProgram> = try { .Ok(load_elf(elf, fresh)?) } catch { e => .Err(e) }
     match move loaded {
-        .Ok(p) => {
-            let text_off = if p.version < 3 { p.text_at - TEXT_AT } else { strict_text_off(elf) }
+        .Ok(l) => {
+            let functions: Vec<u8> = []
+            for place in l.functions() { functions.push_u64_le(place) }
             out.push_u32_le(0)
-            out.push_u64_le(0)
-            out.push_u32_le(p.version.to_u32())
-            out.push_u64_le(if p.text.len() > 0 { p.text.len() - 1 } else { 0 })
-            out.push_u64_le(text_off)
-            out.push_u64_le(p.entry)
-            write_blob(mut out, p.data)
+            out.push_u64_le((l.text.1 - l.text.0) / 8)
+            out.push_u64_le(l.text_at - TEXT_AT)
+            out.push_u64_le(l.entry)
+            write_blob(mut out, l.data)
+            write_blob(mut out, functions)
+            let checked = try { elf_ready(elf, move l)?; true } catch { _ => false }
+            out.push(if checked { 1 } else { 0 })
         }
         .Err(e) => {
-            let (code, at) = match e {
-                .Unreadable => (1u32, 0u64),
-                .Version => (2u32, 0u64),
-                .Text { at } => (3u32, at),
-            }
-            out.push_u32_le(code)
-            out.push_u64_le(at)
-            out.push_u32_le(0)
-            out.push_u64_le(0)
-            out.push_u64_le(0)
-            out.push_u64_le(0)
+            out.push_u32_le(e.number().to_u32())
+            for _ in 0..3 { out.push_u64_le(0) }
             write_blob(mut out, b"")
+            write_blob(mut out, b"")
+            out.push(0)
         }
     }
 }
@@ -217,7 +205,7 @@ priv fn run_vm_validate(version: u64, rodata: [u8], whitelist: [u8], mut out: Ve
         }
         .Err(e) => {
             let (code, at) = match e {
-                .Unreadable => (1u32, 0u64),
+                .Unreadable { .. } => (1u32, 0u64),
                 .Version => (2u32, 0u64),
                 .Text { at } => (3u32, at),
             }
@@ -472,7 +460,7 @@ priv fn run_vm_or_syscall(kind: u8, mut rd: std.bytes.Reader, mut out: Vec<u8>) 
         .Ok(p) => move p,
         .Err(e) => {
             let msg = match e {
-                .Unreadable => "BadProgram.Unreadable",
+                .Unreadable { .. } => "BadProgram.Unreadable",
                 .Version => "BadProgram.Version",
                 .Text { .. } => "BadProgram.Text",
             }
@@ -675,8 +663,9 @@ pub fn main() fails { std.sys.IoError } {
         for _ in 0..count {
             let .Some(kind) = rd.u8() else { break }
             if kind == 1 {
+                let .Some(fresh) = rd.u8() else { break }
                 let .Some(elf) = read_blob(mut rd) else { break }
-                run_elf_loader(elf, mut out)
+                run_elf_loader(elf, fresh == 1, mut out)
             } else if kind == 2 {
                 let .Some(v) = rd.u32_le() else { break }
                 let .Some(ro) = read_blob(mut rd) else { break }
@@ -982,6 +971,7 @@ function executeBatch(decodedCases) {
   for (const item of decodedCases) {
     if (item.schema === "elf_loader") {
       w.u8(KIND_ELF_LOADER);
+      w.u8(item.fixture.input.deploy_checks ? 1 : 0);
       w.blob(item.fixture.input.elf_data);
     } else if (item.schema === "vm_validate") {
       w.u8(KIND_VM_VALIDATE);
@@ -1037,22 +1027,19 @@ function executeBatch(decodedCases) {
     const kind = rd.u8();
     if (kind === KIND_ELF_LOADER) {
       const err_code = rd.u32();
-      const err_at = rd.u64();
-      const version = rd.u32();
-      const text_cnt = rd.u64();
-      const text_off = rd.u64();
-      const entry_pc = rd.u64();
-      const rodata = rd.blob();
+      const [text_cnt, text_off, entry_pc] = [rd.u64(), rd.u64(), rd.u64()];
+      const [rodata, functions] = [rd.blob(), rd.blob()];
+      // Of nothing there is a hash too, but not of a file that is refused.
+      const hash = (bytes) => (err_code === 0 ? xxh64(bytes) : 0n);
       results.push({
         kind: "elf_loader",
         err_code,
-        err_at,
-        version,
+        rodata_hash: hash(rodata),
         text_cnt,
         text_off,
         entry_pc,
-        rodata,
-        rodata_hash: xxh64OrZero(rodata),
+        calldests_hash: hash(functions),
+        checked: rd.u8() === 1,
       });
     } else if (kind === KIND_VM_VALIDATE) {
       const err_code = rd.u32();
@@ -1250,23 +1237,19 @@ function compareSyscall(exp, actual) {
   return diffs;
 }
 
-/**
- * Compares what a loader vector from outside says of a program that loads, but for the hash of the functions that are called.
- * Of a program that does not, it compares only that it does not: our loader has no numbers for its reasons yet.
- */
+/** Compares everything that a loader vector says: the number of the error, or what came out of the file. */
 function compareLoader(exp, actual) {
-  const refused = actual.err_code !== 0;
-  if ((exp.err_code !== 0) !== refused) return [`error: expected ${exp.err_code}, got ${refused ? "one" : 0}`];
-  if (refused) return [];
+  if (exp.err_code !== actual.err_code) return [`err_code: expected ${exp.err_code}, got ${actual.err_code}`];
   const diffs = [];
-  const differs = (name, a, b, show = String) => {
-    if (a !== b) diffs.push(`${name}: expected ${show(a)}, got ${show(b)}`);
+  for (const field of exp._present) if (field > 6) diffs.push(`field ${field} is not compared`);
+  const differs = (name, show = String) => {
+    if (exp[name] !== actual[name]) diffs.push(`${name}: expected ${show(exp[name])}, got ${show(actual[name])}`);
   };
-  differs("rodata_hash", exp.rodata_hash, xxh64(actual.rodata), hex64);
-  differs("text_cnt", exp.text_cnt, actual.text_cnt);
-  // In version 3 the text has an address of its own, and Firedancer writes 0 for its place in the file.
-  differs("text_off", exp.text_off, actual.version === 3 ? 0n : actual.text_off);
-  differs("entry_pc", exp.entry_pc, actual.entry_pc);
+  differs("rodata_hash", hex64);
+  differs("text_cnt");
+  differs("text_off");
+  differs("entry_pc");
+  differs("calldests_hash", hex64);
   return diffs;
 }
 
@@ -1275,32 +1258,10 @@ export function compareCase(item, actual) {
   const diffs = [];
   const strict = Boolean(item.meta?.golden);
   if (item.schema === "syscall" && !strict) return compareSyscall(item.fixture.output, actual);
-  if (item.schema === "elf_loader" && !strict) return compareLoader(item.fixture.output, actual);
-
   if (item.schema === "elf_loader") {
-    const exp = item.fixture.output;
-    const expOk = exp.err_code === 0;
-    const actOk = actual.err_code === 0;
-    if (expOk !== actOk) {
-      diffs.push(`ok mismatch: expected err_code=${exp.err_code}, got err_code=${actual.err_code} (at=${actual.err_at})`);
-    } else if (!expOk && strict && exp.err_code !== 0 && item.meta?.checkErrCode) {
-      if (actual.err_code !== exp.err_code) {
-        diffs.push(`err_code mismatch: expected ${exp.err_code}, got ${actual.err_code}`);
-      }
-    } else if (expOk && actOk) {
-      if (exp.text_cnt !== 0n && actual.text_cnt !== exp.text_cnt) {
-        diffs.push(`text_cnt: expected ${exp.text_cnt}, got ${actual.text_cnt}`);
-      }
-      if (exp.entry_pc !== actual.entry_pc) {
-        diffs.push(`entry_pc: expected ${exp.entry_pc}, got ${actual.entry_pc}`);
-      }
-      if (exp.text_off !== 0n && actual.text_off !== exp.text_off) {
-        diffs.push(`text_off: expected ${exp.text_off}, got ${actual.text_off}`);
-      }
-      if (exp.rodata_hash !== 0n && actual.rodata_hash !== exp.rodata_hash) {
-        diffs.push(`rodata_hash: expected ${hex64(exp.rodata_hash)}, got ${hex64(actual.rodata_hash)}`);
-      }
-    }
+    diffs.push(...compareLoader(item.fixture.output, actual));
+    // Every program of ours that loads is one that runs.
+    if (strict && actual.err_code === 0 && !actual.checked) diffs.push("its text does not pass the check");
     return diffs;
   }
 

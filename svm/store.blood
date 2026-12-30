@@ -496,7 +496,7 @@ pub fn Store.code(mut s: Store, place: u64) -> Code {
 
 pub fn Store.load(mut s: Store, place: u64, from: u64, home: Key, size: u64) -> Code {
     let read: Option<Program> = try { .Some(read_program(s.kept[place].account.data.view_of()[from..])?) } catch {
-        BadProgram.Unreadable => .None,
+        BadProgram.Unreadable { .. } => .None,
         BadProgram.Version => .None,
         BadProgram.Text { .. } => .None,
     }

@@ -18,7 +18,7 @@ import {
   encodeFixture,
   Entrypoint,
   ErrKind,
-  xxh64OrZero,
+  xxh64,
 } from "./proto.mjs";
 
 const MASK64 = 0xffffffffffffffffn;
@@ -552,6 +552,14 @@ function buildCpiRustHeap({ calleePubkey, metas, infos, data = Buffer.alloc(0) }
 // Fixture builders (all encoded into authentic `protosol` protobuf wire bytes)
 // ---------------------------------------------------------------------------
 
+/** The hash of the places of functions in the text, eight bytes for each of them. */
+const functionsHash = (...places) => {
+  const bytes = Buffer.alloc(8 * places.length);
+  places.forEach((place, i) => bytes.writeBigUInt64LE(place, 8 * i));
+  return xxh64(bytes);
+};
+
+/** What these expect is what Solana's own crate (`solana-sbpf`, d7b943f6) says of the same file. */
 function elfCase(id, category, elfData, expectedOutput, meta = {}) {
   return {
     id,
@@ -635,14 +643,15 @@ export function buildGoldenVectors() {
 
   {
     const text = words(ins(0xb7, 0, 0, 0, 0), EXIT);
-    const { elf, textOff } = buildStrictElf(text, null, 0);
+    const { elf } = buildStrictElf(text, null, 0);
     vectors.push(
       elfCase("elf/v3-strict-minimal-ok", "elf_loader", elf, {
         err_code: 0,
+        rodata_hash: xxh64(Buffer.alloc(0)),
         text_cnt: 2n,
-        text_off: BigInt(textOff),
+        text_off: 0n, // the text has an address of its own in version 3
         entry_pc: 0n,
-        rodata_hash: 0n,
+        calldests_hash: functionsHash(), // and calls say how far away the function is
       })
     );
   }
@@ -650,14 +659,15 @@ export function buildGoldenVectors() {
   {
     const ro = Buffer.from("blood-svm-rodata", "utf8");
     const text = words(ins(0xb7, 1, 0, 0, 7), ins(0xb7, 0, 0, 0, 0), EXIT);
-    const { elf, rodata, textOff } = buildStrictElf(text, ro, 1);
+    const { elf, rodata } = buildStrictElf(text, ro, 1);
     vectors.push(
       elfCase("elf/v3-strict-rodata-entry-offset-ok", "elf_loader", elf, {
         err_code: 0,
+        rodata_hash: xxh64(rodata),
         text_cnt: 3n,
-        text_off: BigInt(textOff),
+        text_off: 0n,
         entry_pc: 1n,
-        rodata_hash: xxh64OrZero(rodata),
+        calldests_hash: functionsHash(),
       })
     );
   }
@@ -675,9 +685,11 @@ export function buildGoldenVectors() {
     vectors.push(
       elfCase("elf/v0-lenient-reloc-syscall-and-lddw-ok", "elf_loader", elf, {
         err_code: 0,
+        rodata_hash: 0x681e21dd611aac8en,
         text_cnt: 5n,
         text_off: BigInt(textAt),
         entry_pc: 0n,
+        calldests_hash: functionsHash(0n), // the entry alone
       })
     );
   }
@@ -689,9 +701,11 @@ export function buildGoldenVectors() {
     vectors.push(
       elfCase("elf/v1-lenient-dynamic-frame-em-sbpf-ok", "elf_loader", elf, {
         err_code: 0,
+        rodata_hash: 0xdf3f3897df78799cn,
         text_cnt: 3n,
         text_off: BigInt(textAt),
         entry_pc: 0n,
+        calldests_hash: functionsHash(0n),
       })
     );
   }
@@ -710,9 +724,11 @@ export function buildGoldenVectors() {
     vectors.push(
       elfCase("elf/v2-lenient-pqr-hor64-mem-ok", "elf_loader", elf, {
         err_code: 0,
+        rodata_hash: 0x54437f9b0f6052d1n,
         text_cnt: 6n,
         text_off: BigInt(textAt),
         entry_pc: 0n,
+        calldests_hash: functionsHash(0n),
       })
     );
   }
@@ -725,13 +741,15 @@ export function buildGoldenVectors() {
       lddw(1, 0x0000000200000001n),
       EXIT
     );
-    const { elf, textOff } = buildStrictElf(text, null, 0);
+    const { elf } = buildStrictElf(text, null, 0);
     vectors.push(
       elfCase("elf/v3-call-into-lddw-loads-ok", "elf_loader", elf, {
         err_code: 0,
+        rodata_hash: xxh64(Buffer.alloc(0)),
         text_cnt: 5n,
-        text_off: BigInt(textOff),
+        text_off: 0n,
         entry_pc: 0n,
+        calldests_hash: functionsHash(),
       })
     );
   }
@@ -740,14 +758,14 @@ export function buildGoldenVectors() {
     const { elf } = buildStrictElf(words(EXIT));
     const bad = Buffer.from(elf);
     bad[0] = 0x00; // corrupt ELF magic
-    vectors.push(elfCase("elf/reject-bad-magic", "elf_loader", bad, { err_code: 1 }, { checkErrCode: true }));
+    vectors.push(elfCase("elf/reject-bad-magic", "elf_loader", bad, { err_code: 1 })); // FailedToParse
   }
 
   {
     vectors.push(
       elfCase("elf/reject-truncated-header", "elf_loader", Buffer.from("\x7fELF\x02\x01\x01", "latin1"), {
-        err_code: 1,
-      }, { checkErrCode: true })
+        err_code: 21, // ValueOutOfBounds
+      })
     );
   }
 
@@ -756,7 +774,7 @@ export function buildGoldenVectors() {
     const v4 = Buffer.from(elf);
     v4.writeUInt32LE(4, 48); // e_flags = 4 (unsupported)
     vectors.push(
-      elfCase("elf/reject-unsupported-version-v4", "elf_loader", v4, { err_code: 2 }, { checkErrCode: true })
+      elfCase("elf/reject-unsupported-version-v4", "elf_loader", v4, { err_code: 22 }) // UnsupportedSBPFVersion
     );
   }
 
@@ -765,7 +783,7 @@ export function buildGoldenVectors() {
     const badEntry = Buffer.from(elf);
     badEntry.writeBigUInt64LE(TEXT_AT + 4n, 24); // unaligned entry_pc
     vectors.push(
-      elfCase("elf/reject-v3-unaligned-entry", "elf_loader", badEntry, { err_code: 1 }, { checkErrCode: true })
+      elfCase("elf/reject-v3-unaligned-entry", "elf_loader", badEntry, { err_code: 1 }) // FailedToParse
     );
   }
 
@@ -774,7 +792,7 @@ export function buildGoldenVectors() {
       writableDataSection: true,
     });
     vectors.push(
-      elfCase("elf/reject-lenient-writable-data-section", "elf_loader", elf, { err_code: 1 }, { checkErrCode: true })
+      elfCase("elf/reject-lenient-writable-data-section", "elf_loader", elf, { err_code: 14 }) // WritableSectionNotSupported
     );
   }
 
@@ -783,7 +801,7 @@ export function buildGoldenVectors() {
       extraRelocs: [[176, 99]], // invalid relocation type 99
     });
     vectors.push(
-      elfCase("elf/reject-lenient-bad-reloc-type", "elf_loader", elf, { err_code: 1 }, { checkErrCode: true })
+      elfCase("elf/reject-lenient-bad-reloc-type", "elf_loader", elf, { err_code: 17 }) // UnknownRelocation
     );
   }
 

@@ -29,7 +29,7 @@ priv fn hex_of(x: u64) -> str { std.text.fmt_hex_u64(x, 1) }
 /// Whether a file is a program that can run.
 priv fn takes(elf: [u8]) -> bool {
     try { read_program(elf)?; true } catch {
-        BadProgram.Unreadable => false,
+        BadProgram.Unreadable { .. } => false,
         BadProgram.Version => false,
         BadProgram.Text { at: _ } => false,
     }

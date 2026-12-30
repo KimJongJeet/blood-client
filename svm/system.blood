@@ -469,14 +469,15 @@ priv fn loader_read_opt_key(data: [u8], at: u64) -> Option<Option<Key>> {
     else { .None }
 }
 
-/// Whether the loader takes a program. `fresh` ones need the present version.
+/// Whether the loader takes a program that is being deployed, or given more room: what Solana refuses then is more than what
+/// it refuses to run. `fresh` ones need the present version.
 priv fn loader_verify_elf(mut r: Run, elf: [u8], fresh: bool) fails { Wrong } {
     if elf.len() == 0 {
         r.say(b"ELF error: Empty program bytecode")
         fail INVALID_ACCOUNT
     }
-    let version: Option<u64> = try { .Some(read_program(elf)?.version) } catch {
-        BadProgram.Unreadable => .None,
+    let version: Option<u64> = try { .Some(read_new_program(elf)?.version) } catch {
+        BadProgram.Unreadable { .. } => .None,
         BadProgram.Version => .None,
         BadProgram.Text { .. } => .None,
     }

@@ -455,8 +455,10 @@ export function decodeELFLoaderEffects(buf) {
     text_off: 0n,
     entry_pc: 0n,
     calldests_hash: 0n,
+    _present: new Set(),
   };
   for (const { field, wireType, value } of new ProtoReader(buf).fields()) {
+    out._present.add(field);
     if (field === 1 && wireType === 0) out.err_code = Number(value & MASK32);
     else if (field === 2 && wireType === 1) out.rodata_hash = value;
     else if (field === 3 && wireType === 0) out.text_cnt = value;

@@ -236,7 +236,7 @@ test "compat_elf_loader_v1 executes valid v3 strict ELF and rejects bad magic" {
     assert eff.err_code == 0
     assert eff.text_cnt == 3
     assert eff.entry_pc == 1
-    assert eff.text_off == 64 + 56 * 2 + 16
+    assert eff.text_off == 0
     assert eff.rodata_hash == xxh64(ro, 0)
 
     // Corrupt magic -> err_code == 1

@@ -117,13 +117,13 @@ The package refuses every signer that you have not named. Name the leader of the
 
 ## The virtual machine
 
-Solana's two validator clients, Agave and Firedancer, both have to pass the [test vectors](https://github.com/firedancer-io/test-vectors) that Firedancer keeps for them. Of those for system calls, all 7,576 agree here: the error, the result, the compute units that are left, and the hash of every piece of memory. Of the 1,955 for the loader, 1,769 agree so far. One command fetches them from Firedancer's repository and runs them:
+Solana's two validator clients, Agave and Firedancer, both have to pass the [test vectors](https://github.com/firedancer-io/test-vectors) that Firedancer keeps for them. All 7,576 of them for system calls agree with ours: the error, the result, the compute units that are left, and the hash of every piece of memory. So do all 1,955 for the loader, which puts a program's file together. One command fetches them from Firedancer's repository and runs them:
 
 ```sh
 node svm/conformance/official.mjs
 ```
 
-The vectors for whole instructions, transactions and blocks are not run yet. [svm/conformance](svm/conformance/README.md) says what exactly is compared, and why the rest of the loader's do not agree.
+The vectors for whole instructions, transactions and blocks are not run yet. [svm/conformance](svm/conformance/README.md) says what exactly is compared.
 
 ## The JIT
 
