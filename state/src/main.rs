@@ -116,6 +116,10 @@ fn env_bool(key: &str) -> bool {
 /// So long connections may stay open after the stop signal. Web sockets and streams do not end by themselves, and
 /// systemd kills a process that has not ended after 90 seconds.
 const OPEN_CONNECTIONS_MAY_STAY: Duration = Duration::from_secs(5);
+/// So long the state goes on answering after the stop signal to write its memory to the disk, at most.
+const FLUSH_BEFORE_STOP: Duration = Duration::from_secs(20);
+/// Then it has so long to end by itself.
+const MOST_FOR_THE_END: Duration = Duration::from_secs(15);
 
 /// Waits until a server has ended, but not longer than `patience` after the stop signal. `None` if it still had
 /// connections then.
@@ -525,9 +529,14 @@ async fn async_main() -> Result<()> {
         }
     };
 
+    let stopped_db = Arc::clone(&db);
     tokio::spawn(async move {
         shutdown_signal().await;
+        flush_before_stop(&stopped_db).await;
         let _ = shutdown_tx.send(true);
+        // Whatever still waits for somebody, a connection to the Unix socket for example, does not hold the end up.
+        tokio::time::sleep(MOST_FOR_THE_END).await;
+        leave(&stopped_db)
     });
 
     info!(addr = %bind_addr, "blood-state HTTP server listening");
@@ -584,6 +593,21 @@ async fn async_main() -> Result<()> {
     let _ = prophet_handle.await;
     let _ = bls_scanner_handle.await;
     leave(&db)
+}
+
+/// Writes the memory of the database to tables while everybody still gets answers, so that the next start has almost
+/// nothing to replay. What is not done in time is replayed from the log.
+async fn flush_before_stop(db: &Arc<StateDb>) {
+    let (db, began) = (Arc::clone(db), std::time::Instant::now());
+    let flush = tokio::task::spawn_blocking(move || db.flush_memtables());
+    match tokio::time::timeout(FLUSH_BEFORE_STOP, flush).await {
+        Ok(Ok(Ok(families))) => {
+            info!(families, seconds = began.elapsed().as_secs_f64(), "flushed before the stop")
+        }
+        Ok(Ok(Err(err))) => warn!(error = format!("{err:#}"), "not everything is flushed before the stop"),
+        Ok(Err(err)) => warn!(error = %err, "the flush before the stop broke off"),
+        Err(_) => warn!("the flush before the stop takes too long"),
+    }
 }
 
 /// Ends the process as soon as the log of the database is on disk. Blocking tasks and the database's own threads

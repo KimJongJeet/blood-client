@@ -1962,6 +1962,11 @@ pub(super) struct AccountSet {
     options: CfOptions,
 }
 
+/// The names of the second set. Only a store that has taken over a finished load has these families.
+pub(super) fn second_names() -> impl Iterator<Item = &'static str> {
+    LOADED_CFS.iter().map(|&(_, second)| second)
+}
+
 /// Names of the column families to open: what the store has, or all of them if it is new.
 pub(super) fn families_to_open(db_opts: &Options, path: &Path) -> Vec<&'static str> {
     let there = DB::list_cf(db_opts, path).unwrap_or_default();
@@ -2990,6 +2995,31 @@ mod tests {
         assert_indexes_fit(&db);
         drop(db);
         assert!(!StateDb::open(dir.path(), 64).unwrap().is_snapshot_ready());
+    }
+
+    #[test]
+    fn nothing_is_only_in_the_log_after_the_flush_before_a_stop() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        // Now the rows of accounts are in the families of the second set.
+        load_small(&db, &archive(&some_appendvecs(10)[..4])).unwrap();
+        let mut rows = accounts_of(&db);
+        rows.iter_mut().for_each(|(_, account)| (account.slot, account.lamports) = (SLOT + 1, account.lamports + 1));
+        db.put_accounts_batch(&rows).unwrap();
+        let rows = accounts_of(&db);
+        assert!(rows.iter().all(|(_, account)| account.slot > SLOT));
+
+        assert!(db.flush_memtables().unwrap() > 0);
+        assert_eq!(db.flush_memtables().unwrap(), 0);
+        drop(db);
+        for file in fs::read_dir(dir.path()).unwrap().map(|file| file.unwrap().path()) {
+            if file.extension().is_some_and(|extension| extension == "log") {
+                fs::remove_file(file).unwrap();
+            }
+        }
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        assert!(accounts_of(&db) == rows);
+        assert_eq!(db.full_slot(), SLOT);
     }
 
     #[test]

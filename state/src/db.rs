@@ -17,6 +17,7 @@ use parking_lot::RwLock;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use rayon::prelude::*;
+use rocksdb::properties::{NUM_ENTRIES_ACTIVE_MEM_TABLE, NUM_IMMUTABLE_MEM_TABLE};
 use rocksdb::{
     BlockBasedOptions, BoundColumnFamily, Cache, ColumnFamilyDescriptor, DBCompressionType,
     DataBlockIndexType, Direction, IteratorMode, Options, ReadOptions, SliceTransform, WriteBatch,
@@ -5385,6 +5386,20 @@ impl StateDb {
             }
         }
         Ok(())
+    }
+
+    /// Writes the rows that are only in memory and in the log to tables. The next start replays the log, up to two
+    /// gigabytes of it on one thread, and answers nobody before that is done. Returns how many families had some.
+    pub fn flush_memtables(&self) -> Result<usize> {
+        let mut flushed = 0;
+        for cf in ALL_CFS.into_iter().chain(fastload::second_names()).filter_map(|name| self.db.cf_handle(name)) {
+            let number = |property| self.db.property_int_value_cf(&cf, property);
+            if number(NUM_ENTRIES_ACTIVE_MEM_TABLE)? > Some(0) || number(NUM_IMMUTABLE_MEM_TABLE)? > Some(0) {
+                self.db.flush_cf(&cf)?;
+                flushed += 1;
+            }
+        }
+        Ok(flushed)
     }
 
     /// The account rows are those of the full snapshot of `slot`, all of them and nothing else.
