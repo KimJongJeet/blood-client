@@ -1021,6 +1021,9 @@ test "programs see the bank hash that the parent block names, not the one that w
     assert read_proof_reply(std.bytes.of_str("{\"slot\":6000,\"blockId\":\"x\",\"bankHash\":\"${told.text()}\",\"proof\":[]}")) == .Some(told)
     assert read_proof_reply(b"{\"slot\":6000,\"bankHash\":null}") is .None && read_proof_reply(b"{\"slot\":6000}") is .None && read_proof_reply(b"no") is .None
     assert read_proof_reply(b"{\"bankHash\":\"11111111111111111111111111111111\"}") is .None
+    // It cannot prove that one, so it names it apart from what it proves.
+    assert read_proof_reply(std.bytes.of_str("{\"slot\":6000,\"blockId\":\"x\",\"unverified\":{\"bankHash\":\"${told.text()}\",\"parentSlot\":5999}}")) == .Some(told)
+    assert read_proof_reply(b"{\"slot\":6000,\"unverified\":{\"bankHash\":null}}") is .None && read_proof_reply(b"{\"slot\":6000,\"unverified\":{}}") is .None
 }
 
 test "SealevelSchedule enforces barrier on unresolved ALT and matches bit-for-bit across 1, 2, and 8 workers" {
@@ -1113,6 +1116,10 @@ test "TDD-6: clerk.blood has zero external RPC URLs, enforces local blood-state 
     // An answer from before the slot that we hoped for still tells when it was true.
     let .Some(old) = read_state_accounts_reply(std.bytes.of_str(old_state), ask) else { assert false; return }
     assert old.since() == 499 && old.grade(0) == GRADE_EXACT
+    // It names the slot of its newest snapshot too. What it knows of an account for an older slot only does not make the rest older.
+    let mixed_state = "{\"slot\":555,\"exactSlot\":540,\"accounts\":[{\"slot\":520,\"known\":true,\"sure\":false,\"stale\":true,\"exact\":true,\"account\":{\"lamports\":42000,\"owner\":\"${TOKEN.text()}\",\"executable\":false,\"space\":3,\"dataBase64\":\"AQID\"}},{\"slot\":540,\"known\":true,\"sure\":false,\"stale\":true,\"exact\":true,\"account\":null}]}"
+    let .Some(mixed) = read_state_accounts_reply(std.bytes.of_str(mixed_state), ask) else { assert false; return }
+    assert mixed.since() == 540 && mixed.grade(0) == GRADE_PARTIAL && mixed.grade(1) == GRADE_EXACT
     // A reply that does not fit the question says nothing.
     assert read_state_accounts_reply(std.bytes.of_str(good_state), Ask { keys: [k1], least: 0 }) is .None
 

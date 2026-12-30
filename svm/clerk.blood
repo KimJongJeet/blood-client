@@ -92,7 +92,9 @@ priv const CLERK_LINE: u64 = 8
 @derive(std.Json) priv struct RpcBlockTx { transaction: Vec<str> }
 @derive(std.Json) priv struct RpcBlock { blockhash: str, parentSlot: u64, blockTime: Option<u64> = .None, transactions: Vec<RpcBlockTx> }
 @derive(std.Json) priv struct RpcBlockReply { result: Option<RpcBlock> = .None }
-@derive(std.Json) priv struct BlockProof { bankHash: Option<str> = .None }
+/// The bank hash of a block. The state server cannot prove that one, so it names it apart from what it proves; it used to stand beside that.
+@derive(std.Json) priv struct BlockNotes { bankHash: Option<str> = .None }
+@derive(std.Json) priv struct BlockProof { bankHash: Option<str> = .None, unverified: Option<BlockNotes> = .None }
 
 /// Validates that `url` targets strictly a local loopback HTTP endpoint (`127.0.0.1`, `localhost`, or `[::1]`).
 /// Rejects HTTPS, external hostnames, public IPs, empty strings, and `@` userinfo authority spoofing.
@@ -348,7 +350,9 @@ priv fn fetch_bank_hash(url: str, slot: u64) -> Option<Key> needs { http.Client 
 /// Finds the bank hash in the proof of a block.
 pub fn read_proof_reply(text: [u8]) -> Option<Key> {
     let reply: Option<BlockProof> = try { .Some(std.json.decode_bytes<BlockProof>(text)?) } catch { std.json.Bad { .. } => .None }
-    let out = page_key(std.bytes.of_str((move reply)?.bankHash?))?
+    let proof = (move reply)?
+    let notes: Option<str> = if proof.unverified is .Some(notes) { notes.bankHash } else { .None }
+    let out = page_key(std.bytes.of_str(notes ?? proof.bankHash?))?
     if out == SYSTEM { .None } else { .Some(out) }
 }
 
@@ -405,8 +409,10 @@ pub fn read_state_accounts_reply(text: [u8], ask: Ask) -> Option<Answer> {
     let count = ask.keys.len()
     let out = Answer { slot: said.slot, keys: ask.keys.clone(), accounts: Vec.with_capacity<Option<Account>>(count), grades: Vec.with_capacity_u8(count), from: 0 }
     let least = said.slot
+    let newest = said.exactSlot ?? 0
     for item in said.accounts {
-        let exact = item.exact ?? (item.known && item.sure && !item.stale)
+        // What was right at an older slot than that of the newest snapshot has been touched since, and that snapshot has nothing about it.
+        let exact = (item.exact ?? (item.known && item.sure && !item.stale)) && item.slot >= newest
         let grade = if exact { GRADE_EXACT } else if item.partial || item.known && item.account is .Some { GRADE_PARTIAL } else { GRADE_UNKNOWN }
         if exact { least = less(least, item.slot) }
         out.grades.push(grade)
@@ -420,7 +426,7 @@ pub fn read_state_accounts_reply(text: [u8], ask: Ask) -> Option<Answer> {
         out.accounts.push(.Some(Account { owner: key(a.owner), lamports: a.lamports, data: move data, executable: a.executable }))
     }
     // An account that has not been touched since the newest snapshot is exact at a later slot, and so it was at that of the snapshot.
-    out.from = match said.exactSlot { .Some(x) => if x > 0 { less(x, least) } else { least }, .None => least }
+    out.from = if newest > 0 { newest } else { least }
     .Some(move out)
 }
 

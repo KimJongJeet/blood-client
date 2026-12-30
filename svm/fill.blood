@@ -103,6 +103,8 @@ pub struct Fill {
     base: u64 = 0
     base_ms: u64 = 0
     newest: u64 = 0
+    /// The questions before this number are from the time before `base`.
+    renewed: u64 = 0
     /// The market has heard of all trades up to this slot, from before. The blocks up to there run once more, but it is not told again.
     heard: u64 = 0
     deaf: bool = false
@@ -333,18 +335,7 @@ pub fn Live.fill_back(mut l: Live, move answer: Answer) {
         l.fill.pause = std.perf.now_ns() + FILL_PAUSE_NS
         l.fill.empty += 1
         if l.fill.empty <= 20 { l.fill.notes.push("fill: no answer about ${errand.keys.len()} accounts, ${errand.keys[0].text()} and so on") }
-        let last: u64 = 0
-        let half = if errand.keys.len() > 1 { (errand.keys.len() + 1) / 2 } else { 1 }
-        for part in 0..2 {
-            let from = part * half
-            if from >= errand.keys.len() { continue }
-            let keys = errand.keys.view_of()[from..less(from + half, errand.keys.len())].to_vec()
-            last = l.fill.next
-            for one in keys { l.fill.asked.insert(one, last) }
-            let _ = l.errand(errand.aim, move keys, 0, errand.until)
-        }
-        l.put_off(errand.number, last)
-        l.fill.back = l.fill.all_back()
+        l.once_more(errand, 2)
         return
     }
     l.fill.spoke = std.perf.now_ns()
@@ -364,7 +355,28 @@ pub fn Live.fill_back(mut l: Live, move answer: Answer) {
         l.start_over("the server's snapshot is of a block that we do not have ($from)")
         return
     }
+    if from < l.fill.base && errand.number < l.fill.renewed {
+        // The server has a younger snapshot since then, and everything is read for that one now.
+        l.once_more(errand, 1)
+        return
+    }
     l.lay_in(move answer, errand)
+    l.fill.back = l.fill.all_back()
+}
+
+/// Puts a question in line once more, in so many parts. Whoever waits for the answer goes on waiting.
+priv fn Live.once_more(mut l: Live, errand: Errand, parts: u64) {
+    let last: u64 = 0
+    let from: u64 = 0
+    let each = (errand.keys.len() + parts - 1) / parts
+    while from < errand.keys.len() {
+        let keys = errand.keys.view_of()[from..less(from + each, errand.keys.len())].to_vec()
+        last = l.fill.next
+        for one in keys { l.fill.asked.insert(one, last) }
+        let _ = l.errand(errand.aim, move keys, 0, errand.until)
+        from += each
+    }
+    l.put_off(errand.number, last)
     l.fill.back = l.fill.all_back()
 }
 
@@ -490,12 +502,14 @@ priv fn Live.rebase(mut l: Live, to: u64) -> bool {
         if clear { for one in SYSVARS_READ { l.bank.store.remove(one) }; l.bank.store.remove(SLOT_HISTORY) } else { l.empty_store() }
     }
     l.before = key_at(l.fill.parcels[at].frame, 33)
+    if frame_hash(l.fill.parcels[at].frame) is .Some(hash) { l.bank.tell_hash(to, hash) }
     l.fill.base_ms = std.bytes.load_u64_le(l.fill.parcels[at].frame, 17)
     l.fill.base = to
     l.fill.at = to
     Vec.drop_front(mut l.fill.parcels, at + 1)
     for i in 0..l.fill.parcels.len() { l.fill.parcels[i].read = 0; l.fill.parcels[i].wait = 0 }
     l.fill.plans = []
+    l.fill.renewed = l.fill.next
     l.ask_start()
     true
 }
@@ -510,6 +524,15 @@ priv fn next_tx(frame: [u8], mut at: u64) -> Option<(u64, u64)> {
     .Some((from, to))
 }
 
+/// The bank hash that a block names, behind its transactions.
+priv fn frame_hash(frame: [u8]) -> Option<[u8; 32]> {
+    let at = FRAME_HEAD
+    for _ in 0..std.bytes.load_u32_le(frame, FRAME_HEAD - 4).to_u64() { let _ = next_tx(frame, mut at)? }
+    if at + 32 > frame.len() { return .None }
+    let out = key_at(frame, at)
+    if out == SYSTEM { .None } else { .Some(out.bytes) }
+}
+
 /// What a transaction names, and whether it may write to it. What a lookup table does not have yet may be in `plans`. `false` if it is not there either,
 /// then that is not all.
 pub fn Store.named(s: Store, t: Transaction, raw: [u8], plans: [Plan], mut keys: Vec<Key>, mut writes: Vec<bool>) -> bool {
@@ -518,13 +541,15 @@ pub fn Store.named(s: Store, t: Transaction, raw: [u8], plans: [Plan], mut keys:
     for one in t.lendings {
         let stands = s.place(one.table)
         let has: u64 = if stands == NO_PLACE || s.kept[stands].account.data.len() < ALT_META_SIZE { 0 } else { (s.kept[stands].account.data.len() - ALT_META_SIZE) / 32 }
+        // The table may have been read for a block that has added to it itself.
+        let since: u64 = if stands == NO_PLACE { 0 } else { s.kept[stands].changed }
         for i in 0..one.writables + one.readables {
             let place = if i < one.writables { one.writable + i } else { one.readable + i - one.writables }
             let index = raw[place].to_u64()
             let found: Option<Key> = if index < has {
                 .Some(key_at(s.kept[stands].account.data, ALT_META_SIZE + index * 32))
             } else {
-                planned(plans, one.table, index - has)
+                planned(plans, one.table, index - has, since)
             }
             if found is .Some(key) { keys.push(key); writes.push(i < one.writables) } else { whole = false }
         }
@@ -532,11 +557,11 @@ pub fn Store.named(s: Store, t: Transaction, raw: [u8], plans: [Plan], mut keys:
     whole
 }
 
-/// The address that comes to stand at `index` behind those that a lookup table has.
-priv fn planned(plans: [Plan], table: Key, index: u64) -> Option<Key> {
+/// The address that comes to stand at `index` behind those that a lookup table has after block `since`.
+priv fn planned(plans: [Plan], table: Key, index: u64, since: u64) -> Option<Key> {
     let left = index
     for i in 0..plans.len() {
-        if plans[i].table != table { continue }
+        if plans[i].table != table || plans[i].slot <= since { continue }
         if left < plans[i].adds.len() { return .Some(plans[i].adds[left]) }
         left -= plans[i].adds.len()
     }
@@ -613,14 +638,17 @@ priv fn Live.read_parcel(mut l: Live, i: u64, mut list: Vec<Key>) {
 priv fn Live.read_parcels(mut l: Live) {
     if l.fill.base == 0 { return }
     let start = std.perf.now_ns()
-    // What several blocks name goes into the same questions. `firsts`: the block that was the first to name each of them.
+    // What several blocks name goes into the same questions. `firsts`: the block that may have been the first to name each of them. That can be one which
+    // still waits for its lookup tables.
     let list: Vec<Key> = []
     let firsts: Vec<u64> = []
+    let unread = NO_PLACE
     for i in 0..l.fill.parcels.len() {
         while l.fill.parcels[i].read < 2 && l.fill.parcels[i].wait <= l.fill.back {
             l.read_parcel(i, mut list)
-            while firsts.len() < list.len() { firsts.push(l.fill.parcels[i].slot) }
+            while firsts.len() < list.len() { firsts.push(less(unread, l.fill.parcels[i].slot)) }
         }
+        if unread == NO_PLACE && (l.fill.parcels[i].read < 2 || l.fill.parcels[i].dark) { unread = l.fill.parcels[i].slot }
         if std.perf.now_ns() - start > FILL_READ_NS { break }
     }
     // The blocks before that one do not wait for the answer. It is right however many of them have run by then.
@@ -656,7 +684,7 @@ priv fn Live.lay_in(mut l: Live, move answer: Answer, errand: Errand) {
         let right = grade == GRADE_EXACT && (l.fill.voters.get_cloned(one) ?? 0) <= from && if known {
             l.bank.store.touched(one) <= from && from <= l.fill.at
         } else {
-            from < errand.until && (side || l.fill.at < errand.until) && from >= l.bank.store.swept
+            from < errand.until && (side || l.fill.at < errand.until) && from >= std.num.max(l.fill.base, l.bank.store.swept)
         }
         if known && !right { l.bank.store.sick.push(one); continue }
         let is = std.mem.take(mut answer.accounts[i]) ?? Account { owner: SYSTEM, lamports: 0, data: [], executable: false }
@@ -827,7 +855,7 @@ pub fn Live.fill_busy(l: Live) -> bool {
 /// coins that nobody has traded since we began.
 pub fn Live.side_next(mut l: Live) -> Option<Ask> {
     if l.fill.phase != .Run || l.fill.side.len() >= FILL_SIDE || std.perf.now_ns() < l.fill.side_pause { return .None }
-    for one in l.fill.parcels { if one.read < 2 { return .None } }
+    for one in l.fill.parcels { if one.read < 2 || one.dark { return .None } }
     let until = 1 + if l.fill.parcels.len() > 0 { l.fill.parcels[l.fill.parcels.len() - 1].slot } else { l.fill.at }
     let keys: Vec<Key> = []
     let coins: Vec<Key> = []

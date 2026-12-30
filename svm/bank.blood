@@ -278,6 +278,12 @@ pub fn Bank.is_bank_hash_verified(b: Bank) -> bool {
     b.bank_hash_verified && b.tracker.bank_hash_verified
 }
 
+/// Block `slot` names this bank hash at its end, and the transactions of the next one see it.
+pub fn Bank.tell_hash(mut b: Bank, slot: u64, hash: [u8; 32]) {
+    b.tracker.told_slot = slot
+    b.tracker.told_hash = hash
+}
+
 /// Immediately revokes verified bank_hash status (fail-closed on any gap, unknown tx, or hash mismatch).
 pub fn Bank.invalidate_bank_hash(mut b: Bank) {
     b.bank_hash_verified = false
@@ -876,8 +882,7 @@ pub fn Bank.freeze_slot_bank_hash(
         footer_present = true
         footer_bytes = fbh
         b.tracker.last_footer_bank_hash = fbh
-        b.tracker.told_slot = slot
-        b.tracker.told_hash = fbh
+        b.tell_hash(slot, fbh)
         let hash_eq = std.bytes.eq(computed, fbh)
         matched = hash_eq && block_clean
         b.tracker.last_match = matched

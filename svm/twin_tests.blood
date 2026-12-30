@@ -6,9 +6,15 @@ namespace svm
 priv struct Fake { at: u64, first: u64, blocks: Vec<Vec<u8>>, stands: Vec<Vec<(Key, u64)>>, now: Vec<(Key, u64)>, open: Vec<Vec<u8>>, asked: Vec<Key> }
 
 priv const SECRET: Key = key("Secret1111111111111111111111111111111111111")
+/// A lookup table of that chain. It has one address, that of wallet 5.
+priv const TABLE: Key = key("Tab1e11111111111111111111111111111111111111")
+
+/// The bank hash that a block of that chain names at its end.
+priv fn told_by(slot: u64) -> Key { Key { bytes: [255 - slot.to_u8(); 32] } }
 
 priv fn Fake.new(first: u64, wallets: [(Key, u64)]) -> Fake {
     let begin = spec_t_confirmed_block_frame(first, first - 1, 1_800_000_000_000 + first * 200, Key { bytes: [first.to_u8(); 32] }, [])
+    begin.push_bytes(told_by(first).bytes)
     Fake { at: first, first, blocks: [move begin], stands: [wallets.to_vec()], now: wallets.to_vec(), open: [], asked: [] }
 }
 
@@ -31,6 +37,13 @@ priv fn Fake.sends(mut f: Fake, from: Key, to: Key, lamports: u64, mark: u8, fai
     if failing { return }
     f.moves(from, 0, lamports)
     f.moves(to, lamports, 0)
+}
+
+/// The same to wallet 5, that only the lookup table names.
+priv fn Fake.sends_by_table(mut f: Fake, from: Key, lamports: u64) {
+    f.open.push(bh_v0_alt_transfer(from, TABLE, 0, lamports, who(99)))
+    f.moves(from, 0, lamports + 5_000)
+    f.moves(who(5), lamports, 0)
 }
 
 /// A transaction that nobody here can run.
@@ -62,6 +75,7 @@ priv fn Fake.shut(mut f: Fake) -> Vec<u8> {
     let slot = f.first + f.blocks.len()
     let txs = std.mem.take(mut f.open)
     let frame = spec_t_confirmed_block_frame(slot, slot - 1, 1_800_000_000_000 + slot * 200, Key { bytes: [slot.to_u8(); 32] }, txs)
+    frame.push_bytes(told_by(slot).bytes)
     f.blocks.push(frame.clone())
     f.stands.push(f.now.clone())
     frame
@@ -81,6 +95,14 @@ priv fn Fake.answers(mut f: Fake, move ask: Ask) -> Answer {
             .Some(Account { owner: FOURTH_LOADER, lamports: SOL, data: [1, 2, 3], executable: true })
         } else if one == CLOCK {
             .Some(Account { owner: SYSVAR, lamports: SOL, data: Vec.zeroed_u8(40), executable: false })
+        } else if one == SLOT_HASHES {
+            .Some(Account { owner: SYSVAR, lamports: SOL, data: slot_hashes_add([], f.at - 1, told_by(f.at - 1)), executable: false })
+        } else if one == TABLE {
+            let data = Vec.zeroed_u8(ALT_META_SIZE)
+            data[0] = 1
+            for i in 4..12 { data[i] = 0xff }
+            data.push_bytes(who(5).bytes)
+            .Some(Account { owner: LOOKUP_TABLE, lamports: SOL, data: move data, executable: false })
         } else if has > 0 { .Some(Account { owner: SYSTEM, lamports: has, data: [], executable: false }) } else { .None })
     }
     let grades: Vec<u8> = []
@@ -194,6 +216,96 @@ test "what a later block names is known however many blocks have run before its 
     f.serves(mut l, false)
     assert l.fill.at == 105 && l.fill.shaky + l.fill.unknown == 0
     for n in 0..ASK_MOST { assert l.bank.store.sure(who(100 + n.to_u8())) }
+}
+
+test "programs see what every block since the snapshot names as its bank hash, and the block of the snapshot too" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
+    let l = second_live(b"SysvarC1ock11111111111111111111111111111111\nSysvarS1otHashes111111111111111111111111111", std.crypto.SipKey.from_bytes([9; 16]), 1)?
+    for i in 0u8..2 { f.sends(who(1), who(2), SOL, 1 + i, false); l.receive(f.shut()) }
+    f.serves(mut l, false)
+    assert l.fill.at == 102
+    let hashes: [u8] = l.bank.store.sysvar(SLOT_HASHES) ?? b""
+    for slot in 99u64..102 { assert slot_hashes_get(hashes, slot) == .Some(told_by(slot)) }
+}
+
+test "what the server said before it went over to a younger snapshot is asked for once more" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
+    // Two questions about what has to be there before anything runs. Wallet 2 is in the second one.
+    let first: Vec<u8> = b"SysvarC1ock11111111111111111111111111111111".to_vec()
+    for n in 1..ASK_MOST { first.push_str("\n${who(100 + n.to_u8()).text()}") }
+    first.push_str("\n${who(2).text()}")
+    let l = second_live(first, std.crypto.SipKey.from_bytes([9; 16]), 1)?
+    for i in 0u8..3 { f.sends(who(1), who(2), SOL, 1 + i, false); l.receive(f.shut()) }
+    while l.fill.phase != .Read {
+        l.fill_turn()
+        if l.fill.phase == .Read { break }
+        let .Some((_, ask)) = l.fill_next() else { assert false; return }
+        l.fill_back(f.answers(move ask))
+    }
+    let .Some((_, one)) = l.fill_next() else { assert false; return }
+    let .Some((_, other)) = l.fill_next() else { assert false; return }
+    assert holds(other.keys, who(2)) && !holds(one.keys, who(2))
+    let before = f.answers(move other)
+    f.at = 102
+    l.fill_back(f.answers(move one))
+    assert l.fill.base == 102
+    l.fill_back(move before)
+    f.serves(mut l, false)
+    assert l.fill.at == 103 && l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == f.has(103, who(2)) && f.has(103, who(2)) == 23 * SOL
+}
+
+test "a block that waits for its lookup table does not run on what the server knew afterwards" {
+    for late in 0..3 {
+        let (f, l) = begun()?
+        // The first block asks for its table. The second one needs none, so it asks for the wallet, which the first one names as well.
+        f.sends_by_table(who(1), SOL)
+        l.receive(f.shut())
+        l.fill_turn()
+        let .Some((_, table)) = l.fill_next() else { assert false; return }
+        f.sends(who(1), who(5), 3 * SOL, 7, false)
+        l.receive(f.shut())
+        l.fill_turn()
+        let .Some((_, wallet)) = l.fill_next() else { assert false; return }
+        assert holds(table.keys, TABLE) && holds(wallet.keys, who(5)) && !l.bank.store.knows(who(5))
+        // Meanwhile the server has a snapshot of the first block, or it has none, and then all is well.
+        if late < 2 { f.at = 102 }
+        if late == 0 { l.fill_back(f.answers(move wallet)); l.fill_back(f.answers(move table)) } else {
+            l.fill_back(f.answers(move table))
+            l.fill_turn()
+            l.fill_back(f.answers(move wallet))
+        }
+        f.serves(mut l, false)
+        assert l.fill.at == 103 && l.bank.store.sure(who(5)) == (late == 2)
+        if late == 2 { assert l.bank.store.balance(who(5)) == 4 * SOL; continue }
+        // As soon as the server has a younger one it is known again.
+        f.at = 103
+        l.fill.newest = 103
+        f.serves(mut l, true)
+        assert l.bank.store.sure(who(5)) && l.bank.store.balance(who(5)) == f.has(103, who(5)) && f.has(103, who(5)) == 4 * SOL
+    }
+}
+
+/// The address that a transaction finds at `index` of the table, as far as anybody can tell before the blocks in `plans` have run.
+priv fn at_index(s: Store, plans: [Plan], index: u8) -> Option<Key> {
+    let raw = bh_v0_alt_transfer(who(1), TABLE, index, SOL, who(99))
+    let t = read_transaction(raw)?
+    let keys: Vec<Key> = []
+    let writes: Vec<bool> = []
+    if s.named(t, raw, plans, mut keys, mut writes) { .Some(keys[keys.len() - 1]) } else { .None }
+}
+
+test "what a lookup table has from a block that waits does not come to it a second time" {
+    let s = Store.new(std.crypto.SipKey.from_bytes([5; 16]))
+    let plans: Vec<Plan> = []
+    for i in 0u64..4 { plans.push(Plan { slot: 100 + i, table: if i == 1 { who(9) } else { TABLE }, adds: [who(10 + 2 * i.to_u8()), who(11 + 2 * i.to_u8())] }) }
+    // Nobody has made it yet: it gets two addresses in blocks 100, 102 and 103 each.
+    assert at_index(s, plans, 0) == .Some(who(10)) && at_index(s, plans, 2) == .Some(who(14)) && at_index(s, plans, 5) == .Some(who(17)) && at_index(s, plans, 6) is .None
+    // The server says how it stood after block 102.
+    let data = Vec.zeroed_u8(ALT_META_SIZE)
+    for n in [10u8, 11, 14, 15] { data.push_bytes(who(n).bytes) }
+    s.put_at(TABLE, Account { owner: LOOKUP_TABLE, lamports: SOL, data: move data, executable: false }, 102)
+    assert at_index(s, plans, 0) == .Some(who(10)) && at_index(s, plans, 3) == .Some(who(15))
+    assert at_index(s, plans, 4) == .Some(who(16)) && at_index(s, plans, 5) == .Some(who(17)) && at_index(s, plans, 6) is .None
 }
 
 test "a simulation waits for accounts that nobody has named before, and is answered when they are there" {
