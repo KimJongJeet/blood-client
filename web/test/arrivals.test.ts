@@ -13,6 +13,12 @@ test("a block is read with its sets in the order they came in, on the clock of t
   assert.deepEqual([block.first, block.whole, block.checked, block.done, block.kept].map((at) => Math.round(at! * 1000)), [2400, 2600, 2610, 2650, 2651]);
 });
 
+test("the last shred of a set is one that came in, not one that was worked out", () => {
+  const masks = { data_mask: 0xffffffff, fec_mask: 0xc0000001 };
+  const [block] = readArrivals({ slots: [{ ...passed(7, 2e9), leader: "Some", sets: [{ ...set(2, 400_000, 600_000), ...masks }] }] });
+  assert.deepEqual([block.leader, block.sets[0].shred, block.sets[0].mended], ["Some", 2 * 32 + 29, 9]);
+});
+
 test("what has not happened yet has no time", () => {
   const [block] = readArrivals({ slots: [{ slot: 8, born_ns: 3e9, phase: "filling", ends_block_us: null, sets: [set(0, 400_000, 0)] }] });
   assert.deepEqual([block.sets.length, block.whole, block.checked, block.done, block.kept], [0, null, null, null, null]);

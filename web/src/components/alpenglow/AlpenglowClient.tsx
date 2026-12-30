@@ -13,17 +13,8 @@ import { count, short } from "@/lib/format";
 // --- PURE_TESTABLE_BEGIN ---
 
 export const ALPENGLOW_API_URL = "https://rpc.bloodclient.app/v1/alpenglow";
-export const BANKHASH_API_URL = "https://rpc.bloodclient.app/v1/bankhash";
-export const ALPENGLOW_LIVE_FALLBACK_URL = "https://rpc.bloodclient.app/v1/live";
-export const ALPENGLOW_SCHEDULE_FALLBACK_URL = "https://rpc.bloodclient.app/v1/schedule";
-
-export const VOTOR_FAST_THRESHOLD_PCT = 80;
-export const VOTOR_SLOW_NOTAR_THRESHOLD_PCT = 60;
-export const VOTOR_SLOW_FINAL_THRESHOLD_PCT = 60;
-export const VOTOR_SKIP_THRESHOLD_PCT = 60;
 export const ROTOR_TOTAL_SHREDS = 64;
 export const ROTOR_REQUIRED_SHREDS = 32;
-export const LEGACY_TOWERBFT_FINALITY_MS = 12_800;
 
 export interface RotorSlotSample {
   slot: number;
@@ -61,37 +52,6 @@ export interface AlpenglowSnapshot {
   peers: number | null;
   validatorSetRoot: string | null;
   recentSlots: RotorSlotSample[];
-}
-
-export interface BankHashSnapshot {
-  source: "bankhash" | "live-fallback" | "unavailable";
-  slot: number;
-  parentSlot: number | null;
-  bankHash: string | null;
-  parentBankHash: string | null;
-  accountsLtHashChecksum: string | null;
-  lastBlockhash: string | null;
-  signatureCount: number | null;
-  txCount: number | null;
-  replayMs: number | null;
-  parallelWorkers: number | null;
-  replayStatus: "MATCH" | "MISMATCH" | "SYNCING" | "UNAVAILABLE";
-}
-
-export interface RotorDropTolerance {
-  dropPct: number;
-  requiredSlices: number;
-  totalSlices: number;
-  expectedSurvivingSlices: number;
-  sliceMargin: number;
-  maxTolerableDropPct: number;
-  /** Exact probability that fewer than 32 of 64 slices survive independent drop rate `dropPct`. */
-  slotFailureProb: number;
-  /** Extra p95 tail wait ms caused by waiting for later-arriving erasure slices under drops. */
-  extraTailMs: number;
-  adjustedRotorMs: number;
-  speedupVsTurbine: number;
-  resilient: boolean;
 }
 
 function asObj(v: unknown): Record<string, unknown> | null {
@@ -134,84 +94,6 @@ function round1(n: number): number {
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
-}
-
-/** Precomputed log-factorials for exact binomial tail probability up to n = 64. */
-const LOG_FACT: number[] = [0];
-for (let i = 1; i <= ROTOR_TOTAL_SHREDS; i += 1) {
-  LOG_FACT[i] = LOG_FACT[i - 1] + Math.log(i);
-}
-
-/**
- * Exact binomial failure probability `P(X < k)` where `X ~ Binomial(n=64, p=1-dropRate)`
- * for PS-P 32-of-64 Rotor erasure coding under independent adversarial relay drops.
- */
-export function computeRotorFailureProb(
-  dropPct: number,
-  k = ROTOR_REQUIRED_SHREDS,
-  n = ROTOR_TOTAL_SHREDS,
-): number {
-  const pDrop = Math.min(1, Math.max(0, dropPct / 100));
-  if (pDrop === 0) return 0;
-  if (pDrop >= 1) return 1;
-  const pKeep = 1 - pDrop;
-  const logKeep = Math.log(pKeep);
-  const logDrop = Math.log(pDrop);
-
-  let sum = 0;
-  for (let x = 0; x < k; x += 1) {
-    const logChoose = LOG_FACT[n] - LOG_FACT[x] - LOG_FACT[n - x];
-    const logProb = logChoose + x * logKeep + (n - x) * logDrop;
-    sum += Math.exp(logProb);
-  }
-  return Math.min(1, Math.max(0, sum));
-}
-
-/**
- * Computes PS-P 32-of-64 Rotor combinatorics and drop-adjusted latency from live Rotor/Turbine medians.
- * Never invents latency when live Rotor or Turbine medians are absent (0).
- */
-export function computeRotorDropTolerance(
-  dropPctRaw: number,
-  baseRotorMs: number,
-  baseTurbineMs: number,
-): RotorDropTolerance {
-  const dropPct = Math.min(20, Math.max(0, Math.round(dropPctRaw)));
-  const totalSlices = ROTOR_TOTAL_SHREDS;
-  const requiredSlices = ROTOR_REQUIRED_SHREDS;
-  const expectedSurvivingSlices = round1(totalSlices * (1 - dropPct / 100));
-  const sliceMargin = round1(expectedSurvivingSlices - requiredSlices);
-  const maxTolerableDropPct = 50;
-  const slotFailureProb = computeRotorFailureProb(dropPct, requiredSlices, totalSlices);
-
-  const hasLiveLatency =
-    Number.isFinite(baseRotorMs) &&
-    Number.isFinite(baseTurbineMs) &&
-    baseRotorMs > 0 &&
-    baseTurbineMs > 0;
-
-  // Order-statistic delay model applied strictly when live Rotor/Turbine latencies exist.
-  const targetQuantile = requiredSlices / Math.max(requiredSlices, expectedSurvivingSlices);
-  const baseQuantile = requiredSlices / totalSlices;
-  const quantileShift = Math.max(0, targetQuantile - baseQuantile);
-  const extraTailMs = hasLiveLatency ? round1(quantileShift * 145 + dropPct * 0.35) : 0;
-  const adjustedRotorMs = hasLiveLatency ? round1(baseRotorMs + extraTailMs) : 0;
-  const speedupVsTurbine =
-    hasLiveLatency && adjustedRotorMs > 0 ? round2(baseTurbineMs / adjustedRotorMs) : 0;
-
-  return {
-    dropPct,
-    requiredSlices,
-    totalSlices,
-    expectedSurvivingSlices,
-    sliceMargin,
-    maxTolerableDropPct,
-    slotFailureProb,
-    extraTailMs,
-    adjustedRotorMs,
-    speedupVsTurbine,
-    resilient: expectedSurvivingSlices >= requiredSlices && slotFailureProb < 1e-4,
-  };
 }
 
 /**
@@ -477,155 +359,6 @@ export function keepMeasured(had: AlpenglowSnapshot, next: AlpenglowSnapshot): A
   if (next.recentSlots.length > 0 || had.recentSlots.length === 0) return next;
   const { recentSlots, medianTurbineMs, medianRotorMs } = had;
   return { ...next, recentSlots, medianTurbineMs, medianRotorMs };
-}
-
-/**
- * Normalizes `/v1/bankhash` payloads (both merged `state/src/http.rs` and direct
- * `svm/line.blood::bankhash_json` shapes) with zero fabricated fallback counts or timings.
- */
-export function normalizeBankHashSnapshot(
-  bankRaw: unknown,
-  liveRaw: unknown,
-): BankHashSnapshot {
-  const b = asObj(bankRaw);
-  const svmBh = asObj(b?.svmBankhash ?? b?.svm_bankhash);
-  const footerObj = asObj(b?.blockFooter ?? b?.block_footer);
-  const live = asObj(liveRaw);
-  const liveBlock = asObj(live?.block);
-
-  const bankHash = asStr(
-    b?.footerBankHash ??
-      b?.computedBankHash ??
-      b?.bank_hash ??
-      b?.bankHash ??
-      footerObj?.bankHash ??
-      footerObj?.bank_hash ??
-      svmBh?.footerBankHash ??
-      svmBh?.computedBankHash ??
-      svmBh?.bankHash ??
-      live?.bankHash ??
-      live?.bank_hash,
-  );
-  const parentBankHash = asStr(
-    b?.parent_bank_hash ??
-      b?.parentBankHash ??
-      svmBh?.parent_bank_hash ??
-      svmBh?.parentBankHash,
-  );
-  const accountsLtHashChecksum = asStr(
-    b?.accounts_lthash_checksum ??
-      b?.accountsLtHashChecksum ??
-      b?.lthash_checksum ??
-      b?.lthashChecksum ??
-      svmBh?.lthashChecksum ??
-      svmBh?.lthash_checksum,
-  );
-  const lastBlockhash = asStr(
-    b?.last_blockhash ??
-      b?.lastBlockhash ??
-      b?.blockhash ??
-      footerObj?.lastBlockhash ??
-      footerObj?.last_blockhash,
-  );
-
-  const isNative =
-    b !== null &&
-    (b.ok === true ||
-      bankHash !== null ||
-      accountsLtHashChecksum !== null ||
-      svmBh !== null ||
-      footerObj !== null);
-
-  const slot =
-    asPosInt(svmBh?.slot) ??
-    asPosInt(footerObj?.slot) ??
-    asPosInt(b?.slot) ??
-    asPosInt(live?.slot) ??
-    0;
-
-  const parentSlot =
-    asPosInt(svmBh?.parentSlot ?? svmBh?.parent_slot) ??
-    asPosInt(footerObj?.parentSlot ?? footerObj?.parent_slot) ??
-    asPosInt(b?.parent_slot ?? b?.parentSlot) ??
-    asPosInt(liveBlock?.parent);
-
-  const signatureCount = asNonNegInt(
-    b?.sigCount ??
-      b?.signature_count ??
-      b?.signatureCount ??
-      svmBh?.sigCount ??
-      svmBh?.signature_count ??
-      liveBlock?.signatures,
-  );
-  const txCount = asNonNegInt(
-    b?.tx_count ??
-      b?.txCount ??
-      svmBh?.tx_count ??
-      svmBh?.txCount ??
-      svmBh?.executedTxs ??
-      liveBlock?.transactions,
-  );
-
-  const replayUs = asNonNegNum(b?.replayUs ?? b?.replay_us ?? svmBh?.replayUs ?? svmBh?.replay_us);
-  const replayMsDirect = asNonNegNum(
-    b?.replay_ms ?? b?.replayMs ?? svmBh?.replay_ms ?? svmBh?.replayMs,
-  );
-  const replayMs =
-    replayUs !== null && replayUs > 0
-      ? round1(replayUs / 1000)
-      : replayMsDirect !== null && replayMsDirect > 0
-        ? round1(replayMsDirect)
-        : null;
-
-  const parallelWorkers = asPosInt(
-    b?.parallelWaves ??
-      b?.parallel_workers ??
-      b?.parallelWorkers ??
-      svmBh?.parallelWaves ??
-      svmBh?.parallel_workers,
-  );
-
-  const statusRaw = (
-    asStr(b?.replay_status ?? b?.replayStatus ?? b?.status ?? svmBh?.status) ?? ""
-  ).toUpperCase();
-  const explicitMatch =
-    b !== null && (typeof b.bankHashMatch === "boolean" || b.bankHashMatch === null)
-      ? b.bankHashMatch
-      : typeof b?.match === "boolean"
-        ? b.match
-        : typeof svmBh?.match === "boolean"
-          ? svmBh.match
-          : null;
-
-  const replayStatus: BankHashSnapshot["replayStatus"] =
-    explicitMatch === true || statusRaw === "MATCH" || statusRaw === "VERIFIED"
-      ? "MATCH"
-      : explicitMatch === false || statusRaw === "MISMATCH"
-        ? "MISMATCH"
-        : isNative
-          ? "SYNCING"
-          : "UNAVAILABLE";
-
-  return {
-    source: isNative ? "bankhash" : slot > 0 ? "live-fallback" : "unavailable",
-    slot,
-    parentSlot,
-    bankHash,
-    parentBankHash,
-    accountsLtHashChecksum,
-    lastBlockhash,
-    signatureCount,
-    txCount,
-    replayMs,
-    parallelWorkers,
-    replayStatus,
-  };
-}
-
-export function formatFailureProb(prob: number): string {
-  if (prob <= 0) return "0.00%";
-  if (prob < 1e-6) return "< 0.0001%";
-  return `${(prob * 100).toFixed(4)}%`;
 }
 
 // --- PURE_TESTABLE_END ---

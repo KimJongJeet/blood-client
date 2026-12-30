@@ -71,30 +71,8 @@ async function loadPureSection<T>(relFromWeb: string): Promise<T> {
 }
 
 interface AlpenglowPureModule {
-  VOTOR_FAST_THRESHOLD_PCT: number;
-  VOTOR_SLOW_NOTAR_THRESHOLD_PCT: number;
-  VOTOR_SLOW_FINAL_THRESHOLD_PCT: number;
-  VOTOR_SKIP_THRESHOLD_PCT: number;
   ROTOR_TOTAL_SHREDS: number;
   ROTOR_REQUIRED_SHREDS: number;
-  computeRotorFailureProb: (dropPct: number, k?: number, n?: number) => number;
-  computeRotorDropTolerance: (
-    dropPctRaw: number,
-    baseRotorMs: number,
-    baseTurbineMs: number,
-  ) => {
-    dropPct: number;
-    requiredSlices: number;
-    totalSlices: number;
-    expectedSurvivingSlices: number;
-    sliceMargin: number;
-    maxTolerableDropPct: number;
-    slotFailureProb: number;
-    extraTailMs: number;
-    adjustedRotorMs: number;
-    speedupVsTurbine: number;
-    resilient: boolean;
-  };
   normalizeAlpenglowSnapshot: (
     alpenglowRaw: unknown,
     liveRaw: unknown,
@@ -106,16 +84,6 @@ interface AlpenglowPureModule {
     medianTurbineMs: number;
     medianRotorMs: number;
     recentSlots: Array<{ slot: number; turbineMs: number; rotorMs: number }>;
-  };
-  normalizeBankHashSnapshot: (
-    bankRaw: unknown,
-    liveRaw: unknown,
-  ) => {
-    source: "bankhash" | "live-fallback";
-    slot: number;
-    bankHash: string;
-    accountsLtHashChecksum: string;
-    replayStatus: string;
   };
 }
 
@@ -166,35 +134,12 @@ const alpenglowMod = await loadPureSection<AlpenglowPureModule>(
 const zkMod = await loadPureSection<ZkPureModule>("src/components/zk/ZkClient.tsx");
 
 // ---------------------------------------------------------------------------
-// 1. Alpenglow Finality Pulse, PS-P Rotor Drop Math & BankHash Strip
+// 1. Alpenglow: what the node measured, and what it did not
 // ---------------------------------------------------------------------------
 
-test("AlpenglowClient computes exact Votor thresholds, 32-of-64 PS-P Rotor drop resilience, and BankHash normalization", () => {
-  assert.equal(alpenglowMod.VOTOR_FAST_THRESHOLD_PCT, 80);
-  assert.equal(alpenglowMod.VOTOR_SLOW_NOTAR_THRESHOLD_PCT, 60);
-  assert.equal(alpenglowMod.VOTOR_SLOW_FINAL_THRESHOLD_PCT, 60);
-  assert.equal(alpenglowMod.VOTOR_SKIP_THRESHOLD_PCT, 60);
+test("AlpenglowClient reads what /v1/alpenglow measured, and invents no slots without it", () => {
   assert.equal(alpenglowMod.ROTOR_TOTAL_SHREDS, 64);
   assert.equal(alpenglowMod.ROTOR_REQUIRED_SHREDS, 32);
-
-  // 0% drop -> 64.0 surviving slices, 0 failure prob, +32 margin
-  const t0 = alpenglowMod.computeRotorDropTolerance(0, 92, 270);
-  assert.equal(t0.expectedSurvivingSlices, 64);
-  assert.equal(t0.sliceMargin, 32);
-  assert.equal(t0.slotFailureProb, 0);
-  assert.equal(t0.resilient, true);
-
-  // 20% adversarial drop -> 51.2 surviving slices (+19.2 above 32 RS floor), tiny binomial failure prob, still resilient
-  const t20 = alpenglowMod.computeRotorDropTolerance(20, 92, 270);
-  assert.equal(t20.dropPct, 20);
-  assert.equal(t20.expectedSurvivingSlices, 51.2);
-  assert.equal(t20.sliceMargin, 19.2);
-  assert.ok(t20.slotFailureProb > 0 && t20.slotFailureProb < 1e-4);
-  assert.ok(t20.adjustedRotorMs > t0.adjustedRotorMs);
-  assert.equal(t20.resilient, true);
-
-  // Extreme 60% drop exceeds 50% RS cliff -> high failure prob
-  assert.ok(alpenglowMod.computeRotorFailureProb(60) > 0.9);
 
   // Native /v1/alpenglow normalization (including exact node/rotor.blood nested rotor payload)
   const snap = alpenglowMod.normalizeAlpenglowSnapshot(
@@ -231,25 +176,6 @@ test("AlpenglowClient computes exact Votor thresholds, 32-of-64 PS-P Rotor drop 
   assert.equal(fb.source, "live-schedule-fallback");
   assert.equal(fb.slot, 356_600_200);
   assert.equal(fb.recentSlots.length, 0);
-
-  // Native /v1/bankhash normalization (exact svm/line.blood::bankhash_json payload)
-  const bh = alpenglowMod.normalizeBankHashSnapshot(
-    {
-      ok: true,
-      slot: 356_600_100,
-      parentSlot: 356_600_099,
-      computedBankHash: "BankHash11111111111111111111111111111111111",
-      footerBankHash: "BankHash11111111111111111111111111111111111",
-      lthashChecksum: "LtHash1111111111111111111111111111111111111",
-      match: true,
-      parallelWaves: 6,
-      replayUs: 14_200,
-    },
-    null,
-  );
-  assert.equal(bh.source, "bankhash");
-  assert.equal(bh.replayStatus, "MATCH");
-  assert.ok(bh.bankHash.startsWith("BankHash"));
 });
 
 // ---------------------------------------------------------------------------
