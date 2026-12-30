@@ -690,7 +690,7 @@ export function AlpenglowClient() {
         <Proof
           title="Block by block"
           heads={[["Block"], ["Leader"], ["Today", "text-right"], ["Over the fires", "text-right max-sm:hidden"]]}
-          columns="grid-cols-[6.6rem_minmax(0,1fr)_4rem] sm:grid-cols-[6.6rem_minmax(0,1fr)_5rem_8rem]"
+          columns="grid-cols-[6.6rem_minmax(0,1fr)_3.2rem] sm:grid-cols-[6.6rem_minmax(0,1fr)_5rem_8rem]"
           rows={ROWS}
           lines={seen.recentSlots.slice(0, ROWS + 1).map(({ slot, leader, turbineMs, rotorMs }) => ({ key: `${slot}`, cells: [<BlockLink key="block" slot={slot} />, <Leader key="leader" name={leader} />, `${turbineMs} ms`, `${rotorMs} ms`] }))}
         />

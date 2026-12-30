@@ -86,7 +86,7 @@ export class Downpour implements Show {
   }
 
   paint(field: Field, seconds: number, step: number) {
-    this.arrive(seconds);
+    this.pass(seconds);
     const { glass } = this;
     glass.x += (Math.min(Math.max(glass.goal * field.width, CUP.half + 2), field.width - CUP.half - 3) - glass.x) * Math.min(step * 14, 1);
     if (seconds - this.bolt.since < 0.3) this.strike(field, seconds - this.bolt.since);
@@ -106,7 +106,8 @@ export class Downpour implements Show {
 
   // What comes from the node.
 
-  private arrive(seconds: number) {
+  /** Everything that was due by now has come. The picture calls it as long as somebody sees it, and the list on its own. */
+  pass(seconds: number) {
     let done = 0;
     for (const { at, data, coding, whole, heavy, fallen } of this.due) {
       if (at > seconds) break;

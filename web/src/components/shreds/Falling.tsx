@@ -17,6 +17,7 @@ export function Falling({ rain }: { rain: Downpour }) {
   const full = rows.length > ROWS;
   useEffect(() => {
     const id = setInterval(() => {
+      rain.pass(performance.now() / 1000);
       const last = rain.last;
       if (last) setRows((had) => (had[0] === last ? had : [last, ...had].slice(0, ROWS + 1)));
     }, full ? EVERY_MS : AT_FIRST_MS);
