@@ -475,7 +475,7 @@ test("priority fee math, Blood SVM fee parser, RPC normalizer, and Helius priori
   // Blood Node live & blockhash parsers
   assert.deepEqual(parseNodeLiveInfo({ slot: 350_000_500, passed: 10, missed: 1, nodes: 800 }), {
     slot: 350_000_500,
-    blockHeight: 350_000_500,
+    blockHeight: null,
     passed: 10,
     missed: 1,
     nodes: 800,
@@ -486,7 +486,7 @@ test("priority fee math, Blood SVM fee parser, RPC normalizer, and Helius priori
       slot: 350_000_500,
       blockhash: BLOCKHASH_A,
       left: 145,
-      lastValidBlockHeight: 350_000_645,
+      validUntilSlot: 350_000_645,
     },
   );
   assert.deepEqual(
@@ -500,7 +500,7 @@ test("priority fee math, Blood SVM fee parser, RPC normalizer, and Helius priori
       slot: 350_000_500,
       blockhash: BLOCKHASH_A,
       left: 145,
-      lastValidBlockHeight: 350_000_650,
+      validUntilSlot: 350_000_650,
     },
   );
   assert.deepEqual(parseNodeBlockhashValid({ valid: true, slot: 350_000_501, left: 120 }), {
@@ -729,8 +729,20 @@ test("SPL Token Account base64 encoder, SPL Mint decoder, and DAS formatters pro
 // 4. End-to-End Dispatcher Tests for ALL 25 Methods (Zero-RPC, Cache, Fallbacks, Batches)
 // ---------------------------------------------------------------------------
 
+/** What the engine says of the chain. Its height is far below the slot, because a slot without a block does not count. */
+const epochAt = (slot: number, blockHeight: number | null) => ({
+  slot,
+  blockHeight,
+  epoch: Math.floor(slot / 432_000),
+  slotIndex: slot % 432_000,
+  slotsInEpoch: 432_000,
+  transactionCount: blockHeight === null ? null : 400_000_012_345,
+  anchored: blockHeight !== null,
+});
+
 test("dispatcher serves getHealth, getVersion, getSlot, getBlockHeight, getLatestBlockhash, and isBlockhashValid at 0 RPC", async () => {
-  const { deps, rpcLog } = createMockDeps();
+  const { deps, marketMap, rpcLog } = createMockDeps();
+  marketMap.set("/market/rpc/epoch", epochAt(350_000_120, 330_000_120));
   const dispatcher = createBloodRpcDispatcher(deps);
 
   const envelope = parseRpcEnvelope([
@@ -745,7 +757,7 @@ test("dispatcher serves getHealth, getVersion, getSlot, getBlockHeight, getLates
 
   const outcome = await dispatcher.dispatchEnvelope(envelope);
   assert.equal(outcome.batch, true);
-  assert.equal(outcome.source, "blood-node");
+  assert.equal(outcome.source, "mixed");
   assert.equal(outcome.rpcCalls, 0);
   assert.equal(rpcLog.length, 0);
 
@@ -757,13 +769,44 @@ test("dispatcher serves getHealth, getVersion, getSlot, getBlockHeight, getLates
     "blood-svm": true,
   });
   assert.equal(res[2].result, 350_000_120);
-  assert.equal(res[3].result, 350_000_120);
+  assert.equal(res[3].result, 330_000_120);
   assert.deepEqual(res[4].result, {
     context: { slot: 350_000_120 },
-    value: { blockhash: BLOCKHASH_A, lastValidBlockHeight: 350_000_270 },
+    value: { blockhash: BLOCKHASH_A, lastValidBlockHeight: 330_000_120 + 148 },
   });
   assert.deepEqual(res[5].result, { context: { slot: 350_000_120 }, value: true });
   assert.deepEqual(res[6].result, { context: { slot: 350_000_120 }, value: false });
+});
+
+test("a height that the engine does not know is asked of our RPC, and is never the number of a slot", async () => {
+  // A wallet that takes a slot for the last valid height waits for weeks until its transaction counts as lost.
+  const hash = { context: { slot: 350_000_118 }, value: { blockhash: MINT_A, lastValidBlockHeight: 330_000_260 } };
+  const info = { absoluteSlot: 350_000_118, blockHeight: 330_000_118, epoch: 810, slotIndex: 80_118, slotsInEpoch: 432_000, transactionCount: 1 };
+  const answers: Record<string, unknown> = { getBlockHeight: 330_000_118, getEpochInfo: info, getLatestBlockhash: hash };
+  const ask = async (epoch: unknown, open: boolean, ...params: unknown[]) => {
+    const { deps, marketMap, rpcLog } = createMockDeps({
+      async rpcCall<T>(method: string, ...args: unknown[]): Promise<T> {
+        rpcLog.push({ method, params: args });
+        if (!open) throw Object.assign(new Error("Epoch is not known yet"), { code: -32_016 });
+        return answers[method] as T;
+      },
+    });
+    if (epoch) marketMap.set("/market/rpc/epoch", epoch);
+    const dispatcher = createBloodRpcDispatcher(deps);
+    const said = [];
+    for (const method of Object.keys(answers)) {
+      const { response } = await dispatcher.dispatchSingle({ jsonrpc: "2.0", id: 1, method, params });
+      said.push("result" in response ? response.result : response.error.code);
+    }
+    return { said, asked: rpcLog.map(({ method }) => method) };
+  };
+  // The engine is there and does not know the height, it is not there at all, or it is not sure of the one it has.
+  for (const epoch of [epochAt(350_000_120, null), null, { ...epochAt(350_000_120, 350_000_120), anchored: false }]) {
+    assert.deepEqual(await ask(epoch, true), { said: [330_000_118, info, hash], asked: Object.keys(answers) });
+    // If nobody knows it, the answer says so, with the number that our RPC gives for it.
+    assert.deepEqual((await ask(epoch, false)).said, [-32_016, -32_016, -32_016]);
+    assert.deepEqual((await ask(epoch, true, { bloodOnly: true })).said.slice(0, 2), [RPC_ERR.SERVER_ERROR, RPC_ERR.SERVER_ERROR]);
+  }
 });
 
 test("sendTransaction routes general signed legacy & v0 transactions through Blood QUIC first, respects bloodOnly, and falls back cleanly", async () => {
@@ -1078,7 +1121,7 @@ test("getSignatureStatuses checks Blood Node /sent and Blood SVM /explorer/tx fi
   assert.equal(triple[2].confirmationStatus, "finalized");
 });
 
-test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwner, getBlock, and getTransaction serve 0 RPC from Blood SVM", async () => {
+test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwner, and the short forms of getBlock and getTransaction serve 0 RPC from Blood SVM", async () => {
   const { deps, marketMap, rpcLog } = createMockDeps();
 
   marketMap.set("/market/rpc/fees", {
@@ -1124,6 +1167,7 @@ test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwn
     },
     txs: [
       { sig: SIG_A, slot: 350_000_600, at: 1_750_000_000, ok: true, kind: 1, signer: WALLET_A, mint: MINT_A, symbol: "SNKY", sol: 1.2, usd: 180 },
+      { sig: SIG_B, slot: 350_000_600, at: 1_750_000_000, ok: true, kind: 4, signer: WALLET_A, mint: null, symbol: null, sol: 1.2, usd: 180, units: 0 },
     ],
   });
   marketMap.set(`/market/explorer/tx/${SIG_A}`, {
@@ -1154,8 +1198,9 @@ test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwn
       method: "getTokenAccountsByOwner",
       params: [WALLET_A, { mint: MINT_A }, { encoding: "jsonParsed" }],
     },
-    { jsonrpc: "2.0", id: 4, method: "getBlock", params: [350_000_600, { transactionDetails: "signatures" }] },
-    { jsonrpc: "2.0", id: 5, method: "getTransaction", params: [SIG_A] },
+    { jsonrpc: "2.0", id: 4, method: "getBlock", params: [350_000_600, { transactionDetails: "signatures", bloodOnly: true }] },
+    { jsonrpc: "2.0", id: 5, method: "getTransaction", params: [SIG_A, { bloodOnly: true }] },
+    { jsonrpc: "2.0", id: 6, method: "getBlock", params: [350_000_600, { bloodOnly: true }] },
   ]);
 
   const out = await dispatcher.dispatchEnvelope(env);
@@ -1167,9 +1212,13 @@ test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwn
   assert.deepEqual(items[0].result, [{ slot: 350_000_600, prioritizationFee: 15_000 }]);
   assert.equal(items[1].result.priorityFeeEstimate, 60_000);
   assert.equal((items[2].result.value as unknown[]).length, 1);
-  assert.deepEqual(items[3].result.signatures, [SIG_A]);
+  assert.deepEqual(items[3].result.signatures, [SIG_A, SIG_B]);
   assert.equal(items[4].result.slot, 350_000_600);
   assert.equal((items[4].result.blood as { origin: number }).origin, ORIGIN.AXIOM);
+  assert.deepEqual([items[4].result.meta as { err: unknown; fee: number }].map(({ err, fee }) => [err, fee]), [[null, 15_000]]);
+  // It does not count blocks here, and the second transaction, a transfer of SOL, it has only read and not run.
+  assert.equal(items[5].result.blockHeight, null);
+  assert.deepEqual((items[5].result.transactions as { meta: unknown }[]).map(({ meta }) => meta === null), [false, true]);
 });
 
 test("DAS getAsset & getAssetsByOwner serve tracked coins at 0 RPC and fall back on-chain for untracked mints", async () => {
@@ -1755,7 +1804,7 @@ test("getSignaturesForAddress, simulateTransaction, and getEpochInfo enforce val
   assert.equal(rpcLog.length, beforeBloodOnly);
 });
 
-test("getTransaction forwards jsonParsed to upstream RPC for full innerInstructions/meta while json and default stay 0 RPC on Blood SVM", async () => {
+test("getTransaction and getBlock are whole and come out of our RPC in every encoding, and only bloodOnly takes the engine's short form", async () => {
   const { deps, marketMap, rpcLog } = createMockDeps({
     async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
       rpcLog.push({ method, params });
@@ -1791,28 +1840,15 @@ test("getTransaction forwards jsonParsed to upstream RPC for full innerInstructi
 
   const dispatcher = createBloodRpcDispatcher(deps);
 
-  // Default (omitted encoding) -> Blood SVM, 0 RPC
-  const defRes = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "getTransaction",
-    params: [SIG_A],
-  });
-  assert.equal(defRes.source, "blood-svm");
-  assert.equal(defRes.rpcCalls, 0);
+  // The engine knows a trade of it, but not its accounts, and a client could do nothing with that.
+  for (const params of [[SIG_A], [SIG_A, { encoding: "json", maxSupportedTransactionVersion: 0 }], [SIG_A, { encoding: "base64" }]]) {
+    const whole = await dispatcher.dispatchSingle({ jsonrpc: "2.0", id: 1, method: "getTransaction", params });
+    assert.deepEqual([whole.source, whole.rpcCalls, rpcLog.pop()], ["rpc-fallback", 1, { method: "getTransaction", params }]);
+  }
+  const block = await dispatcher.dispatchSingle({ jsonrpc: "2.0", id: 1, method: "getBlock", params: [350_000_600, { transactionDetails: "none" }] });
+  assert.deepEqual([block.source, rpcLog.pop()?.params], ["rpc-fallback", [350_000_600, { transactionDetails: "none" }]]);
 
-  // Explicit encoding: "json" -> Blood SVM, 0 RPC
-  const jsonRes = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "getTransaction",
-    params: [SIG_A, { encoding: "json", maxSupportedTransactionVersion: 0 }],
-  });
-  assert.equal(jsonRes.source, "blood-svm");
-  assert.equal(jsonRes.rpcCalls, 0);
-  assert.equal(rpcLog.length, 0);
-
-  // encoding: "jsonParsed" -> forwards to upstream RPC for full innerInstructions & token balances
+  // encoding: "jsonParsed" -> full innerInstructions & token balances
   const parsedRes = await dispatcher.dispatchSingle({
     jsonrpc: "2.0",
     id: 3,
@@ -3138,7 +3174,7 @@ test("Level 3 NVMe getSignaturesForAddress serves contiguous tip at 0 RPC and fa
   assert.equal(rpcLog.length, 2);
 });
 
-test("Level 3 NVMe serves getTransaction and getBlock on Blood SVM miss while keeping jsonParsed getTransaction passthrough intact", async () => {
+test("Level 3 NVMe serves the short forms of getTransaction and getBlock on Blood SVM miss, without an outcome that nobody has written down", async () => {
   const signedLegacy = buildSignedLegacyTx();
   const { deps, rpcLog } = createMockDeps({
     async readStateJson(path) {
@@ -3188,6 +3224,7 @@ test("Level 3 NVMe serves getTransaction and getBlock on Blood SVM miss while ke
   });
   assert.ok(parsedTx);
   const formattedB64 = formatStateTxAsRpc(signedLegacy.signature, parsedTx, "base64");
+  assert.equal(formattedB64.meta, null);
   assert.ok(Array.isArray(formattedB64.transaction));
   assert.equal(formattedB64.transaction[1], "base64");
   const parsedBlk = parseStateBlock({
@@ -3202,7 +3239,9 @@ test("Level 3 NVMe serves getTransaction and getBlock on Blood SVM miss while ke
   assert.ok(parsedBlk);
   const formattedBlk = formatStateBlockAsRpc(parsedBlk, "signatures");
   assert.ok("signatures" in formattedBlk);
-  assert.deepEqual(formattedBlk.signatures, [SIG_A]);
+  assert.deepEqual([formattedBlk.signatures, formattedBlk.blockHeight], [[SIG_A], null]);
+  const fullBlk = formatStateBlockAsRpc(parsedBlk);
+  assert.deepEqual("transactions" in fullBlk && fullBlk.transactions.map(({ meta }) => meta), [null]);
 
   const dispatcher = createBloodRpcDispatcher(deps);
 
@@ -3211,7 +3250,7 @@ test("Level 3 NVMe serves getTransaction and getBlock on Blood SVM miss while ke
     jsonrpc: "2.0",
     id: 1,
     method: "getTransaction",
-    params: [signedLegacy.signature],
+    params: [signedLegacy.signature, { bloodOnly: true }],
   });
   assert.equal(txJson.source, "blood-state");
   assert.equal(txJson.rpcCalls, 0);
@@ -3223,7 +3262,7 @@ test("Level 3 NVMe serves getTransaction and getBlock on Blood SVM miss while ke
     jsonrpc: "2.0",
     id: 2,
     method: "getTransaction",
-    params: [signedLegacy.signature, { encoding: "base64" }],
+    params: [signedLegacy.signature, { encoding: "base64", bloodOnly: true }],
   });
   assert.equal(txB64.source, "blood-state");
   assert.equal(txB64.rpcCalls, 0);
@@ -3248,7 +3287,7 @@ test("Level 3 NVMe serves getTransaction and getBlock on Blood SVM miss while ke
     jsonrpc: "2.0",
     id: 4,
     method: "getBlock",
-    params: [358_123_456, { transactionDetails: "signatures" }],
+    params: [358_123_456, { transactionDetails: "signatures", bloodOnly: true }],
   });
   assert.equal(blk.source, "blood-state");
   assert.equal(blk.rpcCalls, 0);

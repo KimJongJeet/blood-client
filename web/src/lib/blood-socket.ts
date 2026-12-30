@@ -193,17 +193,13 @@ export function parseBloodStatePayload(raw: unknown): ParsedStateDelta | null {
     validBlockhash(blockhashObj?.blockhash) ??
     validBlockhash(obj.hash);
 
-  const leftSlots = posInt(obj.left ?? blockhashObj?.left);
-  const lastValidBlockHeight =
-    posInt(
-      obj.lastValidBlockHeight ??
-        obj.last_valid_block_height ??
-        obj.validUntilSlot ??
-        obj.valid_until_slot ??
-        blockhashObj?.lastValidBlockHeight ??
-        blockhashObj?.last_valid_block_height ??
-        blockhashObj?.valid_until_slot,
-    ) ?? (slot !== null && leftSlots !== null ? slot + leftSlots : null);
+  // Blocks are counted here, not slots: the node's `valid_until_slot` is no height.
+  const lastValidBlockHeight = posInt(
+    obj.lastValidBlockHeight ??
+      obj.last_valid_block_height ??
+      blockhashObj?.lastValidBlockHeight ??
+      blockhashObj?.last_valid_block_height,
+  );
 
   let fees: Record<string, unknown> | null = null;
   if (rawFees && Object.keys(rawFees).length > 0) {
@@ -278,16 +274,12 @@ function parseBlockNotificationDelta(paramsObj: Record<string, unknown>): Parsed
     result.blockhash ?? result.hash ?? block?.blockhash ?? block?.hash,
   );
   if (slot === null && blockhash === null) return null;
+  const height = posInt(block?.blockHeight);
   return {
     slot,
     parent,
     blockhash,
-    lastValidBlockHeight:
-      posInt(block?.blockHeight) !== null
-        ? posInt(block?.blockHeight)! + 150
-        : slot !== null && blockhash !== null
-          ? slot + 150
-          : null,
+    lastValidBlockHeight: height !== null ? height + 150 : null,
     fees: null,
     live: null,
     schedule: null,

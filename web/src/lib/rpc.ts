@@ -24,9 +24,12 @@ let primaryBlockedUntil = 0;
 
 export class RpcError extends Error {
   readonly data: unknown;
-  constructor(message: string, data?: unknown) {
+  /** The number of the refusal, if our RPC has answered with one. Null says that nobody has answered. */
+  readonly code: number | null;
+  constructor(message: string, data?: unknown, code: number | null = null) {
     super(message);
     this.data = data;
+    this.code = code;
   }
 }
 
@@ -94,7 +97,7 @@ async function callBloodEndpoint<T>(
       }
       return {
         ok: false,
-        error: new RpcError(msg, payload.error.data),
+        error: new RpcError(msg, payload.error.data, typeof payload.error.code === "number" ? payload.error.code : null),
       };
     }
 

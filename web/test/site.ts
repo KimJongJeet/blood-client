@@ -79,8 +79,9 @@ export function site(pages: Record<string, Page>) {
     asked,
     load,
     open,
-    /** What is in it, if that is JSON, and how long it took. */
+    /** What is in it, if that is JSON, and how long it took. To start the site is not a part of that. */
     async get(route: string, params: Params, search = ""): Promise<{ status: number; body: Record<string, unknown>; headers: Headers; ms: number }> {
+      await load(`app/api/${route}/route.ts`);
       const start = performance.now();
       const answer = await open(route, params, search);
       return { status: answer.status, body: (await answer.json()) as Record<string, unknown>, headers: answer.headers, ms: performance.now() - start };

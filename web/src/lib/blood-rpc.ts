@@ -161,7 +161,8 @@ export type ParsedRpcEnvelope =
 
 export interface NodeLiveInfo {
   slot: number;
-  blockHeight: number;
+  /** Null if the node does not say it. It counts blocks, not slots, so the slot is never put in its place. */
+  blockHeight: number | null;
   passed: number;
   missed: number;
   nodes: number;
@@ -171,7 +172,8 @@ export interface NodeBlockhashInfo {
   slot: number;
   blockhash: string;
   left: number;
-  lastValidBlockHeight: number;
+  /** The last slot at which the hash is good. A slot, not a height. */
+  validUntilSlot: number;
 }
 
 export interface NodeBlockhashValidInfo {
@@ -336,7 +338,8 @@ export interface SvmAssetResponse {
 
 export interface SvmEpochResponse {
   slot: number;
-  blockHeight: number;
+  /** Null while the engine does not know it. */
+  blockHeight: number | null;
   epoch: number;
   slotIndex: number;
   slotsInEpoch: number;
@@ -434,8 +437,6 @@ export interface StateTxResponse {
   found: true;
   slot: number;
   blockTime: number | null;
-  fee: number;
-  err: unknown;
   rawBase64: string;
   signers: string[];
   programs: string[];
@@ -772,10 +773,9 @@ export function parseNodeLiveInfo(raw: unknown): NodeLiveInfo | null {
   if (!isPlainObject(raw)) return null;
   const slot = asPosInt(raw.slot);
   if (slot === null) return null;
-  const blockHeight = asPosInt(raw.blockHeight ?? raw.block_height) ?? slot;
   return {
     slot,
-    blockHeight,
+    blockHeight: asPosInt(raw.blockHeight ?? raw.block_height),
     passed: asNonNegInt(raw.passed) ?? 0,
     missed: asNonNegInt(raw.missed) ?? 0,
     nodes: asNonNegInt(raw.nodes) ?? 0,
@@ -788,12 +788,11 @@ export function parseNodeBlockhash(raw: unknown): NodeBlockhashInfo | null {
   const slot = asPosInt(raw.slot);
   if (slot === null) return null;
   const left = asNonNegInt(raw.left) ?? 150;
-  const validUntil = asPosInt(raw.valid_until_slot ?? raw.validUntilSlot ?? raw.lastValidBlockHeight);
   return {
     slot,
     blockhash: raw.blockhash,
     left,
-    lastValidBlockHeight: validUntil ?? slot + left,
+    validUntilSlot: asPosInt(raw.valid_until_slot ?? raw.validUntilSlot) ?? slot + left,
   };
 }
 
@@ -1037,7 +1036,7 @@ export function parseSvmEpoch(raw: unknown): SvmEpochResponse | null {
   const epoch = asNonNegInt(raw.epoch);
   const slotIndex = asNonNegInt(raw.slotIndex ?? raw.slot_index);
   const slotsInEpoch = asPosInt(raw.slotsInEpoch ?? raw.slots_in_epoch) ?? 432_000;
-  if (slot === null || blockHeight === null || epoch === null || slotIndex === null) return null;
+  if (slot === null || epoch === null || slotIndex === null) return null;
   const transactionCount = asNonNegInt(raw.transactionCount ?? raw.transaction_count);
   return {
     slot,
@@ -1048,6 +1047,11 @@ export function parseSvmEpoch(raw: unknown): SvmEpochResponse | null {
     transactionCount,
     anchored: raw.anchored,
   };
+}
+
+/** The height of the chain as the engine counts it. Null says ask our RPC, and never take the number of a slot for it. */
+function heightOf(epoch: SvmEpochResponse | null): number | null {
+  return epoch?.anchored ? epoch.blockHeight : null;
 }
 
 export function parseSvmSimulate(raw: unknown): SvmSimulateResponse | null {
@@ -1445,28 +1449,22 @@ export function parseStateTx(raw: unknown): StateTxResponse | null {
   const slot = asNonNegInt(raw.slot);
   if (slot === null) return null;
   const blockTime = asNullableInt(raw.blockTime ?? raw.block_time);
-  const fee = asNonNegInt(raw.fee) ?? 5_000;
-  const err = raw.err === undefined ? null : raw.err;
   const rawBase64 = typeof raw.rawBase64 === "string" ? raw.rawBase64 : "";
   const signers = Array.isArray(raw.signers) ? raw.signers.filter(isValidAddress) : [];
   const programs = Array.isArray(raw.programs) ? raw.programs.filter(isValidAddress) : [];
-  return { found: true, slot, blockTime, fee, err, rawBase64, signers, programs };
+  return { found: true, slot, blockTime, rawBase64, signers, programs };
 }
+
+/** What Solana's RPC says for the hash of a block before this one that it does not have. */
+const NO_BLOCKHASH = "11111111111111111111111111111111";
 
 export function formatStateTxAsRpc(
   sig: string,
   tx: StateTxResponse,
   encoding: "json" | "base64" | "base58" = "json",
 ) {
-  const meta = {
-    err: tx.err,
-    fee: tx.fee,
-    preBalances: [] as number[],
-    postBalances: [] as number[],
-    preTokenBalances: [] as unknown[],
-    postTokenBalances: [] as unknown[],
-    logMessages: [] as string[],
-  };
+  // The record holds the transaction as it was sent. Nobody has written down how it went.
+  const meta = null;
 
   if (encoding === "base64" && tx.rawBase64) {
     return {
@@ -1534,11 +1532,11 @@ export function formatStateBlockAsRpc(
   transactionDetails: "full" | "signatures" | "accounts" | "none" = "full",
 ) {
   const base = {
-    blockHeight: block.slot,
+    blockHeight: null,
     blockTime: block.blockTime,
     blockhash: block.blockhash,
     parentSlot: block.parentSlot,
-    previousBlockhash: "",
+    previousBlockhash: NO_BLOCKHASH,
   };
   if (transactionDetails === "none") return base;
   if (transactionDetails === "signatures") {
@@ -1547,7 +1545,7 @@ export function formatStateBlockAsRpc(
   return {
     ...base,
     transactions: block.signatures.map((sig) => ({
-      meta: { err: null, fee: 5_000 },
+      meta: null,
       transaction: {
         signatures: [sig],
         message: { accountKeys: [] as string[] },
@@ -2494,11 +2492,11 @@ export function formatSvmBlockAsRpc(
 ) {
   const { block, txs } = detail;
   const base = {
-    blockHeight: block.slot,
+    blockHeight: null,
     blockTime: block.at !== null ? Math.floor(block.at / 1000) : null,
     blockhash: block.hash ?? "",
     parentSlot: block.parent ?? Math.max(0, block.slot - 1),
-    previousBlockhash: "",
+    previousBlockhash: NO_BLOCKHASH,
     blood: {
       execUs: block.execUs,
       txCount: block.txCount,
@@ -2523,11 +2521,14 @@ export function formatSvmBlockAsRpc(
   return {
     ...base,
     transactions: txs.map((t) => ({
-      meta: {
-        err: t.ok ? null : { Custom: 0 },
-        fee: t.fee ?? 5_000,
-        ...(t.units !== null ? { computeUnitsConsumed: t.units } : {}),
-      },
+      meta:
+        t.ok === null
+          ? null
+          : {
+              err: t.ok ? null : { Custom: 0 },
+              fee: t.fee ?? 5_000,
+              ...(t.units !== null ? { computeUnitsConsumed: t.units } : {}),
+            },
       transaction: {
         signatures: [t.sig],
         message: {
@@ -2553,16 +2554,19 @@ export function formatSvmTxAsRpc(tx: ExplorerTxDetailData) {
   return {
     slot: tx.slot,
     blockTime: tx.at !== null ? Math.floor(tx.at / 1000) : null,
-    meta: {
-      err: tx.ok ? null : (tx.err ?? { Custom: 0 }),
-      fee: tx.fee ?? 5_000,
-      ...(tx.units !== null ? { computeUnitsConsumed: tx.units } : {}),
-      preBalances: [],
-      postBalances: [],
-      preTokenBalances: [],
-      postTokenBalances: [],
-      logMessages: tx.logs,
-    },
+    meta:
+      tx.ok === null
+        ? null
+        : {
+            err: tx.ok ? null : (tx.err ?? { Custom: 0 }),
+            fee: tx.fee ?? 5_000,
+            ...(tx.units !== null ? { computeUnitsConsumed: tx.units } : {}),
+            preBalances: [],
+            postBalances: [],
+            preTokenBalances: [],
+            postTokenBalances: [],
+            logMessages: tx.logs,
+          },
     transaction: {
       signatures: [tx.sig],
       message: {
@@ -2723,13 +2727,13 @@ function extractAddressParam(params: unknown, objectKeys: readonly string[]): st
   return null;
 }
 
-function extractRpcErrorDetails(err: unknown): { message: string; data?: unknown } {
+function extractRpcErrorDetails(err: unknown): { code: number; message: string; data?: unknown } {
   const message = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
-  const data =
-    typeof err === "object" && err !== null && "data" in err
-      ? (err as { data?: unknown }).data
-      : undefined;
-  return { message, data };
+  const { code, data } =
+    typeof err === "object" && err !== null ? (err as { code?: unknown; data?: unknown }) : {};
+  // Our RPC's own number says what is wrong. Other errors have numbers too, such as a timeout's 23, and they say nothing here.
+  const own = typeof code === "number" && Number.isInteger(code) && code <= -32_000 && code >= -32_768;
+  return { code: own ? code : RPC_ERR.SERVER_ERROR, message, data };
 }
 
 export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
@@ -3149,14 +3153,14 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
         }
       }
 
-      // 4. getBlockHeight (0 RPC via anchored Blood SVM /market/rpc/epoch, fallback to Blood Node /live or RPC)
+      // 4. getBlockHeight (0 RPC via anchored Blood SVM /market/rpc/epoch, otherwise our RPC)
       case "getBlockHeight": {
         const cfg = isPlainObject(arr[0]) ? arr[0] : undefined;
         const bloodOnly = cfg?.bloodOnly === true;
@@ -3167,29 +3171,16 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           const svmEpoch = parseSvmEpoch(
             await deps.readMarketJson("/market/rpc/epoch", 1).catch(() => null),
           );
-          if (svmEpoch && svmEpoch.anchored) {
+          const height = heightOf(svmEpoch);
+          if (height !== null) {
+            return { response: makeRpcResult(id, height), source: "blood-svm", rpcCalls: 0 };
+          }
+          if (bloodOnly) {
             return {
-              response: makeRpcResult(id, svmEpoch.blockHeight),
+              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood SVM block height unavailable"),
               source: "blood-svm",
               rpcCalls: 0,
             };
-          }
-          if (svmEpoch === null || bloodOnly) {
-            const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
-            if (live) {
-              return {
-                response: makeRpcResult(id, live.blockHeight),
-                source: "blood-node",
-                rpcCalls: 0,
-              };
-            }
-            if (bloodOnly) {
-              return {
-                response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood Node block height unavailable"),
-                source: "blood-node",
-                rpcCalls: 0,
-              };
-            }
           }
         }
         try {
@@ -3198,7 +3189,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -3226,11 +3217,12 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           const svmEpoch = parseSvmEpoch(
             await deps.readMarketJson("/market/rpc/epoch", 1).catch(() => null),
           );
-          if (svmEpoch && svmEpoch.anchored) {
+          const height = heightOf(svmEpoch);
+          if (svmEpoch && height !== null) {
             return {
               response: makeRpcResult(id, {
                 absoluteSlot: svmEpoch.slot,
-                blockHeight: svmEpoch.blockHeight,
+                blockHeight: height,
                 epoch: svmEpoch.epoch,
                 slotIndex: svmEpoch.slotIndex,
                 slotsInEpoch: svmEpoch.slotsInEpoch,
@@ -3242,7 +3234,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           }
           if (bloodOnly) {
             const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
-            if (live) {
+            if (live && live.blockHeight !== null) {
               const slotsInEpoch = 432_000;
               return {
                 response: makeRpcResult(id, {
@@ -3258,7 +3250,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               };
             }
             return {
-              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood Node live slot unavailable"),
+              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, "Blood SVM block height unavailable"),
               source: "blood-node",
               rpcCalls: 0,
             };
@@ -3272,7 +3264,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -3286,18 +3278,15 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           deps.readMarketJson("/market/rpc/epoch", 1).catch(() => null),
         ]);
         const bh = parseNodeBlockhash(bhRaw);
-        if (bh) {
-          const svmEpoch = parseSvmEpoch(epochRaw);
-          const lastValidBlockHeight =
-            svmEpoch && svmEpoch.anchored
-              ? svmEpoch.blockHeight + bh.left
-              : bh.lastValidBlockHeight;
+        const height = heightOf(parseSvmEpoch(epochRaw));
+        // Without the height a wallet would wait for weeks for the hash to run out: then our RPC says both.
+        if (bh && height !== null) {
           return {
             response: makeRpcResult(id, {
               context: { slot: bh.slot },
               value: {
                 blockhash: bh.blockhash,
-                lastValidBlockHeight,
+                lastValidBlockHeight: height + bh.left,
               },
             }),
             source: "blood-node",
@@ -3310,7 +3299,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -3344,7 +3333,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -3393,7 +3382,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -3462,7 +3451,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -3757,7 +3746,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -3937,7 +3926,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
             if (sources.length === 0) {
               const info = extractRpcErrorDetails(err);
               return {
-                response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+                response: makeRpcError(id, info.code, info.message, info.data),
                 source: "rpc-fallback",
                 rpcCalls: 1,
               };
@@ -4036,7 +4025,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -4130,7 +4119,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -4215,7 +4204,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -4277,7 +4266,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           } catch (err) {
             const info = extractRpcErrorDetails(err);
             return {
-              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+              response: makeRpcError(id, info.code, info.message, info.data),
               source: "rpc-fallback",
               rpcCalls: 1,
             };
@@ -4413,7 +4402,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           } catch (err) {
             const info = extractRpcErrorDetails(err);
             return {
-              response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+              response: makeRpcError(id, info.code, info.message, info.data),
               source: "rpc-fallback",
               rpcCalls: 1,
             };
@@ -4594,14 +4583,15 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           }
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
         }
       }
 
-      // 14. getBlock (Blood SVM /market/explorer/block/<slot> -> Blood State NVMe /state/block/<slot> -> RPC)
+      // 14. getBlock: the block as Solana writes it, out of our RPC. Only `bloodOnly` takes the short forms:
+      // Blood SVM /market/explorer/block/<slot> -> Blood State NVMe /state/block/<slot>
       case "getBlock": {
         const slot = asNonNegInt(arr[0]);
         if (slot === null) {
@@ -4612,7 +4602,6 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           };
         }
         const config = isPlainObject(arr[1]) ? arr[1] : {};
-        const encoding = config.encoding;
         const rawTxDetails = config.transactionDetails;
         const txDetails: "full" | "signatures" | "accounts" | "none" =
           rawTxDetails === "none" ||
@@ -4621,10 +4610,8 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           rawTxDetails === "full"
             ? rawTxDetails
             : "full";
-        const wantsBinaryEncoding =
-          encoding === "base64" || encoding === "base58" || encoding === "base64+zstd";
 
-        if (!wantsBinaryEncoding || config.bloodOnly === true) {
+        if (config.bloodOnly === true) {
           const [svmRaw, liveRaw] = await Promise.all([
             deps.readMarketJson(`/market/explorer/block/${slot}`, 5).catch(() => null),
             deps.readNodeLive().catch(() => null),
@@ -4653,19 +4640,20 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         }
 
         try {
-          const rpcBlock = await deps.rpcCall<unknown>("getBlock", ...arr);
+          const rpcBlock = await deps.rpcCall<unknown>("getBlock", ...stripConfigKey(arr, 1, "bloodOnly"));
           return { response: makeRpcResult(id, rpcBlock), source: "rpc-fallback", rpcCalls: 1 };
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
         }
       }
 
-      // 15. getTransaction (Blood SVM /market/explorer/tx/<sig> -> Blood State NVMe /state/tx/<sig> -> RPC; preserves jsonParsed passthrough)
+      // 15. getTransaction: whole, out of our RPC. Only `bloodOnly` takes the short forms:
+      // Blood SVM /market/explorer/tx/<sig> -> Blood State NVMe /state/tx/<sig>
       case "getTransaction": {
         const sig = arr[0];
         if (!isValidSignature(sig)) {
@@ -4676,17 +4664,10 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           };
         }
         const config = isPlainObject(arr[1]) ? arr[1] : {};
-        const encoding = config.encoding;
-        const wantsRawOrFullRpc =
-          config.fullMeta === true ||
-          encoding === "jsonParsed" ||
-          encoding === "base64" ||
-          encoding === "base58" ||
-          encoding === "base64+zstd";
-
-        if (!wantsRawOrFullRpc || config.bloodOnly === true) {
-          const svmRaw = await deps.readMarketJson(`/market/explorer/tx/${sig}`, 10).catch(() => null);
-          const parsed = parseSvmTx(svmRaw);
+        if (config.bloodOnly === true) {
+          const parsed = parseSvmTx(
+            await deps.readMarketJson(`/market/explorer/tx/${sig}`, 10).catch(() => null),
+          );
           if (parsed) {
             return {
               response: makeRpcResult(id, formatSvmTxAsRpc(parsed)),
@@ -4694,50 +4675,28 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               rpcCalls: 0,
             };
           }
-        }
-
-        const stateCanServeEncoding =
-          config.bloodOnly === true ||
-          (config.fullMeta !== true &&
-            encoding !== "jsonParsed" &&
-            encoding !== "base64+zstd");
-
-        if (stateCanServeEncoding && typeof deps.readStateJson === "function") {
           const stateTx = parseStateTx(
-            await deps.readStateJson(`/state/tx/${sig}`, 10, 2_000).catch(() => null),
+            await deps.readStateJson?.(`/state/tx/${sig}`, 10, 2_000).catch(() => null),
           );
           if (stateTx) {
-            if (encoding === "base64" && stateTx.rawBase64) {
-              return {
-                response: makeRpcResult(id, formatStateTxAsRpc(sig, stateTx, "base64")),
-                source: "blood-state",
-                rpcCalls: 0,
-              };
-            }
-            if (encoding === "base58" && stateTx.rawBase64) {
-              return {
-                response: makeRpcResult(id, formatStateTxAsRpc(sig, stateTx, "base58")),
-                source: "blood-state",
-                rpcCalls: 0,
-              };
-            }
-            if (encoding !== "base64" && encoding !== "base58") {
-              return {
-                response: makeRpcResult(id, formatStateTxAsRpc(sig, stateTx, "json")),
-                source: "blood-state",
-                rpcCalls: 0,
-              };
-            }
+            const encoding =
+              config.encoding === "base64" || config.encoding === "base58" ? config.encoding : "json";
+            return {
+              response: makeRpcResult(id, formatStateTxAsRpc(sig, stateTx, encoding)),
+              source: "blood-state",
+              rpcCalls: 0,
+            };
           }
         }
 
         try {
-          const rpcTx = await deps.rpcCall<unknown>("getTransaction", ...arr);
+          const forwardArgs = stripConfigKey(stripConfigKey(arr, 1, "bloodOnly"), 1, "fullMeta");
+          const rpcTx = await deps.rpcCall<unknown>("getTransaction", ...forwardArgs);
           return { response: makeRpcResult(id, rpcTx), source: "rpc-fallback", rpcCalls: 1 };
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -4828,7 +4787,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };
@@ -4926,7 +4885,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         } catch (err) {
           const info = extractRpcErrorDetails(err);
           return {
-            response: makeRpcError(id, RPC_ERR.SERVER_ERROR, info.message, info.data),
+            response: makeRpcError(id, info.code, info.message, info.data),
             source: "rpc-fallback",
             rpcCalls: 1,
           };

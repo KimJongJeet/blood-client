@@ -156,7 +156,7 @@ export async function callBloodRpc<T>(
     throw new RpcError(`Empty Blood RPC response for ${method}`);
   }
   if ("error" in res) {
-    throw new RpcError(res.error.message, res.error.data);
+    throw new RpcError(res.error.message, res.error.data, res.error.code);
   }
   return {
     value: res.result as T,

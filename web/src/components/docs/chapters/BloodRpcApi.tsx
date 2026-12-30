@@ -599,22 +599,10 @@ export async function BloodRpcApi() {
               <>Current epoch inflation split (<C>total</C>, <C>validator</C>, <C>foundation</C>, <C>epoch</C>).</>,
             ],
             [
-              <MethodName>getInflationReward</MethodName>,
-              "Blood State",
-              "0 RPC",
-              <>Params: <C>[addresses[], &#123; epoch?, commitment?, minContextSlot? &#125;?]</C>. Epoch staking rewards per vote/stake address.</>,
-            ],
-            [
               <MethodName>getSupply</MethodName>,
               "Blood State NVMe",
               "Blood-first",
-              <>Params: <C>[&#123; excludeNonCirculatingAccountsList?, commitment? &#125;?]</C>. Total, circulating, and non-circulating lamport supply.</>,
-            ],
-            [
-              <MethodName>getLargestAccounts</MethodName>,
-              "Blood State NVMe",
-              "Blood-first",
-              <>Params: <C>[&#123; filter?: &quot;circulating&quot; | &quot;nonCirculating&quot;, commitment? &#125;?]</C>. Top 20 lamport balances across NVMe snapshot state.</>,
+              <>Params: <C>[&#123; commitment? &#125;?]</C>. <C>total</C> lamports at the slot of the bank in <C>context.slot</C>. The split into circulating and non-circulating is <C>null</C>.</>,
             ],
             [
               <MethodName>getStakeMinimumDelegation</MethodName>,
@@ -784,9 +772,9 @@ export async function BloodRpcApi() {
             ],
             [
               <MethodName>getTransaction</MethodName>,
-              "Blood SVM → NVMe",
-              "0 RPC",
-              <>Params: <C>[signature, &#123; encoding?, fullMeta? &#125;?]</C>. Serves verified local SVM/NVMe records and reports unverified transactions honestly rather than fabricating <C>err: null</C>.</>,
+              "Blood State NVMe",
+              "Blood-first",
+              <>Params: <C>[signature, &#123; encoding?, maxSupportedTransactionVersion?, bloodOnly? &#125;?]</C>. Two of three transactions on mainnet are version <C>1</C>, so ask with <C>maxSupportedTransactionVersion: 1</C>. While the outcome of a transaction is not verified its <C>meta</C> is <C>null</C>, never a fabricated <C>err: null</C>.</>,
             ],
             [
               <MethodName>getSignatureStatuses</MethodName>,

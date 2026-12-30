@@ -223,9 +223,7 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
   },
   { method: "getInflationGovernor", engine: "Blood State · mainnet", cost: "Local NVMe" },
   { method: "getInflationRate", engine: "Blood State · epoch math", cost: "Local NVMe", preset: "getInflationRate" },
-  { method: "getInflationReward", engine: "Blood State · NVMe", cost: "Local NVMe" },
-  { method: "getSupply", engine: "Blood State · snapshot+NVMe", cost: "Local NVMe", preset: "getSupply" },
-  { method: "getLargestAccounts", engine: "Blood State · NVMe", cost: "Local NVMe" },
+  { method: "getSupply", note: "Total", engine: "Blood State · snapshot", cost: "Local NVMe", preset: "getSupply" },
   {
     method: "getStakeMinimumDelegation",
     engine: "Blood State · SIMD-0093",
@@ -334,7 +332,7 @@ const METHOD_MATRIX: readonly MethodMatrixRow[] = [
   },
   { method: "getMaxRetransmitSlot", engine: "Blood Node · slot head", cost: "Local NVMe" },
   { method: "getMaxShredInsertSlot", engine: "Blood Node · shred head", cost: "Local NVMe" },
-  { method: "getTransaction", engine: "Blood SVM + NVMe", cost: "Local NVMe" },
+  { method: "getTransaction", engine: "Blood State NVMe · v0 and v1", cost: "Local NVMe" },
   {
     method: "getBalance",
     note: "No stale auth",
@@ -905,7 +903,7 @@ function buildPresetPayload(
           jsonrpc: "2.0",
           id: 1,
           method: "getSupply",
-          params: [{ excludeNonCirculatingAccountsList: true }],
+          params: [],
         };
       case "getClusterNodes":
         return {
