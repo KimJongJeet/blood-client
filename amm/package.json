@@ -10,7 +10,7 @@
   },
   "devDependencies": {
     "@solana/spl-token": "^0.4.15",
-    "@solana/web3.js": "^1.99.0",
+    "@solana/web3.js": "^3.2.1",
     "@types/node": "^26.0.0",
     "litesvm": "^1.6.5",
     "typescript": "^5.9.0"
