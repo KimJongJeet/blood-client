@@ -25,7 +25,7 @@ use crate::appendvec::{
     extract_snapshot_slot_from_filename, parse_appendvec_path_slot, scan_appendvec, whole_records_len,
     AppendVecHeader,
 };
-use crate::manifest::parse_manifest_tar_path;
+use crate::manifest::{parse_manifest_bank_header, parse_manifest_tar_path};
 use rocksdb::{IngestExternalFileOptions, SstFileWriter};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -126,6 +126,12 @@ pub struct FastloadReport {
     pub accounts: u64,
     pub deleted: u64,
     pub token_accounts: u64,
+    /// Lamports of all accounts together.
+    #[serde(default)]
+    pub lamports: u64,
+    /// What the bank says they are, if its manifest could be read.
+    #[serde(default)]
+    pub capitalization: Option<u64>,
     /// Finished files by column family.
     pub files: BTreeMap<String, Vec<LoadedFile>>,
     pub seconds: f64,
@@ -957,7 +963,7 @@ impl Pieces {
     }
 }
 
-/// A local archive. At the present end of the file it returns 0; if the file has grown since, reading goes on.
+/// A local archive, read from its beginning past the page cache.
 pub struct ArchiveFile {
     file: File,
     /// Place of the next byte that was not given out yet.
@@ -980,13 +986,32 @@ impl ArchiveFile {
             len: 0,
         })
     }
-}
 
-impl Read for ArchiveFile {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    /// The same for a file that is open already, whatever became of its name.
+    pub fn of(file: &File) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            Self::open(Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())))
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(Self {
+            file: file.try_clone()?,
+            offset: 0,
+            block: DirectBuf::new(Self::BLOCK),
+            pos: 0,
+            len: 0,
+        })
+    }
+
+    /// Reads on from where the last call has ended, up to `end` at most. The bytes behind it may not be written
+    /// yet, so they are not looked at. Returns 0 at `end` and at the present end of the file.
+    pub fn read_before(&mut self, buf: &mut [u8], end: u64) -> io::Result<usize> {
         if self.pos == self.len {
             let skip = (self.offset % DIRECT_ALIGN as u64) as usize;
-            let n = read_some_at(&self.file, &mut self.block, self.offset - skip as u64)?;
+            let start = self.offset - skip as u64;
+            let written = end.saturating_sub(start).min(self.block.len() as u64) as usize;
+            let n = read_some_at(&self.file, &mut self.block, start)?.min(written);
             self.len = n;
             self.pos = skip.min(n);
         }
@@ -995,6 +1020,12 @@ impl Read for ArchiveFile {
         self.pos += n;
         self.offset += n as u64;
         Ok(n)
+    }
+}
+
+impl Read for ArchiveFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_before(buf, u64::MAX)
     }
 }
 
@@ -1178,6 +1209,7 @@ struct Load {
     accounts: AtomicU64,
     deleted: AtomicU64,
     token_accounts: AtomicU64,
+    lamports: AtomicU64,
     index_rows_in: AtomicU64,
     index_rows_out: AtomicU64,
     partitions_now: AtomicU64,
@@ -1208,6 +1240,7 @@ impl Load {
             accounts: AtomicU64::new(0),
             deleted: AtomicU64::new(0),
             token_accounts: AtomicU64::new(0),
+            lamports: AtomicU64::new(0),
             index_rows_in: AtomicU64::new(0),
             index_rows_out: AtomicU64::new(0),
             partitions_now: AtomicU64::new(0),
@@ -1283,6 +1316,7 @@ impl Load {
         ];
         let mut files = self.sort_accounts(&accounts, archive.snapshot_slot, &index)?;
         drop(accounts);
+        let capitalization = self.check_capitalization(&archive)?;
 
         self.stage("sorting the indexes");
         for (cf, more) in self.sort_indexes(&index)? {
@@ -1302,12 +1336,35 @@ impl Load {
             accounts: self.accounts.load(Ordering::Relaxed),
             deleted: self.deleted.load(Ordering::Relaxed),
             token_accounts: self.token_accounts.load(Ordering::Relaxed),
+            lamports: self.lamports.load(Ordering::Relaxed),
+            capitalization,
             files,
             seconds: self.started.elapsed().as_secs_f64(),
             peak_memory: memory_now_and_peak().1,
             peak_partition_bytes: self.partitions_peak.load(Ordering::Relaxed),
             finished_bytes: self.finished_bytes.load(Ordering::Relaxed),
         })
+    }
+
+    /// All accounts together hold exactly the lamports that the bank counts in its manifest. If one is missing, or
+    /// stands there in an old version, the sums differ.
+    fn check_capitalization(&self, archive: &ArchiveFacts) -> Result<Option<u64>> {
+        if !archive.whole {
+            return Ok(None);
+        }
+        let manifest = fs::read(self.cfg.out.join(MANIFEST_FILE))?;
+        let bank = match parse_manifest_bank_header(&manifest, Some(archive.snapshot_slot)) {
+            Ok(bank) => bank.capitalization,
+            Err(e) => {
+                warn!(error = %e, "cannot compare the accounts with the bank: its manifest is not readable");
+                return Ok(None);
+            }
+        };
+        let accounts = self.lamports.load(Ordering::Relaxed);
+        if accounts != bank {
+            bail!("the accounts hold {accounts} lamports together, but the bank counts {bank}");
+        }
+        Ok(Some(bank))
     }
 
     /// Runs `work` on every worker thread and returns what they have made, or the first error.
@@ -1601,6 +1658,7 @@ impl Load {
         let mut accounts = Sink::new(self, CF_ACCOUNTS, &self.options[CF_ACCOUNTS], part);
         let mut owners = Sink::new(self, CF_OWNER_BY_TOKEN, &self.options[CF_OWNER_BY_TOKEN], part);
         let (mut kept, mut deleted, mut tokens, mut rows) = (0u64, 0u64, 0u64, 0u64);
+        let mut lamports = 0u64;
         for &(_, at) in order {
             let at = at as usize;
             let (head, value) = raw[at..].split_at_mut(RECORD_HEAD);
@@ -1611,8 +1669,9 @@ impl Load {
             let row = &*row;
             accounts.put(k, row)?;
             kept += 1;
-            if row[8..16] == [0u8; 8] {
-                deleted += 1;
+            match u64::from_le_bytes(row[8..16].try_into().unwrap()) {
+                0 => deleted += 1,
+                n => lamports = lamports.wrapping_add(n),
             }
             let is_token = index_rows(k, row, |which, key, value| {
                 let to = match which {
@@ -1633,6 +1692,7 @@ impl Load {
         self.accounts.fetch_add(kept, Ordering::Relaxed);
         self.deleted.fetch_add(deleted, Ordering::Relaxed);
         self.token_accounts.fetch_add(tokens, Ordering::Relaxed);
+        self.lamports.fetch_add(lamports, Ordering::Relaxed);
         self.index_rows_in.fetch_add(rows, Ordering::Relaxed);
         Ok([
             (CF_ACCOUNTS, accounts.finish()?),
@@ -1840,6 +1900,9 @@ pub struct LoadSummary {
 
 /// Loads a full snapshot from `source` and puts it in the place of the rows of accounts in `db`. Nothing of it
 /// is visible before the end. It blocks for as long as the archive takes, and some minutes more.
+///
+/// If a finished load of this slot lies in the folder of the store ([`finished_slot`]), that one is taken and
+/// `source` is not read. One that cannot be handed over is put aside, so it does not stand in the way again.
 pub fn load<R: Read + Send>(
     source: R,
     db: &StateDb,
@@ -1847,37 +1910,55 @@ pub fn load<R: Read + Send>(
     on_progress: &(dyn Fn(LoadProgress) + Sync),
 ) -> Result<LoadSummary> {
     let dir = folder_of(db);
-    let mut bytes = 0;
-    if finished_slot(db) != Some(url_slot) {
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+    let aside = dir.with_extension("refused");
+    let mut refused = String::new();
+    if finished_slot(db) == Some(url_slot) {
+        match db.adopt_fastload(&dir) {
+            Ok(report) => return Ok(LoadSummary::of(&report, 0)),
+            Err(e) => {
+                warn!("the finished load in {} is not usable: {e:#}", dir.display());
+                refused = format!("; the finished load there is not usable: {e:#}");
+                if aside.exists() {
+                    fs::remove_dir_all(&aside)?;
+                }
+                fs::rename(&dir, &aside)?;
+            }
         }
-        let mut cfg = FastloadConfig::new(dir.clone());
-        // The service goes on answering in the meantime.
-        cfg.threads = (cfg.threads / 2).max(2);
-        cfg.account_parts = 2048;
-        let seen = AtomicU64::new(0);
-        run(
-            &cfg,
-            Source {
-                name: format!("snapshot-{url_slot}"),
-                slot: Some(url_slot),
-                read: source,
-            },
-            &|now| {
-                seen.store(now.compressed_bytes, Ordering::Relaxed);
-                on_progress(now);
-            },
-        )?;
-        bytes = seen.load(Ordering::Relaxed);
     }
-    let report = db.adopt_fastload(&dir)?;
-    Ok(LoadSummary {
-        snapshot_slot: report.snapshot_slot,
-        bytes,
-        accounts: report.accounts,
-        owner_tokens: report.token_accounts,
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    let mut cfg = FastloadConfig::new(dir.clone());
+    // The service goes on answering in the meantime.
+    cfg.threads = (cfg.threads / 2).max(2);
+    cfg.account_parts = 2048;
+    let bytes = AtomicU64::new(0);
+    let source = Source {
+        name: format!("snapshot-{url_slot}"),
+        slot: Some(url_slot),
+        read: source,
+    };
+    run(&cfg, source, &|now| {
+        bytes.store(now.compressed_bytes, Ordering::Relaxed);
+        on_progress(now);
     })
+    .with_context(|| format!("failed to load the snapshot of slot {url_slot}{refused}"))?;
+    let report = db.adopt_fastload(&dir)?;
+    if aside.exists() {
+        let _ = fs::remove_dir_all(&aside);
+    }
+    Ok(LoadSummary::of(&report, bytes.into_inner()))
+}
+
+impl LoadSummary {
+    fn of(report: &FastloadReport, bytes: u64) -> Self {
+        Self {
+            snapshot_slot: report.snapshot_slot,
+            bytes,
+            accounts: report.accounts,
+            owner_tokens: report.token_accounts,
+        }
+    }
 }
 
 /// The slot of a finished load that waits in the folder of the store: one from before a restart, or one that was
@@ -1914,7 +1995,8 @@ impl StateDb {
             bail!("{} holds only the beginning of an archive", dir.display());
         }
         self.adopt(dir, &report)?;
-        if let Err(e) = fs::remove_dir_all(dir) {
+        // The report goes first: without it the rest is not taken for a finished load.
+        if let Err(e) = fs::remove_file(dir.join(REPORT_FILE)).and_then(|()| fs::remove_dir_all(dir)) {
             warn!(error = %e, "failed to remove {}", dir.display());
         }
         Ok(report)
@@ -2210,6 +2292,10 @@ mod tests {
     }
 
     fn tar_of(slot: Option<u64>, vecs: &[AppendVec]) -> Vec<u8> {
+        tar_with(slot.map(|slot| (slot, b"not a real manifest".to_vec())), vecs)
+    }
+
+    fn tar_with(manifest: Option<(u64, Vec<u8>)>, vecs: &[AppendVec]) -> Vec<u8> {
         let mut tar = tar::Builder::new(Vec::new());
         let mut add = |path: String, data: &[u8]| {
             let mut header = tar::Header::new_gnu();
@@ -2218,13 +2304,53 @@ mod tests {
             tar.append_data(&mut header, path, data).unwrap();
         };
         add("version".into(), b"1.2.0");
-        if let Some(slot) = slot {
-            add(format!("snapshots/{slot}/{slot}"), b"not a real manifest");
+        if let Some((slot, manifest)) = manifest {
+            add(format!("snapshots/{slot}/{slot}"), &manifest);
         }
         for (i, (label, records)) in vecs.iter().enumerate() {
             add(format!("accounts/{label}.{i}"), &appendvec_bytes(records));
         }
         tar.into_inner().unwrap()
+    }
+
+    /// The beginning of a bank manifest, as far as `parse_manifest_bank_header` reads it.
+    fn bank_manifest(slot: u64, capitalization: u64) -> Vec<u8> {
+        let (epoch, slots_per_year) = (slot / 432_000, 78_892_314.984f64.to_bits());
+        let schedule = [&432_000u64.to_le_bytes()[..], &432_000u64.to_le_bytes(), &[0; 17]].concat();
+        let words = |words: &[u64]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        [
+            // Recent blockhashes: the last index, no last hash, none in the list, the highest age.
+            words(&[300]),
+            vec![0],
+            words(&[0, 300]),
+            // No ancestors, the hash of the bank and of its parent, the slot of the parent, no hard forks.
+            words(&[0]),
+            vec![0; 64],
+            words(&[slot - 1, 0]),
+            // Transactions, ticks, signatures, capitalization, highest tick.
+            words(&[1, slot * 64, 1, capitalization, (slot + 1) * 64]),
+            // No hashes per tick, ticks per slot, nanoseconds per slot (16 bytes), genesis, slots per year.
+            vec![0],
+            words(&[64, 400_000_000, 0, 1_584_368_940, slots_per_year]),
+            // Size of all data, slot, epoch, block height, collector, its fees.
+            words(&[1, slot, epoch, slot]),
+            vec![0; 32],
+            words(&[0]),
+            // Fee rates, share that is burned, collected rent.
+            words(&[5_000, 10_000, 20_000, 5_000, 100_000]),
+            vec![50],
+            words(&[0]),
+            // Rent: epoch, schedule, slots per year, price, threshold, share that is burned.
+            words(&[epoch]),
+            schedule.clone(),
+            words(&[slots_per_year, 3_480, 2f64.to_bits()]),
+            vec![50],
+            schedule,
+            // Inflation.
+            words(&[0.08, 0.015, 0.15, 0.05, 7.0, 0.0].map(f64::to_bits)),
+            vec![0; 64],
+        ]
+        .concat()
     }
 
     /// As validators write it: many frames one behind the other.
@@ -2363,6 +2489,24 @@ mod tests {
         let lamports = |n| db.get_account(&key(n)).unwrap().unwrap().lamports;
         assert_eq!((lamports(1), lamports(2), lamports(3)), (11, 20, 31));
         assert_eq!(db.get_account(&key(1)).unwrap().unwrap().slot, SLOT);
+    }
+
+    #[test]
+    fn the_accounts_must_hold_what_the_bank_counts() {
+        let vecs = some_appendvecs(14);
+        let dir = tempdir().unwrap();
+        let expected = StateDb::open(&dir.path().join("expected"), 64).unwrap();
+        put_with_the_other_loader(&expected, &vecs);
+        let sum: u64 = accounts_of(&expected).iter().map(|(_, acct)| acct.lamports).sum();
+        let archive = |sum| zstd_of(&tar_with(Some((SLOT, bank_manifest(SLOT, sum))), &vecs));
+
+        let report = run(&small(dir.path().join("right")), source(&archive(sum)), &|_| {}).unwrap();
+        assert_eq!((report.lamports, report.capitalization), (sum, Some(sum)));
+
+        let wrong = dir.path().join("wrong");
+        let error = run(&small(wrong.clone()), source(&archive(sum + 1)), &|_| {}).unwrap_err();
+        assert!(error.to_string().contains("lamports"), "{error:#}");
+        assert!(!wrong.join(REPORT_FILE).exists());
     }
 
     #[test]
@@ -2557,6 +2701,25 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_load_with_a_missing_file_does_not_stand_in_the_way() {
+        let vecs = &some_appendvecs(16)[..4];
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        let out = dir.path().join("fastload");
+        let report = run(&small(out.clone()), source(&archive(vecs)), &|_| {}).unwrap();
+        fs::remove_file(out.join(&report.files[CF_MINT_HOLDERS][0].name)).unwrap();
+
+        let error = load(io::empty(), &db, SLOT, &|_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("missing file"), "{error:#}");
+        assert_eq!((finished_slot(&db), db.full_slot()), (None, 0));
+        assert!(rows_of(&db, CF_ACCOUNTS).is_empty());
+
+        load(&archive(vecs)[..], &db, SLOT, &|_| {}).unwrap();
+        assert_indexes_fit(&db);
+        assert!(!dir.path().join("fastload.refused").exists());
+    }
+
+    #[test]
     fn a_trial_run_ends_in_the_middle_and_is_not_taken_over() {
         let archive = archive(&some_appendvecs(11));
         let dir = tempdir().unwrap();
@@ -2611,6 +2774,45 @@ mod tests {
         let summary = load(io::empty(), &db, slot, &|_| {}).unwrap();
         assert_eq!(summary.accounts, report.accounts);
         memory(&db, "first hand-over done");
+        let (rows, lamports) = {
+            let next = AtomicU64::new(0);
+            let count = || {
+                let (mut rows, mut lamports) = (0u64, 0u64);
+                let cf = db.cf(CF_ACCOUNTS).unwrap();
+                loop {
+                    let first = next.fetch_add(1, Ordering::Relaxed);
+                    if first > 0xff {
+                        return (rows, lamports);
+                    }
+                    let mut ropts = ReadOptions::default();
+                    ropts.fill_cache(false);
+                    ropts.set_readahead_size(4 << 20);
+                    ropts.set_iterate_lower_bound([first as u8]);
+                    if first < 0xff {
+                        ropts.set_iterate_upper_bound([first as u8 + 1]);
+                    }
+                    let mut iter = db.db.raw_iterator_cf_opt(&cf, ropts);
+                    iter.seek_to_first();
+                    while let Some((_, row)) = iter.item() {
+                        assert_eq!(row[0..8], slot.to_le_bytes());
+                        rows += 1;
+                        lamports += u64::from_le_bytes(row[8..16].try_into().unwrap());
+                        iter.next();
+                    }
+                    iter.status().unwrap();
+                }
+            };
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..18).map(|_| scope.spawn(count)).collect();
+                workers
+                    .into_iter()
+                    .map(|w| w.join().unwrap())
+                    .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+            })
+        };
+        let bank = db.get_bank_supply().unwrap();
+        say(&format!("{rows} rows hold {lamports} lamports together, the bank counts {bank:?}"));
+        assert_eq!(rows, report.accounts);
         let rows: Vec<([u8; 32], StoredAccount)> = {
             let cf = db.cf(CF_ACCOUNTS).unwrap();
             let from = |first: u8| db.db.iterator_cf(&cf, IteratorMode::From(&[first], Direction::Forward));
@@ -2712,6 +2914,30 @@ mod tests {
             assert!(out == records.concat());
         }
         assert_eq!(parts.take(&load, 0, &mut Vec::new(), &mut DirectBuf::new(4096)).unwrap(), 0);
+    }
+
+    #[test]
+    fn what_is_not_written_yet_is_not_read() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("archive");
+        let bytes = Rng(15).bytes(50_000);
+        // The file has its full length from the start, and is filled from the front.
+        fs::write(&path, vec![0; bytes.len()]).unwrap();
+        let open = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut file = ArchiveFile::of(&open).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0; 3000]);
+        for end in [1, 4096, 4097, 20_000, 20_000, 50_000] {
+            write_at(&open, &bytes[got.len()..end], got.len() as u64).unwrap();
+            loop {
+                let n = file.read_before(&mut buf, end as u64).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert!(got == bytes[..end], "up to {end}");
+        }
+        assert_eq!(file.read(&mut buf).unwrap(), 0);
     }
 
     #[test]
