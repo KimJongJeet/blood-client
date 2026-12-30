@@ -6,6 +6,8 @@ import { DROP } from "@/lib/art";
 import { BURN, CHOSEN, FREE, HOLDERS, YOU } from "@/lib/art-launchpad";
 import { usePairs } from "@/lib/launchpad";
 import { BLOOD, called, calledOwn, type Coin, type Draft, type Fees as Who, meaning, SELF } from "@/lib/launchpad-form";
+import { dollars } from "@/lib/money";
+import { findPair } from "@/lib/pad/pairs";
 import { pumpCoin } from "@/lib/quote";
 import { SOL_MINT } from "@/lib/token";
 import { Pixels } from "../Pixels";
@@ -27,14 +29,15 @@ async function onPump(coin: Coin): Promise<Coin> {
 /** What people pay for the coin with. */
 export function PairRow({ draft: { pair }, change }: Choice) {
   const [other, setOther] = useState(false);
-  const known = usePairs().slice(0, ROW);
+  const all = usePairs();
+  const known = all.slice(0, ROW);
   const row = known.some(({ mint }) => mint === pair.mint) ? known : [...known.slice(0, ROW - 1), pair];
   return (
     <fieldset className="min-w-0">
       <legend className={TITLE}>Paired with {called(pair)}</legend>
       <div className="mt-2 min-h-11">
         {other ? (
-          <Another allowed={async (coin) => ({ ...(await onPump(coin)), fee: BLOOD.fee })} onPick={(coin) => (change({ pair: coin }), setOther(false))} onClose={() => setOther(false)} />
+          <Another allowed={async ({ mint }) => all.find((coin) => coin.mint === mint) ?? findPair(mint)} first={all} onPick={(coin) => (change({ pair: coin }), setOther(false))} onClose={() => setOther(false)} />
         ) : (
           <div className="flex gap-2">
             {row.map((coin) => {
@@ -46,11 +49,16 @@ export function PairRow({ draft: { pair }, change }: Choice) {
                 </label>
               );
             })}
+            {/* The list comes a moment later, and nothing moves when it does. */}
+            {Array.from({ length: ROW - row.length }, (_, i) => <span key={i} aria-hidden className="size-11 rounded-full border border-white/10" />)}
             <button type="button" onClick={() => setOther(true)} aria-label="Another coin" title="Another coin" className="grid size-11 place-items-center rounded-full border border-white/35 bg-black/70 text-white transition-colors hover:border-accent hover:bg-[#2b070c]"><Plus size={20} weight="bold" /></button>
           </div>
         )}
       </div>
-      <p className="mt-2 text-[16px] leading-[1.4] text-white/80">People buy it with {called(pair)}{pair.mint === SOL_MINT ? "" : " or SOL"}.</p>
+      <p className="mt-2 text-[16px] leading-[1.4] text-white/80">
+        People buy it with {called(pair)}{pair.mint === SOL_MINT ? "" : " or SOL"}.
+        <span className="block min-h-[22px]">{pair.start !== null && pair.bond !== null && <>Starts at {dollars(pair.start)}, bonds at {dollars(pair.bond)}.</>}</span>
+      </p>
     </fieldset>
   );
 }
@@ -89,6 +97,9 @@ export function Fees({ draft, change, face }: Choice & { face: string | null }) 
 /** Which coin is bought and burned. */
 function Burned({ draft: { burn, symbol, pair }, change, face }: Choice & { face: string | null }) {
   const [other, setOther] = useState(false);
+  // The pair may be a coin of pump.fun as well, and then it is the first one that comes to mind. SOL, dollars and shares are not.
+  const listed = usePairs().some(({ mint }) => mint === pair.mint);
+  const near = pair.mint !== BLOOD.mint && (!listed || pair.mint.endsWith("pump")) ? [pair] : [];
   const own = burn !== SELF && burn.mint !== BLOOD.mint ? burn : null;
   const mine = <span aria-hidden className="grid size-7 shrink-0 place-items-center overflow-hidden rounded-full bg-black">{face ? <img src={face} alt="" className="size-full object-cover" /> : <Pixels art={DROP} className="h-[17px]" />}</span>;
   return (
@@ -96,7 +107,7 @@ function Burned({ draft: { burn, symbol, pair }, change, face }: Choice & { face
       <legend className="pt-1.5 text-[16px] font-semibold leading-[1.4]">Which coin should be burned?</legend>
       <div className="mt-2 min-h-10">
         {other ? (
-          <Another allowed={onPump} first={pair.mint === BLOOD.mint ? [] : [pair]} onPick={(coin) => (change({ burn: coin }), setOther(false))} onClose={() => setOther(false)} />
+          <Another allowed={onPump} first={near} onPick={(coin) => (change({ burn: coin }), setOther(false))} onClose={() => setOther(false)} />
         ) : (
           <div className="flex flex-wrap gap-2">
             <Chip on={burn === SELF} onPick={() => change({ burn: SELF })} face={mine}>{calledOwn(symbol, "Your coin")}</Chip>

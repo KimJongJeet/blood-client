@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { BLOOD, called, check, type Draft, EMPTY, example, fitting, fuelOf, linkOf, meaning, MOST, PAIRS, pictureWrong, SELF } from "../src/lib/launchpad-form.ts";
 
 const [, SOL, USDC] = PAIRS;
-const OTHER = { mint: "FkbiagJX1zctqvzVbi39bwScEp3zAy8ZLs27XBP8pump", symbol: "$MOON", name: "Moon", fee: 0.01 };
+const OTHER = { mint: "FkbiagJX1zctqvzVbi39bwScEp3zAy8ZLs27XBP8pump", symbol: "$MOON", name: "Moon", fee: 0.01, start: null, bond: null };
 const picture = new File(["x"], "coin.png", { type: "image/png" });
 const whole = (more: Partial<Draft> = {}): Draft => ({ ...EMPTY, picture, name: " Red Moon ", symbol: "$MOON", ...more });
 const said = (more: Partial<Draft>) => check(whole(more)) as { why: string; at: string };

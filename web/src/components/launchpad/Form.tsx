@@ -2,6 +2,7 @@
 
 import { Check, Copy, WarningCircle, X } from "@phosphor-icons/react";
 import { type ClipboardEvent, type DragEvent, useEffect, useRef, useState } from "react";
+import { usePairs } from "@/lib/launchpad";
 import { calledOwn, check, type Draft, EMPTY, example, fuelOf, PICTURES, pictureWrong, type Wrong } from "@/lib/launchpad-form";
 import { firstBuy, launch, Unsure } from "@/lib/pad/launch";
 import { type Box, Panorama as Night } from "@/lib/panorama";
@@ -41,12 +42,15 @@ const AWAY_MS = 1800;
 export function Form({ open, onClose }: { open: boolean; onClose: () => void }) {
   const box = useRef<HTMLDialogElement>(null);
   const [stand] = useState(() => new Stand());
-  const [draft, setDraft] = useState(EMPTY);
+  const [filled, setDraft] = useState(EMPTY);
   const [more, setMore] = useState(false);
   const [wrong, setWrong] = useState<Wrong | null>(null);
   const [stage, setStage] = useState<Stage>("open");
   const [coin, setCoin] = useState<string | null>(null);
   const [face, setFace] = useState<string | null>(null);
+  // The list knows the numbers of a pair as they are now.
+  const pairs = usePairs();
+  const draft = { ...filled, pair: pairs.find(({ mint }) => mint === filled.pair.mint) ?? filled.pair };
   const part = firstBuy(Number(draft.sol) || 0, draft.pair.mint);
 
   useEffect(() => {

@@ -1,10 +1,10 @@
 "use client";
 
 import { useMemo, useSyncExternalStore } from "react";
-import { ask } from "./ask";
 import { useCoin } from "./coin";
 import { type Pair, PAIRS } from "./launchpad-form";
 import { OWN, type PadPage } from "./launchpad-read";
+import { loadPairs } from "./pad/pairs";
 import { polled } from "./polled";
 
 /** The one switch of the launchpad: with `true` the Launch button opens the form. */
@@ -23,10 +23,10 @@ const page = polled<PadPage | null>(4_000, null, async () => {
 }, 4_000);
 
 const pairs = polled<Pair[]>(60_000, PAIRS, async () => {
-  const { pairs } = await ask<{ pairs: Pair[] }>("/api/launchpad/pairs");
-  return () => (pairs.length ? pairs : PAIRS);
+  const list = await loadPairs();
+  return () => (list.length ? list : PAIRS);
 });
-/** What a coin can be paired with without looking for it, ours first. */
+/** What a coin can be paired with without looking for it: ours, SOL, dollars, and all that stands on pump.fun's list. */
 export const usePairs = (): Pair[] => pairs.use("");
 
 /** Every coin of the launchpad, null until the first answer. Ours is known to the menu as well, whoever hears of it first. */

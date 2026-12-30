@@ -10,8 +10,8 @@ import { TokenFace } from "../trade/TokenPicker";
 type Props<T extends Coin> = {
   /** The coin as it is taken, or one plain sentence thrown that says why it cannot be. */
   allowed: (coin: Coin) => Promise<T>;
-  /** Coins that stand there before anybody has typed. They are taken as they are. */
-  first?: T[];
+  /** Coins that stand there before anybody has typed. */
+  first?: Coin[];
   onPick: (coin: T) => void;
   onClose: () => void;
 };
@@ -30,8 +30,6 @@ export function Another<T extends Coin>({ allowed, first = [], onPick, onClose }
   const rows: (Coin & { price?: number | null })[] = [...near, ...others];
 
   const pick = async ({ mint, symbol, name }: Coin) => {
-    const known = near.find((coin) => coin.mint === mint);
-    if (known) return onPick(known);
     setNo(null);
     setAsked(mint);
     try {
@@ -50,7 +48,7 @@ export function Another<T extends Coin>({ allowed, first = [], onPick, onClose }
         <button type="button" onClick={onClose} aria-label="Back" className="grid size-11 shrink-0 place-items-center text-white/75 transition-colors hover:text-white"><X size={18} weight="bold" /></button>
       </div>
       {(words || near.length > 0) && (
-        <div className="pixel-box mt-2.5 max-h-[232px] overflow-y-auto overscroll-contain py-1 [scrollbar-width:thin] xl:absolute xl:inset-x-0 xl:top-full xl:z-10">
+        <div className="pixel-box mt-2.5 max-h-[232px] overflow-y-auto overscroll-contain py-1 [scrollbar-width:thin] xl:absolute xl:inset-x-0 xl:top-full xl:z-20 xl:max-h-[224px]">
           {no && <p role="alert" className="px-3.5 py-2 text-[16px] text-white">{no}</p>}
           {rows.map((coin) => (
             <button key={coin.mint} type="button" disabled={asked !== null} onClick={() => void pick(coin)} className="flex h-[56px] w-full items-center gap-3 px-3 text-left transition-colors hover:bg-blood/25">

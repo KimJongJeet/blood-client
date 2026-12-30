@@ -1,17 +1,19 @@
+import { TEXTS } from "./pad/terms.ts";
 import { SOL_MINT, USDC_MINT } from "./token.ts";
 
 // What somebody says to launch a coin, and whether it can be sent as it is. Nothing here needs a browser.
 
 /** What pump.fun takes: bytes of UTF-8 for the two names, and bytes for the picture. */
-export const MOST = { name: 32, symbol: 10, picture: 15 * 1024 * 1024 };
+export const MOST = { name: TEXTS.name, symbol: TEXTS.symbol, picture: 15 * 1024 * 1024 };
 export const PICTURES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
 export type Coin = { mint: string; symbol: string; name: string };
-/** A coin that another one trades against, and what every trade pays to whoever made that one: 0.01 is one percent. */
-export type Pair = Coin & { fee: number };
-export const BLOOD: Pair = { mint: "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", symbol: "BLOOD", name: "Blood Client", fee: 0.01 };
-const SOL: Pair = { mint: SOL_MINT, symbol: "SOL", name: "Solana", fee: 0.003 };
-const USDC: Pair = { mint: USDC_MINT, symbol: "USDC", name: "USD Coin", fee: 0.003 };
+/** A coin that another one trades against. `fee` is what every trade pays to whoever made that one, 0.01 is one percent, and
+ *  the other two are its market cap in dollars when it starts and when it bonds, or null if nobody knows. */
+export type Pair = Coin & { fee: number; start: number | null; bond: number | null };
+export const BLOOD: Pair = { mint: "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", symbol: "BLOOD", name: "Blood Client", fee: 0.01, start: null, bond: null };
+const SOL: Pair = { mint: SOL_MINT, symbol: "SOL", name: "Solana", fee: 0.003, start: null, bond: null };
+const USDC: Pair = { mint: USDC_MINT, symbol: "USDC", name: "USD Coin", fee: 0.003, start: null, bond: null };
 /** What everybody can choose from, before the whole list has come. */
 export const PAIRS = [BLOOD, SOL, USDC];
 const isMoney = ({ mint }: Coin) => mint === SOL_MINT || mint === USDC_MINT;
@@ -98,9 +100,10 @@ const THEIRS = 0.8;
 /** Against SOL and dollars pump.fun changes the fee when the coin bonds, and then it goes by the market cap. */
 const before = (pair: Pair) => (isMoney(pair) ? " before the bond" : "");
 
-/** What each of the three choices means, in one sentence. */
+/** What each of the three choices means, in one sentence that fits into a line. */
 export function meaning(fees: Fees, pair: Pair): string {
   const part = `${Number((pair.fee * THEIRS * 100).toFixed(2))}% of every trade${before(pair)}`;
+  if (isMoney(pair)) return { creator: `You earn ${part}.`, holders: `Holders share ${part}.`, burn: `${part} burns a coin.` }[fees];
   return { creator: `You earn ${part}.`, holders: `Everyone who holds the coin shares ${part}.`, burn: `${part} buys a coin and burns it forever.` }[fees];
 }
 
@@ -113,7 +116,7 @@ export function example({ pair, fees, burn, symbol }: Pick<Draft, "pair" | "fees
     holders: `${theirs} is shared among the holders and ${ours} goes to Blood Client`,
     burn: `${theirs} buys and burns ${burned} and ${ours} goes to Blood Client`,
   }[fees];
-  return `Of every $100 traded${before(pair)}, ${goes}.${isMoney(pair) ? " After it the fee goes by market cap." : ""}`;
+  return `Of every $100 traded${before(pair)}, ${goes}.`;
 }
 
 /** A curve sells this much of all its coins, and then the tank is full. */
