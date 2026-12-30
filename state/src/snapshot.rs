@@ -4102,13 +4102,17 @@ mod tests {
     /// The same, and a process has begun to download the archive and has ended.
     async fn with_a_begun_archive() -> (Bench, Peer, u64) {
         let (bench, peer, next) = in_doubt_after_a_gap().await;
-        peer.archive.trouble([Trouble::SilentAfter(1_500_000)]);
+        // What a connection has brought is written when it ends, and is noted as safe with the write after that. By then
+        // the archive must not be whole yet, or the process looks everything up before it is ended here.
+        let bit = Trouble::SilentAfter(200_000);
+        peer.archive.trouble([Trouble::SilentAfter(1_000_000), bit, bit, bit, bit]);
         let running = bench.start();
         while fetch::notes(&bench.files.dir).iter().all(|note| note.safe < 1_000_000) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         running.abort();
         let _ = running.await;
+        peer.archive.troubles.lock().unwrap().clear();
         // The task of the download ends a little later.
         tokio::time::sleep(Duration::from_millis(50)).await;
         (bench, peer, next)
