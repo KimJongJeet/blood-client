@@ -408,6 +408,33 @@ test "what the server said before it went over to a younger snapshot is asked fo
     assert l.fill.at == 103 && l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == f.has(103, who(2)) && f.has(103, who(2)) == 23 * SOL
 }
 
+test "a server that is away when a run looks for a newer snapshot does not cost it the clock" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
+    let clock = ClockSysvar { slot: 100, epoch_start_timestamp: 1_799_900_000, epoch: 0, leader_schedule_epoch: 1, unix_timestamp: 1_800_000_020 }
+    f.others.put(CLOCK, Account { owner: SYSVAR, lamports: SOL, data: encode_clock(clock), executable: false })
+    let l = fake_live()?
+    let step = sending(who(1), who(2), SOL)
+    step.accounts.push((CLOCK, false, false))
+    f.open.push(spec_t_tx_with_sig(who(1), [move step], who(99), 1))
+    f.moves(who(1), 0, SOL + 5_000)
+    f.moves(who(2), SOL, 0)
+    l.receive(f.shut())
+    for _ in 0..3 {
+        l.fill_turn()
+        l.fill.pause = 0
+        let .Some((_, ask)) = l.fill_next() else { assert false; return }
+        assert ask.keys.len() == 1 && ask.keys[0] == CLOCK
+        l.fill_back(Answer { slot: 0, keys: move ask.keys, accounts: [], number: ask.number })
+    }
+    l.fill.pause = 0
+    f.serves(mut l, false)
+    assert l.fill.phase == .Run && l.fill.at == 101
+    let .Some(now) = l.bank.store.clock_sysvar() else { assert false; return }
+    // The start of the epoch stands nowhere but in the account.
+    assert now.slot == 101 && now.epoch_start_timestamp == 1_799_900_000
+    assert l.fill.fine == 1 && l.fill.shaky + l.fill.unknown == 0 && l.bank.store.sure(who(2)) && l.bank.store.balance(who(2)) == 21 * SOL
+}
+
 test "a block that waits for its lookup table does not run on what the server knew afterwards" {
     for late in 0..3 {
         let (f, l) = begun()?

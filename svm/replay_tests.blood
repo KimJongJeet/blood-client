@@ -281,7 +281,7 @@ priv fn Live.replays(mut l: Live, world: Store, blocks: [Vec<u8>], aside: u64 = 
 }
 
 /// Lets the engine run the same blocks as the live one does that was there: each comes through the pipe when it is made.
-priv fn Live.watches(mut l: Live, world: Store, blocks: [Vec<u8>]) needs { std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
+fn Live.watches(mut l: Live, world: Store, blocks: [Vec<u8>]) needs { std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
     let side = hire_statue(STILL, world, [])?
     defer { side.dismiss() }
     let crew: Vec<Clerk> = [hire_statue(STILL, world, [])?]
@@ -294,7 +294,7 @@ priv fn Live.watches(mut l: Live, world: Store, blocks: [Vec<u8>]) needs { std.s
 }
 
 /// From when until when a coin was traded without us.
-priv fn Live.holes_of(l: Live, mint: Key) -> Vec<(u32, u32)> {
+fn Live.holes_of(l: Live, mint: Key) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
     if l.market.find(mint) is .Some(place) { for hole in l.market.coins[place].holes { out.push((hole.from, hole.to)) } }
     out
@@ -502,6 +502,25 @@ test "a replay ends before its store would have to forget anything" {
             assert why.contains("the store is full with") == (room < std.u64.MAX) && (l.bank.store.swept > 0) == forgets
             // Whatever has run by then is right.
             assert l.market.slot == l.fill.at
+        }
+    }
+}
+
+test "a replay ends when many have nothing to pay with here, for then it has left the way of the chain" {
+    let file = market_before()
+    // `who(77)` has nothing in the accounts that the replay began with.
+    let poor: Vec<Vec<u8>> = []
+    for i in 0..REPLAY_POOR { poor.push(draft(who(77), [sending(who(77), who(33), i + 1)], who(99))) }
+    let one_more: Vec<Vec<u8>> = [draft(who(77), [sending(who(77), who(33), SOL)], who(99))]
+    let nobody: Vec<Vec<u8>> = []
+    for more in [false, true] {
+        let blocks: Vec<Vec<u8>> = [filled(10_000, 9_999, []), filled(10_001, 10_000, poor), filled(10_002, 10_001, if more { one_more.clone() } else { nobody.clone() })]
+        provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+            let world = world_then()?
+            let l = woken(file)
+            let why = try { l.replays(world.store, blocks)?; "" } catch { NoReplay { why } => why, _ => ? }
+            assert l.fill.unpaid == REPLAY_POOR + if more { 1 } else { 0 }
+            assert if more { why.contains("could pay for ${REPLAY_POOR + 1} transactions") } else { why == "" }
         }
     }
 }

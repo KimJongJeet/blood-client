@@ -5,11 +5,13 @@
 /// An engine that comes back holds every coin against the chain, and writes a hole into each that somebody has traded meanwhile (`Coin.gone_until`). The
 /// first ones did not, and after some of their restarts they did not even follow the coins of before any more. Such a coin looks as if nobody had touched it
 /// for hours, and its pages say of people that they still have what they have sold long ago. LIST has a line for every hole: the coin, the second in which
-/// it begins, the one in which it ends, what the coin cost then, and how much money its pool had. The last two are 0 if nobody can say. A line that begins
-/// with `#` says nothing.
+/// it begins, the one in which it ends, what the coin cost then, and how much money its pool had. The last two are 0 if nobody can say. A line with nothing
+/// but a coin says that its wallets are not those of the chain, and nobody knows when that began. One that begins with `#` says nothing.
 ///
-/// Of a coin with a hole nobody knows any more who has some, so it is not whole. Holes that touch become one, and of too many the shortest leaves. Coins come
-/// in from the folder for it. One that the market does not have is left out, and the log says how many those are.
+/// Of all these coins nobody knows any more who has some, so they are not whole, unless somebody has held the wallets against the chain since and found them
+/// right: then `held` stands behind the hole, and only what was traded in it is not known. If another line says something else about the same coin, that
+/// counts. Holes that touch become one, and of too many the shortest leaves. Coins come in from the folder for it. One that the market does not have is left
+/// out, and the log says how many those are.
 ///
 /// MARKET is the file of an engine that has been stopped, in its place beside `market.cold`. It is only read, and so is that folder. OUT must not be there
 /// yet and has to lie beside the same folder, for it goes on naming those files. No file is written unless an engine can read it, and unless it has every
@@ -21,13 +23,14 @@ priv const HOLES_LIST_MOST: u64 = 100_000_000
 /// So many coins are named in the log, those first of which the most wallets have had some.
 priv const HOLES_NAMES: u64 = 10
 
-/// A stretch of time in which a coin was traded without us.
+/// A stretch of time in which a coin was traded without us. `None`: somebody has some of it of whom we do not know, or has none any more. `held`: its wallets
+/// are those of the chain all the same.
 @derive(Copy)
-pub struct ToldHole { mint: Key, hole: CoinHole }
+pub struct ToldHole { mint: Key, hole: Option<CoinHole>, held: bool = false }
 
-/// What has come of a list: how many holes went into how many coins, how many of those came from the disk and how many were called whole, and how many holes
-/// belong to coins that the market does not have.
-pub struct HolesTold { holes: u64 = 0, coins: Vec<Key> = [], woken: u64 = 0, whole: u64 = 0, absent: u64 = 0 }
+/// What has come of a list: how many holes went into how many coins, how many of those came from the disk and how many were called whole before and are now,
+/// and how many lines are about coins that the market does not have.
+pub struct HolesTold { holes: u64 = 0, coins: Vec<Key> = [], woken: u64 = 0, whole: u64 = 0, still: u64 = 0, absent: u64 = 0 }
 
 /// The holes in a list.
 pub fn read_holes(text: [u8]) -> Vec<ToldHole> fails { NoGraft } {
@@ -47,11 +50,13 @@ pub fn read_holes(text: [u8]) -> Vec<ToldHole> fails { NoGraft } {
 priv fn hole_told(line: [u8]) -> Option<ToldHole> {
     let words: Vec<Vec<u8>> = [[]]
     for b in line { if b == ' ' { words.push([]) } else { words[words.len() - 1].push(b) } }
-    if words.len() != 5 { return .None }
+    if words.len() == 1 { return .Some(ToldHole { mint: page_key(words[0])?, hole: .None }) }
+    let held = words.len() == 6 && words[5] == std.bytes.of_str("held")
+    if words.len() != 5 && !held { return .None }
     let (from, to) = (page_number(words[1])?, page_number(words[2])?)
     let (price, pool) = (decimal(words[3])?, decimal(words[4])?)
     if from == 0 || from >= to || to > std.u32.MAX.to_u64() { return .None }
-    .Some(ToldHole { mint: page_key(words[0])?, hole: CoinHole { from: from.to_u32(), to: to.to_u32(), price, pool } })
+    .Some(ToldHole { mint: page_key(words[0])?, hole: .Some(CoinHole { from: from.to_u32(), to: to.to_u32(), price, pool }), held })
 }
 
 priv fn decimal(text: [u8]) -> Option<f32> {
@@ -90,48 +95,51 @@ pub fn Market.tell_holes(mut m: Market, list: [ToldHole]) -> HolesTold {
             if woken { out.woken += 1 }
             if m.coins[place].whole { out.whole += 1 }
         }
-        m.coins[place].add_hole(one.hole)
-        out.holes += 1
+        let held = m.coins[place].whole && one.held
+        if one.hole is .Some(hole) { m.coins[place].add_hole(hole); out.holes += 1 }
+        m.coins[place].whole = held
     }
+    for mint in out.coins { if m.coins[m.find(mint) ?? continue].whole { out.still += 1 } }
     out
 }
 
-/// Fails unless `now` is the market `was` with holes in those coins: every coin at its place, bit for bit but for them, and behind those what has come from
-/// the disk.
-priv fn holes_check(mut was: Market, now: Market, told: [Key]) fails { NoGraft } {
+/// Fails unless `now` is the market `was` with holes in those coins, of which only those are still whole that every line of the list calls `held`: every coin
+/// at its place, bit for bit but for that, and behind those what has come from the disk.
+priv fn holes_check(mut was: Market, now: Market, told: [Key], list: [ToldHole]) fails { NoGraft } {
     if was.since != now.since || was.now != now.now || was.slot != now.slot || was.sol_at != now.sol_at || was.made != now.made || was.trades != now.trades { fail NoGraft { why: "the new market is another one" } }
     if was.makers.len() != now.makers.len() || was.venues.pools.len() != now.venues.pools.len() || was.funders.ring.len() != now.funders.ring.len() || was.cold.files.len() != now.cold.files.len() {
         fail NoGraft { why: "the new market has not everything that the old one has" }
     }
     let holed: std.SecureMap<Key, bool> = std.SecureMap.with_key(was.secret)
-    for mint in told { holed.insert(mint, true) }
+    for one in list { let held = one.held && (holed.get(one.mint) ?? true); holed.insert(one.mint, held) }
     if now.coins.len() < was.coins.len() { fail NoGraft { why: "the new market has ${now.coins.len()} coins, the old one ${was.coins.len()}" } }
     let keeps = was.keeps()
     for i in 0..was.coins.len() {
         if holed.contains(was.coins[i].mint) {
             was.coins[i].holes = now.coins[i].holes.clone()
-            was.coins[i].whole = false
+            if !(holed.get(was.coins[i].mint) ?? false) { was.coins[i].whole = false }
         }
         let (a, b): (view Coin, view Coin) = (was.coins[i], now.coins[i])
         if a.known_at != b.known_at || a.known_slot != b.known_slot || cold_bytes(a, keeps) != cold_bytes(b, keeps) { fail NoGraft { why: "${a.mint.text()} has changed" } }
     }
     for mint in told {
         let .Some(place) = now.find(mint) else { fail NoGraft { why: "${mint.text()} has left" } }
-        if now.coins[place].whole || now.coins[place].holes.len() == 0 { fail NoGraft { why: "${mint.text()} has no hole" } }
+        if now.coins[place].whole && !(holed.get(mint) ?? false) { fail NoGraft { why: "${mint.text()} is still called whole" } }
     }
 }
 
 /// What the log hears about it.
 pub fn HolesTold.report(h: HolesTold, m: Market) -> str {
-    let out = "holes: ${h.holes} went into ${h.coins.len()} coins, ${h.woken} of them from the disk. ${h.whole} of them were called whole. ${h.absent} holes belong to coins that are not here\n"
+    let out = "holes: ${h.holes} went into ${h.coins.len()} coins, ${h.woken} of them from the disk. ${h.whole} of them were called whole, and ${h.still} still are. ${h.absent} lines are about coins that are not here\n"
     let order: Vec<(u64, Key)> = Vec.with_capacity(h.coins.len())
     for mint in h.coins { if m.find(mint) is .Some(place) { order.push((m.coins[place].wallets.len(), mint)) } }
     order.sort_by(|a, b| std.Ord.cmp(b.0, a.0))
     for (wallets, mint) in order.view_of()[0..less(order.len(), HOLES_NAMES)] {
         let .Some(place) = m.find(mint) else { continue }
         let c: view Coin = m.coins[place]
-        let last = c.holes[c.holes.len() - 1]
-        out = "${out}  ${mint.text()} ${c.symbol}: $wallets wallets, ${c.holes.len()} holes, the last one from ${moment(last.from.to_u64())} to ${moment(last.to.to_u64())}\n"
+        out = "${out}  ${mint.text()} ${c.symbol}: $wallets wallets, ${c.holes.len()} holes"
+        if c.holes.len() > 0 { let last = c.holes[c.holes.len() - 1]; out = "$out, the last one from ${moment(last.from.to_u64())} to ${moment(last.to.to_u64())}" }
+        out = "$out\n"
     }
     out
 }
@@ -165,7 +173,7 @@ fn holes_files(from: str, to: str, list: str, scale: Scale) needs { std.sys.Fs, 
         let far = ColdMaps.open(from, mut m, mut notes)
         defer { far.close() }
         if notes.len() > 0 { fail NoGraft { why: notes[0].clone() } }
-        std.sys.Stdio.eprintln("holes: $from has ${m.coins.len()} coins and ${m.cold.len()} on the disk, up to slot ${m.slot} at ${moment(m.now)}. $list has ${told.len()} holes. Read after ${graft_ms(start)} ms")
+        std.sys.Stdio.eprintln("holes: $from has ${m.coins.len()} coins and ${m.cold.len()} on the disk, up to slot ${m.slot} at ${moment(m.now)}. $list has ${told.len()} lines. Read after ${graft_ms(start)} ms")
         let done = m.tell_holes(told)
         if m.cold.lost > 0 { fail NoGraft { why: "${m.cold.lost} coins in the folder cannot be read" } }
         std.sys.Stdio.eprintln(done.report(m))
@@ -174,7 +182,7 @@ fn holes_files(from: str, to: str, list: str, scale: Scale) needs { std.sys.Fs, 
     }
     let back = Market.restore_with(bytes, key, scale) ?? fail NoGraft { why: "no engine could read what has come out" }
     let before = graft_read(from, key, scale)?
-    holes_check(mut before, back, coins)?
+    holes_check(mut before, back, coins, told)?
     std.sys.Stdio.eprintln("holes: held against $from after ${graft_ms(start)} ms")
     graft_put(to, bytes, from, was)?
     std.sys.Stdio.eprintln("holes: $to has ${bytes.len()} bytes, written after ${graft_ms(start)} ms")

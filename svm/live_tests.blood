@@ -1112,6 +1112,8 @@ test "snapshot v1 remains backward compatible and v3 roundtrips coins and venues
 
     let l2 = calm_live()
     l2.market = move restored
+    // The chain has told that they stand as the file says.
+    for i in 0..l2.market.coins.len() { l2.market.coins[i].followed = true }
     for path in [
         "/market/pools/${mint1.text()}",
         "/market/pools/${mint2.text()}",
@@ -1618,6 +1620,7 @@ test "forensics snapshot v2 backward compatibility with wallets and venues, plus
     let l_v3 = calm_live()
     l_v3.bank.store = l.bank.store.clone()
     l_v3.market = move from_v3
+    for i in 0..l_v3.market.coins.len() { l_v3.market.coins[i].followed = true }
     let before_json = paged(l, "/market/forensics/${mint.text()}")
     let after_json = paged(l_v3, "/market/forensics/${mint.text()}")
     assert before_json != "none" && before_json == after_json

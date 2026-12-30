@@ -570,6 +570,9 @@ pub fn Market.lose(mut m: Market, place: u64, slot: u64, at: u64) {
 /// Whether blocks are missing since the price of a coin was last true.
 pub fn Market.is_blind(m: Market, place: u64) -> bool { !m.coins[place].followed && m.gaps > 0 && m.coins[place].known_at <= m.gap_from }
 
+/// Whether we know of every trade of a coin, and so who has some of it. Not as long as nobody has told whether it was traded while blocks were missing.
+pub fn Market.is_whole(m: Market, place: u64) -> bool { m.coins[place].whole && !m.is_blind(place) }
+
 /// Blocks are missing before the one that is being read.
 pub fn Market.lose_all(mut m: Market) {
     m.gaps += 1
@@ -618,7 +621,8 @@ pub fn Market.confirm(mut m: Market, store: Store, place: u64) -> bool {
     m.coins[place].open_slot = 0
     m.count_supply(store, place)
     let was = m.coins[place].price
-    let gone = if m.coins[place].followed { m.coins[place].restate(is); false } else { m.coins[place].come_back(is, m.now) }
+    let blind = m.is_blind(place)
+    let gone = if m.coins[place].followed { m.coins[place].restate(is); false } else { m.coins[place].come_back(is, m.now, blind) }
     // Accounts from before that price are no news.
     if !gone && was > 0.0 && m.coins[place].known_at <= m.now && !coin_same(was, m.coins[place].price) {
         m.coins[place].missed = m.coins[place].missed.saturating_add(1)
@@ -664,20 +668,21 @@ priv fn Market.redraw(mut m: Market, place: u64, was: f64) {
     add_bar(mut m.coins[place].hours, bar, m.now, 3600, m.coin_hours_max)
 }
 
-/// The coin stands like this, and from now on we follow it. Whether it was traded without us.
-priv fn Coin.come_back(mut c: Coin, is: Stand, now: u64) -> bool {
+/// The coin stands like this, and from now on we follow it. Whether it was traded without us. `blind`: `Market.is_blind`.
+priv fn Coin.come_back(mut c: Coin, is: Stand, now: u64, blind: bool) -> bool {
     let (price, inside) = (c.price, c.inside)
     c.restate(is)
     c.followed = true
     if coin_same(price, c.price) && coin_same(inside, c.inside) || c.known_at >= now { return false }
-    c.gone_until(now)
+    c.gone_until(now, blind)
     true
 }
 
 /// Remembers that the coin was traded without us from when its price was last true until now, however short that was.
-priv fn Coin.gone_until(mut c: Coin, now: u64) {
-    // After a while we do not know any more who has some of it, and how much.
-    if c.known_at + PRICE_FRESH <= now { c.whole = false }
+priv fn Coin.gone_until(mut c: Coin, now: u64, blind: bool) {
+    // Then we do not know any more who has some of it, and how much. If no block is missing, that is so only after a while: we may just have waited for
+    // the accounts of its new pool.
+    if blind || c.known_at + PRICE_FRESH <= now { c.whole = false }
     if c.holes.len() >= HOLES_MOST { let _ = taken(mut c.holes, shortest_hole(c.holes)) }
     c.holes.push(CoinHole { from: c.known_at.to_u32(), to: now.to_u32(), price: c.price.to_f32(), pool: c.inside.to_f32() })
 }
@@ -1022,11 +1027,11 @@ pub fn Market.record_venue_trade(mut m: Market, store: Store, at: u64, buy: bool
     if !price.is_finite() || price <= 0.0 || !sum.is_finite() || sum <= 0.0 { return }
     if leads && !m.coins[place].followed {
         // It comes back with this trade, not with a candle from the old price to the new one.
-        let was = m.coins[place].price
+        let (was, blind) = (m.coins[place].price, m.is_blind(place))
         m.coins[place].price = price
         if m.coins[place].curve == SYSTEM { m.coins[place].inside = inside }
         m.coins[place].followed = true
-        if !coin_same(was, price) && m.coins[place].known_at < m.now { m.coins[place].gone_until(m.now) }
+        if !coin_same(was, price) && m.coins[place].known_at < m.now { m.coins[place].gone_until(m.now, blind) }
     }
     m.trades += 1
     m.coins[place].venue_trade(
@@ -1122,10 +1127,10 @@ pub fn Market.rejoin(mut m: Market, place: u64) -> bool {
     if lead == SYSTEM || m.coins[place].followed { return own }
     let .Some(at) = m.venues.find_pool(lead) else { return own }
     if !m.venues.pools[at].followed { return own }
-    let was = m.coins[place].price
+    let (was, blind) = (m.coins[place].price, m.is_blind(place))
     m.led(place, at)
     m.coins[place].followed = true
-    if !coin_same(was, m.coins[place].price) && m.coins[place].known_at < m.now { m.coins[place].gone_until(m.now) }
+    if !coin_same(was, m.coins[place].price) && m.coins[place].known_at < m.now { m.coins[place].gone_until(m.now, blind) }
     own
 }
 

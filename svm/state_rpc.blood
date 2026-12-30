@@ -1085,7 +1085,7 @@ priv fn Market.page_rpc_asset(m: Market, store: Store, mint: Key) -> Vec<u8> {
         if c.curve != SYSTEM { curve = .Some(c.curve) }
         pool = c.pool
         bonded = c.bonded
-        whole = if c.whole { 1 } else { 0 }
+        whole = if m.is_whole(place) { 1 } else { 0 }
     }
 
     if move decoded is .Some(dm) {

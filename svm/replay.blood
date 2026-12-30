@@ -15,7 +15,7 @@
 /// The server at ACCOUNTS stands still (`Fill.frozen`). What it knows of an account is right only until the first block that writes to it, so nothing
 /// may be forgotten here and read once more: the store grows with every block, and when it is full the replay ends there. When it has caught up, the
 /// server at BLOCKS knows how all those accounts are by now. Then they are held against that, which tells how good the replay was, and what was wrong is
-/// put right.
+/// put right. Long before that it sees when it has left the chain's way: then people have nothing to pay with who have it on the chain, and it ends.
 ///
 ///   SVM_START_LIST       the addresses that have to be there before the first transaction, as for `svm live`
 ///   REPLAY_MAX_ACCOUNTS  how many accounts the store may hold
@@ -52,6 +52,9 @@ priv const REPLAY_NAMES: u64 = 40
 priv const REPLAY_WEIGH_NS: u64 = 5_000_000_000
 /// How often the log hears how far it is, in blocks.
 priv const REPLAY_TELL: u64 = 1_000
+/// If more transactions than that, of so many blocks, have nobody here who could pay for them, something before them has ended otherwise than on the
+/// chain, and from there on everything goes its own way. Of 58,000 blocks that ran right no thousand had more than 12 of them.
+priv const REPLAY_POOR: u64 = 200
 /// An hour has 17,000 blocks, and each of them names 200 accounts that none before it has named.
 priv const REPLAY_STORE_FULL: u64 = 40_000_000
 priv const REPLAY_STORE_HEAVY: u64 = 24 * 1024 * 1024 * 1024
@@ -366,7 +369,7 @@ fn Live.replay_blocks(mut l: Live, mut feed: Feed, crew: Vec<Clerk>, side: Clerk
     for _ in 0..porters.len() { at_work.push(0) }
     // The blocks that are next, until everything is ready for them.
     let line: Vec<Vec<u8>> = []
-    let (running, told, look, weigh) = (l.count.blocks > 0, l.count.blocks, 0u64, 0u64)
+    let (running, told, poor, look, weigh) = (l.count.blocks > 0, l.count.blocks, l.fill.unpaid, 0u64, 0u64)
     let (mark, mark_at, grumbled) = ((0u64, 0u64, 0u64), start, start)
     while !l.asked_to_stop(stop) {
         let idle = true
@@ -420,12 +423,16 @@ fn Live.replay_blocks(mut l: Live, mut feed: Feed, crew: Vec<Clerk>, side: Clerk
         if l.fill.begun != begun { fail NoReplay { why: "the accounts and the blocks do not fit together" } }
         if l.fill.base > 0 && l.fill.newest > l.fill.base { fail NoReplay { why: "the accounts were those of slot ${l.fill.base}, and now they are those of ${l.fill.newest}: that server has to stand still" } }
         if l.bank.store.nearly_full() || l.bank.store.swept > 0 { fail NoReplay { why: "the store is full with ${l.bank.store.len()} accounts and ${l.bank.store.weight / 1_048_576} MB of data" } }
+        if l.fill.unpaid > poor + REPLAY_POOR {
+            fail NoReplay { why: "nobody here could pay for ${l.fill.unpaid - poor} transactions of the last blocks, so something before them has ended otherwise than on the chain. The market is good only up to there: the lines above with `odd` name the first ones" }
+        }
         if now >= weigh {
             weigh = now + REPLAY_WEIGH_NS
             if memory_is_full() is .Some(why) { fail NoReplay { why } }
         }
         if l.count.blocks >= told + REPLAY_TELL {
             told = l.count.blocks
+            poor = l.fill.unpaid
             std.sys.Stdio.eprintln(l.replay_told(feed, now - start))
         }
         if running && feed.over() && line.len() + l.fill.parcels.len() == 0 { return }

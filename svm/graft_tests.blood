@@ -407,3 +407,19 @@ test "a coin that is priced in something else by now stays as it is, and one of 
     let d: view Coin = t.all.market.coins[t.all.market.find(tale_coin(2)) ?? 0]
     assert !c.whole && c.traded == d.traded && bars_differ(c.minutes, d.minutes) == ""
 }
+
+test "a hole that was told of the time before the donor stays, although the donor does not know of it" {
+    let t = tale_told(tale(), TALE_BACK)
+    let (mint, from) = (tale_coin(0), TALE_ZERO + TALE_FROM - 1)
+    let hole = CoinHole { from: from.to_u32() - 30, to: from.to_u32() - 10, price: 1.0, pool: 1.0 }
+    for told in [false, true] {
+        let m = tale_again(t.live.market)
+        let place = m.find(mint) ?? NO_PLACE
+        assert !m.coins[place].whole && m.coins[place].holes.len() == 1
+        if told { m.coins[place].add_hole(hole) }
+        let _ = m.graft(tale_again(t.donor.market), from)?
+        let c: view Coin = m.coins[m.find(mint) ?? NO_PLACE]
+        assert c.whole == !told && c.holes.len() == (if told { 1 } else { 0 })
+        if told { assert c.holes[0].from == hole.from && c.holes[0].to == hole.to }
+    }
+}

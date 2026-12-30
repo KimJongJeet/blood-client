@@ -1,0 +1,154 @@
+namespace svm
+
+// Whatever ends an engine and whatever file the next one begins with: the time that nobody has seen is written down, and no coin that was traded in it says
+// any more who has some of it.
+
+/// The coins that somebody traded while the engine was away are `who(1)` and `who(50)`; nobody touched this one.
+priv const QUIET: u64 = 60
+
+/// The market of slot 1,000 as a file, and the one that the same engine saved ten minutes later, after another trade.
+priv fn two_files() -> (Vec<u8>, Vec<u8>) {
+    let l = woken(market_before())
+    l.market.births(l.bank.store, [birth(who(60), who(61))])
+    put_curve(mut l.bank.store, who(60), 1_005_937_500_000_000, 32 * SOL, false)
+    put_curve(mut l.bank.store, who(1), 1_005_937_500_000_000, 32 * SOL, false)
+    for one in [who(60), who(1)] { let _ = l.confirm(l.market.find(one) ?? NO_PLACE) }
+    l.market.stopped = false
+    // As if it had been there all the time.
+    for i in 0..l.market.coins.len() { l.market.coins[i].whole = true; l.market.coins[i].holes = []; l.market.coins[i].followed = true }
+    let first = l.market.snapshot()
+    l.market.now += 600
+    l.market.slot += 1_500
+    l.market.hear(l.bank.store, [deal_told(who(1), who(4), true, 1_000_000_000, 33_000_000_000_000, 32 * SOL, 1_005_937_500_000_000, 0, SYSTEM, (0, 0))], [2; 64])
+    (move first, l.market.snapshot())
+}
+
+/// An engine that starts with the files at `path`, and hears from the chain how everything stands at `STILL_AT`.
+priv fn returned(path: str, world: Store) -> Live needs { std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.sys.Clock } fails { std.sys.IoError } {
+    let l = calm_live()
+    let _ = l.load_files(path)
+    assert l.market.coins.len() == 3
+    l.doubts.first = [RENT, CLOCK, BLOCKHASHES]
+    l.watches(world, [filled(10_000, 9_999, []), filled(10_001, 10_000, [])])?
+    move l
+}
+
+priv fn Live.page_of(mut l: Live, mint: Key) -> str { asked(mut l, "/market/about/${mint.text()}") }
+
+test "a kill, a broken file, a copy from before and one of an old engine all leave a hole" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let (first, second) = two_files()
+        let world = world_then()?
+        put_curve(mut world.store, who(60), 1_005_937_500_000_000, 32 * SOL, false)
+        let old = Market.restore(first, std.crypto.SipKey.from_bytes([3; 16]))
+        let .Some(market) = move old else { assert false; return }
+        let cut = second.view_of()[0..second.len() / 2].to_vec()
+        // What lies in the two places when it starts, and since when it does not know what has become of `who(1)`.
+        for (now, before, since) in [
+            // The engine was killed after it had saved the market.
+            (second.clone(), first.clone(), 1_800_000_600u64),
+            // Its file is broken: it goes on from the last one but one.
+            (move cut, first.clone(), 1_800_000_000),
+            // Somebody has brought back an old copy.
+            (first.clone(), second.clone(), 1_800_000_000),
+            // One of an engine that did not write down what it had missed.
+            (snapshot_v5(market), [], 1_800_000_000),
+        ] {
+            let path = scrap("away")
+            defer { sweep_up(path) }
+            write_out(path, now)?
+            if before.len() > 0 { write_out("$path.prev", before)? }
+            let l = returned(path, world.store)?
+            assert l.holes_of(who(1)) == [(since.to_u32(), STILL_AT.to_u32())] && l.holes_of(who(50)).len() == 1 && l.holes_of(who(60)).len() == 0
+            assert l.page_of(who(1)).contains("\"whole\":0,") && l.page_of(who(50)).contains("\"whole\":0,") && l.page_of(who(60)).contains("\"whole\":1,")
+            assert l.market.gap_from == (if now.len() == second.len() { 1_800_000_600u64 } else { 1_800_000_000 }) && l.market.gap_to == STILL_AT && l.market.gaps >= 1
+            // The next one that starts reads it out of the file.
+            let again = woken(l.market.snapshot())
+            assert again.holes_of(who(1)) == l.holes_of(who(1)) && again.page_of(who(1)).contains("\"whole\":0,") && again.market.gaps == l.market.gaps
+        }
+    }
+}
+
+test "a stop after which no block is missing leaves no hole" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let world = world_then()?
+        let l = woken(market_before())
+        l.watches(world.store, [filled(10_000, 9_999, []), filled(10_001, 10_000, []), filled(10_002, 10_001, [swapping(true, 5 * SOL, 20_000_000_000)])])?
+        let (gaps, holes, trades) = (l.market.gaps, l.holes_of(who(50)), l.market.trades)
+        // The accounts are older than the market: every block behind them runs again.
+        let next = woken(l.market.snapshot())
+        next.watches(world.store, [filled(10_000, 9_999, []), filled(10_001, 10_000, []), filled(10_002, 10_001, [swapping(true, 5 * SOL, 20_000_000_000)]), filled(10_003, 10_002, [])])?
+        assert next.market.gaps == gaps && next.holes_of(who(50)) == holes && next.market.trades == trades && next.fill.at == 10_003
+    }
+}
+
+test "as long as nobody has told whether a coin was traded in a gap, its page does not say who has some of it" {
+    let (l, mint, place) = one_coin()
+    l.market.was_slot = 1_000
+    l.market.was_at = l.market.now
+    assert l.page_of(mint).contains("\"whole\":1,") && cells(l, mint)[8] != "null"
+    let _ = l.take(empty_block_frame(1_003, 1_002, 1_800_000_002_000, who(9)))
+    assert l.market.coins[place].whole && l.page_of(mint).contains("\"whole\":0,") && cells(l, mint)[8] == "null"
+    // It stands as before: nobody has traded it.
+    put_curve(mut l.bank.store, mint, 1_005_937_500_000_000, 32 * SOL, false)
+    let _ = l.market.confirm(l.bank.store, place)
+    let same = l.market.coins[place].holes.len() == 0
+    assert if same { l.page_of(mint).contains("\"whole\":1,") } else { l.page_of(mint).contains("\"whole\":0,") }
+    // Two seconds are enough if it was traded.
+    let _ = l.take(empty_block_frame(1_010, 1_008, 1_800_000_004_000, who(11)))
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45 * SOL, false)
+    let had = l.market.coins[place].holes.len()
+    assert l.market.confirm(l.bank.store, place) && l.market.coins[place].holes.len() == had + 1 && !l.market.coins[place].whole
+    assert l.page_of(mint).contains("\"whole\":0,") && cells(l, mint)[8] == "null"
+}
+
+test "a coin on the disk that was traded while the engine was away has a hole when it comes back" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let spot = cold_spot("away")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let at = "$spot/market.bin"
+        let l = calm_live()
+        for n in 1u64..3 { let _ = cold_coin_of(mut l, n, who(2)) }
+        {
+            let files = cold_begin(spot, mut l)?
+            defer { files.close() }
+            cold_wait(mut l)
+            files.flush(mut l.market)?
+            write_out(at, l.market.snapshot())?
+        }
+        let (away, end) = (l.market.now, l.market.slot)
+        // Somebody buys the first one when nobody is there. Nobody touches the second one.
+        let (one, two) = (synth_key(1, 0xc0), synth_key(2, 0xc0))
+        let next = calm_live()
+        assert next.load_files(at) is .Some
+        let .Some(files) = next.open_cold(at) else { assert false; return }
+        defer { files.close() }
+        assert next.market.cold.len() == 2 && next.market.coins.len() == 0
+        next.market.was_at = next.market.now
+        next.market.now += 30
+        next.market.slot = end + 140
+        next.market.lose_all()
+        assert next.page_of(one).contains("\"whole\":0,") && next.page_of(two).contains("\"whole\":0,")
+        put_curve(mut next.bank.store, one, 900_000_000_000_000, 36 * SOL, false)
+        put_curve(mut next.bank.store, two, 1_036_000_000_000_000, 33 * SOL, false)
+        for mint in [one, two] { let _ = next.confirm(next.market.find(mint) ?? NO_PLACE) }
+        assert next.holes_of(one).len() == 1 && next.holes_of(one)[0].1.to_u64() == away + 30 && next.page_of(one).contains("\"whole\":0,")
+        assert next.holes_of(two).len() == 0 && next.page_of(two).contains("\"whole\":1,")
+    }
+}
+
+test "what has changed since a time of which nobody can say how the coin stood is no number" {
+    let (l, mint, place) = one_coin()
+    let then = l.market.coins[place].price
+    l.market.now += 7_200
+    let now = l.market.now
+    // The hole ended more than an hour ago, and a minute ago somebody has bought.
+    l.market.coins[place].holes = [CoinHole { from: (now - 5_000).to_u32(), to: (now - 4_000).to_u32(), price: then.to_f32(), pool: l.market.coins[place].inside.to_f32() }]
+    assert l.market.coins[place].stats(now, 3_600).change == 0.0
+    l.market.now -= 60
+    l.market.hear(l.bank.store, [deal_told(mint, who(4), true, 1_000_000_000, 15_000_000_000_000, 45 * SOL, 715_333_333_333_333, 0, SYSTEM, (0, 0))], [2; 64])
+    assert near(l.market.coins[place].stats(now, 3_600).change, (l.market.coins[place].price / then - 1.0) * 100.0)
+    l.market.coins[place].holes[0].price = 0.0
+    let told = l.market.coins[place].stats(now, 3_600)
+    assert !told.change.is_finite() && !told.pool.is_finite() && told.buys == 1
+}

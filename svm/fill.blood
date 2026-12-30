@@ -409,7 +409,8 @@ priv fn Live.once_more(mut l: Live, errand: Errand, parts: u64) {
     while from < errand.keys.len() {
         let keys = errand.keys.view_of()[from..less(from + each, errand.keys.len())].to_vec()
         last = l.fill.next
-        for one in keys { l.fill.asked.insert(one, last) }
+        // Who only looks for a newer snapshot does not read the clock. If it were marked, nobody would ever ask for it, and the run would go without one.
+        if errand.aim != .Look { for one in keys { l.fill.asked.insert(one, last) } }
         let _ = l.errand(errand.aim, move keys, 0, errand.until)
         from += each
     }
@@ -877,7 +878,8 @@ priv fn Live.go(mut l: Live) {
     l.bank.store.slot = l.fill.base
     l.bank.store.settled = l.fill.base
     l.doubts.ready = true
-    if l.fill.heard > 0 && l.fill.base > l.fill.heard && !l.market.stopped {
+    // The blocks between the last one and these accounts nobody has seen. That is so after a start as well, if the market is older than they are.
+    if l.fill.heard > 0 && l.fill.base > l.fill.heard {
         l.market.now = l.fill.base_ms / 1000
         l.market.lose_all()
     }

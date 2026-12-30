@@ -256,7 +256,14 @@ fn Coin.stats(c: Coin, now: u64, long: u64) -> PageStats {
     if i == list.len() && !missed { return out }
     let (was, holders, pool) = if i > 0 { (list[i - 1].close, list[i - 1].holders, list[i - 1].pool) } else if list.len() > 0 { (list[0].open, 0u32, 0.0f32) } else { (c.price.to_f32(), 0u32, 0.0f32) }
     // It came back after its last trade before that: then it stood as the chain said.
-    if back is .Some(hole) { if i == 0 || list[i - 1].at < hole.to - hole.to % 60 { was = hole.price; pool = hole.pool } }
+    if back is .Some(hole) {
+        if i == 0 || list[i - 1].at < hole.to - hole.to % 60 {
+            // Of some nobody can say how they stood (`svm holes`).
+            if hole.price <= 0.0 { out.change = std.f64.NAN; out.holders = std.f64.NAN; out.pool = std.f64.NAN; return out }
+            was = hole.price
+            pool = hole.pool
+        }
+    }
     out.change = page_change(was.to_f64(), c.price)
     out.holders = page_change(holders.to_f64(), c.holders.to_f64())
     // A curve reckons with more money than there is: with the same sum on top all the time, but for Mayhem. Of a coin that was still on its curve then
@@ -333,7 +340,7 @@ priv fn Market.page_old(m: Market, store: Store) -> Vec<u8> {
 /// What every page of one coin says about how much we know of it.
 fn Market.push_whole(m: Market, place: u64, mut out: std.bytes.Bytes) {
     let c: view Coin = m.coins[place]
-    out.push_str(if c.whole { ",\"whole\":1" } else { ",\"whole\":0" })
+    out.push_str(if m.is_whole(place) { ",\"whole\":1" } else { ",\"whole\":0" })
     let (at, slot) = m.true_at(place)
     out.push_str(",\"known\":")
     out.push_u64(at)
@@ -400,7 +407,7 @@ priv fn Market.push_row(m: Market, store: Store, place: u64, mut out: std.bytes.
     page_next(mut out, if old { std.f64.NAN } else { c.price })
     page_next(mut out, all.to_f64() / c.small)
     if known { page_next(mut out, m.liquid(place)) } else { out.push_str(",null") }
-    if c.whole {
+    if m.is_whole(place) {
         page_count(mut out, c.holders)
         page_next(mut out, page_share(shares.ten, all))
         page_next(mut out, page_share(shares.maker, all))

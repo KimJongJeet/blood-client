@@ -266,8 +266,13 @@ pub fn Market.restore_with(bytes: [u8], secret: std.crypto.SipKey, scale: Scale)
     }
     m.cold.files = move files
     if version >= SAVE_VERSION_V6 { load_truth(mut r, mut m)? } else {
-        for i in 0..m.coins.len() { m.coins[i].known_at = now; m.coins[i].known_slot = slot }
-        for i in 0..m.venues.pools.len() { m.venues.pools[i].known_at = now }
+        // Files from before that do not say when blocks were missing, and engines of that time have left coins behind without a word. So nothing is certain but
+        // the last trade of each coin that they have seen: if the chain says that it stands in another way, it was traded without us since then.
+        m.gaps = 1
+        m.gap_from = now
+        m.gap_to = now
+        for i in 0..m.coins.len() { m.coins[i].known_at = less(if m.coins[i].heard > 0 { m.coins[i].heard } else { m.coins[i].made }, now) }
+        for i in 0..m.venues.pools.len() { m.venues.pools[i].known_at = less(m.venues.pools[i].heard, now) }
     }
     if r.remaining() != 0 { return .None }
     m.apply_scale(scale)

@@ -16,14 +16,16 @@ priv fn list_says(text: str) -> str { try { let _ = read_holes(std.bytes.of_str(
 
 test "a list of holes says of every line that is none which one it is" {
     let mint = who(1).text()
-    let list = read_holes(std.bytes.of_str("# coin, from, to, price, pool\n$mint 1800000000 1800000060 2.5e-8 30.25\n\n$mint 1800000100 1800000200 0 0\n"))?
-    assert list.len() == 2 && list[0].mint == who(1) && list[1].mint == who(1)
-    assert list[0].hole.from == 1_800_000_000 && list[0].hole.to == 1_800_000_060 && list[0].hole.price == (0.000_000_025f64).to_f32() && list[0].hole.pool == 30.25f32
-    assert list[1].hole.price == 0.0f32 && list[1].hole.pool == 0.0f32
+    let list = read_holes(std.bytes.of_str("# coin, from, to, price, pool\n$mint 1800000000 1800000060 2.5e-8 30.25\n\n$mint 1800000100 1800000200 0 0\n${who(2).text()}\n$mint 1800000300 1800000400 0 0 held\n"))?
+    assert list.len() == 4 && list[0].mint == who(1) && list[1].mint == who(1) && list[2].mint == who(2) && list[2].hole is .None && list[3].hole is .Some
+    assert !list[0].held && !list[1].held && !list[2].held && list[3].held
+    let (.Some(one), .Some(other)) = (list[0].hole, list[1].hole) else { assert false; return }
+    assert one.from == 1_800_000_000 && one.to == 1_800_000_060 && one.price == (0.000_000_025f64).to_f32() && one.pool == 30.25f32
+    assert other.price == 0.0f32 && other.pool == 0.0f32
     assert list_says("") == "" && list_says("$mint 5 6 0 0") == ""
     for wrong in [
         "$mint 5 6 0", "$mint 5 6 0 0 0", "$mint 6 6 0 0", "$mint 7 6 0 0", "$mint 0 6 0 0", "$mint 5 4294967296 0 0", "$mint 5 6 -1 0", "$mint 5 6 nan 0", "$mint 5 6 0 inf",
-        "$mint 5 6 x 0", "$mint five 6 0 0", "nobody 5 6 0 0", "$mint  5 6 0 0", "$mint 5 6 0 0\r",
+        "$mint 5 6 x 0", "$mint five 6 0 0", "nobody 5 6 0 0", "$mint  5 6 0 0", "$mint 5 6 0 0\r", "$mint held", "$mint 5 6 0 0 hold", "$mint 5 6 0 0 held held",
     ] { assert list_says("#\n$wrong\n") == "line 2 of the list is no hole" }
 }
 
@@ -75,8 +77,8 @@ test "the command writes holes into the coins of a list, those on the disk as we
         let was: Vec<Vec<u8>> = []
         for name in names { was.push(std.sys.Fs.read("$spot/$name")?) }
         // The second coin lies on the disk, the fifth one does not, and nobody knows the ninth.
-        let (two, five, nine) = (synth_key(2, 0xc0), synth_key(5, 0xc0), synth_key(9, 0xc0))
-        write_out(list, std.bytes.of_str("${two.text()} ${start + 60} ${start + 360} 0.00000004 35\n${five.text()} ${start + 100} ${start + 200} 0 0\n${five.text()} ${start + 200} ${start + 300} 0.00000005 36.5\n${nine.text()} 5 6 0 0\n"))?
+        let (two, five, nine, three) = (synth_key(2, 0xc0), synth_key(5, 0xc0), synth_key(9, 0xc0), synth_key(3, 0xc0))
+        write_out(list, std.bytes.of_str("${two.text()} ${start + 60} ${start + 360} 0.00000004 35\n${five.text()} ${start + 100} ${start + 200} 0 0\n${five.text()} ${start + 200} ${start + 300} 0.00000005 36.5\n${nine.text()} 5 6 0 0\n${three.text()}\n"))?
         // It does nothing if something is wrong, and says what.
         write_out("$spot/bad.txt", std.bytes.of_str("${two.text()} 6 5 0 0"))?
         write_out("$spot/none.bin", std.bytes.of_str("this is no market at all, but it is long enough"))?
@@ -96,12 +98,12 @@ test "the command writes holes into the coins of a list, those on the disk as we
         defer { one.close() }
         let .Some(other) = now.open_cold(out) else { assert false; return }
         defer { other.close() }
-        assert now.market.count() == 6 && now.market.cold.len() == 2 && now.market.slot == then.market.slot && now.market.trades == then.market.trades
+        assert now.market.count() == 6 && now.market.cold.len() == 1 && now.market.slot == then.market.slot && now.market.trades == then.market.trades
         for n in 1u64..7 {
             let (.Some(i), .Some(k)) = (then.market.place_of(synth_key(n, 0xc0)), now.market.place_of(synth_key(n, 0xc0))) else { assert false; return }
             let holed = n == 2 || n == 5
-            assert then.market.coins[i].whole && then.market.coins[i].holes.len() == 0 && now.market.coins[k].whole == !holed && now.market.coins[k].holes.len() == (if holed { 1 } else { 0 })
-            then.market.coins[i].whole = !holed
+            assert then.market.coins[i].whole && then.market.coins[i].holes.len() == 0 && now.market.coins[k].whole == !(holed || n == 3) && now.market.coins[k].holes.len() == (if holed { 1 } else { 0 })
+            then.market.coins[i].whole = !(holed || n == 3)
             then.market.coins[i].holes = now.market.coins[k].holes.clone()
             assert cold_bytes(then.market.coins[i], then.market.keeps()) == cold_bytes(now.market.coins[k], now.market.keeps())
         }
@@ -118,7 +120,7 @@ test "the new market is held against the old one, and any other difference is to
     let was = l.market.snapshot()
     let key = std.crypto.SipKey.from_bytes([3; 16])
     let two = synth_key(2, 0xc0)
-    let hole = ToldHole { mint: two, hole: CoinHole { from: l.market.now.to_u32() - 100, to: l.market.now.to_u32() - 50, price: 0.0, pool: 0.0 } }
+    let hole = ToldHole { mint: two, hole: .Some(CoinHole { from: l.market.now.to_u32() - 100, to: l.market.now.to_u32() - 50, price: 0.0, pool: 0.0 }) }
     let done = l.market.tell_holes([hole])
     assert done.holes == 1 && done.coins == [two] && done.whole == 1 && done.woken == 0 && done.absent == 0
     for wrong in 0u64..7 {
@@ -127,10 +129,40 @@ test "the new market is held against the old one, and any other difference is to
         if wrong == 1 { now.coins[0].holders += 1 }
         if wrong == 2 { now.coins[2].known_at += 1 }
         if wrong == 3 { now.coins[1].wallets[0].amount += 1 }
-        if wrong == 4 { now.coins[1].holes = [] }
+        if wrong == 4 { now.coins[1].whole = true }
         if wrong == 5 { now.trades += 1 }
         if wrong == 6 { now.coins.truncate(2) }
-        let says = try { holes_check(mut before, now, done.coins)?; "" } catch { NoGraft { why } => why }
-        assert if wrong == 0 { says == "" } else if wrong == 4 { says.contains("has no hole") } else if wrong == 5 { says.contains("another one") } else if wrong == 6 { says.contains("has 2 coins") } else { says.contains("has changed") }
+        let says = try { holes_check(mut before, now, done.coins, [hole])?; "" } catch { NoGraft { why } => why }
+        assert if wrong == 0 { says == "" } else if wrong == 4 { says.contains("has changed") || says.contains("still called whole") } else if wrong == 5 { says.contains("another one") } else if wrong == 6 { says.contains("has 2 coins") } else { says.contains("has changed") }
+    }
+}
+
+/// A hole in the coin number `n` that has just ended.
+priv fn told_of(n: u64, now: u32, held: bool) -> ToldHole { ToldHole { mint: synth_key(n, 0xc0), hole: .Some(CoinHole { from: now - 100, to: now - 50, price: 0.0, pool: 0.0 }), held } }
+
+test "a coin whose wallets somebody has held against the chain keeps them, and only its trades have a gap" {
+    let l = calm_live()
+    for n in 1u64..5 { let _ = cold_coin_of(mut l, n, who(2)) }
+    let was = l.market.snapshot()
+    let key = std.crypto.SipKey.from_bytes([3; 16])
+    let now = l.market.now.to_u32()
+    // Of the second one another line says that its wallets are wrong, of the third one the line before.
+    let list = [told_of(1, now, true), told_of(2, now, true), ToldHole { mint: synth_key(2, 0xc0), hole: .None }, told_of(3, now, false), told_of(3, now, true)]
+    let done = l.market.tell_holes(list)
+    assert done.holes == 4 && done.coins.len() == 3 && done.whole == 3 && done.still == 1
+    for n in 1u64..5 {
+        let c: view Coin = l.market.coins[l.market.find(synth_key(n, 0xc0)) ?? 0]
+        assert c.whole == (n == 1 || n == 4) && c.holes.len() == (if n == 4 { 0 } else { 1 })
+    }
+    let page = asked(mut l, "/market/about/${synth_key(1, 0xc0).text()}")
+    assert page.contains("\"whole\":1,") && page.contains("\"holes\":[[")
+    for wrong in 0u64..4 {
+        let .Some(before) = Market.restore(was, key) else { assert false; return }
+        let .Some(now) = Market.restore(l.market.snapshot(), key) else { assert false; return }
+        if wrong == 1 { now.coins[0].whole = false }
+        if wrong == 2 { now.coins[1].whole = true }
+        if wrong == 3 { now.coins[2].whole = true }
+        let says = try { holes_check(mut before, now, done.coins, list)?; "" } catch { NoGraft { why } => why }
+        assert if wrong == 0 { says == "" } else { says.contains("has changed") }
     }
 }

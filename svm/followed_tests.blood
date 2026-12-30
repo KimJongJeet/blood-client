@@ -267,9 +267,11 @@ test "a file tells when each price was last true" {
     assert !c.followed && c.known_at == l.market.now && c.known_slot == 10_000 && c.holes.len() == 1 && c.holes[0].from == 1_800_000_000 && c.holes[0].to == 1_800_003_600
     assert near(c.holes[0].price.to_f64(), PRICE_NOW) && back.gaps == 1 && back.gap_from == 1_800_000_000 && back.gap_to == 1_800_003_600
     assert back.coins[second].known_at == 1_800_003_000 && back.coins[second].known_slot == 9_000
-    // An older file says nothing of it: all of it is as old as the file.
+    // An older file says nothing of it: each price is as old as the last trade of its coin, and who has some of it is open until the chain says that nobody
+    // has traded it since.
     let .Some(old) = Market.restore(snapshot_v5(l.market), secret) else { assert false; return }
-    assert old.coins[second].known_at == l.market.now && old.coins[second].known_slot == 10_000 && old.coins[place].holes.is_empty()
+    assert old.coins[place].known_at == l.market.coins[place].heard && old.coins[place].known_slot == 0 && old.coins[place].holes.is_empty()
+    assert old.coins[second].known_at == l.market.coins[second].heard && old.gap_from == l.market.now && old.is_blind(place) && !old.is_whole(place)
 }
 
 test "what a SOL cost long ago is no price" {

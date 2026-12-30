@@ -191,7 +191,7 @@ priv fn Market.join_coin(mut m: Market, place: u64, move d: Coin, from: u64, unt
 
     m.join_facts(place, d, from, until, older)
     m.join_notes(place, mut d, seats, cut, gone)
-    m.join_holes(place, d, until, far && clear, mut out)
+    m.join_holes(place, d, from, until, far && clear, mut out)
 
     // Its candles. As many more holders as there are now, there were in all of ours.
     m.count_holders(place)
@@ -323,13 +323,22 @@ priv fn Market.join_notes(mut m: Market, place: u64, mut d: Coin, seats: [u32], 
     }
 }
 
-/// The stretches without anybody: up to the cut those of the donor's, all of which are from before it began, and behind it ours. `clear`: whether we can say
-/// what every wallet has.
-priv fn Market.join_holes(mut m: Market, place: u64, d: Coin, until: u64, clear: bool, mut out: Grafted) {
+/// The stretches without anybody: up to the cut those of the donor's, all of which are from before it began in second `from`, and behind it ours. `clear`:
+/// whether we can say what every wallet has.
+priv fn Market.join_holes(mut m: Market, place: u64, d: Coin, from: u64, until: u64, clear: bool, mut out: Grafted) {
     let c: view Coin = m.coins[place]
     let holes: Vec<CoinHole> = []
     let long = false
     for hole in d.holes { if hole.to.to_u64() <= until { holes.push(hole) } }
+    // The donor has seen no block from before it began. One of ours that it does not have has been told since (`svm holes`), and nobody has filled it.
+    let told = false
+    for hole in c.holes {
+        let had = hole.to.to_u64() > from
+        for one in holes { if one.from <= hole.from && one.to >= hole.to { had = true } }
+        if had { continue }
+        holes.push(hole)
+        told = true
+    }
     // It has come to us only after that, or has come back as a new one: in between nobody was there.
     let knew = c.made > 0 && c.made <= until && c.minutes.len() == 0
     let met = c.known_at
@@ -359,7 +368,7 @@ priv fn Market.join_holes(mut m: Market, place: u64, d: Coin, until: u64, clear:
     }
     holes.sort_by(|a, b| std.Ord.cmp(a.to, b.to))
     while holes.len() > HOLES_MOST { let _ = taken(mut holes, shortest_hole(holes)) }
-    let whole = c.whole || d.whole && clear && !long
+    let whole = c.whole || d.whole && clear && !long && !told
     if whole && !c.whole { out.whole += 1 }
     m.coins[place].holes = move holes
     m.coins[place].whole = whole

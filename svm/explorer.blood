@@ -1258,7 +1258,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
             out.push_str(",\"holders\":")
             out.push_u64(c.holders)
             out.push_str(",\"whole\":")
-            out.push_u64(if c.whole { 1 } else { 0 })
+            out.push_u64(if m.is_whole(place) { 1 } else { 0 })
             out.push_str(",\"bonded\":")
             out.push_u64(c.bonded)
             out.push_str(",\"pool\":")
