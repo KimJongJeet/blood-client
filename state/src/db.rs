@@ -37,6 +37,9 @@ pub use fields::keep_fields_filled;
 #[path = "lists.rs"]
 pub mod lists;
 use lists::{Index, NewRows};
+#[path = "effects.rs"]
+pub(crate) mod effects;
+pub use effects::keep_effects_known;
 #[path = "height.rs"]
 mod height;
 pub use height::{BlockhashAge, ChainBlock, Hole, SlotState};
@@ -67,6 +70,8 @@ const CF_OWNER_BY_TOKEN: &str = "owner_by_token";
 const CF_BLOCKS: &str = "blocks";
 const CF_TXS: &str = "txs";
 const CF_ADDR_SIGS: &str = "addr_sigs";
+/// Only in the volumes of the history, see `effects.rs`.
+const CF_EFFECTS: &str = "effects";
 const CF_DIRTY_SLOTS: &str = "dirty_slots";
 const CF_META: &str = "meta";
 const CF_EPOCH_STAKES: &str = "epoch_stakes";
@@ -1167,6 +1172,12 @@ fn column_family_options(
         CF_BLOCKS => make_cf_opts(secondary_wb, false, false, false, false, DBCompressionType::Zstd),
         CF_TXS => make_cf_opts(primary_wb, true, false, false, false, DBCompressionType::Zstd),
         CF_ADDR_SIGS => make_cf_opts(secondary_wb, true, true, false, false, DBCompressionType::Zstd),
+        CF_EFFECTS => {
+            let mut opts = make_cf_opts(secondary_wb, false, false, false, false, DBCompressionType::None);
+            // Its rows are packed already.
+            opts.set_compression_type(DBCompressionType::None);
+            opts
+        }
         CF_EPOCH_STAKES | CF_PROOFS => {
             make_cf_opts(small_wb, true, false, false, false, DBCompressionType::Lz4)
         }

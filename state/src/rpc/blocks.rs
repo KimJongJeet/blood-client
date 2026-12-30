@@ -9,11 +9,12 @@ use super::refusal::{
     commitment_param, missing_slots, no_params, slot_param, word_param, Refusal,
     ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED,
 };
-use super::transactions::TxForm;
+use super::transactions::{effect_of, note_of, TxForm};
 use super::{
     encode_pubkey, ok_outcome, param_arr_get, CommitmentLevel, DispatchOutcome, RpcEngine,
     ERR_SERVER_ERROR, MAX_GET_BLOCKS_RANGE, RPC_API_VERSION,
 };
+use crate::db::effects::{Effects, TOLD_WITHIN};
 use crate::db::{ChainBlock, SlotState, StateDb};
 use crate::schedule::ScheduleManager;
 use crate::types::{decode_pubkey, decode_signature};
@@ -86,8 +87,9 @@ impl BlockForm {
         })
     }
 
-    /// The block of `slot`. Rewards are not recorded, so they are left out like in an answer without them.
-    fn answer(&self, db: &StateDb, slot: u64) -> Result<Value, Refusal> {
+    /// The block of `slot`, and what is to be said beside it. Rewards are not recorded, so they are left out like in an
+    /// answer without them.
+    fn answer(&self, db: &StateDb, slot: u64) -> Result<(Value, Map<String, Value>), Refusal> {
         let Some(chain) = db.chain_block(slot)? else {
             return Err(no_block(db, slot));
         };
@@ -103,10 +105,14 @@ impl BlockForm {
             "parentSlot": chain.parent_slot,
             "previousBlockhash": encode_pubkey(&parent.map_or(NO_BLOCKHASH, |parent| parent.blockhash)),
         });
+        let mut note = Map::new();
         match self.details.as_str() {
             "none" => {}
             "signatures" => answer["signatures"] = json!(block.signatures),
             details => {
+                let effects = db.effects(slot)?;
+                let list = effects.as_ref().map(Effects::read).transpose()?.unwrap_or_default();
+                let mut known = 0;
                 let mut transactions = Vec::with_capacity(block.signatures.len());
                 for text in &block.signatures {
                     let signature = decode_signature(text)
@@ -114,16 +120,19 @@ impl BlockForm {
                     let tx = db.get_tx(&signature)?.with_context(|| {
                         format!("transaction {text} of slot {slot} is not recorded")
                     })?;
+                    let effect = effect_of(&tx, &list);
+                    known += effect.iter().count();
                     transactions.push(if details == "accounts" {
-                        self.transactions.write_accounts(&tx, db)?
+                        self.transactions.write_accounts(&tx, effect, db)?
                     } else {
-                        self.transactions.write(&tx, db)?
+                        self.transactions.write(&tx, effect, db)?
                     });
                 }
                 answer["transactions"] = Value::Array(transactions);
+                note = note_of(effects.as_ref(), known);
             }
         }
-        Ok(answer)
+        Ok((answer, note))
     }
 }
 
@@ -138,11 +147,16 @@ pub(super) fn is_lasting(answer: &Value, slot: u64, finalized: u64) -> bool {
     let parent_unknown = answer.get("previousBlockhash").and_then(Value::as_str)
         == Some(encode_pubkey(&NO_BLOCKHASH).as_str());
     let transactions = answer.get("transactions").and_then(Value::as_array);
+    let is_whole = |meta: &Value| {
+        let has_balances = meta["preBalances"].as_array().is_some_and(|sums| !sums.is_empty());
+        !meta.is_null() && (has_balances || slot + TOLD_WITHIN <= finalized)
+    };
     slot <= finalized
         && !answer.is_null()
         && !parent_unknown
-        && !["blockHeight", "blockTime", "meta"].into_iter().any(is_open)
-        && transactions.is_none_or(|list| list.iter().all(|tx| !tx["meta"].is_null()))
+        && !["blockHeight", "blockTime"].into_iter().any(is_open)
+        && answer.get("meta").is_none_or(is_whole)
+        && transactions.is_none_or(|list| list.iter().all(|tx| is_whole(&tx["meta"])))
 }
 
 /// The blocks from `from` to `to`, at most `max` of them. What lies before the first recorded block is left out,
@@ -348,7 +362,7 @@ impl RpcEngine {
         {
             return not_available(slot).outcome(id);
         }
-        self.answer_from_db(id, move |db| form.answer(db, slot)).await
+        self.answer_from_db_with_note(id, move |db| form.answer(db, slot)).await
     }
 
     pub(super) async fn rpc_get_block_time(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -733,6 +747,24 @@ mod tests {
                 assert_eq!(cache.contains("immutable"), lasting, "GET {slot}: {cache}");
             }
         }
+    }
+
+    #[test]
+    fn a_transaction_whose_balances_may_still_come_is_not_cached_for_good() {
+        const SLOT: u64 = 487_790_446;
+        let is_lasting_at = |meta: Value, finalized: u64| {
+            let block = json!({ "blockHeight": 5, "blockTime": 6, "transactions": [{ "meta": meta }] });
+            let alone = json!({ "slot": SLOT, "blockTime": 6, "meta": meta });
+            let lasting = is_lasting(&alone, SLOT, finalized);
+            assert_eq!(is_lasting(&block, SLOT, finalized), lasting, "{meta} {finalized}");
+            lasting
+        };
+        let known = json!({ "err": null, "preBalances": [7, 1], "postBalances": [6, 1] });
+        let open = json!({ "err": null, "preBalances": [], "postBalances": [] });
+        assert!(is_lasting_at(known.clone(), SLOT) && !is_lasting_at(known, SLOT - 1));
+        assert!(!is_lasting_at(open.clone(), SLOT) && !is_lasting_at(open.clone(), SLOT + TOLD_WITHIN - 1));
+        assert!(is_lasting_at(open, SLOT + TOLD_WITHIN));
+        assert!(!is_lasting_at(Value::Null, SLOT + 9 * TOLD_WITHIN));
     }
 
     #[tokio::test]

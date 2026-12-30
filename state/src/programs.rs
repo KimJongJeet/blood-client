@@ -191,6 +191,15 @@ impl Wanted {
     }
 }
 
+/// Whether an account belongs to a token program and is a token account that is in use.
+pub(super) fn is_token_account(account: &StoredAccount) -> bool {
+    match account.owner {
+        SPL_TOKEN_PROGRAM_ID => account.data.len() == 165 && is_used_token_account(&account.data),
+        TOKEN_2022_PROGRAM_ID => is_used_token_account(&account.data),
+        _ => false,
+    }
+}
+
 /// What the token programs take for a token account: the right length or the right mark, and set up.
 fn is_used_token_account(data: &[u8]) -> bool {
     data.get(108).is_some_and(|state| *state != 0)
@@ -244,6 +253,11 @@ impl StateDb {
 impl Picture<'_> {
     pub fn db(&self) -> &StateDb {
         self.db
+    }
+
+    /// Whether all rows of its slot stood in the store already.
+    pub(super) fn is_written(&self) -> bool {
+        self.view.layer.is_none()
     }
 
     /// False as soon as a full load has replaced the rows. What was read from them can be incomplete then.
@@ -406,7 +420,25 @@ impl Picture<'_> {
         keys: &[Key],
         fits: impl Fn(&StoredAccount) -> bool + Sync,
     ) -> Result<Vec<Option<StoredAccount>>> {
-        let read = |part: &[Key]| -> Result<Vec<Option<StoredAccount>>> {
+        self.each(keys, |_, row| row.filter(|row| fits(row)))
+    }
+
+    /// What `of` makes of every account, or of its absence. `None` for one that is in doubt at the slot of the picture.
+    pub(super) fn known<T: Send>(
+        &self,
+        keys: &[Key],
+        of: impl Fn(Option<&StoredAccount>) -> T + Sync,
+    ) -> Result<Vec<Option<T>>> {
+        self.each(keys, |key, row| self.view.exact(key, row.as_ref()).then(|| of(row.as_ref())))
+    }
+
+    /// Reads many accounts side by side, and gives what `of` makes of each row.
+    fn each<T: Send>(
+        &self,
+        keys: &[Key],
+        of: impl Fn(&Key, Option<StoredAccount>) -> T + Sync,
+    ) -> Result<Vec<T>> {
+        let read = |part: &[Key]| -> Result<Vec<T>> {
             let family = self.db.cf(CF_ACCOUNTS)?;
             let options = self.options();
             let rows = self.db.db.batched_multi_get_cf_opt(&family, part, false, &options);
@@ -415,13 +447,13 @@ impl Picture<'_> {
                 .map(|(key, row)| {
                     let newer = self.view.layer.as_ref().and_then(|layer| layer.row(key));
                     let row = match (newer, row?) {
-                        (Some(newer), _) => newer,
-                        (None, None) => return Ok(None),
+                        (Some(newer), _) => Some(newer),
+                        (None, None) => None,
                         (None, Some(row)) => {
-                            bincode::deserialize(&row).context("failed to decode StoredAccount")?
+                            Some(bincode::deserialize(&row).context("failed to decode StoredAccount")?)
                         }
                     };
-                    Ok(Some(row).filter(|row| fits(row)))
+                    Ok(of(key, row))
                 })
                 .collect()
         };

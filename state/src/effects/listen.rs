@@ -1,0 +1,166 @@
+//! Asks the engine for what it saw, block after block, and has it judged as soon as a new layer is there.
+//!
+//! The engine only writes that down while somebody asks, and it keeps little more than a minute. So the blocks wait here.
+//! After a start the first question goes from the exact slot on, and the first window begins there.
+
+use super::window::{self, Report};
+use super::{frame, Watch, TOLD_WITHIN};
+use crate::db::{Picture, StateDb};
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use reqwest::{Client, StatusCode};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
+use tracing::{info, warn};
+
+/// Between two questions if there is no new block, and if there was no answer.
+const NEXT_BLOCK: Duration = Duration::from_millis(200);
+const NO_ANSWER: Duration = Duration::from_secs(2);
+/// So long the judge waits behind a layer for the last blocks up to it, and for the results that come with it.
+const PATIENCE: Duration = Duration::from_secs(30);
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+
+/// The blocks that wait, each one packed.
+pub(super) type Waiting = Mutex<BTreeMap<u64, Vec<u8>>>;
+
+/// Runs until `stop`, or not at all with `STATE_EFFECTS=0`.
+pub async fn keep_effects_known(
+    db: Arc<StateDb>,
+    node_url: String,
+    watch: Option<Arc<dyn Watch>>,
+    stop: Arc<AtomicBool>,
+) {
+    if node_url.is_empty() || std::env::var("STATE_EFFECTS").is_ok_and(|v| matches!(v.trim(), "0" | "false")) {
+        return;
+    }
+    let waiting = Arc::new(Waiting::default());
+    let judge = {
+        let (db, waiting, stop) = (Arc::clone(&db), Arc::clone(&waiting), Arc::clone(&stop));
+        let judge = move || keep_judging(&db, &waiting, watch.as_deref(), &stop);
+        std::thread::Builder::new().name("effects".to_string()).spawn(judge)
+    };
+    if let Err(err) = judge {
+        return warn!(error = %err, "nobody can judge what the transactions did");
+    }
+    keep_asking(&db, &node_url, &waiting, &stop).await;
+}
+
+pub(super) async fn keep_asking(db: &StateDb, node_url: &str, waiting: &Waiting, stop: &AtomicBool) {
+    let client = Client::builder().connect_timeout(Duration::from_secs(2)).timeout(Duration::from_secs(20)).build();
+    let client = client.unwrap_or_default();
+    let mut newest = 0;
+    while !stop.load(Ordering::Acquire) {
+        let exact = db.exact_slot();
+        if exact == 0 {
+            sleep(NO_ANSWER).await;
+            continue;
+        }
+        newest = newest.max(exact);
+        match ask(&client, node_url, newest).await {
+            Ok(Some((slot, packed))) => {
+                newest = slot;
+                let mut waiting = waiting.lock();
+                waiting.insert(slot, packed);
+                // Each of them takes about 250 KB.
+                *waiting = waiting.split_off(&slot.saturating_sub(TOLD_WITHIN));
+            }
+            Ok(None) => sleep(NEXT_BLOCK).await,
+            Err(err) => {
+                tracing::debug!(error = %format!("{err:#}"), "the engine does not tell what it saw");
+                sleep(NO_ANSWER).await;
+            }
+        }
+    }
+}
+
+/// The first block behind `slot`, or `None` if the engine has none yet.
+async fn ask(client: &Client, node_url: &str, slot: u64) -> Result<Option<(u64, Vec<u8>)>> {
+    let answer = client.get(format!("{node_url}/market/results/{slot}")).send().await?;
+    if answer.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let raw = answer.error_for_status()?.bytes().await?;
+    let (next, _) = frame::slots(&raw)?;
+    anyhow::ensure!(next > slot, "asked for the block behind {slot}, got {next}");
+    let packed = tokio::task::spawn_blocking(move || zstd::encode_all(&raw[..], 1)).await?;
+    Ok(Some((next, packed.context("failed to pack a block")?)))
+}
+
+fn keep_judging(db: &StateDb, waiting: &Waiting, watch: Option<&dyn Watch>, stop: &AtomicBool) {
+    let mut first = None;
+    while !stop.load(Ordering::Acquire) {
+        std::thread::sleep(LOOK_EVERY);
+        first = look(db, waiting, watch, stop, first);
+    }
+}
+
+/// Judges the blocks from the exact slot of `first` up to a newer one, if there is one. Gives the picture with which the
+/// next window begins.
+pub(super) fn look<'a>(
+    db: &'a StateDb,
+    waiting: &Waiting,
+    watch: Option<&dyn Watch>,
+    stop: &AtomicBool,
+    first: Option<Picture<'a>>,
+) -> Option<Picture<'a>> {
+    // Another full snapshot can have taken the place of the rows.
+    let first = first.filter(Picture::holds);
+    let Some(last) = db.settled_picture(first.as_ref().map_or(0, |first| first.slot)) else {
+        return first;
+    };
+    let Some(first) = first else {
+        take_up_to(waiting, last.slot);
+        return Some(last);
+    };
+    let began = Instant::now();
+    while began.elapsed() < PATIENCE && !stop.load(Ordering::Acquire) && !is_ready(db, waiting, last.slot) {
+        std::thread::sleep(LOOK_EVERY);
+    }
+    let began = Instant::now();
+    let frames = take_up_to(waiting, last.slot);
+    if !frames.is_empty() || watch.is_some() {
+        match window::judge(db, &first, &last, &frames, watch) {
+            Ok(report) => tell(&report, first.slot, last.slot, began.elapsed()),
+            Err(err) => warn!(
+                error = %format!("{err:#}"), after = first.slot, up_to = last.slot,
+                "what the transactions did could not be judged"
+            ),
+        }
+    }
+    Some(last)
+}
+
+/// Whether everything is there that is said about the blocks up to `slot`.
+pub(super) fn is_ready(db: &StateDb, waiting: &Waiting, slot: u64) -> bool {
+    let is_told = waiting.lock().last_key_value().is_some_and(|(newest, _)| *newest >= slot);
+    is_told && db.settled_slot().is_ok_and(|settled| settled >= slot)
+}
+
+/// The blocks up to `slot`. They wait no longer.
+fn take_up_to(waiting: &Waiting, slot: u64) -> BTreeMap<u64, Vec<u8>> {
+    let mut waiting = waiting.lock();
+    let later = waiting.split_off(&(slot + 1));
+    std::mem::replace(&mut *waiting, later)
+}
+
+fn tell(report: &Report, after: u64, up_to: u64, took: Duration) {
+    info!(
+        after,
+        up_to,
+        blocks = report.blocks,
+        told_blocks = report.told_blocks,
+        transactions = report.txs,
+        told = report.told,
+        counted = report.counted,
+        other_result = report.other_result,
+        other_sum = report.other_sum,
+        accounts = report.accounts,
+        torn = report.torn,
+        ended_otherwise = report.ended_otherwise,
+        took_ms = took.as_millis() as u64,
+        "what the transactions did is held against the chain"
+    );
+}

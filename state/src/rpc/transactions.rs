@@ -1,7 +1,9 @@
 //! How a recorded transaction is written in an answer, and `getTransaction`.
 //!
 //! The bytes of a transaction tell everything but what became of it, and what is not known of that stays open:
-//! `meta` is null until the result is known, and where balances and logs are not recorded, it says so.
+//! `meta` is null until the result is known. The balances, the logs and the calls of the programs come from our own
+//! engine, and only if they fit the chain, see `effects.rs`. Until then the lists of the balances are empty and the others
+//! null.
 //!
 //! The addresses that a transaction takes from a lookup table stand in the table, not in its bytes. If the
 //! table has been closed since, they are not known any more. Then the transaction is written as with `json`,
@@ -16,6 +18,8 @@ use super::{
     encode_pubkey, err_option_to_json, param_arr_get, parse_commitment_from_value, CommitmentLevel,
     DispatchOutcome, RpcEngine,
 };
+use super::units::Units;
+use crate::db::effects::{is_same, Call, Effect, Effects, Purse};
 use crate::db::StateDb;
 use crate::solana::{parse_transaction, parse_transaction_with_lookup, ParsedTx};
 use crate::types::{
@@ -78,8 +82,9 @@ impl TxForm {
         })
     }
 
-    /// `transaction`, `meta` and, for a client that knows versions, `version`.
-    pub(super) fn write(&self, tx: &StoredTx, db: &StateDb) -> Result<Value, Refusal> {
+    /// `transaction`, `meta` and, for a client that knows versions, `version`. `effect` is what it did, if that is
+    /// known.
+    pub(super) fn write(&self, tx: &StoredTx, effect: Option<&Effect<'_>>, db: &StateDb) -> Result<Value, Refusal> {
         let is_words = self.encoding == Encoding::JsonParsed;
         let parsed = parse(tx, db, is_words || tx.exec_verified);
         let transaction = match (self.encoding, &parsed) {
@@ -98,12 +103,22 @@ impl TxForm {
             }
             (Encoding::Base64, _) | (_, None) => in_base64(tx),
         };
-        let mut meta = meta(tx);
+        let mut meta = meta(tx, effect);
         if let Some(meta) = meta.as_object_mut() {
-            for unknown in ["innerInstructions", "logMessages"] {
-                meta.insert(unknown.to_string(), Value::Null);
-            }
             let parsed = parsed.filter(|parsed| parsed.alt_resolved);
+            let calls = effect.and_then(|effect| effect.calls.as_deref());
+            let calls = calls.map(|calls| inner_instructions(calls, parsed.as_ref().filter(|_| is_words)));
+            meta.insert("innerInstructions".to_string(), calls.transpose()?.unwrap_or(Value::Null));
+            let log = effect.and_then(|effect| effect.log.as_ref());
+            let log = log.map(|log| log.iter().map(|line| String::from_utf8_lossy(line)).collect::<Vec<_>>());
+            meta.insert("logMessages".to_string(), json!(log));
+            if let Some(effect) = effect {
+                meta.insert("computeUnitsConsumed".to_string(), json!(effect.units));
+            }
+            if let Some((program, data)) = effect.and_then(|effect| effect.returned) {
+                let returned = json!({ "programId": encode_pubkey(&program), "data": [BASE64.encode(data), "base64"] });
+                meta.insert("returnData".to_string(), returned);
+            }
             if let Some(parsed) = parsed.filter(|_| !is_words && self.max_version.is_some()) {
                 meta.insert("loadedAddresses".to_string(), loaded_addresses(&parsed));
             }
@@ -112,7 +127,12 @@ impl TxForm {
     }
 
     /// Like [`TxForm::write`], but of the transaction only the signatures and the accounts.
-    pub(super) fn write_accounts(&self, tx: &StoredTx, db: &StateDb) -> Result<Value, Refusal> {
+    pub(super) fn write_accounts(
+        &self,
+        tx: &StoredTx,
+        effect: Option<&Effect<'_>>,
+        db: &StateDb,
+    ) -> Result<Value, Refusal> {
         let transaction = parse(tx, db, true).map_or_else(
             || in_base64(tx),
             |parsed| {
@@ -126,7 +146,7 @@ impl TxForm {
                 transaction
             },
         );
-        self.whole(tx, transaction, meta(tx))
+        self.whole(tx, transaction, meta(tx, effect))
     }
 
     /// Puts the parts together, if the client can read this version at all.
@@ -179,9 +199,26 @@ fn signatures(parsed: &ParsedTx) -> Vec<String> {
     parsed.signatures.iter().map(encode_signature).collect()
 }
 
-/// What became of the transaction, null while that is not known. The balances and the logs are not recorded:
-/// null where Solana allows it, and for the lamports no numbers at all.
-fn meta(tx: &StoredTx) -> Value {
+/// What `tx` did among what the transactions of its block did. It only counts with the result that the peers have told.
+pub(super) fn effect_of<'e, 'a>(tx: &StoredTx, effects: &'e [Effect<'a>]) -> Option<&'e Effect<'a>> {
+    let at = effects.binary_search_by_key(&tx.tx_index, |effect| effect.place).ok()?;
+    Some(&effects[at]).filter(|effect| tx.exec_verified && is_same(tx.err.as_deref(), effect.err))
+}
+
+/// Says beside a result where the balances, the logs and the calls in it come from: our own engine has run so many of
+/// its `transactions`, and between two exact slots all their sums fit the chain.
+pub(super) fn note_of(effects: Option<&Effects>, transactions: usize) -> Map<String, Value> {
+    let Some(effects) = effects.filter(|_| transactions > 0) else {
+        return Map::new();
+    };
+    let (after, up_to) = effects.window;
+    let note = json!({ "transactions": transactions, "checkedBetweenSlots": [after, up_to] });
+    Map::from_iter([("engine".to_string(), note)])
+}
+
+/// What became of the transaction, null while that is not known. Without its effect the balances are open: null where
+/// Solana allows it, and for the lamports no numbers at all.
+fn meta(tx: &StoredTx, effect: Option<&Effect<'_>>) -> Value {
     if !tx.exec_verified {
         return Value::Null;
     }
@@ -195,11 +232,94 @@ fn meta(tx: &StoredTx) -> Value {
         "err": err,
         "status": status,
         "fee": tx.fee,
-        "preBalances": [],
-        "postBalances": [],
-        "preTokenBalances": null,
-        "postTokenBalances": null,
+        "preBalances": effect.map_or(&[][..], |effect| &effect.before),
+        "postBalances": effect.map_or_else(Vec::new, balances_after),
+        "preTokenBalances": effect.map(|effect| token_balances(effect, Purse::had)),
+        "postTokenBalances": effect.map(|effect| token_balances(effect, Purse::has)),
     })
+}
+
+fn balances_after(effect: &Effect<'_>) -> Vec<u64> {
+    let mut sums = effect.before.clone();
+    for (account, sum) in &effect.after {
+        sums[usize::from(*account)] = *sum;
+    }
+    sums
+}
+
+/// The token accounts that there are at one end of the transaction. Solana writes these amounts with the decimals alone,
+/// whatever else a mint says about them, and none of a part as null.
+fn token_balances(effect: &Effect<'_>, amount: fn(&Purse) -> Option<u64>) -> Vec<Value> {
+    let balance = |purse: &Purse| {
+        let mut amount = Units::plain(purse.decimals).json(amount(purse)?);
+        if amount["uiAmount"].as_f64().is_some_and(|number| number <= f64::EPSILON) {
+            amount["uiAmount"] = Value::Null;
+        }
+        Some(json!({
+            "accountIndex": purse.account,
+            "mint": encode_pubkey(&purse.mint),
+            "owner": encode_pubkey(&purse.owner),
+            "programId": encode_pubkey(&purse.program()),
+            "uiTokenAmount": amount,
+        }))
+    };
+    effect.purses.iter().filter_map(balance).collect()
+}
+
+/// The instructions that programs have called, for every instruction of the transaction that has led to some. In words
+/// with the accounts of `parsed`.
+fn inner_instructions(calls: &[Call<'_>], parsed: Option<&ParsedTx>) -> Result<Value, Refusal> {
+    let names = parsed.map(|parsed| parsed.all_keys.iter().map(encode_pubkey).collect::<Vec<_>>());
+    let mut out = Vec::new();
+    for calls in calls.chunk_by(|one, next| one.outer == next.outer) {
+        let instructions = calls.iter().map(|call| {
+            let height = u32::from(call.height);
+            match parsed.zip(names.as_deref()) {
+                Some((parsed, names)) => {
+                    instruction_in_words(parsed, names, call.program, call.accounts, call.data, height)
+                }
+                None => Ok(instruction(call.program, call.accounts, call.data, height)),
+            }
+        });
+        let instructions = instructions.collect::<Result<Vec<_>, Refusal>>()?;
+        out.push(json!({ "index": calls[0].outer, "instructions": instructions }));
+    }
+    Ok(Value::Array(out))
+}
+
+fn instruction(program: u8, accounts: &[u8], data: &[u8], height: u32) -> Value {
+    json!({
+        "programIdIndex": program,
+        "accounts": accounts,
+        "data": bs58::encode(data).into_string(),
+        "stackHeight": height,
+    })
+}
+
+/// An instruction with addresses instead of indexes, and in words if its program is known. `names` are the addresses of
+/// all accounts.
+fn instruction_in_words(
+    parsed: &ParsedTx,
+    names: &[String],
+    program: u8,
+    accounts: &[u8],
+    data: &[u8],
+    height: u32,
+) -> Result<Value, Refusal> {
+    let named = |index: &u8| names.get(usize::from(*index)).cloned();
+    let accounts: Option<Vec<String>> = accounts.iter().map(named).collect();
+    let (program, accounts) = parsed
+        .all_keys
+        .get(usize::from(program))
+        .zip(accounts)
+        .context("an instruction names an account that the transaction does not have")?;
+    let mut out = in_words(program, &accounts, data).unwrap_or_else(|| {
+        let data = bs58::encode(data).into_string();
+        Map::from_iter([("accounts".to_string(), json!(accounts)), ("data".to_string(), json!(data))])
+    });
+    out.insert("programId".to_string(), json!(encode_pubkey(program)));
+    out.insert("stackHeight".to_string(), json!(height));
+    Ok(Value::Object(out))
 }
 
 /// How many signers there are, how many of them are read only, and how many of the other accounts.
@@ -216,14 +336,8 @@ fn header(raw: &[u8], parsed: &ParsedTx) -> Option<[u8; 3]> {
 fn message(tx: &StoredTx, parsed: &ParsedTx) -> Result<Value, Refusal> {
     let [signers, readonly_signed, readonly_unsigned] =
         header(&tx.raw, parsed).context("a transaction without a header")?;
-    let instructions = parsed.instructions.iter().map(|ix| {
-        json!({
-            "programIdIndex": ix.program_id_index,
-            "accounts": ix.accounts,
-            "data": bs58::encode(&ix.data).into_string(),
-            "stackHeight": TOP_LEVEL,
-        })
-    });
+    let instructions =
+        parsed.instructions.iter().map(|ix| instruction(ix.program_id_index, &ix.accounts, &ix.data, TOP_LEVEL));
     let own_keys = &parsed.all_keys[..parsed.static_key_count];
     let mut message = json!({
         "header": {
@@ -241,26 +355,11 @@ fn message(tx: &StoredTx, parsed: &ParsedTx) -> Result<Value, Refusal> {
 
 /// The message with addresses instead of indexes, and with known instructions in words.
 fn message_in_words(tx: &StoredTx, parsed: &ParsedTx) -> Result<Value, Refusal> {
-    let keys: Vec<String> = parsed.all_keys.iter().map(encode_pubkey).collect();
-    let mut instructions = Vec::with_capacity(parsed.instructions.len());
-    for ix in &parsed.instructions {
-        let named = |index: &u8| keys.get(usize::from(*index)).cloned();
-        let program = parsed.all_keys.get(usize::from(ix.program_id_index));
-        let accounts: Option<Vec<String>> = ix.accounts.iter().map(named).collect();
-        let (program, accounts) = program
-            .zip(accounts)
-            .context("an instruction names an account that the transaction does not have")?;
-        let mut out = in_words(program, &accounts, &ix.data).unwrap_or_else(|| {
-            let data = bs58::encode(&ix.data).into_string();
-            Map::from_iter([
-                ("accounts".to_string(), json!(accounts)),
-                ("data".to_string(), json!(data)),
-            ])
-        });
-        out.insert("programId".to_string(), json!(encode_pubkey(program)));
-        out.insert("stackHeight".to_string(), json!(TOP_LEVEL));
-        instructions.push(Value::Object(out));
-    }
+    let names: Vec<String> = parsed.all_keys.iter().map(encode_pubkey).collect();
+    let instructions = parsed.instructions.iter().map(|ix| {
+        instruction_in_words(parsed, &names, ix.program_id_index, &ix.accounts, &ix.data, TOP_LEVEL)
+    });
+    let instructions = instructions.collect::<Result<Vec<_>, Refusal>>()?;
     let mut message = json!({
         "accountKeys": accounts(parsed),
         "recentBlockhash": encode_pubkey(&parsed.recent_blockhash),
@@ -370,18 +469,21 @@ impl RpcEngine {
             CommitmentLevel::Finalized => self.chain_slot(commitment).await,
             _ => u64::MAX,
         };
-        self.answer_from_db(id, move |db| {
+        self.answer_from_db_with_note(id, move |db| {
             let Some(tx) = db.get_tx(&signature)?.filter(|tx| tx.slot <= newest) else {
-                return Ok(Value::Null);
+                return Ok((Value::Null, Map::new()));
             };
             // The chain has gone on without the block of this transaction.
             if db.chain_block(tx.slot)?.is_none() {
-                return Ok(Value::Null);
+                return Ok((Value::Null, Map::new()));
             }
-            let mut answer = form.write(&tx, db)?;
+            let effects = if tx.exec_verified { db.effects(tx.slot)? } else { None };
+            let list = effects.as_ref().map(Effects::read).transpose()?.unwrap_or_default();
+            let effect = effect_of(&tx, &list);
+            let mut answer = form.write(&tx, effect, db)?;
             answer["slot"] = json!(tx.slot);
             answer["blockTime"] = json!((tx.block_time > 0).then_some(tx.block_time));
-            Ok(answer)
+            Ok((answer, note_of(effects.as_ref(), effect.iter().count())))
         })
         .await
     }
@@ -391,6 +493,7 @@ impl RpcEngine {
 mod tests {
     use super::super::chain::tests::{build_engine, call, hash};
     use super::*;
+    use crate::db::effects::tests::{effect, purse, put_effects};
     use crate::types::{decode_base58_32, StoredAccount, StoredBlock, ALT_PROGRAM_ID};
     use crate::types::{SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID};
 
@@ -868,6 +971,159 @@ mod tests {
         }
         assert_eq!(txs[1]["transaction"]["accountKeys"].as_array().unwrap().len(), 8);
         assert_eq!(txs[1]["version"], 0);
+    }
+
+    #[tokio::test]
+    async fn what_a_transaction_did_is_told_as_soon_as_it_fits_the_chain() {
+        let (engine, db, _dir) = build_engine(String::new());
+        put_tables(&db);
+        let signatures = record(&db);
+        let ended = |n: usize, err: Option<&str>| {
+            let signature = decode_signature(&signatures[n]).unwrap();
+            db.update_tx_verified_status(&signature, err.map(String::from)).unwrap();
+        };
+        (0..3).for_each(|n| ended(n, None));
+
+        // It opens a token account: the payer pays the rent, and the associated token program calls two others.
+        let owner = decode_base58_32("4pnsF5dV7oTFUcN6maaD3zDWEMexcBPLB7WUMD9sEq9C");
+        let open = [&[0; 4][..], &2_074_080u64.to_le_bytes(), &170u64.to_le_bytes(), &TOKEN_2022_PROGRAM_ID].concat();
+        let set_up = [&[18][..], &owner].concat();
+        let mut opens = effect(&[9_000_000, 0, 1, 4, 5, 1, 1, 1_461_600], &[(0, 6_920_920), (1, 2_074_080)]);
+        (opens.place, opens.units) = (1, 21_007);
+        opens.purses = vec![purse(1, USDT, owner, [None, Some(0)]), purse(3, USDT, SYSTEM_PROGRAM_ID, [Some(1_500_000), None])];
+        opens.calls = Some(vec![
+            Call { outer: 1, height: 2, program: 5, accounts: &[0, 1], data: &open },
+            Call { outer: 1, height: 3, program: 6, accounts: &[1, 7], data: &set_up },
+            Call { outer: 2, height: 2, program: 2, accounts: &[4], data: &[1, 2] },
+        ]);
+        opens.returned = Some((TOKEN_2022_PROGRAM_ID, &[170, 0]));
+        opens.log = Some(vec![b"Program log: Create", b"Program log: \xFF"]);
+        // The engine says of the last one that it has failed, and that is not what the peers tell.
+        let mut fails = effect(&[1; 5], &[]);
+        (fails.place, fails.err) = (2, Some("\"AccountNotFound\""));
+        let pays = effect(&[70_000; 12], &[(0, 65_000)]);
+        put_effects(&db, SLOT, &[pays, opens, fails], &[false, true, true]);
+
+        let ask = |n: usize, encoding: &str| call(&engine, "getTransaction", json!([signatures[n], with(encoding)]));
+        let answer = ask(1, "json").await;
+        let amount = |amount: &str, number: Value, text: &str| {
+            json!({ "amount": amount, "decimals": 6, "uiAmount": number, "uiAmountString": text })
+        };
+        let mut known = json!({
+            "err": null,
+            "status": { "Ok": null },
+            "fee": 5_000,
+            "preBalances": [9_000_000, 0, 1, 4, 5, 1, 1, 1_461_600],
+            "postBalances": [6_920_920, 2_074_080, 1, 4, 5, 1, 1, 1_461_600],
+            "preTokenBalances": [{
+                "accountIndex": 3,
+                "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+                "owner": "11111111111111111111111111111111",
+                "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                "uiTokenAmount": amount("1500000", json!(1.5), "1.5"),
+            }],
+            "postTokenBalances": [{
+                "accountIndex": 1,
+                "mint": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+                "owner": "4pnsF5dV7oTFUcN6maaD3zDWEMexcBPLB7WUMD9sEq9C",
+                "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                "uiTokenAmount": amount("0", Value::Null, "0"),
+            }],
+            "innerInstructions": [
+                {
+                    "index": 1,
+                    "instructions": [
+                        {
+                            "programIdIndex": 5,
+                            "accounts": [0, 1],
+                            "data": bs58::encode(&open).into_string(),
+                            "stackHeight": 2,
+                        },
+                        {
+                            "programIdIndex": 6,
+                            "accounts": [1, 7],
+                            "data": bs58::encode(&set_up).into_string(),
+                            "stackHeight": 3,
+                        },
+                    ],
+                },
+                {
+                    "index": 2,
+                    "instructions": [{ "programIdIndex": 2, "accounts": [4], "data": "5T", "stackHeight": 2 }],
+                },
+            ],
+            "logMessages": ["Program log: Create", "Program log: \u{FFFD}"],
+            "computeUnitsConsumed": 21_007,
+            "returnData": { "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", "data": ["qgA=", "base64"] },
+            "loadedAddresses": {
+                "writable": [],
+                "readonly": [
+                    "11111111111111111111111111111111",
+                    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+                ],
+            },
+        });
+        assert_eq!(answer["result"]["meta"], known);
+        let note = |transactions: u64| {
+            json!({ "engine": { "transactions": transactions, "checkedBetweenSlots": [SLOT - 1, SLOT] } })
+        };
+        assert_eq!(answer["blood"], note(1));
+
+        // In words, the calls of the programs are written like the instructions of the transaction itself.
+        let answer = ask(1, "jsonParsed").await;
+        let calls = &answer["result"]["meta"]["innerInstructions"];
+        assert_eq!(
+            calls[0]["instructions"][0],
+            json!({
+                "program": "system",
+                "programId": "11111111111111111111111111111111",
+                "parsed": {
+                    "type": "createAccount",
+                    "info": {
+                        "source": "A2Az9K1QzuHDZd6MCSKQpiJ19btKuPQDJyC7bqUFpfgC",
+                        "newAccount": "7kQ9URtQN2drFXfadKGerztnE5mEHZbWc7Rs3wknBqri",
+                        "lamports": 2_074_080,
+                        "space": 170,
+                        "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                    },
+                },
+                "stackHeight": 2,
+            })
+        );
+        assert_eq!(calls[0]["instructions"][1]["parsed"]["type"], "initializeAccount3");
+        assert_eq!((&calls[1]["index"], &calls[1]["instructions"][0]["data"]), (&json!(2), &json!("5T")));
+
+        // What does not fit is not told, and neither is what says something else than the peers.
+        for n in [0, 2] {
+            let answer = ask(n, "json").await;
+            let meta = &answer["result"]["meta"];
+            assert_eq!((&meta["err"], &meta["preBalances"], &meta["postBalances"]), (&Value::Null, &json!([]), &json!([])));
+            for unknown in ["preTokenBalances", "postTokenBalances", "innerInstructions", "logMessages"] {
+                assert_eq!(meta.get(unknown), Some(&Value::Null), "{unknown}");
+            }
+            assert_eq!((meta.get("computeUnitsConsumed"), answer.get("blood")), (None, None));
+        }
+
+        // The block says the same of all of them, and its list of accounts has the balances alone.
+        let block = |details: &str| {
+            let config = json!({ "transactionDetails": details, "maxSupportedTransactionVersion": 1 });
+            call(&engine, "getBlock", json!([SLOT, config]))
+        };
+        let full = block("full").await;
+        assert_eq!((&full["result"]["transactions"][1]["meta"], &full["blood"]), (&known, &note(1)));
+        assert_eq!(full["result"]["transactions"][0]["meta"]["preBalances"], json!([]));
+        let accounts = block("accounts").await;
+        for left_out in ["innerInstructions", "logMessages", "loadedAddresses", "computeUnitsConsumed", "returnData"] {
+            known.as_object_mut().unwrap().remove(left_out);
+        }
+        assert_eq!((&accounts["result"]["transactions"][1]["meta"], &accounts["blood"]), (&known, &note(1)));
+        assert_eq!(block("signatures").await.get("blood"), None);
+
+        // As soon as the peers say something else, it counts no more.
+        ended(1, Some("\"AccountNotFound\""));
+        let meta = &ask(1, "json").await["result"]["meta"];
+        assert_eq!((&meta["err"], &meta["preBalances"]), (&json!("AccountNotFound"), &json!([])));
     }
 
     #[tokio::test]

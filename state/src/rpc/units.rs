@@ -108,7 +108,7 @@ fn interest(config: &[u8], now: i64) -> Option<f64> {
     Some(grown(rate(40)?, began, updated)? * grown(rate(50)?, updated, now)?)
 }
 
-fn decimals_of(mint: &StoredAccount) -> Option<u8> {
+pub(crate) fn decimals_of(mint: &StoredAccount) -> Option<u8> {
     let parsed = parse_spl_mint_account(&mint.owner, &mint.data)?;
     (mint.lamports > 0 && parsed.is_initialized).then_some(parsed.decimals)
 }

@@ -403,6 +403,14 @@ async fn async_main() -> Result<()> {
         Arc::clone(&shutdown_flag),
     ));
 
+    // Asks the engine what the transactions did, and holds it against the chain.
+    let effects_handle = tokio::spawn(db::keep_effects_known(
+        Arc::clone(&db),
+        node_url.clone(),
+        None,
+        Arc::clone(&shutdown_flag),
+    ));
+
     // The oldest transactions make room for new ones when the disk gets full.
     let history_handle = tokio::spawn(db::keep_disk_free(Arc::clone(&db), Arc::clone(&shutdown_flag)));
     let fields_handle = tokio::spawn(db::keep_fields_filled(Arc::clone(&db), Arc::clone(&shutdown_flag)));
@@ -585,6 +593,7 @@ async fn async_main() -> Result<()> {
     spec_handle.abort();
     height_handle.abort();
     results_handle.abort();
+    effects_handle.abort();
     history_handle.abort();
     fields_handle.abort();
     if let Some(heal_handle) = heal_handle {

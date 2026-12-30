@@ -8,13 +8,16 @@
 //! there is always as much history as the machine can hold. The first slot of what is left is
 //! [`StateDb::first_recorded_slot`] from then on, for everybody who asks.
 //!
+//! What the transactions did stands in a third family of each volume, see `effects.rs`. It takes much room as well, and
+//! the transactions are worth more. So it goes first, except for that of the last day.
+//!
 //! The first volume is the pair of families that every store has, with everything from before there were volumes.
 //!
 //! In a list, nearly every row is short. Its key names the address, the slot and the place in the block, so it is enough
 //! to say which signature of the block it is. The signature itself is read from the block.
 
 use super::fastload::CfOptions;
-use super::{addr_sig_key, next_prefix_32, StateDb, CF_ADDR_SIGS, CF_BLOCKS, CF_META, CF_TXS};
+use super::{addr_sig_key, next_prefix_32, StateDb, CF_ADDR_SIGS, CF_BLOCKS, CF_EFFECTS, CF_META, CF_TXS};
 use crate::types::{decode_addr_sig_entry, decode_signature, AddrSigEntry, StoredBlock, StoredTx};
 use anyhow::{anyhow, bail, Context, Result};
 use arc_swap::ArcSwap;
@@ -34,6 +37,9 @@ const META_VOLUMES: &[u8] = b"history_volumes";
 
 /// So many slots are in one volume, about three hours. That is also how much goes at a time.
 const VOLUME_SLOTS: u64 = 50_000;
+
+/// So many of the newest volumes, about a day, keep what their transactions did until they go themselves.
+const WHOLE_VOLUMES: usize = 8;
 
 /// So much of the disk stays free if `HISTORY_FREE_GB` says nothing else.
 const FREE_GB: u64 = 200;
@@ -76,6 +82,15 @@ impl Volume {
     pub(super) fn lists(&self) -> String {
         self.family(CF_ADDR_SIGS)
     }
+
+    /// What its transactions did. A store of an older version has none, and that version deletes it again.
+    pub(super) fn effects(&self) -> String {
+        format!("{CF_EFFECTS}@{}", self.from)
+    }
+
+    fn all(&self) -> [String; 3] {
+        [self.txs(), self.lists(), self.effects()]
+    }
 }
 
 /// Whether a family belongs to a volume after the first one.
@@ -88,6 +103,14 @@ pub(super) struct History {
     volumes: ArcSwap<Vec<Volume>>,
     volume_slots: AtomicU64,
     options: CfOptions,
+}
+
+/// What had to make room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// What the transactions did of the volume that begins with this slot.
+    Effects(u64),
+    Volume(Gone),
 }
 
 /// What went with a volume.
@@ -115,8 +138,13 @@ impl History {
         if let Some(missing) = named.iter().find(|name| db.cf_handle(name).is_none()) {
             bail!("missing column family: {missing}");
         }
-        for name in families.iter().filter(|name| is_of_volume(name) && !named.contains(name)) {
+        let effects: Vec<String> = volumes.iter().map(Volume::effects).collect();
+        let is_known = |name: &String| named.contains(name) || effects.contains(name);
+        for name in families.iter().filter(|name| is_of_volume(name) && !is_known(name)) {
             db.drop_cf(name)?;
+        }
+        for name in effects.iter().filter(|name| db.cf_handle(name).is_none()) {
+            db.create_cf(name, &options.of(name))?;
         }
         let history = Self {
             volumes: ArcSwap::from_pointee(volumes),
@@ -148,8 +176,7 @@ impl History {
 
     /// The families of all volumes.
     pub(super) fn families(&self) -> Vec<String> {
-        let volumes = self.volumes.load();
-        volumes.iter().flat_map(|volume| [volume.txs(), volume.lists()]).collect()
+        self.volumes.load().iter().flat_map(Volume::all).collect()
     }
 
     #[cfg(test)]
@@ -223,7 +250,7 @@ impl StateDb {
                 from: slot,
                 before: counts.map(|count| count.load(Ordering::Relaxed)),
             };
-            for name in [volume.txs(), volume.lists()] {
+            for name in volume.all() {
                 // It is there already if the disk did not take the block that it was made for.
                 if self.db.cf_handle(&name).is_none() {
                     self.db.create_cf(&name, &self.history.options.of(&name))?;
@@ -234,6 +261,11 @@ impl StateDb {
         }
         let volume = volumes.iter().rev().find(|volume| volume.from <= slot).cloned();
         Ok(volume.map(|volume| Shelf { volume, volumes, is_new: false }))
+    }
+
+    /// The volume of the block of `slot`, if it is still there.
+    pub(super) fn volume_of(&self, slot: u64) -> Option<Volume> {
+        self.history.volumes.load().iter().rev().find(|volume| volume.from <= slot).cloned()
     }
 
     /// The families of the transactions and of the lists.
@@ -491,6 +523,10 @@ impl StateDb {
             (oldest, Gone { first, blocks: before[0], txs: before[1] })
         };
         // Their files are deleted here, which takes seconds. New blocks do not wait for that.
+        // What the transactions did can be gone already.
+        if self.db.cf_handle(&oldest.effects()).is_some() {
+            self.db.drop_cf(&oldest.effects())?;
+        }
         if oldest.from == 0 {
             self.history.empty_first_families(&self.db)?;
         } else {
@@ -502,13 +538,28 @@ impl StateDb {
         Ok(Some(gone))
     }
 
+    /// Deletes what the transactions did of the oldest volume that still has that, and gives its first slot. `None` if
+    /// only the newest volumes have it.
+    fn drop_oldest_effects(&self) -> Result<Option<u64>> {
+        let volumes = self.history.volumes.load_full();
+        for volume in &volumes[..volumes.len().saturating_sub(WHOLE_VOLUMES)] {
+            let name = volume.effects();
+            let has_rows = self
+                .db
+                .cf_handle(&name)
+                .is_some_and(|cf| self.db.iterator_cf(&cf, IteratorMode::Start).next().is_some());
+            if has_rows {
+                self.db.drop_cf(&name)?;
+                return Ok(Some(volume.from));
+            }
+        }
+        Ok(None)
+    }
+
     /// Bytes of the files of the oldest volume, and how many of them become free with it: a copy of the store that is
     /// made of hard links keeps the files.
     fn oldest_volume_bytes(&self) -> Result<(u64, u64)> {
-        let names = {
-            let volumes = self.history.volumes.load();
-            [volumes[0].txs(), volumes[0].lists()]
-        };
+        let names = self.history.volumes.load()[0].all();
         let (mut all, mut free) = (0, 0);
         for file in self.db.live_files()? {
             if names.contains(&file.column_family_name) {
@@ -521,11 +572,14 @@ impl StateDb {
         Ok((all, free))
     }
 
-    /// Deletes the oldest volume if less than `wanted` bytes are free. An error says why it is still there.
-    fn make_room(&self, wanted: u64) -> Result<Option<Gone>> {
+    /// Deletes the oldest of the history if less than `wanted` bytes are free. An error says why it is still there.
+    fn make_room(&self, wanted: u64) -> Result<Option<Made>> {
         let Some(free) = free_bytes(&self.path).filter(|free| *free < wanted) else {
             return Ok(None);
         };
+        if let Some(from) = self.drop_oldest_effects()? {
+            return Ok(Some(Made::Effects(from)));
+        }
         let gb = |bytes: u64| bytes / 1_000_000_000;
         let (all, with_it) = self.oldest_volume_bytes()?;
         if with_it < all / 2 {
@@ -535,7 +589,7 @@ impl StateDb {
             );
         }
         match self.drop_oldest_volume()? {
-            Some(gone) => Ok(Some(gone)),
+            Some(gone) => Ok(Some(Made::Volume(gone))),
             None => bail!("{} GB are free, and the history is as short as it can be", gb(free)),
         }
     }
@@ -559,7 +613,11 @@ pub async fn keep_disk_free(db: Arc<StateDb>, shutdown: Arc<AtomicBool>) {
         let made = tokio::task::spawn_blocking(move || db.make_room(wanted.saturating_mul(1_000_000_000))).await;
         match made.unwrap_or_else(|err| Err(err.into())) {
             Ok(None) => continue,
-            Ok(Some(gone)) => info!(
+            Ok(Some(Made::Effects(from))) => info!(
+                from,
+                "what the transactions of a volume did is gone, because the disk is short of room"
+            ),
+            Ok(Some(Made::Volume(gone))) => info!(
                 first = gone.first,
                 blocks = gone.blocks,
                 transactions = gone.txs,

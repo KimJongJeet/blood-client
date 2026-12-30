@@ -1,3 +1,4 @@
+use super::super::effects::tests::{effect, put_effects};
 use super::super::{SlotState, ALL_CFS};
 use super::*;
 use crate::types::{encode_pubkey, encode_signature};
@@ -249,6 +250,42 @@ fn a_long_list_is_read_by_several_threads_in_its_order() {
     assert_eq!(list(&db, &A, 333, Some((1_390, 0)), None), both(1_001..=1_389)[..333]);
 }
 
+#[test]
+fn what_the_transactions_did_goes_before_any_of_them() {
+    // Ten volumes.
+    let (dir, db) = store(101..=195);
+    (101..=195).for_each(|slot| put_effects(&db, slot, &[effect(&[slot], &[])], &[true]));
+    let check = |db: &StateDb, first: u64, told: u64| {
+        let is_told = |slot: &u64| {
+            let effects = db.effects(*slot).unwrap();
+            effects.is_some_and(|effects| effects.read().unwrap()[0].before == [*slot])
+        };
+        assert_eq!((101..=195).filter(is_told).collect::<Vec<_>>(), (told..=195).collect::<Vec<_>>());
+        assert_eq!(list(db, &A, 1_000, None, None), both(first..=195));
+    };
+    check(&db, 101, 101);
+    db.flush_memtables().unwrap();
+    assert_eq!(db.drop_oldest_effects().unwrap(), Some(0));
+    check(&db, 101, 111);
+    drop(db);
+
+    let db = open(&dir);
+    check(&db, 101, 111);
+    assert_eq!(db.drop_oldest_effects().unwrap(), Some(111));
+    // That of the last eight volumes stays.
+    assert_eq!(db.drop_oldest_effects().unwrap(), None);
+    check(&db, 101, 121);
+    for first in [111, 121, 131] {
+        assert_eq!(db.drop_oldest_volume().unwrap().unwrap().first, first);
+    }
+    check(&db, 131, 131);
+    assert!(["effects@0", "effects@111", "effects@121"].iter().all(|name| db.db.cf_handle(name).is_none()));
+    // A block that comes again, and one that comes late.
+    put_effects(&db, 140, &[effect(&[140], &[])], &[true]);
+    drop(db);
+    check(&open(&dir), 131, 131);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn room_is_made_only_if_the_disk_gets_it() {
@@ -268,8 +305,10 @@ fn room_is_made_only_if_the_disk_gets_it() {
     assert_eq!(volumes(&db), [0, 111, 121, 131]);
 
     std::fs::remove_dir_all(copy).unwrap();
-    assert_eq!(db.make_room(u64::MAX).unwrap().map(|gone| gone.first), Some(111));
-    assert_eq!(db.make_room(u64::MAX).unwrap().map(|gone| gone.first), Some(121));
+    for first in [111, 121] {
+        let made = db.make_room(u64::MAX).unwrap();
+        assert!(matches!(made, Some(Made::Volume(gone)) if gone.first == first), "{made:?}");
+    }
     let err = db.make_room(u64::MAX).unwrap_err().to_string();
     assert!(err.contains("as short as it can be"), "{err}");
 }

@@ -4608,6 +4608,7 @@ async fn handle_jito_inflight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::effects::tests as effects;
     use crate::ws::tests::RawWsClient;
     use crate::rpc::exact::tests::{block, complete_snapshot, snapshot};
     use crate::jito::{JitoConfig, JITO_BUNDLE_ID_HEADER};
@@ -5934,6 +5935,8 @@ mod tests {
         db.put_block_and_txs(&parent, &[]).unwrap();
         db.note_bank_anchor(700_000_099, 650_000_099, 5_000_000).unwrap();
         state.rpc.set_votor_finalized_slot(700_000_100);
+        // And what the transaction did is known.
+        effects::put_effects(&db, 700_000_100, &[effects::effect(&[5_000], &[(0, 0)])], &[true]);
 
         // 1. GET /v1/slot -> Cache-Control: no-store + CORS + Vary: Accept-Encoding
         let r_slot = client.get(format!("{base}/v1/slot")).send().await.unwrap();
