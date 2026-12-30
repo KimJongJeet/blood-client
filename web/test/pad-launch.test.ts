@@ -63,7 +63,7 @@ const lengths = (on: Paper, steps: TransactionInstruction[][]) => steps.map((one
 test("a wallet that signs the long kind launches in one transaction: the coin, its split and the first buy, or nothing", async () => {
   for (const pair of [SOL, BLOOD, ...coins.map(({ mint }) => mint)]) {
     const on = paper({ adds: false });
-    const launch = await plan(on, pair, 500_000_000n, `blood:pad burn ${BLOOD}`);
+    const launch = await plan(on, pair, 5_000_000n, `blood:pad burn ${BLOOD}`);
     assert.ok(launch, pair);
     const { steps, coin, split, buy } = launch;
     assert.deepEqual([steps.length, coin, split, buy], [1, 0, 0, 0], pair);
@@ -71,11 +71,17 @@ test("a wallet that signs the long kind launches in one transaction: the coin, i
     assert.deepEqual(order.slice(0, 2), [PUMP.toBase58(), FEES.toBase58()]);
     assert.ok(order.indexOf(FEES.toBase58(), 2) < order.findLastIndex((one) => [PUMP, PUMP_SWAP].some((program) => program.toBase58() === one)), "nobody buys before the split stands");
     assert.ok(lengths(on, steps)[0] <= V1_BYTES);
-    // The chain runs 64 instructions in one transaction, and the checks of a wallet count like any other. Whoever is left without
-    // room for them buys right behind the coin, never in front of its split.
-    const checked = (await plan(paper({}), pair, 500_000_000n))!;
-    assert.deepEqual([checked.coin, checked.split, checked.buy], [0, 0, checked.steps.length - 1], pair);
   }
+});
+
+test("where the chain does not run that many instructions at once, the first buy comes right behind the coin and its split", async () => {
+  // 64 of them, and the checks of a wallet count like any other. Every curve that a buy sells out takes two more.
+  const deep = "D4fdYThQU2tn45DM9q48vdxw7jWXZskEnEV85RAcpump";
+  for (const [adds, lamports, count] of [[false, 5_000_000n, 1], [true, 5_000_000n, 2], [false, 500_000_000n, 2]] as const) {
+    const { steps, coin, split, buy } = (await plan(paper({ adds }), deep, lamports))!;
+    assert.deepEqual([steps.length, coin, split, buy], [count, 0, 0, count - 1]);
+  }
+  for (const pair of [SOL, BLOOD]) for (const lamports of [500_000_000n, 200_000_000_000n]) assert.equal((await plan(paper({}), pair, lamports))!.steps.length, 1);
 });
 
 test("the split has our wallet first with a fifth, and one address with all the rest", async () => {

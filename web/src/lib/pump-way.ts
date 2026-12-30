@@ -79,12 +79,22 @@ export const priceAt = ({ curve, pool }: PumpCoin): number => {
 };
 const priceOver = (way: readonly PumpCoin[]) => way.reduce((price, coin) => price * priceAt(coin), 1);
 
+/** What comes out at each rung, that of the coin first, when so much goes in at the end. */
+function climb(way: readonly PumpCoin[], spend: bigint): bigint[] {
+  const outs: bigint[] = [];
+  for (let i = way.length - 1; i >= 0; i--) outs.unshift(stepUp(way[i], outs[0] ?? spend, takenAt(way, i)));
+  return outs;
+}
+
+/** How many curves on the way are sold out by such a buy. Pump.fun opens the pool of each of them on the way. */
+export const emptiedBy = (way: readonly PumpCoin[], spend: bigint): number =>
+  climb(way, spend).filter((out, i) => way[i].curve && !way[i].pool && out >= BigInt(way[i].curve!.left)).length;
+
 /** How many coins one gets for this much of the money at the end of the way. Null if it cannot be done. */
 export function buyThrough(way: readonly PumpCoin[], spend: bigint): Fill | null {
   if (way.length === 1) return buy(way[0], spend);
   if (spend <= 0n || !canGo(way)) return null;
-  let out = spend;
-  for (let i = way.length - 1; i >= 0; i--) out = stepUp(way[i], out, takenAt(way, i));
+  const [out] = climb(way, spend);
   const price = priceOver(way);
   return out > 0n && price > 0 ? { out, pays: spend, impact: drop(out, (Number(spend) * (1 - feeOver(way))) / price) } : null;
 }

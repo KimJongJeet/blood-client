@@ -1,6 +1,7 @@
 import { type AddressLookupTableAccount, ComputeBudgetProgram, PublicKey, SystemProgram, TransactionInstruction, VersionedTransaction } from "@solana/web3.js";
 import { ASSOCIATED, makeAccount, type MintOf, TOKEN, TOKEN_2022, WSOL } from "../amm.ts";
 import type { PumpCoin } from "../pump.ts";
+import { emptiedBy } from "../pump-way.ts";
 import { hopsOf, multiHop, pumpCore, read, wayCore, wrapsSol, write as writes } from "../pump-trade.ts";
 import { messageV0, messageV1, transactionV1, V0_BYTES, V1_BYTES } from "./message.ts";
 import type { Born } from "./pair-read.ts";
@@ -89,8 +90,10 @@ async function buyPiece(user: PublicKey, mint: PublicKey, { way, amount, out }: 
   const least = (out * BigInt(WHOLE - slip)) / BigInt(WHOLE) || 1n;
   const last = way[way.length - 1];
   const sol = last.quote.mint === WSOL.toBase58();
-  if (way.length === 1) return { steps: pumpCore(user, { coin: way[0], buys: true, amount, out, least }), calls: sol ? 9 : 16, mine: sol ? 1 : 2 };
-  const through = 4 + 2 * way.length;
+  // One for whoever has never traded there, and two for each curve that is sold out.
+  const more = 1 + 2 * emptiedBy(way, amount);
+  if (way.length === 1) return { steps: pumpCore(user, { coin: way[0], buys: true, amount, out, least }), calls: (sol ? 9 : 16) + more, mine: sol ? 1 : 2 };
+  const through = 4 + 2 * way.length + more;
   if (!sol) return { steps: wayCore(user, way, { buys: true, amount, least }), calls: 10 + through, mine: 2 };
   // A pool takes SOL out of a token account, a curve out of the wallet itself, and wants to see such an account all the same.
   const { address, open, close } = await purse(user, mint, wrapsSol(way) ? amount : 0n);
