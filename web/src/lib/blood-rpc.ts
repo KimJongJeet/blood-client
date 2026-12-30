@@ -391,24 +391,6 @@ export interface SvmStatusBatchItem {
   err?: unknown;
 }
 
-export interface StateTokenEntry {
-  pubkey: string;
-  mint: string;
-  owner: string;
-  amount: string;
-  program: string;
-  slot: number;
-  lamports: number;
-  dataBase64: string;
-  decimals: number | null;
-}
-
-export interface StateTokensResponse {
-  slot: number;
-  complete: boolean;
-  tokens: StateTokenEntry[];
-}
-
 export interface StateStatusBatchItem {
   signature: string;
   found: true;
@@ -1054,6 +1036,10 @@ function heightOf(epoch: SvmEpochResponse | null): number | null {
   return epoch?.anchored ? epoch.blockHeight : null;
 }
 
+/** Whether a run in the engine counts. It says `doubt: false` of one that lacked nothing: then all that may be off is an account
+ *  that has changed since the last block, as with every simulation. An engine from before that says nothing about doubts. */
+const runCounts = (raw: Raw, missing: readonly string[]): boolean => raw.sure === true || (raw.doubt === false && missing.length === 0);
+
 export function parseSvmSimulate(raw: unknown): SvmSimulateResponse | null {
   if (!isPlainObject(raw)) return null;
   if (typeof raw.sure !== "boolean") return null;
@@ -1084,7 +1070,7 @@ export function parseSvmSimulate(raw: unknown): SvmSimulateResponse | null {
 
   return {
     slot,
-    sure: raw.sure,
+    sure: runCounts(raw, missing),
     err: raw.err === undefined ? null : raw.err,
     logs,
     unitsConsumed,
@@ -1195,7 +1181,7 @@ export function parseSvmSimulateBundle(raw: unknown): SvmSimulateBundleResponse 
 
   return {
     slot,
-    sure: raw.sure,
+    sure: Array.isArray(raw.results) && runCounts(raw, missing),
     totalUnitsConsumed,
     failedIndex,
     results,
@@ -1261,163 +1247,6 @@ export function parseStateStatusesBatch(
     };
   });
   return { slot, statuses };
-}
-
-export function parseStateTokens(raw: unknown, expectedOwner?: string): StateTokensResponse | null {
-  if (!isPlainObject(raw) || typeof raw.complete !== "boolean" || !Array.isArray(raw.tokens)) {
-    return null;
-  }
-  const slot = asNonNegInt(raw.slot) ?? 0;
-  const tokens: StateTokenEntry[] = [];
-  for (const item of raw.tokens) {
-    if (!isPlainObject(item)) continue;
-    const pubkey = isValidAddress(item.pubkey) ? item.pubkey : null;
-    const mint = isValidAddress(item.mint) ? item.mint : null;
-    const owner = isValidAddress(item.owner) ? item.owner : expectedOwner ?? null;
-    if (!pubkey || !mint || !owner) continue;
-    const amount =
-      typeof item.amount === "string" && /^\d+$/.test(item.amount)
-        ? item.amount
-        : typeof item.amount === "number" && Number.isFinite(item.amount) && item.amount >= 0
-          ? Math.floor(item.amount).toString()
-          : "0";
-    const program = isValidAddress(item.program) ? item.program : TOKEN_PROGRAM_ID;
-    const itemSlot = asNonNegInt(item.slot) ?? slot;
-    const lamports = asNonNegInt(item.lamports) ?? SPL_TOKEN_ACCOUNT_RENT_LAMPORTS;
-    const dataBase64 = typeof item.dataBase64 === "string" ? item.dataBase64 : "";
-    const rawDecimals = asNonNegInt(item.decimals);
-    const decimals = rawDecimals !== null && rawDecimals <= 18 ? rawDecimals : null;
-    tokens.push({
-      pubkey,
-      mint,
-      owner,
-      amount,
-      program,
-      slot: itemSlot,
-      lamports,
-      dataBase64,
-      decimals,
-    });
-  }
-  return { slot, complete: raw.complete, tokens };
-}
-
-export function formatTokenUiAmountString(amountRaw: string, decimals: number): string {
-  const safeDecimals = Math.max(0, Math.min(18, Math.floor(decimals)));
-  if (!/^\d+$/.test(amountRaw)) return "0";
-  const normalized = amountRaw.replace(/^0+(?=\d)/, "");
-  if (safeDecimals === 0) return normalized;
-  if (normalized === "0") return "0";
-  const padded = normalized.padStart(safeDecimals + 1, "0");
-  const whole = padded.slice(0, padded.length - safeDecimals);
-  const frac = padded.slice(padded.length - safeDecimals).replace(/0+$/, "");
-  return frac.length > 0 ? `${whole}.${frac}` : whole;
-}
-
-export function formatStateTokenAccountsByOwner(
-  data: StateTokensResponse,
-  filter: { mint?: string; programId?: string },
-  encoding: "base64" | "jsonParsed" = "base64",
-  dataSlice?: { offset: number; length: number } | null,
-  mintDecimals?: ReadonlyMap<string, number>,
-) {
-  const filtered = data.tokens.filter((token) => {
-    if (filter.mint && token.mint !== filter.mint) return false;
-    if (filter.programId && token.program !== filter.programId) return false;
-    return true;
-  });
-
-  const value = filtered.map((token) => {
-    const rawBase64 = token.dataBase64 || encodeSplTokenAccountBase64(token.mint, token.owner, token.amount);
-    const rawBuf = Buffer.from(rawBase64, "base64");
-    const space = rawBuf.length || SPL_TOKEN_ACCOUNT_SPACE;
-    const lamports = token.lamports > 0 ? token.lamports : SPL_TOKEN_ACCOUNT_RENT_LAMPORTS;
-
-    if (encoding === "jsonParsed") {
-      const decimals = token.decimals ?? mintDecimals?.get(token.mint) ?? 0;
-      const uiAmountString = formatTokenUiAmountString(token.amount, decimals);
-      const uiAmount = Number(uiAmountString);
-
-      let state: "uninitialized" | "initialized" | "frozen" = "initialized";
-      let isNative = false;
-      let delegate: string | undefined;
-      let delegatedAmount: { amount: string; decimals: number; uiAmount: number; uiAmountString: string } | undefined;
-      let closeAuthority: string | undefined;
-
-      if (rawBuf.length >= SPL_TOKEN_ACCOUNT_SPACE) {
-        if (rawBuf[108] === 0) state = "uninitialized";
-        else if (rawBuf[108] === 2) state = "frozen";
-        if (rawBuf.readUInt32LE(109) === 1) isNative = true;
-        if (rawBuf.readUInt32LE(72) === 1) {
-          delegate = base58(rawBuf.subarray(76, 108));
-          const delRaw = rawBuf.readBigUInt64LE(121).toString();
-          const delUiStr = formatTokenUiAmountString(delRaw, decimals);
-          delegatedAmount = {
-            amount: delRaw,
-            decimals,
-            uiAmount: Number(delUiStr),
-            uiAmountString: delUiStr,
-          };
-        }
-        if (rawBuf.readUInt32LE(129) === 1) {
-          closeAuthority = base58(rawBuf.subarray(133, 165));
-        }
-      }
-
-      return {
-        pubkey: token.pubkey,
-        account: {
-          data: {
-            parsed: {
-              info: {
-                isNative,
-                mint: token.mint,
-                owner: token.owner,
-                state,
-                ...(delegate ? { delegate } : {}),
-                ...(delegatedAmount ? { delegatedAmount } : {}),
-                ...(closeAuthority ? { closeAuthority } : {}),
-                tokenAmount: {
-                  amount: token.amount,
-                  decimals,
-                  uiAmount: Number.isFinite(uiAmount) ? uiAmount : 0,
-                  uiAmountString,
-                },
-              },
-              type: "account",
-            },
-            program: token.program === TOKEN_2022_PROGRAM_ID ? "spl-token-2022" : "spl-token",
-            space,
-          },
-          executable: false,
-          lamports,
-          owner: token.program,
-          rentEpoch: 0,
-          space,
-        },
-      };
-    }
-
-    const finalBase64 = dataSlice
-      ? sliceAccountBase64(rawBase64, dataSlice.offset, dataSlice.length)
-      : rawBase64;
-    return {
-      pubkey: token.pubkey,
-      account: {
-        data: [finalBase64, "base64"] as [string, "base64"],
-        executable: false,
-        lamports,
-        owner: token.program,
-        rentEpoch: 0,
-        space,
-      },
-    };
-  });
-
-  return {
-    context: { slot: data.slot },
-    value,
-  };
 }
 
 export function parseStateSignatures(raw: unknown): StateSignaturesResponse | null {
@@ -4417,7 +4246,8 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         };
       }
 
-      // 13. getTokenAccountsByOwner (Blood State NVMe GET /state/tokens/:owner when complete -> Blood SVM -> RPC fallback)
+      // 13. getTokenAccountsByOwner: the whole list as Solana writes it, or a clear no, out of our RPC. The engine knows only
+      // the tokens that it has seen traded: that is what `bloodOnly` asks for.
       case "getTokenAccountsByOwner": {
         const owner = arr[0];
         const filterRaw = arr[1];
@@ -4463,7 +4293,6 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
 
         const config = isPlainObject(arr[2]) ? arr[2] : {};
         const bloodOnly = config.bloodOnly === true;
-        const dataSlice = parseDataSlice(config);
         const encoding =
           config.encoding === "jsonParsed"
             ? "jsonParsed"
@@ -4471,68 +4300,8 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
               ? "base64"
               : null;
 
-        // Level 3 NVMe full owner_tokens index: when snapshot is loaded & live-updated (`complete: true`),
-        // serve ALL SPL & Token-2022 accounts directly at 0 RPC!
-        if (encoding !== null && typeof deps.readStateJson === "function") {
-          const qs = new URLSearchParams({ limit: "500" });
-          if (mintFilter !== undefined) qs.set("mint", mintFilter as string);
-          if (programFilter !== undefined) qs.set("program", programFilter as string);
-          const stateTokens = parseStateTokens(
-            await deps
-              .readStateJson(`/state/tokens/${owner}?${qs.toString()}`, 1, 2_500)
-              .catch(() => null),
-            owner,
-          );
-          if (stateTokens && stateTokens.complete) {
-            let mintDecimals: Map<string, number> | undefined;
-            if (encoding === "jsonParsed") {
-              const missingMintDecimals = Array.from(
-                new Set(
-                  stateTokens.tokens
-                    .filter((t) => t.decimals === null)
-                    .map((t) => t.mint),
-                ),
-              ).slice(0, 100);
-              if (missingMintDecimals.length > 0) {
-                const mintBatch = await fetchStateAccountsBatch(missingMintDecimals);
-                if (mintBatch) {
-                  mintDecimals = new Map<string, number>();
-                  for (let i = 0; i < missingMintDecimals.length; i++) {
-                    const acc = mintBatch.accounts[i];
-                    if (acc?.known && acc.sure && !acc.stale && acc.account?.dataBase64) {
-                      const decodedMint = decodeSplMintAccount(
-                        Buffer.from(acc.account.dataBase64, "base64"),
-                        acc.account.owner,
-                      );
-                      if (decodedMint) mintDecimals.set(missingMintDecimals[i], decodedMint.decimals);
-                    }
-                  }
-                }
-              }
-            }
-
-            return {
-              response: makeRpcResult(
-                id,
-                formatStateTokenAccountsByOwner(
-                  stateTokens,
-                  {
-                    mint: mintFilter as string | undefined,
-                    programId: programFilter as string | undefined,
-                  },
-                  encoding,
-                  dataSlice,
-                  mintDecimals,
-                ),
-              ),
-              source: "blood-state",
-              rpcCalls: 0,
-            };
-          }
-        }
-
         const svmTokens =
-          encoding !== null
+          bloodOnly && encoding !== null
             ? parseSvmTokens(
                 await deps.readMarketJson(`/market/rpc/tokens/${owner}`, 2).catch(() => null),
                 owner,
@@ -4540,23 +4309,21 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
             : null;
 
         if (svmTokens && encoding !== null) {
-          const formatted = formatTokenAccountsByOwner(
-            svmTokens,
-            {
-              mint: mintFilter as string | undefined,
-              programId: programFilter as string | undefined,
-            },
-            encoding,
-          );
-          const canShortCircuitSvm =
-            bloodOnly || (mintFilter !== undefined && formatted.value.length > 0);
-          if (canShortCircuitSvm) {
-            return {
-              response: makeRpcResult(id, formatted),
-              source: "blood-svm",
-              rpcCalls: 0,
-            };
-          }
+          return {
+            response: makeRpcResult(
+              id,
+              formatTokenAccountsByOwner(
+                svmTokens,
+                {
+                  mint: mintFilter as string | undefined,
+                  programId: programFilter as string | undefined,
+                },
+                encoding,
+              ),
+            ),
+            source: "blood-svm",
+            rpcCalls: 0,
+          };
         }
 
         const forwardArgs = stripConfigKey(arr, 2, "bloodOnly");
@@ -4564,23 +4331,6 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
           const rpcRes = await deps.rpcCall<unknown>("getTokenAccountsByOwner", ...forwardArgs);
           return { response: makeRpcResult(id, rpcRes), source: "rpc-fallback", rpcCalls: 1 };
         } catch (err) {
-          if (svmTokens && encoding !== null) {
-            return {
-              response: makeRpcResult(
-                id,
-                formatTokenAccountsByOwner(
-                  svmTokens,
-                  {
-                    mint: mintFilter as string | undefined,
-                    programId: programFilter as string | undefined,
-                  },
-                  encoding,
-                ),
-              ),
-              source: "blood-svm",
-              rpcCalls: 0,
-            };
-          }
           const info = extractRpcErrorDetails(err);
           return {
             response: makeRpcError(id, info.code, info.message, info.data),

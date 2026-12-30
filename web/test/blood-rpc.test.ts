@@ -30,10 +30,8 @@ import {
   formatDasAsset,
   formatDasAssetsByOwner,
   formatStateBlockAsRpc,
-  formatStateTokenAccountsByOwner,
   formatStateTxAsRpc,
   formatTokenAccountsByOwner,
-  formatTokenUiAmountString,
   HybridStateCache,
   makeFeeTierQuote,
   MAX_BATCH_SIZE,
@@ -47,7 +45,6 @@ import {
   parseStateBlock,
   parseStateSignatures,
   parseStateStatusesBatch,
-  parseStateTokens,
   parseStateTx,
   parseSvmAccount,
   parseSvmAsset,
@@ -55,6 +52,7 @@ import {
   parseSvmEpoch,
   parseSvmFees,
   parseSvmSimulate,
+  parseSvmSimulateBundle,
   parseSvmStatusesBatch,
   parseSvmTokens,
   RPC_ERR,
@@ -1196,7 +1194,7 @@ test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwn
       jsonrpc: "2.0",
       id: 3,
       method: "getTokenAccountsByOwner",
-      params: [WALLET_A, { mint: MINT_A }, { encoding: "jsonParsed" }],
+      params: [WALLET_A, { mint: MINT_A }, { encoding: "jsonParsed", bloodOnly: true }],
     },
     { jsonrpc: "2.0", id: 4, method: "getBlock", params: [350_000_600, { transactionDetails: "signatures", bloodOnly: true }] },
     { jsonrpc: "2.0", id: 5, method: "getTransaction", params: [SIG_A, { bloodOnly: true }] },
@@ -2667,16 +2665,15 @@ test("parseSvmAsset parses numeric-string supply & string curve, getAsset passes
   assert.equal(progBloodOnly.rpcCalls, 0);
   assert.equal(rpcLog.length, 1);
 
-  // 5. { mint } query matching a tracked token STILL short-circuits to Blood SVM at 0 RPC
+  // 5. Nor does a question for one token end at the engine: the owner may have more accounts of it than were seen in a trade
   const mintHit = await dispatcher.dispatchSingle({
     jsonrpc: "2.0",
     id: 4,
     method: "getTokenAccountsByOwner",
     params: [WALLET_A, { mint: MINT_A }, { encoding: "jsonParsed" }],
   });
-  assert.equal(mintHit.source, "blood-svm");
-  assert.equal(mintHit.rpcCalls, 0);
-  assert.equal(rpcLog.length, 1);
+  assert.equal(mintHit.source, "rpc-fallback");
+  assert.deepEqual(rpcLog.at(-1), { method: "getTokenAccountsByOwner", params: [WALLET_A, { mint: MINT_A }, { encoding: "jsonParsed" }] });
 });
 
 // ---------------------------------------------------------------------------
@@ -2838,187 +2835,40 @@ test("Level 3 NVMe resolves cold/stale getBalance, getAccountInfo, and getMultip
   assert.equal(lastStatePost.body, `${WALLET_B}\n${WALLET_C}`);
 });
 
-test("Level 3 NVMe serves getTokenAccountsByOwner at 0 RPC when complete:true (base64 & jsonParsed) and falls through when complete:false", async () => {
-  const realTokenBytes = Buffer.from(encodeSplTokenAccountBase64(MINT_A, WALLET_A, "125000000"), "base64");
-  const realT22Bytes = Buffer.concat([
-    Buffer.from(encodeSplTokenAccountBase64(MINT_B, WALLET_A, "4200000000"), "base64"),
-    Buffer.from([2, 7, 0, 0, 0]), // Token-2022 AccountType=2 + ImmutableOwner TLV
-  ]);
-  const mintBMintB64 = buildSplMintBase64({
-    mintAuthority: null,
-    supply: 1_000_000_000_000n,
-    decimals: 9,
-    freezeAuthority: null,
-  });
-
-  let stateComplete = true;
-  const stateGetPaths: string[] = [];
-
-  const { deps, rpcLog } = createMockDeps({
-    async readStateJson(path) {
-      stateGetPaths.push(path);
-      if (path.startsWith(`/state/tokens/${WALLET_A}`)) {
-        return {
-          slot: 360_100_000,
-          complete: stateComplete,
-          tokens: [
-            {
-              pubkey: POOL_A,
-              mint: MINT_A,
-              owner: WALLET_A,
-              amount: "125000000",
-              program: TOKEN_PROGRAM_ID,
-              slot: 360_099_990,
-              lamports: 2_039_280,
-              dataBase64: realTokenBytes.toString("base64"),
-              decimals: 6,
-            },
-            {
-              pubkey: WALLET_C,
-              mint: MINT_B,
-              owner: WALLET_A,
-              amount: "4200000000",
-              program: TOKEN_2022_PROGRAM_ID,
-              slot: 360_099_995,
-              lamports: 2_157_600,
-              dataBase64: realT22Bytes.toString("base64"),
-              // Omit decimals to test 0-RPC mint lookup via POST /state/accounts!
-            },
-          ],
-        };
-      }
-      return null;
-    },
-    async postStateJson(path, body) {
-      if (path === "/state/accounts") {
-        const reqKeys = (body as string).split("\n");
-        return {
-          slot: 360_100_000,
-          accounts: reqKeys.map((k) =>
-            k === MINT_B
-              ? {
-                  slot: 360_100_000,
-                  known: true,
-                  sure: true,
-                  stale: false,
-                  changedSlot: 350_000_000,
-                  account: {
-                    lamports: 1_461_600,
-                    owner: TOKEN_2022_PROGRAM_ID,
-                    executable: false,
-                    space: 82,
-                    dataBase64: mintBMintB64,
-                  },
-                }
-              : { known: false, sure: false, stale: false, changedSlot: null, account: null },
-          ),
-        };
-      }
-      return null;
-    },
-    async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
-      rpcLog.push({ method, params });
-      if (method === "getTokenAccountsByOwner") {
-        return { context: { slot: 360_100_010 }, value: [{ pubkey: POOL_A, account: { owner: TOKEN_PROGRAM_ID } }] } as T;
-      }
-      throw new Error(`Unexpected ${method}`);
-    },
-  });
-
-  assert.equal(formatTokenUiAmountString("125000000", 6), "125");
-  assert.equal(formatTokenUiAmountString("4200000000", 9), "4.2");
-  assert.equal(formatTokenUiAmountString("500", 6), "0.0005");
-  assert.equal(parseStateTokens({ slot: 1, complete: true, tokens: [] })?.complete, true);
-
-  const dispatcher = createBloodRpcDispatcher(deps);
-
-  // 1. complete: true + { programId: TOKEN_2022_PROGRAM_ID } + base64 -> real T22 bytes (170B) & real lamports at 0 RPC!
-  const t22Base64 = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "getTokenAccountsByOwner",
-    params: [WALLET_A, { programId: TOKEN_2022_PROGRAM_ID }, { encoding: "base64" }],
-  });
-  assert.equal(t22Base64.source, "blood-state");
-  assert.equal(t22Base64.rpcCalls, 0);
-  assert.equal(rpcLog.length, 0);
-  assert.ok("result" in t22Base64.response);
-  const t22Val = (
-    t22Base64.response.result as {
-      context: { slot: number };
-      value: { pubkey: string; account: { lamports: number; space: number; owner: string; data: [string, string] } }[];
-    }
-  ).value;
-  assert.equal(t22Val.length, 1);
-  assert.equal(t22Val[0].pubkey, WALLET_C);
-  assert.equal(t22Val[0].account.lamports, 2_157_600);
-  assert.equal(t22Val[0].account.space, 170);
-  assert.equal(t22Val[0].account.data[0], realT22Bytes.toString("base64"));
-
-  // 2. complete: true + { mint: MINT_B } + jsonParsed -> resolves decimals=9 from NVMe mint account at 0 RPC!
-  const mintParsed = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 2,
-    method: "getTokenAccountsByOwner",
-    params: [WALLET_A, { mint: MINT_B }, { encoding: "jsonParsed" }],
-  });
-  assert.equal(mintParsed.source, "blood-state");
-  assert.equal(mintParsed.rpcCalls, 0);
-  assert.equal(rpcLog.length, 0);
-  assert.ok("result" in mintParsed.response);
-  const parsedItem = (
-    mintParsed.response.result as {
-      value: {
-        pubkey: string;
-        account: {
-          data: {
-            program: string;
-            parsed: { info: { tokenAmount: { amount: string; decimals: number; uiAmount: number; uiAmountString: string } } };
-          };
-        };
-      }[];
-    }
-  ).value[0];
-  assert.equal(parsedItem.account.data.program, "spl-token-2022");
-  assert.deepEqual(parsedItem.account.data.parsed.info.tokenAmount, {
-    amount: "4200000000",
-    decimals: 9,
-    uiAmount: 4.2,
-    uiAmountString: "4.2",
-  });
-
-  // 3. complete: false -> gracefully falls through to upstream RPC so partial snapshots never drop untracked tokens!
-  stateComplete = false;
-  const incompleteRes = await dispatcher.dispatchSingle({
-    jsonrpc: "2.0",
-    id: 3,
-    method: "getTokenAccountsByOwner",
-    params: [WALLET_A, { programId: TOKEN_PROGRAM_ID }, { encoding: "base64" }],
-  });
-  assert.equal(incompleteRes.source, "rpc-fallback");
-  assert.equal(incompleteRes.rpcCalls, 1);
-  assert.equal(rpcLog.length, 1);
-
-  // Pure helper direct verification
-  const parsedDirect = parseStateTokens({
-    slot: 10,
-    complete: true,
-    tokens: [
-      {
-        pubkey: POOL_A,
-        mint: MINT_A,
-        owner: WALLET_A,
-        amount: "1000000",
-        program: TOKEN_PROGRAM_ID,
-        slot: 9,
-        lamports: 2_039_280,
-        dataBase64: realTokenBytes.toString("base64"),
-        decimals: 6,
+test("the tokens of an owner are those of our RPC as they are, and if it refuses, nobody gets the short list of the engine instead", async () => {
+  const shares = {
+    context: { slot: 360_100_000 },
+    value: [{ pubkey: POOL_A, account: { owner: TOKEN_2022_PROGRAM_ID, data: { parsed: { info: { extensions: [{ extension: "transferFeeAmount" }], tokenAmount: { amount: "100", decimals: 0, uiAmount: 105.5, uiAmountString: "105.5" } } } } } }],
+  };
+  const tooMany = Object.assign(new Error("more than 50000 token accounts match"), { code: -32005 });
+  for (const answer of [shares, tooMany]) {
+    const { deps, marketMap, rpcLog } = createMockDeps({
+      async rpcCall<T>(method: string, ...params: unknown[]): Promise<T> {
+        rpcLog.push({ method, params });
+        if (answer instanceof Error) throw answer;
+        return answer as T;
       },
-    ],
-  });
-  assert.ok(parsedDirect);
-  assert.equal(formatStateTokenAccountsByOwner(parsedDirect, { mint: MINT_A }, "base64").value.length, 1);
+    });
+    marketMap.set(`/market/rpc/tokens/${WALLET_A}`, { slot: 360_100_005, owner: WALLET_A, tokens: [{ mint: MINT_A, symbol: "SNKY", name: "Sneaky", amountRaw: "1", decimals: 6, uiAmount: 0.000001, priceUsd: null, valueUsd: null, tokenProgram: TOKEN_PROGRAM_ID }] });
+    const params = [WALLET_A, { programId: TOKEN_2022_PROGRAM_ID }, { encoding: "jsonParsed", commitment: "confirmed" }];
+    const { response } = await createBloodRpcDispatcher(deps).dispatchSingle({ jsonrpc: "2.0", id: 1, method: "getTokenAccountsByOwner", params });
+    assert.deepEqual(rpcLog, [{ method: "getTokenAccountsByOwner", params }]);
+    if ("result" in response) assert.deepEqual(response.result, shares);
+    else assert.equal(response.error.code, -32005);
+    assert.equal("result" in response, answer === shares);
+  }
+});
+
+test("a run of the engine counts if it is sure, or if it lacked nothing and leaves no doubt", () => {
+  const run = { slot: 5, err: null, logs: [], unitsConsumed: 1, missing: [], stale: [WALLET_A], results: [] };
+  for (const parse of [parseSvmSimulate, parseSvmSimulateBundle]) {
+    assert.equal(parse({ ...run, sure: true })?.sure, true);
+    assert.equal(parse({ ...run, sure: false, doubt: false })?.sure, true);
+    // One that says that there is a doubt, one that lacked an account, and an engine that does not know the word yet.
+    assert.equal(parse({ ...run, sure: false, doubt: true })?.sure, false);
+    assert.equal(parse({ ...run, sure: false, doubt: false, missing: [WALLET_A] })?.sure, false);
+    assert.equal(parse({ ...run, sure: false })?.sure, false);
+  }
 });
 
 test("Level 3 NVMe resolves getSignatureStatuses via POST /state/statuses across all 3 local tiers before touching RPC", async () => {
