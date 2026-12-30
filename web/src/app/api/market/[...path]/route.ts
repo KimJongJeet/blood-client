@@ -1,6 +1,5 @@
 import { readHolders } from "@/lib/holders-server";
 import { readPage } from "@/lib/market-page";
-import { withLinks } from "@/lib/links-server";
 import { RESTART_SECONDS } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
 import { ADDRESS, refuse } from "@/lib/rpc";
@@ -75,7 +74,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/marke
       headers: { "content-type": "application/json", "cache-control": "public, max-age=0, s-maxage=3" },
     });
   }
-  return new Response(spec.last ? lastOf(body) : withLinks(body), {
+  return new Response(spec.last ? lastOf(body) : body, {
     headers: {
       "content-type": "application/json",
       "cache-control": `public, max-age=0, s-maxage=${spec.seconds}, stale-while-revalidate=${spec.seconds * 5}, stale-if-error=${RESTART_SECONDS}`,
