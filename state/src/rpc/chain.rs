@@ -145,7 +145,7 @@ struct AnswerSlot {
 
 impl RpcEngine {
     /// The slot that a commitment stands for: that of the newest recorded block, or the newest finalized one.
-    async fn chain_slot(&self, commitment: CommitmentLevel) -> u64 {
+    pub(super) async fn chain_slot(&self, commitment: CommitmentLevel) -> u64 {
         let tip = match self.db.indexed_slot() {
             0 => self.current_slot().await,
             slot => slot,
@@ -353,7 +353,7 @@ impl RpcEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::jito::{JitoConfig, JitoRelay};
     use crate::types::StoredBlock;
@@ -364,7 +364,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::{tempdir, TempDir};
 
-    fn hash(slot: u64) -> String {
+    pub(in crate::rpc) fn hash(slot: u64) -> String {
         let mut out = [7u8; 32];
         out[..8].copy_from_slice(&slot.to_le_bytes());
         encode_pubkey(&out)
@@ -374,7 +374,7 @@ mod tests {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64
     }
 
-    fn build_engine(node_url: String) -> (RpcEngine, Arc<StateDb>, TempDir) {
+    pub(in crate::rpc) fn build_engine(node_url: String) -> (RpcEngine, Arc<StateDb>, TempDir) {
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 8).unwrap());
         let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
@@ -398,7 +398,7 @@ mod tests {
         }
     }
 
-    async fn call(engine: &RpcEngine, method: &str, params: Value) -> Value {
+    pub(in crate::rpc) async fn call(engine: &RpcEngine, method: &str, params: Value) -> Value {
         let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let body = Bytes::from(serde_json::to_vec(&request).unwrap());
         let response = engine.handle_post(&HeaderMap::new(), body).await;

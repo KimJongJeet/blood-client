@@ -5,8 +5,12 @@
 //! state, in-process `ScheduleManager` / `JitoRelay`, and localhost Blood Node /
 //! Blood SVM with zero external RPC calls (`X-Blood-Rpc-Calls: 0`).
 
+mod blocks;
 mod chain;
 
+use self::blocks::{
+    is_lasting, SampleCache, ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED,
+};
 use self::chain::{asks_for_newest, epoch_info, RecentBlockhash};
 use crate::db::{CachedOwnerToken, StateDb, SYSVAR_STAKE_HISTORY_ID};
 use crate::events::{FeeOracleSnapshot, SubscriptionHub};
@@ -668,6 +672,7 @@ pub struct RpcEngine {
     warm_refreshers: Vec<tokio::task::JoinHandle<()>>,
     tracked_bundles: Mutex<BundleTracker>,
     svm_stale_memo: SvmStaleMemo,
+    sample_cache: Arc<SampleCache>,
 }
 
 impl Drop for RpcEngine {
@@ -1141,6 +1146,7 @@ impl RpcEngine {
             warm_refreshers,
             tracked_bundles: Mutex::new(BundleTracker::new()),
             svm_stale_memo: SvmStaleMemo::new(),
+            sample_cache: Arc::default(),
         }
     }
 
@@ -1332,23 +1338,13 @@ impl RpcEngine {
                     "public, max-age=5, stale-while-revalidate=30",
                     Some("public, max-age=5, stale-while-revalidate=30"),
                 ),
-                "getTransaction" | "getBlock" | "getBlockTime" => {
-                    let non_null_result = match &outcome.payload {
-                        RpcResponsePayload::Json(v) => {
-                            v.get("error").is_none()
-                                && v.get("result").is_some_and(|r| !r.is_null())
-                        }
-                        RpcResponsePayload::Raw(_) => false,
-                    };
-                    if non_null_result {
-                        (
-                            "public, max-age=60, s-maxage=86400, immutable",
-                            Some("public, max-age=86400, immutable"),
-                        )
-                    } else {
-                        ("no-store", None)
+                "getTransaction" | "getBlock" | "getBlockTime" => match &outcome.payload {
+                    RpcResponsePayload::Json(v) => {
+                        let result = v.get("result").unwrap_or(&Value::Null);
+                        self.chain_cache_lines(result, param_arr_get(&params, 0)).await
                     }
-                }
+                    RpcResponsePayload::Raw(_) => ("no-store", None),
+                },
                 _ => ("no-store", None),
             }
         };
@@ -1587,7 +1583,25 @@ impl RpcEngine {
         extract_v1_from_rpc_outcome(outcome, started, CC, Some(CC), accept_zstd)
     }
 
-    /// `GET /v1/tx/:sig` — Immutable transaction lookup (`public, max-age=60, s-maxage=86400, immutable` when found).
+    /// The cache headers of an answer about a transaction, or about the block of the slot that was asked for.
+    async fn chain_cache_lines(
+        &self,
+        answer: &Value,
+        asked: Option<&Value>,
+    ) -> (&'static str, Option<&'static str>) {
+        let slot = answer.get("slot").or(asked).and_then(Value::as_u64);
+        let finalized = self.resolve_finalized_slot(self.db.indexed_slot()).await;
+        if slot.is_some_and(|slot| is_lasting(answer, slot, finalized)) {
+            (
+                "public, max-age=60, s-maxage=86400, immutable",
+                Some("public, max-age=86400, immutable"),
+            )
+        } else {
+            ("no-store", None)
+        }
+    }
+
+    /// `GET /v1/tx/:sig` — Transaction lookup, cacheable for good as soon as nothing about it is unknown.
     pub async fn handle_v1_tx(
         &self,
         headers: &HeaderMap,
@@ -1644,13 +1658,14 @@ impl RpcEngine {
         match val.get("result") {
             Some(res) if !res.is_null() => {
                 let bytes = serde_json::to_vec(res).unwrap_or_else(|_| b"{}".to_vec());
+                let (cache_control, cdn_cache) = self.chain_cache_lines(res, None).await;
                 build_raw_json_response(
                     StatusCode::OK,
                     bytes,
                     source,
                     started,
-                    "public, max-age=60, s-maxage=86400, immutable",
-                    Some("public, max-age=86400, immutable"),
+                    cache_control,
+                    cdn_cache,
                     accept_zstd,
                     true,
                 )
@@ -1668,7 +1683,7 @@ impl RpcEngine {
         }
     }
 
-    /// `GET /v1/block/:slot` — Immutable block lookup (`public, max-age=60, s-maxage=86400, immutable` when found).
+    /// `GET /v1/block/:slot` — Block lookup, cacheable for good as soon as nothing about it is unknown.
     pub async fn handle_v1_block(
         &self,
         headers: &HeaderMap,
@@ -1705,14 +1720,16 @@ impl RpcEngine {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Invalid request");
-            let code = if err.get("code").and_then(Value::as_i64) == Some(ERR_INVALID_PARAMS) {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
+            let (code, body) = match err.get("code").and_then(Value::as_i64) {
+                Some(ERR_INVALID_PARAMS) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+                Some(ERR_BLOCK_CLEANED_UP | ERR_BLOCK_NOT_AVAILABLE | ERR_SLOT_SKIPPED) => {
+                    (StatusCode::NOT_FOUND, json!({ "found": false, "error": msg }))
+                }
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": msg })),
             };
             return build_raw_json_response(
                 code,
-                json!({ "error": msg }).to_string().into_bytes(),
+                body.to_string().into_bytes(),
                 source,
                 started,
                 "no-store",
@@ -1725,13 +1742,15 @@ impl RpcEngine {
         match val.get("result") {
             Some(res) if !res.is_null() => {
                 let bytes = serde_json::to_vec(res).unwrap_or_else(|_| b"{}".to_vec());
+                let (cache_control, cdn_cache) =
+                    self.chain_cache_lines(res, Some(&json!(slot))).await;
                 build_raw_json_response(
                     StatusCode::OK,
                     bytes,
                     source,
                     started,
-                    "public, max-age=60, s-maxage=86400, immutable",
-                    Some("public, max-age=86400, immutable"),
+                    cache_control,
+                    cdn_cache,
                     accept_zstd,
                     true,
                 )
@@ -2689,7 +2708,7 @@ impl RpcEngine {
             "getBlockProduction" => self.rpc_get_block_production(id, &params).await,
             "getBlocksWithLimit" => self.rpc_get_blocks_with_limit(id, &params).await,
             "getIdentity" => self.rpc_get_identity(id, &params).await,
-            "minimumLedgerSlot" => self.rpc_minimum_ledger_slot(id, &params).await,
+            "minimumLedgerSlot" => self.rpc_minimum_ledger_slot(id, &params),
             "getHighestSnapshotSlot" => self.rpc_get_highest_snapshot_slot(id, &params),
             "getBalance" => self.rpc_get_balance(id, &params).await,
             "getAccountInfo" => self.rpc_get_account_info(id, &params).await,
@@ -2709,7 +2728,7 @@ impl RpcEngine {
             "getBlock" => self.rpc_get_block(id, &params).await,
             "getBlockTime" => self.rpc_get_block_time(id, &params).await,
             "getBlocks" => self.rpc_get_blocks(id, &params).await,
-            "getFirstAvailableBlock" => self.rpc_get_first_available_block(id, &params).await,
+            "getFirstAvailableBlock" => self.rpc_get_first_available_block(id, &params),
             "getPriorityFeeEstimate" => self.rpc_get_priority_fee_estimate(id, &params).await,
             "getRecentPrioritizationFees" => {
                 self.rpc_get_recent_prioritization_fees(id, &params).await
@@ -3871,206 +3890,6 @@ impl RpcEngine {
         ok_outcome(id, Value::Null, "blood-state")
     }
 
-    async fn rpc_get_block(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(slot) = param_arr_get(params, 0).and_then(Value::as_u64) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "slot must be a non-negative integer",
-                "blood-state",
-            );
-        };
-
-        let mut tx_details = "full";
-        let mut encoding = "json";
-        let mut commitment = CommitmentLevel::Confirmed;
-        if let Some(cfg_val) = param_arr_get(params, 1).filter(|v| !v.is_null()) {
-            let Some(cfg) = cfg_val.as_object() else {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Optional config parameter must be an object",
-                    "blood-state",
-                );
-            };
-            match parse_commitment_from_value(Some(cfg_val)) {
-                Ok(c) => commitment = c,
-                Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-            }
-            if let Some(td_val) = cfg.get("transactionDetails").filter(|v| !v.is_null()) {
-                let Some(s) = td_val.as_str() else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "transactionDetails must be a string",
-                        "blood-state",
-                    );
-                };
-                if !matches!(s, "full" | "signatures" | "accounts" | "none") {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Unsupported transactionDetails option",
-                        "blood-state",
-                    );
-                }
-                tx_details = s;
-            }
-            if let Some(enc_val) = cfg.get("encoding").filter(|v| !v.is_null()) {
-                let Some(s) = enc_val.as_str() else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "encoding must be a string",
-                        "blood-state",
-                    );
-                };
-                if !matches!(s, "json" | "jsonParsed" | "base64" | "base58" | "base64+zstd") {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Unsupported transaction encoding",
-                        "blood-state",
-                    );
-                }
-                encoding = s;
-            }
-        }
-
-        if commitment == CommitmentLevel::Finalized {
-            let tip = self.head_slot_local().max(self.current_slot().await);
-            let fin_slot = self.resolve_finalized_slot(tip).await;
-            if slot > fin_slot {
-                return ok_outcome(id, Value::Null, "blood-state");
-            }
-        }
-
-        let db = Arc::clone(&self.db);
-        let td_owned = tx_details.to_string();
-        let enc_owned = encoding.to_string();
-        let db_res = tokio::task::spawn_blocking(move || {
-            let Some(blk) = db.get_block(slot)? else {
-                return Ok::<_, anyhow::Error>(None);
-            };
-
-            // Resolve real previousBlockhash from parent_slot (or slot - 1) in CF_BLOCKS.
-            let mut parent_hash = None;
-            if blk.parent_slot < blk.slot {
-                if let Some(pblk) = db.get_block(blk.parent_slot)? {
-                    parent_hash = Some(pblk.blockhash);
-                }
-            }
-            if parent_hash.is_none() && blk.slot > 0 {
-                let prev_slot = blk.slot - 1;
-                if prev_slot != blk.parent_slot {
-                    if let Some(pblk) = db.get_block(prev_slot)? {
-                        parent_hash = Some(pblk.blockhash);
-                    }
-                }
-            }
-            let previous_blockhash = parent_hash.unwrap_or_default();
-
-            let block_time = if blk.block_time > 0 {
-                json!(blk.block_time)
-            } else {
-                Value::Null
-            };
-
-            let mut obj = Map::new();
-            let block_height = db.block_height_at(blk.slot);
-            obj.insert("blockHeight".to_string(), json!(block_height));
-            obj.insert("blockTime".to_string(), block_time);
-            obj.insert("blockhash".to_string(), json!(blk.blockhash));
-            obj.insert("parentSlot".to_string(), json!(blk.parent_slot));
-            obj.insert("previousBlockhash".to_string(), json!(previous_blockhash));
-
-            match td_owned.as_str() {
-                "none" => {}
-                "signatures" => {
-                    obj.insert("signatures".to_string(), json!(blk.signatures));
-                }
-                "accounts" => {
-                    let mut txs = Vec::with_capacity(blk.signatures.len());
-                    for sig_str in &blk.signatures {
-                        let stored = decode_signature(sig_str)
-                            .and_then(|s| db.get_tx(&s).ok().flatten());
-                        let entry = match stored {
-                            Some(tx) => format_stored_tx_as_block_accounts(sig_str, &tx, &db),
-                            None => json!({
-                                "meta": Value::Null,
-                                "transaction": {
-                                    "accountKeys": [],
-                                    "signatures": [sig_str],
-                                }
-                            }),
-                        };
-                        txs.push(entry);
-                    }
-                    obj.insert("transactions".to_string(), Value::Array(txs));
-                }
-                _ => {
-                    let mut txs = Vec::with_capacity(blk.signatures.len());
-                    for sig_str in &blk.signatures {
-                        let stored = decode_signature(sig_str)
-                            .and_then(|s| db.get_tx(&s).ok().flatten());
-                        let entry = match stored {
-                            Some(tx) => {
-                                format_stored_tx_as_block_full(sig_str, &tx, &enc_owned, &db)
-                            }
-                            None => json!({
-                                "meta": Value::Null,
-                                "transaction": {
-                                    "signatures": [sig_str],
-                                    "message": { "accountKeys": [] },
-                                }
-                            }),
-                        };
-                        txs.push(entry);
-                    }
-                    obj.insert("transactions".to_string(), Value::Array(txs));
-                }
-            }
-
-            Ok(Some(Value::Object(obj)))
-        })
-        .await;
-
-        match db_res {
-            Ok(Ok(Some(val))) => {
-                return ok_outcome(id, val, "blood-state");
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
-        }
-
-        // Localhost Blood SVM explorer fallback (0 external RPC).
-        if let Some(svm_blk) = self
-            .fetch_node_json(&format!("/market/explorer/block/{slot}"), false)
-            .await
-        {
-            if let Some(formatted) = format_svm_block_as_rpc(slot, &svm_blk, tx_details) {
-                return ok_outcome(id, formatted, "blood-svm");
-            }
-        }
-
-        ok_outcome(id, Value::Null, "blood-state")
-    }
-
     // -----------------------------------------------------------------------
     // Zero-Index Standard Solana RPC Methods (Rent, Genesis, Schedule, Votes, Block Ranges)
     // -----------------------------------------------------------------------
@@ -4663,394 +4482,6 @@ impl RpcEngine {
                 }),
                 "blood-state",
             ),
-            Ok(Err(err)) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("state db error: {err}"),
-                "blood-state",
-            ),
-            Err(err) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("blocking task error: {err}"),
-                "blood-state",
-            ),
-        }
-    }
-
-    async fn rpc_get_block_time(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(slot) = param_arr_get(params, 0).and_then(Value::as_u64) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "slot must be a non-negative integer",
-                "blood-state",
-            );
-        };
-
-        let db = Arc::clone(&self.db);
-        let db_res = tokio::task::spawn_blocking(move || db.get_block(slot)).await;
-
-        match db_res {
-            Ok(Ok(Some(blk))) => {
-                let val = if blk.block_time > 0 {
-                    json!(blk.block_time)
-                } else {
-                    Value::Null
-                };
-                return ok_outcome(id, val, "blood-state");
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
-        }
-
-        // Optional localhost Blood SVM explorer fallback (0 external RPC).
-        if let Some(svm_blk) = self
-            .fetch_node_json(&format!("/market/explorer/block/{slot}"), false)
-            .await
-        {
-            let blk = svm_blk.get("block").unwrap_or(&svm_blk);
-            if let Some(at) = json_u64_any(blk, &["at", "blockTime", "block_time"]).filter(|&v| v > 0)
-            {
-                let ts = if at > 1_000_000_000_000 { at / 1000 } else { at };
-                return ok_outcome(id, json!(ts), "blood-svm");
-            }
-        }
-
-        ok_outcome(id, Value::Null, "blood-state")
-    }
-
-    async fn rpc_get_blocks(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(start_slot) = param_arr_get(params, 0).and_then(Value::as_u64) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "startSlot must be a non-negative integer",
-                "blood-state",
-            );
-        };
-
-        let end_slot: Option<u64> = match param_arr_get(params, 1) {
-            None | Some(Value::Null) => {
-                if let Err(msg) = validate_optional_config_arg(params, 2) {
-                    return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-                }
-                None
-            }
-            Some(Value::Number(n)) => {
-                let Some(end) = n.as_u64() else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "endSlot must be a non-negative integer",
-                        "blood-state",
-                    );
-                };
-                if let Err(msg) = validate_optional_config_arg(params, 2) {
-                    return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-                }
-                Some(end)
-            }
-            Some(Value::Object(_)) => {
-                if param_arr_get(params, 2).is_some_and(|v| !v.is_null()) {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Unexpected parameter after config object",
-                        "blood-state",
-                    );
-                }
-                None
-            }
-            Some(_) => {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "endSlot must be a non-negative integer or config object",
-                    "blood-state",
-                );
-            }
-        };
-
-        if let Some(end) = end_slot {
-            if end < start_slot {
-                return ok_outcome(id, json!([]), "blood-state");
-            }
-            if end - start_slot > MAX_GET_BLOCKS_RANGE {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Slot range too large; max 500000",
-                    "blood-state",
-                );
-            }
-        }
-
-        let db = Arc::clone(&self.db);
-        let db_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u64>> {
-            let indexed = db.indexed_slot();
-            if indexed == 0 {
-                if start_slot == 0 && db.get_block(0)?.is_some() {
-                    return Ok(vec![0]);
-                }
-                return Ok(Vec::new());
-            }
-
-            let hi = match end_slot {
-                Some(e) => e.min(indexed),
-                None => start_slot.saturating_add(MAX_GET_BLOCKS_RANGE).min(indexed),
-            };
-            if start_slot > hi {
-                return Ok(Vec::new());
-            }
-
-            let span = hi - start_slot;
-            if span <= 4_096 {
-                let mut slots = Vec::with_capacity((span as usize + 1).min(1_024));
-                for s in start_slot..=hi {
-                    if db.get_block(s)?.is_some() {
-                        slots.push(s);
-                    }
-                }
-                return Ok(slots);
-            }
-
-            // Large range (> 4,096 slots): follow CF_BLOCKS parent_slot chain backwards from
-            // `hi` (or `indexed` when close), bridging skipped-slot gaps cleanly.
-            let mut found: Vec<u64> = Vec::new();
-            let mut cur = if db.get_block(hi)?.is_some() {
-                hi
-            } else {
-                // Probe downward from `hi` across a skipped-slot window to anchor on a real block.
-                let mut anchored = None;
-                let probe_floor = hi.saturating_sub(256).max(start_slot);
-                let mut p = hi;
-                while p > probe_floor {
-                    p -= 1;
-                    if db.get_block(p)?.is_some() {
-                        anchored = Some(p);
-                        break;
-                    }
-                }
-                match anchored {
-                    Some(a) => a,
-                    None if indexed.saturating_sub(hi) <= 4_096 => indexed,
-                    None => return Ok(Vec::new()),
-                }
-            };
-
-            const GAP_BRIDGE_SLOTS: u64 = 64;
-            loop {
-                if let Some(blk) = db.get_block(cur)? {
-                    if blk.slot >= start_slot && blk.slot <= hi {
-                        found.push(blk.slot);
-                    }
-                    if blk.slot <= start_slot {
-                        break;
-                    }
-                    let next = if blk.parent_slot < blk.slot {
-                        blk.parent_slot
-                    } else {
-                        blk.slot - 1
-                    };
-                    if next < start_slot {
-                        break;
-                    }
-                    cur = next;
-                } else {
-                    // Bridge skipped/unlinked slots backwards up to GAP_BRIDGE_SLOTS.
-                    let floor = cur.saturating_sub(GAP_BRIDGE_SLOTS).max(start_slot);
-                    let mut bridged = None;
-                    let mut p = cur;
-                    while p > floor {
-                        p -= 1;
-                        if db.get_block(p)?.is_some() {
-                            bridged = Some(p);
-                            break;
-                        }
-                    }
-                    match bridged {
-                        Some(b) => cur = b,
-                        None => break,
-                    }
-                }
-            }
-
-            found.sort_unstable();
-            found.dedup();
-            Ok(found)
-        })
-        .await;
-
-        match db_res {
-            Ok(Ok(slots)) => ok_outcome(id, json!(slots), "blood-state"),
-            Ok(Err(err)) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("state db error: {err}"),
-                "blood-state",
-            ),
-            Err(err) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("blocking task error: {err}"),
-                "blood-state",
-            ),
-        }
-    }
-
-    async fn rpc_get_first_available_block(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Some(arr) = params.as_array() {
-            if !arr.is_empty() {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "getFirstAvailableBlock does not accept parameters",
-                    "blood-state",
-                );
-            }
-        } else if !params.is_null() {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "getFirstAvailableBlock does not accept parameters",
-                "blood-state",
-            );
-        }
-
-        let db = Arc::clone(&self.db);
-        let db_res = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
-            let indexed = db.indexed_slot();
-            if indexed == 0 {
-                return Ok(0);
-            }
-
-            // Helper: finds the highest stored block within [slot.saturating_sub(radius) ..= slot].
-            let probe_near = |center: u64, radius: u64| -> anyhow::Result<Option<u64>> {
-                let lo = center.saturating_sub(radius);
-                let mut s = center;
-                loop {
-                    if db.get_block(s)?.is_some() {
-                        return Ok(Some(s));
-                    }
-                    if s == lo {
-                        break;
-                    }
-                    s -= 1;
-                }
-                Ok(None)
-            };
-
-            let mut earliest = indexed;
-
-            // Phase 1: fast parent_slot chain walk for up to 128 hops (covers small/recent stores in O(blocks)).
-            let mut hops = 0u32;
-            let mut reached_bottom = false;
-            while hops < 128 {
-                hops += 1;
-                if let Some(blk) = db.get_block(earliest)? {
-                    if blk.slot == 0 {
-                        earliest = 0;
-                        reached_bottom = true;
-                        break;
-                    }
-                    let candidate = if blk.parent_slot < blk.slot {
-                        blk.parent_slot
-                    } else {
-                        blk.slot - 1
-                    };
-                    if db.get_block(candidate)?.is_some() {
-                        earliest = candidate;
-                        continue;
-                    }
-                    // Bridge small skipped-slot gaps up to 64 slots.
-                    if candidate > 0 {
-                        if let Some(prev) = probe_near(candidate - 1, 63)? {
-                            earliest = prev;
-                            continue;
-                        }
-                    }
-                    reached_bottom = true;
-                    break;
-                } else {
-                    reached_bottom = true;
-                    break;
-                }
-            }
-
-            if !reached_bottom && earliest > 0 {
-                // Phase 2: O(log N) exponential backoff + binary search for large multi-million-block stores.
-                let mut step = 128u64;
-                let mut absent_lo = 0u64;
-                while earliest > 0 {
-                    let probe = earliest.saturating_sub(step);
-                    if let Some(found) = probe_near(probe, 32)? {
-                        earliest = found;
-                        if earliest == 0 {
-                            break;
-                        }
-                        step = step.saturating_mul(2);
-                    } else {
-                        absent_lo = probe;
-                        break;
-                    }
-                }
-
-                // Binary search between `absent_lo` (no block within 32 slots) and `earliest` (known block).
-                let mut lo = absent_lo;
-                let mut hi = earliest;
-                while hi.saturating_sub(lo) > 64 {
-                    let mid = lo + (hi - lo) / 2;
-                    if let Some(found) = probe_near(mid, 32)? {
-                        hi = found;
-                    } else {
-                        lo = mid;
-                    }
-                }
-                earliest = hi;
-
-                // Final exact downward scan across the narrow remaining bracket.
-                while earliest > lo {
-                    if let Some(blk) = db.get_block(earliest)? {
-                        let candidate = if blk.parent_slot < blk.slot {
-                            blk.parent_slot
-                        } else {
-                            blk.slot - 1
-                        };
-                        if candidate < earliest && db.get_block(candidate)?.is_some() {
-                            earliest = candidate;
-                            continue;
-                        }
-                    }
-                    if let Some(prev) = probe_near(earliest - 1, 63)? {
-                        earliest = prev;
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            Ok(earliest)
-        })
-        .await;
-
-        match db_res {
-            Ok(Ok(first_slot)) => ok_outcome(id, json!(first_slot), "blood-state"),
             Ok(Err(err)) => err_outcome(
                 id,
                 ERR_INTERNAL_ERROR,
@@ -5918,121 +5349,6 @@ impl RpcEngine {
         ok_outcome(id, Value::Array(out), source)
     }
 
-    async fn rpc_get_recent_performance_samples(
-        &self,
-        id: Value,
-        params: &Value,
-    ) -> DispatchOutcome {
-        let limit = match param_arr_get(params, 0) {
-            None | Some(Value::Null) => 60usize,
-            Some(v) => match v.as_u64() {
-                Some(n) if (1..=720).contains(&n) => n as usize,
-                _ => {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "limit must be an integer between 1 and 720",
-                        "blood-state",
-                    );
-                }
-            },
-        };
-
-        let db = Arc::clone(&self.db);
-        let samples = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
-            let head = db.indexed_slot();
-            if head == 0 {
-                return Ok(Vec::new());
-            }
-
-            let mut out: Vec<Value> = Vec::with_capacity(limit.min(64));
-            let mut cur = head;
-            let mut bucket_end_slot: Option<u64> = None;
-            let mut bucket_end_time: Option<i64> = None;
-            let mut num_slots: u64 = 0;
-            let mut num_txs: u64 = 0;
-            let mut visited = 0usize;
-            let max_walk = limit.saturating_mul(160).min(12_000);
-
-            while visited < max_walk && out.len() < limit {
-                visited += 1;
-                let Some(blk) = db.get_block(cur)? else {
-                    if cur == 0 {
-                        break;
-                    }
-                    cur -= 1;
-                    continue;
-                };
-
-                let end_time = *bucket_end_time.get_or_insert(blk.block_time);
-                let end_slot = *bucket_end_slot.get_or_insert(blk.slot);
-
-                let same_window = if end_time > 0 && blk.block_time > 0 {
-                    end_time.saturating_sub(blk.block_time) < 60
-                } else {
-                    end_slot.saturating_sub(blk.slot) < 150
-                };
-
-                if !same_window && num_slots > 0 {
-                    out.push(json!({
-                        "slot": end_slot,
-                        "numTransactions": num_txs,
-                        "numSlots": num_slots,
-                        "samplePeriodSecs": 60u16,
-                        "numNonVoteTransactions": Value::Null,
-                    }));
-                    bucket_end_slot = Some(blk.slot);
-                    bucket_end_time = Some(blk.block_time);
-                    num_slots = 0;
-                    num_txs = 0;
-                }
-
-                num_slots = num_slots.saturating_add(1);
-                num_txs = num_txs.saturating_add(blk.tx_count as u64);
-
-                if blk.slot == 0 {
-                    break;
-                }
-                cur = if blk.parent_slot < blk.slot {
-                    blk.parent_slot
-                } else {
-                    blk.slot - 1
-                };
-            }
-
-            if num_slots > 0 && out.len() < limit {
-                if let Some(end_slot) = bucket_end_slot {
-                    out.push(json!({
-                        "slot": end_slot,
-                        "numTransactions": num_txs,
-                        "numSlots": num_slots,
-                        "samplePeriodSecs": 60u16,
-                        "numNonVoteTransactions": Value::Null,
-                    }));
-                }
-            }
-
-            Ok(out)
-        })
-        .await;
-
-        match samples {
-            Ok(Ok(list)) => ok_outcome(id, Value::Array(list), "blood-state"),
-            Ok(Err(err)) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("state db error: {err}"),
-                "blood-state",
-            ),
-            Err(err) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("blocking task error: {err}"),
-                "blood-state",
-            ),
-        }
-    }
-
     async fn rpc_get_max_retransmit_slot(&self, id: Value, params: &Value) -> DispatchOutcome {
         if let Some(arr) = params.as_array() {
             if !arr.is_empty() {
@@ -6083,272 +5399,6 @@ impl RpcEngine {
         ok_outcome(id, json!(slot), source)
     }
 
-    async fn rpc_get_block_commitment(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(slot) = param_arr_get(params, 0).and_then(Value::as_u64) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "slot must be a non-negative integer",
-                "blood-state",
-            );
-        };
-
-        let tip = self.current_slot().await.max(self.head_slot_local());
-        let fin_slot = self.resolve_finalized_slot(tip).await;
-        let sched_stake = self.schedule.status().total_stake_lamports;
-        let epoch = self.schedule.epoch_schedule().get_epoch(slot.max(tip));
-        let db = Arc::clone(&self.db);
-        let (has_blk, total_stake) = tokio::task::spawn_blocking(move || {
-            let has_blk = db.get_block(slot).ok().flatten().is_some();
-            let stake = if sched_stake > 0 {
-                sched_stake
-            } else {
-                db.get_epoch_vote_stakes(epoch)
-                    .ok()
-                    .flatten()
-                    .map(|rows| rows.iter().map(|(_, _, s)| *s).fold(0u64, u64::saturating_add))
-                    .unwrap_or(0)
-            };
-            (has_blk, stake)
-        })
-        .await
-        .unwrap_or((false, sched_stake));
-
-        let commitment_arr = if has_blk && slot > fin_slot && slot <= tip {
-            let mut arr = vec![0u64; 32];
-            let depth = tip.saturating_sub(slot).min(31) as usize;
-            arr[depth] = total_stake;
-            json!(arr)
-        } else {
-            Value::Null
-        };
-
-        ok_outcome(
-            id,
-            json!({
-                "commitment": commitment_arr,
-                "totalStake": total_stake,
-            }),
-            "blood-state",
-        )
-    }
-
-    async fn rpc_get_block_production(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Err(msg) = validate_optional_config_arg(params, 0) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 0)) {
-            Ok(c) => c,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-
-        let cfg = param_arr_get(params, 0).and_then(Value::as_object);
-        let identity_filter: Option<[u8; 32]> = match cfg
-            .and_then(|c| c.get("identity"))
-            .filter(|v| !v.is_null())
-        {
-            None => None,
-            Some(v) => match v.as_str().and_then(decode_pubkey) {
-                Some(pk) => Some(pk),
-                None => {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Invalid identity pubkey",
-                        "blood-state",
-                    );
-                }
-            },
-        };
-
-        let tip = self.current_slot().await.max(self.head_slot_local());
-        let ctx_slot = if commitment == CommitmentLevel::Finalized {
-            self.resolve_finalized_slot(tip).await
-        } else {
-            tip
-        };
-        let es = self.schedule.epoch_schedule();
-        let cur_epoch = es.get_epoch(ctx_slot);
-        let epoch_first_slot = es.get_first_slot_in_epoch(cur_epoch);
-
-        let (first_slot, last_slot) = match cfg.and_then(|c| c.get("range")).filter(|v| !v.is_null())
-        {
-            None => (epoch_first_slot, ctx_slot),
-            Some(Value::Object(r)) => {
-                let Some(fs) = r.get("firstSlot").and_then(Value::as_u64) else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "range.firstSlot must be a non-negative integer",
-                        "blood-state",
-                    );
-                };
-                let ls = match r.get("lastSlot").filter(|v| !v.is_null()) {
-                    None => ctx_slot,
-                    Some(v) => match v.as_u64() {
-                        Some(n) => n.min(ctx_slot.max(fs)),
-                        None => {
-                            return err_outcome(
-                                id,
-                                ERR_INVALID_PARAMS,
-                                "range.lastSlot must be a non-negative integer",
-                                "blood-state",
-                            );
-                        }
-                    },
-                };
-                if ls < fs {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "range.lastSlot must be >= range.firstSlot",
-                        "blood-state",
-                    );
-                }
-                (fs, ls)
-            }
-            Some(_) => {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "range must be an object",
-                    "blood-state",
-                );
-            }
-        };
-
-        // Bound slot-by-slot DB inspection to keep latency fast even for wide epoch ranges.
-        let scan_start = first_slot.max(last_slot.saturating_sub(4_096));
-        let db = Arc::clone(&self.db);
-        let sched = Arc::clone(&self.schedule);
-        let by_id = tokio::task::spawn_blocking(move || -> Map<String, Value> {
-            let mut stats: HashMap<[u8; 32], (u64, u64)> = HashMap::new();
-            for s in scan_start..=last_slot {
-                let Some((leader_pk, _)) = sched.leader_for_slot(s) else {
-                    continue;
-                };
-                if let Some(filter_pk) = identity_filter {
-                    if leader_pk != filter_pk {
-                        continue;
-                    }
-                }
-                let produced = db.get_block(s).ok().flatten().is_some();
-                let entry = stats.entry(leader_pk).or_insert((0, 0));
-                entry.0 += 1;
-                if produced {
-                    entry.1 += 1;
-                }
-            }
-            let mut map = Map::with_capacity(stats.len());
-            for (pk, (leader_slots, blocks_produced)) in stats {
-                map.insert(encode_pubkey(&pk), json!([leader_slots, blocks_produced]));
-            }
-            map
-        })
-        .await
-        .unwrap_or_default();
-
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": ctx_slot,
-                },
-                "value": {
-                    "byIdentity": Value::Object(by_id),
-                    "range": {
-                        "firstSlot": first_slot,
-                        "lastSlot": last_slot,
-                    }
-                }
-            }),
-            "blood-state",
-        )
-    }
-
-    async fn rpc_get_blocks_with_limit(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(start_slot) = param_arr_get(params, 0).and_then(Value::as_u64) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "startSlot must be a non-negative integer",
-                "blood-state",
-            );
-        };
-        let Some(limit) = param_arr_get(params, 1).and_then(Value::as_u64) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "limit must be a non-negative integer",
-                "blood-state",
-            );
-        };
-        if limit > MAX_GET_BLOCKS_RANGE {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Limit too large; max 500000",
-                "blood-state",
-            );
-        }
-        if let Err(msg) = validate_optional_config_arg(params, 2) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 2)) {
-            Ok(c) => c,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-
-        if limit == 0 {
-            return ok_outcome(id, json!([]), "blood-state");
-        }
-
-        let tip = self.head_slot_local().max(self.current_slot().await);
-        let max_slot = if commitment == CommitmentLevel::Finalized {
-            self.resolve_finalized_slot(tip).await
-        } else {
-            tip
-        };
-        let db = Arc::clone(&self.db);
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u64>> {
-            let indexed = db.indexed_slot();
-            let hi = indexed.min(max_slot);
-            if indexed == 0 || start_slot > hi {
-                return Ok(Vec::new());
-            }
-            let cap = limit as usize;
-            let mut slots = Vec::with_capacity(cap.min(1_024));
-            let scan_end = start_slot.saturating_add(MAX_GET_BLOCKS_RANGE).min(hi);
-            for s in start_slot..=scan_end {
-                if db.get_block(s)?.is_some() {
-                    slots.push(s);
-                    if slots.len() >= cap {
-                        break;
-                    }
-                }
-            }
-            Ok(slots)
-        })
-        .await;
-
-        match res {
-            Ok(Ok(slots)) => ok_outcome(id, json!(slots), "blood-state"),
-            Ok(Err(err)) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("state db error: {err}"),
-                "blood-state",
-            ),
-            Err(err) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("blocking task error: {err}"),
-                "blood-state",
-            ),
-        }
-    }
-
     async fn rpc_get_identity(&self, id: Value, params: &Value) -> DispatchOutcome {
         if let Some(arr) = params.as_array() {
             if !arr.is_empty() {
@@ -6382,28 +5432,6 @@ impl RpcEngine {
             json!({ "identity": self.proof_signer.pubkey_base58() }),
             "blood-state",
         )
-    }
-
-    async fn rpc_minimum_ledger_slot(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Some(arr) = params.as_array() {
-            if !arr.is_empty() {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "minimumLedgerSlot does not accept parameters",
-                    "blood-state",
-                );
-            }
-        } else if !params.is_null() {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "minimumLedgerSlot does not accept parameters",
-                "blood-state",
-            );
-        }
-        self.rpc_get_first_available_block(id, &Value::Array(Vec::new()))
-            .await
     }
 
     fn rpc_get_highest_snapshot_slot(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -11164,98 +10192,6 @@ fn format_svm_tx_as_rpc(sig: &str, raw: &Value) -> Option<Value> {
     }))
 }
 
-fn format_svm_block_as_rpc(slot: u64, raw: &Value, tx_details: &str) -> Option<Value> {
-    let blk = raw.get("block").unwrap_or(raw);
-    if !blk.is_object() {
-        return None;
-    }
-    let blk_slot = json_u64_any(blk, &["slot"]).unwrap_or(slot);
-    let blockhash = blk
-        .get("hash")
-        .or_else(|| blk.get("blockhash"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if blockhash.is_empty() && blk.get("slot").is_none() {
-        return None;
-    }
-    let parent_slot = json_u64_any(blk, &["parent", "parentSlot", "parent_slot"])
-        .unwrap_or_else(|| blk_slot.saturating_sub(1));
-    let at_ms = json_u64_any(blk, &["at", "blockTime", "block_time"]);
-    let block_time = at_ms.map(|v| if v > 1_000_000_000_000 { v / 1000 } else { v });
-
-    let mut out = Map::new();
-    out.insert("blockHeight".to_string(), Value::Null);
-    out.insert("blockTime".to_string(), json!(block_time));
-    out.insert("blockhash".to_string(), json!(blockhash));
-    out.insert("parentSlot".to_string(), json!(parent_slot));
-    out.insert("previousBlockhash".to_string(), json!(""));
-
-    let raw_txs = raw
-        .get("txs")
-        .or_else(|| raw.get("transactions"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    match tx_details {
-        "none" => {}
-        "signatures" => {
-            let sigs: Vec<String> = raw_txs
-                .iter()
-                .filter_map(|t| {
-                    t.get("sig")
-                        .or_else(|| t.get("signature"))
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                })
-                .collect();
-            out.insert("signatures".to_string(), json!(sigs));
-        }
-        _ => {
-            let txs: Vec<Value> = raw_txs
-                .iter()
-                .filter_map(|t| {
-                    let sig = t
-                        .get("sig")
-                        .or_else(|| t.get("signature"))
-                        .and_then(Value::as_str)?;
-                    let fee = json_u64_any(t, &["fee"]).unwrap_or(5_000);
-                    let meta = match t.get("ok").and_then(Value::as_bool) {
-                        Some(true) => json!({
-                            "err": Value::Null,
-                            "status": { "Ok": Value::Null },
-                            "fee": fee,
-                        }),
-                        Some(false) => {
-                            let err_val = t
-                                .get("err")
-                                .cloned()
-                                .filter(|v| !v.is_null())
-                                .unwrap_or_else(|| json!({ "Custom": 0 }));
-                            json!({
-                                "err": err_val,
-                                "status": { "Err": &err_val },
-                                "fee": fee,
-                            })
-                        }
-                        None => Value::Null,
-                    };
-                    Some(json!({
-                        "meta": meta,
-                        "transaction": {
-                            "signatures": [sig],
-                            "message": { "accountKeys": [] },
-                        }
-                    }))
-                })
-                .collect();
-            out.insert("transactions".to_string(), Value::Array(txs));
-        }
-    }
-
-    Some(Value::Object(out))
-}
-
 // ---------------------------------------------------------------------------
 // Priority Fee Oracle Normalization (Matching `web/src/lib/blood-rpc.ts`)
 // ---------------------------------------------------------------------------
@@ -14472,63 +13408,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rpc_block_time_get_blocks_and_first_available_block() {
-        let (engine, db, _dir) = build_engine(String::new(), "");
-        let headers = HeaderMap::new();
-
-        // Empty DB -> getFirstAvailableBlock returns 0, getBlocks returns [], getBlockTime returns null.
-        let empty_req = serde_json::to_vec(&json!([
-            { "jsonrpc": "2.0", "id": 1, "method": "getFirstAvailableBlock" },
-            { "jsonrpc": "2.0", "id": 2, "method": "getBlocks", "params": [100, 200] },
-            { "jsonrpc": "2.0", "id": 3, "method": "getBlockTime", "params": [100] }
-        ]))
-        .unwrap();
-        let (_, _, empty_res) =
-            read_response_json(engine.handle_post(&headers, Bytes::from(empty_req)).await).await;
-        assert_eq!(empty_res[0]["result"], 0u64);
-        assert_eq!(empty_res[1]["result"], json!([]));
-        assert!(empty_res[2]["result"].is_null());
-
-        for (slot, parent) in [
-            (320_000_498u64, 320_000_497u64),
-            (320_000_499u64, 320_000_498u64),
-            (320_000_502u64, 320_000_499u64), // skipped slots 500 & 501
-        ] {
-            db.put_block_and_txs(
-                &StoredBlock {
-                    slot,
-                    blockhash: encode_pubkey(&[(slot & 0xff) as u8; 32]),
-                    parent_slot: parent,
-                    block_time: 1_750_000_000 + (slot - 320_000_000) as i64,
-                    tx_count: 0,
-                    signatures: Vec::new(),
-                },
-                &[],
-            )
-            .unwrap();
-        }
-
-        let req = serde_json::to_vec(&json!([
-            { "jsonrpc": "2.0", "id": 1, "method": "getBlockTime", "params": [320_000_502u64] },
-            { "jsonrpc": "2.0", "id": 2, "method": "getBlocks", "params": [320_000_495u64, 320_000_505u64] },
-            { "jsonrpc": "2.0", "id": 3, "method": "getBlocks", "params": [320_000_499u64] },
-            { "jsonrpc": "2.0", "id": 4, "method": "getBlocks", "params": [320_000_000u64, 320_500_001u64] },
-            { "jsonrpc": "2.0", "id": 5, "method": "getFirstAvailableBlock" }
-        ]))
-        .unwrap();
-        let (_, _, res) =
-            read_response_json(engine.handle_post(&headers, Bytes::from(req)).await).await;
-        assert_eq!(res[0]["result"], 1_750_000_502i64);
-        assert_eq!(
-            res[1]["result"],
-            json!([320_000_498u64, 320_000_499u64, 320_000_502u64])
-        );
-        assert_eq!(res[2]["result"], json!([320_000_499u64, 320_000_502u64]));
-        assert_eq!(res[3]["error"]["code"], ERR_INVALID_PARAMS);
-        assert_eq!(res[4]["result"], 320_000_498u64);
-    }
-
-    #[tokio::test]
     async fn rpc_get_block_hydrates_real_txs_previous_blockhash_and_height() {
         let (mock_url, _) = spawn_mock_node("k", String::new(), String::new()).await;
         let (engine, db, _dir) = build_engine(mock_url, "k");
@@ -15565,7 +14444,8 @@ mod tests {
         let nodes = res[10]["result"].as_array().unwrap();
         assert!(nodes.iter().any(|n| n["pubkey"] == peer_pk));
         assert!(nodes.iter().any(|n| n["pubkey"] == node_me));
-        assert!(!res[11]["result"].as_array().unwrap().is_empty());
+        // The five blocks do not fill a whole minute.
+        assert_eq!(res[11]["result"], json!([]));
         assert_eq!(res[12]["result"], first_slot + 4);
         assert_eq!(res[13]["result"], first_slot + 4);
         assert_eq!(res[14]["result"]["totalStake"], 100_000_000_000u64);

@@ -5823,6 +5823,19 @@ mod tests {
         )
         .unwrap();
 
+        // The block before it, their height, and that both are finalized: only then nothing can change any more.
+        let parent = StoredBlock {
+            slot: 700_000_099,
+            blockhash: encode_pubkey(&[0x99u8; 32]),
+            parent_slot: 700_000_098,
+            block_time: 1_760_000_099,
+            tx_count: 0,
+            signatures: Vec::new(),
+        };
+        db.put_block_and_txs(&parent, &[]).unwrap();
+        db.note_bank_anchor(700_000_099, 650_000_099, 5_000_000).unwrap();
+        state.rpc.set_votor_finalized_slot(700_000_100);
+
         // 1. GET /v1/slot -> Cache-Control: no-store + CORS + Vary: Accept-Encoding
         let r_slot = client.get(format!("{base}/v1/slot")).send().await.unwrap();
         assert_eq!(r_slot.status(), StatusCode::OK);

@@ -897,6 +897,12 @@ impl StateDb {
         })
     }
 
+    /// The first recorded block of the chain above `slot`.
+    pub fn chain_block_above(&self, slot: u64) -> Result<Option<ChainBlock>> {
+        let next = self.read_chain(|chain| chain.chain_above(slot))?;
+        Ok(next.map(|(slot, row)| ChainBlock::of(slot, &row)))
+    }
+
     /// Looks for the block of a blockhash among the newest block at `slot` and the `max` blocks before it.
     pub fn blockhash_age(&self, hash: &[u8; 32], slot: u64, max: u64) -> Result<BlockhashAge> {
         let Some(newest) = self.chain_block_below(slot)? else {
