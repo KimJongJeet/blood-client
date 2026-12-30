@@ -48,7 +48,7 @@
 //! opened between that base and F and closed since is still in the full snapshot, and the layer is silent.
 //! A new full snapshot goes into empty column families: an old row that it does not have is closed.
 
-use crate::appendvec::scan_appendvec;
+use crate::appendvec::{rent_epoch, scan_appendvec};
 use crate::types::StoredAccount;
 use anyhow::{bail, Result};
 use arc_swap::ArcSwap;
@@ -311,7 +311,7 @@ impl Layer {
         let len = word(8) as usize;
         LayerAccount {
             lamports: word(48),
-            rent_epoch: word(56),
+            rent_epoch: rent_epoch(word(56)),
             owner: record[64..96].try_into().unwrap(),
             executable: record[96] == 1,
             data: &record[136..136 + len],
@@ -347,10 +347,10 @@ impl Layer {
     }
 }
 
+/// The rent epoch does not count, because it depends on the validator that wrote the snapshot.
 fn print_of(seed: KeyState, a: &LayerAccount<'_>) -> u64 {
     let mut h = seed.build_hasher();
     h.write_u64(a.lamports);
-    h.write_u64(a.rent_epoch);
     h.write_u64(u64::from(a.executable) << 32 | a.data.len() as u64);
     h.write(&a.owner);
     h.write(a.data);

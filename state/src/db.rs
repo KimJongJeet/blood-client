@@ -228,6 +228,11 @@ const HOT_ACCOUNT_WRITE_THROUGH_MAX_BATCH: usize = 8_192;
 /// `slot(8) + lamports(8) + owner(32) + executable(1) + rent_epoch(8) + sure(1) + stale(1) + data_len(8) = 67`.
 const STORED_ACCOUNT_HEADER_BYTES: usize = 67;
 
+/// Whether two rows of `accounts` have the same value, at whatever slot. The rent epoch does not count.
+fn is_same_value(a: &[u8], b: &[u8]) -> bool {
+    a.get(8..49) == b.get(8..49) && a.get(57..) == b.get(57..)
+}
+
 const MINT_DECIMALS_SHARDS: usize = 64;
 const MINT_DECIMALS_SHARD_MASK: usize = MINT_DECIMALS_SHARDS - 1;
 /// 64 shards * 16,500 = 1,056,000 cached SPL/Token-2022 mints (~50 MiB total RAM).
@@ -2606,7 +2611,7 @@ impl StateDb {
                         // higher slot is what an unfinished layer has left.
                         RowSource::Layer { slot, first } => {
                             (first..=slot).contains(&stored_slot)
-                                && raw[8..] == item.encoded_acct[8..]
+                                && is_same_value(raw, &item.encoded_acct)
                         }
                     };
                     if keep {

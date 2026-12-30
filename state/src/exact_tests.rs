@@ -265,6 +265,26 @@ fn the_lists_count_as_behind_from_the_moment_the_new_slot_is_visible() {
     assert_eq!((db.exact_epoch() % 2, db.index_epoch() % 2), (0, 0));
 }
 
+/// Some validators write 0 as the rent epoch of every account, and the others `u64::MAX` or an old one.
+#[test]
+fn another_rent_epoch_is_no_change() {
+    let (dir, db) = with_full(&[(A, 1)]);
+    let with = |rent_epoch, lamports| StoredAccount { rent_epoch, ..sol(lamports) };
+    db.apply_layer(layer(100, 200, &[(A, with(0, 10)), (B, with(361, 2)), (C, sol(3))]), false).unwrap();
+    record(&db, 201, 200, &[C]);
+    let report = db.apply_layer(layer(100, 201, &[(A, sol(10)), (B, with(0, 2)), (C, with(0, 4))]), false).unwrap();
+    assert_eq!((report.told, report.changed, report.news), (true, 1, vec![C]));
+    assert!(report.untold.is_empty());
+    drop(db);
+    // Now nobody remembers the values of the last layer, but the rows have them.
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    db.apply_layer(layer(100, 300, &[(A, with(0, 10)), (B, sol(2)), (C, sol(4))]), false).unwrap();
+    for (key, lamports, rent_epoch, slot) in [(A, 10, u64::MAX, 200), (B, 2, 361, 200), (C, 4, u64::MAX, 201)] {
+        let row = db.get_account(&key).unwrap().unwrap();
+        assert_eq!((row.lamports, row.rent_epoch, row.slot), (lamports, rent_epoch, slot));
+    }
+}
+
 /// The rows are written after their old values have left the memory, so somebody may bring these back.
 #[test]
 fn what_is_read_while_rows_are_written_does_not_stay_in_memory() {

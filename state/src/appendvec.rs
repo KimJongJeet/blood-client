@@ -81,6 +81,15 @@ pub const fn calculate_stored_size(data_len: usize) -> usize {
     align_up_8(STORE_META_OVERHEAD + data_len)
 }
 
+/// The rent epoch as Agave has it. Nobody pays rent any more, and it is not in the hash of the bank, so
+/// some validators write 0 into their snapshots where the others have `u64::MAX`.
+pub fn rent_epoch(stored: u64) -> u64 {
+    match stored {
+        0 => u64::MAX,
+        epoch => epoch,
+    }
+}
+
 #[inline]
 fn decode_header(hdr: &[u8; STORE_META_OVERHEAD]) -> HeaderDecode {
     let write_version_obsolete =
@@ -125,7 +134,7 @@ fn decode_header(hdr: &[u8; STORE_META_OVERHEAD]) -> HeaderDecode {
         data_len: data_len_u64 as usize,
         pubkey,
         lamports,
-        rent_epoch,
+        rent_epoch: self::rent_epoch(rent_epoch),
         owner,
         executable: executable_byte == 1,
     })
