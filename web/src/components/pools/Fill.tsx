@@ -96,7 +96,8 @@ function Add({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
       <p className="mt-3.5 flex min-h-8 items-center justify-between gap-4 px-1 text-[16px] font-medium text-white/85">
         Your part of the pool <span className="tabular-nums">{got ? percent(part) : "…"}</span>
       </p>
-      <Cares a={pool.a} b={pool.b} has={free ? [units[0], units[1]] : [books.a.has, books.b.has]} />
+      {/* The price of a pool concerns whoever puts something in, so nothing is said before there is an amount. */}
+      <Cares a={pool.a} b={pool.b} has={free || !typed ? [units[0], units[1]] : [books.a.has, books.b.has]} />
       <Act stage={stage} tell={late(setStage, onDone)} onClick={() => void act()} done="It is in the pool">
         {stage?.at === "done" ? "Add more" : got ? "Add liquidity" : "Enter an amount"}
       </Act>

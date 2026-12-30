@@ -23,6 +23,7 @@ test("a price off the market is bad for whoever fills the pool, in either direct
   assert.equal(off(77_000, [60, null]), null, "nobody knows what a coin without a market is worth");
   assert.equal(off(77_000, []), null, "nor before the prices have come");
   assert.equal(off(0), null, "nor before there is an amount of both");
+  assert.equal(poolOff(SOL, BLOOD, [0n, 0n], COSTS), null, "and a pool that is there says nothing before somebody types");
 });
 
 test("says it in the words of the swap card, and only when there is something to say", () => {
