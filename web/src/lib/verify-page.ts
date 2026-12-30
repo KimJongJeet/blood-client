@@ -87,10 +87,12 @@ function subjectOf(query: string): Subject | null {
   }
 }
 
-/** Some of the newest transactions, the oldest of them first: the proof of a block comes a moment after the block. */
-async function recent(): Promise<string[]> {
-  const { txs = [] } = ((await read("/api/explorer/overview")) ?? {}) as { txs?: { sig: string }[] };
-  return txs.map(({ sig }) => sig).filter((sig) => subjectOf(sig) === "tx").reverse().slice(0, 3);
+/** What to show as long as nobody has typed anything. Some of the newest transactions, the oldest of them first, for the
+ *  proof of a block comes a moment after the block. If there are none, the newest block. */
+async function examples(): Promise<[Subject, string][]> {
+  const { txs = [] } = ((await read("/api/explorer/overview").catch(() => null)) ?? {}) as { txs?: { sig: string }[] };
+  const recent = txs.map(({ sig }) => sig).filter((sig) => subjectOf(sig) === "tx").reverse().slice(0, 3);
+  return [...recent.map((sig): [Subject, string] => ["tx", sig]), ["block", "latest"]];
 }
 
 async function leaderOf(slot: unknown): Promise<string | null> {
@@ -105,20 +107,21 @@ const MISSING: Record<Subject, string> = {
   block: "We have no proof of it, only of the last two hours.",
 };
 
-/** Asks our node for the proof of a transaction, an address or a slot, and without any of them for that of a recent transaction. */
+/** Asks our node for the proof of a transaction, an address or a slot, and without any of them for that of an example. */
 export async function ask(query = ""): Promise<Asked> {
   const typed = query.trim();
-  const subject = typed ? subjectOf(typed) : "tx";
-  const nothing = { subject: subject ?? "tx", query: typed, proof: null, leader: null };
-  if (!subject) return { ...nothing, problem: "That is no signature, no address and no slot." };
+  const wanted = typed ? subjectOf(typed) : "tx";
+  const nothing = { subject: wanted ?? "tx", query: typed, proof: null, leader: null };
+  if (!wanted) return { ...nothing, problem: "That is no signature, no address and no slot." };
   try {
-    for (const name of typed ? [typed] : await recent()) {
+    const names: [Subject, string][] = typed ? [[wanted, typed]] : await examples();
+    for (const [subject, name] of names) {
       const proof = (await read(atNode(`${PROOFS}/${subject}/${name}${VERSION}`))) as BloodProofBundle | null;
       if (proof?.kind !== subject) continue;
       const leader = await leaderOf(subject === "account" ? proof.l1BlockAnchor?.slot : proof.slot);
-      return { subject, query: name, proof, leader, problem: "" };
+      return { subject, query: name === "latest" ? String(proof.slot) : name, proof, leader, problem: "" };
     }
-    return { ...nothing, problem: typed ? MISSING[subject] : "Our node has no recent transaction right now." };
+    return { ...nothing, problem: typed ? MISSING[wanted] : "Our node has no proof to show right now." };
   } catch {
     return { ...nothing, problem: "Our node cannot be reached right now." };
   }
@@ -289,7 +292,8 @@ export async function check(asked: Asked, ourKey = BLOOD_MAINNET_ATTESTATION_PUB
   const said = { subject, claim, steps, ms: result.totalMs };
 
   if (old) return { outcome: "not proven", title: "Not proven", why: OLD[subject], ...said };
-  if (wrong.length) return { outcome: "refused", title: "Refused", why: wrong[0].why, ...said };
+  const first = steps.find(({ ok }) => ok === false);
+  if (wrong.length) return { outcome: "refused", title: "Refused", why: (wrong.find(({ step }) => step === first?.id) ?? wrong[0]).why, ...said };
   if (!result.valid) return { outcome: "not proven", title: "Not proven", why: "Nobody can say right now who leads this slot.", ...said };
   const [title, why] = PROVEN[subject];
   // Our node says in the receipt itself when it has missed something about the account.

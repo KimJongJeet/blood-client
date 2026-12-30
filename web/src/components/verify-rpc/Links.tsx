@@ -20,7 +20,7 @@ type Props = { address: string; steps: Step[]; honest: Step[]; seen: number; why
 export function Links({ address, steps, honest, seen, why }: Props) {
   const states = steps.map(({ ok }, i): keyof typeof RINGS => (i >= seen || ok === null ? "dark" : ok ? "lit" : "broken"));
   return (
-    <section className="card p-5 sm:p-8 lg:order-first">
+    <section className="card p-5 sm:p-8 xl:order-first">
       <h2 className="font-display text-[28px] leading-[1.13]">The proof</h2>
       <ol className="mt-6">
         <Row picture={DROP} high="h-[51px]" side={SIDES[states[0] === "lit" ? "lit" : "dark"]} name="Question">
@@ -73,7 +73,7 @@ function Line({ name, text, href, tint = "" }: Value & { tint?: string }) {
     <div className={`gap-x-3 sm:flex ${tint}`}>
       {name && <dt className="shrink-0 text-[16px] leading-9 text-white/60 max-sm:-mb-1.5 sm:w-[84px]">{name}</dt>}
       <dd className={`min-w-0 tabular-nums ${text.length > 44 ? "sm:py-1.5" : ""}`}>
-        {/[\s,]/.test(text) ? <span className={`${MONO} leading-9`}>{href ? <Link href={href} prefetch={false} className="transition-colors hover:text-accent">{text}</Link> : text}</span> : <Hash value={text} href={href} />}
+        {/[\s,]/.test(text) ? <span className={`${MONO} block py-1.5 leading-6`}>{href ? <Link href={href} prefetch={false} className="transition-colors hover:text-accent">{text}</Link> : text}</span> : <Hash value={text} href={href} />}
       </dd>
     </div>
   );

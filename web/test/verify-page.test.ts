@@ -68,6 +68,14 @@ test("with nothing typed it takes a recent transaction that has a proof", async 
   assert.equal(questions.length, 4);
 });
 
+test("without any recent transaction it takes the newest block", async (t) => {
+  const latest = { [`${NODE}/v1/proof/block/latest?v=3`]: NEW.block };
+  for (const answers of [latest, { ...latest, "/api/explorer/overview": { txs: [] } }, { ...latest, "/api/explorer/overview": { txs: [{ sig: OLD.tx.txSignature }] } }]) {
+    listen(t, answers);
+    assert.deepEqual(await ask(), GOOD.block);
+  }
+});
+
 test("a good proof holds step by step, and says in plain words what it is about", async () => {
   const [tx, account, block] = [await look(GOOD.tx), await look(GOOD.account), await look(GOOD.block)];
   for (const answer of [tx, account, block]) assert.equal(answer.outcome, "proven", answer.why);
@@ -139,6 +147,7 @@ test("every lie is refused, at the step that it breaks", async () => {
       assert.equal(answer.outcome, "refused", `${subject}: ${name}`);
       assert.equal(answer.steps.find(({ ok }) => ok === false)?.id, breaks[subject][id], `${subject}: ${name}: ${answer.why}`);
       assert.notEqual(answer.why, "This proof does not add up.", `${subject}: ${name}`);
+      if (id === "seal") assert.equal(answer.why, "This is not the seal of the leader.");
     }
     assert.deepEqual(good, before);
   }
@@ -216,7 +225,7 @@ test("where there is no answer it says why, and throws nothing", async (t) => {
   assert.match(await none(NEW.transaction.txSignature), /only of the last two hours/);
   assert.match(await none("487000001"), /only of the last two hours/);
   assert.match(await none(NEW.account.pubkey), /no answer about this address/);
-  assert.match(await none(), /no recent transaction/);
+  assert.match(await none(), /no proof to show/);
   t.mock.method(globalThis, "fetch", async () => {
     throw new TypeError("fetch failed");
   });
