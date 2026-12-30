@@ -100,7 +100,7 @@ export async function BloodRpcApi() {
       <Part id="endpoints">
         <P>
           It speaks Solana&apos;s JSON-RPC, so <C>@solana/web3.js</C> works with it as it is. Every answer comes from
-          our own machine. No other RPC is asked.
+          our own machine, no other RPC is asked. Only bundles go to Jito.
         </P>
         <Table
           label="Addresses"
