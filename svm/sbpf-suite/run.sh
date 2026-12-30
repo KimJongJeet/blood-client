@@ -97,7 +97,7 @@ blood --version | head -1
 SVM_WORK="$WORK/blood" bash "$SVM/compat/build.sh" > "$LOG/build.log" 2>&1 || { tail -20 "$LOG/build.log"; exit 1; }
 mkdir -p "$WORK/broken"
 rsync -a --exclude .blood --exclude fixtures "$SVM/" "$WORK/broken/svm/"
-sed -i 's/^\( *ADD64 => b\.\)add_r64_r64(rd, rs),$/\1sub_r64_r64(rd, rs),/' "$WORK/broken/svm/jit.blood"
+sed -i 's/^\( *ADD64 => hot\.\)add_r64_r64(rd, rs),$/\1sub_r64_r64(rd, rs),/' "$WORK/broken/svm/jit.blood"
 diff "$SVM/jit.blood" "$WORK/broken/svm/jit.blood" | tee "$LOG/broken.diff" || true
 [[ "$(grep -c '^>' "$LOG/broken.diff")" == 1 ]]
 SVM_WORK="$WORK/broken" bash "$WORK/broken/svm/compat/build.sh" > "$LOG/build-broken.log" 2>&1 \

@@ -48,7 +48,7 @@ index 5e665fb..9b499ac 100644
  pub mod debugger;
  pub mod disassembler;
 diff --git a/src/program.rs b/src/program.rs
-index 501e0cd..40daf65 100644
+index 501e0cd..5f6ee1d 100644
 --- a/src/program.rs
 +++ b/src/program.rs
 @@ -378,6 +378,8 @@ impl UnsealedJitProgram {
@@ -60,37 +60,16 @@ index 501e0cd..40daf65 100644
          })
      }
  }
-@@ -390,9 +392,19 @@ pub struct JitProgram {
+@@ -390,6 +392,9 @@ pub struct JitProgram {
      pc_section: Mapping<Read>,
      /// The executable machine code.
      text_section: Mapping<ReadExecute>,
-+    /// The program if Blood Client's JIT compiled it. The two sections are empty then.
++    /// What else there is to know if Blood Client's JIT made the machine code. The pc section is empty then.
 +    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
 +    pub(crate) blood: Option<crate::blood_jit::Program>,
  }
  
  impl JitProgram {
-+    #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
-+    pub(crate) fn from_blood(program: crate::blood_jit::Program) -> Result<Self, EbpfError> {
-+        let mut empty = UnsealedJitProgram::new(0, 1).seal(0)?;
-+        empty.blood = Some(program);
-+        Ok(empty)
-+    }
-+
-     /// Offset in `text_section` for each BPF instruction.
-     #[inline]
-     pub fn pc_section(&self) -> &[u32] {
-@@ -413,6 +425,10 @@ impl JitProgram {
- 
-     /// The length of the host machinecode in bytes
-     pub fn machine_code_length(&self) -> usize {
-+        #[cfg(all(feature = "jit", not(target_os = "windows"), target_arch = "x86_64"))]
-+        if let Some(program) = &self.blood {
-+            return program.machine_code_length();
-+        }
-         self.text_section().len()
-     }
- 
 diff --git a/tests/jit.rs b/tests/jit.rs
 index b7d54b6..ac9b5c9 100644
 --- a/tests/jit.rs

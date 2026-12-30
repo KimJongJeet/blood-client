@@ -29,6 +29,7 @@ pub struct Stretch { length: u64, room: u64, writable: bool }
 /// A stretch in its place: its first address, counted from the start of the input, and where in
 /// `Machine.input` its bytes stand, with `space` for that many of them.
 @derive(Copy)
+@repr(C)
 priv struct Piece { at: u64, length: u64, room: u64, writable: bool, base: u64, space: u64 }
 
 /// What a function gets back when the one it called returns: registers 6 to 9, its frame, its place.

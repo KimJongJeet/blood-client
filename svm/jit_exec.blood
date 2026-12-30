@@ -1,17 +1,8 @@
-/// Strict W^X executable memory allocator and `@indirect` native entry trampoline for the sBPF JIT.
-/// Allocates page-aligned `PROT_READ | PROT_WRITE`, copies emitted x86_64 code + read-only jump table,
-/// and transitions strictly to `PROT_READ | PROT_EXEC` (never RWX).
+/// What the machine code of the JIT and the rest of the program have in common: the block of numbers it works on
+/// (`JitCtx`), and the memory it stands in, which can be written or run, but never both.
 namespace svm
 
-/// Page protection & mapping flags for anonymous JIT code pages.
-priv const JIT_PROT_READ: i32 = 1
-priv const JIT_PROT_WRITE: i32 = 2
-priv const JIT_PROT_EXEC: i32 = 4
-priv const JIT_MAP_PRIVATE: i32 = 0x02
-priv const JIT_MAP_FAILED: u64 = 0xffffffffffffffff
-priv const JIT_PAGE_SIZE: u64 = 4096
-
-/// Why native JIT code allocation or execution failed.
+/// Why there is no machine code.
 @derive(Copy, Eq, Show)
 pub enum JitError {
     MmapFailed
@@ -20,197 +11,185 @@ pub enum JitError {
     UnsupportedArch
     /// A limit of calls inside each other that `JitCtx.call_stack` has no room for.
     TooManyFrames
+    /// A jump out of the text, or a number of 64 bits without its second half. The loader refuses both.
+    BrokenText
+    /// More machine code than `jit_emit` makes of any text.
+    NoRoom
 }
 
-/// ABI-stable context block passed in `RDI` to compiled sBPF native code.
-/// Every field is `u64` (8-byte aligned) so offsets are exact multiples of 8 with zero padding.
+/// What the machine code reads and writes besides the program's memory. It has the address of this in `RDI`.
+///
+/// A program's address is found in the memory of the host by adding the base of the window that it is in: that is
+/// the address of the window's first byte in the host minus the program's address of the same byte. The machine code
+/// tries two windows on the spot, the stack and the one that was used last (`near_..`). Their limits are 7 less than
+/// their lengths, so that one comparison is enough for 1 to 8 bytes. All others, and the last 7 bytes, are looked up
+/// in `area_..` and in the pieces, with the exact length. What is not there either is a question for the host.
 @repr(C)
 pub struct JitCtx {
-    /// sBPF registers `r0..r10` (indices 0..10; padded to 16 entries = 128 bytes).
-    regs: [u64; 16]         // offset 0
-    pc: u64                 // offset 128
-    units: u64              // offset 136
-    call_depth: u64         // offset 144
-    entry_addr: u64         // offset 152
-    pc_table_ptr: u64       // offset 160
-    text_len: u64           // offset 168
-    text_at: u64            // offset 176
-    frame_size: u64         // offset 184
-    stack_ptr: u64          // offset 192
-    stack_len: u64          // offset 200
-    heap_ptr: u64           // offset 208
-    heap_len: u64           // offset 216
-    input_ptr: u64          // offset 224
-    input_len: u64          // offset 232
-    rodata_ptr: u64         // offset 240
-    rodata_len: u64         // offset 248
-    rodata_area: u64        // offset 256
-    near_at: u64            // offset 264
-    near_len: u64           // offset 272
-    near_base: u64          // offset 280
-    near_writable: u64      // offset 288
-    exit_kind: u64          // offset 296
-    fault_code: u64         // offset 304
-    exit_aux: u64           // offset 312
-    exit_aux2: u64          // offset 320
-    /// 64-frame call stack (64 frames * 8 u64s = 512 u64s = 4096 bytes).
-    /// Frame k at offset `328 + k * 64`: `[r6, r7, r8, r9, frame, place, ret_native, 0]`.
-    call_stack: [u64; 512]  // offset 328
+    /// The units that are left. A run of instructions without a jump is paid as a whole, before it begins.
+    units: u64
+    stack_at: u64
+    stack_limit: u64
+    stack_base: u64
+    near_at: u64
+    near_limit: u64
+    /// The same as `near_limit`, or 0 if the program may not write there.
+    near_store_limit: u64
+    near_base: u64
+    /// The place to go on at, and where the machine code stopped.
+    pc: u64
+    /// How many calls are inside each other, times 64.
+    call_off: u64
+    exit_kind: u64
+    exit_aux: u64
+    /// The host's function for system calls, and the one for memory that is in no window. They get the address of
+    /// this block. 0 lets the machine code go on at `pc`, anything else ends it. Without a function the machine code
+    /// stops and says why.
+    host_call: u64
+    host_memory: u64
+    /// 0 if no window can be trusted any more. Then `stack_limit` and the limits of `near` have to be 0 as well.
+    open: u64
+    fault_code: u64
+    /// The registers 0 to 10.
+    regs: [u64; 16]
+    /// One window for each of the first four areas of 4 GB, if it begins where the area begins: how many bytes can
+    /// be read, how many can be written, and the base.
+    area_len: [u64; 4]
+    area_store_len: [u64; 4]
+    area_base: [u64; 4]
+    /// The pieces of the input, sorted: `pieces_len` times a `Piece`. Their `at` counts from `input_at`, and their
+    /// `base` from `input_ptr`.
+    pieces_ptr: u64
+    pieces_len: u64
+    input_at: u64
+    input_ptr: u64
+    /// Whatever the host wants to find here again. The machine code does not look at it.
+    host_data: [u64; 8]
+    /// 64 bytes for each call: the registers 6 to 9, the frame, the place behind the call, its machine code, nothing.
+    call_stack: [u64; 512]
 }
 
-// Byte offsets into `JitCtx` (verified against struct fields above).
-pub const JIT_OFF_REGS: i32 = 0
-pub const JIT_OFF_PC: i32 = 128
-pub const JIT_OFF_UNITS: i32 = 136
-pub const JIT_OFF_CALL_DEPTH: i32 = 144
-pub const JIT_OFF_ENTRY_ADDR: i32 = 152
-pub const JIT_OFF_PC_TABLE_PTR: i32 = 160
-pub const JIT_OFF_TEXT_LEN: i32 = 168
-pub const JIT_OFF_TEXT_AT: i32 = 176
-pub const JIT_OFF_FRAME_SIZE: i32 = 184
-pub const JIT_OFF_STACK_PTR: i32 = 192
-pub const JIT_OFF_STACK_LEN: i32 = 200
-pub const JIT_OFF_HEAP_PTR: i32 = 208
-pub const JIT_OFF_HEAP_LEN: i32 = 216
-pub const JIT_OFF_INPUT_PTR: i32 = 224
-pub const JIT_OFF_INPUT_LEN: i32 = 232
-pub const JIT_OFF_RODATA_PTR: i32 = 240
-pub const JIT_OFF_RODATA_LEN: i32 = 248
-pub const JIT_OFF_RODATA_AREA: i32 = 256
-pub const JIT_OFF_NEAR_AT: i32 = 264
-pub const JIT_OFF_NEAR_LEN: i32 = 272
-pub const JIT_OFF_NEAR_BASE: i32 = 280
-pub const JIT_OFF_NEAR_WRITABLE: i32 = 288
-pub const JIT_OFF_EXIT_KIND: i32 = 296
-pub const JIT_OFF_FAULT_CODE: i32 = 304
-pub const JIT_OFF_EXIT_AUX: i32 = 312
-pub const JIT_OFF_EXIT_AUX2: i32 = 320
-pub const JIT_OFF_CALL_STACK: i32 = 328
+priv const JIT_UNITS: i32 = 0
+priv const JIT_STACK_AT: i32 = 8
+priv const JIT_STACK_LIMIT: i32 = 16
+priv const JIT_STACK_BASE: i32 = 24
+priv const JIT_NEAR_AT: i32 = 32
+priv const JIT_NEAR_LIMIT: i32 = 40
+priv const JIT_NEAR_STORE_LIMIT: i32 = 48
+priv const JIT_NEAR_BASE: i32 = 56
+priv const JIT_PC: i32 = 64
+priv const JIT_CALL_OFF: i32 = 72
+priv const JIT_EXIT_KIND: i32 = 80
+priv const JIT_EXIT_AUX: i32 = 88
+priv const JIT_HOST_CALL: i32 = 96
+priv const JIT_HOST_MEMORY: i32 = 104
+priv const JIT_OPEN: i32 = 112
+priv const JIT_FAULT_CODE: i32 = 120
+priv const JIT_REGS: i32 = 128
+priv const JIT_AREA_LEN: i32 = 256
+priv const JIT_AREA_STORE_LEN: i32 = 288
+priv const JIT_AREA_BASE: i32 = 320
+priv const JIT_PIECES_PTR: i32 = 352
+priv const JIT_PIECES_LEN: i32 = 360
+priv const JIT_INPUT_AT: i32 = 368
+priv const JIT_INPUT_PTR: i32 = 376
+priv const JIT_CALL_STACK: i32 = 448
 
-/// Zero-initialized `JitCtx`.
+// Where the machine code finds the parts of a `Piece`.
+priv const JIT_PIECE_AT: i32 = 0
+priv const JIT_PIECE_LENGTH: i32 = 8
+priv const JIT_PIECE_WRITABLE: i32 = 24
+priv const JIT_PIECE_BASE: i32 = 32
+
+/// A block for a program that has no memory yet.
 pub fn JitCtx.zero() -> JitCtx {
     JitCtx {
-        regs: [0u64; 16]
-        pc: 0
         units: 0
-        call_depth: 0
-        entry_addr: 0
-        pc_table_ptr: 0
-        text_len: 0
-        text_at: 0
-        frame_size: 0
-        stack_ptr: 0
-        stack_len: 0
-        heap_ptr: 0
-        heap_len: 0
-        input_ptr: 0
-        input_len: 0
-        rodata_ptr: 0
-        rodata_len: 0
-        rodata_area: 0
+        stack_at: STACK_AT
+        stack_limit: 0
+        stack_base: 0
         near_at: 0
-        near_len: 0
+        near_limit: 0
+        near_store_limit: 0
         near_base: 0
-        near_writable: 0
+        pc: 0
+        call_off: 0
         exit_kind: 0
-        fault_code: 0
         exit_aux: 0
-        exit_aux2: 0
+        host_call: 0
+        host_memory: 0
+        open: 0
+        fault_code: 0
+        regs: [0u64; 16]
+        area_len: [0u64; 4]
+        area_store_len: [0u64; 4]
+        area_base: [0u64; 4]
+        pieces_ptr: 0
+        pieces_len: 0
+        input_at: INPUT_AT
+        input_ptr: 0
+        host_data: [0u64; 8]
         call_stack: [0u64; 512]
     }
 }
 
-/// Direct libc bindings for strict W^X code memory and indirect native code entry.
+/// The three functions of the C library for pages of memory, and the way into the machine code.
 pub extern service JitOs {
     fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap"
     fn mprotect(addr: u64, bytes: u64, prot: i32) -> i32 = "mprotect"
     fn munmap(addr: u64, bytes: u64) -> i32 = "munmap"
-    @indirect fn enter_jit(
+    /// Runs the machine code at `fp` with the memory of a `Machine`. It works out the bases of its windows itself.
+    @indirect fn enter_machine(
         fp: u64,
         mut ctx: JitCtx,
         @ptr mut stack: [u8],
         @ptr mut heap: [u8],
         @ptr mut input: [u8],
-        @ptr rodata: [u8],
+        @ptr data: [u8],
+        @ptr pieces: [Piece],
     ) -> u64
-    /// The same entry for a host that has the addresses of its memory instead of slices (`jit_host.blood`).
-    @indirect fn enter_host(fp: u64, mut ctx: JitCtx, stack: u64, heap: u64, input: u64, rodata: u64) -> u64
+    /// The same for a host that has filled in the windows itself (`jit_host.blood`).
+    @indirect fn enter_host(fp: u64, mut ctx: JitCtx) -> u64
 }
 
-/// Owned W^X executable mapping holding compiled machine code and its read-only PC dispatch table.
+priv const JIT_READ: i32 = 1
+priv const JIT_WRITE: i32 = 2
+priv const JIT_EXEC: i32 = 4
+priv const JIT_PRIVATE: i32 = 2
+priv const JIT_PAGE: u64 = 4096
+priv const JIT_FAILED: u64 = 0xffffffffffffffff
+
+/// Pages for one program: a table with a line for every place of its text, and the machine code behind it.
 pub struct JitMem {
     base: u64
     map_len: u64
+    /// Where the machine code is entered: with the memory of a `Machine`, and by a host.
+    machine_entry: u64
+    host_entry: u64
     code_len: u64
-    table_off: u64
-    table_len: u64
 }
 
-/// Returns the anonymous mmap flag for the current Unix host.
-priv fn jit_map_anon() -> i32 {
-    if std.os.macos() { 0x1000 } else { 0x20 }
+/// Pages for `length` bytes that can be written, and not run. The system gives a page only when something is written
+/// there, so `length` may be far too much.
+@overflow(wrap)
+pub fn JitMem.reserve(length: u64) -> JitMem needs { JitOs } fails { JitError } {
+    let map_len = (length + JIT_PAGE - 1) & 0xfffffffffffff000
+    let anonymous: i32 = if std.os.macos() { 0x1000 } else { 0x20 }
+    let base = JitOs.mmap(0, map_len, JIT_READ | JIT_WRITE, JIT_PRIVATE | anonymous, -1, 0)
+    if base == 0 || base == JIT_FAILED { fail JitError.MmapFailed }
+    JitMem { base, map_len, machine_entry: 0, host_entry: 0, code_len: 0 }
 }
 
-/// Allocates page-aligned `RW` memory, copies `code` and relocates `pc_offsets` into an 8-byte-aligned
-/// jump table at `base + table_off`, then flips the mapping strictly to `RX` (W^X).
-pub fn JitMem.alloc_wx(code: [u8], pc_offsets: [u64]) -> JitMem needs { JitOs, std.Unsafe } fails { JitError } {
-    if code.len() == 0 { fail JitError.EmptyCode }
-    let code_aligned = (code.len() + 7) & 0xfffffffffffffff8
-    let table_bytes = pc_offsets.len() * 8
-    let total = code_aligned + table_bytes
-    let map_len = (total + JIT_PAGE_SIZE - 1) / JIT_PAGE_SIZE * JIT_PAGE_SIZE
-
-    let addr = JitOs.mmap(0, map_len, JIT_PROT_READ | JIT_PROT_WRITE, JIT_MAP_PRIVATE | jit_map_anon(), -1, 0)
-    if addr == 0 || addr == JIT_MAP_FAILED { fail JitError.MmapFailed }
-
-    let p = std.ffi.MutPtr.from_raw<u8>(addr)
-    let i: u64 = 0
-    while i < code.len() {
-        p.write_at(i, code[i])
-        i += 1
-    }
-    let tp = std.ffi.MutPtr.from_raw<u64>(addr + code_aligned)
-    let k: u64 = 0
-    while k < pc_offsets.len() {
-        tp.write_at(k, addr + pc_offsets[k])
-        k += 1
-    }
-
-    let rc = JitOs.mprotect(addr, map_len, JIT_PROT_READ | JIT_PROT_EXEC)
-    if rc != 0 {
-        let _ = JitOs.munmap(addr, map_len)
-        fail JitError.MprotectFailed
-    }
-
-    JitMem {
-        base: addr
-        map_len
-        code_len: code.len()
-        table_off: code_aligned
-        table_len: pc_offsets.len()
-    }
+/// From now on the pages can be run, and not written.
+pub fn JitMem.seal(mem: JitMem) needs { JitOs } fails { JitError } {
+    if JitOs.mprotect(mem.base, mem.map_len, JIT_READ | JIT_EXEC) != 0 { fail JitError.MprotectFailed }
 }
 
-/// Absolute address of the read-only native PC dispatch table.
-pub fn JitMem.table_addr(mem: JitMem) -> u64 { mem.base + mem.table_off }
-
-/// Releases the W^X mapping via `munmap`. Idempotent if already freed.
+/// Gives the pages back. The second time it does nothing.
 pub fn JitMem.free(mut mem: JitMem) needs { JitOs } {
-    if mem.base != 0 && mem.map_len != 0 {
+    if mem.map_len != 0 {
         let _ = JitOs.munmap(mem.base, mem.map_len)
         mem.base = 0
         mem.map_len = 0
     }
-}
-
-/// Invokes the compiled native prologue at `mem.base` with live borrowed VM memory slices.
-pub fn jit_enter_native(
-    mem: JitMem,
-    mut ctx: JitCtx,
-    mut stack: [u8],
-    mut heap: [u8],
-    mut input: [u8],
-    rodata: [u8],
-) -> u64 needs { JitOs } {
-    JitOs.enter_jit(mem.base, mut ctx, mut stack, mut heap, mut input, rodata)
 }

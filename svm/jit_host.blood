@@ -1,6 +1,7 @@
 /// The machine code of `jit.blood` for a host that has loaded the program by itself, and that keeps its memory and
 /// its system calls: Solana's own test suite runs our machine code this way (`sbpf-suite/`). Between two calls the
-/// host holds plain numbers, and nothing that lives on the heap of this library.
+/// host holds plain numbers, and nothing that lives on the heap of this library. The memory for the machine code
+/// is the host's as well.
 ///
 /// There is no interpreter behind this. Where the machine code cannot go on, the host hears why and at which place.
 namespace svm
@@ -10,14 +11,10 @@ namespace svm
 pub struct JitSpec {
     /// Of the instructions, 0 to 3.
     version: u64
-    /// Where in the text it begins.
-    entry: u64
     /// The address of the text, for calls that find their way at run time.
     text_at: u64
     /// How far a call moves the frame, 0 where the program does that itself.
     frame: u64
-    /// The upper half of the addresses of what the program can read of its own file.
-    rodata_area: u64
     /// How many calls inside each other are one too many, 64 at the most.
     deepest: u64
 }
@@ -25,129 +22,225 @@ pub struct JitSpec {
 /// The machine code of a program, as the host holds it.
 @repr(C)
 pub struct JitImage {
-    base: u64
-    map_len: u64
+    /// How many bytes of memory the machine code can need at the most (`jit_host_read`), and the address of that
+    /// memory, a multiple of 16: the host fills this in for `jit_host_write`.
+    room: u64
+    memory: u64
+    /// Where in this memory the second stretch of the machine code begins, and where that ends: nothing behind it
+    /// was written to. The host has to make the memory in front of it executable, and no longer writable.
+    cold_at: u64
+    used: u64
     code_len: u64
-    /// The address of the table that has the address of the machine code for every place in the text.
-    table: u64
-    text_len: u64
-    text_at: u64
-    frame: u64
-    rodata_area: u64
+    /// The address of a function of the C language that gets the address of a `JitCtx`, runs the program from the
+    /// place `pc` on, and says why it stopped. `jit_host_run` calls it too.
+    entry: u64
     /// The size of `JitCtx`, so that the host can see whether its own is the same.
     ctx_size: u64
 }
 
-// What `jit_host_compile` says.
+// What `jit_host_read` and `jit_host_write` say.
 priv const JIT_HOST_READY: i32 = 1
 priv const JIT_HOST_REFUSED: i32 = 2
 priv const JIT_HOST_NO_MEMORY: i32 = 3
 
-/// What `jit_host_run` says, besides the exit kinds of `jit.blood`: the system has no memory for `jit_piece`.
-priv const JIT_EXIT_NO_MEMORY: i32 = 7
-
-/// Compiles the text of a program of the host. `functions` has `number << 32 | place` for what the calls of version
-/// 0 to 2 can mean, sorted. `syscalls` has the numbers of the host's system calls: none of them is answered here,
-/// whatever number it has. `words` gets the text as the machine reads it, one word more than the text has.
-pub fn jit_host_compile(
+/// Checks the text of a program of the host, and turns it into words as the machine reads them: `words` has room for
+/// one more than the text has. `functions` has `number << 32 | place` for what the calls of version 0 to 2 can mean,
+/// and `syscalls` the numbers of the host's system calls, both sorted. No system call is answered here, whatever
+/// number it has: the host hears its place in `syscalls`.
+pub fn jit_host_read(
     text: [u8],
     functions: [u64],
     syscalls: [u32],
     spec: JitSpec,
     mut words: [u64],
     mut image: JitImage,
-) -> i32 needs { JitOs, std.Unsafe } {
-    let lowered = try { jit_host_lower(text, spec.version, functions, syscalls)? } catch { _ => return JIT_HOST_REFUSED }
-    if spec.deepest > FRAMES || spec.entry >= lowered.len() { return JIT_HOST_REFUSED }
-    let i: u64 = 0
-    while i < lowered.len() {
-        words[i] = lowered[i]
-        i += 1
-    }
-    let program = Program {
-        version: spec.version
-        text: move lowered
-        entry: spec.entry
-        text_at: spec.text_at
-        frame: spec.frame
-        data: []
-        data_at: spec.rodata_area << 32
-    }
-    let jit = try { Jit.compile_deep(program, spec.deepest)? } catch { _ => return JIT_HOST_NO_MEMORY }
-    image.base = jit.mem.base
-    image.map_len = jit.mem.map_len
-    image.code_len = jit.mem.code_len
-    image.table = jit.mem.table_addr()
-    image.text_len = jit.text_len
-    image.text_at = jit.text_at
-    image.frame = jit.frame
-    image.rodata_area = jit.rodata_area
+) -> i32 {
+    if spec.version > 3 || spec.deepest > FRAMES { return JIT_HOST_REFUSED }
+    let .Some(most) = jit_host_lower(text, spec.version, functions, syscalls, mut words) else { return JIT_HOST_REFUSED }
+    let .Some(plan) = JitPlan.of(words.len(), most) else { return JIT_HOST_NO_MEMORY }
+    image.cold_at = plan.cold_at
+    image.room = plan.end
     image.ctx_size = std.mem.size_of<JitCtx>()
     JIT_HOST_READY
 }
 
-/// Runs the machine code from the place `ctx.pc` on until it stops, and says why. The host has set the registers,
-/// the units, the depth and the four windows on its memory. What it finds there afterwards is what `Jit.run` finds,
-/// but for `JIT_EXIT_OOB`: that means here that no unit is left for the instruction at `ctx.pc`.
+/// Writes the machine code for the words of `jit_host_read` into the memory of the host.
+pub fn jit_host_write(words: [u64], spec: JitSpec, mut image: JitImage) -> i32 needs { std.Unsafe } {
+    let work = JitWork {
+        base: image.memory
+        plan: JitPlan { shared_at: jit_shared_at(words.len()), cold_at: image.cold_at, end: image.room }
+        text_at: spec.text_at
+        frame: spec.frame
+        data_area: 0
+        deepest: spec.deepest
+    }
+    // Whatever stood there before must not look like a jump.
+    let table = std.ffi.MutPtr.from_raw<u64>(image.memory)
+    for i in 0u64..words.len() { table.write_at(i, 0) }
+    let made = try { jit_emit(work, words)? } catch { _ => return JIT_HOST_NO_MEMORY }
+    image.used = made.end
+    image.code_len = made.code_len
+    image.entry = image.memory + made.host_entry
+    JIT_HOST_READY
+}
+
+/// Runs the program from the place `ctx.pc` on until it stops, and says why. The host has set the registers, the
+/// units, the depth and the windows on its memory. This differs in one thing from a call of `JitImage.entry`: where
+/// that stops with `JIT_EXIT_OOB` although units are left, because they do not last to the next jump, this one goes
+/// on to the last of them. What the program asks for on that way is not for `host_memory`, but ends the run.
 @overflow(wrap)
 pub fn jit_host_run(image: JitImage, words: [u64], mut ctx: JitCtx) -> i32 needs { JitOs, std.Unsafe } {
-    ctx.pc_table_ptr = image.table
-    ctx.text_len = image.text_len
-    ctx.text_at = image.text_at
-    ctx.frame_size = image.frame
-    ctx.rodata_area = image.rodata_area
-    ctx.exit_kind = 0
-    ctx.fault_code = 0
-    let (stack, heap, input, rodata) = (ctx.stack_ptr, ctx.heap_ptr, ctx.input_ptr, ctx.rodata_ptr)
-
-    ctx.entry_addr = std.ffi.Ptr.from_raw<u64>(image.table).read_at(ctx.pc)
-    let kind = JitOs.enter_host(image.base, mut ctx, stack, heap, input, rodata).to_i32()
+    let kind = JitOs.enter_host(image.entry, mut ctx).to_i32()
     if kind != JIT_EXIT_OOB || ctx.units == 0 { return kind }
 
+    // The piece counts its places from its own beginning, and that is nothing the host would understand.
     let from = ctx.pc
-    let piece = try { jit_piece(words, from, ctx.units)? } catch { _ => return JIT_EXIT_NO_MEMORY }
-    ctx.entry_addr = piece.mem.base + piece.pc_off[0]
-    kind = JitOs.enter_host(piece.mem.base, mut ctx, stack, heap, input, rodata).to_i32()
-    piece.free()
+    let piece = try { jit_piece(words, from, ctx.units, 0)? } catch { _ => return JIT_EXIT_NO_MEMORY }
+    let host_memory = ctx.host_memory
+    ctx.host_memory = 0
+    ctx.pc = 0
+    kind = JitOs.enter_host(piece.host_entry, mut ctx).to_i32()
     ctx.pc += from
+    ctx.host_memory = host_memory
+    piece.free()
     kind
 }
 
-/// Gives the pages of the machine code back.
-pub fn jit_host_free(image: JitImage) -> i32 needs { JitOs } {
-    JitOs.munmap(image.base, image.map_len)
+// What `jit_host_lower` has to look at besides the registers of an instruction.
+priv const JIT_RULE_NOTHING: u64 = 1
+priv const JIT_RULE_LDDW: u64 = 2
+priv const JIT_RULE_BELOW_32: u64 = 3
+priv const JIT_RULE_BELOW_64: u64 = 4
+priv const JIT_RULE_NOT_ZERO: u64 = 5
+priv const JIT_RULE_SWAP: u64 = 6
+priv const JIT_RULE_FRAME: u64 = 7
+priv const JIT_RULE_JUMP: u64 = 8
+priv const JIT_RULE_CALL: u64 = 9
+priv const JIT_RULE_CALLX: u64 = 10
+
+/// What `elf_lower` does with each of Solana's operations, for the versions 0 to 3: the machine's number for it (the
+/// lowest byte), the highest first register that it may have (bits 8 to 11), one of the rules above (bits 12 to 15),
+/// and how much machine code it can become (`JIT_MOST`, from bit 16 on).
+priv const JIT_RULES: [[u64; 256]; 4] = [jit_rules(0), jit_rules(1), jit_rules(2), jit_rules(3)]
+
+priv fn jit_rules(version: u64) -> [u64; 256] {
+    let rules: [u64; 256] = [0; 256]
+    for raw in 0u64..256 { rules[raw] = jit_rule(raw.to_u8(), version) }
+    rules
 }
 
-/// Turns the text into words for the machine. Calls lead where the host says, and never to one of our own answers
-/// to a system call.
-priv fn jit_host_lower(text: [u8], version: u64, functions: [u64], syscalls: [u32]) -> Vec<u64> fails { BadProgram } {
-    let words = elf_lower(text, version, functions)?
-    let count = words.len() - 1
+priv fn jit_rule(raw: u8, version: u64) -> u64 {
+    // Only these have a number for the machine that depends on how many bits they are for.
+    let swaps = elf_operation(raw, version, 16) != elf_operation(raw, version, 32)
+    let op = elf_operation(raw, version, if swaps { 16 } else { 0 })
+    let moves = raw == ADD64K && (version == 1 || version == 2)
+    let rule: u64 = match op {
+        NOTHING => JIT_RULE_NOTHING,
+        LDDW => JIT_RULE_LDDW,
+        LSH32K | RSH32K | ARSH32K => JIT_RULE_BELOW_32,
+        LSH64K | RSH64K | ARSH64K => JIT_RULE_BELOW_64,
+        DIV32K | MOD32K | DIV64K | MOD64K | UDIV64K | UREM64K | SDIV32K | SDIV64K | SREM32K | SREM64K => JIT_RULE_NOT_ZERO,
+        CALL => JIT_RULE_CALL,
+        CALLX => JIT_RULE_CALLX,
+        _ => {
+            if swaps { JIT_RULE_SWAP } else if moves { JIT_RULE_FRAME } else if elf_jumps(op) { JIT_RULE_JUMP } else { 0 }
+        }
+    }
+    let highest: u64 = if elf_stores(op) || moves { 10 } else { 9 }
+    op.to_u64() | (highest << 8) | (rule << 12) | (jit_most(op) << 16)
+}
+
+/// Turns the text into words for the machine, as `elf_lower` does, but in the memory of the host. Calls lead where
+/// the host says, and never to one of our own answers to a system call. The result is the sum of `JIT_MOST`, or
+/// nothing if the program breaks a rule.
+@overflow(wrap)
+priv fn jit_host_lower(
+    text: [u8],
+    version: u64,
+    functions: [u64],
+    syscalls: [u32],
+    mut words: [u64],
+) -> Option<JitMost> {
+    let count = text.len() / 8
+    if count == 0 || text.len() % 8 != 0 || words.len() != count + 1 { return .None }
+    let most = JitMost { hot: 0, cold: 0 }
     let i: u64 = 0
     while i < count {
         let w = std.bytes.load_u64_le(text, 8 * i)
-        if w.to_u8() == LDDW { i += 1 }
-        if w.to_u8() == CALL { words[i] = jit_host_call(w, i, count, version, functions, syscalls) }
+        let rule = JIT_RULES[version][w & 0xff]
+        let d = (w >> 8) & 15
+        let s = (w >> 12) & 15
+        if d > (rule >> 8) & 15 || s > 10 { return .None }
+        most.hot += (rule >> 16) & 0xff
+        most.cold += rule >> 24
+        let number = w >> 32
+        w = (w & 0xffffffffffffff00) | (rule & 0xff)
+        let kind = (rule >> 12) & 15
+        if kind != 0 {
+            match kind {
+                JIT_RULE_LDDW => {
+                    // It takes two places, the second one without an operation.
+                    if i + 1 == count || text[8 * i + 8] != 0 { return .None }
+                    words[i] = w
+                    i += 1
+                    w = std.bytes.load_u64_le(text, 8 * i)
+                }
+                JIT_RULE_BELOW_32 => if number >= 32 { return .None },
+                JIT_RULE_BELOW_64 => if number >= 64 { return .None },
+                JIT_RULE_NOT_ZERO => if number == 0 { return .None },
+                JIT_RULE_SWAP => {
+                    let op = elf_operation(text[8 * i], version, number)
+                    if op == NOTHING { return .None }
+                    w = (w & 0xffffffffffffff00) | op.to_u64()
+                }
+                JIT_RULE_FRAME => if d == 10 && number % 64 != 0 { return .None },
+                JIT_RULE_JUMP => {
+                    let to = i + 1 + vm_offset(w)
+                    if to >= count || text[8 * to] == 0 { return .None }
+                }
+                JIT_RULE_CALL => w = jit_host_call(i, count, s, number, version, functions, syscalls),
+                JIT_RULE_CALLX => {
+                    // Each version has the register in another place.
+                    let r = if version < 2 { number } else if version == 2 { s } else { d }
+                    if r > 9 { return .None }
+                    w = CALLX.to_u64() | (r << 12)
+                }
+                _ => return .None,
+            }
+        }
+        words[i] = w
         i += 1
     }
-    words
+    words[count] = BEHIND.to_u64()
+    .Some(most)
 }
 
 /// Where a call of the host's program leads: to a system call of the host, into the text, or nowhere, which is the
 /// program's end if it ever gets there.
-priv fn jit_host_call(w: u64, i: u64, count: u64, version: u64, functions: [u64], syscalls: [u32]) -> u64 {
-    let s = (w >> 12) & 15
-    let number = (w >> 32).to_u32()
+@overflow(wrap)
+priv fn jit_host_call(
+    i: u64,
+    count: u64,
+    s: u64,
+    number: u64,
+    version: u64,
+    functions: [u64],
+    syscalls: [u32],
+) -> u64 {
     if version < 3 || s == 0 {
-        for known in syscalls {
-            if known == number { return HOST.to_u64() | (number.to_u64() << 32) }
+        let low: u64 = 0
+        let high = syscalls.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if syscalls[middle].to_u64() < number { low = middle + 1 } else { high = middle }
         }
+        if low < syscalls.len() && syscalls[low].to_u64() == number { return HOST.to_u64() | (low << 32) }
     }
     if version < 3 {
-        let .Some(place) = elf_find(functions, number) else { return NOTHING.to_u64() }
+        let .Some(place) = elf_find(functions, number.to_u32()) else { return NOTHING.to_u64() }
         return CALL.to_u64() | (place << 32)
     }
-    let place = i.to_i64() + 1 + number.to_i32().to_i64()
-    if s != 1 || place < 0 || place >= count.to_i64() { return NOTHING.to_u64() }
-    CALL.to_u64() | (place.to_u64() << 32)
+    let place = i + 1 + number.to_u32().to_i32().to_i64().to_u64()
+    if s != 1 || place >= count { return NOTHING.to_u64() }
+    CALL.to_u64() | (place << 32)
 }

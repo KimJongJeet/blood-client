@@ -616,6 +616,24 @@ test "jit: a limit of calls inside each other that is lower than Solana's" {
     }
 }
 
+/// What a host does before its program can run. The pages for the machine code are its own, and `mem` has them.
+fn jit_test_host(
+    text: [u8],
+    functions: [u64],
+    syscalls: [u32],
+    spec: JitSpec,
+    mut words: [u64],
+    mut image: JitImage,
+) -> JitMem needs { JitOs, std.Unsafe } fails { JitError } {
+    assert jit_host_read(text, functions, syscalls, spec, mut words, mut image) == JIT_HOST_READY
+    let mem = JitMem.reserve(image.room)?
+    image.memory = mem.base
+    assert jit_host_write(words, spec, mut image) == JIT_HOST_READY
+    assert image.used <= image.room && image.ctx_size == JIT_CALL_STACK.to_u64() + 512 * 8
+    mem.seal()?
+    mem
+}
+
 test "jit: a host with a loader, memory and system calls of its own" {
     provide { std.Unsafe } {
         provide { JitOs } {
@@ -635,53 +653,52 @@ test "jit: a host with a loader, memory and system calls of its own" {
             LEAVE                                 // pc 8
         ] { text.push_u64_le(w) }
         let functions: [u64; 2] = [(7 << 32) | 5, (9 << 32) | 1000]
-        let spec = JitSpec { version: 0, entry: 0, text_at: TEXT_AT, frame: FRAME, rodata_area: 1, deepest: FRAMES }
+        let spec = JitSpec { version: 0, text_at: TEXT_AT, frame: FRAME, deepest: FRAMES }
         let words: Vec<u64> = Vec.filled<u64>(10, 0)
-        let image = JitImage { base: 0, map_len: 0, code_len: 0, table: 0, text_len: 0, text_at: 0, frame: 0, rodata_area: 0, ctx_size: 0 }
-        assert jit_host_compile(text.view_of(), functions, [theirs], spec, mut words, mut image) == JIT_HOST_READY
-        assert image.text_len == 9 && image.ctx_size == 328 + 512 * 8
+        let image = JitImage { room: 0, memory: 0, cold_at: 0, used: 0, code_len: 0, entry: 0, ctx_size: 0 }
+        let mem = jit_test_host(text.view_of(), functions, [theirs], spec, mut words, mut image)?
 
         let ctx = JitCtx.zero()
         ctx.units = 100
         assert jit_host_run(image, words.view_of(), mut ctx) == JIT_EXIT_HOST
-        assert ctx.exit_aux == theirs.to_u64() && ctx.pc == 2 && ctx.regs[1] == 5 && ctx.units == 98
+        assert ctx.exit_aux == 0 && ctx.pc == 2 && ctx.regs[1] == 5 && ctx.units == 98
 
         // The host has shown no memory, so it is asked for what the program reads, before that is paid.
         ctx.regs[0] = 1
         assert jit_host_run(image, words.view_of(), mut ctx) == JIT_EXIT_SLOW_MEM
-        assert ctx.exit_aux == 21 && ctx.pc == 6 && ctx.regs[0] == 101 && ctx.units == 95 && ctx.call_depth == 1
+        assert ctx.exit_aux == 21 && ctx.pc == 6 && ctx.regs[0] == 101 && ctx.units == 95 && ctx.call_off == 64
 
         // Two units are enough for pc 7 and the way back, and then there is none for pc 3.
         ctx.pc += 1
         ctx.units = 2
         assert jit_host_run(image, words.view_of(), mut ctx) == JIT_EXIT_OOB
-        assert ctx.pc == 3 && ctx.regs[0] == 1101 && ctx.units == 0 && ctx.call_depth == 0
+        assert ctx.pc == 3 && ctx.regs[0] == 1101 && ctx.units == 0 && ctx.call_off == 0
 
         // The frame of the call to nowhere says where it was made.
         ctx.units = 1
         assert jit_host_run(image, words.view_of(), mut ctx) == JIT_EXIT_FAULT
         assert ctx.fault_code == JIT_FAULT_CALL_OUTSIDE.to_u64() && ctx.pc == 1000
-        assert ctx.units == 0 && ctx.call_depth == 1 && ctx.call_stack[5] == 4
+        assert ctx.units == 0 && ctx.call_off == 64 && ctx.call_stack[5] == 4
 
         // One unit is not enough for the first two instructions, which are one block.
         let short = JitCtx.zero()
         short.units = 1
         assert jit_host_run(image, words.view_of(), mut short) == JIT_EXIT_OOB
         assert short.pc == 1 && short.regs[1] == 5 && short.units == 0
-        assert jit_host_free(image) == 0
+        mem.free()
 
         // Nobody knows the number 9 any more, and only a program that calls it notices.
-        assert jit_host_compile(text.view_of(), functions[0..1], [theirs], spec, mut words, mut image) == JIT_HOST_READY
+        mem = jit_test_host(text.view_of(), functions[0..1], [theirs], spec, mut words, mut image)?
         ctx.pc = 3
         ctx.units = 10
-        ctx.call_depth = 0
+        ctx.call_off = 0
         assert jit_host_run(image, words.view_of(), mut ctx) == JIT_EXIT_FAULT
         assert ctx.fault_code == JIT_FAULT_UNSUPPORTED.to_u64() && ctx.pc == 4 && ctx.units == 9
-        assert jit_host_free(image) == 0
+        mem.free()
 
         // A register that does not exist.
         std.bytes.store_u64_le_slice(mut text, 0, word(0xb7, 11, 0, 0, 5))
-        assert jit_host_compile(text.view_of(), functions, [theirs], spec, mut words, mut image) == JIT_HOST_REFUSED
+        assert jit_host_read(text.view_of(), functions, [theirs], spec, mut words, mut image) == JIT_HOST_REFUSED
         }
     }
 }

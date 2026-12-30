@@ -10,9 +10,9 @@ Package {
             "sol_compat_vm_interp_v1",
             "sol_compat_syscall_execute_v1",
             "sol_compat_vm_syscall_execute_v1",
-            "blood_jit_compile",
+            "blood_jit_read",
+            "blood_jit_write",
             "blood_jit_run",
-            "blood_jit_free",
         ]
     }
     deps: [
