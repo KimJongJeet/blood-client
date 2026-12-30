@@ -4,13 +4,13 @@ import { Check, Copy, WarningCircle, X } from "@phosphor-icons/react";
 import { type ClipboardEvent, type DragEvent, useEffect, useRef, useState } from "react";
 import { usePairs } from "@/lib/launchpad";
 import { calledOwn, check, type Draft, EMPTY, example, fuelOf, PICTURES, pictureWrong, type Wrong } from "@/lib/launchpad-form";
-import { firstBuy, launch, Unsure } from "@/lib/pad/launch";
+import { firstBuy, launch, OtherWallet, Unsure } from "@/lib/pad/launch";
 import { type Box, Panorama as Night } from "@/lib/panorama";
 import { ROCKET } from "@/lib/rocket";
 import { type Stage, Stand } from "@/lib/stand";
 import { useCopied } from "@/lib/use-copied";
 import { usePixels } from "@/lib/use-pixels";
-import { connectWallet } from "@/lib/wallet";
+import { connectWallet, openWalletDialog, wallet } from "@/lib/wallet";
 import { Button, ButtonLink } from "../Button";
 import { Fees, PairRow } from "./Choices";
 import { Fuel, More, MoreButton, Plate } from "./Fields";
@@ -44,10 +44,13 @@ export function Form({ open, onClose }: { open: boolean; onClose: () => void }) 
   const [stand] = useState(() => new Stand());
   const [filled, setDraft] = useState(EMPTY);
   const [more, setMore] = useState(false);
-  const [wrong, setWrong] = useState<Wrong | null>(null);
+  const [refused, setWrong] = useState<(Wrong & { wallet?: string | null }) | null>(null);
   const [stage, setStage] = useState<Stage>("open");
   const [coin, setCoin] = useState<string | null>(null);
   const [face, setFace] = useState<string | null>(null);
+  const { address } = wallet.use();
+  // A wallet that cannot sign this launch is in the way only as long as it is the chosen one.
+  const wrong = refused?.wallet && refused.wallet !== address ? null : refused;
   // The list knows the numbers of a pair as they are now.
   const pairs = usePairs();
   const draft = { ...filled, pair: pairs.find(({ mint }) => mint === filled.pair.mint) ?? filled.pair };
@@ -113,7 +116,7 @@ export function Form({ open, onClose }: { open: boolean; onClose: () => void }) 
     } catch (error) {
       setStage("open");
       if (error instanceof Unsure) setCoin(error.mint);
-      setWrong({ why: error instanceof Error ? error.message : "The coin could not be launched." });
+      setWrong({ why: error instanceof Error ? error.message : "The coin could not be launched.", wallet: error instanceof OtherWallet ? wallet.get().address : null });
     }
   };
 
@@ -159,10 +162,12 @@ export function Form({ open, onClose }: { open: boolean; onClose: () => void }) 
             <div className="z-10 bg-black max-xl:sticky max-xl:bottom-0 max-xl:-mx-4 max-xl:px-4 max-xl:pb-3 max-xl:pt-2.5 max-xl:shadow-[0_-14px_18px_-2px_#000] xl:col-span-2">
               {coin ? (
                 <ButtonLink href={`/screener/${coin}`} className="h-[58px] w-full rounded-[13px] text-[20px]">Open the coin</ButtonLink>
-              ) : stage === "open" ? (
-                <Button onClick={() => void go()} className="h-[58px] w-full rounded-[13px] text-[20px]">Launch</Button>
-              ) : (
+              ) : stage !== "open" ? (
                 <Countdown stage={stage} />
+              ) : wrong?.wallet ? (
+                <Button onClick={() => openWalletDialog("instant")} className="h-[58px] w-full rounded-[13px] text-[20px]">Open the Instant Wallet</Button>
+              ) : (
+                <Button onClick={() => void go()} className="h-[58px] w-full rounded-[13px] text-[20px]">Launch</Button>
               )}
               <p aria-live="polite" className="mt-2 flex min-h-[48px] items-center justify-center gap-2 text-center text-[16px] leading-[1.5] text-white/75 sm:min-h-[24px]">
                 {wrong ? <span className="flex items-center gap-2 text-white"><WarningCircle size={20} weight="fill" className="shrink-0 text-accent" />{wrong.why}</span> : coin ? <Address mint={coin} /> : example(draft)}
