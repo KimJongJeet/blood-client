@@ -12,6 +12,7 @@ mod refusal;
 mod signatures;
 mod supply;
 mod transactions;
+mod votes;
 
 use self::blocks::{is_lasting, SampleCache};
 use self::chain::{asks_for_newest, epoch_info, RecentBlockhash};
@@ -3731,166 +3732,6 @@ impl RpcEngine {
         }
 
         ok_outcome(id, Value::Object(out), "blood-state")
-    }
-
-    async fn rpc_get_vote_accounts(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let mut vote_filter: Option<[u8; 32]> = None;
-        if let Some(cfg_val) = param_arr_get(params, 0).filter(|v| !v.is_null()) {
-            let Some(cfg) = cfg_val.as_object() else {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Optional config parameter must be an object",
-                    "blood-state",
-                );
-            };
-            if let Some(vp_val) = cfg.get("votePubkey").filter(|v| !v.is_null()) {
-                let Some(vp_str) = vp_val.as_str() else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "votePubkey must be a base58 pubkey string",
-                        "blood-state",
-                    );
-                };
-                let Some(pk) = decode_pubkey(vp_str) else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Invalid votePubkey",
-                        "blood-state",
-                    );
-                };
-                vote_filter = Some(pk);
-            }
-            if let Some(v) = cfg.get("keepUnstakedDelinquents").filter(|v| !v.is_null()) {
-                if !v.is_boolean() {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "keepUnstakedDelinquents must be a boolean",
-                        "blood-state",
-                    );
-                }
-            }
-            if let Some(v) = cfg.get("delinquentSlotDistance").filter(|v| !v.is_null()) {
-                if v.as_u64().is_none() {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "delinquentSlotDistance must be a non-negative integer",
-                        "blood-state",
-                    );
-                }
-            }
-        }
-
-        let sched_status = self.schedule.status();
-        let es = self.schedule.epoch_schedule();
-        let cur_slot = self.head_slot_local().max(sched_status.current_slot);
-        let target_epoch = if sched_status.ready && sched_status.epoch > 0 {
-            sched_status.epoch
-        } else if cur_slot > 0 {
-            es.get_epoch(cur_slot)
-        } else {
-            0
-        };
-
-        let db = Arc::clone(&self.db);
-        let db_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
-            // 1. Fast O(1) point read of active epoch frozen vote stakes from CF_EPOCH_STAKES.
-            let mut vote_stakes = db.get_epoch_vote_stakes(target_epoch)?;
-            if vote_stakes.as_ref().is_none_or(Vec::is_empty) && target_epoch > 0 {
-                vote_stakes = db.get_epoch_vote_stakes(target_epoch.saturating_sub(1))?;
-            }
-            if vote_stakes.as_ref().is_none_or(Vec::is_empty) {
-                vote_stakes = db.get_epoch_vote_stakes(target_epoch.saturating_add(1))?;
-            }
-
-            // 2. Fallback: aggregate mirrored Stake + Vote accounts directly from CF_EPOCH_STAKES.
-            if vote_stakes.as_ref().is_none_or(Vec::is_empty) {
-                let (stakes, votes, sysvars) = db.scan_mirrored_stake_vote()?;
-                if !stakes.is_empty() && !votes.is_empty() {
-                    let history = sysvars
-                        .get(&SYSVAR_STAKE_HISTORY_ID)
-                        .map(|a| parse_stake_history(&a.data))
-                        .unwrap_or_default();
-                    let agg = aggregate_vote_stakes(
-                        target_epoch.saturating_sub(1),
-                        &stakes,
-                        &votes,
-                        &history,
-                    );
-                    if !agg.is_empty() {
-                        vote_stakes = Some(agg);
-                    }
-                }
-            }
-
-            // 3. Final fallback: node stakes from CF_EPOCH_STAKES.
-            let entries: Vec<([u8; 32], [u8; 32], u64)> = match vote_stakes {
-                Some(v) if !v.is_empty() => v,
-                _ => match db.get_epoch_stakes(target_epoch)? {
-                    Some(ns) => ns.into_iter().map(|(n, s)| (n, n, s)).collect(),
-                    None => Vec::new(),
-                },
-            };
-
-            let mut current = Vec::with_capacity(if vote_filter.is_some() { 1 } else { entries.len() });
-            for (vote_pk, node_pk, stake) in entries {
-                if let Some(ref want) = vote_filter {
-                    if vote_pk != *want {
-                        continue;
-                    }
-                }
-                let vote_acct_opt = if vote_filter.is_some() {
-                    db.get_account(&vote_pk).ok().flatten()
-                } else {
-                    db.get_account_hot_arc(&vote_pk)
-                        .flatten()
-                        .map(|a| (*a).clone())
-                };
-                let commission = vote_acct_opt
-                    .as_ref()
-                    .and_then(|a| extract_vote_account_commission(&a.data))
-                    .unwrap_or(0);
-                current.push(json!({
-                    "votePubkey": encode_pubkey(&vote_pk),
-                    "nodePubkey": encode_pubkey(&node_pk),
-                    "activatedStake": stake,
-                    "epochVoteAccount": true,
-                    "commission": commission,
-                    "lastVote": 0,
-                    "epochCredits": [],
-                    "rootSlot": 0,
-                }));
-            }
-            Ok(current)
-        })
-        .await;
-
-        match db_res {
-            Ok(Ok(current)) => ok_outcome(
-                id,
-                json!({
-                    "current": current,
-                    "delinquent": [],
-                }),
-                "blood-state",
-            ),
-            Ok(Err(err)) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("state db error: {err}"),
-                "blood-state",
-            ),
-            Err(err) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("blocking task error: {err}"),
-                "blood-state",
-            ),
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -9039,23 +8880,6 @@ fn err_option_to_json(err: Option<String>) -> Value {
     }
 }
 
-fn extract_vote_account_commission(data: &[u8]) -> Option<u8> {
-    if data.len() < 4 {
-        return None;
-    }
-    let tag = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    if tag <= 2 && data.len() >= 69 {
-        let comm = data[68];
-        if comm <= 100 {
-            return Some(comm);
-        }
-    } else if tag == 3 && data.len() >= 134 {
-        let bps = u16::from_le_bytes([data[132], data[133]]);
-        return Some((bps / 100).min(100) as u8);
-    }
-    None
-}
-
 // ---------------------------------------------------------------------------
 // Priority Fee Oracle Normalization (Matching `web/src/lib/blood-rpc.ts`)
 // ---------------------------------------------------------------------------
@@ -12203,71 +12027,6 @@ mod tests {
         let slots_b = map_b[&encode_pubkey(&val_b)].as_array().unwrap();
         assert!(!slots_b.is_empty());
         assert_eq!(slots_a.len() + slots_b.len(), 432_000);
-    }
-
-    #[tokio::test]
-    async fn rpc_vote_accounts_all_and_filtered() {
-        let dir = tempdir().unwrap();
-        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
-        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
-        let schedule = Arc::new(ScheduleManager::new());
-
-        let epoch = 740u64;
-        let first_slot = epoch * 432_000;
-        let val_a = [0xA1u8; 32];
-        let val_b = [0xB2u8; 32];
-        let vote_a = [0xC1u8; 32];
-        let vote_b = [0xC2u8; 32];
-        let vote_stakes = vec![
-            (vote_a, val_a, 70_000_000_000u64),
-            (vote_b, val_b, 30_000_000_000u64),
-        ];
-        db.put_epoch_vote_stakes(epoch, &vote_stakes).unwrap();
-        let epoch_sched = compute_vote_keyed_leader_schedule(epoch, vote_stakes, 432_000, first_slot)
-            .expect("compute epoch 740 schedule");
-        schedule.set_active_schedule(epoch_sched, "chacha20-manifest", true);
-
-        // VoteStateV3 account with commission = 7%.
-        let mut vote_acct_data = vec![0u8; 128];
-        vote_acct_data[0..4].copy_from_slice(&2u32.to_le_bytes());
-        vote_acct_data[4..36].copy_from_slice(&val_a);
-        vote_acct_data[68] = 7;
-        db.put_account(
-            &vote_a,
-            &StoredAccount {
-                slot: 320_000_500,
-                lamports: 27_000_000,
-                owner: crate::types::VOTE_PROGRAM_ID,
-                executable: false,
-                rent_epoch: 0,
-                sure: true,
-                stale: false,
-                data: vote_acct_data,
-            },
-        )
-        .unwrap();
-
-        let engine = RpcEngine::new(Arc::clone(&db), jito, schedule, String::new(), String::new());
-        let headers = HeaderMap::new();
-
-        let req = serde_json::to_vec(&json!([
-            { "jsonrpc": "2.0", "id": 1, "method": "getVoteAccounts" },
-            { "jsonrpc": "2.0", "id": 2, "method": "getVoteAccounts", "params": [{ "votePubkey": encode_pubkey(&vote_a) }] },
-            { "jsonrpc": "2.0", "id": 3, "method": "getVoteAccounts", "params": [{ "votePubkey": "not-a-pubkey" }] }
-        ]))
-        .unwrap();
-        let (_, _, res) =
-            read_response_json(engine.handle_post(&headers, Bytes::from(req)).await).await;
-        assert_eq!(res[0]["result"]["current"].as_array().unwrap().len(), 2);
-        assert!(res[0]["result"]["delinquent"].as_array().unwrap().is_empty());
-
-        let filtered = res[1]["result"]["current"].as_array().unwrap();
-        assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered[0]["votePubkey"], encode_pubkey(&vote_a));
-        assert_eq!(filtered[0]["nodePubkey"], encode_pubkey(&val_a));
-        assert_eq!(filtered[0]["activatedStake"], 70_000_000_000u64);
-        assert_eq!(filtered[0]["commission"], 7u64);
-        assert_eq!(res[2]["error"]["code"], ERR_INVALID_PARAMS);
     }
 
     #[tokio::test]
