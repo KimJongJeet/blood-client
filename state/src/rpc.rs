@@ -17,6 +17,7 @@ mod votes;
 use self::blocks::{is_lasting, SampleCache};
 use self::chain::{asks_for_newest, epoch_info, RecentBlockhash};
 use self::refusal::{ERR_BLOCK_CLEANED_UP, ERR_BLOCK_NOT_AVAILABLE, ERR_SLOT_SKIPPED};
+use crate::db::lists::ListOf;
 use crate::db::{CachedOwnerToken, StateDb, SYSVAR_STAKE_HISTORY_ID};
 use crate::events::{FeeOracleSnapshot, SubscriptionHub};
 use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
@@ -3093,7 +3094,7 @@ impl RpcEngine {
     /// Runs `read` over the indexes for a list that is complete at the slot returned with it.
     async fn read_list<T, F>(
         &self,
-        subject: [u8; 32],
+        list: impl Into<ListOf>,
         at: ReadAt,
         read: F,
     ) -> Result<(u64, T), NotExact>
@@ -3101,7 +3102,7 @@ impl RpcEngine {
         T: Send + 'static,
         F: Fn(&StateDb) -> anyhow::Result<T> + Send + Sync + 'static,
     {
-        exact::read_list(&self.db, subject, at, read).await
+        exact::read_list(&self.db, list, at, read).await
     }
 
     async fn rpc_get_token_accounts_by_owner(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -4638,8 +4639,9 @@ impl RpcEngine {
             Ok(at) => at,
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
+        let list = ListOf::Program(program_id, data_size, memcmp.clone());
         let found = self
-            .read_list(program_id, at, move |db| {
+            .read_list(list, at, move |db| {
                 let (rows, next_cursor) = db.get_program_accounts_indexed(
                     &program_id,
                     data_size,

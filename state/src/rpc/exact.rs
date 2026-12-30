@@ -14,6 +14,7 @@ use super::{
     encode_pubkey, err_outcome, err_outcome_with_data, json, param_arr_get, DispatchOutcome, Value,
     ACCOUNT_STALE_ERROR_MSG, ERR_ACCOUNT_STALE, ERR_INTERNAL_ERROR,
 };
+use crate::db::lists::ListOf;
 use crate::db::StateDb;
 use crate::types::StoredAccount;
 use std::sync::Arc;
@@ -22,9 +23,9 @@ use std::time::{Duration, Instant};
 /// X may lie this many slots behind the newest recorded block, not more.
 pub(crate) const MAX_EXACT_LAG_SLOTS: u64 = 1_500;
 
-/// While a new layer is written into the indexes, which takes 1 to 3 seconds, a list waits.
-const INDEX_REST_WAIT: Duration = Duration::from_secs(5);
-const INDEX_REST_POLL: Duration = Duration::from_millis(20);
+/// A list is read again if a new layer has become visible meanwhile.
+const LIST_WAIT: Duration = Duration::from_secs(5);
+const LIST_POLL: Duration = Duration::from_millis(20);
 
 const MIN_CONTEXT_SLOT_MSG: &str = "Minimum context slot has not been reached";
 
@@ -185,11 +186,11 @@ pub(crate) fn read_accounts(
     })
 }
 
-/// Runs `read` over the indexes while no layer is being written into them, and returns what it
-/// found with the slot at which that is the complete list. `subject` is whose list it is.
+/// Runs `read` over the indexes, and returns what it found with the slot at which that is the
+/// complete list.
 pub(crate) async fn read_list<T, F>(
     db: &Arc<StateDb>,
-    subject: [u8; 32],
+    list: impl Into<ListOf>,
     at: ReadAt,
     read: F,
 ) -> Result<(u64, T), NotExact>
@@ -197,27 +198,26 @@ where
     T: Send + 'static,
     F: Fn(&StateDb) -> anyhow::Result<T> + Send + Sync + 'static,
 {
-    let read = Arc::new(read);
-    let deadline = Instant::now() + INDEX_REST_WAIT;
+    let (list, read) = (Arc::new(list.into()), Arc::new(read));
+    let deadline = Instant::now() + LIST_WAIT;
     loop {
         let exact_slot = db.exact_slot();
-        if !db.lists_exact() || !is_recent(exact_slot, db.indexed_slot().max(exact_slot)) {
-            return Err(NotExact::unknown(db, vec![subject]));
+        if !db.list_is_exact(&list) || !is_recent(exact_slot, db.indexed_slot().max(exact_slot)) {
+            return Err(NotExact::unknown(db, vec![list.key()]));
         }
         at.check(exact_slot)?;
 
-        if db.index_epoch() % 2 == 0 {
-            let (task_db, task_read) = (Arc::clone(db), Arc::clone(&read));
+        if db.exact_epoch() % 2 == 0 {
+            let (task_db, task_list, task_read) = (Arc::clone(db), Arc::clone(&list), Arc::clone(&read));
             let found = tokio::task::spawn_blocking(move || {
                 // The epoch before the slot: it turns odd no later than the slot moves on.
-                let epoch = task_db.index_epoch();
+                let epoch = task_db.exact_epoch();
                 let slot = task_db.exact_slot();
                 let value = task_read(&task_db)?;
-                let at_rest = epoch % 2 == 0
-                    && task_db.index_epoch() == epoch
-                    && task_db.exact_slot() == slot
-                    && task_db.lists_exact();
-                anyhow::Ok(at_rest.then_some((slot, value)))
+                let is_one = epoch % 2 == 0
+                    && task_db.exact_epoch() == epoch
+                    && task_db.list_is_exact(&task_list);
+                anyhow::Ok(is_one.then_some((slot, value)))
             })
             .await
             .map_err(|err| NotExact::Failed(format!("blocking task error: {err}")))?
@@ -228,9 +228,9 @@ where
             }
         }
         if Instant::now() >= deadline {
-            return Err(NotExact::unknown(db, vec![subject]));
+            return Err(NotExact::unknown(db, vec![list.key()]));
         }
-        tokio::time::sleep(INDEX_REST_POLL).await;
+        tokio::time::sleep(LIST_POLL).await;
     }
 }
 

@@ -49,6 +49,7 @@
 //! A new full snapshot goes into empty column families: an old row that it does not have is closed.
 
 use crate::appendvec::{rent_epoch, scan_appendvec};
+use crate::db::lists::{Doubts, NewRows};
 use crate::types::StoredAccount;
 use anyhow::{bail, Result};
 use arc_swap::ArcSwap;
@@ -386,8 +387,12 @@ pub struct View {
     pub steps: Arc<Vec<Step>>,
     /// Accounts in doubt, with the slot at which the stored value was right for the last time (0: never).
     pub lost: Arc<HashMap<Key, u64>>,
+    /// What these accounts could be, for the lists.
+    pub doubts: Arc<Doubts>,
     /// The newest layer while its rows are being written. It is read before the stored rows.
     pub layer: Option<Arc<Layer>>,
+    /// The same for the lists, see `lists.rs`.
+    pub new_rows: Option<Arc<NewRows>>,
 }
 
 impl View {
@@ -418,6 +423,13 @@ impl View {
             Some(row) if row.slot > self.full => false,
             _ => self.covers_all(),
         }
+    }
+
+    /// Whether an account in doubt since this slot could have any value by now. Mostly it is unchanged or
+    /// closed, because the layers do not list it. But no layer tells what was written between the end of one
+    /// and a higher base of the next.
+    pub fn could_be_anything(&self, since: u64) -> bool {
+        since == 0 || self.steps.windows(2).any(|two| two[1].base > two[0].slot.max(since))
     }
 
     /// The value comes from a full snapshot that is not in completely, so a newer version may still follow.
@@ -861,6 +873,8 @@ pub struct HealStatus {
     pub full_slot: u64,
     /// Every account is known at the exact slot, except the `lost` ones.
     pub covers_all: bool,
+    /// All lists are complete at the exact slot. If not, those are that no `lost` account can belong to.
+    pub lists_exact: bool,
     /// A block that was not recorded, so nothing is exact behind it until a layer above it comes.
     pub missing_block: Option<u64>,
     /// Blocks with a transaction that we could not read or an address table that we do not know.
@@ -921,6 +935,8 @@ pub enum Broken {
     Judge,
     Keys,
     Rows,
+    /// After the first ones.
+    MoreRows,
     View,
     HandOver,
     Mark,
@@ -930,7 +946,6 @@ pub enum Broken {
 pub struct ExactState {
     pub view: ArcSwap<View>,
     pub epoch: AtomicU64,
-    pub index_epoch: AtomicU64,
     /// The exact slot that no layer of any peer follows any more, 0 if there is none.
     pub stranded: AtomicU64,
     /// Rows come from snapshots only, also while there is no exact slot yet.
@@ -964,7 +979,6 @@ impl ExactState {
         Self {
             view: ArcSwap::from_pointee(view),
             epoch: AtomicU64::new(0),
-            index_epoch: AtomicU64::new(0),
             stranded: AtomicU64::new(0),
             snapshots_only: AtomicBool::new(false),
             touch,

@@ -1,10 +1,16 @@
 //! Tests of what `StateDb` calls exact, and at which slot. The rules stand at the top of `exact.rs`.
 
+use crate::db::lists::ListOf;
 use crate::db::{Fit, StateDb, VOTE_PROGRAM_ID};
 use crate::exact::tests::{account, file};
 use crate::exact::{Broken, ExactAccount, Key, Layer, Touches, EVERY_SLOT_SYSVARS};
 use crate::solana::{AddressTableLookup, CompiledInstruction, ParsedTx};
 use crate::types::{StoredAccount, StoredBlock, ALT_PROGRAM_ID, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID};
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use std::collections::{BTreeMap, HashMap};
+use std::ops::RangeInclusive;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tempfile::{tempdir, TempDir};
 
 fn open() -> (TempDir, StateDb) {
@@ -241,28 +247,205 @@ fn a_new_full_snapshot_starts_from_its_own_rows_alone() {
     assert_eq!((db.exact_slot(), db.covers_all()), (150, true));
 }
 
-#[test]
-fn the_lists_count_as_behind_from_the_moment_the_new_slot_is_visible() {
-    let (_dir, db) = with_full(&[(A, 1)]);
-    assert_eq!((db.exact_epoch() % 2, db.index_epoch() % 2), (0, 0));
-    let (exact, index) = (db.exact_epoch(), db.index_epoch());
-    std::thread::scope(|scope| {
-        let watcher = scope.spawn(|| loop {
-            let before = db.index_epoch();
-            let slot = db.exact_slot();
-            if before % 2 == 0 && before == db.index_epoch() {
-                // The epoch did not move, so the rows of this slot are in.
-                if slot == 200 {
-                    return db.stored_lamports_for_tests(&A);
-                }
-                assert_eq!(slot, 100);
+const LIST_PROGRAMS: [Key; 3] = [SPL_TOKEN_PROGRAM_ID, [9; 32], SYSTEM_PROGRAM_ID];
+const LIST_MINTS: [Key; 3] = [[0x81; 32], [0x82; 32], [0x83; 32]];
+const LIST_OWNERS: [Key; 3] = [[0x91; 32], [0x92; 32], [0x93; 32]];
+
+/// What the lists say: the accounts of each program, the holders of each mint, the largest of them, and the token
+/// accounts of each owner, twice.
+type Lists = [Vec<Vec<Key>>; 5];
+
+fn lists(db: &StateDb) -> Lists {
+    let pages = |program: &Key, filters: &[(usize, Vec<u8>)]| {
+        let (mut out, mut after) = (Vec::new(), None);
+        loop {
+            let (page, next) = db.get_program_accounts_indexed(program, None, filters, after.as_ref(), 2).unwrap();
+            out.extend(page.iter().map(|(key, _)| *key));
+            after = next;
+            if after.is_none() {
+                return out;
             }
-        });
-        db.apply_layer(layer(100, 200, &[(A, sol(10))]), false).unwrap();
-        assert_eq!(watcher.join().unwrap(), Some(10));
+        }
+    };
+    let largest = |mint| db.get_token_largest_accounts_indexed(mint, 20).unwrap().iter().map(|(key, _)| *key).collect();
+    let cached = |owner| db.get_owner_tokens_cached(owner, None, None, 99).unwrap().iter().map(|e| e.token_account).collect();
+    let read = |owner| db.get_owner_tokens(owner, None, None, 99).unwrap().iter().map(|e| e.token_account).collect();
+    [
+        LIST_PROGRAMS.iter().map(|program| pages(program, &[])).collect(),
+        LIST_MINTS.iter().map(|mint| pages(&SPL_TOKEN_PROGRAM_ID, &[(0, mint.to_vec())])).collect(),
+        LIST_MINTS.iter().map(largest).collect(),
+        LIST_OWNERS.iter().map(cached).collect(),
+        LIST_OWNERS.iter().map(read).collect(),
+    ]
+}
+
+/// What they should say.
+fn lists_of(accounts: &BTreeMap<Key, StoredAccount>) -> Lists {
+    let of_program = |program: &Key| -> Vec<Key> {
+        let owned = accounts.iter().filter(|(_, a)| a.owner == *program && *program != SYSTEM_PROGRAM_ID);
+        owned.map(|(key, _)| *key).collect()
+    };
+    let tokens = |at: usize, whose: &Key| -> Vec<(u64, Key)> {
+        let of = accounts.iter().filter(|(_, a)| a.owner == SPL_TOKEN_PROGRAM_ID && a.data[at..at + 32] == whose[..]);
+        of.map(|(key, a)| (u64::from_le_bytes(a.data[64..72].try_into().unwrap()), *key)).collect()
+    };
+    let holders = |mint: &Key| -> Vec<Key> {
+        let mut found = tokens(0, mint);
+        found.retain(|(amount, _)| *amount > 0);
+        found.sort_unstable_by_key(|(amount, key)| (std::cmp::Reverse(*amount), *key));
+        found.into_iter().map(|(_, key)| key).collect()
+    };
+    let of_owner = |owner: &Key| -> Vec<Key> { tokens(32, owner).into_iter().map(|(_, key)| key).collect() };
+    [
+        LIST_PROGRAMS.iter().map(of_program).collect(),
+        LIST_MINTS.iter().map(holders).collect(),
+        LIST_MINTS.iter().map(holders).collect(),
+        LIST_OWNERS.iter().map(of_owner).collect(),
+        LIST_OWNERS.iter().map(of_owner).collect(),
+    ]
+}
+
+/// The accounts at each slot, and the layer from 100 to it. Each layer changes some of 24 accounts.
+fn layers_for_lists(rng: &mut StdRng, slots: RangeInclusive<u64>) -> Vec<(BTreeMap<Key, StoredAccount>, Layer)> {
+    let mut now: BTreeMap<Key, StoredAccount> = BTreeMap::new();
+    let mut listed = now.clone();
+    let mut out = Vec::new();
+    for slot in slots {
+        for key in (1..=24).map(|i| [i; 32]) {
+            if !rng.gen_bool(0.4) {
+                continue;
+            }
+            let new = match rng.gen_range(0..6) {
+                0 => sol(0),
+                1 => sol(rng.gen_range(1..99)),
+                2 => account(0, rng.gen_range(1..99), b"of a program"),
+                _ => token(LIST_MINTS[rng.gen_range(0..3)], LIST_OWNERS[rng.gen_range(0..3)], rng.gen_range(0..4)),
+            };
+            now.insert(key, new.clone());
+            listed.insert(key, new);
+        }
+        now.retain(|_, account| account.lamports > 0);
+        let rows: Vec<_> = listed.iter().map(|(key, account)| (*key, account.clone())).collect();
+        // The first is the full snapshot, and only what comes after it is listed.
+        if out.is_empty() {
+            listed.clear();
+        }
+        out.push((now.clone(), layer(100, slot, &rows)));
+    }
+    out
+}
+
+fn with_first(accounts: &BTreeMap<Key, StoredAccount>) -> (TempDir, StateDb) {
+    let (dir, db) = open();
+    let rows: Vec<_> = accounts.iter().map(|(key, account)| (*key, account.clone())).collect();
+    db.bulk_put_snapshot_batch(&rows).unwrap();
+    db.set_full_slot(100).unwrap();
+    db.set_snapshot_ready(100).unwrap();
+    (dir, db)
+}
+
+#[test]
+fn the_lists_are_right_while_the_rows_of_a_layer_are_written() {
+    let mut rng = StdRng::seed_from_u64(7);
+    for _ in 0..60 {
+        let mut layers = layers_for_lists(&mut rng, 200..=203).into_iter();
+        let (_dir, db) = with_first(&layers.next().unwrap().0);
+        for (accounts, layer) in layers {
+            // Somebody has read some of them before, so they are kept in memory.
+            lists(&db);
+            // The disk is full after the first rows, and later there is room again.
+            let slot = layer.slot;
+            db.break_next_write_for_tests(Broken::MoreRows);
+            assert!(db.apply_layer(layer, false).is_err());
+            assert!(db.lists_exact() && db.exact_slot() == slot);
+            assert_eq!(lists(&db), lists_of(&accounts));
+            db.write_out_layer_for_tests();
+            assert_eq!(lists(&db), lists_of(&accounts));
+        }
+    }
+}
+
+#[test]
+fn what_is_read_in_one_epoch_is_the_list_of_one_slot() {
+    let mut layers = layers_for_lists(&mut StdRng::seed_from_u64(8), 200..=300);
+    let expected: HashMap<u64, Lists> = layers.iter().map(|(now, layer)| (layer.slot, lists_of(now))).collect();
+    let (_dir, db) = with_first(&layers.remove(0).0);
+    let last_read = AtomicU64::new(200);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while last_read.load(Ordering::SeqCst) < 300 {
+                    let (epoch, slot) = (db.exact_epoch(), db.exact_slot());
+                    let found = lists(&db);
+                    if slot > 200 && epoch % 2 == 0 && db.exact_epoch() == epoch {
+                        // If they are wrong, the others stop too.
+                        let is_right = found == expected[&slot];
+                        last_read.fetch_max(if is_right { slot } else { u64::MAX }, Ordering::SeqCst);
+                        assert_eq!(found, expected[&slot], "the lists at {slot}");
+                    }
+                }
+            });
+        }
+        for (_, layer) in layers {
+            let slot = layer.slot;
+            db.apply_layer(layer, false).unwrap();
+            while last_read.load(Ordering::SeqCst) < slot {
+                std::thread::yield_now();
+            }
+        }
     });
-    assert!(db.exact_epoch() > exact && db.index_epoch() > index);
-    assert_eq!((db.exact_epoch() % 2, db.index_epoch() % 2), (0, 0));
+}
+
+#[test]
+fn an_account_in_doubt_spoils_only_the_lists_that_it_could_be_in() {
+    const E: Key = [0xE5; 32];
+    let ([mint, other, _], [owner, ..]) = (LIST_MINTS, LIST_OWNERS);
+    let pool = |of: &[u8]| account(0, 1, of);
+    let start = || {
+        let accounts = [(A, token(mint, owner, 5)), (B, token(other, C, 7)), (D, pool(b"pool one")), (E, pool(b"pool 2"))];
+        let (dir, db) = with_first(&BTreeMap::from(accounts));
+        db.apply_layer(layer(100, 200, &[(E, pool(b"pool 3"))]), false).unwrap();
+        assert!(db.lists_exact());
+        record(&db, 201, 200, &[A, D]);
+        record(&db, 202, 201, &[]);
+        record(&db, 203, 202, &[]);
+        (dir, db)
+    };
+    let bytes = |at: usize, bytes: &[u8]| vec![(at, bytes.to_vec())];
+    let exact = |db: &StateDb| {
+        let doubtful = [
+            mint.into(),
+            owner.into(),
+            ListOf::Program(SPL_TOKEN_PROGRAM_ID, None, vec![]),
+            ListOf::Program(SPL_TOKEN_PROGRAM_ID, Some(165), bytes(0, &mint)),
+            ListOf::Program([9; 32], None, bytes(5, b"one")),
+        ];
+        let fine = [
+            other.into(),
+            C.into(),
+            ListOf::Program(SPL_TOKEN_PROGRAM_ID, None, bytes(0, &other)),
+            ListOf::Program([9; 32], None, bytes(5, b"3")),
+            ListOf::Program([9; 32], None, bytes(5, b"one and more")),
+            ListOf::Program([9; 32], Some(6), vec![]),
+        ];
+        assert!(doubtful.iter().all(|list| !db.list_is_exact(list)));
+        fine.iter().filter(|list| db.list_is_exact(list)).count()
+    };
+
+    // A and D could have been opened after the base 50 and closed in the block 201.
+    let (dir, db) = start();
+    db.apply_layer(layer(50, 202, &[(E, pool(b"pool 3"))]), false).unwrap();
+    assert_eq!((db.lists_exact(), exact(&db)), (false, 6));
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    assert_eq!((db.lists_exact(), exact(&db)), (false, 6));
+    db.apply_layer(layer(100, 203, &[(E, pool(b"pool 3"))]), false).unwrap();
+    assert!(db.lists_exact());
+
+    // What the block 201 has written is not in a layer that begins after it. It could be anything.
+    let (_dir, db) = start();
+    db.apply_layer(layer(202, 203, &[(E, pool(b"pool 3"))]), false).unwrap();
+    assert_eq!((db.lists_exact(), exact(&db)), (false, 0));
 }
 
 /// Some validators write 0 as the rent epoch of every account, and the others `u64::MAX` or an old one.
@@ -670,7 +853,7 @@ fn if_a_full_snapshot_cannot_come_in_the_old_state_is_in_use_again() {
     });
     assert!(format!("{:#}", refused.unwrap_err()).contains("the disk is full"));
     assert!(db.covers_all() && db.lists_exact());
-    assert_eq!((db.exact_slot(), db.full_slot(), db.index_epoch() % 2), (200, 100, 0));
+    assert_eq!((db.exact_slot(), db.full_slot()), (200, 100));
     assert_eq!((right(&db, A), right(&db, B)), (Some((Some(10), 200)), Some((Some(5), 200))));
     db.apply_layer(layer(100, 210, &[(A, sol(11))]), false).unwrap();
     assert_eq!((db.saved_exact_slot_for_tests(), right(&db, B)), (210, Some((Some(5), 210))));

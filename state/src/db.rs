@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 
 #[path = "fastload.rs"]
 pub(crate) mod fastload;
+#[path = "lists.rs"]
+pub mod lists;
+use lists::{Index, NewRows};
 #[path = "height.rs"]
 mod height;
 pub use height::{BlockhashAge, ChainBlock, Hole, SlotState};
@@ -113,7 +116,7 @@ const META_EXACT_LOST: &[u8] = b"exact_lost";
 /// Rows in `dirty_slots` with the accounts that the newest layer has listed: this byte, base, slot, part.
 const LAYER_KEYS: u8 = 0xff;
 /// Rows of a layer per write batch. Other writers wait for one batch at most.
-const LAYER_WRITE_BATCH: usize = 4_096;
+const LAYER_WRITE_BATCH: usize = if cfg!(test) { 2 } else { 4_096 };
 /// A peer is asked for the links from so many slots at most.
 const MOST_LINK_STARTS: usize = 8;
 /// So many recorded slots are looked at after a start without an exact slot.
@@ -1646,7 +1649,7 @@ fn load_view(db: &DB) -> Result<View> {
         full: *full,
         steps: Arc::new(steps.collect()),
         lost: Arc::new(lost.collect()),
-        layer: None,
+        ..View::default()
     })
 }
 
@@ -3113,8 +3116,10 @@ impl StateDb {
         if limit == 0 {
             return Some(Vec::new());
         }
+        let new_rows = self.exact.view.load().new_rows.clone();
         let cached = self.owner_tokens_cache.get_cached(owner)?;
-        if !cached.can_serve(program_filter, mint_filter, limit) {
+        let is_old = new_rows.is_some_and(|new| new.changes_list(owner, &cached));
+        if is_old || !cached.can_serve(program_filter, mint_filter, limit) {
             return None;
         }
         Some(filter_cached_owner_tokens(
@@ -3139,10 +3144,13 @@ impl StateDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let view = self.exact.view.load_full();
+        let new_rows = view.new_rows.as_deref();
         let (existing, epoch_before) = self.owner_tokens_cache.get_with_epoch(owner);
         let mut prev_cap = 0usize;
         if let Some(ref cached) = existing {
-            if cached.can_serve(program_filter, mint_filter, limit) {
+            let is_old = new_rows.is_some_and(|new| new.changes_list(owner, cached));
+            if !is_old && cached.can_serve(program_filter, mint_filter, limit) {
                 return Ok(filter_cached_owner_tokens(
                     cached,
                     program_filter,
@@ -3160,7 +3168,6 @@ impl StateDb {
         self.owner_token_rocksdb_scans
             .fetch_add(1, Ordering::Relaxed);
 
-        let cf = self.cf(CF_OWNER_TOKENS)?;
         let mut ropts = ReadOptions::default();
         ropts.set_prefix_same_as_start(true);
         ropts.set_iterate_lower_bound(owner.to_vec());
@@ -3168,9 +3175,7 @@ impl StateDb {
             ropts.set_iterate_upper_bound(upper.to_vec());
         }
 
-        let iter = self
-            .db
-            .iterator_cf_opt(&cf, ropts, IteratorMode::From(owner, Direction::Forward));
+        let iter = self.index_rows(&view, Index::Owners, owner, ropts)?;
 
         let cap_per_prog = limit
             .max(OWNER_TOKEN_PARTIAL_CAP_MIN)
@@ -3334,8 +3339,11 @@ impl StateDb {
                 t22_complete: true,
             };
             let out = filter_cached_owner_tokens(&list, program_filter, mint_filter, limit);
-            self.owner_tokens_cache
-                .insert_if_epoch_matches(*owner, list, epoch_before);
+            // What a layer brings that is not written out yet, nobody would take back.
+            if new_rows.is_none() {
+                self.owner_tokens_cache
+                    .insert_if_epoch_matches(*owner, list, epoch_before);
+            }
             return Ok(out);
         }
 
@@ -3362,8 +3370,10 @@ impl StateDb {
                 .collect()
         };
 
-        self.owner_tokens_cache
-            .insert_if_epoch_matches(*owner, partial_list, epoch_before);
+        if new_rows.is_none() {
+            self.owner_tokens_cache
+                .insert_if_epoch_matches(*owner, partial_list, epoch_before);
+        }
 
         Ok(out)
     }
@@ -3379,7 +3389,6 @@ impl StateDb {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let cf = self.cf(CF_OWNER_TOKENS)?;
         let mut ropts = ReadOptions::default();
         ropts.set_prefix_same_as_start(true);
         ropts.set_iterate_lower_bound(owner.to_vec());
@@ -3387,9 +3396,8 @@ impl StateDb {
             ropts.set_iterate_upper_bound(upper.to_vec());
         }
 
-        let iter = self
-            .db
-            .iterator_cf_opt(&cf, ropts, IteratorMode::From(owner, Direction::Forward));
+        let view = self.exact.view.load_full();
+        let iter = self.index_rows(&view, Index::Owners, owner, ropts)?;
 
         let mut out = Vec::with_capacity(limit.min(64));
         for item in iter {
@@ -5115,16 +5123,6 @@ impl StateDb {
         self.exact.view.load().fits(full)
     }
 
-    /// Whether the lists (by owner, by mint, by program) are complete at the exact slot. An account in doubt
-    /// could be missing in any of them, and so could one that an unfinished layer has written.
-    pub fn lists_exact(&self) -> bool {
-        let view = self.exact.view.load();
-        self.is_snapshot_ready()
-            && view.covers_all()
-            && view.lost.is_empty()
-            && self.exact.unfinished.lock().layers.is_empty()
-    }
-
     /// From now on rows come from snapshots only, also as long as there is no exact slot yet.
     pub fn take_snapshots_only(&self) {
         self.exact.snapshots_only.store(true, Ordering::Release);
@@ -5157,11 +5155,6 @@ impl StateDb {
     /// was read in between belongs to one exact slot.
     pub fn exact_epoch(&self) -> u64 {
         self.exact.epoch.load(Ordering::SeqCst)
-    }
-
-    /// The same for the lists (by owner, by mint, by program): odd while the rows of a layer are written.
-    pub fn index_epoch(&self) -> u64 {
-        self.exact.index_epoch.load(Ordering::SeqCst)
     }
 
     /// Whether the account could have been written after the exact slot.
@@ -5389,7 +5382,6 @@ impl StateDb {
             .map_err(|_| anyhow!("state db layer lock poisoned"))?;
         let old = View::clone(&self.exact.view.load());
         self.save_view(&View::default())?;
-        self.exact.index_epoch.fetch_or(1, Ordering::SeqCst);
         // Nothing is exact, but rows still come from snapshots only.
         self.show_view(View {
             slot,
@@ -5401,7 +5393,6 @@ impl StateDb {
             let is_written = old.layer.is_none();
             self.show_view(old.clone());
             if is_written {
-                self.exact.index_epoch.fetch_add(1, Ordering::SeqCst);
                 if let Err(e) = self.save_view(&old) {
                     tracing::warn!(error = %format!("{e:#}"), "the exact slot is not on the disk until the next layer comes");
                 }
@@ -5425,7 +5416,6 @@ impl StateDb {
         self.save_view(&view)?;
         self.load_runtime_written()?;
         self.show_view(view);
-        self.exact.index_epoch.fetch_add(1, Ordering::SeqCst);
         self.name_open_accounts(None)
     }
 
@@ -5505,23 +5495,8 @@ impl StateDb {
             );
         }
         report.lost = view.lost.len();
+        view.doubts = Arc::new(self.doubts_of(&view)?);
 
-        let layer = Arc::new(layer);
-        view.layer = Some(Arc::clone(&layer));
-        self.exact.runtime.store(Arc::new(runtime));
-        // The lists are behind from now on until all rows are written.
-        self.exact.index_epoch.fetch_or(1, Ordering::SeqCst);
-        let unfinished: Vec<u64> = {
-            let mut unfinished = self.exact.unfinished.lock();
-            unfinished.settle(layer.slot);
-            unfinished.layers.iter().map(|step| step.base).collect()
-        };
-        self.show_view(view);
-        // Blocks that were read before that moment and recorded since.
-        self.name_open_accounts(Some(&layer))?;
-        report.visible = started.elapsed();
-
-        let seen = Instant::now();
         let of = layer_pool().install(|| layer.prints(self.exact.seed));
         let mut changed: Option<Vec<Key>> = None;
         if old.slot > 0 && last_is_known && !report.started_over {
@@ -5544,6 +5519,23 @@ impl StateDb {
             changed = Some(new);
         }
         report.changed = changed.as_ref().map_or(of.len(), Vec::len);
+
+        let layer = Arc::new(layer);
+        view.layer = Some(Arc::clone(&layer));
+        let new_rows = layer_pool().install(|| NewRows::of(&layer, changed.as_deref()));
+        view.new_rows = Some(Arc::new(new_rows));
+        self.exact.runtime.store(Arc::new(runtime));
+        let unfinished: Vec<u64> = {
+            let mut unfinished = self.exact.unfinished.lock();
+            unfinished.settle(layer.slot);
+            unfinished.layers.iter().map(|step| step.base).collect()
+        };
+        self.show_view(view);
+        // Blocks that were read before that moment and recorded since.
+        self.name_open_accounts(Some(&layer))?;
+        report.visible = started.elapsed();
+
+        let seen = Instant::now();
         let new_keys: Vec<Key> = if layer.base == last.base {
             of.keys().filter(|key| !last.of.contains_key(*key)).copied().collect()
         } else {
@@ -5689,6 +5681,7 @@ impl StateDb {
         let Some(layer) = view.layer.take() else {
             return Ok(Vec::new());
         };
+        view.new_rows = None;
         #[cfg(test)]
         self.break_here(Broken::Rows)?;
         let source = RowSource::Layer {
@@ -5707,6 +5700,8 @@ impl StateDb {
                     .collect();
                 let rows: Vec<(Key, &StoredAccount)> = rows.iter().map(|(k, a)| (*k, a)).collect();
                 self.write_accounts_internal(&rows, source)?;
+                #[cfg(test)]
+                self.break_here(Broken::MoreRows)?;
                 let new = rows.iter().filter(|(_, account)| account.owner == ALT_PROGRAM_ID);
                 tables.extend(new.map(|(key, _)| *key));
             }
@@ -5718,7 +5713,6 @@ impl StateDb {
         }
         self.save_view(&view)?;
         self.exact.view.store(Arc::new(view));
-        self.exact.index_epoch.fetch_add(1, Ordering::SeqCst);
         self.exact.touch.forget(layer.slot, || self.stored_touches(layer.slot + 1))?;
         Ok(written)
     }
@@ -5895,6 +5889,9 @@ impl StateDb {
             *self.exact.last.lock() = Arc::new(last);
         }
         *self.exact.unfinished.lock() = unfinished;
+        let mut view = View::clone(&view);
+        view.doubts = Arc::new(self.doubts_of(&view)?);
+        self.exact.view.store(Arc::new(view));
         Ok(())
     }
 
@@ -5971,6 +5968,11 @@ impl StateDb {
     }
 
     #[cfg(test)]
+    pub fn write_out_layer_for_tests(&self) {
+        self.write_out_layer(None).unwrap();
+    }
+
+    #[cfg(test)]
     pub fn saved_exact_slot_for_tests(&self) -> u64 {
         load_view(&self.db).unwrap().slot
     }
@@ -5992,6 +5994,7 @@ impl StateDb {
             base_slot: self.layer_base(),
             full_slot: view.full,
             covers_all: view.covers_all(),
+            lists_exact: self.lists_exact(),
             lost: view.lost.len() as u64,
             touched: self.exact.touch.len() as u64,
             missing_block: self.exact.touch.missing(),
@@ -6121,7 +6124,6 @@ impl StateDb {
             }
         }
 
-        let cf_prog = self.cf(CF_PROGRAM_ACCOUNTS)?;
         let mut ropts = ReadOptions::default();
         ropts.set_prefix_same_as_start(true);
         if let Some(upper) = next_prefix_32(program_id) {
@@ -6137,11 +6139,8 @@ impl StateDb {
             skip_exact_start = true;
         }
 
-        let iter = self.db.iterator_cf_opt(
-            &cf_prog,
-            ropts,
-            IteratorMode::From(&start_key, Direction::Forward),
-        );
+        let view = self.exact.view.load_full();
+        let iter = self.index_rows(&view, Index::Programs, &start_key, ropts)?;
 
         let mut results: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::with_capacity(cap.min(256));
         let mut candidates: Vec<[u8; 32]> = Vec::with_capacity(128);
@@ -6293,7 +6292,6 @@ impl StateDb {
         cap: usize,
         scan_cap: usize,
     ) -> Result<(Vec<([u8; 32], Arc<StoredAccount>)>, Option<[u8; 32]>)> {
-        let cf_holders = self.cf(CF_MINT_HOLDERS)?;
         let mut ropts = ReadOptions::default();
         ropts.set_prefix_same_as_start(true);
         ropts.set_iterate_lower_bound(mint.to_vec());
@@ -6325,11 +6323,8 @@ impl StateDb {
             }
         }
 
-        let iter = self.db.iterator_cf_opt(
-            &cf_holders,
-            ropts,
-            IteratorMode::From(&start_key, Direction::Forward),
-        );
+        let view = self.exact.view.load_full();
+        let iter = self.index_rows(&view, Index::Mints, &start_key, ropts)?;
 
         let mut results: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::with_capacity(cap.min(256));
         let mut candidates: Vec<[u8; 32]> = Vec::with_capacity(128);
@@ -6470,7 +6465,6 @@ impl StateDb {
         limit: usize,
     ) -> Result<Vec<([u8; 32], u64)>> {
         let cap = limit.clamp(1, 20);
-        let cf_holders = self.cf(CF_MINT_HOLDERS)?;
         let mut ropts = ReadOptions::default();
         ropts.set_prefix_same_as_start(true);
         if let Some(upper) = next_prefix_32(mint) {
@@ -6479,11 +6473,8 @@ impl StateDb {
 
         let mut start_key = [0u8; 72];
         start_key[0..32].copy_from_slice(mint);
-        let iter = self.db.iterator_cf_opt(
-            &cf_holders,
-            ropts,
-            IteratorMode::From(&start_key, Direction::Forward),
-        );
+        let view = self.exact.view.load_full();
+        let iter = self.index_rows(&view, Index::Mints, &start_key, ropts)?;
 
         let mut out = Vec::with_capacity(cap);
         for item in iter {

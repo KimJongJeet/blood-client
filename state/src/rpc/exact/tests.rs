@@ -416,7 +416,7 @@ async fn an_account_in_doubt_is_answered_at_the_last_slot_at_which_it_was_known(
     let in_all = (MINT, mint(6, 1));
     for (base, slot, accounts) in [
         (X, X + 100, vec![in_all.clone()]),
-        (X, X + 200, vec![in_all.clone(), (BOB, wallet(20)), (NEW, wallet(30))]),
+        (X, X + 200, vec![in_all.clone(), (BOB, wallet(20)), (NEW, wallet(30)), ([0x77; 32], token(MINT, BOB, 1))]),
         (X + 150, X + 210, vec![in_all]),
     ] {
         db.apply_layer(layer(base, slot, &accounts), false).unwrap();
@@ -437,13 +437,17 @@ async fn an_account_in_doubt_is_answered_at_the_last_slot_at_which_it_was_known(
         assert!(found.map(|row| row["lamports"].as_u64().unwrap()).eq(lamports), "{answer}");
     }
 
-    // There is no slot at which both are known, and no list is whole.
+    // There is no slot at which both are known.
     let refused = read(&[ALICE, BOB]).await;
     assert_eq!(refused["error"]["code"], ERR_ACCOUNT_STALE, "{refused}");
     assert_eq!(refused["error"]["data"]["staleAccounts"], json!([encode_pubkey(&BOB)]));
+    // The list that an account in doubt was in may not be whole, and the others are.
     let tokens = json!({ "programId": SPL_TOKEN_PROGRAM_STR });
-    let list = ask(&engine, "getTokenAccountsByOwner", json!([encode_pubkey(&ALICE), tokens])).await;
+    let [of_bob, of_alice] = [BOB, ALICE].map(|owner| json!([encode_pubkey(&owner), tokens]));
+    let list = ask(&engine, "getTokenAccountsByOwner", of_bob).await;
     assert_eq!(list["error"]["code"], ERR_ACCOUNT_STALE, "{list}");
+    let list = ask(&engine, "getTokenAccountsByOwner", of_alice).await;
+    assert_eq!((slot_of(&list), &list["result"]["value"]), (X + 210, &json!([])));
 
     // Its slot gets too old before that of the others does.
     let tip = X + 200 + MAX_EXACT_LAG_SLOTS + 1;
