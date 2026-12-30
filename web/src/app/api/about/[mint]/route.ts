@@ -1,6 +1,7 @@
 import { PublicKey } from "@solana/web3.js";
 import { resolveAboutMint } from "@/lib/about-server";
 import { isTooMuch } from "@/lib/pace";
+import { pictureOf } from "@/lib/picture";
 import { ADDRESS, refuse } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
@@ -30,7 +31,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ mint
     });
   }
 
-  return Response.json(result.about, {
+  return Response.json({ ...result.about, image: result.about.image && pictureOf(mint) }, {
     headers: { "cache-control": result.degraded ? CACHE_DEGRADED : CACHE_RESOLVED },
   });
 }

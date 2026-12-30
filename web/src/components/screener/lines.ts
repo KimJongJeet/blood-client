@@ -10,7 +10,6 @@ export type Line = {
   symbol: string;
   /** What it trades against, if that is not SOL. */
   against: string | null;
-  icon: string | null;
   site: string | null;
   x: string | null;
   telegram: string | null;
@@ -60,13 +59,9 @@ const round = (n: number | null | undefined, digits = 3) => (n == null || !Numbe
 /** A stranger's link, if it is one that a browser opens as a page. */
 export const web = (url: string | null | undefined) => (url && /^https?:\/\/[^\s"'<>]+$/i.test(url) ? url : null);
 
-/** The market's own copy of a coin's picture. Before there is one it names the original at ipfs.io, which other sites may not show. */
-export const iconOf = (market: Market | undefined) => (market?.icon?.startsWith("https://ipfs.io/") ? null : web(market?.icon));
-
 function figures(market: Market | undefined, frame: Frame) {
   const stats = market?.stats[frame];
   return {
-    icon: iconOf(market),
     site: web(market?.links.site),
     x: web(market?.links.x),
     telegram: web(market?.links.telegram),

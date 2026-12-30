@@ -1,53 +1,34 @@
 import { lookup } from "node:dns/promises";
-import {
-  type ChainMeta,
-  readMetaplexMeta,
-  readToken2022Meta,
-} from "@/lib/about-read";
+import { PublicKey } from "@solana/web3.js";
+import { readFromChain, readFromNode } from "@/lib/about-server";
 import {
   allIpsPublic,
   BoundedImageLruCache,
   type CachedCoinImage,
   COIN_IMAGE_CACHE_CONTROL,
   COIN_IMAGE_MAX_BYTES,
-  deriveMetaplexMetadataPda,
   extractMetadataImageUrl,
-  normalizeImageContentType,
+  pictureType,
   readBoundedBytes,
   validateCoinImageUrl,
+  waysTo,
 } from "@/lib/coin-image";
-import { postState, readMarket } from "@/lib/node";
-import { readAboutCoin } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
-import { ADDRESS, bytesOf, refuse } from "@/lib/rpc";
+import { twice } from "@/lib/patience";
+import { OWN_LOGOS } from "@/lib/picture";
+import { ADDRESS, refuse } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
-
-const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-const METAPLEX_OWNER = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
+export const maxDuration = 30;
 
 const METADATA_MAX_BYTES = 65_536;
-const METADATA_TIMEOUT_MS = 3_500;
-const IMAGE_TIMEOUT_MS = 5_000;
-const NEGATIVE_TTL_MS = 60_000;
+/** How long a file may take, and after how long it is asked for once more. Some places need seconds for a new one. */
+const [FILE_MS, LATE_MS] = [12_000, 2_500];
+/** How long nobody looks again after no picture was found. One that was just made can have it in a moment. */
+const NONE_MS = 5_000;
 const NEGATIVE_CACHE_MAX = 1_000;
 const MAX_REDIRECTS = 2;
 const REDIRECTS = new Set([301, 302, 307, 308]);
-
-const BLOOD_STATE_URL = (process.env.BLOOD_STATE_URL ?? "").trim().replace(/\/+$/, "");
-
-/** These have no picture on the chain, so their logos are files of this site. */
-const OWN_LOGOS: ReadonlyMap<string, string> = new Map([
-  ["So11111111111111111111111111111111111111112", "/tokens/sol.svg"],
-  ["EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "/tokens/usdc.svg"],
-  ["Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", "/tokens/usdt.svg"],
-]);
-
-/** The way to the logo of one of those, `null` for any other coin. */
-function ownLogo(mint: string): Response | null {
-  const location = OWN_LOGOS.get(mint);
-  return location ? new Response(null, { status: 308, headers: { location, "cache-control": "public, max-age=86400" } }) : null;
-}
 
 const imageCache = new BoundedImageLruCache({
   maxEntries: 256,
@@ -68,98 +49,6 @@ function pruneNegativeCache(now: number): void {
   }
 }
 
-interface StateAccountInfo {
-  data?: [string, string] | string;
-  owner?: string;
-}
-
-/**
- * Queries strictly our own `blood-state` `getAccountInfo` endpoint (never external RPCs).
- * Supports explicit `BLOOD_STATE_URL` env override as well as the standard `postState("/state/rpc")` path.
- */
-async function getAccountInfoFromBloodState(address: string): Promise<StateAccountInfo | null> {
-  const payload = JSON.stringify({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "getAccountInfo",
-    params: [address, { encoding: "base64", commitment: "confirmed" }],
-  });
-
-  let rawText: string | null = null;
-  if (BLOOD_STATE_URL) {
-    try {
-      const res = await fetch(`${BLOOD_STATE_URL}/state/rpc`, {
-        method: "POST",
-        headers: { "content-type": "application/json; charset=utf-8" },
-        body: payload,
-        cache: "no-store",
-        redirect: "error",
-        signal: AbortSignal.timeout(2_500),
-      });
-      if (res.ok) rawText = await res.text();
-    } catch {
-      rawText = null;
-    }
-  } else {
-    rawText = await postState("/state/rpc", payload, 2_500);
-  }
-
-  if (!rawText) return null;
-  try {
-    const parsed = JSON.parse(rawText) as {
-      result?: { value?: StateAccountInfo | null } | null;
-      error?: unknown;
-    };
-    if (parsed.error || !parsed.result?.value) return null;
-    return parsed.result.value;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Resolves the on-chain metadata JSON `uri` strictly from our own Blood State (Metaplex PDA
- * `metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s` or Token-2022 TLV extension 19) and Blood Node `/market/about/<mint>`.
- */
-async function readOnChainMetadataUri(mint: string): Promise<string | null> {
-  const metaplexPda = deriveMetaplexMetadataPda(mint);
-  if (metaplexPda) {
-    const pdaAccount = await getAccountInfoFromBloodState(metaplexPda);
-    if (pdaAccount?.owner === METAPLEX_OWNER && pdaAccount.data) {
-      const meta: ChainMeta | null = readMetaplexMeta(
-        bytesOf({
-          owner: pdaAccount.owner,
-          data: Array.isArray(pdaAccount.data) ? [pdaAccount.data[0], "base64"] : [pdaAccount.data, "base64"],
-        }),
-      );
-      if (meta?.uri) return meta.uri;
-    }
-  }
-
-  const mintAccount = await getAccountInfoFromBloodState(mint);
-  if (mintAccount?.owner === TOKEN_2022 && mintAccount.data) {
-    const embedded = readToken2022Meta(
-      bytesOf({
-        owner: mintAccount.owner,
-        data: Array.isArray(mintAccount.data) ? [mintAccount.data[0], "base64"] : [mintAccount.data, "base64"],
-      }),
-    );
-    if (embedded?.uri) return embedded.uri;
-  }
-
-  const nodeAboutRaw = await readMarket(`/market/about/${mint}`, 30);
-  if (typeof nodeAboutRaw === "string") {
-    try {
-      const parsed = readAboutCoin(JSON.parse(nodeAboutRaw));
-      if (parsed?.uri) return parsed.uri;
-    } catch {
-      // Ignore malformed node response.
-    }
-  }
-
-  return null;
-}
-
 async function assertPublicHostname(hostname: string): Promise<boolean> {
   try {
     const resolved = await lookup(hostname, { all: true, verbatim: true });
@@ -171,14 +60,10 @@ async function assertPublicHostname(hostname: string): Promise<boolean> {
 
 /**
  * Performs an SSRF-hardened HTTPS fetch with DNS public-IP validation on every hop,
- * manual redirect chasing (<= MAX_REDIRECTS), and strict response byte capping.
+ * manual redirect chasing (<= MAX_REDIRECTS), and strict response byte capping. The first address is one of `waysTo`.
  */
-async function safeFetchBytes(
-  initialUrl: string,
-  opts: { accept: string; maxBytes: number; timeoutMs: number; requireImageMime: boolean },
-): Promise<{ bytes: Uint8Array; contentType: string } | null> {
-  let current = validateCoinImageUrl(initialUrl);
-  if (!current) return null;
+async function safeFetchBytes(initialUrl: string, maxBytes: number, timeoutMs: number): Promise<Uint8Array | null> {
+  let current = initialUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     let url: URL;
@@ -195,8 +80,9 @@ async function safeFetchBytes(
       response = await fetch(url.href, {
         redirect: "manual",
         cache: "no-store",
-        signal: AbortSignal.timeout(opts.timeoutMs),
-        headers: { accept: opts.accept },
+        signal: AbortSignal.timeout(timeoutMs),
+        // Whoever asks Arweave for something special gets the way to the file in words, and not the file.
+        headers: { accept: "*/*" },
       });
     } catch {
       return null;
@@ -223,61 +109,41 @@ async function safeFetchBytes(
       return null;
     }
 
-    let contentType = "application/octet-stream";
-    if (opts.requireImageMime) {
-      const normalized = normalizeImageContentType(response.headers.get("content-type"));
-      if (!normalized) {
-        await response.body?.cancel();
-        return null;
-      }
-      contentType = normalized;
-    }
-
-    const bytes = await readBoundedBytes(response, opts.maxBytes);
-    if (!bytes) return null;
-    return { bytes, contentType };
+    return readBoundedBytes(response, maxBytes);
   }
 
   return null;
 }
 
-async function resolveCoinImageFresh(mint: string): Promise<CachedCoinImage | null> {
-  const metadataUri = await readOnChainMetadataUri(mint);
-  if (!metadataUri) return null;
+/** The file at the address that somebody wrote down, or undefined. The first place that hands it out counts. */
+async function fetchFile(address: unknown, maxBytes: number) {
+  const ways = waysTo(address);
+  let turn = 0;
+  const ask = async (timeoutMs: number) => (await safeFetchBytes(ways[turn++ % ways.length], maxBytes, timeoutMs)) ?? undefined;
+  return ways.length ? twice(ask, FILE_MS, LATE_MS) : undefined;
+}
 
-  const metaFetch = await safeFetchBytes(metadataUri, {
-    accept: "application/json",
-    maxBytes: METADATA_MAX_BYTES,
-    timeoutMs: METADATA_TIMEOUT_MS,
-    requireImageMime: false,
-  });
-  if (!metaFetch) return null;
+async function resolveCoinImageFresh(mint: string): Promise<CachedCoinImage | null> {
+  // Our engine has seen most coins being made. The others have it written in an account.
+  const uri = (await readFromNode(mint))?.uri || (await readFromChain(mint, new PublicKey(mint))).meta?.uri;
+  const metadata = await fetchFile(uri, METADATA_MAX_BYTES);
+  if (!metadata) return null;
 
   let metadataJson: unknown;
   try {
-    metadataJson = JSON.parse(new TextDecoder("utf-8").decode(metaFetch.bytes));
+    metadataJson = JSON.parse(new TextDecoder("utf-8").decode(metadata));
   } catch {
     return null;
   }
 
-  const imageUrl = extractMetadataImageUrl(metadataJson);
-  if (!imageUrl) return null;
-
-  const imageFetch = await safeFetchBytes(imageUrl, {
-    accept: "image/avif,image/webp,image/png,image/jpeg,image/gif",
-    maxBytes: COIN_IMAGE_MAX_BYTES,
-    timeoutMs: IMAGE_TIMEOUT_MS,
-    requireImageMime: true,
-  });
-  if (!imageFetch) return null;
+  const bytes = await fetchFile(extractMetadataImageUrl(metadataJson), COIN_IMAGE_MAX_BYTES);
+  // It leaves from our own address, so it has to be a picture and nothing that a browser could run.
+  const contentType = bytes && pictureType(bytes);
+  if (!contentType) return null;
 
   const now = Date.now();
-  imageCache.set(mint, imageFetch.bytes, imageFetch.contentType, now);
-  return {
-    bytes: imageFetch.bytes,
-    contentType: imageFetch.contentType,
-    cachedAt: now,
-  };
+  imageCache.set(mint, bytes, contentType, now);
+  return { bytes, contentType, cachedAt: now };
 }
 
 async function resolveCoinImage(mint: string): Promise<{ image: CachedCoinImage | null; hit: boolean }> {
@@ -302,25 +168,12 @@ async function resolveCoinImage(mint: string): Promise<{ image: CachedCoinImage 
   if (!resolved) {
     const doneAt = Date.now();
     pruneNegativeCache(doneAt);
-    negativeCache.set(mint, doneAt + NEGATIVE_TTL_MS);
+    negativeCache.set(mint, doneAt + NONE_MS);
   }
   return { image: resolved, hit: false };
 }
 
-function buildImageResponse(image: CachedCoinImage, hit: boolean, headOnly: boolean): Response {
-  const body = headOnly ? null : new Uint8Array(image.bytes);
-  return new Response(body, {
-    status: 200,
-    headers: {
-      "content-type": image.contentType,
-      "content-length": String(image.bytes.byteLength),
-      "cache-control": COIN_IMAGE_CACHE_CONTROL,
-      "x-content-type-options": "nosniff",
-      "x-blood-image-cache": hit ? "HIT" : "MISS",
-    },
-  });
-}
-
+/** The picture of a coin, from this site. Whoever only asks for the head of it gets the head of the same answer. */
 export async function GET(
   request: Request,
   { params }: RouteContext<"/api/coin-image/[mint]">,
@@ -332,45 +185,29 @@ export async function GET(
   if (!ADDRESS.test(mint)) {
     return refuse("This is no address.", 400);
   }
-  const own = ownLogo(mint);
-  if (own) return own;
+  const location = OWN_LOGOS.get(mint);
+  if (location) {
+    return new Response(null, { status: 308, headers: { location, "cache-control": "public, max-age=86400" } });
+  }
 
-  const { image, hit } = await resolveCoinImage(mint);
+  const { image, hit } = await resolveCoinImage(mint).catch(() => ({ image: null, hit: false }));
   if (!image) {
+    // Everybody who looks at the same coin waits for the same few seconds, and no browser keeps the answer.
     return new Response(null, {
       status: 404,
       headers: {
-        "cache-control": "public, max-age=60",
+        "cache-control": `public, max-age=0, s-maxage=${NONE_MS / 1000}`,
         "x-content-type-options": "nosniff",
       },
     });
   }
-  return buildImageResponse(image, hit, false);
-}
-
-export async function HEAD(
-  request: Request,
-  { params }: RouteContext<"/api/coin-image/[mint]">,
-): Promise<Response> {
-  if (isTooMuch(request, "coin-image", 240)) {
-    return refuse("Too much at once. Wait a minute.", 429);
-  }
-  const { mint } = await params;
-  if (!ADDRESS.test(mint)) {
-    return refuse("This is no address.", 400);
-  }
-  const own = ownLogo(mint);
-  if (own) return own;
-
-  const { image, hit } = await resolveCoinImage(mint);
-  if (!image) {
-    return new Response(null, {
-      status: 404,
-      headers: {
-        "cache-control": "public, max-age=60",
-        "x-content-type-options": "nosniff",
-      },
-    });
-  }
-  return buildImageResponse(image, hit, true);
+  return new Response(new Uint8Array(image.bytes), {
+    headers: {
+      "content-type": image.contentType,
+      "content-length": String(image.bytes.byteLength),
+      "cache-control": COIN_IMAGE_CACHE_CONTROL,
+      "x-content-type-options": "nosniff",
+      "x-blood-image-cache": hit ? "HIT" : "MISS",
+    },
+  });
 }

@@ -2,10 +2,8 @@
 
 import { Check, Copy } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
-import { DROP } from "@/lib/art";
 import { toClipboard } from "@/lib/clipboard";
 import { INK } from "@/lib/pixels";
-import { Pixels } from "../Pixels";
 import { now, useAge } from "./clock";
 import type { Line } from "./lines";
 import { TALL, trend, WIDE } from "./trend";
@@ -93,97 +91,6 @@ export function Figure({ n, text, className = "" }: { n: number | null; text: Re
 
 /** A figure that changes without a sign: with all of them alight nobody sees the price move. Nothing at all steps back. */
 export const Still = ({ n, text, className = "" }: { n: number | null; text: string; className?: string }) => <span className={n === null ? "text-white/30" : n === 0 ? "text-white/40" : className}>{text}</span>;
-
-/** Seconds before retrying our local coin-image proxy when on-chain metadata is not yet indexed. */
-const AGAIN = [10, 10, 20, 40];
-const pictureOf = (mint: string) => `/api/coin-image/${mint}`;
-/** Where the pictures were found, so that a row that comes back has its own at once. */
-const found = new Map<string, string>();
-
-/** Checks whether our local Metaplex-backed `/api/coin-image/<mint>` proxy has a cached image for this coin. */
-async function has(mint: string): Promise<boolean> {
-  try {
-    const answer = await fetch(pictureOf(mint), { method: "HEAD", priority: "low" });
-    return answer.ok;
-  } catch {
-    return false;
-  }
-}
-
-let eye: IntersectionObserver | undefined;
-const awaited = new WeakMap<Element, () => void>();
-/** Does something as soon as an element comes near the window. */
-function onSight(element: Element, act: () => void) {
-  eye ??= new IntersectionObserver((seen) => {
-    for (const { isIntersecting, target } of seen) {
-      if (!isIntersecting) continue;
-      eye!.unobserve(target);
-      awaited.get(target)?.();
-    }
-  }, { rootMargin: "800px 0px" });
-  awaited.set(element, act);
-  eye.observe(element);
-  return () => eye!.unobserve(element);
-}
-
-/** The coin's picture, and a drop as long as there is none. */
-export function Face({ mint, icon, ours, className = "size-9" }: { mint: string; icon: string | null; ours: boolean; className?: string }) {
-  const spot = useRef<HTMLSpanElement>(null);
-  // Our local proxy resolves Metaplex metadata from blood-state and caches image bytes once.
-  const [early, setEarly] = useState<boolean | null>(null);
-  const [got, setGot] = useState(() => found.get(mint) ?? null);
-  const [failedIcon, setFailedIcon] = useState<string | null>(null);
-  const tries = useRef(0);
-  const safeIcon = icon && icon !== failedIcon ? icon : null;
-  const source = ours ? (got ?? (early ? pictureOf(mint) : early === false ? safeIcon : null)) : safeIcon;
-  const there = got !== null && got === source;
-  const asks = ours && !early && got === null;
-  useEffect(() => {
-    if (!asks) return;
-    let gone = false;
-    let timer: ReturnType<typeof setTimeout>;
-    let leave = () => {};
-    const later = () => {
-      if (tries.current < AGAIN.length) timer = setTimeout(ask, AGAIN[tries.current++] * 1000);
-    };
-    const ask = async () => {
-      const yes = await has(mint);
-      if (gone) return;
-      setEarly(yes);
-      if (!yes) later();
-    };
-    if (early === null) leave = onSight(spot.current!, ask);
-    // It said yes, and the picture did not come.
-    else later();
-    return () => {
-      gone = true;
-      clearTimeout(timer);
-      leave();
-    };
-  }, [asks, mint]);
-  const came = () => {
-    if (found.size > 3_000) found.clear();
-    found.set(mint, source!);
-    setGot(source);
-  };
-  const failed = () => {
-    if (there) {
-      found.delete(mint);
-      setGot(null);
-    }
-    if (source && source === icon) {
-      setFailedIcon(source);
-    } else if (source !== safeIcon) {
-      setEarly(false);
-    }
-  };
-  return (
-    <span ref={spot} aria-hidden className={`relative grid shrink-0 place-items-center overflow-hidden rounded-[8px] bg-well ${className}`}>
-      {!there && <Pixels art={DROP} className="h-2/3 w-1/2" />}
-      {source && <img key={source} src={source} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer" onLoad={came} onError={failed} className={`absolute inset-0 size-full object-cover ${there ? "" : "opacity-0"}`} />}
-    </span>
-  );
-}
 
 /** Copies an address and says so. */
 export function CopyMint({ mint, className = "" }: { mint: string; className?: string }) {

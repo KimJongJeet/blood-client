@@ -9,7 +9,8 @@ import type { WalletPosition } from "@/lib/position";
 import type { Trade } from "@/lib/trades";
 import { Button } from "../Button";
 import { SolMark } from "../icons/BrandIcons";
-import { Face, Look, Price, Quiet, useNow } from "./parts";
+import { Face } from "../Picture";
+import { Look, Price, Quiet, useNow } from "./parts";
 import { WalletTrigger } from "./WalletHoverCard";
 
 const POSITION_COLS =
@@ -194,7 +195,7 @@ export function PositionsTab({
           <div className={`${POSITION_COLS} h-[52px] bg-panel text-[13px] tabular-nums`}>
             {/* Token */}
             <span className="flex min-w-0 items-center gap-2">
-              <Face sources={[market?.icon]} className="size-7 rounded-[7px]" />
+              <Face mint={mint} className="size-7 rounded-[7px]" />
               <span className="min-w-0 leading-[1.2]">
                 <span className="block truncate font-semibold text-bone">{ticker}</span>
                 <span className="block truncate text-[12px] text-white/50">

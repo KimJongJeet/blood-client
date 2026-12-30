@@ -55,7 +55,6 @@ test("merges our live figures over external metadata and respects timeframe cove
     mint: MINT,
     name: "Blood Client",
     symbol: "BLOOD",
-    icon: "https://example.com/blood.png",
     decimals: 6,
     price: 0.0008,
     cap: 800_000,
@@ -90,14 +89,13 @@ test("merges our live figures over external metadata and respects timeframe cove
   assert.equal(merged.stats["5m"].buys, 4);
   // 1h stats stay theirs because node uptime (1000s) < 3600s and coin is not whole.
   assert.equal(merged.stats["1h"].buys, 20);
-  // External icon, links, holders, and larger maker history stay intact.
-  assert.equal(merged.icon, theirs.icon);
+  // External links, holders, and larger maker history stay intact.
   assert.equal(merged.links.site, "https://bloodclient.app");
   assert.equal(merged.holders, 120);
   assert.equal(merged.makerCoins, 5);
 });
 
-test("both preserves non-null icon and merges links from ours and theirs", () => {
+test("both merges links from ours and theirs", () => {
   const page = readCoins({
     at: 1_800_004_000,
     since: 1_800_000_000,
@@ -109,7 +107,6 @@ test("both preserves non-null icon and merges links from ours and theirs", () =>
     ...base,
     market: {
       ...base.market,
-      icon: "https://cdn.example.com/ours.png",
       links: {
         site: "https://ours.example.com",
         x: null,
@@ -122,7 +119,6 @@ test("both preserves non-null icon and merges links from ours and theirs", () =>
     ...base.market,
     name: "Blood Client",
     symbol: "BLOOD",
-    icon: "https://cdn.example.com/theirs.png",
     links: {
       site: null,
       x: "https://x.com/bloodtheirs",
@@ -131,17 +127,12 @@ test("both preserves non-null icon and merges links from ours and theirs", () =>
     },
   };
   const merged = both(ours, theirs)!;
-  assert.equal(merged.icon, "https://cdn.example.com/ours.png");
   assert.deepEqual(merged.links, {
     site: "https://ours.example.com",
     x: "https://x.com/bloodtheirs",
     telegram: "https://t.me/bloodours",
     discord: "https://discord.gg/bloodours",
   });
-
-  // Also preserves ours icon when theirs has null icon.
-  const mergedNoTheirIcon = both(ours, { ...theirs, icon: null })!;
-  assert.equal(mergedNoTheirIcon.icon, "https://cdn.example.com/ours.png");
 });
 
 test("reads trades, holders, traders, candles and about from our node", () => {

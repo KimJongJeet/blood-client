@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { ask, Said } from "./ask";
+import { pictureOf } from "./picture";
 import { createStore } from "./store";
 import { SOL_MINT, type Token, USDC_MINT } from "./token";
 
@@ -10,7 +11,7 @@ export const SOL_TOKEN: Token = {
   mint: SOL_MINT,
   symbol: "SOL",
   name: "Solana",
-  image: `/api/coin-image/${SOL_MINT}`,
+  image: pictureOf(SOL_MINT),
   decimals: 9,
   newer: false,
   price: null,
@@ -19,7 +20,7 @@ export const USDC_TOKEN: Token = {
   mint: USDC_MINT,
   symbol: "USDC",
   name: "USD Coin",
-  image: `/api/coin-image/${USDC_MINT}`,
+  image: pictureOf(USDC_MINT),
   decimals: 6,
   newer: false,
   price: null,

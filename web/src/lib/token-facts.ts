@@ -5,6 +5,7 @@ import { plain } from "./format";
 import type { Market } from "./market";
 import { readMarket } from "./node";
 import { readCoins } from "./ours-read";
+import { pictureOf } from "./picture";
 import { bytesOf, RpcError } from "./rpc";
 import { SOL_MINT, type Token, USDC_MINT } from "./token";
 import { hydrateMintsViaSvmDas, parseJsonSafe, type SvmDasToken } from "./wallet-hybrid";
@@ -38,7 +39,7 @@ const CORE_TOKENS: ReadonlyMap<string, CoreTokenSpec> = new Map([
       symbol: "SOL",
       name: "Solana",
       decimals: 9,
-      image: `/api/coin-image/${SOL_MINT}`,
+      image: pictureOf(SOL_MINT),
       fixedPrice: null,
     },
   ],
@@ -48,7 +49,7 @@ const CORE_TOKENS: ReadonlyMap<string, CoreTokenSpec> = new Map([
       symbol: "USDC",
       name: "USD Coin",
       decimals: 6,
-      image: `/api/coin-image/${USDC_MINT}`,
+      image: pictureOf(USDC_MINT),
       fixedPrice: 1,
     },
   ],
@@ -58,7 +59,7 @@ const CORE_TOKENS: ReadonlyMap<string, CoreTokenSpec> = new Map([
       symbol: "USDT",
       name: "Tether USD",
       decimals: 6,
-      image: `/api/coin-image/${USDT_MINT}`,
+      image: pictureOf(USDT_MINT),
       fixedPrice: 1,
     },
   ],
@@ -110,7 +111,7 @@ async function fromChain(mints: string[]): Promise<{ tokens: Token[]; unread: st
     const mint = mints[i];
     const named = bytes.length > 166 ? written(bytes) : null;
     const symbol = named?.symbol || fallbackLabel(mint);
-    return [{ mint, symbol, name: named?.name || symbol, image: `/api/coin-image/${mint}`, decimals: bytes[44], newer: account.owner === TOKEN_2022, price: null }];
+    return [{ mint, symbol, name: named?.name || symbol, image: pictureOf(mint), decimals: bytes[44], newer: account.owner === TOKEN_2022, price: null }];
   });
   return { tokens, unread: mints.filter((_, i) => value[i] === undefined) };
 }
@@ -156,7 +157,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
         mint,
         symbol: core.symbol,
         name: core.name,
-        image: prior?.image ?? core.image,
+        image: core.image,
         decimals: core.decimals,
         newer: false,
         price: core.fixedPrice ?? ourSol ?? prior?.price ?? null,
@@ -187,7 +188,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
     }
 
     // Hydrate names/symbols from Blood node `/market/about/<mint>` + on-chain Token-2022/Metaplex metadata.
-    const oursNeedAbout = [...oursByMint.keys()].filter((mint) => !known.get(mint)?.token?.image);
+    const oursNeedAbout = [...oursByMint.keys()].filter((mint) => !known.get(mint)?.token);
     const remainingNeedAbout = remaining.filter((mint) => {
       const prior = known.get(mint)?.token;
       const das = dasByMint.get(mint);
@@ -198,7 +199,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
       return !hasRealName || !hasRealSymbol;
     });
     const needAbout = [...oursNeedAbout, ...remainingNeedAbout].slice(0, 20);
-    const aboutByMint = new Map<string, { name: string; symbol: string; image: string | null }>();
+    const aboutByMint = new Map<string, { name: string; symbol: string }>();
     if (needAbout.length) {
       await Promise.all(
         needAbout.map(async (mint) => {
@@ -223,7 +224,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
         mint,
         symbol: ourSymbol || dasSymbol || text(about?.symbol, 14) || prior?.symbol || onChain?.symbol || fallbackName,
         name: ourName || dasName || text(about?.name, 40) || prior?.name || onChain?.name || ourSymbol || dasSymbol || fallbackName,
-        image: prior?.image ?? `/api/coin-image/${mint}`,
+        image: pictureOf(mint),
         decimals: prior?.decimals ?? das?.token.decimals ?? onChain?.decimals ?? market.decimals,
         newer: prior?.newer ?? das?.token.newer ?? onChain?.newer ?? false,
         price: market.price ?? das?.token.price ?? prior?.price ?? null,
@@ -255,7 +256,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
           mint,
           symbol,
           name,
-          image: prior?.image ?? `/api/coin-image/${mint}`,
+          image: pictureOf(mint),
           decimals: das?.token.decimals ?? onChain?.decimals ?? prior!.decimals,
           newer: das?.token.newer ?? onChain?.newer ?? prior?.newer ?? false,
           price: freshPrice ?? prior?.price ?? null,

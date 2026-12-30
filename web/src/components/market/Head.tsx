@@ -40,8 +40,9 @@ import {
   UsdcMark,
   VenueMark,
 } from "../icons/BrandIcons";
+import { Face } from "../Picture";
 import { Star } from "../screener/Star";
-import { Change, Face, many, Price, Quiet, safe, Tick, useCopy, useNow } from "./parts";
+import { Change, many, Price, Quiet, safe, Tick, useCopy, useNow } from "./parts";
 import type { Place } from "./pool";
 
 const ICON_BTN =
@@ -194,14 +195,7 @@ export function Head({
           </Link>
 
           <div className="relative shrink-0">
-            <Face
-              sources={[
-                market?.icon,
-                token?.image,
-                `/api/coin-image/${mint}`,
-              ]}
-              className={`size-10 rounded-[9px] ${avatarRingClass(venueMeta)}`}
-            />
+            <Face mint={mint} className={`size-10 rounded-[9px] ${avatarRingClass(venueMeta)}`} />
             <AvatarCornerBadge
               venue={place?.dex}
               launchpad={market?.launchpad}

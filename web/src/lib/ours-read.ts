@@ -64,7 +64,6 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
       mint,
       name: name || symbol || short(mint, 4),
       symbol: symbol || name.slice(0, 20) || short(mint, 4),
-      icon: null,
       decimals: 6,
       price: cost,
       cap: worth,
@@ -113,9 +112,8 @@ export function both(ours: Ours | undefined, theirs: Market | undefined): Market
   }
   // How many coins somebody made before our node began, it cannot know.
   for (const key of ["makerCoins", "makerBonded"] as const) all[key] = Math.max(market[key] ?? 0, theirs[key] ?? 0) || (market[key] ?? theirs[key]);
-  // Names as whoever looks at all coins writes them; preserve our icon and merge links from both sides.
+  // Names as whoever looks at all coins writes them; merge links from both sides.
   [all.name, all.symbol] = [theirs.name, theirs.symbol];
-  all.icon = market.icon ?? theirs.icon;
   all.links = {
     site: market.links.site ?? theirs.links.site,
     x: market.links.x ?? theirs.links.x,

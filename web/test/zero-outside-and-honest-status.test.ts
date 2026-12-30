@@ -11,7 +11,7 @@ import {
   deriveMetaplexMetadataPda,
   extractMetadataImageUrl,
   METAPLEX_METADATA_PROGRAM_ID,
-  normalizeImageContentType,
+  pictureType,
   readBoundedBytes,
   validateCoinImageUrl,
 } from "../src/lib/coin-image.ts";
@@ -289,7 +289,8 @@ test("Item 6: ZERO Jupiter, GeckoTerminal, Helius, or pump.fun CDN URLs across o
     "src/app/api/tokens/search/route.ts",
     "src/app/api/tx/[signature]/route.ts",
     "src/app/api/maker/[wallet]/route.ts",
-    "src/app/api/banner/[mint]/route.ts",
+    "src/components/Picture.tsx",
+    "src/lib/picture.ts",
     "src/components/market/Head.tsx",
     "src/components/screener/parts.tsx",
   ] as const;
@@ -340,23 +341,15 @@ test("Item 6: ZERO Jupiter, GeckoTerminal, Helius, or pump.fun CDN URLs across o
     );
   }
 
-  // Local coin image proxy route must exist and Head.tsx + screener/parts.tsx must point to /api/coin-image/
+  // Local coin image proxy route must exist, and it is the only way to a coin's picture (test/pictures.test.ts has the rest)
   assert.equal(
     existsSync(resolve(WEB_ROOT, "src/app/api/coin-image/[mint]/route.ts")),
     true,
     "web/src/app/api/coin-image/[mint]/route.ts must exist",
   );
   assert.ok(
-    readWebFile("src/components/market/Head.tsx").includes("/api/coin-image/"),
-    "Head.tsx must serve coin images via /api/coin-image/",
-  );
-  assert.ok(
-    readWebFile("src/components/screener/parts.tsx").includes("/api/coin-image/"),
-    "screener/parts.tsx must serve coin images via /api/coin-image/",
-  );
-  assert.ok(
-    readWebFile("src/components/market/parts.tsx").includes("/api/coin-image/"),
-    "market/parts.tsx Face must allow same-origin /api/coin-image/ paths",
+    readWebFile("src/lib/picture.ts").includes("/api/coin-image/"),
+    "pictureOf must serve coin images via /api/coin-image/",
   );
 
   // Scene.tsx must delete "External fallback only for unexecuted replay."
@@ -446,13 +439,19 @@ test("Local Coin Image Proxy: Metaplex PDA derivation, strict SSRF blocking, MIM
   assert.equal(allIpsPublic(["::1"]), false);
   assert.equal(allIpsPublic([]), false);
 
-  // 3. Strict raster image MIME allowlist (reject SVG/HTML/JSON)
-  assert.equal(normalizeImageContentType("image/png"), "image/png");
-  assert.equal(normalizeImageContentType("image/jpg; charset=binary"), "image/jpeg");
-  assert.equal(normalizeImageContentType("image/webp"), "image/webp");
-  assert.equal(normalizeImageContentType("image/svg+xml"), null);
-  assert.equal(normalizeImageContentType("text/html"), null);
-  assert.equal(normalizeImageContentType("application/json"), null);
+  // 3. Strict raster image allowlist, by the bytes themselves (reject SVG/HTML/JSON)
+  const kind = (text: string) => pictureType(Uint8Array.from(text, (one) => one.charCodeAt(0)));
+  assert.equal(kind("\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), "image/png");
+  assert.equal(kind("\xff\xd8\xff\xe0\0\x10JFIF"), "image/jpeg");
+  assert.equal(kind("GIF89a\x01\0\x01\0"), "image/gif");
+  assert.equal(kind("RIFF\x24\0\0\0WEBPVP8 "), "image/webp");
+  assert.equal(kind("\0\0\0 ftypavif\0\0\0\0avifmif1"), "image/avif");
+  assert.equal(kind("\0\0\0 ftypisom\0\0\x02\0isomiso2avc1mp41"), null);
+  assert.equal(kind("RIFF\x24\0\0\0WAVEfmt "), null);
+  assert.equal(kind('<svg xmlns="http://www.w3.org/2000/svg"/>'), null);
+  assert.equal(kind("<!doctype html><script>"), null);
+  assert.equal(kind('{"image":1}'), null);
+  assert.equal(kind(""), null);
 
   // 4. Hard 2 MB cap enforcement
   assert.equal(COIN_IMAGE_MAX_BYTES, 2 * 1024 * 1024);
@@ -488,8 +487,8 @@ test("Local Coin Image Proxy: Metaplex PDA derivation, strict SSRF blocking, MIM
 
   // 7. Route contract check
   const routeSrc = readWebFile("src/app/api/coin-image/[mint]/route.ts");
-  assert.ok(routeSrc.includes("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s"));
-  assert.ok(routeSrc.includes("getAccountInfo"));
+  assert.ok(routeSrc.includes("readFromNode"));
+  assert.ok(routeSrc.includes("readFromChain"));
   assert.ok(routeSrc.includes("COIN_IMAGE_CACHE_CONTROL"));
   assert.ok(routeSrc.includes("BoundedImageLruCache"));
   assert.equal(routeSrc.includes("images.pump.fun"), false);

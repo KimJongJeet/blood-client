@@ -7,8 +7,8 @@ import { useEffect, useId, useRef, useState } from "react";
 import { plain, short } from "@/lib/format";
 import { useFound } from "@/lib/market";
 import { dollars, percent } from "@/lib/money";
-import { web } from "./lines";
-import { Face, tone } from "./parts";
+import { Face } from "../Picture";
+import { tone } from "./parts";
 
 const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const MOST = 20;
@@ -101,7 +101,7 @@ export function Search({ className }: { className: string }) {
               return (
                 <li key={coin.mint} id={`${list}-${i}`} role="option" aria-selected={i === chosen}>
                   <Link href={`/screener/${coin.mint}`} prefetch={false} tabIndex={-1} onClick={() => setOpen(false)} onPointerMove={() => i !== chosen && setAt(i)} className={`grid h-[54px] grid-cols-[36px_minmax(0,1fr)_auto] items-center gap-3 rounded-[10px] px-2.5 text-[15px] tabular-nums ${i === chosen ? "bg-blood/25" : ""}`}>
-                    <Face mint={coin.mint} icon={web(coin.icon)} ours={false} />
+                    <Face mint={coin.mint} />
                     <span className="min-w-0">
                       <span className="flex items-baseline gap-2"><span className="truncate font-semibold">{symbol}</span><span className="shrink-0 font-mono text-[13px] text-white/45">{short(coin.mint, 4)}</span></span>
                       <span className="block truncate text-[13px] text-white/55">{plain(coin.name, 60)}</span>

@@ -27,7 +27,8 @@ type CacheEntry = { until: number; pending: Promise<AboutResult> };
 /** Bounded single-flight cache so concurrent requests for a mint coalesce to one upstream fetch. */
 const inflight = new Map<string, CacheEntry>();
 
-async function readFromNode(mint: string): Promise<ChainMeta | null> {
+/** What our engine has read about a coin when it was made. */
+export async function readFromNode(mint: string): Promise<ChainMeta | null> {
   const body = await readMarket(`/market/about/${mint}`, 30);
   if (typeof body !== "string") return null;
   try {
@@ -38,7 +39,8 @@ async function readFromNode(mint: string): Promise<ChainMeta | null> {
   }
 }
 
-async function readFromChain(mint: string, mintKey: PublicKey): Promise<{ meta: ChainMeta | null; failed: boolean }> {
+/** What the chain says about it, in the account of the coin itself or in the one that Metaplex keeps for it. */
+export async function readFromChain(mint: string, mintKey: PublicKey): Promise<{ meta: ChainMeta | null; failed: boolean }> {
   const [metaplexPda] = PublicKey.findProgramAddressSync([Buffer.from("metadata"), METAPLEX_ID.toBuffer(), mintKey.toBuffer()], METAPLEX_ID);
   try {
     const { value: [mintAccount, pdaAccount] } = await bloodGetMultipleAccounts([mint, metaplexPda.toBase58()], "once");
@@ -112,7 +114,8 @@ async function fetchCandidateJson(initialHref: string): Promise<{ data: unknown 
         redirect: "manual",
         cache: "no-store",
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        headers: { accept: "application/json" },
+        // Whoever asks Arweave for something special gets the way to the file in words, and not the file.
+        headers: { accept: "*/*" },
       });
     } catch {
       return { status: "error" };

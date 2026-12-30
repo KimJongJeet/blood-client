@@ -1,5 +1,6 @@
 import "server-only";
 import { COIN } from "./addresses";
+import { pictureOf } from "./picture";
 import { SOL_MINT, type Token, USDC_MINT } from "./token";
 
 // The tokens that everybody finds without searching. What they are called does not depend on anybody's answer, so the window
@@ -8,7 +9,7 @@ import { SOL_MINT, type Token, USDC_MINT } from "./token";
 const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const BLOOD_MINT = process.env.COIN && ADDRESS.test(process.env.COIN) ? process.env.COIN : COIN;
 
-const known = (mint: string, symbol: string, name: string, decimals: number, newer = false, price: number | null = null): Token => ({ mint, symbol, name, image: `/api/coin-image/${mint}`, decimals, newer, price });
+const known = (mint: string, symbol: string, name: string, decimals: number, newer = false, price: number | null = null): Token => ({ mint, symbol, name, image: pictureOf(mint), decimals, newer, price });
 
 export const KNOWN_TOKENS: readonly Token[] = [
   known(SOL_MINT, "SOL", "Solana", 9),

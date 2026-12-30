@@ -18,6 +18,7 @@ import { type Market, useMarket, useSol } from "@/lib/market";
 import { dollars, price } from "@/lib/money";
 import { type SafetyReport, useChecked, useMaker, usePoolsOf } from "@/lib/more";
 import type { Maker, Pools as AllPools } from "@/lib/more-read";
+import { pictureOf } from "@/lib/picture";
 import {
   computeHoldersBenchmarks,
   computeWalletPosition,
@@ -1417,7 +1418,7 @@ function useToken(mint: string, market: Market | null): Token | null | undefined
     mint,
     symbol: market.symbol,
     name: market.name,
-    image: market.icon,
+    image: pictureOf(mint),
     decimals: market.decimals,
     newer: market.newer,
     price: market.price,

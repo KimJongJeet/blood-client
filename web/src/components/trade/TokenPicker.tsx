@@ -6,20 +6,15 @@ import { useCoin } from "@/lib/coin";
 import { useHoldings } from "@/lib/holdings";
 import { dollars, nice, SOL_MINT, type Token, toNumber } from "@/lib/token";
 import { useCommon, useSearch } from "@/lib/tokens";
+import { Picture } from "../Picture";
 import { Window } from "../Window";
 
 /** A token's own picture, and its first letter until that has loaded or when there is none. */
-export function TokenFace({ token, className = "size-7" }: { token: Pick<Token, "symbol" | "image">; className?: string }) {
-  const [broken, setBroken] = useState<string | null>(null);
-  return (
-    <span aria-hidden className={`relative grid shrink-0 place-items-center overflow-hidden rounded-full bg-[#2a0b0f] font-display text-accent ${className}`}>
-      <span>{token.symbol.replace(/^\$/, "").slice(0, 1).toUpperCase()}</span>
-      {token.image && broken !== token.image && (
-        <img src={token.image} alt="" referrerPolicy="no-referrer" onError={() => setBroken(token.image)} className="absolute inset-0 size-full bg-black object-cover" />
-      )}
-    </span>
-  );
-}
+export const TokenFace = ({ token, className = "size-7" }: { token: Pick<Token, "mint" | "symbol">; className?: string }) => (
+  <Picture mint={token.mint} className={`rounded-full bg-[#2a0b0f] font-display text-accent ${className}`}>
+    <span>{token.symbol.replace(/^\$/, "").slice(0, 1).toUpperCase()}</span>
+  </Picture>
+);
 
 /** The button a token is chosen with, and the window behind it. */
 export function TokenButton({ token, onPick, label }: { token: Token | null; onPick: (token: Token) => void; label: string }) {

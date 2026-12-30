@@ -5,7 +5,8 @@ import Link from "next/link";
 import { short } from "@/lib/format";
 import { dollars, percent } from "@/lib/money";
 import { useMaker } from "@/lib/more";
-import { Face, Look, many, Quiet, useCopy } from "./parts";
+import { Face } from "../Picture";
+import { Look, many, Quiet, useCopy } from "./parts";
 
 const COLUMNS =
   "grid items-center gap-x-3 px-3 sm:px-4 grid-cols-[minmax(0,1fr)_88px_92px] sm:grid-cols-[minmax(0,1.6fr)_110px_124px]";
@@ -98,7 +99,7 @@ export function DevTokensTab({ mint, maker }: { mint: string; maker: string | nu
                     className={`${COLUMNS} h-[54px] text-[14px] tabular-nums transition-colors hover:bg-white/[0.05] focus-visible:-outline-offset-2`}
                   >
                     <span className="flex min-w-0 items-center gap-2.5">
-                      <Face sources={[coin.icon]} className="size-8 rounded-[8px]" />
+                      <Face mint={coin.mint} className="size-8 rounded-[8px]" />
                       <span className="min-w-0 leading-[1.25]">
                         <span className="flex items-baseline gap-2">
                           <span className="truncate font-semibold text-white">{coin.symbol}</span>

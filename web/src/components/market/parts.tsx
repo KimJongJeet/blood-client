@@ -2,12 +2,10 @@
 
 import { ArrowUpRight, Check, Copy } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
-import { DROP } from "@/lib/art";
 import { elsewhere } from "@/lib/block";
 import { toClipboard } from "@/lib/clipboard";
 import { count, short } from "@/lib/format";
 import { amount, percent, price } from "@/lib/money";
-import { Pixels } from "../Pixels";
 
 // Small things that several parts of a coin's page are made of.
 
@@ -70,22 +68,6 @@ export function useCopy(text: string): [copied: boolean, copy: () => void] {
     timer.current = setTimeout(() => setCopied(false), 1500);
   };
   return [copied, () => void copy()];
-}
-
-/** The coin's picture: the first that loads, and a drop as long as there is none. */
-export function Face({ sources, className }: { sources: (string | null | undefined)[]; className: string }) {
-  const [broken, setBroken] = useState<string[]>([]);
-  const [there, setThere] = useState<string | null>(null);
-  const url = sources.find(
-    (one): one is string =>
-      !!one && (one.startsWith("/api/coin-image/") || one.startsWith("https://")) && !broken.includes(one),
-  );
-  return (
-    <span aria-hidden className={`relative grid shrink-0 place-items-center overflow-hidden bg-well ${className}`}>
-      {(!url || there !== url) && <Pixels art={DROP} className="h-[62%]" />}
-      {url && <img key={url} src={url} alt="" referrerPolicy="no-referrer" onLoad={() => setThere(url)} onError={() => setBroken((had) => [...had, url])} className={`absolute inset-0 size-full object-cover ${there === url ? "" : "opacity-0"}`} />}
-    </span>
-  );
 }
 
 const TOOL = "grid size-[34px] shrink-0 place-items-center rounded-[9px] text-white/60 transition-colors hover:bg-white/10 hover:text-white";

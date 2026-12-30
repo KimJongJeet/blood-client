@@ -1,9 +1,9 @@
-import { aboutOf } from "@/lib/about-server";
 import { COIN } from "@/lib/addresses";
 import type { Bank } from "@/lib/bank-types";
 import type { Coin } from "@/lib/coin";
 import { readMarket } from "@/lib/node";
 import { readCoins } from "@/lib/ours-read";
+import { pictureOf } from "@/lib/picture";
 
 // Says whether the coin is launched and what it is worth. Strictly served from our own Blood Node
 // (and optional configured Heart instance) with zero external third-party APIs.
@@ -29,14 +29,6 @@ async function read<T>(url: string, patience: number): Promise<T> {
   return (await answer.json()) as T;
 }
 
-/** Accepts either our local coin-image proxy path or a clean https URL. */
-function picture(address: string | null | undefined): string | null {
-  if (!address) return null;
-  if (address.startsWith("/api/coin-image/")) return address;
-  const url = URL.parse(address);
-  return url?.protocol === "https:" && !url.username && !url.password ? url.href : null;
-}
-
 const amount = (n: unknown) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0);
 
 /** Each answers the coin at MINT, or nothing. Queries 0-hop AMS Blood Node first. */
@@ -48,16 +40,11 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
     const market = readCoins(JSON.parse(body))?.coins.find(({ market }) => market.mint === MINT)?.market;
     if (!market) return;
     const bonded = Boolean(market.bonded || market.pool);
-    const cachedImage = last?.mint === MINT ? last.image : null;
-    const image =
-      cachedImage ??
-      (await aboutOf(MINT).then((about) => about?.image ?? null, () => null)) ??
-      `/api/coin-image/${MINT}`;
     return {
       mint: MINT,
       name: market.name,
       symbol: market.symbol,
-      image,
+      image: pictureOf(MINT),
       price: amount(market.price),
       cap: amount(market.cap),
       stage: bonded ? "pool" : "curve",
@@ -81,7 +68,7 @@ const SOURCES: (() => Promise<Coin | undefined>)[] = [
       name,
       symbol,
       stage,
-      image: picture(coin.image) ?? `/api/coin-image/${mint}`,
+      image: pictureOf(mint),
       price: amount(coin.price),
       cap: amount(coin.cap),
       progress: Math.min(amount(coin.progress), 1),

@@ -6,6 +6,7 @@ import { elsewhere } from "@/lib/block";
 import { doSwap, type Stage } from "@/lib/carry";
 import { readHoldings } from "@/lib/holdings";
 import { formatTipSol, JITO_TIP_PRESETS, loadMevShieldConfig, solToTipLamports } from "@/lib/mev-shield";
+import { pictureOf } from "@/lib/picture";
 import { readPools } from "@/lib/pools";
 import { quote } from "@/lib/quote";
 import { createStore } from "@/lib/store";
@@ -228,7 +229,7 @@ async function resolveTargetToken(line: Line): Promise<Token> {
       mint: line.mint,
       symbol: line.symbol || line.mint.slice(0, 4),
       name: line.name || line.symbol || line.mint.slice(0, 6),
-      image: line.icon,
+      image: pictureOf(line.mint),
       decimals: line.decimals,
       newer: line.newer,
       price: line.price,
@@ -240,7 +241,7 @@ async function resolveTargetToken(line: Line): Promise<Token> {
     mint: line.mint,
     symbol: line.symbol || line.mint.slice(0, 4),
     name: line.name || line.symbol || line.mint.slice(0, 6),
-    image: line.icon,
+    image: pictureOf(line.mint),
     decimals: line.decimals ?? 6,
     newer: line.newer ?? true,
     price: line.price,

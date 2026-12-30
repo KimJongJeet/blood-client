@@ -59,8 +59,8 @@ test("the documented address knows less, and what an earlier answer knew stays",
 
 test("the same figures are the same object, and a missing one is not a dash", () => {
   assert.equal(merge(fresh, readAll(coins, true)[2]), fresh);
-  const later = merge(fresh, { ...fresh, price: null, holders: null, icon: null, links: { site: null, x: null, telegram: null } });
-  assert.deepEqual([later.price, later.holders, later.icon, later.links.x], [fresh.price, fresh.holders, fresh.icon, fresh.links.x]);
+  const later = merge(fresh, { ...fresh, price: null, holders: null, links: { site: null, x: null, telegram: null } });
+  assert.deepEqual([later.price, later.holders, later.links.x], [fresh.price, fresh.holders, fresh.links.x]);
   assert.equal(merge(fresh, { ...fresh, price: 1 }).price, 1);
   // A creator who sold everything does not keep his old share.
   assert.equal(merge({ ...fresh, dev: 5 }, fresh).dev, 0);
@@ -120,8 +120,6 @@ test("links lead where their sign says, over http", () => {
   assert.equal(linked({ twitter: "https://tiktok.com/@coin", website: "https://coin.xyz" }).links.site, "https://coin.xyz/");
   assert.equal(linked({ telegram: "https://t.me/coin" }).links.telegram, "https://t.me/coin");
   assert.equal(linked({ telegram: "https://t.me.evil.io/coin" }).links.telegram, null);
-  assert.equal(linked({ icon: "http://pictures.com/a.png" }).icon, null);
-  assert.equal(linked({ icon: "data:image/svg+xml,x" }).icon, null);
 });
 
 test("reads a page of trades and the way to older ones", () => {

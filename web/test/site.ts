@@ -13,24 +13,28 @@ type Hooks = {
 const { registerHooks } = nodeModule as unknown as { registerHooks: (hooks: Hooks) => void };
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "../src");
 const HOME = pathToFileURL(SRC).href;
+/** Every name leads somewhere on the internet, and one that begins with "inside." into the server's own network. */
+const DNS = `export const lookup = async (name) => [{ address: name.startsWith("inside.") ? "10.0.0.7" : "1.1.1.1", family: 4 }];`;
+const VIRTUAL = new Map([["virtual:server-only", "export {};"], ["virtual:dns", DNS]]);
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (specifier === "server-only") return { shortCircuit: true, url: "virtual:server-only" };
     const parent = context.parentURL ?? "";
+    if (specifier === "server-only") return { shortCircuit: true, url: "virtual:server-only" };
+    if (specifier === "node:dns/promises" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:dns" };
     const path = specifier.startsWith("@/") ? resolve(SRC, specifier.slice(2)) : specifier.startsWith(".") && parent.startsWith(HOME) ? resolve(dirname(fileURLToPath(parent)), specifier) : null;
     const file = path && [path, `${path}.ts`].find((one) => one.endsWith(".ts") && existsSync(one));
     // What a file imports belongs to the same copy as the file.
     return file ? { shortCircuit: true, url: pathToFileURL(file).href + new URL(parent).search } : next(specifier, context);
   },
-  load: (url, context, next) => (url === "virtual:server-only" ? { shortCircuit: true, format: "module", source: "export {};" } : next(url, context)),
+  load: (url, context, next) => (VIRTUAL.has(url) ? { shortCircuit: true, format: "module", source: VIRTUAL.get(url) } : next(url, context)),
 });
 
 export const NODE = "https://node.bloodclient.app";
 const NAMES = ["BLOOD_RPC_URL", "NEXT_PUBLIC_RPC_URL", "NODE_URL", "STATE_URL", "SEND_KEY"];
 
 /** What a page of the node answers to a body, or to nothing. It may as well be a promise that never comes. */
-export type Page = (body: string) => unknown;
+export type Page = (body: string, headers?: Headers) => unknown;
 /** One that takes a question and never says anything, like a connection that has died. */
 export const mute: Page = () => new Promise(() => undefined);
 
@@ -38,7 +42,8 @@ let copies = 0;
 /**
  * A site that has just been started. `pages` are those of the node: by their path without what comes after a question mark, or
  * by the beginning of it if it ends with a star. A page answers with JSON, with a whole Response, or with 503 if it is not
- * here. Questions to the RPC are at `rpc <method>`. `asked` says how often each was asked for.
+ * here. Questions to the RPC are at `rpc <method>`, and pages of other sites at their whole address. `asked` says how often
+ * each was asked for.
  */
 export function site(pages: Record<string, Page>) {
   for (const name of NAMES) delete process.env[name];
@@ -46,31 +51,36 @@ export function site(pages: Record<string, Page>) {
   const copy = ++copies;
   const asked = new Map<string, number>();
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
-    const { pathname } = new URL(String(input));
+    const { href, origin, pathname } = new URL(String(input));
     const body = typeof init?.body === "string" ? init.body : "";
     const question = pathname === "/state/rpc" ? (JSON.parse(body) as { method: string; params: unknown[] }) : null;
-    const name = question ? `rpc ${question.method}` : pathname;
+    const name = origin !== NODE ? href : question ? `rpc ${question.method}` : pathname;
     asked.set(name, (asked.get(name) ?? 0) + 1);
     const page = pages[name] ?? Object.entries(pages).find(([path]) => path.endsWith("*") && name.startsWith(path.slice(0, -1)))?.[1];
-    if (!String(input).startsWith(NODE) || !page) return new Response("", { status: 503 });
+    if (!page) return new Response("", { status: 503 });
     const signal = init?.signal;
     const answer = await Promise.race([
-      page(question ? JSON.stringify(question.params) : body),
+      page(question ? JSON.stringify(question.params) : body, new Headers(init?.headers)),
       new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true })),
     ]);
     if (answer instanceof Response) return answer;
     return Response.json(question ? { jsonrpc: "2.0", id: 1, result: answer } : answer);
   }) as typeof fetch;
   const load = <T,>(path: string) => import(`${pathToFileURL(resolve(SRC, path)).href}?copy=${copy}`) as Promise<T>;
+  /** The answer that a visitor gets who opens this address. */
+  const open = async (route: string, params: Record<string, string>, search = "") => {
+    const { GET } = await load<{ GET: (request: Request, context: { params: Promise<Record<string, string>> }) => Promise<Response> }>(`app/api/${route}/route.ts`);
+    return GET(new Request(`https://bloodclient.app/api/${route}${search}`), { params: Promise.resolve(params) });
+  };
 
   return {
     asked,
     load,
-    /** What a visitor gets who opens this address, and how long that took. */
+    open,
+    /** What is in it, if that is JSON, and how long it took. */
     async get(route: string, params: Record<string, string>, search = ""): Promise<{ status: number; body: Record<string, unknown>; headers: Headers; ms: number }> {
-      const { GET } = await load<{ GET: (request: Request, context: { params: Promise<Record<string, string>> }) => Promise<Response> }>(`app/api/${route}/route.ts`);
       const start = performance.now();
-      const answer = await GET(new Request(`https://bloodclient.app/api/${route}${search}`), { params: Promise.resolve(params) });
+      const answer = await open(route, params, search);
       return { status: answer.status, body: (await answer.json()) as Record<string, unknown>, headers: answer.headers, ms: performance.now() - start };
     },
   };

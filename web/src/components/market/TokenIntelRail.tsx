@@ -21,7 +21,7 @@ import { elsewhere } from "@/lib/block";
 import type { ForensicsCluster } from "@/lib/forensics-read";
 import type { Market } from "@/lib/market";
 import { age, percent } from "@/lib/money";
-import { type SafetyReport, useAbout, useBanner } from "@/lib/more";
+import { type SafetyReport, useAbout } from "@/lib/more";
 import { mix } from "@/lib/pixels";
 import { usePixels } from "@/lib/use-pixels";
 import { resolveVenueMeta, VenueMark } from "../icons/BrandIcons";
@@ -685,7 +685,7 @@ function MatrixCell({
   );
 }
 
-/** Sub-tab 2: Copyable canonical addresses, launch metadata, external links, optional banner, and About text. */
+/** Sub-tab 2: Copyable canonical addresses, launch metadata, external links, and About text. */
 function InfoLinksTab({
   mint,
   market,
@@ -701,8 +701,6 @@ function InfoLinksTab({
   transferFeePct: number | null;
   now: number;
 }) {
-  const ownBanner = useBanner(market && !market.banner ? market.mint : null);
-  const banner = safe(market?.banner ?? ownBanner);
   const insiders = market?.insiders ?? null;
   const insidersTone =
     insiders === null ? "" : insiders >= 20 ? "text-down" : insiders >= 8 ? "text-accent" : "";
@@ -718,7 +716,6 @@ function InfoLinksTab({
 
   return (
     <div className="flex flex-col">
-      {banner && <WideBanner key={banner} url={banner} />}
 
       {/* Copyable canonical on-chain addresses */}
       <dl className="border-b border-white/10 py-1 pl-3 pr-1">
@@ -827,26 +824,6 @@ function AboutSection({ mint, symbol }: { mint: string; symbol: string }) {
           {open ? "Show less" : "Show more"}
         </button>
       )}
-    </div>
-  );
-}
-
-/** Optional wide coin banner; collapses cleanly if broken or unavailable. */
-function WideBanner({ url }: { url: string }) {
-  const [state, setState] = useState<"wait" | "there" | "gone">("wait");
-  if (state === "gone") return null;
-  return (
-    <div className="aspect-[3.5/1] overflow-hidden border-b border-white/10 bg-well">
-      <img
-        src={url}
-        alt=""
-        referrerPolicy="no-referrer"
-        onLoad={() => setState("there")}
-        onError={() => setState("gone")}
-        className={`size-full object-cover transition-opacity duration-300 ${
-          state === "there" ? "" : "opacity-0"
-        }`}
-      />
     </div>
   );
 }

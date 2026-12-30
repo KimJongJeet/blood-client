@@ -11,7 +11,7 @@ import type {
   HolderRole,
 } from "./forensics-read";
 import type { Market } from "./market";
-import { isAddress, list, number, picture, record, share, text, whole } from "./market-read";
+import { isAddress, list, number, record, share, text, whole } from "./market-read";
 import type { Maker, Pools } from "./more-read";
 import { ourPools } from "./ours";
 import { polled } from "./polled";
@@ -315,8 +315,6 @@ export const useMaker = about<Maker | null>(60_000, async (wallet) => {
   return readMakerResponse(await answer.json());
 });
 
-/** The banner a coin carries in our node's metadata, if any. */
-export const useBanner = about<string | null>(300_000, async (mint) => picture(await ask(`/api/banner/${mint}`)));
 export const useAbout = about<string | null>(600_000, async (mint) => {
   const answer = await fetch(`/api/about/${mint}`, { signal: AbortSignal.timeout(10_000) });
   if (answer.status === 404) return null;

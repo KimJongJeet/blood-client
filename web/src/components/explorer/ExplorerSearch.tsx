@@ -4,7 +4,8 @@ import { ArrowRight, ArrowUpRight, MagnifyingGlass, X } from "@phosphor-icons/re
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Face, tone } from "@/components/screener/parts";
+import { Face } from "@/components/Picture";
+import { tone } from "@/components/screener/parts";
 import { classifyExplorerQuery } from "@/lib/explorer-read";
 import { count, plain, short } from "@/lib/format";
 import type { Market } from "@/lib/market";
@@ -361,7 +362,7 @@ export function ExplorerSearch({
                       onClick={() => setOpen(false)}
                       className="flex min-w-0 flex-1 items-center gap-2.5"
                     >
-                      <Face mint={coin.mint} icon={coin.icon} ours className="size-8 rounded-[7px]" />
+                      <Face mint={coin.mint} className="size-8 rounded-[7px]" />
                       <span className="min-w-0 flex-1">
                         <span className="flex items-baseline gap-2">
                           <span className="truncate text-[13.5px] font-semibold text-bone">{symbol}</span>

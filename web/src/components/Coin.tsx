@@ -11,6 +11,7 @@ import { usePixels } from "@/lib/use-pixels";
 import { bloodBag } from "./bank/bag";
 import { ButtonLink } from "./Button";
 import { Mark } from "./Mark";
+import { Picture } from "./Picture";
 import { Way } from "./Way";
 
 // The coin, wherever the site shows it. Nothing here draws anything until the coin is launched.
@@ -18,6 +19,9 @@ import { Way } from "./Way";
 const WHOLE: Format = { style: "currency", currency: "USD", maximumFractionDigits: 0 };
 const BRIEF: Format = { style: "currency", currency: "USD", notation: "compact", maximumSignificantDigits: 3 };
 const OPEN = [0.16, 1, 0.3, 1] as const;
+
+/** Our mark, as long as the coin's picture has not come. */
+const LABEL = <span className="grid size-full place-items-center bg-black"><Mark className="h-[88%]" /></span>;
 
 const ticker = ({ symbol }: Coin) => `$${symbol.replace(/^\$/, "")}`;
 
@@ -32,7 +36,7 @@ export function CoinChip() {
         aria-label={`Trade ${ticker(coin)} on Blood Screener`}
         className="flex h-11 min-w-0 items-center gap-2 whitespace-nowrap rounded-[10px] border border-white/20 bg-panel px-2.5 text-[16px] font-semibold max-[374px]:px-2 xl:px-3 transition-colors hover:border-accent/60 hover:bg-blood/20"
       >
-        <Picture src={coin.image} className="size-7 rounded-full max-[410px]:hidden" />
+        <Picture mint={coin.mint} className="size-7 rounded-full max-[410px]:hidden">{LABEL}</Picture>
         <span className="truncate">{ticker(coin)}</span>
         {coin.cap > 0 && <span className="tabular-nums text-accent max-md:hidden xl:max-[85rem]:hidden"><NumberFlow value={coin.cap} locales="en-US" format={BRIEF} /></span>}
       </Way>
@@ -127,17 +131,6 @@ function Address({ mint, whole = false, className = "" }: { mint: string; whole?
   );
 }
 
-/** The coin's picture as soon as it has loaded, our mark before that and when there is none. */
-function Picture({ src, className }: { src: string | null; className: string }) {
-  const [shown, setShown] = useState<string | null>(null);
-  return (
-    <span aria-hidden className={`relative block shrink-0 overflow-hidden ${className}`}>
-      {shown ? <img referrerPolicy="no-referrer" src={shown} alt="" className="size-full object-cover" /> : <span className="grid size-full place-items-center bg-black"><Mark className="h-[88%]" /></span>}
-      {src && src !== shown && <img referrerPolicy="no-referrer" src={src} alt="" onLoad={() => setShown(src)} className="absolute left-0 top-0 size-px opacity-0" />}
-    </span>
-  );
-}
-
 /** A blood bag with the coin's picture for a label. The blood stands as high as the bonding curve is full. */
 function Bag({ coin, className = "" }: { coin: Coin; className?: string }) {
   const calm = useReducedMotion();
@@ -151,7 +144,7 @@ function Bag({ coin, className = "" }: { coin: Coin; className?: string }) {
   return (
     <div className={`relative aspect-[3/4] ${className}`} role="img" aria-label={level(coin) || "The bonding curve"}>
       <canvas ref={canvas} className="absolute left-0 top-0 [image-rendering:pixelated]" />
-      <Picture src={coin.image} className="!absolute left-1/2 top-[50%] aspect-square w-[54%] -translate-x-1/2 -translate-y-1/2 border-4 border-[#fff4ec] bg-[#fff4ec]" />
+      <Picture mint={coin.mint} className="!absolute left-1/2 top-[50%] aspect-square w-[54%] -translate-x-1/2 -translate-y-1/2 border-4 border-[#fff4ec] bg-[#fff4ec]">{LABEL}</Picture>
     </div>
   );
 }

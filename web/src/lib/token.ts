@@ -4,6 +4,7 @@ export interface Token {
   mint: string;
   symbol: string;
   name: string;
+  /** Where its picture is, at this site and nowhere else. The pages have it by the mint. */
   image: string | null;
   decimals: number;
   /** Whether it belongs to Token-2022, the newer of the two token programs. */

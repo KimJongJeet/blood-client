@@ -5,6 +5,7 @@ import { readMarket } from "@/lib/node";
 import { type Ours, readCoins } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
 import { inTime } from "@/lib/patience";
+import { pictureOf } from "@/lib/picture";
 import { ADDRESS, refuse } from "@/lib/rpc";
 import { SOL_MINT, type Token } from "@/lib/token";
 import { facts } from "@/lib/token-facts";
@@ -34,11 +35,10 @@ interface SearchCandidate {
 }
 
 function normalizeToken(token: Token): Token {
-  const core = CORE_BY_MINT.get(token.mint)?.token;
   return {
     ...token,
     name: token.mint === SOL_MINT ? "Solana" : token.name,
-    image: token.image ?? core?.image ?? null,
+    image: pictureOf(token.mint),
     price: typeof token.price === "number" && Number.isFinite(token.price) && token.price > 0 ? token.price : null,
   };
 }
@@ -49,7 +49,7 @@ function tokenFromOurs(one: Ours): Token {
     mint: market.mint,
     symbol: plain(market.symbol, 14) || "?",
     name: market.mint === SOL_MINT ? "Solana" : plain(market.name, 40) || "?",
-    image: market.icon,
+    image: pictureOf(market.mint),
     decimals: market.decimals,
     newer: market.newer ?? false,
     price: market.price,
@@ -100,7 +100,7 @@ function respond(
  *
  * Tier 1: Exact Base58 mint address resolved via `facts([q])` (Blood SVM `/market/of/`, Blood State NVMe).
  * Tier 2: Curated core Solana tokens + Blood SVM `/market/find/<q>` across all live node-tracked coins,
- *         with 0-RPC icon hydration for the top 6 results.
+ *         with 0-RPC name hydration for the top 6 results.
  * Returns an empty list when there is no match, and an error when nobody could be asked — zero external third-party APIs.
  */
 export async function GET(request: Request): Promise<Response> {
@@ -185,7 +185,7 @@ export async function GET(request: Request): Promise<Response> {
       mint: core.mint,
       symbol,
       name,
-      image: live?.image ?? core.image,
+      image: core.image,
       decimals: live?.decimals ?? core.decimals,
       newer: live?.newer ?? core.newer,
       price: live?.price ?? core.price,
@@ -211,9 +211,8 @@ export async function GET(request: Request): Promise<Response> {
 
     const existing = byMint.get(mapped.mint);
     if (existing) {
-      // Preserve curated decimals, Token-2022 flag, and image while refreshing live price and market cap from Blood SVM.
+      // Preserve curated decimals and Token-2022 flag while refreshing live price and market cap from Blood SVM.
       if (mapped.price !== null) existing.token.price = mapped.price;
-      if (!existing.token.image && mapped.image) existing.token.image = mapped.image;
       if (cap > existing.cap) existing.cap = cap;
       if (liquidity > existing.liquidity) existing.liquidity = liquidity;
       existing.exactSymbol = existing.exactSymbol || isExactSymbolMatch(mapped.symbol, needle, needleBare);
@@ -228,7 +227,6 @@ export async function GET(request: Request): Promise<Response> {
             ...mapped,
             decimals: coreMeta.token.decimals,
             newer: coreMeta.token.newer,
-            image: mapped.image ?? coreMeta.token.image,
           })
         : mapped,
       exactSymbol: isExactSymbolMatch(mapped.symbol, needle, needleBare),
@@ -253,13 +251,14 @@ export async function GET(request: Request): Promise<Response> {
 
   if (ranked.length > 0) {
     const top = ranked.slice(0, MAX_RESULTS);
-    const missingIcons = top.filter((entry) => entry.token.image === null).slice(0, ABOUT_HYDRATE_LIMIT);
-    if (missingIcons.length > 0) {
+    const unnamed = top
+      .filter(({ token }) => !isRealLabel(token.symbol, token.mint) || !isRealLabel(token.name, token.mint))
+      .slice(0, ABOUT_HYDRATE_LIMIT);
+    if (unnamed.length > 0) {
       await Promise.all(
-        missingIcons.map(async (entry) => {
+        unnamed.map(async (entry) => {
           const about = await inTime(aboutOf(entry.token.mint, { skipChainRpc: true }), ABOUT_TIMEOUT_MS, null);
           if (!about) return;
-          if (about.image) entry.token.image = about.image;
           if (!isRealLabel(entry.token.symbol, entry.token.mint) && about.symbol) {
             entry.token.symbol = plain(about.symbol, 14) || entry.token.symbol;
           }

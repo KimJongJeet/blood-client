@@ -105,7 +105,6 @@ function readFrom(raw: Record<string, any>, full: boolean): Market {
     mint,
     name: name || symbol || short(mint, 4),
     symbol: symbol || name.slice(0, 20) || short(mint, 4),
-    icon: picture(raw.icon),
     decimals: Number.isInteger(raw.decimals) ? (number(raw.decimals, 0, 255) ?? 6) : 6,
     price: number(raw.usdPrice) || null,
     cap: number(raw.mcap) || null,
@@ -139,7 +138,6 @@ function readFrom(raw: Record<string, any>, full: boolean): Market {
     insiders: among(audit.insiderPct),
     bots: among(audit.botHoldersPercentage),
     paid: time(raw.dexPaidAt),
-    banner: picture(raw.dexBanner),
     mayhem: raw.isMayhem === true,
     copies: isAddress(audit.impersonationAssetId) ? audit.impersonationAssetId : null,
   };

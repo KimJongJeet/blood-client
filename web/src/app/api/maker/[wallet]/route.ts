@@ -56,12 +56,9 @@ async function hydrateCoins(coins: Market[]): Promise<Market[]> {
   );
   return coins.map((coin, index) => {
     const about = index < abouts.length ? abouts[index] : null;
-    if (!about) {
-      return coin.icon ? coin : { ...coin, icon: `/api/coin-image/${coin.mint}` };
-    }
+    if (!about) return coin;
     return {
       ...coin,
-      icon: about.image ?? coin.icon ?? `/api/coin-image/${coin.mint}`,
       links: {
         site: about.links.site ?? coin.links.site,
         x: about.links.x ?? coin.links.x,

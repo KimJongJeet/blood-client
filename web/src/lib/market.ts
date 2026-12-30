@@ -2,13 +2,13 @@
 
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { due, LANES, type Lane, MOST, rank, wait, type Want } from "./market-plan";
-import { isAddress, merge, picture, record, SOL } from "./market-read";
+import { isAddress, merge, record, SOL } from "./market-read";
 import { ourCoins } from "./ours";
 import { both, type OurCoins, type Ours } from "./ours-read";
 import { polled } from "./polled";
 
 // Live prices, volumes, holders and stats come strictly from our own Blood node (`/api/market/*`),
-// and icons/links for node-tracked coins come from `/api/about/*` and `/api/coin-image/*`.
+// and links for node-tracked coins come from `/api/about/*`.
 // Zero external third-party market APIs are queried.
 
 export const FRAMES = ["5m", "1h", "6h", "24h"] as const;
@@ -21,7 +21,6 @@ export type Market = {
   mint: string;
   name: string;
   symbol: string;
-  icon: string | null;
   decimals: number;
   /** In dollars. */
   price: number | null;
@@ -69,7 +68,6 @@ export type Market = {
   bots?: number | null;
   /** Legacy fields kept optional for compatibility. */
   paid?: number | null;
-  banner?: string | null;
   /** Made in pump.fun's mayhem mode. */
   mayhem?: boolean;
   /** The coin it pretends to be. */
@@ -85,7 +83,7 @@ const REMEMBERED = 3_000;
 /** How often the page looks whether something is due. It costs nothing. */
 const LOOK = 500;
 
-type AboutMeta = { icon: string | null; links: Market["links"] };
+type AboutMeta = Pick<Market, "links">;
 /** Maximum concurrent `/api/about/[mint]` hydration requests and queue cap per wave. */
 const ABOUT_CONCURRENCY = 3;
 const ABOUT_QUEUE_MAX = 24;
@@ -135,7 +133,6 @@ function applyAbout(market: Market, meta: AboutMeta | undefined): Market {
   if (!meta) return market;
   return {
     ...market,
-    icon: meta.icon ?? market.icon,
     links: {
       site: meta.links.site ?? market.links.site,
       x: meta.links.x ?? market.links.x,
@@ -177,7 +174,6 @@ async function fetchAbout(mint: string) {
     const raw = record(await answer.json());
     const rawLinks = record(raw.links);
     aboutByMint.set(mint, {
-      icon: picture(raw.image),
       links: {
         site: href(rawLinks.site),
         x: href(rawLinks.x),
@@ -199,7 +195,7 @@ function drainAbout() {
   while (aboutFlying < ABOUT_CONCURRENCY && aboutQueue.length) {
     const mint = aboutQueue.shift()!;
     const ours = oursByMint.get(mint);
-    if (!ours || (!ours.whole && known.get(mint)?.icon)) {
+    if (!ours) {
       aboutAsked.delete(mint);
       continue;
     }
@@ -220,7 +216,6 @@ function hydrateAbout(mints: Iterable<string>, includeAdopted = false) {
     const ours = oursByMint.get(mint);
     if (!ours) continue;
     if (!includeAdopted && !ours.whole) continue;
-    if (!ours.whole && known.get(mint)?.icon) continue;
     aboutAsked.add(mint);
     aboutQueue.push(mint);
     added = true;
@@ -265,7 +260,7 @@ async function call(lane: Lane, mints: string[]) {
   for (const mint of mints) asked.set(mint, now);
   try {
     const learnedNew = await fetchOurs(lane, mints);
-    // Hydrate icon and links from our own `/api/about/[mint]` for coins our node knows completely.
+    // Hydrate links from our own `/api/about/[mint]` for coins our node knows completely.
     const { fast, slow } = rank(wants);
     const wanted = new Set([...fast, ...slow]);
     hydrateAbout([...mints, ...learnedNew.filter((mint) => wanted.has(mint))]);
@@ -323,7 +318,7 @@ function view(mints: string[]) {
   };
 }
 
-/** Passive reader of `known` that reacts to icon and price updates without scheduling polling lanes. */
+/** Passive reader of `known` that reacts to link and price updates without scheduling polling lanes. */
 function passiveView(mints: string[]) {
   let [all, shown] = [known, known];
   return {

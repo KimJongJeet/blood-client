@@ -18,7 +18,8 @@ import {
 import { DevMark, SniperMark } from "../icons/WalletRoleIcons";
 import { GRID, HIDES, THEIR_GRID } from "./columns";
 import type { Line } from "./lines";
-import { Age, Beats, CopyMint, Face, Figure, Still, tone, Trend, Vein } from "./parts";
+import { Face } from "../Picture";
+import { Age, Beats, CopyMint, Figure, Still, tone, Trend, Vein } from "./parts";
 import { QuickBuyButton } from "./QuickBuy";
 import { Star } from "./Star";
 
@@ -121,12 +122,7 @@ const Who = memo(
     return (
       <span role="cell" className="flex min-w-0 items-center gap-2.5 pr-2.5 text-left">
         <span className="relative shrink-0">
-          <Face
-            mint={mint}
-            icon={line.icon}
-            ours={line.named !== null}
-            className={`size-10 rounded-[10px] ${avatarRingClass(venueMeta)}`}
-          />
+          <Face mint={mint} className={`size-10 rounded-[10px] ${avatarRingClass(venueMeta)}`} />
           <AvatarCornerBadge launchpad={line.launchpad} bonded={line.bonded} size={16} />
         </span>
         <span className="min-w-0 flex-1">
@@ -179,7 +175,6 @@ const Who = memo(
     "name",
     "symbol",
     "against",
-    "icon",
     "launchpad",
     "bonded",
     "site",
@@ -553,12 +548,7 @@ export const SmallRow = memo(function SmallRow({ line, frame, fresh }: Props) {
     >
       <div className="grid h-full grid-cols-[40px_minmax(0,1fr)_auto] items-center gap-x-2.5 px-3 text-[14px] tabular-nums">
         <span className="relative shrink-0">
-          <Face
-            mint={mint}
-            icon={line.icon}
-            ours={line.named !== null}
-            className={`size-10 rounded-[10px] ${avatarRingClass(venueMeta)}`}
-          />
+          <Face mint={mint} className={`size-10 rounded-[10px] ${avatarRingClass(venueMeta)}`} />
           <AvatarCornerBadge launchpad={line.launchpad} bonded={bonded} size={16} />
         </span>
 

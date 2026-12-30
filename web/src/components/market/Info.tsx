@@ -4,10 +4,11 @@ import Link from "next/link";
 import { useRef, useState } from "react";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars, percent } from "@/lib/money";
-import { type SafetyReport, useAbout, useBanner, useMaker } from "@/lib/more";
+import { type SafetyReport, useAbout, useMaker } from "@/lib/more";
 import { mix } from "@/lib/pixels";
 import { usePixels } from "@/lib/use-pixels";
-import { AddressRow, Face, many, Quiet, safe, useNow } from "./parts";
+import { Face } from "../Picture";
+import { AddressRow, many, Quiet, useNow } from "./parts";
 import type { Place } from "./pool";
 
 /** The day, with the hour for what was made this year and the year for what is older. */
@@ -44,8 +45,6 @@ export function Info({
 }) {
   const now = useNow();
   const ago = (at: number) => `${age((now - at) / 1000)} ago`;
-  const own = useBanner(market && !market.banner ? market.mint : null);
-  const banner = safe(market?.banner ?? own);
 
   const top10 = market?.top ?? safety?.top10Pct ?? null;
   const dev = market?.dev ?? safety?.devPct ?? null;
@@ -93,7 +92,6 @@ export function Info({
 
   return (
     <section aria-label="About the coin" className="card overflow-hidden">
-      {banner && <WideBanner key={banner} url={banner} />}
       <div className="px-4 pb-3.5 pt-3">
         <CurveLine market={market} now={now} />
       </div>
@@ -210,7 +208,7 @@ export function Before({ mint, maker }: { mint: string; maker: string | null }) 
               prefetch={false}
               className="flex h-[52px] items-center gap-3 px-4 transition-colors hover:bg-white/[0.05] focus-visible:-outline-offset-2"
             >
-              <Face sources={[coin.icon]} className="size-8 rounded-[8px]" />
+              <Face mint={coin.mint} className="size-8 rounded-[8px]" />
               <span className="min-w-0 flex-1 leading-tight">
                 <span className="block truncate text-[15px] font-semibold">{coin.symbol}</span>
                 <span className="block truncate text-[13px] text-white/55">{coin.name}</span>
@@ -269,24 +267,6 @@ function CurveLine({ market, now }: { market: Market | null; now: number }) {
       </div>
       <Tube share={bonded ? 1 : (share ?? 0)} bare={share === null} />
     </>
-  );
-}
-
-/** Optional wide coin banner tucked cleanly inside the Info card so execution stays above the fold. */
-function WideBanner({ url }: { url: string }) {
-  const [state, setState] = useState<"wait" | "there" | "gone">("wait");
-  if (state === "gone") return null;
-  return (
-    <div className="aspect-[3.5/1] overflow-hidden border-b border-white/10 bg-well">
-      <img
-        src={url}
-        alt=""
-        referrerPolicy="no-referrer"
-        onLoad={() => setState("there")}
-        onError={() => setState("gone")}
-        className={`size-full object-cover transition-opacity duration-300 ${state === "there" ? "" : "opacity-0"}`}
-      />
-    </div>
   );
 }
 

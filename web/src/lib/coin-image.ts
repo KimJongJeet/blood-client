@@ -17,15 +17,7 @@ const IPFS_CID = /^[A-Za-z0-9]{4,128}$/;
 const ARWEAVE_ID = /^[A-Za-z0-9_-]{32,64}$/;
 const IPV4_RE = /^(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})\.(?:0|[1-9]\d{0,2})$/;
 
-const ALLOWED_IMAGE_MIME = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/jpg",
-  "image/webp",
-  "image/gif",
-  "image/avif",
-]);
-
+const IPFS_MIRROR = "ipfs.filebase.io";
 const RATE_LIMITED_IPFS_HOSTS = new Set([
   "ipfs.io",
   "dweb.link",
@@ -100,7 +92,7 @@ export function validateCoinImageUrl(raw: unknown): string | null {
     if (!rest || hasUnsafePath(rest, true)) return null;
     const cid = rest.split(/[/?#]/, 1)[0];
     if (!IPFS_CID.test(cid)) return null;
-    candidate = `https://ipfs.filebase.io/ipfs/${rest}`;
+    candidate = `https://${IPFS_MIRROR}/ipfs/${rest}`;
   } else if (/^ar:\/\//i.test(trimmed)) {
     const rest = trimmed.slice(5);
     if (!rest || hasUnsafePath(rest, true)) return null;
@@ -128,18 +120,33 @@ export function validateCoinImageUrl(raw: unknown): string | null {
 
   // Rewrite heavily rate-limited public IPFS gateways to a fast mirror when path is `/ipfs/...`.
   if (RATE_LIMITED_IPFS_HOSTS.has(hostname) && url.pathname.startsWith("/ipfs/")) {
-    return `https://ipfs.filebase.io${url.pathname}${url.search}`;
+    return `https://${IPFS_MIRROR}${url.pathname}${url.search}`;
   }
 
   return url.href;
 }
 
-/** Validates that a response Content-Type is a safe raster image MIME (never SVG/HTML/JS). */
-export function normalizeImageContentType(rawHeader: string | null | undefined): string | null {
-  if (typeof rawHeader !== "string" || !rawHeader.trim()) return null;
-  const mime = rawHeader.split(";", 1)[0].trim().toLowerCase();
-  if (!ALLOWED_IMAGE_MIME.has(mime)) return null;
-  return mime === "image/jpg" ? "image/jpeg" : mime;
+/** Where a file can be had, the best way first. One on IPFS has the same name everywhere, so our mirror has it too. */
+export function waysTo(raw: unknown): string[] {
+  const first = validateCoinImageUrl(raw);
+  if (!first) return [];
+  const { hostname, pathname, search } = new URL(first);
+  // Some have the name of the file in front of their own.
+  const [, cid] = /^([a-z0-9]{46,})\.ipfs\./.exec(hostname) ?? [];
+  const path = cid ? `/ipfs/${cid}${pathname}`.replace(/\/$/, "") : pathname;
+  const mirror = `https://${IPFS_MIRROR}${path}${search}`;
+  return !path.startsWith("/ipfs/") || mirror === first ? [first] : [mirror, first];
+}
+
+/** What kind of picture these bytes are, whatever the place that they come from calls them, or null. */
+export function pictureType(bytes: Uint8Array): string | null {
+  const text = (from: number, to: number) => String.fromCharCode(...bytes.subarray(from, to));
+  if (text(0, 8) === "\x89PNG\r\n\x1a\n") return "image/png";
+  if (text(0, 3) === "\xff\xd8\xff") return "image/jpeg";
+  if (/^GIF8[79]a$/.test(text(0, 6))) return "image/gif";
+  if (text(0, 4) === "RIFF" && text(8, 12) === "WEBP") return "image/webp";
+  if (text(4, 8) === "ftyp" && text(8, 40).includes("avif")) return "image/avif";
+  return null;
 }
 
 /** Checks that every DNS-resolved address for an upstream fetch host is a globally routable public IP. */
