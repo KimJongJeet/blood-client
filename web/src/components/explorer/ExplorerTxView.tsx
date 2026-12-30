@@ -111,9 +111,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
       .then(async (res) => {
         if (!res.ok) {
           let message =
-            res.status === 404
-              ? "Transaction not found in Blood SVM or Blood State."
-              : `Unable to load transaction (${res.status}).`;
+            res.status === 404 ? "There is no such transaction in our blocks." : "This transaction cannot be read right now.";
           try {
             const body = (await res.json()) as { error?: string };
             if (body?.error) message = body.error;
@@ -287,7 +285,7 @@ export function ExplorerTxView({ sig }: { sig: string }): React.JSX.Element {
         <ExplorerSection title="Transaction Not Available">
           <ExplorerEmpty
             title="Transaction could not be loaded"
-            detail={error ?? "This signature was not found in Blood SVM or Blood State."}
+            detail={error ?? undefined}
             action={
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button

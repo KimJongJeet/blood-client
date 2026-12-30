@@ -1522,7 +1522,7 @@ export function RpcWorkbench() {
             : coins !== null
               ? funders !== null
                 ? `1.25B NVMe snapshot · ${compactCount(funders)} funders`
-                : `1.25B NVMe snapshot · ${compactCount(overview?.svmTrades ?? 0)} trades`
+                : "Snapshot NVMe · 0.01ms hot cache"
               : "Snapshot NVMe · 0.01ms hot cache",
         tone: "text-bone",
       },

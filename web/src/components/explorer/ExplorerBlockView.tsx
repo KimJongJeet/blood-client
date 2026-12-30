@@ -86,7 +86,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
   const [data, setData] = useState<ExplorerBlockDetailData | null>(null);
   const [fetchedAt, setFetchedAt] = useState(0);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<{ status: number; message: string } | null>(null);
+  const [error, setError] = useState<{ title: string; message?: string } | null>(null);
   const [filter, setFilter] = useState<TxFilter>("all");
   const [attempt, setAttempt] = useState(0);
 
@@ -106,16 +106,13 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
           signal: controller.signal,
         });
         if (!res.ok) {
-          let message = res.status === 404 ? "Block was skipped or is not available." : "Unable to load block.";
-          try {
-            const body = (await res.json()) as { error?: string };
-            if (body?.error) message = body.error;
-          } catch {
-            // Keep default status message.
-          }
+          const body = (await res.json().catch(() => null)) as { error?: string; skipped?: boolean } | null;
           if (!controller.signal.aborted) {
             setData(null);
-            setError({ status: res.status, message });
+            setError({
+              title: body?.skipped ? `Slot #${count(slot)} has no block` : res.status === 404 ? `Block #${count(slot)} is not here` : "Could not load block",
+              message: body?.error,
+            });
             setLoading(false);
           }
           return;
@@ -130,7 +127,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
       } catch {
         if (!controller.signal.aborted) {
           setData(null);
-          setError({ status: 0, message: "Network error while reading block." });
+          setError({ title: "Could not load block", message: "Check your connection and try again." });
           setLoading(false);
         }
       }
@@ -206,7 +203,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
             ? block.ran > 0
               ? `${count(block.passed)} / ${count(block.ran)} passed`
               : "No swap txns"
-            : "Outside live sBPF ring",
+            : "sBPF replay",
         title:
           block.execUs !== null
             ? `${(block.execUs / 1000).toFixed(2)} ms total sBPF replay time`
@@ -300,7 +297,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
         ) : error ? (
           <ExplorerSection title="Block Unavailable">
             <ExplorerEmpty
-              title={error.status === 404 ? `Slot #${count(slot)} has no block` : "Could not load block"}
+              title={error.title}
               detail={error.message}
               action={
                 <div className="flex flex-wrap items-center justify-center gap-2">

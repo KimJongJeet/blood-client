@@ -329,8 +329,8 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
     const totalVolume = stats.boughtUsd + stats.soldUsd;
     const totalTrades = stats.buys + stats.sells;
     const hasActivity = totalTrades > 0 || stats.holdingsCount > 0 || stats.holdingsUsd > 0;
-    const pnlFlat = Math.abs(stats.pnlUsd) < 0.005;
-    const pnlTone = !hasActivity
+    const pnlFlat = Math.abs(stats.pnlUsd ?? 0) < 0.005;
+    const pnlTone = !hasActivity || stats.pnlUsd === null
       ? "text-white/45"
       : pnlFlat
         ? "text-white/75"
@@ -400,7 +400,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
           sub: stats.holdingsCount > 0 ? `${count(stats.holdingsCount)} ${stats.holdingsCount === 1 ? "coin" : "coins"}` : "-",
         };
 
-    return [
+    const items: ExplorerMetricItem[] = [
       {
         label: "SOL Balance",
         value: (
@@ -409,7 +409,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
             <span>{formatSol(solBalance)}</span>
           </span>
         ),
-        sub: solUsdWorth ?? (data.account ? `${count(data.account.lamports)} lamports` : "Unindexed balance"),
+        sub: solUsdWorth ?? (data.account ? `${count(data.account.lamports)} lamports` : "-"),
       },
       {
         label: "Total PnL",
@@ -452,6 +452,8 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
         sub: `${count(madeCount)} launched · ${count(stats.earlyCount)} early · ${count(stats.hiddenSplitCount)} split`,
       },
     ];
+    if (data.traced !== false) return items;
+    return items.map((item) => (item.label === "SOL Balance" || item === holdingsMetric ? item : { label: item.label, value: "-" }));
   }, [data]);
 
   const totalTerminalTrades = useMemo(
@@ -477,7 +479,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
         <ExplorerSection title="Address Lookup Unavailable">
           <ExplorerEmpty
             title="Could not load address intelligence"
-            detail={error ?? "Blood SVM and Blood State did not return data for this address."}
+            detail={error ?? undefined}
             action={
               <div className="flex flex-wrap items-center justify-center gap-3">
                 <button
@@ -516,6 +518,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
   const nvmeSignatures = data.nvmeSignatures ?? [];
   const hasNvmeTokensField = Array.isArray(data.nvmeTokens);
   const hasNvmeSigsField = Array.isArray(data.nvmeSignatures);
+  const traced = data.traced !== false;
 
   const tabs: { id: AddressTab; label: string; shortLabel?: string; countValue: number | null }[] = isPureMint
     ? [
@@ -525,16 +528,16 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
         { id: "account", label: "Account", countValue: data.rpcTokens.length > 0 ? data.rpcTokens.length : null },
       ]
     : [
-        { id: "trades", label: "Trades", countValue: data.trades.length },
+        { id: "trades", label: "Trades", countValue: traced ? data.trades.length : null },
         { id: "tokens", label: "Tokens", countValue: hasNvmeTokensField ? nvmeTokens.length : null },
-        { id: "positions", label: "Positions", countValue: data.positions.length },
+        { id: "positions", label: "Positions", countValue: traced ? data.positions.length : null },
         {
           id: "signatures",
           label: "Signatures",
           shortLabel: "Sigs",
           countValue: hasNvmeSigsField ? nvmeSignatures.length : null,
         },
-        { id: "funded", label: "Funded Wallets", shortLabel: "Funded", countValue: data.fundedChildren.length },
+        { id: "funded", label: "Funded Wallets", shortLabel: "Funded", countValue: traced ? data.fundedChildren.length : null },
         { id: "account", label: "Account", countValue: data.rpcTokens.length > 0 ? data.rpcTokens.length : null },
       ];
   const effectiveTab: AddressTab = tabs.some((item) => item.id === tab) ? tab : tabs[0].id;
@@ -994,7 +997,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
           </div>
 
           <div role="tabpanel" className="min-w-0">
-            {effectiveTab === "trades" && <AddressTradesTable trades={data.trades} now={now} />}
+            {effectiveTab === "trades" && <AddressTradesTable trades={data.trades} loaded={traced} now={now} />}
             {effectiveTab === "tokens" && (
               <AddressNvmeTokensTable
                 key={address}
@@ -1003,7 +1006,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                 loaded={hasNvmeTokensField}
               />
             )}
-            {effectiveTab === "positions" && <AddressPositionsTable positions={data.positions} />}
+            {effectiveTab === "positions" && <AddressPositionsTable positions={data.positions} loaded={traced} />}
             {effectiveTab === "signatures" && (
               <AddressNvmeSignaturesTable
                 signatures={nvmeSignatures}
@@ -1011,7 +1014,7 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
                 now={now}
               />
             )}
-            {effectiveTab === "funded" && <AddressFundedTable edges={data.fundedChildren} now={now} />}
+            {effectiveTab === "funded" && <AddressFundedTable edges={data.fundedChildren} loaded={traced} now={now} />}
             {effectiveTab === "account" && <AddressAccountPanel data={data} />}
           </div>
         </section>
@@ -1022,16 +1025,18 @@ export function ExplorerAddressView({ address }: { address: string }): React.JSX
 
 function AddressTradesTable({
   trades,
+  loaded,
   now,
 }: {
   trades: ExplorerAddressTrade[];
+  loaded: boolean;
   now: number | null;
 }): React.JSX.Element {
   if (trades.length === 0) {
     return (
       <ExplorerEmpty
-        title="No tracked swaps yet"
-        detail="Recent coin buys and sells observed by Blood SVM for this address will appear here."
+        title={loaded ? "No tracked swaps yet" : "The trades cannot be read right now"}
+        detail={loaded ? "Recent coin buys and sells observed by Blood SVM for this address will appear here." : undefined}
       />
     );
   }
@@ -1130,14 +1135,16 @@ function AddressTradesTable({
 
 function AddressPositionsTable({
   positions,
+  loaded,
 }: {
   positions: ExplorerAddressPosition[];
+  loaded: boolean;
 }): React.JSX.Element {
   if (positions.length === 0) {
     return (
       <ExplorerEmpty
-        title="No tracked token positions"
-        detail="Tracked holdings and realized coin positions indexed by Blood SVM will appear here."
+        title={loaded ? "No tracked token positions" : "The positions cannot be read right now"}
+        detail={loaded ? "Tracked holdings and realized coin positions indexed by Blood SVM will appear here." : undefined}
       />
     );
   }
@@ -1159,8 +1166,8 @@ function AddressPositionsTable({
         </thead>
         <tbody className="divide-y divide-white/[0.06]">
           {positions.map((pos) => {
-            const pnlFlat = Math.abs(pos.pnlUsd) < 0.005;
-            const pnlTone = pnlFlat ? "text-white/70" : pos.pnlUsd > 0 ? "text-up" : "text-down";
+            const pnlFlat = pos.pnlUsd === null || Math.abs(pos.pnlUsd) < 0.005;
+            const pnlTone = pnlFlat ? "text-white/70" : pos.pnlUsd! > 0 ? "text-up" : "text-down";
             const isHiddenSplit = pos.buys === 0 && pos.received > 0;
 
             return (
@@ -1193,7 +1200,7 @@ function AddressPositionsTable({
                   {pos.amount > 0 ? amount(pos.amount) : <span className="text-white/35">0</span>}
                 </td>
                 <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12.5px] text-bone">
-                  {pos.worthUsd > 0 ? dollars(pos.worthUsd) : <span className="text-white/35">$0</span>}
+                  {pos.worthUsd ? dollars(pos.worthUsd) : <span className="text-white/35">{pos.worthUsd === null ? "-" : "$0"}</span>}
                 </td>
                 <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12.5px] text-white/70">
                   {dollars(pos.boughtUsd)}
@@ -1232,16 +1239,18 @@ function AddressPositionsTable({
 
 function AddressFundedTable({
   edges,
+  loaded,
   now,
 }: {
   edges: ExplorerFundingEdge[];
+  loaded: boolean;
   now: number | null;
 }): React.JSX.Element {
   if (edges.length === 0) {
     return (
       <ExplorerEmpty
-        title="No downstream funded wallets"
-        detail="Wallets directly funded with SOL by this address inside Blood SVM's funding graph will appear here."
+        title={loaded ? "No downstream funded wallets" : "The funded wallets cannot be read right now"}
+        detail={loaded ? "Wallets directly funded with SOL by this address inside Blood SVM's funding graph will appear here." : undefined}
       />
     );
   }
@@ -1311,8 +1320,8 @@ function AddressAccountPanel({ data }: { data: ExplorerAddressData }): React.JSX
   if (!account && rpcTokens.length === 0) {
     return (
       <ExplorerEmpty
-        title="No raw on-chain account state loaded"
-        detail="This address currently has no active rent-bearing account entry in Blood SVM's state store or RPC response."
+        title={data.solBalance === null ? "The account cannot be read right now" : "There is no account at this address"}
+        detail={data.solBalance === null ? undefined : "It holds no SOL and no data on chain."}
       />
     );
   }

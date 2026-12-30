@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { after, test } from "node:test";
-import { parseRpcBlock, parseSvmTx } from "../src/lib/explorer-read.ts";
-import { type Page, site } from "./site.ts";
+import { type ExplorerAddressData, type ExplorerOverviewData, type ExplorerTxDetailData, keepKnown, parseRpcBlock, parseSvmTx } from "../src/lib/explorer-read.ts";
+import { mute, type Page, site } from "./site.ts";
 
 const realFetch = globalThis.fetch;
 after(() => {
@@ -84,4 +84,112 @@ test("the pages have a dash where nobody knows how it ended, and no word about i
     const home = new URL(`../src/components/${folder}/`, import.meta.url);
     for (const file of readdirSync(home)) assert.doesNotMatch(readFileSync(new URL(file, home), "utf8"), />\s*Unverified\s*<|"Unverified"/, file);
   }
+});
+
+/** Our RPC says no, with the number and the words that Solana's own RPC has for it. */
+const refused =
+  (code: number, message: string): Page =>
+  () =>
+    Response.json({ jsonrpc: "2.0", id: 1, error: { code, message } });
+
+test("a slot without a block, a block that we do not have and an RPC that does not answer are three different things", async () => {
+  const page = async (getBlock: Page, slot = SLOT) => {
+    const { get } = site({ "/live": () => ({ slot: SLOT + 9 }), "/state/block/*": nothing, "/market/explorer/block/*": missing, "rpc getBlock": getBlock });
+    const { status, body } = await get("explorer/block/[slot]", { slot: String(slot) });
+    return [status, body.skipped ?? false, body.error];
+  };
+  assert.deepEqual(await page(refused(-32007, `Slot ${SLOT} was skipped, or missing due to ledger jump to recent snapshot`)), [404, true, "Its leader did not make one."]);
+  assert.deepEqual(await page(refused(-32004, `Block not available for slot ${SLOT}`)), [404, false, "It is not among our blocks."]);
+  assert.deepEqual(await page(refused(-32004, "Block not available for slot"), SLOT + 5_000), [404, false, "This slot has not come yet."]);
+  const old = refused(-32001, "Block 1000 cleaned up, does not exist on node. First available block: 487653414");
+  assert.deepEqual(await page(old, 1000), [404, false, "Our blocks begin at slot #487,653,414."]);
+  for (const silent of [() => new Response("", { status: 502 }), refused(-32603, "Internal error"), () => null]) {
+    assert.deepEqual(await page(silent), [502, false, "This block cannot be read right now."]);
+  }
+});
+
+test("only an RPC that has looked can say that there is no such transaction", async () => {
+  const page = async (getTransaction: Page) => {
+    const { get } = site({ [`/market/explorer/tx/${SIG}`]: missing, [`/state/tx/${SIG}`]: nothing, "rpc getTransaction": getTransaction });
+    const { status, body } = await get("explorer/tx/[sig]", { sig: SIG });
+    return [status, body.error];
+  };
+  assert.deepEqual(await page(() => null), [404, "There is no such transaction in our blocks."]);
+  for (const silent of [() => new Response("", { status: 502 }), refused(-32016, "account state stale")]) {
+    assert.deepEqual(await page(silent), [502, "This transaction cannot be read right now."]);
+  }
+});
+
+test("a transaction that the state server cannot take apart has its instructions from our RPC, and waits for it only a moment", async () => {
+  const bytes = { found: true, slot: SLOT, blockTime: 1_798_600_000, rawBase64: "", signers: [PAYER], programs: [SYSTEM], status: "unknown", execVerified: false };
+  const transfer = { program: "system", programId: SYSTEM, parsed: { type: "transfer", info: { source: PAYER, destination: HASH, lamports: 2_000_000_000 } } };
+  const whole = { slot: SLOT, blockTime: 1_798_600_000, ...seen, transaction: { ...seen.transaction, message: { ...seen.transaction.message, instructions: [transfer] } } };
+  const page = (getTransaction: Page) => site({ [`/market/explorer/tx/${SIG}`]: missing, [`/state/tx/${SIG}`]: () => bytes, "rpc getTransaction": getTransaction }).get("explorer/tx/[sig]", { sig: SIG });
+
+  const { instructions, sol } = (await page(versioned(whole))).body as unknown as ExplorerTxDetailData;
+  assert.deepEqual([instructions.map(({ type }) => type), sol], [["transfer"], 2]);
+
+  const { status, body, ms } = await page(mute);
+  assert.deepEqual([status, body.slot, body.signer], [200, SLOT, PAYER]);
+  assert.ok(ms < 2_500, `${ms} ms`);
+});
+
+test("the page of an address leaves out what nobody could read, and does not say that there is none", async () => {
+  const at = { slot: SLOT, exactSlot: SLOT };
+  const held = { account: { lamports: 3_000_000_000, owner: SYSTEM, executable: false, space: 0, dataBase64: "" }, changedSlot: SLOT, exact: true, known: true, partial: false, slot: SLOT, stale: false, sure: true };
+  const page = async (pages: Record<string, Page>) => {
+    const { status, body } = await site(pages).get("explorer/address/[address]", { address: PAYER });
+    return { status, ...(body as unknown as ExplorerAddressData) };
+  };
+  const lists = { [`/state/tokens/${PAYER}`]: () => ({ slot: SLOT, complete: false, total: null, tokens: [] }), [`/state/signatures/${PAYER}`]: () => ({ slot: SLOT, complete: false, indexedSince: SLOT - 9, signatures: [] }) };
+
+  const alone = await page({ ...lists, "/state/accounts": () => ({ ...at, accounts: [held] }) });
+  assert.deepEqual([alone.status, alone.solBalance, alone.account?.lamports, alone.traced], [200, 3, 3_000_000_000, false]);
+  assert.deepEqual([alone.nvmeTokens, alone.nvmeSignatures], [undefined, undefined]);
+
+  const empty = await page({
+    [`/market/explorer/address/${PAYER}`]: missing,
+    [`/state/signatures/${PAYER}`]: () => ({ slot: SLOT, complete: true, signatures: [] }),
+    "/state/accounts": () => ({ ...at, accounts: [{ ...held, account: null }] }),
+  });
+  assert.deepEqual([empty.solBalance, empty.account, empty.traced, empty.nvmeSignatures], [0, null, undefined, []]);
+
+  const engine = { address: PAYER, sol: 60, positions: [], trades: [] };
+  const unread = await page({ [`/market/explorer/address/${PAYER}`]: () => engine });
+  assert.deepEqual([unread.status, unread.solBalance, unread.account, unread.traced], [200, null, null, undefined]);
+
+  assert.equal((await page({})).status, 502);
+});
+
+test("a coin without a price has no worth and no gain, and then nobody knows the gain of its owner", async () => {
+  const position = (amount: number, worth: number, pnl: number) => [HASH, "COIN", "Coin", amount, worth, 50, 20, pnl, 1, 1, 0, SLOT, 0];
+  const page = async (...positions: unknown[]) => {
+    const { body } = await site({ [`/market/explorer/address/${PAYER}`]: () => ({ address: PAYER, sol: 60, positions, trades: [] }) }).get("explorer/address/[address]", { address: PAYER });
+    const { positions: [first], stats } = body as unknown as ExplorerAddressData;
+    return [first.worthUsd, first.pnlUsd, stats.pnlUsd];
+  };
+  assert.deepEqual(await page(position(1_000, 0, -30)), [null, null, null]);
+  assert.deepEqual(await page(position(0, 0, -30)), [0, -30, -30]);
+  assert.deepEqual(await page(position(1_000, 40, 10)), [40, 10, 10]);
+});
+
+test("the explorer's front page takes the leaders and the head from the state server's own addresses", async () => {
+  const { get, asked } = site({
+    "/state/v1/schedule": () => ({ upcoming: [{ slot: SLOT, turn: SLOT / 4, leader: PAYER }] }),
+    "/state/v1/live": () => ({ slot: SLOT + 1, live: { slot: SLOT + 1, passed: 12, missed: 3, nodes: 900 } }),
+    "/market/explorer/overview": () => ({ blocks: [{ slot: SLOT, at: 1_798_600_000, txCount: 5 }], txs: [], fundings: [] }),
+  });
+  const { status, body } = await get("explorer/overview", {});
+  const { blocks, slot, passedBlocks, svmCoins, svmMeanUs } = body as unknown as ExplorerOverviewData;
+  assert.deepEqual([status, slot, passedBlocks, blocks[0].leader], [200, SLOT + 1, 12, PAYER]);
+  assert.deepEqual([svmCoins, svmMeanUs], [null, null]);
+  assert.deepEqual([asked.has("/v1/schedule"), asked.has("/v1/live")], [false, false]);
+  assert.equal((await site({}).get("explorer/overview", {})).status, 502);
+});
+
+test("a figure that one answer does not have stays as it was", () => {
+  const last = { at: 5, solPrice: 60, slot: SLOT, passedBlocks: 12, missedBlocks: 3, nodes: 900, svmReady: true, svmCoins: 60_000, svmTrades: 9, svmFunders: 8, svmMeanUs: 700, blocks: [{ slot: SLOT }], txs: [{ sig: SIG }], fundings: [] } as unknown as ExplorerOverviewData;
+  const next = { ...last, at: 6, slot: SLOT + 1, passedBlocks: 13, solPrice: null, svmCoins: null, txs: [], blocks: [{ slot: SLOT + 1 }] } as unknown as ExplorerOverviewData;
+  assert.equal(keepKnown(next, null), next);
+  assert.deepEqual(keepKnown(next, last), { ...next, solPrice: 60, svmCoins: 60_000, txs: last.txs });
 });

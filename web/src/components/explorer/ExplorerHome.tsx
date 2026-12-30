@@ -6,11 +6,12 @@ import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { SolMark } from "@/components/icons/BrandIcons";
 import { SpoofMaskMark, TerminalOriginMark } from "@/components/icons/TerminalIcons";
-import type {
-  ExplorerBlockRow,
-  ExplorerFundingEdge,
-  ExplorerOverviewData,
-  ExplorerTxSummary,
+import {
+  type ExplorerBlockRow,
+  type ExplorerFundingEdge,
+  type ExplorerOverviewData,
+  type ExplorerTxSummary,
+  keepKnown,
 } from "@/lib/explorer-read";
 import { count, short } from "@/lib/format";
 import { age, amount, dollars } from "@/lib/money";
@@ -29,6 +30,8 @@ const DESKTOP_ROW_LIMIT = 20;
 const MOBILE_ROW_LIMIT = 10;
 
 type ActivityTab = "swaps" | "fundings";
+
+const known = (n: number | null) => (n === null ? "—" : count(n));
 
 function formatSolCompact(sol: number | null): string {
   if (sol === null || !Number.isFinite(sol) || sol <= 0) return "—";
@@ -82,11 +85,11 @@ function useExplorerOverview(intervalMs = POLL_MS): {
           if (res.ok) {
             const next = (await res.json()) as ExplorerOverviewData;
             const now = Date.now();
-            setState({
-              data: next,
+            setState((prev) => ({
+              data: keepKnown(next, prev.data),
               nowMs: Math.max(now, next.at || 0),
               offline: false,
-            });
+            }));
           } else {
             setState((prev) => ({ ...prev, nowMs: Date.now(), offline: true }));
           }
@@ -132,7 +135,7 @@ export function ExplorerHome() {
   const metrics: ExplorerMetricItem[] = useMemo(() => {
     const solSub =
       data?.solPrice !== null && data?.solPrice !== undefined
-        ? `SOL $${data.solPrice.toFixed(2)}${data.nodes > 0 ? ` · ${count(data.nodes)} peers` : ""}`
+        ? `SOL $${data.solPrice.toFixed(2)}${data.nodes ? ` · ${count(data.nodes)} peers` : ""}`
         : data?.nodes
           ? `${count(data.nodes)} gossip peers`
           : "Mainnet live";
@@ -145,29 +148,29 @@ export function ExplorerHome() {
       },
       {
         label: "Verified Blocks",
-        value: data ? count(data.passedBlocks) : "…",
-        sub: data ? `missed: ${count(data.missedBlocks)}` : "Shred verification",
+        value: data ? known(data.passedBlocks) : "…",
+        sub: data && data.missedBlocks !== null ? `missed: ${count(data.missedBlocks)}` : "Shred verification",
         tone: "text-bone",
       },
       {
         label: "Replay Speed",
         value:
-          data && data.svmMeanUs > 0
+          data && data.svmMeanUs
             ? `${(data.svmMeanUs / 1000).toFixed(1)} ms`
             : data
               ? "—"
               : "…",
-        sub: data ? (data.svmReady ? "mean per block · sBPF" : "SVM warming up") : "sBPF runtime",
+        sub: "mean per block · sBPF",
       },
       {
         label: "Live SOL Funders",
-        value: data ? count(data.svmFunders) : "…",
+        value: data ? known(data.svmFunders) : "…",
         sub: data ? `${count(data.fundings.length)} live edges` : "System transfers",
       },
       {
         label: "Tracked Coins / Trades",
-        value: data ? count(data.svmCoins) : "…",
-        sub: data ? `${count(data.svmTrades)} trades priced` : "Computed from blocks",
+        value: data ? known(data.svmCoins) : "…",
+        sub: data && data.svmTrades !== null ? `${count(data.svmTrades)} trades priced` : "Computed from blocks",
       },
     ];
   }, [data]);
@@ -205,11 +208,7 @@ export function ExplorerHome() {
           title="Latest Verified Blocks"
           right={
             <span className="tabular-nums text-[12px] text-white/60">
-              {offline
-                ? "Reconnecting to Blood node…"
-                : data
-                  ? `${blocks.length} slots · local P2P`
-                  : "Waiting for blocks…"}
+              {data ? `${blocks.length} slots · local P2P` : "local P2P"}
             </span>
           }
         >
@@ -254,12 +253,8 @@ export function ExplorerHome() {
             </div>
           ) : (
             <ExplorerEmpty
-              title={offline ? "Blood node temporarily unreachable" : "Waiting for verified blocks"}
-              detail={
-                offline
-                  ? "Retrying automatically every 2.5 seconds."
-                  : "New Solana blocks appear here the moment our node verifies their shreds."
-              }
+              title={offline || data ? "The blocks cannot be read right now" : "…"}
+              detail={offline || data ? undefined : "New Solana blocks appear here the moment our node verifies their shreds."}
             />
           )}
         </ExplorerSection>
@@ -353,8 +348,8 @@ export function ExplorerHome() {
               </div>
             ) : (
               <ExplorerEmpty
-                title="No recent coin swaps in ring yet"
-                detail="Live buys, sells, launches, and caught terminal-masking spoofs stream directly from Blood SVM once execution hydrates."
+                title={offline || data ? "The trades cannot be read right now" : "…"}
+                detail={offline || data ? undefined : "Buys, sells, launches, and caught terminal-masking spoofs of the newest blocks, straight from Blood SVM."}
                 action={
                   fundings.length > 0 ? (
                     <button
@@ -402,8 +397,8 @@ export function ExplorerHome() {
             </div>
           ) : (
             <ExplorerEmpty
-              title="No recent SOL funding trails yet"
-              detail="Incoming SOL transfers from exchanges, bridges, mixers, and wallets appear here in real time."
+              title={offline || data ? "The SOL transfers cannot be read right now" : "…"}
+              detail={offline || data ? undefined : "Incoming SOL transfers from exchanges, bridges, mixers, and wallets appear here in real time."}
             />
           )}
         </ExplorerSection>

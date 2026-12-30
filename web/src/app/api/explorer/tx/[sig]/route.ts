@@ -7,6 +7,7 @@ import {
 } from "@/lib/explorer-read";
 import { readMarket, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
+import { inTime } from "@/lib/patience";
 import { refuse, rpc, shared } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
@@ -14,9 +15,11 @@ export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const TX_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{80,90}$/;
 const MOST_REQUESTS = 120;
-const RPC_TIMEOUT_MS = 4_000;
+const RPC_TIMEOUT_MS = 5_000;
+/** So long the page waits for the whole transaction when the most important things are known without it. */
+const WHOLE_MS = 1_200;
 
-type TxBloodSource = "blood-svm" | "blood-state" | "mixed" | "rpc-fallback";
+type TxBloodSource = "blood-svm" | "blood-state" | "mixed";
 
 function parseJson(raw: string | null | undefined): unknown {
   if (!raw) return null;
@@ -27,39 +30,16 @@ function parseJson(raw: string | null | undefined): unknown {
   }
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), ms);
-      }),
-    ]);
-  } catch {
-    return null;
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-function respondWithHeaders(
-  body: ExplorerTxDetailData,
-  seconds: number,
-  bloodSource: TxBloodSource,
-  rpcCalls: number,
-): Response {
+function respondWithHeaders(body: ExplorerTxDetailData, seconds: number, bloodSource: TxBloodSource): Response {
   const response = shared(body, seconds);
   response.headers.set("X-Blood-Source", bloodSource);
-  response.headers.set("X-Blood-Rpc-Calls", String(rpcCalls));
+  response.headers.set("X-Blood-Rpc-Calls", "0");
   return response;
 }
 
 /**
- * Transaction detail endpoint powered by a Blood-first Blood SVM + Level 3 Blood State NVMe waterfall.
- * Returns immediately at 0 external RPC whenever either local Blood tier finds the signature (unless `?full=1`
- * explicitly requests upstream RPC balance deltas and program logs), falling back to upstream
- * `getTransaction` when both local tiers miss or `?full=1` is passed.
+ * Transaction detail endpoint. Three of our own servers are asked at once: Blood SVM knows what a trade was about and how
+ * it ended, Blood State has the bytes, and our RPC writes the transaction out whole, those of version 1 as well.
  */
 export async function GET(
   request: Request,
@@ -74,14 +54,12 @@ export async function GET(
     return refuse("Invalid transaction signature.", 400);
   }
 
-  let wantFull = false;
-  try {
-    wantFull = new URL(request.url).searchParams.get("full") === "1";
-  } catch {
-    wantFull = false;
-  }
-
-  // 1. Query Blood SVM and Level 3 Blood State NVMe in parallel (0 RPC).
+  // Null if our RPC knows that there is none, undefined if it cannot tell.
+  const written = rpc<unknown>("getTransaction", sig, {
+    encoding: "jsonParsed",
+    maxSupportedTransactionVersion: 1,
+    commitment: "confirmed",
+  }).catch(() => undefined);
   const [svmText, stateText] = await Promise.all([
     readMarket(`/market/explorer/tx/${sig}`, 10),
     readState(`/state/tx/${sig}`, 10),
@@ -89,42 +67,17 @@ export async function GET(
 
   const blood = parseSvmTx(parseJson(svmText));
   const stateTx = parseStateTxDetail(sig, parseJson(stateText));
-  const bloodMerged = mergeTxDetail(blood, stateTx);
+  const known = mergeTxDetail(blood, stateTx);
+  const whole = await inTime(written, known ? WHOLE_MS : RPC_TIMEOUT_MS, undefined);
+  const rpcTx = parseRpcTx(sig, whole);
+  const detail = mergeTxDetail(known, rpcTx);
 
-  // 2. Serve immediately at 0 RPC when either Blood tier hit and full RPC trace was not requested.
-  if (bloodMerged && !wantFull) {
-    const headerSource: TxBloodSource =
-      blood && stateTx ? "mixed" : blood ? "blood-svm" : "blood-state";
-    return respondWithHeaders(bloodMerged, 10, headerSource, 0);
+  if (!detail) {
+    return whole === null
+      ? refuse("There is no such transaction in our blocks.", 404)
+      : refuse("This transaction cannot be read right now.", 502);
   }
 
-  // 3. Fall back to upstream RPC only on a double miss or explicit `?full=1` request.
-  const rpcRaw = await withTimeout(
-    rpc<unknown>("getTransaction", sig, {
-      encoding: "jsonParsed",
-      maxSupportedTransactionVersion: 1,
-      commitment: "confirmed",
-    }),
-    RPC_TIMEOUT_MS,
-  );
-
-  const rpcTx = parseRpcTx(sig, rpcRaw);
-  const merged = mergeTxDetail(bloodMerged, rpcTx);
-
-  if (!merged) {
-    return refuse("Transaction not found.", 404);
-  }
-
-  const headerSource: TxBloodSource =
-    bloodMerged && rpcTx
-      ? "mixed"
-      : rpcTx
-        ? "rpc-fallback"
-        : blood && stateTx
-          ? "mixed"
-          : blood
-            ? "blood-svm"
-            : "blood-state";
-
-  return respondWithHeaders(merged, merged.source === "blood" ? 10 : 60, headerSource, 1);
+  const settled = rpcTx !== null && detail.status !== "unknown";
+  return respondWithHeaders(detail, settled ? 60 : 10, !blood ? "blood-state" : stateTx || rpcTx ? "mixed" : "blood-svm");
 }

@@ -6,16 +6,16 @@ import {
   parseStateBlockDetail,
   parseSvmBlock,
 } from "@/lib/explorer-read";
+import { count } from "@/lib/format";
 import { postState, readMarket, readNode, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
-import { refuse, rpc, shared } from "@/lib/rpc";
+import { refuse, rpc, RpcError, shared } from "@/lib/rpc";
 
 export const dynamic = "force-dynamic";
 export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
 const SLOT_RE = /^\d{1,12}$/;
 const MOST_REQUESTS = 120;
-const NOT_FOUND_RE = /skipped|not available|not found|missing|pruned|cleaned up|slot .* was skipped/i;
 
 type BlockBloodSource = "blood-svm" | "blood-state" | "blood-node" | "rpc-fallback";
 
@@ -65,9 +65,29 @@ function respondWithHeaders(
 }
 
 /**
+ * Why there is no block, by the numbers that Solana's own RPC gives for it. A slot whose leader made none has none for good,
+ * and that is something else than a block that we do not have.
+ */
+function without(slot: number, tip: number, why: unknown): Response {
+  switch (why instanceof RpcError ? why.code : null) {
+    case -32007:
+    case -32009:
+      return Response.json({ error: "Its leader did not make one.", skipped: true }, { status: 404, headers: { "cache-control": "no-store" } });
+    case -32001: {
+      const first = Number(/First available block: (\d+)/.exec((why as RpcError).message)?.[1]);
+      return refuse(first > slot ? `Our blocks begin at slot #${count(first)}.` : "It is older than our blocks.", 404);
+    }
+    case -32004:
+      return refuse(slot > tip ? "This slot has not come yet." : "It is not among our blocks.", 404);
+    default:
+      return refuse("This block cannot be read right now.", 502);
+  }
+}
+
+/**
  * Block detail endpoint. Blood-first across Blood SVM, Level 3 Blood State NVMe,
- * Blood Node `/live`, and local Prophet leader schedule (0 external RPC on local hits),
- * falling back to upstream Solana RPC `getBlock` only when all local Blood tiers miss.
+ * Blood Node `/live`, and local Prophet leader schedule, and then `getBlock` of our own RPC,
+ * which has every block since our snapshot whole.
  */
 export async function GET(
   request: Request,
@@ -91,7 +111,7 @@ export async function GET(
     readMarket(`/market/explorer/block/${slotNum}`, 5),
     readNode("/live", 1),
     readState(`/state/block/${slotNum}`, 10),
-    readState("/v1/schedule", 5),
+    readState("/state/v1/schedule", 5),
   ]);
 
   const svmJson = parseJson(svmText);
@@ -123,7 +143,7 @@ export async function GET(
     return respondWithHeaders(enriched, 5, "blood-node", 0);
   }
 
-  // 5. Historical slot fallback via upstream failover RPC (request rewards so fee leader is populated).
+  // 5. Older slots from our RPC (request rewards so fee leader is populated).
   try {
     const rpcBlock = await rpc<unknown>("getBlock", slotNum, {
       encoding: "jsonParsed",
@@ -131,20 +151,12 @@ export async function GET(
       transactionDetails: "full",
       rewards: true,
     });
-    if (!rpcBlock) {
-      return refuse("Block not found.", 404);
-    }
     const parsed = parseRpcBlock(slotNum, rpcBlock, leaderSources);
-    if (!parsed) {
-      return refuse("Block not found.", 404);
-    }
+    if (!parsed) return without(slotNum, 0, null);
     const enriched = await enrichBlockLeaderFromProphet(parsed, scheduleJson);
     return respondWithHeaders(enriched, 60, "rpc-fallback", 1);
   } catch (err) {
-    const message = err instanceof Error ? err.message : "";
-    if (NOT_FOUND_RE.test(message)) {
-      return refuse("Block was skipped or is no longer available.", 404);
-    }
-    return refuse("Unable to read block right now.", 502);
+    const tip = Number((liveJson as { slot?: unknown } | null)?.slot);
+    return without(slotNum, tip, err);
   }
 }

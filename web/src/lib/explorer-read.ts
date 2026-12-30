@@ -192,14 +192,15 @@ export interface ExplorerOverviewData {
   at: number;
   solPrice: number | null;
   slot: number;
-  passedBlocks: number;
-  missedBlocks: number;
-  nodes: number;
+  /** Null here and below if the one who counts them has not answered. */
+  passedBlocks: number | null;
+  missedBlocks: number | null;
+  nodes: number | null;
   svmReady: boolean;
-  svmCoins: number;
-  svmTrades: number;
-  svmFunders: number;
-  svmMeanUs: number;
+  svmCoins: number | null;
+  svmTrades: number | null;
+  svmFunders: number | null;
+  svmMeanUs: number | null;
   blocks: ExplorerBlockRow[];
   txs: ExplorerTxSummary[];
   fundings: ExplorerFundingEdge[];
@@ -273,10 +274,11 @@ export interface ExplorerAddressPosition {
   symbol: string;
   name: string;
   amount: number;
-  worthUsd: number;
+  /** Null if the coin has no price that anybody knows, and then nobody knows the gain either. */
+  worthUsd: number | null;
   boughtUsd: number;
   soldUsd: number;
-  pnlUsd: number;
+  pnlUsd: number | null;
   buys: number;
   sells: number;
   early: boolean;
@@ -390,7 +392,8 @@ export interface ExplorerAddressData {
     boughtUsd: number;
     soldUsd: number;
     holdingsUsd: number;
-    pnlUsd: number;
+    /** Null if one of the coins that are held has no price. */
+    pnlUsd: number | null;
     earlyCount: number;
     hiddenSplitCount: number;
   };
@@ -402,6 +405,8 @@ export interface ExplorerAddressData {
   nvmeTokens?: ExplorerNvmeToken[];
   nvmeTokensComplete?: boolean;
   nvmeSignatures?: ExplorerNvmeSignature[];
+  /** False if Blood SVM did not answer: then nobody knows the trades, the positions and who was funded. */
+  traced?: boolean;
   dataSource?: "blood-svm" | "blood-state" | "mixed";
   rpcCalls?: number;
 }
@@ -1357,18 +1362,25 @@ export function parseSvmOverview(
     at,
     solPrice,
     slot,
-    passedBlocks: nonNegInt(live.passed ?? liveNested.passed ?? state.blocks ?? blocks.length),
-    missedBlocks: nonNegInt(live.missed ?? liveNested.missed),
-    nodes: nonNegInt(live.nodes ?? liveNested.nodes),
+    passedBlocks: nonNegIntOrNull(live.passed ?? liveNested.passed),
+    missedBlocks: nonNegIntOrNull(live.missed ?? liveNested.missed),
+    nodes: nonNegIntOrNull(live.nodes ?? liveNested.nodes),
     svmReady,
-    svmCoins: nonNegInt(state.coins ?? svm.coins ?? svm.svmCoins),
-    svmTrades: nonNegInt(state.trades ?? svm.trades ?? svm.svmTrades),
-    svmFunders: nonNegInt(state.funders ?? svm.funders ?? svm.svmFunders),
-    svmMeanUs: nonNegInt(state.mean_us ?? state.meanUs ?? svm.mean_us ?? svm.meanUs ?? svm.svmMeanUs),
+    svmCoins: nonNegIntOrNull(state.coins ?? svm.coins ?? svm.svmCoins),
+    svmTrades: nonNegIntOrNull(state.trades ?? svm.trades ?? svm.svmTrades),
+    svmFunders: nonNegIntOrNull(state.funders ?? svm.funders ?? svm.svmFunders),
+    svmMeanUs: nonNegIntOrNull(state.mean_us ?? state.meanUs ?? svm.mean_us ?? svm.meanUs ?? svm.svmMeanUs),
     blocks,
     txs,
     fundings,
   };
+}
+
+/** The newer overview, and what the older one had wherever the newer one knows nothing: one of our servers may be away for a moment. */
+export function keepKnown(next: ExplorerOverviewData, last: ExplorerOverviewData | null): ExplorerOverviewData {
+  if (!last) return next;
+  const known = Object.entries(next).filter(([, value]) => value !== null && !(Array.isArray(value) && value.length === 0));
+  return { ...last, ...Object.fromEntries(known), slot: Math.max(next.slot, last.slot) };
 }
 
 /**
@@ -2160,6 +2172,14 @@ export function mergeTxDetail(
   };
 }
 
+/** The engine writes 0 for the worth of what it has no price for. Only of nothing is that the worth. */
+function worthOf(value: unknown, amount: number): number | null {
+  const worth = finiteNonNeg(value, MAX_USD) ?? 0;
+  return worth > 0 || amount === 0 ? worth : null;
+}
+
+const gainOf = (worthUsd: number | null, soldUsd: number, boughtUsd: number) => (worthUsd === null ? null : soldUsd + worthUsd - boughtUsd);
+
 function parseAddressPosition(entry: unknown): ExplorerAddressPosition | null {
   if (Array.isArray(entry)) {
     const mint = isAddress(entry[0]) ? entry[0] : null;
@@ -2167,12 +2187,12 @@ function parseAddressPosition(entry: unknown): ExplorerAddressPosition | null {
     const symbol = cleanText(entry[1], 20) ?? short(mint, 4);
     const name = cleanText(entry[2], 60) ?? symbol;
     const amount = finiteNonNeg(entry[3]) ?? 0;
-    const worthUsd = finiteNonNeg(entry[4], MAX_USD) ?? 0;
+    const worthUsd = worthOf(entry[4], amount);
     const boughtUsd = finiteNonNeg(entry[5], MAX_USD) ?? 0;
     const soldUsd = finiteNonNeg(entry[6], MAX_USD) ?? 0;
     if (entry.length >= 13) {
       // Extended 13-element tuple with explicit pnlUsd at index 7
-      const pnlUsd = finiteNumber(entry[7], -MAX_USD, MAX_USD) ?? soldUsd + worthUsd - boughtUsd;
+      const pnlUsd = (worthUsd === null ? null : finiteNumber(entry[7], -MAX_USD, MAX_USD)) ?? gainOf(worthUsd, soldUsd, boughtUsd);
       return {
         mint,
         symbol,
@@ -2199,7 +2219,7 @@ function parseAddressPosition(entry: unknown): ExplorerAddressPosition | null {
       worthUsd,
       boughtUsd,
       soldUsd,
-      pnlUsd: soldUsd + worthUsd - boughtUsd,
+      pnlUsd: gainOf(worthUsd, soldUsd, boughtUsd),
       buys: nonNegInt(entry[7]),
       sells: nonNegInt(entry[8]),
       early: entry[9] === 1 || entry[9] === true,
@@ -2214,10 +2234,11 @@ function parseAddressPosition(entry: unknown): ExplorerAddressPosition | null {
   const symbol = cleanText(obj.symbol, 20) ?? short(mint, 4);
   const name = cleanText(obj.name, 60) ?? symbol;
   const amount = finiteNonNeg(obj.amount) ?? 0;
-  const worthUsd = finiteNonNeg(obj.worthUsd ?? obj.worth_usd ?? obj.worth, MAX_USD) ?? 0;
+  const worthUsd = worthOf(obj.worthUsd ?? obj.worth_usd ?? obj.worth, amount);
   const boughtUsd = finiteNonNeg(obj.boughtUsd ?? obj.bought_usd ?? obj.bought, MAX_USD) ?? 0;
   const soldUsd = finiteNonNeg(obj.soldUsd ?? obj.sold_usd ?? obj.sold, MAX_USD) ?? 0;
-  const pnlUsd = finiteNumber(obj.pnlUsd ?? obj.pnl_usd ?? obj.pnl, -MAX_USD, MAX_USD) ?? soldUsd + worthUsd - boughtUsd;
+  const pnlUsd =
+    (worthUsd === null ? null : finiteNumber(obj.pnlUsd ?? obj.pnl_usd ?? obj.pnl, -MAX_USD, MAX_USD)) ?? gainOf(worthUsd, soldUsd, boughtUsd);
   return {
     mint,
     symbol,
@@ -2376,8 +2397,9 @@ export function parseSvmAddress(address: string, svmJson: unknown): ExplorerAddr
   const derivedSells = positions.reduce((sum, p) => sum + p.sells, 0);
   const derivedBoughtUsd = positions.reduce((sum, p) => sum + p.boughtUsd, 0);
   const derivedSoldUsd = positions.reduce((sum, p) => sum + p.soldUsd, 0);
-  const derivedHoldingsUsd = positions.reduce((sum, p) => sum + p.worthUsd, 0);
-  const derivedPnlUsd = positions.reduce((sum, p) => sum + p.pnlUsd, 0);
+  const derivedHoldingsUsd = positions.reduce((sum, p) => sum + (p.worthUsd ?? 0), 0);
+  const pricedAll = positions.every((p) => p.pnlUsd !== null) && (rawStats?.pnlUsd ?? rawStats?.pnl_usd) !== null;
+  const derivedPnlUsd = positions.reduce((sum, p) => sum + (p.pnlUsd ?? 0), 0);
   const derivedEarlyCount = positions.filter((p) => p.early).length;
   const derivedHiddenSplitCount = positions.filter((p) => p.received > 0 && p.buys === 0).length;
 
@@ -2389,7 +2411,7 @@ export function parseSvmAddress(address: string, svmJson: unknown): ExplorerAddr
     boughtUsd: finiteNonNeg(rawStats?.boughtUsd ?? rawStats?.bought_usd, MAX_USD) ?? derivedBoughtUsd,
     soldUsd: finiteNonNeg(rawStats?.soldUsd ?? rawStats?.sold_usd, MAX_USD) ?? derivedSoldUsd,
     holdingsUsd: finiteNonNeg(rawStats?.holdingsUsd ?? rawStats?.holdings_usd, MAX_USD) ?? derivedHoldingsUsd,
-    pnlUsd: finiteNumber(rawStats?.pnlUsd ?? rawStats?.pnl_usd, -MAX_USD, MAX_USD) ?? derivedPnlUsd,
+    pnlUsd: pricedAll ? (finiteNumber(rawStats?.pnlUsd ?? rawStats?.pnl_usd, -MAX_USD, MAX_USD) ?? derivedPnlUsd) : null,
     earlyCount: nonNegInt(rawStats?.earlyCount ?? rawStats?.early_count ?? derivedEarlyCount),
     hiddenSplitCount: nonNegInt(rawStats?.hiddenSplitCount ?? rawStats?.hidden_split_count ?? derivedHiddenSplitCount),
   };
@@ -2675,7 +2697,7 @@ export function parseStateAddressTokens(
   for (const pos of positions) {
     if (!pos || !isAddress(pos.mint)) continue;
     const existing = positionByMint.get(pos.mint);
-    if (!existing || (existing.worthUsd <= 0 && pos.worthUsd > 0)) {
+    if (!existing || (!existing.worthUsd && pos.worthUsd)) {
       positionByMint.set(pos.mint, pos);
     }
   }
@@ -2720,7 +2742,7 @@ export function parseStateAddressTokens(
     const name = (pos ? cleanText(pos.name, 60) : null) ?? knownMint?.name ?? null;
 
     let priceUsd: number | null = null;
-    if (pos && pos.amount > 0 && pos.worthUsd > 0) {
+    if (pos && pos.amount > 0 && pos.worthUsd) {
       const derived = pos.worthUsd / pos.amount;
       if (Number.isFinite(derived) && derived > 0 && derived <= MAX_USD) {
         priceUsd = derived;
@@ -2810,6 +2832,8 @@ export function parseStateAddressSignatures(raw: unknown): ParsedStateAddressSig
     });
   }
 
+  // Without the older ones an empty list does not say that there are none.
+  if (!complete && signatures.length === 0) return null;
   return {
     slot,
     complete,

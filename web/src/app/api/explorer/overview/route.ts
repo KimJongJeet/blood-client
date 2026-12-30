@@ -25,7 +25,7 @@ function parseJson(raw: string | null | undefined): unknown {
 /**
  * Live Blood Explorer overview served from local Blood Node, Blood SVM, and Blood State Prophet
  * schedules (0 external RPC). Merges `/live` leader metadata onto SVM blocks and falls back to
- * Prophet `/v1/schedule` and `blood-state` `getSlotLeaders` so every recent block carries its
+ * Prophet `/state/v1/schedule` and `blood-state` `getSlotLeaders` so every recent block carries its
  * verified leader pubkey even outside `/live`'s 32-slot window.
  */
 export async function GET(request: Request) {
@@ -37,12 +37,12 @@ export async function GET(request: Request) {
     readMarket("/market/explorer/overview", 2),
     readMarket("/market/state", 2),
     readNode("/live", 1),
-    readState("/v1/schedule", 5),
+    readState("/state/v1/schedule", 5),
   ]);
 
-  // If `blood-node /live` or `blood-state /v1/schedule` missed, probe local alternates at 0 external RPC.
+  // If the node's `/live` or the state server's schedule missed, the other one of the two has them as well.
   const [fallbackLiveText, fallbackScheduleText] = await Promise.all([
-    liveText ? Promise.resolve(null) : readState("/v1/live", 1),
+    liveText ? Promise.resolve(null) : readState("/state/v1/live", 1),
     scheduleText ? Promise.resolve(null) : readNode("/schedule", 5),
   ]);
 
@@ -52,7 +52,7 @@ export async function GET(request: Request) {
   const scheduleJson = parseJson(scheduleText ?? fallbackScheduleText);
 
   if (!svmJson && !stateJson && !liveJson) {
-    return refuse("Blood node is not ready right now.", 503);
+    return refuse("The newest blocks cannot be read right now.", 502);
   }
 
   const payload = parseSvmOverview(svmJson, liveJson, stateJson, {

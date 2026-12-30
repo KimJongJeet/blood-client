@@ -322,8 +322,9 @@ export function WalletXRayDrawer(): React.JSX.Element {
     [nvmeTokens],
   );
 
-  const tradeCount = activeData?.trades.length ?? 0;
-  const onChainCount = nvmeSignatures.length;
+  const traced = activeData?.traced !== false;
+  const tradeCount = traced ? (activeData?.trades.length ?? 0) : null;
+  const onChainCount = activeData?.nvmeSignatures ? nvmeSignatures.length : null;
 
   // Derived stats for the 4-column strip.
   const solUsdWorth =
@@ -336,9 +337,9 @@ export function WalletXRayDrawer(): React.JSX.Element {
     (activeData.stats.buys + activeData.stats.sells > 0 ||
       activeData.stats.holdingsCount > 0 ||
       activeData.stats.holdingsUsd > 0);
-  const pnlUsd = activeData?.stats.pnlUsd ?? 0;
-  const pnlFlat = Math.abs(pnlUsd) < 0.005;
-  const pnlTone = !hasSwapActivity
+  const pnlUsd = activeData?.stats.pnlUsd ?? null;
+  const pnlFlat = Math.abs(pnlUsd ?? 0) < 0.005;
+  const pnlTone = !hasSwapActivity || pnlUsd === null
     ? "text-white/40"
     : pnlFlat
       ? "text-white/75"
@@ -552,8 +553,10 @@ export function WalletXRayDrawer(): React.JSX.Element {
                           <span className="mx-1 text-white/25">/</span>
                           <span className="text-down">{count(activeData.stats.sells)}S</span>
                         </>
-                      ) : (
+                      ) : traced ? (
                         "No swaps"
+                      ) : (
+                        "-"
                       )}
                     </p>
                   </div>
@@ -597,7 +600,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                           showLabel
                         />
                       ) : (
-                        <span className="font-mono text-[13px] text-white/40">Direct</span>
+                        <span className="font-mono text-[13px] text-white/40">{traced ? "Direct" : "-"}</span>
                       )}
                     </dd>
                     <p className="mt-0.5 flex items-center gap-1 truncate font-mono text-[12px] tabular-nums text-white/45">
@@ -613,7 +616,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                           {count(topTerminal.count)} {topTerminal.count === 1 ? "trade" : "trades"}
                         </span>
                       ) : (
-                        <span>No router</span>
+                        <span>{traced ? "No router" : "-"}</span>
                       )}
                     </p>
                   </div>
@@ -662,7 +665,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                       </div>
                     ) : (
                       <span className="truncate text-white/40">
-                        No SOL funding edge indexed
+                        {traced ? "No SOL funding edge indexed" : "-"}
                       </span>
                     )}
                   </div>
@@ -682,7 +685,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                 >
                   {(
                     [
-                      { id: "tokens", label: "Tokens", total: tokenCount },
+                      { id: "tokens", label: "Tokens", total: tokenCount > 0 || activeData.nvmeTokens ? tokenCount : null },
                       { id: "trades", label: "Trades", total: tradeCount },
                       { id: "onchain", label: "On-Chain", total: onChainCount },
                     ] as const
@@ -705,7 +708,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                             active ? "text-accent" : "text-white/40"
                           }`}
                         >
-                          {count(item.total)}
+                          {item.total === null ? "-" : count(item.total)}
                         </span>
                         {active && (
                           <span aria-hidden className="absolute inset-x-3 bottom-0 h-[2px] bg-[#dc2626]" />
@@ -733,6 +736,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                   {tab === "trades" && (
                     <XRayTradesList
                       trades={activeData.trades}
+                      unread={!traced}
                       now={now}
                       onNavigate={close}
                     />
@@ -740,6 +744,7 @@ export function WalletXRayDrawer(): React.JSX.Element {
                   {tab === "onchain" && (
                     <XRayOnChainList
                       signatures={nvmeSignatures}
+                      unread={!activeData.nvmeSignatures}
                       now={now}
                       onNavigate={close}
                     />
@@ -805,7 +810,7 @@ function XRayTokensList({
           const usdValue =
             tok.valueUsd != null && tok.valueUsd > 0
               ? tok.valueUsd
-              : pos && pos.worthUsd > 0
+              : pos?.worthUsd
                 ? pos.worthUsd
                 : null;
 
@@ -866,8 +871,8 @@ function XRayTokensList({
     return (
       <ul className="divide-y divide-white/[0.06]">
         {positions.map((pos) => {
-          const pnlFlat = Math.abs(pos.pnlUsd) < 0.005;
-          const pnlTone = pnlFlat ? "text-white/50" : pos.pnlUsd > 0 ? "text-up" : "text-down";
+          const pnlFlat = pos.pnlUsd === null || Math.abs(pos.pnlUsd) < 0.005;
+          const pnlTone = pnlFlat ? "text-white/50" : pos.pnlUsd! > 0 ? "text-up" : "text-down";
           return (
             <li key={pos.mint}>
               <Way
@@ -900,7 +905,7 @@ function XRayTokensList({
                       {pos.amount > 0 ? amount(pos.amount) : "0"}
                     </p>
                     <p className="mt-0.5 text-[12px]">
-                      {pos.worthUsd > 0 ? (
+                      {pos.worthUsd ? (
                         <span className="text-white/55">{dollars(pos.worthUsd)}</span>
                       ) : (
                         <span className={pnlTone}>{formatSignedDollars(pos.pnlUsd)}</span>
@@ -965,20 +970,25 @@ function XRayTokensList({
 
 function XRayTradesList({
   trades,
+  unread,
   now,
   onNavigate,
 }: {
   trades: ExplorerAddressTrade[];
+  /** Nobody could read the list. */
+  unread: boolean;
   now: number | null;
   onNavigate: () => void;
 }): React.JSX.Element {
   if (trades.length === 0) {
     return (
       <div className="px-6 py-12 text-center">
-        <p className="text-[13.5px] font-semibold text-bone">No recent swaps</p>
-        <p className="mt-1 text-[12px] text-white/45">
-          Blood SVM swap history for this wallet will appear here once active.
-        </p>
+        <p className="text-[13.5px] font-semibold text-bone">{unread ? "The trades cannot be read right now" : "No recent swaps"}</p>
+        {!unread && (
+          <p className="mt-1 text-[12px] text-white/45">
+            Blood SVM swap history for this wallet will appear here once active.
+          </p>
+        )}
       </div>
     );
   }
@@ -1058,20 +1068,25 @@ function XRayTradesList({
 
 function XRayOnChainList({
   signatures,
+  unread,
   now,
   onNavigate,
 }: {
   signatures: ExplorerNvmeSignature[];
+  /** Nobody could read the list. */
+  unread: boolean;
   now: number | null;
   onNavigate: () => void;
 }): React.JSX.Element {
   if (signatures.length === 0) {
     return (
       <div className="px-6 py-12 text-center">
-        <p className="text-[13.5px] font-semibold text-bone">No on-chain signatures</p>
-        <p className="mt-1 text-[12px] text-white/45">
-          Recent Blood-first NVMe signatures for this wallet will appear here.
-        </p>
+        <p className="text-[13.5px] font-semibold text-bone">{unread ? "The signatures cannot be read right now" : "No on-chain signatures"}</p>
+        {!unread && (
+          <p className="mt-1 text-[12px] text-white/45">
+            Recent Blood-first NVMe signatures for this wallet will appear here.
+          </p>
+        )}
       </div>
     );
   }
