@@ -12,15 +12,21 @@
 //! Next to the file lies a note (`<name>.json`) with what a restart of the process needs to go on. A file without a
 //! note was not written by this service and is never touched.
 
+use crate::db::fastload::ArchiveFile;
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{self, Read};
+use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -176,20 +182,20 @@ impl Drop for Reporter {
 
 /// Reads an archive from its beginning while it grows. `Ok(0)` means that it was read to its end.
 pub(super) struct GrowingFile {
-    file: Arc<File>,
+    file: ArchiveFile,
     growth: Arc<Growth>,
     at: u64,
     until: u64,
 }
 
 impl GrowingFile {
-    pub(super) fn new(file: &Arc<File>, growth: &Arc<Growth>) -> Self {
-        Self {
-            file: Arc::clone(file),
+    pub(super) fn new(file: &File, growth: &Arc<Growth>) -> io::Result<Self> {
+        Ok(Self {
+            file: ArchiveFile::of(file)?,
             growth: Arc::clone(growth),
             at: 0,
             until: 0,
-        }
+        })
     }
 }
 
@@ -204,8 +210,7 @@ impl Read for GrowingFile {
                 return Ok(0);
             }
         }
-        let room = (self.until - self.at).min(buf.len() as u64) as usize;
-        let n = read_at(&self.file, &mut buf[..room], self.at)?;
+        let n = self.file.read_before(buf, self.until)?;
         if n == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -217,54 +222,24 @@ impl Read for GrowingFile {
     }
 }
 
-#[cfg(unix)]
-fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buf, at)
-}
-
-#[cfg(windows)]
-fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buf, at)
-}
-
-#[cfg(unix)]
-fn write_at(file: &File, buf: &[u8], at: u64) -> io::Result<usize> {
-    std::os::unix::fs::FileExt::write_at(file, buf, at)
-}
-
-#[cfg(windows)]
-fn write_at(file: &File, buf: &[u8], at: u64) -> io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_write(file, buf, at)
-}
-
-fn write_all_at(file: &File, mut buf: &[u8], mut at: u64) -> io::Result<()> {
-    while !buf.is_empty() {
-        match write_at(file, buf, at) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                buf = &buf[n..];
-                at += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 /// Whether the file has `bytes` at this place.
 fn has_at(file: &File, bytes: &[u8], at: u64) -> io::Result<bool> {
     let mut here = vec![0u8; bytes.len()];
-    let mut got = 0;
-    while got < here.len() {
-        match read_at(file, &mut here[got..], at + got as u64) {
-            Ok(0) => return Ok(false),
-            Ok(n) => got += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
+    // Where the disk has no read-ahead, the pages would come one by one.
+    // SAFETY: it only takes numbers, and it may fail.
+    unsafe {
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            at as libc::off_t,
+            bytes.len() as libc::off_t,
+            libc::POSIX_FADV_WILLNEED,
+        );
     }
-    Ok(here == bytes)
+    match file.read_exact_at(&mut here, at) {
+        Ok(()) => Ok(here == bytes),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 // ============================================================================
@@ -410,7 +385,7 @@ impl PartFile {
 
     async fn write(&mut self, bytes: Vec<u8>, sync_every: u64) -> Result<()> {
         let (file, at, len) = (Arc::clone(&self.file), self.at, bytes.len() as u64);
-        spawn_blocking(move || write_all_at(&file, &bytes, at))
+        spawn_blocking(move || file.write_all_at(&bytes, at))
             .await?
             .with_context(|| format!("failed to write {} to the disk", self.note.name))?;
         self.at += len;
@@ -779,14 +754,19 @@ pub(super) async fn follow(file: Arc<File>, path: PathBuf, out: Reporter, watch:
     }
 }
 
-/// Free room on the disk of `dir`, if the system tells.
-pub(super) fn free_bytes(dir: &Path) -> Option<u64> {
-    let out = std::process::Command::new("df")
-        .args(["-B1", "--output=avail"])
-        .arg(dir)
-        .output()
-        .ok()?;
-    String::from_utf8(out.stdout).ok()?.lines().nth(1)?.trim().parse().ok()
+/// Free room on the disk of `dir` for a user who is not root.
+pub(super) fn free_bytes(dir: &Path) -> Result<u64> {
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    let mut disk = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` ends with a zero byte, and the call fills `disk` when it returns 0.
+    let disk = unsafe {
+        if libc::statvfs(path.as_ptr(), disk.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("failed to look at the disk of {}", dir.display()));
+        }
+        disk.assume_init()
+    };
+    Ok(disk.f_bavail as u64 * disk.f_frsize as u64)
 }
 
 #[cfg(test)]

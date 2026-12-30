@@ -39,7 +39,7 @@ async fn download(
     let offer = peer.offer();
     let part = PartFile::open(dir, &offer).unwrap();
     let (reporter, growth) = Growth::start();
-    let mut source = GrowingFile::new(part.file(), &growth);
+    let mut source = GrowingFile::new(part.file(), &growth).unwrap();
     let reading = spawn_blocking(move || {
         let mut got = Vec::new();
         source.read_to_end(&mut got).map(|_| got)
@@ -252,7 +252,7 @@ fn read_given(path: PathBuf) -> JoinHandle<io::Result<Vec<u8>>> {
         let watch = quick_watch();
         let file = open_given(&path, watch.appear, &watch).await.unwrap();
         let (reporter, growth) = Growth::start();
-        let mut source = GrowingFile::new(&file, &growth);
+        let mut source = GrowingFile::new(&file, &growth).unwrap();
         tokio::spawn(follow(file, path, reporter, watch));
         spawn_blocking(move || {
             let mut got = Vec::new();

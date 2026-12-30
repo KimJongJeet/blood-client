@@ -1,29 +1,28 @@
 //! Full snapshot bootstrap: finds an archive, brings it onto the disk, loads it and tells when it counts.
 //!
-//! 1. An archive on the own disk goes first (`SNAPSHOT_FILE`, or an own download that a restart has left). Otherwise
-//!    the peers are asked with `HEAD`: `SNAPSHOT_URL`, `SNAPSHOT_PEERS` and the gossip of the local Blood Node. No
-//!    outside service is ever asked.
+//! 1. What is on the own disk goes first: a load that was finished before (`fastload.rs`), `SNAPSHOT_FILE`, or an own
+//!    download that a restart has left. Otherwise the peers are asked with `HEAD`: `SNAPSHOT_URL`, `SNAPSHOT_PEERS`
+//!    and the gossip of the local Blood Node. No outside service is ever asked.
 //! 2. The archive is written to the disk ([`fetch`]) and loaded while it still comes in. A connection that breaks
 //!    goes on where it stopped, and a load that fails begins again from the file.
 //! 3. The snapshot counts as ready when incremental layers lie on it and the recorded blocks connect from there to
 //!    the tip ([`Footing`]). Until then the service lives from what it has, and `/state/health` tells the reason.
+//! 4. When the layers ever stop following it, it is no longer ready, and the next one is brought in.
 
+pub mod bank;
 mod fetch;
 #[cfg(test)]
 mod test_peer;
 
-pub mod bank;
-
-use crate::appendvec::{
-    extract_snapshot_slot_from_filename, parse_appendvec_path_slot, parse_appendvec_reader,
-};
+use crate::appendvec::extract_snapshot_slot_from_filename;
+use crate::db::fastload::{self, LoadProgress};
 use crate::db::StateDb;
 use crate::manifest::{
     collect_epoch_bls_validators, encode_bank_inflation_json, extract_manifest_bytes_from_tar,
     parse_manifest_bank_header, parse_manifest_epoch_stakes, ManifestBankHeader,
     ManifestEpochStakes, MAX_MANIFEST_BYTES,
 };
-use crate::types::{SnapshotProgress, StoredAccount};
+use crate::types::SnapshotProgress;
 use self::fetch::{Growth, GrowingFile, Offer};
 use anyhow::{anyhow, bail, Context, Result};
 use bzip2::bufread::MultiBzDecoder;
@@ -32,21 +31,15 @@ use futures_util::stream::{self, StreamExt};
 use reqwest::{redirect::Policy, Client, StatusCode, Url};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tar::Archive;
 use tokio::sync::{mpsc, Notify, RwLock};
 use tracing::{debug, info, warn};
-
-/// Number of accounts flushed per `StateDb::bulk_put_snapshot_batch` call.
-const SNAPSHOT_BATCH_SIZE: usize = 8_192;
-
-/// Buffered reader size feeding the decompressor (1 MiB).
-const DECOMPRESS_BUF_CAPACITY: usize = 1024 * 1024;
 
 /// Maximum number of peers probed with `HEAD`. Gossip knows about 170 with an open RPC port, 30 have a full snapshot.
 const MAX_HEAD_PROBE_PEERS: usize = 256;
@@ -72,8 +65,12 @@ const SPEED_PROBE_DURATION: Duration = Duration::from_secs(1);
 /// The log gets the same reason for not being ready again after this time.
 const REPEAT_REASON_EVERY: Duration = Duration::from_secs(3600);
 
-/// A download must leave so much room on the disk of the store.
-const ROOM_LEFT_BY_DOWNLOAD: u64 = if cfg!(test) { 0 } else { 50 << 30 };
+/// Room that a load needs for sorted pieces and finished files, in tenths of the size of the archive. Measured with
+/// 136 GB: 168 GB and 401 GB, partly at the same time.
+const ROOM_FOR_LOAD: u64 = 45;
+
+/// So much must stay free on the disk of the store besides.
+const SPARE_ROOM: u64 = 50 << 30;
 
 /// Minimum progress update interval to keep `RwLock` contention negligible.
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
@@ -213,6 +210,8 @@ struct ArchiveFiles {
     dir: PathBuf,
     /// `SNAPSHOT_KEEP_FILE`: a download stays after it was loaded.
     keep: bool,
+    /// Room that must stay free on their disks.
+    spare: u64,
 }
 
 impl ArchiveFiles {
@@ -228,6 +227,7 @@ impl ArchiveFiles {
             given: path("SNAPSHOT_FILE").map(|file| fetch::final_path(&file)),
             dir: path("SNAPSHOT_DIR").unwrap_or_else(|| db.folder().with_file_name("snapshot")),
             keep: env_flag_enabled("SNAPSHOT_KEEP_FILE"),
+            spare: SPARE_ROOM,
         }
     }
 }
@@ -243,6 +243,10 @@ struct Times {
     first_retry: Duration,
     /// ... up to this.
     longest_retry: Duration,
+    /// An archive that could not be loaded gets another chance after this time.
+    forgive: Duration,
+    /// Between two looks at whether the layers still follow a snapshot that is ready.
+    guard: Duration,
 }
 
 impl Default for Times {
@@ -253,6 +257,8 @@ impl Default for Times {
             look: Duration::from_millis(500),
             first_retry: Duration::from_secs(2),
             longest_retry: Duration::from_secs(600),
+            forgive: Duration::from_secs(3600),
+            guard: Duration::from_secs(30),
         }
     }
 }
@@ -260,14 +266,14 @@ impl Default for Times {
 /// What the store stands on, as far as it decides whether the full snapshot counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Footing {
-    /// Slot of the full snapshot that was read to its end.
+    /// Slot of the full snapshot that was read to its end, 0 if there is none.
     full: u64,
-    /// The base of the newest layer. An older full snapshot is of no use any more.
+    /// The layers that came after it have followed one another, beginning with it.
+    carries: bool,
+    /// Base of the newest layer.
     base: u64,
-    /// The slot of the newest layer.
+    /// Slot of the newest layer.
     exact: u64,
-    /// The layers follow the full snapshot without a gap, so every account is known at `exact`.
-    whole: bool,
     /// The recorded blocks connect from `exact` to here, parent by parent.
     connected: u64,
     /// Newest recorded block.
@@ -280,9 +286,9 @@ impl Footing {
         let newest = db.indexed_slot();
         Self {
             full: db.full_slot(),
+            carries: db.covers_all(),
             base: db.layer_base(),
             exact: db.exact_slot(),
-            whole: db.covers_all(),
             connected: db.contiguous_slot(),
             newest,
         }
@@ -290,31 +296,33 @@ impl Footing {
 
     /// There is no full snapshot, or the layers do not follow it any more.
     fn needs_full(&self) -> bool {
-        self.full == 0 || !self.whole
+        self.full == 0 || !self.carries
     }
 
     /// Why the full snapshot does not count yet.
     fn missing(&self) -> Option<String> {
         let Self {
             full,
+            carries,
+            base,
             exact,
-            whole,
             connected,
             newest,
-            ..
         } = *self;
         if full == 0 {
             Some("no full snapshot is loaded".to_string())
-        } else if !whole {
+        } else if !carries {
             Some(format!(
-                "the snapshot layers do not follow the full snapshot at slot {full} without a gap"
+                "the newest layer (base {base}, slot {exact}) does not follow the full snapshot at slot {full}"
             ))
         } else if exact <= full {
             Some(format!(
                 "no incremental layer lies on the full snapshot at slot {full} yet"
             ))
-        } else if newest == 0 {
-            Some("no block is recorded yet".to_string())
+        } else if newest <= exact {
+            Some(format!(
+                "no block after the newest layer at slot {exact} is recorded yet"
+            ))
         } else if connected < newest {
             Some(format!(
                 "the recorded blocks connect from the newest layer at slot {exact} only up to slot {connected}, \
@@ -326,7 +334,7 @@ impl Footing {
     }
 }
 
-/// Entrypoint of the full snapshot bootstrap of `StateDb`. It ends when the snapshot counts as ready:
+/// Entrypoint of the full snapshot bootstrap of `StateDb`. The snapshot counts as ready when
 ///
 /// - an archive was read to its end,
 /// - the newest incremental layer, or a chain of them, lies on it,
@@ -334,6 +342,9 @@ impl Footing {
 ///
 /// Until then `progress.reason` tells what is missing. Peers that are gone, connections that break and archives that
 /// cannot be read are only reasons to wait and to try again. The service goes on with what it has.
+///
+/// It stays when the snapshot is ready, and brings in the next one when the layers do not follow it any more. If it
+/// already runs for this store, a second call only ends its wait.
 pub async fn run_snapshot_bootstrap(
     db: Arc<StateDb>,
     cfg: SnapshotConfig,
@@ -397,7 +408,7 @@ struct Bootstrap {
     stream_client: Client,
     /// Files that were there from the first to the last byte and could not be loaded: the path of a given one, or
     /// [`origin`] of a download. Under the same name another peer may have a good one.
-    broken: Mutex<HashSet<String>>,
+    broken: Mutex<HashMap<String, Instant>>,
     /// How often a peer has let us down.
     letdowns: Mutex<HashMap<String, u32>>,
     /// The last reason in the log, without its numbers, and when it was written there.
@@ -448,6 +459,18 @@ impl Bootstrap {
             SEARCH_NOW.notify_waiters();
             return Ok(());
         };
+        let mut force = force;
+        loop {
+            self.until_ready(force).await?;
+            force = false;
+            while !self.footing().await?.needs_full() {
+                self.pause(self.times.guard).await;
+            }
+            warn!("the layers no longer follow the full snapshot, the next one is needed");
+        }
+    }
+
+    async fn until_ready(self: &Arc<Self>, force: bool) -> Result<()> {
         if self.db.is_snapshot_ready() && !force && !self.footing().await?.needs_full() {
             self.show_ready().await;
             info!(
@@ -472,17 +495,21 @@ impl Bootstrap {
                         failures = 0;
                     }
                     Err(e) => {
-                        failures += 1;
                         let why = format!("{e:#}");
                         self.progress.write().await.last_error = Some(why.clone());
                         self.waits("waiting", why).await;
-                        self.pause(failures).await;
+                        let retry = self.times.first_retry.saturating_mul(1 << failures.min(16));
+                        failures += 1;
+                        self.pause(retry.min(self.times.longest_retry)).await;
                     }
                 }
                 continue;
             }
             match footing.missing() {
                 Some(why) => {
+                    if self.db.is_snapshot_ready() {
+                        self.db.clear_snapshot_ready()?;
+                    }
                     self.waits("connecting", why).await;
                     tokio::time::sleep(self.times.look).await;
                 }
@@ -511,6 +538,13 @@ impl Bootstrap {
     }
 
     async fn show_ready(&self) {
+        self.active.store(false, Ordering::Release);
+        if !self.files.keep {
+            // A process that ended right after a load has left its archive.
+            for note in fetch::notes(&self.files.dir) {
+                fetch::remove(&self.files.dir, &note.name);
+            }
+        }
         let mut p = self.progress.write().await;
         p.status = "ready".to_string();
         p.snapshot_slot = self.db.snapshot_slot();
@@ -520,6 +554,7 @@ impl Bootstrap {
 
     /// Publishes why the snapshot is not ready. The log gets that when something else is missing, or once an hour.
     async fn waits(&self, status: &str, why: String) {
+        self.active.store(false, Ordering::Release);
         let kind: String = why.chars().filter(|c| !c.is_ascii_digit()).collect();
         let is_news = {
             let mut told = self.told.lock().unwrap();
@@ -532,27 +567,23 @@ impl Bootstrap {
             is_news
         };
         if is_news {
-            warn!(status, "full snapshot not ready: {why}");
+            info!("the full snapshot is not ready: {why}");
         }
         let mut p = self.progress.write().await;
         p.status = status.to_string();
         p.reason = Some(why);
     }
 
-    /// Waits before the next search, a little longer after each failure.
-    async fn pause(&self, failures: u32) {
-        let wait = self
-            .times
-            .first_retry
-            .saturating_mul(1 << failures.saturating_sub(1).min(16))
-            .min(self.times.longest_retry);
+    /// Waits, but not longer than until somebody asks for the snapshot again.
+    async fn pause(&self, wait: Duration) {
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = SEARCH_NOW.notified() => {}
         }
     }
 
-    /// Loads one archive with a slot of at least `base` and returns its slot. Archives that are here already go first.
+    /// Brings in one full snapshot and returns its slot. What is on the own disk goes first. `base` is the base of the
+    /// newest layer: it could not follow an archive below that.
     async fn load_one(self: &Arc<Self>, base: u64, first_try: bool) -> Result<u64> {
         {
             let mut p = self.progress.write().await;
@@ -563,32 +594,52 @@ impl Bootstrap {
             p.accounts_loaded = 0;
             p.owner_tokens_loaded = 0;
         }
-        let mut given_failed = None;
+        let mut failed = Vec::new();
+        if let Some(slot) = fastload::finished_slot(&self.db) {
+            // It takes minutes and no download. As long as there is nothing else, an older one is good as well.
+            if slot >= base || self.db.full_slot() == 0 {
+                match self.take_over(slot).await {
+                    Ok(()) => return Ok(slot),
+                    Err(e) => failed.push(e.context(format!(
+                        "the finished load of slot {slot} was not taken over"
+                    ))),
+                }
+            }
+        }
         if let Some(path) = &self.files.given {
             match self.load_given(path, base, first_try).await {
                 Ok(slot) => return Ok(slot),
-                Err(e) => {
-                    let e = e.context(format!("{} was not loaded", path.display()));
-                    if first_try {
-                        warn!("{e:#}");
-                    }
-                    given_failed = Some(e);
-                }
+                Err(e) => failed.push(e.context(format!("{} was not loaded", path.display()))),
             }
+        }
+        for e in failed.iter().filter(|_| first_try) {
+            warn!("{e:#}");
         }
         for note in fetch::notes(&self.files.dir) {
             if note.is_whole(&self.files.dir) && fits(&note.name, base).is_ok() {
                 return self.load_own(&note).await;
             }
         }
-        match (self.load_from_peer(base).await, given_failed) {
-            (Err(e), Some(given)) => Err(anyhow!("{e:#}; {given:#}")),
-            (result, _) => result,
-        }
+        self.load_from_peer(base).await.map_err(|e| {
+            let all: Vec<String> = std::iter::once(e)
+                .chain(failed)
+                .map(|e| format!("{e:#}"))
+                .collect();
+            anyhow!(all.join("; "))
+        })
+    }
+
+    /// Takes over a load that was finished before a restart, or that was made elsewhere and put into the folder of the
+    /// store. No archive is read.
+    async fn take_over(&self, slot: u64) -> Result<()> {
+        info!(slot, "taking over the finished load of a full snapshot");
+        let _loading = self.begins_to_load(slot).await;
+        self.run_loader(io::empty(), slot, None).await
     }
 
     fn is_broken(&self, file: &str) -> bool {
-        self.broken.lock().unwrap().contains(file)
+        let broken = self.broken.lock().unwrap();
+        broken.get(file).is_some_and(|at| at.elapsed() < self.times.forgive)
     }
 
     /// Loads the archive that `SNAPSHOT_FILE` names. It is only read.
@@ -601,6 +652,7 @@ impl Bootstrap {
         let watch = &self.times.watch;
         let wait = if first_try { watch.appear } else { Duration::ZERO };
         let file = fetch::open_given(path, wait, watch).await?;
+        self.check_room(file.metadata()?.len(), 0)?;
         let (reporter, growth) = Growth::start();
         let _follow = AbortOnDrop::new(tokio::spawn(fetch::follow(
             Arc::clone(&file),
@@ -616,12 +668,13 @@ impl Bootstrap {
     /// Loads an archive that an earlier run has downloaded.
     async fn load_own(&self, note: &fetch::Note) -> Result<u64> {
         let slot = fits(&note.name, 0)?;
+        self.check_room(note.total, 0)?;
         let path = self.files.dir.join(&note.name);
         let file = Arc::new(
             File::open(&path).with_context(|| format!("failed to open {}", path.display()))?,
         );
         let (reporter, growth) = Growth::start();
-        reporter.grew_to(file.metadata()?.len());
+        reporter.grew_to(note.total);
         reporter.finish();
         info!(file = %path.display(), slot, "loading a full snapshot that was downloaded before");
         let origin = origin(&note.url, note.etag.as_deref());
@@ -654,18 +707,7 @@ impl Bootstrap {
         }
         let slot = fits(&offer.name, base)?;
         let part = fetch::PartFile::open(dir, &offer)?;
-        if let Some(free) = fetch::free_bytes(dir) {
-            let needed = offer.total - part.written() + ROOM_LEFT_BY_DOWNLOAD;
-            if free < needed {
-                bail!(
-                    "{} has {} GB free, the download of {} needs {} GB",
-                    dir.display(),
-                    free >> 30,
-                    offer.name,
-                    needed >> 30
-                );
-            }
-        }
+        self.check_room(offer.total, offer.total - part.written())?;
         info!(
             peer = %offer.peer,
             url = %offer.url,
@@ -689,20 +731,61 @@ impl Bootstrap {
         let this = Arc::clone(self);
         let (peer, name) = (offer.peer.clone(), offer.name.clone());
         let origin = origin(&offer.url, offer.etag.as_deref());
-        let _download = AbortOnDrop::new(tokio::spawn(async move {
+        let mut download = AbortOnDrop::new(tokio::spawn(async move {
             let others = || async { this.offers_by_peers().await.iter().map(offer_of).collect() };
             if let Err(e) = download.run(offer, part, &reporter, others).await {
                 reporter.lose(format!("{e:#}"));
             }
         }));
         let loaded = self.load(&origin, slot, &file, &growth).await;
-        if growth.lost().is_some() {
+        let is_lost = growth.lost().is_some();
+        if loaded.is_ok() && self.files.keep {
+            download.wait().await;
+        } else {
+            // It must not write into the folder any more.
+            download.abort_and_wait().await;
+        }
+        if is_lost {
             *self.letdowns.lock().unwrap().entry(peer).or_default() += 1;
         } else if loaded.is_err() || !self.files.keep {
             fetch::remove(dir, &name);
         }
         loaded?;
         Ok(slot)
+    }
+
+    /// The store lives on the same disk. A load must not fill it.
+    fn check_room(&self, archive: u64, still_to_come: u64) -> Result<()> {
+        let store = self.db.folder();
+        let mut wanted = vec![(store, archive / 10 * ROOM_FOR_LOAD)];
+        if still_to_come > 0 {
+            let downloads = self.files.dir.as_path();
+            if fs::metadata(store)?.dev() == fs::metadata(downloads)?.dev() {
+                wanted[0].1 += still_to_come;
+            } else {
+                wanted.push((downloads, still_to_come));
+            }
+        }
+        for (folder, bytes) in wanted {
+            let (free, needed) = (fetch::free_bytes(folder)?, bytes + self.files.spare);
+            if free < needed {
+                bail!(
+                    "{} has {} GB free, a full snapshot of {} GB needs {} GB",
+                    folder.display(),
+                    free >> 30,
+                    archive >> 30,
+                    needed >> 30
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn begins_to_load(&self, slot: u64) -> WhileLoading<'_> {
+        let mut p = self.progress.write().await;
+        p.snapshot_slot = slot;
+        p.reason = Some(format!("the full snapshot at slot {slot} is being loaded"));
+        WhileLoading::begin(&self.active)
     }
 
     /// Loads an archive that lies on the disk, or is still coming in. If only the load fails, it is tried once more
@@ -714,31 +797,18 @@ impl Bootstrap {
         file: &Arc<File>,
         growth: &Arc<Growth>,
     ) -> Result<()> {
-        let _loading = WhileLoading::begin(&self.active);
-        {
-            let mut p = self.progress.write().await;
-            p.snapshot_slot = slot;
-            p.reason = Some(format!("the full snapshot at slot {slot} is being loaded"));
-        }
+        let _loading = self.begins_to_load(slot).await;
         for last_try in [false, true] {
-            let source = GrowingFile::new(file, growth);
-            let (db, progress) = (Arc::clone(&self.db), Arc::clone(&self.progress));
-            let mut loading =
-                tokio::task::spawn_blocking(move || load_archive(source, &db, slot, &progress));
-            let result = loop {
-                tokio::select! {
-                    done = &mut loading => break done.context("the loader panicked").and_then(|done| done),
-                    () = tokio::time::sleep(PROGRESS_UPDATE_INTERVAL) => self.show_growth(growth).await,
-                }
-            };
-            self.show_growth(growth).await;
-            match result {
+            let source = GrowingFile::new(file, growth)
+                .with_context(|| format!("failed to open {origin} for reading"))?;
+            match self.run_loader(source, slot, Some(growth)).await {
                 Ok(()) => return Ok(()),
                 Err(_) if growth.lost().is_some() => {
                     bail!("{origin} did not come in whole: {}", growth.lost().unwrap_or_default());
                 }
                 Err(e) if last_try => {
-                    self.broken.lock().unwrap().insert(origin.to_string());
+                    let mut broken = self.broken.lock().unwrap();
+                    broken.insert(origin.to_string(), Instant::now());
                     return Err(e.context(format!("{origin} could not be loaded")));
                 }
                 Err(e) => warn!(origin, "loading failed, once more from the same file: {e:#}"),
@@ -747,16 +817,54 @@ impl Bootstrap {
         unreachable!("the last try returns")
     }
 
-    async fn show_growth(&self, growth: &Growth) {
-        let mut p = self.progress.write().await;
-        p.bytes_downloaded = growth.written();
-        p.status = if growth.is_whole() {
-            p.total_bytes = p.bytes_downloaded;
-            "loading"
-        } else {
-            "downloading"
+    /// Runs the loader on a thread of its own and shows how far it is.
+    async fn run_loader(
+        &self,
+        source: impl Read + Send + 'static,
+        slot: u64,
+        growth: Option<&Growth>,
+    ) -> Result<()> {
+        let now = Arc::new(Mutex::new(LoadProgress::default()));
+        let (db, told) = (Arc::clone(&self.db), Arc::clone(&now));
+        let mut loading = tokio::task::spawn_blocking(move || {
+            fastload::load(source, &db, slot, &|now| *told.lock().unwrap() = now)
+        });
+        loop {
+            let done = tokio::select! {
+                done = &mut loading => Some(done),
+                () = tokio::time::sleep(PROGRESS_UPDATE_INTERVAL) => None,
+            };
+            let now = *now.lock().unwrap();
+            self.show(slot, &now, growth).await;
+            if let Some(done) = done {
+                let loaded = done.context("the loader panicked")??;
+                let mut p = self.progress.write().await;
+                p.accounts_loaded = loaded.accounts;
+                p.owner_tokens_loaded = loaded.owner_tokens;
+                return Ok(());
+            }
         }
-        .to_string();
+    }
+
+    async fn show(&self, slot: u64, now: &LoadProgress, growth: Option<&Growth>) {
+        // A second call of `run_snapshot_bootstrap` that ends resets it.
+        self.active.store(true, Ordering::Release);
+        let mut p = self.progress.write().await;
+        p.status = "loading".to_string();
+        if let Some(growth) = growth {
+            p.bytes_downloaded = growth.written();
+            if growth.is_whole() {
+                p.total_bytes = p.bytes_downloaded;
+            } else {
+                p.status = "downloading".to_string();
+            }
+        }
+        p.accounts_loaded = now.accounts;
+        p.owner_tokens_loaded = now.owner_tokens;
+        p.reason = Some(match now.stage {
+            "" | "done" => format!("the full snapshot at slot {slot} is being loaded"),
+            stage => format!("the full snapshot at slot {slot} is being loaded ({stage})"),
+        });
     }
 
     /// The archives with a slot of at least `base`, the best one first.
@@ -798,6 +906,9 @@ impl Bootstrap {
 fn fits(name: &str, base: u64) -> Result<u64> {
     if is_incremental_snapshot_url(name) {
         bail!("it is not a full snapshot");
+    }
+    if !name.ends_with(".tar.zst") {
+        bail!("only .tar.zst can be loaded");
     }
     let slot =
         extract_snapshot_slot_from_filename(name).context("its name does not tell the slot")?;
@@ -1508,30 +1619,6 @@ impl Read for ChannelReader {
     }
 }
 
-/// Loads a whole archive into the store. It blocks until the archive was read to its end and everything is durable.
-fn load_archive(
-    source: GrowingFile,
-    db: &StateDb,
-    slot: u64,
-    progress: &RwLock<SnapshotProgress>,
-) -> Result<()> {
-    let mut source = BufReader::with_capacity(DECOMPRESS_BUF_CAPACITY, source);
-    let compression = detect_compression_magic(&mut source, None)?;
-    info!(compression = ?compression, "detected snapshot compression format");
-    match compression {
-        CompressionKind::Zstd => {
-            let decoder = zstd::stream::read::Decoder::with_buffer(source)
-                .context("failed to initialize zstd streaming decoder")?;
-            ingest_tar_stream(decoder, db, slot, progress)?;
-        }
-        CompressionKind::Bzip2 => {
-            ingest_tar_stream(MultiBzDecoder::new(source), db, slot, progress)?;
-        }
-        CompressionKind::UncompressedTar => ingest_tar_stream(source, db, slot, progress)?,
-    }
-    db.set_full_slot(slot).context("set_full_slot failed")
-}
-
 /// Peeks the first 4 bytes of `reader` to identify Zstd (`28 B5 2F FD`) or Bzip2 (`BZh`),
 /// falling back to the filename/URL compression hint.
 fn detect_compression_magic<R: BufRead>(
@@ -1558,122 +1645,6 @@ fn detect_compression_magic<R: BufRead>(
         return Ok(CompressionKind::UncompressedTar);
     }
     Ok(CompressionKind::Zstd)
-}
-
-/// Streams a decompressed tar archive directly into `StateDb::bulk_put_snapshot_batch`
-/// without creating any temporary files on disk.
-fn ingest_tar_stream<R: Read>(
-    reader: R,
-    db: &StateDb,
-    slot: u64,
-    progress: &RwLock<SnapshotProgress>,
-) -> Result<()> {
-    let mut archive = Archive::new(reader);
-    let mut batch: Vec<([u8; 32], StoredAccount)> = Vec::with_capacity(SNAPSHOT_BATCH_SIZE);
-
-    let mut accounts_loaded: u64 = 0;
-    let mut owner_tokens_loaded: u64 = 0;
-    let mut total_parsed_accounts: u64 = 0;
-    let mut manifest_slot: Option<u64> = None;
-    let mut last_progress_sync = Instant::now();
-
-    {
-        let entries = archive
-            .entries()
-            .context("failed to read entries from snapshot tar stream")?;
-
-        for entry_res in entries {
-            let mut entry = entry_res.context("failed reading tar entry header")?;
-            if !entry.header().entry_type().is_file() {
-                continue;
-            }
-
-            let path_str = entry
-                .path()
-                .context("invalid UTF-8/path in tar entry")?
-                .to_string_lossy()
-                .into_owned();
-
-            if let Some(mslot) = parse_manifest_path_slot(&path_str) {
-                manifest_slot = Some(manifest_slot.map_or(mslot, |prev| prev.max(mslot)));
-                let max_bytes_u64 = MAX_MANIFEST_BYTES as u64;
-                let entry_size = entry.header().size().unwrap_or(0);
-                if entry_size > 0 && entry_size <= max_bytes_u64 {
-                    let mut manifest_buf = Vec::with_capacity(entry_size as usize);
-                    (&mut entry)
-                        .take(max_bytes_u64)
-                        .read_to_end(&mut manifest_buf)
-                        .with_context(|| format!("failed reading snapshot manifest {path_str}"))?;
-
-                    persist_manifest(db, mslot, &manifest_buf)?;
-                } else if entry_size > max_bytes_u64 {
-                    warn!(
-                        manifest_slot = mslot,
-                        entry_size,
-                        max_manifest_bytes = MAX_MANIFEST_BYTES,
-                        "snapshot manifest exceeds MAX_MANIFEST_BYTES; skipping EpochStakes extraction"
-                    );
-                }
-                continue;
-            }
-
-            let Some(file_slot) = parse_appendvec_path_slot(&path_str) else {
-                continue;
-            };
-
-            let report = parse_appendvec_reader(&mut entry, file_slot, |pubkey, acct| {
-                batch.push((pubkey, acct));
-                if batch.len() >= SNAPSHOT_BATCH_SIZE {
-                    let (a_written, t_written) = db
-                        .bulk_put_snapshot_batch(&batch)
-                        .context("bulk_put_snapshot_batch failed")?;
-                    accounts_loaded = accounts_loaded.saturating_add(a_written);
-                    owner_tokens_loaded = owner_tokens_loaded.saturating_add(t_written);
-                    batch.clear();
-
-                    if last_progress_sync.elapsed() >= PROGRESS_UPDATE_INTERVAL {
-                        let mut p = progress.blocking_write();
-                        p.accounts_loaded = accounts_loaded;
-                        p.owner_tokens_loaded = owner_tokens_loaded;
-                        last_progress_sync = Instant::now();
-                    }
-                }
-                Ok(())
-            })
-            .with_context(|| format!("failed streaming AppendVec {path_str}"))?;
-
-            total_parsed_accounts = total_parsed_accounts.saturating_add(report.accounts_parsed);
-        }
-    }
-
-    // Flush tail batch.
-    if !batch.is_empty() {
-        let (a_written, t_written) = db
-            .bulk_put_snapshot_batch(&batch)
-            .context("final bulk_put_snapshot_batch failed")?;
-        accounts_loaded = accounts_loaded.saturating_add(a_written);
-        owner_tokens_loaded = owner_tokens_loaded.saturating_add(t_written);
-        batch.clear();
-    }
-
-    // Two empty blocks end a tar. The first one has ended the loop above. Without the second the archive is cut off.
-    let mut inner = archive.into_inner();
-    let rest = io::copy(&mut inner, &mut io::sink())
-        .context("snapshot archive failed final decompression/checksum verification")?;
-    if rest < 512 {
-        bail!("the snapshot archive has no end, it is cut off");
-    }
-    if manifest_slot != Some(slot) {
-        bail!("the bank manifest in the archive is of slot {manifest_slot:?}, not {slot}");
-    }
-    if total_parsed_accounts == 0 {
-        bail!("snapshot archive contained zero valid AppendVec accounts");
-    }
-
-    let mut p = progress.blocking_write();
-    p.accounts_loaded = accounts_loaded;
-    p.owner_tokens_loaded = owner_tokens_loaded;
-    Ok(())
 }
 
 /// Stores what the bank manifest (`snapshots/<slot>/<slot>`) of an archive says about supply, inflation, block
@@ -1780,6 +1751,13 @@ struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
 impl AbortOnDrop {
     fn new(handle: tokio::task::JoinHandle<()>) -> Self {
         Self(Some(handle))
+    }
+
+    async fn wait(&mut self) {
+        if let Some(handle) = self.0.as_mut() {
+            let _ = handle.await;
+            self.0 = None;
+        }
     }
 
     async fn abort_and_wait(mut self) {
@@ -2337,12 +2315,6 @@ mod tests {
         out
     }
 
-    fn compress_bzip2(raw: &[u8]) -> Vec<u8> {
-        let mut enc = BzEncoder::new(Vec::new(), BzCompression::fast());
-        enc.write_all(raw).unwrap();
-        enc.finish().unwrap()
-    }
-
     fn make_spl_account_bytes(mint: [u8; 32], owner: [u8; 32], amount: u64) -> Vec<u8> {
         let mut data = vec![0u8; 165];
         data[0..32].copy_from_slice(&mint);
@@ -2539,89 +2511,13 @@ mod tests {
         server_task.abort();
     }
 
-    #[tokio::test]
-    async fn end_to_end_bzip2_and_midstream_disconnect_failover() {
-        let snap_slot: u64 = 300_000_900;
-        let pk = [0x9Au8; 32];
-        let av = encode_appendvec_record(
-            1,
-            &pk,
-            12_345_678,
-            0,
-            &SYSTEM_PROGRAM_ID,
-            false,
-            &[0u8; 32],
-            b"hello-bz2",
-        );
-        let tar_bytes =
-            build_synthetic_snapshot_tar(snap_slot, &[(&format!("accounts/{snap_slot}.0"), av)]);
-        let bz2_payload = Arc::new(compress_bzip2(&tar_bytes));
-        let attempt_counter = Arc::new(AtomicU64::new(0));
-
-        #[derive(Clone)]
-        struct FlakySrv {
-            payload: Arc<Vec<u8>>,
-            attempts: Arc<AtomicU64>,
-        }
-
-        async fn head_ok(State(s): State<FlakySrv>) -> Response {
-            (
-                AxumStatus::OK,
-                [(header::CONTENT_LENGTH, s.payload.len().to_string())],
-            )
-                .into_response()
-        }
-
-        async fn get_flaky(State(s): State<FlakySrv>) -> Response {
-            let n = s.attempts.fetch_add(1, Ordering::Relaxed);
-            if n == 0 {
-                // First GET returns truncated corrupt body -> must fail and retry cleanly!
-                let half = s.payload[..(s.payload.len() / 2).max(1)].to_vec();
-                return (
-                    AxumStatus::OK,
-                    [(header::CONTENT_LENGTH, s.payload.len().to_string())],
-                    half,
-                )
-                    .into_response();
-            }
-            (
-                AxumStatus::OK,
-                [(header::CONTENT_LENGTH, s.payload.len().to_string())],
-                (*s.payload).clone(),
-            )
-                .into_response()
-        }
-
-        let app = Router::new()
-            .route(
-                "/full-snapshot-300000900-Hash.tar.bz2",
-                get(get_flaky).head(head_ok),
-            )
-            .with_state(FlakySrv {
-                payload: Arc::clone(&bz2_payload),
-                attempts: Arc::clone(&attempt_counter),
-            });
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let bench = Bench::with_url(format!(
-            "http://127.0.0.1:{}/full-snapshot-300000900-Hash.tar.bz2",
-            addr.port()
-        ));
-        assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), snap_slot);
-        let db = &bench.db;
-
-        assert!(attempt_counter.load(Ordering::Relaxed) >= 2);
-        assert_eq!(db.full_slot(), snap_slot);
-        let acc = db.get_account(&pk).unwrap().unwrap();
-        assert_eq!(acc.lamports, 12_345_678);
-        assert_eq!(acc.data, b"hello-bz2");
-
-        server_task.abort();
+    #[test]
+    fn only_full_archives_that_the_loader_can_read_are_used() {
+        assert_eq!(fits("snapshot-300-Hash.tar.zst", 300).unwrap(), 300);
+        assert!(fits("snapshot-300-Hash.tar.zst", 301).is_err());
+        assert!(fits("snapshot-300-Hash.tar.bz2", 0).is_err());
+        assert!(fits("incremental-snapshot-200-300-Hash.tar.zst", 0).is_err());
+        assert!(fits("snapshot.tar.zst", 0).is_err());
     }
 
     #[test]
@@ -3216,7 +3112,8 @@ mod tests {
         let av = encode_appendvec_record(
             1,
             &acct_pk,
-            8_888_888,
+            // Everything that the bank counts, or the load would be refused.
+            cap,
             0,
             &SYSTEM_PROGRAM_ID,
             false,
@@ -3322,6 +3219,8 @@ mod tests {
             look: Duration::from_millis(5),
             first_retry: Duration::from_millis(10),
             longest_retry: Duration::from_millis(50),
+            forgive: Duration::from_secs(3600),
+            guard: Duration::from_millis(5),
         }
     }
 
@@ -3350,6 +3249,7 @@ mod tests {
                 },
                 files: ArchiveFiles {
                     given: None,
+                    spare: 0,
                     ..ArchiveFiles::from_env(&db)
                 },
                 db,
@@ -3396,30 +3296,55 @@ mod tests {
             }
         }
 
-        fn record_block(&self, slot: u64, parent_slot: u64) {
-            let block = crate::types::StoredBlock {
-                slot,
-                blockhash: format!("block-{slot}"),
-                parent_slot,
-                block_time: 0,
-                tx_count: 0,
-                signatures: Vec::new(),
-            };
-            let touches = crate::exact::Touches {
-                slot,
-                parent: parent_slot,
-                ..Default::default()
-            };
-            self.db
-                .put_block_with_touches(&block, &[], &[], Some(&touches))
-                .unwrap();
+        async fn is_ready(&self) {
+            let started = Instant::now();
+            while !self.db.is_snapshot_ready() || self.progress.read().await.status != "ready" {
+                assert!(started.elapsed() < Duration::from_secs(20), "not ready");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
         }
 
-        /// Applies a small layer that holds what was written in (`base`, `slot`].
-        fn put_layer(&self, base: u64, slot: u64) {
-            let written = [([0x55u8; 32], crate::exact::tests::account(slot, 1, b""))];
-            let layer = crate::exact_tests::layer(base, slot, &written);
-            self.db.apply_layer(layer, true).unwrap();
+        fn record_block(&self, slot: u64, parent_slot: u64) {
+            crate::exact_tests::record(&self.db, slot, parent_slot, &[]);
+        }
+
+        /// Applies a layer with one account that has nothing to do with the archive.
+        fn put_layer(&self, base: u64, slot: u64, start_over: bool) {
+            let account = crate::exact::tests::account(slot, 1, b"");
+            let layer = crate::exact_tests::layer(base, slot, &[([0x55; 32], account)]);
+            self.db.apply_layer(layer, start_over).unwrap();
+        }
+
+        /// Leaves a finished load in the folder of the store, as a restart or an offline run does.
+        fn finish_load(&self, archive: &[u8]) -> PathBuf {
+            let cfg = fastload::FastloadConfig {
+                account_parts: 4,
+                index_parts: 2,
+                ..fastload::FastloadConfig::new(self.db.folder().join("fastload"))
+            };
+            let source = fastload::Source {
+                name: NAME.to_string(),
+                slot: Some(SLOT),
+                read: archive,
+            };
+            fastload::run(&cfg, source, &|_| {}).unwrap();
+            cfg.out
+        }
+
+        /// Leaves a whole download in the own folder, as a restart does.
+        async fn finish_download(&self, archive: Vec<u8>) {
+            let peer = Peer::start(Archive::new(NAME, archive)).await;
+            let offer = peer.offer();
+            let part = fetch::PartFile::open(&self.files.dir, &offer).unwrap();
+            let download = fetch::Download {
+                client: Client::new(),
+                patience: quick_times().patience,
+            };
+            let (reporter, _growth) = Growth::start();
+            download
+                .run(offer, part, &reporter, || async { Vec::new() })
+                .await
+                .unwrap();
         }
 
         fn files_left(&self) -> usize {
@@ -3430,8 +3355,12 @@ mod tests {
     const SLOT: u64 = 300_000_500;
     const NAME: &str = "snapshot-300000500-Hash.tar.zst";
 
-    /// A snapshot of `SLOT` with one account, and with 2 MB that do not pack, so that it comes in many pieces.
+    /// A snapshot with one account, and with 2 MB that do not pack, so that it comes in many pieces.
     fn small_archive(lamports: u64) -> Vec<u8> {
+        small_archive_of(SLOT, lamports)
+    }
+
+    fn small_archive_of(slot: u64, lamports: u64) -> Vec<u8> {
         let mut accounts = encode_appendvec_record(
             1,
             &[0x77u8; 32],
@@ -3456,8 +3385,8 @@ mod tests {
             ));
         }
         compress_zstd_multiframe(&build_synthetic_snapshot_tar(
-            SLOT,
-            &[(&format!("accounts/{SLOT}.0"), accounts)],
+            slot,
+            &[(&format!("accounts/{slot}.0"), accounts)],
         ))
     }
 
@@ -3504,8 +3433,8 @@ mod tests {
         assert!(!bench.active.load(Ordering::Acquire));
 
         // The first recorded block does not connect to the layer: there is a hole.
-        bench.put_layer(SLOT, SLOT + 100);
-        bench.waits_for("no block is recorded yet").await;
+        bench.put_layer(SLOT, SLOT + 100, false);
+        bench.waits_for("no block after the newest layer").await;
         bench.record_block(SLOT + 105, SLOT + 104);
         let now = bench.waits_for("only up to slot 300000600").await;
         assert!(now.reason.unwrap().contains("the newest block is 300000605"));
@@ -3514,15 +3443,15 @@ mod tests {
         // A slot without a block is no hole, because the next block names its parent.
         bench.record_block(SLOT + 102, SLOT + 100);
         bench.record_block(SLOT + 104, SLOT + 102);
-        running.await.unwrap().unwrap();
-        assert!(bench.db.is_snapshot_ready());
+        bench.is_ready().await;
         assert_eq!(bench.db.snapshot_slot(), SLOT);
-        let now = bench.progress.read().await.clone();
-        assert_eq!((now.status.as_str(), now.reason), ("ready", None));
+        assert_eq!(bench.progress.read().await.reason, None);
+        running.abort();
+        let _ = running.await;
 
         // The next start has nothing to do.
         let requests = peer.archive.requests.load(Ordering::Relaxed);
-        bench.bootstrap().run(false).await.unwrap();
+        bench.bootstrap().until_ready(false).await.unwrap();
         assert_eq!(peer.archive.requests.load(Ordering::Relaxed), requests);
     }
 
@@ -3530,39 +3459,127 @@ mod tests {
     fn a_full_snapshot_below_the_layers_does_not_count() {
         let whole = Footing {
             full: 1000,
+            carries: true,
             base: 1000,
             exact: 1500,
-            whole: true,
             connected: 1520,
             newest: 1520,
         };
         assert_eq!(whole.missing(), None);
-        // The peers go on with a newer base, and the layers have followed them there.
-        let later = Footing { base: 1400, ..whole };
-        assert!(!later.needs_full() && later.missing().is_none());
-        // A layer that is newer than every recorded block.
-        assert_eq!(Footing { newest: 1400, connected: 1500, ..whole }.missing(), None);
-
-        let above = Footing { base: 1100, whole: false, ..whole };
-        assert!(above.needs_full());
-        assert!(above.missing().unwrap().contains("do not follow the full snapshot"));
-        let none = Footing { full: 0, ..whole };
-        assert!(none.needs_full());
         assert!(!whole.needs_full());
+
+        let above = Footing { carries: false, base: 1100, ..whole };
+        assert!(above.needs_full());
+        assert!(above.missing().unwrap().contains("does not follow the full snapshot"));
+        assert!(Footing { full: 0, carries: false, ..whole }.needs_full());
+        let hole = Footing { connected: 1519, ..whole };
+        assert!(!hole.needs_full());
+        assert!(hole.missing().unwrap().contains("only up to slot 1519"));
+        let only_archive = Footing { exact: 1000, ..whole };
+        assert!(only_archive.missing().unwrap().contains("no incremental layer"));
     }
 
     #[tokio::test]
-    async fn a_ready_snapshot_is_taken_back_when_the_layers_lose_it() {
+    async fn the_next_full_snapshot_comes_when_the_layers_lose_the_first_one() {
         let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
         let bench = Bench::with_peers(&[&peer]);
-        bench.db.set_full_slot(SLOT - 1000).unwrap();
-        bench.db.set_snapshot_ready(SLOT - 1000).unwrap();
-        bench.put_layer(SLOT, SLOT + 100);
         let running = bench.start();
         bench.waits_for("no incremental layer lies on").await;
+        bench.put_layer(SLOT, SLOT + 100, false);
+        bench.record_block(SLOT + 101, SLOT + 100);
+        bench.is_ready().await;
+
+        // The service was away for a long time: the peers only have layers with a newer base.
+        let next = SLOT + 25_000;
+        bench.put_layer(next, next + 100, true);
+        let now = bench.waits_for("can be used").await;
+        assert!(now.reason.unwrap().contains("needed: slot 300025500 or later"));
         assert!(!bench.db.is_snapshot_ready());
-        assert_eq!(bench.db.full_slot(), SLOT);
+
+        *peer.archive.bytes.lock().unwrap() = Arc::new(small_archive_of(next, 6));
+        *peer.archive.etag.lock().unwrap() = Some("\"two\"".into());
+        *peer.archive.name.lock().unwrap() = format!("snapshot-{next}-Hash.tar.zst");
+        bench.waits_for("no incremental layer lies on the full snapshot at slot 300025500").await;
+        assert_eq!(lamports(&bench.db), Some(6));
+        bench.put_layer(next, next + 100, false);
+        bench.record_block(next + 101, next + 100);
+        bench.is_ready().await;
+        assert_eq!(bench.db.snapshot_slot(), next);
         running.abort();
+    }
+
+    #[tokio::test]
+    async fn a_finished_load_is_taken_over_without_an_archive() {
+        let bench = Bench::with_peers(&[]);
+        let folder = bench.finish_load(&small_archive(5));
+
+        // The layers already begin above it. It is still better than nothing.
+        assert_eq!(bench.bootstrap().load_one(SLOT + 1, true).await.unwrap(), SLOT);
+        assert_eq!((bench.db.full_slot(), lamports(&bench.db)), (SLOT, Some(5)));
+        assert!(!folder.exists());
+        assert_eq!(bench.progress.read().await.accounts_loaded, 21);
+    }
+
+    /// Rows that were streamed into a store in use would mix with the ones that are there: a closed account would
+    /// stay alive, and a label above the archive would beat it.
+    #[tokio::test]
+    async fn no_source_touches_the_rows_of_a_store_in_use_before_the_hand_over() {
+        let whole = small_archive(5);
+        let plain = zstd::stream::decode_all(&whole[..]).unwrap();
+        // That it is no good turns out behind the last account.
+        let cut = compress_zstd_multiframe(&plain[..plain.len() - 1024]);
+        let (in_both, closed, only_in_archive) = ([0x77u8; 32], [0x66u8; 32], [3u8; 32]);
+
+        for source in ["a finished load", "a given file", "an own download", "a peer"] {
+            let peer = Peer::start(Archive::new(NAME, Vec::new())).await;
+            let folder = tempdir().unwrap();
+            let given = folder.path().join(NAME);
+            let mut bench = Bench::with_peers(&[]);
+            match source {
+                "a given file" => bench.files.given = Some(given.clone()),
+                "a peer" => bench.cfg.extra_peers = vec![peer.addr.clone()],
+                _ => {}
+            }
+            let row = |slot, lamports| crate::exact::tests::account(slot, lamports, b"");
+            let rows = [(in_both, row(SLOT + 50, 1)), (closed, row(SLOT - 50, 2))];
+            bench.db.bulk_put_snapshot_batch(&rows).unwrap();
+
+            for (archive, is_good) in [(&cut, false), (&whole, true)] {
+                match source {
+                    "a finished load" => {
+                        let finished = bench.finish_load(&whole);
+                        let mut files = std::fs::read_dir(finished).unwrap().map(|f| f.unwrap().path());
+                        if !is_good {
+                            let part = files.find(|f| f.extension().is_some_and(|e| e == "sst"));
+                            std::fs::remove_file(part.unwrap()).unwrap();
+                        }
+                    }
+                    "a given file" => std::fs::write(&given, archive).unwrap(),
+                    "an own download" => bench.finish_download(archive.clone()).await,
+                    _ => *peer.archive.bytes.lock().unwrap() = Arc::new(archive.clone()),
+                }
+                let loaded = bench.bootstrap().load_one(0, true).await;
+                assert_eq!(loaded.is_ok(), is_good, "{source}: {loaded:?}");
+                let rows = [in_both, closed, only_in_archive]
+                    .map(|key| bench.db.get_account(&key).unwrap().map(|a| a.lamports));
+                let expected = if is_good {
+                    [Some(5), None, Some(1)]
+                } else {
+                    [Some(1), Some(2), None]
+                };
+                assert_eq!(rows, expected, "{source}, good: {is_good}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_load_does_not_fill_the_disk() {
+        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
+        let mut bench = Bench::with_peers(&[&peer]);
+        bench.files.spare = u64::MAX / 2;
+        let why = format!("{:#}", bench.bootstrap().load_one(0, true).await.unwrap_err());
+        assert!(why.contains("GB free, a full snapshot of"), "{why}");
+        assert!(peer.archive.seen().is_empty());
     }
 
     #[tokio::test]
@@ -3614,7 +3631,7 @@ mod tests {
         let bootstrap = bench.bootstrap();
 
         let why = format!("{:#}", bootstrap.load_one(0, true).await.unwrap_err());
-        assert!(why.contains("it is cut off"), "{why}");
+        assert!(why.contains("without its end marker"), "{why}");
         assert_eq!(bench.db.full_slot(), 0);
         assert_eq!(peer.archive.seen().len(), 1);
         assert_eq!(bench.files_left(), 0);
@@ -3647,28 +3664,16 @@ mod tests {
         *peer.archive.name.lock().unwrap() = NAME.to_string();
         bench.waits_for("no incremental layer lies on").await;
         assert_eq!(peer.archive.seen().len(), 1);
-        bench.put_layer(SLOT, SLOT + 1);
-        bench.record_block(SLOT + 1, SLOT);
-        running.await.unwrap().unwrap();
-        assert!(bench.db.is_snapshot_ready());
+        bench.put_layer(SLOT, SLOT + 1, false);
+        bench.record_block(SLOT + 2, SLOT + 1);
+        bench.is_ready().await;
+        running.abort();
     }
 
     #[tokio::test]
     async fn a_finished_download_is_loaded_after_a_restart_without_a_peer() {
-        let peer = Peer::start(Archive::new(NAME, small_archive(5))).await;
         let bench = Bench::with_peers(&[]);
-        let offer = peer.offer();
-        let part = fetch::PartFile::open(&bench.files.dir, &offer).unwrap();
-        let download = fetch::Download {
-            client: Client::new(),
-            patience: quick_times().patience,
-        };
-        let (reporter, _growth) = Growth::start();
-        download
-            .run(offer, part, &reporter, || async { Vec::new() })
-            .await
-            .unwrap();
-        drop(peer);
+        bench.finish_download(small_archive(5)).await;
 
         assert_eq!(bench.bootstrap().load_one(0, true).await.unwrap(), SLOT);
         assert_eq!(lamports(&bench.db), Some(5));
@@ -3759,5 +3764,88 @@ mod tests {
         let offers = bootstrap.offers_to_load(0).await.unwrap();
         assert_eq!(offers.last().unwrap().peer, own.addr);
         drop(server);
+    }
+
+    /// Passes everything on to `to`, but cuts each connection after `limit` bytes.
+    async fn cutting_proxy(to: String, limit: u64) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let mut server = tokio::net::TcpStream::connect(&to).await.unwrap();
+                tokio::spawn(async move {
+                    let (mut asks, mut gets) = client.split();
+                    let (answers, mut requests) = server.split();
+                    let mut answers = tokio::io::AsyncReadExt::take(answers, limit);
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut asks, &mut requests) => {}
+                        _ = tokio::io::copy(&mut answers, &mut gets) => {}
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// Finds real peers as the service does (`NODE_URL`, `SNAPSHOT_PEERS` or `SNAPSHOT_URL`), downloads 2 GB of the best
+    /// archive with a break every 300 MB and a restart in the middle, and compares them with `SNAPSHOT_COPY`.
+    #[tokio::test]
+    #[ignore = "needs real snapshot peers"]
+    async fn a_real_archive_goes_on_after_breaks_and_a_restart() {
+        const PART: u64 = 1 << 30;
+        let mut bench = Bench::with_peers(&[]);
+        bench.cfg = SnapshotConfig::from_env(std::env::var("NODE_URL").unwrap_or_default());
+        let offers = bench.bootstrap().offers_to_load(0).await.unwrap();
+        for offer in &offers {
+            println!("{} {} {} {:?}", offer.peer, offer.name, offer.total, offer.etag);
+        }
+        let mut offer = offers[0].clone();
+        let mut url = Url::parse(&offer.url).unwrap();
+        let peer = format!("{}:{}", url.host_str().unwrap(), url.port_or_known_default().unwrap());
+        let proxy = cutting_proxy(peer, 300 << 20).await;
+        url.set_ip_host("127.0.0.1".parse().unwrap()).unwrap();
+        url.set_port(proxy.rsplit(':').next().unwrap().parse().ok()).unwrap();
+        offer.url = url.to_string();
+
+        let download = Arc::new(fetch::Download {
+            client: Client::new(),
+            patience: fetch::Patience {
+                sync_every: 64 << 20,
+                ..fetch::Patience::default()
+            },
+        });
+        for until in [PART, 2 * PART] {
+            let part = fetch::PartFile::open(&bench.files.dir, &offer).unwrap();
+            let (begun_at, file) = (part.written(), Arc::clone(part.file()));
+            assert!(begun_at + (512 << 20) > until - PART, "it began again at {begun_at}");
+            let (reporter, growth) = Growth::start();
+            let started = Instant::now();
+            let (download, offer) = (Arc::clone(&download), offer.clone());
+            let running = AbortOnDrop::new(tokio::spawn(async move {
+                let nobody = || async { Vec::new() };
+                if let Err(e) = download.run(offer, part, &reporter, nobody).await {
+                    reporter.lose(format!("{e:#}"));
+                }
+            }));
+            while growth.written() < until {
+                assert_eq!(growth.lost(), None);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            running.abort_and_wait().await;
+            let mb = (growth.written() - begun_at) as f64 / 1e6;
+            println!("from {begun_at} to {}: {:.0} MB/s", growth.written(), mb / started.elapsed().as_secs_f64());
+
+            if let Ok(copy) = std::env::var("SNAPSHOT_COPY") {
+                let mut copy = File::open(copy).unwrap().take(until);
+                let mut ours = GrowingFile::new(&file, &growth).unwrap().take(until);
+                let (mut a, mut b) = (vec![0; 1 << 20], vec![0; 1 << 20]);
+                for at in 0..until >> 20 {
+                    copy.read_exact(&mut a).unwrap();
+                    ours.read_exact(&mut b).unwrap();
+                    assert!(a == b, "other bytes in MB {at}");
+                }
+                println!("the first {until} bytes are the same as in the copy");
+            }
+        }
     }
 }

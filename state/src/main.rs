@@ -388,9 +388,9 @@ async fn async_main() -> Result<()> {
         Arc::clone(&shutdown_flag),
     ));
 
-    // Optional automatic snapshot bootstrap on startup when RocksDB has not yet loaded a full snapshot.
-    if snapshot_auto && !db.is_snapshot_ready() {
-        info!("SNAPSHOT_AUTO enabled and snapshot not ready; starting background snapshot bootstrap");
+    // Brings in a full snapshot if RocksDB has none, and the next one when the layers no longer follow it.
+    if snapshot_auto {
+        info!("SNAPSHOT_AUTO enabled; starting background snapshot bootstrap");
         spawn_snapshot_if_idle(&app_state);
     }
 
