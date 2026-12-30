@@ -9,7 +9,7 @@ import type { ExplorerAddressData, ExplorerAddressPosition, ExplorerAddressTrade
 import { coinName, sol } from "@/lib/explorer-words";
 import { count, short } from "@/lib/format";
 import { age, amount, dollars } from "@/lib/money";
-import { Row, TxRow } from "./Rows";
+import { More, Row, TxRow } from "./Rows";
 
 const ROWS = 10;
 const LINE = "flex h-[63px] items-center gap-4 text-[17px] transition-colors hover:text-accent";
@@ -41,7 +41,7 @@ export function AddressLists({ data }: { data: ExplorerAddressData | null }) {
       </ul>
       {tab && tab.many > shown && (
         <div className="border-t border-white/10 px-5 py-5 sm:px-8">
-          <button type="button" onClick={() => setOpen(true)} className="h-[46px] rounded-[11px] border border-white/25 px-[18px] text-[17px] font-semibold transition-colors hover:border-accent">Show {count(tab.many - shown)} more</button>
+          <More left={tab.many - shown} open={() => setOpen(true)} />
         </div>
       )}
     </section>

@@ -15,7 +15,7 @@ import { describeTradeOrigin } from "@/lib/trade-origin";
 import { ExplorerSearch } from "./ExplorerSearch";
 import { Changes, Instructions } from "./Instructions";
 import { Glyph, Mask } from "./Mask";
-import { Facts, Hash, TIME, useRead } from "./Rows";
+import { Facts, Hash, More, TIME, useFirst, useRead } from "./Rows";
 
 /** One transaction: a drop as large as it was worth, on its way from the one to the other. */
 export function ExplorerTxView({ sig }: { sig: string }) {
@@ -46,6 +46,10 @@ export function ExplorerTxView({ sig }: { sig: string }) {
   const title = !tx ? "Transaction" : `${did(tx)} ${coin ?? (tx.kind === "other" ? (to?.name ?? "a program") : "SOL")}`;
   const lead = gone ?? (!tx ? "One transaction on Solana." : tx.status === "failed" ? `It failed${when && ` ${when}`}, and nothing moved.` : tx.usd ? `Worth ${dollars(tx.usd)}, ${when || "on Solana"}.` : `It went through${when && ` ${when}`}.`);
   const mask = tx && describeTradeOrigin(tx.origin, tx.masked, tx.maskKind);
+  const accounts = useMemo(() => (tx?.instructions.length ? everyone(tx) : []), [tx]);
+  const first = useFirst(accounts);
+  const large = tx && figures(tx, coin, accounts.length);
+  const stands = (label: string) => large?.some(([, said]) => said === label);
 
   return (
     <main className="wrap pt-6 sm:pt-7">
@@ -56,7 +60,7 @@ export function ExplorerTxView({ sig }: { sig: string }) {
         {spots.map((spot, i) => pair[i] && <Tower key={i} end={pair[i]} word={i ? "To" : "From"} {...spot} />)}
       </div>
 
-      {!gone && <Figures items={tx ? figures(tx, coin) : ["worth", "SOL", "coins", "a coin"].map((label) => ["…", label])} />}
+      {!gone && <Figures items={large ?? ["worth", "SOL", "coins", "a coin"].map((label) => ["…", label])} />}
       {tx && <Mask real={tx.origin} decoy={tx.masked} maskKind={tx.maskKind} />}
       <Facts
         items={[
@@ -67,25 +71,26 @@ export function ExplorerTxView({ sig }: { sig: string }) {
           ["Funded by", tx?.funder && tx.funder !== tx.signer && <Hash value={tx.funder} href={`/explorer/address/${tx.funder}`} note={tx.funderLabel} />],
           ["Made with", mask && !mask.isMasked && <span className="inline-flex items-center gap-2"><Glyph code={mask.real.code} /> {mask.real.name}</span>],
           ["Program", program && <Hash value={program} href={`/explorer/address/${program}`} />],
-          ["Fee", tx?.fee && `${sol(tx.fee / 1e9)} SOL`],
-          ["Compute units", tx?.units && count(tx.units)],
+          ["Fee", tx?.fee && !stands("SOL fee") && `${sol(tx.fee / 1e9)} SOL`],
+          ["Compute units", tx?.units && !stands("compute units") && count(tx.units)],
           ["Checked by", tx?.execVerified && "Our own SVM, which ran it"],
           ["Error", tx?.err && <span className="break-all font-mono text-[16px] text-down">{tx.err}</span>],
         ]}
       />
       {tx && tx.instructions.length > 0 && <Instructions all={tx.instructions} kind={tx.kind} mint={tx.mint} err={tx.err} after={<ButtonLink look="quiet" href={`/trace/${sig}`}>Run it again</ButtonLink>} />}
       {tx && tx.solChanges.length + tx.tokenChanges.length > 0 && <Changes all={[...tx.solChanges, ...tx.tokenChanges]} />}
-      {tx && tx.instructions.length > 0 && (
+      {accounts.length > 0 && (
         <section className="card mt-5 p-5 sm:p-8">
           <h2 className="font-display text-[28px] leading-[1.13]">Accounts</h2>
           <ul className="mt-4 grid gap-x-12 text-[16px] lg:grid-cols-2">
-            {everyone(tx).map(({ address, signs, program: name }) => (
+            {first.shown.map(({ address, signs, program: name }) => (
               <li key={address} className="flex min-h-[60px] flex-col justify-center border-b border-white/10 py-1.5">
                 <Hash value={address} href={`/explorer/address/${address}`} />
                 {(signs || name) && <span className="-mt-1 text-white/60">{signs ? "Signer" : name}</span>}
               </li>
             ))}
           </ul>
+          {first.left > 0 && <More {...first} className="mt-5" />}
         </section>
       )}
       {tx && tx.logs.length > 0 && (
@@ -98,8 +103,8 @@ export function ExplorerTxView({ sig }: { sig: string }) {
   );
 }
 
-/** What is known of its size, up to four numbers. */
-function figures(tx: ExplorerTxDetailData, coin: string | null): [string, string][] {
+/** What is known of its size, up to four numbers: what it moved comes first, then what it took. */
+function figures(tx: ExplorerTxDetailData, coin: string | null, accounts: number): [string, string][] {
   const trade = tx.kind === "buy" || tx.kind === "sell";
   const all: [string | null, string][] = [
     [tx.usd ? dollars(tx.usd) : null, "worth"],
@@ -107,6 +112,9 @@ function figures(tx: ExplorerTxDetailData, coin: string | null): [string, string
     [coin && tx.tokens ? amount(tx.tokens) : null, coin ?? ""],
     [trade && tx.priceUsd ? price(tx.priceUsd) : null, "a coin"],
     [tx.fee ? sol(tx.fee / 1e9) : null, "SOL fee"],
+    [tx.units ? count(tx.units) : null, "compute units"],
+    [tx.instructions.length ? count(tx.instructions.length) : null, tx.instructions.length === 1 ? "instruction" : "instructions"],
+    [accounts ? count(accounts) : null, accounts === 1 ? "account" : "accounts"],
   ];
   return all.filter((one): one is [string, string] => one[0] !== null).slice(0, 4);
 }

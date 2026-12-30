@@ -9,6 +9,7 @@ import { sol, stumble, told } from "@/lib/explorer-words";
 import { short } from "@/lib/format";
 import { amount } from "@/lib/money";
 import { resolveVenueMeta } from "@/lib/venue-meta";
+import { useFirst } from "./Rows";
 
 /** Everything that a transaction did, one instruction after the other: in plain words, by its program, and with its accounts. */
 export const Instructions = ({ all, kind, mint, err, after }: { all: ExplorerInstructionSummary[]; kind: ExplorerTxSummary["kind"]; mint: string | null; err: string | null; after?: ReactNode }) => (
@@ -35,9 +36,7 @@ export const Instructions = ({ all, kind, mint, err, after }: { all: ExplorerIns
                   {one.type && <span className="ml-2.5 font-mono text-[16px]">{one.type}</span>}
                 </span>
               </p>
-              <p className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 font-mono text-[15px] text-white/60">
-                {one.accounts.map((account, k) => <Link key={k} href={`/explorer/address/${account}`} prefetch={false} title={account} className="transition-colors hover:text-accent">{short(account, 5)}</Link>)}
-              </p>
+              <With accounts={one.accounts} />
             </div>
           </li>
         );
@@ -45,6 +44,17 @@ export const Instructions = ({ all, kind, mint, err, after }: { all: ExplorerIns
     </ol>
   </section>
 );
+
+/** The accounts that an instruction works with. */
+function With({ accounts }: { accounts: string[] }) {
+  const { shown, left, open } = useFirst(accounts);
+  return (
+    <p className="mt-1.5 flex flex-wrap items-baseline gap-x-5 gap-y-1 font-mono text-[15px] text-white/60">
+      {shown.map((account, i) => <Link key={i} href={`/explorer/address/${account}`} prefetch={false} title={account} className="transition-colors hover:text-accent">{short(account, 5)}</Link>)}
+      {left > 0 && <button type="button" onClick={open} className="font-sans text-[16px] font-semibold text-accent transition-colors hover:text-white">{left} more</button>}
+    </p>
+  );
+}
 
 /** Who has more or less of what afterwards. */
 export const Changes = ({ all }: { all: ExplorerBalanceDelta[] }) => (

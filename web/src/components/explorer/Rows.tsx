@@ -54,6 +54,18 @@ export const Row = ({ at, children }: { at: number; children: ReactNode }) => (
   <motion.li initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ duration: 0.35, delay: Math.min(at, 12) * 0.04 }}>{children}</motion.li>
 );
 
+/** Opens the rest of a list. */
+export const More = ({ left, open, className = "" }: { left: number; open: () => void; className?: string }) => (
+  <button type="button" onClick={open} className={`h-[46px] rounded-[11px] border border-white/25 px-[18px] text-[17px] font-semibold transition-colors hover:border-accent ${className}`}>Show {count(left)} more</button>
+);
+
+/** The first of a list as long as nobody wants all of it, and how many are `left`. For one or two more nobody has to ask. */
+export function useFirst<T>(all: T[], many = 8): { shown: T[]; left: number; open: () => void } {
+  const [open, setOpen] = useState(false);
+  const shown = open || all.length <= many + 2 ? all : all.slice(0, many);
+  return { shown, left: all.length - shown.length, open: () => setOpen(true) };
+}
+
 /** The one list of a page. It is as high as `rows` rows from the start, so that nothing below it moves, and `more` opens the rest. */
 export function List({ title, rows, children, empty, more, after }: { title: string; rows: number; children?: ReactNode; empty?: string | false | null; more?: { left: number; open: () => void }; after?: ReactNode }) {
   return (
@@ -66,9 +78,7 @@ export function List({ title, rows, children, empty, more, after }: { title: str
         {children}
         {empty && <li className="py-5 text-[17px] text-white/65">{empty}</li>}
       </ul>
-      {more && more.left > 0 && (
-        <button type="button" onClick={more.open} className="mt-5 h-[46px] rounded-[11px] border border-white/25 px-[18px] text-[17px] font-semibold transition-colors hover:border-accent">Show {more.left} more</button>
-      )}
+      {more && more.left > 0 && <More {...more} className="mt-5" />}
     </section>
   );
 }
