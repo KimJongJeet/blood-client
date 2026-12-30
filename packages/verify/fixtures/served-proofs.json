@@ -204,7 +204,7 @@
     "latestProofSlot": 487000001,
     "maxStoredProofSlots": 20000,
     "ok": true,
-    "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
+    "ordering": "SIMD-0357 (stake DESC, bls_pubkey ASC)",
     "proofsStoredCount": 2,
     "totalStakeLamports": 160000000000,
     "totalValidators": 2,

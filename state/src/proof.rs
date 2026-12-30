@@ -17,7 +17,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Explicit Tier-1 proof label for independently verifiable L1 block/blockhash/tx proofs.
@@ -2301,7 +2301,7 @@ fn note_epoch(unverified: &mut serde_json::Map<String, Value>, set: Option<&Epoc
 /// made of them as well, so the leader of every slot of the epoch is in this list.
 #[derive(Debug, Clone)]
 pub struct EpochValidators {
-    /// `(vote, node, stake)` in the order of SIMD-0357: the highest stake first, then the higher vote key.
+    /// `(vote, node, stake)` in the order of the leader schedule: the highest stake first, then the higher vote key.
     pub stakes: Vec<([u8; 32], [u8; 32], u64)>,
     /// Those of them that have a BLS key, if somebody has read the keys.
     pub bls: Option<EpochBlsSet>,
@@ -2321,12 +2321,11 @@ impl EpochValidators {
         }
         stakes.sort_unstable_by(|a, b| (b.2, b.0).cmp(&(a.2, a.0)));
 
-        // A set can also be made of stakes that were only estimated. Its order is the same as here.
+        // A set can also be made of stakes that were only estimated.
+        let frozen: HashSet<_> = stakes.iter().copied().collect();
         let is_made_of_these = |set: &EpochBlsSet| {
-            let mut rest = stakes.iter();
-            set.validators
-                .iter()
-                .all(|v| rest.any(|row| *row == (v.vote_pubkey, v.node_pubkey, v.stake)))
+            let mut rows = set.validators.iter().map(|v| (v.vote_pubkey, v.node_pubkey, v.stake));
+            rows.all(|row| frozen.contains(&row))
         };
         let bls = active
             .into_iter()
@@ -2397,7 +2396,7 @@ pub fn build_epoch_validators_json(
         "blsStakeCoverageBps": known.and_then(EpochValidators::bls_stake_bps),
         "totalValidators": known.map(|known| known.stakes.len()),
         "blsValidatorCount": bls.map(|set| set.validators.len()),
-        "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
+        "ordering": "SIMD-0357 (stake DESC, bls_pubkey ASC)",
         "attestationPubkey": signer.pubkey_base58(),
         "attestationAlgorithm": "Ed25519",
         "proofsStoredCount": db.proofs_count(),

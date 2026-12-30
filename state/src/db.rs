@@ -4605,10 +4605,7 @@ impl StateDb {
             bail!("invalid epoch BLS record header for epoch {epoch}");
         }
         let total_stake = u64::from_le_bytes(raw[1..9].try_into().unwrap());
-        let bls_stake = u64::from_le_bytes(raw[9..17].try_into().unwrap());
         let total_validators = u32::from_le_bytes(raw[17..21].try_into().unwrap()) as usize;
-        let mut root = [0u8; 32];
-        root.copy_from_slice(&raw[21..53]);
         let count = u32::from_le_bytes(raw[53..57].try_into().unwrap()) as usize;
         let expected_len = HEADER
             .checked_add(
@@ -4641,14 +4638,10 @@ impl StateDb {
                 bls_pubkey,
             });
         }
-        Ok(Some(crate::manifest::EpochBlsSet {
-            epoch,
-            total_stake,
-            bls_stake,
-            total_validators,
-            validators,
-            epoch_validator_set_root: root,
-        }))
+        // Older versions have ranked validators with the same stake otherwise. So the order, the stake and the root of
+        // the record do not count.
+        let set = crate::manifest::EpochBlsSet::new(epoch, total_stake, total_validators, validators);
+        Ok(Some(set))
     }
 
     /// Persists the SIMD-0357 stake-ranked `EpochBlsSet` for `epoch` into `CF_EPOCH_STAKES`.

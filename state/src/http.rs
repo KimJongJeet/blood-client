@@ -1978,7 +1978,7 @@ async fn handle_v1_alpenglow(State(state): State<Arc<AppState>>) -> Response {
         "totalStakeLamports": known.as_ref().map(EpochValidators::total_stake),
         "blsStakeLamports": bls.map(|set| set.bls_stake),
         "blsStakeCoverageBps": known.as_ref().and_then(EpochValidators::bls_stake_bps),
-        "ordering": "SIMD-0357 (stake DESC, vote_pubkey DESC)",
+        "ordering": "SIMD-0357 (stake DESC, bls_pubkey ASC)",
         "attestationPubkey": state.rpc.proof_signer().pubkey_base58(),
         "bblsPush": {
             "lastPushedEpoch": push_stats.last_pushed_epoch,

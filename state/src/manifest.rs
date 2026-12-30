@@ -44,6 +44,7 @@
 use crate::schedule::{sort_stakes, sort_vote_stakes};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use tar::Archive;
@@ -103,7 +104,7 @@ pub const BBLS_HEADER_LEN: usize = 17;
 pub const BBLS_RECORD_LEN: usize = 120;
 
 /// One active validator carrying a valid 48-byte `VoteStateV4` compressed BLS12-381 public key,
-/// ordered in SIMD-0357 stake-rank order (`stake DESC, vote_pubkey DESC`).
+/// ordered in SIMD-0357 stake-rank order (`stake DESC, bls_pubkey ASC`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochBlsValidator {
     pub vote_pubkey: [u8; 32],
@@ -121,6 +122,41 @@ pub struct EpochBlsSet {
     pub total_validators: usize,
     pub validators: Vec<EpochBlsValidator>,
     pub epoch_validator_set_root: [u8; 32],
+}
+
+impl EpochBlsSet {
+    /// Puts the validators into the order in which the chain numbers them, as Agave does it
+    /// (`BLSPubkeyToRankMap::new` in `runtime/src/epoch_stakes.rs`): the highest stake first, then the smaller
+    /// compressed BLS key. That number is the bit of a validator in the certificates. Of the staked validators with a
+    /// BLS key nobody gets one whose key or node occurs twice among them.
+    pub fn new(
+        epoch: u64,
+        total_stake: u64,
+        total_validators: usize,
+        mut validators: Vec<EpochBlsValidator>,
+    ) -> Self {
+        // The same vote account twice in the list is one validator.
+        validators.sort_unstable_by_key(|v| (v.vote_pubkey, Reverse(v.stake)));
+        validators.dedup_by_key(|v| v.vote_pubkey);
+
+        let mut keys: HashMap<[u8; 48], usize> = HashMap::with_capacity(validators.len());
+        let mut nodes: HashMap<[u8; 32], usize> = HashMap::with_capacity(validators.len());
+        for v in &validators {
+            *keys.entry(v.bls_pubkey).or_default() += 1;
+            *nodes.entry(v.node_pubkey).or_default() += 1;
+        }
+        validators.retain(|v| keys[&v.bls_pubkey] == 1 && nodes[&v.node_pubkey] == 1);
+        validators.sort_unstable_by_key(|v| (Reverse(v.stake), v.bls_pubkey));
+
+        Self {
+            epoch,
+            total_stake,
+            bls_stake: validators.iter().map(|v| v.stake).fold(0, u64::saturating_add),
+            total_validators,
+            epoch_validator_set_root: compute_epoch_validator_set_root(epoch, &validators),
+            validators,
+        }
+    }
 }
 
 /// Computes the deterministic 32-byte SHA-256 Merkle root (`epoch_validator_set_root`) over
@@ -172,8 +208,8 @@ pub fn compute_epoch_validator_set_root(
 }
 
 /// Collects all active validators with valid 48-byte `VoteStateV4` BLS pubkeys from manifest
-/// `VoteAccountStake` records, sorts them in SIMD-0357 stake-rank order (`stake DESC, vote_pubkey DESC`),
-/// and computes the deterministic 32-byte `epoch_validator_set_root`.
+/// `VoteAccountStake` records, ranks them as the chain does ([`EpochBlsSet::new`]), and computes the
+/// deterministic 32-byte `epoch_validator_set_root`.
 pub fn collect_epoch_bls_validators(epoch: u64, entries: &[VoteAccountStake]) -> EpochBlsSet {
     let mut total_stake = 0u64;
     let mut total_validators = 0usize;
@@ -197,28 +233,7 @@ pub fn collect_epoch_bls_validators(epoch: u64, entries: &[VoteAccountStake]) ->
         }
     }
 
-    // SIMD-0357 stake-rank order: stake DESC, vote_pubkey DESC.
-    validators.sort_unstable_by(|a, b| {
-        b.stake
-            .cmp(&a.stake)
-            .then_with(|| b.vote_pubkey.cmp(&a.vote_pubkey))
-    });
-    validators.dedup_by(|a, b| a.vote_pubkey == b.vote_pubkey);
-
-    let bls_stake = validators
-        .iter()
-        .map(|v| v.stake)
-        .fold(0u64, u64::saturating_add);
-    let epoch_validator_set_root = compute_epoch_validator_set_root(epoch, &validators);
-
-    EpochBlsSet {
-        epoch,
-        total_stake,
-        bls_stake,
-        total_validators,
-        validators,
-        epoch_validator_set_root,
-    }
+    EpochBlsSet::new(epoch, total_stake, total_validators, validators)
 }
 
 /// Collects active `VoteStateV4` BLS validators directly from mirrored Vote accounts in `StateDb`
@@ -2258,16 +2273,16 @@ mod tests {
         let bls_c: [u8; 48] = std::array::from_fn(|i| 0x33u8.wrapping_add(i as u8));
 
         let entries = vec![
-            // Equal stake tie: vote pk(0xB0, 2) must rank BEFORE pk(0xB0, 1) (vote_pubkey DESC).
+            // Equal stake tie: vote pk(0xB0, 1) must rank BEFORE pk(0xB0, 2) (bls_pubkey ASC).
             VoteAccountStake {
-                vote_pubkey: pk(0xB0, 1),
-                node_pubkey: pk(0x20, 1),
+                vote_pubkey: pk(0xB0, 2),
+                node_pubkey: pk(0x20, 2),
                 stake: 50_000_000_000,
                 bls_pubkey: Some(bls_b),
             },
             VoteAccountStake {
-                vote_pubkey: pk(0xB0, 2),
-                node_pubkey: pk(0x20, 2),
+                vote_pubkey: pk(0xB0, 1),
+                node_pubkey: pk(0x20, 1),
                 stake: 50_000_000_000,
                 bls_pubkey: Some(bls_a),
             },
@@ -2294,8 +2309,8 @@ mod tests {
         assert_eq!(set.bls_stake, 190_000_000_000);
         assert_eq!(set.validators.len(), 3);
         assert_eq!(set.validators[0].vote_pubkey, pk(0xA0, 1));
-        assert_eq!(set.validators[1].vote_pubkey, pk(0xB0, 2));
-        assert_eq!(set.validators[2].vote_pubkey, pk(0xB0, 1));
+        assert_eq!(set.validators[1].vote_pubkey, pk(0xB0, 1));
+        assert_eq!(set.validators[2].vote_pubkey, pk(0xB0, 2));
         assert_ne!(set.epoch_validator_set_root, [0u8; 32]);
 
         // Order independence: shuffled input produces bit-identical root & wire frame.
@@ -2315,6 +2330,56 @@ mod tests {
         let (dec_epoch, dec_vals) = decode_bbls_frame(&frame).unwrap();
         assert_eq!(dec_epoch, 950);
         assert_eq!(dec_vals, set.validators);
+    }
+
+    #[test]
+    fn a_bls_key_or_a_node_that_occurs_twice_has_no_rank() {
+        let entry = |vote: u8, node: u8, stake: u64, key: Option<u8>| VoteAccountStake {
+            vote_pubkey: pk(vote, 1),
+            node_pubkey: pk(node, 1),
+            stake,
+            bls_pubkey: key.map(|key| [key; 48]),
+        };
+        let entries = [
+            entry(0xA1, 1, 90, Some(9)),
+            // Two vote accounts with one BLS key.
+            entry(0xA2, 2, 80, Some(8)),
+            entry(0xA3, 3, 70, Some(8)),
+            // Two with one node.
+            entry(0xA4, 4, 60, Some(4)),
+            entry(0xA5, 4, 50, Some(5)),
+            // The other one of this node has no BLS key, or no stake.
+            entry(0xA6, 6, 40, Some(6)),
+            entry(0xA7, 6, 30, None),
+            entry(0xA8, 6, 0, Some(6)),
+            // The same vote account twice.
+            entry(0xA9, 7, 40, Some(3)),
+            entry(0xA9, 7, 40, Some(3)),
+        ];
+        let set = collect_epoch_bls_validators(950, &entries);
+        let ranked: Vec<_> = set.validators.iter().map(|v| (v.vote_pubkey, v.stake)).collect();
+        assert_eq!(ranked, [(pk(0xA1, 1), 90), (pk(0xA9, 1), 40), (pk(0xA6, 1), 40)]);
+        assert_eq!(set.bls_stake, 170);
+        assert_eq!(set.epoch_validator_set_root, compute_epoch_validator_set_root(950, &set.validators));
+    }
+
+    #[test]
+    fn a_stored_set_of_an_older_version_is_ranked_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::StateDb::open(dir.path(), 16).unwrap();
+        let entry = |vote: u8, key: u8| VoteAccountStake {
+            vote_pubkey: pk(vote, 1),
+            node_pubkey: pk(vote, 2),
+            stake: 50,
+            bls_pubkey: Some([key; 48]),
+        };
+        let set = collect_epoch_bls_validators(950, &[entry(0xB1, 1), entry(0xB2, 2)]);
+        let mut old = set.clone();
+        old.validators.reverse();
+        old.epoch_validator_set_root = compute_epoch_validator_set_root(950, &old.validators);
+        assert_ne!(old.epoch_validator_set_root, set.epoch_validator_set_root);
+        db.put_epoch_bls_set(950, &old).unwrap();
+        assert_eq!(db.get_epoch_bls_set(950).unwrap(), Some(set));
     }
 
     /// Helper encoding a realistic Agave `DeserializableVersionedBank` bincode header prefix.
