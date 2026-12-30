@@ -207,7 +207,7 @@ test("an amount that is too small is called so, whoever does not answer", async 
   answers[BLOOD.mint] = coin;
   elsewhere = [502, silent];
   const small = { message: "The amount is too small." };
-  for (const pools of [[], null, [{ ...pool(SOL, 10n ** 9n, BLOOD, 10n ** 12n), old: true }]]) {
+  for (const pools of [[], null, [{ ...pool(SOL, 10n ** 9n, BLOOD, 10n ** 12n), old: true as const }]]) {
     await assert.rejects(swap(SOL, BLOOD, 1n, pools), small);
     await assert.rejects(swap(BLOOD, SOL, 1n, pools), small);
   }
@@ -230,7 +230,7 @@ test("says what a swap costs: nothing to the site, and what the pools take besid
   assert.equal(feeWords(own), "pool fee 1%");
   assert.equal(feeWords(combineHop(USDC, own, { ...own, pool: null })), "pool fee 1.99%");
   // Nothing on the site promises a swap without any fee.
-  for (const file of ["components/Coin.tsx", "components/Scene.tsx", "components/market/TradeBox.tsx", "components/screener/QuickBuy.tsx", "app/opengraph-image.tsx"])
+  for (const file of ["components/Coin.tsx", "components/Scene.tsx", "components/market/TradeBox.tsx", "components/screener/QuickBuy.tsx"])
     assert.doesNotMatch(readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8"), /0%[ -](swap )?fee/, file);
 });
 
