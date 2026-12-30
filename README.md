@@ -139,7 +139,7 @@ RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
     <td width="50%"><img src="docs/images/coin.jpg" alt="The page of a coin with chart, trades, holders and swap"></td>
   </tr>
   <tr>
-    <td colspan="2"><img src="docs/images/map.jpg" alt="The bubble map of a coin: a bubble for every holder, and in one colour those who bought it together or sent it to each other. Beside it every group, with what it bought and what it still holds"></td>
+    <td colspan="2"><img src="docs/images/map.jpg" alt="The bubble map of a coin: a bubble for every holder, and in one colour those who bought it together or sent it to each other. Beside it every group, with what it bought or sent together and what it still holds"></td>
   </tr>
   <tr>
     <td><a href="https://bloodclient.app/clients"><img src="docs/images/clients.jpg" alt="What Solana's nodes run: a blood tube for every client, as full as it has nodes"></a></td>

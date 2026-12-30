@@ -142,7 +142,7 @@ The list has a tab with the coins you gave a star. They stay in your browser. It
 
 ## Who belongs together
 
-![The bubble map of a coin. Every holder is a bubble: the ring is the most it ever had, what fills it is what it has now. Nine groups are outlined, and beside the map stands why each of them belongs together, what it bought and what it still holds](images/map.jpg)
+![The bubble map of a coin. Every holder is a bubble: the ring is the most it ever had, what fills it is what it has now. Five groups are outlined, and beside the map stands what each of them bought or sent together and what it still holds](images/map.jpg)
 
 [`lib/forensics/judge.ts`](../web/src/lib/forensics/judge.ts) decides which wallets belong together, and how sure that is:
 

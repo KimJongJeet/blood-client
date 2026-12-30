@@ -174,13 +174,15 @@ The second and the third rule only count while every place is taken. The last on
 
 ## Finding the leader
 
-No block says who made it. Whose turn it is follows from the stakes, and those are in the accounts, which the node does not have. The state server beside it does ([`state/`](../state)): it draws the list of leaders from the stakes in a validator's snapshot and hands the node the turns ahead ([`schedule.blood`](../node/schedule.blood)). As soon as real blocks have shown that the list is right, the node drops whatever another key has signed.
+No block says who made it. Whose turn it is follows from the stakes, and those are in the accounts, which the node does not have. The state server beside it does ([`state/`](../state)): it draws the list of leaders from the stakes that the network froze for the epoch and hands the node the turns ahead, again and again ([`schedule.blood`](../node/schedule.blood)). The leader on the list counts, and whatever another key has signed is thrown away. After a start the node waits up to 15 seconds for the first list.
 
-Until it has the list, after a start or alone on a PC, it finds the leader without. The leader signed the shreds, so the node looks for the key that fits:
+For a turn that the list does not cover, or alone on a PC, the node finds the leader without it. The leader signed the shreds, so the node looks for the key that fits:
 
-1. It asks for the first three shreds of the slot, each from another helper. Three helpers have to show the same root with the same signature. One alone could have made it up.
+1. It asks for the first three shreds of the slot, each from another helper. Three helpers have to show the same root with the same signature. One alone could have made it up. What Turbine brings does not count here, because anybody can send it.
 2. It tries the keys of the roster on that signature. Only nodes with a turbine socket are tried, and those that led most often come first.
 3. The key that fits holds for all four slots of the turn. If none does, the turn is given up.
+
+A list that is wrong must not stop the node either. If three helpers agree on another signature in three turns in a row, and nothing that fits the list came in between, they count for more until it fits again.
 
 Without the list, a leader that is not in the roster yet costs its four slots and the block behind them, whose parent is missing then. That happens in the first half minute after a start.
 
@@ -362,7 +364,7 @@ Times are milliseconds since 1970. What `/live` has:
 | `blocks` | The last 32 that passed, oldest first: `[slot, block id, [node id, key, client number] of the leader, shreds, transactions, signatures, made at, ms until it was checked, parent slot]` |
 | `block` | One checked block from inside. It stays for at least two and a half seconds, a refused one for a minute |
 | `courier` | Leaders `called`, lines `opened`, `strangers` with another key, `silent` ones, transactions `taken`, `read` in a block, `over` |
-| `prophet` | The list of leaders: its `epoch`, the `turns` it reaches ahead, `strict` once it is proven, `hits`, the slots it named the leader of, and `misses`, those of them that another key had signed |
+| `prophet` | The list of leaders: its `epoch`, the `turns` it reaches ahead, `strict` if it follows from the stakes that the network froze, `overruled` while our helpers count for more, `hits`, the slots it named the leader of, and `strict_rejects` and `misses`, the shreds of another key that were thrown away while it was strict and while it was not |
 | `tvuShreds`, `codingShreds`, `fecRecovered` | Shreds that Turbine brought, coding shreds, and data shreds worked out from them |
 | `verifyWorkers`, `verifyParallel`, `verifyMidSlotHits` | Threads for signatures, signatures they checked, and how many of those were done before the block was whole |
 | `bankHash` | The bank hash in the footer of the last block. Not checked |
