@@ -38,18 +38,18 @@ A change must not break these:
 
 - **Everything off the network is hostile.** Reads are bounded, and so is every table. A map whose keys come from strangers is a `std.SecureMap` with a secret key.
 - **No peer decides how much memory we take.** Check a count against the bytes that are really there before you use it.
-- **Be polite.** At most 40 pings a second over the whole network, and one a minute to any one node. 20 pulls a second for the first 30 seconds, 5 after that. At most 480 questions for shreds on the road, and no node gets more than one every 50 ms.
+- **Be polite.** At most 40 pings a second over the whole network, and one a minute to any one node. 20 pulls a second for the first 30 seconds, 5 after that. At most 1,024 questions for shreds on the road, and no node gets a second one within 50 ms before it has answered the first.
 - **The identity key never touches the disk.** It is made at start and is gone when the node stops.
 - **No IP address leaves through the feed.**
 - **Nothing is sent to a private address** or to a port below 1024, whatever a record says.
 - **Never ask an RPC.** Not for a shortcut and not as a fallback.
 - **Decisions touch no socket and no clock.** Only `main.blood`, `hello.blood` and `web.blood` do. The rest gets bytes and the time as arguments, which is what makes it testable.
-- **Say only what was checked.** A block that passed has good hashes, good signatures and a parent that fits. Whether it was that leader's turn, and whether a transaction went through, takes replay.
+- **Say only what was checked.** A block that passed has good hashes, good signatures and a parent that fits. Whose turn it was it knows from the list of leaders only, and the stakes behind that list are a validator's word. Whether a transaction went through takes replay.
 
 ## What is welcome now
 
-- **Replay.** Load the accounts from a snapshot, run every transaction, compare the bank hash. It brings the leader schedule, balances and prices, and tells which transactions failed. This is the largest piece, and most of what is missing waits for it.
-- **Turbine.** With a public UDP port and an address for shreds in our contact record, other nodes send us shreds without being asked. That saves most of the questions.
+- **Replay of everything.** The engine in [`svm/`](svm) runs the trades of coins, on accounts from a snapshot. All other transactions are missing, votes included, and with them a bank hash of our own that matches the chain's. It would make every account exact at the newest block, and tell at once which transactions failed. This is the largest piece, and most of what is missing waits for it.
+- **Alpenglow's certificates.** [`votor.blood`](node/votor.blood) can check one, and it knows the stakes and the keys of the validators. Nothing brings it the certificates of the live network yet.
 - **Other platforms.** So far the node is built and run on Linux on x86-64. Blood itself also supports Linux on arm64 and macOS on Apple silicon.
 
 These are large, so open an issue first and say which part you want to start with. A security problem does not belong in an issue: [SECURITY.md](SECURITY.md) says where to send it.

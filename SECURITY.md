@@ -21,7 +21,7 @@ The newest commit on `main`, and the program that is on mainnet now.
 
 Problems in Blood itself belong to [anomalyco/blood](https://github.com/anomalyco/blood). Problems in Solana, its token programs, pump.fun, a wallet or an RPC belong to those projects.
 
-Some things are known already. The node does not check whose turn it was to lead, the validators' certificate or the bank hash, so helpers that lie together can show it a block they made themselves. The [docs](https://bloodclient.app/docs/limits#open) list this and the other open ends. For the swap program they are below.
+Some things are known already. The node checks neither the validators' certificate nor the bank hash. Whose turn it was to lead it knows from a list that our state server draws from the stakes in a validator's snapshot. Until it has that list, in the first moments after a start or without a state server, three helpers that lie together can show it a block they made themselves. The [docs](https://bloodclient.app/docs/limits#open) list this and the other open ends. For the swap program they are below.
 
 ## Before you use the swap program
 

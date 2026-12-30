@@ -44,9 +44,9 @@ The node takes the newest snapshot slot that at least eight nodes hold. That num
 
 Solana has run on Alpenglow since 21 October 2026. A slot takes about 218 ms, so there are 4.6 blocks a second, and a leader has four in a row. A block is a header, the entries, and a footer with the time it was made. There is one tick, at the very end.
 
-No block says who made it. What you have is a signature over the Merkle root of a set of 32 shreds, and a signature does not say whose it is. The leader schedule would tell, but it follows from the stakes, and those you only have after replay.
+No block says who made it. What you have is a signature over the Merkle root of a set of 32 shreds, and a signature does not say whose it is. The leader schedule would tell, but it follows from the stakes, and those are in the accounts. Whoever holds a snapshot can work it out. Our state server does that and hands the list to the node.
 
-So the node tries the keys it knows from gossip until one fits, those that led most often first. It does that once for every turn of four slots. Before it starts, three nodes have to show the same first set with the same signature.
+Without the list, the node tries the keys it knows from gossip until one fits, those that led most often first. It does that once for every turn of four slots. Before it starts, three nodes have to show the same first set with the same signature.
 
 This tells you who signed a block. It does not tell you whether it was their turn. A leader that is not in the table yet costs its four slots, and the block behind them, because the parent of that one is missing. This happens in the first half minute after a start.
 
@@ -60,13 +60,13 @@ A shred has 1,203 bytes. The question for one has 160, and the answer 1,207: the
 
 We sent them in bursts, and then at a set rate. Both fetched more than the line carried. The rest got lost, was asked for again, and made it worse.
 
-Now at most 480 questions are on the road. Their answers are 600 KB, a tenth of a second on a line of 5 MB/s. The next question leaves when an answer is in or overdue, and the oldest block comes first. A shred that did not come is asked for again at two nodes.
+Now at most 1,024 questions are on the road. Their answers are 1.2 MB, a quarter of a second on a line of 5 MB/s. The next question leaves when an answer is in or overdue, and the oldest block comes first. A shred that did not come is asked for again at two nodes.
 
 The nonce says whom we asked and when: a tag for the helper in the upper 16 bits, the time in steps of 65 µs in the lower 16. So every answer shows by itself how long it took. It counts as overdue after the round trip and a grace on top, which follows how late answers have been lately, but is never under 20 ms or over 500 ms.
 
 ### Who has to go
 
-Up to 400 of the 600 nearest nodes help us. None of them gets more than one question every 50 ms, and on average it is seven a second. Of two drawn at random, the one that answers more often gets the question. One time in eight the first one gets it anyway, so that nobody is forgotten.
+Up to 400 of the 600 nearest nodes help us. None of them gets a second question within 50 ms before it has answered the first. Of two drawn at random, the one that answers more often gets the question. One time in eight the first one gets it anyway, so that nobody is forgotten.
 
 A helper has to go when it is too far away, when it has served for ten minutes, or when it answers less than half as often as the others.
 

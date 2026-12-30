@@ -2,6 +2,8 @@
 
 A constant-product market maker for Solana, written in Blood. The source is in [`amm/`](../amm): 693 lines, and another hundred that test the formulas. It runs on mainnet at [`PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm`](https://explorer.solana.com/address/PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm).
 
+The numbers on this page are those of version 1, the one on mainnet. The code here is version 2, which is not there yet: [On mainnet](#on-mainnet) says how to get to version 1.
+
 Anybody can open a pool for two tokens, fill it and swap in it. Whoever opens it chooses the fee. Three quarters of every fee stay in the pool, one quarter goes to a fixed wallet that is written in the program.
 
 No instruction can pause a pool, change its fee or close it. The program as a whole can still be changed by its deploy key, and nobody outside has audited it. Read [SECURITY.md](../SECURITY.md) before you put money in.
@@ -255,9 +257,9 @@ npm run amm test
 | `npm run amm check`, `lint` | Blood's own tools on the source |
 | `npm run amm types` | TypeScript on the tests |
 | `npm run amm figures` | Builds the program, measures it and writes `amm.json` |
-| `npm run amm verify` | Builds the program and compares it with the one on mainnet. Needs a mainnet RPC in `RPC_URL` |
-| `npm run amm chain` | Starts a local chain with the features mainnet has, puts your build on it and goes through all five instructions. Needs `RPC_URL` too |
-| `npm run amm serve` | The same chain with three pools on it, on port 18899, until you stop it. The site reads it with `RPC_URL=http://127.0.0.1:18899` in `web/.env.local` |
+| `npm run amm verify` | Builds the program and compares it with the one on mainnet. Asks our own RPC, or the one in `RPC_URL` |
+| `npm run amm chain` | Starts a local chain with the features mainnet has, puts your build on it and goes through all five instructions |
+| `npm run amm serve` | The same chain with three pools on it, on port 18899, until you stop it. The site reads it with `BLOOD_RPC_URL=http://127.0.0.1:18899` in `web/.env.local` |
 
 [`amm.sh`](../amm/amm.sh) copies the source to `~/.cache/blood-client` and works there. `BLOOD_CLIENT_WORK` names another folder.
 
@@ -280,7 +282,7 @@ To verify the deployed mainnet v1 binary byte-for-byte (built with Blood 0.0.23,
 
 ```sh
 git checkout 3085332
-RPC_URL=https://your-mainnet-rpc npm run amm verify
+RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
 ```
 
 It ends with `Mainnet holds exactly this program.` if every byte is the same.
