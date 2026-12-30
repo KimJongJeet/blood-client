@@ -17,13 +17,16 @@ const HOME = pathToFileURL(SRC).href;
 const DNS = `export const lookup = async (name) => [{ address: name.startsWith("inside.") ? "10.0.0.7" : "1.1.1.1", family: 4 }];`;
 /** What the server does after its answer is done here at once. */
 const NEXT = "export const after = (work) => void Promise.resolve().then(work);";
-const VIRTUAL = new Map([["virtual:server-only", "export {};"], ["virtual:dns", DNS], ["virtual:next", NEXT]]);
+/** Nobody has opened a page here, so its address says nothing. */
+const ADDRESS = "export const useSearchParams = () => new URLSearchParams();";
+const VIRTUAL = new Map([["virtual:server-only", "export {};"], ["virtual:dns", DNS], ["virtual:next", NEXT], ["virtual:address", ADDRESS]]);
 
 registerHooks({
   resolve(specifier, context, next) {
     const parent = context.parentURL ?? "";
     if (specifier === "server-only") return { shortCircuit: true, url: "virtual:server-only" };
     if (specifier === "next/server" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:next" };
+    if (specifier === "next/navigation" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:address" };
     if (specifier === "node:dns/promises" && parent.startsWith(HOME)) return { shortCircuit: true, url: "virtual:dns" };
     const path = specifier.startsWith("@/") ? resolve(SRC, specifier.slice(2)) : specifier.startsWith(".") && parent.startsWith(HOME) ? resolve(dirname(fileURLToPath(parent)), specifier) : null;
     const file = path && [path, `${path}.ts`].find((one) => one.endsWith(".ts") && existsSync(one));

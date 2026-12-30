@@ -281,6 +281,8 @@ export function MayhemMark({
   );
 }
 
+/** Raydium's own logo, as its token carries it (img-v1.raydium.io), in a file of ours. LaunchLab is Raydium's launchpad and has the same one. */
+const RAYDIUM = "/tokens/raydium.png";
 function RaydiumMark({
   size,
   className,
@@ -290,87 +292,16 @@ function RaydiumMark({
   className: string;
   label?: string;
 }): React.JSX.Element {
-  const gradId = useSvgId("ray-grad");
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={svgClass(className)}
-      {...a11yProps(label)}
-    >
-      <defs>
-        <linearGradient id={gradId} x1="3" y1="21" x2="21" y2="3" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#6C5CE7" />
-          <stop offset="100%" stopColor="#38BDF8" />
-        </linearGradient>
-      </defs>
-      <path
-        d="M20.8 10.6V17.1L12 22.2L3.2 17.1V6.9L12 1.8L20.8 6.9V8.2"
-        stroke={`url(#${gradId})`}
-        strokeWidth="1.9"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M8.1 16.6V7.5H13.1C14.9 7.5 16.1 8.5 16.1 10.1C16.1 11.4 15.3 12.4 14 12.7L16.4 16.6H14.1L11.9 13H10.1V16.6H8.1ZM10.1 11.3H12.8C13.6 11.3 14.1 10.9 14.1 10.1C14.1 9.4 13.6 9 12.8 9H10.1V11.3Z"
-        fill={`url(#${gradId})`}
-      />
-    </svg>
-  );
+  return <img src={RAYDIUM} alt={label ?? ""} width={size} height={size} draggable={false} className={svgClass(className)} />;
 }
 
-function LaunchLabMark({
-  size,
-  className,
-  label,
-}: {
-  size: number;
-  className: string;
-  label?: string;
-}): React.JSX.Element {
-  const gradId = useSvgId("ll-grad");
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={svgClass(className)}
-      {...a11yProps(label)}
-    >
-      <defs>
-        <linearGradient id={gradId} x1="3" y1="21" x2="21" y2="3" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#8B5CF6" />
-          <stop offset="100%" stopColor="#22D3EE" />
-        </linearGradient>
-      </defs>
-      <path
-        d="M12 2L20.6 7V17L12 22L3.4 17V7Z"
-        stroke={`url(#${gradId})`}
-        strokeWidth="1.85"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M7.4 12.9L12 7.2L16.6 12.9H13.9L12 10.4L10.1 12.9H7.4Z"
-        fill={`url(#${gradId})`}
-      />
-      <path d="M9 16.6L12 13.1L15 16.6H9Z" fill={`url(#${gradId})`} />
-    </svg>
-  );
-}
-
+/** Meteora's own logo, as its token carries it (assets.meteora.ag/met-token.svg), without the dark disc behind it. */
 function MeteoraMark({
   size,
-  isDbc,
   className,
   label,
 }: {
   size: number;
-  isDbc: boolean;
   className: string;
   label?: string;
 }): React.JSX.Element {
@@ -379,38 +310,23 @@ function MeteoraMark({
     <svg
       width={size}
       height={size}
-      viewBox="0 0 24 24"
+      viewBox="22 22 112 112"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       className={svgClass(className)}
       {...a11yProps(label)}
     >
       <defs>
-        <linearGradient id={gradId} x1="3" y1="21" x2="21" y2="3" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#EF4444" />
-          <stop offset="100%" stopColor="#FF7A45" />
+        <linearGradient id={gradId} x1="142.32" y1="24.1287" x2="49.5315" y2="131.417" gradientUnits="userSpaceOnUse">
+          <stop stopColor="#F5BD00" />
+          <stop offset="0.364891" stopColor="#F54B00" />
+          <stop offset="1" stopColor="#6E45FF" />
         </linearGradient>
       </defs>
       <path
-        d="M5.2 10.6C7.8 6.6 12.6 4.1 19.2 3.4"
-        stroke={`url(#${gradId})`}
-        strokeWidth="2.6"
-        strokeLinecap="round"
+        d="M114.349 48.6615C116.169 46.8413 118.988 46.9483 120.154 48.8754C121.415 50.9456 122.368 53.1828 123.046 55.5267C123.427 56.8593 122.986 58.4183 121.88 59.5248L86.2217 95.182C84.0682 97.3355 81.3914 98.8233 78.5479 99.4301L75.585 100.06C72.7533 100.679 70.0527 102.166 67.9111 104.308L40.5342 131.685C39.3682 127.188 38.8565 124.154 42.5088 120.501L114.349 48.6615ZM122.074 64.0199C123.264 62.8301 125.096 63.5198 124.978 65.0902C124.24 74.7036 119.659 84.8287 111.497 92.9906C105.274 99.8081 87.7124 110.231 75.1602 117.215C72.5904 118.642 70.4967 115.596 72.6025 113.491L122.062 64.0316L122.074 64.0199ZM105.664 34.2396C106.794 33.1093 108.46 32.8714 109.603 33.6566C111.982 35.2747 114.206 37.6189 115.349 40.4506C115.777 41.5451 115.409 42.8896 114.469 43.8295L76.0625 82.2357C73.909 84.3892 71.2313 85.876 68.3877 86.4828L65.4258 87.1136C62.5941 87.7323 59.8926 89.2201 57.751 91.3617L34.0625 115.05C32.8965 110.553 33.4558 106.448 37.1084 102.795L105.664 34.2396ZM89.3896 27.4144C91.5313 25.2729 94.6007 24.4402 97.123 25.392C98.7054 25.9988 100.228 26.7363 101.668 27.6049C103.572 28.7471 103.667 31.5311 101.882 33.3158L66.7598 68.4379C64.749 70.4486 62.0121 71.5198 59.3945 71.3295C56.6464 71.1273 53.7556 72.2577 51.626 74.3871L32.3867 93.6263C31.2207 89.1289 32.7321 84.072 36.3848 80.4193L89.3896 27.4144ZM83.7588 24.0004C85.448 23.9768 86.1021 25.9869 84.8174 27.2719L47.4697 64.6195L41.5928 70.4974L41.5566 70.5326C40.3193 71.7699 38.4869 70.6518 39.1768 69.0814L44.9355 55.9935C45.2568 55.1964 45.6142 54.3877 46.0068 53.5668L46.042 53.4828C49.3614 46.4513 54.7038 38.9919 59.7246 33.9711C67.7795 25.9162 75.0138 24.0837 83.7588 24.0004Z"
+        fill={`url(#${gradId})`}
       />
-      <path
-        d="M13.2 18.8C16.8 16.2 19.4 12.4 20.6 7.4"
-        stroke={`url(#${gradId})`}
-        strokeWidth="2.6"
-        strokeLinecap="round"
-      />
-      <path
-        d="M10.4 13.6L16.4 7.6"
-        stroke={`url(#${gradId})`}
-        strokeWidth="2.3"
-        strokeLinecap="round"
-      />
-      <circle cx="7.2" cy="16.8" r="3.6" fill={`url(#${gradId})`} />
-      {isDbc && <circle cx="7.2" cy="16.8" r="1.35" fill="#FBBF24" />}
     </svg>
   );
 }
@@ -640,13 +556,11 @@ export function VenueMark({
     case "pumpswap":
       return <PumpPillMark size={size} graduated className={className} label={label} />;
     case "raydium":
-      return <RaydiumMark size={size} className={className} label={label} />;
     case "launchlab":
-      return <LaunchLabMark size={size} className={className} label={label} />;
+      return <RaydiumMark size={size} className={className} label={label} />;
     case "meteora":
-      return <MeteoraMark size={size} isDbc={false} className={className} label={label} />;
     case "dbc":
-      return <MeteoraMark size={size} isDbc className={className} label={label} />;
+      return <MeteoraMark size={size} className={className} label={label} />;
     case "bonk":
       return <BonkMark size={size} className={className} label={label} />;
     case "bags":

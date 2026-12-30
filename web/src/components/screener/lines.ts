@@ -1,5 +1,5 @@
 import { plain, short } from "@/lib/format";
-import type { Launch } from "@/lib/launch";
+import { type Launch, PADS } from "@/lib/launch";
 import type { Frame, Market } from "@/lib/market";
 import { type Bounds, orderOf, type Sort, type Tab, type View } from "./view";
 
@@ -16,7 +16,7 @@ export type Line = {
   /** Made in pump.fun's mayhem mode, and a name like the one of a bigger coin. */
   mayhem: boolean;
   copies: boolean;
-  /** Out of the blocks, by our node: the last two of these only for coins it saw being made. */
+  /** Out of the blocks: the last two of these only for the coins of the launchpads that our servers follow. */
   made: number | null;
   named: number | null;
   /** The transactions of the last two minutes, three seconds each, as a text. */
@@ -101,10 +101,18 @@ const beatsOf = (bars: number[]) => {
   return first < 0 ? "" : bars.slice(first).join();
 };
 
-/** A coin our node saw being made. */
-export function ourLine([, made, , mint, , pair, name, symbol, named, bars]: Launch, market: Market | undefined, frame: Frame, known: ReadonlyMap<string, Launch>): Line {
-  const against = pair && pair !== "SOL" ? (PAIRS[pair] ?? known.get(pair)?.[7] ?? `${pair.slice(0, 4)}…`) : null;
-  return { mint, name, symbol, against, made, named, beats: beatsOf(bars), ...figures(market, frame), launchpad: market?.launchpad ?? "pump.fun" };
+const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+/** What a coin trades against. Our node tells its address, and the price engine its symbol, or the beginning of an address. */
+function pairOf(pair: string | null, known: ReadonlyMap<string, Launch>): string | null {
+  if (!pair || pair === "SOL") return null;
+  // Whoever made that coin chose its symbol, so it may be of any length.
+  if (!ADDRESS.test(pair)) return pair.length > 12 ? `${pair.slice(0, 12)}…` : pair.replace(/\.{3}$/, "…");
+  return PAIRS[pair] ?? known.get(pair)?.[7] ?? `${pair.slice(0, 4)}…`;
+}
+
+/** A coin of a launchpad that our servers follow. */
+export function ourLine([, made, , mint, , pair, name, symbol, named, bars, , pad = 0]: Launch, market: Market | undefined, frame: Frame, known: ReadonlyMap<string, Launch>): Line {
+  return { mint, name, symbol, against: pairOf(pair, known), made: made || null, named, beats: beatsOf(bars), ...figures(market, frame), launchpad: market?.launchpad ?? PADS[pad] ?? null };
 }
 
 /** Any other coin of Solana. */

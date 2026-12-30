@@ -1028,7 +1028,7 @@ function useToken(mint: string, market: Market | null): Token | null | undefined
       clearTimeout(timer);
     };
   }, [mint, known]);
-  if (market?.newer === undefined) return token;
+  if (market?.newer === undefined || market.decimals === null) return token;
   return {
     mint,
     symbol: market.symbol,

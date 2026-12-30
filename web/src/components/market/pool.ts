@@ -8,6 +8,8 @@ import { ourPools } from "@/lib/ours";
 export type Place = { pool: string; curve: boolean; dex: string; symbol: string };
 
 const NAMES: Record<string, string> = { "swap.pump.fun": "PumpSwap" };
+/** The names that our engine gives to the curves of the launchpads. */
+const CURVE = /curve|\bdbc\b|launchlab/i;
 
 /** Primary pool resolved strictly from our own Blood Node (`/api/market/pools/[mint]`). */
 export function usePlace(mint: string): Place | null {
@@ -22,7 +24,7 @@ export function usePlace(mint: string): Place | null {
         if (!first?.address || gone) return;
         found = true;
         const dex = NAMES[first.dex] ?? first.dex;
-        const curve = /curve/i.test(dex);
+        const curve = CURVE.test(dex);
         if (!gone) setPlace({ pool: first.address, curve, dex, symbol: first.against || "SOL" });
       } catch {
         // Retry on the next interval.

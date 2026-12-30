@@ -197,6 +197,14 @@ export function resolveVenueMeta(
   return buildMeta(matched, isBonded);
 }
 
+/** The page of a coin at the launchpad that it comes from. Meteora has none for a coin on its curve, only for the pool behind it. */
+export function launchpadPage(mint: string, launchpad: string | null | undefined, pool: string | null | undefined): string | null {
+  const from = matchProtocol(launchpad ?? "");
+  if (from === "pump" || from === "pumpswap") return `https://pump.fun/coin/${mint}`;
+  if (from === "launchlab") return `https://raydium.io/launchpad/token/?mint=${mint}`;
+  return from === "dbc" && pool ? `https://app.meteora.ag/dammv2/${pool}` : null;
+}
+
 /** Returns the Tailwind ring utility class for a token avatar matching its venue and graduation state. */
 export function avatarRingClass(meta: VenueMeta): string {
   if (meta.id === "pumpswap" || (meta.graduated && meta.id !== "solana")) {

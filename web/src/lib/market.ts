@@ -21,7 +21,8 @@ export type Market = {
   mint: string;
   name: string;
   symbol: string;
-  decimals: number;
+  /** Null if only its mint can say it. */
+  decimals: number | null;
   /** In dollars. */
   price: number | null;
   cap: number | null;

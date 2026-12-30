@@ -226,6 +226,12 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
       const fallbackName = fallbackLabel(mint);
       const ourName = market.name !== fallbackName ? text(market.name, 40) : "";
       const ourSymbol = market.symbol !== fallbackName ? text(market.symbol, 14) : "";
+      const decimals = prior?.decimals ?? das?.token.decimals ?? onChain?.decimals ?? market.decimals;
+      if (decimals === null) {
+        // Without its digits an amount of it means nothing, so nobody can say anything about it right now.
+        if (!unread.includes(mint)) unread.push(mint);
+        continue;
+      }
       const dasName = das && das.token.name !== fallbackName ? das.token.name : "";
       const dasSymbol = das && das.token.symbol !== fallbackName ? das.token.symbol : "";
       learn({
@@ -233,7 +239,7 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
         symbol: ourSymbol || dasSymbol || text(about?.symbol, 14) || prior?.symbol || onChain?.symbol || fallbackName,
         name: ourName || dasName || text(about?.name, 40) || prior?.name || onChain?.name || ourSymbol || dasSymbol || fallbackName,
         image: pictureOf(mint),
-        decimals: prior?.decimals ?? das?.token.decimals ?? onChain?.decimals ?? market.decimals,
+        decimals,
         newer: prior?.newer ?? das?.token.newer ?? onChain?.newer ?? false,
         price: market.price,
       });

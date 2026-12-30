@@ -218,12 +218,14 @@ async function resolveTargetToken(line: Line): Promise<Token> {
   }
   const found = await findToken(line.mint).catch(() => null);
   if (found) return found;
+  // A coin of pump.fun has six digits. How many any other one has nobody can say now, and so not what an amount of it is.
+  if (line.launchpad !== "pump.fun") throw new Error("This coin cannot be read right now. Try again.");
   return {
     mint: line.mint,
     symbol: line.symbol || line.mint.slice(0, 4),
     name: line.name || line.symbol || line.mint.slice(0, 6),
     image: pictureOf(line.mint),
-    decimals: line.decimals ?? 6,
+    decimals: 6,
     newer: line.newer ?? true,
     price: line.price,
   };

@@ -3,7 +3,8 @@
 import { joinLaunches, type LaunchPage, type Launches } from "./launch";
 import { polled } from "./polled";
 
-// New coins on pump.fun, as our node read them out of the blocks (`node/coins.blood`). `/api/coins` thins its page out.
+// New coins: those of pump.fun as our node read them out of the blocks (`node/coins.blood`), and those of the other launchpads
+// as our price engine follows them (`svm/launchpads.blood`). `/api/coins` puts them together and thins the page out.
 
 /** Every second the newest coins, and every other time all of them. Everybody gets the same answers, out of the CDN. */
 const [EVERY, ALL_EVERY] = [1_000, 1_500];

@@ -24,13 +24,13 @@ import {
 } from "@phosphor-icons/react";
 import Link from "next/link";
 import { elsewhere } from "@/lib/block";
-import { buyAt } from "@/lib/coin";
 import { plain, short } from "@/lib/format";
 import type { Market } from "@/lib/market";
 import { age, amount, dollars, percent } from "@/lib/money";
 import type { SafetyReport } from "@/lib/more";
 import type { Pools } from "@/lib/more-read";
 import type { Token } from "@/lib/token";
+import { launchpadPage } from "@/lib/venue-meta";
 import {
   AvatarCornerBadge,
   avatarRingClass,
@@ -47,8 +47,6 @@ import type { Place } from "./pool";
 
 const ICON_BTN =
   "grid size-6 shrink-0 place-items-center rounded-[6px] text-white/55 transition-colors hover:bg-[#2b070c] hover:text-white focus-visible:-outline-offset-2";
-
-export const fromPump = (market: Market | null) => /pump/i.test(market?.launchpad ?? "");
 
 function formatTax(pct: number): string {
   if (pct < 0.01) return "<0.01%";
@@ -94,7 +92,7 @@ export function Head({
   const x = safe(market?.links.x);
   const telegram = safe(market?.links.telegram);
   const discord = safe(market?.links.discord);
-  const isPump = fromPump(market);
+  const home = launchpadPage(mint, market?.launchpad, market?.pool);
 
   const venueMeta = resolveVenueMeta(place?.dex, market?.launchpad, market?.bonded);
   const showNonSolQuote = Boolean(place?.symbol && place.symbol !== "SOL");
@@ -318,9 +316,9 @@ export function Head({
                 {x && <SocialLink href={x} icon={XLogo} label="X" />}
                 {telegram && <SocialLink href={telegram} icon={TelegramLogo} label="Telegram" />}
                 {discord && <SocialLink href={discord} icon={DiscordLogo} label="Discord" />}
-                {isPump && (
+                {home && (
                   <a
-                    href={buyAt(mint)}
+                    href={home}
                     target="_blank"
                     rel="noreferrer nofollow"
                     aria-label={venueTitle}

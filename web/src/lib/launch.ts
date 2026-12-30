@@ -2,9 +2,11 @@
 
 /** A coin: the slot of its block, when that one was made and how many milliseconds later we had read it, the coin's address,
  *  who made it, what it trades against as far as the transaction says, its name and symbol, how many transactions named it
- *  since, how many of them came in each of the last bars of three seconds, for two minutes at most, and how many wallets
- *  signed them. */
-export type Launch = [slot: number, made: number, late: number, mint: string, maker: string, pair: string | null, name: string, symbol: string, named: number, bars: number[], signers?: number];
+ *  since, how many of them came in each of the last bars of three seconds, for two minutes at most, how many wallets signed
+ *  them, and its launchpad, by its place in `PADS`. One that is older than our price engine has the slot and the time 0. */
+export type Launch = [slot: number, made: number, late: number, mint: string, maker: string, pair: string | null, name: string, symbol: string, named: number, bars: number[], signers?: number, pad?: number];
+/** The launchpads whose coins we follow, in the order of the price engine's numbers for them. */
+export const PADS = ["pump.fun", "Meteora DBC", "Raydium LaunchLab"] as const;
 /** The node counts so many wallets for one coin. This number stands for itself and for every higher one. */
 export const SIGNERS_MOST = 5_000;
 /** `busiest` are older than the `newest`. `minute` counts the coins of the last sixty seconds, `late` is the usual delay. */
@@ -29,7 +31,7 @@ export function idle(coin: Launch, from: number, to: number): Launch {
   return coin.with(9, first < 0 ? [] : bars.slice(first)) as Launch;
 }
 
-/** A browser keeps so many. */
+/** A browser keeps so many, or as many as the last page with all of the coins had, if those are more. */
 const KEPT = 600;
 
 /** One more page, laid over what is there. Without `all` it tells of the newest coins and says nothing about the others. The
@@ -37,16 +39,20 @@ const KEPT = 600;
 export function joinLaunches(had: Launches | null, page: LaunchPage, all: boolean, got: number): Launches {
   const mine = new Map(had?.coins.map((coin) => [coin[3], coin]));
   const told = new Map([...page.newest, ...page.busiest].map((coin) => [coin[3], coin[8] < (mine.get(coin[3])?.[8] ?? 0) ? mine.get(coin[3])! : coin]));
-  const [newest, oldest] = [page.newest[0]?.[0] ?? Infinity, page.newest.at(-1)?.[0] ?? Infinity];
+  // Our node tells of the coins of pump.fun, and the price engine of the others. Either may be a moment behind the other.
+  const newest = (pad: boolean) => page.newest.find((coin) => !!coin[11] === pad)?.[0];
+  const [ofPump, ofOthers, oldest] = [newest(false), newest(true), page.newest.at(-1)?.[0] ?? Infinity];
   const rest = (had?.coins ?? []).flatMap((coin) => {
     if (told.has(coin[3])) return [];
-    if (coin[0] > newest) return [coin];
+    const last = coin[11] ? ofOthers : ofPump;
+    if (last !== undefined && coin[0] > last) return [coin];
     // What is as new as the page's own list and not on it was in a block that the network went on without.
-    if (coin[0] >= oldest) return [];
+    if (last !== undefined && coin[0] >= oldest) return [];
     // What fell off the page of all coins is not among the busy ones any more.
     return [all ? idle(coin, had!.told, page.at) : coin];
   });
-  const coins = [...told.values(), ...rest].sort((a, b) => b[0] - a[0]).slice(0, KEPT);
+  // The ones that are cut off are no longer on any page, so it has to be a page with all of the coins.
+  const coins = [...told.values(), ...(all ? rest.slice(0, Math.max(KEPT - told.size, 0)) : rest)].sort((a, b) => b[0] - a[0]);
   return {
     ...(had && had.at > page.at ? had : { at: page.at, minute: page.minute, late: page.late, got }),
     told: all || !had ? page.at : had.told,

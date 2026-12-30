@@ -26,6 +26,8 @@ type SearchSource = "blood-svm";
 
 interface SearchCandidate {
   token: Token;
+  /** Whether it is known how many digits it has. */
+  counted: boolean;
   exactSymbol: boolean;
   prefixSymbol: boolean;
   isCore: boolean;
@@ -50,7 +52,7 @@ function tokenFromOurs(one: Ours): Token {
     symbol: plain(market.symbol, 14) || "?",
     name: market.mint === SOL_MINT ? "Solana" : plain(market.name, 40) || "?",
     image: pictureOf(market.mint),
-    decimals: market.decimals,
+    decimals: market.decimals ?? 0,
     newer: market.newer ?? false,
     price: market.price,
   });
@@ -191,6 +193,7 @@ export async function GET(request: Request): Promise<Response> {
     });
     byMint.set(core.mint, {
       token,
+      counted: true,
       exactSymbol: isExactSymbolMatch(core.symbol, needle, needleBare) || isExactSymbolMatch(token.symbol, needle, needleBare),
       prefixSymbol: isPrefixSymbolMatch(core.symbol, needle, needleBare) || isPrefixSymbolMatch(token.symbol, needle, needleBare),
       isCore: true,
@@ -228,6 +231,7 @@ export async function GET(request: Request): Promise<Response> {
             newer: coreMeta.token.newer,
           })
         : mapped,
+      counted: coreMeta !== undefined || one.market.decimals !== null,
       exactSymbol: isExactSymbolMatch(mapped.symbol, needle, needleBare),
       prefixSymbol: isPrefixSymbolMatch(mapped.symbol, needle, needleBare),
       isCore: coreMeta !== undefined,
@@ -249,7 +253,16 @@ export async function GET(request: Request): Promise<Response> {
   });
 
   if (ranked.length > 0) {
-    const top = ranked.slice(0, MAX_RESULTS);
+    const best = ranked.slice(0, MAX_RESULTS);
+    // How many digits a coin has that was not made on pump.fun only its mint says. Without them an amount of it means nothing.
+    const uncounted = best.filter(({ counted }) => !counted);
+    const mints = uncounted.length ? await inTime(facts(uncounted.map(({ token }) => token.mint)), CORE_FACTS_TIMEOUT_MS, null) : null;
+    for (const entry of uncounted) {
+      const said = mints?.get(entry.token.mint);
+      if (!said) continue;
+      [entry.token.decimals, entry.token.newer, entry.counted] = [said.decimals, said.newer, true];
+    }
+    const top = best.filter(({ counted }) => counted);
     const unnamed = top
       .filter(({ token }) => !isRealLabel(token.symbol, token.mint) || !isRealLabel(token.name, token.mint))
       .slice(0, ABOUT_HYDRATE_LIMIT);

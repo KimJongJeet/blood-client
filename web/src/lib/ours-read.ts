@@ -1,5 +1,6 @@
 import type { Candle, Cut } from "./candles.ts";
 import type { Holder } from "./holders.ts";
+import { PADS } from "./launch.ts";
 import type { Frame, Market, Stats } from "./market.ts";
 import { isAddress, list, number, record, share, SOL, text, whole } from "./market-read.ts";
 import type { Pool, Pools } from "./more-read.ts";
@@ -57,7 +58,8 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
   const seen = born !== null;
   const curveShare = share(curve);
   const creator = isAddress(maker) && maker !== "11111111111111111111111111111111" ? maker : null;
-  const isPump = seen || curveShare !== null || creator !== null;
+  const launchpad = seen || curveShare !== null || creator !== null ? (PADS[whole(row[30]) ?? 0] ?? null) : null;
+  const isPump = launchpad === "pump.fun";
   return {
     whole: seen,
     full: STRETCHES.filter(([, lasts]) => seen || since + lasts * 1000 <= at).map(([frame]) => frame),
@@ -65,7 +67,8 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
       mint,
       name: name || symbol || short(mint, 4),
       symbol: symbol || name.slice(0, 20) || short(mint, 4),
-      decimals: 6,
+      // Everywhere else the maker of a coin chooses how many digits it has, and only its mint says so.
+      decimals: isPump ? 6 : null,
       price: cost,
       cap: worth,
       fdv: worth,
@@ -74,7 +77,7 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
       top: share(top),
       dev: share(dev),
       curve: curveShare,
-      launchpad: isPump ? "pump.fun" : null,
+      launchpad,
       bonded: time(bonded),
       pool: isAddress(pool) ? pool : null,
       made: born,
@@ -82,7 +85,7 @@ function readRow(row: unknown[], at: number, since: number): Ours | null {
       maker: creator,
       makerCoins: creator ? whole(makerCoins) : null,
       makerBonded: creator ? whole(makerBonded) : null,
-      // pump.fun gives both rights away when it makes a coin; external venue tokens are checked on-chain.
+      // pump.fun gives both rights away when it makes a coin. For all the others the safety check reads the mint.
       mintable: isPump ? false : null,
       freezable: isPump ? false : null,
       links: { site: null, x: null, telegram: null },
