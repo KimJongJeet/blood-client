@@ -29,12 +29,18 @@ pub struct Outcome {
 @derive(Copy)
 pub struct Holding { account: Key, mint: Key, owner: Key, before: u64, after: u64 }
 
-/// One inner CPI instruction captured during `Bank.simulate`.
+/// One inner CPI instruction captured during `Bank.simulate`. `accounts`: what it names, in its order. `height`: how deep it was called, 2 for what an
+/// instruction of the transaction itself calls.
 pub struct SimInner {
     parent_ix: u32
     program: Key
     data: Vec<u8>
+    accounts: Vec<Key> = []
+    height: u64 = 2
 }
+
+/// How an account stands after a simulated transaction. `known`: whether we can say. `None` if there is no such account.
+pub struct SimAfter { known: bool, account: Option<Account> }
 
 /// Result of a pure, non-mutating local simulation via `Bank.simulate`.
 pub struct SimOutcome {
@@ -47,6 +53,12 @@ pub struct SimOutcome {
     inner: Vec<SimInner>
     missing: Vec<Key>
     stale: Vec<Key>
+    /// Whether it met something that cannot be run here. Then nothing of this says how it would end.
+    doubt: bool = false
+    /// What it names and the store does not have. `missing` are those of them that decide how it ends.
+    unknown: Vec<Key> = []
+    /// The accounts that the caller asked for, in his order. Nothing if the transaction fails.
+    after: Vec<SimAfter> = []
 }
 
 /// Result of a pure, sequential, non-mutating multi-transaction bundle simulation via `Bank.simulate_bundle`.
@@ -57,6 +69,7 @@ pub struct BundleSimOutcome {
     results: Vec<SimOutcome>
     missing: Vec<Key>
     stale: Vec<Key>
+    unknown: Vec<Key> = []
 }
 
 /// Pre-bundle snapshot of one `Store` key recorded once before the first transaction mutates it.
@@ -998,7 +1011,10 @@ pub fn Bank.run_with(mut b: Bank, raw: [u8], writable: [Key], readable: [Key]) -
 }
 
 /// Simulates a transaction locally with zero mutations to `b.store`, `b.spent`, nonces, or bank settings.
-pub fn Bank.simulate(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome {
+pub fn Bank.simulate(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome { b.simulate_for(raw, want_inner, []) }
+
+/// The same, and tells how the accounts in `after` stand when it has gone through.
+pub fn Bank.simulate_for(mut b: Bank, raw: [u8], want_inner: bool, after: [Key]) -> SimOutcome {
     let was_generous = b.generous
     let was_logging = b.logging
     let was_spent = b.spent
@@ -1007,7 +1023,7 @@ pub fn Bank.simulate(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome {
     b.logging = true
     b.patience = b.sim_patience
     b.spent = 0
-    let out = b.simulate_inner(raw, want_inner)
+    let out = b.simulate_inner(raw, want_inner, after)
     b.generous = was_generous
     b.logging = was_logging
     b.spent = was_spent
@@ -1016,9 +1032,10 @@ pub fn Bank.simulate(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome {
 }
 
 priv fn sim_empty(sure: bool, refusal: Option<Refusal>, move missing: Vec<Key>, move stale: Vec<Key>) -> SimOutcome {
+    let unknown = missing.clone()
     SimOutcome {
         sure, refusal, units: 0, loaded_size: 0, logs: [], return_data: .None, inner: [],
-        missing: move missing, stale: move stale,
+        missing: move missing, stale: move stale, doubt: refusal == .Some(.Unknown), unknown: move unknown,
     }
 }
 
@@ -1056,12 +1073,35 @@ priv fn collect_sim_inner(r: Run) -> Vec<SimInner> {
             cur_top = top_count
             top_count += 1
         } else if tr.program < r.held.len() {
+            let accounts: Vec<Key> = Vec.with_capacity(tr.roles.len())
+            for role in tr.roles { if role.index < r.held.len() { accounts.push(r.held[role.index].key) } }
             out.push(SimInner {
                 parent_ix: cur_top,
                 program: r.held[tr.program].key,
                 data: tr.data.clone(),
+                accounts: move accounts,
+                height: tr.height + 1,
             })
         }
+    }
+    out
+}
+
+/// How the accounts in `after` stand once a transaction has gone through.
+priv fn Run.stand_after(r: Run, store: Store, after: [Key]) -> Vec<SimAfter> {
+    let out: Vec<SimAfter> = Vec.with_capacity(after.len())
+    for one in after {
+        let at = NO_PLACE
+        for i in 0..r.held.len() { if r.held[i].key == one && one != INSTRUCTIONS { at = i; break } }
+        if at != NO_PLACE {
+            let h: view Held = r.held[at]
+            out.push(SimAfter { known: true, account: .Some(Account { owner: h.owner, lamports: h.lamports, data: h.data.clone(), executable: h.executable }) })
+            continue
+        }
+        out.push(match store.account(one) {
+            .Some(a) => SimAfter { known: true, account: if a.lamports > 0 { .Some(a.clone()) } else { .None } },
+            .None => SimAfter { known: false, account: .None },
+        })
     }
     out
 }
@@ -1113,7 +1153,9 @@ fn Bank.sim_prepare(b: Bank, raw: [u8]) -> Result<SimPrepared, SimOutcome> {
             else if !b.store.knows(k) && (i == 0 || is_invoked_program(t, i)) { push_unique_key(mut missing, k) }
         }
         let sure = missing.is_empty() && stale.is_empty() && why != .Unknown
-        return .Err(sim_empty(sure, .Some(why), move missing, move stale))
+        let out = sim_empty(sure, .Some(why), move missing, move stale)
+        for k in t.keys { if !b.store.knows(k) { push_unique_key(mut out.unknown, k) } }
+        return .Err(move out)
     }
 
     t.lend(writable, readable)
@@ -1168,7 +1210,7 @@ fn Bank.sim_prepare(b: Bank, raw: [u8]) -> Result<SimPrepared, SimOutcome> {
 
 /// Executes a prepared transaction and returns `(SimOutcome, Run)` while `r.held` still owns borrowed buffers.
 /// Caller MUST either call `r.commit_sim(...)` or `r.restore(mut b.store)` immediately after.
-priv fn Bank.sim_execute(mut b: Bank, raw: [u8], move prep: SimPrepared, want_inner: bool) -> (SimOutcome, Run) {
+priv fn Bank.sim_execute(mut b: Bank, raw: [u8], move prep: SimPrepared, want_inner: bool, after: [Key]) -> (SimOutcome, Run) {
     let t = move prep.t
     let terms = prep.terms
     let fee = prep.fee
@@ -1204,6 +1246,9 @@ priv fn Bank.sim_execute(mut b: Bank, raw: [u8], move prep: SimPrepared, want_in
         }
     }
 
+    let unknown = missing.clone()
+    for i in 0..t.keys.len() { if was_unknown[i] { push_unique_key(mut unknown, t.keys[i]) } }
+    let stand = if done { r.stand_after(b.store, after) } else { [] }
     let units = if ran { terms.units - r.left } else { 0 }
     let logs = split_sim_logs(r.log)
     let inner = if want_inner { collect_sim_inner(r) } else { [] }
@@ -1211,17 +1256,17 @@ priv fn Bank.sim_execute(mut b: Bank, raw: [u8], move prep: SimPrepared, want_in
     let sure = missing.is_empty() && stale.is_empty() && !r.doubt
     let out = SimOutcome {
         sure, refusal, units, loaded_size: size, logs: move logs, return_data: move return_data,
-        inner: move inner, missing: move missing, stale: move stale,
+        inner: move inner, missing: move missing, stale: move stale, doubt: r.doubt || refusal == .Some(.Unknown), unknown: move unknown, after: move stand,
     }
     (move out, move r)
 }
 
-priv fn Bank.simulate_inner(mut b: Bank, raw: [u8], want_inner: bool) -> SimOutcome {
+priv fn Bank.simulate_inner(mut b: Bank, raw: [u8], want_inner: bool, after: [Key]) -> SimOutcome {
     let prep = match b.sim_prepare(raw) {
         .Ok(p) => move p,
         .Err(out) => return out,
     }
-    let (out, r) = b.sim_execute(raw, move prep, want_inner)
+    let (out, r) = b.sim_execute(raw, move prep, want_inner, after)
     r.restore(mut b.store)
     out
 }
@@ -1340,6 +1385,7 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
     let results: Vec<SimOutcome> = Vec.with_capacity(raws.len())
     let missing: Vec<Key> = []
     let stale: Vec<Key> = []
+    let unknown: Vec<Key> = []
     let total_units: u64 = 0
     let failed_index: Option<u64> = .None
     let sure = true
@@ -1360,6 +1406,7 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
             .Ok(p) => move p,
             .Err(sim) => {
                 if sim.refusal is .Some(_) { failed_index = .Some(i) }
+                for one in sim.unknown { push_unique_key(mut unknown, one) }
                 if !sim.sure {
                     sure = false
                     for k in sim.missing { push_unique_key(mut missing, k) }
@@ -1377,7 +1424,8 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
                 }
             }
         }
-        let (sim, r) = b.sim_execute(raw, move prep, want_inner)
+        let (sim, r) = b.sim_execute(raw, move prep, want_inner, [])
+        for one in sim.unknown { push_unique_key(mut unknown, one) }
         let ok = sim.refusal is .None && sim.sure
         if ok && will_commit {
             r.commit_sim(mut b.store, mut orig, seen)
@@ -1419,6 +1467,7 @@ pub fn Bank.simulate_bundle(mut b: Bank, raws: [Vec<u8>], want_inner: bool) -> B
         results: move results,
         missing: move missing,
         stale: move stale,
+        unknown: move unknown,
     }
 }
 
@@ -2595,7 +2644,7 @@ pub fn Bank.spec_apply_entries(
                         wkeys.push(wk)
                     }
                 }
-                let (sim, r) = b.sim_execute(raw, move prep, false)
+                let (sim, r) = b.sim_execute(raw, move prep, false, [])
                 let status = classify_spec_tx_status(sim)
                 if status == BSPEC_TX_OK {
                     r.commit_sim(mut b.store, mut spec.orig, spec.seen)

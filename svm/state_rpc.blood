@@ -1480,8 +1480,15 @@ priv fn rpc_push_sim_inner(mut out: std.bytes.Bytes, inner: [SimInner]) {
             emitted_ix += 1
             out.push_str("{\"programId\":")
             page_quoted(mut out, inner[j].program.text())
-            out.push_str(",\"accounts\":[],\"data\":")
+            out.push_str(",\"accounts\":[")
+            for k in 0..inner[j].accounts.len() {
+                if k > 0 { out.push_byte(',') }
+                page_quoted(mut out, inner[j].accounts[k].text())
+            }
+            out.push_str("],\"data\":")
             page_quoted(mut out, rpc_base58(inner[j].data))
+            out.push_str(",\"stackHeight\":")
+            out.push_u64(inner[j].height)
             out.push_byte('}')
         }
         out.push_str("]}")
@@ -1521,15 +1528,49 @@ priv fn rpc_push_sim_item_fields(mut out: std.bytes.Bytes, sim: SimOutcome) {
     rpc_push_sim_inner(mut out, sim.inner)
 }
 
-/// Formats a `SimOutcome` at `slot` into the Level 1 Blood RPC simulation JSON payload.
+/// Emits how the accounts that the caller asked for stand afterwards, in his order: `account` is null if there is none, `known` false if we cannot say.
+priv fn rpc_push_sim_after(mut out: std.bytes.Bytes, after: [SimAfter]) {
+    out.push_byte('[')
+    for i in 0..after.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"known\":")
+        exp_push_bool(mut out, after[i].known)
+        out.push_str(",\"account\":")
+        match after[i].account {
+            .Some(a) => {
+                out.push_str("{\"lamports\":")
+                out.push_u64(a.lamports)
+                out.push_str(",\"owner\":")
+                page_quoted(mut out, a.owner.text())
+                out.push_str(",\"executable\":")
+                exp_push_bool(mut out, a.executable)
+                out.push_str(",\"space\":")
+                out.push_u64(a.data.len())
+                out.push_str(",\"dataBase64\":\"")
+                out.push_str(std.enc.base64_str(a.data, .Standard))
+                out.push_str("\"}")
+            },
+            .None => out.push_str("null"),
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// Formats a `SimOutcome` at `slot` into the Level 1 Blood RPC simulation JSON payload. `doubt`: it met something that cannot be run here. Without that
+/// and with nothing `missing` it ran with what we know, and `stale` names the accounts that may have changed since.
 priv fn rpc_format_sim_outcome(slot: u64, sim: SimOutcome) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(2_048)
     out.push_str("{\"slot\":")
     out.push_u64(slot)
     out.push_str(",\"sure\":")
     exp_push_bool(mut out, sim.sure)
+    out.push_str(",\"doubt\":")
+    exp_push_bool(mut out, sim.doubt)
     out.push_byte(',')
     rpc_push_sim_item_fields(mut out, sim)
+    out.push_str(",\"after\":")
+    rpc_push_sim_after(mut out, sim.after)
     out.push_str(",\"missing\":[")
     for i in 0..sim.missing.len() {
         if i > 0 { out.push_byte(',') }
@@ -1551,6 +1592,10 @@ priv fn rpc_format_bundle_outcome(slot: u64, bundle: BundleSimOutcome) -> Vec<u8
     out.push_u64(slot)
     out.push_str(",\"sure\":")
     exp_push_bool(mut out, bundle.sure)
+    out.push_str(",\"doubt\":")
+    let doubt = false
+    for one in bundle.results { if one.doubt { doubt = true } }
+    exp_push_bool(mut out, doubt)
     out.push_str(",\"totalUnitsConsumed\":")
     out.push_u64(bundle.total_units)
     out.push_str(",\"failedIndex\":")
@@ -1692,19 +1737,25 @@ pub fn page_rpc_statuses_batch(m: Market, body: [u8]) -> Vec<u8> {
 }
 
 /// `POST /market/rpc/simulate`: pure, non-mutating local simulation of a serialized Solana transaction.
-pub fn page_rpc_simulate(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> Vec<u8> {
-    let sim = b.simulate(body, want_inner)
-    rpc_format_sim_outcome(slot, sim)
+pub fn page_rpc_simulate(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> Vec<u8> { b.page_trial(slot, body, want_inner, []).0 }
+
+/// The same with the accounts in `after` as they stand afterwards. Gives what the transaction names and the store does not have as well.
+fn Bank.page_trial(mut b: Bank, slot: u64, body: [u8], want_inner: bool, after: [Key]) -> (Vec<u8>, Vec<Key>) {
+    let sim = b.simulate_for(body, want_inner, after)
+    (rpc_format_sim_outcome(slot, sim), std.mem.take(mut sim.unknown))
 }
 
 /// `POST /market/rpc/simulate-bundle`: pure, sequential, non-mutating simulation of 1 to 5 serialized Solana transactions.
-pub fn page_rpc_simulate_bundle(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> Vec<u8> {
+pub fn page_rpc_simulate_bundle(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> Vec<u8> { b.page_bundle_trial(slot, body, want_inner).0 }
+
+/// The same, and what the transactions name and the store does not have.
+fn Bank.page_bundle_trial(mut b: Bank, slot: u64, body: [u8], want_inner: bool) -> (Vec<u8>, Vec<Key>) {
     let txs = match rpc_parse_simulate_bundle_body(body) {
         .Ok(list) => move list,
-        .Err(msg) => return rpc_format_bundle_error(slot, msg),
+        .Err(msg) => return (rpc_format_bundle_error(slot, msg), []),
     }
     let bundle = b.simulate_bundle(txs, want_inner)
-    rpc_format_bundle_outcome(slot, bundle)
+    (rpc_format_bundle_outcome(slot, bundle), std.mem.take(mut bundle.unknown))
 }
 
 /// Pre-validates a binary `/market/rpc/seed` payload before mutating `Store`.

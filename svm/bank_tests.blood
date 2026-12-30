@@ -474,6 +474,21 @@ test "Bank.simulate runs transfers, SBF programs, and nonces purely without muta
     assert sim_inner.inner.len() > 0 && sim_inner.inner[0].parent_ix == 0
     assert sim_inner.missing.is_empty() && sim_inner.stale.is_empty()
     assert b.store.balance(who(1)) == 10 * SOL && !b.store.knows(purse)
+    // The program for purses asks the token program first how large a purse for this mint is.
+    assert sim_inner.inner[0].program == TOKEN && sim_inner.inner[0].accounts.len() == 1 && sim_inner.inner[0].accounts[0] == WRAPPED
+    for one in sim_inner.inner { assert one.height == 2 && one.accounts.len() > 0 }
+    assert sim_inner.after.is_empty() && holds(sim_inner.unknown, purse) && !sim_inner.doubt
+
+    // How accounts stand afterwards: one that it has made, the one that pays, one that it does not name, and one that nobody knows.
+    b.store.put(who(3), Account { owner: SYSTEM, lamports: 3 * SOL, data: [], executable: false })
+    let told = b.simulate_for(wrap_raw, false, [purse, who(1), who(3), who(77)]).after
+    assert told.len() == 4 && told[0].known && told[1].known && told[2].known && !told[3].known && told[3].account is .None
+    let .Some(made) = told[0].account else { assert false; return }
+    assert made.owner == TOKEN && made.data.len() == 165 && std.bytes.load_u64_le(made.data, 64) == 2 * SOL
+    let .Some(paid) = told[1].account else { assert false; return }
+    assert paid.lamports < 8 * SOL && paid.lamports > 7 * SOL
+    let .Some(third) = told[2].account else { assert false; return }
+    assert third.lamports == 3 * SOL && !b.store.knows(purse) && b.store.balance(who(1)) == 10 * SOL
 
     let sim_no_inner = b.simulate(wrap_raw, false)
     assert sim_no_inner.sure && sim_no_inner.refusal is .None && sim_no_inner.inner.is_empty()
@@ -490,6 +505,9 @@ test "Bank.simulate runs transfers, SBF programs, and nonces purely without muta
 
     let sim_nonce_fail = b.simulate(draft(who(1), [advancing(nonce_key), sending(who(1), who(2), 100 * SOL)], durable(who(200))), false)
     assert sim_nonce_fail.sure && sim_nonce_fail.refusal is .Some(.Instruction { index: 1, .. })
+    // Nothing has changed if it fails.
+    let none = b.simulate_for(draft(who(1), [sending(who(1), who(2), 100 * SOL)], who(99)), false, [who(1)])
+    assert none.refusal is .Some && none.after.is_empty()
     let .Some(after_fail) = b.store.account(nonce_key) else { assert false; return }
     assert key_at(after_fail.data, 40) == durable(who(200)) && b.store.balance(who(1)) == bal_before
 }

@@ -178,6 +178,34 @@ test "what a later block names is known however many blocks have run before its 
     for n in 0..ASK_MOST { assert l.bank.store.sure(who(100 + n.to_u8())) }
 }
 
+test "a simulation waits for accounts that nobody has named before, and is answered when they are there" {
+    let (f, l) = begun()?
+    let sends = spec_t_tx_with_sig(who(3), [sending(who(3), who(4), 9 * SOL)], who(99), 60)
+    let path = "/market/rpc/simulate?inner=1&after=${who(3).text()},${who(4).text()},nobody"
+    assert !l.bank.store.knows(who(3))
+    assert l.take(rpc_post_frame(7, path, sends)) is .None
+    assert l.trials_due().is_empty() && l.trials.len() == 1
+    f.serves(mut l, true)
+    let said = l.trials_due()
+    assert said.len() == 1 && l.trials.is_empty()
+    assert std.bytes.load_u64_le(said[0], 4) == 7 && said[0].view_range(12, 13).eq(b"\x01")
+    let text = std.text.from_utf8_lossy(said[0].view_range(13, said[0].len()))
+    assert text.contains("\"sure\":true,\"doubt\":false,\"err\":null") && text.contains("\"missing\":[],\"stale\":[]")
+    assert text.contains("\"after\":[{\"known\":true,\"account\":{\"lamports\":${21 * SOL - 5_000},")
+    assert text.contains("{\"known\":true,\"account\":{\"lamports\":${9 * SOL},") && text.contains(",{\"known\":false,\"account\":null}]")
+    // It was only tried.
+    assert l.bank.store.balance(who(3)) == 30 * SOL && l.bank.store.balance(who(4)) == 0
+
+    // Whatever is there is answered at once.
+    assert l.take(rpc_post_frame(8, path, sends)) is .Some
+    // Nobody waits longer than he wants to, and a line that is new knows nothing of the questions of the last one.
+    let other = spec_t_tx_with_sig(who(5), [sending(who(5), who(6), SOL)], who(99), 61)
+    let .Some(late) = l.trial(9, b"/market/rpc/simulate", other, 0) else { assert false; return }
+    let word = std.text.from_utf8_lossy(late.view_range(13, late.len()))
+    assert word.contains("\"sure\":false") && word.contains("\"missing\":[\"${who(5).text()}\"") && l.trials.is_empty()
+    assert l.trial(10, b"/market/rpc/simulate2", other, 0) is .Some
+}
+
 test "a transaction whose payer has nothing is in a block, does nothing, and leaves nobody in doubt" {
     let (f, l) = begun()?
     f.open.push(spec_t_tx_with_sig(who(7), [sending(who(7), who(2), SOL)], who(99), 3))

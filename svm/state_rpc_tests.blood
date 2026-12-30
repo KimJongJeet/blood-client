@@ -1303,12 +1303,18 @@ test "page_rpc_simulate executes locally without mutating Store and formats Sola
         logs: ["Program log: \"quote\" & \\slash\\\tline", "Program failed: custom 0x1772"],
         return_data: .Some((PUMP, [0x01, 0x02, 0x03, 0x04])),
         inner: [
-            SimInner { parent_ix: 0, program: TOKEN, data: [3, 1, 0, 0, 0, 0, 0, 0, 0] },
+            SimInner { parent_ix: 0, program: TOKEN, data: [3, 1, 0, 0, 0, 0, 0, 0, 0], accounts: [PUMP, POOLS], height: 3 },
             SimInner { parent_ix: 0, program: SYSTEM, data: [2, 0, 0, 0] },
             SimInner { parent_ix: 2, program: PUMP, data: [0, 0, 1] },
         ],
         missing: [],
         stale: [],
+        doubt: true,
+        after: [
+            SimAfter { known: true, account: .Some(Account { owner: TOKEN, lamports: 7, data: [1, 2, 3], executable: false }) },
+            SimAfter { known: true, account: .None },
+            SimAfter { known: false, account: .None },
+        ],
     }
     let syn_bytes = rpc_format_sim_outcome(700_010, synthetic)
     let syn_str = Vec.into_str(syn_bytes.clone()) ?? ""
@@ -1324,6 +1330,9 @@ test "page_rpc_simulate executes locally without mutating Store and formats Sola
     assert syn_resp.innerInstructions[0].instructions[0].programId == TOKEN.text()
     assert syn_resp.innerInstructions[1].index == 2 && syn_resp.innerInstructions[1].instructions.len() == 1
     assert syn_resp.innerInstructions[1].instructions[0].data == "112"
+    assert syn_resp.innerInstructions[0].instructions[0].accounts.len() == 2 && syn_resp.innerInstructions[0].instructions[0].accounts[1] == POOLS.text()
+    assert syn_str.contains(",\"stackHeight\":3}") && syn_str.contains(",\"stackHeight\":2}") && syn_str.contains(",\"doubt\":true,")
+    assert syn_str.contains(",\"after\":[{\"known\":true,\"account\":{\"lamports\":7,\"owner\":\"${TOKEN.text()}\",\"executable\":false,\"space\":3,\"dataBase64\":\"AQID\"}},{\"known\":true,\"account\":null},{\"known\":false,\"account\":null}],")
 
     // Check remaining Refusal JSON variants.
     let e_fee = std.bytes.Bytes.with_capacity(64); rpc_push_refusal(mut e_fee, FEE_TOO_HIGH)
