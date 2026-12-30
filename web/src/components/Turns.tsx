@@ -24,7 +24,7 @@ export function Turns({ shown }: { shown: number }) {
         <span className="max-lg:hidden">Shreds in each block</span>
         <span className="max-lg:hidden">In all four</span>
       </div>
-      <Belt top={rows[0]?.first} className="h-[1240px] lg:h-[752px]">
+      <Belt top={rows[0]?.first} className="h-[1085px] lg:h-[658px]">
         {rows.map(({ first, leader, slots, transactions, signatures }) => (
           <li key={first} className={`${COLUMNS} h-[155px] content-center border-b border-white/10 tabular-nums lg:h-[94px]`}>
             <span>

@@ -3,6 +3,7 @@
 import { useMemo, useRef } from "react";
 import { useFeed } from "@/lib/feed";
 import { count } from "@/lib/format";
+import { Figures } from "./Figures";
 import { INK } from "@/lib/pixels";
 import { useCanvas } from "@/lib/use-canvas";
 
@@ -152,16 +153,27 @@ export function Reach() {
     }
   });
 
+  const trips = useMemo(() => answered.map(([, ms]) => ms).sort((a, b) => a - b), [answered]);
+  const figure = (value: string) => (trips.length ? value : "…");
   return (
-    <section className="card p-5 sm:p-9">
-      <canvas
-        ref={canvas}
-        className="h-[540px] w-full"
-        onPointerMove={(event) => void (pointer.current = event.nativeEvent.offsetX)}
-        onPointerLeave={() => void (pointer.current = null)}
-        role="img"
-        aria-label={`Round trips of ${count(answered.length)} nodes`}
+    <>
+      <section className="card p-5 sm:p-9">
+        <canvas
+          ref={canvas}
+          className="h-[540px] w-full"
+          onPointerMove={(event) => void (pointer.current = event.nativeEvent.offsetX)}
+          onPointerLeave={() => void (pointer.current = null)}
+          role="img"
+          aria-label={`Round trips of ${count(answered.length)} nodes`}
+        />
+      </section>
+      <Figures
+        items={[
+          [figure(count(trips.length)), "nodes answered"],
+          [figure(`${Math.round(trips[trips.length >> 1])} ms`), "to half of them"],
+          [figure(count(trips.filter((ms) => ms < 10).length)), "within 10 ms"],
+        ]}
       />
-    </section>
+    </>
   );
 }

@@ -2,6 +2,8 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHighlighter } from "shiki";
 import grammar from "@/content/blood.tmLanguage.json";
+import { OURS } from "@/lib/pages";
+import { ButtonLink } from "./Button";
 
 /** The lines shown: from the doc comment of the first function to the end of the second. */
 const PIECES = ["pong_hash", "push_pong"];
@@ -62,6 +64,10 @@ export async function Source() {
           </div>
         ))}
       </dl>
+      <div className="flex flex-wrap items-center justify-between gap-4 bg-panel p-5 sm:px-9 sm:py-7 lg:col-span-2">
+        <a href={`${OURS}/blob/main/node/packet.blood`} target="_blank" rel="noreferrer" className="font-mono text-[17px] text-white/75 transition-colors hover:text-accent">node/packet.blood</a>
+        <ButtonLink href={`${OURS}/tree/main/node`}>Read every line</ButtonLink>
+      </div>
     </section>
   );
 }

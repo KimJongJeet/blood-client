@@ -32,12 +32,12 @@ export function Count() {
   return (
     <section className="card min-h-[600px] overflow-hidden p-5 sm:p-9">
       <div className="-mx-5 overflow-x-auto px-5 pt-3 [scrollbar-width:none] sm:-mx-9 sm:px-9">
-        <ul className="flex min-w-max justify-between gap-x-1.5">
+        <ul className="flex min-w-max justify-between gap-x-1.5 lg:min-w-0">
           {clients.map(([id, name, n]) => {
             const share = n / all;
             const active = open?.[0] === id;
             return (
-              <li key={id} className="w-[92px] shrink-0">
+              <li key={id} className="w-[92px] shrink-0 lg:w-auto lg:min-w-[74px] lg:flex-1">
                 <button type="button" onPointerEnter={() => setChosen(id)} onFocus={() => setChosen(id)} onClick={() => setChosen(id)} aria-pressed={active} className="block w-full text-left">
                   <Tube cap={capColour(id)} share={share} active={active} />
                   <span className="figures mt-5 block text-[26px]">{count(n)}</span>
