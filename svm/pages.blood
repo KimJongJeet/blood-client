@@ -587,7 +587,7 @@ priv fn Market.page_trades(m: Market, place: u64, before: u64, who: Option<Key>)
     let c: view Coin = m.coins[place]
     let out = m.page_head()
     m.push_whole(place, mut out)
-    if who is .Some(_) { deep_time(mut out, "from", if c.trades.len() > 0 { c.trades[0].at.to_u64() } else { 0 }) }
+    if who is .Some(_) { deep_time(mut out, "from", if c.trades.len() > 0 { c.all_since(c.trades[0].at.to_u64()) } else { 0 }) }
     out.push_str(",\"trades\":[")
     let first = c.traded - c.trades.len()
     let i = if before <= first { 0 } else { less(before - first, c.trades.len()) }

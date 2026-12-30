@@ -113,8 +113,20 @@ pub fn Market.hold_in(mut m: Market, store: Store, keys: [Key], holdings: [Holdi
     m.hold(holdings)
 }
 
-/// Goes through the books of a coin that comes out of a file: who in there is no holder, and how many are. What an older engine has taken for a gift from a
-/// pool, or to one, was a trade.
+/// The same for a coin that comes out of a file. If the engine that has written it counted somebody else as a holder, or left somebody out, it did so in all
+/// of its bars.
+pub fn Market.recount_holders(mut m: Market, place: u64) {
+    let was = m.coins[place].holders
+    m.count_holders(place)
+    let by = m.coins[place].holders.to_f64() - was.to_f64()
+    if by == 0.0 { return }
+    m.coins[place].seconds = graft_moved(m.coins[place].seconds, by)
+    m.coins[place].minutes = graft_moved(m.coins[place].minutes, by)
+    m.coins[place].hours = graft_moved(m.coins[place].hours, by)
+}
+
+/// Goes through the books of a coin: who in there is no holder, and how many are. What an older engine has taken for a gift from a pool, or to one, was a
+/// trade.
 pub fn Market.count_holders(mut m: Market, place: u64) {
     let list: Vec<Key> = [m.coins[place].curve, m.coins[place].pool ?? SYSTEM]
     for i in 0..KEEPERS.len() { list.push(KEEPERS[i].0) }

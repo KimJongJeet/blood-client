@@ -7,8 +7,9 @@
 ///   /market/line/MINT                     how many holders there were, minute by minute
 ///
 /// Every page begins with what the others begin with, then the coin, its pair, its maker, how many there are, its price in dollars and its launch. Whatever
-/// nobody can know is null: a coin that is older than our books says so with `whole` 0 or a hole. Coins are whole coins, times are seconds, and what ends in
-/// `Usd` are dollars; `paid` and `got` are in what the coin trades against.
+/// nobody can know is null: a coin that is older than our books says so with `whole` 0 or a hole. After a hole in particular nobody knows who still has some
+/// of it, so nothing here says so: what the others have done is a `part` of it, and who holds how much only the chain tells. Coins are whole coins, times are
+/// seconds, and what ends in `Usd` are dollars; `paid` and `got` are in what the coin trades against.
 namespace svm
 
 /// How many wallets a page is about, how many of those are there because they hold the most, and how many trades, transfers and points it has.
@@ -99,6 +100,13 @@ pub fn Coin.nearly_whole(c: Coin, now: u64) -> bool {
 
 /// Whether every trade of a coin is still there.
 priv fn Coin.has_all_trades(c: Coin) -> bool { c.is_known() && c.traded == c.trades.len() }
+
+/// Since when none is missing if the first one that we have is from second `first`: what was traded in a hole is not there either.
+pub fn Coin.all_since(c: Coin, first: u64) -> u64 {
+    let since = first
+    for hole in c.holes { if since > 0 && hole.to.to_u64() > since { since = hole.to.to_u64() } }
+    since
+}
 
 priv fn Market.deep_head(m: Market, store: Store, place: u64) -> std.bytes.Bytes {
     let c: view Coin = m.coins[place]
@@ -290,7 +298,8 @@ priv fn Coin.push_wallet(c: Coin, at: u64, price: f64, all: f64, seal: [u8; 64],
     let more = !known && held > own * 1.01
     out.push_str("{\"wallet\":")
     page_quoted(mut out, w.key.text())
-    deep_figure(mut out, "held", held)
+    // It may have sold while we were not there.
+    deep_figure(mut out, "held", if c.whole { held } else { none })
     deep_count(mut out, "buys", if tells { w.buys.to_u64() } else { std.u64.MAX })
     deep_count(mut out, "sells", if tells { w.sells.to_u64() } else { std.u64.MAX })
     deep_figure(mut out, "bought", if tells { bought } else { none })
@@ -302,7 +311,7 @@ priv fn Coin.push_wallet(c: Coin, at: u64, price: f64, all: f64, seal: [u8; 64],
     deep_flag(mut out, "part", !known)
     deep_figure(mut out, "entryCap", if each > 0.0 && all > 0.0 { each * all } else { none })
     deep_figure(mut out, "realizedUsd", if !tells || strange { none } else { got - each * std.f64.min(sold, bought) })
-    deep_figure(mut out, "openUsd", if !tells || more { none } else if held <= 0.0 { 0.0 } else if price <= 0.0 { none } else { held * price - each * std.f64.min(held, own) })
+    deep_figure(mut out, "openUsd", if !tells || more || !c.whole { none } else if held <= 0.0 { 0.0 } else if price <= 0.0 { none } else { held * price - each * std.f64.min(held, own) })
     deep_time(mut out, "first", if traded { w.first.to_u64() } else { 0 })
     deep_time(mut out, "firstSlot", w.first_slot)
     deep_seal(mut out, "firstSignature", seal)
@@ -523,7 +532,7 @@ priv fn Coin.push_moves(c: Coin, seats: Seats, mut out: std.bytes.Bytes) {
         out.push_byte(']')
     }
     out.push_byte(']')
-    deep_time(mut out, "movesSince", if from > 0 { c.trades[mine[from]].at.to_u64() } else if c.has_all_trades() { c.made } else if c.trades.len() > 0 { c.trades[0].at.to_u64() } else { 0 })
+    deep_time(mut out, "movesSince", if from == 0 && c.has_all_trades() { c.made } else if c.trades.len() == 0 { 0 } else { c.all_since(c.trades[if from > 0 { mine[from] } else { 0 }].at.to_u64()) })
 }
 
 /// Everything about some wallets of a coin, in the order in which they were asked for. Null for one that is not in our books.
@@ -549,6 +558,7 @@ pub fn Market.page_deep(m: Market, store: Store, place: u64, wallets: [Key]) -> 
 }
 
 /// Which of the holders of now came with the first ones, which bought together with others, and whose wallet was new when it came: how many, and the largest.
+/// If nobody knows who still has some, it names whoever ever had, and does not say how many of them hold.
 pub fn Market.page_marks(m: Market, store: Store, place: u64) -> Vec<u8> {
     let c: view Coin = m.coins[place]
     let old = c.old_groups()
@@ -557,21 +567,23 @@ pub fn Market.page_marks(m: Market, store: Store, place: u64) -> Vec<u8> {
     // To have bought in the same slot says nothing.
     for i in 0..c.groups.len() { if c.groups[i].of > 1 && (c.groups[i].kind != GROUP_SLOT || c.groups[i].near) { for b in c.groups[i].buys { tied[b.who.to_u64()] = true } } }
     let holders: Vec<(u64, u64)> = []
-    for i in 0..c.wallets.len() { if c.wallets[i].spot == 0 && c.wallets[i].amount > 0 { holders.push((std.u64.MAX - c.wallets[i].amount, i)) } }
+    for i in 0..c.wallets.len() { if c.wallets[i].spot == 0 && (c.wallets[i].amount > 0 || !c.whole) { holders.push((std.u64.MAX - c.wallets[i].amount, i)) } }
     holders.sort_by(|a, b| std.Ord.cmp(a, b))
     let (early, bundled, fresh): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    let looked: u64 = 0
     for (_, i) in holders {
         let w = c.wallets[i]
         if w.early { early.push(i) }
         if tied[i] { bundled.push(i) }
-        if holders.len() > DEEP_FRESH || w.buys + w.sells == 0 { continue }
+        if c.whole && holders.len() > DEEP_FRESH || w.buys + w.sells == 0 || looked >= DEEP_FRESH { continue }
+        looked += 1
         if m.funder_of(w.key) is .Some(e) { if e.at <= w.first && e.at.to_u64() + DEEP_DAY > w.first.to_u64() { fresh.push(i) } }
     }
     let out = m.deep_head(store, place)
     c.push_seen(mut out)
     c.push_marks(early, "early", c.slot > 0 && c.whole, mut out)
-    c.push_marks(bundled, "bundled", c.whole && c.saw_launch() || bundled.len() > 0, mut out)
-    c.push_marks(fresh, "fresh", holders.len() <= DEEP_FRESH, mut out)
+    c.push_marks(bundled, "bundled", c.whole && (c.saw_launch() || bundled.len() > 0), mut out)
+    c.push_marks(fresh, "fresh", c.whole && holders.len() <= DEEP_FRESH, mut out)
     out.push_byte('}')
     out.into_vec()
 }
@@ -621,6 +633,8 @@ pub fn Market.page_line(m: Market, store: Store, place: u64) -> Vec<u8> {
 priv fn Coin.holders_at(c: Coin, points: [(u64, u64)], now: u64, ago: u64) -> u64 {
     if !c.whole || c.made == 0 || c.made + ago > now { return std.u64.MAX }
     let out = std.u64.MAX
+    // Nobody has traded it since.
+    if points.len() > 0 { if points[points.len() - 1].0 + 60 <= now - ago { return c.holders } }
     for one in points { if one.0 + 60 <= now - ago { out = one.1 } }
     out
 }

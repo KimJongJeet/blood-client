@@ -529,9 +529,10 @@ test "the page about wallets answers in the order it was asked, and says what no
     l.market.coins[place].whole = false
     l.market.hold([gets(mint, who(60), 7_000_000)])
     let part = paged(l, "/market/wallets/${mint.text()}/${who(60).text()},${who(3).text()}")
-    assert is_page(part) && at(part, "whole")? == "0" && near(many(part, "wallets.0.held")?, 7.0)
-    for path in ["buys", "sells", "bought", "paid", "paidUsd", "realizedUsd", "openUsd", "entryCap"] { assert at(part, "wallets.0.$path")? == "null" }
-    assert at(part, "wallets.0.part")? == "1" && at(part, "wallets.1.part")? == "1" && at(part, "wallets.1.buys")? == "1" && near(many(part, "wallets.1.paidUsd")?, 10.0) && at(part, "wallets.1.openUsd")? != "null"
+    assert is_page(part) && at(part, "whole")? == "0" && at(part, "wallets.0.wallet")? == who(60).text() && at(part, "wallets.0.part")? == "1"
+    for path in ["held", "buys", "sells", "bought", "paid", "paidUsd", "realizedUsd", "openUsd", "entryCap"] { assert at(part, "wallets.0.$path")? == "null" }
+    // Of somebody whose trades we have seen we say those. Whether that is all, and what is left, nobody can tell.
+    assert at(part, "wallets.1.part")? == "1" && at(part, "wallets.1.buys")? == "1" && near(many(part, "wallets.1.paidUsd")?, 10.0) && at(part, "wallets.1.held")? == "null" && at(part, "wallets.1.openUsd")? == "null"
     assert paged(l, "/market/wallets/${mint.text()}") == "none" && paged(l, "/market/wallets/${who(98).text()}/${who(3).text()}") == "none" && paged(l, "/market/bundles/${who(98).text()}") == "none"
 }
 
@@ -556,8 +557,12 @@ test "marks are for whoever still holds, and the line of holders is as long as w
     l.market.coins[place].holes = []
     l.market.coins[place].groups = move kept
     assert at(paged(l, "/market/marks/${mint.text()}"), "bundled.count")? == "3"
-    l.market.coins[place].groups = []
+    // After a hole nobody knows who still has some: everybody is named who ever had, also the one who has sold it all, and nobody counts them.
     l.market.coins[place].whole = false
+    let gone = paged(l, "/market/marks/${mint.text()}")
+    for name in ["early", "bundled", "fresh"] { assert at(gone, "$name.count")? == "null" }
+    assert at(gone, "bundled.wallets.3")? == who(3).text() && at(gone, "early.wallets.6")? == who(3).text() && at(gone, "fresh.wallets")? == "[\"${who(7).text()}\"]"
+    l.market.coins[place].groups = []
     let none = paged(l, "/market/marks/${mint.text()}")
     assert at(none, "bundled")? == "{\"count\":null,\"wallets\":[]}" && at(none, "early.count")? == "null"
     l.market.coins[place].whole = true
@@ -586,9 +591,33 @@ test "a line of holders that is too long keeps the last point of each stretch" {
     assert is_page(line) && at(line, "wide")? == "180" && last < 1_500 && at(line, "points.0")? == "[1799996400,77]" && at(line, "points.$last.1")? == "3099" && at(line, "day")? == "1659" && at(line, "hour")? == "3039"
 }
 
+test "a coin that nobody trades has as many holders as an hour ago, whatever an older engine has written into its bars" {
+    let (l, mint, place) = launch()
+    let holders = l.market.coins[place].holders
+    // Another engine has counted two more, the last time in the middle of a minute, and has kept its count.
+    for i in 0..l.market.coins[place].minutes.len() { l.market.coins[place].minutes[i].holders += 3 }
+    for i in 0..l.market.coins[place].hours.len() { l.market.coins[place].hours[i].holders += 3 }
+    l.market.coins[place].holders += 2
+    let seen = l.market.coins[place].minutes[0].holders
+    l.market.recount_holders(place)
+    assert l.market.coins[place].holders == holders && l.market.coins[place].minutes[0].holders == seen - 2 && l.market.coins[place].hours[0].holders == l.market.coins[place].minutes[0].holders
+    l.market.recount_holders(place)
+    assert l.market.coins[place].minutes[0].holders == seen - 2
+    l.market.now += 90_000
+    let line = paged(l, "/market/line/${mint.text()}")
+    assert at(line, "points.0.1")? == "${holders + 1}" && at(line, "holders")? == "$holders" && at(line, "hour")? == "$holders" && at(line, "day")? == "$holders"
+}
+
 test "whoever asks for one wallet's trades hears since when they are all there" {
     let (l, mint, place) = launch()
     assert paged(l, "/market/trader/${mint.text()}/${who(3).text()}").contains("\"from\":1800000000,\"trades\":[[") && !paged(l, "/market/trades/${mint.text()}").contains("\"from\"")
+    // What was traded in a hole is not there, neither here nor among the moves of the map.
+    assert at(paged(l, "/market/bundles/${mint.text()}"), "movesSince")? == "1800000000"
+    l.market.coins[place].holes = [CoinHole { from: 1_800_000_100, to: 1_800_000_900, price: 0.0, pool: 0.0 }]
+    assert paged(l, "/market/trader/${mint.text()}/${who(3).text()}").contains("\"from\":1800000900,") && at(paged(l, "/market/bundles/${mint.text()}"), "movesSince")? == "1800000900"
+    l.market.coins[place].holes = [CoinHole { from: 1_799_990_000, to: 1_799_999_000, price: 0.0, pool: 0.0 }]
+    assert paged(l, "/market/trader/${mint.text()}/${who(3).text()}").contains("\"from\":1800000000,")
+    l.market.coins[place].holes = []
     l.market.coins[place].trades = []
     assert paged(l, "/market/trader/${mint.text()}/${who(3).text()}").contains("\"from\":null,\"trades\":[]")
 }
