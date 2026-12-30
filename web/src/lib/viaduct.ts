@@ -18,7 +18,7 @@ const CHIMNEY = 39;
 /** How high a wagon and an engine stand on the rails. */
 export const HIGH = 13;
 /** Transactions in a block that fill its wagon to the brim. One in a few hundred has more. */
-const BRIM = 1_400;
+export const BRIM = 1_400;
 /** Slots between two answers after which it is another train. */
 const LOST = 90;
 /** Puffs of steam in the air at most, and seconds until one is gone. */

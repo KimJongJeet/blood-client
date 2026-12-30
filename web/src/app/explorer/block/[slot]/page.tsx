@@ -20,11 +20,11 @@ export async function generateMetadata({
   const { slot: raw } = await params;
   const slot = parseSlot(raw);
   if (slot === null) {
-    return { title: "Block · Explorer, Blood Client" };
+    return { title: "Block, Blood Client" };
   }
   return {
-    title: `Block #${count(slot)} · Explorer, Blood Client`,
-    description: `Verified Solana block #${count(slot)} telemetry, Blood sBPF replay speed, coin swaps, SOL fundings, and caught anti-masking spoofs on Blood Explorer.`,
+    title: `Block ${count(slot)}, Blood Client`,
+    description: `What is in block ${count(slot)} of Solana, and how full it was.`,
   };
 }
 

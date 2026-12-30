@@ -89,7 +89,7 @@ export function ExplorerSearch({ className = "" }: { className?: string }) {
   };
 
   return (
-    <div ref={around} className={`relative sm:w-[26rem] ${className}`}>
+    <div ref={around} className={`relative w-[calc(100vw-74px)] sm:w-[26rem] ${className}`}>
       <form onSubmit={submit} role="search" className="flex h-[58px] items-center gap-3 rounded-[14px] border border-white/20 bg-black/75 pl-4 pr-1.5 transition-colors focus-within:border-white/45">
         <MagnifyingGlass size={22} weight="bold" aria-hidden className="shrink-0 text-white/60" />
         <input

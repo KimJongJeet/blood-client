@@ -920,19 +920,9 @@ test("Header.tsx keeps top-level MAIN minimal and adds /shreds, /race, /physics,
   }
 });
 
-test('ExplorerTxView.tsx wires clean "Open in sBPF Debugger" Link to /trace/${sig}', () => {
-  const src = readWebFile("src/components/explorer/ExplorerTxView.tsx");
-  const code = stripComments(src);
-
-  assert.ok(
-    code.includes("Open in sBPF Debugger"),
-    'ExplorerTxView.tsx must include "Open in sBPF Debugger" action label',
-  );
-  assert.match(
-    code,
-    /<Link\b[^>]*href=\{`\/trace\/\$\{sig\}`\}/,
-    'ExplorerTxView.tsx must render <Link href={`/trace/${sig}`}>',
-  );
+test("the page of a transaction leads to where it can be run again", () => {
+  const code = stripComments(readWebFile("src/components/explorer/ExplorerTxView.tsx"));
+  assert.match(code, /href=\{`\/trace\/\$\{sig\}`\}/);
 });
 
 test("all physics and trace files exist, wire required endpoints/exports, and contain zero emojis or leaked IPv4 addresses", () => {

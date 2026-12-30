@@ -12,11 +12,11 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const { sig } = await params;
   if (!SIGNATURE_RE.test(sig)) {
-    return { title: "Transaction · Explorer, Blood Client" };
+    return { title: "Transaction, Blood Client" };
   }
   return {
-    title: `Tx ${short(sig, 6)} · Explorer, Blood Client`,
-    description: `On-chain Solana transaction breakdown, terminal attribution, anti-masking proof, balance deltas, and program logs for ${sig} on Blood Explorer.`,
+    title: `Transaction ${short(sig, 4)}, Blood Client`,
+    description: "From whom to whom it went, how much it was, and what it did.",
   };
 }
 
