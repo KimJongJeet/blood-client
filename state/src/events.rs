@@ -1168,7 +1168,7 @@ fn format_account_value(
         stale: false,
         data: acct.data.clone(),
     };
-    crate::rpc::encode_pushed_account(&row, form, db)
+    crate::rpc::encode_pushed_account(&acct.pubkey, &row, form, db)
 }
 
 /// Why nobody gets one more socket now.

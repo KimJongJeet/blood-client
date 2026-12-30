@@ -2,12 +2,12 @@
 //! in that bank. What they vote for is in no block, the runtime writes it into the vote accounts by itself.
 
 use super::exact::is_recent;
+use super::native::VoteState;
 use super::refusal::{commitment_param, Refusal};
 use super::{param_arr_get, DispatchOutcome, RpcEngine, ERR_ACCOUNT_STALE};
 use crate::db::StateDb;
 use crate::schedule::SolanaEpochSchedule;
 use crate::types::{decode_pubkey, encode_pubkey};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
@@ -18,81 +18,6 @@ const DELINQUENT_SLOTS: u64 = 128;
 const CREDITS_TOLD: usize = 5;
 
 type Key = [u8; 32];
-/// Latency, slot and number of confirmations.
-type Vote = (u8, u64, u32);
-/// Epoch, credits at its end and at its beginning.
-type Credits = (u64, u64, u64);
-/// From which epoch on who may vote.
-type Voter = (u64, Key);
-
-/// A vote account up to the credits, in every version that it can have. What nobody reads here has an underscore.
-#[derive(Deserialize)]
-enum VoteAccount {
-    /// Older than all that can still vote.
-    V0,
-    V1 {
-        node: Key,
-        _withdrawer: Key,
-        commission: u8,
-        votes: Vec<(u64, u32)>,
-        root: Option<u64>,
-        _voters: Vec<Voter>,
-        _prior_voters: ([(Key, u64, u64); 32], u64, bool),
-        credits: Vec<Credits>,
-    },
-    V3 {
-        node: Key,
-        _withdrawer: Key,
-        commission: u8,
-        votes: Vec<Vote>,
-        root: Option<u64>,
-        _voters: Vec<Voter>,
-        _prior_voters: ([(Key, u64, u64); 32], u64, bool),
-        credits: Vec<Credits>,
-    },
-    V4 {
-        node: Key,
-        _withdrawer: Key,
-        _collectors: [Key; 2],
-        /// In hundredths of a percent: of the inflation rewards, and of the block fees.
-        commissions: [u16; 2],
-        _pending_rewards: u64,
-        _bls_key: Option<(Key, [u8; 16])>,
-        votes: Vec<Vote>,
-        root: Option<u64>,
-        _voters: Vec<Voter>,
-        credits: Vec<Credits>,
-    },
-}
-
-/// What a vote account says about its validator.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Validator {
-    node: Key,
-    commission: u8,
-    last_vote: Option<u64>,
-    root: Option<u64>,
-    credits: Vec<Credits>,
-}
-
-impl Validator {
-    fn read(data: &[u8]) -> Option<Self> {
-        let (node, commission, last_vote, root, credits) = match bincode::deserialize(data).ok()? {
-            VoteAccount::V0 => return None,
-            VoteAccount::V1 { node, commission, votes, root, credits, .. } => {
-                (node, commission, votes.last().map(|vote| vote.0), root, credits)
-            }
-            VoteAccount::V3 { node, commission, votes, root, credits, .. } => {
-                (node, commission, votes.last().map(|vote| vote.1), root, credits)
-            }
-            VoteAccount::V4 { node, commissions, votes, root, credits, .. } => {
-                let percent = (commissions[0] / 100).min(u8::MAX.into()) as u8;
-                (node, percent, votes.last().map(|vote| vote.1), root, credits)
-            }
-        };
-        Some(Self { node, commission, last_vote, root, credits })
-    }
-}
 
 /// What the caller wants to know.
 struct Wanted {
@@ -158,11 +83,11 @@ fn vote_accounts(db: &StateDb, epochs: &SolanaEpochSchedule, wanted: &Wanted) ->
         }
         // A closed vote account does not count any more.
         let Some(row) = account.row else { continue };
-        let Some(validator) = Validator::read(&row.data) else {
+        let Some(validator) = VoteState::read(&key, &row.data) else {
             unknown.push(encode_pubkey(&key));
             continue;
         };
-        let last_vote = validator.last_vote.unwrap_or(0);
+        let last_vote = validator.votes.last().map_or(0, |vote| vote.1);
         let credits = &validator.credits[validator.credits.len().saturating_sub(CREDITS_TOLD)..];
         let voted = last_vote > read.exact_slot.saturating_sub(wanted.delinquent_slots);
         let list = if voted { &mut current } else { &mut delinquent };
@@ -171,7 +96,8 @@ fn vote_accounts(db: &StateDb, epochs: &SolanaEpochSchedule, wanted: &Wanted) ->
             "nodePubkey": encode_pubkey(&validator.node),
             "activatedStake": stake,
             "epochVoteAccount": electing.contains(&key),
-            "commission": validator.commission,
+            "commission": validator.percent(),
+            "inflationRewardsCommissionBps": validator.commissions[0],
             "lastVote": last_vote,
             "epochCredits": credits,
             "rootSlot": validator.root.unwrap_or(0),
@@ -208,7 +134,7 @@ mod tests {
 
     const EPOCH: u64 = 1_129;
     const X: u64 = EPOCH * 432_000 + 1_000;
-    const CREDITS: [Credits; 6] =
+    const CREDITS: [(u64, u64, u64); 6] =
         [(1, 10, 0), (2, 20, 10), (3, 30, 20), (4, 40, 30), (5, 50, 40), (6, 60, 50)];
 
     /// The bytes of a vote account of version 1, 3 or 4.
@@ -272,21 +198,18 @@ mod tests {
 
     #[test]
     fn every_version_of_a_vote_account_is_read() {
+        let read = |data: &[u8]| VoteState::read(&[1; 32], data);
         for version in [1, 3, 4] {
-            let validator = Validator::read(&data(version, [5; 32], 7, 900)).unwrap();
-            let expected = Validator {
-                node: [5; 32],
-                commission: 7,
-                last_vote: Some(900),
-                root: Some(898),
-                credits: CREDITS.to_vec(),
-            };
-            assert_eq!(validator, expected, "version {version}");
+            let state = read(&data(version, [5; 32], 7, 900)).unwrap();
+            assert_eq!((state.node, state.percent(), state.root), ([5; 32], 7, Some(898)), "version {version}");
+            let latency = u8::from(version > 1);
+            assert_eq!(state.votes, [(latency, 899, 1), (latency, 900, 1)], "version {version}");
+            assert_eq!(state.credits, CREDITS, "version {version}");
         }
         // One that was never set up, one that is cut off, and one from the future.
-        assert_eq!(Validator::read(&[0; 3_762]), None);
-        assert_eq!(Validator::read(&data(4, [5; 32], 7, 900)[..300]), None);
-        assert_eq!(Validator::read(&[4; 3_762]), None);
+        assert_eq!(read(&[0; 3_762]), None);
+        assert_eq!(read(&data(4, [5; 32], 7, 900)[..300]), None);
+        assert_eq!(read(&[4; 3_762]), None);
     }
 
     #[tokio::test]
@@ -318,6 +241,7 @@ mod tests {
             "activatedStake": 700,
             "epochVoteAccount": true,
             "commission": 7,
+            "inflationRewardsCommissionBps": 700,
             "lastVote": X - 1,
             "epochCredits": &CREDITS[1..],
             "rootSlot": X - 3,
