@@ -11,10 +11,11 @@ use super::{
     param_arr_get, DispatchOutcome, RpcEngine, ERR_ACCOUNT_STALE, ERR_METHOD_NOT_FOUND, RPC_API_VERSION,
     STAKE_PROGRAM_ID,
 };
+use crate::db::fastload::lower_priority;
 use crate::db::lists::ListOf;
 use crate::db::{StateDb, SYSVAR_CLOCK_ID};
 use crate::types::{decode_pubkey, encode_pubkey};
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -88,6 +89,17 @@ fn count(db: &StateDb) -> Result<Option<Supply>> {
     }))
 }
 
+/// Runs on a thread that lets everything else go first, above all whoever writes the blocks.
+fn aside<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        let work = scope.spawn(|| {
+            lower_priority();
+            work()
+        });
+        work.join().map_err(|_| anyhow!("the work has broken off"))?
+    })
+}
+
 fn answer(supply: Option<&Supply>, tip: u64, at: ReadAt, without_list: bool) -> Result<Value, Refusal> {
     let slot = supply.map_or(0, |supply| supply.slot);
     let tip = tip.max(slot);
@@ -127,7 +139,7 @@ impl RpcEngine {
         let mut last = Arc::clone(&self.supply).lock_owned().await;
         let read = move |db: &StateDb| {
             if last.as_ref().is_none_or(|last| last.slot != db.exact_slot()) {
-                if let Some(supply) = count(db)? {
+                if let Some(supply) = aside(|| count(db))? {
                     *last = Some(supply);
                 }
             }
@@ -204,6 +216,17 @@ mod tests {
         let different = |keys: &[Key]| keys.iter().collect::<HashSet<_>>().len();
         assert_eq!((accounts.len(), withdrawers.len()), (214, 114));
         assert_eq!((different(accounts), different(withdrawers)), (214, 114));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn whoever_counts_lets_everything_else_go_first() {
+        // SAFETY: a plain call; on Linux it takes 0 for the calling thread.
+        let here = || (std::thread::current().id(), unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) });
+        let before = here();
+        let aside = aside(|| Ok(here())).unwrap();
+        assert!(aside.0 != before.0 && aside.1 >= 15, "{aside:?}");
+        assert_eq!(here(), before);
     }
 
     #[tokio::test]
