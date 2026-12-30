@@ -1106,7 +1106,7 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         if plain { l.market.hear_venues(l.bank.store, keys, o.holdings, seal) } else { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
     }
     l.meet(o.events)
-    if want_coin || want_venue { l.market.exp_record_step_tx(t, keys, seal, o, want_venue, made_before, trades_before, mut acc) } else { l.sign_off(seal, keys, writes) }
+    if want_coin || want_venue { l.market.exp_record_step_tx(l.bank.store, t, keys, seal, o, want_venue, made_before, trades_before, mut acc) } else { l.sign_off(seal, keys, writes) }
 }
 
 /// Whether nobody pays for a transaction: there is no such account, it has not enough, or it may not pay.

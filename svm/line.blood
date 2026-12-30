@@ -1082,7 +1082,7 @@ priv fn Live.finish_full_replay_txs(
                 l.market.hear_origin(l.bank.store, o.events, seal, o.origin)
                 if want_venue { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
             }
-            l.market.exp_record_step_tx(t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
+            l.market.exp_record_step_tx(l.bank.store, t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
         } else if exp_read_seal(raw, t.signers) is .Some(ok_seal) {
             let sig_addrs: Vec<Key> = []
             for k_i in 0..keys.len() {
@@ -1506,7 +1506,7 @@ priv fn Live.step(mut l: Live, raw: [u8], mut acc: ExpBlockAcc, mut ring_slot: R
         l.market.hear_origin(l.bank.store, o.events, seal, o.origin)
         if want_venue { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
     }
-    l.market.exp_record_step_tx(t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
+    l.market.exp_record_step_tx(l.bank.store, t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
 }
 
 /// Hands the clerks their next questions, takes what they bring, and anchors `blockHeight`/`transactionCount` once on boot or after any gap.

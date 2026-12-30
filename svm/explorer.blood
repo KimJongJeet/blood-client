@@ -524,9 +524,25 @@ pub fn Market.exp_record_step_funding(
     })
 }
 
+/// A trade in a pool of PumpSwap that the market does not follow. Anybody may make another pool for a coin, even one that stands on its head: there the
+/// coin is what one pays with, and whoever sells SOL to the pool buys the coin.
+@derive(Copy)
+priv struct SideTrade { mint: Key, quote: Key, buy: bool, coins: u64, money: u64 }
+
+/// What such a trade was about. The pool itself says it, behind its mark, a byte, its number and whoever made it.
+priv fn side_trade(store: Store, data: [u8], bought: bool) -> Option<SideTrade> {
+    let pool = store.account(key_at(data, 128))?
+    if pool.owner != POOLS || pool.data.len() < 107 { return .None }
+    let (base, quote) = (key_at(pool.data, 43), key_at(pool.data, 75))
+    let (of_base, of_quote) = (std.bytes.load_u64_le(data, 24), std.bytes.load_u64_le(data, 72))
+    if (base == WRAPPED || base == USDC) && quote != WRAPPED && quote != USDC { return .Some(SideTrade { mint: quote, quote: base, buy: !bought, coins: of_quote, money: of_base }) }
+    .Some(SideTrade { mint: base, quote, buy: bought, coins: of_base, money: of_quote })
+}
+
 /// Records a passing coin or external-venue transaction into `m.explorer` and updates per-block counters.
 pub fn Market.exp_record_step_tx(
     mut m: Market,
+    store: Store,
     t: Transaction,
     keys: [Key],
     seal: [u8; 64],
@@ -556,6 +572,7 @@ pub fn Market.exp_record_step_tx(
     let trade_found = false
     let trade_money_raw: u64 = 0
     let trade_is_sol = false
+    let aside: Option<SideTrade> = .None
 
     for i in 0..o.events.len() {
         let ev: view Event = o.events[i]
@@ -596,6 +613,8 @@ pub fn Market.exp_record_step_tx(
                     trade_is_sol = m.coins[place].quote == WRAPPED
                     if fallback_prog == SYSTEM { fallback_prog = POOLS }
                 }
+            } else if aside is .None {
+                aside = side_trade(store, data, tag == COIN_BOUGHT)
             }
         }
     }
@@ -638,6 +657,9 @@ pub fn Market.exp_record_step_tx(
     } else if trade_found {
         kind = if trade_buy { EXP_KIND_BUY } else { EXP_KIND_SELL }
         mint = trade_mint
+    } else if aside is .Some(one) {
+        kind = if one.buy { EXP_KIND_BUY } else { EXP_KIND_SELL }
+        mint = one.mint
     }
 
     if trade_found {
@@ -676,6 +698,15 @@ pub fn Market.exp_record_step_tx(
         if m.find(created_mint) is .Some(place) {
             price_usd = m.dollars(place).to_f32()
         }
+    } else if aside is .Some(one) {
+        let paid = one.money.to_f64() / (coin_unit(store, one.quote) ?? 1_000_000.0)
+        let coins = one.coins.to_f64() / coin_small(store, one.mint)
+        let rate = m.rate(one.quote)
+        tokens = coins.to_f32()
+        usd = (paid * rate).to_f32()
+        if coins > 0.0 { price_usd = (paid * rate / coins).to_f32() }
+        sol_lamports = if one.quote == WRAPPED { one.money } else if m.sol > 0.0 { (paid * rate / m.sol * 1_000_000_000.0).to_u64() } else { 0 }
+        if fallback_prog == SYSTEM { fallback_prog = POOLS }
     } else if o.holdings.len() > 0 {
         let picked_idx: u64 = NO_PLACE
         for i in 0..o.holdings.len() {
@@ -1054,6 +1085,7 @@ priv struct ExpPos {
     worth_usd: f64
     bought_usd: f64
     sold_usd: f64
+    gain_usd: f64
     buys: u32
     sells: u32
     early: bool
@@ -1082,6 +1114,18 @@ priv struct ExpMaskAgg {
     decoy: u8
     mask_kind: u8
     count: u32
+}
+
+/// What somebody has made with a coin, in dollars, if one costs `price`. Only coins that were bought count: whatever was sent to a wallet is no profit,
+/// whether it is still there or has been sold, and whatever a wallet has given away is no loss.
+priv fn CoinWallet.gain(w: CoinWallet, small: f64, price: f64) -> f64 {
+    let bought = w.coins_bought.to_f64()
+    let has = w.amount.to_f64() / small
+    let seen = has + w.coins_sold.to_f64()
+    if bought <= 0.0 || seen <= 0.0 { return 0.0 }
+    let (back, cost) = (w.sold.to_f64() + has * price, w.bought.to_f64())
+    let out = if seen > bought { back * (bought / seen) - cost } else { back - cost * (seen / bought) }
+    if out.is_finite() { out } else { 0.0 }
 }
 
 priv fn exp_pos_better(a: ExpPos, b: ExpPos) -> bool {
@@ -1235,6 +1279,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
     let total_bought_usd: f64 = 0.0
     let total_sold_usd: f64 = 0.0
     let total_holdings_usd: f64 = 0.0
+    let pnl_usd: f64 = 0.0
     let early_count: u64 = 0
     let hidden_split_count: u64 = 0
 
@@ -1267,6 +1312,9 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
         if bought_usd.is_finite() { total_bought_usd += bought_usd }
         if sold_usd.is_finite() { total_sold_usd += sold_usd }
         if worth_usd.is_finite() { total_holdings_usd += worth_usd }
+        // What a coin costs that nobody follows is not known, and neither is what somebody has made with it.
+        let gain_usd = if w.amount > 0 && price_usd <= 0.0 { 0.0 } else { w.gain(c.small, price_usd) }
+        pnl_usd += gain_usd
         if w.early { early_count += 1 }
         if w.buys == 0 && w.received > 0 { hidden_split_count += 1 }
 
@@ -1277,6 +1325,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
                 worth_usd,
                 bought_usd,
                 sold_usd,
+                gain_usd,
                 buys: w.buys,
                 sells: w.sells,
                 early: w.early,
@@ -1370,7 +1419,6 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
         }
     }
 
-    let pnl_usd = total_sold_usd + total_holdings_usd - total_bought_usd
     out.push_str(",\"stats\":{\"coinsTraded\":")
     out.push_u64(coins_traded)
     out.push_str(",\"holdingsCount\":")
@@ -1392,7 +1440,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
     out.push_str(",\"hiddenSplitCount\":")
     out.push_u64(hidden_split_count)
 
-    // Positions array: ["mint","symbol","name",amount,worthUsd,boughtUsd,soldUsd,buys,sells,early_01,firstSlot,received]
+    // Positions array: ["mint","symbol","name",amount,worthUsd,boughtUsd,soldUsd,pnlUsd,buys,sells,early_01,firstSlot,received]
     out.push_str("},\"positions\":[")
     for i in 0..positions.len() {
         let p = positions[i]
@@ -1408,6 +1456,7 @@ priv fn Market.page_explorer_address(m: Market, store: Store, addr: Key) -> Vec<
         page_next(mut out, p.worth_usd)
         page_next(mut out, p.bought_usd)
         page_next(mut out, p.sold_usd)
+        page_next(mut out, p.gain_usd)
         page_count(mut out, p.buys.to_u64())
         page_count(mut out, p.sells.to_u64())
         page_count(mut out, if p.early { 1 } else { 0 })

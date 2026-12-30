@@ -44,6 +44,28 @@ priv fn exp_test_block_frame(slot: u64, parent: u64, made_ms: u64, late_ms: u64,
     out.into_vec()
 }
 
+/// What the page of a wallet says that it has made, the same in all and for its only coin.
+priv fn gain_told(l: Live, who: Key) -> f64 {
+    let page = paged(l, "/market/explorer/address/${who.text()}")
+    exp_assert_valid_json(page)
+    let raw = std.bytes.of_str(page)
+    let (word, at, row) = (std.bytes.of_str("\"pnlUsd\":"), 0u64, std.bytes.of_str("\"positions\":[["))
+    while at + word.len() < raw.len() && !std.bytes.eq(raw[at..at + word.len()], word) { at += 1 }
+    let total = figure(told_until(raw, at + word.len()))
+    while at + row.len() < raw.len() && !std.bytes.eq(raw[at..at + row.len()], row) { at += 1 }
+    at += row.len()
+    for _ in 0..7 { while at < raw.len() && raw[at] != ',' { at += 1 }; at += 1 }
+    assert near(figure(told_until(raw, at)), total)
+    total
+}
+
+/// The text from there to the next comma.
+priv fn told_until(raw: [u8], from: u64) -> str {
+    let to = from
+    while to < raw.len() && raw[to] != ',' { to += 1 }
+    std.text.from_utf8_lossy(raw[from..to])
+}
+
 test "exp_parse_seal roundtrips with page_seal and rejects invalid signatures" {
     let samples: [[u8; 64]; 4] = [
         [1; 64],
@@ -176,7 +198,7 @@ test "explorer overview, block, tx, and step-tx hooks emit exact JSON for births
         refusal: .None, units: 95_000, events: [birth_named(mint, maker, "Explorer Coin", "EXPC", "https://example.com/expc.json", false)],
         holdings: [], doubt: false, origin: ORIGIN_EMPTY, log: [],
     }
-    l.market.exp_record_step_tx(birth_tx, birth_tx.keys, birth_seal, birth_outcome, false, made_before, trades_before, mut acc)
+    l.market.exp_record_step_tx(l.bank.store, birth_tx, birth_tx.keys, birth_seal, birth_outcome, false, made_before, trades_before, mut acc)
     assert acc.births == 1 && acc.swaps == 0 && acc.masked_count == 0
 
     // 2. Simulate a masked buy swap (custom bot spoofing Photon with dust fee).
@@ -204,7 +226,7 @@ test "explorer overview, block, tx, and step-tx hooks emit exact JSON for births
         events: [deal_told(mint, trader, true, 2_000_000_000, 13_100_000_000_000, 32_000_000_000, 1_060_000_000_000_000, 0, SYSTEM, (0, 0))],
         holdings: move swap_holdings, doubt: false, origin: spoof_origin, log: [],
     }
-    l.market.exp_record_step_tx(swap_tx, swap_tx.keys, swap_seal, swap_outcome, false, made_before2, trades_before2, mut acc)
+    l.market.exp_record_step_tx(l.bank.store, swap_tx, swap_tx.keys, swap_seal, swap_outcome, false, made_before2, trades_before2, mut acc)
     assert acc.births == 1 && acc.swaps == 1 && acc.masked_count == 1
 
     // 3. Simulate a direct token transfer (no events, only holdings delta).
@@ -223,7 +245,7 @@ test "explorer overview, block, tx, and step-tx hooks emit exact JSON for births
     let xfer_outcome = Outcome {
         refusal: .None, units: 6_400, events: [], holdings: move xfer_holdings, doubt: false, origin: ORIGIN_EMPTY, log: [],
     }
-    l.market.exp_record_step_tx(xfer_tx, xfer_tx.keys, xfer_seal, xfer_outcome, false, l.market.made, l.market.trades, mut acc)
+    l.market.exp_record_step_tx(l.bank.store, xfer_tx, xfer_tx.keys, xfer_seal, xfer_outcome, false, l.market.made, l.market.trades, mut acc)
 
     // Record the block with accumulated counters.
     let hash10 = synth_key(18, 0xe2)
@@ -261,6 +283,88 @@ test "explorer overview, block, tx, and step-tx hooks emit exact JSON for births
     assert paged(l, "/market/explorer/tx/not-a-valid-sig") == "none"
     assert paged(l, "/market/explorer/block/999999999") == "none"
     assert paged(l, "/market/explorer/block/notanumber") == "none"
+}
+
+/// What PumpSwap tells of a trade: so much of what the pool has as its base went one way, and so much of its quote the other.
+priv fn side_deal(pool: Key, bought: bool, base: u64, quote: u64) -> Event {
+    let data = Vec.zeroed_u8(400)
+    Vec.copy_from_slice(mut data, 0, COIN_TOLD, 0, 8)
+    data.put_u64_le(8, if bought { COIN_BOUGHT } else { COIN_SOLD })
+    data.put_u64_le(24, base)
+    data.put_u64_le(72, quote)
+    Vec.copy_from_slice(mut data, 128, pool.bytes, 0, 32)
+    Event { program: POOLS, data: move data }
+}
+
+/// A pool that somebody has made on his own.
+priv fn put_side_pool(mut store: Store, pool: Key, base: Key, quote: Key) {
+    let data = Vec.zeroed_u8(301)
+    data.put_u64_le(0, POOL_MARK)
+    Vec.copy_from_slice(mut data, 43, base.bytes, 0, 32)
+    Vec.copy_from_slice(mut data, 75, quote.bytes, 0, 32)
+    store.put(pool, Account { owner: POOLS, lamports: 1, data: move data, executable: false })
+}
+
+test "a trade in a pool that the market does not follow is told as one, also if the pool stands on its head" {
+    let l = calm_live()
+    l.market.slot = 521_000_020
+    l.market.now = 1_800_600_000
+    l.market.sol = 60.0
+    let (mint, trader) = (synth_key(20, 0xe4), synth_key(21, 0xe4))
+    l.market.births(l.bank.store, [birth_named(mint, synth_key(22, 0xe4), "Project", "P27", "https://example.com/p27.json", false)])
+    put_spl_mint(mut l.bank.store, mint, 1_000_000_000_000_000, 6)
+    let (upright, over) = (synth_key(23, 0xe4), synth_key(24, 0xe4))
+    put_side_pool(mut l.bank.store, upright, mint, WRAPPED)
+    put_side_pool(mut l.bank.store, over, WRAPPED, mint)
+    let acc = ExpBlockAcc { births: 0, swaps: 0, fundings: 0, masked_count: 0 }
+    // Two SOL for 100 coins, and 100 coins for two SOL, in each of the pools. There and back again is told by what came first.
+    let told: Vec<(Vec<Event>, str)> = [
+        ([side_deal(upright, true, 100_000_000, 2_000_000_000)], "1"),
+        ([side_deal(upright, false, 100_000_000, 2_000_000_000)], "2"),
+        ([side_deal(over, false, 2_000_000_000, 100_000_000)], "1"),
+        ([side_deal(over, true, 2_000_000_000, 100_000_000)], "2"),
+        ([side_deal(over, false, 2_000_000_000, 100_000_000), side_deal(over, true, 1_990_000_000, 100_000_000)], "1"),
+    ]
+    for i in 0..told.len() {
+        let seal = exp_test_seal(i + 40, 0x64)
+        let holdings: Vec<Holding> = [Holding { account: synth_key(25, 0xe4), mint, owner: trader, before: 5_000_000, after: 5_000_100 }]
+        let t = Transaction {
+            kind: 0, signers: 1, keys: [trader, POOLS], writable: [true, false], own: 2,
+            orders: [Order { program: 1, accounts: 0, count: 0, data: 0, length: 0 }], lendings: [], hash: SYSTEM,
+            terms: Terms { units: 50_000, heap: 32_768, loaded: 0, tip: 0 },
+        }
+        let events: Vec<Event> = []
+        for one in told[i].0 { events.push(Event { program: one.program, data: one.data.clone() }) }
+        let o = Outcome { refusal: .None, units: 6_400, events: move events, holdings: move holdings, doubt: false, origin: ORIGIN_EMPTY, log: [] }
+        l.market.exp_record_step_tx(l.bank.store, t, t.keys, seal, o, false, l.market.made, l.market.trades, mut acc)
+        let page = paged(l, "/market/explorer/tx/${page_seal(seal)}")
+        assert page.contains("\"kind\":${told[i].1},\"signer\":\"${trader.text()}\",\"mint\":\"${mint.text()}\",\"symbol\":\"P27\"")
+        assert page.contains("\"sol\":2.0,\"usd\":120.0,\"tokens\":100.0,\"priceUsd\":1.2") && page.contains("\"program\":\"${POOLS.text()}\"")
+    }
+}
+
+test "what was sent to a wallet is no profit, and what it has given away is no loss" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    let (mint, buyer, friend, stranger) = (synth_key(30, 0xe5), synth_key(31, 0xe5), synth_key(32, 0xe5), synth_key(33, 0xe5))
+    l.market.births(l.bank.store, [birth_named(mint, synth_key(34, 0xe5), "Gift", "GIFT", "https://example.com/gift.json", false)])
+    // Two wallets buy ten million for one SOL each. Then the price goes up by a half.
+    for who in [buyer, friend] {
+        l.market.hold([Holding { account: Key { bytes: std.crypto.sha256(who.bytes) }, mint, owner: who, before: 0, after: 10_000_000_000_000 }])
+        l.market.hear(l.bank.store, [deal_told(mint, who, true, 1_000_000_000, 10_000_000_000_000, 100_000_000_000, 1_000_000_000_000_000, 0, SYSTEM, (0, 0))], [7; 64])
+    }
+    l.market.hear(l.bank.store, [deal_told(mint, stranger, true, 1_000_000_000, 10_000_000_000_000, 150_000_000_000, 1_000_000_000_000_000, 0, SYSTEM, (0, 0))], [8; 64])
+    let price = l.market.dollars(l.market.find(mint) ?? 0)
+    assert near(price, 0.000_015)
+    assert near(gain_told(l, buyer), 50.0) && near(gain_told(l, friend), 50.0)
+    // One of them sends all that it has to the other one. Neither has made or lost a dollar by that, and whoever has only been given some has made nothing.
+    l.market.hold([
+        Holding { account: synth_key(40, 0xe5), mint, owner: buyer, before: 10_000_000_000_000, after: 0 },
+        Holding { account: synth_key(41, 0xe5), mint, owner: friend, before: 10_000_000_000_000, after: 15_000_000_000_000 },
+        Holding { account: synth_key(42, 0xe5), mint, owner: synth_key(43, 0xe5), before: 0, after: 5_000_000_000_000 },
+    ])
+    assert near(gain_told(l, buyer), 0.0) && near(gain_told(l, friend), 50.0) && near(gain_told(l, synth_key(43, 0xe5)), 0.0)
 }
 
 test "explorer address page serves 3-hop fundingChain, fundedChildren, mintInfo+safety, positions, trades, terminals, maskEvents, and all kinds" {
