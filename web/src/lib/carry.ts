@@ -1,5 +1,6 @@
 import type { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { ask, Said } from "./ask.ts";
+import { calcSolanaRentExemption } from "./blood-chain-pure.ts";
 import { BLOOD_DIRECT_RPC_URL, getBloodStateSnapshot } from "./blood-socket.ts";
 import { JITO_TIP_ACCOUNTS } from "./jito.ts";
 import { follow, type Given, type Journey, type Look, PATIENCE_MS } from "./journey.ts";
@@ -685,9 +686,22 @@ export const depositSolToInstant = (fromExternal: string, toInstant: string, lam
     "external",
   );
 
-/** Withdraws native SOL from the local Instant Trade Wallet to any destination address with zero wallet popup. */
-export const withdrawSolFromInstant = (fromInstant: string, toDestination: string, lamports: bigint, tell: Tell) =>
-  run(
+/** The chain keeps an account that holds nothing at all or at least this much. Whatever would leave less in it fails. */
+export const LEAST_LEFT = BigInt(calcSolanaRentExemption(0));
+
+/** What sending SOL costs in lamports, at this price of a compute unit: a signature, and all the units that are asked for. */
+export const costOfSending = (microLamports: number): bigint =>
+  5_000n + (BigInt(UNITS) * BigInt(microLamports) + 999_999n) / 1_000_000n;
+
+/**
+ * Withdraws native SOL from the local Instant Trade Wallet to any destination address with zero wallet popup. With
+ * `{ all }`, the balance of the wallet, everything goes that the fee leaves: to the lamport, because the chain refuses to
+ * leave a little behind.
+ */
+export async function withdrawSolFromInstant(fromInstant: string, toDestination: string, amount: bigint | { all: bigint }, tell: Tell) {
+  const priorityFeeMicroLamports = await resolveLivePriorityFeeMicroLamports();
+  const lamports = typeof amount === "bigint" ? amount : amount.all - costOfSending(priorityFeeMicroLamports);
+  return run(
     fromInstant,
     tell,
     async () => {
@@ -698,7 +712,9 @@ export const withdrawSolFromInstant = (fromInstant: string, toDestination: strin
       return [{ instructions: [t.web3.SystemProgram.transfer({ fromPubkey, toPubkey, lamports })], elsewhere: true }];
     },
     "instant",
+    { priorityFeeMicroLamports },
   );
+}
 
 /** Withdraws an SPL or Token-2022 token from the local Instant Trade Wallet to any destination address with zero wallet popup. */
 export const withdrawTokenFromInstant = (

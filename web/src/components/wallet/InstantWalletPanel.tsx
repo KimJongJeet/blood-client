@@ -20,10 +20,18 @@ import {
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ask } from "@/lib/ask";
 import { elsewhere } from "@/lib/block";
-import { depositSolToInstant, type Stage, withdrawSolFromInstant, withdrawTokenFromInstant } from "@/lib/carry";
+import {
+  costOfSending,
+  depositSolToInstant,
+  LEAST_LEFT,
+  type Stage,
+  withdrawSolFromInstant,
+  withdrawTokenFromInstant,
+} from "@/lib/carry";
 import { toClipboard } from "@/lib/clipboard";
 import { short } from "@/lib/format";
 import { readHoldings, useHoldings } from "@/lib/holdings";
+import { usePriorityFees } from "@/lib/priority-fee";
 import { dollars, fromUnits, type Held, nice, SOL_MINT, toNumber, toUnits } from "@/lib/token";
 import { useCommon } from "@/lib/tokens";
 import {
@@ -50,7 +58,6 @@ type ActionPanel = "overview" | "deposit" | "withdraw" | "backup";
 
 const SOL_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const DEPOSIT_PRESETS = ["0.25", "0.5", "1", "2"] as const;
-const FEE_RESERVE_LAMPORTS = 5_000n;
 const SAFETY_SOL_THRESHOLD = 1_000_000n; // 0.001 SOL
 const KEY_AUTO_HIDE_SECONDS = 30;
 
@@ -94,6 +101,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   );
   const held = useHoldings();
   const common = useCommon();
+  const sendingCost = costOfSending(usePriorityFees().microLamports);
 
   // Live balances for Instant and External wallets.
   const [instantSnap, setInstantSnap] = useState<WalletSnapshot>(EMPTY_SNAPSHOT);
@@ -117,7 +125,8 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   // Withdraw state.
   const [withdrawTo, setWithdrawTo] = useState(externalAddress ?? "");
   const destinationEdited = useRef(false);
-  const [withdrawAmount, setWithdrawAmount] = useState("");
+  const [withdrawTyped, setWithdrawTyped] = useState("");
+  const [withdrawAll, setWithdrawAll] = useState(false);
   const [withdrawStage, setWithdrawStage] = useState<Stage | null>(null);
   const [tokenStages, setTokenStages] = useState<Record<string, Stage>>({});
 
@@ -344,8 +353,16 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const depositBusy = stageBusy(depositStage);
   const depositExceedsExternal = externalSol !== null && depositLamports > externalSol;
   const depositLeavesNoFee =
-    externalSol !== null && !depositExceedsExternal && depositLamports > 0n && externalSol - depositLamports < FEE_RESERVE_LAMPORTS;
-  const canDeposit = Boolean(externalAddress) && depositLamports > 0n && !depositExceedsExternal && !depositLeavesNoFee && !depositBusy;
+    externalSol !== null && !depositExceedsExternal && depositLamports > 0n && externalSol - depositLamports < sendingCost;
+  const depositTooSmall = instantSol === 0n && depositLamports > 0n && depositLamports < LEAST_LEFT;
+  const depositProblem = depositExceedsExternal
+    ? `${externalName} does not hold that much.`
+    : depositLeavesNoFee
+      ? `Leave at least ${fromUnits(sendingCost, 9)} SOL in ${externalName} for the network fee.`
+      : depositTooSmall
+        ? `A new wallet needs at least ${fromUnits(LEAST_LEFT, 9)} SOL.`
+        : null;
+  const canDeposit = Boolean(externalAddress) && depositLamports > 0n && depositProblem === null && !depositBusy;
 
   const handleDeposit = async () => {
     if (!externalAddress || !canDeposit) return;
@@ -371,38 +388,46 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
           ? "Destination cannot be this Instant Wallet."
           : null;
 
-  const maxWithdrawLamports =
-    instantSol !== null && instantSol > FEE_RESERVE_LAMPORTS ? instantSol - FEE_RESERVE_LAMPORTS : 0n;
-  const withdrawLamports = toUnits(withdrawAmount, 9);
+  const maxWithdrawLamports = instantSol !== null && instantSol > sendingCost ? instantSol - sendingCost : 0n;
+  const withdrawAmount = withdrawAll ? fromUnits(maxWithdrawLamports, 9) : withdrawTyped;
+  const withdrawLamports = withdrawAll ? maxWithdrawLamports : toUnits(withdrawTyped, 9);
   const withdrawBusy = stageBusy(withdrawStage);
   const anyTokenWithdrawing = Object.values(tokenStages).some((s) => stageBusy(s));
-  const withdrawExceedsBalance = instantSol !== null && withdrawLamports > instantSol;
-  const withdrawNeedsFeeReserve =
-    instantSol !== null && !withdrawExceedsBalance && withdrawLamports > maxWithdrawLamports && withdrawLamports > 0n;
+  const withdrawLeaves = maxWithdrawLamports - withdrawLamports;
+  const withdrawProblem =
+    instantSol === null || withdrawLamports <= 0n
+      ? null
+      : withdrawLamports > instantSol
+        ? "This wallet does not hold that much."
+        : withdrawLeaves < 0n
+          ? `Leave ${fromUnits(sendingCost, 9)} SOL for the network fee, or press Max.`
+          : withdrawLeaves > 0n && withdrawLeaves < LEAST_LEFT
+            ? `Leave at least ${fromUnits(LEAST_LEFT + sendingCost, 9)} SOL, or press Max to take out everything.`
+            : null;
   const canWithdrawSol =
     validDestination &&
     withdrawLamports > 0n &&
     withdrawLamports <= maxWithdrawLamports &&
+    withdrawProblem === null &&
     !withdrawBusy &&
     !anyTokenWithdrawing;
 
-  const setWithdrawFraction = (num: bigint, den: bigint) => {
-    if (maxWithdrawLamports <= 0n) {
-      setWithdrawAmount("0");
-      return;
-    }
-    const share = (maxWithdrawLamports * num) / den;
-    setWithdrawAmount(fromUnits(share, 9));
+  const setWithdrawShare = (percent: bigint) => {
+    setWithdrawAll(percent === 100n);
+    setWithdrawTyped(fromUnits((maxWithdrawLamports * percent) / 100n, 9));
     setWithdrawStage(null);
   };
 
   const handleWithdrawSol = async () => {
-    if (!canWithdrawSol) return;
+    if (!canWithdrawSol || instantSol === null) return;
     setWithdrawStage(null);
-    await withdrawSolFromInstant(instantAddress, trimmedDest, withdrawLamports, (stage) => {
+    // Everything goes by the balance, not by the amount on the screen: the fee may have moved since Max was pressed.
+    const amount = withdrawLeaves === 0n ? { all: instantSol } : withdrawLamports;
+    await withdrawSolFromInstant(instantAddress, trimmedDest, amount, (stage) => {
       setWithdrawStage(stage);
       if (stage.at === "done") {
-        setWithdrawAmount("");
+        setWithdrawTyped("");
+        setWithdrawAll(false);
         void refreshBalances();
       }
     });
@@ -713,13 +738,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                   </span>
                 </div>
 
-                {(depositExceedsExternal || depositLeavesNoFee) && (
-                  <p className="mt-2 text-[12.5px] text-down">
-                    {depositExceedsExternal
-                      ? `Exceeds your ${externalName} balance.`
-                      : `Leave at least 0.000005 SOL in ${externalName} for network fee.`}
-                  </p>
-                )}
+                {depositProblem && <p className="mt-2 text-[12.5px] text-down">{depositProblem}</p>}
 
                 <button
                   type="button"
@@ -885,7 +904,8 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                   disabled={withdrawBusy}
                   value={withdrawAmount}
                   onChange={(event) => {
-                    setWithdrawAmount(sanitizeDecimalInput(event.target.value));
+                    setWithdrawTyped(sanitizeDecimalInput(event.target.value));
+                    setWithdrawAll(false);
                     setWithdrawStage(null);
                   }}
                   className="h-11 w-full rounded-[10px] border border-white/15 bg-ink pl-9 pr-12 text-[15px] font-semibold tabular-nums text-white outline-none placeholder:text-white/35 focus:border-accent"
@@ -899,7 +919,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                 <button
                   type="button"
                   disabled={withdrawBusy || maxWithdrawLamports <= 0n}
-                  onClick={() => setWithdrawFraction(25n, 100n)}
+                  onClick={() => setWithdrawShare(25n)}
                   className="h-8 rounded-[8px] border border-white/12 bg-ink text-[12.5px] font-semibold text-white/80 transition-colors hover:border-white/30 hover:text-white disabled:opacity-40"
                 >
                   25%
@@ -907,7 +927,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                 <button
                   type="button"
                   disabled={withdrawBusy || maxWithdrawLamports <= 0n}
-                  onClick={() => setWithdrawFraction(50n, 100n)}
+                  onClick={() => setWithdrawShare(50n)}
                   className="h-8 rounded-[8px] border border-white/12 bg-ink text-[12.5px] font-semibold text-white/80 transition-colors hover:border-white/30 hover:text-white disabled:opacity-40"
                 >
                   50%
@@ -915,19 +935,16 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                 <button
                   type="button"
                   disabled={withdrawBusy || maxWithdrawLamports <= 0n}
-                  onClick={() => setWithdrawFraction(1n, 1n)}
+                  onClick={() => setWithdrawShare(100n)}
                   className="h-8 rounded-[8px] border border-white/12 bg-ink text-[12.5px] font-semibold text-white/80 transition-colors hover:border-white/30 hover:text-white disabled:opacity-40"
                 >
                   Max
                 </button>
               </div>
 
-              {(withdrawExceedsBalance || withdrawNeedsFeeReserve) && (
-                <p className="mt-2 text-[12.5px] text-down">
-                  {withdrawExceedsBalance
-                    ? "Exceeds Instant Wallet SOL balance."
-                    : "Reserve 0.000005 SOL for the network transaction fee."}
-                </p>
+              {withdrawProblem && <p className="mt-2 text-[12.5px] text-down">{withdrawProblem}</p>}
+              {withdrawAll && nonSolTokens.length > 0 && (
+                <p className="mt-2 text-[12.5px] text-white/65">Send the tokens first: that costs a little SOL.</p>
               )}
 
               <button
