@@ -46,9 +46,17 @@ fn store(rows: &[(Key, StoredAccount)]) -> (TempDir, StateDb) {
     (dir, db)
 }
 
-fn count_of(db: &StateDb, supply: u64) -> Count {
-    let facts = MintFacts { program: SPL_TOKEN_PROGRAM_ID, decimals: 6, supply };
+/// A mint without anything special.
+fn plain(supply: u64) -> MintFacts {
+    MintFacts::of(&row(SPL_TOKEN_PROGRAM_ID, 1, vec![0; 82]), 6, supply)
+}
+
+fn count_with(db: &StateDb, facts: MintFacts) -> Count {
     db.picture_as_it_is().count_holders(&MINT, facts, &Most::everything()).unwrap().unwrap()
+}
+
+fn count_of(db: &StateDb, supply: u64) -> Count {
+    count_with(db, plain(supply))
 }
 
 fn owners(count: &Count) -> Vec<(Key, u64, u32)> {
@@ -139,7 +147,17 @@ fn what_lies_in_a_pool_a_lock_or_at_a_dead_address_is_held_by_nobody() {
     assert_eq!(count.places(&[b, wallet(7), curve, b]), [Some(9), None, Some(1), Some(9)]);
     // Behind an owner that has sold since then the list goes on where it was.
     assert_eq!((count.place_behind(200, &locked), count.place_behind(6, &a), count.place_behind(0, &a)), (3, 9, 10));
+}
 
+#[test]
+fn of_too_many_owners_without_a_key_only_the_accounts_of_the_largest_are_read() {
+    let curves: Vec<(Key, u64)> = (0..8).map(|n| (address(false, n), 80 - n as u64)).collect();
+    let mut rows = tokens(&curves);
+    rows.extend(curves.iter().map(|(owner, _)| (*owner, row(PUMP, 1, CURVE.to_vec()))));
+    let (_dir, db) = store(&rows);
+    let count = count_of(&db, 612);
+    let named = count.owners.iter().take_while(|holder| holder.what.name() == Some("pump.fun")).count();
+    assert_eq!((named, count.holders(), count.pools, count.complete), (MOST_ASKED, 2, 465, true));
 }
 
 #[test]
@@ -190,13 +208,30 @@ fn the_accounts_that_own_vaults_begin_with_the_names_of_their_kinds() {
         ("Moonshot", "CurveAccount"),
         ("Jupiter Lock", "VestingEscrow"),
         ("Token vesting", "Vesting"),
+        ("pump.fun fees", "BuybackVault"),
     ];
-    let begins = KNOWN.iter().filter(|known| known.1 != 0).map(|(_, begin, _, name)| (*name, begin.to_be_bytes()));
+    // How Magna calls them is not known.
+    let named = KNOWN.iter().filter(|(_, begin, _, name)| *begin != 0 && *name != "Magna");
     let hashed = kinds.map(|(name, kind)| {
         let hash = crate::proof::sha256(format!("account:{kind}").as_bytes());
         (name, *hash.first_chunk().unwrap())
     });
-    assert_eq!(begins.collect::<Vec<_>>(), hashed);
+    assert_eq!(named.map(|(_, begin, _, name)| (*name, begin.to_be_bytes())).collect::<Vec<_>>(), hashed);
+}
+
+#[test]
+fn whoever_gets_the_fees_of_pump_fun_is_a_holder_with_a_name() {
+    let vault = address(false, 0);
+    let wallet_of_theirs = decode_base58_32("62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV");
+    let fees = decode_base58_32("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ");
+    let mut rows = tokens(&[(vault, 9), (wallet_of_theirs, 8), (wallet(0), 7)]);
+    rows.push((vault, row(fees, 1, 0x99a64790b3bd89fb_u64.to_be_bytes().to_vec())));
+    let (_dir, db) = store(&rows);
+    let count = count_of(&db, 24);
+    let names: Vec<_> = count.owners.iter().map(|holder| (holder.what.kind(), holder.what.name())).collect();
+    let theirs = (Kind::Program, Some("pump.fun fees"));
+    assert_eq!(names, [theirs, theirs, (Kind::Wallet, None)]);
+    assert_eq!((count.holders(), count.top[0], count.rank(0)), (3, 24, Some(1)));
 }
 
 #[test]
@@ -228,12 +263,55 @@ fn an_entry_that_an_older_version_has_left_behind_counts_for_nothing() {
     let count = count_of(&db, 15);
     assert_eq!((owners(&count), count.complete), (vec![(b, 10, 1), (a, 5, 1)], true));
 
-    // What is missing cannot be found that way. The program that lets accounts have less says so itself.
-    assert!(!count_of(&db, 16).complete);
-    let facts = |program| MintFacts { program, decimals: 6, supply: 16 };
-    let of = |facts| db.picture_as_it_is().count_holders(&MINT, facts, &Most::everything()).unwrap().unwrap();
-    assert!(of(facts(TOKEN_2022_PROGRAM_ID)).complete);
-    assert!(!of(MintFacts { supply: 14, ..facts(TOKEN_2022_PROGRAM_ID) }).complete);
+    // What is not there cannot be found that way.
+    let count = count_of(&db, 16);
+    assert_eq!((count.complete, count.missing, count.withheld), (false, 1, 0));
+    let count = count_of(&db, 14);
+    assert_eq!((count.complete, count.missing), (false, 0));
+}
+
+#[test]
+fn fees_that_nobody_has_collected_yet_are_not_missing() {
+    let extended = |mut account: StoredAccount, mark: u8, kind: u16, value: &[u8]| {
+        account.owner = TOKEN_2022_PROGRAM_ID;
+        account.data.resize(165, 0);
+        account.data.push(mark);
+        account.data.extend(kind.to_le_bytes());
+        account.data.extend((value.len() as u16).to_le_bytes());
+        account.data.extend(value);
+        account
+    };
+    let mut config = [0; 108];
+    config[64] = 6;
+    let mint = extended(row(TOKEN_2022_PROGRAM_ID, 1, vec![0; 82]), 1, 1, &config);
+    let with_fee = |owner: &Key, amount: u64, fee: u64| extended(token(owner, amount), 2, 2, &fee.to_le_bytes());
+    let (a, b, c) = (wallet(0), wallet(1), wallet(2));
+    let rows = [([1; 32], with_fee(&a, 10, 1)), ([2; 32], with_fee(&b, 5, 2)), ([3; 32], with_fee(&c, 0, 4))];
+    let (_dir, db) = store(&rows);
+    let of = |supply: u64| {
+        let count = count_with(&db, MintFacts::of(&mint, 6, supply));
+        assert_eq!((owners(&count), count.top[0]), (vec![(a, 10, 1), (b, 5, 1)], 15));
+        (count.complete, count.withheld, count.missing)
+    };
+    assert_eq!(of(28), (true, 13, 0));
+    assert_eq!(of(30), (false, 13, 2));
+    // If the rest is in the mint, nobody looks into the accounts.
+    assert_eq!(of(21), (true, 6, 0));
+    // Without the time to look into them there is still a list.
+    let no_time = Most { until: Some(Instant::now()), ..Most::everything() };
+    let count = db.picture_as_it_is().count_holders(&MINT, MintFacts::of(&mint, 6, 28), &no_time).unwrap().unwrap();
+    assert_eq!((owners(&count).len(), count.complete, count.withheld, count.missing), (2, false, 6, 7));
+
+    // An index that does not have all empty accounts cannot say where the rest is.
+    db.apply_layer(layer(100, 200, &[([3; 32], row(SYSTEM_PROGRAM_ID, 0, Vec::new()))]), false).unwrap();
+    db.forget_empty_holders_for_tests();
+    assert_eq!(of(28), (false, 9, 4));
+
+    // A coin without fees has no excuse, also not one of this program.
+    let of_theirs = |account: StoredAccount| StoredAccount { owner: TOKEN_2022_PROGRAM_ID, ..account };
+    let (_dir, db) = store(&[([1; 32], of_theirs(token(&a, 10)))]);
+    let count = count_with(&db, MintFacts::of(&row(TOKEN_2022_PROGRAM_ID, 1, vec![0; 82]), 6, 12));
+    assert_eq!((count.complete, count.withheld, count.missing), (false, 0, 2));
 }
 
 #[test]
@@ -243,12 +321,13 @@ fn of_too_many_accounts_only_the_largest_are_counted() {
     let (_dir, db) = store(&tokens(&accounts));
     let count = count_of(&db, supply);
     assert_eq!((count.complete, count.stopped_at, count.accounts), (false, Some(40), None));
+    // The last five have 60 to 56.
+    assert_eq!(count.missing, 290);
     assert_eq!((count.holders(), count.owners[39].amount, count.top[0]), (40, 61, 955));
 
     // A look has an end.
     let few = Most { looks: 30, ..Most::everything() };
-    let facts = MintFacts { program: SPL_TOKEN_PROGRAM_ID, decimals: 6, supply };
-    assert!(db.picture_as_it_is().count_holders(&MINT, facts, &few).unwrap().is_none());
+    assert!(db.picture_as_it_is().count_holders(&MINT, plain(supply), &few).unwrap().is_none());
 }
 
 #[test]

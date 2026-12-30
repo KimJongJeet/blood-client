@@ -115,7 +115,7 @@ pub(crate) fn decimals_of(mint: &StoredAccount) -> Option<u8> {
 
 /// The entries with the extensions of a mint or a token account of Token-2022: type and value. It ends where
 /// one does not fit in.
-pub(super) fn entries(account: &StoredAccount) -> impl Iterator<Item = (u16, &[u8])> {
+pub(crate) fn entries(account: &StoredAccount) -> impl Iterator<Item = (u16, &[u8])> {
     let is_theirs = account.owner == TOKEN_2022_PROGRAM_ID;
     let mut rest = account.data.get(ENTRIES_START..).filter(|_| is_theirs).unwrap_or_default();
     std::iter::from_fn(move || {

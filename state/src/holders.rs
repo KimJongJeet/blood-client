@@ -2,7 +2,8 @@
 //!
 //! The index by mint has the amount and the owner of every token account, so the accounts themselves are not read.
 //! That it is right shows in the sum: what all accounts have together is the supply of the mint. Only if it is not,
-//! every account is looked at.
+//! every account is looked at. Then also the fees come to light that a mint of Token-2022 can take: they stay in the
+//! accounts that got the coins, and nobody holds them.
 //!
 //! What lies in a pool, in a lock or at a dead address is held by nobody, so it does not count among the holders.
 //! Some of these show by the program that their account belongs to, others are known by their address, and the vaults
@@ -13,6 +14,7 @@ use super::lists::Index;
 use super::programs::{look_pool, LOOK_AT_ONCE, READ_AT_ONCE};
 use super::*;
 use crate::curve::is_on_curve;
+use crate::rpc::units::entries;
 use crate::types::INCINERATOR_ID;
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -20,12 +22,17 @@ use std::cmp::Reverse;
 /// So many token accounts with something in them are counted, the largest first, and as many empty ones.
 const MOST_COUNTED: usize = if cfg!(test) { 40 } else { 1_000_000 };
 /// If their sum is not the supply, up to so many are looked at one by one.
-const MOST_CHECKED: usize = if cfg!(test) { 30 } else { 250_000 };
+const MOST_CHECKED: usize = if cfg!(test) { 30 } else { 100_000 };
+/// Of so many owners that nobody has a key for the accounts are read, the largest first. Some coins have hundreds of
+/// thousands. That would take half a minute, and those behind hold next to nothing.
+const MOST_ASKED: usize = if cfg!(test) { 6 } else { 20_000 };
 /// How much the first so many holders have together is part of a count.
 pub const TOP: [usize; 4] = [10, 50, 100, 1_000];
 
 const STREAMFLOW: Key = decode_base58_32("strmRqUCoQUgGUan5YhzUZa6KqdzwX5L6FpUxfmKg5m");
 const OUR_AMM: Key = decode_base58_32("PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm");
+
+const PUMP_FEES: &str = "pump.fun fees";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,9 +45,9 @@ pub enum Kind {
     Program,
 }
 
-/// Pools, locks and dead ends. An owner is one of them if this is its address, or if its account belongs to this
-/// program and begins with these eight bytes. Only the program itself can have written them, so nobody makes his own
-/// address look like a pool by giving its account away.
+/// Pools, locks and dead ends, and who else has a name. An owner is one of them if this is its address, or if its
+/// account belongs to this program and begins with these eight bytes. Only the program itself can have written them,
+/// so nobody makes his own address look like a pool by giving its account away.
 const KNOWN: &[(Key, u64, Kind, &str)] = &[
     (decode_base58_32("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"), 0x17b7f83760d8ac60, Kind::Pool, "pump.fun"),
     (decode_base58_32("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"), 0xf19a6d0411b16dbc, Kind::Pool, "PumpSwap"),
@@ -52,6 +59,7 @@ const KNOWN: &[(Key, u64, Kind, &str)] = &[
     (decode_base58_32("MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG"), 0x085b531c84d8f816, Kind::Pool, "Moonshot"),
     (decode_base58_32("LocpQgucEQHbqNABEYvBvwoxCPsSbG91A1QaQhQQqjn"), 0xf477b704497487c3, Kind::Locked, "Jupiter Lock"),
     (decode_base58_32("vesFcnNXtfS9JMtspbe9SkMJiRiSPwsywuWMjYwxQ2K"), 0x6495428a5fc880f1, Kind::Locked, "Token vesting"),
+    (decode_base58_32("magnaSHyv8zzKJJmr8NSz5JXmtdGDTTFPEADmvNAwbj"), 0xada3caff2008dbf1, Kind::Locked, "Magna"),
     // Each of these signs for all pools of its program.
     (decode_base58_32("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1"), 0, Kind::Pool, "Raydium AMM v4"),
     (decode_base58_32("GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL"), 0, Kind::Pool, "Raydium CPMM"),
@@ -66,6 +74,25 @@ const KNOWN: &[(Key, u64, Kind, &str)] = &[
     (INCINERATOR_ID, 0, Kind::Burned, "Incinerator"),
     // Nobody signs for it.
     (SYSTEM_PROGRAM_ID, 0, Kind::Burned, "System Program"),
+    // pump.fun gets its fees in the coin that others are paired with. These can be sold, so they count as holders.
+    (decode_base58_32("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"), 0x99a64790b3bd89fb, Kind::Program, PUMP_FEES),
+    (decode_base58_32("CebN5WGQ4jvEPvsVU4EoHEpgzq1VV7AbicfhtW4xC9iM"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("7VtfL8fvgNfhz17qKRMjzQEXgbdpnHHHQRh54R9jP2RJ"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("7hTckgnGnLQR6sdH7YkqFTAA7VwTfYFaZ6EhEsU3saCX"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("9rPYyANsfQZw3DnDmKE3YCQF5E8oD89UXoHn9JFEhJUz"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("AVmoTthdrX6tKt4nDjco2D775W2YK3sDhxPcMmzUAmTY"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("FWsW1xNtWscwNmKv6wVsU1iTzRN6wmmk3MjxRP5tT7hz"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("G5UZAVbAf46s7cKWoyKu8kYTip9DGTpbLZ2qa9Aq69dP"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("JCRGumoE9Qi5BBgULTgdgTLjSgkCMSbF62ZZfGs84JeU"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("2aSWZ3QXsNLVVBr1UB1HxSw7sqMRR2pv2qa5ohsTi5Gp"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("3Mqk6qHEj7r3TFNFYjCP85a5venbp2mefYQTSKVVchBC"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("A3cm36KqisUXVTSRCK6VQ7kvXLene4gsbQedhcd5MujQ"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("BWNNnhN6id5j71h5wfkzmXjnV2fgF9zA61FqGJJjnakw"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("DrcDxWxLi3i7Yd7cTyCyd44DE7pwS9BvFxSsPx1c7XTv"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("EAN7utdjyxhKVaqA69DRyxW5ffBhnidRZfifmfhwUgPm"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("Eh7hTLi6iMbT55jAEYVgtN5QaSb6z9Ytzwxs2LGG5qg4"), 0, Kind::Program, PUMP_FEES),
+    (decode_base58_32("Fso3Ggq2Um1pQT6Uzq8wDicgRh62vANYZUT8uqJd2fXh"), 0, Kind::Program, PUMP_FEES),
 ];
 
 /// Where the accounts of a program have a mint, and the token account that holds it for them. The owner of that one
@@ -139,12 +166,30 @@ pub struct Holder {
     pub what: What,
 }
 
+/// The extensions of Token-2022 for a fee that stays in the account that gets the coins. From there anybody can move
+/// it into the mint, and who may take it out does so in either place.
+const FEE_CONFIG: u16 = 1;
+const FEE_AMOUNT: u16 = 2;
+
+/// The fees that lie in an account, or `None` if its mint takes none. An amount begins at `at` in the extension.
+fn fees_in(account: &StoredAccount, kind: u16, at: usize) -> Option<u64> {
+    let (_, fees) = entries(account).find(|(of, _)| *of == kind)?;
+    Some(u64::from_le_bytes(*fees.get(at..)?.first_chunk()?))
+}
+
 /// What a count needs to know of the mint.
 #[derive(Debug, Clone, Copy)]
 pub struct MintFacts {
-    pub program: Key,
     pub decimals: u8,
     pub supply: u64,
+    /// The fees that lie in the mint, or `None` if it takes none.
+    fees: Option<u64>,
+}
+
+impl MintFacts {
+    pub fn of(mint: &StoredAccount, decimals: u8, supply: u64) -> Self {
+        Self { decimals, supply, fees: fees_in(mint, FEE_CONFIG, 64) }
+    }
 }
 
 /// The owners of a coin at one slot.
@@ -152,7 +197,7 @@ pub struct MintFacts {
 pub struct Count {
     pub slot: u64,
     pub mint: MintFacts,
-    /// Whether nobody is missing and every amount is right.
+    /// Whether nobody is missing and every amount is right: together they are the supply.
     pub complete: bool,
     /// Set if there are more token accounts than these, all of them smaller. They are not counted.
     pub stopped_at: Option<usize>,
@@ -167,6 +212,10 @@ pub struct Count {
     pub pools: u128,
     pub locked: u128,
     pub burned: u128,
+    /// Fees of the coin itself that nobody has collected yet.
+    pub withheld: u128,
+    /// So much of the supply is in none of the accounts that were counted.
+    pub missing: u128,
 }
 
 impl Count {
@@ -212,8 +261,11 @@ struct Sums {
     filled: usize,
     /// There are more of them.
     is_cut: bool,
+    /// `None` if there are too many.
     empty: Option<usize>,
     amount: u128,
+    /// The fees in the accounts that were looked at.
+    fees: u128,
     /// There is a token account that owns itself.
     owns_itself: bool,
 }
@@ -233,6 +285,13 @@ impl Sums {
         holder.amount = holder.amount.saturating_add(account.amount);
         holder.accounts += 1;
     }
+}
+
+/// A look at every account, for the case that the entries do not add up.
+#[derive(Clone, Copy)]
+struct Check {
+    /// Those that have nothing too.
+    with_empty: bool,
 }
 
 /// An entry of the index by mint.
@@ -266,22 +325,25 @@ pub struct OwnerAccount {
 impl Picture<'_> {
     /// Counts who holds the coins of a mint. `None` if that takes more looks or more time than there is.
     pub fn count_holders(&self, mint: &Key, facts: MintFacts, most: &Most) -> Result<Option<Count>> {
-        let Some(mut sums) = self.sum_up(mint, false, most)? else {
+        let Some(mut sums) = self.sum_up(mint, None, most)? else {
             return Ok(None);
         };
-        let supply = u128::from(facts.supply);
-        // Wrapped SOL has no supply.
-        let adds_up = |sums: &Sums| sums.amount == supply || *mint == WRAPPED_SOL_MINT;
-        let mut complete = !sums.is_cut && adds_up(&sums);
-        if !complete && !sums.is_cut && sums.filled <= MOST_CHECKED {
-            let Some(checked) = self.sum_up(mint, true, most)? else {
-                return Ok(None);
-            };
-            sums = checked;
-            // Token-2022 can keep back a part of what is sent, or hide an amount. Then there is less to be seen.
-            let may_be_less = facts.program == TOKEN_2022_PROGRAM_ID && sums.amount < supply;
-            complete = adds_up(&sums) || may_be_less;
+        let in_mint = u128::from(facts.fees.unwrap_or(0));
+        // Less than 0 if there is more than the supply. Wrapped SOL has none.
+        let missing = |sums: &Sums| match *mint {
+            WRAPPED_SOL_MINT => 0,
+            _ => i128::from(facts.supply) - (sums.amount + sums.fees + in_mint) as i128,
+        };
+        // A fee can also lie in an account that has nothing else.
+        let with_empty = facts.fees.is_some();
+        let empty = if with_empty { sums.empty.unwrap_or(MOST_COUNTED) } else { 0 };
+        if !sums.is_cut && missing(&sums) != 0 && sums.filled + empty <= MOST_CHECKED {
+            // If there is no time for it, the answer says that something is missing.
+            if let Some(checked) = self.sum_up(mint, Some(Check { with_empty }), most)? {
+                sums = checked;
+            }
         }
+        let (withheld, missing) = (sums.fees + in_mint, missing(&sums));
         self.tell_apart(mint, &mut sums)?;
 
         let Sums { mut owners, filled, is_cut, empty, .. } = sums;
@@ -290,15 +352,17 @@ impl Picture<'_> {
         let mut count = Count {
             slot: self.slot,
             mint: facts,
-            complete,
+            complete: !is_cut && missing == 0,
             stopped_at: is_cut.then_some(filled),
-            accounts: empty.filter(|_| !is_cut).map(|empty| filled + empty),
+            accounts: empty.filter(|_| !is_cut && self.knows_empty).map(|empty| filled + empty),
             owners,
             aside: Vec::new(),
             top: [0; 4],
             pools: 0,
             locked: 0,
             burned: 0,
+            withheld,
+            missing: missing.max(0) as u128,
         };
         for (place, owner) in count.owners.iter().enumerate() {
             let amount = u128::from(owner.amount);
@@ -319,64 +383,61 @@ impl Picture<'_> {
         Ok(Some(count))
     }
 
-    /// Goes through the index by mint. If the accounts are to be `checked`, an entry that an older version of an
-    /// account has left behind counts for nothing.
-    fn sum_up(&self, mint: &Key, checked: bool, most: &Most) -> Result<Option<Sums>> {
-        let mut sums = Sums::default();
+    /// Goes through the index by mint.
+    fn sum_up(&self, mint: &Key, check: Option<Check>, most: &Most) -> Result<Option<Sums>> {
+        let mut sums = Sums { empty: Some(0), ..Sums::default() };
         let mut entries = self.entries(Index::Mints, mint, mint, Direction::Forward)?;
-        let mut looks = 0;
-        let mut enough = || {
-            looks += 1;
-            looks > most.looks || looks % LOOK_AT_ONCE == 0 && most.is_over()
-        };
-        let mut some_are_empty = false;
-        while !some_are_empty && !sums.is_cut {
+        let (mut looks, mut is_over) = (0, false);
+        while !is_over {
             let mut part = Vec::with_capacity(READ_AT_ONCE);
-            for entry in entries.by_ref() {
-                let account = TokenAccount::of(&entry?)?;
-                if enough() {
+            for entry in entries.by_ref().take(READ_AT_ONCE) {
+                looks += 1;
+                if looks > most.looks || looks % LOOK_AT_ONCE == 0 && most.is_over() {
                     return Ok(None);
                 }
-                some_are_empty = account.amount == 0;
-                sums.is_cut = !some_are_empty && sums.filled + part.len() == MOST_COUNTED;
-                if some_are_empty || sums.is_cut {
-                    break;
-                }
-                part.push(account);
-                if part.len() == READ_AT_ONCE {
-                    break;
-                }
+                part.push(TokenAccount::of(&entry?)?);
             }
-            if part.is_empty() {
-                break;
-            }
-            if checked {
-                let keys: Vec<Key> = part.iter().map(|account| account.key).collect();
-                let rows = self.accounts(&keys, |row| row.lamports > 0)?;
-                let mut rows = rows.iter();
-                part.retain(|account| {
-                    let row = rows.next().and_then(Option::as_ref);
-                    let now = row.and_then(|row| parse_token_account_meta(&row.owner, &row.data));
-                    now.is_some_and(|now| (now.0, now.1, now.2) == (*mint, account.owner, account.amount))
-                });
-            }
-            part.iter().for_each(|account| sums.add(account));
-        }
-        if self.knows_empty && !sums.is_cut {
-            let mut empty = usize::from(some_are_empty);
-            for entry in entries {
-                entry?;
-                if enough() {
+            is_over = part.len() < READ_AT_ONCE;
+            if let Some(Check { with_empty }) = check {
+                if most.is_over() {
                     return Ok(None);
                 }
-                empty += 1;
-                if empty > MOST_COUNTED {
-                    break;
+                let filled = part.partition_point(|account| account.amount > 0);
+                let empty = if with_empty { Vec::new() } else { part.split_off(filled) };
+                sums.fees += self.check(mint, &mut part)?;
+                part.extend(empty);
+            }
+            for account in &part {
+                match (account.amount, sums.empty) {
+                    (0, Some(empty)) if empty < MOST_COUNTED => sums.empty = Some(empty + 1),
+                    (1.., _) if sums.filled < MOST_COUNTED => sums.add(account),
+                    (amount, _) => {
+                        sums.is_cut = amount > 0;
+                        sums.empty = None;
+                        is_over = true;
+                        break;
+                    }
                 }
             }
-            sums.empty = Some(empty).filter(|empty| *empty <= MOST_COUNTED);
         }
         Ok(Some(sums))
+    }
+
+    /// Looks at the accounts of these entries, and says how much lies in them as fees. An entry that an older version
+    /// of an account has left behind is taken out.
+    fn check(&self, mint: &Key, part: &mut Vec<TokenAccount>) -> Result<u128> {
+        let keys: Vec<Key> = part.iter().map(|account| account.key).collect();
+        let rows = self.accounts(&keys, |row| row.lamports > 0)?;
+        let (mut rows, mut fees) = (rows.iter(), 0);
+        part.retain(|account| {
+            let row = rows.next().and_then(Option::as_ref);
+            let now = row.and_then(|row| parse_token_account_meta(&row.owner, &row.data));
+            let is_right = now.is_some_and(|now| (now.0, now.1, now.2) == (*mint, account.owner, account.amount));
+            let of_it = row.filter(|_| is_right).and_then(|row| fees_in(row, FEE_AMOUNT, 0));
+            fees += u128::from(of_it.unwrap_or(0));
+            is_right
+        });
+        Ok(fees)
     }
 
     /// Finds out what every owner is.
@@ -407,8 +468,10 @@ impl Picture<'_> {
         };
         look_pool().install(|| sums.owners.par_iter_mut().with_min_len(64).for_each(by_address));
 
-        // The account of an address that nobody has a key for can say more.
-        let open: Vec<usize> = (0..sums.owners.len()).filter(|i| sums.owners[*i].what == What::Program).collect();
+        // The account of an address that nobody has a key for can say more. The owners still stand in the order of
+        // their largest accounts.
+        let open = (0..sums.owners.len()).filter(|i| sums.owners[*i].what == What::Program);
+        let open: Vec<usize> = open.take(MOST_ASKED).collect();
         for part in open.chunks(READ_AT_ONCE) {
             let keys: Vec<Key> = part.iter().map(|i| sums.owners[*i].owner).collect();
             for (i, row) in part.iter().zip(self.accounts(&keys, |row| row.lamports > 0)?) {

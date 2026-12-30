@@ -74,7 +74,7 @@ async fn every_part_of_the_list_can_be_asked_for() {
     assert_eq!(all, json!({
         "mint": encode_pubkey(&MINT), "slot": X, "complete": true, "stoppedAt": null, "decimals": 6, "supply": "1040",
         "holderCount": 4, "accountCount": 5, "top": { "10": "140", "50": "140", "100": "140", "1000": "140" },
-        "pools": "900", "locked": "0", "burned": "0",
+        "pools": "900", "locked": "0", "burned": "0", "withheld": "0", "missing": "0",
         "holders": [pool, person(1, "50", 1), second, person(3, "30", 3), person(4, "20", 4)],
         "next": null,
     }));

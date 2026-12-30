@@ -73,7 +73,7 @@ pub(crate) struct Holders {
     mint: String,
     /// The list is the one of this slot.
     slot: u64,
-    /// Whether nobody is missing and every amount is right.
+    /// Whether nobody is missing and every amount is right: together they are the supply.
     complete: bool,
     /// Set if there are more token accounts than so many. Only these, the largest, are counted.
     stopped_at: Option<usize>,
@@ -88,6 +88,11 @@ pub(crate) struct Holders {
     pools: String,
     locked: String,
     burned: String,
+    /// Fees of the coin itself that lie in its token accounts and that nobody has collected yet.
+    withheld: String,
+    /// So much of the supply is in none of the accounts that were counted: in those behind `stoppedAt`, or somewhere
+    /// that nobody knows.
+    missing: String,
     holders: Vec<Row>,
     /// The `after` of the next page.
     next: Option<String>,
@@ -192,12 +197,12 @@ fn count(
 ) -> anyhow::Result<Option<Option<(Count, Duration)>>> {
     let begun = Instant::now();
     let row = picture.account(mint)?;
-    let parsed = row.and_then(|row| parse_spl_mint_account(&row.owner, &row.data));
-    let Some(parsed) = parsed.filter(|parsed| parsed.is_initialized) else {
+    let parsed = row.as_ref().and_then(|row| parse_spl_mint_account(&row.owner, &row.data));
+    let (Some(row), Some(parsed)) = (row, parsed.filter(|parsed| parsed.is_initialized)) else {
         return Ok(Some(None));
     };
-    let ParsedSplMint { token_program: program, decimals, supply, .. } = parsed;
-    let count = picture.count_holders(mint, MintFacts { program, decimals, supply }, most)?;
+    let facts = MintFacts::of(&row, parsed.decimals, parsed.supply);
+    let count = picture.count_holders(mint, facts, most)?;
     let is_exact = is_exact && picture.exact_account(mint)?.is_some();
     Ok(count.map(|mut count| {
         count.complete &= is_exact;
@@ -242,6 +247,8 @@ fn page(picture: &Picture, mint: &Key, count: &Count, part: &Part, limit: usize)
         pools: count.pools.to_string(),
         locked: count.locked.to_string(),
         burned: count.burned.to_string(),
+        withheld: count.withheld.to_string(),
+        missing: count.missing.to_string(),
         holders: rows.collect(),
         next: last.map(|last| format!("{}-{}", last.amount, encode_pubkey(&last.owner))),
     })
