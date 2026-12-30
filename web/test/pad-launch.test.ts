@@ -357,7 +357,7 @@ test("a no in the wallet and a wallet that cannot sign it are one sentence each,
   const no = await launched({ versions: [1], signs: () => { throw new Error("User rejected the request."); } });
   assert.deepEqual([no.error!.message, no.sent.length, no.unsure], ["You said no in your wallet.", 0, false]);
   const short = await launched({ versions: ["legacy", 0], form: { pair: BLOOD } });
-  assert.deepEqual([short.error!.message, short.asked, short.sent.length], ["Your wallet cannot sign a launch with this pair. The Blood Instant Wallet can.", [], 0]);
+  assert.deepEqual([short.error!.message, short.asked, short.sent.length], ["Phantom cannot sign this one yet. Use the Blood Instant Wallet.", [], 0]);
 });
 
 test("a coin that did not come out is told from one that nobody can say anything about", async () => {

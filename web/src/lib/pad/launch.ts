@@ -15,6 +15,14 @@ export class Unsure extends Error {
   }
 }
 
+/** The active wallet does not sign transactions as long as this launch needs, and there is no way in shorter ones. The site's own
+ *  wallet does: `openWalletDialog("instant")` leads there. */
+export class OtherWallet extends Said {
+  constructor(name: string) {
+    super(`${name} cannot sign this one yet. Use the Blood Instant Wallet.`);
+  }
+}
+
 /** Launches a coin. It says when the wallet is asked and when the coin is on its way, and is done once it is on the chain.
  *  What goes wrong is thrown as one plain sentence. */
 export async function launch(form: LaunchForm, tell: (step: "signing" | "sending") => void): Promise<{ mint: string; signature: string }> {

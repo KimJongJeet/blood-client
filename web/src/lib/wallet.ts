@@ -378,6 +378,12 @@ export function findWallets(): void {
   if (!same) options.set({ list });
 }
 
+/** What the active wallet is called. */
+export const walletName = (): string => {
+  const { instant, walletId } = wallet.get();
+  return instant ? "The Blood Instant Wallet" : (detect().find(({ id }) => id === walletId && id !== UNNAMED.id)?.name ?? "Your wallet");
+};
+
 /** The wallets to choose from, as `findWallets` last saw them. */
 export function useWalletOptions(): WalletOption[] {
   return options.use().list;

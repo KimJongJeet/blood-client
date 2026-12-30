@@ -11,10 +11,10 @@ import type { PumpCoin } from "../pump.ts";
 import { buyThrough, rungsOf, wayTo } from "../pump-way.ts";
 import { BRIDGE_SOL, BRIDGE_USDC, quote } from "../quote.ts";
 import { SOL_MINT, type Token, USDC_MINT } from "../token.ts";
-import { signWritten } from "../wallet.ts";
+import { signWritten, walletName } from "../wallet.ts";
 import { why } from "../why.ts";
 import { type FirstBuy, type Launch, type Paper, put, ROOM, UNITS, writeDown } from "./build.ts";
-import { Unsure } from "./launch.ts";
+import { OtherWallet, Unsure } from "./launch.ts";
 import { close, open } from "./message.ts";
 import { askPair } from "./pairs.ts";
 
@@ -131,7 +131,7 @@ export async function prepare({ form, mint, uri, rest, memo, paper }: Wish): Pro
       }
       if (!first) throw new Said("Nobody sells this pair for SOL right now. Leave the first buy empty, or take another pair.");
     } else draft = await put(paper, coin, null, memo);
-    if (!draft) throw new Said("Your wallet cannot sign a launch with this pair. The Blood Instant Wallet can.");
+    if (!draft) throw new OtherWallet(walletName());
     const trial = await tryOut(draft.steps.map((steps) => writeDown(paper, steps)!), accountOf(user, { mint, program: TOKEN_2022 }));
     const at = trial?.findIndex(({ err }) => err) ?? -1;
     if (trial && at >= 0) {
