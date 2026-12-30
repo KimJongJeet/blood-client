@@ -48,7 +48,7 @@ mod history;
 pub use history::keep_disk_free;
 #[path = "holders.rs"]
 mod holders;
-pub use holders::{Count, Kind as HolderKind, MintFacts, OwnerAccount, TOP};
+pub use holders::{Count, Kind as HolderKind, MintFacts, OwnerAccount, Terms, TOP};
 #[path = "programs.rs"]
 mod programs;
 pub use programs::{Amount, End, Most, Page, Picture, Place, Wanted, MOST_BYTES};

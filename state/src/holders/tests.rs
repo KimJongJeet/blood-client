@@ -1,5 +1,7 @@
 use super::*;
 use crate::exact_tests::layer;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use tempfile::{tempdir, TempDir};
 
 const MINT: Key = [0x81; 32];
@@ -147,6 +149,120 @@ fn what_lies_in_a_pool_a_lock_or_at_a_dead_address_is_held_by_nobody() {
     assert_eq!(count.places(&[b, wallet(7), curve, b]), [Some(9), None, Some(1), Some(9)]);
     // Behind an owner that has sold since then the list goes on where it was.
     assert_eq!((count.place_behind(200, &locked), count.place_behind(6, &a), count.place_behind(0, &a)), (3, 9, 10));
+}
+
+/// Three contracts of locks as they are on mainnet: the program, the data without the zeros at the end, and its length.
+const CONTRACTS: [(Key, &str, usize); 3] = [
+    // 12HmowcNbEwnc37UfZMYB5dahjZ4aeBR3DQ7cLscAFgG: every two weeks a part, and the sender can cancel it.
+    (
+        STREAMFLOW,
+        "BAAAAAAAAAAEB2ltagAAAAAAAAAAAAAAAAAAAAAAAAAAB0tNbAAAAAAAAAAAAAAAADsACGoV0BmbTneXRp/FzflLNeK64WWsIxnX5i5LU1qrR1\
+        IS63XqL2Mx9dGQSoR/r6NA2bXmx/HUZ3XfFGVWkKBb8KbAs5wyfIPiV6r8sqnzptIFWjJGAadQ3wEViCgWkU6nMaJht1y7EkUL1jqOSHgQ+Q/C\
+        B3aZ6aGYWyk7Gm2kEKqhqwFV0wUswbRfgdcd5k3i/pNneq3ViZSeOpfhrKOFJhKgFevRyJq1gebmTfp1GJmc+PyAuwssTZWWBGn+jUHl5R1mQ0\
+        ba9Ai8PKVNKf8XMsMfSRvbApBNvbh6jHDCLXzX82MHtLfIGgeAL4dGCeE7SuWdeljjwAZ0DYpY1wQA4IHSzawAAAAAAAAAAAAAXI9CPjsACGoV\
+        0BmbTneXRp/FzflLNeK64WWsIxnX5i5LU1qrR1IS63XqL2Mx9dGQSoR/r6NA2bXmx/HUZ3XfFGVWkKAAAAAAAAAAAAAAAAAAAAAAAAAAAAdpbW\
+        oAAAAAAACKXXhFYwEAdRIAAAAAAHdiwHkOqg0AB2ltagAAAAAAAAAAAAAAAAEAAAAAAUoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAdRIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaIkJAYCy5g4A",
+        1_104,
+    ),
+    // 13ETWrVsQWQMKnZJA3EgMdHdwXZKGJW3LpBGhJ3bryoT: some at the start, then 24 parts. Nobody can cancel it.
+    (
+        JUPITER_LOCK,
+        "9He3BEl0h8PHpPrqUncUeB6FP4WLbZCQ9Tx9bDz0nnWozgkfJgs/8dkRuVkyBiM307IYnJVM2t5UjdwjI5PPI+2xn1s6J1PbDX+ePX2H6+uP7w\
+        wqkwDQ6kGhTlmE99CL6bRb/ph9ATSNeXLGjYFQ9emNcr98DqdJJIbqxuzBYrJH8C/viqWg+f8AAAAAAAAAALWjagAAAAAAjScAAAAAAFUVfgVR\
+        HgAAcSx1wIYCAAAYAAAAAAAAAAAAAAAAAAAAABnJaAAA",
+        296,
+    ),
+    // ADofYDfy11veDTM5YDpxsdZ2YPQHam76gwwNz8Lm5ep: three parts, a year between them.
+    (
+        TOKEN_VESTING,
+        "ZJVCil/IgPEkKNL50ayF77Lkw+wvBVy7wGVUP8Q8/VUW7QZHr+Y3+sv3Iq5N+CyoxSFr8wfz1z8bX3ngtm63DB+CsZtcAtyFAGC3mGyIAAD3M4\
+        toAAAAADNxMW4AAAAAAwAAALO4bWoAAAAAITPsTmwAAAAAITNxMW4AAAAAIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/",
+        324,
+    ),
+];
+
+/// One of [`CONTRACTS`] with something else at some places.
+fn contract(program: Key, changes: &[(usize, &[u8])]) -> StoredAccount {
+    let (_, code, length) = CONTRACTS.iter().find(|(of, ..)| *of == program).unwrap();
+    let mut data = STANDARD.decode(code).unwrap();
+    data.resize(*length, 0);
+    for (at, bytes) in changes {
+        data[*at..at + bytes.len()].copy_from_slice(bytes);
+    }
+    row(program, 1, data)
+}
+
+#[test]
+fn the_contract_of_a_lock_says_when_its_coins_become_free() {
+    let says = |program: Key, changes: &[(usize, u64)], flags: &[(usize, u8)]| {
+        let numbers: Vec<_> = changes.iter().map(|(at, number)| (*at, number.to_le_bytes())).collect();
+        let mut changes: Vec<(usize, &[u8])> = numbers.iter().map(|(at, bytes)| (*at, &bytes[..])).collect();
+        changes.extend(flags.iter().map(|(at, flag)| (*at, std::slice::from_ref(flag))));
+        let terms = Terms::of(&[7; 32], &contract(program, &changes)).unwrap();
+        assert_eq!(terms.contract, [7; 32]);
+        (terms.from, terms.until, terms.cancelable)
+    };
+    let (yes, no) = (Some(true), Some(false));
+
+    let (begin, first, end) = (1_785_555_207, Some(1_786_764_807), Some(1_817_004_807));
+    let stream = |changes: &[(usize, u64)], flags: &[(usize, u8)]| says(STREAMFLOW, changes, flags);
+    assert_eq!(stream(&[], &[]), (first, end, yes));
+    // Something comes at the cliff already, or everything.
+    assert_eq!(stream(&[(449, 5)], &[]), (Some(begin), end, yes));
+    assert_eq!(stream(&[(441, 1_817_004_807), (449, 5)], &[]), (end, end, yes));
+    assert_eq!(stream(&[], &[(457, 0)]), (first, end, no));
+    // The recipient can cancel it, or the sender can change the rate.
+    assert_eq!(stream(&[], &[(457, 0), (458, 1)]), (first, end, yes));
+    assert_eq!(stream(&[], &[(457, 0), (540, 1)]), (first, end, yes));
+    assert_eq!(stream(&[(25, 1_800_000_000)], &[]), (Some(1_800_000_000), Some(1_800_000_000), yes));
+    // A break, and an end in half a million years: that is what those have who free the coins by the rate.
+    assert_eq!(stream(&[(672, 1_800_000_000)], &[]), (None, None, yes));
+    assert_eq!(stream(&[(680, 60)], &[]), (None, None, yes));
+    assert_eq!(stream(&[(33, 16_501_759_493_023)], &[]), (None, None, yes));
+
+    let (begin, end) = (1_789_113_600, Some(1_851_321_600));
+    let jupiter = |changes: &[(usize, u64)], flags: &[(usize, u8)]| says(JUPITER_LOCK, changes, flags);
+    assert_eq!(jupiter(&[], &[]), (Some(begin), end, no));
+    assert_eq!(jupiter(&[(160, 0)], &[]), (Some(begin + 2_592_000), end, no));
+    assert_eq!(jupiter(&[(168, 0)], &[]), (Some(begin), Some(begin), no));
+    assert_eq!(jupiter(&[(176, u64::MAX)], &[(138, 3)]), (None, None, yes));
+    assert_eq!(jupiter(&[(200, 1_800_000_000)], &[]), (Some(1_800_000_000), Some(1_800_000_000), no));
+
+    let end = Some(1_848_734_003);
+    assert_eq!(says(TOKEN_VESTING, &[], &[]), (Some(1_785_575_603), end, None));
+    assert_eq!(says(TOKEN_VESTING, &[], &[(96, 0)]), (end, end, None));
+
+    let mut short = contract(STREAMFLOW, &[]);
+    short.data.truncate(600);
+    assert_eq!(Terms::of(&[7; 32], &short), None);
+    assert_eq!(Terms::of(&[7; 32], &row(OUR_AMM, 1, vec![1; 1_104])), None);
+}
+
+#[test]
+fn a_count_has_what_the_contracts_of_its_locks_say() {
+    let [stream, vault, lock, other, vesting] = [0, 1, 2, 3, 4].map(|n| address(false, n));
+    let mut rows = tokens(&[(lock, 30), (other, 20), (vesting, 10), (wallet(0), 5)]);
+    rows.extend([
+        (vault, token(&vault, 40)),
+        (stream, contract(STREAMFLOW, &[(177, &MINT), (209, &vault)])),
+        (lock, contract(JUPITER_LOCK, &[(40, &MINT)])),
+        // Somebody has sent the coins to a lock of another coin.
+        (other, contract(JUPITER_LOCK, &[])),
+        (vesting, contract(TOKEN_VESTING, &[(40, &MINT)])),
+    ]);
+    let (_dir, db) = store(&rows);
+    let count = count_of(&db, 105);
+    assert_eq!((count.locked, count.holders(), count.complete), (100, 1, true));
+    let says = |owner: &Key| count.terms.get(owner).map(|terms| (terms.contract, terms.until));
+    assert_eq!([vault, lock, vesting].map(|owner| says(&owner)), [
+        Some((stream, Some(1_817_004_807))),
+        Some((lock, Some(1_851_321_600))),
+        Some((vesting, Some(1_848_734_003))),
+    ]);
+    assert_eq!((says(&other), says(&stream), count.terms.len()), (None, None, 3));
 }
 
 #[test]

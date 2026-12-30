@@ -1,12 +1,12 @@
 //! `GET /state/holders/<mint>`: who holds a coin, the largest first, and how much of it lies in pools, in locks and at
-//! dead addresses.
+//! dead addresses. With a lock comes until when its coins are locked.
 //!
 //! `db/holders.rs` counts. A count is right until the next layer comes, one or two minutes, so it is kept that long,
 //! and every page is a part of it. Nobody waits twice for a coin that takes long.
 
 use super::programs::{asked_by, caller, NoList};
 use super::*;
-use crate::db::{Count, HolderKind as Kind, MintFacts, Most, OwnerAccount, TOP};
+use crate::db::{Count, HolderKind as Kind, MintFacts, Most, OwnerAccount, Terms, TOP};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use tokio::sync::OwnedMutexGuard;
@@ -121,12 +121,33 @@ struct Row {
     lamports: Option<u64>,
     kind: Kind,
     name: Option<&'static str>,
+    /// Nobody else has these.
+    #[serde(flatten)]
+    lock: Option<Lock>,
+}
+
+/// What the contract of a lock says. Everything is `None` if we cannot read it.
+#[derive(Debug, Default, Serialize)]
+struct Lock {
+    /// When the last coins become free, in seconds. If it is over, nobody has taken them out yet.
+    until: Option<u64>,
+    /// When the first ones do.
+    from: Option<u64>,
+    /// Whether the sender or the recipient can end it before.
+    cancelable: Option<bool>,
+    contract: Option<String>,
 }
 
 impl Row {
     fn of(count: &Count, owner: &Key, place: Option<usize>, account: &OwnerAccount) -> Self {
         let holder = place.map(|place| &count.owners[place]);
         let kind = account.what.kind();
+        let lock = || match count.terms.get(owner) {
+            Some(&Terms { contract, from, until, cancelable }) => {
+                Lock { until, from, cancelable, contract: Some(encode_pubkey(&contract)) }
+            }
+            None => Lock::default(),
+        };
         Self {
             owner: encode_pubkey(owner),
             amount: holder.map_or(0, |holder| holder.amount).to_string(),
@@ -137,6 +158,7 @@ impl Row {
             lamports: account.lamports,
             kind,
             name: account.what.name(),
+            lock: (kind == Kind::Locked).then(lock),
         }
     }
 }

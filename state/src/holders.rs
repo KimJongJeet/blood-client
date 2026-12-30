@@ -28,8 +28,12 @@ const MOST_CHECKED: usize = if cfg!(test) { 30 } else { 100_000 };
 const MOST_ASKED: usize = if cfg!(test) { 6 } else { 20_000 };
 /// How much the first so many holders have together is part of a count.
 pub const TOP: [usize; 4] = [10, 50, 100, 1_000];
+/// The year 10000. A lock that ends later has no end.
+const NEVER: u64 = 253_402_300_800;
 
 const STREAMFLOW: Key = decode_base58_32("strmRqUCoQUgGUan5YhzUZa6KqdzwX5L6FpUxfmKg5m");
+const JUPITER_LOCK: Key = decode_base58_32("LocpQgucEQHbqNABEYvBvwoxCPsSbG91A1QaQhQQqjn");
+const TOKEN_VESTING: Key = decode_base58_32("vesFcnNXtfS9JMtspbe9SkMJiRiSPwsywuWMjYwxQ2K");
 const OUR_AMM: Key = decode_base58_32("PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm");
 
 const PUMP_FEES: &str = "pump.fun fees";
@@ -57,8 +61,8 @@ const KNOWN: &[(Key, u64, Kind, &str)] = &[
     (decode_base58_32("24Uqj9JCLxUeoC3hGfh5W3s9FM9uCHDS2SG3LYwBpyTi"), 0xd308e82b02987577, Kind::Pool, "Meteora DAMM v1"),
     (decode_base58_32("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc"), 0x3f95d10ce1806309, Kind::Pool, "Orca Whirlpool"),
     (decode_base58_32("MoonCVVNZFSYkqNXP6bxHLPL6QQJiMagDL3qcqUQTrG"), 0x085b531c84d8f816, Kind::Pool, "Moonshot"),
-    (decode_base58_32("LocpQgucEQHbqNABEYvBvwoxCPsSbG91A1QaQhQQqjn"), 0xf477b704497487c3, Kind::Locked, "Jupiter Lock"),
-    (decode_base58_32("vesFcnNXtfS9JMtspbe9SkMJiRiSPwsywuWMjYwxQ2K"), 0x6495428a5fc880f1, Kind::Locked, "Token vesting"),
+    (JUPITER_LOCK, 0xf477b704497487c3, Kind::Locked, "Jupiter Lock"),
+    (TOKEN_VESTING, 0x6495428a5fc880f1, Kind::Locked, "Token vesting"),
     (decode_base58_32("magnaSHyv8zzKJJmr8NSz5JXmtdGDTTFPEADmvNAwbj"), 0xada3caff2008dbf1, Kind::Locked, "Magna"),
     // Each of these signs for all pools of its program.
     (decode_base58_32("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1"), 0, Kind::Pool, "Raydium AMM v4"),
@@ -98,6 +102,9 @@ const KNOWN: &[(Key, u64, Kind, &str)] = &[
 /// Where the accounts of a program have a mint, and the token account that holds it for them. The owner of that one
 /// does not show what it is. All these places are in the table of `fields.rs`.
 const VAULTS: &[(Key, usize, usize)] = &[(OUR_AMM, 16, 80), (OUR_AMM, 48, 112), (STREAMFLOW, 177, 209)];
+
+/// Where the contracts that hold the locked coins themselves have the mint.
+const LOCKED_MINT: usize = 40;
 
 /// What an owner is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +162,57 @@ impl What {
     }
 }
 
+/// What the contract of a lock says. Times are in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Terms {
+    pub contract: Key,
+    /// When the first coins become free, and when the last ones do. `None` if that has no end or nobody knows it.
+    pub from: Option<u64>,
+    pub until: Option<u64>,
+    /// Whether the sender or the recipient can end it before. `None` if we do not know where that stands.
+    pub cancelable: Option<bool>,
+}
+
+impl Terms {
+    /// `None` if we cannot read the contracts of this program. The places are right: by them nobody has taken more than
+    /// was free, in a thousand contracts of each program.
+    fn of(contract: &Key, account: &StoredAccount) -> Option<Self> {
+        let number = |at: usize| Some(u64::from_le_bytes(*account.data.get(at..)?.first_chunk()?));
+        let flag = |at: usize| account.data.get(at).map(|flag| *flag != 0);
+        let (canceled, from, until, cancelable) = match account.owner {
+            STREAMFLOW => {
+                let (canceled, end, start, period) = (number(25)?, number(33)?, number(409)?, number(425)?);
+                let (cliff, at_cliff) = (number(441)?, number(449)?);
+                let (by_sender, by_recipient, with_new_rate) = (flag(457)?, flag(458)?, flag(540)?);
+                let (paused_at, paused_for) = (number(672)?, number(680)?);
+                let begin = start.max(cliff);
+                let from = if at_cliff > 0 { begin } else { begin.saturating_add(period) };
+                // Nobody knows how long a break takes.
+                let until = if paused_at > 0 || paused_for > 0 { NEVER } else { end };
+                // Whoever can change the rate can free everything at once.
+                (canceled, from, until, Some(by_sender || by_recipient || with_new_rate))
+            }
+            JUPITER_LOCK => {
+                let (by_whom, canceled) = (flag(138)?, number(200)?);
+                let (cliff, period, at_cliff) = (number(144)?, number(152)?, number(160)?);
+                let (per_period, periods) = (number(168)?, number(176)?);
+                let from = if at_cliff > 0 { cliff } else { cliff.saturating_add(period) };
+                let periods = if per_period > 0 { periods } else { 0 };
+                (canceled, from, cliff.saturating_add(period.saturating_mul(periods)), Some(by_whom))
+            }
+            TOKEN_VESTING => {
+                // If the coins become free in parts, the time of the first one stands behind the number of parts.
+                let (end, is_in_parts) = (number(88)?, account.data.get(96..100)? != [0; 4]);
+                (0, if is_in_parts { number(100)? } else { end }, end, None)
+            }
+            _ => return None,
+        };
+        let (from, until) = if canceled > 0 { (canceled, canceled) } else { (from.min(until), until) };
+        let time = |at: u64| (until < NEVER).then_some(at);
+        Some(Self { contract: *contract, from: time(from), until: time(until), cancelable })
+    }
+}
+
 /// The largest come first, and of two with the same amount the one with the lower address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Holder {
@@ -207,6 +265,8 @@ pub struct Count {
     pub owners: Vec<Holder>,
     /// The places of those that are no holders: pools, locks and dead ends.
     aside: Vec<u32>,
+    /// What the contracts of the locks say, by the owner of the locked coins.
+    pub terms: KeyMap<Terms>,
     /// What the first holders have together, for each number of [`TOP`].
     pub top: [u128; 4],
     pub pools: u128,
@@ -268,6 +328,7 @@ struct Sums {
     fees: u128,
     /// There is a token account that owns itself.
     owns_itself: bool,
+    terms: KeyMap<Terms>,
 }
 
 impl Sums {
@@ -346,7 +407,7 @@ impl Picture<'_> {
         let (withheld, missing) = (sums.fees + in_mint, missing(&sums));
         self.tell_apart(mint, &mut sums)?;
 
-        let Sums { mut owners, filled, is_cut, empty, .. } = sums;
+        let Sums { mut owners, filled, is_cut, empty, terms, .. } = sums;
         let order = |a: &Holder, b: &Holder| (Reverse(a.amount), a.owner).cmp(&(Reverse(b.amount), b.owner));
         look_pool().install(|| owners.par_sort_unstable_by(order));
         let mut count = Count {
@@ -357,6 +418,7 @@ impl Picture<'_> {
             accounts: empty.filter(|_| !is_cut && self.knows_empty).map(|empty| filled + empty),
             owners,
             aside: Vec::new(),
+            terms,
             top: [0; 4],
             pools: 0,
             locked: 0,
@@ -440,7 +502,7 @@ impl Picture<'_> {
         Ok(fees)
     }
 
-    /// Finds out what every owner is.
+    /// Finds out what every owner is, and what the contracts of the locks say.
     fn tell_apart(&self, mint: &Key, sums: &mut Sums) -> Result<()> {
         for (program, mint_at, vault_at) in VAULTS {
             // The token accounts of Streamflow own themselves. Where nobody does that, there is no lock.
@@ -450,13 +512,18 @@ impl Picture<'_> {
             let of_mint = (*mint_at, mint.to_vec());
             let wanted = Wanted { program: *program, memcmp: vec![of_mint], ..Wanted::default() };
             let found = self.page(&wanted, None, &Most::everything())?;
-            let vaults = found.rows.iter().filter_map(|(_, row)| address_in(&row.data, *vault_at).copied());
-            let vaults: Vec<Key> = vaults.collect();
+            let vaults = found.rows.iter().filter_map(|(contract, row)| {
+                Some((*address_in(&row.data, *vault_at)?, Terms::of(contract, row)))
+            });
+            let (vaults, terms): (Vec<Key>, Vec<_>) = vaults.unzip();
             let rows = self.accounts(&vaults, |row| row.data.get(..32) == Some(&mint[..]))?;
-            for row in rows.iter().flatten() {
-                let owner = address_in(&row.data, 32).and_then(|owner| sums.places.get(owner));
-                if let (Some(place), Some(what)) = (owner, What::known(program)) {
+            for (row, terms) in rows.iter().zip(terms) {
+                let Some(owner) = row.as_ref().and_then(|row| address_in(&row.data, 32)) else {
+                    continue;
+                };
+                if let (Some(place), Some(what)) = (sums.places.get(owner), What::known(program)) {
                     sums.owners[*place as usize].what = what;
+                    sums.terms.extend(terms.map(|terms| (*owner, terms)));
                 }
             }
         }
@@ -475,7 +542,13 @@ impl Picture<'_> {
         for part in open.chunks(READ_AT_ONCE) {
             let keys: Vec<Key> = part.iter().map(|i| sums.owners[*i].owner).collect();
             for (i, row) in part.iter().zip(self.accounts(&keys, |row| row.lamports > 0)?) {
-                sums.owners[*i].what = row.as_ref().map_or(What::Program, What::of_account);
+                let Some(row) = row else { continue };
+                let Holder { owner, what, .. } = &mut sums.owners[*i];
+                *what = What::of_account(&row);
+                // Whoever sends another coin to a lock does not lock it by that.
+                if what.kind() == Kind::Locked && address_in(&row.data, LOCKED_MINT) == Some(mint) {
+                    sums.terms.extend(Terms::of(owner, &row).map(|terms| (*owner, terms)));
+                }
             }
         }
         Ok(())

@@ -120,6 +120,41 @@ async fn every_part_of_the_list_can_be_asked_for() {
 }
 
 #[tokio::test]
+async fn a_lock_says_until_when_its_coins_are_locked() {
+    let (engine, db, _dir) = build();
+    let (lock, emptied) = (owner(9), owner(8));
+    assert!(![lock, emptied].iter().any(crate::curve::is_on_curve));
+    // Two parts, 100 seconds between them, and whoever has made it can cancel it.
+    let mut contract = vec![0; 296];
+    contract[..8].copy_from_slice(&0xf477b704497487c3_u64.to_be_bytes());
+    contract[40..72].copy_from_slice(&MINT);
+    contract[138] = 1;
+    for (at, number) in [(144, 1_000_u64), (152, 100), (168, 5), (176, 2)] {
+        contract[at..at + 8].copy_from_slice(&number.to_le_bytes());
+    }
+    let program = decode_base58_32("LocpQgucEQHbqNABEYvBvwoxCPsSbG91A1QaQhQQqjn");
+    let shares = decode_base58_32("3f7GcQFG397GAaEnv51zR6tsTVihYRydnydDD1cXekxH");
+    let mut rows = coin(MINT, &[(lock, 10), (shares, 7), (owner(1), 5)]);
+    rows.extend([(lock, row(program, contract.clone())), (emptied, row(program, contract))]);
+    snapshot(&db, X, &rows);
+
+    let owners = [lock, shares, owner(1), emptied].map(|owner| encode_pubkey(&owner)).join(",");
+    let page = ask(&engine, MINT, json!({ "owners": owners })).await.unwrap();
+    let says = |row: usize| {
+        let row = &page["holders"][row];
+        let terms = ["until", "from", "cancelable", "contract"].map(|key| row.get(key).cloned());
+        (row["kind"].clone(), row["amount"].clone(), terms)
+    };
+    let terms = [json!(1_200), json!(1_100), json!(true), json!(encode_pubkey(&lock))].map(Some);
+    assert_eq!(says(0), (json!("locked"), json!("10"), terms));
+    // Nobody can read the contract, or it has none of the coins.
+    let unknown = [const { Some(Value::Null) }; 4];
+    assert_eq!(says(1), (json!("locked"), json!("7"), unknown.clone()));
+    assert_eq!(says(3), (json!("locked"), json!("0"), unknown));
+    assert_eq!(says(2), (json!("wallet"), json!("5"), [const { None }; 4]));
+}
+
+#[tokio::test]
 async fn a_count_is_kept_until_the_next_layer_comes() {
     let (engine, db, _dir) = build();
     assert_eq!(ask(&engine, MINT, json!({})).await.unwrap_err(), (503, LOADING_MSG.to_string()));
