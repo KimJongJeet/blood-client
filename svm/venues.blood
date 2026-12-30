@@ -313,21 +313,13 @@ priv fn venue_open_time(raw: u64) -> u64 {
     if raw >= 1_500_000_000 && raw <= 4_000_000_000 { raw } else { 0 }
 }
 
-/// Decimals divisor for a mint, reading the mint account in `store` when present and falling back to pool-stored decimals.
-priv fn venue_small(store: Store, mint: Key, fallback_dec: u64) -> f64 {
-    if mint == WRAPPED { return 1_000_000_000.0 }
-    if mint == USDC { return 1_000_000.0 }
-    let place = store.place(mint)
-    let digits: u64 = if place != NO_PLACE && store.kept[place].account.data.len() > 44 {
-        less(store.kept[place].account.data[44].to_u64(), 18)
-    } else if fallback_dec > 0 && fallback_dec <= 18 {
-        fallback_dec
-    } else {
-        6
-    }
+/// Decimals divisor for a mint, reading the mint account in `store` when present and falling back to pool-stored decimals. `.None` if neither tells.
+priv fn venue_small(store: Store, mint: Key, fallback_dec: u64) -> Option<f64> {
+    if coin_unit(store, mint) is .Some(unit) { return .Some(unit) }
+    if fallback_dec == 0 || fallback_dec > 18 { return .None }
     let out: f64 = 1.0
-    for _ in 0..digits { out = out * 10.0 }
-    out
+    for _ in 0..fallback_dec { out = out * 10.0 }
+    .Some(out)
 }
 
 priv fn store_vault_balance(store: Store, vault: Key, expected_mint: Key) -> Option<u64> {
@@ -374,8 +366,8 @@ priv fn read_raydium_v4(store: Store, pool_key: Key, d: [u8], now: u64) -> Optio
     if bal_a <= fee_a || bal_b <= fee_b { return .None }
     let res_a = bal_a - fee_a
     let res_b = bal_b - fee_b
-    let small_a = venue_small(store, mint_a, std.bytes.load_u64_le(d, 32))
-    let small_b = venue_small(store, mint_b, std.bytes.load_u64_le(d, 40))
+    let small_a = venue_small(store, mint_a, std.bytes.load_u64_le(d, 32))?
+    let small_b = venue_small(store, mint_b, std.bytes.load_u64_le(d, 40))?
     let (vault_base, vault_quote, base_small, quote_small, raw_base, raw_quote) = if base_is_a {
         (vault_a, vault_b, small_a, small_b, res_a, res_b)
     } else {
@@ -408,8 +400,8 @@ priv fn read_raydium_cpmm(store: Store, pool_key: Key, d: [u8], now: u64) -> Opt
     if bal_a <= owed_a || bal_b <= owed_b { return .None }
     let res_a = bal_a - owed_a
     let res_b = bal_b - owed_b
-    let small_a = venue_small(store, mint_a, d[331].to_u64())
-    let small_b = venue_small(store, mint_b, d[332].to_u64())
+    let small_a = venue_small(store, mint_a, d[331].to_u64())?
+    let small_b = venue_small(store, mint_b, d[332].to_u64())?
     let (vault_base, vault_quote, base_small, quote_small, raw_base, raw_quote) = if base_is_a {
         (vault_a, vault_b, small_a, small_b, res_a, res_b)
     } else {
@@ -436,8 +428,8 @@ priv fn read_meteora_damm(store: Store, pool_key: Key, d: [u8], slot: u64, now: 
     let vault_a = key_at(d, 232)
     let vault_b = key_at(d, 264)
     let (base_is_a, base, quote) = venue_pair(mint_a, mint_b)?
-    let small_a = venue_small(store, mint_a, 0)
-    let small_b = venue_small(store, mint_b, 0)
+    let small_a = venue_small(store, mint_a, 0)?
+    let small_b = venue_small(store, mint_b, 0)?
     let (vault_base, vault_quote, base_small, quote_small) = if base_is_a {
         (vault_a, vault_b, small_a, small_b)
     } else {

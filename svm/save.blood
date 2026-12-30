@@ -518,13 +518,15 @@ priv fn load_coin(mut r: std.bytes.Reader, secret: std.crypto.SipKey, version: u
     let trades = load_trades(mut r, wallets.len(), version, scale.coin_trades_max)?
     let transfers = if version >= SAVE_VERSION_V3 { load_transfers(mut r, wallets.len(), scale.coin_transfers_max)? } else { [] }
     if traded < trades.len() { return .None }
-    .Some(Coin {
+    let c = Coin {
         mint, name: move name, symbol: move symbol, uri: move uri, maker, made, slot, quote, small, quote_small, supply,
         curve, for_sale, unsold, pool, bonded, mayhem, price, inside,
         seconds: move seconds, minutes: move minutes, hours: move hours,
         wallets: move wallets, who: move who, holders, trades: move trades, transfers: move transfers, traded, heard, whole, imagined,
         parts: move parts, sides: move sides, moved, checked,
-    })
+    }
+    if c.parts.len() > 0 { c.ask_unit() }
+    .Some(move c)
 }
 
 priv fn save_venue(mut out: std.bytes.Bytes, p: VenuePool) {

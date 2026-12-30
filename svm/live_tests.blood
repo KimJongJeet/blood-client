@@ -1049,6 +1049,7 @@ test "snapshot v1 remains backward compatible and v3 roundtrips coins and venues
     l.market.hear_venues(l.bank.store, [trader, RAYDIUM_V4, pool1, va1, vb1], vh, [31; 64])
 
     let (pool2, va2, vb2) = (who(108), who(109), who(110))
+    put_spl_mint(mut l.bank.store, mint1, 1_000_000_000_000_000, 6)
     put_spl_vault(mut l.bank.store, va2, mint1, pool2, 50_000_000_000)
     put_spl_vault(mut l.bank.store, vb2, USDC, pool2, 10_000_000_000)
     put_meteora_damm_pool(mut l.bank.store, pool2, 2, mint1, USDC, va2, vb2, 0, 0, 0, 0, 50_000_000_000, 10_000_000_000, 1, 1_799_850_000)

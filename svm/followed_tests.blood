@@ -52,6 +52,25 @@ priv fn put_pool(mut store: Store, mint: Key, coins: u64, money: u64) {
     put_spl_vault(mut store, purse_of(pool, WRAPPED, TOKEN), WRAPPED, pool, money)
 }
 
+/// What pump.fun tells of a coin that is paid with `quote` instead of SOL.
+priv fn birth_paid_with(mint: Key, maker: Key, quote: Key) -> Event {
+    let out = birth(mint, maker)
+    let at = out.data.len() - 40
+    Vec.copy_from_slice(mut out.data, at, quote.bytes, 0, 32)
+    out.data.put_u64_le(at + 32, 30_000_000_000)
+    out
+}
+
+/// The accounts of its curve.
+priv fn put_curve_paid(mut store: Store, mint: Key, coins: u64, money: u64, quote: Key) {
+    put_curve(mut store, mint, coins, money, false)
+    let is = store.account(curve_of(mint)) ?? Account { owner: PUMP, lamports: 0, data: [], executable: false }
+    let data = is.data.clone()
+    Vec.copy_from_slice(mut data, 83, quote.bytes, 0, 32)
+    store.put(curve_of(mint), Account { owner: PUMP, lamports: money, data: move data, executable: false })
+    put_spl_vault(mut store, purse_of(curve_of(mint), quote, TOKEN), quote, curve_of(mint), money - 30_000_000_000)
+}
+
 /// A coin with one buyer, at 31 SOL in its curve, in slot 1000 at second 1,800,000,000. A SOL costs 100 dollars.
 priv fn one_coin() -> (Live, Key, u64) {
     let l = calm_live()
@@ -123,7 +142,12 @@ test "after a stop the first price is the one that the chain tells" {
     // How the holders stand is not known any more, and what was traded in between is nobody's trade.
     assert row[8] == "null" && !l.market.coins[place].whole && l.market.coins[place].traded == 1 && l.market.trades == 1
     assert l.market.coins[place].minutes.len() == 1 && l.market.coins[place].holes.len() == 1
-    assert paged(l, "/market/candles/${mint.text()}/60/100").contains("\"holes\":[[1800000000,1800003600]]")
+    // The chart ends at the price that the chain has told, without a trade.
+    let candles = paged(l, "/market/candles/${mint.text()}/60/100")
+    let told = PRICE_NOW.to_f32()
+    assert candles.contains("\"holes\":[[1800000000,1800003600]]") && candles.ends_with(",[1800003600,$told,$told,$told,$told,0.0,100.0]]}")
+    assert paged(l, "/market/candles/${mint.text()}/3600/100").ends_with(",[1800003600,$told,$told,$told,$told,0.0,100.0]]}")
+    assert !paged(l, "/market/candles/${mint.text()}/60/100/1800003600").contains("[1800003600,")
     assert paged(l, "/market/new").contains(mint.text())
     // The next candle begins at that price, not at the old one.
     l.market.now += 60
@@ -301,4 +325,56 @@ test "a pool of another venue is as old as its accounts" {
     put_raydium_v4_pool(mut l.bank.store, pool, 6, mint, WRAPPED, vault, purse, 0, 0, 1_799_800_000)
     l.market.sync_venue_pool(l.bank.store, pool)
     assert l.market.venues.pools[place].followed && l.market.venue_liq_usd(l.market.venues.pools[place]) > 0.0
+}
+
+test "a chart comes to the price of now within the bar that a coin came back in" {
+    let (l, mint, place) = one_coin()
+    // Bought and then lost within the same hour, and back in it.
+    l.market.lose(place, l.market.slot, l.market.now)
+    l.market.now += 600
+    l.market.slot += 1_500
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    assert l.confirm(place) && l.market.coins[place].holes.len() == 1
+    let (then, told) = (PRICE_THEN.to_f32(), PRICE_NOW.to_f32())
+    let hours = paged(l, "/market/candles/${mint.text()}/3600/100")
+    assert hours.contains(",$told,") && hours.ends_with(",$told,1.0,100.0]]}") && l.market.coins[place].hours.len() == 1
+    // Whoever trades it afterwards has the last word.
+    l.market.now += 120
+    l.market.hear(l.bank.store, [deal_told(mint, who(4), true, 1_000_000_000, 15_000_000_000_000, 46_000_000_000, 700_000_000_000_000, 0, SYSTEM, (0, 0))], [2; 64])
+    let last = l.market.coins[place].price.to_f32()
+    assert last != told && last != then && paged(l, "/market/candles/${mint.text()}/3600/100").ends_with(",$last,2.0,100.0]]}")
+}
+
+test "a coin that is paid with another one is reckoned in the units of that one" {
+    let l = calm_live()
+    l.market.sol = 100.0
+    l.market.sol_at = l.market.now
+    // Two coins of the same program, one paid with SOL. The other coin has nine digits, and nobody has told us yet.
+    let (mint, other, fan) = (who(1), who(50), who(3))
+    l.market.births(l.bank.store, [birth_paid_with(mint, who(2), other)])
+    let place = l.market.find(mint) ?? NO_PLACE
+    assert place != NO_PLACE && holds(l.market.coins[place].sides, other)
+    assert !l.market.coins[place].followed && cells(l, mint)[4] == "null"
+    // An older engine took six digits for granted and wrote that into the file.
+    l.market.coins[place].followed = true
+    l.market.hear(l.bank.store, [deal_told(mint, fan, true, 1_000_000_000, 34_612_903_225_807, 31_000_000_000, 1_038_387_096_774_193, 0, other, (1_000_000_000, 31_000_000_000))], [1; 64])
+    assert near(l.market.coins[place].price, PRICE_THEN * 1_000.0) && l.market.coins[place].minutes.len() == 1
+    let old = calm_live()
+    assert old.load_market(l.market.snapshot())
+    let place = old.market.find(mint) ?? NO_PLACE
+    put_curve_paid(mut old.bank.store, mint, 1_038_387_096_774_193, 31_000_000_000, other)
+    assert !old.confirm(place)
+    put_spl_mint(mut old.bank.store, other, 1_000_000_000_000_000_000, 9)
+    assert old.confirm(place)
+    let c: view Coin = old.market.coins[place]
+    assert near(c.price, PRICE_THEN) && near(c.inside, 31.0) && near(c.minutes[0].close.to_f64(), PRICE_THEN) && near(c.minutes[0].bought.to_f64(), 1.0)
+    assert near(c.trades[0].money.to_f64(), 1.0) && near(c.trades[0].price.to_f64(), PRICE_THEN) && c.holes.len() == 0
+}
+
+test "the state of coins without a price says what is missing" {
+    let (l, mint, _) = an_hour_later()
+    assert paged(l, "/market/old").contains("[\"${mint.text()}\",1,\"${curve_of(mint).text()}\",1800000000,")
+    put_curve(mut l.bank.store, mint, 715_333_333_333_333, 45_000_000_000, false)
+    l.bank.store.spoil(curve_of(mint))
+    assert paged(l, "/market/old").contains("[\"${mint.text()}\",2,\"${curve_of(mint).text()}\"")
 }

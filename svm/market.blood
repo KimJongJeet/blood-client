@@ -266,15 +266,44 @@ priv fn coin_text(mut r: std.bytes.Reader, most: u64) -> Option<str> {
     .Some(Vec.into_str(bytes[0..to].to_vec()) ?? "?")
 }
 
-/// How much smaller the smallest unit of a coin is than a whole one.
-priv fn coin_small(store: Store, mint: Key) -> f64 {
-    if mint == WRAPPED { return 1_000_000_000.0 }
+/// How much smaller the smallest unit of a coin is than a whole one, if anybody has told us.
+priv fn coin_unit(store: Store, mint: Key) -> Option<f64> {
+    if mint == WRAPPED { return .Some(1_000_000_000.0) }
+    if mint == USDC { return .Some(1_000_000.0) }
     let place = store.place(mint)
-    let digits: u64 = 6
-    if place != NO_PLACE && store.kept[place].account.data.len() > 44 { digits = less(store.kept[place].account.data[44].to_u64(), 18) }
+    if place == NO_PLACE || store.kept[place].account.data.len() <= 44 { return .None }
     let out: f64 = 1.0
-    for _ in 0..digits { out = out * 10.0 }
-    out
+    for _ in 0..less(store.kept[place].account.data[44].to_u64(), 18) { out = out * 10.0 }
+    .Some(out)
+}
+
+/// The same for a coin of pump.fun, all of which have six digits.
+priv fn coin_small(store: Store, mint: Key) -> f64 { coin_unit(store, mint) ?? 1_000_000.0 }
+
+/// Whatever was reckoned with another unit of what the coin trades against is set right.
+priv fn Coin.new_unit(mut c: Coin, quote_small: f64) {
+    if quote_small == c.quote_small { return }
+    let by = c.quote_small / quote_small
+    let less_by = by.to_f32()
+    c.quote_small = quote_small
+    c.price = c.price * by
+    c.inside = c.inside * by
+    for i in 0..c.seconds.len() { c.seconds[i].scale(less_by) }
+    for i in 0..c.minutes.len() { c.minutes[i].scale(less_by) }
+    for i in 0..c.hours.len() { c.hours[i].scale(less_by) }
+    for i in 0..c.trades.len() { c.trades[i].money = c.trades[i].money * less_by; c.trades[i].price = c.trades[i].price * less_by }
+    for i in 0..c.wallets.len() { c.wallets[i].bought = c.wallets[i].bought * less_by; c.wallets[i].sold = c.wallets[i].sold * less_by }
+    for i in 0..c.holes.len() { c.holes[i].price = c.holes[i].price * less_by; c.holes[i].pool = c.holes[i].pool * less_by }
+}
+
+priv fn CoinBar.scale(mut b: CoinBar, by: f32) {
+    b.open = b.open * by
+    b.high = b.high * by
+    b.low = b.low * by
+    b.close = b.close * by
+    b.bought = b.bought * by
+    b.sold = b.sold * by
+    b.pool = b.pool * by
 }
 
 /// What a coin trades against: nobody's address stands for SOL.
@@ -301,13 +330,14 @@ priv fn Market.create(mut m: Market, store: Store, data: [u8]) -> Option<()> {
     let quote = if r.remaining() >= 40 { coin_quote(key_at(r.take(32)?, 0)) } else { WRAPPED }
     if quote != WRAPPED { money_inside = r.u64_le()? }
     if m.index.contains(mint) || for_sale == 0 || coins_inside == 0 { return .None }
-    let (small, quote_small) = (coin_small(store, mint), coin_small(store, quote))
+    let unit = coin_unit(store, quote)
+    let (small, quote_small) = (coin_small(store, mint), unit ?? 1_000_000.0)
     let c = Coin {
         mint, name, symbol, uri, maker, made: m.now, slot: m.slot, quote, small, quote_small, supply, curve, for_sale, unsold: for_sale,
         pool: .None, bonded: 0, mayhem: mayhem == 1, price: money_inside.to_f64() / quote_small / (coins_inside.to_f64() / small),
         inside: money_inside.to_f64() / quote_small, seconds: [], minutes: [], hours: [], wallets: [], who: std.SecureMap.with_key(m.secret),
         holders: 0, trades: [], transfers: [], traded: 0, heard: m.now, whole: true, imagined: 0, parts: [], sides: [], moved: m.slot, checked: 0,
-        followed: true,
+        followed: unit is .Some,
     }
     c.find_parts(store, program)
     let had = m.makers.get_cloned(maker) ?? (0, 0)
@@ -488,6 +518,8 @@ pub fn Market.confirm(mut m: Market, store: Store, place: u64) -> bool {
     if place >= m.coins.len() { return false }
     for one in m.coins[place].parts { if !store.sure(one) { return false } }
     let .Some(is) = m.stand(store, place) else { return false }
+    let .Some(unit) = coin_unit(store, m.coins[place].quote) else { return false }
+    m.coins[place].new_unit(unit)
     if m.coins[place].pool is .None {
         if is.done {
             // It has moved to a pool, and we have not heard of it.
@@ -798,7 +830,11 @@ pub fn Coin.find_parts(mut c: Coin, store: Store, program: Key) {
     }
     c.parts = move parts
     c.sides = if c.mayhem { [mayhem_of(c.mint), purse_of(MAYHEM_AGENT, c.mint, program)] } else { [] }
+    c.ask_unit()
 }
+
+/// How many digits the other coin has, only its mint can tell.
+pub fn Coin.ask_unit(mut c: Coin) { if c.quote != WRAPPED && c.quote != USDC && !holds(c.sides, c.quote) { c.sides.push(c.quote) } }
 
 /// Records a trade observed on an external AMM venue (Raydium v4, CPMM, Meteora DAMM v2) into `m.coins`.
 /// Creates a non-pump (`whole: false`, `curve: SYSTEM`) coin entry on first sight, or appends to an existing coin

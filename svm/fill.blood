@@ -144,6 +144,9 @@ pub struct Fill {
     shaky: u64 = 0
     shaky_failed: u64 = 0
     unknown: u64 = 0
+    /// Transactions that are in a block though nobody can pay for them, and what the log has heard of those and of others that make no sense.
+    unpaid: u64 = 0
+    odd: u64 = 0
     fared: Vec<Fared> = []
     taints: Vec<Taint> = []
     told: u64 = 0
@@ -964,6 +967,13 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
     l.bank.generous = true
     let known = sure && !outcome_is_unknown(o) && !o.never_ran()
+    if sure && !known { l.told_odd(keys, seal, o) }
+    if sure && o.unpaid() && l.bank.store.sure(keys[0]) {
+        // Whoever makes a block need not have looked whether there is somebody to pay for each transaction. One without does nothing, and costs nothing.
+        l.fill.unpaid += 1
+        stats.unknown += 1
+        return
+    }
     l.fare(t, keys, o, known, sure)
     if known { stats.executed += 1 } else { stats.unknown += 1 }
     if known && o.refusal is .Some { stats.failed += 1 }
@@ -983,6 +993,21 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     }
     l.meet(o.events)
     if want_coin || want_venue { l.market.exp_record_step_tx(t, keys, seal, o, want_venue, made_before, trades_before, mut acc) } else { l.sign_off(seal, keys, writes) }
+}
+
+/// Whether nobody pays for a transaction: there is no such account, it has not enough, or it may not pay.
+priv fn Outcome.unpaid(o: Outcome) -> bool {
+    if o.units > 0 { return false }
+    match o.refusal { .Some(.Rent { index }) => index == 0, .Some(why) => why == NO_PAYER || why == BAD_PAYER || why == FEE_TOO_HIGH, .None => false }
+}
+
+/// Everything that a transaction names is known, and still it cannot have been like this. The log hears of the first ones.
+priv fn Live.told_odd(mut l: Live, keys: [Key], seal: [u8; 64], o: Outcome) {
+    l.fill.odd += 1
+    if l.fill.odd > 100 { return }
+    let has: u64 = if l.bank.store.account(keys[0]) is .Some(a) { a.lamports } else { 0 }
+    let why = match o.refusal { .Some(why) => "$why", .None => "it went through" }
+    l.fill.notes.push("fill: odd: $why in slot ${l.market.slot}, ${keys[0].text()} pays and has $has, last touched in ${l.bank.store.touched(keys[0])}, ${page_seal(seal)}")
 }
 
 /// Whether Solana would never have taken such a transaction into a block. Then something that we know of its accounts is wrong.
@@ -1061,7 +1086,7 @@ priv fn Live.fill_told(mut l: Live) {
 
 /// The kinds of transactions of which we know least, for the log.
 pub fn Fill.report(f: Fill) -> str {
-    let out = "fill: slot ${f.at}, base ${f.base}, newest ${f.newest}, line ${f.parcels.len()}, read ${f.read}, fine ${f.fine}, failed ${f.failed}, shaky ${f.shaky}, shaky failed ${f.shaky_failed}, unknown ${f.unknown}, mended ${f.mended}, same ${f.same}, extra ${f.extra.len()}, heal ${f.heal.len()}, coins ${f.coins.len()}, absent ${f.absent.len()};"
+    let out = "fill: slot ${f.at}, base ${f.base}, newest ${f.newest}, line ${f.parcels.len()}, read ${f.read}, fine ${f.fine}, failed ${f.failed}, shaky ${f.shaky}, shaky failed ${f.shaky_failed}, unknown ${f.unknown}, unpaid ${f.unpaid}, mended ${f.mended}, same ${f.same}, extra ${f.extra.len()}, heal ${f.heal.len()}, coins ${f.coins.len()}, absent ${f.absent.len()};"
     let list = f.fared.clone()
     list.sort_by(|a, b| std.Ord.cmp(b.times, a.times))
     for clean in [true, false] {

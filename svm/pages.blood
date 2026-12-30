@@ -63,6 +63,7 @@ pub fn Market.page(m: Market, store: Store, path: [u8]) -> Option<Vec<u8>> {
     if parts.len() < 2 || !parts[0].view_of().eq(b"market") { return .None }
     let what: [u8] = parts[1]
     if what.eq(b"new") { return .Some(m.page_new(store)) }
+    if what.eq(b"old") { return .Some(m.page_old(store)) }
     if parts.len() < 3 { return .None }
     if what.eq(b"explorer") { return m.page_explorer(store, parts) }
     if what.eq(b"rpc") { return m.page_rpc(store, parts, path) }
@@ -273,6 +274,36 @@ priv fn Market.page_head(m: Market) -> std.bytes.Bytes {
     out.push_str(",\"sol\":")
     page_figure(mut out, m.sol)
     out
+}
+
+/// The coins that have no price of now, up to 1,000 of them, and what is missing: 0 nothing that we know of, 1 an account that the store does not have,
+/// 2 one of which it is not sure, 3 the accounts do not say how the coin stands, 4 the digits of the other coin, 5 it has no curve and no pool that we
+/// know. Then that account, when the price was last true, and when the coin was last traded.
+priv fn Market.page_old(m: Market, store: Store) -> Vec<u8> {
+    let out = m.page_head()
+    out.push_str(",\"rows\":[")
+    let said: u64 = 0
+    for place in 0..m.coins.len() {
+        if !m.is_old(place) || said >= 1_000 { continue }
+        let c: view Coin = m.coins[place]
+        let (why, which): (u64, Key) = (0, SYSTEM)
+        if c.parts.len() == 0 { why = 5 }
+        for one in c.parts { if why == 0 && !store.knows(one) { why = 1; which = one } }
+        for one in c.parts { if why == 0 && !store.sure(one) { why = 2; which = one } }
+        if why == 0 && m.stand(store, place) is .None { why = 3; which = c.pool ?? c.curve }
+        if why == 0 && coin_unit(store, c.quote) is .None { why = 4; which = c.quote }
+        out.push_str(if said > 0 { ",[" } else { "[" })
+        page_quoted(mut out, c.mint.text())
+        page_count(mut out, why)
+        out.push_byte(',')
+        page_quoted(mut out, which.text())
+        page_count(mut out, m.true_at(place).0)
+        page_count(mut out, c.heard)
+        out.push_byte(']')
+        said += 1
+    }
+    out.push_str("]}")
+    out.into_vec()
 }
 
 /// What every page of one coin says about how much we know of it.
@@ -576,12 +607,52 @@ priv fn Market.page_wallets(m: Market, store: Store, place: u64, holders: bool) 
     out.into_vec()
 }
 
+/// The bars of a coin, each `step` seconds wide, and one without a trade for the end of every stretch of time in which nobody was looking: what the coin
+/// cost then, the chain has told. `rate`: what the other coin costs now.
+priv fn Coin.bars(c: Coin, list: [CoinBar], step: u64, rate: f64) -> Vec<CoinBar> {
+    if c.holes.len() == 0 { return list.to_vec() }
+    let out: Vec<CoinBar> = Vec.with_capacity(list.len() + c.holes.len())
+    let k: u64 = 0
+    for i in 0..list.len() + 1 {
+        while k < c.holes.len() {
+            let hole = c.holes[k]
+            let at = hole.to - hole.to % step.to_u32()
+            if i < list.len() && at >= list[i].at { break }
+            k += 1
+            if hole.price <= 0.0 { continue }
+            let last = out.len()
+            if last > 0 && out[last - 1].at >= at {
+                // Somebody traded it before the hole or after it, all within one bar.
+                if hole.price > out[last - 1].high { out[last - 1].high = hole.price }
+                if hole.price < out[last - 1].low { out[last - 1].low = hole.price }
+                if !c.traded_between(hole.to, at + step.to_u32(), step) { out[last - 1].close = hole.price }
+                continue
+            }
+            let told = if i < list.len() && list[i].rate > 0.0 { list[i].rate } else { rate.to_f32() }
+            out.push(CoinBar {
+                at, open: hole.price, high: hole.price, low: hole.price, close: hole.price, bought: 0.0, sold: 0.0, buys: 0, sells: 0,
+                holders: if last > 0 { out[last - 1].holders } else { 0 }, pool: hole.pool, rate: told,
+            })
+        }
+        if i < list.len() { out.push(list[i]) }
+    }
+    out
+}
+
+/// Whether somebody traded the coin from second `from` on, before `to`, as far as anybody can tell from bars narrower than `step` seconds.
+priv fn Coin.traded_between(c: Coin, from: u32, to: u32, step: u64) -> bool {
+    let (list, wide): ([CoinBar], u32) = if step >= 3_600 { (c.minutes, 60) } else { (c.seconds, 1) }
+    if list.len() == 0 || list[0].at > from { return c.heard >= from.to_u64() }
+    for bar in list { if bar.at + wide > from && bar.at < to { return true } }
+    false
+}
+
 /// Candles `wide` seconds wide, the oldest first: the second they begin in, open, high, low and close in the coin that it trades against, how much of that
 /// went over the table, and what one of them cost in dollars.
 priv fn Market.page_candles(m: Market, store: Store, place: u64, wide: u64, count: u64, before: u64) -> Option<Vec<u8>> {
     if wide == 0 || wide > 86_400 || count == 0 { return .None }
     let c: view Coin = m.coins[place]
-    let list: [CoinBar] = if wide < 60 { c.seconds } else if wide < 3_600 { c.minutes } else { c.hours }
+    let list = if wide < 60 { c.bars(c.seconds, 1, m.rate(c.quote)) } else if wide < 3_600 { c.bars(c.minutes, 60, m.rate(c.quote)) } else { c.bars(c.hours, 3_600, m.rate(c.quote)) }
     let out: Vec<CoinBar> = []
     let i = list.len()
     while i > 0 {
