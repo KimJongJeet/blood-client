@@ -11,7 +11,7 @@ use base64::Engine as _;
 use futures_util::future::join_all;
 use serde_json::{json, Map, Value};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -171,7 +171,7 @@ async fn run_ws_loop(
     let rpc_sem = Arc::new(Semaphore::new(MAX_WS_CONCURRENT_RPC));
     let mut blood_state_subs: HashSet<u64> = HashSet::new();
     let mut blood_state_rx: Option<broadcast::Receiver<Arc<String>>> = None;
-    let mut blood_spec_subs: HashSet<u64> = HashSet::new();
+    let mut blood_spec_subs: HashMap<u64, LogsFilter> = HashMap::new();
     let mut blood_spec_rx: Option<broadcast::Receiver<Arc<SpecEvent>>> = None;
 
     loop {
@@ -222,12 +222,11 @@ async fn run_ws_loop(
             spec_res = recv_blood_spec(&mut blood_spec_rx), if !blood_spec_subs.is_empty() => {
                 match spec_res {
                     Ok(spec_ev) => {
-                        if let Ok(spec_json) = serde_json::to_string(spec_ev.as_ref()) {
-                            for &sub_id in &blood_spec_subs {
-                                let frame = build_blood_spec_notification(sub_id, &spec_json);
-                                if socket.send(Message::Text(frame)).await.is_err() {
-                                    return;
-                                }
+                        for (&sub_id, &filter) in &blood_spec_subs {
+                            let Some(spec_json) = spec_ev.json_for(filter) else { continue };
+                            let frame = build_blood_spec_notification(sub_id, &spec_json);
+                            if socket.send(Message::Text(frame)).await.is_err() {
+                                return;
                             }
                         }
                     }
@@ -382,7 +381,7 @@ pub(crate) enum ParsedWsMethod {
     ProgramUnsubscribe(u64),
     BloodStateSubscribe,
     BloodStateUnsubscribe(u64),
-    BloodSpecSubscribe,
+    BloodSpecSubscribe(LogsFilter),
     BloodSpecUnsubscribe(u64),
 }
 
@@ -487,7 +486,7 @@ async fn dispatch_ws_text(
     rpc_sem: &Arc<Semaphore>,
     blood_state_subs: &mut HashSet<u64>,
     blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
-    blood_spec_subs: &mut HashSet<u64>,
+    blood_spec_subs: &mut HashMap<u64, LogsFilter>,
     blood_spec_rx: &mut Option<broadcast::Receiver<Arc<SpecEvent>>>,
 ) -> Vec<String> {
     if txt.len() > MAX_WS_FRAME_BYTES {
@@ -679,7 +678,7 @@ async fn classify_and_run_object(
     immediate_notifications: &mut Vec<String>,
     blood_state_subs: &mut HashSet<u64>,
     blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
-    blood_spec_subs: &mut HashSet<u64>,
+    blood_spec_subs: &mut HashMap<u64, LogsFilter>,
     blood_spec_rx: &mut Option<broadcast::Receiver<Arc<SpecEvent>>>,
 ) -> ClassifiedItem {
     let id = match obj.remove("id") {
@@ -791,7 +790,7 @@ async fn execute_ws_method(
     immediate_notifications: &mut Vec<String>,
     blood_state_subs: &mut HashSet<u64>,
     blood_state_rx: &mut Option<broadcast::Receiver<Arc<String>>>,
-    blood_spec_subs: &mut HashSet<u64>,
+    blood_spec_subs: &mut HashMap<u64, LogsFilter>,
     blood_spec_rx: &mut Option<broadcast::Receiver<Arc<SpecEvent>>>,
 ) -> Result<Value, RpcFailure> {
     match parsed {
@@ -930,7 +929,7 @@ async fn execute_ws_method(
             }
             Ok(json!(removed))
         }
-        ParsedWsMethod::BloodSpecSubscribe => {
+        ParsedWsMethod::BloodSpecSubscribe(filter) => {
             if blood_spec_subs.len() >= crate::events::MAX_SUBS_PER_CLIENT {
                 return Err(RpcFailure::sub_limit());
             }
@@ -938,11 +937,11 @@ async fn execute_ws_method(
             if blood_spec_rx.is_none() {
                 *blood_spec_rx = Some(hub.subscribe_spec());
             }
-            blood_spec_subs.insert(sub_id);
+            blood_spec_subs.insert(sub_id, filter);
             Ok(json!(sub_id))
         }
         ParsedWsMethod::BloodSpecUnsubscribe(sub_id) => {
-            let removed = blood_spec_subs.remove(&sub_id);
+            let removed = blood_spec_subs.remove(&sub_id).is_some();
             if blood_spec_subs.is_empty() {
                 *blood_spec_rx = None;
             }
@@ -1078,20 +1077,22 @@ fn parse_blood_state_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFa
 }
 
 fn parse_blood_spec_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
-    if params.is_empty() {
-        return Ok(ParsedWsMethod::BloodSpecSubscribe);
-    }
-    if params.len() > 1 {
-        return Err(RpcFailure::invalid_params(
-            "bloodSpecSubscribe takes at most 1 optional config object",
-        ));
-    }
-    match &params[0] {
-        Value::Null | Value::Object(_) => Ok(ParsedWsMethod::BloodSpecSubscribe),
-        _ => Err(RpcFailure::invalid_params(
-            "bloodSpecSubscribe optional parameter must be a config object",
-        )),
-    }
+    let is_config = |value: &Value| match value {
+        Value::Object(config) => !config.contains_key("mentions"),
+        other => other.is_null(),
+    };
+    let filter = match params {
+        [] => LogsFilter::All,
+        [config] if is_config(config) => LogsFilter::All,
+        [filter] => parse_transaction_filter("bloodSpecSubscribe", filter)?,
+        [filter, config] if is_config(config) => parse_transaction_filter("bloodSpecSubscribe", filter)?,
+        _ => {
+            return Err(RpcFailure::invalid_params(
+                "bloodSpecSubscribe takes an optional filter and an optional config object",
+            ))
+        }
+    };
+    Ok(ParsedWsMethod::BloodSpecSubscribe(filter))
 }
 
 fn parse_unsubscribe_id(method: &str, params: &[Value]) -> Result<u64, RpcFailure> {
@@ -1300,48 +1301,36 @@ fn parse_logs_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> 
         ));
     }
 
-    let filter = match &params[0] {
-        Value::String(s) if s == "all" => LogsFilter::All,
-        Value::String(s) if s == "allWithVotes" => LogsFilter::AllWithVotes,
-        Value::Object(obj) => {
-            if obj.len() != 1 {
-                return Err(RpcFailure::invalid_params(
-                    "logsSubscribe object filter must contain only \"mentions\"",
-                ));
-            }
-            let mentions = obj
-                .get("mentions")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    RpcFailure::invalid_params(
-                        "logsSubscribe filter must be \"all\", \"allWithVotes\", or { \"mentions\": [\"<pubkey>\"] }",
-                    )
-                })?;
-            if mentions.len() != 1 {
-                return Err(RpcFailure::invalid_params(
-                    "logsSubscribe mentions array must contain exactly 1 pubkey",
-                ));
-            }
-            let pk_str = mentions[0]
-                .as_str()
-                .ok_or_else(|| RpcFailure::invalid_params("mentions pubkey must be a string"))?;
-            let pk = decode_pubkey(pk_str)
-                .ok_or_else(|| RpcFailure::invalid_params("invalid base58 pubkey in mentions"))?;
-            LogsFilter::Mentions(pk)
-        }
-        _ => {
-            return Err(RpcFailure::invalid_params(
-                "logsSubscribe filter must be \"all\", \"allWithVotes\", or { \"mentions\": [\"<pubkey>\"] }",
-            ));
-        }
-    };
-
+    let filter = parse_transaction_filter("logsSubscribe", &params[0])?;
     let commitment = match parse_optional_config("logsSubscribe", params)? {
         Some(cfg) => parse_optional_commitment(cfg)?,
         None => Commitment::Confirmed,
     };
 
     Ok(ParsedWsMethod::LogsSubscribe { filter, commitment })
+}
+
+/// Which transactions somebody wants to hear of.
+fn parse_transaction_filter(method: &str, filter: &Value) -> Result<LogsFilter, RpcFailure> {
+    let refuse = |what: &str| Err(RpcFailure::invalid_params(format!("{method} {what}")));
+    let mentions = match filter {
+        Value::String(text) if text == "all" => return Ok(LogsFilter::All),
+        Value::String(text) if text == "allWithVotes" => return Ok(LogsFilter::AllWithVotes),
+        Value::Object(filter) if filter.len() == 1 => filter.get("mentions").and_then(Value::as_array),
+        _ => None,
+    };
+    let Some(mentions) = mentions else {
+        return refuse(
+            "filter must be \"all\", \"allWithVotes\", or { \"mentions\": [\"<pubkey>\"] }",
+        );
+    };
+    let [mention] = &mentions[..] else {
+        return refuse("mentions array must contain exactly 1 pubkey");
+    };
+    match mention.as_str().and_then(decode_pubkey) {
+        Some(key) => Ok(LogsFilter::Mentions(key)),
+        None => refuse("mentions pubkey must be a base58 address"),
+    }
 }
 
 fn parse_program_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
@@ -1871,6 +1860,34 @@ mod tests {
             parse_ws_method("bloodStateUnsubscribe", &[json!(42)]).unwrap(),
             ParsedWsMethod::BloodStateUnsubscribe(42)
         );
+    }
+
+    #[test]
+    fn blood_spec_subscribe_takes_the_same_filters_as_logs_subscribe() {
+        let key = [7; 32];
+        let mentions = json!({ "mentions": [encode_pubkey(&key)] });
+        let config = json!({ "commitment": "processed" });
+        let parse = |params: &[Value]| parse_ws_method("bloodSpecSubscribe", params);
+        for (params, filter) in [
+            (vec![], LogsFilter::All),
+            (vec![Value::Null], LogsFilter::All),
+            (vec![config.clone()], LogsFilter::All),
+            (vec![json!("all"), config.clone()], LogsFilter::All),
+            (vec![json!("allWithVotes")], LogsFilter::AllWithVotes),
+            (vec![mentions.clone()], LogsFilter::Mentions(key)),
+            (vec![mentions.clone(), config.clone()], LogsFilter::Mentions(key)),
+        ] {
+            assert_eq!(parse(&params).unwrap(), ParsedWsMethod::BloodSpecSubscribe(filter), "{params:?}");
+        }
+        for params in [
+            vec![json!("some")],
+            vec![json!({ "mentions": [] })],
+            vec![json!({ "mentions": ["not an address"] })],
+            vec![mentions.clone(), json!("all")],
+            vec![config.clone(), config.clone(), config.clone()],
+        ] {
+            assert_eq!(parse(&params).unwrap_err().code, RPC_ERR_INVALID_PARAMS, "{params:?}");
+        }
     }
 
     #[test]
@@ -2766,6 +2783,100 @@ mod tests {
         assert_eq!(unsub["result"], true);
 
         client.send_close().await;
+        server.abort();
+    }
+
+    /// Transactions are told as soon as they come in, long before anybody has run them.
+    #[tokio::test]
+    async fn blood_spec_subscribe_tells_which_transactions_have_come_in() {
+        use crate::spec_shm::{SpecAccountDelta, SpecDeltaFrame, SpecTxDelta, SpecTxOutcome};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let rpc = make_test_rpc(&db, &hub);
+        let parts = (Arc::clone(&hub), db, rpc);
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                let (hub, db, rpc) = parts.clone();
+                handle_ws_upgrade(ws, hub, db, rpc, IpAddr::V4(Ipv4Addr::LOCALHOST))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let (pool, other) = ([0x11; 32], [0x12; 32]);
+        let mut clients = Vec::new();
+        for filter in [json!("all"), json!({ "mentions": [encode_pubkey(&pool)] })] {
+            assert_eq!(hub.wants_early_batches(), !clients.is_empty());
+            let mut client = RawWsClient::connect(addr, "/ws").await;
+            let ask = json!({ "jsonrpc": "2.0", "id": 1, "method": "bloodSpecSubscribe", "params": [filter] });
+            client.send_text(&ask.to_string()).await;
+            assert!(client.recv_json().await["result"].is_u64());
+            clients.push(client);
+        }
+
+        let tx = |signature: &str, accounts: Vec<[u8; 32]>, program: [u8; 32]| EarlyTxEvent {
+            signature: signature.to_string(),
+            account_keys: [accounts, vec![program]].concat(),
+            program_ids: vec![program],
+            logs: Vec::new(),
+        };
+        let vote = tx("vote", vec![other], crate::types::VOTE_PROGRAM_ID);
+        hub.publish_early_batch(700, std::slice::from_ref(&vote));
+        let swap = tx("swap", vec![pool], SPL_TOKEN_PROGRAM_ID);
+        hub.publish_early_batch(701, &[vote, swap, tx("transfer", vec![other], [0; 32])]);
+        let ran = |signature: u8, key: [u8; 32]| SpecTxDelta {
+            signature: [signature; 64],
+            outcome: SpecTxOutcome::Ok,
+            compute_units: 1,
+            mentions: vec![key],
+            logs: Vec::new(),
+        };
+        let delta = |txs: Vec<SpecTxDelta>| SpecDeltaFrame {
+            slot: 701,
+            parent_slot: 700,
+            set_idx: 0,
+            flags: 0,
+            fec_done_ns: 1,
+            svm_done_ns: 2,
+            txs,
+            accounts: vec![SpecAccountDelta {
+                pubkey: other,
+                owner: SYSTEM_PROGRAM_ID,
+                lamports: 1,
+                executable: false,
+                data: Vec::new(),
+            }],
+        };
+        // Its bank hash is checked, so that its values count.
+        hub.publish_accounts(&[crate::events::LiveAccountChange::at([0xAB; 32], 701, None)]);
+        hub.publish_spec_delta(&delta(vec![ran(1, other)]));
+        hub.publish_spec_delta(&delta(vec![ran(1, other), ran(2, pool)]));
+
+        for (client, seen, deltas) in [
+            (0, json!(["swap", "transfer"]), vec![(1, 1), (2, 1)]),
+            (1, json!(["swap"]), vec![(1, 0)]),
+        ] {
+            let client = &mut clients[client];
+            let mut next = client.recv_json().await["params"]["result"].take();
+            assert!(next["receivedNs"].take().as_u64() > Some(1_600_000_000_000_000_000));
+            let expected = json!({ "kind": "seen", "slot": 701, "receivedNs": null, "signatures": seen });
+            assert_eq!(next, expected);
+            for (txs, accounts) in deltas {
+                let next = client.recv_json().await["params"]["result"].take();
+                assert_eq!((&next["kind"], &next["txCount"]), (&json!("delta"), &json!(txs)));
+                assert_eq!(next["txs"].as_array().unwrap().len(), txs);
+                assert_eq!(next["accountCount"], accounts);
+                assert_eq!(next["accounts"].as_array().unwrap().len(), accounts);
+                assert_eq!(next["signature"], next["txs"][0]["signature"]);
+            }
+        }
+        for client in &mut clients {
+            client.send_close().await;
+        }
         server.abort();
     }
 

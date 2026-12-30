@@ -1647,7 +1647,7 @@ pub async fn run_tap_loop(
                                     }
                                     BtapFrame::EarlyBatch { slot, raw_txs, .. } => {
                                         if tap_early && !raw_txs.is_empty() {
-                                            let want_events = hub.has_processed_subs();
+                                            let want_events = hub.wants_early_batches();
                                             let want_prewarm = db.is_snapshot_ready()
                                                 && !snapshot_active.load(Ordering::Acquire);
                                             if want_events || want_prewarm {
@@ -1801,7 +1801,7 @@ pub async fn run_tap_loop(
                                     })) => {
                                         backoff_ms = 500;
                                         if tap_early && !raw_txs.is_empty() {
-                                            let want_events = hub.has_processed_subs();
+                                            let want_events = hub.wants_early_batches();
                                             let want_prewarm = db.is_snapshot_ready()
                                                 && !snapshot_active.load(Ordering::Acquire);
                                             if want_events || want_prewarm {

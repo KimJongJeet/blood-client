@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
 
 /// Maximum simultaneous WebSocket clients allowed in the hub.
@@ -336,6 +336,17 @@ pub struct SpecTxSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub err: Option<Value>,
     pub logs_count: usize,
+    /// The accounts and programs that it names.
+    #[serde(skip)]
+    pub mentions: Vec<[u8; 32]>,
+}
+
+/// A transaction that has come in, and that nobody has run yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenTx {
+    pub signature: String,
+    pub is_vote: bool,
+    pub accounts: Vec<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -361,6 +372,10 @@ pub struct SpecRollbackRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SpecEvent {
+    /// Transactions of a part of a block that has just come in, `received_ns` nanoseconds after 1970. How they
+    /// end nobody knows yet. Everybody gets only the signatures of those that they want, see `json_for`.
+    #[serde(skip)]
+    Seen { slot: u64, received_ns: u64, txs: Vec<SeenTx> },
     #[serde(rename_all = "camelCase")]
     Delta {
         slot: u64,
@@ -388,6 +403,44 @@ pub enum SpecEvent {
         reason: u8,
         source: &'static str,
     },
+}
+
+impl SpecEvent {
+    /// What somebody with this filter gets of it, `None` if that is nothing.
+    pub fn json_for(&self, filter: LogsFilter) -> Option<String> {
+        match (self, filter) {
+            (Self::Seen { slot, received_ns, txs }, _) => {
+                let wanted = txs.iter().filter(|tx| match filter {
+                    LogsFilter::All => !tx.is_vote,
+                    LogsFilter::AllWithVotes => true,
+                    LogsFilter::Mentions(key) => tx.accounts.contains(&key),
+                });
+                let signatures: Vec<&str> = wanted.map(|tx| &tx.signature[..]).collect();
+                let event = json!({
+                    "kind": "seen",
+                    "slot": slot,
+                    "receivedNs": received_ns,
+                    "signatures": signatures,
+                });
+                (!signatures.is_empty()).then(|| event.to_string())
+            }
+            (Self::Delta { .. }, LogsFilter::Mentions(key)) => {
+                let mut event = self.clone();
+                if let Self::Delta { signature, tx_count, account_count, txs, accounts, .. } = &mut event {
+                    let address = encode_pubkey(&key);
+                    txs.retain(|tx| tx.mentions.contains(&key));
+                    accounts.retain(|account| account.pubkey == address);
+                    if txs.is_empty() && accounts.is_empty() {
+                        return None;
+                    }
+                    *signature = txs.first().map(|tx| tx.signature.clone());
+                    (*tx_count, *account_count) = (txs.len(), accounts.len());
+                }
+                serde_json::to_string(&event).ok()
+            }
+            _ => serde_json::to_string(self).ok(),
+        }
+    }
 }
 
 /// Speculative `BSPEC` v1 reader status snapshot exposed on `GET /v1/spec/status`.
@@ -1410,6 +1463,7 @@ impl SubscriptionHub {
                         compute_units: outcome.is_verified().then_some(t.compute_units),
                         err,
                         logs_count: t.logs.len(),
+                        mentions: t.mentions.clone(),
                     }
                 })
                 .collect();
@@ -1767,6 +1821,11 @@ impl SubscriptionHub {
     #[inline]
     pub fn has_processed_subs(&self) -> bool {
         self.processed_subs.load(Ordering::Relaxed) > 0 || self.grpc_tx.receiver_count() > 0
+    }
+
+    /// Whether anybody wants to hear of transactions before they are run.
+    pub fn wants_early_batches(&self) -> bool {
+        self.spec_tx.receiver_count() > 0
     }
 
     /// Where the decimals of mints and the rent epochs are found.
@@ -2285,13 +2344,29 @@ impl SubscriptionHub {
         }
     }
 
-    /// Deliberate no-op for unexecuted BTAP v2 `EARLY_BATCH` raw shred transactions.
+    /// Tells the subscribers of `bloodSpecSubscribe` which transactions have come in with a part of a block.
     ///
-    /// Unexecuted shred transactions NEVER emit fabricated `logsNotification`, unverified
-    /// `err: null` `signatureNotification`, or unverified Yellowstone gRPC `TransactionStatus`
-    /// frames. Genuine `Commitment::Processed` execution outcomes and logs are delivered
-    /// exclusively via `publish_spec_delta` once Blood SVM actually executes them.
-    pub fn publish_early_batch(&self, _slot: u64, _events: &[EarlyTxEvent]) {}
+    /// Nobody has run them yet, so nobody else hears of them: neither that they went through nor any logs. That
+    /// comes from `publish_spec_delta`.
+    pub fn publish_early_batch(&self, slot: u64, txs: &[EarlyTxEvent]) {
+        if !self.wants_early_batches() {
+            return;
+        }
+        let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let is_vote = |programs: &[[u8; 32]]| {
+            !programs.is_empty() && programs.iter().all(|program| *program == VOTE_PROGRAM_ID)
+        };
+        let txs = txs.iter().map(|tx| SeenTx {
+            signature: tx.signature.clone(),
+            is_vote: is_vote(&tx.program_ids),
+            accounts: tx.account_keys.clone(),
+        });
+        let _ = self.spec_tx.send(Arc::new(SpecEvent::Seen {
+            slot,
+            received_ns: since_1970.as_nanos() as u64,
+            txs: txs.collect(),
+        }));
+    }
 
     /// Pushes values that the engine has after a block, with a checked bank hash. They run ahead of the
     /// layers.
