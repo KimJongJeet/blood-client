@@ -118,7 +118,7 @@ export function worth({ solBalance, solPrice, nvmeTokens, stats }: Pick<Explorer
 
 /** What a wallet won with its trades. Nobody knows it once a coin was sent to it, or has no price. */
 export const won = ({ stats, positions }: Pick<ExplorerAddressData, "stats" | "positions">): number | null =>
-  !(stats.buys + stats.sells) || positions.some((one) => one.received > 0 || (!one.buys && one.amount > 0)) ? null : stats.pnlUsd;
+  !(stats.buys + stats.sells) || positions.some((one) => one.received > 0 || (!one.buys && (one.amount ?? 1) > 0)) ? null : stats.pnlUsd;
 
 /** The coins that are worth the most to an address, the first of them first. Its SOL is one of them. */
 export function treasures({ solBalance, solPrice, nvmeTokens }: Pick<ExplorerAddressData, "solBalance" | "solPrice" | "nvmeTokens">, many = 3): string[] {

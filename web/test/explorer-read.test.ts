@@ -581,8 +581,8 @@ test("parseSvmAddress parses exact svm/explorer.blood wallet, mint, and program 
       hiddenSplitCount: 1,
     },
     positions: [
-      // Exact 12-element tuple from svm/explorer.blood
-      [MINT_A, "BLOOD", "Blood Coin", 500_000, 300, 500, 420, 5, 2, 1, 330_000_012, 0],
+      // The tuples of svm/explorer.blood, with the engine's gain and, from an older one, without
+      [MINT_A, "BLOOD", "Blood Coin", 500_000, 300, 500, 420, 5, 2, 1, 330_000_012, 0, 190],
       [MINT_B, "GHOST", "Ghost Token", 100_000, 0, 0, 0, 0, 0, 0, 330_000_020, 100_000],
     ],
     terminals: [[ORIGIN.AXIOM, 4, 1], [ORIGIN.BLOOD, 3, 0]],
@@ -610,10 +610,11 @@ test("parseSvmAddress parses exact svm/explorer.blood wallet, mint, and program 
   assert.equal(wallet.fundedChildren[0].sol, 0.75);
   assert.equal(wallet.fundedChildren[0].slot, 330_000_090);
 
-  // 12-element positions correctly map buys/sells/early/firstSlot/received and compute pnlUsd
+  // Positions map buys/sells/early/firstSlot/received; a gain is the engine's own, or nobody's
   assert.equal(wallet.positions.length, 2);
   assert.equal(wallet.positions[0].mint, MINT_A);
-  assert.equal(wallet.positions[0].pnlUsd, 220);
+  assert.equal(wallet.positions[0].pnlUsd, 190);
+  assert.equal(wallet.positions[1].pnlUsd, null);
   assert.equal(wallet.positions[0].buys, 5);
   assert.equal(wallet.positions[0].sells, 2);
   assert.equal(wallet.positions[0].early, true);

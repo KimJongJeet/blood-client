@@ -276,7 +276,8 @@ export interface ExplorerAddressPosition {
   mint: string;
   symbol: string;
   name: string;
-  amount: number;
+  /** Null if the wallet has more accounts than our list, and this coin is not among them. */
+  amount: number | null;
   /** Null if the coin has no price that anybody knows, and then nobody knows the gain either. */
   worthUsd: number | null;
   boughtUsd: number;
@@ -2198,27 +2199,9 @@ function parseAddressPosition(entry: unknown): ExplorerAddressPosition | null {
     const worthUsd = worthOf(entry[4], amount);
     const boughtUsd = finiteNonNeg(entry[5], MAX_USD) ?? 0;
     const soldUsd = finiteNonNeg(entry[6], MAX_USD) ?? 0;
-    if (entry.length >= 13) {
-      // Extended 13-element tuple with explicit pnlUsd at index 7
-      const pnlUsd = (worthUsd === null ? null : finiteNumber(entry[7], -MAX_USD, MAX_USD)) ?? gainOf(worthUsd, soldUsd, boughtUsd);
-      return {
-        mint,
-        symbol,
-        name,
-        amount,
-        worthUsd,
-        boughtUsd,
-        soldUsd,
-        pnlUsd,
-        buys: nonNegInt(entry[8]),
-        sells: nonNegInt(entry[9]),
-        early: entry[10] === 1 || entry[10] === true,
-        firstSlot: positiveInt(entry[11]),
-        received: finiteNonNeg(entry[12]) ?? 0,
-      };
-    }
-    // Canonical 12-element Blood SVM tuple (`svm/explorer.blood`):
-    // ["mint","symbol","name",amount,worthUsd,boughtUsd,soldUsd,buys,sells,early_01,firstSlot,received]
+    // As `svm/explorer.blood` writes it:
+    // ["mint","symbol","name",amount,worthUsd,boughtUsd,soldUsd,buys,sells,early_01,firstSlot,received,gainUsd]
+    // Only the engine knows which of the coins that were sold it had seen being bought. An older one does not say its gain.
     return {
       mint,
       symbol,
@@ -2227,7 +2210,7 @@ function parseAddressPosition(entry: unknown): ExplorerAddressPosition | null {
       worthUsd,
       boughtUsd,
       soldUsd,
-      pnlUsd: gainOf(worthUsd, soldUsd, boughtUsd),
+      pnlUsd: worthUsd === null ? null : finiteNumber(entry[12], -MAX_USD, MAX_USD),
       buys: nonNegInt(entry[7]),
       sells: nonNegInt(entry[8]),
       early: entry[9] === 1 || entry[9] === true,
@@ -2400,7 +2383,7 @@ export function parseSvmAddress(address: string, svmJson: unknown): ExplorerAddr
 
   // Portfolio stats (use explicit SVM stats if provided, else derive from positions)
   const rawStats = page.stats && typeof page.stats === "object" && !Array.isArray(page.stats) ? record(page.stats) : null;
-  const derivedHoldingsCount = positions.filter((p) => p.amount > 0).length;
+  const derivedHoldingsCount = positions.filter((p) => p.amount).length;
   const derivedBuys = positions.reduce((sum, p) => sum + p.buys, 0);
   const derivedSells = positions.reduce((sum, p) => sum + p.sells, 0);
   const derivedBoughtUsd = positions.reduce((sum, p) => sum + p.boughtUsd, 0);
@@ -2750,7 +2733,7 @@ export function parseStateAddressTokens(
     const name = (pos ? cleanText(pos.name, 60) : null) ?? knownMint?.name ?? null;
 
     let priceUsd: number | null = null;
-    if (pos && pos.amount > 0 && pos.worthUsd) {
+    if (pos?.amount && pos.worthUsd) {
       const derived = pos.worthUsd / pos.amount;
       if (Number.isFinite(derived) && derived > 0 && derived <= MAX_USD) {
         priceUsd = derived;
@@ -2803,33 +2786,35 @@ export function parseStateAddressTokens(
   };
 }
 
+/** The same amount, but for what is lost when a number is written down. */
+const same = (a: number, b: number) => Math.abs(a - b) <= 1e-6 * Math.max(a, b);
+
 /**
  * What a wallet holds, as the chain has it. The engine adds it up from the trades that it has seen, and where it had not
- * known an account before a trade it took a guess: a wallet with nothing seemed to hold a billion coins, and to have won
- * them. Without the whole list, or with coins left out that are worth something, nobody can say what a wallet has won.
+ * known an account before a trade it took a guess: a wallet with nothing seemed to hold a billion coins. So an amount of
+ * the engine is never shown, and its gain only where it had the amount right.
  */
 export function asHeld(
   { positions, stats }: Pick<ExplorerAddressData, "positions" | "stats">,
   tokens: ParsedStateAddressTokens | null,
 ): Pick<ExplorerAddressData, "positions" | "stats"> {
-  if (!tokens) return { positions: positions.map((one) => ({ ...one, pnlUsd: null })), stats: { ...stats, pnlUsd: null } };
   const held = new Map<string, { amount: number; priceUsd: number | null }>();
-  for (const { mint, uiAmount, priceUsd } of tokens.tokens) held.set(mint, { amount: (held.get(mint)?.amount ?? 0) + uiAmount, priceUsd });
+  for (const { mint, uiAmount, priceUsd } of tokens?.tokens ?? []) held.set(mint, { amount: (held.get(mint)?.amount ?? 0) + uiAmount, priceUsd });
   const real = positions.map((one) => {
-    const has = held.get(one.mint) ?? { amount: tokens.complete ? 0 : one.amount, priceUsd: one.amount > 0 && one.worthUsd ? one.worthUsd / one.amount : null };
-    const worthUsd = has.amount === 0 ? 0 : has.priceUsd === null ? null : has.amount * has.priceUsd;
-    return { ...one, amount: has.amount, worthUsd, pnlUsd: tokens.complete ? gainOf(worthUsd, one.soldUsd, one.boughtUsd) : null };
+    const has = held.get(one.mint);
+    const amount = tokens?.complete ? (has?.amount ?? 0) : null;
+    const worthUsd = amount === 0 ? 0 : amount === null || !has || has.priceUsd === null ? null : amount * has.priceUsd;
+    return { ...one, amount, worthUsd, pnlUsd: amount !== null && same(amount, one.amount ?? -1) ? one.pnlUsd : null };
   });
   // The engine lists the positions that are worth the most, by its own books.
-  const whole = positions.length >= stats.coinsTraded || positions.at(-1)?.worthUsd === 0;
-  const sum = (of: (one: ExplorerAddressPosition) => number) => real.reduce((all, one) => all + of(one), 0);
+  const whole = positions.length >= stats.coinsTraded;
   return {
     positions: real,
     stats: {
       ...stats,
-      holdingsCount: real.filter(({ amount }) => amount > 0).length,
-      holdingsUsd: sum(({ worthUsd }) => worthUsd ?? 0),
-      pnlUsd: whole && stats.pnlUsd !== null && real.every(({ pnlUsd }) => pnlUsd !== null) ? stats.soldUsd + sum(({ worthUsd }) => worthUsd ?? 0) - stats.boughtUsd : null,
+      holdingsCount: real.filter(({ amount }) => amount).length,
+      holdingsUsd: real.reduce((sum, { worthUsd }) => sum + (worthUsd ?? 0), 0),
+      pnlUsd: whole && real.length ? real.reduce<number | null>((sum, { pnlUsd }) => (sum === null || pnlUsd === null ? null : sum + pnlUsd), 0) : null,
     },
   };
 }

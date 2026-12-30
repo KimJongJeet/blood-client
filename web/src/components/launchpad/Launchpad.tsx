@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useEffect, useRef, useState } from "react";
 import { LOCK } from "@/lib/art-launchpad";
 import { useLaunchpad, useOpen } from "@/lib/launchpad";
@@ -9,6 +10,9 @@ import { Button } from "../Button";
 import { Panorama } from "../Panorama";
 import { Pixels } from "../Pixels";
 import { Coins } from "./Coins";
+
+/** It brings the whole of the launch code along, so it comes only once the launchpad is open. */
+const Form = dynamic(() => import("./Form").then((file) => file.Form), { ssr: false });
 
 const LARGE = "h-[54px] rounded-[13px] text-[19px] sm:px-6";
 
@@ -25,7 +29,8 @@ function useScene(): Liftoff {
     const first = !known.current;
     const had = (known.current ??= new Set());
     scene.landed = page.coins.length;
-    const all = [...(page.ours ? [page.ours] : []), ...page.coins].filter(({ mint }) => !had.has(mint));
+    if (first) scene.next(null);
+    const all = page.coins.filter(({ mint }) => !had.has(mint));
     for (const { mint } of all) had.add(mint);
     for (const { mint } of all.slice(0, FLYING)) {
       const image = new Image();
@@ -39,11 +44,12 @@ function useScene(): Liftoff {
 export function Launchpad() {
   const open = useOpen();
   const scene = useScene();
+  const [launching, setLaunching] = useState(false);
   return (
     <>
       <Panorama title="Launchpad" lead="Launch on pump.fun, paired with $BLOOD or any coin you like." show={scene} whole high="lg:h-[clamp(340px,calc(100dvh-311px),540px)]">
         {open ? (
-          <Button onClick={() => {}} className={LARGE}>Launch</Button>
+          <Button onClick={() => setLaunching(true)} className={LARGE}>Launch</Button>
         ) : (
           <button type="button" aria-disabled="true" className={`inline-flex shrink-0 cursor-default items-center justify-center gap-3 bg-[#7a1420] px-[18px] font-[650] text-white/70 ${LARGE}`}>
             Launch <Pixels art={LOCK} className="size-[18px] opacity-75" />
@@ -51,6 +57,7 @@ export function Launchpad() {
         )}
       </Panorama>
       <Coins />
+      {open && <Form open={launching} onClose={() => setLaunching(false)} />}
     </>
   );
 }

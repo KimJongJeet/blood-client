@@ -88,7 +88,7 @@ export async function GET(
 
   const [svmText, tokensText, signaturesText, held] = await Promise.all([
     readMarket(`/market/explorer/address/${address}`, 5),
-    readState(`/state/tokens/${address}?limit=200`, 5),
+    readState(`/state/tokens/${address}?limit=1000`, 5),
     readState(`/state/signatures/${address}?limit=50`, 5),
     bloodGetAccountInfo(address).catch(() => null),
   ]);

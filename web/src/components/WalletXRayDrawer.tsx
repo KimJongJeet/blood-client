@@ -902,7 +902,7 @@ function XRayTokensList({
                 <div className="flex shrink-0 items-center gap-2">
                   <div className="text-right font-mono tabular-nums">
                     <p className="text-[12.5px] font-semibold text-bone">
-                      {pos.amount > 0 ? amount(pos.amount) : "0"}
+                      {pos.amount === null ? "-" : pos.amount > 0 ? amount(pos.amount) : "0"}
                     </p>
                     <p className="mt-0.5 text-[12px]">
                       {pos.worthUsd ? (
