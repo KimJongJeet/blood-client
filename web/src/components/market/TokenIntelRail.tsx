@@ -5,9 +5,9 @@ import { useEffect, useState } from "react";
 import { elsewhere } from "@/lib/block";
 import type { Group, Picture } from "@/lib/forensics/judge";
 import { whoIs } from "@/lib/forensics/known";
-import { newOnes } from "@/lib/forensics/report";
+import { newOnes, standingOf } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
-import { how, isGone, line, part, rest, wallets } from "@/lib/forensics/words";
+import { EMPTY, how, isEmpty, isGone, line, part, rest, wallets } from "@/lib/forensics/words";
 import { hasLeft } from "@/lib/left-curve";
 import type { Market } from "@/lib/market";
 import { percent } from "@/lib/money";
@@ -78,7 +78,7 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
       <Figures market={market} safety={safety} picture={picture} />
       {/* Lower than 110 px the map is a smudge. There the groups have its room, as many whole rows as it holds. */}
       <div className="flex overflow-hidden max-xl:h-[190px] xl:min-h-0 xl:flex-1 xl:basis-0 [@container_(height<340px)]:hidden">
-        <Net of={mint} instead={null}>{picture?.bubbles.length ? <SmallMap picture={picture} onOpen={onMap} /> : !asked && <Waiting />}</Net>
+        <Net of={mint} instead={null}>{picture?.bubbles.length ? <SmallMap picture={picture} onOpen={onMap} /> : picture && isEmpty(picture) ? <p className="m-auto text-[13px] text-white/60">{EMPTY}</p> : !asked && <Waiting />}</Net>
       </div>
       <div className="flex shrink-0 flex-col border-t border-white/10 px-3 py-1 [@container_(height<340px)]:min-h-0 [@container_(height<340px)]:flex-1">
         <ul className="text-[12.5px] max-xl:[&>li:nth-child(n+4)]:hidden [@container_(height<340px)]:flex [@container_(height<340px)]:min-h-0 [@container_(height<340px)]:flex-1 [@container_(height<340px)]:flex-col [@container_(height<340px)]:flex-wrap [@container_(height<340px)]:content-start [@container_(height<340px)]:overflow-hidden [@container_(height>=340px)]:[&>li:nth-child(n+4)]:hidden [@container_(340px<=height<388px)]:[&>li:nth-child(n+3)]:hidden [@container_(340px<=height<364px)]:[&>li:nth-child(n+2)]:hidden [&>li]:w-full [&>li]:shrink-0">
@@ -145,9 +145,10 @@ const tone = (share: number | null, warn: number, bad: number) =>
   share === null ? "text-white/35" : share >= bad ? "text-down" : share >= warn ? "text-accent" : isGone(share) ? "text-up" : "text-white";
 
 function Figures({ market, safety, picture }: { market: Market | null; safety: SafetyReport | null; picture: Picture | null }) {
-  const top = market?.top ?? safety?.top10Pct ?? null;
-  const maker = market?.dev ?? safety?.devPct ?? null;
-  const snipers = market?.snipers ?? safety?.snipersPct ?? null;
+  const standing = picture && standingOf(picture);
+  const top = standing?.top10 ?? market?.top ?? safety?.top10Pct ?? null;
+  const maker = standing?.maker ?? market?.dev ?? safety?.devPct ?? null;
+  const snipers = standing ? standing.snipers : (market?.snipers ?? safety?.snipersPct ?? null);
   const payer = picture?.origin.map(({ address }) => whoIs(address)).find(Boolean) ?? null;
   const found = picture?.verdict ?? null;
   // Whoever got the coins from those who bundled holds them for them.

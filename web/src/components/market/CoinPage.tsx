@@ -25,6 +25,8 @@ import {
   computeWalletPosition,
   type WalletPosition,
 } from "@/lib/position";
+import { useRounds } from "@/lib/rounds";
+import { roundsTab } from "@/lib/rounds-read";
 import {
   ALL_TERMINAL_TABS,
   defaultBottomTab,
@@ -32,6 +34,7 @@ import {
   resolveWalletPickTarget,
   type TerminalTab,
   visibleBottomTabs,
+  withRounds,
 } from "@/lib/terminal-layout";
 import {
   clampPaneSizes,
@@ -71,6 +74,7 @@ import { Net } from "./Net";
 import { usePlace } from "./pool";
 import { Pools } from "./Pools";
 import { PositionsTab } from "./PositionsTab";
+import { Rounds } from "./Rounds";
 import { SplitHandle } from "./SplitHandle";
 import { Tape } from "./Tape";
 import { TokenIntelRail } from "./TokenIntelRail";
@@ -80,6 +84,8 @@ import { EVERY, type Kind, Kinds, Trades } from "./Trades";
 import { WalletInspectorProvider } from "./WalletHoverCard";
 
 const DESKTOP_MEDIA_QUERY = "(min-width: 1280px)";
+/** So high the tables have to be for the map of the wallets. */
+const MAP_ROOM = 380;
 
 type Seek = { wallet: string; on: "holders" | "clusters" } | null;
 
@@ -294,6 +300,8 @@ export function CoinPage({ mint }: { mint: string }) {
       : null,
   );
 
+  // The map needs more room than a table. Where the tables are low it has some of the chart's for as long as somebody looks at it.
+  const isLow = isDesktop && workspaceSize.height * (1 - panes.chartRatio) < MAP_ROOM;
   const selectTab = useCallback(
     (next: TerminalTab) => {
       userPickedTabRef.current = true;
@@ -303,11 +311,9 @@ export function CoinPage({ mint }: { mint: string }) {
           ? defaultBottomTab({ isDesktop: true, showTape: true, hasPosition })
           : next;
       setTab(resolved);
-      if (resolved !== "clusters") {
-        setWorkbenchExpand((prev) => (prev === "clusters" ? false : prev));
-      }
+      setWorkbenchExpand((prev) => (resolved !== "clusters" ? (prev === "clusters" ? false : prev) : prev || (isLow ? "clusters" : false)));
     },
-    [isDesktop, showTape, hasPosition],
+    [isDesktop, showTape, hasPosition, isLow],
   );
 
   const openTab = useCallback(
@@ -821,15 +827,19 @@ function Tables({
     return count;
   }, [tradesPage.trades]);
 
+  const rounds = useRounds(mint);
+  const { name: roundsName, count: roundsCount } = roundsTab(rounds);
+
   const counts: Partial<Record<TerminalTab, number | null>> = {
     holders: market?.holders ?? null,
+    rounds: roundsCount,
     early: earlyCount,
     clusters: picture?.groups.length || null,
     dev: makerHistory && makerHistory.made > 0 ? makerHistory.made : null,
     pools: pools && pools.pools.length > 0 ? pools.pools.length : null,
   };
 
-  const tabs = viewportReady ? visibleBottomTabs({ isDesktop, showTape }) : ALL_TERMINAL_TABS;
+  const tabs = withRounds(viewportReady ? visibleBottomTabs({ isDesktop, showTape }) : ALL_TERMINAL_TABS, roundsName);
 
   return (
     <section
@@ -988,6 +998,8 @@ function Tables({
         {tab === "holders" && (
           <Holders mint={mint} market={market} onPick={onPickWallet} onMap={onMap} seek={seek?.on === "holders" ? seek : null} />
         )}
+
+        {tab === "rounds" && rounds && <Rounds mint={mint} all={rounds} />}
 
         {tab === "traders" && (
           <Traders mint={mint} market={market} safety={safety} onPick={onPickWallet} />

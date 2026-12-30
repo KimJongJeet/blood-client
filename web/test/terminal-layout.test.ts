@@ -6,6 +6,7 @@ import {
   resolveAfterTapeToggle,
   resolveWalletPickTarget,
   visibleBottomTabs,
+  withRounds,
   type TerminalTab,
 } from "../src/lib/terminal-layout.ts";
 
@@ -67,6 +68,19 @@ test("visibleBottomTabs omits trades only on desktop with LiveTape open", () => 
     assert.equal(tabs.length, 9);
     assert.deepEqual(tabs, ALL_TERMINAL_TABS);
     assert.equal(tabs[0]?.[0], "trades");
+  }
+});
+
+test("withRounds puts the burns or payouts of a coin beside its holders and leaves every other coin alone", () => {
+  for (const isDesktop of [false, true]) {
+    for (const showTape of [false, true]) {
+      const tabs = visibleBottomTabs({ isDesktop, showTape });
+      assert.equal(withRounds(tabs, null), tabs);
+      const all = withRounds(tabs, "Burns");
+      assert.equal(all.length, tabs.length + 1);
+      assert.deepEqual(all[all.findIndex(([id]) => id === "holders") + 1], ["rounds", "Burns"]);
+      assert.deepEqual(all.filter(([id]) => id !== "rounds"), tabs);
+    }
   }
 });
 

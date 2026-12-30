@@ -4,12 +4,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Picture } from "@/lib/forensics/judge";
 import { type Camera, fit } from "@/lib/forensics/lay";
 import { type Aim, type Scene, seen, under } from "@/lib/forensics/paint";
+import { EMPTY, isEmpty } from "@/lib/forensics/words";
 import { Says } from "./Says";
 import { useCanvas, useFlight, useMap, useSize } from "./use-map";
 
 // The map itself: a canvas that one can move, enlarge and point at.
 
 const [CLOSEST, FARTHEST] = [16, 0.6];
+/** In a smaller window the signs would cover the map, so there they say no more than their number. */
+const [WIDE, HIGH] = [260, 160];
 
 type Props = {
   picture: Picture;
@@ -28,7 +31,8 @@ const NOWHERE: Camera = { x: 0, y: 0, zoom: 0 };
 
 export function BubbleMap({ picture, symbol, group, pinned, onPin, tied, shares, onRow }: Props) {
   const [box, { width, height }] = useSize<HTMLDivElement>();
-  const map = useMap(picture, width, height, true);
+  const words = !width || (width >= WIDE && height >= HIGH);
+  const map = useMap(picture, width, height, words);
   const [moved, setMoved] = useState<Camera | null>(null);
   const [over, setOver] = useState<Aim>(null);
 
@@ -36,18 +40,18 @@ export function BubbleMap({ picture, symbol, group, pinned, onPin, tied, shares,
   const [fitted, whole] = useMemo((): [Camera, number] => {
     if (!map || !width || !height) return [NOWHERE, 1];
     const looked = picture.groups.filter(({ id }) => (group ? id === group : tied));
-    const all = fit(map, width, height, true);
+    const all = fit(map, width, height, words);
     if (!looked.length) return [all, all.zoom];
-    const part = fit(map, width, height, true, { ids: looked.flatMap(({ wallets }) => wallets), groups: looked.map(({ id }) => id) });
+    const part = fit(map, width, height, words, { ids: looked.flatMap(({ wallets }) => wallets), groups: looked.map(({ id }) => id) });
     return [{ ...part, zoom: Math.min(part.zoom, group ? all.zoom * 2.6 : all.zoom * CLOSEST) }, all.zoom];
-  }, [map, picture, group, tied, width, height]);
+  }, [map, picture, group, tied, width, height, words]);
   const camera = useFlight(moved ?? fitted, moved !== null);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new part of the map is a new look at it.
   useEffect(() => setMoved(null), [group, tied, picture.mint, width > 0]);
 
   const aim = pinned ?? over;
-  const scene: Scene | null = map && { picture, map, camera, width, height, font: "", aim, group, tied, shares, words: true };
+  const scene: Scene | null = map && { picture, map, camera, width, height, font: "", aim, group, tied, shares, words };
   const canvas = useCanvas(scene);
   const latest = useRef({ camera, width, height, whole });
   latest.current = { camera, width, height, whole };
@@ -120,7 +124,7 @@ export function BubbleMap({ picture, symbol, group, pinned, onPin, tied, shares,
       <canvas
         ref={canvas}
         role="img"
-        aria-label={`${picture.bubbles.length} holders and what ties them to one another`}
+        aria-label={`${picture.bubbles.length} ${picture.bubbles.length === 1 ? "holder" : "holders"} and what ties them to one another`}
         onPointerDown={down}
         onPointerMove={move}
         onPointerUp={up}
@@ -128,6 +132,7 @@ export function BubbleMap({ picture, symbol, group, pinned, onPin, tied, shares,
         onPointerLeave={() => setOver(null)}
         className={`absolute inset-0 size-full ${moved ? "touch-none" : "touch-pan-y"} ${over ? "cursor-pointer" : "cursor-grab active:cursor-grabbing"}`}
       />
+      {isEmpty(picture) && <p className="pointer-events-none absolute inset-0 grid place-items-center px-4 text-center text-[14px] text-white/65">{EMPTY}</p>}
       {scene && aim && <Says aim={aim} picture={picture} symbol={symbol} at={spotOf(scene, aim)} width={width} height={height} pinned={pinned !== null} onClose={() => onPin(null)} onRow={onRow} />}
     </div>
   );

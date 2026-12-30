@@ -17,6 +17,9 @@ const others = (n: number) => `${n} ${n === 1 ? "other" : "others"}`;
 export const nameOf = (address: string) => whoIs(address)?.label ?? short(address, 4);
 /** So little is nothing: what is left over after everything was sold. */
 export const isGone = (share: number | null) => share !== null && share < 0.005;
+/** Pools, locks and pump.fun's agent have all of the coin. */
+export const isEmpty = ({ bubbles, places }: Picture) => !bubbles.length && places.reduce((sum, { share }) => sum + share, 0) > 99.9;
+export const EMPTY = "Nobody holds it right now";
 /** What is left of a coin. */
 export const rest = (share: number | null) => part(isGone(share) ? 0 : share);
 

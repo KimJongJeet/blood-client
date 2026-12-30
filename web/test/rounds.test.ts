@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Rounds, readRounds } from "../src/lib/rounds-read.ts";
+import { type Rounds, readRounds, roundsTab } from "../src/lib/rounds-read.ts";
 import { mute, site } from "./site.ts";
 
 const [MINT, WALLET] = ["SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE"];
@@ -46,6 +46,15 @@ test("the newest round comes first, and what makes no sense is left out", () => 
 });
 
 const ROUTE = "launchpad/rounds/[mint]";
+
+test("the tab of a coin has its name, and counts the rounds as long as all of them are there", () => {
+  const { rounds: [one] } = burned();
+  const many = (length: number) => roundsTab(readRounds(burned({ rounds: Array.from({ length }, (_, i) => ({ ...one, at: AT - i })) })));
+  assert.deepEqual([many(3), many(199)], [{ name: "Burns", count: 3 }, { name: "Burns", count: 199 }]);
+  assert.deepEqual([many(0), many(200)], [{ name: "Burns", count: null }, { name: "Burns", count: null }]);
+  assert.equal(roundsTab(readRounds(paid())).name, "Payouts");
+  assert.deepEqual(roundsTab(null), { name: null, count: null });
+});
 
 test("the page of a coin asks us, and we ask our own service", async () => {
   const { get, asked } = site({ [`/pad/coin/${MINT}`]: () => burned() });

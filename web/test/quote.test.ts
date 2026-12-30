@@ -19,6 +19,7 @@ import {
   fromPump,
   fromVenues,
   priceIn,
+  launchedOn,
   pumpCoin,
   quote,
   quoteDirect,
@@ -171,6 +172,17 @@ test("only a clear no means that a coin is not one of theirs", async () => {
   await assert.rejects(pumpCoin(STRANGE.mint));
   asked = [];
   assert.deepEqual([await pumpCoin(SOL_MINT), await pumpCoin(USDC_MINT), asked.length], [null, null, 0]);
+});
+
+test("pump.fun is not asked about a coin that was launched somewhere else", async () => {
+  const [there, here] = ["DBC1111111111111111111111111111111111111111", STRANGE.mint];
+  launchedOn(there, "Meteora DBC");
+  launchedOn(here, "pump.fun");
+  launchedOn(here, null);
+  asked.length = 0;
+  assert.deepEqual([await pumpCoin(there), asked.length], [null, 0]);
+  await pumpCoin(here).catch(() => null);
+  assert.equal(asked.length, 1);
 });
 
 test("says what a coin can be paid with", async () => {

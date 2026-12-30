@@ -3,7 +3,7 @@ import { accountOf, TOKEN, TOKEN_2022, WSOL } from "@/lib/amm";
 import { bloodGetMultipleAccounts, bloodGetTokenSupply } from "@/lib/blood-chain";
 import { type BloodSource, mergeBloodSources } from "@/lib/blood-rpc";
 import { parseNodeForensics } from "@/lib/forensics-read";
-import { asReport } from "@/lib/forensics/report";
+import { asReport, standingOf } from "@/lib/forensics/report";
 import { readPicture } from "@/lib/forensics/server";
 import { readMarket } from "@/lib/node";
 import { type Ours, readCoins, readOurHolders, readOurPools, stillOnCurve } from "@/lib/ours-read";
@@ -27,6 +27,7 @@ import {
   parseTokenAccount,
   type PoolLpState,
   type SafetyReport,
+  type SafetyScoreInput,
   scoreSafety,
 } from "@/lib/safety-read";
 
@@ -186,6 +187,16 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   ]);
   // The same analysis as the map, so that the risk never says anything else.
   const forensics = picture ? asReport(picture) : null;
+  const standing = picture ? standingOf(picture) : null;
+  const scored = ({ top10Pct, top1Pct, devPct, snipersPct, ...facts }: Omit<SafetyScoreInput, "forensics">) =>
+    scoreSafety({
+      ...facts,
+      top10Pct: standing?.top10 ?? top10Pct,
+      top1Pct: standing?.top1 ?? top1Pct,
+      devPct: standing?.maker ?? devPct,
+      snipersPct: standing ? standing.snipers : snipersPct,
+      forensics,
+    });
 
   const ourPage = readCoins(parseJsonSafe(ofRaw));
   const ours: Ours | null = ourPage?.coins.find((one) => one.market.mint === mint) ?? null;
@@ -219,7 +230,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     const lockKind = nodeSafety.lockKind ?? (nodeOnBondingCurve ? "curve" : null);
     const locked = lockKind !== null ? (nodeSafety.locked ?? 100) : null;
 
-    const report = scoreSafety({
+    const report = scored({
       mintable: nodeSafety.mintable,
       freezable: nodeSafety.freezable,
       mutable: nodeSafety.mutable,
@@ -235,7 +246,6 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       devPct: ours?.market.dev ?? null,
       snipersPct: ours?.market.snipers ?? null,
       lpMint: lockKind === "curve" ? null : nodeSafety.lpMint,
-      forensics,
     });
     return { status: 200, report, source: "blood-svm", rpcCalls: 0 };
   }
@@ -275,7 +285,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     }
 
     const lockKind = nodeSafety?.lockKind ?? (onBondingCurve ? "curve" : null);
-    const report = scoreSafety({
+    const report = scored({
       mintable: nodeSafety?.mintable ?? null,
       freezable: nodeSafety?.freezable ?? null,
       mutable: nodeSafety?.mutable ?? null,
@@ -291,7 +301,6 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
       devPct: ours?.market.dev ?? null,
       snipersPct: ours?.market.snipers ?? null,
       lpMint: lockKind === "curve" ? null : (nodeSafety?.lpMint ?? null),
-      forensics,
     });
     return {
       status: 200,
@@ -598,7 +607,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     if (devPct === null) devPct = concentration.devPct;
   }
 
-  const report = scoreSafety({
+  const report = scored({
     mintable: mintSafety.mintable,
     freezable: mintSafety.freezable,
     mutable,
@@ -614,7 +623,6 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     devPct,
     snipersPct,
     lpMint: onBondingCurve ? null : (primaryPool?.lpMint ?? null),
-    forensics,
   });
 
   return {

@@ -2,6 +2,7 @@ export type TerminalTab =
   | "trades"
   | "position"
   | "holders"
+  | "rounds"
   | "traders"
   | "early"
   | "clusters"
@@ -53,6 +54,13 @@ export function visibleBottomTabs(args: {
   }
   return ALL_TERMINAL_TABS;
 }
+
+/** What the fees of a coin have burned or paid stands beside its holders. Only coins of the launchpad have such a tab. */
+export const withRounds = (
+  tabs: readonly (readonly [id: TerminalTab, label: string])[],
+  name: string | null,
+): readonly (readonly [id: TerminalTab, label: string])[] =>
+  name ? tabs.flatMap((tab) => (tab[0] === "holders" ? [tab, ["rounds", name] as const] : [tab])) : tabs;
 
 /**
  * Resolves the active bottom tab after toggling between desktop LiveTape mode

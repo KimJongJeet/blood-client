@@ -71,7 +71,7 @@ export function DrawRail({ drawing }: DrawRailProps) {
   return (
     <aside
       aria-label="Chart drawing tools"
-      className="hidden w-[36px] shrink-0 flex-col items-center gap-0.5 border-r border-white/10 bg-[#0b0b0d] py-1.5 @min-[640px]:flex"
+      className="hidden min-h-0 w-[36px] shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r border-white/10 bg-[#0b0b0d] py-1.5 [scrollbar-width:none] @min-[640px]:flex [&>*]:shrink-0"
     >
       {TOOLS.map(({ id, icon: Glyph, label, title }) => {
         const active = tool === id;

@@ -3,13 +3,15 @@
 import { Drop, Fire, LockSimple, Vault } from "@phosphor-icons/react";
 import { elsewhere } from "@/lib/block";
 import type { Place } from "@/lib/forensics/judge";
+import { MAYHEM_NAME } from "@/lib/forensics/known";
 import { isGone, part } from "@/lib/forensics/words";
-import { resolveVenueMeta, VenueMark } from "../../icons/BrandIcons";
+import { MayhemMark, resolveVenueMeta, VenueMark } from "../../icons/BrandIcons";
 
 const SIGNS = { pool: Drop, lock: LockSimple, burn: Fire, exchange: Vault, program: Vault };
 /** The sign of the market if it is one that has any. */
 function Mark({ kind, name }: Pick<Place, "kind" | "name">) {
   if (kind === "pool" && resolveVenueMeta(name).id !== "solana") return <VenueMark venue={name} size={24} />;
+  if (name === MAYHEM_NAME) return <MayhemMark size={24} />;
   const Sign = SIGNS[kind];
   return <Sign size={22} weight="fill" aria-hidden className="text-white/70" />;
 }

@@ -46,7 +46,7 @@ async function draw(mint: string): Promise<Picture | null | undefined> {
   const [page, held] = await Promise.all([readMarket(`/market/bundles/${mint}`, 5), readHeldBy(mint).catch(() => null)]);
   const books = readBooks(parse(page)) ?? (await olderBooks(mint));
   if (!books) return books;
-  if (!held) return judge(books, books.traders.flatMap(({ wallet, held }) => (held ? [{ address: wallet, coins: held, place: null }] : [])).sort((a, b) => b.coins - a.coins));
+  if (!held) return judge(books, books.traders.flatMap(({ wallet, held }) => (held ? [holdingOf({ address: wallet, coins: held, kind: "wallet", name: null })] : [])).sort((a, b) => b.coins - a.coins));
   const holdings = held.owners.map(holdingOf);
   const picture = judge(books, holdings, held.exact);
   // Whoever belongs to a group and is not among the largest is asked for by name.

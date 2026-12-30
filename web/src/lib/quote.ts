@@ -1,5 +1,6 @@
 import { ask, Said, Unsaid } from "./ask.ts";
 import { trade } from "./curve.ts";
+import { PADS } from "./launch.ts";
 import { fillLaunchCurve, LAUNCH_CURVE_NAME, type LaunchCurve, launchCurveFee } from "./launch-curves.ts";
 import { buy, feeOf, type PumpCoin, sell } from "./pump.ts";
 import { buyThrough, canGo, feeOver, rungsOf, sellThrough, wayTo } from "./pump-way.ts";
@@ -282,6 +283,11 @@ export function quoteViaBridge(
 
 /** What stands on one side of nearly every swap. Neither is a coin of pump.fun, so nobody has to be asked. */
 const MONEY = [SOL_MINT, USDC_MINT];
+/** The coins that were launched somewhere else, as soon as somebody knows it. */
+const others = new Set<string>();
+export function launchedOn(mint: string, launchpad: string | null | undefined): void {
+  if (launchpad && launchpad !== PADS[0]) others.add(mint);
+}
 
 /** A coin as Raydium LaunchLab or Meteora DBC has it right now, or null if it is not an active bonding curve there. */
 export async function launchCurveOf(mint: string, signal?: AbortSignal): Promise<LaunchCurve | null> {
@@ -297,7 +303,7 @@ export async function launchCurveOf(mint: string, signal?: AbortSignal): Promise
 
 /** A coin as pump.fun has it right now, or null if it is not one of theirs. */
 export async function pumpCoin(mint: string, signal?: AbortSignal): Promise<PumpCoin | null> {
-  if (MONEY.includes(mint)) return null;
+  if (MONEY.includes(mint) || others.has(mint)) return null;
   try {
     return (await ask<{ coin: PumpCoin }>(`/api/curve/${mint}`, signal && { signal })).coin;
   } catch (error) {

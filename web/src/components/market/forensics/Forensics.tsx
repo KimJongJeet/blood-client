@@ -60,29 +60,29 @@ export function Forensics({ mint, pair = "SOL", focus = null, onRow }: { mint: s
   return (
     <div className={`flex min-h-0 flex-1 flex-col bg-panel ${full ? "fixed inset-0 z-[80]" : ""}`}>
       <div className="flex shrink-0 items-center gap-x-3 gap-y-2 border-b border-white/10 px-3 py-2 max-md:flex-wrap">
-        <p className="min-w-0 flex-1 text-pretty text-[15px] leading-snug text-white/75 max-md:basis-full">
+        <p className="min-w-0 flex-1 text-pretty text-[15px] leading-snug text-white/75 max-md:basis-[calc(100%-42px)]">
           <strong className="font-semibold text-white">{bold}</strong> {rest}
         </p>
         <Search picture={picture} onFind={(wallet) => pin(wallet ? { id: wallet } : null)} />
         {picture.groups.length > 0 && (
-          <button type="button" onClick={() => setTied(!tied)} aria-pressed={tied} aria-label="Only groups" title={tied ? "Show everybody" : "Show only the groups"} className={`${TOOL} gap-1.5 px-2.5 ${tied ? ON : ""}`}>
+          <button type="button" onClick={() => setTied(!tied)} aria-pressed={tied} aria-label="Only groups" title={tied ? "Show everybody" : "Show only the groups"} className={`${TOOL} gap-1.5 px-2.5 max-md:order-2 ${tied ? ON : ""}`}>
             <Graph size={15} weight="bold" aria-hidden />
             <span className="max-sm:hidden">Only groups</span>
           </button>
         )}
         {past && (
-          <button type="button" onClick={() => setPlace(place === null ? 0 : null)} aria-pressed={place !== null} aria-label="Replay" title={place === null ? "Watch it from the launch to now" : "Back to now"} className={`${TOOL} gap-1.5 px-2.5 ${place !== null ? ON : ""}`}>
+          <button type="button" onClick={() => setPlace(place === null ? 0 : null)} aria-pressed={place !== null} aria-label="Replay" title={place === null ? "Watch it from the launch to now" : "Back to now"} className={`${TOOL} gap-1.5 px-2.5 max-md:order-2 ${place !== null ? ON : ""}`}>
             <ClockCounterClockwise size={15} weight="bold" aria-hidden />
             <span className="max-sm:hidden">Replay</span>
           </button>
         )}
-        <button type="button" onClick={() => setFull(!full)} aria-pressed={full} aria-label={full ? "Leave full screen" : "Full screen"} title={full ? "Leave full screen" : "Full screen"} className={`${TOOL} w-[30px] justify-center`}>
+        <button type="button" onClick={() => setFull(!full)} aria-pressed={full} aria-label={full ? "Leave full screen" : "Full screen"} title={full ? "Leave full screen" : "Full screen"} className={`${TOOL} w-[30px] justify-center max-md:order-1 max-md:self-start`}>
           {full ? <ArrowsInSimple size={15} weight="bold" /> : <ArrowsOutSimple size={15} weight="bold" />}
         </button>
       </div>
       <div className={`flex min-h-0 flex-1 max-md:flex-col ${full ? "max-md:overflow-y-auto" : ""}`}>
         <Places places={picture.places} />
-        <div className={`flex min-h-0 min-w-0 flex-1 flex-col max-md:flex-none ${full ? "max-md:h-[62dvh]" : "max-md:h-[360px]"}`}>
+        <div className={`flex min-h-0 min-w-0 flex-1 flex-col [container-type:size] max-md:flex-none ${full ? "max-md:h-[62dvh]" : "max-md:h-[360px]"}`}>
           <BubbleMap picture={picture} symbol={pair} group={group} pinned={pinned} onPin={pin} tied={tied} shares={shares} onRow={onRow} />
           {past && place !== null ? <Replay picture={picture} past={past} place={place} onPlace={setPlace} /> : <Key picture={picture} />}
         </div>
@@ -110,7 +110,7 @@ function Search({ picture, onFind }: { picture: Picture; onFind: (wallet: string
     if (look.length >= 2) onFind(found?.address ?? null);
   }, [look]);
   return (
-    <label className={`flex h-[30px] w-[148px] shrink-0 items-center gap-1.5 rounded-[7px] border px-2 text-[13px] transition-colors focus-within:border-white/45 max-md:w-0 max-md:min-w-[120px] max-md:flex-1 ${missing ? "border-down/70" : "border-white/15"}`} title={missing ? "None of these holders" : undefined}>
+    <label className={`flex h-[30px] w-[148px] shrink-0 items-center gap-1.5 rounded-[7px] border px-2 text-[13px] transition-colors focus-within:border-white/45 max-md:order-2 max-md:w-0 max-md:min-w-[120px] max-md:flex-1 ${missing ? "border-down/70" : "border-white/15"}`} title={missing ? "None of these holders" : undefined}>
       <MagnifyingGlass size={14} weight="bold" aria-hidden className="shrink-0 text-white/55" />
       <input value={text} onChange={(event) => setText(event.target.value)} placeholder="Find a wallet" aria-label="Find a wallet" aria-invalid={missing} spellCheck={false} autoComplete="off" className="min-w-0 flex-1 bg-transparent text-white outline-none placeholder:text-white/50" />
       {text && (

@@ -22,6 +22,10 @@ const FULL = 440;
 const [NUMBER, SAYS, HIGH, FREE] = [10, 29, 9, 7];
 /** Nothing is drawn closer to the edge than this. */
 const EDGE = 14;
+/** One percent of the supply is never larger than a tenth of the window: a wallet with next to nothing must not look like a whale. */
+const closest = (width: number, height: number) => Math.min(width, height) / (UNIT * 10);
+/** Where only a few are, the smallest of them can be a little larger. */
+const leastOf = (count: number) => Math.max(LEAST, Math.min(LEAST * 2, 100 / count));
 
 /** Always the same number between 0 and 1 for the same address. */
 export function lot(address: string): number {
@@ -42,7 +46,7 @@ export const besides = ({ x, y, cos, sin }: Tag, wide: number, high: number) => 
   return { x: x + cos * far, y: y + sin * far };
 };
 
-/** What a camera sees that has everything in the window, or only `part` of it. Signs are as large on the screen at any zoom, so it goes
+/** What a camera sees that has everything in the window, or comes as close to `part` of it as it can. Signs are as large on the screen at any zoom, so it goes
  *  back step by step until they fit as well. */
 export function fit(map: Map2D, width: number, height: number, words: boolean, part?: { ids: Iterable<string>; groups: Iterable<string> }): Camera & { wide: number; high: number } {
   const edge = Math.min(EDGE, Math.min(width, height) * 0.06);
@@ -58,7 +62,8 @@ export function fit(map: Map2D, width: number, height: number, words: boolean, p
     holds(core, x, y, reach, reach);
   }
   // The very first bubble of a coin has no size yet while it grows, and nothing divided by it is a zoom.
-  const zoomFor = ([left, top, right, bottom]: number[]) => Math.max(Math.min((width - edge * 2) / Math.max(right - left, map.pixel), (height - edge * 2) / Math.max(bottom - top, map.pixel)), 0.01);
+  const most = part ? Infinity : closest(width, height);
+  const zoomFor = ([left, top, right, bottom]: number[]) => Math.max(Math.min((width - edge * 2) / Math.max(right - left, map.pixel), (height - edge * 2) / Math.max(bottom - top, map.pixel), most), 0.01);
   let [box, zoom] = [core, zoomFor(core)];
   // In a tiny window nothing would be left beside the signs, so there they may stand out.
   const least = zoom * 0.6;
@@ -213,7 +218,7 @@ type Drawn = { bubbles: readonly Bubble[]; knots: readonly Knot[]; links: readon
 /** Everything in its place, if a pixel of the screen is so long on the map. `words`: the signs say more than a number. */
 function place(picture: Drawn, aspect: number, pixel: number, small: number, words: boolean): Map2D {
   const { bubbles, knots, links, groups } = picture;
-  const [knot, gap, reach, shore, sea, least] = [KNOT, GAP, REACH, SHORE, SEA, LEAST].map((one, i) => one * pixel * (i === 1 || i === 5 ? 1 : small));
+  const [knot, gap, reach, shore, sea, least] = [KNOT, GAP, REACH, SHORE, SEA, leastOf(bubbles.length)].map((one, i) => one * pixel * (i === 1 || i === 5 ? 1 : small));
   const r = new Map<string, number>(bubbles.map((one) => [one.address, Math.max(radius(sizeOf(one)), least)]));
   for (const { id } of knots) r.set(id, knot);
   const spots = new Map<string, Spot>();
@@ -290,7 +295,7 @@ export function keep(map: Map2D, picture: Drawn, aspect: number, words = true): 
   const names = new Map<Spot, string>();
   for (const { id } of picture.knots) if (map.spots.has(id)) spots.set(id, map.spots.get(id)!);
   for (const bubble of picture.bubbles) {
-    const [had, r] = [map.spots.get(bubble.address), Math.max(radius(sizeOf(bubble)), LEAST * map.pixel)];
+    const [had, r] = [map.spots.get(bubble.address), Math.max(radius(sizeOf(bubble)), leastOf(picture.bubbles.length) * map.pixel)];
     if (had && r <= had.r * (bubble.group ? 1.3 : 1.08)) {
       spots.set(bubble.address, { ...had, r: Math.min(r, had.r * 1.08) });
     } else {
@@ -325,7 +330,7 @@ export function lay(picture: Drawn, width: number, height: number, words = true)
   const small = Math.min(Math.max(Math.min(width, height) / FULL, 0.55), 1);
   const area = picture.bubbles.reduce((sum, one) => sum + Math.PI * (radius(sizeOf(one)) + 1) ** 2, 0) / 0.5 + 200;
   // Gaps and signs have their size on the screen, and that is only known when everything lies there. So it is laid again.
-  let pixel = Math.sqrt((area + picture.bubbles.length * 40) / Math.max(width * height, 1));
+  let pixel = Math.max(Math.sqrt((area + picture.bubbles.length * 40) / Math.max(width * height, 1)), 1 / Math.max(closest(width, height), 0.01));
   let [aspect, best, large] = [Math.min(Math.max(width / Math.max(height, 1), 0.45), 3.6), null as Map2D | null, 0];
   for (let turn = 0; turn < 4; turn++) {
     const map = place(picture, aspect, pixel, small, words);

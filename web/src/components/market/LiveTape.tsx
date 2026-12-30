@@ -2,6 +2,7 @@
 
 import { ArrowUp, CaretDown, Funnel, Scan, X } from "@phosphor-icons/react";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { MAYHEM_AGENT, MAYHEM_NAME } from "@/lib/forensics/known";
 import type { ForensicsCluster, ForensicsNode } from "@/lib/forensics-read";
 import { short } from "@/lib/format";
 import type { Market } from "@/lib/market";
@@ -11,7 +12,7 @@ import { summarizeWalletTerminals } from "@/lib/trade-origin";
 import { type Trade, type Trades as TradesPage, useTradesOf } from "@/lib/trades";
 import { resolveWalletRoles, type WalletRoleBadge } from "@/lib/wallet-roles";
 import { openWalletXRay } from "@/lib/wallet-tracker";
-import { SolMark } from "../icons/BrandIcons";
+import { MayhemMark, SolMark } from "../icons/BrandIcons";
 import { SpoofMaskMark, TerminalOriginMark } from "../icons/TerminalIcons";
 import { WalletRoleIcons } from "../icons/WalletRoleIcons";
 import styles from "./market.module.css";
@@ -814,6 +815,7 @@ const TapeRow = memo(function TapeRow({
           tradeMaskKind={maskKind}
           className="relative flex min-w-0 items-center gap-1 overflow-hidden pl-2"
         >
+          {trader === MAYHEM_AGENT && <MayhemMark size={15} className="shrink-0" />}
           <TerminalOriginMark
             origin={origin}
             masked={masked}
@@ -832,7 +834,7 @@ const TapeRow = memo(function TapeRow({
               picked ? "font-semibold text-accent hover:text-white" : "text-white/80 hover:text-white"
             }`}
           >
-            {short(trader, 3)}
+            {trader === MAYHEM_AGENT ? MAYHEM_NAME : short(trader, 3)}
           </button>
           {roles.length > 0 && <WalletRoleIcons roles={roles} max={2} size={13} />}
           <button

@@ -18,9 +18,6 @@ const COLUMNS = "grid items-center gap-x-2 px-3 grid-cols-[62px_minmax(0,1fr)_mi
 const PIXEL = 3;
 const FRESH_MS = 10_000;
 
-/** What the tab is called. */
-export const roundsName = ({ fees }: All) => (fees === "burn" ? "Burns" : "Payouts");
-
 /** What the fees of a coin have done so far: burned coins or paid holders, round by round, and how far the next round is. */
 export function Rounds({ mint, all }: { mint: string; all: All }) {
   const now = useNow();
@@ -29,7 +26,7 @@ export function Rounds({ mint, all }: { mint: string; all: All }) {
   const symbol = burn ? called(burn) : "";
   return (
     <div className="@container relative min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]">
-      <div className="flex flex-col gap-x-6 border-b border-white/10 @min-[600px]:flex-row @min-[600px]:items-end">
+      <div className="flex flex-col gap-x-3 border-b border-white/10 @min-[600px]:flex-row @min-[600px]:items-end @min-[800px]:gap-x-6">
         <div className="flex min-w-0 flex-1 items-center gap-3 self-stretch px-3 py-2.5 @min-[600px]:pl-4 @min-[600px]:pr-0">
           {burn ? <Burned mint={mint} burn={burn} /> : <Paid all={all} />}
         </div>
@@ -105,10 +102,10 @@ function Next({ all }: { all: All }) {
     scene.current.paint(field, seconds, known.current, rounds[0]?.at ?? 0);
   });
   return (
-    <div className="relative shrink-0 overflow-hidden @min-[600px]:w-[52%] @min-[600px]:max-w-[520px]" style={{ height: HIGH * PIXEL }}>
+    <div className="relative shrink-0 overflow-hidden @min-[600px]:w-[43%] @min-[800px]:w-[52%] @min-[800px]:max-w-[520px]" style={{ height: HIGH * PIXEL }}>
       <canvas ref={canvas} aria-hidden className="absolute left-0 top-0 [image-rendering:pixelated]" />
       <p className="absolute left-0 top-[14px] whitespace-nowrap text-[15px] leading-5 text-white/65 @max-[600px]:left-3">
-        Next {fees === "burn" ? "burn" : "payout"}: <span className="font-semibold tabular-nums text-white">{amount(gathered)}</span> of {amount(of)} SOL
+        Next<span className="@min-[600px]:@max-[800px]:hidden"> {fees === "burn" ? "burn" : "payout"}</span>: <span className="font-semibold tabular-nums text-white">{amount(gathered)}</span> of {amount(of)} SOL
       </p>
     </div>
   );

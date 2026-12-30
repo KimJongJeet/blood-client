@@ -10,7 +10,7 @@ import type { Market } from "@/lib/market";
 import { formatTipSol, JITO_TIP_PRESETS } from "@/lib/mev-shield";
 import { usePools } from "@/lib/pools";
 import type { WalletPosition } from "@/lib/position";
-import { afterMiss, type Asked, feeWords, payFor, pumpCoin, quote, venuesOf } from "@/lib/quote";
+import { afterMiss, type Asked, feeWords, launchedOn, payFor, pumpCoin, quote, venuesOf } from "@/lib/quote";
 import { brief, dollars, fromUnits, nice, percent, SOL_MINT, type Token, toNumber, toUnits, USDC_MINT } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import {
@@ -339,6 +339,8 @@ export function TradeBox({
       document.removeEventListener("visibilitychange", onVisible);
     };
   }, []);
+
+  useEffect(() => launchedOn(token.mint, market?.launchpad), [token.mint, market?.launchpad]);
 
   // Resolve quote payer whenever the coin mint changes, and reset transient order state on coin switch.
   useEffect(() => {

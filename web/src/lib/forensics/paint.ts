@@ -104,7 +104,8 @@ export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
     if (tied && !bubble.group) continue;
     const spot = at(bubble.address);
     if (!spot || spot.x + spot.r < 0 || spot.y + spot.r < 0 || spot.x - spot.r > width || spot.y - spot.r > height) continue;
-    drawBubble(ctx, { spot, own: radius(has(bubble) ?? 0) * camera.zoom, held: has(bubble), colour: bubble.group ? (inks.get(bubble.group) ?? null) : null, hot: bubble.address === aimed, faint: away(bubble.group), maker: bubble.maker, font: words ? font : null });
+    // Whoever is alone has no ring: what it has now is all that there is to see.
+    drawBubble(ctx, { spot, own: bubble.group || shares ? radius(has(bubble) ?? 0) * camera.zoom : spot.r, held: has(bubble), colour: bubble.group ? (inks.get(bubble.group) ?? null) : null, hot: bubble.address === aimed, faint: away(bubble.group), maker: bubble.maker, font: words ? font : null });
   }
   for (const knot of picture.knots) {
     const spot = at(knot.id);

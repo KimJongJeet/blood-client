@@ -47,6 +47,12 @@ function roundOf(raw: unknown): Round[] {
   return [{ at: when, amount: number(amount, 0, MANY) ?? 0, sol: worth, holders: whole(holders) ?? 0, signatures: all.slice(0, NAMED), more: Math.max(all.length - NAMED, 0) }];
 }
 
+/** The tab in the page of a coin: what it is called, and how many rounds there were as long as the service still names all of them. */
+export const roundsTab = (all: Rounds | null) => ({
+  name: all && (all.fees === "burn" ? "Burns" : "Payouts"),
+  count: all && all.rounds.length < MOST_ROUNDS ? all.rounds.length || null : null,
+});
+
 /** What our service says of a coin, or null if that is nothing one could show. */
 export function readRounds(answer: unknown): Rounds | null {
   const { fees, wallet, gathered, burn, paid, rounds } = record(answer);

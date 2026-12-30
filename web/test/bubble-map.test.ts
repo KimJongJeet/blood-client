@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { PublicKey } from "@solana/web3.js";
 import { type Books, readBooks } from "../src/lib/forensics/books.ts";
 import { type Holding, judge, type Picture } from "../src/lib/forensics/judge.ts";
 import { besides, fit, keep, lay, type Map2D, radius } from "../src/lib/forensics/lay.ts";
-import { asReport, isNew, newOnes } from "../src/lib/forensics/report.ts";
+import { holdingOf } from "../src/lib/forensics/holdings.ts";
+import { MAYHEM_AGENT, MAYHEM_NAME, whoIs } from "../src/lib/forensics/known.ts";
+import { asReport, isNew, newOnes, standingOf } from "../src/lib/forensics/report.ts";
 import { bandsOf, momentAt, momentSays, pastOf, placeAt, sharesAt } from "../src/lib/forensics/time.ts";
-import { didSays, how, line, part, rest, tell, verdict, why } from "../src/lib/forensics/words.ts";
+import { didSays, how, isEmpty, line, part, rest, tell, verdict, why } from "../src/lib/forensics/words.ts";
 import { KNOWN_FUNDERS } from "../src/lib/forensics-read.ts";
 import { hasLeft } from "../src/lib/left-curve.ts";
 
@@ -125,6 +128,27 @@ test("pools, locks and exchanges are no bubbles, and what they have is told apar
   assert.deepEqual(picture.bubbles.map(({ address }) => address), [W(1), W(3), W(2)]);
 });
 
+test("pump.fun's agent is an address of its program, and none of the holders, snipers or friends", () => {
+  const program = new PublicKey("MAyhSmzXzV1pTf7LsNkrNwkWKTo4ougAJ1PPg47MD4e");
+  assert.equal(PublicKey.findProgramAddressSync([Buffer.from("sol-vault")], program)[0].toBase58(), MAYHEM_AGENT);
+  assert.equal(whoIs(MAYHEM_AGENT)?.label, MAYHEM_NAME);
+  const picture = see({
+    groups: [together("tx", 1, [1], [[1, 40_000, 1, 0], [2, 20_000, 1, 0]])],
+    transfers: [{ from: MAYHEM_AGENT, to: W(3), coins: 20_000, times: 1, at: LAUNCH + 60, signature: TX(8) }],
+    wallets: [trader(1, { bought: 40_000 }), trader(4, { firstSlot: BORN + 5, bought: 10_000 }), { ...trader(0, {}), wallet: MAYHEM_AGENT }, { ...trader(0, { bought: 5_000 }), wallet: MAKER }],
+  }, [holdingOf({ address: MAYHEM_AGENT, coins: 600_000, kind: "wallet", name: null }), has(1, 40_000), has(3, 20_000), has(4, 10_000), has(MAKER, 5_000)]);
+  assert.deepEqual(picture.places, [{ address: MAYHEM_AGENT, kind: "program", name: MAYHEM_NAME, share: 60 }]);
+  assert.deepEqual(members(picture), [[W(1), W(2)]]);
+  // Whoever came with the fifth slot is no sniper, and neither is the creator.
+  assert.deepEqual(standingOf(picture), { top10: 7.5, top1: 4, maker: 0.5, snipers: 4 });
+  // It holds the coin, and still nobody does.
+  const agent = holdingOf({ address: MAYHEM_AGENT, coins: 600_000, kind: "wallet", name: null });
+  const curve = (coins: number) => holdingOf({ address: W(9), coins, kind: "pool", name: "pump.fun" });
+  assert.equal(isEmpty(see({}, [agent, curve(400_000)])), true);
+  assert.equal(isEmpty(see({}, [agent, curve(300_000)])), false);
+  assert.equal(isEmpty(picture), false);
+});
+
 test("what nobody knows of a wallet is a dash and never 0 %", () => {
   const group = together("tx", 1, [1], [[1, 60_000, 2, 0], [2, 40_000, 1, 0], [3, 10_000, 1, 0]]);
   // The books of the third are whole, and by them it has nothing left.
@@ -233,6 +257,16 @@ test("on the map nobody lies on anybody else, every group has its sign, and the 
     const [a, b] = picture.bubbles.filter(({ group, held }) => !group && held! > 0.2);
     assert.ok(Math.abs(map.spots.get(a.address)!.r / map.spots.get(b.address)!.r - radius(a.held!) / radius(b.held!)) < 1e-9);
   }
+});
+
+test("whoever has next to nothing is a dot, and only whoever has a lot fills the window", () => {
+  const wide = (coins: number) => {
+    const map = lay(see({}, [has(1, coins), has(POOL, SUPPLY - coins, { kind: "pool", name: "Raydium" })]), 600, 400);
+    return map.spots.get(W(1))!.r * fit(map, 600, 400, true).zoom;
+  };
+  assert.ok(wide(50) > 2.5 && wide(50) < 6, `0.005% is ${wide(50)} px`);
+  assert.ok(Math.abs(wide(10_000) - 40) < 0.5, `1% is ${wide(10_000)} px`);
+  assert.ok(wide(600_000) > 170, `60% is ${wide(600_000)} px`);
 });
 
 test("after a few more trades everybody stays where he is, and a newcomer finds a place", () => {
