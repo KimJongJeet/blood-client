@@ -78,9 +78,13 @@ const V1_HOT_PATHS: ReadonlySet<string> = new Set([
   "/v1/slot",
   "/v1/blockhash",
   "/v1/fees",
+  "/v1/tip-floor",
   "/v1/schedule",
   "/v1/live",
   "/v1/overview",
+  "/v1/shreds",
+  "/v1/spec/status",
+  "/v1/physics",
 ]);
 
 interface MatchedV1Route {
@@ -172,6 +176,36 @@ function matchV1Route(pathname: string): MatchedV1Route | null {
         swrMs: V1_IMMUTABLE_SWR_MS,
         staleMs: V1_IMMUTABLE_STALE_MS,
         l2MaxAgeSec: V1_IMMUTABLE_L2_MAX_AGE_SEC,
+      };
+    }
+    return null;
+  }
+
+  const physicsSlotMatch = /^\/v1\/physics\/([^/]+)$/.exec(normalized);
+  if (physicsSlotMatch) {
+    const seg = physicsSlotMatch[1];
+    if (seg.length > 0 && seg !== "." && seg !== "..") {
+      return {
+        canonicalPath: normalized,
+        tier: "slot-hot",
+        swrMs: 2_000,
+        staleMs: 15_000,
+        l2MaxAgeSec: 0,
+      };
+    }
+    return null;
+  }
+
+  const traceMatch = /^\/v1\/trace\/([^/]+)$/.exec(normalized);
+  if (traceMatch) {
+    const seg = traceMatch[1];
+    if (seg.length > 0 && seg !== "." && seg !== "..") {
+      return {
+        canonicalPath: normalized,
+        tier: "slot-hot",
+        swrMs: 5_000,
+        staleMs: 30_000,
+        l2MaxAgeSec: 0,
       };
     }
     return null;
@@ -1396,6 +1430,60 @@ export function createEdgeHandler(deps?: EdgeDeps): {
     ctx?: EdgeWaitUntilCtx,
   ): Promise<Response> {
     const pathname = parsePathname(request.url);
+    if (pathname === "/v1/trace/replay" || pathname === "/state/v1/trace/replay") {
+      const bodyRead = await readBodyWithLimit(request, MAX_RPC_BODY_BYTES);
+      if (!bodyRead.ok) {
+        const headers = buildEdgeHeaders({
+          cacheStatus: "BYPASS",
+          colo,
+          edgeMs: measureElapsedMs(reqClockStart, reqPerfStart),
+          originMs: 0,
+          originRpcCalls: "0",
+          contentType: "application/json",
+        });
+        return new Response(
+          JSON.stringify({ ok: false, error: "Request body exceeds 1 MiB limit" }),
+          { status: 413, headers },
+        );
+      }
+      const upstreamUrl = `${resolveStateBaseUrl(originUrl)}/v1/trace/replay`;
+      const originPerfStart = monotonicNowMs();
+      try {
+        const upstream = await fetcher(upstreamUrl, {
+          method: "POST",
+          headers: buildUpstreamHeaders(env, true),
+          body: bodyRead.text,
+        });
+        const respText = await upstream.text();
+        const originMs = Math.max(0, monotonicNowMs() - originPerfStart);
+        const headers = buildEdgeHeaders({
+          cacheStatus: "BYPASS",
+          colo,
+          edgeMs: measureElapsedMs(reqClockStart, reqPerfStart),
+          originMs,
+          originLatencyMs: upstream.headers.get("x-blood-latency-ms"),
+          originSource: upstream.headers.get("x-blood-source") ?? "blood-state",
+          originRpcCalls: upstream.headers.get("x-blood-rpc-calls") ?? "0",
+          contentType: upstream.headers.get("content-type") ?? "application/json",
+        });
+        return new Response(respText, { status: upstream.status, headers });
+      } catch {
+        const elapsed = measureElapsedMs(reqClockStart, reqPerfStart);
+        const headers = buildEdgeHeaders({
+          cacheStatus: "BYPASS",
+          colo,
+          edgeMs: elapsed,
+          originMs: elapsed,
+          originRpcCalls: "0",
+          contentType: "application/json",
+        });
+        return new Response(
+          JSON.stringify({ ok: false, error: "Origin trace service unavailable" }),
+          { status: 502, headers },
+        );
+      }
+    }
+
     if (!ALLOWED_POST_PATHS.has(pathname)) {
       const headers = buildEdgeHeaders({
         cacheStatus: "BYPASS",
