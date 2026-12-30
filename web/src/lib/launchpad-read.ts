@@ -1,0 +1,46 @@
+import type { Ours } from "./ours-read.ts";
+
+// What the launchpad knows of its coins, and the order they stand in. Nothing here needs a browser, so the tests can run it.
+
+/** A coin as its card shows it: dollars, percent and milliseconds, null where nothing is known. */
+export type PadCoin = {
+  mint: string;
+  name: string;
+  symbol: string;
+  cap: number | null;
+  /** How its price moved in a day, and the dollars that were traded in it. */
+  change: number | null;
+  volume: number;
+  /** How full its curve is, in percent. */
+  curve: number;
+  /** Whether it left the curve for a pool of its own. */
+  bonded: boolean;
+  made: number | null;
+};
+/** Our own coin stands by itself: it is always the first. */
+export type PadPage = { ours: PadCoin | null; coins: PadCoin[] };
+
+export function cardOf({ market, full }: Ours): PadCoin {
+  const { mint, name, symbol, cap, made, curve, pool, stats } = market;
+  const bonded = Boolean(market.bonded || pool);
+  const day = stats["24h"];
+  return { mint, name, symbol, cap, change: full.includes("24h") ? day.change : null, volume: day.bought + day.sold, curve: bonded ? 100 : Math.min(curve ?? 0, 100), bonded, made };
+}
+
+export const SORTS = [["new", "New"], ["cap", "Market cap"], ["volume", "Volume"]] as const;
+export type Sort = (typeof SORTS)[number][0];
+const BY: Record<Sort, (coin: PadCoin) => number> = { new: ({ made }) => made ?? 0, cap: ({ cap }) => cap ?? 0, volume: ({ volume }) => volume };
+
+/** The cards in the order asked for, ours before all others. With words, only what has them in its name or is the address. */
+export function shown({ ours, coins }: PadPage, sort: Sort, words = ""): PadCoin[] {
+  const asked = words.trim().replace(/^\$/, "").toLowerCase();
+  const all = [...(ours ? [ours] : []), ...[...coins].sort((a, b) => BY[sort](b) - BY[sort](a))];
+  return asked ? all.filter(({ mint, name, symbol }) => name.toLowerCase().includes(asked) || symbol.toLowerCase().includes(asked) || mint.toLowerCase() === asked) : all;
+}
+
+/** How many cards stand in a row on a phone, on a tablet and on a desktop. */
+export const ROWS = [2, 3, 5] as const;
+/** From here on the coins fill the page by themselves. */
+const MANY = 10;
+/** The empty vessels that fill up the last row, for each of these widths. */
+export const gaps = (cards: number): number[] => ROWS.map((row) => (cards >= MANY ? 0 : cards ? (row - (cards % row)) % row : row));

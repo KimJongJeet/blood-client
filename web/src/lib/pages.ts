@@ -13,6 +13,7 @@ export const TRADE: Entry[] = [
   ["/", "Swap"],
   ["/screener", "Screener"],
   ["/pools", "Pools"],
+  ["/launchpad", "Launchpad"],
   ["/bank", "Blood bank"],
 ];
 export const NODE: Entry[] = [

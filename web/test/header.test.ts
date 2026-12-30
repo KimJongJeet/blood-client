@@ -24,11 +24,9 @@ test("every page of the menu has a picture of eleven by eleven pixels in the ink
   for (const art of [TRACKER, PURSE, BARS, CROSS, DOWN]) assert.equal(new Set(art.trim().split("\n").map((row) => row.length)).size, 1);
 });
 
-test("the launchpad stands in the menu, but nothing leads there yet", () => {
+test("every page in the menu can be gone to, the launchpad as well", () => {
   assert.ok(list("MAIN").includes('"/launchpad"'));
-  assert.match(header, /const SHUT = "\/launchpad";/);
-  // Both menus turn it into words before they make a link of anything.
-  assert.equal(header.split("if (href === SHUT) return <span").length - 1, 2);
+  assert.doesNotMatch(header, /aria-disabled|SHUT/);
 });
 
 test("blood fills the tab it is wanted behind and leaves the others alone", () => {

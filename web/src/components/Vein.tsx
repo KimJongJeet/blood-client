@@ -38,7 +38,7 @@ export function Vein({ bar }: { bar: RefObject<HTMLElement | null> }) {
     if (still.current?.width !== field.width || still.current.height !== field.height) still.current = ground(field.width, field.height);
     for (const [entry, tab] of tabs.current) {
       const says = entry.getAttribute("data-tab");
-      tab.want = says === "on" || (says !== "shut" && entry.matches(":hover, :focus-visible")) ? 1 : says === "warm" ? 0.3 : 0;
+      tab.want = says === "on" || entry.matches(":hover, :focus-visible") ? 1 : says === "warm" ? 0.3 : 0;
     }
     paint(field, now, Math.min(Math.max(now - last.current, 0), 0.2), [...tabs.current.values()], still.current);
     last.current = now;

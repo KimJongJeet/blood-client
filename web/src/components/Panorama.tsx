@@ -7,7 +7,8 @@ import { usePixels } from "@/lib/use-pixels";
 /** The top of an inner page that is one large living picture, as on the front page: the title and one sentence stand in it,
  *  `children` is what one can do, and `over` lies over the free part of the picture. With a `card` that stands on the
  *  right, as the swap card does on the front page, and the picture is about what is left under the words. With `whole` the
- *  picture is the page: it fills the window under the menu. `pace` is how often a second it is painted. */
+ *  picture is as wide as the window, and with a card as high as well: it is the page then. `pace` is how often a second it
+ *  is painted. */
 export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", pace = 20, whole = false, over, card, children }: { title: string; lead: string; show: Show; high?: string; pace?: number; whole?: boolean; over?: ReactNode; card?: ReactNode; children?: ReactNode }) {
   const night = useRef<Night>(null);
   night.current ??= new Night();
@@ -52,9 +53,9 @@ export function Panorama({ title, lead, show, high = "lg:min-h-[560px]", pace = 
     );
   }
   return (
-    <header ref={frame} className="relative overflow-hidden rounded-[22px] bg-black">
+    <header ref={frame} className={`relative overflow-hidden bg-black ${whole ? "" : "rounded-[22px]"}`}>
       {picture}
-      <div className={`relative grid grid-cols-[minmax(0,1fr)] gap-x-8 p-5 pt-10 sm:p-9 sm:pt-12 lg:grid-cols-[minmax(0,26rem)_minmax(0,1fr)] lg:p-[52px] ${high}`}>
+      <div className={`relative grid grid-cols-[minmax(0,1fr)] gap-x-8 lg:grid-cols-[minmax(0,26rem)_minmax(0,1fr)] ${whole ? "wrap pt-10 lg:items-stretch lg:py-10" : "p-5 pt-10 sm:p-9 sm:pt-12 lg:p-[52px]"} ${high}`}>
         {said}
         <div ref={room} className="relative h-[300px] sm:h-[360px] lg:h-auto">{over}</div>
       </div>

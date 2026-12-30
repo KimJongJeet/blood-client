@@ -26,8 +26,6 @@ const MAIN: Entry[] = [
   ["/rpc", "RPC"],
   ["/docs", "Docs"],
 ];
-/** Has its place in the menu already, but leads nowhere yet. */
-const SHUT = "/launchpad";
 const MORE: [string, Entry[]][] = [
   [
     "Look closer",
@@ -110,17 +108,10 @@ export function Header() {
         <nav aria-label="Main" className={`flex h-full items-center whitespace-nowrap text-[23px] min-[1500px]:text-[24px] ${coin ? "max-xl:hidden" : "max-lg:hidden"}`}>
           {MAIN.map(([href, name]) => {
             const active = here === href;
-            const inside = (
-              <>
+            return (
+              <Way key={href} href={href} aria-current={active ? "page" : undefined} data-tab={active ? "on" : href === "/rpc" ? "warm" : ""} className={`relative flex h-full items-center gap-2 px-2.5 min-[1700px]:px-3 ${href === "/launchpad" ? "hover:[&>svg]:animate-lift" : ""} ${active ? "text-white" : "text-white/85 hover:text-white"}`}>
                 <Pixels art={GLYPHS[href]} className={`size-[22px] shrink-0 ${coin ? "max-[1439px]:hidden" : "max-xl:hidden"}`} />
                 <span className={WORD}>{name}</span>
-              </>
-            );
-            const look = "group/tab relative flex h-full items-center gap-2 px-2.5 min-[1700px]:px-3";
-            if (href === SHUT) return <span key={href} role="link" aria-disabled="true" data-tab="shut" className={`${look} text-white/45 [&>svg]:opacity-50 hover:[&>svg]:animate-lift`}>{inside}</span>;
-            return (
-              <Way key={href} href={href} aria-current={active ? "page" : undefined} data-tab={active ? "on" : href === "/rpc" ? "warm" : ""} className={`${look} ${active ? "text-white" : "text-white/85 hover:text-white"}`}>
-                {inside}
               </Way>
             );
           })}
@@ -220,14 +211,12 @@ const TILE = "pixel-box flex h-[84px] flex-col items-center justify-center gap-2
 
 /** One of the main pages in the menu of a phone. */
 function Tile({ href, name, active }: { href: string; name: string; active: boolean }) {
-  const inside = (
-    <>
+  return (
+    <Way href={href} aria-current={active ? "page" : undefined} className={`${TILE} ${active ? "[--edge:#ff8470] [--fill:#951627]" : ""}`}>
       <Pixels art={GLYPHS[href]} className="size-[33px]" />
       <span className="font-pixel text-[20px] leading-none">{name}</span>
-    </>
+    </Way>
   );
-  if (href === SHUT) return <span role="link" aria-disabled="true" className={`${TILE} opacity-45`}>{inside}</span>;
-  return <Way href={href} aria-current={active ? "page" : undefined} className={`${TILE} ${active ? "[--edge:#ff8470] [--fill:#951627]" : ""}`}>{inside}</Way>;
 }
 
 /** A line of a menu. */
