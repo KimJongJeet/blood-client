@@ -15,12 +15,17 @@ export function wayTo(coin: PumpCoin, money: string): PumpCoin[] | null {
   return last < 0 ? null : rungs.slice(0, last + 1);
 }
 
-/** The instruction takes six coins at the most, three of them in pools if there are six. It knows no coins where an agent
- *  trades along, and none that gives its creator's fee back, if that is where the fee is due. */
-const canGo = (way: readonly PumpCoin[]) =>
+/** The program goes through six coins at the most, and it has memory for four parts: each pool is one, and curves that follow
+ *  each other are one together. */
+const [LONGEST, PARTS] = [6, 4];
+const partsOf = (way: readonly PumpCoin[]) => way.filter(({ pool }, i) => pool || i === 0 || way[i - 1].pool).length;
+
+/** Whether the program can go all the way at once. It knows no coins where an agent trades along, and none that gives its
+ *  creator's fee back, if that is where the fee is due. */
+export const canGo = (way: readonly PumpCoin[]) =>
   way.length > 0 &&
-  way.length <= 6 &&
-  !(way.length === 6 && way.filter(({ pool }) => pool).length > 3) &&
+  way.length <= LONGEST &&
+  partsOf(way) <= PARTS &&
   !(way[0].cashback && way[0].pool) &&
   way.every(({ mayhem, quote, curve, pool }) => !mayhem && !quote.tax && (curve ?? pool));
 
