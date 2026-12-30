@@ -741,8 +741,10 @@ export function buildRpcCapabilitySummary() {
 
 export function parseNodeLiveInfo(raw: unknown): NodeLiveInfo | null {
   if (!isPlainObject(raw)) return null;
-  const slot = asPosInt(raw.slot);
-  if (slot === null) return null;
+  // The page's own slot is that of the newest snapshot in gossip, far behind the block that the node is reading.
+  const block = isPlainObject(raw.block) ? asPosInt(raw.block.slot) : null;
+  const slot = Math.max(asPosInt(raw.slot) ?? 0, block ?? 0);
+  if (slot === 0) return null;
   return {
     slot,
     blockHeight: asPosInt(raw.blockHeight ?? raw.block_height),
@@ -2849,9 +2851,18 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
 
       // 3. getSlot (0 RPC via Blood Node /live; RPC fallback only if unreachable)
       case "getSlot": {
-        const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
-        if (live) {
-          return { response: makeRpcResult(id, live.slot), source: "blood-node", rpcCalls: 0 };
+        // The newest slot is not final yet: which one is, our RPC knows.
+        const wantsFinalized = isPlainObject(arr[0]) && arr[0].commitment === "finalized";
+        if (!wantsFinalized) {
+          const newest = await deps.readStateJson?.("/state/v1/slot", 0, 1_000).catch(() => null);
+          const slot = isPlainObject(newest) ? asPosInt(newest.slot) : null;
+          if (slot !== null) {
+            return { response: makeRpcResult(id, slot), source: "blood-state", rpcCalls: 0 };
+          }
+          const live = parseNodeLiveInfo(await deps.readNodeLive().catch(() => null));
+          if (live) {
+            return { response: makeRpcResult(id, live.slot), source: "blood-node", rpcCalls: 0 };
+          }
         }
         try {
           const slot = await deps.rpcCall<number>("getSlot", ...arr);

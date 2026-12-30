@@ -749,6 +749,45 @@ test("dispatcher serves getHealth, getVersion, getSlot, getBlockHeight, getLates
   assert.deepEqual(res[6].result, { context: { slot: 350_000_120 }, value: false });
 });
 
+test("getSlot is the newest block and not the newest snapshot, and a finalized one is asked of our RPC", async () => {
+  // What /live says: the slot of the newest snapshot in gossip, and the block that the node is reading.
+  const live = { slot: 350_000_020, block: { slot: 350_000_118, phase: "passed" }, passed: 9_820, missed: 4, nodes: 1_120 };
+  const ask = async (state: unknown, page: unknown, ...params: unknown[]) => {
+    const { deps, rpcLog } = createMockDeps({
+      async readNodeLive() {
+        return page;
+      },
+      async readStateJson(path: string) {
+        assert.equal(path, "/state/v1/slot");
+        if (state instanceof Error) throw state;
+        return state;
+      },
+      async rpcCall<T>(method: string, ...args: unknown[]): Promise<T> {
+        rpcLog.push({ method, params: args });
+        return 350_000_088 as T;
+      },
+    });
+    const { response, source } = await createBloodRpcDispatcher(deps).dispatchSingle({ jsonrpc: "2.0", id: 1, method: "getSlot", params });
+    return { slot: "result" in response ? response.result : response.error, source, asked: rpcLog };
+  };
+  const newest = { slot: 350_000_120, source: "blood-state" };
+  for (const params of [[], [{ commitment: "processed" }], [{ commitment: "confirmed" }]]) {
+    assert.deepEqual(await ask(newest, live, ...params), { slot: 350_000_120, source: "blood-state", asked: [] });
+  }
+  // Without the state server the block on the page counts, and before the first block the slot from gossip.
+  for (const away of [null, {}, { slot: 0 }, new Error("away")]) {
+    assert.deepEqual(await ask(away, live), { slot: 350_000_118, source: "blood-node", asked: [] });
+    assert.deepEqual(await ask(away, { ...live, block: null }), { slot: 350_000_020, source: "blood-node", asked: [] });
+  }
+  assert.equal((await ask(null, null)).slot, 350_000_088);
+  const finalized = [{ commitment: "finalized" }];
+  assert.deepEqual(await ask(newest, live, ...finalized), {
+    slot: 350_000_088,
+    source: "rpc-fallback",
+    asked: [{ method: "getSlot", params: finalized }],
+  });
+});
+
 test("a height that the engine does not know is asked of our RPC, and is never the number of a slot", async () => {
   // A wallet that takes a slot for the last valid height waits for weeks until its transaction counts as lost.
   const hash = { context: { slot: 350_000_118 }, value: { blockhash: MINT_A, lastValidBlockHeight: 330_000_260 } };
