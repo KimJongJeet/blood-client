@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { after, test } from "node:test";
 import { PublicKey } from "@solana/web3.js";
+import sharp from "sharp";
 import { deriveMetaplexMetadataPda, METAPLEX_METADATA_PROGRAM_ID, waysTo } from "../src/lib/coin-image.ts";
 import { OWN_LOGOS, pictureOf } from "../src/lib/picture.ts";
 import { mute, type Page, site } from "./site.ts";
@@ -20,7 +21,7 @@ const BLOOD = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
 const COIN = "HZTmHA3gY9jYNGwvZQTmqMrMBAaqDwKkiPZbW2kLdKhB";
 const MAKER = "83astBRguLMdt2h5U1Tpdq5tjFoJ6noeGwaY3mDLVcri";
 const [CID, PICTURE] = ["bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy", "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi"];
-const PNG = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+const PNG = new Uint8Array(await sharp({ create: { width: 640, height: 480, channels: 3, background: "#c21d28" } }).png().toBuffer());
 
 // ---------------------------------------------------------------------------
 // What a page may draw
@@ -97,7 +98,7 @@ const picture: Page = () => new Response(PNG, { headers: { "content-type": "imag
 const down: Page = () => new Response("", { status: 429 });
 const open = async (home: ReturnType<typeof site>, mint = COIN) => {
   const answer = await home.open("coin-image/[mint]", { mint });
-  return { status: answer.status, bytes: new Uint8Array(await answer.arrayBuffer()), cache: answer.headers.get("cache-control") };
+  return { status: answer.status, bytes: new Uint8Array(await answer.arrayBuffer()), type: answer.headers.get("content-type"), cache: answer.headers.get("cache-control") };
 };
 /** An account of Metaplex that names this address. */
 const metaplex = (uri: string) => {
@@ -113,7 +114,9 @@ const metaplex = (uri: string) => {
 test("the engine's word is enough for a picture: nobody asks the state server for the account", async () => {
   const home = site({ ...maker(`ipfs://${PICTURE}`), [`https://ipfs.filebase.io/ipfs/${PICTURE}`]: picture, [`/market/about/${COIN}`]: () => about(COIN, `https://ipfs.io/ipfs/${CID}`) });
   const got = await open(home);
-  assert.deepEqual([got.status, got.bytes, got.cache], [200, PNG, "public, max-age=86400, immutable"]);
+  assert.deepEqual([got.status, got.type, got.cache], [200, "image/webp", "public, max-age=86400, immutable"]);
+  const { format, width, height } = await sharp(got.bytes).metadata();
+  assert.deepEqual([format, width, height], ["webp", 256, 192]);
   assert.deepEqual([...home.asked.keys()].filter((name) => name.includes("state") || name.startsWith("rpc")), []);
   // It has it now, and asks nobody any more.
   const before = home.asked.size;
@@ -164,7 +167,7 @@ test("a picture on Arweave comes, and what is a picture is told by its bytes", a
   const pages = (what: Page) => ({ ...arweave(page, () => ({ name: "Coin", symbol: "COIN", image: `https://arweave.net/${file}` })), ...arweave(file, what), [`/market/about/${COIN}`]: () => about(COIN, `https://arweave.net/${page}`) });
   // Many of them do not say what they are.
   const answer = await site(pages(() => new Response(PNG))).open("coin-image/[mint]", { mint: COIN });
-  assert.deepEqual([answer.status, answer.headers.get("content-type"), answer.headers.get("x-content-type-options")], [200, "image/png", "nosniff"]);
+  assert.deepEqual([answer.status, answer.headers.get("content-type"), answer.headers.get("x-content-type-options")], [200, "image/webp", "nosniff"]);
   assert.equal((await open(site(pages(() => new Response("<script>alert(1)</script>", { headers: { "content-type": "image/png" } }))))).status, 404);
   assert.equal((await site(pages(picture)).get("about/[mint]", { mint: COIN })).body.image, pictureOf(COIN));
 });

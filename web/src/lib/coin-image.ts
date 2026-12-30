@@ -1,11 +1,12 @@
 import { PublicKey } from "@solana/web3.js";
 import { isPublicIp } from "./about-read.ts";
 
-// Pure Metaplex PDA derivation, SSRF-hardened image URL validation, MIME/size enforcement,
+// Pure Metaplex PDA derivation, SSRF-hardened image URL validation, the kinds of pictures and their size,
 // and bounded LRU byte cache for `/api/coin-image/[mint]`.
 
 export const METAPLEX_METADATA_PROGRAM_ID = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
-export const COIN_IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+/** How large the file of a stranger may be. What we hand out is drawn anew from it and small. */
+export const COIN_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 export const COIN_IMAGE_CACHE_CONTROL = "public, max-age=86400, immutable";
 export const COIN_IMAGE_TTL_MS = 24 * 60 * 60 * 1_000;
 
@@ -138,6 +139,9 @@ export function waysTo(raw: unknown): string[] {
   return !path.startsWith("/ipfs/") || mirror === first ? [first] : [mirror, first];
 }
 
+/** An SVG, with what may stand before its first element. One that brings definitions of its own is none. */
+const SVG = /^(?:\s|<\?xml[^>]*\?>|<!--[^]*?-->|<!doctype\s+svg[^>[]*>)*<svg[\s>/]/i;
+
 /** What kind of picture these bytes are, whatever the place that they come from calls them, or null. */
 export function pictureType(bytes: Uint8Array): string | null {
   const text = (from: number, to: number) => String.fromCharCode(...bytes.subarray(from, to));
@@ -146,7 +150,7 @@ export function pictureType(bytes: Uint8Array): string | null {
   if (/^GIF8[79]a$/.test(text(0, 6))) return "image/gif";
   if (text(0, 4) === "RIFF" && text(8, 12) === "WEBP") return "image/webp";
   if (text(4, 8) === "ftyp" && text(8, 40).includes("avif")) return "image/avif";
-  return null;
+  return SVG.test(new TextDecoder().decode(bytes.subarray(0, 4_096))) ? "image/svg+xml" : null;
 }
 
 /** Checks that every DNS-resolved address for an upstream fetch host is a globally routable public IP. */

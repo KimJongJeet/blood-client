@@ -393,7 +393,7 @@ test("Rule 4: owned UI components contain zero forbidden status words (not live,
 // 4. Local Coin Image Proxy (`/api/coin-image/[mint]` + `coin-image.ts`)
 // ---------------------------------------------------------------------------
 
-test("Local Coin Image Proxy: Metaplex PDA derivation, strict SSRF blocking, MIME/2MB enforcement, and bounded LRU cache", async () => {
+test("Local Coin Image Proxy: Metaplex PDA derivation, strict SSRF blocking, kinds of pictures, 20 MB cap, and bounded LRU cache", async () => {
   // 1. Canonical Metaplex Metadata PDA derivation (USDC mint)
   assert.equal(METAPLEX_METADATA_PROGRAM_ID, "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
   const usdcPda = deriveMetaplexMetadataPda("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
@@ -438,7 +438,7 @@ test("Local Coin Image Proxy: Metaplex PDA derivation, strict SSRF blocking, MIM
   assert.equal(allIpsPublic(["::1"]), false);
   assert.equal(allIpsPublic([]), false);
 
-  // 3. Strict raster image allowlist, by the bytes themselves (reject SVG/HTML/JSON)
+  // 3. Strict image allowlist, by the bytes themselves (reject HTML/JSON, and an SVG that brings definitions of its own)
   const kind = (text: string) => pictureType(Uint8Array.from(text, (one) => one.charCodeAt(0)));
   assert.equal(kind("\x89PNG\r\n\x1a\n\0\0\0\rIHDR"), "image/png");
   assert.equal(kind("\xff\xd8\xff\xe0\0\x10JFIF"), "image/jpeg");
@@ -447,13 +447,16 @@ test("Local Coin Image Proxy: Metaplex PDA derivation, strict SSRF blocking, MIM
   assert.equal(kind("\0\0\0 ftypavif\0\0\0\0avifmif1"), "image/avif");
   assert.equal(kind("\0\0\0 ftypisom\0\0\x02\0isomiso2avc1mp41"), null);
   assert.equal(kind("RIFF\x24\0\0\0WAVEfmt "), null);
-  assert.equal(kind('<svg xmlns="http://www.w3.org/2000/svg"/>'), null);
+  assert.equal(kind('<svg xmlns="http://www.w3.org/2000/svg"/>'), "image/svg+xml");
+  assert.equal(kind('<?xml version="1.0"?>\n<!-- a <b> --><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "x.dtd">\n<svg width="1"/>'), "image/svg+xml");
+  assert.equal(kind('<!DOCTYPE svg [<!ENTITY a "aaaa">]><svg>&a;</svg>'), null);
+  assert.equal(kind("<html><svg/></html>"), null);
   assert.equal(kind("<!doctype html><script>"), null);
   assert.equal(kind('{"image":1}'), null);
   assert.equal(kind(""), null);
 
-  // 4. Hard 2 MB cap enforcement
-  assert.equal(COIN_IMAGE_MAX_BYTES, 2 * 1024 * 1024);
+  // 4. Hard cap enforcement
+  assert.equal(COIN_IMAGE_MAX_BYTES, 20 * 1024 * 1024);
   assert.equal(COIN_IMAGE_CACHE_CONTROL, "public, max-age=86400, immutable");
   const okBytes = await readBoundedBytes(new Response(new Uint8Array([137, 80, 78, 71])), 1024);
   assert.deepEqual(Array.from(okBytes ?? []), [137, 80, 78, 71]);

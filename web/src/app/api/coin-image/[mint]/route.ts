@@ -8,7 +8,6 @@ import {
   COIN_IMAGE_CACHE_CONTROL,
   COIN_IMAGE_MAX_BYTES,
   extractMetadataImageUrl,
-  pictureType,
   readBoundedBytes,
   validateCoinImageUrl,
   waysTo,
@@ -17,6 +16,7 @@ import { isTooMuch } from "@/lib/pace";
 import { twice } from "@/lib/patience";
 import { OWN_LOGOS } from "@/lib/picture";
 import { ADDRESS, refuse } from "@/lib/rpc";
+import { small } from "@/lib/small-picture";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -31,7 +31,7 @@ const MAX_REDIRECTS = 2;
 const REDIRECTS = new Set([301, 302, 307, 308]);
 
 const imageCache = new BoundedImageLruCache({
-  maxEntries: 256,
+  maxEntries: 2_000,
   maxTotalBytes: 32 * 1024 * 1024,
 });
 const negativeCache = new Map<string, number>();
@@ -136,14 +136,13 @@ async function resolveCoinImageFresh(mint: string): Promise<CachedCoinImage | nu
     return null;
   }
 
-  const bytes = await fetchFile(extractMetadataImageUrl(metadataJson), COIN_IMAGE_MAX_BYTES);
-  // It leaves from our own address, so it has to be a picture and nothing that a browser could run.
-  const contentType = bytes && pictureType(bytes);
-  if (!contentType) return null;
+  const file = await fetchFile(extractMetadataImageUrl(metadataJson), COIN_IMAGE_MAX_BYTES);
+  const image = file && (await small(file));
+  if (!image) return null;
 
   const now = Date.now();
-  imageCache.set(mint, bytes, contentType, now);
-  return { bytes, contentType, cachedAt: now };
+  imageCache.set(mint, image.bytes, image.contentType, now);
+  return { ...image, cachedAt: now };
 }
 
 async function resolveCoinImage(mint: string): Promise<{ image: CachedCoinImage | null; hit: boolean }> {
