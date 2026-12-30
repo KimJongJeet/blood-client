@@ -5,22 +5,26 @@
 //! archive, right behind the bank itself. The way there is about 72 MB of download. So a peer is only asked
 //! for its archive when most of the 300 blocks are new to us, and left as soon as the cache is there. Two peers
 //! have to tell the same, which makes that two such downloads a minute.
+//!
+//! Some blocks are recorded late, above all after a restart, when the newest archives do not reach back to them any
+//! more. A peer only says the name of its newest archive, but for some minutes it still hands out the ones before it.
+//! So the names are remembered, over a restart as well.
 
 use super::{
-    detect_compression_magic, fetch_blood_node_peers, head_following_redirects, host_of,
-    normalize_peer_base_url, redirects_on_same_host, ChannelReader, CompressionKind,
-    HeadProbeOutcome, SnapshotConfig,
+    detect_compression_from_name, detect_compression_magic, fetch_blood_node_peers,
+    head_following_redirects, host_of, normalize_peer_base_url, redirects_on_same_host, ChannelReader,
+    CompressionKind, HeadProbeOutcome, SnapshotConfig,
 };
-use crate::db::{Heard, StateDb};
+use crate::db::{Heard, OpenBlock, StateDb};
 use crate::events::SubscriptionHub;
 use anyhow::{bail, ensure, Context, Result};
 use bytes::Bytes;
 use bzip2::bufread::MultiBzDecoder;
 use futures_util::stream::{self, StreamExt};
 use reqwest::redirect::Policy;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -36,13 +40,25 @@ const LOOK_EVERY: Duration = Duration::from_secs(8);
 /// A status cache tells about so many blocks.
 const CACHE_SLOTS: u64 = 300;
 
-/// The oldest block that an archive tells something new about is at least so far behind it. A lower number
-/// brings the results sooner, and costs more downloads. All peers cut their archives at the same slots, one every
-/// 100. So with 200 there would be a single archive in which a second peer can tell about a block.
+/// The oldest block that an archive tells something new about is at least so far behind the newest one. A lower
+/// number brings the results sooner, and costs more downloads. All peers cut their archives at the same slots, one
+/// every 100 or 200.
 const PATIENCE_SLOTS: u64 = 190;
 
+/// So long the peers were seen to hand out an archive after there was a newer one, or longer.
+const KEPT_SLOTS: u64 = 1_000;
+
+/// So many archives of one host are remembered, and no host can have more of them that still help.
+const MOST_KEPT: usize = 12;
+
 /// Blocks further back than this are in no archive any more.
-const REACH_SLOTS: u64 = 600;
+const REACH_SLOTS: u64 = KEPT_SLOTS + CACHE_SLOTS;
+
+/// A block that so many archives did not settle is not asked about any more. Maybe it is not the one of the others.
+const MOST_ASKED: usize = 6;
+
+/// A peer that does not name the transactions of so few blocks can still be right: maybe it is these blocks.
+const FEW_BLOCKS: usize = 10;
 
 /// So many peers are asked what they have.
 const PEERS_ASKED: usize = 24;
@@ -81,7 +97,7 @@ pub async fn keep_results_known(
     }
 }
 
-/// The newest archive of a peer.
+/// An archive of a peer.
 #[derive(Debug, Clone)]
 struct Offer {
     host: String,
@@ -102,8 +118,12 @@ struct Learner {
     peers_read: Option<Instant>,
     /// Hosts that are left alone until then.
     left: HashMap<String, Instant>,
-    /// The slot of the last archive from every host, and when it was read.
-    read: HashMap<String, (u64, Instant)>,
+    /// When an archive of every host was read last.
+    read: HashMap<String, Instant>,
+    /// The archives that the hosts had, the newest and those before it.
+    seen: Vec<Offer>,
+    /// The hosts whose archive was read for a block that is still open.
+    asked: BTreeMap<u64, Vec<String>>,
 }
 
 impl Learner {
@@ -115,7 +135,12 @@ impl Learner {
                 .user_agent("blood-state/0.1")
                 .build()
         };
+        let seen = db.kept_archives()?.into_iter().map(|(host, url, slot)| {
+            let compression_hint = detect_compression_from_name(&url);
+            Offer { host, url, slot, compression_hint }
+        });
         Ok(Self {
+            seen: seen.collect(),
             db,
             hub,
             cfg,
@@ -125,26 +150,51 @@ impl Learner {
             peers_read: None,
             left: HashMap::new(),
             read: HashMap::new(),
+            asked: BTreeMap::new(),
         })
+    }
+
+    /// The blocks that somebody should still be asked about.
+    fn open(&self) -> Result<Vec<OpenBlock>> {
+        let mut open = self.db.blocks_without_results(REACH_SLOTS)?;
+        open.retain(|block| self.asked.get(&block.slot).is_none_or(|hosts| hosts.len() < MOST_ASKED));
+        Ok(open)
+    }
+
+    /// The blocks among the `open` ones that the archive can tell something new about.
+    fn news<'a>(&'a self, open: &'a [OpenBlock], offer: &'a Offer) -> impl Iterator<Item = u64> + 'a {
+        let was_asked = move |slot: u64| self.asked.get(&slot).is_some_and(|hosts| hosts.contains(&offer.host));
+        let blocks = open.iter().filter(move |block| {
+            let is_in = block.slot <= offer.slot && offer.slot < block.slot + CACHE_SLOTS;
+            is_in && !block.told_by.contains(&offer.host) && !was_asked(block.slot)
+        });
+        blocks.map(|block| block.slot)
     }
 
     /// Reads status caches until no peer has one that is worth it.
     async fn round(&mut self) -> Result<()> {
         let newest = self.db.indexed_slot();
-        let open = self.db.blocks_without_results(REACH_SLOTS)?;
-        if open.first().is_none_or(|oldest| oldest.slot + PATIENCE_SLOTS > newest) {
+        if self.open()?.first().is_none_or(|oldest| oldest.slot + PATIENCE_SLOTS > newest) {
             return Ok(());
         }
         let offers = self.offers().await;
-        while let Some(offer) = self.choose(&offers)? {
+        self.remember(offers)?;
+        self.asked = self.asked.split_off(&newest.saturating_sub(REACH_SLOTS));
+        while let Some(offer) = self.choose()? {
+            let news: Vec<u64> = self.news(&self.open()?, &offer).collect();
             let began = Instant::now();
             let heard = match timeout(FETCH_TIMEOUT, self.learn_from(&offer)).await {
                 Ok(heard) => heard,
                 Err(_) => Err(anyhow::anyhow!("it took too long")),
             };
-            self.read.insert(offer.host.clone(), (offer.slot, began));
+            self.read.insert(offer.host.clone(), began);
+            if heard.is_ok() {
+                for slot in &news {
+                    self.asked.entry(*slot).or_default().push(offer.host.clone());
+                }
+            }
             match heard {
-                Ok(heard) if heard.named * 2 >= heard.asked => info!(
+                Ok(heard) if heard.named * 2 >= heard.asked || news.len() <= FEW_BLOCKS => info!(
                     peer = %offer.host,
                     slot = offer.slot,
                     transactions = heard.asked,
@@ -158,12 +208,38 @@ impl Learner {
                     self.leave(&offer.host);
                 }
                 Err(err) => {
-                    debug!(peer = %offer.host, error = %format!("{err:#}"), "no status cache");
-                    self.leave(&offer.host);
+                    debug!(peer = %offer.host, slot = offer.slot, error = %format!("{err:#}"), "no status cache");
+                    // An older archive is gone sooner or later. That says nothing about the peer.
+                    let status = err.downcast_ref::<reqwest::Error>().and_then(|err| err.status());
+                    if status != Some(StatusCode::NOT_FOUND) {
+                        self.leave(&offer.host);
+                    }
+                    self.seen.retain(|seen| seen.url != offer.url);
                 }
             }
         }
         Ok(())
+    }
+
+    /// Adds the newest archives of the peers to the ones that were seen before. The slot of an archive is only what
+    /// its peer calls it, so it is held against our own chain and not against the archives of the others.
+    fn remember(&mut self, offers: Vec<Offer>) -> Result<()> {
+        for offer in offers {
+            self.seen.retain(|seen| (&seen.host, seen.slot) != (&offer.host, offer.slot));
+            self.seen.push(offer);
+        }
+        let newest = self.db.indexed_slot();
+        let near = newest.saturating_sub(KEPT_SLOTS)..=newest + CACHE_SLOTS;
+        self.seen.retain(|seen| near.contains(&seen.slot));
+        self.seen.sort_by_key(|seen| Reverse(seen.slot));
+        let mut kept: HashMap<String, usize> = HashMap::new();
+        self.seen.retain(|seen| {
+            let count = kept.entry(seen.host.clone()).or_default();
+            *count += 1;
+            *count <= MOST_KEPT
+        });
+        let names = self.seen.iter().map(|seen| (seen.host.clone(), seen.url.clone(), seen.slot));
+        self.db.keep_archives(&names.collect::<Vec<_>>())
     }
 
     fn leave(&mut self, host: &str) {
@@ -172,23 +248,19 @@ impl Learner {
 
     /// The archive that tells about the most blocks that its peer has not told us about yet, if there is one
     /// that is worth the download. Among equals it is the turn of the peer that had the longest rest.
-    fn choose(&self, offers: &[Offer]) -> Result<Option<Offer>> {
-        let open = self.db.blocks_without_results(REACH_SLOTS)?;
-        let best = offers
+    fn choose(&self) -> Result<Option<Offer>> {
+        let open = self.open()?;
+        let newest = self.seen.iter().map(|offer| offer.slot).max().unwrap_or(0).min(self.db.indexed_slot());
+        let best = self
+            .seen
             .iter()
             .filter(|offer| !self.left.contains_key(&offer.host))
-            .filter(|offer| self.read.get(&offer.host).is_none_or(|(slot, _)| *slot < offer.slot))
             .filter_map(|offer| {
-                let mut news = open.iter().filter(|block| {
-                    let is_in = block.slot <= offer.slot && offer.slot < block.slot + CACHE_SLOTS;
-                    is_in && !block.told_by.contains(&offer.host)
-                });
-                let oldest = news.next()?.slot;
-                (oldest + PATIENCE_SLOTS <= offer.slot).then(|| (news.count(), offer))
+                let mut news = self.news(&open, offer);
+                let oldest = news.next()?;
+                (oldest + PATIENCE_SLOTS <= newest).then(|| (news.count(), offer))
             })
-            .max_by_key(|(news, offer)| {
-                (*news, Reverse(self.read.get(&offer.host).map(|(_, when)| *when)))
-            });
+            .max_by_key(|(news, offer)| (*news, Reverse(self.read.get(&offer.host))));
         Ok(best.map(|(_, offer)| offer.clone()))
     }
 
@@ -311,14 +383,14 @@ fn tell_subscribers(db: &StateDb, hub: &SubscriptionHub) -> Result<()> {
 mod tests {
     use super::*;
     use crate::db::result_tests::{record, signature, status_cache, CUSTOM_1};
-    use crate::types::encode_pubkey;
+    use crate::types::{encode_pubkey, encode_signature};
     use axum::body::Body;
-    use axum::http::Method;
-    use axum::response::Redirect;
-    use axum::routing::get;
+    use axum::http::{Method, Uri};
+    use axum::response::{IntoResponse, Redirect};
     use axum::Router;
     use serde_json::{json, Value};
     use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
     use tempfile::{tempdir, TempDir};
 
     const SLOT: u64 = 487_790_400;
@@ -350,34 +422,51 @@ mod tests {
         zstd::stream::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap().into()
     }
 
-    /// What a peer has handed out.
+    /// What a peer has, the newest last, and what it has handed out.
     #[derive(Debug, Default)]
     struct Served {
-        downloads: AtomicUsize,
+        archives: Mutex<Vec<(u64, Bytes)>>,
+        downloads: Mutex<Vec<u64>>,
         pieces: AtomicUsize,
     }
 
-    /// A peer under this name of the own computer.
+    impl Served {
+        fn downloads(&self) -> Vec<u64> {
+            self.downloads.lock().unwrap().clone()
+        }
+    }
+
+    /// A peer under this name of the own computer. Like a validator it names its newest archive only.
     async fn peer(host: &str, slot: u64, archive: &Bytes) -> (String, Arc<Served>) {
-        let name = format!("/incremental-snapshot-487700000-{slot}-{}.tar.zst", encode_pubkey(&[9; 32]));
         let served = Arc::new(Served::default());
-        let (count, target, archive) = (Arc::clone(&served), name.clone(), archive.clone());
-        let serve = move |method: Method| {
-            let (count, archive) = (Arc::clone(&count), archive.clone());
-            // Whoever only asks for the head comes here as well.
-            if method == Method::GET {
-                count.downloads.fetch_add(1, Ordering::Relaxed);
-            }
-            let pieces = (0..archive.len().div_ceil(PIECE)).map(move |n| {
-                count.pieces.fetch_add(1, Ordering::Relaxed);
-                Ok::<_, io::Error>(archive.slice(n * PIECE..archive.len().min((n + 1) * PIECE)))
-            });
-            async move { Body::from_stream(stream::iter(pieces)) }
+        served.archives.lock().unwrap().push((slot, archive.clone()));
+        let name = |slot: u64| {
+            format!("/incremental-snapshot-487700000-{slot}-{}.tar.zst", encode_pubkey(&[9; 32]))
         };
-        let router = Router::new()
-            .route("/incremental-snapshot.tar.bz2", get(move || async move { Redirect::to(&target) }))
-            .route(&name, get(serve));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = Arc::clone(&served);
+        let serve = move |method: Method, uri: Uri| {
+            let peer = Arc::clone(&peer);
+            async move {
+                let archives = peer.archives.lock().unwrap().clone();
+                if uri.path() == "/incremental-snapshot.tar.bz2" {
+                    return Redirect::to(&name(archives.last().unwrap().0)).into_response();
+                }
+                let Some((slot, archive)) = archives.into_iter().find(|(slot, _)| name(*slot) == uri.path()) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                // Whoever only asks for the head comes here as well.
+                if method == Method::GET {
+                    peer.downloads.lock().unwrap().push(slot);
+                }
+                let pieces = (0..archive.len().div_ceil(PIECE)).map(move |n| {
+                    peer.pieces.fetch_add(1, Ordering::Relaxed);
+                    Ok::<_, io::Error>(archive.slice(n * PIECE..archive.len().min((n + 1) * PIECE)))
+                });
+                Body::from_stream(stream::iter(pieces)).into_response()
+            }
+        };
+        let router = Router::new().fallback(serve);
+        let listener = tokio::net::TcpListener::bind((host, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
@@ -388,13 +477,17 @@ mod tests {
     fn learner(peers: &[&str]) -> (Learner, TempDir) {
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 8).unwrap());
+        (learner_of(db, peers), dir)
+    }
+
+    fn learner_of(db: Arc<StateDb>, peers: &[&str]) -> Learner {
         let cfg = SnapshotConfig {
             node_url: String::new(),
             explicit_url: None,
             extra_peers: peers.iter().map(|peer| peer.to_string()).collect(),
             min_speed_mbps: 0.0,
         };
-        (Learner::new(db, Arc::new(SubscriptionHub::new()), cfg).unwrap(), dir)
+        Learner::new(db, Arc::new(SubscriptionHub::new()), cfg).unwrap()
     }
 
     fn known(learner: &Learner, slot: u64) -> bool {
@@ -429,7 +522,7 @@ mod tests {
         // This archive has nothing new any more. The pieces do not tell that: the peer may still be sending some
         // that nobody takes.
         learner.round().await.unwrap();
-        assert_eq!(served.downloads.load(Ordering::Relaxed), 1);
+        assert_eq!(served.downloads(), [SLOT + 300]);
 
         let (other, _) = peer("localhost", SLOT + 300, &archive).await;
         learner.cfg.extra_peers.push(other);
@@ -450,6 +543,140 @@ mod tests {
         assert_eq!(learner.hub.awaited_signatures(), [signature(SLOT + 301, 0)]);
     }
 
+    /// The archives of these slots, in which every block has one transaction that went well.
+    fn archive_of_successes(slot: u64) -> Bytes {
+        let told: Vec<_> = (slot - 299..=slot).map(|slot| (slot, &[(0, None)][..])).collect();
+        archive(slot, &status_cache(&told, 0))
+    }
+
+    #[tokio::test]
+    async fn a_block_that_was_recorded_late_is_asked_for_in_an_older_archive() {
+        let old = archive_of_successes(SLOT + 300);
+        let (one, first) = peer("127.0.0.1", SLOT + 300, &old).await;
+        let (other, second) = peer("localhost", SLOT + 300, &old).await;
+        let (mut learner, _dir) = learner(&[&one, &other]);
+        let late = SLOT + 10..=SLOT + 31;
+        for slot in (SLOT + 1..=SLOT + 300).filter(|slot| !late.contains(slot)) {
+            record(&learner.db, slot, 1);
+        }
+        learner.round().await.unwrap();
+        assert!(known(&learner, SLOT + 9) && known(&learner, SLOT + 300));
+
+        // Then the state starts anew. The next archives of the peers do not reach back to what comes in now.
+        let mut learner = learner_of(Arc::clone(&learner.db), &[&one, &other]);
+        let new = archive_of_successes(SLOT + 500);
+        for served in [&first, &second] {
+            served.archives.lock().unwrap().push((SLOT + 500, new.clone()));
+        }
+        for slot in (SLOT + 301..=SLOT + 500).filter(|slot| *slot != SLOT + 350).chain(late.clone()) {
+            record(&learner.db, slot, 1);
+        }
+        learner.round().await.unwrap();
+        assert!(late.clone().all(|slot| known(&learner, slot)) && known(&learner, SLOT + 500));
+        for served in [&first, &second] {
+            assert_eq!(served.downloads(), [SLOT + 300, SLOT + 500, SLOT + 300]);
+        }
+
+        // An archive that its peer has deleted is forgotten, and that is no reason to leave the peer alone.
+        let next = archive_of_successes(SLOT + 700);
+        for served in [&first, &second] {
+            *served.archives.lock().unwrap() = vec![(SLOT + 700, next.clone())];
+        }
+        for slot in (SLOT + 501..=SLOT + 700).chain([SLOT + 350]) {
+            record(&learner.db, slot, 1);
+        }
+        learner.round().await.unwrap();
+        assert!(known(&learner, SLOT + 700) && !known(&learner, SLOT + 350));
+        assert!(learner.left.is_empty());
+        assert!(learner.seen.iter().all(|seen| seen.slot != SLOT + 500), "{:?}", learner.seen);
+    }
+
+    #[tokio::test]
+    async fn archives_with_a_made_up_slot_do_not_drive_out_the_others() {
+        // Three validators named this one on 2026-12-30, 306,000 slots ahead of the chain.
+        const MADE_UP: u64 = 488_170_000;
+        let archive = archive_of_successes(SLOT + 300);
+        let (one, _) = peer("127.0.0.1", SLOT + 300, &archive).await;
+        let (other, _) = peer("localhost", SLOT + 300, &archive).await;
+        let mut liars = Vec::new();
+        for host in ["127.0.0.7", "127.0.0.8", "127.0.0.9"] {
+            let (url, asked) = peer(host, MADE_UP, &archive).await;
+            liars.push((host, url, asked));
+        }
+        for kept in [false, true] {
+            let (learner, _dir) = learner(&[]);
+            for slot in SLOT + 1..=SLOT + 300 {
+                record(&learner.db, slot, 1);
+            }
+            let mut peers = vec![one.as_str(), &other];
+            if kept {
+                let slots = [MADE_UP, MADE_UP, u64::MAX];
+                let names = liars.iter().zip(slots).map(|((host, url, _), slot)| (host.to_string(), url.clone(), slot));
+                learner.db.keep_archives(&names.collect::<Vec<_>>()).unwrap();
+            } else {
+                peers.extend(liars.iter().map(|(_, url, _)| url.as_str()));
+            }
+            let mut learner = learner_of(Arc::clone(&learner.db), &peers);
+            learner.round().await.unwrap();
+            assert!(known(&learner, SLOT + 1) && known(&learner, SLOT + 300), "kept: {kept}");
+            assert!(learner.seen.iter().all(|seen| seen.slot == SLOT + 300), "{:?}", learner.seen);
+            assert!(learner.db.kept_archives().unwrap().iter().all(|(_, _, slot)| *slot == SLOT + 300));
+        }
+        assert!(liars.iter().all(|(_, _, asked)| asked.downloads().is_empty()));
+
+        // Nor does one that names another slot at every question fill the memory.
+        let (mut learner, _dir) = learner(&[]);
+        record(&learner.db, SLOT + 300, 1);
+        for slot in SLOT..SLOT + 100 {
+            let offer = Offer { host: "a".to_string(), url: slot.to_string(), slot, compression_hint: None };
+            learner.remember(vec![offer]).unwrap();
+        }
+        let left: Vec<u64> = learner.seen.iter().map(|seen| seen.slot).collect();
+        assert_eq!(left, (SLOT + 100 - MOST_KEPT as u64..SLOT + 100).rev().collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_breaks_off_is_left_alone() {
+        let archive = archive_of_successes(SLOT + 300);
+        let (url, _) = peer("127.0.0.1", SLOT + 300, &archive.slice(..archive.len() / 64)).await;
+        let (mut learner, _dir) = learner(&[&url]);
+        for slot in SLOT + 1..=SLOT + 300 {
+            record(&learner.db, slot, 1);
+        }
+        // It has a newer archive as well, and would break off there too.
+        let newer = Offer { host: "127.0.0.1".to_string(), url: format!("{url}/newer"), slot: SLOT + 301, compression_hint: None };
+        learner.seen.push(newer);
+        learner.round().await.unwrap();
+        assert!(learner.left.contains_key("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn a_block_that_nobody_knows_is_not_asked_about_for_ever() {
+        let archive = archive_of_successes(SLOT + 300);
+        let (mut learner, _dir) = learner(&[]);
+        let mut peers = Vec::new();
+        for n in 1..=MOST_ASKED + 3 {
+            let (url, served) = peer(&format!("127.0.0.{n}"), SLOT + 300, &archive).await;
+            peers.push(served);
+            learner.cfg.extra_peers.push(url);
+        }
+        // The others have another block in this slot, so their caches do not name the transaction of this one.
+        record(&learner.db, SLOT + 1, 1);
+        let mut block = learner.db.get_block(SLOT + 1).unwrap().unwrap();
+        let mut tx = learner.db.get_tx(&signature(SLOT + 1, 0)).unwrap().unwrap();
+        tx.signature = [0x5a; 64];
+        block.blockhash = encode_pubkey(&[0x5a; 32]);
+        block.signatures = vec![encode_signature(&tx.signature)];
+        learner.db.put_block_and_txs(&block, &[tx]).unwrap();
+        record(&learner.db, SLOT + 301, 1);
+        for _ in 0..3 {
+            learner.round().await.unwrap();
+        }
+        assert_eq!(learner.db.blocks_without_results(600).unwrap()[0].slot, SLOT + 1);
+        assert_eq!(peers.iter().map(|served| served.downloads().len()).sum::<usize>(), MOST_ASKED);
+        assert!(learner.left.is_empty());
+    }
+
     #[tokio::test]
     async fn a_second_peer_has_two_archives_for_every_block() {
         let (mut learner, _dir) = learner(&[]);
@@ -457,23 +684,24 @@ mod tests {
             record(&learner.db, slot, 1);
         }
         let txs: &[(u8, Option<&[u8]>)] = &[(0, None)];
-        let choose = |learner: &Learner, host: &str, slot| {
+        let choose = |learner: &mut Learner, host: &str, slot| {
             let offer = Offer { host: host.to_string(), url: String::new(), slot, compression_hint: None };
-            learner.choose(&[offer]).unwrap().is_some()
+            learner.seen = vec![offer];
+            learner.choose().unwrap().is_some()
         };
-        let mut read = |learner: &mut Learner, host: &str, slot: u64| {
+        let read = |learner: &mut Learner, host: &str, slot: u64| {
             let told: Vec<_> = (slot - 299..=slot).map(|slot| (slot, txs)).collect();
             learner.db.hear_results(host, &status_cache(&told, 0)).unwrap();
-            learner.read.insert(host.to_string(), (slot, Instant::now()));
+            learner.read.insert(host.to_string(), Instant::now());
         };
         read(&mut learner, "a", SLOT + 300);
         read(&mut learner, "b", SLOT + 300);
         // The next archive but one of the first peer.
-        assert!(!choose(&learner, "a", SLOT + 400));
-        assert!(choose(&learner, "a", SLOT + 500));
+        assert!(!choose(&mut learner, "a", SLOT + 400));
+        assert!(choose(&mut learner, "a", SLOT + 500));
         read(&mut learner, "a", SLOT + 500);
         // Nobody else had this one in time. The one after it is not too late.
-        assert!(choose(&learner, "b", SLOT + 600));
+        assert!(choose(&mut learner, "b", SLOT + 600));
         read(&mut learner, "b", SLOT + 600);
         assert_eq!(learner.db.blocks_without_results(600).unwrap()[0].slot, SLOT + 501);
     }
@@ -492,22 +720,24 @@ mod tests {
             slot,
             compression_hint: None,
         };
-        let choose = |learner: &Learner, offers: &[Offer]| {
-            learner.choose(offers).unwrap().map(|offer| (offer.host, offer.slot))
+        let choose = |learner: &mut Learner, offers: &[Offer]| {
+            learner.seen = offers.to_vec();
+            learner.choose().unwrap().map(|offer| (offer.host, offer.slot))
         };
         // 189 slots are not enough yet.
-        assert_eq!(choose(&learner, &[offer("a", SLOT + 190)]), None);
+        assert_eq!(choose(&mut learner, &[offer("a", SLOT + 190)]), None);
         for slot in SLOT + 191..=SLOT + 500 {
             record(&learner.db, slot, 1);
         }
         let offers = [offer("a", SLOT + 300), offer("b", SLOT + 250), offer("c", SLOT + 300)];
         let long_ago = Instant::now();
-        learner.read.insert("a".to_string(), (SLOT, Instant::now()));
-        learner.read.insert("c".to_string(), (SLOT, long_ago));
-        assert_eq!(choose(&learner, &offers), Some(("c".to_string(), SLOT + 300)));
-        learner.read.insert("c".to_string(), (SLOT + 300, Instant::now()));
-        assert_eq!(choose(&learner, &offers), Some(("a".to_string(), SLOT + 300)));
+        learner.read.insert("a".to_string(), Instant::now());
+        learner.read.insert("c".to_string(), long_ago);
+        assert_eq!(choose(&mut learner, &offers), Some(("c".to_string(), SLOT + 300)));
+        learner.read.insert("c".to_string(), Instant::now());
+        assert_eq!(choose(&mut learner, &offers), Some(("a".to_string(), SLOT + 300)));
         learner.leave("a");
-        assert_eq!(choose(&learner, &offers), Some(("b".to_string(), SLOT + 250)));
+        learner.leave("c");
+        assert_eq!(choose(&mut learner, &offers), Some(("b".to_string(), SLOT + 250)));
     }
 }

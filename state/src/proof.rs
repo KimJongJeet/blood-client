@@ -12,7 +12,10 @@
 use crate::db::StateDb;
 use crate::manifest::EpochBlsSet;
 use crate::schedule::SolanaEpochSchedule;
+use crate::solana::find_in_entries;
 use crate::types::{encode_pubkey, encode_signature, AddrSigEntry, StoredAccount, StoredTx};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -30,8 +33,13 @@ pub const PROOF_TIER_ZK: &str = "ZK_COMPRESSION_PROOF";
 /// Brutally honest SIMD-0215 boundary disclosure attached to every Tier-2 account/balance proof.
 pub const L1_BOUNDARY_NOTE: &str = "SIMD-0215 AccountsLtHash is an additive homomorphic lattice hash without sublinear account inclusion proofs; verified via Tier-1 L1 block anchor + last-write tx + non-repudiable Blood Ed25519 receipt";
 
-/// Proof schema version emitted by V2 tamper-proof Tier-1 and Tier-2 builders.
+/// The version of the account receipts (Tier 2).
 pub const PROOF_VERSION_V2: u64 = 2;
+
+/// The version of the proofs of blocks and transactions (Tier 1). It shows a transaction from the start of its entry
+/// batch on, and that the blockhash is the last one of its block. What came before showed only that some bytes stand
+/// somewhere in a shred, so nobody should take it for a proof.
+pub const PROOF_VERSION_V3: u64 = 3;
 
 /// Solana shred Merkle leaf domain separator (`node/shred.blood::shred_leaf_hash`).
 const SOLANA_MERKLE_SHREDS_LEAF_PREFIX: &[u8] = b"\x00SOLANA_MERKLE_SHREDS_LEAF";
@@ -1573,73 +1581,128 @@ fn branch_steps_to_json(steps: &[BlockIdBranchStep]) -> Vec<Value> {
         .collect()
 }
 
-/// Validates a shred Merkle branch against `expected_fec_root`, normalizing `is_right` to
-/// canonical `((shred_index_in_set >> step) & 1) == 0` when needed.
-fn verify_and_normalize_shred_branch(
-    leaf_hash: &[u8; 32],
-    shred_index_in_set: u32,
-    raw_branch: &[BlockIdBranchStep],
-    expected_fec_root: &[u8; 32],
-) -> Option<Vec<BlockIdBranchStep>> {
-    if raw_branch.is_empty() {
-        return None;
+/// How many steps lead from a shred to the root of its FEC set: 32 data shreds and 32 coding shreds.
+const SHRED_TREE_STEPS: usize = 6;
+
+const SET_SIZE: usize = SHRED_SET_SIZE as usize;
+
+/// The flags of the data shred that ends a part of its block, and of the one that ends the block. Only the last
+/// data shred of a set can have them (`node/shred.blood::read_shred`), so a part always fills whole sets.
+const SHRED_ENDS_PART: u8 = 0x40;
+const SHRED_ENDS_BLOCK: u8 = 0x80;
+
+/// A data shred that the node has sent.
+#[derive(Clone, Copy)]
+struct KnownShred<'a> {
+    meta: SolanaDataShredMeta,
+    /// What its leaf in the tree is made of: `bytes[64..proof_off]` of the whole shred.
+    leaf: &'a [u8],
+    branch: &'a [BlockIdBranchStep],
+}
+
+/// The data shreds of one FEC set, those that the node has sent.
+type KnownSet<'a> = [Option<KnownShred<'a>>; SET_SIZE];
+
+impl<'a> KnownShred<'a> {
+    fn read(raw: &'a [u8], branch: &'a [BlockIdBranchStep], slot: u64) -> Option<Self> {
+        let (meta, is_leaf_slice) = parse_solana_data_shred_any(raw)?;
+        let leaf = if is_leaf_slice { raw } else { &raw[SHRED_SEAL_LEN..meta.proof_off] };
+        let fits = meta.slot == slot
+            && meta.chained
+            && meta.proof_steps == SHRED_TREE_STEPS
+            && branch.len() == SHRED_TREE_STEPS;
+        fits.then_some(Self { meta, leaf, branch })
     }
-    if (shred_index_in_set >> raw_branch.len().min(31)) != 0 {
-        return None;
+
+    /// The piece of the block that it carries.
+    fn data(&self) -> &'a [u8] {
+        &self.leaf[SHRED_DATA_HEADER_LEN - SHRED_SEAL_LEN..self.meta.data_end - SHRED_SEAL_LEN]
     }
-    let canonical: Vec<BlockIdBranchStep> = raw_branch
+
+    /// The leaf of the shred at another place of the same set that carries nothing.
+    fn empty_at(&self, place: usize, ends: u8) -> Vec<u8> {
+        let mut leaf = self.leaf.to_vec();
+        let chained_root = leaf.len() - 32;
+        leaf[9..13].copy_from_slice(&(self.meta.fec_set_index + place as u32).to_le_bytes());
+        leaf[21] = (leaf[21] & !(SHRED_ENDS_PART | SHRED_ENDS_BLOCK)) | ends;
+        leaf[22..24].copy_from_slice(&(SHRED_DATA_HEADER_LEN as u16).to_le_bytes());
+        leaf[24..chained_root].fill(0);
+        leaf
+    }
+}
+
+/// All 32 data shreds of an FEC set as they went over the wire: the seal of the leader in front, the way to the root
+/// behind. The node does not send the shreds that carry nothing. They fill up the last set of a part, and every byte
+/// of them is known from the others. `None` unless exactly the root comes out that `leader` has sealed.
+fn whole_set(
+    known: &KnownSet<'_>,
+    fec: &FecSetProof,
+    leader: &[u8; 32],
+    ends_block: bool,
+) -> Option<Vec<Vec<u8>>> {
+    let any = known.iter().flatten().next()?;
+    let last_ends = if ends_block { SHRED_ENDS_PART | SHRED_ENDS_BLOCK } else { SHRED_ENDS_PART };
+    let leaves: Vec<Vec<u8>> = known
         .iter()
         .enumerate()
-        .map(|(step, st)| BlockIdBranchStep {
-            sibling: st.sibling,
-            is_right: ((shred_index_in_set >> step) & 1) == 0,
+        .map(|(place, shred)| match shred {
+            Some(shred) => shred.leaf.to_vec(),
+            None => any.empty_at(place, if place == SET_SIZE - 1 { last_ends } else { 0 }),
         })
         .collect();
-    if verify_block_id_branch(leaf_hash, &canonical) == *expected_fec_root {
-        return Some(canonical);
-    }
-    None
-}
 
-/// Reconstructs/normalizes a canonical raw Solana data shred (`1203` bytes with `fec_seal` at
-/// `[0..64]`, exact Merkle-hashed `bytes[64..proof_off]`, and 20B siblings at `[proof_off..]`)
-/// from either a full wire shred or Agent 8's `bytes[64..proof_off]` leaf slice without altering
-/// any Merkle-hashed bytes.
-fn normalize_shred_bytes_for_wire(
-    raw: &[u8],
-    meta: &SolanaDataShredMeta,
-    is_leaf_slice: bool,
-    fec_seal: &[u8; 64],
-    branch: &[BlockIdBranchStep],
-) -> Vec<u8> {
-    let mut out = if is_leaf_slice {
-        let mut full = vec![0u8; SHRED_SIZE];
-        full[..SHRED_SEAL_LEN].copy_from_slice(fec_seal);
-        full[SHRED_SEAL_LEN..meta.proof_off].copy_from_slice(raw);
-        full
-    } else {
-        raw.to_vec()
-    };
-    if out.len() >= SHRED_SEAL_LEN && out[..SHRED_SEAL_LEN].iter().all(|&b| b == 0) {
-        out[..SHRED_SEAL_LEN].copy_from_slice(fec_seal);
+    // The data shreds are the left half of the tree. The right half is what every way to the root meets last.
+    let coding = any.branch[SHRED_TREE_STEPS - 1].sibling;
+    let mut levels = vec![leaves.iter().map(|leaf| shred_leaf_hash(leaf)).collect::<Vec<_>>()];
+    while levels[levels.len() - 1].len() > 1 {
+        let below = &levels[levels.len() - 1];
+        let above = below.chunks(2).map(|pair| shred_merkle_node(&pair[0], &pair[1])).collect();
+        levels.push(above);
     }
-    if out.len() == SHRED_SIZE && branch.len() == meta.proof_steps {
-        let proof_end = meta.proof_off + meta.proof_steps * MERKLE_STEP_BYTES;
-        if proof_end <= out.len() && out[meta.proof_off..proof_end].iter().all(|&b| b == 0) {
-            for (step, st) in branch.iter().enumerate() {
-                let at = meta.proof_off + step * MERKLE_STEP_BYTES;
-                out[at..at + MERKLE_STEP_BYTES].copy_from_slice(&st.sibling);
-            }
-        }
-    }
-    out
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
+    let half = levels.pop()?[0];
+    let root = shred_merkle_node(&half, &coding);
+    if root != fec.fec_root || *leader == [0; 32] || !ed25519_verify(leader, &root, &fec.fec_seal) {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+
+    let shreds = leaves.iter().enumerate().map(|(place, leaf)| {
+        let mut wire = Vec::with_capacity(SHRED_SIZE);
+        wire.extend_from_slice(&fec.fec_seal);
+        wire.extend_from_slice(leaf);
+        for (step, level) in levels.iter().enumerate() {
+            wire.extend_from_slice(&level[(place >> step) ^ 1][..MERKLE_STEP_BYTES]);
+        }
+        wire.extend_from_slice(&coding);
+        // Behind it can be the signature of whoever passed the shred on. The tree does not cover it.
+        wire.resize(SHRED_SIZE, 0);
+        wire
+    });
+    Some(shreds.collect())
+}
+
+/// Looks for a transaction in the parts of a block. Gives its bytes, the first shred of its part, and the shred that
+/// its last byte lies in.
+fn find_transaction(sets: &[KnownSet<'_>], signature: &[u8; 64]) -> Option<(Vec<u8>, usize, usize)> {
+    let mut first = 0;
+    for (last, set) in sets.iter().enumerate() {
+        // A set whose last shred carries nothing is one that was filled up.
+        let ends_part = set[SET_SIZE - 1].is_none_or(|shred| shred.meta.flags & SHRED_ENDS_PART != 0);
+        if !ends_part {
+            continue;
+        }
+        let mut part = Vec::new();
+        let mut ends = Vec::new();
+        for shred in sets[first..=last].iter().flatten() {
+            part.extend_from_slice(shred.map_or(&[][..], |shred| shred.data()));
+            ends.push(part.len());
+        }
+        if let Some(at) = find_in_entries(&part, signature) {
+            let last_shred = ends.partition_point(|end| *end < at.end);
+            return Some((part[at].to_vec(), first * SET_SIZE, first * SET_SIZE + last_shred));
+        }
+        first = last + 1;
+    }
+    None
 }
 
 fn resolve_fec_block_id_branch(
@@ -1775,11 +1838,14 @@ fn block_with_proof(
     Some((record, proof))
 }
 
-/// Builds the Tier-1 `L1_CRYPTOGRAPHIC_PROOF` V2 JSON object of a stored `CF_PROOFS` block record, or of `tx_meta`
+/// Builds the Tier-1 `L1_CRYPTOGRAPHIC_PROOF` V3 JSON object of a stored `CF_PROOFS` block record, or of `tx_meta`
 /// in this block, out of its `BTAP_TYPE_BLOCK_SHREDS` payload.
 ///
-/// `None` unless everything that `@bloodclient/verify` checks is in it and right: the seal of the leader, the
-/// branch up to the block id, the shred with the blockhash and those with the signature of the transaction.
+/// `None` unless everything that `@bloodclient/verify` follows is in it and right: the seal of the leader, the branch
+/// up to the block id, the last FEC set with nothing but the tick that carries the blockhash. A transaction is shown in
+/// its place: with every shred from the start of its entry batch on, and the one that ends the batch before. Nothing
+/// says where it is, whoever checks the proof reads the entries up to it. That 64 bytes stand somewhere in a shred
+/// would prove nothing, anybody can write them into a memo.
 fn build_tier1_block_proof_json(
     db: &StateDb,
     record: &StoredBlockProof,
@@ -1800,183 +1866,52 @@ fn build_tier1_block_proof_json(
 
     let leaves = parse_block_shred_leaves_payload(shred_leaves_raw)
         .filter(|rec| rec.slot == record.slot)?;
-
-    // The authenticated tick shred (`shredLeaf`). The node sends `bytes[64..proof_off]` of it, and the offset of
-    // the blockhash in there (40) or in the whole shred.
-    let tick = &leaves.tick_shred_bytes;
-    let (meta, is_leaf_slice) = parse_solana_data_shred_any(tick)?;
-    let cut = if is_leaf_slice { SHRED_SEAL_LEN } else { 0 };
-    let mut blockhash_offset = leaves.blockhash_offset as usize;
-    if blockhash_offset < cut {
-        blockhash_offset += cut;
+    // Where a shred belongs is in its own header, which the tree covers.
+    let mut sets: Vec<KnownSet<'_>> = vec![[None; SET_SIZE]; fec_count];
+    let tick_shred = (&leaves.tick_shred_bytes, &leaves.tick_branch);
+    let data_shreds = leaves.data_shreds.iter().map(|shred| (&shred.shred_bytes, &shred.branch));
+    for (raw, branch) in data_shreds.chain([tick_shred]) {
+        let Some(shred) = KnownShred::read(raw, branch, record.slot) else {
+            continue;
+        };
+        let index = shred.meta.shred_index as usize;
+        if let Some(set) = sets.get_mut(index / SET_SIZE) {
+            set[index % SET_SIZE] = Some(shred);
+        }
     }
-    let has_blockhash = meta.slot == record.slot
-        && blockhash_offset >= SHRED_DATA_HEADER_LEN
-        && blockhash_offset + 32 <= meta.data_end
-        && tick[blockhash_offset - cut..][..32] == record.last_blockhash;
-    if !has_blockhash {
+
+    // The last set holds one tick: one entry of one hash and no transactions.
+    let fec_index = fec_count.checked_sub(1)?;
+    let fec = &record.fec_sets[fec_index];
+    let tick = sets[fec_index][0]?;
+    let one = 1u64.to_le_bytes();
+    if tick.data() != [&one[..], &one, &record.last_blockhash, &[0; 8]].concat() {
         return None;
     }
-
-    // Its FEC set is looked for by the root: `tick_fec_set_index` can be the number of the set or of a shred.
-    let leaf_hash = shred_leaf_hash(&tick[SHRED_SEAL_LEN - cut..meta.proof_off - cut]);
-    let (fec_index, fec, shred_branch) = record.fec_sets.iter().enumerate().find_map(|(idx, fec)| {
-        let index = meta.shred_index_in_set;
-        verify_and_normalize_shred_branch(&leaf_hash, index, &leaves.tick_branch, &fec.fec_root)
-            .map(|branch| (idx, fec, branch))
-    })?;
-
-    let sealed_by_leader = |fec_root: &[u8; 32], seal: &[u8; 64]| {
-        record.leader != [0u8; 32] && ed25519_verify(&record.leader, fec_root, seal)
-    };
+    let last_set = whole_set(&sets[fec_index], fec, &record.leader, true)?;
     let (branch_steps, branch_verified, tree_mode) =
         resolve_fec_block_id_branch(record, parent_id_opt, fec_index);
-    if !branch_verified || !sealed_by_leader(&fec.fec_root, &fec.fec_seal) {
+    if !branch_verified {
         return None;
     }
-    let wire_shred =
-        normalize_shred_bytes_for_wire(tick, &meta, is_leaf_slice, &fec.fec_seal, &shred_branch);
+    let tick_branch: Vec<BlockIdBranchStep> = last_set[0][tick.meta.proof_off..]
+        .chunks_exact(MERKLE_STEP_BYTES)
+        .take(SHRED_TREE_STEPS)
+        .map(|sibling| BlockIdBranchStep {
+            sibling: sibling.try_into().unwrap(),
+            is_right: true,
+        })
+        .collect();
     let shred_leaf = json!({
         "slot": record.slot,
-        "fecSetIndex": meta.fec_set_index,
-        "shredIndexInSet": meta.shred_index_in_set,
-        "blockhashOffset": blockhash_offset,
-        "shredBytesHex": encode_hex(&wire_shred),
-        "shredBranch20B": branch_steps_to_json(&shred_branch),
+        "fecSetIndex": tick.meta.fec_set_index,
+        "shredIndexInSet": tick.meta.shred_index_in_set,
+        "blockhashOffset": SHRED_DATA_HEADER_LEN + 16,
+        "shredBytesHex": encode_hex(&last_set[0]),
+        "shredBranch20B": branch_steps_to_json(&tick_branch),
         "fecRoot": encode_pubkey(&fec.fec_root),
         "fecSeal": encode_signature(&fec.fec_seal),
     });
-
-    // Resolve `txShredLeaves` (1 or 2 consecutive data shreds containing the 64-byte `tx.signature`).
-    let mut tx_shred_leaves_json: Option<Value> = None;
-    if let Some(tx) = tx_meta {
-        struct VerifiedDataShred {
-            meta: SolanaDataShredMeta,
-            fec_index: usize,
-            fec_root: [u8; 32],
-            fec_seal: [u8; 64],
-            shred_branch: Vec<BlockIdBranchStep>,
-            block_id_branch: Vec<BlockIdBranchStep>,
-            wire_shred: Vec<u8>,
-        }
-
-        let mut verified_shreds: Vec<VerifiedDataShred> = Vec::new();
-        for ds in &leaves.data_shreds {
-            let Some((meta, is_leaf_slice)) = parse_solana_data_shred_any(&ds.shred_bytes) else {
-                continue;
-            };
-            if meta.slot != record.slot {
-                continue;
-            }
-            let Some(ds_fec_idx) = record
-                .fec_sets
-                .iter()
-                .position(|f| f.fec_root == ds.fec_root)
-            else {
-                continue;
-            };
-            let fec = &record.fec_sets[ds_fec_idx];
-            let leaf_slice = if is_leaf_slice {
-                &ds.shred_bytes[..]
-            } else {
-                &ds.shred_bytes[SHRED_SEAL_LEN..meta.proof_off]
-            };
-            let leaf_hash = shred_leaf_hash(leaf_slice);
-            let Some(norm_branch) = verify_and_normalize_shred_branch(
-                &leaf_hash,
-                meta.shred_index_in_set,
-                &ds.branch,
-                &fec.fec_root,
-            ) else {
-                continue;
-            };
-            let (bid_branch, bid_ok, _) =
-                resolve_fec_block_id_branch(record, parent_id_opt, ds_fec_idx);
-            if !bid_ok {
-                continue;
-            }
-            let seal = if ds.fec_seal == [0u8; 64] {
-                fec.fec_seal
-            } else {
-                ds.fec_seal
-            };
-            let wire_shred = normalize_shred_bytes_for_wire(
-                &ds.shred_bytes,
-                &meta,
-                is_leaf_slice,
-                &seal,
-                &norm_branch,
-            );
-            verified_shreds.push(VerifiedDataShred {
-                meta,
-                fec_index: ds_fec_idx,
-                fec_root: fec.fec_root,
-                fec_seal: seal,
-                shred_branch: norm_branch,
-                block_id_branch: bid_branch,
-                wire_shred,
-            });
-        }
-        verified_shreds.sort_by_key(|s| s.meta.shred_index);
-        verified_shreds.dedup_by_key(|s| s.meta.shred_index);
-
-        let build_tx_leaf_json = |s: &VerifiedDataShred, sig_off: usize| -> Option<Value> {
-            sealed_by_leader(&s.fec_root, &s.fec_seal).then(|| json!({
-                "slot": record.slot,
-                "fecSetIndex": s.meta.fec_set_index,
-                "fecIndex": s.fec_index,
-                "shredIndexInSet": s.meta.shred_index_in_set,
-                "shredBytesHex": encode_hex(&s.wire_shred),
-                "shredBranch20B": branch_steps_to_json(&s.shred_branch),
-                "fecRoot": encode_pubkey(&s.fec_root),
-                "fecSeal": encode_signature(&s.fec_seal),
-                "blockIdBranch": branch_steps_to_json(&s.block_id_branch),
-                "signatureOffsetInConcat": sig_off,
-            }))
-        };
-
-        // Pass 1: 64-byte txSignature fully inside one data shred payload `[88..data_end]`.
-        for s in &verified_shreds {
-            let payload = &s.wire_shred[SHRED_DATA_HEADER_LEN..s.meta.data_end];
-            if let Some(off) = find_subslice(payload, &tx.signature) {
-                tx_shred_leaves_json = Some(json!([build_tx_leaf_json(s, off)?]));
-                break;
-            }
-        }
-
-        // Pass 2: 64-byte txSignature split across 2 consecutive data shreds (including across FEC sets).
-        if tx_shred_leaves_json.is_none() && verified_shreds.len() >= 2 {
-            for pair in verified_shreds.windows(2) {
-                let (s0, s1) = (&pair[0], &pair[1]);
-                if s1.meta.shred_index != s0.meta.shred_index.saturating_add(1) {
-                    continue;
-                }
-                if (s0.meta.flags & 0x40) != 0 {
-                    continue;
-                }
-                let p0 = &s0.wire_shred[SHRED_DATA_HEADER_LEN..s0.meta.data_end];
-                let p1 = &s1.wire_shred[SHRED_DATA_HEADER_LEN..s1.meta.data_end];
-                if p0.is_empty() || p1.is_empty() {
-                    continue;
-                }
-                let mut concat = Vec::with_capacity(p0.len() + p1.len());
-                concat.extend_from_slice(p0);
-                concat.extend_from_slice(p1);
-                let search_start = p0.len().saturating_sub(63);
-                let search_end = (p0.len() + 63).min(concat.len());
-                if let Some(rel) = find_subslice(&concat[search_start..search_end], &tx.signature) {
-                    let abs_off = search_start + rel;
-                    if abs_off < p0.len() && abs_off + 64 > p0.len() {
-                        tx_shred_leaves_json = Some(json!([
-                            build_tx_leaf_json(s0, abs_off)?,
-                            build_tx_leaf_json(s1, abs_off)?,
-                        ]));
-                        break;
-                    }
-                }
-            }
-        }
-    }
 
     let mut unverified = serde_json::Map::new();
     unverified.insert("parentSlot".to_string(), json!(record.parent_slot));
@@ -1997,7 +1932,7 @@ fn build_tier1_block_proof_json(
     note_epoch(&mut unverified, epoch_bls, record.slot);
 
     let mut obj = serde_json::Map::new();
-    obj.insert("proofVersion".to_string(), json!(PROOF_VERSION_V2));
+    obj.insert("proofVersion".to_string(), json!(PROOF_VERSION_V3));
     obj.insert("tier".to_string(), json!(PROOF_TIER_L1));
     obj.insert("kind".to_string(), json!(kind));
     obj.insert("slot".to_string(), json!(record.slot));
@@ -2021,13 +1956,35 @@ fn build_tier1_block_proof_json(
         json!(branch_steps_to_json(&branch_steps)),
     );
     obj.insert("shredLeaf".to_string(), shred_leaf);
+    // It says that no set comes behind this one.
+    obj.insert("lastShred".to_string(), json!(BASE64.encode(&last_set[SET_SIZE - 1])));
 
     if let Some(tx) = tx_meta {
+        let (transaction, first, last) = find_transaction(&sets[..fec_index], &tx.signature)?;
+        // The shred before the first one ends the batch before. The first batch of a block has none.
+        let shown = first.saturating_sub(1)..=last;
+        let mut entry_shreds = Vec::new();
+        let mut entry_sets = Vec::new();
+        for index in shown.start() / SET_SIZE..=last / SET_SIZE {
+            let shreds = whole_set(&sets[index], &record.fec_sets[index], &record.leader, false)?;
+            let (branch, true, _) = resolve_fec_block_id_branch(record, parent_id_opt, index) else {
+                return None;
+            };
+            let branch: Vec<String> = branch.iter().map(|step| encode_hex(&step.sibling)).collect();
+            entry_sets.push(json!({ "fecIndex": index, "blockIdBranch": branch }));
+            for (place, shred) in shreds.iter().enumerate() {
+                if shown.contains(&(index * SET_SIZE + place)) {
+                    entry_shreds.push(BASE64.encode(shred));
+                }
+            }
+        }
         obj.insert(
             "txSignature".to_string(),
             json!(encode_signature(&tx.signature)),
         );
-        obj.insert("txShredLeaves".to_string(), tx_shred_leaves_json?);
+        obj.insert("transaction".to_string(), json!(BASE64.encode(&transaction)));
+        obj.insert("entryShreds".to_string(), json!(entry_shreds));
+        obj.insert("entrySets".to_string(), json!(entry_sets));
         unverified.insert("txIndex".to_string(), json!(tx.tx_index));
         unverified.insert(
             "txHash".to_string(),
@@ -2624,8 +2581,8 @@ pub(crate) mod tests {
         };
         db.put_block_proof(&parent_proof).unwrap();
 
-        let (proof_1000, shreds) =
-            real_block(&leader_seed, 1000, &parent_proof, &[0x5a; 64], &[0x5b; 64]);
+        let [one, two] = two_transactions();
+        let (proof_1000, shreds) = real_block(&leader_seed, 1000, &parent_proof, &one, &two);
         let block_id = proof_1000.block_id;
         db.put_block_proof(&proof_1000).unwrap();
         assert!(prove_block(&db, 1000, "block", None, None).is_err());
@@ -2634,10 +2591,10 @@ pub(crate) mod tests {
         db.put_block_shred_leaves(1000, &encode_block_shred_leaves_payload(&shreds))
             .unwrap();
         let tier1 = prove_block(&db, 1000, "block", None, None).unwrap();
-        assert_eq!(tier1["proofVersion"], PROOF_VERSION_V2);
+        assert_eq!(tier1["proofVersion"], PROOF_VERSION_V3);
         assert_eq!(tier1["tier"], PROOF_TIER_L1);
         assert_eq!(tier1["slot"], 1000u64);
-        assert_eq!(tier1["fecIndex"], 2);
+        assert_eq!(tier1["fecIndex"], 5);
         assert_eq!(tier1["unverified"]["fecSealVerified"], true);
         assert_eq!(tier1["unverified"]["blockIdBranchVerified"], true);
         assert_eq!(tier1["unverified"]["blockIdTreeMode"], "shred_merkle_20_parent_tied");
@@ -2678,6 +2635,7 @@ pub(crate) mod tests {
         assert_eq!(tier2["receipt"]["attestationPubkey"], signer.pubkey_base58());
         assert!(tier2["receipt"].get("verified").is_none());
         assert_eq!(tier2["l1BlockAnchor"]["tier"], PROOF_TIER_L1);
+        assert_eq!(tier2["l1BlockAnchor"]["proofVersion"], PROOF_VERSION_V3);
         assert_eq!(tier2["l1BlockAnchor"]["slot"], 1000u64);
         assert_eq!(tier2["l1BlockAnchor"]["unverified"]["fecSealVerified"], true);
     }
@@ -2805,54 +2763,95 @@ pub(crate) mod tests {
         }
     }
 
-    fn make_real_chained_data_shred(
-        slot: u64,
-        shred_index: u32,
-        flags: u8,
-        data_payload: &[u8],
-        chained_root: &[u8; 32],
-    ) -> Vec<u8> {
+    /// A data shred of a set whose tree is not there yet.
+    fn data_shred(slot: u64, shred_index: u32, ends: u8, data: &[u8], chained_root: &[u8; 32]) -> Vec<u8> {
         let mut raw = vec![0u8; SHRED_SIZE];
-        let place = shred_index % SHRED_SET_SIZE;
-        let fec_set_index = shred_index - place;
         raw[64] = 0x96; // Chained Merkle data shred (6 proof steps, proof_off = 1083)
         raw[65..73].copy_from_slice(&slot.to_le_bytes());
         raw[73..77].copy_from_slice(&shred_index.to_le_bytes());
         raw[77..79].copy_from_slice(&1u16.to_le_bytes());
-        raw[79..83].copy_from_slice(&fec_set_index.to_le_bytes());
+        raw[79..83].copy_from_slice(&(shred_index - shred_index % SHRED_SET_SIZE).to_le_bytes());
         raw[83..85].copy_from_slice(&1u16.to_le_bytes());
-        raw[85] = flags;
-        let end = (SHRED_DATA_HEADER_LEN + data_payload.len()) as u16;
-        raw[86..88].copy_from_slice(&end.to_le_bytes());
-        raw[SHRED_DATA_HEADER_LEN..end as usize].copy_from_slice(data_payload);
+        // The low bits count the ticks of the leader. All shreds of a set have the same.
+        raw[85] = ends | 0x2a;
+        let end = SHRED_DATA_HEADER_LEN + data.len();
+        raw[86..88].copy_from_slice(&(end as u16).to_le_bytes());
+        raw[SHRED_DATA_HEADER_LEN..end].copy_from_slice(data);
         raw[1083 - 32..1083].copy_from_slice(chained_root);
         raw
     }
 
-    fn build_fec_set_tree(shreds: &mut [Vec<u8>], leader_seed: &[u8; 32]) -> ([u8; 32], [u8; 64], Vec<Vec<BlockIdBranchStep>>) {
-        assert_eq!(shreds.len(), 32);
-        let mut leaves = Vec::with_capacity(64);
-        for s in shreds.iter() {
-            leaves.push(shred_leaf_hash(&s[64..1083]));
-        }
-        for c in 0u8..32 {
-            leaves.push(sha256(&[b'C', c]));
-        }
+    /// Seals 32 data shreds as a leader does: `(root, seal)`, with the way to the root behind every shred.
+    fn seal_set(shreds: &mut [Vec<u8>], leader_seed: &[u8; 32]) -> FecSetProof {
+        assert_eq!(shreds.len(), SET_SIZE);
+        let mut leaves: Vec<[u8; 32]> = shreds.iter().map(|s| shred_leaf_hash(&s[64..1083])).collect();
+        leaves.extend((0u8..32).map(|coding| sha256(&[b'C', coding])));
         let fec_root = compute_shred_merkle_root(&leaves);
         let fec_seal = ed25519_sign(leader_seed, &fec_root);
-        let mut branches = Vec::with_capacity(32);
-        for (i, s) in shreds.iter_mut().enumerate() {
-            let (br, root) = build_shred_merkle_branch(&leaves, i).unwrap();
-            assert_eq!(root, fec_root);
-            assert_eq!(br.len(), 6);
-            s[0..64].copy_from_slice(&fec_seal);
-            for (step, st) in br.iter().enumerate() {
-                let at = 1083 + step * MERKLE_STEP_BYTES;
-                s[at..at + MERKLE_STEP_BYTES].copy_from_slice(&st.sibling);
+        for (i, shred) in shreds.iter_mut().enumerate() {
+            let (branch, _) = build_shred_merkle_branch(&leaves, i).unwrap();
+            shred[..64].copy_from_slice(&fec_seal);
+            for (step, st) in branch.iter().enumerate() {
+                shred[1083 + step * 20..][..20].copy_from_slice(&st.sibling);
             }
-            branches.push(br);
         }
-        (fec_root, fec_seal, branches)
+        FecSetProof { fec_root, fec_seal }
+    }
+
+    /// The way to the root that a whole shred carries behind it.
+    fn way_to_root(shred: &[u8]) -> Vec<BlockIdBranchStep> {
+        let meta = parse_solana_data_shred_meta(shred).unwrap();
+        (0..SHRED_TREE_STEPS)
+            .map(|step| BlockIdBranchStep {
+                sibling: shred[meta.proof_off + step * 20..][..20].try_into().unwrap(),
+                is_right: (meta.shred_index_in_set >> step) & 1 == 0,
+            })
+            .collect()
+    }
+
+    /// A transaction that the key of `seed` has really signed, for `program` and with `data`, in one of the three
+    /// forms that lie in blocks: `None` is the oldest one.
+    pub(crate) fn signed_transaction(
+        seed: &[u8; 32],
+        version: Option<u8>,
+        program: &[u8; 32],
+        data: &[u8],
+    ) -> Vec<u8> {
+        let payer = ed25519_public_key(seed);
+        let recent = sha256(b"recent-blockhash");
+        if version == Some(1) {
+            // One signer, one account that is only read, no settings. One instruction, two keys.
+            let mut wire = vec![crate::solana::TX_V1_PREFIX, 1, 0, 1, 0, 0, 0, 0];
+            wire.extend([&recent[..], &[1, 2], &payer, program, &[1, 1]].concat());
+            wire.extend((data.len() as u16).to_le_bytes());
+            wire.push(0);
+            wire.extend(data);
+            let signature = ed25519_sign(seed, &wire);
+            wire.extend(signature);
+            return wire;
+        }
+        let mut message = if version.is_some() { vec![0x80] } else { Vec::new() };
+        message.extend([&[1, 0, 1, 2][..], &payer, program, &recent, &[1, 1, 1, 0]].concat());
+        if data.len() < 0x80 {
+            message.push(data.len() as u8);
+        } else {
+            message.extend([data.len() as u8 | 0x80, (data.len() >> 7) as u8]);
+        }
+        message.extend(data);
+        if version.is_some() {
+            message.push(0);
+        }
+        [&[1][..], &ed25519_sign(seed, &message), &message].concat()
+    }
+
+    /// The first signature of a transaction, which is its id.
+    pub(crate) fn id_of(raw: &[u8]) -> [u8; 64] {
+        let at = if raw[0] == crate::solana::TX_V1_PREFIX { raw.len() - 64 } else { 1 };
+        raw[at..at + 64].try_into().unwrap()
+    }
+
+    fn a_vote(n: u8) -> Vec<u8> {
+        signed_transaction(&[n; 32], None, &crate::types::VOTE_PROGRAM_ID, &[n; 120])
     }
 
     /// The first block of a test: only its id counts, for the block after it.
@@ -2874,95 +2873,107 @@ pub(crate) mod tests {
         }
     }
 
-    /// A block of three FEC sets as the node sends it: its record and its shreds. The transaction signature
-    /// `single` is in one shred, `split` begins at the end of the first set and goes on in the second.
+    /// A block as leaders make them and as the node sends it, its record and its shreds. Its parts, each in FEC sets of
+    /// its own: the header (set 0), a batch of entries with `single` between two votes (1), a longer one with `split`,
+    /// which begins at the very end of its first set and goes on in the next (2 and 3), the footer (4) and the tick (5).
     pub(crate) fn real_block(
         leader_seed: &[u8; 32],
         slot: u64,
         parent: &StoredBlockProof,
-        single: &[u8; 64],
-        split: &[u8; 64],
+        single: &[u8],
+        split: &[u8],
     ) -> (StoredBlockProof, BlockShredLeavesRecord) {
         let last_blockhash = sha256(format!("last-tick-bh-{slot}").as_bytes());
-        let set = |first: u32, chained: &[u8; 32], payload: &dyn Fn(u32) -> (u8, Vec<u8>)| {
-            let mut shreds: Vec<Vec<u8>> = (0..32)
-                .map(|i| {
-                    let (flags, payload) = payload(i);
-                    make_real_chained_data_shred(slot, first + i, flags, &payload, chained)
-                })
-                .collect();
-            let (root, seal, branches) = build_fec_set_tree(&mut shreds, leader_seed);
-            (root, seal, branches, shreds)
+        // Entries of one hash each. What the hashes are is not looked at here.
+        let batch = |entries: &[&[&[u8]]]| {
+            let mut out = (entries.len() as u64).to_le_bytes().to_vec();
+            for (i, transactions) in entries.iter().enumerate() {
+                out.extend(1u64.to_le_bytes());
+                out.extend(sha256(&[i as u8]));
+                out.extend((transactions.len() as u64).to_le_bytes());
+                out.extend(transactions.concat());
+            }
+            out
         };
+        let marker = |kind: u8, inside: &[&[u8]]| {
+            let inside = [&[1][..], &inside.concat()].concat();
+            [&[0; 8][..], &[1, 0, kind], &(inside.len() as u16).to_le_bytes(), &inside].concat()
+        };
+        let votes: Vec<Vec<u8>> = (1..=9).map(a_vote).collect();
+        let first = batch(&[&[&votes[0]], &[single, &votes[1]]]);
+        let filler = signed_transaction(&[0x0f; 32], None, &[0x0c; 32], &[0xaa; 900]);
+        let before: Vec<&[u8]> = votes[2..8].iter().map(|v| &v[..]).chain([&filler[..]]).collect();
+        let second = batch(&[&before, &[split, &votes[8]]]);
+        let at = second.windows(split.len()).position(|w| w == split).unwrap();
+        // How much a shred carries of it: 32 of them end behind the first bytes of `split`.
+        let room = at / SET_SIZE + 1;
+        assert!(room * SET_SIZE < at + split.len() && second.len() <= 2 * room * SET_SIZE && room <= 963);
 
-        // Shred 31 ends with the first 28 bytes of `split`.
-        let fec0 = set(0, &parent.block_id, &|i| {
-            let mut payload = vec![0xAAu8; 200];
-            if i == 31 {
-                payload[172..200].copy_from_slice(&split[..28]);
+        let parts: [(Vec<u8>, usize); 5] = [
+            (marker(1, &[&parent.slot.to_le_bytes(), &parent.block_id]), 963),
+            (first, 100),
+            (second, room),
+            (marker(0, &[&sha256(b"bank"), &1_770_000_000_400_000_000u64.to_le_bytes(), &[0]]), 963),
+            ([&1u64.to_le_bytes()[..], &1u64.to_le_bytes(), &last_blockhash, &[0; 8]].concat(), 963),
+        ];
+        let mut fec_sets: Vec<FecSetProof> = Vec::new();
+        let mut wire: Vec<Vec<u8>> = Vec::new();
+        for (n, (part, room)) in parts.iter().enumerate() {
+            let mut pieces: Vec<&[u8]> = part.chunks(*room).collect();
+            pieces.resize(pieces.len().next_multiple_of(SET_SIZE), &[]);
+            let ends = if n == parts.len() - 1 { 0xc0 } else { 0x40 };
+            let last = wire.len() + pieces.len() - 1;
+            for set in pieces.chunks(SET_SIZE) {
+                let chained = fec_sets.last().map_or(parent.block_id, |set| set.fec_root);
+                let from = wire.len();
+                for (i, piece) in set.iter().enumerate() {
+                    let flags = if from + i == last { ends } else { 0 };
+                    wire.push(data_shred(slot, (from + i) as u32, flags, piece, &chained));
+                }
+                fec_sets.push(seal_set(&mut wire[from..], leader_seed));
             }
-            (0x00, payload)
-        });
-        // Shred 32 starts with the other 36 bytes of `split` and has the whole `single` at offset 80.
-        let fec1 = set(32, &fec0.0, &|i| {
-            let mut payload = vec![0xBBu8; 220];
-            if i == 0 {
-                payload[..36].copy_from_slice(&split[28..]);
-                payload[80..144].copy_from_slice(single);
-            }
-            (if i == 31 { 0x40 } else { 0x00 }, payload)
-        });
-        // Shred 64 is the tick, with `last_blockhash` at data offset 16 (raw shred offset 104).
-        let fec2 = set(64, &fec1.0, &|i| {
-            let mut payload = vec![0u8; 56];
-            if i == 0 {
-                payload[0..8].copy_from_slice(&1u64.to_le_bytes());
-                payload[8..16].copy_from_slice(&1u64.to_le_bytes());
-                payload[16..48].copy_from_slice(&last_blockhash);
-            }
-            (if i == 31 { 0xc0 } else { 0x00 }, payload)
-        });
+        }
+        assert_eq!(fec_sets.len(), 6);
 
+        // The node leaves out what carries nothing, and of the last set it sends only the tick.
+        let tick = 5 * SET_SIZE;
+        let data_shreds = wire[..tick].iter().enumerate().filter(|(_, shred)| shred[86..88] != [88, 0]);
+        let shreds = BlockShredLeavesRecord {
+            slot,
+            tick_fec_set_index: 5,
+            tick_shred_index_in_set: 0,
+            blockhash_offset: 40,
+            tick_shred_bytes: wire[tick][64..1083].to_vec(),
+            tick_branch: way_to_root(&wire[tick]),
+            data_shreds: data_shreds
+                .map(|(index, shred)| StoredDataShredLeaf {
+                    fec_set_index: (index / SET_SIZE) as u32,
+                    shred_index_in_set: (index % SET_SIZE) as u32,
+                    fec_root: fec_sets[index / SET_SIZE].fec_root,
+                    fec_seal: fec_sets[index / SET_SIZE].fec_seal,
+                    branch: way_to_root(shred),
+                    shred_bytes: shred[64..1083].to_vec(),
+                })
+                .collect(),
+        };
+        let roots: Vec<[u8; 32]> = fec_sets.iter().map(|set| set.fec_root).collect();
         let record = StoredBlockProof {
             slot,
             parent_slot: parent.slot,
             made_ms: 1_770_000_000_400,
-            sig_count: 2,
+            sig_count: 12,
             leader: ed25519_public_key(leader_seed),
-            block_id: compute_block_id_with_parent(
-                &[fec0.0, fec1.0, fec2.0],
-                parent.slot,
-                &parent.block_id,
-            ),
+            block_id: compute_block_id_with_parent(&roots, parent.slot, &parent.block_id),
             bank_hash: sha256(format!("bank-{slot}").as_bytes()),
             last_blockhash,
-            fec_sets: [&fec0, &fec1, &fec2]
-                .map(|set| FecSetProof {
-                    fec_root: set.0,
-                    fec_seal: set.1,
-                })
-                .to_vec(),
-        };
-        let leaf = |set: &([u8; 32], [u8; 64], Vec<Vec<BlockIdBranchStep>>, Vec<Vec<u8>>),
-                    fec_set_index: u32,
-                    index: usize| StoredDataShredLeaf {
-            fec_set_index,
-            shred_index_in_set: index as u32,
-            fec_root: set.0,
-            fec_seal: set.1,
-            branch: set.2[index].clone(),
-            shred_bytes: set.3[index].clone(),
-        };
-        let shreds = BlockShredLeavesRecord {
-            slot,
-            tick_fec_set_index: 64,
-            tick_shred_index_in_set: 0,
-            blockhash_offset: 104,
-            tick_shred_bytes: fec2.3[0].clone(),
-            tick_branch: fec2.2[0].clone(),
-            data_shreds: vec![leaf(&fec0, 0, 31), leaf(&fec1, 32, 0)],
+            fec_sets,
         };
         (record, shreds)
+    }
+
+    /// Two transactions for a [`real_block`].
+    pub(crate) fn two_transactions() -> [Vec<u8>; 2] {
+        [None, Some(0)].map(|version| signed_transaction(&[0x5a; 32], version, &[0x0c; 32], b"two"))
     }
 
     /// Stores a [`real_block`] after `parent` and gives its record.
@@ -2971,9 +2982,9 @@ pub(crate) mod tests {
         leader_seed: &[u8; 32],
         slot: u64,
         parent: &StoredBlockProof,
-        tx: &[u8; 64],
+        tx: &[u8],
     ) -> StoredBlockProof {
-        let (record, shreds) = real_block(leader_seed, slot, parent, tx, &[0x5b; 64]);
+        let (record, shreds) = real_block(leader_seed, slot, parent, tx, &two_transactions()[1]);
         db.put_block_proof(&record).unwrap();
         db.put_block_shred_leaves(slot, &encode_block_shred_leaves_payload(&shreds))
             .unwrap();
@@ -2988,14 +2999,15 @@ pub(crate) mod tests {
         assert_eq!(newest().unwrap_err().slot, None);
 
         let seed = [0x77u8; 32];
+        let [one, two] = two_transactions();
         let first = parent_block(&seed, 1_000);
         db.put_block_proof(&first).unwrap();
         assert!(newest().is_err(), "a record without shreds is no proof");
-        let good = put_real_block(&db, &seed, 1_001, &first, &[0x5a; 64]);
+        let good = put_real_block(&db, &seed, 1_001, &first, &one);
         assert_eq!(newest().unwrap(), 1_001);
 
         // The record of the next block comes before its shreds.
-        let (next, shreds) = real_block(&seed, 1_002, &good, &[0x5a; 64], &[0x5b; 64]);
+        let (next, shreds) = real_block(&seed, 1_002, &good, &one, &two);
         let shreds = encode_block_shred_leaves_payload(&shreds);
         db.put_block_proof(&next).unwrap();
         assert_eq!(newest().unwrap(), 1_001);
@@ -3008,14 +3020,14 @@ pub(crate) mod tests {
         // Shreds before the record, shreds that are cut off, those of another block, and a block whose parent is
         // not known: its id cannot be made of its shreds then.
         db.put_block_shred_leaves(1_003, &shreds).unwrap();
-        let wrong = put_real_block(&db, &seed, 1_004, &next, &[0x5a; 64]);
+        let wrong = put_real_block(&db, &seed, 1_004, &next, &one);
         db.put_block_shred_leaves(1_004, &shreds[..shreds.len() - 1]).unwrap();
-        put_real_block(&db, &seed, 1_005, &wrong, &[0x5a; 64]);
+        put_real_block(&db, &seed, 1_005, &wrong, &one);
         db.put_block_shred_leaves(1_005, &shreds).unwrap();
-        put_real_block(&db, &seed, 1_007, &parent_block(&seed, 1_006), &[0x5a; 64]);
+        put_real_block(&db, &seed, 1_007, &parent_block(&seed, 1_006), &one);
         // Sealed by somebody else than the leader, and a blockhash that is not the one in the shreds.
         for (slot, is_stolen) in [(1_008, true), (1_009, false)] {
-            let (mut record, shreds) = real_block(&seed, slot, &next, &[0x5a; 64], &[0x5b; 64]);
+            let (mut record, shreds) = real_block(&seed, slot, &next, &one, &two);
             if is_stolen {
                 record.leader = ed25519_public_key(&[0x78; 32]);
             } else {
@@ -3037,40 +3049,10 @@ pub(crate) mod tests {
         assert_eq!(retry(u64::MAX), Some(u64::MAX));
     }
 
-    #[test]
-    fn btap_block_shreds_attaches_tick_shred_and_single_plus_split_tx_leaves() {
-        let dir = tempdir().unwrap();
-        let db = StateDb::open(dir.path(), 32).unwrap();
-        let slot = 400_000_001u64;
-        let parent = parent_block(&[0x77; 32], slot - 1);
-        db.put_block_proof(&parent).unwrap();
-
-        let single_tx_sig: [u8; 64] = std::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
-        let split_tx_sig: [u8; 64] = std::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(19));
-        let (record, btap_rec) =
-            real_block(&[0x77; 32], slot, &parent, &single_tx_sig, &split_tx_sig);
-        let fec2_root = record.fec_sets[2].fec_root;
-        let encoded = encode_block_shred_leaves_payload(&btap_rec);
-        let decoded = parse_block_shred_leaves_payload(&encoded).unwrap();
-        assert_eq!(decoded, btap_rec);
-
-        // 1. Block proof attaches real `shredLeaf` on FEC set 2
-        let prove = |tx: Option<&StoredTx>, shreds: &[u8]| {
-            let kind = if tx.is_some() { "tx" } else { "block" };
-            build_tier1_block_proof_json(&db, &record, shreds, kind, None, tx)
-        };
-        let blk_json = prove(None, &encoded).unwrap();
-        assert_eq!(blk_json["proofVersion"], PROOF_VERSION_V2);
-        assert_eq!(blk_json["fecIndex"], 2u64);
-        assert_eq!(blk_json["shredLeaf"]["slot"], slot);
-        assert_eq!(blk_json["shredLeaf"]["blockhashOffset"], 104u64);
-        assert_eq!(blk_json["shredLeaf"]["fecRoot"], encode_pubkey(&fec2_root));
-        assert!(blk_json.get("bankHash").is_none(), "unsigned bankHash must be isolated in unverified");
-        assert!(blk_json["unverified"].get("bankHash").is_some());
-
-        // 2. Single-shred tx proof
-        let single_tx = StoredTx {
-            signature: single_tx_sig,
+    /// The state's record of a transaction, as far as a proof asks for it.
+    fn stored(signature: [u8; 64], slot: u64) -> StoredTx {
+        StoredTx {
+            signature,
             slot,
             tx_index: 1,
             block_time: 1_770_000_000,
@@ -3080,86 +3062,186 @@ pub(crate) mod tests {
             signers: vec![],
             writable: vec![],
             programs: vec![],
-            raw: vec![1, 2, 3],
-        };
-        let single_json = prove(Some(&single_tx), &encoded).unwrap();
-        let single_leaves = single_json["txShredLeaves"].as_array().unwrap();
-        assert_eq!(single_leaves.len(), 1);
-        assert_eq!(single_leaves[0]["signatureOffsetInConcat"], 80u64);
-        assert_eq!(single_leaves[0]["fecIndex"], 1u64);
-        assert!(single_json.get("txIndex").is_none());
-        assert_eq!(single_json["unverified"]["txIndex"], 1u64);
-
-        // 3. Two-shred split tx proof spanning FEC set 0 shred 31 -> FEC set 1 shred 0
-        let split_tx = StoredTx {
-            signature: split_tx_sig,
-            slot,
-            tx_index: 0,
-            block_time: 1_770_000_000,
-            fee: 5_000,
-            err: None,
-            exec_verified: true,
-            signers: vec![],
-            writable: vec![],
-            programs: vec![],
-            raw: vec![4, 5, 6],
-        };
-        let split_json = prove(Some(&split_tx), &encoded).unwrap();
-        let split_leaves = split_json["txShredLeaves"].as_array().unwrap();
-        assert_eq!(split_leaves.len(), 2);
-        assert_eq!(split_leaves[0]["fecIndex"], 0u64);
-        assert_eq!(split_leaves[0]["shredIndexInSet"], 31u64);
-        assert_eq!(split_leaves[1]["fecIndex"], 1u64);
-        assert_eq!(split_leaves[1]["shredIndexInSet"], 0u64);
-        assert_eq!(split_leaves[0]["signatureOffsetInConcat"], 172u64);
-        assert_eq!(split_leaves[1]["signatureOffsetInConcat"], 172u64);
-        // Verify concatenated clean payload contains exact `split_tx_sig` at offset 172
-        let raw0 = decode_hex(split_leaves[0]["shredBytesHex"].as_str().unwrap()).unwrap();
-        let raw1 = decode_hex(split_leaves[1]["shredBytesHex"].as_str().unwrap()).unwrap();
-        let m0 = parse_solana_data_shred_meta(&raw0).unwrap();
-        let m1 = parse_solana_data_shred_meta(&raw1).unwrap();
-        let mut concat = Vec::new();
-        concat.extend_from_slice(&raw0[SHRED_DATA_HEADER_LEN..m0.data_end]);
-        concat.extend_from_slice(&raw1[SHRED_DATA_HEADER_LEN..m1.data_end]);
-        assert_eq!(&concat[172..172 + 64], &split_tx_sig);
-
-        // 4. Exact Agent 8 (`node/block.blood`) leaf-slice format (`bytes[64..proof_off]`, 1019B, blockhash_offset=40)
-        let mut btap_agent8 = btap_rec.clone();
-        btap_agent8.tick_fec_set_index = 2;
-        btap_agent8.blockhash_offset = 40;
-        btap_agent8.data_shreds[1].fec_set_index = 1;
-        for shred in btap_agent8
-            .data_shreds
-            .iter_mut()
-            .map(|leaf| &mut leaf.shred_bytes)
-            .chain([&mut btap_agent8.tick_shred_bytes])
-        {
-            *shred = shred[SHRED_SEAL_LEN..1083].to_vec();
+            raw: vec![],
         }
-        let encoded_a8 = encode_block_shred_leaves_payload(&btap_agent8);
-        let split_a8 = prove(Some(&split_tx), &encoded_a8).unwrap();
-        assert_eq!(split_a8["shredLeaf"]["blockhashOffset"], 104u64);
-        assert_eq!(
-            decode_hex(split_a8["shredLeaf"]["shredBytesHex"].as_str().unwrap())
-                .unwrap()
-                .len(),
-            SHRED_SIZE
-        );
-        let a8_leaves = split_a8["txShredLeaves"].as_array().unwrap();
-        assert_eq!(a8_leaves.len(), 2);
-        assert_eq!(a8_leaves[0]["signatureOffsetInConcat"], 172u64);
-        let a8_raw0 = decode_hex(a8_leaves[0]["shredBytesHex"].as_str().unwrap()).unwrap();
-        let a8_raw1 = decode_hex(a8_leaves[1]["shredBytesHex"].as_str().unwrap()).unwrap();
-        assert_eq!(u64::from_le_bytes(a8_raw0[65..73].try_into().unwrap()), slot);
-        assert_eq!(u64::from_le_bytes(a8_raw1[65..73].try_into().unwrap()), slot);
+    }
 
-        // 5. A transaction whose shreds are not all here has no proof, the block still has one.
-        let mut half = btap_rec.clone();
-        half.data_shreds.pop();
-        let half = encode_block_shred_leaves_payload(&half);
-        assert!(prove(None, &half).is_some());
-        assert!(prove(Some(&split_tx), &half).is_none());
-        assert!(prove(Some(&single_tx), &half).is_none());
+    /// Follows the shreds of a proof as a verifier does and gives the entries that they carry.
+    fn entries_of(proof: &Value, record: &StoredBlockProof) -> Vec<u8> {
+        let shreds: Vec<Vec<u8>> = proof["entryShreds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|shred| BASE64.decode(shred.as_str().unwrap()).unwrap())
+            .collect();
+        let metas: Vec<_> = shreds.iter().map(|s| parse_solana_data_shred_meta(s).unwrap()).collect();
+        // The first one ends the batch before, and only the last one can end this one.
+        assert_eq!(metas[0].flags & 0xc0, 0x40);
+        assert!(metas[1..metas.len() - 1].iter().all(|meta| meta.flags & 0xc0 == 0));
+        assert!(metas.windows(2).all(|two| two[1].shred_index == two[0].shred_index + 1));
+        let mut sets: Vec<u64> = Vec::new();
+        for (shred, meta) in shreds.iter().zip(&metas) {
+            let set = meta.shred_index as usize / SET_SIZE;
+            let leaf = shred_leaf_hash(&shred[SHRED_SEAL_LEN..meta.proof_off]);
+            assert_eq!(verify_block_id_branch(&leaf, &way_to_root(shred)), record.fec_sets[set].fec_root);
+            assert_eq!(shred[..SHRED_SEAL_LEN], record.fec_sets[set].fec_seal);
+            sets.push(set as u64);
+        }
+        sets.dedup();
+        let named: Vec<u64> = proof["entrySets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|set| set["fecIndex"].as_u64().unwrap())
+            .collect();
+        assert_eq!(named, sets);
+        let pieces = shreds[1..].iter().zip(&metas[1..]);
+        pieces.flat_map(|(shred, meta)| shred[SHRED_DATA_HEADER_LEN..meta.data_end].to_vec()).collect()
+    }
+
+    #[test]
+    fn a_transaction_is_shown_from_the_start_of_its_entry_batch_on() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+        let slot = 400_000_001u64;
+        let parent = parent_block(&[0x77; 32], slot - 1);
+        db.put_block_proof(&parent).unwrap();
+
+        for version in [None, Some(0), Some(1)] {
+            // `single` carries the id of a payment that is not in the block. That proves nothing.
+            let elsewhere = signed_transaction(&[0x21; 32], version, &[0x0c; 32], b"never landed");
+            let single = signed_transaction(&[0x22; 32], version, &[0x0c; 32], &id_of(&elsewhere));
+            let split = signed_transaction(&[0x23; 32], version, &[0x0c; 32], &[0x55; 700]);
+            let (record, shreds) = real_block(&[0x77; 32], slot, &parent, &single, &split);
+            let encoded = encode_block_shred_leaves_payload(&shreds);
+            assert_eq!(parse_block_shred_leaves_payload(&encoded).unwrap(), shreds);
+            let prove = |id: Option<[u8; 64]>, shreds: &[u8]| {
+                let tx = id.map(|id| stored(id, slot));
+                let kind = if tx.is_some() { "tx" } else { "block" };
+                build_tier1_block_proof_json(&db, &record, shreds, kind, None, tx.as_ref())
+            };
+
+            // The block: the tick stands alone in the last set, and the last shred of that set ends the block.
+            let block = prove(None, &encoded).unwrap();
+            assert_eq!((&block["proofVersion"], &block["fecIndex"]), (&json!(3), &json!(5)));
+            assert_eq!(block["shredLeaf"]["blockhashOffset"], 104);
+            assert_eq!(block["shredLeaf"]["fecRoot"], encode_pubkey(&record.fec_sets[5].fec_root));
+            let tick = decode_hex(block["shredLeaf"]["shredBytesHex"].as_str().unwrap()).unwrap();
+            assert_eq!(tick[104..136], record.last_blockhash);
+            let last = BASE64.decode(block["lastShred"].as_str().unwrap()).unwrap();
+            for (shred, place, ends) in [(&tick, 0, 0), (&last, 31, 0xc0)] {
+                let meta = parse_solana_data_shred_meta(shred).unwrap();
+                assert_eq!((meta.shred_index, meta.flags & 0xc0), (160 + place, ends));
+                let leaf = shred_leaf_hash(&shred[SHRED_SEAL_LEN..meta.proof_off]);
+                let root = verify_block_id_branch(&leaf, &way_to_root(shred));
+                assert_eq!(root, record.fec_sets[5].fec_root);
+            }
+            assert!(block.get("bankHash").is_none(), "what nobody has signed stands in `unverified`");
+            assert!(block["unverified"].get("bankHash").is_some());
+
+            // The transactions: the entries before them are in the proof, and it stops behind their last byte.
+            for (raw, sets) in [(&single, 1..=1), (&split, 2..=3)] {
+                let proof = prove(Some(id_of(raw)), &encoded).unwrap();
+                assert_eq!(proof["txSignature"], encode_signature(&id_of(raw)));
+                assert_eq!(proof["transaction"], BASE64.encode(raw));
+                assert_eq!(proof["entrySets"].as_array().unwrap().len(), sets.count() + 1);
+                let entries = entries_of(&proof, &record);
+                assert_eq!(&entries[find_in_entries(&entries, &id_of(raw)).unwrap()], &raw[..]);
+                assert_eq!(entries[..8], 2u64.to_le_bytes(), "two entries, from the first on");
+                let shown = proof["entryShreds"].as_array().unwrap().len();
+                let meta_of = |n: usize| {
+                    let shred = BASE64.decode(proof["entryShreds"][n].as_str().unwrap()).unwrap();
+                    parse_solana_data_shred_meta(&shred).unwrap()
+                };
+                let last = meta_of(shown - 1);
+                let without_last = &entries[..entries.len() - (last.data_end - SHRED_DATA_HEADER_LEN)];
+                assert!(find_in_entries(without_last, &id_of(raw)).is_none());
+                assert!(proof.get("txIndex").is_none());
+                assert_eq!(proof["unverified"]["txIndex"], 1);
+            }
+            assert!(prove(Some(id_of(&elsewhere)), &encoded).is_none());
+
+            // Whatever does not lead to the root that the leader has sealed is not shown, and the block still is.
+            let changed = |change: &dyn Fn(&mut BlockShredLeavesRecord)| {
+                let mut shreds = shreds.clone();
+                change(&mut shreds);
+                encode_block_shred_leaves_payload(&shreds)
+            };
+            let of_set = |set: u32| move |leaf: &StoredDataShredLeaf| leaf.fec_set_index == set;
+            for (what, broken) in [
+                ("a shred is missing", changed(&|s| {
+                    s.data_shreds.remove(s.data_shreds.iter().position(of_set(2)).unwrap() + 3);
+                })),
+                ("the set is missing", changed(&|s| s.data_shreds.retain(|leaf| !of_set(3)(leaf)))),
+                ("a byte is another one", changed(&|s| {
+                    s.data_shreds.iter_mut().rfind(|leaf| of_set(3)(leaf)).unwrap().shred_bytes[30] ^= 1;
+                })),
+            ] {
+                assert!(prove(Some(id_of(&split)), &broken).is_none(), "{what}");
+                assert!(prove(Some(id_of(&single)), &broken).is_some(), "{what}");
+                assert!(prove(None, &broken).is_some(), "{what}");
+            }
+
+            // 32 bytes of a transaction are not the last blockhash, wherever they stand.
+            let memo = signed_transaction(&[0x24; 32], version, &[0x0c; 32], &[0x66; 64]);
+            let (mut record, mut shreds) = real_block(&[0x77; 32], slot, &parent, &memo, &split);
+            let holds = |leaf: &&StoredDataShredLeaf| leaf.shred_bytes.windows(32).any(|w| w == [0x66; 32]);
+            let shred = shreds.data_shreds.iter().find(holds).unwrap().clone();
+            let at = shred.shred_bytes.windows(32).position(|w| w == [0x66; 32]).unwrap();
+            record.last_blockhash = [0x66; 32];
+            shreds.tick_fec_set_index = 1;
+            shreds.tick_shred_index_in_set = shred.shred_index_in_set;
+            shreds.blockhash_offset = at as u32;
+            shreds.tick_shred_bytes = shred.shred_bytes;
+            shreds.tick_branch = shred.branch;
+            let forged = encode_block_shred_leaves_payload(&shreds);
+            assert!(build_tier1_block_proof_json(&db, &record, &forged, "block", None, None).is_none());
+        }
+    }
+
+    /// Slot 487,846,104 of mainnet, read from our own node: the sets come together again with exactly the root that
+    /// their leader has sealed, also with the shreds that the node does not send.
+    #[test]
+    fn the_sets_of_a_real_block_come_together_again() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../packages/verify/fixtures/mainnet-batch.json");
+        let kept: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let proof = &kept["proof"];
+        let bytes = |text: &Value| BASE64.decode(text.as_str().unwrap()).unwrap();
+        let key = |text: &Value| crate::types::decode_pubkey(text.as_str().unwrap()).unwrap();
+        let leader = key(&proof["leader"]);
+        let sealed = |shred: &[u8]| {
+            let meta = parse_solana_data_shred_meta(shred).unwrap();
+            let leaf = shred_leaf_hash(&shred[SHRED_SEAL_LEN..meta.proof_off]);
+            FecSetProof {
+                fec_root: verify_block_id_branch(&leaf, &way_to_root(shred)),
+                fec_seal: shred[..SHRED_SEAL_LEN].try_into().unwrap(),
+            }
+        };
+        // Puts a set together out of the shreds that carry something.
+        let again = |shreds: &[Vec<u8>], ends_block: bool| {
+            let ways: Vec<_> = shreds.iter().map(|shred| way_to_root(shred)).collect();
+            let mut known: KnownSet = [None; SET_SIZE];
+            for (shred, way) in shreds.iter().zip(&ways) {
+                let shred = KnownShred::read(shred, way, 487_846_104).unwrap();
+                if !shred.data().is_empty() {
+                    known[shred.meta.shred_index_in_set as usize] = Some(shred);
+                }
+            }
+            let found = find_transaction(&[known], &id_of(&bytes(&kept["transactions"][27])));
+            (whole_set(&known, &sealed(&shreds[0]), &leader, ends_block), found)
+        };
+
+        let shreds: Vec<Vec<u8>> = proof["entryShreds"].as_array().unwrap()[1..].iter().map(bytes).collect();
+        let (whole, found) = again(&shreds, false);
+        assert_eq!(whole.unwrap(), shreds);
+        assert_eq!(found.unwrap(), (bytes(&proof["transaction"]), 0, 30));
+        assert!(again(&shreds, true).0.is_none(), "this set does not end the block");
+
+        let tick = decode_hex(proof["shredLeaf"]["shredBytesHex"].as_str().unwrap()).unwrap();
+        assert_eq!(sealed(&tick).fec_root, key(&proof["fecRoot"]));
+        let last_set = again(&[tick.clone()], true).0.unwrap();
+        assert_eq!((&last_set[0], &last_set[31]), (&tick, &bytes(&proof["lastShred"])));
+        assert!(again(&[tick], false).0.is_none(), "this one does");
     }
 
     #[test]

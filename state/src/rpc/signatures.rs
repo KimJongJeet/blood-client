@@ -12,9 +12,11 @@
 //! every transaction that is in a block, without `err` where that is unknown.
 //!
 //! A list leaves out the newest blocks, whose results are still on their way. Else there would be none for an
-//! address that is in every block. And it ends above a transaction whose result nobody will tell any more. Who
-//! then asks for what comes next is refused, so whoever reads on until a page is empty does not take that for
-//! the first transaction of the address. With `until` a list has to be complete, so there it is refused at once.
+//! address that is in every block. It also leaves out a transaction whose result nobody will tell any more, for
+//! without `err` it would look like one that went well. The list goes on with the ones before it, and beside the
+//! result, in `blood`, stands which ones are missing. With `until` a list has to be complete, because whoever asks
+//! for all since the last time never asks for the same slots again. So there it is refused, and so is a first page
+//! that would be empty: that one says that the address was never used.
 
 use super::refusal::{Refusal, ERR_MIN_CONTEXT_SLOT};
 use super::transactions::memos;
@@ -25,10 +27,14 @@ use super::{
 use crate::db::StateDb;
 use crate::types::{decode_pubkey, decode_signature, StoredTx};
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 const MAX_STATUSES: usize = 256;
 const MAX_LISTED: usize = 1_000;
+
+/// So many rows are read for one list. An address that is in more transactions with an unknown result than that, one
+/// after the other, is in nearly all of them.
+const MOST_READ: usize = 64_000;
 
 /// Solana counts the blocks on top of a transaction no further than that.
 const MAX_CONFIRMATIONS: usize = 31;
@@ -54,20 +60,39 @@ fn include_unverified(params: &Value) -> Result<bool, Refusal> {
 
 /// The transactions of a call whose result is not known, and is not expected any more.
 #[derive(Default)]
-struct Open(Vec<Value>);
+struct Open {
+    /// The first of them by name.
+    named: Vec<Value>,
+    count: usize,
+}
 
 impl Open {
     fn add(&mut self, signature: &[u8; 64], slot: u64) {
-        self.0.push(json!({ "signature": encode_signature(signature), "slot": slot }));
+        self.count += 1;
+        if self.named.len() < MAX_LISTED {
+            self.named.push(json!({ "signature": encode_signature(signature), "slot": slot }));
+        }
     }
 
-    fn refuse_unless(self, fine: bool) -> Result<(), Refusal> {
-        if self.0.is_empty() || fine {
-            return Ok(());
+    /// Which ones they are, and how many if that is more than there are names.
+    fn note(self) -> Map<String, Value> {
+        let mut note = Map::new();
+        if self.count > self.named.len() {
+            note.insert("unverifiedCount".to_string(), json!(self.count));
         }
-        let message = "The transaction is in a block, but it is not known yet how it ended";
-        let which = json!({ "unverifiedSignatures": self.0 });
-        Err(Refusal::new(ERR_MIN_CONTEXT_SLOT, message).with(which))
+        if self.count > 0 {
+            note.insert("unverifiedSignatures".to_string(), Value::Array(self.named));
+        }
+        note
+    }
+
+    fn refuse_unless(self, fine: bool) -> Result<Map<String, Value>, Refusal> {
+        if self.count == 0 || fine {
+            return Ok(self.note());
+        }
+        let message = "The transaction is in a block, but it is not known yet how it ended. \
+            With includeUnverified it is shown without that";
+        Err(Refusal::new(ERR_MIN_CONTEXT_SLOT, message).with(Value::Object(self.note())))
     }
 }
 
@@ -200,7 +225,7 @@ impl RpcEngine {
             Err(refusal) => return refusal.outcome(id),
         };
         let finalized = self.chain_slot(CommitmentLevel::Finalized).await;
-        self.answer_from_db(id, move |db| {
+        self.answer_from_db_with_note(id, move |db| {
             // An empty list would say that there is nothing older.
             if let Some(before) = &call.before {
                 if db.get_tx(before)?.is_none() {
@@ -211,19 +236,27 @@ impl RpcEngine {
                 at.slot = at.slot.min(db.settled_slot()?);
                 at.check()?;
             }
-            let listed = db.signatures_for_address_up_to(
-                at.slot,
-                &call.address,
-                call.limit,
-                call.before.as_ref(),
-                call.until.as_ref(),
-            )?;
+            // A page that is not full would say that it is the last one. So what is left out makes room for more.
+            let mut wanted = call.limit;
+            let rows = loop {
+                let (before, until) = (call.before.as_ref(), call.until.as_ref());
+                let rows = db.signatures_for_address_up_to(at.slot, &call.address, wanted, before, until)?;
+                let known = rows.iter().filter(|tx| tx.exec_verified || call.include).count();
+                if known >= call.limit || rows.len() < wanted || wanted >= MOST_READ {
+                    break rows;
+                }
+                wanted *= 2;
+            };
+            let is_through = rows.len() < wanted;
             let mut open = Open::default();
-            let mut list = Vec::with_capacity(listed.len());
-            for tx in listed {
+            let mut list = Vec::with_capacity(call.limit.min(rows.len()));
+            for tx in rows {
+                if list.len() == call.limit {
+                    break;
+                }
                 if !tx.exec_verified && !call.include {
                     open.add(&tx.signature, tx.slot);
-                    break;
+                    continue;
                 }
                 let memo = db.get_tx(&tx.signature)?.and_then(|tx| memos(&tx.raw));
                 let mut entry = json!({
@@ -241,8 +274,10 @@ impl RpcEngine {
                 }
                 list.push(entry);
             }
-            open.refuse_unless(!list.is_empty() && call.until.is_none())?;
-            Ok(Value::Array(list))
+            let is_whole_page = is_through || list.len() == call.limit;
+            let says_never_used = list.is_empty() && call.before.is_none();
+            let is_fine = is_whole_page && !says_never_used && call.until.is_none();
+            Ok((Value::Array(list), open.refuse_unless(is_fine)?))
         })
         .await
     }
@@ -521,6 +556,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_leaves_out_what_is_not_known_goes_on_below_it_and_says_so() {
+        let (engine, db, _dir) = build_engine(String::new());
+        let put_block = |slot: u64, results: &[bool]| -> Vec<StoredTx> {
+            let result = |known: &bool| known.then_some(Ok(()));
+            let txs = results.iter().zip(0..).map(|(known, index)| tx(slot, index, result(known), None));
+            let txs: Vec<_> = txs.collect();
+            put(&db, slot, slot - 1, &txs);
+            txs
+        };
+        let old = put_block(SLOT, &[true, true]);
+        let open = put_block(SLOT + 1, &[false, false, false]);
+        let mixed = put_block(SLOT + 2, &[true, false, true]);
+        put(&db, SLOT + 1_500, SLOT + 2, &[]);
+        let list = |config: Value| {
+            call(&engine, "getSignaturesForAddress", json!([encode_pubkey(&PAYER), config]))
+        };
+        let missing = |txs: &[&StoredTx]| -> Value {
+            let name = |tx: &&StoredTx| json!({ "signature": encode_signature(&tx.signature), "slot": tx.slot });
+            json!({ "unverifiedSignatures": txs.iter().map(name).collect::<Vec<_>>() })
+        };
+        let all = list(json!({})).await;
+        assert_eq!(listed(&all), names(&[&mixed[2], &mixed[0], &old[1], &old[0]]));
+        assert_eq!(all["blood"], missing(&[&mixed[1], &open[2], &open[1], &open[0]]));
+        // A page that is not full is the last one for many. So it is filled up with what comes after the gap, and
+        // names only what lies between its own rows.
+        let first = list(json!({ "limit": 2 })).await;
+        assert_eq!(listed(&first), names(&[&mixed[2], &mixed[0]]));
+        assert_eq!(first["blood"], missing(&[&mixed[1]]));
+        let next = list(json!({ "limit": 2, "before": names(&[&mixed[0]])[0] })).await;
+        assert_eq!(listed(&next), names(&[&old[1], &old[0]]));
+        assert_eq!(next["blood"], missing(&[&open[2], &open[1], &open[0]]));
+        let last = list(json!({ "limit": 2, "before": names(&[&old[0]])[0] })).await;
+        assert_eq!((listed(&last), last.get("blood")), (vec![], None));
+        // Nothing is missing from a list that shows them all.
+        let shown = list(json!({ "includeUnverified": true })).await;
+        assert_eq!((listed(&shown).len(), shown.get("blood")), (8, None));
+
+        // Whoever asks for all since the last time would never hear of them.
+        let since = list(json!({ "until": names(&[&old[1]])[0] })).await;
+        assert_eq!(since["error"]["code"], -32016);
+        assert_eq!(since["error"]["data"], missing(&[&mixed[1], &open[2], &open[1], &open[0]]));
+        let newer = list(json!({ "until": names(&[&mixed[1]])[0] })).await;
+        assert_eq!(listed(&newer), names(&[&mixed[2]]));
+        // The end of the list with nothing but them. An empty first page would say that nobody used the address.
+        let other = [0x42; 32];
+        let mut only = tx(SLOT + 1_501, 0, None, None);
+        only.signers = vec![other];
+        only.writable = vec![other];
+        put(&db, SLOT + 1_501, SLOT + 1_500, &[only.clone()]);
+        put(&db, SLOT + 3_001, SLOT + 1_501, &[]);
+        let never = call(&engine, "getSignaturesForAddress", json!([encode_pubkey(&other)])).await;
+        assert_eq!((&never["error"]["code"], &never["error"]["data"]), (&json!(-32016), &missing(&[&only])));
+    }
+
+    #[tokio::test]
     async fn a_list_ends_before_the_blocks_whose_results_are_on_their_way() {
         let (engine, db, _dir) = build_engine(String::new());
         let (known, open) = (tx(SLOT, 0, Some(Ok(())), None), tx(SLOT + 1, 0, None, None));
@@ -550,16 +640,13 @@ mod tests {
                 json!([{ "signature": encode_signature(&open.signature), "slot": SLOT + 1 }])
             );
         };
-        refuses(list(json!({})).await);
+        assert_eq!(listed(&list(json!({})).await), names(&[&known]));
         let older = list(json!({ "before": encode_signature(&open.signature) })).await;
         assert_eq!(listed(&older), names(&[&known]));
 
-        // The list goes down to it, and does not say that nothing comes after that.
         let new = tx(SLOT + 1_503, 0, Some(Ok(())), None);
         put(&db, SLOT + 1_503, SLOT + 1_502, &[new.clone()]);
-        assert_eq!(listed(&list(json!({})).await), names(&[&new]));
-        refuses(list(json!({ "before": encode_signature(&new.signature) })).await);
-        // Whoever asks for all since the last time would never hear of what is below it.
+        assert_eq!(listed(&list(json!({})).await), names(&[&new, &known]));
         refuses(list(json!({ "until": encode_signature(&known.signature) })).await);
         assert_eq!(listed(&list(json!({ "until": encode_signature(&open.signature) })).await), names(&[&new]));
         let all = list(json!({ "includeUnverified": true })).await;

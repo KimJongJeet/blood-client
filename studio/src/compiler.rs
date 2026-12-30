@@ -24,8 +24,6 @@ pub const PROCESS_LIMITS: &[&str] = &["--data=1073741824", "--cpu=20", "--fsize=
 pub const MAX_PARALLEL: usize = 3;
 pub const TURN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_CACHE_ENTRIES: usize = 256;
-pub const RENT_LAMPORTS_PER_BYTE_YEAR: u64 = 6_960;
-pub const ACCOUNT_STORAGE_OVERHEAD: u64 = 128;
 pub const SANDBOX_UNAVAILABLE_CODE: &str = "SANDBOX_UNAVAILABLE";
 pub const SANDBOX_UNAVAILABLE_MESSAGE: &str =
     "SANDBOX_UNAVAILABLE: bubblewrap (/usr/bin/bwrap) is required; refusing unsandboxed execution";
@@ -330,8 +328,6 @@ pub struct CompileResponse {
     pub elf_size_bytes: usize,
     pub text_size_bytes: u64,
     pub rodata_size_bytes: u64,
-    pub rent_exempt_lamports: u64,
-    pub rent_exempt_sol: f64,
     pub so_base64: String,
     pub diagnostics: Vec<DiagnosticItem>,
     pub error: Option<String>,
@@ -1369,8 +1365,6 @@ pub async fn compile_source(
             elf_size_bytes: 0,
             text_size_bytes: 0,
             rodata_size_bytes: 0,
-            rent_exempt_lamports: 0,
-            rent_exempt_sol: 0.0,
             so_base64: String::new(),
             diagnostics: check.diagnostics,
             error: Some("Blood 0.0.23 refused compilation at type/safety check.".into()),
@@ -1654,8 +1648,6 @@ pub async fn compile_source(
         .map(|s| s.size)
         .unwrap_or(0);
     let elf_size_bytes = so_bytes.len();
-    let rent_exempt_lamports = (ACCOUNT_STORAGE_OVERHEAD + elf_size_bytes as u64) * RENT_LAMPORTS_PER_BYTE_YEAR;
-    let rent_exempt_sol = (rent_exempt_lamports as f64) / 1_000_000_000.0;
     let so_base64 = base64::engine::general_purpose::STANDARD.encode(&so_bytes);
 
     let resp = CompileResponse {
@@ -1673,8 +1665,6 @@ pub async fn compile_source(
         elf_size_bytes,
         text_size_bytes,
         rodata_size_bytes,
-        rent_exempt_lamports,
-        rent_exempt_sol,
         so_base64,
         diagnostics: Vec::new(),
         error: None,

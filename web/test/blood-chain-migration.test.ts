@@ -3,13 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  calcSolanaRentExemption,
-  decodeMintSupplyBytes,
-  SOLANA_ACCOUNT_STORAGE_OVERHEAD,
-  SOLANA_LAMPORTS_PER_BYTE_YEAR,
-  SOLANA_RENT_EXEMPTION_THRESHOLD,
-} from "../src/lib/blood-chain-pure.ts";
+import { decodeMintSupplyBytes } from "../src/lib/blood-chain-pure.ts";
 import {
   parseStateBlockDetail,
   parseStateTxDetail,
@@ -269,30 +263,6 @@ function findDirectRpcCalls(source: string): string[] {
 
   return found;
 }
-
-// ---------------------------------------------------------------------------
-// 1. Pure Solana Rent-Exemption Math (`blood-chain-pure.ts`)
-// ---------------------------------------------------------------------------
-
-test("calcSolanaRentExemption matches exact mainnet lamport rent formula and clamps invalid lengths", () => {
-  assert.equal(SOLANA_ACCOUNT_STORAGE_OVERHEAD, 128);
-  assert.equal(SOLANA_LAMPORTS_PER_BYTE_YEAR, 3480);
-  assert.equal(SOLANA_RENT_EXEMPTION_THRESHOLD, 2);
-
-  // Exact locked mainnet values
-  assert.equal(calcSolanaRentExemption(0), 890_880);
-  assert.equal(calcSolanaRentExemption(82), 1_461_600);
-  assert.equal(calcSolanaRentExemption(165), 2_039_280);
-  assert.equal(calcSolanaRentExemption(216), 2_394_240);
-
-  // Negative, fractional, and non-finite inputs clamp cleanly
-  assert.equal(calcSolanaRentExemption(-5), 890_880);
-  assert.equal(calcSolanaRentExemption(-1_000), 890_880);
-  assert.equal(calcSolanaRentExemption(Number.NaN), 890_880);
-  assert.equal(calcSolanaRentExemption(Number.POSITIVE_INFINITY), 890_880);
-  assert.equal(calcSolanaRentExemption(Number.NEGATIVE_INFINITY), 890_880);
-  assert.equal(calcSolanaRentExemption(82.9), 1_461_600);
-});
 
 // ---------------------------------------------------------------------------
 // 2. Binary SPL Token & Token-2022 Mint Supply Decoder (`blood-chain-pure.ts`)

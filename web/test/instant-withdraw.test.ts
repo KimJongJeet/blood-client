@@ -35,7 +35,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
   return new Response(null, { status: 404 });
 }) as typeof fetch;
 
-const { costOfSending, LEAST_LEFT, withdrawSolFromInstant } = await import("../src/lib/carry.ts");
+const { costOfSending, withdrawSolFromInstant } = await import("../src/lib/carry.ts");
 const { encodeSecretKey, importEncryptedTradeWallet } = await import("../src/lib/trade-wallet.ts");
 await import("../src/lib/wallet.ts");
 
@@ -73,8 +73,7 @@ test("taking everything out of the Instant Wallet leaves nothing behind: the fee
   assert.ok(takes(handedIn[1]) < 40_100_000n);
 });
 
-test("what sending costs is reckoned as the chain does it, and an account keeps nothing or enough to stay", () => {
+test("what sending costs is reckoned as the chain does it", () => {
   assert.equal(costOfSending(100_000), 45_000n);
   assert.equal(costOfSending(1), 5_001n);
-  assert.equal(LEAST_LEFT, 890_880n);
 });

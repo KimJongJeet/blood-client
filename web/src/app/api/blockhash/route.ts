@@ -12,12 +12,14 @@ import { refuse } from "@/lib/rpc";
 export const dynamic = "force-dynamic";
 export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
-/** What the two accounts of a new pool have to hold to stay. Computed locally at 0 RPC. */
-function readRent() {
-  return {
-    pool: bloodGetMinRentExemption(216),
-    mint: bloodGetMinRentExemption(82),
-  };
+/** What the two accounts of a new pool have to hold to stay, or null if nobody can tell. Only who opens one needs it. */
+async function readRent() {
+  try {
+    const [pool, mint] = await Promise.all([bloodGetMinRentExemption(216), bloodGetMinRentExemption(82)]);
+    return { pool, mint };
+  } catch {
+    return null;
+  }
 }
 
 /** Once the program is there it stays. Until then it is looked for this often. */
@@ -53,9 +55,11 @@ async function programIsThere(): Promise<ProgramCheckResult> {
 }
 
 async function forPools() {
-  const rent = readRent();
   // Only a clear no closes the pools. If nobody can tell, the wallet still says whether the transaction would work.
-  const check = await programIsThere().catch((): ProgramCheckResult => ({ open: true, source: "blood-hybrid-cache", rpcCalls: 0 }));
+  const [rent, check] = await Promise.all([
+    readRent(),
+    programIsThere().catch((): ProgramCheckResult => ({ open: true, source: "blood-hybrid-cache", rpcCalls: 0 })),
+  ]);
   return { rent, open: check.open, source: check.source, rpcCalls: check.rpcCalls };
 }
 

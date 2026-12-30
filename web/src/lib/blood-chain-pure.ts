@@ -1,9 +1,5 @@
-// Pure Solana chain math and binary SPL / Token-2022 mint supply decoder.
+// Binary SPL / Token-2022 mint supply decoder.
 // Kept free of `server-only` and path aliases so Node `node --test` imports it directly.
-
-export const SOLANA_ACCOUNT_STORAGE_OVERHEAD = 128;
-export const SOLANA_LAMPORTS_PER_BYTE_YEAR = 3480;
-export const SOLANA_RENT_EXEMPTION_THRESHOLD = 2;
 
 const SPL_TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const SPL_TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
@@ -17,19 +13,6 @@ export const IMMUTABLE_WSOL_MINT_DATA_BASE64 =
 export interface DecodedMintSupply {
   amount: string;
   decimals: number;
-}
-
-/**
- * Computes the exact Solana rent-exemption minimum balance (in lamports) for an account of `dataLen` bytes.
- * Clamps non-finite or negative lengths to 0.
- */
-export function calcSolanaRentExemption(dataLen: number): number {
-  const safeLen = Number.isFinite(dataLen) && dataLen > 0 ? Math.floor(dataLen) : 0;
-  return (
-    (SOLANA_ACCOUNT_STORAGE_OVERHEAD + safeLen) *
-    SOLANA_LAMPORTS_PER_BYTE_YEAR *
-    SOLANA_RENT_EXEMPTION_THRESHOLD
-  );
 }
 
 /**

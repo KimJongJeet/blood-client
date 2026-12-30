@@ -1,5 +1,6 @@
 //! getProgramAccounts, its V2 with pages, and the other lists that are looked through entry by entry.
 
+use super::refusal::with_note;
 use super::*;
 use crate::db::lists::ListOf;
 use crate::db::{Amount, End, Most, Page, Picture, Place, Wanted, MOST_BYTES};
@@ -134,16 +135,6 @@ impl NoList {
             Self::Refused(code, msg) => err_outcome(id, code, msg, "blood-state"),
         }
     }
-}
-
-/// What stands beside the result, where only those who look for it see it.
-fn with_note(mut outcome: DispatchOutcome, note: Map<String, Value>) -> DispatchOutcome {
-    if let RpcResponsePayload::Json(Value::Object(answer)) = &mut outcome.payload {
-        if !note.is_empty() {
-            answer.insert("blood".to_string(), Value::Object(note));
-        }
-    }
-    outcome
 }
 
 fn note_of_empty(left_out: bool) -> Map<String, Value> {

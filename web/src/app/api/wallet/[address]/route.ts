@@ -1,4 +1,4 @@
-import { bloodGetBalance, bloodReadRunning } from "@/lib/blood-chain";
+import { bloodGetBalance, bloodGetMinRentExemption, bloodReadRunning } from "@/lib/blood-chain";
 import { type BloodSource, isValidAddress, mergeBloodSources, parseSvmTokens } from "@/lib/blood-rpc";
 import { readMarket, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
@@ -16,25 +16,27 @@ export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 const [MOST_LISTED, MOST_ASKED] = [1_000, 300];
 /** A list that takes longer, of a wallet with tens of thousands of them, is left out. The SOL does not wait for it. */
 const LIST_MS = 2_500;
-/** The pools only tell whether a token is a share of one of them. */
+/** The pools only tell whether a token is a share of one of them, and the rent only what may stay behind. */
 const POOLS_MS = 1_000;
 
 /**
  * What a wallet holds: its SOL in lamports, and its tokens, the most valuable first. All of it is right at a slot that is a
  * minute old at most, and what the engine has seen moving since is as it is right now. `complete` is false if there may be
- * more tokens than these.
+ * more tokens than these. The chain keeps an account that holds nothing at all or at least `least`, which is null if nobody
+ * can tell.
  */
 export async function GET(request: Request, { params }: RouteContext<"/api/wallet/[address]">) {
   if (isTooMuch(request, "wallet", 90)) return refuse("Too much at once. Wait a minute.", 429);
   const { address } = await params;
   if (!isValidAddress(address)) return refuse("This is no address.", 400);
   try {
-    const [balance, listed, heard, pools] = await Promise.all([
+    const [balance, listed, heard, pools, least] = await Promise.all([
       bloodGetBalance(address).catch(() => null),
       readState(`/state/tokens/${address}?limit=${MOST_LISTED}`, 1, LIST_MS),
       // Not even a second old: a coin that was bought just now is in no other list yet.
       readMarket(`/market/rpc/tokens/${address}`, 0),
       inTime(allPools(), POOLS_MS, []),
+      inTime(bloodGetMinRentExemption(0), POOLS_MS, null),
     ]);
     if (!balance || !Number.isSafeInteger(balance.value) || balance.value < 0) return refuse("The wallet cannot be read right now.", 502);
 
@@ -57,6 +59,7 @@ export async function GET(request: Request, { params }: RouteContext<"/api/walle
     return Response.json(
       {
         sol: String(balance.value),
+        least: least === null ? null : String(least),
         tokens: assembleHeldTokens(merged.holdings, pools, known),
         complete: list?.whole === true && held.every(({ decimals }) => decimals !== null),
         slot: balance.slot,

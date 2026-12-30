@@ -6987,7 +6987,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
     #[tokio::test]
     async fn v1_alpenglow_bankhash_proof_and_zk_endpoints_and_state_mirrors_work() {
         use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
-        use crate::proof::tests::{parent_block, put_real_block};
+        use crate::proof::tests::{id_of, parent_block, put_real_block, two_transactions};
         use crate::proof::{sha256, L1_BOUNDARY_NOTE};
         use crate::zk::{ACCOUNT_COMPRESSION_PROGRAM_ID, CANONICAL_V2_STATE_TREE_1};
 
@@ -7093,10 +7093,11 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
 
         // Seed CF_PROOFS, CF_BLOCKS/CF_TXS, CF_ACCOUNTS (alice + V2 state tree).
         let leader_seed = [0x55u8; 32];
-        let sig_bytes = [0x6Au8; 64];
+        let [raw_tx, _] = two_transactions();
+        let sig_bytes = id_of(&raw_tx);
         let parent = parent_block(&leader_seed, 900_000);
         db.put_block_proof(&parent).unwrap();
-        let mut record = put_real_block(&db, &leader_seed, 900_001, &parent, &sig_bytes);
+        let mut record = put_real_block(&db, &leader_seed, 900_001, &parent, &raw_tx);
         record.bank_hash = expected_bank_hash;
         db.put_block_proof(&record).unwrap();
 
@@ -7172,7 +7173,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
                 signers: vec![alice],
                 writable: vec![alice],
                 programs: vec![SYSTEM_PROGRAM_ID],
-                raw: vec![1, 2, 3],
+                raw: raw_tx,
             }],
         )
         .unwrap();
@@ -7265,7 +7266,8 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         assert_eq!(r_blk.headers().get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
         let j_blk: Value = r_blk.json().await.unwrap();
         assert_eq!(j_blk["tier"], PROOF_TIER_L1);
-        assert_eq!(j_blk["fecIndex"], 2);
+        assert_eq!(j_blk["proofVersion"], 3);
+        assert_eq!(j_blk["fecIndex"], 5);
         assert_eq!(j_blk["shredLeaf"]["slot"], 900_001);
         assert!(
             j_blk.get("attestationPubkey").is_none(),
@@ -7284,7 +7286,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let j_tx: Value = r_tx.json().await.unwrap();
         assert_eq!(j_tx["tier"], PROOF_TIER_L1);
         assert_eq!(j_tx["txSignature"], sig_b58);
-        assert_eq!(j_tx["txShredLeaves"].as_array().unwrap().len(), 1);
+        assert_eq!(j_tx["entrySets"].as_array().unwrap().len(), 2);
 
         // 6. /v1/proof/account/:pubkey
         let r_acc = client
@@ -7443,14 +7445,15 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
     async fn the_served_proofs_are_the_ones_that_the_verifier_checks() {
         use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
         use crate::proof::encode_block_shred_leaves_payload;
-        use crate::proof::tests::{parent_block, real_block};
+        use crate::proof::tests::{id_of, parent_block, real_block, signed_transaction};
 
         let (base, state, _dir) = spawn_test_server("").await;
         let db = &state.db;
         let slot = 487_000_001;
         let epoch = slot / 432_000;
-        let single: [u8; 64] = std::array::from_fn(|i| i as u8 * 3 + 1);
-        let split: [u8; 64] = std::array::from_fn(|i| i as u8 * 2 + 5);
+        // The newest form of a transaction goes over the end of an FEC set.
+        let single = signed_transaction(&[0x31; 32], None, &[0x0c; 32], b"a memo");
+        let split = signed_transaction(&[0x32; 32], Some(1), &[0x0c; 32], &[0x55; 700]);
         let seed = [0x77; 32];
         let parent = parent_block(&seed, slot - 1);
         let (record, shreds) = real_block(&seed, slot, &parent, &single, &split);
@@ -7477,8 +7480,8 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         state.schedule.set_active_bls_set(collect_epoch_bls_validators(epoch, &validators));
 
         let (alice, nobody) = ([0x19u8; 32], [0x1Au8; 32]);
-        let tx = |signature: [u8; 64], tx_index| StoredTx {
-            signature,
+        let tx = |raw: &[u8], tx_index| StoredTx {
+            signature: id_of(raw),
             slot,
             tx_index,
             block_time: 1_798_000_000,
@@ -7488,7 +7491,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             signers: vec![alice],
             writable: vec![alice],
             programs: vec![SYSTEM_PROGRAM_ID],
-            raw: vec![1, 2, 3],
+            raw: raw.to_vec(),
         };
         db.put_block_and_txs(
             &StoredBlock {
@@ -7497,9 +7500,9 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
                 parent_slot: slot - 1,
                 block_time: 1_798_000_000,
                 tx_count: 2,
-                signatures: vec![encode_signature(&split), encode_signature(&single)],
+                signatures: [&single, &split].map(|raw| encode_signature(&id_of(raw))).to_vec(),
             },
-            &[tx(split, 0), tx(single, 1)],
+            &[tx(&single, 0), tx(&split, 1)],
         )
         .unwrap();
         db.put_account(
@@ -7523,8 +7526,8 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         for (name, path) in [
             ("epoch", "epoch".to_string()),
             ("block", "block/latest".to_string()),
-            ("transaction", format!("tx/{}", encode_signature(&single))),
-            ("splitTransaction", format!("tx/{}", encode_signature(&split))),
+            ("transaction", format!("tx/{}", encode_signature(&id_of(&single)))),
+            ("splitTransaction", format!("tx/{}", encode_signature(&id_of(&split)))),
             ("account", format!("account/{}", encode_pubkey(&alice))),
             ("noAccount", format!("account/{}", encode_pubkey(&nobody))),
         ] {
@@ -7680,7 +7683,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
     async fn v1_proof_block_latest_and_prestate_trace_metadata() {
         use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
         use crate::proof::encode_block_shred_leaves_payload;
-        use crate::proof::tests::{parent_block, put_real_block, real_block};
+        use crate::proof::tests::{parent_block, put_real_block, real_block, two_transactions};
 
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
@@ -7714,9 +7717,9 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let leader_seed = [0x44u8; 32];
         let parent = parent_block(&leader_seed, 910_000);
         db.put_block_proof(&parent).unwrap();
-        let latest = put_real_block(&db, &leader_seed, 910_005, &parent, &[0x5a; 64]);
-        let (newer, newer_shreds) =
-            real_block(&leader_seed, 910_006, &latest, &[0x5a; 64], &[0x5b; 64]);
+        let [one, two] = two_transactions();
+        let latest = put_real_block(&db, &leader_seed, 910_005, &parent, &one);
+        let (newer, newer_shreds) = real_block(&leader_seed, 910_006, &latest, &one, &two);
         db.put_block_proof(&newer).unwrap();
 
         let state = Arc::new(AppState {

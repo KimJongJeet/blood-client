@@ -23,7 +23,6 @@ import { elsewhere } from "@/lib/block";
 import {
   costOfSending,
   depositSolToInstant,
-  LEAST_LEFT,
   type Stage,
   withdrawSolFromInstant,
   withdrawTokenFromInstant,
@@ -94,6 +93,8 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const [instantSnap, setInstantSnap] = useState<WalletSnapshot>(UNREAD);
   const [externalSnap, setExternalSnap] = useState<WalletSnapshot>(UNREAD);
   const [balanceError, setBalanceError] = useState(false);
+  /** The chain keeps an account that holds nothing at all or at least this much. Whatever would leave less in it fails. */
+  const [leastLeft, setLeastLeft] = useState(0n);
   const [refreshing, setRefreshing] = useState(false);
   const instantReqId = useRef(0);
   const externalReqId = useRef(0);
@@ -176,6 +177,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
       const data = await ask<WalletAnswer>(`/api/wallet/${target}`);
       if (instantReqId.current === req) {
         setInstantSnap((before) => afterAnswer(target, data, before));
+        if (data.least) setLeastLeft(BigInt(data.least));
         setBalanceError(false);
       }
     } catch {
@@ -314,13 +316,13 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const depositExceedsExternal = externalSol !== null && depositLamports > externalSol;
   const depositLeavesNoFee =
     externalSol !== null && !depositExceedsExternal && depositLamports > 0n && externalSol - depositLamports < sendingCost;
-  const depositTooSmall = instantSol === 0n && depositLamports > 0n && depositLamports < LEAST_LEFT;
+  const depositTooSmall = instantSol === 0n && depositLamports > 0n && depositLamports < leastLeft;
   const depositProblem = depositExceedsExternal
     ? `${externalName} does not hold that much.`
     : depositLeavesNoFee
       ? `Leave at least ${fromUnits(sendingCost, 9)} SOL in ${externalName} for the network fee.`
       : depositTooSmall
-        ? `A new wallet needs at least ${fromUnits(LEAST_LEFT, 9)} SOL.`
+        ? `A new wallet needs at least ${fromUnits(leastLeft, 9)} SOL.`
         : null;
   const canDeposit = Boolean(externalAddress) && depositLamports > 0n && depositProblem === null && !depositBusy;
 
@@ -361,8 +363,8 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
         ? "This wallet does not hold that much."
         : withdrawLeaves < 0n
           ? `Leave ${fromUnits(sendingCost, 9)} SOL for the network fee, or press Max.`
-          : withdrawLeaves > 0n && withdrawLeaves < LEAST_LEFT
-            ? `Leave at least ${fromUnits(LEAST_LEFT + sendingCost, 9)} SOL, or press Max to take out everything.`
+          : withdrawLeaves > 0n && withdrawLeaves < leastLeft
+            ? `Leave at least ${fromUnits(leastLeft + sendingCost, 9)} SOL, or press Max to take out everything.`
             : null;
   const canWithdrawSol =
     validDestination &&

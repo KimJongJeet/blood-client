@@ -737,6 +737,13 @@ impl StateDb {
         self.edit_chain(batch, |edit| edit.add(block.slot, row))
     }
 
+    /// How many transactions of a recorded block are stored. Votes are not, and what nobody could read is not either.
+    pub(super) fn stored_txs(&self, slot: u64) -> Result<u64> {
+        let raw = self.db.get_pinned_cf(&self.cf(CF_BLOCKS)?, slot.to_be_bytes())?;
+        let head = raw.as_deref().map(bincode::deserialize::<BlockHead<'_>>).transpose();
+        Ok(head.context("failed to decode a stored block")?.map_or(0, |head| head.signatures))
+    }
+
     /// Forgets every block before `first`. The block write lock is held.
     pub(super) fn cut_chain(&self, batch: &mut WriteBatch, first: u64) -> Result<()> {
         let left = self.read_chain(|chain| match chain.row(first)? {

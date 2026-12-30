@@ -6,6 +6,8 @@ import { type Held, nice, SOL_MINT, toNumber } from "./token";
 /** What `/api/wallet` answers. `complete` is false if there may be more tokens than these. */
 export interface WalletAnswer {
   sol: string;
+  /** The chain keeps an account that holds nothing at all or at least this much. Null if nobody can tell. */
+  least?: string | null;
   tokens: Held[];
   complete: boolean;
   /** The slot at which this is right. */

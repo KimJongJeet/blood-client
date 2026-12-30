@@ -40,7 +40,8 @@ export const MAX_TRACKED_BUNDLES = 1_000;
 export const MAX_BUNDLE_TXS = 5;
 export const MAX_BUNDLE_STATUS_IDS = 5;
 
-export const BLOOD_SOLANA_CORE_VERSION = "blood-client-0.0.23";
+/** The same as in state/src/rpc.rs. */
+export const BLOOD_SOLANA_CORE_VERSION = "2.2.0+blood-client-0.0.23";
 export const BLOOD_DIRECT_RPC_ENDPOINT =
   (typeof process !== "undefined" && process.env.NEXT_PUBLIC_RPC_URL?.trim()) ||
   "https://rpc.bloodclient.app";
@@ -61,8 +62,6 @@ export const TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 export const TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 const ATA_PROGRAM_KEY = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
-const SPL_TOKEN_ACCOUNT_RENT_LAMPORTS = 2_039_280;
-const SPL_TOKEN_ACCOUNT_SPACE = 165;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 export const RPC_ERR = {
@@ -1907,29 +1906,6 @@ export function deriveAssociatedTokenAddress(
   return ata.toBase58();
 }
 
-/** Encodes a standard 165-byte SPL Token Account binary layout as base64. */
-export function encodeSplTokenAccountBase64(
-  mint: string,
-  owner: string,
-  amountRaw: string,
-): string {
-  const buf = Buffer.alloc(SPL_TOKEN_ACCOUNT_SPACE, 0);
-  new PublicKey(mint).toBuffer().copy(buf, 0);
-  new PublicKey(owner).toBuffer().copy(buf, 32);
-  let amount = 0n;
-  try {
-    amount = BigInt(amountRaw);
-    if (amount < 0n) amount = 0n;
-    if (amount > 0xffff_ffff_ffff_ffffn) amount = 0xffff_ffff_ffff_ffffn;
-  } catch {
-    amount = 0n;
-  }
-  buf.writeBigUInt64LE(amount, 64);
-  // AccountState::Initialized = 1 at offset 108.
-  buf[108] = 1;
-  return buf.toString("base64");
-}
-
 /** Decodes a standard 82+ byte SPL Token or Token-2022 Mint account buffer. */
 export function decodeSplMintAccount(bytes: Uint8Array, tokenProgram: string): DecodedSplMint | null {
   if (bytes.length < 82) return null;
@@ -2001,74 +1977,6 @@ export function parseSvmTokens(raw: unknown, expectedOwner?: string): SvmTokensR
   }
 
   return { slot, owner, tokens };
-}
-
-export function formatTokenAccountsByOwner(
-  data: SvmTokensResponse,
-  filter: { mint?: string; programId?: string },
-  encoding: "base64" | "jsonParsed" = "base64",
-) {
-  const filtered = data.tokens.filter((token) => {
-    if (filter.mint && token.mint !== filter.mint) return false;
-    if (filter.programId && token.tokenProgram !== filter.programId) return false;
-    return true;
-  });
-
-  const value = filtered.map((token) => {
-    const pubkey =
-      token.pubkey ?? deriveAssociatedTokenAddress(data.owner, token.mint, token.tokenProgram);
-    if (encoding === "jsonParsed") {
-      return {
-        pubkey,
-        account: {
-          data: {
-            parsed: {
-              info: {
-                isNative: false,
-                mint: token.mint,
-                owner: data.owner,
-                state: "initialized",
-                tokenAmount: {
-                  amount: token.amountRaw,
-                  decimals: token.decimals,
-                  uiAmount: token.uiAmount,
-                  uiAmountString: String(token.uiAmount),
-                },
-              },
-              type: "account",
-            },
-            program: token.tokenProgram === TOKEN_2022_PROGRAM_ID ? "spl-token-2022" : "spl-token",
-            space: SPL_TOKEN_ACCOUNT_SPACE,
-          },
-          executable: false,
-          lamports: SPL_TOKEN_ACCOUNT_RENT_LAMPORTS,
-          owner: token.tokenProgram,
-          rentEpoch: 0,
-          space: SPL_TOKEN_ACCOUNT_SPACE,
-        },
-      };
-    }
-
-    return {
-      pubkey,
-      account: {
-        data: [encodeSplTokenAccountBase64(token.mint, data.owner, token.amountRaw), "base64"] as [
-          string,
-          "base64",
-        ],
-        executable: false,
-        lamports: SPL_TOKEN_ACCOUNT_RENT_LAMPORTS,
-        owner: token.tokenProgram,
-        rentEpoch: 0,
-        space: SPL_TOKEN_ACCOUNT_SPACE,
-      },
-    };
-  });
-
-  return {
-    context: { slot: data.slot },
-    value,
-  };
 }
 
 export function parseSvmAsset(raw: unknown, expectedMint?: string): SvmAssetResponse | null {
@@ -4247,7 +4155,7 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
       }
 
       // 13. getTokenAccountsByOwner: the whole list as Solana writes it, or a clear no, out of our RPC. The engine knows only
-      // the tokens that it has seen traded: that is what `bloodOnly` asks for.
+      // the tokens that it has seen traded, and nothing else of their accounts.
       case "getTokenAccountsByOwner": {
         const owner = arr[0];
         const filterRaw = arr[1];
@@ -4286,41 +4194,6 @@ export function createBloodRpcDispatcher(deps: BloodRpcDeps) {
         if (programFilter !== undefined && !isValidAddress(programFilter)) {
           return {
             response: makeRpcError(id, RPC_ERR.INVALID_PARAMS, "Invalid programId filter address"),
-            source: "blood-svm",
-            rpcCalls: 0,
-          };
-        }
-
-        const config = isPlainObject(arr[2]) ? arr[2] : {};
-        const bloodOnly = config.bloodOnly === true;
-        const encoding =
-          config.encoding === "jsonParsed"
-            ? "jsonParsed"
-            : config.encoding === undefined || config.encoding === "base64"
-              ? "base64"
-              : null;
-
-        const svmTokens =
-          bloodOnly && encoding !== null
-            ? parseSvmTokens(
-                await deps.readMarketJson(`/market/rpc/tokens/${owner}`, 2).catch(() => null),
-                owner,
-              )
-            : null;
-
-        if (svmTokens && encoding !== null) {
-          return {
-            response: makeRpcResult(
-              id,
-              formatTokenAccountsByOwner(
-                svmTokens,
-                {
-                  mint: mintFilter as string | undefined,
-                  programId: programFilter as string | undefined,
-                },
-                encoding,
-              ),
-            ),
             source: "blood-svm",
             rpcCalls: 0,
           };

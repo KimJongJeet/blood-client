@@ -169,6 +169,31 @@ test("a wallet shows its SOL and its tokens as they were at the last layer, with
   assert.deepEqual([status, body.sol, held(body), body.complete, body.slot], [200, "2500000000", [[BLOOD, "7000000"]], true, X]);
 });
 
+test("what may stay in a wallet and what a new pool has to hold is what the chain asks for right now", async () => {
+  const [perByte, asked]: [number, number[]] = [2_575, []];
+  const rent: Page = (body) => {
+    const [size] = JSON.parse(body) as [number];
+    asked.push(size);
+    return (128 + size) * perByte;
+  };
+  const chainAndMe = { "/state/accounts": state({ ...chain, ...me }) };
+  assert.equal((await wallet({ ...chainAndMe, "rpc getMinimumBalanceForRentExemption": rent })).body.least, "329600");
+  // Without an answer there is no number, but a wallet all the same.
+  const unsaid = await wallet(chainAndMe);
+  assert.deepEqual([unsaid.status, unsaid.body.sol, unsaid.body.least], [200, "2500000000", null]);
+
+  const hash = { "/blockhash": () => ({ blockhash: BLOOD, slot: T }), "rpc getLatestBlockhash": () => ({ context: { slot: T }, value: { blockhash: BLOOD, lastValidBlockHeight: T } }) };
+  asked.length = 0;
+  const pages = site({ ...hash, "rpc getMinimumBalanceForRentExemption": rent });
+  assert.deepEqual((await pages.get("blockhash", {}, "?pools")).body.rent, { pool: 885_800, mint: 540_750 });
+  // It is asked for once in a while, not for everybody.
+  assert.deepEqual((await pages.get("blockhash", {}, "?pools")).body.rent, { pool: 885_800, mint: 540_750 });
+  assert.deepEqual(asked, [216, 82]);
+  // Who trades needs no rent: without it there is still a blockhash.
+  const { status, body } = await site(hash).get("blockhash", {}, "?pools");
+  assert.deepEqual([status, body.rent, typeof body.blockhash], [200, null, "string"]);
+});
+
 test("after a swap a wallet shows what the engine has seen, long before the next layer", async () => {
   const now = engine({ ...me, [mine]: { owner: newer.toBase58(), data: slip(coin, ME, 9_000_000n) } });
   // More of a coin that it had, and one that it never had before.

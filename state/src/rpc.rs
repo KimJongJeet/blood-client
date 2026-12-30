@@ -79,7 +79,9 @@ pub(crate) mod exact;
 use self::exact::{parse_min_context_slot, ExactAccounts, NotExact, ReadAt};
 
 const RPC_API_VERSION: &str = "2.2.0";
-const BLOOD_SOLANA_CORE_VERSION: &str = "blood-client-0.0.23";
+/// The version of the RPC that is spoken here, and behind the plus who speaks it. Clients written in Rust read it
+/// as semantic versioning and stop at anything else.
+const BLOOD_SOLANA_CORE_VERSION: &str = "2.2.0+blood-client-0.0.23";
 const RPC_PUBLIC_ENDPOINT: &str = "https://rpc.bloodclient.app";
 const WS_PUBLIC_ENDPOINT: &str = "wss://rpc.bloodclient.app";
 
@@ -107,7 +109,9 @@ const NODE_HTTP_TIMEOUT: Duration = Duration::from_millis(2_500);
 const NODE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
 const FINALIZED_SLOT_LAG: u64 = 32;
 const DEFAULT_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
-const STAKE_MINIMUM_DELEGATION_LAMPORTS: u64 = 1_000_000_000;
+/// The least that can be delegated is one lamport, and one SOL as soon as this feature is active.
+const STAKE_RAISE_MINIMUM_DELEGATION_TO_1_SOL: [u8; 32] =
+    decode_base58_32("9onWzzvCzNC2jfhxxeqRgs5q7nFAAKpCUvkj6T6GJK9i");
 const STAKE_PROGRAM_ID: [u8; 32] =
     decode_base58_32("Stake11111111111111111111111111111111111111");
 const FEATURE_PROGRAM_ID: [u8; 32] =
@@ -485,7 +489,6 @@ struct HotTemplates {
     version: HotTemplate,
     genesis_hash: HotTemplate,
     tip_accounts: HotTemplate,
-    latest_blockhash: Option<HotTemplate>,
     priority_fee_estimate: Option<HotTemplate>,
     priority_fees_full: Option<HotTemplate>,
     fee_oracle_slot: u64,
@@ -493,8 +496,8 @@ struct HotTemplates {
     live: Option<HotTemplate>,
     overview: Option<HotTemplate>,
     last_live_slot: u64,
-    last_blockhash: Option<String>,
-    last_valid_block_height: u64,
+    /// What the node has named last, for the time in which no block is recorded.
+    node_blockhash: Option<RecentBlockhash>,
     last_leader_region: Option<String>,
     last_fee_tiers: Option<[u64; 7]>,
     last_fee_samples: u64,
@@ -517,7 +520,6 @@ impl HotTemplates {
             version: HotTemplate::static_bytes(&version_bytes, "blood-node"),
             genesis_hash: HotTemplate::static_bytes(&genesis_bytes, "blood-state"),
             tip_accounts: HotTemplate::static_bytes(&tips_bytes, "blood-jito"),
-            latest_blockhash: None,
             priority_fee_estimate: None,
             priority_fees_full: None,
             fee_oracle_slot: 0,
@@ -525,8 +527,7 @@ impl HotTemplates {
             live: None,
             overview: None,
             last_live_slot: 0,
-            last_blockhash: None,
-            last_valid_block_height: 0,
+            node_blockhash: None,
             last_leader_region: None,
             last_fee_tiers: None,
             last_fee_samples: 0,
@@ -732,6 +733,11 @@ fn parse_leader_region_hint(live: &Value) -> Option<String> {
     None
 }
 
+/// The blockhash for a new transaction, as far as it is known without asking anybody.
+fn known_blockhash(db: &StateDb, tpl: &HotTemplates) -> Option<RecentBlockhash> {
+    RecentBlockhash::newest(db).or_else(|| tpl.node_blockhash.clone())
+}
+
 fn build_blood_live_value(
     db: &StateDb,
     schedule: &ScheduleManager,
@@ -748,6 +754,7 @@ fn build_blood_live_value(
     let slot_index = es.get_slot_index_in_epoch(slot);
     let slots_in_epoch = es.get_slots_in_epoch(epoch);
     let sched_status = schedule.status();
+    let blockhash = known_blockhash(db, tpl);
     let fees_obj = match tpl.last_fee_tiers {
         Some([min, economy, standard, fast, turbo, ultra, max]) => json!({
             "min": min,
@@ -768,8 +775,8 @@ fn build_blood_live_value(
         "epoch": epoch,
         "slotIndex": slot_index,
         "slotsInEpoch": slots_in_epoch,
-        "blockhash": tpl.last_blockhash,
-        "lastValidBlockHeight": if tpl.last_valid_block_height > 0 { json!(tpl.last_valid_block_height) } else { Value::Null },
+        "blockhash": blockhash.as_ref().map(|recent| &recent.hash),
+        "lastValidBlockHeight": blockhash.as_ref().map(|recent| recent.last_valid_block_height),
         "fees": fees_obj,
         "schedule": {
             "ready": sched_status.ready,
@@ -797,11 +804,8 @@ fn maybe_publish_blood_state(
         .indexed_slot()
         .max(db.snapshot_slot())
         .max(snap.last_live_slot);
-    let bh_hash = snap
-        .last_blockhash
-        .as_deref()
-        .map(fnv1a_hash_str)
-        .unwrap_or(0);
+    let blockhash = known_blockhash(db, &snap);
+    let bh_hash = blockhash.as_ref().map_or(0, |recent| fnv1a_hash_str(&recent.hash));
     let fee_p50 = snap.last_fee_tiers.map(|t| t[2]).unwrap_or(0);
     if slot == 0 && bh_hash == 0 && fee_p50 == 0 {
         return;
@@ -827,8 +831,8 @@ fn maybe_publish_blood_state(
     let delta = json!({
         "slot": slot,
         "blockHeight": db.block_height_at(db.indexed_slot()),
-        "blockhash": snap.last_blockhash,
-        "lastValidBlockHeight": if snap.last_valid_block_height > 0 { json!(snap.last_valid_block_height) } else { Value::Null },
+        "blockhash": blockhash.as_ref().map(|recent| &recent.hash),
+        "lastValidBlockHeight": blockhash.as_ref().map(|recent| recent.last_valid_block_height),
         "fees": fees_json,
         "schedule": {
             "ready": sched.ready,
@@ -977,17 +981,10 @@ impl RpcEngine {
                             {
                                 let bh_arc = bg_bh.store(val, BLOCKHASH_CACHE_TTL).await;
                                 if let Some(found) = RecentBlockhash::from_node(&bg_db, &bh_arc) {
-                                    let baked = HotTemplate::dynamic_value(
-                                        &found.to_result(),
-                                        "blood-node",
-                                    );
                                     bg_tpl.rcu(|old| {
                                         let mut next = (**old).clone();
-                                        next.latest_blockhash = baked.clone();
                                         next.last_live_slot = next.last_live_slot.max(found.slot);
-                                        next.last_blockhash = Some(found.hash.clone());
-                                        next.last_valid_block_height =
-                                            found.last_valid_block_height;
+                                        next.node_blockhash = Some(found.clone());
                                         next
                                     });
                                     maybe_publish_blood_state(&bg_hub, &bg_db, &bg_sched, &bg_tpl);
@@ -1428,23 +1425,6 @@ impl RpcEngine {
         let accept_zstd = accepts_zstd(headers);
 
         const CC: &str = "public, max-age=1, stale-while-revalidate=2";
-        let tpl = self.templates.load();
-        if let Some(ref entry) = tpl.latest_blockhash {
-            if entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
-                return build_raw_json_response(
-                    StatusCode::OK,
-                    entry.result_json.to_vec(),
-                    entry.source,
-                    started,
-                    CC,
-                    Some(CC),
-                    accept_zstd,
-                    true,
-                );
-            }
-        }
-        drop(tpl);
-
         let outcome = self
             .rpc_get_latest_blockhash(Value::Null, &Value::Array(Vec::new()))
             .await;
@@ -2096,11 +2076,9 @@ impl RpcEngine {
                 if !asks_for_newest(params_raw) {
                     return None;
                 }
-                let entry = tpl.latest_blockhash.as_ref()?;
-                if !entry.is_fresh(SWR_CRITICAL_STALE_WINDOW) {
-                    return None;
-                }
-                Some((splice_rpc_result(id_raw, &entry.result_json), entry.source))
+                let newest = RecentBlockhash::newest(&self.db)?.to_result();
+                let newest = serde_json::to_vec(&newest).ok()?;
+                Some((splice_rpc_result(id_raw, &newest), "blood-state"))
             }
             "getPriorityFeeEstimate" => {
                 if !is_empty_object_or_null_params_raw(params_raw) {
@@ -2669,6 +2647,12 @@ impl RpcEngine {
 
     async fn dispatch_single(&self, req: RpcRequest) -> DispatchOutcome {
         let RpcRequest { id, method, params } = req;
+        // A transaction is sent all the same.
+        if !method.starts_with("send") {
+            if let Err(refusal) = self.check_min_context_slot(&params).await {
+                return refusal.outcome(id);
+            }
+        }
         match method.as_str() {
             "getHealth" => {
                 let tpl = self.templates.load();
@@ -4045,29 +4029,24 @@ impl RpcEngine {
     }
 
     async fn rpc_get_stake_minimum_delegation(&self, id: Value, params: &Value) -> DispatchOutcome {
-        if let Err(msg) = validate_optional_config_arg(params, 0) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 0)) {
-            Ok(c) => c,
+        let at = match self.read_at(params, 0).await {
+            Ok(at) => at,
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
-        let tip = self.current_slot().await.max(self.head_slot_local());
-        let ctx_slot = if commitment == CommitmentLevel::Finalized {
-            self.resolve_finalized_slot(tip).await
-        } else {
-            tip
+        let feature = [STAKE_RAISE_MINIMUM_DELEGATION_TO_1_SOL];
+        let read = match self.read_accounts(&feature, at, false).await {
+            Ok(read) => read,
+            Err(why) => return why.outcome(id),
         };
+        let raised = read.rows[0].as_deref().and_then(parse_feature_activation_slot);
+        let least: u64 = if raised.is_some() { 1_000_000_000 } else { 1 };
         ok_outcome(
             id,
             json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": ctx_slot,
-                },
-                "value": STAKE_MINIMUM_DELEGATION_LAMPORTS,
+                "context": { "apiVersion": RPC_API_VERSION, "slot": read.slot },
+                "value": least,
             }),
-            "blood-state",
+            read.source,
         )
     }
 
@@ -5100,6 +5079,13 @@ impl RpcEngine {
         }
 
         let slot = json_u64_any(&sim, &["slot"]).unwrap_or_else(|| self.head_slot_local());
+        let min_context_slot = match parse_min_context_slot(params, 1) {
+            Ok(min) => min,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-svm"),
+        };
+        if let Err(why) = (ReadAt { min_context_slot, ..ReadAt::default() }).check(slot) {
+            return why.outcome(id);
+        }
         let err_val = sim.get("err").cloned().unwrap_or(Value::Null);
         let logs = sim
             .get("logs")
@@ -5135,14 +5121,10 @@ impl RpcEngine {
             .and_then(Value::as_bool)
             == Some(true);
         if replaced {
-            let newest = self.templates.load();
-            if let Some(blockhash) = newest.last_blockhash.as_deref() {
+            if let Some(newest) = known_blockhash(&self.db, &self.templates.load()) {
                 val_obj.insert(
                     "replacementBlockhash".to_string(),
-                    json!({
-                        "blockhash": blockhash,
-                        "lastValidBlockHeight": newest.last_valid_block_height,
-                    }),
+                    newest.to_result()["value"].take(),
                 );
             }
         }
@@ -6031,8 +6013,7 @@ impl RpcEngine {
         }
         if let Some(recent) = recent {
             next.last_live_slot = next.last_live_slot.max(recent.slot);
-            next.last_blockhash = Some(recent.hash);
-            next.last_valid_block_height = recent.last_valid_block_height;
+            next.node_blockhash = Some(recent);
         }
         if let Some(ref f) = fees_opt {
             next.last_fee_tiers = Some([
@@ -6066,9 +6047,8 @@ impl RpcEngine {
                 let mut updated = (**old).clone();
                 updated.live = Some(baked.clone());
                 updated.last_live_slot = updated.last_live_slot.max(next.last_live_slot);
-                if next.last_blockhash.is_some() {
-                    updated.last_blockhash = next.last_blockhash.clone();
-                    updated.last_valid_block_height = next.last_valid_block_height;
+                if next.node_blockhash.is_some() {
+                    updated.node_blockhash = next.node_blockhash.clone();
                 }
                 if next.last_fee_tiers.is_some() {
                     updated.last_fee_tiers = next.last_fee_tiers;
@@ -10165,6 +10145,41 @@ mod tests {
             .any(|s| s == "bloodStateSubscribe"));
     }
 
+    #[test]
+    fn the_version_is_one_that_clients_in_rust_can_read() {
+        let (version, build) = BLOOD_SOLANA_CORE_VERSION.split_once('+').unwrap();
+        assert_eq!(version, RPC_API_VERSION);
+        assert_eq!(version.split('.').map(|part| part.parse::<u64>().unwrap()).count(), 3);
+        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+        assert!(build.split('.').all(|part| !part.is_empty() && part.bytes().all(allowed)));
+        assert!(build.starts_with("blood-client-"));
+    }
+
+    #[tokio::test]
+    async fn the_least_that_can_be_delegated_comes_from_the_feature_that_raises_it() {
+        let (engine, db, _dir) = build_engine(String::new(), "");
+        let ask = || async {
+            let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "getStakeMinimumDelegation" });
+            let answer = engine.handle_post(&HeaderMap::new(), Bytes::from(call.to_string())).await;
+            read_response_json(answer).await.2
+        };
+        assert_eq!(ask().await["error"]["code"], ERR_ACCOUNT_STALE);
+        complete_snapshot(&db, 1_000);
+        assert_eq!(ask().await["result"]["value"], 1);
+
+        // First somebody proposes a feature, later the chain activates it.
+        let active = [&[1u8][..], &1_200u64.to_le_bytes()].concat();
+        for (slot, data, least) in [(1_100, vec![0; 9], 1), (1_200, active, 1_000_000_000)] {
+            let feature = StoredAccount {
+                slot, lamports: 953_520, owner: FEATURE_PROGRAM_ID, executable: false, rent_epoch: u64::MAX, sure: true, stale: false, data,
+            };
+            exact::tests::snapshot(&db, slot, &[(STAKE_RAISE_MINIMUM_DELEGATION_TO_1_SOL, feature)]);
+            let answer = ask().await;
+            assert_eq!(answer["result"]["value"], least, "{answer}");
+            assert_eq!(answer["result"]["context"]["slot"], slot, "{answer}");
+        }
+    }
+
     #[tokio::test]
     async fn health_version_slot_epoch_and_blockhash_cached() {
         let (mock_url, counters) = spawn_mock_node("secret-key", String::new(), String::new()).await;
@@ -11711,6 +11726,15 @@ mod tests {
         assert_eq!(value["accounts"][2]["lamports"], 5_000_000u64);
         assert_eq!(asked.lock().unwrap()[0], format!("/market/rpc/simulate?after={}", addresses.join(",")));
 
+        // The chain is further than the engine, and the caller has seen more than the engine has run.
+        exact::tests::block(&db, 420_000_020, 420_000_000, &[]);
+        let body = simulate(&engine, json!({ "encoding": "base64", "minContextSlot": 420_000_007u64 })).await;
+        assert_eq!(body["result"]["context"]["slot"], 420_000_007u64, "{body}");
+        let body = simulate(&engine, json!({ "encoding": "base64", "minContextSlot": 420_000_008u64 })).await;
+        assert_eq!(body["error"]["code"], ERR_ACCOUNT_STALE, "{body}");
+        assert_eq!(body["error"]["data"]["contextSlot"], 420_000_007u64, "{body}");
+        asked.lock().unwrap().truncate(1);
+
         // Nobody asks, nobody is told. And a node knows no base58 here.
         let body = simulate(&engine, json!({ "encoding": "base64", "innerInstructions": true })).await;
         assert!(body["result"]["value"]["accounts"].is_null());
@@ -12092,7 +12116,7 @@ mod tests {
     #[tokio::test]
     async fn rpc_53_methods_proof_carrying_opt_in_and_zk_rpcs() {
         use crate::manifest::{collect_epoch_bls_validators, VoteAccountStake};
-        use crate::proof::tests::{parent_block, put_real_block, real_block};
+        use crate::proof::tests::{parent_block, put_real_block, real_block, two_transactions};
         use crate::proof::{encode_hex, sha256};
         use crate::zk::CANONICAL_V2_STATE_TREE_1;
 
@@ -12131,12 +12155,12 @@ mod tests {
         let leader_seed = [0x31u8; 32];
         let parent = parent_block(&leader_seed, 999);
         db.put_block_proof(&parent).unwrap();
-        let sig_bytes = decode_signature(&build_minimal_signed_tx(0x7A).1).unwrap();
-        let record = put_real_block(&db, &leader_seed, 1000, &parent, &sig_bytes);
+        let (raw_tx, sig_b58) = build_minimal_signed_tx(0x7A);
+        let sig_bytes = decode_signature(&sig_b58).unwrap();
+        let record = put_real_block(&db, &leader_seed, 1000, &parent, &raw_tx);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
 
         let alice = [0x11u8; 32];
-        let (raw_tx, sig_b58) = build_minimal_signed_tx(0x7A);
         db.put_account(
             &alice,
             &StoredAccount {
@@ -12255,8 +12279,8 @@ mod tests {
 
         // The next block is recorded, but its shreds are not here yet: no half of a proof is given.
         let newest = db.get_block_proof(1000).unwrap().unwrap();
-        db.put_block_proof(&real_block(&leader_seed, 1001, &newest, &[1; 64], &[2; 64]).0)
-            .unwrap();
+        let [one, two] = two_transactions();
+        db.put_block_proof(&real_block(&leader_seed, 1001, &newest, &one, &two).0).unwrap();
         for params in [json!([]), json!([{ "type": "blockhash" }]), json!([1000])] {
             let proof = engine.call("blood_getProof", params).await.unwrap();
             assert_eq!((&proof["slot"], &proof["shredLeaf"]["slot"]), (&json!(1000), &json!(1000)));
@@ -12324,6 +12348,7 @@ mod tests {
         let (_, _, body_p) =
             read_response_json(engine.handle_post(&HeaderMap::new(), req_p).await).await;
         assert_eq!(body_p[0]["result"]["tier"], PROOF_TIER_L1);
+        assert_eq!(body_p[0]["result"]["proofVersion"], 3);
         assert_eq!(body_p[0]["result"]["txSignature"], sig_b58);
         assert_eq!(body_p[1]["result"]["tier"], PROOF_TIER_ATTESTATION);
         assert_eq!(
@@ -12983,7 +13008,7 @@ mod tests {
         assert_eq!(res[2]["result"]["initial"], 0.08);
         assert_eq!(res[3]["result"]["epoch"], epoch);
         assert!(res[4]["result"]["value"]["total"].as_u64().unwrap() > 0);
-        assert_eq!(res[5]["result"]["value"], STAKE_MINIMUM_DELEGATION_LAMPORTS);
+        assert_eq!(res[5]["result"]["value"], 1);
         assert_eq!(res[6]["result"]["state"], "active");
         assert_eq!(res[6]["result"]["active"], 50_000_000_000u64);
         let nodes = res[7]["result"].as_array().unwrap();
@@ -13255,7 +13280,7 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Default (`includeUnverified` absent or `false`): MUST return `-32016` with `unverifiedSignatures`!
+        // 1. Default (`includeUnverified` absent or `false`): the unverified row is left out, and named beside the result.
         let req_def = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress", "params": [signer_b58] },
             { "jsonrpc": "2.0", "id": 2, "method": "getSignaturesForAddress", "params": [signer_b58, { "includeUnverified": false }] }
@@ -13264,17 +13289,14 @@ mod tests {
         let (_, _, res_def) =
             read_response_json(engine.handle_post(&headers, Bytes::from(req_def)).await).await;
         for idx in 0..2 {
-            assert_eq!(res_def[idx]["error"]["code"], ERR_ACCOUNT_STALE);
-            assert!(res_def[idx]["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("not known yet"));
-            let unv = res_def[idx]["error"]["data"]["unverifiedSignatures"]
-                .as_array()
-                .expect("error.data.unverifiedSignatures array");
-            assert_eq!(unv.len(), 1);
-            assert_eq!(unv[0]["signature"], sig_unver_b58);
-            assert_eq!(unv[0]["slot"], 481_000_010u64);
+            let rows = res_def[idx]["result"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["signature"], sig_ver_b58);
+            assert_eq!(rows[0]["err"], Value::Null);
+            assert_eq!(
+                res_def[idx]["blood"]["unverifiedSignatures"],
+                json!([{ "signature": sig_unver_b58, "slot": 481_000_010u64 }])
+            );
         }
 
         // 2. With `includeUnverified: true`: unverified row has `execVerified: false` and OMITS `err` completely!

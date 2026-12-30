@@ -25,13 +25,11 @@ import {
   decodeTransactionBytes,
   deriveAssociatedTokenAddress,
   encodeSeedBatch,
-  encodeSplTokenAccountBase64,
   envelopeContainsMethod,
   formatDasAsset,
   formatDasAssetsByOwner,
   formatStateBlockAsRpc,
   formatStateTxAsRpc,
-  formatTokenAccountsByOwner,
   HybridStateCache,
   makeFeeTierQuote,
   MAX_BATCH_SIZE,
@@ -600,16 +598,7 @@ test("decodeSignedTransaction accepts Legacy and Versioned v0 transactions in ba
   assert.equal(garbage.ok, false);
 });
 
-test("SPL Token Account base64 encoder, SPL Mint decoder, and DAS formatters produce spec-accurate structures", () => {
-  // SPL Token Account 165-byte layout round-trip
-  const b64 = encodeSplTokenAccountBase64(MINT_A, WALLET_A, "123456789012");
-  const raw = Buffer.from(b64, "base64");
-  assert.equal(raw.length, 165);
-  assert.equal(new PublicKey(raw.subarray(0, 32)).toBase58(), MINT_A);
-  assert.equal(new PublicKey(raw.subarray(32, 64)).toBase58(), WALLET_A);
-  assert.equal(raw.readBigUInt64LE(64), 123_456_789_012n);
-  assert.equal(raw[108], 1); // Initialized
-
+test("SPL Mint decoder and DAS formatters produce spec-accurate structures", () => {
   // SPL Mint 82-byte layout round-trip
   const mintB64 = buildSplMintBase64({
     mintAuthority: WALLET_A,
@@ -662,17 +651,6 @@ test("SPL Token Account base64 encoder, SPL Mint decoder, and DAS formatters pro
     WALLET_A,
   );
   assert.ok(svmTokens);
-  const byMint = formatTokenAccountsByOwner(svmTokens, { mint: MINT_A }, "jsonParsed");
-  assert.equal(byMint.value.length, 1);
-  assert.equal(byMint.value[0].pubkey, deriveAssociatedTokenAddress(WALLET_A, MINT_A, TOKEN_PROGRAM_ID));
-  const parsedTokenData = byMint.value[0].account.data;
-  assert.ok(!Array.isArray(parsedTokenData));
-  assert.equal(parsedTokenData.parsed.info.tokenAmount.amount, "500000000");
-
-  const byProgram = formatTokenAccountsByOwner(svmTokens, { programId: TOKEN_2022_PROGRAM_ID }, "base64");
-  assert.equal(byProgram.value.length, 1);
-  assert.equal(byProgram.value[0].account.owner, TOKEN_2022_PROGRAM_ID);
-
   // DAS formatters
   const svmAsset = parseSvmAsset({
     slot: 350_000_300,
@@ -1190,12 +1168,6 @@ test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwn
   const env = parseRpcEnvelope([
     { jsonrpc: "2.0", id: 1, method: "getRecentPrioritizationFees" },
     { jsonrpc: "2.0", id: 2, method: "getPriorityFeeEstimate", params: [{ priorityLevel: "high" }] },
-    {
-      jsonrpc: "2.0",
-      id: 3,
-      method: "getTokenAccountsByOwner",
-      params: [WALLET_A, { mint: MINT_A }, { encoding: "jsonParsed", bloodOnly: true }],
-    },
     { jsonrpc: "2.0", id: 4, method: "getBlock", params: [350_000_600, { transactionDetails: "signatures", bloodOnly: true }] },
     { jsonrpc: "2.0", id: 5, method: "getTransaction", params: [SIG_A, { bloodOnly: true }] },
     { jsonrpc: "2.0", id: 6, method: "getBlock", params: [350_000_600, { bloodOnly: true }] },
@@ -1209,14 +1181,13 @@ test("getRecentPrioritizationFees, getPriorityFeeEstimate, getTokenAccountsByOwn
   const items = out.body as { result: Record<string, unknown> }[];
   assert.deepEqual(items[0].result, [{ slot: 350_000_600, prioritizationFee: 15_000 }]);
   assert.equal(items[1].result.priorityFeeEstimate, 60_000);
-  assert.equal((items[2].result.value as unknown[]).length, 1);
-  assert.deepEqual(items[3].result.signatures, [SIG_A, SIG_B]);
-  assert.equal(items[4].result.slot, 350_000_600);
-  assert.equal((items[4].result.blood as { origin: number }).origin, ORIGIN.AXIOM);
-  assert.deepEqual([items[4].result.meta as { err: unknown; fee: number }].map(({ err, fee }) => [err, fee]), [[null, 15_000]]);
+  assert.deepEqual(items[2].result.signatures, [SIG_A, SIG_B]);
+  assert.equal(items[3].result.slot, 350_000_600);
+  assert.equal((items[3].result.blood as { origin: number }).origin, ORIGIN.AXIOM);
+  assert.deepEqual([items[3].result.meta as { err: unknown; fee: number }].map(({ err, fee }) => [err, fee]), [[null, 15_000]]);
   // It does not count blocks here, and the second transaction, a transfer of SOL, it has only read and not run.
-  assert.equal(items[5].result.blockHeight, null);
-  assert.deepEqual((items[5].result.transactions as { meta: unknown }[]).map(({ meta }) => meta === null), [false, true]);
+  assert.equal(items[4].result.blockHeight, null);
+  assert.deepEqual((items[4].result.transactions as { meta: unknown }[]).map(({ meta }) => meta === null), [false, true]);
 });
 
 test("DAS getAsset & getAssetsByOwner serve tracked coins at 0 RPC and fall back on-chain for untracked mints", async () => {
@@ -2654,16 +2625,15 @@ test("parseSvmAsset parses numeric-string supply & string curve, getAsset passes
   assert.ok("result" in progRes.response);
   assert.equal((progRes.response.result as { value: unknown[] }).value.length, 2);
 
-  // 4. { programId } with bloodOnly: true explicitly stays 0 RPC on Blood SVM
+  // 4. The engine has no account to show, so `bloodOnly` changes nothing: what comes is what was read.
   const progBloodOnly = await dispatcher.dispatchSingle({
     jsonrpc: "2.0",
     id: 3,
     method: "getTokenAccountsByOwner",
     params: [WALLET_A, { programId: TOKEN_PROGRAM_ID }, { encoding: "base64", bloodOnly: true }],
   });
-  assert.equal(progBloodOnly.source, "blood-svm");
-  assert.equal(progBloodOnly.rpcCalls, 0);
-  assert.equal(rpcLog.length, 1);
+  assert.equal(progBloodOnly.source, "rpc-fallback");
+  assert.deepEqual(rpcLog.at(-1), { method: "getTokenAccountsByOwner", params: [WALLET_A, { programId: TOKEN_PROGRAM_ID }, { encoding: "base64" }] });
 
   // 5. Nor does a question for one token end at the engine: the owner may have more accounts of it than were seen in a trade
   const mintHit = await dispatcher.dispatchSingle({

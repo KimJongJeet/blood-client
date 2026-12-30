@@ -31,14 +31,18 @@ use tracing::warn;
 
 const ROW_PREFIX: &[u8; 4] = b"res:";
 
+/// The archives that the peers had at last, see `snapshot/results.rs`.
+const META_ARCHIVES: &[u8] = b"result_archives";
+
 /// If so many peers contradict each other about a transaction, its result stays unknown.
 const MOST_PEERS: usize = 4;
 
 /// What a single peer told is forgotten when the chain is so many slots further.
-const TOLD_SLOTS: u64 = 1_000;
+const TOLD_SLOTS: u64 = 1_500;
 
 /// So long the results of a block are waited for, and a block that was missed. An archive has the results of 300
-/// blocks, it is the newest of its peer for 100 slots, and 200 more go by until it is there and read.
+/// blocks, it is the newest of its peer for 200 slots, and 200 more go by until it is there and read. What comes
+/// later is still taken, but nobody waits for it.
 const GIVEN_UP_SLOTS: u64 = 700;
 
 /// So long after new results a time that runs out with them is still said to run. Some callers look for the
@@ -147,12 +151,6 @@ struct Settled {
     before: VecDeque<(Option<Instant>, u64)>,
 }
 
-/// Whether somebody can tell how the transactions of a block ended. A vote has a place in its block, but is not
-/// among the stored transactions.
-fn has_results(block: &ChainBlock) -> bool {
-    block.voteless && block.tx_count > 0 && block.tx_count <= u32::from(u16::MAX)
-}
-
 /// The endings that two of the peers agree about, and whether the peers contradict each other elsewhere.
 fn agreed(told: &[Telling]) -> (Vec<Option<Ending>>, bool) {
     let mut disputed = false;
@@ -188,6 +186,34 @@ pub struct Heard {
 impl StateDb {
     pub(super) fn results(&self) -> Results<'_> {
         Results { db: self, seen: None }
+    }
+
+    /// Whether somebody can tell how the transactions of a block ended. A vote has a place in its block, but is not
+    /// among the stored transactions, so nobody asks for its result.
+    fn has_results(&self, block: &ChainBlock) -> Result<bool> {
+        if block.tx_count == 0 || block.tx_count > u32::from(u16::MAX) {
+            return Ok(false);
+        }
+        Ok(block.voteless || self.stored_txs(block.slot)? > 0)
+    }
+
+    /// The stored transactions of a block, each with its place in it.
+    fn places(&self, block: &ChainBlock) -> Result<Vec<(usize, [u8; 64])>> {
+        let signatures = self.get_block(block.slot)?.map(|block| block.signatures).unwrap_or_default();
+        let mut places = Vec::with_capacity(signatures.len());
+        for (rank, text) in signatures.iter().enumerate() {
+            let Some(signature) = decode_signature(text) else {
+                continue;
+            };
+            if block.voteless {
+                places.push((rank, signature));
+                continue;
+            }
+            // The list of the block does not say where the votes were. Every transaction knows its own place.
+            let tx = self.get_tx(&signature)?.filter(|tx| tx.slot == block.slot);
+            places.extend(tx.map(|tx| (tx.tx_index as usize, signature)));
+        }
+        Ok(places)
     }
 
     /// The results of the block that the chain has at `slot`.
@@ -250,7 +276,7 @@ impl StateDb {
         }
         while let Some(next) = self.chain_block_above(settled.slot)? {
             let is_missed = next.parent_slot > settled.slot;
-            if is_missed || has_results(&next) && self.results_row(next.slot)?.is_none() {
+            if is_missed || self.has_results(&next)? && self.results_row(next.slot)?.is_none() {
                 break;
             }
             settled.slot = next.slot;
@@ -276,7 +302,10 @@ impl StateDb {
         let newest = self.indexed_slot();
         let mut open = Vec::new();
         let blocks = self.chain_blocks(newest.saturating_sub(slots), newest, usize::MAX)?;
-        for block in blocks.into_iter().filter(has_results) {
+        for block in blocks {
+            if !self.has_results(&block)? {
+                continue;
+            }
             let told = self.told.blocks.lock();
             let told_by = told.get(&block.slot).map(|told| told.iter().map(|t| t.peer.clone()).collect());
             drop(told);
@@ -300,12 +329,10 @@ impl StateDb {
             if !open.contains_key(&slot) {
                 return Ok(None);
             }
-            let (Some(chain), Some(block)) = (self.chain_block(slot)?, self.get_block(slot)?) else {
+            let Some(block) = self.chain_block(slot)? else {
                 return Ok(None);
             };
-            let signatures = block.signatures.iter().map(|text| decode_signature(text));
-            let signatures: Option<Vec<_>> = signatures.collect();
-            Ok(signatures.map(|signatures| Listener::new(chain.blockhash, signatures)))
+            Ok(Some(Listener::new(&block, self.places(&block)?)))
         })?;
 
         let mut heard = Heard::default();
@@ -313,7 +340,7 @@ impl StateDb {
         let mut blocks = self.told.blocks.lock();
         for (slot, listener) in tellings {
             let named = listener.endings.iter().flatten().count();
-            heard.asked += listener.endings.len();
+            heard.asked += listener.stored.len();
             heard.named += named;
             if named == 0 {
                 continue;
@@ -353,6 +380,20 @@ impl StateDb {
         Ok(heard)
     }
 
+    /// Keeps the names of the archives that the peers had at last, for the time after a restart.
+    pub fn keep_archives(&self, names: &[(String, String, u64)]) -> Result<()> {
+        let raw = bincode::serialize(names).context("failed to encode the names of the archives")?;
+        self.db.put_cf(&self.cf(CF_META)?, META_ARCHIVES, raw)?;
+        Ok(())
+    }
+
+    pub fn kept_archives(&self) -> Result<Vec<(String, String, u64)>> {
+        match self.db.get_cf(&self.cf(CF_META)?, META_ARCHIVES)? {
+            Some(raw) => bincode::deserialize(&raw).context("failed to decode the names of the archives"),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Sets the result of one transaction, as if two peers had told it.
     #[cfg(test)]
     pub fn update_tx_verified_status(&self, signature: &[u8; 64], err: Option<String>) -> Result<()> {
@@ -371,26 +412,29 @@ impl StateDb {
 /// Finds the transactions of one block among the pieces of a status cache.
 struct Listener {
     blockhash: [u8; 32],
-    signatures: Vec<[u8; 64]>,
+    /// The stored transactions, and their places.
+    stored: Vec<(usize, [u8; 64])>,
     /// The place of every signature by its piece, for each byte where the pieces of this cache begin.
     places: HashMap<usize, HashMap<[u8; PIECE], usize>>,
+    /// One for every place of the block, whether its transaction is stored or not.
     endings: Vec<Option<Ending>>,
 }
 
 impl Listener {
-    fn new(blockhash: [u8; 32], signatures: Vec<[u8; 64]>) -> Self {
+    fn new(block: &ChainBlock, stored: Vec<(usize, [u8; 64])>) -> Self {
+        let last = stored.iter().map(|(place, _)| place + 1).max().unwrap_or(0);
         Self {
-            blockhash,
-            endings: vec![None; signatures.len()],
-            signatures,
+            blockhash: block.blockhash,
+            endings: vec![None; last.max(block.tx_count as usize)],
+            stored,
             places: HashMap::new(),
         }
     }
 
     fn hear(&mut self, from: usize, piece: [u8; PIECE], ending: Ending) {
         let places = self.places.entry(from).or_insert_with(|| {
-            let pieces = self.signatures.iter().map(|s| s[from..from + PIECE].try_into().unwrap());
-            pieces.zip(0..).collect()
+            let piece = |signature: &[u8; 64]| signature[from..from + PIECE].try_into().unwrap();
+            self.stored.iter().map(|(place, signature)| (piece(signature), *place)).collect()
         });
         if let Some(place) = places.get(&piece) {
             self.endings[*place] = Some(ending);
@@ -766,6 +810,60 @@ pub(crate) mod tests {
         assert!(db.blocks_without_results(600).unwrap()[0].told_by.is_empty());
         db.hear_results("10.0.0.1", &whole).unwrap();
         assert_eq!(db.blocks_without_results(600).unwrap()[0].told_by, ["10.0.0.1"]);
+    }
+
+    /// Records a block of four transactions, of which the second one is a vote. It keeps its place, and is not stored.
+    fn put_with_a_vote(db: &StateDb, slot: u64) {
+        put(db, slot, [slot as u8; 32], 4, false);
+        let mut block = db.get_block(slot).unwrap().unwrap();
+        let mut txs: Vec<_> = (0..4).map(|place| db.get_tx(&signature(slot, place)).unwrap().unwrap()).collect();
+        block.blockhash = encode_pubkey(&[0xee; 32]);
+        block.signatures.remove(1);
+        txs.remove(1);
+        db.put_block_and_txs(&block, &txs).unwrap();
+    }
+
+    #[test]
+    fn a_vote_does_not_hide_how_the_others_in_its_block_ended() {
+        let (_dir, db) = open();
+        put_with_a_vote(&db, SLOT);
+        assert_eq!(db.chain_block(SLOT).unwrap().map(|block| (block.tx_count, block.voteless)), Some((4, false)));
+        assert_eq!(db.blocks_without_results(600).unwrap().len(), 1);
+        // The caches name the vote as well.
+        let told: &[(u8, Option<&[u8]>)] = &[(0, None), (1, None), (2, Some(CUSTOM_1)), (3, None)];
+        let heard = db.hear_results("10.0.0.1", &status_cache(&[(SLOT, told)], 0)).unwrap();
+        assert_eq!((heard.asked, heard.named, heard.settled), (3, 3, vec![]));
+        let heard = db.hear_results("10.0.0.2", &status_cache(&[(SLOT, told)], 21)).unwrap();
+        assert_eq!(heard.settled, [SLOT]);
+        let ending = |place| {
+            let tx = db.get_tx(&signature(SLOT, place)).unwrap().unwrap();
+            assert_eq!((tx.slot, tx.tx_index), (SLOT, u32::from(place)));
+            (tx.exec_verified, tx.err)
+        };
+        assert_eq!(ending(0), (true, None));
+        assert_eq!(ending(2), (true, Some(CUSTOM_1_JSON.to_string())));
+        assert_eq!(ending(3), (true, None));
+        assert!(db.blocks_without_results(600).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_block_of_votes_holds_nothing_up() {
+        let (_dir, db) = open();
+        put(&db, SLOT, [1; 32], 1, true);
+        let votes = StoredBlock {
+            slot: SLOT + 1,
+            blockhash: encode_pubkey(&[2; 32]),
+            parent_slot: SLOT,
+            block_time: 1_800_000_000,
+            tx_count: 3,
+            signatures: Vec::new(),
+        };
+        db.put_block_and_txs(&votes, &[]).unwrap();
+        assert!(db.blocks_without_results(600).unwrap().is_empty());
+        assert_eq!(db.settled_slot().unwrap(), SLOT + 1);
+        // But one with something else among them is waited for.
+        put_with_a_vote(&db, SLOT + 2);
+        assert_eq!(db.settled_slot().unwrap(), SLOT + 1);
     }
 
     #[test]

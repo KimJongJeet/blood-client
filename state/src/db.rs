@@ -45,7 +45,7 @@ mod programs;
 pub use programs::{Amount, End, Most, Page, Picture, Place, Wanted, MOST_BYTES};
 #[path = "results.rs"]
 mod results;
-pub use results::Heard;
+pub use results::{Heard, OpenBlock};
 #[cfg(test)]
 pub(crate) use results::tests as result_tests;
 

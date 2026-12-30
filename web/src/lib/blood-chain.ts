@@ -1,14 +1,7 @@
 import "server-only";
 import { readAccounts, type Servers, type Standing, type Want } from "./account-read";
 import { base58 } from "./base58";
-import {
-  calcSolanaRentExemption,
-  type DecodedMintSupply,
-  decodeMintSupplyBytes,
-  SOLANA_ACCOUNT_STORAGE_OVERHEAD,
-  SOLANA_LAMPORTS_PER_BYTE_YEAR,
-  SOLANA_RENT_EXEMPTION_THRESHOLD,
-} from "./blood-chain-pure";
+import { type DecodedMintSupply, decodeMintSupplyBytes } from "./blood-chain-pure";
 import { type BloodSource, isPlainObject, mergeBloodSources, type SvmAccountRecord } from "./blood-rpc";
 import { callBloodRpc } from "./blood-rpc-server";
 import { postMarket, postState, readState } from "./node";
@@ -18,14 +11,7 @@ import { parseJsonSafe } from "./wallet-hybrid";
 // What this site's own pages read from the chain, out of our two servers: the price engine first, which runs the blocks as
 // they come in, then the state server, which knows every account. Every value comes with the slot at which it is right.
 
-export {
-  calcSolanaRentExemption,
-  type DecodedMintSupply,
-  decodeMintSupplyBytes,
-  SOLANA_ACCOUNT_STORAGE_OVERHEAD,
-  SOLANA_LAMPORTS_PER_BYTE_YEAR,
-  SOLANA_RENT_EXEMPTION_THRESHOLD,
-};
+export { type DecodedMintSupply, decodeMintSupplyBytes };
 
 const MAX_SIGNATURES_BATCH = 256;
 
@@ -357,9 +343,24 @@ export async function bloodGetTokenSupply(mint: string): Promise<BloodTokenSuppl
   };
 }
 
-/** Computes minimum lamports required for Solana rent exemption locally at 0 RPC. */
-export function bloodGetMinRentExemption(dataLen: number): number {
-  return calcSolanaRentExemption(dataLen);
+/** The chain changes what room costs, though not often: after this long it is asked for again. */
+const RENT_MS = 60_000;
+const rents = new Map<number, { at: number; least: Promise<number> }>();
+
+/** What an account of `size` bytes has to hold to stay, in lamports, as our RPC reads it from the chain. */
+export function bloodGetMinRentExemption(size: number): Promise<number> {
+  const had = rents.get(size);
+  if (had && Date.now() - had.at < RENT_MS) return had.least;
+  const least = rpc<unknown>("getMinimumBalanceForRentExemption", size).then((value) => {
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) throw new RpcError("Invalid getMinimumBalanceForRentExemption response");
+    return value;
+  });
+  const entry = { at: Date.now(), least };
+  rents.set(size, entry);
+  least.catch(() => {
+    if (rents.get(size) === entry) rents.delete(size);
+  });
+  return least;
 }
 
 /** Fetches the latest Solana blockhash through Blood RPC (Blood Node /blockhash first at 0 RPC). */

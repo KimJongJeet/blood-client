@@ -1,6 +1,5 @@
 import type { Keypair, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { ask, Said } from "./ask.ts";
-import { calcSolanaRentExemption } from "./blood-chain-pure.ts";
 import { BLOOD_DIRECT_RPC_URL, getBloodStateSnapshot } from "./blood-socket.ts";
 import { atNode } from "./door.ts";
 import { JITO_TIP_ACCOUNTS } from "./jito.ts";
@@ -60,7 +59,7 @@ const BLOCKHASH_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 /** Conservative compute estimates for non-venue legs when sizing combined 2-hop transactions. */
 const [POOL_WORK, PUMP_WORK, CURVE_WORK] = [100_000, 180_000, 120_000];
 
-const chain = () => ask<{ blockhash: string; rent: { pool: number; mint: number }; open: boolean }>("/api/blockhash?pools", { cache: "no-store" });
+const chain = () => ask<{ blockhash: string; rent: { pool: number; mint: number } | null; open: boolean }>("/api/blockhash?pools", { cache: "no-store" });
 
 function extractValidBlockhash(raw: unknown): string | null {
   if (typeof raw === "string") {
@@ -655,6 +654,7 @@ export async function openWith(user: string, a: Token, b: Token, amountA: bigint
     const [pool, shares] = [t.web3.Keypair.generate(), t.web3.Keypair.generate()];
     const [mintA, mintB] = [t.mintOf(a), t.mintOf(b)];
     const { rent } = await chain();
+    if (!rent) throw new Said("The chain does not answer right now.");
     const authority = t.amm.authorityOf(pool.publicKey, t.amm.PROGRAM);
     address = pool.publicKey.toBase58();
     const vault = (of: typeof mintA) => t.amm.accountOf(authority, of).toBase58();
@@ -690,9 +690,6 @@ export const depositSolToInstant = (fromExternal: string, toInstant: string, lam
     },
     "external",
   );
-
-/** The chain keeps an account that holds nothing at all or at least this much. Whatever would leave less in it fails. */
-export const LEAST_LEFT = BigInt(calcSolanaRentExemption(0));
 
 /** What sending SOL costs in lamports, at this price of a compute unit: a signature, and all the units that are asked for. */
 export const costOfSending = (microLamports: number): bigint =>

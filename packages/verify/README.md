@@ -8,7 +8,7 @@ Zero-dependency TypeScript cryptographic verifier for Blood Client proofs across
 | --- | --- | --- |
 | `block`, `blockhash` | This leader has sealed a block for this slot, and it ends with this blockhash. | That the cluster has kept the block. The `blockId` is the root that the sealed FEC sets lead to with the branches in the proof. The leader does not sign it, only a finality certificate of the cluster does, and the proof carries none. |
 | `tx`, `transaction` | This transaction, byte for byte and signed by its signers, is **in the block** that this leader has sealed for this slot. | **That it succeeded.** Failed transactions are in blocks too. Ask for its result, for example with `getTransaction`. And again: that the cluster has kept the block. |
-| `account` | Our node has signed exactly this answer, so it cannot be denied later. | That the answer is right. It is the word of our node, not a proof out of the chain. |
+| `account` | Our node has signed exactly this answer, so it cannot be denied later. | That the answer is right. It is the word of our node, not a proof out of the chain. And that it is the answer to your question: compare `pubkey` and `receipt.timestampMs` yourself. |
 
 ## Official Mainnet Attestation Public Key
 
@@ -124,9 +124,8 @@ import {
 const epoch = await fetch("https://rpc.bloodclient.app/v1/proof/epoch").then((r) => r.json());
 const trustedLeaders = (epoch.validators ?? []).map((v: { nodePubkey: string }) => v.nodePubkey);
 
-const accountProof = await fetch(
-  "https://rpc.bloodclient.app/v1/proof/account/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-).then((r) => r.json());
+const account = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const accountProof = await fetch(`https://rpc.bloodclient.app/v1/proof/account/${account}`).then((r) => r.json());
 
 const verdict = await verifyBloodProof(accountProof, {
   trustedLeaders,
@@ -135,6 +134,11 @@ const verdict = await verifyBloodProof(accountProof, {
 
 if (!verdict.valid || verdict.trustLevel !== "trusted_pinned") {
   throw new Error(`Rejected account proof (${verdict.trustLevel})`);
+}
+// A valid receipt about another account, or one of yesterday, is no answer to your question.
+// The package does not know what you asked for, so compare it yourself. Both fields are signed.
+if (accountProof.pubkey !== account || Date.now() - accountProof.receipt.timestampMs > 60_000) {
+  throw new Error("The receipt is not about this account, or it is old");
 }
 ```
 

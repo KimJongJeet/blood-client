@@ -1,15 +1,15 @@
 //! What is known of all lamports together: how many there are. The bank of the newest snapshot layer tells that,
 //! for its own slot. Where they lie and what they earned is not kept here, and it is not made up either.
 
-use super::exact::is_recent;
-use super::refusal::{commitment_param, Refusal};
+use super::exact::{is_recent, ReadAt};
+use super::refusal::Refusal;
 use super::{DispatchOutcome, RpcEngine, ERR_ACCOUNT_STALE, ERR_METHOD_NOT_FOUND, RPC_API_VERSION};
 use crate::db::StateDb;
 use serde_json::{json, Value};
 
 /// Which accounts do not circulate stands in a list in the code of Solana, and in the lockups of all stake
 /// accounts. So those parts of the answer are unknown.
-fn supply(db: &StateDb) -> Result<Value, Refusal> {
+fn supply(db: &StateDb, at: ReadAt) -> Result<Value, Refusal> {
     let known = db.get_bank_supply()?;
     let slot = known.map_or(0, |(slot, _)| slot);
     let tip = db.indexed_slot().max(slot);
@@ -17,6 +17,7 @@ fn supply(db: &StateDb) -> Result<Value, Refusal> {
         let refusal = Refusal::new(ERR_ACCOUNT_STALE, "the supply is not known at a recent slot");
         return Err(refusal.with(json!({ "exactSlot": slot, "tip": tip })));
     };
+    at.check(slot)?;
     Ok(json!({
         "context": { "apiVersion": RPC_API_VERSION, "slot": slot },
         "value": {
@@ -35,9 +36,9 @@ fn not_available(method: &str, why: &str) -> Refusal {
 
 impl RpcEngine {
     pub(super) async fn rpc_get_supply(&self, id: Value, params: &Value) -> DispatchOutcome {
-        match commitment_param(params, 0) {
-            Ok(_) => self.answer_from_db(id, supply).await,
-            Err(refusal) => refusal.outcome(id),
+        match self.read_at(params, 0).await {
+            Ok(at) => self.answer_from_db(id, move |db| supply(db, at)).await,
+            Err(message) => Refusal::params(message).outcome(id),
         }
     }
 
@@ -88,6 +89,10 @@ mod tests {
         db.put_bank_supply(900, 1).unwrap();
         let config = json!([{ "commitment": "finalized", "excludeNonCirculatingAccountsList": true }]);
         assert_eq!(ask(&engine, "getSupply", config).await["result"], expected);
+
+        // It is not the one of the newest block, which the caller has seen already.
+        let answer = ask(&engine, "getSupply", json!([{ "minContextSlot": 1_001 }])).await;
+        assert_eq!(answer["error"]["data"], json!({ "contextSlot": 1_000 }), "{answer}");
 
         block(&db, 1_001 + MAX_EXACT_LAG_SLOTS, 1_001, &[]);
         let answer = ask(&engine, "getSupply", json!([])).await;

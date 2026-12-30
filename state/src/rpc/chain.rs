@@ -1,8 +1,11 @@
 //! Where the chain is: block heights, epoch info, blockhashes and transaction counts.
 //!
 //! These numbers come out of the recorded blocks and the snapshot manifests (`height.rs`). What those do not
-//! know is said to be unknown; a slot is never handed out as a height. The node only chooses which recent
-//! blockhash to build a transaction on.
+//! know is said to be unknown; a slot is never handed out as a height.
+//!
+//! A new transaction is built on the blockhash of the newest recorded block. A block is recorded when the next one
+//! has been built on it, so it stays: of 20,000 slots on 2026-12-30 five had no block in the end. The node names a
+//! blockhash that is ten blocks old, and that one is only for the time in which no block is recorded.
 //!
 //! Three answers tell a client that a transaction of its own can no longer land: the block height (web3.js and
 //! `solana program deploy`), the epoch info (@solana/kit), and whether a blockhash is still valid (the other
@@ -14,8 +17,8 @@
 use super::refusal::{commitment_param, Refusal, ERR_MIN_CONTEXT_SLOT};
 use super::{
     decode_pubkey, encode_pubkey, err_outcome, is_empty_or_null_params_raw, json_u64_any,
-    ok_outcome, param_arr_get, CommitmentLevel, DispatchOutcome, HotTemplate, RpcEngine,
-    ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS, ERR_SERVER_ERROR, RPC_API_VERSION,
+    ok_outcome, param_arr_get, parse_commitment_from_value, CommitmentLevel, DispatchOutcome,
+    RpcEngine, ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS, ERR_SERVER_ERROR, RPC_API_VERSION,
 };
 use crate::db::{BlockhashAge, StateDb};
 use crate::schedule::ScheduleManager;
@@ -29,7 +32,7 @@ pub(super) const BLOCKHASH_LIFE: u64 = 150;
 /// A blockhash further behind than this is not handed out. Too little of its life would be left.
 const BLOCKHASH_MAX_LAG: u64 = 64;
 
-/// The newest recorded block stands in for the node only while it is younger than this.
+/// The newest recorded block gives the blockhash for a new transaction while it is younger than this.
 const BLOCKHASH_MAX_AGE_SECS: i64 = 15;
 
 /// A blockhash to build a transaction on.
@@ -74,6 +77,13 @@ impl RecentBlockhash {
         }
         let found = Self::new(db, block.slot, &encode_pubkey(&block.blockhash))?;
         Some((found, block.block_time))
+    }
+
+    /// The one of the newest recorded block, as long as that is young.
+    pub(super) fn newest(db: &StateDb) -> Option<Self> {
+        let (found, block_time) = Self::from_chain(db, db.indexed_slot())?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+        (now.saturating_sub(block_time) <= BLOCKHASH_MAX_AGE_SECS).then_some(found)
     }
 
     pub(super) fn to_result(&self) -> Value {
@@ -204,6 +214,25 @@ impl RpcEngine {
         at.check()
     }
 
+    /// Refuses a question about a later slot than the newest recorded one, whatever the method reads of its config.
+    /// What answers at an earlier slot than that one looks at it once more.
+    pub(super) async fn check_min_context_slot(&self, params: &Value) -> Result<(), Refusal> {
+        let config = params.as_array().and_then(|params| params.last());
+        let Some(min) = min_context_slot(config).map_err(Refusal::params)? else {
+            return Ok(());
+        };
+        // A wrong commitment is refused by the method.
+        let Ok(commitment) = parse_commitment_from_value(config) else {
+            return Ok(());
+        };
+        let at = AnswerSlot {
+            slot: self.chain_slot(commitment).await,
+            finalized: commitment == CommitmentLevel::Finalized,
+            min_context_slot: Some(min),
+        };
+        at.check().map(|_| ())
+    }
+
     /// The same for one of the answers by which a caller judges whether his transaction can still land.
     async fn deadline_answer_slot(
         &self,
@@ -259,17 +288,13 @@ impl RpcEngine {
         }
     }
 
-    /// The blockhash for a new transaction. The node knows one that every leader has seen by now. While it does
-    /// not answer, the newest recorded block has one too.
+    /// The blockhash for a new transaction.
     pub(super) async fn recent_blockhash(&self) -> Option<(RecentBlockhash, &'static str)> {
-        if let Some(raw) = self.cached_blockhash().await {
-            if let Some(found) = RecentBlockhash::from_node(&self.db, &raw) {
-                return Some((found, "blood-node"));
-            }
+        if let Some(newest) = RecentBlockhash::newest(&self.db) {
+            return Some((newest, "blood-state"));
         }
-        let (found, block_time) = RecentBlockhash::from_chain(&self.db, self.db.indexed_slot())?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-        (now.saturating_sub(block_time) <= BLOCKHASH_MAX_AGE_SECS).then_some((found, "blood-state"))
+        let raw = self.cached_blockhash().await?;
+        Some((RecentBlockhash::from_node(&self.db, &raw)?, "blood-node"))
     }
 
     pub(super) async fn rpc_get_latest_blockhash(
@@ -287,7 +312,7 @@ impl RpcEngine {
                 return ok_outcome(id, found.to_result(), "blood-state");
             }
         }
-        let Some((mut found, mut source)) = self.recent_blockhash().await else {
+        let Some((found, source)) = self.recent_blockhash().await else {
             return err_outcome(
                 id,
                 ERR_SERVER_ERROR,
@@ -295,27 +320,10 @@ impl RpcEngine {
                 "blood-node",
             );
         };
-        // The node names one that is some blocks old. A caller who has seen a newer slot gets the newest.
-        if at.min_context_slot.is_some_and(|min| found.slot < min) {
-            if let Some((newest, _)) = RecentBlockhash::from_chain(&self.db, at.slot) {
-                (found, source) = (newest, "blood-state");
-            }
+        match (AnswerSlot { slot: found.slot, ..at }).check() {
+            Ok(_) => ok_outcome(id, found.to_result(), source),
+            Err(refusal) => refusal.outcome(id),
         }
-
-        let result = found.to_result();
-        if source == "blood-node" {
-            if let Some(baked) = HotTemplate::dynamic_value(&result, source) {
-                self.templates.rcu(|old| {
-                    let mut next = (**old).clone();
-                    next.latest_blockhash = Some(baked.clone());
-                    next.last_live_slot = next.last_live_slot.max(found.slot);
-                    next.last_blockhash = Some(found.hash.clone());
-                    next.last_valid_block_height = found.last_valid_block_height;
-                    next
-                });
-            }
-        }
-        ok_outcome(id, result, source)
     }
 
     pub(super) async fn rpc_is_blockhash_valid(
@@ -611,21 +619,38 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn a_blockhash_is_valid_until_150_blocks_after_its_own() {
-        // The node names the blockhash of the block right after the skipped slot.
+    async fn a_new_transaction_is_built_on_the_newest_recorded_block() {
+        // The node names the blockhash of the block right after the skipped slot. While nothing is recorded, that
+        // one has to do, but not for a caller who has seen a newer block.
         let (engine, db, _dir) = build_engine(spawn_node(TIP - 3).await);
-        record_chain(&db);
+        db.note_bank_anchor(TIP - 10, 465_768_880, 573_000_000).unwrap();
         let recent = call(&engine, "getLatestBlockhash", json!([])).await;
-        assert_eq!(recent["result"]["context"]["slot"], TIP - 3);
-        assert_eq!(
-            recent["result"]["value"],
-            json!({ "blockhash": hash(TIP - 3), "lastValidBlockHeight": 465_768_886 + 150 })
-        );
-        // Who has seen a newer slot gets a blockhash that is not older than that.
+        assert_eq!(recent["result"]["value"]["blockhash"], hash(TIP - 3), "{recent}");
         let params = json!([{ "minContextSlot": TIP - 1 }]);
-        let newest = call(&engine, "getLatestBlockhash", params).await;
-        assert_eq!(newest["result"]["value"]["blockhash"], hash(TIP));
-        assert_eq!(newest["result"]["context"]["slot"], TIP);
+        let refused = call(&engine, "getLatestBlockhash", params).await;
+        assert_eq!(refused["error"]["code"], ERR_MIN_CONTEXT_SLOT, "{refused}");
+
+        record_chain(&db);
+        let newest = json!({ "blockhash": hash(TIP), "lastValidBlockHeight": 465_768_889 + 150 });
+        for params in [
+            json!([]),
+            json!([{ "commitment": "processed" }]),
+            json!([{ "commitment": "confirmed" }]),
+            json!([{ "commitment": "confirmed", "minContextSlot": TIP }]),
+        ] {
+            let recent = call(&engine, "getLatestBlockhash", params.clone()).await;
+            assert_eq!(recent["result"]["context"]["slot"], TIP, "{params}");
+            assert_eq!(recent["result"]["value"], newest, "{params}");
+        }
+        let page = engine.handle_v1_blockhash(&HeaderMap::new()).await;
+        let page = axum::body::to_bytes(page.into_body(), usize::MAX).await.unwrap();
+        let page: Value = serde_json::from_slice(&page).unwrap();
+        assert_eq!(page["value"], newest, "{page}");
+        // The page for our own site is made anew several times a second.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let live = call(&engine, "blood_getLive", json!([])).await;
+        assert_eq!(live["result"]["blockhash"], hash(TIP));
+        assert_eq!(live["result"]["lastValidBlockHeight"], 465_768_889 + 150);
 
         engine.set_votor_finalized_slot(TIP - 4);
         let params = json!([{ "commitment": "finalized" }]);
@@ -684,6 +709,56 @@ pub(super) mod tests {
         assert_eq!(validity(5).await["error"]["code"], ERR_SERVER_ERROR);
         let wrong = call(&engine, "isBlockhashValid", json!(["abc"])).await;
         assert_eq!(wrong["error"]["code"], ERR_INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn no_method_answers_from_before_the_slot_that_the_caller_has_seen() {
+        let (engine, db, _dir) = build_engine(spawn_node(TIP).await);
+        record_chain(&db);
+        let signature = bs58::encode([5u8; 64]).into_string();
+        let ask = |method: &'static str, config: Value| {
+            let params = match method {
+                "getLeaderSchedule" => json!([null, config]),
+                "getBlock" => json!([TIP, config]),
+                "getBlocks" => json!([TIP - 5, TIP, config]),
+                "getBlocksWithLimit" => json!([TIP - 5, 2, config]),
+                "getSignatureStatuses" => json!([[signature], config]),
+                "getTransaction" => json!([signature, config]),
+                _ => json!([config]),
+            };
+            call(&engine, method, params)
+        };
+        let methods = [
+            "getSlot",
+            "getSlotLeader",
+            "getStakeMinimumDelegation",
+            "getSupply",
+            "getVoteAccounts",
+            "getBlockProduction",
+            "getInflationGovernor",
+            "getLeaderSchedule",
+            "getBlock",
+            "getBlocks",
+            "getBlocksWithLimit",
+            "getSignatureStatuses",
+            "getTransaction",
+        ];
+        engine.set_votor_finalized_slot(TIP - 4);
+        for method in methods {
+            for (config, slot) in [
+                (json!({ "minContextSlot": TIP + 1 }), TIP),
+                (json!({ "commitment": "finalized", "minContextSlot": TIP }), TIP - 4),
+            ] {
+                let answer = ask(method, config).await;
+                assert_eq!(answer["error"]["code"], ERR_MIN_CONTEXT_SLOT, "{method} {answer}");
+                assert_eq!(answer["error"]["data"], json!({ "contextSlot": slot }), "{method} {answer}");
+            }
+            let wrong = ask(method, json!({ "minContextSlot": "soon" })).await;
+            assert_eq!(wrong["error"]["code"], ERR_INVALID_PARAMS, "{method} {wrong}");
+        }
+        assert_eq!(ask("getSlot", json!({ "minContextSlot": TIP })).await["result"], TIP);
+        let blocks = ask("getBlocks", json!({ "minContextSlot": TIP })).await;
+        assert_eq!(blocks["result"].as_array().map(Vec::len), Some(5), "{blocks}");
     }
 
     #[tokio::test]

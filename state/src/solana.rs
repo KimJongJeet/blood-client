@@ -1499,6 +1499,24 @@ pub fn parse_bincode_entries(bytes: &[u8]) -> Option<Vec<RawEntryView<'_>>> {
     Some(out)
 }
 
+/// Where the transaction with this id lies in the entries that `bytes` begin with. The id is its first signature,
+/// which stands in front of the message, or behind it in a transaction v1.
+pub fn find_in_entries(bytes: &[u8], signature: &[u8; 64]) -> Option<std::ops::Range<usize>> {
+    let mut cur = Cursor::new(bytes);
+    for _ in 0..cur.read_u64_le()? {
+        let _hashes_and_hash = cur.read_bytes(8 + 32)?;
+        for _ in 0..cur.read_u64_le()? {
+            let from = cur.pos;
+            let raw = scan_wire_tx(&mut cur, false)?.raw;
+            let id_at = if raw[0] == TX_V1_PREFIX { raw.len() - usize::from(raw[1]) * 64 } else { 1 };
+            if raw[id_at..id_at + 64] == signature[..] {
+                return Some(from..cur.pos);
+            }
+        }
+    }
+    None
+}
+
 /// Allocation-free count of `(entry_count, tx_count)` in a bincode-serialized `Vec<Entry>`.
 /// Returns `(0, 0)` on malformed or empty input.
 pub fn count_bincode_entries_and_txs(bytes: &[u8]) -> (u32, u32) {

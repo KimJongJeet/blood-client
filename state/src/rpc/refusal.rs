@@ -3,11 +3,11 @@
 use super::exact::NotExact;
 use super::{
     err_outcome, err_outcome_with_data, ok_outcome, param_arr_get, parse_commitment_from_value,
-    validate_optional_config_arg, CommitmentLevel, DispatchOutcome, RpcEngine, ERR_ACCOUNT_STALE,
-    ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS,
+    validate_optional_config_arg, CommitmentLevel, DispatchOutcome, RpcEngine, RpcResponsePayload,
+    ERR_ACCOUNT_STALE, ERR_INTERNAL_ERROR, ERR_INVALID_PARAMS,
 };
 use crate::db::StateDb;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 pub(super) const ERR_BLOCK_CLEANED_UP: i64 = -32001;
@@ -105,6 +105,16 @@ pub(super) fn word_param<'a>(
     }
 }
 
+/// What stands beside the result, where only those who look for it see it.
+pub(super) fn with_note(mut outcome: DispatchOutcome, note: Map<String, Value>) -> DispatchOutcome {
+    if let RpcResponsePayload::Json(Value::Object(answer)) = &mut outcome.payload {
+        if !note.is_empty() {
+            answer.insert("blood".to_string(), Value::Object(note));
+        }
+    }
+    outcome
+}
+
 impl RpcEngine {
     /// Answers from the database, on a thread that may block.
     pub(super) async fn answer_from_db(
@@ -112,9 +122,18 @@ impl RpcEngine {
         id: Value,
         read: impl FnOnce(&StateDb) -> Result<Value, Refusal> + Send + 'static,
     ) -> DispatchOutcome {
+        self.answer_from_db_with_note(id, |db| Ok((read(db)?, Map::new()))).await
+    }
+
+    /// The same, for an answer that may have a note beside it.
+    pub(super) async fn answer_from_db_with_note(
+        &self,
+        id: Value,
+        read: impl FnOnce(&StateDb) -> Result<(Value, Map<String, Value>), Refusal> + Send + 'static,
+    ) -> DispatchOutcome {
         let db = Arc::clone(&self.db);
         match tokio::task::spawn_blocking(move || read(&db)).await {
-            Ok(Ok(answer)) => ok_outcome(id, answer, "blood-state"),
+            Ok(Ok((answer, note))) => with_note(ok_outcome(id, answer, "blood-state"), note),
             Ok(Err(refusal)) => refusal.outcome(id),
             Err(err) => {
                 let message = format!("blocking task error: {err}");
