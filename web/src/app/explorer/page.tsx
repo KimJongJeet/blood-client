@@ -3,7 +3,7 @@ import { ExplorerHome } from "@/components/explorer/ExplorerHome";
 
 export const metadata: Metadata = {
   title: "Explorer, Blood Client",
-  description: "Every block, transaction, wallet and coin of Solana, read from our own node.",
+  description: "Blocks, transactions, wallets and coins of Solana, read from our own node.",
 };
 
 export default function At() {

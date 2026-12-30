@@ -35,7 +35,7 @@ export function marketColumns(frame: Frame, drawn: boolean): Column[] {
     { id: "holders", name: "Holders", hint: `Total holders and active ${frame} traders below`, hides: XL },
     { id: "top", name: "Audit", hint: "Top 10 share, Dev share, Snipers, Insiders, and active mint/freeze risk", hides: FULL },
     { id: "curve", name: "Curve", hint: "Bonding curve progress or graduated status", hides: LG },
-    { id: "buy", name: "Quick buy", hint: "Instant 0% Blood fee swap sent straight to the leader" },
+    { id: "buy", name: "Quick buy", hint: "Instant swap, 0% Blood fee" },
   ];
 }
 

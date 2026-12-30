@@ -29,7 +29,7 @@ export function SwapsAndFees() {
           The fee is always taken in the token you pay with. The house is this project. What it is owed stays in the vault until somebody sends <C>collect</C>. It can only go to one address, and that stands in the program itself.
         </P>
         <Callout title="A swap outside of our pools">
-          A coin of pump.fun is swapped on its curve, or in its pool once the curve is sold out. Any other coin is swapped in its pool at Raydium or Meteora. The card writes that transaction itself and nobody stands in between. This site takes nothing on top of it. What the pool and the coin's creator take is already in the price you see.
+          A coin of pump.fun is swapped on its curve, or in its pool once the curve is sold out. Any other coin is swapped in its pool at Raydium or Meteora. The card writes that transaction itself and nobody stands in between, except Jito with the MEV Shield. This site takes nothing on top of it. What the pool and the coin's creator take is already in the price you see.
         </Callout>
       </Part>
 

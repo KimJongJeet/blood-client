@@ -217,7 +217,7 @@ export const CHAPTERS = [
     group: "RPC & MEV",
     name: "Jito & MEV Shield",
     title: "Jito, MEV Shield & dry run",
-    lead: "A swap can go to Jito alone, so that nobody can trade around it. And it can be tried here before you sign.",
+    lead: "A swap can go to Jito alone, hidden from the bots. And it can be tried here before you sign.",
     files: ["state/src/jito.rs", "web/src/lib/jito.ts", "web/src/lib/mev-shield.ts", "web/src/lib/carry.ts", "web/src/app/api/send/route.ts"],
     parts: [
       ["relay", "The way to Jito"],

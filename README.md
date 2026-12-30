@@ -22,7 +22,7 @@
 
 A Solana client written in [Blood](https://github.com/anomalyco/blood) and Rust. It reads every block from the network itself and checks it, keeps the accounts, runs the trades of coins, and serves a site, a screener and an RPC from that.
 
-No outside service stands behind any of it: no RPC provider, no indexer, no price API. Everything comes from Solana's own peer-to-peer network.
+No RPC provider, no indexer and no price API stands behind any of it. Blocks, accounts and prices come from Solana's own peer-to-peer network. Only the MEV Shield needs somebody else: Jito.
 
 <p align="center">
   <a href="https://bloodclient.app/verify"><img src="docs/images/verify.gif" alt="Blocks coming in live, one tube for every slot" width="100%"></a>
@@ -66,7 +66,7 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 
 A block brings transactions, but not how they ended, and not every one of them runs here. The validators' snapshots tell it about a minute later, and it counts once two of them say the same. Until then `getTransaction` answers with `meta: null`, and `getSignatureStatuses` with `null`, as for a transaction that is in no block. With `includeUnverified: true` it says that the transaction is in a block and that its outcome is not known. After that, `meta` has the error and the fee. Balances and logs are not recorded, so they stay empty. What is not known is never shown as a success.
 
-Transactions with a Jito tip also go to Jito's block engine, which is where validators take them from. The speed comparisons on [`/race`](https://bloodclient.app/race) and [`/rpc`](https://bloodclient.app/rpc) ask another RPC, the one you pick, from your browser and only when you press the button. Apart from that, nothing here asks another service.
+Transactions with a Jito tip also go to Jito's block engine, which is where validators take them from. The speed comparisons on [`/race`](https://bloodclient.app/race) and [`/rpc`](https://bloodclient.app/rpc) ask another RPC, the one you pick, from your browser and only when you press the button. Apart from that and the pictures of the coins, nothing here asks another service.
 
 ## What is in here
 
