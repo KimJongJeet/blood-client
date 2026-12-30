@@ -115,7 +115,7 @@ Mainnet runs **version 1** at `PLafnwrJGwLXdytfQE37dTrVnjRii9gbGUkt88ioFqm`: 16,
 
 ```sh
 git checkout 3085332
-RPC_URL=https://your-mainnet-rpc npm run amm verify
+RPC_URL=https://node.bloodclient.app/state/rpc npm run amm verify
 ```
 
 [docs/amm.md](docs/amm.md) has the formulas, the instructions and the tests.
