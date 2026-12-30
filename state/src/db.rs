@@ -6241,6 +6241,11 @@ impl StateDb {
         &self.path
     }
 
+    /// Makes sure that the log is on disk, and with it everything that was written.
+    pub fn sync_log(&self) -> Result<()> {
+        self.db.flush_wal(true).context("failed to write the log to disk")
+    }
+
     /// Takes the ready mark back: the full snapshot no longer carries what lies on top of it.
     pub fn clear_snapshot_ready(&self) -> Result<()> {
         let cf_meta = self.cf(CF_META)?;

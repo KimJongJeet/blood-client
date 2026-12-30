@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 fn bind_tcp_listener(bind_addr: &str) -> Result<TcpListener> {
@@ -565,7 +565,7 @@ async fn async_main() -> Result<()> {
         }
     }
 
-    // Cancel background tasks and drop remaining Arc<StateDb> handles so RocksDB flushes cleanly.
+    // Cancel the background tasks, so that nothing new is written.
     shutdown_flag.store(true, Ordering::Release);
     tap_handle.abort();
     spec_handle.abort();
@@ -583,21 +583,67 @@ async fn async_main() -> Result<()> {
     let _ = results_handle.await;
     let _ = prophet_handle.await;
     let _ = bls_scanner_handle.await;
-    drop(app_state);
-    drop(rpc);
-    drop(schedule);
-    drop(jito);
-    drop(zk);
-    drop(hub);
-    drop(db);
+    leave(&db)
+}
 
-    info!("blood-state shutdown complete; RocksDB closed cleanly");
-    Ok(())
+/// Ends the process as soon as the log of the database is on disk. Blocking tasks and the database's own threads
+/// still work then, and to wait for them takes minutes. What they do not finish is done after the next start.
+fn leave(db: &StateDb) -> ! {
+    let code = match db.sync_log() {
+        Ok(()) => {
+            info!("blood-state shutdown complete; everything is written");
+            0
+        }
+        Err(err) => {
+            error!(error = format!("{err:#}"), "blood-state ends, but its log may not be on disk");
+            1
+        }
+    };
+    // `std::process::exit` takes RocksDB down while its threads still use it.
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 #[cfg(test)]
 mod main_tests {
     use super::*;
+
+    #[test]
+    fn nothing_that_still_runs_holds_the_end_up() {
+        const FOLDER: &str = "BLOOD_STATE_LEAVE_TEST";
+        if let Some(folder) = std::env::var_os(FOLDER) {
+            // This is the process that has to end.
+            let db = Arc::new(StateDb::open(std::path::Path::new(&folder), 8).unwrap());
+            db.put_bank_supply(7, 1_000).unwrap();
+            build_tokio_runtime_with_workers(Some(2)).unwrap().block_on(async {
+                let held = Arc::clone(&db);
+                tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(Duration::from_secs(600));
+                    drop(held);
+                });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                leave(&db)
+            })
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "main_tests::nothing_that_still_runs_holds_the_end_up"])
+            .env(FOLDER, dir.path())
+            .spawn()
+            .unwrap();
+        let ended = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            child.try_wait().unwrap()
+        });
+        let _ = child.kill();
+        assert!(ended.expect("the process still runs").success());
+        let db = StateDb::open(dir.path(), 8).unwrap();
+        assert_eq!(db.get_bank_supply().unwrap(), Some((7, 1_000)));
+    }
 
     #[test]
     fn build_tokio_runtime_accepts_explicit_and_default_worker_counts() {
