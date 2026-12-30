@@ -5,7 +5,7 @@ use super::calls::{read, Changes};
 use super::hash::{above, empty};
 use super::reader::calls_of_run;
 use super::trees::QUEUE;
-use super::{ACCOUNT_COMPRESSION_PROGRAM_ID, LIGHT_V1_STATE_TREE_DISCRIMINATOR};
+use super::{ACCOUNT_COMPRESSION_PROGRAM_ID, LIGHT_TREE_AUTHORITY, LIGHT_V1_STATE_TREE_DISCRIMINATOR};
 use crate::solana::{parse_transaction_with_lookup, ParsedTx};
 use crate::types::{decode_base58_32, decode_pubkey, StoredAccount, StoredTx};
 use base64::engine::general_purpose::STANDARD;
@@ -154,6 +154,7 @@ impl Written {
         let mut data = vec![0; upper_at + 32 * upper_nodes];
         let mut put = |at: usize, bytes: &[u8]| data[at..at + bytes.len()].copy_from_slice(bytes);
         put(0, &LIGHT_V1_STATE_TREE_DISCRIMINATOR);
+        put(8, &LIGHT_TREE_AUTHORITY);
         let newest = self.seq as usize % self.ring;
         let count = self.changes.len().min(self.ring);
         let numbers = [
@@ -247,6 +248,7 @@ pub(crate) fn queue_data(tree: &Key, first: u32, leaves: &[Key]) -> Vec<u8> {
     let mut data = vec![0; LISTS + 2 * (16 + 32 * fits)];
     let mut put = |at: usize, bytes: &[u8]| data[at..at + bytes.len()].copy_from_slice(bytes);
     put(0, &QUEUE);
+    put(8, &LIGHT_TREE_AUTHORITY);
     put(160, tree);
     let older: Vec<Key> = (0..leaves.len()).map(|n| [n as u8 + 1; 32]).collect();
     for (head, list, first, leaves) in [

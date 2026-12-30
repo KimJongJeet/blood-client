@@ -8,7 +8,8 @@ use super::hash::Leaves;
 use super::trees::{climb, Queue, Tree, QUEUE};
 use super::{
     TreeRootSnapshot, ZkWatcher, ACCOUNT_COMPRESSION_PROGRAM_ID, CANONICAL_TREES, LIGHT_SYSTEM_PROGRAM_ID,
-    LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR, LIGHT_V1_STATE_TREE_DISCRIMINATOR, LIGHT_V2_BATCHED_TREE_DISCRIMINATOR,
+    LIGHT_TREE_AUTHORITY, LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR, LIGHT_V1_STATE_TREE_DISCRIMINATOR,
+    LIGHT_V2_BATCHED_TREE_DISCRIMINATOR,
 };
 use crate::db::{Kind, Most, Rows, StateDb, Wanted};
 use crate::proof::encode_hex;
@@ -186,14 +187,15 @@ impl ZkWatcher {
         let changed_since = looked_at.map_or(0, |(slot, _)| slot.saturating_sub(LATE_SLOTS));
         let picture = db.picture_as_it_is();
         let most = Most { bytes: TREES_AT_ONCE, ..Most::everything() };
+        // With the place at which each kind names its authority.
         let kinds = [
-            LIGHT_V1_STATE_TREE_DISCRIMINATOR,
-            LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR,
-            LIGHT_V2_BATCHED_TREE_DISCRIMINATOR,
-            QUEUE,
+            (LIGHT_V1_STATE_TREE_DISCRIMINATOR, 8),
+            (LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR, 8),
+            (LIGHT_V2_BATCHED_TREE_DISCRIMINATOR, 16),
+            (QUEUE, 8),
         ];
-        for kind in kinds {
-            let memcmp = vec![(0, kind.to_vec())];
+        for (kind, place) in kinds {
+            let memcmp = vec![(0, kind.to_vec()), (place, LIGHT_TREE_AUTHORITY.to_vec())];
             let wanted =
                 Wanted { program: ACCOUNT_COMPRESSION_PROGRAM_ID, memcmp, changed_since, ..Wanted::default() };
             let mut after = None;
@@ -945,7 +947,10 @@ pub(crate) mod tests {
         let mut grown = Grown::new();
         grown.put(0, [4; 32]);
         let not_a_tree = account(ACCOUNT_COMPRESSION_PROGRAM_ID, 90, vec![9; 64]);
-        let (db, _dir) = state(5_000, &[(TREE, grown.account(90, 4)), ([0x55; 32], not_a_tree)]);
+        let mut of_somebody_else = grown.account(90, 4);
+        of_somebody_else.data[8] ^= 1;
+        let accounts = [(TREE, grown.account(90, 4)), ([0x55; 32], not_a_tree), ([0x66; 32], of_somebody_else)];
+        let (db, _dir) = state(5_000, &accounts);
         let zk = ZkWatcher::new();
         zk.look_at_trees(&db).unwrap();
         let trees = zk.known_trees();

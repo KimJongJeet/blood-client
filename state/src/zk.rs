@@ -32,6 +32,11 @@ pub const LIGHT_SYSTEM_PROGRAM_ID: [u8; 32] =
 pub const ACCOUNT_COMPRESSION_PROGRAM_ID: [u8; 32] =
     decode_base58_32("compr6CUsB5m2jS4Y3831ztGSTnDpnKJTKS95d64XVq");
 
+/// The authority that all trees of Light name (`24rt4RgeyjUCWGS2eF7L7gyNMuz6JWdqYpAvb1KRoHxs`). Who has a tree of his own
+/// in the same program can put into it whatever he likes.
+pub const LIGHT_TREE_AUTHORITY: [u8; 32] =
+    decode_base58_32("24rt4RgeyjUCWGS2eF7L7gyNMuz6JWdqYpAvb1KRoHxs");
+
 /// Light Compressed Token Program (`cTokenmWW8bLPjZEBAUgYy3zKxQZW6VKi7bqNFEVv3m`).
 pub const LIGHT_COMPRESSED_TOKEN_PROGRAM_ID: [u8; 32] =
     decode_base58_32("cTokenmWW8bLPjZEBAUgYy3zKxQZW6VKi7bqNFEVv3m");
