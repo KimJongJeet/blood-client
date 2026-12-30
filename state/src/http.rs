@@ -5,9 +5,10 @@ use crate::jito::{
     JITO_TIP_ACCOUNTS,
 };
 use crate::proof::{
-    build_epoch_validators_json, build_tier1_block_proof_json, build_tier2_account_proof_json,
+    build_epoch_validators_json, build_tier1_block_proof_json,
     build_unanchored_block_fallback_json, encode_hex, PROOF_TIER_ATTESTATION, PROOF_TIER_L1,
 };
+use crate::rpc::exact::{self, NotExact, ReadAt};
 use crate::rpc::{
     handle_rpc_get, handle_rpc_options, handle_rpc_post, RpcEngine, RpcGetQuery,
 };
@@ -16,7 +17,7 @@ use crate::snapshot::{run_snapshot_bootstrap, SnapshotConfig};
 use crate::solana::{parse_transaction, parse_upgradeable_programdata_address};
 use crate::types::{
     decode_base58_32, decode_pubkey, decode_signature, encode_pubkey, encode_signature,
-    SnapshotProgress, StateStats, StoredAccount, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
+    parse_token_account_meta, SnapshotProgress, StateStats, StoredAccount, SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
 };
 use crate::zk::ZkWatcher;
@@ -50,7 +51,7 @@ const MAX_SEED_ACCOUNT_DATA: usize = 10 * 1024 * 1024;
 const SEED_BODY_LIMIT: usize = 8 * 1024 * 1024;
 const RPC_BODY_LIMIT: usize = 262_144;
 const DEFAULT_TOKENS_LIMIT: usize = 200;
-const MAX_TOKENS_LIMIT: usize = 500;
+const MAX_TOKENS_LIMIT: usize = crate::rpc::MAX_LIST_ACCOUNTS;
 const DEFAULT_SIGS_LIMIT: usize = 50;
 const MAX_SIGS_LIMIT: usize = 1_000;
 const BS01_MAGIC: &[u8; 4] = b"BS01";
@@ -1011,12 +1012,19 @@ struct TokenAccountItemResponse {
     lamports: u64,
     data_base64: String,
     decimals: Option<u8>,
+    /// Whether the account is known exactly as it was at `slot`.
+    exact: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TokensResponse {
+    /// The list is the one of this slot.
     slot: u64,
+    exact_slot: u64,
+    /// The newest recorded block.
+    tip: u64,
+    /// False if token accounts may be missing: while the full snapshot is loading, or beyond `limit`.
     complete: bool,
     tokens: Vec<TokenAccountItemResponse>,
 }
@@ -2416,27 +2424,17 @@ async fn handle_v1_proof_account(
             serde_json::json!({ "ok": false, "error": "invalid Solana pubkey" }).to_string(),
         );
     };
-    let db = Arc::clone(&state.db);
-    let signer = Arc::clone(state.rpc.proof_signer());
-    let active_bls = state.schedule.active_bls_set();
-
-    match tokio::task::spawn_blocking(move || {
-        let head = head_slot(&db);
-        let acct = db.get_account(&pk).ok().flatten();
-        build_tier2_account_proof_json(&db, &signer, &pk, acct.as_ref(), head, active_bls.as_ref())
-    })
-    .await
-    {
+    match state.rpc.account_receipt(pk).await {
         Ok(val) => {
             cors_proof_json_response(StatusCode::OK, "no-store", Some(PROOF_TIER_ATTESTATION), val)
         }
-        Err(e) => cors_json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "no-store",
-            None,
-            serde_json::json!({ "ok": false, "error": format!("account proof task error: {e}") })
-                .to_string(),
-        ),
+        Err(why) => {
+            let mut body = serde_json::json!({ "ok": false, "error": why.message() });
+            if let (Some(body), Some(Value::Object(data))) = (body.as_object_mut(), why.data()) {
+                body.extend(data);
+            }
+            cors_json_response(StatusCode::SERVICE_UNAVAILABLE, "no-store", None, body.to_string())
+        }
     }
 }
 
@@ -3977,97 +3975,98 @@ async fn handle_get_tokens(
         .unwrap_or(DEFAULT_TOKENS_LIMIT)
         .min(MAX_TOKENS_LIMIT);
 
-    let db = Arc::clone(&state.db);
-    let resp = tokio::task::spawn_blocking(move || -> anyhow::Result<TokensResponse> {
-        let head = head_slot(db.as_ref());
-        let complete = db.is_snapshot_ready();
-
-        if unsupported_program || limit == 0 {
-            return Ok(TokensResponse {
-                slot: head,
-                complete,
-                tokens: Vec::new(),
-            });
+    let read = move |db: &StateDb| {
+        if unsupported_program {
+            return Ok((Vec::new(), false));
         }
+        read_owner_tokens(db, &owner_key, mint_filter.as_ref(), program_filter, limit)
+    };
 
-        let entries = db.get_owner_tokens(&owner_key, mint_filter.as_ref(), program_filter, limit)?;
-        if entries.is_empty() {
-            return Ok(TokensResponse {
-                slot: head,
-                complete,
-                tokens: Vec::new(),
-            });
-        }
-
-        let token_keys: Vec<[u8; 32]> = entries.iter().map(|e| e.token_account).collect();
-        let token_accounts = db.get_accounts_batch(&token_keys)?;
-
-        // Batch-read unique mint accounts from NVMe to provide accurate SPL/T22 decimals at 0 RPC.
-        let mut unique_mints: Vec<[u8; 32]> = Vec::new();
-        let mut seen_mints: HashSet<[u8; 32]> = HashSet::new();
-        for e in &entries {
-            if seen_mints.insert(e.mint) {
-                unique_mints.push(e.mint);
+    let db = &state.db;
+    let (slot, (tokens, cut), whole) =
+        match exact::read_list(db, owner_key, ReadAt::default(), read).await {
+            Ok((slot, found)) => (slot, found, true),
+            // The site may show what there is, as long as it says that something may be missing.
+            Err(NotExact::Unknown { exact_slot, .. }) => {
+                let task_db = Arc::clone(db);
+                let found = tokio::task::spawn_blocking(move || read(&task_db))
+                    .await
+                    .map_err(|e| {
+                        error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}"))
+                    })?
+                    .map_err(|e| {
+                        error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}"))
+                    })?;
+                (exact_slot, found, false)
             }
-        }
-        let mint_accounts = db.get_accounts_batch(&unique_mints)?;
-        let mut mint_decimals: HashMap<[u8; 32], u8> = HashMap::with_capacity(unique_mints.len());
-        for (mint_pk, maybe_acct) in unique_mints.into_iter().zip(mint_accounts.into_iter()) {
-            if let Some(acct) = maybe_acct {
-                if let Some(dec) = parse_spl_mint_decimals(&acct) {
-                    mint_decimals.insert(mint_pk, dec);
-                }
+            Err(why) => {
+                return Err(error_response(StatusCode::INTERNAL_SERVER_ERROR, why.message()))
             }
-        }
+        };
 
-        let owner_b58 = encode_pubkey(&owner_key);
-        let spl_b58 = encode_pubkey(&SPL_TOKEN_PROGRAM_ID);
-        let t22_b58 = encode_pubkey(&TOKEN_2022_PROGRAM_ID);
+    Ok(Json(TokensResponse {
+        slot,
+        exact_slot: slot,
+        tip: db.indexed_slot().max(slot),
+        complete: whole && !cut,
+        tokens,
+    }))
+}
 
-        let mut tokens = Vec::with_capacity(entries.len());
-        let mut max_slot = head;
+/// The first `limit` token accounts of an owner, and whether there are more.
+fn read_owner_tokens(
+    db: &StateDb,
+    owner: &[u8; 32],
+    mint_filter: Option<&[u8; 32]>,
+    program_filter: Option<u8>,
+    limit: usize,
+) -> anyhow::Result<(Vec<TokenAccountItemResponse>, bool)> {
+    let mut entries = db.get_owner_tokens(owner, mint_filter, program_filter, limit + 1)?;
+    let cut = entries.len() > limit;
+    entries.truncate(limit);
 
-        for (entry, maybe_acct) in entries.into_iter().zip(token_accounts.into_iter()) {
-            let Some(acct) = maybe_acct else {
-                continue;
-            };
-            if acct.lamports == 0 {
-                continue;
+    let keys: Vec<[u8; 32]> = entries.iter().map(|e| e.token_account).collect();
+    let read = db.read_exact(&keys)?;
+
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let mints: Vec<[u8; 32]> = entries
+        .iter()
+        .map(|e| e.mint)
+        .filter(|mint| seen.insert(*mint))
+        .collect();
+    let mint_decimals: HashMap<[u8; 32], u8> = mints
+        .iter()
+        .zip(db.multi_get_accounts_arc(&mints)?)
+        .filter_map(|(mint, row)| Some((*mint, parse_spl_mint_decimals(row.as_deref()?)?)))
+        .collect();
+
+    let owner_b58 = encode_pubkey(owner);
+    let exact_slot = read.exact_slot;
+    let tokens = entries
+        .into_iter()
+        .zip(read.accounts)
+        .filter_map(|(entry, account)| {
+            // The row counts, its place in the index may be a layer older.
+            let row = account.row.filter(|row| row.lamports > 0)?;
+            let (mint, holder, amount, _) = parse_token_account_meta(&row.owner, &row.data)?;
+            if holder != *owner {
+                return None;
             }
-            let item_slot = acct.slot.max(entry.slot);
-            if item_slot > max_slot {
-                max_slot = item_slot;
-            }
-            let program = if entry.program == TOKEN_PROGRAM_TAG_2022 {
-                t22_b58.clone()
-            } else {
-                spl_b58.clone()
-            };
-            let data_base64 = base64::engine::general_purpose::STANDARD.encode(&acct.data);
-            tokens.push(TokenAccountItemResponse {
+            Some(TokenAccountItemResponse {
                 pubkey: encode_pubkey(&entry.token_account),
-                mint: encode_pubkey(&entry.mint),
+                mint: encode_pubkey(&mint),
                 owner: owner_b58.clone(),
-                amount: entry.amount.to_string(),
-                program,
-                slot: item_slot,
-                lamports: acct.lamports,
-                data_base64,
-                decimals: mint_decimals.get(&entry.mint).copied(),
-            });
-        }
-
-        Ok(TokensResponse {
-            slot: max_slot,
-            complete,
-            tokens,
+                amount: amount.to_string(),
+                program: encode_pubkey(&row.owner),
+                slot: if account.exact { exact_slot } else { row.slot },
+                lamports: row.lamports,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&row.data),
+                decimals: mint_decimals.get(&mint).copied(),
+                exact: account.exact,
+            })
         })
-    })
-    .await
-    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("task error: {e}")))?
-    .map_err(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, format!("db error: {e}")))?;
-
-    Ok(Json(resp))
+        .collect();
+    Ok((tokens, cut))
 }
 
 async fn handle_get_signatures(
@@ -6852,6 +6851,18 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
             }],
         )
         .unwrap();
+
+        // Until the snapshot is in, nobody knows whether there is such an account.
+        let early = client
+            .get(format!("{base}/v1/proof/account/{}", encode_pubkey(&alice)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(early.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let early: Value = early.json().await.unwrap();
+        assert_eq!((&early["ok"], &early["exactSlot"]), (&Value::Bool(false), &serde_json::json!(0)));
+        assert!(early.get("exists").is_none());
+        db.set_snapshot_ready(900_001).unwrap();
 
         // 1. /v1/alpenglow & /state/v1/alpenglow
         for p in ["/v1/alpenglow", "/state/v1/alpenglow"] {

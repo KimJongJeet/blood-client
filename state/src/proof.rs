@@ -11,7 +11,9 @@
 
 use crate::db::StateDb;
 use crate::manifest::EpochBlsSet;
-use crate::types::{encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx};
+use crate::types::{
+    encode_pubkey, encode_signature, AddrSigEntry, StoredAccount, StoredBlock, StoredTx,
+};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,9 @@ const SHRED_SIZE: usize = 1203;
 const SHRED_SEAL_LEN: usize = 64;
 const SHRED_DATA_HEADER_LEN: usize = 88;
 const SHRED_SET_SIZE: u32 = 32;
+
+/// A receipt is anchored to a block at most this many slots before its own: leaders skip some.
+const MAX_ANCHOR_STEPS_BACK: u64 = 32;
 
 /// Domain prefix for V2 full-field account state commitments (`compute_account_commitment_v2`).
 const ACCOUNT_STATE_V2_PREFIX: &[u8] = b"BLOOD_ACCOUNT_STATE_V2";
@@ -2228,42 +2233,68 @@ pub fn encode_account_receipt_v2(
     out
 }
 
+/// The newest indexed transaction that names `pubkey` and is not later than `slot`. An account that
+/// thousands of later ones name gets none.
+fn last_transaction_at(db: &StateDb, pubkey: &[u8; 32], slot: u64) -> Option<AddrSigEntry> {
+    let mut before: Option<[u8; 64]> = None;
+    for limit in [1, 1_000, 1_000, 1_000, 1_000] {
+        let mut page = db
+            .get_signatures_for_address(pubkey, limit, before.as_ref(), None)
+            .ok()?;
+        if let Some(at) = page.iter().position(|entry| entry.slot <= slot) {
+            return Some(page.swap_remove(at));
+        }
+        before = Some(page.last()?.signature);
+    }
+    None
+}
+
 /// Builds a brutally honest Tier-2 (`FRAUD_PROVABLE_ATTESTATION`) V2 proof for an account or balance,
 /// committing every user-visible field into `BLOOD_ACCOUNT_STATE_V2` and `BLOOD_PROOF_RECEIPT_V2`,
 /// isolating all decorative/unsigned metadata inside `"unverified"`, and NEVER fabricating an L1
 /// `AccountsLtHash` inclusion proof.
+///
+/// `slot` is what gets signed: `acct`, or that there is no such account, must be known to be exactly
+/// right at this slot (`rpc::exact::read_accounts`), and nothing later than it goes into the receipt.
 pub fn build_tier2_account_proof_json(
     db: &StateDb,
     signer: &ProofSigner,
     pubkey: &[u8; 32],
     acct: Option<&StoredAccount>,
-    head_slot: u64,
+    slot: u64,
     epoch_bls: Option<&EpochBlsSet>,
 ) -> Value {
-    let eff_slot = acct.map(|a| head_slot.max(a.slot)).unwrap_or(head_slot);
-    let default_sure = db.is_snapshot_ready();
-    let default_stale = false;
-    let (account_hash, data_sha256) =
-        compute_account_commitment_v2(pubkey, eff_slot, acct, default_sure, default_stale);
+    let exact = acct.map(|a| StoredAccount {
+        slot: a.slot.min(slot),
+        sure: true,
+        stale: false,
+        ..a.clone()
+    });
+    let acct = exact.as_ref();
+    let (account_hash, data_sha256) = compute_account_commitment_v2(pubkey, slot, acct, true, false);
 
-    // Most recent indexed signature touching this pubkey.
-    let last_write = db
-        .get_signatures_for_address(pubkey, 1, None, None)
-        .ok()
-        .and_then(|mut v| v.pop());
+    let last_write = last_transaction_at(db, pubkey, slot);
     let last_write_sig = last_write.as_ref().map(|e| encode_signature(&e.signature));
     let last_write_slot = last_write.as_ref().map(|e| e.slot);
 
-    // Attach Tier-1 L1 block anchor (prefer account's last-write slot, then account slot, then latest CF_PROOFS slot).
-    let anchor_record = last_write_slot
-        .and_then(|s| db.get_block_proof(s).ok().flatten())
-        .or_else(|| acct.and_then(|a| db.get_block_proof(a.slot).ok().flatten()))
-        .or_else(|| db.get_block_proof(eff_slot).ok().flatten())
-        .or_else(|| db.get_latest_block_proof().ok().flatten());
-
-    let l1_block_anchor = anchor_record
-        .as_ref()
-        .map(|rec| build_tier1_block_proof_json(db, rec, "block", 0, epoch_bls, None));
+    // Attach a Tier-1 L1 block anchor (prefer the last transaction's slot, then the newest block up to
+    // `slot`), if possible one whose block proof has everything that it takes to check it.
+    let mut anchors = last_write_slot
+        .into_iter()
+        .chain((slot.saturating_sub(MAX_ANCHOR_STEPS_BACK)..=slot).rev())
+        .filter_map(|s| db.get_block_proof(s).ok().flatten())
+        .take(3)
+        .map(|rec| {
+            let proof = build_tier1_block_proof_json(db, &rec, "block", 0, epoch_bls, None);
+            (rec, proof)
+        });
+    let first = anchors.next();
+    let provable = |anchor: &(StoredBlockProof, Value)| anchor.1.get("shredLeaf").is_some();
+    let anchor = match first {
+        Some(first) if !provable(&first) => anchors.find(provable).or(Some(first)),
+        first => first,
+    };
+    let (anchor_record, l1_block_anchor) = anchor.unzip();
 
     let anchor_block_id = anchor_record
         .as_ref()
@@ -2275,18 +2306,7 @@ pub fn build_tier2_account_proof_json(
         .unwrap_or([0u8; 32]);
     let anchor_slot = anchor_record.as_ref().map(|r| r.slot).unwrap_or(0);
 
-    let (
-        exists,
-        lamports,
-        owner,
-        executable,
-        rent_epoch,
-        space,
-        account_slot,
-        sure,
-        stale,
-        closed_at_slot,
-    ) = match acct {
+    let (exists, lamports, owner, executable, rent_epoch, space, account_slot, closed_at_slot) = match acct {
         Some(a) if a.lamports > 0 => (
             true,
             a.lamports,
@@ -2295,43 +2315,19 @@ pub fn build_tier2_account_proof_json(
             a.rent_epoch,
             a.data.len(),
             Some(a.slot),
-            a.sure,
-            a.stale,
             None,
         ),
-        Some(a) => (
-            false,
-            0,
-            None,
-            false,
-            0,
-            0,
-            None,
-            a.sure,
-            a.stale,
-            Some(a.slot),
-        ),
-        None => (
-            false,
-            0,
-            None,
-            false,
-            0,
-            0,
-            None,
-            default_sure,
-            default_stale,
-            None,
-        ),
+        Some(a) => (false, 0, None, false, 0, 0, None, Some(a.slot)),
+        None => (false, 0, None, false, 0, 0, None, None),
     };
 
     let ts_ms = now_unix_ms();
     let receipt_payload = encode_account_receipt_v2(
         pubkey,
-        eff_slot,
+        slot,
         &account_hash,
-        sure,
-        stale,
+        true,
+        false,
         anchor_slot,
         &anchor_block_id,
         &anchor_bank_hash,
@@ -2372,7 +2368,7 @@ pub fn build_tier2_account_proof_json(
         "tier": PROOF_TIER_ATTESTATION,
         "kind": "account",
         "pubkey": encode_pubkey(pubkey),
-        "slot": eff_slot,
+        "slot": slot,
         "exists": exists,
         "lamports": lamports,
         "owner": owner,
@@ -2381,8 +2377,8 @@ pub fn build_tier2_account_proof_json(
         "space": space,
         "dataSha256": data_sha256.map(|h| encode_pubkey(&h)),
         "accountSlot": account_slot,
-        "sure": sure,
-        "stale": stale,
+        "sure": true,
+        "stale": false,
         "accountHash": encode_pubkey(&account_hash),
         "anchorSlot": anchor_slot,
         "anchorBlockId": encode_pubkey(&anchor_block_id),

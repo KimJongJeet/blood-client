@@ -9,12 +9,13 @@
 
 use crate::db::StateDb;
 use crate::events::{GrpcStreamEvent, SubscriptionHub, DEFAULT_SHREDSTREAM_MAX_SUBS};
-use crate::rpc::RpcEngine;
+use crate::rpc::{RpcEngine, ERR_INVALID_PARAMS};
 use crate::solana::filter_bincode_entries_by_programs;
-use crate::types::{decode_pubkey, decode_signature, encode_pubkey};
+use crate::types::{decode_pubkey, decode_signature};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use prost::Message;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
@@ -715,7 +716,6 @@ impl ActiveSubscription {
 
 #[derive(Clone)]
 pub struct BloodGeyserService {
-    db: Arc<StateDb>,
     hub: Arc<SubscriptionHub>,
     rpc: Arc<RpcEngine>,
     auth_token: String,
@@ -723,13 +723,12 @@ pub struct BloodGeyserService {
 
 impl BloodGeyserService {
     pub fn new(
-        db: Arc<StateDb>,
+        _db: Arc<StateDb>,
         hub: Arc<SubscriptionHub>,
         rpc: Arc<RpcEngine>,
         auth_token: String,
     ) -> Self {
         Self {
-            db,
             hub,
             rpc,
             auth_token,
@@ -752,14 +751,42 @@ impl BloodGeyserService {
         }
     }
 
-    fn current_slot(&self) -> u64 {
-        let s = self.db.indexed_slot();
-        if s > 0 {
-            s
-        } else {
-            self.db.snapshot_slot()
-        }
+    /// Asks our own JSON-RPC, so that both ways in always say the same. What it does not know
+    /// exactly is an error here too.
+    async fn ask(
+        &self,
+        method: &str,
+        mut params: Vec<Value>,
+        commitment: Option<i32>,
+    ) -> Result<Value, Status> {
+        let level = match commitment.unwrap_or(0) {
+            0 => "processed",
+            1 => "confirmed",
+            2 => "finalized",
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "unknown commitment level {other}"
+                )))
+            }
+        };
+        params.push(json!({ "commitment": level }));
+        self.rpc
+            .call(method, Value::Array(params))
+            .await
+            .map_err(|(code, message)| {
+                if code == ERR_INVALID_PARAMS {
+                    Status::invalid_argument(message)
+                } else {
+                    Status::unavailable(message)
+                }
+            })
     }
+}
+
+fn number(value: &Value) -> Result<u64, Status> {
+    value
+        .as_u64()
+        .ok_or_else(|| Status::unavailable("the answer has no such number"))
 }
 
 impl NamedService for BloodGeyserService {
@@ -863,9 +890,9 @@ impl UnaryService<GetSlotRequest> for GetSlotSvc {
         let svc = self.0.clone();
         Box::pin(async move {
             svc.check_auth(&request)?;
-            Ok(Response::new(GetSlotResponse {
-                slot: svc.current_slot(),
-            }))
+            let commitment = request.into_inner().commitment;
+            let slot = number(&svc.ask("getSlot", Vec::new(), commitment).await?)?;
+            Ok(Response::new(GetSlotResponse { slot }))
         })
     }
 }
@@ -879,9 +906,9 @@ impl UnaryService<GetBlockHeightRequest> for GetBlockHeightSvc {
         let svc = self.0.clone();
         Box::pin(async move {
             svc.check_auth(&request)?;
-            Ok(Response::new(GetBlockHeightResponse {
-                block_height: svc.current_slot(),
-            }))
+            let commitment = request.into_inner().commitment;
+            let block_height = number(&svc.ask("getBlockHeight", Vec::new(), commitment).await?)?;
+            Ok(Response::new(GetBlockHeightResponse { block_height }))
         })
     }
 }
@@ -895,19 +922,16 @@ impl UnaryService<GetLatestBlockhashRequest> for GetLatestBlockhashSvc {
         let svc = self.0.clone();
         Box::pin(async move {
             svc.check_auth(&request)?;
-            let slot = svc.current_slot();
-            let blockhash = svc
-                .db
-                .get_block(slot)
-                .ok()
-                .flatten()
-                .map(|b| b.blockhash)
-                .unwrap_or_else(|| encode_pubkey(&[0u8; 32]));
-            let _ = &svc.rpc;
+            let commitment = request.into_inner().commitment;
+            let latest = svc.ask("getLatestBlockhash", Vec::new(), commitment).await?;
+            let value = &latest["value"];
             Ok(Response::new(GetLatestBlockhashResponse {
-                slot,
-                blockhash,
-                last_valid_block_height: slot.saturating_add(150),
+                slot: number(&latest["context"]["slot"])?,
+                blockhash: value["blockhash"]
+                    .as_str()
+                    .ok_or_else(|| Status::unavailable("the answer has no blockhash"))?
+                    .to_string(),
+                last_valid_block_height: number(&value["lastValidBlockHeight"])?,
             }))
         })
     }
@@ -922,24 +946,19 @@ impl UnaryService<IsBlockhashValidRequest> for IsBlockhashValidSvc {
         let svc = self.0.clone();
         Box::pin(async move {
             svc.check_auth(&request)?;
-            let want = request.into_inner().blockhash;
-            let slot = svc.current_slot();
-            let mut valid = false;
-            let min_slot = slot.saturating_sub(150);
-            let mut s = slot;
-            while s >= min_slot && s > 0 {
-                if let Ok(Some(b)) = svc.db.get_block(s) {
-                    if b.blockhash == want {
-                        valid = true;
-                        break;
-                    }
-                }
-                if s == 0 {
-                    break;
-                }
-                s -= 1;
-            }
-            Ok(Response::new(IsBlockhashValidResponse { slot, valid }))
+            let IsBlockhashValidRequest {
+                blockhash,
+                commitment,
+            } = request.into_inner();
+            let answer = svc
+                .ask("isBlockhashValid", vec![json!(blockhash)], commitment)
+                .await?;
+            Ok(Response::new(IsBlockhashValidResponse {
+                slot: number(&answer["context"]["slot"])?,
+                valid: answer["value"]
+                    .as_bool()
+                    .ok_or_else(|| Status::unavailable("the answer does not say"))?,
+            }))
         })
     }
 }
@@ -1282,10 +1301,115 @@ mod tests {
     use crate::events::{EarlyTxEvent, LiveAccountChange, LiveBlockEvent};
     use crate::jito::{JitoConfig, JitoRelay};
     use crate::schedule::ScheduleManager;
-    use crate::types::StoredBlock;
+    use crate::types::{encode_pubkey, StoredBlock};
     use tempfile::tempdir;
     use tokio::net::TcpListener;
     use tokio_stream::wrappers::TcpListenerStream;
+
+    /// What the JSON-RPC does not know is an error here too: no slot in the place of a height, and
+    /// no blockhash that there never was.
+    #[tokio::test]
+    async fn unary_answers_are_the_ones_of_the_json_rpc() {
+        let hash = encode_pubkey(&[0x57; 32]);
+        let node = {
+            let (live, latest, valid) = (hash.clone(), hash.clone(), hash.clone());
+            axum::Router::new()
+                .route(
+                    "/live",
+                    axum::routing::get(move || async move {
+                        axum::Json(json!({
+                            "slot": 487_800_009u64, "blockHeight": 465_100_009u64, "blockhash": live,
+                        }))
+                    }),
+                )
+                .route(
+                    "/blockhash",
+                    axum::routing::get(move || async move {
+                        axum::Json(json!({
+                            "slot": 487_800_009u64, "blockhash": latest,
+                            "blockHeight": 465_100_009u64, "lastValidBlockHeight": 465_100_159u64,
+                        }))
+                    }),
+                )
+                .route(
+                    "/blockhash/:hash",
+                    axum::routing::get(move |asked: axum::extract::Path<String>| async move {
+                        axum::Json(json!({ "slot": 487_800_009u64, "valid": asked.0 == valid }))
+                    }),
+                )
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, node).await });
+
+        let mut answered = 0;
+        for url in [node_url, String::new()] {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(StateDb::open(dir.path(), 16).unwrap());
+            let rpc = Arc::new(RpcEngine::new(
+                Arc::clone(&db),
+                Arc::new(JitoRelay::new(JitoConfig::default()).unwrap()),
+                Arc::new(ScheduleManager::new()),
+                url,
+                String::new(),
+            ));
+            let hub = Arc::new(SubscriptionHub::new());
+            let svc = BloodGeyserService::new(db, hub, Arc::clone(&rpc), String::new());
+            for commitment in [None, Some(1), Some(2)] {
+                let level = ["processed", "confirmed", "finalized"][commitment.unwrap_or(0) as usize];
+                let config = json!({ "commitment": level });
+
+                let ours = GetSlotSvc(svc.clone())
+                    .call(Request::new(GetSlotRequest { commitment }))
+                    .await
+                    .map(|r| json!(r.into_inner().slot));
+                let json = rpc.call("getSlot", json!([config])).await;
+                assert_eq!(ours.ok(), json.ok());
+
+                let ours = GetBlockHeightSvc(svc.clone())
+                    .call(Request::new(GetBlockHeightRequest { commitment }))
+                    .await
+                    .map(|r| json!(r.into_inner().block_height));
+                let json = rpc.call("getBlockHeight", json!([config])).await;
+                assert_eq!(ours.ok(), json.ok());
+
+                let ours = GetLatestBlockhashSvc(svc.clone())
+                    .call(Request::new(GetLatestBlockhashRequest { commitment }))
+                    .await
+                    .map(|r| r.into_inner())
+                    .map(|r| (json!(r.slot), json!(r.blockhash), json!(r.last_valid_block_height)));
+                let json = rpc.call("getLatestBlockhash", json!([config])).await.map(|r| {
+                    let value = &r["value"];
+                    let height = &value["lastValidBlockHeight"];
+                    (r["context"]["slot"].clone(), value["blockhash"].clone(), height.clone())
+                });
+                answered += usize::from(json.is_ok());
+                assert_eq!(ours.ok(), json.ok());
+
+                for (blockhash, valid) in [(&hash, true), (&encode_pubkey(&[0x58; 32]), false)] {
+                    let ours = IsBlockhashValidSvc(svc.clone())
+                        .call(Request::new(IsBlockhashValidRequest {
+                            blockhash: blockhash.clone(),
+                            commitment,
+                        }))
+                        .await
+                        .map(|r| r.into_inner())
+                        .map(|r| (json!(r.slot), json!(r.valid)));
+                    let json = rpc.call("isBlockhashValid", json!([blockhash, config])).await;
+                    let json = json.map(|r| (r["context"]["slot"].clone(), r["value"].clone()));
+                    if let Ok((_, said)) = &json {
+                        assert_eq!(said, &json!(valid));
+                    }
+                    assert_eq!(ours.ok(), json.ok());
+                }
+            }
+
+            let odd = GetSlotRequest { commitment: Some(7) };
+            let status = GetSlotSvc(svc.clone()).call(Request::new(odd)).await.unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        }
+        assert!(answered > 0, "the test must have seen a blockhash");
+    }
 
     #[tokio::test]
     async fn yellowstone_grpc_unary_and_live_subscribe_stream_roundtrip() {
@@ -1314,7 +1438,12 @@ mod tests {
             String::new(),
             String::new(),
         ));
-        let svc = BloodGeyserService::new(Arc::clone(&db), Arc::clone(&hub), rpc, String::new());
+        let svc = BloodGeyserService::new(
+            Arc::clone(&db),
+            Arc::clone(&hub),
+            Arc::clone(&rpc),
+            String::new(),
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1363,16 +1492,20 @@ mod tests {
         assert_eq!(slot_res.slot, 487_800_001);
 
         client.ready().await.unwrap();
-        let bh_res: GetLatestBlockhashResponse = client
+        let bh_res: Result<Response<GetLatestBlockhashResponse>, Status> = client
             .unary(
                 Request::new(GetLatestBlockhashRequest { commitment: Some(1) }),
                 http::uri::PathAndQuery::from_static("/geyser.Geyser/GetLatestBlockhash"),
                 ProstCodec::default(),
             )
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(bh_res.blockhash, encode_pubkey(&[0x55u8; 32]));
+            .await;
+        let json = rpc
+            .call("getLatestBlockhash", json!([{ "commitment": "confirmed" }]))
+            .await;
+        assert_eq!(
+            bh_res.ok().map(|r| json!(r.into_inner().blockhash)),
+            json.ok().map(|r| r["value"]["blockhash"].clone())
+        );
 
         // 2. Bidirectional Subscribe streaming PROCESSED early slot + CONFIRMED account update
         let (sub_tx, sub_rx) = mpsc::channel::<SubscribeRequest>(8);

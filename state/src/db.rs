@@ -5526,27 +5526,9 @@ impl StateDb {
         Ok(())
     }
 
-    /// Slot of the newest snapshot layer that was applied completely.
-    pub fn exact_slot(&self) -> u64 {
-        self.full_slot()
-    }
-
     /// Lowest slot from which the applied layers reach `exact_slot()` without a gap.
     pub fn layer_base(&self) -> u64 {
         self.full_slot()
-    }
-
-    /// Highest slot up to which the recorded blocks connect, parent by parent, from `exact_slot()`.
-    pub fn contiguous_slot(&self) -> u64 {
-        let mut at = self.exact_slot();
-        for slot in at + 1..=self.indexed_slot() {
-            match self.get_block(slot) {
-                Ok(Some(block)) if block.parent_slot == at => at = slot,
-                Ok(Some(block)) if block.parent_slot > at => break,
-                _ => {}
-            }
-        }
-        at
     }
 }
 // <<< End of the stand-ins.

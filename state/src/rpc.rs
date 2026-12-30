@@ -31,7 +31,7 @@ use crate::types::{
     decode_base58_32, decode_pubkey, decode_signature, encode_pubkey, encode_signature,
     parse_token_account_meta, SnapshotProgress, StoredAccount, SPL_TOKEN_PROGRAM_ID,
     SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022, TOKEN_PROGRAM_TAG_SPL,
-    VOTE_PROGRAM_ID,
+    VOTE_PROGRAM_ID, WRAPPED_SOL_MINT,
 };
 use crate::zk::{
     bn254_pairing_check_be, decode_crypto_bytes, format_compressed_account_json,
@@ -60,6 +60,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{debug, warn};
 
+pub(crate) mod exact;
+mod exact_stub;
+use self::exact::{parse_min_context_slot, ExactAccounts, NotExact, ReadAt};
+
 const RPC_API_VERSION: &str = "2.2.0";
 const BLOOD_SOLANA_CORE_VERSION: &str = "blood-client-0.0.23";
 const RPC_PUBLIC_ENDPOINT: &str = "https://rpc.bloodclient.app";
@@ -80,13 +84,11 @@ const MAX_GET_BLOCKS_RANGE: u64 = 500_000;
 const MAX_ACCOUNTS_BATCH: usize = 100;
 const MAX_STATUSES_BATCH: usize = 256;
 const MAX_SIGS_LIMIT: usize = 1_000;
-const MAX_TOKENS_LIMIT: usize = 500;
 const MAX_BUNDLE_TXS: usize = 5;
 const MAX_BUNDLE_STATUS_IDS: usize = 5;
 const MAX_FEE_ACCOUNTS: usize = 128;
 const MAX_BASE58_ACCOUNT_LEN: usize = 128;
 const MAX_TRACKED_BUNDLES: usize = 1_000;
-const SPL_TOKEN_ACCOUNT_RENT_LAMPORTS: u64 = 2_039_280;
 const SPL_TOKEN_ACCOUNT_SPACE: usize = 165;
 
 const NODE_HTTP_TIMEOUT: Duration = Duration::from_millis(2_500);
@@ -162,7 +164,7 @@ const SVM_STALE_MEMO_MAX_PER_SHARD: usize = 256;
 const ERR_PARSE_ERROR: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
-const ERR_INVALID_PARAMS: i64 = -32602;
+pub(crate) const ERR_INVALID_PARAMS: i64 = -32602;
 const ERR_INTERNAL_ERROR: i64 = -32603;
 const ERR_SERVER_ERROR: i64 = -32000;
 const ERR_SEND_ERROR: i64 = -32002;
@@ -173,6 +175,12 @@ const ERR_ACCOUNT_STALE: i64 = -32016;
 const ACCOUNT_STALE_ERROR_MSG: &str = "account state stale pending full SVM replay";
 const UNVERIFIED_TX_ERROR_MSG: &str =
     "unverified transaction execution status pending full SVM replay";
+/// The longest list of token accounts one answer holds. A longer one is refused, not cut.
+pub(crate) const MAX_LIST_ACCOUNTS: usize = 50_000;
+/// How many accounts are read from the program index at a time.
+const GPA_PAGE_ROWS: usize = 10_000;
+const LIST_TOO_LONG_ERROR_MSG: &str =
+    "more than 50000 token accounts match; use getProgramAccountsV2 with cursor pagination";
 const GPA_TRUNCATED_ERROR_MSG: &str = "getProgramAccounts response exceeded cap; use getProgramAccountsV2 with cursor pagination or add dataSize/memcmp filters";
 
 const SUPPORTED_METHODS: &[&str] = &[
@@ -1970,28 +1978,14 @@ impl RpcEngine {
         match method {
             "getBalance" => {
                 let key = parse_fast_get_balance_pubkey(params_raw)?;
-                let cached = self.db.get_account_hot_arc(&key)?;
-                let head = self.head_slot_local();
-                match cached {
-                    Some(acct) => {
-                        if acct.sure && !acct.stale {
-                            return Some((
-                                splice_balance_response_raw(
-                                    id_raw,
-                                    head.max(acct.slot),
-                                    acct.lamports,
-                                ),
-                                "blood-state",
-                            ));
-                        }
-                        None
-                    }
-                    None if self.db.is_snapshot_ready() => Some((
-                        splice_balance_response_raw(id_raw, head, 0),
-                        "blood-state",
-                    )),
-                    None => None,
-                }
+                // Only what is in RAM is answered here, everything else goes the normal way.
+                self.db.get_account_hot_arc(&key)?;
+                let read = exact::read_accounts(&self.db, &[key], ReadAt::default()).ok()?;
+                let lamports = read.rows[0].as_ref().map_or(0, |acct| acct.lamports);
+                Some((
+                    splice_balance_response_raw(id_raw, read.slot, lamports),
+                    read.source,
+                ))
             }
             "getHealth" => {
                 if !is_valid_jsonrpc_params_shape(params_raw) {
@@ -2365,7 +2359,7 @@ impl RpcEngine {
     /// via binary `POST /market/rpc/seed` (0 external RPC). Skips individual stale/unsure NVMe entries
     /// (allowing `blood-svm` to use its own live RAM copy for those) while still seeding all fresh NVMe
     /// accounts. Returns `true` if at least one fresh account was seeded successfully.
-    async fn hydrate_svm_from_nvme(&self, needed_keys: &[String], hint_slot: u64) -> bool {
+    async fn hydrate_svm_from_nvme(&self, needed_keys: &[String]) -> bool {
         if needed_keys.is_empty() || needed_keys.len() > MAX_ACCOUNTS_BATCH {
             return false;
         }
@@ -2380,49 +2374,26 @@ impl RpcEngine {
         }
 
         let db = Arc::clone(&self.db);
-        let batch_res = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let snap_ready = db.is_snapshot_ready();
-            let accounts = db.multi_get_accounts_arc(&decoded_keys)?;
-            Ok::<_, anyhow::Error>((head, snap_ready, decoded_keys, accounts))
+        let seed = tokio::task::spawn_blocking(move || {
+            let read = db.read_exact(&decoded_keys).ok()?;
+            // Touched accounts stay out: the engine has newer copies of its own.
+            let records: Vec<([u8; 32], Option<StoredAccount>)> = decoded_keys
+                .into_iter()
+                .zip(read.accounts)
+                .filter(|(_, account)| account.exact && !account.touched)
+                .map(|(key, account)| {
+                    let row = account.row.filter(|row| row.lamports > 0);
+                    (key, row.map(|row| (*row).clone()))
+                })
+                .collect();
+            Some((read.contiguous.max(read.exact_slot), records))
         })
         .await;
-
-        let Ok(Ok((head, snap_ready, keys, accounts))) = batch_res else {
+        let Ok(Some((seed_slot, seed_records))) = seed else {
             return false;
         };
-
-        let mut seed_records: Vec<([u8; 32], Option<StoredAccount>)> =
-            Vec::with_capacity(keys.len());
-        let mut seed_slot = head.max(hint_slot);
-
-        for (pk, maybe_acct) in keys.into_iter().zip(accounts.into_iter()) {
-            match maybe_acct {
-                Some(acct) if acct.sure && !acct.stale => {
-                    seed_slot = seed_slot.max(acct.slot);
-                    if acct.lamports == 0 {
-                        seed_records.push((pk, None));
-                    } else {
-                        seed_records.push((pk, Some((*acct).clone())));
-                    }
-                }
-                None if snap_ready => {
-                    seed_records.push((pk, None));
-                }
-                _ => {
-                    // Skip stale/unsure NVMe accounts so blood-svm keeps its live RAM copy
-                    // while all remaining fresh NVMe accounts are still seeded cleanly.
-                    continue;
-                }
-            }
-        }
-
-        if seed_records.is_empty() {
+        if seed_records.is_empty() || seed_slot == 0 {
             return false;
-        }
-
-        if seed_slot == 0 {
-            seed_slot = self.current_slot().await;
         }
         let payload = encode_binary_seed_batch(seed_slot, &seed_records);
         if payload.len() <= 10 {
@@ -2475,6 +2446,10 @@ impl RpcEngine {
         if !want_proof {
             return (outcome, None);
         }
+        if let "getBalance" | "getAccountInfo" | "getMultipleAccounts" = method {
+            let id = outcome.payload.into_value()["id"].take();
+            return self.answer_with_receipts(method, id, params).await;
+        }
         // Dedicated proof/ZK methods already return proof payloads directly.
         if matches!(
             method,
@@ -2521,47 +2496,6 @@ impl RpcEngine {
         let proof_pair: Option<(Value, &'static str)> = tokio::task::spawn_blocking(move || {
             let head = db.indexed_slot().max(db.snapshot_slot());
             match method_owned.as_str() {
-                "getBalance" | "getAccountInfo" => {
-                    let pk_str = param_arr_get(&params_owned, 0).and_then(Value::as_str)?;
-                    let pk = decode_pubkey(pk_str)?;
-                    let acct = db.get_account(&pk).ok().flatten();
-                    let proof = build_tier2_account_proof_json(
-                        &db,
-                        &signer,
-                        &pk,
-                        acct.as_ref(),
-                        head,
-                        active_bls.as_ref(),
-                    );
-                    Some((proof, PROOF_TIER_ATTESTATION))
-                }
-                "getMultipleAccounts" => {
-                    let arr = param_arr_get(&params_owned, 0).and_then(Value::as_array)?;
-                    let mut proofs = Vec::new();
-                    for item in arr.iter().take(16) {
-                        if let Some(pk) = item.as_str().and_then(decode_pubkey) {
-                            let acct = db.get_account(&pk).ok().flatten();
-                            proofs.push(build_tier2_account_proof_json(
-                                &db,
-                                &signer,
-                                &pk,
-                                acct.as_ref(),
-                                head,
-                                active_bls.as_ref(),
-                            ));
-                        }
-                    }
-                    Some((
-                        json!({
-                            "tier": PROOF_TIER_ATTESTATION,
-                            "kind": "multipleAccounts",
-                            "l1BoundaryNote": L1_BOUNDARY_NOTE,
-                            "attestationPubkey": signer.pubkey_base58(),
-                            "accounts": proofs,
-                        }),
-                        PROOF_TIER_ATTESTATION,
-                    ))
-                }
                 "getTransaction" => {
                     let sig_str = param_arr_get(&params_owned, 0).and_then(Value::as_str)?;
                     let sig = decode_signature(sig_str)?;
@@ -2691,6 +2625,84 @@ impl RpcEngine {
             },
             Some(tier),
         )
+    }
+
+    /// Answers an account question once more and signs the very accounts and the slot of this
+    /// answer. What comes out of the engine gets no receipt, it is not a whole account.
+    async fn answer_with_receipts(
+        &self,
+        method: &str,
+        id: Value,
+        params: &Value,
+    ) -> (DispatchOutcome, Option<&'static str>) {
+        let (outcome, read) = self.answer_accounts(method, id, params).await;
+        let Some((keys, read)) = read.filter(|(_, read)| read.source == "blood-state") else {
+            return (outcome, None);
+        };
+        let db = Arc::clone(&self.db);
+        let signer = Arc::clone(&self.proof_signer);
+        let attestation_pubkey = signer.pubkey_base58().to_string();
+        let active_bls = self.schedule.active_bls_set();
+        let receipts = tokio::task::spawn_blocking(move || {
+            keys.iter()
+                .zip(&read.rows)
+                .map(|(key, row)| {
+                    build_tier2_account_proof_json(
+                        &db,
+                        &signer,
+                        key,
+                        row.as_deref(),
+                        read.slot,
+                        active_bls.as_ref(),
+                    )
+                })
+                .collect::<Vec<Value>>()
+        })
+        .await;
+        let Ok(mut receipts) = receipts else {
+            return (outcome, None);
+        };
+        let proof = if method == "getMultipleAccounts" {
+            json!({
+                "tier": PROOF_TIER_ATTESTATION,
+                "kind": "multipleAccounts",
+                "accounts": receipts,
+                "unverified": {
+                    "l1BoundaryNote": L1_BOUNDARY_NOTE,
+                    "attestationPubkey": attestation_pubkey,
+                },
+            })
+        } else {
+            receipts.swap_remove(0)
+        };
+        let mut val = outcome.payload.into_value();
+        val["result"]["bloodProof"] = proof;
+        (
+            DispatchOutcome {
+                payload: RpcResponsePayload::Json(val),
+                source: outcome.source,
+            },
+            Some(PROOF_TIER_ATTESTATION),
+        )
+    }
+
+    /// One question from inside the process: the result, or code and message of the error.
+    pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+        let outcome = self
+            .dispatch_single(RpcRequest {
+                id: Value::Null,
+                method: method.to_string(),
+                params,
+            })
+            .await;
+        let mut answer = outcome.payload.into_value();
+        match answer["error"]["code"].as_i64() {
+            Some(code) => {
+                let message = answer["error"]["message"].as_str().unwrap_or("no answer");
+                Err((code, message.to_string()))
+            }
+            None => Ok(answer["result"].take()),
+        }
     }
 
     async fn dispatch_single(&self, req: RpcRequest) -> DispatchOutcome {
@@ -2896,1297 +2908,397 @@ impl RpcEngine {
     // -----------------------------------------------------------------------
 
     async fn rpc_get_balance(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(pubkey_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
-        };
-        let Some(key) = decode_pubkey(pubkey_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
-        };
-        if let Err(msg) = validate_optional_config_arg(params, 1) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 1)) {
-            Ok(c) => c,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-
-        // Zero-spawn_blocking, zero-clone hot RAM Arc fast-path before touching the blocking threadpool.
-        let (head, snap_ready, mut stored): (u64, bool, Option<Arc<StoredAccount>>) =
-            if let Some(cached_acct) = self.db.get_account_hot_arc(&key) {
-                (
-                    self.head_slot_local(),
-                    self.db.is_snapshot_ready(),
-                    cached_acct,
-                )
-            } else {
-                let db = Arc::clone(&self.db);
-                let lookup = tokio::task::spawn_blocking(move || {
-                    let head = db.indexed_slot().max(db.snapshot_slot());
-                    let snap_ready = db.is_snapshot_ready();
-                    let acct = db.get_account(&key)?.map(Arc::new);
-                    Ok::<_, anyhow::Error>((head, snap_ready, acct))
-                })
-                .await;
-
-                match lookup {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(err)) => {
-                        return err_outcome(
-                            id,
-                            ERR_INTERNAL_ERROR,
-                            &format!("state db error: {err}"),
-                            "blood-state",
-                        );
-                    }
-                    Err(err) => {
-                        return err_outcome(
-                            id,
-                            ERR_INTERNAL_ERROR,
-                            &format!("blocking task error: {err}"),
-                            "blood-state",
-                        );
-                    }
-                }
-            };
-
-        let finalized_slot = if commitment == CommitmentLevel::Finalized {
-            let tip = head.max(self.current_slot().await);
-            Some(self.resolve_finalized_slot(tip).await)
-        } else {
-            None
-        };
-
-        // If `finalized` is requested and the local account was written after `finalized_slot`,
-        // consult the pre-state undo ring before returning.
-        if let Some(fin_slot) = finalized_slot {
-            if stored.as_ref().is_some_and(|a| a.slot > fin_slot) {
-                if let Some(pre_opt) = self
-                    .db
-                    .get_account_prestate_at_slot(&key, fin_slot.saturating_add(1))
-                {
-                    stored = pre_opt.map(Arc::new);
-                }
-            }
-        }
-
-        // Strict correctness invariant: NEVER serve an account with `acct.stale || !acct.sure`
-        // as authoritative from `blood-state` (even if memoized at the current slot).
-        if let Some(ref acct) = stored {
-            if acct.sure && !acct.stale {
-                let ctx_slot = finalized_slot.unwrap_or_else(|| head.max(acct.slot));
-                return DispatchOutcome {
-                    payload: RpcResponsePayload::Raw(splice_balance_response_from_value_id(
-                        &id,
-                        ctx_slot,
-                        acct.lamports,
-                    )),
-                    source: "blood-state",
-                };
-            }
-        } else if snap_ready {
-            let ctx_slot = finalized_slot.unwrap_or(head);
-            return DispatchOutcome {
-                payload: RpcResponsePayload::Raw(splice_balance_response_from_value_id(
-                    &id, ctx_slot, 0,
-                )),
-                source: "blood-state",
-            };
-        }
-
-        // Step 1: Check localhost Blood SVM RAM ONLY if not already checked stale at `head`.
-        // Strict Item 2a invariant: ONLY accept and write-through SVM state when `bankHashVerified == true`!
-        let skip_svm = stored
-            .as_ref()
-            .is_some_and(|a| a.stale && self.svm_stale_memo.is_checked_at(&key, head));
-        if !skip_svm {
-            if let Some(svm) = self
-                .fetch_node_json(&format!("/market/rpc/balance/{pubkey_str}"), false)
-                .await
-            {
-                if svm.get("known").and_then(Value::as_bool) == Some(true)
-                    && svm.get("sure").and_then(Value::as_bool) == Some(true)
-                    && svm.get("stale").and_then(Value::as_bool) != Some(true)
-                    && svm_bank_hash_verified(&svm)
-                {
-                    self.svm_stale_memo.remove(&key);
-                    let slot = json_u64_any(&svm, &["slot"]).unwrap_or(head);
-                    let changed_slot =
-                        json_u64_any(&svm, &["changedSlot", "changed_slot"]).unwrap_or(0);
-                    let eff_slot = slot.max(changed_slot).max(head);
-                    let lamports = json_u64_any(&svm, &["lamports"]).unwrap_or(0);
-
-                    let can_direct_write_through = lamports == 0
-                        || stored.as_ref().is_some_and(|prev| {
-                            prev.owner == SYSTEM_PROGRAM_ID && prev.data.is_empty()
-                        });
-                    if can_direct_write_through {
-                        let rent_epoch = stored.as_ref().map_or(0, |a| a.rent_epoch);
-                        let wt_acct = StoredAccount {
-                            slot: eff_slot,
-                            lamports,
-                            owner: SYSTEM_PROGRAM_ID,
-                            executable: false,
-                            rent_epoch,
-                            sure: true,
-                            stale: false,
-                            data: Vec::new(),
-                        };
-                        write_through_svm_accounts(&self.db, true, vec![(key, wt_acct)]).await;
-                    } else if !self.node_url.is_empty() {
-                        let bg_client = self.client.clone();
-                        let bg_node_url = self.node_url.clone();
-                        let bg_send_key = self.send_key.clone();
-                        let bg_db = Arc::clone(&self.db);
-                        let bg_path = format!("/market/rpc/account/{pubkey_str}");
-                        tokio::spawn(async move {
-                            if let Some(full_svm) = fetch_node_json_with(
-                                &bg_client,
-                                &bg_node_url,
-                                &bg_send_key,
-                                &bg_path,
-                                false,
-                            )
-                            .await
-                            {
-                                if let Some((acct_slot, svm_acct)) =
-                                    parse_svm_account_response(&full_svm, eff_slot)
-                                {
-                                    let wt = svm_acct.unwrap_or_else(|| StoredAccount {
-                                        slot: acct_slot,
-                                        lamports: 0,
-                                        owner: SYSTEM_PROGRAM_ID,
-                                        executable: false,
-                                        rent_epoch: 0,
-                                        sure: true,
-                                        stale: false,
-                                        data: Vec::new(),
-                                    });
-                                    write_through_svm_accounts(&bg_db, true, vec![(key, wt)]).await;
-                                }
-                            }
-                        });
-                    }
-
-                    let ctx_slot = finalized_slot.unwrap_or(eff_slot);
-                    return DispatchOutcome {
-                        payload: RpcResponsePayload::Raw(splice_balance_response_from_value_id(
-                            &id, ctx_slot, lamports,
-                        )),
-                        source: "blood-svm",
-                    };
-                } else if svm_response_is_stale_or_unknown(&svm) {
-                    self.svm_stale_memo.record(key, head);
-                }
-            }
-        }
-
-        // Step 2: Refuse to return stale/unsure or unverified `0` SOL balance as authoritative.
-        stale_accounts_error_outcome(
-            id,
-            ACCOUNT_STALE_ERROR_MSG,
-            vec![pubkey_str.to_string()],
-            "blood-state",
-        )
+        self.answer_accounts("getBalance", id, params).await.0
     }
 
     async fn rpc_get_account_info(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(pubkey_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
-        };
-        let Some(key) = decode_pubkey(pubkey_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid Solana address", "blood-state");
-        };
-        let (encoding, data_slice) = match parse_account_config(param_arr_get(params, 1)) {
-            Ok(cfg) => cfg,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-        let commitment = match parse_commitment_from_value(param_arr_get(params, 1)) {
-            Ok(c) => c,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
-        };
-
-        // Zero-spawn_blocking, zero-clone hot RAM Arc fast-path + hot mint decimals probe.
-        let (head, snap_ready, mut stored, mut mint_decimals): (
-            u64,
-            bool,
-            Option<Arc<StoredAccount>>,
-            HashMap<[u8; 32], u8>,
-        ) = if let Some(cached_acct) = self.db.get_account_hot_arc(&key) {
-            let head = self.head_slot_local();
-            let snap_ready = self.db.is_snapshot_ready();
-            let mut mint_decimals = HashMap::new();
-            if encoding == AccountEncoding::JsonParsed {
-                if let Some(ref a) = cached_acct {
-                    if a.lamports > 0 {
-                        if let Some((mint_pk, _, _, _)) =
-                            parse_token_account_meta(&a.owner, &a.data)
-                        {
-                            if let Some(dec) = self.db.get_mint_decimals_hot(&mint_pk) {
-                                mint_decimals.insert(mint_pk, dec);
-                            } else if let Some(maybe_mint) = self.db.get_account_hot_arc(&mint_pk)
-                            {
-                                if let Some(mint_acct) = maybe_mint {
-                                    if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
-                                        mint_decimals.insert(mint_pk, dec);
-                                    }
-                                }
-                            } else {
-                                let db_m = Arc::clone(&self.db);
-                                if let Ok(Ok(map)) = tokio::task::spawn_blocking(move || {
-                                    db_m.get_mint_decimals_batch(&[mint_pk])
-                                })
-                                .await
-                                {
-                                    mint_decimals = map;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            (head, snap_ready, cached_acct, mint_decimals)
-        } else {
-            let db = Arc::clone(&self.db);
-            let lookup = tokio::task::spawn_blocking(move || {
-                let head = db.indexed_slot().max(db.snapshot_slot());
-                let snap_ready = db.is_snapshot_ready();
-                let acct = db.get_account(&key)?.map(Arc::new);
-                let mut mint_decimals = HashMap::new();
-                if encoding == AccountEncoding::JsonParsed {
-                    if let Some(ref a) = acct {
-                        if a.lamports > 0 {
-                            if let Some((mint_pk, _, _, _)) =
-                                parse_token_account_meta(&a.owner, &a.data)
-                            {
-                                if let Some(dec) = db.get_mint_decimals_hot(&mint_pk) {
-                                    mint_decimals.insert(mint_pk, dec);
-                                } else {
-                                    mint_decimals = db.get_mint_decimals_batch(&[mint_pk])?;
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok::<_, anyhow::Error>((head, snap_ready, acct, mint_decimals))
-            })
-            .await;
-
-            match lookup {
-                Ok(Ok(v)) => v,
-                Ok(Err(err)) => {
-                    return err_outcome(
-                        id,
-                        ERR_INTERNAL_ERROR,
-                        &format!("state db error: {err}"),
-                        "blood-state",
-                    );
-                }
-                Err(err) => {
-                    return err_outcome(
-                        id,
-                        ERR_INTERNAL_ERROR,
-                        &format!("blocking task error: {err}"),
-                        "blood-state",
-                    );
-                }
-            }
-        };
-
-        let finalized_slot = if commitment == CommitmentLevel::Finalized {
-            let tip = head.max(self.current_slot().await);
-            Some(self.resolve_finalized_slot(tip).await)
-        } else {
-            None
-        };
-
-        if let Some(fin_slot) = finalized_slot {
-            if stored.as_ref().is_some_and(|a| a.slot > fin_slot) {
-                if let Some(pre_opt) = self
-                    .db
-                    .get_account_prestate_at_slot(&key, fin_slot.saturating_add(1))
-                {
-                    stored = pre_opt.map(Arc::new);
-                }
-            }
-        }
-
-        let mut source = "blood-state";
-        let mut eff_slot = head;
-
-        let is_unresolved = |acct: &Option<Arc<StoredAccount>>| -> bool {
-            match acct {
-                Some(a) => !a.sure || a.stale,
-                None => !snap_ready,
-            }
-        };
-
-        let mut resolved = !is_unresolved(&stored);
-
-        // Step 1: Check localhost Blood SVM RAM if unresolved and not already memoized stale at `head`.
-        // `parse_svm_account_response` enforces `bankHashVerified == true` before accepting or writing through.
-        if !resolved {
-            let skip_svm = stored
-                .as_ref()
-                .is_some_and(|a| a.stale && self.svm_stale_memo.is_checked_at(&key, head));
-            if !skip_svm {
-                if let Some(svm) = self
-                    .fetch_node_json(&format!("/market/rpc/account/{pubkey_str}"), false)
-                    .await
-                {
-                    if let Some((svm_slot, svm_acct)) = parse_svm_account_response(&svm, head) {
-                        self.svm_stale_memo.remove(&key);
-                        eff_slot = eff_slot.max(svm_slot);
-                        source = "blood-svm";
-                        let wt_acct = svm_acct.clone().unwrap_or_else(|| StoredAccount {
-                            slot: svm_slot,
-                            lamports: 0,
-                            owner: SYSTEM_PROGRAM_ID,
-                            executable: false,
-                            rent_epoch: 0,
-                            sure: true,
-                            stale: false,
-                            data: Vec::new(),
-                        });
-                        write_through_svm_accounts(&self.db, true, vec![(key, wt_acct)]).await;
-                        stored = svm_acct.map(Arc::new);
-                        resolved = true;
-                    } else if svm_response_is_stale_or_unknown(&svm) {
-                        self.svm_stale_memo.record(key, head);
-                    }
-                }
-            }
-        }
-
-        // Step 2: NEVER serve stale/unsure account as authoritative.
-        if !resolved {
-            return stale_accounts_error_outcome(
-                id,
-                ACCOUNT_STALE_ERROR_MSG,
-                vec![pubkey_str.to_string()],
-                "blood-state",
-            );
-        }
-
-        if encoding == AccountEncoding::JsonParsed {
-            if let Some(ref a) = stored {
-                if let Some((mint_pk, _, _, _)) = parse_token_account_meta(&a.owner, &a.data) {
-                    if !mint_decimals.contains_key(&mint_pk) {
-                        if let Some(dec) = self.db.get_mint_decimals_hot(&mint_pk) {
-                            mint_decimals.insert(mint_pk, dec);
-                        } else if let Some(Some(mint_acct)) =
-                            self.db.get_account_hot_arc(&mint_pk)
-                        {
-                            if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
-                                mint_decimals.insert(mint_pk, dec);
-                            }
-                        } else {
-                            let db_m = Arc::clone(&self.db);
-                            if let Ok(Ok(map)) = tokio::task::spawn_blocking(move || {
-                                db_m.get_mint_decimals_batch(&[mint_pk])
-                            })
-                            .await
-                            {
-                                mint_decimals.extend(map);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let value = match stored {
-            Some(acct) if acct.lamports > 0 => {
-                eff_slot = eff_slot.max(acct.slot);
-                match encode_account_value(&acct, encoding, data_slice, &mint_decimals) {
-                    Ok(v) => v,
-                    Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, source),
-                }
-            }
-            Some(acct) => {
-                eff_slot = eff_slot.max(acct.slot);
-                Value::Null
-            }
-            None => Value::Null,
-        };
-
-        let ctx_slot = finalized_slot.unwrap_or(eff_slot);
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": ctx_slot,
-                },
-                "value": value,
-            }),
-            source,
-        )
+        self.answer_accounts("getAccountInfo", id, params).await.0
     }
 
     async fn rpc_get_multiple_accounts(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(raw_keys) = param_arr_get(params, 0).and_then(Value::as_array) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "params[0] must be an array of up to 100 Solana addresses",
-                "blood-state",
-            );
+        self.answer_accounts("getMultipleAccounts", id, params).await.0
+    }
+
+    /// Answers `getBalance`, `getAccountInfo` and `getMultipleAccounts`, and hands out the accounts
+    /// the answer was made of, so that a receipt signs exactly these at exactly this slot.
+    async fn answer_accounts(
+        &self,
+        method: &str,
+        id: Value,
+        params: &Value,
+    ) -> (DispatchOutcome, Option<(Vec<[u8; 32]>, ExactAccounts)>) {
+        let refuse =
+            |id: Value, msg: &str| (err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"), None);
+
+        let keys = if method == "getMultipleAccounts" {
+            match parse_account_list(param_arr_get(params, 0)) {
+                Ok(keys) => keys,
+                Err(msg) => return refuse(id, msg),
+            }
+        } else {
+            match param_arr_get(params, 0)
+                .and_then(Value::as_str)
+                .and_then(decode_pubkey)
+            {
+                Some(key) => vec![key],
+                None => return refuse(id, "Invalid Solana address"),
+            }
         };
-        if raw_keys.len() > MAX_ACCOUNTS_BATCH {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "params[0] must contain at most 100 Solana addresses",
-                "blood-state",
-            );
-        }
-        let mut keys = Vec::with_capacity(raw_keys.len());
-        let mut key_strs = Vec::with_capacity(raw_keys.len());
-        for item in raw_keys {
-            let Some(s) = item.as_str() else {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Invalid Solana address in list",
-                    "blood-state",
-                );
-            };
-            let Some(pk) = decode_pubkey(s) else {
-                return err_outcome(
-                    id,
-                    ERR_INVALID_PARAMS,
-                    "Invalid Solana address in list",
-                    "blood-state",
-                );
-            };
-            keys.push(pk);
-            key_strs.push(s.to_string());
-        }
-        let (encoding, data_slice) = match parse_account_config(param_arr_get(params, 1)) {
-            Ok(cfg) => cfg,
-            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        let (encoding, data_slice) = if method == "getBalance" {
+            (AccountEncoding::Base64, None)
+        } else {
+            match parse_account_config(param_arr_get(params, 1)) {
+                Ok(cfg) => cfg,
+                Err(msg) => return refuse(id, msg),
+            }
+        };
+        let at = match self.read_at(params, 1).await {
+            Ok(at) => at,
+            Err(msg) => return refuse(id, msg),
         };
 
         if keys.is_empty() {
             let slot = self.current_slot().await;
-            return ok_outcome(
+            let result = json!({
+                "context": { "apiVersion": RPC_API_VERSION, "slot": slot },
+                "value": [],
+            });
+            return (ok_outcome(id, result, "blood-state"), None);
+        }
+
+        let read = match self.read_accounts(&keys, at, method == "getBalance").await {
+            Ok(read) => read,
+            Err(why) => return (why.outcome(id), None),
+        };
+
+        let outcome = if method == "getBalance" {
+            let lamports = read.rows[0].as_ref().map_or(0, |acct| acct.lamports);
+            DispatchOutcome {
+                payload: RpcResponsePayload::Raw(splice_balance_response_from_value_id(
+                    &id, read.slot, lamports,
+                )),
+                source: read.source,
+            }
+        } else {
+            let mint_decimals = if encoding == AccountEncoding::JsonParsed {
+                match self
+                    .known_mint_decimals(mints_of(read.rows.iter().filter_map(Option::as_deref)))
+                    .await
+                {
+                    Ok(map) => map,
+                    Err(why) => return (why.outcome(id), None),
+                }
+            } else {
+                HashMap::new()
+            };
+            let mut values = Vec::with_capacity(read.rows.len());
+            for row in &read.rows {
+                values.push(match row {
+                    Some(acct) => {
+                        match encode_account_value(acct, encoding, data_slice, &mint_decimals) {
+                            Ok(value) => value,
+                            Err(msg) => return refuse(id, msg),
+                        }
+                    }
+                    None => Value::Null,
+                });
+            }
+            let value = if method == "getAccountInfo" {
+                values.swap_remove(0)
+            } else {
+                Value::Array(values)
+            };
+            ok_outcome(
                 id,
                 json!({
-                    "context": {
-                        "apiVersion": RPC_API_VERSION,
-                        "slot": slot,
-                    },
-                    "value": [],
+                    "context": { "apiVersion": RPC_API_VERSION, "slot": read.slot },
+                    "value": value,
                 }),
-                "blood-state",
-            );
-        }
+                read.source,
+            )
+        };
+        (outcome, Some((keys, read)))
+    }
 
-        // Synchronous hot RAM probe (`get_accounts_hot_all`) before touching `spawn_blocking`.
-        let (head, snap_ready, mut accounts, mint_decimals): (
-            u64,
-            bool,
-            Vec<Option<Arc<StoredAccount>>>,
-            HashMap<[u8; 32], u8>,
-        ) = if let Some(hot_accounts) = self.db.get_accounts_hot_all(&keys) {
-            let head = self.head_slot_local();
-            let snap_ready = self.db.is_snapshot_ready();
-            let mut mint_decimals = HashMap::new();
-            if encoding == AccountEncoding::JsonParsed {
-                let mut uncached_mints = Vec::new();
-                let mut seen = HashSet::new();
-                for acct in hot_accounts.iter().flatten() {
-                    if acct.lamports > 0 {
-                        if let Some((mint_pk, _, _, _)) =
-                            parse_token_account_meta(&acct.owner, &acct.data)
-                        {
-                            if seen.insert(mint_pk) {
-                                if let Some(dec) = self.db.get_mint_decimals_hot(&mint_pk) {
-                                    mint_decimals.insert(mint_pk, dec);
-                                } else if let Some(maybe_mint) =
-                                    self.db.get_account_hot_arc(&mint_pk)
-                                {
-                                    if let Some(mint_acct) = maybe_mint {
-                                        if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
-                                            mint_decimals.insert(mint_pk, dec);
-                                        }
-                                    }
-                                } else {
-                                    uncached_mints.push(mint_pk);
-                                }
-                            }
-                        }
-                    }
-                }
-                if !uncached_mints.is_empty() {
-                    let db_m = Arc::clone(&self.db);
-                    if let Ok(Ok(map)) = tokio::task::spawn_blocking(move || {
-                        db_m.get_mint_decimals_batch(&uncached_mints)
-                    })
-                    .await
-                    {
-                        mint_decimals.extend(map);
-                    }
+    /// What the caller's `commitment` and `minContextSlot` ask of the slot of an account answer.
+    async fn read_at(&self, params: &Value, index: usize) -> Result<ReadAt, &'static str> {
+        validate_optional_config_arg(params, index)?;
+        let commitment = parse_commitment_from_value(param_arr_get(params, index))?;
+        let min_context_slot = parse_min_context_slot(params, index)?;
+        let finalized_slot = if commitment == CommitmentLevel::Finalized {
+            let tip = self.head_slot_local().max(self.current_slot().await);
+            Some(self.resolve_finalized_slot(tip).await)
+        } else {
+            None
+        };
+        Ok(ReadAt {
+            finalized_slot,
+            min_context_slot,
+        })
+    }
+
+    /// Reads accounts at one slot at which every one of them is right: out of the database, or, with
+    /// `or_engine`, out of the engine if the database does not know all of them. The engine does
+    /// not tell the rent epoch, so an answer that shows whole accounts must not ask it.
+    async fn read_accounts(
+        &self,
+        keys: &[[u8; 32]],
+        at: ReadAt,
+        or_engine: bool,
+    ) -> Result<ExactAccounts, NotExact> {
+        let read = if self.db.get_accounts_hot_all(keys).is_some() {
+            exact::read_accounts(&self.db, keys, at)
+        } else {
+            let (db, keys) = (Arc::clone(&self.db), keys.to_vec());
+            tokio::task::spawn_blocking(move || exact::read_accounts(&db, &keys, at))
+                .await
+                .unwrap_or_else(|err| {
+                    Err(NotExact::Failed(format!("blocking task error: {err}")))
+                })
+        };
+        match read {
+            Err(NotExact::Unknown { .. }) if or_engine => {
+                match self.read_accounts_from_engine(keys, at).await {
+                    Some(found) => Ok(found),
+                    None => read,
                 }
             }
-            (head, snap_ready, hot_accounts, mint_decimals)
+            _ => read,
+        }
+    }
+
+    /// The engine counts only if it knows every account of the question and has checked the bank
+    /// hash of its state against the chain. Nothing of it is written into the database.
+    async fn read_accounts_from_engine(
+        &self,
+        keys: &[[u8; 32]],
+        at: ReadAt,
+    ) -> Option<ExactAccounts> {
+        let head = self.head_slot_local();
+        if self.node_url.is_empty()
+            || keys
+                .iter()
+                .any(|key| self.svm_stale_memo.is_checked_at(key, head))
+        {
+            return None;
+        }
+        let body = keys.iter().map(encode_pubkey).collect::<Vec<_>>().join("\n");
+        let raw = self
+            .post_node_json(
+                "/market/rpc/accounts",
+                "text/plain; charset=utf-8",
+                body.into_bytes(),
+                true,
+            )
+            .await?;
+        let batch_verified = svm_bank_hash_verified(&raw);
+        let batch_slot = json_u64_any(&raw, &["slot"]).unwrap_or(0);
+        let items = raw
+            .get("accounts")
+            .and_then(Value::as_array)
+            .filter(|items| items.len() == keys.len())?;
+
+        let mut slot = batch_slot;
+        let mut rows = Vec::with_capacity(keys.len());
+        for (key, item) in keys.iter().zip(items) {
+            if let Some((item_slot, row)) =
+                parse_svm_account_response_with_batch(item, batch_slot, batch_verified)
+            {
+                self.svm_stale_memo.remove(key);
+                slot = slot.max(item_slot);
+                rows.push(row.filter(|acct| acct.lamports > 0).map(Arc::new));
+            } else if svm_response_is_stale_or_unknown(item) {
+                self.svm_stale_memo.record(*key, head);
+            }
+        }
+        if rows.len() != keys.len()
+            || slot == 0
+            || at.finalized_slot.is_some_and(|finalized| slot > finalized)
+            || at.check(slot).is_err()
+        {
+            return None;
+        }
+        Some(ExactAccounts {
+            slot,
+            rows,
+            source: "blood-svm",
+        })
+    }
+
+    async fn known_mint_decimals(
+        &self,
+        mints: Vec<[u8; 32]>,
+    ) -> Result<HashMap<[u8; 32], u8>, NotExact> {
+        if mints.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let found = if self.db.get_accounts_hot_all(&mints).is_some() {
+            known_mint_decimals(&self.db, &mints)
         } else {
             let db = Arc::clone(&self.db);
-            let keys_bg = keys.clone();
-            let batch_res = tokio::task::spawn_blocking(move || {
-                let head = db.indexed_slot().max(db.snapshot_slot());
-                let snap_ready = db.is_snapshot_ready();
-                let accounts = db.multi_get_accounts_arc(&keys_bg)?;
-
-                let mut mint_decimals = HashMap::new();
-                if encoding == AccountEncoding::JsonParsed {
-                    let mut unique_mints = Vec::new();
-                    let mut seen = HashSet::new();
-                    for acct in accounts.iter().flatten() {
-                        if acct.lamports > 0 {
-                            if let Some((mint_pk, _, _, _)) =
-                                parse_token_account_meta(&acct.owner, &acct.data)
-                            {
-                                if seen.insert(mint_pk) {
-                                    if let Some(dec) = db.get_mint_decimals_hot(&mint_pk) {
-                                        mint_decimals.insert(mint_pk, dec);
-                                    } else {
-                                        unique_mints.push(mint_pk);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !unique_mints.is_empty() {
-                        let fetched_mints = db.get_mint_decimals_batch(&unique_mints)?;
-                        mint_decimals.extend(fetched_mints);
-                    }
-                }
-                Ok::<_, anyhow::Error>((head, snap_ready, accounts, mint_decimals))
-            })
-            .await;
-
-            match batch_res {
-                Ok(Ok(v)) => v,
-                Ok(Err(err)) => {
-                    return err_outcome(
-                        id,
-                        ERR_INTERNAL_ERROR,
-                        &format!("state db error: {err}"),
-                        "blood-state",
-                    );
-                }
-                Err(err) => {
-                    return err_outcome(
-                        id,
-                        ERR_INTERNAL_ERROR,
-                        &format!("blocking task error: {err}"),
-                        "blood-state",
-                    );
-                }
-            }
-        };
-
-        let mut max_slot = head;
-        let mut unresolved_indices = Vec::new();
-        let mut svm_query_indices = Vec::new();
-        for (idx, maybe_acct) in accounts.iter().enumerate() {
-            match maybe_acct {
-                Some(a) if a.sure && !a.stale => {
-                    max_slot = max_slot.max(a.slot);
-                }
-                None if snap_ready => {}
-                Some(a) if a.stale && self.svm_stale_memo.is_checked_at(&keys[idx], head) => {
-                    unresolved_indices.push(idx);
-                }
-                _ => {
-                    unresolved_indices.push(idx);
-                    svm_query_indices.push(idx);
-                }
-            }
-        }
-
-        let mut used_svm = false;
-        let mut resolved_set: HashSet<usize> = HashSet::new();
-        let mut write_through_batch: Vec<([u8; 32], StoredAccount)> = Vec::new();
-        if !svm_query_indices.is_empty() {
-            let body_lines: String = svm_query_indices
-                .iter()
-                .map(|&i| key_strs[i].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            if let Some(raw) = self
-                .post_node_json(
-                    "/market/rpc/accounts",
-                    "text/plain; charset=utf-8",
-                    body_lines.into_bytes(),
-                    true,
-                )
+            tokio::task::spawn_blocking(move || known_mint_decimals(&db, &mints))
                 .await
-            {
-                let batch_slot = json_u64_any(&raw, &["slot"]).unwrap_or(0);
-                let batch_verified = svm_bank_hash_verified(&raw);
-                if let Some(arr) = raw.get("accounts").and_then(Value::as_array) {
-                    if arr.len() == svm_query_indices.len() {
-                        for (&orig_idx, item) in svm_query_indices.iter().zip(arr.iter()) {
-                            let pk = keys[orig_idx];
-                            if let Some((slot, svm_acct)) = parse_svm_account_response_with_batch(
-                                item,
-                                batch_slot,
-                                batch_verified,
-                            ) {
-                                self.svm_stale_memo.remove(&pk);
-                                max_slot = max_slot.max(slot);
-                                let wt_acct = svm_acct.clone().unwrap_or_else(|| StoredAccount {
-                                    slot,
-                                    lamports: 0,
-                                    owner: SYSTEM_PROGRAM_ID,
-                                    executable: false,
-                                    rent_epoch: 0,
-                                    sure: true,
-                                    stale: false,
-                                    data: Vec::new(),
-                                });
-                                write_through_batch.push((pk, wt_acct));
-                                accounts[orig_idx] = svm_acct.map(Arc::new);
-                                resolved_set.insert(orig_idx);
-                                used_svm = true;
-                            } else if svm_response_is_stale_or_unknown(item) {
-                                self.svm_stale_memo.record(pk, head);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !write_through_batch.is_empty() {
-            write_through_svm_accounts(&self.db, true, write_through_batch).await;
-        }
-
-        // Strict correctness invariant: NEVER silently serve stale/unsure entries in a batch.
-        let mut stale_accounts: Vec<String> = Vec::new();
-        let mut seen_stale: HashSet<String> = HashSet::new();
-        for &idx in &unresolved_indices {
-            if !resolved_set.contains(&idx) && seen_stale.insert(key_strs[idx].clone()) {
-                stale_accounts.push(key_strs[idx].clone());
-            }
-        }
-        if !stale_accounts.is_empty() {
-            return stale_accounts_error_outcome(
-                id,
-                ACCOUNT_STALE_ERROR_MSG,
-                stale_accounts,
-                "blood-state",
-            );
-        }
-
-        let mut values = Vec::with_capacity(accounts.len());
-        for maybe_acct in accounts {
-            match maybe_acct {
-                Some(acct) if acct.lamports > 0 => {
-                    max_slot = max_slot.max(acct.slot);
-                    match encode_account_value(&acct, encoding, data_slice, &mint_decimals) {
-                        Ok(v) => values.push(v),
-                        Err(msg) => {
-                            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-                        }
-                    }
-                }
-                Some(acct) => {
-                    max_slot = max_slot.max(acct.slot);
-                    values.push(Value::Null);
-                }
-                None => values.push(Value::Null),
-            }
-        }
-
-        let source = if used_svm && unresolved_indices.len() == values.len() {
-            "blood-svm"
-        } else if used_svm {
-            "mixed"
-        } else {
-            "blood-state"
+                .unwrap_or_else(|err| Err(anyhow::anyhow!("blocking task error: {err}")))
         };
+        found.map_err(|err| NotExact::Failed(format!("state db error: {err}")))
+    }
 
-        ok_outcome(
-            id,
-            json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": max_slot,
-                },
-                "value": values,
-            }),
-            source,
-        )
+    /// Runs `read` over the indexes for a list that is complete at the slot returned with it.
+    async fn read_list<T, F>(
+        &self,
+        subject: [u8; 32],
+        at: ReadAt,
+        read: F,
+    ) -> Result<(u64, T), NotExact>
+    where
+        T: Send + 'static,
+        F: Fn(&StateDb) -> anyhow::Result<T> + Send + Sync + 'static,
+    {
+        exact::read_list(&self.db, subject, at, read).await
     }
 
     async fn rpc_get_token_accounts_by_owner(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(owner_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Expected [ownerAddress, { mint } | { programId }, config?]",
-                "blood-state",
-            );
+        let filter = match parse_token_list_filter(params, "owner") {
+            Ok(filter) => filter,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, &msg, "blood-state"),
         };
-        let Some(owner_key) = decode_pubkey(owner_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid owner address", "blood-state");
-        };
-        let Some(filter_obj) = param_arr_get(params, 1).and_then(Value::as_object) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Expected [ownerAddress, { mint } | { programId }, config?]",
-                "blood-state",
-            );
-        };
-
-        let raw_mint = filter_obj.get("mint").filter(|v| !v.is_null());
-        let raw_program = filter_obj.get("programId").filter(|v| !v.is_null());
-        if (raw_mint.is_none() && raw_program.is_none())
-            || (raw_mint.is_some() && raw_program.is_some())
-        {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Filter must specify exactly one of mint or programId",
-                "blood-state",
-            );
-        }
-
-        let mint_filter = match raw_mint {
-            Some(v) => {
-                let Some(s) = v.as_str().and_then(decode_pubkey) else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Invalid mint filter address",
-                        "blood-state",
-                    );
-                };
-                Some(s)
-            }
-            None => None,
-        };
-
-        let mut unsupported_program = false;
-        let program_filter: Option<u8> = match raw_program {
-            Some(v) => {
-                let Some(pk) = v.as_str().and_then(decode_pubkey) else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Invalid programId filter address",
-                        "blood-state",
-                    );
-                };
-                if pk == SPL_TOKEN_PROGRAM_ID {
-                    Some(TOKEN_PROGRAM_TAG_SPL)
-                } else if pk == TOKEN_2022_PROGRAM_ID {
-                    Some(TOKEN_PROGRAM_TAG_2022)
-                } else {
-                    unsupported_program = true;
-                    None
-                }
-            }
-            None => None,
-        };
-
         let (encoding, data_slice) = match parse_account_config(param_arr_get(params, 2)) {
             Ok(cfg) => cfg,
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
-
-        if unsupported_program {
-            let slot = self.current_slot().await;
-            return ok_outcome(
-                id,
-                json!({
-                    "context": {
-                        "apiVersion": RPC_API_VERSION,
-                        "slot": slot,
-                    },
-                    "value": [],
-                }),
-                "blood-state",
-            );
-        }
-
-        // 1. Synchronous zero-`spawn_blocking` HOT RAM fast-path:
-        //    Probe `get_owner_tokens_hot` -> `get_accounts_hot_all` -> `get_mint_decimals_hot` / `get_account_hot_arc`.
-        let mut hot_hit: Option<(
-            u64,
-            bool,
-            Vec<(CachedOwnerToken, Arc<StoredAccount>)>,
-            HashMap<[u8; 32], u8>,
-        )> = None;
-
-        if let Some(entries) = self.db.get_owner_tokens_hot(
-            &owner_key,
-            program_filter,
-            mint_filter.as_ref(),
-            MAX_TOKENS_LIMIT,
-        ) {
-            let head = self.head_slot_local();
-            let snap_ready = self.db.is_snapshot_ready();
-            if entries.is_empty() {
-                hot_hit = Some((head, snap_ready, Vec::new(), HashMap::new()));
-            } else {
-                let token_keys: Vec<[u8; 32]> = entries.iter().map(|e| e.token_account).collect();
-                if let Some(token_accts) = self.db.get_accounts_hot_all(&token_keys) {
-                    let mut all_mints_warm = true;
-                    let mut mint_decimals = HashMap::new();
-                    if encoding == AccountEncoding::JsonParsed {
-                        for e in &entries {
-                            if mint_decimals.contains_key(&e.mint) {
-                                continue;
-                            }
-                            if let Some(dec) = self.db.get_mint_decimals_hot(&e.mint) {
-                                mint_decimals.insert(e.mint, dec);
-                            } else if let Some(maybe_mint) = self.db.get_account_hot_arc(&e.mint) {
-                                let dec = maybe_mint
-                                    .as_deref()
-                                    .and_then(parse_spl_mint_decimals)
-                                    .unwrap_or(0);
-                                mint_decimals.insert(e.mint, dec);
-                            } else {
-                                all_mints_warm = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_mints_warm {
-                        let mut paired = Vec::with_capacity(entries.len());
-                        for (entry, maybe_acct) in entries.into_iter().zip(token_accts.into_iter())
-                        {
-                            if let Some(acct) = maybe_acct {
-                                if acct.lamports > 0 {
-                                    paired.push((entry, acct));
-                                }
-                            }
-                        }
-                        hot_hit = Some((head, snap_ready, paired, mint_decimals));
-                    }
-                }
-            }
-        }
-
-        // 2. Cold miss path: ONE `spawn_blocking` with ONE coalesced `multi_get_accounts_arc` wave
-        //    fetching `token_keys ∪ uncached_mints` together (cuts 2 sequential NVMe waves to 1).
-        let (head, snap_ready, mut paired, mint_decimals) = if let Some(warm) = hot_hit {
-            warm
-        } else {
-            let db = Arc::clone(&self.db);
-            let query_res = tokio::task::spawn_blocking(move || {
-                let head = db.indexed_slot().max(db.snapshot_slot());
-                let snap_ready = db.is_snapshot_ready();
-                let entries = db.get_owner_tokens_cached(
-                    &owner_key,
-                    program_filter,
-                    mint_filter.as_ref(),
-                    MAX_TOKENS_LIMIT,
-                )?;
-                if entries.is_empty() {
-                    return Ok::<_, anyhow::Error>((head, snap_ready, Vec::new(), HashMap::new()));
-                }
-
-                let token_count = entries.len();
-                let mut combined: Vec<[u8; 32]> = Vec::with_capacity(token_count + 32);
-                for e in &entries {
-                    combined.push(e.token_account);
-                }
-
-                let mut mint_decimals: HashMap<[u8; 32], u8> = HashMap::new();
-                let mut uncached_mints: Vec<[u8; 32]> = Vec::new();
-                if encoding == AccountEncoding::JsonParsed {
-                    let mut seen_mints: HashSet<[u8; 32]> = HashSet::new();
-                    for e in &entries {
-                        if seen_mints.insert(e.mint) {
-                            if let Some(dec) = db.get_mint_decimals_hot(&e.mint) {
-                                mint_decimals.insert(e.mint, dec);
-                            } else {
-                                uncached_mints.push(e.mint);
-                                combined.push(e.mint);
-                            }
-                        }
-                    }
-                }
-
-                // Single coalesced parallel NVMe `multi_get_accounts_arc` wave!
-                let all_accts = db.multi_get_accounts_arc(&combined)?;
-                let mut acct_iter = all_accts.into_iter();
-
-                let mut paired = Vec::with_capacity(token_count);
-                for entry in entries {
-                    if let Some(Some(acct)) = acct_iter.next() {
-                        if acct.lamports > 0 {
-                            paired.push((entry, acct));
-                        }
-                    }
-                }
-
-                for (mint_pk, maybe_mint_acct) in uncached_mints.into_iter().zip(acct_iter) {
-                    if let Some(mint_acct) = maybe_mint_acct {
-                        if let Some(dec) = parse_spl_mint_decimals(&mint_acct) {
-                            mint_decimals.insert(mint_pk, dec);
-                        }
-                    }
-                }
-
-                Ok((head, snap_ready, paired, mint_decimals))
-            })
-            .await;
-
-            match query_res {
-                Ok(Ok(v)) => v,
-                Ok(Err(err)) => {
-                    return err_outcome(
-                        id,
-                        ERR_INTERNAL_ERROR,
-                        &format!("state db error: {err}"),
-                        "blood-state",
-                    );
-                }
-                Err(err) => {
-                    return err_outcome(
-                        id,
-                        ERR_INTERNAL_ERROR,
-                        &format!("blocking task error: {err}"),
-                        "blood-state",
-                    );
-                }
-            }
+        let at = match self.read_at(params, 2).await {
+            Ok(at) => at,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
 
-        // Enforce stale/unsure invariant on every indexed token account before returning!
-        let mut stale_tok_indices: Vec<usize> = Vec::new();
-        for (idx, (_, acct)) in paired.iter().enumerate() {
-            if acct.stale || !acct.sure {
-                stale_tok_indices.push(idx);
+        let owner = filter.subject;
+        let program_tag = filter.program.map(|program| {
+            if program == TOKEN_2022_PROGRAM_ID {
+                TOKEN_PROGRAM_TAG_2022
+            } else {
+                TOKEN_PROGRAM_TAG_SPL
             }
-        }
-
-        let mut tok_source = "blood-state";
-        let mut eff_head = head;
-        if !stale_tok_indices.is_empty() {
-            let mut resolved_tok: HashSet<usize> = HashSet::new();
-            let mut closed_tok: HashSet<usize> = HashSet::new();
-            let mut wt_tok: Vec<([u8; 32], StoredAccount)> = Vec::new();
-
-            // Step 1: Localhost Blood SVM batch lookup for stale token accounts.
-            let svm_indices: Vec<usize> = stale_tok_indices
-                .iter()
-                .copied()
-                .filter(|&i| !self.svm_stale_memo.is_checked_at(&paired[i].0.token_account, head))
-                .collect();
-            if !svm_indices.is_empty() {
-                let body_lines: String = svm_indices
-                    .iter()
-                    .map(|&i| encode_pubkey(&paired[i].0.token_account))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if let Some(raw) = self
-                    .post_node_json(
-                        "/market/rpc/accounts",
-                        "text/plain; charset=utf-8",
-                        body_lines.into_bytes(),
-                        true,
-                    )
-                    .await
-                {
-                    let batch_slot = json_u64_any(&raw, &["slot"]).unwrap_or(head);
-                    let batch_verified = svm_bank_hash_verified(&raw);
-                    if let Some(arr) = raw.get("accounts").and_then(Value::as_array) {
-                        if arr.len() == svm_indices.len() {
-                            for (&orig_idx, item) in svm_indices.iter().zip(arr.iter()) {
-                                let pk = paired[orig_idx].0.token_account;
-                                if let Some((slot, svm_acct)) =
-                                    parse_svm_account_response_with_batch(
-                                        item,
-                                        batch_slot,
-                                        batch_verified,
-                                    )
-                                {
-                                    self.svm_stale_memo.remove(&pk);
-                                    eff_head = eff_head.max(slot);
-                                    let wt = svm_acct.clone().unwrap_or_else(|| StoredAccount {
-                                        slot,
-                                        lamports: 0,
-                                        owner: SYSTEM_PROGRAM_ID,
-                                        executable: false,
-                                        rent_epoch: 0,
-                                        sure: true,
-                                        stale: false,
-                                        data: Vec::new(),
-                                    });
-                                    wt_tok.push((pk, wt));
-                                    match svm_acct {
-                                        Some(a) if a.lamports > 0 => {
-                                            paired[orig_idx].1 = Arc::new(a);
-                                        }
-                                        _ => {
-                                            closed_tok.insert(orig_idx);
-                                        }
-                                    }
-                                    resolved_tok.insert(orig_idx);
-                                    tok_source = "blood-svm";
-                                } else if svm_response_is_stale_or_unknown(item) {
-                                    self.svm_stale_memo.record(pk, head);
-                                }
-                            }
-                        }
-                    }
+        });
+        let found = self
+            .read_list(owner, at, move |db| {
+                let entries = db.get_owner_tokens_cached(
+                    &owner,
+                    program_tag,
+                    filter.mint.as_ref(),
+                    MAX_LIST_ACCOUNTS + 1,
+                )?;
+                if entries.len() > MAX_LIST_ACCOUNTS {
+                    return Ok(None);
                 }
+                let keys: Vec<[u8; 32]> = entries.iter().map(|e| e.token_account).collect();
+                let paired: Vec<(CachedOwnerToken, Arc<StoredAccount>)> = entries
+                    .into_iter()
+                    .zip(db.multi_get_accounts_arc(&keys)?)
+                    .filter_map(|(entry, row)| row.filter(|r| r.lamports > 0).map(|r| (entry, r)))
+                    .collect();
+                let mint_decimals = if encoding == AccountEncoding::JsonParsed {
+                    known_mint_decimals(db, &mints_of(paired.iter().map(|(_, row)| row.as_ref())))?
+                } else {
+                    HashMap::new()
+                };
+                Ok(Some((paired, mint_decimals)))
+            })
+            .await;
+        let (slot, (paired, mint_decimals)) = match found {
+            Ok((slot, Some(list))) => (slot, list),
+            Ok((_, None)) => {
+                return err_outcome(id, ERR_RATE_LIMITED, LIST_TOO_LONG_ERROR_MSG, "blood-state")
             }
+            Err(why) => return why.outcome(id),
+        };
 
-            if !wt_tok.is_empty() {
-                write_through_svm_accounts(&self.db, true, wt_tok).await;
-            }
-
-            let mut stale_accounts: Vec<String> = Vec::new();
-            for &idx in &stale_tok_indices {
-                if !resolved_tok.contains(&idx) {
-                    stale_accounts.push(encode_pubkey(&paired[idx].0.token_account));
-                }
-            }
-            if !stale_accounts.is_empty() {
-                return stale_accounts_error_outcome(
-                    id,
-                    ACCOUNT_STALE_ERROR_MSG,
-                    stale_accounts,
-                    "blood-state",
-                );
-            }
-
-            if !closed_tok.is_empty() {
-                let mut filtered = Vec::with_capacity(paired.len());
-                for (idx, item) in paired.into_iter().enumerate() {
-                    if !closed_tok.contains(&idx) {
-                        filtered.push(item);
-                    }
-                }
-                paired = filtered;
-            }
+        // Zero-DOM direct byte streaming into a single pre-sized Vec<u8> buffer.
+        match stream_token_accounts_response(
+            &id,
+            slot,
+            &encode_pubkey(&owner),
+            &owner,
+            &paired,
+            encoding,
+            data_slice,
+            &mint_decimals,
+        ) {
+            Ok(bytes) => DispatchOutcome {
+                payload: RpcResponsePayload::Raw(bytes),
+                source: "blood-state",
+            },
+            Err(msg) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         }
-
-        if !paired.is_empty() || snap_ready {
-            // 3. Zero-DOM direct byte streaming into a single pre-sized Vec<u8> buffer!
-            let streamed = match stream_token_accounts_response(
-                &id,
-                eff_head,
-                owner_str,
-                &owner_key,
-                &paired,
-                encoding,
-                data_slice,
-                &mint_decimals,
-            ) {
-                Ok(bytes) => bytes,
-                Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, tok_source),
-            };
-            return DispatchOutcome {
-                payload: RpcResponsePayload::Raw(streamed),
-                source: tok_source,
-            };
-        }
-
-        // Snapshot not ready and owner_tokens empty in RocksDB: check localhost Blood SVM RAM tokens
-        // ONLY if the SVM explicitly attests `bankHashVerified == true`!
-        if let Some(raw) = self
-            .fetch_node_json(&format!("/market/rpc/tokens/{owner_str}"), false)
-            .await
-        {
-            if raw.get("stale").and_then(Value::as_bool) != Some(true)
-                && raw.get("known").and_then(Value::as_bool) != Some(false)
-                && svm_bank_hash_verified(&raw)
-            {
-                if let Some(formatted) = format_svm_tokens_fallback(
-                    &raw,
-                    owner_str,
-                    mint_filter.as_ref().map(encode_pubkey).as_deref(),
-                    program_filter,
-                    encoding,
-                    data_slice,
-                    eff_head,
-                ) {
-                    return ok_outcome(id, formatted, "blood-svm");
-                }
-            }
-        }
-
-        stale_accounts_error_outcome(
-            id,
-            ACCOUNT_STALE_ERROR_MSG,
-            vec![owner_str.to_string()],
-            "blood-state",
-        )
     }
 
     async fn rpc_get_token_account_balance(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(pubkey_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Invalid token account address",
-                "blood-state",
-            );
-        };
-        let Some(token_key) = decode_pubkey(pubkey_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Invalid token account address",
-                "blood-state",
-            );
-        };
-        if let Err(msg) = validate_optional_config_arg(params, 1) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-
-        let db = Arc::clone(&self.db);
-        let res = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let snap_ready = db.is_snapshot_ready();
-            let acct = db.get_account(&token_key)?;
-            Ok::<_, anyhow::Error>((head, snap_ready, acct))
-        })
-        .await;
-
-        let (head, snap_ready, mut acct_opt) = match res {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
-        };
-
-        let mut source = "blood-state";
-        let mut eff_slot = head;
-        let unresolved = match &acct_opt {
-            Some(a) => a.stale || !a.sure,
-            None => !snap_ready,
-        };
-        if unresolved {
-            let mut fixed = false;
-            if let Some(svm) = self
-                .fetch_node_json(&format!("/market/rpc/account/{pubkey_str}"), false)
-                .await
-            {
-                if let Some((slot, svm_acct)) = parse_svm_account_response(&svm, head) {
-                    eff_slot = eff_slot.max(slot);
-                    let wt = svm_acct.clone().unwrap_or_else(|| StoredAccount {
-                        slot,
-                        lamports: 0,
-                        owner: SYSTEM_PROGRAM_ID,
-                        executable: false,
-                        rent_epoch: 0,
-                        sure: true,
-                        stale: false,
-                        data: Vec::new(),
-                    });
-                    write_through_svm_accounts(&self.db, true, vec![(token_key, wt)]).await;
-                    acct_opt = svm_acct;
-                    source = "blood-svm";
-                    fixed = true;
-                }
-            }
-            if !fixed {
-                return stale_accounts_error_outcome(
-                    id,
-                    ACCOUNT_STALE_ERROR_MSG,
-                    vec![pubkey_str.to_string()],
-                    "blood-state",
-                );
-            }
-        }
-
-        let Some(acct) = acct_opt.filter(|a| a.lamports > 0) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Invalid param: could not find account",
-                source,
-            );
-        };
-        let Some((mint_pk, _, amount, _)) = parse_token_account_meta(&acct.owner, &acct.data)
+        let Some(token_key) = param_arr_get(params, 0)
+            .and_then(Value::as_str)
+            .and_then(decode_pubkey)
         else {
             return err_outcome(
                 id,
                 ERR_INVALID_PARAMS,
-                "Invalid param: not a Token account",
-                source,
+                "Invalid token account address",
+                "blood-state",
             );
         };
-        let db_dec = Arc::clone(&self.db);
-        let mint_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<u8>> {
-            let Some(mint_acct) = db_dec.get_account(&mint_pk)? else {
-                return Ok(None);
+        let at = match self.read_at(params, 1).await {
+            Ok(at) => at,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+        let read = match self.read_accounts(&[token_key], at, true).await {
+            Ok(read) => read,
+            Err(why) => return why.outcome(id),
+        };
+        let Some(acct) = &read.rows[0] else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid param: could not find account",
+                read.source,
+            );
+        };
+        let Some((mint, _, amount, _)) = parse_token_account_meta(&acct.owner, &acct.data) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Invalid param: not a Token account",
+                read.source,
+            );
+        };
+        let decimals = match self.known_mint_decimals(vec![mint]).await {
+            Ok(map) => map.get(&mint).copied(),
+            Err(why) => return why.outcome(id),
+        };
+        let Some(decimals) = decimals else {
+            // Either the mint is really gone, or the database has not got it yet.
+            return match self.read_accounts(&[mint], ReadAt::default(), false).await {
+                Ok(_) => err_outcome(
+                    id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid param: could not find mint",
+                    read.source,
+                ),
+                Err(why) => why.outcome(id),
             };
-            if mint_acct.stale || !mint_acct.sure {
-                return Ok(None);
-            }
-            let dec_map = db_dec.get_mint_decimals_batch(&[mint_pk])?;
-            Ok(dec_map.get(&mint_pk).copied())
-        })
-        .await;
-
-        let decimals = match mint_res {
-            Ok(Ok(Some(d))) => d,
-            Ok(Ok(None)) => {
-                return stale_accounts_error_outcome(
-                    id,
-                    "mint decimals unknown or mint account stale",
-                    vec![encode_pubkey(&mint_pk)],
-                    "blood-state",
-                );
-            }
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
         };
 
         ok_outcome(
             id,
             json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": eff_slot.max(acct.slot),
-                },
+                "context": { "apiVersion": RPC_API_VERSION, "slot": read.slot },
                 "value": token_amount_json(amount, decimals),
             }),
-            source,
+            read.source,
         )
     }
 
     async fn rpc_get_token_supply(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(mint_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+        let Some(mint_key) = param_arr_get(params, 0)
+            .and_then(Value::as_str)
+            .and_then(decode_pubkey)
+        else {
             return err_outcome(
                 id,
                 ERR_INVALID_PARAMS,
@@ -4194,93 +3306,20 @@ impl RpcEngine {
                 "blood-state",
             );
         };
-        let Some(mint_key) = decode_pubkey(mint_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Invalid token mint address",
-                "blood-state",
-            );
+        let at = match self.read_at(params, 1).await {
+            Ok(at) => at,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
-        if let Err(msg) = validate_optional_config_arg(params, 1) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-
-        let db = Arc::clone(&self.db);
-        let res = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let snap_ready = db.is_snapshot_ready();
-            let acct = db.get_account(&mint_key)?;
-            Ok::<_, anyhow::Error>((head, snap_ready, acct))
-        })
-        .await;
-
-        let (head, snap_ready, mut acct_opt) = match res {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
+        let read = match self.read_accounts(&[mint_key], at, true).await {
+            Ok(read) => read,
+            Err(why) => return why.outcome(id),
         };
-
-        let mut source = "blood-state";
-        let mut eff_slot = head;
-        let unresolved = match &acct_opt {
-            Some(a) => a.stale || !a.sure,
-            None => !snap_ready,
-        };
-        if unresolved {
-            let mut fixed = false;
-            if let Some(svm) = self
-                .fetch_node_json(&format!("/market/rpc/account/{mint_str}"), false)
-                .await
-            {
-                if let Some((slot, svm_acct)) = parse_svm_account_response(&svm, head) {
-                    eff_slot = eff_slot.max(slot);
-                    let wt = svm_acct.clone().unwrap_or_else(|| StoredAccount {
-                        slot,
-                        lamports: 0,
-                        owner: SYSTEM_PROGRAM_ID,
-                        executable: false,
-                        rent_epoch: 0,
-                        sure: true,
-                        stale: false,
-                        data: Vec::new(),
-                    });
-                    write_through_svm_accounts(&self.db, true, vec![(mint_key, wt)]).await;
-                    acct_opt = svm_acct;
-                    source = "blood-svm";
-                    fixed = true;
-                }
-            }
-            if !fixed {
-                return stale_accounts_error_outcome(
-                    id,
-                    ACCOUNT_STALE_ERROR_MSG,
-                    vec![mint_str.to_string()],
-                    "blood-state",
-                );
-            }
-        }
-
-        let Some(acct) = acct_opt.filter(|a| a.lamports > 0) else {
+        let Some(acct) = &read.rows[0] else {
             return err_outcome(
                 id,
                 ERR_INVALID_PARAMS,
                 "Invalid param: could not find account",
-                source,
+                read.source,
             );
         };
         let Some(mint) = parse_spl_mint_account(&acct.owner, &acct.data) else {
@@ -4288,19 +3327,16 @@ impl RpcEngine {
                 id,
                 ERR_INVALID_PARAMS,
                 "Invalid param: not a Token mint",
-                source,
+                read.source,
             );
         };
         ok_outcome(
             id,
             json!({
-                "context": {
-                    "apiVersion": RPC_API_VERSION,
-                    "slot": eff_slot.max(acct.slot),
-                },
+                "context": { "apiVersion": RPC_API_VERSION, "slot": read.slot },
                 "value": token_amount_json(mint.supply, mint.decimals),
             }),
-            source,
+            read.source,
         )
     }
 
@@ -6662,7 +5698,10 @@ impl RpcEngine {
     }
 
     async fn rpc_get_stake_activation(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(stake_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+        let Some(stake_key) = param_arr_get(params, 0)
+            .and_then(Value::as_str)
+            .and_then(decode_pubkey)
+        else {
             return err_outcome(
                 id,
                 ERR_INVALID_PARAMS,
@@ -6670,103 +5709,26 @@ impl RpcEngine {
                 "blood-state",
             );
         };
-        let Some(stake_key) = decode_pubkey(stake_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Invalid stake account address",
-                "blood-state",
-            );
+        let at = match self.read_at(params, 1).await {
+            Ok(at) => at,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
-        if let Err(msg) = validate_optional_config_arg(params, 1) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        if let Err(msg) = parse_commitment_from_value(param_arr_get(params, 1)) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
         let explicit_epoch = param_arr_get(params, 1)
             .and_then(Value::as_object)
             .and_then(|c| c.get("epoch"))
             .and_then(Value::as_u64);
 
-        let db = Arc::clone(&self.db);
-        let lookup = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let snap_ready = db.is_snapshot_ready();
-            let acct = db.get_account(&stake_key)?;
-            let history = db
-                .get_account(&SYSVAR_STAKE_HISTORY_ID)?
-                .map(|a| parse_stake_history(&a.data))
-                .unwrap_or_default();
-            Ok::<_, anyhow::Error>((head, snap_ready, acct, history))
-        })
-        .await;
-
-        let (head, snap_ready, mut acct_opt, history) = match lookup {
-            Ok(Ok(v)) => v,
-            Ok(Err(err)) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("state db error: {err}"),
-                    "blood-state",
-                );
-            }
-            Err(err) => {
-                return err_outcome(
-                    id,
-                    ERR_INTERNAL_ERROR,
-                    &format!("blocking task error: {err}"),
-                    "blood-state",
-                );
-            }
+        // The history decides how much of a stake is warmed up, so both have to be right.
+        let read = match self
+            .read_accounts(&[stake_key, SYSVAR_STAKE_HISTORY_ID], at, true)
+            .await
+        {
+            Ok(read) => read,
+            Err(why) => return why.outcome(id),
         };
-
-        let mut source = "blood-state";
-        let unresolved = match &acct_opt {
-            Some(a) => a.stale || !a.sure,
-            None => !snap_ready,
-        };
-        if unresolved {
-            let mut resolved = false;
-            if let Some(svm) = self
-                .fetch_node_json(&format!("/market/rpc/account/{stake_str}"), false)
-                .await
-            {
-                if let Some((slot, svm_acct)) = parse_svm_account_response(&svm, head) {
-                    let wt = svm_acct.clone().unwrap_or_else(|| StoredAccount {
-                        slot,
-                        lamports: 0,
-                        owner: SYSTEM_PROGRAM_ID,
-                        executable: false,
-                        rent_epoch: 0,
-                        sure: true,
-                        stale: false,
-                        data: Vec::new(),
-                    });
-                    write_through_svm_accounts(&self.db, true, vec![(stake_key, wt)]).await;
-                    acct_opt = svm_acct;
-                    source = "blood-svm";
-                    resolved = true;
-                }
-            }
-            if !resolved {
-                return stale_accounts_error_outcome(
-                    id,
-                    ACCOUNT_STALE_ERROR_MSG,
-                    vec![stake_str.to_string()],
-                    "blood-state",
-                );
-            }
-        }
-
-        let Some(acct) = acct_opt.filter(|a| a.lamports > 0) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "account not found",
-                source,
-            );
+        let source = read.source;
+        let Some(acct) = &read.rows[0] else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "account not found", source);
         };
         if acct.owner != STAKE_PROGRAM_ID {
             return err_outcome(
@@ -6776,15 +5738,12 @@ impl RpcEngine {
                 source,
             );
         }
-
-        let cur_slot = head.max(self.current_slot().await);
-        let target_epoch = explicit_epoch.unwrap_or_else(|| {
-            if cur_slot > 0 {
-                self.schedule.epoch_schedule().get_epoch(cur_slot)
-            } else {
-                self.schedule.active_epoch().unwrap_or(0)
-            }
-        });
+        let history = read.rows[1]
+            .as_ref()
+            .map(|row| parse_stake_history(&row.data))
+            .unwrap_or_default();
+        let target_epoch =
+            explicit_epoch.unwrap_or_else(|| self.schedule.epoch_schedule().get_epoch(read.slot));
 
         let Some(delegation) = parse_stake_delegation(&acct.data) else {
             return ok_outcome(
@@ -7683,46 +6642,26 @@ impl RpcEngine {
             .map(|n| (n as usize).clamp(1, 10_000))
             .unwrap_or(default_limit);
 
-        let db = Arc::clone(&self.db);
-        let ctx_slot = self.db.indexed_slot().max(self.db.snapshot_slot());
-        let db_res = tokio::task::spawn_blocking(move || {
-            let (rows, next_cursor) = db.get_program_accounts_indexed(
-                &program_id,
-                data_size,
-                &memcmp,
-                after_pubkey.as_ref(),
-                limit,
-            )?;
-            let mut mint_decimals: HashMap<[u8; 32], u8> = HashMap::new();
-            if encoding == AccountEncoding::JsonParsed {
-                for (_, acct) in &rows {
-                    if let Some((mint, _, _, _)) = parse_token_account_meta(&acct.owner, &acct.data)
-                    {
-                        if !mint_decimals.contains_key(&mint) {
-                            if let Some(d) = db.get_mint_decimals_hot(&mint) {
-                                mint_decimals.insert(mint, d);
-                            }
-                        }
-                    }
-                }
-            }
-            let mut encoded_rows = Vec::with_capacity(rows.len());
-            for (pk, acct) in rows {
-                let val = match encode_account_value(&acct, encoding, data_slice, &mint_decimals) {
-                    Ok(v) => v,
-                    Err(msg) => return Err(anyhow::anyhow!(msg)),
-                };
-                encoded_rows.push(json!({
-                    "pubkey": encode_pubkey(&pk),
-                    "account": val,
-                }));
-            }
-            Ok((encoded_rows, next_cursor.map(|k| encode_pubkey(&k))))
-        })
-        .await;
+        let at = match self.read_at(params, 1).await {
+            Ok(at) => at,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+        let found = self
+            .read_list(program_id, at, move |db| {
+                let (rows, next_cursor) = db.get_program_accounts_indexed(
+                    &program_id,
+                    data_size,
+                    &memcmp,
+                    after_pubkey.as_ref(),
+                    limit,
+                )?;
+                let encoded = encode_account_list(db, &rows, encoding, data_slice)?;
+                Ok((encoded, next_cursor.map(|key| encode_pubkey(&key))))
+            })
+            .await;
 
-        match db_res {
-            Ok(Ok((accounts, pagination_key))) => {
+        match found {
+            Ok((ctx_slot, (Ok(accounts), pagination_key))) => {
                 if !v2 && pagination_key.is_some() {
                     return err_outcome(
                         id,
@@ -7748,23 +6687,16 @@ impl RpcEngine {
                 };
                 ok_outcome(id, result, "blood-state")
             }
-            Ok(Err(err)) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("getProgramAccounts error: {err}"),
-                "blood-state",
-            ),
-            Err(err) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("blocking task error: {err}"),
-                "blood-state",
-            ),
+            Ok((_, (Err(msg), _))) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+            Err(why) => why.outcome(id),
         }
     }
 
     async fn rpc_get_token_largest_accounts(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(arr) = params.as_array() else {
+        let Some(mint) = param_arr_get(params, 0)
+            .and_then(Value::as_str)
+            .and_then(decode_pubkey)
+        else {
             return err_outcome(
                 id,
                 ERR_INVALID_PARAMS,
@@ -7772,150 +6704,59 @@ impl RpcEngine {
                 "blood-state",
             );
         };
-        let Some(mint_str) = arr.first().and_then(Value::as_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "first param must be a Base58 mint pubkey",
-                "blood-state",
-            );
+        let at = match self.read_at(params, 1).await {
+            Ok(at) => at,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
-        let Some(mint) = decode_pubkey(mint_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "invalid Base58 mint pubkey", "blood-state");
-        };
-        if let Err(msg) = validate_optional_config_arg(params, 1) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
-        if let Err(msg) = parse_commitment_from_value(param_arr_get(params, 1)) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
 
-        let db = Arc::clone(&self.db);
-        let mint_b58_owned = mint_str.to_string();
-        let ctx_slot = self.db.indexed_slot().max(self.db.snapshot_slot());
-        let db_res = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<Result<Vec<Value>, (&'static str, Vec<String>)>> {
-                let snap_ready = db.is_snapshot_ready();
-                let mut stale_accounts: Vec<String> = Vec::new();
-                let mut seen_stale: HashSet<String> = HashSet::new();
-
-                // 1. Validate mint account and fetch real decimals via `get_mint_decimals_batch`
-                //    (NEVER invent `0` decimals when mint is missing or stale!).
-                let mint_acct = db.get_account(&mint)?;
-                let mint_stale_or_missing = match &mint_acct {
-                    Some(m) => m.stale || !m.sure || m.lamports == 0,
-                    None => true,
+        let found = self
+            .read_list(mint, at, move |db| {
+                let mint_row = db.multi_get_accounts_arc(&[mint])?.pop().flatten();
+                let Some(mint_row) = mint_row.filter(|row| row.lamports > 0) else {
+                    return Ok(Err("Invalid param: could not find mint"));
                 };
-                if mint_stale_or_missing {
-                    if seen_stale.insert(mint_b58_owned.clone()) {
-                        stale_accounts.push(mint_b58_owned.clone());
-                    }
-                    return Ok(Err((
-                        "mint decimals unknown or mint account stale",
-                        stale_accounts,
-                    )));
-                }
-                let dec_map = db.get_mint_decimals_batch(&[mint])?;
-                let Some(&decimals) = dec_map.get(&mint) else {
-                    if seen_stale.insert(mint_b58_owned.clone()) {
-                        stale_accounts.push(mint_b58_owned.clone());
-                    }
-                    return Ok(Err((
-                        "mint decimals unknown or mint account stale",
-                        stale_accounts,
-                    )));
+                let Some(decimals) = parse_spl_mint_decimals(&mint_row) else {
+                    return Ok(Err("Invalid param: not a Token mint"));
                 };
 
-                // 2. Fetch top-20 indexed candidates and verify EVERY holder account is fresh (`sure && !stale`)!
-                let rows = db.get_token_largest_accounts_indexed(&mint, 20)?;
-                if rows.is_empty() {
-                    if !snap_ready {
-                        if seen_stale.insert(mint_b58_owned.clone()) {
-                            stale_accounts.push(mint_b58_owned);
-                        }
-                        return Ok(Err((ACCOUNT_STALE_ERROR_MSG, stale_accounts)));
-                    }
-                    return Ok(Ok(Vec::new()));
-                }
+                let keys: Vec<[u8; 32]> = db
+                    .get_token_largest_accounts_indexed(&mint, 20)?
+                    .into_iter()
+                    .map(|(token_account, _)| token_account)
+                    .collect();
+                let rows = db.multi_get_accounts_arc(&keys)?;
+                let mut holders: Vec<([u8; 32], u64)> = keys
+                    .into_iter()
+                    .zip(rows)
+                    .filter_map(|(key, row)| {
+                        let row = row.filter(|r| r.lamports > 0)?;
+                        let (_, _, amount, _) = parse_token_account_meta(&row.owner, &row.data)?;
+                        Some((key, amount))
+                    })
+                    .collect();
+                holders.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                Ok(Ok(holders
+                    .into_iter()
+                    .map(|(key, amount)| {
+                        let mut entry = token_amount_json(amount, decimals);
+                        entry["address"] = json!(encode_pubkey(&key));
+                        entry
+                    })
+                    .collect::<Vec<_>>()))
+            })
+            .await;
 
-                let ata_keys: Vec<[u8; 32]> = rows.iter().map(|(ata, _)| *ata).collect();
-                let accts = db.multi_get_accounts_arc(&ata_keys)?;
-
-                let mut live_holders: Vec<([u8; 32], u64)> = Vec::with_capacity(rows.len());
-                for ((ata, indexed_amount), maybe_acct) in rows.into_iter().zip(accts.into_iter()) {
-                    match maybe_acct {
-                        Some(acct) => {
-                            if acct.stale || !acct.sure {
-                                let pk_s = encode_pubkey(&ata);
-                                if seen_stale.insert(pk_s.clone()) {
-                                    stale_accounts.push(pk_s);
-                                }
-                                continue;
-                            }
-                            if acct.lamports == 0 {
-                                continue;
-                            }
-                            let amount = parse_token_account_meta(&acct.owner, &acct.data)
-                                .map(|(_, _, amt, _)| amt)
-                                .unwrap_or(indexed_amount);
-                            live_holders.push((ata, amount));
-                        }
-                        None => {
-                            if !snap_ready {
-                                let pk_s = encode_pubkey(&ata);
-                                if seen_stale.insert(pk_s.clone()) {
-                                    stale_accounts.push(pk_s);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if !stale_accounts.is_empty() {
-                    return Ok(Err((ACCOUNT_STALE_ERROR_MSG, stale_accounts)));
-                }
-
-                live_holders.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                let mut out = Vec::with_capacity(live_holders.len());
-                for (ata, amount) in live_holders {
-                    let mut entry = token_amount_json(amount, decimals);
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert("address".to_string(), json!(encode_pubkey(&ata)));
-                    }
-                    out.push(entry);
-                }
-                Ok(Ok(out))
-            },
-        )
-        .await;
-
-        match db_res {
-            Ok(Ok(Ok(holders))) => ok_outcome(
+        match found {
+            Ok((slot, Ok(holders))) => ok_outcome(
                 id,
                 json!({
-                    "context": {
-                        "apiVersion": RPC_API_VERSION,
-                        "slot": ctx_slot,
-                    },
+                    "context": { "apiVersion": RPC_API_VERSION, "slot": slot },
                     "value": holders,
                 }),
                 "blood-state",
             ),
-            Ok(Ok(Err((msg, stale_accounts)))) => {
-                stale_accounts_error_outcome(id, msg, stale_accounts, "blood-state")
-            }
-            Ok(Err(err)) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("getTokenLargestAccounts error: {err}"),
-                "blood-state",
-            ),
-            Err(err) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("blocking task error: {err}"),
-                "blood-state",
-            ),
+            Ok((_, Err(msg))) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+            Err(why) => why.outcome(id),
         }
     }
 
@@ -7924,97 +6765,23 @@ impl RpcEngine {
         id: Value,
         params: &Value,
     ) -> DispatchOutcome {
-        let Some(delegate_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Expected [delegateAddress, { mint } | { programId }, config?]",
-                "blood-state",
-            );
+        let filter = match parse_token_list_filter(params, "delegate") {
+            Ok(filter) => filter,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, &msg, "blood-state"),
         };
-        let Some(delegate_key) = decode_pubkey(delegate_str) else {
-            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid delegate address", "blood-state");
-        };
-        let Some(filter_obj) = param_arr_get(params, 1).and_then(Value::as_object) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Expected [delegateAddress, { mint } | { programId }, config?]",
-                "blood-state",
-            );
-        };
-
-        let raw_mint = filter_obj.get("mint").filter(|v| !v.is_null());
-        let raw_program = filter_obj.get("programId").filter(|v| !v.is_null());
-        if (raw_mint.is_none() && raw_program.is_none())
-            || (raw_mint.is_some() && raw_program.is_some())
-        {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Filter must specify exactly one of mint or programId",
-                "blood-state",
-            );
-        }
-
-        let mint_filter = match raw_mint {
-            Some(v) => {
-                let Some(s) = v.as_str().and_then(decode_pubkey) else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Invalid mint filter address",
-                        "blood-state",
-                    );
-                };
-                Some(s)
-            }
-            None => None,
-        };
-
-        let mut unsupported_program = false;
-        let programs_to_scan: Vec<[u8; 32]> = match raw_program {
-            Some(v) => {
-                let Some(pk) = v.as_str().and_then(decode_pubkey) else {
-                    return err_outcome(
-                        id,
-                        ERR_INVALID_PARAMS,
-                        "Invalid programId filter address",
-                        "blood-state",
-                    );
-                };
-                if pk == SPL_TOKEN_PROGRAM_ID || pk == TOKEN_2022_PROGRAM_ID {
-                    vec![pk]
-                } else {
-                    unsupported_program = true;
-                    Vec::new()
-                }
-            }
-            None => vec![SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID],
-        };
-
         let (encoding, data_slice) = match parse_account_config(param_arr_get(params, 2)) {
             Ok(cfg) => cfg,
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
-        if let Err(msg) = parse_commitment_from_value(param_arr_get(params, 2)) {
-            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
-        }
+        let at = match self.read_at(params, 2).await {
+            Ok(at) => at,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
 
-        if unsupported_program {
-            let slot = self.current_slot().await;
-            return ok_outcome(
-                id,
-                json!({
-                    "context": {
-                        "apiVersion": RPC_API_VERSION,
-                        "slot": slot,
-                    },
-                    "value": [],
-                }),
-                "blood-state",
-            );
-        }
+        let programs_to_scan = match filter.program {
+            Some(program) => vec![program],
+            None => vec![SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID],
+        };
 
         // SPL Token / Token-2022 Account layout:
         //   0..32   mint: Pubkey
@@ -8022,185 +6789,63 @@ impl RpcEngine {
         //   76..108 delegate: Pubkey
         let mut delegate_coption = Vec::with_capacity(36);
         delegate_coption.extend_from_slice(&1u32.to_le_bytes());
-        delegate_coption.extend_from_slice(&delegate_key);
+        delegate_coption.extend_from_slice(&filter.subject);
 
         let mut memcmp: Vec<(usize, Vec<u8>)> = Vec::with_capacity(2);
-        if let Some(mint_pk) = mint_filter {
+        if let Some(mint_pk) = filter.mint {
             memcmp.push((0, mint_pk.to_vec()));
         }
         memcmp.push((72, delegate_coption));
 
-        let db = Arc::clone(&self.db);
-        let delegate_str_owned = delegate_str.to_string();
-        let db_res = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<Result<(u64, Vec<Value>), (&'static str, Vec<String>)>> {
-                let head = db.indexed_slot().max(db.snapshot_slot());
-                let snap_ready = db.is_snapshot_ready();
+        let found = self
+            .read_list(filter.subject, at, move |db| {
                 let mut matched: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::new();
-
-                for prog_id in programs_to_scan {
-                    let data_size = if prog_id == SPL_TOKEN_PROGRAM_ID {
-                        Some(SPL_TOKEN_ACCOUNT_SPACE)
-                    } else {
-                        None
-                    };
-                    let max_pages: usize = if mint_filter.is_some() { 64 } else { 1 };
+                for prog_id in &programs_to_scan {
+                    let data_size = (*prog_id == SPL_TOKEN_PROGRAM_ID).then_some(SPL_TOKEN_ACCOUNT_SPACE);
+                    let max_pages: usize = if filter.mint.is_some() { 64 } else { 1 };
                     let mut cursor: Option<[u8; 32]> = None;
-                    let mut truncated_program_scan = false;
-                    for page in 0..max_pages {
-                        if matched.len() >= MAX_TOKENS_LIMIT {
-                            break;
+                    for page in 0.. {
+                        if page >= max_pages {
+                            return Ok(Err(
+                                "getTokenAccountsByDelegate by programId exceeds unindexed scan window; pass a { mint } filter",
+                            ));
                         }
-                        let remaining = MAX_TOKENS_LIMIT - matched.len();
                         let (rows, next_cursor) = db.get_program_accounts_indexed(
-                            &prog_id,
+                            prog_id,
                             data_size,
                             &memcmp,
                             cursor.as_ref(),
-                            remaining,
+                            GPA_PAGE_ROWS,
                         )?;
-                        for (pk, acct) in rows {
-                            if acct.lamports > 0
+                        matched.extend(rows.into_iter().filter(|(_, acct)| {
+                            acct.lamports > 0
                                 && parse_token_account_meta(&acct.owner, &acct.data).is_some()
-                            {
-                                matched.push((pk, acct));
-                            }
+                        }));
+                        if matched.len() > MAX_LIST_ACCOUNTS {
+                            return Ok(Err(LIST_TOO_LONG_ERROR_MSG));
                         }
                         if next_cursor.is_none() || next_cursor == cursor {
                             break;
                         }
-                        if page + 1 >= max_pages {
-                            truncated_program_scan = true;
-                            break;
-                        }
                         cursor = next_cursor;
                     }
-                    if truncated_program_scan {
-                        return Ok(Err((
-                            "getTokenAccountsByDelegate by programId exceeds unindexed scan window; pass a { mint } filter",
-                            vec![delegate_str_owned],
-                        )));
-                    }
                 }
+                encode_account_list(db, &matched, encoding, data_slice).map(Ok)
+            })
+            .await;
 
-                // Refuse any stale/unsure matched delegated token accounts with `-32016` + `staleAccounts`!
-                let mut stale_accounts: Vec<String> = Vec::new();
-                let mut seen_stale: HashSet<String> = HashSet::new();
-                for (pk, acct) in &matched {
-                    if acct.stale || !acct.sure {
-                        let s = encode_pubkey(pk);
-                        if seen_stale.insert(s.clone()) {
-                            stale_accounts.push(s);
-                        }
-                    }
-                }
-                if !stale_accounts.is_empty() {
-                    return Ok(Err((ACCOUNT_STALE_ERROR_MSG, stale_accounts)));
-                }
-                if matched.is_empty() && !snap_ready {
-                    return Ok(Err((ACCOUNT_STALE_ERROR_MSG, vec![delegate_str_owned])));
-                }
-
-                let mut mint_decimals: HashMap<[u8; 32], u8> = HashMap::new();
-                if encoding == AccountEncoding::JsonParsed && !matched.is_empty() {
-                    let mut unique_mints: Vec<[u8; 32]> = Vec::new();
-                    let mut seen_mints: HashSet<[u8; 32]> = HashSet::new();
-                    for (_, acct) in &matched {
-                        if let Some((mint_pk, _, _, _)) =
-                            parse_token_account_meta(&acct.owner, &acct.data)
-                        {
-                            if seen_mints.insert(mint_pk) {
-                                unique_mints.push(mint_pk);
-                            }
-                        }
-                    }
-                    let mint_accts = db.multi_get_accounts_arc(&unique_mints)?;
-                    let mut missing_or_stale_mints: Vec<String> = Vec::new();
-                    for (mint_pk, maybe_m) in unique_mints.iter().zip(mint_accts.iter()) {
-                        match maybe_m {
-                            Some(m) if m.sure && !m.stale && m.lamports > 0 => {}
-                            _ => missing_or_stale_mints.push(encode_pubkey(mint_pk)),
-                        }
-                    }
-                    if !missing_or_stale_mints.is_empty() {
-                        return Ok(Err((
-                            "mint decimals unknown or mint account stale",
-                            missing_or_stale_mints,
-                        )));
-                    }
-                    let decs = db.get_mint_decimals_batch(&unique_mints)?;
-                    for mint_pk in &unique_mints {
-                        if !decs.contains_key(mint_pk) {
-                            missing_or_stale_mints.push(encode_pubkey(mint_pk));
-                        }
-                    }
-                    if !missing_or_stale_mints.is_empty() {
-                        return Ok(Err((
-                            "mint decimals unknown or mint account stale",
-                            missing_or_stale_mints,
-                        )));
-                    }
-                    mint_decimals = decs;
-                }
-
-                let mut max_slot = head;
-                let mut out = Vec::with_capacity(matched.len());
-                for (pk, acct) in matched {
-                    max_slot = max_slot.max(acct.slot);
-                    let encoded = match encode_account_value(
-                        &acct,
-                        encoding,
-                        data_slice,
-                        &mint_decimals,
-                    ) {
-                        Ok(v) => v,
-                        Err(msg) => return Err(anyhow::anyhow!(msg)),
-                    };
-                    out.push(json!({
-                        "pubkey": encode_pubkey(&pk),
-                        "account": encoded,
-                    }));
-                }
-
-                Ok(Ok((max_slot, out)))
-            },
-        )
-        .await;
-
-        match db_res {
-            Ok(Ok(Ok((slot, values)))) => ok_outcome(
+        match found {
+            Ok((slot, Ok(Ok(values)))) => ok_outcome(
                 id,
                 json!({
-                    "context": {
-                        "apiVersion": RPC_API_VERSION,
-                        "slot": slot,
-                    },
+                    "context": { "apiVersion": RPC_API_VERSION, "slot": slot },
                     "value": values,
                 }),
                 "blood-state",
             ),
-            Ok(Ok(Err((msg, stale_accounts)))) => {
-                stale_accounts_error_outcome(id, msg, stale_accounts, "blood-state")
-            }
-            Ok(Err(err)) => {
-                let msg = err.to_string();
-                if msg.contains("Encoded binary (base 58)") {
-                    err_outcome(id, ERR_INVALID_PARAMS, &msg, "blood-state")
-                } else {
-                    err_outcome(
-                        id,
-                        ERR_INTERNAL_ERROR,
-                        &format!("getTokenAccountsByDelegate error: {msg}"),
-                        "blood-state",
-                    )
-                }
-            }
-            Err(err) => err_outcome(
-                id,
-                ERR_INTERNAL_ERROR,
-                &format!("blocking task error: {err}"),
-                "blood-state",
-            ),
+            Ok((_, Ok(Err(msg)))) => err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+            Ok((_, Err(msg))) => err_outcome(id, ERR_RATE_LIMITED, msg, "blood-state"),
+            Err(why) => why.outcome(id),
         }
     }
 
@@ -8857,8 +7502,7 @@ impl RpcEngine {
         if sim.get("sure").and_then(Value::as_bool) == Some(false) {
             let needed = collect_missing_and_stale_keys(&sim);
             if !needed.is_empty() && needed.len() <= MAX_ACCOUNTS_BATCH {
-                let hint_slot = json_u64_any(&sim, &["slot"]).unwrap_or(0);
-                if self.hydrate_svm_from_nvme(&needed, hint_slot).await {
+                if self.hydrate_svm_from_nvme(&needed).await {
                     if let Some(retried) = self
                         .post_node_json(sim_path, "application/octet-stream", wire, true)
                         .await
@@ -9290,8 +7934,7 @@ impl RpcEngine {
             if sim.get("sure").and_then(Value::as_bool) == Some(false) {
                 let needed = collect_missing_and_stale_keys(&sim);
                 if !needed.is_empty() && needed.len() <= MAX_ACCOUNTS_BATCH {
-                    let hint_slot = json_u64_any(&sim, &["slot"]).unwrap_or(0);
-                    if self.hydrate_svm_from_nvme(&needed, hint_slot).await {
+                    if self.hydrate_svm_from_nvme(&needed).await {
                         if let Some(retried) = self
                             .post_node_json(sim_path, "application/octet-stream", payload, true)
                             .await
@@ -9599,29 +8242,16 @@ impl RpcEngine {
     // -----------------------------------------------------------------------
 
     async fn rpc_get_asset(&self, id: Value, params: &Value) -> DispatchOutcome {
-        let Some(mint_str) = extract_address_param(params, &["id", "mint", "address"]) else {
+        let Some((mint_str, mint_key)) = extract_address_param(params, &["id", "mint", "address"])
+            .and_then(|s| decode_pubkey(&s).map(|key| (s, key)))
+        else {
             return err_outcome(
                 id,
                 ERR_INVALID_PARAMS,
                 "Expected { id: <mint> } or [<mint>]",
-                "blood-svm",
+                "blood-state",
             );
         };
-        let Some(mint_key) = decode_pubkey(&mint_str) else {
-            return err_outcome(
-                id,
-                ERR_INVALID_PARAMS,
-                "Expected { id: <mint> } or [<mint>]",
-                "blood-svm",
-            );
-        };
-
-        let db = Arc::clone(&self.db);
-        let db_fut = tokio::task::spawn_blocking(move || {
-            let head = db.indexed_slot().max(db.snapshot_slot());
-            let acct = db.get_account(&mint_key)?;
-            Ok::<_, anyhow::Error>((head, acct))
-        });
 
         let das_path = format!("/market/das/asset/{mint_str}");
         let rpc_path = format!("/market/rpc/asset/{mint_str}");
@@ -9633,36 +8263,32 @@ impl RpcEngine {
             }
             self.fetch_node_json(&rpc_path, false).await
         };
+        let mint_keys = [mint_key];
+        let (read, svm_opt) = tokio::join!(
+            self.read_accounts(&mint_keys, ReadAt::default(), true),
+            svm_fut
+        );
+        let read = match read {
+            Ok(read) => read,
+            Err(why) => return why.outcome(id),
+        };
+        let Some(mint) = read.rows[0]
+            .as_ref()
+            .and_then(|row| parse_spl_mint_account(&row.owner, &row.data))
+        else {
+            return err_outcome(id, ERR_SERVER_ERROR, "Asset not found", "blood-state");
+        };
 
-        let (db_res, svm_opt) = tokio::join!(db_fut, svm_fut);
-        let db_mint = db_res
-            .ok()
-            .and_then(|r| r.ok())
-            .and_then(|(_, maybe_acct)| {
-                maybe_acct.and_then(|a| {
-                    if a.lamports > 0 {
-                        parse_spl_mint_account(&a.owner, &a.data)
-                    } else {
-                        None
-                    }
-                })
-            });
-
-        let svm_found = svm_opt
+        // The engine adds the words and the price. Supply, decimals and authorities are the mint's.
+        let words = svm_opt
             .as_ref()
             .filter(|v| v.get("found").and_then(Value::as_bool) != Some(false));
-
-        if svm_found.is_none() && db_mint.is_none() {
-            return err_outcome(id, ERR_SERVER_ERROR, "Asset not found", "blood-state");
-        }
-
-        let source = if svm_found.is_some() {
-            "blood-svm"
-        } else {
-            "blood-state"
-        };
-        let asset_json = format_das_asset_json(&mint_str, svm_found, db_mint.as_ref());
-        ok_outcome(id, asset_json, source)
+        let source = if words.is_some() { "mixed" } else { read.source };
+        ok_outcome(
+            id,
+            format_das_asset_json(&mint_str, words, &mint, read.slot),
+            source,
+        )
     }
 
     async fn rpc_get_assets_by_owner(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -9673,7 +8299,7 @@ impl RpcEngine {
                 id,
                 ERR_INVALID_PARAMS,
                 "Expected { ownerAddress: <wallet>, page?, limit? } or [<wallet>]",
-                "blood-svm",
+                "blood-state",
             );
         };
         let Some(owner_key) = decode_pubkey(&owner_str) else {
@@ -9681,7 +8307,7 @@ impl RpcEngine {
                 id,
                 ERR_INVALID_PARAMS,
                 "Invalid ownerAddress",
-                "blood-svm",
+                "blood-state",
             );
         };
 
@@ -9704,24 +8330,6 @@ impl RpcEngine {
             .unwrap_or(100)
             .clamp(1, 1_000) as usize;
 
-        let db = Arc::clone(&self.db);
-        let db_fut = tokio::task::spawn_blocking(move || {
-            let entries = db.get_owner_tokens(&owner_key, None, None, MAX_TOKENS_LIMIT)?;
-            let mut unique_mints = Vec::new();
-            let mut seen = HashSet::new();
-            for e in &entries {
-                if seen.insert(e.mint) {
-                    unique_mints.push(e.mint);
-                }
-            }
-            let mint_decimals = if !unique_mints.is_empty() {
-                db.get_mint_decimals_batch(&unique_mints)?
-            } else {
-                HashMap::new()
-            };
-            Ok::<_, anyhow::Error>((entries, mint_decimals))
-        });
-
         let das_path = format!("/market/das/owner/{owner_str}");
         let rpc_path = format!("/market/rpc/tokens/{owner_str}");
         let svm_fut = async {
@@ -9730,29 +8338,33 @@ impl RpcEngine {
             }
             self.fetch_node_json(&rpc_path, false).await
         };
+        let list_fut = self.read_list(owner_key, ReadAt::default(), move |db| {
+            let entries = db.get_owner_tokens(&owner_key, None, None, MAX_LIST_ACCOUNTS + 1)?;
+            let mut mints: Vec<[u8; 32]> = entries.iter().map(|e| e.mint).collect();
+            mints.sort_unstable();
+            mints.dedup();
+            let decimals = known_mint_decimals(db, &mints)?;
+            Ok((entries, decimals))
+        });
+        let (list, svm_opt) = tokio::join!(list_fut, svm_fut);
+        let (slot, (entries, mint_decimals)) = match list {
+            Ok(found) => found,
+            Err(why) => return why.outcome(id),
+        };
+        if entries.len() > MAX_LIST_ACCOUNTS {
+            return err_outcome(id, ERR_RATE_LIMITED, LIST_TOO_LONG_ERROR_MSG, "blood-state");
+        }
 
-        let (db_res, svm_opt) = tokio::join!(db_fut, svm_fut);
-        let (db_entries, mint_decimals) = db_res
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or_else(|| (Vec::new(), HashMap::new()));
-
-        let has_svm = svm_opt.is_some();
         let result = format_das_assets_by_owner_json(
             &owner_str,
             svm_opt.as_ref(),
-            &db_entries,
+            &entries,
             &mint_decimals,
             page,
             limit,
+            slot,
         );
-        let source = if has_svm && !db_entries.is_empty() {
-            "mixed"
-        } else if has_svm {
-            "blood-svm"
-        } else {
-            "blood-state"
-        };
+        let source = if svm_opt.is_some() { "mixed" } else { "blood-state" };
         ok_outcome(id, result, source)
     }
 
@@ -9997,6 +8609,26 @@ impl RpcEngine {
     // BLOOD-PROOF & Sovereign Light Protocol ZK-Compression RPCs (Methods 49-53)
     // -----------------------------------------------------------------------
 
+    /// The signed receipt of one account. What is not known to be exact is not signed.
+    pub(crate) async fn account_receipt(&self, key: [u8; 32]) -> Result<Value, NotExact> {
+        let db = Arc::clone(&self.db);
+        let signer = Arc::clone(&self.proof_signer);
+        let active_bls = self.schedule.active_bls_set();
+        tokio::task::spawn_blocking(move || {
+            let read = exact::read_accounts(&db, &[key], ReadAt::default())?;
+            Ok(build_tier2_account_proof_json(
+                &db,
+                &signer,
+                &key,
+                read.rows[0].as_deref(),
+                read.slot,
+                active_bls.as_ref(),
+            ))
+        })
+        .await
+        .unwrap_or_else(|err| Err(NotExact::Failed(format!("blocking task error: {err}"))))
+    }
+
     async fn rpc_blood_get_proof(&self, id: Value, params: &Value) -> DispatchOutcome {
         let first = params
             .as_object()
@@ -10091,6 +8723,19 @@ impl RpcEngine {
             }
         });
 
+        if matches!(resolved_type.as_str(), "account" | "balance") {
+            let Some(address) = pubkey_opt.or(address_opt) else {
+                return err_outcome(id, ERR_INVALID_PARAMS, "Missing account pubkey", "blood-state");
+            };
+            let Some(key) = decode_pubkey(&address) else {
+                return err_outcome(id, ERR_INVALID_PARAMS, "Invalid account pubkey", "blood-state");
+            };
+            return match self.account_receipt(key).await {
+                Ok(receipt) => ok_outcome(id, receipt, "blood-state"),
+                Err(why) => why.outcome(id),
+            };
+        }
+
         let db = Arc::clone(&self.db);
         let signer = Arc::clone(&self.proof_signer);
         let zk = self.zk_watcher();
@@ -10151,24 +8796,6 @@ impl RpcEngine {
                         ));
                     }
                     Ok(Value::Null)
-                }
-                "account" | "balance" => {
-                    let Some(pk_str) = pubkey_opt.as_deref().or(address_opt.as_deref()) else {
-                        return Err((ERR_INVALID_PARAMS, "Missing account pubkey"));
-                    };
-                    let Some(pk) = decode_pubkey(pk_str) else {
-                        return Err((ERR_INVALID_PARAMS, "Invalid account pubkey"));
-                    };
-                    let head = db.indexed_slot().max(db.snapshot_slot());
-                    let acct = db.get_account(&pk).ok().flatten();
-                    Ok(build_tier2_account_proof_json(
-                        &db,
-                        &signer,
-                        &pk,
-                        acct.as_ref(),
-                        head,
-                        active_bls.as_ref(),
-                    ))
                 }
                 "compressed" | "compressedaccount" | "zk" => {
                     let hash = if let Some(h_str) = hash_opt.as_deref() {
@@ -10859,21 +9486,6 @@ fn err_outcome_with_data(
     }
 }
 
-fn stale_accounts_error_outcome(
-    id: Value,
-    message: &str,
-    stale_accounts: Vec<String>,
-    source: &'static str,
-) -> DispatchOutcome {
-    err_outcome_with_data(
-        id,
-        ERR_ACCOUNT_STALE,
-        message,
-        json!({ "staleAccounts": stale_accounts }),
-        source,
-    )
-}
-
 /// Parses an on-chain Solana `Feature` account (`Option<Slot>`: 1-byte tag + 8-byte LE slot).
 fn parse_feature_activation_slot(acct: &StoredAccount) -> Option<u64> {
     if acct.lamports == 0 || acct.owner != FEATURE_PROGRAM_ID || acct.data.len() < 9 {
@@ -11066,65 +9678,6 @@ fn svm_response_is_stale_or_unknown(raw: &Value) -> bool {
     !known || !sure || stale
 }
 
-/// Writes fresh accounts returned by `blood-svm` through to `StateDb` (preserving slot
-/// monotonicity against newer non-stale state) and immediately warms `HotAccountCache` from
-/// RocksDB's memtable so repeat calls hit RAM without touching `blood-svm` again.
-///
-/// Strict Item 2a invariant: NEVER writes to RocksDB or clears a stale mark unless
-/// `bank_hash_verified == true` (meaning the block's bank hash matched the on-chain BlockFooter!).
-async fn write_through_svm_accounts(
-    db: &Arc<StateDb>,
-    bank_hash_verified: bool,
-    mut updates: Vec<([u8; 32], StoredAccount)>,
-) {
-    if !bank_hash_verified || updates.is_empty() {
-        return;
-    }
-    let db_clone = Arc::clone(db);
-    let _ = tokio::task::spawn_blocking(move || {
-        let mut dedup: HashMap<[u8; 32], StoredAccount> = HashMap::with_capacity(updates.len());
-        for (k, acct) in updates.drain(..) {
-            if !acct.sure || acct.stale {
-                continue;
-            }
-            dedup
-                .entry(k)
-                .and_modify(|cur| {
-                    if acct.slot >= cur.slot {
-                        *cur = acct.clone();
-                    }
-                })
-                .or_insert(acct);
-        }
-        let keys: Vec<[u8; 32]> = dedup.keys().copied().collect();
-        if keys.is_empty() {
-            return;
-        }
-        let existing = match db_clone.multi_get_accounts_arc(&keys) {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        let mut to_write: Vec<([u8; 32], StoredAccount)> = Vec::with_capacity(keys.len());
-        let mut written_keys: Vec<[u8; 32]> = Vec::with_capacity(keys.len());
-        for (key, maybe_cur) in keys.into_iter().zip(existing.into_iter()) {
-            let Some(new_acct) = dedup.remove(&key) else {
-                continue;
-            };
-            if let Some(ref cur) = maybe_cur {
-                if !cur.stale && cur.sure && cur.slot > new_acct.slot {
-                    continue;
-                }
-            }
-            written_keys.push(key);
-            to_write.push((key, new_acct));
-        }
-        if !to_write.is_empty() && db_clone.put_accounts_batch(&to_write).is_ok() {
-            let _ = db_clone.multi_get_accounts_arc(&written_keys);
-        }
-    })
-    .await;
-}
-
 fn parse_query_rpc_id(raw: Option<&str>) -> Value {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => json!(1),
@@ -11279,7 +9832,7 @@ fn program_owner_str<'a>(owner: &[u8; 32], scratch: &'a mut String) -> &'a str {
 #[allow(clippy::too_many_arguments)]
 fn stream_token_accounts_response(
     id: &Value,
-    head_slot: u64,
+    slot: u64,
     owner_str: &str,
     owner_key: &[u8; 32],
     paired: &[(CachedOwnerToken, Arc<StoredAccount>)],
@@ -11287,13 +9840,6 @@ fn stream_token_accounts_response(
     data_slice: Option<DataSlice>,
     mint_decimals: &HashMap<[u8; 32], u8>,
 ) -> Result<Vec<u8>, &'static str> {
-    let mut max_slot = head_slot;
-    for (_, acct) in paired {
-        if acct.slot > max_slot {
-            max_slot = acct.slot;
-        }
-    }
-
     let mut ibuf = itoa::Buffer::new();
     let mut dbuf = itoa::Buffer::new();
     let mut rbuf = ryu::Buffer::new();
@@ -11309,7 +9855,7 @@ fn stream_token_accounts_response(
     out.extend_from_slice(br#","result":{"context":{"apiVersion":""#);
     out.extend_from_slice(RPC_API_VERSION.as_bytes());
     out.extend_from_slice(br#"","slot":"#);
-    out.extend_from_slice(ibuf.format(max_slot).as_bytes());
+    out.extend_from_slice(ibuf.format(slot).as_bytes());
     out.extend_from_slice(br#"},"value":["#);
 
     for (idx, (entry, acct)) in paired.iter().enumerate() {
@@ -11365,10 +9911,14 @@ fn stream_token_accounts_response(
                     None
                 };
 
-                if let (Some(prog_name), Some((mint_pk, tok_owner_pk, amount, _tag))) =
-                    (program_name, parse_token_account_meta(&acct.owner, &acct.data))
+                let meta = parse_token_account_meta(&acct.owner, &acct.data);
+                let decimals = meta.and_then(|meta| mint_decimals.get(&meta.0).copied());
+                if let (
+                    Some(prog_name),
+                    Some((mint_pk, tok_owner_pk, amount, _tag)),
+                    Some(decimals),
+                ) = (program_name, meta, decimals)
                 {
-                    let decimals = mint_decimals.get(&mint_pk).copied().unwrap_or(0);
                     let state = match acct.data[108] {
                         0 => "uninitialized",
                         2 => "frozen",
@@ -11450,7 +10000,7 @@ fn stream_token_accounts_response(
                     out.extend_from_slice(ibuf.format(acct.data.len()).as_bytes());
                     out.push(b'}');
                 } else {
-                    let fallback = encode_json_parsed_account_data(acct, mint_decimals);
+                    let fallback = encode_json_parsed_account_data(acct, data_slice, mint_decimals);
                     let _ = serde_json::to_writer(&mut out, &fallback);
                 }
             }
@@ -11934,6 +10484,114 @@ fn token_amount_json(amount: u64, decimals: u8) -> Value {
     })
 }
 
+/// Whose token accounts, and which of them, `getTokenAccountsByOwner` and
+/// `getTokenAccountsByDelegate` ask for.
+struct TokenListFilter {
+    subject: [u8; 32],
+    mint: Option<[u8; 32]>,
+    program: Option<[u8; 32]>,
+}
+
+fn parse_token_list_filter(params: &Value, who: &str) -> Result<TokenListFilter, String> {
+    let expected =
+        || format!("Expected [{who}Address, {{ mint }} | {{ programId }}, config?]");
+    let subject = param_arr_get(params, 0)
+        .and_then(Value::as_str)
+        .ok_or_else(expected)?;
+    let subject = decode_pubkey(subject).ok_or_else(|| format!("Invalid {who} address"))?;
+    let filter = param_arr_get(params, 1)
+        .and_then(Value::as_object)
+        .ok_or_else(expected)?;
+    let address = |name: &str| match filter.get(name).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .and_then(decode_pubkey)
+            .map(Some)
+            .ok_or_else(|| format!("Invalid {name} filter address")),
+    };
+    let (mint, program) = (address("mint")?, address("programId")?);
+    if mint.is_some() == program.is_some() {
+        return Err("Filter must specify exactly one of mint or programId".to_string());
+    }
+    if program.is_some_and(|p| p != SPL_TOKEN_PROGRAM_ID && p != TOKEN_2022_PROGRAM_ID) {
+        return Err("Invalid param: unrecognized Token program id".to_string());
+    }
+    Ok(TokenListFilter {
+        subject,
+        mint,
+        program,
+    })
+}
+
+/// The mints of the token accounts among `rows`, each once.
+fn mints_of<'a>(rows: impl Iterator<Item = &'a StoredAccount>) -> Vec<[u8; 32]> {
+    let mut mints: Vec<[u8; 32]> = rows
+        .filter_map(|row| parse_token_account_meta(&row.owner, &row.data).map(|meta| meta.0))
+        .collect();
+    mints.sort_unstable();
+    mints.dedup();
+    mints
+}
+
+/// The decimals of those mints that the database has. They never change as long as the mint
+/// exists, so it does not matter how old the row is. A mint that is missing here is unknown.
+fn known_mint_decimals(
+    db: &StateDb,
+    mints: &[[u8; 32]],
+) -> anyhow::Result<HashMap<[u8; 32], u8>> {
+    let rows = db.multi_get_accounts_arc(mints)?;
+    Ok(mints
+        .iter()
+        .zip(rows)
+        .filter_map(|(mint, row)| {
+            let decimals = if *mint == WRAPPED_SOL_MINT {
+                9
+            } else {
+                parse_spl_mint_decimals(row.as_deref()?)?
+            };
+            Some((*mint, decimals))
+        })
+        .collect())
+}
+
+/// Encodes a list as `{ pubkey, account }` entries. The inner error is a mistake of the caller.
+fn encode_account_list(
+    db: &StateDb,
+    rows: &[([u8; 32], Arc<StoredAccount>)],
+    encoding: AccountEncoding,
+    data_slice: Option<DataSlice>,
+) -> anyhow::Result<Result<Vec<Value>, &'static str>> {
+    let mint_decimals = if encoding == AccountEncoding::JsonParsed {
+        known_mint_decimals(db, &mints_of(rows.iter().map(|(_, row)| row.as_ref())))?
+    } else {
+        HashMap::new()
+    };
+    Ok(rows
+        .iter()
+        .map(|(key, row)| {
+            encode_account_value(row, encoding, data_slice, &mint_decimals)
+                .map(|account| json!({ "pubkey": encode_pubkey(key), "account": account }))
+        })
+        .collect())
+}
+
+fn parse_account_list(raw: Option<&Value>) -> Result<Vec<[u8; 32]>, &'static str> {
+    let list = raw
+        .and_then(Value::as_array)
+        .ok_or("params[0] must be an array of up to 100 Solana addresses")?;
+    if list.len() > MAX_ACCOUNTS_BATCH {
+        return Err("Too many inputs provided; max 100");
+    }
+    list.iter()
+        .map(|item| {
+            item.as_str()
+                .and_then(decode_pubkey)
+                .ok_or("Invalid Solana address in list")
+        })
+        .collect()
+}
+
 fn slice_bytes(data: &[u8], data_slice: Option<DataSlice>) -> &[u8] {
     match data_slice {
         None => data,
@@ -11979,7 +10637,7 @@ fn encode_account_value(
             json!([bs58::encode(slice).into_string(), "base58"])
         }
         AccountEncoding::JsonParsed => {
-            encode_json_parsed_account_data(acct, mint_decimals)
+            encode_json_parsed_account_data(acct, data_slice, mint_decimals)
         }
     };
 
@@ -11993,25 +10651,33 @@ fn encode_account_value(
     }))
 }
 
+/// Like Agave: what cannot be parsed, a token account of a mint we do not know included, is given
+/// as base64.
 fn encode_json_parsed_account_data(
     acct: &StoredAccount,
+    data_slice: Option<DataSlice>,
     mint_decimals: &HashMap<[u8; 32], u8>,
 ) -> Value {
+    let raw = || {
+        json!([
+            base64::engine::general_purpose::STANDARD.encode(slice_bytes(&acct.data, data_slice)),
+            "base64"
+        ])
+    };
     let program_name = if acct.owner == TOKEN_2022_PROGRAM_ID {
         "spl-token-2022"
     } else if acct.owner == SPL_TOKEN_PROGRAM_ID {
         "spl-token"
     } else {
-        return json!([
-            base64::engine::general_purpose::STANDARD.encode(&acct.data),
-            "base64"
-        ]);
+        return raw();
     };
 
     if let Some((mint_pk, owner_pk, amount, _tag)) =
         parse_token_account_meta(&acct.owner, &acct.data)
     {
-        let decimals = mint_decimals.get(&mint_pk).copied().unwrap_or(0);
+        let Some(decimals) = mint_decimals.get(&mint_pk).copied() else {
+            return raw();
+        };
         let state = match acct.data[108] {
             0 => "uninitialized",
             2 => "frozen",
@@ -12084,10 +10750,7 @@ fn encode_json_parsed_account_data(
         });
     }
 
-    json!([
-        base64::engine::general_purpose::STANDARD.encode(&acct.data),
-        "base64"
-    ])
+    raw()
 }
 
 // ---------------------------------------------------------------------------
@@ -12227,106 +10890,6 @@ fn parse_svm_account_response_with_batch(
             data,
         }),
     ))
-}
-
-fn format_svm_tokens_fallback(
-    raw: &Value,
-    expected_owner: &str,
-    mint_filter: Option<&str>,
-    program_filter: Option<u8>,
-    encoding: AccountEncoding,
-    data_slice: Option<DataSlice>,
-    fallback_slot: u64,
-) -> Option<Value> {
-    let list = raw.get("tokens")?.as_array()?;
-    let slot = json_u64_any(raw, &["slot"]).unwrap_or(fallback_slot);
-    let spl_str = encode_pubkey(&SPL_TOKEN_PROGRAM_ID);
-    let t22_str = encode_pubkey(&TOKEN_2022_PROGRAM_ID);
-    let mut items = Vec::new();
-
-    for entry in list {
-        let Some(mint_str) = entry.get("mint").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(mint_pk) = decode_pubkey(mint_str) else {
-            continue;
-        };
-        let Some(owner_pk) = decode_pubkey(expected_owner) else {
-            continue;
-        };
-        if let Some(mf) = mint_filter {
-            if mint_str != mf {
-                continue;
-            }
-        }
-        let prog_str = entry
-            .get("tokenProgram")
-            .or_else(|| entry.get("token_program"))
-            .and_then(Value::as_str)
-            .unwrap_or(spl_str.as_str());
-        let prog_tag = if prog_str == t22_str {
-            TOKEN_PROGRAM_TAG_2022
-        } else {
-            TOKEN_PROGRAM_TAG_SPL
-        };
-        if let Some(pf) = program_filter {
-            if prog_tag != pf {
-                continue;
-            }
-        }
-        let Some(pubkey_str) = entry.get("pubkey").and_then(Value::as_str) else {
-            continue;
-        };
-        let amount: u64 = entry
-            .get("amountRaw")
-            .or_else(|| entry.get("amount"))
-            .and_then(|v| {
-                v.as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .or_else(|| v.as_u64())
-            })
-            .unwrap_or(0);
-        let decimals = json_u64_any(entry, &["decimals"]).unwrap_or(6).min(18) as u8;
-
-        let mut buf = vec![0u8; SPL_TOKEN_ACCOUNT_SPACE];
-        buf[0..32].copy_from_slice(&mint_pk);
-        buf[32..64].copy_from_slice(&owner_pk);
-        buf[64..72].copy_from_slice(&amount.to_le_bytes());
-        buf[108] = 1;
-
-        let prog_pk = if prog_tag == TOKEN_PROGRAM_TAG_2022 {
-            TOKEN_2022_PROGRAM_ID
-        } else {
-            SPL_TOKEN_PROGRAM_ID
-        };
-        let synthetic = StoredAccount {
-            slot,
-            lamports: SPL_TOKEN_ACCOUNT_RENT_LAMPORTS,
-            owner: prog_pk,
-            executable: false,
-            rent_epoch: 0,
-            sure: true,
-            stale: false,
-            data: buf,
-        };
-        let mut mint_dec = HashMap::new();
-        mint_dec.insert(mint_pk, decimals);
-        let Ok(encoded) = encode_account_value(&synthetic, encoding, data_slice, &mint_dec) else {
-            continue;
-        };
-        items.push(json!({
-            "pubkey": pubkey_str,
-            "account": encoded,
-        }));
-    }
-
-    Some(json!({
-        "context": {
-            "apiVersion": RPC_API_VERSION,
-            "slot": slot,
-        },
-        "value": items,
-    }))
 }
 
 fn err_option_to_json(err: Option<String>) -> Value {
@@ -13553,56 +12116,18 @@ fn short_addr(addr: &str) -> String {
     }
 }
 
+/// One token in the DAS format. Its numbers and authorities come from the mint account as it was at
+/// `slot`; the engine adds only the words and the price.
 fn format_das_asset_json(
     mint_str: &str,
     svm: Option<&Value>,
-    db_mint: Option<&ParsedSplMint>,
+    mint: &ParsedSplMint,
+    slot: u64,
 ) -> Value {
-    let decimals = db_mint
-        .map(|m| m.decimals)
-        .or_else(|| svm.and_then(|v| json_u64_any(v, &["decimals"])).map(|d| d.min(18) as u8))
-        .unwrap_or(6);
-
-    let token_program = db_mint
-        .map(|m| encode_pubkey(&m.token_program))
-        .or_else(|| {
-            svm.and_then(|v| {
-                v.get("tokenProgram")
-                    .or_else(|| v.get("token_program"))
-                    .and_then(Value::as_str)
-                    .filter(|s| decode_pubkey(s).is_some())
-                    .map(ToString::to_string)
-            })
-        })
-        .unwrap_or_else(|| encode_pubkey(&SPL_TOKEN_PROGRAM_ID));
-
-    let mint_authority = db_mint
-        .and_then(|m| m.mint_authority.as_ref().map(encode_pubkey))
-        .or_else(|| {
-            svm.and_then(|v| {
-                v.get("mintAuthority")
-                    .or_else(|| v.get("mint_authority"))
-                    .and_then(Value::as_str)
-                    .filter(|s| decode_pubkey(s).is_some())
-                    .map(ToString::to_string)
-            })
-        });
-
-    let freeze_authority = db_mint
-        .and_then(|m| m.freeze_authority.as_ref().map(encode_pubkey))
-        .or_else(|| {
-            svm.and_then(|v| {
-                v.get("freezeAuthority")
-                    .or_else(|| v.get("freeze_authority"))
-                    .and_then(Value::as_str)
-                    .filter(|s| decode_pubkey(s).is_some())
-                    .map(ToString::to_string)
-            })
-        });
-
-    let supply_f64 = db_mint
-        .map(|m| (m.supply as f64) / 10f64.powi(i32::from(m.decimals)))
-        .or_else(|| svm.and_then(|v| json_f64_any(v, &["supply"])));
+    let decimals = mint.decimals;
+    let token_program = encode_pubkey(&mint.token_program);
+    let mint_authority = mint.mint_authority.as_ref().map(encode_pubkey);
+    let freeze_authority = mint.freeze_authority.as_ref().map(encode_pubkey);
 
     let symbol = svm
         .and_then(|v| v.get("symbol").and_then(Value::as_str))
@@ -13625,9 +12150,12 @@ fn format_das_asset_json(
         .and_then(|v| v.get("creator").and_then(Value::as_str))
         .filter(|s| decode_pubkey(s).is_some())
         .map(ToString::to_string);
-    let price_usd = svm.and_then(|v| json_f64_any(v, &["priceUsd", "price_usd"]));
-    let mcap_usd = svm.and_then(|v| json_f64_any(v, &["marketCapUsd", "market_cap_usd"]));
-    let holders = svm.and_then(|v| json_u64_any(v, &["holders"]));
+    let price_usd = svm.and_then(known_price_usd);
+    let mcap_usd = price_usd.map(|price| price * mint.supply as f64 / 10f64.powi(i32::from(decimals)));
+    // The engine has counted the holders only if it saw the coin from its first trade on.
+    let holders = svm
+        .filter(|v| json_u64_any(v, &["whole"]) == Some(1))
+        .and_then(|v| json_u64_any(v, &["holders"]));
 
     let mut authorities = Vec::new();
     if let Some(ref ma) = mint_authority {
@@ -13643,9 +12171,7 @@ fn format_das_asset_json(
 
     let mut token_info = Map::new();
     token_info.insert("symbol".to_string(), json!(&symbol));
-    if let Some(sup) = supply_f64 {
-        token_info.insert("supply".to_string(), json!(sup));
-    }
+    token_info.insert("supply".to_string(), json!(mint.supply));
     token_info.insert("decimals".to_string(), json!(decimals));
     token_info.insert("token_program".to_string(), json!(token_program));
     if let Some(ref ma) = mint_authority {
@@ -13719,10 +12245,18 @@ fn format_das_asset_json(
             "creator": creator,
             "mint_authority": mint_authority,
             "freeze_authority": freeze_authority,
-        }
+        },
+        "last_indexed_slot": slot,
     })
 }
 
+/// The engine writes 0 for a price it does not have.
+fn known_price_usd(svm: &Value) -> Option<f64> {
+    json_f64_any(svm, &["priceUsd", "price_usd"]).filter(|price| *price > 0.0)
+}
+
+/// The holdings of a wallet in the DAS format. What it holds comes from the token index as it was
+/// at `slot`; the engine adds only the words and the prices.
 fn format_das_assets_by_owner_json(
     owner_str: &str,
     svm: Option<&Value>,
@@ -13730,141 +12264,74 @@ fn format_das_assets_by_owner_json(
     mint_decimals: &HashMap<[u8; 32], u8>,
     page: usize,
     limit: usize,
+    slot: u64,
 ) -> Value {
-    struct MergedHolding {
+    struct Holding {
         mint: String,
         name: String,
         symbol: String,
         amount: u64,
-        decimals: u8,
+        decimals: Option<u8>,
         token_program: String,
         ata: String,
         price_usd: Option<f64>,
         value_usd: Option<f64>,
     }
 
-    let spl_str = encode_pubkey(&SPL_TOKEN_PROGRAM_ID);
-    let t22_str = encode_pubkey(&TOKEN_2022_PROGRAM_ID);
-
-    // Index SVM metadata/prices by mint so RocksDB holdings inherit live symbol/name/price.
-    let mut svm_meta: HashMap<String, (String, String, Option<f64>, Option<f64>, Option<u8>)> =
-        HashMap::new();
-    let mut svm_only: Vec<MergedHolding> = Vec::new();
-
-    if let Some(raw) = svm {
-        if let Some(list) = raw
-            .get("tokens")
-            .or_else(|| raw.get("items"))
-            .and_then(Value::as_array)
-        {
-            for item in list {
-                let Some(mint) = item
-                    .get("mint")
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| decode_pubkey(s).is_some())
-                else {
-                    continue;
-                };
-                let symbol = item
-                    .get("symbol")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| short_addr(mint));
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| symbol.clone());
-                let price_usd = json_f64_any(item, &["priceUsd", "price_usd"]);
-                let value_usd = json_f64_any(item, &["valueUsd", "value_usd"]);
-                let dec = json_u64_any(item, &["decimals"]).map(|d| d.min(18) as u8);
-                svm_meta.insert(
-                    mint.to_string(),
-                    (name.clone(), symbol.clone(), price_usd, value_usd, dec),
-                );
-
-                let amount: u64 = item
-                    .get("amountRaw")
-                    .or_else(|| item.get("amount"))
-                    .and_then(|v| {
-                        v.as_str()
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .or_else(|| v.as_u64())
-                    })
-                    .unwrap_or(0);
-                let token_program = item
-                    .get("tokenProgram")
-                    .or_else(|| item.get("token_program"))
-                    .and_then(Value::as_str)
-                    .filter(|s| *s == t22_str)
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| spl_str.clone());
-                let ata = item
-                    .get("pubkey")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                svm_only.push(MergedHolding {
-                    mint: mint.to_string(),
-                    name,
-                    symbol,
-                    amount,
-                    decimals: dec.unwrap_or(6),
-                    token_program,
-                    ata,
-                    price_usd,
-                    value_usd,
-                });
+    let mut words: HashMap<&str, &Value> = HashMap::new();
+    if let Some(list) = svm
+        .and_then(|raw| raw.get("tokens").or_else(|| raw.get("items")))
+        .and_then(Value::as_array)
+    {
+        for item in list {
+            if let Some(mint) = item
+                .get("mint")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+            {
+                words.insert(mint, item);
             }
         }
     }
 
-    let mut holdings: Vec<MergedHolding> = Vec::new();
-    let mut seen_mints: HashSet<String> = HashSet::new();
-
-    for entry in db_entries {
-        if entry.amount == 0 {
-            continue;
-        }
-        let mint_str = encode_pubkey(&entry.mint);
-        seen_mints.insert(mint_str.clone());
-        let (name, symbol, price_usd, value_usd, svm_dec) = svm_meta
-            .get(&mint_str)
-            .cloned()
-            .unwrap_or_else(|| (short_addr(&mint_str), short_addr(&mint_str), None, None, None));
-        let decimals = mint_decimals
-            .get(&entry.mint)
-            .copied()
-            .or(svm_dec)
-            .unwrap_or(0);
-        let token_program = if entry.program == TOKEN_PROGRAM_TAG_2022 {
-            t22_str.clone()
-        } else {
-            spl_str.clone()
-        };
-        holdings.push(MergedHolding {
-            mint: mint_str,
-            name,
-            symbol,
-            amount: entry.amount,
-            decimals,
-            token_program,
-            ata: encode_pubkey(&entry.token_account),
-            price_usd,
-            value_usd,
-        });
-    }
-
-    for extra in svm_only {
-        if extra.amount > 0 && seen_mints.insert(extra.mint.clone()) {
-            holdings.push(extra);
-        }
-    }
+    let holdings: Vec<Holding> = db_entries
+        .iter()
+        .filter(|entry| entry.amount > 0)
+        .map(|entry| {
+            let mint = encode_pubkey(&entry.mint);
+            let item = words.get(mint.as_str()).copied();
+            let text = |field: &str| {
+                item.and_then(|v| v.get(field))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
+            let symbol = text("symbol").unwrap_or_else(|| short_addr(&mint));
+            let name = text("name").unwrap_or_else(|| symbol.clone());
+            let decimals = mint_decimals.get(&entry.mint).copied();
+            let price_usd = item.and_then(known_price_usd);
+            let value_usd = price_usd
+                .zip(decimals)
+                .map(|(price, dec)| price * entry.amount as f64 / 10f64.powi(i32::from(dec)));
+            let token_program = if entry.program == TOKEN_PROGRAM_TAG_2022 {
+                encode_pubkey(&TOKEN_2022_PROGRAM_ID)
+            } else {
+                encode_pubkey(&SPL_TOKEN_PROGRAM_ID)
+            };
+            Holding {
+                mint,
+                name,
+                symbol,
+                amount: entry.amount,
+                decimals,
+                token_program,
+                ata: encode_pubkey(&entry.token_account),
+                price_usd,
+                value_usd,
+            }
+        })
+        .collect();
 
     let total = holdings.len();
     let start = page.saturating_sub(1).saturating_mul(limit);
@@ -13878,9 +12345,7 @@ fn format_das_assets_by_owner_json(
             token_info.insert("balance".to_string(), json!(h.amount));
             token_info.insert("decimals".to_string(), json!(h.decimals));
             token_info.insert("token_program".to_string(), json!(h.token_program));
-            if !h.ata.is_empty() {
-                token_info.insert("associated_token_address".to_string(), json!(h.ata));
-            }
+            token_info.insert("associated_token_address".to_string(), json!(h.ata));
             if let Some(price) = h.price_usd {
                 let mut pi = Map::new();
                 pi.insert("price_per_token".to_string(), json!(price));
@@ -13947,6 +12412,7 @@ fn format_das_assets_by_owner_json(
         "limit": limit,
         "page": page,
         "items": items,
+        "last_indexed_slot": slot,
     })
 }
 
@@ -14302,7 +12768,7 @@ mod tests {
         (format!("http://{addr}"), counters)
     }
 
-    async fn read_response_json(resp: Response) -> (StatusCode, HeaderMap, Value) {
+    pub(super) async fn read_response_json(resp: Response) -> (StatusCode, HeaderMap, Value) {
         let status = resp.status();
         let headers = resp.headers().clone();
         let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
@@ -14316,7 +12782,7 @@ mod tests {
         (status, headers, val)
     }
 
-    fn build_minimal_signed_tx(sig_byte: u8) -> (Vec<u8>, String) {
+    pub(super) fn build_minimal_signed_tx(sig_byte: u8) -> (Vec<u8>, String) {
         let mut wire = Vec::new();
         wire.push(1); // 1 signature
         let sig = [sig_byte; 64];
@@ -14336,7 +12802,7 @@ mod tests {
         (wire, encode_signature(&sig))
     }
 
-    fn make_mint_data(decimals: u8, supply: u64, mint_auth: Option<[u8; 32]>) -> Vec<u8> {
+    pub(super) fn make_mint_data(decimals: u8, supply: u64, mint_auth: Option<[u8; 32]>) -> Vec<u8> {
         let mut data = vec![0u8; 82];
         if let Some(auth) = mint_auth {
             data[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -14348,7 +12814,7 @@ mod tests {
         data
     }
 
-    fn make_token_account_data(mint: [u8; 32], owner: [u8; 32], amount: u64) -> Vec<u8> {
+    pub(super) fn make_token_account_data(mint: [u8; 32], owner: [u8; 32], amount: u64) -> Vec<u8> {
         let mut data = vec![0u8; 165];
         data[0..32].copy_from_slice(&mint);
         data[32..64].copy_from_slice(&owner);
@@ -14357,7 +12823,7 @@ mod tests {
         data
     }
 
-    fn build_engine(
+    pub(super) fn build_engine(
         node_url: String,
         send_key: &str,
     ) -> (RpcEngine, Arc<StateDb>, tempfile::TempDir) {
@@ -15078,6 +13544,7 @@ mod tests {
             ),
         ])
         .unwrap();
+        db.set_snapshot_ready(320_000_100).unwrap();
 
         let payload = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 1, "method": "getTipAccounts" },
@@ -15805,362 +14272,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_dom_get_balance_fast_path_per_slot_svm_stale_memo_and_write_through() {
-        let balance_hits = Arc::new(AtomicUsize::new(0));
-        let account_hits = Arc::new(AtomicUsize::new(0));
-        let accounts_batch_hits = Arc::new(AtomicUsize::new(0));
-
-        let stale_pk = [0xD1u8; 32];
-        let fresh_svm_pk = [0xD2u8; 32];
-        let batch_pk = [0xD3u8; 32];
-        let hot_pk = [0xD4u8; 32];
-        let fresh_ai_pk = [0xD5u8; 32];
-
-        let stale_b58 = encode_pubkey(&stale_pk);
-        let fresh_svm_b58 = encode_pubkey(&fresh_svm_pk);
-        let batch_b58 = encode_pubkey(&batch_pk);
-        let hot_b58 = encode_pubkey(&hot_pk);
-        let fresh_ai_b58 = encode_pubkey(&fresh_ai_pk);
-
-        let b_hits = Arc::clone(&balance_hits);
-        let a_hits = Arc::clone(&account_hits);
-        let ab_hits = Arc::clone(&accounts_batch_hits);
-        let stale_b58_c1 = stale_b58.clone();
-        let stale_b58_c2 = stale_b58.clone();
-        let batch_b58_c = batch_b58.clone();
-
-        let router = Router::new()
-            .route(
-                "/market/rpc/balance/:pk",
-                get(move |Path(pk): Path<String>| {
-                    let hits = Arc::clone(&b_hits);
-                    let stale_s = stale_b58_c1.clone();
-                    async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        if pk == stale_s {
-                            Json(json!({
-                                "slot": 410_000_000u64,
-                                "known": true,
-                                "sure": false,
-                                "stale": true,
-                                "lamports": 0u64
-                            }))
-                        } else {
-                            Json(json!({
-                                "slot": 410_000_005u64,
-                                "changedSlot": 410_000_005u64,
-                                "known": true,
-                                "sure": true,
-                                "stale": false,
-                                "bankHashVerified": true,
-                                "lamports": 7_777_000_000u64
-                            }))
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/market/rpc/account/:pk",
-                get(move |Path(pk): Path<String>| {
-                    let hits = Arc::clone(&a_hits);
-                    let stale_s = stale_b58_c2.clone();
-                    async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        if pk == stale_s {
-                            Json(json!({
-                                "slot": 410_000_000u64,
-                                "known": false,
-                                "sure": false,
-                                "stale": true,
-                                "account": null
-                            }))
-                        } else {
-                            Json(json!({
-                                "slot": 410_000_005u64,
-                                "known": true,
-                                "sure": true,
-                                "stale": false,
-                                "bankHashVerified": true,
-                                "account": {
-                                    "lamports": 7_777_000_000u64,
-                                    "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
-                                    "executable": false,
-                                    "space": 0,
-                                    "dataBase64": ""
-                                }
-                            }))
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/market/rpc/accounts",
-                post(move |body: Bytes| {
-                    let hits = Arc::clone(&ab_hits);
-                    let batch_s = batch_b58_c.clone();
-                    async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        let text = std::str::from_utf8(&body).unwrap_or("");
-                        let accounts: Vec<Value> = text
-                            .lines()
-                            .map(|line| {
-                                if line == batch_s {
-                                    json!({
-                                        "slot": 410_000_005u64,
-                                        "known": true,
-                                        "sure": true,
-                                        "stale": false,
-                                        "bankHashVerified": true,
-                                        "account": {
-                                            "lamports": 3_333_000_000u64,
-                                            "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
-                                            "executable": false,
-                                            "space": 0,
-                                            "dataBase64": ""
-                                        }
-                                    })
-                                } else {
-                                    json!({
-                                        "slot": 410_000_000u64,
-                                        "known": false,
-                                        "sure": false,
-                                        "stale": true,
-                                        "account": null
-                                    })
-                                }
-                            })
-                            .collect();
-                        Json(json!({
-                            "slot": 410_000_005u64,
-                            "accounts": accounts
-                        }))
-                    }
-                }),
-            );
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-
-        let (engine, db, _dir) = build_engine(format!("http://{addr}"), "");
-        db.put_accounts_batch(&[
-            (
-                hot_pk,
-                StoredAccount {
-                    slot: 410_000_000,
-                    lamports: 1_234_567_890,
-                    owner: SYSTEM_PROGRAM_ID,
-                    executable: false,
-                    rent_epoch: 0,
-                    sure: true,
-                    stale: false,
-                    data: Vec::new(),
-                },
-            ),
-            (
-                stale_pk,
-                StoredAccount {
-                    slot: 410_000_000,
-                    lamports: 5_000_000_000,
-                    owner: SYSTEM_PROGRAM_ID,
-                    executable: false,
-                    rent_epoch: 0,
-                    sure: true,
-                    stale: true,
-                    data: Vec::new(),
-                },
-            ),
-            (
-                fresh_svm_pk,
-                StoredAccount {
-                    slot: 410_000_000,
-                    lamports: 1_000_000_000,
-                    owner: SYSTEM_PROGRAM_ID,
-                    executable: false,
-                    rent_epoch: 0,
-                    sure: true,
-                    stale: true,
-                    data: Vec::new(),
-                },
-            ),
-            (
-                batch_pk,
-                StoredAccount {
-                    slot: 410_000_000,
-                    lamports: 2_000_000_000,
-                    owner: SYSTEM_PROGRAM_ID,
-                    executable: false,
-                    rent_epoch: 0,
-                    sure: true,
-                    stale: true,
-                    data: Vec::new(),
-                },
-            ),
-            (
-                fresh_ai_pk,
-                StoredAccount {
-                    slot: 410_000_000,
-                    lamports: 900_000_000,
-                    owner: SYSTEM_PROGRAM_ID,
-                    executable: false,
-                    rent_epoch: 0,
-                    sure: true,
-                    stale: true,
-                    data: Vec::new(),
-                },
-            ),
-        ])
-        .unwrap();
-        db.set_snapshot_ready(410_000_000).unwrap();
-        // Warm hot_pk into HotAccountCache.
-        let _ = db.get_account(&hot_pk).unwrap();
-
-        let headers = HeaderMap::new();
-
-        // 1. Zero-DOM `getBalance` fast path handles `["<pk>"]` and `["<pk>",{"commitment":"confirmed"|"processed"}]`.
-        for raw_params in [
-            format!(r#"["{hot_b58}"]"#),
-            format!(r#"["{hot_b58}",{{"commitment":"confirmed"}}]"#),
-            format!(r#"["{hot_b58}",{{"commitment":"processed"}}]"#),
-        ] {
-            let (spliced, src) = engine
-                .try_fast_path_template("getBalance", Some(&raw_params), "77")
-                .expect("warm getBalance must hit zero-DOM fast path");
-            assert_eq!(src, "blood-state");
-            let parsed: Value = serde_json::from_slice(&spliced).unwrap();
-            assert_eq!(parsed["id"], 77);
-            assert_eq!(parsed["result"]["context"]["apiVersion"], "2.2.0");
-            assert_eq!(parsed["result"]["context"]["slot"], 410_000_000u64);
-            assert_eq!(parsed["result"]["value"], 1_234_567_890u64);
-        }
-
-        // 2. Stale account where SVM also returns stale/unsure:
-        //    First call hits SVM ONCE, memoizes (stale_pk -> 410_000_000), and MUST return
-        //    explicit JSON-RPC error -32016 instead of silently serving stale lamports.
-        let stale_req = Bytes::from(format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"getBalance","params":["{stale_b58}"]}}"#
-        ));
-        let (_, hdr1, body1) =
-            read_response_json(engine.handle_post(&headers, stale_req.clone()).await).await;
-        assert_eq!(hdr1.get("x-blood-source").unwrap(), "blood-state");
-        assert_eq!(body1["error"]["code"], ERR_ACCOUNT_STALE);
-        assert_eq!(balance_hits.load(Ordering::SeqCst), 1);
-
-        //    Repeat getBalance AND getAccountInfo at the SAME slot MUST skip SVM completely
-        //    (0 new SVM calls via svm_stale_memo) while still refusing stale data with -32016!
-        let (_, hdr2, body2) =
-            read_response_json(engine.handle_post(&headers, stale_req.clone()).await).await;
-        assert_eq!(hdr2.get("x-blood-source").unwrap(), "blood-state");
-        assert_eq!(body2["error"]["code"], ERR_ACCOUNT_STALE);
-        assert_eq!(
-            balance_hits.load(Ordering::SeqCst),
-            1,
-            "second getBalance at same slot must hit svm_stale_memo with 0 SVM HTTP calls"
-        );
-        // Zero-DOM fast path MUST NEVER serve a stale account!
-        assert!(engine
-            .try_fast_path_template("getBalance", Some(&format!(r#"["{stale_b58}"]"#)), "2")
-            .is_none());
-
-        let stale_acct_req = Bytes::from(format!(
-            r#"{{"jsonrpc":"2.0","id":3,"method":"getAccountInfo","params":["{stale_b58}"]}}"#
-        ));
-        let (_, _, body_ai) =
-            read_response_json(engine.handle_post(&headers, stale_acct_req).await).await;
-        assert_eq!(body_ai["error"]["code"], ERR_ACCOUNT_STALE);
-        assert_eq!(
-            account_hits.load(Ordering::SeqCst),
-            0,
-            "getAccountInfo must also skip SVM when svm_stale_memo checked current slot"
-        );
-
-        //    Advancing indexed_slot to 410_000_001 expires the per-slot memo and re-checks SVM once!
-        db.put_block_and_txs(
-            &StoredBlock {
-                slot: 410_000_001,
-                blockhash: encode_pubkey(&[0xAA; 32]),
-                parent_slot: 410_000_000,
-                block_time: 1_750_000_001,
-                tx_count: 0,
-                signatures: Vec::new(),
-            },
-            &[],
-        )
-        .unwrap();
-        let _ = read_response_json(engine.handle_post(&headers, stale_req).await).await;
-        assert_eq!(
-            balance_hits.load(Ordering::SeqCst),
-            2,
-            "new indexed_slot must invalidate per-slot svm_stale_memo"
-        );
-
-        // 3. Fresh SVM hit on `getBalance` writes through to StateDb + HotAccountCache:
-        //    First call hits SVM (returns 7_777_000_000), repeat call hits RAM with ZERO SVM hop!
-        let fresh_req = Bytes::from(format!(
-            r#"{{"jsonrpc":"2.0","id":4,"method":"getBalance","params":["{fresh_svm_b58}"]}}"#
-        ));
-        let (_, hdr_f1, body_f1) =
-            read_response_json(engine.handle_post(&headers, fresh_req.clone()).await).await;
-        assert_eq!(hdr_f1.get("x-blood-source").unwrap(), "blood-svm");
-        assert_eq!(body_f1["result"]["value"], 7_777_000_000u64);
-        let hits_after_first = balance_hits.load(Ordering::SeqCst);
-
-        let (_, hdr_f2, body_f2) =
-            read_response_json(engine.handle_post(&headers, fresh_req).await).await;
-        assert_eq!(hdr_f2.get("x-blood-source").unwrap(), "blood-state");
-        assert_eq!(body_f2["result"]["value"], 7_777_000_000u64);
-        assert_eq!(
-            balance_hits.load(Ordering::SeqCst),
-            hits_after_first,
-            "write-through must populate HotAccountCache so repeat getBalance hits RAM"
-        );
-
-        // 4. Fresh SVM hit on `getAccountInfo` writes through so repeat call hits RAM!
-        let fresh_ai_req = Bytes::from(format!(
-            r#"{{"jsonrpc":"2.0","id":45,"method":"getAccountInfo","params":["{fresh_ai_b58}"]}}"#
-        ));
-        let (_, hdr_ai1, body_ai1) =
-            read_response_json(engine.handle_post(&headers, fresh_ai_req.clone()).await).await;
-        assert_eq!(hdr_ai1.get("x-blood-source").unwrap(), "blood-svm");
-        assert_eq!(body_ai1["result"]["value"]["lamports"], 7_777_000_000u64);
-        assert_eq!(account_hits.load(Ordering::SeqCst), 1);
-
-        let (_, hdr_ai2, body_ai2) =
-            read_response_json(engine.handle_post(&headers, fresh_ai_req).await).await;
-        assert_eq!(hdr_ai2.get("x-blood-source").unwrap(), "blood-state");
-        assert_eq!(body_ai2["result"]["value"]["lamports"], 7_777_000_000u64);
-        assert_eq!(
-            account_hits.load(Ordering::SeqCst),
-            1,
-            "write-through must eliminate repeat SVM hop on getAccountInfo"
-        );
-
-        // 5. Fresh SVM hit on `getMultipleAccounts` writes through so repeat call hits RAM!
-        let multi_req = Bytes::from(format!(
-            r#"{{"jsonrpc":"2.0","id":5,"method":"getMultipleAccounts","params":[["{batch_b58}","{hot_b58}"]]}}"#
-        ));
-        let (_, hdr_m1, body_m1) =
-            read_response_json(engine.handle_post(&headers, multi_req.clone()).await).await;
-        assert_eq!(hdr_m1.get("x-blood-source").unwrap(), "mixed");
-        assert_eq!(body_m1["result"]["value"][0]["lamports"], 3_333_000_000u64);
-        assert_eq!(accounts_batch_hits.load(Ordering::SeqCst), 1);
-
-        let (_, hdr_m2, body_m2) =
-            read_response_json(engine.handle_post(&headers, multi_req).await).await;
-        assert_eq!(hdr_m2.get("x-blood-source").unwrap(), "blood-state");
-        assert_eq!(body_m2["result"]["value"][0]["lamports"], 3_333_000_000u64);
-        assert_eq!(
-            accounts_batch_hits.load(Ordering::SeqCst),
-            1,
-            "write-through must eliminate repeat SVM hop on getMultipleAccounts"
-        );
-
-        srv.abort();
-    }
-
-    #[tokio::test]
     async fn hydrate_svm_from_nvme_skips_stale_accounts_and_seeds_fresh_ones() {
         let fresh_pk = [0xE1u8; 32];
         let stale_pk = [0xE2u8; 32];
@@ -16818,6 +14929,7 @@ mod tests {
             }],
         )
         .unwrap();
+        db.set_snapshot_ready(1000).unwrap();
 
         // 1. Opt-in `X-Blood-Proof: 1` on getBalance -> honest Tier-2 FRAUD_PROVABLE_ATTESTATION!
         let mut proof_headers = HeaderMap::new();
@@ -17073,7 +15185,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_stale_and_post_snapshot_accounts_never_serve_wrong_balance() {
+    async fn audit_stale_and_post_snapshot_accounts_carry_the_slot_of_the_snapshot() {
         let (engine, db, _dir) = build_engine(String::new(), "");
         let headers = HeaderMap::new();
 
@@ -17128,7 +15240,8 @@ mod tests {
         let new_b58 = encode_pubkey(&post_snapshot_new);
         let owner_b58 = encode_pubkey(&tok_owner);
 
-        // 1. NEVER return old lamports or wrong `0` SOL; return `-32016` with `error.data.staleAccounts`.
+        // 1. Touched accounts are given as they were at the snapshot, and with its slot: the new
+        //    wallet did not exist then.
         let batch = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [existing_b58] },
             { "jsonrpc": "2.0", "id": 2, "method": "getBalance", "params": [new_b58] },
@@ -17141,22 +15254,19 @@ mod tests {
             read_response_json(engine.handle_post(&headers, Bytes::from(batch)).await).await;
         for idx in 0..5 {
             assert_eq!(
-                res[idx]["error"]["code"], ERR_ACCOUNT_STALE,
-                "call {idx} must return -32016 on stale/unsure account, got {}",
-                res[idx]
-            );
-            assert!(
-                !res[idx]["error"]["data"]["staleAccounts"]
-                    .as_array()
-                    .unwrap()
-                    .is_empty(),
-                "call {idx} must populate error.data.staleAccounts, got {}",
+                res[idx]["result"]["context"]["slot"], 460_000_000u64,
+                "call {idx} must carry the slot of the snapshot, got {}",
                 res[idx]
             );
         }
+        assert_eq!(res[0]["result"]["value"], 9_999_000_000u64);
+        assert_eq!(res[1]["result"]["value"], 0);
+        assert!(res[2]["result"]["value"].is_null());
+        assert_eq!(res[3]["result"]["value"][0]["lamports"], 9_999_000_000u64);
+        assert!(res[3]["result"]["value"][1].is_null());
+        assert_eq!(res[4]["result"]["value"][0]["pubkey"], encode_pubkey(&stale_ata));
 
-        // 2. Once local verified state updates RocksDB cleanly (`stale = false, sure = true`),
-        //    subsequent local query succeeds directly from `blood-state`!
+        // 2. The next snapshot brings the new wallet, and the slot moves with it.
         db.put_account(
             &post_snapshot_new,
             &StoredAccount {
@@ -17171,6 +15281,7 @@ mod tests {
             },
         )
         .unwrap();
+        db.set_snapshot_ready(460_000_010).unwrap();
 
         let req_new = Bytes::from(
             serde_json::to_vec(&json!({
@@ -17185,6 +15296,7 @@ mod tests {
             read_response_json(engine.handle_post(&headers, req_new).await).await;
         assert_eq!(hdr_loc.get("x-blood-source").unwrap(), "blood-state");
         assert_eq!(body_loc["result"]["value"], 2_500_000_000u64);
+        assert_eq!(body_loc["result"]["context"]["slot"], 460_000_010u64);
     }
 
     #[tokio::test]
@@ -17211,6 +15323,7 @@ mod tests {
             ));
         }
         db.put_accounts_batch(&items).unwrap();
+        db.set_snapshot_ready(470_000_000).unwrap();
 
         // 1. `getProgramAccounts` exceeding cap (`limit: 2` out of 5) -> MUST return `-32005` error!
         let req_trunc = Bytes::from(
@@ -17374,9 +15487,10 @@ mod tests {
         assert_eq!(res[2]["result"]["context"]["slot"], 500_050u64);
         assert_eq!(res[2]["result"]["value"]["blockhash"], fin_hash);
         assert_eq!(res[2]["result"]["value"]["lastValidBlockHeight"], 400_150u64);
-        assert_eq!(res[3]["result"]["context"]["slot"], 500_068u64);
+        // The blocks after 500_000 are missing, so an account is known only as it was there.
+        assert_eq!(res[3]["result"]["context"]["slot"], 500_000u64);
         assert_eq!(res[3]["result"]["value"], 4_000_000_000u64);
-        assert_eq!(res[4]["result"]["context"]["slot"], 500_068u64);
+        assert_eq!(res[4]["result"]["context"]["slot"], 500_000u64);
         assert_eq!(res[4]["result"]["value"]["lamports"], 4_000_000_000u64);
         assert!(res[5]["result"].is_null(), "tip block is not yet finalized");
         assert_eq!(res[6]["result"]["blockhash"], fin_hash);
@@ -17596,7 +15710,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit2_item2a_svm_unverified_bank_hash_never_trusted_or_written_through() {
+    async fn audit2_item2a_svm_unverified_bank_hash_never_trusted_and_nothing_written_back() {
         let acct_pk = [0xA1u8; 32];
         let acct_b58 = encode_pubkey(&acct_pk);
         let tok_owner = [0xA2u8; 32];
@@ -17635,8 +15749,7 @@ mod tests {
         assert_eq!(slot, 480_000_010);
         assert_eq!(parsed_acct.unwrap().lamports, 9_000_000_000u64);
 
-        // 2. Direct unit check on `write_through_svm_accounts`:
-        //    `bank_hash_verified == false` MUST NEVER write into RocksDB or clear a stale mark!
+        // 2. The engine as it reports an unverified, then a verified bank hash.
         let verified_flag = Arc::new(AtomicBool::new(false));
         let vf_bal = Arc::clone(&verified_flag);
         let vf_acc = Arc::clone(&verified_flag);
@@ -17747,29 +15860,6 @@ mod tests {
         )
         .unwrap();
 
-        write_through_svm_accounts(
-            &db,
-            false,
-            vec![(
-                acct_pk,
-                StoredAccount {
-                    slot: 480_000_010,
-                    lamports: 9_999_000_000,
-                    owner: SYSTEM_PROGRAM_ID,
-                    executable: false,
-                    rent_epoch: 0,
-                    sure: true,
-                    stale: false,
-                    data: Vec::new(),
-                },
-            )],
-        )
-        .await;
-        let still_stale = db.get_account(&acct_pk).unwrap().unwrap();
-        assert!(still_stale.stale, "unverified write-through must never clear stale");
-        assert!(!still_stale.sure, "unverified write-through must never mark sure=true");
-        assert_eq!(still_stale.lamports, 1_000_000_000);
-
         // With SVM reporting `bankHashVerified: false`, ALL RPC reads MUST fail with `-32016`
         // + `error.data.staleAccounts` and leave RocksDB untouched!
         let headers = HeaderMap::new();
@@ -17796,7 +15886,8 @@ mod tests {
         let after_unver = db.get_account(&acct_pk).unwrap().unwrap();
         assert!(after_unver.stale && !after_unver.sure);
 
-        // Flip mock SVM to `bankHashVerified: true`: now getBalance succeeds and writes through!
+        // Flip mock SVM to `bankHashVerified: true`: now getBalance succeeds with the engine's slot,
+        // and the database still holds only what a snapshot has said.
         verified_flag.store(true, Ordering::SeqCst);
         let req_ok = Bytes::from(
             serde_json::to_vec(&json!({
@@ -17809,9 +15900,8 @@ mod tests {
         );
         let (_, _, res_ok) = read_response_json(engine.handle_post(&headers, req_ok).await).await;
         assert_eq!(res_ok["result"]["value"], 9_999_000_000u64);
-        let after_ver = db.get_account(&acct_pk).unwrap().unwrap();
-        assert!(after_ver.sure && !after_ver.stale);
-        assert_eq!(after_ver.lamports, 9_999_000_000u64);
+        assert_eq!(res_ok["result"]["context"]["slot"], 480_000_010u64);
+        assert_eq!(db.get_account(&acct_pk).unwrap(), Some(after_unver));
 
         srv.abort();
     }
@@ -18030,7 +16120,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit2_item4d_get_token_largest_accounts_real_decimals_and_refuses_stale_holders() {
+    async fn audit2_item4d_get_token_largest_accounts_real_decimals_at_the_slot_of_the_snapshot() {
         let (engine, db, _dir) = build_engine(String::new(), "");
         let headers = HeaderMap::new();
 
@@ -18046,7 +16136,7 @@ mod tests {
 
         db.set_snapshot_ready(483_000_000).unwrap();
 
-        // 1. Missing mint account -> MUST return `-32016` with `staleAccounts: [missing_mint]`, NEVER invent 0 decimals!
+        // 1. A mint that does not exist is a mistake of the caller, decimals are never invented.
         let req_missing = Bytes::from(
             serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
@@ -18058,11 +16148,7 @@ mod tests {
         );
         let (_, _, res_miss) =
             read_response_json(engine.handle_post(&headers, req_missing).await).await;
-        assert_eq!(res_miss["error"]["code"], ERR_ACCOUNT_STALE);
-        assert_eq!(
-            res_miss["error"]["data"]["staleAccounts"],
-            json!([missing_mint_b58])
-        );
+        assert_eq!(res_miss["error"]["code"], ERR_INVALID_PARAMS);
 
         // 2. Seed mint (decimals=6, COLD in hot RAM cache!) + two holders, then mark top holder `ata_a` STALE.
         db.put_accounts_batch(&[
@@ -18107,8 +16193,10 @@ mod tests {
             ),
         ])
         .unwrap();
+        db.set_snapshot_ready(483_000_000).unwrap();
         db.mark_accounts_stale(&[ata_a], 483_000_005).unwrap();
 
+        // A holder that has moved since is given as it was at the snapshot.
         let req_stale_holder = Bytes::from(
             serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
@@ -18120,14 +16208,8 @@ mod tests {
         );
         let (_, _, res_sh) =
             read_response_json(engine.handle_post(&headers, req_stale_holder.clone()).await).await;
-        assert_eq!(res_sh["error"]["code"], ERR_ACCOUNT_STALE);
-        let stale_list = res_sh["error"]["data"]["staleAccounts"]
-            .as_array()
-            .expect("staleAccounts array");
-        assert!(
-            stale_list.iter().any(|v| v == &ata_a_b58),
-            "stale top holder must appear in error.data.staleAccounts, got {res_sh}"
-        );
+        assert_eq!(res_sh["result"]["context"]["slot"], 483_000_000u64);
+        assert_eq!(res_sh["result"]["value"][0]["address"], ata_a_b58);
 
         // 3. Refresh `ata_a` to fresh: MUST return real decimals=6 via `get_mint_decimals_batch`!
         db.put_account(
@@ -18417,7 +16499,7 @@ mod tests {
         let mint_vals = del_res[1]["result"]["value"].as_array().unwrap();
         assert_eq!(mint_vals.len(), 2);
 
-        // Marking `ata_spl` stale must cause `getTokenAccountsByDelegate` to return `-32016` with `staleAccounts`.
+        // A block that touches `ata_spl` changes nothing: the list is the one of the snapshot.
         db.mark_accounts_stale(&[ata_spl], 467_000_005).unwrap();
         let del_stale_req = Bytes::from(
             serde_json::to_vec(&json!({
@@ -18430,11 +16512,8 @@ mod tests {
         );
         let (_, _, del_stale_res) =
             read_response_json(engine.handle_post(&headers, del_stale_req).await).await;
-        assert_eq!(del_stale_res["error"]["code"], ERR_ACCOUNT_STALE);
-        assert_eq!(
-            del_stale_res["error"]["data"]["staleAccounts"],
-            json!([encode_pubkey(&ata_spl)])
-        );
+        assert_eq!(del_stale_res["result"]["context"]["slot"], 467_000_000u64);
+        assert_eq!(del_stale_res["result"]["value"][0]["pubkey"], encode_pubkey(&ata_spl));
 
         srv.abort();
     }
@@ -18497,8 +16576,20 @@ mod tests {
         ])
         .unwrap();
         db.set_snapshot_ready(484_000_000).unwrap();
-        db.mark_accounts_stale(&[stale_wallet, stale_mint, stale_ata], 484_000_005)
-            .unwrap();
+        // The snapshot is one slot too old to answer from.
+        let tip = 484_000_000 + exact::MAX_EXACT_LAG_SLOTS + 1;
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: tip,
+                blockhash: encode_pubkey(&[0x76u8; 32]),
+                parent_slot: tip - 1,
+                block_time: 1_776_000_000,
+                tx_count: 0,
+                signatures: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
 
         let w_b58 = encode_pubkey(&stale_wallet);
         let m_b58 = encode_pubkey(&stale_mint);
@@ -18524,11 +16615,11 @@ mod tests {
             vec![w_b58.as_str()],
             vec![w_b58.as_str()],
             vec![w_b58.as_str(), m_b58.as_str()],
-            vec![a_b58.as_str()],
+            vec![o_b58.as_str()],
             vec![a_b58.as_str()],
             vec![m_b58.as_str()],
             vec![m_b58.as_str()],
-            vec![a_b58.as_str()],
+            vec![d_b58.as_str()],
         ];
         for idx in 0..8 {
             assert_eq!(
@@ -18536,6 +16627,8 @@ mod tests {
                 "method #{idx} must return -32016, got {}",
                 res[idx]
             );
+            assert_eq!(res[idx]["error"]["data"]["exactSlot"], 484_000_000u64);
+            assert_eq!(res[idx]["error"]["data"]["tip"], tip);
             let stale_arr = res[idx]["error"]["data"]["staleAccounts"]
                 .as_array()
                 .unwrap_or_else(|| {
