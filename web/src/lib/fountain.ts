@@ -13,6 +13,26 @@ const BASIN = 46;
 const BOWL = 20;
 const STAND = 38;
 
+/** A round block of stone around `x`, lit from the right, with a joint every few pixels. It gets narrower by `taper` towards its foot. */
+export function block(still: Field, x: number, half: number, top: number, high: number, taper: number, joint: number) {
+  for (let j = 0; j < high; j++) {
+    const reach = Math.round(half - (taper * j) / high);
+    for (let i = -reach; i <= reach; i++) {
+      const seam = (i + 400) % joint === 0 && j > 1;
+      const shade = j === 0 ? 11.5 : 4.4 + 4.2 * Math.max(0.25 + (i / reach) * 0.9, 0) ** 1.4 - (seam ? 2 : 0) - (j / high) * 1.6;
+      still.dot(x + i, top + j, mix(shade, x + i, top + j, 0.7));
+    }
+  }
+}
+
+/** The blood in a round basin, seen from a little above. */
+export function pond(still: Field, x: number, water: number, half: number, size: number) {
+  for (let i = -half + 3; i <= half - 3; i++) {
+    const deep = Math.round(3.4 * size * Math.sqrt(1 - (i / (half - 2)) ** 2));
+    for (let j = -deep; j <= 1; j++) still.dot(x + i, water + j, j === -deep ? 5 : mix(7.2 - Math.abs(i / half) * 1.6, x + i, water + j));
+  }
+}
+
 export class Fountain implements Show {
   glow = 5;
   stale = false;
@@ -53,17 +73,7 @@ export class Fountain implements Show {
   /** The basin with its rim, the pillar and the bowl. All of it is lit from the moon's side. */
   private stone(still: Field, foot: number) {
     const { x, water, lip, size } = this;
-    const slab = (half: number, top: number, high: number, taper = 0) => {
-      for (let j = 0; j < high; j++) {
-        const reach = Math.round(half - (taper * j) / high);
-        for (let i = -reach; i <= reach; i++) {
-          const round = i / reach;
-          const seam = (i + 400) % Math.round(11 * size) === 0 && j > 1;
-          const shade = j === 0 ? 11.5 : 4.4 + 4.2 * Math.max(0.25 + round * 0.9, 0) ** 1.4 - (seam ? 2 : 0) - (j / high) * 1.6;
-          still.dot(x + i, top + j, mix(shade, x + i, top + j, 0.7));
-        }
-      }
-    };
+    const slab = (half: number, top: number, high: number, taper = 0) => block(still, x, half, top, high, taper, Math.round(11 * size));
     const [basin, bowl] = [Math.round(BASIN * size), Math.round(BOWL * size)];
     slab(Math.round(3 * size), lip + Math.round(8 * size), water - lip, 0);
     slab(Math.round(5 * size), lip + Math.round(17 * size), Math.round(3 * size), 2);
@@ -77,11 +87,7 @@ export class Fountain implements Show {
     slab(basin, water, foot - water - 2, 4);
     slab(basin + 4, foot - 3, 6, 0);
     slab(basin + 9, foot + 1, 8, -3);
-    // The blood in it, seen from a little above.
-    for (let i = -basin + 3; i <= basin - 3; i++) {
-      const deep = Math.round(3.4 * size * Math.sqrt(1 - (i / (basin - 2)) ** 2));
-      for (let j = -deep; j <= 1; j++) still.dot(x + i, water + j, j === -deep ? 5 : mix(7.2 - Math.abs(i / basin) * 1.6, x + i, water + j));
-    }
+    pond(still, x, water, basin, size);
     for (let i = -bowl + 2; i <= bowl - 2; i++) {
       const deep = Math.round(2 * size * Math.sqrt(1 - (i / (bowl - 1)) ** 2));
       for (let j = -deep; j <= 0; j++) still.dot(x + i, lip + j, 8);

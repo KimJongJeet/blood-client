@@ -4,7 +4,7 @@ import { ArrowsOutCardinal } from "@phosphor-icons/react";
 import { useRef } from "react";
 import { trade } from "@/lib/curve";
 import { brief, nice, percent, type PoolSide, toNumber } from "@/lib/token";
-import { Blood } from "../Glass";
+import { Blood } from "@/components/Glass";
 
 // A pool as a body of blood: as wide as it has of the first token, as high as it has of the second one. A swap changes
 // its shape and never its area, so its corner runs along the curve x · y = k.

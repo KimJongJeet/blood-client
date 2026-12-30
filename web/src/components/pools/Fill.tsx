@@ -23,7 +23,7 @@ const TABS = [["add", "Add"], ["take", "Take out"]] as const;
 export function Fill({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
   const [tab, setTab] = useState<(typeof TABS)[number][0]>("add");
   return (
-    <div className="card self-start rounded-[24px] border-white/14 bg-[#0a0a0b] p-3.5 pt-4 max-sm:-mx-3 sm:p-6 lg:sticky lg:top-[100px]">
+    <div className="card self-start rounded-[24px] border-white/14 bg-[#0a0a0b] p-3.5 pt-4 max-sm:-mx-3 sm:p-6 lg:[@media(height<700px)]:py-4">
       <div className="flex items-center justify-between gap-4">
         <h2 className="font-display text-[28px] leading-[1.13]">Liquidity</h2>
         <div className="flex gap-0.5 rounded-[12px] bg-white/[0.07] p-1">
