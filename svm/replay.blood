@@ -503,8 +503,8 @@ fn Live.hold_against(mut l: Live, clerks: Vec<Clerk>, stop: std.sys.SignalWatche
                     let place = l.bank.store.place(one)
                     if place != NO_PLACE {
                         match answer.accounts[j] {
-                            .Some(is) => flaws.hold(l.bank.store.kept[place], is),
-                            .None => flaws.hold(l.bank.store.kept[place], nobody()),
+                            .Some(is) => flaws.weigh(l.bank.store.kept[place], is),
+                            .None => flaws.weigh(l.bank.store.kept[place], nobody()),
                         }
                     }
                     l.compare(one, std.mem.take(mut answer.accounts[j]), from)
@@ -527,10 +527,10 @@ fn Live.hold_against(mut l: Live, clerks: Vec<Clerk>, stop: std.sys.SignalWatche
 }
 
 /// The accounts that were not as the chain has them. Those that nobody has named since long before the end are the nearest to the cause.
-priv struct Flaws { oldest: Vec<(u64, str)> = [], owners: Vec<(Key, u64)> = [], most: u64 = REPLAY_NAMES }
+struct Flaws { oldest: Vec<(u64, str)> = [], owners: Vec<(Key, u64)> = [], most: u64 = REPLAY_NAMES }
 
 /// Holds an account against how it `is`.
-fn Flaws.hold(mut f: Flaws, ours: view Kept, is: view Account) {
+fn Flaws.weigh(mut f: Flaws, ours: view Kept, is: view Account) {
     if same_account(ours.account, is) { return }
     let at = for i in 0..f.owners.len() { if f.owners[i].0 == is.owner { break i } } else { NO_PLACE }
     if at == NO_PLACE { f.owners.push((is.owner, 1)) } else { f.owners[at].1 += 1 }
