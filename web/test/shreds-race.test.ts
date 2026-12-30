@@ -623,26 +623,7 @@ test("audit remediation regression guard: zero hardcoded fake numbers, zero mock
   const later = alpMod.keepMeasured(measured, { ...emptyAlp, slot: 360_000_009 });
   assert.deepEqual([later.slot, later.medianRotorMs, later.recentSlots.length], [360_000_009, 14, 1]);
 
-  // Runtime verification: ZkClient returns 0 trees and null live verify timing when API is empty
-  const zkMod = await loadPureSection<{
-    normalizeZkStatus: (
-      zk: unknown,
-      live: unknown,
-    ) => {
-      groth16VerifiedTotal: number;
-      groth16MedianVerifyUs: number | null;
-      compressedAccountsIndexed: number;
-      allRootsMatch: boolean;
-      trees: unknown[];
-      recentTxs: unknown[];
-    };
-  }>("src/components/zk/ZkClient.tsx");
-
-  const emptyZk = zkMod.normalizeZkStatus(null, null);
-  assert.equal(emptyZk.groth16VerifiedTotal, 0);
-  assert.equal(emptyZk.groth16MedianVerifyUs, null);
-  assert.equal(emptyZk.compressedAccountsIndexed, 0);
-  assert.equal(emptyZk.allRootsMatch, false);
-  assert.equal(emptyZk.trees.length, 0, "Must NOT fabricate mock Merkle trees when /v1/zk/status is absent");
-  assert.equal(emptyZk.recentTxs.length, 0);
+  // Without an answer /zk has no trees.
+  const zkMod = await loadPureSection<{ readTrees: (status: unknown) => unknown[] }>("src/components/zk/ZkClient.tsx");
+  assert.deepEqual(zkMod.readTrees(null), [], "Must NOT fabricate mock Merkle trees when /v1/zk/status is absent");
 });

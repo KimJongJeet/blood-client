@@ -89,43 +89,7 @@ interface AlpenglowPureModule {
 
 interface ZkPureModule {
   ZK_STATUS_API_URL: string;
-  ZK_RPC_ENDPOINT: string;
-  evaluateTreeRootParity: (
-    trees: readonly { computedRoot: string; onchainRoot: string; rootMatch: boolean }[],
-  ) => { matchedCount: number; totalCount: number; allMatch: boolean };
-  normalizeZkStatus: (
-    zkRaw: unknown,
-    liveRaw: unknown,
-  ) => {
-    source: "zk-status" | "live-fallback";
-    slot: number;
-    externalPhotonCalls: number;
-    externalHeliusCalls: number;
-    groth16ProofBytes: number;
-    allRootsMatch: boolean;
-    trees: Array<{ tree: string; computedRoot: string; onchainRoot: string; rootMatch: boolean }>;
-    recentTxs: Array<{ signature: string; groth16Bytes: number; verified: boolean }>;
-  };
-  buildCompressedLookupRpcPayload: (
-    method: "getCompressedAccount" | "getCompressedAccountProof",
-    rawQuery: string,
-  ) =>
-    | { ok: true; body: Record<string, unknown>; paramKey: "hash" | "address"; value: string }
-    | { ok: false; reason: string };
-  parseCompressedLookupResponse: (
-    raw: unknown,
-    method: "getCompressedAccount" | "getCompressedAccountProof",
-    latencyMs: number,
-    sourceHeader: string | null,
-    rpcCallsHeader: string | null,
-  ) => {
-    ok: boolean;
-    tree: string | null;
-    root: string | null;
-    leafIndex: number | null;
-    proofSiblings: string[];
-    error: string | null;
-  };
+  readTrees: (status: unknown) => Array<{ address: string; kind: string; leaves: number; updates: number; height: number; root: string; slot: number }>;
 }
 
 const alpenglowMod = await loadPureSection<AlpenglowPureModule>(
@@ -179,109 +143,21 @@ test("AlpenglowClient reads what /v1/alpenglow measured, and invents no slots wi
 });
 
 // ---------------------------------------------------------------------------
-// 2. ZK Observatory (Zero-Photon Light Protocol + BN254 Groth16)
+// 2. Light's trees, as they lie on the chain
 // ---------------------------------------------------------------------------
 
-test("ZkClient normalizes /v1/zk/status, audits computed_root == onchain_root, and builds getCompressedAccountProof RPC calls", () => {
+test("readTrees takes only trees that the node has read out of Light's accounts, the largest first", () => {
   assert.equal(zkMod.ZK_STATUS_API_URL, "https://rpc.bloodclient.app/v1/zk/status");
-  assert.equal(zkMod.ZK_RPC_ENDPOINT, "https://rpc.bloodclient.app");
+  const small = { tree: "amt2kaJA14v3urZbZvnc5v2np8jqvc4Z8zDep5wbtzx", kind: "address_v2", root: "2gUUxzpvkSHWRNJzxXRwLugkPpRi54kGMALC3RXQC6pa", rootSource: "onchain_light_v2_batched_address", leafCount: 4_739_501, seq: 18_958, height: 40, slot: 487_867_869 };
+  const large = { tree: "smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT", kind: "state_v1", root: "TwWaiDvektaoLDYdoZxTTV4fwV9BXPUgDay4XFdETdx", rootSource: "onchain_light_v1_state", leafCount: 60_124_246, seq: 60_405_191, height: 26, slot: 487_868_769 };
 
-  const rootA = "2f8b5f1990f45e1ab4c291827364556677889900aabbccddeeff112233445566";
-  const rootB = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const trees = zkMod.readTrees({ trees: [small, large] });
+  assert.deepEqual(trees[0], { address: large.tree, kind: "Accounts V1", root: large.root, leaves: 60_124_246, updates: 60_405_191, height: 26, slot: 487_868_769 });
+  assert.deepEqual([trees.length, trees[1].kind, trees[1].height], [2, "Addresses V2", 40]);
 
-  const matchStatus = zkMod.normalizeZkStatus(
-    {
-      ok: true,
-      slot: 356_700_050,
-      zeroRpc: true,
-      crypto: {
-        groth16Verifications: 48,
-        groth16ValidCount: 48,
-      },
-      metrics: {
-        totalCompressedTxs: 120,
-        indexedCompressedAccounts: 640,
-        lastCompressedSlot: 356_700_050,
-      },
-      trees: [
-        {
-          name: "v2_state_tree_1",
-          tree: "smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho",
-          kind: "state_v2",
-          root: rootA,
-          computedRoot: rootA,
-          seq: 120,
-          nextIndex: 640,
-        },
-      ],
-      recentTransactions: [
-        {
-          slot: 356_700_050,
-          signature: "5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnbJLgp8uirBgmQpjKhoR4tjF3ZpRzrFmBV6UjKdiSZkQUW",
-          treeAccounts: ["smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho"],
-          instructionCount: 2,
-          accountsCount: 6,
-        },
-      ],
-    },
-    null,
-  );
-
-  assert.equal(matchStatus.source, "zk-status");
-  assert.equal(matchStatus.externalPhotonCalls, 0);
-  assert.equal(matchStatus.externalHeliusCalls, 0);
-  assert.equal(matchStatus.groth16ProofBytes, 128);
-  assert.equal(matchStatus.allRootsMatch, true);
-  assert.equal(matchStatus.recentTxs.length, 1);
-
-  // Divergent root detection
-  const divParity = zkMod.evaluateTreeRootParity([
-    { computedRoot: rootA, onchainRoot: rootB, rootMatch: true },
-  ]);
-  assert.equal(divParity.allMatch, false);
-  assert.equal(divParity.matchedCount, 0);
-
-  // JSON-RPC payload validation for getCompressedAccountProof and getCompressedAccount
-  const validProofReq = zkMod.buildCompressedLookupRpcPayload("getCompressedAccountProof", rootA);
-  assert.equal(validProofReq.ok, true);
-  if (validProofReq.ok) {
-    assert.equal(validProofReq.paramKey, "hash");
-    assert.equal(validProofReq.body.method, "getCompressedAccountProof");
-  }
-
-  const validAcctReq = zkMod.buildCompressedLookupRpcPayload(
-    "getCompressedAccount",
-    "smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT",
-  );
-  assert.equal(validAcctReq.ok, true);
-  if (validAcctReq.ok) {
-    assert.equal(validAcctReq.paramKey, "address");
-    assert.equal(validAcctReq.body.method, "getCompressedAccount");
-  }
-
-  assert.equal(zkMod.buildCompressedLookupRpcPayload("getCompressedAccount", "bad!").ok, false);
-
-  const parsedRpc = zkMod.parseCompressedLookupResponse(
-    {
-      jsonrpc: "2.0",
-      id: 1,
-      result: {
-        value: {
-          tree: "smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT",
-          root: rootA,
-          leafIndex: 42,
-          proof: [rootA, rootB],
-        },
-      },
-    },
-    "getCompressedAccountProof",
-    4.2,
-    "blood-zk",
-    "0",
-  );
-  assert.equal(parsedRpc.ok, true);
-  assert.equal(parsedRpc.leafIndex, 42);
-  assert.equal(parsedRpc.proofSiblings.length, 2);
+  // A root that is not there, or that does not come from the chain, is no tree.
+  assert.equal(zkMod.readTrees({ trees: [{ ...large, root: null, rootSource: "account too short" }, { ...small, rootSource: "computed" }] }).length, 0);
+  for (const nothing of [null, undefined, {}, { trees: null }, { trees: [null, 7, {}] }]) assert.deepEqual(zkMod.readTrees(nothing), []);
 });
 
 // ---------------------------------------------------------------------------
@@ -372,7 +248,4 @@ test("all Wave 6 owned files exist, enforce zero emojis, zero decorative pills, 
 
   const zkSrc = readWebFile("src/components/zk/ZkClient.tsx");
   assert.ok(zkSrc.includes("https://rpc.bloodclient.app/v1/zk/status"));
-  assert.ok(zkSrc.includes("computed_root == onchain_root"));
-  assert.ok(zkSrc.includes("getCompressedAccount"));
-  assert.ok(zkSrc.includes("getCompressedAccountProof"));
 });
