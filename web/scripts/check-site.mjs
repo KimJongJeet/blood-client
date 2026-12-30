@@ -1,9 +1,8 @@
 // Asks a deployed site for everything that a visitor needs, prints one line for each and fails if one of them is broken:
 //   node web/scripts/check-site.mjs [https://bloodclient.app] [--wallet <address>] [--coin <mint>] [--rpc <address>]
 // It asks nobody but the site and our own node. A price counts only if it is of now and if the pool of the coin says the same.
-import { readFileSync } from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
 import { parseArgs } from "node:util";
+import { check } from "../src/lib/verify-page.ts";
 
 // Node calls it an experiment that it can read TypeScript. Nobody has to hear that here.
 process.removeAllListeners("warning");
@@ -14,10 +13,11 @@ const { values, positionals } = parseArgs({
     coin: { type: "string", default: "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump" },
     wallet: { type: "string" },
     rpc: { type: "string", default: "https://node.bloodclient.app/state/rpc" },
+    key: { type: "string" },
   },
 });
 const SITE = (positionals[0] ?? "https://bloodclient.app").replace(/\/+$/, "");
-const { coin: COIN, rpc: RPC } = values;
+const { coin: COIN, rpc: RPC, key: KEY } = values;
 const SOL = "So11111111111111111111111111111111111111112";
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 /** The program of our own pools, and how long the account of one is. */
@@ -382,28 +382,19 @@ line("/api/studio/check", (answer) => {
   return ok && compilerConnected ? `checked a program in ${ms} ms` : broken("the compiler does not answer, only the examples work");
 }, (path) => post(path, { source: `pub fn main() -> u64 { return ${Date.now() % 100_000} }\n` }));
 
-/** The code with which the page about the RPC checks a proof, as it stands in this folder. */
-const checker = (async () => {
-  const page = readFileSync(new URL("../src/components/verify-rpc/VerifyRpcClient.tsx", import.meta.url), "utf8");
-  const code = stripTypeScriptTypes(page.slice(page.indexOf("// --- PURE_TESTABLE_BEGIN ---"), page.indexOf("// --- PURE_TESTABLE_END ---")));
-  return import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
-})();
-checker.catch(() => {});
 const PROOFS = RPC.replace(/\/rpc$/, "/v1/proof");
-for (const [kind, name] of [["block", "proof of a block"], ["tx", "proof of a transaction"], ["account", "proof of an account"]]) {
+for (const [subject, name] of [["block", "proof of a block"], ["tx", "proof of a transaction"], ["account", "proof of an account"]]) {
   nodeLine(name, async () => {
     const { latestProofSlot } = of(await once(`${PROOFS}/epoch`));
-    const sig = kind === "tx" && ((await chain).txs.find(({ slot }) => slot <= latestProofSlot)?.sig ?? (await signature));
-    const path = { block: "block/latest", tx: `tx/${sig}`, account: `account/${COIN}` }[kind];
-    const { parseLiveProofBundle, verifyProofBundle, BLOOD_MAINNET_ATTESTATION_PUBKEY: attester } = await checker;
+    const sig = subject === "tx" && ((await chain).txs.find(({ slot }) => slot <= latestProofSlot)?.sig ?? (await signature));
+    const path = { block: "block/latest", tx: `tx/${sig}?v=3`, account: `account/${COIN}` }[subject];
+    // The same check as on the page about it
     const look = async () => {
-      const proof = parseLiveProofBundle(of(await ask(`${PROOFS}/${path}`)), kind) ?? broken("this is no such proof");
-      const slot = Number(kind === "account" ? proof.l1BlockAnchor?.slot : proof.slot);
-      const trustedLeaders = await rpc("getSlotLeaders", [slot, 1]);
-      const { valid, trustLevel, checks } = await verifyProofBundle(proof, { trustedLeaders, trustedAttestationPubkeys: [attester], allowUntrustedSelfSigned: false });
-      if (valid && trustLevel === "trusted_pinned") return `${checks.length} checks hold, ${fresh(await sinceSlot(slot), ACCOUNT_OLD)}`;
-      const wrong = checks.filter(({ ok }) => !ok).map(({ name, detail }) => `${name} (${detail.slice(0, 60)})`);
-      return broken(`it does not hold: ${wrong.join(", ") || trustLevel}`);
+      const proof = of(await ask(`${PROOFS}/${path}`));
+      const slot = Number(subject === "account" ? proof.l1BlockAnchor?.slot : proof.slot);
+      const [leader] = await rpc("getSlotLeaders", [slot, 1]);
+      const { outcome, why, steps } = await check({ subject, query: { block: slot, tx: sig, account: COIN }[subject], proof, leader, problem: "" }, KEY);
+      return outcome === "proven" ? `${steps.length} steps hold, ${fresh(await sinceSlot(slot), ACCOUNT_OLD)}` : broken(`${outcome}: ${why}`);
     };
     return look().catch(async (error) => {
       await sleep(1_500);

@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { type TestContext, test } from "node:test";
+import { type BloodProofBundle, computeAccountCommitmentV2, encodeBase58, encodeBloodProofReceiptV2, sha256, verifyBloodProof } from "../src/lib/verify-package.ts";
+import { type Answer, type Asked, ask, check, CODE, forge, KINDS, type Subject } from "../src/lib/verify-page.ts";
+
+// What /verify-rpc says about the proofs of our node: what is proven, what is refused and what is neither.
+
+const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+/** Proofs as our state server gives them out. Its own test writes them, with keys that it makes up. */
+const NEW = JSON.parse(read("../../packages/verify/fixtures/served-proofs.json"));
+/** Proofs of the form before this one, of real blocks and with the real key of our node. */
+const OLD = JSON.parse(read("./fixtures/old-proofs.json"));
+const KEY: string = NEW.epoch.attestationPubkey;
+const NODE = "https://node.bloodclient.app/state";
+const SUBJECTS: Subject[] = ["tx", "account", "block"];
+
+/** Each proof with the question that it answers. */
+const GOOD: Record<Subject, Asked> = {
+  tx: asked("tx", NEW.transaction.txSignature, NEW.transaction),
+  account: asked("account", NEW.account.pubkey, NEW.account),
+  block: asked("block", String(NEW.block.slot), NEW.block),
+};
+function asked(subject: Subject, query: string, proof: BloodProofBundle | null, leader: string | null = NEW.block.leader): Asked {
+  return { subject, query, proof, leader, problem: "" };
+}
+const look = (question: Asked) => check(question, KEY);
+const states = ({ steps }: Answer) => Object.fromEntries(steps.map(({ id, ok }) => [id, ok]));
+
+/** Puts a node there that knows these answers by their address, and writes down what it is asked. */
+function listen(t: TestContext, answers: Record<string, unknown>, leader: unknown = NEW.block.leader): string[] {
+  const questions: string[] = [];
+  t.mock.method(globalThis, "fetch", async (address: string, init?: RequestInit) => {
+    const { method, params } = init?.body ? JSON.parse(String(init.body)) : { method: "", params: "" };
+    questions.push(init?.body ? `${address} ${method} ${params}` : address);
+    if (method === "getSlotLeaders") return Response.json({ result: [leader] });
+    return address in answers ? Response.json(answers[address]) : Response.json({ error: "nothing" }, { status: 404 });
+  });
+  return questions;
+}
+
+test("the site checks with the package itself, word for word", () => {
+  assert.equal(read("../src/lib/verify-package.ts"), read("../../packages/verify/index.ts"), "cp packages/verify/index.ts web/src/lib/verify-package.ts");
+});
+
+test("it asks our own node for what somebody has typed, and for whose turn the slot was", async (t) => {
+  const { txSignature } = NEW.transaction;
+  const [tx, account, block] = [`${NODE}/v1/proof/tx/${txSignature}?v=3`, `${NODE}/v1/proof/account/${NEW.account.pubkey}?v=3`, `${NODE}/v1/proof/block/${NEW.block.slot}?v=3`];
+  const questions = listen(t, { [tx]: NEW.transaction, [account]: NEW.account, [block]: NEW.block });
+  const leader = `${NODE}/rpc getSlotLeaders ${NEW.block.slot},1`;
+
+  assert.deepEqual(await ask(` ${txSignature}\n`), GOOD.tx);
+  assert.deepEqual(await ask(NEW.account.pubkey), GOOD.account);
+  assert.deepEqual(await ask(String(NEW.block.slot)), GOOD.block);
+  assert.deepEqual(questions, [tx, leader, account, leader, block, leader]);
+});
+
+test("with nothing typed it takes a recent transaction that has a proof", async (t) => {
+  const newest = "5".repeat(88);
+  const older = NEW.transaction.txSignature;
+  const questions = listen(t, {
+    "/api/explorer/overview": { txs: [{ sig: newest }, { sig: older }, { sig: OLD.tx.txSignature }] },
+    [`${NODE}/v1/proof/tx/${older}?v=3`]: NEW.transaction,
+  });
+  assert.deepEqual(await ask(), GOOD.tx);
+  // The oldest of them first. It has none any more.
+  assert.equal(questions[1], `${NODE}/v1/proof/tx/${OLD.tx.txSignature}?v=3`);
+  assert.equal(questions.length, 4);
+});
+
+test("a good proof holds step by step, and says in plain words what it is about", async () => {
+  const [tx, account, block] = [await look(GOOD.tx), await look(GOOD.account), await look(GOOD.block)];
+  for (const answer of [tx, account, block]) assert.equal(answer.outcome, "proven", answer.why);
+
+  assert.equal(tx.title, "In the block");
+  assert.match(tx.why, /Whether it worked is another question/);
+  assert.deepEqual(states(tx), { seal: true, end: true, block: true, shreds: true, place: true, signers: true });
+  assert.deepEqual(Object.keys(tx.claim), ["Transaction", "Paid by", "Slot"]);
+  assert.equal(tx.claim.Slot, "487,000,001");
+  assert.equal(tx.steps[3].value, `${NEW.transaction.entryShreds.length} shreds`);
+  assert.match(tx.steps[4].value, /^entry \d+, place \d+$/);
+
+  assert.equal(account.title, "Signed by our node");
+  assert.deepEqual(states(account), { balance: true, receipt: true, key: true, block: true, seal: true });
+  assert.deepEqual(account.claim, { Balance: "12,345,678.9012 SOL", Owner: "System Program", Slot: "487,000,001" });
+
+  assert.equal(block.title, "Sealed by its leader");
+  assert.deepEqual(states(block), { seal: true, end: true, block: true });
+
+  const nobody = await look(asked("account", NEW.noAccount.pubkey, NEW.noAccount));
+  assert.equal(nobody.outcome, "proven", nobody.why);
+  assert.deepEqual(nobody.claim, { Balance: "0 SOL", Owner: "Nobody", Slot: "487,000,001" });
+  const split = await look(asked("tx", NEW.splitTransaction.txSignature, NEW.splitTransaction));
+  assert.equal(split.outcome, "proven", split.why);
+});
+
+test("every lie is refused, at the step that it breaks", async () => {
+  const breaks: Record<Subject, Record<string, string>> = {
+    tx: { memo: "place", payer: "place", start: "place", seal: "seal" },
+    account: { balance: "balance", owner: "balance", slot: "balance", key: "key" },
+    block: { blockhash: "end", slot: "block", path: "block", seal: "seal" },
+  };
+  const others = [asked("tx", NEW.splitTransaction.txSignature, NEW.splitTransaction), asked("account", NEW.noAccount.pubkey, NEW.noAccount)];
+  for (const good of [...SUBJECTS.map((subject) => GOOD[subject]), ...others]) {
+    const { subject } = good;
+    assert.deepEqual(KINDS[subject].map(({ id }) => id), Object.keys(breaks[subject]));
+    const before = structuredClone(good);
+    for (const { id, name } of KINDS[subject]) {
+      const answer = await look(forge(good, id));
+      assert.equal(answer.outcome, "refused", `${subject}: ${name}`);
+      assert.equal(answer.steps.find(({ ok }) => ok === false)?.id, breaks[subject][id], `${subject}: ${name}: ${answer.why}`);
+      assert.notEqual(answer.why, "This proof does not add up.", `${subject}: ${name}`);
+    }
+    assert.deepEqual(good, before);
+  }
+});
+
+test("a good proof of something else is refused", async () => {
+  for (const [subject, other] of [["tx", NEW.splitTransaction.txSignature], ["account", NEW.noAccount.pubkey], ["block", String(NEW.block.slot - 1)]] as const) {
+    const answer = await look({ ...GOOD[subject], query: other });
+    assert.equal(answer.outcome, "refused");
+    assert.equal(answer.why, "This is the proof of something else.");
+    assert.equal(answer.steps.filter(({ ok }) => ok === false).length, 1);
+  }
+});
+
+test("a proof of the old form is not proven, whatever is in it", async () => {
+  const { tx, account } = OLD;
+  const block = account.l1BlockAnchor;
+  const [ofTx, ofBlock] = [OLD.leaders[tx.slot], OLD.leaders[block.slot]];
+  for (const old of [asked("tx", tx.txSignature, tx, ofTx), asked("block", String(block.slot), block, ofBlock), asked("account", account.pubkey, account, ofBlock)]) {
+    // Nobody has to say here which key is the one of our node.
+    const answer = await check(old);
+    assert.equal(answer.outcome, "not proven", `${old.subject}: ${answer.why}`);
+    assert.match(answer.why, /old proof/);
+    const held = Object.entries(states(answer)).filter(([, ok]) => ok !== null);
+    assert.deepEqual(held, old.subject === "account" ? [["balance", true], ["receipt", true], ["key", true]] : []);
+    for (const { id } of KINDS[old.subject]) assert.notEqual((await check(forge(old, id))).outcome, "proven", id);
+  }
+});
+
+test("nothing is proven while nobody says who leads the slot, and another leader is refused", async () => {
+  const block = { ...GOOD.block, leader: null };
+  for (const subject of SUBJECTS) {
+    const open = await look({ ...GOOD[subject], leader: null });
+    assert.equal(open.outcome, "not proven", subject);
+    assert.match(open.why, /who leads this slot/);
+    assert.equal(states(open).seal, null);
+    assert.ok(Object.values(states(open)).every((ok) => ok !== false));
+
+    const other = await look({ ...GOOD[subject], leader: KEY });
+    assert.equal(other.outcome, "refused", subject);
+    assert.equal(other.steps.find(({ id }) => id === "seal")!.ok, false);
+  }
+  // A lie is a lie, whoever leads.
+  for (const { id } of KINDS.block) assert.equal((await look(forge(block, id))).outcome, "refused", id);
+  // Nobody but our node may sign a receipt.
+  const receipt = await check(GOOD.account);
+  assert.deepEqual([receipt.outcome, receipt.why], ["refused", "Another key has signed it, not that of our node."]);
+});
+
+test("a receipt in which our node is not sure says so", async () => {
+  const { publicKey, privateKey } = (await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
+  const key = encodeBase58(new Uint8Array(await crypto.subtle.exportKey("raw", publicKey)));
+  const signed = async (change: { sure?: boolean; stale?: boolean }) => {
+    const proof = { ...structuredClone(NEW.account), ...change };
+    proof.accountHash = encodeBase58(await computeAccountCommitmentV2(proof));
+    const digest = await sha256(encodeBloodProofReceiptV2({ ...proof, timestampMs: proof.receipt.timestampMs }));
+    const signature = encodeBase58(new Uint8Array(await crypto.subtle.sign("Ed25519", privateKey, Uint8Array.from(digest))));
+    proof.receipt = { ...proof.receipt, attestationPubkey: key, payloadHash: encodeBase58(digest), signature };
+    const { outcome, why } = await check(asked("account", proof.pubkey, proof), key);
+    return [outcome, why];
+  };
+  assert.deepEqual(await signed({}), ["proven", "This is word for word what our node has signed."]);
+  for (const change of [{ sure: false }, { stale: true }]) assert.deepEqual(await signed(change), ["proven", "Our node has signed it, but is not sure of it."]);
+});
+
+test("where there is no answer it says why, and throws nothing", async (t) => {
+  const none = async (query?: string) => {
+    const { outcome, why, steps } = await check(await ask(query));
+    assert.deepEqual([outcome, steps], ["no answer", []]);
+    return why;
+  };
+  listen(t, {});
+  assert.equal(await none("hello"), "That is no signature, no address and no slot.");
+  assert.equal(await none("1".repeat(200)), "That is no signature, no address and no slot.");
+  assert.match(await none(NEW.transaction.txSignature), /only of the last two hours/);
+  assert.match(await none("487000001"), /only of the last two hours/);
+  assert.match(await none(NEW.account.pubkey), /no answer about this address/);
+  assert.match(await none(), /no recent transaction/);
+  t.mock.method(globalThis, "fetch", async () => {
+    throw new TypeError("fetch failed");
+  });
+  for (const query of [undefined, "487000001", NEW.account.pubkey]) assert.equal(await none(query), "Our node cannot be reached right now.");
+});
+
+test("whatever a server sends in place of a field, nothing is thrown and nothing is proven", async () => {
+  for (const subject of SUBJECTS) {
+    const { proof } = GOOD[subject];
+    for (const field of Object.keys(proof!).filter((name) => name !== "unverified" && name !== "kind")) {
+      for (const nonsense of [undefined, null, 7, "nonsense", {}, [], [null], true]) {
+        const same = JSON.stringify(nonsense) === JSON.stringify((proof as unknown as Record<string, unknown>)[field]);
+        const answer = await look({ ...GOOD[subject], proof: { ...proof!, [field]: nonsense } as BloodProofBundle });
+        // Without its tier a proof says less, but nothing wrong.
+        if (!same && !(field === "tier" && nonsense === undefined)) assert.equal(answer.outcome, "refused", `${subject}.${field} = ${JSON.stringify(nonsense)}`);
+      }
+    }
+  }
+});
+
+test("a browser that cannot check the signatures accuses nobody", async (t) => {
+  t.mock.method(crypto.subtle, "importKey", async () => {
+    throw new DOMException("Unrecognized name.", "NotSupportedError");
+  });
+  for (const subject of SUBJECTS) {
+    const { outcome, why, steps } = await look(GOOD[subject]);
+    assert.deepEqual([outcome, why], ["not proven", "This browser is too old to check these signatures."]);
+    assert.ok(steps.length >= 3 && steps.every(({ ok }) => ok === null));
+  }
+});
+
+test("no sentence has more than twelve words, and none promises more than the proof shows", () => {
+  const source = read("../src/lib/verify-page.ts");
+  const sentences = source.match(/"[A-Z][^"]*\."/g)!;
+  assert.ok(sentences.length >= 30, `${sentences.length} sentences`);
+  for (const sentence of sentences) assert.ok(sentence.split(" ").length <= 12, sentence);
+  assert.doesNotMatch(source, /succeeded|trustless|confirmed|finali[sz]ed/i);
+});
+
+test("the example runs as it stands", async () => {
+  const { slot, leader, txSignature } = NEW.transaction;
+  const said: string[] = [];
+  const run = async (proof: unknown) => {
+    const rpc = "https://rpc.bloodclient.app";
+    const answers: Record<string, unknown> = { getBlock: { signatures: [txSignature] }, getSlotLeaders: [leader] };
+    const answer = async (address: string, init?: { body: string }) => {
+      if (address === rpc) return Response.json({ result: answers[JSON.parse(init!.body).method] });
+      if (address === `${rpc}/v1/proof/block/latest`) return Response.json({ slot });
+      assert.equal(address, `${rpc}/v1/proof/tx/${txSignature}?v=3`);
+      return Response.json(proof);
+    };
+    const [first, ...rest] = CODE.split("\n");
+    assert.equal(first, 'import { verifyBloodProof } from "@bloodclient/verify";');
+    const body = `return (async () => {${rest.join("\n")}\n})()`;
+    await new Function("verifyBloodProof", "fetch", "console", body)(verifyBloodProof, answer, { log: (line: string) => said.push(line) });
+  };
+  await run(NEW.transaction);
+  await run(NEW.splitTransaction);
+  await run(OLD.tx);
+  assert.deepEqual(said, ["It is in the block.", "Not shown.", "Not shown."]);
+});

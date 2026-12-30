@@ -9,13 +9,13 @@ import { fileURLToPath } from "node:url";
 // The script that looks at the site after a deployment, against a site and a node made of thin air. What must be called broken
 // is called broken, and nothing else.
 
-const COIN = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
+/** Proofs as our state server gives them out: its own test writes them. The account in them is the coin of this site. */
+const PROOFS = JSON.parse(readFileSync(new URL("../../packages/verify/fixtures/served-proofs.json", import.meta.url), "utf8"));
+const COIN: string = PROOFS.account.pubkey;
 const SOL = "So11111111111111111111111111111111111111112";
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const POOL = "7xH9W2u7EJdvoDxmheTrCL46TMByQAVMNXrAEUy77Bbi";
 const WALLET = "PLaT9j1G4fh8iKeeevYCtmSy6yt1ZTdRCmDgjd9QAeE";
-/** Three proofs as our node gave them out, and who led their slots. */
-const PROOFS = JSON.parse(readFileSync(new URL("./fixtures/proofs.json", import.meta.url), "utf8"));
 const NEWEST = PROOFS.block.slot + 20;
 const [SOL_USD, PRICE, SUPPLY] = [60, 0.0003, 1e9];
 
@@ -35,15 +35,16 @@ const FINE = {
   /** So often a route fails before it answers. */
   fails: {} as Record<string, number>,
   proof: PROOFS.block as Record<string, unknown>,
+  transaction: PROOFS.transaction as Record<string, unknown>,
 };
 type World = typeof FINE;
 
 const row = (mint: string, ticker: string, price: number, pool: string) => [mint, ticker, ticker, 1, price, price / SOL_USD, SUPPLY, 1, 1, 1, 1, 1, null, 1, pool, 1, null, 0, 0, 0, 1];
-const signature = PROOFS.tx.signature ?? PROOFS.tx.sig ?? "5".repeat(88);
+const signature: string = PROOFS.transaction.txSignature;
 
 function rpc(world: World, method: string, params: unknown[]): unknown {
   if (method === "getSlot") return NEWEST;
-  if (method === "getSlotLeaders") return [PROOFS.leaders[String(params[0])]];
+  if (method === "getSlotLeaders") return params[0] === PROOFS.block.slot ? [PROOFS.block.leader] : [];
   if (method === "isBlockhashValid") return { value: world.valid };
   if (method === "getProgramAccounts") return { value: [] };
   if (method === "getBalance") return { value: 2_000_000_000 };
@@ -58,8 +59,8 @@ function reply(world: World, path: string, body: { method: string; params: unkno
   if (path === "/state/rpc") return { result: rpc(world, body!.method, body!.params) };
   if (path === "/state/v1/proof/epoch") return { latestProofSlot: NEWEST };
   if (path === "/state/v1/proof/block/latest") return world.proof;
-  if (path.startsWith("/state/v1/proof/tx/")) return PROOFS.tx;
-  if (path.startsWith("/state/v1/proof/account/")) return PROOFS.account;
+  if (path === `/state/v1/proof/tx/${signature}?v=3`) return world.transaction;
+  if (path === `/state/v1/proof/account/${COIN}`) return PROOFS.account;
   if (!path.startsWith("/api/")) return `<html><head><title>${path}</title></head></html>`;
 
   const token = (mint: string, price: number) => ({ mint, symbol: mint === COIN ? "BLOOD" : "SOL", price });
@@ -128,7 +129,7 @@ async function look(change: Partial<World>): Promise<{ passed: boolean; lines: M
   const site = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const script = fileURLToPath(new URL("../scripts/check-site.mjs", import.meta.url));
   const [code, text] = await new Promise<[number, string]>((done) => {
-    execFile(process.execPath, [script, site, "--rpc", `${site}/state/rpc`], (error, stdout, stderr) => done([error ? Number(error.code) : 0, stdout + stderr]));
+    execFile(process.execPath, [script, site, "--rpc", `${site}/state/rpc`, "--coin", COIN, "--key", PROOFS.epoch.attestationPubkey], (error, stdout, stderr) => done([error ? Number(error.code) : 0, stdout + stderr]));
   });
   server.closeAllConnections();
   server.close();
@@ -136,6 +137,8 @@ async function look(change: Partial<World>): Promise<{ passed: boolean; lines: M
   return { passed: code === 0, lines, text };
 }
 
+/** A long address as its line shows it. */
+const lined = (name: string) => (name.length > 62 ? `${name.slice(0, 40)}…${name.slice(-20)}` : name);
 const broken = (lines: Map<string, { state: string }>) => [...lines].filter(([, { state }]) => state === "BROKEN").map(([name]) => name);
 /** Every line that shows what our engine says the coin costs. */
 const PRICES = ["/api/coin", `/api/market/of/${COIN}`, `/api/candles/${COIN}`, `/api/tokens/${COIN}`];
@@ -145,13 +148,13 @@ test("a site on which everything works passes, and every line says so", async ()
   assert.deepEqual([...lines].filter(([, { state }]) => state !== "OK"), [], text);
   assert.ok(passed, text);
   assert.ok(lines.size >= 45, `${lines.size} lines`);
-  assert.equal(lines.get("proof of an account")?.says.startsWith("11 checks hold"), true, text);
+  for (const [name, steps] of [["a block", 3], ["a transaction", 6], ["an account", 5]]) assert.match(lines.get(`proof of ${name}`)!.says, new RegExp(`^${steps} steps hold`));
 });
 
 test("a price of an hour ago is broken, also if it happens to be the right one", async () => {
   const { passed, lines, text } = await look({ known: 3_600 });
   assert.ok(!passed);
-  assert.deepEqual(broken(lines), [...PRICES.slice(0, 3), `/api/market/trades/${COIN}`, PRICES[3]], text);
+  assert.deepEqual(broken(lines), [...PRICES.slice(0, 3), lined(`/api/market/trades/${COIN}`), PRICES[3]], text);
   for (const name of PRICES) assert.match(lines.get(name)!.says, /60 min old/);
 });
 
@@ -171,11 +174,14 @@ test("it finds what else a visitor would stumble over", async () => {
     valid: false,
     compiler: false,
     proof: { ...PROOFS.block, lastBlockhash: WALLET },
+    transaction: PROOFS.splitTransaction,
     fails: { [short]: 1, "/api/fees": 99 },
   });
   assert.ok(!passed);
-  const lined = (name: string) => (name.length > 62 ? `${name.slice(0, 40)}…${name.slice(-20)}` : name);
-  assert.deepEqual(broken(lines), ["/api/explorer/overview", "/api/stream", lined(sol), "/api/blockhash?pools=1", "/api/fees", `/api/wallet/${WALLET}`, "/api/studio/check", "proof of a block"], text);
+  assert.deepEqual(broken(lines), ["/api/explorer/overview", "/api/stream", lined(sol), "/api/blockhash?pools=1", "/api/fees", `/api/wallet/${WALLET}`, "/api/studio/check", "proof of a block", "proof of a transaction"], text);
+  assert.match(lines.get("proof of a block")!.says, /^refused: The block ends with another blockhash\./);
+  // It is a good one, but of another transaction.
+  assert.match(lines.get("proof of a transaction")!.says, /^refused: This is the proof of something else\./);
   // What answers only the second time is no reason to stop, but it is said.
   assert.deepEqual(lines.get(lined(short)), { state: "WARN", says: "no venues besides the pool above, but only when asked twice: 502" });
 });

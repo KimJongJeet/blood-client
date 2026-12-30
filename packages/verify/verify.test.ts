@@ -1404,10 +1404,12 @@ test("MAINNET: every transaction of a real entry batch is found at its place, an
   };
   assert.equal(transactions.length, 28);
   const proofs = transactions.map((_, n) => proofOf(n));
+  const places: number[][] = [];
   for (const [n, one] of proofs.entries()) {
     const verdict = await verifyBloodProof(one, pins);
     assert.equal(verdict.valid, true, `transaction ${n}: ${failure(verdict)}`);
     assert.equal(verdict.transaction!.signature, one.txSignature);
+    places.push([verdict.transaction!.entry, verdict.transaction!.place]);
     const other = proofs[(n + 1) % proofs.length];
     for (const forged of [
       { ...one, txSignature: other.txSignature },
@@ -1420,6 +1422,8 @@ test("MAINNET: every transaction of a real entry batch is found at its place, an
       assert.equal((await verifyBloodProof(forged, pins)).valid, false, `transaction ${n}`);
     }
   }
+  // They stand in 27 entries, and the third of these has two.
+  assert.deepEqual(places, transactions.map((_, n) => (n < 3 ? [n + 1, 1] : [n, n === 3 ? 2 : 1])));
 });
 
 test("SECURITY: fail-closed authority pinning, epoch root pinning, and 09a6eca opaque proof rejection", async () => {

@@ -1535,6 +1535,9 @@ export interface ProvenTransaction {
   signature: string;
   /** Its wire bytes, for example for `VersionedTransaction.deserialize`. */
   bytes: Uint8Array;
+  /** Its entry in the entry batch and its place in this entry, both counted from 1. */
+  entry: number;
+  place: number;
 }
 
 export interface BloodProofVerificationResult {
@@ -1850,7 +1853,7 @@ async function verifyTransactionInBlock(
     pass(`All ${transaction.signers.length} signature(s) are those of its signers over this very message`, {
       computed: encodeBase58(transaction.signers[0]),
     });
-    return { signature: encodeBase58(id), bytes: transaction.bytes.slice() };
+    return { signature: encodeBase58(id), bytes: transaction.bytes.slice(), entry: found.entry, place: found.place };
   } catch (err) {
     checks.push({
       name,

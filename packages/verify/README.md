@@ -74,10 +74,11 @@ console.log(BLOOD_MAINNET_ATTESTATION_PUBKEY);
 import { verifyBloodProof } from "@bloodclient/verify";
 
 const signature = "the signature that you want to look up";
-const proof = await fetch(`https://rpc.bloodclient.app/v1/proof/tx/${signature}`).then((r) => r.json());
+// With the version in the address, no cache on the way answers with a proof of an older form.
+const proof = await fetch(`https://rpc.bloodclient.app/v1/proof/tx/${signature}?v=3`).then((r) => r.json());
 
 // Whose turn was this slot? Ask somebody who is not us, for example your own node.
-const leader = await fetch("http://127.0.0.1:8899", {
+const leader = await fetch("http://localhost:8899", {
   method: "POST",
   headers: { "content-type": "application/json" },
   body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlotLeaders", params: [proof.slot, 1] }),
@@ -141,4 +142,10 @@ if (!verdict.valid || verdict.trustLevel !== "trusted_pinned") {
 
 ```bash
 npm --prefix packages/verify test
+```
+
+The site checks with this very file: [`/verify-rpc`](https://bloodclient.app/verify-rpc) uses the copy in `web/src/lib/verify-package.ts`, and a test of the site fails if the two differ. After a change here:
+
+```bash
+cp packages/verify/index.ts web/src/lib/verify-package.ts
 ```
