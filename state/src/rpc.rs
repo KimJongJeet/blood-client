@@ -5492,23 +5492,19 @@ impl RpcEngine {
         let payload = encode_simulate_bundle_payload(&wire_txs);
 
         let mut hydrated_from_state = false;
-        if let Some(mut sim) = self
-            .post_node_json(&sim_path, "application/octet-stream", payload.clone(), true)
-            .await
-        {
-            if !simulation_ran(&sim) {
-                let needed = collect_missing_and_stale_keys(&sim);
-                if !needed.is_empty() && needed.len() <= MAX_ACCOUNTS_BATCH {
-                    if self.hydrate_svm_from_nvme(&needed).await {
-                        if let Some(retried) = self
-                            .post_node_json(&sim_path, "application/octet-stream", payload, true)
-                            .await
-                        {
-                            sim = retried;
-                            hydrated_from_state = true;
-                        }
-                    }
+        let run = || self.post_node_json(&sim_path, "application/octet-stream", payload.clone(), true);
+        if let Some(mut sim) = run().await {
+            // It may stop at each of the transactions for want of an account.
+            for _ in 0..wire_txs.len() {
+                if simulation_ran(&sim) && bundle_ran(&sim, wire_txs.len()) {
+                    break;
                 }
+                if !self.hydrate_svm_from_nvme(&collect_missing_and_stale_keys(&sim)).await {
+                    break;
+                }
+                let Some(retried) = run().await else { break };
+                sim = retried;
+                hydrated_from_state = true;
             }
 
             if !simulation_ran(&sim) {
@@ -8887,24 +8883,38 @@ fn collect_missing_and_stale_keys(sim: &Value) -> Vec<String> {
     keys
 }
 
-/// The answer for a bundle. `None` if the engine has not run all of it: a bundle ends at its first transaction that fails,
-/// and without one it takes all of them.
+/// The transaction of a bundle that has failed, as the engine tells it.
+fn failed_in_bundle(sim: &Value) -> Option<usize> {
+    let named = json_u64_any(sim, &["failedIndex", "failed_index"]).map(|n| n as usize);
+    named.or_else(|| sim["results"].as_array()?.iter().position(|result| !result["err"].is_null()))
+}
+
+/// Whether the engine has run the whole bundle of `count` transactions: it ends at the first one that fails, and without
+/// one it takes all of them.
+fn bundle_ran(sim: &Value, count: usize) -> bool {
+    let results = sim["results"].as_array().map_or(&[][..], Vec::as_slice);
+    match failed_in_bundle(sim) {
+        Some(failed) => results.get(failed).is_some_and(|result| !result["err"].is_null()),
+        None => results.len() == count,
+    }
+}
+
+/// The answer for a bundle. `None` if the engine has not run all of it.
 fn format_svm_simulate_bundle(
     sim: &Value,
     tx_sigs: &[Option<String>],
     want_inner: bool,
 ) -> Option<Value> {
+    if !bundle_ran(sim, tx_sigs.len()) {
+        return None;
+    }
     let raw_results = sim.get("results")?.as_array()?;
     let slot = json_u64_any(sim, &["slot"]).unwrap_or(0);
     let mut results = Vec::with_capacity(raw_results.len());
     let mut computed_cu: u64 = 0;
-    let mut first_err_idx: Option<usize> = None;
 
-    for (idx, item) in raw_results.iter().enumerate() {
+    for item in raw_results {
         let err_val = item.get("err").cloned().unwrap_or(Value::Null);
-        if !err_val.is_null() && first_err_idx.is_none() {
-            first_err_idx = Some(idx);
-        }
         let logs = item
             .get("logs")
             .cloned()
@@ -8940,15 +8950,7 @@ fn format_svm_simulate_bundle(
         }));
     }
 
-    let named = sim.get("failedIndex").or_else(|| sim.get("failed_index")).and_then(Value::as_u64);
-    let failed_index = named.map(|n| n as usize).or(first_err_idx);
-    let has_run = match failed_index {
-        Some(failed) => results.get(failed).is_some_and(|result| !result["err"].is_null()),
-        None => results.len() == tx_sigs.len(),
-    };
-    if !has_run {
-        return None;
-    }
+    let failed_index = failed_in_bundle(sim);
     let total_cu =
         json_u64_any(sim, &["totalUnitsConsumed", "total_units_consumed"]).unwrap_or(computed_cu);
 

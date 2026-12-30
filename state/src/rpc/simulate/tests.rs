@@ -107,17 +107,18 @@ async fn signatures_are_checked_where_a_node_checks_them() {
 async fn a_bundle_shows_the_accounts_that_the_caller_asks_for() {
     let keys = [[0xA1; 32], [0xA2; 32], [0xA3; 32]];
     let [one, two, three] = keys.map(|key| encode_pubkey(&key));
-    // The engine tells what the first two have at every step, and does not know the third one.
+    // The engine tells what the first two have at every step, and does not know the third one. The second one is gone in the end.
     let told = |step: u64| {
         let stands = |lamports: u64| json!({ "known": true, "account": { "lamports": lamports, "owner": encode_pubkey(&SYSTEM_PROGRAM_ID), "executable": false, "dataBase64": "AQID" } });
-        json!([stands(10 + step), stands(20 + step), { "known": false, "account": null }])
+        let second = if step == 3 { json!({ "known": true, "account": null }) } else { stands(20 + step) };
+        json!([stands(10 + step), second, { "known": false, "account": null }])
     };
     let ran = |err: Value, after: Value| json!({ "err": err, "logs": [], "unitsConsumed": 150, "loadedAccountsDataSize": 99, "after": after });
     let config = json!({
         "skipSigVerify": true,
         "transactionEncoding": "base64",
         "preExecutionAccountsConfigs": [{ "addresses": [two] }, { "addresses": [two, one], "encoding": "base64" }, null],
-        "postExecutionAccountsConfigs": [{ "addresses": [one] }, null, { "addresses": [three, one] }],
+        "postExecutionAccountsConfigs": [{ "addresses": [one] }, null, { "addresses": [three, one, two] }],
     });
     let wires = [signed(0, 1), signed(1, 1), signed(2, 1)].map(|wire| text(&wire));
     let run = async |results: &[Value], config: &Value| {
@@ -149,26 +150,33 @@ async fn a_bundle_shows_the_accounts_that_the_caller_asks_for() {
         [Some(vec![Some(20)]), Some(vec![Some(11)])],
         [Some(vec![Some(21), Some(11)]), None],
         // No transaction names the third account, so it is as the chain has it.
-        [None, Some(vec![Some(5_000_000), Some(13)])],
+        [None, Some(vec![Some(5_000_000), Some(13), Some(0)])],
     ];
     assert_eq!((shown(&answer), answer.get("blood")), (had.to_vec(), None), "{answer}");
     let first = &answer["result"]["value"]["transactionResults"][0];
     assert_eq!(first["postExecutionAccounts"][0]["data"], json!(["AQID", "base64"]));
     assert_eq!(first["loadedAccountsDataSize"], 99);
+    let nobody = json!({ "lamports": 0, "data": ["", "base64"], "owner": encode_pubkey(&SYSTEM_PROGRAM_ID), "executable": false, "rentEpoch": 0, "space": 0 });
+    assert_eq!(answer["result"]["value"]["transactionResults"][2]["postExecutionAccounts"][2], nobody);
 
-    // One that fails changes nothing, and a node names no account behind it.
+    // Nothing comes after one that fails.
     let mut stopped = config.clone();
     stopped["postExecutionAccountsConfigs"][1] = json!({ "addresses": [one, two] });
     let failure = json!({ "InstructionError": [0, { "Custom": 1 }] });
     let (answer, _) = run(&[all[0].clone(), ran(failure, json!([]))], &stopped).await;
-    assert_eq!(shown(&answer)[1], [Some(vec![Some(21), Some(11)]), Some(vec![None, None])], "{answer}");
+    assert_eq!(shown(&answer)[1], [Some(vec![Some(21), Some(11)]), None], "{answer}");
     assert_eq!((&answer["result"]["value"]["summary"]["failed"]["tx_signature"], answer.get("blood")), (&answer["result"]["value"]["summary"]["failed"]["txSignature"], None));
 
-    // An engine that does not tell them has run the bundle all the same.
+    // An engine that does not tell them has run the bundle all the same. And of an account that the bundle has changed our
+    // own copy says nothing.
     let silent = [(); 3].map(|()| ran(Value::Null, Value::Null));
-    let (answer, _) = run(&silent, &config).await;
-    assert_eq!(answer["result"]["value"]["summary"], "succeeded");
-    assert_eq!((shown(&answer)[2].clone(), &answer["blood"]), ([None, None], &json!({ "accountsLeftOut": true })), "{answer}");
+    let too_large = json!({ "known": false, "moved": true, "account": null });
+    let large = [1, 2, 3].map(|step| ran(Value::Null, json!([told(step)[0], told(step)[1], too_large])));
+    for results in [&silent, &large] {
+        let (answer, _) = run(results, &config).await;
+        assert_eq!(answer["result"]["value"]["summary"], "succeeded");
+        assert_eq!((shown(&answer)[2].clone(), &answer["blood"]), ([None, None], &json!({ "accountsLeftOut": true })), "{answer}");
+    }
     // Nobody asks, nobody is told.
     let (answer, asked) = run(&silent, &json!({ "skipSigVerify": true })).await;
     assert_eq!((shown(&answer), answer.get("blood")), (vec![[None, None]; 3], None));
@@ -186,4 +194,42 @@ async fn a_bundle_shows_the_accounts_that_the_caller_asks_for() {
         let (answer, asked) = run(&all, &json!({ "skipSigVerify": true, "postExecutionAccountsConfigs": wrong })).await;
         assert_eq!((answer["error"]["code"].as_i64(), asked.as_str()), (Some(ERR_INVALID_PARAMS), ""), "{answer}");
     }
+}
+
+#[tokio::test]
+async fn a_bundle_that_stops_at_an_account_in_doubt_gets_the_account_and_runs_again() {
+    // At each of the first two transactions it doubts another account, until it has been told how that stands.
+    let doubted = [[0xB1; 32], [0xB2; 32]];
+    let seeds = Arc::new(Mutex::new(Vec::<[u8; 32]>::new()));
+    let (seen, heard) = (Arc::clone(&seeds), Arc::clone(&seeds));
+    let router = Router::new()
+        .route(
+            "/market/rpc/simulate-bundle",
+            post(move || async move {
+                let known = seen.lock().unwrap().len();
+                let results = vec![json!({ "err": null, "logs": [], "unitsConsumed": 150 }); (known + 1).min(3)];
+                let stale: Vec<String> = doubted.iter().skip(known).take(1).map(encode_pubkey).collect();
+                Json(json!({ "slot": SLOT, "sure": stale.is_empty(), "doubt": false, "failedIndex": null, "results": results, "missing": [], "stale": stale }))
+            }),
+        )
+        .route(
+            "/market/rpc/seed",
+            post(move |body: Bytes| async move {
+                heard.lock().unwrap().push(body[10..42].try_into().unwrap());
+                Json(json!({ "ok": true }))
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let (engine, db, _dir) = build_engine(url, "seed-key");
+    let row = |lamports| StoredAccount { lamports, rent_epoch: u64::MAX, ..nobody(SLOT - 7) };
+    db.put_accounts_batch(&doubted.map(|key| (key, row(5_000_000)))).unwrap();
+    complete_snapshot(&db, SLOT - 7);
+
+    let wires = [signed(0, 1), signed(1, 1), signed(2, 1)].map(|wire| text(&wire));
+    let answer = ask(&engine, "simulateBundle", json!([{ "encodedTransactions": wires }])).await;
+    assert_eq!(answer["result"]["value"]["summary"], "succeeded", "{answer}");
+    assert_eq!(answer["result"]["value"]["transactionResults"].as_array().map(Vec::len), Some(3));
+    assert_eq!(*seeds.lock().unwrap(), doubted);
 }

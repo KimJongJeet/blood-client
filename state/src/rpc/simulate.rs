@@ -8,7 +8,7 @@ use super::{
 use crate::events::AccountEncoding;
 use crate::proof::ed25519_verify;
 use crate::solana::{parse_transaction_with_lookup, TX_V1_PREFIX};
-use crate::types::{decode_pubkey, encode_pubkey, StoredAccount};
+use crate::types::{decode_pubkey, encode_pubkey, StoredAccount, SYSTEM_PROGRAM_ID};
 use base64::Engine;
 use serde_json::{json, Map, Value};
 
@@ -134,6 +134,20 @@ pub(super) async fn check_all_signatures(wires: &[Vec<u8>]) -> Result<(), (i64, 
     tokio::task::spawn_blocking(check).await.unwrap_or(Err(failed))
 }
 
+/// An account that is not there, for those who know no `null`.
+fn nobody(slot: u64) -> StoredAccount {
+    StoredAccount {
+        slot,
+        lamports: 0,
+        owner: SYSTEM_PROGRAM_ID,
+        executable: false,
+        rent_epoch: 0,
+        sure: true,
+        stale: false,
+        data: Vec::new(),
+    }
+}
+
 fn parse_simulated_account(raw: &Value, slot: u64) -> Option<StoredAccount> {
     Some(StoredAccount {
         slot,
@@ -167,6 +181,11 @@ impl RpcEngine {
         let mut rest = Vec::new();
         for (i, told) in told.iter().enumerate() {
             if told["known"].as_bool() != Some(true) {
+                // Our own copy is from before the run.
+                if told["moved"].as_bool() == Some(true) {
+                    let why = "An account is too large to be shown after the run";
+                    return Err(err_outcome(id.clone(), ERR_SERVER_ERROR, why, "blood-svm"));
+                }
                 rest.push(i);
             } else if let Some(account) = parse_simulated_account(&told["account"], slot) {
                 out[i] = encode_pushed_account(&wanted.keys[i], &account, wanted.encoding, Some(&self.db));
@@ -187,7 +206,8 @@ impl RpcEngine {
     }
 
     /// Puts the accounts that the caller asked for beside the results of a bundle. False if some of them are not known.
-    /// Those lists stay `null`, because the run is worth something without them as well.
+    /// Those lists stay `null`, because the run is worth something without them as well. Within a list Jito has no `null`:
+    /// an account that is not there is an empty one.
     pub(super) async fn show_accounts(
         &self,
         results: &mut [Value],
@@ -201,19 +221,21 @@ impl RpcEngine {
             // What one of them leaves behind is what the next one finds.
             let before = i.checked_sub(1).map_or(&sim["before"], |last| &sim["results"][last]["after"]);
             let sides = [
-                ("preExecutionAccounts", wanted.before.get(i), before, false),
-                ("postExecutionAccounts", wanted.after.get(i), &sim["results"][i]["after"], has_failed),
+                ("preExecutionAccounts", wanted.before.get(i), before, true),
+                // Nothing comes after a transaction that fails.
+                ("postExecutionAccounts", wanted.after.get(i), &sim["results"][i]["after"], !has_failed),
             ];
-            for (name, asked, told, is_nothing) in sides {
-                let Some(Some(asked)) = asked else { continue };
-                if is_nothing {
-                    // A transaction that fails changes nothing, and a node names no account then.
-                    result[name] = json!(vec![Value::Null; asked.keys.len()]);
-                    continue;
-                }
+            for (name, asked, told, is_there) in sides {
+                let Some(Some(asked)) = asked.filter(|_| is_there) else { continue };
                 let told = wanted.pick(told, asked).unwrap_or_default();
                 match self.simulated_accounts(&Value::Null, &told, slot, asked).await {
-                    Ok(accounts) => result[name] = accounts,
+                    Ok(mut accounts) => {
+                        let found = accounts.as_array_mut().into_iter().flatten();
+                        for (key, account) in asked.keys.iter().zip(found).filter(|(_, account)| account.is_null()) {
+                            *account = encode_pushed_account(key, &nobody(slot), asked.encoding, None);
+                        }
+                        result[name] = accounts;
+                    }
                     Err(_) => is_whole = false,
                 }
             }
