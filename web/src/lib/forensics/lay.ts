@@ -4,16 +4,22 @@ import type { Bubble, Group, Knot, Link } from "./judge.ts";
 // belongs to nobody lies around them. The same coin gives the same map every time.
 
 export type Spot = { x: number; y: number; r: number };
-/** `shore` is how far the ground of a group reaches beyond its bubbles, `tags` where the sign with its number stands, `pixel` how long
- *  a pixel of the screen is here, and `islands` says which groups these are. */
-export type Map2D = { spots: Map<string, Spot>; tags: Map<string, { x: number; y: number }>; shore: number; pixel: number; islands: string; left: number; top: number; right: number; bottom: number };
+/** Where the sign of a group touches its ground, and which way it stands out from there. */
+export type Tag = { x: number; y: number; cos: number; sin: number };
+/** `tied` are all who belong to a group, `shore` is how far the ground of a group reaches beyond its bubbles, `pixel` how long a pixel of
+ *  the screen is here, and `islands` says which groups these are. */
+export type Map2D = { spots: Map<string, Spot>; tags: Map<string, Tag>; tied: ReadonlySet<string>; shore: number; pixel: number; islands: string };
+/** The point of the map in the middle of the window, and how many pixels a step on the map is there. */
+export type Camera = { x: number; y: number; zoom: number };
 
 /** One percent of the supply is a disc with this radius. */
 const UNIT = 10;
 /** Pixels of the screen, for a window of `FULL` pixels or more: a knot, the space between two bubbles and between two that are
- *  tied, the ground around a group, the space between two groups, the smallest bubble, and the sign of a group. */
-const [KNOT, GAP, REACH, SHORE, SEA, LEAST, TAG] = [9, 2.5, 15, 12, 5, 2.6, 11];
+ *  tied, the ground around a group, the space between two groups, and the smallest bubble. */
+const [KNOT, GAP, REACH, SHORE, SEA, LEAST] = [9, 2.5, 15, 12, 8, 2.6];
 const FULL = 440;
+/** The sign of a group: half as wide and half as high as it is, without and with words, and the space that it wants around it. */
+const [NUMBER, SAYS, HIGH, FREE] = [10, 29, 9, 7];
 /** Nothing is drawn closer to the edge than this. */
 const EDGE = 14;
 
@@ -30,9 +36,42 @@ export function lot(address: string): number {
 export const sizeOf = ({ held, peak, group }: Pick<Bubble, "held" | "peak" | "group">) => Math.max(held ?? 0, group ? peak : 0);
 export const radius = (share: number) => Math.sqrt(Math.max(share, 0)) * UNIT;
 
-/** So large everything is drawn that all of it fits. */
-export function fitZoom(map: Pick<Map2D, "left" | "right" | "top" | "bottom">, width: number, height: number): number {
-  return Math.max(Math.min((width - EDGE * 2) / (map.right - map.left), (height - EDGE * 2) / (map.bottom - map.top)), 0.01);
+/** The middle of a sign that is so large, if it only just touches the ground there. */
+export const besides = ({ x, y, cos, sin }: Tag, wide: number, high: number) => {
+  const far = Math.min(wide / Math.max(Math.abs(cos), 0.01), high / Math.max(Math.abs(sin), 0.01));
+  return { x: x + cos * far, y: y + sin * far };
+};
+
+/** What a camera sees that has everything in the window, or only `part` of it. Signs are as large on the screen at any zoom, so it goes
+ *  back step by step until they fit as well. */
+export function fit(map: Map2D, width: number, height: number, words: boolean, part?: { ids: Iterable<string>; groups: Iterable<string> }): Camera & { wide: number; high: number } {
+  const edge = Math.min(EDGE, Math.min(width, height) * 0.06);
+  const spots = part ? [...part.ids].flatMap((id) => (map.spots.has(id) ? [[id, map.spots.get(id)!] as const] : [])) : [...map.spots];
+  const signs = part ? [...part.groups].flatMap((id) => map.tags.get(id) ?? []) : [...map.tags.values()];
+  if (!spots.length) return { x: 0, y: 0, zoom: 1, wide: 1, high: 1 };
+  const core = [Infinity, Infinity, -Infinity, -Infinity];
+  const holds = (box: number[], x: number, y: number, wide: number, high: number) => {
+    [box[0], box[1], box[2], box[3]] = [Math.min(box[0], x - wide), Math.min(box[1], y - high), Math.max(box[2], x + wide), Math.max(box[3], y + high)];
+  };
+  for (const [id, { x, y, r }] of spots) {
+    const reach = r + (map.tied.has(id) ? map.shore : 0);
+    holds(core, x, y, reach, reach);
+  }
+  // The very first bubble of a coin has no size yet while it grows, and nothing divided by it is a zoom.
+  const zoomFor = ([left, top, right, bottom]: number[]) => Math.max(Math.min((width - edge * 2) / Math.max(right - left, map.pixel), (height - edge * 2) / Math.max(bottom - top, map.pixel)), 0.01);
+  let [box, zoom] = [core, zoomFor(core)];
+  // In a tiny window nothing would be left beside the signs, so there they may stand out.
+  const least = zoom * 0.6;
+  for (let turn = 0; turn < 7 && signs.length; turn++) {
+    box = [...core];
+    const [wide, high] = [(words ? SAYS : NUMBER) / zoom, HIGH / zoom];
+    for (const tag of signs) {
+      const { x, y } = besides(tag, wide, high);
+      holds(box, x, y, wide, high);
+    }
+    zoom = Math.max(zoomFor(box), least);
+  }
+  return { x: (box[0] + box[2]) / 2, y: (box[1] + box[3]) / 2, zoom, wide: box[2] - box[0], high: box[3] - box[1] };
 }
 
 /** The ground of the map in small squares. Each knows how far it is to the nearest disc, and they are gone through from the middle outwards. */
@@ -174,7 +213,7 @@ type Drawn = { bubbles: readonly Bubble[]; knots: readonly Knot[]; links: readon
 /** Everything in its place, if a pixel of the screen is so long on the map. `words`: the signs say more than a number. */
 function place(picture: Drawn, aspect: number, pixel: number, small: number, words: boolean): Map2D {
   const { bubbles, knots, links, groups } = picture;
-  const [knot, gap, reach, shore, sea, least, tag] = [KNOT, GAP, REACH, SHORE, SEA, LEAST, TAG].map((one, i) => one * pixel * (i === 1 || i > 4 ? 1 : small));
+  const [knot, gap, reach, shore, sea, least] = [KNOT, GAP, REACH, SHORE, SEA, LEAST].map((one, i) => one * pixel * (i === 1 || i === 5 ? 1 : small));
   const r = new Map<string, number>(bubbles.map((one) => [one.address, Math.max(radius(sizeOf(one)), least)]));
   for (const { id } of knots) r.set(id, knot);
   const spots = new Map<string, Spot>();
@@ -182,21 +221,21 @@ function place(picture: Drawn, aspect: number, pixel: number, small: number, wor
 
   const area = [...r.values()].reduce((sum, one) => sum + (one + gap) ** 2 * Math.PI, 0) + groups.length * 900 * pixel ** 2;
   const [wide, high] = [Math.sqrt(area * 4.2 * aspect), Math.sqrt((area * 4.2) / aspect)];
-  const largest = Math.max(...r.values(), tag);
+  const largest = Math.max(...r.values());
   const ground = new Ground(wide, high, 60_000);
 
   for (const group of groups) {
     const ids = [...group.wallets, ...knots.filter((one) => one.group === group.id).map(({ id }) => id)].filter((id) => r.has(id));
     const own = island(ids, links, r, gap * 1.6, reach, aspect >= 1);
-    const top = [...own.values()].reduce((a, b) => (b.y - b.r < a.y - a.r ? b : a));
-    // The sign stands on the shore above the highest of them.
-    const sign = { x: top.x, y: top.y - top.r - shore, r: tag - shore };
-    const signs = words ? [sign, { ...sign, x: sign.x - tag * 1.7 }, { ...sign, x: sign.x + tag * 1.7 }] : [sign];
-    const [x, y] = ground.find([...[...own.values()].sort((a, b) => b.r - a.r), ...signs], shore, 0);
+    const [x, y] = ground.find([...own.values()].sort((a, b) => b.r - a.r), shore, 0);
     for (const [id, one] of own) spots.set(id, { x: one.x + x, y: one.y + y, r: one.r });
-    tags.set(group.id, { x: sign.x + x, y: sign.y + y });
     for (const id of ids) ground.add({ ...spots.get(id)!, r: r.get(id)! + shore + sea }, largest + shore);
-    for (const one of signs) ground.add({ x: one.x + x, y: one.y + y, r: tag }, largest + shore);
+  }
+  const sign = { wide: (words ? SAYS : NUMBER) * pixel, high: HIGH * pixel, free: FREE * pixel };
+  for (const [id, tag] of signs(picture, spots, shore, sign)) {
+    tags.set(id, tag);
+    const at = besides(tag, sign.wide, sign.high);
+    for (let i = -1; i <= 1; i += words ? 0.5 : 2) ground.add({ x: at.x + i * (sign.wide - sign.high), y: at.y, r: sign.high }, largest);
   }
   const lone = bubbles.filter(({ address }) => !spots.has(address)).sort((a, b) => (b.held ?? 0) - (a.held ?? 0) || (a.address < b.address ? -1 : 1));
   for (const { address } of lone) {
@@ -206,28 +245,45 @@ function place(picture: Drawn, aspect: number, pixel: number, small: number, wor
     ground.add(spot, spot.r + gap);
   }
 
-  return bounded({ spots, tags, shore, pixel, islands: islandsOf(picture), left: -1, top: -1, right: 1, bottom: 1 }, groups);
+  return { spots, tags, tied: new Set([...groups.flatMap(({ wallets }) => wallets), ...knots.map(({ id }) => id)]), shore, pixel, islands: islandsOf(picture) };
 }
 
-/** The same map with its edges where they are. */
-function bounded(map: Map2D, groups: readonly Group[]): Map2D {
-  const { spots, tags, shore, pixel } = map;
-  if (!spots.size) return map;
-  [map.left, map.top, map.right, map.bottom] = [Infinity, Infinity, -Infinity, -Infinity];
-  const holds = (x: number, y: number, size: number) => {
-    map.left = Math.min(map.left, x - size);
-    map.right = Math.max(map.right, x + size);
-    map.top = Math.min(map.top, y - size);
-    map.bottom = Math.max(map.bottom, y + size);
-  };
-  const tied = new Set(groups.flatMap(({ wallets }) => wallets));
-  for (const [id, { x, y, r: size }] of spots) holds(x, y, size + (tied.has(id) ? shore : 0));
-  for (const { x, y } of tags.values()) holds(x, y, TAG * pixel);
-  return map;
+/** Where the signs stand: each on the shore of its own group, on the outside if it can be, and on nobody else's ground or sign. */
+function signs({ groups, knots }: Drawn, spots: ReadonlyMap<string, Spot>, shore: number, { wide, high, free }: { wide: number; high: number; free: number }): Map2D["tags"] {
+  const homes = groups.map(({ id, wallets }) => [...wallets, ...knots.filter((knot) => knot.group === id).map((knot) => knot.id)].flatMap((one) => spots.get(one) ?? []));
+  const all = homes.flat();
+  const middle = { x: all.reduce((sum, { x }) => sum + x, 0) / all.length, y: all.reduce((sum, { y }) => sum + y, 0) / all.length };
+  const tags: Map2D["tags"] = new Map();
+  /** How deep a sign at this place lies in a disc. */
+  const inside = (x: number, y: number, disc: Spot, more: number) => Math.max(disc.r + more - Math.hypot(Math.max(Math.abs(x - disc.x) - wide, 0), Math.max(Math.abs(y - disc.y) - high, 0)), 0);
+  const stand: { x: number; y: number }[] = [];
+  groups.forEach((group, i) => {
+    let best: { tag: Tag; x: number; y: number; cost: number } | null = null;
+    for (const home of homes[i])
+      for (let turn = 0; turn < 16; turn++) {
+        const [cos, sin] = [Math.cos((turn * Math.PI) / 8), Math.sin((turn * Math.PI) / 8)];
+        const far = home.r + shore * 0.55;
+        const tag = { x: home.x + cos * far, y: home.y + sin * far, cos, sin };
+        const { x, y } = besides(tag, wide, high);
+        let cost = 0;
+        homes.forEach((discs, j) => {
+          for (const disc of discs) cost += j === i ? inside(x, y, disc, 0) * 3 : inside(x, y, disc, shore + free * 0.4) * 9;
+        });
+        for (const other of stand) {
+          const [dx, dy] = [Math.abs(other.x - x) - wide * 2, Math.abs(other.y - y) - high * 2];
+          if (dx < free && dy < free) cost += (free - Math.max(dx, dy)) * 12;
+        }
+        // Above it is where one looks first, and away from the middle there is room.
+        cost += (sin + 1) * high * 0.5 - ((x - middle.x) * cos + (y - middle.y) * sin) * 0.04;
+        if (!best || cost < best.cost) best = { tag, x, y, cost };
+      }
+    if (best) (tags.set(group.id, best.tag), stand.push(best));
+  });
+  return tags;
 }
 
 /** The map after a few more trades: whoever is there keeps his place, and newcomers find one among them. Null if too much has changed for that. */
-export function keep(map: Map2D, picture: Drawn, aspect: number): Map2D | null {
+export function keep(map: Map2D, picture: Drawn, aspect: number, words = true): Map2D | null {
   if (map.islands !== islandsOf(picture)) return null;
   const spots = new Map<string, Spot>();
   const newcomers: Spot[] = [];
@@ -246,19 +302,22 @@ export function keep(map: Map2D, picture: Drawn, aspect: number): Map2D | null {
   }
   if (newcomers.length > 4 + picture.bubbles.length * 0.1) return null;
   if (newcomers.length) {
-    const high = Math.sqrt(((map.right - map.left) * (map.bottom - map.top) * 2.6) / aspect);
+    const { wide: across, high: down } = fit(map, 400 * aspect, 400, words);
+    const high = Math.sqrt((across * down * 2.6) / aspect);
     const ground = new Ground(high * aspect, high, 60_000);
     const most = Math.max(...newcomers.map(({ r }) => r));
-    const tied = new Set([...picture.groups.flatMap(({ wallets }) => wallets), ...picture.knots.map(({ id }) => id)]);
-    for (const [id, spot] of spots) ground.add(tied.has(id) ? { ...spot, r: spot.r + map.shore } : spot, most + GAP * map.pixel);
-    for (const { x, y } of map.tags.values()) ground.add({ x, y, r: TAG * map.pixel }, most);
+    for (const [id, spot] of spots) ground.add(map.tied.has(id) ? { ...spot, r: spot.r + map.shore } : spot, most + GAP * map.pixel);
+    for (const tag of map.tags.values()) {
+      const { x, y } = besides(tag, (words ? SAYS : NUMBER) * map.pixel, HIGH * map.pixel);
+      for (const i of words ? [-1, 0, 1] : [0]) ground.add({ x: x + i * (SAYS - HIGH) * map.pixel, y, r: HIGH * map.pixel }, most);
+    }
     for (const spot of newcomers.sort((a, b) => b.r - a.r)) {
       [spot.x, spot.y] = ground.find([spot], GAP * map.pixel, 0);
       spots.set(names.get(spot)!, spot);
       ground.add(spot, most + GAP * map.pixel);
     }
   }
-  return bounded({ ...map, spots }, picture.groups);
+  return { ...map, spots };
 }
 
 /** The whole map for a window of `width` by `height` pixels. */
@@ -270,11 +329,11 @@ export function lay(picture: Drawn, width: number, height: number, words = true)
   let [aspect, best, large] = [Math.min(Math.max(width / Math.max(height, 1), 0.45), 3.6), null as Map2D | null, 0];
   for (let turn = 0; turn < 4; turn++) {
     const map = place(picture, aspect, pixel, small, words);
-    const zoom = fitZoom(map, width, height);
+    const { zoom, wide, high } = fit(map, width, height, words);
     const off = zoom * pixel - 1;
     // The first try is only good if its guess was. Later ones are off by less and less.
     if (!best || (zoom > large && Math.abs(off) < 0.2)) [best, large] = [map, zoom];
-    const fills = (width - EDGE * 2) / (height - EDGE * 2) / ((map.right - map.left) / (map.bottom - map.top));
+    const fills = width / Math.max(height, 1) / (wide / high);
     if (Math.abs(off) < 0.07 && Math.abs(fills - 1) < 0.12) break;
     pixel = 1 / zoom;
     aspect = Math.min(Math.max(aspect * fills ** 0.8, 0.3), 6);

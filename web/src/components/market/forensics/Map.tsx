@@ -2,8 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Picture } from "@/lib/forensics/judge";
-import { fitZoom, type Map2D } from "@/lib/forensics/lay";
-import { type Aim, type Camera, type Scene, seen, under } from "@/lib/forensics/paint";
+import { type Camera, fit } from "@/lib/forensics/lay";
+import { type Aim, type Scene, seen, under } from "@/lib/forensics/paint";
 import { Says } from "./Says";
 import { useCanvas, useFlight, useMap, useSize } from "./use-map";
 
@@ -26,15 +26,6 @@ type Props = {
 const same = (a: Aim, b: Aim) => a === b || (a !== null && b !== null && ("id" in a ? "id" in b && a.id === b.id : "link" in b && a.link === b.link));
 const NOWHERE: Camera = { x: 0, y: 0, zoom: 0 };
 
-/** What of the map these take up, with the ground around them. */
-function around(map: Map2D, ids: Iterable<string>, tags: Iterable<string>): Pick<Map2D, "left" | "right" | "top" | "bottom"> | null {
-  let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
-  const holds = ({ x, y }: { x: number; y: number }, r: number) => ((left = Math.min(left, x - r)), (right = Math.max(right, x + r)), (top = Math.min(top, y - r)), (bottom = Math.max(bottom, y + r)));
-  for (const id of ids) if (map.spots.has(id)) holds(map.spots.get(id)!, map.spots.get(id)!.r + map.shore);
-  for (const id of tags) if (map.tags.has(id)) holds(map.tags.get(id)!, map.pixel * 10);
-  return left < right ? { left, top, right, bottom } : null;
-}
-
 export function BubbleMap({ picture, symbol, group, pinned, onPin, tied, shares, onRow }: Props) {
   const [box, { width, height }] = useSize<HTMLDivElement>();
   const map = useMap(picture, width, height, true);
@@ -45,9 +36,10 @@ export function BubbleMap({ picture, symbol, group, pinned, onPin, tied, shares,
   const [fitted, whole] = useMemo((): [Camera, number] => {
     if (!map || !width || !height) return [NOWHERE, 1];
     const looked = picture.groups.filter(({ id }) => (group ? id === group : tied));
-    const part = (looked.length && around(map, looked.flatMap(({ wallets }) => wallets), looked.map(({ id }) => id))) || map;
-    const all = fitZoom(map, width, height);
-    return [{ x: (part.left + part.right) / 2, y: (part.top + part.bottom) / 2, zoom: Math.min(fitZoom(part, width, height), group ? all * 2.6 : all * CLOSEST) }, all];
+    const all = fit(map, width, height, true);
+    if (!looked.length) return [all, all.zoom];
+    const part = fit(map, width, height, true, { ids: looked.flatMap(({ wallets }) => wallets), groups: looked.map(({ id }) => id) });
+    return [{ ...part, zoom: Math.min(part.zoom, group ? all.zoom * 2.6 : all.zoom * CLOSEST) }, all.zoom];
   }, [map, picture, group, tied, width, height]);
   const camera = useFlight(moved ?? fitted, moved !== null);
 

@@ -2,6 +2,7 @@
 
 import { useRef } from "react";
 import { part } from "@/lib/forensics/words";
+import { hasLeft } from "@/lib/left-curve";
 import type { Market } from "@/lib/market";
 import { age } from "@/lib/money";
 import { mix } from "@/lib/pixels";
@@ -15,9 +16,10 @@ export function CurveTube({ mint, market, place }: { mint: string; market: Marke
   const now = useNow();
   const curveShare = market?.curve == null ? null : Math.min(Math.max(market.curve / 100, 0), 1);
   const bonded = market?.bonded ?? null;
+  const left = hasLeft(market, place);
   const took = bonded && market?.made ? age((bonded - market.made) / 1000) : null;
-  const tubeShare = bonded ? 1 : (curveShare ?? 0);
-  const tubeBare = bonded === null && curveShare === null;
+  const tubeShare = curveShare ?? 0;
+  const tubeBare = curveShare === null;
   const curveVenue = resolveVenueMeta(place?.dex, market?.launchpad, market?.bonded);
   return (
     <div>
@@ -32,8 +34,8 @@ export function CurveTube({ mint, market, place }: { mint: string; market: Marke
               className="shrink-0"
             />
           )}
-          <span className={`truncate ${bonded ? "font-medium text-[#e8be59]" : ""}`}>
-            {bonded
+          <span className={`truncate ${left ? "font-medium text-[#e8be59]" : ""}`}>
+            {left
               ? "Left the curve"
               : market?.launchpad
                 ? `Curve on ${market.launchpad}`
@@ -46,6 +48,8 @@ export function CurveTube({ mint, market, place }: { mint: string; market: Marke
               {age((now - bonded) / 1000)} ago
               {took && <span className="font-normal text-white/65"> after {took}</span>}
             </>
+          ) : left ? (
+            <span className="font-normal text-white/65">{place?.dex}</span>
           ) : curveShare !== null ? (
             `${part(curveShare * 100)} full`
           ) : market && !market.launchpad ? (
@@ -55,7 +59,7 @@ export function CurveTube({ mint, market, place }: { mint: string; market: Marke
           )}
         </span>
       </div>
-      {bonded ? (
+      {left ? (
         <div
           aria-hidden
           className="relative mt-1 h-[10px] overflow-hidden border border-[#d4a843]/45 bg-[#1b1507] p-[2px]"

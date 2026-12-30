@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import type { Picture } from "@/lib/forensics/judge";
-import { fitZoom } from "@/lib/forensics/lay";
+import { fit } from "@/lib/forensics/lay";
 import { type Aim, type Scene, under } from "@/lib/forensics/paint";
 import { useCanvas, useMap, useSize } from "./use-map";
 
@@ -11,7 +11,7 @@ export function SmallMap({ picture, onOpen }: { picture: Picture; onOpen: (walle
   const [box, { width, height }] = useSize<HTMLButtonElement>();
   const map = useMap(picture, width, height, false);
   const [over, setOver] = useState<Aim>(null);
-  const camera = useMemo(() => (map && width && height ? { x: (map.left + map.right) / 2, y: (map.top + map.bottom) / 2, zoom: fitZoom(map, width, height) } : { x: 0, y: 0, zoom: 0 }), [map, width, height]);
+  const camera = useMemo(() => (map && width && height ? fit(map, width, height, false) : { x: 0, y: 0, zoom: 0 }), [map, width, height]);
   const scene: Scene | null = map && { picture, map, camera, width, height, font: "", aim: over, group: null, tied: false, shares: null, words: false };
   const canvas = useCanvas(scene);
   const hit = (event: React.MouseEvent) => {

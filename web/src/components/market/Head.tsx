@@ -51,6 +51,10 @@ import type { Place } from "./pool";
 const ICON_BTN =
   "grid size-6 shrink-0 place-items-center rounded-[6px] text-white/55 transition-colors hover:bg-[#2b070c] hover:text-white focus-visible:-outline-offset-2";
 
+/** The columns of the figures on a wide head. The field of the fees is only there if somebody knows them. */
+const WITH_FEES = "@[1040px]:grid-cols-[minmax(108px,1.2fr)_minmax(84px,1fr)_minmax(74px,0.9fr)_minmax(66px,0.82fr)_minmax(82px,0.95fr)_minmax(106px,1.2fr)_minmax(70px,0.85fr)] @[1220px]:grid-cols-[minmax(112px,1.2fr)_minmax(86px,1fr)_minmax(76px,0.9fr)_minmax(68px,0.82fr)_minmax(84px,0.95fr)_minmax(112px,1.2fr)_minmax(72px,0.85fr)_minmax(76px,0.88fr)]";
+const WITHOUT_FEES = "@[1040px]:grid-cols-[minmax(108px,1.2fr)_minmax(84px,1fr)_minmax(74px,0.9fr)_minmax(66px,0.82fr)_minmax(106px,1.2fr)_minmax(70px,0.85fr)_minmax(82px,0.95fr)]";
+
 function formatTax(pct: number): string {
   if (pct < 0.01) return "<0.01%";
   return `${Number(pct.toFixed(2))}%`;
@@ -327,7 +331,7 @@ export function Head({
         </div>
 
         {/* Right terminal KPI strip */}
-        <dl className="grid grid-cols-2 gap-px border-t border-white/10 bg-white/10 tabular-nums @[540px]:grid-cols-4 @[820px]:grid-cols-[minmax(0,1.25fr)_repeat(6,minmax(0,1fr))] @[1040px]:flex-1 @[1040px]:grid-cols-[minmax(108px,1.2fr)_minmax(84px,1fr)_minmax(74px,0.9fr)_minmax(66px,0.82fr)_minmax(82px,0.95fr)_minmax(106px,1.2fr)_minmax(70px,0.85fr)] @[1040px]:border-t-0 @[1040px]:border-l @[1040px]:border-white/10 @[1220px]:grid-cols-[minmax(112px,1.2fr)_minmax(86px,1fr)_minmax(76px,0.9fr)_minmax(68px,0.82fr)_minmax(84px,0.95fr)_minmax(112px,1.2fr)_minmax(72px,0.85fr)_minmax(76px,0.88fr)]">
+        <dl className={`grid grid-cols-2 gap-px border-t border-white/10 bg-white/10 tabular-nums @[540px]:grid-cols-4 @[820px]:grid-cols-[minmax(0,1.25fr)_repeat(6,minmax(0,1fr))] @[1040px]:flex-1 @[1040px]:border-t-0 @[1040px]:border-l @[1040px]:border-white/10 ${feesValue ? WITH_FEES : WITHOUT_FEES}`}>
           <div className="col-span-2 flex flex-col justify-center bg-[#101012] px-2.5 py-1.5 @[820px]:col-span-1 xl:px-3">
             <dt className="flex h-[14px] items-center whitespace-nowrap text-[12px] font-medium leading-none text-white/50">
               Market cap
@@ -353,19 +357,14 @@ export function Head({
             <Quiet>{amount(market?.supply)}</Quiet>
           </Kpi>
 
-          <Kpi
-            label="Global fees"
-            title={feesValue ? `${feesValue} SOL paid in total fees` : undefined}
-          >
-            {feesValue ? (
+          {feesValue && (
+            <Kpi label="Global fees" title={`Its traders have paid ${feesValue} SOL in fees and tips`}>
               <span className="inline-flex items-center gap-1">
                 <SolMark size={12} className="shrink-0" />
                 <span>{feesValue}</span>
               </span>
-            ) : (
-              <Quiet>-</Quiet>
-            )}
-          </Kpi>
+            </Kpi>
+          )}
 
           <div
             title={
@@ -373,7 +372,7 @@ export function Head({
                 ? `ATH ${dollars(bestAth)} (${nearAth ? "within 2% of ATH" : `${percent(athDrawdownPct)} from ATH`})`
                 : undefined
             }
-            className="relative order-last col-span-2 flex flex-col justify-center bg-[#101012] px-2.5 pt-1.5 pb-3 @[540px]:order-none @[540px]:col-span-1 @[540px]:py-1.5 xl:px-3"
+            className={`relative order-last flex flex-col justify-center bg-[#101012] px-2.5 pt-1.5 pb-3 @[540px]:order-none @[540px]:col-span-1 @[540px]:py-1.5 xl:px-3 ${feesValue ? "col-span-2" : ""}`}
           >
             <dt className="flex h-[14px] items-center gap-1 whitespace-nowrap text-[12px] font-medium leading-none text-white/50">
               <CrownSimple size={11} weight="fill" aria-hidden className="shrink-0 text-[#d4a843]" />
@@ -410,7 +409,7 @@ export function Head({
             <Change of={change24h} />
           </Kpi>
 
-          <div className="flex bg-[#101012] @[540px]:hidden @[1220px]:flex">
+          <div className={`flex bg-[#101012] ${feesValue ? "@[540px]:hidden @[1220px]:flex" : ""}`}>
             <button
               type="button"
               onClick={onOpenClusters}

@@ -278,7 +278,7 @@ test("Item 6: ZERO Jupiter, GeckoTerminal, Helius, or pump.fun CDN URLs across o
     "src/lib/tokens.ts",
     "src/lib/more.ts",
     "src/lib/rpc.ts",
-    "src/lib/forensics-server.ts",
+    "src/lib/forensics/server.ts",
     "src/lib/market.ts",
     "src/lib/holders.ts",
     "src/lib/traders.ts",

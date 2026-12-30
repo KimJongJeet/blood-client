@@ -10,7 +10,7 @@ const DAY = 86_400;
 const MOST = 80;
 /** So many slots after the first one somebody still counts as early: a minute. */
 const EARLY_SLOTS = 150;
-const KIND = { tx: "bundle", bundle: "bundle", coins: "transfer", money: "transfer", funder: "funder" } as const satisfies Record<Tie, string>;
+const KIND = { tx: "bundle", bundle: "bundle", side: "sync", coins: "transfer", money: "transfer", funder: "funder" } as const satisfies Record<Tie, string>;
 
 /** Its first SOL came less than a day before it bought, or before the launch if nobody knows when it bought. Null if nobody knows who paid. */
 export function isNew({ funder, first }: Bubble, launch: Picture["launch"]): boolean | null {

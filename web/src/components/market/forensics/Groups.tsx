@@ -1,12 +1,12 @@
 "use client";
 
 import { ArrowUpRight, CaretDown } from "@phosphor-icons/react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { elsewhere } from "@/lib/block";
 import { short } from "@/lib/format";
 import type { Group, Picture } from "@/lib/forensics/judge";
 import type { Aim } from "@/lib/forensics/paint";
-import { isGone, linkSays, nameOf, part, soldSays, sums, wallets, when, why } from "@/lib/forensics/words";
+import { didSays, how, isGone, linkSays, nameOf, part, sums, wallets, when } from "@/lib/forensics/words";
 import { Tag } from "./Says";
 
 // The groups in words, the largest first: what they bought, what is left of it, what it brought them, who they are, and the
@@ -14,12 +14,25 @@ import { Tag } from "./Says";
 
 type Shared = { picture: Picture; symbol: string; pinned: Aim; onPin: (aim: Aim) => void };
 
+/** So many are shown before somebody asks for the rest. */
+const FIRST = 12;
+
 export function Groups({ open, onOpen, ...shared }: Shared & { open: string | null; onOpen: (group: string | null) => void }) {
+  const { groups } = shared.picture;
+  const [all, setAll] = useState(false);
+  const cut = !all && groups.length > FIRST + 1 && !groups.slice(FIRST).some(({ id }) => id === open);
   return (
     <ul className="divide-y divide-white/10">
-      {shared.picture.groups.map((group) => (
+      {(cut ? groups.slice(0, FIRST) : groups).map((group) => (
         <Row key={group.id} group={group} open={open === group.id} onOpen={() => onOpen(open === group.id ? null : group.id)} {...shared} />
       ))}
+      {cut && (
+        <li>
+          <button type="button" onClick={() => setAll(true)} className="w-full px-3 py-2.5 text-left text-[13px] font-semibold text-white/65 transition-colors hover:bg-white/[0.05] hover:text-white">
+            {groups.length - FIRST} smaller groups
+          </button>
+        </li>
+      )}
     </ul>
   );
 }
@@ -29,23 +42,16 @@ function Row({ group, open, onOpen, ...shared }: Shared & { group: Group; open: 
   useEffect(() => {
     if (open) here.current?.scrollIntoView({ block: "nearest" });
   }, [open]);
-  const bought = group.bought || group.took;
   return (
     <li ref={here} className={open ? "bg-white/[0.03]" : ""}>
-      <button type="button" onClick={onOpen} aria-expanded={open} className="flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-white/[0.05]">
+      <button type="button" onClick={onOpen} aria-expanded={open} className="grid w-full grid-cols-[auto_1fr_auto_auto] gap-x-2.5 px-3 py-2 text-left transition-colors hover:bg-white/[0.05]">
         <Tag group={group} className="mt-px" />
-        <span className="min-w-0 flex-1">
-          <span className="block text-[14px] font-semibold leading-5 text-white">
-            {wallets(group.wallets.length)}
-            {group.maker && <span className="text-accent"> with the creator</span>}
-          </span>
-          <span className="block text-pretty text-[13px] leading-[18px] text-white/65">{why(group)}</span>
+        <span className="min-w-0 truncate text-[14px] font-semibold leading-5 text-white">
+          {group.maker ? <><span className="text-accent">Creator</span> and {wallets(group.wallets.length - 1)}</> : wallets(group.wallets.length)}
         </span>
-        <span className="shrink-0 text-right tabular-nums">
-          <span className="block text-[14px] font-semibold leading-5 text-white">{isGone(group.held) ? "sold all" : `holds ${part(group.held)}`}</span>
-          {bought > 0 && <span className="block text-[13px] leading-[18px] text-white/65">bought {part(bought)}</span>}
-        </span>
-        <CaretDown size={12} weight="bold" className={`mt-1 shrink-0 text-white/45 transition-transform ${open ? "rotate-180" : ""}`} />
+        <span className="text-right text-[14px] font-semibold leading-5 tabular-nums text-white">{isGone(group.held) ? "sold all" : `holds ${part(group.held)}`}</span>
+        <CaretDown size={12} weight="bold" className={`mt-1 text-white/45 transition-transform ${open ? "rotate-180" : ""}`} />
+        <span className="col-span-3 col-start-2 text-pretty text-[13px] leading-[18px] tabular-nums text-white/65">{how(group)}</span>
       </button>
       {open && <Inside group={group} {...shared} />}
     </li>
@@ -57,16 +63,17 @@ function Inside({ group, picture, symbol, pinned, onPin }: Shared & { group: Gro
   const gain = paid !== null && group.got !== null && !group.part ? group.got - paid : null;
   return (
     <div className="px-3 pb-3 text-[13px] leading-[18px]">
-      <dl className="grid grid-cols-3 gap-2 border-y border-white/10 py-2">
-        <Figure name="Paid" value={sums(paid, symbol)} />
-        <Figure name="Sold for" value={group.got === null ? "-" : `${sums(group.got, symbol)}${group.part && group.got ? "+" : ""}`} />
-        <Figure name={gain !== null && gain < 0 ? "Loss" : "Gain"} value={gain === null ? "-" : sums(Math.abs(gain), symbol)} ink={gain === null ? "" : gain >= 0 ? "text-up" : "text-down"} />
-      </dl>
-      <ul className="mt-1">
+      {(paid !== null || group.got !== null) && (
+        <dl className="mb-1 grid grid-cols-3 gap-2 border-y border-white/10 py-2">
+          <Figure name="Paid" value={sums(paid, symbol)} />
+          <Figure name="Sold for" value={group.got === null ? "-" : `${sums(group.got, symbol)}${group.part && group.got ? "+" : ""}`} />
+          <Figure name={gain !== null && gain < 0 ? "Loss" : "Gain"} value={gain === null ? "-" : sums(Math.abs(gain), symbol)} ink={gain === null ? "" : gain >= 0 ? "text-up" : "text-down"} />
+        </dl>
+      )}
+      <ul>
         {group.wallets.slice(0, 40).map((wallet) => {
           const one = picture.bubbles.find(({ address }) => address === wallet);
           const hot = pinned !== null && "id" in pinned && pinned.id === wallet;
-          const sold = soldSays(wallet, picture, symbol);
           return (
             <li key={wallet}>
               <button type="button" onClick={() => onPin(hot ? null : { id: wallet })} aria-pressed={hot} className={`-mx-1.5 grid w-[calc(100%+12px)] grid-cols-[1fr_auto] gap-x-2 rounded-[7px] px-1.5 py-1 text-left transition-colors ${hot ? "bg-white/10" : "hover:bg-white/[0.06]"}`}>
@@ -75,10 +82,7 @@ function Inside({ group, picture, symbol, pinned, onPin }: Shared & { group: Gro
                   {one?.maker && <span className="ml-2 font-sans font-semibold text-accent">Creator</span>}
                 </span>
                 <span className="text-right font-semibold tabular-nums text-white">{one?.held == null ? "-" : isGone(one.held) ? "sold all" : `holds ${part(one.held)}`}</span>
-                <span className="col-span-2 text-pretty text-white/60">
-                  {one?.bought ? `Bought ${part(one.bought)} for ${sums(one.paid, symbol)}` : "Bought nothing itself"}
-                  {sold && `, ${sold}`}.
-                </span>
+                <span className="col-span-2 text-pretty text-white/60">{didSays(wallet, picture, symbol)}</span>
               </button>
             </li>
           );
@@ -92,7 +96,7 @@ function Inside({ group, picture, symbol, pinned, onPin }: Shared & { group: Gro
             <span key={address}>
               {i > 0 && ", "}
               <a href={elsewhere("address", address)} target="_blank" rel="noreferrer" className={`text-white underline decoration-white/30 underline-offset-2 hover:decoration-white ${name ? "" : "font-mono"}`}>{nameOf(address)}</a>
-              {group.payers.length > 1 && ` (${n})`}
+              {group.payers.length > 1 && n > 1 && ` (${n} of them)`}
             </span>
           ))}
           .

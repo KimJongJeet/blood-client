@@ -1,10 +1,10 @@
 import "server-only";
-import { readHolders } from "../holders-server";
+import { askHeld, readHeldBy } from "../holders-server";
 import { list, number, record } from "../market-read";
-import { readMarket, readState } from "../node";
+import { readMarket } from "../node";
 import { readBooks } from "./books";
-import { readHoldings, readOldHoldings } from "./holdings";
-import { type Holding, judge, MOST, type Picture } from "./judge";
+import { holdingOf } from "./holdings";
+import { judge, type Picture } from "./judge";
 import { booksOfToday } from "./today";
 
 // The picture of who belongs together, out of our own engine's books and our own state server's accounts.
@@ -14,6 +14,8 @@ const FRESH_MS = 8_000;
 /** While the engine is away the last one stands in for this long. */
 const STANDS_MS = 600_000;
 const KEPT = 200;
+/** The state server takes so many names at once. */
+const ASKED = 100;
 
 const kept = new Map<string, { at: number; picture: Picture | null; asking: Promise<Picture | null | undefined> | null }>();
 
@@ -23,11 +25,6 @@ function parse(text: string | null | undefined): unknown {
   } catch {
     return null;
   }
-}
-
-async function holdingsOf(mint: string): Promise<Holding[] | null> {
-  const all = readHoldings(parse(await readState(`/state/holders/${mint}?limit=${MOST + 40}`, 5)));
-  return all ?? readOldHoldings(parse(await readHolders(mint, 5)));
 }
 
 /** The books out of the older pages, until the engine has the new one. */
@@ -46,10 +43,18 @@ async function olderBooks(mint: string) {
 }
 
 async function draw(mint: string): Promise<Picture | null | undefined> {
-  const [page, holdings] = await Promise.all([readMarket(`/market/bundles/${mint}`, 5), holdingsOf(mint).catch(() => null)]);
+  const [page, held] = await Promise.all([readMarket(`/market/bundles/${mint}`, 5), readHeldBy(mint).catch(() => null)]);
   const books = readBooks(parse(page)) ?? (await olderBooks(mint));
   if (!books) return books;
-  return judge(books, holdings ?? books.traders.flatMap(({ wallet, held }) => (held ? [{ address: wallet, coins: held, place: null }] : [])).sort((a, b) => b.coins - a.coins));
+  if (!held) return judge(books, books.traders.flatMap(({ wallet, held }) => (held ? [{ address: wallet, coins: held, place: null }] : [])).sort((a, b) => b.coins - a.coins));
+  const holdings = held.owners.map(holdingOf);
+  const picture = judge(books, holdings, held.exact);
+  // Whoever belongs to a group and is not among the largest is asked for by name.
+  const missing = picture.bubbles.flatMap(({ address, held }) => (held === null ? [address] : [])).slice(0, ASKED);
+  const more = missing.length ? await askHeld(mint, `owners=${missing.join()}`).catch(() => null) : null;
+  if (!more) return picture;
+  const their = new Map(more.owners.map((one) => [one.address, one.coins]));
+  return judge(books, [...holdings, ...missing.map((address) => ({ address, coins: their.get(address) ?? 0, place: null }))]);
 }
 
 /** Null if nobody knows the coin, undefined if nobody answers. */

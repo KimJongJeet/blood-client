@@ -605,36 +605,23 @@ test("Zero Legacy Direct-RPC Regression Guard: migrated routes never call legacy
   );
 });
 
-test("Forensics server guard: strictly uses Blood SVM nodeData and /market/explorer/address fundingChain with zero Helius fallback", () => {
-  const forensicsSource = readFileSync(resolve(WEB_ROOT, "src/lib/forensics-server.ts"), "utf8");
-  const code = stripCommentsPreserveStrings(forensicsSource);
+test("Forensics server guard: the bubble map asks our own engine and state server, and nobody else", () => {
+  // Who holds the coin is read in one place for the map and for the table.
+  const asks = {
+    "src/lib/forensics/server.ts": ["/market/bundles/${mint}", "/market/forensics/${mint}", "/market/trades/${mint}"],
+    "src/lib/holders-server.ts": ["/state/holders/${mint}"],
+  };
+  for (const [file, pages] of Object.entries(asks)) {
+    const source = readFileSync(resolve(WEB_ROOT, file), "utf8");
+    const code = stripCommentsPreserveStrings(source);
+    for (const page of pages) assert.ok(code.includes(page), `${file} must ask for ${page}`);
+    assert.doesNotMatch(code, /https?:|\bfetch\s*\(/, `${file} must go through lib/node.ts`);
+    assert.doesNotMatch(code, /helius/i, `${file} must NOT know Helius`);
 
-  assert.ok(
-    code.includes("/market/forensics/${mint}"),
-    "forensics-server.ts must query Blood SVM /market/forensics/<mint>",
-  );
-  assert.ok(
-    code.includes("/market/explorer/address/${wallet}"),
-    "forensics-server.ts must check Blood SVM /market/explorer/address/<wallet> fundingChain",
-  );
-  assert.ok(
-    code.includes("parseSvmAddress"),
-    "forensics-server.ts must parse Blood SVM explorer fundingChain via parseSvmAddress",
-  );
-  assert.equal(
-    code.includes("helius-rpc.com"),
-    false,
-    "forensics-server.ts must NOT contain any Helius RPC fallback",
-  );
-  assert.equal(
-    code.includes("HELIUS_API_KEY"),
-    false,
-    "forensics-server.ts must NOT read HELIUS_API_KEY",
-  );
-
-  // Verify no direct legacy rpc(...) calls exist in forensics-server.ts either
-  const directCalls = findDirectRpcCalls(forensicsSource).filter((m) =>
-    FORBIDDEN_DIRECT_RPC_METHODS.has(m),
-  );
-  assert.deepEqual(directCalls, []);
+    // Verify no direct legacy rpc(...) calls exist there either
+    const directCalls = findDirectRpcCalls(source).filter((m) =>
+      FORBIDDEN_DIRECT_RPC_METHODS.has(m),
+    );
+    assert.deepEqual(directCalls, []);
+  }
 });

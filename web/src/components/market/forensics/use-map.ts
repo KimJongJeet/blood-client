@@ -2,8 +2,8 @@
 
 import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Picture } from "@/lib/forensics/judge";
-import { keep, lay, type Map2D, type Spot } from "@/lib/forensics/lay";
-import { type Camera, paint, type Scene } from "@/lib/forensics/paint";
+import { type Camera, keep, lay, type Map2D, type Spot } from "@/lib/forensics/lay";
+import { paint, type Scene } from "@/lib/forensics/paint";
 
 /** The size of an element in pixels of the screen, 0 until it is known. */
 export function useSize<T extends HTMLElement>(): [RefObject<T | null>, { width: number; height: number }] {
@@ -31,7 +31,7 @@ export function useMap(picture: Picture, width: number, height: number, words: b
   const map = useMemo(() => {
     if (!wide || !high) return null;
     const shape = `${picture.mint} ${wide} ${high} ${words}`;
-    const map = (before.current?.shape === shape && keep(before.current.map, picture, wide / high)) || lay(picture, wide, high, words);
+    const map = (before.current?.shape === shape && keep(before.current.map, picture, wide / high, words)) || lay(picture, wide, high, words);
     before.current = { map, shape };
     return map;
   }, [picture, wide, high, words]);
@@ -75,7 +75,7 @@ function useGlide(map: Map2D | null): Map2D | null {
         const had = from.spots.get(id);
         spots.set(id, had && t < 1 ? { x: between(had.x, to.x), y: between(had.y, to.y), r: between(had.r, to.r) } : t < 1 ? { ...to, r: to.r * t } : to);
       }
-      last.current = t < 1 ? { ...map, spots, left: between(from.left, map.left), right: between(from.right, map.right), top: between(from.top, map.top), bottom: between(from.bottom, map.bottom) } : map;
+      last.current = t < 1 ? { ...map, spots } : map;
       setShown(last.current);
     });
   }, [map]);

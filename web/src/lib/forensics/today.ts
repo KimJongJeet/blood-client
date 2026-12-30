@@ -30,7 +30,7 @@ export function booksOfToday(mint: string, forensics: unknown, trades: readonly 
     // The page gives seconds, and four slots go by in most of them.
     const slot = born === null || launched === null ? 0 : born + Math.round((at - launched) * 2.5);
     return [{
-      id: signature, kind: "tx", slot, at, txs: 1, signatures: [signature], payers: [], tip: null, maker: maker !== null && wallets.has(maker), of: wallets.size,
+      id: signature, kind: "tx", slot, at, txs: 1, signatures: [signature], payers: [], tip: null, tips: 0, maker: maker !== null && wallets.has(maker), of: wallets.size,
       coins: buys.reduce((sum, { coins }) => sum + coins, 0), paid: buys.reduce((sum, { money }) => sum + money, 0),
       buys: buys.map(({ wallet, coins, money }) => ({ wallet, coins, paid: money, by: 0 })),
     }];
@@ -78,5 +78,6 @@ export function booksOfToday(mint: string, forensics: unknown, trades: readonly 
     collected: [],
     moves: rows.map(({ wallet, at, buy, coins, money }): Move => ({ who: place.get(wallet)!, at, coins: buy ? coins : -coins, money })),
     movesSince: known ? launched : null,
+    movesUntil: all ? null : (rows[rows.length - 1]?.at ?? null),
   };
 }

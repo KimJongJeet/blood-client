@@ -3,9 +3,12 @@ import { whoIs } from "./known.ts";
 
 // Which wallets belong together, and how sure that is. Wallets that bought in one transaction, or in one bundle, did it
 // together: that is a proof. Coins that one sent the other, money that ends up in one place, a purse that paid for both: that
-// links them. An exchange, a bridge or a bot that has started thousands of wallets links nobody, and neither does a slot.
+// links them, and so do purchases side by side in the block. An exchange, a bridge or a bot that has started thousands of
+// wallets links nobody, and neither does a slot.
 
-export type Tie = "tx" | "bundle" | "coins" | "money" | "funder";
+export type Tie = "tx" | "bundle" | "side" | "coins" | "money" | "funder";
+/** The first two are proofs, the others are hints, the strongest one first. */
+export const TIES_BY_WEIGHT: readonly Tie[] = ["bundle", "tx", "coins", "side", "money", "funder"];
 
 /** Somebody who holds the coin, or held it. Shares are percent of the supply. */
 export type Bubble = {
@@ -34,8 +37,8 @@ export type Bubble = {
 };
 /** What is no person: a pool or a curve, a lock, an exchange. */
 export type Place = { address: string; kind: "pool" | "lock" | "burn" | "exchange" | "program"; name: string; share: number };
-/** What wallets have in common, if it is none of the bubbles: a transaction, a bundle, a purse. */
-export type Knot = { id: string; group: string; tie: Tie; address: string | null; signature: string | null; name: string | null };
+/** What wallets have in common, if it is none of the bubbles: a transaction, a bundle, a purse. `tip` is the one that a whole bundle paid. */
+export type Knot = { id: string; group: string; tie: Tie; address: string | null; signature: string | null; tip: { to: string | null; sol: number } | null };
 /** `from` and `to` are addresses, or the id of a knot. */
 export type Link = { from: string; to: string; tie: Tie; coins: number | null; sol: number | null; at: number | null; signature: string | null };
 export type Proof = { signature: string; tie: Tie; at: number | null; wallets: string[]; coins: number; paid: number };
@@ -53,6 +56,8 @@ export type Group = {
   /** All that they ever bought. */
   bought: number | null;
   tookFor: number;
+  /** The most that one of them gave the others, or got from them, without a sale, and how many others that were. */
+  sent: { share: number; others: number; gave: boolean };
   held: number;
   paid: number | null;
   got: number | null;
@@ -87,7 +92,9 @@ export type Picture = {
   links: Link[];
   /** What the bubble at `who` bought (above zero) or sold, in percent of the supply, and for how much. The oldest first. */
   moves: [who: number, at: number, share: number, money: number | null][];
+  /** They are complete from when to when: null at the end is now. */
   movesSince: number | null;
+  movesUntil: number | null;
 };
 
 /** Who has started more wallets than this is no private purse any more. */
@@ -127,8 +134,8 @@ const sure = <T,>(list: readonly T[], of: (one: T) => number | null | undefined)
 /** A purse that may link wallets: a person's, with few children, as far as anybody knows. */
 const isPurse = (one: { hub: boolean; children: number | null }, address: string) => !one.hub && one.children !== null && one.children <= FEW && !whoIs(address);
 
-/** The picture out of the engine's books and the holders' accounts. */
-export function judge(books: Books, holdings: readonly Holding[]): Picture {
+/** The picture out of the engine's books and the holders' accounts. `exact`: whoever is not among these has nothing. */
+export function judge(books: Books, holdings: readonly Holding[], exact = false): Picture {
   const { supply } = books;
   const percent = (coins: number) => (coins / supply) * 100;
   const places = new Map(holdings.filter(({ place }) => place).map((one) => [one.address, one]));
@@ -146,13 +153,16 @@ export function judge(books: Books, holdings: readonly Holding[]): Picture {
   };
 
   // Bought together: every transaction is a knot with its buyers around it, and a bundle holds its transactions.
-  const together: Bought[] = books.groups.filter(({ kind, of }) => kind !== "slot" && of > 1);
+  const together: Bought[] = books.groups.filter(({ kind, of }) => (kind === "tx" || kind === "bundle") && of > 1);
   const done = new Set<string>();
   for (const group of together.sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "bundle" ? -1 : 1))) {
     const buyers = new Map<number, typeof group.buys>();
     for (const buy of group.buys) if (isPerson(buy.wallet)) buyers.set(buy.by, [...(buyers.get(buy.by) ?? []), buy]);
     const bundle = group.kind === "bundle" ? `bundle:${group.id}` : null;
-    if (bundle) knots.set(bundle, { id: bundle, tie: "bundle", address: null, signature: group.tip?.signature ?? group.signatures[0] ?? null, name: null });
+    if (bundle) {
+      const tip = group.tip && group.tips === 1 ? { to: group.tip.to, sol: group.tip.lamports / 1e9 } : null;
+      knots.set(bundle, { id: bundle, tie: "bundle", address: null, signature: group.tip?.signature ?? group.signatures[0] ?? null, tip });
+    }
     for (const [by, buys] of buyers) {
       const signature = group.signatures[by] ?? null;
       const key = signature ?? `${group.id}:${by}`;
@@ -161,12 +171,24 @@ export function judge(books: Books, holdings: readonly Holding[]): Picture {
       done.add(key);
       for (const { wallet } of buys) members.add(wallet);
       if (buys.length > 1) {
-        knots.set(knot, { id: knot, tie: "tx", address: null, signature, name: null });
+        knots.set(knot, { id: knot, tie: "tx", address: null, signature, tip: null });
         for (const buy of buys) tie({ from: buy.wallet, to: knot, tie: "tx", coins: percent(buy.coins), sol: buy.paid, at: group.at, signature });
         if (bundle) tie({ from: knot, to: bundle, tie: "bundle", coins: null, sol: null, at: group.at, signature });
       } else if (bundle) {
         tie({ from: buys[0].wallet, to: bundle, tie: "bundle", coins: percent(buys[0].coins), sol: buys[0].paid, at: group.at, signature });
       }
+    }
+  }
+
+  // Side by side in the block, but nobody saw what holds them together. Users of the same bot can look like that, too.
+  for (const { id, kind, at, buys, signatures } of books.groups) {
+    const them = kind === "side" ? buys.filter(({ wallet }) => isPerson(wallet)) : [];
+    if (new Set(them.map(({ wallet }) => wallet)).size < 2) continue;
+    const knot = `side:${id}`;
+    knots.set(knot, { id: knot, tie: "side", address: null, signature: signatures[0] ?? null, tip: null });
+    for (const { wallet, coins, paid, by } of them) {
+      members.add(wallet);
+      tie({ from: wallet, to: knot, tie: "side", coins: percent(coins), sol: paid, at, signature: signatures[by] ?? null });
     }
   }
 
@@ -181,7 +203,7 @@ export function judge(books: Books, holdings: readonly Holding[]): Picture {
   for (const one of books.collected) {
     const from = one.from.filter(({ wallet }) => isPerson(wallet));
     if (from.length < 2 || !isPurse(one, one.to) || !isPerson(one.to)) continue;
-    knots.set(one.to, { id: one.to, tie: "money", address: one.to, signature: null, name: null });
+    knots.set(one.to, { id: one.to, tie: "money", address: one.to, signature: null, tip: null });
     for (const { wallet, sol, at, signature } of from) {
       members.add(wallet);
       tie({ from: wallet, to: one.to, tie: "money", coins: null, sol, at, signature });
@@ -202,14 +224,14 @@ export function judge(books: Books, holdings: readonly Holding[]): Picture {
   const drawn = new Set<string>();
   for (const [purse, wallets] of [...paidFor].sort(([, a], [, b]) => a.size - b.size)) {
     if (wallets.size < 2) continue;
-    if (!holds.has(purse) && !members.has(purse)) knots.set(purse, knots.get(purse) ?? { id: purse, tie: "funder", address: purse, signature: null, name: null });
+    if (!holds.has(purse) && !members.has(purse)) knots.set(purse, knots.get(purse) ?? { id: purse, tie: "funder", address: purse, signature: null, tip: null });
     for (const wallet of wallets) {
       members.add(wallet);
       for (let at = payer.get(wallet), step = 0; at && step < 3; at = payer.get(at.funder), step++) {
         const key = `${at.funder}>${at.wallet}`;
         if (!drawn.has(key)) {
           drawn.add(key);
-          if (!holds.has(at.wallet) && !members.has(at.wallet)) knots.set(at.wallet, knots.get(at.wallet) ?? { id: at.wallet, tie: "funder", address: at.wallet, signature: null, name: null });
+          if (!holds.has(at.wallet) && !members.has(at.wallet)) knots.set(at.wallet, knots.get(at.wallet) ?? { id: at.wallet, tie: "funder", address: at.wallet, signature: null, tip: null });
           tie({ from: at.funder, to: at.wallet, tie: "funder", coins: null, sol: at.sol, at: at.at, signature: at.signature });
         }
         if (at.funder === purse) break;
@@ -218,7 +240,7 @@ export function judge(books: Books, holdings: readonly Holding[]): Picture {
   }
 
   // Everybody on the picture: the largest holders, and whoever is in a group, even if it has sold everything.
-  const seats = holdings.filter(({ place }) => !place).slice(0, MOST).map(({ address }) => address);
+  const seats = holdings.filter(({ coins, place }) => !place && coins > 0).slice(0, MOST).map(({ address }) => address);
   const present = new Set([...seats, ...[...members].filter((one) => !knots.has(one))]);
   const rooms = new Map<string, string[]>();
   for (const one of present) {
@@ -243,7 +265,7 @@ export function judge(books: Books, holdings: readonly Holding[]): Picture {
     return came > 0 && Math.abs(came - (one?.sold ?? 0) - (one?.gave ?? given.get(address) ?? 0) - coins) < came * 0.01;
   };
   const heldBy = (address: string): number | null => {
-    const coins = holds.get(address) ?? traders.get(address)?.held ?? (leaves(address, 0) ? 0 : null);
+    const coins = holds.get(address) ?? traders.get(address)?.held ?? (exact || leaves(address, 0) ? 0 : null);
     return coins === null ? null : percent(coins);
   };
   const isWhole = (address: string) => traders.get(address)?.part === false || leaves(address, ((heldBy(address) ?? -1) / 100) * supply);
@@ -277,12 +299,13 @@ export function judge(books: Books, holdings: readonly Holding[]): Picture {
       name: "",
       colour: "",
       proven: buys.length > 0,
-      ties: (["bundle", "tx", "coins", "money", "funder"] as const).filter((kind) => mine.some((link) => link.tie === kind)),
-      wallets: wallets.sort((a, b) => (took.get(b) ?? 0) - (took.get(a) ?? 0) || (heldBy(b) ?? 0) - (heldBy(a) ?? 0) || (a < b ? -1 : 1)),
+      ties: TIES_BY_WEIGHT.filter((kind) => mine.some((link) => link.tie === kind)),
+      wallets: wallets.sort((a, b) => (took.get(b) ?? 0) - (took.get(a) ?? 0) || (heldBy(b) ?? 0) - (heldBy(a) ?? 0) || peakOf(b) - peakOf(a) || (a < b ? -1 : 1)),
       maker: books.maker !== null && inside.has(books.maker),
       took: sum(wallets, (one) => took.get(one)),
       bought: sure(them, (one) => (one?.bought == null ? null : percent(one.bought))),
       tookFor: sum(mine, ({ tie: kind, sol }) => (kind === "tx" || kind === "bundle" ? sol : 0)),
+      sent: mostSent(mine.filter(({ tie: kind }) => kind === "coins")),
       held: sum(wallets, heldBy),
       paid: sure(them, (one) => one?.paid),
       got: sure(them, (one) => one?.got),
@@ -358,7 +381,22 @@ export function judge(books: Books, holdings: readonly Holding[]): Picture {
       return place === undefined ? [] : [[place, at, percent(coins), money]];
     }),
     movesSince: books.movesSince,
+    movesUntil: books.movesUntil,
   };
+}
+
+/** Of all who gave coins away or got some, the one with the most. */
+function mostSent(links: readonly Link[]): Group["sent"] {
+  let most: Group["sent"] = { share: 0, others: 0, gave: true };
+  for (const [mine, theirs, gave] of [["from", "to", true], ["to", "from", false]] as const) {
+    const each = new Map<string, { share: number; others: Set<string> }>();
+    for (const link of links) {
+      const one = each.get(link[mine]) ?? { share: 0, others: new Set() };
+      each.set(link[mine], { share: one.share + (link.coins ?? 0), others: one.others.add(link[theirs]) });
+    }
+    for (const { share, others } of each.values()) if (share > most.share) most = { share, others: others.size, gave };
+  }
+  return most;
 }
 
 /** The most coins that each of them had at once, out of what it bought, sold, got and gave away. */

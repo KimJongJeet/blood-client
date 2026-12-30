@@ -7,7 +7,8 @@ import type { Group, Picture } from "@/lib/forensics/judge";
 import { whoIs } from "@/lib/forensics/known";
 import { newOnes } from "@/lib/forensics/report";
 import { usePicture } from "@/lib/forensics/use";
-import { isGone, part, rest, wallets, why } from "@/lib/forensics/words";
+import { how, isGone, line, part, rest, wallets } from "@/lib/forensics/words";
+import { hasLeft } from "@/lib/left-curve";
 import type { Market } from "@/lib/market";
 import { percent } from "@/lib/money";
 import type { SafetyReport, SafetyRisk } from "@/lib/more";
@@ -16,6 +17,7 @@ import { CurveTube } from "./CurveTube";
 import { Tag } from "./forensics/Says";
 import { SmallMap } from "./forensics/SmallMap";
 import { Waiting } from "./forensics/Waiting";
+import { Net } from "./Net";
 import type { Place } from "./pool";
 
 /** What the figures and the map above say already. */
@@ -60,7 +62,7 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
   const { picture, asked } = usePicture(mint);
   const score = safety?.score ?? null;
   const tax = safety?.transferFeePct || null;
-  const curve = (market?.launchpad != null && market.bonded === null && market.curve !== null) || safety?.lockKind === "curve";
+  const curve = !hasLeft(market, place) && ((market?.launchpad != null && market.curve !== null) || safety?.lockKind === "curve");
   const clean = cleanOf(market, safety, curve);
 
   // First what is bad, then the groups, then the rest, as far as there is room.
@@ -69,16 +71,17 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
     ...risks.filter(({ bad }) => bad).map((risk) => <RiskRow key={risk.name} risk={risk} />),
     ...(picture?.groups ?? []).map((group) => <GroupRow key={group.id} group={group} onOpen={() => onMap(group.wallets[0])} />),
     ...risks.filter(({ bad }) => !bad).map((risk) => <RiskRow key={risk.name} risk={risk} />),
-  ].slice(0, 3);
+  ].slice(0, 8);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <Figures market={market} safety={safety} picture={picture} />
-      <div className="flex overflow-hidden max-xl:h-[190px] xl:min-h-0 xl:flex-1 xl:basis-0">
-        {picture?.bubbles.length ? <SmallMap picture={picture} onOpen={onMap} /> : !asked && <Waiting />}
+      {/* Lower than 110 px the map is a smudge. There the groups have its room, as many whole rows as it holds. */}
+      <div className="flex overflow-hidden max-xl:h-[190px] xl:min-h-0 xl:flex-1 xl:basis-0 [@container_(height<340px)]:hidden">
+        <Net of={mint} instead={null}>{picture?.bubbles.length ? <SmallMap picture={picture} onOpen={onMap} /> : !asked && <Waiting />}</Net>
       </div>
-      <div className="shrink-0 border-t border-white/10 px-3 py-1">
-        <ul className="text-[12.5px] [@container_(height<326px)]:[&>li:nth-child(n+3)]:hidden [@container_(height<304px)]:[&>li:nth-child(n+2)]:hidden">
+      <div className="flex shrink-0 flex-col border-t border-white/10 px-3 py-1 [@container_(height<340px)]:min-h-0 [@container_(height<340px)]:flex-1">
+        <ul className="text-[12.5px] max-xl:[&>li:nth-child(n+4)]:hidden [@container_(height<340px)]:flex [@container_(height<340px)]:min-h-0 [@container_(height<340px)]:flex-1 [@container_(height<340px)]:flex-col [@container_(height<340px)]:flex-wrap [@container_(height<340px)]:content-start [@container_(height<340px)]:overflow-hidden [@container_(height>=340px)]:[&>li:nth-child(n+4)]:hidden [@container_(340px<=height<388px)]:[&>li:nth-child(n+3)]:hidden [@container_(340px<=height<364px)]:[&>li:nth-child(n+2)]:hidden [&>li]:w-full [&>li]:shrink-0">
           {rows}
           {!rows.length && picture?.watched && !picture.verdict && (
             <li className="flex min-h-[22px] items-center gap-2 text-white/85">
@@ -88,7 +91,7 @@ function Intel({ mint, market, place, safety, onMap }: Omit<Props, "symbol">) {
           )}
         </ul>
         {(clean.length > 0 || tax !== null) && (
-          <p className="truncate pt-1 text-[12px] leading-tight text-white/65 [@container_(height<282px)]:hidden">
+          <p className="shrink-0 truncate pt-1 text-[12px] leading-tight text-white/65 [@container_(height<262px)]:hidden [@container_(340px<=height<406px)]:hidden">
             {clean.join(" · ")}
             {tax !== null && (
               <>
@@ -127,10 +130,10 @@ const RiskRow = ({ risk: { name, says, bad } }: { risk: SafetyRisk }) => (
 /** One group with the number that it has on the map. */
 const GroupRow = ({ group, onOpen }: { group: Group; onOpen: () => void }) => (
   <li>
-    <button type="button" onClick={onOpen} title={`${wallets(group.wallets.length)} ${why(group)}`} className="-mx-1.5 flex min-h-[24px] w-[calc(100%+12px)] items-center gap-2 rounded-[6px] px-1.5 text-left transition-colors hover:bg-white/[0.06]">
+    <button type="button" onClick={onOpen} title={`${wallets(group.wallets.length)} ${how(group)}`} className="-mx-1.5 flex min-h-[24px] w-[calc(100%+12px)] items-center gap-2 rounded-[6px] px-1.5 text-left transition-colors hover:bg-white/[0.06]">
       <Tag group={group} />
       <span className="min-w-0 flex-1 truncate leading-tight text-white/85">
-        {wallets(group.wallets.length)} {group.proven ? `bundled ${part(group.took)}` : why(group)}
+        {line(group)}
       </span>
       <span className="shrink-0 font-semibold tabular-nums text-white">{isGone(group.held) ? "sold all" : `holds ${part(group.held)}`}</span>
     </button>

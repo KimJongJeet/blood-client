@@ -67,6 +67,7 @@ import { Head } from "./Head";
 import { Holders } from "./Holders";
 import { LiveTape } from "./LiveTape";
 import { many } from "./parts";
+import { Net } from "./Net";
 import { usePlace } from "./pool";
 import { Pools } from "./Pools";
 import { PositionsTab } from "./PositionsTab";
@@ -549,17 +550,19 @@ export function CoinPage({ mint }: { mint: string }) {
           {/* Column 1: Candles chart + resizable horizontal split + bottom multi-tab workbench */}
           <div className="max-xl:contents xl:flex xl:min-h-0 xl:min-w-0 xl:flex-col">
             <div className="min-w-0 overflow-hidden max-xl:card max-xl:h-[345px] max-xl:sm:h-[440px] max-xl:[grid-area:chart] xl:h-[var(--pane-chart)] xl:min-h-[210px] xl:shrink-0 xl:rounded-none xl:border-0">
-              <Chart
-                mint={mint}
-                market={market}
-                venue={place?.dex || market?.launchpad || null}
-                sol={sol}
-                safety={safety}
-                myAvgBuy={position.avgBuyPrice}
-                topHoldersAvgBuy={benchmarks.avgBuyPrice}
-                topHoldersAvgSell={benchmarks.avgSellPrice}
-                onAth={setAth}
-              />
+              <Net of={mint}>
+                <Chart
+                  mint={mint}
+                  market={market}
+                  venue={place?.dex || market?.launchpad || null}
+                  sol={sol}
+                  safety={safety}
+                  myAvgBuy={position.avgBuyPrice}
+                  topHoldersAvgBuy={benchmarks.avgBuyPrice}
+                  topHoldersAvgSell={benchmarks.avgSellPrice}
+                  onAth={setAth}
+                />
+              </Net>
             </div>
 
             <div className="max-xl:contents xl:relative xl:flex xl:min-h-[155px] xl:flex-1 xl:flex-col">
@@ -630,19 +633,21 @@ export function CoinPage({ mint }: { mint: string }) {
                 className="hidden xl:flex"
               />
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                <LiveTape
-                  mint={mint}
-                  page={tradesPage}
-                  market={market}
-                  sol={sol}
-                  safety={safety}
-                  myWallet={walletAddress}
-                  who={who}
-                  onWho={setWho}
-                  kind={kind}
-                  onKind={setKind}
-                  onPickWallet={pickWallet}
-                />
+                <Net of={mint}>
+                  <LiveTape
+                    mint={mint}
+                    page={tradesPage}
+                    market={market}
+                    sol={sol}
+                    safety={safety}
+                    myWallet={walletAddress}
+                    who={who}
+                    onWho={setWho}
+                    kind={kind}
+                    onKind={setKind}
+                    onPickWallet={pickWallet}
+                  />
+                </Net>
               </div>
             </div>
           )}
@@ -669,14 +674,16 @@ export function CoinPage({ mint }: { mint: string }) {
 
               <div ref={tradeRef} className="min-w-0 scroll-mt-4 max-xl:[grid-area:trade] xl:shrink-0">
                 {token ? (
-                  <TradeBox
-                    token={token}
-                    market={market}
-                    sol={sol}
-                    position={position}
-                    quickOrder={quickOrder}
-                    onOpenPosition={() => openTab("position")}
-                  />
+                  <Net of={mint}>
+                    <TradeBox
+                      token={token}
+                      market={market}
+                      sol={sol}
+                      position={position}
+                      quickOrder={quickOrder}
+                      onOpenPosition={() => openTab("position")}
+                    />
+                  </Net>
                 ) : (
                   <div className="h-[265px] bg-panel max-xl:card" />
                 )}
@@ -684,14 +691,16 @@ export function CoinPage({ mint }: { mint: string }) {
 
               {/* Never longer than the room that is left: the rail does not scroll. */}
               <div className="min-w-0 max-xl:[grid-area:intel] xl:flex xl:min-h-[130px] xl:flex-1 xl:basis-0 xl:flex-col">
-                <TokenIntelRail
-                  mint={mint}
-                  market={market}
-                  place={place}
-                  safety={safety}
-                  symbol={symbol}
-                  onMap={(wallet) => (wallet ? openMap(wallet) : openClusters())}
-                />
+                <Net of={mint}>
+                  <TokenIntelRail
+                    mint={mint}
+                    market={market}
+                    place={place}
+                    safety={safety}
+                    symbol={symbol}
+                    onMap={(wallet) => (wallet ? openMap(wallet) : openClusters())}
+                  />
+                </Net>
               </div>
             </div>
           </div>
@@ -826,7 +835,7 @@ function Tables({
     <section
       ref={sectionRef}
       aria-label="Trades, positions, holders, and forensics"
-      className="flex min-h-0 min-w-0 scroll-mt-4 flex-col overflow-hidden max-xl:card max-xl:h-[520px] max-xl:[grid-area:tables] xl:flex-1 xl:rounded-none xl:border-0 xl:border-t xl:border-white/10 xl:bg-panel"
+      className={`flex min-h-0 min-w-0 scroll-mt-4 flex-col overflow-hidden max-xl:card max-xl:[grid-area:tables] xl:flex-1 xl:rounded-none xl:border-0 xl:border-t xl:border-white/10 xl:bg-panel ${tab === "clusters" ? "md:max-xl:h-[600px]" : "max-xl:h-[520px]"}`}
     >
       <div className="flex shrink-0 flex-col gap-y-1.5 border-b border-white/10 px-2 py-1.5 xl:h-[38px] xl:flex-row xl:flex-nowrap xl:items-center xl:justify-between xl:gap-x-1.5 xl:py-0">
         <div className="relative min-w-0 flex-1 xl:h-full">
@@ -838,7 +847,7 @@ function Tables({
               <button
                 key={id}
                 type="button"
-                onClick={() => onTab(id)}
+                onClick={(event) => (onTab(id), event.currentTarget.scrollIntoView({ block: "nearest", inline: "center" }))}
                 aria-pressed={active}
                 className={`relative inline-flex h-[28px] shrink-0 items-center whitespace-nowrap rounded-[6px] px-1.5 text-[12px] font-semibold transition-colors 2xl:px-2 xl:h-full xl:rounded-none ${
                   id === "trades" && showTape ? "xl:hidden" : ""
@@ -950,56 +959,58 @@ function Tables({
         </div>
       </div>
 
-      {tab === "trades" && (
-        <Trades
-          mint={mint}
-          page={tradesPage}
-          market={market}
-          kind={kind}
-          who={who}
-          onWho={onWho}
-        />
-      )}
+      <Net of={`${mint} ${tab}`}>
+        {tab === "trades" && (
+          <Trades
+            mint={mint}
+            page={tradesPage}
+            market={market}
+            kind={kind}
+            who={who}
+            onWho={onWho}
+          />
+        )}
 
-      {tab === "position" && (
-        <PositionsTab
-          mint={mint}
-          market={market}
-          symbol={symbol}
-          connected={connected}
-          walletAddress={walletAddress}
-          position={position}
-          myTrades={myTrades}
-          onConnect={openWalletDialog}
-          onQuickSell={onQuickSell}
-        />
-      )}
+        {tab === "position" && (
+          <PositionsTab
+            mint={mint}
+            market={market}
+            symbol={symbol}
+            connected={connected}
+            walletAddress={walletAddress}
+            position={position}
+            myTrades={myTrades}
+            onConnect={openWalletDialog}
+            onQuickSell={onQuickSell}
+          />
+        )}
 
-      {tab === "holders" && (
-        <Holders mint={mint} market={market} onPick={onPickWallet} onMap={onMap} seek={seek?.on === "holders" ? seek : null} />
-      )}
+        {tab === "holders" && (
+          <Holders mint={mint} market={market} onPick={onPickWallet} onMap={onMap} seek={seek?.on === "holders" ? seek : null} />
+        )}
 
-      {tab === "traders" && (
-        <Traders mint={mint} market={market} safety={safety} onPick={onPickWallet} />
-      )}
+        {tab === "traders" && (
+          <Traders mint={mint} market={market} safety={safety} onPick={onPickWallet} />
+        )}
 
-      {tab === "early" && (
-        <EarlyBuyers market={market} safety={safety} onPick={onPickWallet} />
-      )}
+        {tab === "early" && (
+          <EarlyBuyers market={market} safety={safety} onPick={onPickWallet} />
+        )}
 
-      {tab === "clusters" && (
-        <Forensics mint={mint} pair={pair} focus={seek?.on === "clusters" ? seek.wallet : null} onRow={onRow} />
-      )}
+        {tab === "clusters" && (
+          <Forensics mint={mint} pair={pair} focus={seek?.on === "clusters" ? seek.wallet : null} onRow={onRow} />
+        )}
 
-      {tab === "dev" && <DevTokensTab mint={mint} maker={market?.maker ?? null} />}
+        {tab === "dev" && <DevTokensTab mint={mint} maker={market?.maker ?? null} />}
 
-      {tab === "pools" && <Pools all={pools} market={market} />}
+        {tab === "pools" && <Pools all={pools} market={market} />}
 
-      {tab === "blocks" && (
-        <div className="min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]">
-          <Tape mint={mint} />
-        </div>
-      )}
+        {tab === "blocks" && (
+          <div className="min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]">
+            <Tape mint={mint} />
+          </div>
+        )}
+      </Net>
     </section>
   );
 }

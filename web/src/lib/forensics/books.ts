@@ -3,9 +3,9 @@ import { isAddress, list, number, record, whole } from "../market-read.ts";
 // What our engine wrote down about a coin's buyers while it ran the blocks: who bought together, who paid whom, who passed
 // coins on. `/market/bundles/<mint>` is read here, with care. What the engine does not know is null, and it stays null.
 
-/** `tx`: several bought in one transaction. `bundle`: neighbours in the block that land together or not at all, with one tip.
- *  `slot`: only the same slot, which strangers have in common, too. */
-export type Kind = "tx" | "bundle" | "slot";
+/** `tx`: several bought in one transaction. `bundle`: neighbours in the block that land together or not at all, with a tip.
+ *  `slot`: only the same slot, which strangers have in common, too. `side`: they stand side by side in it, on the same blockhash. */
+export type Kind = "tx" | "bundle" | "slot" | "side";
 
 /** `by`: which of the group's signatures it was. */
 export type Buy = { wallet: string; coins: number; paid: number; by: number };
@@ -17,7 +17,9 @@ export type Bought = {
   txs: number;
   signatures: string[];
   payers: string[];
-  tip: { lamports: number; signature: string; payer: string | null } | null;
+  /** What was paid for landing together, and to whom, and how many of the transactions paid it. */
+  tip: { lamports: number; signature: string; payer: string | null; to: string | null } | null;
+  tips: number;
   /** The creator is one of them. */
   maker: boolean;
   /** How many wallets. There may be fewer rows. */
@@ -75,8 +77,9 @@ export type Books = {
   passed: Passed[];
   collected: Collected[];
   moves: Move[];
-  /** From when on the moves are complete. */
+  /** From when on the moves are complete, and until when: null is now. */
   movesSince: number | null;
+  movesUntil: number | null;
 };
 
 const MANY = 1e24;
@@ -87,7 +90,7 @@ const coins = (v: unknown) => number(v, 0, MANY);
 const time = (v: unknown) => whole(v) || null;
 const yes = (v: unknown) => v === 1 || v === true;
 
-const KINDS: readonly string[] = ["tx", "bundle", "slot"] satisfies Kind[];
+const KINDS: readonly string[] = ["tx", "bundle", "slot"];
 
 function readGroup(raw: unknown): Bought[] {
   const one = record(raw);
@@ -104,13 +107,14 @@ function readGroup(raw: unknown): Bought[] {
   const tipped = signature(tip.signature);
   return [{
     id: String(one.id).slice(0, 80),
-    kind: one.kind as Kind,
+    kind: one.kind === "slot" && one.why === "neighbours" ? "side" : (one.kind as Kind),
     slot,
     at,
     txs: whole(one.txs) ?? signatures.length,
     signatures: signatures as string[],
     payers: list(one.payers).filter(isAddress),
-    tip: tipped ? { lamports: whole(tip.lamports) ?? 0, signature: tipped, payer: address(tip.payer) } : null,
+    tip: tipped ? { lamports: whole(tip.lamports) ?? 0, signature: tipped, payer: address(tip.payer), to: typeof tip.to === "string" && tip.to ? tip.to.slice(0, 24) : null } : null,
+    tips: whole(one.tips) ?? 0,
     maker: yes(one.maker),
     of: Math.max(whole(one.of) ?? 0, wallets.size),
     coins: coins(one.coins) ?? buys.reduce((sum, buy) => sum + buy.coins, 0),
@@ -190,5 +194,6 @@ export function readBooks(answer: unknown): Books | null {
       return place !== undefined && when !== null && typeof much === "number" && Math.abs(much) < MANY ? [{ who: place, at: when, coins: much, money: coins(money) }] : [];
     }),
     movesSince: time(page.movesSince),
+    movesUntil: null,
   };
 }

@@ -1,10 +1,9 @@
 import type { Bubble, Group, Link, Picture, Tie } from "./judge.ts";
-import { type Map2D, radius, type Spot } from "./lay.ts";
+import { besides, type Camera, type Map2D, radius, type Spot, type Tag } from "./lay.ts";
 
 // Draws the map: the ground of every group, what ties its wallets, the wallets themselves, and a sign on every group. A ring is
 // the most that a wallet ever had, the disc in it is what it has now.
 
-export type Camera = { x: number; y: number; zoom: number };
 /** What the pointer is on, or what was clicked: a wallet or knot by its id, or a link by its place in the list. */
 export type Aim = { id: string } | { link: number } | null;
 export type Scene = {
@@ -43,9 +42,9 @@ export const shareText = (share: number) => (share >= 9.95 ? `${Number(share.toF
 export const seen = ({ camera, width, height }: Pick<Scene, "camera" | "width" | "height">, { x, y, r }: Spot): Spot => ({ x: (x - camera.x) * camera.zoom + width / 2, y: (y - camera.y) * camera.zoom + height / 2, r: r * camera.zoom });
 
 /** Only what really went from one to the other gets a head. */
-const HEADS: Record<Tie, boolean> = { tx: false, bundle: false, coins: true, money: true, funder: true };
+const HEADS: Record<Tie, boolean> = { tx: false, bundle: false, side: false, coins: true, money: true, funder: true };
 /** A hint is a broken line, a fact a whole one. */
-const DASH: Record<Tie, number[]> = { tx: [], bundle: [], coins: [], money: [], funder: [3, 4] };
+const DASH: Record<Tie, number[]> = { tx: [], bundle: [], side: [3, 4], coins: [], money: [], funder: [3, 4] };
 
 export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
   const { picture, map, camera, width, height, aim, group: looked, tied, shares, font, words } = scene;
@@ -87,13 +86,16 @@ export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
     }
   }
 
+  // Two arrows between the same two run side by side.
+  const ways = new Set(picture.links.flatMap(({ from, to, tie }) => (HEADS[tie] ? [`${from}>${to}`] : [])));
   for (const link of picture.links) {
     const [a, b] = [at(link.from), at(link.to)];
     const group = groupOf.get(link.from) ?? null;
     if (!a || !b) continue;
     const hot = aimedLink === link || (aimed !== null && (link.from === aimed || link.to === aimed));
     const ink = inks.get(group ?? "") ?? "#a9a9b2";
-    drawLink(ctx, a, b, link, away(group) ? blend(PANEL, ink, 0.25) : hot ? WHITE : ink, hot ? 2.25 : 1.5, small);
+    const beside = HEADS[link.tie] && ways.has(`${link.to}>${link.from}`) ? 4.5 * small : 0;
+    drawLink(ctx, a, b, link, away(group) ? blend(PANEL, ink, 0.25) : hot ? WHITE : ink, hot ? 2.25 : 1.5, small, beside);
   }
 
   ctx.textAlign = "center";
@@ -114,19 +116,23 @@ export function paint(ctx: CanvasRenderingContext2D, scene: Scene) {
   for (const group of picture.groups) {
     const tag = map.tags.get(group.id);
     if (!tag) continue;
-    const { x, y } = seen(scene, { ...tag, r: 0 });
+    const at = { ...tag, ...seen(scene, { ...tag, r: 0 }) };
     const held = shares ? group.wallets.reduce((sum, wallet) => sum + (shares.get(wallet) ?? 0), 0) : group.held;
-    drawTag(ctx, x, y, group.name.replace(/^\D+/, ""), words ? (held < 0.005 ? (shares && !group.wallets.some((one) => (shares.get(one) ?? 0) > 0) ? "0%" : "sold") : shareText(held)) : "", away(group.id) ? blend(PANEL, group.colour, 0.35) : group.colour, font);
+    drawTag(ctx, at, group.name.replace(/^\D+/, ""), words ? (held < 0.005 ? (shares && !group.wallets.some((one) => (shares.get(one) ?? 0) > 0) ? "0%" : "sold") : shareText(held)) : "", away(group.id) ? blend(PANEL, group.colour, 0.35) : group.colour, font);
   }
 }
 
-function drawLink(ctx: CanvasRenderingContext2D, a: Spot, b: Spot, link: Link, ink: string, wide: number, small: number) {
+/** `beside`: so far to the right of the straight way. */
+function drawLink(ctx: CanvasRenderingContext2D, a: Spot, b: Spot, link: Link, ink: string, wide: number, small: number, beside: number) {
   const [dx, dy] = [b.x - a.x, b.y - a.y];
   const d = Math.hypot(dx, dy);
   if (d <= a.r + b.r) return;
   const [ux, uy] = [dx / d, dy / d];
   const head = HEADS[link.tie] ? 6 * small : 0;
-  const [fx, fy, tx, ty] = [a.x + ux * (a.r + 1), a.y + uy * (a.r + 1), b.x - ux * (b.r + 2), b.y - uy * (b.r + 2)];
+  const [sx, sy] = [-uy * beside, ux * beside];
+  // Beside the middle a circle ends a little earlier.
+  const edge = (r: number) => Math.sqrt(Math.max(r * r - beside * beside, 0));
+  const [fx, fy, tx, ty] = [a.x + sx + ux * (edge(a.r) + 1), a.y + sy + uy * (edge(a.r) + 1), b.x + sx - ux * (edge(b.r) + 2), b.y + sy - uy * (edge(b.r) + 2)];
   ctx.strokeStyle = ctx.fillStyle = ink;
   ctx.lineWidth = wide;
   ctx.lineCap = "butt";
@@ -148,7 +154,7 @@ function drawLink(ctx: CanvasRenderingContext2D, a: Spot, b: Spot, link: Link, i
 type Drawn = { spot: Spot; own: number; held: number | null; colour: string | null; hot: boolean; faint: boolean; maker: boolean; font: string | null };
 
 function drawBubble(ctx: CanvasRenderingContext2D, { spot: { x, y, r }, own, held, colour, hot, faint, maker, font }: Drawn) {
-  const inner = held === null || held <= 0 ? 0 : colour ? Math.min(Math.max(own, 1.5), r) : Math.max(own, 2.2);
+  const inner = held === null || held <= 0 ? 0 : Math.min(Math.max(own, colour ? 1.5 : 2.2), r);
   const edge = colour ?? "#5a5a62";
   if (colour && r > inner + 0.8) {
     // What it had once.
@@ -173,7 +179,7 @@ function drawBubble(ctx: CanvasRenderingContext2D, { spot: { x, y, r }, own, hel
     disc(ctx, x, y, Math.max(r, inner) + 1.5);
     ctx.stroke();
   }
-  if (maker) drawStar(ctx, x + Math.max(r, inner, 6) * 0.72, y - Math.max(r, inner, 6) * 0.72, faint ? "#55555c" : WHITE);
+  if (maker) drawStar(ctx, x + Math.max(r, inner, 6) * 0.72, y + Math.max(r, inner, 6) * 0.72, faint ? "#55555c" : WHITE);
   if (!font || faint || !held || held <= 0) return;
   const text = shareText(held);
   const size = Math.min(Math.max(inner * 0.42, LETTERS), 22);
@@ -207,7 +213,7 @@ export function drawStar(ctx: CanvasRenderingContext2D, x: number, y: number, in
   ctx.fill();
 }
 
-/** A transaction is a small square, a bundle is a larger one with four in it, and a purse is a diamond. */
+/** A transaction is a small square, a bundle is a larger one with four in it, two bars stand side by side, and a purse is a diamond. */
 function drawKnot(ctx: CanvasRenderingContext2D, { x, y }: Spot, tie: Tie, ink: string, hot: boolean, small: number) {
   const s = (n: number) => n * small;
   ctx.fillStyle = INK;
@@ -216,6 +222,7 @@ function drawKnot(ctx: CanvasRenderingContext2D, { x, y }: Spot, tie: Tie, ink: 
   ctx.beginPath();
   if (tie === "tx") ctx.rect(x - s(5), y - s(5), s(10), s(10));
   else if (tie === "bundle") ctx.rect(x - s(8), y - s(8), s(16), s(16));
+  else if (tie === "side") ctx.rect(x - s(6.5), y - s(6.5), s(13), s(13));
   else {
     ctx.moveTo(x, y - s(9));
     ctx.lineTo(x + s(9), y);
@@ -227,14 +234,16 @@ function drawKnot(ctx: CanvasRenderingContext2D, { x, y }: Spot, tie: Tie, ink: 
   ctx.stroke();
   ctx.fillStyle = hot ? WHITE : ink;
   if (tie === "bundle") for (const [i, j] of [[-5, -5], [1, -5], [-5, 1], [1, 1]]) ctx.fillRect(x + s(i), y + s(j), s(4), s(4));
+  else if (tie === "side") for (const i of [-4, 1]) ctx.fillRect(x + s(i), y - s(4), s(3), s(8));
   else ctx.fillRect(x - s(2), y - s(2), s(4), s(4));
 }
 
 /** The number on its colour, and beside it what they have. */
-function drawTag(ctx: CanvasRenderingContext2D, x: number, y: number, number: string, says: string, colour: string, font: string) {
+function drawTag(ctx: CanvasRenderingContext2D, at: Tag, number: string, says: string, colour: string, font: string) {
   const high = 18;
   ctx.font = `700 ${LETTERS}px ${font}`;
   const [one, two] = [Math.max(high, ctx.measureText(number).width + 10), says ? ctx.measureText(says).width + 11 : 0];
+  const { x, y } = besides(at, (one + two) / 2, high / 2);
   const [left, top] = [Math.round(x - (one + two) / 2), Math.round(y - high / 2)];
   ctx.fillStyle = colour;
   ctx.fillRect(left, top, one + two, high);
