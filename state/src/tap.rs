@@ -6,6 +6,7 @@ use crate::events::{
 };
 use crate::jito::is_jito_tip_account;
 use crate::proof::{FecSetProof, StoredBlockProof};
+use crate::schedule::ScheduleManager;
 use crate::solana::{
     parse_transaction_with_lookup, try_compute_fast_path_with_lookup, ParsedTx, MAX_COMPUTE_UNITS,
 };
@@ -1536,6 +1537,7 @@ pub async fn run_tap_loop(
     snapshot_active: Arc<AtomicBool>,
     hub: Arc<SubscriptionHub>,
     zk: Arc<ZkWatcher>,
+    schedule: Arc<ScheduleManager>,
 ) {
     let base = node_url.trim_end_matches('/');
     let tap_early = std::env::var("STATE_TAP_EARLY")
@@ -1588,7 +1590,8 @@ pub async fn run_tap_loop(
         accounts_url: accounts_url.clone(),
         send_key: send_key.clone(),
     });
-    match replay::Replay::new(Arc::clone(&db), base, send_key.clone(), missed_tx) {
+    let leader_of = Box::new(move |slot| schedule.leader_for_slot(slot).map(|(leader, _)| leader));
+    match replay::Replay::new(Arc::clone(&db), base, send_key.clone(), missed_tx, leader_of) {
         Ok(replay) => drop(tokio::spawn(replay.run())),
         Err(e) => warn!("missed blocks will not be fetched: {e}"),
     }

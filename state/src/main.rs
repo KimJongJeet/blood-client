@@ -378,6 +378,7 @@ async fn async_main() -> Result<()> {
         Arc::clone(&snapshot_active),
         Arc::clone(&hub),
         Arc::clone(&zk),
+        Arc::clone(&schedule),
     ));
 
     // Optional read-only BSPEC v1 speculative state reader (STRICT INVARIANT: zero StateDb access!).

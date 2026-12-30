@@ -2,16 +2,19 @@
 //! the shared memory ring went around before they were read. Each of these leaves a hole in the recorded chain,
 //! and the node keeps the blocks of the last minutes: `GET /tap?from=<slot>&to=<slot>`.
 //!
-//! Older ones come from files. `node/blood.sh dig` builds a program that asks other validators for them and writes
-//! down what the tap would have said. Files `*.btap` in the folder `missed` beside the database are read as soon as
-//! nobody writes to them any more, and then end in `.taken`. One that cannot be opened keeps its name.
+//! What the node does not have either, because it was away itself, comes from files. The file `wanted` in the folder
+//! `missed` beside the database names these blocks. A program beside the node (`node/blood.sh dig`) reads it, asks
+//! other validators for them and writes down what the tap would have said. Files `*.btap` in that folder are read as
+//! soon as nobody writes to them any more, and then end in `.taken`. One that cannot be opened keeps its name.
 
 use super::{try_decode_btap_v2_frame, write_aside, BtapBlock, BtapFrame};
 use crate::db::{Hole, StateDb};
+use crate::types::encode_pubkey;
 use anyhow::{ensure, Context, Result};
 use bytes::BytesMut;
 use futures_util::StreamExt;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,11 +32,17 @@ const REACH_SLOTS: u64 = 6_000;
 /// So often the node is asked for the same blocks, each time after twice the pause. It may get one late itself.
 const MOST_TRIES: u32 = 6;
 
+/// A hole of more slots, which is more than an hour, is not given to others by itself.
+const MOST_WANTED: u64 = 20_000;
+
 /// If the node sends nothing for so long, the connection is given up.
 const SILENCE: Duration = Duration::from_secs(10);
 
 /// A file counts as complete when nobody has written to it for so many looks.
 const QUIET_LOOKS: u32 = 10;
+
+/// Says who makes the block of a slot.
+pub(super) type LeaderOf = Box<dyn Fn(u64) -> Option<[u8; 32]> + Send + Sync>;
 
 pub(super) struct Replay {
     db: Arc<StateDb>,
@@ -41,6 +50,7 @@ pub(super) struct Replay {
     url: String,
     send_key: String,
     committer: Sender<BtapBlock>,
+    leader_of: LeaderOf,
     client: reqwest::Client,
     look_every: Duration,
     /// How often the node was asked for the last block of a hole, and when it may be asked again.
@@ -49,6 +59,8 @@ pub(super) struct Replay {
     kept_from: u64,
     /// Files with which something is wrong. It is said once and not at every look.
     refused: HashSet<PathBuf>,
+    /// What was last written to the file `wanted`.
+    wanted: Option<String>,
 }
 
 impl Replay {
@@ -58,6 +70,7 @@ impl Replay {
         node_url: &str,
         send_key: String,
         committer: Sender<BtapBlock>,
+        leader_of: LeaderOf,
     ) -> Result<Self> {
         Ok(Self {
             files: db.folder().with_file_name("missed"),
@@ -65,11 +78,13 @@ impl Replay {
             url: format!("{}/tap", node_url.trim_end_matches('/')),
             send_key,
             committer,
+            leader_of,
             client: reqwest::Client::builder().connect_timeout(SILENCE).build()?,
             look_every: LOOK_EVERY,
             asked: BTreeMap::new(),
             kept_from: 0,
             refused: HashSet::new(),
+            wanted: None,
         })
     }
 
@@ -88,6 +103,9 @@ impl Replay {
         }
         // The node forgets its blocks, the files can wait.
         self.ask_the_node().await;
+        if let Err(err) = self.ask_others().await {
+            warn!(error = format!("{err:#}"), "cannot write down which blocks are wanted");
+        }
         self.read_a_file().await;
     }
 
@@ -127,6 +145,37 @@ impl Replay {
             }
             self.asked.insert(hole.to, (tries, Instant::now() + self.look_every * 2u32.pow(tries)));
         }
+    }
+
+    /// Writes down the holes that the node cannot fill: the blocks at both ends of each, and the leaders between them.
+    async fn ask_others(&mut self) -> Result<()> {
+        let mut wanted = String::new();
+        for hole in self.db.holes(0) {
+            let may_come = self.asked.get(&hole.to).is_some_and(|(tries, _)| *tries < MOST_TRIES);
+            if may_come || hole.to - hole.from >= MOST_WANTED {
+                continue;
+            }
+            let ends = (self.db.chain_block(hole.from - 1)?, self.db.chain_block_above(hole.to)?);
+            let (Some(before), Some(after)) = ends else { continue };
+            // Every leader makes four blocks in a row.
+            let turns = hole.from / 4..=after.slot / 4;
+            let leaders = turns.map(|turn| Some((turn * 4, (self.leader_of)(turn * 4)?)));
+            let Some(leaders) = leaders.collect::<Option<Vec<_>>>() else { continue };
+            let [last, next] = [&before, &after].map(|block| encode_pubkey(&block.blockhash));
+            writeln!(wanted, "gap {} {last} {} {next}", before.slot, after.slot)?;
+            for (slot, leader) in leaders {
+                writeln!(wanted, "leader {slot} {}", encode_pubkey(&leader))?;
+            }
+        }
+        if self.wanted.as_ref() != Some(&wanted) {
+            let path = self.files.join("wanted");
+            let part = path.with_extension("part");
+            tokio::fs::create_dir_all(&self.files).await?;
+            tokio::fs::write(&part, &wanted).await?;
+            tokio::fs::rename(&part, &path).await?;
+            self.wanted = Some(wanted);
+        }
+        Ok(())
     }
 
     /// Takes the blocks of the first file that is complete.
@@ -220,7 +269,7 @@ mod tests {
     use super::super::tests::{build_simple_legacy_tx, committer_deps, encode_btap_frame};
     use super::super::{spawn_ordered_block_committer, try_decode_btap_frame};
     use super::*;
-    use crate::db::SlotState;
+    use crate::db::{result_tests::record, SlotState};
     use crate::events::{GrpcStreamEvent, SubscriptionHub};
     use crate::types::SYSTEM_PROGRAM_ID;
     use axum::body::Body;
@@ -240,6 +289,10 @@ mod tests {
         /// The blocks that it keeps, with their parents. Without any it answers as an older node does.
         kept: Vec<(u64, u64)>,
         asked: Mutex<Vec<(u64, u64)>>,
+    }
+
+    fn leader_of(slot: u64) -> Option<[u8; 32]> {
+        (slot < 2_000).then_some([(slot / 4) as u8; 32])
     }
 
     fn frame(slot: u64, parent: u64) -> Vec<u8> {
@@ -303,7 +356,8 @@ mod tests {
             sleep(Duration::from_millis(5)).await;
         }
 
-        let mut replay = Replay::new(Arc::clone(&db), &url, KEY.to_string(), missed).unwrap();
+        let mut replay =
+            Replay::new(Arc::clone(&db), &url, KEY.to_string(), missed, Box::new(leader_of)).unwrap();
         replay.look_every = Duration::ZERO;
         for _ in 0..rounds {
             replay.round().await;
@@ -318,8 +372,7 @@ mod tests {
         server.abort();
         if !file.is_empty() {
             // It is read once.
-            let left: Vec<_> = std::fs::read_dir(&files).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-            assert_eq!(left, ["1002-1010.taken"]);
+            assert!(files.join("1002-1010.taken").exists() && !files.join("1002-1010.btap").exists());
         }
 
         // Subscribers have heard of the live blocks only.
@@ -373,7 +426,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(&dir.path().join("db"), 8).unwrap());
         let (committer, mut blocks) = tokio::sync::mpsc::channel(8);
-        let mut replay = Replay::new(db, "", String::new(), committer).unwrap();
+        let mut replay = Replay::new(db, "", String::new(), committer, Box::new(leader_of)).unwrap();
         let (file, content) = (replay.files.join("1003-1003.btap"), dir.path().join("content"));
         std::fs::create_dir(&replay.files).unwrap();
         std::os::unix::fs::symlink(&content, &file).unwrap();
@@ -388,6 +441,42 @@ mod tests {
         replay.read_a_file().await;
         assert_eq!(blocks.try_recv().unwrap().slot, 1_003);
         assert!(!file.is_symlink() && file.with_extension("taken").exists());
+    }
+
+    #[tokio::test]
+    async fn what_the_node_cannot_give_is_written_down_for_others() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(&dir.path().join("db"), 8).unwrap());
+        // Nobody knows the leaders of the last hole.
+        for slot in [1_001, 1_002, 1_010, 1_011, 2_005] {
+            record(&db, slot, 1);
+        }
+        let holes = [Hole { from: 1_003, to: 1_009 }, Hole { from: 1_012, to: 2_004 }];
+        assert_eq!(db.holes(0), holes);
+        let (committer, _blocks) = tokio::sync::mpsc::channel(8);
+        let mut replay = Replay::new(db, "", String::new(), committer, Box::new(leader_of)).unwrap();
+        replay.look_every = Duration::ZERO;
+        for _ in 0..MOST_TRIES {
+            // As long as the node may still have them, nobody else is asked.
+            assert_eq!(replay.wanted.as_deref().unwrap_or_default(), "");
+            replay.round().await;
+        }
+        let key = |byte: u8| encode_pubkey(&[byte; 32]);
+        let wanted = format!(
+            "gap 1002 {} 1010 {}\nleader 1000 {}\nleader 1004 {}\nleader 1008 {}\n",
+            key(1_002u64 as u8),
+            key(1_010u64 as u8),
+            key(250),
+            key(251),
+            key(252),
+        );
+        assert_eq!(std::fs::read_to_string(replay.files.join("wanted")).unwrap(), wanted);
+        // As soon as the blocks are here, nobody has to look for them any more.
+        for slot in 1_003..1_010 {
+            record(&replay.db, slot, 1);
+        }
+        replay.round().await;
+        assert_eq!(std::fs::read_to_string(replay.files.join("wanted")).unwrap(), "");
     }
 
     #[tokio::test]
