@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isPublicIp, metadataFetchCandidates, readMetadataJson, readMetaplexMeta, readToken2022Meta, safeMetadataUrl } from "../src/lib/about-read.ts";
+import { isPublicIp, metadataFetchCandidates, OWN_ABOUT, readMetadataJson, readMetaplexMeta, readToken2022Meta, safeMetadataUrl } from "../src/lib/about-read.ts";
+import { OWN_LOGOS } from "../src/lib/picture.ts";
 
 const CID = "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
 const AR_ID = "aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789_-abcde";
@@ -303,4 +304,11 @@ test("readToken2022Meta and readMetaplexMeta decode valid accounts and reject ma
   overflow[0] = 4;
   new DataView(overflow.buffer).setUint32(65, 0xffffffff, true);
   assert.equal(readMetaplexMeta(overflow), null);
+});
+
+test("our own coin has its logo and its links without anybody being asked", () => {
+  for (const [mint, about] of OWN_ABOUT) {
+    assert.equal(new URL(about.image!).pathname, OWN_LOGOS.get(mint));
+    assert.deepEqual(readMetadataJson({ ...about, website: about.links.site, twitter: about.links.x }), about);
+  }
 });

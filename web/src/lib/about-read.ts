@@ -16,6 +16,17 @@ export type CoinAbout = {
   };
 };
 
+/** What our own coin says about itself. The file that its mint names lies on gateways that do not always answer, and our logo and our links wait for nobody. */
+export const OWN_ABOUT: ReadonlyMap<string, CoinAbout> = new Map([
+  ["SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump", {
+    name: "Blood Client",
+    symbol: "BLOOD",
+    description: null,
+    image: "https://bloodclient.app/tokens/logobloodclient.png",
+    links: { site: "https://bloodclient.app/", x: "https://x.com/bloodclientapp", telegram: null, discord: null },
+  }],
+]);
+
 export type ChainMeta = {
   name: string;
   symbol: string;

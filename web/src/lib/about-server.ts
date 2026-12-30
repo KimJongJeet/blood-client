@@ -1,7 +1,7 @@
 import "server-only";
 import { lookup } from "node:dns/promises";
 import { PublicKey } from "@solana/web3.js";
-import { type ChainMeta, type CoinAbout, isPublicIp, metadataFetchCandidates, readMetadataJson, readMetaplexMeta, readToken2022Meta, safeMetadataUrl } from "./about-read";
+import { type ChainMeta, type CoinAbout, isPublicIp, metadataFetchCandidates, OWN_ABOUT, readMetadataJson, readMetaplexMeta, readToken2022Meta, safeMetadataUrl } from "./about-read";
 import { bloodGetMultipleAccounts } from "./blood-chain";
 import { readMarket } from "./node";
 import { readAboutCoin } from "./ours-read";
@@ -221,6 +221,8 @@ export function resolveAboutMint(
   mintKey?: PublicKey,
   options?: { skipChainRpc?: boolean },
 ): Promise<AboutResult> {
+  const own = OWN_ABOUT.get(mint);
+  if (own) return Promise.resolve({ status: 200, about: own, degraded: false });
   const skipChainRpc = options?.skipChainRpc === true;
   const now = Date.now();
   const fullCached = inflight.get(mint);
