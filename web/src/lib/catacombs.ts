@@ -9,8 +9,8 @@ import { bones, relic, skull } from "./relics";
 import { bats, castle, moon, tree } from "./scenery";
 
 /** What the page says over a chamber. Where that lies is given in parts of the free room of the page, so 0 to 1 is inside of it.
- *  `at` is when the drop comes there, in seconds from now, and less than nothing if it never does. */
-export type Sign = { left: number; top: number; wide: number; high: number; name: string; units: number | null; failed: boolean; at: number };
+ *  `call` is the one it has its name of, `at` when the drop comes there, in seconds from now, and less than nothing if never. */
+export type Sign = { call: number; left: number; top: number; wide: number; high: number; name: string; units: number | null; failed: boolean; at: number };
 
 type Room = { chamber: Chamber; call: Call; x: number; y: number; w: number; h: number; from: number; to: number; level: number; dead: boolean; thing: Field; lamps: number[] };
 
@@ -319,6 +319,7 @@ export class Catacombs implements Show {
     const [wide, high] = [right - left, bottom - top];
     this.signs?.(
       this.rooms.map((one) => ({
+        call: one.chamber.of,
         left: (one.x + 1 - left) / wide,
         top: (one.y + SLAB - top) / high,
         wide: (one.w - 1) / wide,

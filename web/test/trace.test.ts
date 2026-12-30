@@ -18,10 +18,11 @@ registerHooks({
     return { format: "module", source: outputText, shortCircuit: true };
   },
 });
-const { callsFromLogs, callsOf, chambers, deed, own, same, together, traced } = await import("../src/lib/calls.ts");
+const { callsFromLogs, callsOf, chambers, deed, own, reasonOf, same, together, traced } = await import("../src/lib/calls.ts");
 const { Catacombs } = await import("../src/lib/catacombs.ts");
 const { Field } = await import("../src/lib/pixels.ts");
-const { seek } = await import("../src/components/trace/seek.ts");
+const { callAt, parseRun, startsOf, stepsOf } = await import("../src/lib/machine.ts");
+const { look, seek } = await import("../src/components/trace/seek.ts");
 
 const ATA = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
 const TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
@@ -42,7 +43,7 @@ const SALE = [
 ];
 const top = (program: string, type: string | null = null) => ({ program, programName: null, type, accounts: [] });
 const KEPT = { ok: true, err: null, units: 105_099, fee: 5_000, logs: [], instructions: [top(ATA, "createIdempotent"), top(POOL), top(TOKEN, "closeAccount")] } as unknown as ExplorerTxDetailData;
-const RUN = { ok: true, err: null, units_consumed: 105_100, stateMode: "tip_replay", cpi_tree: SALE, logs: ["Program log: Instruction: Sell"] };
+const RUN = { ok: true, err: null, units_consumed: 105_100, total_steps: 60_000, stateMode: "tip_replay", cpi_tree: SALE, logs: ["Program log: Instruction: Sell"] };
 
 test("the calls stand in the order in which they ran, each with its caller, its name and what it did", () => {
   const calls = callsOf(SALE, KEPT.instructions);
@@ -85,17 +86,22 @@ test("a run with the accounts of now only counts if it went as the transaction d
   assert.ok(same({ ok: false, err, units_consumed: 66_225 }, failed));
   assert.ok(!same({ ok: false, err: { InstructionError: [0, { Custom: 7 }] }, units_consumed: 150 }, failed), "it failed elsewhere");
 
-  assert.deepEqual([traced(SIG, RUN, KEPT)?.again, traced(SIG, RUN, KEPT)?.calls.length], [true, 13]);
+  assert.deepEqual([traced(SIG, RUN, KEPT)?.run?.total, traced(SIG, RUN, KEPT)?.calls.length], [60_000, 13]);
   const moved = traced(SIG, { ...RUN, units_consumed: 1_141, ok: false }, KEPT);
-  assert.deepEqual([moved?.again, moved?.ok, moved?.units, moved?.calls.map(({ name, units }) => [name, units])], [false, true, 105_099, [["Associated Token", null], ["PumpSwap", null], ["SPL Token", null]]]);
+  assert.deepEqual([moved?.run, moved?.ok, moved?.units, moved?.calls.map(({ name, units }) => [name, units])], [null, true, 105_099, [["Associated Token", null], ["PumpSwap", null], ["SPL Token", null]]]);
   assert.equal(traced(SIG, RUN, null), null, "without the chain's word nothing is claimed");
-  assert.equal(traced(SIG, { ...RUN, stateMode: "pre_state", units_consumed: 9 }, KEPT)?.again, true, "with the accounts as they were it is the same run");
+  assert.equal(traced(SIG, { ...RUN, stateMode: "pre_state", units_consumed: 9 }, KEPT)?.run?.kept, true, "with the accounts as they were it is the same run");
 });
 
 test("a failed transaction says why, if that is known, and which call it was", () => {
   const known = traced(SIG, null, { ...KEPT, ok: false, units: null, err: '{"InstructionError":[1,{"Custom":6004}]}' });
-  assert.deepEqual([known?.reason, known?.calls.map(({ failed }) => failed)], ["The price moved. Try again or allow more slippage.", [false, true, false]]);
-  assert.equal(traced(SIG, null, { ...KEPT, ok: false, units: null, err: '{"InstructionError":[0,{"Custom":49678}]}' })?.reason, null);
+  assert.deepEqual([known?.reason, known?.calls.map(({ failed }) => failed)], ["The price moved.", [false, true, false]]);
+  // The number of the pools says nothing when another program gives it.
+  const err = { InstructionError: [1, { Custom: 6004 }] };
+  assert.equal(reasonOf(err, [`Program ${TOKEN} failed: custom program error: 0x1774`, `Program ${POOL} failed: custom program error: 0x1774`], [ATA, POOL]), "SPL Token refused it.");
+  assert.equal(reasonOf(err, [`Program ${POOL} failed: custom program error: 0x1774`]), "The price moved.");
+  assert.equal(reasonOf({ InstructionError: [0, { Custom: 1 }] }, ["Program log: Error: insufficient funds", `Program ${TOKEN} failed: custom program error: 0x1`]), "There was not enough in the wallet.");
+  assert.equal(reasonOf({ InstructionError: [0, { Custom: 49_678 }] }), null, "nobody knows");
 });
 
 test("what did the same one after the other stands together, but no failure and no call with calls of its own", () => {
@@ -143,22 +149,74 @@ afterEach(() => {
   globalThis.fetch = fetch;
 });
 
-test("a transaction is looked up with its old accounts, with those of now and in the explorer at once", async () => {
-  const answers = (status: { kept: number; again: number; chain: number }) => {
+const signal = new AbortController().signal;
+
+test("a transaction is looked up with its old accounts, with those of now and in the explorer at once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const answers = async (status: { kept: number; again: number; chain: number }) => {
     globalThis.fetch = (async (url: string, init?: RequestInit) => {
       const [code, body] = init?.method === "POST" ? [status.again, RUN] : String(url).includes("/v1/trace/") ? [status.kept, { ...RUN, stateMode: "pre_state" }] : [status.chain, KEPT];
       if (!code) throw new Error("away");
       return new Response(JSON.stringify(code === 200 ? body : { error: "no" }), { status: code });
     }) as typeof fetch;
-    return seek(SIG, new AbortController().signal);
+    let found: Awaited<ReturnType<typeof seek>> | null = null;
+    void seek(SIG, signal).then((all) => (found = all));
+    // A node without time is asked again after a while.
+    for (let k = 0; k < 60 && !found; k++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(500);
+    }
+    return found!;
   };
   const again = async (status: Parameters<typeof answers>[0]) => {
     const found = await answers(status);
-    return typeof found === "string" ? found : found.again;
+    return typeof found === "string" ? found : [found.run !== null, found.later];
   };
-  assert.equal(await again({ kept: 422, again: 200, chain: 200 }), true);
-  assert.equal(await again({ kept: 200, again: 0, chain: 200 }), true);
-  assert.equal(await again({ kept: 422, again: 503, chain: 200 }), false);
+  assert.deepEqual(await again({ kept: 422, again: 200, chain: 200 }), [true, false]);
+  assert.deepEqual(await again({ kept: 200, again: 0, chain: 200 }), [true, false]);
+  assert.deepEqual(await again({ kept: 422, again: 504, chain: 200 }), [false, true], "nobody ran it, so nothing is said about its accounts");
+  assert.deepEqual(await again({ kept: 422, again: 422, chain: 200 }), [false, false]);
   assert.equal(await again({ kept: 404, again: 404, chain: 404 }), "missing");
   assert.equal(await again({ kept: 0, again: 0, chain: 0 }), "away");
+});
+
+/** One program that calls another one between its own instructions, and Solana's functions in between: what our node says of it. */
+const TREE = [
+  { program: SYSTEM, cu_before: 1_000, children: [] },
+  { program: POOL, cu_before: 850, children: [{ program: TOKEN, cu_before: 700, children: [] }, { program: SYSTEM, cu_before: 640, children: [] }] },
+  { program: TOKEN, cu_before: 485, children: [] },
+];
+const part = (kind: string, program: string, depth: number, insns: number, cu_self = insns) => ({ kind, program, depth, insns, cu_self });
+const PARTS = [part("native", SYSTEM, 0, 0, 150), part("entrypoint", POOL, 0, 30), part("syscall", POOL, 1, 0, 100), part("fn", POOL, 1, 25), part("syscall", POOL, 2, 0, 15), part("entrypoint", TOKEN, 3, 40), part("syscall", POOL, 2, 0, 5), part("native", SYSTEM, 3, 0, 150), part("entrypoint", TOKEN, 0, 12)];
+
+test("the first instruction of every call is known from the units, without what Solana's functions took", () => {
+  // Before the inner one there are 850 - 700 units, of which 100 and 15 are no instructions.
+  assert.deepEqual(startsOf(TREE, PARTS), [null, { n: 0, many: 95, before: 850, program: POOL }, { n: 35, many: 40, before: 700, program: TOKEN }, null, { n: 95, many: 12, before: 485, program: TOKEN }]);
+  assert.deepEqual(startsOf(TREE, PARTS.slice(1)), [null, null, null, null, null], "two lists that differ say nothing");
+  const starts = startsOf(TREE, PARTS);
+  assert.deepEqual([0, 34, 35, 74, 75, 94, 95, 106].map((n) => callAt(starts, n)), [1, 1, 2, 2, 1, 1, 4, 4]);
+  assert.equal(callAt(starts, 107), -1);
+});
+
+const STEP = '{"step":7,"pc":134882,"cu_left":199544,"disasm":"stxdw [r10-120], r1","program":"' + POOL + '","regs":[18446744073709551615,9007199254740993,0],"mem_op":{"addr":8589942664,"op":"write","size":8,"value":18446744073709551615}}';
+
+test("a register keeps all of its 64 bits", () => {
+  const [step] = stepsOf(parseRun(`{"steps":[${STEP}]}`));
+  assert.deepEqual(step, { n: 7, pc: 134_882, code: "stxdw [r10-120], r1", regs: ["0xffffffffffffffff", "0x20000000000001", "0x0"], left: 199_544, program: POOL, memory: { way: "write", at: "0x200001f88", size: 8, value: "0xffffffffffffffff" } });
+  assert.deepEqual(stepsOf(parseRun('{"steps":[{"step":1}]}')), [], "half an instruction is none");
+});
+
+test("more instructions only come out of the same run", async () => {
+  const run = traced(SIG, RUN, KEPT)!;
+  const asked: unknown[] = [];
+  const answer = (units: number, code = 200) => (globalThis.fetch = (async (_: string, init: RequestInit) => {
+    asked.push(JSON.parse(String(init.body)).window);
+    return new Response(`{"units_consumed":${units},"total_steps":60000,"steps":[${STEP}]}`, { status: code });
+  }) as typeof fetch);
+  answer(105_100);
+  assert.equal((await look(run, 7, signal))[0] instanceof Object, true);
+  assert.deepEqual(asked, [{ from: 7, to: 519 }]);
+  assert.equal(await look(run, 8, signal), "changed", "it is another place than the one asked for");
+  answer(105_090);
+  assert.equal(await look(run, 7, signal), "changed");
 });
