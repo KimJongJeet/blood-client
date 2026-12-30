@@ -19,14 +19,16 @@ type Props = { address: string; steps: Step[]; honest: Step[]; seen: number; why
  *  what they held before somebody lied. */
 export function Links({ address, steps, honest, seen, why }: Props) {
   const states = steps.map(({ ok }, i): keyof typeof RINGS => (i >= seen || ok === null ? "dark" : ok ? "lit" : "broken"));
+  const name = address.lastIndexOf("/") + 1;
   return (
     <section className="card p-5 sm:p-8 xl:order-first">
       <h2 className="font-display text-[28px] leading-[1.13]">The proof</h2>
       <ol className="mt-6">
         <Row picture={DROP} high="h-[51px]" side={SIDES[states[0] === "lit" ? "lit" : "dark"]} name="Question">
           {address ? (
-            <a href={address} target="_blank" rel="noreferrer" className={`${MONO} block break-all py-1.5 leading-[1.5] transition-colors hover:text-accent`}>
-              {address} <ArrowUpRight size={17} weight="bold" className="inline" />
+            <a href={address} target="_blank" rel="noreferrer" className={`${MONO} block py-1.5 leading-[1.5] transition-colors [overflow-wrap:anywhere] hover:text-accent`}>
+              {/* What was asked for stands on a line of its own if it fits there. */}
+              {address.slice(0, name)}<wbr />{address.slice(name)} <ArrowUpRight size={17} weight="bold" className="inline" />
             </a>
           ) : <span className="leading-9 text-white/50">…</span>}
         </Row>
