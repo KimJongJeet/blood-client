@@ -20,6 +20,10 @@ use tokio::time::timeout;
 /// So long a transaction waits for its trial. Then it goes out without one.
 const TRIAL_TIME: Duration = Duration::from_secs(1);
 
+/// So far may the engine be behind our newest block. After a start it runs the last minutes first, and what it is sure
+/// of then is old: it does not know yet who has been given money meanwhile.
+const BEHIND_SLOTS: u64 = 8;
+
 /// So many blocks back a blockhash is looked for. One that is not among them may be newer than our newest block, or
 /// the value of a nonce.
 const BLOCKS_LOOKED_AT: u64 = 1_000;
@@ -100,7 +104,8 @@ impl RpcEngine {
         let Ok(Some(trial)) = timeout(TRIAL_TIME, trial).await else {
             return Ok(());
         };
-        if trial["sure"].as_bool() != Some(true) || trial["err"].is_null() {
+        let is_new = trial["slot"].as_u64().is_some_and(|slot| slot + BEHIND_SLOTS >= self.db.indexed_slot());
+        if !is_new || trial["sure"].as_bool() != Some(true) || trial["err"].is_null() {
             return Ok(());
         }
         // Maybe it landed in this very moment, and fails because it went through before.
@@ -204,8 +209,19 @@ mod tests {
         assert_eq!(answer["result"], encode_signature(&[1; 64]));
         assert_eq!(*sent.lock().unwrap(), [wire.clone()]);
 
-        // Where the engine has a doubt, or says nothing in time, the transaction goes out.
-        for (trial, wait) in [(fails(false), quick), (fails(true), TRIAL_TIME * 3), (json!({ "sure": true, "err": null }), quick)] {
+        // Where the engine has a doubt, has fallen behind or says nothing in time, the transaction goes out.
+        let at = |slot: Value| {
+            let mut trial = fails(true);
+            trial["slot"] = slot;
+            trial
+        };
+        for (trial, wait) in [
+            (fails(false), quick),
+            (fails(true), TRIAL_TIME * 3),
+            (json!({ "slot": TIP, "sure": true, "err": null }), quick),
+            (at(json!(TIP - BEHIND_SLOTS - 1)), quick),
+            (at(Value::Null), quick),
+        ] {
             let (url, sent) = node(trial, wait).await;
             let (engine, db, _dir) = build_engine(url);
             record_chain(&db);
