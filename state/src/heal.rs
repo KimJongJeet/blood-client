@@ -68,6 +68,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
 /// So many peers from the gossip are asked if the configured ones have nothing, and not more often than this.
 const STRANGERS: usize = 64;
 const STRANGERS_EVERY: Duration = Duration::from_secs(60);
+/// The newest layer of a stranger is not further behind our own chain. The peers make one every 100 or 200 slots.
+const STRANGERS_BEHIND: u64 = 5_000;
 /// An unpacked layer has 1 to 5 GB.
 const MOST_UNPACKED: u64 = 24 << 30;
 
@@ -218,6 +220,17 @@ fn choose<T: Ord>(
             (*fit, goes_on, settles, leads_on(name), name.base, name.slot, is_here, rested(offer))
         })
         .map(|(_, offer)| offer)
+}
+
+/// The layers that fit to the time of our own chain, which has come to slot `newest`, and the links that lead to their
+/// bases. Any number of hosts can hand out the same made-up file, but our own chain tells which slots there can be.
+/// Three hosts in the gossip of mainnet had one that was 306,000 slots ahead.
+fn of_now(offers: Vec<Offer>, newest: u64) -> Vec<Offer> {
+    let is_of_now = |name: &Name| name.slot <= newest && name.slot + STRANGERS_BEHIND >= newest;
+    let layers = offers.iter().filter(|offer| is_of_now(&offer.name));
+    let bases: HashSet<u64> = layers.map(|offer| offer.name.base).collect();
+    let counts = |offer: &Offer| is_of_now(&offer.name) || bases.contains(&offer.name.slot);
+    offers.into_iter().filter(counts).collect()
 }
 
 /// A peer that sends less than so many bytes in a second is left. When a layer came in so slowly, many newer ones
@@ -387,9 +400,12 @@ impl Healer {
         let mut offers = self.on_disk();
         offers.extend(self.offers_of_peers(exact, &starts).await);
         let mut chosen = self.best(&offers, exact);
-        if chosen.is_none() && self.strangers_asked.is_none_or(|at| at.elapsed() >= STRANGERS_EVERY) {
+        let may_ask = self.strangers_asked.is_none_or(|at| at.elapsed() >= STRANGERS_EVERY);
+        // Before the first block nobody can say which of them is right.
+        let newest = self.db.indexed_slot();
+        if chosen.is_none() && may_ask && newest > 0 {
             self.strangers_asked = Some(Instant::now());
-            offers.extend(self.offers_of_strangers(exact, &starts).await);
+            offers.extend(of_now(self.offers_of_strangers(exact, &starts).await, newest));
             chosen = self.best(&offers, exact);
         }
         if chosen.as_ref().is_some_and(|offer| self.can_wait(offer, &offers, exact)) {
@@ -1077,9 +1093,13 @@ mod tests {
 
     impl Peer {
         async fn start() -> Self {
+            Self::start_on("127.0.0.1").await
+        }
+
+        async fn start_on(host: &str) -> Self {
             let files = Arc::new(Mutex::new(Files::default()));
             let app = axum::Router::new().fallback(Self::answer).with_state(Arc::clone(&files));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let listener = tokio::net::TcpListener::bind((host, 0)).await.unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             Self { addr, files, server }
@@ -1255,6 +1275,44 @@ mod tests {
         assert!(!bench.round().await.unwrap());
         assert_eq!(bench.exact(&[A, B, C]), (2_100, vec![Some(2), Some(3), Some(0)]));
         assert_eq!(peer.asked(), [name(2_000, 2_100).to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_layer_that_three_hosts_have_made_up_is_not_taken() {
+        // As it was seen in the gossip of mainnet: the same file at three hosts, 306,000 slots ahead of the chain.
+        let mut hosts = Vec::new();
+        for n in 1..=5 {
+            hosts.push(Peer::start_on(&format!("127.0.0.{n}")).await);
+        }
+        let (made_up, honest) = hosts.split_at(3);
+        made_up.iter().for_each(|peer| peer.offer(395_000, 406_000, &[has(A, 666)]));
+        honest.iter().for_each(|peer| peer.offer(50_000, 99_900, &[has(A, 1)]));
+        let node = |(i, peer): (usize, &Peer)| serde_json::json!({"pubkey": i.to_string(), "rpc": peer.addr});
+        let nodes: Vec<_> = hosts.iter().enumerate().map(node).collect();
+        let nodes = move || async move { axum::Json(serde_json::json!({"at": 1, "nodes": nodes})) };
+        let app = axum::Router::new().route("/internal/cluster-nodes", axum::routing::get(nodes));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut first = bench(&[]);
+        first.healer.cfg.node_url = node.clone();
+        // Before the first block nobody can say which of them is right.
+        first.round().await.unwrap();
+        assert_eq!(first.db.exact_slot(), 0);
+        first.record(100_000, &[]);
+        first.round().await.unwrap();
+        assert_eq!(first.db.exact_slot(), 99_900);
+
+        // Later on the chain has come to the made-up slot too, but the peers are further by then.
+        honest.iter().for_each(|peer| peer.offer(390_000, 419_900, &[has(A, 2)]));
+        let mut second = bench(&[]);
+        second.healer.cfg.node_url = node;
+        second.record(420_000, &[]);
+        second.round().await.unwrap();
+        assert_eq!(second.db.exact_slot(), 419_900);
+        assert!(made_up.iter().all(|peer| peer.asked().is_empty()));
+        server.abort();
     }
 
     #[tokio::test]

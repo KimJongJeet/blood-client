@@ -785,7 +785,8 @@ impl Bootstrap {
             }
         }
         for note in fetch::notes(&self.files.dir) {
-            if note.is_whole(&self.files.dir) && fits(&note.name, above).is_ok() {
+            let can_be = fits(&note.name, above).is_ok_and(|slot| self.is_reached(slot, true));
+            if can_be && note.is_whole(&self.files.dir) {
                 return self.load_own(&note).await;
             }
         }
@@ -882,7 +883,7 @@ impl Bootstrap {
 
     /// Downloads the archive of a peer and loads it while it comes in.
     async fn load_from_peer(self: &Arc<Self>, base: u64, above: u64) -> Result<u64> {
-        let offer = match self.offer_of_begun(|slot| slot > above).await {
+        let offer = match self.offer_of_begun(|slot| slot > above && self.is_reached(slot, true)).await {
             Some(offer) => offer,
             None => {
                 let offers = self.offers_to_load(base, above).await?;
@@ -1231,15 +1232,26 @@ impl Bootstrap {
                 .await;
         }
         if fitting.is_empty() {
-            bail!("none of the {found} full snapshots of the peers can be used: the newest layers begin at slot {base}");
+            bail!(
+                "none of the {found} full snapshots of the peers can be used: the newest layers begin at slot {base}, \
+                 and our own chain has come to slot {}",
+                self.db.indexed_slot()
+            );
         }
         Ok(self.ranked(fitting).await)
     }
 
     fn is_usable(&self, c: &SnapshotCandidate, above: u64) -> bool {
         c.total_bytes > 0
-            && fits(&c.name, above).is_ok()
+            && fits(&c.name, above).is_ok_and(|slot| self.is_reached(slot, c.configured))
             && !self.is_broken(&origin(&c.final_url, c.etag.as_deref()))
+    }
+
+    /// Whether our own chain has come to this slot. Nobody can have a snapshot of a later one. As long as no block is
+    /// recorded, only a peer that was configured is believed.
+    fn is_reached(&self, slot: u64, configured: bool) -> bool {
+        let newest = self.db.indexed_slot();
+        slot <= newest || newest == 0 && configured
     }
 
     /// The best one first.
@@ -1393,6 +1405,9 @@ async fn probe_snapshot_peers(
 
 /// A peer that only gossip knows is a stranger. The name of an archive holds the slot and the hash of its accounts,
 /// which are the same at every honest peer. So what a stranger offers counts if a second host names the same.
+///
+/// Several hosts can still agree on a made-up one. Three in the gossip of mainnet did so, with 0.3 GB where the others
+/// have 128, so one that is much smaller than the one in the middle does not count either.
 fn drop_unconfirmed(mut found: Vec<SnapshotCandidate>) -> Vec<SnapshotCandidate> {
     let mut hosts: HashMap<String, HashSet<String>> = HashMap::new();
     for c in &found {
@@ -1402,6 +1417,10 @@ fn drop_unconfirmed(mut found: Vec<SnapshotCandidate>) -> Vec<SnapshotCandidate>
             .insert(host_of(&c.final_url));
     }
     found.retain(|c| c.configured || hosts[&c.name].len() > 1);
+    let mut sizes: Vec<u64> = found.iter().map(|c| c.total_bytes).collect();
+    sizes.sort_unstable();
+    let middle = sizes.get(sizes.len() / 2).copied().unwrap_or(0);
+    found.retain(|c| c.configured || c.total_bytes >= middle / 2);
     found
 }
 
@@ -3947,6 +3966,7 @@ mod tests {
 
         // The service was away for a long time: the peers only have layers with a newer base.
         let next = SLOT + 25_000;
+        bench.record_block(next, next - 1);
         bench.put_layer(next, next + 100, true);
         let now = bench.waits_for("can be used").await;
         assert!(now.reason.unwrap().contains("the newest layers begin at slot 300025500"));
@@ -3982,6 +4002,7 @@ mod tests {
     #[tokio::test]
     async fn a_state_that_nothing_follows_answers_until_the_next_full_snapshot_is_in() {
         let (bench, peer, next) = ready_with_a_newer_peer().await;
+        bench.record_block(next, next - 1);
         let running = bench.start();
         bench.is_ready().await;
         assert!(peer.archive.seen().is_empty());
@@ -4009,7 +4030,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_state_that_goes_on_after_all_keeps_its_place() {
-        let (bench, peer, _) = ready_with_a_newer_peer().await;
+        let (bench, peer, next) = ready_with_a_newer_peer().await;
+        bench.record_block(next, next - 1);
         peer.archive.trouble([Trouble::SilentAfter(1_000_000); 6]);
         bench.db.note_stranded(SLOT + 100);
         let running = bench.start();
@@ -4584,6 +4606,7 @@ mod tests {
 
         let mut bench = Bench::with_peers(&[]);
         bench.cfg.node_url = node;
+        bench.record_block(SLOT + 1_000, SLOT + 999);
         let mut found: Vec<String> = bench
             .bootstrap()
             .offers_to_load(0, 0)
@@ -4604,6 +4627,47 @@ mod tests {
         let offers = bootstrap.offers_to_load(0, 0).await.unwrap();
         assert_eq!(offers.last().unwrap().peer, own.addr);
         drop(server);
+    }
+
+    #[tokio::test]
+    async fn a_made_up_snapshot_does_not_count_however_many_hosts_name_it() {
+        // Three hosts in the gossip of mainnet had the same one: far ahead of the chain, and much too small.
+        let mut peers = Vec::new();
+        for (name, archive, hosts) in [
+            ("snapshot-300306500-Ahead.tar.zst", small_archive(5), 2..=4),
+            ("snapshot-300000900-Small.tar.zst", vec![7; 5_000], 5..=7),
+            (NAME, small_archive(5), 8..=14),
+        ] {
+            for host in hosts {
+                let host = format!("127.0.0.{host}");
+                peers.push(Peer::start_on(&host, Archive::new(name, archive.clone())).await);
+            }
+        }
+        let node = |(i, peer): (usize, &Peer)| serde_json::json!({"pubkey": i.to_string(), "rpc": peer.addr});
+        let nodes: Vec<_> = peers.iter().enumerate().map(node).collect();
+        let app = Router::new().route(
+            "/internal/cluster-nodes",
+            get(move || async move { axum::Json(serde_json::json!({"at": 1, "nodes": nodes})) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("http://{}", listener.local_addr().unwrap());
+        let _server = AbortOnDrop::new(tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        }));
+
+        let mut bench = Bench::with_peers(&[]);
+        bench.cfg.node_url = node;
+        // Before the first block nobody can say which of them is right.
+        assert!(bench.bootstrap().offers_to_load(0, 0).await.is_err());
+        bench.record_block(SLOT + 1_000, SLOT + 999);
+        let offers = bench.bootstrap().offers_to_load(0, 0).await.unwrap();
+        assert!(!offers.is_empty() && offers.iter().all(|offer| offer.name == NAME), "{offers:?}");
+
+        // Nor does one that is far ahead count if its peer was configured.
+        bench.cfg = SnapshotConfig { node_url: String::new(), extra_peers: vec![peers[0].addr.clone()], ..bench.cfg };
+        assert!(bench.bootstrap().offers_to_load(0, 0).await.is_err());
+        bench.record_block(300_306_500, 300_306_499);
+        assert_eq!(bench.bootstrap().offers_to_load(0, 0).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

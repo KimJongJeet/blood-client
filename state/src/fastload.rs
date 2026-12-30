@@ -2243,12 +2243,28 @@ impl StateDb {
         if !report.whole_archive {
             bail!("{} holds only the beginning of an archive", dir.display());
         }
+        self.check_is_ours(&report)?;
         self.adopt(dir, &report)?;
         // The report goes first: without it the rest is not taken for a finished load.
         if let Err(e) = fs::remove_file(dir.join(REPORT_FILE)).and_then(|()| fs::remove_dir_all(dir)) {
             warn!(error = %e, "failed to remove {}", dir.display());
         }
         Ok(report)
+    }
+
+    /// Refuses a load that cannot be of our chain, however sound it is in itself: from a slot that the chain has not
+    /// reached, or with far fewer accounts than those whose place it would take. Hosts that hand out such snapshots
+    /// were seen in the gossip of mainnet.
+    fn check_is_ours(&self, report: &FastloadReport) -> Result<()> {
+        let (slot, newest) = (report.snapshot_slot, self.indexed_slot());
+        if newest > 0 && slot > newest {
+            bail!("it is of slot {slot}, and our own chain has only come to slot {newest}");
+        }
+        let known = self.accounts_count.load(Ordering::Acquire);
+        if self.covers_all() && report.accounts < known / 2 {
+            bail!("it has only {} accounts, and we know {known}", report.accounts);
+        }
+        Ok(())
     }
 
     fn adopt(&self, dir: &Path, report: &FastloadReport) -> Result<()> {
@@ -2953,6 +2969,32 @@ mod tests {
         assert_eq!(summary.accounts, rows_of(&db, CF_ACCOUNTS).len() as u64);
         assert_eq!(summary.owner_tokens, rows_of(&db, CF_OWNER_TOKENS).len() as u64);
         assert_indexes_fit(&db);
+    }
+
+    #[test]
+    fn a_load_that_cannot_be_of_our_chain_leaves_the_good_accounts() {
+        let vecs = some_appendvecs(12);
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+        let load = |vecs: &[AppendVec]| load(&archive(vecs)[..], &db, SLOT, &|| true, &|_| {});
+        let refused = |vecs: &[AppendVec], why: &str| {
+            let before = accounts_of(&db);
+            let error = format!("{:#}", load(vecs).unwrap_err());
+            assert!(error.contains(why), "{error}");
+            assert!(before == accounts_of(&db));
+            // It does not stand in the way of the next one.
+            assert_eq!(finished_slot(&db), None);
+        };
+        crate::exact_tests::record(&db, SLOT - 1, SLOT - 2, &[]);
+        refused(&vecs, "our own chain has only come to slot 4999");
+        crate::exact_tests::record(&db, SLOT, SLOT - 1, &[]);
+        load(&vecs).unwrap();
+        assert!(!accounts_of(&db).is_empty());
+        let touched = ([0x55; 32], crate::exact::tests::account(SLOT + 1, 1, b""));
+        db.apply_layer(layer(SLOT, SLOT + 100, &[touched]), false).unwrap();
+        assert!(db.covers_all());
+        refused(&vecs[..1], "accounts, and we know");
+        load(&vecs).unwrap();
     }
 
     #[test]
