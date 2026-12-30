@@ -531,7 +531,7 @@ export function CoinPage({ mint }: { mint: string }) {
         trades={tradesPage.trades}
         myWallet={walletAddress}
         onPickWallet={pickWallet}
-        onOpenClusters={openClusters}
+        onOpenClusters={openMap}
       >
         {/* Row 1: Full-width flush coin header strip */}
         <div className="max-xl:mb-3 xl:shrink-0">

@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, CaretDown } from "@phosphor-icons/react";
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { usePicture } from "@/lib/forensics/use";
 import { useHolderList } from "@/lib/holders";
-import { FIRST_VIEW, fromMap, type Row, type View } from "@/lib/holders-read";
+import { FIRST_VIEW, fromMap, type Row, type View, type Whom } from "@/lib/holders-read";
 import type { Market } from "@/lib/market";
 import { type Column, columnsFor, type Facts, GAP, PLACE, templateOf } from "./holders/columns";
 import { Head } from "./holders/Head";
@@ -14,12 +14,19 @@ import { many, useNow } from "./parts";
 
 const BLANK = Array.from({ length: 12 }, (_, i) => i);
 /** What the map knows of a holder before the list has come. */
-const EARLY = new Set(["place", "wallet", "share", "worth"]);
+const MAPPED = new Set(["place", "wallet", "share", "worth"]);
+/** What stands there if nobody is in the list. */
+const EMPTY: Record<Whom, string> = { holders: "Nobody holds it yet.", traders: "Our books have no trades of it.", early: "Our books do not go back to its first trades." };
 const ROW = "grid h-[36px] items-center px-3 text-[13px] leading-[16px] tabular-nums";
 
+type Shared = { mint: string; market: Market | null; onPick: (wallet: string) => void; onMap?: (wallet: string) => void };
+
 /** Who holds the coin: how many, how much of it, and what is known of each of them. */
-export function Holders({ mint, market, onPick, onMap, seek }: { mint: string; market: Market | null; onPick: (wallet: string) => void; onMap?: (wallet: string) => void; seek?: { wallet: string } | null }) {
-  const [view, setView] = useState<View>(FIRST_VIEW);
+export const Holders = (props: Shared & { seek?: { wallet: string } | null }) => <Wallets who="holders" {...props} />;
+
+/** The holders of a coin, those who made the most with it, or those who came first. */
+export function Wallets({ who, mint, market, onPick, onMap, seek }: Shared & { who: Whom; seek?: { wallet: string } | null }) {
+  const [view, setView] = useState<View>(FIRST_VIEW[who]);
   const [open, setOpen] = useState<string | null>(null);
   const asked = useDeferredValue(view);
   const { pages: fresh, more, busy, lost } = useHolderList(mint, asked);
@@ -32,8 +39,8 @@ export function Holders({ mint, market, onPick, onMap, seek }: { mint: string; m
 
   const page = pages?.[0] ?? null;
   const { picture } = usePicture(mint);
-  const early = useMemo(() => (page || !picture || view !== FIRST_VIEW ? null : fromMap(picture)), [page, picture, view]);
-  const columns = useMemo(() => columnsFor(width - 24, page?.rows ?? null), [width, page]);
+  const early = useMemo(() => (page || !picture || view !== FIRST_VIEW.holders ? null : fromMap(picture)), [page, picture, view]);
+  const columns = useMemo(() => columnsFor(who, width - 24, page?.rows ?? null), [who, width, page]);
   const template = templateOf(columns);
   const supply = page?.supply ?? (early ? picture!.supply : 1);
   const most = Math.max(...(page?.rows ?? early ?? []).map(({ coins }) => (coins / supply) * 100), 0.0001);
@@ -45,14 +52,14 @@ export function Holders({ mint, market, onPick, onMap, seek }: { mint: string; m
   const toggle = useCallback((address: string) => setOpen((had) => (had === address ? null : address)), []);
   /** Shows a wallet that may stand anywhere in the list. */
   const onRow = useCallback((wallet: string) => {
-    setView({ ...FIRST_VIEW, find: wallet });
+    setView({ ...FIRST_VIEW[who], find: wallet });
     setOpen(wallet);
     box.current?.scrollTo({ top: 0 });
-  }, [box]);
+  }, [box, who]);
   const [sought, setSought] = useState<typeof seek>(null);
   if (seek && seek !== sought) {
     setSought(seek);
-    setView({ ...FIRST_VIEW, find: seek.wallet });
+    setView({ ...FIRST_VIEW[who], find: seek.wallet });
     setOpen(seek.wallet);
   }
   const facts: Facts = { price: market?.price ?? null, supply, most, now: Math.floor(now / 15_000) * 15_000, since: page && !page.whole ? page.since : null };
@@ -60,7 +67,7 @@ export function Holders({ mint, market, onPick, onMap, seek }: { mint: string; m
 
   return (
     <div ref={box} data-holders className="@container relative min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]">
-      <Head page={page} market={market} />
+      {who === "holders" && <Head page={page} market={market} />}
       <div className="sticky top-0 z-10">
         <Sieve page={page} view={view} onView={change} />
         <div className="grid h-[24px] items-center border-b border-white/10 bg-[#161618] px-3 text-[13px] font-medium text-white/60" style={{ gridTemplateColumns: template, columnGap: GAP }}>
@@ -79,9 +86,9 @@ export function Holders({ mint, market, onPick, onMap, seek }: { mint: string; m
                 </div>
               ))}
       </div>
-      {lost && !pages && <p role="status" className="px-6 py-10 text-center text-[14px] text-white/60">The holders cannot be read right now.</p>}
-      {page && !page.total && <p className="px-6 py-10 text-center text-[14px] text-white/60">{view.find ? "None of the holders fits this." : view.only ? "None of them holds it any more." : "Nobody holds it yet."}</p>}
-      {pages && <End key={pages.length} more={more} busy={busy} says={page && page.total > 0 && !view.only && !view.find && view.sort !== "share" && page.count !== null && page.count > page.among ? `The ${many(page.among)} largest of ${many(page.count)}` : null} />}
+      {lost && !pages && <p role="status" className="px-6 py-10 text-center text-[14px] text-white/60">This cannot be read right now.</p>}
+      {page && !page.total && <p className="px-6 py-10 text-center text-[14px] text-white/60">{view.find ? "None of them fits this." : view.only ? "None of them holds it any more." : EMPTY[who]}</p>}
+      {pages && <End key={pages.length} more={more} busy={busy} says={page && who === "holders" && page.total > 0 && !view.only && !view.find && view.sort !== "share" && page.count !== null && page.count > page.among ? `The ${many(page.among)} largest of ${many(page.count)}` : null} />}
     </div>
   );
 }
@@ -152,7 +159,7 @@ const Line = memo(function Line({ row, columns, template, facts, isOpen, waits, 
   return (
     <li className={`border-b border-white/[0.06] ${isOpen ? "bg-white/[0.035]" : "[contain-intrinsic-size:auto_37px] [content-visibility:auto]"}`}>
       <button type="button" aria-expanded={isOpen} onClick={() => onOpen(row.address)} className={`${ROW} w-full text-left transition-colors hover:bg-white/[0.05] focus-visible:-outline-offset-2`} style={{ gridTemplateColumns: template, columnGap: GAP }}>
-        {columns.map(({ id, left, cell }) => <span key={id} className={`min-w-0 ${left ? "" : "text-right"}`}>{waits && !EARLY.has(id) ? <Bar left={left} /> : cell(row, facts)}</span>)}
+        {columns.map(({ id, left, cell }) => <span key={id} className={`min-w-0 ${left ? "" : "text-right"}`}>{waits && !MAPPED.has(id) ? <Bar left={left} /> : cell(row, facts)}</span>)}
         <CaretDown size={12} weight="bold" aria-hidden className={`justify-self-end text-white/40 transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`} />
       </button>
       {isOpen && <Opened row={row} facts={facts} shown={columns.map(({ id }) => id)} {...rest} />}

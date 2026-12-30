@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { type Booked, caughtUp, type Did, found, fromMap, type Held, matched, type Owner, profitOf, readHeld, readLine, readMarks, readOldPages, readTransfers, readWallets, type Row, sorted, spreadOf } from "../src/lib/holders-read.ts";
+import { MAYHEM_AGENT } from "../src/lib/forensics/known.ts";
+import { allOf, type Booked, caughtUp, type Did, found, fromMap, type Held, matched, type One, type Owner, type Page, profitOf, readHeld, readLine, readMarks, readOldPages, readPosition, readTape, readTransfers, readWallets, type Row, SLOT, sorted, spreadOf, timeOf, type View } from "../src/lib/holders-read.ts";
 import { site } from "./site.ts";
 
 const [A, B, C, POOL, FROM] = ["CkcJNUNHcoiayLHGD9436Lz9QSUwqDTvREtsANAHLj6Y", "EFAmoHKE5YekcoJHtLBenfGjcRQeG18T1ngBUxGwBsie", "6voV55NhP8eCq6Zbwrj1s6kXAic11aVYFy2dQ77DoRih", "HyMgQzmmG4TwUY59CXMPsdiPFsXbyeQHsrStH2bV5tx9", "FpwQQhQQoEaVu3WU2qZMfF1hx48YyfwsLoRgXG83E99Q"];
 const TX = "5".repeat(88);
 const SUPPLY = 1_000_000;
 
-const did = (some: Partial<Booked>): Booked => ({ holds: null, buys: 1, sells: 0, bought: 0, sold: 0, paid: 0, got: 0, part: false, entry: null, realized: null, first: null, last: null, tx: null, received: 0, ...some });
-const row = (address: string, coins: number, some: Partial<Row> = {}): Row => ({ address, place: 1, kind: "wallet", name: null, coins, sol: 1, did: null, from: null, marks: [], tied: null, ...some });
-const known = (some: Partial<Did>): Did => ({ buys: 1, sells: 0, bought: 100, sold: 0, paid: 10, got: 0, part: false, entry: 100_000, realized: 0, first: null, last: null, tx: null, received: 0, ...some });
+const did = (some: Partial<Booked>): Booked => ({ holds: null, buys: 1, sells: 0, bought: 0, sold: 0, paid: 0, got: 0, part: false, entry: null, realized: null, first: null, last: null, tx: null, slot: null, received: 0, ...some });
+const row = (address: string, coins: number, some: Partial<Row> = {}): Row => ({ address, place: 1, kind: "wallet", name: null, coins, sol: 1, did: null, from: null, late: null, marks: [], tied: null, ...some });
+const known = (some: Partial<Did>): Did => ({ buys: 1, sells: 0, bought: 100, sold: 0, paid: 10, got: 0, part: false, entry: 100_000, realized: 0, first: null, last: null, tx: null, slot: null, received: 0, ...some });
 
 test("the owners of a coin come with their amounts, and what is no holder keeps its name", () => {
   const holders = [
@@ -32,8 +33,8 @@ test("the owners of a coin come with their amounts, and what is no holder keeps 
 test("a coin of the last minutes is held by whom the engine says, and an older one by whom the state server says", () => {
   const NOW = 1_798_660_000;
   const owner = (address: string, coins: number, some: Partial<Owner> = {}): Owner => ({ address, coins, rank: null, lamports: 7, program: null, kind: "wallet", name: null, ...some });
-  // The list lies 250 slots behind the engine, a hundred seconds.
-  const held: Held = { slot: 487_900_000, exact: true, supply: SUPPLY, count: 2, owners: [owner(POOL, 500_000, { kind: "pool", name: "PumpSwap" }), owner(A, 90_000), owner(B, 10_000)] };
+  // The list lies 250 slots behind the engine, most of a minute.
+  const held: Held = { slot: 487_900_000, at: (NOW - 54) * 1000, exact: true, supply: SUPPLY, count: 2, owners: [owner(POOL, 500_000, { kind: "pool", name: "PumpSwap" }), owner(A, 90_000), owner(B, 10_000)] };
   const page = { whole: 1, at: NOW + 13, known: NOW, knownSlot: 487_900_250, supply: SUPPLY, wallets: [[C, 0, 60_000], [POOL, 1, 700_000], [A, 0, 0], [FROM, 3, 5]] };
   const young = caughtUp(held, page, (NOW - 300) * 1000);
   // A has sold everything since, and B is not there any more.
@@ -63,6 +64,38 @@ test("everybody who asks for the holders within a few seconds gets the same ones
   const [one, other] = await Promise.all([readHeldBy(MINT), readHeldBy(MINT)]);
   assert.equal(one, other);
   assert.deepEqual([one?.owners.map(({ address, coins }) => [address, coins]), one?.count, asked.get(`/market/holders/${MINT}`)], [[[A, 60], [B, 50]], 2, 1]);
+});
+
+test("pump.fun's agent is no holder, and one wallet does not wait until all are counted anew", async () => {
+  const MINT = "6d5EjwgAMArSToGh8ZyBX6LfHAZX2drdm24aqAnNpump";
+  const NOW = Math.floor(Date.now() / 1000);
+  let holds = 60;
+  const { load, asked } = site({
+    [`/state/holders/${MINT}`]: () => new Response("", { status: 404 }),
+    "/state/accounts": (body) => ({ slot: 5, exactSlot: 5, accounts: body.split("\n").filter(Boolean).map(() => ({ account: null, known: true, sure: true, slot: 5, stale: false })) }),
+    [`/market/holders/${MINT}`]: () => ({ whole: 1, at: NOW, known: NOW, knownSlot: 487_900_250, supply: SUPPLY, price: 2, wallets: [[MAYHEM_AGENT, 0, 690_000, 5, 5, 5, 5, 1, 1, 0], [A, 0, holds, 30, 0, holds, 0, 2, 0, 0]] }),
+    [`/market/traders/${MINT}`]: () => ({ whole: 1, at: NOW, supply: SUPPLY, price: 2, wallets: [] }),
+    [`/market/forensics/${MINT}`]: () => ({ whole: 1, at: NOW, known: NOW, knownSlot: 487_900_250, birthSlot: 487_900_000, maker: A, wallets: [[A, holds, 487_900_000, 2, 0, 0]], funders: [], transfers: [] }),
+    [`/market/of/${MINT}`]: () => ({ at: NOW, since: 1, rows: [[MINT, "Goat", "GOAT", NOW - 30]] }),
+  });
+  const { readPage, readOne } = await load<{ readPage: (mint: string, view: View, from: number) => Promise<Page | null>; readOne: (mint: string, wallet: string) => Promise<One | null> }>("lib/holders-page.ts");
+  const read = () => readPage(MINT, { who: "holders", sort: "share", up: false, only: null, find: "" }, 0);
+  const page = await read();
+  assert.deepEqual([page?.count, page?.rows.map(({ address, place, coins }) => [address, place, coins]), page?.apart.map(({ kind, name }) => [kind, name])], [1, [[A, 1, 60]], [["agent", "Mayhem agent"]]]);
+  assert.deepEqual([page?.spread.agent, page?.spread.top10.wallets, page?.marks.whale], [{ wallets: 1, share: 69 }, 1, { wallets: 0, share: 0 }]);
+  // The count is out of date by now. It is read again, and nobody waits for it.
+  const [clock, before] = [Date.now, asked.get(`/market/holders/${MINT}`)!];
+  Date.now = () => clock() + 20_000;
+  try {
+    holds = 70;
+    const one = await readOne(MINT, A);
+    assert.deepEqual([one?.supply, one?.row?.address, one?.row?.coins, one?.row?.marks], [SUPPLY, A, 60, ["dev"]]);
+    assert.ok(asked.get(`/market/holders/${MINT}`)! > before);
+    assert.equal((await read())?.rows[0].coins, 70);
+    assert.equal((await readOne(MINT, A))?.row?.coins, 70);
+  } finally {
+    Date.now = clock;
+  }
 });
 
 test("the map's holders stand in the list until it has come, without what is not known yet", () => {
@@ -119,10 +152,54 @@ test("a profit is told only if the books and the chain agree, and of the coins t
   assert.equal(profitOf(held, null, SUPPLY)?.all, null);
 });
 
+test("the time of a slot is reckoned from the nearest one that is known", () => {
+  const page = { at: 1_798_660_050, known: 1_798_660_000, knownSlot: 487_900_000, funders: [[A, FROM, 1, 1_798_500_000, 487_160_000], [B, FROM, 1, null, 487_899_999]] };
+  assert.deepEqual([timeOf(487_900_010, page), timeOf(487_160_100, page)], [1_798_660_000_000 + 10 * SLOT, 1_798_500_000_000 + 100 * SLOT]);
+  assert.equal(timeOf(5, {}), null);
+  // Who came when is told from the first trade of the coin on, and by no one if nobody saw that.
+  const forensics = { ...page, whole: 1, birthSlot: 487_899_000, wallets: [[A, 5, 487_899_000], [B, 5, 487_899_212], [C, 5, null]] };
+  assert.deepEqual([...readOldPages({ forensics })!.came], [[A, 0], [B, 212]]);
+  assert.equal(readOldPages({ forensics: { ...forensics, birthSlot: 0 } })!.came.size, 0);
+});
+
+test("what one wallet did is put together from the pages that tell a part of it", () => {
+  const books = { whole: true, when: (slot: number | null) => slot && slot * 1_000 };
+  const position = (some: Partial<Record<number, number>> = {}, mint = C) => ({ positions: [[TX, "OTHER"], Object.assign([mint, "SOCK", "Sock", 60, 90, 100, 60, 50, 2, 1, 0, 487_900_000, 0], some)] });
+  const tape = readTape({ trades: [[3, TX, 1_798_660_300, 0, 60, 1, 40, 1.5, A], [2, TX, 1_798_660_200, 1, 70, 1, 60, 1.2, A], [1, "first", 1_798_660_100, 1, 30, 1, 40, 0.75, A]] });
+  const sum = readPosition(position(), C, books);
+  assert.deepEqual([sum?.holds, sum?.paid, sum?.got, sum?.buys, sum?.sells, sum?.bought, sum?.gain], [60, 100, 60, 2, 1, null, { usd: 50, percent: 50 }]);
+  // All of its trades are on the tape, so it is known how many coins it bought.
+  const all = allOf(undefined, sum, tape);
+  assert.deepEqual([all?.bought, all?.sold, all?.tx, all?.first, all?.last, all?.received], [100, 40, "first", 487_900_000_000, 1_798_660_300_000, 0]);
+  // One of them is missing there: the sums stay, and how many coins it were nobody knows.
+  const lacks = allOf(undefined, sum, tape.slice(0, 2));
+  assert.deepEqual([lacks?.bought, lacks?.paid, lacks?.last], [null, 100, 1_798_660_300_000]);
+  // It has more than it bought and still has: the rest came without a trade, and what those coins cost nobody can say.
+  const given = allOf(undefined, readPosition(position({ 3: 75, 7: 20 }), C, books), tape);
+  assert.deepEqual([given?.received, given?.gain], [15, null]);
+  // In a coin that is older than the books, zeros say nothing.
+  assert.equal(readPosition(position({ 8: 0, 9: 0 }), C, { ...books, whole: false }), null);
+  assert.deepEqual([readPosition(position(), A, books), allOf(undefined, null, [])], [null, undefined]);
+});
+
+test("in an older coin a profit is told if all that somebody has was bought since the books begin", () => {
+  const books = did({ holds: 60, buys: 2, sells: 1, bought: 100, sold: 40, paid: 100, got: 60, part: true, received: null });
+  const all = matched(books, 60, SUPPLY);
+  assert.deepEqual([all.entry, all.realized, all.part], [SUPPLY, 20, true]);
+  // He had some before: what he paid for them stands nowhere.
+  const more = matched({ ...books, holds: 90 }, 90, SUPPLY);
+  assert.deepEqual([more.entry, more.realized, more.part], [null, null, true]);
+  // Whoever traded after he was counted has other coins by now, which says nothing against his books. But no profit fits to that.
+  const at = 1_798_660_000_000;
+  const since = matched(did({ holds: 60, bought: 100, sold: 40, paid: 100, got: 60, sells: 1, last: at + 5_000 }), 100, SUPPLY, at);
+  assert.deepEqual([since.part, since.paid, since.realized], [false, 100, null]);
+  assert.equal(matched(did({ holds: 60, bought: 100, sold: 40, paid: 100, got: 60, sells: 1, last: at - 60_000 }), 100, SUPPLY, at).part, true);
+});
+
 test("the spread counts people from the largest down, and pools and locks apart", () => {
   const rows = Array.from({ length: 120 }, (_, i) => ({ coins: i < 10 ? 20_000 : 1_000 }));
-  const spread = spreadOf(rows, [{ address: POOL, kind: "pool", name: "PumpSwap", coins: 100_000 }, { address: C, kind: "burn", name: "Burned", coins: 50_000 }], SUPPLY, 5_000);
-  assert.deepEqual(Object.fromEntries(Object.entries(spread).map(([name, { wallets, share }]) => [name, [wallets, Math.round(share * 10) / 10]])), { top10: [10, 20], top50: [40, 4], top100: [50, 5], rest: [4_900, 56], pools: [1, 10], locked: [1, 5] });
+  const spread = spreadOf(rows, [{ address: POOL, kind: "pool", name: "PumpSwap", coins: 100_000 }, { address: C, kind: "burn", name: "Burned", coins: 50_000 }, { address: MAYHEM_AGENT, kind: "agent", name: "Mayhem agent", coins: 20_000 }], SUPPLY, 5_000);
+  assert.deepEqual(Object.fromEntries(Object.entries(spread).map(([name, { wallets, share }]) => [name, [wallets, Math.round(share * 10) / 10]])), { top10: [10, 20], top50: [40, 4], top100: [50, 5], rest: [4_900, 54], pools: [1, 10], agent: [1, 2], locked: [1, 5] });
 });
 
 test("a list goes in every order, and what nobody knows stands at its end", () => {

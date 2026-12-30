@@ -1,6 +1,6 @@
 "use client";
 
-import { Drop, Fire, Lock } from "@phosphor-icons/react";
+import { Drop, Fire, Lock, Robot } from "@phosphor-icons/react";
 import { useState } from "react";
 import { type Apart, type Page, PARTS, type Spread } from "@/lib/holders-read";
 import type { Market } from "@/lib/market";
@@ -16,9 +16,10 @@ const LOOK: Record<Name, { name: string; says: string; ink: string }> = {
   top100: { name: "51–100", says: "Places 51 to 100", ink: "#531116" },
   rest: { name: "Others", says: "Everybody else", ink: "#2b2b2f" },
   pools: { name: "Pools", says: "In pools", ink: hatched("#17282b", "#1d3237") },
+  agent: { name: "Mayhem agent", says: "With pump.fun's own agent, which trades along,", ink: hatched("#1d2a1e", "#253627") },
   locked: { name: "Locked", says: "Locked or burned", ink: hatched("#262229", "#322c37") },
 };
-const SIGN = { pool: Drop, lock: Lock, burn: Fire };
+const SIGN = { pool: Drop, lock: Lock, burn: Fire, agent: Robot };
 
 /** The pools and the locks by their names, the largest first. */
 function byName(apart: readonly Apart[], supply: number) {
@@ -41,7 +42,7 @@ export function Head({ page, market }: { page: Page | null; market: Market | nul
       {count !== null && (
         <p className="flex shrink-0 items-baseline gap-1.5">
           <span className="text-[19px] font-semibold leading-none tabular-nums tracking-tight">{many(count)}{atLeast ? "+" : ""}</span>
-          <span className="text-[13px] text-white/60">holders</span>
+          <span className="text-[13px] text-white/60">{count === 1 && !atLeast ? "holder" : "holders"}</span>
           <Moved page={page} count={count} />
         </p>
       )}
@@ -79,7 +80,7 @@ export function Head({ page, market }: { page: Page | null; market: Market | nul
 /** What stands behind a part of the bar. */
 function Says({ name, page, price, right }: { name: Name; page: Page; price: number | null; right: boolean }) {
   const { wallets, share } = page.spread[name];
-  const apart = name === "pools" ? byName(page.apart.filter(({ kind }) => kind === "pool"), page.supply) : name === "locked" ? byName(page.apart.filter(({ kind }) => kind !== "pool"), page.supply) : null;
+  const apart = name === "pools" ? byName(page.apart.filter(({ kind }) => kind === "pool"), page.supply) : name === "locked" ? byName(page.apart.filter(({ kind }) => kind === "lock" || kind === "burn"), page.supply) : null;
   return (
     <div role="tooltip" className={`pointer-events-none absolute top-[calc(100%+6px)] z-30 w-max rounded-[7px] border border-white/15 bg-[#1a1a1d] px-3 py-2 text-[13px] leading-[20px] shadow-[0_10px_30px_rgb(0_0_0/0.6)] ${right ? "right-0" : "left-0"}`}>
       <p className="text-white/65">

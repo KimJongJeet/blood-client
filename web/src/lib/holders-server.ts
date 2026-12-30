@@ -1,9 +1,12 @@
 import "server-only";
+import { readAccounts, type Servers } from "./account-read";
 import { bloodFullestAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts, decodeMintSupplyBytes } from "./blood-chain";
+import { deriveAssociatedTokenAddress } from "./blood-rpc";
 import { programLabel } from "./explorer-read";
-import { caughtUp, type Held, type Kind, type Owner, readHeld } from "./holders-read";
+import { MAYHEM_AGENT, MAYHEM_NAME } from "./forensics/known";
+import { caughtUp, type Held, type Kind, type Owner, readHeld, timeOf } from "./holders-read";
 import { list, record } from "./market-read";
-import { readMarketPage, readState } from "./node";
+import { postState, readMarketPage, readState } from "./node";
 import { KINDS } from "./ours-read";
 import { bytesOf, RpcError } from "./rpc";
 import { isBurnAddress, isLockAccount, MARKET_PROGRAMS, PUMP_PROGRAM, SIGNS_FOR, TOKEN_2022_PROGRAM, TOKEN_PROGRAM } from "./safety-read";
@@ -54,6 +57,7 @@ const KIND: Record<(typeof KINDS)[number], Kind> = { wallet: "wallet", curve: "p
 export const askHeld = async (mint: string, which: string): Promise<Held | null> => readHeld(parseJsonSafe(await readState(`/state/holders/${mint}?${which}`, SECONDS, 4_000)));
 
 function named(address: string, program: string | null): Pick<Owner, "kind" | "name"> {
+  if (address === MAYHEM_AGENT) return { kind: "vault", name: MAYHEM_NAME };
   const [kind, name] = whatIs(address, program ?? undefined);
   // An account that belongs to itself is the safe of a program.
   if (kind === "wallet" && (program === TOKEN_PROGRAM || program === TOKEN_2022_PROGRAM)) return { kind: "vault", name };
@@ -66,15 +70,15 @@ async function outOfAccounts(mint: string): Promise<Held | null> {
   const facts = value && decodeMintSupplyBytes(value.owner, bytesOf(value));
   if (!facts) return null;
   const { slot, accounts } = await bloodFullestAccounts(mint, value.owner, AMONG);
-  const held = new Map<string, bigint>();
-  for (const { owner, amount } of accounts) if (amount) held.set(owner, (held.get(owner) ?? 0n) + amount);
-  const largest = [...held].sort(([, a], [, b]) => (a < b ? 1 : a > b ? -1 : 0));
-  const their = await accountsOf(largest.map(([address]) => address));
+  const held = new Map<string, bigint[]>();
+  for (const { owner, amount } of accounts) if (amount) held.set(owner, [...(held.get(owner) ?? []), amount]);
+  const largest = [...held].map(([address, amounts]) => ({ address, accounts: amounts.length, amount: amounts.reduce((a, b) => a + b) })).sort((a, b) => (a.amount < b.amount ? 1 : a.amount > b.amount ? -1 : 0));
+  const their = await accountsOf(largest.map(({ address }) => address));
   const coins = (amount: bigint | string) => Number(amount) / 10 ** facts.decimals;
-  const owners = largest.map(([address, amount], i): Owner => ({ address, coins: coins(amount), rank: null, ...their[i], ...named(address, their[i].program) }));
+  const owners = largest.map(({ address, amount, accounts }, i): Owner => ({ address, coins: coins(amount), rank: null, ...their[i], ...named(address, their[i].program), ...(accounts > 1 ? { accounts } : {}) }));
   // Nobody else has any if there are no more accounts, or if the last one is empty already.
   const exact = accounts.length > 0 && (accounts.length < AMONG || !accounts.at(-1)!.amount);
-  return { slot, exact, supply: coins(facts.amount), count: exact ? owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length : null, owners };
+  return { slot, at: null, exact, supply: coins(facts.amount), count: exact ? owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length : null, owners };
 }
 
 /** What lies in these wallets and whose they are, as far as somebody can tell. */
@@ -82,6 +86,60 @@ async function accountsOf(addresses: readonly string[]): Promise<Pick<Owner, "la
   if (!addresses.length) return [];
   const { value, standings } = await bloodGetMultipleAccounts(addresses, "once");
   return addresses.map((_, i) => ({ lamports: value[i] === undefined || standings[i] === "once" ? null : (value[i]?.lamports ?? 0), program: value[i]?.owner ?? null }));
+}
+
+/** What a wallet is and how many SOL are in it, without a word about its coins. Null if it cannot be read right now. */
+export async function readWhose(address: string): Promise<Owner | null> {
+  const [its] = await accountsOf([address]).catch(() => []);
+  return its ? { address, coins: 0, rank: null, ...its, ...named(address, its.program) } : null;
+}
+
+const STATE: Servers = { engine: async () => null, state: async (addresses, ms) => parseJsonSafe(await postState("/state/accounts", addresses, ms)) };
+
+const kinds = new Map<string, { program: string; decimals: number }>();
+/** Which program a coin belongs to, and how it is divided. Neither ever changes. Null if this is no coin. */
+async function kindOf(mint: string) {
+  const had = kinds.get(mint);
+  if (had) return had;
+  const { value } = await bloodGetAccountInfo(mint, "once");
+  const facts = value && decodeMintSupplyBytes(value.owner, bytesOf(value));
+  if (!facts) return null;
+  if (kinds.size >= 1_000) kinds.delete(kinds.keys().next().value!);
+  const kind = { program: value.owner, decimals: facts.decimals };
+  kinds.set(mint, kind);
+  return kind;
+}
+/** How much is in the account of a coin. */
+const amountIn = (data: string | undefined, decimals: number) => {
+  const bytes = Buffer.from(data ?? "", "base64");
+  return bytes.length < 72 ? 0 : Number(bytes.readBigUInt64LE(64)) / 10 ** decimals;
+};
+
+/** What some wallets have, out of the one account that a wallet keeps its coins of a kind in. */
+async function outOfTheirs(mint: string, owners: readonly string[]): Promise<Owner[]> {
+  const kind = await kindOf(mint);
+  if (!kind) return [];
+  const { values } = await readAccounts(STATE, owners.map((owner) => ({ address: deriveAssociatedTokenAddress(owner, mint, kind.program), needs: "then" })));
+  return owners.flatMap((address, i): Owner[] => (values[i] ? [{ address, coins: amountIn(values[i].value?.dataBase64, kind.decimals), rank: null, lamports: null, program: null, kind: "wallet", name: null, slot: values[i].slot }] : []));
+}
+
+/** What is in that account of one wallet right now, read the way it is before a swap. Null if nobody can vouch for it. */
+export async function readNow(mint: string, owner: string): Promise<{ coins: number; slot: number } | null> {
+  const kind = await kindOf(mint);
+  if (!kind) return null;
+  const { value, standings, slot } = await bloodGetMultipleAccounts([deriveAssociatedTokenAddress(owner, mint, kind.program)], "then");
+  return standings[0] === "now" ? { coins: amountIn(value[0]?.data[0], kind.decimals), slot } : null;
+}
+
+/** What these wallets have of a coin, and what else is in them. Whoever has none of it is there with nothing, and whoever cannot be
+ *  read right now is not there. */
+export async function readOwners(mint: string, owners: readonly string[]): Promise<Owner[]> {
+  if (!owners.length) return [];
+  const [page, wallets] = await Promise.all([askHeld(mint, `owners=${owners.join()}`), accountsOf(owners).catch(() => [])]);
+  const their = new Map(page?.owners.map((one) => [one.address, { ...one, slot: page.slot }]));
+  const found = page ? owners.map((address): Owner => their.get(address) ?? { address, coins: 0, rank: null, lamports: null, program: null, kind: "wallet", name: null, slot: page.slot }) : await outOfTheirs(mint, owners);
+  const more = new Map(owners.map((address, i) => [address, wallets[i]]));
+  return found.map((one) => ({ ...one, lamports: one.lamports ?? more.get(one.address)?.lamports ?? null, ...(page || !more.get(one.address) ? {} : named(one.address, more.get(one.address)!.program)) }));
 }
 
 async function countHeld(mint: string): Promise<Held | null> {
@@ -93,7 +151,7 @@ async function countHeld(mint: string): Promise<Held | null> {
   const [page, row] = [parseJsonSafe(engine.text), list(list(record(parseJsonSafe(about.text)).rows)[0])];
   const now = caughtUp(held ?? null, page, Number(row[3]) * 1000);
   if (!now && held === undefined) throw new RpcError("The holders cannot be read right now");
-  if (!now || now === held) return now;
+  if (!now || now === held) return now && { ...now, at: timeOf(now.slot, page ?? parseJsonSafe(about.text)) };
   // The engine does not say what else these have, and whose they are.
   const strange = now.owners.filter(({ program }) => program === null);
   const their = new Map((await accountsOf(strange.map(({ address }) => address)).catch(() => [])).map((one, i) => [strange[i].address, one]));
@@ -101,21 +159,32 @@ async function countHeld(mint: string): Promise<Held | null> {
     const { kind, name } = named(one.address, their.get(one.address)?.program ?? one.program);
     return { ...one, ...their.get(one.address), kind: kind === "wallet" ? one.kind : kind, name: name ?? one.name };
   });
-  return { ...now, owners };
+  return { ...now, count: now.count === null ? null : owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length, owners };
 }
 
-const counted = new Map<string, { until: number; held: Promise<Held | null> }>();
+const counted = new Map<string, { until: number; held: Promise<Held | null>; last: Held | null }>();
+/** So long the last count is kept for those who can do with it. */
+const LAST_MS = 60_000;
 /** The thousand largest owners of a coin with what they hold, once for everybody who asks for them within a few seconds, so the
- *  table and the map say the same. Null if nobody knows the coin, and it throws if nobody can tell. */
-export function readHeldBy(mint: string): Promise<Held | null> {
+ *  table and the map say the same. Null if nobody knows the coin, and it throws if nobody can tell. With `lastWillDo`
+ *  nobody waits while they are counted anew. */
+export function readHeldBy(mint: string, lastWillDo = false): Promise<Held | null> {
   const [now, had] = [Date.now(), counted.get(mint)];
-  if (had && had.until > now) return had.held;
-  for (const [one, { until }] of counted) if (until <= now) counted.delete(one);
-  const held = countHeld(mint);
-  counted.set(mint, { until: now + SECONDS * 1000, held });
-  // Whoever comes next asks again if this has failed.
-  held.catch(() => counted.get(mint)?.held === held && counted.delete(mint));
-  return held;
+  const isNew = had && had.until > now;
+  const held = isNew ? had.held : countHeld(mint);
+  if (!isNew) {
+    for (const [one, { until }] of counted) if (until + LAST_MS <= now) counted.delete(one);
+    const last = had && had.until + LAST_MS > now ? had.last : null;
+    counted.set(mint, { until: now + SECONDS * 1000, held, last });
+    const settle = (end: (one: NonNullable<typeof had>) => void) => {
+      const one = counted.get(mint);
+      if (one?.held === held) end(one);
+    };
+    // Whoever comes next asks again if this has failed.
+    held.then((held) => settle((one) => void (one.last = held)), () => settle((one) => void (one.until = 0)));
+  }
+  const last = lastWillDo ? had?.last : null;
+  return last ? Promise.resolve(last) : held;
 }
 
 // ---- The page of a hundred that came before

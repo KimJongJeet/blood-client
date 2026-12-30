@@ -1,9 +1,7 @@
 "use client";
 
-import { useCallback, useMemo } from "react";
-import { type About, FIRST_VIEW, type Page, type Row, type View } from "./holders-read";
-import { isAddress } from "./market-read";
-import { ourHolders } from "./ours";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { type About, FIRST_VIEW, type One, type Page, type Row, type View } from "./holders-read";
 import { polled } from "./polled";
 
 /** A wallet that holds the coin. `share` is percent of the supply, `name` what is known about it: a pool, an exchange. */
@@ -25,19 +23,6 @@ export type Holder = {
   gain?: number | null;
 };
 
-const reader = polled<Holder[] | null>(15_000, null, async (mint) => {
-  if (!isAddress(mint)) return () => [];
-  const ours = await ourHolders(mint);
-  // Nobody knows them right now, and those that were there may still be there.
-  return (had) => ours ?? had;
-});
-
-/** The largest ones first, a hundred at most. */
-export function useHolders(mint: string, supply: number | null): Holder[] | null {
-  const holders = reader.use(mint);
-  return useMemo(() => holders?.map((one) => ({ ...one, share: supply ? Math.min((one.amount / supply) * 100, 100) : one.share })) ?? null, [holders, supply]);
-}
-
 // ---- All of them, a page at a time
 
 /** The pages that somebody has scrolled to. The first one is asked for each time, and the others take turns. `lost`: nobody has
@@ -51,11 +36,12 @@ async function ask<T>(address: string): Promise<T> {
   return response.json();
 }
 const later = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const again = <T>(address: string): Promise<T> => ask<T>(address).catch(() => later(1_200).then(() => ask<T>(address)));
 /** The first page. Where there is nothing yet, one failure is not the end. */
 async function firstOf(key: string, had: Loaded): Promise<Page> {
   if (had.pages.length) return ask(key);
   try {
-    return await ask<Page>(key).catch(() => later(1_200).then(() => ask<Page>(key)));
+    return await again<Page>(key);
   } catch (error) {
     leave(key);
     throw error;
@@ -85,8 +71,8 @@ async function loadMore(key: string) {
 
 /** Who holds a coin, in the order and of the kind that somebody has chosen. `more` reads on, and is null at the end. `lost`: it
  *  could not be read. */
-export function useHolderList(mint: string, { sort, up, only, find }: View): { pages: Page[] | null; more: (() => void) | null; busy: boolean; lost: boolean } {
-  const query = new URLSearchParams({ ...(sort === FIRST_VIEW.sort ? {} : { sort }), ...(up ? { up: "1" } : {}), ...(only ? { only } : {}), ...(find ? { find } : {}) }).toString();
+export function useHolderList(mint: string, { who, sort, up, only, find }: View): { pages: Page[] | null; more: (() => void) | null; busy: boolean; lost: boolean } {
+  const query = new URLSearchParams({ ...(who === "holders" ? {} : { who }), ...(sort === FIRST_VIEW[who].sort ? {} : { sort }), ...(up ? { up: "1" } : {}), ...(only ? { only } : {}), ...(find ? { find } : {}) }).toString();
   const key = `/api/holders/${mint}${query && `?${query}`}`;
   const loaded = lists.use(key);
   const more = useCallback(() => void loadMore(key), [key]);
@@ -97,6 +83,32 @@ export function useHolderList(mint: string, { sort, up, only, find }: View): { p
     return loaded.pages.map((page) => ({ ...page, rows: page.rows.filter(({ address }: Row) => !seen.has(address) && seen.add(address)) }));
   }, [loaded]);
   return { pages, more: loaded.pages.at(-1)?.next ? more : null, busy: loaded.busy, lost: loaded.lost === true };
+}
+
+// ---- One of them alone
+
+/** Whoever only passes over a wallet does not want to know anything about it. */
+const STAYS_MS = 140;
+/** Undefined while it is looked up, null if it cannot be read. */
+const alone = polled<One | null | undefined>(10_000, undefined, async (key, had) => {
+  if (!key) return (now) => now;
+  const one = await again<One>(key).catch(() => had ?? null);
+  return () => one;
+});
+/** What one wallet has and did with the coin, wherever somebody meets it. What the list knows of it stands until it is read alone. */
+export function useHolder(mint: string, wallet: string): One | null | undefined {
+  const [stays, setStays] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(setStays, STAYS_MS, true);
+    return () => clearTimeout(timer);
+  }, []);
+  const one = alone.use(stays ? `/api/holders/${mint}?one=${wallet}` : "");
+  if (one) return one;
+  for (const page of lists.get(`/api/holders/${mint}`).pages) {
+    const row = page.rows.find(({ address }) => address === wallet);
+    if (row) return { row, supply: page.supply, whole: page.whole, since: page.since };
+  }
+  return one;
 }
 
 const reports = polled<About | null>(60_000, null, async (key) => {

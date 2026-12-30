@@ -75,7 +75,7 @@ function Numbers({ row, facts: { price, supply, now, since }, trades, shown }: {
   const last = trades?.[0]?.at ?? did?.last ?? null;
   const plus = did?.part ? "+" : "";
   const all: [name: string, value: React.ReactNode, tone?: string, says?: string][] = [];
-  if (made && did?.sold) all.push(["Realized", signed(made.realized), toneOf(made.realized)]);
+  if (made?.realized != null && did?.sold) all.push(["Realized", signed(made.realized), toneOf(made.realized)]);
   if (made?.open != null && did?.sold && row.coins) all.push(["Open", signed(made.open), toneOf(made.open)]);
   if (made?.all != null && !shown.includes("profit")) all.push(["Profit", signed(made.all), toneOf(made.all)]);
   if (did?.entry && !shown.includes("entry")) all.push(["Entry", `${dollars(did.entry)} mcap`]);
