@@ -8765,7 +8765,15 @@ mod tests {
         {
             let cf_addr = db.cf(CF_ADDR_SIGS).unwrap();
             let k = addr_sig_key(&dest, 1_000, 1);
-            let v2_bytes = db.db.get_cf(&cf_addr, k).unwrap().unwrap();
+            let entry = AddrSigEntry {
+                signature: sig_legacy,
+                slot: 1_000,
+                tx_index: 1,
+                block_time: 1_760_001_000,
+                err: None,
+                exec_verified: true,
+            };
+            let v2_bytes = bincode::serialize(&entry).unwrap();
             let v1_bytes = &v2_bytes[..v2_bytes.len() - 1];
             db.db.put_cf(&cf_addr, k, v1_bytes).unwrap();
         }
