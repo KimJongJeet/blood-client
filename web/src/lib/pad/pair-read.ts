@@ -33,6 +33,12 @@ export function pairsIn(settings: Raw, quotes: Raw | null): Map<string, { start:
   return pairs;
 }
 
+/** What a coin's creator can ask for of every trade, in hundredths of a percent, wherever pump.fun lets one choose. */
+export function rateOf(settings: Raw): number {
+  const global = book(settings);
+  return global.flag(AT.rated) ? Math.min(FEE, Number(global.u64(AT.mostRate))) : 0;
+}
+
 /** A coin that is not there yet, as pump.fun would make it right now. */
 export interface Born {
   /** Its address is empty. Below it stand the pair, if that is a coin of pump.fun too, and all that one stands on. */
@@ -55,7 +61,7 @@ export async function bornWith(pair: PublicKey, get: Get): Promise<Born> {
   const money = own && !own.listed;
   const below = money || !curve ? null : await readLadder(pair, get);
   const rungs = below ? rungsOf(below) : [];
-  const fee = !money && global.flag(AT.rated) ? Math.min(FEE, Number(global.u64(AT.mostRate))) : 0;
+  const fee = money ? 0 : rateOf(settings);
 
   let [start, named] = [own?.start ?? 0n, 0];
   if (!own) {

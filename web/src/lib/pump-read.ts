@@ -18,7 +18,7 @@ const POOL = "f19a6d0411b16dbc";
 const rates = (fees: Book, at: number) => ({ pool: Number(fees.u64(at)), house: Number(fees.u64(at + 8)), creator: Number(fees.u64(at + 16)) });
 
 /** What a swap is charged. For SOL and for dollars it goes by what the whole coin is worth, for anything else it is fixed. */
-function charged(fees: Book, quote: string, worth: bigint) {
+export function charged(fees: Book, quote: string, worth: bigint) {
   // Behind the flat rates come two lists of steps, each with its length in front, then the rates for other tokens.
   const [flat, step] = [41, 40];
   const sol = { at: flat + 24, count: fees.u32(flat + 24) };

@@ -1,5 +1,5 @@
-import { buyThrough, wayTo } from "../pump-way.ts";
 import type { PumpCoin } from "../pump.ts";
+import { buyThrough, wayTo } from "../pump-way.ts";
 
 // What a coin of the launchpad starts with, and what a first buy of it brings. Every one of them comes out on pump.fun, paired
 // with whatever its creator has chosen. No Solana library in here: the form that shows these numbers does not have to load one.
@@ -50,6 +50,42 @@ export function capsOf(start: bigint): { start: number; bond: number } {
   const first = (Number(start) * all) / counts;
   return { start: first, bond: first * (counts / kept) ** 2 };
 }
+
+/** How far a first buy goes: `s` SOL bring `most * s / (s + half)` of all coins. */
+export interface Reach {
+  most: number;
+  half: number;
+}
+
+/** What whoever launches has to know of a pair. */
+export interface PairTerms extends Reach {
+  mint: string;
+  symbol: string;
+  name: string;
+  /** What every trade pays to the coin's creator, 0.01 is one percent. Against SOL and USDC it is this until the coin bonds. */
+  fee: number;
+  /** What all coins together are worth in dollars, when the curve opens and when it is sold out. Null if nobody knows. */
+  start: number | null;
+  bond: number | null;
+}
+
+/** The two sides of a curve or a pool, as the price sees them. */
+export const sidesOf = ({ curve, pool }: PumpCoin): [coins: number, quote: number] =>
+  pool ? [Number(pool.coins), Number(pool.quote) + Number(pool.extra)] : [Number(curve?.coins), Number(curve?.quote)];
+
+/**
+ * How far a first buy goes that is paid at the end of a way. `sides` are those of every rung, the new coin's first, `fee` is all
+ * that is taken, and `perSol` is how much of the token at the end a SOL is worth. Swaps one after the other are like a single
+ * one, as long as no curve on the way is sold out.
+ */
+export function reachOf(sides: readonly (readonly [coins: number, quote: number])[], fee: number, perSol: number): Reach {
+  const [first, ...above] = [...sides].reverse();
+  const [most, half] = above.reduce(([most, half], [coins, quote]) => [(coins * most) / (quote + most), (quote * half) / (quote + most)], [first[0], first[1]]);
+  return { most: most / Number(CURVE.all), half: half / (1 - fee) / perSol };
+}
+
+/** The part of all coins that a first buy of so much SOL brings. A curve sells no more than it has. */
+export const partOf = ({ most, half }: Reach, sol: number): number => (sol > 0 ? Math.min((most * sol) / (sol + half), Number(CURVE.sells) / Number(CURVE.all)) : 0);
 
 /** The coins that a first buy brings, paid in the token at the end of the coin's way. */
 export function firstCoins(coin: PumpCoin, money: string, spend: bigint): bigint {
