@@ -11,6 +11,8 @@ export type Box = { left: number; top: number; right: number; bottom: number };
 export type Stage = {
   /** The room the page leaves for the picture, under the words. */
   room: Box;
+  /** Where the words stand: no star shines through them. */
+  words: { left: number; top: number; right: number; bottom: number };
   /** Where the letters of the headline end: blood runs from there. */
   letters: [x: number, y: number][];
   /** The largest radius the moon may have. */
@@ -286,7 +288,7 @@ export class Shore {
     this.stars = Array.from({ length: STARS }, (_, i) => {
       const y = Math.floor(noise(i * 3 + 1) ** 1.25 * horizon * 0.74) + 2;
       return { x: Math.floor(noise(i * 3) * width), y, ink: Math.min(3 + Math.floor((y / horizon) * 5) + (noise(i * 3 + 2) > 0.7 ? 2 : 0), 10), plus: i % 15 === 0, lit: 0 };
-    }).filter(({ x, y }) => Math.hypot(x - moon.x, y - moon.y) > moon.r + 3);
+    }).filter(({ x, y }) => Math.hypot(x - moon.x, y - moon.y) > moon.r + 3 && !(x > stage.words.left - 3 && x < stage.words.right + 2 && y > stage.words.top - 3 && y < stage.words.bottom));
     this.dashes = Array.from({ length: Math.round(width * 0.42) }, (_, i) => {
       const deep = noise(i * 5 + 900) ** 0.8;
       const y = horizon + 2 + Math.floor(deep * (height - horizon - 3));

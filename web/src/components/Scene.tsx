@@ -24,10 +24,11 @@ export function Scene() {
 
   /** The room under the words and the feet of the headline's letters, in pixels of the picture. */
   const stage = (size: number): Stage => {
-    const [room, panel] = [gap.current!.getBoundingClientRect(), frame.current!.getBoundingClientRect()];
+    const [room, panel, head, first] = [gap.current!, frame.current!, title.current!, title.current!.previousElementSibling!].map((element) => element.getBoundingClientRect());
     const to = (at: number, from: number) => Math.round((at - from) / size);
     return {
       room: { left: to(room.left, panel.left), top: to(room.top, panel.top), right: to(room.right, panel.left), bottom: to(room.bottom, panel.top) },
+      words: { left: to(head.left, panel.left), top: to(first.top, panel.top), right: to(head.right, panel.left), bottom: to(room.top, panel.top) },
       letters: feetOf(title.current!, frame.current!).map(([x, y]) => [Math.round(x / size), Math.floor(y / size)]),
     };
   };
