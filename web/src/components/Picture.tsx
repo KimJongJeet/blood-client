@@ -1,6 +1,6 @@
 "use client";
 
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { DROP } from "@/lib/art";
 import { pictureOf } from "@/lib/picture";
 import { Pixels } from "./Pixels";
@@ -9,8 +9,6 @@ import { Pixels } from "./Pixels";
 
 /** Seconds until a picture that did not come is asked for once more. That of a coin that was just made can take a moment. */
 const AGAIN = [10, 10, 20, 40];
-/** The coins whose pictures have come, so that one that is drawn again has its own at once. */
-const came = new Set<string>();
 
 type Props = { mint: string; className?: string; children: ReactNode };
 
@@ -18,24 +16,19 @@ type Props = { mint: string; className?: string; children: ReactNode };
 export const Picture = (props: Props) => <Loading key={props.mint} {...props} />;
 
 function Loading({ mint, className = "", children }: Props) {
-  const [there, setThere] = useState(() => came.has(mint));
+  const [there, setThere] = useState(false);
   const [turn, setTurn] = useState(0);
   const spot = useRef<HTMLImageElement>(null);
   const again = useRef<ReturnType<typeof setTimeout>>(undefined);
 
-  const loaded = () => {
-    if (came.size > 3_000) came.clear();
-    came.add(mint);
-    setThere(true);
-  };
+  const loaded = () => setThere(true);
   const failed = () => {
-    came.delete(mint);
     setThere(false);
     clearTimeout(again.current);
     if (turn < AGAIN.length) again.current = setTimeout(() => setTurn(turn + 1), AGAIN[turn] * 1000);
   };
-  useEffect(() => {
-    // One that was in the page from the start can be done before anybody here listens.
+  useLayoutEffect(() => {
+    // One that the browser still has is done before anybody here listens. It stands there before the page is painted.
     if (spot.current?.complete) (spot.current.naturalWidth ? loaded : failed)();
     return () => clearTimeout(again.current);
   }, []);
@@ -43,7 +36,7 @@ function Loading({ mint, className = "", children }: Props) {
   return (
     <span aria-hidden className={`relative grid shrink-0 place-items-center overflow-hidden ${className}`}>
       {!there && children}
-      <img key={turn} ref={spot} loading="lazy" decoding="async" src={pictureOf(mint)} alt="" onLoad={loaded} onError={failed} className={`absolute inset-0 size-full bg-black object-cover ${there ? "" : "opacity-0"}`} />
+      <img key={turn} ref={spot} loading="lazy" decoding="sync" src={pictureOf(mint)} alt="" onLoad={loaded} onError={failed} className={`absolute inset-0 size-full bg-black object-cover ${there ? "" : "opacity-0"}`} />
     </span>
   );
 }
