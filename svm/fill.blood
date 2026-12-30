@@ -39,6 +39,9 @@ pub const FILL_REJOIN: u64 = 64
 priv const FILL_TELL_NS: u64 = 60_000_000_000
 /// How often a block that is missing is asked for before everything begins once more.
 priv const FILL_TRIES: u64 = 5
+/// So long an engine that runs waits for blocks that the server does not have yet. The node digs for what it has missed, and whoever begins once more never
+/// hears what happened in those blocks.
+priv const FILL_DIG_NS: u64 = 90_000_000_000
 /// What the server does not know is asked for again when its snapshot is so many slots younger.
 priv const FILL_AGAIN: u64 = 300
 /// How many accounts wait to be read when there is time, and how many questions about those are out at a time.
@@ -78,8 +81,8 @@ priv struct Parcel { slot: u64, parent: u64, frame: Vec<u8>, read: u64, wait: u6
 /// A question. No block before `until` names the accounts. `coins`: those that it is about.
 priv struct Errand { number: u64, aim: Aim, keys: Vec<Key>, block: u64, until: u64, coins: Vec<Key>, clerk: u64 = 0 }
 
-/// Blocks that are being fetched, from `lo` to `hi`, and those that have come.
-priv struct Hole { lo: u64, hi: u64, left: u64, got: Vec<Parcel>, tries: u64 }
+/// Blocks that are being fetched, from `lo` to `hi`, and those that have come. `since`: when they were asked for first.
+priv struct Hole { lo: u64, hi: u64, left: u64, got: Vec<Parcel>, tries: u64, since: u64 }
 
 /// What a block that has not been run will add to a lookup table.
 priv struct Plan { slot: u64, table: Key, adds: Vec<Key> }
@@ -111,6 +114,8 @@ pub struct Fill {
     renewed: u64 = 0
     /// The market has heard of all trades up to this slot, from before. The blocks up to there run once more, but it is not told again.
     heard: u64 = 0
+    /// Why it began once more the last time, until it runs again.
+    why: str = ""
     deaf: bool = false
     /// The number of the question in which an account is asked for, `NO_PLACE` if no block waits for it.
     asked: std.SecureMap<Key, u64>
@@ -204,7 +209,8 @@ pub fn Live.fill_begin(mut l: Live, crew: u64) {
 
 fn Live.start_over(mut l: Live, why: str) {
     let secret = l.market.secret
-    l.fill.notes.push("fill: $why")
+    // As long as nothing has run since, the same reason is told only once.
+    if why != l.fill.why { l.fill.notes.push("fill: $why"); l.fill.why = why.clone() }
     l.unwind()
     l.fill.heard = std.num.max(l.fill.heard, std.num.max(l.fill.at, l.market.slot))
     l.empty_store()
@@ -401,18 +407,17 @@ priv fn Live.fetched(mut l: Live, move frame: Vec<u8>) {
     }
     if hole.left > 0 { l.fill.hole = .Some(move hole); return }
     // The last one that is missing is known. From there each block names the one before.
-    let Hole { lo, hi, left: _, got, tries } = move hole
+    let Hole { lo, hi, left: _, got, tries, since } = move hole
     got.sort_by(|a, b| std.Ord.cmp(a.slot, b.slot))
     let need = hi
     let lowest = NO_PLACE
     let chain: Vec<Parcel> = []
-    while got.try_pop() is .Some(one) {
+    while need >= lo && got.len() > 0 && got[got.len() - 1].slot >= need {
+        let .Some(one) = got.try_pop() else { break }
         if one.slot > need { continue }
-        if one.slot < need { break }
         need = one.parent
         lowest = one.slot
         chain.push(move one)
-        if need < lo { break }
     }
     if lowest == lo || need + 1 == lo {
         chain.reverse()
@@ -425,24 +430,38 @@ priv fn Live.fetched(mut l: Live, move frame: Vec<u8>) {
         l.fill.parcels = move all
         return
     }
-    if tries + 1 >= FILL_TRIES {
+    let digging = l.fill.phase == .Run && need >= lo && std.perf.now_ns() < since + FILL_DIG_NS
+    if tries + 1 >= FILL_TRIES && !digging {
         l.fill.pause = std.perf.now_ns() + FILL_REST_NS
         l.start_over("the server does not have the block $need")
         return
     }
-    l.fill.pause = std.perf.now_ns() + FILL_PAUSE_NS
-    l.open_hole(lo, hi, tries + 1)
+    if tries + 1 == FILL_TRIES { l.fill.notes.push("fill: waiting for the block $need, the server does not have it yet") }
+    l.fill.pause = std.perf.now_ns() + (if tries + 1 < FILL_TRIES { FILL_PAUSE_NS } else { FILL_LOOK_NS })
+    for one in move chain { got.push(move one) }
+    l.ask_hole(Hole { lo, hi, left: 0, got: move got, tries: tries + 1, since })
 }
 
 /// Fetches the blocks from `lo` to `hi`.
-priv fn Live.open_hole(mut l: Live, lo: u64, hi: u64, tries: u64) {
+priv fn Live.open_hole(mut l: Live, lo: u64, hi: u64) {
     if hi < lo || hi - lo > FILL_REACH {
         l.fill.pause = std.perf.now_ns() + FILL_REST_NS
         l.start_over("the blocks from $lo to $hi are too many")
         return
     }
-    l.fill.hole = .Some(Hole { lo, hi, left: hi - lo + 1, got: [], tries })
-    for slot in lo..hi + 1 { let _ = l.errand(.Block, [], slot, 0) }
+    l.ask_hole(Hole { lo, hi, left: 0, got: [], tries: 0, since: std.perf.now_ns() })
+}
+
+/// Asks for the blocks of a hole that have not come.
+priv fn Live.ask_hole(mut l: Live, move hole: Hole) {
+    hole.left = 0
+    for slot in hole.lo..hole.hi + 1 {
+        let there = for one in hole.got { if one.slot == slot { break true } } else { false }
+        if there { continue }
+        let _ = l.errand(.Block, [], slot, 0)
+        hole.left += 1
+    }
+    l.fill.hole = .Some(move hole)
 }
 
 /// Asks for the account in the next questions, unless the store has it or somebody is at it. Gives the number of the question that brings it, 0 if none
@@ -791,7 +810,7 @@ priv fn Live.fill_on(mut l: Live) {
             if l.fill.at == 0 || l.fill.parcels.len() == 0 { return }
             let (lo, hi) = (l.fill.at, l.fill.parcels[0].parent)
             l.fill.phase = .Fetch
-            if hi >= lo { l.open_hole(lo, hi, 0) }
+            if hi >= lo { l.open_hole(lo, hi) }
         },
         .Fetch => {
             if l.fill.hole is .Some || l.gap_before() != NO_PLACE { return }
@@ -813,7 +832,7 @@ priv fn Live.gap_before(mut l: Live) -> u64 {
     for i in 0..l.fill.parcels.len() {
         let (slot, parent) = (l.fill.parcels[i].slot, l.fill.parcels[i].parent)
         if last != NO_PLACE && parent != last {
-            if l.fill.hole is .None { l.open_hole(last + 1, parent, 0) }
+            if l.fill.hole is .None { l.open_hole(last + 1, parent) }
             return i
         }
         last = slot
@@ -840,6 +859,7 @@ priv fn Live.go(mut l: Live) {
     l.replay = []
     l.replay_bytes = 0
     l.fill.phase = .Run
+    l.fill.why = ""
     l.fill.notes.push("fill: ${l.bank.store.len()} accounts read for slot ${l.fill.base} after ${(std.perf.now_ns() - l.fill.begun) / 1_000_000} ms, ${l.fill.parcels.len()} blocks to run")
 }
 

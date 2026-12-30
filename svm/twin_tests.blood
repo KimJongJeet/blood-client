@@ -3,8 +3,11 @@ namespace svm
 
 /// A chain on which wallets send SOL to each other, and the state server beside it. `at`: the slot of its newest snapshot. `stands`: what every wallet has
 /// at the end of each slot. `secret`: a program that no engine here can run, and that gives somebody ten lamports whenever it is called. `others`: accounts
-/// that never change.
-priv struct Fake { at: u64, first: u64, blocks: Vec<Vec<u8>>, stands: Vec<Vec<(Key, u64)>>, now: Vec<(Key, u64)>, open: Vec<Vec<u8>>, asked: Vec<Key>, others: Store }
+/// that never change. `lost`: a block that the server does not have, `fetched`: which ones it was asked for.
+priv struct Fake {
+    at: u64, first: u64, blocks: Vec<Vec<u8>>, stands: Vec<Vec<(Key, u64)>>, now: Vec<(Key, u64)>, open: Vec<Vec<u8>>, asked: Vec<Key>, others: Store,
+    lost: u64 = 0, fetched: Vec<u64> = [],
+}
 
 priv const SECRET: Key = key("Secret1111111111111111111111111111111111111")
 /// A lookup table of that chain. It has one address, that of wallet 5.
@@ -85,7 +88,8 @@ priv fn Fake.shut(mut f: Fake) -> Vec<u8> {
 /// What the state server says: every account exactly as it was at the end of its newest snapshot.
 priv fn Fake.answers(mut f: Fake, move ask: Ask) -> Answer {
     if ask.block > 0 {
-        let there = ask.block >= f.first && ask.block <= f.last()
+        f.fetched.push(ask.block)
+        let there = ask.block >= f.first && ask.block <= f.last() && ask.block != f.lost
         return Answer { slot: 0, keys: [], accounts: [], block: ask.block, frame: if there { f.blocks[ask.block - f.first].clone() } else { [] }, number: ask.number }
     }
     let accounts: Vec<Option<Account>> = []
@@ -150,6 +154,67 @@ test "an engine that starts from a snapshot knows every wallet that the blocks s
     f.serves(mut l, true)
     assert l.fill.at == 102 && l.fill.failed == 1 && l.fill.shaky + l.fill.unknown == 0
     assert l.bank.store.sure(who(3)) && l.bank.store.balance(who(3)) == 30 * SOL - 5_000
+}
+
+/// How often the log says so.
+priv fn noted(l: Live, words: str) -> u64 {
+    let n: u64 = 0
+    for one in l.fill.notes { if one.contains(words) { n += 1 } }
+    n
+}
+
+/// Lets so many nanoseconds go by for an engine that waits for blocks.
+priv fn waits(mut l: Live, ns: u64) {
+    let .Some(hole) = l.fill.hole.take() else { return }
+    hole.since -= ns
+    l.fill.hole = .Some(move hole)
+}
+
+test "blocks that the node still has to dig are waited for, and nothing that happened in them is lost" {
+    let (f, l) = begun()?
+    // A coin that is traded, with the price of now.
+    l.market.births(l.bank.store, [birth(who(7), who(8))])
+    let coin = l.market.find(who(7)) ?? NO_PLACE
+    assert l.market.coins[coin].followed
+    // The line breaks for three blocks, and the server does not have the one in the middle either.
+    for mark in 2u8..5 { f.sends(who(1), who(2), SOL, mark, false); let _ = f.shut() }
+    f.sends(who(2), who(3), SOL, 5, false)
+    f.lost = 103
+    l.receive(f.shut())
+    for i in 0..3 * FILL_TRIES {
+        l.fill.pause = 0
+        f.serves(mut l, true)
+        // The block comes forty seconds later.
+        if i == FILL_TRIES { waits(mut l, 40_000_000_000) }
+    }
+    assert l.fill.phase == .Run && l.fill.at == 101 && l.fill.base == 100 && l.bank.store.sure(who(1)) && noted(l, "103") == 1
+    // What has come is not fetched again.
+    let (times, others) = (0u64, 0u64)
+    for one in f.fetched { if one == 103 { times += 1 }; if one == 102 || one == 104 { others += 1 } }
+    assert times == 3 * FILL_TRIES && others == 2
+    f.lost = 0
+    l.fill.pause = 0
+    f.serves(mut l, true)
+    assert l.fill.at == 105 && l.fill.base == 100 && l.bank.store.balance(who(1)) == f.has(105, who(1)) && l.bank.store.balance(who(3)) == f.has(105, who(3))
+    // Every transaction has run, no account is in doubt, and no price is an old one.
+    assert l.fill.fine == 5 && l.fill.shaky + l.fill.unknown == 0 && l.bank.store.sure(who(2)) && l.market.coins[coin].followed
+}
+
+test "blocks that nobody has are given up after a while, and the engine begins behind them" {
+    let (f, l) = begun()?
+    for mark in 2u8..4 { f.sends(who(1), who(2), SOL, mark, false); let _ = f.shut() }
+    f.sends(who(1), who(2), SOL, 4, false)
+    f.lost = 102
+    l.receive(f.shut())
+    for _ in 0..2 * FILL_TRIES { l.fill.pause = 0; f.serves(mut l, true) }
+    assert l.fill.phase == .Run && l.fill.at == 101 && noted(l, "waiting for the block 102") == 1 && noted(l, "the server does not have the block") == 0
+    waits(mut l, FILL_DIG_NS)
+    // As long as the server's snapshot is from before the hole there is no other beginning.
+    for _ in 0..4 * FILL_TRIES { l.fill.pause = 0; f.serves(mut l, true) }
+    assert l.fill.phase != .Run && noted(l, "the server does not have the block 102") == 1
+    f.at = 103
+    for _ in 0..2 * FILL_TRIES { l.fill.pause = 0; f.serves(mut l, true) }
+    assert l.fill.phase == .Run && l.fill.base == 103 && l.fill.at == 104 && l.bank.store.balance(who(1)) == f.has(104, who(1))
 }
 
 /// A program that goes through only if the clock shows the time which the instruction names.
