@@ -65,7 +65,7 @@ impl Units {
         Some(Self { decimals, factor })
     }
 
-    fn text(&self, amount: u64) -> String {
+    pub(crate) fn text(&self, amount: u64) -> String {
         let one = 10_f64.powi(self.decimals.into());
         let scaled = match self.factor {
             Factor::One => return format_ui_amount_string(amount, self.decimals),
@@ -166,7 +166,7 @@ pub(super) fn plain_units(db: &StateDb, mints: &[Key]) -> anyhow::Result<(MintUn
 }
 
 /// The units of `mints` for a value of `slot`. Those that depend on the time are known only at the exact slot.
-pub(super) fn units_at(db: &StateDb, mints: &[Key], slot: u64) -> anyhow::Result<MintUnits> {
+pub(crate) fn units_at(db: &StateDb, mints: &[Key], slot: u64) -> anyhow::Result<MintUnits> {
     let (mut units, timed) = plain_units(db, mints)?;
     if !timed.is_empty() {
         let read = db.read_exact(&[&timed[..], &[SYSVAR_CLOCK_ID]].concat())?;
@@ -205,7 +205,7 @@ pub(super) fn add_timed(units: &mut MintUnits, timed: &[Key], rows: &[Option<Arc
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::super::tests::make_mint_data;
     use super::*;
 

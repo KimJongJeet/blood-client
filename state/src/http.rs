@@ -10,6 +10,7 @@ use crate::proof::{
     PROOF_TIER_L1,
 };
 use crate::rpc::exact::{self, NotExact, ReadAt};
+use crate::rpc::units::units_at;
 use crate::rpc::{
     handle_rpc_get, handle_rpc_options, handle_rpc_post, RpcEngine, RpcGetQuery,
 };
@@ -1046,6 +1047,9 @@ struct TokenAccountItemResponse {
     lamports: u64,
     data_base64: String,
     decimals: Option<u8>,
+    /// The amount for the eye. A mint can say that its amounts are multiplied, or that they grow with interest.
+    /// `None` if it is not known what the mint says at `slot`.
+    ui_amount_string: Option<String>,
     /// Whether the account is known exactly as it was at `slot`.
     exact: bool,
 }
@@ -3958,6 +3962,7 @@ fn read_owner_tokens(
 
     let owner_b58 = encode_pubkey(owner);
     let exact_slot = read.exact_slot;
+    let units = units_at(db, &mints, exact_slot)?;
     let tokens = entries
         .into_iter()
         .zip(read.accounts)
@@ -3968,17 +3973,20 @@ fn read_owner_tokens(
             if holder != *owner {
                 return None;
             }
+            // The value of an account in doubt is right at an older slot.
+            let slot = if account.exact { account.slot.min(exact_slot) } else { row.slot };
+            let units = units.get(&mint).filter(|units| units.is_plain() || slot == exact_slot);
             Some(TokenAccountItemResponse {
                 pubkey: encode_pubkey(&entry.token_account),
                 mint: encode_pubkey(&mint),
                 owner: owner_b58.clone(),
                 amount: amount.to_string(),
                 program: encode_pubkey(&row.owner),
-                // The value of an account in doubt is right at an older slot.
-                slot: if account.exact { account.slot.min(exact_slot) } else { row.slot },
+                slot,
                 lamports: row.lamports,
                 data_base64: base64::engine::general_purpose::STANDARD.encode(&row.data),
                 decimals: mint_decimals.get(&mint).copied(),
+                ui_amount_string: units.map(|units| units.text(amount)),
                 exact: account.exact,
             })
         })
@@ -7188,6 +7196,61 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         record(db, 102, 101, &[sure]);
         db.apply_layer(layer(101, 102, &[(sure, row(6))]), false).unwrap();
         assert_eq!(read().await, (102, false, vec![token("6", 102, true), token("7", 100, true)]));
+    }
+
+    #[tokio::test]
+    async fn the_token_list_writes_each_amount_the_way_its_mint_says() {
+        use crate::db::SYSVAR_CLOCK_ID;
+        use crate::rpc::units::tests::{mint_with, multiplier};
+        use serde_json::json;
+
+        let (base, state, _dir) = spawn_test_server("").await;
+        let (alice, plain, shares, unknown) = ([0x41u8; 32], [0x42u8; 32], [0x43u8; 32], [0x44u8; 32]);
+        let row = |mint: [u8; 32], amount: u64| {
+            let mut data = vec![0u8; 165];
+            data[..32].copy_from_slice(&mint);
+            data[32..64].copy_from_slice(&alice);
+            data[64..72].copy_from_slice(&amount.to_le_bytes());
+            data[108] = 1;
+            StoredAccount { slot: 90, data, ..mint_with(0, 0, &[]) }
+        };
+        let clock = |now: i64| {
+            let data = [&[0; 32][..], &now.to_le_bytes()].concat();
+            (SYSVAR_CLOCK_ID, StoredAccount { data, ..mint_with(0, 0, &[]) })
+        };
+        // The shares are split by ten when the clock shows 1,000.
+        let split = StoredAccount { slot: 90, ..mint_with(8, 1, &[multiplier(1.0, 1_000, 10.0)]) };
+        snapshot(&state.db, 100, &[
+            (plain, StoredAccount { slot: 90, ..mint_with(6, 1, &[]) }),
+            (shares, split),
+            ([1; 32], row(plain, 2_500_000)),
+            ([2; 32], row(shares, 150_000_000)),
+            ([3; 32], row(unknown, 7)),
+            clock(999),
+        ]);
+        let read = || async {
+            let url = format!("{base}/state/tokens/{}", encode_pubkey(&alice));
+            let list: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+            let of = |token: &Value| ["amount", "decimals", "uiAmountString"].map(|name| token[name].clone());
+            list["tokens"].as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+        };
+        let expected = |shown: &str| {
+            [
+                [json!("150000000"), json!(8), json!(shown)],
+                [json!("2500000"), json!(6), json!("2.5")],
+                [json!("7"), Value::Null, Value::Null],
+            ]
+        };
+        assert_eq!(read().await, expected("1.5"));
+        snapshot(&state.db, 101, &[clock(1_000)]);
+        assert_eq!(read().await, expected("15"));
+
+        // An amount that is right at an older slot is not multiplied by what the mint says now.
+        crate::exact_tests::record(&state.db, 102, 101, &[[2; 32]]);
+        crate::exact_tests::record(&state.db, 103, 102, &[]);
+        let next = crate::exact_tests::layer(102, 103, &[clock(1_001)]);
+        state.db.apply_layer(next, false).unwrap();
+        assert_eq!(read().await[0], [json!("150000000"), json!(8), Value::Null]);
     }
 
     /// What the proof routes serve has to hold in the verifier that visitors use, so it is kept in the file

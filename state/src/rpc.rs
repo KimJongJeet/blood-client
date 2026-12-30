@@ -15,7 +15,7 @@ mod refusal;
 mod signatures;
 mod supply;
 mod transactions;
-mod units;
+pub(crate) mod units;
 mod votes;
 
 use self::blocks::{is_lasting, SampleCache};
