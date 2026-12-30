@@ -9,6 +9,7 @@ mod lowest_fees;
 mod outbox;
 
 use crate::db::StateDb;
+use crate::grpc::StreamBlock;
 use crate::rpc::DataSlice;
 use crate::solana::{count_bincode_entries_and_txs, parse_transaction_with_lookup};
 use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta, SpecTxOutcome};
@@ -503,39 +504,37 @@ impl Default for SpecStatsInner {
     }
 }
 
-/// Real-time events broadcast from `SubscriptionHub` to active Yellowstone Dragon's Mouth gRPC
-/// streams (allocated and emitted ONLY when at least one gRPC subscriber is connected).
-#[derive(Debug, Clone)]
+/// What the hub tells the streams of Yellowstone's gRPC, if there are any.
+#[derive(Debug)]
 pub enum GrpcStreamEvent {
+    /// The first part of a block is here.
     EarlySlot {
         slot: u64,
         parent: u64,
     },
-    EarlyBatch {
-        slot: u64,
-        txs: Vec<EarlyTxEvent>,
-    },
+    /// Values that the engine has in the middle of a block, if it was checked shortly before.
     SpecDelta {
-        slot: u64,
-        #[allow(dead_code)]
-        parent_slot: u64,
-        #[allow(dead_code)]
-        set_idx: u32,
-        txs: Vec<LiveTxEvent>,
         accounts: Vec<LiveAccountChange>,
+        /// The version of the first one. Every other one has the next.
+        version: u64,
     },
+    /// A slot that comes to nothing.
     SpecRollback {
         slot: u64,
         parent_slot: u64,
-        #[allow(dead_code)]
         reason: u8,
     },
+    /// A recorded block. Nobody knows yet what became of its transactions.
     ConfirmedBlock {
-        block: LiveBlockEvent,
-        txs: Vec<LiveTxEvent>,
+        block: StreamBlock,
+    },
+    /// An older block with those of its transactions whose results are known.
+    Results {
+        block: StreamBlock,
     },
     AccountUpdates {
         accounts: Vec<LiveAccountChange>,
+        version: u64,
     },
 }
 
@@ -1083,17 +1082,58 @@ impl Told {
 pub struct Watched {
     pub accounts: HashSet<[u8; 32]>,
     pub programs: HashSet<[u8; 32]>,
+    /// The transactions of every new block.
+    pub transactions: bool,
+    /// What became of the transactions of older blocks.
+    pub results: bool,
 }
 
 /// Keeps in the hub what a gRPC stream wants to hear about, until it is dropped.
 pub struct StreamWatch {
     hub: Arc<SubscriptionHub>,
-    id: u64,
+    watched: Watched,
 }
 
 impl Drop for StreamWatch {
     fn drop(&mut self) {
-        self.hub.stream_watches.write().remove(&self.id);
+        self.hub.stream_watches.write().remove(&self.watched);
+    }
+}
+
+/// How many gRPC streams want to hear about something. One stream can name a hundred thousand accounts, so they are
+/// not put together anew for every block.
+#[derive(Debug, Default)]
+struct StreamWatches {
+    accounts: HashMap<[u8; 32], usize>,
+    programs: HashMap<[u8; 32], usize>,
+    transactions: usize,
+    results: usize,
+}
+
+impl StreamWatches {
+    fn add(&mut self, watched: &Watched) {
+        for (counts, keys) in [(&mut self.accounts, &watched.accounts), (&mut self.programs, &watched.programs)] {
+            for key in keys {
+                *counts.entry(*key).or_default() += 1;
+            }
+        }
+        self.transactions += usize::from(watched.transactions);
+        self.results += usize::from(watched.results);
+    }
+
+    fn remove(&mut self, watched: &Watched) {
+        for (counts, keys) in [(&mut self.accounts, &watched.accounts), (&mut self.programs, &watched.programs)] {
+            for key in keys {
+                if let Some(count) = counts.get_mut(key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        counts.remove(key);
+                    }
+                }
+            }
+        }
+        self.transactions -= usize::from(watched.transactions);
+        self.results -= usize::from(watched.results);
     }
 }
 
@@ -1128,6 +1168,8 @@ pub struct SubscriptionHub {
     waiting_bytes: Arc<AtomicUsize>,
     next_client_id: AtomicU64,
     next_sub_id: AtomicU64,
+    /// Every account update for the gRPC streams has a higher number than all before it, also after a restart.
+    next_version: AtomicU64,
     notifications_sent: AtomicU64,
     processed_subs: AtomicU64,
     blood_state_tx: broadcast::Sender<Arc<String>>,
@@ -1142,7 +1184,7 @@ pub struct SubscriptionHub {
     spec_stats: parking_lot::RwLock<SpecStatsInner>,
     /// For what the engine does not say about an account.
     db: OnceLock<Arc<StateDb>>,
-    stream_watches: parking_lot::RwLock<HashMap<u64, Watched>>,
+    stream_watches: parking_lot::RwLock<StreamWatches>,
     told: parking_lot::Mutex<Told>,
 }
 
@@ -1179,7 +1221,7 @@ pub enum NoSocket {
 }
 
 /// All addresses of one line: an IPv6 network has more of them than anybody can count.
-fn line_of(address: IpAddr) -> IpAddr {
+pub(crate) fn line_of(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V4(address) => IpAddr::V4(address),
         IpAddr::V6(address) => {
@@ -1205,6 +1247,9 @@ impl SubscriptionHub {
             waiting_bytes: Arc::default(),
             next_client_id: AtomicU64::new(1),
             next_sub_id: AtomicU64::new(1),
+            next_version: AtomicU64::new(
+                SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64,
+            ),
             notifications_sent: AtomicU64::new(0),
             processed_subs: AtomicU64::new(0),
             blood_state_tx,
@@ -1569,7 +1614,7 @@ impl SubscriptionHub {
 
         // STRICT HONESTY INVARIANT:
         // NEVER emit `Unknown` (unexecuted / unsure) transactions or fabricate `"SpecExecutionFailed"`
-        // on `logsSubscribe`, `signatureSubscribe`, or Yellowstone gRPC transaction streams!
+        // on `logsSubscribe` or `signatureSubscribe`!
         // Only genuinely executed `Ok` or `Failed(Some(real_err))` transactions are emitted.
         let live_txs: Vec<LiveTxEvent> = delta
             .txs
@@ -1600,15 +1645,11 @@ impl SubscriptionHub {
             })
             .collect();
 
-        // 2. Yellowstone gRPC PROCESSED stream push (filtered strictly to `commitment == 0` in grpc.rs).
-        if need_grpc && (!live_txs.is_empty() || !live_accounts.is_empty()) {
-            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::SpecDelta {
-                slot: delta.slot,
-                parent_slot: delta.parent_slot,
-                set_idx: delta.set_idx,
-                txs: live_txs.clone(),
-                accounts: live_accounts.clone(),
-            }));
+        // 2. The gRPC streams for `processed` get the accounts. What became of a transaction they hear when it is sure.
+        if need_grpc && !live_accounts.is_empty() {
+            let accounts = live_accounts.clone();
+            let version = self.versions(&accounts);
+            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::SpecDelta { accounts, version }));
         }
 
         // 3. WebSocket `Commitment::Processed` ONLY push for accountSubscribe, programSubscribe,
@@ -2300,27 +2341,72 @@ impl SubscriptionHub {
 
     /// Everything that somebody wants to hear about, over WebSocket or gRPC.
     pub fn watched(&self) -> Watched {
-        let mut watched = Watched::default();
-        {
-            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            watched.accounts.extend(inner.account_subs.keys());
-            watched.programs.extend(inner.program_subs.keys());
-        }
-        for stream in self.stream_watches.read().values() {
-            watched.accounts.extend(&stream.accounts);
-            watched.programs.extend(&stream.programs);
-        }
+        let mut watched = {
+            let streams = self.stream_watches.read();
+            Watched {
+                accounts: streams.accounts.keys().copied().collect(),
+                programs: streams.programs.keys().copied().collect(),
+                transactions: streams.transactions > 0,
+                results: streams.results > 0,
+            }
+        };
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        watched.accounts.extend(inner.account_subs.keys());
+        watched.programs.extend(inner.program_subs.keys());
         watched
     }
 
-    /// The filters of a gRPC stream. They count as long as the returned value lives.
+    /// Whether somebody watches an account by its address.
+    pub fn watches_account(&self, account: &[u8; 32]) -> bool {
+        self.stream_watches.read().accounts.contains_key(account)
+            || self.inner.read().unwrap_or_else(|e| e.into_inner()).account_subs.contains_key(account)
+    }
+
+    /// Whether somebody watches the accounts of this program.
+    pub fn watches_program(&self, program: &[u8; 32]) -> bool {
+        self.stream_watches.read().programs.contains_key(program)
+            || self.inner.read().unwrap_or_else(|e| e.into_inner()).program_subs.contains_key(program)
+    }
+
+    /// Whether somebody watches the accounts of any program.
+    pub fn watches_programs(&self) -> bool {
+        !self.stream_watches.read().programs.is_empty()
+            || !self.inner.read().unwrap_or_else(|e| e.into_inner()).program_subs.is_empty()
+    }
+
+    /// What a gRPC stream has asked for. It counts as long as the returned value lives.
     pub fn watch_for_stream(self: &Arc<Self>, watched: Watched) -> StreamWatch {
-        let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
-        self.stream_watches.write().insert(id, watched);
-        StreamWatch {
-            hub: Arc::clone(self),
-            id,
-        }
+        self.stream_watches.write().add(&watched);
+        StreamWatch { hub: Arc::clone(self), watched }
+    }
+
+    /// Takes a version for each of the updates, and says the first one.
+    fn versions(&self, accounts: &[LiveAccountChange]) -> u64 {
+        self.next_version.fetch_add(accounts.len() as u64, Ordering::Relaxed)
+    }
+
+    pub fn has_streams(&self) -> bool {
+        self.grpc_tx.receiver_count() > 0
+    }
+
+    /// Whether a gRPC stream wants the transactions of new blocks.
+    pub fn wants_transactions(&self) -> bool {
+        self.stream_watches.read().transactions > 0
+    }
+
+    /// Whether a gRPC stream wants to know what became of transactions.
+    pub fn wants_results(&self) -> bool {
+        self.stream_watches.read().results > 0
+    }
+
+    /// Tells the gRPC streams of a new block.
+    pub fn publish_stream_block(&self, block: StreamBlock) {
+        let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::ConfirmedBlock { block }));
+    }
+
+    /// Tells the gRPC streams what became of the transactions of an older block.
+    pub fn publish_results(&self, block: StreamBlock) {
+        let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::Results { block }));
     }
 
     /// Delivers a BTAP v2 `EARLY_SLOT` notification exclusively to `Commitment::Processed`
@@ -2486,7 +2572,8 @@ impl SubscriptionHub {
         }
         if !for_streams.is_empty() {
             let accounts = for_streams;
-            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::AccountUpdates { accounts }));
+            let version = self.versions(&accounts);
+            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::AccountUpdates { accounts, version }));
         }
         let mut sent = 0u64;
         for (sender, msg) in deliveries {
@@ -2503,19 +2590,6 @@ impl SubscriptionHub {
     /// subscribers without blocking or awaiting while holding any lock. What it has written goes out on its
     /// own, see `publish_accounts`.
     pub fn publish_block(&self, block: &LiveBlockEvent, txs: &[LiveTxEvent]) {
-        if self.grpc_tx.receiver_count() > 0 {
-            let verified_grpc_txs: Vec<LiveTxEvent> = txs
-                .iter()
-                .filter(|tx| !is_unexecuted_or_synthetic_tx(tx))
-                .cloned()
-                .collect();
-            let _ = self
-                .grpc_tx
-                .send(Arc::new(GrpcStreamEvent::ConfirmedBlock {
-                    block: block.clone(),
-                    txs: verified_grpc_txs,
-                }));
-        }
         let rooted_slot = block.slot.saturating_sub(32);
         let mut deliveries: Vec<(Outbox, String)> = Vec::new();
         let mut matched_sig_tx_indices: Vec<usize> = Vec::new();
@@ -4545,7 +4619,7 @@ mod tests {
         }
         assert!(matches!(
             &*grpc_rx.try_recv().unwrap(),
-            GrpcStreamEvent::SpecDelta { slot: 555_001, .. }
+            GrpcStreamEvent::SpecDelta { accounts, .. } if accounts[0].slot == 555_001
         ));
 
         // Rollback broadcast + status snapshot invariants (rocksdb_writes == 0).
@@ -4661,15 +4735,8 @@ mod tests {
             "Unknown spec tx must NEVER fire logsNotification or signatureNotification"
         );
 
-        // 3. Yellowstone gRPC SpecDelta MUST NOT carry Unknown txs!
-        if let Ok(ev) = grpc_rx.try_recv() {
-            if let GrpcStreamEvent::SpecDelta { txs, .. } = &*ev {
-                assert!(
-                    txs.is_empty(),
-                    "Yellowstone gRPC SpecDelta must NEVER emit Unknown txs, got: {txs:?}"
-                );
-            }
-        }
+        // 3. The gRPC streams hear of no transaction here.
+        assert!(grpc_rx.try_recv().is_err());
 
         // 4. Genuine Failed(Some(real_err)) DOES emit real error string (never SpecExecutionFailed)!
         let sig_fail = [0x92u8; 64];

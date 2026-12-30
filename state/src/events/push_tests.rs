@@ -290,8 +290,8 @@ fn early_results_go_out_only_shortly_after_the_engine_was_checked() {
     bench.hub.publish_spec_delta(&frame(200 + EARLY_TRUST_SLOTS));
     let methods: HashSet<_> = bench.messages().iter().map(|m| m["method"].as_str().unwrap().to_string()).collect();
     assert_eq!(methods, ["signatureNotification", "logsNotification"].map(String::from).into());
-    let GrpcStreamEvent::SpecDelta { txs, .. } = &*streams.try_recv().unwrap() else { panic!("no delta") };
-    assert_eq!(txs.len(), 1);
+    let GrpcStreamEvent::SpecDelta { accounts, .. } = &*streams.try_recv().unwrap() else { panic!("no delta") };
+    assert_eq!(accounts.len(), 1);
     let delta = told();
     assert_eq!((&delta["txs"][0]["status"], &delta["txs"][0]["err"]), (&json!("ok"), &Value::Null));
     assert_eq!(delta["accounts"][0]["lamports"], 5);

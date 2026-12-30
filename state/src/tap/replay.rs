@@ -347,6 +347,8 @@ mod tests {
         }
         let hub = Arc::new(SubscriptionHub::new());
         let mut events = hub.subscribe_grpc();
+        let (client, mut inbox) = hub.register_client().unwrap();
+        hub.subscribe_slot(client).unwrap();
         let (live, missed, committer) =
             spawn_ordered_block_committer(committer_deps(Arc::clone(&db), Arc::clone(&hub)));
         for (slot, parent) in [(1_001, 1_000), (1_002, 1_001), (1_010, 1_009)] {
@@ -378,18 +380,21 @@ mod tests {
             assert!(files.join("1002-1010.taken").exists() && !files.join("1002-1010.btap").exists());
         }
 
-        // Subscribers have heard of the live blocks only.
+        // The gRPC streams have heard of all of them once, other subscribers of the live ones only.
         let mut heard = Vec::new();
         while let Ok(event) = events.try_recv() {
-            if let GrpcStreamEvent::ConfirmedBlock { block, .. } = event.as_ref() {
+            if let GrpcStreamEvent::ConfirmedBlock { block } = event.as_ref() {
                 heard.push(block.slot);
             }
         }
-        assert_eq!(heard, [1_001, 1_002, 1_010]);
+        assert_eq!(heard[..3], [1_001, 1_002, 1_010]);
+        assert_eq!(std::iter::from_fn(|| inbox.try_recv().ok()).count(), 3);
         assert_eq!(db.indexed_slot(), 1_010);
         let asked = node.asked.lock().unwrap().clone();
-        let recorded = db.chain_blocks(0, u64::MAX, 100).unwrap();
-        (db, asked, recorded.iter().map(|block| block.slot).collect())
+        let recorded: Vec<u64> = db.chain_blocks(0, u64::MAX, 100).unwrap().iter().map(|block| block.slot).collect();
+        heard.sort_unstable();
+        assert_eq!(heard, recorded);
+        (db, asked, recorded)
     }
 
     #[tokio::test]

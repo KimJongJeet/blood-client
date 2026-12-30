@@ -194,10 +194,10 @@ impl Wanted {
 }
 
 /// Whether an account belongs to a token program and is a token account that is in use.
-pub(super) fn is_token_account(account: &StoredAccount) -> bool {
-    match account.owner {
-        SPL_TOKEN_PROGRAM_ID => account.data.len() == 165 && is_used_token_account(&account.data),
-        TOKEN_2022_PROGRAM_ID => is_used_token_account(&account.data),
+pub(crate) fn is_token_account(owner: &[u8; 32], data: &[u8]) -> bool {
+    match *owner {
+        SPL_TOKEN_PROGRAM_ID => data.len() == 165 && is_used_token_account(data),
+        TOKEN_2022_PROGRAM_ID => is_used_token_account(data),
         _ => false,
     }
 }

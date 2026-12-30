@@ -4,6 +4,7 @@ use crate::db::{is_bpf_loader_program, StaleMarkPolicy, StateDb};
 use crate::events::{
     EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, SubscriptionHub,
 };
+use crate::grpc::{StreamBlock, StreamTx};
 use crate::jito::is_jito_tip_account;
 use crate::proof::{FecSetProof, StoredBlockProof};
 use crate::schedule::ScheduleManager;
@@ -602,20 +603,15 @@ fn watched_among<'a>(
     hub: &SubscriptionHub,
     written: impl Iterator<Item = &'a [u8; 32]>,
 ) -> Result<Vec<[u8; 32]>> {
-    let watched = hub.watched();
-    if watched.accounts.is_empty() && watched.programs.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut seen: HashSet<[u8; 32]> = HashSet::new();
-    let (mut found, others): (Vec<[u8; 32]>, Vec<[u8; 32]>) = written
-        .copied()
-        .filter(|key| seen.insert(*key))
-        .partition(|key| watched.accounts.contains(key));
-    if !watched.programs.is_empty() {
+    let (mut found, others): (Vec<[u8; 32]>, Vec<[u8; 32]>) =
+        written.copied().filter(|key| seen.insert(*key)).partition(|key| hub.watches_account(key));
+    if hub.watches_programs() {
         let rows = db.multi_get_accounts_arc(&others)?;
-        let of_programs = others.into_iter().zip(rows).filter(|(_, row)| {
-            row.as_ref().is_some_and(|row| watched.programs.contains(&row.owner))
-        });
+        let of_programs = others
+            .into_iter()
+            .zip(rows)
+            .filter(|(_, row)| row.as_ref().is_some_and(|row| hub.watches_program(&row.owner)));
         found.extend(of_programs.map(|(key, _)| key));
     }
     // What does not fit into one question comes with the next layer.
@@ -642,16 +638,20 @@ fn build_tx_mentions(parsed: &ParsedTx) -> Vec<[u8; 32]> {
     out
 }
 
+/// `hub` hears of a block that is new. `streams` is the hub too, but only its gRPC streams hear of the block.
 fn prepare_and_persist_block(
     db: &Arc<StateDb>,
     block: BtapBlock,
     snapshot_active: bool,
     hub: Option<&SubscriptionHub>,
+    streams: Option<&SubscriptionHub>,
     zk: Option<&ZkWatcher>,
 ) -> Result<PreparedBlockPublish> {
     let slot = block.slot;
     let block_time = block.block_time;
     let has_subs = hub.map_or(false, |h| h.has_live_consumers());
+    let streams = streams.filter(|hub| hub.has_streams());
+    let mut stream_txs = streams.filter(|hub| hub.wants_transactions()).map(|_| Vec::new());
 
     // 1. Parse all raw transactions on the isolated 2-thread tap-parse Rayon pool using `StateDb`'s
     // in-RAM 64-shard `AltTableCache` (zero repeated RocksDB ALT lookups across 400+ block txs),
@@ -723,6 +723,10 @@ fn prepare_and_persist_block(
             if let Some(&fee_payer) = parsed.signers.first() {
                 vote_writable.push(fee_payer);
             }
+            if let Some(txs) = &mut stream_txs {
+                let keys = build_tx_mentions(&parsed);
+                txs.push(StreamTx::new(parsed.signatures[0], tx_index, true, keys, raw.clone()));
+            }
             if has_vote_subs {
                 vote_raw_txs.push(raw);
             }
@@ -744,6 +748,9 @@ fn prepare_and_persist_block(
             if unresolved_alt_seen.insert(alt_pk) {
                 unresolved_alt_keys.push(alt_pk);
             }
+        }
+        if let Some(txs) = &mut stream_txs {
+            txs.push(StreamTx::new(sig, tx_index, false, indexed_keys.clone(), raw.clone()));
         }
         signatures.push(encode_signature(&sig));
         stored_txs.push(StoredTx {
@@ -794,6 +801,21 @@ fn prepare_and_persist_block(
                 hub_ref.publish_votes_from_raw_txs(&vote_raw_txs);
             }
         }
+    }
+
+    if let Some(hub) = streams {
+        let parent = db.chain_block(block.parent_slot).ok().flatten();
+        hub.publish_stream_block(StreamBlock {
+            slot,
+            parent_slot: block.parent_slot,
+            blockhash: block.blockhash,
+            parent_blockhash: parent.map(|parent| parent.blockhash),
+            block_time,
+            block_height: db.block_height_at(block.parent_slot).map(|height| height + 1),
+            tx_count: block.tx_count,
+            txs: stream_txs,
+            taken: Arc::default(),
+        });
     }
 
     // 1b. Tell the watcher of Light which transactions came by.
@@ -1068,6 +1090,7 @@ pub fn process_block_with_zk(
         db,
         block,
         snapshot_active,
+        hub.as_deref(),
         hub.as_deref(),
         zk.as_deref(),
     )?;
@@ -1419,8 +1442,8 @@ fn write_aside(slot: u64, write: impl FnOnce() -> Result<()> + Send + 'static) {
 /// `EARLY_SLOT` / `EARLY_BATCH` frames during RocksDB block persistence while strictly preserving
 /// sequential slot commit order.
 ///
-/// The second channel takes blocks that were missed. They are recorded between the live ones, and nobody is told
-/// about them: for subscribers and for the fee oracles they are too old.
+/// The second channel takes blocks that were missed. They are recorded between the live ones, and only the gRPC
+/// streams are told about them: for other subscribers and for the fee oracles they are too old.
 fn spawn_ordered_block_committer(
     deps: BlockCommitterDeps,
 ) -> (
@@ -1462,6 +1485,7 @@ fn spawn_ordered_block_committer(
                     block,
                     snap_busy,
                     live.then_some(hub_clone.as_ref()),
+                    Some(hub_clone.as_ref()),
                     live.then_some(zk_clone.as_ref()),
                 )
             })
@@ -2338,7 +2362,7 @@ mod tests {
             raw_txs: vec![tx_vote, tx_ab, tx_dex],
         };
 
-        let prepared = prepare_and_persist_block(&db, block, false, Some(&hub), None).unwrap();
+        let prepared = prepare_and_persist_block(&db, block, false, Some(&hub), None, None).unwrap();
         assert_eq!(prepared.report.slot, 701);
         assert_eq!(prepared.report.stored_txs, 2);
 

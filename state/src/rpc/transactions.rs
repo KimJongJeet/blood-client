@@ -121,7 +121,10 @@ impl TxForm {
                 meta.insert("returnData".to_string(), returned);
             }
             if let Some(parsed) = parsed.filter(|_| !is_words && self.max_version.is_some()) {
-                meta.insert("loadedAddresses".to_string(), loaded_addresses(&parsed));
+                let (writable, readonly) = loaded_addresses(&parsed);
+                let names = |keys: &[[u8; 32]]| keys.iter().map(encode_pubkey).collect::<Vec<_>>();
+                let loaded = json!({ "writable": names(writable), "readonly": names(readonly) });
+                meta.insert("loadedAddresses".to_string(), loaded);
             }
         }
         self.whole(tx, transaction, meta)
@@ -214,7 +217,7 @@ fn signatures(parsed: &ParsedTx) -> Vec<String> {
 }
 
 /// What `tx` did among what the transactions of its block did. It only counts with the result that the peers have told.
-pub(super) fn effect_of<'e, 'a>(tx: &StoredTx, effects: &'e [Effect<'a>]) -> Option<&'e Effect<'a>> {
+pub(crate) fn effect_of<'e, 'a>(tx: &StoredTx, effects: &'e [Effect<'a>]) -> Option<&'e Effect<'a>> {
     let at = effects.binary_search_by_key(&tx.tx_index, |effect| effect.place).ok()?;
     Some(&effects[at]).filter(|effect| tx.exec_verified && is_same(tx.err.as_deref(), effect.err))
 }
@@ -253,7 +256,7 @@ fn meta(tx: &StoredTx, effect: Option<&Effect<'_>>) -> Value {
     })
 }
 
-fn balances_after(effect: &Effect<'_>) -> Vec<u64> {
+pub(crate) fn balances_after(effect: &Effect<'_>) -> Vec<u64> {
     let mut sums = effect.before.clone();
     for (account, sum) in &effect.after {
         sums[usize::from(*account)] = *sum;
@@ -337,7 +340,7 @@ fn instruction_in_words(
 }
 
 /// How many signers there are, how many of them are read only, and how many of the other accounts.
-fn header(raw: &[u8], parsed: &ParsedTx) -> Option<[u8; 3]> {
+pub(crate) fn header(raw: &[u8], parsed: &ParsedTx) -> Option<[u8; 3]> {
     let at = match parsed.tx_version {
         Some(1) => 1,
         // The number of signatures is one byte long, because there are never more than 127.
@@ -388,10 +391,8 @@ fn add_version_parts(message: &mut Value, tx: &StoredTx, parsed: &ParsedTx) {
     match parsed.tx_version {
         Some(0) => message["addressTableLookups"] = lookups(parsed),
         Some(1) => {
-            // The first bit of the mask behind the header says whether a priority fee is given at all.
-            let has_fee = tx.raw.get(4).is_some_and(|mask| mask & 1 != 0);
             message["transactionConfig"] = json!({
-                "priorityFee": has_fee.then_some(parsed.priority_fee_lamports),
+                "priorityFee": priority_fee(&tx.raw, parsed),
                 "computeUnitLimit": parsed.compute_unit_limit,
                 "loadedAccountsDataSizeLimit": parsed.loaded_accounts_data_size_limit,
                 "heapSize": parsed.heap_size,
@@ -399,6 +400,12 @@ fn add_version_parts(message: &mut Value, tx: &StoredTx, parsed: &ParsedTx) {
         }
         _ => {}
     }
+}
+
+/// The priority fee of a message of version 1. The first bit of the mask behind the header says whether one is given at
+/// all.
+pub(crate) fn priority_fee(raw: &[u8], parsed: &ParsedTx) -> Option<u64> {
+    raw.get(4).is_some_and(|mask| mask & 1 != 0).then_some(parsed.priority_fee_lamports)
 }
 
 fn lookups(parsed: &ParsedTx) -> Value {
@@ -412,12 +419,11 @@ fn lookups(parsed: &ParsedTx) -> Value {
     Value::Array(lookups.collect())
 }
 
-fn loaded_addresses(parsed: &ParsedTx) -> Value {
-    let loaded: Vec<String> =
-        parsed.all_keys[parsed.static_key_count..].iter().map(encode_pubkey).collect();
+/// The addresses out of its lookup tables: those that it may write to, and the others.
+pub(crate) fn loaded_addresses(parsed: &ParsedTx) -> (&[[u8; 32]], &[[u8; 32]]) {
+    let loaded = &parsed.all_keys[parsed.static_key_count..];
     let writable: usize = parsed.lookups.iter().map(|lookup| lookup.writable_indexes.len()).sum();
-    let (writable, readonly) = loaded.split_at(writable.min(loaded.len()));
-    json!({ "writable": writable, "readonly": readonly })
+    loaded.split_at(writable.min(loaded.len()))
 }
 
 /// The accounts with what the transaction may do to them. Without its lookup tables only its own.

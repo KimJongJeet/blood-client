@@ -171,7 +171,7 @@ fn stand_of(state: &KeyState, row: &StoredAccount) -> Stand {
         return Stand::default();
     }
     let mut stand = Stand { lamports: row.lamports, ..Stand::default() };
-    if crate::db::programs::is_token_account(row) {
+    if crate::db::programs::is_token_account(&row.owner, &row.data) {
         let key = |at: usize| row.data[at..at + 32].try_into().unwrap();
         stand.purse = purse_print(state, &key(0), &key(32), &row.owner);
         stand.amount = u64::from_le_bytes(row.data[64..72].try_into().unwrap());

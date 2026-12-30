@@ -17,6 +17,7 @@ use crate::types::{decode_stored_tx, decode_signature, StoredTx, SPL_TOKEN_PROGR
 use anyhow::{ensure, Context, Result};
 use rocksdb::{BoundColumnFamily, FlushOptions, WriteOptions};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -226,6 +227,28 @@ impl StateDb {
             }
         }
         Ok(())
+    }
+
+    /// What the transactions of the blocks up to this slot did is in the store, or nobody will tell it any more.
+    pub fn judged_slot(&self) -> u64 {
+        self.judged.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_judged(&self, slot: u64) {
+        self.judged.fetch_max(slot, Ordering::AcqRel);
+    }
+
+    /// The stored transactions of a block in their order, with their results as far as those are known. `None` if one is
+    /// missing.
+    pub fn txs_with_results(&self, slot: u64) -> Result<Option<Vec<StoredTx>>> {
+        let Some(mut txs) = self.txs_in(slot)? else {
+            return Ok(None);
+        };
+        let mut results = self.results();
+        for tx in &mut txs {
+            (tx.exec_verified, tx.err) = results.of(slot, tx.tx_index)?;
+        }
+        Ok(Some(txs))
     }
 
     /// The stored transactions of a block in their order. `None` if one is missing: its row can name another block, which

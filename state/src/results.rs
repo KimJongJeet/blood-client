@@ -541,6 +541,54 @@ impl Raw<'_> {
     }
 }
 
+/// An error in the words of Solana's JSON, as Solana's bincode writes it. `None` if it is none that we know.
+pub fn error_in_bincode(json: &str) -> Option<Vec<u8>> {
+    let error = serde_json::from_str(json).ok()?;
+    let (name, fields) = name_and_fields(&error)?;
+    let mut out = number_of(name, &TRANSACTION_ERRORS)?;
+    match name {
+        "InstructionError" => {
+            out.push(small(fields.get(0)?)?);
+            let (name, fields) = name_and_fields(fields.get(1)?)?;
+            out.extend(number_of(name, &INSTRUCTION_ERRORS)?);
+            match name {
+                "Custom" => out.extend(u32::try_from(fields.as_u64()?).ok()?.to_le_bytes()),
+                // Older clients read a text here, and newer ones do not mind what follows.
+                "BorshIoError" => {
+                    let text = fields.as_str().unwrap_or_default();
+                    out.extend((text.len() as u64).to_le_bytes());
+                    out.extend(text.as_bytes());
+                }
+                _ => {}
+            }
+        }
+        "DuplicateInstruction" => out.push(small(fields)?),
+        "InsufficientFundsForRent" | "ProgramExecutionTemporarilyRestricted" => {
+            out.push(small(fields.get("account_index")?)?);
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
+/// An error without fields is only its name.
+fn name_and_fields(error: &serde_json::Value) -> Option<(&str, &serde_json::Value)> {
+    match error {
+        serde_json::Value::String(name) => Some((name, &serde_json::Value::Null)),
+        serde_json::Value::Object(parts) => parts.iter().next().map(|(name, fields)| (name.as_str(), fields)),
+        _ => None,
+    }
+}
+
+fn number_of(name: &str, names: &[&str]) -> Option<Vec<u8>> {
+    let number = names.iter().position(|known| *known == name)?;
+    Some((number as u32).to_le_bytes().to_vec())
+}
+
+fn small(number: &serde_json::Value) -> Option<u8> {
+    u8::try_from(number.as_u64()?).ok()
+}
+
 /// The names in the order of Solana's `TransactionError`. Those with fields are read apart.
 const TRANSACTION_ERRORS: [&str; 39] = [
     "AccountInUse",
@@ -767,6 +815,33 @@ pub(crate) mod tests {
         drop(db);
         let db = StateDb::open(dir.path(), 8).unwrap();
         assert_eq!(endings(&db, SLOT, 4), ["ok", CUSTOM_1_JSON, "ok", "?"]);
+    }
+
+    #[test]
+    fn an_error_is_written_as_it_was_read() {
+        let mut errors = Vec::new();
+        for number in (0..TRANSACTION_ERRORS.len() as u32).filter(|number| *number != 8) {
+            let fields: &[u8] = if [30, 31, 35].contains(&number) { &[7] } else { &[] };
+            errors.push([&number.to_le_bytes()[..], fields].concat());
+        }
+        for number in 0..INSTRUCTION_ERRORS.len() as u32 {
+            let fields: &[u8] = match number {
+                25 => &[1, 2, 3, 4],
+                44 => &[2, 0, 0, 0, 0, 0, 0, 0, b'n', b'o'],
+                _ => &[],
+            };
+            errors.push([&[8, 0, 0, 0, 5][..], &number.to_le_bytes(), fields].concat());
+        }
+        for bytes in errors {
+            let json = Raw(&bytes).transaction_error().unwrap();
+            assert_eq!(error_in_bincode(&json), Some(bytes), "{json}");
+        }
+        let without_text = error_in_bincode(r#"{"InstructionError":[0,"BorshIoError"]}"#);
+        assert_eq!(without_text.unwrap(), [8, 0, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let unknown = [r#"{"InstructionError":[0,"Never"]}"#, r#"{"InstructionError":[300,"InvalidArgument"]}"#];
+        for unknown in unknown.into_iter().chain(["", "null", "{}", r#""Never""#, r#""DuplicateInstruction""#]) {
+            assert_eq!(error_in_bincode(unknown), None, "{unknown}");
+        }
     }
 
     #[test]

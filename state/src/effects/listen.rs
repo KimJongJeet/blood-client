@@ -41,6 +41,7 @@ pub(super) type Waiting = Mutex<BTreeMap<u64, Vec<u8>>>;
 /// Runs until `stop`, or not at all with `STATE_EFFECTS=0`.
 pub async fn keep_effects_known(db: Arc<StateDb>, node_url: String, stop: Arc<AtomicBool>) {
     if node_url.is_empty() || std::env::var("STATE_EFFECTS").is_ok_and(|v| matches!(v.trim(), "0" | "false")) {
+        db.set_judged(u64::MAX);
         return;
     }
     let waiting = Arc::new(Waiting::default());
@@ -156,6 +157,7 @@ pub(super) fn look<'a>(
     };
     let Some(first) = first else {
         take_up_to(waiting, last.slot);
+        db.set_judged(last.slot);
         return Some(last);
     };
     let began = Instant::now();
@@ -176,6 +178,7 @@ pub(super) fn look<'a>(
             ),
         }
     }
+    db.set_judged(last.slot);
     Some(last)
 }
 

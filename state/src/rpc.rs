@@ -20,7 +20,7 @@ mod refusal;
 mod signatures;
 mod simulate;
 mod supply;
-mod transactions;
+pub(crate) mod transactions;
 pub(crate) mod units;
 mod votes;
 
@@ -88,7 +88,7 @@ use self::exact::{parse_min_context_slot, ExactAccounts, NotExact, ReadAt};
 const RPC_API_VERSION: &str = "2.2.0";
 /// The version of the RPC that is spoken here, and behind the plus who speaks it. Clients written in Rust read it
 /// as semantic versioning and stop at anything else.
-const BLOOD_SOLANA_CORE_VERSION: &str = "2.2.0+blood-client-0.0.23";
+pub(crate) const BLOOD_SOLANA_CORE_VERSION: &str = "2.2.0+blood-client-0.0.23";
 const RPC_PUBLIC_ENDPOINT: &str = "https://rpc.bloodclient.app";
 const WS_PUBLIC_ENDPOINT: &str = "wss://rpc.bloodclient.app";
 
@@ -114,7 +114,7 @@ const SPL_TOKEN_ACCOUNT_SPACE: usize = 165;
 
 const NODE_HTTP_TIMEOUT: Duration = Duration::from_millis(2_500);
 const NODE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
-const FINALIZED_SLOT_LAG: u64 = 32;
+pub(crate) const FINALIZED_SLOT_LAG: u64 = 32;
 /// What a caller hears if the engine does not answer at all.
 const ENGINE_AWAY: &str = "Blood SVM simulator unavailable";
 const DEFAULT_LAMPORTS_PER_SIGNATURE: u64 = 5_000;

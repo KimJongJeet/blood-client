@@ -53,10 +53,11 @@ mod holders;
 pub use holders::{Count, Kind as HolderKind, MintFacts, OwnerAccount, Terms, TOP};
 #[path = "programs.rs"]
 mod programs;
+pub(crate) use programs::is_token_account;
 pub use programs::{Amount, End, Most, Page, Picture, Place, Wanted, MOST_BYTES};
 #[path = "results.rs"]
 mod results;
-pub use results::{Heard, OpenBlock};
+pub use results::{error_in_bincode, Heard, OpenBlock};
 #[path = "zk/rows.rs"]
 mod compressed;
 pub use compressed::{Kind, Rows};
@@ -1777,6 +1778,8 @@ pub struct StateDb {
     chain: height::Chain,
     /// How the recorded transactions ended, see `results.rs`.
     told: results::Told,
+    /// Up to this slot it is settled what the transactions did, see `effects.rs`.
+    judged: AtomicU64,
     hot_accounts: HotAccountCache,
     alt_cache: AltTableCache,
     pending_alt_reindex: RwLock<PendingAltReindex>,
@@ -1965,6 +1968,7 @@ impl StateDb {
             proof_write_lock: Mutex::new(()),
             chain,
             told,
+            judged: AtomicU64::new(0),
             hot_accounts: HotAccountCache::new_with_budget_mb(hot_cache_mb),
             alt_cache: AltTableCache::new(),
             pending_alt_reindex: RwLock::new(PendingAltReindex::default()),
