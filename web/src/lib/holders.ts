@@ -40,46 +40,63 @@ export function useHolders(mint: string, supply: number | null): Holder[] | null
 
 // ---- All of them, a page at a time
 
-/** The pages that somebody has scrolled to. The first one is asked for each time, and the others take turns. */
-type Loaded = { pages: Page[]; turn: number; busy: boolean };
+/** The pages that somebody has scrolled to. The first one is asked for each time, and the others take turns. `lost`: nobody has
+ *  answered yet, and it was asked for twice. */
+type Loaded = { pages: Page[]; turn: number; busy: boolean; lost?: true };
+const NOTHING: Loaded = { pages: [], turn: 0, busy: false };
 
 async function ask<T>(address: string): Promise<T> {
   const response = await fetch(address, { signal: AbortSignal.timeout(15_000) });
   if (!response.ok) throw new Error(`${response.status}`);
   return response.json();
 }
+const later = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** The first page. Where there is nothing yet, one failure is not the end. */
+async function firstOf(key: string, had: Loaded): Promise<Page> {
+  if (had.pages.length) return ask(key);
+  try {
+    return await ask<Page>(key).catch(() => later(1_200).then(() => ask<Page>(key)));
+  } catch (error) {
+    leave(key);
+    throw error;
+  }
+}
+function leave(key: string): void {
+  lists.set(key, (now) => (now.pages.length ? now : { ...now, lost: true }));
+}
 const startsAt = (pages: readonly Page[], i: number) => pages.slice(0, i).reduce((sum, { rows }) => sum + rows.length, 0);
 const at = (key: string, from: number) => `${key}${from ? `${key.includes("?") ? "&" : "?"}from=${from}` : ""}`;
 
-const lists = polled<Loaded | null>(10_000, null, async (key, had) => {
-  const others = (had?.pages.length ?? 1) - 1;
-  const turn = others > 0 ? 1 + ((had?.turn ?? 0) % others) : 0;
-  const [first, other] = await Promise.all([ask<Page>(key), turn ? ask<Page>(at(key, startsAt(had!.pages, turn))) : null]);
-  return (now) => ({ pages: now ? now.pages.map((page, i) => (i === 0 ? first : i === turn && other ? other : page)) : [first], turn, busy: now?.busy ?? false });
+const lists = polled<Loaded>(10_000, NOTHING, async (key, had) => {
+  const others = had.pages.length - 1;
+  const turn = others > 0 ? 1 + (had.turn % others) : 0;
+  const [first, other] = await Promise.all([firstOf(key, had), turn ? ask<Page>(at(key, startsAt(had.pages, turn))) : null]);
+  return ({ pages, busy }) => ({ pages: pages.length ? pages.map((page, i) => (i === 0 ? first : i === turn && other ? other : page)) : [first], turn, busy });
 });
 
 async function loadMore(key: string) {
   const had = lists.get(key);
-  const from = had?.pages.at(-1)?.next;
-  if (!had || had.busy || !from) return;
-  lists.set(key, (now) => now && { ...now, busy: true });
+  const from = had.pages.at(-1)?.next;
+  if (had.busy || !from) return;
+  lists.set(key, (now) => ({ ...now, busy: true }));
   const page = await ask<Page>(at(key, from)).catch(() => null);
-  lists.set(key, (now) => now && { ...now, busy: false, pages: page && now.pages.length === had.pages.length ? [...now.pages, page] : now.pages });
+  lists.set(key, (now) => ({ ...now, busy: false, pages: page && now.pages.length === had.pages.length ? [...now.pages, page] : now.pages }));
 }
 
-/** Who holds a coin, in the order and of the kind that somebody has chosen. `more` reads on, and is null at the end. */
-export function useHolderList(mint: string, { sort, up, only, find }: View): { pages: Page[] | null; more: (() => void) | null; busy: boolean } {
+/** Who holds a coin, in the order and of the kind that somebody has chosen. `more` reads on, and is null at the end. `lost`: it
+ *  could not be read. */
+export function useHolderList(mint: string, { sort, up, only, find }: View): { pages: Page[] | null; more: (() => void) | null; busy: boolean; lost: boolean } {
   const query = new URLSearchParams({ ...(sort === FIRST_VIEW.sort ? {} : { sort }), ...(up ? { up: "1" } : {}), ...(only ? { only } : {}), ...(find ? { find } : {}) }).toString();
   const key = `/api/holders/${mint}${query && `?${query}`}`;
   const loaded = lists.use(key);
   const more = useCallback(() => void loadMore(key), [key]);
   const pages = useMemo(() => {
-    if (!loaded) return null;
+    if (!loaded.pages.length) return null;
     // Between two pages somebody may have moved from one to the other.
     const seen = new Set<string>();
     return loaded.pages.map((page) => ({ ...page, rows: page.rows.filter(({ address }: Row) => !seen.has(address) && seen.add(address)) }));
   }, [loaded]);
-  return { pages, more: loaded?.pages.at(-1)?.next ? more : null, busy: loaded?.busy ?? false };
+  return { pages, more: loaded.pages.at(-1)?.next ? more : null, busy: loaded.busy, lost: loaded.lost === true };
 }
 
 const reports = polled<About | null>(60_000, null, async (key) => {

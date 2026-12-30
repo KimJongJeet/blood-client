@@ -1,14 +1,12 @@
 import "server-only";
-import { bloodFullestAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts, decodeMintSupplyBytes } from "./blood-chain";
 import { newOnes } from "./forensics/report";
 import { readPicture } from "./forensics/server";
 import { isGone } from "./forensics/words";
-import { type About, type Apart, found, type Head, type Held, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type Owner, type Page, type Part, readHeld, readLine, readMarks, readOldPages, readOldSteps, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Tied, type View, WHALE } from "./holders-read";
-import { whatIs } from "./holders-server";
+import { type About, type Apart, found, type Head, type Held, type Kind, type Known, type Mark, MARKS, matched, NO_PAST, type Owner, type Page, type Part, readLine, readMarks, readOldPages, readOldSteps, readTransfers, readWallets, type Row, sorted, spreadOf, type Step, type Tied, type View, WHALE } from "./holders-read";
+import { askHeld, readHeldBy } from "./holders-server";
 import { lastGood } from "./last-good";
 import { isAddress } from "./market-read";
-import { readMarket, readMarketPage, readState, RESTART_SECONDS } from "./node";
-import { bytesOf } from "./rpc";
+import { readMarket, readMarketPage, RESTART_SECONDS } from "./node";
 import { isLockAccount } from "./safety-read";
 import { parseJsonSafe } from "./wallet-hybrid";
 
@@ -19,31 +17,9 @@ import { parseJsonSafe } from "./wallet-hybrid";
  *  into one question. */
 const [ROWS, AMONG, ASKED] = [100, 1_000, 100];
 /** How long an answer counts as new. */
-const [HELD_SECONDS, DID_SECONDS, MARKS_SECONDS] = [5, 10, 20];
+const [DID_SECONDS, MARKS_SECONDS] = [10, 20];
 
 const inHundreds = <T>(all: readonly T[]) => Array.from({ length: Math.ceil(all.length / ASKED) }, (_, i) => all.slice(i * ASKED, (i + 1) * ASKED));
-const askHeld = async (mint: string, which: string) => readHeld(parseJsonSafe(await readState(`/state/holders/${mint}?${which}`, HELD_SECONDS, 4_000)));
-
-const KIND: Record<string, Kind> = { wallet: "wallet", pool: "pool", curve: "pool", lock: "lock" };
-
-/** A state server without that page has the accounts all the same, the fullest ones first. Null if this is no coin. */
-async function fromAccounts(mint: string): Promise<Held | null> {
-  const { value } = await bloodGetAccountInfo(mint);
-  const facts = value && decodeMintSupplyBytes(value.owner, bytesOf(value));
-  if (!facts) return null;
-  const { slot, accounts } = await bloodFullestAccounts(mint, value.owner, AMONG);
-  const held = new Map<string, bigint>();
-  for (const { owner, amount } of accounts) if (amount) held.set(owner, (held.get(owner) ?? 0n) + amount);
-  const largest = [...held].sort(([, a], [, b]) => (a < b ? 1 : a > b ? -1 : 0));
-  const { value: their, standings } = await bloodGetMultipleAccounts(largest.map(([owner]) => owner), "once");
-  const coins = (amount: bigint | string) => Number(amount) / 10 ** facts.decimals;
-  const owners = largest.map(([address, amount], i): Owner => {
-    const [kind, name] = whatIs(address, their[i]?.owner);
-    const lamports = their[i] === undefined || standings[i] === "once" ? null : (their[i]?.lamports ?? 0);
-    return { address, coins: coins(amount), rank: null, lamports, program: their[i]?.owner ?? null, kind: name === "Burned" ? "burn" : KIND[kind], name: name ?? (kind === "curve" ? "pump.fun" : null) };
-  });
-  return { slot, exact: false, supply: coins(facts.amount), count: null, owners };
-}
 
 /** What the engine has known of some wallets stands while it starts again. */
 const books = lastGood<Known | null>((known) => known !== null, RESTART_SECONDS * 1000);
@@ -78,7 +54,6 @@ async function drawnOf(mint: string): Promise<Drawn | null> {
   return { tied: new Map(tied), held: new Map(held), fresh: newOnes(picture)?.wallets ?? null, watched: picture.watched };
 }
 
-const heldBy = (mint: string) => askHeld(mint, `limit=${AMONG}`).then((held) => held ?? fromAccounts(mint));
 /** The bank's own locks are known to this site and to nobody else. */
 const kindOf = (one: Owner): Kind => (one.kind === "vault" && isLockAccount(one.address, one.program) ? "lock" : one.kind);
 const isHolder = (one: Owner) => ["wallet", "vault"].includes(kindOf(one));
@@ -95,7 +70,7 @@ const short = (row: Row): Row => ({ ...row, coins: cut(row.coins)!, sol: cut(row
 /** A page of the holders, in the order that somebody wants to see them. Null if nobody knows the coin, and it throws if nobody answers. */
 export async function readPage(mint: string, { sort, up, only, find }: View, from: number): Promise<Page | null> {
   const [held, drawn, marks, past] = await Promise.all([
-    heldBy(mint),
+    readHeldBy(mint),
     drawnOf(mint),
     readMarket(`/market/marks/${mint}`, MARKS_SECONDS).then((text) => readMarks(parseJsonSafe(text))),
     readMarket(`/market/line/${mint}`, MARKS_SECONDS).then((text) => (text ? readLine(parseJsonSafe(text)) : NO_PAST)),

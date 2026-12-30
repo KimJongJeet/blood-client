@@ -2,8 +2,9 @@
 
 import { ArrowDown, ArrowUp, CaretDown } from "@phosphor-icons/react";
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { usePicture } from "@/lib/forensics/use";
 import { useHolderList } from "@/lib/holders";
-import { FIRST_VIEW, type Row, type View } from "@/lib/holders-read";
+import { FIRST_VIEW, fromMap, type Row, type View } from "@/lib/holders-read";
 import type { Market } from "@/lib/market";
 import { type Column, columnsFor, type Facts, GAP, PLACE, templateOf } from "./holders/columns";
 import { Head } from "./holders/Head";
@@ -11,7 +12,9 @@ import { Opened } from "./holders/Opened";
 import { Sieve } from "./holders/Sieve";
 import { many, useNow } from "./parts";
 
-const BLANK = Array.from({ length: 10 }, (_, i) => i);
+const BLANK = Array.from({ length: 12 }, (_, i) => i);
+/** What the map knows of a holder before the list has come. */
+const EARLY = new Set(["place", "wallet", "share", "worth"]);
 const ROW = "grid h-[36px] items-center px-3 text-[13px] leading-[16px] tabular-nums";
 
 /** Who holds the coin: how many, how much of it, and what is known of each of them. */
@@ -19,7 +22,7 @@ export function Holders({ mint, market, onPick, onMap, seek }: { mint: string; m
   const [view, setView] = useState<View>(FIRST_VIEW);
   const [open, setOpen] = useState<string | null>(null);
   const asked = useDeferredValue(view);
-  const { pages: fresh, more, busy } = useHolderList(mint, asked);
+  const { pages: fresh, more, busy, lost } = useHolderList(mint, asked);
   // What was there stays until the other list has come.
   const [last, setLast] = useState({ mint, pages: fresh });
   if (fresh && fresh !== last.pages) setLast({ mint, pages: fresh });
@@ -28,9 +31,12 @@ export function Holders({ mint, market, onPick, onMap, seek }: { mint: string; m
   const now = useNow();
 
   const page = pages?.[0] ?? null;
+  const { picture } = usePicture(mint);
+  const early = useMemo(() => (page || !picture || view !== FIRST_VIEW ? null : fromMap(picture)), [page, picture, view]);
   const columns = useMemo(() => columnsFor(width - 24, page?.rows ?? null), [width, page]);
   const template = templateOf(columns);
-  const most = page ? Math.max(...page.rows.map(({ coins }) => (coins / page.supply) * 100), 0.0001) : 1;
+  const supply = page?.supply ?? (early ? picture!.supply : 1);
+  const most = Math.max(...(page?.rows ?? early ?? []).map(({ coins }) => (coins / supply) * 100), 0.0001);
   const change = useCallback((some: Partial<View>) => {
     setView((had) => ({ ...had, ...some }));
     setOpen(null);
@@ -49,7 +55,8 @@ export function Holders({ mint, market, onPick, onMap, seek }: { mint: string; m
     setView({ ...FIRST_VIEW, find: seek.wallet });
     setOpen(seek.wallet);
   }
-  const facts: Facts = { price: market?.price ?? null, supply: page?.supply ?? 1, most, now: Math.floor(now / 15_000) * 15_000 };
+  const facts: Facts = { price: market?.price ?? null, supply, most, now: Math.floor(now / 15_000) * 15_000, since: page && !page.whole ? page.since : null };
+  const all = { mint, columns, template, facts, open, onPick, onMap, onRow, made: market?.made ?? null, onOpen: toggle };
 
   return (
     <div ref={box} data-holders className="@container relative min-h-0 flex-1 basis-0 overflow-y-auto [scrollbar-width:thin]">
@@ -60,15 +67,19 @@ export function Holders({ mint, market, onPick, onMap, seek }: { mint: string; m
           {columns.map((column) => <Name key={column.id} column={column} view={view} onView={change} />)}
         </div>
       </div>
-      <div aria-busy={!fresh} className={`transition-opacity duration-200 ${pages && !fresh ? "opacity-45" : ""}`}>
+      <div aria-busy={!fresh && !lost} className={`transition-opacity duration-200 ${pages && !fresh ? "opacity-45" : ""}`}>
         {pages
-          ? pages.map(({ rows }, i) => <Hundred key={i} {...{ mint, rows, columns, template, facts, open, onPick, onMap, onRow }} made={market?.made ?? null} onOpen={toggle} />)
-          : BLANK.map((i) => (
-              <div key={i} className={`${ROW} border-b border-white/[0.06] text-white/25`} style={{ gridTemplateColumns: template, columnGap: GAP }}>
-                {columns.map(({ id, left }) => <span key={id} className={left ? "" : "text-right"}>{id === PLACE.id ? i + 1 : "-"}</span>)}
-              </div>
-            ))}
+          ? pages.map(({ rows }, i) => <Hundred key={i} rows={rows} {...all} />)
+          : early
+            ? <Hundred rows={early} waits={!lost} {...all} />
+            : !lost &&
+              BLANK.map((i) => (
+                <div key={i} className={`${ROW} border-b border-white/[0.06] text-white/25`} style={{ gridTemplateColumns: template, columnGap: GAP }}>
+                  {columns.map(({ id, left }) => (id === PLACE.id ? <span key={id}>{i + 1}</span> : <Bar key={id} left={left} />))}
+                </div>
+              ))}
       </div>
+      {lost && !pages && <p role="status" className="px-6 py-10 text-center text-[14px] text-white/60">The holders cannot be read right now.</p>}
       {page && !page.total && <p className="px-6 py-10 text-center text-[14px] text-white/60">{view.find ? "None of the holders fits this." : view.only ? "None of them holds it any more." : "Nobody holds it yet."}</p>}
       {pages && <End key={pages.length} more={more} busy={busy} says={page && page.total > 0 && !view.only && !view.find && view.sort !== "share" && page.count !== null && page.count > page.among ? `The ${many(page.among)} largest of ${many(page.count)}` : null} />}
     </div>
@@ -108,15 +119,18 @@ function Name({ column: { name, says, head, sort, left }, view, onView }: { colu
   );
 }
 
+/** Something that is still on its way. */
+const Bar = ({ left }: { left?: true }) => <span className={`block h-[12px] w-3/5 max-w-[88px] animate-pulse bg-white/[0.07] motion-reduce:animate-none ${left ? "" : "ml-auto"}`} />;
+
 type Doings = { mint: string; made: number | null; onOpen: (address: string) => void; onPick: (wallet: string) => void; onMap?: (wallet: string) => void; onRow: (wallet: string) => void };
-type Lines = Doings & { rows: Row[]; columns: Column[]; template: string; facts: Facts; open: string | null };
+type Lines = Doings & { rows: Row[]; columns: Column[]; template: string; facts: Facts; open: string | null; waits?: boolean };
 
 /** A page of rows. The price moves on in those that can be seen, and the others wait until they are. */
 function Hundred(props: Lines) {
   const place = useRef<HTMLOListElement>(null);
   const [near, setNear] = useState(true);
   const [facts, setFacts] = useState(props.facts);
-  if (near && facts !== props.facts && (facts.price !== props.facts.price || facts.now !== props.facts.now || facts.most !== props.facts.most || facts.supply !== props.facts.supply)) setFacts(props.facts);
+  if (near && facts !== props.facts && Object.entries(props.facts).some(([name, value]) => facts[name as keyof Facts] !== value)) setFacts(props.facts);
   useEffect(() => {
     if (!place.current) return;
     const watch = new IntersectionObserver(([{ isIntersecting }]) => setNear(isIntersecting), { rootMargin: "300px" });
@@ -134,11 +148,11 @@ const Rows = memo(function Rows({ rows, open, ...rest }: Lines) {
   return rows.map((row) => <Line key={row.address} row={row} isOpen={open === row.address} {...rest} />);
 });
 
-const Line = memo(function Line({ row, columns, template, facts, isOpen, onOpen, ...rest }: Doings & { row: Row; columns: Column[]; template: string; facts: Facts; isOpen: boolean }) {
+const Line = memo(function Line({ row, columns, template, facts, isOpen, waits, onOpen, ...rest }: Doings & { row: Row; columns: Column[]; template: string; facts: Facts; isOpen: boolean; waits?: boolean }) {
   return (
     <li className={`border-b border-white/[0.06] ${isOpen ? "bg-white/[0.035]" : "[contain-intrinsic-size:auto_37px] [content-visibility:auto]"}`}>
       <button type="button" aria-expanded={isOpen} onClick={() => onOpen(row.address)} className={`${ROW} w-full text-left transition-colors hover:bg-white/[0.05] focus-visible:-outline-offset-2`} style={{ gridTemplateColumns: template, columnGap: GAP }}>
-        {columns.map(({ id, left, cell }) => <span key={id} className={`min-w-0 ${left ? "" : "text-right"}`}>{cell(row, facts)}</span>)}
+        {columns.map(({ id, left, cell }) => <span key={id} className={`min-w-0 ${left ? "" : "text-right"}`}>{waits && !EARLY.has(id) ? <Bar left={left} /> : cell(row, facts)}</span>)}
         <CaretDown size={12} weight="bold" aria-hidden className={`justify-self-end text-white/40 transition-transform duration-200 ${isOpen ? "rotate-180" : ""}`} />
       </button>
       {isOpen && <Opened row={row} facts={facts} shown={columns.map(({ id }) => id)} {...rest} />}

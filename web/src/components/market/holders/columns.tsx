@@ -4,8 +4,9 @@ import { age, amount, dollars, percent } from "@/lib/money";
 import { SolMark } from "../../icons/BrandIcons";
 import { MARK_LOOK } from "./Sieve";
 
-/** What the cells need besides their row. `most` is the largest share on the page. */
-export type Facts = { price: number | null; supply: number; most: number; now: number };
+/** What the cells need besides their row. `most` is the largest share on the page, and `since` when our books begin if the coin is
+ *  older than they are. */
+export type Facts = { price: number | null; supply: number; most: number; now: number; since: number | null };
 /** `least` is how wide it is at least, and `slim` the same on a phone. */
 export type Column = { id: string; name: string; says?: string; sort?: Sort; least: number; slim?: number; grow: number; left?: true; head?: React.ReactNode; cell: (row: Row, facts: Facts) => React.ReactNode };
 
@@ -19,8 +20,11 @@ const Two = ({ top, below, says, tone = "text-white/90" }: { top: React.ReactNod
 );
 /** There may be more of it than anybody has seen. */
 const least = (of: string, part: boolean) => (part ? `${of}+` : of);
+const day = (at: number) => new Date(at).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+/** What the plus means. */
+export const leastSays = (part: boolean, since: number | null) => (part ? `At least this much: ${since === null ? "not every trade of it is in our books" : `our books begin on ${day(since)}`}.` : undefined);
 const signed = (n: number) => `${n > 0 ? "+" : ""}${dollars(n)}`;
-const since = (at: number, now: number) => age((now - at) / 1000);
+const ago = (at: number, now: number) => age((now - at) / 1000);
 /** Coins that somebody sent it cost nobody knows what, and count for nothing. */
 const given = (did: Did | null) => (did?.received && did.received > (did.bought ?? 0) / 100 ? `. The ${amount(did.received)} that it was sent do not count` : "");
 const times = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
@@ -87,13 +91,13 @@ const MORE: Column[] = [
   },
   {
     id: "bought", name: "Bought", sort: "bought", least: 72, grow: 1,
-    cell: ({ did }) => {
+    cell: ({ did }, { since }) => {
       if (!did || did.buys === null) return <Nobody />;
-      if (did.buys) return <Two top={least(dollars(did.paid), did.part)} below={least(times(did.buys, "buy"), did.part)} />;
+      if (did.buys) return <Two top={least(dollars(did.paid), did.part)} below={least(times(did.buys, "buy"), did.part)} says={leastSays(did.part, since)} />;
       return did.received ? <Two top={amount(did.received)} below="received" /> : <Nobody />;
     },
   },
-  { id: "sold", name: "Sold", sort: "sold", least: 72, grow: 1, cell: ({ did }) => (did?.sells ? <Two top={least(dollars(did.got), did.part)} below={least(times(did.sells, "sell"), did.part)} /> : <Nobody />) },
+  { id: "sold", name: "Sold", sort: "sold", least: 72, grow: 1, cell: ({ did }, { since }) => (did?.sells ? <Two top={least(dollars(did.got), did.part)} below={least(times(did.sells, "sell"), did.part)} says={leastSays(did.part, since)} /> : <Nobody />) },
   {
     id: "entry", name: "Entry", says: "The market cap at which it bought on average", sort: "entry", least: 68, grow: 1,
     cell: ({ did }, { supply }) => {
@@ -104,9 +108,9 @@ const MORE: Column[] = [
   },
   {
     id: "from", name: "Funded by", sort: "from", least: 96, grow: 1.2,
-    cell: ({ from }, { now }) => (from ? <Two top={from.label ? <span className="font-medium">{from.label}</span> : <span className="font-mono tracking-tight">{short(from.by, 4)}</span>} below={[from.sol === null ? null : `${amount(from.sol)} SOL`, from.at === null ? null : since(from.at, now)].filter(Boolean).join(", ")} /> : <Nobody />),
+    cell: ({ from }, { now }) => (from ? <Two top={from.label ? <span className="font-medium">{from.label}</span> : <span className="font-mono tracking-tight">{short(from.by, 4)}</span>} below={[from.sol === null ? null : `${amount(from.sol)} SOL`, from.at === null ? null : ago(from.at, now)].filter(Boolean).join(", ")} /> : <Nobody />),
   },
-  { id: "held", name: "Held", sort: "held", least: 58, grow: 0.8, cell: ({ did }, { now }) => (did?.first && !did.part ? <Two top={since(did.first, now)} below={did.last && did.last > did.first ? `${since(did.last, now)} ago` : undefined} /> : <Nobody />) },
+  { id: "held", name: "Held", sort: "held", least: 58, grow: 0.8, cell: ({ did }, { now }) => (did?.first && !did.part ? <Two top={ago(did.first, now)} below={did.last && did.last > did.first ? `${ago(did.last, now)} ago` : undefined} /> : <Nobody />) },
   { id: "sol", name: "SOL", sort: "sol", least: 52, grow: 0.7, head: <span className="inline-flex items-center gap-1"><SolMark size={10} />SOL</span>, cell: ({ sol }) => (sol === null ? <Nobody /> : <span className="block truncate text-white/75">{amount(sol)}</span>) },
 ];
 

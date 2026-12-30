@@ -1,3 +1,5 @@
+import type { Picture } from "./forensics/judge.ts";
+import { isGone } from "./forensics/words.ts";
 import { type FunderKind, KNOWN_FUNDERS } from "./forensics-read.ts";
 import { isAddress, list, number, record, text, whole } from "./market-read.ts";
 
@@ -135,6 +137,38 @@ const time = (v: unknown): number | null => {
   return at === null ? null : at * 1000;
 };
 
+/** What the state server says lies a minute or two behind the chain. Of a coin that was younger than this by then, hardly
+ *  anything is as it was. */
+const YOUNG = 600_000;
+const SLOT = 400;
+/** So many holders fit on the engine's page. */
+const FULL = 100;
+const CODES: readonly Kind[] = ["wallet", "pool", "pool", "lock"];
+
+/** The owners of a coin as they are now. Whoever has traded one of the last minutes is in the books of the engine alone, and those
+ *  begin with its first trade: `answer` is its page about the holders, and `born` is when the coin was made. Of every other
+ *  coin the count of the state server stands. */
+export function caughtUp(held: Held | null, answer: unknown, born: number): Held | null {
+  const page = record(answer);
+  const [at, slot, supply] = [time(page.known) ?? time(page.at), whole(page.knownSlot), number(page.supply, 0, MANY)];
+  if (page.whole !== 1 || !Array.isArray(page.wallets) || !at || !slot || !supply || !(born > 0)) return held;
+  if (held?.owners.length && at - (slot - held.slot) * SLOT - born > YOUNG) return held;
+  const had = new Map(held?.owners.map((one) => [one.address, one]));
+  const owners = page.wallets.flatMap((row): Owner[] => {
+    const [address, code, amount] = list(row);
+    const coins = number(amount, 0, MANY);
+    if (!isAddress(address) || !coins) return [];
+    const one = had.get(address);
+    return [{ address, coins, rank: null, lamports: one?.lamports ?? null, program: one?.program ?? null, kind: one && one.kind !== "wallet" ? one.kind : (CODES[whole(code) ?? 0] ?? "wallet"), name: one?.name ?? null }];
+  });
+  if (!owners.length) return held;
+  owners.sort((a, b) => b.coins - a.coins);
+  // Who is not on a page with room left has nothing any more. Next to a full one nobody else has more than its last.
+  if (page.wallets.length < FULL) return { slot, exact: true, supply, count: owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length, owners };
+  const [seen, last] = [new Set(owners.map(({ address }) => address)), owners.at(-1)!.coins];
+  return { slot, exact: false, supply, count: null, owners: [...owners, ...held?.owners.filter(({ address, coins }) => !seen.has(address) && coins <= last) ?? []] };
+}
+
 const signature = (v: unknown): string | null => (typeof v === "string" && SIGNATURE.test(v) ? v : null);
 
 /** What the engine's books say of a wallet, and how many coins it has by them. */
@@ -252,6 +286,21 @@ export function readLine(answer: unknown): Past {
     return at === null || holders === null ? [] : [[at, holders]];
   });
   return { hour: whole(page.hour), day: whole(page.day), points };
+}
+
+/** The largest holders by the map, which is there first: what they have, and who belongs together. All else is still on its way. */
+export function fromMap({ bubbles, places, groups, maker, supply }: Pick<Picture, "bubbles" | "places" | "groups" | "maker" | "supply">): Row[] {
+  const tied = new Map(groups.flatMap(({ id, name, colour, proven, wallets }) => wallets.map((wallet) => [wallet, { id, name, colour, kind: proven ? "bundle" : "linked" }] as [string, Tied])));
+  const owners = [...bubbles.map(({ address, held }) => ({ address, name: null, held })), ...places.filter(({ kind }) => kind === "exchange" || kind === "program").map(({ address, name, share }) => ({ address, name, held: share }))];
+  return owners
+    .flatMap(({ held, ...one }) => (held && !isGone(held) ? [{ ...one, held }] : []))
+    .sort((a, b) => b.held - a.held)
+    .slice(0, 100)
+    .map(({ address, name, held }, i): Row => {
+      const group = tied.get(address) ?? null;
+      const marks = MARKS.filter((mark) => (mark === "dev" ? address === maker : mark === "bundled" ? group?.kind === "bundle" : mark === "linked" ? group : mark === "whale" && held >= WHALE));
+      return { address, place: i + 1, kind: "wallet", name, coins: (held / 100) * supply, sol: null, did: null, from: null, marks, tied: group };
+    });
 }
 
 // ---- Both together

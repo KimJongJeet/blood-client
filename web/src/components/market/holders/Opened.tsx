@@ -13,7 +13,7 @@ import { age, amount, dollars } from "@/lib/money";
 import { polled } from "@/lib/polled";
 import { type Trade, useTradesOf } from "@/lib/trades";
 import { useCopy } from "../parts";
-import type { Facts } from "./columns";
+import { type Facts, leastSays } from "./columns";
 
 type Doings = { onPick: (wallet: string) => void; onMap?: (wallet: string) => void; onRow: (wallet: string) => void };
 /** How high the lines are that stay at the top of the table. */
@@ -69,26 +69,26 @@ const signed = (n: number) => `${n > 0 ? "+" : ""}${dollars(n)}`;
 const toneOf = (n: number) => (n > 0 ? "text-up" : n < 0 ? "text-down" : "text-white/80");
 
 /** The figures that have no room in the row. What nobody knows is left out. */
-function Numbers({ row, facts: { price, supply, now }, trades, shown }: { row: Row; facts: Facts; trades: Trade[] | null; shown: readonly string[] }) {
+function Numbers({ row, facts: { price, supply, now, since }, trades, shown }: { row: Row; facts: Facts; trades: Trade[] | null; shown: readonly string[] }) {
   const { did, sol } = row;
   const made = profitOf(row, price, supply);
   const last = trades?.[0]?.at ?? did?.last ?? null;
   const plus = did?.part ? "+" : "";
-  const all: [name: string, value: React.ReactNode, tone?: string][] = [];
+  const all: [name: string, value: React.ReactNode, tone?: string, says?: string][] = [];
   if (made && did?.sold) all.push(["Realized", signed(made.realized), toneOf(made.realized)]);
   if (made?.open != null && did?.sold && row.coins) all.push(["Open", signed(made.open), toneOf(made.open)]);
   if (made?.all != null && !shown.includes("profit")) all.push(["Profit", signed(made.all), toneOf(made.all)]);
   if (did?.entry && !shown.includes("entry")) all.push(["Entry", `${dollars(did.entry)} mcap`]);
-  if (did?.bought) all.push(["Coins bought", `${amount(did.bought)}${plus}`]);
-  if (did?.sold) all.push(["Coins sold", `${amount(did.sold)}${plus}`]);
+  if (did?.bought) all.push(["Coins bought", `${amount(did.bought)}${plus}`, undefined, leastSays(did.part, since)]);
+  if (did?.sold) all.push(["Coins sold", `${amount(did.sold)}${plus}`, undefined, leastSays(did.part, since)]);
   if (did?.received) all.push(["Received", amount(did.received)]);
   if (did?.first && !did.part && !shown.includes("held")) all.push(["Holds since", age((now - did.first) / 1000)]);
   if (last) all.push(["Last trade", `${age((now - last) / 1000)} ago`]);
   if (sol !== null && !shown.includes("sol")) all.push(["In the wallet", `${amount(sol)} SOL`]);
   return (
     <dl className="flex min-h-[26px] min-w-0 flex-1 flex-wrap items-center gap-x-5 gap-y-1">
-      {all.map(([name, value, tone = "text-white"]) => (
-        <div key={name} className="flex items-baseline gap-1.5 whitespace-nowrap">
+      {all.map(([name, value, tone = "text-white", says]) => (
+        <div key={name} title={says} className="flex items-baseline gap-1.5 whitespace-nowrap">
           <dt className="text-white/50">{name}</dt>
           <dd className={`font-semibold tabular-nums ${tone}`}>{value}</dd>
         </div>
