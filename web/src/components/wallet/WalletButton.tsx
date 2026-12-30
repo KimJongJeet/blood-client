@@ -4,9 +4,8 @@ import {
   ArrowUpRight,
   CaretDown,
   CaretRight,
-  Check,
+  CheckCircle,
   CircleNotch,
-  Copy,
   DownloadSimple,
   Lightning,
   SignOut,
@@ -16,7 +15,6 @@ import { motion } from "motion/react";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ask } from "@/lib/ask";
 import { elsewhere } from "@/lib/block";
-import { toClipboard } from "@/lib/clipboard";
 import { short } from "@/lib/format";
 import { useHoldings } from "@/lib/holdings";
 import { dollars, type Held, nice, SOL_MINT, toNumber } from "@/lib/token";
@@ -46,6 +44,7 @@ import { TokenFace } from "../trade/TokenPicker";
 import { TradeWalletVault, type VaultActivationKind } from "../trade/TradeWalletVault";
 import { Way } from "../Way";
 import { Window } from "../Window";
+import { CopyOut } from "./CopyOut";
 import { InstantWalletPanel } from "./InstantWalletPanel";
 
 /** How long a wallet may take before the window says what to do about one that shows nothing. */
@@ -55,7 +54,7 @@ type ModalTab = "instant" | "external";
 
 /** In the header: "Connect wallet", or the active wallet (Instant 0-popup SOL readout or connected extension). */
 export function WalletButton({ brief }: { brief: boolean }) {
-  const { address, walletId, instant, instantAddress, externalAddress, externalWalletId, open, dialogView } = wallet.use();
+  const { address, walletId, instant, instantAddress, externalAddress, externalWalletId, open, dialogView, removed } = wallet.use();
   const options = useWalletOptions();
   const { sol } = useHoldings();
 
@@ -147,6 +146,15 @@ export function WalletButton({ brief }: { brief: boolean }) {
       )}
 
       <Window open={open} onClose={closeWalletDialog} title={showTabbedModal ? "Your wallet" : "Connect your wallet"}>
+        {removed && (
+          <p role="status" className="mt-3 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13.5px] leading-snug text-white/85">
+            <CheckCircle size={16} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-up" />
+            <span className="min-w-0 flex-1 break-words">
+              {short(removed.address, 4)} is gone from this browser.
+              {removed.backedUp && " Its backup and your passcode bring it back."}
+            </span>
+          </p>
+        )}
         {showTabbedModal ? (
           <>
             {/* 2-tab segmented control */}
@@ -300,14 +308,16 @@ function Wallets({
   const instantSubtitle = instantError
     ? instantError
     : vault.storageError
-      ? "Storage error · open vault to review"
+      ? vault.unsaved
+        ? "No longer saved in this browser"
+        : vault.status === "unreadable"
+          ? "The stored wallet cannot be read"
+          : "This browser does not save it"
       : vault.legacyPublicKey
-        ? "Legacy wallet detected · set a passcode to encrypt"
+        ? "Not encrypted yet · set a passcode"
         : vault.status === "locked"
-          ? `Encrypted vault locked${vault.publicKey ? ` · ${short(vault.publicKey, 4)}` : ""}`
-          : vault.status === "unlocked"
-            ? "0-popup 1-click · self-custodial in browser"
-            : "0-popup 1-click · AES-256-GCM encrypted in browser";
+          ? `Locked${vault.publicKey ? ` · ${short(vault.publicKey, 4)}` : ""}`
+          : "Trades without a popup";
 
   return (
     <motion.ul
@@ -448,18 +458,11 @@ function ExternalAccount({
 }) {
   const held = useHoldings();
   const common = useCommon();
-  const [copied, setCopied] = useState(false);
   const [fetched, setFetched] = useState<{ address: string | null; sol: bigint | null; tokens: Held[] }>({
     address: null,
     sol: null,
     tokens: [],
   });
-
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1_600);
-    return () => clearTimeout(timer);
-  }, [copied]);
 
   // Fetch external wallet holdings directly when it is not the active global signer (e.g. while Instant mode is active).
   useEffect(() => {
@@ -490,16 +493,14 @@ function ExternalAccount({
           <Logo option={option} className="size-13" />
           <div className="min-w-0">
             <p className="figures text-[30px] leading-none">{sol === null ? "…" : dollars(total)}</p>
-            <button
-              type="button"
-              onClick={() => void toClipboard(address).then((ok) => ok && setCopied(true))}
+            <CopyOut
+              read={() => address}
+              label={short(address, 6)}
+              title="Copy the address"
+              size={16}
+              iconLast
               className="mt-1 flex min-h-7 items-center gap-1.5 font-mono text-[14px] text-white/70 transition-colors hover:text-white"
-            >
-              {short(address, 6)} {copied ? <Check size={16} weight="bold" className="text-accent" /> : <Copy size={16} />}
-              <span className="sr-only" aria-live="polite">
-                {copied ? "Copied" : "Copy the address"}
-              </span>
-            </button>
+            />
           </div>
         </div>
 

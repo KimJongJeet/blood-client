@@ -7,12 +7,12 @@ import {
   Check,
   CheckCircle,
   CircleNotch,
-  Copy,
   Eye,
   EyeSlash,
   Key,
   Lightning,
   Lock,
+  ShieldWarning,
   Trash,
   Warning,
   WarningCircle,
@@ -28,16 +28,17 @@ import {
   withdrawSolFromInstant,
   withdrawTokenFromInstant,
 } from "@/lib/carry";
-import { toClipboard } from "@/lib/clipboard";
 import { short } from "@/lib/format";
 import { readHoldings, useHoldings } from "@/lib/holdings";
 import { usePriorityFees } from "@/lib/priority-fee";
 import { dollars, fromUnits, type Held, nice, SOL_MINT, toNumber, toUnits } from "@/lib/token";
 import { useCommon } from "@/lib/tokens";
 import {
+  exportEncryptedBackup,
   exportInstantSecretKey,
   getTradeWalletState,
   lockTradeWallet,
+  noteBackedUp,
   SERVER_TRADE_WALLET_STATE,
   subscribeTradeWallet,
 } from "@/lib/trade-wallet";
@@ -53,6 +54,7 @@ import { SolMark } from "../icons/BrandIcons";
 import { TokenFace } from "../trade/TokenPicker";
 import { TradeWalletVault } from "../trade/TradeWalletVault";
 import { Way } from "../Way";
+import { CopyOut } from "./CopyOut";
 
 type ActionPanel = "overview" | "deposit" | "withdraw" | "backup";
 
@@ -115,9 +117,6 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const [action, setAction] = useState<ActionPanel>(initialAction);
   const userPickedAction = useRef(false);
 
-  // Address copy state.
-  const [copiedAddr, setCopiedAddr] = useState(false);
-
   // Deposit state.
   const [depositInput, setDepositInput] = useState("");
   const [depositStage, setDepositStage] = useState<Stage | null>(null);
@@ -130,11 +129,15 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const [withdrawStage, setWithdrawStage] = useState<Stage | null>(null);
   const [tokenStages, setTokenStages] = useState<Record<string, Stage>>({});
 
-  // Key / Backup state.
-  const [revealedKey, setRevealedKey] = useState<string | null>(null);
+  // Key / Backup state. A key on the screen and a question belong to one wallet, and go when another one is shown.
+  const [revealed, setRevealed] = useState<{ address: string; key: string } | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(0);
-  const [copiedKey, setCopiedKey] = useState(false);
-  const [confirmWipe, setConfirmWipe] = useState(false);
+  const [removal, setRemoval] = useState<{ address: string; hadBackup: boolean } | null>(null);
+  const [removalError, setRemovalError] = useState<string | null>(null);
+  const [backedUpNow, setBackedUpNow] = useState<string | null>(null);
+  const revealedKey = revealed && revealed.address === instantAddress ? revealed.key : null;
+  const removing = removal && removal.address === instantAddress ? removal : null;
+  const removalBox = useRef<HTMLDivElement>(null);
 
   const externalOption = options.find(({ id }) => id === externalWalletId);
   const externalName = externalOption?.name ?? "External wallet";
@@ -153,27 +156,13 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
     }
   }, [initialAction]);
 
-  // Reset address copy indicator.
-  useEffect(() => {
-    if (!copiedAddr) return;
-    const timer = setTimeout(() => setCopiedAddr(false), 1_600);
-    return () => clearTimeout(timer);
-  }, [copiedAddr]);
-
-  // Reset private key copy indicator.
-  useEffect(() => {
-    if (!copiedKey) return;
-    const timer = setTimeout(() => setCopiedKey(false), 1_800);
-    return () => clearTimeout(timer);
-  }, [copiedKey]);
-
   // Auto-hide revealed private key after 30 seconds.
   useEffect(() => {
     if (!revealedKey) return;
     const timer = setInterval(() => {
       setSecondsLeft((prev) => {
         if (prev <= 1) {
-          setRevealedKey(null);
+          setRevealed(null);
           return 0;
         }
         return prev - 1;
@@ -182,15 +171,18 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
     return () => clearInterval(timer);
   }, [revealedKey]);
 
-  // Clear sensitive key material whenever leaving the Backup sub-panel or switching wallet.
+  // Forget the key on the screen and any question whenever the sub-panel or the wallet changes, or the wallet is locked.
   useEffect(() => {
-    if (action !== "backup") {
-      setRevealedKey(null);
-      setSecondsLeft(0);
-      setCopiedKey(false);
-      setConfirmWipe(false);
-    }
+    setRevealed(null);
+    setRemoval(null);
+    setRemovalError(null);
+    setBackedUpNow(null);
   }, [action, instantAddress]);
+
+  // The question is longer than the button it takes the place of, at the lower end of the window.
+  useEffect(() => {
+    if (removal) removalBox.current?.scrollIntoView({ block: "nearest" });
+  }, [removal]);
 
   const fetchInstantBalance = useCallback(async (target: string) => {
     const req = ++instantReqId.current;
@@ -317,12 +309,12 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
             <div className="min-w-0 flex-1">
               <p className="text-[16px] font-semibold leading-tight text-white">Instant Trade Wallet</p>
               <p className="mt-0.5 whitespace-normal break-words text-[13px] text-white/60">
-                0-popup execution · AES-256-GCM encrypted locally
+                Trades without a popup
               </p>
             </div>
           </div>
           <p className="mt-2.5 whitespace-normal break-words text-[13.5px] leading-relaxed text-white/75">
-            Self-custodial trading wallet encrypted in this browser. Unlock, migrate, import, or create a passcode-protected vault below.
+            A wallet of your own, kept encrypted in this browser. Nobody else has its key or its passcode.
           </p>
         </div>
 
@@ -334,7 +326,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
             if (kind === "created") {
               userPickedAction.current = true;
               setAction("deposit");
-            }
+            } else setAction((current) => (current === "backup" ? "overview" : current));
             void readHoldings();
           }}
         />
@@ -383,9 +375,9 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
     trimmedDest === ""
       ? null
       : !SOL_ADDRESS.test(trimmedDest)
-        ? "Enter a valid Solana Base58 address."
+        ? "This is not a Solana address."
         : trimmedDest === instantAddress
-          ? "Destination cannot be this Instant Wallet."
+          ? "This is the address of this wallet itself."
           : null;
 
   const maxWithdrawLamports = instantSol !== null && instantSol > sendingCost ? instantSol - sendingCost : 0n;
@@ -449,23 +441,32 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
   const handleRevealKey = () => {
     const key = exportInstantSecretKey();
     if (!key) return;
-    setRevealedKey(key);
+    setRevealed({ address: instantAddress, key });
     setSecondsLeft(KEY_AUTO_HIDE_SECONDS);
-    setCopiedKey(false);
   };
 
-  const handleHideKey = () => {
-    setRevealedKey(null);
-    setSecondsLeft(0);
-    setCopiedKey(false);
+  const handleRemove = () => {
+    try {
+      deleteInstantWallet(instantAddress);
+      void readHoldings();
+    } catch (error) {
+      setRemovalError(error instanceof Error ? error.message : "That did not work. Try again.");
+    }
   };
 
-  const handleConfirmWipe = () => {
-    handleHideKey();
-    setConfirmWipe(false);
-    deleteInstantWallet(instantAddress);
-    void readHoldings();
-  };
+  const copyBackup = (className: string) => (
+    <CopyOut
+      read={exportEncryptedBackup}
+      label="Copy backup"
+      className={className}
+      onCopied={() => {
+        setBackedUpNow(instantAddress);
+        noteBackedUp(vault.unsaved ? [instantAddress] : vault.wallets.map(({ publicKey }) => publicKey));
+      }}
+    />
+  );
+  // Whatever may still be in the wallet is lost without a backup, so that comes first.
+  const needsBackup = hasProtectedFunds && !vault.backedUp;
 
   const installedExternals = options.filter(({ installed }) => installed);
   const otherSavedCount = Math.max(0, vault.wallets.length - 1);
@@ -532,17 +533,15 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
         </div>
 
         <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/10 pt-2.5">
-          <button
-            type="button"
-            onClick={() => void toClipboard(instantAddress).then((ok) => ok && setCopiedAddr(true))}
-            className="inline-flex min-h-7 items-center gap-1.5 font-mono text-[13px] text-white/75 transition-colors hover:text-white"
-          >
-            <span>{short(instantAddress, 6)}</span>
-            {copiedAddr ? <Check size={14} weight="bold" className="text-up" /> : <Copy size={14} />}
-            <span className="sr-only" aria-live="polite">
-              {copiedAddr ? "Copied instant wallet address" : "Copy instant wallet address"}
-            </span>
-          </button>
+          <div className="flex min-w-0 flex-wrap items-center">
+            <CopyOut
+              read={() => instantAddress}
+              label={short(instantAddress, 6)}
+              title="Copy the address"
+              iconLast
+              className="inline-flex min-h-7 items-center gap-1.5 font-mono text-[13px] text-white/75 transition-colors hover:text-white"
+            />
+          </div>
 
           <div className="flex items-center gap-2">
             {vault.wallets.length > 1 && (
@@ -643,6 +642,30 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
               onOpenChange={() => {}}
               onActivated={() => void refreshBalances()}
             />
+          </div>
+        )}
+        {action !== "backup" && !vault.unsaved && (!vault.backedUp || backedUpNow === instantAddress) && (
+          <div className="mb-3 min-w-0 rounded-[11px] border border-accent/60 bg-[#2a0b0f]/90 p-3">
+            <div className="flex min-w-0 items-start gap-2">
+              {vault.backedUp ? (
+                <CheckCircle size={18} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-up" />
+              ) : (
+                <ShieldWarning size={18} weight="fill" aria-hidden className="mt-0.5 shrink-0 text-accent" />
+              )}
+              <div className="min-w-0 flex-1">
+                <p className="whitespace-normal break-words text-[13.5px] font-semibold text-white">
+                  {vault.backedUp ? "Now keep the backup somewhere safe" : "Save a backup before you deposit"}
+                </p>
+                <p className="mt-1 whitespace-normal break-words text-[12.5px] leading-snug text-white/80">
+                  This wallet is only in this browser. If its data is cleared, the backup and your passcode bring it back.
+                </p>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {copyBackup(
+                    "inline-flex h-8 items-center gap-1.5 rounded-[8px] border border-white/25 bg-ink px-2.5 text-[12.5px] font-semibold text-white transition-colors hover:border-white/50",
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
         )}
         {/* OVERVIEW: Live Instant Wallet holdings */}
@@ -796,25 +819,16 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                   Send SOL to your Instant Wallet address below, or link a browser wallet for 1-click deposits.
                 </p>
 
-                <div className="mt-2.5 flex items-center gap-2.5 rounded-[10px] border border-white/12 bg-ink px-3 py-2.5">
+                <div className="mt-2.5 flex flex-wrap items-center gap-2.5 rounded-[10px] border border-white/12 bg-ink px-3 py-2.5">
                   <span className="min-w-0 flex-1 break-all font-mono text-[12px] leading-relaxed text-white/90 select-all">
                     {instantAddress}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void toClipboard(instantAddress).then((ok) => ok && setCopiedAddr(true))}
+                  <CopyOut
+                    read={() => instantAddress}
+                    label="Copy"
+                    size={13}
                     className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[7px] border border-white/15 bg-well px-2.5 text-[12.5px] font-semibold text-white transition-colors hover:border-white/35"
-                  >
-                    {copiedAddr ? (
-                      <>
-                        <Check size={13} weight="bold" className="text-up" /> Copied
-                      </>
-                    ) : (
-                      <>
-                        <Copy size={13} /> Copy
-                      </>
-                    )}
-                  </button>
+                  />
                 </div>
 
                 {onLinkExternal ? (
@@ -1055,7 +1069,6 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
               embedded
               onOpenChange={() => {}}
               onActivated={() => {
-                handleHideKey();
                 void refreshBalances();
               }}
             />
@@ -1063,7 +1076,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
             {/* Raw Private Key Export */}
             <div className="min-w-0 overflow-hidden rounded-[14px] border border-white/12 bg-well/55 p-3.5">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-[13.5px] font-semibold text-white">Raw private key export</p>
+                <p className="text-[13.5px] font-semibold text-white">Private key</p>
                 {revealedKey && (
                   <span className="text-[12px] tabular-nums text-white/60">
                     Auto-hides in {secondsLeft}s
@@ -1077,26 +1090,16 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                     {revealedKey}
                   </div>
                   <div className="mt-2.5 grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void toClipboard(revealedKey).then((ok) => ok && setCopiedKey(true))}
+                    <CopyOut
+                      read={() => revealedKey}
+                      label="Copy key"
+                      size={15}
                       className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white transition-colors hover:border-white/35"
-                    >
-                      {copiedKey ? (
-                        <>
-                          <Check size={15} weight="bold" className="text-up" />
-                          Copied
-                        </>
-                      ) : (
-                        <>
-                          <Copy size={15} />
-                          Copy key
-                        </>
-                      )}
-                    </button>
+                      onCopied={() => noteBackedUp([instantAddress])}
+                    />
                     <button
                       type="button"
-                      onClick={handleHideKey}
+                      onClick={() => setRevealed(null)}
                       className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white/80 transition-colors hover:border-white/35 hover:text-white"
                     >
                       <EyeSlash size={15} />
@@ -1104,7 +1107,7 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
                     </button>
                   </div>
                   <p className="mt-2 whitespace-normal break-words text-[12px] leading-snug text-white/60">
-                    Never share this key. Anyone with it can move funds out of this Instant Wallet.
+                    Show it to nobody. Whoever has this key can take everything out of the wallet.
                   </p>
                 </>
               ) : (
@@ -1128,47 +1131,61 @@ export function InstantWalletPanel({ initialAction = "overview", options, onLink
             </div>
 
             {/* Remove Active Wallet (explicit 2-step confirmation; preserves any other saved wallets) */}
-            {!confirmWipe ? (
+            {!removing ? (
               <button
                 type="button"
-                onClick={() => setConfirmWipe(true)}
+                onClick={() => {
+                  setRemovalError(null);
+                  setRemoval({ address: instantAddress, hadBackup: vault.backedUp });
+                }}
                 className="flex h-10 w-full items-center justify-center gap-2 rounded-[11px] border border-down/30 bg-down/[0.06] text-[14px] font-semibold text-down/90 transition-colors hover:border-down/70 hover:bg-down/15 hover:text-down"
               >
                 <Trash size={16} weight="bold" />
-                {otherSavedCount > 0 ? "Remove this wallet from vault" : "Wipe local wallet"}
+                Remove this wallet
               </button>
             ) : (
-              <div className="rounded-[12px] border border-down/50 bg-down/10 p-3.5">
+              <div ref={removalBox} className="rounded-[12px] border border-down/50 bg-down/10 p-3.5">
                 {hasProtectedFunds && (
                   <p className="mb-1.5 flex min-w-0 items-start gap-1.5 whitespace-normal break-words text-[13px] font-semibold text-down">
                     <Warning size={16} weight="fill" className="mt-0.5 shrink-0" />
                     <span className="min-w-0 flex-1 break-words">
-                      {protectedSummary
-                        ? `This wallet still holds ${protectedSummary}.`
-                        : "Balance could not be verified yet."}
+                      {protectedSummary ? `This wallet still holds ${protectedSummary}.` : "Its balance is not known right now."}
                     </span>
                   </p>
                 )}
                 <p className="whitespace-normal break-words text-[13px] leading-snug text-white/85">
-                  {otherSavedCount > 0
-                    ? `Make sure you withdrew funds or backed up ${short(instantAddress, 4)}. Your other ${otherSavedCount} saved ${otherSavedCount === 1 ? "wallet" : "wallets"} will remain untouched.`
-                    : "Make sure you withdrew funds or backed up your key. Confirm wipe to permanently remove this wallet from this browser."}
+                  {needsBackup
+                    ? "Copy its backup first. Without it nobody can get this wallet back."
+                    : vault.backedUp
+                      ? `${short(instantAddress, 4)} goes from this browser. Its backup and your passcode bring it back.`
+                      : `${short(instantAddress, 4)} is empty and has no backup. It cannot be brought back.`}
+                  {otherSavedCount > 0 && " Your other wallets stay."}
                 </p>
+                {removalError && (
+                  <p role="alert" className="mt-2 whitespace-normal break-words text-[12.5px] text-down">
+                    {removalError}
+                  </p>
+                )}
                 <div className="mt-3 grid grid-cols-2 gap-2">
+                  {!removing.hadBackup &&
+                    copyBackup(
+                      "col-span-full flex h-9 items-center justify-center gap-1.5 rounded-[9px] border border-white/25 bg-ink text-[13.5px] font-semibold text-white transition-colors hover:border-white/50",
+                    )}
                   <button
                     type="button"
-                    onClick={() => setConfirmWipe(false)}
+                    onClick={() => setRemoval(null)}
                     className="h-9 rounded-[9px] border border-white/15 bg-ink text-[13.5px] font-semibold text-white/85 transition-colors hover:text-white"
                   >
                     Cancel
                   </button>
                   <button
                     type="button"
-                    onClick={handleConfirmWipe}
-                    className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] bg-down text-[13.5px] font-semibold text-white transition-colors hover:bg-[#ff5660]"
+                    disabled={needsBackup}
+                    onClick={handleRemove}
+                    className="flex h-9 items-center justify-center gap-1.5 rounded-[9px] bg-down text-[13.5px] font-semibold text-white transition-colors hover:bg-[#ff5660] disabled:opacity-45"
                   >
                     <Trash size={14} weight="bold" />
-                    {otherSavedCount > 0 ? "Confirm remove" : "Confirm wipe"}
+                    Remove
                   </button>
                 </div>
               </div>

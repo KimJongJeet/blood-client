@@ -65,6 +65,8 @@ class Browser {
 
 class Tab {
   private readonly listeners: Listener[] = [];
+  /** Whether the browser would ask before it closes this tab. */
+  asksBeforeClosing = false;
   private readonly window: object;
   private readonly browser: Browser;
   private readonly page: Page;
@@ -82,6 +84,10 @@ class Tab {
       location: { origin: "https://bloodclient.app", host: "bloodclient.app" },
       addEventListener: (name: string, listener: Listener) => {
         if (name === "storage") this.listeners.push(listener);
+        if (name === "beforeunload") this.asksBeforeClosing = true;
+      },
+      removeEventListener: (name: string) => {
+        if (name === "beforeunload") this.asksBeforeClosing = false;
       },
       localStorage: {
         getItem: (key: string) => browser.read(key),
@@ -419,11 +425,80 @@ test("storage: when the site's data is cleared under an open wallet, its key sta
   assert.equal(tab.state.unsaved, true);
   assert.match(tab.state.storageError ?? "", /no longer has this wallet/);
   assert.equal(JSON.parse(tab.do((code) => code.exportEncryptedBackup()) ?? "{}").publicKey, address);
+  assert.equal(tab.asksBeforeClosing, true);
 
   tab.do((code) => code.saveOpenTradeWallet());
   assert.equal(tab.state.unsaved, false);
   assert.equal(tab.state.storageError, null);
+  assert.equal(tab.asksBeforeClosing, false);
   assert.ok(await opens(browser, address));
+});
+
+test("storage: locking does not destroy the last copy of a key", async () => {
+  const mine = Keypair.generate();
+  const address = mine.publicKey.toBase58();
+  const browser = new Browser(vault([await seal(mine)]));
+  const tab = await browser.open();
+  await tab.do((code) => code.unlockTradeWallet(PASS));
+
+  const save = browser.save;
+  browser.save = () => {
+    throw new Error("QuotaExceededError");
+  };
+  browser.clear();
+  tab.do((code) => code.lockTradeWallet());
+  assert.equal(tab.do((code) => code.exportInstantSecretKey()), text(mine), "nothing else has this key");
+  assert.match(tab.state.storageError ?? "", /did not save/);
+
+  browser.save = save;
+  tab.do((code) => code.lockTradeWallet());
+  assert.equal(tab.do((code) => code.exportInstantSecretKey()), null);
+  assert.equal(tab.state.status, "locked");
+  assert.ok(await opens(browser, address));
+});
+
+test("backup: the page knows which wallets somebody has a copy of, and forgets it when one is removed", async () => {
+  const [first, second] = [Keypair.generate(), Keypair.generate()];
+  const browser = new Browser();
+  const tab = await browser.open();
+  const { address } = await tab.do((code) => code.createEncryptedTradeWallet(PASS));
+  assert.equal(tab.state.backedUp, false);
+  tab.do((code) => code.noteBackedUp([address]));
+  assert.equal(tab.state.backedUp, true);
+  tab.do((code) => code.removeEncryptedTradeWallet(address));
+
+  // Whoever brings a wallet here has it somewhere else.
+  await tab.do((code) => code.importEncryptedTradeWallet(text(first), PASS));
+  assert.equal(tab.state.backedUp, true);
+  await tab.do(async (code) => code.importEncryptedBackup(JSON.stringify(await seal(second)), PASS));
+  assert.equal(tab.state.backedUp, true);
+  assert.deepEqual(
+    JSON.parse(browser.stored.get(page.BACKED_UP_STORAGE_KEY) ?? "[]"),
+    [first, second].map((key) => key.publicKey.toBase58()),
+  );
+  // A note that somebody has damaged only means that the page asks once more.
+  browser.stored.set(page.BACKED_UP_STORAGE_KEY, "{");
+  assert.equal(tab.state.backedUp, false);
+  assert.equal(tab.state.status, "unlocked");
+});
+
+test("backup: the page says what a pasted text holds before it asks for the passcode", async () => {
+  const [mine, other] = [await seal(Keypair.generate()), await seal(Keypair.generate())];
+  assert.deepEqual(page.readBackup(vault([mine, other])), { wallets: 2, unreadable: 0 });
+  assert.deepEqual(page.readBackup(vault([mine, { ...other, iterations: 5_000_000 }])), { wallets: 1, unreadable: 1 });
+  assert.deepEqual(page.readBackup(JSON.stringify(mine)), { wallets: 1, unreadable: 0 });
+  for (const no of ["", "{}", "a note", vault([mine]).slice(0, -20)]) assert.equal(page.readBackup(no), null);
+});
+
+test("backup: a wrong passcode is called wrong, however short it is", async () => {
+  const browser = new Browser();
+  const tab = await browser.open();
+  const backup = JSON.stringify(await seal(Keypair.generate()));
+  for (const passcode of ["", "abc", OTHER_PASS]) {
+    assert.equal(await refusal(tab.do((code) => code.importEncryptedTradeWallet(backup, passcode))), "Wrong passcode.");
+  }
+  assert.match(await refusal(tab.do((code) => code.importEncryptedTradeWallet(text(Keypair.generate()), "abc"))), /at least 6/);
+  assert.equal(browser.slot, null);
 });
 
 // ---------------------------------------------------------------------------

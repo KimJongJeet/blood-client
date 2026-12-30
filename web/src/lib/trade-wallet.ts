@@ -5,6 +5,8 @@ export const INSTANT_STORAGE_KEY = "blood.instantWallet.v2";
 export const LEGACY_INSTANT_STORAGE_KEY = "blood.instantWallet.v1";
 /** Tells the other tabs which wallet somebody removes on purpose. It stands in the storage only while that happens. */
 export const REMOVED_STORAGE_KEY = "blood.instantWallet.removed";
+/** The addresses of the wallets whose backup or key somebody has copied here, or has brought here. */
+export const BACKED_UP_STORAGE_KEY = "blood.instantWallet.backedUp";
 
 export const PBKDF2_ITERATIONS = 210_000;
 export const MIN_PASSCODE_LENGTH = 6;
@@ -87,6 +89,8 @@ export interface TradeWalletStateSnapshot {
   newer: boolean;
   /** Whether the open wallet is no longer stored in this browser, so that this page holds the last copy of its key. */
   unsaved: boolean;
+  /** Whether somebody has taken a backup of the wallet at `publicKey`, as far as this browser knows. */
+  backedUp: boolean;
 }
 
 const EMPTY_WALLETS: readonly TradeWalletSummary[] = Object.freeze([]);
@@ -102,6 +106,7 @@ export const SERVER_TRADE_WALLET_STATE: TradeWalletStateSnapshot = Object.freeze
   unreadable: 0,
   newer: false,
   unsaved: false,
+  backedUp: false,
 });
 
 /** Thrown when browser storage cannot persist or read back the encrypted trade wallet vault. */
@@ -152,7 +157,17 @@ let cachedSnapshot: TradeWalletStateSnapshot = SERVER_TRADE_WALLET_STATE;
 
 function notifyListeners(): void {
   refreshSnapshot();
+  watchLeaving();
   for (const listener of listeners) listener();
+}
+
+const askBeforeLeaving = (event: Event): void => event.preventDefault();
+
+/** Lets the browser ask before the page closes, but only while the page holds the last copy of a key. */
+function watchLeaving(): void {
+  if (typeof window === "undefined" || typeof window.removeEventListener !== "function") return;
+  if (cachedSnapshot.unsaved) window.addEventListener("beforeunload", askBeforeLeaving);
+  else window.removeEventListener("beforeunload", askBeforeLeaving);
 }
 
 /** Notes what is wrong with the storage, so that the page shows it, and makes the error to throw. */
@@ -528,6 +543,32 @@ function readStrayText(): string | null {
   }
 }
 
+/** The addresses that are noted as backed up. A note that cannot be read only means that the page asks for a backup again. */
+function readBackedUp(): string[] {
+  try {
+    const noted: unknown = JSON.parse(getStorageOrNull()?.getItem(BACKED_UP_STORAGE_KEY) ?? "[]");
+    return Array.isArray(noted) ? noted.filter((one) => typeof one === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeBackedUp(addresses: string[]): void {
+  const storage = getStorageOrNull();
+  try {
+    if (addresses.length > 0) storage?.setItem(BACKED_UP_STORAGE_KEY, JSON.stringify(addresses));
+    else if (storage?.getItem(BACKED_UP_STORAGE_KEY)) storage.removeItem(BACKED_UP_STORAGE_KEY);
+  } catch {
+    // The page asks for a backup again.
+  }
+}
+
+/** Notes that somebody has a copy of these wallets outside of this browser. */
+export function noteBackedUp(addresses: readonly string[]): void {
+  writeBackedUp([...new Set([...readBackedUp(), ...addresses])]);
+  notifyListeners();
+}
+
 /** The address of the unencrypted key that is to be encrypted next, if there is one. */
 function readPlainAddress(): string | null {
   const keys = readPlainKeys();
@@ -757,6 +798,7 @@ function computeSnapshot(): TradeWalletStateSnapshot {
     unreadable: stray + (slot?.kind === "unreadable" ? 1 : vault ? unreadableIn(vault) : 0),
     newer,
     unsaved,
+    backedUp: publicKey !== null && readBackedUp().includes(publicKey),
   };
 }
 
@@ -772,6 +814,7 @@ function refreshSnapshot(): TradeWalletStateSnapshot {
     cachedSnapshot.unreadable === next.unreadable &&
     cachedSnapshot.newer === next.newer &&
     cachedSnapshot.unsaved === next.unsaved &&
+    cachedSnapshot.backedUp === next.backedUp &&
     walletsEqual(cachedSnapshot.wallets, next.wallets)
   ) {
     return cachedSnapshot;
@@ -1012,6 +1055,7 @@ export function refreshTradeWalletState(): TradeWalletStateSnapshot {
   const prev = cachedSnapshot;
   const next = refreshSnapshot();
   if (next !== prev) {
+    watchLeaving();
     for (const listener of listeners) listener();
   }
   return next;
@@ -1071,6 +1115,12 @@ export function exportStoredText(): string | null {
   }
 }
 
+/** What a pasted backup holds: how many wallets this page can take from it, and how many it cannot read. Null if it is none. */
+export function readBackup(backup: string): { wallets: number; unreadable: number } | null {
+  const slot = readSlot(backup);
+  return slot.kind === "vault" ? { wallets: readableIn(slot).length, unreadable: unreadableIn(slot) } : null;
+}
+
 /**
  * Exports the encrypted vault JSON string for safe backup or cross-origin transfer.
  * Pass `publicKey` to export a single wallet's v2 envelope, or omit to export the full stored vault.
@@ -1110,7 +1160,6 @@ export async function createEncryptedTradeWallet(passcode: string): Promise<Inst
  * wallet that is in this browser already is replaced only if the passcode has just opened the copy in the backup.
  */
 export async function importEncryptedBackup(backupJson: string, passcode: string): Promise<InstantWalletRecord> {
-  validatePasscode(passcode);
   const backup = readSlot(backupJson);
   if (backup.kind === "unreadable" && backup.newer) throw new Error(NEWER_BACKUP_ERROR);
   if (backup.kind !== "vault" || activeIn(backup) === null) throw new Error(INVALID_BACKUP_ERROR);
@@ -1124,11 +1173,13 @@ export async function importEncryptedBackup(backupJson: string, passcode: string
     const opened = wallets.filter(({ secret }) => secret !== null);
     const target = opened.find(({ wallet }) => wallet.publicKey === backup.active) ?? opened[0];
     if (!target) throw new TradeWalletPasscodeError(WRONG_PASSCODE_ERROR);
-    return await storeAndOpen(
+    const record = await storeAndOpen(
       wallets.map(({ text, wallet, secret }) => ({ text, wallet, proven: secret !== null })),
       target.wallet.publicKey,
       target.secret!,
     );
+    noteBackedUp(wallets.map(({ wallet }) => wallet.publicKey));
+    return record;
   } finally {
     for (const { secret } of wallets) secret?.fill(0);
   }
@@ -1141,7 +1192,6 @@ export async function importEncryptedBackup(backupJson: string, passcode: string
  * here sets a new passcode for it this way.
  */
 export async function importEncryptedTradeWallet(secretInput: string, passcode: string): Promise<InstantWalletRecord> {
-  validatePasscode(passcode);
   if (typeof secretInput !== "string" || secretInput.trim().length === 0) {
     throw new Error(INVALID_SECRET_INPUT_ERROR);
   }
@@ -1151,13 +1201,16 @@ export async function importEncryptedTradeWallet(secretInput: string, passcode: 
     return importEncryptedBackup(trimmed, passcode);
   }
 
+  validatePasscode(passcode);
   const bytes = parseSecretKeyInput(trimmed);
   if (!bytes) throw new Error(INVALID_SECRET_INPUT_ERROR);
 
   try {
     const { address, secret } = await validateSolanaKeypairBytes(bytes);
     try {
-      return await storeAndOpen([await sealSecretKey(secret, passcode)], address, secret);
+      const record = await storeAndOpen([await sealSecretKey(secret, passcode)], address, secret);
+      noteBackedUp([address]);
+      return record;
     } finally {
       secret.fill(0);
     }
@@ -1266,6 +1319,7 @@ export function removeEncryptedTradeWallet(publicKey: string): void {
     }
   }
   if (unlockedRecord?.address === publicKey) clearUnlockedInMemory();
+  writeBackedUp(readBackedUp().filter((one) => one !== publicKey));
   notifyListeners();
 }
 
@@ -1281,8 +1335,18 @@ export function saveOpenTradeWallet(): void {
   notifyListeners();
 }
 
-/** Locks the trade wallet by zeroing all in-memory secret bytes immediately. */
+/**
+ * Locks the trade wallet by zeroing all in-memory secret bytes immediately. A wallet that the browser has lost is stored
+ * again first. If that fails it stays open and the page says why, because locking it would destroy the last copy of its key.
+ */
 export function lockTradeWallet(): void {
+  if (refreshSnapshot().unsaved) {
+    try {
+      saveOpenTradeWallet();
+    } catch {
+      return;
+    }
+  }
   clearUnlockedInMemory();
   notifyListeners();
 }

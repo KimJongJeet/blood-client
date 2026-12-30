@@ -273,6 +273,8 @@ export type WalletState = {
   dialogView: WalletDialogView;
   /** The wallet that said no last. */
   refused: string | null;
+  /** The Instant Wallet that was just removed, until the window closes or shows something else. */
+  removed: { address: string; backedUp: boolean } | null;
 };
 
 export const wallet = createStore<WalletState>({
@@ -286,6 +288,7 @@ export const wallet = createStore<WalletState>({
   open: false,
   dialogView: "default",
   refused: null,
+  removed: null,
 });
 
 const options = createStore<{ list: WalletOption[] }>({ list: [] });
@@ -460,6 +463,7 @@ function syncState(modePref?: WalletMode, extra?: Partial<WalletState>): void {
   }
 
   wallet.set({
+    ...(instantAddr ? { removed: null } : {}),
     ...extra,
     address,
     walletId,
@@ -518,12 +522,12 @@ export function openWalletDialog(viewOrEvent?: WalletDialogView | { preventDefau
   findWallets();
   const dialogView: WalletDialogView =
     viewOrEvent === "instant" || viewOrEvent === "fund" || viewOrEvent === "default" ? viewOrEvent : "default";
-  wallet.set({ open: true, dialogView, refused: null });
+  wallet.set({ open: true, dialogView, refused: null, removed: null });
 }
 
 /** Closes the window. A wallet that was asked and has not answered is waited for no longer. */
 export function closeWalletDialog(): void {
-  wallet.set({ open: false, connecting: null, dialogView: "default" });
+  wallet.set({ open: false, connecting: null, dialogView: "default", removed: null });
   settle(wallet.get().address);
 }
 
@@ -638,31 +642,34 @@ export async function disconnectWallet(): Promise<void> {
   }
 }
 
+const SWITCHED_ERROR = "Another wallet was chosen in the meantime. Try again.";
+
 /**
  * Activates instant signing mode for the currently unlocked vault wallet.
  * If the vault is not yet unlocked, requires `passcode` to unlock, migrate, or create an encrypted wallet.
  */
 export async function enableInstantWallet(passcode?: string): Promise<string> {
-  let record = getActiveInstantRecord();
-  if (!record) {
+  let address = getActiveInstantRecord()?.address;
+  if (!address) {
     if (typeof passcode !== "string") {
       throw new TradeWalletPasscodeError(
         "Unlock or create your encrypted Trade Wallet with a passcode first.",
       );
     }
     const vaultState = getTradeWalletState();
-    if (vaultState.status === "locked") {
-      record = await unlockTradeWallet(passcode);
-    } else if (vaultState.status === "legacy_unencrypted") {
-      record = await migrateLegacyPlaintextWallet(passcode);
-    } else {
-      record = await createInstantWallet(passcode);
-    }
+    const open =
+      vaultState.status === "locked"
+        ? unlockTradeWallet
+        : vaultState.status === "legacy_unencrypted"
+          ? migrateLegacyPlaintextWallet
+          : createInstantWallet;
+    const record = await open(passcode);
+    // This copy of the key is nobody's: the open wallet has its own, which locking wipes.
+    record.secret.fill(0);
+    address = record.address;
   }
   const verified = getActiveInstantRecord();
-  if (!verified || verified.address !== record.address) {
-    throw new Error("Active Trade Wallet state changed before activation completed.");
-  }
+  if (!verified || verified.address !== address) throw new Error(SWITCHED_ERROR);
   rememberMode("instant");
   syncState("instant", { connecting: null, refused: null });
   settle(verified.address);
@@ -672,10 +679,9 @@ export async function enableInstantWallet(passcode?: string): Promise<string> {
 /** Imports an existing secret key or encrypted backup with a required passcode, activates instant mode, and returns its address. */
 export async function importAndEnableInstantWallet(secretInput: string, passcode: string): Promise<string> {
   const record = await importInstantWallet(secretInput, passcode);
+  record.secret.fill(0);
   const verified = getActiveInstantRecord();
-  if (!verified || verified.address !== record.address) {
-    throw new Error("Active Trade Wallet state changed after import.");
-  }
+  if (!verified || verified.address !== record.address) throw new Error(SWITCHED_ERROR);
   rememberMode("instant");
   syncState("instant", { connecting: null, refused: null });
   settle(verified.address);
@@ -699,7 +705,10 @@ export function setWalletMode(mode: WalletMode): void {
 export function deleteInstantWallet(targetPublicKey?: string): void {
   const publicKey = targetPublicKey ?? getActiveInstantRecord()?.address ?? getTradeWalletState().publicKey;
   if (publicKey) {
+    const state = getTradeWalletState();
+    const removed = { address: publicKey, backedUp: state.publicKey === publicKey && state.backedUp };
     removeEncryptedTradeWallet(publicKey);
+    wallet.set({ removed });
   }
   if (externalAddress && active) {
     rememberMode("external");
@@ -763,13 +772,11 @@ function requireActiveInstantSigner(expectedAddress?: string | null): InstantWal
       throw new Error("Trade wallet is locked. Unlock with your passcode to sign.");
     }
     if (state.status === "legacy_unencrypted") {
-      throw new Error("Encrypt your legacy unencrypted Trade Wallet with a passcode before signing.");
+      throw new Error("Set a passcode for your Instant Wallet first.");
     }
     throw new Error("Create or import an Instant Trade Wallet first.");
   }
-  if (expectedAddress && record.address !== expectedAddress) {
-    throw new Error("Active Trade Wallet address mismatch. Refresh and verify your active wallet before signing.");
-  }
+  if (expectedAddress && record.address !== expectedAddress) throw new Error(SWITCHED_ERROR);
   return record;
 }
 
