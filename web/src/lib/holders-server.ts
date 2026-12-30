@@ -1,6 +1,6 @@
 import "server-only";
 import { readAccounts, type Servers } from "./account-read";
-import { bloodFullestAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts, decodeMintSupplyBytes } from "./blood-chain";
+import { bloodAccountsOf, bloodFullestAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts, decodeMintSupplyBytes } from "./blood-chain";
 import { deriveAssociatedTokenAddress } from "./blood-rpc";
 import { programLabel } from "./explorer-read";
 import { MAYHEM_AGENT, MAYHEM_NAME } from "./forensics/known";
@@ -71,12 +71,12 @@ async function outOfAccounts(mint: string): Promise<Held | null> {
   const facts = value && decodeMintSupplyBytes(value.owner, bytesOf(value));
   if (!facts) return null;
   const { slot, accounts } = await bloodFullestAccounts(mint, value.owner, AMONG);
-  const held = new Map<string, bigint[]>();
-  for (const { owner, amount } of accounts) if (amount) held.set(owner, [...(held.get(owner) ?? []), amount]);
-  const largest = [...held].map(([address, amounts]) => ({ address, accounts: amounts.length, amount: amounts.reduce((a, b) => a + b) })).sort((a, b) => (a.amount < b.amount ? 1 : a.amount > b.amount ? -1 : 0));
-  const their = await accountsOf(largest.map(({ address }) => address));
+  const held = new Map<string, bigint>();
+  for (const { owner, amount } of accounts) if (amount) held.set(owner, (held.get(owner) ?? 0n) + amount);
+  const largest = [...held].sort(([, a], [, b]) => (a < b ? 1 : a > b ? -1 : 0));
+  const their = await accountsOf(largest.map(([address]) => address));
   const coins = (amount: bigint | string) => Number(amount) / 10 ** facts.decimals;
-  const owners = largest.map(({ address, amount, accounts }, i): Owner => ({ address, coins: coins(amount), rank: null, ...their[i], ...named(address, their[i].program), ...(accounts > 1 ? { accounts } : {}) }));
+  const owners = largest.map(([address, amount], i): Owner => ({ address, coins: coins(amount), rank: null, ...their[i], ...named(address, their[i].program) }));
   // Nobody else has any if there are no more accounts, or if the last one is empty already.
   const exact = accounts.length > 0 && (accounts.length < AMONG || !accounts.at(-1)!.amount);
   return { slot, at: null, pace: null, exact, supply: coins(facts.amount), count: exact ? owners.filter(({ kind }) => kind === "wallet" || kind === "vault").length : null, owners };
@@ -116,24 +116,35 @@ const amountIn = (data: string | undefined, decimals: number) => {
   return bytes.length < 72 ? 0 : Number(bytes.readBigUInt64LE(64)) / 10 ** decimals;
 };
 
-/** What some wallets have, out of the one account that a wallet keeps its coins of a kind in. */
+/** What some wallets have of a coin that is too new for any account to be filed: all that is known then is the one that a wallet gets for its
+ *  first purchase. Of an older coin somebody may keep it in another one, so this throws. */
 async function outOfTheirs(mint: string, owners: readonly string[]): Promise<Owner[]> {
   const kind = await kindOf(mint);
   if (!kind) return [];
-  const { values } = await readAccounts(STATE, owners.map((owner) => ({ address: deriveAssociatedTokenAddress(owner, mint, kind.program), needs: "then" })));
+  const [{ values }, filed] = await Promise.all([
+    readAccounts(STATE, owners.map((owner) => ({ address: deriveAssociatedTokenAddress(owner, mint, kind.program), needs: "then" }))),
+    bloodFullestAccounts(mint, kind.program, 1),
+  ]);
+  if (filed.accounts.length) throw new RpcError("These wallets cannot be read right now");
   return owners.flatMap((address, i): Owner[] => (values[i] ? [{ address, coins: amountIn(values[i].value?.dataBase64, kind.decimals), rank: null, lamports: null, program: null, kind: "wallet", name: null, slot: values[i].slot }] : []));
 }
 
-/** What is in that account of one wallet right now, read the way it is before a swap. Null if nobody can vouch for it. */
+/** What one wallet has right now, in all of its accounts, read the way they are before a swap. Null if nobody can vouch for it. */
 export async function readNow(mint: string, owner: string): Promise<{ coins: number; slot: number } | null> {
   const kind = await kindOf(mint);
   if (!kind) return null;
-  const { value, standings, slot } = await bloodGetMultipleAccounts([deriveAssociatedTokenAddress(owner, mint, kind.program)], "then");
-  return standings[0] === "now" ? { coins: amountIn(value[0]?.data[0], kind.decimals), slot } : null;
+  // The one that it gets for its first purchase may be too new to be filed.
+  const first = deriveAssociatedTokenAddress(owner, mint, kind.program);
+  const read = (accounts: readonly string[]) => bloodGetMultipleAccounts(accounts, "then");
+  const [filed, its] = await Promise.all([bloodAccountsOf(owner, mint), read([first])]);
+  const others = filed.filter((address) => address !== first);
+  if (others.length > MOST) return null;
+  const all = others.length ? [its, await read(others)] : [its];
+  if (all.some(({ standings }) => standings.some((one) => one !== "now"))) return null;
+  return { coins: all.flatMap(({ value }) => value).reduce((sum, one) => sum + amountIn(one?.data[0], kind.decimals), 0), slot: Math.min(...all.map(({ slot }) => slot)) };
 }
 
-/** What these wallets have of a coin, and what else is in them. Whoever has none of it is there with nothing, and whoever cannot be
- *  read right now is not there. */
+/** What these wallets have of a coin, and what else is in them. Whoever has none of it is there with nothing. Throws if nobody can tell. */
 export async function readOwners(mint: string, owners: readonly string[]): Promise<Owner[]> {
   if (!owners.length) return [];
   const [page, wallets] = await Promise.all([askHeld(mint, `owners=${owners.join()}`), accountsOf(owners).catch(() => [])]);

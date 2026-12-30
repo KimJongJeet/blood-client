@@ -132,8 +132,8 @@ export const FIRST_VIEW: Record<Whom, View> = { holders: first("holders", "share
 // ---- What the state server says
 
 /** An owner as the state server counts it. `rank` is its place among the holders, and pools and locks have none. `slot` is where it was
- *  counted, if not with the others, and `accounts` in how many they lie, if that is more than one. */
-export type Owner = { address: string; coins: number; rank: number | null; lamports: number | null; program: string | null; kind: Kind; name: string | null; slot?: number; accounts?: number; lock?: Lock };
+ *  counted, if not with the others. */
+export type Owner = { address: string; coins: number; rank: number | null; lamports: number | null; program: string | null; kind: Kind; name: string | null; slot?: number; lock?: Lock };
 /** `at` is when the slot was, and `pace` how many milliseconds one takes, if somebody can tell. */
 export type Held = { slot: number; at: number | null; pace: number | null; exact: boolean; supply: number; count: number | null; owners: Owner[] };
 
@@ -159,10 +159,10 @@ export function readHeld(answer: unknown): Held | null {
   const supply = raw(page.supply, decimals);
   if (!supply) return null;
   const owners = page.holders.flatMap((one): Owner[] => {
-    const { owner, amount, rank, lamports, program, kind, name, accounts } = record(one);
+    const { owner, amount, rank, lamports, program, kind, name } = record(one);
     const coins = raw(amount, decimals);
     if (!isAddress(owner) || !coins) return [];
-    return [{ address: owner, coins, rank: whole(rank) || null, lamports: number(lamports, 0, MANY), program: isAddress(program) ? program : null, kind: KINDS[String(kind)] ?? "vault", name: text(name, 40) || null, ...((whole(accounts) ?? 0) > 1 ? { accounts: whole(accounts)! } : {}), ...readLock(one) }];
+    return [{ address: owner, coins, rank: whole(rank) || null, lamports: number(lamports, 0, MANY), program: isAddress(program) ? program : null, kind: KINDS[String(kind)] ?? "vault", name: text(name, 40) || null, ...readLock(one) }];
   });
   return { slot, at: null, pace: null, exact: page.complete === true, supply, count: whole(page.holderCount), owners };
 }

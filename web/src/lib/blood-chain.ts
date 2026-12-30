@@ -172,6 +172,14 @@ export async function bloodFullestAccounts(mint: string, program: string, most: 
   return { slot: context.slot, accounts: read.map(({ address, bytes }) => ({ address, owner: base58(bytes.subarray(0, 32)), amount: bytes.readBigUInt64LE(32) })) };
 }
 
+/** The accounts that a wallet has of a coin, however many. One that was made a few seconds ago is not filed yet. Throws if there seem to be
+ *  none while not every account is filed. */
+export async function bloodAccountsOf(owner: string, mint: string): Promise<string[]> {
+  const { value } = await rpc<{ value: { pubkey: string }[] }>("getTokenAccountsByOwner", owner, { mint }, { encoding: "base64", commitment: "confirmed" });
+  if (!value.length && !(await everyoneIsFiled())) throw new RpcError("The accounts of this wallet cannot be read right now");
+  return value.map(({ pubkey }) => pubkey);
+}
+
 /** What the engine has of these as they are right now, and undefined for the rest. Nobody is waited for. */
 export async function bloodReadRunning(addresses: readonly string[]): Promise<(SvmAccountRecord | null | undefined)[]> {
   const { values } = await readAccounts({ ...SERVERS, state: async () => null }, addresses.map((address) => ({ address, needs: "now" })));

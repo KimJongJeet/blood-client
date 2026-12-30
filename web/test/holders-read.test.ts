@@ -115,6 +115,52 @@ test("pump.fun's agent is no holder, and one wallet does not wait until all are 
   }
 });
 
+test("a wallet has what lies in all of its accounts, and if those cannot be read, what the list says", async () => {
+  // Three wallets as our servers answered on 31 December: one never had the account that others get for their first purchase, one has emptied it
+  // and keeps its coins in another one, and one is so new that only this account is known.
+  const MINT = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
+  const PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+  const [ELSEWHERE, MOVED, NEW] = ["69vYDxC4tXsDvtxejT4ADVVBNe444hoYdf8CRW2pQ91J", "9nMQGTnaRD1e7BNp8wFyVA7HGZ9AbZ6oVcKwTwH48vhp", A];
+  const { deriveAssociatedTokenAddress } = await import("../src/lib/blood-rpc.ts");
+  const first = (wallet: string) => deriveAssociatedTokenAddress(wallet, MINT, PROGRAM);
+  assert.equal(first(MOVED), "5R5XRGjD4sJqZ8kevgaLSWd4KxzP1sRMBiSNx7jB1pdG");
+  const bytes = (size: number, coins: bigint, at: number) => {
+    const data = Buffer.alloc(size);
+    data.writeBigUInt64LE(coins, at);
+    return data;
+  };
+  const coin = bytes(82, 956_129_663_230_184n, 36);
+  coin.writeUInt8(6, 44);
+  coin.writeUInt8(1, 45);
+  const there = new Map([[MINT, coin], ["G7cJC7KqcBHSXnhMgtjA9npF6M81uviBFFc3w7bnt9YC", bytes(165, 837_503_651_927n, 64)], [first(MOVED), bytes(170, 0n, 64)], ["EnPiB4vpjYuU2Wg7FX1UDiaPgkzEeTwX1peQH46idJVV", bytes(165, 926_531_065_355n, 64)], [first(NEW), bytes(170, 5_000_000n, 64)]]);
+  const filed: Record<string, string[]> = { [ELSEWHERE]: ["G7cJC7KqcBHSXnhMgtjA9npF6M81uviBFFc3w7bnt9YC"], [MOVED]: [first(MOVED), "EnPiB4vpjYuU2Wg7FX1UDiaPgkzEeTwX1peQH46idJVV"], [NEW]: [] };
+  const holder = (owner: string, amount: string, rank: number | null) => ({ owner, amount, accounts: 1, wallet: true, program: "11111111111111111111111111111111", rank, lamports: 230_606_909, kind: "wallet", name: null });
+  const SLOT = 487_967_197;
+  let answers = true;
+  const { load } = site({
+    [`/state/holders/${MINT}`]: () => ({ mint: MINT, slot: 487_966_960, complete: true, decimals: 6, supply: "956129663230184", holderCount: 942, holders: [holder(MOVED, "926531065355", 116), holder(ELSEWHERE, "837503651927", 124)], next: null }),
+    "/state/accounts": (body) => ({ slot: SLOT, exactSlot: 487_966_960, tip: SLOT, accounts: body.split("\n").filter(Boolean).map((address) => ({ slot: SLOT, known: true, sure: true, stale: false, exact: true, account: there.has(address) ? { lamports: 754_475, owner: PROGRAM, executable: false, space: there.get(address)!.length, dataBase64: there.get(address)!.toString("base64") } : null })) }),
+    "/state/health": () => ({ snapshotReady: true }),
+    "rpc getTokenAccountsByOwner": (params) => {
+      const [owner, { mint }] = JSON.parse(params) as [string, { mint: string }];
+      assert.equal(mint, MINT);
+      return answers ? { context: { slot: 487_966_960 }, value: filed[owner].map((pubkey) => ({ pubkey, account: { data: [there.get(pubkey)!.toString("base64"), "base64"], owner: PROGRAM } })) } : new Response("", { status: 502 });
+    },
+  });
+  const { readOne } = await load<{ readOne: (mint: string, wallet: string) => Promise<One | null> }>("lib/holders-page.ts");
+  const has = async (wallet: string) => {
+    const one = await readOne(MINT, wallet);
+    return [one?.row?.coins, one?.slot];
+  };
+  assert.deepEqual([await has(ELSEWHERE), await has(MOVED), await has(NEW)], [[837_503.652, SLOT], [926_531.065, SLOT], [5, SLOT]]);
+  // It has sold a part of it since the list was counted.
+  there.set("EnPiB4vpjYuU2Wg7FX1UDiaPgkzEeTwX1peQH46idJVV", bytes(165, 26_531_000_000n, 64));
+  assert.deepEqual(await has(MOVED), [26_531, SLOT]);
+  // Nobody says which accounts it has, so the row of the list stands.
+  answers = false;
+  assert.deepEqual([await has(ELSEWHERE), await has(MOVED)], [[837_503.652, 487_966_960], [926_531.065, 487_966_960]]);
+});
+
 test("the map's holders stand in the list until it has come, without what is not known yet", () => {
   const bubble = (address: string, held: number | null, group: string | null = null) => ({ address, held, group }) as Parameters<typeof fromMap>[0]["bubbles"][number];
   const group = { id: "1", name: "Group 1", colour: "#3b82f6", proven: true, wallets: [B, C] } as Parameters<typeof fromMap>[0]["groups"][number];
@@ -253,9 +299,13 @@ test("the first buyers stand in the order in which they came, whatever they stil
   coin.writeUInt8(6, 44);
   coin.writeUInt8(1, 45);
   const account = (address: string) => (address === MINT ? { dataBase64: coin.toString("base64"), executable: false, lamports: 1, owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", space: 82 } : null);
+  // It is a minute old, so nobody has filed an account of it yet.
+  let filed: unknown[] = [];
   const { load } = site({
     [`/state/holders/${MINT}`]: () => new Response("", { status: 404 }),
     "/state/accounts": (body) => ({ slot: 5, exactSlot: 5, accounts: body.split("\n").filter(Boolean).map((address) => ({ account: account(address), known: true, sure: true, slot: 5, stale: false })) }),
+    "/state/health": () => ({ snapshotReady: true }),
+    "rpc getProgramAccountsV2": () => ({ context: { slot: 5 }, value: { accounts: filed } }),
     "rpc getRecentPerformanceSamples": () => Array.from({ length: 60 }, () => ({ numSlots: 300, samplePeriodSecs: 60 })),
     [`/market/holders/${MINT}`]: () => ({ whole: 1, at: NOW, known: NOW, knownSlot: 487_900_250, supply: SUPPLY, price: 2, wallets: [[B, 0, 60, 30, 0, 60, 0, 2, 0, 0]] }),
     [`/market/traders/${MINT}`]: () => ({ whole: 1, at: NOW, supply: SUPPLY, price: 2, wallets: [[A, 0, 0, 5, 9, 50, 50, 1, 1, 1]] }),
@@ -271,6 +321,10 @@ test("the first buyers stand in the order in which they came, whatever they stil
     [C, 2, 0, { slots: 0, ms: 0, turn: 2 }],
     [B, 3, 60, { slots: 62, ms: 12_400, turn: 3 }],
   ]);
+  // Once the accounts are filed, somebody may have it in one that nobody looked at. While nobody tells which, there is no list of them.
+  filed = [{ pubkey: FROM, account: { data: [Buffer.alloc(40, 1).toString("base64"), "base64"], owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" } }];
+  await assert.rejects(readPage(MINT, { who: "early", sort: "came", up: false, only: null, find: "" }, 0), /cannot be read right now/);
+  assert.equal((await readPage(MINT, { who: "holders", sort: "share", up: false, only: null, find: "" }, 0))?.rows.length, 1);
 });
 
 test("the new pages of the engine tell what they know, and what they do not know stays unknown", () => {

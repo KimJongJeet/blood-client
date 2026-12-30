@@ -148,9 +148,8 @@ function told(row: Row, known: Known | null, at: number | null, facts: Facts): R
   if (!row.coins && !did && !facts.tape.has(row.address)) return [];
   return [{ ...row, came, did: did ? matched(facts.beside ? { ...did, holds: null } : did, row.coins, facts.supply, at) : null, from: known?.from.get(row.address) ?? null }];
 }
-/** The list is a minute or two old. A wallet that is looked at alone is read as it is right now, if it has no second account. */
+/** The list is a minute or two old. A wallet that is looked at alone is read as it is right now, and if nobody can do that, the list stands. */
 const nowOf = (mint: string, wallet: string) => readNow(mint, wallet).catch(() => null);
-const isAlone = (one: Owner) => one.kind === "wallet" && !one.accounts;
 
 /** One wallet that somebody looks at, whether it is on the list or not. Null if nobody knows the coin, and it throws if nobody answers. */
 export async function readOne(mint: string, wallet: string): Promise<One | null> {
@@ -160,7 +159,7 @@ export async function readOne(mint: string, wallet: string): Promise<One | null>
   const listed = held.owners.find(({ address }) => address === wallet);
   const one = listed ? { ...listed, lamports: whose?.lamports ?? listed.lamports } : now && whose?.kind === "wallet" ? whose : (await readOwners(mint, [wallet]))[0];
   const carriers = Object.fromEntries(([["dev", known?.maker === wallet], ["sniper", known?.early.has(wallet)]] as const).flatMap(([mark, is]) => (is ? [[mark, new Set([wallet])]] : [])));
-  const as = one && now && isAlone(one) ? { ...one, coins: now.coins, slot: now.slot } : one;
+  const as = one?.kind === "wallet" && now ? { ...one, coins: now.coins, slot: now.slot } : one;
   const facts: Facts = { supply, pace: held.pace, beside: isBeside(market), drawn: null, tape: new Map(), first: new Map(), carriers };
   const row = as && told(rowOf(as, null, facts), known, countedAt(held, as.slot), facts)[0];
   return { slot: as?.slot ?? held.slot, supply, whole: known?.whole ?? false, since: (!facts.beside && known?.since) || null, row: row ? short(row) : null };
@@ -205,7 +204,12 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
   const seen = new Set(held.owners.map(({ address }) => address));
   const wanted = new Set([...named, ...(alone ? [alone] : [])]);
   const missing = [...new Set([...wanted, ...Object.values(carriers).flatMap((some) => [...some]).filter((address) => drawn?.held.has(address) || !drawn?.tied.has(address))])].filter((address) => !seen.has(address));
-  const others = (await Promise.all(inHundreds(missing).map((some) => readOwners(mint, some)))).flat().filter((one) => isHolder(one) && (one.coins || wanted.has(one.address)));
+  const read = (some: string[]) => readOwners(mint, some).catch((error: unknown) => {
+    // Without somebody who only stands out it is still the same list, and without those whom it is about it is not.
+    if (some.some((address) => wanted.has(address))) throw error;
+    return [];
+  });
+  const others = (await Promise.all(inHundreds(missing).map(read))).flat().filter((one) => isHolder(one) && (one.coins || wanted.has(one.address)));
 
   // Somebody may look for what is no holder as well, by its whole address.
   const aside = held.owners.filter((one) => one.address === alone && !isHolder(one));
@@ -230,7 +234,7 @@ export async function readPage(mint: string, { who, sort, up, only, find }: View
     }
     const [row] = rows;
     const one = owners.get(row.address);
-    const [known, now] = await Promise.all([knownAlone(mint, row.address), one && isAlone(one) ? nowOf(mint, row.address) : null]);
+    const [known, now] = await Promise.all([knownAlone(mint, row.address), one?.kind === "wallet" ? nowOf(mint, row.address) : null]);
     return one && now ? told(rowOf({ ...one, coins: now.coins }, row.place, facts), known, countedAt(held, now.slot), facts) : told(row, known, counted(row), facts);
   };
 
