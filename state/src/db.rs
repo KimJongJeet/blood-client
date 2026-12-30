@@ -5503,7 +5503,14 @@ impl StateDb {
     /// that. If a row cannot be written, the layer stays in front of the stored rows until the next call.
     /// A layer that does not follow the one before is refused, or with `start_over` everything that it does
     /// not list is not exact any more. The rules stand at the top of `exact.rs`.
-    pub fn apply_layer(&self, mut layer: Layer, start_over: bool) -> Result<LayerReport> {
+    pub fn apply_layer(&self, layer: Layer, start_over: bool) -> Result<LayerReport> {
+        let from = start_over.then(|| self.exact_slot());
+        self.apply_layer_from(layer, from)
+    }
+
+    /// The same, where `start_over_from` is the exact slot for which it was decided to start over. A full
+    /// snapshot may have come in since then, and that must not be thrown away.
+    pub fn apply_layer_from(&self, mut layer: Layer, start_over_from: Option<u64>) -> Result<LayerReport> {
         let _one = self
             .layer_lock
             .lock()
@@ -5549,7 +5556,7 @@ impl StateDb {
             report.closed = closed.len();
             closed.into_iter().for_each(|key| layer.close(key));
             view.lost = Arc::new(lost);
-        } else if old.slot == 0 || start_over {
+        } else if old.slot == 0 || start_over_from == Some(old.slot) {
             report.started_over = old.slot > 0;
             view.first = layer.slot;
             view.steps = Arc::new(vec![step]);

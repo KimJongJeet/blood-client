@@ -324,10 +324,13 @@ impl Healer {
             }
         }
 
-        let bytes = match self.take(&offer, leads_on, starts_over, began).await {
+        let bytes = match self.take(&offer, leads_on, starts_over.then_some(exact), began).await {
             Ok(bytes) => bytes,
             Err(err) => {
-                self.blame(&offer);
+                // If a full snapshot has come in meanwhile, the peer has done nothing wrong.
+                if self.db.exact_slot() == exact {
+                    self.blame(&offer);
+                }
                 return Err(err.context(format!("{} from {}", offer.name, offer.label())));
             }
         };
@@ -423,12 +426,18 @@ impl Healer {
     }
 
     /// Gets a layer and applies it. Returns how many bytes it had.
-    async fn take(&self, offer: &Offer, is_link: bool, starts_over: bool, began: Instant) -> Result<u64> {
+    async fn take(
+        &self,
+        offer: &Offer,
+        is_link: bool,
+        start_over_from: Option<u64>,
+        began: Instant,
+    ) -> Result<u64> {
         let Unpacked { layer, manifest, bytes } = self.fetch(offer, is_link).await?;
         let fetched = began.elapsed();
         let (db, slot) = (Arc::clone(&self.db), offer.name.slot);
         let report: LayerReport = tokio::task::spawn_blocking(move || {
-            let report = db.apply_layer(layer, starts_over)?;
+            let report = db.apply_layer_from(layer, start_over_from)?;
             persist_manifest(&db, slot, &manifest)?;
             anyhow::Ok(report)
         })
@@ -984,6 +993,22 @@ mod tests {
         assert_eq!(bench.exact(&[A, B]), (2_100, vec![Some(2), None]));
         // This is what makes `snapshot.rs` get a new full snapshot.
         assert!(!bench.db.covers_all());
+    }
+
+    #[tokio::test]
+    async fn a_full_snapshot_that_comes_in_during_the_download_is_not_thrown_away() {
+        let peer = Peer::start().await;
+        let mut bench = bench(&[&peer]);
+        bench.load_full(1_000, &[has(A, 1), has(B, 1)]);
+        peer.offer(2_000, 2_100, &[has(A, 2)]);
+        let offer = at(2_000, 2_100, &peer.addr);
+        // Starting over was decided for the slot 900.
+        let taken = bench.healer.take(&offer, false, Some(900), Instant::now()).await;
+        assert!(taken.unwrap_err().to_string().contains("does not follow"));
+        assert_eq!(bench.exact(&[A, B]), (1_000, vec![Some(1), Some(1)]));
+        assert!(bench.db.covers_all());
+        bench.healer.take(&offer, false, Some(1_000), Instant::now()).await.unwrap();
+        assert_eq!(bench.exact(&[A, B]), (2_100, vec![Some(2), None]));
     }
 
     #[tokio::test]
