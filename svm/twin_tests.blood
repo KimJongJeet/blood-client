@@ -250,9 +250,21 @@ test "the transactions of a block see the time of its parent, and whoever comes 
     assert l.bank.store.run_time() == own / 1000
     // A simulation runs after the block.
     assert l.bank.simulate(paid_at(own, 1, 73), false).refusal is .None && l.bank.simulate(paid_at(parent, 1, 74), false).refusal is .Some
-    // Nobody knows when the parent of a block behind a hole was made. Then its own time is nearer than that of the last one we have seen.
     assert l.take(make_pipe_block_frame(200, 199, own + 60_000, who(97), [], .None)) is .None
     assert l.bank.store.run_time() == own / 1000 + 60
+}
+
+test "nobody knows when the parent of a block behind a hole was made, so its transactions see its own time and not that of the last one we have seen" {
+    let l = calm_live()
+    l.bank.store.put(CLOCK, Account { owner: SYSVAR, lamports: SOL, data: Vec.zeroed_u8(40), executable: false })
+    l.bank.store.read_sysvars()
+    let at = 1_800_000_000_000u64
+    for (slot, parent, ms, seen) in [(1001u64, 1000u64, at, at), (1002, 1001, at + 2_000, at), (1010, 1009, at + 60_000, at + 60_000), (1011, 1010, at + 61_000, at + 60_000)] {
+        let _ = l.take(make_pipe_block_frame(slot, parent, ms, synth_key(slot, 0x51), [paid_at(ms, 1, 71)], .None))
+        let last: view ReplaySlot = l.replay[l.replay.len() - 1]
+        assert last.slot == slot && last.time == seen / 1000
+        assert l.bank.store.run_time() == ms / 1000
+    }
 }
 
 test "what a later block names is known however many blocks have run before its answer comes" {

@@ -620,3 +620,151 @@ test "a replay does not guess for those who are in doubt" {
         assert l.fill.unpaid == if frozen { 1 } else { 0 } && l.bank.store.sure(who(33)) == frozen
     }
 }
+
+/// A statue that speaks HTTP, as a replay finds its servers. Its newest block is the first of `tips` until the file `sees` is there, and the other one
+/// from then on. When everything up to that one has run it asks to stop. For so many questions behind the first one it says that it has no block.
+priv linear struct Booth { door: std.os.Fd, slot: u64, world: Vec<(Key, Account)>, blocks: Vec<Vec<u8>>, tips: (u64, u64), sees: str, away: u64 }
+
+/// The first line of a question, and its body.
+priv fn heard_from(guest: std.os.Fd) -> (str, str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let heard = std.bytes.Bytes.with_capacity(4096)
+    while std.sys.Net.recv_upto(guest, mut heard, 65_536)? > 0 {
+        let text = try { heard.to_str()? } catch { std.Malformed { .. } => "" }
+        let parts = text.split("\r\n\r\n")
+        if parts.len() < 2 { continue }
+        let size: u64 = 0
+        for line in parts[0].split("\r\n") {
+            let words = std.text.lower(line).split(":")
+            if words[0] == "content-length" { size = try { std.num.parse_u64(words[1].trim())? } catch { _ => 0 } }
+        }
+        if parts[1].len() >= size { return (parts[0].split("\r\n")[0].clone(), parts[1].clone()) }
+    }
+    ("", "")
+}
+
+/// Every account as it is at the end of `slot`.
+priv fn told_accounts(slot: u64, world: [(Key, Account)], body: str) -> str {
+    let out = "{\"slot\":$slot,\"accounts\":["
+    let more = ""
+    for word in body.split("\n") {
+        out.push("$more{\"slot\":$slot,\"known\":true,\"sure\":true,\"stale\":false,\"exact\":true,\"account\":")
+        more = ","
+        let at = for i in 0..world.len() { if world[i].0.text() == word { break i } } else { NO_PLACE }
+        if at == NO_PLACE { out.push("null}"); continue }
+        let a: view Account = world[at].1
+        out.push("{\"owner\":\"${a.owner.text()}\",\"lamports\":${a.lamports},\"executable\":${a.executable},\"dataBase64\":\"${std.enc.base64_str(a.data, .Standard)}\"}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// A block as `getBlock` tells of it.
+priv fn told_block(frame: [u8]) -> str {
+    let out = "{\"result\":{\"parentSlot\":${std.bytes.load_u64_le(frame, 9)},\"blockTime\":${std.bytes.load_u64_le(frame, 17) / 1000},\"blockhash\":\"${key_at(frame, 33).text()}\",\"transactions\":["
+    let (at, more) = (FRAME_HEAD, "")
+    while next_tx(frame, mut at) is .Some((from, to)) {
+        out.push("$more{\"transaction\":[\"${std.enc.base64_str(frame[from..to], .Standard)}\",\"base64\"]}")
+        more = ","
+    }
+    out.push("]}}")
+    out
+}
+
+priv fn booth_works(move b: Booth) needs { std.sys.Net, std.sys.Fs, std.sys.Process } {
+    let Booth { door, slot, world, blocks, tips, sees, away } = move b
+    let (open, last_gone, asked) = (true, false, 0u64)
+    while open {
+        let guest = match (try std.sys.Net.accept(door)) { .Ok(one) => move one, .Err(_) => break }
+        let (line, body) = try { heard_from(guest)? } catch { _ => ("", "") }
+        let tip = if (try std.sys.Fs.exists(sees)) is .Ok(true) { tips.1 } else { tips.0 }
+        let out = "{\"result\":null}"
+        if line.starts_with("GET /end") { open = false }
+        if line.starts_with("POST /state/accounts") { out = told_accounts(slot, world, body) }
+        if body.contains("\"getSlot\"") {
+            out = "{\"result\":$tip}"
+            if last_gone { let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 10) }
+        }
+        if body.contains("\"getBlock\"") { asked += 1 }
+        for one in blocks {
+            if !body.contains("\"params\":[${slot_of(one)},") || asked > 1 && asked <= 1 + away { continue }
+            out = told_block(one)
+            if slot_of(one) == tips.1 { last_gone = true }
+        }
+        let _ = try std.sys.Net.send(guest, "HTTP/1.1 ${if line.starts_with("GET /state") { "404 Not Found" } else { "200 OK" }}\r\nContent-Type: application/json\r\nContent-Length: ${out.len()}\r\nConnection: close\r\n\r\n$out")
+        std.sys.Net.close_quiet(move guest)
+    }
+    std.sys.Net.close_quiet(move door)
+}
+
+/// Opens it on a port of its own, and says where it is.
+priv fn open_booth(world: Store, blocks: [Vec<u8>], tips: (u64, u64), sees: str, away: u64) -> (std.sys.Thread<()>, str) needs { std.sys.Threads, std.sys.Net, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<(Key, Account)> = []
+    for i in 0..world.kept.len() { all.push((world.kept[i].key, world.kept[i].account.clone())) }
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = match (try std.sys.Net.local_port(door)) { .Ok(port) => port, .Err(_) => 0 }
+    match std.sys.Thread.spawn(Booth { door: move door, slot: STILL, world: move all, blocks: blocks.to_vec(), tips, sees: sees.clone(), away }, std.sys.Thread.Options {}, { move one => booth_works(move one) }) {
+        .Ok(thread) => (move thread, "http://127.0.0.1:$port"),
+        .Err(refused) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refused
+            let Booth { door: back, slot: _, world: _, blocks: _, tips: _, sees: _, away: _ } = move arg
+            std.sys.Net.close_quiet(move back)
+            fail error
+        },
+    }
+}
+
+/// Tells it to close, and waits until it has.
+priv fn close_booth(move thread: std.sys.Thread<()>, url: str) needs { std.sys.Threads, std.sys.Net } {
+    let port = try { std.num.parse_u16(url.split(":")[2])? } catch { _ => 0 }
+    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(line) {
+        let _ = try std.sys.Net.send(line, "GET /end HTTP/1.1\r\n\r\n")
+        std.sys.Net.close_quiet(move line)
+    }
+    std.sys.Thread.join(move thread)
+}
+
+test "a replay ends when it has caught up, and one that stays writes the market then, goes on, and writes it again when it is asked to stop" {
+    let trades = [(10_005u64, swapping(true, 5 * SOL, 20_000_000_000)), (10_100, swapping(false, 2 * SOL, 10_000_000_000)), (10_145, swapping(true, SOL, 4_000_000_000)), (10_160, swapping(true, SOL, 4_000_000_000)), (10_190, swapping(true, SOL, 4_000_000_000))]
+    let blocks: Vec<Vec<u8>> = [filled(10_000, 9_999, []), filled(10_001, 10_000, [pricing(120, STILL_AT)])]
+    for slot in 10_002u64..10_201 {
+        let txs: Vec<Vec<u8>> = []
+        for one in trades { if one.0 == slot { txs.push(one.1.clone()) } }
+        blocks.push(filled(slot, slot - 1, txs))
+    }
+    provide { std.sys.Host, std.sys.Threads.Live, http.DnsLookup } {
+        let world = world_then()?
+        let here = "/tmp/blood-svm-stays-${std.perf.now_ns()}"
+        defer { for end in ["in", "out", "list"] { let _ = try std.sys.Fs.remove("$here.$end") } }
+        std.sys.Fs.write("$here.in", market_before())?
+        std.sys.Fs.write("$here.list", std.bytes.of_str("${CLOCK.text()}\n${RENT.text()}\n${BLOCKHASHES.text()}\n"))?
+        // Without `stay` the last blocks run as well, for there is nobody behind them. With it they wait until the chain leads back to them.
+        // The first time the server is not there for a while, and has no blocks.
+        for (stay, slot, ran, away) in [(false, 10_150u64, 3u64, 200u64), (true, 10_168, 4, 0)] {
+            let _ = try std.sys.Fs.remove("$here.out")
+            let stop = std.sys.Signals.open([std.sys.Signal.Usr1])?
+            defer { let _ = try std.sys.Signals.close(move stop) }
+            let (booth, url) = open_booth(world.store, blocks, (10_150, 10_200), "$here.out", away)?
+            let why = try { replay_file(ReplayWay { from: "$here.in", to: "$here.out", accounts: url.clone(), blocks: url.clone(), stay, list: "$here.list", patience_ns: 20_000_000_000 }, Scale.standard(), stop)?; "" } catch { NoReplay { why } => why, _ => "something else" }
+            close_booth(move booth, url)
+            assert why == ""
+            let there = woken(market_before())
+            there.watches(world.store, blocks[0..slot - STILL + 1])?
+            let l = woken(std.sys.Fs.read("$here.out")?)
+            assert l.market.slot == slot && l.market.trades == 2 + ran && there.market.trades == 2 + ran
+        }
+    }
+}
+
+test "a replay sees when nine tenths of the memory of its container are gone" {
+    provide { std.sys.MemFs } {
+        // On another machine nobody says how much there is.
+        assert memory_is_full() is .None
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup")?
+        std.sys.Fs.make_dir_all("/proc/self")?
+        for (most, pages, full) in [("1000000", 219u64, false), ("1000000", 220, true), ("max", 220_000_000, false)] {
+            std.sys.Fs.write("/sys/fs/cgroup/memory.max", std.bytes.of_str("$most\n"))?
+            std.sys.Fs.write("/proc/self/statm", std.bytes.of_str("900000000 $pages 12 34 0 56 0\n"))?
+            assert memory_is_full() is .Some == full
+        }
+    }
+}
