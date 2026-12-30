@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 pub(crate) mod fastload;
 #[path = "height.rs"]
 mod height;
-pub use height::{BlockhashAge, ChainBlock, SlotState};
+pub use height::{BlockhashAge, ChainBlock, Hole, SlotState};
 #[path = "results.rs"]
 mod results;
 pub use results::Heard;

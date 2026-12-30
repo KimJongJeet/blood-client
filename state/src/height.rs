@@ -188,6 +188,14 @@ impl ChainBlock {
     }
 }
 
+/// Slots of the chain that were not seen, both ends included. There was a block in the last one, because the next
+/// recorded block names it as its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hole {
+    pub from: u64,
+    pub to: u64,
+}
+
 /// How old a blockhash is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockhashAge {
@@ -864,6 +872,21 @@ impl StateDb {
         before.map_or(true, |(known, at)| height > at && height - at <= slot - known)
     }
 
+    /// The holes between the recorded blocks from slot `from` on, the oldest first. Looks only at the rows in
+    /// memory.
+    pub fn holes(&self, from: u64) -> Vec<Hole> {
+        let rows = self.chain.0.read();
+        let mut holes = Vec::new();
+        let mut below = None;
+        for (slot, row) in rows.near.range(from..).filter(|(_, row)| !row.left) {
+            if let Some(below) = below.filter(|below| *below < row.parent) {
+                holes.push(Hole { from: below + 1, to: row.parent });
+            }
+            below = Some(*slot);
+        }
+        holes
+    }
+
     /// Whether the chain has a block at `slot`, passed it, or was not seen there.
     pub fn slot_state(&self, slot: u64) -> Result<SlotState> {
         self.read_chain(|chain| chain.state(slot))
@@ -1134,6 +1157,26 @@ mod tests {
             assert_eq!(heights(&db, 1_001..=1_007), known(701..=707));
             assert_eq!(db.transaction_count_at(1_007), Some(50_070));
         }
+    }
+
+    #[test]
+    fn a_hole_ends_with_the_parent_of_the_next_block() {
+        let (_dir, db) = open();
+        assert!(db.holes(0).is_empty());
+        // Nothing was recorded at 1,003, and that is no hole.
+        record(&db, &[(1_001, 1_000), (1_002, 1_001), (1_004, 1_002), (1_010, 1_009), (1_020, 1_012)]);
+        let (first, second) = (Hole { from: 1_005, to: 1_009 }, Hole { from: 1_011, to: 1_012 });
+        assert_eq!(db.holes(0), [first, second]);
+        assert_eq!(db.holes(1_010), [second]);
+        // A hole closes from both ends.
+        record(&db, &[(1_009, 1_007), (1_005, 1_004), (1_012, 1_010)]);
+        assert_eq!(db.holes(0), [Hole { from: 1_006, to: 1_007 }]);
+        // The chain did not go through 1,006, so this one does not close it.
+        record(&db, &[(1_006, 1_005)]);
+        assert_eq!(db.holes(0), [Hole { from: 1_007, to: 1_007 }]);
+        record(&db, &[(1_007, 1_005)]);
+        assert!(db.holes(0).is_empty());
+        assert_eq!(db.slot_state(1_006).unwrap(), SlotState::Skipped);
     }
 
     #[test]

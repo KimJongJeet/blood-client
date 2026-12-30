@@ -1,3 +1,5 @@
+mod replay;
+
 use crate::db::{is_bpf_loader_program, StaleMarkPolicy, StateDb};
 use crate::events::{
     EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, SubscriptionHub,
@@ -58,7 +60,11 @@ const BTAP_MAX_FRAME_LEN: usize = 64 * 1024 * 1024; // 64 MiB safety cap
 const MAX_HYDRATION_QUEUE: usize = 4_096;
 const SVM_ACCOUNTS_BATCH_MAX: usize = 100;
 const MAX_CONCURRENT_WATCHED_SVM_TASKS: usize = 4;
-const BLOCK_COMMIT_QUEUE_CAPACITY: usize = 8;
+/// Live blocks that wait while the disk is busy with a snapshot layer. The shared memory ring holds only the last
+/// seconds, so what does not fit in here is lost and has to be fetched again.
+const BLOCK_COMMIT_QUEUE_CAPACITY: usize = 256;
+/// Missed blocks that wait for the committer. The node has them until they are asked for.
+const MISSED_BLOCK_QUEUE_CAPACITY: usize = 4;
 const MAX_CONCURRENT_EARLY_PREWARM_TASKS: usize = 4;
 const EARLY_PREWARM_MAX_KEYS: usize = 512;
 
@@ -1404,13 +1410,19 @@ fn write_aside(slot: u64, write: impl FnOnce() -> Result<()> + Send + 'static) {
 /// FIFO `mpsc::channel(BLOCK_COMMIT_QUEUE_CAPACITY)` so `run_tap_loop` never freezes reading
 /// `EARLY_SLOT` / `EARLY_BATCH` frames during RocksDB block persistence while strictly preserving
 /// sequential slot commit order.
+///
+/// The second channel takes blocks that were missed. They are recorded between the live ones, and nobody is told
+/// about them: for subscribers and for the fee oracles they are too old.
 fn spawn_ordered_block_committer(
     deps: BlockCommitterDeps,
 ) -> (
     tokio::sync::mpsc::Sender<BtapBlock>,
+    tokio::sync::mpsc::Sender<BtapBlock>,
     tokio::task::JoinHandle<()>,
 ) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<BtapBlock>(BLOCK_COMMIT_QUEUE_CAPACITY);
+    let (missed_tx, mut missed_rx) =
+        tokio::sync::mpsc::channel::<BtapBlock>(MISSED_BLOCK_QUEUE_CAPACITY);
     let handle = tokio::spawn(async move {
         let BlockCommitterDeps {
             db,
@@ -1425,7 +1437,13 @@ fn spawn_ordered_block_committer(
             send_key,
         } = deps;
 
-        while let Some(block) = rx.recv().await {
+        loop {
+            let (block, live) = tokio::select! {
+                biased;
+                Some(block) = rx.recv() => (block, true),
+                Some(block) = missed_rx.recv() => (block, false),
+                else => break,
+            };
             let snap_busy = snapshot_active.load(Ordering::Acquire);
             let db_clone = Arc::clone(&db);
             let hub_clone = Arc::clone(&hub);
@@ -1435,8 +1453,8 @@ fn spawn_ordered_block_committer(
                     &db_clone,
                     block,
                     snap_busy,
-                    Some(hub_clone.as_ref()),
-                    Some(zk_clone.as_ref()),
+                    live.then_some(hub_clone.as_ref()),
+                    live.then_some(zk_clone.as_ref()),
                 )
             })
             .await
@@ -1500,7 +1518,7 @@ fn spawn_ordered_block_committer(
             }
         }
     });
-    (tx, handle)
+    (tx, missed_tx, handle)
 }
 
 /// Persistently consumes the live `BTAP` v1/v2 block stream from `{node_url}/tap` with auto-reconnect/backoff,
@@ -1554,7 +1572,7 @@ pub async fn run_tap_loop(
     };
 
     // Dedicated ordered block-committer task decoupled from the BTAP TCP read loop.
-    let (block_tx, _committer_handle) = spawn_ordered_block_committer(BlockCommitterDeps {
+    let (block_tx, missed_tx, _committer_handle) = spawn_ordered_block_committer(BlockCommitterDeps {
         db: Arc::clone(&db),
         snapshot_active: Arc::clone(&snapshot_active),
         hub: Arc::clone(&hub),
@@ -1566,6 +1584,10 @@ pub async fn run_tap_loop(
         accounts_url: accounts_url.clone(),
         send_key: send_key.clone(),
     });
+    match replay::Replay::new(Arc::clone(&db), base, send_key.clone(), missed_tx) {
+        Ok(replay) => drop(tokio::spawn(replay.run())),
+        Err(e) => warn!("missed blocks will not be fetched: {e}"),
+    }
 
     let stream_client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
@@ -1911,7 +1933,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn encode_btap_frame(
+    pub(super) fn encode_btap_frame(
         slot: u64,
         parent_slot: u64,
         block_time: i64,
@@ -1937,7 +1959,7 @@ mod tests {
         frame
     }
 
-    fn build_simple_legacy_tx(
+    pub(super) fn build_simple_legacy_tx(
         sig_byte: u8,
         payer: [u8; 32],
         dest: [u8; 32],
@@ -1963,6 +1985,21 @@ mod tests {
         raw.push(ix_data.len() as u8);
         raw.extend_from_slice(ix_data);
         raw
+    }
+
+    pub(super) fn committer_deps(db: Arc<StateDb>, hub: Arc<SubscriptionHub>) -> BlockCommitterDeps {
+        BlockCommitterDeps {
+            db,
+            snapshot_active: Arc::new(AtomicBool::new(false)),
+            hub,
+            zk: Arc::new(ZkWatcher::new()),
+            hydration_queue: Arc::new(Mutex::new(StaleHydrationQueue::default())),
+            hydration_notify: Arc::new(Notify::new()),
+            watched_svm_sem: Arc::new(Semaphore::new(2)),
+            watched_svm_client: reqwest::Client::new(),
+            accounts_url: String::new(),
+            send_key: String::new(),
+        }
     }
 
     #[test]
@@ -2673,7 +2710,6 @@ mod tests {
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
         let hub = Arc::new(SubscriptionHub::new());
-        let snapshot_active = Arc::new(AtomicBool::new(false));
 
         let alice = [0x21u8; 32];
         let bob = [0x22u8; 32];
@@ -2697,18 +2733,8 @@ mod tests {
             .unwrap();
         let mut grpc_rx = hub.subscribe_grpc();
 
-        let (block_tx, committer_handle) = spawn_ordered_block_committer(BlockCommitterDeps {
-            db: Arc::clone(&db),
-            snapshot_active: Arc::clone(&snapshot_active),
-            hub: Arc::clone(&hub),
-            zk: Arc::new(ZkWatcher::new()),
-            hydration_queue: Arc::new(Mutex::new(StaleHydrationQueue::default())),
-            hydration_notify: Arc::new(Notify::new()),
-            watched_svm_sem: Arc::new(Semaphore::new(2)),
-            watched_svm_client: reqwest::Client::new(),
-            accounts_url: String::new(),
-            send_key: String::new(),
-        });
+        let (block_tx, missed_tx, committer_handle) =
+            spawn_ordered_block_committer(committer_deps(Arc::clone(&db), Arc::clone(&hub)));
 
         let make_xfer = |sig: u8, from: [u8; 32], to: [u8; 32], lamports: u64| {
             let mut ix = Vec::with_capacity(12);
@@ -2790,7 +2816,7 @@ mod tests {
         assert!(saw_early_slot_grpc, "expected immediate EARLY_SLOT gRPC event for slot 1004");
 
         // Drop sender and await committer drain to verify strict sequential commits.
-        drop(block_tx);
+        drop((block_tx, missed_tx));
         committer_handle.await.unwrap();
 
         assert_eq!(db.indexed_slot(), 1_003);

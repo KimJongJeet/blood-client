@@ -1,0 +1,291 @@
+//! Fetches the blocks that were missed: while the state server restarted, while it had no connection, or because
+//! the shared memory ring went around before they were read. Each of these leaves a hole in the recorded chain,
+//! and the node keeps the blocks of the last minutes: `GET /tap?from=<slot>&to=<slot>`.
+
+use super::{try_decode_btap_v2_frame, BtapBlock, BtapFrame};
+use crate::db::{Hole, StateDb};
+use anyhow::{Context, Result};
+use bytes::BytesMut;
+use futures_util::StreamExt;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::Sender;
+use tokio::time::{sleep, timeout, Instant};
+use tracing::{info, warn};
+
+/// Pause between two looks for holes.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// Holes further back than this are left alone. The node does not keep blocks for so long.
+const REACH_SLOTS: u64 = 6_000;
+
+/// So often the node is asked for the same blocks, each time after twice the pause. It may get one late itself.
+const MOST_TRIES: u32 = 6;
+
+/// If the node sends nothing for so long, the connection is given up.
+const SILENCE: Duration = Duration::from_secs(10);
+
+pub(super) struct Replay {
+    db: Arc<StateDb>,
+    url: String,
+    send_key: String,
+    committer: Sender<BtapBlock>,
+    client: reqwest::Client,
+    look_every: Duration,
+    /// How often the node was asked for the last block of a hole, and when it may be asked again.
+    asked: BTreeMap<u64, (u32, Instant)>,
+    /// The node has forgotten everything before this slot.
+    kept_from: u64,
+}
+
+impl Replay {
+    /// `committer` takes the missed blocks. It gives way to the live ones.
+    pub(super) fn new(
+        db: Arc<StateDb>,
+        node_url: &str,
+        send_key: String,
+        committer: Sender<BtapBlock>,
+    ) -> Result<Self> {
+        Ok(Self {
+            db,
+            url: format!("{}/tap", node_url.trim_end_matches('/')),
+            send_key,
+            committer,
+            client: reqwest::Client::builder().connect_timeout(SILENCE).build()?,
+            look_every: LOOK_EVERY,
+            asked: BTreeMap::new(),
+            kept_from: 0,
+        })
+    }
+
+    pub(super) async fn run(mut self) {
+        loop {
+            sleep(self.look_every).await;
+            self.round().await;
+        }
+    }
+
+    async fn round(&mut self) {
+        // A database without exact accounts takes balances from its blocks, one after the other. There a late
+        // block would do harm.
+        if self.db.exact_slot() == 0 && self.db.is_snapshot_ready() {
+            return;
+        }
+        let holes = self.db.holes(self.db.indexed_slot().saturating_sub(REACH_SLOTS));
+        self.asked.retain(|last, _| holes.iter().any(|hole| hole.to == *last));
+        for hole in holes {
+            // The newest blocks may come in any order, so a hole gets a moment to close by itself.
+            let now = Instant::now();
+            let (tries, when) = *self.asked.entry(hole.to).or_insert((0, now + self.look_every));
+            if tries >= MOST_TRIES || now < when || hole.to < self.kept_from {
+                continue;
+            }
+            let fetched = self.fetch(hole).await;
+            let mut tries = tries + 1;
+            match fetched {
+                Ok((blocks, kept_from)) => {
+                    self.kept_from = kept_from;
+                    if blocks > 0 {
+                        info!(from = hole.from, to = hole.to, blocks, "fetched the blocks that were missed");
+                    }
+                    if hole.from < kept_from {
+                        let to = hole.to.min(kept_from - 1);
+                        warn!(from = hole.from, to, "the node does not have these missed blocks any more");
+                    } else if blocks == 0 && tries == MOST_TRIES {
+                        warn!(from = hole.from, to = hole.to, "the node does not have these missed blocks");
+                    }
+                }
+                Err(err) if tries == MOST_TRIES => {
+                    let error = format!("{err:#}");
+                    warn!(from = hole.from, to = hole.to, error, "the missed blocks cannot be fetched");
+                }
+                Err(_) => {}
+            }
+            if hole.to < self.kept_from {
+                tries = MOST_TRIES;
+            }
+            self.asked.insert(hole.to, (tries, Instant::now() + self.look_every * 2u32.pow(tries)));
+        }
+    }
+
+    /// Hands the blocks of a hole that the node still has to the committer. Returns how many these are, and the
+    /// first slot that the node keeps.
+    async fn fetch(&self, hole: Hole) -> Result<(usize, u64)> {
+        let mut request = self.client.get(format!("{}?from={}&to={}", self.url, hole.from, hole.to));
+        if !self.send_key.is_empty() {
+            request = request.header("X-Send-Key", &self.send_key);
+        }
+        let answer = timeout(SILENCE, request.send()).await.context("the node does not answer")??;
+        let answer = answer.error_for_status()?;
+        // An older node takes this for somebody who wants the live blocks.
+        let kept = answer.headers().get("x-tap-kept").context("the node does not keep blocks")?;
+        let kept_from = kept.to_str()?.split('-').next().unwrap_or_default().parse()?;
+        let mut body = answer.bytes_stream();
+        let mut buffer = BytesMut::new();
+        let mut blocks = 0;
+        while let Some(piece) = timeout(SILENCE, body.next()).await.context("the node went silent")? {
+            buffer.extend_from_slice(&piece?);
+            while let Some(frame) = try_decode_btap_v2_frame(&mut buffer)? {
+                match frame {
+                    BtapFrame::Block(block) => {
+                        self.committer.send(block).await.context("the committer has stopped")?;
+                        blocks += 1;
+                    }
+                    BtapFrame::BlockProof(proof) => {
+                        let db = Arc::clone(&self.db);
+                        tokio::task::spawn_blocking(move || db.put_block_proof(&proof)).await??;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok((blocks, kept_from))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{build_simple_legacy_tx, committer_deps, encode_btap_frame};
+    use super::super::{spawn_ordered_block_committer, try_decode_btap_frame};
+    use super::*;
+    use crate::db::SlotState;
+    use crate::events::{GrpcStreamEvent, SubscriptionHub};
+    use crate::types::SYSTEM_PROGRAM_ID;
+    use axum::body::Body;
+    use axum::extract::{Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+    use futures_util::stream;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    const KEY: &str = "word";
+
+    /// A node for tests, and what it was asked.
+    struct Node {
+        /// The blocks that it keeps, with their parents. Without any it answers as an older node does.
+        kept: Vec<(u64, u64)>,
+        asked: Mutex<Vec<(u64, u64)>>,
+    }
+
+    fn frame(slot: u64, parent: u64) -> Vec<u8> {
+        let tx = build_simple_legacy_tx(slot as u8, [1; 32], [2; 32], SYSTEM_PROGRAM_ID, &[2, 0, 0, 0]);
+        encode_btap_frame(slot, parent, 1_767_000_000 + slot as i64, [slot as u8; 32], &[tx])
+    }
+
+    async fn tap(
+        State(node): State<Arc<Node>>,
+        Query(query): Query<HashMap<String, u64>>,
+        headers: HeaderMap,
+    ) -> Response {
+        if headers.get("x-send-key").is_none_or(|key| key != KEY) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let (from, to) = (query["from"], query["to"]);
+        node.asked.lock().unwrap().push((from, to));
+        let Some(((first, _), (last, _))) = node.kept.first().zip(node.kept.last()) else {
+            let live = stream::iter([Ok::<_, std::io::Error>(frame(1_005, 1_004))]);
+            return Body::from_stream(live.chain(stream::pending())).into_response();
+        };
+        let wanted = node.kept.iter().filter(|(slot, _)| (from..=to).contains(slot));
+        let body: Vec<u8> = wanted.flat_map(|(slot, parent)| frame(*slot, *parent)).collect();
+        ([("x-tap-kept", format!("{first}-{last}"))], body).into_response()
+    }
+
+    /// Records the blocks 1,001 and 1,002 and then 1,010, looks for the hole `rounds` times, and says what the
+    /// node was asked and which slots are recorded after that.
+    async fn replayed(kept: Vec<(u64, u64)>, rounds: usize) -> (Arc<StateDb>, Vec<(u64, u64)>, Vec<u64>) {
+        let node = Arc::new(Node { kept, asked: Mutex::default() });
+        let app = axum::Router::new().route("/tap", get(tap)).with_state(Arc::clone(&node));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 8).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let mut events = hub.subscribe_grpc();
+        let (live, missed, committer) =
+            spawn_ordered_block_committer(committer_deps(Arc::clone(&db), Arc::clone(&hub)));
+        for (slot, parent) in [(1_001, 1_000), (1_002, 1_001), (1_010, 1_009)] {
+            let mut frame = BytesMut::from(&frame(slot, parent)[..]);
+            live.send(try_decode_btap_frame(&mut frame).unwrap().unwrap()).await.unwrap();
+        }
+        while db.indexed_slot() < 1_010 {
+            sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut replay = Replay::new(Arc::clone(&db), &url, KEY.to_string(), missed).unwrap();
+        replay.look_every = Duration::ZERO;
+        for _ in 0..rounds {
+            replay.round().await;
+            // The committer has everything as soon as nothing waits for it and it takes no block any more.
+            while replay.committer.capacity() < replay.committer.max_capacity() {
+                sleep(Duration::from_millis(5)).await;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        drop((live, replay));
+        committer.await.unwrap();
+        server.abort();
+
+        // Subscribers have heard of the live blocks only.
+        let mut heard = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let GrpcStreamEvent::ConfirmedBlock { block, .. } = event.as_ref() {
+                heard.push(block.slot);
+            }
+        }
+        assert_eq!(heard, [1_001, 1_002, 1_010]);
+        assert_eq!(db.indexed_slot(), 1_010);
+        let asked = node.asked.lock().unwrap().clone();
+        let recorded = db.chain_blocks(0, u64::MAX, 100).unwrap();
+        (db, asked, recorded.iter().map(|block| block.slot).collect())
+    }
+
+    #[tokio::test]
+    async fn the_blocks_of_a_hole_come_from_the_node() {
+        // There was no block at 1,006.
+        let kept = [(1_002, 1_001), (1_003, 1_002), (1_004, 1_003), (1_005, 1_004), (1_007, 1_005)];
+        let kept = kept.into_iter().chain([(1_008, 1_007), (1_009, 1_008), (1_010, 1_009)]).collect();
+        let (db, asked, recorded) = replayed(kept, 3).await;
+        assert_eq!(asked, [(1_003, 1_009)]);
+        assert_eq!(recorded, [1_001, 1_002, 1_003, 1_004, 1_005, 1_007, 1_008, 1_009, 1_010]);
+        assert!(db.holes(0).is_empty());
+        assert_eq!(db.slot_state(1_006).unwrap(), SlotState::Skipped);
+        // The transactions are there too.
+        let tx = db.get_tx(&[1_005u64 as u8; 64]).unwrap().unwrap();
+        assert_eq!((tx.slot, tx.exec_verified), (1_005, false));
+    }
+
+    #[tokio::test]
+    async fn what_the_node_has_forgotten_is_not_asked_for_again() {
+        let kept = vec![(1_008, 1_007), (1_009, 1_008), (1_010, 1_009)];
+        let (db, asked, recorded) = replayed(kept, 4).await;
+        assert_eq!(asked, [(1_003, 1_009)]);
+        assert_eq!(recorded, [1_001, 1_002, 1_008, 1_009, 1_010]);
+        assert_eq!(db.holes(0), [Hole { from: 1_003, to: 1_007 }]);
+    }
+
+    #[tokio::test]
+    async fn a_block_that_the_node_does_not_have_is_asked_for_a_few_times() {
+        // The node has missed 1,005.
+        let kept = [(1_002, 1_001), (1_003, 1_002), (1_004, 1_003), (1_006, 1_005), (1_007, 1_006)];
+        let kept = kept.into_iter().chain([(1_008, 1_007), (1_009, 1_008), (1_010, 1_009)]).collect();
+        let (db, asked, _) = replayed(kept, 10).await;
+        assert_eq!(asked[0], (1_003, 1_009));
+        assert_eq!(asked[1..], [(1_005, 1_005); MOST_TRIES as usize]);
+        assert_eq!(db.holes(0), [Hole { from: 1_005, to: 1_005 }]);
+    }
+
+    #[tokio::test]
+    async fn an_older_node_is_left_before_it_sends_its_live_blocks() {
+        let (db, asked, recorded) = replayed(Vec::new(), 8).await;
+        assert_eq!(asked, [(1_003, 1_009); MOST_TRIES as usize]);
+        assert_eq!(recorded, [1_001, 1_002, 1_010]);
+        assert_eq!(db.holes(0), [Hole { from: 1_003, to: 1_009 }]);
+    }
+}
