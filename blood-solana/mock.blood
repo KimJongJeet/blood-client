@@ -148,11 +148,20 @@ pub fn mock_signer(key: Pubkey, signs: bool) -> MockAccount {
     }
 }
 
-pub fn mock_oracle(key: Pubkey, program_id: Pubkey, price: u64, publish_slot: u64) -> MockAccount {
-    let data = zero_bytes(16)
+pub fn mock_oracle(
+    key: Pubkey,
+    program_id: Pubkey,
+    price: u64,
+    publish_slot: u64,
+    mint_in: Pubkey,
+    mint_out: Pubkey,
+) -> MockAccount {
+    let data = zero_bytes(sol.vault.ORACLE_LEN)
     let _ = try {
         write_le_u64(mut data, 0, price)?
         write_le_u64(mut data, 8, publish_slot)?
+        write_le_pubkey(mut data, sol.vault.ORACLE_MINT_IN, mint_in)?
+        write_le_pubkey(mut data, sol.vault.ORACLE_MINT_OUT, mint_out)?
     } catch { _ => () }
     MockAccount {
         pubkey: key,
@@ -498,7 +507,7 @@ test "tape: oracle-quoted swap honors freshness and spread bounds" (seed: u64, m
     ledger.accounts.push(mock_spl_mint(mint_out, 6u8))
     ledger.accounts.push(mock_signer(user_k, true))
     ledger.accounts.push(mock_signer(vault_auth, true))
-    ledger.accounts.push(mock_oracle(key_n(9), prog, price, slot_now - age))
+    ledger.accounts.push(mock_oracle(key_n(9), prog, price, slot_now - age, mint_in, mint_out))
 
     let state = std.sync.Shared.new_mutex<MockLedger>(move ledger)
     defer std.sync.Shared.release_mutex(move state)
@@ -538,7 +547,7 @@ test "runtime rejects missing signature, fake mint owner, and duplicate vaults" 
     }
     assert r1
 
-    // Fake mint owner (Cashio-style spoofed mint owned by attacker)
+    // Fake mint owner (a mint that belongs to a program of the attacker)
     let l2 = MockLedger.new(prog, 100)
     l2.instruction_data = encode_ix_u64(0u8, 10_000)
     l2.accounts.push(mock_vault_state(key_n(1), prog, auth_k, 0))
@@ -569,6 +578,80 @@ test "runtime rejects missing signature, fake mint owner, and duplicate vaults" 
         try { let _ = sol.vault.dispatch()?; false } catch { e => e == .DuplicateVault }
     }
     assert r3
+}
+
+/// A swap of 10,000 of one token for the other at a price of one, as it is meant to be.
+priv fn swap_ledger() -> MockLedger {
+    let (prog, mint_in, mint_out, user_k, vault_auth) = (key_n(100), key_n(201), key_n(202), key_n(301), key_n(302))
+    let ledger = MockLedger.new(prog, 1_000)
+    ledger.instruction_data = encode_ix_two_u64(2u8, 10_000, 1)
+    ledger.accounts.push(mock_spl_token_account(key_n(1), mint_in, vault_auth, 1_000_000))
+    ledger.accounts.push(mock_spl_token_account(key_n(2), mint_out, vault_auth, 1_000_000))
+    ledger.accounts.push(mock_spl_token_account(key_n(3), mint_in, user_k, 10_000))
+    ledger.accounts.push(mock_spl_token_account(key_n(4), mint_out, user_k, 0))
+    ledger.accounts.push(mock_spl_mint(mint_in, 6u8))
+    ledger.accounts.push(mock_spl_mint(mint_out, 6u8))
+    ledger.accounts.push(mock_signer(user_k, true))
+    ledger.accounts.push(mock_signer(vault_auth, true))
+    ledger.accounts.push(mock_oracle(key_n(9), prog, 1_000_000, 1_000, mint_in, mint_out))
+    ledger
+}
+
+/// What the program says to a transaction, and how much of the other token the user has afterwards.
+priv fn sent(move ledger: MockLedger) -> (Option<SolError>, u64) {
+    let state = std.sync.Shared.new_mutex<MockLedger>(move ledger)
+    defer std.sync.Shared.release_mutex(move state)
+    let said: Option<SolError> = provide { MockSolana(state.share()) } {
+        try { let _ = sol.vault.dispatch()?; .None } catch { e => .Some(e) }
+    }
+    (said, state.with_mutex { mut l => read_le_u64(l.accounts[3].data, 64) ?? 0 })
+}
+
+test "the swap takes only the authority's vaults and the two mints of the price" {
+    let (said, got) = sent(swap_ledger())
+    assert said == .None && got > 0
+
+    // The user pays into a second account of his own.
+    let own = swap_ledger()
+    own.accounts[0] = mock_spl_token_account(key_n(1), key_n(201), key_n(301), 0)
+    assert sent(move own) == (.Some(.InvalidVault), 0)
+
+    // The account that pays is not the authority's.
+    let foreign = swap_ledger()
+    foreign.accounts[1] = mock_spl_token_account(key_n(2), key_n(202), key_n(303), 1_000_000)
+    assert sent(move foreign) == (.Some(.InvalidVault), 0)
+
+    // He pays with a token that he made himself, into an account that the authority has for it.
+    let junk = swap_ledger()
+    junk.accounts[0] = mock_spl_token_account(key_n(1), key_n(666), key_n(302), 0)
+    junk.accounts[2] = mock_spl_token_account(key_n(3), key_n(666), key_n(301), 10_000)
+    junk.accounts[4] = mock_spl_mint(key_n(666), 6u8)
+    assert sent(move junk) == (.Some(.InvalidMint), 0)
+
+    // He wants another token of the authority's than the one that the price is of.
+    let other = swap_ledger()
+    other.accounts[1] = mock_spl_token_account(key_n(2), key_n(777), key_n(302), 1_000_000)
+    other.accounts[3] = mock_spl_token_account(key_n(4), key_n(777), key_n(301), 0)
+    other.accounts[5] = mock_spl_mint(key_n(777), 6u8)
+    assert sent(move other) == (.Some(.InvalidMint), 0)
+
+    // Another account of the program stands in for the price.
+    let state = swap_ledger()
+    state.accounts[8] = mock_vault_state(key_n(9), key_n(100), Pubkey { w0: 1_000_000, w1: 1_000, w2: 0, w3: 0 }, 0)
+    assert sent(move state) == (.Some(.InvalidOraclePrice), 0)
+}
+
+test "a price does not stand in for the state of a vault" {
+    let (prog, mint, auth) = (key_n(100), key_n(200), key_n(300))
+    let ledger = MockLedger.new(prog, 1_000)
+    ledger.instruction_data = encode_ix_u64(0u8, 10_000)
+    ledger.accounts.push(mock_oracle(key_n(1), prog, auth.w0, auth.w1, Pubkey { w0: auth.w2, w1: auth.w3, w2: 0, w3: 0 }, mint))
+    ledger.accounts.push(mock_spl_token_account(key_n(2), mint, auth, 1_000_000))
+    ledger.accounts.push(mock_spl_token_account(key_n(3), mint, key_n(400), 0))
+    ledger.accounts.push(mock_spl_mint(mint, 6u8))
+    ledger.accounts.push(mock_signer(auth, true))
+    let (said, _) = sent(move ledger)
+    assert said == .Some(.InvalidVault)
 }
 
 test "tape: Knuth 128-bit math and constant-product quotes preserve k invariant" (seed: u64, mut t: std.Tape) {

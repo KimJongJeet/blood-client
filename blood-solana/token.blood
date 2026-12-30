@@ -1,8 +1,8 @@
 /// Witness-gated SPL Token & Token-2022 helpers with ZERO `std.Unsafe`.
 ///
-/// Every privileged transfer requires linear `SignerWitness` and `OwnerChecked` proofs issued
-/// by `sol.kernel`, turning missing-signer (Wormhole) and fake-mint-owner (Cashio) bugs into
-/// compile-time errors.
+/// A transfer that somebody signs takes a `SignerWitness` and an `OwnerChecked` of the mint, both issued by `sol.kernel`:
+/// without having looked at the signature and at the owner of the mint it does not compile. Whether the signer may do
+/// this, and whether it is the right mint, is for the program to check.
 namespace sol.token
 
 /// `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`

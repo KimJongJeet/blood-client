@@ -1,82 +1,63 @@
-# `blood-solana` — Linear-Type Solana Program SDK for Blood 0.0.23 -> sBPF v3
+# blood-solana
 
-`blood-solana` is a zero-bloat, capability-safe Solana program SDK written in [Blood 0.0.23](https://blood-lang.org) and compiled to native mainnet-compatible **sBPF v3** ELF binaries via Blood LLVM IR -> Solana LLVM v1.57.
+A library for writing Solana programs in [Blood](https://blood-lang.org) 0.0.23. Its types make the compiler refuse a program that forgets certain checks. What comes out is an ordinary sBPF v3 program.
 
-It turns entire classes of catastrophic Solana DeFi exploits — missing signer checks (Wormhole), spoofed mint/collateral owners (Cashio), unpaid flash loans, early-return `?` invariant leaks, witness replays, forged proofs, out-of-bounds fee parameters, and hidden CPIs inside pricing math — into **compile-time compiler refusals** with zero runtime overhead.
+It is an experiment: no program on the chain is written with it, and nobody from outside has audited it.
 
-## Architecture
+## What the compiler refuses
 
-| File | Namespace | `std.Unsafe`? | Purpose |
-|---|---|---|---|
-| `kernel.blood` | `sol.kernel` | **Yes (confined here)** | The sole trusted micro-kernel: raw Solana input deserialization, fixed `0x3_0000_0000` heap scratch layout, C-ABI syscalls (`sol_invoke_signed_c`, `sol_try_find_program_address`, `sol_get_clock_sysvar`), and zero-cost `Live` layers for `SolRead`, `SolWrite`, `SolCpi`, `SolSysvar`. |
-| `linear.blood` | `sol.kernel` | **No** | The 8 sealed `linear struct` witnesses, `Pubkey`, `AccountRef`, `SolError`, and capability-polymorphic constructors/dischargers. |
-| `token.blood` | `sol.token` | **No** | Witness-gated SPL Token & Token-2022 mint/vault validation and `TransferChecked` CPIs (`transfer_checked`, `transfer_checked_pda`). |
-| `math.blood` | `sol.math` | **No** | Pure (zero `needs`) `@overflow(trap)` DeFi math with nominal refinement types (`FeeBps`, `SpreadBps`, `NonZeroU64`) and 2-step 32-bit Knuth Algorithm D `Wide.divide` using native sBPF v3 `div64`. |
-| `mock.blood` | `sol.kernel` | **No** | Unified stateful `layer MockSolana` (`SolRead, SolWrite, SolCpi, SolSysvar`) and `std.Tape` shrinking property tests running natively without BPF compilation. Stripped to 0 bytes from `.so` output by `internalize,globaldce`. |
-| `vault.blood` | `sol.vault` | **No** | Clean reference DeFi program implementing `withdraw_signed`, `flash_loan_atomic`, and `oracle_quoted_swap` across all 8 linear witnesses. |
-| `main.blood` | `sol` | Root `provide` only | Thin `@export("entrypoint")` boot shim wiring `sol.kernel.parse_input` + `sol.kernel.LiveSolana` into `sol.vault.dispatch`. |
-| `build.mjs` | — | — | Standalone Blood 0.0.23 -> LLVM IR -> Solana LLVM v1.57 -> sBPF v3 `.so` compiler. |
-| `verify-exploits.mjs` | — | — | End-to-end verifier checking the clean reference, running `blood test`, asserting **8/8** exploits are refused with exact Blood error codes, and compiling the reference `.so`. |
+`exploits/` holds eight programs with a mistake in them. None of them compiles:
 
-## The 8 Sealed Linear Witnesses
+| | The mistake | The compiler says |
+|---|---|---|
+| 1 | An account that nobody has looked at stands in for a signature | `type_mismatch` |
+| 2 | A transfer uses a mint without a look at which program it belongs to | `type_mismatch` |
+| 3 | A flash loan is not paid back | `linear_not_consumed` |
+| 4 | An early `?` skips the last look at the balance of a vault | `linear_not_consumed` |
+| 5 | One signature is used twice | `use_after_move` |
+| 6 | A program makes up the proof of a signature | `privacy_violation` |
+| 7 | A fee of 50% where 10% is the most | `contract_violation_static` |
+| 8 | A function that should only compute a price moves tokens | `service_wiring` |
 
-Every witness is declared `pub linear struct` with `priv` fields inside `namespace sol.kernel`. External namespaces cannot construct or destructure them (`privacy_violation`), cannot drop or leak them across `?` (`linear_not_consumed`), cannot clone them (`linear_copy`), and cannot move them twice (`use_after_move`):
+Eight types do that: `SignerWitness`, `OwnerChecked`, `VaultPairDisjoint`, `FlashReceipt`, `RepayIxVerified`, `SolvencyObligation`, `VaultBalanced` and `OracleFreshWitness`. Only the namespace `sol.kernel` can make them, by taking the look that they stand for, and each has to be used up exactly once.
 
-1. **`SignerWitness`** — Issued by `verify_signer` / `verify_signer_and_owner_either`; consumed once by signed CPIs (`SolCpi.transfer_signed`) or signed writes (`SolWrite.write_u64_signed`).
-2. **`OwnerChecked`** — Issued by `verify_owner` / `verify_owner_either` / `sol.token.verify_spl_mint`; consumed once by token CPIs or owner-checked account reads.
-3. **`VaultPairDisjoint`** — Issued by `verify_vault_pair_disjoint` after proving 32-byte `pubkey(a) != pubkey(b)`; consumed into paired `SolvencyObligation`s.
-4. **`FlashReceipt`** — Hot-potato flash-loan debt token issued by `flash_borrow`; has **no** unconditional destructor and can only be discharged by `flash_repay` (proving `post_balance >= pre_balance + fee`) or `rollback_flash` (unconditionally failing the transaction so Solana rolls back all state).
-5. **`RepayIxVerified`** — Issued by `verify_repay_ix` after executing the signed repayment transfer and proving the vault balance grew by at least `repay_amount`; consumed by `flash_repay`.
-6. **`SolvencyObligation`** — Hot-potato vault reserve check opened by `begin_solvency` / `begin_pair_solvency`; must be discharged via `verify_solvency` / `verify_pair_solvency` into `VaultBalanced`.
-7. **`VaultBalanced`** — Terminal proof produced exclusively by `verify_solvency` or `flash_repay`; sealed by `seal_balanced` / `seal_pair_balanced`.
-8. **`OracleFreshWitness`** — Issued by `verify_oracle_fresh` after checking oracle owner, nonzero price, and `Clock` sysvar slot freshness (`now_slot - publish_slot <= max_age_slots`); consumed by `consume_oracle_price`.
+## What it does not refuse
 
-## Zero-Cost Capabilities & Refinement Types
+The types say that somebody looked, not that it was the right account. This is left to the program:
 
-- **Capabilities:** `service SolRead`, `service SolWrite`, `service SolCpi`, and `service SolSysvar`.
-  - Pure math in `sol.math` declares **zero** `needs`, so any hidden CPI or account mutation is rejected with `service_wiring`.
-  - Under `build.mjs`, `SolRead.Live`, `SolWrite.Live`, `SolCpi.Live`, and `SolSysvar.Live` monomorphize directly to sBPF v3 loads, stores, and Murmur3 syscalls with **zero vtables, zero heap allocations, and zero writable globals**.
-  - Under `blood test`, `provide { MockSolana(state.share()) }` runs the exact same user program against an in-memory ledger with `std.Tape` shrinking property tests.
-- **Nominal Refinement Types:**
-  - `FeeBps = u64 where self <= 1_000` (10% max protocol fee)
-  - `SpreadBps = u64 where self <= 500` (5% max oracle spread)
-  - `NonZeroU64 = u64 where self > 0` (eliminates division-by-zero)
-  - Default `@overflow(trap)` protects all user-level `+`, `-`, and `*` arithmetic.
+- **Who signed.** A `SignerWitness` stands for any signature. Compare the key with the one in your state.
+- **Writing.** `write_u8`, `write_u64` and `write_pubkey` ask for no proof, and `write_u64_signed` takes any signature.
+- **Payments out of a PDA.** `transfer_checked_pda` asks for no signature. Check who is calling before you pay.
+- **What an account is.** `OwnerChecked` says which program an account belongs to, not what kind of account it is. If the program that you expect is read from the account itself, nothing is checked.
+- **Which program a transfer calls.** It is the owner of the mint. Take `sol.token.verify_spl_mint`, which allows only the two token programs, and not `verify_owner`.
+- **What belongs together.** Nothing ties a vault to its authority or a price to its two tokens.
 
-## The 8-Exploit Museum (Empirically Verified on Blood 0.0.23)
+Not there at all: PDAs with more than one seed, calls other than `TransferChecked`, making accounts, logs and events, an IDL.
 
-Run the full automated museum + test + sBPF v3 build suite:
+## The example
+
+`vault.blood` is a small program with a withdrawal, a flash loan and a swap at the price of an oracle. The swap shows what is left to the program: both vaults have to be the authority's, each for its mint, and the price has to be one of these two mints. Without these checks a user pays with a token that he made himself, or into an account of his own; two tests in `mock.blood` try that.
+
+## Files
+
+| File | |
+|---|---|
+| `kernel.blood` | Reads what Solana hands over and makes the system calls. The only file with `std.Unsafe` |
+| `linear.blood` | The eight types and the functions that make them and use them up |
+| `token.blood` | Mints, token accounts and `TransferChecked` of both token programs |
+| `math.blood` | Fees, 128-bit multiplication and division, the constant product |
+| `vault.blood`, `main.blood` | The example and its entrypoint |
+| `mock.blood` | A Solana in memory, and the tests |
+| `build.mjs` | From Blood over LLVM to an sBPF v3 `.so` |
+| `verify-exploits.mjs` | Runs the tests, tries the eight mistakes, builds the example |
+
+## Try it
+
+It needs Blood 0.0.23 and Solana's LLVM, on Linux or in WSL.
 
 ```bash
 node blood-solana/verify-exploits.mjs
-```
-
-| # | Exploit File | Vulnerability Class | Verified Blood 0.0.23 Refusal Code |
-|---|---|---|---|
-| 1 | `exploits/01_missing_signer.blood` | Wormhole-style missing authority signature | `type_mismatch` (`expected sol.kernel.SignerWitness, found sol.kernel.AccountRef`) |
-| 2 | `exploits/02_fake_mint_owner.blood` | Cashio-style fake mint / unverified owner | `type_mismatch` (`expected sol.kernel.OwnerChecked, found sol.kernel.AccountRef`) |
-| 3 | `exploits/03_unpaid_flash_loan.blood` | Skipping `flash_repay` on `FlashReceipt` | `linear_not_consumed` |
-| 4 | `exploits/04_early_return_leak.blood` | Early `?` leaking `SolvencyObligation` | `linear_not_consumed` |
-| 5 | `exploits/05_double_spend_witness.blood` | Replaying consumed `SignerWitness` | `use_after_move` |
-| 6 | `exploits/06_forged_witness.blood` | Constructing sealed `linear struct` outside `sol.kernel` | `privacy_violation` |
-| 7 | `exploits/07_invalid_fee_bps.blood` | Passing `5_000` bps (50%) into `FeeBps` (`<= 1_000`) | `contract_violation_static` |
-| 8 | `exploits/08_unauthorized_cpi_in_math.blood` | Calling `SolCpi` inside a pure pricing function | `service_wiring` |
-
-## Standalone sBPF v3 Build
-
-Compile the reference vault program (or any external `blood-solana` program) to a mainnet-ready sBPF v3 `.so` ELF:
-
-```bash
 node blood-solana/build.mjs --dir blood-solana --entry sol.main --name blood_solana_vault
 ```
 
-Verified reference build (`sol.vault` with signed withdraw, atomic flash loan, oracle-quoted swap, Knuth Algorithm D `div64` math, SPL Token / Token-2022 `TransferChecked` CPIs, `Clock` sysvar, and all 8 linear witnesses):
-
-- **ELF size:** `9,664` bytes
-- **`.text` section:** `9,072` bytes (**`1,134` sBPF v3 instructions**)
-- **`.rodata` section:** `72` bytes
-- **ELF header:** `e_machine = 247` (`EM_BPF`), `e_flags = 3` (sBPF v3), 0 undefined symbols, 0 writable globals.
-- **Live LiteSVM execution (total CU including real SPL Token CPIs & `Clock` sysvar):**
-  - `withdraw_signed`: `1,954` CU (1x SPL `TransferChecked` CPI)
-  - `flash_loan_atomic`: `3,494` CU (2x SPL `TransferChecked` CPIs)
-  - `oracle_quoted_swap`: `4,049` CU (live `sol_get_clock_sysvar` + 2x SPL `TransferChecked` CPIs)
+The example is 11,304 bytes, 1,339 instructions. In LiteSVM, with the real token program, a withdrawal took 1,988 compute units, a flash loan 3,498 and a swap 4,692 (measured on 30 December 2026).

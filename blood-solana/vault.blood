@@ -21,6 +21,11 @@ pub const VAULT_STATE_AUTHORITY: u64 = 0
 pub const VAULT_STATE_FEES: u64 = 32
 pub const VAULT_STATE_LEN: u64 = 40
 
+/// Price account byte offsets (`price: u64 @ 0`, `publish_slot: u64 @ 8`, and the two mints that it is a price of).
+pub const ORACLE_MINT_IN: u64 = 16
+pub const ORACLE_MINT_OUT: u64 = 48
+pub const ORACLE_LEN: u64 = 80
+
 /// Instruction 0: Signed vault withdrawal with linear signer, owner, and solvency witnesses.
 ///
 /// Accounts: [0] vault_state (writable), [1] vault_token (writable), [2] user_token (writable),
@@ -37,8 +42,10 @@ pub fn withdraw_signed() -> u64 needs { sol.kernel.SolRead, sol.kernel.SolWrite,
     let mint = sol.kernel.SolRead.account(3)?
     let authority = sol.kernel.SolRead.account(4)?
 
-    // Verify vault state ownership and read accrued fees atomically via `OwnerChecked`.
+    // Verify vault state ownership and read accrued fees atomically via `OwnerChecked`. A price account belongs to the
+    // program as well, and only its length tells the two apart.
     let prog = sol.kernel.SolRead.program_id()
+    if sol.kernel.SolRead.data_len(state_acc) != VAULT_STATE_LEN { fail .InvalidVault }
     let state_owner = sol.kernel.verify_owner(state_acc, prog)?
     let prev_fees = sol.kernel.read_owner_checked_u64(move state_owner, VAULT_STATE_FEES)?
     let expected_auth = sol.kernel.SolRead.read_pubkey(state_acc, VAULT_STATE_AUTHORITY)?
@@ -126,6 +133,9 @@ pub fn flash_loan_atomic() -> u64 needs { sol.kernel.SolRead, sol.kernel.SolCpi 
 ///           [3] user_out (writable), [4] mint_in, [5] mint_out, [6] user (signer),
 ///           [7] vault_authority (signer), [8] oracle.
 /// Data:     [0] tag=2, [1..9] amount_in: u64, [9..17] min_out: u64.
+///
+/// The library cannot know which accounts belong together. What this checks by itself: both vaults are the authority's, each
+/// for its mint, and the price is one of exactly these two mints.
 pub fn oracle_quoted_swap() -> u64 needs { sol.kernel.SolRead, sol.kernel.SolCpi, sol.kernel.SolSysvar } fails { sol.kernel.SolError } {
     if sol.kernel.SolRead.instruction_len() != 17 { fail .BadInstruction }
     let amount_in = sol.kernel.SolRead.instruction_u64(1)?
@@ -147,6 +157,13 @@ pub fn oracle_quoted_swap() -> u64 needs { sol.kernel.SolRead, sol.kernel.SolCpi
     let oracle_witness = sol.kernel.verify_oracle_fresh(oracle, prog, ORACLE_MAX_AGE_SLOTS)?
     let obs = sol.kernel.consume_oracle_price(move oracle_witness)
 
+    // A price is one of two mints. Without this anybody pays with a token that he makes himself.
+    if sol.kernel.SolRead.data_len(oracle) != ORACLE_LEN { fail .InvalidOraclePrice }
+    let mint_in_key = sol.kernel.SolRead.pubkey(mint_in)
+    let mint_out_key = sol.kernel.SolRead.pubkey(mint_out)
+    if sol.kernel.SolRead.read_pubkey(oracle, ORACLE_MINT_IN)? != mint_in_key { fail .InvalidMint }
+    if sol.kernel.SolRead.read_pubkey(oracle, ORACLE_MINT_OUT)? != mint_out_key { fail .InvalidMint }
+
     // Pure pricing math (zero capabilities): apply spread + fee with static refinement bounds.
     let fee = sol.math.apply_fee_bps(amount_in, VAULT_FEE_BPS)
     if fee >= amount_in { fail .BadInstruction }
@@ -160,8 +177,12 @@ pub fn oracle_quoted_swap() -> u64 needs { sol.kernel.SolRead, sol.kernel.SolCpi
     }
     if amount_out == 0 || amount_out < min_out { fail .SlippageExceeded }
 
-    let pre_in = sol.token.balance_of(vault_in)?
-    let pre_out = sol.token.balance_of(vault_out)?
+    // Both vaults belong to whoever signs for them. Without this the user pays into an account of his own.
+    let authority = sol.kernel.SolRead.pubkey(vault_auth)
+    let checked_in = sol.token.verify_spl_vault(vault_in, mint_in_key, authority)?
+    let pre_in = sol.kernel.read_owner_checked_u64(move checked_in, sol.token.ACCOUNT_AMOUNT_OFFSET)?
+    let checked_out = sol.token.verify_spl_vault(vault_out, mint_out_key, authority)?
+    let pre_out = sol.kernel.read_owner_checked_u64(move checked_out, sol.token.ACCOUNT_AMOUNT_OFFSET)?
     if pre_out < amount_out { fail .InsufficientFunds }
     let min_vault_in = pre_in + amount_in
     let min_vault_out = pre_out - amount_out
