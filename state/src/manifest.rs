@@ -716,49 +716,66 @@ pub fn parse_manifest_bank_header(
         }
 
         // RentCollector: epoch(8) + EpochSchedule(33) + slots_per_year(8) + Rent(17)
+        // On Agave 1.x this mirrors `bank.epoch`, `bank.epoch_schedule`, and `slots_per_year`.
+        // On Agave 2.x/3.x (post-SIMD-0194), `BankFieldsToSerialize` writes deprecated zeroed
+        // defaults for `epoch` and `RentCollector` while `bank.epoch_schedule` remains populated.
         let Some(rc_epoch) = probe.read_u64_le() else {
             continue;
         };
-        if rc_epoch != epoch {
-            continue;
-        }
         let Some(rc_es) = probe.read_slice(EPOCH_SCHEDULE_BYTES) else {
             continue;
         };
-        if rc_es[16] > 1 {
-            continue;
-        }
-        let rc_spe = u64::from_le_bytes(rc_es[0..8].try_into().unwrap());
-        if rc_spe < 4 {
-            continue;
-        }
         let Some(rc_spy) = probe.read_f64_le() else {
             continue;
         };
-        if !rc_spy.is_finite() || (rc_spy - slots_per_year).abs() > 1e-6 {
-            continue;
-        }
         // Rent: lamports_per_byte_year(8) + exemption_threshold(f64) + burn_percent(u8)
-        if probe.skip(8).is_none() {
+        let Some(rc_lpby) = probe.read_u64_le() else {
             continue;
-        }
+        };
         let Some(exemption_threshold) = probe.read_f64_le() else {
             continue;
         };
         let Some(rent_burn_pct) = probe.read_u8() else {
             continue;
         };
-        if !exemption_threshold.is_finite() || exemption_threshold <= 0.0 || rent_burn_pct > 100 {
+        if rent_burn_pct > 100 {
             continue;
         }
 
-        // Bank.epoch_schedule(33) MUST match RentCollector.epoch_schedule(33) byte-for-byte.
+        let rc_is_zeroed = rc_epoch == 0
+            && rc_es.iter().all(|&b| b == 0)
+            && rc_spy == 0.0
+            && rc_lpby == 0
+            && exemption_threshold == 0.0
+            && rent_burn_pct == 0;
+
+        // Bank.epoch_schedule(33) is always populated and self-validating.
         let Some(bank_es) = probe.read_slice(EPOCH_SCHEDULE_BYTES) else {
             continue;
         };
-        if bank_es != rc_es {
+        if bank_es[16] > 1 {
             continue;
         }
+        let bank_spe = u64::from_le_bytes(bank_es[0..8].try_into().unwrap());
+        if bank_spe < 4 {
+            continue;
+        }
+        if !rc_is_zeroed {
+            if rc_epoch != epoch
+                || bank_es != rc_es
+                || !rc_spy.is_finite()
+                || (rc_spy - slots_per_year).abs() > 1e-6
+                || !exemption_threshold.is_finite()
+                || exemption_threshold <= 0.0
+            {
+                continue;
+            }
+        }
+        let resolved_epoch = if epoch == 0 && slot >= bank_spe {
+            slot / bank_spe
+        } else {
+            epoch
+        };
 
         // Inflation: 6 * f64 (initial, terminal, taper, foundation, foundation_term, __unused)
         let (
@@ -797,7 +814,7 @@ pub fn parse_manifest_bank_header(
         return Ok(ManifestBankHeader {
             slot,
             parent_slot,
-            epoch,
+            epoch: resolved_epoch,
             block_height,
             capitalization,
             slots_per_year,
@@ -2469,5 +2486,65 @@ mod tests {
             false,
         );
         assert!(parse_manifest_bank_header(&zero_cap, Some(467_000_000)).is_err());
+    }
+
+    #[test]
+    fn parse_manifest_bank_header_accepts_agave_v2_v3_zeroed_rent_collector() {
+        let slot: u64 = 487_754_720;
+        let parent_slot: u64 = 487_754_719;
+        let cap: u64 = 640_158_366_309_134_576;
+        let spy: f64 = 157_784_629.968;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&483_191_854u64.to_le_bytes()); // last_hash_index
+        buf.push(0); // last_hash = None
+        buf.extend_from_slice(&0u64.to_le_bytes()); // ages len = 0
+        buf.extend_from_slice(&300u64.to_le_bytes()); // max_age
+        buf.extend_from_slice(&0u64.to_le_bytes()); // ancestors len = 0
+        buf.extend_from_slice(&[0x11u8; 64]); // hash + parent_hash
+        buf.extend_from_slice(&parent_slot.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes()); // hard_forks len = 0
+        buf.extend_from_slice(&573_586_551_841u64.to_le_bytes()); // tx_count
+        buf.extend_from_slice(&31_216_302_144u64.to_le_bytes()); // tick_height
+        buf.extend_from_slice(&482u64.to_le_bytes()); // signature_count
+        buf.extend_from_slice(&cap.to_le_bytes()); // capitalization
+        buf.extend_from_slice(&31_216_302_144u64.to_le_bytes()); // max_tick_height
+        buf.push(0); // hashes_per_tick = None
+        buf.extend_from_slice(&64u64.to_le_bytes()); // ticks_per_slot
+        buf.extend_from_slice(&200_000_000u128.to_le_bytes()); // ns_per_slot (200ms)
+        buf.extend_from_slice(&1_584_368_940i64.to_le_bytes()); // genesis_creation_time
+        buf.extend_from_slice(&spy.to_le_bytes()); // slots_per_year
+        buf.extend_from_slice(&360_077_308_673u64.to_le_bytes()); // accounts_data_len
+        buf.extend_from_slice(&slot.to_le_bytes()); // slot
+        buf.extend_from_slice(&0u64.to_le_bytes()); // deprecated zeroed epoch
+        buf.extend_from_slice(&465_753_600u64.to_le_bytes()); // block_height
+        buf.extend_from_slice(&[0x22u8; 32]); // collector_id
+        buf.extend_from_slice(&0u64.to_le_bytes()); // collector_fees
+        buf.extend_from_slice(&0u64.to_le_bytes()); // fee_calculator
+        buf.extend_from_slice(&[0u8; 40]); // FeeRateGovernor 5 * u64
+        buf.push(50); // burn_percent = 50
+        buf.extend_from_slice(&0u64.to_le_bytes()); // collected_rent
+        buf.extend_from_slice(&[0u8; 66]); // Agave 2.x/3.x zeroed RentCollector
+        // Bank.epoch_schedule (33 bytes): 432_000, 432_000, false, 0, 0
+        buf.extend_from_slice(&432_000u64.to_le_bytes());
+        buf.extend_from_slice(&432_000u64.to_le_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        // Bank.inflation (6 * f64)
+        for v in [0.08f64, 0.015, 0.15, 0.0, 0.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let hdr = parse_manifest_bank_header(&buf, Some(slot))
+            .expect("must parse Agave 2.x/3.x zeroed-RentCollector manifest");
+        assert_eq!(hdr.slot, slot);
+        assert_eq!(hdr.epoch, 1129);
+        assert_eq!(hdr.capitalization, cap);
+        assert!((hdr.slots_per_year - spy).abs() < 1e-6);
+        assert_eq!(hdr.inflation.initial, 0.08);
+        assert_eq!(hdr.inflation.terminal, 0.015);
+        assert_eq!(hdr.inflation.taper, 0.15);
+        assert_eq!(hdr.inflation.foundation, 0.0);
+        assert_eq!(hdr.inflation.foundation_term, 0.0);
     }
 }

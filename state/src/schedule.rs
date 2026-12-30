@@ -2849,12 +2849,26 @@ pub async fn run_prophet_loop(
                 < NEXT_EPOCH_PRELOAD_WINDOW_SLOTS
                 && next_ep_loaded != Some(next_epoch);
 
+            let need_bank_header = if !need_cold_manifest && !need_heal_manifest && !need_next_epoch_manifest {
+                let db_clone = Arc::clone(&db);
+                tokio::task::spawn_blocking(move || {
+                    db_clone.get_bank_supply().ok().flatten().is_none()
+                        || db_clone.get_bank_inflation().ok().flatten().is_none()
+                })
+                .await
+                .unwrap_or(false)
+            } else {
+                false
+            };
+
             let trigger_reason = if need_cold_manifest {
                 Some("cold_start")
             } else if need_heal_manifest {
                 Some("audit_mismatch_self_heal")
             } else if need_next_epoch_manifest {
                 Some("next_epoch_preload")
+            } else if need_bank_header {
+                Some("missing_bank_header")
             } else {
                 None
             };

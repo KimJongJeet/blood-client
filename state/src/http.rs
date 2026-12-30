@@ -2227,8 +2227,10 @@ async fn handle_v1_proof_block(
             .or_else(|| db.get_epoch_bls_validators(cur_epoch).ok().flatten());
         let enrich = |mut val: Value| -> Value {
             if let Some(obj) = val.as_object_mut() {
-                obj.entry("attestationPubkey".to_string())
-                    .or_insert_with(|| Value::String(signer.pubkey_base58().to_string()));
+                if obj.get("tier").and_then(Value::as_str) == Some(PROOF_TIER_ATTESTATION) {
+                    obj.entry("attestationPubkey".to_string())
+                        .or_insert_with(|| Value::String(signer.pubkey_base58().to_string()));
+                }
                 if let Some(ref bls) = bls_set {
                     let needs_root = obj
                         .get("epochValidatorSetRoot")
@@ -6899,6 +6901,10 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let j_blk: Value = r_blk.json().await.unwrap();
         assert_eq!(j_blk["tier"], PROOF_TIER_L1);
         assert_eq!(j_blk["fecIndex"], 1u64);
+        assert!(
+            j_blk.get("attestationPubkey").is_none(),
+            "Tier-1 L1 block proof must not inject unsigned attestationPubkey at top level"
+        );
         assert_eq!(j_blk["unverified"]["fecSealVerified"], true);
         assert_eq!(j_blk["unverified"]["blockIdBranchVerified"], true);
 
@@ -7175,7 +7181,7 @@ printf '{"ok":true,"err":null,"units_consumed":31415,"logs":["Program mock invok
         let body: Value = resp.json().await.unwrap();
         assert_eq!(body["slot"], 910_005u64);
         assert_eq!(body["tier"], PROOF_TIER_L1);
-        assert_eq!(body["attestationPubkey"], rpc.proof_signer().pubkey_base58());
+        assert!(body.get("attestationPubkey").is_none());
         assert_eq!(body["epochValidatorSetRoot"], expected_epoch_root);
 
         // Verify pre-state restoration in `prepare_trace_from_db`:

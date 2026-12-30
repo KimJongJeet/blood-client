@@ -101,6 +101,27 @@ const FULL_INFLATION_DEVNET_TESTNET: [u8; 32] =
     decode_base58_32("DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC");
 const PICO_INFLATION_FEATURE: [u8; 32] =
     decode_base58_32("4RWNif6C2WCNiKVW7otP4G7dkmkHGyKQWRpuZ1pxKU5m");
+/// SIMD-0525 ("Reduce Slot Time to 200ms") staged feature gates and exact wall-clock `slots_per_year`
+/// matching `anza-xyz/agave` (`SECONDS_PER_YEAR = 365.242199 * 86_400.0 = 31_556_925.9936`).
+const BASELINE_400MS_SLOTS_PER_YEAR: f64 = 31_556_925.9936 / 0.400;
+const SIMD_0525_SLOT_TIME_FEATURES: [([u8; 32], f64); 4] = [
+    (
+        decode_base58_32("iBRL5RuWhw4yqaAZu96RUULHckHTZAoe2b77qaV38JZ"),
+        31_556_925.9936 / 0.350,
+    ),
+    (
+        decode_base58_32("iBRLL3k18HST852F1Mf3Lv83waTNQmmqvKDxvYGwQFL"),
+        31_556_925.9936 / 0.300,
+    ),
+    (
+        decode_base58_32("iBRLMc81UjRa8fn8A6eE8bJTnRbgQoPTynM51akENCV"),
+        31_556_925.9936 / 0.250,
+    ),
+    (
+        decode_base58_32("iBRLjhJnkmDZgNoZRDMW11d8ZV7HvsL3vAyRjZB5npW"),
+        31_556_925.9936 / 0.200,
+    ),
+];
 const LIVE_CACHE_TTL: Duration = Duration::from_millis(250);
 const BLOCKHASH_CACHE_TTL: Duration = Duration::from_millis(250);
 const FEES_CACHE_TTL: Duration = Duration::from_millis(350);
@@ -6817,36 +6838,48 @@ impl RpcEngine {
         };
 
         let db = Arc::clone(&self.db);
-        let lookup = tokio::task::spawn_blocking(move || -> anyhow::Result<(Option<Vec<u8>>, u64)> {
-            let infl_bytes = db.get_bank_inflation()?;
-            // Match Agave `Bank::get_inflation_start_slot`: earliest activated full_inflation
-            // feature slot, falling back to pico_inflation, or 0 if unactivated.
-            let mut full_slots: Vec<u64> = Vec::new();
-            for feat_pk in [
-                FULL_INFLATION_MAINNET_CERTUSONE_ENABLE,
-                FULL_INFLATION_DEVNET_TESTNET,
-            ] {
-                if let Some(acct) = db.get_account(&feat_pk)? {
-                    if let Some(s) = parse_feature_activation_slot(&acct) {
-                        full_slots.push(s);
+        let lookup = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<(Option<Vec<u8>>, u64, Vec<(u64, f64)>)> {
+                let infl_bytes = db.get_bank_inflation()?;
+                // Match Agave `Bank::get_inflation_start_slot`: earliest activated full_inflation
+                // feature slot, falling back to pico_inflation, or 0 if unactivated.
+                let mut full_slots: Vec<u64> = Vec::new();
+                for feat_pk in [
+                    FULL_INFLATION_MAINNET_CERTUSONE_ENABLE,
+                    FULL_INFLATION_DEVNET_TESTNET,
+                ] {
+                    if let Some(acct) = db.get_account(&feat_pk)? {
+                        if let Some(s) = parse_feature_activation_slot(&acct) {
+                            full_slots.push(s);
+                        }
                     }
                 }
-            }
-            full_slots.sort_unstable();
-            let activation_slot = if let Some(&earliest) = full_slots.first() {
-                earliest
-            } else if let Some(pico) = db.get_account(&PICO_INFLATION_FEATURE)? {
-                parse_feature_activation_slot(&pico).unwrap_or(0)
-            } else {
-                0
-            };
-            Ok((infl_bytes, activation_slot))
-        })
+                full_slots.sort_unstable();
+                let activation_slot = if let Some(&earliest) = full_slots.first() {
+                    earliest
+                } else if let Some(pico) = db.get_account(&PICO_INFLATION_FEATURE)? {
+                    parse_feature_activation_slot(&pico).unwrap_or(0)
+                } else {
+                    0
+                };
+                // Read SIMD-0525 staged slot-duration transitions straight from StateDb feature accounts.
+                let mut slot_transitions: Vec<(u64, f64)> = Vec::new();
+                for &(feat_pk, stage_spy) in &SIMD_0525_SLOT_TIME_FEATURES {
+                    if let Some(acct) = db.get_account(&feat_pk)? {
+                        if let Some(s) = parse_feature_activation_slot(&acct) {
+                            slot_transitions.push((s, stage_spy));
+                        }
+                    }
+                }
+                slot_transitions.sort_unstable_by_key(|&(s, _)| s);
+                Ok((infl_bytes, activation_slot, slot_transitions))
+            },
+        )
         .await;
 
-        let (raw_bytes, feature_activation_slot) = match lookup {
-            Ok(Ok((Some(bytes), act_slot))) => (bytes, act_slot),
-            Ok(Ok((None, _))) => {
+        let (raw_bytes, feature_activation_slot, slot_transitions) = match lookup {
+            Ok(Ok((Some(bytes), act_slot, transitions))) => (bytes, act_slot, transitions),
+            Ok(Ok((None, _, _))) => {
                 return err_outcome(
                     id,
                     ERR_ACCOUNT_STALE,
@@ -6890,10 +6923,31 @@ impl RpcEngine {
         } else {
             0
         };
-        let num_slots = es
-            .get_first_slot_in_epoch(epoch)
-            .saturating_sub(inflation_start_slot);
-        let year = (num_slots as f64) / cfg.slots_per_year;
+        let end_slot = es.get_first_slot_in_epoch(epoch);
+        // Exact Agave `Bank::slot_range_duration_in_years(inflation_start_slot, end_slot)`:
+        // integrate piecewise over SIMD-0525 slot-duration feature transitions when present.
+        let year = if end_slot <= inflation_start_slot {
+            0.0
+        } else if slot_transitions.is_empty() {
+            (end_slot - inflation_start_slot) as f64 / cfg.slots_per_year
+        } else {
+            let mut cursor = inflation_start_slot;
+            let mut cur_spy = BASELINE_400MS_SLOTS_PER_YEAR;
+            let mut duration = 0.0f64;
+            for &(eff_slot, eff_spy) in &slot_transitions {
+                if eff_slot <= inflation_start_slot {
+                    cur_spy = eff_spy;
+                    continue;
+                }
+                if eff_slot >= end_slot {
+                    break;
+                }
+                duration += (eff_slot - cursor) as f64 / cur_spy;
+                cursor = eff_slot;
+                cur_spy = eff_spy;
+            }
+            duration + (end_slot - cursor) as f64 / cur_spy
+        };
         let tapered = cfg.initial * (1.0 - cfg.taper).powf(year);
         let total = if tapered > cfg.terminal {
             tapered
@@ -8528,8 +8582,10 @@ impl RpcEngine {
                     } else {
                         None
                     };
+                    let max_pages: usize = if mint_filter.is_some() { 64 } else { 1 };
                     let mut cursor: Option<[u8; 32]> = None;
-                    for _page in 0..64 {
+                    let mut truncated_program_scan = false;
+                    for page in 0..max_pages {
                         if matched.len() >= MAX_TOKENS_LIMIT {
                             break;
                         }
@@ -8551,7 +8607,17 @@ impl RpcEngine {
                         if next_cursor.is_none() || next_cursor == cursor {
                             break;
                         }
+                        if page + 1 >= max_pages {
+                            truncated_program_scan = true;
+                            break;
+                        }
                         cursor = next_cursor;
+                    }
+                    if truncated_program_scan {
+                        return Ok(Err((
+                            "getTokenAccountsByDelegate by programId exceeds unindexed scan window; pass a { mint } filter",
+                            vec![delegate_str_owned],
+                        )));
                     }
                 }
 
