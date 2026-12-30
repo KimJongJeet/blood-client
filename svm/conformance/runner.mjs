@@ -884,12 +884,28 @@ function encodeVmOrSyscallRequest(w, kind, fixture, extraMeta) {
   }
 }
 
+/** So many cases go to the native Blood SVM in one call: what comes back has to fit into one buffer of Node. */
+const BATCH_CASES = 1000;
+
 /**
- * Executes an array of decoded conformance cases in a single native Blood SVM batch call.
+ * Executes an array of decoded conformance cases on the native Blood SVM.
  */
 export function executeCasesBatch(decodedCases, { rebuild = false } = {}) {
   ensureBloodBinary({ rebuild });
+  const results = [];
+  for (let from = 0; from < decodedCases.length; from += BATCH_CASES) {
+    const cases = decodedCases.slice(from, from + BATCH_CASES);
+    const batch = executeBatch(cases);
+    // Of the memory of a vector from outside only the hashes are compared.
+    batch.forEach((result, i) => {
+      if (!cases[i].meta?.golden && result.heap) result.heap = result.stack = result.rodata = null;
+    });
+    results.push(...batch);
+  }
+  return results;
+}
 
+function executeBatch(decodedCases) {
   const w = new BinWriter();
   w.fixedBytes(BATCH_MAGIC, 4);
   w.u32(BATCH_VERSION);
