@@ -1083,3 +1083,72 @@ test "jit: 100% bit-for-bit parity on real Solana mainnet ELFs (SPL Token, ATA, 
         }
     }
 }
+
+/// One instruction of a real transaction, as `fixtures/real.bin` has it.
+priv struct RealCase { which: u64, units: u64, clock: Vec<u8>, data_at: u64, stretches: Vec<Stretch>, input: Vec<u8> }
+
+priv fn JitTape.real_case(mut t: JitTape) -> RealCase {
+    let which = t.num(4)
+    let _ = t.blob() // name
+    let units = t.num(8)
+    let clock = t.blob()
+    let data_at = t.num(8)
+    let stretches: Vec<Stretch> = []
+    for _ in 0..t.num(4) {
+        stretches.push(Stretch { length: t.num(8), room: t.num(8), writable: t.num(1) == 1 })
+        let _ = t.num(1) // owner
+    }
+    let input = t.blob()
+    let _ = t.num(1) // good
+    for _ in 0..t.num(4) { let _ = t.blob() } // expected log
+    for _ in 0..t.num(4) { let _ = t.num(1); let _ = t.blob() } // after accounts
+    RealCase { which, units, clock: move clock, data_at, stretches: move stretches, input: move input }
+}
+
+/// How many units the case takes, and how many nanoseconds: the median of 1,001 runs, with its system calls and
+/// without what it takes to build the machine.
+priv fn jit_time_case(c: RealCase, p: Program, jit: Jit, native: bool) -> (u64, u64)
+    needs { JitOs, std.Unsafe, std.sys.Clock } {
+    let took: Vec<u64> = []
+    let units: u64 = 0
+    for _ in 0u64..1001 {
+        let m = Machine.new(p, c.input.clone(), c.stretches.view_of(), c.data_at, 32768, c.units)
+        let start = std.sys.Clock.now()
+        while true {
+            let stop = if native { jit.run(mut m, p) } else { m.run(p) }
+            let .Call { name } = stop else { break }
+            let .Some(.Ok(x)) = jit_serve_host(mut m, p, c.clock.view_of(), name) else { break }
+            m.answer(x)
+        }
+        took.push(std.sys.Clock.now() - start)
+        units = c.units - m.left()
+    }
+    took.sort_by(|a, b| std.Ord.cmp(a, b))
+    (units, took[500])
+}
+
+test "jit: wall-clock benchmark on real programs (Machine.run vs Jit.run)" {
+    provide { std.Unsafe } {
+        provide { JitOs, std.sys.Host } {
+            let t = JitTape { bytes: std.sys.Fs.read("fixtures/real.bin")?, at: 0 }
+            let programs: Vec<Program> = []
+            for _ in 0..t.num(4) { programs.push(read_program(t.blob())?) }
+            // By their place in the file.
+            let names = [(1u64, "memo"), (7, "associated_token"), (15, "spl_token_transfer"), (18, "spl_token_transfer_checked")]
+            for i in 0..t.num(4) {
+                let c = t.real_case()
+                for (place, name) in names {
+                    if place != i { continue }
+                    let jit = Jit.compile(programs[c.which])?
+                    let (units, interp) = jit_time_case(c, programs[c.which], jit, false)
+                    let (same, native) = jit_time_case(c, programs[c.which], jit, true)
+                    jit.free()
+                    assert units == same
+                    let speedup = jit_fmt_x100(interp * 100 / std.num.max(native, 1))
+                    let line = "[JIT BENCH real] ${name} (${units} CU) | interp=${interp}ns | jit=${native}ns | speedup=${speedup}x\n"
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line))
+                }
+            }
+        }
+    }
+}
