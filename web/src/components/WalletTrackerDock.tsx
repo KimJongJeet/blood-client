@@ -329,9 +329,7 @@ export function WalletTrackerDock(): React.JSX.Element | null {
                         </>
                       ) : (
                         <>
-                          <p className="text-[13px] font-medium text-bone">
-                            {connected ? "Nothing yet" : "Connecting…"}
-                          </p>
+                          <p className="text-[13px] font-medium text-bone">Nothing yet</p>
                           <p className="mt-1 font-mono text-[12px] tabular-nums text-white/45">
                             Watching {count(wallets.length)}{" "}
                             {wallets.length === 1 ? "wallet" : "wallets"}
