@@ -97,7 +97,7 @@ export function fromPools(pools: PoolView[], from: Token, to: Token, amount: big
   let best: Quote | null = null;
   for (const view of pools) {
     const [into, outOf] = view.a.mint === from.mint ? [view.a, view.b] : [view.b, view.a];
-    if (into.mint !== from.mint || outOf.mint !== to.mint) continue;
+    if (into.mint !== from.mint || outOf.mint !== to.mint || view.old) continue;
     const [hasIn, hasOut] = [BigInt(into.has), BigInt(outOf.has)];
     const done = trade(amount, hasIn, hasOut, view.fee);
     if (!done || (best && done.out <= best.out)) continue;
@@ -249,8 +249,9 @@ export async function launchCurveOf(mint: string, signal?: AbortSignal): Promise
   try {
     return (await ask<{ curve: LaunchCurve }>(`/api/launch-curve/${mint}`, signal && { signal })).curve;
   } catch (error) {
+    // Only a clear no means that there is none.
     if (error instanceof Said && /no LaunchLab or DBC curve/i.test(error.message)) return null;
-    return null;
+    throw error;
   }
 }
 
@@ -301,8 +302,15 @@ async function refusal(from: Token, to: Token, amount: bigint, sold: PumpCoin | 
   return worth < 10n ? "The amount is too small." : `There is not enough ${other.symbol} here for that many ${token.symbol}.`;
 }
 
-/** `slippage` is in hundredths of a percent. Throws a sentence when nobody can do the swap. */
-export async function quote(pools: PoolView[], from: Token, to: Token, amount: bigint, slippage: number, signal: AbortSignal): Promise<Quote> {
+/** Said when somebody who may have a price does not answer. The site's own routes say the same. */
+const SILENT = "There is no price right now. Try again.";
+
+/**
+ * `slippage` is in hundredths of a percent, and `known` are the pools of this AMM, or null if they could not be read yet.
+ * Throws a sentence when nobody can do the swap.
+ */
+export async function quote(known: PoolView[] | null, from: Token, to: Token, amount: bigint, slippage: number, signal: AbortSignal): Promise<Quote> {
+  const pools = known ?? [];
   const bridges = bridgesFor(from, to);
   const [directSettled, bridgeSettled] = await Promise.all([
     Promise.allSettled([pumpCoin(from.mint, signal), pumpCoin(to.mint, signal), venuesOf(from.mint, to.mint, signal)] as const),
@@ -341,11 +349,9 @@ export async function quote(pools: PoolView[], from: Token, to: Token, amount: b
   if (best) return best;
 
   // If no Blood pool, pump.fun curve/pool, or DEX venue matched, check Raydium LaunchLab and Meteora DBC bonding curves.
-  const [soldCurve, boughtCurve] = await Promise.all([
-    !out && !MONEY.includes(from.mint) ? launchCurveOf(from.mint, signal) : Promise.resolve(null),
-    !into && !MONEY.includes(to.mint) ? launchCurveOf(to.mint, signal) : Promise.resolve(null),
-  ]);
+  const curves = await Promise.allSettled([out ? null : launchCurveOf(from.mint, signal), into ? null : launchCurveOf(to.mint, signal)]);
   signal.throwIfAborted();
+  const [soldCurve, boughtCurve] = curves.map((one) => (one.status === "fulfilled" ? one.value : null));
   if (soldCurve || boughtCurve) {
     best = quoteDirect({ pools, sold: out, bought: into, soldCurve, boughtCurve, venues: directVenues }, from, to, amount, slippage);
     for (const { bridge, first, second } of bridgeSettled) {
@@ -374,9 +380,8 @@ export async function quote(pools: PoolView[], from: Token, to: Token, amount: b
   if (sold.status === "rejected") throw sold.reason;
   if (bought.status === "rejected") throw bought.reason;
   if (elsewhere.status === "rejected") throw elsewhere.reason;
-  for (const { first, second } of bridgeSettled) {
-    if (first.status === "rejected") throw first.reason;
-    if (second.status === "rejected") throw second.reason;
-  }
+  for (const one of [...bridgeSettled.flatMap(({ first, second }) => [first, second]), ...curves]) if (one.status === "rejected") throw one.reason;
+  const pair = [from.mint, to.mint];
+  if (!known || pools.some(({ old, a, b }) => old && pair.includes(a.mint) && pair.includes(b.mint))) throw new Said(SILENT);
   throw new Said(await refusal(from, to, amount, out, into, elsewhere.value));
 }

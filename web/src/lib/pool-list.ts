@@ -1,89 +1,93 @@
 import "server-only";
 import { PublicKey } from "@solana/web3.js";
 import { type Pool, POOL_LEN, PROGRAM, readPool } from "./amm";
-import { bloodGetAccountInfo, bloodGetMultipleAccounts } from "./blood-chain";
-import { bytesOf, rpc } from "./rpc";
-import type { PoolSide, PoolView, Token } from "./token";
+import { type BloodAccountInfo, bloodFindAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts } from "./blood-chain";
+import { bytesOf, RpcError } from "./rpc";
+import type { PoolSide, PoolView } from "./token";
 import { facts } from "./token-facts";
 
-// Every pool of the AMM, read from the chain.
-// Pool pubkeys are discovered via a zero-byte `getProgramAccounts` slice once every `DISCOVER_MS`,
-// while live pool reserves are refreshed every `LIST_MS` through `bloodGetMultipleAccounts` (0 RPC).
+// Every pool of the AMM, read from the chain. Nobody can close a pool, so one that was seen once stays on the list, and while
+// it cannot be read it keeps what it had.
 
-/** Live pool reserves refresh cadence via Blood State NVMe. */
-const LIST_MS = 10_000;
-/** Program pool pubkey discovery cadence via zero-byte `getProgramAccounts`. */
-const DISCOVER_MS = 5 * 60_000;
+/** What is in the pools is read again after this long, and which pools there are after that long. */
+const [READ_MS, FIND_MS] = [10_000, 5 * 60_000];
+/** So long nobody asks again for what could not be found. */
+const FAILED_MS = 3_000;
 const PROGRAM_ID = PROGRAM.toBase58();
 
-let discovered: { at: number; addresses: Promise<string[]> } | null = null;
-let lastKnownAddresses: string[] | null = null;
-let list: { at: number; pools: Promise<Pool[]> } | null = null;
+let found: { until: number; addresses: Promise<string[]> } | null = null;
+let list: { until: number; pools: Promise<PoolView[]> } | null = null;
+/** Every pool that was read here, as it was then. */
+const seen = new Map<string, PoolView>();
 
-async function discoverAddresses(): Promise<string[]> {
-  const now = Date.now();
-  if (!discovered || now - discovered.at > DISCOVER_MS) {
-    const pending = rpc<{ pubkey: string }[]>("getProgramAccounts", PROGRAM_ID, {
-      encoding: "base64",
-      commitment: "confirmed",
-      filters: [{ dataSize: POOL_LEN }],
-      dataSlice: { offset: 0, length: 0 },
-    })
-      .then((found) => {
-        const addresses = found.map(({ pubkey }) => pubkey);
-        lastKnownAddresses = addresses;
-        return addresses;
-      })
-      .catch((error) => {
-        if (discovered?.addresses === pending) discovered = null;
-        if (lastKnownAddresses !== null) return lastKnownAddresses;
-        throw error;
-      });
-    discovered = { at: now, addresses: pending };
+function findPools(): Promise<string[]> {
+  if (!found || found.until < Date.now()) {
+    const addresses = bloodFindAccounts(PROGRAM_ID, POOL_LEN).then((all) => all.map(({ address }) => address));
+    const asked = { until: Date.now() + FIND_MS, addresses };
+    found = asked;
+    addresses.catch(() => (asked.until = Date.now() + FAILED_MS));
   }
-  return discovered.addresses;
+  return found.addresses;
 }
 
-async function readAll(): Promise<Pool[]> {
-  const addresses = await discoverAddresses();
-  if (addresses.length === 0) return [];
-  const { value } = await bloodGetMultipleAccounts(addresses);
-  return addresses.flatMap((pubkey, i) => {
-    const account = value[i];
-    if (!account || account.owner !== PROGRAM_ID) return [];
-    return readPool(new PublicKey(pubkey), bytesOf(account)) ?? [];
-  });
-}
+const poolOf = (address: string, account: BloodAccountInfo | null | undefined): Pool | null =>
+  account?.owner === PROGRAM_ID ? readPool(new PublicKey(address), bytesOf(account)) : null;
 
-async function views(pools: Pool[]): Promise<PoolView[]> {
-  if (pools.length === 0) return [];
-  const tokens = await facts([...new Set(pools.flatMap(({ a, b }) => [a.mint.toBase58(), b.mint.toBase58()]))]);
-  return pools.flatMap(({ address, fee, a, b, sharesMint, shares }) => {
+/** The pools with the names and prices of their tokens. One whose tokens cannot be read is left out. */
+async function views(pools: { pool: Pool; old: boolean }[]): Promise<PoolView[]> {
+  if (!pools.length) return [];
+  const tokens = await facts([...new Set(pools.flatMap(({ pool: { a, b } }) => [a.mint.toBase58(), b.mint.toBase58()]))]);
+  return pools.flatMap(({ pool: { address, fee, a, b, sharesMint, shares }, old }): PoolView[] => {
     const side = (one: Pool["a"]): PoolSide | null => {
-      const token: Token | undefined = tokens.get(one.mint.toBase58());
+      const token = tokens.get(one.mint.toBase58());
       return token ? { ...token, vault: one.vault.toBase58(), has: one.has.toString() } : null;
     };
     const [left, right] = [side(a), side(b)];
     if (!left || !right) return [];
-    return [{ address: address.toBase58(), fee, a: left, b: right, sharesMint: sharesMint.toBase58(), shares: shares.toString() }];
+    return [{ address: address.toBase58(), fee, a: left, b: right, sharesMint: sharesMint.toBase58(), shares: shares.toString(), ...(old && { old }) }];
   });
 }
 
-export async function allPools(): Promise<PoolView[]> {
-  if (!list || Date.now() - list.at > LIST_MS) {
-    const pools = readAll();
-    list = { at: Date.now(), pools };
-    // A list that could not be read is asked for again at once.
-    pools.catch(() => {
-      if (list?.pools === pools) list = null;
-    });
+async function readAll(): Promise<PoolView[]> {
+  const known = await findPools().catch((error) => {
+    if (!seen.size) throw error;
+    return [];
+  });
+  const all = [...new Set([...known, ...seen.keys()])];
+  const { value, standings } = await bloodGetMultipleAccounts(all);
+  const now = new Set<string>();
+  for (const view of await views(all.flatMap((address, i) => {
+    const pool = poolOf(address, value[i]);
+    return pool ? [{ pool, old: standings[i] !== "now" }] : [];
+  })).catch(() => [])) {
+    seen.set(view.address, view);
+    now.add(view.address);
   }
-  return views(await list.pools);
+  const shown = all.flatMap((address): PoolView[] => {
+    const view = seen.get(address);
+    return view ? [now.has(address) ? view : { ...view, old: true }] : [];
+  });
+  if (all.length && !shown.length) throw new RpcError("The pools cannot be read right now");
+  return shown;
 }
 
+/** Every pool there is. Throws while nobody can tell which ones there are: that is not the same as none. */
+export function allPools(): Promise<PoolView[]> {
+  if (!list || list.until < Date.now()) {
+    const asked = { until: Date.now() + READ_MS, pools: readAll() };
+    list = asked;
+    asked.pools.catch(() => (asked.until = Date.now() + FAILED_MS));
+  }
+  return list.pools;
+}
+
+/** The pool at an address, or null if there is none. */
 export async function onePool(address: string): Promise<PoolView | null> {
-  const { value } = await bloodGetAccountInfo(address);
-  if (value?.owner !== PROGRAM_ID) return null;
-  const pool = readPool(new PublicKey(address), bytesOf(value));
-  return pool ? ((await views([pool]))[0] ?? null) : null;
+  const { value, standing } = await bloodGetAccountInfo(address);
+  const pool = poolOf(address, value);
+  if (!pool) return null;
+  const [view] = await views([{ pool, old: standing !== "now" }]);
+  if (!view) throw new RpcError("The tokens of this pool cannot be read right now");
+  seen.set(address, view);
+  return view;
 }

@@ -21,7 +21,7 @@ async function readLock() {
   try {
     const { value } = await bloodGetMultipleAccounts([COIN, ...LOCKS.accounts]);
     const [mint, ...accounts] = value;
-    if (!mint) return;
+    if (!mint || accounts.includes(undefined)) return;
     const held = accounts.map((account) => account && bytesOf(account)).filter((data) => data && data.length >= 72 && base58(data.subarray(0, 32)) === COIN);
     const coins = held.reduce((sum, data) => sum + Number(data!.readBigUInt64LE(64)), 0);
     locked = { coins: coins / 1e6, share: coins / Number(bytesOf(mint).readBigUInt64LE(36)), page: LOCKS.page };

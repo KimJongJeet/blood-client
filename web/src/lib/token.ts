@@ -26,6 +26,8 @@ export interface PoolSide extends Token {
 
 export interface PoolView {
   address: string;
+  /** Set where this is what the pool had up to a minute ago: good enough to look at, but no price to swap at. */
+  old?: true;
   /** In hundredths of a percent. */
   fee: number;
   a: PoolSide;

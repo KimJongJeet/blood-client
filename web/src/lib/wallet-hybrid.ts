@@ -442,7 +442,12 @@ export function assembleHeldTokens(
         ...svmTokenToToken(holding.svmToken, holding.decimals, holding.newer),
         amount: holding.amount.toString(),
       });
+      continue;
     }
+
+    // Nobody can say what it is called, but the wallet has it.
+    const label = short(mint, 4);
+    tokens.push({ mint, symbol: label, name: label, image: null, decimals: holding.decimals, newer: holding.newer, price: null, amount: holding.amount.toString() });
   }
 
   const value = ({ price, amount, decimals }: Held) => (price ?? 0) * (Number(amount) / 10 ** decimals);

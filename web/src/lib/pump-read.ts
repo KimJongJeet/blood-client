@@ -1,6 +1,6 @@
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from "@solana/web3.js";
-import { accountOf, type MintOf, TOKEN, TOKEN_2022, WSOL } from "./amm.ts";
-import { type Book, book, type Get, type Raw, taxOf } from "./book.ts";
+import { accountOf, type MintOf, SOL, TOKEN, TOKEN_2022, WSOL } from "./amm.ts";
+import { type Book, book, type Get, type Raw, taxOf, unread } from "./book.ts";
 import type { PumpCoin } from "./pump.ts";
 import { curveOf, poolOf, SETTINGS } from "./pump-trade.ts";
 
@@ -33,101 +33,130 @@ function charged(fees: Book, quote: string, worth: bigint) {
   return rates(fees, at + 4 + found * step + 16);
 }
 
-/** What has to be known to find a coin's accounts. As long as it is not, more than one is tried. */
+/** What has to be known to find a coin's accounts. It is found out once for each coin: only the curve fills up, one day. */
 interface Pair {
-  programs: PublicKey[];
-  quote: PublicKey;
-  quotePrograms: PublicKey[];
+  program: PublicKey;
+  quote: MintOf;
+  /** The curve is sold out, so the price is in the pool, as soon as that is open. */
+  full: boolean;
 }
 
-const GUESS: Pair = { programs: [TOKEN_2022, TOKEN], quote: WSOL, quotePrograms: [TOKEN] };
-/** It never changes, so it is found out once for each coin. */
 const known = new Map<string, Pair>();
 const MOST = 5_000;
+/** What a coin is that nobody has looked at yet: on its curve or in its pool, a token of either program, and against SOL. */
+const GUESSES: Pair[] = [TOKEN_2022, TOKEN].flatMap((program) => [false, true].map((full) => ({ program, quote: SOL, full })));
 
 const any = <T>(list: T[]) => list[Math.floor(Math.random() * list.length)];
+const programOf = ({ owner }: Raw) => (owner === TOKEN_2022.toBase58() ? TOKEN_2022 : TOKEN);
 
 /** One coin of pump.fun, or null if there is none at this address. */
 export async function readCoin(mint: PublicKey, get: Get): Promise<PumpCoin | null> {
   const name = mint.toBase58();
-  const pair = known.get(name) ?? GUESS;
-  const found = await ask(mint, pair, get);
-  if (!found) return null;
-  // Most coins trade against SOL. With any other one the first question was about the wrong accounts.
-  const quote = SOLS.includes(found.quote.toBase58()) ? WSOL : found.quote;
-  const right = quote.equals(pair.quote) ? found : await ask(mint, { programs: [found.base.program], quote, quotePrograms: [TOKEN, TOKEN_2022] }, get);
-  if (!right?.money) return null;
-  if (!known.has(name)) {
-    if (known.size >= MOST) known.delete(known.keys().next().value!);
-    known.set(name, { programs: [right.base.program], quote, quotePrograms: [right.money.program] });
-  }
-  return right.coin();
+  const old = known.get(name);
+  let seen = await look(mint, old ? [old] : GUESSES, get);
+  let pair = old ?? (await pairOf(mint, seen, get));
+  if (!pair) return null;
+  // It has filled up since somebody looked at it last.
+  const curve = seen(curveOf(mint));
+  const filled = !pair.full && !!curve && book(curve).flag(48);
+  if (filled) pair = { ...pair, full: true };
+  // The guesses are about a coin that trades against SOL, and what is known is about a curve that was open.
+  if (old ? filled : pair.quote !== SOL) seen = await look(mint, [pair], get);
+  known.delete(name);
+  if (known.size >= MOST) known.delete(known.keys().next().value!);
+  known.set(name, pair);
+  return coinOf(mint, pair, seen);
 }
 
-async function ask(mint: PublicKey, pair: Pair, get: Get) {
-  const [curveAt, poolAt] = [curveOf(mint), poolOf(mint, pair.quote)];
-  const vaults = (owner: PublicKey, of: PublicKey, programs: PublicKey[]) => programs.map((program) => accountOf(owner, { mint: of, program }));
-  const groups = [
-    [mint, curveAt, poolAt, pair.quote, SETTINGS.curve, SETTINGS.curveFees, SETTINGS.pool, SETTINGS.poolFees, SYSVAR_CLOCK_PUBKEY],
-    vaults(curveAt, mint, pair.programs),
-    vaults(poolAt, mint, pair.programs),
-    vaults(poolAt, pair.quote, pair.quotePrograms),
-  ];
-  const answer = await get(groups.flat());
-  const [[coin, curve, pool, money, ...settings], ...held] = groups.map((group) => group.map(() => answer.shift() ?? null));
-  if (!coin || !curve || book(curve).kind !== CURVE) return null;
-  if (settings.some((one) => !one)) throw new Error("pump.fun's settings are not where they should be");
+/** What a coin trades against, and which programs its tokens belong to. Null if it is none of pump.fun. */
+async function pairOf(mint: PublicKey, seen: Seen, get: Get): Promise<Pair | null> {
+  const [coin, curve, pool] = [mint, curveOf(mint), poolOf(mint, WSOL)].map(seen);
+  if (coin === null || curve === null || (curve && book(curve).kind !== CURVE)) return null;
+  if (!coin) throw unread();
+  const program = programOf(coin);
+  // A pool says as much as the curve that it came from.
+  if (!curve && !(pool && book(pool).kind === POOL)) throw unread();
+  const named = curve ? book(curve).key(83) : WSOL;
+  if (SOLS.includes(named.toBase58())) return { program, quote: SOL, full: !curve || book(curve).flag(48) };
+  if (named.toBase58() === USDC) return { program, quote: { mint: named, program: TOKEN }, full: book(curve!).flag(48) };
+  const [money] = await get([named], [named]);
+  if (money === null) return null;
+  if (!money) throw unread();
+  return { program, quote: { mint: named, program: programOf(money) }, full: book(curve!).flag(48) };
+}
 
-  const programOf = ({ owner }: Raw) => (owner === TOKEN_2022.toBase58() ? TOKEN_2022 : TOKEN);
-  const amount = (one: (Raw | null)[]) => one.reduce((sum, account) => sum + (account ? book(account).u64(64) : 0n), 0n);
-  const [curveHolds, coins, quote] = held.map(amount);
-  const base: MintOf = { mint, program: programOf(coin) };
+/** What was at an address when somebody looked. */
+type Seen = (key: PublicKey) => Raw | null | undefined;
+
+/** Where the numbers of a price stand: on the curve that is the curve, and afterwards the pool, each with what it holds. */
+function placesOf(mint: PublicKey, { program, quote, full }: Pair) {
+  const [curve, pool] = [curveOf(mint), poolOf(mint, quote.mint)];
+  const [coins, money] = full ? [accountOf(pool, { mint, program }), accountOf(pool, quote)] : [accountOf(curve, { mint, program }), null];
+  return { curve, pool: full ? pool : null, coins, money };
+}
+
+/** Reads all that the price of such a pair needs, in one question, so that every number is of the same moment. */
+async function look(mint: PublicKey, pairs: Pair[], get: Get): Promise<Seen> {
+  const still = [mint, ...pairs.map(({ quote }) => quote.mint), SETTINGS.curve, SETTINGS.curveFees, SETTINGS.pool, SETTINGS.poolFees];
+  const places = pairs.flatMap((pair) => Object.values(placesOf(mint, pair)).filter((key) => key !== null));
+  const keys = new Map([...still, SYSVAR_CLOCK_PUBKEY, ...places].map((key) => [key.toBase58(), key]));
+  // A curve that is sold out does not change any more.
+  const answer = await get([...keys.values()], pairs.every(({ full }) => full) ? [...still, curveOf(mint)] : still);
+  const seen = new Map([...keys.keys()].map((name, i) => [name, answer[i]]));
+  return (key) => seen.get(key.toBase58());
+}
+
+/** The coin that these accounts make. */
+function coinOf(mint: PublicKey, pair: Pair, seen: Seen): PumpCoin {
+  const at = placesOf(mint, pair);
+  const [coin, money, clock, curve, coinsIn] = [mint, pair.quote.mint, SYSVAR_CLOCK_PUBKEY, at.curve, at.coins].map(seen);
+  const [curveSettings, curveFees, poolSettings, poolFees] = [SETTINGS.curve, SETTINGS.curveFees, SETTINGS.pool, SETTINGS.poolFees].map(seen);
+  const [pool, quoteIn] = [at.pool, at.money].map((key) => key && seen(key));
+  if (!coin || !money || !clock || pool === undefined) throw unread();
+  const p = pool && book(pool);
+  const inPool = p?.kind === POOL ? p : null;
+  const [settings, fees] = [inPool ? poolSettings : curveSettings, inPool ? poolFees : curveFees].map((one) => one && book(one));
+  if (!settings || !fees) throw new Error("pump.fun's settings are not where they should be");
+  const amount = (one: Raw | null | undefined) => {
+    if (one === undefined) throw unread();
+    return one ? book(one).u64(64) : 0n;
+  };
+  if (!inPool && !curve) throw unread();
+  const [c, m] = [curve && book(curve), book(coin)];
+  const priced = !!c && c.u64(8) > 0n;
+  const stands = !pair.full ? "curve" : inPool ? "pool" : priced ? "moving" : "away";
+  const [mayhem, cashback] = inPool ? [inPool.flag(243), inPool.flag(244)] : [c!.flag(81), c!.flag(82)];
+  const creator = inPool ? inPool.key(211) : c!.key(49);
+
+  const [coins, quote, extra] = inPool ? [amount(coinsIn), amount(quoteIn), inPool.i128(245)] : [0n, 0n, 0n];
+  const [left, right] = inPool ? [coins, quote + extra] : [c!.u64(8), c!.u64(16)];
+  const supply = mayhem ? (inPool ? MAYHEM_SUPPLY : c!.u64(40)) : m.u64(36);
+  const charge = charged(fees, pair.quote.mint.toBase58(), left > 0n ? (right * supply) / left : 0n);
+  // A creator may have chosen another rate than the usual one, and may be nobody.
+  const own = inPool ? inPool.u64(261) : c!.u64(115);
+  if (own > 0n && settings.flag(inPool ? 940 : 1045)) charge.creator = Number(own);
+  if (creator.equals(PublicKey.default)) charge.creator = 0;
+
+  const sol = pair.quote.mint.equals(WSOL);
+  const slices = settings.keys(inPool ? 643 : 741, 8);
+  const houses = inPool
+    ? mayhem ? settings.keys(385, 1).concat(settings.keys(418, 7)) : settings.keys(57, 8)
+    : mayhem ? settings.keys(483, 1).concat(settings.keys(516, 7)) : settings.keys(41, 1).concat(settings.keys(162, 7));
+  // Any of them will do for SOL, and if everybody took the same one, all would wait for it. For another token the
+  // first one is the most likely to have an account already.
+  const one = (list: PublicKey[]) => (sol ? any(list) : list[0]).toBase58();
   return {
-    base,
-    /** What the curve itself says it trades against. */
-    quote: book(curve).key(83),
-    money: money && { mint: pair.quote, program: programOf(money) },
-    coin: (): PumpCoin => {
-      const [curveSettings, curveFees, poolSettings, poolFees, clock] = settings.map((one) => book(one!));
-      const [c, p, m] = [book(curve), pool && book(pool), book(coin)];
-      const complete = c.flag(48);
-      const inPool = complete && p?.kind === POOL ? p : null;
-      const priced = c.u64(8) > 0n;
-      const at = !complete ? "curve" : inPool ? "pool" : priced ? "moving" : "away";
-      const [mayhem, cashback] = inPool ? [inPool.flag(243), inPool.flag(244)] : [c.flag(81), c.flag(82)];
-      const creator = inPool ? inPool.key(211) : c.key(49);
-
-      const extra = inPool ? inPool.i128(245) : 0n;
-      const [left, right] = inPool ? [coins, quote + extra] : [c.u64(8), c.u64(16)];
-      const supply = mayhem ? (inPool ? MAYHEM_SUPPLY : c.u64(40)) : m.u64(36);
-      const charge = charged(inPool ? poolFees : curveFees, pair.quote.toBase58(), left > 0n ? (right * supply) / left : 0n);
-      // A creator may have chosen another rate than the usual one, and may be nobody.
-      const own = inPool ? inPool.u64(261) : c.u64(115);
-      if (own > 0n && (inPool ? poolSettings.flag(940) : curveSettings.flag(1045))) charge.creator = Number(own);
-      if (creator.equals(PublicKey.default)) charge.creator = 0;
-
-      const sol = pair.quote.equals(WSOL);
-      const slices = inPool ? poolSettings.keys(643, 8) : curveSettings.keys(741, 8);
-      const houses = inPool
-        ? mayhem ? poolSettings.keys(385, 1).concat(poolSettings.keys(418, 7)) : poolSettings.keys(57, 8)
-        : mayhem ? curveSettings.keys(483, 1).concat(curveSettings.keys(516, 7)) : curveSettings.keys(41, 1).concat(curveSettings.keys(162, 7));
-      // Any of them will do for SOL, and if everybody took the same one, all would wait for it. For another token the
-      // first one is the most likely to have an account already.
-      const one = (list: PublicKey[]) => (sol ? any(list) : list[0]).toBase58();
-      return {
-        mint: mint.toBase58(),
-        decimals: coin.data[44],
-        newer: base.program.equals(TOKEN_2022),
-        quote: { mint: pair.quote.toBase58(), decimals: money!.data[44], newer: programOf(money!).equals(TOKEN_2022), tax: taxOf(money!, clock.u64(16)) },
-        at,
-        curve: at !== "curve" ? null : { coins: String(c.u64(8)), quote: String(c.u64(16)), left: String(c.u64(24)), raised: String(c.u64(32)), holds: String(curveHolds), toll: String(sol ? curveSettings.u64(146) : 0n) },
-        pool: inPool && { coins: String(coins), quote: String(quote), extra: String(extra), owed: String(inPool.u64(271) + inPool.u64(279)), small: inPool.size < 300 },
-        rates: charge,
-        slice: Number(inPool ? poolSettings.u64(899) : curveSettings.u64(997)),
-        sliceTo: one(slices),
-        cashback: cashback ? { creator: creator.toBase58(), houseTo: one(houses) } : null,
-        mayhem,
-      };
-    },
+    mint: mint.toBase58(),
+    decimals: coin.data[44],
+    newer: pair.program.equals(TOKEN_2022),
+    quote: { mint: pair.quote.mint.toBase58(), decimals: money.data[44], newer: pair.quote.program.equals(TOKEN_2022), tax: taxOf(money, book(clock).u64(16)) },
+    at: stands,
+    curve: stands !== "curve" ? null : { coins: String(c!.u64(8)), quote: String(c!.u64(16)), left: String(c!.u64(24)), raised: String(c!.u64(32)), holds: String(amount(coinsIn)), toll: String(sol ? settings.u64(146) : 0n) },
+    pool: inPool && { coins: String(coins), quote: String(quote), extra: String(extra), owed: String(inPool.u64(271) + inPool.u64(279)), small: inPool.size < 300 },
+    rates: charge,
+    slice: Number(settings.u64(inPool ? 899 : 997)),
+    sliceTo: one(slices),
+    cashback: cashback ? { creator: creator.toBase58(), houseTo: one(houses) } : null,
+    mayhem,
   };
 }

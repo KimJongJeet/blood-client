@@ -22,7 +22,7 @@ export function Search({ className }: { className: string }) {
   const [at, setAt] = useState(0);
   const box = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
-  const { found, busy } = useFound(text);
+  const { found, busy, failed } = useFound(text);
   const wanted = text.trim();
   const results = wanted.length > 1 ? found.slice(0, MOST) : [];
   const chosen = Math.min(at, Math.max(results.length - 1, 0));
@@ -114,7 +114,7 @@ export function Search({ className }: { className: string }) {
                 </li>
               );
             })}
-            {!results.length && <li className="px-4 py-6 text-center text-[15px] text-white/65">No coin goes by “{wanted.slice(0, 44)}”.</li>}
+            {!results.length && <li className="px-4 py-6 text-center text-[15px] text-white/65">{failed ? "There is no answer right now." : `No coin goes by “${wanted.slice(0, 44)}”.`}</li>}
           </ul>
         </div>
       )}

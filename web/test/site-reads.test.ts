@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { after, test } from "node:test";
+import { Keypair, PublicKey } from "@solana/web3.js";
+import { accountOf, POOL_LEN, PROGRAM, WSOL } from "../src/lib/amm.ts";
+import { mute, type Page, site } from "./site.ts";
+
+const realFetch = globalThis.fetch;
+after(() => {
+  globalThis.fetch = realFetch;
+});
+
+// ---------------------------------------------------------------------------
+// The node. X is the slot of the last layer of the snapshot, T that of the newest block.
+// ---------------------------------------------------------------------------
+
+const [T, X] = [487_700_300, 487_700_000];
+type Has = Record<string, { owner: string; data: Buffer; lamports?: number }>;
+const lines = (body: string) => body.split("\n").filter(Boolean);
+const raw = ({ owner, data, lamports = 1 }: Has[string]) => ({ dataBase64: data.toString("base64"), executable: false, lamports, owner, space: data.length });
+
+/** The state server: it knows every account there is, as it was at the last layer. */
+const state = (has: Has): Page => (body) => ({
+  slot: X,
+  exactSlot: X,
+  accounts: lines(body).map((key) => ({ account: has[key] ? raw(has[key]) : null, changedSlot: X, exact: true, known: true, partial: false, slot: X, stale: false, sure: true })),
+});
+/** The engine: what it has is right now, and of the rest it knows nothing. */
+const engine = (has: Has = {}): Page => (body) => ({
+  slot: T,
+  ready: Object.keys(has).length > 0,
+  accounts: lines(body).map((key) => (has[key] ? { account: raw(has[key]), known: true, sure: true, slot: T, stale: false } : { account: null, known: false, sure: false, slot: 0, stale: true })),
+});
+/** Answers one after the other, and the last one for good. */
+const turns = (...pages: Page[]): Page => {
+  let turn = 0;
+  return (body) => pages[Math.min(turn++, pages.length - 1)](body);
+};
+const down: Page = () => new Response("", { status: 502 });
+
+// ---------------------------------------------------------------------------
+// The price of a coin
+// ---------------------------------------------------------------------------
+
+const BLOOD = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
+const { accounts } = JSON.parse(readFileSync(new URL("./fixtures/pump.json", import.meta.url), "utf8")) as { accounts: Record<string, [owner: string, length: number, data: string]> };
+const chain: Has = Object.fromEntries(Object.entries(accounts).map(([key, [owner, length, data]]) => [key, { owner, data: Buffer.concat([Buffer.from(data, "base64")], length) }]));
+const curve = (pages: Record<string, Page>) => {
+  const home = site(pages);
+  return { ...home, price: () => home.get("curve/[mint]", { mint: BLOOD }) };
+};
+const paid = (body: Record<string, unknown>) => (body.coin as { pool: { quote: string } | null } | undefined)?.pool?.quote;
+
+test("the first price of a coin takes one question to the state server, and so does every other one", async () => {
+  const { price, asked } = curve({ "/state/accounts": state(chain), "/market/rpc/accounts": engine() });
+  const first = await price();
+  assert.deepEqual([first.status, first.headers.get("x-blood-slot"), asked.get("/state/accounts")], [200, String(X), 1]);
+  assert.ok(Number(paid(first.body)) > 0);
+  await price();
+  assert.equal(asked.get("/state/accounts"), 2);
+});
+
+test("one answer that gets lost or fails is no missing price", async () => {
+  for (const [lost, most] of [[mute, 700], [down, 300]] as const) {
+    const { price, asked } = curve({ "/state/accounts": turns(lost, state(chain)), "/market/rpc/accounts": engine() });
+    const { status, ms } = await price();
+    assert.deepEqual([status, asked.get("/state/accounts")], [200, 2]);
+    assert.ok(ms < most, `${ms}`);
+  }
+});
+
+test("an engine that says nothing does not hold up a price, and nor does a state server that is not needed", async () => {
+  const alone = await curve({ "/state/accounts": state(chain), "/market/rpc/accounts": mute }).price();
+  assert.equal(alone.status, 200);
+  assert.ok(alone.ms < 400, `${alone.ms}`);
+  // The first time it takes both of them to tell what kind of coin it is.
+  const { price } = curve({ "/state/accounts": turns(state(chain), mute), "/market/rpc/accounts": engine(chain) });
+  await price();
+  const running = await price();
+  assert.deepEqual([running.status, running.headers.get("x-blood-slot")], [200, String(T)]);
+  assert.ok(running.ms < 400, `${running.ms}`);
+});
+
+test("without anybody who can tell there is a short error and no price", async () => {
+  const { status, body, ms } = await curve({}).price();
+  assert.deepEqual([status, body], [502, { error: "There is no price right now. Try again." }]);
+  assert.ok(ms < 300, `${ms}`);
+});
+
+// ---------------------------------------------------------------------------
+// A wallet
+// ---------------------------------------------------------------------------
+
+const ME = new PublicKey(Uint8Array.from({ length: 32 }, (_, i) => i + 1));
+const coin = new PublicKey(BLOOD);
+const newer = new PublicKey(chain[BLOOD].owner);
+const mine = accountOf(ME, { mint: coin, program: newer }).toBase58();
+/** A token account with so much in it. */
+function slip(mint: PublicKey, owner: PublicKey, amount: bigint) {
+  const data = Buffer.alloc(165);
+  mint.toBuffer().copy(data, 0);
+  owner.toBuffer().copy(data, 32);
+  data.writeBigUInt64LE(amount, 64);
+  data[108] = 1;
+  return data;
+}
+const me: Has = { [ME.toBase58()]: { owner: PublicKey.default.toBase58(), data: Buffer.alloc(0), lamports: 2_500_000_000 } };
+const listed = (amount: string, complete = true): Page => () => ({ slot: X, complete, tokens: [{ pubkey: mine, mint: BLOOD, owner: ME.toBase58(), amount, program: newer.toBase58(), slot: X, lamports: 1, dataBase64: "", decimals: 6 }] });
+const wallet = (pages: Record<string, Page>) => site({ "/market/rpc/accounts": engine(), ...pages }).get("wallet/[address]", { address: ME.toBase58() });
+const held = (body: Record<string, unknown>) => (body.tokens as { mint: string; amount: string }[]).map(({ mint, amount }) => [mint, amount]);
+
+test("a wallet shows its SOL and its tokens as they were at the last layer, with the slot", async () => {
+  const { status, body } = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: listed("7000000") });
+  assert.deepEqual([status, body.sol, held(body), body.complete, body.slot], [200, "2500000000", [[BLOOD, "7000000"]], true, X]);
+});
+
+test("after a swap a wallet shows what the engine has seen, long before the next layer", async () => {
+  const now = engine({ ...me, [mine]: { owner: newer.toBase58(), data: slip(coin, ME, 9_000_000n) } });
+  // More of a coin that it had, and one that it never had before.
+  const more = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: listed("7000000"), "/market/rpc/accounts": now });
+  assert.deepEqual(held(more.body), [[BLOOD, "9000000"]]);
+  const token = { mint: BLOOD, symbol: "BLOOD", name: "Blood Client", amountRaw: "9000000", decimals: 6, uiAmount: 9, priceUsd: null, valueUsd: null, tokenProgram: newer.toBase58() };
+  const first = await wallet({
+    "/state/accounts": state({ ...chain, ...me }),
+    [`/state/tokens/${ME}`]: () => ({ slot: X, complete: true, tokens: [] }),
+    [`/market/rpc/tokens/${ME}`]: () => ({ at: 1, slot: T, owner: ME.toBase58(), tokens: [token] }),
+    "/market/rpc/accounts": now,
+  });
+  assert.deepEqual(held(first.body), [[BLOOD, "9000000"]]);
+  // It has sold all of it.
+  const none = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: listed("7000000"), "/market/rpc/accounts": engine({ ...me, [mine]: { owner: newer.toBase58(), data: slip(coin, ME, 0n) } }) });
+  assert.deepEqual([held(none.body), none.body.complete], [[], true]);
+});
+
+test("a list that nobody can read is not an empty wallet, and without the SOL there is no wallet at all", async () => {
+  const only = await wallet({ "/state/accounts": state({ ...chain, ...me }) });
+  assert.deepEqual([only.status, only.body.sol, only.body.tokens, only.body.complete], [200, "2500000000", [], false]);
+  const part = await wallet({ "/state/accounts": state({ ...chain, ...me }), [`/state/tokens/${ME}`]: listed("7000000", false) });
+  assert.deepEqual([held(part.body), part.body.complete], [[[BLOOD, "7000000"]], false]);
+  const none = await wallet({ [`/state/tokens/${ME}`]: listed("7000000") });
+  assert.deepEqual([none.status, none.body], [502, { error: "The wallet cannot be read right now." }]);
+});
+
+// ---------------------------------------------------------------------------
+// Our own pools
+// ---------------------------------------------------------------------------
+
+const pool = Keypair.generate().publicKey.toBase58();
+/** The account of a pool of SOL and the coin. */
+function poolAccount(sol: bigint, coins: bigint): Has[string] {
+  const data = Buffer.alloc(POOL_LEN);
+  data.write("PLASMAMM", 0);
+  data.writeUInt16LE(30, 8);
+  [WSOL, coin, ...Array.from({ length: 3 }, () => Keypair.generate().publicKey)].forEach((key, i) => key.toBuffer().copy(data, 16 + i * 32));
+  [sol, coins, 0n, 0n, 1_000n].forEach((n, i) => data.writeBigUInt64LE(n, 176 + i * 8));
+  return { owner: PROGRAM.toBase58(), data };
+}
+const found: Page = () => ({ accounts: [{ pubkey: pool, account: { data: ["", "base64"], owner: PROGRAM.toBase58(), lamports: 1 } }], paginationKey: null });
+const nothing: Page = () => ({ accounts: [], paginationKey: null });
+const filed = (snapshotReady: boolean): Page => () => ({ ok: true, snapshotReady });
+const pools = (pages: Record<string, Page>) => site({ "/market/rpc/accounts": engine(), ...pages });
+
+test("that there are no pools has to be certain", async () => {
+  const none = await pools({ "rpc getProgramAccountsV2": nothing, "/state/health": filed(true) }).get("pools", {});
+  assert.deepEqual([none.status, none.body], [200, { pools: [] }]);
+  for (const page of [{ "rpc getProgramAccountsV2": nothing, "/state/health": filed(false) }, { "rpc getProgramAccountsV2": nothing }, {}] as Record<string, Page>[]) {
+    const { status, body } = await pools(page).get("pools", {});
+    assert.deepEqual([status, body], [502, { error: "The pools cannot be read right now." }]);
+  }
+});
+
+test("a pool that was seen once stays on the list with what it had, and says that this is old", async () => {
+  let [layer, running] = [state({ ...chain, [pool]: poolAccount(4_000_000_000n, 9_000_000n) }), engine({ [pool]: poolAccount(5_000_000_000n, 7_000_000n) })];
+  const { load } = pools({ "rpc getProgramAccountsV2": found, "/state/accounts": (body) => layer(body), "/market/rpc/accounts": (body) => running(body) });
+  const { allPools, onePool } = await load<typeof import("../src/lib/pool-list.ts")>("lib/pool-list.ts");
+  const read = async () => (await allPools()).map(({ address, a, b, old }) => [address, a.symbol, a.has, b.mint, b.has, old]);
+  // The engine has it as it is right now.
+  assert.deepEqual(await read(), [[pool, "SOL", "5000000000", BLOOD, "7000000", undefined]]);
+  // Ten seconds later neither of the two can say what is in it.
+  [layer, running] = [down, engine()];
+  const { now } = Date;
+  Date.now = () => now() + 11_000;
+  try {
+    assert.deepEqual(await read(), [[pool, "SOL", "5000000000", BLOOD, "7000000", true]]);
+  } finally {
+    Date.now = now;
+  }
+  await assert.rejects(onePool(pool), /cannot be read/);
+});
+
+test("a pool that nobody has ever opened is not there, and one that cannot be read is another matter", async () => {
+  const none = await pools({ "/state/accounts": state(chain) }).get("pools/[address]", { address: pool });
+  assert.deepEqual([none.status, none.body], [404, { error: "There is no pool at this address." }]);
+  const lost = await pools({}).get("pools/[address]", { address: pool });
+  assert.deepEqual([lost.status, lost.body], [502, { error: "The pool cannot be read right now." }]);
+});
+
+// ---------------------------------------------------------------------------
+// The list of tokens and the search in it
+// ---------------------------------------------------------------------------
+
+test("the tokens that everybody knows are listed even if our node is down", async () => {
+  const { status, body } = await site({}).get("tokens", {});
+  const symbols = (body.tokens as { symbol: string }[]).map(({ symbol }) => symbol);
+  assert.equal(status, 200);
+  assert.deepEqual(symbols.slice(0, 3), ["SOL", "USDC", "USDT"]);
+  assert.ok(symbols.includes("$BLOOD") && symbols.length >= 10);
+});
+
+test("a search that nobody can answer does not say that there is no such token", async () => {
+  const search = (pages: Record<string, Page>, q: string) => site(pages).get("tokens/search", {}, `?q=${q}`);
+  const lost = await search({}, "nothing");
+  assert.deepEqual([lost.status, lost.body], [502, { error: "The search does not answer right now." }]);
+  const none = await search({ "/market/find/*": () => ({ at: 1, since: 1, sol: 60, rows: [] }) }, "nothing");
+  assert.deepEqual([none.status, none.body], [200, { tokens: [], source: "blood-svm" }]);
+  // An address, which is read from the chain.
+  const mint = Keypair.generate().publicKey.toBase58();
+  assert.equal((await search({}, mint)).status, 502);
+  const no = await search({ "/state/accounts": state(chain) }, mint);
+  assert.deepEqual([no.status, no.body.tokens], [200, []]);
+  assert.deepEqual(((await search({ "/state/accounts": state(chain) }, BLOOD)).body.tokens as { mint: string }[]).map((token) => token.mint), [BLOOD]);
+});

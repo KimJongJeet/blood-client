@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { inflateRawSync } from "node:zlib";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { PublicKey } from "@solana/web3.js";
 import type { Get } from "../src/lib/book.ts";
 import { fillAt, type Kind, type Venue } from "../src/lib/venue.ts";
@@ -19,6 +19,7 @@ interface Pair {
   trades: { venue: string; forward: boolean; amount: string; out: string; units?: number }[];
 }
 
+const SIZES: Record<Kind, number> = { raydium: 752, cpmm: 637, clmm: 1544, damm: 1112, dlmm: 904 };
 const pairs: Pair[] = JSON.parse(readFileSync(new URL("./fixtures/venues.json", import.meta.url), "utf8"));
 /** The long accounts are packed, and none of the others has the zeros at its end. */
 function bytesOf([, length, text]: [string, number, string]): Buffer {
@@ -115,6 +116,82 @@ test("a pool with next to nothing in it does not count", async () => {
   assert.equal(await tradesAgainst(coin, async () => [], get), null);
   const against = await tradesAgainst(coin, find, get);
   assert.equal(against?.toBase58(), pair.other);
+});
+
+/** The pools of a pair stay known for a while, so each of these tests looks at a pair under names of its own. */
+function renamed({ accounts, pools, coin }: Pair): { chain: ReturnType<typeof chainOf>; coin: PublicKey; other: PublicKey; pools: Pair["pools"] } {
+  const [was, is] = [new PublicKey(coin), PublicKey.unique()];
+  const swap = ([owner, length, text]: Pair["accounts"][string]): Pair["accounts"][string] => {
+    const bytes = bytesOf([owner, length, text]);
+    for (let at = bytes.indexOf(was.toBuffer()); at >= 0; at = bytes.indexOf(was.toBuffer(), at + 32)) is.toBuffer().copy(bytes, at);
+    return [owner, length, (length > 4_000 ? deflateRawSync(bytes) : bytes).toString("base64")];
+  };
+  const other = pools[0].mints.find((mint) => mint !== coin)!;
+  const all = Object.fromEntries(Object.entries(accounts).map(([address, account]) => [address === coin ? is.toBase58() : address, swap(account)]));
+  return { chain: chainOf({ accounts: all }), coin: is, other: new PublicKey(other), pools };
+}
+const withPools = pairs.filter(({ pools }) => pools.length);
+
+test("one program that does not answer does not hide the pools of the others", async () => {
+  for (const pair of withPools) {
+    const whole = renamed(pair);
+    const all = (await readVenues(whole.coin, whole.other, whole.chain.find, whole.chain.get)).map(({ kind }) => kind);
+    for (const gone of new Set(all)) {
+      const { chain: { find, get }, coin, other } = renamed(pair);
+      const deaf: Find = (program, size, ...rest) => (size === SIZES[gone] ? Promise.reject(new Error("no answer")) : find(program, size, ...rest));
+      const left = all.filter((kind) => kind !== gone);
+      const asked = readVenues(coin, other, deaf, get);
+      // Without any pool it has to say that it does not know, not that there is none.
+      if (left.length) assert.deepEqual((await asked).map(({ kind }) => kind), left);
+      else await assert.rejects(asked, /no answer/);
+    }
+  }
+});
+
+test("pools that somebody has seen are found without asking the programs", async () => {
+  for (const pair of withPools) {
+    const { chain: { find, get }, coin, other, pools } = renamed(pair);
+    const all = await readVenues(coin, other, find, get);
+    const again = renamed(pair);
+    // One of them is no pool at all, and is passed over.
+    const seen = async (mint: string) => (mint === again.coin.toBase58() ? [...pools.map(({ address }) => new PublicKey(address)), again.other] : []);
+    const deaf: Find = async () => Promise.reject(new Error("no answer"));
+    const found = await readVenues(again.coin, again.other, deaf, again.chain.get, seen);
+    assert.deepEqual(found.map(({ address }) => address), all.map(({ address }) => address));
+    assert.equal((await tradesAgainst(again.coin, deaf, again.chain.get, seen))?.toBase58(), other.toBase58());
+  }
+});
+
+test("a pool that cannot be read right now is left out, and if it is the only one, nobody says that there is none", async () => {
+  for (const pair of withPools) {
+    const { chain: { find, get }, coin, other } = renamed(pair);
+    const all = await readVenues(coin, other, find, get);
+    const blind = (...gone: string[]): Get => async (keys, still) => (await get(keys, still)).map((account, i) => (gone.includes(keys[i].toBase58()) ? undefined : account));
+    const [first, ...rest] = all;
+    if (rest.length) assert.deepEqual((await readVenues(coin, other, find, blind(first.address))).map(({ address }) => address), rest.map(({ address }) => address));
+    await assert.rejects(readVenues(coin, other, find, blind(...all.map(({ address }) => address))), /cannot be read/);
+    await assert.rejects(readVenues(coin, other, find, blind(coin.toBase58())), /cannot be read/);
+    // How deep a pool is only decides which ones are looked at.
+    const fresh = renamed(pair);
+    const vaults = fresh.pools.flatMap(({ vaults }) => vaults);
+    const shy: Get = async (keys, still) => (await fresh.chain.get(keys)).map((account, i) => (still?.length === keys.length && vaults.includes(keys[i].toBase58()) ? undefined : account));
+    assert.equal((await readVenues(fresh.coin, fresh.other, fresh.chain.find, shy)).length, all.length);
+  }
+});
+
+test("the numbers of a pool are asked for as they are right now", async () => {
+  for (const pair of withPools) {
+    const { chain: { find, get }, coin, other } = renamed(pair);
+    const [asked, calm] = [new Set<string>(), new Set<string>()];
+    await readVenues(coin, other, find, get);
+    const venues = await readVenues(coin, other, find, (keys, still = []) => {
+      for (const key of keys) asked.add(key.toBase58());
+      for (const key of still) calm.add(key.toBase58());
+      return get(keys, still);
+    });
+    for (const { address, steps } of venues) for (const key of [address, ...steps.flat()]) assert.ok(asked.has(key) && !calm.has(key), key);
+    for (const { kind, a, b } of venues) if (kind === "raydium" || kind === "cpmm") assert.ok([a.vault, b.vault].every((key) => asked.has(key) && !calm.has(key)));
+  }
 });
 
 test("every key of a swap is one that the pool names", async () => {

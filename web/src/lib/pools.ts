@@ -11,7 +11,8 @@ const PACE_MS = 8_000;
 const store = createStore<{ pools: PoolView[] | null }>({ pools: null });
 let asked = 0;
 
-export async function readPools(again = false): Promise<PoolView[]> {
+/** Null if they could not be read yet. */
+export async function readPools(again = false): Promise<PoolView[] | null> {
   if (again || Date.now() - asked > PACE_MS / 2) {
     asked = Date.now();
     try {
@@ -20,7 +21,7 @@ export async function readPools(again = false): Promise<PoolView[]> {
       asked = 0;
     }
   }
-  return store.get().pools ?? [];
+  return store.get().pools;
 }
 
 /** Null until the first answer. */
@@ -33,6 +34,10 @@ export function usePools(): PoolView[] | null {
   return store.use().pools;
 }
 
+/** The pools that were opened in this window. It takes up to a minute until everybody knows of a new one. */
+const opened = new Set<string>();
+export const poolOpened = (address: string) => void opened.add(address);
+
 /** One pool, read again every few seconds. Undefined until the first answer, null when there is none at the address. */
 export function usePool(address: string): { pool: PoolView | null | undefined; again: () => Promise<void> } {
   const [pool, setPool] = useState<PoolView | null>();
@@ -43,7 +48,7 @@ export function usePool(address: string): { pool: PoolView | null | undefined; a
       if (here.current) setPool(answer.pool);
     } catch (error) {
       // Only a clear no takes the pool off the page.
-      if (here.current && error instanceof Said && /no pool|no address/i.test(error.message)) setPool((old) => old ?? null);
+      if (here.current && !opened.has(address) && error instanceof Said && /no pool|no address/i.test(error.message)) setPool((old) => old ?? null);
     }
   }, [address]);
   useEffect(() => {

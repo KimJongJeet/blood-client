@@ -53,7 +53,7 @@ function Picker({ onPick }: { onPick: (token: Token) => void }) {
   const common = useCommon();
   const coin = useCoin();
   const held = useHoldings();
-  const { found, busy } = useSearch(text);
+  const { found, busy, failed } = useSearch(text);
   const amounts = new Map(held.tokens.map((one) => [one.mint, one.amount]));
   if (held.sol) amounts.set(SOL_MINT, String(held.sol));
 
@@ -99,7 +99,7 @@ function Picker({ onPick }: { onPick: (token: Token) => void }) {
         })}
         {!list.length && (
           <li className="flex h-[200px] items-center justify-center gap-3 text-[17px] text-white/65">
-            {busy ? <><CircleNotch size={22} weight="bold" className="animate-spin text-accent" /> Looking</> : "Nothing by that name"}
+            {busy ? <><CircleNotch size={22} weight="bold" className="animate-spin text-accent" /> Looking</> : (failed ?? "Nothing by that name")}
           </li>
         )}
       </ul>

@@ -274,6 +274,10 @@ export interface SvmAccountResponse {
   known: boolean;
   sure: boolean;
   stale: boolean;
+  /** The state server only: the value, or that there is none, is exactly right at `slot`. */
+  exact?: boolean;
+  /** The state server only: out of a snapshot that is not loaded to its end, so a newer value may still come. */
+  partial?: boolean;
   changedSlot: number | null;
   account: SvmAccountRecord | null;
 }
@@ -1557,6 +1561,10 @@ export function parseSvmAccount(raw: unknown, fallbackSlot = 0): SvmAccountRespo
   if (typeof raw.known !== "boolean" || typeof raw.sure !== "boolean") return null;
   const slot = asNonNegInt(raw.slot) ?? fallbackSlot;
   const stale = raw.stale === true;
+  const right = {
+    ...(typeof raw.exact === "boolean" ? { exact: raw.exact } : {}),
+    ...(typeof raw.partial === "boolean" ? { partial: raw.partial } : {}),
+  };
   const changedSlot = asPosInt(raw.changedSlot ?? raw.changed_slot);
   const truncated =
     raw.truncated === true ||
@@ -1585,10 +1593,27 @@ export function parseSvmAccount(raw: unknown, fallbackSlot = 0): SvmAccountRespo
         space,
         dataBase64,
       };
+    } else {
+      // There is an account, but it cannot be read: that must not look like an address without one.
+      return { slot, known: false, sure: false, stale, changedSlot, account: null };
     }
   }
 
-  return { slot, known: raw.known, sure: raw.sure, stale, changedSlot, account };
+  return { slot, known: raw.known, sure: raw.sure, stale, ...right, changedSlot, account };
+}
+
+/** How far behind the newest block an account may be read. The layers of the snapshot come about once a minute. */
+export const ACCOUNT_MOST_BEHIND = 1_500;
+
+/**
+ * At which slot a value of the state server is exactly right, and whether that is the newest block (`tip`): so it is if no
+ * block has touched the account since the last layer of the snapshot, and otherwise it is right at that layer and no later.
+ * Null if nobody can say, then the value is no answer.
+ */
+export function standingOf(acc: SvmAccountResponse | null | undefined): { slot: number; tip: boolean } | null {
+  if (!acc || !acc.known || acc.partial === true) return null;
+  if (acc.sure && !acc.stale) return { slot: acc.slot, tip: true };
+  return acc.exact === true && acc.slot > 0 ? { slot: acc.slot, tip: false } : null;
 }
 
 function decodePubkey32(address: string): Uint8Array | null {

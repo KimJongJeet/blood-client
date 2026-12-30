@@ -35,6 +35,7 @@ import {
   launchLabPlatformFeeVault,
   METEORA_DBC,
 } from "../src/lib/launch-curves-trade.ts";
+import { curveOf, PUMP } from "../src/lib/pump-trade.ts";
 import type { Find } from "../src/lib/venue-read.ts";
 
 const USER = new PublicKey(Uint8Array.from({ length: 32 }, (_, i) => i + 1));
@@ -532,6 +533,51 @@ test("Meteora DBC: guards active RateLimiter in readLaunchCurve, accepts expired
   assert.equal(buyIx.keys.length, 16);
   assert.ok(buyIx.keys[15].pubkey.equals(SYSVAR_INSTRUCTIONS_PUBKEY));
   assert.equal(launchCurveCore(USER, { curve: withRlCurve, buys: false, amount: 1_000_000n, least: 1n })[0].keys.length, 15);
+});
+
+test("an account that nobody can read is not the same as one that is not there", async () => {
+  for (const chain of [makeLaunchLabChain(), makeDbcChain(), makeDbcChain({ quoteMint: USDC })]) {
+    const { baseMint, find, get, accounts } = chain;
+    const lacking = (lost: string, as: null | undefined): Get => async (keys, still) =>
+      (await get(keys, still)).map((raw, i) => (keys[i].toBase58() === lost ? as : raw));
+    assert.ok(await readLaunchCurve(baseMint, find, get));
+    for (const lost of accounts.keys()) {
+      await assert.rejects(readLaunchCurve(baseMint, find, lacking(lost, undefined)), { message: "The accounts cannot be read right now" });
+    }
+    assert.equal(await readLaunchCurve(baseMint, find, lacking(chain.poolKey.toBase58(), null)), null);
+  }
+});
+
+test("a program that cannot be asked does not hide the curve of the other one, but then nobody can say that there is none", async () => {
+  for (const chain of [makeLaunchLabChain(), makeDbcChain()]) {
+    const [mine, other] = chain.accounts.get(chain.poolKey.toBase58())!.owner === METEORA_DBC.toBase58() ? [METEORA_DBC, LAUNCHLAB] : [LAUNCHLAB, METEORA_DBC];
+    const without = (gone: PublicKey): Find => async (program, ...rest) => {
+      if (program.equals(gone)) throw new Error("no answer");
+      return chain.find(program, ...rest);
+    };
+    await assert.rejects(readLaunchCurve(chain.baseMint, without(mine), chain.get), /no answer/);
+    assert.ok(await readLaunchCurve(chain.baseMint, without(other), chain.get));
+  }
+});
+
+test("a coin of pump.fun has no other curve, and nobody looks for one", async () => {
+  const mint = PublicKey.unique();
+  const find: Find = async () => assert.fail("asked for its curve");
+  const get: Get = async (keys) => keys.map((key) => (key.equals(curveOf(mint)) ? { owner: PUMP.toBase58(), data: Buffer.alloc(151) } : null));
+  assert.equal(await readLaunchCurve(mint, find, get), null);
+});
+
+test("only the pool and the clock of a launch curve have to be read as they are right now", async () => {
+  for (const chain of [makeLaunchLabChain(), makeDbcChain(), makeDbcChain({ quoteMint: USDC })]) {
+    const now = new Set<string>();
+    const get: Get = async (keys, still = []) => {
+      const calm = still.map((key) => key.toBase58());
+      for (const key of keys) if (!calm.includes(key.toBase58())) now.add(key.toBase58());
+      return chain.get(keys);
+    };
+    assert.ok(await readLaunchCurve(chain.baseMint, chain.find, get));
+    assert.deepEqual([...now].sort(), [chain.poolKey.toBase58(), SYSVAR_CLOCK_PUBKEY.toBase58()].sort());
+  }
 });
 
 test("Meteora DBC: guards migrated, TransferHookPool, pre-activation, and out-of-liquidity swaps", async () => {

@@ -84,6 +84,11 @@ test("where nobody hears the question the next address is asked, but a no is an 
     return says(7);
   });
   assert.equal(await down.rpc("getSlot"), 7);
+  // The node gets a second chance: the first question may have gone over a connection that has died.
+  assert.deepEqual(down.asked, [`${NODE}/state/rpc`, `${NODE}/state/rpc`, FRONT]);
+  // But nobody sends a transaction twice.
+  down.asked.length = 0;
+  await down.rpc("sendTransaction", "AQ==");
   assert.deepEqual(down.asked, [`${NODE}/state/rpc`, FRONT]);
 
   const no = await serverAt({ NODE_URL: NODE }, () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: "Invalid param" } }));

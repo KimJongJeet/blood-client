@@ -1,8 +1,9 @@
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from "@solana/web3.js";
 import { TOKEN_2022, WSOL } from "./amm.ts";
-import { type Book, book, type Get, type Raw, taxOf } from "./book.ts";
+import { type Book, book, type Get, type Raw, taxOf, unread } from "./book.ts";
 import type { DbcCurve, DbcRateLimiter, LaunchCurve, LaunchCurveKind, LaunchLabCurve } from "./launch-curves.ts";
 import { LAUNCHLAB, METEORA_DBC } from "./launch-curves-trade.ts";
+import { curveOf, PUMP } from "./pump-trade.ts";
 import type { Find } from "./venue-read.ts";
 
 // Discovers and reads active Raydium LaunchLab and Meteora Dynamic Bonding Curve (DBC) pools from on-chain accounts.
@@ -262,17 +263,26 @@ function decodeDbc(
   };
 }
 
-function remember(name: string, spot: Spot | null) {
+function remember(name: string, spot: Spot | null, stays = spot !== null) {
   known.delete(name);
   if (known.size >= MOST_KNOWN) known.delete(known.keys().next().value!);
-  known.set(name, { until: Date.now() + (spot ? STAYS_MS : NONE_MS), spot });
+  known.set(name, { until: Date.now() + (stays ? STAYS_MS : NONE_MS), spot });
 }
 
+/** Whether pump.fun has made this coin. Then it has no other curve: each of these programs only sells coins that it made. */
+async function isOfPump(mint: PublicKey, get: Get): Promise<boolean> {
+  const curve = curveOf(mint);
+  const [account] = await get([curve], [curve]);
+  return account?.owner === PUMP.toBase58();
+}
+
+/** Looks for the curve of a coin. If one of the two cannot be asked, what the other one has still counts, but not its no. */
 async function discover(mint: PublicKey, find: Find): Promise<Spot | null> {
-  const [llMatches, dbcMatches] = await Promise.all([
+  const answers = await Promise.allSettled([
     find(LAUNCHLAB, LAUNCHLAB_POOL_SIZE, [[205, mint]], 0, LAUNCHLAB_POOL_SIZE),
     find(METEORA_DBC, DBC_POOL_SIZE, [[136, mint]], 0, DBC_POOL_SIZE),
   ]);
+  const [llMatches, dbcMatches] = answers.map((one) => (one.status === "fulfilled" ? one.value : []));
 
   for (const { address, data } of llMatches) {
     const pool = book({ data });
@@ -288,10 +298,21 @@ async function discover(mint: PublicKey, find: Find): Promise<Spot | null> {
     }
   }
 
+  const failed = answers.find((one) => one.status === "rejected");
+  if (failed) throw failed.reason;
   return null;
 }
 
-/** Reads an active Raydium LaunchLab or Meteora DBC curve for `mint`, or null if none is active and verified. */
+/** Null if one of these is not there. Throws if nobody can tell. */
+function allThere<T extends (Raw | null | undefined)[]>(accounts: T): { [K in keyof T]: Raw } | null {
+  if (accounts.includes(undefined)) throw unread();
+  return accounts.includes(null) ? null : (accounts as { [K in keyof T]: Raw });
+}
+
+/**
+ * Reads an active Raydium LaunchLab or Meteora DBC curve for `mint`, or null if none is active and verified. Throws if that
+ * cannot be told right now.
+ */
 export async function readLaunchCurve(mint: PublicKey, find: Find, get: Get): Promise<LaunchCurve | null> {
   const name = mint.toBase58();
   const cached = known.get(name);
@@ -299,36 +320,28 @@ export async function readLaunchCurve(mint: PublicKey, find: Find, get: Get): Pr
   if (cached && cached.until > Date.now()) {
     spot = cached.spot;
   } else {
-    spot = await discover(mint, find);
-    remember(name, spot);
+    const ofPump = await isOfPump(mint, get);
+    spot = ofPump ? null : await discover(mint, find);
+    remember(name, spot, ofPump || spot !== null);
   }
   if (!spot) return null;
 
   if (spot.kind === "launchlab") {
-    const quoteMint = spot.quoteMint!;
-    const [poolRaw, configRaw, platformRaw, baseMintRaw, quoteMintRaw, clockRaw] = await get([
-      spot.address,
-      spot.config,
-      spot.platform!,
-      mint,
-      quoteMint,
-      SYSVAR_CLOCK_PUBKEY,
-    ]);
-    if (!poolRaw || !configRaw || !platformRaw || !baseMintRaw || !quoteMintRaw || !clockRaw) return null;
+    const still = [spot.config, spot.platform!, mint, spot.quoteMint!];
+    const there = allThere(await get([spot.address, ...still, SYSVAR_CLOCK_PUBKEY], still));
+    if (!there) return null;
+    const [poolRaw, configRaw, platformRaw, baseMintRaw, quoteMintRaw, clockRaw] = there;
     const curve = decodeLaunchLab(spot.address, mint, poolRaw, configRaw, platformRaw, baseMintRaw, quoteMintRaw, book(clockRaw).u64(16));
     if (!curve) remember(name, null);
     return curve;
   }
 
   const guessQuote = spot.quoteMint ?? WSOL;
-  const [poolRaw, configRaw, baseMintRaw, guessedQuoteRaw, clockRaw] = await get([
-    spot.address,
-    spot.config,
-    mint,
-    guessQuote,
-    SYSVAR_CLOCK_PUBKEY,
-  ]);
-  if (!poolRaw || !configRaw || !baseMintRaw || !clockRaw) return null;
+  const still = [spot.config, mint, guessQuote];
+  const [guessedQuoteRaw, ...others] = await get([guessQuote, spot.address, spot.config, mint, SYSVAR_CLOCK_PUBKEY], still);
+  const there = allThere(others);
+  if (!there) return null;
+  const [poolRaw, configRaw, baseMintRaw, clockRaw] = there;
   const configBook = book(configRaw);
   if (configBook.kind !== DBC_CONFIG_DISC || configBook.size !== DBC_CONFIG_SIZE) return null;
 
@@ -336,11 +349,12 @@ export async function readLaunchCurve(mint: PublicKey, find: Find, get: Get): Pr
   let quoteMintRaw = guessedQuoteRaw;
   if (!actualQuote.equals(guessQuote)) {
     spot.quoteMint = actualQuote;
-    const [fetchedQuote] = await get([actualQuote]);
+    const [fetchedQuote] = await get([actualQuote], [actualQuote]);
     quoteMintRaw = fetchedQuote;
   } else if (!spot.quoteMint) {
     spot.quoteMint = actualQuote;
   }
+  if (quoteMintRaw === undefined) throw unread();
   if (!quoteMintRaw) return null;
 
   return decodeDbc(spot.address, mint, spot.config, poolRaw, configRaw, baseMintRaw, quoteMintRaw, book(clockRaw));

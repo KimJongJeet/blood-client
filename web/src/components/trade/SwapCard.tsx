@@ -65,7 +65,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
   const coin = useCoin();
   const common = useCommon();
   const holdings = useHoldings();
-  const pools = usePools() ?? [];
+  const pools = usePools();
   const [[from, to], setPair] = useState<[Token, Token | null]>(goal ? [goal.mint === SOL_MINT ? USDC_TOKEN : SOL_TOKEN, goal] : [SOL_TOKEN, null]);
   const [text, setText] = useState("");
   const [slippage, setSlippage] = useState(SLIPPAGES[0]);
@@ -137,7 +137,7 @@ export function SwapCard({ receive: goal }: { receive?: Token }) {
   const paid = best ? toNumber(best.pays, from.decimals) : 0;
   const receive = best ? toNumber(best.out, best.to.decimals) : 0;
   const balance = address ? amountOf(holdings, from) : null;
-  const rate = best ? receive / paid : payPrice && getPrice ? payPrice / getPrice : to && priceIn(pools, from, to);
+  const rate = best ? receive / paid : payPrice && getPrice ? payPrice / getPrice : to && priceIn(pools ?? [], from, to);
   const say =
     answer?.why ??
     (best && paid < pay * 0.99

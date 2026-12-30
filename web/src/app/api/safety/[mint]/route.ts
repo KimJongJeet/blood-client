@@ -5,7 +5,7 @@ import { type BloodSource, mergeBloodSources } from "@/lib/blood-rpc";
 import { parseNodeForensics } from "@/lib/forensics-read";
 import { analyzeCoinForensics } from "@/lib/forensics-server";
 import { readMarket } from "@/lib/node";
-import { type Ours, readCoins, readOurHolders, readOurPools } from "@/lib/ours-read";
+import { type Ours, readCoins, readOurHolders, readOurPools, stillOnCurve } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
 import { curveOf, poolOf } from "@/lib/pump-trade";
 import { type Account, ADDRESS, bytesOf, refuse, rpc } from "@/lib/rpc";
@@ -76,14 +76,15 @@ function recordBlood(tracker: BloodTracker, source: BloodSource, rpcCalls: numbe
 /** Bounded single-flight in-memory cache so concurrent safety queries coalesce cleanly. */
 const inflight = new Map<string, CacheEntry>();
 
-async function fetchAccounts(addresses: string[], tracker: BloodTracker): Promise<(Account | null)[]> {
+/** Null where there is no account, undefined where nobody can tell right now. */
+async function fetchAccounts(addresses: string[], tracker: BloodTracker): Promise<(Account | null | undefined)[]> {
   if (addresses.length === 0) return [];
   const res = await bloodGetMultipleAccounts(addresses);
   recordBlood(tracker, res.source, res.rpcCalls);
   return res.value;
 }
 
-async function fetchAccountsSafe(addresses: string[], tracker: BloodTracker): Promise<(Account | null)[] | null> {
+async function fetchAccountsSafe(addresses: string[], tracker: BloodTracker): Promise<(Account | null | undefined)[] | null> {
   if (addresses.length === 0) return [];
   try {
     return await fetchAccounts(addresses, tracker);
@@ -197,13 +198,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
   const nodeSafety = nodeForensics?.safety ?? null;
   const hasNodeWholeHolders = Boolean(ours?.whole && ourHolders !== null);
 
-  const nodeOnBondingCurve =
-    (ours?.market.launchpad != null && ours.market.bonded === null && ours.market.curve !== null) ||
-    Boolean(
-      ourPools?.pools.length === 1 &&
-        /curve/i.test(ourPools.pools[0].dex) &&
-        (ourPools.liquidity ?? 0) > 0,
-    );
+  const nodeOnBondingCurve = stillOnCurve(ours, ourPools);
 
   // Zero-RPC Fast Path: when Blood SVM has seen this coin from Block 0 (`whole`) AND decoded its live
   // mint authorities, Token-2022 extensions, and curve/LP burn state directly from SVM RAM, serve the
@@ -285,7 +280,9 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
     tracker,
   ).catch(() => null);
 
-  if (!coreAccounts) {
+  // A coin that the engine trades is there, even if it is younger than what the state server can tell.
+  const [mintThere] = coreAccounts ?? [];
+  if (!coreAccounts || mintThere === undefined || (mintThere === null && ours)) {
     // Even if every upstream RPC fails simultaneously, serve Blood SVM's own zero-RPC
     // holder distribution and forensics graph whenever our node tracks this coin.
     if (!ours && !ourPools && nodeHolders.length === 0) return { status: 502 };
@@ -384,10 +381,7 @@ async function resolveFresh(mint: string, mintKey: PublicKey): Promise<SafetyOut
 
   const onBondingCurve =
     pumpCurve?.active === true ||
-    (pumpCurve === null &&
-      ourPools?.pools.length === 1 &&
-      /curve/i.test(ourPools.pools[0].dex) &&
-      (ourPools.liquidity ?? 0) > 0);
+    (pumpCurve === null && pumpSwapState === null && nodeOnBondingCurve);
 
   // Ordered candidate pool addresses (deepest liquidity first) to inspect for LP mints.
   const orderedPoolAddrs: string[] = [];

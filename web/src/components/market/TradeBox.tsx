@@ -223,7 +223,7 @@ export function TradeBox({
     : null;
   const common = useCommon();
   const holdings = useHoldings();
-  const pools = usePools() ?? [];
+  const pools = usePools();
   const mev = useMevShield();
 
   const [side, setSide] = useState<"buy" | "sell">("buy");

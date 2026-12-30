@@ -1,5 +1,6 @@
 import "server-only";
 import type { Live as FeedLive } from "./feed-types";
+import { twice } from "./patience";
 
 // The node's feed, read by this site's server so that browsers never talk to the node itself.
 
@@ -302,16 +303,19 @@ const stateAsked = new Map<string, { until: number; answer: Promise<string | nul
 const MARKET_CACHE_MOST = 1_000;
 const STATE_CACHE_MOST = 1_000;
 
-const ask = (path: string) =>
-  fetch(NODE_URL + path, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3_000) });
+/** Reads a page. If it does not come within a moment, it is asked for once more, and undefined means that nobody answers. */
+const page = (url: string, timeoutMs: number) =>
+  twice(async (ms) => {
+    const response = await fetch(url, { cache: "no-store", redirect: "error", signal: AbortSignal.timeout(ms) });
+    return response.status >= 500 ? undefined : { ok: response.ok, status: response.status, text: response.ok ? await response.text() : "" };
+  }, timeoutMs, Math.max(500, timeoutMs / 5));
+
+const ask = (path: string) => page(NODE_URL + path, 3_000);
 
 async function look(path: string): Promise<string | null> {
-  try {
-    const answer = await ask(path);
-    if (answer.ok) last.set(path, await answer.text());
-  } catch {
-    // The last good answer below stands in.
-  }
+  const answer = await ask(path);
+  if (answer?.ok) last.set(path, answer.text);
+  // Without one the last good answer stands in.
   return last.get(path) ?? null;
 }
 
@@ -343,13 +347,8 @@ export async function readNodeDirect(path: string, timeoutMs = 2_500): Promise<s
 
 /** The page of a single coin: null if the node does not follow it, undefined if it cannot be reached. */
 export async function readCoin(mint: string): Promise<string | null | undefined> {
-  try {
-    const answer = await ask(`/coin/${mint}`);
-    if (answer.status === 404) return null;
-    return answer.ok ? await answer.text() : undefined;
-  } catch {
-    return undefined;
-  }
+  const answer = await ask(`/coin/${mint}`);
+  return answer?.status === 404 ? null : answer?.ok ? answer.text : undefined;
 }
 
 /** A page from the node's own price engine (`/market/...`), deduplicated across callers for `seconds`.
@@ -361,15 +360,7 @@ export function readMarket(path: string, seconds: number): Promise<string | null
   if (marketAsked.size >= MARKET_CACHE_MOST) {
     for (const [key, value] of marketAsked) if (value.until <= now || marketAsked.size >= MARKET_CACHE_MOST) marketAsked.delete(key);
   }
-  const answer = (async (): Promise<string | null | undefined> => {
-    try {
-      const response = await ask(path);
-      if (response.status === 404) return null;
-      return response.ok ? await response.text() : undefined;
-    } catch {
-      return undefined;
-    }
-  })();
+  const answer = ask(path).then((said) => (said?.status === 404 ? null : said?.ok ? said.text : undefined));
   marketAsked.set(path, { until: now + seconds * 1000, answer });
   answer.then((value) => {
     if (value === undefined && marketAsked.get(path)?.answer === answer) {
@@ -409,20 +400,12 @@ export async function postMarket(
 /** Reads a Level 3 Blood State NVMe endpoint (`/state/...`), deduplicated across callers for `seconds` when > 0.
  *  Silently returns `null` when `blood-state` is offline or restarting so `/api/rpc` never fails. */
 export function readState(path: string, seconds = 0, timeoutMs = 2_500): Promise<string | null> {
-  const fetchOnce = async (): Promise<string | null> => {
-    try {
-      const response = await fetch(STATE_URL + path, {
-        cache: "no-store",
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      return response.ok ? await response.text() : null;
-    } catch {
-      return null;
-    }
+  const read = async () => {
+    const answer = await page(STATE_URL + path, timeoutMs);
+    return answer?.ok ? answer.text : null;
   };
 
-  if (seconds <= 0) return fetchOnce();
+  if (seconds <= 0) return read();
 
   const now = Date.now();
   const before = stateAsked.get(path);
@@ -432,7 +415,7 @@ export function readState(path: string, seconds = 0, timeoutMs = 2_500): Promise
       if (value.until <= now || stateAsked.size >= STATE_CACHE_MOST) stateAsked.delete(key);
     }
   }
-  const answer = fetchOnce();
+  const answer = read();
   stateAsked.set(path, { until: now + seconds * 1000, answer });
   answer.then((value) => {
     if (value === null && stateAsked.get(path)?.answer === answer) {

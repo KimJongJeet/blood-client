@@ -41,8 +41,7 @@ async function readFromNode(mint: string): Promise<ChainMeta | null> {
 async function readFromChain(mint: string, mintKey: PublicKey): Promise<{ meta: ChainMeta | null; failed: boolean }> {
   const [metaplexPda] = PublicKey.findProgramAddressSync([Buffer.from("metadata"), METAPLEX_ID.toBuffer(), mintKey.toBuffer()], METAPLEX_ID);
   try {
-    const { value } = await bloodGetMultipleAccounts([mint, metaplexPda.toBase58()]);
-    const [mintAccount, pdaAccount] = value;
+    const { value: [mintAccount, pdaAccount] } = await bloodGetMultipleAccounts([mint, metaplexPda.toBase58()], "once");
     if (mintAccount?.owner === TOKEN_2022) {
       const embedded = readToken2022Meta(bytesOf(mintAccount));
       if (embedded) return { meta: embedded, failed: false };
@@ -50,7 +49,7 @@ async function readFromChain(mint: string, mintKey: PublicKey): Promise<{ meta: 
     if (pdaAccount?.owner === METAPLEX_OWNER) {
       return { meta: readMetaplexMeta(bytesOf(pdaAccount)), failed: false };
     }
-    return { meta: null, failed: false };
+    return { meta: null, failed: mintAccount === undefined || pdaAccount === undefined };
   } catch {
     return { meta: null, failed: true };
   }

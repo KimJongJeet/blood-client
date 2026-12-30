@@ -263,4 +263,11 @@ export function readOurPools(answer: unknown): Pools | null {
   };
 }
 
+/** Whether a coin still trades on the curve that it was launched on, as far as our node knows. Once that is full, or left, it has a pool. */
+export function stillOnCurve(ours: Ours | null, pools: Pools | null): boolean {
+  const { launchpad = null, bonded = null, curve = null } = ours?.market ?? {};
+  if (curve !== null) return launchpad !== null && bonded === null && curve < 100;
+  return pools?.pools.length === 1 && /curve/i.test(pools.pools[0].dex) && (pools.liquidity ?? 0) > 0;
+}
+
 export { SOL };

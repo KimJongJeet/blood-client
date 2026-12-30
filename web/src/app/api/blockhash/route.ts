@@ -41,7 +41,7 @@ async function programIsThere(): Promise<ProgramCheckResult> {
       return { open: true, source: "blood-hybrid-cache", rpcCalls: 0 };
     }
   }
-  const lookup = bloodGetAccountInfo(PROGRAM.toBase58(), { dataSlice: { offset: 0, length: 0 } });
+  const lookup = bloodGetAccountInfo(PROGRAM.toBase58(), "once");
   const there = lookup.then(({ value }) => value?.executable === true);
   const entry = { at: Date.now(), there };
   program = entry;
@@ -54,7 +54,8 @@ async function programIsThere(): Promise<ProgramCheckResult> {
 
 async function forPools() {
   const rent = readRent();
-  const check = await programIsThere();
+  // Only a clear no closes the pools. If nobody can tell, the wallet still says whether the transaction would work.
+  const check = await programIsThere().catch((): ProgramCheckResult => ({ open: true, source: "blood-hybrid-cache", rpcCalls: 0 }));
   return { rent, open: check.open, source: check.source, rpcCalls: check.rpcCalls };
 }
 

@@ -12,21 +12,26 @@ interface Holdings {
   owner: string | null;
   sol: bigint | null;
   tokens: Held[];
+  /** Whether that is every token there is in the wallet. */
+  whole: boolean;
 }
 
-const EMPTY: Holdings = { owner: null, sol: null, tokens: [] };
+const EMPTY: Holdings = { owner: null, sol: null, tokens: [], whole: false };
 const PACE_MS = 15_000;
 const holdings = createStore<Holdings>(EMPTY);
 let readers = 0;
 let timer: ReturnType<typeof setInterval> | undefined;
+
+/** Where a list may lack some, those that were there before stay. */
+export const withOld = (tokens: Held[], old: Held[]): Held[] => [...tokens, ...old.filter(({ mint }) => !tokens.some((one) => one.mint === mint))];
 
 export async function readHoldings(): Promise<void> {
   const owner = wallet.get().address;
   if (!owner) return holdings.set(EMPTY);
   if (holdings.get().owner !== owner) holdings.set({ ...EMPTY, owner });
   try {
-    const { sol, tokens } = await ask<{ sol: string; tokens: Held[] }>(`/api/wallet/${owner}`);
-    if (wallet.get().address === owner) holdings.set({ owner, sol: BigInt(sol), tokens });
+    const { sol, tokens, complete } = await ask<{ sol: string; tokens: Held[]; complete: boolean }>(`/api/wallet/${owner}`);
+    if (wallet.get().address === owner) holdings.set({ owner, sol: BigInt(sol), tokens: complete ? tokens : withOld(tokens, holdings.get().tokens), whole: complete });
   } catch {
     // What is shown stays; the next round asks again.
   }
@@ -49,7 +54,8 @@ export function useHoldings(): Holdings {
 }
 
 /** How much of a token there is, or null while nobody knows. SOL counts as itself, not as the token made of it. */
-export function amountOf({ sol, tokens }: Holdings, { mint }: Token): bigint | null {
-  if (sol === null) return null;
-  return mint === SOL_MINT ? sol : BigInt(tokens.find((one) => one.mint === mint)?.amount ?? 0);
+export function amountOf({ sol, tokens, whole }: Holdings, { mint }: Token): bigint | null {
+  if (sol === null || mint === SOL_MINT) return sol;
+  const held = tokens.find((one) => one.mint === mint);
+  return held ? BigInt(held.amount) : whole ? 0n : null;
 }

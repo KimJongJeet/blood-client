@@ -1,21 +1,21 @@
 import "server-only";
+import { readAccounts, type Servers, type Standing, type Want } from "./account-read";
 import {
   calcSolanaRentExemption,
   type DecodedMintSupply,
   decodeMintSupplyBytes,
-  IMMUTABLE_WSOL_MINT_DATA_BASE64,
-  IMMUTABLE_WSOL_MINT_OWNER,
   SOLANA_ACCOUNT_STORAGE_OVERHEAD,
   SOLANA_LAMPORTS_PER_BYTE_YEAR,
   SOLANA_RENT_EXEMPTION_THRESHOLD,
-  WSOL_MINT_ADDRESS,
 } from "./blood-chain-pure";
-import { type BloodSource, mergeBloodSources } from "./blood-rpc";
+import { type BloodSource, isPlainObject, mergeBloodSources, type SvmAccountRecord } from "./blood-rpc";
 import { callBloodRpc } from "./blood-rpc-server";
-import { bytesOf, rpc, RpcError } from "./rpc";
+import { postMarket, postState, readState } from "./node";
+import { type Account, bytesOf, rpc, RpcError } from "./rpc";
+import { parseJsonSafe } from "./wallet-hybrid";
 
-// Server-only typed wrapper around Blood RPC's 3-tier engine (Blood Node QUIC -> Blood SVM RAM ->
-// Level 3 Blood State NVMe -> Hybrid LRU Cache -> failover RPC) for internal Next.js API routes.
+// What this site's own pages read from the chain, out of our two servers: the price engine first, which runs the blocks as
+// they come in, then the state server, which knows every account. Every value comes with the slot at which it is right.
 
 export {
   calcSolanaRentExemption,
@@ -26,8 +26,12 @@ export {
   SOLANA_RENT_EXEMPTION_THRESHOLD,
 };
 
-const MAX_ACCOUNTS_BATCH = 100;
 const MAX_SIGNATURES_BATCH = 256;
+
+const SERVERS: Servers = {
+  engine: async (addresses, timeoutMs) => parseJsonSafe(await postMarket("/market/rpc/accounts", addresses, timeoutMs)),
+  state: async (addresses, timeoutMs) => parseJsonSafe(await postState("/state/accounts", addresses, timeoutMs)),
+};
 
 export interface BloodAccountInfo {
   data: [string, "base64"];
@@ -38,18 +42,27 @@ export interface BloodAccountInfo {
 
 export interface BloodAccountResult {
   value: BloodAccountInfo | null;
+  /** How good this is, and the slot at which it is right. */
+  standing: Standing;
+  slot: number;
   source: BloodSource;
   rpcCalls: number;
 }
 
 export interface BloodAccountsBatchResult {
-  value: (BloodAccountInfo | null)[];
+  /** Null where there is no account, undefined where neither of our servers can tell right now. */
+  value: (BloodAccountInfo | null | undefined)[];
+  /** How good each of them is. */
+  standings: (Standing | undefined)[];
+  /** The slot at which all of them are right: that of the oldest one. */
+  slot: number;
   source: BloodSource;
   rpcCalls: number;
 }
 
 export interface BloodBalanceResult {
   value: number;
+  slot: number;
   source: BloodSource;
   rpcCalls: number;
 }
@@ -119,30 +132,7 @@ export interface BloodBlockhashResult {
   rpcCalls: number;
 }
 
-function normalizeBloodAccount(raw: unknown): BloodAccountInfo | null {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
-  if (typeof rec.owner !== "string" || rec.owner.length === 0) return null;
-
-  let b64 = "";
-  if (Array.isArray(rec.data) && typeof rec.data[0] === "string") {
-    b64 = rec.data[0];
-  } else if (typeof rec.data === "string") {
-    b64 = rec.data;
-  }
-
-  const lamports =
-    typeof rec.lamports === "number" && Number.isFinite(rec.lamports) && rec.lamports >= 0
-      ? Math.floor(rec.lamports)
-      : 0;
-
-  return {
-    data: [b64, "base64"],
-    owner: rec.owner,
-    lamports,
-    executable: rec.executable === true,
-  };
-}
+const infoOf = ({ dataBase64, owner, lamports, executable }: SvmAccountRecord): BloodAccountInfo => ({ data: [dataBase64, "base64"], owner, lamports, executable });
 
 function normalizeSignatureStatus(raw: unknown): BloodSignatureStatus | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
@@ -175,133 +165,75 @@ function normalizeSignatureStatus(raw: unknown): BloodSignatureStatus | null {
   };
 }
 
-/** Fetches a single Solana account through Blood RPC (Blood SVM -> Blood State NVMe -> Hybrid Cache -> failover RPC). */
-export async function bloodGetAccountInfo(
-  address: string,
-  config?: Record<string, unknown>,
-): Promise<BloodAccountResult> {
-  const res = await callBloodRpc<{ context?: { slot?: number }; value?: unknown }>(
-    "getAccountInfo",
-    [address, { encoding: "base64", commitment: "confirmed", ...config }],
-  );
+async function readFrom(wants: readonly Want[], together = false): Promise<BloodAccountsBatchResult> {
+  const { newest, values } = await readAccounts(SERVERS, wants, together);
+  const readings = values.filter((one) => one !== undefined);
   return {
-    value: normalizeBloodAccount(res.value?.value ?? null),
-    source: res.source,
-    rpcCalls: res.rpcCalls,
+    value: values.map((one) => one && (one.value && infoOf(one.value))),
+    standings: values.map((one) => one?.standing),
+    slot: Math.min(newest, ...readings.map(({ slot }) => slot)),
+    source: readings.length ? mergeBloodSources(readings.map(({ source }) => source)) : "blood-state",
+    rpcCalls: 0,
   };
 }
 
 /**
- * Fetches multiple Solana accounts through Blood RPC, automatically chunking > 100 addresses
- * in parallel, merging sources, summing RPC calls, and preserving exact input order.
+ * Reads any number of accounts. Unless told otherwise each one is right at a slot of the last minute. For what hardly ever
+ * changes, like a mint, `once` does, which is answered as well while a snapshot is still loading.
  */
-export async function bloodGetMultipleAccounts(
-  addresses: readonly string[],
-  config?: Record<string, unknown>,
-): Promise<BloodAccountsBatchResult> {
-  if (addresses.length === 0) {
-    return { value: [], source: "blood-svm", rpcCalls: 0 };
-  }
-
-  const chunks: string[][] = [];
-  for (let i = 0; i < addresses.length; i += MAX_ACCOUNTS_BATCH) {
-    chunks.push(addresses.slice(i, i + MAX_ACCOUNTS_BATCH));
-  }
-
-  const rpcConfig = { encoding: "base64", commitment: "confirmed", ...config };
-  const batchResults = await Promise.all(
-    chunks.map((chunk) =>
-      callBloodRpc<{ context?: { slot?: number }; value?: unknown[] }>("getMultipleAccounts", [
-        chunk,
-        rpcConfig,
-      ]),
-    ),
-  );
-
-  const values: (BloodAccountInfo | null)[] = [];
-  const sources: BloodSource[] = [];
-  let totalRpcCalls = 0;
-
-  for (let i = 0; i < chunks.length; i++) {
-    const chunk = chunks[i];
-    const batchRes = batchResults[i];
-    const rawValues = Array.isArray(batchRes.value?.value) ? batchRes.value.value : [];
-    for (let j = 0; j < chunk.length; j++) {
-      values.push(normalizeBloodAccount(rawValues[j] ?? null));
-    }
-    sources.push(batchRes.source);
-    totalRpcCalls += batchRes.rpcCalls;
-  }
-
-  return {
-    value: values,
-    source: mergeBloodSources(sources),
-    rpcCalls: totalRpcCalls,
-  };
+export function bloodGetMultipleAccounts(addresses: readonly string[], needs: Standing = "then"): Promise<BloodAccountsBatchResult> {
+  return readFrom(addresses.map((address) => ({ address, needs })));
 }
 
-const IMMUTABLE_WSOL_ACCOUNT: BloodAccountInfo = {
-  data: [IMMUTABLE_WSOL_MINT_DATA_BASE64, "base64"],
-  owner: IMMUTABLE_WSOL_MINT_OWNER,
-  lamports: 0,
-  executable: false,
-};
+/** Reads one account, and throws if nobody can tell what is there. */
+export async function bloodGetAccountInfo(address: string, needs: Standing = "then"): Promise<BloodAccountResult> {
+  const { value: [value], standings: [standing], ...rest } = await bloodGetMultipleAccounts([address], needs);
+  if (value === undefined || !standing) throw new RpcError("This account cannot be read right now");
+  return { value, standing, ...rest };
+}
+
+/** Whether the state server has filed every account there is by its program. */
+async function everyoneIsFiled(): Promise<boolean> {
+  const health = parseJsonSafe(await readState("/state/health", 20));
+  return isPlainObject(health) && health.snapshotReady === true;
+}
 
 /**
- * Fetches quote/curve accounts through Blood RPC while resolving Solana's immutable native WSOL
- * mint bytes locally at 0 RPC (preventing spurious stale-account fallbacks on active slots).
+ * The accounts of a program that are `size` long and have these addresses in them, each with its bytes from `from` to `to`.
+ * Throws if there seem to be none while not every account is filed yet: that says nothing.
  */
-export async function bloodReadQuoteAccounts(
-  addresses: readonly string[],
-  config?: Record<string, unknown>,
-): Promise<BloodAccountsBatchResult> {
-  if (addresses.length === 0) {
-    return { value: [], source: "blood-svm", rpcCalls: 0 };
-  }
-
-  const fetchKeys: string[] = [];
-  const fetchIndices: number[] = [];
-  const values: (BloodAccountInfo | null)[] = new Array(addresses.length).fill(null);
-
-  for (let i = 0; i < addresses.length; i++) {
-    if (addresses[i] === WSOL_MINT_ADDRESS) {
-      values[i] = IMMUTABLE_WSOL_ACCOUNT;
-    } else {
-      fetchKeys.push(addresses[i]);
-      fetchIndices.push(i);
-    }
-  }
-
-  if (fetchKeys.length === 0) {
-    return { value: values, source: "blood-svm", rpcCalls: 0 };
-  }
-
-  const batch = await bloodGetMultipleAccounts(fetchKeys, config);
-  for (let i = 0; i < fetchIndices.length; i++) {
-    values[fetchIndices[i]] = batch.value[i] ?? null;
-  }
-
-  return {
-    value: values,
-    source: batch.source,
-    rpcCalls: batch.rpcCalls,
-  };
+export async function bloodFindAccounts(program: string, size: number, holds: readonly (readonly [at: number, address: string])[] = [], from = 0, to = 0): Promise<{ address: string; data: Buffer }[]> {
+  const { accounts } = await rpc<{ accounts: { pubkey: string; account: Account }[] }>("getProgramAccountsV2", program, {
+    encoding: "base64",
+    commitment: "confirmed",
+    filters: [{ dataSize: size }, ...holds.map(([offset, bytes]) => ({ memcmp: { offset, bytes } }))],
+    dataSlice: { offset: from, length: to - from },
+    limit: 1_000,
+  });
+  if (!accounts.length && !(await everyoneIsFiled())) throw new RpcError("The accounts of this program cannot be read right now");
+  return accounts.map(({ pubkey, account }) => ({ address: pubkey, data: bytesOf(account) }));
 }
 
-/** Fetches a wallet's SOL balance (in lamports) through Blood RPC. */
+/** What the engine has of these as they are right now, and undefined for the rest. Nobody is waited for. */
+export async function bloodReadRunning(addresses: readonly string[]): Promise<(SvmAccountRecord | null | undefined)[]> {
+  const { values } = await readAccounts({ ...SERVERS, state: async () => null }, addresses.map((address) => ({ address, needs: "now" })));
+  return values.map((one) => one && one.value);
+}
+
+/**
+ * Reads the accounts behind a price, all as they were at one and the same moment: right now, or at the last layer of the
+ * snapshot, a minute ago at most, while the engine is fetching what it lacks. Of those in `still`, which hardly ever change,
+ * an older value will do.
+ */
+export function bloodReadQuoteAccounts(addresses: readonly string[], still: readonly string[] = []): Promise<BloodAccountsBatchResult> {
+  const calm = new Set(still);
+  return readFrom(addresses.map((address) => ({ address, needs: calm.has(address) ? "once" : "then" })), true);
+}
+
+/** What a wallet has in lamports, and at which slot. Throws if nobody can tell. */
 export async function bloodGetBalance(address: string): Promise<BloodBalanceResult> {
-  const res = await callBloodRpc<{ context?: { slot?: number }; value?: unknown }>("getBalance", [
-    address,
-    { commitment: "confirmed" },
-  ]);
-  const rawVal = res.value?.value;
-  const value =
-    typeof rawVal === "number" && Number.isFinite(rawVal) && rawVal >= 0 ? Math.floor(rawVal) : 0;
-  return {
-    value,
-    source: res.source,
-    rpcCalls: res.rpcCalls,
-  };
+  const { value, ...rest } = await bloodGetAccountInfo(address);
+  return { value: value?.lamports ?? 0, ...rest };
 }
 
 /** Fetches SPL Token / Token-2022 accounts owned by `owner` through Blood RPC. */
@@ -376,8 +308,8 @@ export async function bloodGetSignatureStatuses(
  * holds the mint account, falling back to `getTokenSupply` RPC only if the account is missing or undecodable.
  */
 export async function bloodGetTokenSupply(mint: string): Promise<BloodTokenSupplyResult> {
-  const res = await bloodGetAccountInfo(mint);
-  if (res.value) {
+  const res = await bloodGetAccountInfo(mint).catch(() => null);
+  if (res?.value) {
     const decoded = decodeMintSupplyBytes(res.value.owner, bytesOf(res.value));
     if (decoded) {
       return {
@@ -402,7 +334,7 @@ export async function bloodGetTokenSupply(mint: string): Promise<BloodTokenSuppl
   return {
     value: { amount, decimals },
     source: "rpc-fallback",
-    rpcCalls: res.rpcCalls + 1,
+    rpcCalls: 1,
   };
 }
 

@@ -108,24 +108,85 @@ test("a pool of 2025 is shorter, and what it lacks counts as nothing", async () 
   assert.deepEqual([coin.at, coin.pool?.small, coin.pool?.extra, coin.pool?.owed, coin.rates.creator, coin.cashback], ["pool", true, "0", "0", 0, null]);
 });
 
-test("asks a second time only for a coin that does not trade against SOL, and only once", async () => {
+/** The answers are remembered, so some tests need a coin that no other one has asked for. */
+function copy(mint: string, { pool = false } = {}): PublicKey {
+  const [from, to] = [new PublicKey(mint), PublicKey.unique()];
+  const same = (a: PublicKey, b: PublicKey) => void (accounts[b.toBase58()] = accounts[a.toBase58()]);
+  same(from, to);
+  same(curveOf(from), curveOf(to));
+  for (const program of [TOKEN, TOKEN_2022]) same(accountOf(curveOf(from), { mint: from, program }), accountOf(curveOf(to), { mint: to, program }));
+  if (pool) {
+    same(poolOf(from, WSOL), poolOf(to, WSOL));
+    for (const program of [TOKEN, TOKEN_2022]) same(accountOf(poolOf(from, WSOL), { mint: from, program }), accountOf(poolOf(to, WSOL), { mint: to, program }));
+    same(accountOf(poolOf(from, WSOL), { mint: WSOL, program: TOKEN }), accountOf(poolOf(to, WSOL), { mint: WSOL, program: TOKEN }));
+  }
+  return to;
+}
+/** The chain, where nobody can tell what is at these addresses right now. */
+const without = (...gone: PublicKey[]): Get => async (keys, still) =>
+  (await chain()(keys, still)).map((account, i) => (gone.some((key) => key.equals(keys[i])) ? undefined : account));
+
+test("finds out once what a coin trades against, and asks one question for its price from then on", async () => {
   let asked = 0;
-  const get: Get = (keys) => (asked++, chain()(keys));
+  const get: Get = (keys, still) => (asked++, chain()(keys, still));
   const times = async (mint: PublicKey) => {
     asked = 0;
     await readCoin(mint, get);
     return asked;
   };
-  // The answers are remembered, so these have to be coins that no other test has asked for.
-  const copy = (mint: string) => {
-    const [from, to] = [new PublicKey(mint), PublicKey.unique()];
-    accounts[to.toBase58()] = accounts[mint];
-    accounts[curveOf(to).toBase58()] = accounts[curveOf(from).toBase58()];
-    return to;
+  for (const [what, first] of [["a curve", 1], ["the coin of this project, in its pool", 1], ["a curve in dollars that an agent trades on", 2], ["a curve in a coin that keeps a part of every transfer", 3]] as const) {
+    const mint = what.endsWith("pool") ? copy(BLOOD, { pool: true }) : copy(named(what));
+    assert.deepEqual([await times(mint), await times(mint)], [first, 1], what);
+  }
+});
+
+test("what a price is made of has to be right now, and only what hardly ever changes may be older", async () => {
+  const calm: string[] = [];
+  const get: Get = (keys, still = []) => {
+    calm.push(...still.map(String));
+    return chain()(keys, still);
   };
-  assert.equal(await times(copy(named("a curve"))), 1);
-  const dollars = copy(named("a curve in dollars that an agent trades on"));
-  assert.deepEqual([await times(dollars), await times(dollars)], [2, 1]);
+  for (const [what, pool] of [["a curve", false], ["the coin of this project, in its pool", true]] as const) {
+    const mint = copy(pool ? BLOOD : named(what), { pool });
+    calm.length = 0;
+    await readCoin(mint, get);
+    calm.length = 0;
+    const coin = (await readCoin(mint, get))!;
+    assert.equal(coin.at, pool ? "pool" : "curve");
+    const at = pool ? poolOf(mint, WSOL) : curveOf(mint);
+    const program = coin.newer ? TOKEN_2022 : TOKEN;
+    for (const key of [at, accountOf(at, { mint, program }), accountOf(at, { mint: WSOL, program: TOKEN })]) assert.ok(!calm.includes(key.toBase58()), what);
+    assert.ok(calm.includes(mint.toBase58()) && calm.includes(SETTINGS.poolFees.toBase58()));
+  }
+});
+
+test("an account that nobody can read is not one that is not there", async () => {
+  const [onCurve, inPool] = [copy(named("a curve")), copy(BLOOD, { pool: true })];
+  const pool = poolOf(inPool, WSOL);
+  // Not "no coin of pump.fun", and not a coin that has left for another exchange.
+  await assert.rejects(readCoin(onCurve, without(onCurve)), /cannot be read/);
+  await assert.rejects(readCoin(onCurve, without(curveOf(onCurve))), /cannot be read/);
+  await assert.rejects(readCoin(inPool, without(pool)), /cannot be read/);
+  await assert.rejects(readCoin(inPool, without(accountOf(pool, { mint: WSOL, program: TOKEN }))), /cannot be read/);
+  // The settings of the other program are none of its business.
+  assert.equal((await readCoin(onCurve, without(SETTINGS.pool, SETTINGS.poolFees)))?.at, "curve");
+  assert.equal((await readCoin(inPool, without(SETTINGS.curve, SETTINGS.curveFees)))?.at, "pool");
+  await assert.rejects(readCoin(inPool, without(SETTINGS.poolFees)), /settings/);
+});
+
+test("a coin in its pool has a price without its curve", async () => {
+  const mint = copy(BLOOD, { pool: true });
+  const coin = (await readCoin(mint, without(curveOf(mint))))!;
+  assert.deepEqual([coin.at, coin.pool, coin.rates], ["pool", (await coinOf(BLOOD)).pool, (await coinOf(BLOOD)).rates]);
+});
+
+test("a curve that fills up while somebody looks is read from its pool at once", async () => {
+  const mint = copy(BLOOD, { pool: true });
+  const curve = curveOf(mint).toBase58();
+  const open = bytesOf(curve);
+  open[48] = 0;
+  assert.equal((await readCoin(mint, chain({ [curve]: open })))?.at, "curve");
+  assert.equal((await readCoin(mint, chain()))?.at, "pool");
 });
 
 test("the instructions go by the names that pump.fun gave them", () => {

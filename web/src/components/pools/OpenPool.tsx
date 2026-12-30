@@ -7,7 +7,7 @@ import { openWith, type Stage } from "@/lib/carry";
 import { useCoin } from "@/lib/coin";
 import { FEE_MAX, stake } from "@/lib/curve";
 import { amountOf, useHoldings } from "@/lib/holdings";
-import { usePools } from "@/lib/pools";
+import { poolOpened, usePools } from "@/lib/pools";
 import { nice, type Token, toNumber, toUnits } from "@/lib/token";
 import { findToken, SOL_TOKEN, USDC_TOKEN, useCommon } from "@/lib/tokens";
 import { connectWallet, wallet } from "@/lib/wallet";
@@ -59,10 +59,13 @@ export function OpenPool() {
     if (!user || !address) return;
     if (!units[0] || !units[1]) return setStage({ at: "failed", why: "Enter both amounts. Together they set the first price." });
     if (!stake(units[0], units[1], EMPTY)) return setStage({ at: "failed", why: "This is too little to open a pool with." });
-    const short = [0, 1].find((i) => (balances[i] ?? 0n) < units[i]);
-    if (short !== undefined) return setStage({ at: "failed", why: `You have ${nice(toNumber(balances[short] ?? 0n, pair[short].decimals))} ${pair[short].symbol} in this wallet.` });
+    for (const [i, balance] of balances.entries()) {
+      if (balance !== null && balance < units[i]) return setStage({ at: "failed", why: `You have ${nice(toNumber(balance, pair[i].decimals))} ${pair[i].symbol} in this wallet.` });
+    }
     const at = await openWith(user, pair[0], pair[1], units[0], units[1], fee, setStage);
-    if (at) router.push(`/pools/${at}`);
+    if (!at) return;
+    poolOpened(at);
+    router.push(`/pools/${at}`);
   };
 
   return (

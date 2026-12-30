@@ -1,11 +1,12 @@
 import { aboutOf } from "@/lib/about-server";
-import { COIN } from "@/lib/addresses";
 import { plain } from "@/lib/format";
+import { KNOWN_TOKENS } from "@/lib/known-tokens";
 import { readMarket } from "@/lib/node";
 import { type Ours, readCoins } from "@/lib/ours-read";
 import { isTooMuch } from "@/lib/pace";
+import { inTime } from "@/lib/patience";
 import { ADDRESS, refuse } from "@/lib/rpc";
-import { SOL_MINT, type Token, USDC_MINT } from "@/lib/token";
+import { SOL_MINT, type Token } from "@/lib/token";
 import { facts } from "@/lib/token-facts";
 
 export const dynamic = "force-dynamic";
@@ -16,121 +17,8 @@ const ABOUT_HYDRATE_LIMIT = 6;
 const ABOUT_TIMEOUT_MS = 1_500;
 const CORE_FACTS_TIMEOUT_MS = 2_500;
 
-const BLOOD_MINT = process.env.COIN && ADDRESS.test(process.env.COIN) ? process.env.COIN : COIN;
-
-const CURATED_CORE: readonly Token[] = [
-  {
-    mint: SOL_MINT,
-    symbol: "SOL",
-    name: "Solana",
-    image: `/api/coin-image/${SOL_MINT}`,
-    decimals: 9,
-    newer: false,
-    price: null,
-  },
-  {
-    mint: USDC_MINT,
-    symbol: "USDC",
-    name: "USD Coin",
-    image: `/api/coin-image/${USDC_MINT}`,
-    decimals: 6,
-    newer: false,
-    price: 1,
-  },
-  {
-    mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
-    symbol: "USDT",
-    name: "Tether USD",
-    image: "/api/coin-image/Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
-    decimals: 6,
-    newer: false,
-    price: 1,
-  },
-  {
-    mint: "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",
-    symbol: "cbBTC",
-    name: "Coinbase Wrapped BTC",
-    image: null,
-    decimals: 8,
-    newer: false,
-    price: null,
-  },
-  {
-    mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
-    symbol: "JUP",
-    name: "Jupiter",
-    image: null,
-    decimals: 6,
-    newer: false,
-    price: null,
-  },
-  {
-    mint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
-    symbol: "BONK",
-    name: "Bonk",
-    image: null,
-    decimals: 5,
-    newer: false,
-    price: null,
-  },
-  {
-    mint: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
-    symbol: "WIF",
-    name: "dogwifhat",
-    image: null,
-    decimals: 6,
-    newer: false,
-    price: null,
-  },
-  {
-    mint: "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv",
-    symbol: "PENGU",
-    name: "Pudgy Penguins",
-    image: null,
-    decimals: 6,
-    newer: false,
-    price: null,
-  },
-  {
-    mint: "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN",
-    symbol: "TRUMP",
-    name: "OFFICIAL TRUMP",
-    image: null,
-    decimals: 6,
-    newer: false,
-    price: null,
-  },
-  {
-    mint: "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
-    symbol: "PUMP",
-    name: "Pump",
-    image: null,
-    decimals: 6,
-    newer: true,
-    price: null,
-  },
-  {
-    mint: "9BB6NFEcjBCtnNLFko2FqVQBq8HHM13kCyYcdQbgpump",
-    symbol: "FARTCOIN",
-    name: "Fartcoin",
-    image: null,
-    decimals: 6,
-    newer: false,
-    price: null,
-  },
-  {
-    mint: BLOOD_MINT,
-    symbol: "$BLOOD",
-    name: "Blood",
-    image: null,
-    decimals: 6,
-    newer: true,
-    price: null,
-  },
-];
-
 const CORE_BY_MINT = new Map<string, { token: Token; order: number }>(
-  CURATED_CORE.map((token, order) => [token.mint, { token, order }]),
+  KNOWN_TOKENS.map((token, order) => [token.mint, { token, order }]),
 );
 
 type SearchSource = "blood-svm";
@@ -143,18 +31,6 @@ interface SearchCandidate {
   coreOrder: number;
   cap: number;
   liquidity: number;
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    promise.catch(() => null),
-    new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), ms);
-    }),
-  ]).finally(() => {
-    if (timer !== undefined) clearTimeout(timer);
-  });
 }
 
 function normalizeToken(token: Token): Token {
@@ -225,7 +101,7 @@ function respond(
  * Tier 1: Exact Base58 mint address resolved via `facts([q])` (Blood SVM `/market/of/`, Blood State NVMe).
  * Tier 2: Curated core Solana tokens + Blood SVM `/market/find/<q>` across all live node-tracked coins,
  *         with 0-RPC icon hydration for the top 6 results.
- * Returns an empty list cleanly when our node has no match — zero external third-party APIs.
+ * Returns an empty list when there is no match, and an error when nobody could be asked — zero external third-party APIs.
  */
 export async function GET(request: Request): Promise<Response> {
   const startedAt = performance.now();
@@ -242,14 +118,16 @@ export async function GET(request: Request): Promise<Response> {
   // Tier 1: Exact Base58 mint address via Blood-only `facts([q])`.
   if (ADDRESS.test(q)) {
     let resolved: Token | null = null;
+    let unread = false;
     try {
       resolved = (await facts([q])).get(q) ?? null;
     } catch {
-      resolved = null;
+      unread = true;
     }
     if (!resolved) {
       resolved = CORE_BY_MINT.get(q)?.token ?? null;
     }
+    if (!resolved && unread) return refuse("The token cannot be read right now.", 502);
     return respond(resolved ? [normalizeToken(resolved)] : [], "blood-svm", 10, startedAt);
   }
 
@@ -260,7 +138,7 @@ export async function GET(request: Request): Promise<Response> {
   const safe = cleaned.startsWith("$") && cleaned.length > 1 ? cleaned.slice(1).trim() : cleaned;
   const canQueryNode = safe.length > 0 && safe !== "." && safe !== "..";
 
-  const matchedCore = CURATED_CORE.filter((token) => {
+  const matchedCore = KNOWN_TOKENS.filter((token) => {
     const sym = token.symbol.toLowerCase();
     const symBare = sym.replace(/^\$/, "");
     const name = token.name.toLowerCase();
@@ -274,11 +152,8 @@ export async function GET(request: Request): Promise<Response> {
 
   const [coreFacts, findBody] = await Promise.all([
     matchedCore.length
-      ? withTimeout(
-          facts(matchedCore.map((token) => token.mint)),
-          CORE_FACTS_TIMEOUT_MS,
-        )
-      : Promise.resolve(null),
+      ? inTime(facts(matchedCore.map((token) => token.mint)), CORE_FACTS_TIMEOUT_MS, null)
+      : null,
     canQueryNode
       ? readMarket(`/market/find/${encodeURIComponent(safe)}`, 5).catch(() => undefined)
       : Promise.resolve(undefined),
@@ -382,10 +257,7 @@ export async function GET(request: Request): Promise<Response> {
     if (missingIcons.length > 0) {
       await Promise.all(
         missingIcons.map(async (entry) => {
-          const about = await withTimeout(
-            aboutOf(entry.token.mint, { skipChainRpc: true }),
-            ABOUT_TIMEOUT_MS,
-          );
+          const about = await inTime(aboutOf(entry.token.mint, { skipChainRpc: true }), ABOUT_TIMEOUT_MS, null);
           if (!about) return;
           if (about.image) entry.token.image = about.image;
           if (!isRealLabel(entry.token.symbol, entry.token.mint) && about.symbol) {
@@ -406,5 +278,6 @@ export async function GET(request: Request): Promise<Response> {
     );
   }
 
+  if (canQueryNode && typeof findBody !== "string") return refuse("The search does not answer right now.", 502);
   return respond([], "blood-svm", 3, startedAt);
 }

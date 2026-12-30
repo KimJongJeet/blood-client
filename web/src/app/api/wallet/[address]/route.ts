@@ -1,94 +1,66 @@
-import { bloodGetBalance, bloodGetTokenAccountsByOwner } from "@/lib/blood-chain";
-import {
-  type BloodSource,
-  mergeBloodSources,
-  parseSvmTokens,
-  TOKEN_2022_PROGRAM_ID,
-  TOKEN_PROGRAM_ID,
-} from "@/lib/blood-rpc";
-import { readMarket } from "@/lib/node";
+import { bloodGetBalance, bloodReadRunning } from "@/lib/blood-chain";
+import { type BloodSource, isValidAddress, mergeBloodSources, parseSvmTokens } from "@/lib/blood-rpc";
+import { readMarket, readState } from "@/lib/node";
 import { isTooMuch } from "@/lib/pace";
+import { inTime } from "@/lib/patience";
 import { allPools } from "@/lib/pool-list";
-import { ADDRESS, refuse } from "@/lib/rpc";
+import { refuse } from "@/lib/rpc";
 import type { Token } from "@/lib/token";
 import { facts } from "@/lib/token-facts";
-import {
-  assembleHeldTokens,
-  mergeWalletTokens,
-  parseJsonSafe,
-  type RpcParsedTokenAccount,
-  type RpcProgramTokenAccounts,
-} from "@/lib/wallet-hybrid";
+import { assembleHeldTokens, mergeWalletTokens, parseJsonSafe } from "@/lib/wallet-hybrid";
+import { byProgram, newSlips, readSlips, settled } from "@/lib/wallet-read";
 
 export const preferredRegion = ["fra1", "cdg1", "lhr1"];
 
-const PROGRAMS = [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID] as const;
+/** So many token accounts of a wallet are listed, and so many of them the engine is asked about. */
+const [MOST_LISTED, MOST_ASKED] = [1_000, 300];
+/** The list of a wallet that has hundreds of thousands of them takes this long. */
+const LIST_MS = 9_000;
+/** The pools only tell whether a token is a share of one of them. */
+const POOLS_MS = 1_000;
 
-/** What a wallet holds: its SOL in lamports, and its tokens, the most valuable first. */
+/**
+ * What a wallet holds: its SOL in lamports, and its tokens, the most valuable first. All of it is right at a slot that is a
+ * minute old at most, and what the engine has seen moving since is as it is right now. `complete` is false if there may be
+ * more tokens than these.
+ */
 export async function GET(request: Request, { params }: RouteContext<"/api/wallet/[address]">) {
   if (isTooMuch(request, "wallet", 90)) return refuse("Too much at once. Wait a minute.", 429);
   const { address } = await params;
-  if (!ADDRESS.test(address)) return refuse("This is no address.", 400);
+  if (!isValidAddress(address)) return refuse("This is no address.", 400);
   try {
-    // Query 3-tier Blood Chain (Blood SVM -> Level 3 Blood State NVMe -> RPC fallback) in parallel with
-    // Blood SVM live tracked holdings so brand-new memecoin swaps overlay cleanly and degrade gracefully.
-    const [balance, svmTokensText, pools, ...tokenResults] = await Promise.all([
+    const [balance, listed, heard, pools] = await Promise.all([
       bloodGetBalance(address).catch(() => null),
+      readState(`/state/tokens/${address}?limit=${MOST_LISTED}`, 1, LIST_MS),
       readMarket(`/market/rpc/tokens/${address}`, 1),
-      allPools().catch(() => []),
-      ...PROGRAMS.map((programId) =>
-        bloodGetTokenAccountsByOwner(address, { programId }, { encoding: "jsonParsed" })
-          .then((res) => ({
-            programId,
-            accounts: Array.isArray(res.value) ? (res.value as RpcParsedTokenAccount[]) : [],
-            source: res.source,
-            rpcCalls: res.rpcCalls,
-          }))
-          .catch(() => null),
-      ),
+      inTime(allPools(), POOLS_MS, []),
     ]);
+    if (!balance || !Number.isSafeInteger(balance.value) || balance.value < 0) return refuse("The wallet cannot be read right now.", 502);
 
-    if (!balance || typeof balance.value !== "number" || !Number.isSafeInteger(balance.value) || balance.value < 0) {
-      return refuse("The wallet cannot be read right now.", 502);
-    }
+    const list = readSlips(parseJsonSafe(listed));
+    const traded = parseSvmTokens(parseJsonSafe(heard), address);
+    const slips = [...newSlips(address, traded, list?.slips ?? []), ...(list?.slips ?? [])];
+    const running = await bloodReadRunning(slips.slice(0, MOST_ASKED).map((slip) => slip.address));
+    const held = settled(address, slips, running).filter(({ amount }) => amount !== "0");
 
-    const svmTokens = parseSvmTokens(parseJsonSafe(svmTokensText), address);
-    const tokenProgramsSucceeded = tokenResults.filter((entry) => entry !== null).length;
-    if (tokenProgramsSucceeded === 0 && svmTokens === null) {
-      return refuse("The wallet cannot be read right now.", 502);
-    }
-
-    const rpcPrograms: (RpcProgramTokenAccounts | null)[] = tokenResults.map((entry) =>
-      entry ? { programId: entry.programId, accounts: entry.accounts } : null,
-    );
-    const merged = mergeWalletTokens(rpcPrograms, svmTokens);
+    // The engine reckons with the trades that it has seen. That names and prices a token, but it does not count what is there.
+    const mints = new Set(held.map(({ mint }) => mint));
+    const merged = mergeWalletTokens(byProgram(held), traded && { ...traded, tokens: traded.tokens.filter(({ mint }) => mints.has(mint)) });
     const shareMints = new Set(pools.map((pool) => pool.sharesMint));
     const needFacts = merged.mintsNeedingFacts.filter((mint) => !shareMints.has(mint)).slice(0, 100);
-    const known = needFacts.length
-      ? await facts(needFacts).catch(() => new Map<string, Token>())
-      : new Map<string, Token>();
-    const tokens = assembleHeldTokens(merged.holdings, pools, known);
+    const known = needFacts.length ? await facts(needFacts).catch(() => new Map<string, Token>()) : new Map<string, Token>();
 
     const sources: BloodSource[] = [balance.source];
-    let rpcCalls = balance.rpcCalls;
-    for (const entry of tokenResults) {
-      if (!entry) continue;
-      sources.push(entry.source);
-      rpcCalls += entry.rpcCalls;
-    }
-    if (merged.svmContributed || (tokenProgramsSucceeded === 0 && svmTokens !== null)) {
-      sources.push("blood-svm");
-    }
-
+    if (list) sources.push("blood-state");
+    if (merged.svmContributed || running.some((one) => one !== undefined)) sources.push("blood-svm");
     return Response.json(
-      { sol: String(balance.value), tokens },
       {
-        headers: {
-          "cache-control": "no-store",
-          "X-Blood-Source": mergeBloodSources(sources),
-          "X-Blood-Rpc-Calls": String(rpcCalls),
-        },
+        sol: String(balance.value),
+        tokens: assembleHeldTokens(merged.holdings, pools, known),
+        complete: list?.whole === true && held.every(({ decimals }) => decimals !== null),
+        slot: balance.slot,
       },
+      { headers: { "cache-control": "no-store", "X-Blood-Source": mergeBloodSources(sources), "X-Blood-Rpc-Calls": "0" } },
     );
   } catch {
     return refuse("The wallet cannot be read right now.", 502);

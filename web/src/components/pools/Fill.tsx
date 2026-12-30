@@ -75,8 +75,9 @@ function Add({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
     if (!user || !address) return;
     if (stage?.at === "done") return type(last)("");
     if (!got) return setStage({ at: "failed", why: "Enter how much you want to put in." });
-    const short = [0, 1].find((i) => (balances[i] ?? 0n) < units[i]);
-    if (short !== undefined) return setStage({ at: "failed", why: `You have ${nice(toNumber(balances[short] ?? 0n, sides[short].decimals))} ${sides[short].symbol} in this wallet.` });
+    for (const [i, balance] of balances.entries()) {
+      if (balance !== null && balance < units[i]) return setStage({ at: "failed", why: `You have ${nice(toNumber(balance, sides[i].decimals))} ${sides[i].symbol} in this wallet.` });
+    }
     if ((await addTo(user, pool, units[0], units[1], nearly(got.shares), setStage)).all) onDone();
   };
 
@@ -110,6 +111,7 @@ function Take({ pool, onDone }: { pool: PoolView; onDone: () => void }) {
   const act = async () => {
     const user = address ?? (await connectWallet());
     if (!user || !address) return;
+    if (!held && !holdings.whole) return setStage({ at: "failed", why: "The wallet cannot be read right now." });
     if (!shares || !out.a || !out.b) return setStage({ at: "failed", why: "Nothing in this pool belongs to this wallet." });
     if ((await takeFrom(user, pool, shares, nearly(out.a), nearly(out.b), setStage)).all) onDone();
   };

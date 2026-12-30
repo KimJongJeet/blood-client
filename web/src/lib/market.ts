@@ -393,8 +393,9 @@ const priceOfSol = () => ourSol ?? known.get(SOL)?.price ?? null;
 /** What a SOL costs in dollars, read from Pyth updates in the blocks by our node. */
 export const useSol = (): number | null => useSyncExternalStore(watchSol, priceOfSol, () => null);
 
-type Found = { found: Market[]; busy: boolean };
-const NONE: Found = { found: [], busy: false };
+/** `failed`: nobody could look, which is not the same as nothing found. */
+type Found = { found: Market[]; busy: boolean; failed: boolean };
+const NONE: Found = { found: [], busy: false, failed: false };
 /** Answers of the last minutes, so that a word that is typed again is not asked for again. */
 const heard = new Map<string, { at: number; found: Market[] }>();
 const TRIES = 4;
@@ -417,7 +418,7 @@ async function search(wanted: string): Promise<Market[]> {
       ? await ourCoins(`find/${encodeURIComponent(safe)}`).catch(() => null)
       : null;
 
-  if (!ours) return [];
+  if (!ours) throw new Error("Nobody can look right now");
 
   learnOurs(ours);
   const matchedOurs = addressQuery
@@ -441,7 +442,7 @@ async function search(wanted: string): Promise<Market[]> {
 /** Coins of all of Solana that go by this name, ticker or address, the best match first. */
 export function useFound(text: string): Found {
   const wanted = text.trim().slice(0, 80);
-  const [answer, setAnswer] = useState<{ wanted: string; found: Market[] }>({ wanted: "", found: [] });
+  const [answer, setAnswer] = useState<{ wanted: string; found: Market[]; failed: boolean }>({ wanted: "", found: [], failed: false });
   useEffect(() => {
     if (wanted.length < 2) return;
     let gone = false;
@@ -449,7 +450,7 @@ export function useFound(text: string): Found {
     const ask = async (failed: number) => {
       const found = await search(wanted).catch(() => null);
       if (gone) return;
-      if (found || failed === TRIES) setAnswer({ wanted, found: found ?? [] });
+      if (found || failed === TRIES) setAnswer({ wanted, found: found ?? [], failed: !found });
       else timer = setTimeout(ask, wait(failed, 500), failed + 1);
     };
     timer = setTimeout(ask, heard.has(wanted) ? 0 : 280, 1);
@@ -463,9 +464,9 @@ export function useFound(text: string): Found {
   return useMemo(() => {
     if (wanted.length < 2) return NONE;
     const hydrated = answer.found.map((coin) => live.get(coin.mint) ?? coin);
-    if (answer.wanted === wanted) return { found: hydrated, busy: false };
+    if (answer.wanted === wanted) return { found: hydrated, busy: false, failed: answer.failed };
     // While it looks, only what still fits stands there: nobody should open the coin of an older question.
     const word = wanted.toLowerCase();
-    return { found: hydrated.filter(({ mint, name, symbol }) => mint === wanted || `${symbol} ${name}`.toLowerCase().includes(word)), busy: true };
+    return { found: hydrated.filter(({ mint, name, symbol }) => mint === wanted || `${symbol} ${name}`.toLowerCase().includes(word)), busy: true, failed: false };
   }, [wanted, answer, live]);
 }

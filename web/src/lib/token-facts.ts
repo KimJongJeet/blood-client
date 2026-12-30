@@ -5,7 +5,7 @@ import { plain } from "./format";
 import type { Market } from "./market";
 import { readMarket } from "./node";
 import { readCoins } from "./ours-read";
-import { bytesOf } from "./rpc";
+import { bytesOf, RpcError } from "./rpc";
 import { SOL_MINT, type Token, USDC_MINT } from "./token";
 import { hydrateMintsViaSvmDas, parseJsonSafe, type SvmDasToken } from "./wallet-hybrid";
 
@@ -99,9 +99,10 @@ function written(bytes: Buffer): { name: string; symbol: string } | null {
   return null;
 }
 
-async function fromChain(mints: string[]): Promise<Token[]> {
-  const { value } = await bloodGetMultipleAccounts(mints);
-  return value.flatMap((account, i) => {
+/** What the accounts of these mints say, and which of them nobody can read right now. */
+async function fromChain(mints: string[]): Promise<{ tokens: Token[]; unread: string[] }> {
+  const { value } = await bloodGetMultipleAccounts(mints, "once");
+  const tokens = value.flatMap((account, i): Token[] => {
     if (!account || !PROGRAMS.includes(account.owner)) return [];
     const bytes = bytesOf(account);
     // A mint is 82 bytes, or longer with the kind of account written behind the 165th.
@@ -111,6 +112,7 @@ async function fromChain(mints: string[]): Promise<Token[]> {
     const symbol = named?.symbol || fallbackLabel(mint);
     return [{ mint, symbol, name: named?.name || symbol, image: `/api/coin-image/${mint}`, decimals: bytes[44], newer: account.owner === TOKEN_2022, price: null }];
   });
+  return { tokens, unread: mints.filter((_, i) => value[i] === undefined) };
 }
 
 async function readOurCoins(path: string) {
@@ -122,9 +124,13 @@ async function readOurCoins(path: string) {
   }
 }
 
-/** What is known about each of these mints, at most a hundred. What is no mint is left out. */
+/**
+ * What is known about each of these mints, at most a hundred. What is no mint is left out, and so is one that nobody can read
+ * right now. If that leaves nothing at all, this throws: nobody has said that there is no such token.
+ */
 export async function facts(mints: string[]): Promise<Map<string, Token>> {
   const now = Date.now();
+  let unread: string[] = [];
   const old = [...new Set(mints)].filter((mint) => now - (known.get(mint)?.at ?? 0) > FRESH_MS).slice(0, 100);
   if (old.length) {
     const learn = (token: Token) => known.set(token.mint, { token, at: now });
@@ -174,13 +180,10 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
     const needChainRemaining = remaining.filter((mint) => !dasByMint.has(mint) && !known.get(mint)?.token);
     const needChain = [...needChainOurs, ...needChainRemaining];
     const chainByMint = new Map<string, Token>();
-    let chainError: unknown = null;
     if (needChain.length) {
-      try {
-        for (const token of await fromChain(needChain)) chainByMint.set(token.mint, token);
-      } catch (error) {
-        chainError = error;
-      }
+      const chain = await fromChain(needChain).catch(() => ({ tokens: [], unread: needChain }));
+      for (const token of chain.tokens) chainByMint.set(token.mint, token);
+      unread = chain.unread;
     }
 
     // Hydrate names/symbols from Blood node `/market/about/<mint>` + on-chain Token-2022/Metaplex metadata.
@@ -228,7 +231,6 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
     }
 
     // Commit remaining non-core mints resolved from Blood DAS + Blood State NVMe + on-chain metadata.
-    let unresolvedAfterChainError = false;
     for (const mint of remaining) {
       const prior = known.get(mint)?.token ?? null;
       const das = dasByMint.get(mint);
@@ -258,19 +260,17 @@ export async function facts(mints: string[]): Promise<Map<string, Token>> {
           newer: das?.token.newer ?? onChain?.newer ?? prior?.newer ?? false,
           price: freshPrice ?? prior?.price ?? null,
         });
-      } else if (chainError !== null) {
-        unresolvedAfterChainError = true;
-      } else {
+      } else if (!unread.includes(mint)) {
         known.set(mint, { token: null, at: now });
       }
     }
 
-    if (unresolvedAfterChainError && chainError !== null) throw chainError;
-
     if (known.size > MOST) for (const mint of [...known.keys()].slice(0, known.size - MOST)) known.delete(mint);
   }
-  return new Map(mints.flatMap((mint) => {
+  const found = new Map(mints.flatMap((mint) => {
     const token = known.get(mint)?.token;
     return token ? [[mint, token] as const] : [];
   }));
+  if (!found.size && unread.length) throw new RpcError("These tokens cannot be read right now");
+  return found;
 }

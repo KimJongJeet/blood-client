@@ -50,12 +50,14 @@ const pairKey = (a: Token | string, b: Token | string) => [typeof a === "string"
 
 /** What the site answers for a coin: the coin, or a status with a sentence. */
 let answers: Record<string, PumpCoin | [number, string]>;
+/** What the route of the launch curves says instead of a clear no. */
+let curves: Record<string, [number, string]>;
 /** What Raydium and Meteora have, whatever the pair is, unless overridden in `venuesByPair`. */
 let elsewhere: Elsewhere | [number, string];
 let venuesByPair: Record<string, Elsewhere | [number, string]>;
 let asked: string[];
 beforeEach(() => {
-  [answers, elsewhere, venuesByPair, asked] = [{}, { venues: [], against: null }, {}, []];
+  [answers, curves, elsewhere, venuesByPair, asked] = [{}, {}, { venues: [], against: null }, {}, []];
   globalThis.fetch = (async (url: string) => {
     asked.push(url);
     const [, , what, mint] = url.split("/");
@@ -64,13 +66,17 @@ beforeEach(() => {
       const reply = key in venuesByPair ? venuesByPair[key] : elsewhere;
       return Array.isArray(reply) ? Response.json({ error: reply[1] }, { status: reply[0] }) : Response.json(reply);
     }
+    if (what === "launch-curve") {
+      const [status, error] = curves[mint] ?? [404, "This is no LaunchLab or DBC curve."];
+      return Response.json({ error }, { status });
+    }
     if (what === "tokens") return Response.json({ token: named("a pool in another coin", "ODD") });
     const answer = answers[mint] ?? [404, "This is no coin of pump.fun."];
     return Array.isArray(answer) ? Response.json({ error: answer[1] }, { status: answer[0] }) : Response.json({ coin: answer });
   }) as typeof fetch;
 });
 
-const swap = (from: Token, to: Token, amount: bigint, pools: PoolView[] = [], slippage = 50) => quote(pools, from, to, amount, slippage, new AbortController().signal);
+const swap = (from: Token, to: Token, amount: bigint, pools: PoolView[] | null = [], slippage = 50) => quote(pools, from, to, amount, slippage, new AbortController().signal);
 const side = (one: Token, has: bigint): PoolSide => ({ ...one, vault: PublicKey.unique().toBase58(), has: String(has) });
 const pool = (a: Token, hasA: bigint, b: Token, hasB: bigint): PoolView => ({
   address: PublicKey.unique().toBase58(),
@@ -111,6 +117,26 @@ test("our pools go on when pump.fun does not answer", async () => {
   answers[BLOOD.mint] = [502, "There is no price right now. Try again."];
   assert.deepEqual((await swap(SOL, BLOOD, 10n ** 9n, [pool(SOL, 10n ** 12n, BLOOD, 10n ** 12n)])).way, ["Blood pool"]);
   await assert.rejects(swap(SOL, BLOOD, 10n ** 9n), { message: "There is no price right now. Try again." });
+});
+
+test("a pool of ours whose reserves are a minute old gives no price, and nobody says that there is none", async () => {
+  const deep = pool(SOL, 10n ** 12n, STRANGE, 10n ** 12n);
+  assert.deepEqual((await swap(SOL, STRANGE, 10n ** 9n, [deep])).way, ["Blood pool"]);
+  const old: PoolView = { ...deep, old: true };
+  await assert.rejects(swap(SOL, STRANGE, 10n ** 9n, [old]), { message: "There is no price right now. Try again." });
+  await assert.rejects(swap(STRANGE, SOL, 10n ** 9n, [old]), { message: "There is no price right now. Try again." });
+  assert.equal(quoteDirect({ pools: [old] }, SOL, STRANGE, 10n ** 9n, 50), null);
+  // It says nothing about another pair, and what it has is still good enough to look at.
+  await assert.rejects(swap(SOL, BLOOD, 10n ** 9n, [old]), { message: "There is no pool for SOL and BLOOD here yet." });
+  assert.equal(priceIn([old], SOL, STRANGE), 1_000);
+});
+
+test("nobody says that there is no pool while ours or the launch curves cannot be read", async () => {
+  await assert.rejects(swap(SOL, STRANGE, 10n ** 9n, null), { message: "There is no price right now. Try again." });
+  curves[STRANGE.mint] = [502, "The curves do not answer."];
+  await assert.rejects(swap(SOL, STRANGE, 10n ** 9n), { message: "The curves do not answer." });
+  await assert.rejects(swap(STRANGE, SOL, 10n ** 9n), { message: "The curves do not answer." });
+  assert.deepEqual((await swap(SOL, STRANGE, 10n ** 9n, [pool(SOL, 10n ** 12n, STRANGE, 10n ** 12n)])).way, ["Blood pool"]);
 });
 
 test("only a clear no means that a coin is not one of theirs", async () => {

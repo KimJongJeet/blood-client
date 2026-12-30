@@ -10,8 +10,14 @@ export interface Raw {
   data: Uint8Array;
 }
 
-/** Asks for many accounts at once, so that they are all of the same moment. */
-export type Get = (keys: PublicKey[]) => Promise<(Raw | null)[]>;
+/**
+ * Asks for many accounts at once, so that they are all of the same moment. Of those in `still`, which hardly ever change,
+ * an older one will do. Null is an account that is not there, and undefined one that nobody can read right now.
+ */
+export type Get = (keys: PublicKey[], still?: PublicKey[]) => Promise<(Raw | null | undefined)[]>;
+
+/** Thrown where an account that cannot be read right now would have to be known. It says nothing about what is there. */
+export const unread = () => new Error("The accounts cannot be read right now");
 
 /** An older account is shorter: what it lacks counts as zero, as it does for the programs. */
 export function book({ data }: Pick<Raw, "data">) {

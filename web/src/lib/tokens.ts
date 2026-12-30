@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ask } from "./ask";
+import { ask, Said } from "./ask";
 import { createStore } from "./store";
 import { SOL_MINT, type Token, USDC_MINT } from "./token";
 
@@ -60,28 +60,35 @@ export const findToken = async (mint: string): Promise<Token | null> => {
 
 const ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
-/** Searches Blood SVM and Blood State NVMe via `/api/tokens/search`, once the visitor stops typing. */
-export function useSearch(text: string): { found: Token[]; busy: boolean } {
+/**
+ * Searches Blood SVM and Blood State NVMe via `/api/tokens/search`, once the visitor stops typing. `failed` is a sentence
+ * for when nobody could look: that is not the same as nothing found.
+ */
+export function useSearch(text: string): { found: Token[]; busy: boolean; failed: string | null } {
   const query = text.trim();
-  const [answer, setAnswer] = useState<{ query: string; found: Token[] }>({ query: "", found: [] });
+  const [answer, setAnswer] = useState<{ query: string; found: Token[]; failed: string | null }>({ query: "", found: [], failed: null });
   useEffect(() => {
     if (!query) return;
     const stop = new AbortController();
     const timer = setTimeout(async () => {
       const local = ADDRESS.test(query) ? common.get().tokens.find((one) => one.mint === query) : undefined;
-      let found: Token[] = [];
+      let [found, failed]: [Token[], string | null] = [[], null];
       if (local) {
         found = [plain(local)];
       } else {
-        const res = await ask<{ tokens?: Token[] }>(`/api/tokens/search?q=${encodeURIComponent(query)}`, { signal: stop.signal }).catch(() => null);
-        found = Array.isArray(res?.tokens) ? res.tokens.slice(0, 20).map(plain) : [];
+        try {
+          const { tokens } = await ask<{ tokens?: Token[] }>(`/api/tokens/search?q=${encodeURIComponent(query)}`, { signal: stop.signal });
+          found = Array.isArray(tokens) ? tokens.slice(0, 20).map(plain) : [];
+        } catch (error) {
+          failed = error instanceof Said ? error.message : "There is no answer right now.";
+        }
       }
-      if (!stop.signal.aborted) setAnswer({ query, found });
+      if (!stop.signal.aborted) setAnswer({ query, found, failed });
     }, 280);
     return () => {
       clearTimeout(timer);
       stop.abort();
     };
   }, [query]);
-  return query && answer.query === query ? { found: answer.found, busy: false } : { found: [], busy: query !== "" };
+  return query && answer.query === query ? { found: answer.found, busy: false, failed: answer.failed } : { found: [], busy: query !== "", failed: null };
 }

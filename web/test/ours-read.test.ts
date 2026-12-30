@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { both, readAboutCoin, readCoins, readOurCandles, readOurHolders, readOurPools, readOurTraders, readOurTrades } from "../src/lib/ours-read.ts";
+import { both, readAboutCoin, readCoins, readOurCandles, readOurHolders, readOurPools, readOurTraders, readOurTrades, stillOnCurve } from "../src/lib/ours-read.ts";
 import type { Market } from "../src/lib/market.ts";
 
 const MINT = "SNKYX2Lf3g146FMDXri48Cqi9cWi3SStbno74Ndpump";
@@ -254,6 +254,19 @@ test("keeps a pump.fun curve when it is the only pool or all pools are below $1"
   assert.equal(drained.pools[0].address, CURVE);
   assert.equal(drained.liquidity, null);
   assert.deepEqual(drained.people, {});
+});
+
+test("a coin whose curve is full is not on it any more, even if nobody saw it leave", () => {
+  const coin = (curve: number | null, bonded: number) =>
+    readCoins({ at: 1_800_004_000, since: 1_800_000_000, sol: 60.5, rows: [[MINT, "Blood", "BLOOD", 0, 0.0005, 0.000008, 1_000_000_000, 12_000, null, null, null, null, curve, bonded, POOL, null, MAKER, 1, 0, 0, 1_800_003_990, stat, stat, stat, stat, stat]] })!.coins[0];
+  const pools = (...rows: [dex: string, liquidity: number][]) => readOurPools({ pools: rows.map(([dex, liquidity]) => [POOL, dex, "SOL", liquidity, 0, 0, 0, 0]) });
+  assert.equal(stillOnCurve(coin(40, 0), pools(["pump.fun curve", 8_000])), true);
+  assert.equal(stillOnCurve(coin(100, 0), pools(["PumpSwap", 40_000])), false);
+  assert.equal(stillOnCurve(coin(100, 1_800_001_000), null), false);
+  assert.equal(stillOnCurve(coin(null, 0), pools(["PumpSwap", 40_000])), false);
+  assert.equal(stillOnCurve(null, pools(["pump.fun curve", 8_000])), true);
+  assert.equal(stillOnCurve(null, pools(["pump.fun curve", 0])), false);
+  assert.equal(stillOnCurve(null, null), false);
 });
 
 test("rejects malformed pool rows, sanitizes bad fields, and returns null on empty lists", () => {

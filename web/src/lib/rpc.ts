@@ -1,5 +1,6 @@
 import "server-only";
 import { rpcDoors } from "./door";
+import { twice } from "./patience";
 
 // The site's way to our own RPC: at the node's address (`STATE_URL`, `NODE_URL`), not through the CDN in front of
 // https://rpc.bloodclient.app. Strictly zero outside RPC providers, never falling back to Helius or third-party endpoints.
@@ -12,6 +13,10 @@ const DOORS = rpcDoors(
 );
 
 const RPC_TIMEOUT_MS = 8_000;
+/** Without an answer after this long, a question goes out once more. */
+const RPC_LATE_MS = 1_200;
+/** These do something, so nobody may ask for them twice. */
+const DEEDS = ["sendTransaction", "requestAirdrop"];
 const PRIMARY_AUTH_COOLDOWN_MS = 60_000;
 const PRIMARY_RATE_LIMIT_COOLDOWN_MS = 10_000;
 
@@ -52,7 +57,7 @@ async function callBloodEndpoint<T>(
   method: string,
   params: unknown[],
   timeoutMs: number,
-): Promise<{ ok: true; value: T } | { ok: false; error: Error; unheard?: boolean }> {
+): Promise<{ ok: true; value: T } | { ok: false; error: Error; unheard?: boolean; refused?: boolean }> {
   try {
     const answer = await fetch(endpoint, {
       method: "POST",
@@ -72,6 +77,7 @@ async function callBloodEndpoint<T>(
         ok: false,
         error: new RpcError(`Blood RPC HTTP ${answer.status}`),
         unheard: true,
+        refused: answer.status < 500,
       };
     }
 
@@ -107,10 +113,15 @@ export async function rpc<T>(method: string, ...params: unknown[]): Promise<T> {
   let error: Error = new RpcError("Blood RPC endpoint is not configured.");
   const until = Date.now() + RPC_TIMEOUT_MS;
   for (const door of DOORS) {
-    const res = await callBloodEndpoint<T>(door, method, params, until - Date.now());
-    if (res.ok) return res.value;
-    error = res.error;
-    if (!res.unheard || Date.now() >= until) break;
+    const call = async (timeoutMs: number) => {
+      const res = await callBloodEndpoint<T>(door, method, params, timeoutMs);
+      if (!res.ok) error = res.error;
+      return res.ok || !res.unheard || res.refused ? res : undefined;
+    };
+    const res = await (DEEDS.includes(method) ? call(until - Date.now()) : twice(call, until - Date.now(), RPC_LATE_MS));
+    if (res?.ok) return res.value;
+    if (res && !res.unheard) throw res.error;
+    if (Date.now() >= until) break;
   }
   throw error;
 }

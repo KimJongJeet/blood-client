@@ -1,6 +1,6 @@
 import { PublicKey, SYSVAR_CLOCK_PUBKEY } from "@solana/web3.js";
 import { TOKEN_2022, WSOL } from "./amm.ts";
-import { type Book, book, type Get, type Raw, taxOf } from "./book.ts";
+import { type Book, book, type Get, type Raw, taxOf, unread } from "./book.ts";
 import { SOL_MINT, USDC_MINT } from "./token.ts";
 import type { Kind, Venue, VenueSide } from "./venue.ts";
 import { CLMM, CPMM, DAMM, DLMM, RAYDIUM } from "./venue-trade.ts";
@@ -11,6 +11,10 @@ import { type Bin, type Bins, binFee, type Swing, type Tick, tickFee, type Ticks
 
 /** Asks a program for its accounts of one size that have these keys in these places. Of each it gets one part. */
 export type Find = (program: PublicKey, size: number, keys: [at: number, key: PublicKey][], from: number, to: number) => Promise<{ address: PublicKey; data: Uint8Array }[]>;
+
+/** Names pools that somebody has seen a token traded in, whatever exchange they are of. */
+export type Seen = (mint: string) => Promise<PublicKey[]>;
+const NOBODY: Seen = async () => [];
 
 interface Now {
   slot: bigint;
@@ -40,13 +44,15 @@ interface Layout {
   /** Where a pool names its two tokens and the accounts that hold them. */
   mints: [number, number];
   vaults: [number, number];
-  /** And where it names what else its program wants to see. */
+  /** And where it names what else its program wants to see, its settings first if it has any. */
   more: number[];
+  /** What its price is read from besides the pool itself. */
+  beside: ("vaults" | "settings")[];
   /** Where it says how much liquidity it has, if it does. In an empty one there may still lie fees that nobody fetched. */
   liquidity?: number;
   parts?: InParts;
-  /** Null while it does not let anybody swap. `held` are the accounts of its tokens, then those of `more`. */
-  read: (pool: Book, held: Book[], now: Now, parts: Ways<[number, Book]>) => Numbers | null;
+  /** Null while it does not let anybody swap. */
+  read: (pool: Book, beside: Book[], now: Now, parts: Ways<[number, Book]>) => Numbers | null;
 }
 
 const WHOLE = 1_000_000_000n;
@@ -107,6 +113,7 @@ const LAYOUTS: Record<Kind, Layout> = {
     mints: [400, 432],
     vaults: [336, 368],
     more: [],
+    beside: ["vaults"],
     read(pool, [a, b], { time }) {
       const [status, part, whole] = [pool.u64(0), pool.u64(176), pool.u64(184)];
       const open = status === 1n || status === 6n || (status === 7n && time >= pool.u64(224));
@@ -123,6 +130,7 @@ const LAYOUTS: Record<Kind, Layout> = {
     mints: [168, 200],
     vaults: [72, 104],
     more: [8, 296],
+    beside: ["vaults", "settings"],
     read(pool, [a, b, settings], { time }) {
       if (pool.u8(329) & 4 || time < pool.u64(373)) return null;
       const owed = (side: number) => pool.u64(341 + side) + pool.u64(357 + side) + pool.u64(397 + side);
@@ -140,9 +148,10 @@ const LAYOUTS: Record<Kind, Layout> = {
     mints: [73, 105],
     vaults: [137, 169],
     more: [9, 201],
+    beside: ["settings"],
     liquidity: 237,
     parts: { now: 269, bits: 904, span: (pool) => TICKS * pool.u16(235), address: (pool, part, span) => partOf(CLMM, "tick_array", pool, inFour(part * span)) },
-    read(pool, [, , settings], { time }, [down, up]) {
+    read(pool, [settings], { time }, [down, up]) {
       if (pool.u8(389) & 16 || time <= pool.u64(1080)) return null;
       const [at, width] = [pool.i32(269), pool.u16(235)];
       const group = Math.floor(at / width);
@@ -162,6 +171,7 @@ const LAYOUTS: Record<Kind, Layout> = {
     mints: [168, 200],
     vaults: [232, 264],
     more: [],
+    beside: [],
     liquidity: 360,
     read(pool, _, { slot, time }) {
       const point = pool.u8(480) === 0 ? slot : time;
@@ -181,6 +191,7 @@ const LAYOUTS: Record<Kind, Layout> = {
     mints: [88, 120],
     vaults: [152, 184],
     more: [552],
+    beside: [],
     parts: { now: 76, bits: 584, span: () => BINS, address: (pool, part) => partOf(DLMM, "bin_array", pool, inEight(part)) },
     read(pool, _, { slot, time }, [down, up]) {
       // Two of the four sorts of pools open at a time of their own.
@@ -270,27 +281,58 @@ const CLOSE = 3;
  *  this in it a pool does not count: 0.2 SOL, 20 dollars. */
 const LEAST: Record<string, bigint> = { [SOL_MINT]: 200_000_000n, [USDC_MINT]: 20_000_000n };
 
+/** A pool, out of its account or out of the part that starts at `from`. Nothing if nobody has put anything into it. */
+function spotIn(kind: Kind, address: PublicKey, data: Uint8Array, from = 0): Spot[] {
+  const { mints, vaults, more, liquidity } = LAYOUTS[kind];
+  const pool = book({ data });
+  if (liquidity !== undefined && pool.u128(liquidity - from) === 0n) return [];
+  const key = (at: number) => pool.key(at - from);
+  return [{ kind, address, mints: [key(mints[0]), key(mints[1])], vaults: [key(vaults[0]), key(vaults[1])], more: more.map(key), parts: new Map() }];
+}
+
 const spotsAt = async (kind: Kind, keys: [number, PublicKey][], find: Find): Promise<Spot[]> => {
   const { program, size, mints, vaults, more, liquidity } = LAYOUTS[kind];
   const places = [...mints, ...vaults, ...more, liquidity ?? mints[0]];
   const [from, to] = [Math.min(...places), Math.max(...places) + 32];
-  return (await find(program, size, keys, from, to)).flatMap(({ address, data }): Spot[] => {
-    const pool = book({ data });
-    if (liquidity !== undefined && pool.u128(liquidity - from) === 0n) return [];
-    const key = (at: number) => pool.key(at - from);
-    return [{ kind, address, mints: [key(mints[0]), key(mints[1])], vaults: [key(vaults[0]), key(vaults[1])], more: more.map(key), parts: new Map() }];
-  });
+  return (await find(program, size, keys, from, to)).flatMap(({ address, data }) => spotIn(kind, address, data, from));
 };
 
-/** The same pools, those first that hold the most of a token. */
-async function byDepth(spots: Spot[], token: PublicKey, get: Get): Promise<Spot[]> {
-  const held = await inParts(spots.map(({ mints, vaults }) => vaults[mints[0].equals(token) ? 0 : 1]), get);
-  const deep = spots.map((spot, i) => ({ spot, has: held[i] ? inside(book(held[i])) : 0n })).filter(({ has }) => has >= (LEAST[token.toBase58()] ?? 1n));
-  return deep.sort((x, y) => (x.has < y.has ? 1 : x.has > y.has ? -1 : 0)).map(({ spot }) => spot);
+/** Of the pools that a coin was seen in, so many are looked up, the deepest ones. */
+const MOST_SEEN = 60;
+
+/** The pools that somebody has seen a coin traded in. What they are stands in their accounts. */
+async function spotsSeen(coin: PublicKey, seen: Seen, get: Get): Promise<Spot[]> {
+  const places = (await seen(coin.toBase58())).slice(0, MOST_SEEN);
+  const pools = await inParts(places, get, places);
+  return pools.flatMap((pool, i) => {
+    const kind = pool && KINDS.find((one) => LAYOUTS[one].program.toBase58() === pool.owner && LAYOUTS[one].size === pool.data.length);
+    return kind ? spotIn(kind, places[i], pool.data) : [];
+  });
+}
+
+/**
+ * Everything that is found, each pool once, and whether everybody has answered. One program that cannot be asked does not
+ * hide the pools of the others, but if there is nothing at all, it is not known that there is nothing.
+ */
+async function gather(asked: Promise<Spot[]>[]): Promise<{ spots: Spot[]; whole: boolean }> {
+  const answers = await Promise.allSettled(asked);
+  const spots = new Map(answers.flatMap((one) => (one.status === "fulfilled" ? one.value.map((spot) => [spot.address.toBase58(), spot] as const) : [])));
+  const failed = answers.find((one) => one.status === "rejected");
+  if (!spots.size && failed) throw failed.reason;
+  return { spots: [...spots.values()], whole: !failed };
+}
+
+/** The same pools, those first that hold the most of a token, and last those where nobody can tell. */
+async function byDepth(spots: Spot[], token: PublicKey, get: Get): Promise<{ spot: Spot; has: bigint | null }[]> {
+  const vaults = spots.map(({ mints, vaults }) => vaults[mints[0].equals(token) ? 0 : 1]);
+  const held = await inParts(vaults, get, vaults);
+  const all = spots.map((spot, i) => ({ spot, has: held[i] === undefined ? null : held[i] ? inside(book(held[i])) : 0n }));
+  const depth = (has: bigint | null) => has ?? -1n;
+  return all.filter(({ has }) => has === null || has >= (LEAST[token.toBase58()] ?? 1n)).sort((x, y) => (depth(x.has) < depth(y.has) ? 1 : depth(x.has) > depth(y.has) ? -1 : 0));
 }
 
 /** The pools of two tokens that are worth a look, whichever of the two stands first. */
-async function spotsOf(one: PublicKey, other: PublicKey, find: Find, get: Get): Promise<Spot[]> {
+async function spotsOf(one: PublicKey, other: PublicKey, find: Find, get: Get, seen: Seen): Promise<Spot[]> {
   const name = `${one} ${other}`;
   const old = known.get(name);
   if (old && old.until > Date.now()) return old.spots;
@@ -298,19 +340,20 @@ async function spotsOf(one: PublicKey, other: PublicKey, find: Find, get: Get): 
     const [a, b] = LAYOUTS[kind].mints;
     return [[[a, one], [b, other]], [[a, other], [b, one]]];
   };
-  const all = (await Promise.all(KINDS.flatMap((kind) => orders(kind).map((keys) => spotsAt(kind, keys, find))))).flat();
-  const deep = await byDepth(all, other, get);
+  const ofBoth = ({ mints }: Spot) => [one, other].every((mint) => mints.some((its) => its.equals(mint)));
+  const all = await gather([...KINDS.flatMap((kind) => orders(kind).map((keys) => spotsAt(kind, keys, find))), spotsSeen(one, seen, get).then((some) => some.filter(ofBoth))]);
+  const deep = (await byDepth(all.spots, other, get)).map(({ spot }) => spot);
   const spots = KINDS.flatMap((kind) => deep.filter((spot) => spot.kind === kind).slice(0, CLOSE));
   known.delete(name);
   if (known.size >= MOST_KNOWN) known.delete(known.keys().next().value!);
-  known.set(name, { until: Date.now() + (spots.length ? STAYS_MS : NONE_MS), spots });
+  known.set(name, { until: Date.now() + (spots.length && all.whole ? STAYS_MS : NONE_MS), spots });
   return spots;
 }
 
 /** As many accounts as one likes, a hundred to a question. */
-async function inParts(keys: PublicKey[], get: Get): Promise<(Raw | null)[]> {
+async function inParts(keys: PublicKey[], get: Get, still?: PublicKey[]): Promise<(Raw | null | undefined)[]> {
   const parts = Array.from({ length: Math.ceil(keys.length / 100) }, (_, i) => keys.slice(i * 100, (i + 1) * 100));
-  return (await Promise.all(parts.map(get))).flat();
+  return (await Promise.all(parts.map((part) => get(part, still)))).flat();
 }
 
 /** So often a pool is asked before its parts are taken as they are. */
@@ -318,19 +361,23 @@ const TURNS = 3;
 
 const rank = (mint: PublicKey) => (mint.equals(WSOL) ? 2 : mint.toBase58() === USDC_MINT ? 1 : 0);
 
-/** Every pool of a pair that somebody can swap in right now, as it stands at this moment. */
-export async function readVenues(one: PublicKey, other: PublicKey, find: Find, get: Get): Promise<Venue[]> {
+/**
+ * Every pool of a pair that somebody can swap in right now, as it stands at this moment. A pool that cannot be read right now
+ * is left out, but if that leaves none, it throws: then it is not known whether there is one.
+ */
+export async function readVenues(one: PublicKey, other: PublicKey, find: Find, get: Get, seen = NOBODY): Promise<Venue[]> {
   // Whoever asks for the pair the other way round gets the same. SOL or dollars stand second: they tell how deep a pool is.
   const [first, second] = [one, other].sort((x, y) => rank(x) - rank(y) || (String(x) < String(y) ? -1 : 1));
-  const spots = await spotsOf(first, second, find, get);
+  const spots = await spotsOf(first, second, find, get, seen);
   if (!spots.length) return [];
   const { mints: [firstMint, secondMint], clock, looks } = await lookAt(spots, [first, second], get);
+  if (firstMint === undefined || secondMint === undefined || clock === undefined) throw unread();
   if (!firstMint || !secondMint || !clock) return [];
   const [slot, epoch, time] = [0, 16, 32].map(book(clock).u64);
-  return looks.flatMap(({ spot: { kind, address, mints, vaults, more }, pool, held, ways }) => {
-    if (!pool || held.some((account) => !account)) return [];
+  const venues = looks.flatMap(({ spot: { kind, address, mints, vaults, more }, pool, beside, ways }) => {
+    if (!pool || beside.some((account) => !account)) return [];
     const parts = ways.map((way) => way.map(({ part, account }) => [part, book(account)])) as Ways<[number, Book]>;
-    const numbers = LAYOUTS[kind].read(book(pool), held.map((account) => book(account!)), { slot, epoch, time }, parts);
+    const numbers = LAYOUTS[kind].read(book(pool), beside.map((account) => book(account!)), { slot, epoch, time }, parts);
     if (!numbers) return [];
     const side = (at: 0 | 1): VenueSide => {
       const mint = mints[at].equals(first) ? firstMint : secondMint;
@@ -339,28 +386,32 @@ export async function readVenues(one: PublicKey, other: PublicKey, find: Find, g
     const steps = ways.map((way) => way.map(({ address }) => address.toBase58())) as Ways<string>;
     return [{ kind, address: address.toBase58(), a: side(0), b: side(1), ...numbers, more: more.map(String), steps }];
   });
+  if (!venues.length && looks.some(({ pool, beside }) => [pool, ...beside].includes(undefined))) throw unread();
+  return venues;
 }
 
 interface Look {
   spot: Spot;
-  pool: Raw | null;
-  held: (Raw | null)[];
+  pool: Raw | null | undefined;
+  beside: (Raw | null | undefined)[];
   ways: Ways<{ part: number; address: PublicKey; account: Raw }>;
 }
 
 /** All that the pools consist of, with the two tokens and the clock, everything as it was at one and the same moment. */
-async function lookAt(spots: Spot[], tokens: PublicKey[], get: Get): Promise<{ mints: (Raw | null)[]; clock: Raw | null; looks: Look[] }> {
+async function lookAt(spots: Spot[], tokens: PublicKey[], get: Get): Promise<{ mints: (Raw | null | undefined)[]; clock: Raw | null | undefined; looks: Look[] }> {
+  const besides = spots.map(({ kind, vaults, more }) => LAYOUTS[kind].beside.flatMap((what) => (what === "vaults" ? vaults : more.slice(0, 1))));
+  const still = [...tokens, ...spots.flatMap(({ more }) => more)];
   for (let turn = 1; ; turn++) {
     // While this one waits for its answer, another one may put other parts in there.
     const known = spots.map(({ parts }) => parts);
-    const needs = spots.map(({ address, vaults, more }, i) => [address, ...vaults, ...more, ...known[i].values()]);
-    const [one, other, clock, ...rest] = await get([...tokens, SYSVAR_CLOCK_PUBKEY, ...needs.flat()]);
+    const needs = spots.map(({ address }, i) => [address, ...besides[i], ...known[i].values()]);
+    const [one, other, clock, ...rest] = await get([...tokens, SYSVAR_CLOCK_PUBKEY, ...needs.flat()], still);
     let missed = false;
     const looks = spots.map((spot, i): Look => {
       const [pool, ...accounts] = rest.splice(0, needs[i].length);
-      const held = accounts.splice(0, 2 + spot.more.length);
+      const beside = accounts.splice(0, besides[i].length);
       const { parts } = LAYOUTS[spot.kind];
-      if (!parts || !pool) return { spot, pool, held, ways: [[], []] };
+      if (!parts || !pool) return { spot, pool, beside, ways: [[], []] };
       const wanted = waysOf(parts, book(pool));
       const all = [...new Set(wanted.flat())];
       if (all.some((part) => !known[i].has(part))) {
@@ -374,7 +425,7 @@ async function lookAt(spots: Spot[], tokens: PublicKey[], get: Get): Promise<{ m
         const end = way.findIndex((part) => !seen.get(part)?.account);
         return (end < 0 ? way : way.slice(0, end)).map((part) => seen.get(part)!);
       });
-      return { spot, pool, held, ways: ways as Look["ways"] };
+      return { spot, pool, beside, ways: ways as Look["ways"] };
     });
     // The first time nobody knows the parts yet, and later the price may have moved on to another one. Then it all starts over.
     if (!missed || turn === TURNS) return { mints: [one, other], clock, looks };
@@ -382,8 +433,9 @@ async function lookAt(spots: Spot[], tokens: PublicKey[], get: Get): Promise<{ m
 }
 
 /** What a coin trades against: the token that stands on the other side of the pool with the most of its coins. */
-export async function tradesAgainst(coin: PublicKey, find: Find, get: Get): Promise<PublicKey | null> {
-  const all = (await Promise.all(KINDS.flatMap((kind) => LAYOUTS[kind].mints.map((at) => spotsAt(kind, [[at, coin]], find))))).flat();
-  const [deepest] = await byDepth(all, coin, get);
-  return deepest ? deepest.mints[deepest.mints[0].equals(coin) ? 1 : 0] : null;
+export async function tradesAgainst(coin: PublicKey, find: Find, get: Get, seen = NOBODY): Promise<PublicKey | null> {
+  const { spots } = await gather([...KINDS.flatMap((kind) => LAYOUTS[kind].mints.map((at) => spotsAt(kind, [[at, coin]], find))), spotsSeen(coin, seen, get)]);
+  const [deepest] = await byDepth(spots, coin, get);
+  if (deepest?.has === null) throw unread();
+  return deepest ? deepest.spot.mints[deepest.spot.mints[0].equals(coin) ? 1 : 0] : null;
 }
