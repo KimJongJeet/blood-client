@@ -2,6 +2,7 @@
 //! counters, and root [`EdgeState`] for `blood-edge`.
 
 use crate::config::EdgeConfig;
+use crate::limit::ClientLimiter;
 use crate::relay::RegionalRelay;
 use anyhow::Context;
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -404,6 +405,7 @@ pub struct EdgeState {
     pub origin_client: reqwest::Client,
     pub relay: Arc<RegionalRelay>,
     pub metrics: Arc<EdgeMetrics>,
+    pub clients: Arc<ClientLimiter>,
 }
 
 impl EdgeState {
@@ -436,6 +438,7 @@ impl EdgeState {
         let (sub_requests_tx, sub_requests_rx) = mpsc::unbounded_channel::<String>();
 
         let state = Arc::new(Self {
+            clients: Arc::new(ClientLimiter::new(&config)),
             config,
             hot: ArcSwapOption::empty(),
             hot_broadcast,

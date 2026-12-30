@@ -36,6 +36,12 @@ pub struct EdgeConfig {
     pub origin_timeout_ms: u64,
     /// Regional write-relay race timeout in milliseconds (`RELAY_TIMEOUT_MS`, default `1800`).
     pub relay_timeout_ms: u64,
+    /// Questions per second for one client (`CLIENT_RPS`, default `50`, `0` counts nobody).
+    pub client_rps: u64,
+    /// Questions one client may ask at once (`CLIENT_BURST`, default `100`).
+    pub client_burst: u64,
+    /// Open WebSockets for one client (`CLIENT_SOCKETS`, default `10`).
+    pub client_sockets: usize,
 }
 
 impl Default for EdgeConfig {
@@ -57,6 +63,9 @@ impl Default for EdgeConfig {
             stale_max_age_ms: 3000,
             origin_timeout_ms: 8000,
             relay_timeout_ms: 1800,
+            client_rps: 50,
+            client_burst: 100,
+            client_sockets: 10,
         }
     }
 }
@@ -129,6 +138,9 @@ impl EdgeConfig {
             stale_max_age_ms: u64_or("STALE_MAX_AGE_MS", defaults.stale_max_age_ms),
             origin_timeout_ms: u64_or("ORIGIN_TIMEOUT_MS", defaults.origin_timeout_ms),
             relay_timeout_ms: u64_or("RELAY_TIMEOUT_MS", defaults.relay_timeout_ms),
+            client_rps: u64_or("CLIENT_RPS", defaults.client_rps),
+            client_burst: u64_or("CLIENT_BURST", defaults.client_burst),
+            client_sockets: usize_or("CLIENT_SOCKETS", defaults.client_sockets),
         }
     }
 }

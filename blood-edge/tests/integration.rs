@@ -1655,3 +1655,56 @@ async fn batch_rpc_resolves_hot_and_mirrored_accounts_locally_with_zero_origin_c
     assert_eq!(hot_only.header("x-blood-origin-ms"), "0.00");
     assert_eq!(origin.state.http_calls(), 1);
 }
+
+#[tokio::test]
+async fn one_client_runs_into_its_limit_and_nobody_else_does() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let origin = spawn_mock_origin().await;
+    let mut config = base_edge_config(&origin, None).await;
+    (config.client_rps, config.client_burst, config.client_sockets) = (1, 6, 1);
+    let edge = spawn_edge(config).await;
+    wait_for_push_ready(&edge, PUSHED_SLOT).await;
+
+    let ask = |ip: &'static str, body: &'static str| {
+        let req = edge.client.post(&edge.base_url).header("x-forwarded-for", ip).header("content-type", "application/json").body(body);
+        async move { req.send().await.expect("answer") }
+    };
+    const ONE: &str = r#"{"jsonrpc":"2.0","id":7,"method":"getSlot"}"#;
+    const THREE: &str = r#"[{"jsonrpc":"2.0","id":1,"method":"getSlot"},{"jsonrpc":"2.0","id":2,"method":"getSlot"},{"jsonrpc":"2.0","id":3,"method":"getSlot"}]"#;
+
+    assert_eq!(ask("203.0.113.1", THREE).await.status(), 200);
+    assert_eq!(ask("203.0.113.1", ONE).await.status(), 200);
+    let refused = ask("198.51.100.7, 203.0.113.1", THREE).await;
+    assert_eq!(refused.status(), 429);
+    assert_eq!(refused.headers()["retry-after"], "1");
+    assert_eq!(refused.headers()["access-control-allow-origin"], "*");
+    assert_eq!(refused.json::<Value>().await.expect("json")["error"]["code"], -32005);
+    assert_eq!(ask("203.0.113.2", THREE).await.status(), 200);
+
+    // A WebSocket has the same bucket, and a client may have only so many of them.
+    let open = || {
+        let mut req = edge.ws_url.as_str().into_client_request().expect("request");
+        req.headers_mut().insert("x-forwarded-for", HeaderValue::from_static("203.0.113.3"));
+        tokio_tungstenite::connect_async(req)
+    };
+    let (mut ws, _) = open().await.expect("first socket");
+    assert!(open().await.is_err(), "one more than it may have");
+    let mut refusals = 0;
+    for _ in 0..12 {
+        ws.send(ClientWsMessage::Text(ONE.into())).await.expect("send");
+        let frame = timeout(Duration::from_secs(5), ws.next()).await.expect("in time").expect("open").expect("frame");
+        let said: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
+        assert_eq!(said["id"], 7);
+        refusals += (said["error"]["code"] == -32005) as usize;
+    }
+    assert!((6..12).contains(&refusals), "{refusals} refusals");
+    drop(ws);
+    timeout(Duration::from_secs(10), async {
+        while open().await.is_err() {
+            sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the place is free again");
+}

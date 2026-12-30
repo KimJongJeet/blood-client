@@ -10,6 +10,7 @@ use blood_edge::build_app;
 use blood_edge::config::EdgeConfig;
 use blood_edge::state::EdgeState;
 use blood_edge::upstream;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -90,7 +91,7 @@ async fn main() -> Result<()> {
 
     let app = build_app(Arc::clone(&state));
 
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .tcp_nodelay(true)
         .with_graceful_shutdown(shutdown_signal())
         .await

@@ -1,6 +1,7 @@
 //! Standalone Rust Push-Edge and Regional Write-Relay library for Blood Client.
 
 pub mod config;
+pub mod limit;
 pub mod relay;
 pub mod rpc;
 pub mod state;
@@ -105,6 +106,7 @@ pub fn build_app(state: Arc<state::EdgeState>) -> Router {
             "/v1/block/:slot",
             get(rpc::handle_v1_block).options(rpc::handle_cors_preflight),
         )
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), limit::limit_clients))
         .layer(middleware::from_fn(attach_cors_headers))
         .with_state(state)
 }

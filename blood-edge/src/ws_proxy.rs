@@ -1,6 +1,7 @@
 //! Multiplexed WebSocket edge proxy with local `bloodStateSubscribe` fan-out,
 //! sub-10µs local unary RPC responses, and lazy upstream origin WebSocket tunneling.
 
+use crate::limit::{questions, too_many, Client, ERR_TOO_MANY, TOO_MANY};
 use crate::rpc::{
     handle_edge_health, id_value_to_raw, resolve_local_hot_result, splice_jsonrpc_error,
     splice_jsonrpc_result,
@@ -9,6 +10,7 @@ use crate::state::{EdgeMetrics, EdgeState};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::{header, HeaderMap};
+use axum::Extension;
 use axum::response::Response;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -16,7 +18,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -65,11 +67,12 @@ fn has_websocket_upgrade_header(headers: &HeaderMap) -> bool {
 pub async fn handle_root_get(
     State(state): State<Arc<EdgeState>>,
     headers: HeaderMap,
+    client: Option<Extension<Client>>,
     ws: Option<WebSocketUpgrade>,
 ) -> Response {
     if let Some(upgrade) = ws {
         if has_websocket_upgrade_header(&headers) {
-            return handle_ws_upgrade(upgrade, State(state)).await;
+            return handle_ws_upgrade(client, State(state), upgrade).await;
         }
     }
     handle_edge_health(State(state)).await
@@ -77,12 +80,35 @@ pub async fn handle_root_get(
 
 /// `GET /ws` and `GET /state/ws` WebSocket upgrade handler.
 pub async fn handle_ws_upgrade(
-    ws: WebSocketUpgrade,
+    client: Option<Extension<Client>>,
     State(state): State<Arc<EdgeState>>,
+    ws: WebSocketUpgrade,
 ) -> Response {
+    let client = client.map(|Extension(client)| client);
+    let place = match client.map(|Client(ip)| state.clients.open(ip)) {
+        Some(None) => return too_many(),
+        place => place.flatten(),
+    };
     ws.max_frame_size(MAX_WS_FRAME_BYTES)
         .max_message_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_ws_socket(socket, state))
+        .on_upgrade(move |socket| async move {
+            let _place = place;
+            handle_ws_socket(socket, state, client).await
+        })
+}
+
+fn may_ask(state: &EdgeState, client: Option<Client>, frame: &[u8]) -> bool {
+    client.map_or(true, |Client(ip)| state.clients.take(ip, questions(frame), Instant::now()))
+}
+
+/// Counts what a client gets, subscriptions too. False if it owes so much that its socket has to go.
+fn may_get(state: &EdgeState, client: Option<Client>, bytes: usize) -> bool {
+    client.map_or(true, |Client(ip)| state.clients.sent(ip, bytes, Instant::now()))
+}
+
+fn refusal(text: &str) -> String {
+    let asked = serde_json::from_str::<Value>(text).unwrap_or_default();
+    String::from_utf8_lossy(&splice_jsonrpc_error(&id_value_to_raw(asked.get("id")), ERR_TOO_MANY, TOO_MANY)).into_owned()
 }
 
 fn build_blood_state_notification(sub_id: u64, state_json: &str) -> String {
@@ -238,7 +264,7 @@ async fn ensure_upstream_connected<'a>(
         .ok_or_else(|| "upstream websocket unavailable".to_string())
 }
 
-async fn handle_ws_socket(mut client_ws: WebSocket, state: Arc<EdgeState>) {
+async fn handle_ws_socket(mut client_ws: WebSocket, state: Arc<EdgeState>, client: Option<Client>) {
     let _active_guard = ActiveWsGuard::new(Arc::clone(&state.metrics));
 
     let mut blood_state_subs: HashSet<u64> = HashSet::new();
@@ -254,6 +280,12 @@ async fn handle_ws_socket(mut client_ws: WebSocket, state: Arc<EdgeState>) {
         tokio::select! {
             maybe_client_msg = client_ws.recv() => {
                 match maybe_client_msg {
+                    Some(Ok(Message::Text(txt))) if !may_ask(&state, client, txt.as_bytes()) => {
+                        if client_ws.send(Message::Text(refusal(&txt))).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Binary(bin))) if !may_ask(&state, client, &bin) => {}
                     Some(Ok(Message::Text(txt))) => {
                         match try_handle_ws_text_locally(
                             &state,
@@ -263,6 +295,7 @@ async fn handle_ws_socket(mut client_ws: WebSocket, state: Arc<EdgeState>) {
                         ) {
                             LocalWsOutcome::Handled(frames) => {
                                 for frame in frames {
+                                    may_get(&state, client, frame.len());
                                     if client_ws.send(Message::Text(frame)).await.is_err() {
                                         return;
                                     }
@@ -346,7 +379,8 @@ async fn handle_ws_socket(mut client_ws: WebSocket, state: Arc<EdgeState>) {
                     Ok(state_json) => {
                         for &sub_id in &blood_state_subs {
                             let frame = build_blood_state_notification(sub_id, &state_json);
-                            if client_ws.send(Message::Text(frame)).await.is_err() {
+                            let paid = may_get(&state, client, frame.len());
+                            if client_ws.send(Message::Text(frame)).await.is_err() || !paid {
                                 return;
                             }
                         }
@@ -363,12 +397,14 @@ async fn handle_ws_socket(mut client_ws: WebSocket, state: Arc<EdgeState>) {
             maybe_up_msg = recv_upstream(&mut upstream_rx), if upstream_rx.is_some() => {
                 match maybe_up_msg {
                     Some(Ok(WsMessage::Text(txt))) => {
-                        if client_ws.send(Message::Text(txt)).await.is_err() {
+                        let paid = may_get(&state, client, txt.len());
+                        if client_ws.send(Message::Text(txt)).await.is_err() || !paid {
                             break;
                         }
                     }
                     Some(Ok(WsMessage::Binary(bin))) => {
-                        if client_ws.send(Message::Binary(bin)).await.is_err() {
+                        let paid = may_get(&state, client, bin.len());
+                        if client_ws.send(Message::Binary(bin)).await.is_err() || !paid {
                             break;
                         }
                     }

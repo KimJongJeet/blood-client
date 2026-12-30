@@ -122,6 +122,9 @@ Write methods (`sendTransaction`, `sendBundle`) never wait serially on a single 
 | `STALE_MAX_AGE_MS` | `3000` | Maximum push snapshot age in milliseconds before transparently falling back to origin |
 | `ORIGIN_TIMEOUT_MS` | `8000` | Upstream HTTP request timeout to Amsterdam origin in milliseconds |
 | `RELAY_TIMEOUT_MS` | `1800` | Per-attempt write-relay timeout to regional Jito / origin in milliseconds |
+| `CLIENT_RPS` | `50` | Questions per second for one client address, in a batch each counts, and every 32 KB of an answer as one more (`0` counts nobody) |
+| `CLIENT_BURST` | `100` | Questions one client may ask at once |
+| `CLIENT_SOCKETS` | `10` | Open WebSockets for one client |
 | `RUST_LOG` | `info` | `tracing-subscriber` log filter (e.g. `info,blood_edge=debug`) |
 
 ---
