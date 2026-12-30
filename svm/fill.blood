@@ -1227,7 +1227,11 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     let trust = sure || l.fill.frozen && !blind
     let known = trust && !outcome_is_unknown(o) && !o.never_ran()
     if sure && !known { l.told_odd(keys, seal, o) }
-    if told && known { l.results.after(l.bank.store, seal, keys, o) }
+    // The fees of a block go to whoever has made it, and we do not follow that yet: such a wallet has more than we know of. So where a transfer finds too
+    // little, nobody is told that it has failed for certain.
+    let short = o.short(t, keys)
+    if short { certain = false }
+    if told && known && !short { l.results.after(l.bank.store, seal, keys, o) }
     if trust && o.unpaid() && (l.fill.frozen || l.bank.store.sure(keys[0])) {
         // Whoever makes a block need not have looked whether there is somebody to pay for each transaction. One without does nothing, and costs nothing.
         l.fill.unpaid += 1
@@ -1281,6 +1285,12 @@ priv fn Live.told_odd(mut l: Live, keys: [Key], seal: [u8; 64], o: Outcome) {
     let has: u64 = if l.bank.store.account(keys[0]) is .Some(a) { a.lamports } else { 0 }
     let why = match o.refusal { .Some(why) => "$why", .None => "it went through" }
     l.fill.notes.push("fill: odd: $why in slot ${l.market.slot}, ${keys[0].text()} pays and has $has, last touched in ${l.bank.store.touched(keys[0])}, ${page_seal(seal)}")
+}
+
+/// Whether it failed because a plain transfer wants more than there is.
+priv fn Outcome.short(o: Outcome, t: Transaction, keys: [Key]) -> bool {
+    let .Some(.Instruction { index, why }) = o.refusal else { return false }
+    why == custom(1) && index < t.orders.len() && t.orders[index].program < keys.len() && keys[t.orders[index].program] == SYSTEM
 }
 
 /// Whether Solana would never have taken such a transaction into a block. Then something that we know of its accounts is wrong.

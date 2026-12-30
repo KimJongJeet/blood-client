@@ -44,6 +44,12 @@ priv fn Fake.sends(mut f: Fake, from: Key, to: Key, lamports: u64, mark: u8, fai
     f.moves(to, lamports, 0)
 }
 
+/// One that fails wherever it runs, because nobody can make out what it wants.
+priv fn Fake.spoils(mut f: Fake, from: Key, to: Key, mark: u8) {
+    f.open.push(spec_t_tx_with_sig(from, [Step { program: SYSTEM, accounts: [(from, true, true), (to, false, true)], data: [2, 0, 0, 0] }], who(99), mark))
+    f.moves(from, 0, 5_000)
+}
+
 /// The same to wallet 5, that only the lookup table names.
 priv fn Fake.sends_by_table(mut f: Fake, from: Key, lamports: u64) {
     f.open.push(bh_v0_alt_transfer(from, TABLE, 0, lamports, who(99)))
@@ -786,7 +792,7 @@ test "whoever asks hears how the transactions of a block ended and what everybod
     // Nobody has asked before the first block ran, so nothing of it is there.
     assert l.results.done.is_empty() && !l.bank.logging && heard_after(mut l, 0) is .None
     f.sends(who(1), who(2), SOL, 2, false)
-    f.sends(who(3), who(4), 90 * SOL, 3, true)
+    f.spoils(who(3), who(4), 3)
     // This one runs a program that we cannot run. Nobody but the chain knows how it ended.
     f.hides(who(2), who(5), 4)
     // And here somebody pays of whom nobody can say what he has now, so nobody knows it of the other one either.
@@ -804,9 +810,9 @@ test "whoever asks hears how the transactions of a block ended and what everybod
     assert one.after[0] == one.before[0] - SOL - 5_000 && one.after[1] == 22 * SOL && one.after[2] == 1 && one.purses.is_empty() && one.calls.is_empty()
     assert one.log.len() == 2 && one.log[0] == "Program 11111111111111111111111111111111 invoke [1]"
     let two: view HeardTx = b.txs[1]
-    assert two.status == 2 && two.why == "{\"InstructionError\":[0,{\"Custom\":1}]}" && two.fee == 5_000
+    assert two.status == 2 && two.why == "{\"InstructionError\":[0,\"InvalidInstructionData\"]}" && two.fee == 5_000
     assert two.after[0] == two.before[0] - 5_000 && two.after[1] == 0 && two.before[1] == 0
-    assert two.log[1].contains("Transfer: insufficient lamports") && two.log[2] == "Program 11111111111111111111111111111111 failed: custom program error: 0x1"
+    assert two.log.len() == 2 && two.log[1] == "Program 11111111111111111111111111111111 failed: invalid instruction data"
 
     // The next one is told right behind it, and then there is no other one.
     f.sends(who(3), who(4), SOL, 7, false)
@@ -928,7 +934,7 @@ test "whoever asks how a transaction ended or what an account has hears whether 
     // Now somebody has.
     l.fill.run_base = l.fill.base + 1
     f.sends(who(1), who(2), SOL, 2, false)
-    f.sends(who(3), who(2), 500 * SOL, 3, true)
+    f.spoils(who(3), who(2), 3)
     // One that names the program of a launchpad may be one for the list of the explorer: this one sends some of a coin, and that one does not.
     f.open.push(spec_t_tx_with_sig(who(1), [coins_on(who(1), 5)], who(99), 4))
     f.moves(who(1), 0, 5_000)
@@ -953,4 +959,20 @@ test "whoever asks how a transaction ended or what an account has hears whether 
     let slot = 103u64
     assert endings(l, [6]) == "[{\"found\":true,\"slot\":$slot,\"ok\":true,\"sure\":false}]}" && endings(l, [5, 7]) == "[null,null]}" && !sure_of(l, who(1))
     assert page_said(mut l, "/market/explorer/tx/${page_seal([8; 64])}").contains("\"ok\":true,\"sure\":false,\"kind\"")
+}
+
+test "where a transfer finds too little nobody is told that it has failed for certain" {
+    let (f, l) = begun()?
+    l.fill.run_base = l.fill.base + 1
+    let _ = heard_after(mut l, 0)
+    // Whoever makes blocks earns their fees, and nobody here follows that. So wallet 3 may have more than we think.
+    f.sends(who(3), who(2), 500 * SOL, 2, true)
+    f.spoils(who(1), who(2), 3)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert l.fill.failed == 2 && endings(l, [2, 3]) == "[null,{\"found\":true,\"slot\":102,\"ok\":false,\"sure\":true}]}"
+    let .Some(b) = heard_after(mut l, 101) else { assert false; return }
+    assert b.slot == 102 && b.txs.len() == 1 && b.txs[0].seal == [3; 64]
+    // It is no reason to be in doubt about anybody.
+    assert l.bank.store.sure(who(3)) && l.bank.store.sure(who(2)) && sure_of(l, who(3))
 }
