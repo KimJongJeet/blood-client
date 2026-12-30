@@ -1533,7 +1533,7 @@ pub async fn compile_source(
     if !opt_ir_raw.contains("@entrypoint(") {
         return Err(ValidationError {
             code: "missing_entrypoint".into(),
-            message: "Program must export `entrypoint(input: u64) -> u64`.".into(),
+            message: "There is no entrypoint in the program. It has to export `entrypoint(input: u64) -> u64`, and `main` has to call it as in the examples: Blood leaves out what `main` never reaches.".into(),
         });
     }
     let ir_stats = measure_ir_stats(&opt_ir_raw);

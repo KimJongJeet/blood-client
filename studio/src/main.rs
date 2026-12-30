@@ -636,6 +636,12 @@ attributes #0 = { "target-cpu"="generic" "frame-pointer"="non-leaf" }
         assert!(c2.cache_hit);
         assert!(c2.elapsed_ms <= 5, "cache hit took {} ms", c2.elapsed_ms);
 
+        // Blood leaves out what `main` never reaches, and whoever exports the entrypoint would not find out why there is none.
+        let unused = "namespace studio\n\n@export(\"entrypoint\")\npub fn entrypoint(input: u64) -> u64 { 0 }\n\npub fn main() {}\n";
+        let none = compile_source(&state.toolchain, &state.cache, &turn, unused).await.expect_err("nothing calls the entrypoint");
+        assert_eq!(none.code, "missing_entrypoint");
+        assert!(none.message.contains("`main` has to call it"), "{}", none.message);
+
         // 2. Exploit flash loan is refused at compile time with linear_not_consumed
         let exp = check_source(&state.toolchain, &state.cache, &turn, flash.exploit_source.unwrap())
             .await
