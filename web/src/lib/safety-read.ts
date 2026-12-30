@@ -1,5 +1,6 @@
 import { base58 } from "./base58.ts";
 import type { ForensicsReport } from "./forensics-read.ts";
+import { LOCKS } from "./locks.ts";
 
 // Pure on-chain safety decoder, LP lock classifier, holder concentration analyzer, and risk scorer.
 // Runs in Node tests and server routes alike without server-only or @solana/web3.js dependencies.
@@ -237,9 +238,9 @@ export function isBurnAddress(address: string): boolean {
   return BURN_ADDRESSES.has(address) || (address.length >= 32 && DEAD_PREFIX.test(address));
 }
 
-/** Returns true if a holder wallet or its owning on-chain program is a recognized LP/token locker. */
+/** Returns true if a holder wallet or its owning on-chain program is a recognized LP/token locker, or one of the bank's own locks. */
 export function isLockAccount(owner: string, ownerProgram?: string | null): boolean {
-  if (owner && (LOCK_PROGRAMS.has(owner) || LOCK_AUTHORITIES.has(owner))) return true;
+  if (owner && (LOCK_PROGRAMS.has(owner) || LOCK_AUTHORITIES.has(owner) || LOCKS?.accounts.includes(owner))) return true;
   if (ownerProgram && LOCK_PROGRAMS.has(ownerProgram)) return true;
   return false;
 }

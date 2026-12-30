@@ -478,6 +478,7 @@ test("computeHolderConcentration excludes pool vaults, curves, burns, lockers, a
       { tokenAccount: base58(filledKey(122)), owner: clmmPoolPda, ownerProgram: RAYDIUM_CLMM_PROGRAM, amount: 150_000n }, // excluded DEX PDA
       { tokenAccount: base58(filledKey(123)), owner: INCINERATOR_ADDRESS, amount: 50_000n }, // excluded burn
       { tokenAccount: base58(filledKey(124)), owner: base58(filledKey(125)), ownerProgram: "strmRqUCoQUgGUan5YhzUZa6KqdzwX5L6FpUxfmKg5m", amount: 50_000n }, // excluded lock
+      { tokenAccount: base58(filledKey(131)), owner: "8uKzq9nHjHtuvGxMTRybhtrx9pqs4nXxpFyLhwDhduuK", ownerProgram: TOKEN_2022_PROGRAM, amount: 300_000n }, // excluded lock of the bank
       // Whale split across two token accounts: 8% + 7% = 15%
       { tokenAccount: base58(filledKey(126)), owner: whale, amount: 80_000n },
       { tokenAccount: base58(filledKey(127)), owner: whale, amount: 70_000n },

@@ -346,6 +346,21 @@ test("who holds a coin that the engine has not followed all the time stands in t
   assert.equal((await holders(pages({ ...unheard, "/state/accounts": state({}) }))).status, 404);
 });
 
+test("the coins that the bank has locked are a lock among the holders, not a whale", async () => {
+  const lock = "8uKzq9nHjHtuvGxMTRybhtrx9pqs4nXxpFyLhwDhduuK";
+  const cut = (owner: PublicKey, amount: bigint) => slip(coin, owner, amount).subarray(32, 72).toString("base64");
+  const list = { context: { slot: X }, value: { accounts: [cut(new PublicKey(lock), 400_000_000n), cut(ME, 300_000_000n)].map((data) => ({ pubkey: mine, account: { data: [data, "base64"], owner: newer.toBase58() } })) } };
+  // The account that holds them is its own owner, so what stands there is a token account like any other.
+  const has = { ...chain, ...me, [lock]: { owner: newer.toBase58(), data: slip(coin, new PublicKey(lock), 400_000_000n) } };
+  const told = (whole: number) => ({ whole, supply: 1_000, wallets: [[lock, 0, 400, 0, 0, 0, 0, 0, 0, 0], [ME.toBase58(), 0, 300, 5, 0, 400, 0, 1, 0, 0]] });
+  for (const whole of [0, 1]) {
+    const home = site({ "/state/accounts": state(has), "/market/rpc/accounts": engine(), "/state/health": filed(true), "rpc getProgramAccountsV2": () => list, [`/market/holders/${BLOOD}`]: () => told(whole) });
+    const { readOurHolders } = await home.load<typeof import("../src/lib/ours-read.ts")>("lib/ours-read.ts");
+    const { body } = await home.get("market/[...path]", { path: ["holders", BLOOD] });
+    assert.deepEqual(readOurHolders(body)?.map(({ address, kind, name, amount }) => [address, kind, name, amount]), [[lock, "lock", "Locked", 400], [ME.toBase58(), "wallet", null, 300]]);
+  }
+});
+
 test("in the browser no answer is one thing, and a coin that nobody knows another one", async () => {
   const { load } = site({});
   let status = 404;

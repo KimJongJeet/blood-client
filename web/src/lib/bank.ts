@@ -1,7 +1,8 @@
 import "server-only";
-import { COIN, HEART, LOCKS } from "./addresses";
+import { COIN, HEART } from "./addresses";
 import type { Bank } from "./bank-types";
 import { bloodGetMultipleAccounts } from "./blood-chain";
+import { LOCKS } from "./locks";
 import { bytesOf, refuse } from "./rpc";
 import { base58 } from "./base58";
 

@@ -1,7 +1,7 @@
 import "server-only";
 import { bloodFullestAccounts, bloodGetAccountInfo, bloodGetMultipleAccounts, decodeMintSupplyBytes } from "./blood-chain";
 import { programLabel } from "./explorer-read";
-import { record } from "./market-read";
+import { list, record } from "./market-read";
 import { readMarket } from "./node";
 import { KINDS } from "./ours-read";
 import { bytesOf } from "./rpc";
@@ -50,12 +50,19 @@ async function fromAccounts(mint: string, price: unknown): Promise<string | null
   return JSON.stringify({ at: Math.floor(Date.now() / 1000), whole: 0, held: 1, knownSlot: slot, supply: coins(facts.amount), price: price ?? null, wallets });
 }
 
+/** The engine's page as it is, but a lock is no wallet there either. */
+function withLocks(text: string, page: Record<string, unknown>): string {
+  const isLock = (row: unknown) => isLockAccount(String(list(row)[0]));
+  const rows = list(page.wallets);
+  return rows.some(isLock) ? JSON.stringify({ ...page, wallets: rows.map((row) => (isLock(row) ? [list(row)[0], KINDS.indexOf("lock"), ...list(row).slice(2)] : row)) }) : text;
+}
+
 /** The largest holders of a coin, asked for at most once in `seconds`: the page of the engine if it knows them all, or one out of
  *  the accounts. Null if nobody knows the coin, undefined if nobody answers. */
 export async function readHolders(mint: string, seconds: number): Promise<string | null | undefined> {
   const text = await readMarket(`/market/holders/${mint}`, seconds);
   const page = record(parseJsonSafe(text));
-  if (page.whole === 1) return text;
+  if (text && page.whole === 1) return withLocks(text, page);
   try {
     return (await fromAccounts(mint, page.price)) ?? text ?? null;
   } catch {
