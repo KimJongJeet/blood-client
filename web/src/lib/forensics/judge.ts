@@ -1,5 +1,6 @@
 import { type Bought, type Books, type Funding, type Trader } from "./books.ts";
 import { whoIs } from "./known.ts";
+import { type Stranger, STRANGE } from "./strangers.ts";
 
 // Which wallets belong together, and how sure that is. Wallets that bought in one transaction, or in one bundle, did it
 // together: that is a proof. Coins that one sent the other, money that ends up in one place, a purse that paid for both: that
@@ -134,12 +135,27 @@ const sure = <T,>(list: readonly T[], of: (one: T) => number | null | undefined)
 /** A purse that may link wallets: a person's, with few children, as far as anybody knows. */
 const isPurse = (one: { hub: boolean; children: number | null }, address: string) => !one.hub && one.children !== null && one.children <= FEW && !whoIs(address);
 
-/** The picture out of the engine's books and the holders' accounts. `exact`: whoever is not among these has nothing. */
-export function judge(books: Books, holdings: readonly Holding[], exact = false): Picture {
+/** Coins that one person gave the other without a sale, and more than a crumb. */
+const gifts = ({ passed, supply }: Books, isPerson: (address: string) => boolean) => passed.filter(({ from, to, coins }) => (coins / supply) * 100 >= CRUMB && isPerson(from) && isPerson(to));
+
+/** With how many others each of them exchanged coins. */
+export function partnersIn(books: Books, isPerson: (address: string) => boolean): Map<string, number> {
+  const partners = new Map<string, Set<string>>();
+  for (const { from, to } of gifts(books, isPerson)) for (const [one, other] of [[from, to], [to, from]]) partners.set(one, (partners.get(one) ?? new Set()).add(other));
+  return new Map([...partners].map(([one, others]) => [one, others.size]));
+}
+
+/** The picture out of the engine's books and the holders' accounts. `exact`: whoever is not among these has nothing. The `strangers` tie nobody:
+ *  what went through the till of a program or the purse of an exchange came from somebody else. */
+export function judge(books: Books, holdings: readonly Holding[], exact = false, strangers: ReadonlyMap<string, Stranger> = new Map()): Picture {
   const { supply } = books;
   const percent = (coins: number) => (coins / supply) * 100;
-  const places = new Map(holdings.filter(({ place }) => place).map((one) => [one.address, one]));
-  const isPerson = (address: string) => !places.has(address) && !whoIs(address) && address !== books.mint;
+  const places = new Map(holdings.flatMap((one) => {
+    const stranger = strangers.get(one.address);
+    const place = one.place ?? (stranger ? STRANGE[stranger] : null);
+    return place ? [[one.address, { ...one, place }] as const] : [];
+  }));
+  const isPerson = (address: string) => !places.has(address) && !strangers.has(address) && !whoIs(address) && address !== books.mint;
   const traders = new Map(books.traders.map((one) => [one.wallet, one]));
   const holds = new Map(holdings.map(({ address, coins }) => [address, coins]));
 
@@ -193,8 +209,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false)
   }
 
   // Coins that went from one to the other without a sale.
-  for (const one of books.passed) {
-    if (!isPerson(one.from) || !isPerson(one.to) || percent(one.coins) < CRUMB) continue;
+  for (const one of gifts(books, isPerson)) {
     members.add(one.from).add(one.to);
     tie({ from: one.from, to: one.to, tie: "coins", coins: percent(one.coins), sol: null, at: one.at, signature: one.signature });
   }
@@ -240,7 +255,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false)
   }
 
   // Everybody on the picture: the largest holders, and whoever is in a group, even if it has sold everything.
-  const seats = holdings.filter(({ coins, place }) => !place && coins > 0).slice(0, MOST).map(({ address }) => address);
+  const seats = holdings.filter(({ coins, address }) => !places.has(address) && coins > 0).slice(0, MOST).map(({ address }) => address);
   const present = new Set([...seats, ...[...members].filter((one) => !knots.has(one))]);
   const rooms = new Map<string, string[]>();
   for (const one of present) {
@@ -370,7 +385,7 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false)
     verdict: verdictOf(groups, bubbles),
     groups,
     bubbles,
-    places: [...places.values()].map(({ address, coins, place }) => ({ address, ...place!, share: percent(coins) })).sort((a, b) => b.share - a.share),
+    places: [...places.values()].map(({ address, coins, place }) => ({ address, ...place, share: percent(coins) })).sort((a, b) => b.share - a.share),
     knots: [...knots.values()].flatMap((knot) => {
       const group = rootOf.get(circles.root(knot.id));
       return group && !seat.has(knot.id) ? [{ ...knot, group }] : [];

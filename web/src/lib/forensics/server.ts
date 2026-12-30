@@ -5,6 +5,7 @@ import { readMarket } from "../node";
 import { readBooks } from "./books";
 import { holdingOf } from "./holdings";
 import { judge, type Picture } from "./judge";
+import { strangersIn } from "./strangers-server";
 import { booksOfToday } from "./today";
 
 // The picture of who belongs together, out of our own engine's books and our own state server's accounts.
@@ -48,15 +49,16 @@ async function draw(mint: string): Promise<Picture | null | undefined> {
   // Who holds a coin can be told even if the engine never saw a trade of it.
   const books = known === null && held?.supply ? booksOfToday(mint, { at: Math.floor(Date.now() / 1000), supply: held.supply, wallets: [] }, [], null, false) : known;
   if (!books) return books;
-  if (!held) return judge(books, books.traders.flatMap(({ wallet, held }) => (held ? [holdingOf({ address: wallet, coins: held, kind: "wallet", name: null })] : [])).sort((a, b) => b.coins - a.coins));
-  const holdings = held.owners.map(holdingOf);
-  const picture = judge(books, holdings, held.exact);
+  const holdings = held?.owners.map(holdingOf) ?? books.traders.flatMap(({ wallet, held }) => (held ? [holdingOf({ address: wallet, coins: held, kind: "wallet", name: null })] : [])).sort((a, b) => b.coins - a.coins);
+  const strangers = await strangersIn(books, holdings);
+  const picture = judge(books, holdings, held?.exact, strangers);
+  if (!held) return picture;
   // Whoever belongs to a group and is not among the largest is asked for by name.
   const missing = picture.bubbles.flatMap(({ address, held }) => (held === null ? [address] : [])).slice(0, ASKED);
   const more = missing.length ? await askHeld(mint, `owners=${missing.join()}`).catch(() => null) : null;
   if (!more) return picture;
   const their = new Map(more.owners.map((one) => [one.address, one.coins]));
-  return judge(books, [...holdings, ...missing.map((address) => ({ address, coins: their.get(address) ?? 0, place: null }))]);
+  return judge(books, [...holdings, ...missing.map((address) => ({ address, coins: their.get(address) ?? 0, place: null }))], false, strangers);
 }
 
 /** Null if nobody knows the coin, undefined if nobody answers. */
