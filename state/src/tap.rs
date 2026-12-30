@@ -2113,7 +2113,7 @@ mod tests {
         // 1: alice -> bob 1_000_000 lamports (fast-path!)
         // 2: bob -> alice 500_000 lamports (chained fast-path on same block!)
         // 3: charlie invokes exotic DEX program (marks charlie stale & queues hydration)
-        let tx_vote = build_simple_legacy_tx(0xA0, [0xF1; 32], [0xF2; 32], VOTE_PROGRAM_ID, &[0, 0, 0, 0]);
+        let tx_vote = build_simple_legacy_tx(0xA0, [0xF1; 32], [0xF2; 32], VOTE_PROGRAM_ID, &[14, 0, 0, 0]);
         let tx_ab = build_simple_legacy_tx(0xA1, alice, bob, SYSTEM_PROGRAM_ID, &xfer1);
         let tx_ba = build_simple_legacy_tx(0xA2, bob, alice, SYSTEM_PROGRAM_ID, &xfer2);
         let tx_dex = build_simple_legacy_tx(0xA3, charlie, [0x04; 32], dex_prog, &[42, 43]);
@@ -2298,7 +2298,7 @@ mod tests {
             [0xF1; 32],
             [0xF2; 32],
             VOTE_PROGRAM_ID,
-            &[0, 0, 0, 0],
+            &[14, 0, 0, 0],
         );
         let tx_ab = build_simple_legacy_tx(0xA1, alice, bob, SYSTEM_PROGRAM_ID, &xfer);
         let tx_dex = build_simple_legacy_tx(0xA2, charlie, dex_pool, dex_prog, &[7, 8, 9]);

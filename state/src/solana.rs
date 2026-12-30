@@ -132,15 +132,25 @@ pub struct ParsedTx {
 }
 
 impl ParsedTx {
-    /// Returns `true` when every invoked program is the Solana Vote program (plus optional ComputeBudget).
+    /// Whether this is the vote of a validator and nothing else. What the vote program does besides, a withdrawal
+    /// for one, is a transaction like any other.
     pub fn is_vote_only(&self) -> bool {
-        !self.programs.is_empty()
-            && self.programs.iter().any(|p| *p == VOTE_PROGRAM_ID)
-            && self
-                .programs
-                .iter()
-                .all(|p| *p == VOTE_PROGRAM_ID || *p == COMPUTE_BUDGET_PROGRAM_ID)
+        let mut votes = 0;
+        for instruction in &self.instructions {
+            match self.all_keys.get(usize::from(instruction.program_id_index)) {
+                Some(program) if *program == VOTE_PROGRAM_ID && is_vote(&instruction.data) => votes += 1,
+                Some(program) if *program == COMPUTE_BUDGET_PROGRAM_ID => {}
+                _ => return false,
+            }
+        }
+        votes > 0
     }
+}
+
+/// Vote, UpdateVoteState, CompactUpdateVoteState and TowerSync, and what each is called on another fork.
+fn is_vote(instruction: &[u8]) -> bool {
+    let number = instruction.first_chunk().map(|number| u32::from_le_bytes(*number));
+    matches!(number, Some(2 | 6 | 8 | 9 | 12..=15))
 }
 
 #[derive(Debug, Clone)]
@@ -1950,16 +1960,18 @@ mod tests {
         let parsed_exotic = parse_transaction(&raw_exotic, &db).unwrap();
         assert!(try_compute_fast_path(&parsed_exotic, &db, 2).needs_stale_mark);
 
-        // Vote-only transaction detection.
-        let raw_vote = build_legacy_tx(
-            &[[3u8; 64]],
-            0,
-            1,
-            &[alice, bob, VOTE_PROGRAM_ID],
-            &[(2, &[1, 0], &[0, 0, 0, 0])],
-        );
-        let parsed_vote = parse_transaction(&raw_vote, &db).unwrap();
-        assert!(parsed_vote.is_vote_only());
+        // A TowerSync is a vote. A withdrawal from a vote account is none.
+        for (number, is_vote) in [(14, true), (3, false)] {
+            let raw_vote = build_legacy_tx(
+                &[[3u8; 64]],
+                0,
+                1,
+                &[alice, bob, VOTE_PROGRAM_ID],
+                &[(2, &[1, 0], &[number, 0, 0, 0])],
+            );
+            let parsed_vote = parse_transaction(&raw_vote, &db).unwrap();
+            assert_eq!(parsed_vote.is_vote_only(), is_vote);
+        }
     }
 
     #[test]
