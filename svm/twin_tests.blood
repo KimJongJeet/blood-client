@@ -461,3 +461,70 @@ test "whoever comes too late goes on with the accounts that he had" {
     let .Some(again) = second.hand_over() else { assert false; return }
     assert again.base == 100 && again.at == 102 && again.store.balance(who(2)) == f.has(102, who(2))
 }
+
+test "how many there are of the first coins is asked before the first block runs" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
+    let l = fake_live()?
+    l.market.now = 1_800_000_000
+    l.market.births(l.bank.store, [birth(who(40), who(41))])
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.fill.phase == .Run && holds(f.asked, curve_of(who(40))) && holds(f.asked, who(40))
+}
+
+test "whoever asks hears how the transactions of a block ended and what everybody had before and afterwards" {
+    let (f, l) = begun()?
+    // Nobody has asked before the first block ran, so nothing of it is there.
+    assert l.results.done.is_empty() && !l.bank.logging && heard_after(mut l, 0) is .None
+    f.sends(who(1), who(2), SOL, 2, false)
+    f.sends(who(3), who(4), 90 * SOL, 3, true)
+    // This one runs a program that we cannot run. Nobody but the chain knows how it ended.
+    f.hides(who(2), who(5), 4)
+    // And here somebody pays of whom nobody can say what he has now, so nobody knows it of the other one either.
+    f.sends(who(2), who(1), SOL, 5, false)
+    f.sends(who(3), who(6), SOL, 6, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    let .Some(b) = heard_after(mut l, 0) else { assert false; return }
+    assert b.slot == 102 && b.parent == 101 && b.hash == (Key { bytes: [102; 32] }) && b.made_ms == 1_800_000_020_400 && b.checked == 0 && b.wrong_from == 0
+    assert b.txs.len() == 3 && b.txs[0].seal == [2; 64] && b.txs[1].seal == [3; 64] && b.txs[2].seal == [6; 64]
+    let one: view HeardTx = b.txs[0]
+    assert one.status == 1 && one.flags == 3 && one.why == "" && one.units == 150 && one.fee == 5_000
+    // Its three accounts are the two wallets and the program, which has a single lamport.
+    assert one.before.len() == 3 && one.before[0] == f.has(101, who(1)) && one.before[1] == 21 * SOL && one.before[2] == 1
+    assert one.after[0] == one.before[0] - SOL - 5_000 && one.after[1] == 22 * SOL && one.after[2] == 1 && one.purses.is_empty() && one.calls.is_empty()
+    assert one.log.len() == 2 && one.log[0] == "Program 11111111111111111111111111111111 invoke [1]"
+    let two: view HeardTx = b.txs[1]
+    assert two.status == 2 && two.why == "{\"InstructionError\":[0,{\"Custom\":1}]}" && two.fee == 5_000
+    assert two.after[0] == two.before[0] - 5_000 && two.after[1] == 0 && two.before[1] == 0
+    assert two.log[1].contains("Transfer: insufficient lamports") && two.log[2] == "Program 11111111111111111111111111111111 failed: custom program error: 0x1"
+
+    // The next one is told right behind it, and then there is no other one.
+    f.sends(who(3), who(4), SOL, 7, false)
+    // What this one has may be a little otherwise on the chain. His transaction runs, but nobody is told a sum.
+    let six = l.bank.store.place(who(6))
+    l.bank.store.kept[six].vague = true
+    f.sends(who(6), who(7), SOL / 2, 9, false)
+    l.receive(f.shut())
+    f.serves(mut l, false)
+    assert l.bank.store.balance(who(7)) == SOL / 2
+    let .Some(next) = heard_after(mut l, 102) else { assert false; return }
+    assert next.slot == 103 && next.txs.len() == 1 && next.txs[0].before[1] == 0 && next.txs[0].after[1] == SOL && heard_after(mut l, 103) is .None
+
+    // Once a second run came to the same, everybody hears how far. When one does not, they hear from where on.
+    l.results.judge(90, 102, 10_000, 4)
+    assert (heard_after(mut l, 102) ?? move next).checked == 90
+    l.results.judge(100, 103, 9_000, 400)
+    let .Some(bad) = heard_after(mut l, 102) else { assert false; return }
+    assert bad.checked == 90 && bad.wrong_from == 91
+
+    // Nobody has asked for long: nothing is written down any more.
+    l.market.now += RESULTS_ASKED
+    f.sends(who(3), who(4), SOL, 8, false)
+    let late = f.shut()
+    late.put_u64_le(17, l.market.now * 1_000)
+    l.receive(late)
+    f.serves(mut l, false)
+    assert l.fill.at == 104 && l.results.done.len() == 2 && !l.bank.logging
+}

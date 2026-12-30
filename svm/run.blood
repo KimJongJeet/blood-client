@@ -98,6 +98,8 @@ pub struct Run {
     log_most: u64
     logged: u64
     full: bool
+    /// Where each of its messages ends. A program may log a text of several lines.
+    ends: Vec<u32> = []
     /// Optional opt-in time-travel trace collector (`svm trace`). `None` on all hot replay paths.
     tracer: Option<TraceRecorder> = .None
 }
@@ -120,6 +122,7 @@ pub fn Run.say(mut r: Run, line: [u8]) {
         r.full = true
         r.log.push_str("Log truncated")
     }
+    r.ends.push(r.log.len().to_u32())
 }
 
 /// A line that says something of an address: `before`, the address, `after`.

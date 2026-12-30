@@ -21,8 +21,13 @@ pub struct Outcome {
     doubt: bool
     /// Verified trading terminal attribution and anti-masking verdict computed from execution trace and balance deltas.
     origin: TradeOrigin
-    /// Its log, a line for each message, if the bank keeps logs.
+    /// Its log, a line for each message, if the bank keeps logs. A message may have several lines, so `ends` says where each of them is over.
     log: Vec<u8>
+    ends: Vec<u32> = []
+    /// Whom its programs have called and what they returned, if the bank keeps logs, the way `results.blood` writes it.
+    traced: Vec<u8> = []
+    /// What it has cost.
+    fee: u64 = 0
 }
 
 /// A token account before and after a transaction. One that was not there or is not there any more has nothing.
@@ -1054,17 +1059,14 @@ priv fn is_invoked_program(t: Transaction, index: u64) -> bool {
     false
 }
 
-fn split_sim_logs(raw: [u8]) -> Vec<str> {
-    let out: Vec<str> = []
-    if raw.len() == 0 { return out }
+/// The messages of a log. `ends` says where each of them is over.
+fn split_sim_logs(raw: [u8], ends: [u32]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(ends.len())
     let start: u64 = 0
-    for i in 0..raw.len() {
-        if raw[i] == 10 {
-            out.push(std.text.from_utf8_lossy(raw[start..i]))
-            start = i + 1
-        }
+    for end in ends {
+        out.push(std.text.from_utf8_lossy(raw[start..end.to_u64()]))
+        start = end.to_u64() + 1
     }
-    out.push(std.text.from_utf8_lossy(raw[start..raw.len()]))
     out
 }
 
@@ -1255,7 +1257,7 @@ priv fn Bank.sim_execute(mut b: Bank, raw: [u8], move prep: SimPrepared, want_in
     for i in 0..t.keys.len() { if was_unknown[i] { push_unique_key(mut unknown, t.keys[i]) } }
     let stand = if done { r.stand_after(b.store, after) } else { [] }
     let units = if ran { terms.units - r.left } else { 0 }
-    let logs = split_sim_logs(r.log)
+    let logs = split_sim_logs(r.log, r.ends)
     let inner = if want_inner { collect_sim_inner(r) } else { [] }
     let return_data: Option<(Key, Vec<u8>)> = if r.answer.len() > 0 { .Some((r.answerer, std.mem.take(mut r.answer))) } else { .None }
     let sure = missing.is_empty() && stale.is_empty() && !r.doubt
@@ -1554,6 +1556,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
         let holdings = if done { r.holdings() } else { [] }
         let origin = if done && (r.events.len() > 0 || holdings.len() > 0) { classify_run(r, t, holdings) } else { ORIGIN_EMPTY }
         let units = if ran { g.units - r.left } else { 0 }
+        let traced = if b.logging { r.traced() } else { [] }
         let guessed = g.purses.len() > 0 || g.sums.len() > 0 || g.prices.len() > 0 || g.units != terms.units
         let doubt = if done { guessed } else { r.doubt }
         r.settle(mut b.store, true, doubt)
@@ -1563,7 +1566,7 @@ priv fn Bank.try_opened(mut b: Bank, raw: [u8], move t: Transaction, writable: [
         b.sync_tracker_lthash()
         return Outcome {
             refusal, units, events: if done { move r.events } else { [] }, holdings: move holdings,
-            doubt, origin, log: move r.log,
+            doubt, origin, log: move r.log, ends: move r.ends, traced: move traced, fee,
         }
     }
     unrun(.Unknown, true)

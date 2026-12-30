@@ -1,0 +1,219 @@
+/// What the state's server hears of every block that has run here: how its transactions ended, what they logged, whom they called, and what their
+/// accounts had before and afterwards. It asks for `/market/results/<slot>` and gets the first block behind that slot, as bytes. Nobody writes any of
+/// it down unless somebody asks.
+///
+/// Everything is little endian. In front of the block stand two slots (`u64`): up to the first one, a second run from a snapshot of the chain has come
+/// to the same accounts as we have; from the second one on, it has not (0: all is well). The block begins with `BRES`, the version (`u8`), its slot and
+/// its parent (`u64`), its hash (32 bytes), its time in milliseconds (`u64`) and the number of transactions (`u32`). Of a transaction we only tell if
+/// everything that it names was certain before it ran:
+///
+/// - its signature (64 bytes), how it ended (`u8`: 1 well, 2 not) and what is written down of it (`u8`: 1 its log, 2 whom it called);
+/// - why it failed, the way Solana writes it (`u16` and so many bytes), its units and its fee (`u64`);
+/// - its accounts (`u8`) and what each of them had (`u64`, all ones if we do not know); how many have another sum now (`u8`), which ones (`u8`) and
+///   what those have (`u64`);
+/// - the token accounts among them (`u8`): which one (`u8`), whether it was one before (1), whether it is one now (2) and whether it belongs to
+///   Token-2022 (4), the digits of its coin (`u8`, 255 if we do not know), the coin and the owner (32 bytes each), how much was in it and how much is
+///   (`u64`). One that has changed its owner is there twice;
+/// - the instructions that its programs called (`u16`): on behalf of which of its own (`u8`), how deep (`u8`), the program (`u8`), the accounts (`u8` and
+///   so many) and the data (`u16` and so many bytes); then what was returned at the end (`u16`, and if it is not 0 the program and so many bytes);
+/// - its log: the messages (`u16`), each with its length (`u16`).
+namespace svm
+
+/// Where they stand.
+pub const RESULTS_PATH: [u8; 16] = b"/market/results/"
+priv const RESULTS_MARK: [u8; 5] = [0x42, 0x52, 0x45, 0x53, 1]
+/// Where the hash of the block stands, and where the number of its transactions.
+priv const RESULTS_HASH_AT: u64 = 21
+priv const RESULTS_COUNT_AT: u64 = 61
+/// So many bytes are kept for whoever comes late. That is more than a minute.
+priv const RESULTS_KEPT: u64 = 512_000_000
+/// So long after the last question blocks are still written down, in seconds.
+priv const RESULTS_ASKED: u64 = 600
+/// So many slots after a second run that came to something else everybody still hears of it.
+priv const RESULTS_WARNED: u64 = 1_500
+/// What stands for a sum that we do not know.
+priv const NO_SUM: u64 = 0xffff_ffff_ffff_ffff
+
+/// An account before a transaction, and what is in it if it is a token account: the coin, the owner and how much.
+@derive(Copy)
+priv struct Stood { lamports: u64, purse: Option<(Key, Key, u64)>, newer: bool }
+
+priv struct Ran { slot: u64, told: Vec<u8> }
+
+pub struct Results {
+    /// When somebody has asked for the last time, in seconds of the chain. 0: nobody has.
+    asked: u64 = 0
+    /// The block that runs, and how many of its transactions are in it already.
+    slot: u64 = 0
+    count: u32 = 0
+    out: Vec<u8> = []
+    stood: Vec<Stood> = []
+    done: Vec<Ran> = []
+    kept: u64 = 0
+    checked: u64 = 0
+    wrong_from: u64 = 0
+    wrong_at: u64 = 0
+}
+
+/// Whether blocks are written down.
+fn Results.on(r: Results, now: u64) -> bool { r.asked > 0 && now < r.asked + RESULTS_ASKED }
+
+/// Whether the block that runs is.
+fn Results.open(r: Results) -> bool { r.out.len() > 0 }
+
+/// The next block begins.
+fn Live.begin_results(mut l: Live, slot: u64, parent: u64, made_ms: u64) {
+    let on = l.results.on(l.market.now)
+    l.bank.logging = on
+    l.results.out = []
+    if !on { return }
+    l.results.slot = slot
+    l.results.count = 0
+    l.results.out.push_bytes(RESULTS_MARK)
+    l.results.out.push_u64_le(slot)
+    l.results.out.push_u64_le(parent)
+    l.results.out.push_bytes(SYSTEM.bytes)
+    l.results.out.push_u64_le(made_ms)
+    l.results.out.push_u32_le(0)
+}
+
+/// How an account stands. Somebody who is closed has nothing, and one that we have never heard of has a sum that we do not know.
+priv fn stands(store: Store, one: Key) -> Stood {
+    let place = store.place(one)
+    if place == NO_PLACE { return Stood { lamports: NO_SUM, purse: .None, newer: false } }
+    let a: view Account = store.kept[place].account
+    Stood { lamports: a.lamports, purse: if a.lamports == 0 { .None } else { read_holding(a.owner, a.data) }, newer: a.owner == TOKEN_2022 }
+}
+
+/// The digits of a coin, as its mint says.
+priv fn coin_digits(store: Store, mint: Key) -> u8 {
+    if mint == WRAPPED { return 9 }
+    let place = store.place(mint)
+    if place == NO_PLACE || !store.kept[place].account.is_coin() { return 255 }
+    store.kept[place].account.data[44]
+}
+
+/// A transaction is about to run, and everything that it names is certain.
+fn Results.before(mut r: Results, store: Store, keys: [Key]) {
+    r.stood.clear()
+    for one in keys { r.stood.push(stands(store, one)) }
+}
+
+/// It has run.
+fn Results.after(mut r: Results, store: Store, seal: [u8; 64], keys: [Key], o: Outcome) {
+    if keys.len() > 255 || r.stood.len() != keys.len() { return }
+    r.count += 1
+    let why = std.bytes.Bytes.with_capacity(64)
+    if o.refusal is .Some(one) { rpc_push_refusal(mut why, one) }
+    r.out.push_bytes(seal)
+    r.out.push(if o.refusal is .Some { 2 } else { 1 })
+    r.out.push(if o.traced.len() > 0 { 3 } else { 0 })
+    r.out.push_u16_le(why.len().to_u16())
+    r.out.push_bytes(why)
+    r.out.push_u64_le(o.units)
+    r.out.push_u64_le(o.fee)
+    r.out.push(keys.len().to_u8())
+    for one in r.stood { r.out.push_u64_le(one.lamports) }
+    let left: Vec<Stood> = Vec.with_capacity(keys.len())
+    let at = r.out.len()
+    r.out.push(0)
+    for i in 0..keys.len() {
+        let now = stands(store, keys[i])
+        if now.lamports == NO_SUM && r.stood[i].lamports != NO_SUM { now.lamports = 0 }
+        if now.lamports != r.stood[i].lamports {
+            r.out[at] += 1
+            r.out.push(i.to_u8())
+            r.out.push_u64_le(now.lamports)
+        }
+        left.push(now)
+    }
+    let at = r.out.len()
+    r.out.push(0)
+    for i in 0..keys.len() {
+        let (had, has) = (r.stood[i], left[i])
+        if had.purse is .Some(a) {
+            if has.purse is .Some(b) {
+                if a.0 == b.0 && a.1 == b.1 { r.purse(store, at, i, 3, has.newer, a, b.2); continue }
+            }
+            r.purse(store, at, i, 1, had.newer, a, 0)
+        }
+        if has.purse is .Some(b) { r.purse(store, at, i, 2, has.newer, (b.0, b.1, 0), b.2) }
+    }
+    if o.traced.len() > 0 { r.out.push_bytes(o.traced) } else { r.out.push_u32_le(0) }
+    r.out.push_u16_le(o.ends.len().to_u16())
+    let from: u64 = 0
+    for end in o.ends {
+        r.out.push_u16_le((end.to_u64() - from).to_u16())
+        r.out.push_bytes(o.log[from..end.to_u64()])
+        from = end.to_u64() + 1
+    }
+}
+
+/// One of its token accounts. How many there are stands at `at`.
+priv fn Results.purse(mut r: Results, store: Store, at: u64, i: u64, times: u8, newer: bool, had: (Key, Key, u64), has: u64) {
+    r.out[at] += 1
+    r.out.push(i.to_u8())
+    r.out.push(if newer { times | 4 } else { times })
+    r.out.push(coin_digits(store, had.0))
+    r.out.push_bytes(had.0.bytes)
+    r.out.push_bytes(had.1.bytes)
+    r.out.push_u64_le(had.2)
+    r.out.push_u64_le(has)
+}
+
+/// Whom the programs of a transaction have called, and what the last one of them has returned.
+fn Run.traced(r: Run) -> Vec<u8> {
+    let out: Vec<u8> = [0, 0]
+    let (count, tops) = (0u16, 0u64)
+    for one in r.trace {
+        if one.height == 0 { tops += 1; continue }
+        if tops == 0 || tops > 256 || one.roles.len() > 255 || one.data.len() > 65_535 { continue }
+        count += 1
+        out.push((tops - 1).to_u8())
+        out.push((one.height + 1).to_u8())
+        out.push(one.program.to_u8())
+        out.push(one.roles.len().to_u8())
+        for role in one.roles { out.push(role.index.to_u8()) }
+        out.push_u16_le(one.data.len().to_u16())
+        out.push_bytes(one.data)
+    }
+    out.put_u16_le(0, count)
+    out.push_u16_le(r.answer.len().to_u16())
+    if r.answer.len() > 0 { out.push_bytes(r.answerer.bytes); out.push_bytes(r.answer) }
+    out
+}
+
+/// The block has run, and this is its hash.
+fn Results.end(mut r: Results, hash: Key) {
+    if !r.open() { return }
+    for i in 0..32 { r.out[RESULTS_HASH_AT + i] = hash.bytes[i] }
+    r.out.put_u32_le(RESULTS_COUNT_AT, r.count)
+    r.kept += r.out.len()
+    r.done.push(Ran { slot: r.slot, told: std.mem.take(mut r.out) })
+    while r.kept > RESULTS_KEPT && r.done.len() > 1 {
+        let .Some(old) = taken(mut r.done, 0) else { return }
+        r.kept -= old.told.len()
+    }
+}
+
+/// A second run has begun with a snapshot of block `from`, and has gone through the same blocks up to `at`. A few accounts are always otherwise, as
+/// nobody tells us what the makers of blocks earn.
+fn Results.judge(mut r: Results, from: u64, at: u64, right: u64, wrong: u64) {
+    if wrong * 200 <= right + wrong { r.checked = from; return }
+    r.wrong_from = r.checked + 1
+    r.wrong_at = at
+}
+
+/// The first block behind the slot that somebody names, or nothing if there is none yet.
+fn Results.page(r: Results, slot: [u8]) -> Option<Vec<u8>> {
+    let after = exp_parse_u64(slot)?
+    for one in r.done {
+        if one.slot <= after { continue }
+        let out: Vec<u8> = Vec.with_capacity(16 + one.told.len())
+        out.push_u64_le(r.checked)
+        out.push_u64_le(if r.slot < r.wrong_at + RESULTS_WARNED { r.wrong_from } else { 0 })
+        out.push_bytes(one.told)
+        return .Some(out)
+    }
+    .None
+}

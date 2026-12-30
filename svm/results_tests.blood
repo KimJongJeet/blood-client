@@ -1,0 +1,151 @@
+namespace svm
+
+// What the state's server hears of a block that has run, read the way that it does.
+
+priv struct HeardPurse { index: u8, flags: u8, digits: u8, mint: Key, owner: Key, before: u64, after: u64 }
+priv struct HeardCall { under: u8, height: u8, program: u8, accounts: Vec<u8>, data: Vec<u8> }
+priv struct HeardTx {
+    seal: [u8; 64]
+    status: u8
+    flags: u8
+    why: str
+    units: u64
+    fee: u64
+    before: Vec<u64>
+    after: Vec<u64>
+    purses: Vec<HeardPurse>
+    calls: Vec<HeardCall>
+    returned: Vec<u8>
+    log: Vec<str>
+}
+priv struct HeardBlock { checked: u64, wrong_from: u64, slot: u64, parent: u64, hash: Key, made_ms: u64, txs: Vec<HeardTx> }
+
+priv fn read_heard(page: [u8]) -> Option<HeardBlock> {
+    let r = std.bytes.Reader.new(page)
+    let (checked, wrong_from) = (r.u64_le()?, r.u64_le()?)
+    if !std.bytes.eq(r.take(5)?, b"BRES\x01") { return .None }
+    let (slot, parent, hash, made_ms) = (r.u64_le()?, r.u64_le()?, key_at(r.take(32)?, 0), r.u64_le()?)
+    let txs: Vec<HeardTx> = []
+    for _ in 0..r.u32_le()? {
+        let one = HeardTx { seal: [0; 64], status: 0, flags: 0, why: "", units: 0, fee: 0, before: [], after: [], purses: [], calls: [], returned: [], log: [] }
+        let seal = r.take(64)?
+        for i in 0..64 { one.seal[i] = seal[i] }
+        one.status = r.u8()?
+        one.flags = r.u8()?
+        let size = r.u16_le()?.to_u64()
+        one.why = std.text.from_utf8_lossy(r.take(size)?)
+        one.units = r.u64_le()?
+        one.fee = r.u64_le()?
+        for _ in 0..r.u8()? { one.before.push(r.u64_le()?) }
+        one.after = one.before.clone()
+        for _ in 0..r.u8()? { let i = r.u8()?; one.after[i.to_u64()] = r.u64_le()? }
+        for _ in 0..r.u8()? {
+            let (index, flags, digits) = (r.u8()?, r.u8()?, r.u8()?)
+            let (mint, owner) = (key_at(r.take(32)?, 0), key_at(r.take(32)?, 0))
+            one.purses.push(HeardPurse { index, flags, digits, mint, owner, before: r.u64_le()?, after: r.u64_le()? })
+        }
+        for _ in 0..r.u16_le()? {
+            let (under, height, program, count) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?.to_u64())
+            let accounts = r.take(count)?.to_vec()
+            let size = r.u16_le()?.to_u64()
+            one.calls.push(HeardCall { under, height, program, accounts: move accounts, data: r.take(size)?.to_vec() })
+        }
+        let size = r.u16_le()?.to_u64()
+        if size > 0 { one.returned = r.take(32 + size)?.to_vec() }
+        for _ in 0..r.u16_le()? { let size = r.u16_le()?.to_u64(); one.log.push(std.text.from_utf8_lossy(r.take(size)?)) }
+        txs.push(move one)
+    }
+    if r.remaining() > 0 { return .None }
+    .Some(HeardBlock { checked, wrong_from, slot, parent, hash, made_ms, txs: move txs })
+}
+
+/// What somebody gets who asks for the first block behind that slot.
+priv fn heard_after(mut l: Live, slot: u64) -> Option<HeardBlock> {
+    let frame: Vec<u8> = [2]
+    frame.push_u64_le(7)
+    frame.push_str("/market/results/$slot")
+    let back = l.take(frame)?
+    if back.byte(12) == 0 { return .None }
+    read_heard(back.view_of()[13..])
+}
+
+test "token accounts, whom a program has called and what was logged are told as a simulation tells them" {
+    let l = calm_live()
+    l.bank = small_bank()
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        l.bank.store.put(PURSES, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[2].clone(), executable: true })
+        l.bank.store.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    }
+    let mint = Vec.zeroed_u8(82)
+    mint[44] = 9
+    mint[45] = 1
+    l.bank.store.put(WRAPPED, Account { owner: TOKEN, lamports: SOL, data: move mint, executable: false })
+    l.bank.store.put(who(1), Account { owner: SYSTEM, lamports: 10 * SOL, data: [], executable: false })
+    let (purse, steps) = wrapping(who(1), 2 * SOL)
+    let closing = [Step { program: TOKEN, accounts: [(purse, false, true), (who(1), true, true), (who(1), true, false)], data: [9] }]
+    l.bank.store.put(purse, Account { owner: SYSTEM, lamports: 0, data: [], executable: false })
+    l.results.asked = l.market.now
+    l.begin_results(1_001, 1_000, 1_800_000_000_400)
+    assert l.bank.logging
+    let raws: Vec<Vec<u8>> = [draft(who(1), steps, who(99)), draft(who(1), closing, who(99))]
+    let sims: Vec<SimOutcome> = []
+    for raw in raws {
+        let .Some(t) = read_transaction(raw) else { assert false; return }
+        sims.push(l.bank.simulate(raw, true))
+        l.results.before(l.bank.store, t.keys)
+        let o = l.bank.run(raw)
+        assert o.refusal is .None
+        l.results.after(l.bank.store, [9; 64], t.keys, o)
+        for i in 0..sims[sims.len() - 1].inner.len() {
+            let theirs: view SimInner = sims[sims.len() - 1].inner[i]
+            assert t.keys.len() > 3 && holds(t.keys, theirs.program)
+        }
+    }
+    l.results.end(who(77))
+    let .Some(b) = heard_after(mut l, 1_000) else { assert false; return }
+    assert b.txs.len() == 2 && b.hash == who(77)
+    for i in 0..2 {
+        assert b.txs[i].units == sims[i].units && b.txs[i].log == sims[i].logs && b.txs[i].calls.len() == sims[i].inner.len()
+        let .Some(t) = read_transaction(raws[i]) else { assert false; return }
+        for k in 0..b.txs[i].calls.len() {
+            let (ours, theirs): (view HeardCall, view SimInner) = (b.txs[i].calls[k], sims[i].inner[k])
+            assert ours.under.to_u32() == theirs.parent_ix && ours.height.to_u64() == theirs.height && t.keys[ours.program.to_u64()] == theirs.program
+            assert ours.data == theirs.data && ours.accounts.len() == theirs.accounts.len()
+            for j in 0..ours.accounts.len() { assert t.keys[ours.accounts[j].to_u64()] == theirs.accounts[j] }
+        }
+    }
+    assert b.txs[0].calls.len() > 0
+    // A purse is made and gets two SOL. Then it is closed.
+    let made: view HeardPurse = b.txs[0].purses[0]
+    assert b.txs[0].purses.len() == 1 && made.flags == 2 && made.digits == 9 && made.mint == WRAPPED && made.owner == who(1) && made.before == 0 && made.after == 2 * SOL
+    let shut: view HeardPurse = b.txs[1].purses[0]
+    assert b.txs[1].purses.len() == 1 && shut.flags == 1 && shut.mint == WRAPPED && shut.owner == who(1) && shut.before == 2 * SOL && shut.after == 0
+    // Nothing is lost but the fees.
+    for one in b.txs {
+        let (had, has) = (0u64, 0u64)
+        for i in 0..one.before.len() { if one.before[i] != NO_SUM { had += one.before[i]; has += one.after[i] } }
+        assert had - has == one.fee && one.fee == 5_000
+    }
+}
+
+test "a message of several lines is one message" {
+    let r = ext_test_run()
+    r.logging = true
+    r.log_most = 1_000
+    r.say(b"Program log: one\ntwo")
+    r.say(b"")
+    r.say(b"three")
+    let all = split_sim_logs(r.log, r.ends)
+    assert all.len() == 3 && all[0] == "Program log: one\ntwo" && all[1] == "" && all[2] == "three"
+    // What does not fit is left out, and whatever is shorter may still find room.
+    r.log_most = r.logged + 5
+    r.say(b"longer than that")
+    r.say(b"also longer")
+    r.say(b"four")
+    let all = split_sim_logs(r.log, r.ends)
+    assert all.len() == 5 && all[3] == "Log truncated" && all[4] == "four"
+}

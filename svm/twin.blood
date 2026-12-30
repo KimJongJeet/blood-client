@@ -211,6 +211,7 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     for one in l.bank.store.kept {
         if one.touched > one.proven && one.touched <= hand.base && !one.stale && !one.guessed && !one.vague { l.fill.check.push(one.key) }
     }
+    l.results.judge(hand.base, hand.at, right, wrong)
     l.fill.runs += 1
     l.fill.run_base = hand.base
     l.fill.run_at = hand.at

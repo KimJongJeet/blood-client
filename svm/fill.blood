@@ -470,6 +470,8 @@ priv fn Live.ask_start(mut l: Live) {
     for place in l.first_coins() {
         for i in 0..l.market.coins[place].parts.len() { l.fill.first = std.num.max(l.fill.first, l.want(l.market.coins[place].parts[i], mut coins)) }
         for i in 0..l.market.coins[place].sides.len() { l.fill.first = std.num.max(l.fill.first, l.want(l.market.coins[place].sides[i], mut coins)) }
+        // How many there are of it.
+        l.fill.first = std.num.max(l.fill.first, l.want(l.market.coins[place].mint, mut coins))
     }
     // Nothing runs before all of this is there, so no block can have changed it by then.
     l.ask_list(.Named, coins, NO_PLACE)
@@ -1057,14 +1059,17 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     }
     let sure = !blind
     let (want_coin, want_venue) = (false, false)
+    // The sums that it finds have to be right as well, or the state's server hears nothing of it.
+    let told = l.results.open() && !blind
     for one in keys {
         if one == INSTRUCTIONS || one.native() { continue }
         if sure && !l.bank.store.firm(one) { sure = false; l.fill.taint(one) }
+        if told && !l.bank.store.sure(one) { told = false }
         if !want_coin && l.cares_coin(one) { want_coin = true }
         if !want_venue && l.cares_venue(one) { want_venue = true }
     }
     let seal = exp_read_seal(raw, t.signers) ?? [0; 64]
-    if sure && !want_coin && !want_venue && try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
+    if sure && !told && !want_coin && !want_venue && try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
         stats.executed += 1
         l.fill.fine += 1
         l.bank.tracker.sig_count += t.signers
@@ -1076,12 +1081,14 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     // What nobody knows is guessed. If everything is known, there is nothing to guess. Nor in a replay: what is in doubt there is most likely right,
     // and nobody comes to put a wrong guess right.
     l.bank.generous = !sure && !l.fill.frozen
+    if told { l.results.before(l.bank.store, keys) }
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
     l.bank.generous = true
     // Where nobody ever tells what has become of an account in doubt, what we have made of it is the best there is, and the doubt does not spread.
     let trust = sure || l.fill.frozen && !blind
     let known = trust && !outcome_is_unknown(o) && !o.never_ran()
     if sure && !known { l.told_odd(keys, seal, o) }
+    if told && known { l.results.after(l.bank.store, seal, keys, o) }
     if trust && o.unpaid() && (l.fill.frozen || l.bank.store.sure(keys[0])) {
         // Whoever makes a block need not have looked whether there is somebody to pay for each transaction. One without does nothing, and costs nothing.
         l.fill.unpaid += 1

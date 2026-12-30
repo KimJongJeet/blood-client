@@ -976,7 +976,7 @@ priv fn Bank.trace_transaction_inner(mut b: Bank, raw: [u8], cfg: TraceConfig) -
 
     let account_diffs = build_account_diffs(pre, r.held)
     let units_consumed = if ran { terms.units.saturating_sub(r.left) } else { 0 }
-    let logs = split_sim_logs(r.log)
+    let logs = split_sim_logs(r.log, r.ends)
     let return_data: Option<(Key, Vec<u8>)> = if r.answer.len() > 0 {
         .Some((r.answerer, std.mem.take(mut r.answer)))
     } else {

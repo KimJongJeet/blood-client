@@ -262,6 +262,8 @@ pub struct Live {
     spec_rollbacks: u64 = 0
     pending_spec_rollbacks: Vec<(u64, Vec<u8>)> = []
     pending_spec_deltas: Vec<(u64, Vec<u8>)> = []
+    /// What the state's server hears of the blocks that have run (`results.blood`).
+    results: Results = Results {}
     pending_early_slot: Option<(u64, u64)> = .None
     pending_early: Vec<PendingEarlyBatch> = []
     /// Nanosecond timestamp of the previous confirmed block (for Alpenglow SIMD-0326 clock clamping).
@@ -408,6 +410,7 @@ pub fn Live.take(mut l: Live, frame: [u8]) -> Option<std.bytes.Bytes> {
         2 => {
             let number = r.u64_le()?
             let path = r.take(r.remaining())?
+            if path.starts_with(RESULTS_PATH) { l.results.asked = l.market.now }
             l.market.warm(l.bank.store, path)
             for mint in page_mints(path) { l.wish_for(mint) }
             for mint in std.mem.take(mut l.market.cold.woken) { l.look_at(mint) }
@@ -461,6 +464,8 @@ pub fn Live.page(l: Live, path: [u8]) -> Option<Vec<u8>> {
         .Some(l.bankhash_json())
     } else if path.eq(b"/market/rpc/epoch") {
         .Some(page_rpc_epoch(l.market.slot, l.block_height, l.tx_total, l.epoch_anchored))
+    } else if path.starts_with(RESULTS_PATH) {
+        l.results.page(path[RESULTS_PATH.len()..])
     } else if path.starts_with(b"/market/rpc/") {
         l.market.page_rpc_verified(l.bank.store, path, l.is_bank_hash_verified())
     } else {
@@ -1150,6 +1155,7 @@ priv fn Live.finish_block(
     mode_override: Option<str>,
 ) {
     l.bank.leave_block_slot(l.last_made_ns)
+    l.results.end(last)
     l.bank.tracker.last_block_had_gap = gap
     l.bank.tracker.last_block_executed_txs = stats.executed
     l.bank.tracker.last_block_unknown_txs = stats.unknown
@@ -1235,6 +1241,7 @@ priv fn Live.block(mut l: Live, mut r: std.bytes.Reader) -> Option<()> {
     let proposed_ns = made_ms.saturating_mul(1_000_000)
     l.bank.enter_block_slot(slot, parent, if gap { 0 } else { l.last_made_ns }, proposed_ns, parent_hash)
     l.last_made_ns = proposed_ns
+    if l.fill.on() { l.begin_results(slot, parent, made_ms) }
     let tx_count = r.u32_le()?
     if l.epoch_anchored && !gap && slot > l.epoch_anchor_slot {
         l.block_height += 1
