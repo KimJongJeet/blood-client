@@ -5,10 +5,11 @@
 //! `accountSubscribe`, `logsSubscribe`, `programSubscribe`) with strict
 //! non-blocking backpressure (`try_send` only; slow clients never stall fast ones).
 
-use crate::solana::count_bincode_entries_and_txs;
-use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame};
+use crate::solana::{count_bincode_entries_and_txs, parse_transaction_with_lookup};
+use crate::spec_shm::{SpecDeltaFrame, SpecRollbackFrame, SpecTxOutcome};
 use crate::types::{
     encode_pubkey, encode_signature, parse_token_account_meta, TOKEN_PROGRAM_TAG_2022,
+    VOTE_PROGRAM_ID,
 };
 use arc_swap::ArcSwapOption;
 use base64::Engine as _;
@@ -313,9 +314,11 @@ struct ShredStatsInner {
 #[serde(rename_all = "camelCase")]
 pub struct SpecTxSummary {
     pub signature: String,
-    pub ok: bool,
+    pub status: &'static str,
+    pub exec_verified: bool,
     pub compute_units: u64,
-    pub err: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub err: Option<Value>,
     pub logs_count: usize,
 }
 
@@ -745,6 +748,15 @@ pub struct LiveTxEvent {
     pub is_vote: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveVoteEvent {
+    pub vote_pubkey: [u8; 32],
+    pub signature: [u8; 64],
+    pub hash: [u8; 32],
+    pub slots: Vec<u64>,
+    pub timestamp: Option<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveBlockEvent {
     pub slot: u64,
@@ -794,6 +806,8 @@ pub struct WsStats {
 #[derive(Debug, Clone, Copy)]
 enum SubKind {
     Slot,
+    Root,
+    Vote,
     BlockAll,
     BlockMention([u8; 32]),
     Signature([u8; 64]),
@@ -814,6 +828,18 @@ struct SlotSub {
     sub_id: u64,
     client_id: u64,
     commitment: Commitment,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RootSub {
+    sub_id: u64,
+    client_id: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VoteSub {
+    sub_id: u64,
+    client_id: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -867,6 +893,9 @@ struct HubInner {
     clients: HashMap<u64, ClientEntry>,
     total_subscriptions: usize,
     slot_subs: Vec<SlotSub>,
+    root_subs: Vec<RootSub>,
+    vote_subs: Vec<VoteSub>,
+    last_root_slot: u64,
     block_all_subs: Vec<BlockSub>,
     block_mention_subs: HashMap<[u8; 32], Vec<BlockSub>>,
     signature_subs: HashMap<[u8; 64], Vec<SignatureSub>>,
@@ -1266,16 +1295,21 @@ impl SubscriptionHub {
             let txs_summary: Vec<SpecTxSummary> = delta
                 .txs
                 .iter()
-                .map(|t| SpecTxSummary {
-                    signature: encode_signature(&t.signature),
-                    ok: t.ok,
-                    compute_units: t.compute_units,
-                    err: if t.ok {
-                        Value::Null
-                    } else {
-                        Value::String("SpecExecutionFailed".to_string())
-                    },
-                    logs_count: t.logs.len(),
+                .map(|t| {
+                    let err = match &t.outcome {
+                        SpecTxOutcome::Unknown => None,
+                        SpecTxOutcome::Ok => Some(Value::Null),
+                        SpecTxOutcome::Failed(Some(real_err)) => Some(err_to_json(Some(real_err))),
+                        SpecTxOutcome::Failed(None) => None,
+                    };
+                    SpecTxSummary {
+                        signature: encode_signature(&t.signature),
+                        status: t.outcome.as_str(),
+                        exec_verified: t.outcome.is_verified(),
+                        compute_units: t.compute_units,
+                        err,
+                        logs_count: t.logs.len(),
+                    }
                 })
                 .collect();
             let first_sig = txs_summary.first().map(|t| t.signature.clone());
@@ -1340,10 +1374,20 @@ impl SubscriptionHub {
             }
         }
 
+        // STRICT HONESTY INVARIANT:
+        // NEVER emit `Unknown` (unexecuted / unsure) transactions or fabricate `"SpecExecutionFailed"`
+        // on `logsSubscribe`, `signatureSubscribe`, or Yellowstone gRPC transaction streams!
+        // Only genuinely executed `Ok` or `Failed(Some(real_err))` transactions are emitted.
         let live_txs: Vec<LiveTxEvent> = delta
             .txs
             .iter()
-            .map(|t| {
+            .filter_map(|t| {
+                let err = match &t.outcome {
+                    SpecTxOutcome::Unknown => return None,
+                    SpecTxOutcome::Ok => None,
+                    SpecTxOutcome::Failed(Some(real_err)) => Some(real_err.clone()),
+                    SpecTxOutcome::Failed(None) => return None,
+                };
                 let mut mentions = t.mentions.clone();
                 if delta.txs.len() == 1 {
                     for &k in &batch_acct_mentions {
@@ -1352,23 +1396,19 @@ impl SubscriptionHub {
                         }
                     }
                 }
-                LiveTxEvent {
+                Some(LiveTxEvent {
                     signature: t.signature,
                     slot: delta.slot,
-                    err: if t.ok {
-                        None
-                    } else {
-                        Some("SpecExecutionFailed".to_string())
-                    },
+                    err,
                     mentions,
                     logs: t.logs.clone(),
                     is_vote: false,
-                }
+                })
             })
             .collect();
 
         // 2. Yellowstone gRPC PROCESSED stream push (filtered strictly to `commitment == 0` in grpc.rs).
-        if need_grpc {
+        if need_grpc && (!live_txs.is_empty() || !live_accounts.is_empty()) {
             let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::SpecDelta {
                 slot: delta.slot,
                 parent_slot: delta.parent_slot,
@@ -1711,6 +1751,123 @@ impl SubscriptionHub {
         Some(sub_id)
     }
 
+    /// Registers a `rootSubscribe` subscription for `client_id` (`Commitment::Finalized`).
+    pub fn subscribe_root(&self, client_id: u64) -> Option<u64> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Root, Commitment::Finalized)?;
+        inner.root_subs.push(RootSub { sub_id, client_id });
+        Some(sub_id)
+    }
+
+    /// Registers a `voteSubscribe` subscription for `client_id` (`Commitment::Confirmed`).
+    pub fn subscribe_vote(&self, client_id: u64) -> Option<u64> {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let sub_id = self.alloc_sub(&mut inner, client_id, SubKind::Vote, Commitment::Confirmed)?;
+        inner.vote_subs.push(VoteSub { sub_id, client_id });
+        Some(sub_id)
+    }
+
+    /// Returns `true` when at least one `voteSubscribe` subscription is active.
+    pub fn has_vote_subs(&self) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        !inner.vote_subs.is_empty()
+    }
+
+    /// Publishes a finalized/rooted slot advance to all `rootSubscribe` clients.
+    ///
+    /// Strictly monotonic: ignores zero, duplicate, or regressive root slots.
+    pub fn publish_root(&self, root_slot: u64) {
+        if root_slot == 0 {
+            return;
+        }
+        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            if root_slot <= inner.last_root_slot {
+                return;
+            }
+            inner.last_root_slot = root_slot;
+            if inner.clients.is_empty() || inner.root_subs.is_empty() {
+                return;
+            }
+            let result_str = root_slot.to_string();
+            for sub in &inner.root_subs {
+                if let Some(client) = inner.clients.get(&sub.client_id) {
+                    deliveries.push((
+                        client.sender.clone(),
+                        build_notification("rootNotification", &result_str, sub.sub_id),
+                    ));
+                }
+            }
+        }
+        let mut sent = 0u64;
+        for (sender, msg) in deliveries {
+            if sender.try_send(msg).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            self.notifications_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+    }
+
+    /// Publishes real parsed Solana mainnet vote events to all active `voteSubscribe` clients.
+    pub fn publish_votes(&self, votes: &[LiveVoteEvent]) {
+        if votes.is_empty() {
+            return;
+        }
+        let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
+        {
+            let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if inner.clients.is_empty() || inner.vote_subs.is_empty() {
+                return;
+            }
+            for vote in votes {
+                let result_str = json!({
+                    "hash": encode_pubkey(&vote.hash),
+                    "slots": vote.slots,
+                    "timestamp": vote.timestamp,
+                    "signature": encode_signature(&vote.signature),
+                    "votePubkey": encode_pubkey(&vote.vote_pubkey),
+                })
+                .to_string();
+                for sub in &inner.vote_subs {
+                    if let Some(client) = inner.clients.get(&sub.client_id) {
+                        deliveries.push((
+                            client.sender.clone(),
+                            build_notification("voteNotification", &result_str, sub.sub_id),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut sent = 0u64;
+        for (sender, msg) in deliveries {
+            if sender.try_send(msg).is_ok() {
+                sent += 1;
+            }
+        }
+        if sent > 0 {
+            self.notifications_sent.fetch_add(sent, Ordering::Relaxed);
+        }
+    }
+
+    /// Parses real mainnet Vote1111 transactions from raw wire bytes and emits `voteNotification`
+    /// events to active `voteSubscribe` clients (zero-alloc no-op when no vote subscribers exist).
+    #[allow(dead_code)]
+    pub fn publish_votes_from_raw_txs(&self, raw_txs: &[Vec<u8>]) {
+        if raw_txs.is_empty() || !self.has_vote_subs() {
+            return;
+        }
+        let mut parsed_votes = Vec::new();
+        for raw in raw_txs {
+            parsed_votes.extend(extract_votes_from_raw_tx(raw));
+        }
+        if !parsed_votes.is_empty() {
+            self.publish_votes(&parsed_votes);
+        }
+    }
+
     /// Registers a `blockSubscribe` subscription for `client_id`, optionally filtered to
     /// blocks containing at least one transaction mentioning `mentions`.
     #[allow(dead_code)]
@@ -2015,32 +2172,13 @@ impl SubscriptionHub {
         }
     }
 
-    /// Forwards BTAP v2 `EARLY_BATCH` raw shred transaction metadata to Yellowstone gRPC
-    /// subscribers (with all synthetic/fabricated logs stripped).
+    /// Deliberate no-op for unexecuted BTAP v2 `EARLY_BATCH` raw shred transactions.
     ///
-    /// Unexecuted shred transactions NEVER emit fabricated `logsNotification` or unverified
-    /// `err: null` `signatureNotification` frames to WebSocket clients; genuine `Commitment::Processed`
-    /// execution logs and verdicts are delivered via `publish_spec_delta` once Blood SVM executes them.
-    pub fn publish_early_batch(&self, slot: u64, events: &[EarlyTxEvent]) {
-        if events.is_empty() {
-            return;
-        }
-        if self.grpc_tx.receiver_count() > 0 {
-            let sanitized: Vec<EarlyTxEvent> = events
-                .iter()
-                .map(|ev| EarlyTxEvent {
-                    signature: ev.signature.clone(),
-                    account_keys: ev.account_keys.clone(),
-                    program_ids: ev.program_ids.clone(),
-                    logs: Vec::new(),
-                })
-                .collect();
-            let _ = self.grpc_tx.send(Arc::new(GrpcStreamEvent::EarlyBatch {
-                slot,
-                txs: sanitized,
-            }));
-        }
-    }
+    /// Unexecuted shred transactions NEVER emit fabricated `logsNotification`, unverified
+    /// `err: null` `signatureNotification`, or unverified Yellowstone gRPC `TransactionStatus`
+    /// frames. Genuine `Commitment::Processed` execution outcomes and logs are delivered
+    /// exclusively via `publish_spec_delta` once Blood SVM actually executes them.
+    pub fn publish_early_batch(&self, _slot: u64, _events: &[EarlyTxEvent]) {}
 
     /// Fans out `accountNotification` and `programNotification` frames only (used by decoupled
     /// background SVM hydration tasks so watched exotic accounts push immediately when fresh
@@ -2086,20 +2224,34 @@ impl SubscriptionHub {
         accounts: &[LiveAccountChange],
     ) {
         if self.grpc_tx.receiver_count() > 0 {
+            let verified_grpc_txs: Vec<LiveTxEvent> = txs
+                .iter()
+                .filter(|tx| !is_unexecuted_or_synthetic_tx(tx))
+                .cloned()
+                .collect();
             let _ = self
                 .grpc_tx
                 .send(Arc::new(GrpcStreamEvent::ConfirmedBlock {
                     block: block.clone(),
-                    txs: txs.to_vec(),
+                    txs: verified_grpc_txs,
                     accounts: accounts.to_vec(),
                 }));
         }
+        let rooted_slot = block.slot.saturating_sub(32);
         let mut deliveries: Vec<(mpsc::Sender<String>, String)> = Vec::new();
         let mut matched_sig_tx_indices: Vec<usize> = Vec::new();
+        let mut need_root_advance = false;
 
         {
             let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            if rooted_slot > 0 && rooted_slot > inner.last_root_slot {
+                need_root_advance = true;
+            }
             if inner.clients.is_empty() || inner.total_subscriptions == 0 {
+                if need_root_advance {
+                    drop(inner);
+                    self.publish_root(rooted_slot);
+                }
                 return;
             }
 
@@ -2185,9 +2337,13 @@ impl SubscriptionHub {
                 }
             }
 
-            // 3. Detect signatureSubscribe hits (removed atomically under brief write lock below)
+            // 3. Detect signatureSubscribe hits (removed atomically under brief write lock below;
+            //    NEVER fire for unexecuted synthetic-only txs!)
             if !inner.signature_subs.is_empty() {
                 for (tx_idx, tx) in txs.iter().enumerate() {
+                    if is_unexecuted_or_synthetic_tx(tx) {
+                        continue;
+                    }
                     if inner.signature_subs.contains_key(&tx.signature) {
                         matched_sig_tx_indices.push(tx_idx);
                     }
@@ -2205,6 +2361,9 @@ impl SubscriptionHub {
                 let mut seen_subs: HashSet<u64> = HashSet::new();
 
                 for tx in txs {
+                    if tx.err.as_deref() == Some("SpecExecutionFailed") {
+                        continue;
+                    }
                     let real_logs = sanitize_execution_logs(&tx.logs);
                     if real_logs.is_empty() {
                         continue;
@@ -2263,9 +2422,23 @@ impl SubscriptionHub {
             }
         }
 
-        // 3b. One-shot signatureNotification removal under a brief write lock.
-        if !matched_sig_tx_indices.is_empty() {
+        // 3b. One-shot signatureNotification removal + monotonic rootNotification advance under brief write lock.
+        if !matched_sig_tx_indices.is_empty() || need_root_advance {
             let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            if need_root_advance && rooted_slot > inner.last_root_slot {
+                inner.last_root_slot = rooted_slot;
+                if !inner.root_subs.is_empty() {
+                    let result_str = rooted_slot.to_string();
+                    for sub in &inner.root_subs {
+                        if let Some(client) = inner.clients.get(&sub.client_id) {
+                            deliveries.push((
+                                client.sender.clone(),
+                                build_notification("rootNotification", &result_str, sub.sub_id),
+                            ));
+                        }
+                    }
+                }
+            }
             let mut removed_processed = 0u64;
             for tx_idx in matched_sig_tx_indices {
                 let tx = &txs[tx_idx];
@@ -2366,14 +2539,252 @@ fn is_synthetic_invoke_or_success_line(line: &str) -> bool {
 }
 
 /// Returns `true` when `logs` contain authentic runtime execution markers emitted by
-/// real SVM execution (compute-unit metering, program data, or program return data).
+/// real SVM execution (compute-unit metering, real runtime failure lines, program data, or return data).
 #[inline]
 fn has_runtime_execution_markers(logs: &[String]) -> bool {
     logs.iter().any(|l| {
         l.contains(" consumed ")
+            || l.contains(" failed: ")
             || l.starts_with("Program data: ")
             || l.starts_with("Program return: ")
     })
+}
+
+#[inline]
+pub(crate) fn is_unexecuted_or_synthetic_tx(tx: &LiveTxEvent) -> bool {
+    if tx.err.as_deref() == Some("SpecExecutionFailed") {
+        return true;
+    }
+    tx.err.is_none() && sanitize_execution_logs(&tx.logs).is_empty()
+}
+
+/// Parses a single real Solana mainnet Vote1111 instruction into a [`LiveVoteEvent`].
+///
+/// Supports `Vote(2)`, `VoteSwitch(6)`, `UpdateVoteState(9)`, `UpdateVoteStateSwitch(10)`,
+/// `CompactUpdateVoteState(12)`, `CompactUpdateVoteStateSwitch(13)`, `TowerSync(14)`,
+/// and `TowerSyncSwitch(15)`. Returns `None` for non-vote opcodes or truncated data.
+pub fn parse_vote_instruction_event(
+    signature: [u8; 64],
+    vote_pubkey: [u8; 32],
+    ix_data: &[u8],
+) -> Option<LiveVoteEvent> {
+    if ix_data.len() < 4 {
+        return None;
+    }
+    let opcode = u32::from_le_bytes(ix_data[0..4].try_into().ok()?);
+    let mut pos = 4usize;
+
+    let read_u8 = |p: &mut usize| -> Option<u8> {
+        let b = *ix_data.get(*p)?;
+        *p += 1;
+        Some(b)
+    };
+    let read_u32 = |p: &mut usize| -> Option<u32> {
+        let end = p.checked_add(4)?;
+        let s = ix_data.get(*p..end)?;
+        *p = end;
+        Some(u32::from_le_bytes(s.try_into().ok()?))
+    };
+    let read_u64 = |p: &mut usize| -> Option<u64> {
+        let end = p.checked_add(8)?;
+        let s = ix_data.get(*p..end)?;
+        *p = end;
+        Some(u64::from_le_bytes(s.try_into().ok()?))
+    };
+    let read_i64 = |p: &mut usize| -> Option<i64> {
+        let end = p.checked_add(8)?;
+        let s = ix_data.get(*p..end)?;
+        *p = end;
+        Some(i64::from_le_bytes(s.try_into().ok()?))
+    };
+    let read_key32 = |p: &mut usize| -> Option<[u8; 32]> {
+        let end = p.checked_add(32)?;
+        let s = ix_data.get(*p..end)?;
+        *p = end;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(s);
+        Some(out)
+    };
+    let read_opt_u64 = |p: &mut usize| -> Option<Option<u64>> {
+        match read_u8(p)? {
+            0 => Some(None),
+            1 => Some(Some(read_u64(p)?)),
+            _ => None,
+        }
+    };
+    let read_opt_i64 = |p: &mut usize| -> Option<Option<i64>> {
+        match read_u8(p)? {
+            0 => Some(None),
+            1 => Some(Some(read_i64(p)?)),
+            _ => None,
+        }
+    };
+    let read_compact_u16 = |p: &mut usize| -> Option<usize> {
+        let b0 = read_u8(p)? as usize;
+        if b0 < 0x80 {
+            return Some(b0);
+        }
+        let b1 = read_u8(p)? as usize;
+        if b1 == 0 {
+            return None;
+        }
+        if b1 < 0x80 {
+            return Some((b0 & 0x7f) | (b1 << 7));
+        }
+        let b2 = read_u8(p)? as usize;
+        if b2 == 0 || b2 > 0x03 {
+            return None;
+        }
+        Some((b0 & 0x7f) | ((b1 & 0x7f) << 7) | (b2 << 14))
+    };
+    let read_varint_u64 = |p: &mut usize| -> Option<u64> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = read_u8(p)?;
+            val |= ((b & 0x7f) as u64).checked_shl(shift)?;
+            if (b & 0x80) == 0 {
+                return Some(val);
+            }
+            shift += 7;
+        }
+        None
+    };
+
+    match opcode {
+        // Vote(2) | VoteSwitch(6)
+        2 | 6 => {
+            let count = usize::try_from(read_u64(&mut pos)?).ok()?;
+            if count > 1_024 {
+                return None;
+            }
+            let mut slots = Vec::with_capacity(count);
+            for _ in 0..count {
+                slots.push(read_u64(&mut pos)?);
+            }
+            let hash = read_key32(&mut pos)?;
+            let timestamp = read_opt_i64(&mut pos)?;
+            if opcode == 6 {
+                let _switch_proof = read_key32(&mut pos)?;
+            }
+            Some(LiveVoteEvent {
+                vote_pubkey,
+                signature,
+                hash,
+                slots,
+                timestamp,
+            })
+        }
+        // UpdateVoteState(9) | UpdateVoteStateSwitch(10)
+        9 | 10 => {
+            let count = usize::try_from(read_u64(&mut pos)?).ok()?;
+            if count > 1_024 {
+                return None;
+            }
+            let mut slots = Vec::with_capacity(count);
+            for _ in 0..count {
+                let slot = read_u64(&mut pos)?;
+                let _conf = read_u32(&mut pos)?;
+                slots.push(slot);
+            }
+            let _root = read_opt_u64(&mut pos)?;
+            let hash = read_key32(&mut pos)?;
+            let timestamp = read_opt_i64(&mut pos)?;
+            if opcode == 10 {
+                let _switch_proof = read_key32(&mut pos)?;
+            }
+            Some(LiveVoteEvent {
+                vote_pubkey,
+                signature,
+                hash,
+                slots,
+                timestamp,
+            })
+        }
+        // CompactUpdateVoteState(12) | CompactUpdateVoteStateSwitch(13)
+        12 | 13 => {
+            let root = read_u64(&mut pos)?;
+            let count = read_compact_u16(&mut pos)?;
+            if count > 1_024 {
+                return None;
+            }
+            let mut prev_slot = if root == u64::MAX { 0 } else { root };
+            let mut slots = Vec::with_capacity(count);
+            for _ in 0..count {
+                let delta = read_varint_u64(&mut pos)?;
+                let _conf = read_u8(&mut pos)?;
+                prev_slot = prev_slot.checked_add(delta)?;
+                slots.push(prev_slot);
+            }
+            let hash = read_key32(&mut pos)?;
+            let timestamp = read_opt_i64(&mut pos)?;
+            if opcode == 13 {
+                let _switch_proof = read_key32(&mut pos)?;
+            }
+            Some(LiveVoteEvent {
+                vote_pubkey,
+                signature,
+                hash,
+                slots,
+                timestamp,
+            })
+        }
+        // TowerSync(14) | TowerSyncSwitch(15)
+        14 | 15 => {
+            let count = usize::try_from(read_u64(&mut pos)?).ok()?;
+            if count > 1_024 {
+                return None;
+            }
+            let mut slots = Vec::with_capacity(count);
+            for _ in 0..count {
+                let slot = read_u64(&mut pos)?;
+                let _conf = read_u32(&mut pos)?;
+                slots.push(slot);
+            }
+            let _root = read_opt_u64(&mut pos)?;
+            let hash = read_key32(&mut pos)?;
+            let timestamp = read_opt_i64(&mut pos)?;
+            let _block_id = read_key32(&mut pos)?;
+            if opcode == 15 {
+                let _switch_proof = read_key32(&mut pos)?;
+            }
+            Some(LiveVoteEvent {
+                vote_pubkey,
+                signature,
+                hash,
+                slots,
+                timestamp,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Extracts all real parsed mainnet Vote1111 instructions from a raw Solana wire transaction.
+pub fn extract_votes_from_raw_tx(raw_tx: &[u8]) -> Vec<LiveVoteEvent> {
+    let Some(parsed) = parse_transaction_with_lookup(raw_tx, |_| None) else {
+        return Vec::new();
+    };
+    let Some(&sig) = parsed.signatures.first() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ix in &parsed.instructions {
+        let pidx = ix.program_id_index as usize;
+        if parsed.all_keys.get(pidx) != Some(&VOTE_PROGRAM_ID) {
+            continue;
+        }
+        let Some(&vote_acct_idx) = ix.accounts.first() else {
+            continue;
+        };
+        let Some(&vote_pubkey) = parsed.all_keys.get(vote_acct_idx as usize) else {
+            continue;
+        };
+        if let Some(ev) = parse_vote_instruction_event(sig, vote_pubkey, &ix.data) {
+            out.push(ev);
+        }
+    }
+    out
 }
 
 /// Strips synthetic/fabricated invoke/success log lines (`"Program ... invoke [1]"`,
@@ -2528,6 +2939,12 @@ fn remove_sub_from_index(inner: &mut HubInner, sub_id: u64, kind: SubKind) {
     match kind {
         SubKind::Slot => {
             inner.slot_subs.retain(|s| s.sub_id != sub_id);
+        }
+        SubKind::Root => {
+            inner.root_subs.retain(|s| s.sub_id != sub_id);
+        }
+        SubKind::Vote => {
+            inner.vote_subs.retain(|s| s.sub_id != sub_id);
         }
         SubKind::BlockAll => {
             inner.block_all_subs.retain(|s| s.sub_id != sub_id);
@@ -2767,7 +3184,7 @@ mod tests {
             slot: 2_000,
             err: None,
             mentions: vec![],
-            logs: vec![],
+            logs: vec!["Program log: executed ok".to_string()],
             is_vote: false,
         };
         hub.publish_block(&make_block(2_000), &[tx_ok.clone()], &[]);
@@ -3520,7 +3937,7 @@ mod tests {
 
         // 2b. Genuine speculative SVM execution via publish_spec_delta delivers to Processed ONLY
         //     and deduplicates against the subsequent confirmed block.
-        use crate::spec_shm::{SpecDeltaFrame, SpecTxDelta};
+        use crate::spec_shm::{SpecDeltaFrame, SpecTxDelta, SpecTxOutcome};
         hub.publish_spec_delta(&SpecDeltaFrame {
             slot: 900,
             parent_slot: 899,
@@ -3530,7 +3947,7 @@ mod tests {
             svm_done_ns: 2_000,
             txs: vec![SpecTxDelta {
                 signature: sig_bytes,
-                ok: true,
+                outcome: SpecTxOutcome::Ok,
                 compute_units: 450,
                 mentions: vec![watched_acct],
                 logs: vec!["Program log: real svm transfer".to_string()],
@@ -3642,7 +4059,9 @@ mod tests {
 
     #[test]
     fn spec_delta_fans_out_strictly_to_processed_and_blood_spec_never_confirmed() {
-        use crate::spec_shm::{SpecAccountDelta, SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta};
+        use crate::spec_shm::{
+            SpecAccountDelta, SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta, SpecTxOutcome,
+        };
 
         let hub = SubscriptionHub::new();
         let (c_proc, mut rx_proc) = hub.register_client().unwrap();
@@ -3727,7 +4146,7 @@ mod tests {
             svm_done_ns: 10_350_000,
             txs: vec![SpecTxDelta {
                 signature: sig,
-                ok: true,
+                outcome: SpecTxOutcome::Ok,
                 compute_units: 25_000,
                 mentions: vec![watched_acct, watched_prog],
                 logs: vec!["Program log: spec swap".to_string()],
@@ -3833,5 +4252,212 @@ mod tests {
         assert_eq!(ev.from_set, 1);
         assert_eq!(ev.to_set, 2);
         assert_eq!(ev.flags, 0b111);
+    }
+
+    #[test]
+    fn tdd_4b_4c_unknown_spec_tx_never_emits_spec_execution_failed_or_ws_grpc_events() {
+        use crate::spec_shm::{decode_spec_frame, SpecFrame, BSPEC_KIND_DELTA, BSPEC_MAGIC_BYTES, BSPEC_VERSION};
+
+        let hub = SubscriptionHub::new();
+        let (c_proc, mut rx_proc) = hub.register_client().unwrap();
+        let sig_unknown = [0x91u8; 64];
+
+        let _p_sig = hub
+            .subscribe_signature_with_commitment(c_proc, sig_unknown, Commitment::Processed)
+            .unwrap();
+        let _p_logs = hub
+            .subscribe_logs_with_commitment(c_proc, LogsFilter::All, Commitment::Processed)
+            .unwrap();
+        let mut spec_rx = hub.subscribe_spec();
+        let mut grpc_rx = hub.subscribe_grpc();
+
+        // Build raw BSPEC v1 frame with status byte 0 (Unknown — unexecuted / unsure).
+        let mut wire = Vec::new();
+        wire.extend_from_slice(BSPEC_MAGIC_BYTES);
+        wire.push(BSPEC_VERSION);
+        wire.push(BSPEC_KIND_DELTA);
+        wire.extend_from_slice(&888_001u64.to_le_bytes());
+        wire.extend_from_slice(&888_000u64.to_le_bytes());
+        wire.extend_from_slice(&0u32.to_le_bytes());
+        wire.push(0);
+        wire.extend_from_slice(&1_000u64.to_le_bytes());
+        wire.extend_from_slice(&1_500u64.to_le_bytes());
+        wire.extend_from_slice(&1u32.to_le_bytes()); // 1 tx
+        wire.extend_from_slice(&sig_unknown);
+        wire.push(0); // status = 0 = Unknown
+        wire.extend_from_slice(&0u64.to_le_bytes());
+        let log_b = b"Program log: partial";
+        wire.extend_from_slice(&(log_b.len() as u32).to_le_bytes());
+        wire.extend_from_slice(log_b);
+        wire.extend_from_slice(&0u32.to_le_bytes()); // 0 accounts
+
+        let SpecFrame::Delta(delta) = decode_spec_frame(&wire).unwrap() else {
+            panic!("expected SpecFrame::Delta");
+        };
+        hub.publish_spec_delta(&delta);
+
+        // 1. bloodSpecSubscribe summary MUST NOT fabricate "SpecExecutionFailed"!
+        let spec_ev = spec_rx.try_recv().expect("spec event");
+        let spec_json = serde_json::to_string(&*spec_ev).unwrap();
+        assert!(
+            !spec_json.contains("SpecExecutionFailed"),
+            "MUST NEVER synthesize SpecExecutionFailed for Unknown tx, got: {spec_json}"
+        );
+
+        // 2. Processed WS logsSubscribe & signatureSubscribe MUST receive ZERO frames for Unknown tx!
+        assert!(
+            rx_proc.try_recv().is_err(),
+            "Unknown spec tx must NEVER fire logsNotification or signatureNotification"
+        );
+
+        // 3. Yellowstone gRPC SpecDelta MUST NOT carry Unknown txs!
+        if let Ok(ev) = grpc_rx.try_recv() {
+            if let GrpcStreamEvent::SpecDelta { txs, .. } = &*ev {
+                assert!(
+                    txs.is_empty(),
+                    "Yellowstone gRPC SpecDelta must NEVER emit Unknown txs, got: {txs:?}"
+                );
+            }
+        }
+
+        // 4. Genuine Failed(Some(real_err)) DOES emit real error string (never SpecExecutionFailed)!
+        let sig_fail = [0x92u8; 64];
+        let fail_sub = hub
+            .subscribe_signature_with_commitment(c_proc, sig_fail, Commitment::Processed)
+            .unwrap();
+        let mut wire_fail = Vec::new();
+        wire_fail.extend_from_slice(BSPEC_MAGIC_BYTES);
+        wire_fail.push(BSPEC_VERSION);
+        wire_fail.push(BSPEC_KIND_DELTA);
+        wire_fail.extend_from_slice(&888_002u64.to_le_bytes());
+        wire_fail.extend_from_slice(&888_001u64.to_le_bytes());
+        wire_fail.extend_from_slice(&0u32.to_le_bytes());
+        wire_fail.push(0);
+        wire_fail.extend_from_slice(&1_000u64.to_le_bytes());
+        wire_fail.extend_from_slice(&1_500u64.to_le_bytes());
+        wire_fail.extend_from_slice(&1u32.to_le_bytes());
+        wire_fail.extend_from_slice(&sig_fail);
+        wire_fail.push(2); // status = 2 = Failed
+        wire_fail.extend_from_slice(&600u64.to_le_bytes());
+        let fail_logs = b"Program 11111111111111111111111111111111 invoke [1]\nProgram 11111111111111111111111111111111 failed: custom program error: 0x2a";
+        wire_fail.extend_from_slice(&(fail_logs.len() as u32).to_le_bytes());
+        wire_fail.extend_from_slice(fail_logs);
+        wire_fail.extend_from_slice(&0u32.to_le_bytes());
+
+        let SpecFrame::Delta(delta_fail) = decode_spec_frame(&wire_fail).unwrap() else {
+            panic!("expected SpecFrame::Delta");
+        };
+        hub.publish_spec_delta(&delta_fail);
+        let mut got_sig = false;
+        let mut got_logs = false;
+        while let Ok(raw) = rx_proc.try_recv() {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if v["method"] == "signatureNotification" {
+                assert_eq!(v["params"]["subscription"], fail_sub);
+                assert_eq!(v["params"]["result"]["value"]["err"], "custom program error: 0x2a");
+                got_sig = true;
+            } else if v["method"] == "logsNotification" {
+                assert_eq!(v["params"]["result"]["value"]["err"], "custom program error: 0x2a");
+                got_logs = true;
+            }
+        }
+        assert!(got_sig && got_logs, "real Failed(Some(err)) must emit real error on WS");
+    }
+
+    #[test]
+    fn tdd_4f_root_and_vote_subscriptions_deliver_monotonic_root_and_parsed_votes() {
+        let hub = SubscriptionHub::new();
+        let (c1, mut rx1) = hub.register_client().unwrap();
+        let root_sub = hub.subscribe_root(c1).unwrap();
+        let vote_sub = hub.subscribe_vote(c1).unwrap();
+        assert!(hub.has_vote_subs());
+
+        // 1. Confirmed block 500 advances root to 468.
+        hub.publish_block(&make_block(500), &[], &[]);
+        let m1 = parse_frame(&mut rx1);
+        assert_eq!(m1["method"], "rootNotification");
+        assert_eq!(m1["params"]["subscription"], root_sub);
+        assert_eq!(m1["params"]["result"], 468u64);
+
+        // Regressive or duplicate block (499, 500) must NOT re-emit rootNotification!
+        hub.publish_block(&make_block(499), &[], &[]);
+        hub.publish_block(&make_block(500), &[], &[]);
+        assert!(rx1.try_recv().is_err());
+
+        // Explicit finalized root advance (e.g., Votor) advances monotonically to 500.
+        hub.publish_root(500);
+        let m2 = parse_frame(&mut rx1);
+        assert_eq!(m2["method"], "rootNotification");
+        assert_eq!(m2["params"]["result"], 500u64);
+
+        // Subsequent block 505 (rooted 473 <= 500) must NOT regress root!
+        hub.publish_block(&make_block(505), &[], &[]);
+        assert!(rx1.try_recv().is_err());
+
+        // 2. Real Solana TowerSync (opcode 14) wire vote transaction parses & notifies accurately!
+        let vote_acct = [0x51u8; 32];
+        let payer = [0x52u8; 32];
+        let vote_hash = [0x7Au8; 32];
+        let block_id = [0x8Bu8; 32];
+        let sig = [0x9Cu8; 64];
+
+        let mut ix_data = Vec::new();
+        ix_data.extend_from_slice(&14u32.to_le_bytes()); // TowerSync
+        ix_data.extend_from_slice(&2u64.to_le_bytes()); // 2 lockouts
+        ix_data.extend_from_slice(&500u64.to_le_bytes());
+        ix_data.extend_from_slice(&2u32.to_le_bytes());
+        ix_data.extend_from_slice(&501u64.to_le_bytes());
+        ix_data.extend_from_slice(&1u32.to_le_bytes());
+        ix_data.push(1); // Some(root)
+        ix_data.extend_from_slice(&468u64.to_le_bytes());
+        ix_data.extend_from_slice(&vote_hash);
+        ix_data.push(1); // Some(timestamp)
+        ix_data.extend_from_slice(&1_760_000_501i64.to_le_bytes());
+        ix_data.extend_from_slice(&block_id);
+
+        let mut raw_vote_tx = Vec::new();
+        raw_vote_tx.push(1); // 1 sig
+        raw_vote_tx.extend_from_slice(&sig);
+        raw_vote_tx.extend_from_slice(&[1, 0, 1]); // header
+        raw_vote_tx.push(3); // 3 static keys
+        raw_vote_tx.extend_from_slice(&payer);
+        raw_vote_tx.extend_from_slice(&vote_acct);
+        raw_vote_tx.extend_from_slice(&VOTE_PROGRAM_ID);
+        raw_vote_tx.extend_from_slice(&[0xEEu8; 32]); // blockhash
+        raw_vote_tx.push(1); // 1 instruction
+        raw_vote_tx.push(2); // VOTE_PROGRAM_ID
+        raw_vote_tx.push(1); // 1 account: vote_acct
+        raw_vote_tx.push(1);
+        raw_vote_tx.push(ix_data.len() as u8);
+        raw_vote_tx.extend_from_slice(&ix_data);
+
+        hub.publish_votes_from_raw_txs(&[raw_vote_tx]);
+        let mv = parse_frame(&mut rx1);
+        assert_eq!(mv["method"], "voteNotification");
+        assert_eq!(mv["params"]["subscription"], vote_sub);
+        assert_eq!(mv["params"]["result"]["hash"], encode_pubkey(&vote_hash));
+        assert_eq!(mv["params"]["result"]["slots"], json!([500u64, 501u64]));
+        assert_eq!(mv["params"]["result"]["timestamp"], 1_760_000_501i64);
+        assert_eq!(mv["params"]["result"]["signature"], encode_signature(&sig));
+        assert_eq!(mv["params"]["result"]["votePubkey"], encode_pubkey(&vote_acct));
+
+        // CompactUpdateVoteState (opcode 12) parser verification.
+        let mut compact_ix = Vec::new();
+        compact_ix.extend_from_slice(&12u32.to_le_bytes()); // CompactUpdateVoteState
+        compact_ix.extend_from_slice(&1_000u64.to_le_bytes()); // root
+        compact_ix.push(2); // compact-u16 len = 2
+        compact_ix.push(5); // delta +5 => 1005
+        compact_ix.push(2); // conf = 2
+        compact_ix.push(3); // delta +3 => 1008
+        compact_ix.push(1); // conf = 1
+        compact_ix.extend_from_slice(&vote_hash);
+        compact_ix.push(0); // timestamp = None
+        let parsed_compact = parse_vote_instruction_event(sig, vote_acct, &compact_ix).unwrap();
+        assert_eq!(parsed_compact.slots, vec![1_005, 1_008]);
+        assert_eq!(parsed_compact.timestamp, None);
+
+        assert!(hub.unsubscribe(c1, root_sub));
+        assert!(hub.unsubscribe(c1, vote_sub));
+        assert!(!hub.has_vote_subs());
     }
 }

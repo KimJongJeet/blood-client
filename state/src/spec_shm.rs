@@ -19,7 +19,7 @@
 //!   `magic("BSPC", 4B) | version(1u8) | kind(1=SpecDelta | 2=SpecRollback) |`
 //!   `slot(u64 LE) | parent(u64 LE) | set_idx(u32 LE) | flags(u8) |`
 //!   `fec_done_ns(u64 LE) | svm_done_ns(u64 LE) |`
-//!   `tx_count(u32 LE) | txs[sig(64B), ok(1B), cu(u64 LE), logs_len(u32 LE), logs] |`
+//!   `tx_count(u32 LE) | txs[sig(64B), status(1B: 0=Unknown|1=Ok|2=Failed), cu(u64 LE), logs_len(u32 LE), logs] |`
 //!   `acct_count(u32 LE) | accts[key(32B), owner(32B), lamports(u64 LE), exec(1B), data_len(u32 LE), data]`
 //! (Minimum valid frame length is `51` bytes; on `SpecRollback`, `flags` carries the abort reason code.)
 
@@ -42,6 +42,9 @@ pub const BSPEC_MAGIC: u32 = 0x4350_5342; // "BSPC" little-endian
 pub const BSPEC_VERSION: u8 = 1;
 pub const BSPEC_KIND_DELTA: u8 = 1;
 pub const BSPEC_KIND_ROLLBACK: u8 = 2;
+pub const BSPEC_TX_STATUS_UNKNOWN: u8 = 0;
+pub const BSPEC_TX_STATUS_OK: u8 = 1;
+pub const BSPEC_TX_STATUS_FAILED: u8 = 2;
 #[allow(dead_code)]
 pub const BSPEC_FLAG_BUDGET_HIT: u8 = 0x80;
 
@@ -57,14 +60,81 @@ const BSPEC_MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const BSPEC_MAX_ENTRIES: usize = 65_536;
 const BSPEC_MAX_ACCOUNT_DATA_BYTES: usize = 10 * 1024 * 1024;
 
+/// 3-state speculative transaction execution outcome matching `svm/bank.blood` `BSPEC` v1.
+///
+/// - `0` => `Unknown` (not executed / incomplete account state; NEVER reported as ok or failed)
+/// - `1` => `Ok` (genuinely executed & succeeded)
+/// - `2` => `Failed(Option<String>)` (genuinely executed & failed with real SVM error if logged)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpecTxOutcome {
+    Unknown,
+    Ok,
+    Failed(Option<String>),
+}
+
+impl SpecTxOutcome {
+    #[inline]
+    pub const fn status_byte(&self) -> u8 {
+        match self {
+            Self::Unknown => BSPEC_TX_STATUS_UNKNOWN,
+            Self::Ok => BSPEC_TX_STATUS_OK,
+            Self::Failed(_) => BSPEC_TX_STATUS_FAILED,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ok => "ok",
+            Self::Failed(_) => "failed",
+        }
+    }
+
+    #[inline]
+    pub const fn is_verified(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecTxDelta {
     pub signature: [u8; 64],
-    pub ok: bool,
+    pub outcome: SpecTxOutcome,
     pub compute_units: u64,
     pub logs: Vec<String>,
     /// Program / account mentions extracted from transaction logs (plus batch account keys).
     pub mentions: Vec<[u8; 32]>,
+}
+
+/// Extracts a real SVM runtime failure reason from genuine execution logs.
+/// Returns `None` when no real failure message is present (NEVER synthesizes a fake error string).
+pub fn extract_real_error_from_logs(logs: &[String]) -> Option<String> {
+    for line in logs.iter().rev() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Program ") {
+            if let Some((_, reason)) = rest.split_once(" failed: ") {
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    return Some(reason.to_string());
+                }
+            }
+        }
+        for prefix in [
+            "Program failed to complete: ",
+            "TransactionError: ",
+            "Transaction error: ",
+            "Error: ",
+        ] {
+            if let Some(reason) = trimmed.strip_prefix(prefix) {
+                let reason = reason.trim();
+                if !reason.is_empty() {
+                    return Some(reason.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,9 +250,9 @@ pub fn decode_spec_frame(bytes: &[u8]) -> Result<SpecFrame> {
         let mut signature = [0u8; 64];
         signature.copy_from_slice(&bytes[pos..pos + 64]);
         pos += 64;
-        let ok_b = bytes[pos];
-        if ok_b > 1 {
-            bail!("invalid BSPEC tx ok byte {ok_b} at tx {tx_i}");
+        let status_b = bytes[pos];
+        if status_b > BSPEC_TX_STATUS_FAILED {
+            bail!("invalid BSPEC tx status byte {status_b} at tx {tx_i}");
         }
         pos += 1;
         let compute_units = read_u64_le(bytes, pos);
@@ -202,9 +272,15 @@ pub fn decode_spec_frame(bytes: &[u8]) -> Result<SpecFrame> {
         };
         pos += logs_len;
         let mentions = extract_mentions_from_logs(&logs);
+        let outcome = match status_b {
+            BSPEC_TX_STATUS_UNKNOWN => SpecTxOutcome::Unknown,
+            BSPEC_TX_STATUS_OK => SpecTxOutcome::Ok,
+            BSPEC_TX_STATUS_FAILED => SpecTxOutcome::Failed(extract_real_error_from_logs(&logs)),
+            _ => unreachable!(),
+        };
         txs.push(SpecTxDelta {
             signature,
-            ok: ok_b == 1,
+            outcome,
             compute_units,
             logs,
             mentions,
@@ -308,7 +384,7 @@ pub fn encode_spec_frame(frame: &SpecFrame) -> Vec<u8> {
             out.extend_from_slice(&(d.txs.len() as u32).to_le_bytes());
             for tx in &d.txs {
                 out.extend_from_slice(&tx.signature);
-                out.push(u8::from(tx.ok));
+                out.push(tx.outcome.status_byte());
                 out.extend_from_slice(&tx.compute_units.to_le_bytes());
                 let joined = tx.logs.join("\n");
                 let lb = joined.as_bytes();
@@ -724,7 +800,7 @@ mod tests {
             svm_done_ns: 1_450_000,
             txs: vec![SpecTxDelta {
                 signature: [0xAB; 64],
-                ok: true,
+                outcome: SpecTxOutcome::Ok,
                 compute_units: 42_500,
                 logs: vec![
                     "Program 11111111111111111111111111111111 invoke [1]".to_string(),
@@ -810,5 +886,74 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         handle.abort();
         let _ = handle.await;
+    }
+
+    #[test]
+    fn tdd_4c_bspec_v1_decodes_three_state_status_byte_0_unknown_1_ok_2_failed() {
+        let mut wire = Vec::new();
+        wire.extend_from_slice(BSPEC_MAGIC_BYTES);
+        wire.push(BSPEC_VERSION);
+        wire.push(BSPEC_KIND_DELTA);
+        wire.extend_from_slice(&500_000u64.to_le_bytes()); // slot
+        wire.extend_from_slice(&499_999u64.to_le_bytes()); // parent
+        wire.extend_from_slice(&0u32.to_le_bytes()); // set_idx
+        wire.push(0); // flags
+        wire.extend_from_slice(&1_000u64.to_le_bytes()); // fec_done_ns
+        wire.extend_from_slice(&2_000u64.to_le_bytes()); // svm_done_ns
+        wire.extend_from_slice(&3u32.to_le_bytes()); // 3 txs
+
+        // tx 0: status = 0 (Unknown — not executed / unsure)
+        wire.extend_from_slice(&[0x10u8; 64]);
+        wire.push(0);
+        wire.extend_from_slice(&0u64.to_le_bytes());
+        wire.extend_from_slice(&0u32.to_le_bytes());
+
+        // tx 1: status = 1 (Ok — executed & succeeded)
+        let ok_log = b"Program 11111111111111111111111111111111 consumed 150 of 200000 compute units";
+        wire.extend_from_slice(&[0x20u8; 64]);
+        wire.push(1);
+        wire.extend_from_slice(&150u64.to_le_bytes());
+        wire.extend_from_slice(&(ok_log.len() as u32).to_le_bytes());
+        wire.extend_from_slice(ok_log);
+
+        // tx 2: status = 2 (Failed — executed & failed with real SVM error)
+        let fail_log = b"Program 11111111111111111111111111111111 failed: custom program error: 0x1";
+        wire.extend_from_slice(&[0x30u8; 64]);
+        wire.push(2);
+        wire.extend_from_slice(&900u64.to_le_bytes());
+        wire.extend_from_slice(&(fail_log.len() as u32).to_le_bytes());
+        wire.extend_from_slice(fail_log);
+
+        wire.extend_from_slice(&0u32.to_le_bytes()); // 0 accounts
+
+        let frame = decode_spec_frame(&wire)
+            .expect("BSPEC v1 MUST decode 3-state status bytes 0=Unknown, 1=Ok, 2=Failed");
+        let SpecFrame::Delta(delta) = frame else {
+            panic!("expected SpecFrame::Delta");
+        };
+        assert_eq!(delta.txs.len(), 3);
+        assert_eq!(delta.txs[0].outcome, SpecTxOutcome::Unknown);
+        assert!(!delta.txs[0].outcome.is_verified());
+        assert_eq!(delta.txs[0].outcome.as_str(), "unknown");
+
+        assert_eq!(delta.txs[1].outcome, SpecTxOutcome::Ok);
+        assert!(delta.txs[1].outcome.is_verified());
+        assert_eq!(delta.txs[1].outcome.as_str(), "ok");
+
+        assert_eq!(
+            delta.txs[2].outcome,
+            SpecTxOutcome::Failed(Some("custom program error: 0x1".to_string()))
+        );
+        assert!(delta.txs[2].outcome.is_verified());
+        assert_eq!(delta.txs[2].outcome.as_str(), "failed");
+
+        // Roundtrip encode -> decode preserves all 3 states cleanly.
+        let reencoded = encode_spec_frame(&SpecFrame::Delta(delta.clone()));
+        assert_eq!(decode_spec_frame(&reencoded).unwrap(), SpecFrame::Delta(delta));
+
+        // Status byte > 2 MUST be rejected cleanly.
+        let mut bad = wire.clone();
+        bad[47 + 64] = 3;
+        assert!(decode_spec_frame(&bad).is_err());
     }
 }

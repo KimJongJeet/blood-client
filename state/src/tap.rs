@@ -1,11 +1,11 @@
-use crate::db::StateDb;
+use crate::db::{is_bpf_loader_program, StaleMarkPolicy, StateDb};
 use crate::events::{
     EarlyTxEvent, LiveAccountChange, LiveBlockEvent, LiveTxEvent, SubscriptionHub,
 };
 use crate::jito::is_jito_tip_account;
 use crate::proof::{FecSetProof, StoredBlockProof};
 use crate::solana::{
-    parse_transaction, parse_transaction_with_lookup, try_compute_fast_path_with_lookup, ParsedTx,
+    parse_transaction_with_lookup, try_compute_fast_path_with_lookup, ParsedTx,
 };
 use crate::types::{
     decode_pubkey, encode_pubkey, encode_signature, StoredAccount, StoredBlock, StoredTx,
@@ -33,6 +33,7 @@ pub const BTAP_TYPE_EARLY_BATCH: u8 = 3;
 pub const BTAP_TYPE_EARLY_ENTRIES: u8 = 4;
 pub const BTAP_TYPE_SLOT_ABORT: u8 = 5;
 pub const BTAP_TYPE_BLOCK_PROOF: u8 = 6;
+pub const BTAP_TYPE_BLOCK_SHREDS: u8 = 7;
 #[allow(dead_code)]
 pub const EARLY_ENTRIES_FLAG_FEC_RECOVERED: u8 = 1 << 0;
 #[allow(dead_code)]
@@ -51,6 +52,8 @@ const BTAP_SLOT_ABORT_PAYLOAD_LEN: usize = 1 + 8 + 8 + 1; // 18 bytes
 const BTAP_BLOCK_PROOF_FIXED_PAYLOAD_LEN: usize = 1 + 8 + 8 + 8 + 8 + 32 + 32 + 32 + 32 + 4; // 165 bytes
 const BTAP_BLOCK_PROOF_FEC_RECORD_LEN: usize = 32 + 64; // 96 bytes (fec_root[32] | fec_seal[64])
 const BTAP_MAX_BLOCK_PROOF_FEC_SETS: usize = 4_096;
+// type[1] + slot[8] (+ variable shred-leaves body decoded by proof::parse_block_shred_leaves_payload)
+const BTAP_BLOCK_SHREDS_MIN_PAYLOAD_LEN: usize = 1 + 8;
 const BTAP_MAX_FRAME_LEN: usize = 64 * 1024 * 1024; // 64 MiB safety cap
 const MAX_HYDRATION_QUEUE: usize = 4_096;
 const SVM_ACCOUNTS_BATCH_MAX: usize = 100;
@@ -114,6 +117,10 @@ pub enum BtapFrame {
         reason: u8,
     },
     BlockProof(StoredBlockProof),
+    BlockShreds {
+        slot: u64,
+        payload: Vec<u8>,
+    },
 }
 
 /// Summary produced by `process_block` for metrics and downstream stale hydration.
@@ -125,6 +132,7 @@ pub struct BlockProcessReport {
     pub fast_path_accounts: usize,
     pub stale_marked: u64,
     pub hot_stale_keys: Vec<[u8; 32]>,
+    pub priority_alt_keys: Vec<[u8; 32]>,
 }
 
 /// Attempts to decode one complete `BTAP` v1 or v2 frame from the front of `buf`.
@@ -325,12 +333,28 @@ fn decode_btap_v2_payload(payload: &[u8]) -> Result<BtapFrame> {
                 fec_sets,
             }))
         }
+        BTAP_TYPE_BLOCK_SHREDS => {
+            if payload.len() < BTAP_BLOCK_SHREDS_MIN_PAYLOAD_LEN {
+                bail!(
+                    "BTAP BLOCK_SHREDS payload shorter than {} bytes ({} bytes)",
+                    BTAP_BLOCK_SHREDS_MIN_PAYLOAD_LEN,
+                    payload.len()
+                );
+            }
+            let slot = u64::from_le_bytes(payload[1..9].try_into().unwrap());
+            Ok(BtapFrame::BlockShreds {
+                slot,
+                payload: payload[1..].to_vec(),
+            })
+        }
         other => bail!("unsupported BTAP frame type: {other}"),
     }
 }
 
 /// Parses raw Solana wire transactions from an opt-in BTAP v2 `EARLY_BATCH` purely in memory
 /// (without ALT lookups) on the isolated 2-thread `tap-parse` pool.
+///
+/// Unexecuted wire transactions NEVER emit fabricated program logs (`logs: Vec::new()`).
 #[allow(dead_code)]
 pub fn parse_early_batch_events(raw_txs: Vec<Vec<u8>>) -> Vec<EarlyTxEvent> {
     if raw_txs.is_empty() {
@@ -346,7 +370,7 @@ pub fn parse_early_batch_events(raw_txs: Vec<Vec<u8>>) -> Vec<EarlyTxEvent> {
                     signature: encode_signature(sig),
                     account_keys: parsed.all_keys.clone(),
                     program_ids: parsed.programs.clone(),
-                    logs: build_tx_logs(&parsed, None),
+                    logs: Vec::new(),
                 })
             })
             .collect()
@@ -354,10 +378,10 @@ pub fn parse_early_batch_events(raw_txs: Vec<Vec<u8>>) -> Vec<EarlyTxEvent> {
 }
 
 /// Parses raw Solana wire transactions from an opt-in BTAP v2 `EARLY_BATCH` on the isolated
-/// 2-thread `tap-parse` pool using `StateDb` ALT resolution (`HotAccountCache` + RocksDB) so v0
-/// Pump.fun / Raydium / Meteora / Jupiter swaps include ALL resolved pool & token keys in
-/// `processed` WebSocket notifications AND returns unique non-vote writable account keys for
-/// mid-slot `HotAccountCache` pre-warming ahead of block completion.
+/// 2-thread `tap-parse` pool using `StateDb`'s in-RAM `AltTableCache` so v0 Pump.fun / Raydium /
+/// Meteora / Jupiter swaps include ALL resolved pool & token keys in `processed` notifications
+/// (with `logs: Vec::new()` — never fabricating logs for unexecuted wire transactions) AND
+/// returns unique non-vote writable account keys for mid-slot `HotAccountCache` pre-warming.
 pub fn parse_early_batch_with_db(
     raw_txs: Vec<Vec<u8>>,
     db: &StateDb,
@@ -372,14 +396,16 @@ pub fn parse_early_batch_with_db(
         raw_txs
             .into_par_iter()
             .filter_map(|raw| {
-                let parsed = parse_transaction(&raw, db)?;
+                let parsed = parse_transaction_with_lookup(&raw, |k| {
+                    db.get_alt_stored_account_cached(k)
+                })?;
                 let event = if collect_events {
                     let sig = parsed.signatures.first()?;
                     Some(EarlyTxEvent {
                         signature: encode_signature(sig),
                         account_keys: parsed.all_keys.clone(),
                         program_ids: parsed.programs.clone(),
-                        logs: build_tx_logs(&parsed, None),
+                        logs: Vec::new(),
                     })
                 } else {
                     None
@@ -550,9 +576,7 @@ fn decode_btap_payload(payload: &[u8]) -> Result<BtapBlock> {
     })
 }
 
-struct PendingPublish {
-    live_block: LiveBlockEvent,
-    live_txs: Vec<LiveTxEvent>,
+struct PendingAccountPublish {
     live_accounts: Vec<LiveAccountChange>,
     watched_need_svm: Vec<[u8; 32]>,
     watched_fallbacks: HashMap<[u8; 32], StoredAccount>,
@@ -560,7 +584,7 @@ struct PendingPublish {
 
 struct PreparedBlockPublish {
     report: BlockProcessReport,
-    publish: Option<PendingPublish>,
+    publish: Option<PendingAccountPublish>,
 }
 
 #[inline]
@@ -595,98 +619,6 @@ fn build_tx_mentions(parsed: &ParsedTx) -> Vec<[u8; 32]> {
     out
 }
 
-/// Generates clean Solana-format program logs for every top-level instruction in a parsed transaction.
-fn build_tx_logs(parsed: &ParsedTx, err: Option<&str>) -> Vec<String> {
-    let mut logs = Vec::with_capacity(parsed.instructions.len() * 3);
-    let last_idx = parsed.instructions.len().saturating_sub(1);
-
-    for (idx, ix) in parsed.instructions.iter().enumerate() {
-        let pidx = ix.program_id_index as usize;
-        if pidx >= parsed.all_keys.len() {
-            continue;
-        }
-        let pid = parsed.all_keys[pidx];
-        let pid_b58 = encode_pubkey(&pid);
-        logs.push(format!("Program {pid_b58} invoke [1]"));
-
-        if pid == SYSTEM_PROGRAM_ID && ix.data.len() >= 4 {
-            let opcode = u32::from_le_bytes(ix.data[0..4].try_into().unwrap());
-            match opcode {
-                0 if ix.data.len() >= 20 => {
-                    let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
-                    let space = u64::from_le_bytes(ix.data[12..20].try_into().unwrap());
-                    logs.push(format!(
-                        "Program log: Instruction: CreateAccount ({lamports} lamports, {space} bytes)"
-                    ));
-                }
-                1 => logs.push("Program log: Instruction: Assign".to_string()),
-                2 if ix.data.len() >= 12 => {
-                    let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
-                    logs.push(format!("Program log: Transfer: {lamports} lamports"));
-                }
-                3 => logs.push("Program log: Instruction: CreateAccountWithSeed".to_string()),
-                4 => logs.push("Program log: Instruction: AdvanceNonceAccount".to_string()),
-                5 => logs.push("Program log: Instruction: WithdrawNonceAccount".to_string()),
-                6 => logs.push("Program log: Instruction: InitializeNonceAccount".to_string()),
-                8 => logs.push("Program log: Instruction: Allocate".to_string()),
-                11 if ix.data.len() >= 12 => {
-                    let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
-                    logs.push(format!("Program log: TransferWithSeed: {lamports} lamports"));
-                }
-                _ => {}
-            }
-        } else if (pid == SPL_TOKEN_PROGRAM_ID || pid == TOKEN_2022_PROGRAM_ID)
-            && !ix.data.is_empty()
-        {
-            match ix.data[0] {
-                0 => logs.push("Program log: Instruction: InitializeMint".to_string()),
-                1 => logs.push("Program log: Instruction: InitializeAccount".to_string()),
-                3 if ix.data.len() >= 9 => {
-                    let amount = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
-                    logs.push(format!("Program log: Instruction: Transfer ({amount})"));
-                }
-                4 => logs.push("Program log: Instruction: Approve".to_string()),
-                5 => logs.push("Program log: Instruction: Revoke".to_string()),
-                6 => logs.push("Program log: Instruction: SetAuthority".to_string()),
-                7 => logs.push("Program log: Instruction: MintTo".to_string()),
-                8 => logs.push("Program log: Instruction: Burn".to_string()),
-                9 => logs.push("Program log: Instruction: CloseAccount".to_string()),
-                10 => logs.push("Program log: Instruction: FreezeAccount".to_string()),
-                11 => logs.push("Program log: Instruction: ThawAccount".to_string()),
-                12 if ix.data.len() >= 10 => {
-                    let amount = u64::from_le_bytes(ix.data[1..9].try_into().unwrap());
-                    let decimals = ix.data[9];
-                    logs.push(format!(
-                        "Program log: Instruction: TransferChecked ({amount}, decimals {decimals})"
-                    ));
-                }
-                13 => logs.push("Program log: Instruction: ApproveChecked".to_string()),
-                14 => logs.push("Program log: Instruction: MintToChecked".to_string()),
-                15 => logs.push("Program log: Instruction: BurnChecked".to_string()),
-                16 => logs.push("Program log: Instruction: InitializeAccount2".to_string()),
-                17 => logs.push("Program log: Instruction: SyncNative".to_string()),
-                18 => logs.push("Program log: Instruction: InitializeAccount3".to_string()),
-                20 => logs.push("Program log: Instruction: InitializeMint2".to_string()),
-                _ => {}
-            }
-        } else if pid == MEMO_V1_PROGRAM_ID || pid == MEMO_V2_PROGRAM_ID {
-            if let Ok(memo) = std::str::from_utf8(&ix.data) {
-                logs.push(format!("Program log: Memo (len {}): {:?}", ix.data.len(), memo));
-            }
-        }
-
-        if let Some(err_str) = err {
-            if idx == last_idx {
-                logs.push(format!("Program {pid_b58} failed: {err_str}"));
-                break;
-            }
-        }
-        logs.push(format!("Program {pid_b58} success"));
-    }
-
-    logs
-}
-
 fn prepare_and_persist_block(
     db: &Arc<StateDb>,
     block: BtapBlock,
@@ -698,34 +630,40 @@ fn prepare_and_persist_block(
     let block_time = block.block_time;
     let has_subs = hub.map_or(false, |h| h.has_live_consumers());
 
-    // 1. Parse all raw transactions on the isolated 2-thread tap-parse Rayon pool (never touching
-    // the global Rayon pool used by concurrent RPC multi-get reads), preserving block `tx_index` order.
-    // Also resolve ALL static + v0 ALT account keys (including partial ALT resolution) in parallel.
-    let parsed_all: Vec<(u32, Option<ParsedTx>, Vec<u8>, Vec<[u8; 32]>, Vec<[u8; 32]>, Vec<[u8; 32]>)> =
-        tap_parse_pool().install(|| {
-            block
-                .raw_txs
-                .into_par_iter()
-                .enumerate()
-                .map(|(idx, raw)| {
-                    let parsed = parse_transaction(&raw, db.as_ref());
-                    let (indexed_keys, all_writable, unresolved_alts) = match &parsed {
-                        Some(p) if !p.is_vote_only() => {
-                            db.collect_all_indexed_keys_for_parsed_tx(p)
-                        }
-                        _ => (Vec::new(), Vec::new(), Vec::new()),
-                    };
-                    (
-                        idx as u32,
-                        parsed,
-                        raw,
-                        indexed_keys,
-                        all_writable,
-                        unresolved_alts,
-                    )
-                })
-                .collect()
-        });
+    // 1. Parse all raw transactions on the isolated 2-thread tap-parse Rayon pool using `StateDb`'s
+    // in-RAM 64-shard `AltTableCache` (zero repeated RocksDB ALT lookups across 400+ block txs),
+    // preserving exact block `tx_index` order and resolving ALL static + v0 ALT keys.
+    let parsed_all: Vec<(
+        u32,
+        Option<ParsedTx>,
+        Vec<u8>,
+        Vec<[u8; 32]>,
+        Vec<[u8; 32]>,
+        Vec<[u8; 32]>,
+    )> = tap_parse_pool().install(|| {
+        block
+            .raw_txs
+            .into_par_iter()
+            .enumerate()
+            .map(|(idx, raw)| {
+                let parsed = parse_transaction_with_lookup(&raw, |k| {
+                    db.get_alt_stored_account_cached(k)
+                });
+                let (indexed_keys, all_writable, unresolved_alts) = match &parsed {
+                    Some(p) if !p.is_vote_only() => db.collect_all_indexed_keys_for_parsed_tx(p),
+                    _ => (Vec::new(), Vec::new(), Vec::new()),
+                };
+                (
+                    idx as u32,
+                    parsed,
+                    raw,
+                    indexed_keys,
+                    all_writable,
+                    unresolved_alts,
+                )
+            })
+            .collect()
+    });
 
     let mut stored_txs: Vec<StoredTx> = Vec::with_capacity(parsed_all.len() / 3 + 1);
     let mut indexed_keys_per_tx: Vec<Vec<[u8; 32]>> = Vec::with_capacity(parsed_all.len() / 3 + 1);
@@ -736,6 +674,8 @@ fn prepare_and_persist_block(
     let mut signatures: Vec<String> = Vec::with_capacity(parsed_all.len() / 3 + 1);
     let mut non_vote_parsed: Vec<ParsedTx> = Vec::new();
     let mut vote_writable: Vec<[u8; 32]> = Vec::new();
+    let has_vote_subs = hub.map_or(false, |h| h.has_vote_subs());
+    let mut vote_raw_txs: Vec<Vec<u8>> = Vec::new();
     let mut live_txs: Vec<LiveTxEvent> = if has_subs {
         Vec::with_capacity(parsed_all.len())
     } else {
@@ -751,24 +691,28 @@ fn prepare_and_persist_block(
             if let Some(&fee_payer) = parsed.signers.first() {
                 vote_writable.push(fee_payer);
             }
+            if has_vote_subs {
+                vote_raw_txs.push(raw);
+            }
             if has_subs {
                 live_txs.push(LiveTxEvent {
                     signature: parsed.signatures[0],
                     slot,
                     err: None,
                     mentions: build_tx_mentions(&parsed),
-                    logs: build_tx_logs(&parsed, None),
+                    logs: Vec::new(),
                     is_vote: true,
                 });
             }
             continue;
         }
+        let sig = parsed.signatures[0];
         for alt_pk in unresolved_alts {
+            db.record_pending_alt_reindex(alt_pk, sig);
             if unresolved_alt_seen.insert(alt_pk) {
                 unresolved_alt_keys.push(alt_pk);
             }
         }
-        let sig = parsed.signatures[0];
         signatures.push(encode_signature(&sig));
         stored_txs.push(StoredTx {
             signature: sig,
@@ -789,7 +733,7 @@ fn prepare_and_persist_block(
                 slot,
                 err: None,
                 mentions: indexed_keys.clone(),
-                logs: build_tx_logs(&parsed, None),
+                logs: Vec::new(),
                 is_vote: false,
             });
         }
@@ -798,12 +742,34 @@ fn prepare_and_persist_block(
         non_vote_parsed.push(parsed);
     }
 
-    // 1a. Feed Sovereign Light Protocol ZK-Compression Watcher from every verified block.
+    let blockhash_b58 = encode_pubkey(&block.blockhash);
+
+    // 1a. Publish lightweight block/slot/signature WebSocket notifications IMMEDIATELY after RAM-only
+    // transaction parsing — strictly BEFORE synchronous RocksDB `put_block_and_txs_with_keys`,
+    // `put_accounts_batch`, and `mark_accounts_stale` disk writes! (Eliminates ~90ms WS regression.)
+    if has_subs {
+        if let Some(hub_ref) = hub {
+            let live_block = LiveBlockEvent {
+                slot,
+                parent_slot: block.parent_slot,
+                blockhash: blockhash_b58.clone(),
+                block_time,
+                tx_count: block.tx_count,
+                signatures: signatures.clone(),
+            };
+            hub_ref.publish_block(&live_block, &live_txs, &[]);
+            if !vote_raw_txs.is_empty() {
+                hub_ref.publish_votes_from_raw_txs(&vote_raw_txs);
+            }
+        }
+    }
+
+    // 1b. Feed Sovereign Light Protocol ZK-Compression Watcher from every verified block.
     if let Some(zk_ref) = zk {
         zk_ref.observe_block(slot, block_time, &non_vote_parsed);
     }
 
-    // 1b. Feed zero-hop in-process FeeOracle AND TipFloorOracle from every indexed block,
+    // 1c. Feed zero-hop in-process FeeOracle AND TipFloorOracle from every indexed block,
     // even when zero WebSocket/gRPC clients are subscribed.
     if let Some(hub_ref) = hub {
         let mut fee_samples: Vec<(u64, Vec<[u8; 32]>)> = Vec::with_capacity(non_vote_parsed.len());
@@ -841,7 +807,7 @@ fn prepare_and_persist_block(
 
     let stored_block = StoredBlock {
         slot,
-        blockhash: encode_pubkey(&block.blockhash),
+        blockhash: blockhash_b58,
         parent_slot: block.parent_slot,
         block_time,
         tx_count: block.tx_count,
@@ -858,6 +824,7 @@ fn prepare_and_persist_block(
         fast_path_accounts: 0,
         stale_marked: 0,
         hot_stale_keys: Vec::new(),
+        priority_alt_keys: unresolved_alt_keys.clone(),
     };
 
     let mut fast_path_updates: Vec<([u8; 32], StoredAccount)> = Vec::new();
@@ -917,10 +884,40 @@ fn prepare_and_persist_block(
         let mut poisoned: HashSet<[u8; 32]> = HashSet::new();
         let mut hot_stale: Vec<[u8; 32]> = Vec::new();
         let mut hot_stale_seen: HashSet<[u8; 32]> = HashSet::new();
+        let mut allow_bpf_loader_data: HashSet<[u8; 32]> = HashSet::new();
+        let mut token_mint_owner_invoked: HashSet<[u8; 32]> = HashSet::new();
 
-        for (parsed, wkeys) in non_vote_parsed.iter().zip(non_vote_writable_per_tx.iter()) {
+        for ((parsed, wkeys), tx_all_keys) in non_vote_parsed
+            .iter()
+            .zip(non_vote_writable_per_tx.iter())
+            .zip(indexed_keys_per_tx.iter())
+        {
             let touches_poisoned = wkeys.iter().any(|k| poisoned.contains(k));
+            let record_stale_policy_for_tx = |wkeys: &[[u8; 32]],
+                                              allow_loader: &mut HashSet<[u8; 32]>,
+                                              allow_mint: &mut HashSet<[u8; 32]>| {
+                let invokes_loader = parsed.programs.iter().any(is_bpf_loader_program);
+                let has_token_prog = tx_all_keys
+                    .iter()
+                    .any(|k| *k == SPL_TOKEN_PROGRAM_ID || *k == TOKEN_2022_PROGRAM_ID);
+                if invokes_loader {
+                    for &k in wkeys {
+                        allow_loader.insert(k);
+                    }
+                }
+                if has_token_prog {
+                    for &k in wkeys {
+                        allow_mint.insert(k);
+                    }
+                }
+            };
+
             if touches_poisoned || !is_fast_path_candidate_tx(parsed) {
+                record_stale_policy_for_tx(
+                    wkeys,
+                    &mut allow_bpf_loader_data,
+                    &mut token_mint_owner_invoked,
+                );
                 for &k in wkeys {
                     overlay.remove(&k);
                     poisoned.insert(k);
@@ -948,6 +945,11 @@ fn prepare_and_persist_block(
                     overlay.insert(k, acct);
                 }
             } else {
+                record_stale_policy_for_tx(
+                    wkeys,
+                    &mut allow_bpf_loader_data,
+                    &mut token_mint_owner_invoked,
+                );
                 for &k in wkeys {
                     overlay.remove(&k);
                     poisoned.insert(k);
@@ -976,7 +978,11 @@ fn prepare_and_persist_block(
         all_stale.extend_from_slice(&hot_stale);
         all_stale.extend_from_slice(&vote_writable);
         if !all_stale.is_empty() {
-            report.stale_marked = db.mark_accounts_stale(&all_stale, slot)?;
+            let policy = StaleMarkPolicy {
+                allow_bpf_loader_data: &allow_bpf_loader_data,
+                token_mint_owner_invoked: Some(&token_mint_owner_invoked),
+            };
+            report.stale_marked = db.mark_accounts_stale_with_policy(&all_stale, slot, &policy)?;
         }
         // Queue any missing/unextended ALT accounts for Blood SVM hydration so future v0 txs
         // resolve all lookup entries without marking read-only ALTs stale in `CF_ACCOUNTS`.
@@ -988,25 +994,16 @@ fn prepare_and_persist_block(
         report.hot_stale_keys = hot_stale;
     }
 
-    // 4. Assemble live WebSocket event payload ONLY when at least one subscriber is active.
+    // 4. Assemble live account/program WebSocket deltas ONLY when account/program subs exist.
     let publish = if has_subs {
         if let Some(hub_ref) = hub {
-            let live_block = LiveBlockEvent {
-                slot: stored_block.slot,
-                parent_slot: stored_block.parent_slot,
-                blockhash: stored_block.blockhash,
-                block_time: stored_block.block_time,
-                tx_count: stored_block.tx_count,
-                signatures: stored_block.signatures,
-            };
-
             let watched_accounts = hub_ref.watched_accounts();
             let has_program_subs = hub_ref.has_program_subs();
-            let mut live_accounts: Vec<LiveAccountChange> = Vec::new();
-            let mut watched_need_svm: Vec<[u8; 32]> = Vec::new();
-            let mut watched_fallbacks: HashMap<[u8; 32], StoredAccount> = HashMap::new();
-
             if !watched_accounts.is_empty() || has_program_subs {
+                let mut live_accounts: Vec<LiveAccountChange> = Vec::new();
+                let mut watched_need_svm: Vec<[u8; 32]> = Vec::new();
+                let mut watched_fallbacks: HashMap<[u8; 32], StoredAccount> = HashMap::new();
+
                 let watched_account_set: HashSet<[u8; 32]> =
                     watched_accounts.into_iter().collect();
                 let watched_program_set: HashSet<[u8; 32]> = if has_program_subs {
@@ -1030,8 +1027,8 @@ fn prepare_and_persist_block(
                 let mut prog_candidates: Vec<[u8; 32]> = Vec::new();
                 let mut prog_seen: HashSet<[u8; 32]> = HashSet::new();
 
-                for parsed in &non_vote_parsed {
-                    for &k in &parsed.writable {
+                for wkeys in &non_vote_writable_per_tx {
+                    for &k in wkeys {
                         if fast_path_keys.contains(&k) {
                             continue;
                         }
@@ -1097,15 +1094,15 @@ fn prepare_and_persist_block(
                         }
                     }
                 }
-            }
 
-            Some(PendingPublish {
-                live_block,
-                live_txs,
-                live_accounts,
-                watched_need_svm,
-                watched_fallbacks,
-            })
+                Some(PendingAccountPublish {
+                    live_accounts,
+                    watched_need_svm,
+                    watched_fallbacks,
+                })
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -1154,11 +1151,9 @@ pub fn process_block_with_zk(
                 pending.live_accounts.push(stored_account_to_live(*key, &acct));
             }
         }
-        hub_arc.publish_block(
-            &pending.live_block,
-            &pending.live_txs,
-            &pending.live_accounts,
-        );
+        if !pending.live_accounts.is_empty() {
+            hub_arc.publish_accounts(&pending.live_accounts);
+        }
     }
 
     Ok(prepared.report)
@@ -1171,6 +1166,23 @@ struct StaleHydrationQueue {
 }
 
 impl StaleHydrationQueue {
+    /// Pushes high-priority keys (unresolved v0 Address Lookup Tables) to the very front of the
+    /// hydration queue so missing/extended ALTs hydrate ahead of ordinary writable accounts.
+    fn push_front_priority(&mut self, keys: &[[u8; 32]]) {
+        for &k in keys.iter().rev() {
+            if self.queued.contains(&k) {
+                continue;
+            }
+            if self.queue.len() >= MAX_HYDRATION_QUEUE {
+                if let Some(evicted) = self.queue.pop_back() {
+                    self.queued.remove(&evicted);
+                }
+            }
+            self.queued.insert(k);
+            self.queue.push_front(k);
+        }
+    }
+
     fn push_many(&mut self, keys: &[[u8; 32]]) {
         for &k in keys {
             if self.queued.contains(&k) {
@@ -1534,15 +1546,13 @@ fn spawn_ordered_block_committer(
                 Ok(Ok(prepared)) => {
                     let report = prepared.report;
 
-                    // Decouple WebSocket fanout from Blood SVM latency:
-                    // publish slot/block/logs/signature + fast-path accounts IMMEDIATELY,
-                    // then hydrate exotic watched accounts asynchronously in a bounded task.
+                    // Slot/block/signature notifications were already published inside
+                    // `prepare_and_persist_block` BEFORE synchronous RocksDB writes; now emit
+                    // fast-path account deltas and hydrate exotic watched accounts asynchronously.
                     if let Some(pending) = prepared.publish {
-                        hub.publish_block(
-                            &pending.live_block,
-                            &pending.live_txs,
-                            &pending.live_accounts,
-                        );
+                        if !pending.live_accounts.is_empty() {
+                            hub.publish_accounts(&pending.live_accounts);
+                        }
 
                         if !pending.watched_need_svm.is_empty() {
                             let watched_keys = pending.watched_need_svm;
@@ -1596,10 +1606,15 @@ fn spawn_ordered_block_committer(
                         }
                     }
 
-                    // Wake hydration worker immediately on any dirty account (no 100-item / 200ms stall).
-                    if !report.hot_stale_keys.is_empty() {
+                    // Wake hydration worker immediately on any unresolved ALT (front priority) or dirty account.
+                    if !report.priority_alt_keys.is_empty() || !report.hot_stale_keys.is_empty() {
                         if let Ok(mut q) = hydration_queue.lock() {
-                            q.push_many(&report.hot_stale_keys);
+                            if !report.priority_alt_keys.is_empty() {
+                                q.push_front_priority(&report.priority_alt_keys);
+                            }
+                            if !report.hot_stale_keys.is_empty() {
+                                q.push_many(&report.hot_stale_keys);
+                            }
                         }
                         hydration_notify.notify_one();
                     }
@@ -1827,7 +1842,24 @@ pub async fn run_tap_loop(
                                             }
                                         });
                                     }
+                                    BtapFrame::BlockShreds { slot, payload } => {
+                                        let db_shreds = Arc::clone(&db);
+                                        tokio::task::spawn_blocking(move || {
+                                            if let Err(err) =
+                                                db_shreds.put_block_shred_leaves(slot, &payload)
+                                            {
+                                                warn!(
+                                                    slot,
+                                                    error = %err,
+                                                    "failed to persist BSHM BLOCK_SHREDS into CF_PROOFS"
+                                                );
+                                            }
+                                        });
+                                    }
                                     BtapFrame::Block(block) => {
+                                        if !tap_early && hub.has_processed_subs() {
+                                            hub.publish_early_slot(block.slot, block.parent_slot);
+                                        }
                                         if block_tx.send(block).await.is_err() {
                                             warn!("ordered BTAP block committer stopped unexpectedly");
                                             return;
@@ -1985,8 +2017,26 @@ pub async fn run_tap_loop(
                                             }
                                         });
                                     }
+                                    Ok(Some(BtapFrame::BlockShreds { slot, payload })) => {
+                                        backoff_ms = 500;
+                                        let db_shreds = Arc::clone(&db);
+                                        tokio::task::spawn_blocking(move || {
+                                            if let Err(err) =
+                                                db_shreds.put_block_shred_leaves(slot, &payload)
+                                            {
+                                                warn!(
+                                                    slot,
+                                                    error = %err,
+                                                    "failed to persist HTTP BTAP BLOCK_SHREDS into CF_PROOFS"
+                                                );
+                                            }
+                                        });
+                                    }
                                     Ok(Some(BtapFrame::Block(block))) => {
                                         backoff_ms = 500;
+                                        if !tap_early && hub.has_processed_subs() {
+                                            hub.publish_early_slot(block.slot, block.parent_slot);
+                                        }
                                         // Hand off immediately to the dedicated ordered committer task so
                                         // `run_tap_loop` keeps reading `EARLY_SLOT` / `EARLY_BATCH` for slot S+1
                                         // with 0 ms freeze.
@@ -2397,42 +2447,35 @@ mod tests {
             encode_pubkey(&[0xEE; 32])
         );
 
-        // 3. logsNotification for alice (synthetic invoke/success lines are stripped for unexecuted txs,
-        //    preserving decoded transfer instruction details without fabricating success lines)
-        let alice_log = messages
-            .iter()
-            .find(|m| {
-                m["method"] == "logsNotification" && m["params"]["subscription"] == logs_alice_sub
-            })
-            .expect("missing alice logsNotification");
-        assert_eq!(
-            alice_log["params"]["result"]["value"]["signature"],
-            encode_signature(&sig_ab)
+        // 3 & 4. Unexecuted wire transactions NEVER emit fabricated logsNotification messages
+        //        (real execution logs arrive exclusively from SVM execution via publish_spec_delta).
+        let alice_log = messages.iter().find(|m| {
+            m["method"] == "logsNotification" && m["params"]["subscription"] == logs_alice_sub
+        });
+        assert!(
+            alice_log.is_none(),
+            "unexecuted wire block must not emit fabricated alice logsNotification"
         );
-        let logs_arr = alice_log["params"]["result"]["value"]["logs"]
-            .as_array()
-            .unwrap();
-        assert_eq!(logs_arr, &[serde_json::json!("Program log: Transfer: 1000000 lamports")]);
-
-        // 4. logsNotification AllWithVotes receives non-empty sanitized log events (never fabricated
-        //    invoke/success-only events for unexecuted vote/DEX txs)
         let all_votes_logs: Vec<_> = messages
             .iter()
             .filter(|m| {
                 m["method"] == "logsNotification" && m["params"]["subscription"] == logs_votes_sub
             })
             .collect();
-        assert_eq!(all_votes_logs.len(), 1);
+        assert!(
+            all_votes_logs.is_empty(),
+            "unexecuted wire block must not emit fabricated AllWithVotes logsNotification"
+        );
 
-        // 5. One-shot signatureNotification fired for tx_ab
-        let sig_msg = messages
-            .iter()
-            .find(|m| {
-                m["method"] == "signatureNotification" && m["params"]["subscription"] == sig_sub
-            })
-            .expect("missing signatureNotification");
-        assert_eq!(sig_msg["params"]["result"]["context"]["slot"], 701);
-        assert!(sig_msg["params"]["result"]["value"]["err"].is_null());
+        // 5. Unexecuted wire transactions MUST NOT fire unverified `err: null` signatureNotification
+        //    (genuine verdicts fire via publish_spec_delta once Blood SVM executes the tx).
+        let sig_msg = messages.iter().find(|m| {
+            m["method"] == "signatureNotification" && m["params"]["subscription"] == sig_sub
+        });
+        assert!(
+            sig_msg.is_none(),
+            "unexecuted wire block must not emit unverified err:null signatureNotification"
+        );
 
         // 6. accountNotification for fast-path mutated alice (10_000_000 - 5_000 - 1_000_000)
         let alice_acct_msg = messages
@@ -2477,7 +2520,7 @@ mod tests {
             2_500_000
         );
 
-        assert!(hub.stats().notifications_sent >= 8);
+        assert!(hub.stats().notifications_sent >= 5);
     }
 
     fn build_tx_with_cu_price(
@@ -2619,10 +2662,10 @@ mod tests {
                 assert_eq!(events[0].signature, encode_signature(&[0x91u8; 64]));
                 assert!(events[0].account_keys.contains(&alice));
                 assert!(events[0].program_ids.contains(&SYSTEM_PROGRAM_ID));
-                assert!(events[0]
-                    .logs
-                    .iter()
-                    .any(|l| l.contains("Transfer: 100000 lamports")));
+                assert!(
+                    events[0].logs.is_empty(),
+                    "early batch must never fabricate logs from wire instruction bytes"
+                );
             }
             other => panic!("expected EarlyBatch, got {other:?}"),
         }
@@ -2840,10 +2883,14 @@ mod tests {
         let early_tx = make_xfer(0xC4, alice, bob, 100_000);
         let (early_events, _) = parse_early_batch_with_db(vec![early_tx], db.as_ref(), true, false);
         assert_eq!(early_events.len(), 1);
+        assert!(
+            early_events[0].logs.is_empty(),
+            "early shred batch must not emit synthetic logs"
+        );
         hub.publish_early_slot(1_004, 1_003);
         hub.publish_early_batch(1_004, &early_events);
 
-        // Processed EARLY_SLOT WS notification and EARLY_BATCH gRPC event for slot 1004 arrive immediately!
+        // Processed EARLY_SLOT WS notification and EARLY_SLOT gRPC event for slot 1004 arrive immediately!
         let mut saw_early_slot = false;
         for _ in 0..8 {
             let raw = tokio::time::timeout(Duration::from_millis(200), ws_rx.recv())
@@ -2858,22 +2905,20 @@ mod tests {
         }
         assert!(saw_early_slot, "expected immediate EARLY_SLOT notification for slot 1004");
 
-        let mut saw_early_batch = false;
+        let mut saw_early_slot_grpc = false;
         for _ in 0..8 {
             let ev = tokio::time::timeout(Duration::from_millis(200), grpc_rx.recv())
                 .await
-                .expect("EARLY_BATCH gRPC event should arrive immediately")
+                .expect("EARLY_SLOT gRPC event should arrive immediately")
                 .expect("grpc msg");
-            if let GrpcStreamEvent::EarlyBatch { slot, txs } = ev.as_ref() {
-                if *slot == 1_004 {
-                    assert_eq!(txs.len(), 1);
-                    assert!(txs[0].logs.is_empty(), "early shred batch must not emit synthetic logs");
-                    saw_early_batch = true;
+            if let GrpcStreamEvent::EarlySlot { slot, parent } = ev.as_ref() {
+                if *slot == 1_004 && *parent == 1_003 {
+                    saw_early_slot_grpc = true;
                     break;
                 }
             }
         }
-        assert!(saw_early_batch, "expected immediate EARLY_BATCH gRPC event for slot 1004");
+        assert!(saw_early_slot_grpc, "expected immediate EARLY_SLOT gRPC event for slot 1004");
 
         // Drop sender and await committer drain to verify strict sequential commits.
         drop(block_tx);
@@ -3229,5 +3274,567 @@ mod tests {
         assert!(payer_acct.stale);
         assert!(!payer_acct.sure);
         assert_eq!(payer_acct.lamports, 50_000_000);
+    }
+
+    #[test]
+    fn tdd_4b_unexecuted_block_and_early_batch_emit_zero_fabricated_logs() {
+        use crate::events::LogsFilter;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+
+        let alice = [0x41u8; 32];
+        let bob = [0x42u8; 32];
+        let mut xfer = Vec::new();
+        xfer.extend_from_slice(&2u32.to_le_bytes());
+        xfer.extend_from_slice(&1_000_000u64.to_le_bytes());
+        let tx = build_simple_legacy_tx(0xE7, alice, bob, SYSTEM_PROGRAM_ID, &xfer);
+
+        // Early batch must NEVER fabricate logs from wire instruction bytes.
+        let early_events = parse_early_batch_events(vec![tx.clone()]);
+        assert_eq!(early_events.len(), 1);
+        assert!(
+            early_events[0].logs.is_empty(),
+            "parse_early_batch_events must not fabricate logs"
+        );
+        let (early_db_events, _) =
+            parse_early_batch_with_db(vec![tx.clone()], db.as_ref(), true, false);
+        assert_eq!(early_db_events.len(), 1);
+        assert!(
+            early_db_events[0].logs.is_empty(),
+            "parse_early_batch_with_db must not fabricate logs"
+        );
+
+        let (cid, mut rx) = hub.register_client().unwrap();
+        let _sub_all = hub.subscribe_logs(cid, LogsFilter::AllWithVotes).unwrap();
+        let _sub_alice = hub.subscribe_logs(cid, LogsFilter::Mentions(alice)).unwrap();
+
+        let blk = BtapBlock {
+            slot: 2_001,
+            parent_slot: 2_000,
+            block_time: 1_760_002_001,
+            blockhash: [0x12; 32],
+            tx_count: 1,
+            raw_txs: vec![tx],
+        };
+        process_block(&db, blk, false, Some(Arc::clone(&hub))).unwrap();
+
+        let mut logs_msgs = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if v["method"] == "logsNotification" {
+                logs_msgs.push(v);
+            }
+        }
+        assert!(
+            logs_msgs.is_empty(),
+            "unexecuted wire block must NEVER emit fabricated logsNotification, got: {logs_msgs:?}"
+        );
+    }
+
+    #[test]
+    fn tdd_4f_post_snapshot_and_extended_alt_hydration_backfills_missing_addr_sigs() {
+        use crate::types::ALT_PROGRAM_ID;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+
+        let payer = [0x31u8; 32];
+        let dex_prog = [0x32u8; 32];
+        let target_mint = [0x33u8; 32];
+        let new_alt = [0x71u8; 32]; // absent when block arrives!
+        let ext_alt = [0x72u8; 32]; // only 1 entry when block arrives, extended to 2 later!
+        let existing_entry = [0x81u8; 32];
+
+        let mut old_ext_alt_data = vec![0u8; 56 + 32];
+        old_ext_alt_data[56..88].copy_from_slice(&existing_entry);
+
+        db.bulk_put_snapshot_batch(&[(
+            ext_alt,
+            StoredAccount {
+                slot: 3_000,
+                lamports: 1_500_000,
+                owner: ALT_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: old_ext_alt_data,
+            },
+        )])
+        .unwrap();
+        db.set_snapshot_ready(3_000).unwrap();
+
+        let mk_v0 = |sig_byte: u8, alt_pk: [u8; 32], ro_idx: u8| {
+            let mut raw = Vec::new();
+            raw.push(1);
+            raw.extend_from_slice(&[sig_byte; 64]);
+            raw.push(0x80);
+            raw.push(1);
+            raw.push(0);
+            raw.push(1);
+            raw.push(2);
+            raw.extend_from_slice(&payer);
+            raw.extend_from_slice(&dex_prog);
+            raw.extend_from_slice(&[0xEE; 32]);
+            raw.push(1);
+            raw.push(1);
+            raw.push(2);
+            raw.push(0);
+            raw.push(2);
+            raw.push(1);
+            raw.push(0xAA);
+            raw.push(1);
+            raw.extend_from_slice(&alt_pk);
+            raw.push(0);
+            raw.push(1);
+            raw.push(ro_idx);
+            raw
+        };
+
+        let tx_new_alt = mk_v0(0xA1, new_alt, 0);
+        let tx_ext_alt = mk_v0(0xA2, ext_alt, 1);
+
+        let blk = BtapBlock {
+            slot: 3_001,
+            parent_slot: 3_000,
+            block_time: 1_760_003_001,
+            blockhash: [0x55; 32],
+            tx_count: 2,
+            raw_txs: vec![tx_new_alt, tx_ext_alt],
+        };
+        process_block(&db, blk, false, None).unwrap();
+
+        // Both txs are in CF_TXS and indexed for static key `payer`.
+        assert_eq!(
+            db.get_signatures_for_address(&payer, 10, None, None)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Now Blood SVM hydrates `new_alt` (with target_mint at index 0) and `ext_alt` (extended with target_mint at index 1).
+        let mut new_alt_data = vec![0u8; 56 + 32];
+        new_alt_data[56..88].copy_from_slice(&target_mint);
+        let mut full_ext_alt_data = vec![0u8; 56 + 64];
+        full_ext_alt_data[56..88].copy_from_slice(&existing_entry);
+        full_ext_alt_data[88..120].copy_from_slice(&target_mint);
+
+        let svm_json = format!(
+            r#"{{"slot":3001,"accounts":[{{"slot":3001,"known":true,"sure":true,"stale":false,"changedSlot":3001,"account":{{"lamports":1500000,"owner":"{}","executable":false,"dataBase64":"{}"}}}},{{"slot":3001,"known":true,"sure":true,"stale":false,"changedSlot":3001,"account":{{"lamports":1500000,"owner":"{}","executable":false,"dataBase64":"{}"}}}}]}}"#,
+            encode_pubkey(&ALT_PROGRAM_ID),
+            base64::engine::general_purpose::STANDARD.encode(&new_alt_data),
+            encode_pubkey(&ALT_PROGRAM_ID),
+            base64::engine::general_purpose::STANDARD.encode(&full_ext_alt_data),
+        );
+        apply_svm_accounts_response(&db, &[new_alt, ext_alt], svm_json.as_bytes()).unwrap();
+
+        // After ALT hydration, BOTH previously-unresolved txs MUST appear for `target_mint`!
+        let sigs = db
+            .get_signatures_for_address(&target_mint, 10, None, None)
+            .unwrap();
+        assert_eq!(
+            sigs.len(),
+            2,
+            "missing transactions whose v0 ALTs hydrated after block arrival"
+        );
+    }
+
+    #[test]
+    fn tdd_4g_tap_block_never_marks_cpi_executable_programs_wsol_or_readonly_usdc_stale() {
+        use crate::solana::BPF_LOADER_UPGRADEABLE;
+        use crate::types::{decode_base58_32, WRAPPED_SOL_MINT};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+
+        let payer = [0x11u8; 32];
+        let user_ata = [0x12u8; 32];
+        let router_prog = [0x91u8; 32];
+        let pump_fun_prog = decode_base58_32("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
+        let pump_programdata = [0x92u8; 32];
+        let usdc_mint = decode_base58_32("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
+        let bpf_loader_2 = decode_base58_32("BPFLoader2111111111111111111111111111111111");
+
+        let mut mint_data = vec![0u8; 82];
+        mint_data[44] = 6;
+        mint_data[45] = 1;
+
+        db.bulk_put_snapshot_batch(&[
+            (
+                payer,
+                StoredAccount {
+                    slot: 4_000,
+                    lamports: 10_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                user_ata,
+                StoredAccount {
+                    slot: 4_000,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![1u8; 165],
+                },
+            ),
+            (
+                SPL_TOKEN_PROGRAM_ID,
+                StoredAccount {
+                    slot: 4_000,
+                    lamports: 1_141_440,
+                    owner: bpf_loader_2,
+                    executable: true,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![0xAA; 64],
+                },
+            ),
+            (
+                TOKEN_2022_PROGRAM_ID,
+                StoredAccount {
+                    slot: 4_000,
+                    lamports: 1_141_440,
+                    owner: BPF_LOADER_UPGRADEABLE,
+                    executable: true,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![2, 0, 0, 0],
+                },
+            ),
+            (
+                pump_fun_prog,
+                StoredAccount {
+                    slot: 4_000,
+                    lamports: 1_141_440,
+                    owner: BPF_LOADER_UPGRADEABLE,
+                    executable: true,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![2, 0, 0, 0],
+                },
+            ),
+            (
+                pump_programdata,
+                StoredAccount {
+                    slot: 4_000,
+                    lamports: 9_000_000,
+                    owner: BPF_LOADER_UPGRADEABLE,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![3, 0, 0, 0, 9, 9],
+                },
+            ),
+            (
+                WRAPPED_SOL_MINT,
+                StoredAccount {
+                    slot: 4_000,
+                    lamports: 1_461_600,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: mint_data.clone(),
+                },
+            ),
+            (
+                usdc_mint,
+                StoredAccount {
+                    slot: 4_000,
+                    lamports: 1_461_600,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: mint_data,
+                },
+            ),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(4_000).unwrap();
+
+        // Tx 1: Sloppy DEX CPI tx marking Tokenkeg, Token-2022, pump.fun, pump_programdata, wSOL
+        // as writable, and `usdc_mint` as readonly!
+        let mut sloppy_cpi_tx = Vec::new();
+        sloppy_cpi_tx.push(1); // 1 sig
+        sloppy_cpi_tx.extend_from_slice(&[0xB1u8; 64]);
+        sloppy_cpi_tx.push(1); // num_req_sigs
+        sloppy_cpi_tx.push(0); // num_ro_signed
+        sloppy_cpi_tx.push(2); // num_ro_unsigned (usdc_mint, router_prog)
+        sloppy_cpi_tx.push(9); // 9 static keys (0..7 writable, 7..9 readonly)
+        sloppy_cpi_tx.extend_from_slice(&payer); // 0 writable
+        sloppy_cpi_tx.extend_from_slice(&user_ata); // 1 writable
+        sloppy_cpi_tx.extend_from_slice(&SPL_TOKEN_PROGRAM_ID); // 2 writable CPI program!
+        sloppy_cpi_tx.extend_from_slice(&TOKEN_2022_PROGRAM_ID); // 3 writable CPI program!
+        sloppy_cpi_tx.extend_from_slice(&pump_fun_prog); // 4 writable CPI program!
+        sloppy_cpi_tx.extend_from_slice(&pump_programdata); // 5 writable ProgramData without BPF Loader!
+        sloppy_cpi_tx.extend_from_slice(&WRAPPED_SOL_MINT); // 6 writable wSOL mint!
+        sloppy_cpi_tx.extend_from_slice(&usdc_mint); // 7 readonly USDC mint
+        sloppy_cpi_tx.extend_from_slice(&router_prog); // 8 readonly invoked router
+        sloppy_cpi_tx.extend_from_slice(&[0xCCu8; 32]); // blockhash
+        sloppy_cpi_tx.push(1); // 1 ix
+        sloppy_cpi_tx.push(8); // router_prog
+        sloppy_cpi_tx.push(8);
+        sloppy_cpi_tx.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        sloppy_cpi_tx.push(2);
+        sloppy_cpi_tx.extend_from_slice(&[0x01, 0x02]);
+
+        // Tx 2: Sloppy tx passing `usdc_mint` as writable WITHOUT `SPL_TOKEN_PROGRAM_ID` in tx keys!
+        let mut sloppy_usdc_tx = Vec::new();
+        sloppy_usdc_tx.push(1);
+        sloppy_usdc_tx.extend_from_slice(&[0xB2u8; 64]);
+        sloppy_usdc_tx.push(1);
+        sloppy_usdc_tx.push(0);
+        sloppy_usdc_tx.push(1); // router_prog readonly
+        sloppy_usdc_tx.push(3);
+        sloppy_usdc_tx.extend_from_slice(&payer);
+        sloppy_usdc_tx.extend_from_slice(&usdc_mint); // marked writable, but Tokenkeg NOT in tx!
+        sloppy_usdc_tx.extend_from_slice(&router_prog);
+        sloppy_usdc_tx.extend_from_slice(&[0xCDu8; 32]);
+        sloppy_usdc_tx.push(1);
+        sloppy_usdc_tx.push(2);
+        sloppy_usdc_tx.push(2);
+        sloppy_usdc_tx.extend_from_slice(&[0, 1]);
+        sloppy_usdc_tx.push(1);
+        sloppy_usdc_tx.push(0x99);
+
+        let block = BtapBlock {
+            slot: 4_001,
+            parent_slot: 4_000,
+            block_time: 1_760_004_001,
+            blockhash: [0xEE; 32],
+            tx_count: 2,
+            raw_txs: vec![sloppy_cpi_tx, sloppy_usdc_tx],
+        };
+        process_block(&db, block, false, None).unwrap();
+
+        // Real writable user accounts ARE marked stale.
+        assert!(db.get_account(&payer).unwrap().unwrap().stale);
+        assert!(db.get_account(&user_ata).unwrap().unwrap().stale);
+
+        // Programs, ProgramData, wSOL, and USDC mint MUST ALL remain fresh (`stale == false, sure == true`)!
+        for must_stay_fresh in [
+            SPL_TOKEN_PROGRAM_ID,
+            TOKEN_2022_PROGRAM_ID,
+            pump_fun_prog,
+            pump_programdata,
+            WRAPPED_SOL_MINT,
+            usdc_mint,
+        ] {
+            let acct = db.get_account(&must_stay_fresh).unwrap().unwrap();
+            assert!(
+                !acct.stale && acct.sure,
+                "account {} must stay fresh, got stale={} sure={}",
+                encode_pubkey(&must_stay_fresh),
+                acct.stale,
+                acct.sure
+            );
+        }
+    }
+
+    #[test]
+    fn tdd_7_btap_v3_decodes_block_shreds_type_7_and_roundtrips_with_proof_parser() {
+        use crate::proof::{
+            encode_block_shred_leaves_payload, parse_block_shred_leaves_payload,
+            BlockIdBranchStep, BlockShredLeavesRecord, StoredDataShredLeaf,
+        };
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+
+        let record = BlockShredLeavesRecord {
+            slot: 555_001,
+            tick_fec_set_index: 3,
+            tick_shred_index_in_set: 31,
+            blockhash_offset: 96,
+            tick_shred_bytes: vec![0x90; 128],
+            tick_branch: vec![BlockIdBranchStep {
+                sibling: [0x11; 20],
+                is_right: true,
+            }],
+            data_shreds: vec![StoredDataShredLeaf {
+                fec_set_index: 0,
+                shred_index_in_set: 4,
+                fec_root: [0x22; 32],
+                fec_seal: [0x33; 64],
+                branch: vec![BlockIdBranchStep {
+                    sibling: [0x44; 20],
+                    is_right: false,
+                }],
+                shred_bytes: vec![0x90; 160],
+            }],
+        };
+
+        let body = encode_block_shred_leaves_payload(&record);
+        let mut frame_payload = Vec::with_capacity(1 + body.len());
+        frame_payload.push(BTAP_TYPE_BLOCK_SHREDS);
+        frame_payload.extend_from_slice(&body);
+
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(BTAP_MAGIC);
+        buf.extend_from_slice(&(frame_payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&frame_payload);
+
+        let decoded = try_decode_btap_v2_frame(&mut buf).unwrap().unwrap();
+        match decoded {
+            BtapFrame::BlockShreds { slot, payload } => {
+                assert_eq!(slot, 555_001);
+                db.put_block_shred_leaves(slot, &payload).unwrap();
+                let loaded = db.get_block_shred_leaves(555_001).unwrap().unwrap();
+                let parsed = parse_block_shred_leaves_payload(&loaded)
+                    .expect("stored BTAP_TYPE_BLOCK_SHREDS payload must decode via proof.rs");
+                assert_eq!(parsed, record);
+            }
+            other => panic!("expected BlockShreds, got {other:?}"),
+        }
+        assert!(buf.is_empty());
+
+        // Truncated payload (< 9 bytes) must fail cleanly.
+        let mut bad = BytesMut::new();
+        bad.extend_from_slice(BTAP_MAGIC);
+        bad.extend_from_slice(&5u32.to_le_bytes());
+        bad.extend_from_slice(&[BTAP_TYPE_BLOCK_SHREDS]);
+        bad.extend_from_slice(&[0u8; 4]);
+        assert!(try_decode_btap_v2_frame(&mut bad).is_err());
+    }
+
+    #[test]
+    fn tdd_4f_fifty_txs_across_blocks_with_missing_alts_all_indexed_and_paginated() {
+        use crate::types::ALT_PROGRAM_ID;
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 64).unwrap());
+
+        let payer = [0x61u8; 32];
+        let target_mint = [0x62u8; 32];
+        let dex_prog = [0x63u8; 32];
+        let alt_late = [0x64u8; 32]; // absent until after all blocks commit!
+
+        let mk_v0 = |sig_byte: u8, alt_pk: [u8; 32]| {
+            let mut raw = Vec::new();
+            raw.push(1);
+            raw.extend_from_slice(&[sig_byte; 64]);
+            raw.push(0x80);
+            raw.push(1);
+            raw.push(0);
+            raw.push(1);
+            raw.push(2);
+            raw.extend_from_slice(&payer);
+            raw.extend_from_slice(&dex_prog);
+            raw.extend_from_slice(&[0xEE; 32]);
+            raw.push(1);
+            raw.push(1);
+            raw.push(2);
+            raw.push(0);
+            raw.push(2);
+            raw.push(1);
+            raw.push(0x77);
+            raw.push(1);
+            raw.extend_from_slice(&alt_pk);
+            raw.push(0);
+            raw.push(1);
+            raw.push(0);
+            raw
+        };
+
+        // 50 txs across 10 blocks: 48 legacy txs touching target_mint + 2 v0 txs referencing `alt_late`.
+        let mut expected_sigs: Vec<[u8; 64]> = Vec::new();
+        for b in 0u64..10u64 {
+            let slot = 6_000 + b;
+            let mut raw_txs = Vec::new();
+            for j in 0u8..5u8 {
+                let id = (b as u8) * 5 + j + 1;
+                expected_sigs.push([id; 64]);
+                if id == 17 || id == 43 {
+                    raw_txs.push(mk_v0(id, alt_late));
+                } else {
+                    raw_txs.push(build_simple_legacy_tx(id, payer, target_mint, dex_prog, &[id]));
+                }
+            }
+            let blk = BtapBlock {
+                slot,
+                parent_slot: slot - 1,
+                block_time: 1_760_006_000 + b as i64,
+                blockhash: [b as u8; 32],
+                tx_count: 5,
+                raw_txs,
+            };
+            process_block(&db, blk, false, None).unwrap();
+        }
+
+        // Before ALT hydration: 48/50 indexed for `target_mint`, 50/50 for `payer`.
+        assert_eq!(
+            db.get_signatures_for_address(&payer, 100, None, None)
+                .unwrap()
+                .len(),
+            50
+        );
+        assert_eq!(
+            db.get_signatures_for_address(&target_mint, 100, None, None)
+                .unwrap()
+                .len(),
+            48
+        );
+
+        // Hydrate `alt_late` containing `target_mint` at index 0 -> automatic backfill!
+        let mut alt_data = vec![0u8; 56 + 32];
+        alt_data[56..88].copy_from_slice(&target_mint);
+        db.put_account(
+            &alt_late,
+            &StoredAccount {
+                slot: 6_010,
+                lamports: 1_500_000,
+                owner: ALT_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: alt_data,
+            },
+        )
+        .unwrap();
+
+        // Now ALL 50/50 transactions appear newest-first and paginate cleanly with `before`!
+        let all_50 = db
+            .get_signatures_for_address(&target_mint, 100, None, None)
+            .unwrap();
+        assert_eq!(all_50.len(), 50);
+        expected_sigs.reverse();
+        let got_sigs: Vec<[u8; 64]> = all_50.iter().map(|e| e.signature).collect();
+        assert_eq!(got_sigs, expected_sigs);
+
+        // Verify `before` cursor pagination walks all 50 in pages of 10 with zero drops/dups.
+        let mut walked = Vec::new();
+        let mut before: Option<[u8; 64]> = None;
+        for _ in 0..6 {
+            let page = db
+                .get_signatures_for_address(&target_mint, 10, before.as_ref(), None)
+                .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            before = Some(page.last().unwrap().signature);
+            for e in page {
+                walked.push(e.signature);
+            }
+        }
+        assert_eq!(walked, expected_sigs);
     }
 }

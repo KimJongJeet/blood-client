@@ -8,8 +8,17 @@ pub const CLIENT_ID: u16 = 0xB10D
 /// The socket tag for gossip itself. A node lists one tag per service it runs.
 pub const SOCKET_GOSSIP: u8 = 0
 
+/// The socket tag for JSON-RPC HTTP (`SOCKET_TAG_RPC`).
+pub const SOCKET_RPC: u8 = 2
+
+/// The socket tag for JSON-RPC WebSocket PubSub (`SOCKET_TAG_RPC_PUBSUB`).
+pub const SOCKET_RPC_PUBSUB: u8 = 3
+
 /// The socket tag for repair: a node answers there when somebody misses a piece of a block.
 pub const SOCKET_REPAIR: u8 = 4
+
+/// Legacy UDP TPU socket tag (`SOCKET_TAG_TPU`, fallback when `SOCKET_DOOR` QUIC is absent).
+pub const SOCKET_TPU_UDP: u8 = 5
 
 /// The socket tag for forwarded transactions over QUIC (`SOCKET_TPU_FORWARDS_QUIC`).
 pub const SOCKET_DOOR_FORWARD: u8 = 7
@@ -49,6 +58,9 @@ pub struct Contact {
     door: Option<std.sys.SocketAddr>
     door_forward: Option<std.sys.SocketAddr>
     tvu: Option<std.sys.SocketAddr>
+    rpc: Option<std.sys.SocketAddr> = .None
+    pubsub: Option<std.sys.SocketAddr> = .None
+    tpu_udp: Option<std.sys.SocketAddr> = .None
     sockets: u16
 }
 
@@ -83,7 +95,10 @@ pub fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> {
         addrs.push(read_ip(mut r)?)
     }
     let gossip: Option<std.sys.SocketAddr> = .None
+    let rpc: Option<std.sys.SocketAddr> = .None
+    let pubsub: Option<std.sys.SocketAddr> = .None
     let repair: Option<std.sys.SocketAddr> = .None
+    let tpu_udp: Option<std.sys.SocketAddr> = .None
     let door: Option<std.sys.SocketAddr> = .None
     let door_forward: Option<std.sys.SocketAddr> = .None
     let tvu: Option<std.sys.SocketAddr> = .None
@@ -97,7 +112,10 @@ pub fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> {
         if tag < 16 { sockets |= 1u16 << tag }
         let addr = std.sys.SocketAddr.from_ip(addrs[index], port.to_u16())
         if tag == SOCKET_GOSSIP { gossip = .Some(addr) }
+        if tag == SOCKET_RPC { rpc = .Some(addr) }
+        if tag == SOCKET_RPC_PUBSUB { pubsub = .Some(addr) }
         if tag == SOCKET_REPAIR { repair = .Some(addr) }
+        if tag == SOCKET_TPU_UDP { tpu_udp = .Some(addr) }
         if tag == SOCKET_DOOR { door = .Some(addr) }
         if tag == SOCKET_DOOR_FORWARD { door_forward = .Some(addr) }
         if tag == SOCKET_TVU { tvu = .Some(addr) }
@@ -107,7 +125,7 @@ pub fn read_contact(mut r: std.bytes.Reader) -> Option<Contact> {
         let size = read_varint(mut r, 16)?
         r.skip(size)?
     }
-    .Some(Contact { key, wallclock, outset, shred_version, version, gossip, repair, door, door_forward, tvu, sockets })
+    .Some(Contact { key, wallclock, outset, shred_version, version, gossip, repair, door, door_forward, tvu, rpc, pubsub, tpu_udp, sockets })
 }
 
 /// Writes a contact record that lists the gossip socket, or no socket at all when `gossip` is

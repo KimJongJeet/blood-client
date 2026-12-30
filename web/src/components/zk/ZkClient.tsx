@@ -34,15 +34,18 @@ export type ZkLookupMethod = "getCompressedAccount" | "getCompressedAccountProof
 export interface PoseidonTreeAudit {
   tree: string;
   label: string;
-  kind: "StateV2" | "AddressV2";
+  treeVersion: "v1" | "v2" | null;
+  kind: "StateV1" | "AddressV1" | "StateV2" | "AddressV2";
   height: number | null;
+  canopyDepth: number | null;
   seq: number | null;
   leaves: number | null;
   presentInStateDb: boolean;
   rootSource: string | null;
-  computedRoot: string;
-  onchainRoot: string;
-  rootMatch: boolean;
+  computedRoot: string | null;
+  onchainRoot: string | null;
+  onchainRootHex: string | null;
+  rootMatch: boolean | null;
 }
 
 export interface CompressedTxItem {
@@ -123,37 +126,66 @@ function asStr(v: unknown): string | null {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
 }
 
+function formatTreeLabel(
+  explicitLabel: string | null,
+  rawName: string | null,
+  kind: PoseidonTreeAudit["kind"],
+  idx: number,
+): string {
+  if (explicitLabel) return explicitLabel;
+  if (rawName) {
+    const key = rawName.toLowerCase();
+    if (key === "v1_state_tree_1") return "Light V1 State Tree #1";
+    if (key === "v1_state_tree_2") return "Light V1 State Tree #2";
+    if (key === "v1_address_tree_1") return "Light V1 Address Tree #1";
+    if (key === "v2_address_tree_1") return "Light V2 Batched Address Tree";
+    if (key === "v2_state_tree_1") return "Light V2 Batched State Tree";
+    return rawName;
+  }
+  return `Light ${kind} #${idx + 1}`;
+}
+
 /**
- * Evaluates canonical V2 Poseidon tree parity (`computed_root == onchain_root`).
- * Requires non-empty trees with non-placeholder roots.
+ * Evaluates independent Poseidon tree parity (`computed_root == onchain_root`).
+ * Never reports a match unless `computedRoot` is genuinely non-null and independently computed.
  */
 export function evaluateTreeRootParity(trees: readonly PoseidonTreeAudit[]): {
   matchedCount: number;
+  auditedCount: number;
+  onchainCount: number;
   totalCount: number;
   allMatch: boolean;
 } {
   const totalCount = trees.length;
   let matchedCount = 0;
+  let auditedCount = 0;
+  let onchainCount = 0;
   for (const t of trees) {
-    if (
-      t.rootMatch &&
-      t.computedRoot !== "—" &&
-      t.onchainRoot !== "—" &&
-      t.computedRoot === t.onchainRoot
-    ) {
-      matchedCount += 1;
+    const hasOnchain = t.onchainRoot !== null && t.onchainRoot !== "—";
+    const hasComputed = t.computedRoot !== null && t.computedRoot !== "—";
+    if (hasOnchain) {
+      onchainCount += 1;
+    }
+    if (hasComputed) {
+      auditedCount += 1;
+      if (hasOnchain && t.rootMatch === true && t.computedRoot === t.onchainRoot) {
+        matchedCount += 1;
+      }
     }
   }
   return {
     matchedCount,
+    auditedCount,
+    onchainCount,
     totalCount,
-    allMatch: totalCount > 0 && matchedCount === totalCount,
+    allMatch: totalCount > 0 && auditedCount === totalCount && matchedCount === totalCount,
   };
 }
 
 /**
  * Normalizes `/v1/zk/status` JSON payloads strictly from live API data.
- * Never fabricates mock Merkle trees, live proof counts, or synthetic Groth16 verify timings.
+ * Never copies `onchainRoot` into `computedRoot` and never fabricates matches,
+ * tree counters, or synthetic Groth16 timings.
  */
 export function normalizeZkStatus(zkRaw: unknown, liveRaw: unknown): ZkStatusSnapshot {
   const zk = asObj(zkRaw);
@@ -187,38 +219,73 @@ export function normalizeZkStatus(zkRaw: unknown, liveRaw: unknown): ZkStatusSna
           if (!rec) return null;
           const tree = asStr(rec.tree ?? rec.pubkey ?? rec.address);
           if (!tree) return null;
-          const unifiedRoot = asStr(rec.root ?? rec.rootHex);
-          const computedRoot = asStr(rec.computed_root ?? rec.computedRoot) ?? unifiedRoot ?? "—";
-          const onchainRoot = asStr(rec.onchain_root ?? rec.onchainRoot) ?? unifiedRoot ?? "—";
+
+          const onchainRoot = asStr(rec.onchainRoot ?? rec.onchain_root ?? rec.root);
+          const onchainRootHex = asStr(
+            rec.onchainRootHex ?? rec.onchain_root_hex ?? rec.rootHex ?? rec.root_hex,
+          );
+          // Strictly read independently computed root — NEVER copy onchainRoot into computedRoot.
+          const computedRoot = asStr(rec.computedRoot ?? rec.computed_root);
+
           const kindRaw = (asStr(rec.kind ?? rec.type) ?? "state").toLowerCase();
-          const kind: PoseidonTreeAudit["kind"] = kindRaw.includes("addr")
-            ? "AddressV2"
-            : "StateV2";
-          const hasRoots = computedRoot !== "—" && onchainRoot !== "—";
+          const versionRaw = asStr(rec.treeVersion ?? rec.tree_version)?.toLowerCase() ?? null;
+          const treeVersion: PoseidonTreeAudit["treeVersion"] =
+            versionRaw === "v1" || versionRaw === "v2"
+              ? versionRaw
+              : kindRaw.includes("v1")
+                ? "v1"
+                : kindRaw.includes("v2")
+                  ? "v2"
+                  : null;
+
+          const isAddress = kindRaw.includes("addr");
+          const kind: PoseidonTreeAudit["kind"] = isAddress
+            ? treeVersion === "v1"
+              ? "AddressV1"
+              : "AddressV2"
+            : treeVersion === "v1"
+              ? "StateV1"
+              : "StateV2";
+
+          const hasIndependentComparison = computedRoot !== null && onchainRoot !== null;
           const explicitMatch =
-            typeof rec.root_match === "boolean"
-              ? rec.root_match
-              : typeof rec.rootMatch === "boolean"
-                ? rec.rootMatch
-                : hasRoots && computedRoot === onchainRoot;
+            typeof rec.rootMatches === "boolean"
+              ? rec.rootMatches
+              : typeof rec.root_matches === "boolean"
+                ? rec.root_matches
+                : typeof rec.rootMatch === "boolean"
+                  ? rec.rootMatch
+                  : typeof rec.root_match === "boolean"
+                    ? rec.root_match
+                    : null;
+          const rootMatch: boolean | null = hasIndependentComparison
+            ? (explicitMatch ?? true) && computedRoot === onchainRoot
+            : null;
+
           const presentInStateDb =
             typeof rec.presentInStateDb === "boolean"
               ? rec.presentInStateDb
               : typeof rec.present_in_state_db === "boolean"
                 ? rec.present_in_state_db
-                : hasRoots;
+                : onchainRoot !== null;
+
           return {
             tree,
-            label: asStr(rec.label ?? rec.name) ?? `Light ${kind} #${idx + 1}`,
+            label: formatTreeLabel(asStr(rec.label), asStr(rec.name), kind, idx),
+            treeVersion,
             kind,
             height: asPosInt(rec.height ?? rec.depth),
-            seq: asNonNegInt(rec.seq ?? rec.root_seq ?? rec.rootSeq),
-            leaves: asNonNegInt(rec.leaves ?? rec.leaf_count ?? rec.leafCount ?? rec.nextIndex),
+            canopyDepth: asNonNegInt(rec.canopyDepth ?? rec.canopy_depth),
+            seq: asNonNegInt(rec.seq ?? rec.root_seq ?? rec.rootSeq ?? rec.sequence_number),
+            leaves: asNonNegInt(
+              rec.leafCount ?? rec.leaf_count ?? rec.leaves ?? rec.nextIndex ?? rec.next_index,
+            ),
             presentInStateDb,
             rootSource: asStr(rec.rootSource ?? rec.root_source),
             computedRoot,
             onchainRoot,
-            rootMatch: hasRoots && explicitMatch && computedRoot === onchainRoot,
+            onchainRootHex,
+            rootMatch,
           };
         })
         .filter((x): x is PoseidonTreeAudit => x !== null)
@@ -453,7 +520,7 @@ export function buildZkCurlSnippet(method: ZkLookupMethod, query: string): strin
 // --- PURE_TESTABLE_END ---
 
 const POLL_MS = 3_000;
-const SAMPLE_COMPRESSED_HASH = "11111111111111111111111111111111";
+const CURL_PLACEHOLDER_HASH = "11111111111111111111111111111111";
 
 export function ZkClient() {
   const [status, setStatus] = useState<ZkStatusSnapshot>(() => normalizeZkStatus(null, null));
@@ -506,7 +573,7 @@ export function ZkClient() {
   const runLookup = useCallback(
     async (methodOverride?: ZkLookupMethod, queryOverride?: string) => {
       const m = methodOverride ?? lookupMethod;
-      const q = (queryOverride ?? lookupQuery).trim() || SAMPLE_COMPRESSED_HASH;
+      const q = (queryOverride ?? lookupQuery).trim();
       const req = buildCompressedLookupRpcPayload(m, q);
       if (!req.ok) {
         setLookupError(req.reason);
@@ -561,7 +628,7 @@ export function ZkClient() {
   );
 
   const curlSnippet = useMemo(
-    () => buildZkCurlSnippet(lookupMethod, lookupQuery || SAMPLE_COMPRESSED_HASH),
+    () => buildZkCurlSnippet(lookupMethod, lookupQuery || CURL_PLACEHOLDER_HASH),
     [lookupMethod, lookupQuery],
   );
 
@@ -574,6 +641,7 @@ export function ZkClient() {
   };
 
   const parity = useMemo(() => evaluateTreeRootParity(status.trees), [status.trees]);
+  const hasIndependentAudit = parity.auditedCount > 0;
 
   const kpiItems = useMemo<ExplorerMetricItem[]>(() => {
     const isLive = status.source === "zk-status";
@@ -581,14 +649,42 @@ export function ZkClient() {
       status.groth16MedianVerifyUs !== null
         ? `${(status.groth16MedianVerifyUs / 1000).toFixed(2)} ms live median · ${count(status.groth16ValidCount)} valid`
         : isLive
-          ? `${count(status.groth16ValidCount)} valid · Live verify timing: —`
+          ? `${count(status.groth16ValidCount)} valid · ${GROTH16_COMPRESSED_PROOF_BYTES}B BN254 Groth16`
           : "Awaiting /v1/zk/status";
+
+    const v1Count = status.trees.filter((t) => t.treeVersion === "v1").length;
+    const v2Count = status.trees.filter((t) => t.treeVersion === "v2").length;
+
+    const treeLabel = hasIndependentAudit
+      ? "Poseidon Root Audit (Live)"
+      : "On-Chain Light Trees (V1 & V2)";
 
     const treeValue = !isLive
       ? "—"
       : parity.totalCount === 0
         ? "0 trees"
-        : `${parity.matchedCount}/${parity.totalCount} ${parity.allMatch ? "MATCH" : "ROOTS"}`;
+        : hasIndependentAudit
+          ? `${parity.matchedCount}/${parity.auditedCount} ${parity.allMatch ? "MATCH" : "AUDITED"}`
+          : `${parity.onchainCount}/${parity.totalCount} PARSED`;
+
+    const treeSub = !isLive
+      ? "Awaiting /v1/zk/status"
+      : parity.totalCount === 0
+        ? "No state trees reported by /v1/zk/status"
+        : hasIndependentAudit
+          ? "Independent computed_root vs onchain_root"
+          : `${v1Count} V1 Concurrent · ${v2Count} V2 BatchMta`;
+
+    const treeTone =
+      parity.totalCount === 0
+        ? "text-white/60"
+        : hasIndependentAudit
+          ? parity.allMatch
+            ? "text-up"
+            : "text-[#fbbf24]"
+          : parity.onchainCount > 0
+            ? "text-up"
+            : "text-white/60";
 
     return [
       {
@@ -598,18 +694,10 @@ export function ZkClient() {
         tone: isLive && status.groth16VerifiedTotal > 0 ? "text-up" : "text-bone",
       },
       {
-        label: "V2 Poseidon Root Audit (Live)",
+        label: treeLabel,
         value: treeValue,
-        sub:
-          parity.totalCount > 0
-            ? "computed_root == onchain_root"
-            : "No state trees reported by /v1/zk/status",
-        tone:
-          parity.totalCount > 0
-            ? parity.allMatch
-              ? "text-up"
-              : "text-[#fbbf24]"
-            : "text-white/60",
+        sub: treeSub,
+        tone: treeTone,
       },
       {
         label: "Indexed Compressed Accounts",
@@ -621,14 +709,14 @@ export function ZkClient() {
       {
         label: "External Photon / Helius Calls",
         value: isLive ? `${status.externalPhotonCalls + status.externalHeliusCalls}` : "—",
-        sub: "100% sovereign Blood SVM + sol_poseidon",
+        sub: "100% sovereign Blood StateDb + BN254 pairing",
         tone:
           isLive && status.externalPhotonCalls + status.externalHeliusCalls === 0
             ? "text-up"
             : "text-[#fbbf24]",
       },
     ];
-  }, [status, parity]);
+  }, [status, parity, hasIndependentAudit]);
 
   return (
     <div className="space-y-6">
@@ -637,16 +725,16 @@ export function ZkClient() {
         <div className="flex flex-wrap items-baseline justify-between gap-4">
           <div className="min-w-0">
             <p className="font-mono text-[12px] font-semibold uppercase tracking-[0.08em] text-accent">
-              Pure-Blood BN254 Groth16 · Zero-Photon · Light Protocol V2 Poseidon
+              Pure-Blood BN254 Groth16 · Zero-Photon · Light Protocol V1 &amp; V2 Poseidon
             </p>
             <h1 className="mt-2 font-display text-[clamp(1.9rem,3.6vw,2.9rem)] leading-[1.06] text-bone">
               ZK-Compression Observatory
             </h1>
             <p className="mt-2.5 max-w-[68ch] text-[15px] leading-relaxed text-white/65">
-              Native Light Protocol indexing and{" "}
+              Native Light Protocol V1 concurrent and V2 BatchMta state inspection alongside{" "}
               <code className="font-mono text-[13.5px] text-bone">128B</code> BN254 Groth16
-              compressed proof verification straight from Blood&apos;s mainnet shred stream — zero
-              Helius, zero Photon indexer dependency.
+              compressed proof verification directly from Blood&apos;s mainnet StateDb — zero
+              Helius, zero Photon dependency.
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -673,40 +761,50 @@ export function ZkClient() {
       {/* Top KPI Strip (Strictly Live Mainnet Telemetry from /v1/zk/status) */}
       <ExplorerMetricStrip items={kpiItems} />
 
-      {/* Canonical V2 Poseidon State Tree Root Audit */}
-      <ExplorerSection
-        title="Live Mainnet State Tree Root Audit (computed_root == onchain_root)"
-        right={
-          <span className="font-mono text-[12px] text-white/55">
-            {status.source === "zk-status"
-              ? `Live /v1/zk/status · ${status.trees.length} trees`
-              : "Awaiting /v1/zk/status"}
-          </span>
-        }
-        bodyClassName="overflow-x-auto"
-      >
-        {status.trees.length > 0 ? (
-          <table className="w-full min-w-[760px] border-collapse text-left text-[13px]">
+      {/* Live On-Chain Light Protocol V1 & V2 Merkle Trees */}
+      {status.trees.length > 0 && (
+        <ExplorerSection
+          title="Mainnet Light Protocol Merkle Trees (V1 Concurrent & V2 BatchMta)"
+          right={
+            <span className="font-mono text-[12px] text-white/55">
+              /v1/zk/status · {status.trees.length} trees
+            </span>
+          }
+          bodyClassName="overflow-x-auto"
+        >
+          <table className="w-full min-w-[780px] border-collapse text-left text-[13px]">
             <thead>
               <tr className="border-b border-white/10 bg-white/[0.02] font-mono text-[12px] uppercase tracking-[0.05em] text-white/50">
-                <th className="px-4 py-2.5">State Tree</th>
-                <th className="px-4 py-2.5">Depth / Seq</th>
-                <th className="px-4 py-2.5">Blood computed_root (sol_poseidon)</th>
-                <th className="px-4 py-2.5">Mainnet onchain_root</th>
-                <th className="px-4 py-2.5 text-right">Audit</th>
+                <th className="px-4 py-2.5">Tree</th>
+                <th className="px-4 py-2.5">Version</th>
+                <th className="px-4 py-2.5">Height</th>
+                <th className="px-4 py-2.5">Leaves (next_index)</th>
+                <th className="px-4 py-2.5">Seq</th>
+                <th className="px-4 py-2.5">On-Chain Poseidon Root</th>
+                {hasIndependentAudit && (
+                  <>
+                    <th className="px-4 py-2.5">Computed Root</th>
+                    <th className="px-4 py-2.5 text-right">Audit</th>
+                  </>
+                )}
               </tr>
             </thead>
             <tbody className="divide-y divide-white/8">
               {status.trees.map((t) => {
-                const hasRoots = t.computedRoot !== "—" && t.onchainRoot !== "—";
-                const statusLabel = !hasRoots
-                  ? t.rootSource === "not_in_state_db"
-                    ? "NOT IN STATE DB"
-                    : "NO ROOT YET"
+                const versionDisplay =
+                  t.treeVersion === "v1"
+                    ? "V1"
+                    : t.treeVersion === "v2"
+                      ? "V2"
+                      : "—";
+                const kindDisplay = t.kind.startsWith("Address") ? "Address" : "State";
+                const hasIndependentPair = t.computedRoot !== null && t.onchainRoot !== null;
+                const auditLabel = !hasIndependentPair
+                  ? "—"
                   : t.rootMatch
                     ? "EXACT MATCH"
                     : "MISMATCH";
-                const statusTone = !hasRoots
+                const auditTone = !hasIndependentPair
                   ? "text-white/50"
                   : t.rootMatch
                     ? "text-up"
@@ -723,90 +821,55 @@ export function ZkClient() {
                         <CopyHashButton value={t.tree} />
                       </div>
                     </td>
-                    <td className="px-4 py-3 font-mono text-[12px] tabular-nums text-white/70">
-                      {t.height !== null ? `H=${t.height}` : "H=—"} · seq{" "}
-                      {t.seq !== null ? count(t.seq) : "—"}
-                      <p className="text-[12px] text-white/45">
-                        {t.leaves !== null ? `${count(t.leaves)} leaves` : "— leaves"}
-                      </p>
-                    </td>
                     <td className="px-4 py-3 font-mono text-[12px] text-bone">
-                      {t.computedRoot.length > 26 ? short(t.computedRoot, 8) : t.computedRoot}
+                      <span className="font-semibold">{versionDisplay}</span>
+                      <p className="text-[12px] text-white/50">{kindDisplay}</p>
                     </td>
-                    <td className="px-4 py-3 font-mono text-[12px] text-white/75">
-                      {t.onchainRoot.length > 26 ? short(t.onchainRoot, 8) : t.onchainRoot}
+                    <td className="px-4 py-3 font-mono text-[12px] tabular-nums text-white/80">
+                      {t.height !== null ? `H=${t.height}` : "—"}
+                      {t.canopyDepth !== null && (
+                        <p className="text-[12px] text-white/45">canopy {t.canopyDepth}</p>
+                      )}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono text-[12px] font-bold">
-                      <span className={statusTone}>{statusLabel}</span>
+                    <td className="px-4 py-3 font-mono text-[12px] tabular-nums text-bone">
+                      {t.leaves !== null ? count(t.leaves) : "—"}
                     </td>
+                    <td className="px-4 py-3 font-mono text-[12px] tabular-nums text-white/75">
+                      {t.seq !== null ? count(t.seq) : "—"}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-[12px] text-white/85">
+                      {t.onchainRoot !== null ? (
+                        <div className="flex items-center gap-1.5">
+                          <span>
+                            {t.onchainRoot.length > 26 ? short(t.onchainRoot, 8) : t.onchainRoot}
+                          </span>
+                          <CopyHashButton value={t.onchainRoot} />
+                        </div>
+                      ) : (
+                        <span className="text-white/45">—</span>
+                      )}
+                    </td>
+                    {hasIndependentAudit && (
+                      <>
+                        <td className="px-4 py-3 font-mono text-[12px] text-bone">
+                          {t.computedRoot !== null
+                            ? t.computedRoot.length > 26
+                              ? short(t.computedRoot, 8)
+                              : t.computedRoot
+                            : "—"}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-[12px] font-bold">
+                          <span className={auditTone}>{auditLabel}</span>
+                        </td>
+                      </>
+                    )}
                   </tr>
                 );
               })}
             </tbody>
           </table>
-        ) : (
-          <div className="px-4 py-8 text-center">
-            <p className="font-mono text-[13px] font-semibold text-bone">
-              No live Merkle state trees returned by /v1/zk/status yet
-            </p>
-            <p className="mx-auto mt-1.5 max-w-[60ch] text-[13px] leading-relaxed text-white/55">
-              State tree pubkeys, sequence numbers, and roots appear here strictly from live
-              StateDb snapshots when <code className="font-mono text-bone">/v1/zk/status</code>{" "}
-              is reachable.
-            </p>
-          </div>
-        )}
-      </ExplorerSection>
-
-      {/* Offline SVM Unit-Benchmark & Protocol Spec Reference (Explicitly Non-Live) */}
-      <ExplorerSection
-        title="Offline SVM Cryptographic Spec & Unit-Benchmark Harness (Non-Live)"
-        right={
-          <span className="font-mono text-[12px] text-white/55">
-            Offline unit benchmarks · Not live mainnet telemetry
-          </span>
-        }
-        bodyClassName="p-4"
-      >
-        <div className="grid grid-cols-1 gap-px border border-white/10 bg-white/10 sm:grid-cols-2 lg:grid-cols-4">
-          <div className="bg-panel px-3.5 py-3">
-            <p className="text-[12px] text-white/50">Compressed Groth16 Proof</p>
-            <p className="mt-1 font-mono text-[14px] font-semibold tabular-nums text-bone">
-              {GROTH16_COMPRESSED_PROOF_BYTES} B (G1 + G2 + G1)
-            </p>
-            <p className="mt-0.5 font-mono text-[12px] text-white/50">
-              Uncompressed: {GROTH16_UNCOMPRESSED_PROOF_BYTES} B
-            </p>
-          </div>
-          <div className="bg-panel px-3.5 py-3">
-            <p className="text-[12px] text-white/50">BN254 Pairing Engine</p>
-            <p className="mt-1 font-mono text-[14px] font-semibold text-bone">
-              sol_alt_bn128_pairing
-            </p>
-            <p className="mt-0.5 font-mono text-[12px] text-white/50">
-              Pure-Blood Optimal Ate (0 external RPC)
-            </p>
-          </div>
-          <div className="bg-panel px-3.5 py-3">
-            <p className="text-[12px] text-white/50">Merkle Hash Primitive</p>
-            <p className="mt-1 font-mono text-[14px] font-semibold text-bone">
-              sol_poseidon (BN254 Fr)
-            </p>
-            <p className="mt-0.5 font-mono text-[12px] text-white/50">
-              12 widths · Light V2 root verification
-            </p>
-          </div>
-          <div className="bg-panel px-3.5 py-3">
-            <p className="text-[12px] text-white/50">Offline Benchmark Harness</p>
-            <p className="mt-1 font-mono text-[14px] font-semibold text-bone">
-              svm/groth16_tests.blood
-            </p>
-            <p className="mt-0.5 font-mono text-[12px] text-white/50">
-              Live timings come strictly from /v1/zk/status
-            </p>
-          </div>
-        </div>
-      </ExplorerSection>
+        </ExplorerSection>
+      )}
 
       {/* Interactive Compressed Account Lookup (getCompressedAccount / getCompressedAccountProof) */}
       <ExplorerSection
@@ -945,17 +1008,17 @@ export function ZkClient() {
         </div>
       </ExplorerSection>
 
-      {/* Live Light Protocol Compressed Transaction Feed */}
-      <ExplorerSection
-        title="Live Light Protocol Compressed Transaction Feed"
-        right={
-          <span className="font-mono text-[12px] text-white/55">
-            Program {short(LIGHT_COMPRESSED_TOKEN_PROGRAM_ID, 4)} · BN254 Groth16 128B
-          </span>
-        }
-        bodyClassName="overflow-x-auto"
-      >
-        {status.recentTxs.length > 0 ? (
+      {/* Live Light Protocol Compressed Transaction Feed (only shown when real txs exist) */}
+      {status.recentTxs.length > 0 && (
+        <ExplorerSection
+          title="Live Light Protocol Compressed Transaction Feed"
+          right={
+            <span className="font-mono text-[12px] text-white/55">
+              Program {short(LIGHT_COMPRESSED_TOKEN_PROGRAM_ID, 4)} · BN254 Groth16 128B
+            </span>
+          }
+          bodyClassName="overflow-x-auto"
+        >
           <table className="w-full min-w-[720px] border-collapse text-left text-[13px]">
             <thead>
               <tr className="border-b border-white/10 bg-white/[0.02] font-mono text-[12px] uppercase tracking-[0.05em] text-white/50">
@@ -1005,25 +1068,8 @@ export function ZkClient() {
               ))}
             </tbody>
           </table>
-        ) : (
-          <div className="px-4 py-8 text-center">
-            <p className="font-mono text-[13px] font-semibold text-bone">
-              0 live Light Protocol compressed transactions observed yet
-            </p>
-            <p className="mx-auto mt-1.5 max-w-[60ch] text-[13px] leading-relaxed text-white/55">
-              Blood SVM verifies 128-byte BN254 Groth16 proofs via Pure-Blood{" "}
-              <code className="font-mono text-bone">sol_alt_bn128_pairing</code> and audits every
-              V2 state tree root via{" "}
-              <code className="font-mono text-bone">sol_poseidon</code> (zero Photon / zero
-              Helius). Compare against raw L1 account attestations on{" "}
-              <Link href="/verify-rpc" className="font-semibold text-accent hover:underline">
-                /verify-rpc
-              </Link>
-              .
-            </p>
-          </div>
-        )}
-      </ExplorerSection>
+        </ExplorerSection>
+      )}
     </div>
   );
 }

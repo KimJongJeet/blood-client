@@ -10,8 +10,8 @@ use crate::db::{
     StateDb, STAKE_PROGRAM_ID, SYSVAR_EPOCH_SCHEDULE_ID, SYSVAR_STAKE_HISTORY_ID, VOTE_PROGRAM_ID,
 };
 use crate::manifest::{
-    collect_epoch_bls_from_vote_accounts, collect_epoch_bls_validators, encode_bbls_frame,
-    EpochBlsSet, VoteAccountStake,
+    collect_epoch_bls_from_vote_accounts, collect_epoch_bls_validators, encode_bank_inflation_json,
+    encode_bbls_frame, EpochBlsSet, VoteAccountStake,
 };
 use crate::snapshot::SnapshotConfig;
 use crate::types::{decode_pubkey, encode_pubkey, StoredAccount};
@@ -2183,6 +2183,7 @@ pub async fn sync_epoch_stakes_from_manifest(
     let snapshot_slot = fetched.snapshot_slot;
     let bytes_downloaded = fetched.bytes_downloaded;
     let manifest_epoch_count = fetched.epochs.len();
+    let bank_header = fetched.bank_header;
     let entries: Vec<ManifestEpochEntry> = fetched
         .epochs
         .into_iter()
@@ -2200,6 +2201,25 @@ pub async fn sync_epoch_stakes_from_manifest(
     let db_clone = Arc::clone(db);
     let fallback_es = manager.epoch_schedule();
     let outcome = tokio::task::spawn_blocking(move || {
+        if let Some(hdr) = bank_header {
+            if let Err(err) = db_clone.put_bank_supply(hdr.capitalization) {
+                warn!(
+                    snapshot_slot,
+                    capitalization = hdr.capitalization,
+                    error = %err,
+                    "failed persisting Bank capitalization from P2P manifest"
+                );
+            }
+            if let Ok(json_bytes) = encode_bank_inflation_json(&hdr.inflation) {
+                if let Err(err) = db_clone.put_bank_inflation(&json_bytes) {
+                    warn!(
+                        snapshot_slot,
+                        error = %err,
+                        "failed persisting Bank inflation config from P2P manifest"
+                    );
+                }
+            }
+        }
         persist_manifest_epoch_entries(&db_clone, fallback_es, snapshot_slot, current_epoch, entries)
     })
     .await

@@ -43,6 +43,7 @@
 
 use crate::schedule::{sort_stakes, sort_vote_stakes};
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use tar::Archive;
@@ -337,6 +338,57 @@ pub struct VoteAccountStake {
     pub bls_pubkey: Option<[u8; 48]>,
 }
 
+/// Inflation governor and timing parameters extracted from the snapshot `BankFields`
+/// header (`snapshots/<slot>/<slot>`) and persisted into `StateDb` (`put_bank_inflation`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BankInflationConfig {
+    pub initial: f64,
+    pub terminal: f64,
+    pub taper: f64,
+    pub foundation: f64,
+    pub foundation_term: f64,
+    pub slots_per_year: f64,
+    /// Optional inflation activation slot (e.g. mainnet `full_inflation::mainnet::certusone::enable`
+    /// at slot 64_800_004 / epoch 150) if recorded alongside the config.
+    #[serde(default)]
+    pub inflation_start_slot: Option<u64>,
+}
+
+/// Core Bank economic and timing metadata extracted from the bincode prefix of
+/// `snapshots/<slot>/<slot>` (`DeserializableVersionedBank`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestBankHeader {
+    pub slot: u64,
+    pub parent_slot: u64,
+    pub epoch: u64,
+    pub block_height: u64,
+    pub capitalization: u64,
+    pub slots_per_year: f64,
+    pub inflation: BankInflationConfig,
+}
+
+/// Serializes [`BankInflationConfig`] as compact UTF-8 JSON bytes for `StateDb::put_bank_inflation`.
+pub fn encode_bank_inflation_json(cfg: &BankInflationConfig) -> Result<Vec<u8>> {
+    serde_json::to_vec(cfg).context("failed to encode BankInflationConfig JSON")
+}
+
+/// Deserializes [`BankInflationConfig`] from JSON bytes stored via `StateDb::put_bank_inflation`.
+pub fn decode_bank_inflation_json(bytes: &[u8]) -> Result<BankInflationConfig> {
+    let cfg: BankInflationConfig =
+        serde_json::from_slice(bytes).context("failed to decode BankInflationConfig JSON")?;
+    if !cfg.initial.is_finite()
+        || !cfg.terminal.is_finite()
+        || !cfg.taper.is_finite()
+        || !cfg.foundation.is_finite()
+        || !cfg.foundation_term.is_finite()
+        || !cfg.slots_per_year.is_finite()
+        || cfg.slots_per_year <= 0.0
+    {
+        bail!("invalid non-finite or non-positive BankInflationConfig fields");
+    }
+    Ok(cfg)
+}
+
 /// Frozen per-epoch stake distribution extracted from a Solana snapshot BankFields manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestEpochStakes {
@@ -397,6 +449,26 @@ impl<'a> Cursor<'a> {
     }
 
     #[inline]
+    fn read_i64_le(&mut self) -> Option<i64> {
+        self.read_u64_le().map(|v| v as i64)
+    }
+
+    #[inline]
+    fn read_u128_le(&mut self) -> Option<u128> {
+        let end = self.pos.checked_add(16)?;
+        let bytes = self.buf.get(self.pos..end)?;
+        self.pos = end;
+        let mut arr = [0u8; 16];
+        arr.copy_from_slice(bytes);
+        Some(u128::from_le_bytes(arr))
+    }
+
+    #[inline]
+    fn read_f64_le(&mut self) -> Option<f64> {
+        self.read_u64_le().map(f64::from_bits)
+    }
+
+    #[inline]
     fn read_array32(&mut self) -> Option<[u8; 32]> {
         let end = self.pos.checked_add(32)?;
         let bytes = self.buf.get(self.pos..end)?;
@@ -453,6 +525,299 @@ impl ParsedEpochMap {
             self.end_offset,
         )
     }
+}
+
+/// Parses the real Agave `DeserializableVersionedBank` header from the start of
+/// `snapshots/<slot>/<slot>`, extracting `capitalization`, `slots_per_year`, and `inflation`
+/// with strict multi-field cross-validation (`slot == expected_slot`, `parent_slot < slot`,
+/// `rent_collector.epoch == epoch`, `rent_collector.slots_per_year == slots_per_year`, and
+/// exact 33-byte equality between `rent_collector.epoch_schedule` and `bank.epoch_schedule`).
+pub fn parse_manifest_bank_header(
+    buf: &[u8],
+    expected_slot: Option<u64>,
+) -> Result<ManifestBankHeader> {
+    const MAX_BLOCKHASH_AGES: u64 = 10_000;
+    const MAX_ANCESTORS: u64 = 2_000_000;
+    const MAX_HARD_FORKS: u64 = 10_000;
+    const BLOCKHASH_AGE_ENTRY_BYTES: usize = 32 + 8 + 8 + 8; // Hash + FeeCalculator + hash_index + timestamp
+    const EPOCH_SCHEDULE_BYTES: usize = 33;
+
+    let mut cur = Cursor::new(buf, 0);
+
+    // 1. BlockhashQueue
+    let _last_hash_index = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated BlockhashQueue.last_hash_index"))?;
+    let last_hash_tag = cur
+        .read_u8()
+        .ok_or_else(|| anyhow::anyhow!("truncated BlockhashQueue.last_hash tag"))?;
+    match last_hash_tag {
+        0 => {}
+        1 => {
+            cur.skip(32)
+                .ok_or_else(|| anyhow::anyhow!("truncated BlockhashQueue.last_hash"))?;
+        }
+        other => bail!("invalid BlockhashQueue.last_hash Option tag: {other}"),
+    }
+    let ages_len = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated BlockhashQueue.ages length"))?;
+    if ages_len > MAX_BLOCKHASH_AGES {
+        bail!("implausible BlockhashQueue.ages length: {ages_len}");
+    }
+    let ages_bytes = (ages_len as usize)
+        .checked_mul(BLOCKHASH_AGE_ENTRY_BYTES)
+        .ok_or_else(|| anyhow::anyhow!("BlockhashQueue.ages byte length overflow"))?;
+    cur.skip(ages_bytes)
+        .ok_or_else(|| anyhow::anyhow!("truncated BlockhashQueue.ages entries"))?;
+    let max_age = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated BlockhashQueue.max_age"))?;
+    if max_age == 0 || max_age > MAX_BLOCKHASH_AGES {
+        bail!("implausible BlockhashQueue.max_age: {max_age}");
+    }
+
+    // 2. AncestorsForSerialization: HashMap<Slot, usize>
+    let ancestors_len = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated ancestors length"))?;
+    if ancestors_len > MAX_ANCESTORS {
+        bail!("implausible ancestors length: {ancestors_len}");
+    }
+    let ancestors_bytes = (ancestors_len as usize)
+        .checked_mul(16)
+        .ok_or_else(|| anyhow::anyhow!("ancestors byte length overflow"))?;
+    cur.skip(ancestors_bytes)
+        .ok_or_else(|| anyhow::anyhow!("truncated ancestors entries"))?;
+
+    // 3. hash(32), parent_hash(32), parent_slot(8)
+    cur.skip(64)
+        .ok_or_else(|| anyhow::anyhow!("truncated bank hash/parent_hash"))?;
+    let parent_slot = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated parent_slot"))?;
+
+    // 4. HardForks: Vec<(Slot, usize)>
+    let hard_forks_len = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated hard_forks length"))?;
+    if hard_forks_len > MAX_HARD_FORKS {
+        bail!("implausible hard_forks length: {hard_forks_len}");
+    }
+    let hard_forks_bytes = (hard_forks_len as usize)
+        .checked_mul(16)
+        .ok_or_else(|| anyhow::anyhow!("hard_forks byte length overflow"))?;
+    cur.skip(hard_forks_bytes)
+        .ok_or_else(|| anyhow::anyhow!("truncated hard_forks entries"))?;
+
+    // 5. transaction_count, tick_height, signature_count, capitalization, max_tick_height
+    let _transaction_count = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated transaction_count"))?;
+    let _tick_height = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated tick_height"))?;
+    let _signature_count = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated signature_count"))?;
+    let capitalization = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated capitalization"))?;
+    if capitalization == 0 {
+        bail!("bank header capitalization must be non-zero");
+    }
+    let _max_tick_height = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated max_tick_height"))?;
+
+    // 6. hashes_per_tick: Option<u64>, ticks_per_slot, ns_per_slot, genesis_creation_time, slots_per_year
+    let hpt_tag = cur
+        .read_u8()
+        .ok_or_else(|| anyhow::anyhow!("truncated hashes_per_tick tag"))?;
+    match hpt_tag {
+        0 => {}
+        1 => {
+            cur.skip(8)
+                .ok_or_else(|| anyhow::anyhow!("truncated hashes_per_tick value"))?;
+        }
+        other => bail!("invalid hashes_per_tick Option tag: {other}"),
+    }
+    let ticks_per_slot = cur
+        .read_u64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated ticks_per_slot"))?;
+    if ticks_per_slot == 0 || ticks_per_slot > 10_000 {
+        bail!("implausible ticks_per_slot: {ticks_per_slot}");
+    }
+    let ns_per_slot = cur
+        .read_u128_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated ns_per_slot"))?;
+    if ns_per_slot == 0 {
+        bail!("ns_per_slot must be positive");
+    }
+    let _genesis_creation_time = cur
+        .read_i64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated genesis_creation_time"))?;
+    let slots_per_year = cur
+        .read_f64_le()
+        .ok_or_else(|| anyhow::anyhow!("truncated slots_per_year"))?;
+    if !slots_per_year.is_finite() || slots_per_year < 1_000.0 || slots_per_year > 1e12 {
+        bail!("implausible slots_per_year: {slots_per_year}");
+    }
+
+    let after_spy = cur;
+
+    // Cross-validate across standard Agave layout (`accounts_data_len: u64`, `fee_calculator: u64`)
+    // plus forward-compatible variants if either legacy u64 padding slot is omitted.
+    for (adl_skip, fc_skip) in [(8usize, 8usize), (8, 0), (0, 8), (0, 0)] {
+        let mut probe = after_spy;
+        if probe.skip(adl_skip).is_none() {
+            continue;
+        }
+        let Some(slot) = probe.read_u64_le() else {
+            continue;
+        };
+        let Some(epoch) = probe.read_u64_le() else {
+            continue;
+        };
+        let Some(block_height) = probe.read_u64_le() else {
+            continue;
+        };
+        if let Some(exp) = expected_slot {
+            if slot != exp {
+                continue;
+            }
+        }
+        if slot > 0 && parent_slot >= slot {
+            continue;
+        }
+        if epoch > MAX_EPOCH {
+            continue;
+        }
+
+        // collector_id(32) + collector_fees(8) + optional fee_calculator
+        if probe.skip(32 + 8 + fc_skip).is_none() {
+            continue;
+        }
+
+        // FeeRateGovernor: 5 * u64 + burn_percent: u8
+        if probe.skip(40).is_none() {
+            continue;
+        }
+        let Some(fee_burn_pct) = probe.read_u8() else {
+            continue;
+        };
+        if fee_burn_pct > 100 {
+            continue;
+        }
+
+        // collected_rent: u64
+        if probe.skip(8).is_none() {
+            continue;
+        }
+
+        // RentCollector: epoch(8) + EpochSchedule(33) + slots_per_year(8) + Rent(17)
+        let Some(rc_epoch) = probe.read_u64_le() else {
+            continue;
+        };
+        if rc_epoch != epoch {
+            continue;
+        }
+        let Some(rc_es) = probe.read_slice(EPOCH_SCHEDULE_BYTES) else {
+            continue;
+        };
+        if rc_es[16] > 1 {
+            continue;
+        }
+        let rc_spe = u64::from_le_bytes(rc_es[0..8].try_into().unwrap());
+        if rc_spe < 4 {
+            continue;
+        }
+        let Some(rc_spy) = probe.read_f64_le() else {
+            continue;
+        };
+        if !rc_spy.is_finite() || (rc_spy - slots_per_year).abs() > 1e-6 {
+            continue;
+        }
+        // Rent: lamports_per_byte_year(8) + exemption_threshold(f64) + burn_percent(u8)
+        if probe.skip(8).is_none() {
+            continue;
+        }
+        let Some(exemption_threshold) = probe.read_f64_le() else {
+            continue;
+        };
+        let Some(rent_burn_pct) = probe.read_u8() else {
+            continue;
+        };
+        if !exemption_threshold.is_finite() || exemption_threshold <= 0.0 || rent_burn_pct > 100 {
+            continue;
+        }
+
+        // Bank.epoch_schedule(33) MUST match RentCollector.epoch_schedule(33) byte-for-byte.
+        let Some(bank_es) = probe.read_slice(EPOCH_SCHEDULE_BYTES) else {
+            continue;
+        };
+        if bank_es != rc_es {
+            continue;
+        }
+
+        // Inflation: 6 * f64 (initial, terminal, taper, foundation, foundation_term, __unused)
+        let (
+            Some(initial),
+            Some(terminal),
+            Some(taper),
+            Some(foundation),
+            Some(foundation_term),
+            Some(_unused),
+        ) = (
+            probe.read_f64_le(),
+            probe.read_f64_le(),
+            probe.read_f64_le(),
+            probe.read_f64_le(),
+            probe.read_f64_le(),
+            probe.read_f64_le(),
+        )
+        else {
+            continue;
+        };
+
+        let inflation_valid = initial.is_finite()
+            && terminal.is_finite()
+            && taper.is_finite()
+            && foundation.is_finite()
+            && foundation_term.is_finite()
+            && (0.0..=10.0).contains(&initial)
+            && (0.0..=10.0).contains(&terminal)
+            && (0.0..=1.0).contains(&taper)
+            && (0.0..=1.0).contains(&foundation)
+            && (0.0..=1_000.0).contains(&foundation_term);
+        if !inflation_valid {
+            continue;
+        }
+
+        return Ok(ManifestBankHeader {
+            slot,
+            parent_slot,
+            epoch,
+            block_height,
+            capitalization,
+            slots_per_year,
+            inflation: BankInflationConfig {
+                initial,
+                terminal,
+                taper,
+                foundation,
+                foundation_term,
+                slots_per_year,
+                inflation_start_slot: None,
+            },
+        });
+    }
+
+    bail!(
+        "failed to self-validate Agave BankFields header in {} byte manifest (expected_slot={:?})",
+        buf.len(),
+        expected_slot
+    )
 }
 
 /// Parses all frozen `VersionedEpochStakes` entries from raw `snapshots/<slot>/<slot>` bytes.
@@ -1894,5 +2259,215 @@ mod tests {
         let (dec_epoch, dec_vals) = decode_bbls_frame(&frame).unwrap();
         assert_eq!(dec_epoch, 950);
         assert_eq!(dec_vals, set.validators);
+    }
+
+    /// Helper encoding a realistic Agave `DeserializableVersionedBank` bincode header prefix.
+    fn encode_synthetic_bank_header(
+        slot: u64,
+        parent_slot: u64,
+        epoch: u64,
+        block_height: u64,
+        capitalization: u64,
+        slots_per_year: f64,
+        inflation: (f64, f64, f64, f64, f64, f64),
+        include_fee_calculator: bool,
+        corrupt_rent_schedule: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        // 1. BlockhashQueue
+        out.extend_from_slice(&300u64.to_le_bytes()); // last_hash_index
+        out.push(1u8); // last_hash = Some(...)
+        out.extend_from_slice(&[0xABu8; 32]);
+        out.extend_from_slice(&2u64.to_le_bytes()); // ages.len = 2
+        for i in 0u8..2 {
+            out.extend_from_slice(&[0x10u8 + i; 32]); // hash
+            out.extend_from_slice(&5_000u64.to_le_bytes()); // fee_calculator
+            out.extend_from_slice(&(299u64 + i as u64).to_le_bytes()); // hash_index
+            out.extend_from_slice(&1_770_000_000_000u64.to_le_bytes()); // timestamp
+        }
+        out.extend_from_slice(&300u64.to_le_bytes()); // max_age
+
+        // 2. AncestorsForSerialization: HashMap<Slot, usize>
+        out.extend_from_slice(&2u64.to_le_bytes());
+        out.extend_from_slice(&parent_slot.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&slot.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+
+        // 3. hash, parent_hash, parent_slot
+        out.extend_from_slice(&[0x22u8; 32]);
+        out.extend_from_slice(&[0x33u8; 32]);
+        out.extend_from_slice(&parent_slot.to_le_bytes());
+
+        // 4. HardForks: Vec<(Slot, usize)>
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&53_180_900u64.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+
+        // 5. transaction_count, tick_height, signature_count, capitalization, max_tick_height
+        out.extend_from_slice(&450_000_000_000u64.to_le_bytes());
+        out.extend_from_slice(&(slot * 64).to_le_bytes());
+        out.extend_from_slice(&1_234u64.to_le_bytes());
+        out.extend_from_slice(&capitalization.to_le_bytes());
+        out.extend_from_slice(&((slot + 1) * 64).to_le_bytes());
+
+        // 6. hashes_per_tick: Option<u64>, ticks_per_slot, ns_per_slot, genesis_creation_time, slots_per_year
+        out.push(1u8);
+        out.extend_from_slice(&12_500u64.to_le_bytes());
+        out.extend_from_slice(&64u64.to_le_bytes());
+        out.extend_from_slice(&400_000_000u128.to_le_bytes());
+        out.extend_from_slice(&1_584_368_940i64.to_le_bytes());
+        out.extend_from_slice(&slots_per_year.to_le_bytes());
+
+        // 7. accounts_data_len, slot, epoch, block_height, collector_id, collector_fees
+        out.extend_from_slice(&120_000_000_000u64.to_le_bytes());
+        out.extend_from_slice(&slot.to_le_bytes());
+        out.extend_from_slice(&epoch.to_le_bytes());
+        out.extend_from_slice(&block_height.to_le_bytes());
+        out.extend_from_slice(&[0x44u8; 32]);
+        out.extend_from_slice(&150_000u64.to_le_bytes());
+
+        // 8. Optional FeeCalculator (8B) + FeeRateGovernor (41B) + collected_rent (8B)
+        if include_fee_calculator {
+            out.extend_from_slice(&5_000u64.to_le_bytes());
+        }
+        out.extend_from_slice(&5_000u64.to_le_bytes()); // lamports_per_signature
+        out.extend_from_slice(&10_000u64.to_le_bytes()); // target_lamports_per_signature
+        out.extend_from_slice(&20_000u64.to_le_bytes()); // target_signatures_per_slot
+        out.extend_from_slice(&5_000u64.to_le_bytes()); // min_lamports_per_signature
+        out.extend_from_slice(&100_000u64.to_le_bytes()); // max_lamports_per_signature
+        out.push(50u8); // burn_percent
+        out.extend_from_slice(&0u64.to_le_bytes()); // collected_rent
+
+        // 9. RentCollector: epoch(8) + EpochSchedule(33) + slots_per_year(8) + Rent(17)
+        let write_epoch_schedule = |buf: &mut Vec<u8>, spe: u64| {
+            buf.extend_from_slice(&spe.to_le_bytes());
+            buf.extend_from_slice(&spe.to_le_bytes());
+            buf.push(0u8); // warmup = false
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+        };
+        out.extend_from_slice(&epoch.to_le_bytes());
+        write_epoch_schedule(&mut out, if corrupt_rent_schedule { 999_999 } else { 432_000 });
+        out.extend_from_slice(&slots_per_year.to_le_bytes());
+        out.extend_from_slice(&3_480u64.to_le_bytes()); // lamports_per_byte_year
+        out.extend_from_slice(&2.0f64.to_le_bytes()); // exemption_threshold
+        out.push(50u8); // burn_percent
+
+        // 10. EpochSchedule (33B)
+        write_epoch_schedule(&mut out, 432_000);
+
+        // 11. Inflation (6 * f64 = 48B)
+        out.extend_from_slice(&inflation.0.to_le_bytes());
+        out.extend_from_slice(&inflation.1.to_le_bytes());
+        out.extend_from_slice(&inflation.2.to_le_bytes());
+        out.extend_from_slice(&inflation.3.to_le_bytes());
+        out.extend_from_slice(&inflation.4.to_le_bytes());
+        out.extend_from_slice(&inflation.5.to_le_bytes());
+
+        // Trailing arbitrary stakes payload
+        out.extend_from_slice(&[0u8; 64]);
+        out
+    }
+
+    #[test]
+    fn parse_manifest_bank_header_extracts_capitalization_inflation_and_slots_per_year() {
+        let cap: u64 = 640_100_000_000_000_000;
+        let spy: f64 = 78_892_314.9839999973773956;
+        let raw = encode_synthetic_bank_header(
+            467_000_000,
+            466_999_999,
+            1_081,
+            445_000_000,
+            cap,
+            spy,
+            (0.08, 0.015, 0.15, 0.0, 0.0, 0.0),
+            true,
+            false,
+        );
+
+        let hdr = parse_manifest_bank_header(&raw, Some(467_000_000))
+            .expect("must parse valid Agave BankFields header");
+        assert_eq!(hdr.slot, 467_000_000);
+        assert_eq!(hdr.parent_slot, 466_999_999);
+        assert_eq!(hdr.epoch, 1_081);
+        assert_eq!(hdr.block_height, 445_000_000);
+        assert_eq!(hdr.capitalization, cap);
+        assert!((hdr.slots_per_year - spy).abs() < 1e-6);
+        assert_eq!(hdr.inflation.initial, 0.08);
+        assert_eq!(hdr.inflation.terminal, 0.015);
+        assert_eq!(hdr.inflation.taper, 0.15);
+        assert_eq!(hdr.inflation.foundation, 0.0);
+        assert_eq!(hdr.inflation.foundation_term, 0.0);
+        assert!((hdr.inflation.slots_per_year - spy).abs() < 1e-6);
+
+        let json_bytes = encode_bank_inflation_json(&hdr.inflation).unwrap();
+        let decoded = decode_bank_inflation_json(&json_bytes).unwrap();
+        assert_eq!(decoded, hdr.inflation);
+
+        // Also supports layout variant without deprecated FeeCalculator u64.
+        let raw_no_fc = encode_synthetic_bank_header(
+            467_000_000,
+            466_999_999,
+            1_081,
+            445_000_000,
+            cap,
+            spy,
+            (0.08, 0.015, 0.15, 0.0, 0.0, 0.0),
+            false,
+            false,
+        );
+        let hdr2 = parse_manifest_bank_header(&raw_no_fc, Some(467_000_000))
+            .expect("must parse BankFields without fee_calculator");
+        assert_eq!(hdr2.capitalization, cap);
+        assert_eq!(hdr2.inflation.foundation, 0.0);
+    }
+
+    #[test]
+    fn parse_manifest_bank_header_rejects_corrupt_or_mismatched_headers() {
+        let cap: u64 = 640_100_000_000_000_000;
+        let spy: f64 = 78_892_314.984;
+
+        // Mismatched expected_slot must fail closed.
+        let raw = encode_synthetic_bank_header(
+            467_000_000,
+            466_999_999,
+            1_081,
+            445_000_000,
+            cap,
+            spy,
+            (0.08, 0.015, 0.15, 0.0, 0.0, 0.0),
+            true,
+            false,
+        );
+        assert!(parse_manifest_bank_header(&raw, Some(467_000_123)).is_err());
+
+        // Mismatched RentCollector.epoch_schedule vs Bank.epoch_schedule must fail closed.
+        let corrupt = encode_synthetic_bank_header(
+            467_000_000,
+            466_999_999,
+            1_081,
+            445_000_000,
+            cap,
+            spy,
+            (0.08, 0.015, 0.15, 0.0, 0.0, 0.0),
+            true,
+            true,
+        );
+        assert!(parse_manifest_bank_header(&corrupt, Some(467_000_000)).is_err());
+
+        // Zero capitalization must fail closed.
+        let zero_cap = encode_synthetic_bank_header(
+            467_000_000,
+            466_999_999,
+            1_081,
+            445_000_000,
+            0,
+            spy,
+            (0.08, 0.015, 0.15, 0.0, 0.0, 0.0),
+            true,
+            false,
+        );
+        assert!(parse_manifest_bank_header(&zero_cap, Some(467_000_000)).is_err());
     }
 }

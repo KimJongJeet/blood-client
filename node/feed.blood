@@ -299,3 +299,67 @@ pub fn render_nodes(c: Client, now: Now) -> Vec<u8> {
     out.push_str("]}")
     out.into_vec()
 }
+
+/// Appends an optional `SocketAddr` as a JSON `"ip:port"` string or `null` (for localhost-only `/internal/cluster-nodes`).
+priv fn push_socket_opt(mut out: std.bytes.Bytes, addr: Option<std.sys.SocketAddr>) {
+    match addr {
+        .Some(a) => {
+            out.push_byte('"')
+            match a {
+                .V4 { ip, port } => {
+                    let o = ip.octets()
+                    out.push_u64(o[0].to_u64())
+                    out.push_byte('.')
+                    out.push_u64(o[1].to_u64())
+                    out.push_byte('.')
+                    out.push_u64(o[2].to_u64())
+                    out.push_byte('.')
+                    out.push_u64(o[3].to_u64())
+                    out.push_byte(':')
+                    out.push_u64(port.to_u64())
+                },
+                .V6 { .. } => { out.push_str("$a") },
+            }
+            out.push_byte('"')
+        },
+        .None => { out.push_str("null") },
+    }
+}
+
+/// Localhost-only cluster roster JSON for `GET /internal/cluster-nodes` (consumed by local `blood-state`
+/// to serve Solana's `getClusterNodes` RPC with real `gossip`, `tpu`, `tpuQuic`, `tpuForwards`,
+/// `rpc`, `pubsub`, `version`, `featureSet`, and `shredVersion` without exposing peer IPs on public `/nodes`).
+pub fn render_cluster_nodes(c: Client, now: Now) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + c.roster.nodes.len() * 240)
+    out.push_str("{\"at\":")
+    out.push_u64(now.ms)
+    out.push_str(",\"nodes\":[")
+    for i in 0..c.roster.nodes.len() {
+        let ct = c.roster.nodes[i].contact
+        let tpu_addr = if ct.door is .Some(_) { ct.door } else { ct.tpu_udp }
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"pubkey\":\"")
+        out.push_str(c.roster.nodes[i].name)
+        out.push_str("\",\"gossip\":")
+        push_socket_opt(mut out, ct.gossip)
+        out.push_str(",\"tpu\":")
+        push_socket_opt(mut out, tpu_addr)
+        out.push_str(",\"tpuQuic\":")
+        push_socket_opt(mut out, ct.door)
+        out.push_str(",\"tpuForwards\":")
+        push_socket_opt(mut out, ct.door_forward)
+        out.push_str(",\"rpc\":")
+        push_socket_opt(mut out, ct.rpc)
+        out.push_str(",\"pubsub\":")
+        push_socket_opt(mut out, ct.pubsub)
+        out.push_str(",\"version\":\"")
+        out.push_str(ct.version.text())
+        out.push_str("\",\"featureSet\":")
+        out.push_u64(ct.version.feature_set.to_u64())
+        out.push_str(",\"shredVersion\":")
+        out.push_u64(ct.shred_version.to_u64())
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_vec()
+}

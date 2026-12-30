@@ -1,8 +1,9 @@
 use crate::types::{
-    decode_base58_32, decode_stored_tx, parse_token_account_meta, AddrSigEntry, OwnerTokenEntry,
-    SnapshotProgress, StateStats, StoredAccount, StoredBlock, StoredTx, ALT_PROGRAM_ID,
+    decode_addr_sig_entry_with_legacy_flag, decode_base58_32, decode_stored_tx,
+    parse_token_account_meta, AddrSigEntry, OwnerTokenEntry, SnapshotProgress, StateStats,
+    StoredAccount, StoredBlock, StoredTx, ALT_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID,
     SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_TAG_2022,
-    TOKEN_PROGRAM_TAG_SPL,
+    TOKEN_PROGRAM_TAG_SPL, WRAPPED_SOL_MINT,
 };
 pub use crate::types::{AccountRow, VOTE_PROGRAM_ID};
 use anyhow::{anyhow, bail, Context, Result};
@@ -84,11 +85,103 @@ const META_STAKE_VOTE_MIRRORED: &[u8] = b"stake_vote_mirrored";
 const META_INDEXES_READY: &[u8] = b"indexes_ready";
 const META_PROOF_SIGNER_SEED: &[u8] = b"proof_signer_seed";
 const META_PROOF_SIGNER_SEED_V2: &[u8] = b"proof_signer_seed_v2";
+const META_BANK_SUPPLY: &[u8] = b"bank_supply";
+const META_BANK_INFLATION: &[u8] = b"bank_inflation";
+const BLOCK_SHRED_LEAVES_PREFIX: u8 = b'S';
 const DEFAULT_PROOF_SIGNER_KEY_FILE: &str = "/etc/bloodclient/proof-signer.key";
 const ALT_ACCOUNT_HEADER_LEN: usize = 56;
+const ALT_CACHE_SHARDS: usize = 64;
+const ALT_CACHE_SHARD_MASK: usize = ALT_CACHE_SHARDS - 1;
+/// 64 shards * 1,024 = 65,536 active v0 Address Lookup Tables resident in RAM (never evicted by HotAccountCache churn).
+const ALT_CACHE_MAX_ENTRIES_PER_SHARD: usize = 1_024;
+/// Bounded in-memory queue of recent transaction signatures waiting on missing/extended v0 ALTs to hydrate.
+const PENDING_ALT_REINDEX_MAX_ENTRIES: usize = 8_192;
 const PRESTATE_RING_MAX_SLOTS: usize = 256;
 const PRESTATE_RING_MAX_BYTES: usize = 64 * 1024 * 1024;
 const PRESTATE_MAX_SINGLE_ACCOUNT_BYTES: usize = 2 * 1024 * 1024;
+
+const NATIVE_LOADER_ID: [u8; 32] =
+    decode_base58_32("NativeLoader1111111111111111111111111111111");
+const BPF_LOADER_1_ID: [u8; 32] =
+    decode_base58_32("BPFLoader1111111111111111111111111111111111");
+const BPF_LOADER_2_ID: [u8; 32] =
+    decode_base58_32("BPFLoader2111111111111111111111111111111111");
+const BPF_LOADER_UPGRADEABLE_ID: [u8; 32] =
+    decode_base58_32("BPFLoaderUpgradeab1e11111111111111111111111");
+const LOADER_V4_ID: [u8; 32] =
+    decode_base58_32("LoaderV411111111111111111111111111111111111");
+
+/// Builtin programs and sysvars that Solana runtime always demotes to read-only (never stale).
+const NON_MUTABLE_RESERVED_KEYS: [[u8; 32]; 31] = [
+    SYSTEM_PROGRAM_ID,
+    COMPUTE_BUDGET_PROGRAM_ID,
+    BPF_LOADER_UPGRADEABLE_ID,
+    BPF_LOADER_2_ID,
+    BPF_LOADER_1_ID,
+    LOADER_V4_ID,
+    NATIVE_LOADER_ID,
+    ALT_PROGRAM_ID,
+    VOTE_PROGRAM_ID,
+    decode_base58_32("KeccakSecp256k11111111111111111111111111111"),
+    decode_base58_32("Ed25519SigVerify111111111111111111111111111"),
+    decode_base58_32("Secp256r1SigVerify1111111111111111111111111"),
+    decode_base58_32("Sysvar1111111111111111111111111111111111111"),
+    SYSVAR_CLOCK_ID,
+    decode_base58_32("SysvarRent111111111111111111111111111111111"),
+    SYSVAR_EPOCH_SCHEDULE_ID,
+    decode_base58_32("SysvarEpochRewards1111111111111111111111111"),
+    decode_base58_32("SysvarRecentB1ockHashes11111111111111111111"),
+    decode_base58_32("SysvarS1otHashes111111111111111111111111111"),
+    SYSVAR_STAKE_HISTORY_ID,
+    decode_base58_32("SysvarLastRestartS1ot1111111111111111111111"),
+    decode_base58_32("Sysvar1nstructions1111111111111111111111111"),
+    decode_base58_32("SysvarFees111111111111111111111111111111111"),
+    decode_base58_32("SysvarRewards11111111111111111111111111111"),
+    decode_base58_32("SysvarS1otHistory11111111111111111111111111"),
+    decode_base58_32("Config1111111111111111111111111111111111111"),
+    decode_base58_32("Feature111111111111111111111111111111111111"),
+    STAKE_PROGRAM_ID,
+    decode_base58_32("StakeConfig11111111111111111111111111111111"),
+    decode_base58_32("ZkE1Gama1Proof11111111111111111111111111111"),
+    decode_base58_32("ZkTokenProof111111111111111111111111111111"),
+];
+
+#[inline]
+pub(crate) fn is_bpf_loader_program(key: &[u8; 32]) -> bool {
+    *key == BPF_LOADER_1_ID
+        || *key == BPF_LOADER_2_ID
+        || *key == BPF_LOADER_UPGRADEABLE_ID
+        || *key == LOADER_V4_ID
+}
+
+#[inline]
+pub(crate) fn is_bpf_loader_or_native_owner(owner: &[u8; 32]) -> bool {
+    *owner == NATIVE_LOADER_ID || is_bpf_loader_program(owner)
+}
+
+#[inline]
+pub(crate) fn is_non_mutable_reserved_key(key: &[u8; 32]) -> bool {
+    NON_MUTABLE_RESERVED_KEYS.iter().any(|k| k == key)
+}
+
+#[inline]
+pub(crate) fn is_token_mint_account(owner: &[u8; 32], data: &[u8]) -> bool {
+    if *owner == SPL_TOKEN_PROGRAM_ID {
+        data.len() == 82
+    } else if *owner == TOKEN_2022_PROGRAM_ID {
+        data.len() == 82 || (data.len() > 165 && data[165] == 1)
+    } else {
+        false
+    }
+}
+
+/// Policy context supplied by `tap.rs` when marking writable block accounts stale so executable
+/// programs, BPF Loader ProgramData accounts (without a loader invocation), reserved builtins,
+/// native wSOL mint, and SPL/Token-2022 mints without their token program present are NEVER marked stale.
+pub(crate) struct StaleMarkPolicy<'a> {
+    pub allow_bpf_loader_data: &'a HashSet<[u8; 32]>,
+    pub token_mint_owner_invoked: Option<&'a HashSet<[u8; 32]>>,
+}
 
 const HOT_ACCOUNT_SHARDS: usize = 256;
 const HOT_ACCOUNT_SHARD_MASK: usize = HOT_ACCOUNT_SHARDS - 1;
@@ -1155,6 +1248,221 @@ impl PrestateUndoRing {
     }
 }
 
+#[derive(Clone)]
+struct CachedAltTable {
+    account: Arc<StoredAccount>,
+    addresses: Arc<Vec<[u8; 32]>>,
+}
+
+#[inline]
+fn parse_alt_addresses(acct: &StoredAccount) -> Option<Vec<[u8; 32]>> {
+    if acct.owner != ALT_PROGRAM_ID
+        || acct.data.len() < ALT_ACCOUNT_HEADER_LEN
+        || (acct.data.len() - ALT_ACCOUNT_HEADER_LEN) % 32 != 0
+    {
+        return None;
+    }
+    let num_entries = (acct.data.len() - ALT_ACCOUNT_HEADER_LEN) / 32;
+    let mut addrs = Vec::with_capacity(num_entries);
+    for i in 0..num_entries {
+        let off = ALT_ACCOUNT_HEADER_LEN + i * 32;
+        let mut pk = [0u8; 32];
+        pk.copy_from_slice(&acct.data[off..off + 32]);
+        addrs.push(pk);
+    }
+    Some(addrs)
+}
+
+struct AltTableCacheEntry {
+    value: Option<CachedAltTable>,
+    gen: u64,
+}
+
+struct AltTableShard {
+    entries: HashMap<[u8; 32], AltTableCacheEntry>,
+    fifo: VecDeque<([u8; 32], u64)>,
+    next_gen: u64,
+    write_epoch: u64,
+}
+
+impl AltTableShard {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            fifo: VecDeque::new(),
+            next_gen: 1,
+            write_epoch: 0,
+        }
+    }
+
+    #[inline]
+    fn prune_front_tombstones(&mut self, max_steps: usize) {
+        for _ in 0..max_steps {
+            let Some(&(k, g)) = self.fifo.front() else {
+                break;
+            };
+            if self.entries.get(&k).is_some_and(|e| e.gen == g) {
+                break;
+            }
+            self.fifo.pop_front();
+        }
+    }
+}
+
+/// Dedicated 64-shard epoch-fenced in-RAM cache for v0 Address Lookup Table (`CF_ACCOUNTS` ALT)
+/// lookups so repeated ALT reads across 400+ transactions in the same block hit RAM in nanoseconds
+/// and are never evicted by ordinary account churn in `HotAccountCache`.
+struct AltTableCache {
+    shards: Box<[RwLock<AltTableShard>; ALT_CACHE_SHARDS]>,
+}
+
+impl AltTableCache {
+    fn new() -> Self {
+        let vec: Vec<RwLock<AltTableShard>> = (0..ALT_CACHE_SHARDS)
+            .map(|_| RwLock::new(AltTableShard::new()))
+            .collect();
+        let shards: Box<[RwLock<AltTableShard>; ALT_CACHE_SHARDS]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exact AltTableCache shard count"));
+        Self { shards }
+    }
+
+    #[inline]
+    fn shard(&self, key: &[u8; 32]) -> &RwLock<AltTableShard> {
+        &self.shards[cache_shard_index(key, ALT_CACHE_SHARD_MASK)]
+    }
+
+    #[inline]
+    fn get_or_epoch(&self, key: &[u8; 32]) -> CacheLookup<Option<CachedAltTable>> {
+        let guard = self.shard(key).read();
+        if let Some(entry) = guard.entries.get(key) {
+            CacheLookup::Hit(entry.value.clone())
+        } else {
+            CacheLookup::Miss(guard.write_epoch)
+        }
+    }
+
+    fn insert_if_epoch_matches(
+        &self,
+        key: [u8; 32],
+        value: Option<CachedAltTable>,
+        expected_epoch: u64,
+    ) {
+        let mut guard = self.shard(&key).write();
+        if guard.write_epoch != expected_epoch {
+            return;
+        }
+        guard.entries.remove(&key);
+        while guard.entries.len() >= ALT_CACHE_MAX_ENTRIES_PER_SHARD {
+            let Some((old_key, old_gen)) = guard.fifo.pop_front() else {
+                guard.entries.clear();
+                break;
+            };
+            if guard.entries.get(&old_key).is_some_and(|e| e.gen == old_gen) {
+                guard.entries.remove(&old_key);
+            }
+        }
+        guard.prune_front_tombstones(4);
+        let gen = guard.next_gen;
+        guard.next_gen = guard.next_gen.wrapping_add(1);
+        guard.entries.insert(key, AltTableCacheEntry { value, gen });
+        guard.fifo.push_back((key, gen));
+    }
+
+    #[inline]
+    fn invalidate(&self, key: &[u8; 32]) {
+        let mut guard = self.shard(key).write();
+        guard.write_epoch = guard.write_epoch.wrapping_add(1);
+        if guard.entries.remove(key).is_some() {
+            if guard.entries.is_empty() {
+                guard.fifo.clear();
+            } else {
+                guard.prune_front_tombstones(2);
+            }
+        }
+    }
+
+    fn put_write_through(&self, key: [u8; 32], value: Option<CachedAltTable>) {
+        let mut guard = self.shard(&key).write();
+        guard.write_epoch = guard.write_epoch.wrapping_add(1);
+        guard.entries.remove(&key);
+        while guard.entries.len() >= ALT_CACHE_MAX_ENTRIES_PER_SHARD {
+            let Some((old_key, old_gen)) = guard.fifo.pop_front() else {
+                guard.entries.clear();
+                break;
+            };
+            if guard.entries.get(&old_key).is_some_and(|e| e.gen == old_gen) {
+                guard.entries.remove(&old_key);
+            }
+        }
+        guard.prune_front_tombstones(4);
+        let gen = guard.next_gen;
+        guard.next_gen = guard.next_gen.wrapping_add(1);
+        guard.entries.insert(key, AltTableCacheEntry { value, gen });
+        guard.fifo.push_back((key, gen));
+    }
+
+    #[inline]
+    fn bump_epoch(&self, key: &[u8; 32]) {
+        let mut guard = self.shard(key).write();
+        guard.write_epoch = guard.write_epoch.wrapping_add(1);
+    }
+}
+
+#[derive(Default)]
+struct PendingAltReindex {
+    by_alt: HashMap<[u8; 32], Vec<[u8; 64]>>,
+    fifo: VecDeque<([u8; 32], [u8; 64])>,
+}
+
+impl PendingAltReindex {
+    fn record(&mut self, alt_pubkey: [u8; 32], sig: [u8; 64]) {
+        let bucket = self.by_alt.entry(alt_pubkey).or_default();
+        if bucket.contains(&sig) {
+            return;
+        }
+        while self.fifo.len() >= PENDING_ALT_REINDEX_MAX_ENTRIES {
+            let Some((old_alt, old_sig)) = self.fifo.pop_front() else {
+                break;
+            };
+            if let Some(old_bucket) = self.by_alt.get_mut(&old_alt) {
+                if let Some(pos) = old_bucket.iter().position(|s| *s == old_sig) {
+                    old_bucket.swap_remove(pos);
+                }
+                if old_bucket.is_empty() {
+                    self.by_alt.remove(&old_alt);
+                }
+            }
+        }
+        self.by_alt.entry(alt_pubkey).or_default().push(sig);
+        self.fifo.push_back((alt_pubkey, sig));
+    }
+
+    fn take_for_alts(&mut self, alt_pubkeys: &[[u8; 32]]) -> Vec<[u8; 64]> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for alt in alt_pubkeys {
+            if let Some(sigs) = self.by_alt.remove(alt) {
+                for sig in sigs {
+                    if seen.insert(sig) {
+                        out.push(sig);
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            while let Some((head_alt, _)) = self.fifo.front() {
+                if self.by_alt.contains_key(head_alt) {
+                    break;
+                }
+                self.fifo.pop_front();
+            }
+        }
+        out
+    }
+}
+
 /// Thread-safe RocksDB NVMe state and archive engine backing Level 3 Blood RPC.
 pub struct StateDb {
     db: Arc<DB>,
@@ -1163,6 +1471,8 @@ pub struct StateDb {
     block_write_lock: Mutex<()>,
     proof_write_lock: Mutex<()>,
     hot_accounts: HotAccountCache,
+    alt_cache: AltTableCache,
+    pending_alt_reindex: RwLock<PendingAltReindex>,
     mint_decimals: MintDecimalsCache,
     owner_tokens_cache: OwnerTokenIndexCache,
     prestate_ring: RwLock<PrestateUndoRing>,
@@ -1181,6 +1491,8 @@ pub struct StateDb {
     sigs_count: AtomicU64,
     #[cfg(test)]
     owner_token_rocksdb_scans: AtomicU64,
+    #[cfg(test)]
+    alt_cache_rocksdb_misses: AtomicU64,
 }
 
 impl StateDb {
@@ -1435,6 +1747,8 @@ impl StateDb {
             block_write_lock: Mutex::new(()),
             proof_write_lock: Mutex::new(()),
             hot_accounts: HotAccountCache::new_with_budget_mb(hot_cache_mb),
+            alt_cache: AltTableCache::new(),
+            pending_alt_reindex: RwLock::new(PendingAltReindex::default()),
             mint_decimals: MintDecimalsCache::new(),
             owner_tokens_cache: OwnerTokenIndexCache::new_with_budget_mb(owner_token_cache_mb),
             prestate_ring: RwLock::new(PrestateUndoRing::new(
@@ -1456,6 +1770,8 @@ impl StateDb {
             sigs_count: AtomicU64::new(sigs_count),
             #[cfg(test)]
             owner_token_rocksdb_scans: AtomicU64::new(0),
+            #[cfg(test)]
+            alt_cache_rocksdb_misses: AtomicU64::new(0),
         })
     }
 
@@ -1490,6 +1806,156 @@ impl StateDb {
         slot: u64,
     ) -> Option<Option<AccountRow>> {
         self.prestate_ring.read().get_at_slot(pubkey, slot)
+    }
+
+    fn load_alt_table_cached(&self, key: &[u8; 32]) -> Option<CachedAltTable> {
+        let epoch_before = match self.alt_cache.get_or_epoch(key) {
+            CacheLookup::Hit(entry) => return entry,
+            CacheLookup::Miss(epoch) => epoch,
+        };
+
+        let acct_opt = match self.hot_accounts.get_cached(key) {
+            Some(cached) => cached,
+            None => {
+                #[cfg(test)]
+                self.alt_cache_rocksdb_misses.fetch_add(1, Ordering::Relaxed);
+                let cf = self.cf(CF_ACCOUNTS).ok()?;
+                match self.db.get_pinned_cf(&cf, key).ok()? {
+                    Some(raw) => bincode::deserialize::<StoredAccount>(raw.as_ref())
+                        .ok()
+                        .map(Arc::new),
+                    None => None,
+                }
+            }
+        };
+
+        let cached = acct_opt.and_then(|acct| {
+            let addrs = parse_alt_addresses(&acct)?;
+            Some(CachedAltTable {
+                account: acct,
+                addresses: Arc::new(addrs),
+            })
+        });
+        self.alt_cache
+            .insert_if_epoch_matches(*key, cached.clone(), epoch_before);
+        cached
+    }
+
+    /// Nanosecond in-RAM lookup of parsed v0 Address Lookup Table entries (`Arc<Vec<[u8; 32]>>`).
+    #[inline]
+    pub(crate) fn get_alt_table_cached(&self, key: &[u8; 32]) -> Option<Arc<Vec<[u8; 32]>>> {
+        self.load_alt_table_cached(key).map(|entry| entry.addresses)
+    }
+
+    /// Fast in-RAM lookup of a v0 Address Lookup Table `StoredAccount` backed by the dedicated
+    /// 64-shard `AltTableCache` so repeated ALT reads across 400+ block txs never hit RocksDB.
+    #[inline]
+    pub(crate) fn get_alt_stored_account_cached(&self, key: &[u8; 32]) -> Option<StoredAccount> {
+        self.load_alt_table_cached(key)
+            .map(|entry| (*entry.account).clone())
+    }
+
+    /// Records a transaction signature whose v0 ALT table was absent or unextended at block arrival
+    /// so its missing `CF_ADDR_SIGS` keys are automatically backfilled once the ALT hydrates.
+    #[inline]
+    pub(crate) fn record_pending_alt_reindex(&self, alt_pubkey: [u8; 32], sig: [u8; 64]) {
+        self.pending_alt_reindex.write().record(alt_pubkey, sig);
+    }
+
+    /// Re-indexes `CF_ADDR_SIGS` for all pending transactions that referenced any newly hydrated
+    /// or extended Address Lookup Table in `alt_pubkeys`.
+    pub fn reindex_txs_for_hydrated_alts(&self, alt_pubkeys: &[[u8; 32]]) -> Result<usize> {
+        if alt_pubkeys.is_empty() {
+            return Ok(0);
+        }
+        let pending_sigs = self.pending_alt_reindex.write().take_for_alts(alt_pubkeys);
+        if pending_sigs.is_empty() {
+            return Ok(0);
+        }
+
+        let cf_txs = self.cf(CF_TXS)?;
+        let cf_addr_sigs = self.cf(CF_ADDR_SIGS)?;
+        let _guard = self
+            .block_write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db block write lock poisoned"))?;
+
+        let raw_txs = self
+            .db
+            .multi_get_cf(pending_sigs.iter().map(|s| (&cf_txs, s.as_slice())));
+
+        let mut batch = WriteBatch::default();
+        let mut reindexed_txs = 0usize;
+        let mut still_pending: Vec<([u8; 32], [u8; 64])> = Vec::new();
+
+        for (sig, res) in pending_sigs.into_iter().zip(raw_txs.into_iter()) {
+            let Some(raw) = res? else {
+                continue;
+            };
+            let Ok(tx) = decode_stored_tx(&raw) else {
+                continue;
+            };
+            if tx.raw.is_empty() {
+                continue;
+            }
+            let Some(parsed) = crate::solana::parse_transaction_with_lookup(&tx.raw, |k| {
+                self.get_alt_stored_account_cached(k)
+            }) else {
+                continue;
+            };
+            let (indexed_keys, _, unresolved_alts) =
+                self.collect_all_indexed_keys_for_parsed_tx(&parsed);
+            for alt_pk in unresolved_alts {
+                still_pending.push((alt_pk, sig));
+            }
+            if indexed_keys.is_empty() {
+                continue;
+            }
+            let sig_entry = AddrSigEntry {
+                signature: tx.signature,
+                slot: tx.slot,
+                tx_index: tx.tx_index,
+                block_time: tx.block_time,
+                err: tx.err.clone(),
+                exec_verified: tx.exec_verified,
+            };
+            let encoded_addr_sig =
+                bincode::serialize(&sig_entry).context("failed to encode AddrSigEntry")?;
+            for addr in indexed_keys {
+                batch.put_cf(
+                    &cf_addr_sigs,
+                    addr_sig_key(&addr, tx.slot, tx.tx_index),
+                    &encoded_addr_sig,
+                );
+            }
+            reindexed_txs += 1;
+        }
+
+        if reindexed_txs > 0 {
+            self.db.write(batch)?;
+        }
+        if !still_pending.is_empty() {
+            let mut pending = self.pending_alt_reindex.write();
+            for (alt_pk, sig) in still_pending {
+                pending.record(alt_pk, sig);
+            }
+        }
+        Ok(reindexed_txs)
+    }
+
+    fn maybe_reindex_hydrated_alts(&self, items: &[([u8; 32], &StoredAccount)]) {
+        let mut hydrated_alts: Vec<[u8; 32]> = Vec::new();
+        for (key, acct) in items {
+            if acct.lamports > 0
+                && acct.owner == ALT_PROGRAM_ID
+                && acct.data.len() >= ALT_ACCOUNT_HEADER_LEN
+            {
+                hydrated_alts.push(*key);
+            }
+        }
+        if !hydrated_alts.is_empty() {
+            let _ = self.reindex_txs_for_hydrated_alts(&hydrated_alts);
+        }
     }
 
     /// Synchronously probes the in-process sharded `HotAccountCache` without touching RocksDB.
@@ -1775,7 +2241,9 @@ impl StateDb {
     /// Writes a single account and updates its `owner_tokens` secondary index atomically.
     #[allow(dead_code)]
     pub fn put_account(&self, key: &[u8; 32], acct: &StoredAccount) -> Result<()> {
-        self.write_accounts_internal(&[(*key, acct)], false, false)?;
+        let refs = [(*key, acct)];
+        self.write_accounts_internal(&refs, false, false)?;
+        self.maybe_reindex_hydrated_alts(&refs);
         Ok(())
     }
 
@@ -1788,6 +2256,7 @@ impl StateDb {
         let refs: Vec<([u8; 32], &StoredAccount)> =
             items.iter().map(|(k, a)| (*k, a)).collect();
         self.write_accounts_internal(&refs, false, false)?;
+        self.maybe_reindex_hydrated_alts(&refs);
         Ok(())
     }
 
@@ -1925,12 +2394,23 @@ impl StateDb {
             }
 
             // Capture existing pre-state right before overwriting during live writes (never during
-            // bulk initial snapshot ingestion where `disable_wal == true`).
+            // bulk initial snapshot ingestion where `disable_wal == true`, and skipping oversized
+            // >2 MiB accounts before deserialization for zero hot-path overhead).
             if !disable_wal && item.acct.slot > 0 {
-                let prev = existing_acc_bytes
-                    .as_deref()
-                    .and_then(|raw| bincode::deserialize::<StoredAccount>(raw).ok());
-                prestate_captures.push((item.acct.slot, item.key, prev));
+                let prev = match existing_acc_bytes.as_deref() {
+                    Some(raw)
+                        if raw.len()
+                            <= STORED_ACCOUNT_HEADER_BYTES + PRESTATE_MAX_SINGLE_ACCOUNT_BYTES =>
+                    {
+                        bincode::deserialize::<StoredAccount>(raw).ok()
+                    }
+                    _ => None,
+                };
+                if existing_acc_bytes.as_deref().is_none_or(|raw| {
+                    raw.len() <= STORED_ACCOUNT_HEADER_BYTES + PRESTATE_MAX_SINGLE_ACCOUNT_BYTES
+                }) {
+                    prestate_captures.push((item.acct.slot, item.key, prev));
+                }
             }
 
             batch.put_cf(&cf_accounts, item.key, &item.encoded_acct);
@@ -2080,6 +2560,7 @@ impl StateDb {
         for &prep_idx in &written_indices {
             let key = &prepared[prep_idx].key;
             was_cached_flags.push(self.hot_accounts.invalidate(key));
+            self.alt_cache.invalidate(key);
             self.mint_decimals.invalidate(key);
         }
         for owner in &membership_changed_owners {
@@ -2108,15 +2589,32 @@ impl StateDb {
             !disable_wal && written_indices.len() <= HOT_ACCOUNT_WRITE_THROUGH_MAX_BATCH;
         for (&prep_idx, was_cached) in written_indices.iter().zip(was_cached_flags.into_iter()) {
             let item = &prepared[prep_idx];
+            let acct_arc = if write_through_all || was_cached || item.acct.owner == ALT_PROGRAM_ID {
+                Some(Arc::new(item.acct.clone()))
+            } else {
+                None
+            };
             if write_through_all || was_cached {
                 if item.acct.data.len() <= HOT_ACCOUNT_MAX_ENTRY_DATA_BYTES {
                     self.hot_accounts
-                        .put_write_through(item.key, Some(Arc::new(item.acct.clone())));
+                        .put_write_through(item.key, acct_arc.clone());
                 } else {
                     self.hot_accounts.bump_epoch(&item.key);
                 }
             } else {
                 self.hot_accounts.bump_epoch(&item.key);
+            }
+            if !disable_wal && item.acct.owner == ALT_PROGRAM_ID {
+                let alt_entry = acct_arc.and_then(|arc| {
+                    let addresses = parse_alt_addresses(&arc)?;
+                    Some(CachedAltTable {
+                        account: arc,
+                        addresses: Arc::new(addresses),
+                    })
+                });
+                self.alt_cache.put_write_through(item.key, alt_entry);
+            } else {
+                self.alt_cache.bump_epoch(&item.key);
             }
             self.mint_decimals.bump_epoch(&item.key);
         }
@@ -2138,14 +2636,32 @@ impl StateDb {
         Ok(())
     }
 
-    /// Marks every account in `keys` as `stale = true, sure = false` at `slot` in one WriteBatch.
+    /// Marks every mutable account in `keys` as `stale = true, sure = false` at `slot` in one WriteBatch.
     ///
-    /// - Existing rows with `acct.slot < slot` preserve their `lamports`, `owner`, `executable`,
-    ///   `rent_epoch`, and `data`, flipping `stale = true, sure = false` and advancing `slot`.
+    /// - NEVER marks executable program accounts (`executable == true`), BPF Loader / NativeLoader
+    ///   ProgramData/Buffer accounts (unless explicitly allowed via [`Self::mark_accounts_stale_with_policy`]),
+    ///   Solana reserved sysvars/builtins, or `WRAPPED_SOL_MINT` stale.
+    /// - Existing fresh rows with `acct.slot < slot` preserve `lamports`, `owner`, `executable`,
+    ///   `rent_epoch`, and `data`, flipping `stale = true, sure = false` and advancing `slot`
+    ///   (skipping redundant writes on already-`stale && !sure` accounts).
     /// - Missing keys (e.g. newly-created post-snapshot wallets/ATAs) receive an explicit
     ///   `stale = true, sure = false` marker row so RPC never falsely reports `0` SOL or `null`.
     /// - Captures untouched pre-state into the rolling Pre-State Undo Ring when `slot > 0`.
     pub fn mark_accounts_stale(&self, keys: &[[u8; 32]], slot: u64) -> Result<u64> {
+        let empty_loaders = HashSet::new();
+        let policy = StaleMarkPolicy {
+            allow_bpf_loader_data: &empty_loaders,
+            token_mint_owner_invoked: None,
+        };
+        self.mark_accounts_stale_with_policy(keys, slot, &policy)
+    }
+
+    pub(crate) fn mark_accounts_stale_with_policy(
+        &self,
+        keys: &[[u8; 32]],
+        slot: u64,
+        policy: &StaleMarkPolicy<'_>,
+    ) -> Result<u64> {
         if keys.is_empty() {
             return Ok(0);
         }
@@ -2159,9 +2675,15 @@ impl StateDb {
         let mut unique = Vec::with_capacity(keys.len());
         let mut seen = HashSet::with_capacity(keys.len());
         for k in keys {
+            if is_non_mutable_reserved_key(k) || *k == WRAPPED_SOL_MINT {
+                continue;
+            }
             if seen.insert(*k) {
                 unique.push(*k);
             }
+        }
+        if unique.is_empty() {
+            return Ok(0);
         }
 
         let mut batch = WriteBatch::default();
@@ -2181,11 +2703,36 @@ impl StateDb {
             data: Vec::new(),
         };
 
+        let should_skip_existing = |key: &[u8; 32], acct: &StoredAccount| -> bool {
+            if acct.executable {
+                return true;
+            }
+            if is_bpf_loader_or_native_owner(&acct.owner)
+                && !policy.allow_bpf_loader_data.contains(key)
+            {
+                return true;
+            }
+            if is_token_mint_account(&acct.owner, &acct.data) {
+                if let Some(allowed_mints) = policy.token_mint_owner_invoked {
+                    if !allowed_mints.contains(key) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
         for key in unique {
             match self.hot_accounts.get_cached(&key) {
                 Some(Some(acct)) => {
-                    if acct.slot < slot {
-                        if slot > 0 {
+                    if should_skip_existing(&key, &acct) {
+                        continue;
+                    }
+                    if acct.slot < slot && (!acct.stale || acct.sure) {
+                        if slot > 0
+                            && !acct.stale
+                            && acct.data.len() <= PRESTATE_MAX_SINGLE_ACCOUNT_BYTES
+                        {
                             prestate_captures.push((slot, key, Some((*acct).clone())));
                         }
                         let mut updated = (*acct).clone();
@@ -2224,8 +2771,14 @@ impl StateDb {
             for (key, opt_acct) in cold_keys.into_iter().zip(fetched.into_iter()) {
                 match opt_acct {
                     Some(acct) => {
-                        if acct.slot < slot {
-                            if slot > 0 {
+                        if should_skip_existing(&key, &acct) {
+                            continue;
+                        }
+                        if acct.slot < slot && (!acct.stale || acct.sure) {
+                            if slot > 0
+                                && !acct.stale
+                                && acct.data.len() <= PRESTATE_MAX_SINGLE_ACCOUNT_BYTES
+                            {
                                 prestate_captures.push((slot, key, Some((*acct).clone())));
                             }
                             let mut updated = (*acct).clone();
@@ -2271,6 +2824,7 @@ impl StateDb {
             for (key, _, was_cached) in &mut marked_updates {
                 let removed = self.hot_accounts.invalidate(key);
                 *was_cached = *was_cached || removed;
+                self.alt_cache.invalidate(key);
                 self.mint_decimals.invalidate(key);
             }
             self.db.write(batch)?;
@@ -2286,6 +2840,7 @@ impl StateDb {
                 } else {
                     self.hot_accounts.bump_epoch(&key);
                 }
+                self.alt_cache.bump_epoch(&key);
                 self.mint_decimals.bump_epoch(&key);
             }
             if new_accounts_delta > 0 {
@@ -2636,6 +3191,13 @@ impl StateDb {
         let mut unresolved_alts: Vec<[u8; 32]> = Vec::new();
         let mut seen_unresolved: HashSet<[u8; 32]> = HashSet::new();
 
+        let invokes_bpf_loader = parsed.programs.iter().any(is_bpf_loader_program);
+        let is_eligible_writable = |key: &[u8; 32]| -> bool {
+            !is_non_mutable_reserved_key(key)
+                && *key != WRAPPED_SOL_MINT
+                && (invokes_bpf_loader || !parsed.programs.contains(key))
+        };
+
         for &key in parsed
             .signers
             .iter()
@@ -2648,40 +3210,35 @@ impl StateDb {
             }
         }
 
-        // Always include fee payer (`signers[0]`) plus all static & resolved writable keys.
+        // Always include fee payer (`signers[0]`) plus all static & resolved writable keys
+        // (strictly excluding reserved builtins/sysvars, native wSOL mint, and invoked programs).
         if let Some(&fee_payer) = parsed.signers.first() {
-            if seen_writable.insert(fee_payer) {
+            if is_eligible_writable(&fee_payer) && seen_writable.insert(fee_payer) {
                 all_writable.push(fee_payer);
             }
         }
         for &key in &parsed.writable {
-            if seen_writable.insert(key) {
+            if is_eligible_writable(&key) && seen_writable.insert(key) {
                 all_writable.push(key);
             }
         }
 
         // When `solana::parse_transaction` experienced a partial ALT miss (`!alt_resolved`), it
         // drops `alt_readonly` keys across all tables. Resolve every in-bounds writable & readonly
-        // index from every available ALT in `CF_ACCOUNTS` so mints/pools/programs are never missed.
+        // index from the in-RAM `AltTableCache` so mints/pools/programs are never missed while
+        // NEVER adding readonly ALT keys or reserved/program keys to `all_writable`.
         if !parsed.lookups.is_empty() && !parsed.alt_resolved {
             for lk in &parsed.lookups {
-                match self.get_account(&lk.account_key).ok().flatten() {
-                    Some(acct)
-                        if acct.owner == ALT_PROGRAM_ID
-                            && acct.data.len() >= ALT_ACCOUNT_HEADER_LEN
-                            && (acct.data.len() - ALT_ACCOUNT_HEADER_LEN) % 32 == 0 =>
-                    {
-                        let num_entries = (acct.data.len() - ALT_ACCOUNT_HEADER_LEN) / 32;
+                match self.get_alt_table_cached(&lk.account_key) {
+                    Some(addrs) => {
+                        let num_entries = addrs.len();
                         let mut any_missing = false;
                         for &idx in &lk.writable_indexes {
-                            if (idx as usize) < num_entries {
-                                let off = ALT_ACCOUNT_HEADER_LEN + (idx as usize) * 32;
-                                let mut k = [0u8; 32];
-                                k.copy_from_slice(&acct.data[off..off + 32]);
+                            if let Some(&k) = addrs.get(idx as usize) {
                                 if seen_all.insert(k) {
                                     all_indexed.push(k);
                                 }
-                                if seen_writable.insert(k) {
+                                if is_eligible_writable(&k) && seen_writable.insert(k) {
                                     all_writable.push(k);
                                 }
                             } else {
@@ -2690,9 +3247,7 @@ impl StateDb {
                         }
                         for &idx in &lk.readonly_indexes {
                             if (idx as usize) < num_entries {
-                                let off = ALT_ACCOUNT_HEADER_LEN + (idx as usize) * 32;
-                                let mut k = [0u8; 32];
-                                k.copy_from_slice(&acct.data[off..off + 32]);
+                                let k = addrs[idx as usize];
                                 if seen_all.insert(k) {
                                     all_indexed.push(k);
                                 }
@@ -2704,7 +3259,7 @@ impl StateDb {
                             unresolved_alts.push(lk.account_key);
                         }
                     }
-                    _ => {
+                    None => {
                         if seen_unresolved.insert(lk.account_key) {
                             unresolved_alts.push(lk.account_key);
                         }
@@ -2736,7 +3291,9 @@ impl StateDb {
         }
 
         if !tx.raw.is_empty() {
-            if let Some(parsed) = crate::solana::parse_transaction(&tx.raw, self) {
+            if let Some(parsed) = crate::solana::parse_transaction_with_lookup(&tx.raw, |k| {
+                self.get_alt_stored_account_cached(k)
+            }) {
                 let (parsed_keys, _, _) = self.collect_all_indexed_keys_for_parsed_tx(&parsed);
                 for key in parsed_keys {
                     if seen.insert(key) {
@@ -2788,6 +3345,7 @@ impl StateDb {
                 tx_index: tx.tx_index,
                 block_time: tx.block_time,
                 err: tx.err.clone(),
+                exec_verified: tx.exec_verified,
             };
             let encoded_addr_sig =
                 bincode::serialize(&sig_entry).context("failed to encode AddrSigEntry")?;
@@ -2931,6 +3489,7 @@ impl StateDb {
             tx_index: tx.tx_index,
             block_time: tx.block_time,
             err: tx.err.clone(),
+            exec_verified: true,
         };
         let encoded_addr_sig =
             bincode::serialize(&sig_entry).context("failed to encode AddrSigEntry")?;
@@ -3047,6 +3606,7 @@ impl StateDb {
         );
 
         let mut out = Vec::with_capacity(limit.min(128));
+        let mut legacy_indices: Vec<usize> = Vec::new();
         let mut passed_before = !need_scan_before;
 
         for item in iter {
@@ -3054,8 +3614,8 @@ impl StateDb {
             if k.len() != 44 || &k[0..32] != addr {
                 break;
             }
-            let entry: AddrSigEntry =
-                bincode::deserialize(&v).context("failed to decode AddrSigEntry")?;
+            let (entry, is_legacy) = decode_addr_sig_entry_with_legacy_flag(&v)
+                .context("failed to decode AddrSigEntry")?;
 
             if let Some(before_sig) = before {
                 if !passed_before {
@@ -3081,9 +3641,33 @@ impl StateDb {
                 }
             }
 
+            if is_legacy {
+                legacy_indices.push(out.len());
+            }
             out.push(entry);
             if out.len() >= limit {
                 break;
+            }
+        }
+
+        // Cross-check legacy V1 `CF_ADDR_SIGS` rows (written without trailing `exec_verified`)
+        // against `CF_TXS` in a single batch so already-verified transactions report `exec_verified = true`.
+        if !legacy_indices.is_empty() {
+            let cf_txs = self.cf(CF_TXS)?;
+            let fetched = self.db.multi_get_cf(
+                legacy_indices
+                    .iter()
+                    .map(|&i| (&cf_txs, out[i].signature.as_slice())),
+            );
+            for (idx, res) in legacy_indices.into_iter().zip(fetched.into_iter()) {
+                if let Some(raw_tx) = res? {
+                    if let Ok(tx) = decode_stored_tx(&raw_tx) {
+                        out[idx].exec_verified = tx.exec_verified;
+                        if tx.exec_verified {
+                            out[idx].err = tx.err;
+                        }
+                    }
+                }
             }
         }
 
@@ -3169,6 +3753,9 @@ impl StateDb {
             let mut new_accounts_delta: u64 = 0;
 
             for (&(pk, dirty_slot), res) in chunk.iter().zip(results.into_iter()) {
+                if is_non_mutable_reserved_key(&pk) || pk == WRAPPED_SOL_MINT {
+                    continue;
+                }
                 match res? {
                     Some(raw) => {
                         if raw.len() >= 8 {
@@ -3179,6 +3766,9 @@ impl StateDb {
                         }
                         let mut acct: StoredAccount = bincode::deserialize(&raw)
                             .context("failed to decode StoredAccount")?;
+                        if acct.executable || is_bpf_loader_or_native_owner(&acct.owner) {
+                            continue;
+                        }
                         if acct.slot <= snap_slot && (!acct.stale || acct.sure) {
                             acct.stale = true;
                             acct.sure = false;
@@ -3221,11 +3811,13 @@ impl StateDb {
                 }
                 for key in &updated_keys {
                     self.hot_accounts.invalidate(key);
+                    self.alt_cache.invalidate(key);
                     self.mint_decimals.invalidate(key);
                 }
                 self.db.write(batch)?;
                 for key in &updated_keys {
                     self.hot_accounts.bump_epoch(key);
+                    self.alt_cache.bump_epoch(key);
                     self.mint_decimals.bump_epoch(key);
                 }
                 if new_accounts_delta > 0 {
@@ -4130,10 +4722,29 @@ impl StateDb {
                 }
                 if s <= cutoff || count > cap {
                     batch.delete_cf(&cf_proofs, &k);
+                    batch.delete_cf(&cf_proofs, block_shred_leaves_key(s));
                     pruned += 1;
                     count = count.saturating_sub(1);
                 } else {
                     break;
+                }
+            }
+            if cutoff > 0 {
+                let start_shreds = block_shred_leaves_key(0);
+                for item in self
+                    .db
+                    .iterator_cf(&cf_proofs, IteratorMode::From(&start_shreds, Direction::Forward))
+                {
+                    let (k, _) = item?;
+                    if k.len() != 9 || k[0] != BLOCK_SHRED_LEAVES_PREFIX {
+                        break;
+                    }
+                    let s = u64::from_be_bytes(k[1..9].try_into().unwrap());
+                    if s <= cutoff {
+                        batch.delete_cf(&cf_proofs, &k);
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -4157,10 +4768,18 @@ impl StateDb {
         }
     }
 
-    /// Reads the newest `StoredBlockProof` record in `CF_PROOFS` in O(1) via reverse seek.
+    /// Reads the newest `StoredBlockProof` record in `CF_PROOFS` in O(1).
     pub fn get_latest_block_proof(&self) -> Result<Option<crate::proof::StoredBlockProof>> {
+        let latest = self.latest_proof_slot.load(Ordering::Acquire);
+        if latest > 0 {
+            if let Some(rec) = self.get_block_proof(latest)? {
+                return Ok(Some(rec));
+            }
+        }
         let cf = self.cf(CF_PROOFS)?;
-        for item in self.db.iterator_cf(&cf, IteratorMode::End) {
+        let mut ropts = ReadOptions::default();
+        ropts.set_iterate_upper_bound(vec![BLOCK_SHRED_LEAVES_PREFIX]);
+        for item in self.db.iterator_cf_opt(&cf, ropts, IteratorMode::End) {
             let (k, raw) = item?;
             if k.len() != 8 {
                 continue;
@@ -4170,6 +4789,99 @@ impl StateDb {
             return Ok(Some(rec));
         }
         Ok(None)
+    }
+
+    /// Persists the exact snapshot/bank total lamport supply in `CF_META`.
+    pub fn put_bank_supply(&self, lamports: u64) -> Result<()> {
+        let cf = self.cf(CF_META)?;
+        self.db.put_cf(&cf, META_BANK_SUPPLY, lamports.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// Reads the persisted snapshot/bank total lamport supply from `CF_META`.
+    pub fn get_bank_supply(&self) -> Result<Option<u64>> {
+        let cf = self.cf(CF_META)?;
+        match self.db.get_cf(&cf, META_BANK_SUPPLY)? {
+            Some(raw) if raw.len() == 8 => {
+                Ok(Some(u64::from_le_bytes(raw.as_slice().try_into().unwrap())))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Persists the serialized snapshot/bank inflation schedule JSON bytes in `CF_META`.
+    pub fn put_bank_inflation(&self, json_bytes: &[u8]) -> Result<()> {
+        let cf = self.cf(CF_META)?;
+        self.db.put_cf(&cf, META_BANK_INFLATION, json_bytes)?;
+        Ok(())
+    }
+
+    /// Reads the persisted snapshot/bank inflation schedule JSON bytes from `CF_META`.
+    pub fn get_bank_inflation(&self) -> Result<Option<Vec<u8>>> {
+        let cf = self.cf(CF_META)?;
+        Ok(self.db.get_cf(&cf, META_BANK_INFLATION)?)
+    }
+
+    /// Persists a `BTAP_TYPE_BLOCK_SHREDS = 7` shred-leaves payload for `slot` under rolling
+    /// `CF_PROOFS` key `[b'S', slot_be_8bytes]`, auto-pruning entries older than `MAX_STORED_PROOF_SLOTS`.
+    pub fn put_block_shred_leaves(&self, slot: u64, raw: &[u8]) -> Result<()> {
+        let _ = self.put_block_shred_leaves_with_cap(slot, raw, MAX_STORED_PROOF_SLOTS)?;
+        Ok(())
+    }
+
+    pub(crate) fn put_block_shred_leaves_with_cap(
+        &self,
+        slot: u64,
+        raw: &[u8],
+        max_slots: u64,
+    ) -> Result<u64> {
+        let cap = max_slots.max(1);
+        let cf_proofs = self.cf(CF_PROOFS)?;
+        let key = block_shred_leaves_key(slot);
+
+        let _guard = self
+            .proof_write_lock
+            .lock()
+            .map_err(|_| anyhow!("state db proof write lock poisoned"))?;
+
+        let mut batch = WriteBatch::default();
+        batch.put_cf(&cf_proofs, key, raw);
+
+        let newest = self.latest_proof_slot.load(Ordering::Relaxed).max(slot);
+        let cutoff = newest.saturating_sub(cap);
+        let mut pruned: u64 = 0;
+
+        if cutoff > 0 {
+            let start_shreds = block_shred_leaves_key(0);
+            for item in self
+                .db
+                .iterator_cf(&cf_proofs, IteratorMode::From(&start_shreds, Direction::Forward))
+            {
+                let (k, _) = item?;
+                if k.len() != 9 || k[0] != BLOCK_SHRED_LEAVES_PREFIX {
+                    break;
+                }
+                let s = u64::from_be_bytes(k[1..9].try_into().unwrap());
+                if s == slot {
+                    continue;
+                }
+                if s <= cutoff {
+                    batch.delete_cf(&cf_proofs, &k);
+                    pruned += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        self.db.write(batch)?;
+        Ok(pruned)
+    }
+
+    /// Reads the stored `BTAP_TYPE_BLOCK_SHREDS = 7` shred-leaves payload for `slot` from `CF_PROOFS`.
+    pub fn get_block_shred_leaves(&self, slot: u64) -> Result<Option<Vec<u8>>> {
+        let cf = self.cf(CF_PROOFS)?;
+        Ok(self.db.get_cf(&cf, block_shred_leaves_key(slot))?)
     }
 
     pub fn latest_proof_slot(&self) -> u64 {
@@ -4218,11 +4930,17 @@ impl StateDb {
     }
 
     /// Indexed `getProgramAccounts` / `getProgramAccountsV2` (`GPAv2`) query backed by
-    /// `CF_PROGRAM_ACCOUNTS` (`owner(32) || pubkey(32) -> slot(8)|len(4)|disc8(8)`).
+    /// `CF_PROGRAM_ACCOUNTS` (`owner(32) || pubkey(32) -> slot(8)|len(4)|disc8(8)`) and
+    /// `CF_MINT_HOLDERS` (`mint(32) || (!amount_be)(8) || ata(32) -> owner(32)|tag(1)`).
     ///
-    /// Pre-filters `data_size` and `offset == 0 && bytes.len() <= 8` `memcmp` directly inside the
-    /// 20-byte index before fetching full accounts via parallel `multi_get_accounts_arc`, and
-    /// supports cursor-based `GPAv2` pagination via `after_pubkey`.
+    /// - When `program_id` is SPL Token or Token-2022 and `memcmp` filters a 32-byte mint at
+    ///   `offset == 0` (for token account sizes `>= 165`), queries `CF_MINT_HOLDERS` directly
+    ///   in `O(holders)` instead of scanning all token accounts.
+    /// - For all `CF_PROGRAM_ACCOUNTS` scans, always returns the last scanned index key as
+    ///   `next_cursor` when the 250,000-row window is exhausted (even if 0 accounts matched in
+    ///   that window), returning `None` ONLY when the RocksDB iterator genuinely reaches the end
+    ///   of the program prefix.
+    /// - Preserves exact `Arc<StoredAccount>` rows from `CF_ACCOUNTS` (`stale` / `sure` untouched).
     pub fn get_program_accounts_indexed(
         &self,
         program_id: &[u8; 32],
@@ -4231,7 +4949,66 @@ impl StateDb {
         after_pubkey: Option<&[u8; 32]>,
         limit: usize,
     ) -> Result<(Vec<([u8; 32], Arc<StoredAccount>)>, Option<[u8; 32]>)> {
+        const MAX_INDEX_SCAN: usize = 250_000;
+        self.get_program_accounts_indexed_with_scan_cap(
+            program_id,
+            data_size,
+            memcmp,
+            after_pubkey,
+            limit,
+            MAX_INDEX_SCAN,
+        )
+    }
+
+    pub(crate) fn get_program_accounts_indexed_with_scan_cap(
+        &self,
+        program_id: &[u8; 32],
+        data_size: Option<usize>,
+        memcmp: &[(usize, Vec<u8>)],
+        after_pubkey: Option<&[u8; 32]>,
+        limit: usize,
+        max_index_scan: usize,
+    ) -> Result<(Vec<([u8; 32], Arc<StoredAccount>)>, Option<[u8; 32]>)> {
         let cap = limit.clamp(1, 10_000);
+        let scan_cap = max_index_scan.max(1);
+
+        // Direct O(holders) index path for SPL Token / Token-2022 mint offset-0 queries.
+        if (*program_id == SPL_TOKEN_PROGRAM_ID || *program_id == TOKEN_2022_PROGRAM_ID)
+            && data_size.is_none_or(|sz| sz >= 165)
+        {
+            let mut mint_filter: Option<[u8; 32]> = None;
+            for (off, needle) in memcmp {
+                if *off == 0 && needle.len() == 32 {
+                    let mut m = [0u8; 32];
+                    m.copy_from_slice(needle);
+                    if let Some(prev) = mint_filter {
+                        if prev != m {
+                            return Ok((Vec::new(), None));
+                        }
+                    } else {
+                        mint_filter = Some(m);
+                    }
+                }
+            }
+            if let Some(mint) = mint_filter {
+                let want_prog_tag = if *program_id == SPL_TOKEN_PROGRAM_ID {
+                    TOKEN_PROGRAM_TAG_SPL
+                } else {
+                    TOKEN_PROGRAM_TAG_2022
+                };
+                return self.get_mint_holders_program_accounts(
+                    program_id,
+                    want_prog_tag,
+                    &mint,
+                    data_size,
+                    memcmp,
+                    after_pubkey,
+                    cap,
+                    scan_cap,
+                );
+            }
+        }
+
         let cf_prog = self.cf(CF_PROGRAM_ACCOUNTS)?;
         let mut ropts = ReadOptions::default();
         ropts.set_prefix_same_as_start(true);
@@ -4256,15 +5033,16 @@ impl StateDb {
 
         let mut results: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::with_capacity(cap.min(256));
         let mut candidates: Vec<[u8; 32]> = Vec::with_capacity(128);
-        let mut last_scanned_key: Option<[u8; 32]> = None;
-        let mut has_more = false;
+        let mut last_returned_key: Option<[u8; 32]> = None;
+        let mut last_iter_key: Option<[u8; 32]> = None;
+        let mut page_full = false;
+        let mut scan_cap_hit = false;
         let mut scanned: usize = 0;
-        const MAX_INDEX_SCAN: usize = 250_000;
 
         let flush_candidates = |cands: &mut Vec<[u8; 32]>,
                                 out: &mut Vec<([u8; 32], Arc<StoredAccount>)>,
                                 last_returned: &mut Option<[u8; 32]>,
-                                more: &mut bool|
+                                full: &mut bool|
          -> Result<()> {
             if cands.is_empty() {
                 return Ok(());
@@ -4298,7 +5076,7 @@ impl StateDb {
                     *last_returned = Some(pk);
                     out.push((pk, acct));
                 } else {
-                    *more = true;
+                    *full = true;
                     break;
                 }
             }
@@ -4314,10 +5092,14 @@ impl StateDb {
                 continue;
             }
             scanned += 1;
-            if scanned > MAX_INDEX_SCAN {
-                has_more = true;
+            if scanned > scan_cap {
+                scan_cap_hit = true;
                 break;
             }
+
+            let mut pk = [0u8; 32];
+            pk.copy_from_slice(&k[32..64]);
+            last_iter_key = Some(pk);
 
             // Fast inline pre-filtering on `slot(8)|data_len(4)|disc8(8)` before touching `CF_ACCOUNTS`.
             if v.len() >= 20 {
@@ -4349,23 +5131,222 @@ impl StateDb {
                 }
             }
 
-            let mut pk = [0u8; 32];
-            pk.copy_from_slice(&k[32..64]);
             candidates.push(pk);
 
             if candidates.len() >= 128 {
-                flush_candidates(&mut candidates, &mut results, &mut last_scanned_key, &mut has_more)?;
-                if has_more {
+                flush_candidates(
+                    &mut candidates,
+                    &mut results,
+                    &mut last_returned_key,
+                    &mut page_full,
+                )?;
+                if page_full {
                     break;
                 }
             }
         }
 
-        if !has_more && !candidates.is_empty() {
-            flush_candidates(&mut candidates, &mut results, &mut last_scanned_key, &mut has_more)?;
+        // Flush any remaining candidates collected before EOF or `scan_cap_hit`.
+        if !page_full && !candidates.is_empty() {
+            flush_candidates(
+                &mut candidates,
+                &mut results,
+                &mut last_returned_key,
+                &mut page_full,
+            )?;
         }
 
-        let next_cursor = if has_more { last_scanned_key } else { None };
+        // If the page filled with another match still waiting, resume right after `last_returned_key`.
+        // If the 250k scan window ended before EOF (even with 0 matches!), advance cursor to `last_iter_key`.
+        // Return `None` ONLY when the RocksDB iterator genuinely reached the end of the program prefix.
+        let next_cursor = if page_full {
+            last_returned_key
+        } else if scan_cap_hit {
+            last_iter_key
+        } else {
+            None
+        };
+        Ok((results, next_cursor))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_mint_holders_program_accounts(
+        &self,
+        program_id: &[u8; 32],
+        want_prog_tag: u8,
+        mint: &[u8; 32],
+        data_size: Option<usize>,
+        memcmp: &[(usize, Vec<u8>)],
+        after_pubkey: Option<&[u8; 32]>,
+        cap: usize,
+        scan_cap: usize,
+    ) -> Result<(Vec<([u8; 32], Arc<StoredAccount>)>, Option<[u8; 32]>)> {
+        let cf_holders = self.cf(CF_MINT_HOLDERS)?;
+        let mut ropts = ReadOptions::default();
+        ropts.set_prefix_same_as_start(true);
+        ropts.set_iterate_lower_bound(mint.to_vec());
+        if let Some(upper) = next_prefix_32(mint) {
+            ropts.set_iterate_upper_bound(upper);
+        }
+
+        let mut start_key = [0u8; 72];
+        start_key[0..32].copy_from_slice(mint);
+        let mut skip_exact_start = false;
+        let mut scan_until_cursor: Option<[u8; 32]> = None;
+
+        if let Some(cursor_pk) = after_pubkey {
+            if let Some(acct) = self.get_account(cursor_pk)? {
+                if let Some((acct_mint, _, amount, _)) =
+                    parse_token_account_meta(&acct.owner, &acct.data)
+                {
+                    if acct_mint == *mint && amount > 0 {
+                        start_key = mint_holder_key(mint, amount, cursor_pk);
+                        skip_exact_start = true;
+                    } else {
+                        scan_until_cursor = Some(*cursor_pk);
+                    }
+                } else {
+                    scan_until_cursor = Some(*cursor_pk);
+                }
+            } else {
+                scan_until_cursor = Some(*cursor_pk);
+            }
+        }
+
+        let iter = self.db.iterator_cf_opt(
+            &cf_holders,
+            ropts,
+            IteratorMode::From(&start_key, Direction::Forward),
+        );
+
+        let mut results: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::with_capacity(cap.min(256));
+        let mut candidates: Vec<[u8; 32]> = Vec::with_capacity(128);
+        let mut last_returned_key: Option<[u8; 32]> = None;
+        let mut last_iter_key: Option<[u8; 32]> = None;
+        let mut page_full = false;
+        let mut scan_cap_hit = false;
+        let mut scanned: usize = 0;
+
+        let flush_candidates = |cands: &mut Vec<[u8; 32]>,
+                                out: &mut Vec<([u8; 32], Arc<StoredAccount>)>,
+                                last_returned: &mut Option<[u8; 32]>,
+                                full: &mut bool|
+         -> Result<()> {
+            if cands.is_empty() {
+                return Ok(());
+            }
+            let fetched = self.multi_get_accounts_arc(cands)?;
+            for (pk, opt_acct) in cands.drain(..).zip(fetched.into_iter()) {
+                let Some(acct) = opt_acct else { continue };
+                if acct.lamports == 0 || acct.owner != *program_id {
+                    continue;
+                }
+                if let Some(want_len) = data_size {
+                    if acct.data.len() != want_len {
+                        continue;
+                    }
+                }
+                let mut matched = true;
+                for (off, needle) in memcmp {
+                    if off
+                        .checked_add(needle.len())
+                        .is_none_or(|end| end > acct.data.len())
+                        || &acct.data[*off..*off + needle.len()] != needle.as_slice()
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+                if !matched {
+                    continue;
+                }
+                if out.len() < cap {
+                    *last_returned = Some(pk);
+                    out.push((pk, acct));
+                } else {
+                    *full = true;
+                    break;
+                }
+            }
+            Ok(())
+        };
+
+        for item in iter {
+            let (k, v) = item?;
+            if k.len() != 72 || &k[0..32] != mint.as_slice() {
+                break;
+            }
+            if skip_exact_start && k.as_ref() == start_key.as_slice() {
+                continue;
+            }
+            let mut ata = [0u8; 32];
+            ata.copy_from_slice(&k[40..72]);
+
+            if let Some(target) = scan_until_cursor {
+                if ata == target {
+                    scan_until_cursor = None;
+                }
+                continue;
+            }
+
+            scanned += 1;
+            if scanned > scan_cap {
+                scan_cap_hit = true;
+                break;
+            }
+            last_iter_key = Some(ata);
+
+            // Fast inline filter on `owner(32) | program_tag(1)` in `CF_MINT_HOLDERS`.
+            if v.len() >= 33 {
+                if v[32] != want_prog_tag {
+                    continue;
+                }
+                let mut owner_ok = true;
+                for (off, needle) in memcmp {
+                    if *off >= 32 && *off + needle.len() <= 64 {
+                        let lo = *off - 32;
+                        let hi = lo + needle.len();
+                        if &v[lo..hi] != needle.as_slice() {
+                            owner_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !owner_ok {
+                    continue;
+                }
+            }
+
+            candidates.push(ata);
+            if candidates.len() >= 128 {
+                flush_candidates(
+                    &mut candidates,
+                    &mut results,
+                    &mut last_returned_key,
+                    &mut page_full,
+                )?;
+                if page_full {
+                    break;
+                }
+            }
+        }
+
+        if !page_full && !candidates.is_empty() {
+            flush_candidates(
+                &mut candidates,
+                &mut results,
+                &mut last_returned_key,
+                &mut page_full,
+            )?;
+        }
+
+        let next_cursor = if page_full {
+            last_returned_key
+        } else if scan_cap_hit {
+            last_iter_key
+        } else {
+            None
+        };
         Ok((results, next_cursor))
     }
 
@@ -4518,6 +5499,14 @@ fn parse_proof_signer_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&decoded);
     Some(out)
+}
+
+#[inline]
+fn block_shred_leaves_key(slot: u64) -> [u8; 9] {
+    let mut key = [0u8; 9];
+    key[0] = BLOCK_SHRED_LEAVES_PREFIX;
+    key[1..9].copy_from_slice(&slot.to_be_bytes());
+    key
 }
 
 #[inline]
@@ -6637,5 +7626,532 @@ mod tests {
         assert_eq!(set_staked.validators[0].stake, 900_000_000_000);
         assert_eq!(set_staked.validators[1].vote_pubkey, vote_2);
         assert_eq!(db.get_epoch_bls_set(951).unwrap(), Some(set_staked));
+    }
+
+    #[test]
+    fn tdd_4e_mint_offset0_queries_cf_mint_holders_directly_and_preserves_stale_flags() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let mint = [0xABu8; 32];
+        let owner1 = [0x11u8; 32];
+        let owner2 = [0x22u8; 32];
+        let ata1 = [0xC1u8; 32];
+        let ata2 = [0xC2u8; 32];
+        let mut stale_acct = make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner2, 5_000, 200);
+        stale_acct.stale = true;
+        stale_acct.sure = false;
+
+        db.put_accounts_batch(&[
+            (ata1, make_token_account(SPL_TOKEN_PROGRAM_ID, mint, owner1, 9_000, 200)),
+            (ata2, stale_acct),
+        ])
+        .unwrap();
+
+        // Remove the rows from CF_PROGRAM_ACCOUNTS to prove offset-0 mint memcmp queries CF_MINT_HOLDERS directly!
+        {
+            let cf_prog = db.cf(CF_PROGRAM_ACCOUNTS).unwrap();
+            db.db
+                .delete_cf(&cf_prog, program_account_key(&SPL_TOKEN_PROGRAM_ID, &ata1))
+                .unwrap();
+            db.db
+                .delete_cf(&cf_prog, program_account_key(&SPL_TOKEN_PROGRAM_ID, &ata2))
+                .unwrap();
+        }
+
+        let filters = vec![(0usize, mint.to_vec())];
+        let (rows, cursor) = db
+            .get_program_accounts_indexed(&SPL_TOKEN_PROGRAM_ID, Some(165), &filters, None, 10)
+            .unwrap();
+        assert_eq!(rows.len(), 2, "must find all holders via CF_MINT_HOLDERS");
+        assert!(cursor.is_none());
+        let by_pk: HashMap<[u8; 32], Arc<StoredAccount>> = rows.into_iter().collect();
+        assert!(!by_pk[&ata1].stale && by_pk[&ata1].sure);
+        assert!(
+            by_pk[&ata2].stale && !by_pk[&ata2].sure,
+            "must preserve stale/sure flags on holder rows"
+        );
+    }
+
+    #[test]
+    fn tdd_4g_executable_programs_loader_data_and_wsol_never_marked_stale() {
+        use crate::solana::BPF_LOADER_UPGRADEABLE;
+        use crate::types::WRAPPED_SOL_MINT;
+
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let bpf_loader_2 = decode_base58_32("BPFLoader2111111111111111111111111111111111");
+        let pump_fun_prog = decode_base58_32("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
+        let pump_programdata = [0x6Eu8; 32];
+        let normal_wallet = [0x77u8; 32];
+
+        let mut wsol_mint_data = vec![0u8; 82];
+        wsol_mint_data[44] = 9;
+        wsol_mint_data[45] = 1;
+
+        db.bulk_put_snapshot_batch(&[
+            (
+                SPL_TOKEN_PROGRAM_ID,
+                StoredAccount {
+                    slot: 100,
+                    lamports: 1_141_440,
+                    owner: bpf_loader_2,
+                    executable: true,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![0xEE; 64],
+                },
+            ),
+            (
+                TOKEN_2022_PROGRAM_ID,
+                StoredAccount {
+                    slot: 100,
+                    lamports: 1_141_440,
+                    owner: BPF_LOADER_UPGRADEABLE,
+                    executable: true,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![2, 0, 0, 0],
+                },
+            ),
+            (
+                pump_fun_prog,
+                StoredAccount {
+                    slot: 100,
+                    lamports: 1_141_440,
+                    owner: BPF_LOADER_UPGRADEABLE,
+                    executable: true,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![2, 0, 0, 0],
+                },
+            ),
+            (
+                pump_programdata,
+                StoredAccount {
+                    slot: 100,
+                    lamports: 9_999_999,
+                    owner: BPF_LOADER_UPGRADEABLE,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: vec![3, 0, 0, 0, 1, 2, 3, 4],
+                },
+            ),
+            (
+                WRAPPED_SOL_MINT,
+                StoredAccount {
+                    slot: 100,
+                    lamports: 1_461_600,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: wsol_mint_data,
+                },
+            ),
+            (
+                normal_wallet,
+                StoredAccount {
+                    slot: 100,
+                    lamports: 5_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+        ])
+        .unwrap();
+
+        let marked = db
+            .mark_accounts_stale(
+                &[
+                    SPL_TOKEN_PROGRAM_ID,
+                    TOKEN_2022_PROGRAM_ID,
+                    pump_fun_prog,
+                    pump_programdata,
+                    WRAPPED_SOL_MINT,
+                    normal_wallet,
+                ],
+                105,
+            )
+            .unwrap();
+        assert_eq!(marked, 1, "only normal_wallet should be marked stale");
+
+        for immutable in [
+            SPL_TOKEN_PROGRAM_ID,
+            TOKEN_2022_PROGRAM_ID,
+            pump_fun_prog,
+            pump_programdata,
+            WRAPPED_SOL_MINT,
+        ] {
+            let acct = db.get_account(&immutable).unwrap().unwrap();
+            assert!(!acct.stale, "immutable/program account must NEVER be marked stale");
+            assert!(acct.sure, "immutable/program account must stay sure=true");
+        }
+        assert!(db.get_account(&normal_wallet).unwrap().unwrap().stale);
+
+        // Policy-aware marking: when BPF Loader IS invoked for `pump_programdata`, ProgramData
+        // CAN be marked stale, while executable `pump_fun_prog` STILL stays non-stale!
+        let mut allow_loaders = HashSet::new();
+        allow_loaders.insert(pump_programdata);
+        allow_loaders.insert(pump_fun_prog);
+        let policy = StaleMarkPolicy {
+            allow_bpf_loader_data: &allow_loaders,
+            token_mint_owner_invoked: None,
+        };
+        let marked_loader = db
+            .mark_accounts_stale_with_policy(&[pump_fun_prog, pump_programdata], 106, &policy)
+            .unwrap();
+        assert_eq!(marked_loader, 1);
+        assert!(!db.get_account(&pump_fun_prog).unwrap().unwrap().stale);
+        assert!(db.get_account(&pump_programdata).unwrap().unwrap().stale);
+
+        // `reconcile_dirty_since` must ALSO never mark executable programs or wSOL mint stale!
+        db.record_dirty_slot(110, &[SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WRAPPED_SOL_MINT])
+            .unwrap();
+        assert_eq!(db.reconcile_dirty_since(100).unwrap(), 0);
+        assert!(!db.get_account(&SPL_TOKEN_PROGRAM_ID).unwrap().unwrap().stale);
+        assert!(!db.get_account(&WRAPPED_SOL_MINT).unwrap().unwrap().stale);
+    }
+
+    #[test]
+    fn tdd_2b_addr_sig_entry_exec_verified_update_and_legacy_v1_crosscheck() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let signer = [0x11u8; 32];
+        let dest = [0x22u8; 32];
+        let sig_v2 = [0xA1u8; 64];
+        let sig_legacy = [0xA2u8; 64];
+
+        let tx_v2 = StoredTx {
+            signature: sig_v2,
+            slot: 1_000,
+            tx_index: 0,
+            block_time: 1_760_001_000,
+            fee: 5_000,
+            err: None,
+            signers: vec![signer],
+            writable: vec![signer, dest],
+            programs: vec![SYSTEM_PROGRAM_ID],
+            raw: Vec::new(),
+            exec_verified: false,
+        };
+        let tx_legacy = StoredTx {
+            signature: sig_legacy,
+            slot: 1_000,
+            tx_index: 1,
+            block_time: 1_760_001_000,
+            fee: 5_000,
+            err: None,
+            signers: vec![signer],
+            writable: vec![signer, dest],
+            programs: vec![SYSTEM_PROGRAM_ID],
+            raw: Vec::new(),
+            exec_verified: true,
+        };
+        let blk = StoredBlock {
+            slot: 1_000,
+            blockhash: "bh-1000".to_string(),
+            parent_slot: 999,
+            block_time: 1_760_001_000,
+            tx_count: 2,
+            signatures: vec![
+                crate::types::encode_signature(&sig_v2),
+                crate::types::encode_signature(&sig_legacy),
+            ],
+        };
+        db.put_block_and_txs(&blk, &[tx_v2, tx_legacy]).unwrap();
+
+        // Overwrite `sig_legacy`'s `CF_ADDR_SIGS` row with legacy V1 bytes (without trailing bool byte).
+        {
+            let cf_addr = db.cf(CF_ADDR_SIGS).unwrap();
+            let k = addr_sig_key(&dest, 1_000, 1);
+            let v2_bytes = db.db.get_cf(&cf_addr, k).unwrap().unwrap();
+            let v1_bytes = &v2_bytes[..v2_bytes.len() - 1];
+            db.db.put_cf(&cf_addr, k, v1_bytes).unwrap();
+        }
+
+        // Before verification: `sig_v2` has `exec_verified = false`; `sig_legacy` cross-checks `CF_TXS` -> `true`!
+        let sigs_before = db.get_signatures_for_address(&dest, 10, None, None).unwrap();
+        assert_eq!(sigs_before.len(), 2);
+        assert_eq!(sigs_before[0].signature, sig_legacy);
+        assert!(sigs_before[0].exec_verified);
+        assert_eq!(sigs_before[1].signature, sig_v2);
+        assert!(!sigs_before[1].exec_verified);
+
+        // `update_tx_verified_status` must set `exec_verified = true` in BOTH `CF_TXS` and `CF_ADDR_SIGS`!
+        db.update_tx_verified_status(&sig_v2, Some("Custom(7)".to_string()))
+            .unwrap();
+        assert!(db.get_tx(&sig_v2).unwrap().unwrap().exec_verified);
+        let sigs_after = db.get_signatures_for_address(&dest, 10, None, None).unwrap();
+        assert_eq!(sigs_after[1].signature, sig_v2);
+        assert!(sigs_after[1].exec_verified);
+        assert_eq!(sigs_after[1].err.as_deref(), Some("Custom(7)"));
+    }
+
+    #[test]
+    fn tdd_4e_program_accounts_cursor_advances_across_zero_match_windows_and_mint_pagination() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let prog = [0x44u8; 32];
+        let want_tag = *b"MATCHME!";
+        let skip_tag = *b"SKIPME!!";
+
+        // 30 accounts in lexicographic order:
+        // #0..#19 do NOT match; #20..#24 DO match; #25..#29 do NOT match.
+        for i in 0u8..30u8 {
+            let mut pk = [0u8; 32];
+            pk[0] = i;
+            let mut data = vec![0u8; 64];
+            if (20..25).contains(&i) {
+                data[0..8].copy_from_slice(&want_tag);
+            } else {
+                data[0..8].copy_from_slice(&skip_tag);
+            }
+            db.put_account(
+                &pk,
+                &StoredAccount {
+                    slot: 100,
+                    lamports: 1_000_000,
+                    owner: prog,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data,
+                },
+            )
+            .unwrap();
+        }
+
+        // Paginate with `max_index_scan = 10` (simulating 250k windows with 0 matches!).
+        let filters = vec![(0usize, want_tag.to_vec())];
+        let mut cursor: Option<[u8; 32]> = None;
+        let mut collected: Vec<u8> = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            let (rows, next) = db
+                .get_program_accounts_indexed_with_scan_cap(
+                    &prog,
+                    Some(64),
+                    &filters,
+                    cursor.as_ref(),
+                    100,
+                    10,
+                )
+                .unwrap();
+            for (pk, _) in rows {
+                collected.push(pk[0]);
+            }
+            if pages <= 2 {
+                assert!(
+                    next.is_some(),
+                    "page {pages} had 0 matches before EOF and MUST still return last scanned cursor!"
+                );
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+            assert!(pages < 10, "pagination loop must terminate cleanly");
+        }
+        assert_eq!(collected, vec![20, 21, 22, 23, 24]);
+
+        // Also test multi-page pagination over `CF_MINT_HOLDERS` for Token-2022 mint (5 holders, limit=2).
+        let t22_mint = [0x9Au8; 32];
+        let owner = [0x55u8; 32];
+        let mut expected_atas = Vec::new();
+        for i in 1u8..=5u8 {
+            let mut ata = [0u8; 32];
+            ata[0] = i;
+            expected_atas.push(ata);
+            let mut acct = make_token_account(
+                TOKEN_2022_PROGRAM_ID,
+                t22_mint,
+                owner,
+                (i as u64) * 1_000,
+                300,
+            );
+            if i == 3 {
+                acct.stale = true;
+                acct.sure = false;
+            }
+            db.put_account(&ata, &acct).unwrap();
+        }
+        let mint_filters = vec![(0usize, t22_mint.to_vec())];
+        let mut m_cursor: Option<[u8; 32]> = None;
+        let mut m_found: HashMap<[u8; 32], (bool, bool)> = HashMap::new();
+        for _ in 0..5 {
+            let (rows, next) = db
+                .get_program_accounts_indexed(
+                    &TOKEN_2022_PROGRAM_ID,
+                    None,
+                    &mint_filters,
+                    m_cursor.as_ref(),
+                    2,
+                )
+                .unwrap();
+            for (pk, acct) in rows {
+                m_found.insert(pk, (acct.stale, acct.sure));
+            }
+            match next {
+                Some(c) => m_cursor = Some(c),
+                None => break,
+            }
+        }
+        assert_eq!(m_found.len(), 5, "all 5 Token-2022 holders must be paginated");
+        let mut ata3 = [0u8; 32];
+        ata3[0] = 3;
+        assert_eq!(m_found.get(&ata3), Some(&(true, false)));
+    }
+
+    #[test]
+    fn tdd_8_alt_table_cache_hits_ram_across_400_lookups_and_invalidates_on_update() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 64).unwrap();
+
+        let alt_key = [0x88u8; 32];
+        let entry0 = [0x10u8; 32];
+        let entry1 = [0x20u8; 32];
+
+        let mut alt_v1 = vec![0u8; 56 + 32];
+        alt_v1[56..88].copy_from_slice(&entry0);
+
+        // Bulk load keeps `HotAccountCache` cold so first ALT lookup hits RocksDB once.
+        db.bulk_put_snapshot_batch(&[(
+            alt_key,
+            StoredAccount {
+                slot: 100,
+                lamports: 1_500_000,
+                owner: ALT_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: alt_v1,
+            },
+        )])
+        .unwrap();
+
+        assert_eq!(db.alt_cache_rocksdb_misses.load(Ordering::Relaxed), 0);
+        for _ in 0..400 {
+            let addrs = db.get_alt_table_cached(&alt_key).expect("ALT present");
+            assert_eq!(addrs.as_slice(), &[entry0]);
+        }
+        assert_eq!(
+            db.alt_cache_rocksdb_misses.load(Ordering::Relaxed),
+            1,
+            "400 repeated ALT lookups must incur only 1 cold RocksDB read"
+        );
+
+        // Extending the ALT via `put_account` immediately refreshes `AltTableCache` in RAM!
+        let mut alt_v2 = vec![0u8; 56 + 64];
+        alt_v2[56..88].copy_from_slice(&entry0);
+        alt_v2[88..120].copy_from_slice(&entry1);
+        db.put_account(
+            &alt_key,
+            &StoredAccount {
+                slot: 101,
+                lamports: 1_500_000,
+                owner: ALT_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: alt_v2,
+            },
+        )
+        .unwrap();
+
+        let addrs2 = db.get_alt_table_cached(&alt_key).expect("extended ALT");
+        assert_eq!(addrs2.as_slice(), &[entry0, entry1]);
+        assert_eq!(
+            db.alt_cache_rocksdb_misses.load(Ordering::Relaxed),
+            1,
+            "write-through ALT update must incur 0 extra RocksDB misses"
+        );
+    }
+
+    #[test]
+    fn tdd_7_bank_supply_inflation_and_rolling_block_shred_leaves_roundtrip_and_prune() {
+        use crate::proof::{FecSetProof, StoredBlockProof};
+
+        let dir = tempdir().unwrap();
+        {
+            let db = StateDb::open(dir.path(), 32).unwrap();
+            assert_eq!(db.get_bank_supply().unwrap(), None);
+            assert_eq!(db.get_bank_inflation().unwrap(), None);
+
+            db.put_bank_supply(589_123_456_789_000_000).unwrap();
+            let infl_json = br#"{"initial":0.08,"terminal":0.015,"taper":0.15,"foundation":0.0,"foundationTerm":0.0}"#;
+            db.put_bank_inflation(infl_json).unwrap();
+            assert_eq!(db.get_bank_supply().unwrap(), Some(589_123_456_789_000_000));
+            assert_eq!(
+                db.get_bank_inflation().unwrap().as_deref(),
+                Some(infl_json.as_slice())
+            );
+
+            // Persist both block proofs and shred leaves across slots 1..=12 with retention cap 4.
+            for s in 1u64..=12u64 {
+                let raw_shreds = format!("shreds-slot-{s}").into_bytes();
+                db.put_block_shred_leaves_with_cap(s, &raw_shreds, 4).unwrap();
+                let proof = StoredBlockProof {
+                    slot: s,
+                    parent_slot: s.saturating_sub(1),
+                    made_ms: 1_760_000_000_000 + s * 400,
+                    sig_count: 10,
+                    leader: [0x11; 32],
+                    block_id: [s as u8; 32],
+                    bank_hash: [s as u8; 32],
+                    last_blockhash: [s as u8; 32],
+                    fec_sets: vec![FecSetProof {
+                        fec_root: [s as u8; 32],
+                        fec_seal: [0xAA; 64],
+                    }],
+                };
+                db.put_block_proof_with_cap(&proof, 4).unwrap();
+            }
+
+            // Old shred leaves <= 8 pruned alongside CF_PROOFS; 9..=12 retained!
+            for old in 1u64..=8u64 {
+                assert!(
+                    db.get_block_shred_leaves(old).unwrap().is_none(),
+                    "shred leaves for old slot {old} must be auto-pruned"
+                );
+            }
+            for kept in 9u64..=12u64 {
+                assert_eq!(
+                    db.get_block_shred_leaves(kept).unwrap(),
+                    Some(format!("shreds-slot-{kept}").into_bytes())
+                );
+            }
+            // Shred-leaf keys (`[b'S', slot_be]`) must NOT interfere with `get_latest_block_proof` or `proofs_count`!
+            assert_eq!(db.proofs_count(), 4);
+            assert_eq!(db.get_latest_block_proof().unwrap().unwrap().slot, 12);
+        }
+
+        // Reopen from disk and verify bank_supply, bank_inflation, proofs, and shred leaves persist cleanly.
+        let db2 = StateDb::open(dir.path(), 32).unwrap();
+        assert_eq!(db2.get_bank_supply().unwrap(), Some(589_123_456_789_000_000));
+        assert!(db2.get_bank_inflation().unwrap().is_some());
+        assert_eq!(db2.proofs_count(), 4);
+        assert_eq!(db2.get_latest_block_proof().unwrap().unwrap().slot, 12);
+        assert_eq!(
+            db2.get_block_shred_leaves(12).unwrap(),
+            Some(b"shreds-slot-12".to_vec())
+        );
     }
 }

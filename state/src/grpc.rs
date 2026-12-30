@@ -528,34 +528,9 @@ impl ActiveSubscription {
                     }));
                 }
             }
-            GrpcStreamEvent::EarlyBatch { slot, txs } => {
-                if self.commitment != 0 || self.txs.is_empty() {
-                    return;
-                }
-                for (idx, t) in txs.iter().enumerate() {
-                    let Some(sig) = decode_signature(&t.signature) else {
-                        continue;
-                    };
-                    let mut matched = Vec::new();
-                    for (name, f) in &self.txs {
-                        if f.matches(&sig, false, false, &t.account_keys) {
-                            matched.push(name.clone());
-                        }
-                    }
-                    if !matched.is_empty() {
-                        let _ = tx.try_send(Ok(SubscribeUpdate {
-                            filters: matched,
-                            update_oneof: Some(subscribe_update::UpdateOneof::TransactionStatus(
-                                SubscribeUpdateTransactionStatus {
-                                    slot: *slot,
-                                    signature: sig.to_vec(),
-                                    is_vote: false,
-                                    index: idx as u64,
-                                },
-                            )),
-                        }));
-                    }
-                }
+            GrpcStreamEvent::EarlyBatch { .. } => {
+                // STRICT HONESTY INVARIANT: never emit TransactionStatus for unexecuted raw
+                // shred transactions (which have unknown execution outcome).
             }
             GrpcStreamEvent::SpecDelta {
                 slot,
@@ -563,7 +538,8 @@ impl ActiveSubscription {
                 accounts,
                 ..
             } => {
-                // STRICT SAFETY INVARIANT: speculative deltas only push to PROCESSED (0) subscribers.
+                // STRICT SAFETY INVARIANT: speculative deltas only push to PROCESSED (0) subscribers,
+                // and NEVER emit Unknown or fabricated "SpecExecutionFailed" transactions.
                 if self.commitment != 0 {
                     return;
                 }
@@ -572,6 +548,9 @@ impl ActiveSubscription {
                 }
                 if !self.txs.is_empty() && !txs.is_empty() {
                     for (idx, t) in txs.iter().enumerate() {
+                        if crate::events::is_unexecuted_or_synthetic_tx(t) {
+                            continue;
+                        }
                         let mut matched = Vec::new();
                         for (name, f) in &self.txs {
                             if f.matches(&t.signature, t.is_vote, t.err.is_some(), &t.mentions) {
@@ -656,6 +635,9 @@ impl ActiveSubscription {
                 }
                 if !self.txs.is_empty() {
                     for (idx, t) in txs.iter().enumerate() {
+                        if crate::events::is_unexecuted_or_synthetic_tx(t) {
+                            continue;
+                        }
                         let mut matched = Vec::new();
                         for (name, f) in &self.txs {
                             if f.matches(&t.signature, t.is_vote, t.err.is_some(), &t.mentions) {
@@ -1841,6 +1823,166 @@ mod tests {
         drop(c2);
         drop(c3);
         drop(c_geyser);
+        drop(channel);
+        let _ = tx_stop.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv).await;
+    }
+
+    #[tokio::test]
+    async fn tdd_4b_4c_grpc_never_emits_unexecuted_early_batch_transactions() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
+        let schedule = Arc::new(ScheduleManager::new());
+        let rpc = Arc::new(RpcEngine::new(
+            Arc::clone(&db),
+            jito,
+            schedule,
+            String::new(),
+            String::new(),
+        ));
+        let geyser_svc =
+            BloodGeyserService::new(Arc::clone(&db), Arc::clone(&hub), rpc, String::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx_stop, mut rx_stop) = tokio::sync::watch::channel(false);
+        let srv = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(geyser_svc)
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                    let _ = rx_stop.wait_for(|&v| v).await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = tonic::client::Grpc::new(channel.clone());
+        let (sub_tx, sub_rx) = mpsc::channel::<SubscribeRequest>(4);
+        let watched = [0x41u8; 32];
+        let mut txs_map = HashMap::new();
+        txs_map.insert(
+            "t".to_string(),
+            SubscribeRequestFilterTransactions {
+                vote: Some(false),
+                failed: Some(false),
+                signature: None,
+                account_include: vec![encode_pubkey(&watched)],
+                account_exclude: Vec::new(),
+                account_required: Vec::new(),
+            },
+        );
+        sub_tx
+            .send(SubscribeRequest {
+                accounts: HashMap::new(),
+                slots: HashMap::new(),
+                transactions: txs_map,
+                transactions_status: HashMap::new(),
+                blocks: HashMap::new(),
+                blocks_meta: HashMap::new(),
+                commitment: Some(0), // PROCESSED
+                ping: None,
+            })
+            .await
+            .unwrap();
+        client.ready().await.unwrap();
+        let mut stream = client
+            .streaming::<_, SubscribeRequest, SubscribeUpdate, _>(
+                Request::new(ReceiverStream::new(sub_rx)),
+                http::uri::PathAndQuery::from_static("/geyser.Geyser/Subscribe"),
+                ProstCodec::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        let unexec_sig = [0x99u8; 64];
+        hub.publish_early_batch(
+            999_001,
+            &[EarlyTxEvent {
+                signature: crate::types::encode_signature(&unexec_sig),
+                account_keys: vec![watched],
+                program_ids: vec![crate::types::SYSTEM_PROGRAM_ID],
+                logs: Vec::new(),
+            }],
+        );
+
+        let received =
+            tokio::time::timeout(std::time::Duration::from_millis(80), stream.next()).await;
+        assert!(
+            received.is_err(),
+            "Yellowstone gRPC MUST NEVER emit TransactionStatus for unexecuted EarlyBatch txs, got: {received:?}"
+        );
+
+        // SpecDelta with Unknown + Ok + Failed(Some(real_err)):
+        // Subscriber asked for failed=Some(false), so ONLY the genuinely executed Ok tx arrives!
+        let sig_unk = [0xA1u8; 64];
+        let sig_ok = [0xA2u8; 64];
+        let sig_fail = [0xA3u8; 64];
+        hub.publish_spec_delta(&crate::spec_shm::SpecDeltaFrame {
+            slot: 999_002,
+            parent_slot: 999_001,
+            set_idx: 0,
+            flags: 0,
+            fec_done_ns: 1_000,
+            svm_done_ns: 2_000,
+            txs: vec![
+                crate::spec_shm::SpecTxDelta {
+                    signature: sig_unk,
+                    outcome: crate::spec_shm::SpecTxOutcome::Unknown,
+                    compute_units: 0,
+                    logs: Vec::new(),
+                    mentions: vec![watched],
+                },
+                crate::spec_shm::SpecTxDelta {
+                    signature: sig_fail,
+                    outcome: crate::spec_shm::SpecTxOutcome::Failed(Some(
+                        "custom program error: 0x5".to_string(),
+                    )),
+                    compute_units: 500,
+                    logs: vec!["Program 11111111111111111111111111111111 failed: custom program error: 0x5".to_string()],
+                    mentions: vec![watched],
+                },
+                crate::spec_shm::SpecTxDelta {
+                    signature: sig_ok,
+                    outcome: crate::spec_shm::SpecTxOutcome::Ok,
+                    compute_units: 200,
+                    logs: vec!["Program log: ok".to_string()],
+                    mentions: vec![watched],
+                },
+            ],
+            accounts: Vec::new(),
+        });
+
+        let ok_upd = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match ok_upd.update_oneof {
+            Some(subscribe_update::UpdateOneof::TransactionStatus(ts)) => {
+                assert_eq!(ts.slot, 999_002);
+                assert_eq!(ts.signature, sig_ok.to_vec());
+            }
+            other => panic!("expected verified Ok TransactionStatus, got {other:?}"),
+        }
+        // Zero further updates (Unknown and Failed were both excluded).
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(60), stream.next())
+                .await
+                .is_err()
+        );
+
+        drop(sub_tx);
+        drop(stream);
+        drop(client);
         drop(channel);
         let _ = tx_stop.send(true);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), srv).await;

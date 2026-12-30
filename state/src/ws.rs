@@ -349,6 +349,10 @@ pub(crate) enum ParsedWsMethod {
         commitment: Commitment,
     },
     SlotUnsubscribe(u64),
+    RootSubscribe,
+    RootUnsubscribe(u64),
+    VoteSubscribe,
+    VoteUnsubscribe(u64),
     BlockSubscribe {
         mentions: Option<[u8; 32]>,
         commitment: Commitment,
@@ -388,6 +392,10 @@ fn is_ws_subscription_method(method: &str) -> bool {
         method,
         "slotSubscribe"
             | "slotUnsubscribe"
+            | "rootSubscribe"
+            | "rootUnsubscribe"
+            | "voteSubscribe"
+            | "voteUnsubscribe"
             | "blockSubscribe"
             | "blockUnsubscribe"
             | "signatureSubscribe"
@@ -793,7 +801,21 @@ async fn execute_ws_method(
                 .ok_or_else(RpcFailure::sub_limit)?;
             Ok(json!(sub_id))
         }
+        ParsedWsMethod::RootSubscribe => {
+            let sub_id = hub
+                .subscribe_root(client_id)
+                .ok_or_else(RpcFailure::sub_limit)?;
+            Ok(json!(sub_id))
+        }
+        ParsedWsMethod::VoteSubscribe => {
+            let sub_id = hub
+                .subscribe_vote(client_id)
+                .ok_or_else(RpcFailure::sub_limit)?;
+            Ok(json!(sub_id))
+        }
         ParsedWsMethod::SlotUnsubscribe(sub_id)
+        | ParsedWsMethod::RootUnsubscribe(sub_id)
+        | ParsedWsMethod::VoteUnsubscribe(sub_id)
         | ParsedWsMethod::BlockUnsubscribe(sub_id)
         | ParsedWsMethod::SignatureUnsubscribe(sub_id)
         | ParsedWsMethod::AccountUnsubscribe(sub_id)
@@ -939,6 +961,14 @@ pub(crate) fn parse_ws_method(method: &str, params: &[Value]) -> Result<ParsedWs
         "slotUnsubscribe" => Ok(ParsedWsMethod::SlotUnsubscribe(parse_unsubscribe_id(
             method, params,
         )?)),
+        "rootSubscribe" => parse_root_subscribe(params),
+        "rootUnsubscribe" => Ok(ParsedWsMethod::RootUnsubscribe(parse_unsubscribe_id(
+            method, params,
+        )?)),
+        "voteSubscribe" => parse_vote_subscribe(params),
+        "voteUnsubscribe" => Ok(ParsedWsMethod::VoteUnsubscribe(parse_unsubscribe_id(
+            method, params,
+        )?)),
         "blockSubscribe" => parse_block_subscribe(params),
         "blockUnsubscribe" => Ok(ParsedWsMethod::BlockUnsubscribe(parse_unsubscribe_id(
             method, params,
@@ -992,6 +1022,40 @@ fn parse_slot_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> 
         }
         _ => Err(RpcFailure::invalid_params(
             "slotSubscribe optional parameter must be a config object",
+        )),
+    }
+}
+
+fn parse_root_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
+    if params.is_empty() {
+        return Ok(ParsedWsMethod::RootSubscribe);
+    }
+    if params.len() > 1 {
+        return Err(RpcFailure::invalid_params(
+            "rootSubscribe accepts at most 1 optional config object",
+        ));
+    }
+    match &params[0] {
+        Value::Null | Value::Object(_) => Ok(ParsedWsMethod::RootSubscribe),
+        _ => Err(RpcFailure::invalid_params(
+            "rootSubscribe optional parameter must be a config object",
+        )),
+    }
+}
+
+fn parse_vote_subscribe(params: &[Value]) -> Result<ParsedWsMethod, RpcFailure> {
+    if params.is_empty() {
+        return Ok(ParsedWsMethod::VoteSubscribe);
+    }
+    if params.len() > 1 {
+        return Err(RpcFailure::invalid_params(
+            "voteSubscribe accepts at most 1 optional config object",
+        ));
+    }
+    match &params[0] {
+        Value::Null | Value::Object(_) => Ok(ParsedWsMethod::VoteSubscribe),
+        _ => Err(RpcFailure::invalid_params(
+            "voteSubscribe optional parameter must be a config object",
         )),
     }
 }
@@ -1814,7 +1878,7 @@ mod tests {
 
         // Unknown method -> -32601
         assert_eq!(
-            parse_ws_method("rootSubscribe", &[]).unwrap_err().code,
+            parse_ws_method("unknownBogusSubscribe", &[]).unwrap_err().code,
             RPC_ERR_METHOD_NOT_FOUND
         );
 
@@ -2549,7 +2613,7 @@ mod tests {
             }],
         );
         // Real SVM execution via publish_spec_delta delivers Processed logsNotification & signatureNotification.
-        use crate::spec_shm::{SpecDeltaFrame, SpecTxDelta};
+        use crate::spec_shm::{SpecDeltaFrame, SpecTxDelta, SpecTxOutcome};
         hub.publish_spec_delta(&SpecDeltaFrame {
             slot: 600_000_010,
             parent_slot: 600_000_009,
@@ -2559,7 +2623,7 @@ mod tests {
             svm_done_ns: 1_500,
             txs: vec![SpecTxDelta {
                 signature: early_sig,
-                ok: true,
+                outcome: SpecTxOutcome::Ok,
                 compute_units: 300,
                 mentions: vec![wallet],
                 logs: vec!["Program log: spec transfer".to_string()],
@@ -2596,7 +2660,9 @@ mod tests {
 
     #[tokio::test]
     async fn ws_blood_spec_subscribe_receives_delta_and_rollback_and_unsubscribes() {
-        use crate::spec_shm::{SpecAccountDelta, SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta};
+        use crate::spec_shm::{
+            SpecAccountDelta, SpecDeltaFrame, SpecRollbackFrame, SpecTxDelta, SpecTxOutcome,
+        };
 
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
@@ -2648,7 +2714,7 @@ mod tests {
             svm_done_ns: 1_200_000,
             txs: vec![SpecTxDelta {
                 signature: [0x22; 64],
-                ok: true,
+                outcome: SpecTxOutcome::Ok,
                 compute_units: 18_000,
                 mentions: vec![[0x11; 32]],
                 logs: vec!["Program log: ok".to_string()],
@@ -2788,6 +2854,118 @@ mod tests {
             maybe_extra.is_err(),
             "unverified tx must never emit immediate signatureNotification with err: null"
         );
+
+        client.send_close().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tdd_4f_ws_root_subscribe_and_vote_subscribe_roundtrip() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
+        let hub = Arc::new(SubscriptionHub::new());
+        let rpc = make_test_rpc(&db, &hub);
+
+        let hub_for_route = Arc::clone(&hub);
+        let db_for_route = Arc::clone(&db);
+        let rpc_for_route = Arc::clone(&rpc);
+        let app = Router::new().route(
+            "/ws",
+            get(move |ws: WebSocketUpgrade| {
+                handle_ws_upgrade(
+                    ws,
+                    Arc::clone(&hub_for_route),
+                    Arc::clone(&db_for_route),
+                    Arc::clone(&rpc_for_route),
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut client = RawWsClient::connect(addr, "/ws").await;
+
+        // 1. rootSubscribe must succeed with a numeric subscription id.
+        client
+            .send_text(&json!({ "jsonrpc": "2.0", "id": 1, "method": "rootSubscribe" }).to_string())
+            .await;
+        let root_resp = client.recv_json().await;
+        let root_sub = root_resp["result"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("expected numeric rootSubscribe id, got: {root_resp}"));
+
+        // 2. voteSubscribe must succeed with a numeric subscription id.
+        client
+            .send_text(&json!({ "jsonrpc": "2.0", "id": 2, "method": "voteSubscribe" }).to_string())
+            .await;
+        let vote_resp = client.recv_json().await;
+        let vote_sub = vote_resp["result"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("expected numeric voteSubscribe id, got: {vote_resp}"));
+
+        // 2b. Verify live rootNotification and voteNotification delivery over WS!
+        hub.publish_root(487_900_000);
+        let root_notif = client.recv_json().await;
+        assert_eq!(root_notif["method"], "rootNotification");
+        assert_eq!(root_notif["params"]["subscription"], root_sub);
+        assert_eq!(root_notif["params"]["result"], 487_900_000u64);
+
+        let vote_acct = [0x44u8; 32];
+        let vote_sig = [0x55u8; 64];
+        let vote_hash = [0x66u8; 32];
+        hub.publish_votes(&[crate::events::LiveVoteEvent {
+            vote_pubkey: vote_acct,
+            signature: vote_sig,
+            hash: vote_hash,
+            slots: vec![487_900_030, 487_900_031],
+            timestamp: Some(1_760_001_000),
+        }]);
+        let vote_notif = client.recv_json().await;
+        assert_eq!(vote_notif["method"], "voteNotification");
+        assert_eq!(vote_notif["params"]["subscription"], vote_sub);
+        assert_eq!(vote_notif["params"]["result"]["hash"], encode_pubkey(&vote_hash));
+        assert_eq!(
+            vote_notif["params"]["result"]["slots"],
+            json!([487_900_030u64, 487_900_031u64])
+        );
+        assert_eq!(vote_notif["params"]["result"]["timestamp"], 1_760_001_000i64);
+        assert_eq!(
+            vote_notif["params"]["result"]["signature"],
+            encode_signature(&vote_sig)
+        );
+        assert_eq!(
+            vote_notif["params"]["result"]["votePubkey"],
+            encode_pubkey(&vote_acct)
+        );
+
+        // 3. Unsubscribe both cleanly (and second unsubscribe returns false).
+        client
+            .send_text(
+                &json!({ "jsonrpc": "2.0", "id": 3, "method": "rootUnsubscribe", "params": [root_sub] })
+                    .to_string(),
+            )
+            .await;
+        assert_eq!(client.recv_json().await["result"], true);
+
+        client
+            .send_text(
+                &json!({ "jsonrpc": "2.0", "id": 4, "method": "voteUnsubscribe", "params": [vote_sub] })
+                    .to_string(),
+            )
+            .await;
+        assert_eq!(client.recv_json().await["result"], true);
+
+        client
+            .send_text(
+                &json!({ "jsonrpc": "2.0", "id": 5, "method": "rootUnsubscribe", "params": [root_sub] })
+                    .to_string(),
+            )
+            .await;
+        assert_eq!(client.recv_json().await["result"], false);
 
         client.send_close().await;
         server.abort();

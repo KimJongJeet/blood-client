@@ -7,6 +7,7 @@ pub struct Pages {
     live: Vec<u8>
     nodes: Vec<u8>
     coins: Vec<u8>
+    cluster_nodes: Vec<u8> = []
 }
 
 /// One open connection. `question` is the number of what it asked the program at the other end of the pipe, or 0.
@@ -109,6 +110,9 @@ priv fn answer_conn(request: [u8], pages: Pages, mut l: Ledger, now: Now, keep_a
     let path = request[4..std.bytes.find_byte(request, 4, end, '?')]
     if path.eq(b"/live") { return (page_with_conn("200 OK", pages.live, keep_alive), keep_alive) }
     if path.eq(b"/nodes") { return (page_with_conn("200 OK", pages.nodes, keep_alive), keep_alive) }
+    if path.eq(b"/internal/cluster-nodes") {
+        return answer_cluster_nodes_conn(request, pages.cluster_nodes, l.courier.word, true, keep_alive)
+    }
     if path.eq(b"/coins") { return (page_with_conn("200 OK", pages.coins, keep_alive), keep_alive) }
     if path.eq(b"/schedule") { return (page_with_conn("200 OK", render_schedule(l.schedule, l.current_turn()), keep_alive), keep_alive) }
     if path.eq(b"/alpenglow") { return (page_with_conn("200 OK", render_alpenglow_json(l.votor_epoch, l.votor, l.rotor), keep_alive), keep_alive) }
@@ -172,6 +176,33 @@ priv fn hand_in_conn(request: [u8], mut c: Courier, now: Now, keep_alive: bool) 
         .Busy => (page_with_conn("429 Too Many Requests", b"{}", keep_alive), keep_alive),
         .Full => (page_with_conn("503 Service Unavailable", b"{}", keep_alive), keep_alive),
     }
+}
+
+/// Whether `request` may read `GET /internal/cluster-nodes` (which carries peer socket addresses
+/// for localhost `blood-state`'s `getClusterNodes` RPC).
+/// Allows valid `X-Send-Key`, or direct loopback listener connections without proxy forwarding
+/// headers and with a loopback `Host` header.
+pub fn cluster_nodes_authorized(request: [u8], word: [u8], loopback_listener: bool) -> bool {
+    if !word.is_empty() && knows_word(request, word) { return true }
+    if !loopback_listener { return false }
+    let head = request[0..std.bytes.find(request, 0, request.len(), b"\r\n\r\n")]
+    if header(head, b"x-forwarded-for") is .Some(_) || header(head, b"forwarded") is .Some(_) || header(head, b"x-real-ip") is .Some(_) {
+        return false
+    }
+    if header(head, b"host") is .Some((h_from, h_to)) {
+        return is_loopback_host(head[h_from..h_to])
+    }
+    true
+}
+
+priv fn answer_cluster_nodes_conn(request: [u8], body: [u8], word: [u8], loopback_listener: bool, keep_alive: bool) -> (std.bytes.Bytes, bool) {
+    if !cluster_nodes_authorized(request, word, loopback_listener) {
+        return (page_internal_with_conn("403 Forbidden", b"{\"error\":\"forbidden\"}", false), false)
+    }
+    if body.is_empty() {
+        return (page_internal_with_conn("200 OK", b"{\"at\":0,\"nodes\":[]}", keep_alive), keep_alive)
+    }
+    (page_internal_with_conn("200 OK", body, keep_alive), keep_alive)
 }
 
 /// Whether `request` may push a `BSCH` leader schedule via `POST /internal/schedule`.
@@ -361,6 +392,18 @@ priv fn can_keep_alive(request: [u8], size: u64, requests_done: u64, body_consum
 }
 
 priv fn page(status: str, body: [u8]) -> std.bytes.Bytes { page_with_conn(status, body, false) }
+
+priv fn page_internal_with_conn(status: str, body: [u8], keep_alive: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n")
+    if keep_alive {
+        out.push_str("Cache-Control: no-store\r\nConnection: keep-alive\r\nKeep-Alive: timeout=120, max=100000\r\n\r\n")
+    } else {
+        out.push_str("Cache-Control: no-store\r\nConnection: close\r\n\r\n")
+    }
+    out.push_bytes(body)
+    out
+}
 
 priv fn page_with_conn(status: str, body: [u8], keep_alive: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(288 + body.len())
@@ -588,6 +631,20 @@ priv fn take_in(fd: i32, mut caller: Caller, pages: Pages, mut l: Ledger, ws_ful
             caller.requests += 1
             caller.inbox.consume(size)
             return .Stay
+        }
+        if request.starts_with(b"GET /internal/cluster-nodes") {
+            let line_end = std.bytes.find(request, 0, request.len(), b"\r\n")
+            let space = std.bytes.find_byte(request, 4, line_end, ' ')
+            let p_end = std.bytes.find_byte(request, 4, space, '?')
+            if request[4..p_end].eq(b"/internal/cluster-nodes") {
+                let req_ka = can_keep_alive(request, size, caller.requests, false)
+                let (out, ka) = answer_cluster_nodes_conn(request, pages.cluster_nodes, l.courier.word, loopback_listener, req_ka)
+                caller.outbox = move out
+                caller.keep_alive = ka
+                caller.requests += 1
+                caller.inbox.consume(size)
+                return .Stay
+            }
         }
         if request.starts_with(b"POST /internal/schedule ") {
             let body_ok = knows_word(request, l.courier.word) || l.courier.word.is_empty()
@@ -826,7 +883,7 @@ priv fn tap_client_wants_early_frame(client: TapClient, frame: [u8]) -> bool {
 
 priv fn tap_client_wants_ready_frame(client: TapClient, frame: [u8]) -> bool {
     let ftype = tap_frame_type(frame)
-    if ftype == TAP_TYPE_BLOCK_PROOF { return client.proofs }
+    if ftype == TAP_TYPE_BLOCK_PROOF || ftype == TAP_TYPE_BLOCK_SHREDS { return client.proofs }
     true
 }
 

@@ -2,8 +2,9 @@
 //!
 //! - Watches verified blocks in `tap.rs` for Light System Program, Account Compression,
 //!   and Light Compressed Token transactions (zero external RPC).
-//! - Reads canonical Light Protocol state/address Merkle tree accounts directly from local
-//!   `StateDb` `CF_ACCOUNTS` (including V2 state tree `smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho`).
+//! - Reads canonical Light Protocol V1 (`StateMerkleTreeAccount`, `AddressMerkleTreeAccount`)
+//!   and V2 (`BatchedMerkleTreeAccount` / `BatchMta`) Merkle tree accounts directly from local
+//!   `StateDb` `CF_ACCOUNTS` without falling back to `sha256(data)` or synthetic roots.
 //! - Indexes compressed accounts & generates verifiable SHA-256 Merkle inclusion proofs.
 //! - Implements full zero-dependency BN254 (`alt_bn128`) G1/G2/Optimal Ate pairing Groth16
 //!   verification for `blood_verifyGroth16`.
@@ -31,11 +32,15 @@ pub const ACCOUNT_COMPRESSION_PROGRAM_ID: [u8; 32] =
 pub const LIGHT_COMPRESSED_TOKEN_PROGRAM_ID: [u8; 32] =
     decode_base58_32("cTokenmWW8bLPjZEBAUgYy3zKxQZW6VKi7bqNFEVv3m");
 
-/// Canonical Light Protocol V2 batched state Merkle tree (`smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho`).
-pub const CANONICAL_V2_STATE_TREE_1: [u8; 32] =
+/// Canonical Light Protocol V1 state Merkle tree #2 (`smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho`).
+/// Mainnet account uses Anchor `StateMerkleTreeAccount` V1 concurrent layout (height 26, canopy 10).
+pub const CANONICAL_V1_STATE_TREE_2: [u8; 32] =
     decode_base58_32("smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho");
 
-/// Canonical Light Protocol V1 state Merkle tree (`smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT`).
+/// Backward-compatible alias for `CANONICAL_V1_STATE_TREE_2` (`smt2rJ...`).
+pub const CANONICAL_V2_STATE_TREE_1: [u8; 32] = CANONICAL_V1_STATE_TREE_2;
+
+/// Canonical Light Protocol V1 state Merkle tree #1 (`smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT`).
 pub const CANONICAL_V1_STATE_TREE_1: [u8; 32] =
     decode_base58_32("smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT");
 
@@ -48,11 +53,43 @@ pub const CANONICAL_V2_ADDRESS_TREE_1: [u8; 32] =
     decode_base58_32("amt2kaJA14v3urZbZvnc5v2np8jqvc4Z8zDep5wbtzx");
 
 const CANONICAL_TREES: [(&str, [u8; 32], &str); 4] = [
-    ("v2_state_tree_1", CANONICAL_V2_STATE_TREE_1, "state_v2"),
+    ("v1_state_tree_2", CANONICAL_V1_STATE_TREE_2, "state_v1"),
     ("v1_state_tree_1", CANONICAL_V1_STATE_TREE_1, "state_v1"),
     ("v1_address_tree_1", CANONICAL_V1_ADDRESS_TREE_1, "address_v1"),
     ("v2_address_tree_1", CANONICAL_V2_ADDRESS_TREE_1, "address_v2"),
 ];
+
+/// Anchor discriminator `sha256("account:StateMerkleTreeAccount")[0..8]`.
+const LIGHT_V1_STATE_TREE_DISCRIMINATOR: [u8; 8] =
+    [0xac, 0x2b, 0xac, 0xba, 0x1d, 0x49, 0xdb, 0x54];
+
+/// Anchor discriminator `sha256("account:AddressMerkleTreeAccount")[0..8]`.
+const LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR: [u8; 8] =
+    [0x0b, 0xa1, 0xaf, 0x09, 0xd4, 0xe5, 0x49, 0x49];
+
+/// Discriminator magic for Light Protocol V2 `BatchedMerkleTreeAccount`.
+const LIGHT_V2_BATCHED_TREE_DISCRIMINATOR: [u8; 8] = *b"BatchMta";
+
+/// `light_compressed_account::TreeType::StateV2`.
+const LIGHT_TREE_TYPE_STATE_V2: u64 = 3;
+
+/// `light_compressed_account::TreeType::AddressV2`.
+const LIGHT_TREE_TYPE_ADDRESS_V2: u64 = 4;
+
+/// Start of `ConcurrentMerkleTree<Poseidon, H>` inside V1 accounts:
+/// 8B Anchor discriminator + 216B `MerkleTreeMetadata` = 224.
+const LIGHT_V1_TREE_HEADER_OFFSET: usize = 224;
+
+/// End of fixed non-dynamic fields in V1 `ConcurrentMerkleTree`: 224 + 160 = 384.
+const LIGHT_V1_DYN_DATA_OFFSET: usize = 384;
+
+/// Start of `root_history: ZeroCopyCyclicVecU64<[u8; 32]>` inside V2 `BatchedMerkleTreeAccount`:
+/// 8B `"BatchMta"` discriminator + 672B `BatchedMerkleTreeMetadata` = 680.
+const LIGHT_V2_ROOT_HISTORY_OFFSET: usize = 680;
+
+/// Start of `[u8; 32]` root history ring inside V2 `ZeroCopyCyclicVecU64<[u8; 32]>`:
+/// 680 + 24B `[current_index, length, capacity]` = 704.
+const LIGHT_V2_ROOT_HISTORY_DATA_OFFSET: usize = 704;
 
 const MAX_RECENT_ZK_TXS: usize = 256;
 const MAX_INDEXED_COMPRESSED_ACCOUNTS: usize = 65_536;
@@ -1548,6 +1585,9 @@ pub struct TreeRootSnapshot {
     pub name: String,
     pub tree: String,
     pub kind: String,
+    pub tree_version: Option<&'static str>,
+    pub height: Option<u32>,
+    pub canopy_depth: Option<u32>,
     pub present_in_state_db: bool,
     pub slot: u64,
     pub lamports: u64,
@@ -1555,8 +1595,33 @@ pub struct TreeRootSnapshot {
     pub owner: Option<String>,
     pub root: Option<String>,
     pub root_hex: Option<String>,
+    pub onchain_root: Option<String>,
+    pub onchain_root_hex: Option<String>,
+    pub computed_root: Option<String>,
+    pub root_matches: Option<bool>,
     pub seq: Option<u64>,
+    pub leaf_count: Option<u64>,
     pub next_index: Option<u64>,
+    pub current_root_index: Option<u64>,
+    pub root_history_capacity: Option<u64>,
+    pub root_source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<&'static str>,
+}
+
+/// Parsed real on-chain Light Protocol V1 (`ConcurrentMerkleTree` / `IndexedMerkleTree`)
+/// or V2 (`BatchedMerkleTreeAccount` / `BatchMta`) account state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedLightTreeHeader {
+    pub tree_version: &'static str,
+    pub kind: &'static str,
+    pub height: u32,
+    pub canopy_depth: Option<u32>,
+    pub leaf_count: u64,
+    pub seq: u64,
+    pub onchain_root: [u8; 32],
+    pub current_root_index: u64,
+    pub root_history_capacity: u64,
     pub root_source: &'static str,
 }
 
@@ -1668,6 +1733,7 @@ impl LocalSparseTree {
         Some((root, proof))
     }
 
+    #[allow(dead_code)]
     fn current_root(&self) -> [u8; 32] {
         if self.leaves.is_empty() {
             return zero_hashes()[LOCAL_MERKLE_DEPTH];
@@ -1786,11 +1852,11 @@ impl ZkWatcher {
                     }
                 }
             }
-            // Pick primary tree account (canonical tree if present, else canonical V2 state tree).
+            // Pick primary tree account (canonical tree if present, else canonical V1 state tree #2).
             let primary_tree = tree_pubkeys
                 .first()
                 .copied()
-                .unwrap_or(CANONICAL_V2_STATE_TREE_1);
+                .unwrap_or(CANONICAL_V1_STATE_TREE_2);
             if !CANONICAL_TREES.iter().any(|(_, pk, _)| *pk == primary_tree)
                 && !st.discovered_trees.contains(&primary_tree)
                 && st.discovered_trees.len() < MAX_TRACKED_DYNAMIC_TREES
@@ -1944,7 +2010,7 @@ impl ZkWatcher {
             tree: encode_pubkey(&rec.tree),
             proof: siblings.iter().map(encode_pubkey).collect(),
             proof_algorithm: "SHA-256-SparseMerkle-26",
-            root_source: "local_watcher_tree",
+            root_source: "local_sha256_sparse_index",
             verified,
         })
     }
@@ -1965,13 +2031,8 @@ impl ZkWatcher {
             indexed_accounts,
             recent_txs,
             extra_trees,
-            local_roots,
         ) = {
             let st = self.inner.read();
-            let mut local_roots: HashMap<[u8; 32], ([u8; 32], u64, usize)> = HashMap::new();
-            for (&pk, tree) in &st.trees {
-                local_roots.insert(pk, (tree.current_root(), tree.seq, tree.leaves.len()));
-            }
             (
                 st.total_compressed_txs,
                 st.light_system_txs,
@@ -1984,13 +2045,12 @@ impl ZkWatcher {
                 st.accounts_by_hash.len(),
                 st.recent_txs.iter().rev().take(20).cloned().collect::<Vec<_>>(),
                 st.discovered_trees.clone(),
-                local_roots,
             )
         };
 
         let mut tree_snapshots = Vec::with_capacity(CANONICAL_TREES.len() + extra_trees.len());
         for &(name, pk, kind) in &CANONICAL_TREES {
-            tree_snapshots.push(read_tree_root_from_db(db, name, &pk, kind, local_roots.get(&pk)));
+            tree_snapshots.push(read_tree_root_from_db(db, name, &pk, kind, None));
         }
         for pk in extra_trees {
             tree_snapshots.push(read_tree_root_from_db(
@@ -1998,7 +2058,7 @@ impl ZkWatcher {
                 "discovered_tree",
                 &pk,
                 "discovered",
-                local_roots.get(&pk),
+                None,
             ));
         }
 
@@ -2055,100 +2115,338 @@ fn insert_compressed_account_locked(st: &mut ZkState, record: CompressedAccountR
 }
 
 /// Reads a Light Protocol Merkle tree account directly from local `StateDb` `CF_ACCOUNTS`
-/// and extracts its root (if present on-chain) or reports its exact state transparently.
+/// and parses its exact V1 (`ConcurrentMerkleTree` / `IndexedMerkleTree`) or V2 (`BatchMta`)
+/// Poseidon root and counters.
+///
+/// Never falls back to `sha256(data)` or synthetic local watcher roots: if an account is absent
+/// or cannot be parsed as a valid Light Protocol V1/V2 layout, roots and counters are `None`.
+/// `computed_root` and `root_matches` are always `None` until independent full-tree Poseidon
+/// recomputation from genesis leaves is implemented.
 pub fn read_tree_root_from_db(
     db: &StateDb,
     name: &str,
     tree_pubkey: &[u8; 32],
     kind: &str,
-    local_tree_info: Option<&([u8; 32], u64, usize)>,
+    _local_tree_info: Option<&([u8; 32], u64, usize)>,
 ) -> TreeRootSnapshot {
     let tree_b58 = encode_pubkey(tree_pubkey);
     match db.get_account(tree_pubkey).ok().flatten() {
         Some(acct) if acct.lamports > 0 => {
-            // Attempt to parse canonical Light Protocol tree metadata header:
-            // Light Batched/Concurrent Merkle tree accounts carry an 8-byte Anchor discriminator
-            // followed by metadata + sequence/next_index + root ring. When the buffer contains
-            // a valid non-zero 32-byte root slot in the header/root region for an Account Compression
-            // owned account, extract it; otherwise commit honestly to `SHA256(acct.data)`.
-            let (root, seq, next_index, root_source) =
-                extract_onchain_tree_root(&acct.owner, &acct.data);
-            TreeRootSnapshot {
-                name: name.to_string(),
-                tree: tree_b58,
-                kind: kind.to_string(),
-                present_in_state_db: true,
-                slot: acct.slot,
-                lamports: acct.lamports,
-                data_len: acct.data.len(),
-                owner: Some(encode_pubkey(&acct.owner)),
-                root: Some(encode_pubkey(&root)),
-                root_hex: Some(encode_hex(&root)),
-                seq,
-                next_index,
-                root_source,
+            match extract_onchain_tree_root(&acct.owner, &acct.data) {
+                Ok(parsed) => {
+                    let root_b58 = encode_pubkey(&parsed.onchain_root);
+                    let root_hex = encode_hex(&parsed.onchain_root);
+                    TreeRootSnapshot {
+                        name: name.to_string(),
+                        tree: tree_b58,
+                        kind: parsed.kind.to_string(),
+                        tree_version: Some(parsed.tree_version),
+                        height: Some(parsed.height),
+                        canopy_depth: parsed.canopy_depth,
+                        present_in_state_db: true,
+                        slot: acct.slot,
+                        lamports: acct.lamports,
+                        data_len: acct.data.len(),
+                        owner: Some(encode_pubkey(&acct.owner)),
+                        root: Some(root_b58.clone()),
+                        root_hex: Some(root_hex.clone()),
+                        onchain_root: Some(root_b58),
+                        onchain_root_hex: Some(root_hex),
+                        computed_root: None,
+                        root_matches: None,
+                        seq: Some(parsed.seq),
+                        leaf_count: Some(parsed.leaf_count),
+                        next_index: Some(parsed.leaf_count),
+                        current_root_index: Some(parsed.current_root_index),
+                        root_history_capacity: Some(parsed.root_history_capacity),
+                        root_source: parsed.root_source,
+                        parse_error: None,
+                    }
+                }
+                Err(err_code) => TreeRootSnapshot {
+                    name: name.to_string(),
+                    tree: tree_b58,
+                    kind: kind.to_string(),
+                    tree_version: None,
+                    height: None,
+                    canopy_depth: None,
+                    present_in_state_db: true,
+                    slot: acct.slot,
+                    lamports: acct.lamports,
+                    data_len: acct.data.len(),
+                    owner: Some(encode_pubkey(&acct.owner)),
+                    root: None,
+                    root_hex: None,
+                    onchain_root: None,
+                    onchain_root_hex: None,
+                    computed_root: None,
+                    root_matches: None,
+                    seq: None,
+                    leaf_count: None,
+                    next_index: None,
+                    current_root_index: None,
+                    root_history_capacity: None,
+                    root_source: "unparsed_onchain_layout",
+                    parse_error: Some(err_code),
+                },
             }
         }
-        _ => match local_tree_info {
-            Some((local_root, seq, leaves_len)) => TreeRootSnapshot {
-                name: name.to_string(),
-                tree: tree_b58,
-                kind: kind.to_string(),
-                present_in_state_db: false,
-                slot: 0,
-                lamports: 0,
-                data_len: 0,
-                owner: None,
-                root: Some(encode_pubkey(local_root)),
-                root_hex: Some(encode_hex(local_root)),
-                seq: Some(*seq),
-                next_index: Some(*leaves_len as u64),
-                root_source: "local_watcher_tree",
-            },
-            None => TreeRootSnapshot {
-                name: name.to_string(),
-                tree: tree_b58,
-                kind: kind.to_string(),
-                present_in_state_db: false,
-                slot: 0,
-                lamports: 0,
-                data_len: 0,
-                owner: None,
-                root: None,
-                root_hex: None,
-                seq: None,
-                next_index: None,
-                root_source: "not_in_state_db",
-            },
+        _ => TreeRootSnapshot {
+            name: name.to_string(),
+            tree: tree_b58,
+            kind: kind.to_string(),
+            tree_version: None,
+            height: None,
+            canopy_depth: None,
+            present_in_state_db: false,
+            slot: 0,
+            lamports: 0,
+            data_len: 0,
+            owner: None,
+            root: None,
+            root_hex: None,
+            onchain_root: None,
+            onchain_root_hex: None,
+            computed_root: None,
+            root_matches: None,
+            seq: None,
+            leaf_count: None,
+            next_index: None,
+            current_root_index: None,
+            root_history_capacity: None,
+            root_source: "not_in_state_db",
+            parse_error: None,
         },
     }
 }
 
-/// Extracts root + sequence metadata from an on-chain Light Protocol Merkle tree account.
+#[inline]
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(4)?;
+    Some(u32::from_le_bytes(data.get(off..end)?.try_into().ok()?))
+}
+
+#[inline]
+fn read_u64_le(data: &[u8], off: usize) -> Option<u64> {
+    let end = off.checked_add(8)?;
+    Some(u64::from_le_bytes(data.get(off..end)?.try_into().ok()?))
+}
+
+/// Exact byte size of `light_concurrent_merkle_tree::changelog::ChangelogEntry<HEIGHT>`:
+/// `#[repr(C)] { path: [Option<[u8; 32]>; HEIGHT], index: u64 }`.
+/// Each `Option<[u8; 32]>` is 33 bytes; aligned to 8 bytes before trailing `u64` `index`.
+#[inline]
+fn light_v1_changelog_entry_size(height: usize) -> Option<usize> {
+    let path_bytes = 33usize.checked_mul(height)?;
+    let aligned_path = (path_bytes.checked_add(7)? / 8).checked_mul(8)?;
+    aligned_path.checked_add(8)
+}
+
+/// Parses real on-chain Light Protocol V1 and V2 Merkle tree accounts owned by
+/// `ACCOUNT_COMPRESSION_PROGRAM_ID`.
 ///
-/// Supports:
-/// - Light V2 `BatchedMerkleTreeAccount` (owned by `ACCOUNT_COMPRESSION_PROGRAM_ID`, magic/header
-///   with `sequence_number` + `next_index` + root history cyclic buffer).
-/// - Fallback: deterministic `SHA256(account_data)` tagged honestly as `"account_data_sha256"`.
-fn extract_onchain_tree_root(
+/// Layouts confirmed against `Lightprotocol/light-protocol` source & live Solana mainnet bytes:
+/// - **V1** (`StateMerkleTreeAccount` disc `ac2bacba1d49db54`, `AddressMerkleTreeAccount` disc
+///   `0ba1af09d4e54949`): 8B disc + 216B `MerkleTreeMetadata` -> `ConcurrentMerkleTree` @ 224:
+///   `height: u64` @ 224, `canopy_depth: u64` @ 232, `next_index: u64` @ 240,
+///   `sequence_number: u64` @ 248, `rightmost_leaf: [u8; 32]` @ 256,
+///   `filled_subtrees_meta: [cap, len]` @ 288, `changelog_meta: [cap, len, first, last]` @ 304,
+///   `roots_meta: [cap, len, first, last]` @ 336, `canopy_meta: [cap, len]` @ 368.
+///   Dynamic arrays begin @ 384: `filled_subtrees` (`height * 32`), `changelog`
+///   (`changelog_cap * changelog_entry_size(height)`), then `roots` (`roots_cap * 32`).
+///   Current root is `roots[roots_meta.last_index]`.
+/// - **V2** (`BatchedMerkleTreeAccount` disc `*b"BatchMta"`): `tree_type: u64` @ 8
+///   (`3` = StateV2, `4` = AddressV2), `sequence_number: u64` @ 232, `next_index: u64` @ 240,
+///   `height: u32` @ 248, `root_history_capacity: u32` @ 252.
+///   `root_history: ZeroCopyCyclicVecU64<[u8; 32]>` begins @ 680:
+///   `[current_index: u64, length: u64, capacity: u64]` @ 680..704, followed by `[u8; 32]` entries
+///   @ 704. Current root is `root_history[last_index]` where `last_index = cap - 1` when
+///   `current_index == 0 && length == cap`, else `(current_index - 1) % cap`.
+///
+/// Never invents values or falls back to `sha256(data)`.
+pub fn extract_onchain_tree_root(
     owner: &[u8; 32],
     data: &[u8],
-) -> ([u8; 32], Option<u64>, Option<u64>, &'static str) {
-    // Canonical Light BatchedMerkleTreeAccount metadata header layout (Account Compression program):
-    // [0..8]   discriminator
-    // [8..16]  next_index: u64 LE
-    // [16..24] sequence_number: u64 LE
-    // [24..56] current_root: [u8; 32] (when explicitly formatted in compact V2 header or root ring)
-    if *owner == ACCOUNT_COMPRESSION_PROGRAM_ID && data.len() >= 56 {
-        let next_index = u64::from_le_bytes(data[8..16].try_into().unwrap());
-        let seq = u64::from_le_bytes(data[16..24].try_into().unwrap());
-        let mut root = [0u8; 32];
-        root.copy_from_slice(&data[24..56]);
-        if root != [0u8; 32] {
-            return (root, Some(seq), Some(next_index), "onchain_tree_header");
-        }
+) -> std::result::Result<ParsedLightTreeHeader, &'static str> {
+    if *owner != ACCOUNT_COMPRESSION_PROGRAM_ID {
+        return Err("owner_not_account_compression");
     }
-    (sha256(data), None, None, "account_data_sha256")
+    if data.len() < 8 {
+        return Err("account_data_too_short");
+    }
+    let disc: [u8; 8] = data[0..8].try_into().unwrap();
+
+    // Light Protocol V1: StateMerkleTreeAccount / AddressMerkleTreeAccount
+    if disc == LIGHT_V1_STATE_TREE_DISCRIMINATOR || disc == LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR {
+        if data.len() < LIGHT_V1_DYN_DATA_OFFSET {
+            return Err("v1_tree_truncated_header");
+        }
+        let height_u64 =
+            read_u64_le(data, LIGHT_V1_TREE_HEADER_OFFSET).ok_or("v1_read_height")?;
+        let canopy_depth_u64 =
+            read_u64_le(data, LIGHT_V1_TREE_HEADER_OFFSET + 8).ok_or("v1_read_canopy_depth")?;
+        let next_index =
+            read_u64_le(data, LIGHT_V1_TREE_HEADER_OFFSET + 16).ok_or("v1_read_next_index")?;
+        let seq = read_u64_le(data, LIGHT_V1_TREE_HEADER_OFFSET + 24).ok_or("v1_read_seq")?;
+
+        if height_u64 == 0 || height_u64 > 64 || canopy_depth_u64 > height_u64 {
+            return Err("v1_invalid_height_or_canopy");
+        }
+        let height = height_u64 as usize;
+
+        // BoundedVecMetadata { capacity, length } @ 288
+        let filled_cap = read_u64_le(data, 288).ok_or("v1_read_filled_meta")?;
+        let filled_len = read_u64_le(data, 296).ok_or("v1_read_filled_meta")?;
+        if filled_cap != height_u64 || filled_len > filled_cap {
+            return Err("v1_invalid_filled_subtrees_meta");
+        }
+
+        // CyclicBoundedVecMetadata { capacity, length, first_index, last_index } @ 304
+        let changelog_cap = read_u64_le(data, 304).ok_or("v1_read_changelog_meta")?;
+        let changelog_len = read_u64_le(data, 312).ok_or("v1_read_changelog_meta")?;
+        if changelog_cap == 0 || changelog_len > changelog_cap {
+            return Err("v1_invalid_changelog_meta");
+        }
+
+        // CyclicBoundedVecMetadata { capacity, length, first_index, last_index } @ 336
+        let roots_cap = read_u64_le(data, 336).ok_or("v1_read_roots_meta")?;
+        let roots_len = read_u64_le(data, 344).ok_or("v1_read_roots_meta")?;
+        let _roots_first_index = read_u64_le(data, 352).ok_or("v1_read_roots_meta")?;
+        let roots_last_index = read_u64_le(data, 360).ok_or("v1_read_roots_meta")?;
+        if roots_cap == 0 || roots_len == 0 || roots_len > roots_cap || roots_last_index >= roots_cap
+        {
+            return Err("v1_invalid_roots_meta");
+        }
+
+        let filled_bytes = height.checked_mul(32).ok_or("v1_size_overflow")?;
+        let cl_entry_size = light_v1_changelog_entry_size(height).ok_or("v1_size_overflow")?;
+        let cl_cap_usize = usize::try_from(changelog_cap).map_err(|_| "v1_size_overflow")?;
+        let changelog_bytes = cl_cap_usize
+            .checked_mul(cl_entry_size)
+            .ok_or("v1_size_overflow")?;
+        let roots_offset = LIGHT_V1_DYN_DATA_OFFSET
+            .checked_add(filled_bytes)
+            .and_then(|v| v.checked_add(changelog_bytes))
+            .ok_or("v1_size_overflow")?;
+        let roots_cap_usize = usize::try_from(roots_cap).map_err(|_| "v1_size_overflow")?;
+        let roots_bytes = roots_cap_usize.checked_mul(32).ok_or("v1_size_overflow")?;
+        let roots_end = roots_offset.checked_add(roots_bytes).ok_or("v1_size_overflow")?;
+        if roots_end > data.len() {
+            return Err("v1_roots_buffer_truncated");
+        }
+
+        let root_idx_usize = usize::try_from(roots_last_index).map_err(|_| "v1_size_overflow")?;
+        let root_off = root_idx_usize
+            .checked_mul(32)
+            .and_then(|v| roots_offset.checked_add(v))
+            .ok_or("v1_size_overflow")?;
+        let mut onchain_root = [0u8; 32];
+        onchain_root.copy_from_slice(&data[root_off..root_off + 32]);
+        if onchain_root == [0u8; 32] {
+            return Err("v1_zero_root");
+        }
+
+        let (kind, root_source) = if disc == LIGHT_V1_ADDRESS_TREE_DISCRIMINATOR {
+            ("address_v1", "onchain_light_v1_address")
+        } else {
+            ("state_v1", "onchain_light_v1_state")
+        };
+
+        return Ok(ParsedLightTreeHeader {
+            tree_version: "v1",
+            kind,
+            height: height_u64 as u32,
+            canopy_depth: Some(canopy_depth_u64 as u32),
+            leaf_count: next_index,
+            seq,
+            onchain_root,
+            current_root_index: roots_last_index,
+            root_history_capacity: roots_cap,
+            root_source,
+        });
+    }
+
+    // Light Protocol V2: BatchedMerkleTreeAccount (`BatchMta`)
+    if disc == LIGHT_V2_BATCHED_TREE_DISCRIMINATOR {
+        if data.len() < LIGHT_V2_ROOT_HISTORY_DATA_OFFSET {
+            return Err("v2_tree_truncated_header");
+        }
+        let tree_type = read_u64_le(data, 8).ok_or("v2_read_tree_type")?;
+        let (kind, root_source) = match tree_type {
+            LIGHT_TREE_TYPE_STATE_V2 => ("state_v2", "onchain_light_v2_batched_state"),
+            LIGHT_TREE_TYPE_ADDRESS_V2 => ("address_v2", "onchain_light_v2_batched_address"),
+            _ => return Err("v2_invalid_tree_type"),
+        };
+
+        let seq = read_u64_le(data, 232).ok_or("v2_read_seq")?;
+        let next_index = read_u64_le(data, 240).ok_or("v2_read_next_index")?;
+        let height = read_u32_le(data, 248).ok_or("v2_read_height")?;
+        let root_history_capacity =
+            read_u32_le(data, 252).ok_or("v2_read_root_history_capacity")?;
+        if height == 0 || height > 64 || root_history_capacity == 0 {
+            return Err("v2_invalid_height_or_root_capacity");
+        }
+
+        // ZeroCopyCyclicVecU64<[u8; 32]> header @ 680: [current_index, length, capacity]
+        let rh_current_index =
+            read_u64_le(data, LIGHT_V2_ROOT_HISTORY_OFFSET).ok_or("v2_read_rh_meta")?;
+        let rh_len =
+            read_u64_le(data, LIGHT_V2_ROOT_HISTORY_OFFSET + 8).ok_or("v2_read_rh_meta")?;
+        let rh_cap =
+            read_u64_le(data, LIGHT_V2_ROOT_HISTORY_OFFSET + 16).ok_or("v2_read_rh_meta")?;
+
+        if rh_cap == 0
+            || rh_cap != root_history_capacity as u64
+            || rh_len == 0
+            || rh_len > rh_cap
+            || rh_current_index > rh_len
+        {
+            return Err("v2_invalid_root_history_meta");
+        }
+
+        let last_index = if rh_current_index == 0 && rh_len == rh_cap {
+            rh_cap - 1
+        } else if rh_current_index > 0 {
+            (rh_current_index - 1) % rh_cap
+        } else {
+            return Err("v2_empty_root_history");
+        };
+
+        let rh_cap_usize = usize::try_from(rh_cap).map_err(|_| "v2_size_overflow")?;
+        let rh_bytes = rh_cap_usize.checked_mul(32).ok_or("v2_size_overflow")?;
+        let rh_end = LIGHT_V2_ROOT_HISTORY_DATA_OFFSET
+            .checked_add(rh_bytes)
+            .ok_or("v2_size_overflow")?;
+        if rh_end > data.len() {
+            return Err("v2_root_history_truncated");
+        }
+
+        let last_idx_usize = usize::try_from(last_index).map_err(|_| "v2_size_overflow")?;
+        let root_off = last_idx_usize
+            .checked_mul(32)
+            .and_then(|v| LIGHT_V2_ROOT_HISTORY_DATA_OFFSET.checked_add(v))
+            .ok_or("v2_size_overflow")?;
+        let mut onchain_root = [0u8; 32];
+        onchain_root.copy_from_slice(&data[root_off..root_off + 32]);
+        if onchain_root == [0u8; 32] {
+            return Err("v2_zero_root");
+        }
+
+        return Ok(ParsedLightTreeHeader {
+            tree_version: "v2",
+            kind,
+            height,
+            canopy_depth: None,
+            leaf_count: next_index,
+            seq,
+            onchain_root,
+            current_root_index: last_index,
+            root_history_capacity: rh_cap,
+            root_source,
+        });
+    }
+
+    Err("unknown_light_tree_discriminator")
 }
 
 /// Formats a `CompressedAccountRecord` into a Helius/Photon-compatible JSON object.
@@ -2317,20 +2615,28 @@ mod tests {
     }
 
     #[test]
-    fn zk_watcher_tracks_light_txs_reads_v2_state_tree_from_db_and_generates_merkle_proof() {
+    fn zk_watcher_tracks_light_txs_reads_v1_state_tree_from_db_and_generates_merkle_proof() {
         let dir = tempdir().unwrap();
         let db = StateDb::open(dir.path(), 32).unwrap();
         let watcher = ZkWatcher::new();
 
-        // Populate canonical V2 state tree directly in StateDb CF_ACCOUNTS.
-        let expected_root = sha256(b"light-v2-mainnet-root-epoch-900");
-        let mut tree_data = vec![0u8; 128];
-        tree_data[0..8].copy_from_slice(&[0xB2; 8]);
-        tree_data[8..16].copy_from_slice(&12_345u64.to_le_bytes()); // next_index
-        tree_data[16..24].copy_from_slice(&678u64.to_le_bytes()); // seq
-        tree_data[24..56].copy_from_slice(&expected_root);
+        // Populate canonical V1 state tree #2 (smt2rJ...) using exact Light Protocol V1 layout.
+        let expected_root = sha256(b"light-v1-mainnet-root-epoch-900");
+        let tree_data = build_light_v1_tree_account_bytes(
+            false,
+            26,
+            10,
+            12_345,
+            678,
+            16,
+            32,
+            32,
+            19,
+            18,
+            expected_root,
+        );
         db.put_account(
-            &CANONICAL_V2_STATE_TREE_1,
+            &CANONICAL_V1_STATE_TREE_2,
             &crate::types::StoredAccount {
                 slot: 380_000_500,
                 lamports: 10_000_000,
@@ -2344,7 +2650,7 @@ mod tests {
         )
         .unwrap();
 
-        // Construct a Light System Program transaction touching CANONICAL_V2_STATE_TREE_1.
+        // Construct a Light System Program transaction touching CANONICAL_V1_STATE_TREE_2.
         let payer = [0x11u8; 32];
         let mut raw = Vec::new();
         raw.push(1); // 1 sig
@@ -2352,9 +2658,9 @@ mod tests {
         raw.push(1); // num_req_sigs
         raw.push(0); // ro_signed
         raw.push(1); // ro_unsigned (program)
-        raw.push(3); // 3 static keys: payer, V2 tree, Light System Program
+        raw.push(3); // 3 static keys: payer, V1 state tree #2, Light System Program
         raw.extend_from_slice(&payer);
-        raw.extend_from_slice(&CANONICAL_V2_STATE_TREE_1);
+        raw.extend_from_slice(&CANONICAL_V1_STATE_TREE_2);
         raw.extend_from_slice(&LIGHT_SYSTEM_PROGRAM_ID);
         raw.extend_from_slice(&[0xEEu8; 32]); // blockhash
         raw.push(1); // 1 ix
@@ -2374,17 +2680,24 @@ mod tests {
         assert_eq!(status["metrics"]["lightSystemTxs"], 1u64);
         assert_eq!(status["metrics"]["indexedCompressedAccounts"], 1u64);
 
-        let v2_tree = status["trees"]
+        let v1_tree = status["trees"]
             .as_array()
             .unwrap()
             .iter()
             .find(|t| t["tree"] == "smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho")
-            .expect("canonical V2 state tree must be reported");
-        assert_eq!(v2_tree["presentInStateDb"], true);
-        assert_eq!(v2_tree["root"], encode_pubkey(&expected_root));
-        assert_eq!(v2_tree["rootSource"], "onchain_tree_header");
-        assert_eq!(v2_tree["seq"], 678u64);
-        assert_eq!(v2_tree["nextIndex"], 12_345u64);
+            .expect("canonical V1 state tree #2 must be reported");
+        assert_eq!(v1_tree["presentInStateDb"], true);
+        assert_eq!(v1_tree["treeVersion"], "v1");
+        assert_eq!(v1_tree["height"], 26u64);
+        assert_eq!(v1_tree["canopyDepth"], 10u64);
+        assert_eq!(v1_tree["onchainRoot"], encode_pubkey(&expected_root));
+        assert_eq!(v1_tree["root"], encode_pubkey(&expected_root));
+        assert_eq!(v1_tree["rootSource"], "onchain_light_v1_state");
+        assert_eq!(v1_tree["seq"], 678u64);
+        assert_eq!(v1_tree["leafCount"], 12_345u64);
+        assert_eq!(v1_tree["nextIndex"], 12_345u64);
+        assert!(v1_tree["computedRoot"].is_null());
+        assert!(v1_tree["rootMatches"].is_null());
 
         // Explicit compressed account lookup & Merkle inclusion proof verification.
         let acc_hash = sha256(b"compressed-acct-leaf-1");
@@ -2394,7 +2707,7 @@ mod tests {
             Some(acc_addr),
             payer,
             5_000_000,
-            CANONICAL_V2_STATE_TREE_1,
+            CANONICAL_V1_STATE_TREE_2,
             380_000_502,
             [0x77u8; 64],
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
@@ -2408,5 +2721,407 @@ mod tests {
         assert_eq!(proof.tier, PROOF_TIER_ZK);
         assert_eq!(proof.verified, true);
         assert_eq!(proof.proof.len(), LOCAL_MERKLE_DEPTH);
+    }
+
+    fn test_changelog_entry_size(height: usize) -> usize {
+        ((33 * height + 7) / 8) * 8 + 8
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_light_v1_tree_account_bytes(
+        is_address: bool,
+        height: usize,
+        canopy_depth: usize,
+        next_index: u64,
+        seq: u64,
+        changelog_cap: usize,
+        roots_cap: usize,
+        roots_len: usize,
+        roots_first_index: usize,
+        roots_last_index: usize,
+        expected_root: [u8; 32],
+    ) -> Vec<u8> {
+        let canopy_size = (1usize << (canopy_depth + 1)).saturating_sub(2);
+        let filled_bytes = 32 * height;
+        let changelog_bytes = test_changelog_entry_size(height) * changelog_cap;
+        let roots_offset = 384 + filled_bytes + changelog_bytes;
+        let roots_bytes = 32 * roots_cap;
+        let canopy_bytes = 32 * canopy_size;
+        let total = roots_offset + roots_bytes + canopy_bytes;
+        let mut buf = vec![0u8; total];
+
+        // Real Anchor discriminator: sha256("account:StateMerkleTreeAccount" | "account:AddressMerkleTreeAccount")[0..8]
+        let disc: [u8; 8] = if is_address {
+            [0x0b, 0xa1, 0xaf, 0x09, 0xd4, 0xe5, 0x49, 0x49]
+        } else {
+            [0xac, 0x2b, 0xac, 0xba, 0x1d, 0x49, 0xdb, 0x54]
+        };
+        buf[0..8].copy_from_slice(&disc);
+
+        // Real mainnet authority pubkey bytes in [8..40] (reproduces 09a6eca's buggy 8..56 header read!).
+        let mainnet_authority = decode_hex(
+            "0fd8d447d3a33e552c98f11f1776ae32e20ec287140839440f5d30c6e75748d8",
+        )
+        .unwrap();
+        buf[8..40].copy_from_slice(&mainnet_authority);
+
+        // ConcurrentMerkleTree header starting at byte 224 (8 disc + 216 MerkleTreeMetadata)
+        buf[224..232].copy_from_slice(&(height as u64).to_le_bytes());
+        buf[232..240].copy_from_slice(&(canopy_depth as u64).to_le_bytes());
+        buf[240..248].copy_from_slice(&next_index.to_le_bytes());
+        buf[248..256].copy_from_slice(&seq.to_le_bytes());
+
+        // filled_subtrees BoundedVecMetadata @ 288
+        buf[288..296].copy_from_slice(&(height as u64).to_le_bytes());
+        buf[296..304].copy_from_slice(&(height as u64).to_le_bytes());
+
+        // changelog CyclicBoundedVecMetadata @ 304
+        buf[304..312].copy_from_slice(&(changelog_cap as u64).to_le_bytes());
+        buf[312..320].copy_from_slice(&(changelog_cap.min(1) as u64).to_le_bytes());
+
+        // roots CyclicBoundedVecMetadata @ 336: [capacity, length, first_index, last_index]
+        buf[336..344].copy_from_slice(&(roots_cap as u64).to_le_bytes());
+        buf[344..352].copy_from_slice(&(roots_len as u64).to_le_bytes());
+        buf[352..360].copy_from_slice(&(roots_first_index as u64).to_le_bytes());
+        buf[360..368].copy_from_slice(&(roots_last_index as u64).to_le_bytes());
+
+        // canopy BoundedVecMetadata @ 368
+        buf[368..376].copy_from_slice(&(canopy_size as u64).to_le_bytes());
+        buf[376..384].copy_from_slice(&(canopy_size as u64).to_le_bytes());
+
+        // Populate decoy roots in adjacent slots and write real root at roots_last_index.
+        for i in 0..roots_cap {
+            let off = roots_offset + i * 32;
+            let decoy = sha256(&[b"decoy-v1-root", &(i as u64).to_le_bytes()[..]].concat());
+            buf[off..off + 32].copy_from_slice(&decoy);
+        }
+        let target_off = roots_offset + roots_last_index * 32;
+        buf[target_off..target_off + 32].copy_from_slice(&expected_root);
+        buf
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_light_v2_batched_tree_account_bytes(
+        tree_type: u64,
+        height: u32,
+        root_history_cap: u32,
+        next_index: u64,
+        seq: u64,
+        current_index: u64,
+        length: u64,
+        expected_root: [u8; 32],
+    ) -> Vec<u8> {
+        let cap = root_history_cap as usize;
+        let total = 704 + cap * 32 + 64;
+        let mut buf = vec![0u8; total];
+
+        buf[0..8].copy_from_slice(b"BatchMta");
+        buf[8..16].copy_from_slice(&tree_type.to_le_bytes());
+        let mainnet_authority = decode_hex(
+            "0fd8d447d3a33e552c98f11f1776ae32e20ec287140839440f5d30c6e75748d8",
+        )
+        .unwrap();
+        buf[16..48].copy_from_slice(&mainnet_authority);
+
+        buf[232..240].copy_from_slice(&seq.to_le_bytes());
+        buf[240..248].copy_from_slice(&next_index.to_le_bytes());
+        buf[248..252].copy_from_slice(&height.to_le_bytes());
+        buf[252..256].copy_from_slice(&root_history_cap.to_le_bytes());
+        buf[256..264].copy_from_slice(&(1u64.wrapping_shl(height)).to_le_bytes());
+
+        // ZeroCopyCyclicVecU64<[u8; 32]> header @ 680: [current_index, length, capacity]
+        buf[680..688].copy_from_slice(&current_index.to_le_bytes());
+        buf[688..696].copy_from_slice(&length.to_le_bytes());
+        buf[696..704].copy_from_slice(&(cap as u64).to_le_bytes());
+
+        let last_index = if current_index == 0 && length == cap as u64 {
+            cap - 1
+        } else {
+            ((current_index - 1) % (cap as u64)) as usize
+        };
+
+        for i in 0..cap {
+            let off = 704 + i * 32;
+            let decoy = sha256(&[b"decoy-v2-root", &(i as u64).to_le_bytes()[..]].concat());
+            buf[off..off + 32].copy_from_slice(&decoy);
+        }
+        let target_off = 704 + last_index * 32;
+        buf[target_off..target_off + 32].copy_from_slice(&expected_root);
+        buf
+    }
+
+    #[test]
+    fn tdd_v1_state_and_address_trees_parse_real_offsets_and_smt2rj_is_v1() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+        let watcher = ZkWatcher::new();
+
+        // Real mainnet values observed on smt2rJ..., smt1Nam..., amt1Ayt...
+        let smt2_root: [u8; 32] = decode_hex(
+            "24de71f7e8eca497cf8fcb6b10a97a619d0be8287a69340535c0f87b646735f8",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let smt1_root: [u8; 32] = decode_hex(
+            "0cc5a0549455aadb99acd7ea29bd2f98f1743a56c2318311f44de609d86eba2e",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let amt1_root: [u8; 32] = decode_hex(
+            "0e7e25123abe1eaf9406c967a212b9cc23df3efa15006c02dbf9c23e97caaf21",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        let smt2_bytes = build_light_v1_tree_account_bytes(
+            false,
+            26,
+            10,
+            2_666_361,
+            3_347_726,
+            1400,
+            2400,
+            2400,
+            2127,
+            2126,
+            smt2_root,
+        );
+        assert_eq!(smt2_bytes.len(), 1_364_288);
+
+        let smt1_bytes = build_light_v1_tree_account_bytes(
+            false,
+            26,
+            10,
+            60_124_136,
+            60_404_941,
+            1400,
+            2400,
+            2400,
+            1742,
+            1741,
+            smt1_root,
+        );
+        let amt1_bytes = build_light_v1_tree_account_bytes(
+            true,
+            26,
+            10,
+            583_688,
+            1_167_375,
+            1400,
+            2400,
+            2400,
+            976,
+            975,
+            amt1_root,
+        );
+
+        for (pk, data) in [
+            (CANONICAL_V2_STATE_TREE_1, smt2_bytes),
+            (CANONICAL_V1_STATE_TREE_1, smt1_bytes),
+            (CANONICAL_V1_ADDRESS_TREE_1, amt1_bytes),
+        ] {
+            db.put_account(
+                &pk,
+                &crate::types::StoredAccount {
+                    slot: 487_733_808,
+                    lamports: 13_974_663_891,
+                    owner: ACCOUNT_COMPRESSION_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data,
+                },
+            )
+            .unwrap();
+        }
+
+        let status = watcher.status_json(&db);
+        let trees = status["trees"].as_array().unwrap();
+
+        let smt2 = trees
+            .iter()
+            .find(|t| t["tree"] == "smt2rJAFdyJJupwMKAqTNAJwvjhmiZ4JYGZmbVRw1Ho")
+            .unwrap();
+        assert_ne!(smt2["name"], "v2_state_tree_1", "smt2rJ... is a V1 tree, NOT v2_state_tree_1");
+        assert_eq!(smt2["kind"], "state_v1");
+        assert_eq!(smt2["treeVersion"], "v1");
+        assert_eq!(smt2["height"], 26u64);
+        assert_eq!(smt2["canopyDepth"], 10u64);
+        assert_eq!(smt2["leafCount"], 2_666_361u64);
+        assert_eq!(smt2["seq"], 3_347_726u64);
+        assert_eq!(smt2["onchainRoot"], encode_pubkey(&smt2_root));
+        assert_eq!(smt2["onchainRootHex"], encode_hex(&smt2_root));
+        assert!(smt2["computedRoot"].is_null(), "computedRoot must be null without genesis replay");
+        assert!(smt2["rootMatches"].is_null(), "rootMatches must be null without genesis replay");
+
+        let smt1 = trees
+            .iter()
+            .find(|t| t["tree"] == "smt1NamzXdq4AMqS2fS2F1i5KTYPZRhoHgWx38d8WsT")
+            .unwrap();
+        assert_eq!(smt1["treeVersion"], "v1");
+        assert_eq!(smt1["height"], 26u64);
+        assert_eq!(smt1["leafCount"], 60_124_136u64);
+        assert_eq!(smt1["seq"], 60_404_941u64);
+        assert_eq!(smt1["onchainRoot"], encode_pubkey(&smt1_root));
+
+        let amt1 = trees
+            .iter()
+            .find(|t| t["tree"] == "amt1Ayt45jfbdw5YSo7iz6WZxUmnZsQTYXy82hVwyC2")
+            .unwrap();
+        assert_eq!(amt1["treeVersion"], "v1");
+        assert_eq!(amt1["kind"], "address_v1");
+        assert_eq!(amt1["height"], 26u64);
+        assert_eq!(amt1["leafCount"], 583_688u64);
+        assert_eq!(amt1["seq"], 1_167_375u64);
+        assert_eq!(amt1["onchainRoot"], encode_pubkey(&amt1_root));
+    }
+
+    #[test]
+    fn tdd_v2_batched_batchmta_parses_real_offsets_and_cyclic_wrap() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+        let watcher = ZkWatcher::new();
+
+        let amt2_root: [u8; 32] = decode_hex(
+            "077a662a26401f00bc7d2bd4ab8b0288aff6e579098e6a047bdf0bcfcc1ca815",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+        let amt2_bytes = build_light_v2_batched_tree_account_bytes(
+            4, // TreeType::AddressV2
+            40,
+            120,
+            4_739_251,
+            18_957,
+            118, // current_index => last_index = 117
+            120,
+            amt2_root,
+        );
+        db.put_account(
+            &CANONICAL_V2_ADDRESS_TREE_1,
+            &crate::types::StoredAccount {
+                slot: 487_733_808,
+                lamports: 55_304_887_197,
+                owner: ACCOUNT_COMPRESSION_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: amt2_bytes,
+            },
+        )
+        .unwrap();
+
+        let status = watcher.status_json(&db);
+        let amt2 = status["trees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["tree"] == "amt2kaJA14v3urZbZvnc5v2np8jqvc4Z8zDep5wbtzx")
+            .unwrap();
+        assert_eq!(amt2["treeVersion"], "v2");
+        assert_eq!(amt2["kind"], "address_v2");
+        assert_eq!(amt2["height"], 40u64);
+        assert!(amt2["canopyDepth"].is_null());
+        assert_eq!(amt2["leafCount"], 4_739_251u64);
+        assert_eq!(amt2["seq"], 18_957u64);
+        assert_eq!(amt2["onchainRoot"], encode_pubkey(&amt2_root));
+        assert_eq!(amt2["onchainRootHex"], encode_hex(&amt2_root));
+        assert!(amt2["computedRoot"].is_null());
+        assert!(amt2["rootMatches"].is_null());
+
+        // Also test cyclic wrap-around when current_index == 0 and length == capacity (last_index == cap - 1).
+        let wrap_root = sha256(b"v2-wrapped-root-slot-119");
+        let wrap_bytes = build_light_v2_batched_tree_account_bytes(
+            3, // TreeType::StateV2
+            26,
+            120,
+            900_000,
+            120,
+            0, // wrapped around => last_index = 119
+            120,
+            wrap_root,
+        );
+        let wrap_pk = sha256(b"custom-v2-state-tree");
+        db.put_account(
+            &wrap_pk,
+            &crate::types::StoredAccount {
+                slot: 487_733_809,
+                lamports: 10_000_000,
+                owner: ACCOUNT_COMPRESSION_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: wrap_bytes,
+            },
+        )
+        .unwrap();
+        let snap = read_tree_root_from_db(&db, "v2_state_wrap", &wrap_pk, "state_v2", None);
+        let snap_val = serde_json::to_value(&snap).unwrap();
+        assert_eq!(snap_val["treeVersion"], "v2");
+        assert_eq!(snap_val["kind"], "state_v2");
+        assert_eq!(snap_val["height"], 26u64);
+        assert_eq!(snap_val["onchainRoot"], encode_pubkey(&wrap_root));
+    }
+
+    #[test]
+    fn tdd_invalid_or_missing_trees_never_fallback_to_sha256_or_local_watcher_tree() {
+        let dir = tempdir().unwrap();
+        let db = StateDb::open(dir.path(), 32).unwrap();
+
+        // 1. Legacy 09a6eca 64-byte bogus header at [8..56] MUST fail cleanly (no root, no sha256).
+        let mut legacy_fake = vec![0u8; 64];
+        legacy_fake[0..8].copy_from_slice(&[0xB2; 8]);
+        legacy_fake[8..16].copy_from_slice(&55u64.to_le_bytes());
+        legacy_fake[16..24].copy_from_slice(&12u64.to_le_bytes());
+        legacy_fake[24..56].copy_from_slice(&sha256(b"fake-root"));
+        let pk_bad = sha256(b"legacy-bad-tree");
+        db.put_account(
+            &pk_bad,
+            &crate::types::StoredAccount {
+                slot: 100,
+                lamports: 1_000_000,
+                owner: ACCOUNT_COMPRESSION_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: legacy_fake,
+            },
+        )
+        .unwrap();
+        let snap_bad =
+            serde_json::to_value(read_tree_root_from_db(&db, "bad", &pk_bad, "state_v1", None))
+                .unwrap();
+        assert_eq!(snap_bad["presentInStateDb"], true);
+        assert!(snap_bad["onchainRoot"].is_null());
+        assert!(snap_bad["root"].is_null());
+        assert!(snap_bad["leafCount"].is_null());
+        assert!(snap_bad["seq"].is_null());
+        assert_ne!(snap_bad["rootSource"], "account_data_sha256");
+        assert_ne!(snap_bad["rootSource"], "onchain_tree_header");
+
+        // 2. Missing tree in StateDb MUST NEVER fall back to local_watcher_tree even if local info exists.
+        let pk_missing = sha256(b"missing-tree");
+        let fake_local = (sha256(b"local-root"), 7u64, 3usize);
+        let snap_missing = serde_json::to_value(read_tree_root_from_db(
+            &db,
+            "missing",
+            &pk_missing,
+            "state_v1",
+            Some(&fake_local),
+        ))
+        .unwrap();
+        assert_eq!(snap_missing["presentInStateDb"], false);
+        assert!(snap_missing["onchainRoot"].is_null());
+        assert!(snap_missing["root"].is_null());
+        assert_eq!(snap_missing["rootSource"], "not_in_state_db");
     }
 }

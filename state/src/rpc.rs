@@ -8,6 +8,7 @@
 use crate::db::{CachedOwnerToken, StateDb, SYSVAR_STAKE_HISTORY_ID};
 use crate::events::{FeeOracleSnapshot, SubscriptionHub};
 use crate::jito::{JitoRelay, JitoRpcError, JITO_TIP_ACCOUNTS};
+use crate::manifest::decode_bank_inflation_json;
 use crate::proof::{
     build_epoch_validators_json, build_tier1_block_proof_json, build_tier2_account_proof_json,
     build_unanchored_block_fallback_json, decode_hex, ProofSigner, L1_BOUNDARY_NOTE,
@@ -49,7 +50,7 @@ use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -87,13 +88,19 @@ const SPL_TOKEN_ACCOUNT_SPACE: usize = 165;
 
 const NODE_HTTP_TIMEOUT: Duration = Duration::from_millis(2_500);
 const NODE_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_000);
-const UPSTREAM_HTTP_TIMEOUT: Duration = Duration::from_millis(4_000);
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const FINALIZED_SLOT_LAG: u64 = 32;
 const DEFAULT_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
 const STAKE_MINIMUM_DELEGATION_LAMPORTS: u64 = 1_000_000_000;
 const STAKE_PROGRAM_ID: [u8; 32] =
     decode_base58_32("Stake11111111111111111111111111111111111111");
+const FEATURE_PROGRAM_ID: [u8; 32] =
+    decode_base58_32("Feature111111111111111111111111111111111111");
+const FULL_INFLATION_MAINNET_CERTUSONE_ENABLE: [u8; 32] =
+    decode_base58_32("7XRJcS5Ud5vxGB54JbK9N2vBZVwnwdBNeJW1ibRgD9gx");
+const FULL_INFLATION_DEVNET_TESTNET: [u8; 32] =
+    decode_base58_32("DT4n6ABDqs6w4bnfwrXT9rsprcPf6cdDga1egctaPkLC");
+const PICO_INFLATION_FEATURE: [u8; 32] =
+    decode_base58_32("4RWNif6C2WCNiKVW7otP4G7dkmkHGyKQWRpuZ1pxKU5m");
 const LIVE_CACHE_TTL: Duration = Duration::from_millis(250);
 const BLOCKHASH_CACHE_TTL: Duration = Duration::from_millis(250);
 const FEES_CACHE_TTL: Duration = Duration::from_millis(350);
@@ -126,13 +133,6 @@ const JITO_TIP_PUBKEYS: [[u8; 32]; 8] = [
     decode_base58_32(JITO_TIP_ACCOUNTS[7]),
 ];
 
-const RATE_LIMIT_SHARDS: usize = 64;
-const RATE_LIMIT_SHARD_MASK: usize = RATE_LIMIT_SHARDS - 1;
-const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
-const RATE_LIMIT_GENERAL_PER_MIN: usize = 600;
-const RATE_LIMIT_WRITE_PER_MIN: usize = 60;
-const RATE_LIMIT_MAX_ENTRIES: usize = 4_096;
-
 const SVM_STALE_MEMO_SHARDS: usize = 64;
 const SVM_STALE_MEMO_SHARD_MASK: usize = SVM_STALE_MEMO_SHARDS - 1;
 const SVM_STALE_MEMO_MAX_PER_SHARD: usize = 256;
@@ -149,6 +149,8 @@ const ERR_NO_SNAPSHOT: i64 = -32008;
 const ERR_ACCOUNT_STALE: i64 = -32016;
 
 const ACCOUNT_STALE_ERROR_MSG: &str = "account state stale pending full SVM replay";
+const UNVERIFIED_TX_ERROR_MSG: &str =
+    "unverified transaction execution status pending full SVM replay";
 const GPA_TRUNCATED_ERROR_MSG: &str = "getProgramAccounts response exceeded cap; use getProgramAccountsV2 with cursor pagination or add dataSize/memcmp filters";
 
 const SUPPORTED_METHODS: &[&str] = &[
@@ -191,6 +193,7 @@ const SUPPORTED_METHODS: &[&str] = &[
     "getProgramAccounts",
     "getProgramAccountsV2",
     "getTokenAccountsByOwner",
+    "getTokenAccountsByDelegate",
     "getTokenAccountBalance",
     "getTokenSupply",
     "getTokenLargestAccounts",
@@ -268,6 +271,7 @@ const READ_ONLY_GET_RPC_METHODS: &[&str] = &[
     "getProgramAccounts",
     "getProgramAccountsV2",
     "getTokenAccountsByOwner",
+    "getTokenAccountsByDelegate",
     "getTokenAccountBalance",
     "getTokenSupply",
     "getTokenLargestAccounts",
@@ -504,179 +508,6 @@ impl HotTemplates {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct GcraBucket {
-    general_tat_ns: u64,
-    write_tat_ns: u64,
-    last_seen_ns: u64,
-}
-
-struct RateLimiterShard {
-    entries: HashMap<IpAddr, GcraBucket>,
-}
-
-/// 64-shard `parking_lot::Mutex` O(1) GCRA rate limiter keyed directly by `IpAddr`
-/// (zero heap `String` allocations per request, bounded memory per shard).
-struct ShardedRateLimiter {
-    shards: Box<[ParkingMutex<RateLimiterShard>; RATE_LIMIT_SHARDS]>,
-    epoch: Instant,
-    window_ns: u64,
-    general_emission_ns: u64,
-    general_burst_ns: u64,
-    write_emission_ns: u64,
-    write_burst_ns: u64,
-    general_limit: usize,
-    write_limit: usize,
-    max_entries_per_shard: usize,
-}
-
-#[inline]
-fn ip_shard_index(ip: IpAddr) -> usize {
-    let h: usize = match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            (o[0] as usize)
-                ^ ((o[1] as usize).wrapping_mul(31))
-                ^ ((o[2] as usize).wrapping_mul(131))
-                ^ ((o[3] as usize).wrapping_mul(257))
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            (s[0] as usize)
-                ^ ((s[3] as usize).wrapping_mul(31))
-                ^ ((s[6] as usize).wrapping_mul(131))
-                ^ ((s[7] as usize).wrapping_mul(257))
-        }
-    };
-    h & RATE_LIMIT_SHARD_MASK
-}
-
-impl ShardedRateLimiter {
-    fn new(general_limit: usize, write_limit: usize) -> Self {
-        let window_ns = RATE_LIMIT_WINDOW.as_nanos() as u64;
-        let general_emission_ns = if general_limit > 0 {
-            (window_ns / (general_limit as u64)).max(1)
-        } else {
-            u64::MAX
-        };
-        let general_burst_ns = general_emission_ns.saturating_mul(general_limit as u64);
-        let write_emission_ns = if write_limit > 0 {
-            (window_ns / (write_limit as u64)).max(1)
-        } else {
-            u64::MAX
-        };
-        let write_burst_ns = write_emission_ns.saturating_mul(write_limit as u64);
-        let max_entries_per_shard = (RATE_LIMIT_MAX_ENTRIES / RATE_LIMIT_SHARDS).max(64);
-
-        let vec: Vec<ParkingMutex<RateLimiterShard>> = (0..RATE_LIMIT_SHARDS)
-            .map(|_| {
-                ParkingMutex::new(RateLimiterShard {
-                    entries: HashMap::with_capacity(16),
-                })
-            })
-            .collect();
-        let shards: Box<[ParkingMutex<RateLimiterShard>; RATE_LIMIT_SHARDS]> = vec
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("exact rate limiter shard count"));
-
-        Self {
-            shards,
-            epoch: Instant::now(),
-            window_ns,
-            general_emission_ns,
-            general_burst_ns,
-            write_emission_ns,
-            write_burst_ns,
-            general_limit,
-            write_limit,
-            max_entries_per_shard,
-        }
-    }
-
-    #[inline]
-    fn now_ns(&self, now: Instant) -> u64 {
-        now.saturating_duration_since(self.epoch).as_nanos() as u64
-    }
-
-    fn evict_if_full(&self, shard: &mut RateLimiterShard, now_ns: u64) {
-        if shard.entries.len() < self.max_entries_per_shard {
-            return;
-        }
-        let window_ns = self.window_ns;
-        shard
-            .entries
-            .retain(|_, b| now_ns.saturating_sub(b.last_seen_ns) < window_ns);
-        if shard.entries.len() < self.max_entries_per_shard {
-            return;
-        }
-        let mut by_age: Vec<(u64, IpAddr)> = shard
-            .entries
-            .iter()
-            .map(|(&k, v)| (v.last_seen_ns, k))
-            .collect();
-        by_age.sort_unstable_by_key(|&(ts, _)| ts);
-        let to_remove = by_age
-            .len()
-            .min(8.max(shard.entries.len() - self.max_entries_per_shard + 1));
-        for (_, key) in by_age.into_iter().take(to_remove) {
-            shard.entries.remove(&key);
-        }
-    }
-
-    fn check_general(&self, ip: IpAddr, now: Instant) -> bool {
-        if self.general_limit == 0 {
-            return false;
-        }
-        let now_ns = self.now_ns(now);
-        let mut shard = self.shards[ip_shard_index(ip)].lock();
-        if !shard.entries.contains_key(&ip) {
-            self.evict_if_full(&mut shard, now_ns);
-        }
-        let bucket = shard.entries.entry(ip).or_insert(GcraBucket {
-            general_tat_ns: 0,
-            write_tat_ns: 0,
-            last_seen_ns: now_ns,
-        });
-        bucket.last_seen_ns = now_ns;
-        let new_tat = bucket
-            .general_tat_ns
-            .max(now_ns)
-            .saturating_add(self.general_emission_ns);
-        if new_tat > now_ns.saturating_add(self.general_burst_ns) {
-            return false;
-        }
-        bucket.general_tat_ns = new_tat;
-        true
-    }
-
-    fn check_write(&self, ip: IpAddr, now: Instant) -> bool {
-        if self.write_limit == 0 {
-            return false;
-        }
-        let now_ns = self.now_ns(now);
-        let mut shard = self.shards[ip_shard_index(ip)].lock();
-        if !shard.entries.contains_key(&ip) {
-            self.evict_if_full(&mut shard, now_ns);
-        }
-        let bucket = shard.entries.entry(ip).or_insert(GcraBucket {
-            general_tat_ns: 0,
-            write_tat_ns: 0,
-            last_seen_ns: now_ns,
-        });
-        bucket.last_seen_ns = now_ns;
-        let new_tat = bucket
-            .write_tat_ns
-            .max(now_ns)
-            .saturating_add(self.write_emission_ns);
-        if new_tat > now_ns.saturating_add(self.write_burst_ns) {
-            return false;
-        }
-        bucket.write_tat_ns = new_tat;
-        true
-    }
-}
-
 struct BundleTracker {
     order: VecDeque<String>,
     by_id: HashMap<String, Vec<String>>,
@@ -802,9 +633,7 @@ pub struct RpcEngine {
     proof_signer: Arc<ProofSigner>,
     node_url: String,
     send_key: String,
-    upstream_url: Option<String>,
     client: Client,
-    upstream_client: Client,
     live_cache: Arc<SwrCacheSlot>,
     blockhash_cache: Arc<SwrCacheSlot>,
     fees_cache: Arc<SwrCacheSlot>,
@@ -814,7 +643,6 @@ pub struct RpcEngine {
     votor_finalized_slot: AtomicU64,
     templates: Arc<ArcSwap<HotTemplates>>,
     warm_refreshers: Vec<tokio::task::JoinHandle<()>>,
-    rate_limiter: ShardedRateLimiter,
     tracked_bundles: Mutex<BundleTracker>,
     svm_stale_memo: SvmStaleMemo,
 }
@@ -1089,24 +917,6 @@ impl RpcEngine {
                 warn!(error = %err, "failed to configure pooled RpcEngine reqwest client; falling back to default");
                 Client::new()
             });
-
-        let upstream_client = Client::builder()
-            .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-            .timeout(UPSTREAM_HTTP_TIMEOUT)
-            .redirect(Policy::none())
-            .tcp_keepalive(Duration::from_secs(30))
-            .tcp_nodelay(true)
-            .pool_idle_timeout(Duration::from_secs(60))
-            .user_agent("blood-rpc-upstream/0.1")
-            .build()
-            .unwrap_or_else(|_| Client::new());
-
-        let upstream_url = std::env::var("BLOOD_UPSTREAM_RPC_URL")
-            .or_else(|_| std::env::var("UPSTREAM_RPC_URL"))
-            .or_else(|_| std::env::var("SOLANA_UPSTREAM_RPC_URL"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
 
         let normalized_node_url = node_url.trim().trim_end_matches('/').to_string();
         let normalized_send_key = send_key.trim().to_string();
@@ -1450,9 +1260,7 @@ impl RpcEngine {
             proof_signer,
             node_url: normalized_node_url,
             send_key: normalized_send_key,
-            upstream_url,
             client,
-            upstream_client,
             live_cache,
             blockhash_cache,
             fees_cache,
@@ -1462,33 +1270,9 @@ impl RpcEngine {
             votor_finalized_slot: AtomicU64::new(0),
             templates,
             warm_refreshers,
-            rate_limiter: ShardedRateLimiter::new(
-                RATE_LIMIT_GENERAL_PER_MIN,
-                RATE_LIMIT_WRITE_PER_MIN,
-            ),
             tracked_bundles: Mutex::new(BundleTracker::new()),
             svm_stale_memo: SvmStaleMemo::new(),
         }
-    }
-
-    /// Configures an explicit upstream Solana JSON-RPC fallback URL used ONLY to resolve
-    /// unverified transactions (`exec_verified == false`) or stale accounts (`stale || !sure`).
-    #[allow(dead_code)]
-    pub fn with_upstream_url(mut self, url: impl Into<String>) -> Self {
-        let trimmed = url.into().trim().to_string();
-        self.upstream_url = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        };
-        self
-    }
-
-    /// Returns the configured upstream Solana JSON-RPC URL, if any.
-    #[allow(dead_code)]
-    #[inline]
-    pub fn upstream_url(&self) -> Option<&str> {
-        self.upstream_url.as_deref()
     }
 
     /// Records the latest Votor-finalized slot so `commitment: "finalized"` reflects true
@@ -1538,12 +1322,6 @@ impl RpcEngine {
         self
     }
 
-    #[cfg(test)]
-    fn with_rate_limits(mut self, general_limit: usize, write_limit: usize) -> Self {
-        self.rate_limiter = ShardedRateLimiter::new(general_limit, write_limit);
-        self
-    }
-
     /// Serves the `GET` capability summary for `/`, `/rpc`, and `/state/rpc`.
     pub async fn handle_get(&self) -> Response {
         let started = Instant::now();
@@ -1587,23 +1365,6 @@ impl RpcEngine {
 
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        let client_ip = extract_client_ip(headers);
-
-        if !self.rate_limiter.check_general(client_ip, started) {
-            return build_json_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                &make_rpc_error(
-                    Value::Null,
-                    ERR_RATE_LIMITED,
-                    "Rate limit exceeded. Slow down and retry.",
-                    None,
-                ),
-                "blood-state",
-                started,
-                "no-store",
-                accept_zstd,
-            );
-        }
 
         let id = parse_query_rpc_id(id_raw);
 
@@ -1746,12 +1507,6 @@ impl RpcEngine {
     pub async fn handle_v1_slot(&self, headers: &HeaderMap) -> Response {
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        if !self
-            .rate_limiter
-            .check_general(extract_client_ip(headers), started)
-        {
-            return v1_rate_limited_response(started, accept_zstd);
-        }
 
         let local = self.head_slot_local();
         let tpl = self.templates.load();
@@ -1804,12 +1559,6 @@ impl RpcEngine {
     pub async fn handle_v1_blockhash(&self, headers: &HeaderMap) -> Response {
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        if !self
-            .rate_limiter
-            .check_general(extract_client_ip(headers), started)
-        {
-            return v1_rate_limited_response(started, accept_zstd);
-        }
 
         const CC: &str = "public, max-age=1, stale-while-revalidate=2";
         let tpl = self.templates.load();
@@ -1839,12 +1588,6 @@ impl RpcEngine {
     pub async fn handle_v1_fees(&self, headers: &HeaderMap, account: Option<&str>) -> Response {
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        if !self
-            .rate_limiter
-            .check_general(extract_client_ip(headers), started)
-        {
-            return v1_rate_limited_response(started, accept_zstd);
-        }
 
         const CC: &str = "public, max-age=1, stale-while-revalidate=3";
         let clean_account = account.map(str::trim).filter(|s| !s.is_empty());
@@ -1876,12 +1619,6 @@ impl RpcEngine {
     pub async fn handle_v1_schedule(&self, headers: &HeaderMap) -> Response {
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        if !self
-            .rate_limiter
-            .check_general(extract_client_ip(headers), started)
-        {
-            return v1_rate_limited_response(started, accept_zstd);
-        }
 
         const CC: &str = "public, max-age=5, stale-while-revalidate=30";
         let tpl = self.templates.load();
@@ -1931,12 +1668,6 @@ impl RpcEngine {
     pub async fn handle_v1_live(&self, headers: &HeaderMap) -> Response {
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        if !self
-            .rate_limiter
-            .check_general(extract_client_ip(headers), started)
-        {
-            return v1_rate_limited_response(started, accept_zstd);
-        }
 
         const CC: &str = "public, max-age=1, stale-while-revalidate=3";
         let tpl = self.templates.load();
@@ -1964,12 +1695,6 @@ impl RpcEngine {
     pub async fn handle_v1_overview(&self, headers: &HeaderMap) -> Response {
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        if !self
-            .rate_limiter
-            .check_general(extract_client_ip(headers), started)
-        {
-            return v1_rate_limited_response(started, accept_zstd);
-        }
 
         const CC: &str = "public, max-age=1, stale-while-revalidate=3";
         let tpl = self.templates.load();
@@ -2002,12 +1727,6 @@ impl RpcEngine {
     ) -> Response {
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        if !self
-            .rate_limiter
-            .check_general(extract_client_ip(headers), started)
-        {
-            return v1_rate_limited_response(started, accept_zstd);
-        }
         if decode_signature(sig).is_none() {
             return build_raw_json_response(
                 StatusCode::BAD_REQUEST,
@@ -2089,12 +1808,6 @@ impl RpcEngine {
     ) -> Response {
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        if !self
-            .rate_limiter
-            .check_general(extract_client_ip(headers), started)
-        {
-            return v1_rate_limited_response(started, accept_zstd);
-        }
         let Ok(slot) = slot_str.trim().parse::<u64>() else {
             return build_raw_json_response(
                 StatusCode::BAD_REQUEST,
@@ -2172,38 +1885,15 @@ impl RpcEngine {
     // -----------------------------------------------------------------------
 
     /// Executes a single unary JSON-RPC 2.0 request arriving over a native WebSocket
-    /// connection, enforcing the 64-shard `IpAddr` GCRA general + write rate limits,
-    /// supporting BOTH `Array` and `Object` params, and hitting pre-baked `ArcSwap`
-    /// templates when warm.
+    /// connection, supporting BOTH `Array` and `Object` params and hitting pre-baked
+    /// `ArcSwap` templates when warm. Rate limiting is enforced solely by `http.rs`.
     pub async fn execute_ws_item(
         &self,
-        client_ip: IpAddr,
+        _client_ip: IpAddr,
         id: Value,
         method: String,
         params: Value,
     ) -> String {
-        let now = Instant::now();
-        if !self.rate_limiter.check_general(client_ip, now) {
-            return make_rpc_error(
-                id,
-                ERR_RATE_LIMITED,
-                "Rate limit exceeded. Slow down and retry.",
-                None,
-            )
-            .to_string();
-        }
-
-        if WRITE_RPC_METHODS.contains(&method.as_str())
-            && !self.rate_limiter.check_write(client_ip, now)
-        {
-            let msg = if method == "sendTransaction" {
-                "Transaction submission rate limit exceeded."
-            } else {
-                "Bundle submission rate limit exceeded."
-            };
-            return make_rpc_error(id, ERR_RATE_LIMITED, msg, None).to_string();
-        }
-
         let want_proof = params_want_blood_proof(&params);
         let outcome = self
             .dispatch_single(RpcRequest {
@@ -2218,29 +1908,12 @@ impl RpcEngine {
         outcome.payload.into_string()
     }
 
-    /// Serves a single or batched JSON-RPC 2.0 `POST` request with 64-shard `IpAddr`
-    /// GCRA rate limiting, borrowed `RawValue` + `ArcSwap<HotTemplates>` zero-DOM fast path,
-    /// in-Rust thread-local `zstd` compression (`>= 1024 B`), and zero external RPC calls.
+    /// Serves a single or batched JSON-RPC 2.0 `POST` request with borrowed `RawValue` +
+    /// `ArcSwap<HotTemplates>` zero-DOM fast path, in-Rust thread-local `zstd` compression
+    /// (`>= 1024 B`), and zero external RPC calls. Rate limiting is enforced solely by `http.rs`.
     pub async fn handle_post(&self, headers: &HeaderMap, body: Bytes) -> Response {
         let started = Instant::now();
         let accept_zstd = accepts_zstd(headers);
-        let client_ip = extract_client_ip(headers);
-
-        if !self.rate_limiter.check_general(client_ip, started) {
-            return build_json_response(
-                StatusCode::TOO_MANY_REQUESTS,
-                &make_rpc_error(
-                    Value::Null,
-                    ERR_RATE_LIMITED,
-                    "Rate limit exceeded. Slow down and retry.",
-                    None,
-                ),
-                "blood-state",
-                started,
-                "no-store",
-                accept_zstd,
-            );
-        }
 
         if body.len() > MAX_RPC_BODY_BYTES {
             return build_json_response(
@@ -2318,28 +1991,6 @@ impl RpcEngine {
                 );
             }
         };
-
-        let has_tx_write = envelope.contains_method("sendTransaction");
-        let has_bundle_write = envelope.contains_method("sendBundle")
-            || envelope.contains_method("sendJitoTransaction");
-
-        if has_tx_write || has_bundle_write {
-            if !self.rate_limiter.check_write(client_ip, Instant::now()) {
-                let (msg, src) = if has_bundle_write && !has_tx_write {
-                    ("Bundle submission rate limit exceeded.", "blood-jito")
-                } else {
-                    ("Transaction submission rate limit exceeded.", "blood-quic")
-                };
-                return build_json_response(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    &make_rpc_error(Value::Null, ERR_RATE_LIMITED, msg, None),
-                    src,
-                    started,
-                    "no-store",
-                    accept_zstd,
-                );
-            }
-        }
 
         if envelope.batch {
             let outcomes = join_all(
@@ -2815,33 +2466,6 @@ impl RpcEngine {
         self.cached_slot().await.map(|(slot, _)| slot).unwrap_or(0)
     }
 
-    /// Calls the configured upstream Solana JSON-RPC endpoint (when present) and returns its
-    /// `result` payload on HTTP 2xx with no JSON-RPC `error`.
-    async fn call_upstream_rpc(&self, method: &str, params: Value) -> Option<Value> {
-        let url = self.upstream_url.as_deref()?;
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
-        let resp = match self.upstream_client.post(url).json(&body).send().await {
-            Ok(r) => r,
-            Err(err) => {
-                debug!(method, error = %err, "upstream JSON-RPC fallback request failed");
-                return None;
-            }
-        };
-        if !resp.status().is_success() {
-            return None;
-        }
-        let parsed: Value = resp.json().await.ok()?;
-        if parsed.get("error").is_some_and(|e| !e.is_null()) {
-            return None;
-        }
-        parsed.get("result").cloned()
-    }
-
     /// Resolves the authoritative `finalized` slot from Votor finality (`set_votor_finalized_slot`
     /// or localhost `/alpenglow` / `/live`) when > 0, falling back to `head_slot.saturating_sub(32)`.
     async fn resolve_finalized_slot(&self, head_slot: u64) -> u64 {
@@ -3267,7 +2891,7 @@ impl RpcEngine {
             "isBlockhashValid" => self.rpc_is_blockhash_valid(id, &params).await,
             "getFeeForMessage" => self.rpc_get_fee_for_message(id, &params).await,
             "getTransactionCount" => self.rpc_get_transaction_count(id, &params).await,
-            "getInflationGovernor" => self.rpc_get_inflation_governor(id, &params),
+            "getInflationGovernor" => self.rpc_get_inflation_governor(id, &params).await,
             "getInflationRate" => self.rpc_get_inflation_rate(id, &params).await,
             "getInflationReward" => self.rpc_get_inflation_reward(id, &params).await,
             "getSupply" => self.rpc_get_supply(id, &params).await,
@@ -3294,6 +2918,9 @@ impl RpcEngine {
             "getProgramAccounts" => self.rpc_get_program_accounts(id, &params, false).await,
             "getProgramAccountsV2" => self.rpc_get_program_accounts(id, &params, true).await,
             "getTokenAccountsByOwner" => self.rpc_get_token_accounts_by_owner(id, &params).await,
+            "getTokenAccountsByDelegate" => {
+                self.rpc_get_token_accounts_by_delegate(id, &params).await
+            }
             "getTokenAccountBalance" => self.rpc_get_token_account_balance(id, &params).await,
             "getTokenSupply" => self.rpc_get_token_supply(id, &params).await,
             "getTokenLargestAccounts" => self.rpc_get_token_largest_accounts(id, &params).await,
@@ -3586,17 +3213,8 @@ impl RpcEngine {
                     "blood-state",
                 );
             }
-            if let Some(up_val) = self
-                .call_upstream_rpc(
-                    "getLatestBlockhash",
-                    json!([{ "commitment": "finalized" }]),
-                )
-                .await
-            {
-                return ok_outcome(id, up_val, "upstream-fallback");
-            }
             // Fall back to cached blockhash with finalized slot context if local block history
-            // hasn't retained `fin_slot` yet and no upstream is configured.
+            // hasn't retained `fin_slot` yet.
             let (bh_opt, epoch_opt) = tokio::join!(self.cached_blockhash(), self.cached_epoch());
             if let Some(bh) = bh_opt {
                 if let Some((_, slot, bh_str, lvh)) = build_latest_blockhash_result(
@@ -3818,6 +3436,7 @@ impl RpcEngine {
         }
 
         // Step 1: Check localhost Blood SVM RAM ONLY if not already checked stale at `head`.
+        // Strict Item 2a invariant: ONLY accept and write-through SVM state when `bankHashVerified == true`!
         let skip_svm = stored
             .as_ref()
             .is_some_and(|a| a.stale && self.svm_stale_memo.is_checked_at(&key, head));
@@ -3829,6 +3448,7 @@ impl RpcEngine {
                 if svm.get("known").and_then(Value::as_bool) == Some(true)
                     && svm.get("sure").and_then(Value::as_bool) == Some(true)
                     && svm.get("stale").and_then(Value::as_bool) != Some(true)
+                    && svm_bank_hash_verified(&svm)
                 {
                     self.svm_stale_memo.remove(&key);
                     let slot = json_u64_any(&svm, &["slot"]).unwrap_or(head);
@@ -3853,7 +3473,7 @@ impl RpcEngine {
                             stale: false,
                             data: Vec::new(),
                         };
-                        write_through_svm_accounts(&self.db, vec![(key, wt_acct)]).await;
+                        write_through_svm_accounts(&self.db, true, vec![(key, wt_acct)]).await;
                     } else if !self.node_url.is_empty() {
                         let bg_client = self.client.clone();
                         let bg_node_url = self.node_url.clone();
@@ -3883,7 +3503,7 @@ impl RpcEngine {
                                         stale: false,
                                         data: Vec::new(),
                                     });
-                                    write_through_svm_accounts(&bg_db, vec![(key, wt)]).await;
+                                    write_through_svm_accounts(&bg_db, true, vec![(key, wt)]).await;
                                 }
                             }
                         });
@@ -3902,46 +3522,13 @@ impl RpcEngine {
             }
         }
 
-        // Step 2: If upstream RPC fallback is configured, fetch full fresh account, write-through
-        // cleanly (`stale = false, sure = true`), and return with source `"upstream-fallback"`.
-        if self.upstream_url.is_some() {
-            if let Some(up_val) = self
-                .call_upstream_rpc(
-                    "getAccountInfo",
-                    json!([
-                        pubkey_str,
-                        { "encoding": "base64", "commitment": commitment.as_str() }
-                    ]),
-                )
-                .await
-            {
-                if let Some((up_slot, up_acct)) = parse_upstream_account_info(&up_val, head) {
-                    self.svm_stale_memo.remove(&key);
-                    let eff_slot = finalized_slot.unwrap_or_else(|| up_slot.max(head));
-                    let lamports = up_acct.as_ref().map_or(0, |a| a.lamports);
-                    let wt_acct = up_acct.unwrap_or_else(|| StoredAccount {
-                        slot: up_slot.max(head),
-                        lamports: 0,
-                        owner: SYSTEM_PROGRAM_ID,
-                        executable: false,
-                        rent_epoch: 0,
-                        sure: true,
-                        stale: false,
-                        data: Vec::new(),
-                    });
-                    write_through_svm_accounts(&self.db, vec![(key, wt_acct)]).await;
-                    return DispatchOutcome {
-                        payload: RpcResponsePayload::Raw(splice_balance_response_from_value_id(
-                            &id, eff_slot, lamports,
-                        )),
-                        source: "upstream-fallback",
-                    };
-                }
-            }
-        }
-
-        // Step 3: Refuse to return stale/unsure or unverified `0` SOL balance as authoritative.
-        err_outcome(id, ERR_ACCOUNT_STALE, ACCOUNT_STALE_ERROR_MSG, "blood-state")
+        // Step 2: Refuse to return stale/unsure or unverified `0` SOL balance as authoritative.
+        stale_accounts_error_outcome(
+            id,
+            ACCOUNT_STALE_ERROR_MSG,
+            vec![pubkey_str.to_string()],
+            "blood-state",
+        )
     }
 
     async fn rpc_get_account_info(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -4078,6 +3665,7 @@ impl RpcEngine {
         let mut resolved = !is_unresolved(&stored);
 
         // Step 1: Check localhost Blood SVM RAM if unresolved and not already memoized stale at `head`.
+        // `parse_svm_account_response` enforces `bankHashVerified == true` before accepting or writing through.
         if !resolved {
             let skip_svm = stored
                 .as_ref()
@@ -4101,7 +3689,7 @@ impl RpcEngine {
                             stale: false,
                             data: Vec::new(),
                         });
-                        write_through_svm_accounts(&self.db, vec![(key, wt_acct)]).await;
+                        write_through_svm_accounts(&self.db, true, vec![(key, wt_acct)]).await;
                         stored = svm_acct.map(Arc::new);
                         resolved = true;
                     } else if svm_response_is_stale_or_unknown(&svm) {
@@ -4111,42 +3699,14 @@ impl RpcEngine {
             }
         }
 
-        // Step 2: Upstream RPC fallback with clean write-through (`stale = false, sure = true`).
-        if !resolved && self.upstream_url.is_some() {
-            if let Some(up_val) = self
-                .call_upstream_rpc(
-                    "getAccountInfo",
-                    json!([
-                        pubkey_str,
-                        { "encoding": "base64", "commitment": commitment.as_str() }
-                    ]),
-                )
-                .await
-            {
-                if let Some((up_slot, up_acct)) = parse_upstream_account_info(&up_val, head) {
-                    self.svm_stale_memo.remove(&key);
-                    eff_slot = eff_slot.max(up_slot);
-                    source = "upstream-fallback";
-                    let wt_acct = up_acct.clone().unwrap_or_else(|| StoredAccount {
-                        slot: up_slot.max(head),
-                        lamports: 0,
-                        owner: SYSTEM_PROGRAM_ID,
-                        executable: false,
-                        rent_epoch: 0,
-                        sure: true,
-                        stale: false,
-                        data: Vec::new(),
-                    });
-                    write_through_svm_accounts(&self.db, vec![(key, wt_acct)]).await;
-                    stored = up_acct.map(Arc::new);
-                    resolved = true;
-                }
-            }
-        }
-
-        // Step 3: NEVER serve stale/unsure account as authoritative.
+        // Step 2: NEVER serve stale/unsure account as authoritative.
         if !resolved {
-            return err_outcome(id, ERR_ACCOUNT_STALE, ACCOUNT_STALE_ERROR_MSG, "blood-state");
+            return stale_accounts_error_outcome(
+                id,
+                ACCOUNT_STALE_ERROR_MSG,
+                vec![pubkey_str.to_string()],
+                "blood-state",
+            );
         }
 
         if encoding == AccountEncoding::JsonParsed {
@@ -4389,7 +3949,6 @@ impl RpcEngine {
         }
 
         let mut used_svm = false;
-        let mut used_upstream = false;
         let mut resolved_set: HashSet<usize> = HashSet::new();
         let mut write_through_batch: Vec<([u8; 32], StoredAccount)> = Vec::new();
         if !svm_query_indices.is_empty() {
@@ -4408,13 +3967,16 @@ impl RpcEngine {
                 .await
             {
                 let batch_slot = json_u64_any(&raw, &["slot"]).unwrap_or(0);
+                let batch_verified = svm_bank_hash_verified(&raw);
                 if let Some(arr) = raw.get("accounts").and_then(Value::as_array) {
                     if arr.len() == svm_query_indices.len() {
                         for (&orig_idx, item) in svm_query_indices.iter().zip(arr.iter()) {
                             let pk = keys[orig_idx];
-                            if let Some((slot, svm_acct)) =
-                                parse_svm_account_response(item, batch_slot)
-                            {
+                            if let Some((slot, svm_acct)) = parse_svm_account_response_with_batch(
+                                item,
+                                batch_slot,
+                                batch_verified,
+                            ) {
                                 self.svm_stale_memo.remove(&pk);
                                 max_slot = max_slot.max(slot);
                                 let wt_acct = svm_acct.clone().unwrap_or_else(|| StoredAccount {
@@ -4440,64 +4002,25 @@ impl RpcEngine {
             }
         }
 
-        let still_unresolved: Vec<usize> = unresolved_indices
-            .iter()
-            .copied()
-            .filter(|i| !resolved_set.contains(i))
-            .collect();
-
-        if !still_unresolved.is_empty() && self.upstream_url.is_some() {
-            let up_keys: Vec<Value> = still_unresolved
-                .iter()
-                .map(|&i| Value::String(key_strs[i].clone()))
-                .collect();
-            if let Some(up_val) = self
-                .call_upstream_rpc(
-                    "getMultipleAccounts",
-                    json!([up_keys, { "encoding": "base64" }]),
-                )
-                .await
-            {
-                let up_slot = up_val
-                    .get("context")
-                    .and_then(|c| json_u64_any(c, &["slot"]))
-                    .unwrap_or(head);
-                if let Some(arr) = up_val.get("value").and_then(Value::as_array) {
-                    if arr.len() == still_unresolved.len() {
-                        for (&orig_idx, item) in still_unresolved.iter().zip(arr.iter()) {
-                            if let Some(parsed_acct) = parse_upstream_account_entry(item, up_slot) {
-                                let pk = keys[orig_idx];
-                                self.svm_stale_memo.remove(&pk);
-                                max_slot = max_slot.max(up_slot);
-                                let wt_acct =
-                                    parsed_acct.clone().unwrap_or_else(|| StoredAccount {
-                                        slot: up_slot.max(head),
-                                        lamports: 0,
-                                        owner: SYSTEM_PROGRAM_ID,
-                                        executable: false,
-                                        rent_epoch: 0,
-                                        sure: true,
-                                        stale: false,
-                                        data: Vec::new(),
-                                    });
-                                write_through_batch.push((pk, wt_acct));
-                                accounts[orig_idx] = parsed_acct.map(Arc::new);
-                                resolved_set.insert(orig_idx);
-                                used_upstream = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
         if !write_through_batch.is_empty() {
-            write_through_svm_accounts(&self.db, write_through_batch).await;
+            write_through_svm_accounts(&self.db, true, write_through_batch).await;
         }
 
         // Strict correctness invariant: NEVER silently serve stale/unsure entries in a batch.
-        if unresolved_indices.iter().any(|i| !resolved_set.contains(i)) {
-            return err_outcome(id, ERR_ACCOUNT_STALE, ACCOUNT_STALE_ERROR_MSG, "blood-state");
+        let mut stale_accounts: Vec<String> = Vec::new();
+        let mut seen_stale: HashSet<String> = HashSet::new();
+        for &idx in &unresolved_indices {
+            if !resolved_set.contains(&idx) && seen_stale.insert(key_strs[idx].clone()) {
+                stale_accounts.push(key_strs[idx].clone());
+            }
+        }
+        if !stale_accounts.is_empty() {
+            return stale_accounts_error_outcome(
+                id,
+                ACCOUNT_STALE_ERROR_MSG,
+                stale_accounts,
+                "blood-state",
+            );
         }
 
         let mut values = Vec::with_capacity(accounts.len());
@@ -4520,11 +4043,7 @@ impl RpcEngine {
             }
         }
 
-        let source = if used_upstream && !used_svm && unresolved_indices.len() == values.len() {
-            "upstream-fallback"
-        } else if used_upstream {
-            "upstream-fallback"
-        } else if used_svm && unresolved_indices.len() == values.len() {
+        let source = if used_svm && unresolved_indices.len() == values.len() {
             "blood-svm"
         } else if used_svm {
             "mixed"
@@ -4820,12 +4339,17 @@ impl RpcEngine {
                     .await
                 {
                     let batch_slot = json_u64_any(&raw, &["slot"]).unwrap_or(head);
+                    let batch_verified = svm_bank_hash_verified(&raw);
                     if let Some(arr) = raw.get("accounts").and_then(Value::as_array) {
                         if arr.len() == svm_indices.len() {
                             for (&orig_idx, item) in svm_indices.iter().zip(arr.iter()) {
                                 let pk = paired[orig_idx].0.token_account;
                                 if let Some((slot, svm_acct)) =
-                                    parse_svm_account_response(item, batch_slot)
+                                    parse_svm_account_response_with_batch(
+                                        item,
+                                        batch_slot,
+                                        batch_verified,
+                                    )
                                 {
                                     self.svm_stale_memo.remove(&pk);
                                     eff_head = eff_head.max(slot);
@@ -4859,72 +4383,23 @@ impl RpcEngine {
                 }
             }
 
-            // Step 2: Upstream RPC fallback for any token accounts still stale/unsure.
-            let still_stale: Vec<usize> = stale_tok_indices
-                .iter()
-                .copied()
-                .filter(|i| !resolved_tok.contains(i))
-                .collect();
-            if !still_stale.is_empty() && self.upstream_url.is_some() {
-                let up_keys: Vec<Value> = still_stale
-                    .iter()
-                    .map(|&i| Value::String(encode_pubkey(&paired[i].0.token_account)))
-                    .collect();
-                if let Some(up_val) = self
-                    .call_upstream_rpc(
-                        "getMultipleAccounts",
-                        json!([up_keys, { "encoding": "base64" }]),
-                    )
-                    .await
-                {
-                    let up_slot = up_val
-                        .get("context")
-                        .and_then(|c| json_u64_any(c, &["slot"]))
-                        .unwrap_or(head);
-                    if let Some(arr) = up_val.get("value").and_then(Value::as_array) {
-                        if arr.len() == still_stale.len() {
-                            for (&orig_idx, item) in still_stale.iter().zip(arr.iter()) {
-                                if let Some(parsed_acct) =
-                                    parse_upstream_account_entry(item, up_slot)
-                                {
-                                    let pk = paired[orig_idx].0.token_account;
-                                    self.svm_stale_memo.remove(&pk);
-                                    eff_head = eff_head.max(up_slot);
-                                    let wt =
-                                        parsed_acct.clone().unwrap_or_else(|| StoredAccount {
-                                            slot: up_slot.max(head),
-                                            lamports: 0,
-                                            owner: SYSTEM_PROGRAM_ID,
-                                            executable: false,
-                                            rent_epoch: 0,
-                                            sure: true,
-                                            stale: false,
-                                            data: Vec::new(),
-                                        });
-                                    wt_tok.push((pk, wt));
-                                    match parsed_acct {
-                                        Some(a) if a.lamports > 0 => {
-                                            paired[orig_idx].1 = Arc::new(a);
-                                        }
-                                        _ => {
-                                            closed_tok.insert(orig_idx);
-                                        }
-                                    }
-                                    resolved_tok.insert(orig_idx);
-                                    tok_source = "upstream-fallback";
-                                }
-                            }
-                        }
-                    }
+            if !wt_tok.is_empty() {
+                write_through_svm_accounts(&self.db, true, wt_tok).await;
+            }
+
+            let mut stale_accounts: Vec<String> = Vec::new();
+            for &idx in &stale_tok_indices {
+                if !resolved_tok.contains(&idx) {
+                    stale_accounts.push(encode_pubkey(&paired[idx].0.token_account));
                 }
             }
-
-            if !wt_tok.is_empty() {
-                write_through_svm_accounts(&self.db, wt_tok).await;
-            }
-
-            if stale_tok_indices.iter().any(|i| !resolved_tok.contains(i)) {
-                return err_outcome(id, ERR_ACCOUNT_STALE, ACCOUNT_STALE_ERROR_MSG, "blood-state");
+            if !stale_accounts.is_empty() {
+                return stale_accounts_error_outcome(
+                    id,
+                    ACCOUNT_STALE_ERROR_MSG,
+                    stale_accounts,
+                    "blood-state",
+                );
             }
 
             if !closed_tok.is_empty() {
@@ -4959,13 +4434,15 @@ impl RpcEngine {
             };
         }
 
-        // Snapshot not ready and owner_tokens empty in RocksDB: check localhost Blood SVM RAM tokens.
+        // Snapshot not ready and owner_tokens empty in RocksDB: check localhost Blood SVM RAM tokens
+        // ONLY if the SVM explicitly attests `bankHashVerified == true`!
         if let Some(raw) = self
             .fetch_node_json(&format!("/market/rpc/tokens/{owner_str}"), false)
             .await
         {
             if raw.get("stale").and_then(Value::as_bool) != Some(true)
                 && raw.get("known").and_then(Value::as_bool) != Some(false)
+                && svm_bank_hash_verified(&raw)
             {
                 if let Some(formatted) = format_svm_tokens_fallback(
                     &raw,
@@ -4981,17 +4458,12 @@ impl RpcEngine {
             }
         }
 
-        // Upstream fallback when snapshot is not ready and SVM has no authoritative token list.
-        if self.upstream_url.is_some() {
-            if let Some(up_val) = self
-                .call_upstream_rpc("getTokenAccountsByOwner", params.clone())
-                .await
-            {
-                return ok_outcome(id, up_val, "upstream-fallback");
-            }
-        }
-
-        err_outcome(id, ERR_ACCOUNT_STALE, ACCOUNT_STALE_ERROR_MSG, "blood-state")
+        stale_accounts_error_outcome(
+            id,
+            ACCOUNT_STALE_ERROR_MSG,
+            vec![owner_str.to_string()],
+            "blood-state",
+        )
     }
 
     async fn rpc_get_token_account_balance(&self, id: Value, params: &Value) -> DispatchOutcome {
@@ -5068,41 +4540,19 @@ impl RpcEngine {
                         stale: false,
                         data: Vec::new(),
                     });
-                    write_through_svm_accounts(&self.db, vec![(token_key, wt)]).await;
+                    write_through_svm_accounts(&self.db, true, vec![(token_key, wt)]).await;
                     acct_opt = svm_acct;
                     source = "blood-svm";
                     fixed = true;
                 }
             }
-            if !fixed && self.upstream_url.is_some() {
-                if let Some(up_val) = self
-                    .call_upstream_rpc(
-                        "getAccountInfo",
-                        json!([pubkey_str, { "encoding": "base64" }]),
-                    )
-                    .await
-                {
-                    if let Some((up_slot, up_acct)) = parse_upstream_account_info(&up_val, head) {
-                        eff_slot = eff_slot.max(up_slot);
-                        let wt = up_acct.clone().unwrap_or_else(|| StoredAccount {
-                            slot: up_slot.max(head),
-                            lamports: 0,
-                            owner: SYSTEM_PROGRAM_ID,
-                            executable: false,
-                            rent_epoch: 0,
-                            sure: true,
-                            stale: false,
-                            data: Vec::new(),
-                        });
-                        write_through_svm_accounts(&self.db, vec![(token_key, wt)]).await;
-                        acct_opt = up_acct;
-                        source = "upstream-fallback";
-                        fixed = true;
-                    }
-                }
-            }
             if !fixed {
-                return err_outcome(id, ERR_ACCOUNT_STALE, ACCOUNT_STALE_ERROR_MSG, "blood-state");
+                return stale_accounts_error_outcome(
+                    id,
+                    ACCOUNT_STALE_ERROR_MSG,
+                    vec![pubkey_str.to_string()],
+                    "blood-state",
+                );
             }
         }
 
@@ -5124,17 +4574,45 @@ impl RpcEngine {
             );
         };
         let db_dec = Arc::clone(&self.db);
-        let decimals = tokio::task::spawn_blocking(move || {
-            db_dec
-                .get_account(&mint_pk)
-                .ok()
-                .flatten()
-                .as_ref()
-                .and_then(parse_spl_mint_decimals)
-                .unwrap_or(0)
+        let mint_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<u8>> {
+            let Some(mint_acct) = db_dec.get_account(&mint_pk)? else {
+                return Ok(None);
+            };
+            if mint_acct.stale || !mint_acct.sure {
+                return Ok(None);
+            }
+            let dec_map = db_dec.get_mint_decimals_batch(&[mint_pk])?;
+            Ok(dec_map.get(&mint_pk).copied())
         })
-        .await
-        .unwrap_or(0);
+        .await;
+
+        let decimals = match mint_res {
+            Ok(Ok(Some(d))) => d,
+            Ok(Ok(None)) => {
+                return stale_accounts_error_outcome(
+                    id,
+                    "mint decimals unknown or mint account stale",
+                    vec![encode_pubkey(&mint_pk)],
+                    "blood-state",
+                );
+            }
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        };
 
         ok_outcome(
             id,
@@ -5223,41 +4701,19 @@ impl RpcEngine {
                         stale: false,
                         data: Vec::new(),
                     });
-                    write_through_svm_accounts(&self.db, vec![(mint_key, wt)]).await;
+                    write_through_svm_accounts(&self.db, true, vec![(mint_key, wt)]).await;
                     acct_opt = svm_acct;
                     source = "blood-svm";
                     fixed = true;
                 }
             }
-            if !fixed && self.upstream_url.is_some() {
-                if let Some(up_val) = self
-                    .call_upstream_rpc(
-                        "getAccountInfo",
-                        json!([mint_str, { "encoding": "base64" }]),
-                    )
-                    .await
-                {
-                    if let Some((up_slot, up_acct)) = parse_upstream_account_info(&up_val, head) {
-                        eff_slot = eff_slot.max(up_slot);
-                        let wt = up_acct.clone().unwrap_or_else(|| StoredAccount {
-                            slot: up_slot.max(head),
-                            lamports: 0,
-                            owner: SYSTEM_PROGRAM_ID,
-                            executable: false,
-                            rent_epoch: 0,
-                            sure: true,
-                            stale: false,
-                            data: Vec::new(),
-                        });
-                        write_through_svm_accounts(&self.db, vec![(mint_key, wt)]).await;
-                        acct_opt = up_acct;
-                        source = "upstream-fallback";
-                        fixed = true;
-                    }
-                }
-            }
             if !fixed {
-                return err_outcome(id, ERR_ACCOUNT_STALE, ACCOUNT_STALE_ERROR_MSG, "blood-state");
+                return stale_accounts_error_outcome(
+                    id,
+                    ACCOUNT_STALE_ERROR_MSG,
+                    vec![mint_str.to_string()],
+                    "blood-state",
+                );
             }
         }
 
@@ -5301,6 +4757,7 @@ impl RpcEngine {
         let mut limit = MAX_SIGS_LIMIT;
         let mut before: Option<[u8; 64]> = None;
         let mut until: Option<[u8; 64]> = None;
+        let mut include_unverified = false;
 
         if let Some(cfg_val) = param_arr_get(params, 1).filter(|v| !v.is_null()) {
             let Some(cfg) = cfg_val.as_object() else {
@@ -5352,6 +4809,17 @@ impl RpcEngine {
                 };
                 until = Some(sig);
             }
+            if let Some(inc_val) = cfg.get("includeUnverified").filter(|v| !v.is_null()) {
+                let Some(b) = inc_val.as_bool() else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "includeUnverified must be a boolean",
+                        "blood-state",
+                    );
+                };
+                include_unverified = b;
+            }
         }
 
         let db = Arc::clone(&self.db);
@@ -5362,6 +4830,28 @@ impl RpcEngine {
 
         match res {
             Ok(Ok(rows)) => {
+                if !include_unverified {
+                    let unverified: Vec<Value> = rows
+                        .iter()
+                        .filter(|r| !r.exec_verified)
+                        .map(|r| {
+                            json!({
+                                "signature": encode_signature(&r.signature),
+                                "slot": r.slot,
+                            })
+                        })
+                        .collect();
+                    if !unverified.is_empty() {
+                        return err_outcome_with_data(
+                            id,
+                            ERR_ACCOUNT_STALE,
+                            UNVERIFIED_TX_ERROR_MSG,
+                            json!({ "unverifiedSignatures": unverified }),
+                            "blood-state",
+                        );
+                    }
+                }
+
                 let items: Vec<Value> = rows
                     .into_iter()
                     .map(|r| {
@@ -5370,14 +4860,19 @@ impl RpcEngine {
                         } else {
                             Value::Null
                         };
-                        json!({
-                            "signature": encode_signature(&r.signature),
-                            "slot": r.slot,
-                            "err": err_option_to_json(r.err),
-                            "memo": Value::Null,
-                            "blockTime": block_time,
-                            "confirmationStatus": "confirmed",
-                        })
+                        let mut obj = Map::new();
+                        obj.insert("signature".to_string(), json!(encode_signature(&r.signature)));
+                        obj.insert("slot".to_string(), json!(r.slot));
+                        if r.exec_verified {
+                            obj.insert("err".to_string(), err_option_to_json(r.err));
+                        }
+                        obj.insert("memo".to_string(), Value::Null);
+                        obj.insert("blockTime".to_string(), block_time);
+                        obj.insert("confirmationStatus".to_string(), json!("confirmed"));
+                        if include_unverified {
+                            obj.insert("execVerified".to_string(), json!(r.exec_verified));
+                        }
+                        Value::Object(obj)
                     })
                     .collect();
                 ok_outcome(id, Value::Array(items), "blood-state")
@@ -5416,6 +4911,20 @@ impl RpcEngine {
         }
         if let Err(msg) = validate_optional_config_arg(params, 1) {
             return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+        }
+        let mut include_unverified = false;
+        if let Some(cfg) = param_arr_get(params, 1).and_then(Value::as_object) {
+            if let Some(inc_val) = cfg.get("includeUnverified").filter(|v| !v.is_null()) {
+                let Some(b) = inc_val.as_bool() else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "includeUnverified must be a boolean",
+                        "blood-state",
+                    );
+                };
+                include_unverified = b;
+            }
         }
 
         let mut sig_strs = Vec::with_capacity(raw_sigs.len());
@@ -5481,7 +4990,7 @@ impl RpcEngine {
 
         let mut results: Vec<Value> = vec![Value::Null; sig_strs.len()];
         let mut unresolved = Vec::new();
-        let mut in_db_unverified: HashSet<usize> = HashSet::new();
+        let mut in_db_unverified: HashMap<usize, u64> = HashMap::new();
         let mut sources: Vec<&'static str> = Vec::new();
         let mut max_slot = head;
 
@@ -5510,10 +5019,10 @@ impl RpcEngine {
                     sources.push("blood-state");
                 }
                 Some((slot, _err_opt, false)) => {
-                    // NEVER emit `err: null` / `"confirmationStatus": "confirmed"` for an
-                    // unexecuted raw-block tx (`exec_verified == false`).
+                    // NEVER return `null` (which means "never landed") OR `err: null` for a
+                    // known unexecuted raw-block tx (`exec_verified == false`).
                     max_slot = max_slot.max(slot);
-                    in_db_unverified.insert(idx);
+                    in_db_unverified.insert(idx, slot);
                     unresolved.push(idx);
                 }
                 None => {
@@ -5565,7 +5074,7 @@ impl RpcEngine {
                                     } else {
                                         Some(err_val.to_string())
                                     };
-                                    if in_db_unverified.contains(&orig_idx) {
+                                    if in_db_unverified.remove(&orig_idx).is_some() {
                                         verified_cache_updates
                                             .push((decoded_sigs[orig_idx], err_str));
                                     }
@@ -5604,47 +5113,6 @@ impl RpcEngine {
             }
         }
 
-        // Tier 2.5: Authoritative upstream RPC fallback for any unverified/unresolved signatures.
-        if !still_unresolved.is_empty() && self.upstream_url.is_some() {
-            let up_sigs: Vec<Value> = still_unresolved
-                .iter()
-                .map(|&i| Value::String(sig_strs[i].clone()))
-                .collect();
-            if let Some(up_val) = self
-                .call_upstream_rpc(
-                    "getSignatureStatuses",
-                    json!([up_sigs, { "searchTransactionHistory": true }]),
-                )
-                .await
-            {
-                if let Some(ctx_slot) = up_val
-                    .get("context")
-                    .and_then(|c| json_u64_any(c, &["slot"]))
-                {
-                    max_slot = max_slot.max(ctx_slot);
-                }
-                if let Some(arr) = up_val.get("value").and_then(Value::as_array) {
-                    if arr.len() == still_unresolved.len() {
-                        let mut remaining = Vec::new();
-                        for (&orig_idx, item) in still_unresolved.iter().zip(arr.iter()) {
-                            if let Some((slot, actual_err)) = parse_upstream_sig_status(item) {
-                                max_slot = max_slot.max(slot);
-                                if in_db_unverified.contains(&orig_idx) {
-                                    verified_cache_updates
-                                        .push((decoded_sigs[orig_idx], actual_err));
-                                }
-                                results[orig_idx] = item.clone();
-                                sources.push("upstream-fallback");
-                            } else {
-                                remaining.push(orig_idx);
-                            }
-                        }
-                        still_unresolved = remaining;
-                    }
-                }
-            }
-        }
-
         // Persist newly verified statuses back to `StateDb` atomically.
         if !verified_cache_updates.is_empty() {
             let db_upd = Arc::clone(&self.db);
@@ -5656,10 +5124,51 @@ impl RpcEngine {
             .await;
         }
 
+        // Item 2c: Known signatures in `CF_TXS` with `exec_verified == false` MUST NEVER return `null`!
+        if !in_db_unverified.is_empty() {
+            let mut remaining_unverified: Vec<(usize, u64)> =
+                in_db_unverified.iter().map(|(&i, &s)| (i, s)).collect();
+            remaining_unverified.sort_unstable_by_key(|&(i, _)| i);
+
+            if !include_unverified {
+                let unverified_entries: Vec<Value> = remaining_unverified
+                    .into_iter()
+                    .map(|(idx, slot)| {
+                        json!({
+                            "signature": sig_strs[idx],
+                            "slot": slot,
+                        })
+                    })
+                    .collect();
+                return err_outcome_with_data(
+                    id,
+                    ERR_ACCOUNT_STALE,
+                    UNVERIFIED_TX_ERROR_MSG,
+                    json!({ "unverifiedSignatures": unverified_entries }),
+                    "blood-state",
+                );
+            }
+
+            for (idx, slot) in remaining_unverified {
+                let conf_status = if finalized_slot > 0 && slot <= finalized_slot {
+                    "finalized"
+                } else {
+                    "confirmed"
+                };
+                results[idx] = json!({
+                    "slot": slot,
+                    "confirmations": Value::Null,
+                    "confirmationStatus": conf_status,
+                    "execVerified": false,
+                });
+                sources.push("blood-state");
+            }
+        }
+
         // Tier 3: Localhost Blood Node /sent/<sig> ONLY for signatures NOT marked unverified in DB.
         let sent_candidates: Vec<usize> = still_unresolved
             .into_iter()
-            .filter(|idx| !in_db_unverified.contains(idx))
+            .filter(|idx| !in_db_unverified.contains_key(idx))
             .collect();
         if !sent_candidates.is_empty() && sent_candidates.len() <= 8 {
             let checks = join_all(sent_candidates.iter().map(|&idx| {
@@ -5809,34 +5318,6 @@ impl RpcEngine {
                 }
             }
 
-            if !tx.exec_verified && self.upstream_url.is_some() {
-                if let Some(up_tx) = self
-                    .call_upstream_rpc(
-                        "getTransaction",
-                        json!([
-                            sig_str,
-                            {
-                                "encoding": encoding,
-                                "commitment": commitment.as_str(),
-                                "maxSupportedTransactionVersion": 0,
-                            }
-                        ]),
-                    )
-                    .await
-                {
-                    if up_tx.is_object() {
-                        if let Some(actual_err) = parse_upstream_tx_err(&up_tx) {
-                            let db_upd = Arc::clone(&self.db);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                db_upd.update_tx_verified_status(&sig_bytes, actual_err)
-                            })
-                            .await;
-                        }
-                        return ok_outcome(id, up_tx, "upstream-fallback");
-                    }
-                }
-            }
-
             // Format from local RocksDB; when `tx.exec_verified == false` this strictly sets
             // `"meta": null` and NEVER fabricates `"err": null` / `"status": { "Ok": null }`.
             let db_fmt = Arc::clone(&self.db);
@@ -5864,28 +5345,6 @@ impl RpcEngine {
         {
             if let Some(formatted) = format_svm_tx_as_rpc(sig_str, &svm_tx) {
                 return ok_outcome(id, formatted, "blood-svm");
-            }
-        }
-
-        // Optional upstream RPC fallback when tx is absent from local DB & SVM.
-        if self.upstream_url.is_some() {
-            if let Some(up_tx) = self
-                .call_upstream_rpc(
-                    "getTransaction",
-                    json!([
-                        sig_str,
-                        {
-                            "encoding": encoding,
-                            "commitment": commitment.as_str(),
-                            "maxSupportedTransactionVersion": 0,
-                        }
-                    ]),
-                )
-                .await
-            {
-                if !up_tx.is_null() {
-                    return ok_outcome(id, up_tx, "upstream-fallback");
-                }
             }
         }
 
@@ -6008,7 +5467,6 @@ impl RpcEngine {
             obj.insert("parentSlot".to_string(), json!(blk.parent_slot));
             obj.insert("previousBlockhash".to_string(), json!(previous_blockhash));
 
-            let mut has_unverified_tx = false;
             match td_owned.as_str() {
                 "none" => {}
                 "signatures" => {
@@ -6020,22 +5478,14 @@ impl RpcEngine {
                         let stored = decode_signature(sig_str)
                             .and_then(|s| db.get_tx(&s).ok().flatten());
                         let entry = match stored {
-                            Some(tx) => {
-                                if !tx.exec_verified {
-                                    has_unverified_tx = true;
+                            Some(tx) => format_stored_tx_as_block_accounts(sig_str, &tx, &db),
+                            None => json!({
+                                "meta": Value::Null,
+                                "transaction": {
+                                    "accountKeys": [],
+                                    "signatures": [sig_str],
                                 }
-                                format_stored_tx_as_block_accounts(sig_str, &tx, &db)
-                            }
-                            None => {
-                                has_unverified_tx = true;
-                                json!({
-                                    "meta": Value::Null,
-                                    "transaction": {
-                                        "accountKeys": [],
-                                        "signatures": [sig_str],
-                                    }
-                                })
-                            }
+                            }),
                         };
                         txs.push(entry);
                     }
@@ -6048,21 +5498,15 @@ impl RpcEngine {
                             .and_then(|s| db.get_tx(&s).ok().flatten());
                         let entry = match stored {
                             Some(tx) => {
-                                if !tx.exec_verified {
-                                    has_unverified_tx = true;
-                                }
                                 format_stored_tx_as_block_full(sig_str, &tx, &enc_owned, &db)
                             }
-                            None => {
-                                has_unverified_tx = true;
-                                json!({
-                                    "meta": Value::Null,
-                                    "transaction": {
-                                        "signatures": [sig_str],
-                                        "message": { "accountKeys": [] },
-                                    }
-                                })
-                            }
+                            None => json!({
+                                "meta": Value::Null,
+                                "transaction": {
+                                    "signatures": [sig_str],
+                                    "message": { "accountKeys": [] },
+                                }
+                            }),
                         };
                         txs.push(entry);
                     }
@@ -6070,60 +5514,12 @@ impl RpcEngine {
                 }
             }
 
-            Ok(Some((Value::Object(obj), has_unverified_tx)))
+            Ok(Some(Value::Object(obj)))
         })
         .await;
 
         match db_res {
-            Ok(Ok(Some((val, has_unverified_tx)))) => {
-                if has_unverified_tx && self.upstream_url.is_some() {
-                    if let Some(up_blk) = self
-                        .call_upstream_rpc(
-                            "getBlock",
-                            json!([
-                                slot,
-                                {
-                                    "encoding": encoding,
-                                    "transactionDetails": tx_details,
-                                    "commitment": commitment.as_str(),
-                                    "maxSupportedTransactionVersion": 0,
-                                }
-                            ]),
-                        )
-                        .await
-                    {
-                        if up_blk.is_object() {
-                            // Cache verified per-tx statuses from upstream block back into StateDb.
-                            let mut updates: Vec<([u8; 64], Option<String>)> = Vec::new();
-                            if let Some(txs) = up_blk.get("transactions").and_then(Value::as_array)
-                            {
-                                for tx_entry in txs {
-                                    if let Some(actual_err) = parse_upstream_tx_err(tx_entry) {
-                                        let sig_s = tx_entry
-                                            .get("transaction")
-                                            .and_then(|t| t.get("signatures"))
-                                            .and_then(Value::as_array)
-                                            .and_then(|a| a.first())
-                                            .and_then(Value::as_str);
-                                        if let Some(sig_b) = sig_s.and_then(decode_signature) {
-                                            updates.push((sig_b, actual_err));
-                                        }
-                                    }
-                                }
-                            }
-                            if !updates.is_empty() {
-                                let db_upd = Arc::clone(&self.db);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    for (sig_b, err_opt) in updates {
-                                        let _ = db_upd.update_tx_verified_status(&sig_b, err_opt);
-                                    }
-                                })
-                                .await;
-                            }
-                            return ok_outcome(id, up_blk, "upstream-fallback");
-                        }
-                    }
-                }
+            Ok(Ok(Some(val))) => {
                 return ok_outcome(id, val, "blood-state");
             }
             Ok(Ok(None)) => {}
@@ -7333,21 +6729,61 @@ impl RpcEngine {
         )
     }
 
-    fn rpc_get_inflation_governor(&self, id: Value, params: &Value) -> DispatchOutcome {
+    async fn rpc_get_inflation_governor(&self, id: Value, params: &Value) -> DispatchOutcome {
         if let Err(msg) = validate_optional_config_arg(params, 0) {
             return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
         }
         if let Err(msg) = parse_commitment_from_value(param_arr_get(params, 0)) {
             return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
         }
+
+        let db = Arc::clone(&self.db);
+        let infl_res = tokio::task::spawn_blocking(move || db.get_bank_inflation()).await;
+        let raw_bytes = match infl_res {
+            Ok(Ok(Some(bytes))) => bytes,
+            Ok(Ok(None)) => {
+                return err_outcome(
+                    id,
+                    ERR_ACCOUNT_STALE,
+                    "bank inflation parameters not yet indexed from snapshot",
+                    "blood-state",
+                );
+            }
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        };
+
+        let Ok(cfg) = decode_bank_inflation_json(&raw_bytes) else {
+            return err_outcome(
+                id,
+                ERR_ACCOUNT_STALE,
+                "bank inflation parameters not yet indexed from snapshot",
+                "blood-state",
+            );
+        };
+
         ok_outcome(
             id,
             json!({
-                "initial": 0.08,
-                "terminal": 0.015,
-                "taper": 0.15,
-                "foundation": 0.05,
-                "foundationTerm": 7.0,
+                "initial": cfg.initial,
+                "terminal": cfg.terminal,
+                "taper": cfg.taper,
+                "foundation": cfg.foundation,
+                "foundationTerm": cfg.foundation_term,
             }),
             "blood-state",
         )
@@ -7379,12 +6815,96 @@ impl RpcEngine {
         } else {
             self.schedule.active_epoch().unwrap_or(0)
         };
-        let slots_per_epoch = es.slots_per_epoch.max(1) as f64;
-        // Standard Solana mainnet inflation schedule: initial 8%, taper 15%/yr, terminal 1.5%.
-        let epochs_per_year = (365.25 * 24.0 * 3600.0) / (slots_per_epoch * 0.4);
-        let year = (epoch as f64) / epochs_per_year;
-        let total = (0.08 * (1.0 - 0.15_f64).powf(year)).max(0.015);
-        let foundation = if year < 7.0 { total * 0.05 } else { 0.0 };
+
+        let db = Arc::clone(&self.db);
+        let lookup = tokio::task::spawn_blocking(move || -> anyhow::Result<(Option<Vec<u8>>, u64)> {
+            let infl_bytes = db.get_bank_inflation()?;
+            // Match Agave `Bank::get_inflation_start_slot`: earliest activated full_inflation
+            // feature slot, falling back to pico_inflation, or 0 if unactivated.
+            let mut full_slots: Vec<u64> = Vec::new();
+            for feat_pk in [
+                FULL_INFLATION_MAINNET_CERTUSONE_ENABLE,
+                FULL_INFLATION_DEVNET_TESTNET,
+            ] {
+                if let Some(acct) = db.get_account(&feat_pk)? {
+                    if let Some(s) = parse_feature_activation_slot(&acct) {
+                        full_slots.push(s);
+                    }
+                }
+            }
+            full_slots.sort_unstable();
+            let activation_slot = if let Some(&earliest) = full_slots.first() {
+                earliest
+            } else if let Some(pico) = db.get_account(&PICO_INFLATION_FEATURE)? {
+                parse_feature_activation_slot(&pico).unwrap_or(0)
+            } else {
+                0
+            };
+            Ok((infl_bytes, activation_slot))
+        })
+        .await;
+
+        let (raw_bytes, feature_activation_slot) = match lookup {
+            Ok(Ok((Some(bytes), act_slot))) => (bytes, act_slot),
+            Ok(Ok((None, _))) => {
+                return err_outcome(
+                    id,
+                    ERR_ACCOUNT_STALE,
+                    "bank inflation parameters not yet indexed from snapshot",
+                    "blood-state",
+                );
+            }
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
+        };
+
+        let Ok(cfg) = decode_bank_inflation_json(&raw_bytes) else {
+            return err_outcome(
+                id,
+                ERR_ACCOUNT_STALE,
+                "bank inflation parameters not yet indexed from snapshot",
+                "blood-state",
+            );
+        };
+
+        let activation_slot = cfg
+            .inflation_start_slot
+            .filter(|&s| s > 0)
+            .unwrap_or(feature_activation_slot);
+        let inflation_start_slot = if activation_slot > 0 {
+            es.get_first_slot_in_epoch(es.get_epoch(activation_slot).saturating_sub(1))
+        } else {
+            0
+        };
+        let num_slots = es
+            .get_first_slot_in_epoch(epoch)
+            .saturating_sub(inflation_start_slot);
+        let year = (num_slots as f64) / cfg.slots_per_year;
+        let tapered = cfg.initial * (1.0 - cfg.taper).powf(year);
+        let total = if tapered > cfg.terminal {
+            tapered
+        } else {
+            cfg.terminal
+        };
+        let foundation = if year < cfg.foundation_term {
+            total * cfg.foundation
+        } else {
+            0.0
+        };
         let validator = total - foundation;
 
         ok_outcome(
@@ -7433,15 +6953,6 @@ impl RpcEngine {
             return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
         }
 
-        if self.upstream_url.is_some() {
-            if let Some(up_val) = self
-                .call_upstream_rpc("getInflationReward", params.clone())
-                .await
-            {
-                return ok_outcome(id, up_val, "upstream-fallback");
-            }
-        }
-
         // Never fabricate synthetic inflation reward lamports when reward history is absent.
         let nulls = vec![Value::Null; raw_addrs.len()];
         ok_outcome(id, Value::Array(nulls), "blood-state")
@@ -7455,17 +6966,11 @@ impl RpcEngine {
             Ok(c) => c,
             Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
         };
-        let exclude_list = param_arr_get(params, 0)
+        let _exclude_list = param_arr_get(params, 0)
             .and_then(Value::as_object)
             .and_then(|c| c.get("excludeNonCirculatingAccountsList"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-
-        if self.upstream_url.is_some() {
-            if let Some(up_val) = self.call_upstream_rpc("getSupply", params.clone()).await {
-                return ok_outcome(id, up_val, "upstream-fallback");
-            }
-        }
 
         let tip = self.current_slot().await.max(self.head_slot_local());
         let ctx_slot = if commitment == CommitmentLevel::Finalized {
@@ -7473,56 +6978,38 @@ impl RpcEngine {
         } else {
             tip
         };
-        let sched_stake = self.schedule.status().total_stake_lamports;
-        let db = Arc::clone(&self.db);
-        let epoch = self.schedule.epoch_schedule().get_epoch(tip);
-        let total_lamports = tokio::task::spawn_blocking(move || -> u64 {
-            if sched_stake > 0 {
-                return sched_stake;
-            }
-            if let Ok(Some(stakes)) = db.get_epoch_vote_stakes(epoch) {
-                let sum: u64 = stakes.iter().map(|(_, _, s)| *s).fold(0u64, u64::saturating_add);
-                if sum > 0 {
-                    return sum;
-                }
-            }
-            let mut sum = 0u64;
-            if let Ok((votes, _)) =
-                db.get_program_accounts_indexed(&VOTE_PROGRAM_ID, None, &[], None, 5_000)
-            {
-                for (_, acct) in votes {
-                    sum = sum.saturating_add(acct.lamports);
-                }
-            }
-            if let Ok((stakes, _)) =
-                db.get_program_accounts_indexed(&STAKE_PROGRAM_ID, None, &[], None, 5_000)
-            {
-                for (_, acct) in stakes {
-                    sum = sum.saturating_add(acct.lamports);
-                }
-            }
-            sum
-        })
-        .await
-        .unwrap_or(sched_stake);
 
-        let non_circulating_accounts: Vec<String> = Vec::new();
-        let value = if exclude_list {
-            json!({
-                "total": total_lamports,
-                "circulating": total_lamports,
-                "nonCirculating": 0u64,
-                "nonCirculatingAccounts": non_circulating_accounts,
-            })
-        } else {
-            json!({
-                "total": total_lamports,
-                "circulating": total_lamports,
-                "nonCirculating": 0u64,
-                "nonCirculatingAccounts": non_circulating_accounts,
-            })
+        let db = Arc::clone(&self.db);
+        let supply_res = tokio::task::spawn_blocking(move || db.get_bank_supply()).await;
+        let total_lamports = match supply_res {
+            Ok(Ok(Some(lamports))) if lamports > 0 => lamports,
+            Ok(Ok(_)) => {
+                return err_outcome(
+                    id,
+                    ERR_ACCOUNT_STALE,
+                    "bank supply not yet indexed from snapshot",
+                    "blood-state",
+                );
+            }
+            Ok(Err(err)) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("state db error: {err}"),
+                    "blood-state",
+                );
+            }
+            Err(err) => {
+                return err_outcome(
+                    id,
+                    ERR_INTERNAL_ERROR,
+                    &format!("blocking task error: {err}"),
+                    "blood-state",
+                );
+            }
         };
 
+        let non_circulating_accounts: Vec<String> = Vec::new();
         ok_outcome(
             id,
             json!({
@@ -7530,7 +7017,12 @@ impl RpcEngine {
                     "apiVersion": RPC_API_VERSION,
                     "slot": ctx_slot,
                 },
-                "value": value,
+                "value": {
+                    "total": total_lamports,
+                    "circulating": total_lamports,
+                    "nonCirculating": 0u64,
+                    "nonCirculatingAccounts": non_circulating_accounts,
+                },
             }),
             "blood-state",
         )
@@ -7559,15 +7051,6 @@ impl RpcEngine {
                         "blood-state",
                     );
                 }
-            }
-        }
-
-        if self.upstream_url.is_some() {
-            if let Some(up_val) = self
-                .call_upstream_rpc("getLargestAccounts", params.clone())
-                .await
-            {
-                return ok_outcome(id, up_val, "upstream-fallback");
             }
         }
 
@@ -7745,40 +7228,19 @@ impl RpcEngine {
                         stale: false,
                         data: Vec::new(),
                     });
-                    write_through_svm_accounts(&self.db, vec![(stake_key, wt)]).await;
+                    write_through_svm_accounts(&self.db, true, vec![(stake_key, wt)]).await;
                     acct_opt = svm_acct;
                     source = "blood-svm";
                     resolved = true;
                 }
             }
-            if !resolved && self.upstream_url.is_some() {
-                if let Some(up_val) = self
-                    .call_upstream_rpc(
-                        "getAccountInfo",
-                        json!([stake_str, { "encoding": "base64" }]),
-                    )
-                    .await
-                {
-                    if let Some((up_slot, up_acct)) = parse_upstream_account_info(&up_val, head) {
-                        let wt = up_acct.clone().unwrap_or_else(|| StoredAccount {
-                            slot: up_slot.max(head),
-                            lamports: 0,
-                            owner: SYSTEM_PROGRAM_ID,
-                            executable: false,
-                            rent_epoch: 0,
-                            sure: true,
-                            stale: false,
-                            data: Vec::new(),
-                        });
-                        write_through_svm_accounts(&self.db, vec![(stake_key, wt)]).await;
-                        acct_opt = up_acct;
-                        source = "upstream-fallback";
-                        resolved = true;
-                    }
-                }
-            }
             if !resolved {
-                return err_outcome(id, ERR_ACCOUNT_STALE, ACCOUNT_STALE_ERROR_MSG, "blood-state");
+                return stale_accounts_error_outcome(
+                    id,
+                    ACCOUNT_STALE_ERROR_MSG,
+                    vec![stake_str.to_string()],
+                    "blood-state",
+                );
             }
         }
 
@@ -7871,12 +7333,42 @@ impl RpcEngine {
         let mut seen: HashSet<String> = HashSet::new();
         let mut source = "blood-state";
 
-        if let Some(nodes_val) = self.fetch_node_json("/nodes", false).await {
+        let non_empty_str_val = |v: Option<&Value>| -> Value {
+            v.and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null)
+        };
+        let obj_str_any = |obj: &Map<String, Value>, keys: &[&str]| -> Value {
+            for &k in keys {
+                let v = non_empty_str_val(obj.get(k));
+                if !v.is_null() {
+                    return v;
+                }
+            }
+            Value::Null
+        };
+
+        let nodes_opt = match self.fetch_node_json("/internal/cluster-nodes", true).await {
+            Some(v) => Some(v),
+            None => self.fetch_node_json("/nodes", false).await,
+        };
+        if let Some(nodes_val) = nodes_opt {
             source = "blood-node";
-            if let Some(arr) = nodes_val.get("nodes").and_then(Value::as_array) {
+            let default_shred_version =
+                json_u64_any(&nodes_val, &["shredVersion", "shred_version"]);
+            let arr_opt = nodes_val
+                .as_array()
+                .or_else(|| nodes_val.get("nodes").and_then(Value::as_array));
+            if let Some(arr) = arr_opt {
                 for entry in arr {
                     if let Some(tuple) = entry.as_array() {
-                        // Blood Node `/nodes` tuple: [id, name_b58, client_id, version_str, rtt, has_tvu]
+                        // Blood Node `/nodes` tuple formats:
+                        // - Legacy 6-item:  [id, name_b58, client_id, version_str, rtt, has_tvu]
+                        // - Legacy 7-item:  [..., rpc]
+                        // - Full 11+ item:  [id, name_b58, client_id, version_str, rtt, has_tvu,
+                        //                    gossip, tpu, rpc, featureSet, shredVersion, tpuQuic?, pubsub?]
                         let Some(pk) = tuple
                             .get(1)
                             .and_then(Value::as_str)
@@ -7887,41 +7379,86 @@ impl RpcEngine {
                         if !seen.insert(pk.to_string()) {
                             continue;
                         }
-                        let version = tuple
-                            .get(3)
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| Value::String(s.to_string()))
-                            .unwrap_or(Value::Null);
+                        let version = non_empty_str_val(tuple.get(3));
+                        let (gossip, tpu, rpc, feature_set, shred_version, tpu_quic, pubsub) =
+                            if tuple.len() >= 9 {
+                                let gossip = non_empty_str_val(tuple.get(6));
+                                let tpu = non_empty_str_val(tuple.get(7));
+                                let rpc = non_empty_str_val(tuple.get(8));
+                                let feature_set = tuple
+                                    .get(9)
+                                    .and_then(Value::as_u64)
+                                    .map(|n| json!(n))
+                                    .unwrap_or(Value::Null);
+                                let shred_version = tuple
+                                    .get(10)
+                                    .and_then(Value::as_u64)
+                                    .or(default_shred_version)
+                                    .map(|n| json!(n))
+                                    .unwrap_or(Value::Null);
+                                let tpu_quic = non_empty_str_val(tuple.get(11));
+                                let pubsub = non_empty_str_val(tuple.get(12));
+                                (gossip, tpu, rpc, feature_set, shred_version, tpu_quic, pubsub)
+                            } else if tuple.len() == 7 {
+                                (
+                                    Value::Null,
+                                    Value::Null,
+                                    non_empty_str_val(tuple.get(6)),
+                                    Value::Null,
+                                    default_shred_version.map(|n| json!(n)).unwrap_or(Value::Null),
+                                    Value::Null,
+                                    Value::Null,
+                                )
+                            } else {
+                                (
+                                    non_empty_str_val(tuple.get(6)),
+                                    non_empty_str_val(tuple.get(7)),
+                                    Value::Null,
+                                    Value::Null,
+                                    default_shred_version.map(|n| json!(n)).unwrap_or(Value::Null),
+                                    Value::Null,
+                                    Value::Null,
+                                )
+                            };
                         out.push(json!({
                             "pubkey": pk,
-                            "gossip": Value::Null,
-                            "tpu": Value::Null,
-                            "tpuQuic": Value::Null,
-                            "rpc": Value::Null,
-                            "pubsub": Value::Null,
+                            "gossip": gossip,
+                            "tpu": tpu,
+                            "tpuQuic": tpu_quic,
+                            "rpc": rpc,
+                            "pubsub": pubsub,
                             "version": version,
-                            "featureSet": Value::Null,
-                            "shredVersion": Value::Null,
+                            "featureSet": feature_set,
+                            "shredVersion": shred_version,
                         }));
                     } else if let Some(obj) = entry.as_object() {
                         if let Some(pk) = obj
                             .get("pubkey")
                             .or_else(|| obj.get("name"))
+                            .or_else(|| obj.get("identity"))
                             .and_then(Value::as_str)
                             .filter(|s| decode_pubkey(s).is_some())
                         {
                             if seen.insert(pk.to_string()) {
+                                let feature_set =
+                                    json_u64_any(entry, &["featureSet", "feature_set"])
+                                        .map(|n| json!(n))
+                                        .unwrap_or(Value::Null);
+                                let shred_version =
+                                    json_u64_any(entry, &["shredVersion", "shred_version"])
+                                        .or(default_shred_version)
+                                        .map(|n| json!(n))
+                                        .unwrap_or(Value::Null);
                                 out.push(json!({
                                     "pubkey": pk,
-                                    "gossip": obj.get("gossip").cloned().unwrap_or(Value::Null),
-                                    "tpu": obj.get("tpu").cloned().unwrap_or(Value::Null),
-                                    "tpuQuic": obj.get("tpuQuic").cloned().unwrap_or(Value::Null),
-                                    "rpc": obj.get("rpc").cloned().unwrap_or(Value::Null),
-                                    "pubsub": obj.get("pubsub").cloned().unwrap_or(Value::Null),
-                                    "version": obj.get("version").cloned().unwrap_or(Value::Null),
-                                    "featureSet": obj.get("featureSet").cloned().unwrap_or(Value::Null),
-                                    "shredVersion": obj.get("shredVersion").cloned().unwrap_or(Value::Null),
+                                    "gossip": obj_str_any(obj, &["gossip", "gossipAddr", "gossip_addr"]),
+                                    "tpu": obj_str_any(obj, &["tpu", "tpuAddr", "tpu_addr"]),
+                                    "tpuQuic": obj_str_any(obj, &["tpuQuic", "tpu_quic"]),
+                                    "rpc": obj_str_any(obj, &["rpc", "rpcAddr", "rpc_addr"]),
+                                    "pubsub": obj_str_any(obj, &["pubsub", "pubsubAddr", "pubsub_addr"]),
+                                    "version": obj_str_any(obj, &["version"]),
+                                    "featureSet": feature_set,
+                                    "shredVersion": shred_version,
                                 }));
                             }
                         }
@@ -7938,16 +7475,40 @@ impl RpcEngine {
             {
                 if seen.insert(me.to_string()) {
                     source = "blood-node";
+                    let live_obj = live.as_object();
+                    let gossip = live_obj
+                        .map(|o| obj_str_any(o, &["gossip", "gossipAddr", "gossip_addr"]))
+                        .unwrap_or(Value::Null);
+                    let tpu = live_obj
+                        .map(|o| obj_str_any(o, &["tpu", "tpuAddr", "tpu_addr"]))
+                        .unwrap_or(Value::Null);
+                    let tpu_quic = live_obj
+                        .map(|o| obj_str_any(o, &["tpuQuic", "tpu_quic"]))
+                        .unwrap_or(Value::Null);
+                    let rpc = live_obj
+                        .map(|o| obj_str_any(o, &["rpc", "rpcAddr", "rpc_addr"]))
+                        .filter(|v| !v.is_null())
+                        .unwrap_or_else(|| json!(RPC_PUBLIC_ENDPOINT));
+                    let pubsub = live_obj
+                        .map(|o| obj_str_any(o, &["pubsub", "pubsubAddr", "pubsub_addr"]))
+                        .filter(|v| !v.is_null())
+                        .unwrap_or_else(|| json!(WS_PUBLIC_ENDPOINT));
+                    let feature_set = json_u64_any(&live, &["featureSet", "feature_set"])
+                        .map(|n| json!(n))
+                        .unwrap_or(Value::Null);
+                    let shred_version = json_u64_any(&live, &["shredVersion", "shred_version"])
+                        .map(|n| json!(n))
+                        .unwrap_or(Value::Null);
                     out.push(json!({
                         "pubkey": me,
-                        "gossip": Value::Null,
-                        "tpu": Value::Null,
-                        "tpuQuic": Value::Null,
-                        "rpc": RPC_PUBLIC_ENDPOINT,
-                        "pubsub": WS_PUBLIC_ENDPOINT,
+                        "gossip": gossip,
+                        "tpu": tpu,
+                        "tpuQuic": tpu_quic,
+                        "rpc": rpc,
+                        "pubsub": pubsub,
                         "version": BLOOD_SOLANA_CORE_VERSION,
-                        "featureSet": 0,
-                        "shredVersion": Value::Null,
+                        "featureSet": feature_set,
+                        "shredVersion": shred_version,
                     }));
                 }
             }
@@ -8706,39 +8267,406 @@ impl RpcEngine {
         let Some(mint) = decode_pubkey(mint_str) else {
             return err_outcome(id, ERR_INVALID_PARAMS, "invalid Base58 mint pubkey", "blood-state");
         };
+        if let Err(msg) = validate_optional_config_arg(params, 1) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+        }
+        if let Err(msg) = parse_commitment_from_value(param_arr_get(params, 1)) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+        }
 
         let db = Arc::clone(&self.db);
+        let mint_b58_owned = mint_str.to_string();
         let ctx_slot = self.db.indexed_slot().max(self.db.snapshot_slot());
-        let db_res = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
-            let decimals = db.get_mint_decimals_hot(&mint).unwrap_or(0);
-            let rows = db.get_token_largest_accounts_indexed(&mint, 20)?;
-            let mut out = Vec::with_capacity(rows.len());
-            for (ata, amount) in rows {
-                let mut entry = token_amount_json(amount, decimals);
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("address".to_string(), json!(encode_pubkey(&ata)));
+        let db_res = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<Result<Vec<Value>, (&'static str, Vec<String>)>> {
+                let snap_ready = db.is_snapshot_ready();
+                let mut stale_accounts: Vec<String> = Vec::new();
+                let mut seen_stale: HashSet<String> = HashSet::new();
+
+                // 1. Validate mint account and fetch real decimals via `get_mint_decimals_batch`
+                //    (NEVER invent `0` decimals when mint is missing or stale!).
+                let mint_acct = db.get_account(&mint)?;
+                let mint_stale_or_missing = match &mint_acct {
+                    Some(m) => m.stale || !m.sure || m.lamports == 0,
+                    None => true,
+                };
+                if mint_stale_or_missing {
+                    if seen_stale.insert(mint_b58_owned.clone()) {
+                        stale_accounts.push(mint_b58_owned.clone());
+                    }
+                    return Ok(Err((
+                        "mint decimals unknown or mint account stale",
+                        stale_accounts,
+                    )));
                 }
-                out.push(entry);
-            }
-            Ok(out)
-        })
+                let dec_map = db.get_mint_decimals_batch(&[mint])?;
+                let Some(&decimals) = dec_map.get(&mint) else {
+                    if seen_stale.insert(mint_b58_owned.clone()) {
+                        stale_accounts.push(mint_b58_owned.clone());
+                    }
+                    return Ok(Err((
+                        "mint decimals unknown or mint account stale",
+                        stale_accounts,
+                    )));
+                };
+
+                // 2. Fetch top-20 indexed candidates and verify EVERY holder account is fresh (`sure && !stale`)!
+                let rows = db.get_token_largest_accounts_indexed(&mint, 20)?;
+                if rows.is_empty() {
+                    if !snap_ready {
+                        if seen_stale.insert(mint_b58_owned.clone()) {
+                            stale_accounts.push(mint_b58_owned);
+                        }
+                        return Ok(Err((ACCOUNT_STALE_ERROR_MSG, stale_accounts)));
+                    }
+                    return Ok(Ok(Vec::new()));
+                }
+
+                let ata_keys: Vec<[u8; 32]> = rows.iter().map(|(ata, _)| *ata).collect();
+                let accts = db.multi_get_accounts_arc(&ata_keys)?;
+
+                let mut live_holders: Vec<([u8; 32], u64)> = Vec::with_capacity(rows.len());
+                for ((ata, indexed_amount), maybe_acct) in rows.into_iter().zip(accts.into_iter()) {
+                    match maybe_acct {
+                        Some(acct) => {
+                            if acct.stale || !acct.sure {
+                                let pk_s = encode_pubkey(&ata);
+                                if seen_stale.insert(pk_s.clone()) {
+                                    stale_accounts.push(pk_s);
+                                }
+                                continue;
+                            }
+                            if acct.lamports == 0 {
+                                continue;
+                            }
+                            let amount = parse_token_account_meta(&acct.owner, &acct.data)
+                                .map(|(_, _, amt, _)| amt)
+                                .unwrap_or(indexed_amount);
+                            live_holders.push((ata, amount));
+                        }
+                        None => {
+                            if !snap_ready {
+                                let pk_s = encode_pubkey(&ata);
+                                if seen_stale.insert(pk_s.clone()) {
+                                    stale_accounts.push(pk_s);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !stale_accounts.is_empty() {
+                    return Ok(Err((ACCOUNT_STALE_ERROR_MSG, stale_accounts)));
+                }
+
+                live_holders.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let mut out = Vec::with_capacity(live_holders.len());
+                for (ata, amount) in live_holders {
+                    let mut entry = token_amount_json(amount, decimals);
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("address".to_string(), json!(encode_pubkey(&ata)));
+                    }
+                    out.push(entry);
+                }
+                Ok(Ok(out))
+            },
+        )
         .await;
 
         match db_res {
-            Ok(Ok(holders)) => ok_outcome(
+            Ok(Ok(Ok(holders))) => ok_outcome(
                 id,
                 json!({
-                    "context": { "slot": ctx_slot },
+                    "context": {
+                        "apiVersion": RPC_API_VERSION,
+                        "slot": ctx_slot,
+                    },
                     "value": holders,
                 }),
                 "blood-state",
             ),
+            Ok(Ok(Err((msg, stale_accounts)))) => {
+                stale_accounts_error_outcome(id, msg, stale_accounts, "blood-state")
+            }
             Ok(Err(err)) => err_outcome(
                 id,
                 ERR_INTERNAL_ERROR,
                 &format!("getTokenLargestAccounts error: {err}"),
                 "blood-state",
             ),
+            Err(err) => err_outcome(
+                id,
+                ERR_INTERNAL_ERROR,
+                &format!("blocking task error: {err}"),
+                "blood-state",
+            ),
+        }
+    }
+
+    async fn rpc_get_token_accounts_by_delegate(
+        &self,
+        id: Value,
+        params: &Value,
+    ) -> DispatchOutcome {
+        let Some(delegate_str) = param_arr_get(params, 0).and_then(Value::as_str) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected [delegateAddress, { mint } | { programId }, config?]",
+                "blood-state",
+            );
+        };
+        let Some(delegate_key) = decode_pubkey(delegate_str) else {
+            return err_outcome(id, ERR_INVALID_PARAMS, "Invalid delegate address", "blood-state");
+        };
+        let Some(filter_obj) = param_arr_get(params, 1).and_then(Value::as_object) else {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Expected [delegateAddress, { mint } | { programId }, config?]",
+                "blood-state",
+            );
+        };
+
+        let raw_mint = filter_obj.get("mint").filter(|v| !v.is_null());
+        let raw_program = filter_obj.get("programId").filter(|v| !v.is_null());
+        if (raw_mint.is_none() && raw_program.is_none())
+            || (raw_mint.is_some() && raw_program.is_some())
+        {
+            return err_outcome(
+                id,
+                ERR_INVALID_PARAMS,
+                "Filter must specify exactly one of mint or programId",
+                "blood-state",
+            );
+        }
+
+        let mint_filter = match raw_mint {
+            Some(v) => {
+                let Some(s) = v.as_str().and_then(decode_pubkey) else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid mint filter address",
+                        "blood-state",
+                    );
+                };
+                Some(s)
+            }
+            None => None,
+        };
+
+        let mut unsupported_program = false;
+        let programs_to_scan: Vec<[u8; 32]> = match raw_program {
+            Some(v) => {
+                let Some(pk) = v.as_str().and_then(decode_pubkey) else {
+                    return err_outcome(
+                        id,
+                        ERR_INVALID_PARAMS,
+                        "Invalid programId filter address",
+                        "blood-state",
+                    );
+                };
+                if pk == SPL_TOKEN_PROGRAM_ID || pk == TOKEN_2022_PROGRAM_ID {
+                    vec![pk]
+                } else {
+                    unsupported_program = true;
+                    Vec::new()
+                }
+            }
+            None => vec![SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID],
+        };
+
+        let (encoding, data_slice) = match parse_account_config(param_arr_get(params, 2)) {
+            Ok(cfg) => cfg,
+            Err(msg) => return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state"),
+        };
+        if let Err(msg) = parse_commitment_from_value(param_arr_get(params, 2)) {
+            return err_outcome(id, ERR_INVALID_PARAMS, msg, "blood-state");
+        }
+
+        if unsupported_program {
+            let slot = self.current_slot().await;
+            return ok_outcome(
+                id,
+                json!({
+                    "context": {
+                        "apiVersion": RPC_API_VERSION,
+                        "slot": slot,
+                    },
+                    "value": [],
+                }),
+                "blood-state",
+            );
+        }
+
+        // SPL Token / Token-2022 Account layout:
+        //   0..32   mint: Pubkey
+        //   72..76  delegate COption tag (`1u32 LE` = Some)
+        //   76..108 delegate: Pubkey
+        let mut delegate_coption = Vec::with_capacity(36);
+        delegate_coption.extend_from_slice(&1u32.to_le_bytes());
+        delegate_coption.extend_from_slice(&delegate_key);
+
+        let mut memcmp: Vec<(usize, Vec<u8>)> = Vec::with_capacity(2);
+        if let Some(mint_pk) = mint_filter {
+            memcmp.push((0, mint_pk.to_vec()));
+        }
+        memcmp.push((72, delegate_coption));
+
+        let db = Arc::clone(&self.db);
+        let delegate_str_owned = delegate_str.to_string();
+        let db_res = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<Result<(u64, Vec<Value>), (&'static str, Vec<String>)>> {
+                let head = db.indexed_slot().max(db.snapshot_slot());
+                let snap_ready = db.is_snapshot_ready();
+                let mut matched: Vec<([u8; 32], Arc<StoredAccount>)> = Vec::new();
+
+                for prog_id in programs_to_scan {
+                    let data_size = if prog_id == SPL_TOKEN_PROGRAM_ID {
+                        Some(SPL_TOKEN_ACCOUNT_SPACE)
+                    } else {
+                        None
+                    };
+                    let mut cursor: Option<[u8; 32]> = None;
+                    for _page in 0..64 {
+                        if matched.len() >= MAX_TOKENS_LIMIT {
+                            break;
+                        }
+                        let remaining = MAX_TOKENS_LIMIT - matched.len();
+                        let (rows, next_cursor) = db.get_program_accounts_indexed(
+                            &prog_id,
+                            data_size,
+                            &memcmp,
+                            cursor.as_ref(),
+                            remaining,
+                        )?;
+                        for (pk, acct) in rows {
+                            if acct.lamports > 0
+                                && parse_token_account_meta(&acct.owner, &acct.data).is_some()
+                            {
+                                matched.push((pk, acct));
+                            }
+                        }
+                        if next_cursor.is_none() || next_cursor == cursor {
+                            break;
+                        }
+                        cursor = next_cursor;
+                    }
+                }
+
+                // Refuse any stale/unsure matched delegated token accounts with `-32016` + `staleAccounts`!
+                let mut stale_accounts: Vec<String> = Vec::new();
+                let mut seen_stale: HashSet<String> = HashSet::new();
+                for (pk, acct) in &matched {
+                    if acct.stale || !acct.sure {
+                        let s = encode_pubkey(pk);
+                        if seen_stale.insert(s.clone()) {
+                            stale_accounts.push(s);
+                        }
+                    }
+                }
+                if !stale_accounts.is_empty() {
+                    return Ok(Err((ACCOUNT_STALE_ERROR_MSG, stale_accounts)));
+                }
+                if matched.is_empty() && !snap_ready {
+                    return Ok(Err((ACCOUNT_STALE_ERROR_MSG, vec![delegate_str_owned])));
+                }
+
+                let mut mint_decimals: HashMap<[u8; 32], u8> = HashMap::new();
+                if encoding == AccountEncoding::JsonParsed && !matched.is_empty() {
+                    let mut unique_mints: Vec<[u8; 32]> = Vec::new();
+                    let mut seen_mints: HashSet<[u8; 32]> = HashSet::new();
+                    for (_, acct) in &matched {
+                        if let Some((mint_pk, _, _, _)) =
+                            parse_token_account_meta(&acct.owner, &acct.data)
+                        {
+                            if seen_mints.insert(mint_pk) {
+                                unique_mints.push(mint_pk);
+                            }
+                        }
+                    }
+                    let mint_accts = db.multi_get_accounts_arc(&unique_mints)?;
+                    let mut missing_or_stale_mints: Vec<String> = Vec::new();
+                    for (mint_pk, maybe_m) in unique_mints.iter().zip(mint_accts.iter()) {
+                        match maybe_m {
+                            Some(m) if m.sure && !m.stale && m.lamports > 0 => {}
+                            _ => missing_or_stale_mints.push(encode_pubkey(mint_pk)),
+                        }
+                    }
+                    if !missing_or_stale_mints.is_empty() {
+                        return Ok(Err((
+                            "mint decimals unknown or mint account stale",
+                            missing_or_stale_mints,
+                        )));
+                    }
+                    let decs = db.get_mint_decimals_batch(&unique_mints)?;
+                    for mint_pk in &unique_mints {
+                        if !decs.contains_key(mint_pk) {
+                            missing_or_stale_mints.push(encode_pubkey(mint_pk));
+                        }
+                    }
+                    if !missing_or_stale_mints.is_empty() {
+                        return Ok(Err((
+                            "mint decimals unknown or mint account stale",
+                            missing_or_stale_mints,
+                        )));
+                    }
+                    mint_decimals = decs;
+                }
+
+                let mut max_slot = head;
+                let mut out = Vec::with_capacity(matched.len());
+                for (pk, acct) in matched {
+                    max_slot = max_slot.max(acct.slot);
+                    let encoded = match encode_account_value(
+                        &acct,
+                        encoding,
+                        data_slice,
+                        &mint_decimals,
+                    ) {
+                        Ok(v) => v,
+                        Err(msg) => return Err(anyhow::anyhow!(msg)),
+                    };
+                    out.push(json!({
+                        "pubkey": encode_pubkey(&pk),
+                        "account": encoded,
+                    }));
+                }
+
+                Ok(Ok((max_slot, out)))
+            },
+        )
+        .await;
+
+        match db_res {
+            Ok(Ok(Ok((slot, values)))) => ok_outcome(
+                id,
+                json!({
+                    "context": {
+                        "apiVersion": RPC_API_VERSION,
+                        "slot": slot,
+                    },
+                    "value": values,
+                }),
+                "blood-state",
+            ),
+            Ok(Ok(Err((msg, stale_accounts)))) => {
+                stale_accounts_error_outcome(id, msg, stale_accounts, "blood-state")
+            }
+            Ok(Err(err)) => {
+                let msg = err.to_string();
+                if msg.contains("Encoded binary (base 58)") {
+                    err_outcome(id, ERR_INVALID_PARAMS, &msg, "blood-state")
+                } else {
+                    err_outcome(
+                        id,
+                        ERR_INTERNAL_ERROR,
+                        &format!("getTokenAccountsByDelegate error: {msg}"),
+                        "blood-state",
+                    )
+                }
+            }
             Err(err) => err_outcome(
                 id,
                 ERR_INTERNAL_ERROR,
@@ -11330,15 +11258,6 @@ struct ParsedEnvelope {
     items: Vec<ParsedItem>,
 }
 
-impl ParsedEnvelope {
-    fn contains_method(&self, target: &str) -> bool {
-        self.items.iter().any(|item| match item {
-            ParsedItem::Valid(req) => req.method == target,
-            ParsedItem::Invalid(_) => false,
-        })
-    }
-}
-
 enum RpcResponsePayload {
     Json(Value),
     /// Complete pre-formatted JSON-RPC 2.0 response bytes (`{"jsonrpc":"2.0","id":...,"result":...}`).
@@ -11405,6 +11324,45 @@ fn err_outcome(id: Value, code: i64, message: &str, source: &'static str) -> Dis
         payload: RpcResponsePayload::Json(make_rpc_error(id, code, message, None)),
         source,
     }
+}
+
+fn err_outcome_with_data(
+    id: Value,
+    code: i64,
+    message: &str,
+    data: Value,
+    source: &'static str,
+) -> DispatchOutcome {
+    DispatchOutcome {
+        payload: RpcResponsePayload::Json(make_rpc_error(id, code, message, Some(data))),
+        source,
+    }
+}
+
+fn stale_accounts_error_outcome(
+    id: Value,
+    message: &str,
+    stale_accounts: Vec<String>,
+    source: &'static str,
+) -> DispatchOutcome {
+    err_outcome_with_data(
+        id,
+        ERR_ACCOUNT_STALE,
+        message,
+        json!({ "staleAccounts": stale_accounts }),
+        source,
+    )
+}
+
+/// Parses an on-chain Solana `Feature` account (`Option<Slot>`: 1-byte tag + 8-byte LE slot).
+fn parse_feature_activation_slot(acct: &StoredAccount) -> Option<u64> {
+    if acct.lamports == 0 || acct.owner != FEATURE_PROGRAM_ID || acct.data.len() < 9 {
+        return None;
+    }
+    if acct.data[0] != 1 {
+        return None;
+    }
+    Some(u64::from_le_bytes(acct.data[1..9].try_into().ok()?))
 }
 
 fn trim_ascii_start(bytes: &[u8]) -> &[u8] {
@@ -11647,17 +11605,24 @@ fn svm_response_is_stale_or_unknown(raw: &Value) -> bool {
 /// Writes fresh accounts returned by `blood-svm` through to `StateDb` (preserving slot
 /// monotonicity against newer non-stale state) and immediately warms `HotAccountCache` from
 /// RocksDB's memtable so repeat calls hit RAM without touching `blood-svm` again.
+///
+/// Strict Item 2a invariant: NEVER writes to RocksDB or clears a stale mark unless
+/// `bank_hash_verified == true` (meaning the block's bank hash matched the on-chain BlockFooter!).
 async fn write_through_svm_accounts(
     db: &Arc<StateDb>,
+    bank_hash_verified: bool,
     mut updates: Vec<([u8; 32], StoredAccount)>,
 ) {
-    if updates.is_empty() {
+    if !bank_hash_verified || updates.is_empty() {
         return;
     }
     let db_clone = Arc::clone(db);
     let _ = tokio::task::spawn_blocking(move || {
         let mut dedup: HashMap<[u8; 32], StoredAccount> = HashMap::with_capacity(updates.len());
         for (k, acct) in updates.drain(..) {
+            if !acct.sure || acct.stale {
+                continue;
+            }
             dedup
                 .entry(k)
                 .and_modify(|cur| {
@@ -11668,6 +11633,9 @@ async fn write_through_svm_accounts(
                 .or_insert(acct);
         }
         let keys: Vec<[u8; 32]> = dedup.keys().copied().collect();
+        if keys.is_empty() {
+            return;
+        }
         let existing = match db_clone.multi_get_accounts_arc(&keys) {
             Ok(v) => v,
             Err(_) => return,
@@ -11704,19 +11672,6 @@ fn parse_query_rpc_id(raw: Option<&str>) -> Value {
             }
         }
     }
-}
-
-fn v1_rate_limited_response(started: Instant, accept_zstd: bool) -> Response {
-    build_raw_json_response(
-        StatusCode::TOO_MANY_REQUESTS,
-        br#"{"error":"Rate limit exceeded. Slow down and retry."}"#.to_vec(),
-        "blood-state",
-        started,
-        "no-store",
-        None,
-        accept_zstd,
-        true,
-    )
 }
 
 fn extract_v1_from_rpc_outcome(
@@ -12303,58 +12258,11 @@ fn build_json_response(
     )
 }
 
-fn parse_ip_token(raw: &str) -> Option<IpAddr> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
-        return Some(sa.ip());
-    }
-    None
-}
-
-/// Extracts client IP directly as `std::net::IpAddr` with zero heap `String` allocation.
-/// Precedence: `CF-Connecting-IP` -> first valid IP in `X-Forwarded-For` -> `X-Real-IP` -> `127.0.0.1`.
-pub(crate) fn extract_client_ip(headers: &HeaderMap) -> IpAddr {
-    if let Some(cf) = headers.get("cf-connecting-ip").and_then(|v| v.to_str().ok()) {
-        if let Some(ip) = parse_ip_token(cf) {
-            return ip;
-        }
-    }
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        for part in xff.split(',') {
-            if let Some(ip) = parse_ip_token(part) {
-                return ip;
-            }
-        }
-    }
-    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        if let Some(ip) = parse_ip_token(xri) {
-            return ip;
-        }
-    }
-    IpAddr::V4(Ipv4Addr::LOCALHOST)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommitmentLevel {
     Processed,
     Confirmed,
     Finalized,
-}
-
-impl CommitmentLevel {
-    fn as_str(self) -> &'static str {
-        match self {
-            CommitmentLevel::Processed => "processed",
-            CommitmentLevel::Confirmed => "confirmed",
-            CommitmentLevel::Finalized => "finalized",
-        }
-    }
 }
 
 fn parse_commitment_from_value(cfg: Option<&Value>) -> Result<CommitmentLevel, &'static str> {
@@ -12375,90 +12283,6 @@ fn parse_commitment_from_value(cfg: Option<&Value>) -> Result<CommitmentLevel, &
         Some("finalized") | Some("root") | Some("max") => Ok(CommitmentLevel::Finalized),
         _ => Err("Unsupported commitment level; expected processed, confirmed, or finalized"),
     }
-}
-
-fn parse_upstream_account_entry(item: &Value, slot: u64) -> Option<Option<StoredAccount>> {
-    if item.is_null() {
-        return Some(None);
-    }
-    let obj = item.as_object()?;
-    let lamports = json_u64_any(item, &["lamports"])?;
-    let owner = obj
-        .get("owner")
-        .and_then(Value::as_str)
-        .and_then(decode_pubkey)?;
-    let executable = obj
-        .get("executable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let rent_epoch = json_u64_any(item, &["rentEpoch", "rent_epoch"]).unwrap_or(0);
-    let data = match obj.get("data") {
-        Some(Value::Array(arr)) => {
-            let encoded = arr.first().and_then(Value::as_str).unwrap_or("");
-            let enc = arr.get(1).and_then(Value::as_str).unwrap_or("base64");
-            if encoded.is_empty() {
-                Vec::new()
-            } else {
-                match enc {
-                    "base64" => base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .ok()?,
-                    "base64+zstd" => {
-                        let compressed = base64::engine::general_purpose::STANDARD
-                            .decode(encoded)
-                            .ok()?;
-                        zstd::decode_all(Cursor::new(compressed)).ok()?
-                    }
-                    "base58" => bs58::decode(encoded).into_vec().ok()?,
-                    _ => return None,
-                }
-            }
-        }
-        Some(Value::String(s)) if !s.is_empty() => bs58::decode(s).into_vec().ok()?,
-        _ => Vec::new(),
-    };
-    Some(Some(StoredAccount {
-        slot,
-        lamports,
-        owner,
-        executable,
-        rent_epoch,
-        sure: true,
-        stale: false,
-        data,
-    }))
-}
-
-fn parse_upstream_account_info(
-    val: &Value,
-    fallback_slot: u64,
-) -> Option<(u64, Option<StoredAccount>)> {
-    let obj = val.as_object()?;
-    let slot = obj
-        .get("context")
-        .and_then(|c| json_u64_any(c, &["slot"]))
-        .unwrap_or(fallback_slot);
-    let entry = obj.get("value")?;
-    let acct = parse_upstream_account_entry(entry, slot)?;
-    Some((slot, acct))
-}
-
-fn parse_upstream_tx_err(tx_val: &Value) -> Option<Option<String>> {
-    let meta = tx_val.get("meta")?.as_object()?;
-    match meta.get("err") {
-        None | Some(Value::Null) => Some(None),
-        Some(err_v) => Some(Some(err_v.to_string())),
-    }
-}
-
-fn parse_upstream_sig_status(item: &Value) -> Option<(u64, Option<String>)> {
-    let obj = item.as_object()?;
-    let slot = json_u64_any(item, &["slot"])?;
-    let err_opt = match obj.get("err") {
-        None | Some(Value::Null) => None,
-        Some(err_v) => Some(err_v.to_string()),
-    };
-    Some((slot, err_opt))
 }
 
 // ---------------------------------------------------------------------------
@@ -12855,15 +12679,49 @@ fn parse_live_block_height(raw: &Value) -> Option<u64> {
         .or_else(|| parse_live_slot(raw))
 }
 
+#[inline]
+fn svm_bank_hash_verified(raw: &Value) -> bool {
+    let Some(obj) = raw.as_object() else {
+        return false;
+    };
+    obj.get("bankHashVerified")
+        .or_else(|| obj.get("bank_hash_verified"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+#[inline]
+fn svm_item_bank_hash_verified(item: &Value, batch_verified: bool) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    match obj
+        .get("bankHashVerified")
+        .or_else(|| obj.get("bank_hash_verified"))
+        .and_then(Value::as_bool)
+    {
+        Some(v) => v,
+        None => batch_verified,
+    }
+}
+
 fn parse_svm_account_response(
     raw: &Value,
     fallback_slot: u64,
+) -> Option<(u64, Option<StoredAccount>)> {
+    parse_svm_account_response_with_batch(raw, fallback_slot, false)
+}
+
+fn parse_svm_account_response_with_batch(
+    raw: &Value,
+    fallback_slot: u64,
+    batch_bank_hash_verified: bool,
 ) -> Option<(u64, Option<StoredAccount>)> {
     let obj = raw.as_object()?;
     let known = obj.get("known").and_then(Value::as_bool)?;
     let sure = obj.get("sure").and_then(Value::as_bool)?;
     let stale = obj.get("stale").and_then(Value::as_bool).unwrap_or(false);
-    if !known || !sure || stale {
+    if !known || !sure || stale || !svm_item_bank_hash_verified(raw, batch_bank_hash_verified) {
         return None;
     }
     if obj.get("truncated").and_then(Value::as_bool) == Some(true) {
@@ -15802,13 +15660,8 @@ mod tests {
     #[tokio::test]
     async fn error_codes_batch_limits_and_rate_limiting() {
         let (engine, _db, _dir) = build_engine(String::new(), "");
-        let engine = engine.with_rate_limits(20, 2);
 
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("x-forwarded-for"),
-            HeaderValue::from_static("203.0.113.10, 10.0.0.1"),
-        );
+        let headers = HeaderMap::new();
 
         // Parse error (-32700)
         let (st_parse, _, body_parse) =
@@ -15856,44 +15709,6 @@ mod tests {
             read_response_json(engine.handle_post(&headers, Bytes::from(bad_calls)).await).await;
         assert_eq!(body_bad[0]["error"]["code"], ERR_METHOD_NOT_FOUND);
         assert_eq!(body_bad[1]["error"]["code"], ERR_INVALID_PARAMS);
-
-        // Write rate limit (configured to 2/min): 3rd sendTransaction returns HTTP 429 & -32005
-        let send_req = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0",
-            "id": 10,
-            "method": "sendTransaction",
-            "params": ["invalid"]
-        }))
-        .unwrap();
-        let (s1, _, _) =
-            read_response_json(engine.handle_post(&headers, Bytes::from(send_req.clone())).await)
-                .await;
-        let (s2, _, _) =
-            read_response_json(engine.handle_post(&headers, Bytes::from(send_req.clone())).await)
-                .await;
-        let (s3, _, b3) =
-            read_response_json(engine.handle_post(&headers, Bytes::from(send_req)).await).await;
-        assert_eq!(s1, StatusCode::OK);
-        assert_eq!(s2, StatusCode::OK);
-        assert_eq!(s3, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(b3["error"]["code"], ERR_RATE_LIMITED);
-
-        // General rate limit on a fresh IP
-        let mut h2 = HeaderMap::new();
-        h2.insert(
-            HeaderName::from_static("x-real-ip"),
-            HeaderValue::from_static("198.51.100.42"),
-        );
-        let health_req = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"getHealth"}"#);
-        for _ in 0..20 {
-            let (st, _, _) =
-                read_response_json(engine.handle_post(&h2, health_req.clone()).await).await;
-            assert_eq!(st, StatusCode::OK);
-        }
-        let (st_lim, _, b_lim) =
-            read_response_json(engine.handle_post(&h2, health_req).await).await;
-        assert_eq!(st_lim, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(b_lim["error"]["code"], ERR_RATE_LIMITED);
     }
 
     fn build_tx_with_keys(versioned_v0: bool, sig_byte: u8, keys: &[[u8; 32]]) -> (Vec<u8>, String) {
@@ -16602,6 +16417,7 @@ mod tests {
                                 "known": true,
                                 "sure": true,
                                 "stale": false,
+                                "bankHashVerified": true,
                                 "lamports": 7_777_000_000u64
                             }))
                         }
@@ -16629,6 +16445,7 @@ mod tests {
                                 "known": true,
                                 "sure": true,
                                 "stale": false,
+                                "bankHashVerified": true,
                                 "account": {
                                     "lamports": 7_777_000_000u64,
                                     "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
@@ -16658,6 +16475,7 @@ mod tests {
                                         "known": true,
                                         "sure": true,
                                         "stale": false,
+                                        "bankHashVerified": true,
                                         "account": {
                                             "lamports": 3_333_000_000u64,
                                             "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
@@ -17453,7 +17271,7 @@ mod tests {
         };
         use crate::zk::CANONICAL_V2_STATE_TREE_1;
 
-        assert_eq!(SUPPORTED_METHODS.len(), 73);
+        assert_eq!(SUPPORTED_METHODS.len(), 74);
 
         let dir = tempdir().unwrap();
         let db = Arc::new(StateDb::open(dir.path(), 32).unwrap());
@@ -17586,18 +17404,22 @@ mod tests {
         assert_eq!(hdrs.get("x-blood-proof-tier").unwrap(), PROOF_TIER_ATTESTATION);
         assert_eq!(body["result"]["value"], 7_500_000_000u64);
         assert_eq!(body["result"]["bloodProof"]["tier"], PROOF_TIER_ATTESTATION);
+        assert_eq!(body["result"]["bloodProof"]["proofVersion"], 2);
         assert_eq!(
-            body["result"]["bloodProof"]["l1BoundaryNote"],
+            body["result"]["bloodProof"]["unverified"]["l1BoundaryNote"],
             L1_BOUNDARY_NOTE
         );
         assert_eq!(body["result"]["bloodProof"]["lastWriteSig"], sig_b58);
-        assert_eq!(body["result"]["bloodProof"]["receipt"]["verified"], true);
+        assert_eq!(
+            body["result"]["bloodProof"]["unverified"]["verifiedByNode"],
+            true
+        );
         assert_eq!(
             body["result"]["bloodProof"]["l1BlockAnchor"]["tier"],
             PROOF_TIER_L1
         );
         assert_eq!(
-            body["result"]["bloodProof"]["l1BlockAnchor"]["fecSealVerified"],
+            body["result"]["bloodProof"]["l1BlockAnchor"]["unverified"]["fecSealVerified"],
             true
         );
 
@@ -17616,7 +17438,7 @@ mod tests {
         assert_eq!(hdrs_blk.get("x-blood-proof-tier").unwrap(), PROOF_TIER_L1);
         assert_eq!(body_blk["result"]["bloodProof"]["tier"], PROOF_TIER_L1);
         assert_eq!(
-            body_blk["result"]["bloodProof"]["blockIdBranchVerified"],
+            body_blk["result"]["bloodProof"]["unverified"]["blockIdBranchVerified"],
             true
         );
 
@@ -17652,7 +17474,10 @@ mod tests {
         assert_eq!(body_p[0]["result"]["tier"], PROOF_TIER_L1);
         assert_eq!(body_p[0]["result"]["txSignature"], sig_b58);
         assert_eq!(body_p[1]["result"]["tier"], PROOF_TIER_ATTESTATION);
-        assert_eq!(body_p[1]["result"]["l1BoundaryNote"], L1_BOUNDARY_NOTE);
+        assert_eq!(
+            body_p[1]["result"]["unverified"]["l1BoundaryNote"],
+            L1_BOUNDARY_NOTE
+        );
 
         // 5. `getCompressedAccount`, `getCompressedAccountProof`, and `blood_verifyGroth16`
         let c_hash = sha256(b"rpc-zk-leaf-1");
@@ -17745,7 +17570,8 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Without upstream RPC: NEVER emit `err: null` / `Ok: null` / `confirmed`!
+        // 1. Local-only fail-closed behavior: NEVER emit `err: null` / `Ok: null` / `null` status
+        //    for a known unexecuted tx (`exec_verified == false`)!
         let req = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 1, "method": "getTransaction", "params": [sig_b58] },
             { "jsonrpc": "2.0", "id": 2, "method": "getSignatureStatuses", "params": [[sig_b58]] },
@@ -17760,10 +17586,14 @@ mod tests {
             "getTransaction must return meta: null for unverified tx, got {}",
             res[0]
         );
-        assert!(
-            res[1]["result"]["value"][0].is_null(),
-            "getSignatureStatuses must return null for unverified tx, got {}",
+        assert_eq!(
+            res[1]["error"]["code"], ERR_ACCOUNT_STALE,
+            "getSignatureStatuses must return -32016 (never null!) for known unverified tx, got {}",
             res[1]
+        );
+        assert_eq!(
+            res[1]["error"]["data"]["unverifiedSignatures"][0]["signature"],
+            sig_b58
         );
         assert!(
             res[2]["result"]["transactions"][0]["meta"].is_null(),
@@ -17776,75 +17606,14 @@ mod tests {
             res[3]
         );
 
-        // 2. With mock upstream RPC reporting actual failure `InstructionError`:
-        //    fetches upstream, caches via `db.update_tx_verified_status`, and returns real failure!
-        let sig_for_mock = sig_b58.clone();
-        let mock_upstream = Router::new().route(
-            "/",
-            post(move |Json(payload): Json<Value>| {
-                let sig_expected = sig_for_mock.clone();
-                async move {
-                    let method = payload["method"].as_str().unwrap_or("");
-                    let id = payload["id"].clone();
-                    if method == "getTransaction" {
-                        return Json(json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "slot": 450_000_010u64,
-                                "blockTime": 1_765_000_010i64,
-                                "meta": {
-                                    "err": { "InstructionError": [0, { "Custom": 6001 }] },
-                                    "fee": 5_000,
-                                    "logMessages": ["Program log: slippage exceeded"]
-                                },
-                                "transaction": {
-                                    "signatures": [sig_expected],
-                                    "message": { "accountKeys": [] }
-                                }
-                            }
-                        }));
-                    }
-                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = listener.local_addr().unwrap();
-        let up_srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, mock_upstream).await;
-        });
-
-        let jito = Arc::new(JitoRelay::new(JitoConfig::default()).unwrap());
-        let schedule = Arc::new(ScheduleManager::new());
-        let engine_up = RpcEngine::new(
-            Arc::clone(&db),
-            jito,
-            schedule,
-            String::new(),
-            String::new(),
+        // 2. Once local SVM execution records verified status via `db.update_tx_verified_status`,
+        //    `StateDb` serves the real failure locally with zero external RPC!
+        db.update_tx_verified_status(
+            &sig_bytes,
+            Some(json!({ "InstructionError": [0, { "Custom": 6001 }] }).to_string()),
         )
-        .with_upstream_url(format!("http://{up_addr}"));
+        .unwrap();
 
-        let req_tx = Bytes::from(
-            serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": 9,
-                "method": "getTransaction",
-                "params": [sig_b58]
-            }))
-            .unwrap(),
-        );
-        let (_, hdr_up, body_up) =
-            read_response_json(engine_up.handle_post(&headers, req_tx).await).await;
-        assert_eq!(hdr_up.get("x-blood-source").unwrap(), "upstream-fallback");
-        assert_eq!(
-            body_up["result"]["meta"]["err"]["InstructionError"][1]["Custom"],
-            6001
-        );
-
-        // Now StateDb MUST have cached `exec_verified = true` with the real error so the
-        // local-only `engine` (no upstream!) serves the verified failure locally!
         let cached_tx = db.get_tx(&sig_bytes).unwrap().unwrap();
         assert!(cached_tx.exec_verified);
         assert!(cached_tx.err.is_some());
@@ -17865,8 +17634,6 @@ mod tests {
             body_loc["result"]["value"][0]["err"]["InstructionError"][1]["Custom"],
             6001
         );
-
-        up_srv.abort();
     }
 
     #[tokio::test]
@@ -17925,7 +17692,7 @@ mod tests {
         let new_b58 = encode_pubkey(&post_snapshot_new);
         let owner_b58 = encode_pubkey(&tok_owner);
 
-        // 1. Without upstream: NEVER return old lamports or wrong `0` SOL; return `-32016`.
+        // 1. NEVER return old lamports or wrong `0` SOL; return `-32016` with `error.data.staleAccounts`.
         let batch = serde_json::to_vec(&json!([
             { "jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [existing_b58] },
             { "jsonrpc": "2.0", "id": 2, "method": "getBalance", "params": [new_b58] },
@@ -17942,48 +17709,32 @@ mod tests {
                 "call {idx} must return -32016 on stale/unsure account, got {}",
                 res[idx]
             );
+            assert!(
+                !res[idx]["error"]["data"]["staleAccounts"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                "call {idx} must populate error.data.staleAccounts, got {}",
+                res[idx]
+            );
         }
 
-        // 2. With mock upstream RPC: resolves fresh 2_500_000_000 lamports, writes through cleanly
-        //    (`stale = false, sure = true`), and subsequent local query succeeds from `blood-state`!
-        let mock_up = Router::new().route(
-            "/",
-            post(|Json(payload): Json<Value>| async move {
-                let id = payload["id"].clone();
-                let method = payload["method"].as_str().unwrap_or("");
-                if method == "getAccountInfo" {
-                    return Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "context": { "slot": 460_000_009u64 },
-                            "value": {
-                                "lamports": 2_500_000_000u64,
-                                "owner": "11111111111111111111111111111111",
-                                "executable": false,
-                                "rentEpoch": 0,
-                                "data": ["", "base64"]
-                            }
-                        }
-                    }));
-                }
-                Json(json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }))
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let up_addr = listener.local_addr().unwrap();
-        let up_srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, mock_up).await;
-        });
-
-        let engine_up = RpcEngine::new(
-            Arc::clone(&db),
-            Arc::new(JitoRelay::new(JitoConfig::default()).unwrap()),
-            Arc::new(ScheduleManager::new()),
-            String::new(),
-            String::new(),
+        // 2. Once local verified state updates RocksDB cleanly (`stale = false, sure = true`),
+        //    subsequent local query succeeds directly from `blood-state`!
+        db.put_account(
+            &post_snapshot_new,
+            &StoredAccount {
+                slot: 460_000_009,
+                lamports: 2_500_000_000,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: Vec::new(),
+            },
         )
-        .with_upstream_url(format!("http://{up_addr}"));
+        .unwrap();
 
         let req_new = Bytes::from(
             serde_json::to_vec(&json!({
@@ -17994,18 +17745,10 @@ mod tests {
             }))
             .unwrap(),
         );
-        let (_, hdr_up, body_up) =
-            read_response_json(engine_up.handle_post(&headers, req_new.clone()).await).await;
-        assert_eq!(hdr_up.get("x-blood-source").unwrap(), "upstream-fallback");
-        assert_eq!(body_up["result"]["value"], 2_500_000_000u64);
-
-        // Repeat against local-only `engine` -> hits written-through `blood-state` directly!
         let (_, hdr_loc, body_loc) =
             read_response_json(engine.handle_post(&headers, req_new).await).await;
         assert_eq!(hdr_loc.get("x-blood-source").unwrap(), "blood-state");
         assert_eq!(body_loc["result"]["value"], 2_500_000_000u64);
-
-        up_srv.abort();
     }
 
     #[tokio::test]
@@ -18290,6 +18033,20 @@ mod tests {
             .unwrap();
         }
         db.set_snapshot_ready(first_slot + 4).unwrap();
+        db.put_bank_supply(640_100_000_000_000_000).unwrap();
+        let infl_bytes = crate::manifest::encode_bank_inflation_json(
+            &crate::manifest::BankInflationConfig {
+                initial: 0.08,
+                terminal: 0.015,
+                taper: 0.15,
+                foundation: 0.0,
+                foundation_term: 0.0,
+                slots_per_year: 78_892_314.9839999973773956,
+                inflation_start_slot: None,
+            },
+        )
+        .unwrap();
+        db.put_bank_inflation(&infl_bytes).unwrap();
 
         // Mock node exposing `/live` ("me") and `/nodes` for `getIdentity` & `getClusterNodes`.
         let node_me = encode_pubkey(&val_a);
@@ -18397,5 +18154,1007 @@ mod tests {
         assert_eq!(res[19]["result"]["full"], first_slot + 4);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn audit2_item2a_svm_unverified_bank_hash_never_trusted_or_written_through() {
+        let acct_pk = [0xA1u8; 32];
+        let acct_b58 = encode_pubkey(&acct_pk);
+        let tok_owner = [0xA2u8; 32];
+        let tok_owner_b58 = encode_pubkey(&tok_owner);
+
+        // 1. Direct unit check on `parse_svm_account_response`:
+        //    Missing `bankHashVerified` or `bankHashVerified: false` MUST be rejected (`None`).
+        let unverified_missing = json!({
+            "slot": 480_000_010u64,
+            "known": true,
+            "sure": true,
+            "stale": false,
+            "account": {
+                "lamports": 9_000_000_000u64,
+                "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
+                "executable": false,
+                "dataBase64": ""
+            }
+        });
+        assert!(
+            parse_svm_account_response(&unverified_missing, 480_000_010).is_none(),
+            "parse_svm_account_response must reject responses missing bankHashVerified"
+        );
+
+        let mut unverified_false = unverified_missing.clone();
+        unverified_false["bankHashVerified"] = json!(false);
+        assert!(
+            parse_svm_account_response(&unverified_false, 480_000_010).is_none(),
+            "parse_svm_account_response must reject bankHashVerified == false"
+        );
+
+        let mut verified_true = unverified_missing.clone();
+        verified_true["bankHashVerified"] = json!(true);
+        let (slot, parsed_acct) = parse_svm_account_response(&verified_true, 480_000_010)
+            .expect("parse_svm_account_response must accept bankHashVerified == true");
+        assert_eq!(slot, 480_000_010);
+        assert_eq!(parsed_acct.unwrap().lamports, 9_000_000_000u64);
+
+        // 2. Direct unit check on `write_through_svm_accounts`:
+        //    `bank_hash_verified == false` MUST NEVER write into RocksDB or clear a stale mark!
+        let verified_flag = Arc::new(AtomicBool::new(false));
+        let vf_bal = Arc::clone(&verified_flag);
+        let vf_acc = Arc::clone(&verified_flag);
+        let vf_batch = Arc::clone(&verified_flag);
+        let vf_tok = Arc::clone(&verified_flag);
+
+        let router = Router::new()
+            .route(
+                "/market/rpc/balance/:pk",
+                get(move || {
+                    let v = vf_bal.load(Ordering::SeqCst);
+                    async move {
+                        Json(json!({
+                            "slot": 480_000_010u64,
+                            "changedSlot": 480_000_010u64,
+                            "known": true,
+                            "sure": true,
+                            "stale": false,
+                            "bankHashVerified": v,
+                            "lamports": 9_999_000_000u64
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/account/:pk",
+                get(move || {
+                    let v = vf_acc.load(Ordering::SeqCst);
+                    async move {
+                        Json(json!({
+                            "slot": 480_000_010u64,
+                            "known": true,
+                            "sure": true,
+                            "stale": false,
+                            "bankHashVerified": v,
+                            "account": {
+                                "lamports": 9_999_000_000u64,
+                                "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
+                                "executable": false,
+                                "space": 0,
+                                "dataBase64": ""
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/accounts",
+                post(move |_body: Bytes| {
+                    let v = vf_batch.load(Ordering::SeqCst);
+                    async move {
+                        Json(json!({
+                            "slot": 480_000_010u64,
+                            "bankHashVerified": v,
+                            "accounts": [{
+                                "slot": 480_000_010u64,
+                                "known": true,
+                                "sure": true,
+                                "stale": false,
+                                "bankHashVerified": v,
+                                "account": {
+                                    "lamports": 9_999_000_000u64,
+                                    "owner": encode_pubkey(&SYSTEM_PROGRAM_ID),
+                                    "executable": false,
+                                    "space": 0,
+                                    "dataBase64": ""
+                                }
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/market/rpc/tokens/:owner",
+                get(move || {
+                    let v = vf_tok.load(Ordering::SeqCst);
+                    async move {
+                        Json(json!({
+                            "slot": 480_000_010u64,
+                            "known": true,
+                            "stale": false,
+                            "bankHashVerified": v,
+                            "tokens": []
+                        }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let (engine, db, _dir) = build_engine(format!("http://{addr}"), "");
+        db.put_account(
+            &acct_pk,
+            &StoredAccount {
+                slot: 480_000_000,
+                lamports: 1_000_000_000,
+                owner: SYSTEM_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: false,
+                stale: true,
+                data: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        write_through_svm_accounts(
+            &db,
+            false,
+            vec![(
+                acct_pk,
+                StoredAccount {
+                    slot: 480_000_010,
+                    lamports: 9_999_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            )],
+        )
+        .await;
+        let still_stale = db.get_account(&acct_pk).unwrap().unwrap();
+        assert!(still_stale.stale, "unverified write-through must never clear stale");
+        assert!(!still_stale.sure, "unverified write-through must never mark sure=true");
+        assert_eq!(still_stale.lamports, 1_000_000_000);
+
+        // With SVM reporting `bankHashVerified: false`, ALL RPC reads MUST fail with `-32016`
+        // + `error.data.staleAccounts` and leave RocksDB untouched!
+        let headers = HeaderMap::new();
+        let batch_unver = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [acct_b58] },
+            { "jsonrpc": "2.0", "id": 2, "method": "getAccountInfo", "params": [acct_b58] },
+            { "jsonrpc": "2.0", "id": 3, "method": "getMultipleAccounts", "params": [[acct_b58]] },
+            { "jsonrpc": "2.0", "id": 4, "method": "getTokenAccountsByOwner", "params": [tok_owner_b58, { "programId": SPL_TOKEN_PROGRAM_STR }] }
+        ]))
+        .unwrap();
+        let (_, _, res_u) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(batch_unver)).await).await;
+        for idx in 0..4 {
+            assert_eq!(res_u[idx]["error"]["code"], ERR_ACCOUNT_STALE);
+            assert!(
+                !res_u[idx]["error"]["data"]["staleAccounts"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                "call {idx} must include error.data.staleAccounts: {}",
+                res_u[idx]
+            );
+        }
+        let after_unver = db.get_account(&acct_pk).unwrap().unwrap();
+        assert!(after_unver.stale && !after_unver.sure);
+
+        // Flip mock SVM to `bankHashVerified: true`: now getBalance succeeds and writes through!
+        verified_flag.store(true, Ordering::SeqCst);
+        let req_ok = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "getBalance",
+                "params": [acct_b58]
+            }))
+            .unwrap(),
+        );
+        let (_, _, res_ok) = read_response_json(engine.handle_post(&headers, req_ok).await).await;
+        assert_eq!(res_ok["result"]["value"], 9_999_000_000u64);
+        let after_ver = db.get_account(&acct_pk).unwrap().unwrap();
+        assert!(after_ver.sure && !after_ver.stale);
+        assert_eq!(after_ver.lamports, 9_999_000_000u64);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn audit2_item2b_get_signatures_for_address_honest_unverified_handling() {
+        let (engine, db, _dir) = build_engine(String::new(), "");
+        let headers = HeaderMap::new();
+
+        let signer = [0xB1u8; 32];
+        let signer_b58 = encode_pubkey(&signer);
+        let (raw_ver, sig_ver_b58) = build_minimal_signed_tx(0xB1);
+        let (raw_unver, sig_unver_b58) = build_minimal_signed_tx(0xB2);
+        let sig_ver = decode_signature(&sig_ver_b58).unwrap();
+        let sig_unver = decode_signature(&sig_unver_b58).unwrap();
+
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 481_000_010,
+                blockhash: encode_pubkey(&[0xB9u8; 32]),
+                parent_slot: 481_000_009,
+                block_time: 1_776_000_010,
+                tx_count: 2,
+                signatures: vec![sig_ver_b58.clone(), sig_unver_b58.clone()],
+            },
+            &[
+                StoredTx {
+                    signature: sig_ver,
+                    slot: 481_000_010,
+                    tx_index: 0,
+                    block_time: 1_776_000_010,
+                    fee: 5_000,
+                    err: None,
+                    exec_verified: true,
+                    signers: vec![signer],
+                    writable: vec![signer],
+                    programs: vec![SYSTEM_PROGRAM_ID],
+                    raw: raw_ver,
+                },
+                StoredTx {
+                    signature: sig_unver,
+                    slot: 481_000_010,
+                    tx_index: 1,
+                    block_time: 1_776_000_010,
+                    fee: 5_000,
+                    err: None,
+                    exec_verified: false,
+                    signers: vec![signer],
+                    writable: vec![signer],
+                    programs: vec![SYSTEM_PROGRAM_ID],
+                    raw: raw_unver,
+                },
+            ],
+        )
+        .unwrap();
+
+        // 1. Default (`includeUnverified` absent or `false`): MUST return `-32016` with `unverifiedSignatures`!
+        let req_def = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress", "params": [signer_b58] },
+            { "jsonrpc": "2.0", "id": 2, "method": "getSignaturesForAddress", "params": [signer_b58, { "includeUnverified": false }] }
+        ]))
+        .unwrap();
+        let (_, _, res_def) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(req_def)).await).await;
+        for idx in 0..2 {
+            assert_eq!(res_def[idx]["error"]["code"], ERR_ACCOUNT_STALE);
+            assert!(res_def[idx]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unverified"));
+            let unv = res_def[idx]["error"]["data"]["unverifiedSignatures"]
+                .as_array()
+                .expect("error.data.unverifiedSignatures array");
+            assert_eq!(unv.len(), 1);
+            assert_eq!(unv[0]["signature"], sig_unver_b58);
+            assert_eq!(unv[0]["slot"], 481_000_010u64);
+        }
+
+        // 2. With `includeUnverified: true`: unverified row has `execVerified: false` and OMITS `err` completely!
+        let req_inc = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "getSignaturesForAddress",
+                "params": [signer_b58, { "includeUnverified": true }]
+            }))
+            .unwrap(),
+        );
+        let (_, _, res_inc) = read_response_json(engine.handle_post(&headers, req_inc).await).await;
+        let rows = res_inc["result"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let row_unver = rows
+            .iter()
+            .find(|r| r["signature"] == sig_unver_b58)
+            .expect("unverified row present");
+        assert_eq!(row_unver["execVerified"], false);
+        assert!(
+            !row_unver.as_object().unwrap().contains_key("err"),
+            "unverified signature row MUST omit `err` field completely, got {row_unver}"
+        );
+
+        let row_ver = rows
+            .iter()
+            .find(|r| r["signature"] == sig_ver_b58)
+            .expect("verified row present");
+        assert_eq!(row_ver["execVerified"], true);
+        assert!(row_ver.as_object().unwrap().contains_key("err"));
+        assert!(row_ver["err"].is_null());
+    }
+
+    #[tokio::test]
+    async fn audit2_item2c_get_signature_statuses_never_returns_null_for_known_unverified() {
+        let (engine, db, _dir) = build_engine(String::new(), "");
+        let headers = HeaderMap::new();
+
+        let signer = [0xC1u8; 32];
+        let (raw_ver, sig_ver_b58) = build_minimal_signed_tx(0xC1);
+        let (raw_unver, sig_unver_b58) = build_minimal_signed_tx(0xC2);
+        let sig_ver = decode_signature(&sig_ver_b58).unwrap();
+        let sig_unver = decode_signature(&sig_unver_b58).unwrap();
+        let sig_unknown_b58 = encode_signature(&[0xC9u8; 64]);
+
+        db.put_block_and_txs(
+            &StoredBlock {
+                slot: 482_000_050,
+                blockhash: encode_pubkey(&[0xC8u8; 32]),
+                parent_slot: 482_000_049,
+                block_time: 1_776_000_050,
+                tx_count: 2,
+                signatures: vec![sig_ver_b58.clone(), sig_unver_b58.clone()],
+            },
+            &[
+                StoredTx {
+                    signature: sig_ver,
+                    slot: 482_000_050,
+                    tx_index: 0,
+                    block_time: 1_776_000_050,
+                    fee: 5_000,
+                    err: None,
+                    exec_verified: true,
+                    signers: vec![signer],
+                    writable: vec![signer],
+                    programs: vec![SYSTEM_PROGRAM_ID],
+                    raw: raw_ver,
+                },
+                StoredTx {
+                    signature: sig_unver,
+                    slot: 482_000_050,
+                    tx_index: 1,
+                    block_time: 1_776_000_050,
+                    fee: 5_000,
+                    err: None,
+                    exec_verified: false,
+                    signers: vec![signer],
+                    writable: vec![signer],
+                    programs: vec![SYSTEM_PROGRAM_ID],
+                    raw: raw_unver,
+                },
+            ],
+        )
+        .unwrap();
+
+        // 1. Default (`includeUnverified` absent): known unverified tx MUST return `-32016` with
+        //    `error.data.unverifiedSignatures = [{ "signature": ..., "slot": N }]` — NEVER `null`!
+        let req_def = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getSignatureStatuses",
+                "params": [[sig_unver_b58, sig_unknown_b58]]
+            }))
+            .unwrap(),
+        );
+        let (_, _, res_def) = read_response_json(engine.handle_post(&headers, req_def).await).await;
+        assert_eq!(res_def["error"]["code"], ERR_ACCOUNT_STALE);
+        let unv = res_def["error"]["data"]["unverifiedSignatures"]
+            .as_array()
+            .expect("unverifiedSignatures array");
+        assert_eq!(unv.len(), 1);
+        assert_eq!(unv[0]["signature"], sig_unver_b58);
+        assert_eq!(unv[0]["slot"], 482_000_050u64);
+
+        // 2. With `includeUnverified: true`:
+        //    - known unverified tx returns `{ slot, confirmations, confirmationStatus, execVerified: false }` WITHOUT `err` or `status`
+        //    - known verified tx returns full status with `err` and `status`
+        //    - genuinely unseen signature returns `null`
+        let req_inc = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "getSignatureStatuses",
+                "params": [[sig_unver_b58, sig_ver_b58, sig_unknown_b58], { "includeUnverified": true }]
+            }))
+            .unwrap(),
+        );
+        let (_, _, res_inc) = read_response_json(engine.handle_post(&headers, req_inc).await).await;
+        let vals = res_inc["result"]["value"].as_array().unwrap();
+        assert_eq!(vals.len(), 3);
+
+        let st_unver = vals[0].as_object().expect("unverified status object");
+        assert_eq!(st_unver["slot"], 482_000_050u64);
+        assert_eq!(st_unver["execVerified"], false);
+        assert!(st_unver.contains_key("confirmations"));
+        assert!(st_unver.contains_key("confirmationStatus"));
+        assert!(
+            !st_unver.contains_key("err") && !st_unver.contains_key("status"),
+            "unverified status must omit err and status, got {:?}",
+            st_unver
+        );
+
+        assert_eq!(vals[1]["slot"], 482_000_050u64);
+        assert!(vals[1]["err"].is_null());
+        assert!(vals[1]["status"]["Ok"].is_null());
+        assert!(vals[2].is_null(), "only genuinely unknown signature may return null");
+    }
+
+    #[tokio::test]
+    async fn audit2_item4d_get_token_largest_accounts_real_decimals_and_refuses_stale_holders() {
+        let (engine, db, _dir) = build_engine(String::new(), "");
+        let headers = HeaderMap::new();
+
+        let missing_mint = [0xD1u8; 32];
+        let missing_mint_b58 = encode_pubkey(&missing_mint);
+        let mint = [0xD2u8; 32];
+        let mint_b58 = encode_pubkey(&mint);
+        let owner_a = [0xD3u8; 32];
+        let owner_b = [0xD4u8; 32];
+        let ata_a = [0xD5u8; 32];
+        let ata_b = [0xD6u8; 32];
+        let ata_a_b58 = encode_pubkey(&ata_a);
+
+        db.set_snapshot_ready(483_000_000).unwrap();
+
+        // 1. Missing mint account -> MUST return `-32016` with `staleAccounts: [missing_mint]`, NEVER invent 0 decimals!
+        let req_missing = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getTokenLargestAccounts",
+                "params": [missing_mint_b58]
+            }))
+            .unwrap(),
+        );
+        let (_, _, res_miss) =
+            read_response_json(engine.handle_post(&headers, req_missing).await).await;
+        assert_eq!(res_miss["error"]["code"], ERR_ACCOUNT_STALE);
+        assert_eq!(
+            res_miss["error"]["data"]["staleAccounts"],
+            json!([missing_mint_b58])
+        );
+
+        // 2. Seed mint (decimals=6, COLD in hot RAM cache!) + two holders, then mark top holder `ata_a` STALE.
+        db.put_accounts_batch(&[
+            (
+                mint,
+                StoredAccount {
+                    slot: 483_000_000,
+                    lamports: 1_461_600,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_mint_data(6, 10_000_000_000, None),
+                },
+            ),
+            (
+                ata_a,
+                StoredAccount {
+                    slot: 483_000_000,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_token_account_data(mint, owner_a, 9_000_000),
+                },
+            ),
+            (
+                ata_b,
+                StoredAccount {
+                    slot: 483_000_000,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_token_account_data(mint, owner_b, 2_000_000),
+                },
+            ),
+        ])
+        .unwrap();
+        db.mark_accounts_stale(&[ata_a], 483_000_005).unwrap();
+
+        let req_stale_holder = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "getTokenLargestAccounts",
+                "params": [mint_b58]
+            }))
+            .unwrap(),
+        );
+        let (_, _, res_sh) =
+            read_response_json(engine.handle_post(&headers, req_stale_holder.clone()).await).await;
+        assert_eq!(res_sh["error"]["code"], ERR_ACCOUNT_STALE);
+        let stale_list = res_sh["error"]["data"]["staleAccounts"]
+            .as_array()
+            .expect("staleAccounts array");
+        assert!(
+            stale_list.iter().any(|v| v == &ata_a_b58),
+            "stale top holder must appear in error.data.staleAccounts, got {res_sh}"
+        );
+
+        // 3. Refresh `ata_a` to fresh: MUST return real decimals=6 via `get_mint_decimals_batch`!
+        db.put_account(
+            &ata_a,
+            &StoredAccount {
+                slot: 483_000_006,
+                lamports: 2_039_280,
+                owner: SPL_TOKEN_PROGRAM_ID,
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: make_token_account_data(mint, owner_a, 9_000_000),
+            },
+        )
+        .unwrap();
+
+        let (_, _, res_ok) =
+            read_response_json(engine.handle_post(&headers, req_stale_holder).await).await;
+        let holders = res_ok["result"]["value"].as_array().unwrap();
+        assert_eq!(holders.len(), 2);
+        assert_eq!(holders[0]["address"], ata_a_b58);
+        assert_eq!(holders[0]["decimals"], 6);
+        assert_eq!(holders[0]["amount"], "9000000");
+        assert_eq!(holders[0]["uiAmountString"], "9");
+        assert_eq!(holders[1]["decimals"], 6);
+        assert_eq!(holders[1]["uiAmountString"], "2");
+    }
+
+    #[tokio::test]
+    async fn audit2_item4f_real_supply_inflation_cluster_nodes_and_delegate_accounts() {
+        let peer_obj_pk = encode_pubkey(&[0xF1u8; 32]);
+        let peer_tup_pk = encode_pubkey(&[0xF2u8; 32]);
+        let me_pk = encode_pubkey(&[0xF3u8; 32]);
+
+        let p_obj = peer_obj_pk.clone();
+        let p_tup = peer_tup_pk.clone();
+        let me_c = me_pk.clone();
+        let mock_node = Router::new()
+            .route(
+                "/live",
+                get(move || {
+                    let me = me_c.clone();
+                    async move {
+                        Json(json!({
+                            "slot": 467_000_000u64,
+                            "me": me,
+                            "gossip": "198.51.100.1:8001",
+                            "tpu": "198.51.100.1:8003",
+                            "tpuQuic": "198.51.100.1:8009",
+                            "shredVersion": 50093u16
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/nodes",
+                get(move || {
+                    let po = p_obj.clone();
+                    let pt = p_tup.clone();
+                    async move {
+                        Json(json!({
+                            "at": 1_776_000_000_000u64,
+                            "shredVersion": 50093u16,
+                            "nodes": [
+                                {
+                                    "pubkey": po,
+                                    "gossip": "203.0.113.10:8001",
+                                    "tpu": "203.0.113.10:8003",
+                                    "tpuQuic": "203.0.113.10:8009",
+                                    "rpc": "203.0.113.10:8899",
+                                    "pubsub": "203.0.113.10:8900",
+                                    "version": "2.2.14",
+                                    "featureSet": 3294202862u64,
+                                    "shredVersion": 50093u16
+                                },
+                                [2, pt, 2, "2.2.12", 4.5, 1, "203.0.113.20:8001", "203.0.113.20:8003", "203.0.113.20:8899", 3294202862u64, 50093u16]
+                            ]
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_node).await;
+        });
+
+        let (engine, db, _dir) = build_engine(format!("http://{addr}"), "");
+        let headers = HeaderMap::new();
+
+        // 1. Before bank supply / inflation loaded: MUST return `-32016`, NEVER fake total stake or hardcoded inflation!
+        let pre_batch = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "getSupply" },
+            { "jsonrpc": "2.0", "id": 2, "method": "getInflationGovernor" },
+            { "jsonrpc": "2.0", "id": 3, "method": "getInflationRate" }
+        ]))
+        .unwrap();
+        let (_, _, res_pre) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(pre_batch)).await).await;
+        for idx in 0..3 {
+            assert_eq!(
+                res_pre[idx]["error"]["code"], ERR_ACCOUNT_STALE,
+                "unloaded economic RPC #{idx} must return -32016, got {}",
+                res_pre[idx]
+            );
+        }
+
+        // 2. Persist real mainnet bank capitalization (640.1M SOL) & inflation (foundation = 0.0)
+        //    plus mainnet full_inflation feature activation account (slot 64_800_004 / epoch 150).
+        let real_supply: u64 = 640_100_000_000_000_000;
+        db.put_bank_supply(real_supply).unwrap();
+        let infl_cfg = crate::manifest::BankInflationConfig {
+            initial: 0.08,
+            terminal: 0.015,
+            taper: 0.15,
+            foundation: 0.0,
+            foundation_term: 0.0,
+            slots_per_year: 78_892_314.9839999973773956,
+            inflation_start_slot: None,
+        };
+        let infl_bytes = crate::manifest::encode_bank_inflation_json(&infl_cfg).unwrap();
+        db.put_bank_inflation(&infl_bytes).unwrap();
+
+        let full_infl_feature =
+            decode_pubkey("7XRJcS5Ud5vxGB54JbK9N2vBZVwnwdBNeJW1ibRgD9gx").unwrap();
+        let mut feat_data = vec![0u8; 9];
+        feat_data[0] = 1; // Option::Some
+        feat_data[1..9].copy_from_slice(&64_800_004u64.to_le_bytes());
+        db.put_account(
+            &full_infl_feature,
+            &StoredAccount {
+                slot: 467_000_000,
+                lamports: 1_000_000,
+                owner: decode_pubkey("Feature111111111111111111111111111111111111").unwrap(),
+                executable: false,
+                rent_epoch: 0,
+                sure: true,
+                stale: false,
+                data: feat_data,
+            },
+        )
+        .unwrap();
+        db.set_snapshot_ready(467_000_000).unwrap();
+
+        let post_batch = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 10, "method": "getSupply" },
+            { "jsonrpc": "2.0", "id": 11, "method": "getInflationGovernor" },
+            { "jsonrpc": "2.0", "id": 12, "method": "getInflationRate" },
+            { "jsonrpc": "2.0", "id": 13, "method": "getClusterNodes" }
+        ]))
+        .unwrap();
+        let (_, _, res_post) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(post_batch)).await).await;
+        assert_eq!(res_post[0]["result"]["value"]["total"], real_supply);
+        assert_eq!(res_post[1]["result"]["foundation"], 0.0);
+        assert_eq!(res_post[1]["result"]["foundationTerm"], 0.0);
+        assert_eq!(res_post[1]["result"]["initial"], 0.08);
+        assert_eq!(res_post[2]["result"]["foundation"], 0.0);
+        assert_eq!(res_post[2]["result"]["epoch"], 1_081u64);
+        let rate_total = res_post[2]["result"]["total"].as_f64().unwrap();
+        assert!(
+            (rate_total - 0.0349).abs() < 0.0005,
+            "expected mainnet inflation total ~0.0349 at epoch 1081, got {rate_total}"
+        );
+        assert_eq!(res_post[2]["result"]["validator"].as_f64().unwrap(), rate_total);
+
+        // getClusterNodes must populate full peer fields (no null endpoints when known!)
+        let nodes = res_post[3]["result"].as_array().unwrap();
+        let n_obj = nodes.iter().find(|n| n["pubkey"] == peer_obj_pk).unwrap();
+        assert_eq!(n_obj["gossip"], "203.0.113.10:8001");
+        assert_eq!(n_obj["tpu"], "203.0.113.10:8003");
+        assert_eq!(n_obj["rpc"], "203.0.113.10:8899");
+        assert_eq!(n_obj["featureSet"], 3294202862u64);
+        assert_eq!(n_obj["shredVersion"], 50093u64);
+        assert_eq!(n_obj["version"], "2.2.14");
+
+        let n_tup = nodes.iter().find(|n| n["pubkey"] == peer_tup_pk).unwrap();
+        assert_eq!(n_tup["gossip"], "203.0.113.20:8001");
+        assert_eq!(n_tup["tpu"], "203.0.113.20:8003");
+        assert_eq!(n_tup["rpc"], "203.0.113.20:8899");
+        assert_eq!(n_tup["featureSet"], 3294202862u64);
+        assert_eq!(n_tup["shredVersion"], 50093u64);
+        assert_eq!(n_tup["version"], "2.2.12");
+
+        // 3. `getTokenAccountsByDelegate` across SPL Token & Token-2022, ignoring COption::None,
+        //    and refusing stale delegated accounts with `-32016` + `staleAccounts`!
+        let delegate = [0xE1u8; 32];
+        let delegate_b58 = encode_pubkey(&delegate);
+        let owner = [0xE2u8; 32];
+        let mint = [0xE3u8; 32];
+        let mint_b58 = encode_pubkey(&mint);
+        let ata_spl = [0xE4u8; 32];
+        let ata_none_dirty = [0xE5u8; 32];
+        let ata_t22 = [0xE6u8; 32];
+
+        let mut d_spl = make_token_account_data(mint, owner, 4_000_000);
+        d_spl[72..76].copy_from_slice(&1u32.to_le_bytes()); // COption::Some
+        d_spl[76..108].copy_from_slice(&delegate);
+        d_spl[121..129].copy_from_slice(&1_500_000u64.to_le_bytes());
+
+        // COption::None (tag=0) with matching delegate pubkey bytes left over -> MUST NOT match!
+        let mut d_none = make_token_account_data(mint, owner, 5_000_000);
+        d_none[72..76].copy_from_slice(&0u32.to_le_bytes());
+        d_none[76..108].copy_from_slice(&delegate);
+
+        let mut d_t22 = make_token_account_data(mint, owner, 7_000_000);
+        d_t22[72..76].copy_from_slice(&1u32.to_le_bytes());
+        d_t22[76..108].copy_from_slice(&delegate);
+        d_t22[121..129].copy_from_slice(&2_000_000u64.to_le_bytes());
+
+        db.put_accounts_batch(&[
+            (
+                mint,
+                StoredAccount {
+                    slot: 467_000_000,
+                    lamports: 1_461_600,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_mint_data(6, 1_000_000_000, None),
+                },
+            ),
+            (
+                ata_spl,
+                StoredAccount {
+                    slot: 467_000_000,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: d_spl,
+                },
+            ),
+            (
+                ata_none_dirty,
+                StoredAccount {
+                    slot: 467_000_000,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: d_none,
+                },
+            ),
+            (
+                ata_t22,
+                StoredAccount {
+                    slot: 467_000_000,
+                    lamports: 2_039_280,
+                    owner: TOKEN_2022_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: d_t22,
+                },
+            ),
+        ])
+        .unwrap();
+
+        let del_req = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 20, "method": "getTokenAccountsByDelegate", "params": [delegate_b58, { "programId": SPL_TOKEN_PROGRAM_STR }, { "encoding": "jsonParsed" }] },
+            { "jsonrpc": "2.0", "id": 21, "method": "getTokenAccountsByDelegate", "params": [delegate_b58, { "mint": mint_b58 }, { "encoding": "jsonParsed" }] }
+        ]))
+        .unwrap();
+        let (_, _, del_res) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(del_req)).await).await;
+        let spl_vals = del_res[0]["result"]["value"].as_array().unwrap();
+        assert_eq!(spl_vals.len(), 1);
+        assert_eq!(spl_vals[0]["pubkey"], encode_pubkey(&ata_spl));
+        assert_eq!(
+            spl_vals[0]["account"]["data"]["parsed"]["info"]["delegate"],
+            delegate_b58
+        );
+        assert_eq!(
+            spl_vals[0]["account"]["data"]["parsed"]["info"]["tokenAmount"]["decimals"],
+            6
+        );
+
+        let mint_vals = del_res[1]["result"]["value"].as_array().unwrap();
+        assert_eq!(mint_vals.len(), 2);
+
+        // Marking `ata_spl` stale must cause `getTokenAccountsByDelegate` to return `-32016` with `staleAccounts`.
+        db.mark_accounts_stale(&[ata_spl], 467_000_005).unwrap();
+        let del_stale_req = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "getTokenAccountsByDelegate",
+                "params": [delegate_b58, { "programId": SPL_TOKEN_PROGRAM_STR }]
+            }))
+            .unwrap(),
+        );
+        let (_, _, del_stale_res) =
+            read_response_json(engine.handle_post(&headers, del_stale_req).await).await;
+        assert_eq!(del_stale_res["error"]["code"], ERR_ACCOUNT_STALE);
+        assert_eq!(
+            del_stale_res["error"]["data"]["staleAccounts"],
+            json!([encode_pubkey(&ata_spl)])
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn audit2_item4g_stale_error_always_populates_stale_accounts_across_all_8_methods() {
+        let (engine, db, _dir) = build_engine(String::new(), "");
+        let headers = HeaderMap::new();
+
+        let stale_wallet = [0x71u8; 32];
+        let stale_mint = [0x72u8; 32];
+        let stale_owner = [0x73u8; 32];
+        let stale_delegate = [0x74u8; 32];
+        let stale_ata = [0x75u8; 32];
+
+        let mut ata_data = make_token_account_data(stale_mint, stale_owner, 5_000_000);
+        ata_data[72..76].copy_from_slice(&1u32.to_le_bytes());
+        ata_data[76..108].copy_from_slice(&stale_delegate);
+
+        db.put_accounts_batch(&[
+            (
+                stale_wallet,
+                StoredAccount {
+                    slot: 484_000_000,
+                    lamports: 1_000_000_000,
+                    owner: SYSTEM_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: Vec::new(),
+                },
+            ),
+            (
+                stale_mint,
+                StoredAccount {
+                    slot: 484_000_000,
+                    lamports: 1_461_600,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: make_mint_data(6, 100_000_000, None),
+                },
+            ),
+            (
+                stale_ata,
+                StoredAccount {
+                    slot: 484_000_000,
+                    lamports: 2_039_280,
+                    owner: SPL_TOKEN_PROGRAM_ID,
+                    executable: false,
+                    rent_epoch: 0,
+                    sure: true,
+                    stale: false,
+                    data: ata_data,
+                },
+            ),
+        ])
+        .unwrap();
+        db.set_snapshot_ready(484_000_000).unwrap();
+        db.mark_accounts_stale(&[stale_wallet, stale_mint, stale_ata], 484_000_005)
+            .unwrap();
+
+        let w_b58 = encode_pubkey(&stale_wallet);
+        let m_b58 = encode_pubkey(&stale_mint);
+        let o_b58 = encode_pubkey(&stale_owner);
+        let d_b58 = encode_pubkey(&stale_delegate);
+        let a_b58 = encode_pubkey(&stale_ata);
+
+        let batch = serde_json::to_vec(&json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "getBalance", "params": [w_b58] },
+            { "jsonrpc": "2.0", "id": 2, "method": "getAccountInfo", "params": [w_b58] },
+            { "jsonrpc": "2.0", "id": 3, "method": "getMultipleAccounts", "params": [[w_b58, m_b58]] },
+            { "jsonrpc": "2.0", "id": 4, "method": "getTokenAccountsByOwner", "params": [o_b58, { "programId": SPL_TOKEN_PROGRAM_STR }] },
+            { "jsonrpc": "2.0", "id": 5, "method": "getTokenAccountBalance", "params": [a_b58] },
+            { "jsonrpc": "2.0", "id": 6, "method": "getTokenSupply", "params": [m_b58] },
+            { "jsonrpc": "2.0", "id": 7, "method": "getTokenLargestAccounts", "params": [m_b58] },
+            { "jsonrpc": "2.0", "id": 8, "method": "getTokenAccountsByDelegate", "params": [d_b58, { "programId": SPL_TOKEN_PROGRAM_STR }] }
+        ]))
+        .unwrap();
+
+        let (_, _, res) =
+            read_response_json(engine.handle_post(&headers, Bytes::from(batch)).await).await;
+        let expected_keys: [Vec<&str>; 8] = [
+            vec![w_b58.as_str()],
+            vec![w_b58.as_str()],
+            vec![w_b58.as_str(), m_b58.as_str()],
+            vec![a_b58.as_str()],
+            vec![a_b58.as_str()],
+            vec![m_b58.as_str()],
+            vec![m_b58.as_str()],
+            vec![a_b58.as_str()],
+        ];
+        for idx in 0..8 {
+            assert_eq!(
+                res[idx]["error"]["code"], ERR_ACCOUNT_STALE,
+                "method #{idx} must return -32016, got {}",
+                res[idx]
+            );
+            let stale_arr = res[idx]["error"]["data"]["staleAccounts"]
+                .as_array()
+                .unwrap_or_else(|| {
+                    panic!("method #{idx} missing error.data.staleAccounts: {}", res[idx])
+                });
+            for expected in &expected_keys[idx] {
+                assert!(
+                    stale_arr.iter().any(|v| v.as_str() == Some(*expected)),
+                    "method #{idx} error.data.staleAccounts must contain {expected}, got {:?}",
+                    stale_arr
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn audit2_item6_and_item8_no_duplicate_rpc_rate_limiter_or_cf_ip_spoofing() {
+        let (engine, _db, _dir) = build_engine(String::new(), "");
+
+        // Spoofed `CF-Connecting-IP` must NOT trigger any duplicate 600/min or 60/min rate limiter in `rpc.rs`;
+        // rate limiting is enforced solely by the single authoritative middleware in `http.rs`.
+        let mut spoofed_headers = HeaderMap::new();
+        spoofed_headers.insert(
+            HeaderName::from_static("cf-connecting-ip"),
+            HeaderValue::from_static("203.0.113.99"),
+        );
+
+        let health_req = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"getHealth"}"#);
+        for i in 0..650 {
+            let (st, _, body) =
+                read_response_json(engine.handle_post(&spoofed_headers, health_req.clone()).await)
+                    .await;
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "RpcEngine must not impose duplicate 600/min limit on request #{i}: {body}"
+            );
+        }
+
+        let send_req = Bytes::from(
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "sendTransaction",
+                "params": ["invalid"]
+            }))
+            .unwrap(),
+        );
+        for i in 0..70 {
+            let (st, _, body) =
+                read_response_json(engine.handle_post(&spoofed_headers, send_req.clone()).await)
+                    .await;
+            assert_eq!(
+                st,
+                StatusCode::OK,
+                "RpcEngine must not impose duplicate 60/min write limit on request #{i}: {body}"
+            );
+            assert_eq!(body["error"]["code"], ERR_INVALID_PARAMS);
+        }
     }
 }

@@ -74,6 +74,7 @@ const ACCOUNT_READ_METHODS: ReadonlySet<string> = new Set([
   "getAccountInfo",
   "getMultipleAccounts",
   "getTokenAccountsByOwner",
+  "getTokenAccountsByDelegate",
   "getTokenSupply",
   "getTokenAccountBalance",
   "getTokenLargestAccounts",
