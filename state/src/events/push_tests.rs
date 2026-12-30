@@ -133,8 +133,9 @@ fn a_new_layer_is_news_for_those_who_watch_what_it_has_changed() {
     bench.new_layer(100, 150, &[(A, sol(10)), (B, sol(0)), (C, of_program(30)), nobodys]);
     assert_eq!(bench.heard(), [(a, 150, 10), (b, 150, 0), (program, 150, 30)]);
 
-    // A closed account belongs to no program, and looks like one that never was.
+    // A closed account belongs to no program, not even to the one that it names, and looks like one that never was.
     let c = bench.watch(C, Commitment::Finalized);
+    bench.watch_program(SYSTEM_PROGRAM_ID);
     bench.new_layer(100, 160, &[(A, sol(10)), (B, sol(0)), (C, of_program(0))]);
     let messages = bench.messages();
     assert_eq!(messages.len(), 1, "{messages:?}");
