@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { after, test } from "node:test";
+import type { View } from "../src/components/screener/view.ts";
 import { joinLaunches, type Launch, type LaunchPage } from "../src/lib/launch.ts";
 import { readCoins, stillOnCurve } from "../src/lib/ours-read.ts";
 import { launchpadPage, resolveVenueMeta } from "../src/lib/venue-meta.ts";
@@ -159,6 +160,14 @@ test("a row says what its coin comes from and trades against before the engine's
   assert.equal(line(ofOthers(9, 1, 0)).made, null);
   const [market] = read(row(DBC, 1)).map((one) => one.market);
   assert.deepEqual([ourLine(ofOthers(9, 1), market, "1h", new Map())].map(({ launchpad, curve, bonded, decimals }) => [launchpad, curve, bonded, decimals]), [["Meteora DBC", 40, null, null]]);
+});
+
+test("the table shows the coins of the launchpads that somebody picks, and of all if he picks none", async () => {
+  const { load } = site({});
+  const { ourLine, pick } = await load<typeof import("../src/components/screener/lines.ts")>("components/screener/lines.ts");
+  const lines = [ofPump(9), ofOthers(8, 1), ofOthers(7, 2)].map((coin) => ourLine(coin, undefined, "1h", new Map()));
+  const shown = (...pads: View["pads"]) => pick(lines, { tab: "new", frame: "1h", sort: null, up: false, pads, bounds: {}, links: false, clean: false, unique: false }, 0).map(({ launchpad }) => launchpad);
+  assert.deepEqual([shown().length, shown("Meteora DBC"), shown("pump.fun", "Raydium LaunchLab").sort()], [3, ["Meteora DBC"], ["Raydium LaunchLab", "pump.fun"]]);
 });
 
 test("the search says how many digits a coin has only if its mint says so", async () => {

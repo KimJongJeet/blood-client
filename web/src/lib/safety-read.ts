@@ -183,13 +183,15 @@ export const MARKET_PROGRAMS: ReadonlySet<string> = new Set([
   "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN", // Meteora DBC
 ]);
 
-/** Well-known shared AMM vault signer PDAs across major Solana DEXs. */
-export const MARKET_AUTHORITIES: ReadonlySet<string> = new Set([
-  "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1", // Raydium AMM v4 authority
-  "GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL", // Raydium CPMM authority
-  "HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC", // Meteora DAMM v2 authority
-  "WLHv2UAZm6z4KyaaELi5pjdbJh6RESMva1Rnn8pJVVh", // Raydium LaunchLab authority
-]);
+/** One account signs for every pool of its program, so whatever is in the pools stands under its address. The programs by it. */
+export const SIGNS_FOR: Readonly<Record<string, string>> = {
+  "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1": RAYDIUM_AMM_PROGRAM,
+  GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL: RAYDIUM_CPMM_PROGRAM,
+  HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC: METEORA_DAMM_PROGRAM,
+  FhVo3mqL8PW5pH5U2CN4XE33DokiyZnUwuGpH2hmHLuM: "dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN",
+  WLHv2UAZm6z4KyaaELi5pjdbJh6RESMva1Rnn8pJVVh: "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj",
+};
+export const MARKET_AUTHORITIES: ReadonlySet<string> = new Set(Object.keys(SIGNS_FOR));
 
 const PUMP_CURVE_DISC = [0x17, 0xb7, 0xf8, 0x37, 0x60, 0xd8, 0xac, 0x60] as const;
 const PUMP_SWAP_POOL_DISC = [0xf1, 0x9a, 0x6d, 0x04, 0x11, 0xb1, 0x6d, 0xbc] as const;

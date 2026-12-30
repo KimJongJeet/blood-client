@@ -5,7 +5,7 @@ import { list, record } from "./market-read";
 import { readMarketPage } from "./node";
 import { KINDS } from "./ours-read";
 import { bytesOf } from "./rpc";
-import { isBurnAddress, isLockAccount, MARKET_PROGRAMS, METEORA_DAMM_PROGRAM, PUMP_PROGRAM, RAYDIUM_AMM_PROGRAM, RAYDIUM_CPMM_PROGRAM } from "./safety-read";
+import { isBurnAddress, isLockAccount, MARKET_PROGRAMS, PUMP_PROGRAM, SIGNS_FOR } from "./safety-read";
 import { parseJsonSafe } from "./wallet-hybrid";
 
 // Who holds a coin. The engine knows it of every coin that it has followed from the first trade on without a gap, and what each
@@ -13,14 +13,6 @@ import { parseJsonSafe } from "./wallet-hybrid";
 
 /** So many wallets are on the page, and so many accounts are looked at for them: some wallets have more than one. */
 const [MOST, LOOKED_AT] = [100, 200];
-
-/** These sign for every pool of their program, so what is in the pools is theirs. */
-const SIGNS_FOR: Record<string, string> = {
-  "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1": RAYDIUM_AMM_PROGRAM,
-  GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL: RAYDIUM_CPMM_PROGRAM,
-  HLnpSz9h2S4hiLQ43rnSD9XkcUThA7B8hQMKmDaiTLcC: METEORA_DAMM_PROGRAM,
-  WLHv2UAZm6z4KyaaELi5pjdbJh6RESMva1Rnn8pJVVh: "LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj",
-};
 
 /** What a holder is, and its name if it is no wallet. `program` is the one that its own account belongs to. */
 function whatIs(holder: string, program?: string): [kind: (typeof KINDS)[number], name: string | null] {

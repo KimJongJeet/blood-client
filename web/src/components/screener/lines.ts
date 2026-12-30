@@ -167,6 +167,7 @@ const ticker = ({ symbol }: Line) => symbol.replace(/^\$/, "").toLowerCase();
 export function pick(lines: Line[], view: View, now: number): Line[] {
   const { cap, liquidity, volume, txs, holders, age } = view.bounds;
   let left = lines.filter((line) => BELONGS[view.tab](line, view.frame));
+  if (view.pads.length) left = left.filter((line) => view.pads.some((pad) => pad === line.launchpad));
   if (cap) left = left.filter((line) => inside(line.cap, cap));
   if (liquidity) left = left.filter((line) => inside(line.liquidity, liquidity));
   if (volume) left = left.filter((line) => inside(line.volume, volume));

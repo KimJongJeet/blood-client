@@ -3,10 +3,12 @@
 import { SlidersHorizontal, X } from "@phosphor-icons/react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
+import { PADS } from "@/lib/launch";
 import type { Frame } from "@/lib/market";
 import { age, amount, dollars } from "@/lib/money";
+import { VenueMark } from "../icons/BrandIcons";
 import { useMedia } from "./clock";
-import { type Bounds, isFiltered, type Range, RANGES, type Switch, SWITCHES, type View } from "./view";
+import { type Bounds, isFiltered, PAD_NAMES, type Range, RANGES, type Switch, SWITCHES, type View } from "./view";
 
 const NAMES: Record<Range, string> = { cap: "Market cap", liquidity: "Liquidity", volume: "Volume", txs: "Transactions", holders: "Holders", age: "Age" };
 const TOLD: Record<Switch, [name: string, hint: string]> = {
@@ -43,7 +45,7 @@ export function Filters({ view, change, fits }: Props) {
   const calm = useReducedMotion();
   const box = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
-  const set = Object.keys(view.bounds).length + SWITCHES.filter((one) => view[one]).length;
+  const set = +(view.pads.length > 0) + Object.keys(view.bounds).length + SWITCHES.filter((one) => view[one]).length;
 
   useEffect(() => {
     if (!open) return;
@@ -99,7 +101,17 @@ function Panel({ view, change, fits, onClose }: Props & { onClose: () => void })
         <h2 className="font-display text-[21px] leading-tight">Filters</h2>
         <button type="button" onClick={onClose} aria-label="Close" className="-mr-2 grid size-10 place-items-center rounded-[10px] text-white/65 transition-colors hover:bg-white/10 hover:text-white"><X size={20} weight="bold" /></button>
       </div>
-      <div className="grid grid-cols-[minmax(0,1fr)_104px_104px] items-center gap-x-2.5 gap-y-2 px-5 py-2 max-lg:grid-cols-[minmax(0,1fr)_96px_96px]">
+      <div role="group" aria-label="Launchpad" className="grid grid-cols-3 gap-2 px-5 pb-3 pt-2">
+        {PADS.map((pad) => {
+          const on = view.pads.includes(pad);
+          return (
+            <button key={pad} type="button" title={pad} aria-pressed={on} onClick={() => change({ pads: PADS.filter((one) => (one === pad ? !on : view.pads.includes(one))) })} className={`flex h-11 items-center justify-center gap-2 rounded-[11px] border text-[15px] font-semibold transition-colors ${on ? "border-accent bg-[#2b070c] text-white" : "border-white/15 text-white/75 hover:border-white/40 hover:text-white"}`}>
+              <VenueMark launchpad={pad} size={18} /> {PAD_NAMES[pad]}
+            </button>
+          );
+        })}
+      </div>
+      <div className="grid grid-cols-[minmax(0,1fr)_104px_104px] items-center gap-x-2.5 gap-y-2 border-t border-white/10 px-5 py-2 max-lg:grid-cols-[minmax(0,1fr)_96px_96px]">
         <span /><span className="text-[14px] text-white/60">At least</span><span className="text-[14px] text-white/60">At most</span>
         {RANGES.map((range) => <Between key={range} range={range} frame={view.frame} bounds={view.bounds[range]} change={change} view={view} />)}
       </div>
@@ -124,7 +136,7 @@ function Panel({ view, change, fits, onClose }: Props & { onClose: () => void })
   );
 }
 
-export const NONE: Partial<View> = { bounds: {}, links: false, clean: false, unique: false };
+export const NONE: Partial<View> = { pads: [], bounds: {}, links: false, clean: false, unique: false };
 
 /** One range. What is typed counts a moment after the last key. */
 function Between({ range, frame, bounds, change, view }: { range: Range; frame: Frame; bounds: Bounds | undefined; change: Props["change"]; view: View }) {
@@ -173,7 +185,7 @@ function Bound({ name, range, n, hint, onPut }: { name: string; range: Range; n:
 
 /** What is set, each to be taken off. */
 export function Chips({ view, change }: Omit<Props, "fits">) {
-  const chips: [key: string, text: string, off: () => void][] = [];
+  const chips: [key: string, text: string, off: () => void][] = view.pads.map((pad) => [pad, PAD_NAMES[pad], () => change({ pads: view.pads.filter((one) => one !== pad) })]);
   for (const range of RANGES) {
     const bounds = view.bounds[range];
     if (!bounds) continue;
