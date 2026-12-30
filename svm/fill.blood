@@ -905,6 +905,7 @@ priv fn Live.run_parcels(mut l: Live) {
         l.fill.notes.push("fill: caught up with the chain at slot ${l.fill.at} after ${(std.perf.now_ns() - l.fill.begun) / 1_000_000} ms")
     }
     l.bank.store.current = l.fill.caught && l.fill.parcels.len() <= 4
+    l.bank.store.unproven = l.unproven() > 0
     l.fill_told()
 }
 
@@ -1196,21 +1197,23 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     let sure = !blind
     let (want_coin, want_venue) = (false, false)
     // The sums that it finds have to be right as well, or the state's server hears nothing of it.
-    let told = l.results.open() && !blind
+    let certain = !blind
     for one in keys {
         if one == INSTRUCTIONS || one.native() { continue }
-        if sure && !l.bank.store.firm(one) { sure = false; l.fill.taint(one) }
-        if told && !l.bank.store.sure(one) { told = false }
+        if certain && !l.bank.store.sure(one) { certain = false }
+        if sure && !certain && !l.bank.store.firm(one) { sure = false; l.fill.taint(one) }
         if !want_coin && l.cares_coin(one) { want_coin = true }
         if !want_venue && l.cares_venue(one) { want_venue = true }
     }
+    let told = l.results.open() && certain
+    if l.unproven() > 0 { certain = false }
     let seal = exp_read_seal(raw, t.signers) ?? [0; 64]
     if sure && !told && !want_coin && !want_venue && try_apply_native_fastpath(mut l.bank.store, t, raw, keys, writes, blind, l.market.slot) {
         stats.executed += 1
         l.fill.fine += 1
         l.bank.tracker.sig_count += t.signers
         l.wrote(t, keys, writes, true, true)
-        l.sign_off(seal, keys, writes)
+        l.sign_off(seal, keys, writes, true, certain)
         return
     }
     l.count.ran += 1
@@ -1237,7 +1240,11 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     l.wrote(t, keys, writes, o.refusal is .None, known)
     if l.fill.deaf { return }
     if !known && !l.fill.frozen { l.hold_off(keys, writes) }
-    if o.refusal is .Some { return }
+    if o.refusal is .Some {
+        // Only if it failed on the chain as well. Of the others nobody hears anything.
+        if known && certain { l.sign_off(seal, keys, writes, false, true) }
+        return
+    }
     l.count.passed += 1
     if o.doubt { l.count.doubted += 1 }
     let (made_before, trades_before) = (l.market.made, l.market.trades)
@@ -1250,7 +1257,15 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
         if plain { l.market.hear_venues(l.bank.store, keys, o.holdings, seal) } else { l.market.hear_venues_origin(l.bank.store, keys, o.holdings, seal, o.origin) }
     }
     l.meet(o.events)
-    if want_coin || want_venue { l.market.exp_record_step_tx(l.bank.store, t, keys, seal, o, want_venue, made_before, trades_before, mut acc) } else { l.sign_off(seal, keys, writes) }
+    if want_coin || want_venue {
+        l.market.exp_record_step_tx(l.bank.store, t, keys, seal, o, want_venue, made_before, trades_before, mut acc)
+        // It leaves out what is neither a trade nor a transfer.
+        if l.market.explorer.get_sig(seal) is .Some(_) {
+            if known && certain { l.market.explorer.vouch(seal) }
+            return
+        }
+    }
+    l.sign_off(seal, keys, writes, true, known && certain)
 }
 
 /// Whether nobody pays for a transaction: there is no such account, it has not enough, or it may not pay.
@@ -1289,15 +1304,16 @@ priv fn Live.wrote(mut l: Live, t: Transaction, keys: [Key], writes: [bool], pas
     }
 }
 
-/// Remembers the signature of a transaction that went through.
-priv fn Live.sign_off(mut l: Live, seal: [u8; 64], keys: [Key], writes: [bool]) {
+/// Remembers the signature of a transaction, whether it went through (`ok`) and whether that is certain.
+priv fn Live.sign_off(mut l: Live, seal: [u8; 64], keys: [Key], writes: [bool], ok: bool, sure: bool) {
     if l.fill.deaf { return }
     let who: Vec<Key> = []
     for i in 0..keys.len() {
         if who.len() >= 5 { break }
         if (i == 0 || writes[i]) && !keys[i].reserved() && keys[i] != SYSTEM { who.push(keys[i]) }
     }
-    l.market.explorer.record_sig(seal, l.market.slot, l.market.now.to_u32(), true, who)
+    l.market.explorer.record_sig(seal, l.market.slot, l.market.now.to_u32(), ok, who)
+    if sure { l.market.explorer.vouch(seal) }
 }
 
 /// Counts how a transaction fared.

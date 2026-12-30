@@ -270,7 +270,10 @@ test "explorer overview, block, tx, and step-tx hooks emit exact JSON for births
     let tx_json = paged(l, "/market/explorer/tx/${page_seal(swap_seal)}")
     exp_assert_valid_json(tx_json)
     assert tx_json.contains("\"sig\":\"${page_seal(swap_seal)}\"")
-    assert tx_json.contains("\"ok\":true,\"kind\":1")
+    // Nobody has said yet that the chain has done the same.
+    assert tx_json.contains("\"ok\":true,\"sure\":false,\"kind\":1")
+    l.market.explorer.vouch(swap_seal)
+    assert paged(l, "/market/explorer/tx/${page_seal(swap_seal)}").contains("\"ok\":true,\"sure\":true,\"kind\":1")
     assert tx_json.contains("\"mint\":\"${mint.text()}\",\"symbol\":\"EXPC\",\"name\":\"Explorer Coin\"")
     assert tx_json.contains("\"sol\":2.0,\"usd\":200.0")
     assert tx_json.contains("\"origin\":19,\"masked\":3,\"maskKind\":1")

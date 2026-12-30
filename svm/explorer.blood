@@ -76,6 +76,8 @@ pub struct ExpTx {
     accounts: u16
     ix_count: u8
     funder: Key
+    /// Whether it ended on the chain as `ok` says, and not only here (`Explorer.vouch`).
+    sure: bool = false
 }
 
 /// Per-block activity counters accumulated while stepping through a block's transactions.
@@ -94,6 +96,7 @@ pub struct ExpSig {
     at: u32
     ok: bool
     seq: u64
+    sure: bool = false
 }
 
 /// Compact generation-checked pointer from a per-address signature ring into `Explorer.sigs`.
@@ -309,6 +312,7 @@ pub fn Explorer.record_sig(mut e: Explorer, seal: [u8; 64], slot: u64, at: u32, 
             e.sigs[ei].slot = slot
             e.sigs[ei].at = at
             e.sigs[ei].ok = ok
+            e.sigs[ei].sure = false
             let seq = e.sigs[ei].seq
             e.index_addr_sigs(addrs, ei.to_u32(), seq)
             return
@@ -333,6 +337,19 @@ pub fn Explorer.record_sig(mut e: Explorer, seal: [u8; 64], slot: u64, at: u32, 
         e.sig_cursor = (placed + 1) % e.sigs_max
     }
     e.index_addr_sigs(addrs, placed.to_u32(), seq)
+}
+
+/// The transaction that has just been recorded ended on the chain as it did here: everything that it names was certain before it ran.
+fn Explorer.vouch(mut e: Explorer, seal: [u8; 64]) {
+    let k = exp_seal_key(seal)
+    if e.sig_index.get_cloned(k) is .Some(i) { if i.to_u64() < e.sigs.len() && std.bytes.eq(e.sigs[i.to_u64()].seal, seal) { e.sigs[i.to_u64()].sure = true } }
+    if e.tx_index.get_cloned(k) is .Some(i) { if i.to_u64() < e.txs.len() && std.bytes.eq(e.txs[i.to_u64()].seal, seal) { e.txs[i.to_u64()].sure = true } }
+}
+
+/// Whether what the index of signatures says of its end holds for the chain as well.
+fn Explorer.vouched(e: Explorer, seal: [u8; 64]) -> bool {
+    let .Some(i) = e.sig_index.get_cloned(exp_seal_key(seal)) else { return false }
+    i.to_u64() < e.sigs.len() && std.bytes.eq(e.sigs[i.to_u64()].seal, seal) && e.sigs[i.to_u64()].sure
 }
 
 /// Looks up a verified transaction signature in O(1) with full 64-byte equality check.
@@ -1028,6 +1045,8 @@ priv fn Market.page_explorer_tx(m: Market, seal: [u8; 64]) -> Option<Vec<u8>> {
     out.push_u64(tx.at.to_u64())
     out.push_str(",\"ok\":")
     exp_push_bool(mut out, tx.ok)
+    out.push_str(",\"sure\":")
+    exp_push_bool(mut out, tx.sure)
     out.push_str(",\"kind\":")
     out.push_u64(tx.kind.to_u64())
     out.push_str(",\"signer\":")

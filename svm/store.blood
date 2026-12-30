@@ -67,6 +67,8 @@ pub struct Store {
     sick: Vec<Key> = []
     /// Whether the store has come to the newest block with every transaction since it was filled. What is neither stale nor guessed is right then.
     current: bool = false
+    /// Whether nobody has confirmed yet what has run since the last beginning.
+    unproven: bool = false
     /// Accounts that nobody has used since this slot may have been forgotten.
     swept: u64 = 0
     /// Everything was there for this slot when the first block ran.
@@ -249,6 +251,10 @@ fn Store.hashed(mut s: Store, parent: u64, right: bool) {
     s.unhashed = 0
     s.kept[place].stale = false
 }
+
+/// Whether what stands in the account is what the chain has said of it itself, or what every transaction since then has made of it, as far as somebody has
+/// confirmed how those ran.
+fn Store.vouches(s: Store, k: view Kept) -> bool { s.current && (!s.unproven || k.touched <= k.proven && k.changed <= k.proven) }
 
 /// The account is as it stands here.
 fn Store.fresh(mut s: Store, key: Key) {

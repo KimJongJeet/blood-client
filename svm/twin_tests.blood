@@ -875,3 +875,82 @@ test "whoever asks hears which blocks ran after a new beginning, until a second 
     let .Some(b) = heard_after(mut l, 105) else { assert false; return }
     assert l.fill.base == 104 && b.slot == 106 && b.wrong_from == 105
 }
+
+/// What the page says about the transactions that bear these marks.
+priv fn endings(l: Live, marks: [u8]) -> str {
+    let asked: Vec<u8> = []
+    for one in marks { asked.push_str(page_seal([one; 64])); asked.push('\n') }
+    let said = page_rpc_statuses_batch(l.market, asked)
+    let text = std.text.from_utf8(said) ?? ""
+    text[text.find("[") ?? 0..].clone()
+}
+
+/// What one of the pages says.
+priv fn page_said(mut l: Live, path: str) -> str {
+    let frame: Vec<u8> = [2]
+    frame.push_u64_le(7)
+    frame.push_str(path)
+    let .Some(back) = l.take(frame) else { return "" }
+    std.text.from_utf8(back.view_of()[13..].to_vec()) ?? ""
+}
+
+/// Hands so many of coin 80 on, and names the program of a launchpad as well.
+priv fn coins_on(from: Key, many: u8) -> Step {
+    Step { program: TOKEN, accounts: [(who(81), false, true), (who(82), false, true), (from, true, true), (PUMP, false, false)], data: [3, many, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+/// Whether the page is sure of an account.
+priv fn sure_of(l: Live, one: Key) -> bool {
+    let said = page_rpc_accounts_batch(l.bank.store, l.market.slot, std.bytes.of_str(one.text()))
+    (std.text.from_utf8(said) ?? "").contains("\"sure\":true")
+}
+
+test "whoever asks how a transaction ended or what an account has hears whether the chain says so as well" {
+    let (f, l) = begun()?
+    provide { std.sys.Host } {
+        let file = std.sys.Fs.read("fixtures/real.bin")?
+        let r = std.bytes.Reader.new(file)
+        let programs: Vec<Vec<u8>> = []
+        for _ in 0..r.u32_le() ?? 0 { programs.push(read_piece(mut r) ?? []) }
+        f.others.put(TOKEN, Account { owner: SECOND_LOADER, lamports: SOL, data: programs[3].clone(), executable: true })
+    }
+    let mint = Vec.zeroed_u8(82)
+    mint[45] = 1
+    f.others.put(who(80), Account { owner: TOKEN, lamports: SOL, data: move mint, executable: false })
+    f.others.put(who(81), Account { owner: TOKEN, lamports: SOL, data: test_spl_token_data(who(80), who(1), 100, .None, .None), executable: false })
+    f.others.put(who(82), Account { owner: TOKEN, lamports: SOL, data: test_spl_token_data(who(80), who(2), 0, .None, .None), executable: false })
+    let slot = 101u64
+    assert endings(l, [1]) == "[{\"found\":true,\"slot\":$slot,\"ok\":true,\"sure\":false}]}"
+    // Nobody has confirmed yet what has run since the beginning. Wallet 3 is what the chain has said of it, and nobody has written to it.
+    l.somebody_asks(who(3))
+    f.serves(mut l, true)
+    assert l.bank.store.sure(who(1)) && !sure_of(l, who(1)) && l.bank.store.sure(who(3)) && sure_of(l, who(3))
+    // Now somebody has.
+    l.fill.run_base = l.fill.base + 1
+    f.sends(who(1), who(2), SOL, 2, false)
+    f.sends(who(3), who(2), 500 * SOL, 3, true)
+    // One that names the program of a launchpad may be one for the list of the explorer: this one sends some of a coin, and that one does not.
+    f.open.push(spec_t_tx_with_sig(who(1), [coins_on(who(1), 5)], who(99), 4))
+    f.moves(who(1), 0, 5_000)
+    let plain = sending(who(1), who(2), SOL)
+    plain.accounts.push((PUMP, false, false))
+    f.open.push(spec_t_tx_with_sig(who(1), [move plain], who(99), 9))
+    f.moves(who(1), 0, SOL + 5_000)
+    f.moves(who(2), SOL, 0)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    let slot = 102u64
+    assert endings(l, [2]) == "[{\"found\":true,\"slot\":$slot,\"ok\":true,\"sure\":true}]}" && endings(l, [4]) == endings(l, [2]) && endings(l, [9]) == endings(l, [2])
+    assert endings(l, [3]) == "[{\"found\":true,\"slot\":$slot,\"ok\":false,\"sure\":true}]}"
+    assert page_said(mut l, "/market/explorer/tx/${page_seal([4; 64])}").contains("\"ok\":true,\"sure\":true,\"kind\"") && sure_of(l, who(1)) && l.bank.store.balance(who(1)) == f.has(102, who(1))
+    // Nobody can run this one, and then nobody knows what the next ones do.
+    f.hides(who(1), who(2), 5)
+    f.sends(who(1), who(3), SOL, 6, false)
+    f.sends(who(1), who(3), 500 * SOL, 7, true)
+    f.open.push(spec_t_tx_with_sig(who(1), [coins_on(who(1), 6)], who(99), 8))
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    let slot = 103u64
+    assert endings(l, [6]) == "[{\"found\":true,\"slot\":$slot,\"ok\":true,\"sure\":false}]}" && endings(l, [5, 7]) == "[null,null]}" && !sure_of(l, who(1))
+    assert page_said(mut l, "/market/explorer/tx/${page_seal([8; 64])}").contains("\"ok\":true,\"sure\":false,\"kind\"")
+}

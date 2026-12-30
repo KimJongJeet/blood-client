@@ -804,7 +804,8 @@ priv fn rpc_push_unknown_account(mut out: std.bytes.Bytes, slot: u64, bank_hash_
 /// Emits one local SVM account payload JSON object for a pre-resolved store slot `place` at `slot`.
 /// `"bankHashVerified":true` is emitted ONLY when the block's computed `bank_hash` matched `BlockFooterV1.bank_hash` with zero gaps and zero
 /// unknown transactions. `"sure":true` says less: the account is non-stale, non-guessed and non-truncated, and either that hash is verified or
-/// the store is `current`, which means that every transaction up to `slot` has run here since the account was read from our own state server.
+/// the store is `current`, which means that every transaction up to `slot` has run here since the account was read from our own state server. After a new
+/// beginning it says so only of what nobody has written to, until a second run has confirmed the first one.
 priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, place: u64, batch_budget: u64, bank_hash_verified: bool) {
     if place == NO_PLACE {
         rpc_push_unknown_account(mut out, slot, bank_hash_verified)
@@ -813,7 +814,7 @@ priv fn rpc_push_account_at(mut out: std.bytes.Bytes, store: Store, slot: u64, p
 
     let k: view Kept = store.kept[place]
     let a: view Account = k.account
-    let sure = (bank_hash_verified || store.current) && !k.stale && !k.guessed && !k.vague
+    let sure = (bank_hash_verified || store.vouches(k)) && !k.stale && !k.guessed && !k.vague
     let stale = k.stale || k.guessed
 
     out.push_str("{\"slot\":")
@@ -896,7 +897,7 @@ priv fn Market.page_rpc_balance(m: Market, store: Store, addr: Key, include_toke
     let changed_slot: u64 = 0
     if known {
         let k: view Kept = store.kept[place]
-        sure = (bank_hash_verified || store.current) && !k.stale && !k.guessed && !k.vague
+        sure = (bank_hash_verified || store.vouches(k)) && !k.stale && !k.guessed && !k.vague
         stale = k.stale || k.guessed
         lamports = k.account.lamports
         changed_slot = k.changed
@@ -1696,7 +1697,8 @@ pub fn page_rpc_accounts_batch(store: Store, slot: u64, body: [u8]) -> Vec<u8> {
     page_rpc_accounts_batch_verified(store, slot, body, false)
 }
 
-/// `POST /market/rpc/statuses`: batch confirmation lookup for up to 256 base58 signatures in `m.explorer`.
+/// `POST /market/rpc/statuses`: batch confirmation lookup for up to 256 base58 signatures in `m.explorer`. Only if it is `sure` did a transaction
+/// end on the chain as `ok` says; otherwise all we know is that it is in the block.
 pub fn page_rpc_statuses_batch(m: Market, body: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(2_048)
     out.push_str("{\"slot\":")
@@ -1718,6 +1720,8 @@ pub fn page_rpc_statuses_batch(m: Market, body: [u8]) -> Vec<u8> {
                 out.push_u64(tx.slot)
                 out.push_str(",\"ok\":")
                 exp_push_bool(mut out, tx.ok)
+                out.push_str(",\"sure\":")
+                exp_push_bool(mut out, tx.sure)
                 out.push_byte('}')
                 emitted = true
             } else if m.explorer.get_sig(seal) is .Some((sig_slot, _, sig_ok)) {
@@ -1725,6 +1729,8 @@ pub fn page_rpc_statuses_batch(m: Market, body: [u8]) -> Vec<u8> {
                 out.push_u64(sig_slot)
                 out.push_str(",\"ok\":")
                 exp_push_bool(mut out, sig_ok)
+                out.push_str(",\"sure\":")
+                exp_push_bool(mut out, m.explorer.vouched(seal))
                 out.push_byte('}')
                 emitted = true
             }
