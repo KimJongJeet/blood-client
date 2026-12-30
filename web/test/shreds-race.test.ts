@@ -299,13 +299,13 @@ test("our rail asks for blocks beside the logs, and the other one gets the plain
   const program = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8";
   const asked = (id: string | null, early: boolean) => raceMod.raceRequests(id, early).blood.map((text) => JSON.parse(text) as { id: number; method: string; params: unknown[] });
   assert.deepEqual(asked(program, true).map(({ id, method, params }) => [id, method, params[0]]), [
-    [1, "logsSubscribe", { mentions: [program] }],
     [2, "bloodSpecSubscribe", { mentions: [program] }],
     [3, "blockSubscribe", { mentionsAccountOrProgram: program }],
   ]);
-  assert.deepEqual(asked(null, false).map(({ method, params }) => [method, params[0]]), [["logsSubscribe", "all"], ["blockSubscribe", "all"]]);
-  assert.equal((asked(program, false)[1].params[1] as { transactionDetails: string }).transactionDetails, "signatures");
-  assert.deepEqual(raceMod.raceRequests(program, true).competitor, [raceMod.raceRequests(program, true).blood[0]]);
+  assert.deepEqual(asked(null, false).map(({ method, params }) => [method, params[0]]), [["blockSubscribe", "all"]]);
+  assert.equal((asked(program, false)[0].params[1] as { transactionDetails: string }).transactionDetails, "signatures");
+  const [logs, ...others] = raceMod.raceRequests(program, true).competitor.map((text) => JSON.parse(text) as { method: string; params: unknown[] });
+  assert.deepEqual([logs.method, logs.params[0], others.length], ["logsSubscribe", { mentions: [program] }, 0]);
 });
 
 // ---------------------------------------------------------------------------

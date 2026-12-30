@@ -266,8 +266,8 @@ export function extractWsTxArrivals(rawMessage: string): ExtractedTxArrival[] {
 }
 
 /**
- * What the two rails ask for. Both want the logs. Blood is also asked for the signatures of a block as soon as
- * the node has it, and for those of its parts before that if `early` is wanted.
+ * What the two rails ask for. The other node sends the logs of a transaction. Ours has no logs, it sends the signatures of
+ * a block as soon as it has the block, and those of its parts before that if `early` is wanted.
  */
 export function raceRequests(
   programId: string | null,
@@ -277,7 +277,6 @@ export function raceRequests(
     JSON.stringify({ jsonrpc: "2.0", id, method, params });
   const filter = programId ? { mentions: [programId] } : "all";
   const processed = { commitment: "processed" };
-  const logs = ask(1, "logsSubscribe", [filter, processed]);
   const blocks = ask(3, "blockSubscribe", [
     programId ? { mentionsAccountOrProgram: programId } : "all",
     {
@@ -289,7 +288,7 @@ export function raceRequests(
     },
   ]);
   const spec = early ? [ask(2, "bloodSpecSubscribe", [filter, processed])] : [];
-  return { blood: [logs, ...spec, blocks], competitor: [logs] };
+  return { blood: [...spec, blocks], competitor: [ask(1, "logsSubscribe", [filter, processed])] };
 }
 
 /**
