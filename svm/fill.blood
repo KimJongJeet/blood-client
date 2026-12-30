@@ -612,17 +612,23 @@ priv fn Live.read_parcel(mut l: Live, i: u64, mut list: Vec<Key>) {
 priv fn Live.read_parcels(mut l: Live) {
     if l.fill.base == 0 { return }
     let start = std.perf.now_ns()
-    // What several blocks name goes into the same questions. The first of them is the one that counts.
+    // What several blocks name goes into the same questions. `firsts`: the block that was the first to name each of them.
     let list: Vec<Key> = []
-    let until = NO_PLACE
+    let firsts: Vec<u64> = []
     for i in 0..l.fill.parcels.len() {
         while l.fill.parcels[i].read < 2 && l.fill.parcels[i].wait <= l.fill.back {
             l.read_parcel(i, mut list)
-            until = less(until, l.fill.parcels[i].slot)
+            while firsts.len() < list.len() { firsts.push(l.fill.parcels[i].slot) }
         }
         if std.perf.now_ns() - start > FILL_READ_NS { break }
     }
-    l.ask_list(.Named, list, until)
+    // The blocks before that one do not wait for the answer. It is right however many of them have run by then.
+    let from: u64 = 0
+    while from < list.len() {
+        let to = less(from + ASK_MOST, list.len())
+        let _ = l.errand(.Named, list[from..to].to_vec(), 0, firsts[from])
+        from = to
+    }
 }
 
 /// Puts what the server knows into the store.
@@ -1008,9 +1014,10 @@ fn Live.step_all(mut l: Live, t: Transaction, raw: [u8], keys: [Key], writes: [b
     let o = if blind { unrun(.Unknown, true) } else { l.bank.run(raw) }
     l.bank.generous = true
     // Where nobody ever tells what has become of an account in doubt, what we have made of it is the best there is, and the doubt does not spread.
-    let known = (sure || l.fill.frozen && !blind) && !outcome_is_unknown(o) && !o.never_ran()
+    let trust = sure || l.fill.frozen && !blind
+    let known = trust && !outcome_is_unknown(o) && !o.never_ran()
     if sure && !known { l.told_odd(keys, seal, o) }
-    if sure && o.unpaid() && l.bank.store.sure(keys[0]) {
+    if trust && o.unpaid() && (l.fill.frozen || l.bank.store.sure(keys[0])) {
         // Whoever makes a block need not have looked whether there is somebody to pay for each transaction. One without does nothing, and costs nothing.
         l.fill.unpaid += 1
         stats.unknown += 1

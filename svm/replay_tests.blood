@@ -594,5 +594,7 @@ test "a replay does not guess for those who are in doubt" {
         let txs = [draft(who(31), [sending(who(31), who(33), 2 * SOL)], who(99)), draft(who(32), [sending(who(32), who(33), SOL)], who(99))]
         let _ = l.take(make_pipe_block_frame(1_001, 1_000, 1_800_000_001_000, who(9), txs, .None))
         assert l.bank.store.balance(who(33)) == if frozen { 2 * SOL } else { 4 * SOL }
+        // In a replay the first one is a transaction that nobody pays for. It has not left the others in doubt.
+        assert l.fill.unpaid == if frozen { 1 } else { 0 } && l.bank.store.sure(who(33)) == frozen
     }
 }

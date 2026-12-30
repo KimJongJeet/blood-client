@@ -111,6 +111,35 @@ test "an engine that starts from a snapshot knows every wallet that the blocks s
     assert l.bank.store.sure(who(3)) && l.bank.store.balance(who(3)) == 30 * SOL - 5_000
 }
 
+test "what a later block names is known however many blocks have run before its answer comes" {
+    let (f, l) = begun()?
+    // The first of two blocks needs nothing that is not there. It runs at once, the other one waits for a wallet.
+    f.sends(who(1), who(2), SOL, 40, false)
+    l.receive(f.shut())
+    f.sends(who(3), who(2), SOL, 41, false)
+    l.receive(f.shut())
+    l.fill_turn()
+    assert l.fill.at == 102 && !l.bank.store.knows(who(3))
+    f.serves(mut l, false)
+    assert l.fill.at == 103 && l.bank.store.sure(who(3)) && l.bank.store.sure(who(2)) && l.fill.shaky + l.fill.unknown == 0
+
+    // Two blocks name more than one question can hold: the first one waits for the first question only.
+    f.sends(who(1), who(10), SOL, 42, false)
+    l.receive(f.shut())
+    for n in 0..ASK_MOST { f.sends(who(1), who(100 + n.to_u8()), SOL / 100, 43 + n.to_u8(), false) }
+    l.receive(f.shut())
+    l.fill_turn()
+    let .Some((_, one)) = l.fill_next() else { assert false; return }
+    let .Some((_, other)) = l.fill_next() else { assert false; return }
+    l.fill_back(f.answers(move one))
+    l.fill_turn()
+    assert l.fill.at == 104
+    l.fill_back(f.answers(move other))
+    f.serves(mut l, false)
+    assert l.fill.at == 105 && l.fill.shaky + l.fill.unknown == 0
+    for n in 0..ASK_MOST { assert l.bank.store.sure(who(100 + n.to_u8())) }
+}
+
 test "a transaction whose payer has nothing is in a block, does nothing, and leaves nobody in doubt" {
     let (f, l) = begun()?
     f.open.push(spec_t_tx_with_sig(who(7), [sending(who(7), who(2), SOL)], who(99), 3))
