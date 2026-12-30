@@ -37,6 +37,7 @@ fn split(first: Key) -> StoredAccount {
 #[derive(Default)]
 struct Mock {
     slot: AtomicU64,
+    is_catching_up: AtomicBool,
     accounts: Mutex<HashMap<Key, Option<StoredAccount>>>,
     asked: Mutex<Vec<u8>>,
 }
@@ -57,12 +58,13 @@ impl Mock {
         self.asked.lock().unwrap().push(key[0]);
         let accounts = self.accounts.lock().unwrap();
         let known = accounts.get(&key);
+        let is_catching_up = self.is_catching_up.load(Ordering::SeqCst);
         json!({
             "slot": slot,
             "known": known.is_some(),
-            "sure": known.is_some(),
+            "sure": known.is_some() && !is_catching_up,
             "bankHashVerified": false,
-            "stale": false,
+            "stale": is_catching_up,
             "account": known.cloned().flatten().map(|row| json!({
                 "lamports": row.lamports,
                 "owner": encode_pubkey(&row.owner),
@@ -106,14 +108,27 @@ fn calls(db: &StateDb, slot: u64, program: Key, accounts: &[u8]) {
     block(db, slot, slot - 1, &keys);
 }
 
-/// What belongs to a program and has our address at 80.
-async fn ask(engine: &RpcEngine, method: &str, program: Key, mut config: Value) -> Value {
+/// What belongs to a program and has our address at 80, with everything that stands beside it.
+async fn answer(engine: &RpcEngine, method: &str, program: Key, mut config: Value) -> Value {
     config["encoding"] = json!("base64");
     config["filters"] = json!([{ "memcmp": { "offset": 80, "bytes": encode_pubkey(&US) } }]);
     let params = json!([encode_pubkey(&program), config]);
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let answer = engine.handle_post(&HeaderMap::new(), Bytes::from(body.to_string())).await;
-    read_response_json(answer).await.2["result"].clone()
+    read_response_json(answer).await.2
+}
+
+async fn ask(engine: &RpcEngine, method: &str, program: Key, config: Value) -> Value {
+    answer(engine, method, program, config).await["result"].clone()
+}
+
+/// The accounts that an answer shows as they were at a slot after its own.
+fn newer(answer: &Value) -> Vec<(u8, u64)> {
+    let slots = answer["blood"]["newerAccounts"].as_object().into_iter().flatten();
+    let mut newer: Vec<_> =
+        slots.map(|(key, slot)| (decode_pubkey(key).unwrap()[0], slot.as_u64().unwrap())).collect();
+    newer.sort_unstable();
+    newer
 }
 
 fn numbers(accounts: &Value) -> Vec<u8> {
@@ -147,7 +162,7 @@ async fn an_account_is_in_the_list_as_soon_as_the_engine_has_executed_its_block(
 
     // However often it is asked: the engine is behind this block, and then it is not.
     calls(&db, X + 2, fees(), &[6]);
-    for _ in 0..2 * TRIES {
+    for _ in 0..6 {
         assert_eq!((ours("processed").await, mock.asked()), (vec![1, 2, 3, 4], vec![6]));
     }
     mock.execute(X + 2, &[(6, Some(split(US)))]);
@@ -157,9 +172,9 @@ async fn an_account_is_in_the_list_as_soon_as_the_engine_has_executed_its_block(
     calls(&db, X + 3, fees(), &[3, 4, 7]);
     mock.execute(X + 3, &[(3, None), (4, None)]);
     assert_eq!((ours("processed").await, mock.asked()), (vec![1, 2, 6], vec![3, 4, 7]));
-    for asked in [vec![7], vec![7], vec![], vec![]] {
-        assert_eq!((ours("processed").await, mock.asked()), (vec![1, 2, 6], asked));
-    }
+    assert_eq!((ours("processed").await, mock.asked()), (vec![1, 2, 6], vec![]));
+    tokio::time::sleep(AGAIN).await;
+    assert_eq!((ours("processed").await, mock.asked()), (vec![1, 2, 6], vec![7]));
     calls(&db, X + 4, fees(), &[7]);
     mock.execute(X + 4, &[(7, Some(split(US)))]);
     assert_eq!((ours("processed").await, mock.asked()), (vec![1, 2, 6, 7], vec![7]));
@@ -173,6 +188,25 @@ async fn an_account_is_in_the_list_as_soon_as_the_engine_has_executed_its_block(
 }
 
 #[tokio::test]
+async fn no_account_is_lost_while_the_engine_catches_up() {
+    let mock = Arc::new(Mock::default());
+    let (engine, db, _dir) = build_engine(mock.start().await, "");
+    snapshot(&db, X, &[([1; 32], split(US))]);
+    let new: Vec<u8> = (2..=250).collect();
+    calls(&db, X + 1, fees(), &new);
+    mock.execute(X + 1, &new.iter().map(|n| (*n, Some(split(US)))).collect::<Vec<_>>());
+    mock.is_catching_up.store(true, Ordering::SeqCst);
+
+    // It is sure of nothing, so it is asked only once for each question.
+    for part in [&new[..100], &new[100..200], &new[200..], &[], &[]] {
+        assert_eq!((ours(&engine, "processed").await, mock.asked()), (vec![1], part.to_vec()));
+    }
+    mock.is_catching_up.store(false, Ordering::SeqCst);
+    tokio::time::sleep(AGAIN).await;
+    assert_eq!((ours(&engine, "processed").await, mock.asked()), ((1..=250).collect(), new));
+}
+
+#[tokio::test]
 async fn the_accounts_of_now_stand_at_their_places_in_the_pages() {
     let mock = Arc::new(Mock::default());
     let (engine, db, _dir) = build_engine(mock.start().await, "");
@@ -180,17 +214,20 @@ async fn the_accounts_of_now_stand_at_their_places_in_the_pages() {
     calls(&db, X + 1, fees(), &[1, 3, 4, 5, 9]);
     mock.execute(X + 1, &[1, 3, 5, 9].map(|n| (n, Some(split(US)))));
     mock.execute(X + 1, &[(4, None)]);
+    // Each page says which of its accounts are from a later slot than all others, and which it no longer has for that.
     for (limit, commitment, expected) in [
-        (3, "processed", vec![vec![1, 2, 3], vec![5, 6, 8], vec![9]]),
-        (7, "processed", vec![vec![1, 2, 3, 5, 6, 8, 9]]),
-        (3, "confirmed", vec![vec![2, 4, 6], vec![8]]),
+        (3, "processed", vec![(vec![1, 2, 3], vec![1, 3]), (vec![5, 6, 8], vec![4, 5]), (vec![9], vec![9])]),
+        (7, "processed", vec![(vec![1, 2, 3, 5, 6, 8, 9], vec![1, 3, 4, 5, 9])]),
+        (3, "confirmed", vec![(vec![2, 4, 6], vec![]), (vec![8], vec![])]),
     ] {
         let mut key = Value::Null;
-        for (i, page) in expected.iter().enumerate() {
+        for (i, (page, of_now)) in expected.iter().enumerate() {
             let config = json!({ "commitment": commitment, "limit": limit, "paginationKey": key });
-            let answer = ask(&engine, "getProgramAccountsV2", fees(), config).await;
-            assert_eq!(numbers(&answer["accounts"]), *page, "{limit} {commitment}");
-            key = answer["paginationKey"].clone();
+            let answer = answer(&engine, "getProgramAccountsV2", fees(), config).await;
+            assert_eq!(numbers(&answer["result"]["accounts"]), *page, "{limit} {commitment}");
+            let slots: Vec<_> = of_now.iter().map(|n| (*n, X + 1)).collect();
+            assert_eq!(newer(&answer), slots, "{limit} {commitment} {page:?}");
+            key = answer["result"]["paginationKey"].clone();
             assert_eq!(key.is_null(), i + 1 == expected.len(), "{limit} {commitment} {page:?}");
         }
     }

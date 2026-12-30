@@ -10,14 +10,15 @@
 
 use super::*;
 use crate::db::{End, Page, Place, Wanted};
+use std::collections::BTreeMap;
 use tokio::time::{timeout_at, Instant};
 
 type Key = [u8; 32];
 
 /// So long a question waits for the engine. What has not come by then is in the answer to a later one.
 const WAIT: Duration = Duration::from_millis(700);
-/// So often the engine is asked for an account that it does not know.
-const TRIES: u8 = 3;
+/// So long nobody asks for an account again that the engine was not sure of.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// What the engine has said, by program. Each program has a lock of its own: whoever comes second finds what the first
 /// one has asked for, and nobody waits for the accounts of another program.
@@ -30,8 +31,8 @@ struct Answer {
     /// The newest block that had called the program with this account when it was asked for.
     called: u64,
     now: Option<Now>,
-    /// So often in a row the engine did not know it.
-    in_vain: u8,
+    /// When it is asked for again, because the engine was not sure of it.
+    again: Option<Instant>,
 }
 
 /// The slot at which an account was seen, and the account, if there was one.
@@ -62,8 +63,9 @@ impl RpcEngine {
     /// Asks for all accounts that were called since they were asked for, the newest first. `None` if the engine does
     /// not answer.
     async fn ask_engine(&self, called: &[(Key, u64)], answers: &mut Answers) -> Option<()> {
+        let now = Instant::now();
         let is_open = |(key, called): &&(Key, u64)| {
-            answers.get(key).is_none_or(|last| last.called < *called || (1..TRIES).contains(&last.in_vain))
+            answers.get(key).is_none_or(|last| last.called < *called || last.again.is_some_and(|again| again <= now))
         };
         let open: Vec<_> = called.iter().filter(is_open).copied().collect();
         for part in open.chunks(MAX_ACCOUNTS_BATCH) {
@@ -71,24 +73,31 @@ impl RpcEngine {
             let text = "text/plain; charset=utf-8";
             let answer = self.post_node_json("/market/rpc/accounts", text, keys.into_bytes(), true).await?;
             let rows = answer.get("accounts")?.as_array().filter(|rows| rows.len() == part.len())?;
+            let (mut sure, mut unsure) = (0, 0);
             for ((key, called), row) in part.iter().zip(rows) {
                 let slot = json_u64_any(row, &["slot"]).unwrap_or(0);
                 if slot < *called {
                     // It has not executed this block yet, or never will.
                     continue;
                 }
-                let last = answers.entry(*key).or_insert(Answer { called: 0, now: None, in_vain: 0 });
+                let last = answers.entry(*key).or_insert(Answer { called: 0, now: None, again: None });
+                last.called = *called;
                 if let Some((slot, row)) = sure_account_of_engine(row, slot) {
                     let row = row.filter(|row| row.lamports > 0).map(|mut row| {
                         // The engine does not tell it, but whatever a transaction writes gets this one.
                         row.rent_epoch = u64::MAX;
                         Arc::new(row)
                     });
-                    (last.now, last.in_vain) = (Some((slot, row)), 0);
+                    (last.now, last.again) = (Some((slot, row)), None);
+                    sure += 1;
                 } else {
-                    last.in_vain = if last.called == *called { last.in_vain + 1 } else { 1 };
+                    last.again = Some(now + AGAIN);
+                    unsure += 1;
                 }
-                last.called = *called;
+            }
+            if sure == 0 && unsure > 0 {
+                // It is sure of nothing while it catches up with the chain. There is no use in asking for more then.
+                break;
             }
         }
         Some(())
@@ -96,7 +105,8 @@ impl RpcEngine {
 }
 
 /// Shows the accounts of a page as they are now, as far as that is `newer` than the slot of the page. It begins
-/// behind `after` and has at most so many `rows`.
+/// behind `after` and has at most so many `rows`. Returned are the slots of the accounts for which it does so: of
+/// those that are in the page now, and of those that are not in it any more.
 pub(super) fn renew(
     page: &mut Page,
     newer: &HashMap<Key, Now>,
@@ -104,23 +114,35 @@ pub(super) fn renew(
     after: Option<Place>,
     wanted: &Wanted,
     rows: usize,
-) {
+) -> BTreeMap<Key, u64> {
+    let mut slots = BTreeMap::new();
     if newer.is_empty() {
-        return;
+        return slots;
     }
     let is_newer = |(at, _): &Now| *at > slot;
-    page.rows.retain(|(key, _)| !newer.get(key).is_some_and(is_newer));
+    page.rows.retain(|(key, _)| {
+        let now = newer.get(key).filter(|now| is_newer(now));
+        slots.extend(now.map(|(at, _)| (*key, *at)));
+        now.is_none()
+    });
     let (after, next) = (after.map(|place| place.key), page.next.map(|place| place.key));
     let is_here = |key: &Key| after.is_none_or(|after| *key > after) && next.is_none_or(|next| *key <= next);
     let of_now = newer.iter().filter(|(key, now)| is_newer(now) && is_here(key));
-    let of_now = of_now.filter_map(|(key, (_, row))| Some((*key, row.clone().filter(|row| wanted.fits(row))?)));
-    page.rows.extend(of_now);
+    for (key, (at, row)) in of_now {
+        if let Some(row) = row.clone().filter(|row| wanted.fits(row)) {
+            slots.insert(*key, *at);
+            page.rows.push((*key, row));
+        }
+    }
     page.rows.sort_unstable_by_key(|(key, _)| *key);
     if page.rows.len() > rows {
         page.rows.truncate(rows);
         page.next = page.rows.last().map(|(key, _)| Place { amount: 0, key: *key });
         page.end = End::Rows;
+        let next = page.next.map(|place| place.key);
+        slots.retain(|key, _| next.is_some_and(|next| *key <= next));
     }
+    slots
 }
 
 #[cfg(test)]

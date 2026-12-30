@@ -316,7 +316,7 @@ impl RpcEngine {
                 }
                 let is_quick = most.is_quick();
                 let mut page = picture.page(&wanted, after, &Most { rows, ..most })?;
-                newer::renew(&mut page, &newer, picture.slot, after, &wanted, rows);
+                let newer = newer::renew(&mut page, &newer, picture.slot, after, &wanted, rows);
                 let Page { mut rows, next, end, .. } = page;
                 match end {
                     End::Bytes if is_quick => return Ok(None),
@@ -330,13 +330,13 @@ impl RpcEngine {
                 }
                 let accounts = encode_account_list(picture, &rows, encoding, data_slice)?;
                 let next = next.map(|place| page_key(by_mint, picture.slot, place));
-                Ok(Some(Ok((accounts, next, amount == Amount::Any && !picture.knows_empty))))
+                Ok(Some(Ok((accounts, next, amount == Amount::Any && !picture.knows_empty, newer))))
             })
             .await;
 
-        let (slot, accounts, next, left_out) = match found {
-            Ok((slot, Ok((Ok(accounts), next, left_out)))) => (slot, accounts, next, left_out),
-            Ok((_, Ok((Err(msg), _, _)))) => return refuse(id, msg),
+        let (slot, accounts, next, left_out, newer) = match found {
+            Ok((slot, Ok((Ok(accounts), next, left_out, newer)))) => (slot, accounts, next, left_out, newer),
+            Ok((_, Ok((Err(msg), ..)))) => return refuse(id, msg),
             Ok((slot, Err(EMPTY_UNKNOWN_MSG))) => {
                 let data = json!({ "exactSlot": slot, "tip": self.db.indexed_slot().max(slot) });
                 return err_outcome_with_data(id, ERR_ACCOUNT_STALE, EMPTY_UNKNOWN_MSG, data, "blood-state");
@@ -358,6 +358,11 @@ impl RpcEngine {
         if let Some(before) = page_before.filter(|before| *before != slot) {
             // What had another amount then can be on both pages or on none.
             note.insert("pageBeforeSlot".to_string(), json!(before));
+        }
+        if !newer.is_empty() {
+            // The list shows these as they were at a slot after its own, or no longer has them because of that.
+            let slots: Map<_, _> = newer.iter().map(|(key, slot)| (encode_pubkey(key), json!(slot))).collect();
+            note.insert("newerAccounts".to_string(), Value::Object(slots));
         }
         with_note(ok_outcome(id, result, "blood-state"), note)
     }
