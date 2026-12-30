@@ -49,7 +49,7 @@ export function Pools() {
     <Panorama title="Pools" lead="Fill a pool with two tokens. Every swap pays you." show={fountain} whole card={<OpenPool />}>
       {list.length > 0 && (
         <div className="w-[min(430px,calc(100vw-48px))] overflow-hidden rounded-[17px] border border-white/14 bg-[#0a0a0b]">
-          <ul>{rows(list.slice(0, SHOWN))}</ul>
+          <ul className="lg:[@media(height<700px)]:[&>li:nth-child(n+3)]:hidden">{rows(list.slice(0, SHOWN))}</ul>
           {list.length > SHOWN && (
             <button type="button" onClick={() => setOpen(true)} className="flex h-12 w-full items-center justify-center border-t border-white/10 text-[16px] font-semibold text-white/80 transition-colors hover:bg-blood/20 hover:text-white">
               All {list.length} pools
