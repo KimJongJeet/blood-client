@@ -51,8 +51,8 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 
 | | |
 | --- | --- |
-| JSON-RPC | `https://rpc.bloodclient.app`, or the server itself without the CDN and its daily limit: `https://node.bloodclient.app/state/rpc` |
-| WebSocket | `wss://rpc.bloodclient.app/ws`, or `wss://node.bloodclient.app/state/ws` |
+| JSON-RPC | `https://node.bloodclient.app/state/rpc` |
+| WebSocket | `wss://node.bloodclient.app/state/ws` |
 | Yellowstone gRPC | `https://grpc.bloodclient.app:443` |
 | ShredStream | `https://shreds.bloodclient.app:443` |
 
@@ -64,7 +64,7 @@ Every account answer of the RPC carries a slot, `context.slot`. The value is exa
 | **Built and tested, not live** | Version 2 of the swap program, the Prop-AMM<br>Parallel execution of whole blocks, bank hash included<br>Checking the vote certificates of Alpenglow<br>The regional relay (`blood-edge/`) |
 | **Not yet** | Running every transaction of the chain, and with it a bank hash of our own that matches the chain's<br>Voting |
 
-As long as not every transaction runs here, the outcome of the others is not known here either, and the RPC says so: `getTransaction` gives such a transaction with `meta: null`, `getSignatureStatuses` answers with the error `-32016`. The same goes for logs and for the streams: what was not run is not sent, and never shown as a success.
+A block brings transactions, but not how they ended, and not every one of them runs here. The validators' snapshots tell it about a minute later, and it counts once two of them say the same. Until then `getTransaction` answers with `meta: null`, and `getSignatureStatuses` with `null`, as for a transaction that is in no block. With `includeUnverified: true` it says that the transaction is in a block and that its outcome is not known. After that, `meta` has the error and the fee. Balances and logs are not recorded, so they stay empty. What is not known is never shown as a success.
 
 Transactions with a Jito tip also go to Jito's block engine, which is where validators take them from. The speed comparisons on [`/race`](https://bloodclient.app/race) and [`/rpc`](https://bloodclient.app/rpc) ask another RPC, the one you pick, from your browser and only when you press the button. Apart from that, nothing here asks another service.
 
