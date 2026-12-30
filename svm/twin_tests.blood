@@ -427,6 +427,33 @@ test "what was wrong without anybody knowing is put right and counted" {
     assert !holds(f.asked, who(5))
 }
 
+test "a second run that is in doubt about most of what the live engine is sure of changes nothing of it" {
+    let (f, l) = begun()?
+    for i in 0..4 { f.sends(who(1), who(2), SOL, 7 + i.to_u8(), false); f.sends(who(3), who(4), SOL, 17 + i.to_u8(), false); l.receive(f.shut()) }
+    f.serves(mut l, true)
+    assert l.fill.at == 105 && l.bank.store.sure(who(1)) && l.bank.store.sure(who(2)) && l.bank.store.sure(who(3)) && l.bank.store.sure(who(4))
+    f.at = 103
+    for ripe in [false, true] {
+        let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?
+        for slot in 101..=105 { second.receive(f.blocks[slot - 100]) }
+        f.serves(mut second, false)
+        let .Some(hand) = second.hand_over() else { assert false; return }
+        // The server said something wrong about one wallet, and nothing certain about others. Of one the live engine is in doubt itself.
+        let at = hand.store.place(who(2))
+        hand.store.kept[at].account.lamports += 77
+        for i in 0..hand.store.kept.len() {
+            let one = hand.store.kept[i].key
+            if !ripe && one != who(2) && one != who(4) { hand.store.spoil(one) }
+        }
+        l.bank.store.spoil(who(4))
+        let (runs, right) = (l.fill.runs, l.doubts.right)
+        l.take_over(mut hand)
+        assert l.bank.store.sure(who(1)) && l.bank.store.sure(who(2)) && l.bank.store.sure(who(3)) && l.bank.store.sure(who(4))
+        assert l.bank.store.balance(who(2)) == f.has(105, who(2)) + (if ripe { 77 } else { 0 })
+        assert l.doubts.wrong == (if ripe { 1 } else { 0 }) && l.fill.unripe == 1 && l.fill.runs == runs + (if ripe { 1 } else { 0 }) && (l.doubts.right > right) == ripe
+    }
+}
+
 test "the next run waits for a younger snapshot" {
     let (f, _) = begun()?
     let second = second_live(b"SysvarC1ock11111111111111111111111111111111", std.crypto.SipKey.from_bytes([8; 16]), 1)?

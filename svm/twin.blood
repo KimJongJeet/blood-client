@@ -162,15 +162,23 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     let gone: Vec<bool> = Vec.with_capacity(hand.store.kept.len())
     for _ in 0..hand.store.kept.len() { gone.push(false) }
     for place in hand.store.free { gone[place] = true }
+    // Just after it has begun again, the state server may call a snapshot whole that is not. A run on such a one is in doubt about most accounts, and what
+    // it is sure of is no better: then the live engine keeps whatever it is sure of itself.
+    let (firm, soft) = (0u64, 0u64)
+    for i in 0..hand.store.kept.len() {
+        if gone[i] || hand.store.kept[i].key.native() || !l.bank.store.sure(hand.store.kept[i].key) { continue }
+        if no_doubt(hand.store.kept[i]) { firm += 1 } else { soft += 1 }
+    }
+    let ripe = firm >= soft
     let told: Vec<Key> = []
     let (right, wrong, cured, fresh) = (0u64, 0u64, 0u64, 0u64)
     for i in 0..hand.store.kept.len() {
         if gone[i] { continue }
         let key = hand.store.kept[i].key
-        if key.native() { continue }
+        if key.native() || !ripe && l.bank.store.sure(key) { continue }
         // What the chain says about itself we only follow roughly: nobody tells us the hash of a bank.
         let own = holds(SYSVARS_READ, key) || key == SLOT_HISTORY
-        let sure = !hand.store.kept[i].stale && !hand.store.kept[i].guessed && !hand.store.kept[i].vague
+        let sure = no_doubt(hand.store.kept[i])
         let place = l.bank.store.place(key)
         if place == NO_PLACE {
             l.bank.store.put_at(key, std.mem.replace(mut hand.store.kept[i].account, nobody()), hand.base)
@@ -206,6 +214,12 @@ pub fn Live.take_over(mut l: Live, mut hand: Hand) {
     l.doubts.right += right
     l.doubts.wrong += wrong
     l.confirm_keys(told)
+    if !ripe {
+        l.fill.unripe += 1
+        l.fill.cured += cured
+        l.fill.notes.push("second run: from ${hand.base} to ${hand.at} in ${hand.took_ms} ms: it is in doubt about $soft of ${firm + soft} accounts that the live engine is sure of, so those stay as they are; $cured others no longer in doubt")
+        return
+    }
     // What nobody has written to since the snapshot is compared with that one itself.
     l.fill.check = []
     for one in l.bank.store.kept {
@@ -226,6 +240,9 @@ fn Store.prove(mut s: Store, key: Key, slot: u64) {
     let place = s.place(key)
     if place != NO_PLACE { s.kept[place].proven = std.num.max(s.kept[place].proven, slot) }
 }
+
+/// Whether there is no doubt about it.
+priv fn no_doubt(k: view Kept) -> bool { !k.stale && !k.guessed && !k.vague }
 
 priv fn nobody() -> Account { Account { owner: SYSTEM, lamports: 0, data: [], executable: false } }
 

@@ -174,6 +174,8 @@ pub struct Fill {
     /// had otherwise.
     runs: u64 = 0
     late: u64 = 0
+    /// How many second runs were in doubt about most of what the live engine was sure of.
+    unripe: u64 = 0
     run_base: u64 = 0
     run_at: u64 = 0
     run_ms: u64 = 0
@@ -1341,5 +1343,5 @@ pub fn Fill.report(f: Fill) -> str {
 pub fn Fill.text(f: Fill) -> str {
     if !f.on() { return "" }
     let phase = match f.phase { .Off => "off", .Look => "look", .Fetch => "fetch", .Read => "read", .Run => "run" }
-    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()},\"secondRuns\":${f.runs},\"secondLate\":${f.late},\"secondFrom\":${f.run_base},\"secondTo\":${f.run_at},\"secondMs\":${f.run_ms},\"secondStopUs\":${f.run_us},\"cured\":${f.cured},\"toCompare\":${f.check.len()}"
+    ",\"fill\":\"$phase\",\"line\":${f.parcels.len()},\"base\":${f.base},\"newest\":${f.newest},\"caughtUp\":${f.caught},\"accountsRead\":${f.read},\"lost\":${f.shaky_failed + f.unknown},\"mendedAccounts\":${f.mended},\"coinsToCheck\":${f.coins.len()},\"secondRuns\":${f.runs},\"secondLate\":${f.late},\"secondUnripe\":${f.unripe},\"secondFrom\":${f.run_base},\"secondTo\":${f.run_at},\"secondMs\":${f.run_ms},\"secondStopUs\":${f.run_us},\"cured\":${f.cured},\"toCompare\":${f.check.len()}"
 }
