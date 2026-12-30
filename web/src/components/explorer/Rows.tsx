@@ -14,7 +14,7 @@ import { coinName, did, sol } from "@/lib/explorer-words";
 import { count, short } from "@/lib/format";
 import { age, dollars } from "@/lib/money";
 
-// What the pages of the explorer have in common: one list, one kind of row, and one table of what only few want to know.
+// What the pages of the explorer have in common: one list, one kind of row, and one table of what proves that it is real.
 
 /** How a time is written where it has to be exact. */
 export const TIME: Intl.DateTimeFormatOptions = { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false };
