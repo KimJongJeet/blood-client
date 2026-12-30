@@ -114,7 +114,9 @@ The package refuses every signer that you have not named. Name the leader of the
 bash svm/sbpf-suite/run.sh
 ```
 
-[svm/sbpf-suite](svm/sbpf-suite/README.md) has the table that it prints, and says what the suite covers and what it does not. The node itself does not run on the JIT yet.
+In 22 of the 32 benchmarks that their crate has, our JIT is faster than theirs, by up to 11.8x. In nine it is slower, most of all where a program does little else than call its host. `bash svm/sbpf-suite/speed.sh` measures it again on your machine.
+
+[svm/sbpf-suite](svm/sbpf-suite/README.md) has both tables, and says how they were measured, what the suite covers and what it does not. The node itself does not run on the JIT yet.
 
 ## The swap program
 
@@ -169,7 +171,7 @@ starts a node of your own and the site on http://localhost:4710. The node finds 
 ```sh
 bash node/blood.sh test                                # the node
 bash svm/blood.sh test                                 # the virtual machine and the engine
-node svm/conformance/runner.mjs                        # the virtual machine against Firedancer's test vectors
+node svm/conformance/runner.mjs                        # the virtual machine: 62 tests of our own, in Firedancer's format
 bash svm/sbpf-suite/run.sh                             # the JIT in Solana's own sBPF test suite
 npm run amm test                                       # the swap program, formulas and LiteSVM
 bash propamm/propamm.sh test                           # the Prop-AMM

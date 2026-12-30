@@ -66,8 +66,8 @@ export function SvmAndState() {
         </P>
         <Source name="charge" />
         <P>
-          The test vectors of Firedancer, another client of Solana, run against this machine. They lie in{" "}
-          <C>svm/conformance</C>.
+          62 test vectors run against this machine. We wrote them ourselves, in the format of Firedancer, another client
+          of Solana. They lie in <C>svm/conformance</C>.
         </P>
         <Callout look="open" title="Not there yet">
           <p>

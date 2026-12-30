@@ -1,5 +1,5 @@
 /**
- * Deterministic Firedancer `protosol`-encoded conformance vector suite (60 vectors)
+ * Deterministic Firedancer `protosol`-encoded conformance vector suite (62 vectors, all of our own)
  * + live directory loader (`--dir <path-to-firedancer-test-vectors>`) for `.fix` files.
  *
  * Covers all 4 core SVM conformance schemas:
@@ -7,7 +7,7 @@
  *   2. `sol_compat_vm_validate_v1` (14 vectors: sBPF v0-v3 verifier rules, r10 alignment, shifts, div-by-0, LDDW jump, CALLX)
  *   3. `sol_compat_vm_interp_v1`   (18 vectors: ALU64/ALU32 sign/zero ext, v2 SDIV/SREM/UHMUL/SHMUL/HOR64, shifts, endian,
  *                                   memory bounds, stack frames/depth 64, CALLX truncation & OOB, v3 call-into-LDDW runtime fault)
- *   4. `sol_compat_syscall_v1`     (16 vectors: SHA-256, Keccak-256, SHA-512, BLAKE3 disabled vs feature-gated multi-chunk,
+ *   4. `sol_compat_syscall_v1`     (18 vectors: SHA-256, Keccak-256, SHA-512, BLAKE3 disabled vs feature-gated multi-chunk,
  *                                   memcpy/memmove overlap, PDA derivation, Ed25519 curve ops, CPI C & Rust ABI, PDA signer CPI,
  *                                   CPI privilege escalation, native System transfer CPI, disallowed loader CPI)
  */
@@ -623,7 +623,7 @@ function syscallCase(id, category, { vm_ctx = {}, instr_ctx = {}, syscall_invoca
 }
 
 // ---------------------------------------------------------------------------
-// 60 Golden Protosol-Encoded Conformance Vectors
+// 62 Golden Protosol-Encoded Conformance Vectors, all of our own
 // ---------------------------------------------------------------------------
 
 export function buildGoldenVectors() {
