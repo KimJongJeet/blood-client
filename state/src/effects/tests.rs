@@ -720,7 +720,7 @@ fn a_transaction_counts_only_with_the_result_that_the_peers_tell() {
     }
     // Nobody has told it yet.
     let (report, counting) = with(|blocks, _| blocks.get_mut(&102).unwrap()[0].ending = None);
-    assert_eq!((report.other_result, counting), (1, [vec![], vec![1], vec![0]]));
+    assert_eq!((report.no_result, report.other_result, counting), (1, 0, [vec![], vec![1], vec![0]]));
 }
 
 #[test]

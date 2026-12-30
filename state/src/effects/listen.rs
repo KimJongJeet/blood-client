@@ -25,14 +25,15 @@ use tracing::{info, warn};
 /// Between two questions if there is no new block, and if there was no answer.
 const NEXT_BLOCK: Duration = Duration::from_millis(200);
 const NO_ANSWER: Duration = Duration::from_secs(2);
-/// So long the judge waits behind a layer for the last blocks up to it, and for the results that come with it.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// So long the judge waits behind a layer for the last blocks up to it, and for their results. The second peer can tell
+/// those up to a minute after the first one. Without them it could believe little of what came before.
+const PATIENCE: Duration = Duration::from_secs(120);
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
 /// So many blocks we ask for at once if there is more than one. On a busy machine an answer can take seconds.
 const MOST_AT_ONCE: u64 = 8;
-/// So many bytes may wait, which is about a thousand blocks.
-const MOST_WAITING: usize = 256 * 1024 * 1024;
+/// So many bytes may wait, which is about 1,500 blocks. A window with the time that the judge waits has up to a thousand.
+const MOST_WAITING: usize = 512 * 1024 * 1024;
 
 /// The blocks that wait, each one packed.
 pub(super) type Waiting = Mutex<BTreeMap<u64, Vec<u8>>>;
@@ -195,6 +196,7 @@ fn tell(report: &Report, after: u64, up_to: u64, took: Duration) {
         transactions = report.txs,
         told = report.told,
         counted = report.counted,
+        no_result = report.no_result,
         other_result = report.other_result,
         other_sum = report.other_sum,
         no_decimals = report.no_decimals,

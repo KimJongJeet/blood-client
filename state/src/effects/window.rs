@@ -45,7 +45,8 @@ pub(super) struct Report {
     /// So many of them the engine has told, and so many of those count.
     pub told: usize,
     pub counted: usize,
-    /// Those that ended otherwise than the peers say, or whose result nobody has told us.
+    /// Those whose result nobody has told us, and those that ended otherwise than the peers say.
+    pub no_result: usize,
     pub other_result: usize,
     /// Those that do not take just their fee.
     pub other_sum: usize,
@@ -288,17 +289,16 @@ impl<'a> Window<'a> {
         let sum = |of: fn(&Change) -> u64| changes.iter().map(|change| u128::from(of(change))).sum::<u128>();
         let takes_its_fee = effect.fee == parsed.fee
             && sum(|change| change.before.lamports) == sum(|change| change.after.lamports) + u128::from(parsed.fee);
-        let ends_as_told = match self.results.of(tx.slot, tx.tx_index)? {
-            (true, err) => is_same(err.as_deref(), effect.err),
-            (false, _) => false,
-        };
+        let (is_known, err) = self.results.of(tx.slot, tx.tx_index)?;
+        let ends_as_told = is_known && is_same(err.as_deref(), effect.err);
         let mut has_decimals = true;
         for purse in &mut effect.purses {
             has_decimals &= self.name_decimals(purse);
         }
         self.report.told += 1;
         self.report.other_sum += usize::from(!takes_its_fee);
-        self.report.other_result += usize::from(!ends_as_told);
+        self.report.no_result += usize::from(!is_known);
+        self.report.other_result += usize::from(is_known && !ends_as_told);
         self.report.no_decimals += usize::from(!has_decimals);
         let named = keys.iter().zip(changes).filter(|(key, _)| **key != INSTRUCTIONS_SYSVAR);
         self.judge.hear(named, takes_its_fee && ends_as_told);
