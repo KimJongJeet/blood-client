@@ -69,7 +69,7 @@ pub enum FillPhase {
 
 /// What a question is about.
 @derive(Copy, Eq)
-priv enum Aim { Look, Block, Start, Named, Side, Count, Void }
+priv enum Aim { Look, Block, Start, Named, Side, Count, Purse, Void }
 
 /// A block that has not been run. `read`: whether its lookup tables were asked for, and everything else that it names. It runs when question `wait` is
 /// answered. `dark`: some of its lookup tables were not there, or too short, when it was read.
@@ -922,6 +922,14 @@ pub fn Live.side_next(mut l: Live) -> Option<Ask> {
     if keys.len() < ASK_MOST / 2 && l.fill.caught { l.pick_sick(mut keys) }
     if keys.len() < ASK_MOST / 2 && l.fill.caught { l.pick_coins(mut keys, mut coins) }
     if keys.len() < ASK_MOST / 2 && l.fill.caught { l.pick_pools(mut keys) }
+    if keys.len() == 0 && l.fill.caught && l.market.odd.len() > 0 {
+        let whose: Vec<Key> = []
+        l.pick_purses(mut keys, mut whose)
+        if keys.len() > 0 {
+            l.fill.side.push(Errand { number: 0, aim: .Purse, keys: keys.clone(), block: 0, until, coins: move whose })
+            return .Some(Ask { keys: move keys, least: 0 })
+        }
+    }
     while keys.len() < ASK_MOST {
         let .Some(one) = l.fill.check.try_pop() else { break }
         if l.bank.store.sure(one) && l.bank.store.touched(one) <= l.fill.newest && !l.fill.asked.contains(one) && !holds(keys, one) { keys.push(one) }
@@ -948,6 +956,7 @@ priv fn Live.side_unsent(mut l: Live) {
 priv fn Live.side_lost(mut l: Live, errand: Errand) {
     l.fill.side_pause = std.perf.now_ns() + FILL_PAUSE_NS
     if errand.aim == .Count { l.fill.counted = 0; return }
+    if errand.aim == .Purse { for i in 0..errand.keys.len() { l.market.odd.push((errand.coins[2 * i], errand.coins[2 * i + 1])) }; return }
     for one in errand.keys {
         if l.fill.asked.get_cloned(one) == .Some(NO_PLACE) { let _ = l.fill.asked.remove(one) }
         if l.bank.store.knows(one) { l.bank.store.sick.push(one) } else { l.later(one) }
@@ -1013,6 +1022,51 @@ priv fn Live.pick_pools(mut l: Live, mut keys: Vec<Key>) {
     }
 }
 
+/// Adds the token accounts of wallets that have too much of a coin in the books, and in `whose` the coin and the wallet of each. They do not come into the
+/// store, for no transaction needs them. If the store has one already, it says what is in there.
+priv fn Live.pick_purses(mut l: Live, mut keys: Vec<Key>, mut whose: Vec<Key>) {
+    while keys.len() + 2 <= ASK_MOST {
+        let .Some(one) = l.market.odd.try_pop() else { return }
+        let (mint, who) = one
+        // One that lies on the disk is looked at when it comes back. And what belongs to a program was never guessed.
+        if l.market.find(mint) is .None || !on_curve(who.bytes) { continue }
+        let program = l.bank.store.owner(mint) ?? SYSTEM
+        for token in [TOKEN, TOKEN_2022] {
+            if program != token && (program == TOKEN || program == TOKEN_2022) { continue }
+            let purse = purse_of(who, mint, token)
+            if l.bank.store.sure(purse) { l.market.set_amount(mint, who, l.bank.store.holds_coins(purse)); continue }
+            if l.bank.store.knows(purse) { continue }
+            keys.push(purse)
+            whose.push(mint)
+            whose.push(who)
+        }
+    }
+}
+
+/// What the chain says of these token accounts is what their wallets have. One that a transaction has named since is in the store.
+priv fn Live.set_purses(mut l: Live, answer: Answer, errand: Errand) {
+    if answer.since() < std.num.max(l.fill.base, l.bank.store.swept) { return }
+    let i: u64 = 0
+    while i < errand.keys.len() {
+        let (mint, who) = (errand.coins[2 * i], errand.coins[2 * i + 1])
+        let (sum, told) = (0u64, true)
+        while i < errand.keys.len() && errand.coins[2 * i] == mint && errand.coins[2 * i + 1] == who {
+            if l.bank.store.sure(errand.keys[i]) { sum += l.bank.store.holds_coins(errand.keys[i]) } else if l.bank.store.knows(errand.keys[i]) || answer.grade(i) != GRADE_EXACT { told = false } else if answer.accounts[i] is .Some(a) {
+                if read_holding(a.owner, a.data) is .Some(h) { sum = add_sat_u64(sum, h.2) }
+            }
+            i += 1
+        }
+        if told { l.market.set_amount(mint, who, sum) }
+    }
+}
+
+/// How many coins lie in a token account.
+priv fn Store.holds_coins(s: Store, one: Key) -> u64 {
+    let place = s.place(one)
+    if place == NO_PLACE { return 0 }
+    if read_holding(s.kept[place].account.owner, s.kept[place].account.data) is .Some(h) { h.2 } else { 0 }
+}
+
 /// The clerk for all that is back.
 pub fn Live.side_back(mut l: Live, move answer: Answer) {
     let .Some(errand) = taken(mut l.fill.side, 0) else { return }
@@ -1020,6 +1074,7 @@ pub fn Live.side_back(mut l: Live, move answer: Answer) {
     if answer.slot == 0 || answer.accounts.len() != errand.keys.len() { l.side_lost(errand); return }
     let from = answer.since()
     l.fill.newest = std.num.max(l.fill.newest, from)
+    if errand.aim == .Purse { l.set_purses(answer, errand); return }
     if errand.aim == .Count {
         for i in 0..errand.keys.len() {
             if answer.grade(i) != GRADE_EXACT { continue }

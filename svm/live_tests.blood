@@ -709,6 +709,13 @@ priv fn put_spl_mint(mut store: Store, mint: Key, supply: u64, decimals: u8) {
     store.put(mint, Account { owner: TOKEN, lamports: 1_461_600, data: move data, executable: false })
 }
 
+/// The wallet number `n` of those that somebody can have the key of.
+priv fn signer(n: u64) -> Key {
+    let left = n
+    for i in 1u8..255 { if on_curve(who(i).bytes) { if left == 0 { return who(i) }; left -= 1 } }
+    SYSTEM
+}
+
 /// Helper: writes an SPL token vault account into `store`.
 priv fn put_spl_vault(mut store: Store, vault: Key, mint: Key, owner: Key, amount: u64) {
     let data = Vec.zeroed_u8(165)

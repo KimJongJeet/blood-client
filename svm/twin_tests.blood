@@ -512,6 +512,39 @@ test "a coin that others are paid with has a price before the first block runs, 
     assert c.traded == 1 && c.holes.len() == 1
 }
 
+test "what an older engine gave away is taken back, and the chain says how much everybody has" {
+    let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
+    let then = fake_live()?
+    then.market.now = 1_800_000_000
+    let (mint, rich, poor, fan, whale) = (who(40), signer(3), signer(4), signer(5), signer(6))
+    then.market.births(then.bank.store, [birth(mint, who(41))])
+    let place = then.market.find(mint) ?? NO_PLACE
+    then.market.coins[place].supply = 900_000_000_000_000
+    // One sold twice out of an account that nobody knew of, one once, and one has the most of all without anybody having seen how he got it.
+    let told: Vec<Holding> = []
+    for one in [(rich, 2 * PLENTY + 5_000), (poor, PLENTY - 7_000), (fan, 1_000), (whale, 600_000_000_000_000)] { told.push(Holding { account: who(9), mint, owner: one.0, before: 0, after: one.1 }) }
+    then.market.hold(told)
+    then.market.coins[place].wallets[then.market.coins[place].who.get_cloned(fan) ?? 0].coins_bought = 0.001
+    assert then.market.coins[place].holders == 4
+    // What lies in their accounts.
+    put_spl_mint(mut f.others, mint, 900_000_000_000_000, 6)
+    put_spl_vault(mut f.others, purse_of(rich, mint, TOKEN), mint, rich, 4_000)
+    put_spl_vault(mut f.others, purse_of(whale, mint, TOKEN), mint, whale, 610_000_000_000_000)
+
+    let l = fake_live()?
+    assert l.load_market(then.market.snapshot())
+    assert l.market.amount_of(mint, rich) == 5_000 && l.market.amount_of(mint, poor) == 0 && l.market.amount_of(mint, fan) == 1_000
+    assert l.market.amount_of(mint, whale) == 600_000_000_000_000 && l.market.coins[l.market.find(mint) ?? 0].holders == 3 && l.market.odd.len() == 3
+    l.fill.heard = 0
+    f.sends(who(1), who(2), SOL, 1, false)
+    l.receive(f.shut())
+    f.serves(mut l, true)
+    assert holds(f.asked, purse_of(rich, mint, TOKEN)) && holds(f.asked, purse_of(whale, mint, TOKEN)) && !holds(f.asked, purse_of(fan, mint, TOKEN))
+    assert l.market.amount_of(mint, rich) == 4_000 && l.market.amount_of(mint, poor) == 0 && l.market.amount_of(mint, fan) == 1_000
+    assert l.market.amount_of(mint, whale) == 610_000_000_000_000 && l.market.coins[l.market.find(mint) ?? 0].holders == 3
+    assert l.market.odd.len() == 0 && !l.bank.store.knows(purse_of(rich, mint, TOKEN))
+}
+
 test "every pool of another venue is read when there is time" {
     let f = Fake.new(100, [(who(1), 50 * SOL), (who(2), 20 * SOL)])
     let l = fake_live()?

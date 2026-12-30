@@ -309,6 +309,7 @@ priv fn Market.fetch(mut m: Market, at: u64, both: bool) -> Option<u64> {
     if c.curve != SYSTEM { m.spots.insert(c.curve, place) }
     if c.pool is .Some(pool) { m.spots.insert(pool, place) }
     m.coins.push(move c)
+    m.recount(place)
     if both { m.warm_quote(quote) }
     // One without a curve has the price of its deepest pool, and those are never put away.
     if m.coins[place].curve == SYSTEM { let _ = m.rejoin(place) }

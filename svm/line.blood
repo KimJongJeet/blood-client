@@ -349,6 +349,7 @@ pub fn Live.load_market(mut l: Live, bytes: [u8]) -> bool {
     for i in 0..l.market.coins.len() {
         l.market.coins[i].checked = 0
         if l.market.coins[i].parts.len() > 0 { l.market.coins[i].moved = std.num.max(l.market.slot, 1) }
+        l.market.recount(i)
     }
     true
 }

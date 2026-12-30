@@ -449,6 +449,24 @@ test "a coin that others trade against stays as long as they do, and comes back 
     }
 }
 
+test "what an older engine gave away is taken back when a coin comes from the disk" {
+    provide { std.sys.Host } {
+        let spot = cold_spot("gift")
+        defer { let _ = try std.sys.Fs.remove_tree(spot) }
+        let l = calm_live()
+        let files = cold_begin(spot, mut l)?
+        defer { files.close() }
+        let mint = cold_coin_of(mut l, 1, who(2))
+        let rich = signer(3)
+        let place = l.market.find(mint) ?? NO_PLACE
+        l.market.coins[place].supply = PLENTY
+        l.market.hold([Holding { account: who(9), mint, owner: rich, before: 0, after: PLENTY + 3_000 }])
+        cold_wait(mut l)
+        assert l.market.find(mint) is .None && l.market.odd.len() == 0
+        assert l.market.amount_of(mint, rich) == 3_000 && l.market.odd.len() == 1
+    }
+}
+
 test "a coin of another exchange comes back from the disk with the price that its pool has by then" {
     provide { std.sys.Host } {
         let spot = cold_spot("pool")

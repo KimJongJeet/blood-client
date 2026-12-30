@@ -181,6 +181,8 @@ pub struct Market {
     gap_to: u64 = 0
     /// How many coins have left because the chain has never had them.
     unmade: u64 = 0
+    /// Coins and wallets of which the books say more than anybody could tell where from (`Coin.take_back`).
+    odd: Vec<(Key, Key)> = []
     /// External AMM pools (Raydium AMM v4, Raydium CPMM, Meteora DAMM v2).
     venues: Venues
     /// Live circular index of earliest SOL funders observed across every Solana block.

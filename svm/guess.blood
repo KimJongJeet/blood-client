@@ -22,6 +22,9 @@ priv fn Held.is_mint(h: Held) -> bool {
 /// How much somebody has of a coin that he pays with, like USDC, when we do not know it.
 priv const PLENTY: u64 = 1_000_000_000_000_000
 
+/// How many wallets wait at the most until the chain has said how much they have.
+priv const ODD_MOST: u64 = 1_000_000
+
 /// The token accounts of the signers, for the coins that the transaction names, of which the store knows nothing: which of the
 /// transaction's accounts it is, and what it looks like. Of a coin that trades on a curve we know, there is nothing in it: whoever has
 /// some must have bought it, and what he sells tells how much. Of every other there is plenty.
@@ -51,6 +54,54 @@ pub fn Run.purses(r: Run, store: Store, t: Transaction) -> Vec<(u64, Account)> {
         }
     }
     out
+}
+
+/// Whether what a wallet bought and what it was sent explain what it has.
+priv fn Coin.earned(c: Coin, i: u64) -> bool {
+    c.wallets[i].amount.to_f64() <= (c.wallets[i].coins_bought.to_f64() * c.small + c.wallets[i].received.to_f64()) * 1.02
+}
+
+/// An older engine wrote down that somebody had been given `PLENTY` of a coin whenever he sold some out of a token account that it did not know. All
+/// wallets together cannot have more than there is of a coin, so these gifts are taken back until that is so. Gives those wallets whose amounts are odd,
+/// also where it may be true: the chain has to say how much they have.
+pub fn Coin.take_back(mut c: Coin) -> Vec<Key> {
+    let odd: Vec<u64> = []
+    let all: f64 = 0.0
+    let most = c.supply.to_f64() * 1.000_001
+    for i in 0..c.wallets.len() {
+        all += c.wallets[i].amount.to_f64()
+        if c.wallets[i].amount >= PLENTY / 2 && !c.is_market(c.wallets[i].key) && !c.earned(i) { odd.push(i) }
+    }
+    let out: Vec<Key> = []
+    for i in odd {
+        // What belongs to a program was never guessed.
+        if c.supply > 0 && all > most && on_curve(c.wallets[i].key.bytes) {
+            while all > most && c.wallets[i].amount >= PLENTY / 2 {
+                let gift = less(c.wallets[i].amount, PLENTY)
+                all -= gift.to_f64()
+                c.wallets[i].amount -= gift
+            }
+            if c.wallets[i].amount == 0 { c.holders -= less(1, c.holders) }
+        }
+        out.push(c.wallets[i].key)
+    }
+    out
+}
+
+/// Looks for such gifts in the books of one coin.
+fn Market.recount(mut m: Market, place: u64) {
+    let mint = m.coins[place].mint
+    for who in m.coins[place].take_back() { if m.odd.len() < ODD_MOST { m.odd.push((mint, who)) } }
+}
+
+/// The chain says how much of a coin somebody has.
+fn Market.set_amount(mut m: Market, mint: Key, who: Key, amount: u64) {
+    let .Some(place) = m.find(mint) else { return }
+    let .Some(found) = m.coins[place].who.get_cloned(who) else { return }
+    let at = found.to_u64()
+    let had = m.coins[place].wallets[at].amount
+    m.coins[place].wallets[at].amount = amount
+    if had == 0 && amount > 0 { m.coins[place].holders += 1 } else if had > 0 && amount == 0 { m.coins[place].holders -= less(1, m.coins[place].holders) }
 }
 
 /// The address of the token account that a wallet has for a coin.
