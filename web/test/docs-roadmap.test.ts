@@ -407,7 +407,11 @@ test("Honest RPC, roadmap, and typography guards: the methods, no false zero-RPC
     "src/components/explorer/ExplorerBlockView.tsx",
     "src/components/explorer/ExplorerAddressView.tsx",
     "src/components/explorer/ExplorerTxView.tsx",
-    "src/components/explorer/ExplorerParts.tsx",
+    "src/components/explorer/Instructions.tsx",
+    "src/components/explorer/AddressLists.tsx",
+    "src/components/explorer/Rows.tsx",
+    "src/components/explorer/Mask.tsx",
+    "src/components/explorer/Train.tsx",
     "src/components/explorer/ExplorerSearch.tsx",
   ];
   const sub12Re = /text-\[(?:[0-9]|10|11)(?:\.[0-9]+)?px\]/;
