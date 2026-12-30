@@ -21,7 +21,7 @@ export function Sieve({ page, view, onView }: { page: Page | null; view: View; o
     `inline-flex h-[26px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[6px] px-2 text-[13px] font-medium transition-colors ${on ? "bg-white/[0.12] text-white" : idle ? "text-white/40" : "text-white/65 hover:bg-white/[0.06] hover:text-white"}`;
   return (
     <div className="flex h-[32px] items-center gap-2 border-y border-white/10 bg-[#111113] pl-1.5 pr-2">
-      <div role="group" aria-label="Kinds of holders" className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]">
+      <div role="group" aria-label="Kinds of holders" className="flex min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]">
         <button type="button" aria-pressed={view.only === null} onClick={() => onView({ only: null })} className={chip(view.only === null)}>
           All
         </button>
@@ -40,7 +40,8 @@ export function Sieve({ page, view, onView }: { page: Page | null; view: View; o
           );
         })}
       </div>
-      <label className="relative flex h-[26px] w-[34px] shrink-0 items-center rounded-[6px] border border-white/12 transition-[width,border-color] duration-200 focus-within:w-[190px] focus-within:border-white/35 hover:border-white/25 has-[input:not(:placeholder-shown)]:w-[190px] md:w-[142px]">
+      {/* It takes the room that the kinds leave, and its words are there if all of them fit. */}
+      <label className="@container relative ml-auto flex h-[26px] min-w-[34px] max-w-[142px] flex-1 items-center rounded-[6px] border border-white/12 transition-[min-width,max-width,border-color] duration-200 focus-within:min-w-[190px] focus-within:max-w-[190px] focus-within:border-white/35 hover:border-white/25 has-[input:not(:placeholder-shown)]:min-w-[190px] has-[input:not(:placeholder-shown)]:max-w-[190px]">
         <MagnifyingGlass size={14} weight="bold" aria-hidden className="pointer-events-none absolute left-2.5 text-white/50" />
         <input
           value={view.find}
@@ -49,7 +50,7 @@ export function Sieve({ page, view, onView }: { page: Page | null; view: View; o
           aria-label="Find a wallet"
           spellCheck={false}
           autoComplete="off"
-          className="h-full w-full min-w-0 rounded-[6px] bg-transparent pl-8 pr-7 text-[13px] text-white outline-none placeholder:text-white/45 max-md:text-[16px]"
+          className="h-full w-full min-w-0 rounded-[6px] bg-transparent pl-8 pr-7 text-[13px] text-white outline-none placeholder:text-white/45 @max-[134px]:placeholder:text-transparent max-md:text-[16px]"
         />
         {view.find && (
           <button type="button" onClick={() => onView({ find: "" })} aria-label="Look at all of them again" className="absolute right-0.5 grid size-[24px] place-items-center rounded-[5px] text-white/60 hover:text-white">
