@@ -53,12 +53,16 @@ async function draw(mint: string): Promise<Picture | null | undefined> {
   const strangers = await strangersIn(books, holdings);
   const picture = judge(books, holdings, held?.exact, strangers);
   if (!held) return picture;
-  // Whoever belongs to a group and is not among the largest is asked for by name.
-  const missing = picture.bubbles.flatMap(({ address, held }) => (held === null ? [address] : [])).slice(0, ASKED);
-  const more = missing.length ? await askHeld(mint, `owners=${missing.join()}`).catch(() => null) : null;
-  if (!more) return picture;
-  const their = new Map(more.owners.map((one) => [one.address, one.coins]));
-  return judge(books, [...holdings, ...missing.map((address) => ({ address, coins: their.get(address) ?? 0, place: null }))], false, strangers);
+  // Whoever belongs to a group and is not among the largest is asked for by name, whatever the books say that it has.
+  const among = new Set(holdings.map(({ address }) => address));
+  const missing = held.exact ? [] : picture.bubbles.map(({ address }) => address).filter((address) => !among.has(address));
+  const parts = Array.from({ length: Math.ceil(missing.length / ASKED) }, (_, i) => missing.slice(i * ASKED, (i + 1) * ASKED));
+  const more = (await Promise.all(parts.map(async (part) => {
+    const answer = await askHeld(mint, `owners=${part.join()}`).catch(() => null);
+    const their = answer && new Map(answer.owners.map((one) => [one.address, one.coins]));
+    return their ? part.map((address) => ({ address, coins: their.get(address) ?? 0, place: null })) : [];
+  }))).flat();
+  return more.length ? judge(books, [...holdings, ...more], false, strangers) : picture;
 }
 
 /** Null if nobody knows the coin, undefined if nobody answers. */

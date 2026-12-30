@@ -65,6 +65,24 @@ test("wallets that bought in one transaction or in one bundle belong together, a
   assert.deepEqual(tell({ id: W(2) }, picture, "SOL")!.reasons.map(({ says, signature }) => [says.replace(/\s/g, " "), signature]), [["Bought 4.00% for 1 SOL in one transaction with 2 others, at the launch.", TX(1)]]);
 });
 
+test("a wallet holds what its accounts say, however many coins the books still give it", () => {
+  // The engine was away when both of them sold, so its books still have all that they bought.
+  const books = readBooks(page({
+    groups: [together("tx", 1, [1], [[1, 60_000, 2, 0], [2, 40_000, 1, 0]])],
+    wallets: [trader(1, { held: 60_000, bought: 60_000, paid: 2 }), trader(2, { held: 40_000, bought: 40_000, paid: 1 })],
+  }));
+  assert.ok(books);
+  const says = (picture: Picture) => [picture.verdict?.took, picture.verdict?.held, picture.groups[0].held, picture.bubbles.filter(({ group }) => group).map(({ held, part }) => [held, part])];
+  // Every owner is known, and they are none of them.
+  assert.deepEqual(says(judge(books, [has(3, 500_000)], true)), [10, 0, 0, [[0, true], [0, true]]]);
+  // Only the largest are known, and these two were asked for by name.
+  assert.deepEqual(says(judge(books, [has(3, 500_000), has(1, 0), has(2, 10_000)])), [10, 1, 1, [[1, true], [0, true]]]);
+  // An account that says the same as the books proves that nothing is missing in them.
+  assert.deepEqual(says(judge(books, [has(1, 60_000), has(2, 40_000)], true)), [10, 10, 10, [[6, false], [4, false]]]);
+  // While nobody can be asked the books are all there is.
+  assert.deepEqual(says(judge(books, [has(3, 500_000)])), [10, 10, 10, [[6, false], [4, false]]]);
+});
+
 test("strangers in one slot are no bundle, and neighbours in the block are a hint and no proof", () => {
   const strangers = see({ groups: [together("slot", 1, [1, 2], [[1, 60_000, 2, 0], [2, 40_000, 1, 1]])] }, [has(1, 60_000), has(2, 40_000)]);
   assert.deepEqual([strangers.groups, strangers.links, strangers.verdict], [[], [], null]);

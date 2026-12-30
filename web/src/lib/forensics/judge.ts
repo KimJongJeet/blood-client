@@ -281,11 +281,17 @@ export function judge(books: Books, holdings: readonly Holding[], exact = false,
     const came = (one?.bought ?? 0) + (one?.received ?? taken.get(address) ?? 0);
     return came > 0 && Math.abs(came - (one?.sold ?? 0) - (one?.gave ?? given.get(address) ?? 0) - coins) < came * 0.01;
   };
+  /** What its accounts say, null if nobody has asked. The books only know what was traded while the engine was there to see it, so
+   *  they never outvote an account. */
+  const counted = (address: string): number | null => holds.get(address) ?? (exact ? 0 : null);
   const heldBy = (address: string): number | null => {
-    const coins = holds.get(address) ?? traders.get(address)?.held ?? (exact || leaves(address, 0) ? 0 : null);
+    const coins = counted(address) ?? traders.get(address)?.held ?? (leaves(address, 0) ? 0 : null);
     return coins === null ? null : percent(coins);
   };
-  const isWhole = (address: string) => traders.get(address)?.part === false || leaves(address, ((heldBy(address) ?? -1) / 100) * supply);
+  const isWhole = (address: string) => {
+    const coins = counted(address);
+    return coins === null ? traders.get(address)?.part === false : leaves(address, coins);
+  };
   const peaks = peaksOf(books);
   const peakOf = (address: string) => Math.max(heldBy(address) ?? 0, took.get(address) ?? 0, percent(peaks.get(address) ?? 0));
   const groups = [...rooms.values()].filter((wallets) => wallets.length > 1).map((wallets): Group => {
