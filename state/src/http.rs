@@ -2313,8 +2313,7 @@ async fn handle_v1_proof_account(
     }
 }
 
-/// `GET /v1/zk/status` (& `/state/v1/zk/status`) — Sovereign Light Protocol ZK-Compression status,
-/// live compressed tx metrics, and tree roots read directly from local `StateDb` `CF_ACCOUNTS`.
+/// `GET /v1/zk/status` (& `/state/v1/zk/status`): the roots of Light's trees out of its own accounts, and what came by.
 async fn handle_v1_zk_status(State(state): State<Arc<AppState>>) -> Response {
     let db = Arc::clone(&state.db);
     let zk = Arc::clone(&state.zk);

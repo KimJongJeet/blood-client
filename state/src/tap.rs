@@ -796,9 +796,9 @@ fn prepare_and_persist_block(
         }
     }
 
-    // 1b. Feed Sovereign Light Protocol ZK-Compression Watcher from every verified block.
+    // 1b. Tell the watcher of Light which transactions came by.
     if let Some(zk_ref) = zk {
-        zk_ref.observe_block(slot, block_time, &non_vote_parsed);
+        zk_ref.observe_block(slot, &non_vote_parsed);
     }
 
     // 1c. Feed zero-hop in-process FeeOracle AND TipFloorOracle from every indexed block,
@@ -3052,9 +3052,8 @@ mod tests {
 
         process_block_with_zk(&db, block, false, None, Some(Arc::clone(&zk))).unwrap();
         let status = zk.status_json(&db);
-        assert_eq!(status["metrics"]["totalCompressedTxs"], 1u64);
-        assert_eq!(status["metrics"]["lightSystemTxs"], 1u64);
-        assert_eq!(status["metrics"]["lastCompressedSlot"], 600_001u64);
+        assert_eq!(status["seen"]["transactions"], 1u64);
+        assert_eq!(status["seen"]["newestSlot"], 600_001u64);
     }
 
     #[test]
