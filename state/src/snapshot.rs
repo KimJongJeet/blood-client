@@ -8,9 +8,12 @@
 //! 3. The snapshot counts as ready when incremental layers lie on it and the recorded blocks connect from there to
 //!    the tip ([`Footing`]). Until then the service lives from what it has, and `/state/health` tells the reason.
 //! 4. When the layers ever stop following it, it is no longer ready, and the next one is brought in.
+//! 5. If accounts stay in doubt although the layers go on, the full snapshot that the newest layers lie on is read
+//!    once, and only what it says about these accounts is taken over ([`pick`]).
 
 pub mod bank;
 mod fetch;
+mod pick;
 pub mod results;
 #[cfg(test)]
 mod test_peer;
@@ -39,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Notify, RwLock};
+use tokio::sync::{mpsc, oneshot, Notify, RwLock};
 use tracing::{debug, info, warn};
 
 /// Maximum number of peers probed with `HEAD`. Gossip knows about 170 with an open RPC port, 30 have a full snapshot.
@@ -72,6 +75,10 @@ const ROOM_FOR_LOAD: u64 = 45;
 
 /// So much must stay free on the disk of the store besides.
 const SPARE_ROOM: u64 = 50 << 30;
+
+/// Bytes per second at most of an archive that is only read for accounts in doubt. The line has 1 GBit/s, and the
+/// blocks and the layers of the peers come in over it at the same time.
+const QUIET_PACE: u64 = 64 << 20;
 
 /// Minimum progress update interval to keep `RwLock` contention negligible.
 const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(250);
@@ -248,6 +255,8 @@ struct Times {
     forgive: Duration,
     /// Between two looks at whether the layers still follow a snapshot that is ready.
     guard: Duration,
+    /// Accounts that are in doubt for so long are looked up in a full snapshot. Mostly the next layers settle them.
+    doubt: Duration,
 }
 
 impl Times {
@@ -267,6 +276,7 @@ impl Default for Times {
             longest_retry: Duration::from_secs(600),
             forgive: Duration::from_secs(3600),
             guard: Duration::from_secs(30),
+            doubt: Duration::from_secs(300),
         }
     }
 }
@@ -288,6 +298,8 @@ struct Footing {
     connected: u64,
     /// Newest recorded block.
     newest: u64,
+    /// So many accounts are in doubt at `exact`.
+    doubts: usize,
 }
 
 impl Footing {
@@ -302,7 +314,13 @@ impl Footing {
             exact: db.exact_slot(),
             connected: db.contiguous_slot(),
             newest,
+            doubts: db.in_doubt().1.len(),
         }
+    }
+
+    /// Accounts are in doubt that the full snapshot of this slot knows, because the newest layers lie on it.
+    fn doubts_at(&self, slot: u64) -> bool {
+        !self.needs_full() && self.base == slot && self.doubts > 0
     }
 
     /// Every account is known at `exact`, however old that may be.
@@ -335,6 +353,7 @@ impl Footing {
             exact,
             connected,
             newest,
+            ..
         } = *self;
         if full == 0 {
             Some("no full snapshot is loaded".to_string())
@@ -428,6 +447,45 @@ impl Drop for WhileLoading<'_> {
     }
 }
 
+/// What a full snapshot is brought in for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// The store needs everything in it.
+    Load,
+    /// It is only read for the accounts in doubt.
+    Settle,
+}
+
+/// Accounts are in doubt while the newest layers have this base.
+#[derive(Default)]
+struct Doubt {
+    base: u64,
+    since: Option<Instant>,
+    /// So often the full snapshot of the base was already asked for.
+    tries: u32,
+}
+
+impl Doubt {
+    /// Whether it is time to read the full snapshot of the base. It has more than 130 GB, so if accounts are in doubt
+    /// again after that, or if it did not work, the next time is later.
+    fn is_due(&mut self, now: &Footing, wait: Duration) -> bool {
+        if self.base != now.base {
+            *self = Self { base: now.base, ..Self::default() };
+        }
+        if !now.doubts_at(now.base) {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        let is_due = since.elapsed() >= wait.saturating_mul(1 << self.tries.min(16));
+        if is_due {
+            self.tries += 1;
+            self.since = None;
+        }
+        is_due
+    }
+}
+
 struct Bootstrap {
     db: Arc<StateDb>,
     cfg: SnapshotConfig,
@@ -512,10 +570,22 @@ impl Bootstrap {
 
     async fn until_the_next_is_needed(self: &Arc<Self>) -> Result<()> {
         self.until_ready().await?;
+        let mut doubt = Doubt::default();
         let why = loop {
             let footing = self.footing().await?;
             if footing.needs_full() {
                 break footing.missing().unwrap_or_default();
+            }
+            if doubt.is_due(&footing, self.times.doubt) {
+                match self.settle_doubts(&footing).await {
+                    Ok(()) => {}
+                    Err(e) if self.is_wanted(footing.base, Purpose::Settle).await => {
+                        warn!("the accounts in doubt were not looked up: {e:#}");
+                    }
+                    Err(e) => info!("the accounts in doubt are not looked up any more: {e:#}"),
+                }
+                self.show_ready().await;
+                continue;
             }
             self.pause(self.times.guard).await;
         };
@@ -594,9 +664,17 @@ impl Bootstrap {
         is_forced || self.footing().await.map_or(true, |footing| footing.needs_full())
     }
 
-    /// Returns when no full snapshot has to come in any more, because a layer has followed after all.
-    async fn until_needless(&self) {
-        while self.is_needed().await {
+    /// Whether anybody still wants the full snapshot of this slot.
+    async fn is_wanted(&self, slot: u64, purpose: Purpose) -> bool {
+        match purpose {
+            Purpose::Load => self.is_needed().await,
+            Purpose::Settle => self.footing().await.is_ok_and(|footing| footing.doubts_at(slot)),
+        }
+    }
+
+    /// Returns when that is over, because a layer has followed after all, or has settled what was in doubt.
+    async fn until_unwanted(&self, slot: u64, purpose: Purpose) {
+        while self.is_wanted(slot, purpose).await {
             tokio::time::sleep(self.times.guard).await;
         }
     }
@@ -609,9 +687,12 @@ impl Bootstrap {
         }
         if !self.files.keep {
             // A process that ended right after a load has left its archive. One that is newer than all we have was
-            // begun because nothing followed. That can happen again, and then it goes on.
+            // begun because nothing followed. That can happen again, and then it goes on. So does one that is read for
+            // accounts in doubt.
+            let footing = Footing::of(&self.db);
             for note in fetch::notes(&self.files.dir) {
-                if fits(&note.name, exact).is_err() {
+                let settles = fits(&note.name, 0).is_ok_and(|slot| footing.doubts_at(slot));
+                if fits(&note.name, exact).is_err() && !settles {
                     fetch::remove(&self.files.dir, &note.name);
                 }
             }
@@ -758,6 +839,11 @@ impl Bootstrap {
     async fn load_own(&self, note: &fetch::Note) -> Result<u64> {
         let slot = fits(&note.name, 0)?;
         self.make_room(note.total, 0).await?;
+        self.read_own(note, slot, Purpose::Load).await?;
+        Ok(slot)
+    }
+
+    async fn read_own(&self, note: &fetch::Note, slot: u64, purpose: Purpose) -> Result<()> {
         let path = self.files.dir.join(&note.name);
         let file = Arc::new(
             File::open(&path).with_context(|| format!("failed to open {}", path.display()))?,
@@ -765,44 +851,99 @@ impl Bootstrap {
         let (reporter, growth) = Growth::start();
         reporter.grew_to(note.total);
         reporter.finish();
-        info!(file = %path.display(), slot, "loading a full snapshot that was downloaded before");
+        info!(file = %path.display(), slot, ?purpose, "reading a full snapshot that was downloaded before");
         let origin = origin(&note.url, note.etag.as_deref());
-        let loaded = self.load(&origin, slot, &file, &growth).await;
-        if loaded.is_err() || !self.files.keep {
+        let done = self.read(&origin, slot, &file, &growth, purpose).await;
+        if done.is_err() || !self.files.keep {
             fetch::remove(&self.files.dir, &note.name);
         }
-        loaded?;
-        Ok(slot)
+        done
+    }
+
+    async fn read(
+        &self,
+        origin: &str,
+        slot: u64,
+        file: &Arc<File>,
+        growth: &Arc<Growth>,
+        purpose: Purpose,
+    ) -> Result<()> {
+        match purpose {
+            Purpose::Load => self.load(origin, slot, file, growth).await,
+            Purpose::Settle => self.settle(origin, slot, file, growth).await,
+        }
     }
 
     /// Downloads the archive of a peer and loads it while it comes in.
     async fn load_from_peer(self: &Arc<Self>, base: u64, above: u64) -> Result<u64> {
-        let dir = &self.files.dir;
-        let offer = match self.offer_of_begun(above).await {
+        let offer = match self.offer_of_begun(|slot| slot > above).await {
             Some(offer) => offer,
             None => {
                 let offers = self.offers_to_load(base, above).await?;
-                let begun = fetch::notes(dir);
-                let goes_on = |offer: &&Offer| {
-                    let same = |note: &fetch::Note| note.name == offer.name && note.total == offer.total;
-                    begun.iter().any(|note| note.safe > 0 && same(note))
-                };
-                let best = offers.iter().find(goes_on).or(offers.first());
-                best.context("no peer has a full snapshot that can be used")?.clone()
+                self.begun_or_best(&offers).context("no peer has a full snapshot that can be used")?
             }
         };
+        let slot = fits(&offer.name, above)?;
+        self.read_from_peer(offer, slot, Purpose::Load).await?;
+        Ok(slot)
+    }
+
+    /// Looks up the accounts in doubt in the full snapshot that the newest layers lie on. The state stays in use
+    /// meanwhile, and the layers go on.
+    async fn settle_doubts(self: &Arc<Self>, now: &Footing) -> Result<()> {
+        let slot = now.base;
+        info!(
+            slot,
+            accounts = now.doubts,
+            "accounts stay in doubt, they are looked up in the full snapshot of the newest layers"
+        );
+        for note in fetch::notes(&self.files.dir) {
+            if note.is_whole(&self.files.dir) && fits(&note.name, 0).is_ok_and(|of| of == slot) {
+                return self.read_own(&note, slot, Purpose::Settle).await;
+            }
+        }
+        let offer = match self.offer_of_begun(|of| of == slot).await {
+            Some(offer) => offer,
+            None => {
+                let mut offers = self.offers_by_peers().await;
+                offers.retain(|c| c.snapshot_slot == slot && self.is_usable(c, 0));
+                let offers = self.ranked(offers).await;
+                self.begun_or_best(&offers)
+                    .with_context(|| format!("no peer offers the full snapshot at slot {slot}"))?
+            }
+        };
+        self.read_from_peer(offer, slot, Purpose::Settle).await
+    }
+
+    /// The offer that a begun download can go on with, or the first one.
+    fn begun_or_best(&self, offers: &[Offer]) -> Option<Offer> {
+        let begun = fetch::notes(&self.files.dir);
+        let goes_on = |offer: &&Offer| {
+            let same = |note: &fetch::Note| note.name == offer.name && note.total == offer.total;
+            begun.iter().any(|note| note.safe > 0 && same(note))
+        };
+        offers.iter().find(goes_on).or(offers.first()).cloned()
+    }
+
+    /// Downloads an archive and reads it while it comes in.
+    async fn read_from_peer(self: &Arc<Self>, offer: Offer, slot: u64, purpose: Purpose) -> Result<()> {
+        let dir = &self.files.dir;
         for note in fetch::notes(dir).iter().filter(|note| note.name != offer.name) {
             fetch::remove(dir, &note.name);
         }
-        let slot = fits(&offer.name, above)?;
         let part = fetch::PartFile::open(dir, &offer)?;
-        self.make_room(offer.total, offer.total - part.written()).await?;
+        let still_to_come = offer.total - part.written();
+        match purpose {
+            Purpose::Load => self.make_room(offer.total, still_to_come).await?,
+            Purpose::Settle => self.check_room(0, still_to_come)?,
+        }
         info!(
             peer = %offer.peer,
             url = %offer.url,
             slot,
             at = part.written(),
             total_bytes = offer.total,
+            ?purpose,
             "downloading a full snapshot"
         );
         {
@@ -816,6 +957,7 @@ impl Bootstrap {
         let download = fetch::Download {
             client: self.stream_client.clone(),
             patience: self.times.patience.clone(),
+            pace: (purpose == Purpose::Settle).then_some(QUIET_PACE),
         };
         let this = Arc::clone(self);
         let (peer, name) = (offer.peer.clone(), offer.name.clone());
@@ -828,26 +970,25 @@ impl Bootstrap {
                         reporter.lose(format!("{e:#}"));
                     }
                 }
-                () = this.until_needless() => reporter.lose("a layer has followed after all"),
+                () = this.until_unwanted(slot, purpose) => reporter.lose("nobody needs it any more"),
             }
         }));
-        let loaded = self.load(&origin, slot, &file, &growth).await;
+        let done = self.read(&origin, slot, &file, &growth, purpose).await;
         let is_lost = growth.lost().is_some();
-        if loaded.is_ok() && self.files.keep {
+        if done.is_ok() && self.files.keep {
             download.wait().await;
         } else {
             // It must not write into the folder any more.
             download.abort_and_wait().await;
         }
-        if loaded.is_err() && !self.is_needed().await {
+        if done.is_err() && !self.is_wanted(slot, purpose).await {
             // The peer has done nothing wrong. What has come in is deleted when the store has something newer.
         } else if is_lost {
             *self.letdowns.lock().unwrap().entry(peer).or_default() += 1;
-        } else if loaded.is_err() || !self.files.keep {
+        } else if done.is_err() || !self.files.keep {
             fetch::remove(dir, &name);
         }
-        loaded?;
-        Ok(slot)
+        done
     }
 
     /// Checks the room for a load. If there is too little, a load that was put aside has to go.
@@ -862,7 +1003,8 @@ impl Bootstrap {
         self.check_room(archive, still_to_come)
     }
 
-    /// The store lives on the same disk. A load must not fill it.
+    /// The store lives on the same disk, and nothing may fill it: not the load of an archive of this size (0 if it is
+    /// only read), nor the rest of its download.
     fn check_room(&self, archive: u64, still_to_come: u64) -> Result<()> {
         let store = self.db.folder();
         let mut wanted = vec![(store, archive / 10 * ROOM_FOR_LOAD)];
@@ -878,14 +1020,73 @@ impl Bootstrap {
             let (free, needed) = (fetch::free_bytes(folder)?, bytes + self.files.spare);
             if free < needed {
                 bail!(
-                    "{} has {} GB free, a full snapshot of {} GB needs {} GB",
+                    "{} has {} GB free, the full snapshot needs {} GB",
                     folder.display(),
                     free >> 30,
-                    archive >> 30,
                     needed >> 30
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Reads an archive to its end and takes over what it says about the accounts in doubt.
+    async fn settle(
+        &self,
+        origin: &str,
+        slot: u64,
+        file: &Arc<File>,
+        growth: &Arc<Growth>,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let accounts = self.db.in_doubt().1;
+        self.progress.write().await.reason = Some(format!(
+            "{} accounts are in doubt, they are looked up in the full snapshot at slot {slot}",
+            accounts.len()
+        ));
+        let source = GrowingFile::new(file, growth)
+            .with_context(|| format!("failed to open {origin} for reading"))?;
+        let (tell, mut told) = oneshot::channel();
+        let db = Arc::clone(&self.db);
+        // A thread of its own, because its priority stays low.
+        std::thread::Builder::new().name("pick".to_string()).spawn(move || {
+            fastload::lower_priority();
+            let wanted = accounts.keys().copied().collect();
+            let is_wanted = || {
+                let (base, doubts) = db.in_doubt();
+                base == slot && !doubts.is_empty()
+            };
+            let _ = tell.send(pick::pick(source, slot, &wanted, &is_wanted));
+        })?;
+        let picked = loop {
+            tokio::select! {
+                picked = &mut told => break picked.context("the thread that reads the archive panicked")?,
+                () = tokio::time::sleep(PROGRESS_UPDATE_INTERVAL) => {
+                    self.progress.write().await.bytes_downloaded = growth.written();
+                }
+            }
+        };
+        let picked = match picked {
+            Ok(picked) => picked,
+            Err(_) if growth.lost().is_some() => {
+                bail!("{origin} did not come in whole: {}", growth.lost().unwrap_or_default());
+            }
+            Err(e) => {
+                if self.is_wanted(slot, Purpose::Settle).await {
+                    self.broken.lock().unwrap().insert(origin.to_string(), Instant::now());
+                }
+                return Err(e.context(format!("{origin} could not be read")));
+            }
+        };
+        let db = Arc::clone(&self.db);
+        let settled = tokio::task::spawn_blocking(move || db.settle_doubts(&picked)).await??;
+        info!(
+            slot,
+            accounts = settled,
+            still_in_doubt = self.db.in_doubt().1.len(),
+            seconds = started.elapsed().as_secs(),
+            "accounts in doubt are settled"
+        );
         Ok(())
     }
 
@@ -980,9 +1181,9 @@ impl Bootstrap {
 
     /// A download that was begun before a restart goes on, if its peer still has the file. By now the peer may offer a
     /// newer one, but the layer that leads there stays as long as the file does.
-    async fn offer_of_begun(&self, above: u64) -> Option<Offer> {
+    async fn offer_of_begun(&self, is_wanted: impl Fn(u64) -> bool) -> Option<Offer> {
         for note in fetch::notes(&self.files.dir) {
-            if note.safe == 0 || fits(&note.name, above).is_err() {
+            if note.safe == 0 || !fits(&note.name, 0).is_ok_and(&is_wanted) {
                 continue;
             }
             let peer = RawPeer {
@@ -1013,11 +1214,7 @@ impl Bootstrap {
         let found = all.len();
         let (mut fitting, older): (Vec<_>, Vec<_>) = all
             .into_iter()
-            .filter(|c| {
-                c.total_bytes > 0
-                    && fits(&c.name, above).is_ok()
-                    && !self.is_broken(&origin(&c.final_url, c.etag.as_deref()))
-            })
+            .filter(|c| self.is_usable(c, above))
             .partition(|c| c.snapshot_slot >= base || self.cfg.explicit_url.is_some());
         if fitting.is_empty() {
             fitting = stream::iter(older)
@@ -1030,10 +1227,21 @@ impl Bootstrap {
         if fitting.is_empty() {
             bail!("none of the {found} full snapshots of the peers can be used: the newest layers begin at slot {base}");
         }
+        Ok(self.ranked(fitting).await)
+    }
+
+    fn is_usable(&self, c: &SnapshotCandidate, above: u64) -> bool {
+        c.total_bytes > 0
+            && fits(&c.name, above).is_ok()
+            && !self.is_broken(&origin(&c.final_url, c.etag.as_deref()))
+    }
+
+    /// The best one first.
+    async fn ranked(&self, found: Vec<SnapshotCandidate>) -> Vec<Offer> {
         let letdowns = self.letdowns.lock().unwrap().clone();
         let ranked =
-            benchmark_and_rank(&self.stream_client, fitting, &letdowns, self.cfg.min_speed_mbps).await;
-        Ok(ranked.iter().map(offer_of).collect())
+            benchmark_and_rank(&self.stream_client, found, &letdowns, self.cfg.min_speed_mbps).await;
+        ranked.iter().map(offer_of).collect()
     }
 
     /// Whether the newest layer of the peer begins at its own full snapshot.
@@ -2427,7 +2635,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 
-    fn build_synthetic_snapshot_tar(snapshot_slot: u64, accounts_files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    pub(super) fn build_synthetic_snapshot_tar(snapshot_slot: u64, accounts_files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut tar_buf = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_buf);
@@ -2903,7 +3111,7 @@ mod tests {
         buf
     }
 
-    fn build_tar_with_manifest(
+    pub(super) fn build_tar_with_manifest(
         snapshot_slot: u64,
         manifest_bytes: &[u8],
         accounts_files: &[(&str, Vec<u8>)],
@@ -3193,16 +3401,8 @@ mod tests {
         server_task.abort();
     }
 
-    #[tokio::test]
-    async fn full_snapshot_ingest_persists_bank_supply_and_inflation_from_manifest() {
-        let snap_slot: u64 = 467_000_000;
-        let cap: u64 = 640_100_000_000_000_000;
-        let spy: f64 = 78_892_314.9839999973773956;
-        let vote_pk = [0xD2u8; 32];
-        let node_pk = [0xE2u8; 32];
-        let acct_pk = [0xF2u8; 32];
-
-        // Prefix manifest with a valid Agave DeserializableVersionedBank header + EpochStakes tail.
+    /// The beginning of a valid manifest: an Agave `DeserializableVersionedBank`.
+    pub(super) fn bank_header(snap_slot: u64, cap: u64, spy: f64) -> Vec<u8> {
         let mut manifest = Vec::new();
         manifest.extend_from_slice(&300u64.to_le_bytes()); // last_hash_index
         manifest.push(1u8); // last_hash Some
@@ -3262,6 +3462,19 @@ mod tests {
         for v in [0.08f64, 0.015, 0.15, 0.0, 0.0, 0.0] {
             manifest.extend_from_slice(&v.to_le_bytes());
         }
+        manifest
+    }
+
+    #[tokio::test]
+    async fn full_snapshot_ingest_persists_bank_supply_and_inflation_from_manifest() {
+        let snap_slot: u64 = 467_000_000;
+        let cap: u64 = 640_100_000_000_000_000;
+        let spy: f64 = 78_892_314.9839999973773956;
+        let vote_pk = [0xD2u8; 32];
+        let node_pk = [0xE2u8; 32];
+        let acct_pk = [0xF2u8; 32];
+
+        let mut manifest = bank_header(snap_slot, cap, spy);
         // Append valid EpochStakes map too
         manifest.extend_from_slice(&build_synthetic_bank_manifest_bytes(&[(
             1_081,
@@ -3384,6 +3597,7 @@ mod tests {
             longest_retry: Duration::from_millis(50),
             forgive: Duration::from_secs(3600),
             guard: Duration::from_millis(5),
+            doubt: Duration::from_millis(50),
         }
     }
 
@@ -3509,6 +3723,7 @@ mod tests {
             let download = fetch::Download {
                 client: Client::new(),
                 patience: quick_times().patience,
+                pace: None,
             };
             let (reporter, _growth) = Growth::start();
             download
@@ -3683,6 +3898,7 @@ mod tests {
     #[test]
     fn a_full_snapshot_below_the_layers_does_not_count() {
         let whole = Footing {
+            doubts: 0,
             full: 1000,
             carries: true,
             stranded: false,
@@ -3806,6 +4022,124 @@ mod tests {
         running.abort();
     }
 
+    /// The same, but the peers have gone on to their next full snapshot, and nobody has had the layer that leads there.
+    /// The account of the archives was touched in between.
+    async fn in_doubt_after_a_gap() -> (Bench, Peer, u64) {
+        let (bench, peer, next) = ready_with_a_newer_peer().await;
+        crate::exact_tests::record(&bench.db, next, SLOT + 101, &[[0x77; 32]]);
+        bench.record_block(next + 100, next);
+        bench.put_layer(next, next + 100, false);
+        bench.record_block(next + 101, next + 100);
+        let doubts = bench.db.in_doubt();
+        assert_eq!((doubts.0, doubts.1.len(), lamports(&bench.db)), (next, 1, Some(5)));
+        (bench, peer, next)
+    }
+
+    async fn until_nothing_is_in_doubt(bench: &Bench) {
+        let started = Instant::now();
+        while !bench.db.in_doubt().1.is_empty() {
+            assert!(bench.db.is_snapshot_ready() && bench.db.covers_all());
+            assert!(started.elapsed() < Duration::from_secs(20), "still in doubt");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn accounts_that_stay_in_doubt_are_looked_up_in_the_full_snapshot_of_the_newest_layers() {
+        let (bench, peer, next) = in_doubt_after_a_gap().await;
+        peer.archive.trouble([Trouble::BreakAfter(700_000)]);
+        let running = bench.start();
+        until_nothing_is_in_doubt(&bench).await;
+        assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (next + 100, Some(6)));
+        // All of that beside a state that has stayed what it was.
+        assert_eq!((bench.db.full_slot(), bench.db.snapshot_slot()), (SLOT, SLOT));
+        let seen = peer.archive.seen();
+        assert_eq!((seen.len(), seen[1].range.is_some()), (2, true), "{seen:?}");
+
+        // The archive is of no use any more, and nobody asks for it again.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!((peer.archive.seen().len(), bench.files_left()), (2, 0));
+        let now = bench.progress.read().await.clone();
+        assert_eq!((now.status.as_str(), now.reason, now.last_error), ("ready", None, None));
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_the_archive_for_the_accounts_in_doubt_goes_on() {
+        let (bench, peer, _) = in_doubt_after_a_gap().await;
+        peer.archive.trouble([Trouble::SilentAfter(1_500_000)]);
+        let running = bench.start();
+        while fetch::notes(&bench.files.dir).iter().all(|note| note.safe < 1_000_000) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        running.abort();
+        let _ = running.await;
+        // The task of the download ends a little later.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = peer.archive.seen().len();
+
+        let running = bench.start();
+        until_nothing_is_in_doubt(&bench).await;
+        assert_eq!(lamports(&bench.db), Some(6));
+        let seen = peer.archive.seen();
+        assert!(seen[before..].iter().all(|request| request.range.is_some()), "{seen:?}");
+        running.abort();
+    }
+
+    #[tokio::test]
+    async fn what_a_layer_settles_in_the_meantime_is_not_looked_up_any_more() {
+        let (bench, peer, next) = in_doubt_after_a_gap().await;
+        peer.archive.trouble([Trouble::SilentAfter(1_500_000); 6]);
+        let running = bench.start();
+        while peer.archive.sent.load(Ordering::Relaxed) < 1_500_000 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let account = crate::exact::tests::account(0, 7, b"");
+        let layer = crate::exact_tests::layer(next, next + 200, &[([0x77; 32], account)]);
+        bench.db.apply_layer(layer, false).unwrap();
+        while bench.files_left() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let requests = peer.archive.seen().len();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(peer.archive.seen().len(), requests);
+        assert_eq!((bench.db.exact_slot(), lamports(&bench.db)), (next + 200, Some(7)));
+        running.abort();
+    }
+
+    #[test]
+    fn a_full_snapshot_is_read_again_and_again_only_after_longer_and_longer_waits() {
+        let now = Footing {
+            full: 100,
+            carries: true,
+            stranded: false,
+            base: 200,
+            exact: 250,
+            connected: 260,
+            newest: 260,
+            doubts: 3,
+        };
+        let short = Duration::from_millis(20);
+        let mut doubt = Doubt::default();
+        for tries in 0..3 {
+            let begun = Instant::now();
+            while !doubt.is_due(&now, short) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(begun.elapsed() >= short * (1 << tries));
+        }
+        // Mostly the next layers settle them, and then the time begins again.
+        let mut doubt = Doubt::default();
+        let long = Duration::from_secs(60);
+        assert!(!doubt.is_due(&now, long) && doubt.since.is_some());
+        assert!(!doubt.is_due(&Footing { doubts: 0, ..now }, long) && doubt.since.is_none());
+        // Layers on another base: that is another full snapshot.
+        doubt.tries = 5;
+        assert!(!doubt.is_due(&Footing { base: 300, ..now }, long) && doubt.tries == 0);
+        // Without a complete state there is nothing to settle.
+        assert!(!doubt.is_due(&Footing { stranded: true, ..now }, Duration::ZERO));
+    }
+
     #[tokio::test]
     async fn a_begun_download_that_is_newer_than_the_state_survives_a_restart() {
         let (bench, peer, _) = ready_with_a_newer_peer().await;
@@ -3914,7 +4248,7 @@ mod tests {
         let mut bench = Bench::with_peers(&[&peer]);
         bench.files.spare = u64::MAX / 2;
         let why = format!("{:#}", bench.load_one().await.unwrap_err());
-        assert!(why.contains("GB free, a full snapshot of"), "{why}");
+        assert!(why.contains("GB free, the full snapshot needs"), "{why}");
         assert!(peer.archive.seen().is_empty());
     }
 
@@ -4287,6 +4621,7 @@ mod tests {
                 sync_every: 64 << 20,
                 ..fetch::Patience::default()
             },
+            pace: None,
         });
         for until in [PART, 2 * PART] {
             let part = fetch::PartFile::open(&bench.files.dir, &offer).unwrap();

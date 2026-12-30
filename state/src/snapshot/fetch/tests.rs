@@ -49,6 +49,7 @@ async fn download(
     let download = Download {
         client: Client::new(),
         patience,
+        pace: None,
     };
     let result = download
         .run(offer, part, &reporter, || {
@@ -221,6 +222,24 @@ async fn a_restart_goes_on_with_what_is_safely_on_the_disk() {
 }
 
 #[tokio::test]
+async fn a_quiet_download_leaves_room_on_the_line() {
+    let peer = Peer::start(Archive::new(NAME, noise(3_000_000, 1))).await;
+    let dir = tempdir().unwrap();
+    let offer = peer.offer();
+    let part = PartFile::open(dir.path(), &offer).unwrap();
+    let (reporter, growth) = Growth::start();
+    let download = Download {
+        client: Client::new(),
+        patience: quick(),
+        pace: Some(10_000_000),
+    };
+    let begun = Instant::now();
+    download.run(offer, part, &reporter, || async { Vec::new() }).await.unwrap();
+    assert!(growth.is_whole());
+    assert!(begun.elapsed() >= Duration::from_millis(290), "{:?}", begun.elapsed());
+}
+
+#[tokio::test]
 async fn progress_is_noted_while_the_download_runs() {
     let peer = Peer::start(Archive::new(NAME, noise(30 << 20, 9))).await;
     peer.archive.trouble([Trouble::SilentAfter(29 << 20)]);
@@ -235,6 +254,7 @@ async fn progress_is_noted_while_the_download_runs() {
                 stall: Duration::from_secs(60),
                 ..quick()
             },
+            pace: None,
         };
         download
             .run(offer, part, &reporter, || async { Vec::new() })

@@ -5219,7 +5219,8 @@ impl StateDb {
         loop {
             let view = self.exact.view.load_full();
             let out = read(&view);
-            if self.exact.view.load().slot == view.slot {
+            // The same view, not only the same slot: `settle_doubts` writes rows and stays at the slot.
+            if Arc::ptr_eq(&view, &self.exact.view.load()) {
                 return out;
             }
         }
@@ -5435,12 +5436,7 @@ impl StateDb {
             .layer_lock
             .lock()
             .map_err(|_| anyhow!("state db layer lock poisoned"))?;
-        if let Some(layer) = &self.exact.view.load_full().layer {
-            // The disk has failed this one, maybe before its keys were written. They come before its rows.
-            let keys: Vec<Key> = layer.keys().copied().collect();
-            self.keep_layer_keys(layer.base, layer.slot, &keys)?;
-        }
-        self.write_out_layer(None)?;
+        self.write_out_left_layer()?;
         let started = Instant::now();
         let old = self.exact.view.load_full();
         if layer.slot <= old.slot || layer.base >= layer.slot || layer.len() == 0 {
@@ -5551,6 +5547,7 @@ impl StateDb {
         // Before the rows: whoever finds one of them after a crash must know that a layer has listed it.
         self.keep_layer_keys(layer.base, layer.slot, &new_keys)?;
         report.news = self.write_out_layer(changed)?;
+        report.news.append(&mut self.exact.settled.lock());
         self.forget_layer_keys(&[&unfinished[..], &[layer.base]].concat())?;
         report.written = seen.elapsed();
         Ok(report)
@@ -5671,6 +5668,93 @@ impl StateDb {
             }
         }
         Ok(left)
+    }
+
+    /// The base of the newest layer, and the accounts in doubt. The full snapshot of that slot knows them.
+    pub fn in_doubt(&self) -> (u64, Arc<HashMap<Key, u64>>) {
+        let view = self.exact.view.load();
+        (view.steps.last().map_or(0, |step| step.base), Arc::clone(&view.lost))
+    }
+
+    /// Takes over what a full snapshot has of the accounts in doubt. `full` must list all that were in doubt when
+    /// the reading began, also those that the snapshot does not have, as closed. The newest layer begins at its slot
+    /// and does not list them, so they have been the same since. What a layer has listed in the meantime is not in
+    /// doubt any more and keeps its newer value. Returns how many accounts were settled.
+    pub fn settle_doubts(&self, full: &Layer) -> Result<usize> {
+        let _one = self
+            .layer_lock
+            .lock()
+            .map_err(|_| anyhow!("state db layer lock poisoned"))?;
+        self.write_out_left_layer()?;
+        let mut view = View::clone(&self.exact.view.load());
+        let base = view.steps.last().map_or(0, |step| step.base);
+        if !view.covers_all() || ![base, view.slot].contains(&full.slot) {
+            bail!("the newest layer {base}..{} does not begin at slot {}", view.slot, full.slot);
+        }
+        // Not a slot at which one of our layers ends: that would say that the layer has listed the account, so that it
+        // was written after the base of that layer.
+        let slot = (view.first..=full.slot)
+            .rev()
+            .find(|slot| view.steps.iter().all(|step| step.slot != *slot))
+            .unwrap_or(full.slot);
+        let mut lost = HashMap::clone(&view.lost);
+        let mut keys: Vec<Key> = full.keys().filter(|key| lost.contains_key(*key)).copied().collect();
+        keys.sort_unstable();
+        // The stored values were right at some slot before. That ends with the first new row, and must be known before
+        // it, also after a crash.
+        for key in &keys {
+            lost.insert(*key, 0);
+        }
+        view.lost = Arc::new(lost.clone());
+        view.doubts = Arc::new(self.doubts_of(&view)?);
+        self.save_view(&view)?;
+        self.show_view(view.clone());
+
+        let source = RowSource::Layer {
+            slot,
+            first: view.first,
+        };
+        let mut tables: Vec<Key> = Vec::new();
+        for part in keys.chunks(LAYER_WRITE_BATCH) {
+            let mut rows: Vec<(Key, StoredAccount)> = Vec::with_capacity(part.len());
+            for (key, stored) in part.iter().zip(self.stored_accounts(part)?) {
+                let row = full.row(key).expect("the layer has its own keys");
+                // Many were opened and closed again before we ever saw them.
+                if row.lamports > 0 || stored.is_some() {
+                    rows.push((*key, StoredAccount { slot, ..row }));
+                }
+            }
+            let rows: Vec<(Key, &StoredAccount)> = rows.iter().map(|(k, a)| (*k, a)).collect();
+            self.write_accounts_internal(&rows, source)?;
+            #[cfg(test)]
+            self.break_here(Broken::Rows)?;
+            let new = rows.iter().filter(|(_, account)| account.owner == ALT_PROGRAM_ID);
+            tables.extend(new.map(|(key, _)| *key));
+        }
+        for part in tables.chunks(64) {
+            self.reindex_txs_for_hydrated_alts(part)?;
+        }
+        for key in &keys {
+            lost.remove(key);
+        }
+        view.lost = Arc::new(lost);
+        view.doubts = Arc::new(self.doubts_of(&view)?);
+        self.save_view(&view)?;
+        self.show_view(view);
+        let settled = keys.len();
+        self.exact.settled.lock().append(&mut keys);
+        Ok(settled)
+    }
+
+    /// If the disk has failed the newest layer, its rows are written now.
+    fn write_out_left_layer(&self) -> Result<()> {
+        if let Some(layer) = &self.exact.view.load_full().layer {
+            // Maybe it has failed before its keys were written. They come before its rows.
+            let keys: Vec<Key> = layer.keys().copied().collect();
+            self.keep_layer_keys(layer.base, layer.slot, &keys)?;
+        }
+        self.write_out_layer(None)?;
+        Ok(())
     }
 
     /// Writes the rows of the layer that is in front of the stored ones, and then takes it away. `changed`

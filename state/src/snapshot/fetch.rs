@@ -458,6 +458,8 @@ enum Step {
 pub(super) struct Download {
     pub client: Client,
     pub patience: Patience,
+    /// Bytes per second at most, if the download must leave room on the line for everything else.
+    pub pace: Option<u64>,
 }
 
 impl Download {
@@ -574,7 +576,8 @@ impl Download {
 
         let mut body = answer.bytes_stream();
         let mut piece: Vec<u8> = Vec::with_capacity(PIECE);
-        let mut window = (Instant::now(), at);
+        let begun = (Instant::now(), at);
+        let mut window = begun;
         let step = loop {
             let mut chunk = match timeout(stall, body.next()).await {
                 Ok(Some(Ok(chunk))) => chunk,
@@ -607,6 +610,12 @@ impl Download {
                     break Step::Slow(format!("only {} MB came in {} seconds", came >> 20, took.as_secs()));
                 }
                 window = (Instant::now(), at);
+            }
+            if let Some(pace) = self.pace {
+                let due = Duration::from_secs_f64((at - begun.1) as f64 / pace as f64);
+                if let Some(early) = due.checked_sub(begun.0.elapsed()) {
+                    sleep(early).await;
+                }
             }
         };
         if !piece.is_empty() {

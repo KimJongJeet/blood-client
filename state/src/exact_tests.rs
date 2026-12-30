@@ -79,6 +79,7 @@ const A: Key = [0xA1; 32];
 const B: Key = [0xB2; 32];
 const C: Key = [0xC3; 32];
 const D: Key = [0xD4; 32];
+const E: Key = [0xE5; 32];
 
 #[test]
 fn the_first_layer_works_on_top_of_a_half_loaded_full_snapshot() {
@@ -608,6 +609,140 @@ fn a_new_base_leaves_only_those_in_doubt_that_the_blocks_in_between_have_touched
     // The layer of another peer has it.
     db.apply_layer(layer(202, 211, &[(A, sol(12)), (B, sol(21)), (C, sol(31))]), false).unwrap();
     assert_eq!((lamports(&read(&db, B)), read(&db, B).slot, report.lost), (Some(21), 211, 2));
+}
+
+/// The newest layer begins at 202, none leads there from 200, and the blocks in between have touched A, B, C and D.
+/// Besides, what the full snapshot of 202 has of them.
+fn over_a_gap() -> (TempDir, StateDb, Layer) {
+    let (dir, db) = with_full(&[(A, 1), (B, 2)]);
+    db.set_snapshot_ready(100).unwrap();
+    db.apply_layer(layer(100, 200, &[(C, token([5; 32], [6; 32], 30))]), false).unwrap();
+    record(&db, 201, 200, &[A, B, C, D]);
+    for slot in 202..=204 {
+        record(&db, slot, slot - 1, &[]);
+    }
+    db.apply_layer(layer(202, 204, &[(E, sol(5))]), false).unwrap();
+    assert_eq!((db.in_doubt().0, db.in_doubt().1.len()), (202, 4));
+    assert!(!db.lists_exact());
+    let mut full = layer(0, 202, &[(A, sol(1)), (B, sol(22)), (D, token([5; 32], [7; 32], 40))]);
+    full.close(C);
+    (dir, db, full)
+}
+
+#[test]
+fn the_full_snapshot_below_the_newest_layer_settles_what_is_in_doubt() {
+    let (dir, db, full) = over_a_gap();
+    assert_eq!([A, B, C, D].map(|key| right(&db, key).is_some_and(|(_, slot)| slot == 204)), [false; 4]);
+    assert_eq!(db.settle_doubts(&full).unwrap(), 4);
+
+    let settled = [(Some(1), 204), (Some(22), 204), (None, 204), (Some(2_039_280), 204)].map(Some);
+    assert_eq!([A, B, C, D].map(|key| right(&db, key)), settled);
+    assert_eq!((db.exact_slot(), db.exact_epoch() % 2, db.lists_exact()), (204, 0, true));
+    let amounts = |owner| {
+        let tokens = db.get_owner_tokens(&[owner; 32], None, None, 10).unwrap();
+        tokens.iter().map(|token| (token.token_account, token.amount)).collect::<Vec<_>>()
+    };
+    assert_eq!((amounts(6), amounts(7)), (vec![], vec![(D, 40)]));
+
+    // The next layer does not list them, and still tells those who watch them.
+    let report = db.apply_layer(layer(202, 210, &[(E, sol(6))]), false).unwrap();
+    assert!([A, B, C, D, E].iter().all(|key| report.news.contains(key)));
+    assert_eq!(report.lost, 0);
+    let report = db.apply_layer(layer(202, 211, &[(E, sol(7))]), false).unwrap();
+    assert_eq!(report.news, [E]);
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    assert_eq!([A, B, C, D].map(|key| right(&db, key).map(|(value, _)| value)), settled.map(|a| a.map(|a| a.0)));
+    assert!(db.lists_exact());
+}
+
+#[test]
+fn an_account_that_is_only_half_settled_has_no_slot_at_which_its_value_is_right() {
+    let (dir, db, full) = over_a_gap();
+    assert_eq!(right(&db, B), Some((Some(2), 200)));
+    // The disk is full after the first rows.
+    db.break_next_write_for_tests(Broken::Rows);
+    assert!(db.settle_doubts(&full).is_err());
+    let nothing_is_right = |db: &StateDb| {
+        assert_eq!(db.stored_lamports_for_tests(&B), Some(22));
+        assert_eq!([A, B, C, D].map(|key| right(db, key)), [None; 4]);
+        assert!(!db.lists_exact());
+    };
+    nothing_is_right(&db);
+    drop(db);
+    let db = StateDb::open(dir.path(), 16).unwrap();
+    nothing_is_right(&db);
+    // The next time it works.
+    assert_eq!(db.settle_doubts(&full).unwrap(), 4);
+    assert_eq!((right(&db, B).unwrap().0, db.lists_exact()), (Some(22), true));
+}
+
+#[test]
+fn nobody_gets_a_new_value_with_an_old_slot_while_accounts_are_settled() {
+    let (_dir, db, full) = over_a_gap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let b = right(&db, B);
+                        assert!([None, Some((Some(2), 200)), Some((Some(22), 204))].contains(&b), "{b:?}");
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        db.settle_doubts(&full).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        readers.into_iter().for_each(|reader| reader.join().unwrap());
+    });
+}
+
+#[test]
+fn what_a_layer_has_listed_in_the_meantime_is_not_taken_from_an_older_full_snapshot() {
+    let (_dir, db, full) = over_a_gap();
+    db.apply_layer(layer(202, 210, &[(A, sol(12)), (C, sol(13)), (E, sol(5))]), false).unwrap();
+    assert_eq!(db.settle_doubts(&full).unwrap(), 2);
+    let now = [A, B, C, D].map(|key| right(&db, key).unwrap());
+    assert_eq!(now, [(Some(12), 210), (Some(22), 210), (Some(13), 210), (Some(2_039_280), 210)]);
+    // Nothing is in doubt any more, so there is nothing to take over.
+    assert_eq!(db.settle_doubts(&full).unwrap(), 0);
+    assert_eq!(right(&db, A), Some((Some(12), 210)));
+}
+
+#[test]
+fn a_full_snapshot_that_the_newest_layer_does_not_lie_on_settles_nothing() {
+    let (_dir, db, _) = over_a_gap();
+    // It would be right at 201 or 203, but what came after that is not known.
+    for slot in [201, 203, 205] {
+        assert!(db.settle_doubts(&layer(0, slot, &[(A, sol(9))])).is_err());
+    }
+    assert_eq!((db.in_doubt().1.len(), db.stored_lamports_for_tests(&A)), (4, Some(1)));
+    // At the exact slot itself it says all.
+    assert_eq!(db.settle_doubts(&layer(0, 204, &[(A, sol(9))])).unwrap(), 1);
+    assert_eq!(right(&db, A), Some((Some(9), 204)));
+}
+
+#[test]
+fn a_settled_account_does_not_count_as_listed_by_a_layer_that_ends_at_the_same_slot() {
+    let (dir, db) = with_full(&[(A, 1), (B, 5)]);
+    db.apply_layer(layer(100, 199, &[(A, sol(2))]), false).unwrap();
+    db.apply_layer(layer(100, 200, &[(A, sol(2))]), false).unwrap();
+    // A layer that was not finished has overwritten B, and the next one is older.
+    let db = end_in(&dir, db, layer(200, 300, &[(B, sol(7))]));
+    db.apply_layer(layer(200, 250, &[(A, sol(3))]), false).unwrap();
+    assert_eq!((right(&db, B), db.in_doubt().1.len()), (None, 1));
+    assert_eq!(db.settle_doubts(&layer(0, 200, &[(B, sol(5))])).unwrap(), 1);
+    assert_eq!(right(&db, B), Some((Some(5), 250)));
+
+    // A transaction names it and changes nothing. So the layer of a peer with the old base does not list it either,
+    // and that must not mean that it was closed.
+    record(&db, 251, 250, &[B]);
+    record(&db, 300, 251, &[]);
+    db.apply_layer(layer(100, 300, &[(A, sol(4))]), false).unwrap();
+    assert_eq!((right(&db, A), lamports(&read(&db, B))), (Some((Some(4), 300)), Some(5)));
 }
 
 #[test]

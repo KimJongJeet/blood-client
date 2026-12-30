@@ -1137,7 +1137,7 @@ impl<R: Read> Read for Counted<'_, R> {
 }
 
 /// Lets everything else on the machine go first. Only the calling thread is changed.
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     #[cfg(target_os = "linux")]
     // SAFETY: a plain call; on Linux it takes 0 for the calling thread.
     unsafe {

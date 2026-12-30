@@ -36,7 +36,8 @@
 //!    to be had.
 //!
 //! An account in doubt goes into `lost` with the slot at which its value was right for the last time. It
-//! stays there until a layer lists it, or until rule 3 can settle it with the base of a later layer.
+//! stays there until a layer lists it, or until rule 3 can settle it with the base of a later layer. If that
+//! takes too long, the full snapshot of slot B is read for it: it has the value at B, and so the one at S.
 //!
 //! If the process ends while the rows of a layer (B1, S1] are written, some rows are newer than X. For those the
 //! value at X is gone, but the one at S1 is known, and that it was written after B1. What the next layer (B, S]
@@ -955,6 +956,8 @@ pub struct ExactState {
     pub runtime: ArcSwap<HashSet<Key>>,
     pub last: Mutex<Arc<LastLayer>>,
     pub unfinished: Mutex<Unfinished>,
+    /// Accounts that are not in doubt any more and have new rows. Subscribers hear of them with the next layer.
+    pub settled: Mutex<Vec<Key>>,
     #[cfg(test)]
     pub broken: Mutex<Option<Broken>>,
     #[cfg(test)]
@@ -985,6 +988,7 @@ impl ExactState {
             runtime: ArcSwap::from_pointee(HashSet::new()),
             last: Mutex::default(),
             unfinished: Mutex::default(),
+            settled: Mutex::default(),
             #[cfg(test)]
             broken: Mutex::default(),
             #[cfg(test)]
