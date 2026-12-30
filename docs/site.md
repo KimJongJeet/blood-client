@@ -173,7 +173,7 @@ Beside the number stand the reasons, the heaviest first. If nobody knows what li
 
 A host that starts with `screener.` shows the screener at `/` and a coin at `/<address>`. All other pages lead back to the main site. At home that is http://screener.localhost:4710. [`proxy.ts`](../web/src/proxy.ts) does the routing. In a component that also shows up on the screener, link with `Way` instead of `Link`, and the links lead to the right host.
 
-`proxy.ts` also answers the preview bots of chat apps and social networks. They get `public/og.jpg` and nothing else, so a shared link shows only the picture.
+`proxy.ts` also answers the preview bots of chat apps and social networks. They get a picture and nothing else, so that is all a shared link shows. The link of a coin shows the coin: its own picture, ticker and name, the market cap with its change over a day, and the candles as a skyline on the shore of our front page. [`lib/coin-card.ts`](../web/src/lib/coin-card.ts) draws it dot by dot from what our engine says at that moment. Every other page shows `public/og.jpg`.
 
 ## Keep the docs pages true
 
