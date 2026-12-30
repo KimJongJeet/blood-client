@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { memo, useState } from "react";
 import { DROP } from "@/lib/art";
-import { BURN_SIGN, HOLDERS_SIGN } from "@/lib/art-launchpad";
+import { BURN_SIGN, HOLDERS_SIGN, PAD } from "@/lib/art-launchpad";
 import { plain } from "@/lib/format";
 import type { PadCoin } from "@/lib/launchpad-read";
 import { dollars, percent } from "@/lib/money";
@@ -16,13 +16,13 @@ import { Pixels } from "../Pixels";
 const [NEAR, FAR] = ["calc(100% - 3px)", "calc(100% - 6px)"];
 const CUT = { clipPath: `polygon(0 6px, 3px 6px, 3px 3px, 6px 3px, 6px 0, ${FAR} 0, ${FAR} 3px, ${NEAR} 3px, ${NEAR} 6px, 100% 6px, 100% ${FAR}, ${NEAR} ${FAR}, ${NEAR} ${NEAR}, ${FAR} ${NEAR}, ${FAR} 100%, 6px 100%, 6px ${NEAR}, 3px ${NEAR}, 3px ${FAR}, 0 ${FAR})` };
 
-/** What a vessel is made of, so that an empty one is exactly as large: the picture and two lines. */
+/** What a vessel is made of, so that an empty place is exactly as large: the picture and two lines. */
 const VESSEL = "relative isolate flex flex-col p-2.5 sm:p-3";
 const LINE = "flex items-baseline justify-between gap-1.5 whitespace-nowrap px-0.5 sm:gap-2.5";
 const FIRST = `${LINE} mt-2.5 h-[25px] text-[16px] leading-[25px] sm:text-[21px]`;
 const SECOND = `${LINE} mt-0.5 h-[22px] text-[15px] leading-[22px] sm:text-[16px]`;
 
-/** Stands where no coin is yet, or no picture of it: the drop of every coin without one, in the darkest inks. */
+/** Stands where a coin has no picture: the drop of every coin without one, in the darkest inks. */
 const DROPLET = <Pixels art={DROP.replace(/[789a]/g, (ink) => ({ 7: "2", 8: "3", 9: "4", a: "5" })[ink]!)} className="absolute inset-0 m-auto h-[38%]" />;
 
 /** What the coin trades against, in the corner of its picture, and a sign if its fees do not go to whoever made it. */
@@ -77,12 +77,14 @@ export const CoinCard = memo(function CoinCard({ coin: { mint, pair, fees, name,
   );
 });
 
-/** A vessel that waits for its coin. */
+/** The launch pad of the next coin, as large as a vessel, with its corners marked on the ground. */
+const CORNERS = ["left-0 top-0 border-l-[3px] border-t-[3px]", "right-0 top-0 border-r-[3px] border-t-[3px]", "bottom-0 left-0 border-b-[3px] border-l-[3px]", "bottom-0 right-0 border-b-[3px] border-r-[3px]"];
 export const Empty = ({ className = "" }: { className?: string }) => (
-  <li aria-hidden className={`pixel-box ${VESSEL} [--edge:#340a14] [--fill:#080405] ${className}`}>
+  <li aria-hidden className={`${VESSEL} ${className}`}>
     <span className="block aspect-square w-full" />
     <span className={FIRST} />
     <span className={SECOND} />
-    {DROPLET}
+    {CORNERS.map((corner) => <span key={corner} className={`absolute size-6 border-[#5a0f1c] ${corner}`} />)}
+    <Pixels art={PAD} className="absolute inset-0 m-auto w-[84px] sm:w-[126px]" />
   </li>
 );
