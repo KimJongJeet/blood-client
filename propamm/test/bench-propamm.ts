@@ -957,42 +957,6 @@ for (let i = 0; i < 10; i++) {
 }
 securityChecks.push({ name: "Solvency preserved across 10 alternating swaps", status: "PASS", fault: 0 });
 
-// ---------------------------------------------------------------------------
-// Honest 3-Way Comparison Table (Live Measured vs 1:1 Idiomatic Reference Ports)
-// ---------------------------------------------------------------------------
-const comparison = [
-  {
-    implementation: "Blood Prop-AMM (this build, propamm.so)",
-    source: "Measured LIVE in LiteSVM (sBPF v3)",
-    updateQuoteCu: `${updateQuoteCu.total} CU`,
-    swapNetOwnCu: `${swapSellBaseCu.netOwn} / ${swapBuyBaseCu.netOwn} CU`,
-    swapCallerCu: `${swapSellBaseCu.caller} / ${swapBuyBaseCu.caller} CU`,
-    swapTotalCu: `${swapSellBaseCu.total} / ${swapBuyBaseCu.total} CU`,
-    elfSize: `${elf.elfBytes.toLocaleString("en-US")} B (${(elf.elfBytes / 1024).toFixed(2)} KB)`,
-    safety: "Sealed linear witnesses + refined SpreadBps/SkewBps (0 CU)",
-  },
-  {
-    implementation: "Pinocchio Prop-AMM (bench/pinocchio-ref/lib.rs)",
-    source: "1:1 idiomatic Rust no_std reference port (typical Solana range, not compiled here)",
-    updateQuoteCu: "~120 - 220 CU",
-    swapNetOwnCu: "~1,100 - 2,200 CU",
-    swapCallerCu: "~3,100 - 4,200 CU",
-    swapTotalCu: "~3,300 - 4,500 (p-token) / ~11,000 - 13,500 (SPL)",
-    elfSize: "~14 - 28 KB",
-    safety: "Manual runtime checks (no compile-time linear obligations)",
-  },
-  {
-    implementation: "Anchor Prop-AMM (bench/anchor-ref/lib.rs)",
-    source: "1:1 idiomatic Rust/Anchor reference port (typical Solana range, not compiled here)",
-    updateQuoteCu: "~2,500 - 4,800 CU",
-    swapNetOwnCu: "~7,500 - 16,000 CU",
-    swapCallerCu: "~9,500 - 18,000 CU",
-    swapTotalCu: "~9,700 - 18,500 (p-token) / ~18,000 - 28,000 (SPL)",
-    elfSize: "~200 - 380 KB",
-    safety: "Macro runtime constraints (no compile-time linear obligations)",
-  },
-];
-
 const report = {
   elf,
   sourceLoc: loc,
@@ -1005,7 +969,6 @@ const report = {
     swap_skewed_a_to_b: swapSkewedCu,
   },
   securityChecks,
-  comparison,
 };
 
 if (process.argv.includes("--json")) {
@@ -1051,18 +1014,5 @@ if (process.argv.includes("--json")) {
   console.log(`Security & Functional Suite: ${securityChecks.length}/${securityChecks.length} PASSED`);
   for (const s of securityChecks) {
     console.log(`  [PASS] ${s.name}${s.fault ? ` (Fault #${s.fault})` : ""}`);
-  }
-  console.log("");
-  console.log("3-Way Prop-AMM Comparison (Blood LIVE in LiteSVM vs Idiomatic 1:1 Rust Reference Ports):");
-  console.log("-".repeat(118));
-  console.log(
-    `${pad("Implementation", 50)} ${pad("update_quote", 15)} ${pad("swap Net Own", 18)} ${pad("swap Caller", 18)} ${pad("ELF Size", 16)}`,
-  );
-  console.log("-".repeat(118));
-  for (const row of comparison) {
-    console.log(
-      `${pad(row.implementation, 50)} ${pad(row.updateQuoteCu, 15)} ${pad(row.swapNetOwnCu, 18)} ${pad(row.swapCallerCu, 18)} ${pad(row.elfSize, 16)}`,
-    );
-    console.log(`  Source: ${row.source} | Total Swap: ${row.swapTotalCu} | Safety: ${row.safety}`);
   }
 }

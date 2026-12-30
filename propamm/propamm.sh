@@ -10,7 +10,7 @@ export SOLANA_LLVM_BIN="${SOLANA_LLVM_BIN:-$HOME/.cache/solana/v1.57/platform-to
 
 command -v blood >/dev/null || { echo "Blood is not installed in PATH" >&2; exit 1; }
 mkdir -p "$work/src" "$work/tests/propamm"
-rsync -a --delete --exclude test --exclude bench --exclude node_modules "$here/" "$work/src/"
+rsync -a --delete --exclude test --exclude node_modules "$here/" "$work/src/"
 
 setup_tests() {
   rsync -a --delete "$here/test" "$work/tests/propamm/"
