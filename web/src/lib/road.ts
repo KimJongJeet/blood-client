@@ -30,7 +30,7 @@ export const STEPS: readonly Step[] = [
   { name: "Closer to you", says: "More servers, one of them near you, so everything loads faster." },
   { name: "Limit orders", says: "Will buy or sell by itself once your price is there." },
   { name: "Copy trading", says: "Will follow a wallet and trade whenever it trades." },
-  { name: "Launchpad", says: "Here you will start a coin of your own, paired with $BLOOD or any coin you like.", building: true, href: "/launchpad" },
+  { name: "Launchpad", says: "Here you will start a coin of your own, paired with any coin you like.", building: true, href: "/launchpad" },
 ];
 
 /** Where we are: the first lantern that does not burn yet. */
