@@ -96,7 +96,7 @@ export function ExplorerBlockView({ slot }: { slot: number }) {
               ["Block before it", block?.parent && <Link href={`/explorer/block/${block.parent}`} prefetch={false} className="transition-colors hover:text-accent">{count(block.parent)}</Link>],
               ["Time", block?.at && new Date(block.at).toLocaleString("en-US", TIME)],
               ["Shreds", (seen?.[3] ?? block?.shreds) && count(seen?.[3] ?? block!.shreds!)],
-              ["Signatures", (seen?.[5] ?? block?.signatures) && count(seen?.[5] ?? block!.signatures!)],
+              ["Signatures", block?.ran !== null && (seen?.[5] ?? block?.signatures) && count(seen?.[5] ?? block!.signatures!)],
               ["Run by", block?.ran ? `Our own SVM: ${count(block.ran)} transactions${block.passed !== null ? `, ${count(block.passed)} passed` : ""}${block.execUs ? `, in ${(block.execUs / 1000).toFixed(1)} ms` : ""}` : null],
             ]}
           />
